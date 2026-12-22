@@ -8,6 +8,17 @@
   The preview estimates the range from the rendered photo, so strong colour edits or desaturation can change
   which colours appear highlighted. B&W mix sliders have no range preview (issue #3397).
 
+### Photos are known by their SHA-256
+- LightCraft now knows each photo's original file by its SHA-256, the checksum other tools compute too, and uses it
+  to tell whether two files are the same photo: when importing duplicates, finding missing photos, moving a folder's
+  location, synchronizing a folder and reloading from disk. A library made by an older version opens as before and
+  is upgraded in the background, a few files at a time, with a row in the activity stack that can be stopped; it
+  goes on from where it was the next time. Thumbnails, Smart Previews and AI Denoise results are renamed, not made
+  again. File ▸ Upgrade Content Hashes does it now. Photos whose originals can't be read stay as they are until
+  their files are back.
+- **Older versions cannot open a library upgraded to catalog format 28.** The older files are kept beside it
+  (issue #5232). See [how to go back to an older version](catalog-persistence.md#going-back-to-an-older-version).
+
 ### A clearer selection in the filmstrip
 - A selected thumbnail in the filmstrip now has a ring set a little apart from the picture, in place of the grey
   cell behind it. The active photo's ring is the heavier one. The grid, Compare and Survey are unchanged.
@@ -580,7 +591,6 @@
   vertical and makes a radial one a circle, and ⌥ (Alt) draws a linear one out both ways or a radial one from a
   corner. Esc puts the tool down, and one Undo removes the drawn gradient. By keyboard, and with L and R, a gradient
   is still placed at once.
-
 ### Rights metadata per export
 - Exports from the command line, automation and saved presets can set the creator, copyright notice and status, usage
   terms and copyright URL written into the files, for a client delivery or a publication's credit, without changing the

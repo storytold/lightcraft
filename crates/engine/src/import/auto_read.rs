@@ -456,6 +456,7 @@ mod tests {
             sidecar: None,
             placed: None,
             backup: None,
+            input_older: None,
             input_hash: None,
             copy: None,
             generated_dng: false,

@@ -69,6 +69,41 @@ impl From<&DevelopSettings> for NegativeFrame {
     }
 }
 
+/// Whether the file probe takes a file's older hash: while the library wants it, and for as long as anything compares
+/// files with a view of the library taken when it did (an import, a folder scan), which the upgrade can overtake.
+#[derive(Debug, Default)]
+pub struct OlderHash {
+    wanted: std::sync::atomic::AtomicBool,
+    held: std::sync::atomic::AtomicUsize,
+}
+
+impl OlderHash {
+    pub fn taken(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.wanted.load(Relaxed) || self.held.load(Relaxed) > 0
+    }
+
+    pub(crate) fn want(&self, wanted: bool) {
+        self.wanted.store(wanted, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Keep the older hash taken until the returned value is dropped.
+    pub(crate) fn hold(self: &Arc<Self>) -> OlderHashHold {
+        self.held.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        OlderHashHold(self.clone())
+    }
+}
+
+/// See [`OlderHash::hold`].
+#[derive(Debug)]
+pub(crate) struct OlderHashHold(Arc<OlderHash>);
+
+impl Drop for OlderHashHold {
+    fn drop(&mut self) {
+        self.0.held.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 pub struct MediaCache {
     settings_hashes: SettingsHashes,
     /// Decoded thumbnail-level sources (LRU by bytes).
@@ -95,6 +130,10 @@ pub struct MediaCache {
     /// What grid thumbnails load files with (see [`ReducedLoader`]); `None`: [`Self::file_loader`].
     pub reduced_loader: Option<ReducedLoader>,
     pub file_probe: Option<FileProbe>,
+    /// Whether probes take a file's older hash beside its SHA-256 ([`crate::Session::older_hash_wanted`]): set while
+    /// the library has photos known by that hash alone, which a file is matched with by it. Shared with the probe,
+    /// which runs on other threads.
+    pub older_hash: Arc<OlderHash>,
     pub preview_loader: Option<PreviewLoader>,
     /// Whether a file is online only in a cloud folder ([`crate::cloud_files::path_is_placeholder`]; tests swap it):
     /// grid thumbnails then come only from the thumbnail cache ([`RenderJob::cache_only`]).

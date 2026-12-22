@@ -400,10 +400,18 @@ pub struct Photo {
     /// The probed file's white-balance scale when it differs from the catalog's camera metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_relative_wb: Option<bool>,
-    /// Hash of the file's bytes (hex), for duplicate detection and preview-cache keys.
+    /// The hash (hex) a photo catalogued before the SHA-256 was kept is known by: what its cached
+    /// previews are named after, and what a file is matched with it by, until its file has been
+    /// read again and it is known by `sha256` alone. `None` for a photo catalogued since.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_hash: Option<String>,
-    /// Raw input and verified DNG output. A later replacement must not claim the old raw.
+    /// SHA-256 of the file's bytes (64 lowercase hex digits): the photo's content. Two photos, or
+    /// a photo and a file, are the same content when it is the same. `None` for a photo
+    /// catalogued before it was kept, until its file has been read again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// Raw input and verified DNG output, each a SHA-256 or (recorded before it was kept) the older
+    /// hash. A later replacement must not claim the old raw.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dng_origin: Option<Box<(String, String)>>,
     /// Lens corrections embedded in the file (DNG `WarpRectilinear` / `FixVignetteRadial`), applied when
@@ -534,7 +542,7 @@ impl Photo {
     /// An alias for finding the converted photo. Restore must still verify the DNG itself.
     pub fn imported_raw_hash(&self) -> Option<&str> {
         let (raw, output) = self.dng_origin.as_deref()?;
-        (self.copy_of.is_none() && self.content_hash.as_ref() == Some(output)).then_some(raw)
+        (self.copy_of.is_none() && (self.content_hash.as_ref() == Some(output) || self.sha256.as_ref() == Some(output))).then_some(raw)
     }
 
     /// Keep the newest [`HISTORY_LIMIT`](crate::HISTORY_LIMIT) History steps, plus an Import step
@@ -585,6 +593,7 @@ impl Photo {
             as_shot_wb: None,
             source_relative_wb: None,
             content_hash: None,
+            sha256: None,
             dng_origin: None,
             embedded_lens: None,
             lens_checked: String::new(),
@@ -737,6 +746,13 @@ impl Photo {
             }
         }
         out
+    }
+    /// Whether a file can only be matched with something of this photo by the hash of before the SHA-256 was kept:
+    /// a photo of the library (not one only browsed in Local) that has that hash and no SHA-256, or whose raw alias
+    /// ([`Photo::imported_raw_hash`]) is one. The raw behind such an alias can't usually be read again, so its
+    /// SHA-256 can't be had.
+    pub fn on_older_hash(&self) -> bool {
+        !self.local && (self.content_hash.is_some() && self.sha256.is_none() || self.imported_raw_hash().is_some_and(|raw| raw.len() != 64))
     }
     /// In the library: not deleted and not only browsed (Local).
     pub fn in_library(&self) -> bool {

@@ -29,6 +29,9 @@ pub mod cloud_files;
 pub mod cmd;
 pub mod config;
 pub mod contact_sheet;
+mod content;
+#[cfg(not(target_arch = "wasm32"))]
+mod content_hashes;
 pub mod crop_suggest;
 pub mod crs;
 pub mod crs_masks;
@@ -243,10 +246,14 @@ impl CheckedDngRedo {
         // we verified, including all virtual copies relinked by this batch.
         for op in ops {
             match op {
-                Op::SetContent { id, file_size, content_hash, .. } => {
+                Op::SetContent { id, file_size, content_hash, sha256, .. } => {
                     if let Some(proof) = updated.get(id) {
                         *file_size = proof.after.len;
-                        *content_hash = Some(proof.hash.clone());
+                        if content::is_sha256(&proof.hash) {
+                            (*content_hash, *sha256) = (None, Some(proof.hash.clone()));
+                        } else {
+                            (*content_hash, *sha256) = (Some(proof.hash.clone()), None);
+                        }
                     }
                 }
                 Op::SetDngOrigin { id, origin: Some(origin) } => {
@@ -640,6 +647,9 @@ pub struct Session {
     /// Reading focus points for photos imported before they were read (`photo.readFocusPoints`, `focus.pump`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) focus_scan: focus_scan::FocusScan,
+    /// The upgrade of photos on the older content hash to SHA-256 (`library.upgradeContentHashes`, `contentHashes.pump`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) content_hashes: content_hashes::ContentHashes,
     /// Copied develop settings (partial JSON) for Paste.
     pub clipboard: Option<Value>,
     /// The folder on disk the [`LibrarySource::Folder`] view browses.
@@ -908,6 +918,8 @@ impl Session {
             faces: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             focus_scan: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            content_hashes: Default::default(),
             clipboard: None,
             meta_clipboard: None,
             browse: None,
@@ -1387,10 +1399,14 @@ impl Session {
                 requeue_faces |= self.faces.in_flight.contains(id);
             }
             match op {
-                Op::SetContent { id, content_hash, .. } => {
+                Op::SetContent { id, content_hash, sha256, .. } => {
                     invalidated.push((*id, true));
                     // A change to file facts alone leaves the faces from the same bytes usable.
-                    if self.catalog.photo(*id).is_none_or(|p| p.content_hash != *content_hash) {
+                    let now = content::Id::new(content_hash.as_deref(), sha256.as_deref());
+                    if self.catalog.photo(*id).is_none_or(|p| {
+                        let was = content::Id::of(p);
+                        !was.same(now) && (was.is_known() || now.is_known())
+                    }) {
                         replaced.push(*id);
                     }
                 }
@@ -1590,6 +1606,35 @@ impl Session {
         self.remember_committed_develop(changed);
         self.pending_log.push(fwd);
         applied.map(|_| ())
+    }
+
+    /// Put on record what unchanged files are known by (`fills`: [`Op::SetHashes`], from `cmd::convert::digest_ops`
+    /// or `library.upgradeContentHashes`), as bookkeeping ([`Session::apply_system`]): no undo step. No sidecar is
+    /// rewritten for it either (the hashes are never written to XMP, and auto-write looks only at ops that change
+    /// what a sidecar holds).
+    pub(crate) fn apply_digests(&mut self, fills: Vec<Op>) {
+        if !fills.is_empty()
+            && let Err(e) = self.apply_system(Op::Batch { ops: fills })
+        {
+            log::warn!("could not store SHA-256 digests: {e}");
+        }
+        self.older_hash_wanted();
+    }
+
+    /// Whether a file's older hash is taken beside its SHA-256: while the library has photos known by that hash
+    /// alone ([`lightcraft_catalog::Catalog::on_older_hash`]), which a file can be matched with by nothing else.
+    /// Asked before files are read (an import, a scan, Reload); it tells the session's probe too
+    /// ([`media::MediaCache::older_hash`]).
+    pub fn older_hash_wanted(&self) -> bool {
+        let wanted = self.catalog.on_older_hash() > 0;
+        self.media.older_hash.want(wanted);
+        wanted
+    }
+
+    /// For what compares files with the library as it is now, and may still do so after it has changed: see
+    /// [`media::OlderHash`].
+    pub(crate) fn hold_older_hash(&self) -> Option<media::OlderHashHold> {
+        self.older_hash_wanted().then(|| self.media.older_hash.hold())
     }
 
     /// Leaving photo `id` after editing it: keep its settings as an automatic version (when they

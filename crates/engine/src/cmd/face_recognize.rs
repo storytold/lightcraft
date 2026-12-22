@@ -1176,6 +1176,7 @@ mod imp {
                 width: p.width,
                 height: p.height,
                 file_size: p.file_size,
+                sha256: None,
                 content_hash: Some("raw".into()),
                 preview_only: p.preview_only.clone(),
                 preview_checked: p.preview_checked.clone(),
@@ -1190,6 +1191,7 @@ mod imp {
                 width: p.width,
                 height: p.height,
                 file_size: p.file_size + 1000,
+                sha256: p.sha256.clone(),
                 content_hash: p.content_hash.clone(),
                 preview_only: p.preview_only.clone(),
                 preview_checked: p.preview_checked.clone(),
@@ -1220,6 +1222,7 @@ mod imp {
                 height,
                 file_size: 1234,
                 content_hash: Some("edited".into()),
+                sha256: None,
                 preview_only: None,
                 preview_checked: String::new(),
             };

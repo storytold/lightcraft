@@ -51,6 +51,7 @@ impl Lib {
             width: p.width,
             height: p.height,
             file_size: p.file_size,
+            sha256: p.sha256.clone(),
             content_hash: p.content_hash.clone(),
             preview_checked: p.preview_stamp(&flag),
             preview_only: flag,
@@ -323,6 +324,7 @@ fn relink_ignores_wrong_destination_pixels_and_preserves_undo_files() {
                         width: 9,
                         height: 9,
                         file_size: 1,
+                        sha256: None,
                         content_hash: Some("changed".into()),
                         preview_only: Some("changed interpretation".into()),
                         preview_checked: "".into()
@@ -688,7 +690,7 @@ fn orf_decoder_upgrades_keep_edits_and_require_explicit_rechecking_of_current_st
         x.set_preview(true, false);
         let original = std::fs::read(&x.file).unwrap();
         let photo = x.photo();
-        let (width, height, size, hash) = (photo.width, photo.height, photo.file_size, photo.content_hash.clone());
+        let (width, height, size, sha256) = (photo.width, photo.height, photo.file_size, photo.sha256.clone());
         let supported = Arc::new(AtomicBool::new(false));
         let current = supported.clone();
         x.s.media.file_probe = Some(Arc::new(move |path| {
@@ -697,7 +699,7 @@ fn orf_decoder_upgrades_keep_edits_and_require_explicit_rechecking_of_current_st
                 width,
                 height,
                 file_size: size,
-                content_hash: hash.clone(),
+                sha256: sha256.clone(),
                 format: "ORF".into(),
                 kind: lightcraft_catalog::MediaKind::Raw,
                 preview_only: (!current.load(Ordering::SeqCst)).then(|| "previous decoder".into()),
@@ -720,6 +722,7 @@ fn orf_decoder_upgrades_keep_edits_and_require_explicit_rechecking_of_current_st
                 width: p.width,
                 height: p.height,
                 file_size: p.file_size,
+                sha256: p.sha256.clone(),
                 content_hash: p.content_hash.clone(),
                 preview_only: p.preview_only.clone(),
                 preview_checked: "0.5.0".into(),

@@ -78,8 +78,9 @@ pub struct Sought {
     /// came from another app).
     size: u64,
     /// The contents the library recorded for the photos that would be here (a virtual copy
-    /// shares its photo's file); empty when it recorded none.
-    hashes: Vec<String>,
+    /// shares its photo's file), each with its SHA-256 where the library has one; empty when it
+    /// recorded none.
+    hashes: Vec<(Option<String>, Option<String>)>,
     /// Where the photos that would be here are now, as the library has them.
     now: Vec<String>,
     /// The place is, as the library has it, the file of another photo of the folder: only its
@@ -174,9 +175,13 @@ impl Sought {
             // the photo's file has the photo's size and content (read only here, and in pieces:
             // files shared by the two folders are rare, and reading every file of a folder on a
             // network share takes hours)
+            // (the older hash is taken of the file only for a photo known by nothing else)
+            let older = self.hashes.iter().any(|(h, sha256)| h.is_some() && sha256.is_none());
             let proven = !self.hashes.is_empty()
                 && (self.size == 0 || self.size == meta.len())
-                && crate::cmd::missing::file_hash(&self.path).is_some_and(|c| self.hashes.iter().all(|h| *h == c));
+                && crate::cmd::missing::file_hash(&self.path, older).is_some_and(|c| {
+                    self.hashes.iter().all(|(h, s)| crate::cmd::missing::is_content(&c, crate::content::Id::new(h.as_deref(), s.as_deref())))
+                });
             return if proven { Seen::Same } else { Seen::Claimed };
         }
         match self.size {
@@ -367,8 +372,9 @@ fn destinations(catalog: &Catalog, from: &str, to: &str) -> Destinations {
             if f.size == 0 {
                 f.size = p.file_size;
             }
-            if let Some(h) = crate::cmd::missing::stored_hash(p).filter(|h| !f.hashes.iter().any(|x| x == h)) {
-                f.hashes.push(h.to_string());
+            let known = (crate::cmd::missing::stored_hash(p).map(str::to_string), p.sha256.clone());
+            if (known.0.is_some() || known.1.is_some()) && !f.hashes.contains(&known) {
+                f.hashes.push(known);
             }
         }
         photos.push(RelocatedPhoto { id: p.id, from: path.clone(), to: dest });

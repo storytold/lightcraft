@@ -17,6 +17,7 @@ pub mod dcp_profiles;
 pub(crate) mod denoise;
 mod develop;
 pub(crate) use develop::{paste_items, pasted, prepare_photo_for_wb_partial, preset_keeps_wb_numbers, wb_partial_names_one_field};
+mod content_hashes;
 mod edit;
 mod export;
 pub(crate) mod face_detect;
@@ -221,6 +222,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(face_detect::specs());
         v.extend(face_recognize::specs());
         v.extend(focus::specs());
+        v.extend(content_hashes::specs());
         v.extend(folder_metadata::specs());
         v.extend(activity::specs());
         v

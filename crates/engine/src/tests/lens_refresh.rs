@@ -430,6 +430,7 @@ fn reload_clears_the_lens_miss_stamp_only_when_the_file_changed() {
         height: ph.height,
         file_size: ph.file_size,
         content_hash: ph.content_hash.clone(),
+        sha256: ph.sha256.clone(),
         ..Default::default()
     };
     let (mut ops, mut changed) = (Vec::new(), Vec::new());
@@ -461,6 +462,7 @@ fn reload_clears_the_lens_miss_stamp_when_lookup_metadata_arrives_without_a_cont
         height: ph.height,
         file_size: ph.file_size,
         content_hash: ph.content_hash.clone(),
+        sha256: ph.sha256.clone(),
         ..Default::default()
     };
     info.meta.camera = "Testcam TC-1".into();
@@ -497,6 +499,7 @@ fn a_reload_that_brings_lens_data_clears_a_virtual_copys_stamp_too() {
         height: ph.height,
         file_size: ph.file_size,
         content_hash: ph.content_hash.clone(),
+        sha256: ph.sha256.clone(),
         embedded_lens: Some(lens(-0.01)),
         ..Default::default()
     };
@@ -535,6 +538,7 @@ fn a_copy_reload_that_changes_lookup_inputs_clears_a_second_copys_stamp_too() {
         height: ph.height,
         file_size: ph.file_size,
         content_hash: ph.content_hash.clone(),
+        sha256: ph.sha256.clone(),
         embedded_lens: Some(lens(-0.01)),
         ..Default::default()
     };
@@ -871,6 +875,7 @@ fn a_metadata_only_reload_clears_a_virtual_copys_lens_miss_stamp_too() {
         height: ph.height,
         file_size: ph.file_size,
         content_hash: ph.content_hash.clone(),
+        sha256: ph.sha256.clone(),
         ..Default::default()
     };
     info.meta.camera = "Testcam TC-1".into();
@@ -916,6 +921,7 @@ fn an_app_version_only_recheck_keeps_the_lens_miss_stamp() {
         height: ph.height,
         file_size: ph.file_size,
         content_hash: ph.content_hash.clone(),
+        sha256: ph.sha256.clone(),
         ..Default::default()
     };
     let results = listed.into_iter().map(|m| (m, Ok(same.clone()))).collect();
@@ -1043,6 +1049,7 @@ fn relinking_to_the_same_content_keeps_the_miss_stamp() {
             height: ph.height,
             file_size: ph.file_size,
             content_hash: ph.content_hash.clone(),
+            sha256: ph.sha256.clone(),
             embedded_lens: ph.embedded_lens.as_deref().cloned(),
             ..Default::default()
         })

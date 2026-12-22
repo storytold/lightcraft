@@ -148,6 +148,12 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
     let Transfer { path, mut info, sidecar, root, dir, how, dng, backup } = t;
     let mut input_hash = None;
     let mut placed = None;
+    let read_as = crate::import_move::Expected::of(info.sha256.as_deref(), info.content_hash.as_deref());
+    // (the same as one string: what the DNG conversion keeps and compares)
+    let read_key = crate::content::key_of(&info).map(str::to_owned);
+    // (the raw's older hash, for records that name the raw by it)
+    let read_older = info.content_hash.clone().filter(|_| info.sha256.is_some());
+    let mut input_older = None;
     let mut copy = None;
     let mut generated_dng = false;
     let mut raw_left = None;
@@ -161,11 +167,11 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
             }
             Err(e) => return PreparedItem::TransferFailed(path, e),
         },
-        How::Watched { previous, calendar } => match super::watch::copy(&path, &root, &dir, previous, info.content_hash.as_deref(), calendar) {
+        How::Watched { previous, calendar } => match super::watch::copy(&path, &root, &dir, previous, read_as.as_ref(), calendar) {
             Ok(p) => p,
             Err(e) => return PreparedItem::TransferFailed(path, e),
         },
-        How::Copy { name } => match copy_into(&dir, &path, name.as_deref(), info.content_hash.as_deref()) {
+        How::Copy { name } => match copy_into(&dir, &path, name.as_deref(), read_as.as_ref()) {
             Ok((p, file)) => {
                 // Copy as DNG may remove this raw after conversion. Ordinary transfers
                 // only need to establish that the copy holds the source bytes.
@@ -175,7 +181,7 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
                 }
                 // copy_into already verified the bytes. Bind a second readback to a
                 // stamp only for conversion. Other copies are rechecked on demand.
-                let expected = if dng { info.content_hash.as_deref() } else { None };
+                let expected = if dng { read_key.as_deref() } else { None };
                 copy = Some(CopyOutput::new(file, expected, &p));
                 p
             }
@@ -187,23 +193,25 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
         let weight = usize::try_from(info.file_size).unwrap_or(usize::MAX).saturating_mul(6);
         let _permit = crate::memory::work_gate().acquire(weight);
         use crate::cmd::convert::CopyDngError;
-        match crate::cmd::convert::write_dng_with(file_bytes, &stored, info.content_hash.as_deref()) {
+        match crate::cmd::convert::write_dng_with(file_bytes, &stored, read_key.as_deref()) {
             Ok((dng, output, file)) => {
                 // The DNG is published and verified: the photo is imported with it. The raw copy goes
                 // only while it is still the file we wrote; one that stays is reported, not failed.
                 let left = copy
                     .take()
                     .ok_or_else(|| std::io::Error::other("missing copy identity"))
-                    .and_then(|copy| copy.remove(&stored, info.content_hash.as_deref(), || true))
+                    .and_then(|copy| copy.remove(&stored, read_key.as_deref(), || true))
                     .err()
                     .map(|e| format!("could not remove the copied raw: {e}. The photo uses the DNG at {dng}"));
                 raw_left = left.map(|reason| Kept { path: stored.clone(), reason });
                 stored = dng;
-                copy = Some(CopyOutput::new(file, output.content_hash.as_deref(), &stored));
+                let output_key = crate::content::key_of(&output).map(str::to_owned);
+                copy = Some(CopyOutput::new(file, output_key.as_deref(), &stored));
                 generated_dng = true;
                 // Keep input metadata and XMP, but describe the bytes actually stored. The alias
                 // lets later imports recognise the raw without changing the DNG hash.
-                input_hash = info.content_hash.clone().filter(|h| Some(h) != output.content_hash.as_ref());
+                input_hash = read_key.clone().filter(|h| Some(h) != output_key.as_ref());
+                input_older = read_older.clone();
                 info = ProbeInfo {
                     width: output.width,
                     height: output.height,
@@ -211,11 +219,12 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
                     kind: output.kind,
                     file_size: output.file_size,
                     content_hash: output.content_hash,
+                    sha256: output.sha256,
                     preview_only: output.preview_only,
                     ..info
                 };
             }
-            Err(CopyDngError::Conversion(e)) if copy.as_ref().is_some_and(|c| c.is_current(&stored, info.content_hash.as_deref())) => {
+            Err(CopyDngError::Conversion(e)) if copy.as_ref().is_some_and(|c| c.is_current(&stored, read_key.as_deref())) => {
                 log::warn!("import {path}: copy as DNG: {e}");
             }
             Err(_) => return PreparedItem::Failed(path, format!("the copied raw at {stored} changed before conversion; it was left untouched")),
@@ -225,12 +234,15 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
     if copied {
         written.extend(crate::import_move::Written::of(Path::new(&stored)));
     }
-    let backup = backup.map(|to| back_up(&path, &stored, placed.as_ref(), &root, &to, info.content_hash.as_deref(), &mut written));
+    // (a DNG made here is not what was read of the source: it is compared byte for byte)
+    let expect = if generated_dng { None } else { read_as.as_ref() };
+    let backup = backup.map(|to| back_up(&path, &stored, placed.as_ref(), &root, &to, expect, &mut written));
     PreparedItem::Ready(Box::new(ReadyFile {
         path,
         stored,
         info,
         input_hash,
+        input_older,
         copy,
         generated_dng,
         raw_left,
@@ -255,10 +267,10 @@ fn back_up(
     placed: Option<&crate::import_move::Placed>,
     root: &Path,
     to: &Path,
-    probe_hash: Option<&str>,
+    probe_hash: Option<&crate::import_move::Expected>,
     written: &mut Vec<crate::import_move::Written>,
 ) -> Result<String, String> {
-    let expect = probe_hash.and_then(lightcraft_preview::Hash128::parse);
+    let expect = probe_hash;
     let same = |a: &Path, b: &Path| crate::import_move::compare_key(a) == crate::import_move::compare_key(b);
     let is_source = |p: &Path| {
         same(p, Path::new(source))
@@ -290,13 +302,13 @@ fn has_verified_content(path: &str, hash: Option<&str>, check: Option<&RestoreCh
     if let Some(matches) = check.and_then(|check| check.content_matches(path, hash, stamp)) {
         return matches;
     }
-    crate::cmd::missing::file_hash(path).as_deref() == Some(hash) && restore_stamp(path) == Some(stamp)
+    crate::cmd::missing::file_has(path, hash) && restore_stamp(path) == Some(stamp)
 }
 
 /// Restore follows the matching content when the old name is missing or has been reused.
 fn trashed_file_differs(photo: &Photo, hash: Option<&str>, check: Option<&RestoreCheck>) -> bool {
     let Source::File { path } = &photo.source else { return false };
-    if cfg!(target_arch = "wasm32") || hash.is_none() || crate::cmd::missing::stored_hash(photo) != hash {
+    if cfg!(target_arch = "wasm32") || hash.is_none() || crate::content::recorded(photo) != hash {
         return false;
     }
     // A changed stamp can still name the same bytes, and the catalog may have changed since preparation.
@@ -392,8 +404,8 @@ impl ImportCleanup {
                 let owner = s
                     .catalog
                     .photo(copy.owner)
-                    .filter(|p| !p.deleted && crate::cmd::missing::stored_hash(p) == copy.owner_hash.as_deref())
-                    .and_then(|photo| Some((photo.library_file()?.to_owned(), crate::cmd::missing::stored_hash(photo)?.to_owned())));
+                    .filter(|p| !p.deleted && crate::content::recorded(p) == copy.owner_hash.as_deref())
+                    .and_then(|photo| Some((photo.library_file()?.to_owned(), crate::content::recorded(photo)?.to_owned())));
                 (copy, owner)
             })
             .collect();
@@ -485,8 +497,8 @@ fn ready_duplicate(
     cleanup: &mut Vec<RedundantCopy>,
     ready: ReadyFile,
 ) -> PreparedItem {
-    let existing = ready.info.content_hash.as_ref().and_then(|h| added.get(h).copied());
-    let Some(id) = existing else { return PreparedItem::Ready(Box::new(ready)) };
+    let existing = crate::content::keys_of(&ready.info).find_map(|h| added.get(h).map(|id| (h.to_owned(), *id)));
+    let Some((found_by, id)) = existing else { return PreparedItem::Ready(Box::new(ready)) };
     let photo = s.catalog.photo(id);
     // A preceding item may already have planned this photo's replacement in the pending batch.
     let pending = restored.contains(&id);
@@ -495,7 +507,7 @@ fn ready_duplicate(
         _ => false,
     });
     let restoring = opts.on_deleted == OnDeleted::Restore && photo.is_some_and(|p| p.deleted);
-    let relocate = !pending && restoring && photo.is_some_and(|p| trashed_file_differs(p, ready.info.content_hash.as_deref(), checks.get(&id)));
+    let relocate = !pending && restoring && photo.is_some_and(|p| trashed_file_differs(p, Some(&found_by), checks.get(&id)));
     if relocate && same_path {
         return PreparedItem::Failed(ready.path, format!("the verified output at {} changed before Restore", ready.stored));
     }
@@ -514,9 +526,9 @@ fn ready_duplicate(
             cleanup.push(RedundantCopy {
                 path: ready.stored.clone(),
                 output: ready.copy,
-                hash: ready.info.content_hash.clone(),
+                hash: crate::content::key_of(&ready.info).map(str::to_owned),
                 owner: id,
-                owner_hash: ready.info.content_hash.clone(),
+                owner_hash: Some(found_by.clone()),
             });
         }
         RestoreTarget::Keep
@@ -525,7 +537,7 @@ fn ready_duplicate(
         path: if relocate { ready.stored } else { ready.path },
         existing: Some(id),
         reason: "content",
-        hash: ready.info.content_hash,
+        hash: Some(found_by),
         restore,
         file: Some(Box::new(FileFacts {
             meta: ready.info.meta,
@@ -541,13 +553,15 @@ fn ready_duplicate(
 
 fn invalid_generated_output(ready: &ReadyFile) -> bool {
     ready.generated_dng
-        && !ready.info.content_hash.as_deref().is_some_and(|hash| ready.copy.as_ref().is_some_and(|copy| copy.is_current(&ready.stored, Some(hash))))
+        && !crate::content::key_of(&ready.info).is_some_and(|hash| ready.copy.as_ref().is_some_and(|copy| copy.is_current(&ready.stored, Some(hash))))
 }
 
 fn report_unverified_dng_paths(s: &Session, report: &mut ImportReport, paths: Vec<(PhotoId, String, Option<String>)>) {
     report.failed.extend(paths.into_iter().filter_map(|(id, path, hash)| {
         let restored_here = s.catalog.photo(id).is_some_and(|photo| {
-            photo.content_hash.is_some() && photo.content_hash == hash && photo.library_file().is_some_and(|source| same_import_file(source, &path))
+            crate::content::recorded(photo).is_some()
+                && crate::content::recorded(photo) == hash.as_deref()
+                && photo.library_file().is_some_and(|source| same_import_file(source, &path))
         });
         (!restored_here).then_some((path, "this DNG could not be verified as the deleted photo's original; it was left untouched".into()))
     }));
@@ -565,9 +579,9 @@ fn replacement_is_current(path: &str, hash: Option<&str>, output: Option<&CopyOu
 
 fn restore_legacy_dng(s: &Session, photo: &Photo, check: Option<&RestoreCheck>, ops: &mut Vec<Op>) -> Option<()> {
     let Source::File { path } = &photo.source else { return None };
-    let check = check.filter(|check| check.path == *path && photo.content_hash.as_deref() == Some(check.hash.as_str()))?;
+    let check = check.filter(|check| check.path == *path && crate::content::recorded(photo) == Some(check.hash.as_str()))?;
     let info = check.legacy_dng.as_ref()?;
-    if check.stamp != restore_stamp(path) && !has_verified_content(path, info.content_hash.as_deref(), None) {
+    if check.stamp != restore_stamp(path) && !has_verified_content(path, crate::content::key_of(info), None) {
         return None;
     }
     for sibling in s.catalog.photos().filter(|p| crate::cmd::convert::shares_reload_source(p, photo)) {
@@ -579,9 +593,9 @@ fn restore_legacy_dng(s: &Session, photo: &Photo, check: Option<&RestoreCheck>, 
 fn repair_dng_facts(photo: &Photo, info: &ProbeInfo, raw_hash: &str, ops: &mut Vec<Op>) {
     ops.extend(crate::cmd::convert::content_facts_op(photo.id, photo, &info.format, info));
     if photo.copy_of.is_none()
-        && let Some(output) = &info.content_hash
+        && let Some(output) = crate::content::key_of(info)
     {
-        ops.push(Op::SetDngOrigin { id: photo.id, origin: Some(Box::new((raw_hash.to_owned(), output.clone()))) });
+        ops.push(Op::SetDngOrigin { id: photo.id, origin: Some(Box::new((raw_hash.to_owned(), output.to_owned()))) });
     }
     let camera = if info.meta.camera.is_empty() { &photo.meta.camera } else { &info.meta.camera };
     ops.extend(crate::cmd::convert::reload_wb_op(photo, info, camera, true));
@@ -611,14 +625,14 @@ fn restore_duplicate(
     let DuplicateSource { path, reason, hash, replacement } = source;
     if reason == "path" {
         if !cfg!(target_arch = "wasm32")
-            && let Some(expected) = crate::cmd::missing::stored_hash(photo)
+            && let Some(expected) = crate::content::recorded(photo)
             && !has_verified_content(path, Some(expected), check)
         {
             return Err("the file at this deleted photo's path has changed");
         }
     } else if hash.is_some() && hash == photo.imported_raw_hash() {
         let Source::File { path: stored } = &photo.source else { return Err("the converted photo has no DNG file") };
-        if !has_verified_content(stored, photo.content_hash.as_deref(), check) {
+        if !has_verified_content(stored, crate::content::recorded(photo), check) {
             return Err("the original DNG is missing or changed; the photo stays deleted");
         }
     } else if reason == "content" {
@@ -671,7 +685,10 @@ fn restore_duplicate(
                 if photo.imported_raw_hash().is_some() {
                     // The replacement is byte-identical to this family's recorded DNG.
                     let siblings = s.catalog.photos().filter(|p| {
-                        p.copy_of == Some(photo.id) && p.content_hash == photo.content_hash && crate::cmd::convert::shares_reload_source(p, photo)
+                        p.copy_of == Some(photo.id)
+                            && p.content_hash == photo.content_hash
+                            && p.sha256 == photo.sha256
+                            && crate::cmd::convert::shares_reload_source(p, photo)
                     });
                     ops.extend(siblings.map(|p| crate::cmd::missing::relink_op(p.id, path)));
                 }
@@ -685,8 +702,8 @@ fn restore_duplicate(
 fn promotion_hash<'a>(s: &'a Session, id: PhotoId, fresh: Option<&'a ProbeInfo>) -> Option<&'a str> {
     let photo = s.catalog.photo(id).filter(|p| !p.deleted)?;
     match fresh {
-        Some(info) if photo.local => info.content_hash.as_deref(),
-        _ => photo.content_hash.as_deref(),
+        Some(info) if photo.local => crate::content::key_of(info),
+        _ => crate::content::recorded(photo),
     }
 }
 
@@ -704,7 +721,7 @@ fn promote_photo(s: &Session, id: PhotoId, fresh: Option<&ProbeInfo>, ops: &mut 
 /// Record hashes a transfer can match, using the new content for browsed files that will be promoted.
 fn prepared_hashes(s: &Session, opts: &ImportOptions, items: &[PreparedItem]) -> HashMap<String, PhotoId> {
     let converted = items.iter().filter_map(|it| match it {
-        PreparedItem::Ready(r) if r.generated_dng && !opts.local => r.info.content_hash.as_deref(),
+        PreparedItem::Ready(r) if r.generated_dng && !opts.local => crate::content::key_of(&r.info),
         _ => None,
     });
     let mut hashes =
@@ -717,7 +734,7 @@ fn prepared_hashes(s: &Session, opts: &ImportOptions, items: &[PreparedItem]) ->
                 && let Some(master) = copy.copy_of.and_then(|id| s.catalog.photo(id))
                 && master.deleted
                 && master.imported_raw_hash().is_some()
-                && master.content_hash.as_ref() == Some(hash)
+                && crate::content::indexed(master) == Some(hash.as_str())
                 && crate::cmd::convert::shares_reload_source(copy, master)
             {
                 *owner = master.id;
@@ -739,8 +756,8 @@ fn fresh_replacement_targets(s: &Session, on_deleted: OnDeleted) -> (HashMap<Str
     let (mut hashes, mut paths) = (HashMap::new(), HashMap::new());
     if on_deleted == OnDeleted::Fresh {
         for photo in s.catalog.photos().filter(|p| p.deleted) {
-            if let Some(hash) = &photo.content_hash {
-                hashes.insert(hash.clone(), photo.id);
+            if let Some(hash) = crate::content::indexed(photo) {
+                hashes.insert(hash.to_owned(), photo.id);
             }
             if let Source::File { path } = &photo.source {
                 paths.insert(path.clone(), photo.id);
@@ -761,12 +778,12 @@ fn restore_regenerated(
 ) -> Option<PhotoId> {
     let input = ready.input_hash.as_ref()?;
     let id = *regenerate.get(input)?;
-    if !ready.generated_dng || restored.contains(&id) || owners.contains_key(ready.info.content_hash.as_ref()?) {
+    if !ready.generated_dng || restored.contains(&id) || owners.contains_key(crate::content::key_of(&ready.info)?) {
         return None;
     }
     let photo = s.catalog.photo(id)?;
     let Source::File { path: old } = &photo.source else { return None };
-    if !photo.deleted || !photo.format.eq_ignore_ascii_case("DNG") || crate::cmd::missing::stored_hash(photo) != Some(input) {
+    if !photo.deleted || !photo.format.eq_ignore_ascii_case("DNG") || crate::content::recorded(photo).and_then(|h| regenerate.get(h)) != Some(&id) {
         return None;
     }
     if !same_import_file(old, &ready.stored) && !std::fs::metadata(old).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
@@ -784,30 +801,29 @@ fn restore_regenerated(
 /// Convert to DNG can embed edits that Copy as DNG omits. If the outputs differ,
 /// the verified raw alias may still restore the original DNG, never replace it.
 fn restore_by_origin(s: &Session, ready: ReadyFile, id: PhotoId, cleanup: &mut Vec<RedundantCopy>, check: Option<&RestoreCheck>) -> PreparedItem {
-    let Some(raw) = ready.input_hash.or_else(|| ready.info.content_hash.clone()).filter(|hash| {
-        s.catalog.photo(id).is_some_and(|photo| {
-            photo.deleted
-                && photo.imported_raw_hash() == Some(hash.as_str())
-                && !trashed_file_differs(photo, crate::cmd::missing::stored_hash(photo), check)
-        })
-    }) else {
+    let owner_hash = s.catalog.photo(id).and_then(|p| crate::content::recorded(p)).map(str::to_owned);
+    let output_key = crate::content::key_of(&ready.info).map(str::to_owned);
+    // (the raw by either of its hashes: the record may name it by the older one)
+    let raw =
+        [ready.input_hash, ready.input_older].into_iter().flatten().chain(crate::content::keys_of(&ready.info).map(str::to_owned)).find(|hash| {
+            s.catalog.photo(id).is_some_and(|photo| {
+                photo.deleted
+                    && photo.imported_raw_hash() == Some(hash.as_str())
+                    && !trashed_file_differs(photo, crate::content::recorded(photo), check)
+            })
+        });
+    let Some(raw) = raw else {
         return PreparedItem::Failed(ready.path, format!("the DNG could not be restored; the copy at {} was kept", ready.stored));
     };
-    cleanup.push(RedundantCopy {
-        path: ready.stored,
-        output: ready.copy,
-        hash: ready.info.content_hash,
-        owner: id,
-        owner_hash: s.catalog.photo(id).and_then(|photo| crate::cmd::missing::stored_hash(photo)).map(str::to_owned),
-    });
+    cleanup.push(RedundantCopy { path: ready.stored, output: ready.copy, hash: output_key, owner: id, owner_hash });
     PreparedItem::Duplicate { path: ready.path, existing: Some(id), reason: "content", hash: Some(raw), restore: RestoreTarget::Keep, file: None }
 }
 
 fn existing_hashes(s: &Session) -> HashMap<String, PhotoId> {
     let mut index = HashMap::new();
     for photo in s.catalog.photos().filter(|p| !p.local) {
-        if let Some(hash) = &photo.content_hash {
-            index.entry(hash.clone()).or_insert(photo.id);
+        if let Some(hash) = crate::content::indexed(photo) {
+            index.entry(hash.to_owned()).or_insert(photo.id);
         }
     }
     index
@@ -858,13 +874,15 @@ impl TransferBatch<'_> {
                 if let Some(id) = restore_regenerated(s, &r, self.regenerate, &self.owners, &self.restored, ops) {
                     self.restored.insert(id);
                     report.restored.push(id.0);
-                    self.owners.extend(r.info.content_hash.into_iter().chain(r.input_hash).map(|h| (h, id)));
+                    let output = crate::content::key_of(&r.info).map(str::to_owned);
+                    self.owners.extend(output.into_iter().chain(r.input_hash).map(|h| (h, id)));
                     note_backup(report, &path, &stored, backup);
                     return None;
                 }
-                let origin = r.input_hash.as_ref().or(r.info.content_hash.as_ref()).and_then(|h| self.regenerate.get(h));
+                let raw = r.input_hash.iter().chain(&r.input_older).map(String::as_str);
+                let origin = raw.chain(crate::content::keys_of(&r.info)).find_map(|h| self.regenerate.get(h));
                 let item = if let Some(id) = origin
-                    && (!r.generated_dng || r.info.content_hash.as_ref().and_then(|h| self.owners.get(h)) != Some(id))
+                    && (!r.generated_dng || crate::content::key_of(&r.info).and_then(|h| self.owners.get(h)) != Some(id))
                 {
                     restore_by_origin(s, *r, *id, &mut self.cleanup, self.checks.get(id))
                 } else {
@@ -974,7 +992,9 @@ pub fn commit_batch(
                 note_no_backup_in_place(s, opts, id, &mut report);
                 // "Import as new": a trashed photo with the same content is replaced, as for a new file
                 let content = promotion_hash(s, id, fresh.as_deref());
-                if let Some(old) = content.and_then(|h| trash_hash.get(h))
+                // (a file read just now may also be a trashed photo's by its other hash)
+                let read = fresh.as_deref().filter(|_| content.is_some()).into_iter().flat_map(crate::content::keys_of);
+                if let Some(old) = content.into_iter().chain(read).find_map(|h| trash_hash.get(h))
                     && purged.insert(*old)
                 {
                     purge.push(*old);
@@ -1020,17 +1040,19 @@ pub fn commit_batch(
             PreparedItem::Cancelled => {}
             PreparedItem::Kept(k) => report.kept.push(k),
             PreparedItem::Ready(r) => {
-                let ReadyFile { path, stored, info, input_hash, sidecar, placed: pl, backup, auto_read, scan, .. } = *r;
+                let ReadyFile { path, stored, info, input_hash, input_older, sidecar, placed: pl, backup, auto_read, scan, .. } = *r;
                 // (whether the file's own sidecar states a white balance, asked before `start_from_file` takes it)
                 let sidecar_wb = sidecar.as_ref().is_some_and(|sc| sc.names_wb());
                 let sidecar_auto = sidecar.as_ref().is_some_and(|sc| sc.selects_auto_alone());
                 let backed_up = note_backup(&mut report, &path, &stored, backup);
                 placed.extend(pl.map(|p| (p, backed_up)));
                 let id = s.catalog.alloc_photo_id();
-                for h in info.content_hash.iter().chain(&input_hash) {
-                    batch.owners.insert(h.clone(), id);
+                for h in crate::content::key_of(&info).into_iter().chain(input_hash.as_deref()) {
+                    batch.owners.insert(h.to_owned(), id);
                 }
-                for old in info.content_hash.iter().chain(&input_hash).filter_map(|h| trash_hash.get(h)).chain(trash_path.get(&stored)) {
+                let aliases = input_hash.iter().chain(&input_older).map(String::as_str);
+                let trashed = crate::content::keys_of(&info).chain(aliases).filter_map(|h| trash_hash.get(h));
+                for old in trashed.chain(trash_path.get(&stored)) {
                     if purged.insert(*old) {
                         purge.push(*old);
                     }
@@ -1041,8 +1063,11 @@ pub fn commit_batch(
                 p.kind = info.kind;
                 p.file_size = info.file_size;
                 p.as_shot_wb = info.as_shot_wb;
-                p.dng_origin = input_hash.zip(info.content_hash.clone()).map(Box::new);
-                p.content_hash = info.content_hash;
+                p.dng_origin = input_hash.zip(crate::content::key_of(&info).map(str::to_owned)).map(Box::new);
+                // (known by its SHA-256: the older hash, taken to match the file with photos that have no other, is not
+                // kept for it; a probe that takes no SHA-256 leaves the hash it gives)
+                p.content_hash = info.content_hash.filter(|_| info.sha256.is_none());
+                p.sha256 = info.sha256;
                 p.embedded_lens = info.embedded_lens.map(Box::new);
                 p.proraw_local_tone = info.proraw_local_tone;
                 p.set_preview_only(info.preview_only.clone());
@@ -1498,7 +1523,7 @@ mod tests {
         let report = crate::import::import_with(&mut s, std::slice::from_ref(&original), &opts).unwrap();
         let id = PhotoId(report.imported[0]);
         s.catalog.apply(Op::SetDeleted { id, deleted: true }).unwrap();
-        let hash = s.catalog.photo(id).unwrap().content_hash.clone().unwrap();
+        let hash = s.catalog.photo(id).unwrap().sha256.clone().unwrap();
         std::fs::write(&original, b"a different file now occupies this path").unwrap();
 
         let mut job = crate::import::ImportJob::new(&mut s, opts.clone()).unwrap();
@@ -1672,6 +1697,7 @@ mod tests {
                     path: path.to_string_lossy().into(),
                     stored: stored.to_string_lossy().into(),
                     info: info.clone(),
+                    input_older: None,
                     input_hash,
                     generated_dng,
                     raw_left: None,

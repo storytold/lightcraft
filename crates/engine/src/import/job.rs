@@ -54,6 +54,8 @@ pub struct ImportJob {
     restore_sources: HashMap<PhotoId, RestoreSource>,
     restore_index: Option<std::sync::Arc<RestorePaths>>,
     pub(super) probe: Option<crate::media::FileProbe>,
+    /// Held for as long as the job lives.
+    _older_hash: Option<crate::media::OlderHashHold>,
     file_bytes: Option<crate::merge::ByteReader>,
     /// Probes from a preceding scan (not read again).
     pub(super) cache: HashMap<String, ProbeInfo>,
@@ -464,7 +466,10 @@ pub(crate) fn copy_path_stamp(path: &str) -> Option<RestoreStamp> {
 fn verified_bytes(file: &std::fs::File, stamp: RestoreStamp, hash: &str) -> bool {
     use std::io::Read;
     let file_stamp = || file.metadata().ok().and_then(RestoreStamp::from_metadata);
-    file_stamp() == Some(stamp) && crate::cmd::missing::hash_reader(file.take(stamp.len)).as_deref() == Some(hash) && file_stamp() == Some(stamp)
+    file_stamp() == Some(stamp)
+        && crate::cmd::missing::hash_reader(file.take(stamp.len), !crate::content::is_sha256(hash))
+            .is_some_and(|read| crate::cmd::missing::is_content(&read, crate::content::Id::of_key(hash)))
+        && file_stamp() == Some(stamp)
 }
 
 #[derive(Debug)]
@@ -513,6 +518,8 @@ pub(super) struct ReadyFile {
     /// Copy as DNG keeps the input identity for later duplicate lookups. In
     /// Fresh mode it also picks the trashed photos of the input raw that the import replaces.
     pub(super) input_hash: Option<String>,
+    /// The input raw's older hash, when it was taken: a record made before SHA-256s were kept names the raw by it.
+    pub(super) input_older: Option<String>,
     pub(super) copy: Option<CopyOutput>,
     pub(super) generated_dng: bool,
     /// Copy as DNG: the copied raw that stays beside the DNG, with why (the report keeps it).
@@ -608,8 +615,8 @@ impl Prepared {
             if let Source::File { path } = &photo.source {
                 paths.insert(normalize_import_path(path), photo.id);
             }
-            if let Some(hash) = &photo.content_hash {
-                hashes.insert(hash.clone(), photo.id);
+            if let Some(hash) = crate::content::indexed(photo) {
+                hashes.insert(hash.to_owned(), photo.id);
             }
         }
         let mut items = Vec::with_capacity(self.items.len());
@@ -618,11 +625,26 @@ impl Prepared {
                 items.push(item);
                 continue;
             };
-            let ReadyFile { path, stored, info, input_hash, copy, generated_dng, raw_left, sidecar, placed, backup, written, auto_read, scan } =
-                *ready;
+            let ReadyFile {
+                path,
+                stored,
+                info,
+                input_hash,
+                input_older,
+                copy,
+                generated_dng,
+                raw_left,
+                sidecar,
+                placed,
+                backup,
+                written,
+                auto_read,
+                scan,
+            } = *ready;
             let existing_path = paths.get(&normalize_import_path(&stored)).copied().or_else(|| paths.get(&normalize_import_path(&path)).copied());
-            let existing_hash = info.content_hash.iter().chain(&input_hash).find_map(|hash| hashes.get(hash).copied());
-            if let Some(existing) = existing_path.or(existing_hash) {
+            let aliases = input_hash.iter().chain(&input_older).map(String::as_str);
+            let existing_hash = crate::content::keys_of(&info).chain(aliases).find_map(|hash| hashes.get(hash).map(|id| (hash.to_owned(), *id)));
+            if let Some(existing) = existing_path.or(existing_hash.as_ref().map(|(_, id)| *id)) {
                 if let Some(placed) = &placed {
                     crate::import_move::rollback(placed);
                 }
@@ -630,7 +652,7 @@ impl Prepared {
                     path,
                     existing: Some(existing),
                     reason: if existing_path.is_some() { "path" } else { "content" },
-                    hash: info.content_hash,
+                    hash: existing_hash.map(|(hash, _)| hash).or_else(|| crate::content::key_of(&info).map(str::to_owned)),
                     restore: RestoreTarget::Decide { format: Some(info.format) },
                     file: Some(Box::new(FileFacts {
                         meta: info.meta,
@@ -648,6 +670,7 @@ impl Prepared {
                     stored,
                     info,
                     input_hash,
+                    input_older,
                     copy,
                     generated_dng,
                     raw_left,
@@ -723,7 +746,12 @@ pub(crate) fn check_dng_redo(path: String, hash: String, image: &crate::cmd::con
         if raw.format != lightcraft_raw::RawFormat::Dng || crate::cmd::convert::DngImage::of(&raw) != *image {
             return None;
         }
-        lightcraft_preview::hash_bytes(&bytes).to_string()
+        // (named by the same kind of hash as the record it replaces the bytes of)
+        let read = lightcraft_preview::content_id(&bytes, !crate::content::is_sha256(&checked.hash));
+        match read.legacy {
+            Some(older) if !crate::content::is_sha256(&checked.hash) => older.to_string(),
+            _ => read.sha256,
+        }
     };
     (copy_path_stamp(&checked.path) == Some(before)).then_some((before, checked, actual))
 }
@@ -737,7 +765,9 @@ fn check_file(path: String, hash: String) -> RestoreCheck {
     let stamp = restore_stamp(&path);
     #[cfg(windows)]
     let stamp = stamp.filter(|_| read_guard.is_some());
-    let content_matches = stamp.and_then(|_| crate::cmd::missing::file_hash(&path)).map(|actual| actual == hash);
+    let content_matches = stamp
+        .and_then(|_| crate::cmd::missing::file_hash(&path, !crate::content::is_sha256(&hash)))
+        .map(|actual| crate::cmd::missing::is_content(&actual, crate::content::Id::of_key(&hash)));
     let stamp = stamp.filter(|stamp| content_matches.is_some() && restore_stamp(&path) == Some(*stamp));
     RestoreCheck {
         path,
@@ -849,7 +879,8 @@ fn probe_legacy_dng(path: &str, input: &str, hash: &str) -> Option<ProbeInfo> {
     let weight = usize::try_from(input_len.saturating_add(dng_len)).unwrap_or(usize::MAX).saturating_mul(6);
     let _permit = crate::memory::work_gate().acquire(weight);
     let bytes = read_regular(input, MAX_MEDIA_BYTES).ok()?;
-    if lightcraft_preview::hash_bytes(&bytes).to_string() != hash {
+    let read = lightcraft_preview::content_id(&bytes, !crate::content::is_sha256(hash));
+    if !crate::cmd::missing::is_content(&read, crate::content::Id::of_key(hash)) {
         return None;
     }
     let mut source = lightcraft_raw::decode(&bytes).ok()?;
@@ -865,7 +896,7 @@ fn probe_legacy_dng(path: &str, input: &str, hash: &str) -> Option<ProbeInfo> {
         return None;
     }
     drop((source, dng));
-    crate::files::probe_bytes(path, &bytes).ok()
+    crate::files::probe_bytes(path, &bytes, false).ok()
 }
 
 fn import_sidecar(
@@ -957,6 +988,9 @@ impl ImportJob {
             by_hash: HashMap::new(),
             restore_sources: HashMap::new(),
             restore_index: None,
+            // (the older hash is taken with the SHA-256 while the library this job compares with has photos known by
+            // it alone, also after an upgrade has given them their SHA-256)
+            _older_hash: s.hold_older_hash(),
             probe: s.media.file_probe.clone(),
             file_bytes: s.media.file_bytes.clone(),
             cache: std::mem::take(&mut s.import_probes),
@@ -1045,26 +1079,26 @@ impl ImportJob {
                 continue;
             }
             if let Source::File { path } = &p.source {
-                self.by_path.insert(path.clone(), (p.id, p.local, p.content_hash.clone()));
+                self.by_path.insert(path.clone(), (p.id, p.local, crate::content::recorded(p).map(str::to_owned)));
                 if p.local {
                     self.local_files.insert(path.clone(), (p.file_size, p.format.clone()));
                 }
             }
             // (a copy that was only browsed in Local isn't in the library)
             if !p.local
-                && let Some(h) = &p.content_hash
+                && let Some(h) = crate::content::indexed(p)
             {
                 if let Some(raw) = p.imported_raw_hash() {
                     self.by_hash.entry(raw.to_owned()).or_insert(Some(p.id));
                 }
                 // Restoring a deleted master updates its same-source virtual copies too.
                 if !p.copy_of.is_some_and(|id| self.restore_sources.contains_key(&id) && self.by_hash.get(h) == Some(&Some(id))) {
-                    self.by_hash.insert(h.clone(), Some(p.id));
+                    self.by_hash.insert(h.to_owned(), Some(p.id));
                 }
                 if p.deleted
                     && self.opts.on_deleted == OnDeleted::Restore
                     && let Source::File { path } = &p.source
-                    && let Some(hash) = crate::cmd::missing::stored_hash(p)
+                    && let Some(hash) = crate::content::recorded(p)
                 {
                     // (the file's own hash: a Duplicate's stored hash carries a `:dup<id>` suffix its file doesn't)
                     self.restore_sources.insert(p.id, RestoreSource { path: path.clone(), hash: hash.to_owned(), format: p.format.clone() });
@@ -1211,7 +1245,7 @@ impl ImportJob {
         let known: std::collections::HashSet<&str> = todo
             .iter()
             .zip(&probed)
-            .filter(|(_, p)| skipped && p.as_ref().is_ok_and(|i| i.content_hash.as_ref().is_some_and(|h| self.by_hash.contains_key(h))))
+            .filter(|(_, p)| skipped && p.as_ref().is_ok_and(|i| crate::content::keys_of(i).any(|h| self.by_hash.contains_key(h))))
             .map(|(f, _)| f.as_str())
             .collect();
         let mut found =
@@ -1239,11 +1273,11 @@ impl ImportJob {
             if !opts.local
                 && let Some((id, _, _)) = self.by_path.get(&path)
                 && let Some(source) = self.restore_sources.get(id)
-                && info.content_hash.as_deref() != Some(&source.hash)
+                && !crate::content::file_is(&info, &source.hash)
             {
                 self.done.fetch_add(1, Relaxed);
                 let item = if source.format.eq_ignore_ascii_case("DNG") && info.format.eq_ignore_ascii_case("DNG") {
-                    PreparedItem::UnverifiedDngPath { id: *id, path, hash: info.content_hash }
+                    PreparedItem::UnverifiedDngPath { id: *id, path, hash: crate::content::key_of(&info).map(str::to_owned) }
                 } else {
                     PreparedItem::Failed(path, "the file at this deleted photo's path has changed".into())
                 };
@@ -1251,10 +1285,7 @@ impl ImportJob {
                 continue;
             }
             // a copy of a file whose transfer is still pending: a duplicate only if that one succeeds
-            if !opts.local
-                && let Some(h) = &info.content_hash
-                && plan.pending_hashes.contains(h)
-            {
+            if !opts.local && crate::content::keys_of(&info).any(|h| plan.pending_hashes.contains(h)) {
                 self.run_plan(&mut plan, &mut out, cancel);
                 if cancel.load(Relaxed) {
                     out.cut_short = true;
@@ -1266,11 +1297,13 @@ impl ImportJob {
             // (a deleted photo's own file that still holds its bytes is that photo's, even when another
             // photo has the same content: a Duplicate's file has its original's hash)
             let own_deleted = self.by_path.get(&path).filter(|_| !opts.local).and_then(|(id, _, _)| {
-                self.restore_sources.get(id).filter(|source| info.content_hash.as_deref() == Some(source.hash.as_str())).map(|_| *id)
+                self.restore_sources
+                    .get(id)
+                    .filter(|source| crate::content::file_is(&info, &source.hash))
+                    .map(|source| (source.hash.clone(), Some(*id)))
             });
-            let mut duplicate_of = info.content_hash.as_ref().filter(|_| !opts.local).and_then(|h| match own_deleted {
-                Some(id) => Some((h.clone(), Some(id))),
-                None => self.by_hash.get(h).map(|existing| (h.clone(), *existing)),
+            let mut duplicate_of = own_deleted.or_else(|| {
+                crate::content::keys_of(&info).filter(|_| !opts.local).find_map(|h| self.by_hash.get(h).map(|existing| (h.to_owned(), *existing)))
             });
             // Only a transfer can regenerate a missing DNG. A Local promotion or in-place Add
             // keeps the duplicate match so Restore must verify the old DNG or report a failure.
@@ -1303,7 +1336,9 @@ impl ImportJob {
                     out.restore_checks.insert(*id, check);
                 }
                 if regenerate {
+                    // (under each hash of the raw: the conversion names it by its SHA-256, an old record by the other)
                     out.regenerate.insert(hash.clone(), *id);
+                    out.regenerate.extend(crate::content::keys_of(&info).map(|h| (h.to_owned(), *id)));
                     duplicate_of = None;
                 }
             }
@@ -1312,10 +1347,9 @@ impl ImportJob {
             if duplicate_of.is_none()
                 && let Some(id) = changed.remove(&path)
             {
-                if let Some(h) = &info.content_hash {
-                    self.by_hash.insert(h.clone(), Some(id));
-                }
-                self.by_path.insert(path, (id, false, info.content_hash.clone()));
+                let key = crate::content::key_of(&info).map(str::to_owned);
+                self.by_hash.extend(key.clone().map(|h| (h, Some(id))));
+                self.by_path.insert(path, (id, false, key));
                 self.done.fetch_add(1, Relaxed);
                 plan.slots.push(Slot::Item(PreparedItem::Promote(id, Some(Box::new(info)))));
                 continue;
@@ -1403,7 +1437,7 @@ impl ImportJob {
                     plan.slots.push(Slot::Transfer);
                     // (transfers of one folder and name family can take each other's names, so they never run together)
                     plan.pending_families.insert(family);
-                    plan.pending_hashes.extend(info.content_hash.clone());
+                    plan.pending_hashes.extend(crate::content::keys_of(&info).map(str::to_owned));
                     plan.transfers.push(Transfer { path, info, sidecar, root, dir, how, dng, backup });
                     continue;
                 }
@@ -1414,9 +1448,7 @@ impl ImportJob {
                 }
                 _ => path.clone(),
             };
-            if let Some(h) = &info.content_hash {
-                self.by_hash.insert(h.clone(), None);
-            }
+            self.by_hash.extend(crate::content::key_of(&info).map(|h| (h.to_owned(), None)));
             self.done.fetch_add(1, Relaxed);
             // (a file already inside the destination or the library is added where it is: nothing was copied to back up)
             let backup = self
@@ -1428,6 +1460,7 @@ impl ImportJob {
                 stored,
                 info,
                 input_hash: None,
+                input_older: None,
                 copy: None,
                 generated_dng: false,
                 raw_left: None,
@@ -1460,7 +1493,7 @@ impl ImportJob {
             .items
             .iter()
             .filter_map(|item| match item {
-                PreparedItem::Ready(r) => r.info.content_hash.as_deref(),
+                PreparedItem::Ready(r) => crate::content::key_of(&r.info),
                 _ => None,
             })
             .collect();
@@ -1514,7 +1547,7 @@ impl ImportJob {
             .items
             .iter()
             .filter_map(|item| match item {
-                PreparedItem::Ready(r) if r.generated_dng => r.info.content_hash.as_ref(),
+                PreparedItem::Ready(r) if r.generated_dng => crate::content::key_of(&r.info),
                 _ => None,
             })
             .collect();
@@ -1526,7 +1559,7 @@ impl ImportJob {
             .iter()
             .filter_map(|(path, (id, _, hash))| {
                 let hash = hash.as_ref()?;
-                hashes.contains(hash).then_some((*id, (path, hash)))
+                hashes.contains(hash.as_str()).then_some((*id, (path, hash)))
             })
             .collect();
         let mut skipped = std::collections::HashSet::new();
@@ -1563,8 +1596,9 @@ impl ImportJob {
                     format.as_ref().map(|format| (path.clone(), format.clone())),
                 ),
                 PreparedItem::Ready(r) => {
-                    let origin = r.input_hash.as_ref().or(r.info.content_hash.as_ref()).and_then(|hash| out.regenerate.get(hash).copied());
-                    (origin.or_else(|| r.info.content_hash.as_ref().and_then(|hash| self.by_hash.get(hash).copied().flatten())), None)
+                    let key = crate::content::key_of(&r.info);
+                    let origin = r.input_hash.as_deref().or(key).and_then(|hash| out.regenerate.get(hash).copied());
+                    (origin.or_else(|| key.and_then(|hash| self.by_hash.get(hash).copied().flatten())), None)
                 }
                 _ => (None, None),
             };
@@ -1646,8 +1680,8 @@ impl ImportJob {
                 },
             };
             if let PreparedItem::Ready(r) = &item {
-                for h in r.info.content_hash.iter().chain(&r.input_hash) {
-                    self.by_hash.entry(h.clone()).or_insert(None);
+                for h in crate::content::key_of(&r.info).into_iter().chain(r.input_hash.as_deref()) {
+                    self.by_hash.entry(h.to_owned()).or_insert(None);
                 }
             }
             out.items.push(item);

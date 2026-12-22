@@ -182,8 +182,12 @@ fn ext_upper(name: &str) -> String {
 /// raws are described from their headers ([`lightcraft_raw::probe_info`]), other images too
 /// ([`lightcraft_codecs::read_header`], which refuses truncated files but can't see damage inside
 /// compressed data that is all there: such a file imports and shows as unreadable when rendered).
-pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
-    let content_hash = Some(lightcraft_preview::hash_bytes(bytes).to_string());
+///
+/// `older_hash`: take the file's older hash too, in the pass that takes its SHA-256 (while the library has photos
+/// known by that hash alone: [`crate::Session::older_hash_wanted`]).
+pub fn probe_bytes(name: &str, bytes: &[u8], older_hash: bool) -> Result<ProbeInfo, String> {
+    let content = lightcraft_preview::content_id(bytes, older_hash);
+    let (content_hash, sha256) = (content.legacy.map(|h| h.to_string()), Some(content.sha256));
     let m = lightcraft_meta::extract(bytes);
     let (meta, captured) = meta_of(&m);
     let xmp = embedded_or_exif_xmp(bytes, &m);
@@ -211,6 +215,7 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
                     focal_length_35mm: m.focal_length_35mm,
                     as_shot_wb: None,
                     content_hash,
+                    sha256,
                     xmp,
                     orientation: m.orientation,
                     stated_orientation: lightcraft_meta::exif_orientation(bytes),
@@ -250,6 +255,7 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
             focal_length_35mm: m.focal_length_35mm,
             as_shot_wb,
             content_hash,
+            sha256,
             xmp,
             orientation: Some(raw.orientation),
             stated_orientation: Some(raw.orientation),
@@ -303,6 +309,7 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
         focal_length_35mm: m.focal_length_35mm,
         as_shot_wb: None,
         content_hash,
+        sha256,
         embedded_lens: None,
         proraw_local_tone: false,
         camera_detail: None,

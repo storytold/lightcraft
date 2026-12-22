@@ -182,6 +182,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "file.findMissing",
             "file.findMissingOnOtherDrives",
             "library.compact",
+            "library.upgradeContentHashes",
             "---",
             "dialog.newAlbum",
             "dialog.newFolder",

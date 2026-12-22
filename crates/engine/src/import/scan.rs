@@ -16,6 +16,8 @@ pub struct ScanInput {
     cache: HashMap<String, ProbeInfo>,
     /// The folders the scan listed, for the import that follows.
     listed: ListedFolders,
+    /// Held for as long as the snapshot is compared with.
+    _older_hash: Option<crate::media::OlderHashHold>,
 }
 
 /// The library's photos of `files`: path → (photo, its summary as a candidate that is there
@@ -46,14 +48,14 @@ pub(super) fn library_files(library: &lightcraft_catalog::Catalog, files: &[Stri
                 local: p.local && !p.deleted,
                 ..Default::default()
             };
-            by_path.insert(PathBuf::from(path), (p.id, c, p.content_hash.clone()));
+            by_path.insert(PathBuf::from(path), (p.id, c, crate::content::recorded(p).map(str::to_owned)));
         }
     }
     by_path
 }
 
-/// Which photo of the library has each of the contents `hashes` (the later one where several
-/// have it). One pass over the library, and an entry only for a content that was asked about.
+/// Which photo of the library has each of the contents `hashes` (each a SHA-256 or an older hash; the later one where
+/// several have it). One pass over the library, and an entry only for a content that was asked about.
 pub(super) fn library_hashes<'a>(
     photos: impl Iterator<Item = &'a std::sync::Arc<Photo>>,
     hashes: impl Iterator<Item = &'a str>,
@@ -69,10 +71,11 @@ pub(super) fn library_hashes<'a>(
         {
             by_hash.entry(raw.to_owned()).or_insert(p.id);
         }
-        if let Some(h) = &p.content_hash
-            && wanted.contains(h.as_str())
+        // (by the SHA-256, or by the older hash of a photo that has no other, #5232)
+        if let Some(h) = crate::content::indexed(p)
+            && wanted.contains(h)
         {
-            by_hash.insert(h.clone(), p.id);
+            by_hash.insert(h.to_owned(), p.id);
         }
     }
     by_hash
@@ -111,6 +114,8 @@ impl ScanInput {
         // millions of photos. The scan looks up what it finds)
         let library = std::sync::Arc::new(s.catalog.clone());
         let input = ScanInput {
+            // (held with the snapshot above: an upgrade that finishes meanwhile leaves this scan comparing with it)
+            _older_hash: s.hold_older_hash(),
             probe: s.media.file_probe.clone(),
             skip,
             library,
@@ -424,7 +429,7 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
     let probed_hashes = probes
         .values()
         .filter_map(|r| r.as_ref().ok())
-        .filter_map(|info| info.content_hash.as_deref())
+        .flat_map(crate::content::keys_of)
         // (and the browsed files the library has by path: they are offered unless it has the content too)
         .chain(by_path.values().filter(|(_, c, _)| c.local).filter_map(|(_, _, h)| h.as_deref()));
     let mut seen_hash: HashMap<String, Option<u64>> =
@@ -441,10 +446,10 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
                 && photo.deleted
                 && !photo.local
                 && !c.local
-                && let Some(recorded) = crate::cmd::missing::stored_hash(photo)
+                && let Some(recorded) = crate::content::recorded(photo)
             {
                 c.restore_refused = match probes.get(&f) {
-                    Some(Ok(info)) if info.content_hash.as_deref() == Some(recorded) => None,
+                    Some(Ok(info)) if crate::content::file_is(info, recorded) => None,
                     Some(Ok(info)) if photo.format.eq_ignore_ascii_case("DNG") && info.format.eq_ignore_ascii_case("DNG") => {
                         Some("this DNG could not be verified as the deleted photo's original".into())
                     }
@@ -466,7 +471,7 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
             if c.local
                 && let Some(h) = hash
             {
-                match seen_hash.get(h) {
+                match seen_hash.get(h.as_str()) {
                     Some(existing) => {
                         c.duplicate = Some("content".into());
                         c.existing = *existing;
@@ -492,19 +497,19 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
                 c.date_from_file = c.captured.is_none() && info.file_modified.is_some();
                 c.captured = c.captured.or_else(|| info.file_modified.clone());
                 c.preview_only = info.preview_only.clone();
-                if let Some(h) = &info.content_hash {
-                    match seen_hash.get(h) {
-                        Some(existing) => {
+                if let Some(h) = crate::content::key_of(&info) {
+                    match crate::content::keys_of(&info).find_map(|k| seen_hash.get(k).map(|existing| (k, *existing))) {
+                        Some((found_by, existing)) => {
                             c.duplicate = Some("content".into());
-                            c.existing = *existing;
+                            c.existing = existing;
                             // (the first copy of a browsed photo that is a file of its own stands in for it when
                             // copying leaves the browsed one out: said once per content; a browsed file doesn't)
                             if existing.is_none() && !replaced.contains_key(Path::new(&f)) {
-                                c.browsed_twin = browsed_first.remove(h);
+                                c.browsed_twin = browsed_first.remove(found_by);
                             }
                         }
                         None => {
-                            seen_hash.insert(h.clone(), None);
+                            seen_hash.insert(h.to_owned(), None);
                         }
                     }
                 }
@@ -514,8 +519,8 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
                     c.local = true;
                     if c.duplicate.is_none() {
                         c.existing = Some(id.0);
-                        if let Some(h) = &info.content_hash {
-                            browsed_first.insert(h.clone(), f.clone());
+                        if let Some(h) = crate::content::key_of(&info).map(str::to_owned) {
+                            browsed_first.insert(h, f.clone());
                         }
                     }
                 }

@@ -1321,7 +1321,11 @@ pub(super) fn orf_upgrade(
         let previous = crate::smart::PreviewPath::new(&dir, &photo);
         let mut sensor = (*photo).clone();
         sensor.preview_only = None;
-        sensor.content_hash.clone_from(&info.content_hash);
+        // (named as the recheck will record it: the same content keeps its name)
+        if crate::content::same_content(&photo, info) != Some(true) {
+            sensor.content_hash = info.content_hash.clone().filter(|_| info.sha256.is_none());
+            sensor.sha256.clone_from(&info.sha256);
+        }
         sensor.file_size = info.file_size;
         let path = crate::smart::PreviewPath::new(&dir, &sensor);
         let job = SmartJob { refresh_only: false, id, path, source: Some(source), ages: Ages::of(&sensor), availability };
@@ -1430,7 +1434,7 @@ fn smart_jobs(
                 // is offline, when it is the only copy — the sync is small next to the decode
                 let original = source.ok_or_else(|| "original unavailable; reconnect it and use Build Smart Previews".to_string()).and_then(|s| {
                     let Some((_, info)) = upgrade else { return s.load_source() };
-                    let (crate::media::SourceRef::File { path, .. }, Some(hash)) = (&s, info.content_hash.as_deref()) else {
+                    let (crate::media::SourceRef::File { path, .. }, Some(hash)) = (&s, crate::content::key_of(info)) else {
                         return Err("cannot verify the probed original; recheck the photo".into());
                     };
                     crate::import::with_verified_source(path, hash, || s.load_source())
@@ -1598,6 +1602,7 @@ fn pending_discard_retains_the_proxy_an_unselected_photo_regains_on_undo() {
             width: copy.width,
             height: copy.height,
             file_size: copy.file_size,
+            sha256: copy.sha256,
             content_hash: copy.content_hash,
             preview_only: Some("decoder changed".into()),
             preview_checked: String::new(),

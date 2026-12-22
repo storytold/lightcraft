@@ -205,7 +205,8 @@ fn a_browsed_file_replaced_since_is_read_again_before_it_joins_the_library() {
     s.execute("library.import", &json!({"paths": [b]})).unwrap();
     let r = s.execute("library.import", &json!({"paths": [a], "local": true})).unwrap();
     let id = r["imported"][0].as_u64().unwrap();
-    let old = s.catalog.photo(lightcraft_catalog::PhotoId(id)).unwrap().content_hash.clone();
+    let old = s.catalog.photo(lightcraft_catalog::PhotoId(id)).unwrap().sha256.clone();
+    assert!(old.is_some());
     let scan = s.execute("library.importPreview", &json!({"paths": [a]})).unwrap();
     assert_eq!(scan["candidates"][0]["duplicate"], "content", "the file is what was browsed, and the library has its bytes: {scan}");
     write_png_sized(&a, 9, 64, 40);
@@ -219,7 +220,7 @@ fn a_browsed_file_replaced_since_is_read_again_before_it_joins_the_library() {
     let p = s.catalog.photo(lightcraft_catalog::PhotoId(id)).unwrap();
     assert!(!p.local, "it is in the library now");
     assert_eq!((p.width, p.height, p.file_size), (64, 40, std::fs::metadata(&a).unwrap().len()), "the record describes the file it has now");
-    assert_ne!(p.content_hash, old, "and holds its content, not the old file's");
+    assert_ne!(p.sha256, old, "and holds its content, not the old file's");
     let _ = std::fs::remove_dir_all(src);
 }
 
@@ -545,7 +546,7 @@ fn recursive_import_with_duplicates() {
     assert_eq!(r["duplicates"][0]["reason"], "content");
     assert_eq!(ids(&r, "failed"), 1, "{r}");
     assert_eq!(s.catalog.len(), 3);
-    assert!(s.catalog.photos().all(|p| p.content_hash.as_ref().is_some_and(|h| h.len() == 32) && p.width == 48));
+    assert!(s.catalog.photos().all(|p| p.sha256.as_deref().is_some_and(lightcraft_catalog::is_sha256) && p.width == 48));
 
     // importing again: everything is a duplicate (by path), one undo step for the first import
     let r2 = s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
@@ -1183,6 +1184,7 @@ fn find_missing_verified_hit_must_still_match_the_recorded_content() {
         width: photo.width,
         height: photo.height,
         file_size: photo.file_size,
+        sha256: None,
         content_hash: Some(lightcraft_preview::hash_bytes(b"different file").to_string()),
         preview_only: None,
         preview_checked: String::new(),
@@ -1991,7 +1993,7 @@ fn auto_import_retries_verify_the_placement_against_the_current_probe() {
     s.media.file_probe = Some(std::sync::Arc::new(move |path: &str| {
         let mut info = probe(path)?;
         // The probe saw different bytes from the arrival now on disk.
-        info.content_hash = Some(lightcraft_preview::hash_bytes(b"different at probe time").to_string());
+        info.sha256 = Some(lightcraft_preview::content_id(b"different at probe time", false).sha256);
         Ok(info)
     }));
     let retry = s.execute("library.autoImportScan", &json!({})).unwrap();
@@ -4857,7 +4859,7 @@ fn a_heic_is_dated_by_its_exif_and_not_by_the_file() {
     let path = src.join("IMG_0002.HEIC");
     std::fs::write(&path, &bytes).unwrap();
     // The probe reads the metadata in every build; only decoding the picture needs the feature.
-    let info = crate::files::probe_bytes("IMG_0002.HEIC", &bytes);
+    let info = crate::files::probe_bytes("IMG_0002.HEIC", &bytes, true);
     if lightcraft_codecs::Format::Heif.can_decode() {
         let info = info.unwrap();
         assert_eq!(info.captured.as_deref(), Some("2026-10-18T13:00:00-05:00"));
@@ -5567,14 +5569,14 @@ fn heic_exif_orientation_does_not_rotate_the_picture_twice() {
         if lightcraft_codecs::Format::Heif.can_decode() {
             let header = lightcraft_codecs::read_header(&bytes).unwrap();
             assert_eq!((header.width, header.height, header.orientation), (size.0, size.1, 1));
-            let info = crate::files::probe_bytes("rotated.HEIC", &bytes).unwrap();
+            let info = crate::files::probe_bytes("rotated.HEIC", &bytes, true).unwrap();
             assert_eq!((info.width, info.height), size);
             let (image, _) = crate::files::load_bytes(&bytes, 96).unwrap();
             let (without_exif, _) = crate::files::load_bytes(&plain, 96).unwrap();
             assert_eq!((image.width, image.height), (size.0 as usize, size.1 as usize));
             assert_eq!(image.data, without_exif.data, "Exif must not turn the decoded pixels again");
         } else {
-            assert!(crate::files::probe_bytes("rotated.HEIC", &bytes).unwrap_err().contains("isn't included in this build"));
+            assert!(crate::files::probe_bytes("rotated.HEIC", &bytes, true).unwrap_err().contains("isn't included in this build"));
             assert!(crate::files::load_bytes(&bytes, 96).unwrap_err().contains("isn't included in this build"));
         }
     }
@@ -6043,7 +6045,7 @@ fn reload_copy_family_metadata(select_sibling: bool) {
     assert_eq!(changed.len(), 3);
     for old in &before {
         let new = s.catalog.photo(old.id).unwrap();
-        assert_ne!(new.content_hash, old.content_hash);
+        assert_ne!(new.sha256, old.sha256);
         assert_eq!(new.develop, old.develop);
         assert_eq!(new.meta.camera, if old.id == copy || (select_sibling && old.id == sibling) { "new camera metadata" } else { "" });
     }
@@ -6057,7 +6059,7 @@ fn reload_copy_family_metadata(select_sibling: bool) {
     }
     s.execute("edit.redo", &json!({})).unwrap();
     for old in &before {
-        assert_ne!(s.catalog.photo(old.id).unwrap().content_hash, old.content_hash);
+        assert_ne!(s.catalog.photo(old.id).unwrap().sha256, old.sha256);
     }
 }
 
@@ -6096,7 +6098,7 @@ fn reload_relinked_virtual_copy(from_copy: bool) {
     for old in &before {
         let new = s.catalog.photo(old.id).unwrap();
         if changed.contains(&old.id) {
-            assert_ne!(new.content_hash, old.content_hash);
+            assert_ne!(new.sha256, old.sha256);
             assert_eq!(new.develop, old.develop);
         } else {
             assert_eq!(new, old, "a photo using another file stays unchanged");
@@ -6247,6 +6249,7 @@ fn review_relinked_reload_keeps_an_implicit_same_file_copy() {
             width: p.width,
             height: p.height,
             file_size: p.file_size,
+            sha256: p.sha256.clone(),
             content_hash: p.content_hash.clone(),
             preview_only: Some("old unsupported source".into()),
             preview_checked: "old".into(),
@@ -6286,15 +6289,15 @@ fn review_reload_keeps_an_implicit_copy_when_its_selected_parent_moves() {
     let items = reload::plan(&mut s, &json!({"ids": [id.0]})).unwrap();
     write_png(&a, 200);
     let mut info = reload::file_probe(&s).unwrap()(&a.to_string_lossy()).unwrap();
-    let hash = info.content_hash.clone();
+    let hash = info.sha256.clone();
     info.meta.camera = "must not fill implicit metadata".into();
     s.execute("photo.relink", &json!({"id": id.0, "path": b.to_string_lossy()})).unwrap();
     let parent = s.catalog.photo(id).unwrap().clone();
     let before = s.catalog.photo(copy).unwrap().clone();
     assert_eq!(reload::apply(&mut s, items, vec![Ok(info)]).unwrap().reloaded, vec![copy]);
     let photo = s.catalog.photo(copy).unwrap();
-    assert_eq!(photo.content_hash, hash);
-    assert_ne!(photo.content_hash, before.content_hash);
+    assert_eq!(photo.sha256, hash);
+    assert_ne!(photo.sha256, before.sha256);
     assert_eq!(photo.meta.camera, before.meta.camera);
     assert_eq!(s.catalog.photo(id).unwrap(), &parent);
 }
@@ -6403,6 +6406,7 @@ fn relink_keeps_a_missing_white_balance_measurement_only_for_the_same_content() 
             height: old.height,
             file_size: old.file_size,
             content_hash: if changed { Some("replacement-content".into()) } else { old.content_hash.clone() },
+            sha256: old.sha256.clone().filter(|_| !changed),
             ..Default::default()
         })
     }));
@@ -6427,11 +6431,11 @@ fn reload_refreshes_a_copy_created_during_the_probe() {
     write_png(&file, 200);
     let info = reload::file_probe(&s).unwrap()(&file.to_string_lossy()).unwrap();
     let copy = PhotoId(s.execute("photo.virtualCopy", &json!({"id": id.0})).unwrap()["ids"][0].as_u64().unwrap());
-    assert_ne!(s.catalog.photo(copy).unwrap().content_hash, info.content_hash);
-    let hash = info.content_hash.clone();
+    assert_ne!(s.catalog.photo(copy).unwrap().sha256, info.sha256);
+    let hash = info.sha256.clone();
     let out = reload::apply(&mut s, items, vec![Ok(info)]).unwrap();
     assert!(out.reloaded.contains(&copy));
-    assert_eq!(s.catalog.photo(copy).unwrap().content_hash, hash);
+    assert_eq!(s.catalog.photo(copy).unwrap().sha256, hash);
 }
 
 #[test]
@@ -6596,7 +6600,7 @@ fn copy_as_dng_compares_a_replaced_browsed_file_using_its_fresh_hash() {
             std::fs::write(&local_path, &different[..dng.len()]).unwrap();
             let scanned = crate::import::scan(&mut s, std::slice::from_ref(&local_path));
             assert!(scanned[0].error.is_none());
-            assert_ne!(s.import_probes[&local_path].content_hash, Some(lightcraft_preview::hash_bytes(after).to_string()));
+            assert_ne!(s.import_probes[&local_path].sha256, Some(lightcraft_preview::content_id(after, false).sha256));
         }
         std::fs::write(&local_path, after).unwrap();
         let destination = dir.join("copies");
@@ -6612,7 +6616,7 @@ fn copy_as_dng_compares_a_replaced_browsed_file_using_its_fresh_hash() {
         assert_eq!((report.imported.len(), report.duplicates.len()), (if updated_matches { 1 } else { 2 }, usize::from(updated_matches)));
         let promoted = s.catalog.photo(local).unwrap();
         assert!(promoted.in_library());
-        assert_eq!(promoted.content_hash, Some(lightcraft_preview::hash_bytes(after).to_string()));
+        assert_eq!(promoted.sha256, Some(lightcraft_preview::content_id(after, false).sha256));
         assert_eq!(copy_dng_output_names(&destination).len(), usize::from(!updated_matches));
     }
 }
@@ -6704,7 +6708,7 @@ fn convert_to_dng_refreshes_copy_classification_and_undo_redo() {
     assert_eq!(converted["converted"].as_array().unwrap().len(), 1, "{converted}");
     let output = Source::File { path: converted["converted"][0]["path"].as_str().unwrap().into() };
     let output_info =
-        crate::files::probe_bytes("converted.dng", &std::fs::read(converted["converted"][0]["path"].as_str().unwrap()).unwrap()).unwrap();
+        crate::files::probe_bytes("converted.dng", &std::fs::read(converted["converted"][0]["path"].as_str().unwrap()).unwrap(), false).unwrap();
     assert!(output_info.as_shot_wb.is_some());
     for id in [parent, copy] {
         let photo = s.catalog.photo(id).unwrap();
@@ -6743,7 +6747,7 @@ fn copy_as_dng_keeps_input_metadata_and_deduplicates_across_jobs_and_reopen() {
         std::fs::write(path, &input).unwrap();
     }
     // Describe a formerly preview-only vendor raw with distinct input metadata; the tiny DNG supplies its pixels.
-    let mut info = crate::files::probe_bytes("sensor.orf", &input).unwrap();
+    let mut info = crate::files::probe_bytes("sensor.orf", &input, false).unwrap();
     info.format = "ORF".into();
     info.preview_only = Some("old unsupported compression".into());
     info.meta.camera = "input camera".into();
@@ -6753,7 +6757,8 @@ fn copy_as_dng_keeps_input_metadata_and_deduplicates_across_jobs_and_reopen() {
     let probe: crate::media::FileProbe = std::sync::Arc::new(move |path| {
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
         Ok(crate::media::ProbeInfo {
-            content_hash: Some(lightcraft_preview::hash_bytes(&bytes).to_string()),
+            content_hash: None,
+            sha256: Some(lightcraft_preview::content_id(&bytes, false).sha256),
             file_size: bytes.len() as u64,
             ..info.clone()
         })
@@ -6783,8 +6788,8 @@ fn copy_as_dng_keeps_input_metadata_and_deduplicates_across_jobs_and_reopen() {
     assert_eq!(report.backups[0].path, *output);
     assert_eq!(std::fs::read(backup.join(Path::new(output).file_name().unwrap())).unwrap(), bytes);
     assert_eq!((photo.kind, photo.format.as_str(), &photo.preview_only), (MediaKind::Raw, "DNG", &None));
-    assert_eq!(photo.content_hash, Some(lightcraft_preview::hash_bytes(&bytes).to_string()));
-    assert_ne!(photo.content_hash, Some(lightcraft_preview::hash_bytes(&input).to_string()));
+    assert_eq!(photo.sha256, Some(lightcraft_preview::content_id(&bytes, false).sha256));
+    assert_ne!(photo.sha256, Some(lightcraft_preview::content_id(&input, false).sha256));
     assert_eq!(photo.file_size, bytes.len() as u64);
     assert_eq!(photo.meta.camera, "input camera");
     assert_eq!(photo.captured.as_deref(), Some("2020-02-03T04:05:06"));
@@ -6882,7 +6887,7 @@ fn assert_copy_as_dng_restores(s: &mut Session, id: PhotoId, paths: &[String], o
         let Source::File { path: restored_path } = &restored.source else { panic!("file photo") };
         assert_eq!(Path::new(restored_path).extension().unwrap(), "dng", "Restore keeps the newly written DNG, not the input raw");
         assert_eq!(std::fs::read(restored_path).unwrap(), bytes);
-        assert_eq!(restored.content_hash, Some(lightcraft_preview::hash_bytes(bytes).to_string()));
+        assert_eq!(restored.sha256, Some(lightcraft_preview::content_id(bytes, false).sha256));
         assert_eq!((restored.kind, restored.format.as_str(), &restored.preview_only), (MediaKind::Raw, "DNG", &None));
         assert_eq!(inventory(), [Path::new(restored_path).file_name().unwrap()], "only the restored DNG remains");
     }
@@ -7018,7 +7023,7 @@ fn copy_as_dng_restore_uses_the_verified_output_across_batches() {
         let Source::File { path } = &photo.source else { panic!("file photo") };
         assert_eq!(Path::new(path).extension().unwrap(), "dng");
         assert_eq!(std::fs::read(path).unwrap(), output);
-        assert_eq!(photo.content_hash, Some(lightcraft_preview::hash_bytes(&output).to_string()));
+        assert_eq!(photo.sha256, Some(lightcraft_preview::content_id(&output, false).sha256));
         #[cfg(windows)]
         if *case == 5 {
             assert_eq!(path, &old);
@@ -7065,6 +7070,7 @@ fn legacy_copy_as_dng_restores_only_the_matching_converted_sensor() {
                 width: photo.width,
                 height: photo.height,
                 file_size: raw_bytes.len() as u64,
+                sha256: None,
                 content_hash: raw_hash,
                 preview_only: None,
                 preview_checked: String::new(),
@@ -8532,7 +8538,7 @@ fn check_dng_proxy(block_copy: bool) {
     let converted = s.execute("photo.convertToDng", &json!({"ids": [id.0]})).unwrap();
     let output = converted["converted"][0]["path"].as_str().unwrap().to_string();
     let after = s.catalog.photo(id).unwrap().clone();
-    assert_ne!(after.content_hash, before.content_hash, "the generated file has its own identity");
+    assert_ne!(after.sha256, before.sha256, "the generated file has its own identity");
     let carried = crate::smart::PreviewPath::new(&previews, &after);
     assert_ne!(carried.write_path(), old.write_path());
     assert_eq!(std::fs::read(carried.write_path()).unwrap(), proxy, "the converted photo has the proxy under its own identity");
@@ -8601,8 +8607,8 @@ fn convert_to_dng_replaces_source_facts_without_reusing_old_sensor_proxies() {
         let bytes = std::fs::read(output).unwrap();
         let after = s.catalog.photo(id).unwrap().clone();
         assert_eq!((after.kind, after.format.as_str(), &after.preview_only), (MediaKind::Raw, "DNG", &None));
-        assert_eq!(after.content_hash, Some(lightcraft_preview::hash_bytes(&bytes).to_string()));
-        assert_ne!(after.content_hash, before.content_hash, "the generated file has its own identity");
+        assert_eq!(after.sha256, Some(lightcraft_preview::content_id(&bytes, false).sha256));
+        assert_ne!(after.sha256, before.sha256, "the generated file has its own identity");
         assert_eq!(after.file_size, bytes.len() as u64);
         assert_eq!((&after.meta, &after.develop), (&before.meta, &before.develop));
         std::fs::remove_file(output).unwrap();

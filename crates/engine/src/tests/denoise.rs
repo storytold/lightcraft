@@ -1183,6 +1183,7 @@ fn a_photo_whose_file_changed_has_no_picture_until_it_is_made_again() {
             height: p.height,
             file_size: p.file_size + 1,
             content_hash: Some("ffffffffffffffffffffffffffffffff".into()),
+            sha256: None,
             preview_only: None,
             preview_checked: String::new(),
         },
@@ -1294,7 +1295,7 @@ fn convert_to_dng_keeps_the_denoised_picture() {
 
     x.s.execute("photo.convertToDng", &json!({"ids": [id.0]})).unwrap();
     let after = x.s.catalog.photo(id).unwrap().clone();
-    assert_ne!(after.content_hash, before.content_hash, "the generated file has its own identity");
+    assert_ne!(after.sha256, before.sha256, "the generated file has its own identity");
     x.s.execute("denoise.pump", &json!({"pace": "full"})).unwrap();
     assert_eq!(x.s.denoise_photo_state(id), PhotoState::Ready, "the picture follows the photo to the DNG");
     assert_eq!(x.runs.load(Ordering::Relaxed), runs, "the model was not run again");

@@ -2132,7 +2132,7 @@ fn convert_to_dng_is_verified_and_atomic() {
         s.faces.scanned.insert(id.0);
         rect
     };
-    let raw_hash = s.catalog.photo(id).unwrap().content_hash.clone();
+    let raw_hash = s.catalog.photo(id).unwrap().sha256.clone();
     // a good conversion: a new name (the existing file is not replaced), decodable, relinked
     let r = s.execute("photo.convertToDng", &json!({})).unwrap();
     let out = r["converted"][0]["path"].as_str().unwrap().to_string();
@@ -2146,7 +2146,7 @@ fn convert_to_dng_is_verified_and_atomic() {
     assert_eq!(s.catalog.photo(copy_id).unwrap().source, lightcraft_catalog::Source::File { path: out.clone() });
     assert_eq!(s.catalog.photo(id).unwrap().source, lightcraft_catalog::Source::File { path: out });
     assert_eq!(names(), ["shot-2.dng", "shot.dng"], "no temp file left");
-    let dng_hash = s.catalog.photo(id).unwrap().content_hash.clone();
+    let dng_hash = s.catalog.photo(id).unwrap().sha256.clone();
     assert_ne!(dng_hash, raw_hash, "the DNG has its own file identity");
     let matches = crate::import::scan(&mut s, std::slice::from_ref(&path));
     assert_eq!(matches.len(), 1);
@@ -2156,11 +2156,11 @@ fn convert_to_dng_is_verified_and_atomic() {
     #[cfg(not(target_arch = "wasm32"))]
     assert!(retained(&s), "lossless conversion retains face results");
     s.execute("edit.undo", &json!({})).unwrap();
-    assert_eq!(s.catalog.photo(id).unwrap().content_hash, raw_hash);
+    assert_eq!(s.catalog.photo(id).unwrap().sha256, raw_hash);
     #[cfg(not(target_arch = "wasm32"))]
     assert!(retained(&s), "undo retains face results");
     s.execute("edit.redo", &json!({})).unwrap();
-    assert_eq!(s.catalog.photo(id).unwrap().content_hash, dng_hash);
+    assert_eq!(s.catalog.photo(id).unwrap().sha256, dng_hash);
     #[cfg(not(target_arch = "wasm32"))]
     assert!(retained(&s), "redo retains face results");
     #[cfg(not(target_arch = "wasm32"))]
@@ -2221,11 +2221,11 @@ fn converting_again_reuses_the_dng_already_written() {
     assert_eq!(on(&s, id), file(&raw));
     let output = dir.join("shot.dng");
     let bytes = std::fs::read(&output).unwrap();
-    let expected_hash = crate::files::probe_bytes("shot.dng", &bytes).unwrap().content_hash;
-    assert_ne!(s.catalog.photo(id).unwrap().content_hash, expected_hash, "the DNG has different bytes");
+    let expected_hash = crate::files::probe_bytes("shot.dng", &bytes, false).unwrap().sha256;
+    assert_ne!(s.catalog.photo(id).unwrap().sha256, expected_hash, "the DNG has different bytes");
     let r = s.execute("photo.convertToDng", &json!({})).unwrap();
     assert_eq!(r["converted"][0]["reused"], true, "{r}");
-    assert_eq!(s.catalog.photo(id).unwrap().content_hash, expected_hash);
+    assert_eq!(s.catalog.photo(id).unwrap().sha256, expected_hash);
     assert_eq!(on(&s, id), file(&dir.join("shot.dng")), "{r}");
     assert_eq!(names(), ["shot.dng", "shot.nef"], "no second DNG");
 
@@ -2359,10 +2359,10 @@ fn redo_accepts_only_metadata_edits_and_tracks_the_current_dng_bytes() {
     std::fs::write(path, &edited).unwrap();
     s.execute("edit.redo", &json!({})).unwrap();
     let photo = s.catalog.photo(id).unwrap();
-    let hash = lightcraft_preview::hash_bytes(&edited).to_string();
+    let hash = lightcraft_preview::content_id(&edited, false).sha256;
     assert_eq!(photo.library_file(), Some(path));
     assert_eq!(photo.file_size, edited.len() as u64);
-    assert_eq!(photo.content_hash.as_ref(), Some(&hash));
+    assert_eq!(photo.sha256.as_ref(), Some(&hash));
     assert_eq!(photo.dng_origin.as_ref().unwrap().1, hash);
 }
 

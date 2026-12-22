@@ -29,7 +29,7 @@ pub struct Item {
     pub metadata_targets: Vec<PhotoId>,
     /// Same-file family members, including implicit fallback targets.
     pub(crate) source_targets: Vec<PhotoId>,
-    family: PhotoId,
+    pub(crate) family: PhotoId,
     library: u64,
     /// The [`plan`] it came from, in the order reloads were started (see [`Tickets`]).
     pub ticket: u64,
@@ -69,7 +69,7 @@ impl Item {
         let mut lookup = Vec::new();
         self.metadata_targets.retain(|id| {
             let Some(photo) = s.catalog.photo(*id) else { return false };
-            if info.content_hash.is_none() || photo.content_hash != info.content_hash {
+            if !crate::content::Id::of(photo).same(crate::content::Id::of_file(info)) {
                 return false;
             }
             let metadata = crate::cmd::convert::fill_missing_meta(*id, photo, info);
@@ -205,6 +205,8 @@ pub(crate) fn include_same_file_copies<'a>(s: &Session, items: impl Iterator<Ite
 
 /// The session's file probe, to [`probe`] with on a worker thread (`None` without file access).
 pub fn file_probe(s: &Session) -> Option<FileProbe> {
+    // (the older hash is taken with the SHA-256 while the library has photos known by it alone)
+    s.older_hash_wanted();
     s.media.file_probe.clone()
 }
 
@@ -276,6 +278,8 @@ pub fn apply(s: &mut Session, items: Vec<Item>, results: Vec<std::result::Result
     let mut results: Vec<_> = items.into_iter().zip(results).collect();
     include_same_file_copies(s, results.iter_mut().map(|(item, _)| item));
     let mut accepted = Vec::new();
+    // (photos whose file is as it was, read here by a version that takes its SHA-256: see `Session::apply_digests`)
+    let mut digests = Vec::new();
     for (mut item, info) in results {
         let Some(id) = item.current_representative(s) else { continue };
         let info = match info {
@@ -297,6 +301,7 @@ pub fn apply(s: &mut Session, items: Vec<Item>, results: Vec<std::result::Result
             }
         };
         if item.read_ops(s, id, &info, &mut ops, &mut out.reloaded) {
+            crate::cmd::convert::digest_ops(&s.catalog, item.family, &info, &mut digests);
             out.checked.extend(item.source_targets.iter().copied());
         } else {
             out.checked.extend(item.metadata_targets.iter().copied());
@@ -305,5 +310,6 @@ pub fn apply(s: &mut Session, items: Vec<Item>, results: Vec<std::result::Result
     }
     let result = if ops.is_empty() { Ok(()) } else { s.commit_with_read_invalidation("Reload Changed Files", Op::Batch { ops }, false) };
     finish_reads(&mut s.reload_tickets, accepted, result)?;
+    s.apply_digests(digests);
     Ok(out)
 }

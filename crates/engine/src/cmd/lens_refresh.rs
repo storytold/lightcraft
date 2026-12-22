@@ -141,7 +141,7 @@ fn lookup_inputs(p: &Photo, automatic: bool, include_profile: bool) -> String {
     format!(
         "{:?}|{:?}|{}|{:?}|{:?}|{:?}|{:?}|{:?}",
         lookup_file(p, automatic),
-        p.content_hash,
+        crate::content::recorded(p),
         p.file_size,
         m.camera,
         m.lens_make,
@@ -514,10 +514,7 @@ fn can_complete(p: &Photo, info: &ProbeInfo) -> bool {
     if !partial(p) {
         return false;
     }
-    match (super::missing::stored_hash(p), info.content_hash.as_deref()) {
-        (Some(old), Some(new)) => old == new,
-        _ => info.file_size == 0 || p.file_size == 0 || info.file_size == p.file_size,
-    }
+    crate::content::same_content(p, info).unwrap_or(info.file_size == 0 || p.file_size == 0 || info.file_size == p.file_size)
 }
 
 /// Why a photo has no lens profile ([`no_profile_reason`]). The Optics panel words each case (and translates it);

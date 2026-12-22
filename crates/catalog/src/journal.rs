@@ -97,6 +97,7 @@
 //! | 25 | film stock, film camera and film lens (#5897) | `Meta.film_stock`, `Meta.film_camera`, `Meta.film_lens` |
 //! | 26 | Custom Order of an album's photos | `Op::SetAlbumPhotoOrder`, `Album.photo_order` |
 //! | 27 | raw duplicate detection after conversion | `Photo.dng_origin`, `Op::SetDngOrigin` |
+//! | 28 | a photo's content is known by its SHA-256 (#5232) | `Photo.sha256` (a photo may have it and no `content_hash`), `Op::SetContent.sha256`, `Op::SetHashes`; `Photo.dng_origin` may hold SHA-256s |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -128,9 +129,10 @@
 //!   (the snapshot, and the log up to where it ended then) and is not written when it can't. Those
 //!   files stay even if that snapshot then fails and the library is still in its old format.
 //!   Until the new snapshot is written, ops carrying a denoiser pin use a journal tag older
-//!   builds refuse (while the library is below the format that records denoiser choices), and an
+//!   builds refuse (while the library is below the format that records denoiser choices), an
 //!   album with a Custom Order (`Op::AddAlbum`, alone or in a batch) uses a tag that every build
-//!   before format 26 refuses. Otherwise they would accept the op and silently drop the new field.
+//!   before format 26 refuses, and an op carrying a photo's SHA-256 uses a tag that every build
+//!   before format 28 refuses. Otherwise they would accept the op and silently drop the new field.
 //! - **A newer format is refused, untouched**: a snapshot whose `version` is above [`VERSION`],
 //!   or a log record whose CRC matches (so it is exactly what was written) but whose op doesn't
 //!   parse, fails [`Journal::open`] with [`CatalogError::Newer`] before any file is modified — it
@@ -170,7 +172,7 @@ const ALBUM_ORDER_FORMAT_VERSION: u32 = 26;
 const DNG_ORIGIN_FORMAT_VERSION: u32 = 27;
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 27;
+pub const VERSION: u32 = 28;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 ///
@@ -425,13 +427,29 @@ enum ProtectedOp<T> {
     /// An album with a Custom Order (format 26): a build from format 15 to 25 reads `PinnedDenoise` and
     /// `StartStep` and would keep the album and drop its order, so this tag is new.
     PinnedAlbumOrder { change: T },
+    /// A photo's SHA-256 (format 28): every older build would drop it from an op it knows, so this tag is new.
+    ContentSha256 { change: T },
 }
 
 impl<T> ProtectedOp<T> {
     fn change(self) -> T {
         match self {
-            ProtectedOp::PinnedDenoise { change } | ProtectedOp::StartStep { change } | ProtectedOp::PinnedAlbumOrder { change } => change,
+            ProtectedOp::PinnedDenoise { change }
+            | ProtectedOp::StartStep { change }
+            | ProtectedOp::PinnedAlbumOrder { change }
+            | ProtectedOp::ContentSha256 { change } => change,
         }
+    }
+}
+
+fn has_sha256(op: &Op) -> bool {
+    match op {
+        Op::AddPhoto { photo } => photo.sha256.is_some(),
+        Op::SetContent { sha256, .. } => sha256.is_some(),
+        // (an older build does not know the op at all)
+        Op::SetHashes { .. } => true,
+        Op::Batch { ops } => ops.iter().any(has_sha256),
+        _ => false,
     }
 }
 
@@ -1252,7 +1270,10 @@ impl Journal {
         let mut seq = self.seq;
         for op in ops {
             seq = seq.checked_add(1).ok_or_else(|| CatalogError::Corrupt(format!("{LOG}: op counter overflow")))?;
-            let line = if self.behind.is_some_and(|version| version < ALBUM_ORDER_FORMAT_VERSION) && has_album_order(op) {
+            // (the newest tag first: an op with a digest and a Custom Order must be refused by format 26 and 27 too)
+            let line = if self.behind.is_some() && has_sha256(op) {
+                record(seq, serde_json::to_string(&ProtectedOp::ContentSha256 { change: op }).unwrap_or_default())
+            } else if self.behind.is_some_and(|version| version < ALBUM_ORDER_FORMAT_VERSION) && has_album_order(op) {
                 record(seq, serde_json::to_string(&ProtectedOp::PinnedAlbumOrder { change: op }).unwrap_or_default())
             } else if self.behind.is_some_and(|version| version < START_STEP_FORMAT_VERSION) && has_start_step(op) {
                 record(seq, serde_json::to_string(&ProtectedOp::StartStep { change: op }).unwrap_or_default())

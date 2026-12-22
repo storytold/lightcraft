@@ -472,6 +472,9 @@ pub struct ProbeInfo {
     /// [`lightcraft_preview::hash_bytes`] of the whole file (as the native probe computes it),
     /// Import → Copy verifies each copy against it instead of reading the source again.
     pub content_hash: Option<String>,
+    /// SHA-256 of the file's bytes (lowercase hex), from the same read as `content_hash`: what says whether the
+    /// file is one the library has ([`lightcraft_catalog::Photo::sha256`]). `None` when the probe did not take it.
+    pub sha256: Option<String>,
     /// Lens corrections embedded in the file (DNG opcodes).
     pub embedded_lens: Option<lightcraft_develop::EmbeddedLens>,
     /// An Apple ProRAW carrying its local tone map (`ProfileGainTableMap`): its import turns Camera

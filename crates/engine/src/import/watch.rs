@@ -15,7 +15,7 @@ pub(crate) struct WatchedCopies {
 #[derive(Clone, Debug)]
 pub(super) struct Placement {
     pub(super) stored: String,
-    hash: Option<lightcraft_preview::Hash128>,
+    hash: Option<crate::import_move::Expected>,
 }
 
 /// The part of a scan's reservation needed by the file worker.
@@ -71,7 +71,7 @@ impl WatchBatch {
                 if let PreparedItem::Ready(file) = item
                     && file.path != file.stored
                 {
-                    let hash = file.info.content_hash.as_deref().and_then(lightcraft_preview::Hash128::parse);
+                    let hash = crate::import_move::Expected::of(file.info.sha256.as_deref(), file.info.content_hash.as_deref());
                     s.watched_copies.placed.insert(path.clone(), Placement { stored: file.stored.clone(), hash });
                 }
                 finished.push(path.clone());
@@ -122,7 +122,7 @@ pub(super) fn copy(
     root: &Path,
     dir: &Path,
     previous: Option<Placement>,
-    probe_hash: Option<&str>,
+    probe_hash: Option<&crate::import_move::Expected>,
     calendar: bool,
 ) -> Result<String, String> {
     if let Some(old) = previous {
@@ -134,16 +134,20 @@ pub(super) fn copy(
                 || root.canonicalize().is_ok_and(|base| file.canonicalize().is_ok_and(|p| p.starts_with(base))))
             && crate::import_move::compare_key(current) != crate::import_move::compare_key(file)
         {
-            let expect = probe_hash.and_then(lightcraft_preview::Hash128::parse);
+            let expect = probe_hash;
             let error = |e| format!("Cannot verify the previous Auto Import copy {}: {e}", file.display());
-            if (old.hash.is_none() || expect.is_none() || old.hash == expect)
-                && crate::import_move::same_probed_bytes(current, file, expect.or(old.hash)).map_err(error)?
+            if (old.hash.is_none() || expect.is_none() || old.hash.as_ref() == expect)
+                && crate::import_move::same_probed_bytes(current, file, expect.or(old.hash.as_ref())).map_err(error)?
             {
                 return Ok(old.stored);
             }
             // A new photo can arrive under the same name. Don't disown a
             // previous copy that still needs to be added to the library.
-            if old.hash.is_none() || Some(crate::import_move::hash_file(file).map_err(error)?) == old.hash {
+            let unchanged = match &old.hash {
+                Some(hash) => hash.is_content_of(file).map_err(error)?,
+                None => true,
+            };
+            if unchanged {
                 return Err(format!("An earlier copy is still waiting. Add {} to the library or move it aside before retrying.", file.display()));
             }
             // Someone replaced the destination. Leave their file alone and

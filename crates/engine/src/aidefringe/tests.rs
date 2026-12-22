@@ -50,6 +50,22 @@ fn publish() -> Publish {
     Publish { epoch: Arc::new(Mutex::new(0)), at: 0 }
 }
 
+/// A correction copied for another key (its photo's content is known by another name) is the same correction under
+/// that key; a file for another key than the one asked about gives nothing.
+#[test]
+fn a_correction_copied_for_another_key_is_the_same_correction() {
+    let dir = TempDir::new("adf-rekey");
+    let (from, to) = (dir.0.join("from.lcadf"), dir.0.join("to.lcadf"));
+    let c = correction(10, 4, &[(3, [0.5, -0.25, 0.0]), (17, [0.0, 0.125, -0.5])]);
+    c.write(&from, &publish()).unwrap();
+    assert!(Correction::copy_rekeyed(&from, &to, 7, 9).unwrap());
+    let copy = Correction::read(&to, 9).unwrap();
+    assert_eq!((copy.w, copy.h, &copy.index, &copy.gain), (10, 4, &c.index, &c.gain));
+    assert!(Correction::read(&to, 7).is_none() && Correction::read(&from, 7).is_some());
+    assert!(!Correction::copy_rekeyed(&from, &dir.0.join("other.lcadf"), 8, 9).unwrap());
+    assert!(!dir.0.join("other.lcadf").exists());
+}
+
 #[test]
 fn a_correction_survives_the_disk_and_a_damaged_one_is_refused() {
     let dir = TempDir::new("adf-file");

@@ -325,12 +325,12 @@ pub(crate) fn place(src: &Path, dir: &Path, name: &str, owns_stem: bool) -> Resu
 /// disk and verified; a bad copy is removed and reported, so a card is never wiped on the strength
 /// of it. Returns the new path and open file.
 ///
-/// `expect` is the content hash the import's probe computed from its full read of the source
-/// ([`lightcraft_preview::hash_bytes`]): the copy is read back and checked against it, which spares
+/// `expect` is what the import's probe computed from its full read of the source
+/// ([`Expected`]): the copy is read back and checked against it, which spares
 /// a third read of the card (issue #134). It also catches a source that changed since the probe
 /// (whose recorded metadata and hash would be stale). Without one the copy is compared byte for
 /// byte with the source.
-pub(crate) fn copy_new(src: &Path, dir: &Path, name: &str, expect: Option<lightcraft_preview::Hash128>) -> Result<(PathBuf, File), String> {
+pub(crate) fn copy_new(src: &Path, dir: &Path, name: &str, expect: Option<&Expected>) -> Result<(PathBuf, File), String> {
     fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let (stem, ext) = match name.rsplit_once('.') {
         Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
@@ -354,7 +354,7 @@ pub(crate) fn copy_new(src: &Path, dir: &Path, name: &str, expect: Option<lightc
 /// removed), but never another name: a file already there with the same bytes counts as the
 /// backup, and one with other bytes is left alone and reported. Returns the backup's path, and whether this call made
 /// it (`false`: an identical file was already there).
-pub(crate) fn backup_copy(file: &Path, root: &Path, backup: &Path, expect: Option<lightcraft_preview::Hash128>) -> Result<(PathBuf, bool), String> {
+pub(crate) fn backup_copy(file: &Path, root: &Path, backup: &Path, expect: Option<&Expected>) -> Result<(PathBuf, bool), String> {
     let rel = file.strip_prefix(root).map_err(|_| format!("{} is not inside {}: no backup copy was made", file.display(), root.display()))?;
     let dst = backup.join(rel);
     if let Some(dir) = dst.parent() {
@@ -519,7 +519,7 @@ fn link_or_copy(src: &Path, dst: &Path) -> io::Result<()> {
 /// Copy into a new file, sync it to disk and verify it: against `expect` (the probe's hash of the
 /// source) when given, else byte for byte against the source. On any failure the partial copy is
 /// removed.
-pub(crate) fn copy_verified(src: &Path, dst: &Path, expect: Option<lightcraft_preview::Hash128>) -> io::Result<File> {
+pub(crate) fn copy_verified(src: &Path, dst: &Path, expect: Option<&Expected>) -> io::Result<File> {
     let mut out = OpenOptions::new().read(true).write(true).create_new(true).open(dst)?;
     let r = (|| {
         let (mut inp, _) = open_input(src)?;
@@ -542,7 +542,7 @@ pub(crate) fn copy_verified(src: &Path, dst: &Path, expect: Option<lightcraft_pr
         }
         out.rewind()?;
         match expect {
-            Some(h) if hash_open_file(&mut out)? != h => {
+            Some(h) if !h.matches(&mut out)? => {
                 Err(io::Error::other("the copy differs from the original as it was read for the import (a bad copy, or the file changed meanwhile)"))
             }
             Some(_) => Ok(()),
@@ -609,21 +609,44 @@ pub(crate) fn copy_in_chunks<W: Write>(from: &mut impl Read, to: &mut W) -> io::
     Ok(n)
 }
 
-/// [`lightcraft_preview::hash_bytes`] of a file's content, read in chunks.
-pub(crate) fn hash_file(path: &Path) -> io::Result<lightcraft_preview::Hash128> {
-    let (mut f, _) = open_input(path)?;
-    hash_open_file(&mut f)
+/// What the import's probe found a file to be, from its one read of it: its SHA-256, or the hash of a probe that
+/// takes no SHA-256. A copy is checked against it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Expected {
+    Sha256(String),
+    Hash(lightcraft_preview::Hash128),
 }
 
-fn hash_open_file(f: &mut File) -> io::Result<lightcraft_preview::Hash128> {
-    let mut h = lightcraft_preview::Hasher128::new();
-    let mut buf = vec![0u8; 1 << 20];
-    loop {
-        let n = fill(f, &mut buf)?;
-        if n == 0 {
-            return Ok(h.finish());
+impl Expected {
+    /// From what a probe gives (`ProbeInfo::sha256`, `ProbeInfo::content_hash`).
+    pub fn of(sha256: Option<&str>, hash: Option<&str>) -> Option<Expected> {
+        sha256.map(|s| Expected::Sha256(s.to_string())).or_else(|| hash.and_then(lightcraft_preview::Hash128::parse).map(Expected::Hash))
+    }
+
+    /// Whether the open file, from where it stands to its end, has this content, read in chunks.
+    fn matches(&self, f: &mut File) -> io::Result<bool> {
+        let mut h = lightcraft_preview::ContentHasher::new(matches!(self, Expected::Hash(_)));
+        let mut buf = vec![0u8; 1 << 20];
+        loop {
+            let n = fill(f, &mut buf)?;
+            if n == 0 {
+                return Ok(self.is(h.finish()));
+            }
+            h.update(buf.get(..n).unwrap_or(&[]));
         }
-        h.update(buf.get(..n).unwrap_or(&[]));
+    }
+
+    fn is(&self, read: lightcraft_preview::ContentId) -> bool {
+        match self {
+            Expected::Sha256(s) => read.sha256 == *s,
+            Expected::Hash(h) => read.legacy == Some(*h),
+        }
+    }
+
+    /// Whether the file at `path` has this content.
+    pub(crate) fn is_content_of(&self, path: &Path) -> io::Result<bool> {
+        let (mut f, _) = open_input(path)?;
+        self.matches(&mut f)
     }
 }
 
@@ -645,7 +668,7 @@ pub(crate) fn same_bytes(a: &Path, b: &Path) -> io::Result<bool> {
 
 /// When the probe supplied a hash, verify it in the same pass. Two matching
 /// files alone cannot prove that the probe saw those bytes.
-pub(crate) fn same_probed_bytes(a: &Path, b: &Path, expect: Option<lightcraft_preview::Hash128>) -> io::Result<bool> {
+pub(crate) fn same_probed_bytes(a: &Path, b: &Path, expect: Option<&Expected>) -> io::Result<bool> {
     let (mut fa, len_a) = open_input(a)?;
     let (mut fb, len_b) = open_input(b)?;
     if len_a != len_b {
@@ -654,8 +677,8 @@ pub(crate) fn same_probed_bytes(a: &Path, b: &Path, expect: Option<lightcraft_pr
     same_open_bytes(&mut fa, &mut fb, expect)
 }
 
-fn same_open_bytes(fa: &mut File, fb: &mut File, expect: Option<lightcraft_preview::Hash128>) -> io::Result<bool> {
-    let mut digest = expect.map(|_| lightcraft_preview::Hasher128::new());
+fn same_open_bytes(fa: &mut File, fb: &mut File, expect: Option<&Expected>) -> io::Result<bool> {
+    let mut digest = expect.map(|e| lightcraft_preview::ContentHasher::new(matches!(e, Expected::Hash(_))));
     let (mut ba, mut bb) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
     loop {
         let (na, nb) = (fill(fa, &mut ba)?, fill(fb, &mut bb)?);
@@ -663,7 +686,7 @@ fn same_open_bytes(fa: &mut File, fb: &mut File, expect: Option<lightcraft_previ
             return Ok(false);
         }
         if na == 0 {
-            return Ok(digest.map(|h| h.finish()) == expect);
+            return Ok(expect.zip(digest).is_none_or(|(e, h)| e.is(h.finish())));
         }
         if let Some(hash) = &mut digest {
             hash.update(ba.get(..na).unwrap_or(&[]));

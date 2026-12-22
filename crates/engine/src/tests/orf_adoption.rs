@@ -113,6 +113,7 @@ fn revisiting_a_local_folder_recovers_compressed_orfs_in_place() {
         width: p.width / 2,
         height: p.height / 2,
         file_size: p.file_size,
+        sha256: p.sha256.clone(),
         content_hash: p.content_hash.clone(),
         preview_only: Some("Olympus compressed ORF".into()),
         preview_checked: APP_VERSION.into(),

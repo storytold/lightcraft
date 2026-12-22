@@ -164,6 +164,13 @@ pub fn volume_of(p: &crate::Photo) -> Option<String> {
     place(dir).map(|pl| folder_key(&pl.mount))
 }
 
+/// The place the disk or share a file is on is mounted at (`/Volumes/nas`, `D:`, `//srv/share`, `/` for the startup
+/// disk), from the file's path alone.
+pub fn mount_of(path: &str) -> Option<String> {
+    let dir = path.rfind(['/', '\\']).and_then(|i| path.get(..i.max(1)))?;
+    place(dir).map(|pl| pl.mount)
+}
+
 /// Whether `path` is a whole disk or share (`/`, `C:\`, `\\srv\share`, `/Volumes/nas`), not a
 /// folder in one.
 pub fn is_disk_root(path: &str) -> bool {

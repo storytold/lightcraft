@@ -52,6 +52,7 @@ fn app_with_stale_file(dir: &Path, raw: bool) -> (LightcraftApp, PhotoId) {
             height: p.height,
             file_size: p.file_size,
             content_hash: p.content_hash.clone(),
+            sha256: None,
             preview_only: Some("Cr3 files are not decoded yet".into()),
             preview_checked: "0.5.0".into(),
         })
@@ -173,6 +174,7 @@ fn review_grouped_reload_reports_a_cleared_preview_only_copy() {
                 height: p.height,
                 file_size: p.file_size,
                 content_hash: p.content_hash.clone(),
+                sha256: p.sha256.clone(),
                 preview_only: None,
                 preview_checked: String::new(),
             })
@@ -274,6 +276,7 @@ fn reload_of_a_selection_runs_in_the_background() {
             height: p.height,
             file_size: p.file_size,
             content_hash: p.content_hash.clone(),
+            sha256: None,
             preview_only: Some("Cr3 files are not decoded yet".into()),
             preview_checked: "0.5.0".into(),
         })
@@ -338,7 +341,8 @@ fn an_older_reload_does_not_replace_a_newer_one() {
         assert!(std::time::Instant::now() < deadline, "the second reload finishes while the first is held");
         std::thread::sleep(Duration::from_millis(5));
     }
-    let newer_hash = app.session.catalog.photo(id).unwrap().content_hash.clone();
+    let newer_hash = app.session.catalog.photo(id).unwrap().sha256.clone();
+    assert!(newer_hash.is_some());
 
     // the first reload finishes last
     gate.0.lock().unwrap().1 = true;
@@ -346,7 +350,7 @@ fn an_older_reload_does_not_replace_a_newer_one() {
     assert!(crate::tasks::wait(&mut app, &ctx, Duration::from_secs(10)));
     let after = app.session.catalog.photo(id).unwrap();
     assert_eq!((after.width, after.height), (40, 20), "the older reload put back the old dimensions");
-    assert_eq!(after.content_hash, newer_hash);
+    assert_eq!(after.sha256, newer_hash);
 }
 
 /// A background Reload commits like the command: with automatic XMP writing on, metadata the file

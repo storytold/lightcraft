@@ -64,8 +64,8 @@ pub(crate) fn write_dng_with(
     path: &str,
     expected: Option<&str>,
 ) -> std::result::Result<WrittenDng, CopyDngError> {
-    let (bytes, hash) = raw_input(file_bytes, path).map_err(CopyDngError::Conversion)?;
-    if expected.is_some_and(|h| h != hash) {
+    let (bytes, input) = raw_input(file_bytes, path).map_err(CopyDngError::Conversion)?;
+    if expected.is_some_and(|h| !super::missing::is_content(&input, crate::content::Id::of_key(h))) {
         return Err(CopyDngError::Changed);
     }
     let (dng, _) = encode_verified_dng(bytes, path, String::new()).map_err(CopyDngError::Conversion)?;
@@ -81,21 +81,21 @@ fn write_or_find_dng_for(
     path: &str,
     packet: String,
     taken: &dyn Fn(&str) -> bool,
-) -> std::result::Result<(WrittenDng, bool, String, DngImage), String> {
+) -> std::result::Result<(WrittenDng, bool, lightcraft_preview::ContentId, DngImage), String> {
     let file_bytes = s.media.file_bytes.as_ref();
-    let (bytes, input_hash) = raw_input(file_bytes, path)?;
+    let (bytes, input) = raw_input(file_bytes, path)?;
     let (dng, decoded) = encode_verified_dng(bytes, path, packet)?;
     let image = DngImage::of(&decoded);
     if let Some((existing, info)) = find_same_dng(file_bytes, path, &decoded, taken) {
         let file = crate::read_file::open_regular(&existing).map_err(|e| format!("{existing}: {e}"))?;
-        return Ok(((existing, info, file), true, input_hash, image));
+        return Ok(((existing, info, file), true, input, image));
     }
     drop(decoded);
-    write_verified_dng(path, &dng).map(|written| (written, false, input_hash, image))
+    write_verified_dng(path, &dng).map(|written| (written, false, input, image))
 }
 
 fn write_verified_dng(path: &str, dng: &[u8]) -> std::result::Result<WrittenDng, String> {
-    let info = crate::files::probe_bytes("converted.dng", dng)?;
+    let info = crate::files::probe_bytes("converted.dng", dng, false)?;
     let (out, file) = lightcraft_catalog::safe_file::write_new_unique_open(&mut dng_names(path), dng)
         .map_err(|e| format!("{path}: could not write its DNG ({e}); the raw is kept"))?;
     Ok((out.to_string_lossy().to_string(), info, file))
@@ -229,7 +229,7 @@ fn find_same_dng(
         let Some(bytes) = bytes else { continue };
         let Ok(other) = lightcraft_raw::decode(&bytes) else { continue };
         if same_dng_image(&other, dng)
-            && let Ok(info) = crate::files::probe_bytes(&cand, &bytes)
+            && let Ok(info) = crate::files::probe_bytes(&cand, &bytes, false)
         {
             if !taken(&cand) {
                 return Some((cand, info));
@@ -240,13 +240,14 @@ fn find_same_dng(
     first_taken
 }
 
-fn raw_input(file_bytes: Option<&crate::merge::ByteReader>, path: &str) -> std::result::Result<(Vec<u8>, String), String> {
+/// The raw's bytes, and what they are: by both hashes, since the photo they are compared with may be known by either.
+fn raw_input(file_bytes: Option<&crate::merge::ByteReader>, path: &str) -> std::result::Result<(Vec<u8>, lightcraft_preview::ContentId), String> {
     let bytes = match file_bytes {
         Some(r) => r(path)?,
         None => crate::read_file::read_regular(path, crate::read_file::MAX_MEDIA_BYTES).map_err(|e| format!("{path}: {e}"))?,
     };
-    let input_hash = lightcraft_preview::hash_bytes(&bytes).to_string();
-    Ok((bytes, input_hash))
+    let input = lightcraft_preview::content_id(&bytes, true);
+    Ok((bytes, input))
 }
 
 fn encode_verified_dng(bytes: Vec<u8>, path: &str, packet: String) -> std::result::Result<(Vec<u8>, lightcraft_raw::RawImage), String> {
@@ -268,7 +269,7 @@ struct PlannedConversion {
     original: String,
     dng: DngRef,
     reused: bool,
-    input_hash: String,
+    input: lightcraft_preview::ContentId,
     input_stamp: Option<crate::import::RestoreStamp>,
     output_hash: String,
     image: std::sync::Arc<DngImage>,
@@ -326,7 +327,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
             let dng = DngRef::new(dng);
             held_in_library(&dng) || held_in_batch(&dng)
         }) {
-            Ok(((out, info, file), reused, input_hash, image)) => {
+            Ok(((out, info, file), reused, input, image)) => {
                 let mut ops = Vec::new();
                 let file_name = Path::new(&out).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                 let out_ref = DngRef::new(&out);
@@ -359,22 +360,22 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
                     }
                     ops.extend(local.untouched.into_iter().map(|id| Op::RemovePhoto { id }));
                 }
-                let Some(output_hash) = info.content_hash.clone() else {
+                let Some(output_hash) = crate::content::key_of(&info).map(str::to_owned) else {
                     skipped.push(json!([id.0, format!("its DNG {file_name} could not be verified")]));
                     continue;
                 };
                 let output = crate::import::CopyOutput::new(file, Some(&output_hash), &out);
                 relink_converted_source(&s.catalog, &ph, &out, &file_name, &info, &mut ops);
                 // A physical Duplicate deliberately does not claim another import of the original.
-                if input_hash != output_hash && !ph.content_hash.as_deref().is_some_and(|h| h.contains(":dup")) {
-                    ops.push(Op::SetDngOrigin { id, origin: Some(Box::new((input_hash.clone(), output_hash.clone()))) });
+                if input.sha256 != output_hash && !ph.content_hash.as_deref().is_some_and(|h| h.contains(":dup")) {
+                    ops.push(Op::SetDngOrigin { id, origin: Some(Box::new((input.sha256.clone(), output_hash.clone()))) });
                 }
                 batch.push(PlannedConversion {
                     id,
                     original: path.clone(),
                     dng: out_ref,
                     reused,
-                    input_hash,
+                    input,
                     input_stamp,
                     output_hash,
                     image: std::sync::Arc::new(image),
@@ -408,7 +409,8 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
             {
                 // A stale RAW hash rules out reusing faces, but Redo still
                 // has to check the destination against the verified DNG.
-                let input = plan.input_stamp.filter(|_| super::missing::stored_hash(previous).is_none_or(|h| h == plan.input_hash));
+                let known = crate::content::Id::of(previous);
+                let input = plan.input_stamp.filter(|_| !known.is_known() || super::missing::is_content(&plan.input, known));
                 verified.insert(
                     *id,
                     crate::ConversionProof {
@@ -668,6 +670,10 @@ fn stacked_result(mut result: Value, stacked: bool) -> Value {
 /// file relinked), i.e. a change of [`lightcraft_catalog::Photo::preview_only`], and a
 /// preview-only photo this version hasn't checked yet: its stamp is refreshed so it isn't probed
 /// again (see [`lightcraft_catalog::Photo::preview_checked`]).
+///
+/// Whether the file is the content on record is [`crate::content::Id::same`] (issue #5232). A changed file's photo
+/// is known by the new content's SHA-256 alone from then on; an unchanged one keeps what it is known by, and gets
+/// its SHA-256, if it has none, from [`digest_ops`].
 pub(crate) fn content_op(id: lightcraft_catalog::PhotoId, ph: &lightcraft_catalog::Photo, info: &crate::media::ProbeInfo) -> Option<Op> {
     // A partial probe must not erase the catalog's classification when it has no format.
     let known_type = !info.format.is_empty();
@@ -686,6 +692,13 @@ pub(crate) fn content_op(id: lightcraft_catalog::PhotoId, ph: &lightcraft_catalo
     }
 }
 
+/// Whether the file read as `info` is the content on record for `ph`. (A photo and a file of which nothing is known
+/// are as alike as they always were.)
+fn same_content(ph: &lightcraft_catalog::Photo, info: &crate::media::ProbeInfo) -> bool {
+    let (on_record, read) = (crate::content::Id::of(ph), crate::content::Id::of_file(info));
+    on_record.same(read) || !(on_record.is_known() || read.is_known())
+}
+
 /// Content facts after a caller's classification change, stamped for its effective format.
 pub(crate) fn content_facts_op(
     id: lightcraft_catalog::PhotoId,
@@ -694,20 +707,43 @@ pub(crate) fn content_facts_op(
     info: &crate::media::ProbeInfo,
 ) -> Option<Op> {
     let preview_checked = lightcraft_catalog::preview_stamp_for(format, &info.preview_only);
-    let same = info.content_hash == ph.content_hash
+    let same_content = same_content(ph, info);
+    let same = same_content
         && info.file_size == ph.file_size
         && (info.width, info.height) == (ph.width, ph.height)
         && info.preview_only == ph.preview_only
         && preview_checked == ph.preview_checked;
+    // the same content keeps what it is known by (so what is named after it stays); another is known by its SHA-256,
+    // or by the hash of a probe that takes no other
+    let (content_hash, sha256) = match same_content {
+        true => (ph.content_hash.clone(), ph.sha256.clone().or_else(|| info.sha256.clone())),
+        false => (info.content_hash.clone().filter(|_| info.sha256.is_none()), info.sha256.clone()),
+    };
     (!same).then(|| Op::SetContent {
         id,
         width: info.width,
         height: info.height,
         file_size: info.file_size,
-        content_hash: info.content_hash.clone(),
+        content_hash,
+        sha256,
         preview_only: info.preview_only.clone(),
         preview_checked,
     })
+}
+
+/// The ops that put the SHA-256 of their file on record for photo `id` and its virtual copies, where they are known
+/// by the older hash alone and the file is the one on record (`info`, a fresh probe: that hash and the size),
+/// appended to `fills`. They keep the older hash for now: what is named after it is renamed by
+/// `library.upgradeContentHashes`, which then takes it away. A file that changed is [`content_op`]'s. Bookkeeping
+/// for [`Session::apply_digests`], not part of an edit: a photo that only gets its digest was not reloaded.
+pub(crate) fn digest_ops(cat: &lightcraft_catalog::Catalog, id: lightcraft_catalog::PhotoId, info: &crate::media::ProbeInfo, fills: &mut Vec<Op>) {
+    let (Some(sha256), Some(hash)) = (&info.sha256, &info.content_hash) else { return };
+    let unread = |p: &lightcraft_catalog::Photo| {
+        p.sha256.is_none() && p.content_hash.as_deref().map(crate::content::base_hash) == Some(hash.as_str()) && p.file_size == info.file_size
+    };
+    for p in cat.photo(id).into_iter().chain(cat.photos().filter(|c| c.copy_of == Some(id))).filter(|p| unread(p)) {
+        fills.push(Op::SetHashes { id: p.id, content_hash: p.content_hash.clone(), sha256: Some(sha256.clone()) });
+    }
 }
 
 /// Ops that fill a photo's empty camera fields (camera, lens, exposure, GPS, capture time) from a fresh probe.
@@ -829,10 +865,8 @@ pub(crate) fn lens_ops(id: lightcraft_catalog::PhotoId, ph: &lightcraft_catalog:
 pub(crate) fn reload_wb_op(ph: &lightcraft_catalog::Photo, info: &crate::media::ProbeInfo, camera: &str, same_path: bool) -> Option<Op> {
     let (kind, format) = if info.format.is_empty() { (ph.kind, ph.format.as_str()) } else { (info.kind, info.format.as_str()) };
     let (wb, mode) = if kind == lightcraft_catalog::MediaKind::Raw && info.preview_only.is_none() {
-        let same_source = match (super::missing::stored_hash(ph), info.content_hash.as_deref()) {
-            (Some(old), Some(new)) => old == new,
-            _ => same_path && (info.file_size == 0 || ph.file_size == 0 || ph.file_size == info.file_size),
-        };
+        let same_source = crate::content::same_content(ph, info)
+            .unwrap_or(same_path && (info.file_size == 0 || ph.file_size == 0 || ph.file_size == info.file_size));
         let inferred = lightcraft_catalog::relative_wb_camera(format, camera);
         let relative = if !info.meta.camera.is_empty() {
             lightcraft_catalog::relative_wb_camera(format, &info.meta.camera)
@@ -932,7 +966,7 @@ pub(crate) fn lookup_meta_changed(ph: &lightcraft_catalog::Photo, metadata: &[Op
 /// leaves out [`lightcraft_catalog::Photo::preview_checked`] and the wording of a preview-only reason: those follow
 /// the app version that read the file (an update rechecks ORFs and undecodable raws), not the file.
 pub(crate) fn file_changed(ph: &lightcraft_catalog::Photo, info: &crate::media::ProbeInfo) -> bool {
-    info.content_hash != ph.content_hash
+    !same_content(ph, info)
         || info.file_size != ph.file_size
         || (info.width, info.height) != (ph.width, ph.height)
         || info.preview_only.is_some() != ph.preview_only.is_some()
@@ -995,7 +1029,8 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
         q.id = new;
         q.source = Source::File { path: dst.to_string_lossy().to_string() };
         q.file_name = dst.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
-        // the same bytes, but its own photo: no duplicate-content clash, no shared history
+        // the same bytes, but its own photo: no duplicate-content clash, no shared history (a photo known by its
+        // SHA-256 alone has no hash to mark: its Duplicate has that SHA-256, which is what its file is)
         q.content_hash = q.content_hash.map(|h| format!("{h}:dup{}", new.0));
         q.copy_of = None;
         q.copy_name = None;

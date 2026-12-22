@@ -134,11 +134,14 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     // the file may differ from the one imported (another export, a raw that decodes now or not):
     // its size, dimensions and preview-only state follow it
     let mut ops = vec![relink_op(id, &abs)];
+    let mut digests = Vec::new();
+    s.older_hash_wanted();
     let mut confirmed = false;
     if s.media.file_probe.is_some()
         && let (Some(Ok(info)), Some(ph)) = (crate::import::probe_paths(s, std::slice::from_ref(&abs)).pop(), s.catalog.photo(id))
     {
-        confirmed = info.content_hash.is_some() && !crate::cmd::convert::file_changed(ph, &info);
+        crate::cmd::convert::digest_ops(&s.catalog, id, &info, &mut digests);
+        confirmed = crate::content::key_of(&info).is_some() && !crate::cmd::convert::file_changed(ph, &info);
         let known_type = !info.format.is_empty();
         if known_type && let Some(Op::Relink { format, kind, .. }) = ops.first_mut() {
             *format = Some(info.format.clone());
@@ -182,32 +185,33 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         Err(ops) => Op::Batch { ops },
     };
     s.commit("Relink Photo", op)?;
+    s.apply_digests(digests);
     s.media.forget(id);
     Ok(json!({"id": id.0, "path": abs}))
 }
 
 /// The stored content hash of a photo, without the `:dupN` suffix duplicates get.
 pub(crate) fn stored_hash(p: &Photo) -> Option<&str> {
-    p.content_hash.as_deref().map(|h| h.split(':').next().unwrap_or(h)).filter(|h| !h.is_empty())
+    p.content_hash.as_deref().map(crate::content::base_hash).filter(|h| !h.is_empty())
 }
 
-/// The content hash of the file at `path` (as import computes it), if it can be read. Read in
-/// pieces: the file is whatever is on the disk, of any size.
-pub(crate) fn file_hash(path: &str) -> Option<String> {
+/// The content of the file at `path` (its SHA-256 as import computes it, and with `older` the older hash too, from
+/// one read), if it can be read. Read in pieces: the file is whatever is on the disk, of any size.
+pub(crate) fn file_hash(path: &str, older: bool) -> Option<lightcraft_preview::ContentId> {
     use std::io::Read;
     // the opened file must be regular (a FIFO or device would never end), and no more than its size at open is read
     let file = crate::read_file::open_for_read(path).ok()?;
     let meta = file.metadata().ok().filter(|m| m.is_file())?;
-    hash_reader(file.take(meta.len()))
+    hash_reader(file.take(meta.len()), older)
 }
 
-/// The content hash of what `r` gives, read in pieces (the hash import computes of the whole).
-pub(crate) fn hash_reader(mut r: impl std::io::Read) -> Option<String> {
-    let mut hasher = lightcraft_preview::Hasher128::new();
+/// The content of what `r` gives, read in pieces (what import computes of the whole).
+pub(crate) fn hash_reader(mut r: impl std::io::Read, older: bool) -> Option<lightcraft_preview::ContentId> {
+    let mut hasher = lightcraft_preview::ContentHasher::new(older);
     let mut piece = vec![0u8; 1 << 16];
     loop {
         match r.read(&mut piece) {
-            Ok(0) => return Some(hasher.finish().to_string()),
+            Ok(0) => return Some(hasher.finish()),
             Ok(n) => {
                 hasher.update(piece.get(..n)?);
             }
@@ -215,6 +219,17 @@ pub(crate) fn hash_reader(mut r: impl std::io::Read) -> Option<String> {
             Err(_) => return None,
         }
     }
+}
+
+/// Whether the file at `path` has the content recorded as `key` ([`crate::content::is_sha256`]).
+pub(crate) fn file_has(path: &str, key: &str) -> bool {
+    file_hash(path, !crate::content::is_sha256(key)).is_some_and(|c| is_content(&c, crate::content::Id::of_key(key)))
+}
+
+/// Whether what was read of a file (`read`) is the content `on_record` ([`crate::content::Id::same`]).
+pub(crate) fn is_content(read: &lightcraft_preview::ContentId, on_record: crate::content::Id<'_>) -> bool {
+    let older = read.legacy.map(|h| h.to_string());
+    crate::content::Id::new(older.as_deref(), Some(&read.sha256)).same(on_record)
 }
 
 #[cfg(test)]
@@ -241,10 +256,13 @@ mod tests {
     fn a_hash_read_in_pieces_is_the_hash_of_the_whole() {
         // longer than one piece, so the read loop runs more than once
         let bytes: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
-        let whole = lightcraft_preview::hash_bytes(&bytes).to_string();
-        assert_eq!(hash_reader(bytes.as_slice()).as_deref(), Some(whole.as_str()));
-        assert_eq!(hash_reader(Trickle(&bytes[..1000], false)).as_deref(), Some(lightcraft_preview::hash_bytes(&bytes[..1000]).to_string().as_str()));
-        assert_eq!(hash_reader(std::io::empty()).as_deref(), Some(lightcraft_preview::hash_bytes(&[]).to_string().as_str()));
+        let whole = lightcraft_preview::content_id(&bytes, true);
+        assert_eq!(hash_reader(bytes.as_slice(), true).as_ref(), Some(&whole));
+        assert_eq!(hash_reader(Trickle(&bytes[..1000], false), true), Some(lightcraft_preview::content_id(&bytes[..1000], true)));
+        assert_eq!(hash_reader(std::io::empty(), true), Some(lightcraft_preview::content_id(&[], true)));
+        // the older hash is the one photos were catalogued by, and is taken only when asked for
+        assert_eq!(whole.legacy, Some(lightcraft_preview::hash_bytes(&bytes)));
+        assert_eq!(hash_reader(Trickle(&bytes, false), false), Some(lightcraft_preview::content_id(&bytes, false)));
     }
 
     /// A scratch folder that goes away with the test, however it ends.
@@ -263,11 +281,12 @@ mod tests {
         std::fs::create_dir_all(&dir.0).unwrap();
         let f = dir.0.join("a.bin");
         std::fs::write(&f, b"pixels").unwrap();
-        assert_eq!(file_hash(f.to_str().unwrap()), Some(lightcraft_preview::hash_bytes(b"pixels").to_string()));
-        assert_eq!(file_hash(dir.0.join("nope").to_str().unwrap()), None);
-        assert_eq!(file_hash(dir.0.to_str().unwrap()), None, "a folder has no content hash");
+        assert_eq!(file_hash(f.to_str().unwrap(), true), Some(lightcraft_preview::content_id(b"pixels", true)));
+        assert_eq!(file_hash(f.to_str().unwrap(), false).and_then(|c| c.legacy), None);
+        assert_eq!(file_hash(dir.0.join("nope").to_str().unwrap(), true), None);
+        assert_eq!(file_hash(dir.0.to_str().unwrap(), true), None, "a folder has no content hash");
         #[cfg(unix)]
-        assert_eq!(file_hash("/dev/zero"), None, "a device never ends");
+        assert_eq!(file_hash("/dev/zero", true), None, "a device never ends");
     }
 
     /// Issue #5329: a camera's file counter wraps, so an old photo with no size or hash on record and a
@@ -281,12 +300,13 @@ mod tests {
         let bytes = b"the newer photo's pixels";
         std::fs::write(dir.0.join("moved").join("DSC09354.png"), bytes).unwrap();
         let at = |sub: &str| dir.0.join(sub).join("DSC09354.png").to_string_lossy().into_owned();
-        let old = FindCandidate { id: PhotoId(1), path: at("2025"), size: 0, hash: None, captured: None };
+        let old = FindCandidate { id: PhotoId(1), path: at("2025"), size: 0, hash: None, sha256: None, captured: None };
         let new = FindCandidate {
             id: PhotoId(2),
             path: at("2026"),
             size: bytes.len() as u64,
             hash: Some(lightcraft_preview::hash_bytes(bytes).to_string()),
+            sha256: None,
             captured: None,
         };
         let plan =
@@ -305,8 +325,18 @@ pub struct FindCandidate {
     pub path: String,
     pub size: u64,
     pub hash: Option<String>,
+    /// The SHA-256 the library has of the file, where it has one: then it, not the hash, says whether a file found
+    /// is the photo's (issue #5232).
+    pub sha256: Option<String>,
     /// When the photo was taken, as the library knows it (from the file, or a Lightroom catalog).
     pub captured: Option<String>,
+}
+
+impl FindCandidate {
+    /// The one string the content is recorded as ([`crate::content::recorded`]).
+    fn recorded(&self) -> Option<&str> {
+        self.sha256.as_deref().or(self.hash.as_deref())
+    }
 }
 
 /// The photos and catalog revision at the start of one search. Even photos
@@ -318,6 +348,12 @@ pub struct FindSnapshot {
 }
 
 impl FindSnapshot {
+    /// (tests: a search for these photos, of no library)
+    #[cfg(test)]
+    pub(crate) fn of(photos: Vec<FindCandidate>) -> Self {
+        FindSnapshot { library: 0, revision: 0, photos }
+    }
+
     /// Restrict the search to a folder without losing the snapshot revision.
     pub fn retain(&mut self, keep: impl FnMut(&FindCandidate) -> bool) {
         self.photos.retain(keep);
@@ -337,6 +373,7 @@ pub fn find_candidates(s: &Session) -> FindSnapshot {
                 path: f.to_string(),
                 size: p.file_size,
                 hash: stored_hash(p).map(str::to_string),
+                sha256: p.sha256.clone(),
                 captured: p.captured.clone(),
             })
         })
@@ -522,8 +559,14 @@ pub fn plan_find_missing(snapshot: &FindSnapshot, folder: &str) -> std::result::
         }
     }
     let mut by_size: Option<HashMap<u64, Vec<String>>> = None;
-    let mut hashes: HashMap<String, Option<String>> = HashMap::new();
-    let mut hash_of = |f: &str| hashes.entry(f.to_string()).or_insert_with(|| file_hash(f)).clone();
+    let mut hashes: HashMap<String, Option<lightcraft_preview::ContentId>> = HashMap::new();
+    // (the older hash is taken of the files only when a lost photo is known by nothing else)
+    let older = lost.iter().any(|c| c.hash.is_some() && c.sha256.is_none());
+    // whether file `f` has the content on record as `known`
+    let mut has_content = |f: &str, known: crate::content::Id<'_>| {
+        let read = hashes.entry(f.to_string()).or_insert_with(|| file_hash(f, older));
+        read.as_ref().is_some_and(|c| is_content(c, known))
+    };
     let size_of = |f: &str| std::fs::metadata(f).map(|m| m.len()).ok();
     let mut used: HashSet<String> = HashSet::new();
     // 1 and 2 read the file's content and find the library's: they run for every photo before 3, so a
@@ -531,12 +574,15 @@ pub fn plan_find_missing(snapshot: &FindSnapshot, folder: &str) -> std::result::
     // camera's file counter wraps, and an older photo of the same name may have no size or hash)
     let mut confirmed: Vec<Option<(String, MatchBy)>> = vec![None; lost.len()];
     for (c, slot) in lost.iter().zip(confirmed.iter_mut()) {
-        let Some(h) = c.hash.as_deref() else { continue };
+        let known = crate::content::Id::new(c.hash.as_deref(), c.sha256.as_deref());
+        if !known.is_known() {
+            continue;
+        }
         let size = c.size;
         // 1. same name and size, confirmed by the content hash
         let mut hit: Option<(String, MatchBy)> = by_name
             .get(&name_key(&c.path))
-            .and_then(|v| v.iter().find(|f| !used.contains(*f) && (size == 0 || size_of(f) == Some(size)) && hash_of(f).as_deref() == Some(h)))
+            .and_then(|v| v.iter().find(|f| !used.contains(*f) && (size == 0 || size_of(f) == Some(size)) && has_content(f, known)))
             .map(|f| (f.clone(), MatchBy::Name));
         // 2. renamed: same content, and same size when one is on record
         if hit.is_none() {
@@ -552,10 +598,10 @@ pub fn plan_find_missing(snapshot: &FindSnapshot, folder: &str) -> std::result::
                 });
                 hit = sizes
                     .get(&size)
-                    .and_then(|v| v.iter().find(|f| !used.contains(*f) && hash_of(f).as_deref() == Some(h)))
+                    .and_then(|v| v.iter().find(|f| !used.contains(*f) && has_content(f, known)))
                     .map(|f| (f.clone(), MatchBy::Content));
             } else {
-                hit = files.iter().find(|f| !used.contains(*f) && hash_of(f).as_deref() == Some(h)).map(|f| (f.clone(), MatchBy::Content));
+                hit = files.iter().find(|f| !used.contains(*f) && has_content(f, known)).map(|f| (f.clone(), MatchBy::Content));
             }
         }
         if let Some((path, _)) = &hit {
@@ -592,7 +638,7 @@ pub fn plan_find_missing(snapshot: &FindSnapshot, folder: &str) -> std::result::
             to: path,
             by,
             verified,
-            verified_hash: if verified { c.hash.clone() } else { None },
+            verified_hash: if verified { c.recorded().map(str::to_string) } else { None },
         });
     }
     plan.missing = lost.len() - plan.found.len();
@@ -734,6 +780,7 @@ pub struct DriveIo<'a> {
     pub size: &'a dyn Fn(&str) -> Option<u64>,
     pub captured: &'a dyn Fn(&str) -> Option<String>,
     pub hash: &'a dyn Fn(&str) -> Option<String>,
+    pub sha256: &'a dyn Fn(&str) -> Option<String>,
 }
 
 /// Find Missing Photos on other drives: each missing photo's file looked for at the same path on every other
@@ -770,7 +817,8 @@ pub fn plan_other_drives(snapshot: &FindSnapshot, roots: &[String], verify_hash:
         is_file: &|f| Path::new(f).is_file(),
         size: &|f| std::fs::metadata(f).map(|m| m.len()).ok(),
         captured: &file_capture_time,
-        hash: &file_hash,
+        hash: &|f| file_hash(f, true).and_then(|c| c.legacy).map(|h| h.to_string()),
+        sha256: &|f| file_hash(f, false).map(|c| c.sha256),
     };
     // (a missing photo's own path, or a drive, may be a card reader with no card in it: no "No Disk" dialog)
     let found = lightcraft_sysmem::quiet_drive_errors(|| plan_other_drives_with(&snapshot.photos, roots, verify_hash, only, user.as_deref(), &io));
@@ -795,7 +843,8 @@ pub fn plan_other_drives_with(
     for c in &lost {
         let Some((root, rest)) = split_volume(&c.path, user) else { continue };
         let want_time = c.captured.as_deref().and_then(capture_key);
-        let hash = c.hash.as_deref().filter(|_| verify_hash);
+        // (the SHA-256 where the library has one: then it alone says)
+        let hash = c.recorded().filter(|_| verify_hash);
         let mut hits: Vec<Hit> = Vec::new();
         for r in roots {
             if same_root(r, root) {
@@ -814,7 +863,7 @@ pub fn plan_other_drives_with(
             // 2. the content hash on record, when asked for and known, must match: it decides even when the capture
             //    times differ (one edited since)
             let hashed = match hash {
-                Some(h) if (io.hash)(&file).as_deref() != Some(h) => continue,
+                Some(h) if (if crate::content::is_sha256(h) { io.sha256 } else { io.hash })(&file).as_deref() != Some(h) => continue,
                 Some(_) => true,
                 None => false,
             };
@@ -841,7 +890,7 @@ pub fn plan_other_drives_with(
             used.insert(path_key(&to));
             // (a hash read and confirmed is the content's proof: kept, like a folder search's, should the library
             // change before the relink)
-            let verified_hash = if hashed { c.hash.clone() } else { None };
+            let verified_hash = if hashed { c.recorded().map(str::to_string) } else { None };
             plan.found.push(FoundFile { id: c.id, from: c.path.clone(), to, by: MatchBy::Drive, verified: hashed, verified_hash });
         }
     }
@@ -919,8 +968,12 @@ fn commit_find(s: &mut Session, plan: FindPlan) -> Result<Value> {
         }
         // Reload or Undo may have changed even the recorded hash at the
         // same path. The worker verified that previous value only.
-        let still_verified =
-            || f.verified && f.verified_hash.as_deref().is_some_and(|hash| s.catalog.photo(f.id).and_then(|photo| stored_hash(photo)) == Some(hash));
+        let still_verified = || {
+            f.verified
+                && f.verified_hash
+                    .as_deref()
+                    .is_some_and(|hash| s.catalog.photo(f.id).and_then(|photo| crate::content::recorded(photo)) == Some(hash))
+        };
         if (stale && !still_verified()) || in_use.contains(&path_key(&f.to)) {
             missing = missing.saturating_add(1);
             continue;
@@ -1046,13 +1099,21 @@ mod drive_tests {
                 size: &|f| self.0.get(f).map(|e| e.0),
                 captured: &|f| self.0.get(f).and_then(|e| e.1.map(str::to_string)),
                 hash: &|f| self.0.get(f).map(|e| e.2.to_string()),
+                sha256: &|_| None,
             };
             plan_other_drives_with(candidates, &roots, verify_hash, only.as_ref(), Some("john"), &io)
         }
     }
 
     fn photo(id: u64, path: &str, size: u64, captured: Option<&str>, hash: Option<&str>) -> FindCandidate {
-        FindCandidate { id: PhotoId(id), path: path.into(), size, hash: hash.map(str::to_string), captured: captured.map(str::to_string) }
+        FindCandidate {
+            id: PhotoId(id),
+            path: path.into(),
+            size,
+            hash: hash.map(str::to_string),
+            sha256: None,
+            captured: captured.map(str::to_string),
+        }
     }
 
     #[test]
@@ -1254,6 +1315,7 @@ mod drive_tests {
                 disk.0.get(f).and_then(|e| e.1.map(str::to_string))
             },
             hash: &|f| disk.0.get(f).map(|e| e.2.to_string()),
+            sha256: &|_| None,
         };
         let photos = [
             photo(1, r"D:\a.ARW", 100, Some("2020-05-01T10:00:00"), Some("h1")),

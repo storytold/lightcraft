@@ -40,6 +40,7 @@ fn library(name: &str) -> Lib {
         height: p.height,
         file_size: p.file_size,
         content_hash: p.content_hash.clone(),
+        sha256: None,
         preview_only: p.preview_only.clone(),
         preview_checked: OTHER.into(),
     })
@@ -316,6 +317,7 @@ fn relinked_copy_rechecks_its_own_file() {
         width: p.width,
         height: p.height,
         file_size: p.file_size,
+        sha256: p.sha256.clone(),
         content_hash: p.content_hash.clone(),
         preview_only: p.preview_only.clone(),
         preview_checked: OTHER.into(),
@@ -347,6 +349,7 @@ fn stale_copy_is_checked_when_its_parent_is_current() {
         width: p.width,
         height: p.height,
         file_size: p.file_size,
+        sha256: p.sha256.clone(),
         content_hash: p.content_hash.clone(),
         preview_only: p.preview_only.clone(),
         preview_checked: APP_VERSION.into(),
@@ -375,6 +378,7 @@ fn review_stale_copies_share_one_probe_when_the_parent_is_current() {
         width: p.width,
         height: p.height,
         file_size: p.file_size,
+        sha256: p.sha256.clone(),
         content_hash: p.content_hash.clone(),
         preview_only: p.preview_only.clone(),
         preview_checked: APP_VERSION.into(),
@@ -468,11 +472,11 @@ fn a_restored_copy_joins_its_same_file_probe() {
     replace_checked_orf(&x.file);
     let probe = reload::file_probe(&x.s).unwrap()(&x.file.to_string_lossy()).unwrap();
     x.s.execute("edit.redo", &json!({})).unwrap();
-    assert_ne!(x.s.catalog.photo(copy).unwrap().content_hash, probe.content_hash);
-    let hash = probe.content_hash.clone();
+    assert_ne!(x.s.catalog.photo(copy).unwrap().sha256, probe.sha256);
+    let hash = probe.sha256.clone();
     let completed = reload::apply(&mut x.s, items, vec![Ok(probe)]).unwrap();
     assert!(completed.reloaded.contains(&copy));
-    assert_eq!(x.s.catalog.photo(copy).unwrap().content_hash, hash);
+    assert_eq!(x.s.catalog.photo(copy).unwrap().sha256, hash);
 }
 
 #[test]
@@ -518,12 +522,12 @@ fn reload_refreshes_a_recently_deleted_virtual_copy() {
     let copy = PhotoId(x.s.execute("photo.virtualCopy", &json!({"ids": [x.id.0]})).unwrap()["ids"][0].as_u64().unwrap());
     x.s.commit("Delete", Op::SetDeleted { id: copy, deleted: true }).unwrap();
     replace_checked_orf(&x.file);
-    let hash = crate::cmd::reload::file_probe(&x.s).unwrap()(&x.file.to_string_lossy()).unwrap().content_hash;
-    assert_ne!(x.s.catalog.photo(copy).unwrap().content_hash, hash);
+    let hash = crate::cmd::reload::file_probe(&x.s).unwrap()(&x.file.to_string_lossy()).unwrap().sha256;
+    assert_ne!(x.s.catalog.photo(copy).unwrap().sha256, hash);
     let r = x.s.execute("photo.reload", &json!({"ids": [x.id.0]})).unwrap();
     assert!(r.get("failed").is_none(), "{r}");
     x.s.commit("Restore", Op::SetDeleted { id: copy, deleted: false }).unwrap();
-    assert_eq!(x.s.catalog.photo(copy).unwrap().content_hash, hash);
+    assert_eq!(x.s.catalog.photo(copy).unwrap().sha256, hash);
 }
 
 #[test]
@@ -577,10 +581,10 @@ fn recheck_refreshes_a_copy_created_during_the_probe() {
     replace_checked_orf(&x.file);
     let info = recheck::file_probe(&x.s).unwrap()(&x.file.to_string_lossy()).unwrap();
     let copy = PhotoId(x.s.execute("photo.virtualCopy", &json!({"id": x.id.0})).unwrap()["ids"][0].as_u64().unwrap());
-    assert_ne!(x.s.catalog.photo(copy).unwrap().content_hash, info.content_hash);
+    assert_ne!(x.s.catalog.photo(copy).unwrap().sha256, info.sha256);
     let out = recheck::apply(&mut x.s, listed.into_iter().map(|item| (item, Ok(info.clone()))).collect()).unwrap();
     assert!(out.updated.contains(&copy));
-    assert_eq!(x.s.catalog.photo(copy).unwrap().content_hash, info.content_hash);
+    assert_eq!(x.s.catalog.photo(copy).unwrap().sha256, info.sha256);
 }
 
 #[test]
@@ -626,6 +630,7 @@ fn orf_decoder_upgrade_rechecks_legacy_library_and_local_records() {
                 width: p.width,
                 height: p.height,
                 file_size: p.file_size,
+                sha256: p.sha256.clone(),
                 content_hash: p.content_hash.clone(),
                 preview_only: Some("Olympus compressed ORF".into()),
                 // The withdrawn decoder used the same app version as this build.
@@ -666,6 +671,7 @@ fn review_recheck_after_relink_keeps_fresh_facts_and_the_untouched_copy() {
             width: p.width,
             height: p.height,
             file_size: 0,
+            sha256: p.sha256.clone(),
             content_hash: p.content_hash.clone(),
             preview_only: None,
             preview_checked: p.preview_checked.clone(),
@@ -678,6 +684,7 @@ fn review_recheck_after_relink_keeps_fresh_facts_and_the_untouched_copy() {
             width: p.width,
             height: p.height,
             file_size: p.file_size,
+            sha256: p.sha256.clone(),
             content_hash: p.content_hash.clone(),
             preview_only: None,
             preview_checked: OTHER.into(),
@@ -795,6 +802,7 @@ fn a_stamp_only_recheck_keeps_the_face_scan() {
         width: p.width,
         height: p.height,
         file_size: p.file_size,
+        sha256: p.sha256.clone(),
         content_hash: p.content_hash.clone(),
         preview_only: None,
         preview_checked: OTHER.into(),
@@ -885,13 +893,13 @@ fn overlapping_source_checks(older_recheck: bool) {
     let reloading = (!older_recheck).then(|| crate::cmd::reload::plan(&mut x.s, &json!({"ids": [x.id.0]})).unwrap());
     let old = recheck::file_probe(&x.s).unwrap()(&x.file.to_string_lossy()).unwrap();
     replace_checked_orf(&x.file);
-    let replacement = Some(lightcraft_preview::hash_bytes(&std::fs::read(&x.file).unwrap()).to_string());
-    assert_ne!(replacement, old.content_hash);
+    let replacement = Some(lightcraft_preview::content_id(&std::fs::read(&x.file).unwrap(), false).sha256);
+    assert_ne!(replacement, old.sha256);
     let command = if older_recheck { "photo.reload" } else { "library.recheckPreviewOnly" };
     let result = x.s.execute(command, &json!({"ids": [x.id.0], "all": true})).unwrap();
     assert_eq!(result[if older_recheck { "reloaded" } else { "updated" }], json!([x.id.0]));
     let current = x.s.catalog.photo(x.id).unwrap().clone();
-    assert_eq!(current.content_hash, replacement, "the newer check applied the replacement bytes");
+    assert_eq!(current.sha256, replacement, "the newer check applied the replacement bytes");
     assert!(current.format == "ORF" && !current.preview_only_stale(), "current decoder facts still require ticket ordering");
     let updated = if let Some(items) = checking {
         recheck::apply(&mut x.s, items.into_iter().map(|item| (item, Ok(old.clone()))).collect()).unwrap().updated
@@ -900,5 +908,5 @@ fn overlapping_source_checks(older_recheck: bool) {
     };
     assert!(updated.is_empty());
     assert_eq!(x.s.catalog.photo(x.id).unwrap(), &current);
-    assert_eq!(x.s.catalog.photo(x.id).unwrap().content_hash, replacement);
+    assert_eq!(x.s.catalog.photo(x.id).unwrap().sha256, replacement);
 }

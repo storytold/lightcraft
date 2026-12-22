@@ -281,6 +281,7 @@ fn same_content_as_another_photo() {
         height: p.height,
         file_size: p.file_size,
         content_hash: Some(hash.into()),
+        sha256: None,
         preview_only: None,
         preview_checked: String::new(),
     };
@@ -289,6 +290,56 @@ fn same_content_as_another_photo() {
     // gone for good
     cat.apply(Op::RemovePhoto { id: PhotoId(6) }).unwrap();
     assert_eq!(same(&cat), vec![1, 7]);
+}
+
+/// Issue #5232: two photos are the same content when their SHA-256 is the same; where one of them has none on
+/// record (it was catalogued before the SHA-256 was kept), when their older hash is. A photo that has only the one is
+/// never taken for the content of a photo that has only the other.
+#[test]
+fn same_content_takes_the_sha256_where_both_photos_have_one() {
+    use crate::Op;
+    let (a, b) = ("a".repeat(64), "b".repeat(64));
+    let mut cat = Catalog::new();
+    for id in 1..=3 {
+        let mut p = photo(id);
+        p.content_hash = Some("aa".into());
+        cat.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    let same = |cat: &Catalog| -> Vec<u64> {
+        let r = rs(json!({"rules": [{"field": "sameContent", "op": "is", "value": true}]}));
+        let mut ids: Vec<u64> = cat.photos().filter(|p| r.matches(p, cat)).map(|p| p.id.0).collect();
+        ids.sort_unstable();
+        ids
+    };
+    let hashes = |id: u64, hash: Option<&str>, sha256: Option<&String>| Op::SetHashes {
+        id: PhotoId(id),
+        content_hash: hash.map(str::to_string),
+        sha256: sha256.cloned(),
+    };
+    assert_eq!(same(&cat), vec![1, 2, 3]);
+    // one digest on record changes nothing: the others have none to compare it with
+    cat.apply(hashes(1, Some("aa"), Some(&a))).unwrap();
+    assert_eq!(same(&cat), vec![1, 2, 3]);
+    // another digest: 1 and 2 are different files with one older hash, and each is still compared with 3 by that
+    // hash; the photos with it count as touched, so album counts and views follow
+    let before = cat.revision;
+    let undo = cat.apply(hashes(2, Some("aa"), Some(&b))).unwrap();
+    assert_eq!(same(&cat), vec![1, 2, 3]);
+    assert_eq!(cat.touched_since(before), Some(vec![PhotoId(1), PhotoId(2), PhotoId(3)]));
+    cat.apply(hashes(3, Some("aa"), Some(&b))).unwrap();
+    assert_eq!(same(&cat), vec![2, 3], "1 is no other photo's content");
+    // 2 gives up the older hash: it is still 3's content, by the SHA-256
+    cat.apply(hashes(2, None, Some(&b))).unwrap();
+    assert_eq!(same(&cat), vec![2, 3]);
+    cat.apply(Op::RemovePhoto { id: PhotoId(3) }).unwrap();
+    assert_eq!(same(&cat), Vec::<u64>::new(), "two digests: two contents");
+    // a photo known by the older hash alone and one known by the SHA-256 alone are not compared
+    cat.apply(hashes(1, Some("aa"), None)).unwrap();
+    assert_eq!(same(&cat), Vec::<u64>::new());
+    // taken back, 2 has the older hash and no digest again
+    cat.apply(hashes(2, Some("aa"), Some(&b))).unwrap();
+    cat.apply(undo).unwrap();
+    assert_eq!(same(&cat), vec![1, 2]);
 }
 
 /// In a Stack, Video Duration (seconds; photos have none), Cropped and Treatment.

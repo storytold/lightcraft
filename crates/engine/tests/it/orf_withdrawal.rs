@@ -82,6 +82,7 @@ fn mark_orf_preview_only(s: &mut Session) {
             height: p.height,
             file_size: p.file_size,
             content_hash: p.content_hash.clone(),
+            sha256: None,
             preview_checked: p.preview_stamp(&preview_only),
             preview_only,
         })
