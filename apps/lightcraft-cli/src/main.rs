@@ -567,7 +567,8 @@ fn synth_merge(args: &[String]) -> Result<(), String> {
         "hdr" => {
             for (k, b) in lightcraft_merge::synth::bracket_dngs(1800, 1200, &[-2.0, 0.0, 2.0]).map_err(|e| e.to_string())?.into_iter().enumerate() {
                 let p = Path::new(&dir).join(format!("bracket-{k}.dng"));
-                std::fs::write(&p, b).map_err(|e| e.to_string())?;
+                // replaces what is there, never writes through a link planted at the name
+                lightcraft_engine::export::write_file(&p.to_string_lossy(), &b)?;
                 written.push(p);
             }
         }
@@ -581,7 +582,7 @@ fn synth_merge(args: &[String]) -> Result<(), String> {
                 let img = v.to_srgb8();
                 let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default())
                     .map_err(|e| e.to_string())?;
-                std::fs::write(&p, png).map_err(|e| e.to_string())?;
+                lightcraft_engine::export::write_file(&p.to_string_lossy(), &png)?;
                 written.push(p);
             }
         }

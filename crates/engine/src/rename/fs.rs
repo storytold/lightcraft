@@ -171,8 +171,9 @@ impl MoveFs for RealFs {
         }
         // Without exclusive rename a hard link still fails when `b` exists. Volumes with
         // neither (FAT, some network shares) fall back to a plain rename after the check above.
+        let linked = std::fs::symlink_metadata(a).ok();
         match std::fs::hard_link(a, b) {
-            Ok(()) => std::fs::remove_file(a).inspect_err(|_| {
+            Ok(()) => remove_linked_source(a, linked.as_ref()).inspect_err(|_| {
                 // both names are the same file: dropping the new one loses nothing
                 let _ = std::fs::remove_file(b);
             }),
@@ -608,19 +609,30 @@ impl MoveFs for ListedSources<'_> {
     }
 }
 
+/// After a hard link `a` -> `b`, remove the name `a` only when it still names the file that was linked (`linked`, the
+/// source's metadata taken just before): a folder swapped in between can't send the removal to another file.
+fn remove_linked_source(a: &Path, linked: Option<&std::fs::Metadata>) -> std::io::Result<()> {
+    match linked {
+        Some(linked) => lightcraft_catalog::safe_file::remove_entry_if_unchanged(a, linked),
+        None => Err(std::io::Error::other(format!("{} changed while it was being moved", a.display()))),
+    }
+}
+
 /// Move `a` to `b` on another volume: copy (never replacing), compare the copy with the original
 /// byte for byte, and only then remove the original. A copy that doesn't match is removed.
 fn move_across_volumes(fs: &RealFs, a: &Path, b: &Path) -> std::io::Result<()> {
     fs.copy_no_replace(a, b)?;
-    if !same_contents(a, b).unwrap_or(false) {
+    // the handle the bytes were compared through is the file removed afterwards, so an ancestor of `a` swapped since
+    // can't send the removal to another file
+    let Some(verified) = crate::import_move::same_bytes_keeping(a, b).ok().flatten() else {
         let _ = std::fs::remove_file(b);
         return Err(std::io::Error::other(format!("the copy at {} did not match the original; the original was kept", b.display())));
-    }
+    };
     if let Err(e) = sync_parent(b) {
         let _ = std::fs::remove_file(b);
         return Err(e);
     }
-    std::fs::remove_file(a).inspect_err(|_| {
+    lightcraft_catalog::safe_file::remove_file_if_same(a, &verified).inspect_err(|_| {
         // the original stays: drop the copy so the file isn't in two places
         let _ = std::fs::remove_file(b);
     })
@@ -646,6 +658,7 @@ fn sync_parent(_b: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) use crate::import_move::same_bytes as same_contents;
 
 /// `from` → `to` differs only in letter case and `to` is that very file (a case-insensitive

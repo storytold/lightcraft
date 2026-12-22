@@ -534,6 +534,185 @@ pub fn names_handle(path: &Path, file: &File) -> bool {
     }
 }
 
+/// Remove the directory entry `path` only when it is still the file `file` (an open handle the caller read and
+/// verified). See [`remove_entry_if_unchanged`] for how the entry is matched and what race remains.
+pub fn remove_file_if_same(path: &Path, file: &File) -> io::Result<()> {
+    #[cfg(not(unix))]
+    if !names_handle(path, file) {
+        return Err(io::Error::other(format!("{} is not the file that was checked any more; it was left in place", path.display())));
+    }
+    remove_entry_if_unchanged(path, &file.metadata()?)
+}
+
+/// Remove the directory entry `path` only when it still has the identity `before` recorded (a file or a link). On
+/// Unix the entry is looked at and unlinked relative to one handle on its folder (never following a link at the
+/// name), so a folder or ancestor swapped for a link after the check can't send the removal to another file: an entry
+/// with another device and inode is refused and stays. Remaining race: the folder is opened from `path` once, so a swap
+/// that leaves the very same inode at the same name still passes. Elsewhere the entry's size and modification time are
+/// compared just before the removal, which is a check, not a handle (Windows has no unlink-by-folder-handle in std).
+pub fn remove_entry_if_unchanged(path: &Path, before: &fs::Metadata) -> io::Result<()> {
+    let changed = || io::Error::other(format!("{} is not the file that was checked any more; it was left in place", path.display()));
+    #[cfg(unix)]
+    {
+        use rustix::fs::{AtFlags, Mode, OFlags, statat, unlinkat};
+        use std::os::unix::fs::MetadataExt;
+        let name = path.file_name().ok_or_else(changed)?;
+        let folder = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let dir = rustix::fs::open(folder, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())?;
+        let entry = statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        if before.ino() == 0 || (entry.st_ino, entry.st_dev as u64) != (before.ino(), before.dev()) {
+            return Err(changed());
+        }
+        Ok(unlinkat(&dir, name, AtFlags::empty())?)
+    }
+    #[cfg(not(unix))]
+    {
+        let now = fs::symlink_metadata(path)?;
+        if now.len() != before.len() || now.modified().ok() != before.modified().ok() {
+            return Err(changed());
+        }
+        fs::remove_file(path)
+    }
+}
+
+/// Remove `path` through a handle on its folder that was opened without following a link at the folder's own name
+/// (the folder of a cache shard that was swapped for a link after a listing is refused, never walked into). The folder's
+/// ancestors are resolved as the caller named them. Elsewhere the folder is looked at first (no handle is available).
+pub fn remove_file_in_real_dir(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let (dir, name) = open_real_parent(path)?;
+        Ok(rustix::fs::unlinkat(&dir, name, rustix::fs::AtFlags::empty())?)
+    }
+    #[cfg(not(unix))]
+    {
+        require_real_parent(path)?;
+        fs::remove_file(path)
+    }
+}
+
+/// [`remove_file_in_real_dir`] for a file of the cache `root`: a file directly in `root` (a flat legacy name) is
+/// removed as named, since `root` is the user's choice and may be a link; a file in a shard folder is not removed
+/// through a shard that is a link.
+pub fn remove_file_in_shard(root: &Path, path: &Path) -> io::Result<()> {
+    if path.parent() == Some(root) { fs::remove_file(path) } else { remove_file_in_real_dir(path) }
+}
+
+/// Rename `from` to `to`, which must be in the same folder, relative to one handle on that folder opened without
+/// following a link at its name (see [`remove_file_in_real_dir`]).
+pub fn rename_in_real_dir(from: &Path, to: &Path) -> io::Result<()> {
+    if from.parent() != to.parent() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "both names must be in one folder"));
+    }
+    #[cfg(unix)]
+    {
+        let (dir, name) = open_real_parent(from)?;
+        let to_name = to.file_name().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no file name"))?;
+        Ok(rustix::fs::renameat(&dir, name, &dir, to_name)?)
+    }
+    #[cfg(not(unix))]
+    {
+        require_real_parent(from)?;
+        fs::rename(from, to)
+    }
+}
+
+/// The folder of `path`, opened as a directory and never through a link at its own name, and `path`'s file name.
+#[cfg(unix)]
+fn open_real_parent(path: &Path) -> io::Result<(rustix::fd::OwnedFd, &std::ffi::OsStr)> {
+    use rustix::fs::{Mode, OFlags};
+    let name = path.file_name().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no file name"))?;
+    let folder = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let dir = rustix::fs::open(folder, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?;
+    Ok((dir, name))
+}
+
+#[cfg(not(unix))]
+fn require_real_parent(path: &Path) -> io::Result<()> {
+    let folder = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    if fs::symlink_metadata(folder)?.is_dir() { Ok(()) } else { Err(io::Error::other(format!("{} is a link, not a folder", folder.display()))) }
+}
+
+/// A folder held open, so that names made inside it all resolve against that one folder, however the folders above it
+/// are renamed or replaced by links afterwards (issue: a path checked and then written again is resolved twice).
+/// On Linux the names are `/proc/self/fd/N/<name>`, which stay with the open folder; elsewhere the folder's resolved
+/// path, which narrows the window to the moment it was resolved but doesn't close it.
+pub struct PinnedFolder {
+    shown: PathBuf,
+    base: PathBuf,
+    real: PathBuf,
+    _handle: Option<File>,
+}
+
+impl PinnedFolder {
+    /// Pin the existing folder `folder` (a link in its path is followed now, once).
+    pub fn open(folder: &Path) -> io::Result<Self> {
+        Self::open_with(folder, true)
+    }
+
+    /// [`Self::open`], refusing a folder that is itself a link (the shard of a cache): links above it are followed.
+    pub fn open_real(folder: &Path) -> io::Result<Self> {
+        Self::open_with(folder, false)
+    }
+
+    /// Pin `folder`, a shard folder of the cache `root` (or `root` itself, which is the user's choice and may be a link):
+    /// a shard that is a link is refused.
+    pub fn open_shard(root: &Path, folder: &Path) -> io::Result<Self> {
+        Self::open_with(folder, folder == root)
+    }
+
+    fn open_with(folder: &Path, follow: bool) -> io::Result<Self> {
+        let folder = if folder.as_os_str().is_empty() { Path::new(".") } else { folder };
+        let shown = folder.to_path_buf();
+        if !follow && fs::symlink_metadata(folder)?.file_type().is_symlink() {
+            return Err(io::Error::other(format!("{} is a link, not a folder", folder.display())));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut options = OpenOptions::new();
+            options.read(true);
+            if !follow {
+                options.custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY);
+            }
+            let handle = options.open(folder)?;
+            if !handle.metadata()?.is_dir() {
+                return Err(io::Error::new(io::ErrorKind::NotADirectory, format!("{} is not a folder", folder.display())));
+            }
+            let base = PathBuf::from(format!("/proc/self/fd/{}", handle.as_raw_fd()));
+            // without /proc the folder is resolved once, here
+            if let Ok(real) = fs::read_link(&base) {
+                return Ok(Self { shown, base, real, _handle: Some(handle) });
+            }
+        }
+        let real = fs::canonicalize(folder)?;
+        Ok(Self { base: real.clone(), real, shown, _handle: None })
+    }
+
+    /// The path to operate on for the entry `name` of the folder.
+    pub fn entry(&self, name: &std::ffi::OsStr) -> PathBuf {
+        self.base.join(name)
+    }
+
+    /// The pinned folder's resolved path now plus `name`: what another process (the desktop, asked to check a target) can
+    /// resolve. Writes go through [`Self::entry`], which stays with the folder this names.
+    pub fn resolved(&self, name: &std::ffi::OsStr) -> PathBuf {
+        self.real.join(name)
+    }
+
+    /// The path as the caller named it, for messages.
+    pub fn shown(&self, name: &std::ffi::OsStr) -> PathBuf {
+        self.shown.join(name)
+    }
+
+    /// `text` with the pinned folder's working path replaced by the folder as named (error messages made from
+    /// [`Self::entry`] paths).
+    pub fn explain(&self, text: String) -> String {
+        text.replace(&*self.base.to_string_lossy(), &self.shown.to_string_lossy())
+    }
+}
+
 /// Do `a` and `b` name the same existing file (through hard links, symlinks, `..`,
 /// case-insensitive names)?
 pub fn same_file(a: &Path, b: &Path) -> bool {
@@ -774,6 +953,41 @@ pub(crate) fn plant_link(target: &Path, link: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_shard_swapped_for_a_link_is_never_removed_or_renamed_through() {
+        let dir = temp("real-parent");
+        let (shard, outside) = (dir.join("ab"), dir.join("outside"));
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("x.jpg"), b"keep").unwrap();
+        std::os::unix::fs::symlink(&outside, &shard).unwrap();
+        assert!(remove_file_in_real_dir(&shard.join("x.jpg")).is_err());
+        assert!(rename_in_real_dir(&shard.join("x.jpg"), &shard.join("y.jpg")).is_err());
+        assert_eq!(fs::read(outside.join("x.jpg")).unwrap(), b"keep");
+        fs::remove_file(&shard).unwrap();
+        fs::create_dir(&shard).unwrap();
+        fs::write(shard.join("x.jpg"), b"x").unwrap();
+        rename_in_real_dir(&shard.join("x.jpg"), &shard.join("y.jpg")).unwrap();
+        remove_file_in_real_dir(&shard.join("y.jpg")).unwrap();
+        assert!(!shard.join("y.jpg").exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pinned_folder_keeps_naming_the_folder_it_opened() {
+        let dir = temp("pinned");
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        let pinned = PinnedFolder::open(&a).unwrap();
+        // `a` is replaced by a link to `b` after the folder was pinned
+        fs::rename(&a, dir.join("a-moved")).unwrap();
+        std::os::unix::fs::symlink(&b, &a).unwrap();
+        write_atomic_nosync(&pinned.entry("out.txt".as_ref()), b"hi").unwrap();
+        assert!(dir.join("a-moved").join("out.txt").exists());
+        assert!(!b.join("out.txt").exists());
+    }
 
     #[cfg(any(unix, windows))]
     #[test]

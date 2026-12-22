@@ -6132,6 +6132,7 @@ dependencies = [
  "libc",
  "lightcraft-raster",
  "log",
+ "rustix 1.1.6",
  "siphasher",
 ]
 

@@ -912,3 +912,40 @@ fn a_rollback_leaves_a_file_that_replaced_the_placed_one() {
     assert!(src.join("b.png").exists(), "the source is never touched");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn an_organizing_folder_that_is_a_link_out_of_the_destination_is_refused() {
+    let base = temp_dir("link-out");
+    let (root, outside) = (base.join("dest"), base.join("outside"));
+    std::fs::create_dir_all(root.join("inside-target")).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("2026")).unwrap();
+    std::os::unix::fs::symlink(root.join("inside-target"), root.join("2027")).unwrap();
+    let out = crate::import_move::dir_stays_inside(&root, &root.join("2026").join("2026-05-01"));
+    assert!(out.is_err(), "{out:?}");
+    assert!(!outside.join("2026-05-01").exists());
+    assert!(crate::import_move::dir_stays_inside(&root, &root.join("2027").join("a")).is_ok(), "a link that stays inside is fine");
+    assert!(crate::import_move::dir_stays_inside(&root, &root.join("2028").join("a")).is_ok(), "folders not there yet are fine");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_moved_source_is_removed_only_when_its_name_is_still_the_compared_file() {
+    let base = temp_dir("finish-swap");
+    let (src_dir, other) = (base.join("card"), base.join("other"));
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    let (a, b) = (src_dir.join("IMG_1.jpg"), base.join("copy.jpg"));
+    std::fs::write(&a, b"same").unwrap();
+    std::fs::write(&b, b"same").unwrap();
+    std::fs::write(other.join("IMG_1.jpg"), b"precious").unwrap();
+    let compared = crate::import_move::same_bytes_keeping(&a, &b).unwrap().unwrap();
+    // the card's folder is replaced by a link to another folder after the bytes were compared
+    std::fs::rename(&src_dir, base.join("card-moved")).unwrap();
+    std::os::unix::fs::symlink(&other, &src_dir).unwrap();
+    assert!(lightcraft_catalog::safe_file::remove_file_if_same(&a, &compared).is_err());
+    assert_eq!(std::fs::read(other.join("IMG_1.jpg")).unwrap(), b"precious");
+    let _ = std::fs::remove_dir_all(&base);
+}

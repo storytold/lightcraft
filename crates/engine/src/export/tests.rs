@@ -2627,3 +2627,29 @@ fn film_camera_as_exif_keeps_the_scanner_in_a_format_without_xmp() {
     let jpeg = exif_of(ExportFormat::Jpeg);
     assert_eq!((jpeg.make, jpeg.model.as_deref()), (None, Some("Pentax K1000")));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_guarded_write_lands_in_the_folder_that_was_checked_even_if_a_parent_is_swapped_for_a_link() {
+    let base = std::env::temp_dir().join(format!("lc-guarded-write-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (out, elsewhere) = (base.join("out"), base.join("elsewhere"));
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let target = out.join("sheet.pdf");
+    let swapped = std::cell::Cell::new(false);
+    // the check is the moment an attacker swaps the folder: the write that follows must not follow the new link
+    let check = |_: &std::path::Path, _: &std::path::Path| {
+        std::fs::rename(&out, base.join("out-moved")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &out).unwrap();
+        swapped.set(true);
+        Ok(())
+    };
+    super::write_file_guarded(&target.to_string_lossy(), b"pdf", false, &check).unwrap();
+    assert!(swapped.get());
+    assert!(base.join("out-moved").join("sheet.pdf").exists());
+    assert!(!elsewhere.join("sheet.pdf").exists());
+    let refused = |_: &std::path::Path, _: &std::path::Path| Err("is an original".to_string());
+    let err = super::write_file_guarded(&base.join("new").join("a.pdf").to_string_lossy(), b"pdf", false, &refused).unwrap_err();
+    assert!(err.contains("is an original"), "{err}");
+    let _ = std::fs::remove_dir_all(&base);
+}
