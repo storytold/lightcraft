@@ -7,7 +7,7 @@
 //! made with ([`ScanRead`]), never the pixels. [`commit_prepared`](super::commit_prepared) stores the measurement when
 //! the settings the photo ends with still have those inputs ([`store`]).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::auto_read::{AutoRead, AutoReader};
@@ -103,10 +103,6 @@ pub(super) struct ScanReader {
     /// The import's own preset.
     preset: Option<Preset>,
     recipe: Vec<(String, f64)>,
-    /// The import's own preset has a conversion.
-    own_negative: bool,
-    /// The default presets that have a conversion (by id).
-    negative_defaults: HashSet<String>,
     defaults: ImportDefaults,
     /// The default presets the import can apply.
     presets: Vec<Preset>,
@@ -123,12 +119,9 @@ impl ScanReader {
         let d = &s.import_defaults;
         let ids = [d.raw_preset.as_deref(), d.other_preset.as_deref()].into_iter().chain(d.cameras.iter().map(|c| c.preset.as_deref())).flatten();
         let presets: Vec<Preset> = ids.filter_map(|id| s.presets.iter().find(|p| p.id == id)).cloned().collect();
-        let has_negative = |p: &Preset| p.settings.get("negative").is_some();
         ScanReader {
             preset: opts.preset.clone(),
             recipe: opts.recipe.clone(),
-            own_negative: opts.preset.as_ref().is_some_and(has_negative),
-            negative_defaults: presets.iter().filter(|p| has_negative(p)).map(|p| p.id.clone()).collect(),
             defaults: d.clone(),
             presets,
             luts: s.lut_profiles.clone(),
@@ -136,14 +129,6 @@ impl ScanReader {
             loader: s.media.file_loader.clone(),
             now: (s.clock)(),
         }
-    }
-
-    /// Whether the settings of the new photo `r` may convert a negative: the same question [`super::auto_read`] asks to keep
-    /// a read whole.
-    fn may_convert(&self, r: &ReadyFile) -> bool {
-        self.own_negative
-            || self.defaults.preset_for(r.info.develops_raw(), &r.info.meta.camera).is_some_and(|id| self.negative_defaults.contains(id))
-            || r.sidecar.as_ref().is_some_and(|sc| sc.converts_negative())
     }
 
     /// The new photo `r` as the commit will make it, as far as its develop settings go: the camera defaults and default
@@ -186,7 +171,7 @@ impl ScanReader {
     /// at a time: a scan is decoded, measured and dropped before the next one is started. A file that can't be read, or
     /// whose frame has no tonal range, gets the reason instead of a measurement (it imports converted).
     ///
-    /// The Auto white balance of a file that may convert a negative ([`AutoReader::ask`]) is worked out here, once its
+    /// The Auto white balance of a file that may convert a negative ([`AutoReader::may_convert`]) is worked out here, once its
     /// measurement is known, on the positive of its thumbnail source (the unmeasured one when the scan could not be
     /// measured): a file keeps the Auto and what it was worked out on, never the pixels.
     ///
@@ -199,17 +184,17 @@ impl ScanReader {
             i: usize,
             /// The scan to measure, with the profile it is decoded with.
             scan: Option<(SourceRef, Option<String>)>,
-            /// The thumbnail the Auto is worked out on.
-            auto: Option<SourceRef>,
+            /// The thumbnail for Auto, and the import look's thumbnail when it uses a different decode.
+            auto: Option<(SourceRef, Option<SourceRef>)>,
             /// The settings the photo is predicted to end with.
             d: Arc<DevelopSettings>,
-            /// The other settings the commit will hold the Auto of: the import look, and the History step before the recipe.
-            others: Vec<Arc<DevelopSettings>>,
+            look: Option<Arc<DevelopSettings>>,
+            before_recipe: Option<Arc<DevelopSettings>>,
         }
         let mut asked: Vec<Ask> = Vec::new();
         for (i, it) in items.iter().enumerate() {
             let PreparedItem::Ready(r) = it else { continue };
-            if !self.may_convert(r) {
+            if !auto.may_convert(r) {
                 continue;
             }
             let (p, before_recipe) = self.predicted(r);
@@ -232,10 +217,9 @@ impl ScanReader {
                 };
                 (from, profile.map(|(id, _)| id))
             });
-            let auto = auto.ask(r).and_then(|(from, converts)| converts.then_some(from));
+            let auto = auto.ask(r).map(|from| (from, auto.ask_look(r)));
             if scan.is_some() || auto.is_some() {
-                let others = p.import_look.iter().cloned().chain(before_recipe).collect();
-                asked.push(Ask { i, scan, auto, d: p.develop.clone(), others });
+                asked.push(Ask { i, scan, auto, d: p.develop, look: p.import_look, before_recipe });
             }
         }
         // (a few files at once: each is a preview-size image until it is measured)
@@ -253,13 +237,13 @@ impl ScanReader {
                             from.load_source().and_then(|src| crate::cmd::measure_read(&src.image, &a.d, "library.import").map_err(|u| u.why));
                         ScanRead { inputs: ScanInputs::of(&a.d), decoded_with: decoded_with.clone(), found }
                     });
-                    let auto_read = a.auto.as_ref().and_then(|from| match from.load_source() {
+                    let auto_read = a.auto.as_ref().and_then(|(from, look_from)| match from.load_source() {
                         Ok(src) => {
                             // (the settings the commit will hold, each with the measurement `store` gives it: one Auto per
                             // distinct conversion, and one result where they match)
                             let found = scan.as_ref().and_then(|s| s.found.as_ref().ok().map(|m| (&s.inputs, *m)));
-                            let with_scan = |d: &Arc<DevelopSettings>| {
-                                let mut d = (**d).clone();
+                            let with_scan = |d: &DevelopSettings| {
+                                let mut d = d.clone();
                                 if let Some((inputs, m)) = &found
                                     && needs_measuring(&d)
                                     && ScanInputs::of(&d) == **inputs
@@ -268,9 +252,16 @@ impl ScanReader {
                                 }
                                 d
                             };
-                            let all: Vec<DevelopSettings> = std::iter::once(&a.d).chain(&a.others).map(with_scan).collect();
-                            let refs: Vec<&DevelopSettings> = all.iter().collect();
-                            Some(AutoRead::new_for(src, &refs))
+                            let current = with_scan(&a.d);
+                            let before_recipe = a.before_recipe.as_deref().map(with_scan);
+                            let look = a.look.as_deref().map(with_scan);
+                            let shared_look = look.as_ref().filter(|_| look_from.is_none());
+                            let refs: Vec<_> = std::iter::once(&current).chain(before_recipe.as_ref()).chain(shared_look).collect();
+                            let mut read = AutoRead::new_for(src, &refs);
+                            if let Some((from, d)) = look_from.as_ref().zip(look.as_ref()) {
+                                read.read_look(from, &[d]);
+                            }
+                            Some(read)
                         }
                         Err(e) => {
                             log::warn!("Auto white balance on imported photo {}: {e}", a.i);

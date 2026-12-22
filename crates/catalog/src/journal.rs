@@ -65,7 +65,8 @@
 //! written: it goes on as it is, and its log gets this build's ops until a snapshot upgrades it,
 //! except that a snapshot must upgrade it before appending what its readers cannot replay:
 //! source facts before v18, measured lens shading before v20, missing-metadata smart album
-//! filters before v21, film fields (film notes, film rules and film search tokens) before v25 and DNG origins before v27.)
+//! filters before v21, film fields (film notes, film rules and film search tokens) before v25,
+//! DNG origins before v27 and enabled infrared settings before v28.)
 //!
 //! | Version | Written by | Adds |
 //! |---|---|---|
@@ -97,6 +98,7 @@
 //! | 25 | film stock, film camera and film lens (#5897) | `Meta.film_stock`, `Meta.film_camera`, `Meta.film_lens` |
 //! | 26 | Custom Order of an album's photos | `Op::SetAlbumPhotoOrder`, `Album.photo_order` |
 //! | 27 | raw duplicate detection after conversion | `Photo.dng_origin`, `Op::SetDngOrigin` |
+//! | 28 | an infrared camera look for an individual raw (#5533) | `DevelopSettings.infrared` |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -131,6 +133,8 @@
 //!   builds refuse (while the library is below the format that records denoiser choices), and an
 //!   album with a Custom Order (`Op::AddAlbum`, alone or in a batch) uses a tag that every build
 //!   before format 26 refuses. Otherwise they would accept the op and silently drop the new field.
+//!   If an older snapshot or a replayed log record already carries enabled infrared settings,
+//!   the upgrade must succeed before the library opens.
 //! - **A newer format is refused, untouched**: a snapshot whose `version` is above [`VERSION`],
 //!   or a log record whose CRC matches (so it is exactly what was written) but whose op doesn't
 //!   parse, fails [`Journal::open`] with [`CatalogError::Newer`] before any file is modified — it
@@ -168,9 +172,11 @@ const FILM_FORMAT_VERSION: u32 = 25;
 const ALBUM_ORDER_FORMAT_VERSION: u32 = 26;
 /// The format that journals the original raw hash with its converted DNG.
 const DNG_ORIGIN_FORMAT_VERSION: u32 = 27;
+/// The format that preserves each photo's infrared camera look.
+const INFRARED_FORMAT_VERSION: u32 = 28;
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 27;
+pub const VERSION: u32 = 28;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 ///
@@ -233,6 +239,8 @@ impl SnapshotPolicy {
 enum Upgrade {
     /// The library may go on as it is if it can't be upgraded now.
     May,
+    /// The old format does not protect infrared settings already on disk.
+    Required,
     /// The library can't be used as it is: its damaged log would be appended to after the damage,
     /// so the snapshot must also have replaced that log.
     Repair,
@@ -449,16 +457,24 @@ fn has_attenuation(lens: &lightcraft_develop::EmbeddedLens) -> bool {
     lens.vignette.is_some_and(|v| matches!(v.k, lightcraft_develop::VignettePolynomial::Attenuation { .. }))
 }
 
-fn has_denoiser_pin(op: &Op) -> bool {
+fn any_settings(op: &Op, matches: fn(&lightcraft_develop::DevelopSettings) -> bool) -> bool {
     match op {
-        Op::AddPhoto { photo } => photo.settings_holders().any(|s| s.enhance.denoise_model.is_some()),
-        Op::SetDevelop { settings, .. } => settings.enhance.denoise_model.is_some(),
-        Op::SetVersions { versions, .. } => versions.iter().any(|v| v.settings.enhance.denoise_model.is_some()),
-        Op::SetHistory { history, .. } => history.iter().any(|h| h.settings.enhance.denoise_model.is_some()),
-        Op::PushHistory { step, .. } => step.settings.enhance.denoise_model.is_some(),
-        Op::Batch { ops } => ops.iter().any(has_denoiser_pin),
+        Op::AddPhoto { photo } => photo.settings_holders().any(|s| matches(s)),
+        Op::SetDevelop { settings, .. } => matches(settings),
+        Op::SetVersions { versions, .. } => versions.iter().any(|v| matches(&v.settings)),
+        Op::SetHistory { history, .. } => history.iter().any(|h| matches(&h.settings)),
+        Op::PushHistory { step, .. } => matches(&step.settings),
+        Op::Batch { ops } => ops.iter().any(|op| any_settings(op, matches)),
         _ => false,
     }
+}
+
+fn has_denoiser_pin(op: &Op) -> bool {
+    any_settings(op, |s| s.enhance.denoise_model.is_some())
+}
+
+fn has_infrared(op: &Op) -> bool {
+    any_settings(op, |s| s.infrared)
 }
 
 /// An album with a Custom Order: an older build would keep the album and drop its order.
@@ -871,6 +887,8 @@ impl Journal {
             snapshot_due: !report.repaired.is_empty(),
         };
         let log = log.unwrap_or_default();
+        let predates_infrared = snapshot_version.unwrap_or(0) < INFRARED_FORMAT_VERSION;
+        let mut unprotected_infrared = predates_infrared && catalog.photos().any(|photo| photo.settings_holders().any(|s| s.infrared));
 
         // Scan records; `good_end` is the byte offset just past the last good record.
         let mut pos = 0usize;
@@ -912,6 +930,7 @@ impl Journal {
                     report.stale += 1;
                 }
                 Some((seq, op)) if j.seq.checked_add(1) == Some(seq) => {
+                    unprotected_infrared = unprotected_infrared || (predates_infrared && has_infrared(&op));
                     // (a batch that was only partly taken back when it was applied is logged as it was: replaying it is
                     // not damage, see `Catalog::replay_op`)
                     if catalog.replay_op(op).is_err() {
@@ -991,13 +1010,12 @@ impl Journal {
             }
         } else if let (Some(from), None) = (older, &report.damaged) {
             // The library may go on as it is when it can't be upgraded now (the next open tries
-            // again). Only ops older readers cannot replay (source facts before v18, lens shading
-            // before v20, missing-metadata filters before v21, film fields before v25 and DNG origins before v27) must wait for an upgrade
-            // ([`Journal::needs_snapshot_for`]): refusing every append would
-            // leave a library whose files can't be copied (little room left) unable to save anything.
+            // again), unless it already contains infrared settings an older build would drop.
+            // New changes that an older reader cannot replay wait for an upgrade (see `needs_snapshot_for`).
             // What is appended is this build's ops; the files kept when a later snapshot upgrades it are
             // the library as it is here (`behind_at`), which an older build reads.
-            if let Some(kept) = j.upgrade(&catalog, from, snap.as_deref(), &log, Upgrade::May)? {
+            let how = if unprotected_infrared { Upgrade::Required } else { Upgrade::May };
+            if let Some(kept) = j.upgrade(&catalog, from, snap.as_deref(), &log, how)? {
                 report.upgraded_from = Some(from);
                 report.kept = kept;
             } else {
@@ -1204,14 +1222,15 @@ impl Journal {
 
     /// Whether `ops` hold what a reader of the library's older format cannot replay, so a snapshot
     /// must upgrade it first: source facts before v18, measured lens shading before v20, smart album
-    /// filters on missing metadata before v21, film notes and film rules before v25 and DNG origins before v27. Always false when
-    /// the library is in this build's format. Other format changes need not block writes when an
-    /// upgrade is deferred.
+    /// filters on missing metadata before v21, film notes and film rules before v25, DNG origins before v27
+    /// and enabled infrared settings before v28. Always false when the library is in this build's format.
+    /// Other format changes need not block writes when an upgrade is deferred.
     pub fn needs_snapshot_for(&self, ops: &[Op]) -> bool {
         let Some(behind) = self.behind else { return false };
         let facts = behind < SOURCE_FACTS_FORMAT_VERSION;
         let shading = behind < ATTENUATION_FORMAT_VERSION;
         let origin = self.needs_snapshot_for_dng_origin();
+        let infrared = behind < INFRARED_FORMAT_VERSION;
 
         let film = behind < FILM_FORMAT_VERSION;
         let mut pending: Vec<_> = ops.iter().collect();
@@ -1231,6 +1250,7 @@ impl Journal {
                     return true;
                 }
                 Op::Batch { ops } => pending.extend(ops),
+                _ if infrared && has_infrared(op) => return true,
                 _ => {}
             }
         }
@@ -1244,7 +1264,7 @@ impl Journal {
         }
         if self.needs_snapshot_for(ops) {
             return Err(CatalogError::Io(format!(
-                "save a format v{VERSION} snapshot before journaling source facts, lens shading, missing-metadata filters, film fields or DNG origins"
+                "save a format v{VERSION} snapshot before journaling source facts, lens shading, missing-metadata filters, film fields, DNG origins or infrared settings"
             )));
         }
         let t0 = web_time::Instant::now();

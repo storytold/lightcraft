@@ -277,6 +277,42 @@ fn infrared_is_an_undoable_choice_for_one_fitted_raw_even_with_auto_sync() {
 }
 
 #[test]
+fn changing_infrared_remeasures_auto_white_balance() {
+    use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
+    use lightcraft_develop::WbMode;
+    use std::sync::Arc;
+
+    let mut s = Session::new();
+    let id = PhotoId(1);
+    let mut photo = Photo::new(id, Source::File { path: "frame.arw".into() }, "frame.arw", "ARW", 48, 32, "");
+    photo.kind = MediaKind::Raw;
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    s.media.file_loader = Some(Arc::new(|_, _, with| {
+        let warm = if with.infrared { 1.4 } else { 1.0 };
+        let image = lightcraft_raster::Rgb32f::from_fn(48, 32, |x, _| {
+            let v = 0.1 + 0.6 * x as f32 / 48.0;
+            [v * warm, v, v / warm]
+        });
+        let info = lightcraft_pipeline::SourceInfo { raw: true, relative_wb: true, as_shot_temp: 6500.0, ..Default::default() };
+        Ok((image, info))
+    }));
+    s.execute("library.select", &json!({"ids":[id]})).unwrap();
+    s.execute("develop.merge", &json!({"settings":{"wb":{"mode":"auto"}}})).unwrap();
+    let stock_wb = active_dev(&s).wb;
+
+    s.execute("develop.infrared", &json!({"enabled":true})).unwrap();
+    let infrared_wb = active_dev(&s).wb;
+    assert_eq!(infrared_wb.mode, WbMode::Auto);
+    assert_ne!(infrared_wb, stock_wb);
+
+    s.execute("develop.merge", &json!({"settings":{"infrared":false}})).unwrap();
+    assert_eq!(active_dev(&s).wb, stock_wb);
+    let patch = json!({"settings":{"infrared":true, "wb":{"temp":stock_wb.temp, "tint":stock_wb.tint}}});
+    s.execute("develop.merge", &patch).unwrap();
+    assert_eq!(active_dev(&s).wb, infrared_wb);
+}
+
+#[test]
 fn demo_library_loads() {
     let mut s = demo();
     assert_eq!(s.visible().len(), 24);

@@ -2,9 +2,11 @@
 //! embedded as XMP) next to it, and the photo is relinked to the DNG. The original stays on
 //! disk; undo relinks the photo to it.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use lightcraft_catalog::{MediaKind, Op, Source};
+use lightcraft_catalog::{MediaKind, Op, Photo, Source};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, bad, cmd, has_active, has_selection};
@@ -285,6 +287,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     // the catalog's photos on DNGs, listed (and their sizes read) once, when a DNG is first reused; the catalog does
     // not change until the batch is committed
     let holders = std::cell::OnceCell::new();
+    let copies_by_original = std::cell::OnceCell::new();
     let mut skipped = Vec::new();
     for id in ids {
         let Some(ph) = s.catalog.photo(id).cloned() else { continue };
@@ -302,6 +305,29 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
                 } else {
                     "already a DNG"
                 }
+            ]));
+            continue;
+        }
+        let copies = copies_by_original.get_or_init(|| {
+            let mut copies: HashMap<_, Vec<_>> = HashMap::new();
+            for copy in s.catalog.photos() {
+                if let Some(original) = copy.copy_of
+                    && seen.contains(&original)
+                {
+                    copies.entry(original).or_default().push(copy.clone());
+                }
+            }
+            copies
+        });
+        let group = converted_source_group(&ph, copies.get(&id).map_or(&[], Vec::as_slice));
+        if let Some(p) = group.clone().find(|p| crate::media::uses_infrared(p, &p.develop)) {
+            let name = p.copy_name.as_deref().unwrap_or(&p.file_name);
+            skipped.push(json!([
+                id.0,
+                format!(
+                    "DNG cannot preserve the Infrared camera look on {name} (photo {}). Keep the original raw to retain the look, or turn off Infrared camera look before converting.",
+                    p.id.0
+                )
             ]));
             continue;
         }
@@ -364,7 +390,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
                     continue;
                 };
                 let output = crate::import::CopyOutput::new(file, Some(&output_hash), &out);
-                relink_converted_source(&s.catalog, &ph, &out, &file_name, &info, &mut ops);
+                relink_converted_source(group, &out, &file_name, &info, &mut ops);
                 // A physical Duplicate deliberately does not claim another import of the original.
                 if input_hash != output_hash && !ph.content_hash.as_deref().is_some_and(|h| h.contains(":dup")) {
                     ops.push(Op::SetDngOrigin { id, origin: Some(Box::new((input_hash.clone(), output_hash.clone()))) });
@@ -469,23 +495,19 @@ fn carry_conversion_caches(s: &mut Session, before: &[std::sync::Arc<lightcraft_
     warnings
 }
 
-fn relink_converted_source(
-    catalog: &lightcraft_catalog::Catalog,
-    photo: &lightcraft_catalog::Photo,
+fn converted_source_group<'a>(photo: &'a Photo, copies: &'a [Arc<Photo>]) -> impl Iterator<Item = &'a Photo> + Clone {
+    // Independently relinked copies keep their own source.
+    copies.iter().map(Arc::as_ref).filter(move |copy| shares_reload_source(copy, photo)).chain(std::iter::once(photo))
+}
+
+fn relink_converted_source<'a>(
+    group: impl Iterator<Item = &'a Photo> + Clone,
     path: &str,
     file_name: &str,
     info: &crate::media::ProbeInfo,
     ops: &mut Vec<Op>,
 ) {
-    // Independently relinked copies keep their own source.
-    let mut relinked = Vec::new();
-    for copy in catalog
-        .photos()
-        .filter(|copy| copy.copy_of == Some(photo.id) && shares_reload_source(copy, photo))
-        .map(|copy| copy.as_ref())
-        .chain(std::iter::once(photo))
-    {
-        relinked.push(copy.id);
+    for copy in group.clone() {
         ops.push(Op::Relink {
             id: copy.id,
             file_name: file_name.into(),
@@ -501,7 +523,7 @@ fn relink_converted_source(
         }
     }
     // A lens lookup may obtain different facts from the converted file.
-    ops.extend(clear_lens_stamps(catalog, relinked));
+    ops.extend(group.filter_map(clear_lens_miss));
 }
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -510,7 +532,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Convert to DNG",
         ["Photo"],
         None,
-        "{ids?} — write each raw photo as a lossless DNG next to it (settings embedded) and relink the photo to it; originals are kept. A DNG next to it that holds the same raw data and sensor/colour tags is reused instead of writing another (`reused`); a reused DNG keeps the settings it was written with, which may be older than the library's, and Local browse records of it that hold nothing of the person's are removed; a photo whose DNG another photo already uses (a deleted one too) is skipped → {converted: [{id, path, original, reused}], skipped, warnings?: [[id, message]]}",
+        "{ids?} — write each raw photo as a lossless DNG next to it (settings embedded) and relink the photo to it; originals are kept. A DNG next to it that holds the same raw data and sensor/colour tags is reused instead of writing another (`reused`); a reused DNG keeps the settings it was written with, which may be older than the library's, and Local browse records of it that hold nothing of the person's are removed. Skip a photo if another photo (including a deleted one) already uses its DNG, or if the photo or a virtual copy sharing its source uses the Infrared camera look. → {converted: [{id, path, original, reused}], skipped, warnings?: [[id, message]]}",
         has_selection,
         convert
     )]

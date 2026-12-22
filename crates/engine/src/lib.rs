@@ -443,12 +443,11 @@ pub(crate) fn store_auto_wb((t, tint): (f64, f64), info: &lightcraft_pipeline::S
     d.wb.tint = tint.clamp(-150.0, 150.0);
 }
 
-/// Whether the Auto white balance in `d`, the settings an edit gives a photo that has `before`, has to be worked out on
-/// the photo's pixels: its numbers were not worked out on them. `d` is on Auto and either converts the photo's
-/// negative differently from `before`, or brings a white balance of its own (a preset, a paste or a sync carries the
-/// numbers of the photo it came from; Auto there means this photo's Auto).
+/// Whether `d` is on Auto and changes the infrared decode, the negative conversion, or the white balance from
+/// `before`. Auto needs numbers measured on the resulting pixels. A preset, paste or sync may bring another
+/// photo's numbers.
 fn needs_own_auto(before: &DevelopSettings, d: &DevelopSettings) -> bool {
-    d.wb.mode == lightcraft_develop::WbMode::Auto && (d.wb != before.wb || !cmd::converts_alike(before, d))
+    d.wb.mode == lightcraft_develop::WbMode::Auto && (d.wb != before.wb || d.infrared != before.infrared || !cmd::converts_alike(before, d))
 }
 
 /// `d` keeps the white balance the photo had before the edit, whatever its mode: what the edit brought for Auto
@@ -2240,8 +2239,12 @@ impl Session {
     }
 
     /// [`Session::set_develop`] for white balance numbers set on a photo already on Auto (a merge naming numbers and
-    /// no mode): they are stored as they are, and read back as Auto's. During a drag this is one more preview.
+    /// no mode). They are stored as they are while the infrared decode stays the same. During a drag this is one
+    /// more preview.
     pub(crate) fn set_develop_with_wb_numbers(&mut self, id: PhotoId, settings: DevelopSettings, label: &str) -> Result<()> {
+        if self.develop_of(id).is_some_and(|before| before.infrared != settings.infrared) {
+            return self.set_develop(id, settings, label);
+        }
         self.set_develop_with(id, settings, label, AutoWb::Numbers)
     }
 
@@ -2325,10 +2328,8 @@ impl Session {
         }
     }
 
-    /// An Auto white balance belongs to the pixels it was worked out on: when the change from
-    /// `before` to `d` converts photo `id` differently (a film negative's positive), or brings a white balance of
-    /// its own (a preset's, a paste's), work it out again on the photo's positive. Nothing is decoded for a photo not
-    /// on Auto, or one whose conversion and white balance the edit leaves alone ([`needs_own_auto`]).
+    /// Refresh Auto white balance on the photo's positive when the edit changes its infrared decode, negative
+    /// conversion, or white balance ([`needs_own_auto`]).
     /// The photo is read as `d` would have it (its camera profile too). When its pixels don't load, `d` gets the
     /// white balance `before` had, in any mode, along with the error.
     pub(crate) fn refresh_auto_wb(&mut self, id: PhotoId, before: &DevelopSettings, d: &mut DevelopSettings) -> Result<()> {

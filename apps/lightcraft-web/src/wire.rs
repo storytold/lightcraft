@@ -354,6 +354,9 @@ impl WorkerCore {
                         let lens = job.chosen_lens();
                         let with = lightcraft_engine::media::RawDecode { dcp: None, outliers, infrared, lens: lens.as_ref() };
                         let (image, info) = lightcraft_engine::files::load_bytes_decoded(bytes, job.max_edge, with)?;
+                        if infrared && !info.raw {
+                            return Err("infrared requires the original RAW sensor data".into());
+                        }
                         DecodedSource { outliers, infrared, lens, ..DecodedSource::new(Arc::new(image), Some(info)) }
                     }
                     (Source::File { path }, None) => return Err(format!("{path}: original not found in browser storage")),
@@ -774,6 +777,12 @@ mod tests {
         let mut refreshed = job.clone();
         refreshed.cache_generation = 1;
         assert_eq!(core.needs_original(&refreshed).as_deref(), Some(hash.as_str()), "explicit refresh must not reuse the old decoded source");
+        let mut infrared = job.clone();
+        infrared.infrared = true;
+        infrared.raw = true;
+        let err = core.render(&infrared, Some(&bytes)).err().unwrap();
+        assert!(err.contains("original RAW sensor data"), "{err}");
+        assert_eq!(core.needs_original(&infrared).as_deref(), Some(hash.as_str()), "rejected pixels must stay out of the cache");
     }
 
     /// The persisted index as a restarted page loads it: one stored thumbnail.
