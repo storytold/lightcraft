@@ -151,6 +151,24 @@ fn sync_and_paste_with_nothing_to_change_keep_the_redo_history() {
 }
 
 #[test]
+fn empty_copy_or_paste_selection_preserves_history() {
+    let mut s = demo();
+    let target = s.visible_cloned()[1];
+    let before = s.catalog.photo(target).unwrap().clone();
+    let commits = s.commits();
+    // None in the paste checklist and None in the copy checklist both produce an
+    // empty patch, even if the clipboard retains the full source for later use.
+    for (copy, mut params) in [(json!({"groups": ["light"]}), json!({"groups": []})), (json!({"groups": []}), json!({}))] {
+        s.execute("develop.copy", &copy).unwrap();
+        params["ids"] = json!([target.0]);
+        let out = s.execute("develop.paste", &params).unwrap();
+        assert_eq!(out["changed"], 0);
+        assert_eq!(s.commits(), commits);
+        assert_eq!(s.catalog.photo(target).unwrap(), &before);
+    }
+}
+
+#[test]
 fn nested_catalog_operations_invalidate_sources_after_success_and_on_undo_redo() {
     use crate::media::SourceLevel;
     use lightcraft_catalog::{Op, PhotoId};
