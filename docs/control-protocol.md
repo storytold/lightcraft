@@ -252,7 +252,9 @@ upgraded ([catalog-persistence.md](catalog-persistence.md)): `library.upgradeCon
 files of those photos (all, or `ids`), gives each its `sha256`, renames its Smart Preview, cached thumbnails and AI
 results, and drops the older hash, on a background job (activity kind `contentHashes`). It replies
 `{upgraded, alreadyDone, skipped: [{id, reason: missing | offline | notLocal | changed | unreadable}], remaining,
-running, cancelled}`; `wait: true` returns when the run is done, else the reply says what was so when it started.
+running, cancelled}`; `wait: true` returns when the run is done, else the reply says what was so when it started. While a run is
+going that does not cover the photos asked for, the command is refused as busy; with `wait: true` it lets that run
+end first.
 `library.info` has `onOlderContentHash`, the number of photos still to upgrade. The app calls
 `contentHashes.pump {pace}` every frame to drive the job, which starts by itself once per library opening unless
 the user stopped it on this computer (running the command lifts that).

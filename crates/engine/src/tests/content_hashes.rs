@@ -455,3 +455,23 @@ fn an_idle_pump_does_not_repeat_the_last_runs_list() {
     assert_eq!(s.execute("contentHashes.pump", &json!({})).unwrap(), json!({"active": false, "running": null}));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Given a run that is upgrading one photo, when another is asked for, then the answer is not that run's: without
+/// `wait` the command says it is busy, and with it the photo asked for is upgraded once the run has ended.
+#[test]
+fn asking_for_other_photos_than_the_running_job_has_upgrades_them() {
+    let dir = temp_dir("scope");
+    let mut s = older_library(&dir, 2);
+    let (a, b) = (at(&s, &dir.join("000.png")), at(&s, &dir.join("001.png")));
+    // (a paused job stays running until something waits for it)
+    s.content_hashes.pace = crate::focus_scan::Pace::Pause;
+    s.execute("library.upgradeContentHashes", &json!({"ids": [a.0]})).unwrap();
+    assert_eq!(s.execute("library.upgradeContentHashes", &json!({"ids": [a.0]})).unwrap()["running"], true, "covered");
+    let busy = s.execute("library.upgradeContentHashes", &json!({"ids": [b.0]})).unwrap_err();
+    assert!(busy.to_string().contains("running"), "{busy}");
+
+    let r = s.execute("library.upgradeContentHashes", &json!({"wait": true, "ids": [b.0]})).unwrap();
+    assert_eq!(counts(&r), (Some(1), Some(0), 0, Some(0)), "{r}");
+    assert_eq!(known(&s, b), (None, sha256_of(&dir.join("001.png"))));
+    let _ = std::fs::remove_dir_all(&dir);
+}

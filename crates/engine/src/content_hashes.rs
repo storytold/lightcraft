@@ -156,21 +156,21 @@ pub(crate) struct Summary {
 }
 
 impl Summary {
-    fn skipped_json(&self) -> Value {
-        self.skipped.iter().map(|(id, why)| json!({"id": id, "reason": why.name()})).collect()
-    }
-
     fn json(&self) -> Value {
         json!({
             "files": self.total,
             "filesDone": self.done,
             "upgraded": self.upgraded,
-            "skipped": self.skipped_json(),
+            "skipped": skipped_json(&self.skipped),
             "bytesRead": self.bytes,
             "seconds": self.seconds,
             "cancelled": self.cancelled,
         })
     }
+}
+/// `[{id, reason}]`.
+fn skipped_json(skipped: &[(u64, Reason)]) -> Value {
+    skipped.iter().map(|(id, why)| json!({"id": id, "reason": why.name()})).collect()
 }
 
 struct Job {
@@ -183,6 +183,8 @@ struct Job {
     files: Vec<(String, Vec<PhotoId>)>,
     /// Photos that have both hashes already (a run cut short between its steps): finished without a read.
     halfway: Vec<PhotoId>,
+    /// Every photo the job was started for.
+    covers: HashSet<u64>,
     /// Files read and not yet committed: the file's place in `files` and what it holds.
     pending: Vec<(usize, ContentId, u64)>,
     /// Photos whose file is seen not to be the one on record, not yet noted in the record.
@@ -208,7 +210,7 @@ pub(crate) struct ContentHashes {
     job: Option<Job>,
     last: Option<Summary>,
     /// The pace the UI last gave (a job started between two pumps starts at it).
-    pace: Pace,
+    pub(crate) pace: Pace,
     /// Tests: stop a batch as a crash would, after naming (3) or after clearing the older hash (4).
     #[cfg(test)]
     pub(crate) cut_after: u8,
@@ -299,6 +301,11 @@ fn candidates(s: &Session, only: Option<&HashSet<u64>>) -> (Vec<File>, Vec<Photo
     (out, halfway)
 }
 
+/// The photos a run of `list` and `halfway` is for.
+fn photos_of(list: &[File], halfway: &[PhotoId]) -> HashSet<u64> {
+    list.iter().flat_map(|f| &f.photos).chain(halfway).map(|id| id.0).collect()
+}
+
 /// Wait while worker `me` is not to read at the pace. `false` when the job is stopped.
 fn may_go_on(cancel: &AtomicBool, pace: &AtomicU8, me: usize, workers: usize) -> bool {
     loop {
@@ -367,6 +374,7 @@ fn start(s: &mut Session, list: Vec<File>, halfway: Vec<PhotoId>, pace: Pace, th
     let (tx, rx) = mpsc::channel();
     let files: Vec<(String, Vec<PhotoId>)> = list.iter().map(|f| (f.path.clone(), f.photos.clone())).collect();
     let total = list.len() as u64;
+    let covers = photos_of(&list, &halfway);
     let (list, next) = (Arc::new(list), Arc::new(AtomicUsize::new(0)));
     let threads = threads.clamp(1, list.len().max(1));
     for me in 0..threads {
@@ -404,6 +412,7 @@ fn start(s: &mut Session, list: Vec<File>, halfway: Vec<PhotoId>, pace: Pace, th
         guard,
         files,
         halfway,
+        covers,
         pending: Vec::new(),
         changed: Vec::new(),
         committed_at: now,
@@ -698,17 +707,43 @@ pub(crate) fn run(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => return Err(crate::cmd::bad(C, "ids: a list of photo ids")),
     };
     let asked = |ph: &Photo| !ph.local && only.as_ref().is_none_or(|ids| ids.contains(&ph.id.0));
+    // (the photos named in the request that this call, or the job it waits for, has to upgrade)
+    let named: Vec<PhotoId> = match &only {
+        Some(_) => s.catalog.photos().filter(|ph| asked(ph) && named_after_older_hash(ph)).map(|ph| ph.id).collect(),
+        None => Vec::new(),
+    };
     let already_done = s.catalog.photos().filter(|ph| asked(ph) && ph.content_hash.is_none() && ph.sha256.is_some()).count();
     let answer = |s: &Session, running: bool, last: Option<&Summary>| {
+        // (a job that was asked for more than this request answers for what was asked here)
+        let upgraded = match (&only, last) {
+            (_, None) => 0,
+            (None, Some(last)) => last.upgraded,
+            (Some(_), Some(_)) => named.iter().filter(|id| s.catalog.photo(**id).is_some_and(|ph| !named_after_older_hash(ph))).count() as u64,
+        };
+        let skipped: Vec<(u64, Reason)> =
+            last.map_or(&[][..], |l| &l.skipped).iter().filter(|(id, _)| only.as_ref().is_none_or(|ids| ids.contains(id))).copied().collect();
         json!({
-            "upgraded": last.map_or(0, |l| l.upgraded),
+            "upgraded": upgraded,
             "alreadyDone": already_done,
-            "skipped": last.map_or_else(|| json!([]), Summary::skipped_json),
+            "skipped": skipped_json(&skipped),
             "remaining": remaining(s),
             "running": running,
             "cancelled": last.is_some_and(|l| l.cancelled),
         })
     };
+    // a job that is running for other photos is no answer to this request
+    if s.content_hashes.job.is_some() {
+        let (list, halfway) = candidates(s, only.as_ref());
+        let wanted = photos_of(&list, &halfway);
+        if s.content_hashes.job.as_ref().is_some_and(|job| !wanted.is_subset(&job.covers)) {
+            if !wait {
+                return Err(crate::cmd::bad(C, "an upgrade of other photos is running: ask again when it is done, or pass `wait`"));
+            }
+            while step(s, Pace::Normal) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
     // asked for: a stop the user made earlier no longer holds
     if let Some(note) = stopped_note(s) {
         let _ = std::fs::remove_file(note);
