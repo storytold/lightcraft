@@ -244,8 +244,8 @@ impl Caches {
     /// asked) when the library is new here, files came in that no check was asked for, or
     /// [`SWEEP_SECONDS`] passed since the last check ended; `now` is egui's time. The list is made
     /// from a copy of the catalog on a worker thread; when none could be started, the check is tried again
-    /// after [`LISTING_RETRY_SECONDS`]. Returns whether a check is going on (or was just tried): the
-    /// caller keeps asking for frames then, because the time the last one ended is the time of the
+    /// after [`LISTING_RETRY_SECONDS`]. Returns whether a check is going on or a try
+    /// that found no thread waits to be made again: the caller keeps asking for frames then, because the time the last one ended is the time of the
     /// last frame that saw it going on.
     pub fn check_files(
         &mut self,
@@ -261,6 +261,7 @@ impl Caches {
             files.restart_sweeps();
             self.files_listing = std::sync::Arc::default();
             self.files_swept = None;
+            self.files_retry = false;
         }
         let checking = files.sweeping() > 0 || self.files_listing.load(Ordering::Acquire);
         if checking {
@@ -271,10 +272,12 @@ impl Caches {
         }
         let due = self.files_unchecked || self.files_swept.is_none_or(|(_, _, at)| now - at >= SWEEP_SECONDS);
         if !due || !files.is_background() || checking {
-            return checking;
+            // (a try that found no thread is due again after a short wait: frames keep coming until it is made)
+            return checking || (self.files_retry && files.is_background());
         }
         self.files_swept = Some((library, cat.revision, now));
         self.files_unchecked = false;
+        self.files_retry = false;
         #[cfg(not(target_arch = "wasm32"))]
         {
             let epoch = files.restart_sweeps();
@@ -285,7 +288,8 @@ impl Caches {
             });
             if let Err(e) = started {
                 // (tried again after a short wait, not every frame and not after a whole sweep interval; the
-                // caller keeps asking for frames until then)
+                // caller keeps asking for frames until then, as `files_retry` makes this return `true`)
+                self.files_retry = true;
                 self.files_swept = Some((library, revision, now - SWEEP_SECONDS + LISTING_RETRY_SECONDS));
                 log::warn!("missing photos: no thread to list the library's files: {e}");
             }

@@ -575,6 +575,9 @@ pub struct Caches {
     /// check was asked for ([`Caches::missing_count`]).
     files_swept: Option<(u64, u64, f64)>,
     files_unchecked: bool,
+    /// Whether the last try to start the list of every file found no thread: the check is due again soon
+    /// ([`Caches::check_files`]), and the caller keeps asking for frames until then.
+    files_retry: bool,
     /// Whether the list of every file is being made for the checks.
     files_listing: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The Missing Photos count.
