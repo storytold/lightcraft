@@ -9,6 +9,9 @@ use rayon::prelude::*;
 
 pub(crate) type Key = (u64, usize);
 
+/// Most suggestions kept in order; `faces.person` accepts at most this many.
+const PUBLISHED: usize = 1000;
+
 pub(crate) struct Face {
     pub key: Key,
     pub rect: Rect,
@@ -81,9 +84,9 @@ pub(crate) struct Suggestions {
     deferred: bool,
     /// Faces said not to be this person: a candidate more like one of them than like the person comes after the others.
     counter: Vec<(Key, Arc<[f32]>)>,
-    /// Whether a candidate (as embedded then) is more like a counter-example than like the person, worked out once per
-    /// candidate and set of counter-examples.
-    like_counter: HashMap<Key, (Arc<[f32]>, bool)>,
+    /// How alike a candidate (as embedded then) and the counter-example closest to it are, worked out once per candidate and
+    /// set of counter-examples. Not whether that beats its score: the score changes as the person's faces do.
+    closest_counter: HashMap<Key, (Arc<[f32]>, Option<f32>)>,
 }
 
 impl Suggestions {
@@ -100,7 +103,7 @@ impl Suggestions {
             published_next: 0,
             deferred: false,
             counter: Vec::new(),
-            like_counter: HashMap::new(),
+            closest_counter: HashMap::new(),
         }
     }
 
@@ -111,43 +114,51 @@ impl Suggestions {
             && counter.iter().zip(&self.counter).all(|((k, e), (old_k, old_e))| k == old_k && Arc::ptr_eq(e, old_e));
         if !same {
             self.counter = counter;
-            self.like_counter.clear();
+            self.closest_counter.clear();
         }
     }
 
     /// The published faces at or above `threshold`, each with whether it is more like a counter-example than like the
     /// person; those come after the others (each part best first), and then the list is cut to `limit`, so they give way
-    /// to the others.
+    /// to the others, also to those that score too low to be published.
     pub fn results_after_counter_examples(&mut self, threshold: f32, limit: usize) -> Vec<(&Face, f32, bool)> {
-        let shown: Vec<(Key, f32)> = self.published.iter().filter(|(_, score)| *score >= threshold).copied().collect();
-        let mut flags = Vec::with_capacity(shown.len());
-        for (key, score) in &shown {
-            let Some(face) = self.candidate(key) else {
-                flags.push(false);
-                continue;
-            };
-            let embedding = face.embedding.clone();
-            let known = self.like_counter.get(key).filter(|(e, _)| Arc::ptr_eq(e, &embedding)).map(|(_, like)| *like);
-            let like = known.unwrap_or_else(|| {
-                // more like one face that is not them than like them (their best two, as the score is)
-                self.counter.iter().any(|(_, c)| cosine(&embedding, c).is_some_and(|v| v > *score))
-            });
-            if known.is_none() && !self.counter.is_empty() {
-                self.like_counter.insert(*key, (embedding, like));
+        let full = self.published.len() >= PUBLISHED && !self.counter.is_empty();
+        let ranked = if full { self.finished() } else { self.published.clone() };
+        let (mut first, mut after) = (Vec::new(), Vec::new());
+        for (key, score) in ranked.into_iter().filter(|(_, score)| *score >= threshold) {
+            if first.len() >= limit {
+                break;
             }
-            flags.push(like);
+            // more like one face that is not them than like them (their best two, as the score is)
+            if self.closest_counter(&key).is_some_and(|v| v > score) {
+                after.push((key, score, true));
+            } else {
+                first.push((key, score, false));
+            }
         }
-        let mut order: Vec<usize> = (0..shown.len()).collect();
-        // stable: each part keeps its order, best first
-        order.sort_by_key(|&i| flags.get(i).copied().unwrap_or(false));
-        order
-            .into_iter()
-            .take(limit)
-            .filter_map(|i| {
-                let (key, score) = shown.get(i)?;
-                Some((self.candidate(key)?, *score, flags.get(i).copied().unwrap_or(false)))
-            })
-            .collect()
+        first.into_iter().chain(after).take(limit).filter_map(|(key, score, like)| Some((self.candidate(&key)?, score, like))).collect()
+    }
+
+    /// How alike `key`'s face and the counter-example closest to it are.
+    fn closest_counter(&mut self, key: &Key) -> Option<f32> {
+        if self.counter.is_empty() {
+            return None;
+        }
+        let embedding = self.candidate(key)?.embedding.clone();
+        if let Some((_, closest)) = self.closest_counter.get(key).filter(|(e, _)| Arc::ptr_eq(e, &embedding)) {
+            return *closest;
+        }
+        let closest = self.counter.iter().filter_map(|(_, c)| cosine(&embedding, c)).max_by(f32::total_cmp);
+        self.closest_counter.insert(*key, (embedding, closest));
+        closest
+    }
+
+    /// Every candidate compared with the whole gallery, best first: what `published` is the start of.
+    fn finished(&self) -> Vec<(Key, f32)> {
+        let done = self.candidates.iter().filter(|c| c.compared == self.gallery.len());
+        let mut all: Vec<_> = done.filter_map(|c| Some((c.face.key, c.best.mean()?))).collect();
+        all.sort_by(best_first);
+        all
     }
 
     fn candidate(&self, key: &Key) -> Option<&Face> {
@@ -286,13 +297,11 @@ impl Suggestions {
             }
         }
         self.published = scores.into_iter().collect();
-        let order = |a: &(Key, f32), b: &(Key, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
-        // faces.person accepts at most 1000 suggestions, including for synchronous callers.
-        if self.published.len() > 1000 {
-            self.published.select_nth_unstable_by(1000, order);
-            self.published.truncate(1000);
+        if self.published.len() > PUBLISHED {
+            self.published.select_nth_unstable_by(PUBLISHED, best_first);
+            self.published.truncate(PUBLISHED);
         }
-        self.published.sort_by(order);
+        self.published.sort_by(best_first);
         self.published_next = self.next;
     }
 
@@ -322,6 +331,10 @@ impl Suggestions {
             })
             .collect()
     }
+}
+
+fn best_first(a: &(Key, f32), b: &(Key, f32)) -> std::cmp::Ordering {
+    b.1.total_cmp(&a.1).then(a.0.cmp(&b.0))
 }
 
 fn same_face(a: &Face, b: &Face) -> bool {
@@ -415,6 +428,39 @@ mod tests {
         assert_eq!(result[0].1, lightcraft_faces::matching::rank(&[0.0, 1.0], &refs)[0].score);
         assert_eq!(job.results(0.99, 100).len(), 0);
         assert_eq!(job.results(-1.0, 1).len(), 1);
+    }
+
+    #[test]
+    fn faces_like_a_rejected_one_give_way_to_every_other_suggestion() {
+        let person: Arc<[f32]> = Arc::from([1.0, 0.0, 0.0]);
+        // more than can be published look more like a rejected face than like the person, and outscore the one that does not
+        let rejected: Arc<[f32]> = Arc::from([0.8, 0.6, 0.0]);
+        let (like_rejected, other): (Arc<[f32]>, Arc<[f32]>) = (rejected.clone(), Arc::from([0.7, 0.0, 0.714]));
+        let mut faces: Vec<Face> = (10..11 + PUBLISHED as u64).map(|id| face(id, like_rejected.clone())).collect();
+        faces.push(face(1, other));
+        let mut job = Suggestions::new("person".into(), "model".into());
+        job.set_counter_examples(vec![((5000, 0), rejected)]);
+        job.refresh(vec![face(0, person)], faces, (1, 1));
+        job.step(None);
+        let shown: Vec<_> = job.results_after_counter_examples(0.5, 3).iter().map(|(f, _, like)| (f.key.0, *like)).collect();
+        assert_eq!(shown, [(1, false), (10, true), (11, true)]);
+        assert_eq!(job.results_after_counter_examples(0.75, 1)[0].0.key.0, 10, "the bar still holds");
+    }
+
+    #[test]
+    fn a_face_that_a_confirmation_makes_more_like_the_person_no_longer_counts_as_like_a_rejected_one() {
+        let candidate: Arc<[f32]> = Arc::from([0.6, 0.8]);
+        let (far, near): (Arc<[f32]>, Arc<[f32]>) = (Arc::from([1.0, 0.0]), Arc::from([0.6, 0.8]));
+        let mut job = Suggestions::new("person".into(), "model".into());
+        // 0.6 like the person, 0.7 like the rejected face
+        job.set_counter_examples(vec![((9, 0), Arc::from([0.99, 0.1325]))]);
+        job.refresh(vec![face(1, far.clone())], vec![face(5, candidate.clone())], (1, 1));
+        job.step(None);
+        assert!(job.results_after_counter_examples(0.0, 10)[0].2);
+        // two faces just like it are confirmed: its score rises, the rejected face stays as it was
+        job.refresh(vec![face(1, far), face(2, near.clone()), face(3, near)], vec![face(5, candidate)], (2, 1));
+        job.step(None);
+        assert!(!job.results_after_counter_examples(0.0, 10)[0].2);
     }
 
     #[test]
