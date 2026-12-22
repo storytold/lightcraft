@@ -785,7 +785,8 @@ fn draw_recipe(ui: &mut egui::Ui, view: &crate::fuji_recipe::RecipeView, body: &
             }
         });
         ui.add_space(space.gap.item);
-        if text_button(ui, "copyRecipe", crate::i18n::tr("Copy recipe"), false).clicked() {
+        // the card is filled with the canvas colour: outlined, or the button reads as bare text in Paper
+        if crate::widgets::text_button_outlined(ui, "copyRecipe", crate::i18n::tr("Copy recipe"), false).clicked() {
             ui.ctx().copy_text(view.text.clone());
         }
     });

@@ -1030,8 +1030,9 @@ fn find_missing_on_other_drives(s: &mut Session, p: &Value) -> Result<Value> {
 /// photo that no longer points at the path it was missing from (relinked, removed) is left
 /// alone, and a file that is now some photo's original — or that the plan names twice — is not
 /// used (that photo stays missing). `missing` is the plan's count, corrected for what changed
-/// among the photos the plan names. Only synchronous searches recheck recipe hashes;
-/// submitted plans invalidate recipes without reading whole files on the UI thread.
+/// among the photos the plan names. A synchronous search keeps a recipe when the plan verified the
+/// file's hash and the photo still stores that hash (no file is read again); submitted plans
+/// invalidate recipes without reading whole files on the UI thread.
 fn commit_find(s: &mut Session, plan: FindPlan, verify_recipes: bool) -> Result<Value> {
     if plan.snapshot_library.is_some_and(|library| library != s.library_generation()) {
         return Err(bad("library.findMissing", "another library was opened before the search ended"));
@@ -1062,11 +1063,15 @@ fn commit_find(s: &mut Session, plan: FindPlan, verify_recipes: bool) -> Result<
             missing = missing.saturating_add(1);
             continue;
         }
-        // Only the synchronous command may read whole files here. The UI submits a worker's
-        // plan on its drawing thread: it must invalidate recipes instead of blocking on I/O.
+        // A synchronous command built the plan in this very call, so the hash the plan verified is
+        // trusted: the match stays verified only while the photo still stores it. No file is read
+        // again. The UI submits a worker's plan on its drawing thread, where the flag is only a
+        // hint: it must invalidate recipes instead.
         if verify_recipes {
-            f.verified =
-                f.verified && s.catalog.photo(f.id).and_then(|p| stored_hash(p)).is_some_and(|hash| file_hash(&f.to).as_deref() == Some(hash));
+            // `still_verified` holds `f.verified` and compares the plan's `verified_hash` with
+            // this photo's stored hash: a match the plan never verified stays unverified.
+            let verified = f.verified && still_verified();
+            f.verified = verified;
         }
         in_use.insert(path_key(&f.to));
         found.push(f);
