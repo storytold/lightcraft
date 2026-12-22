@@ -96,6 +96,13 @@
   compatible changes can still be saved. Saving a DNG’s origin requires a successful upgrade first.
   See [how to go back to an older version](catalog-persistence.md#going-back-to-an-older-version).
 
+### Photos keep an ISO country code (catalog format 28)
+- The Info panel has an ISO Country Code field under Country (two letters, for example FR). It is kept in the library
+  only for now, not in XMP sidecars or exported files. Agents: `photo.setMeta {"countryCode": "FR"}`.
+- **Older versions cannot open a library upgraded to format 28**, even if no photo has a code: they would drop the
+  codes without saying so. LightCraft keeps the old catalog files as for format 27.
+  See [how to go back to an older version](catalog-persistence.md#going-back-to-an-older-version).
+
 ### A key for Constrain Crop
 - In Help ▸ Keyboard Shortcuts, enable **Show commands without a shortcut** to assign a key to Constrain Crop.
   The key toggles the setting and announces its new state even with the Geometry panel closed. Scripts can run

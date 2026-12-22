@@ -225,6 +225,13 @@ fn a_pinned_place_is_applied_to_the_selected_photos_after_asking_before_replacin
     frames(&mut h, 2);
     pin(&mut h, louvre());
     assert!(widget(&h, "map:search:replace").is_none(), "a new pin of the same place starts with no question");
+    // …nor after another pin without a box (typed coordinates) came between
+    click(&mut h, "map:search:apply");
+    assert!(widget(&h, "map:search:replace").is_some(), "asked again");
+    search::go_to(&mut h.app.ui.map, Hit { label: "1, 1".into(), lat: 1.0, lon: 1.0, kind: Kind::Coordinates, zoom: 15.0, place: None }, 19.0);
+    frames(&mut h, 2);
+    pin(&mut h, louvre());
+    assert!(widget(&h, "map:search:replace").is_none(), "a question asked before another pin is gone");
     click(&mut h, "map:search:apply");
     click(&mut h, "map:search:replace");
     assert_eq!(meta(&h, typed).city, "Paris");
@@ -302,4 +309,23 @@ fn the_place_names_choice_is_kept_with_the_settings() {
     h.app.run("map.placeSource", json!({"all": false})).unwrap();
     frames(&mut h, 2);
     assert!(!h.app.ui.settings.map_places_all, "a change by command is saved with the settings");
+}
+
+/// The longest question (text replaced for one photo, an area's centre given to another) fits in its box: the map's
+/// own clicks and drops stay out of all of it, down to the credit.
+#[test]
+fn the_box_grows_to_hold_the_longest_question() {
+    let mut h = demo();
+    let ids = h.app.session.visible_cloned();
+    let (empty, typed) = (ids[0].0, ids[1].0);
+    h.app.run("photo.setMeta", json!({"ids": [empty, typed], "location": "", "city": "", "state": "", "country": "", "gps": null})).unwrap();
+    h.app.run("photo.setMeta", json!({"ids": [typed], "city": "Lyon", "gps": [45.76, 4.84]})).unwrap();
+    h.app.run("library.select", json!({"ids": [empty, typed]})).unwrap();
+    pin(&mut h, FoundPlace { name: "Paris".into(), location: String::new(), area: true, ..louvre() });
+    click(&mut h, "map:search:apply");
+    frames(&mut h, 3);
+    let (field, no, credit) = (widget(&h, "map:search").unwrap(), widget(&h, "map:search:keep").unwrap(), widget(&h, "map:search:credit").unwrap());
+    let canvas = widget(&h, "map:canvas").unwrap();
+    let area = search::area(canvas, &h.app.ui.map, field.top() - canvas.top() - 6.0).unwrap();
+    assert!(area.contains_rect(no) && area.contains_rect(credit), "{area:?} {no:?} {credit:?}");
 }

@@ -70,6 +70,9 @@ pub struct MapUi {
     /// The place the last search went to, drawn as the search pin until Esc or the next search. Not saved.
     #[serde(skip)]
     pub search_pin: Option<crate::panels::map::search::Hit>,
+    /// The height the box under the search field last needed for what it shows (0: not drawn yet). Not saved.
+    #[serde(skip)]
+    pub search_card_h: f32,
     /// The area Visible on Map narrows the photos to (the view's, once it rested). Not saved.
     #[serde(skip)]
     pub applied_area: Option<lightcraft_catalog::rules::GpsArea>,
@@ -168,6 +171,7 @@ impl MapUi {
             search_hits,
             search_error,
             search_pin,
+            search_card_h,
             applied_area,
             seen_area,
             active_location,
@@ -199,6 +203,7 @@ impl MapUi {
             search_hits,
             search_error,
             search_pin,
+            search_card_h,
             applied_area,
             seen_area,
             active_location,
@@ -280,6 +285,7 @@ impl Default for MapUi {
             search_hits: Vec::new(),
             search_error: None,
             search_pin: None,
+            search_card_h: 0.0,
             applied_area: None,
             seen_area: None,
             active_location: None,
