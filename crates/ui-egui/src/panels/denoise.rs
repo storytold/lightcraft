@@ -420,13 +420,11 @@ fn model_checked(app: &mut LightcraftApp, ctx: &egui::Context, library: u64, che
         matches!(&app.ui.dialog, Some(crate::state::Dialog::Settings { tab }) if tab == "denoise") && app.session.library_generation() == library;
     match checked {
         Ok(mut info) if waiting => {
-            // the model list stayed usable during the check: a model removed meanwhile is no longer installed
-            if info["alreadyInstalled"] == true {
+            // the model list stayed usable during the check: a model removed or installed meanwhile changes what the
+            // installer will do, so ask it the way it asks
+            if let Some(id) = info["model"]["id"].as_str().map(str::to_owned) {
                 app.caches.denoise.epoch += 1;
-                let list = models(app, ctx);
-                let id = info["model"]["id"].as_str();
-                let installed = list["models"].as_array().is_some_and(|all| all.iter().any(|m| m["id"].as_str() == id && m["installed"] == true));
-                info["alreadyInstalled"] = json!(installed);
+                info["alreadyInstalled"] = json!(app.session.denoise_model_present(&id));
             }
             app.ui.dialog = Some(crate::state::Dialog::DenoiseModel { info, accepted: false });
         }

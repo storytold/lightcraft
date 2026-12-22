@@ -421,6 +421,11 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 impl Session {
+    /// Whether installing model `id` would be refused because its folder already holds a model file (the installer's own check).
+    pub fn denoise_model_present(&self, id: &str) -> bool {
+        models_dir(self, "denoise.models.inspect").is_ok_and(|d| d.join(id).join("model.onnx").exists())
+    }
+
     /// `denoise.models.inspect` for the file at `path`, to run on any thread: it may hash the whole file (up to 2 GiB).
     pub fn denoise_inspect_job(&self, path: String) -> impl FnOnce() -> Result<Value> + Send + use<> {
         const C: &str = "denoise.models.inspect";
