@@ -702,9 +702,12 @@ pub struct Renderer {
     ahead_thumbnails: HashMap<Slot, u64>,
     /// Stand-ins asked for with permission to fall back to developing the original.
     ahead_fallback: std::collections::HashSet<Slot>,
-    /// The working memory the look-ahead estimated for the stand-in asked for in each [`Slot::QuickAhead`].
+    /// The working memory the look-ahead estimated for the job it asked for in a slot: a stand-in
+    /// ([`Slot::QuickAhead`]), a prepared-ahead decode ([`Slot::Prefetch`]) or a thumbnail.
     ahead_cost: HashMap<Slot, u64>,
-    /// Stand-ins whose slot was let go while their worker was still running: request id → estimated
+    /// Thumbnail requests made without the render to fall back to: slot → request id.
+    fallback_deferred: HashMap<Slot, u64>,
+    /// Look-ahead jobs no longer wanted while their worker was still running: request id → estimated
     /// working memory, held until that worker's result arrives (see [`Self::ahead_orphaned`]).
     ahead_orphans: HashMap<u64, u64>,
     /// Variant key → frame it was last asked for (LRU of [`Slot::Variant`] textures).
@@ -894,6 +897,7 @@ impl Renderer {
             ahead_thumbnails: HashMap::new(),
             ahead_fallback: std::collections::HashSet::new(),
             ahead_cost: HashMap::new(),
+            fallback_deferred: HashMap::new(),
             ahead_orphans: HashMap::new(),
             variant_used: HashMap::new(),
             variant_want: 0,
@@ -1512,9 +1516,45 @@ impl Renderer {
         }
     }
 
-    /// With the stand-in of `slot` about to be forgotten: when its job is not queued but running (it
-    /// cannot be stopped), remember its request and estimated memory in `ahead_orphans`, so the
-    /// memory counts until the worker's result arrives, whoever wants the result.
+    /// Whether the result of request `id` in `slot` is of a thumbnail asked for without the render to
+    /// fall back to (see [`Self::note_deferred_fallback`]); that note is spent.
+    fn take_deferred_fallback(&mut self, slot: Slot, id: u64) -> bool {
+        let deferred = self.fallback_deferred.get(&slot) == Some(&id);
+        if deferred {
+            self.fallback_deferred.remove(&slot);
+        }
+        deferred
+    }
+
+    /// The camera preview of a thumbnail asked for without its fallback couldn't be read: no failure
+    /// stands, so a view that shows the photo asks again, with the render.
+    fn leave_unreadable_preview(&mut self, slot: Slot, photo: PhotoId, source: Option<&lightcraft_catalog::Source>) {
+        self.decided(|| format!("{}: camera preview unreadable; the render was left to the grid", render_subject(slot, photo, source)));
+        self.quick_tried.remove(&slot);
+    }
+
+    /// The id of the request in `slot` (queued, running), if any.
+    pub(crate) fn request_id(&self, slot: Slot) -> Option<u64> {
+        self.requests.get(&slot).map(|r| r.id)
+    }
+
+    /// The request just made in `slot` (when it is not the one `before` it) leaves out the render to
+    /// fall back to; its failure is then no failure of the photo's thumbnail (see `collect`).
+    pub(crate) fn note_deferred_fallback(&mut self, slot: Slot, before: Option<u64>) {
+        if let Some(id) = self.request_id(slot).filter(|id| Some(*id) != before) {
+            self.fallback_deferred.insert(slot, id);
+        }
+    }
+
+    /// Note the working memory (bytes) the look-ahead estimated for the job just asked for in `slot`
+    /// (a stand-in, a prepared-ahead decode or a look-ahead thumbnail), for [`Self::ahead_orphaned`].
+    pub(crate) fn note_ahead_cost(&mut self, slot: Slot, cost: u64) {
+        self.ahead_cost.insert(slot, cost);
+    }
+
+    /// With the job of `slot` no longer wanted: when it is not queued but running (it cannot be
+    /// stopped), remember its request and estimated memory in `ahead_orphans`, so the memory counts
+    /// until the worker's result arrives, whoever wants the result.
     fn orphan_ahead(&mut self, slot: Slot) {
         let cost = self.ahead_cost.remove(&slot);
         if self.pending.contains_key(&slot)
@@ -1524,8 +1564,19 @@ impl Renderer {
         }
     }
 
-    /// The estimated working memory (bytes) of stand-ins let go while their workers still run: it
-    /// stays spent until they finish, which the look-ahead takes off its allowance.
+    /// The running job of `slot` is wanted again: its memory is the plan's to count, not the orphans'.
+    fn reclaim_ahead(&mut self, slot: Slot) {
+        if self.pending.contains_key(&slot)
+            && let Some(request) = self.requests.get(&slot)
+            && let Some(cost) = self.ahead_orphans.remove(&request.id)
+        {
+            self.ahead_cost.insert(slot, cost);
+        }
+    }
+
+    /// The estimated working memory (bytes) of look-ahead jobs (stand-ins, prepared-ahead decodes
+    /// and thumbnails) let go while their workers still run: it stays spent until they finish,
+    /// which the look-ahead takes off its allowance.
     pub(crate) fn ahead_orphaned(&self) -> u64 {
         self.ahead_orphans.values().fold(0, |sum, cost| sum.saturating_add(*cost))
     }
@@ -1583,18 +1634,25 @@ impl Renderer {
         self.pending.keys().filter(|s| matches!(s, Slot::Prefetch(_))).count()
     }
 
-    /// Drop obsolete queued decodes. Let an already running one finish before admitting more.
+    /// Drop obsolete queued decodes. Let an already running one finish before admitting more; its
+    /// memory counts in [`Self::ahead_orphaned`] until then.
     pub(crate) fn retain_prefetches(&mut self, keep: &[(Slot, PhotoId)]) -> bool {
         let mut waiting = false;
-        let obsolete: Vec<_> = self
-            .prefetched
-            .iter()
-            .filter_map(|(&slot, &(_, photo))| (self.pending.contains_key(&slot) && !keep.contains(&(slot, photo))).then_some(slot))
-            .collect();
+        let (mut obsolete, mut wanted) = (Vec::new(), Vec::new());
+        for (&slot, &(_, photo)) in &self.prefetched {
+            if self.pending.contains_key(&slot) {
+                if keep.contains(&(slot, photo)) { wanted.push(slot) } else { obsolete.push(slot) }
+            }
+        }
+        for slot in wanted {
+            self.reclaim_ahead(slot);
+        }
         for slot in obsolete {
             if self.drop_queued(slot) {
                 self.prefetched.remove(&slot);
+                self.ahead_cost.remove(&slot);
             } else {
+                self.orphan_ahead(slot);
                 waiting = true;
             }
         }
@@ -1619,16 +1677,26 @@ impl Renderer {
             .map(|slot| self.requests.get(&slot).filter(|r| self.ahead_thumbnails.get(&slot) != Some(&r.id)).map(|r| r.id))
     }
 
-    pub(crate) fn remember_ahead_thumbnails(&mut self, id: PhotoId, existing: [Option<u64>; 2]) {
+    /// Own the thumbnail requests just made for `id` that no view had (`existing`). `cost` is the
+    /// working memory estimated for the photo's thumbnail: noted on the first request taken, which
+    /// holds it until its worker is done (see [`Self::ahead_orphaned`]).
+    pub(crate) fn remember_ahead_thumbnails(&mut self, id: PhotoId, existing: [Option<u64>; 2], cost: u64) {
+        let mut charged = false;
         for (slot, old) in [Slot::Thumb(id), Slot::ThumbQuick(id)].into_iter().zip(existing) {
             if let Some(request) = self.requests.get(&slot)
                 && Some(request.id) != old
             {
                 self.ahead_thumbnails.insert(slot, request.id);
+                if !charged {
+                    self.ahead_cost.insert(slot, cost);
+                    charged = true;
+                }
             }
         }
     }
 
+    /// Drop the look-ahead's queued thumbnail requests of photos not in `keep`; one already running
+    /// stays ours, and its memory counts in [`Self::ahead_orphaned`] until its worker is done.
     pub(crate) fn retain_ahead_thumbnails(&mut self, keep: &[PhotoId]) {
         let owned = std::mem::take(&mut self.ahead_thumbnails);
         for (slot, request) in owned {
@@ -1636,10 +1704,17 @@ impl Renderer {
             if self.requests.get(&slot).is_none_or(|r| r.id != request) {
                 continue;
             }
-            if keep.contains(&id) || !self.drop_queued(slot) {
+            if keep.contains(&id) {
+                self.reclaim_ahead(slot);
                 self.ahead_thumbnails.insert(slot, request);
-            } else if slot == Slot::ThumbQuick(id) {
-                self.forget_quick_note(id);
+            } else if !self.drop_queued(slot) {
+                self.orphan_ahead(slot);
+                self.ahead_thumbnails.insert(slot, request);
+            } else {
+                self.ahead_cost.remove(&slot);
+                if slot == Slot::ThumbQuick(id) {
+                    self.forget_quick_note(id);
+                }
             }
         }
     }
@@ -2571,6 +2646,8 @@ impl Renderer {
                 session.accept(&r);
                 (source, look)
             };
+            // (a look-ahead thumbnail asked for without the render to fall back to)
+            let deferred = self.take_deferred_fallback(slot, r.request_id);
             if slot.is_view() {
                 self.shown_ids.insert(slot, r.request_id);
             }
@@ -2622,6 +2699,10 @@ impl Renderer {
                     if let Slot::Thumb(id) = slot {
                         self.forget_quick_note(id);
                     }
+                    continue;
+                }
+                Err(_) if deferred => {
+                    self.leave_unreadable_preview(slot, r.photo, source.as_ref());
                     continue;
                 }
                 Err(e) => {
@@ -2933,8 +3014,11 @@ impl Renderer {
     /// Note that something shows `id`'s thumbnail (every caller of `grid::request_thumb`).
     pub fn thumb_asked(&mut self, id: PhotoId) {
         self.thumbs_asked.insert(id);
-        self.ahead_thumbnails.remove(&Slot::Thumb(id));
-        self.ahead_thumbnails.remove(&Slot::ThumbQuick(id));
+        for slot in [Slot::Thumb(id), Slot::ThumbQuick(id)] {
+            if self.ahead_thumbnails.remove(&slot).is_some() {
+                self.ahead_cost.remove(&slot);
+            }
+        }
     }
 
     /// A frame was drawn: what was asked for in it is the frame before's now. The host's UI pass

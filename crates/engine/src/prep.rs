@@ -69,6 +69,8 @@ pub struct NeighbourCost {
     decode: u64,
     small: u64,
     /// What the look-ahead thumbnail costs: the embedded read when that preview is final, else `small`.
+    /// The request can also develop the original when the preview can't be read: see
+    /// [`NeighbourPlan::thumbnail_fallback`].
     thumbnail: u64,
     embedded: Option<u64>,
     quick: bool,
@@ -97,12 +99,16 @@ impl NeighbourCost {
             };
         }
         let pixels = if photo.width == 0 || photo.height == 0 { 12_000_000 } else { u64::from(photo.width) * u64::from(photo.height) };
+        // The general decoder keeps the samples and a full-resolution float RGB plane (12 bytes per
+        // pixel) side by side: 8-bit JPEG samples are 3 bytes per pixel; other formats can hold
+        // 16-bit samples with alpha (8 bytes) and an alpha plane (4). A colour-managed profile needs
+        // more still, but the catalogue doesn't record which files have one.
         let bytes_per_pixel = if photo.develops_raw() {
             12
         } else if ["JPEG", "JPG"].iter().any(|format| photo.format.eq_ignore_ascii_case(format)) {
-            4
+            15
         } else {
-            8
+            24
         };
         // Use the larger of the pixel estimate and the filesystem loader's working weight.
         let image = pixels.saturating_mul(bytes_per_pixel).max(2 << 20);
@@ -112,10 +118,17 @@ impl NeighbourCost {
         let side = edge.unwrap_or(1).clamp(1, crate::media::SourceLevel::Preview.max_edge()) as u64;
         let embedded = embedded.then(|| photo.file_size.saturating_mul(2).saturating_add(side * side * 12).max(2 << 20));
         let small = image.max(photo.file_size.saturating_mul(3));
-        // A thumbnail of a photo whose embedded preview is final only reads that preview and never
-        // develops the original, so charge it for the read.
+        // A thumbnail of a photo whose embedded preview is final reads that preview; it develops the
+        // original only when the preview can't be read, which the plan pays for or defers (see
+        // [`NeighbourPlan::thumbnail_fallback`]).
         let thumbnail = if embedded.is_some() { photo.file_size.saturating_mul(2).max(2 << 20) } else { small };
         Self { decode, small, thumbnail, embedded, quick: edge.is_some(), renders: true }
+    }
+
+    /// What a look-ahead thumbnail can hold while it runs: the render it falls back to when
+    /// `fallback` allows it, else the read of the preview.
+    pub fn thumbnail_held(self, fallback: bool) -> u64 {
+        if fallback { self.small.max(self.thumbnail) } else { self.thumbnail }
     }
 
     /// For a stand-in job without a small-render fallback (the loupe without the crop applied): with
@@ -151,6 +164,10 @@ pub struct NeighbourPlan {
     pub quick: Vec<(usize, bool)>,
     pub decode: Vec<usize>,
     pub thumbnails: Vec<usize>,
+    /// The thumbnails (indices from [`Self::thumbnails`]) whose request may also develop the
+    /// original when the embedded preview can't be read: the room to do so was set aside. The
+    /// others read the preview only, and leave the render to the grid.
+    pub thumbnail_fallback: Vec<usize>,
 }
 
 impl NeighbourPlan {
@@ -178,11 +195,16 @@ impl NeighbourPlan {
                     *fallback = true;
                 }
             }
-            // The thumbnail is a separate request; it can fall back to developing pixels unless
-            // the embedded preview is final.
+            // The thumbnail is a separate request; it can fall back to developing pixels when the
+            // embedded preview can't be read, so that is set aside too where it fits.
             if cost.thumbnail <= room {
                 room -= cost.thumbnail;
                 plan.thumbnails.push(*i);
+                let extra = cost.small.saturating_sub(cost.thumbnail);
+                if extra <= room {
+                    room -= extra;
+                    plan.thumbnail_fallback.push(*i);
+                }
             }
         }
         plan
@@ -1598,6 +1620,9 @@ mod tests {
         let jpeg = NeighbourCost::of(&photo, false, Some(512));
         photo.kind = MediaKind::Raw;
         photo.format = "DNG".into();
+        // (a raw sensor bigger than the JPEG)
+        photo.width = 6000;
+        photo.height = 4000;
         let raw = NeighbourCost::of(&photo, true, Some(512));
         assert!(raw.decode > jpeg.decode);
         photo.file_size = raw.decode;
@@ -1628,6 +1653,37 @@ mod tests {
         let plan = NeighbourPlan::new(&[embedded], embedded.embedded.unwrap() + embedded.thumbnail);
         assert_eq!(plan.thumbnails, [0]);
         assert!(NeighbourPlan::new(&[developed], embedded.embedded.unwrap() + embedded.thumbnail).thumbnails.is_empty());
+    }
+
+    #[test]
+    fn a_thumbnail_may_develop_the_original_only_where_that_was_set_aside() {
+        let mut photo = Photo::new(PhotoId(1), Source::File { path: "a.dng".into() }, "a.dng", "DNG", 6000, 4000, "");
+        photo.kind = MediaKind::Raw;
+        photo.file_size = 30 << 20;
+        let embedded = NeighbourCost::of(&photo, true, Some(512));
+        let read = embedded.embedded.unwrap();
+        // room for the stand-in and the read of the preview, not for the render behind it
+        let tight = NeighbourPlan::new(&[embedded], read + embedded.thumbnail);
+        assert_eq!(tight.thumbnails, [0]);
+        assert!(tight.thumbnail_fallback.is_empty(), "the preview is all that was paid for");
+        // (the stand-in, its upgrade to a render, the decode, then the thumbnail and its fallback)
+        let room = read + embedded.decode() + (embedded.small - read) + embedded.small;
+        let roomy = NeighbourPlan::new(&[embedded], room);
+        assert_eq!(roomy.thumbnail_fallback, [0]);
+        assert!(embedded.thumbnail_held(true) > embedded.thumbnail_held(false));
+        // a thumbnail of a photo without a final preview is a render in any case
+        let developed = NeighbourCost::of(&photo, false, Some(512));
+        assert_eq!(developed.thumbnail_held(true), developed.thumbnail_held(false));
+    }
+
+    #[test]
+    fn a_decode_is_charged_for_the_float_plane_next_to_the_samples() {
+        let mut photo = Photo::new(PhotoId(1), Source::File { path: "a.jpg".into() }, "a.jpg", "JPEG", 4000, 3000, "");
+        let pixels = 4000 * 3000;
+        // 3 bytes per pixel of samples and 12 of a float RGB plane
+        assert!(NeighbourCost::of(&photo, false, None).decode() >= pixels * 15);
+        photo.format = "PNG".into();
+        assert!(NeighbourCost::of(&photo, false, None).decode() > pixels * 15, "16-bit samples with alpha need more");
     }
 
     #[test]

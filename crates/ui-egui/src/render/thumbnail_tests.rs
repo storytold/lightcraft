@@ -2359,7 +2359,7 @@ fn shrinking_look_ahead_drops_only_neighbour_owned_requests() {
     for id in [neighbour, PhotoId(3)] {
         let existing = app.renderer.existing_thumbnails(id);
         crate::panels::grid::request_thumb(&mut app, id, 256, 88);
-        app.renderer.remember_ahead_thumbnails(id, existing);
+        app.renderer.remember_ahead_thumbnails(id, existing, 0);
         assert!(app.renderer.is_pending(Slot::ThumbQuick(id)));
     }
     app.renderer.thumb_asked(neighbour);
@@ -2537,6 +2537,92 @@ fn a_dropped_running_stand_in_still_counts_against_the_look_ahead_room() {
     wait(&mut app, &|r| r.ahead_orphaned() == 0, "the stand-in never finished");
     update_look_ahead(&mut app, PhotoId(3), 64, true, prepare, room);
     assert!(app.renderer.quick_tried.keys().any(|s| matches!(s, Slot::QuickAhead(_))), "photo 4's stand-in is asked for once there is room");
+}
+
+/// A look-ahead thumbnail made without the render to fall back to, whose camera preview can't be
+/// read, leaves no failure behind: a view that shows the photo asks again, with the fallback.
+#[test]
+fn an_unreadable_preview_without_the_fallback_is_no_failure_of_the_thumbnail() {
+    let mut s = Session::new();
+    s.media.preview_loader = Some(Arc::new(|_: &str, _| None));
+    let mut raw = Photo::new(PhotoId(1), Source::File { path: "r1.cr3".into() }, "r1.cr3", "CR3", 6000, 4000, "2026-01-01");
+    raw.kind = lightcraft_catalog::MediaKind::Raw;
+    raw.develop = Arc::new(raw.camera_defaults());
+    let (mut app, _, ctx) = fixture_with(s, raw);
+    app.renderer.pool = JobPool::new(0);
+    let id = PhotoId(1);
+    crate::panels::grid::request_thumb_with(&mut app, id, 256, 88, false);
+    assert!(app.renderer.is_pending(Slot::ThumbQuick(id)));
+    assert!(!app.renderer.is_pending(Slot::Thumb(id)), "no render is queued behind the camera preview");
+    app.renderer.pool.run_inline(4);
+    app.renderer.poll(&ctx, &mut app.session);
+    assert!(!app.renderer.is_pending(Slot::ThumbQuick(id)));
+    assert!(app.renderer.thumb_failure(id).is_none(), "nothing stands as failed");
+    // a view asks: the ordinary request, which develops the original when the preview can't be read
+    crate::panels::grid::request_thumb(&mut app, id, 256, 10);
+    assert!(app.renderer.is_pending(Slot::ThumbQuick(id)));
+}
+
+/// A prepared-ahead decode and a look-ahead thumbnail that a replan drops while they run keep their
+/// memory counted, as a stand-in does, until their workers are done; a queued one holds nothing.
+#[test]
+fn dropped_running_decodes_and_thumbnails_keep_counting_until_they_finish() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let gate = Arc::new(std::sync::Mutex::new(()));
+    let (decoding, reading) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let mut s = Session::new();
+    let (g, n) = (gate.clone(), reading.clone());
+    s.media.preview_loader = Some(Arc::new(move |_: &str, _| {
+        n.fetch_add(1, Ordering::SeqCst);
+        drop(g.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        Some(lightcraft_raster::Rgba8 { width: 4, height: 4, data: vec![[200, 100, 50, 255]; 16] })
+    }));
+    let raw = |id: u64| {
+        let mut p = Photo::new(PhotoId(id), Source::File { path: format!("r{id}.cr3") }, &format!("r{id}.cr3"), "CR3", 6000, 4000, "2026-01-01");
+        p.kind = lightcraft_catalog::MediaKind::Raw;
+        p.develop = Arc::new(p.camera_defaults());
+        p
+    };
+    let (mut app, _, ctx) = fixture_with(s, raw(1));
+    for id in 2..=3 {
+        app.session.catalog.apply(Op::AddPhoto { photo: Box::new(raw(id)) }).unwrap();
+    }
+    let (g, n) = (gate.clone(), decoding.clone());
+    app.session.media.file_loader = Some(Arc::new(move |_, _, _| {
+        n.fetch_add(1, Ordering::SeqCst);
+        drop(g.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let mut image = lightcraft_raster::Rgb32f::new(8, 8);
+        image.data.fill([0.3, 0.2, 0.1]);
+        Ok((image, Default::default()))
+    }));
+    let wait = |app: &mut crate::LightcraftApp, done: &dyn Fn(&Renderer) -> bool, what: &str| {
+        let t0 = std::time::Instant::now();
+        while !done(&app.renderer) {
+            assert!(t0.elapsed() < std::time::Duration::from_secs(20), "{what}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            app.renderer.poll(&ctx, &mut app.session);
+        }
+    };
+    let held = gate.lock().unwrap();
+    let job = app.session.neighbour_job(PhotoId(2), 64, 64, true, true).unwrap();
+    app.renderer.prefetch(Slot::Prefetch(0), job, 4);
+    app.renderer.note_ahead_cost(Slot::Prefetch(0), 1000);
+    let existing = app.renderer.existing_thumbnails(PhotoId(3));
+    crate::panels::grid::request_thumb(&mut app, PhotoId(3), 256, 88);
+    app.renderer.remember_ahead_thumbnails(PhotoId(3), existing, 500);
+    wait(&mut app, &|_| decoding.load(Ordering::SeqCst) > 0 && reading.load(Ordering::SeqCst) > 0, "the jobs never started");
+    assert_eq!(app.renderer.ahead_orphaned(), 0, "wanted work is the plan's to count");
+    // the plan drops both while they run
+    assert!(!app.renderer.retain_prefetches(&[]), "a running decode is left to finish");
+    app.renderer.retain_ahead_thumbnails(&[]);
+    assert_eq!(app.renderer.ahead_orphaned(), 1500, "their memory is still spent");
+    // the same photo wanted again takes its memory back into the plan
+    app.renderer.retain_prefetches(&[(Slot::Prefetch(0), PhotoId(2))]);
+    assert_eq!(app.renderer.ahead_orphaned(), 500);
+    app.renderer.retain_prefetches(&[]);
+    assert_eq!(app.renderer.ahead_orphaned(), 1500, "and dropped once more it is counted once");
+    drop(held);
+    wait(&mut app, &|r| r.ahead_orphaned() == 0, "the jobs never finished");
 }
 
 /// The loupe waits for a stand-in made ahead that is still being made when the next look-ahead

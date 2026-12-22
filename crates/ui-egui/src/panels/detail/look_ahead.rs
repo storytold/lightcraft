@@ -13,6 +13,9 @@ use crate::render::AHEAD_SLOTS;
 const AHEAD_PRIORITY: u32 = 86;
 const AHEAD_THUMB_EDGE: usize = 256;
 const BEHIND: usize = 1;
+/// How many times one update plans again after letting go of running jobs (each pass must have let
+/// go of one more, and there are few that run at once).
+const PLAN_PASSES: usize = 12;
 /// How many photos on either side of the open one keep their thumbnails when the loupe trims them
 /// (what the filmstrip can show): the nearest of them, as many as the thumbnails' share of the
 /// memory budget holds ([`keep_window`]). It trims once the thumbnails are over what the grid keeps
@@ -114,8 +117,9 @@ impl LookAhead {
         self.dir < 0
     }
 
-    pub(super) fn decode_targets(&self) -> impl Iterator<Item = (usize, PhotoId)> + '_ {
-        self.plan.decode.iter().map(|&i| self.targets[i])
+    /// The photos to prepare ahead: (place in the view, photo, estimated decode memory).
+    pub(super) fn decode_targets(&self) -> impl Iterator<Item = (usize, PhotoId, u64)> + '_ {
+        self.plan.decode.iter().map(|&i| (self.targets[i].0, self.targets[i].1, self.costs[i].decode()))
     }
 }
 
@@ -167,8 +171,9 @@ pub(crate) fn update(app: &mut LightcraftApp, id: PhotoId, edge: usize, crop: bo
             }
         }
     }
-    // A stand-in let go while its worker still runs goes on holding its memory: that is no room
-    // for new work until the worker is done (and the room then grows, which plans again).
+    // A stand-in, decode or thumbnail let go while its worker still runs goes on holding its
+    // memory: that is no room for new work until the worker is done (and the room then grows,
+    // which plans again).
     let mut reserved = app.renderer.ahead_orphaned();
     // (a view that held a neighbour's thumbnail request no longer does: the plan stands, the request is made now)
     let released = app.look_ahead.held_back.iter().any(|&nid| !app.renderer.thumbnail_held_by_view(nid));
@@ -177,8 +182,9 @@ pub(crate) fn update(app: &mut LightcraftApp, id: PhotoId, edge: usize, crop: bo
     }
     let mut plan = NeighbourPlan::new(&app.look_ahead.costs, room.saturating_sub(reserved));
     let mut replan = changed;
-    // (dropping a running stand-in lowers the room, so the plan is made again: at most once for each slot)
-    for _ in 0..=AHEAD_SLOTS {
+    // (letting go of a running job lowers the room, so the plan is made again, each time with more
+    // jobs let go; what the passes leave is seen by the next frame, which compares the room)
+    for _ in 0..PLAN_PASSES {
         if replan || plan.quick != app.look_ahead.plan.quick {
             let jobs = plan
                 .quick
@@ -194,6 +200,11 @@ pub(crate) fn update(app: &mut LightcraftApp, id: PhotoId, edge: usize, crop: bo
                 .collect();
             app.renderer.look_ahead(jobs, AHEAD_PRIORITY);
         }
+        // the thumbnails and decodes the plan drops: the queued ones go, the running ones are counted
+        let thumbnails: Vec<_> = plan.thumbnails.iter().map(|&i| app.look_ahead.targets[i].1).collect();
+        app.renderer.retain_ahead_thumbnails(&thumbnails);
+        let decodes: Vec<_> = plan.decode.iter().map(|&i| (super::prefetch_slot(app.look_ahead.targets[i].0), app.look_ahead.targets[i].1)).collect();
+        app.renderer.retain_prefetches(&decodes);
         let held = app.renderer.ahead_orphaned();
         if held == reserved {
             break;
@@ -203,19 +214,20 @@ pub(crate) fn update(app: &mut LightcraftApp, id: PhotoId, edge: usize, crop: bo
         replan = true;
     }
     app.look_ahead.room = room.saturating_sub(reserved);
-    if changed || released || plan.thumbnails != app.look_ahead.plan.thumbnails {
-        let thumbnails: Vec<_> = plan.thumbnails.iter().map(|&i| app.look_ahead.targets[i].1).collect();
-        app.renderer.retain_ahead_thumbnails(&thumbnails);
+    if changed || released || plan.thumbnails != app.look_ahead.plan.thumbnails || plan.thumbnail_fallback != app.look_ahead.plan.thumbnail_fallback {
         app.look_ahead.held_back.clear();
-        for nid in thumbnails {
+        for &i in &plan.thumbnails {
+            let nid = app.look_ahead.targets[i].1;
             // (a view's request for this photo stays in flight: taking it over would make it ours to cancel)
             if app.renderer.thumbnail_held_by_view(nid) {
                 app.look_ahead.held_back.push(nid);
                 continue;
             }
             let existing = app.renderer.existing_thumbnails(nid);
-            crate::panels::grid::request_thumb(app, nid, AHEAD_THUMB_EDGE, AHEAD_PRIORITY + 2);
-            app.renderer.remember_ahead_thumbnails(nid, existing);
+            // (the render behind an unreadable camera preview only where the plan set its room aside)
+            let fallback = plan.thumbnail_fallback.contains(&i);
+            crate::panels::grid::request_thumb_with(app, nid, AHEAD_THUMB_EDGE, AHEAD_PRIORITY + 2, fallback);
+            app.renderer.remember_ahead_thumbnails(nid, existing, app.look_ahead.costs[i].thumbnail_held(fallback));
         }
     }
     app.look_ahead.plan = plan;

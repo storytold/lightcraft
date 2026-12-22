@@ -706,13 +706,14 @@ fn prefetch_neighbours(app: &mut LightcraftApp, main_area: Rect, ppp: f32, textu
         app.renderer.retain_prefetches(&[]);
         return;
     }
-    let targets: Vec<_> = app.look_ahead.decode_targets().map(|(at, id)| (prefetch_slot(at), id)).collect();
-    if !app.renderer.retain_prefetches(&targets) {
+    let targets: Vec<_> = app.look_ahead.decode_targets().map(|(at, id, cost)| (prefetch_slot(at), id, cost)).collect();
+    let wanted: Vec<_> = targets.iter().map(|&(slot, id, _)| (slot, id)).collect();
+    if !app.renderer.retain_prefetches(&wanted) {
         return;
     }
     // a few at a time, nearest first (the pool keeps workers free for the photo the user goes to)
     let mut room = PREFETCH_AT_ONCE.saturating_sub(app.renderer.prefetches_pending());
-    for (slot, nid) in targets {
+    for (slot, nid, cost) in targets {
         if room == 0 {
             break;
         }
@@ -726,6 +727,7 @@ fn prefetch_neighbours(app: &mut LightcraftApp, main_area: Rect, ppp: f32, textu
         }
         room -= 1;
         app.renderer.prefetch(slot, job, PREFETCH_PRIORITY);
+        app.renderer.note_ahead_cost(slot, cost);
     }
 }
 
