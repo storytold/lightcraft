@@ -161,13 +161,9 @@ fn probe_with(hash: &str, recipe: Option<lightcraft_meta::FujiRecipe>) -> crate:
     })
 }
 
-/// Relink Photo points at a different file. A probe replaces the stored recipe, including with
-/// "this file has none". With no probe the old recipe is dropped so it is not shown for the new file.
 #[test]
-fn relink_replaces_the_stored_recipe_with_the_new_file() {
-    let dir = std::env::temp_dir().join(format!("lc-fuji-relink-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+fn relink_refreshes_recipes_for_family_members_at_the_destination() {
+    let dir = super::TestDir::new("fuji-relink");
     let file = dir.join("other.jpg");
     std::fs::write(&file, b"x").unwrap();
     let path = file.to_string_lossy().to_string();
@@ -179,13 +175,35 @@ fn relink_replaces_the_stored_recipe_with_the_new_file() {
     photo.meta.fuji_recipe = Some(film("Classic Chrome"));
     photo.meta.fuji_recipe_known = true;
     photo.meta.title = "Mine".into();
+    let mut same_file = photo.clone();
+    same_file.id = s.catalog.alloc_photo_id();
+    same_file.copy_of = Some(id);
+    same_file.source = Source::File { path: path.clone() };
+    same_file.meta.title = "Copy title".into();
+    same_file.meta.camera = "Copy camera".into();
+    let mut old_file = photo.clone();
+    old_file.id = s.catalog.alloc_photo_id();
+    old_file.copy_of = Some(id);
     s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    for copy in [&same_file, &old_file] {
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(copy.clone()) }).unwrap();
+    }
+
+    let assert_copies = |s: &Session, recipe, known| {
+        let mut expected = same_file.clone();
+        expected.meta.fuji_recipe = recipe;
+        expected.meta.fuji_recipe_known = known;
+        assert_eq!(s.catalog.photo(same_file.id).unwrap().as_ref(), &expected);
+        assert_eq!(s.catalog.photo(old_file.id).unwrap().as_ref(), &old_file);
+    };
     s.execute("photo.relink", &json!({"id": id.0, "path": path})).unwrap();
     let ph = s.catalog.photo(id).unwrap();
     assert!(ph.meta.fuji_recipe.is_none() && !ph.meta.fuji_recipe_known, "no probe: the old recipe is not kept");
     assert_eq!(ph.meta.title, "Mine");
+    assert_copies(&s, None, false);
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(s.catalog.photo(id).unwrap().meta.fuji_recipe.as_ref().map(|r| r.rows[0].value.as_str()), Some("Classic Chrome"));
+    assert_copies(&s, Some(film("Classic Chrome")), true);
 
     s.media.file_probe = Some(probe_with("new", Some(film("Eterna"))));
     s.execute("photo.relink", &json!({"id": id.0, "path": path})).unwrap();
@@ -193,10 +211,11 @@ fn relink_replaces_the_stored_recipe_with_the_new_file() {
     assert_eq!(ph.meta.fuji_recipe.as_ref().map(|r| r.rows[0].value.as_str()), Some("Eterna"));
     assert!(ph.meta.fuji_recipe_known);
     assert_eq!(ph.meta.title, "Mine");
+    assert_copies(&s, Some(film("Eterna")), true);
 
     s.media.file_probe = Some(probe_with("newer", None));
     s.execute("photo.relink", &json!({"id": id.0, "path": path})).unwrap();
     let ph = s.catalog.photo(id).unwrap();
     assert!(ph.meta.fuji_recipe.is_none() && ph.meta.fuji_recipe_known, "a probed file with no recipe stays empty");
-    let _ = std::fs::remove_dir_all(&dir);
+    assert_copies(&s, None, true);
 }

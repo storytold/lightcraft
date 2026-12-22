@@ -6,10 +6,11 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use lightcraft_catalog::{Aspects, Catalog, Op, Photo, PhotoId, Source};
+use lightcraft_catalog::{Aspects, Catalog, Meta, Op, Photo, PhotoId, Source};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, always, bad, cmd, str_param};
+use super::{CommandSpec, always, bad, cmd, convert, str_param};
+use crate::media::ProbeInfo;
 use crate::{Result, Session};
 
 /// Every in-scope photo's file ([`Photo::library_file`]: the rule the sidebar count, the Missing
@@ -119,6 +120,14 @@ fn source_name<'a>(file: &'a str, catalog: &'a str, same_content: bool) -> &'a s
     if file.is_empty() || (same_content && !catalog.is_empty()) { catalog } else { file }
 }
 
+fn relink_recipe(ph: &Photo, meta: &mut Meta, info: Option<&ProbeInfo>) -> bool {
+    match info {
+        Some(info) if info.meta.fuji_recipe_known => convert::adopt_fuji_recipe(meta, &info.meta),
+        Some(info) if info.content_hash.is_some() && !convert::file_changed(ph, info) => false,
+        _ => convert::forget_fuji_recipe(meta),
+    }
+}
+
 fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "photo.relink";
     let id = super::photo_id(p, C)?.or(s.active()).ok_or_else(|| bad(C, "no photo (give `id`)"))?;
@@ -127,24 +136,34 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     if !abs.is_file() {
         return Err(bad(C, format!("{path}: no such file")));
     }
-    if !matches!(s.catalog.photo(id).map(|p| &p.source), Some(Source::File { .. })) {
-        return Err(bad(C, "only photos from files can be relinked"));
-    }
+    let ph =
+        s.catalog.photo(id).filter(|p| matches!(p.source, Source::File { .. })).ok_or_else(|| bad(C, "only photos from files can be relinked"))?;
     let abs = abs.to_string_lossy().to_string();
     // the file may differ from the one imported (another export, a raw that decodes now or not):
     // its size, dimensions and preview-only state follow it, and so does its film recipe
     let mut ops = vec![relink_op(id, &abs)];
-    let probed = s.media.file_probe.as_ref().and_then(|_| crate::import::probe_paths(s, std::slice::from_ref(&abs)).pop());
+    let probed =
+        s.media.file_probe.as_ref().and_then(|_| crate::import::probe_paths(s, std::slice::from_ref(&abs)).pop()).and_then(std::result::Result::ok);
+    // Relink moves only the selected photo. Its recipe also belongs to family members already at the destination.
+    let root = ph.copy_of.unwrap_or(id);
+    for member in s.catalog.photos().filter(|member| {
+        member.id != id && member.copy_of.unwrap_or(member.id) == root && matches!(&member.source, Source::File { path } if *path == abs)
+    }) {
+        let mut meta = member.meta.clone();
+        if relink_recipe(member, &mut meta, probed.as_ref()) {
+            ops.push(Op::SetMeta { id: member.id, meta: Box::new(meta) });
+        }
+    }
     let mut confirmed = false;
-    if let (Some(Ok(info)), Some(ph)) = (probed, s.catalog.photo(id)) {
-        confirmed = info.content_hash.is_some() && !crate::cmd::convert::file_changed(ph, &info);
+    if let Some(info) = probed {
+        confirmed = info.content_hash.is_some() && !convert::file_changed(ph, &info);
         let known_type = !info.format.is_empty();
         if known_type && let Some(Op::Relink { format, kind, .. }) = ops.first_mut() {
             *format = Some(info.format.clone());
             *kind = (ph.kind != info.kind).then_some(info.kind);
         }
         let format = if known_type { &info.format } else { &ph.format };
-        ops.extend(crate::cmd::convert::content_facts_op(id, ph, format, &info));
+        ops.extend(convert::content_facts_op(id, ph, format, &info));
         // the same bytes at a new place keep the person's corrected names (only empty fields are filled);
         // a replacement is another file, and its facts win
         let same_content = confirmed;
@@ -160,16 +179,12 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
             meta.lens = lens.to_string();
             meta.lens_make = lens_make.to_string();
         }
-        let recipe_changed = if info.meta.fuji_recipe_known {
-            crate::cmd::convert::adopt_fuji_recipe(&mut meta, &info.meta)
-        } else {
-            !same_content && crate::cmd::convert::forget_fuji_recipe(&mut meta)
-        };
+        let recipe_changed = relink_recipe(ph, &mut meta, Some(&info));
         if facts_meta_changed || recipe_changed {
             ops.push(Op::SetMeta { id, meta: Box::new(meta) });
         }
         let same_path = matches!(&ph.source, Source::File { path } if *path == abs);
-        ops.extend(crate::cmd::convert::reload_wb_op(ph, &info, camera, same_path));
+        ops.extend(convert::reload_wb_op(ph, &info, camera, same_path));
         confirmed &= !facts_meta_changed;
         // a profile the user chose stays whatever the file says (as in Reload)
         let chosen = ph.embedded_lens.as_ref().is_some_and(|l| l.source == lightcraft_develop::LensSource::Chosen);
@@ -178,13 +193,13 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         if lens_differs {
             ops.push(Op::SetEmbeddedLens { id, lens: info.embedded_lens.map(Box::new) });
         }
-    } else if let Some(ph) = s.catalog.photo(id) {
-        ops.extend(crate::cmd::convert::forget_fuji_recipe_op(ph));
+    } else {
+        ops.extend(convert::forget_fuji_recipe_op(ph));
     }
     // Only a verified match keeps the remembered lens miss for the original and its copies.
     // Pending database replacements still need a read at the new path.
     if !confirmed {
-        ops.extend(crate::cmd::convert::clear_lens_stamps(&s.catalog, [id]));
+        ops.extend(convert::clear_lens_stamps(&s.catalog, [id]));
     }
     let op = match <[Op; 1]>::try_from(ops) {
         Ok([op]) => op,
