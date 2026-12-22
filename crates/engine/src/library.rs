@@ -1190,11 +1190,12 @@ impl Session {
         if let Some(d) = &self.smart_previews_dir {
             self.media.smart_dir = Some(d.clone());
         }
-        // presets
+        // presets: those of the library being left stay with it
+        self.presets.retain(|p| p.builtin);
         self.presets.clear_group_names();
         if let Some(f) = settings.read::<PresetsFile>(files.as_mut(), "presets.json") {
             for p in &mut self.presets {
-                p.favorite = p.builtin && f.favorites.contains(&p.id) || (!p.builtin && p.favorite);
+                p.favorite = f.favorites.contains(&p.id);
             }
             let listed: std::collections::HashSet<String> = self.presets.iter().map(|p| p.id.clone()).collect();
             // every id in the file is reserved, so a replacement never takes the id of a later preset
@@ -1202,8 +1203,7 @@ impl Session {
             let mut seen = std::collections::HashSet::new();
             for mut u in f.user {
                 // a user preset that shares its id with an earlier one in the file (Create Preset could give a new
-                // preset a used id, #4903) gets a free id, so it is kept; one with the id of a preset already listed
-                // (a built-in) is skipped, as before
+                // preset a used id, #4903) gets a free id, so it is kept; one with the id of a built-in is skipped
                 if listed.contains(&u.id) {
                     continue;
                 }

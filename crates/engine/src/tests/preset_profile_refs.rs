@@ -356,3 +356,46 @@ fn presets_that_know_different_files_are_kept_beside_one_that_knows_none() {
     let ids = [None, Some(json!(id_of(&s, "One", "Film"))), Some(json!(id_of(&s, "Two", "Film")))];
     assert_eq!(profiles(&s), ids, "each its own file");
 }
+
+/// A library opened after another one lists its own presets: those of the library left don't stay with it, nor take
+/// the place of one with the same id (resolving the references on opening would save them with it at once).
+#[test]
+fn a_library_opened_after_another_keeps_its_own_presets() {
+    let src = TestDir::new("refs-switch-src");
+    let (one, two, new) = (TestDir::new("refs-switch-one"), TestDir::new("refs-switch-two"), TestDir::new("refs-switch-new"));
+    let profile = write(&src, "Pack B", "Portra.cube", &cube(0.5));
+    let preset = write(&src, "Presets", "portra.xmp", PRESET);
+    let mut s = Session::new().with_fs();
+    s.open_library(&*one, true).unwrap();
+    s.execute("profile.import", &json!({"paths": [folder(&profile)]})).unwrap();
+    s.execute("preset.import", &json!({"paths": [preset]})).unwrap();
+    let ours = applied(&s);
+    assert!(ours.is_some());
+    let user = |s: &Session| -> Vec<(String, String)> { s.presets.iter().filter(|p| !p.builtin).map(|p| (p.id.clone(), p.name.clone())).collect() };
+    let id = user(&s)[0].0.clone();
+    // the second library: another preset with that id, and no profile
+    let mut t = Session::new().with_fs();
+    t.open_library(&*two, true).unwrap();
+    let own = lightcraft_develop::Preset {
+        id: id.clone(),
+        name: "Own".into(),
+        group: "Film".into(),
+        settings: json!({"light": {"exposure": 1.0}}),
+        favorite: false,
+        builtin: false,
+    };
+    t.presets.push(own);
+    // (with prefs.json there, opening it resolves the references and saves what that changed)
+    t.save_prefs().unwrap();
+    t.close_library().unwrap();
+    drop(t);
+
+    let saved = std::fs::read_to_string(two.join("presets.json")).unwrap();
+    s.switch_library(&*two).unwrap();
+    assert_eq!(user(&s), [(id, "Own".to_string())]);
+    assert_eq!(std::fs::read_to_string(two.join("presets.json")).unwrap(), saved, "opening it changes nothing");
+    s.open_library(&*new, true).unwrap();
+    assert_eq!(user(&s), [], "a new library has none");
+    s.switch_library(&*one).unwrap();
+    assert_eq!(applied(&s), ours, "the first library still has its preset");
+}
