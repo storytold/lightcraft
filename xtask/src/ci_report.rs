@@ -248,10 +248,15 @@ pub fn skips_json(skips: &[Skip]) -> Value {
     )
 }
 
-/// What an empty skip list means: no test skipped, or the tests never ran.
+/// What an empty skip list means: no test skipped, the tests never ran, or an `--affected` shard
+/// had nothing to test.
 fn no_skips(report: &Value) -> &'static str {
-    let test_ran = report["steps"].as_array().into_iter().flatten().any(|s| s["name"] == "test" && s["status"] != "not run");
-    if test_ran { "none recorded" } else { "unknown, the test step did not run" }
+    let status = report["steps"].as_array().into_iter().flatten().find(|s| s["name"] == "test").and_then(|s| s["status"].as_str());
+    match status {
+        Some("nothing to run") => "none, nothing this change affects was tested",
+        Some("not run") | None => "unknown, the test step did not run",
+        Some(_) => "none recorded",
+    }
 }
 
 fn skips_from(report: &Value) -> Vec<Skip> {
@@ -622,5 +627,7 @@ mod tests {
         assert!(summary_text(&stopped).contains("Skipped tests: unknown, the test step did not run"));
         let ran = json!({"steps": [{"name": "test", "status": "ok"}], "skips": []});
         assert!(summary_md(&ran).contains("Skipped tests: none recorded."));
+        let idle = json!({"steps": [{"name": "test", "status": "nothing to run"}], "skips": []});
+        assert!(summary_text(&idle).contains("Skipped tests: none, nothing this change affects was tested"));
     }
 }

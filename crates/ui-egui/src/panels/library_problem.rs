@@ -14,6 +14,7 @@
 //! "Checking…" (it can still be opened: opening says why if it can't), and File ▸ Open Recent
 //! Library keeps it enabled; the same answers grey out the menu's entries.
 
+use craft::theme::TypeRole;
 use std::path::{Path, PathBuf};
 
 use craft::behavior::Proposal;
@@ -849,7 +850,7 @@ fn open(app: &mut LightcraftApp, path: Option<String>) {
             app.waiting_import.files.extend(files);
         }
         Err(e) => {
-            // a failed switch reopens the library that was open behind the launch list
+            // A failed switch leaves the library behind the launch list open.
             let generation = app.session.library.as_ref().map(|_| app.session.library_generation());
             if let Some(path) = path.as_deref() {
                 app.recent_checks.failed(path);
@@ -1085,8 +1086,9 @@ fn blocking_window(
     let mut shown = None;
     // The dialog mounts its own modal layer; this area only gives it a parent `Ui`.
     // Above the dialog it covers on the dialog stack, below a prompt.
-    craft::ui::runtime::overlay::stack_place(ctx, crate::dialogs::STACK_LIBRARY, window_id(id), || {
-        crate::dialogs::host_ui(ctx, egui::Id::unique((id, "host")), |ui| {
+    let window = window_id(id);
+    crate::dialogs::host_ui(ctx, egui::Id::unique((id, "host")), |ui| {
+        craft::ui::runtime::overlay::stack_place(ui, crate::dialogs::STACK_LIBRARY, window, window, |ui| {
             let output = Dialog::new(crate::i18n::tr(title).to_owned())
                 .id(window_id(id))
                 .opened(Bind::given(true))
@@ -1103,7 +1105,7 @@ fn blocking_window(
                 .show(ui, |ui, _| {
                     // a fixed width: a wrapped label in an auto-sized, centred window would move it every frame
                     ui.set_width(width);
-                    ui.spacing_mut().item_spacing.y = 8.0;
+                    ui.spacing_mut().item_spacing.y = craft::ui::runtime::env::Env::of(ui).tokens.space.gap.item;
                     // The framework sizes the window from a measuring run of the body, where the list's scroll area and
                     // its rows (host targets only in a real pass) come out shorter: reserve the height the real body
                     // took, so the footer's buttons sit below the last row instead of over it.
@@ -1174,7 +1176,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context, blocked: bool) {
                 ui.label(RichText::new(crate::i18n::tr("LightCraft couldn't find where to keep your library.")).color(t.text));
             } else {
                 ui.label(RichText::new(crate::i18n::tr("LightCraft couldn't open the library at")).color(t.text_label));
-                ui.add(egui::Label::new(RichText::new(&problem.path).font(t.semibold(12.5)).color(t.text)).selectable(true));
+                ui.add(egui::Label::new(RichText::new(&problem.path).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.text)).selectable(true));
             }
             ui.add(egui::Label::new(RichText::new(&problem.error).color(t.caution)).wrap().selectable(true));
             ui.label(RichText::new(EXPLANATION).color(t.text_dim));
@@ -1276,7 +1278,7 @@ fn show_chooser(app: &mut LightcraftApp, ctx: &egui::Context, problem: &LibraryP
                 register(ui, "indicator:noRecentLibraries", r.rect);
             }
             egui::ScrollArea::vertical().max_height(300.0).auto_shrink([false, true]).show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.spacing_mut().item_spacing.y = craft::ui::runtime::env::Env::of(ui).tokens.space.gap.tight;
                 for (i, library) in chooser.libraries.iter().enumerate() {
                     let (clicked, double) =
                         recent_row(ui, &t, i, library, chooser.selected == Some(i), open_now.as_deref() == Some(Path::new(&library.path)));
@@ -1292,7 +1294,11 @@ fn show_chooser(app: &mut LightcraftApp, ctx: &egui::Context, problem: &LibraryP
             }
             ui.horizontal(|ui| {
                 remove |= action_button(ui, CHOOSER_WINDOW_ID, "libraryForget", "Remove from List", selected.is_some());
-                ui.label(RichText::new(crate::i18n::tr("The library itself stays where it is.")).size(11.0).color(t.text_dim));
+                ui.label(
+                    RichText::new(crate::i18n::tr("The library itself stays where it is."))
+                        .font(Tokens::role(ui, TypeRole::Caption))
+                        .color(t.text_dim),
+                );
             });
         },
         |ui| {
@@ -1336,11 +1342,14 @@ fn recent_row(ui: &mut egui::Ui, t: &Tokens, i: usize, library: &RecentLibrary, 
     // a library that can't be opened reads muted, not disabled-faint: its name and folder stay legible beside why
     let (main, dim) = if ok { (t.text, t.text_dim) } else { (t.text_dim, t.text_dim) };
     let background = ui.painter().add(egui::Shape::Noop);
-    let inner = egui::Frame::NONE.inner_margin(egui::Margin::symmetric(8, 5)).show(ui, |ui| {
+    let space = craft::ui::runtime::env::Env::of(ui).tokens.space;
+    let inner = egui::Frame::NONE.inner_margin(egui::Margin::symmetric(space.pad.regular as i8, space.pad.chip as i8)).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.spacing_mut().item_spacing.y = 1.0;
+        ui.spacing_mut().item_spacing.y = space.gap.tight;
         ui.horizontal(|ui| {
-            ui.add(egui::Label::new(RichText::new(name.as_str()).font(t.semibold(12.5)).color(main)).truncate().selectable(false));
+            ui.add(
+                egui::Label::new(RichText::new(name.as_str()).font(Tokens::role(ui, TypeRole::BodyStrong)).color(main)).truncate().selectable(false),
+            );
             let when = if open {
                 Some(crate::i18n::tr("Open now").to_string())
             } else {
@@ -1352,17 +1361,17 @@ fn recent_row(ui: &mut egui::Ui, t: &Tokens, i: usize, library: &RecentLibrary, 
             };
             if let Some(when) = when {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add(egui::Label::new(RichText::new(when).size(11.0).color(dim)).selectable(false));
+                    ui.add(egui::Label::new(RichText::new(when).font(Tokens::role(ui, TypeRole::Caption)).color(dim)).selectable(false));
                 });
             }
         });
-        ui.add(egui::Label::new(RichText::new(parent).size(11.0).color(dim)).truncate().selectable(false));
+        ui.add(egui::Label::new(RichText::new(parent).font(Tokens::role(ui, TypeRole::Caption)).color(dim)).truncate().selectable(false));
         if let Some(why) = &library.unavailable {
-            ui.add(egui::Label::new(RichText::new(why).size(11.0).color(t.caution)).wrap().selectable(false));
+            ui.add(egui::Label::new(RichText::new(why).font(Tokens::role(ui, TypeRole::Caption)).color(t.caution)).wrap().selectable(false));
         } else if library.checking {
             let text =
                 if library.slow { crate::i18n::tr("Not answering yet: the drive may be asleep or offline") } else { crate::i18n::tr("Checking…") };
-            ui.add(egui::Label::new(RichText::new(text).size(11.0).color(dim)).wrap().selectable(false));
+            ui.add(egui::Label::new(RichText::new(text).font(Tokens::role(ui, TypeRole::Caption)).color(dim)).wrap().selectable(false));
         }
     });
     let rect = inner.response.rect;
@@ -1403,12 +1412,12 @@ pub fn banner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let mut reopen = false;
     egui::Panel::top("library-problem-banner")
         .exact_size(30.0)
-        .frame(egui::Frame::NONE.fill(t.caution).inner_margin(egui::Margin::symmetric(12, 0)))
+        .frame(egui::Frame::NONE.fill(t.caution).inner_margin(egui::Margin::symmetric(craft::theme::Space::S12.px() as i8, 0)))
         .show(ui, |ui| {
             ui.horizontal_centered(|ui| {
                 let r = ui.label(
                     RichText::new(crate::i18n::tr("Temporary session — your library isn't open, and nothing you do here is saved."))
-                        .font(t.semibold(12.5))
+                        .font(Tokens::role(ui, TypeRole::BodyStrong))
                         .color(t.canvas),
                 );
                 register(ui, "indicator:temporarySession", r.rect);
