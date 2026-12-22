@@ -47,12 +47,16 @@ struct State {
     /// path → (exists, when checked)
     known: HashMap<String, (bool, std::time::Instant)>,
     queue: VecDeque<String>,
-    queued: HashSet<String>,
+    /// A visible request for an already queued path upgrades it to wake the window.
+    queued: HashMap<String, bool>,
     /// What a sweep has left to check: after the queue, whatever it holds.
     sweep: VecDeque<String>,
     /// The files found not there (and not found there since).
     gone: HashSet<String>,
     worker: bool,
+    /// The sole worker's current probe, and whether a write/delete made its answer obsolete.
+    in_flight: Option<String>,
+    invalidated: bool,
     /// Bumped when the sweep under way is dropped for another one ([`Availability::restart_sweeps`]).
     sweep_epoch: u64,
     /// Whether file work a sweep gives way to is going on.
@@ -70,12 +74,14 @@ fn lock(m: &Mutex<State>) -> MutexGuard<'_, State> {
 pub struct Availability {
     probe: ExistsProbe,
     background: Option<Waker>,
+    /// This caller only needs to warm the cache. Other clones can still request immediate answers.
+    prefetch: bool,
     state: Arc<Mutex<State>>,
 }
 
 impl Default for Availability {
     fn default() -> Self {
-        Self { probe: Arc::new(fs_exists), background: None, state: Arc::default() }
+        Self { probe: Arc::new(fs_exists), background: None, prefetch: false, state: Arc::default() }
     }
 }
 
@@ -121,6 +127,29 @@ impl Availability {
         self.background.is_some()
     }
 
+    /// Forget a changed file and refuse any probe that began before the change. A queued or
+    /// in-flight request is rechecked; otherwise the next caller queues it. Never performs I/O.
+    pub fn invalidate(&self, path: &str) {
+        let mut st = lock(&self.state);
+        st.known.remove(path);
+        if st.gone.remove(path) {
+            st.gone_generation += 1;
+        }
+        if st.in_flight.as_deref() == Some(path) {
+            st.invalidated = true;
+        }
+        drop(st);
+        if let Some(wake) = &self.background {
+            wake();
+        }
+    }
+
+    /// A handle for work that has its own progress wake, sharing the same cache and worker.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn for_prefetch(&self) -> Self {
+        Self { prefetch: true, ..self.clone() }
+    }
+
     /// Does `path` exist? Synchronous mode: checked now. Background mode: the cached answer
     /// (`None` while unknown); unknown or stale answers are queued for the worker.
     pub fn exists(&self, path: &str) -> Option<bool> {
@@ -130,12 +159,38 @@ impl Availability {
         let mut st = lock(&self.state);
         let now = std::time::Instant::now();
         let cached = st.known.get(path).copied();
-        if cached.is_none_or(|(_, at)| now.saturating_duration_since(at) >= RECHECK) && !st.queued.contains(path) {
-            st.queued.insert(path.to_string());
-            st.queue.push_back(path.to_string());
-            self.start(st, wake);
+        if cached.is_none_or(|(_, at)| now.saturating_duration_since(at) >= RECHECK) {
+            if let Some(notify) = st.queued.get_mut(path) {
+                *notify |= !self.prefetch;
+            } else {
+                st.queued.insert(path.to_string(), !self.prefetch);
+                st.queue.push_back(path.to_string());
+                self.start(st, wake);
+            }
         }
         cached.map(|c| c.0)
+    }
+
+    /// `path` is there now (a file put back by this app): the cache says so at once, instead of
+    /// keeping a "gone" answer until the next check. Wakes the UI when that changes an answer.
+    /// No effect in synchronous mode, which checks every time.
+    pub fn found(&self, path: &str) {
+        let Some(wake) = &self.background else { return };
+        let changed = {
+            let mut st = lock(&self.state);
+            if st.in_flight.as_deref() == Some(path) {
+                st.invalidated = true;
+            }
+            let was_gone = st.gone.remove(path);
+            if was_gone {
+                st.gone_generation += 1;
+            }
+            let before = st.known.insert(path.to_string(), (true, std::time::Instant::now()));
+            was_gone || before.is_some_and(|(there, _)| !there)
+        };
+        if changed {
+            wake();
+        }
     }
 
     /// Known to be missing (unknown counts as present).
@@ -215,6 +270,7 @@ impl Availability {
         }
     }
 
+    /// Drain requested checks before sweeps, refusing answers invalidated while their probe ran.
     fn spawn_worker(&self, wake: Waker) {
         let (state, probe) = (self.state.clone(), self.probe.clone());
         let started = std::thread::Builder::new().name("lc-availability".into()).spawn(move || {
@@ -233,7 +289,7 @@ impl Availability {
                         }
                         st = lock(&state);
                     }
-                    match st.queue.pop_front() {
+                    let next = match st.queue.pop_front() {
                         Some(p) => (p, true),
                         None => loop {
                             let Some(p) = st.sweep.pop_front() else {
@@ -241,17 +297,33 @@ impl Availability {
                                 return;
                             };
                             let fresh = st.known.get(&p).is_some_and(|(_, at)| at.elapsed() < RECHECK);
-                            if !fresh && !st.queued.contains(&p) {
+                            if !fresh && !st.queued.contains_key(&p) {
                                 break (p, false);
                             }
                         },
-                    }
+                    };
+                    st.in_flight = Some(next.0.clone());
+                    st.invalidated = false;
+                    next
                 };
                 let ok = probe(&path);
                 let wakes = {
                     let mut st = lock(&state);
-                    if asked {
-                        st.queued.remove(&path);
+                    st.in_flight = None;
+                    if st.invalidated && !st.known.contains_key(&path) {
+                        // The answer predates a write/delete. Keep the request pending and
+                        // retry instead of restoring stale state after the invalidation.
+                        st.queued.entry(path.clone()).or_insert(true);
+                        // An explicit request may already be queued behind this sweep's probe.
+                        if !st.queue.contains(&path) {
+                            st.queue.push_back(path);
+                        }
+                        continue;
+                    }
+                    let notify = asked && st.queued.remove(&path).unwrap_or_default();
+                    // A restore supplied a newer answer, so no retry is needed.
+                    if st.invalidated {
+                        continue;
                     }
                     let gone_changed = if ok { st.gone.remove(&path) } else { st.gone.insert(path.clone()) };
                     let prev = st.known.insert(path, (ok, std::time::Instant::now()));
@@ -259,7 +331,7 @@ impl Availability {
                     if gone_changed {
                         st.gone_generation += 1;
                     }
-                    (asked && changed) || gone_changed
+                    if asked { notify && changed } else { gone_changed }
                 };
                 if wakes {
                     wake();
@@ -293,6 +365,58 @@ mod tests {
         assert_eq!(a.exists("gone"), Some(false));
         assert_eq!(a.exists("gone"), Some(false));
         assert_eq!(n.load(Ordering::SeqCst), 3, "every question is a fresh check");
+    }
+
+    /// Invalidation wins over a probe already in flight, for both stale positive and negative answers.
+    #[test]
+    fn invalidation_rechecks_in_flight_answers_before_caching_them() {
+        for previous in [false, true] {
+            let mut a = Availability::default();
+            let count = Arc::new(AtomicUsize::new(0));
+            let (started, starts) = std::sync::mpsc::channel();
+            let (release, released) = std::sync::mpsc::channel();
+            let released = Mutex::new(released);
+            a.set_probe(Arc::new(move |_| {
+                let n = count.fetch_add(1, Ordering::SeqCst);
+                started.send(n).unwrap();
+                released.lock().unwrap().recv().unwrap();
+                if n == 0 { previous } else { !previous }
+            }));
+            a.run_in_background(Arc::new(|| {}));
+            assert_eq!(a.exists("changed"), None);
+            assert_eq!(starts.recv_timeout(Duration::from_secs(5)).unwrap(), 0);
+            a.invalidate("changed");
+            release.send(()).unwrap();
+            assert_eq!(starts.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+            assert_eq!(a.exists("changed"), None, "the obsolete answer was not restored");
+            release.send(()).unwrap();
+            wait_until("new answer", || a.exists("changed") == Some(!previous));
+        }
+    }
+
+    #[test]
+    fn review_invalidated_sweep_reuses_the_explicit_queued_request() {
+        let mut a = Availability::default();
+        let count = Arc::new(AtomicUsize::new(0));
+        let calls = count.clone();
+        let (started, starts) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let released = Mutex::new(released);
+        a.set_probe(Arc::new(move |_| {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                started.send(()).unwrap();
+                released.lock().unwrap().recv().unwrap();
+            }
+            true
+        }));
+        a.run_in_background(Arc::new(|| {}));
+        assert!(a.sweep(vec!["changed".into()]));
+        starts.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(a.exists("changed"), None);
+        a.invalidate("changed");
+        release.send(()).unwrap();
+        wait_until("invalidated sweep and explicit request", || !lock(&a.state).worker);
+        assert_eq!(count.load(Ordering::SeqCst), 2, "one queued request already retries the obsolete sweep answer");
     }
 
     #[test]
@@ -337,6 +461,33 @@ mod tests {
         while !done() {
             assert!(std::time::Instant::now() < deadline, "timed out waiting: {what}");
             std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn a_probe_already_in_flight_cannot_mark_a_restored_file_gone() {
+        for asked in [true, false] {
+            let (started, start) = std::sync::mpsc::channel();
+            let (release, proceed) = std::sync::mpsc::channel();
+            let proceed = Mutex::new(proceed);
+            let mut a = Availability::default();
+            a.set_probe(Arc::new(move |_| {
+                started.send(()).unwrap();
+                held(&proceed).recv().unwrap();
+                false
+            }));
+            a.run_in_background(Arc::new(|| {}));
+            if asked {
+                assert_eq!(a.exists("photo"), None);
+            } else {
+                assert!(a.sweep(vec!["photo".into()]));
+            }
+            start.recv_timeout(Duration::from_secs(20)).unwrap();
+            a.found("photo");
+            release.send(()).unwrap();
+            wait_until("the probe to finish", || !lock(&a.state).worker);
+            assert_eq!(a.exists("photo"), Some(true));
+            assert!(!a.is_gone("photo") && !lock(&a.state).queued.contains_key("photo"));
         }
     }
 
