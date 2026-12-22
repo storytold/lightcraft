@@ -412,7 +412,26 @@ pub(crate) fn install_fonts_with_served(
         .map(|f| craft_fonts_build::EmbeddedFace { family: f.family, style: f.style, scripts: f.scripts, index: 0, bytes: f.bytes, role: None })
         .collect();
     let language = crate::i18n::language();
-    let mut fonts = UiFonts::new(&I18nScripts)
+    // The initial downloads are planned before we insert the separately loaded SC face.
+    // Preserve the Han locale, but do not request another face for its covered script.
+    struct BrowserScripts {
+        chinese_loaded: bool,
+    }
+    impl craft::ui::fonts::LanguageScripts for BrowserScripts {
+        fn scripts(&self, language: &str) -> Vec<&'static str> {
+            let mut scripts = I18nScripts.scripts(language);
+            if self.chinese_loaded {
+                scripts.retain(|s| !matches!(*s, "Hani" | "Hans" | "Hant"));
+            }
+            scripts
+        }
+        fn han(&self, language: &str) -> Option<craft::i18n::Han> {
+            I18nScripts.han(language)
+        }
+    }
+    let prefer_chinese = chinese.is_some() && matches!(language.script(), "Hans" | "Hant");
+    let scripts = BrowserScripts { chinese_loaded: prefer_chinese };
+    let mut fonts = UiFonts::new(&scripts)
         .ui_language(language.code())
         .family(Family::monospace())
         .family(Family::named(FONT_SEMIBOLD).weight(600))
@@ -426,7 +445,6 @@ pub(crate) fn install_fonts_with_served(
     // the built stack instead, so the served loader also retains this order after a fetch.
     let mut stack = fonts.stack();
     if let Some(data) = chinese {
-        let prefer_chinese = matches!(language.script(), "Hans" | "Hant");
         let japanese: Vec<_> = embedded
             .iter()
             .filter(|face| face.has_script("Jpan"))
@@ -440,6 +458,15 @@ pub(crate) fn install_fonts_with_served(
                 index = chain.iter().position(|name| japanese.iter().any(|jp| name.starts_with(jp))).unwrap_or(index);
             }
             stack.insert(&family, index, WEB_CHINESE_FONT, FontData::clone(data));
+        }
+    }
+    // UiFonts omits the optional egui monochrome faces. Keep both at fallback priority.
+    let defaults = FontDefinitions::default();
+    for name in ["NotoEmoji-Regular", "emoji-icon-font"] {
+        if let Some(data) = defaults.font_data.get(name) {
+            for family in [FontRef::proportional(), FontRef::named(FONT_SEMIBOLD), FontRef::monospace()] {
+                stack.insert(&family, stack.chain(&family).len(), name, FontData::clone(data));
+            }
         }
     }
     stack.install(ctx);
@@ -1444,6 +1471,32 @@ mod tests {
             0.0
         }
         fn after(&self, _seconds: f64, _wake: craft::ui::fonts::FetchWake) {}
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn loaded_chinese_does_not_prefetch_japanese_bold() {
+        static SERVED: &[lightcraft_engine::ServedFace] = &[lightcraft_engine::ServedFace {
+            family: "BIZ UDPGothic",
+            style: "Bold",
+            scripts: &["Jpan", "Latn"],
+            index: 0,
+            url: "fonts/ui/bold.ttf",
+            size: 1,
+            integrity: "",
+            coverage: &[],
+        }];
+        set_language(Locale::ZhHans);
+        for loaded in [false, true] {
+            let fetched = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let fetcher = Arc::new(FakeFetcher { url: SERVED[0].url, bytes: &[], fetched: fetched.clone(), pending: Default::default() });
+            let ctx = egui::Context::default();
+            let chinese = loaded.then(web_chinese_test_face);
+            install_fonts_with_served(&ctx, chinese.as_ref(), &[], SERVED, Some(fetcher));
+            ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+            assert_eq!(fetched.lock().unwrap().is_empty(), loaded);
+        }
+        set_language(Locale::En);
     }
 
     /// With no embedded `CRAFT_FONTS` and a served Devanagari face registered through

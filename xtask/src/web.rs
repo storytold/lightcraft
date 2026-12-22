@@ -31,15 +31,12 @@ const COMPRESSED: [&str; 4] = ["index.html", "worker.js", "lightcraft_web.js", "
 
 /// The Noto face is shipped beside the WASM rather than embedded in it: hosts such as Cloudflare
 /// Pages cap individual files at 25 MiB, while the complete site can contain larger assets.
-fn chinese_font_in_manifest(manifest: &str) -> Option<(&str, &str)> {
-    manifest.lines().find_map(|line| {
-        let fields: Vec<_> = line.split('|').map(str::trim).collect();
-        if fields.len() >= 6 && fields[0] == "Noto Sans CJK SC" && fields[1] == "Regular" && !fields[2].is_empty() && !fields[5].is_empty() {
-            Some((fields[2], fields[5]))
-        } else {
-            None
-        }
-    })
+fn chinese_font_in_manifest(manifest: &str) -> Result<Option<(String, String)>, String> {
+    let faces = craft_fonts_build::parse_manifest(manifest).map_err(|e| e.to_string())?;
+    Ok(faces
+        .into_iter()
+        .find(|face| face.family == "Noto Sans CJK SC" && face.style == "Regular" && !face.licence_file.is_empty())
+        .map(|face| (face.file, face.licence_file)))
 }
 
 fn copy_chinese_font(out: &Path) -> Result<bool, String> {
@@ -63,7 +60,7 @@ fn copy_chinese_font(out: &Path) -> Result<bool, String> {
     let manifest_path = dir.join("fonts/manifest.txt");
     let manifest = std::fs::read_to_string(&manifest_path).map_err(|e| format!("{}: {e}", manifest_path.display()))?;
     let (font, licence) =
-        chinese_font_in_manifest(&manifest).ok_or_else(|| format!("{}: Noto Sans CJK SC Regular is missing", manifest_path.display()))?;
+        chinese_font_in_manifest(&manifest)?.ok_or_else(|| format!("{}: Noto Sans CJK SC Regular is missing", manifest_path.display()))?;
     let licence = dir.join(licence);
     let licence_target = out.join(CHINESE_FONT_LICENSE_FILE);
     std::fs::copy(&licence, &licence_target).map_err(|e| format!("{} → {}: {e}", licence.display(), licence_target.display()))?;
@@ -72,11 +69,6 @@ fn copy_chinese_font(out: &Path) -> Result<bool, String> {
     std::fs::copy(&source, &target).map_err(|e| format!("{} → {}: {e}", source.display(), target.display()))?;
     println!("web Chinese font: {} → {}", source.display(), target.display());
     Ok(true)
-}
-
-/// Faces embedded in the wasm module or shipped separately as `lightcraft_zh_hans.otf`.
-fn is_excluded_from_served(family: &str, style: &str) -> bool {
-    matches!((family, style), ("BIZ UDPGothic" | "Noto Sans Thai" | "Noto Sans Georgian" | "Noto Sans Hebrew" | "Noto Sans CJK SC", "Regular"))
 }
 
 /// Return the `fonts/`-relative path of a manifest entry, rejecting roots, prefixes, `.` and `..`.
@@ -150,14 +142,12 @@ fn copy_served_fonts_from(dir: &Path, served_dir: &Path, required: bool) -> Resu
     let manifest = std::fs::read_to_string(&manifest_path).map_err(|e| format!("{}: {e}", manifest_path.display()))?;
     let canonical_root = std::fs::canonicalize(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut copied = 0usize;
-    for line in manifest.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
-        let fields: Vec<_> = line.split(" | ").map(str::trim).collect();
-        let (Some(&family), Some(&style), Some(&file), Some(&licence)) = (fields.first(), fields.get(1), fields.get(2), fields.get(5)) else {
-            return Err(format!("malformed manifest line: {line}"));
-        };
-        if is_excluded_from_served(family, style) {
+    for face in craft_fonts_build::parse_manifest(&manifest).map_err(|e| format!("{}: {e}", manifest_path.display()))? {
+        if !served_fonts::select(&face, Some(dir), required) {
             continue;
         }
+        let (family, style) = (&face.family, &face.style);
+        let (file, licence) = (face.file.as_str(), face.licence_file.as_str());
         let rel = served_rel(file)?;
         let lic_rel = served_rel(licence)?;
         let Some(src) = resolve_served_file(dir, &canonical_root, file, required)? else {
@@ -416,7 +406,6 @@ fn handle(mut stream: TcpStream, dir: &Path) -> std::io::Result<()> {
     stream.flush()
 }
 
-#[cfg(test)]
 #[path = "../../crates/engine/served_fonts.rs"]
 mod served_fonts;
 
@@ -436,9 +425,9 @@ mod tests {
             std::fs::create_dir_all(&fonts).unwrap();
             std::fs::create_dir_all(&out).unwrap();
             // Only file selection and URLs matter here. Use synthetic bytes with a valid checksum.
-            std::fs::write(fonts.join("good.ttf"), b"font").unwrap();
+            std::fs::write(fonts.join("good.ttc"), b"font").unwrap();
             std::fs::write(fonts.join("good.txt"), b"licence").unwrap();
-            let hash = crate::file_sha256(&fonts.join("good.ttf")).unwrap();
+            let hash = crate::file_sha256(&fonts.join("good.ttc")).unwrap();
             if missing == "font" {
                 std::fs::write(fonts.join("partial.txt"), b"licence").unwrap();
             } else {
@@ -447,15 +436,16 @@ mod tests {
             std::fs::write(
                 fonts.join("manifest.txt"),
                 format!(
-                    "Complete | Regular | fonts/good.ttf | Deva | OFL-1.1 | fonts/good.txt | {hash} | x\n\
+                    "Complete | Regular | fonts/good.ttc#1 | Deva | OFL-1.1 | fonts/good.txt | {hash} | x\n\
                  Partial | Regular | fonts/partial.ttf | Arab | OFL-1.1 | fonts/partial.txt | {hash} | x\n"
                 ),
             )
             .unwrap();
             served_fonts::generate(Some(dir.clone()), &out, false).unwrap();
             let table = std::fs::read_to_string(out.join("craft_fonts_served.rs")).unwrap();
+            assert!(table.contains("index: 1,"), "{table}");
             let urls: Vec<_> = table.split("url: \"").skip(1).map(|s| s.split('"').next().unwrap()).collect();
-            assert_eq!(urls, ["fonts/ui/good.ttf"], "missing {missing}: {table}");
+            assert_eq!(urls, ["fonts/ui/good.ttc"], "missing {missing}: {table}");
             assert_eq!(copy_served_fonts_from(&dir, &site.join("fonts/ui"), false).unwrap(), urls.len());
             for url in urls {
                 assert!(site.join(url).is_file());
@@ -543,10 +533,13 @@ mod tests {
     #[test]
     fn web_bundle_selects_the_chinese_face_from_the_font_manifest() {
         let manifest = "# family | style | path | scripts | licence | licence file\n\
-            BIZ UDPGothic | Regular | fonts/biz.ttf | Jpan,Latn | OFL-1.1 | fonts/biz/OFL.txt\n\
-            Noto Sans CJK SC | Regular | fonts/noto/NotoSansCJKsc-Regular.otf | Hans,Latn | OFL-1.1 | fonts/noto/OFL.txt\n";
-        assert_eq!(chinese_font_in_manifest(manifest), Some(("fonts/noto/NotoSansCJKsc-Regular.otf", "fonts/noto/OFL.txt")));
-        assert_eq!(chinese_font_in_manifest("BIZ UDPGothic | Regular | fonts/biz.ttf | Jpan,Latn | OFL-1.1 | fonts/biz/OFL.txt"), None);
+            BIZ UDPGothic | Regular | fonts/biz.ttf | Jpan,Latn | OFL-1.1 | fonts/biz/OFL.txt | 0 | x\n\
+            Noto Sans CJK SC | Regular | fonts/noto/NotoSansCJKsc-Regular.otf | Hans,Latn | OFL-1.1 | fonts/noto/OFL.txt | 0 | x\n";
+        assert_eq!(chinese_font_in_manifest(manifest).unwrap(), Some(("fonts/noto/NotoSansCJKsc-Regular.otf".into(), "fonts/noto/OFL.txt".into())));
+        assert_eq!(
+            chinese_font_in_manifest("BIZ UDPGothic | Regular | fonts/biz.ttf | Jpan,Latn | OFL-1.1 | fonts/biz/OFL.txt | 0 | x").unwrap(),
+            None
+        );
     }
 
     #[test]
