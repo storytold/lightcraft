@@ -2695,17 +2695,15 @@ fn a_kept_running_stand_in_is_charged_at_what_it_holds() {
 }
 
 /// A running look-ahead thumbnail that a view's ask replaces keeps its memory counted (the
-/// look-ahead's own ask notes the photo as shown too, which forgets what its old request held).
+/// look-ahead's own ask notes the photo as shown too, which must not forget what its old request held).
 #[test]
 fn a_replaced_running_thumbnail_worker_stays_counted() {
     use std::sync::atomic::Ordering;
     let Gated { mut app, ctx, gate, previews, .. } = gated_loupe();
     let held = gate.lock().unwrap();
     let id = PhotoId(2);
-    let holds = app.renderer.ahead_thumbnail_holds(id);
     let existing = app.renderer.existing_thumbnails(id);
     crate::panels::grid::request_thumb_with(&mut app, id, 256, 88, true);
-    app.renderer.settle_ahead_thumbnails(id, holds);
     app.renderer.remember_ahead_thumbnails(id, existing, 1000);
     let t0 = std::time::Instant::now();
     while previews.load(Ordering::SeqCst) == 0 {
@@ -2714,13 +2712,54 @@ fn a_replaced_running_thumbnail_worker_stays_counted() {
         app.renderer.poll(&ctx, &mut app.session);
     }
     // asked for again at another size (an edit moved its key): the new request replaces the one that runs
-    let holds = app.renderer.ahead_thumbnail_holds(id);
     let existing = app.renderer.existing_thumbnails(id);
     crate::panels::grid::request_thumb_with(&mut app, id, 1024, 200, true);
-    app.renderer.settle_ahead_thumbnails(id, holds);
     app.renderer.remember_ahead_thumbnails(id, existing, 400);
     assert_eq!(app.renderer.ahead_orphaned(), 1000, "the running worker's memory is counted");
     drop(held);
+}
+
+/// A running look-ahead thumbnail that a view's own ask replaces (at a higher priority and another
+/// size, which takes a request in flight over) keeps its memory counted until its worker is done.
+#[test]
+fn a_running_look_ahead_thumbnail_a_view_replaces_stays_counted() {
+    use std::sync::atomic::Ordering;
+    let Gated { mut app, ctx, gate, previews, .. } = gated_loupe();
+    let held = gate.lock().unwrap();
+    let id = PhotoId(2);
+    let existing = app.renderer.existing_thumbnails(id);
+    crate::panels::grid::request_thumb_with(&mut app, id, 256, 88, true);
+    app.renderer.remember_ahead_thumbnails(id, existing, 1000);
+    let t0 = std::time::Instant::now();
+    while previews.load(Ordering::SeqCst) == 0 {
+        assert!(t0.elapsed() < std::time::Duration::from_secs(20), "the thumbnail never started");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        app.renderer.poll(&ctx, &mut app.session);
+    }
+    // the filmstrip asks, not the look-ahead
+    crate::panels::grid::request_thumb(&mut app, id, 1024, 200);
+    assert_eq!(app.renderer.ahead_orphaned(), 1000, "the running worker's memory is counted");
+    drop(held);
+    let t0 = std::time::Instant::now();
+    while app.renderer.ahead_orphaned() > 0 {
+        assert!(t0.elapsed() < std::time::Duration::from_secs(20), "the worker never finished");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        app.renderer.poll(&ctx, &mut app.session);
+    }
+}
+
+/// The same ask over a look-ahead thumbnail that still waits for a worker drops it: it never runs, and
+/// holds nothing.
+#[test]
+fn a_queued_look_ahead_thumbnail_a_view_replaces_holds_nothing() {
+    let (mut app, _) = raw_loupe(3);
+    let id = PhotoId(2);
+    let existing = app.renderer.existing_thumbnails(id);
+    crate::panels::grid::request_thumb_with(&mut app, id, 256, 88, true);
+    app.renderer.remember_ahead_thumbnails(id, existing, 1000);
+    assert!(app.renderer.pool.is_queued(Slot::ThumbQuick(id)));
+    crate::panels::grid::request_thumb(&mut app, id, 1024, 200);
+    assert_eq!(app.renderer.ahead_orphaned(), 0);
 }
 
 /// A prepared-ahead decode and a look-ahead thumbnail that a replan drops while they run keep their

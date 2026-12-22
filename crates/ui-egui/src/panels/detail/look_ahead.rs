@@ -236,13 +236,10 @@ pub(crate) fn update(app: &mut LightcraftApp, id: PhotoId, edge: usize, crop: bo
                 app.look_ahead.held_back.push(nid);
                 continue;
             }
-            let holds = app.renderer.ahead_thumbnail_holds(nid);
             let existing = app.renderer.existing_thumbnails(nid);
             // (the render behind an unreadable camera preview only where the plan set its room aside)
             let fallback = plan.thumbnail_fallback.contains(&i);
             crate::panels::grid::request_thumb_with(app, nid, AHEAD_THUMB_EDGE, AHEAD_PRIORITY + 2, fallback);
-            // (a running job keeps what it was asked for with: a later ask leaves out its render, the job still has it)
-            app.renderer.settle_ahead_thumbnails(nid, holds);
             app.renderer.remember_ahead_thumbnails(nid, existing, app.look_ahead.costs[i].thumbnail_held(fallback));
         }
     }

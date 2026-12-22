@@ -400,14 +400,6 @@ struct Requested {
     source: Option<lightcraft_catalog::Source>,
 }
 
-/// A look-ahead request and the memory estimated for it, see [`Renderer::ahead_thumbnail_holds`].
-#[derive(Clone, Copy)]
-pub(crate) struct AheadHold {
-    request: u64,
-    cost: u64,
-    queued: bool,
-}
-
 struct Queued {
     slot: Slot,
     priority: u32,
@@ -1317,6 +1309,7 @@ impl Renderer {
             return;
         }
         self.note_request(slot, job.key, priority, "requested", || render_subject(slot, job.photo, Some(&job.origin)));
+        let superseded = self.supersede_ahead(slot);
         self.pending.insert(slot, (job.key, priority));
         if slot == Slot::Scopes {
             self.scope_spaces.retain(|(k, _)| *k != job.key);
@@ -1333,7 +1326,9 @@ impl Renderer {
         let job = if slot.is_view() || slot == Slot::CurveHistogram { job.with_stages(self.stages.entry(slot).or_default().clone()) } else { job };
         if self.offload.is_some() {
             self.seq += 1;
+            let waiting = self.queue.len();
             self.queue.retain(|q| q.slot != slot);
+            self.settle_superseded(superseded, self.queue.len() != waiting);
             self.queue.push(Queued { slot, priority, seq: self.seq, job });
             self.dispatch(); // an idle worker starts now rather than next frame
             return;
@@ -1342,7 +1337,7 @@ impl Renderer {
         let background = matches!(slot, Slot::Thumb(_) | Slot::ThumbQuick(_) | Slot::Prefetch(_));
         // (the scopes measure their own colour space's values: their render is never converted for the display)
         let display = if slot == Slot::Scopes { None } else { self.display.clone() };
-        self.pool.submit(
+        let replaced = self.pool.submit(
             slot,
             key,
             priority,
@@ -1355,6 +1350,7 @@ impl Renderer {
                 Finished { look, ..done }
             }),
         );
+        self.settle_superseded(superseded, replaced);
     }
 
     /// Prepare a visible import preview at its size bucket, retaining a sharper existing texture.
@@ -1429,6 +1425,7 @@ impl Renderer {
             .map(|job| job.origin.clone())
             .or_else(|| job.embedded.as_ref().map(|(path, _, _)| lightcraft_catalog::Source::File { path: path.clone() }));
         self.note_request(slot, job.key, priority, "stand-in requested", || render_subject(slot, job.photo, source.as_ref()));
+        let superseded = self.supersede_ahead(slot);
         self.pending.insert(slot, (job.key, priority));
         job.request_id = lightcraft_preview::next_tick();
         self.requests.insert(
@@ -1438,7 +1435,7 @@ impl Renderer {
         let key = job.key;
         let display = self.display.clone();
         let background = matches!(slot, Slot::QuickAhead(_));
-        self.pool.submit(
+        let replaced = self.pool.submit(
             slot,
             key,
             priority,
@@ -1447,6 +1444,29 @@ impl Renderer {
                 Self::run_for(run, &display)
             }),
         );
+        self.settle_superseded(superseded, replaced);
+    }
+
+    /// With a new request about to replace the one in `slot`: when the look-ahead holds an estimate for
+    /// the old one, that request and estimate (see [`Self::settle_superseded`]). Whoever asks (a
+    /// view that takes over a request in flight, or the look-ahead itself), the old job's memory is
+    /// not forgotten with its slot's entry.
+    fn supersede_ahead(&mut self, slot: Slot) -> Option<(u64, u64)> {
+        let cost = self.ahead_cost.remove(&slot)?;
+        let old = self.requests.get(&slot)?.id;
+        self.pending.contains_key(&slot).then_some((old, cost))
+    }
+
+    /// The new request has been queued: `replaced` says it took the place of a job that still waited
+    /// (which never runs). Otherwise the old job has started, and goes on holding its memory, counted by
+    /// [`Self::ahead_orphaned`] until its worker is done (decided by the queue, not by an earlier look:
+    /// a worker can take the job in between).
+    fn settle_superseded(&mut self, superseded: Option<(u64, u64)>, replaced: bool) {
+        if let Some((request, cost)) = superseded
+            && !replaced
+        {
+            self.ahead_orphans.insert(request, cost);
+        }
     }
 
     /// Whether the stand-in asked for in `slot` is at least `edge` pixels (see `quick_edge`).
@@ -1654,6 +1674,7 @@ impl Renderer {
         }
         self.prefetched.insert(slot, (job.key, job.photo));
         self.note_request(slot, job.key, priority, "prefetch requested", || render_subject(slot, job.photo, Some(&job.origin)));
+        let superseded = self.supersede_ahead(slot);
         self.pending.insert(slot, (job.key, priority));
         job.request_id = lightcraft_preview::next_tick();
         self.requests.insert(
@@ -1661,12 +1682,13 @@ impl Renderer {
             Requested { look: Some((geometry_look(&job.settings), job.request.apply_crop)), id: job.request_id, source: Some(job.origin.clone()) },
         );
         let key = job.key;
-        self.pool.submit(
+        let replaced = self.pool.submit(
             slot,
             key,
             priority,
             Box::new(move || Finished { look: None, result: lightcraft_engine::memory::in_background(|| job.run()), color: None, full_res: false }),
         );
+        self.settle_superseded(superseded, replaced);
     }
 
     /// Prepared-ahead jobs ([`Slot::Prefetch`]) queued or running.
@@ -1724,6 +1746,9 @@ impl Renderer {
     /// A request kept from before (a job asked for with the render to fall back to stays as it was,
     /// whatever a later ask leaves out) keeps the larger of the memory it holds and `cost`.
     pub(crate) fn remember_ahead_thumbnails(&mut self, id: PhotoId, existing: [Option<u64>; 2], cost: u64) {
+        // (what a request cancelled before it started held is nobody's)
+        let pending = &self.pending;
+        self.ahead_cost.retain(|slot, _| pending.contains_key(slot));
         let mut charged = false;
         for (slot, old) in [Slot::Thumb(id), Slot::ThumbQuick(id)].into_iter().zip(existing) {
             if let Some(request) = self.requests.get(&slot)
@@ -1735,33 +1760,6 @@ impl Renderer {
                     *held = (*held).max(cost);
                     charged = true;
                 }
-            }
-        }
-    }
-
-    /// What the look-ahead holds in the thumbnail slots of `id` before it asks again: for each slot
-    /// whose request it owns and has an estimate for, the request, the estimate and whether the
-    /// job still waits in a queue. See [`Self::settle_ahead_thumbnails`].
-    pub(crate) fn ahead_thumbnail_holds(&self, id: PhotoId) -> [Option<AheadHold>; 2] {
-        [Slot::Thumb(id), Slot::ThumbQuick(id)].map(|slot| {
-            let request = self.requests.get(&slot)?.id;
-            let cost = *self.ahead_cost.get(&slot)?;
-            (self.ahead_thumbnails.get(&slot) == Some(&request)).then(|| AheadHold { request, cost, queued: self.is_queued(slot) })
-        })
-    }
-
-    /// After the look-ahead asked for the thumbnail of `id` again (which notes it as shown, and so
-    /// forgets what it held: [`Self::thumb_asked`]): a request that stays keeps the memory it held;
-    /// one a new request replaced while it ran goes on holding it, counted by [`Self::ahead_orphaned`]
-    /// until its worker is done (a queued one is replaced and never runs).
-    pub(crate) fn settle_ahead_thumbnails(&mut self, id: PhotoId, holds: [Option<AheadHold>; 2]) {
-        for (slot, hold) in [Slot::Thumb(id), Slot::ThumbQuick(id)].into_iter().zip(holds) {
-            let Some(hold) = hold else { continue };
-            if self.request_id(slot) == Some(hold.request) {
-                let held = self.ahead_cost.entry(slot).or_insert(0);
-                *held = (*held).max(hold.cost);
-            } else if !hold.queued {
-                self.ahead_orphans.insert(hold.request, hold.cost);
             }
         }
     }
@@ -3110,11 +3108,10 @@ impl Renderer {
     /// Note that something shows `id`'s thumbnail (every caller of `grid::request_thumb`).
     pub fn thumb_asked(&mut self, id: PhotoId) {
         self.thumbs_asked.insert(id);
-        for slot in [Slot::Thumb(id), Slot::ThumbQuick(id)] {
-            if self.ahead_thumbnails.remove(&slot).is_some() {
-                self.ahead_cost.remove(&slot);
-            }
-        }
+        // (a view's ask takes the request over: it is no longer the look-ahead's to keep or cancel. What the
+        // job holds stays noted: a request that replaces it counts it as let go while it runs)
+        self.ahead_thumbnails.remove(&Slot::Thumb(id));
+        self.ahead_thumbnails.remove(&Slot::ThumbQuick(id));
     }
 
     /// A frame was drawn: what was asked for in it is the frame before's now. The host's UI pass
