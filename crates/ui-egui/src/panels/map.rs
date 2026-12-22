@@ -1301,7 +1301,7 @@ fn draw_tiles(
 ) -> Option<TileGate<(u64, u64, u64)>> {
     let gate = private_view_gate(app, center, m);
     if gate.is_some() {
-        painter.rect_filled(canvas_rect, 0.0, tiles::MAP_GREY);
+        painter.rect_filled(canvas_rect, 0.0, crate::theme::Tokens::get(painter.ctx()).map_blank);
     } else {
         tiles::draw(&mut app.session, painter, canvas_rect, center, zoom, 1);
     }

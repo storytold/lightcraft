@@ -176,7 +176,7 @@ fn grading_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings
     }
     paint_wheel(ui.painter(), c, rad);
     if hidden {
-        ui.painter().circle_filled(c, rad, Color32::from_black_alpha(150));
+        ui.painter().circle_filled(c, rad, t.shade(150));
     }
     // the large single wheel: dashed rings at 25 / 50 / 75 % saturation to judge strength by eye
     if !readout {
@@ -184,7 +184,7 @@ fn grading_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings
             let ring_rad = rad * f;
             let n = (ring_rad * std::f32::consts::TAU / 2.0).max(8.0) as usize;
             let ring: Vec<Pos2> = (0..=n).map(|k| c + egui::Vec2::angled(k as f32 / n as f32 * std::f32::consts::TAU) * ring_rad).collect();
-            ui.painter().extend(egui::Shape::dashed_line(&ring, Stroke::new(0.8, Color32::from_white_alpha(45)), 4.0, 3.5));
+            ui.painter().extend(egui::Shape::dashed_line(&ring, Stroke::new(0.8, t.mark(45)), 4.0, 3.5));
         }
     }
     let a = (wh.hue as f32).to_radians();
@@ -217,7 +217,7 @@ fn grading_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings
     };
     // while a constraint is held: the guide for the one move left (the whole spoke for the hue,
     // the circle for the saturation)
-    let guide = Stroke::new(1.5, Color32::from_white_alpha(170));
+    let guide = Stroke::new(1.5, t.mark(170));
     match grab.and_then(|g| g.lock()) {
         Some(WheelLock::Hue(h)) => {
             let a = h.to_radians();
@@ -229,9 +229,9 @@ fn grading_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings
         None => {}
     }
     // the neutral centre (issue #559), under the point
-    ui.painter().circle_filled(c, 2.0, Color32::WHITE);
-    ui.painter().circle_filled(dot, 5.0, if hidden { Color32::from_gray(150) } else { Color32::WHITE });
-    ui.painter().circle_stroke(dot, 5.0, Stroke::new(1.0, Color32::BLACK));
+    ui.painter().circle_filled(c, 2.0, t.photo_mark);
+    ui.painter().circle_filled(dot, 5.0, if hidden { t.photo_text_dim } else { t.photo_mark });
+    ui.painter().circle_stroke(dot, 5.0, Stroke::new(1.0, t.photo_shade));
     ui.painter().text(pos2(c.x, c.y + rad + 12.0), Align2::CENTER_CENTER, crate::i18n::tr(label), Tokens::role(ui, TypeRole::Label), t.text_label);
     if wheel_input && resp.drag_started() {
         let _ = app.run("develop.beginInteraction", json!({"label": crate::i18n::tr_format!("{label} Grading", label = label)}));
@@ -462,7 +462,7 @@ pub(crate) fn wheel_pick(v: egui::Vec2, rad: f32, lock: Option<WheelLock>) -> (f
 
 fn paint_wheel(p: &egui::Painter, c: Pos2, rad: f32) {
     p.add(wheel_mesh(c, rad));
-    p.circle_stroke(c, rad, Stroke::new(1.0, Color32::from_gray(40)));
+    p.circle_stroke(c, rad, Stroke::new(1.0, crate::theme::WHEEL_RIM));
 }
 
 /// The picture of a grading wheel: a hue disc whose rim is fully saturated display sRGB at full
@@ -478,6 +478,7 @@ pub(crate) fn wheel_mesh(c: Pos2, rad: f32) -> Mesh {
     let colour = |hue_deg: f32, t: f32| {
         let rgb = lightcraft_color::perceptual::hsv_to_rgb(hue_deg, t, CENTRE_V + (1.0 - CENTRE_V) * t);
         let u = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
+        // data: the wheel shows these hues
         Color32::from_rgb(u(rgb[0]), u(rgb[1]), u(rgb[2]))
     };
     let mut mesh = Mesh::default();

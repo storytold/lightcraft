@@ -231,27 +231,36 @@ fn filmstrip_shows_every_selected_photo() {
     let mut h = demo("detail");
     let ids = h.app.session.visible_cloned();
     let (first, second) = (ids[0].0, ids[1].0);
-    // a cell's background, left of its thumbnail
-    let fill = |h: &mut Headless, id: u64| {
-        let r = widget(h, &format!("film:{id}"));
-        let img = h.snapshot(SETTLE);
-        img.pixels[(r.center().y as usize) * img.width() + r.left() as usize + 4]
+    let t = crate::theme::Tokens::get(&h.view.ctx);
+    // the colours of the selection rings painted in a photo's cell
+    let rings = |h: &mut Headless, id: u64| -> Vec<egui::Color32> {
+        h.settle(SETTLE);
+        let cell = widget(h, &format!("film:{id}"));
+        h.view
+            .painted_shapes()
+            .iter()
+            .filter_map(|s| match s {
+                egui::epaint::Shape::Rect(rs) if rs.stroke_kind == egui::StrokeKind::Outside && cell.contains_rect(rs.rect) => Some(rs.stroke.color),
+                _ => None,
+            })
+            .filter(|c| [t.ring_active, t.ring_selected].contains(c))
+            .collect()
     };
-    let active = fill(&mut h, first);
-    let idle = fill(&mut h, second);
-    assert_ne!(active, idle, "only the active photo is selected");
+    assert_eq!(rings(&mut h, first), [t.ring_active], "the active photo is marked");
+    assert!(rings(&mut h, second).is_empty(), "only the active photo is selected");
     // Select All: the other photos are selected too, the first stays active
     let r = h.request("engine.execute", json!({"command": "library.selectAll"}), T);
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(h.app.session.active().map(|p| p.0), Some(first));
-    assert_eq!(fill(&mut h, second), active, "a selected photo that is not the active one looks selected");
+    assert_eq!(rings(&mut h, first), [t.ring_active], "the active photo keeps its own mark");
+    assert_eq!(rings(&mut h, second), [t.ring_selected], "a selected photo that is not the active one looks selected");
     // back to one photo; then what a ⌘-click on a filmstrip cell runs (toggle) adds the second
     let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [first]}}), T);
     assert_eq!(r["ok"], true, "{r}");
-    assert_eq!(fill(&mut h, second), idle);
+    assert!(rings(&mut h, second).is_empty(), "back to one selected photo");
     let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [second], "mode": "toggle"}}), T);
     assert_eq!(r["ok"], true, "{r}");
-    assert_eq!(fill(&mut h, second), active);
+    assert_eq!(rings(&mut h, second).len(), 1, "the added photo is marked");
 }
 
 /// One notch of a mouse wheel (a line).
