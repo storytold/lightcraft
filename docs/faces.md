@@ -227,7 +227,8 @@ a ResNet-100 (so it is not the accuracy choice its size suggests). InsightFace's
 ## Finding faces yourself
 
 **Photo ▸ Metadata ▸ Detect Faces** (`faces.detect`) runs the YuNet detector on the selected photos and adds what it finds as
-unnamed face boxes, in one undo step. A new run replaces earlier detections; boxes that came from XMP, or that you drew or
+unnamed face boxes, in one undo step. A new run replaces earlier detections (a face found again keeps the names it was said
+not to be); boxes that came from XMP, or that you drew or
 named, are never touched (and a face that already has one is not boxed a second time), and no sidecar is written. It looks at the photo upright and uncropped with default settings,
 so your edits and crops do not matter. `apply: false` only reports. It finds faces of about 10 pixels and up in a
 640-pixel version of the photo (so very small faces in a large group photo can be missed; looking at tiles is planned).

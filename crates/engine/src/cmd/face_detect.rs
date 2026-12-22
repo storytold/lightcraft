@@ -253,6 +253,26 @@ pub(crate) fn render_rgb(s: &mut Session, id: lightcraft_catalog::PhotoId, edge:
     Ok((rgb, image.width, image.height))
 }
 
+/// Put the detected `faces` in the place of the earlier detections among `regions`, but not where another region already
+/// is. A face that is found again keeps the names it was said not to be.
+fn replace_detections(regions: &mut Vec<Region>, faces: &[Face]) {
+    let (earlier, kept): (Vec<Region>, Vec<Region>) = std::mem::take(regions).into_iter().partition(is_detected);
+    let mut found: Vec<Region> = faces
+        .iter()
+        .filter(|f| !overlaps_existing(f, &kept))
+        .map(|f| Region {
+            rect: lightcraft_geom::Rect { x0: f64::from(f.x0), y0: f64::from(f.y0), x1: f64::from(f.x1), y1: f64::from(f.y1) },
+            kind: RegionKind::Face,
+            name: None,
+            description: Some(format!("{MARK}{LABEL}")),
+            rejected: Vec::new(),
+        })
+        .collect();
+    lightcraft_meta::carry_rejections(&earlier, &mut found);
+    *regions = kept;
+    regions.append(&mut found);
+}
+
 fn detect(s: &mut Session, p: &Value) -> Result<Value> {
     let apply = p.get("apply").and_then(Value::as_bool).unwrap_or(true);
     let defaults = Options::default();
@@ -281,17 +301,7 @@ fn detect(s: &mut Session, p: &Value) -> Result<Value> {
         };
         if apply && let Some(photo) = s.catalog.photo(id) {
             let mut meta = photo.meta.clone();
-            meta.regions.retain(|r| !is_detected(r));
-            let fresh: Vec<&Face> = faces.iter().filter(|f| !overlaps_existing(f, &meta.regions)).collect();
-            for f in fresh {
-                meta.regions.push(Region {
-                    rect: lightcraft_geom::Rect { x0: f64::from(f.x0), y0: f64::from(f.y0), x1: f64::from(f.x1), y1: f64::from(f.y1) },
-                    kind: RegionKind::Face,
-                    name: None,
-                    description: Some(format!("{MARK}{LABEL}")),
-                    rejected: Vec::new(),
-                });
-            }
+            replace_detections(&mut meta.regions, &faces);
             ops.push(Op::SetMeta { id, meta: Box::new(meta) });
         }
         results.push(json!({"id": id.0, "faces": faces.iter().map(face_json).collect::<Vec<_>>()}));
@@ -356,5 +366,23 @@ mod tests {
         assert!(!overlaps_existing(&face(0.59, 0.49, 0.80, 0.80), &existing));
         assert!(!overlaps_existing(&face(0.0, 0.0, 0.0, 0.0), &existing), "an empty box overlaps nothing");
         assert!(!overlaps_existing(&face(0.4, 0.2, 0.6, 0.5), &[]));
+    }
+
+    #[test]
+    fn faces_found_again_keep_their_own_rejections_and_a_new_face_has_none() {
+        let drawn = region(0.70, 0.20, 0.90, 0.50);
+        let mut regions = vec![drawn.clone()];
+        // two faces whose boxes overlap by more than a half; only the second is said not to be Ann
+        let two = [face(0.10, 0.20, 0.30, 0.50), face(0.15, 0.20, 0.35, 0.50)];
+        replace_detections(&mut regions, &two);
+        regions[2].rejected = vec!["Ann".into()];
+        let before = regions.clone();
+        replace_detections(&mut regions, &two);
+        assert_eq!(regions, before, "the same faces found again");
+        // one more face, listed first, beside them
+        replace_detections(&mut regions, &[face(0.40, 0.60, 0.60, 0.90), two[0], two[1]]);
+        assert_eq!(regions.iter().map(|r| r.rejected.len()).collect::<Vec<_>>(), [0, 0, 0, 1]);
+        assert_eq!(regions[0], drawn);
+        assert_eq!(regions[3], before[2]);
     }
 }

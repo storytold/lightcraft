@@ -110,26 +110,34 @@ impl Region {
     }
 }
 
-/// Keep the rejections of the regions a metadata re-read is about to replace: each region of `new` that is the same
-/// box as one of `old` (intersection over union of at least a half) takes that region's rejections, when it has none of
-/// its own. Rejections live in the catalog only, so a file never states them.
+/// Keep the rejections of the regions that `new` is about to replace (a metadata re-read, a new face detection): each
+/// region of `new` that is the same box as one of `old` (intersection over union of at least a half) takes that region's
+/// rejections, when it has none of its own. Boxes are paired over all regions, the most alike first, so an unchanged box
+/// is its old self before a box beside it can be, whether or not anything was rejected for it. Rejections live in the
+/// catalog only, so neither a file nor the detector states them.
 pub fn carry_rejections(old: &[Region], new: &mut [Region]) {
-    let mut taken = vec![false; old.len()];
-    for region in new.iter_mut().filter(|r| r.rejected.is_empty()) {
-        let best = old
-            .iter()
-            .enumerate()
-            .filter(|(i, o)| !o.rejected.is_empty() && o.kind == region.kind && taken.get(*i) == Some(&false))
-            .map(|(i, o)| (i, overlap(&o.rect, &region.rect)))
-            .filter(|(_, v)| *v >= 0.5)
-            .max_by(|a, b| a.1.total_cmp(&b.1));
-        if let Some((i, _)) = best
-            && let Some(o) = old.get(i)
-        {
-            region.rejected = o.rejected.clone();
-            if let Some(t) = taken.get_mut(i) {
-                *t = true;
+    if old.iter().all(|o| o.rejected.is_empty()) {
+        return;
+    }
+    let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
+    for (i, o) in old.iter().enumerate() {
+        for (j, n) in new.iter().enumerate().filter(|(_, n)| n.kind == o.kind) {
+            let alike = overlap(&o.rect, &n.rect);
+            if alike >= 0.5 {
+                pairs.push((alike, i, j));
             }
+        }
+    }
+    // (stable: equally alike pairs keep the order of the lists)
+    pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let (mut old_paired, mut new_paired) = (vec![false; old.len()], vec![false; new.len()]);
+    for (_, i, j) in pairs {
+        if old_paired[i] || new_paired[j] {
+            continue;
+        }
+        (old_paired[i], new_paired[j]) = (true, true);
+        if new[j].rejected.is_empty() {
+            new[j].rejected = old[i].rejected.clone();
         }
     }
 }
@@ -589,6 +597,25 @@ mod tests {
         assert!(new[0].rejected.is_empty(), "a box elsewhere is another face");
         assert_eq!(new[1].rejected, ["Ann"]);
         assert!(new[2].rejected.is_empty(), "one old face hands its rejections to one new one");
+    }
+
+    #[test]
+    fn an_unchanged_face_does_not_take_the_rejection_of_the_face_it_overlaps() {
+        // the two boxes overlap by more than a half, and only the second face rejected a name
+        let old = [face_at(0.1, &[]), face_at(0.15, &["Ann"])];
+        let mut same = [face_at(0.1, &[]), face_at(0.15, &[])];
+        carry_rejections(&old, &mut same);
+        assert_eq!(same, old);
+        // boxes that moved a little pair with the old box they are most like, whatever their order
+        let mut moved = [face_at(0.11, &[]), face_at(0.151, &[])];
+        carry_rejections(&old, &mut moved);
+        assert!(moved[0].rejected.is_empty());
+        assert_eq!(moved[1].rejected, ["Ann"]);
+        // a new face beside unchanged ones is nobody's old self, though it overlaps the one that rejected a name
+        let mut joined = [face_at(0.17, &[]), face_at(0.1, &[]), face_at(0.15, &[])];
+        carry_rejections(&old, &mut joined);
+        assert!(joined[0].rejected.is_empty() && joined[1].rejected.is_empty());
+        assert_eq!(joined[2].rejected, ["Ann"]);
     }
 
     #[test]
