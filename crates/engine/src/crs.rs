@@ -267,7 +267,8 @@ fn curve(props: &Props, k: &str) -> Option<Value> {
     }
     note(k);
     // A straight 0,0 → 255,255 line is the identity: store it as "no curve".
-    let identity = pts.len() == 2 && items.iter().all(|it| it.split(',').map(|v| v.trim()).collect::<Vec<_>>().windows(2).all(|w| w[0] == w[1]));
+    // (one that stops short of a corner holds flat past its ends, so it is a curve)
+    let identity = pts == [json!({"x": 0.0, "y": 0.0}), json!({"x": 1.0, "y": 1.0})];
     Some(if identity { json!([]) } else { Value::Array(pts) })
 }
 

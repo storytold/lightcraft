@@ -197,7 +197,31 @@ impl Look {
 }
 
 /// A look's point curve `c` at `k` (the Amount as a fraction, 0–2): each point moved that far from the diagonal.
+///
+/// A straight curve with its ends moved in has every point on the diagonal: its effect is what it holds flat past
+/// them. Below full strength that part is scaled instead, from the diagonal toward the hold. A point close to each
+/// side of an end keeps the corner there as sharp as at full strength.
 fn scaled(c: &[Point], k: f64) -> Vec<Point> {
+    let (lo, hi) = c.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| (lo.min(p.x), hi.max(p.x)));
+    if k < 1.0 && lo < hi && c.iter().all(|p| (p.x - p.y).abs() < 1e-9) {
+        let gap = ((hi - lo) / 4.0).min(0.01);
+        let at = |x: f64| Point::new(x, x + (x.clamp(lo, hi) - x) * k);
+        let mut xs = Vec::new();
+        if lo > 1e-9 {
+            xs.extend([0.0, lo - gap.min(lo / 2.0), lo]);
+        }
+        xs.extend([lo + gap, hi - gap]);
+        if hi < 1.0 - 1e-9 {
+            xs.extend([hi, hi + gap.min((1.0 - hi) / 2.0), 1.0]);
+        }
+        if lo <= 1e-9 {
+            xs.insert(0, 0.0);
+        }
+        if hi >= 1.0 - 1e-9 {
+            xs.push(1.0);
+        }
+        return xs.into_iter().map(at).collect();
+    }
     c.iter().map(|p| Point::new(p.x, (p.x + (p.y - p.x) * k).clamp(0.0, 1.0))).collect()
 }
 
@@ -266,6 +290,25 @@ mod tests {
         other.profile.amount = 100.0;
         assert!(!resolve(&other, &info).1, "a profile without a look");
         assert!(resolve(&once, &info).1, "a look that applies again says so again");
+    }
+
+    /// A look's straight curve with its ends moved in: the Amount scales what it holds flat past them.
+    #[test]
+    fn a_looks_straight_curve_with_moved_ends_follows_the_amount() {
+        let c = [Point::new(0.2, 0.2), Point::new(0.5, 0.5), Point::new(0.8, 0.8)];
+        for k in [0.01, 0.5, 0.99, 1.0, 2.0] {
+            let pts = scaled(&c, k).iter().map(|p| (p.x, p.y)).collect::<Vec<_>>();
+            let curve = lightcraft_color::spline::MonotoneCurve::new(&pts);
+            for i in 0..=100 {
+                let x = f64::from(i) / 100.0;
+                let want = x + (x.clamp(0.2, 0.8) - x) * k.min(1.0);
+                assert!((curve.eval(x) - want).abs() < 0.003, "Amount {k}, at {x}: {} for {want}", curve.eval(x));
+            }
+        }
+        // one end moved in only
+        let pts = scaled(&[Point::new(0.0, 0.0), Point::new(0.8, 0.8)], 0.5).iter().map(|p| (p.x, p.y)).collect::<Vec<_>>();
+        let curve = lightcraft_color::spline::MonotoneCurve::new(&pts);
+        assert!(curve.eval(0.0).abs() < 1e-9 && (curve.eval(1.0) - 0.9).abs() < 1e-9);
     }
 
     #[test]
