@@ -5736,6 +5736,7 @@ dependencies = [
 name = "lightcraft"
 version = "0.23.0"
 dependencies = [
+ "block2 0.6.2",
  "chrono",
  "craft",
  "craft-nightly",
@@ -5758,6 +5759,7 @@ dependencies = [
  "raw-window-handle",
  "rfd",
  "serde_json",
+ "sys-locale",
  "thiserror 2.0.21",
  "winit",
  "winresource",
@@ -5770,6 +5772,7 @@ name = "lightcraft-catalog"
 version = "0.23.0"
 dependencies = [
  "chrono",
+ "craft-i18n",
  "crc32fast",
  "dhat",
  "libc",
@@ -5778,8 +5781,10 @@ dependencies = [
  "lightcraft-meta",
  "lightcraft-raw",
  "lightcraft-testkit",
+ "lightcraft-wincolor",
  "log",
  "proptest",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -6111,10 +6116,12 @@ dependencies = [
  "lightcraft-raster",
  "lightcraft-raw",
  "lightcraft-scenes",
+ "miniz_oxide 0.9.1",
  "proptest",
  "rayon",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
 ]
 
 [[package]]

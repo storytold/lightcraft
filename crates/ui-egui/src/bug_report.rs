@@ -4,6 +4,8 @@
 //! browser with its text in the link (so that text reaches GitHub's page), for the person to check
 //! and submit there themselves.
 
+use crate::theme::Tokens;
+use craft::theme::TypeRole;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -459,7 +461,7 @@ pub fn dialog_body(ui: &mut egui::Ui, t: &crate::theme::Tokens, opts: &mut Repor
     ui.label(egui::RichText::new(tr("The new issue")).color(t.text_label));
     ui.label(egui::RichText::new(issue.title.as_str()).strong().color(t.text_label));
     egui::ScrollArea::vertical().id_salt("reportBugPreview").max_height(200.0).show(ui, |ui| {
-        ui.add(egui::Label::new(egui::RichText::new(issue.body.as_str()).monospace().size(11.0).color(t.text_label)).wrap());
+        ui.add(egui::Label::new(egui::RichText::new(issue.body.as_str()).font(Tokens::role(ui, TypeRole::Mono)).color(t.text_label)).wrap());
     });
     let files = if chosen.is_empty() {
         tr("This session keeps no log, so there is no report file: the issue holds the system info only.").to_string()

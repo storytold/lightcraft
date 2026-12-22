@@ -22,6 +22,7 @@
 
 mod backend;
 mod base64;
+mod command_params;
 mod headless;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod live;
@@ -32,7 +33,7 @@ mod window;
 
 pub use backend::{Backend, ProgressHook, Remote};
 pub use base64::{base64_decode, base64_encode};
-pub use headless::{Headless, encode_image, expand_paths, write_image};
+pub use headless::{Headless, encode_image, expand_paths, expand_startup_paths, write_image};
 pub use server::{PROTOCOL_VERSION, Server};
 pub use tools::{COMMAND_TOOL_PREFIX, ToolResult, call_tool, command_tool_name, helper_tools, tool_definitions};
 

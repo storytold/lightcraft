@@ -324,8 +324,17 @@ impl RenderJob {
     /// for it is told, instead of waiting forever on a worker that died (the pool doesn't replace
     /// it, so a few such panics used to stop every render).
     pub fn run(self) -> RenderResult {
+        self.run_checked(false)
+    }
+
+    /// A preview build treats a thumbnail cache write failure as a render error.
+    pub(crate) fn run_for_preview_build(self) -> RenderResult {
+        self.run_checked(true)
+    }
+
+    fn run_checked(self, require_thumbnail: bool) -> RenderResult {
         let failed = self.failed(String::new());
-        crate::guard::catch("the render", || self.run_unguarded()).unwrap_or_else(|e| RenderResult { rendered: Err(e), ..failed })
+        crate::guard::catch("the render", || self.run_unguarded(require_thumbnail)).unwrap_or_else(|e| RenderResult { rendered: Err(e), ..failed })
     }
 
     /// This job's result when it fails with `e`.
@@ -358,9 +367,9 @@ impl RenderJob {
     }
 
     /// [`Self::run_photo`], composed into its slide when this is a slide job (inside [`Self::run`]'s guard).
-    fn run_unguarded(self) -> RenderResult {
+    fn run_unguarded(self, require_thumbnail: bool) -> RenderResult {
         let slide = self.slide.clone();
-        let mut r = self.run_photo();
+        let mut r = self.run_photo(require_thumbnail);
         if let (Some(slide), Ok(rendered)) = (slide, r.rendered.as_mut()) {
             r.slide_photo = Some([rendered.image.width, rendered.image.height]);
             rendered.image = slide.compose(&rendered.image);
@@ -399,7 +408,15 @@ impl RenderJob {
     }
 
     /// The photo's render (without slide composition).
-    fn run_photo(self) -> RenderResult {
+    fn run_photo(self, require_thumbnail: bool) -> RenderResult {
+        let keep_thumbnail = |cache: &PreviewCache, key, image| {
+            if !cache.put_at(self.cache_generation, key, image) && require_thumbnail {
+                log::warn!("building previews: the grid thumbnail could not be kept");
+                Err("the grid thumbnail could not be kept".to_string())
+            } else {
+                Ok(())
+            }
+        };
         // the loupe: a cached view render of these settings at least this big is the render (built
         // previews and the photos prepared ahead are used, not rendered again; PERF-PREVIEW-REUSE)
         if let Some(mut image) = self.cached_view() {
@@ -425,8 +442,20 @@ impl RenderJob {
                 slide_photo: None,
             };
         }
-        let kept = self.cache_reads().find_map(|(cache, key)| cache.get_at(self.cache_generation, key));
-        if let Some(img) = kept {
+        let kept = self.cache_reads().find_map(|(cache, key)| {
+            let img = cache.get_at(self.cache_generation, key)?;
+            let saved = if require_thumbnail && cache.stored_dims(key).is_none() {
+                // A failed disk write leaves a memory copy. Retry only under the job's writable key.
+                if self.original_keys.cache == Some(key) {
+                    return None;
+                }
+                keep_thumbnail(cache, key, img.clone())
+            } else {
+                Ok(())
+            };
+            Some((img, saved))
+        });
+        if let Some((img, saved)) = kept {
             let image = Arc::unwrap_or_clone(img);
             let histogram = Histogram::of_srgb8(&image);
             return RenderResult {
@@ -435,7 +464,7 @@ impl RenderJob {
                 photo: self.photo,
                 level: self.level,
                 key: self.key,
-                rendered: Ok(Rendered { image, histogram, deep: None }),
+                rendered: saved.map(|()| Rendered { image, histogram, deep: None }),
                 gpu_fallback: None,
                 loaded: None,
                 quick: None,
@@ -458,9 +487,7 @@ impl RenderJob {
         // a face tile of an unedited raw: cut from the camera's embedded preview when it is big enough
         // (the sensor data is never read for it), else rendered from `source` below
         if let Some(image) = self.preview_cut.as_ref().and_then(|c| c.cut()) {
-            if let Some((cache, key)) = &self.cache {
-                cache.put_at(self.cache_generation, *key, Arc::new(image.clone()));
-            }
+            let saved = self.cache.as_ref().map_or(Ok(()), |(cache, key)| keep_thumbnail(cache, *key, Arc::new(image.clone())));
             let histogram = Histogram::of_srgb8(&image);
             return RenderResult {
                 request_id: self.request_id,
@@ -468,7 +495,7 @@ impl RenderJob {
                 photo: self.photo,
                 level: self.level,
                 key: self.key,
-                rendered: Ok(Rendered { image, histogram, deep: None }),
+                rendered: saved.map(|()| Rendered { image, histogram, deep: None }),
                 gpu_fallback: None,
                 loaded: None,
                 quick: None,
@@ -611,11 +638,13 @@ impl RenderJob {
                 // color facts. The job's keys were reserved for the original.
                 let proxy_fallback = source.from_proxy && matches!(self.source, SourceRef::File { .. });
                 let can_keep = !missing_denoise && !proxy_fallback;
-                if let Some((cache, key)) = &self.cache
+                let saved = if let Some((cache, key)) = &self.cache
                     && can_keep
                 {
-                    cache.put_at(self.cache_generation, *key, Arc::new(rendered.image.clone()));
-                }
+                    keep_thumbnail(cache, *key, Arc::new(rendered.image.clone()))
+                } else {
+                    Ok(())
+                };
                 if let Some((cache, key)) = &self.view_cache
                     && can_keep
                     && self.request.quality == Quality::Full
@@ -638,7 +667,7 @@ impl RenderJob {
                     photo: self.photo,
                     level: self.level,
                     key: self.key,
-                    rendered: Ok(rendered),
+                    rendered: saved.map(|()| rendered),
                     gpu_fallback,
                     loaded: (!was_loaded).then_some(source),
                     quick: None,

@@ -27,8 +27,10 @@
 //! the capture time: a time embedded in the file wins, and the sidecar's (`exif:DateTimeOriginal`,
 //! else `photoshop:DateCreated`, else `xmp:CreateDate`) fills in only when the file has none; develop
 //! settings are restored from `lc:settings` when present, else mapped from interoperable `crs:`
-//! fields ([`crate::crs`]). For raw/DNG files without a sidecar the file's embedded XMP is used.
-//! Manual reads also accept the first complete standard XMP APP1 in a bounded JPEG header (see `read_jpeg_xmp`).
+//! fields ([`crate::crs`]). Without a sidecar, a raw or a non-JPEG image gives the packet import takes
+//! (`files::embedded_packet`, which includes one written from an Exif rating), and a JPEG gives the first complete
+//! standard XMP APP1 in a bounded header (see `read_jpeg_xmp`). Only a raw's embedded packet gives develop settings:
+//! a rendered file's are already in its pixels and are dropped.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
@@ -185,6 +187,8 @@ pub struct SidecarData {
     pub city: Option<String>,
     pub state: Option<String>,
     pub country: Option<String>,
+    /// The position (`exif:GPSLatitude` / `exif:GPSLongitude`, signed degrees), when the packet has a valid one.
+    pub gps: Option<(f64, f64)>,
     pub alt_text: Option<String>,
     pub extended_description: Option<String>,
     pub keywords: Option<Vec<String>>,
@@ -251,6 +255,7 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
         city: m.city.clone(),
         state: m.state.clone(),
         country: m.country.clone(),
+        gps: lightcraft_catalog::rules::valid_gps(m.gps.as_ref().map(|g| (g.latitude, g.longitude))),
         alt_text: m.alt_text.clone(),
         extended_description: m.extended_description.clone(),
         keywords: (!m.keywords.is_empty() || !m.hierarchical_keywords.is_empty())
@@ -380,6 +385,10 @@ pub struct Merged {
     pub kept_own_profile: bool,
 }
 
+/// How far (in degrees, per axis) a sidecar's position may differ from the photo's and still be the same position:
+/// the XMP writer rounds to a millionth of a minute (about 1.7e-8°), so this covers it with room to spare.
+const GPS_SAME_DEGREES: f64 = 1e-7;
+
 /// Apply sidecar data to a photo record (the sidecar wins, except that a capture time embedded in
 /// the file is kept). The develop settings are read in the library's imported profiles `luts`
 /// ([`resolved_develop`]) and keep the camera rule ([`crate::presets::fit_profile`]): every read of a
@@ -429,6 +438,15 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profi
     if sc.scan_lens.is_some() || sc.scan_lens_make.is_some() {
         m.lens = sc.scan_lens.clone().unwrap_or_default();
         m.lens_make = sc.scan_lens_make.clone().unwrap_or_default();
+    }
+    // a position another app (or LightCraft, with auto-write) put in the sidecar; a sidecar without one leaves the
+    // photo's (from its file) as it is. The XMP writer rounds a position to a millionth of a minute (about 1.7e-8°), so
+    // a position within GPS_SAME_DEGREES of the photo's on both axes is the same position and the photo keeps its own.
+    if let Some((lat, lon)) = sc.gps {
+        let same = m.gps.is_some_and(|(a, b)| (a - lat).abs() <= GPS_SAME_DEGREES && (b - lon).abs() <= GPS_SAME_DEGREES);
+        if !same {
+            m.gps = sc.gps;
+        }
     }
     if let Some(marked) = sc.copyright_marked {
         m.copyright_status = lightcraft_catalog::CopyrightStatus::from_marked(Some(marked));
@@ -483,20 +501,19 @@ fn merge_develop(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profil
 /// given ([`unresolved_id`]), never the id as it is: a profile of this library with that id is not the one named (the
 /// reference would have found it), and one imported later may be given it (ids are minted from names here). The photo
 /// renders without a profile until the named one is imported and the sidecar read again, and a later save keeps the
-/// reference ([`Session::profile_reference_known`]). Settings that name one of our built-in profiles are left as they
-/// are.
+/// reference ([`Session::profile_reference_known`]). Settings that name one of our built-in profiles or a `.cube`
+/// profile of this library are left as they are (a reference beside them is another app's), and so are settings beside
+/// a reference to one of the other app's own profiles, which ours never writes.
 fn resolved_develop<'a>(sc: &'a SidecarData, luts: &[crate::cmd::lut_profiles::LutProfile]) -> std::borrow::Cow<'a, Option<DevelopPatch>> {
     if let (Some(look), Some(DevelopPatch::Full(s))) = (&sc.look, &sc.develop)
         && s.profile.id.starts_with("lut:")
+        // a `.cube` profile of this library never has a reference of ours beside it: a `crs:Look` there is another app's
+        && !luts.iter().any(|p| p.id == s.profile.id && p.look.is_none())
     {
-        // a `.cube` profile of this library never has a reference of ours (only a profile read from XMP is written with
-        // one), so a reference beside it is another app's: the settings stand
-        if luts.iter().any(|p| p.id == s.profile.id && p.look.is_none()) {
-            return std::borrow::Cow::Borrowed(&sc.develop);
-        }
         let id = match crate::profile_refs::resolve(look, luts) {
             crate::profile_refs::Resolved::Imported(id) => id,
-            // (a reference to one of the other app's own profiles is not one of ours either: the settings stand)
+            // one of the other app's own profiles: ours never writes a reference for those, so it is not ours and the
+            // settings stay as they are
             crate::profile_refs::Resolved::BuiltIn(_) | crate::profile_refs::Resolved::OtherAppBuiltIn => {
                 return std::borrow::Cow::Borrowed(&sc.develop);
             }
@@ -530,6 +547,39 @@ fn unresolved_id(look: &serde_json::Value) -> String {
 }
 
 impl SidecarData {
+    /// Whether the develop settings it carries state a white balance of their own: complete settings, or a partial that
+    /// names numbers or a mode other than Auto. These are this photo's, whatever a preset brought before. A partial
+    /// that names Auto alone (what a `crs:` Auto becomes) carries no numbers: Auto is then to be worked out.
+    pub(crate) fn names_wb(&self) -> bool {
+        match &self.develop {
+            Some(DevelopPatch::Full(_)) => true,
+            Some(DevelopPatch::Partial(v)) => v
+                .get("wb")
+                .and_then(Value::as_object)
+                .is_some_and(|w| ["temp", "tint", "scale"].iter().any(|k| w.contains_key(*k)) || w.get("mode").is_some_and(|m| m != "auto")),
+            None => false,
+        }
+    }
+
+    /// Whether the develop settings it carries select Auto white balance without numbers (a partial that names the mode
+    /// `auto` alone): the Auto is this photo's own only once worked out on its pixels.
+    pub(crate) fn selects_auto_alone(&self) -> bool {
+        match &self.develop {
+            Some(DevelopPatch::Partial(v)) => !self.names_wb() && v.get("wb").and_then(|w| w.get("mode")).is_some_and(|m| m == "auto"),
+            _ => false,
+        }
+    }
+
+    /// Whether the develop settings it carries may convert a negative (a complete settings with the conversion on, or a
+    /// partial that names a `negative` object).
+    pub(crate) fn converts_negative(&self) -> bool {
+        match &self.develop {
+            Some(DevelopPatch::Full(d)) => lightcraft_pipeline::negative::enabled(d),
+            Some(DevelopPatch::Partial(v)) => v.get("negative").is_some(),
+            None => false,
+        }
+    }
+
     /// Read the label through the catalog's label names: other editors write the label's name
     /// (a custom set's "To Do" as well as "Red"); unknown names clear the label.
     pub fn resolve_label(mut self, cat: &lightcraft_catalog::Catalog) -> Self {
@@ -609,6 +659,8 @@ impl SidecarData {
         if other.country.is_some() {
             self.country = other.country;
         }
+        // (no `if` here: with the film-scan fields main added above, `override_with` is at the complexity limit)
+        self.gps = other.gps.or(self.gps);
         if other.alt_text.is_some() {
             self.alt_text = other.alt_text;
         }
@@ -1071,8 +1123,8 @@ pub const OWNED: &[&str] = &[
     "lc:*",
 ];
 
-/// Properties replaced only when LightCraft has a value (capture time; GPS, which LightCraft
-/// doesn't read from sidecars): otherwise the sidecar's own value stays. Anything else LightCraft
+/// Properties replaced only when LightCraft has a value (capture time; GPS, which a sidecar
+/// without one leaves as the file has it): otherwise the sidecar's own value stays. Anything else LightCraft
 /// writes (`xmp:CreatorTool`) goes only into new sidecars.
 pub const OWNED_IF_STATED: &[&str] = &["exif:DateTimeOriginal", "photoshop:DateCreated", "exif:GPSLatitude", "exif:GPSLongitude"];
 
@@ -1186,7 +1238,7 @@ fn backup(path: &Path, stamp: &str) -> std::io::Result<PathBuf> {
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&b) {
             Ok(mut f) => {
                 f.write_all(&bytes)?;
-                f.sync_all()?;
+                lightcraft_catalog::safe_file::sync_file(&f)?;
                 return Ok(b);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -1323,9 +1375,10 @@ fn file_path(p: &Photo) -> Option<&str> {
     }
 }
 
-/// The XMP packet that describes a photo on disk: its sidecar, else embedded raw/DNG or JPEG XMP. `Ok(None)` when
-/// the files hold none; a file that can't be opened or read, or a sidecar that isn't UTF-8 text, is an error naming
-/// it, not "no XMP".
+/// The XMP packet that describes a photo on disk: its sidecar, else the packet embedded in the original. A raw or a
+/// non-JPEG image gives the packet import takes from it (written from its Exif when only that states a rating); a
+/// JPEG's is read from its header alone. `Ok(None)` when the files hold none; a file that can't be opened or read, or
+/// a sidecar that isn't UTF-8 text, is an error naming it, not "no XMP".
 pub fn read_packet(original: &str, kind: MediaKind, lookup: SidecarLookup) -> std::result::Result<Option<(String, PathBuf)>, String> {
     let failed = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
     if let Some(sc) = lookup.find(original) {
@@ -1336,14 +1389,28 @@ pub fn read_packet(original: &str, kind: MediaKind, lookup: SidecarLookup) -> st
             Err(_) => Err(format!("{}: the sidecar isn't UTF-8 text", sc.display())),
         };
     }
+    let in_original = |xmp: Option<String>| xmp.map(|x| (x, PathBuf::from(original)));
     if kind == MediaKind::Raw {
         let bytes = crate::read_file::read_regular(original, crate::read_file::MAX_MEDIA_BYTES).map_err(|e| failed(Path::new(original), e))?;
-        return Ok(lightcraft_meta::embedded(&bytes).xmp.map(|x| (x, PathBuf::from(original))));
+        return Ok(in_original(crate::files::embedded_packet(&bytes)));
     }
     if kind == MediaKind::Image {
-        let mut file = crate::read_file::open_regular(original).map_err(|e| failed(Path::new(original), e))?;
-        let xmp = read_jpeg_xmp(&mut file, JPEG_XMP_HEADER_SPAN, JPEG_XMP_HEADER_STEPS).map_err(|e| failed(Path::new(original), e))?;
-        return Ok(xmp.map(|x| (x, PathBuf::from(original))));
+        let read = || -> std::io::Result<Option<String>> {
+            let mut file = crate::read_file::open_regular(original)?;
+            let mut soi = [0; 2];
+            let jpeg = read_all(&mut file, &mut soi)? && soi == [0xff, 0xd8];
+            file.seek(SeekFrom::Start(0))?;
+            if jpeg {
+                return read_jpeg_xmp(&mut file, JPEG_XMP_HEADER_SPAN, JPEG_XMP_HEADER_STEPS);
+            }
+            // HEIF, PSD, JPEG XL, PNG, TIFF and WebP can keep the packet anywhere in the file: read it whole, as import
+            // does, and take the packet import takes (#5700)
+            let len = file.metadata().map(|m| usize::try_from(m.len()).unwrap_or(usize::MAX))?;
+            let _permit = crate::memory::work_gate().acquire_urgent(len);
+            let bytes = crate::read_file::read_open(file, crate::read_file::MAX_MEDIA_BYTES)?;
+            Ok(crate::files::embedded_packet(&bytes))
+        };
+        return Ok(in_original(read().map_err(|e| failed(Path::new(original), e))?));
     }
     Ok(None)
 }
@@ -1833,11 +1900,27 @@ impl Session {
 
     /// Like [`Session::read_sidecar_op`], retaining transient diagnostics for the command report.
     pub fn read_sidecar_op_with_warnings(&self, id: PhotoId) -> Result<Option<(Op, PathBuf, Vec<crate::import::ImportWarning>)>> {
+        self.read_sidecar_op_named(id, self.sidecar_lookup(id))
+    }
+
+    /// [`Session::read_sidecar_op_with_warnings`] with the sidecar lookup already worked out ([`Session::sidecar_lookups`]): a
+    /// folder of photos knows its owners once, instead of one pass over the catalog per photo.
+    pub(crate) fn read_sidecar_op_named(
+        &self,
+        id: PhotoId,
+        lookup: SidecarLookup,
+    ) -> Result<Option<(Op, PathBuf, Vec<crate::import::ImportWarning>)>> {
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
         let Some(orig) = file_path(p) else { return Ok(None) };
-        let Some((packet, from)) = read_packet(orig, p.kind, self.sidecar_lookup(id)).map_err(EngineError::Other)? else { return Ok(None) };
-        let sc = parse_sidecar_with(&packet, crate::crs::Target::for_photo(p), self.xmp.region_frame)
+        let Some((packet, from)) = read_packet(orig, p.kind, lookup).map_err(EngineError::Other)? else { return Ok(None) };
+        let mut sc = parse_sidecar_with(&packet, crate::crs::Target::for_photo(p), self.xmp.region_frame)
             .map_err(|e| EngineError::Other(format!("{}: {e}", from.display())))?;
+        // A rendered file's own packet describes adjustments already baked into its pixels: as import does, only a raw
+        // keeps the develop settings in its embedded XMP (a sidecar's are always read).
+        if p.kind != MediaKind::Raw && from == Path::new(orig) {
+            sc.develop = None;
+            sc.warnings.clear();
+        }
         let sc = sc.with_file_orientation(orig);
         let mut warnings = sc.warnings.clone();
         for warning in &mut warnings {
@@ -2530,6 +2613,22 @@ mod tests {
         assert_eq!(q.meta, p.meta);
         assert_eq!((q.rating, q.flag, q.label), (p.rating, p.flag, p.label));
         assert_eq!(q.edited.as_deref(), Some("now"));
+    }
+
+    #[test]
+    fn a_sidecar_position_the_writer_rounded_leaves_the_photos_position_alone() {
+        // 48°51'29.6" from Exif: the writer's millionth-of-a-minute rounding reads back a slightly different f64
+        let mut p = photo();
+        p.meta.gps = Some((48.0 + 51.0 / 60.0 + 29.6 / 3600.0, 2.0 + 17.0 / 60.0 + 40.2 / 3600.0));
+        let sc = parse_sidecar(&sidecar_packet(&p, &lightcraft_catalog::Catalog::new()), crate::crs::Target::Rendered).unwrap();
+        let mut q = p.clone();
+        merge_into(&mut q, &sc, &[], "now");
+        assert_eq!(q.meta.gps, p.meta.gps);
+        // a sidecar that really moves the photo still wins
+        let mut moved = sc;
+        moved.gps = Some((48.86, 2.295));
+        merge_into(&mut q, &moved, &[], "now");
+        assert_eq!(q.meta.gps, Some((48.86, 2.295)));
     }
 
     #[test]

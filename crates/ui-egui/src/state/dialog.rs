@@ -416,6 +416,16 @@ pub enum Dialog {
     DeleteEffects {
         names: Vec<String>,
     },
+    /// Confirm deleting every imported LUT profile of a group (the profile browser's group menu).
+    DeleteProfileGroup {
+        group: String,
+        /// The profiles it held when the question was asked: if it holds others by the time it is
+        /// answered, nothing is deleted.
+        ids: Vec<String>,
+        /// The library the question was asked in (`Session::library_generation`): in another one the
+        /// name is another group.
+        library: u64,
+    },
     /// Confirm deleting a preset group and the user presets in it.
     DeletePresetGroup {
         name: String,

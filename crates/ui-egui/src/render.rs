@@ -14,7 +14,7 @@
 //! rendered thumbnail arrives (a cached thumbnail found by the quick job becomes the
 //! [`Slot::Thumb`] texture directly).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use lightcraft_catalog::PhotoId;
 use lightcraft_engine::Session;
@@ -23,6 +23,8 @@ use lightcraft_engine::pipeline::StageCache;
 use lightcraft_preview::JobPool;
 use lightcraft_raster::Histogram;
 use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Slot {
@@ -246,6 +248,29 @@ pub(crate) fn geometry_look(settings: &lightcraft_develop::DevelopSettings) -> u
     geometry.hash64()
 }
 
+/// Pixels retained for software painting. Opaque thumbnails can omit their constant alpha channel.
+pub enum RetainedPixels {
+    Rgb(Box<[[u8; 3]]>),
+    Shared(Arc<egui::ColorImage>),
+}
+
+impl RetainedPixels {
+    fn new(slot: Slot, color: &Arc<egui::ColorImage>, host_mirrors_textures: bool) -> Self {
+        if !host_mirrors_textures && matches!(slot, Slot::Thumb(_) | Slot::ThumbQuick(_)) && color.pixels.iter().all(egui::Color32::is_opaque) {
+            Self::Rgb(color.pixels.iter().map(|p| [p.r(), p.g(), p.b()]).collect())
+        } else {
+            Self::Shared(color.clone())
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Rgb(pixels) => std::mem::size_of_val(pixels.as_ref()),
+            Self::Shared(color) => std::mem::size_of_val(color.pixels.as_slice()),
+        }
+    }
+}
+
 pub struct Tex {
     /// Frame geometry and crop mode captured when these pixels were requested.
     pub look: Option<(u64, bool)>,
@@ -262,7 +287,7 @@ pub struct Tex {
     /// One unchanged texel lets a sampler change avoid uploading the whole image.
     pub first_pixel: Option<egui::Color32>,
     /// CPU copy of the pixels (only with [`Renderer::keep_pixels`]; for headless screenshots).
-    pub pixels: Option<std::sync::Arc<egui::ColorImage>>,
+    pub pixels: Option<RetainedPixels>,
     /// Showing a render that stayed on the GPU ([`ScreenTextures`]): drawn by this id instead of `tex`.
     pub native: Option<egui::TextureId>,
     /// A composed slide's photo: the size of the render the slide was laid out with
@@ -286,6 +311,22 @@ impl Tex {
     pub fn id(&self) -> egui::TextureId {
         self.native.unwrap_or_else(|| egui::TextureHandle::id(&self.tex))
     }
+
+    /// Restore the pixel image for software painting.
+    pub fn cpu_image(&self) -> Option<Arc<egui::ColorImage>> {
+        match self.pixels.as_ref()? {
+            RetainedPixels::Rgb(pixels) => {
+                let pixels = pixels.iter().map(|&[r, g, b]| egui::Color32::from_rgb(r, g, b)).collect();
+                Some(Arc::new(egui::ColorImage::new(self.size, pixels)))
+            }
+            RetainedPixels::Shared(color) => Some(color.clone()),
+        }
+    }
+
+    /// What the texture takes: four bytes a pixel, as [`Renderer::memory`] counts it.
+    fn bytes(&self) -> usize {
+        self.size[0].saturating_mul(self.size[1]).saturating_mul(4)
+    }
 }
 
 /// Draws renders that stayed on the GPU ([`lightcraft_engine::media::ScreenFrame`]): the window's
@@ -304,9 +345,8 @@ pub trait ScreenTextures {
     ) -> Option<egui::TextureId>;
     /// Release `id` (and the texture it shows).
     fn free(&mut self, id: egui::TextureId);
-    /// The pixels `frame` holds, read back from the GPU: only for a headless screenshot of a view
-    /// that shows it ([`Renderer::cpu_textures`]). `None` when they can't be read (the view is
-    /// then left out of the picture).
+    /// The pixels `frame` holds, read back from the GPU for a headless screenshot. `None` when
+    /// they can't be read (the view is then left out of the picture).
     fn read(&self, frame: &lightcraft_engine::media::ScreenFrame) -> Option<egui::ColorImage> {
         let _ = frame;
         None
@@ -468,6 +508,22 @@ pub(crate) fn stage_trim_order(sizes: &[(Slot, usize)], budget: usize) -> Vec<Sl
 /// engine's own caches do not count.
 const STAGE_BUDGET_SHARE: usize = 4;
 
+/// The share of the memory budget the thumbnail textures (the grid's and the filmstrip's) may hold
+/// before the ones not on screen are dropped: with the stage caches' share, the part of the budget
+/// that is the UI's own. A smaller budget keeps fewer pictures off screen, a larger one more.
+const THUMB_BUDGET_SHARE: usize = 4;
+
+/// How many failed grid thumbnails are remembered. A failure is remembered so the grid, which
+/// asks every frame, doesn't send the same unreadable file back to the decoder; scrolling through
+/// a whole library whose files can't be read (a drive that sleeps) would otherwise keep one
+/// record, with its error text, for every photo passed. Past this many, the ones for photos
+/// nothing shows go (the ones on screen count too, and stay).
+const MAX_FAILED_THUMBS: usize = 1024;
+
+/// How many thumbnail failures are logged as warnings in a row, and then how often one more may be.
+const FAILURE_WARN_BURST: f64 = 20.0;
+const FAILURE_WARN_INTERVAL_MS: f64 = 1000.0;
+
 /// The share of the memory budget that finished import review thumbnails scrolled out of view may
 /// hold, as [`STAGE_BUDGET_SHARE`] is the stage caches': an eighth, so 192 MiB (about fifty of the
 /// largest, 1024 pixels, thousands of the smallest) at the default budget's 1.5 GiB cap, and 8 MiB
@@ -494,6 +550,65 @@ const PHOTO_TEXTURE: egui::TextureOptions = egui::TextureOptions { magnification
 /// The camera-preview edge a loupe stand-in is made at (0: one that doesn't depend on the size).
 fn quick_edge(job: &QuickJob) -> usize {
     job.embedded.as_ref().map_or(0, |e| e.2)
+}
+
+/// What [`WarnLimit::admit`] decides for one failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Admit {
+    /// Log it as a warning; `held_back` failures went unlogged since the last warning.
+    Warn { held_back: u64 },
+    /// Don't: the log already has its share.
+    Held,
+}
+
+/// How many thumbnail failures reach the log as warnings (the grid asks for a thousand thumbnails a
+/// second, so a folder whose files can't be read would write a line each). A burst of
+/// [`FAILURE_WARN_BURST`] goes through, then one every [`FAILURE_WARN_INTERVAL_MS`]; the rest are
+/// counted, and the next warning says how many (or, when the failures stop, a line of its own).
+#[derive(Debug)]
+struct WarnLimit {
+    /// Warnings that may go out now: each takes one, and one more comes every interval.
+    tokens: f64,
+    /// When `tokens` was last topped up (monotonic milliseconds).
+    at_ms: Option<f64>,
+    /// Failures held back since the last warning.
+    held_back: u64,
+}
+
+impl Default for WarnLimit {
+    fn default() -> Self {
+        WarnLimit { tokens: FAILURE_WARN_BURST, at_ms: None, held_back: 0 }
+    }
+}
+
+impl WarnLimit {
+    /// Whether a failure at `now_ms` (monotonic milliseconds) is logged. A time that doesn't go
+    /// forward, or isn't a time, earns nothing.
+    fn admit(&mut self, now_ms: f64) -> Admit {
+        let now = if now_ms.is_finite() { now_ms } else { self.at_ms.unwrap_or(0.0) };
+        let last = self.at_ms.unwrap_or(now);
+        let now = now.max(last);
+        self.at_ms = Some(now);
+        self.tokens = (self.tokens + (now - last) / FAILURE_WARN_INTERVAL_MS).min(FAILURE_WARN_BURST);
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            Admit::Warn { held_back: std::mem::take(&mut self.held_back) }
+        } else {
+            self.held_back = self.held_back.saturating_add(1);
+            Admit::Held
+        }
+    }
+
+    /// The failures held back, once none has come for a whole interval: the next warning would
+    /// have said how many, and when the failures have stopped none comes. Taken, so each is
+    /// counted once. A time that isn't one says nothing.
+    fn settle(&mut self, now_ms: f64) -> Option<u64> {
+        let last = self.at_ms?;
+        if self.held_back == 0 || !now_ms.is_finite() || now_ms - last < FAILURE_WARN_INTERVAL_MS {
+            return None;
+        }
+        Some(std::mem::take(&mut self.held_back))
+    }
 }
 
 pub struct Renderer {
@@ -579,6 +694,8 @@ pub struct Renderer {
     /// Keep a CPU copy of every texture so the UI can be rasterized headlessly (set when the app
     /// is driven by the control channel).
     pub keep_pixels: bool,
+    /// A software host keeps the full upload in its texture store. Share that allocation.
+    pub(crate) host_mirrors_textures: bool,
     /// Per-view intermediate results (loupe and "before"), so slider drags redo only what changed.
     stages: HashMap<Slot, Arc<StageCache>>,
     /// Slot → key of the last quick job requested for it (each is tried once).
@@ -597,6 +714,13 @@ pub struct Renderer {
     /// the photo: not requested again until the key changes (an edit, another size) — the grid
     /// asks every frame.
     failed: HashMap<Slot, (u64, String, u64, PhotoId)>,
+    /// Whether the thumbnail failures logged as warnings keep to their limit, see [`WarnLimit`].
+    thumb_warnings: WarnLimit,
+    /// The photos a thumbnail was asked for in this frame, and in the one before: the trim keeps
+    /// them whoever asked, see [`Self::evict_thumbs`]. A frame is one that was drawn, see
+    /// [`Self::frame_drawn`].
+    thumbs_asked: std::collections::HashSet<PhotoId>,
+    thumbs_asked_last: std::collections::HashSet<PhotoId>,
     /// The catalog revision seen at the last poll: a failure is retried once the catalog changes
     /// its photo (a relinked or re-imported file), see [`Self::follow_catalog`].
     catalog_rev: u64,
@@ -621,10 +745,7 @@ pub struct Renderer {
     second_tiles: HashMap<PhotoId, usize>,
     /// Thumbnails on the other display stay visible when the main grid scrolls.
     pub(crate) second_grid: std::collections::HashSet<PhotoId>,
-    /// Thumbnails asked for while drawing this frame (the filmstrip, Compare and Survey stand-ins
-    /// and so on), for the second Grid to keep when it evicts.
-    pub(crate) thumbs_in_use: std::collections::HashSet<PhotoId>,
-    /// Stage caches cleared to stay in budget (see [`stage_trim_order`]).
+    /// Stage caches cleared to stay in budget or after a long idle period.
     stages_trimmed: u64,
     /// A budget other than the memory budget's share (tests).
     #[cfg(test)]
@@ -634,15 +755,15 @@ pub struct Renderer {
     pub(crate) import_kept_override: Option<usize>,
     /// The monitor profile textures are made for (`app.displayProfile`; `None`: sRGB).
     display: Option<Arc<lightcraft_engine::display::Display>>,
-    /// Since when nothing has been pending, and whether the GPU pool was trimmed since.
+    /// Start of the current idle period and its next trim.
     #[cfg(not(target_arch = "wasm32"))]
-    idle: Option<(std::time::Instant, bool)>,
+    idle: Option<(Instant, IdleTrim)>,
     /// Draws GPU-resident renders; with it, interactive drafts of views stay on the GPU.
     screen: Option<Box<dyn ScreenTextures>>,
     /// The texture id each view slot shows GPU-resident renders under (one per slot, reused).
     natives: HashMap<Slot, egui::TextureId>,
     /// The GPU-resident render each of those shows, kept with [`Self::keep_pixels`]: a headless
-    /// screenshot reads it back ([`Self::cpu_textures`]) instead of finding no pixels (a white
+    /// screenshot reads it back ([`Self::cpu_textures_for`]) instead of finding no pixels (a white
     /// photo, review of PR #1065).
     native_frames: HashMap<Slot, lightcraft_engine::media::ScreenFrame>,
     /// The GPU-resident render each view slot shows and the sampling it was shown with, so a zoom
@@ -655,7 +776,18 @@ pub const AHEAD_SLOTS: u8 = 6;
 
 /// After this long without renders the GPU renderer's pool of recycled buffers is freed.
 #[cfg(not(target_arch = "wasm32"))]
-const IDLE_TRIM: std::time::Duration = std::time::Duration::from_secs(3);
+const IDLE_TRIM: Duration = Duration::from_secs(3);
+
+/// After this long without renders the per-view stage caches are also cleared.
+#[cfg(not(target_arch = "wasm32"))]
+const IDLE_STAGE_TRIM: Duration = Duration::from_secs(60);
+
+#[cfg(not(target_arch = "wasm32"))]
+enum IdleTrim {
+    Pool,
+    Stages,
+    Done,
+}
 
 /// How soon a finished render asks for a frame. Not zero: egui draws two frames for an immediate
 /// request and one for a delayed one, and renders that finish together share a frame.
@@ -771,12 +903,16 @@ impl Renderer {
             thumbs_made: 0,
             thumbs_counted: Default::default(),
             keep_pixels: false,
+            host_mirrors_textures: false,
             stages: HashMap::new(),
             quick_tried: HashMap::new(),
             online_only_retried_at: 0,
             online_only_opened_at: HashMap::new(),
             quick_edge: HashMap::new(),
             failed: HashMap::new(),
+            thumb_warnings: WarnLimit::default(),
+            thumbs_asked: Default::default(),
+            thumbs_asked_last: Default::default(),
             catalog_rev: 0,
             files_generation: 0,
             missing_failed: std::collections::HashSet::new(),
@@ -788,7 +924,6 @@ impl Renderer {
             slides_live: false,
             second_tiles: HashMap::new(),
             second_grid: Default::default(),
-            thumbs_in_use: Default::default(),
             stages_trimmed: 0,
             #[cfg(test)]
             stage_budget_override: None,
@@ -934,9 +1069,9 @@ impl Renderer {
             _ => return,
         };
         let standing = self.thumb_failure_stands(id);
-        if self.thumb_failed_at.len() >= 1024 && !self.thumb_failed_at.contains_key(&id) {
+        if self.thumb_failed_at.len() >= MAX_FAILED_THUMBS && !self.thumb_failed_at.contains_key(&id) {
             self.thumb_failed_at.retain(|_, (p, _)| p.strong_count() > 0);
-            if self.thumb_failed_at.len() >= 1024
+            if self.thumb_failed_at.len() >= MAX_FAILED_THUMBS
                 && let Some(old) = self.thumb_failed_at.keys().next().copied()
             {
                 self.thumb_failed_at.remove(&old);
@@ -1494,6 +1629,11 @@ impl Renderer {
         self.pool.reprioritize(|_, _| None);
         self.thumb_inputs.clear();
         self.embedded_thumbs.clear();
+        self.thumb_failed_at.clear();
+        self.missing_failed.clear();
+        self.thumbs_asked.clear();
+        self.thumbs_asked_last.clear();
+        self.second_grid.clear();
         self.textures.clear();
         self.curve_histogram = None;
         self.scope_frame = None;
@@ -1618,6 +1758,12 @@ impl Renderer {
         self.pool.wait(timeout)
     }
 
+    /// Test seam: a failure left by an earlier request of `slot` for `photo` (a key no later job has).
+    #[cfg(test)]
+    pub(crate) fn record_failure_for_test(&mut self, slot: Slot, photo: PhotoId) {
+        self.failed.insert(slot, (0, "an earlier failure".into(), 0, photo));
+    }
+
     /// Test seam: make the renderer look busy without starting a job (capture deadlines).
     #[cfg(test)]
     pub(crate) fn force_in_flight_for_test(&mut self, count: usize) {
@@ -1632,11 +1778,27 @@ impl Renderer {
         self.failed.get(&slot).map(|f| f.1.as_str())
     }
 
-    /// Why a grid/filmstrip cell has no thumbnail: that its original is online only (an unedited raw is asked only for its
-    /// quick thumbnail, whose one answer that says so wins over an older error), else the thumbnail's own failure.
+    /// Why a photo has no grid thumbnail and won't get one. A current online-only answer of the embedded
+    /// preview wins over an older error of the regular thumbnail (the cell shows its cloud). Otherwise: the
+    /// thumbnail's own render failed, or the embedded preview failed and nothing else is on its way (an
+    /// unedited raw asks for no other: see `request_thumb`). A new request of either kind (another size or
+    /// look, a relinked file; an undone edit asks only for the embedded preview, under a key of its own) is
+    /// on its way too; a retry of the very request that failed keeps the failure until it answers.
     pub fn thumb_failure(&self, id: PhotoId) -> Option<&str> {
-        // (a current online-only answer of the quick slot wins over an older error of the regular one)
-        self.failure_of(Slot::ThumbQuick(id), id).filter(|e| *e == lightcraft_engine::media::ONLINE_ONLY).or_else(|| self.failure(Slot::Thumb(id)))
+        let (full, quick) = (Slot::Thumb(id), Slot::ThumbQuick(id));
+        if let Some(e) = self.failure_of(quick, id).filter(|e| *e == lightcraft_engine::media::ONLINE_ONLY) {
+            return Some(e);
+        }
+        if self.is_pending(full) && !self.retrying(full) {
+            return None;
+        }
+        if let Some((key, why, ..)) = self.failed.get(&full) {
+            // the full render failed: that stands unless a new embedded-preview request is on its way (it carries
+            // its job's key, so the key that failed is the retry)
+            return if self.pending.get(&quick).is_some_and(|p| p.0 != *key) { None } else { Some(why.as_str()) };
+        }
+        // else the embedded preview's failure, unless a new request of it is on its way
+        if self.is_pending(quick) && !self.retrying(quick) { None } else { self.failure(quick) }
     }
 
     /// Why the last render of `photo` for `slot` failed: a view slot shows one photo after
@@ -1716,7 +1878,34 @@ impl Renderer {
         };
         self.thumb_inputs.retain(|_, (photo, ..)| photo.upgrade().is_none_or(|p| !changed(&p)));
         self.embedded_thumbs.retain(|_, (photo, ..)| photo.upgrade().is_none_or(|p| !changed(&p)));
+        // a thumbnail that failed under the old content may not fail under the new: its failure goes too, or Compare
+        // and Survey, which skip a thumbnail that failed as is ([`Self::thumb_failed_as_is`]), never asked again
+        let mut stale = Vec::new();
+        self.thumb_failed_at.retain(|id, (photo, _)| {
+            let keep = photo.upgrade().is_none_or(|p| !changed(&p));
+            if !keep {
+                stale.push(*id);
+            }
+            keep
+        });
+        for id in stale {
+            for slot in [Slot::Thumb(id), Slot::ThumbQuick(id)] {
+                self.failed.remove(&slot);
+            }
+            self.forget_quick_note(id);
+        }
         self.profiles_seen = Some(profiles.clone());
+    }
+
+    /// Drop the note that `id`'s stand-in was tried ([`Self::request_quick`] asks once for each job),
+    /// unless it is on its way. For where the thumbnail's failures go: the thumbnail's failure replaces
+    /// its stand-in's ([`Self::note_failure`]), so the note can be all that is left of that one, and
+    /// would keep the stand-in from being asked for again.
+    fn forget_quick_note(&mut self, id: PhotoId) {
+        let quick = Slot::ThumbQuick(id);
+        if !self.pending.contains_key(&quick) {
+            self.quick_tried.remove(&quick);
+        }
     }
 
     /// Drop the failures of photos whose files were known missing and are now found back.
@@ -1738,6 +1927,7 @@ impl Renderer {
         for slot in back {
             if let Slot::Thumb(id) | Slot::ThumbQuick(id) = slot {
                 self.thumb_failed_at.remove(&id);
+                self.forget_quick_note(id);
             }
             self.failed.remove(&slot);
             if !self.pending.contains_key(&slot) {
@@ -1834,6 +2024,46 @@ impl Renderer {
         self.textures.keys().filter(|s| matches!(s, Slot::Thumb(_) | Slot::ThumbQuick(_))).count()
     }
 
+    /// Bytes the thumbnail textures hold (the grid's, the filmstrip's and their stand-ins), counted
+    /// as [`Self::memory`] counts a texture: four bytes a pixel.
+    pub fn thumb_bytes(&self) -> usize {
+        self.textures.iter().filter(|(s, _)| matches!(s, Slot::Thumb(_) | Slot::ThumbQuick(_))).map(|(_, t)| t.bytes()).fold(0, usize::saturating_add)
+    }
+
+    /// Bytes the thumbnail textures of photo `id` hold (counted as [`Self::thumb_bytes`] does).
+    pub fn thumb_bytes_of(&self, id: PhotoId) -> usize {
+        [Slot::Thumb(id), Slot::ThumbQuick(id)].iter().filter_map(|s| self.textures.get(s)).map(Tex::bytes).fold(0, usize::saturating_add)
+    }
+
+    /// Bytes the thumbnail textures may hold before the ones not on screen are dropped: a share
+    /// ([`THUMB_BUDGET_SHARE`]) of the memory budget, so a smaller budget keeps fewer and a larger
+    /// one more.
+    pub fn thumb_budget(&self) -> usize {
+        lightcraft_engine::memory::budget() / THUMB_BUDGET_SHARE
+    }
+
+    /// How many failed grid thumbnails are remembered (see [`MAX_FAILED_THUMBS`]).
+    pub fn failed_thumbs(&self) -> usize {
+        self.failed.keys().filter(|s| matches!(s, Slot::Thumb(_) | Slot::ThumbQuick(_))).count()
+    }
+
+    /// Whether [`Self::evict_thumbs`] has something to drop: the thumbnails hold more than their
+    /// share of the budget, or more failures are remembered than [`MAX_FAILED_THUMBS`].
+    pub fn thumbs_over_limit(&self) -> bool {
+        self.thumb_bytes() > self.thumb_budget() || self.failed_thumbs() > MAX_FAILED_THUMBS
+    }
+
+    /// What the thumbnails hold (`ui.inspect` → `memory` → `thumbnails`): how many pictures, their
+    /// bytes, the limit they are held to, and how many failures are remembered.
+    pub fn thumbnail_memory(&self) -> serde_json::Value {
+        serde_json::json!({
+            "count": self.thumb_textures(),
+            "bytes": self.thumb_bytes(),
+            "budgetBytes": self.thumb_budget(),
+            "failed": self.failed_thumbs(),
+        })
+    }
+
     /// Collect finished jobs into textures. Returns true if anything changed.
     pub fn poll(&mut self, ctx: &egui::Context, session: &mut Session) -> bool {
         let cache = &session.media.rendered;
@@ -1859,9 +2089,12 @@ impl Renderer {
         #[cfg(not(target_arch = "wasm32"))]
         let inline_ms = 0.0;
         let changed = self.collect(ctx, session, inline_ms) | self.advance_scope_measurement(ctx);
+        self.warn_held_back(ctx);
         self.evict_variants();
         #[cfg(not(target_arch = "wasm32"))]
-        self.trim_when_idle(ctx);
+        if let Some(delay) = self.trim_when_idle(Instant::now()) {
+            ctx.request_repaint_after(delay);
+        }
         if !self.pending.is_empty() {
             // (inline jobs run one per frame, and an offload isn't required to wake the window)
             let frame = cfg!(target_arch = "wasm32") || self.offload.is_some();
@@ -2142,6 +2375,8 @@ impl Renderer {
         self.native_sampling.insert(slot, (frame.clone(), options));
         if self.keep_pixels {
             self.native_frames.insert(slot, frame.clone());
+        } else {
+            self.native_frames.remove(&slot);
         }
         let (size, histogram) = ([frame.width, frame.height], rendered.histogram.clone());
         match self.textures.get_mut(&slot) {
@@ -2194,9 +2429,7 @@ impl Renderer {
             return;
         }
         let message = render_failure_message(slot, photo, source, &e);
-        #[cfg(test)]
-        self.failure_messages.push(message.clone());
-        log::warn!("{message}");
+        self.warn_failure(slot, message);
         self.note_thumb_failure(slot, key, &e);
         // (the newest answer wins: an older online-only quick one no longer hides this error)
         if let Slot::Thumb(id) = slot {
@@ -2212,6 +2445,11 @@ impl Renderer {
     /// Turn finished jobs into textures. Returns true if anything changed.
     fn collect(&mut self, ctx: &egui::Context, session: &mut Session, inline_ms: f64) -> bool {
         let finished = self.take_finished(inline_ms);
+        // A render can finish between polls, leaving no pending work once its result is collected.
+        #[cfg(not(target_arch = "wasm32"))]
+        if !finished.is_empty() {
+            self.idle = None;
+        }
         self.dispatch();
         let mut changed = false;
         for (mut slot, mut r, mut color, completed_look, full_res, ms) in finished {
@@ -2271,6 +2509,11 @@ impl Renderer {
             let rendered = match r.rendered {
                 Ok(x) => {
                     self.failed.remove(&slot);
+                    if let Slot::Thumb(id) | Slot::ThumbQuick(id) = slot
+                        && !self.thumb_failure_stands(id)
+                    {
+                        self.thumb_failed_at.remove(&id);
+                    }
                     // (a stand-in that comes back after the thumbnail itself is thrown away below)
                     let unused = matches!(slot, Slot::ThumbQuick(id) if self.textures.contains_key(&Slot::Thumb(id)));
                     self.decided(|| {
@@ -2291,6 +2534,9 @@ impl Renderer {
                     });
                     self.failed.remove(&slot);
                     self.quick_tried.remove(&slot);
+                    if let Slot::Thumb(id) = slot {
+                        self.forget_quick_note(id);
+                    }
                     continue;
                 }
                 Err(e) => {
@@ -2324,7 +2570,7 @@ impl Renderer {
             }
             let img = &rendered.image;
             let color = color.unwrap_or_else(|| Arc::new(color_image(img)));
-            let pixels = self.keep_pixels.then(|| color.clone());
+            let pixels = self.keep_pixels.then(|| RetainedPixels::new(slot, &color, self.host_mirrors_textures));
             let name = format!("{slot:?}");
             let options = self.texture_options(slot, full_res);
             let first_pixel = color.pixels.first().copied();
@@ -2380,29 +2626,42 @@ impl Renderer {
         changed
     }
 
-    /// Free the GPU renderer's recycled buffers once nothing has rendered for [`IDLE_TRIM`] (they
-    /// are reallocated by the next render; while working, renders reuse them). A zoomed view
-    /// showing its windows is not idle: the device copy of the original they are cut from stays for
-    /// the next pan (a 64 MP raw is 800 MB to upload again, over a second).
+    /// Trim recycled buffers first, then clear stage caches after a longer idle period. Return the
+    /// time until the next trim so it can run even when the UI has nothing else to repaint.
     #[cfg(not(target_arch = "wasm32"))]
-    fn trim_when_idle(&mut self, ctx: &egui::Context) {
-        if !self.pending.is_empty() || self.textures.contains_key(&Slot::Region) || self.textures.contains_key(&Slot::RegionBefore) {
+    fn trim_when_idle(&mut self, now: Instant) -> Option<Duration> {
+        // Keep the device copy of the original ready for the next pan in any zoom window.
+        let windows = [Slot::Region, Slot::RegionBefore, Slot::CompareRegion(0), Slot::CompareRegion(1)];
+        if !self.pending.is_empty() || windows.iter().any(|slot| self.textures.contains_key(slot)) {
             self.idle = None;
-            return;
+            return None;
         }
-        let now = std::time::Instant::now();
-        let (since, trimmed) = *self.idle.get_or_insert((now, false));
-        if trimmed {
-            return;
+        let (since, next) = self.idle.get_or_insert((now, IdleTrim::Pool));
+        let deadline = match next {
+            IdleTrim::Pool => IDLE_TRIM,
+            IdleTrim::Stages => IDLE_STAGE_TRIM,
+            IdleTrim::Done => return None,
+        };
+        let elapsed = now.duration_since(*since);
+        if elapsed < deadline {
+            return Some(deadline - elapsed);
         }
-        let waited = now.duration_since(since);
-        if waited >= IDLE_TRIM {
-            lightcraft_engine::gpu::trim_pool(0);
-            lightcraft_engine::memory::release();
-            self.idle = Some((since, true));
+        let wake = if elapsed >= IDLE_STAGE_TRIM {
+            for cache in self.stages.values() {
+                if cache.bytes() > 0 || lightcraft_engine::gpu::stage_bytes(cache) > 0 {
+                    cache.clear();
+                    self.stages_trimmed += 1;
+                }
+            }
+            *next = IdleTrim::Done;
+            None
         } else {
-            ctx.request_repaint_after(IDLE_TRIM - waited);
-        }
+            *next = IdleTrim::Stages;
+            Some(IDLE_STAGE_TRIM - elapsed)
+        };
+        lightcraft_engine::gpu::trim_pool(0);
+        lightcraft_engine::memory::release();
+        wake
     }
 
     /// Bytes the per-view stage caches (CPU images and GPU buffers) may hold together.
@@ -2429,30 +2688,40 @@ impl Renderer {
     pub fn memory(&self) -> serde_json::Value {
         let cpu: usize = self.stages.values().map(|s| s.bytes()).sum();
         let gpu: usize = self.stages.values().map(|s| lightcraft_engine::gpu::stage_bytes(s)).sum();
-        let tex: usize = self.textures.values().map(|t| t.size[0] * t.size[1] * 4).sum();
-        let copies: usize = self.textures.values().filter_map(|t| t.pixels.as_ref()).map(|p| p.pixels.len() * 4).sum();
+        let tex = self.textures.values().map(Tex::bytes).fold(0, usize::saturating_add);
+        let copies = self.textures.values().filter_map(|t| t.pixels.as_ref()).map(RetainedPixels::bytes).fold(0, usize::saturating_add);
         serde_json::json!({
             "stageCaches": {"count": self.stages.len(), "cpuBytes": cpu, "gpuBytes": gpu, "budgetBytes": self.stage_budget(), "trimmed": self.stages_trimmed, "sharedSourceBytes": lightcraft_engine::gpu::shared_source_bytes()},
             "textures": {"count": self.textures.len(), "bytes": tex, "cpuCopyBytes": copies},
         })
     }
 
-    /// CPU copies of the current textures by id (see [`Self::keep_pixels`]); a view drawn straight
-    /// from the GPU is read back from it (only here: drawing it never does).
+    /// CPU copies of all current textures by id (see [`Self::keep_pixels`]), including readbacks
+    /// of GPU-resident views.
     pub fn cpu_textures(&self) -> HashMap<egui::TextureId, crate::softpaint::CpuTexture> {
+        self.collect_cpu_textures(|_| true)
+    }
+
+    /// Restore only the textures a screenshot's meshes use.
+    pub(crate) fn cpu_textures_for(&self, ids: &HashSet<egui::TextureId>) -> HashMap<egui::TextureId, crate::softpaint::CpuTexture> {
+        self.collect_cpu_textures(|id| ids.contains(&id))
+    }
+
+    fn collect_cpu_textures(&self, include: impl Fn(egui::TextureId) -> bool) -> HashMap<egui::TextureId, crate::softpaint::CpuTexture> {
         self.textures
             .iter()
             .filter_map(|(slot, t)| {
-                let pixels = match (&t.pixels, t.native, self.native_frames.get(slot), self.screen.as_ref()) {
-                    (Some(p), ..) => p.clone(),
-                    (None, Some(_), Some(frame), Some(screen)) => Arc::new(screen.read(frame)?),
-                    _ => return None,
-                };
+                let id = t.id();
+                if !include(id) {
+                    return None;
+                }
+                let pixels = t.cpu_image().or_else(|| {
+                    t.native?;
+                    let frame = self.native_frames.get(slot)?;
+                    Some(Arc::new(self.screen.as_ref()?.read(frame)?))
+                })?;
                 let options = self.texture_options(*slot, t.full_res);
-                Some((
-                    t.id(),
-                    crate::softpaint::CpuTexture { image: pixels, magnification: options.magnification, minification: options.minification },
-                ))
+                Some((id, crate::softpaint::CpuTexture { image: pixels, magnification: options.magnification, minification: options.minification }))
             })
             .collect()
     }
@@ -2550,12 +2819,11 @@ impl Renderer {
             (Some(_), _) => 0,
             _ => u32::MAX,
         };
-        let bytes = |t: &Tex| t.size[0].saturating_mul(t.size[1]).saturating_mul(4);
         let mut away: Vec<(u32, Slot, usize)> = self
             .textures
             .iter()
             .filter_map(|(s, t)| match s {
-                Slot::Import(i) if !keep.contains(i) => Some((distance(*i), *s, bytes(t))),
+                Slot::Import(i) if !keep.contains(i) => Some((distance(*i), *s, t.bytes())),
                 _ => None,
             })
             .collect();
@@ -2573,18 +2841,44 @@ impl Renderer {
     }
 
     /// Drop thumbnails that aren't in `keep` (bounded memory for huge libraries), and queued
-    /// thumbnail jobs for photos that scrolled out of `keep`.
-    pub fn evict_thumbs(&mut self, keep: &std::collections::HashSet<PhotoId>, max: usize) {
-        let both;
-        let keep = if self.second_grid.is_empty() {
-            keep
-        } else {
-            both = keep.union(&self.second_grid).copied().collect();
-            &both
-        };
-        self.thumb_inputs.retain(|id, _| keep.contains(id));
+    /// thumbnail jobs for photos that scrolled out of `keep`. The pictures not in `keep` go once
+    /// the thumbnails hold more than their share of the memory budget ([`Self::thumb_budget`]);
+    /// the failures remembered for photos not in `keep` go once there are more than
+    /// [`MAX_FAILED_THUMBS`] of them, and a failure forgotten takes with it the note that the
+    /// stand-in was tried ([`Self::request_quick`] asks once for each job), so the photo is asked
+    /// for again when it comes back on screen. None of it takes a photo something asked a
+    /// thumbnail of in this frame or the last ([`Self::thumb_asked`]), its queued job included:
+    /// the Print dialog's cells draw after the grid, which trims, and a cell whose job went would
+    /// build and ask for a new one every frame.
+    pub fn evict_thumbs(&mut self, keep: &std::collections::HashSet<PhotoId>) {
+        self.evict_thumbs_within(keep, self.thumb_budget());
+    }
+
+    /// Note that something shows `id`'s thumbnail (every caller of `grid::request_thumb`).
+    pub fn thumb_asked(&mut self, id: PhotoId) {
+        self.thumbs_asked.insert(id);
+    }
+
+    /// A frame was drawn: what was asked for in it is the frame before's now. The host's UI pass
+    /// calls this once it is laid out for good. [`Self::poll`] doesn't: it also runs on the logic
+    /// ticks of a hidden window, where no view draws, and counting those would age the asks away
+    /// before the first frame drawn after the window comes back.
+    pub fn frame_drawn(&mut self) {
+        std::mem::swap(&mut self.thumbs_asked, &mut self.thumbs_asked_last);
+        self.thumbs_asked.clear();
+    }
+
+    /// [`Self::evict_thumbs`] with the bytes the thumbnails may hold given (the tests ask for 0:
+    /// every picture nothing shows goes).
+    pub(crate) fn evict_thumbs_within(&mut self, keep: &std::collections::HashSet<PhotoId>, max_bytes: usize) {
+        // (a photo something asked a thumbnail of in this frame or the last stays too: its job, its
+        // picture and its failure)
+        let (asked, last) = (std::mem::take(&mut self.thumbs_asked), std::mem::take(&mut self.thumbs_asked_last));
+        let second_grid = std::mem::take(&mut self.second_grid);
+        let shown = |id: &PhotoId| keep.contains(id) || second_grid.contains(id) || asked.contains(id) || last.contains(id);
+        self.thumb_inputs.retain(|id, _| shown(id));
         let dropped = self.pool.reprioritize(|s, p| match s {
-            Slot::Thumb(id) | Slot::ThumbQuick(id) if !keep.contains(id) && p <= 11 => None,
+            Slot::Thumb(id) | Slot::ThumbQuick(id) if !shown(id) && p <= 11 => None,
             _ => Some(p),
         });
         for s in dropped {
@@ -2597,7 +2891,7 @@ impl Renderer {
         let requests = &mut self.requests;
         let pending = &mut self.pending;
         self.queue.retain(|q| match q.slot {
-            Slot::Thumb(id) if !keep.contains(&id) && q.priority <= 10 => {
+            Slot::Thumb(id) if !shown(&id) && q.priority <= 10 => {
                 pending.remove(&q.slot);
                 gone.push((q.slot, requests.remove(&q.slot)));
                 false
@@ -2607,16 +2901,101 @@ impl Renderer {
         for (s, request) in gone {
             self.decided(|| abandoned_line(s, request.as_ref(), "scrolled out of view before it started"));
         }
-        let thumbs = self.thumb_textures();
-        if thumbs <= max {
+        if self.thumb_bytes() > max_bytes {
+            self.textures.retain(|s, _| !matches!(s, Slot::Thumb(id) | Slot::ThumbQuick(id) if !shown(id)));
+            // (a failure still remembered keeps its note: `request_quick` decides from the note
+            // alone, so the unreadable file would be decoded again when its photo comes back)
+            let failed = &self.failed;
+            self.quick_tried.retain(|s, k| !matches!(s, Slot::ThumbQuick(id) if !shown(id)) || failed.get(s).map(|f| f.0) == Some(*k));
+        }
+        // A failure is remembered so that the grid, which asks every frame, doesn't send the same
+        // unreadable file back to the decoder: the cells on screen keep theirs. A stand-in is asked
+        // for once for each job (`quick_tried`), so the note goes with its failure: left behind, it
+        // would keep the photo from being asked for again, with no failure left to say why. The
+        // thumbnail's failure takes the stand-in's note too ([`Self::forget_quick_note`] says why).
+        if self.failed_thumbs() > MAX_FAILED_THUMBS {
+            let (quick_tried, pending) = (&mut self.quick_tried, &self.pending);
+            self.failed.retain(|s, f| {
+                let forget = matches!(s, Slot::Thumb(id) | Slot::ThumbQuick(id) if !shown(id));
+                if forget && quick_tried.get(s) == Some(&f.0) {
+                    quick_tried.remove(s);
+                }
+                if let Slot::Thumb(id) = s
+                    && forget
+                    && !pending.contains_key(&Slot::ThumbQuick(*id))
+                {
+                    quick_tried.remove(&Slot::ThumbQuick(*id));
+                }
+                !forget
+            });
+            let failed = &self.failed;
+            self.thumb_failed_at.retain(|id, _| failed.contains_key(&Slot::Thumb(*id)) || failed.contains_key(&Slot::ThumbQuick(*id)));
+            if !self.missing_failed.is_empty() {
+                let failed_photos: std::collections::HashSet<_> = failed.values().map(|f| f.3).collect();
+                self.missing_failed.retain(|id| failed_photos.contains(id));
+            }
+        }
+        let (textures, pending, failed) = (&self.textures, &self.pending, &self.failed);
+        self.embedded_thumbs.retain(|id, _| {
+            let slot = Slot::ThumbQuick(*id);
+            shown(id) || textures.contains_key(&slot) || pending.contains_key(&slot) || failed.contains_key(&slot)
+        });
+        self.second_grid = second_grid;
+        self.thumbs_asked = asked;
+        self.thumbs_asked_last = last;
+    }
+
+    /// Log a failed render as a warning. Thumbnails share a limit ([`WarnLimit`]): a folder whose
+    /// files can't be read fails a thumbnail per cell, and the log keeps the first ones and one a
+    /// second after them. The failures held back are still logged at debug level
+    /// ([`Self::decided`]), and the next warning says how many there were ([`Self::warn_held_back`]
+    /// when none comes). A view the person is looking at (the loupe, Compare, a slide) always warns.
+    fn warn_failure(&mut self, slot: Slot, message: String) {
+        let mut held_back = 0;
+        if matches!(slot, Slot::Thumb(_) | Slot::ThumbQuick(_)) {
+            match self.thumb_warnings.admit(crate::monotonic_ms()) {
+                Admit::Warn { held_back: n } => held_back = n,
+                Admit::Held => {
+                    self.decided(|| format!("{message} (not a warning: the log has its share of thumbnail failures)"));
+                    return;
+                }
+            }
+        }
+        let message = if held_back > 0 {
+            format!("{message} (thumbnail failures not logged since the last warning: {held_back}; LIGHTCRAFT_LOG=debug logs each one)")
+        } else {
+            message
+        };
+        self.log_warning(message);
+    }
+
+    /// Once the thumbnail failures stop (an interval with none) after some went unlogged, say how
+    /// many: the next warning would have, and none comes. The host calls [`Self::poll`] every
+    /// frame. Wake it at the end of the interval if the window would otherwise idle.
+    fn warn_held_back(&mut self, ctx: &egui::Context) {
+        if self.thumb_warnings.held_back == 0 {
             return;
         }
-        self.textures.retain(|s, _| !matches!(s, Slot::Thumb(id) | Slot::ThumbQuick(id) if !keep.contains(id)));
-        self.quick_tried.retain(|s, _| !matches!(s, Slot::ThumbQuick(id) if !keep.contains(id)));
+        let now = crate::monotonic_ms();
+        if let Some(held_back) = self.thumb_warnings.settle(now) {
+            self.log_warning(format!("thumbnail failures not logged since the last warning: {held_back}; LIGHTCRAFT_LOG=debug logs each one"));
+        } else if let Some(last) = self.thumb_warnings.at_ms
+            && now.is_finite()
+        {
+            let remaining = FAILURE_WARN_INTERVAL_MS - (now - last).max(0.0);
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(remaining / 1000.0));
+        }
+    }
+
+    fn log_warning(&mut self, message: String) {
+        #[cfg(test)]
+        self.failure_messages.push(message.clone());
+        log::warn!("{message}");
     }
 
     /// Log a render decision at debug level: each request, and how it ended when it ended without
-    /// a picture or a failure (failures stay warnings). One "requested" line per request tells a
+    /// a picture or a failure (failures stay warnings, but the thumbnail failures past the log's
+    /// share, see [`WarnLimit`], are lines here). One "requested" line per request tells a
     /// file asked for 37 times from one asked once and failing inside (issue #2682). `line` is only
     /// built when the log takes debug lines (`LIGHTCRAFT_LOG=debug`, or
     /// `RUST_LOG=lightcraft_ui_egui::render=debug`), so the grid's requests cost nothing more otherwise.
@@ -2771,45 +3150,120 @@ fn lab_and_plot_results_follow_the_frame_and_fail_on_their_own() {
 }
 
 #[cfg(test)]
+mod thumbnail_memory_tests;
+
+#[cfg(test)]
 mod stage_budget_tests {
     use super::*;
 
     const MB: usize = 1 << 20;
 
-    // Given a zoomed view showing a window, the app idling does not free the GPU copy of the
-    // original the next window is cut from; once the windows are gone the idle trim runs again
+    #[cfg(not(target_arch = "wasm32"))]
+    fn idle_test_texture(ctx: &egui::Context) -> Tex {
+        let tex = ctx.load_texture("photo", egui::ColorImage::filled([8, 8], egui::Color32::GRAY), Default::default());
+        Tex {
+            look: None,
+            key: 1,
+            photo: PhotoId(1),
+            tex,
+            native: None,
+            size: [8, 8],
+            histogram: None,
+            ms: 0.0,
+            quick: None,
+            full_res: false,
+            first_pixel: Some(egui::Color32::GRAY),
+            pixels: None,
+            slide_photo: None,
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn populated_stage_cache() -> Arc<StageCache> {
+        let cache = Arc::new(StageCache::default());
+        cache.keep_source(Some(Arc::new(lightcraft_raster::Rgb32f::new(8, 8))));
+        cache
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn a_zoomed_view_is_not_trimmed_while_idle() {
+    fn idle_trims_the_pool_then_the_stages_while_keeping_the_photo() {
         let ctx = egui::Context::default();
         let mut r = Renderer::default();
-        let tex = ctx.load_texture("window", egui::ColorImage::new([1, 1], vec![egui::Color32::BLACK]), Default::default());
-        r.textures.insert(
-            Slot::Region,
-            Tex {
-                look: None,
-                key: 1,
-                photo: PhotoId(1),
-                tex,
-                native: None,
-                size: [1, 1],
-                histogram: None,
-                ms: 0.0,
-                quick: None,
-                full_res: false,
-                first_pixel: None,
-                pixels: None,
-                slide_photo: None,
-            },
-        );
-        let long_ago = std::time::Instant::now().checked_sub(IDLE_TRIM * 2).unwrap();
-        r.idle = Some((long_ago, false));
-        r.trim_when_idle(&ctx);
-        assert_eq!(r.idle, None, "a zoomed view is not idle");
-        r.release(Slot::Region);
-        r.idle = Some((long_ago, false));
-        r.trim_when_idle(&ctx);
-        assert_eq!(r.idle, Some((long_ago, true)), "trimmed once the window is gone");
+        let mut view = idle_test_texture(&ctx);
+        view.native = Some(egui::TextureId::User(7));
+        let (id, key) = (view.id(), view.key);
+        r.textures.insert(Slot::Main, view);
+        r.stages.insert(Slot::Main, populated_stage_cache());
+        r.stages.insert(Slot::Hover, populated_stage_cache());
+        r.stages.insert(Slot::Before, Arc::default());
+
+        let start = Instant::now();
+        assert_eq!(r.trim_when_idle(start), Some(IDLE_TRIM));
+        assert_eq!(r.trim_when_idle(start + IDLE_TRIM), Some(IDLE_STAGE_TRIM - IDLE_TRIM));
+        assert_eq!(r.stages_trimmed, 0, "the pool trim leaves the stages warm");
+        assert!(r.stages[&Slot::Main].bytes() > 0);
+
+        assert_eq!(r.trim_when_idle(start + IDLE_STAGE_TRIM), None, "the stage trim needs no further wake");
+        assert!(r.stages.values().all(|cache| cache.bytes() == 0));
+        assert_eq!(r.stages_trimmed, 2, "only populated caches were trimmed");
+        assert_eq!(r.textures[&Slot::Main].id(), id);
+        assert_eq!(r.wanted(Slot::Main), Some(key));
+        assert_eq!(r.trim_when_idle(start + IDLE_STAGE_TRIM + IDLE_TRIM), None);
+        assert_eq!(r.stages_trimmed, 2);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn work_finished_between_idle_checks_restarts_the_idle_period() {
+        use lightcraft_engine::slide_title::Title;
+
+        let ctx = egui::Context::default();
+        let mut session = Session::new();
+        let mut r = Renderer { pool: JobPool::new(0), ..Default::default() };
+        r.stages.insert(Slot::Main, populated_stage_cache());
+        let start = Instant::now();
+        let _ = r.trim_when_idle(start);
+        let _ = r.trim_when_idle(start + IDLE_TRIM);
+
+        r.request_title(Slot::SlidePreview, session.title_compose(Title::Intro, 8, 8), 1);
+        assert_eq!(r.pool.run_inline(1), 1);
+        assert!(r.collect(&ctx, &mut session, 0.0));
+        assert!(r.pending.is_empty());
+
+        let restart = start + IDLE_STAGE_TRIM;
+        assert_eq!(r.trim_when_idle(restart), Some(IDLE_TRIM));
+        assert!(r.stages[&Slot::Main].bytes() > 0);
+        assert_eq!(r.trim_when_idle(restart + IDLE_STAGE_TRIM), None);
+        assert_eq!(r.stages_trimmed, 1);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn pending_work_and_zoom_windows_protect_stages() {
+        let ctx = egui::Context::default();
+        let mut r = Renderer::default();
+        r.stages.insert(Slot::Main, populated_stage_cache());
+        let mut now = Instant::now();
+
+        let _ = r.trim_when_idle(now);
+        r.pending.insert(Slot::Main, (1, 1));
+        now += IDLE_STAGE_TRIM;
+        assert_eq!(r.trim_when_idle(now), None);
+        assert!(r.stages[&Slot::Main].bytes() > 0);
+        r.pending.remove(&Slot::Main);
+
+        for slot in [Slot::Region, Slot::RegionBefore, Slot::CompareRegion(1)] {
+            assert_eq!(r.trim_when_idle(now), Some(IDLE_TRIM));
+            r.textures.insert(slot, idle_test_texture(&ctx));
+            now += IDLE_STAGE_TRIM;
+            assert_eq!(r.trim_when_idle(now), None, "{slot:?} protects the zoom source");
+            assert!(r.stages[&Slot::Main].bytes() > 0);
+            r.release(slot);
+        }
+        assert_eq!(r.trim_when_idle(now), Some(IDLE_TRIM));
+        assert_eq!(r.trim_when_idle(now + IDLE_STAGE_TRIM), None);
+        assert_eq!(r.stages_trimmed, 1);
     }
 
     // Given views drawn from GPU-resident frames, freeing those frames (the screen can't show one any more) drops
@@ -2848,12 +3302,12 @@ mod stage_budget_tests {
     #[test]
     fn a_view_switching_to_a_gpu_texture_drops_its_pixel_image() {
         let ctx = egui::Context::default();
-        let image = egui::ColorImage::new([64, 48], vec![egui::Color32::GRAY; 64 * 48]);
+        let image = Arc::new(egui::ColorImage::filled([64, 48], egui::Color32::GRAY));
         let mut t = Tex {
             look: None,
             key: 1,
             photo: PhotoId(1),
-            tex: ctx.load_texture("main", image, Default::default()),
+            tex: ctx.load_texture("main", image.clone(), Default::default()),
             native: None,
             size: [64, 48],
             histogram: None,
@@ -2861,7 +3315,7 @@ mod stage_budget_tests {
             quick: None,
             full_res: false,
             first_pixel: None,
-            pixels: Some(std::sync::Arc::new(egui::ColorImage::new([1, 1], vec![egui::Color32::BLACK]))),
+            pixels: Some(RetainedPixels::Shared(image)),
             slide_photo: None,
         };
         t.show_native(egui::TextureId::User(7));
