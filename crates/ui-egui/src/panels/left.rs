@@ -53,6 +53,9 @@ pub(crate) use sections::{PlacedSection, adopt_drags, with_visible_right};
 pub(crate) fn sidebar_visible_right(ctx: &egui::Context) -> f32 {
     sections::visible_right_of(ctx)
 }
+/// The sidebar's Missing Photos count and its frame requests, drawn alone: a test reads what the sidebar asks for.
+#[cfg(test)]
+pub(crate) use sections::missing_count as draw_missing_count;
 #[cfg(test)]
 pub(crate) use sections::section_drop_before;
 use sections::{SECTION_GAP, missing_count, pinned_header, section, section_drag, sidebar_title};

@@ -382,15 +382,23 @@ fn an_idle_app_still_asks_for_a_frame_by_the_time_the_next_sweep_is_due() {
     // (the card scan asks for a frame every few seconds while this is on, which would hide the gap)
     h.app.session.import_defaults.show_on_card = false;
     assert!(h.step_until(T, |h| h.app.session.media.availability.sweeping() == 0 && h.app.session.media.availability.pending() == 0));
-    // frames until nothing else asks for one within a few seconds (the renderer's idle trim does, once, for 3 s)
-    let t0 = std::time::Instant::now();
-    h.step();
-    while h.view.repaint_after < Duration::from_secs(10) && t0.elapsed() < T {
-        std::thread::sleep(Duration::from_millis(50));
-        h.step();
+    // The sidebar alone, drawn in a frame of its own: the other panels' pumps (AI Defringe, the renderer's idle trim)
+    // ask to come back every few seconds in their own right, and the whole app's request is the soonest of them all.
+    let mut sidebar = crate::headless::HeadlessView::new();
+    let app = &mut h.app;
+    // (a view's first frames ask for more to lay out, whatever is drawn: draw until it settles)
+    for i in 0..8 {
+        let raw = crate::headless::HeadlessView::raw_input(egui::vec2(1400.0, 900.0), 1.0, h.time + f64::from(i) / 60.0, vec![]);
+        sidebar.run(raw, |ui| {
+            crate::panels::left::draw_missing_count(app, ui);
+        });
+        if !sidebar.repaint_after.is_zero() {
+            break;
+        }
     }
-    assert!(h.view.repaint_after >= Duration::from_secs(10), "frames were still asked for every few seconds after {T:?}: {:?}", h.view.repaint_after);
-    assert!(h.view.repaint_after <= Duration::from_secs(300), "no frame was asked for within the sweep interval: {:?}", h.view.repaint_after);
+    let asked = sidebar.repaint_after;
+    assert!(asked >= Duration::from_secs(10), "the sidebar asked for frames every few seconds when idle: {asked:?}");
+    assert!(asked <= Duration::from_secs(300), "the sidebar asked for no frame within the sweep interval: {asked:?}");
 }
 
 /// A host that settles before it reads rows or takes a picture (a snapshot script's `ui.settle`) gets the Missing

@@ -573,7 +573,7 @@ const TITLE_HEIGHT: f32 = 44.0;
 /// While this panel is drawn, every file is checked when the library opens and every few minutes,
 /// one at a time on a thread of their own; the files of photos that come in are checked as they do. On a network
 /// share that is one stream of checks, never a pass over the library per edit.
-pub(super) fn missing_count(app: &mut LightcraftApp, ui: &mut egui::Ui) -> (usize, bool) {
+pub(crate) fn missing_count(app: &mut LightcraftApp, ui: &mut egui::Ui) -> (usize, bool) {
     let (library, now) = (app.session.library_generation(), app.tick_now());
     let s = &app.session;
     // the count first: it notes the photos that changed unfollowed, which makes a check of every file due now
