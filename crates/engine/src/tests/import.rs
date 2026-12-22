@@ -8586,3 +8586,53 @@ fn convert_to_dng_replaces_source_facts_without_reusing_old_sensor_proxies() {
         assert_eq!(std::fs::read(&raw).unwrap(), input);
     }
 }
+
+#[test]
+fn overlapping_roots_list_each_folder_once_in_either_order() {
+    let dir = temp_dir("overlapping-roots");
+    let child = nested(&dir, 1);
+    std::fs::write(child.join("notes.txt"), "x").unwrap();
+    let mut paths = [dir.to_string_lossy().into_owned(), child.to_string_lossy().into_owned()];
+    for _ in 0..2 {
+        let report = crate::import::expand_report(&paths, None, Default::default());
+        assert_eq!(report.unsupported, 1, "one listing of the child: {paths:?}");
+        paths.reverse();
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn overlapping_roots_keep_a_depth_limited_child_eligible() {
+    let dir = temp_dir("overlapping-depth");
+    let child = nested(&dir, 1);
+    let photo = child.join("photo.png");
+    write_png(&photo, 1);
+    let paths = [dir.to_string_lossy().into_owned(), child.to_string_lossy().into_owned()];
+    let limits = crate::walk::Limits { max_depth: 1, max_entries: 10 };
+    let (files, truncated) = crate::import::expand_within(&paths, None, limits);
+    assert!(truncated);
+    assert_eq!(files, [photo.to_string_lossy()]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn overlapping_preset_paths_keep_repeated_missing_files_once() {
+    let missing = temp_dir("missing-preset").join("absent.xmp").to_string_lossy().into_owned();
+    assert_eq!(crate::presets::expand_preset_paths(&[missing.clone(), missing.clone()]), [missing]);
+}
+
+#[cfg(unix)]
+#[test]
+fn overlapping_preset_file_and_folder_use_the_first_spelling() {
+    let dir = temp_dir("preset-alias");
+    let real = nested(&dir, 1);
+    let alias = dir.join("alias");
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+    let file = real.join("look.xmp");
+    std::fs::write(&file, b"").unwrap();
+    let mut paths = [alias.to_string_lossy().into_owned(), file.to_string_lossy().into_owned()];
+    assert_eq!(crate::presets::expand_preset_paths(&paths), [alias.join("look.xmp").to_string_lossy()]);
+    paths.reverse();
+    assert_eq!(crate::presets::expand_preset_paths(&paths), [file.to_string_lossy()]);
+    std::fs::remove_dir_all(dir).unwrap();
+}

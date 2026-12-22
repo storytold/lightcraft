@@ -124,7 +124,7 @@ fn settled_time(dir: &Path) -> Option<std::time::SystemTime> {
 /// ([`Walked::unreadable`]), as are inaccessible links ([`Walked::inaccessible`]) and the files
 /// `keep` refuses ([`Walked::skipped`]).
 pub fn files_in(root: &Path, library: Option<&Path>, limits: Limits, keep: impl FnMut(&Path) -> bool) -> Walked {
-    walk(root, library, limits, keep, |_| true, None, None)
+    walk(root, library, limits, keep, |_| true, Default::default())
 }
 
 /// A library folder as a walk compares folders with it: as named and as resolved on disk.
@@ -302,56 +302,58 @@ pub fn files_in_entering(
     keep: impl FnMut(&Path) -> bool,
     enter: impl FnMut(&Path) -> bool,
 ) -> Walked {
-    walk(root, library, limits, keep, enter, None, None)
+    walk(root, library, limits, keep, enter, Default::default())
 }
 
 /// [`files_in`], handing the listing of every folder it reads to `note`: who walks a folder to
 /// find its files has, with that, the answer to "is this name there" for everything in it, and
 /// need not ask the disk again (a round trip for each name on a network share).
 pub fn files_in_noting(root: &Path, library: Option<&Path>, limits: Limits, keep: impl FnMut(&Path) -> bool, note: NoteFolder) -> Walked {
-    walk(root, library, limits, keep, |_| true, Some((note, false)), None)
-}
-
-/// Like [`files_in_noting`], but some regular files are needed only in the
-/// listing. Never put them into the import queue or ask for their attributes.
-/// Directories and links must still pass the normal traversal checks.
-pub(crate) fn files_in_noting_except(
-    root: &Path,
-    library: Option<&Path>,
-    limits: Limits,
-    keep: impl FnMut(&Path) -> bool,
-    note: NoteFolder,
-    list_only: &dyn Fn(&Path) -> bool,
-) -> Walked {
-    walk(root, library, limits, keep, |_| true, Some((note, false)), Some(list_only))
+    walk(root, library, limits, keep, |_| true, WalkOptions { note: Some((note, false)), ..Default::default() })
 }
 
 /// [`files_in_noting`], also reading each folder's modification time (before it is listed; a round
 /// trip on a network share) and handing it over when it is old enough to show a later change.
 pub fn files_in_noting_timed(root: &Path, library: Option<&Path>, limits: Limits, keep: impl FnMut(&Path) -> bool, note: NoteFolder) -> Walked {
-    walk(root, library, limits, keep, |_| true, Some((note, true)), None)
+    walk(root, library, limits, keep, |_| true, WalkOptions { note: Some((note, true)), ..Default::default() })
 }
 
-fn walk(
+/// Explicit files also eligible for discovery, indexed by resolved folder and entry name.
+pub(crate) type NamedFiles = std::collections::HashMap<PathBuf, FileNames>;
+type FileNames = std::collections::HashMap<std::ffi::OsString, bool>;
+
+/// Mark an explicitly requested file when either its folder or the file itself comes first.
+pub(crate) fn already_named(files: &mut FileNames, path: &Path) -> bool {
+    path.file_name().and_then(|name| files.get_mut(name)).is_some_and(|seen| std::mem::replace(seen, true))
+}
+
+#[derive(Default)]
+pub(crate) struct WalkOptions<'a> {
+    pub note: Option<(NoteFolder<'a>, bool)>,
+    /// Known regular files needed only in the listing (Fast sync).
+    pub list_only: Option<&'a dyn Fn(&Path) -> bool>,
+    /// Folders already listed in this import, shared across overlapping roots.
+    pub visited: Option<&'a mut HashSet<PathBuf>>,
+    pub named: Option<&'a mut NamedFiles>,
+}
+
+pub(crate) fn walk(
     root: &Path,
     library: Option<&Path>,
     limits: Limits,
     mut keep: impl FnMut(&Path) -> bool,
     mut enter: impl FnMut(&Path) -> bool,
-    mut note: Option<(NoteFolder, bool)>,
-    list_only: Option<&dyn Fn(&Path) -> bool>,
+    WalkOptions { mut note, list_only, mut visited, mut named }: WalkOptions,
 ) -> Walked {
     let mut out = Walked::default();
     // canonical folders reached through a link, so a link loop is walked at most once
-    let mut linked: HashSet<PathBuf> = HashSet::new();
-    if let Ok(c) = std::fs::canonicalize(root) {
-        linked.insert(c);
-    }
+    let resolved = std::fs::canonicalize(root).ok();
+    let mut linked: HashSet<_> = resolved.iter().cloned().collect();
     // (resolved once: every folder of the walk is compared with it, aliases to it included)
     let library = library.map(LibraryFolder::new);
-    // (path, depth of the folder it is in, is a folder); popped in path order
-    let mut stack: Vec<(PathBuf, usize, bool)> = vec![(root.to_path_buf(), 0, true)];
-    while let Some((path, depth, is_dir)) = stack.pop() {
+    // Derive ordinary subfolder identities from their parent without another disk lookup.
+    let mut stack = vec![(root.to_path_buf(), 0usize, true, resolved)];
+    while let Some((path, depth, is_dir, resolved)) = stack.pop() {
         if !is_dir {
             if keep(&path) {
                 out.files.push(path);
@@ -363,6 +365,11 @@ fn walk(
         if library.as_ref().is_some_and(|l| l.keeps_out(&path)) {
             continue;
         }
+        if let (Some(seen), Some(dir)) = (&visited, &resolved)
+            && seen.contains(dir)
+        {
+            continue;
+        }
         if depth >= limits.max_depth {
             out.truncated = true;
             continue;
@@ -372,7 +379,8 @@ fn walk(
             out.unreadable = out.unreadable.saturating_add(1);
             continue;
         };
-        let mut children: Vec<(PathBuf, bool)> = Vec::new();
+        let mut children = Vec::new();
+        let mut explicit = named.as_mut().and_then(|files| files.get_mut(resolved.as_ref()?));
         // (the folder's listing, for who asked for it; all of it unless something below says otherwise)
         let mut listed = note.is_some().then(Vec::new);
         let mut complete = true;
@@ -420,6 +428,7 @@ fn walk(
                 continue;
             }
             let Ok(ft) = ft else { continue };
+            let mut child = None;
             let dir = if ft.is_symlink() {
                 if library.as_ref().is_some_and(|l| l.keeps_file_out(&p)) {
                     continue;
@@ -433,6 +442,7 @@ fn walk(
                             continue;
                         }
                         let Ok(c) = std::fs::canonicalize(&p) else { continue };
+                        child = visited.as_ref().map(|_| c.clone());
                         if !linked.insert(c) {
                             continue;
                         }
@@ -450,20 +460,34 @@ fn walk(
                 if !enter(&p) {
                     continue;
                 }
+                child = resolved.as_ref().filter(|_| visited.is_some()).map(|dir| dir.join(e.file_name()));
                 true
             } else {
                 false
             };
-            children.push((p, dir));
+            if !dir
+                && let Some(files) = explicit.as_mut()
+                && already_named(files, &p)
+            {
+                continue;
+            }
+            children.push((p, dir, child));
         }
         if let (Some((note, _)), Some(listed)) = (note.as_mut(), listed)
             && !note(&path, listed, complete, modified)
         {
             break;
         }
+        // A later explicit root still gets its own budget if this listing was cut short.
+        if complete
+            && let (Some(seen), Some(dir)) = (&mut visited, resolved)
+            && seen.len() < limits.max_entries
+        {
+            seen.insert(dir);
+        }
         children.sort();
         let below = depth.saturating_add(1);
-        stack.extend(children.into_iter().rev().map(|(p, d)| (p, below, d)));
+        stack.extend(children.into_iter().rev().map(|(p, d, child)| (p, below, d, child)));
     }
     out
 }

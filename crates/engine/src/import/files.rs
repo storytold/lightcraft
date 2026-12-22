@@ -94,7 +94,7 @@ pub(crate) fn expand_noting(
 
 /// What expanding import sources found, and what the walks left out ([`expand_report`]), so a
 /// review can say that it did not see everything.
-/// Skip counts add up over the sources, so a folder named twice (or inside another source) counts twice.
+/// Overlapping sources share folder listings, so their skipped files count once.
 #[derive(Clone, Debug, Default)]
 pub struct Expansion {
     /// Supported files, folders walked recursively and deduplicated by path, in walk order.
@@ -156,6 +156,7 @@ fn expand_filtered(
     known: Option<&std::collections::HashSet<&Path>>,
 ) -> Expansion {
     let mut out = Expansion::default();
+    let mut visited = std::collections::HashSet::new();
     for p in paths {
         let p = Path::new(p);
         // (the library's folder itself is walked too: the walk stays out of its data folders)
@@ -169,14 +170,14 @@ fn expand_filtered(
                 }
                 keep
             };
-            let w = match (note.as_mut(), known) {
-                (Some(note), _) if timed => crate::walk::files_in_noting_timed(p, skip, limits, keep, &mut **note),
-                (Some(note), Some(paths)) => {
-                    crate::walk::files_in_noting_except(p, skip, limits, keep, &mut **note, &|f| paths.contains(f) || is_xmp_sidecar(f))
-                }
-                (Some(note), None) => crate::walk::files_in_noting(p, skip, limits, keep, &mut **note),
-                (None, _) => crate::walk::files_in(p, skip, limits, keep),
+            let list_only = |f: &Path| known.is_some_and(|paths| paths.contains(f)) || is_xmp_sidecar(f);
+            let options = crate::walk::WalkOptions {
+                note: note.as_mut().map(|n| (&mut **n as crate::walk::NoteFolder, timed)),
+                list_only: (known.is_some() && !timed).then_some(&list_only),
+                visited: (paths.len() > 1).then_some(&mut visited),
+                named: None,
             };
+            let w = crate::walk::walk(p, skip, limits, keep, |_| true, options);
             if w.truncated {
                 log::warn!(
                     "import: stopped looking in {} after {} entries (limits: {} entries, {} folder levels)",
