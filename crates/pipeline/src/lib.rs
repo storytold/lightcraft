@@ -1299,7 +1299,11 @@ fn representative_colors(mut points: Vec<[f64; 3]>, near: Covered<'_>, max: usiz
         if n == 0.0 {
             break;
         }
-        found.colors.push(sum.map(|v| v / n));
+        // (a group's mean can land within what a sample covers, though no member does)
+        let mean = sum.map(|v| v / n);
+        if !near.colors.iter().any(|s| dist(&mean, s) <= covered) {
+            found.colors.push(mean);
+        }
     }
     found
 }
