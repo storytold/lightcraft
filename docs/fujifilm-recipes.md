@@ -36,8 +36,9 @@ refreshes corrected recipe labels when the file bytes are unchanged. Older
 eligible photos, including DNGs with no recorded camera name, are read on a
 worker when Info needs them. Opening Info does not change the library. The cache
 key identifies the library and file. Relink and Convert to DNG refresh or
-invalidate the recipe, and undo restores it. Redo of a relink discards the stored
-recipe so Info can check a replacement at the same path. A synchronous Find
+invalidate the recipe, and undo restores it. Redo of Relink or Find Missing
+discards cached answers so Info can check a replacement at the same path,
+even when the previous camera was a different make. A synchronous Find
 Missing search retains a recipe only after verifying the current
 file hash. A submitted/background search plan invalidates it so whole-file hash
 reads do not block the UI; Info can then read it again on a worker.

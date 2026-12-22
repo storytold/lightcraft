@@ -246,6 +246,10 @@ pub struct Meta {
     /// Older catalogs leave this false, and the Info panel may then read the file off the UI thread.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fuji_recipe_known: bool,
+    /// After a path is restored without probing, the recorded camera may belong
+    /// to different bytes. Allow a bounded recipe read despite that camera.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fuji_recipe_recheck: bool,
 }
 
 impl Meta {

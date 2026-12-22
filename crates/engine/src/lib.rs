@@ -1952,9 +1952,9 @@ impl Session {
         })
     }
 
-    /// Whether the next Redo restores an ordinary photo relink without a new probe.
+    /// Whether the next Redo restores paths from Relink or Find Missing without a new probe.
     pub fn redo_is_relink(&self) -> bool {
-        self.redo.last().is_some_and(|entry| entry.label == cmd::missing::RELINK_LABEL)
+        self.redo.last().is_some_and(|entry| matches!(entry.label.as_str(), cmd::missing::RELINK_LABEL | cmd::missing::FIND_LABEL))
     }
 
     pub fn redo_step(&mut self) -> Result<String> {
@@ -1998,10 +1998,11 @@ impl Session {
     }
 
     fn redo_checked_step(&mut self, fs: &dyn rename::MoveFs) -> Result<String> {
-        let relink = self.redo_is_relink();
         let mut e = self.redo.pop().ok_or_else(|| EngineError::Other("nothing to redo".into()))?;
-        if relink {
-            e.op = cmd::missing::redo_relink(&self.catalog, e.op);
+        match e.label.as_str() {
+            cmd::missing::RELINK_LABEL => e.op = cmd::missing::redo_relink(&self.catalog, e.op),
+            cmd::missing::FIND_LABEL => cmd::missing::redo_find(&self.catalog, &mut e.op),
+            _ => {}
         }
         let album_order = self.album_removal_order(&e.op);
         // Finish the drag with its original Auto Sync selection. A new edit

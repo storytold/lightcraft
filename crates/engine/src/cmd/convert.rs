@@ -782,6 +782,7 @@ pub(crate) fn adopt_fuji_recipe(meta: &mut lightcraft_catalog::Meta, fresh: &lig
     }
     meta.fuji_recipe.clone_from(&fresh.fuji_recipe);
     meta.fuji_recipe_known = true;
+    meta.fuji_recipe_recheck = false;
     true
 }
 
@@ -812,6 +813,7 @@ pub(crate) fn render_metadata_changed(old: &lightcraft_catalog::Meta, new: &ligh
         || old.serial_number != new.serial_number
         || old.focus != new.focus
         || old.fuji_recipe_known != new.fuji_recipe_known
+        || old.fuji_recipe_recheck != new.fuji_recipe_recheck
         || old.fuji_recipe != new.fuji_recipe
 }
 

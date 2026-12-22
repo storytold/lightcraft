@@ -409,7 +409,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let lightcraft_catalog::Source::File { path } = &ph.source else {
                 return Ok(json!({"present": false}));
             };
-            if !lightcraft_meta::might_hold_fuji_recipe(&ph.meta.camera, &ph.format, &ph.file_name) {
+            if !ph.meta.fuji_recipe_recheck && !lightcraft_meta::might_hold_fuji_recipe(&ph.meta.camera, &ph.format, &ph.file_name) {
                 return Ok(json!({"present": false}));
             }
             let recipe = if let Some(read) = &s.media.file_bytes {

@@ -98,7 +98,7 @@
 //! | 25 | film stock, film camera and film lens (#5897) | `Meta.film_stock`, `Meta.film_camera`, `Meta.film_lens` |
 //! | 26 | Custom Order of an album's photos | `Op::SetAlbumPhotoOrder`, `Album.photo_order` |
 //! | 27 | raw duplicate detection after conversion | `Photo.dng_origin`, `Op::SetDngOrigin` |
-//! | 28 | Fujifilm film recipe kept on the photo | `Meta.fuji_recipe`, `Meta.fuji_recipe_known` |
+//! | 28 | Fujifilm film recipe kept on the photo | `Meta.fuji_recipe`, `Meta.fuji_recipe_known`, `Meta.fuji_recipe_recheck` |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -793,7 +793,7 @@ fn has_film_notes(meta: &crate::Meta) -> bool {
 }
 
 fn has_fuji_recipe_metadata(meta: &crate::Meta) -> bool {
-    meta.fuji_recipe_known || meta.fuji_recipe.is_some()
+    meta.fuji_recipe_known || meta.fuji_recipe_recheck || meta.fuji_recipe.is_some()
 }
 
 /// Whether a smart album's filter tests a film field which a format-21 build ignores (it would match more photos).
@@ -1242,6 +1242,7 @@ impl Journal {
             }
             meta.fuji_recipe = None;
             meta.fuji_recipe_known = false;
+            meta.fuji_recipe_recheck = false;
         }
     }
 

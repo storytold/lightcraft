@@ -1035,6 +1035,62 @@ fn find_missing_keeps_a_recipe_only_when_the_bytes_match() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn find_missing_redo_invalidates_every_relinked_recipe() {
+    use lightcraft_catalog::{Op, Photo, Source};
+
+    let dir = super::TestDir::new("fuji-find-missing-redo");
+    let mut s = Session::new();
+    let recipe = lightcraft_meta::FujiRecipe {
+        rows: vec![lightcraft_meta::FujiRow { tag: 0x1401, label: "Film simulation".into(), value: "Classic Chrome".into() }],
+    };
+    let photos = [("recipe.jpg", Some(recipe)), ("no-recipe.jpg", None)].map(|(name, recipe)| {
+        let dest = dir.join(name);
+        let bytes = name.as_bytes();
+        std::fs::write(&dest, bytes).unwrap();
+        let source = Source::File { path: dir.join("old").join(name).to_string_lossy().into_owned() };
+        let mut photo = Photo::new(s.catalog.alloc_photo_id(), source, name, "JPEG", 48, 32, CLOCK);
+        photo.file_size = bytes.len() as u64;
+        photo.content_hash = Some(lightcraft_preview::hash_bytes(bytes).to_string());
+        photo.meta.camera = "FUJIFILM X-T5".into();
+        photo.meta.title = name.into();
+        photo.meta.fuji_recipe = recipe;
+        photo.meta.fuji_recipe_known = true;
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(photo.clone()) }).unwrap();
+        (photo, dest)
+    });
+
+    let result = s.execute("library.findMissing", &json!({"folder": dir.to_string_lossy()})).unwrap();
+    let found = result["found"].as_array().unwrap();
+    assert_eq!(found.len(), photos.len(), "{result}");
+    assert!(found.iter().all(|hit| hit["verified"] == true), "{result}");
+    for (original, dest) in &photos {
+        let photo = s.catalog.photo(original.id).unwrap();
+        assert_eq!(photo.library_file(), dest.to_str());
+        assert_eq!(photo.meta, original.meta);
+    }
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    for (original, dest) in &photos {
+        assert_eq!(s.catalog.photo(original.id).unwrap().source, original.source);
+        std::fs::write(dest, b"replacement bytes").unwrap();
+    }
+    s.execute("edit.redo", &json!({})).unwrap();
+    for (original, dest) in &photos {
+        let photo = s.catalog.photo(original.id).unwrap();
+        assert_eq!(photo.library_file(), dest.to_str());
+        assert!(photo.meta.fuji_recipe.is_none() && !photo.meta.fuji_recipe_known, "{}", original.file_name);
+        assert_eq!(photo.meta.title, original.meta.title);
+    }
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    for (original, _) in &photos {
+        let photo = s.catalog.photo(original.id).unwrap();
+        assert_eq!(photo.source, original.source);
+        assert_eq!(photo.meta, original.meta);
+    }
+}
+
 /// Submitted plans are only hints: invalidate recipes without blocking the UI on file reads.
 #[test]
 fn find_missing_submitted_plans_invalidate_recipes_without_io() {

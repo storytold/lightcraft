@@ -111,7 +111,7 @@ impl Recipes {
             self.wanted = None;
             return Plan::Hidden;
         };
-        if !lightcraft_meta::might_hold_fuji_recipe(&photo.meta.camera, &photo.format, &photo.file_name) {
+        if !photo.meta.fuji_recipe_recheck && !lightcraft_meta::might_hold_fuji_recipe(&photo.meta.camera, &photo.format, &photo.file_name) {
             self.wanted = None;
             return Plan::Hidden;
         }
@@ -325,6 +325,8 @@ mod tests {
         assert!(matches!(cache.plan(1, &dng, 0.0), Plan::Start(_)));
         dng.meta.camera = "NIKON Z 9".into();
         assert_eq!(cache.plan(1, &dng, 0.0), Plan::Hidden);
+        dng.meta.fuji_recipe_recheck = true;
+        assert!(matches!(cache.plan(1, &dng, 0.0), Plan::Start(_)));
         let mut nikon = photo(3, "C:/DSC_0001.NEF", "NEF");
         nikon.meta.camera = "NIKON Z 9".into();
         assert!(matches!(cache.plan(1, &nikon, 0.0), Plan::Hidden));
@@ -444,6 +446,35 @@ mod tests {
         assert!(app.recipes.finish(&busy, Ok(None), library, 1.0).is_none());
         let found = app.session.catalog.photo(id).unwrap();
         assert!(matches!(app.recipes.plan(library, found, 1.0), Plan::Start(k) if k == destination));
+    }
+
+    #[test]
+    fn find_missing_redo_discards_cached_and_pending_recipe_reads() {
+        use serde_json::json;
+
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
+        let old = photo(1, "old.jpg", "JPEG");
+        app.session.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(old.clone()) }).unwrap();
+        let library = app.session.library_generation();
+        app.run("library.findMissing", json!({"found": [{"id": old.id.0, "from": "old.jpg", "to": "found.jpg"}]})).unwrap();
+        let found = app.session.catalog.photo(old.id).unwrap();
+        let destination = key(library, found);
+        assert_eq!(app.recipes.plan(library, found, 0.0), Plan::Start(destination.clone()));
+        assert!(app.recipes.reserve(&destination));
+        app.recipes.finish(&destination, Ok(Some(recipe("Acros"))), library, 0.0);
+        assert!(matches!(app.recipes.plan(library, found, 0.0), Plan::Show(_)));
+
+        app.run("edit.undo", json!({})).unwrap();
+        let restored = app.session.catalog.photo(old.id).unwrap();
+        let source = key(library, &old);
+        assert_eq!(app.recipes.plan(library, restored, 1.0), Plan::Start(source.clone()));
+        assert!(app.recipes.reserve(&source));
+
+        app.run("edit.redo", json!({})).unwrap();
+        assert!(app.recipes.finish(&source, Ok(Some(recipe("Eterna"))), library, 2.0).is_none());
+        let found = app.session.catalog.photo(old.id).unwrap();
+        assert_eq!(app.recipes.plan(library, found, 2.0), Plan::Start(destination));
+        assert_eq!(app.recipes.plan(library, &old, 2.0), Plan::Start(source));
     }
 
     #[cfg(not(target_arch = "wasm32"))]

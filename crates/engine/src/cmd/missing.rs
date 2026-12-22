@@ -130,6 +130,47 @@ fn relink_recipe(ph: &Photo, meta: &mut Meta, info: Option<&ProbeInfo>) -> bool 
 }
 
 pub(crate) const RELINK_LABEL: &str = "Relink Photo";
+pub(crate) const FIND_LABEL: &str = "Find Missing Photos";
+
+/// The old camera cannot rule out a replacement JPEG, TIFF or DNG.
+fn invalidate_recipe(meta: &mut Meta, format: &str, name: &str) -> bool {
+    let recheck = !lightcraft_meta::might_hold_fuji_recipe(&meta.camera, format, name) && lightcraft_meta::might_hold_fuji_recipe("", format, name);
+    let changed = convert::forget_fuji_recipe(meta) || meta.fuji_recipe_recheck != recheck;
+    meta.fuji_recipe_recheck = recheck;
+    changed
+}
+
+/// A verified search need not have recorded a SetMeta. Redo cannot reuse its
+/// verification. Update the entire batch without reading each original.
+pub(crate) fn redo_find(cat: &Catalog, op: &mut Op) {
+    let Op::Batch { ops } = op else { return };
+    let mut targets = HashMap::new();
+    for op in ops.iter_mut() {
+        match op {
+            Op::Relink { id, file_name, .. } => {
+                targets.insert(*id, file_name.as_str());
+            }
+            Op::SetMeta { id, meta } => {
+                if let Some(name) = targets.remove(id)
+                    && let Some(photo) = cat.photo(*id)
+                {
+                    invalidate_recipe(meta, &photo.format, name);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut extra = Vec::new();
+    for (id, name) in targets {
+        if let Some(photo) = cat.photo(id) {
+            let mut meta = photo.meta.clone();
+            if invalidate_recipe(&mut meta, &photo.format, name) {
+                extra.push(Op::SetMeta { id, meta: Box::new(meta) });
+            }
+        }
+    }
+    ops.extend(extra);
+}
 
 fn at_destination(member: &Photo, root: PhotoId, destination: &str) -> bool {
     member.copy_of.unwrap_or(member.id) == root
@@ -152,13 +193,19 @@ pub(crate) fn redo_relink(cat: &Catalog, op: Op) -> Op {
     let root = original.copy_of.unwrap_or(*id);
     let format = format.as_deref().unwrap_or(&original.format);
     // Leave unrelated formats alone. An extra SetMeta would cancel a copy's pending reload.
-    let needs_read = |meta: &Meta| meta.fuji_recipe.is_some() || lightcraft_meta::might_hold_fuji_recipe(&meta.camera, format, file_name);
+    // Keep offline history intact when the old camera ruled out a recipe.
+    let online = std::cell::LazyCell::new(|| lightcraft_sysmem::quiet_drive_errors(|| Path::new(path).is_file()));
+    let needs_read = |meta: &Meta| {
+        meta.fuji_recipe.is_some()
+            || lightcraft_meta::might_hold_fuji_recipe(&meta.camera, format, file_name)
+            || (lightcraft_meta::might_hold_fuji_recipe("", format, file_name) && *online)
+    };
     let mut targets: HashSet<_> = cat.photos().filter(|p| p.id == *id || at_destination(p, root, path)).map(|p| p.id).collect();
     for op in rest {
         if let Op::SetMeta { id, meta } = op {
             targets.remove(id);
             if needs_read(meta) {
-                convert::forget_fuji_recipe(meta);
+                invalidate_recipe(meta, format, file_name);
             }
         }
     }
@@ -167,7 +214,10 @@ pub(crate) fn redo_relink(cat: &Catalog, op: Op) -> Op {
         .into_iter()
         .filter_map(|id| cat.photo(id))
         .filter(|p| needs_read(&p.meta))
-        .filter_map(|p| convert::forget_fuji_recipe_op(p))
+        .filter_map(|p| {
+            let mut meta = p.meta.clone();
+            invalidate_recipe(&mut meta, format, file_name).then(|| Op::SetMeta { id: p.id, meta: Box::new(meta) })
+        })
         .collect();
     ops.extend(extra);
     Op::Batch { ops }
@@ -1040,7 +1090,7 @@ fn commit_find(s: &mut Session, plan: FindPlan, verify_recipes: bool) -> Result<
         // a file found by name and size alone is not known to be the one a lens lookup remembered finding nothing
         // in ([`lightcraft_catalog::Photo::lens_checked`]): the photos that refer to it are looked up again
         ops.extend(crate::cmd::convert::clear_lens_stamps(&s.catalog, found.iter().filter(|f| !f.verified).map(|f| f.id)));
-        s.commit("Find Missing Photos", Op::Batch { ops })?;
+        s.commit(FIND_LABEL, Op::Batch { ops })?;
         for f in &found {
             s.media.forget(f.id);
         }

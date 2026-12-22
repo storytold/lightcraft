@@ -222,6 +222,33 @@ fn redo_relink_reads_replacement_bytes_instead_of_replaying_a_recipe_or_known_ab
 }
 
 #[test]
+fn redo_relink_checks_a_replacement_dng_despite_the_previous_camera() {
+    let dir = super::TestDir::new("fuji-redo-dng");
+    let file = dir.join("replacement.dng");
+    std::fs::write(&file, b"old").unwrap();
+    let mut s = Session::new();
+    let id = s.catalog.alloc_photo_id();
+    let photo = Photo::new(id, Source::File { path: "old.dng".into() }, "old.dng", "DNG", 100, 100, "");
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    let probe = probe_with("old", None);
+    s.media.file_probe = Some(std::sync::Arc::new(move |path| {
+        let mut info = probe(path)?;
+        info.meta.camera = "NIKON Z 9".into();
+        Ok(info)
+    }));
+    s.execute("photo.relink", &json!({"id": id.0, "path": file.to_string_lossy()})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().meta.camera, "NIKON Z 9");
+    s.execute("edit.undo", &json!({})).unwrap();
+    let mut ifd = recipe_ifd();
+    ifd.set(tags::DNG_VERSION, Value::Byte(vec![1, 4, 0, 0]));
+    std::fs::write(&file, TiffWriter::new(ByteOrder::Little, false).write(&[ifd]).unwrap()).unwrap();
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().meta.camera, "NIKON Z 9");
+    let result = s.execute("photo.fujiRecipe", &json!({"id": id.0})).unwrap();
+    assert!(result["text"].as_str().unwrap().contains("Classic Chrome"));
+}
+
+#[test]
 fn relink_refreshes_recipes_for_family_members_at_the_destination() {
     let dir = super::TestDir::new("fuji-relink");
     let file = dir.join("other.jpg");
