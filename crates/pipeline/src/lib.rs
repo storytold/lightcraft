@@ -946,7 +946,7 @@ pub fn hdr_histogram(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, req: 
         max_w: size(req.max_w),
         max_h: size(req.max_h),
         depth: OutputDepth::F32Hdr,
-        overlay: Overlay::None,
+        overlay: req.overlay.for_hdr_histogram(),
         proof: None,
         window: None,
         display: None,

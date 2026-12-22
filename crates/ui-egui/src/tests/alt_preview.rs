@@ -147,6 +147,7 @@ fn is_grey(c: [u8; 3]) -> bool {
 #[test]
 fn alt_during_a_colour_mixer_drag_greys_everything_outside_that_colours_band() {
     for (group, band) in [("hue", "orange"), ("sat", "orange"), ("lum", "orange"), ("hue", "blue")] {
+        let control = format!("mixer.{band}.{group}");
         let dir = tempfile::tempdir().unwrap();
         let app = LightcraftApp::new(two_colour_photo(dir.path()), Services { png: None, ..Default::default() });
         let mut h = Headless::new(app, [1300.0, 2600.0], 1.0);
@@ -155,13 +156,12 @@ fn alt_during_a_colour_mixer_drag_greys_everything_outside_that_colours_band() {
         let r = h.request("engine.execute", json!({"command": "view.colorMixer", "params": {}}), T);
         assert_eq!(r["ok"], true, "{r}");
         h.app.renderer.keep_pixels = true;
-        h.settle(SETTLE);
+        assert!(h.settle(SETTLE), "{control}: initial render did not settle");
         if group != "hue" {
             let r = h.request("ui.clickWidget", json!({"id": format!("button:mixerGroup-{group}")}), T);
             assert_eq!(r["ok"], true, "{r}");
-            h.settle(SETTLE);
+            assert!(h.settle(SETTLE), "{control}: group switch did not settle");
         }
-        let control = format!("mixer.{band}.{group}");
         let track = h.app.widgets.iter().find(|(w, _)| *w == format!("slider:{control}")).map(|(_, r)| *r).expect("the band's slider on screen");
         let (l, r) = left_and_right(&h);
         assert!(l[0] > 200 && l[2] < 60 && r[2] > 200 && r[0] < 60, "the photo's two colours: {l:?} {r:?}");
@@ -179,14 +179,14 @@ fn alt_during_a_colour_mixer_drag_greys_everything_outside_that_colours_band() {
         for i in 1..=8 {
             h.app.synthetic.push(Event::PointerMoved(from + drag_step * i as f32));
         }
-        h.settle(SETTLE);
+        assert!(h.settle(SETTLE), "{control}: drag render did not settle");
         assert_eq!(h.app.ui.dragging_control.as_deref(), Some(control.as_str()), "{control}: the drag is on");
         let edited = pick(&h, keep);
         assert!((0..3).any(|c| edited[c].abs_diff(photo[keep][c]) > 4), "{control}: the drag changes the patch: {edited:?} vs {:?}", photo[keep]);
         assert!(!is_grey(pick(&h, away)), "{control}: no preview without Alt: {:?}", pick(&h, away));
         // Alt pressed mid-drag: the band's own colour stays, the other colour goes grey
         h.app.synthetic.push(Event::ModifiersChanged(Modifiers::ALT));
-        h.settle(SETTLE);
+        assert!(h.settle(SETTLE), "{control}: Alt preview did not settle");
         let (kept, dropped) = (pick(&h, keep), pick(&h, away));
         assert!(!is_grey(kept), "{control}: the band's colour stays in colour: {kept:?}");
         assert!(is_grey(dropped), "{control}: the other colour turns grey: {dropped:?}");
@@ -194,7 +194,7 @@ fn alt_during_a_colour_mixer_drag_greys_everything_outside_that_colours_band() {
         assert!((0..3).all(|c| kept[c].abs_diff(photo[keep][c]) <= 4), "{control}: unmoved by its own edit: {kept:?} vs {:?}", photo[keep]);
         // Alt released: the photo again, the drag still on
         h.app.synthetic.push(Event::ModifiersChanged(Modifiers::NONE));
-        h.settle(SETTLE);
+        assert!(h.settle(SETTLE), "{control}: Alt release did not settle");
         assert_eq!(h.app.ui.dragging_control.as_deref(), Some(control.as_str()), "{control}: the drag is still on after Alt release");
         assert_eq!(pick(&h, keep), edited, "{control}: the edited patch is back");
         assert!(!is_grey(pick(&h, away)), "{control}: the photo is back: {:?}", pick(&h, away));
@@ -204,7 +204,7 @@ fn alt_during_a_colour_mixer_drag_greys_everything_outside_that_colours_band() {
             pressed: false,
             modifiers: Modifiers::NONE,
         });
-        h.settle(SETTLE);
+        assert!(h.settle(SETTLE), "{control}: mouse release did not settle");
         assert_eq!(h.app.ui.dragging_control, None);
         let id = h.app.session.active().expect("photo");
         let d = h.app.session.develop_of(id).expect("develop");
