@@ -10,6 +10,8 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
+mod served_fonts;
+
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rerun-if-env-changed=CRAFT_FONTS_DIR");
@@ -49,20 +51,7 @@ fn main() {
     let wasm = std::env::var("CARGO_CFG_TARGET_ARCH").is_ok_and(|a| a == "wasm32");
     if wasm {
         let dir = std::env::var_os("CRAFT_FONTS_DIR").filter(|d| !d.is_empty()).map(PathBuf::from).map(resolve);
-        let mut embed = craft_fonts_build::Embed::new().required(required);
-        if let Some(dir) = dir {
-            embed = embed.dir(dir);
-        }
-        let served = embed
-            .filter(|f| {
-                !matches!(
-                    (f.family.as_str(), f.style.as_str()),
-                    ("BIZ UDPGothic" | "Noto Sans Thai" | "Noto Sans Georgian" | "Noto Sans Hebrew" | "Noto Sans CJK SC", "Regular")
-                )
-            })
-            .serve(out_dir.join("served"), "fonts/ui/")
-            .write("craft_fonts_served.rs");
-        if let Err(e) = served {
+        if let Err(e) = served_fonts::generate(dir, &out_dir, required) {
             println!("cargo::error=served craft-fonts: {e}");
         }
     }

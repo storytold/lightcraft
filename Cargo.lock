@@ -11008,6 +11008,7 @@ name = "xtask"
 version = "0.23.0"
 dependencies = [
  "brotli",
+ "craft-fonts-build",
  "flate2",
  "lightcraft-sysmem",
  "serde_json",

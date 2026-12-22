@@ -417,10 +417,57 @@ fn handle(mut stream: TcpStream, dir: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(test)]
+#[path = "../../crates/engine/served_fonts.rs"]
+mod served_fonts;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[cfg(any(unix, windows))]
+    #[test]
+    fn partial_checkout_advertises_only_staged_faces() {
+        for missing in ["font", "licence"] {
+            let base = std::env::temp_dir().join(format!("lightcraft-partial-{}-{missing}", std::process::id()));
+            let dir = base.join("checkout");
+            let fonts = dir.join("fonts");
+            let site = base.join("site");
+            let out = base.join("build");
+            std::fs::create_dir_all(&fonts).unwrap();
+            std::fs::create_dir_all(&out).unwrap();
+            // Only file selection and URLs matter here. Use synthetic bytes with a valid checksum.
+            std::fs::write(fonts.join("good.ttf"), b"font").unwrap();
+            std::fs::write(fonts.join("good.txt"), b"licence").unwrap();
+            let hash = crate::file_sha256(&fonts.join("good.ttf")).unwrap();
+            if missing == "font" {
+                std::fs::write(fonts.join("partial.txt"), b"licence").unwrap();
+            } else {
+                std::fs::write(fonts.join("partial.ttf"), b"font").unwrap();
+            }
+            std::fs::write(
+                fonts.join("manifest.txt"),
+                format!(
+                    "Complete | Regular | fonts/good.ttf | Deva | OFL-1.1 | fonts/good.txt | {hash} | x\n\
+                 Partial | Regular | fonts/partial.ttf | Arab | OFL-1.1 | fonts/partial.txt | {hash} | x\n"
+                ),
+            )
+            .unwrap();
+            served_fonts::generate(Some(dir.clone()), &out, false).unwrap();
+            let table = std::fs::read_to_string(out.join("craft_fonts_served.rs")).unwrap();
+            let urls: Vec<_> = table.split("url: \"").skip(1).map(|s| s.split('"').next().unwrap()).collect();
+            assert_eq!(urls, ["fonts/ui/good.ttf"], "missing {missing}: {table}");
+            assert_eq!(copy_served_fonts_from(&dir, &site.join("fonts/ui"), false).unwrap(), urls.len());
+            for url in urls {
+                assert!(site.join(url).is_file());
+            }
+            assert!(site.join("fonts/ui/good.txt").is_file());
+            assert!(!site.join("fonts/ui/partial.ttf").exists());
+            assert!(served_fonts::generate(Some(dir.clone()), &out, true).is_err());
+            assert!(copy_served_fonts_from(&dir, &site.join("fonts/ui"), true).is_err());
+            std::fs::remove_dir_all(base).unwrap();
+        }
+    }
+
     #[test]
     fn copy_served_fonts_rejects_redirected_output_before_cleanup() {
         let base = std::env::temp_dir().join(format!("lightcraft-font-links-{}", std::process::id()));
