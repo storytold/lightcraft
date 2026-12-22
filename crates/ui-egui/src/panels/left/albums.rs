@@ -1,3 +1,4 @@
+use craft::theme::TypeRole;
 use std::collections::HashMap;
 
 use super::rows::{
@@ -36,6 +37,15 @@ pub(crate) fn albums_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, reveal: Op
     let selected = meta.iter().find(|(_, m)| !m.album.folder && app.session.source == LibrarySource::Album(m.album.id)).map(|(key, _)| key.clone());
     let spec = SideSpec::new(salt, crate::i18n::tr("Albums"), app.ui.show_counts).selected(selected.as_deref()).album_drag();
     let out = side_list(ui, spec, rows);
+    if salt == SIDEBAR_ALBUMS
+        && let Some(key) = out.focused_key.as_deref()
+    {
+        let target = meta
+            .get(key)
+            .and_then(|m| m.open_id.map(|open_id| super::FocusedFolder::Branch { kind: "albumFolder", key: m.album.id.0.to_string(), open_id }))
+            .unwrap_or(super::FocusedFolder::SectionLeaf(super::SidebarSection::Albums));
+        super::set_focused_folder(ui.ctx(), target);
+    }
     let mut request = None;
     for event in &out.events {
         match event {
@@ -239,7 +249,23 @@ fn folder_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, a: &Album) {
     if !a.folder && !a.is_smart() {
         add_selected_item(app, ui, a);
         import_menu(app, ui, a);
-        let is_target = app.session.target_album == Some(a.id) || (app.session.target_album.is_none() && a.quick);
+        if !a.quick
+            && entry("album", crate::i18n::tr("Duplicate Album"))
+                .tip(crate::i18n::tr("Another album with the same photos, to arrange in its own order"))
+                .show(ui)
+        {
+            match app.run("album.duplicate", json!({"id": a.id.0})) {
+                Ok(r) => {
+                    if let Some(n) = r["id"].as_u64() {
+                        let _ = app.run("library.source", json!({"kind": "album", "id": n}));
+                    }
+                }
+                Err(e) => app.toast(ui.ctx(), e),
+            }
+        }
+        // looked up, as the row's "+" is: a target that is gone means the Quick Collection
+        let target = app.session.target_album.filter(|t| app.session.catalog.album(*t).is_some());
+        let is_target = target == Some(a.id) || (target.is_none() && a.quick);
         if !is_target && entry("album", crate::i18n::tr("Set as Target Album (B adds to it)")).show(ui) {
             let _ = app.run("album.setTarget", json!({"id": if a.quick { serde_json::Value::Null } else { json!(a.id.0) }}));
         }
@@ -280,7 +306,7 @@ fn folder_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, a: &Album) {
 
 /// Add Selected Photos (Local photos can't be: the tooltip says why).
 fn add_selected_item(app: &mut LightcraftApp, ui: &mut egui::Ui, a: &Album) {
-    let local_only = crate::panels::grid::local_only(app, &app.session.selected());
+    let local_only = crate::panels::grid::local_only(app, &app.session.selected_with_stacks());
     let hint = crate::panels::grid::albums_hint();
     let mut item = entry("album", crate::i18n::tr("Add Selected Photos")).enabled(!local_only);
     if local_only {
@@ -607,7 +633,13 @@ pub(crate) fn top_level_drop_target(app: &mut LightcraftApp, ui: &mut egui::Ui, 
     ui.painter().rect_stroke(header.shrink2(vec2(8.0, 3.0)), 4.0, stroke, egui::StrokeKind::Inside);
     // right-aligned, left of the + button
     let edge = header.right().min(ui.clip_rect().right());
-    ui.painter().text(pos2(edge - 56.0, header.center().y), Align2::RIGHT_CENTER, crate::i18n::tr("Top Level"), t.font(12.5), t.text_dim);
+    ui.painter().text(
+        pos2(edge - 56.0, header.center().y),
+        Align2::RIGHT_CENTER,
+        crate::i18n::tr("Top Level"),
+        Tokens::role(ui, TypeRole::Body),
+        t.text_dim,
+    );
     if over && ui.input(|i| i.pointer.primary_released()) {
         drop_album(app, ui, dragged, None);
     }
@@ -633,8 +665,9 @@ pub fn album_drag_feedback(app: &mut LightcraftApp, ctx: &egui::Context) {
     egui::Area::new(egui::Id::unique("drag-album")).order(egui::Order::Tooltip).interactable(false).fixed_pos(pos + vec2(14.0, 10.0)).show(
         ctx,
         |ui| {
+            // Drag ghost: the same fixed pill shape as every drag ghost, not a layout gap.
             egui::Frame::NONE.fill(t.accent).corner_radius(10.0).inner_margin(egui::Margin::symmetric(9, 3)).show(ui, |ui| {
-                ui.label(egui::RichText::new(name).color(egui::Color32::WHITE).font(t.semibold(12.0)));
+                ui.label(egui::RichText::new(name).color(t.on_accent).font(Tokens::role(ui, TypeRole::BodyStrong)));
             });
         },
     );
@@ -680,16 +713,19 @@ fn drop_adds_nothing(app: &mut LightcraftApp, ui: &egui::Ui, a: &Album, local: u
 /// label saying how many photos a release there adds (the ones the album doesn't hold yet). When it
 /// holds them all it says so, and a release does nothing.
 fn drop_target(app: &mut LightcraftApp, ui: &mut egui::Ui, rect: Rect, a: &Album) {
-    let Some(ids) = app.ui.dragging_photos.clone() else { return };
+    let Some(dragged) = &app.ui.dragging_photos else { return };
     // only where the row can be seen: not scrolled out of the sidebar or beneath the pinned header
-    let over = pointer_over_row(ui, rect);
-    if !over {
+    if !pointer_over_row(ui, rect) {
         return;
     }
+    // a collapsed stack, by whichever of its photos the grid showed, brings all its photos, counted and
+    // added (issue #4977)
+    let dragged: Vec<lightcraft_catalog::PhotoId> = dragged.iter().map(|id| lightcraft_catalog::PhotoId(*id)).collect();
+    let photos = app.session.catalog.with_collapsed_stacks(&dragged);
+    let ids: Vec<u64> = photos.iter().map(|p| p.0).collect();
     let released = ui.input(|i| i.pointer.primary_released());
     // albums hold library photos (issue #684): Local ones can't be dropped in; the row doesn't
     // light up, and a release says why
-    let photos: Vec<lightcraft_catalog::PhotoId> = ids.iter().map(|id| lightcraft_catalog::PhotoId(*id)).collect();
     if crate::panels::grid::local_only(app, &photos) {
         crate::panels::grid::refuse_drop(app, ui.ctx(), crate::panels::grid::albums_hint(), &crate::panels::grid::albums_hint(), released);
         return;

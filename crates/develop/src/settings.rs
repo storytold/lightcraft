@@ -139,15 +139,29 @@ pub enum Process {
     /// clipping: past half of white a brightening gain follows a shoulder that keeps every lighter tone lighter and
     /// puts white on white, and what is already above white grows with the gain, so raising Exposure never darkens
     /// a pixel (`lightcraft_pipeline::finish::expose`, issue #4586); V1 to V19 multiply by the gain.
-    /// `ProcessVersion(20)` and `ProcessVersion(21)` name no process here (pull requests #5557 and #5563 claim
-    /// them): a saved 20 or 21 renders as V19.
+    /// `ProcessVersion(20)` and `ProcessVersion(21)` name no process: a saved 20 or 21 renders as V19.
     V22,
+    /// V22, with an imported camera profile's own tone curve (a `.dcp`'s `ProfileToneCurve`) applied hue preserving
+    /// on linear ProPhoto channels, as Adobe applies it, instead of on luminance
+    /// (`lightcraft_pipeline::SourceInfo::camera_tone_rgb`, issue #5147); V1 to V22 keep it on luminance.
+    V23,
+    /// V23, with the vignette's Paint style flattening the corner onto a paint level of its own
+    /// (`lightcraft_pipeline::finish::PAINT_LEVEL`) instead of rendering as Color (issue #905); V1 to V23
+    /// render Paint like Color.
+    V24,
+    /// V24 with a positive cone-response floor for Bradford white balance at extreme tint (issue #5615).
+    /// `ProcessVersion(25)` names no process and renders as V24 in this build.
+    V26,
+    /// V26 with the fitted camera chroma constrained along each colour ray (#3865).
+    /// `ProcessVersion(27)` is reserved by pull request #5439 and renders as V26 in this build.
+    V28,
 }
 
 impl Process {
     /// Every process, oldest first (`ProcessVersion(9)` names none and renders as V8; 11 and 12 name none and
-    /// render as V10; 20 and 21 name none and render as V19).
-    pub const ALL: [Process; 17] = [
+    /// render as V10; 20 and 21 name none and render as V19; 25 names none and renders as V24; 27 names none and
+    /// renders as V26).
+    pub const ALL: [Process; 21] = [
         Process::V1,
         Process::V2,
         Process::V3,
@@ -165,8 +179,12 @@ impl Process {
         Process::V18,
         Process::V19,
         Process::V22,
+        Process::V23,
+        Process::V24,
+        Process::V26,
+        Process::V28,
     ];
-    pub const LATEST: Process = Process::V22;
+    pub const LATEST: Process = Process::V28;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -187,6 +205,10 @@ impl Process {
             Process::V18 => ProcessVersion(18),
             Process::V19 => ProcessVersion(19),
             Process::V22 => ProcessVersion(22),
+            Process::V23 => ProcessVersion(23),
+            Process::V24 => ProcessVersion(24),
+            Process::V26 => ProcessVersion(26),
+            Process::V28 => ProcessVersion(28),
         }
     }
 }
@@ -353,10 +375,51 @@ pub struct Negative {
     /// stored JSON at [`DEFAULT_MEASURE_BORDER`].
     #[serde(skip_serializing_if = "is_default_border")]
     pub measure_border: f64,
+    /// Advanced: added to the film's colour separation (its pre-saturation), -50..50; 0 keeps the preset's.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub separation: f64,
+    /// Advanced: hue (degrees) of the highlight toning added to the preset's.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub highlight_hue: f64,
+    /// Advanced: strength of that toning (0 adds none).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub highlight_amount: f64,
+    /// Advanced: how far down the tones the highlight toning reaches.
+    #[serde(skip_serializing_if = "is_default_reach")]
+    pub highlight_reach: f64,
+    /// Advanced: hue (degrees) of the shadow toning added to the preset's.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub shadow_hue: f64,
+    /// Advanced: strength of that toning.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub shadow_amount: f64,
+    /// Advanced: how far up the tones the shadow toning reaches.
+    #[serde(skip_serializing_if = "is_default_reach")]
+    pub shadow_reach: f64,
+    /// Advanced: hue (degrees) of the mid-tone balance added to the preset's.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub mid_hue: f64,
+    /// Advanced: strength of the mid-tone balance.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub mid_amount: f64,
+    /// Advanced: roll-off of the highlights into white.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub highlight_rolloff: f64,
+    /// Advanced: roll-off of the shadows into black.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub shadow_rolloff: f64,
 }
 
 /// The border a photo's measurement leaves out until one is stated: 8 % of each edge.
 pub const DEFAULT_MEASURE_BORDER: f64 = 0.08;
+
+/// How far the highlight and shadow toning reach until a photo states another (0..100): the film
+/// model's own default.
+pub const DEFAULT_TONING_REACH: f64 = 30.0;
+
+fn is_default_reach(v: &f64) -> bool {
+    *v == DEFAULT_TONING_REACH
+}
 
 fn is_default_border(b: &f64) -> bool {
     *b == DEFAULT_MEASURE_BORDER
@@ -414,6 +477,17 @@ impl Default for Negative {
             measured: None,
             measure_neutral: true,
             measure_border: DEFAULT_MEASURE_BORDER,
+            separation: 0.0,
+            highlight_hue: 0.0,
+            highlight_amount: 0.0,
+            highlight_reach: DEFAULT_TONING_REACH,
+            shadow_hue: 0.0,
+            shadow_amount: 0.0,
+            shadow_reach: DEFAULT_TONING_REACH,
+            mid_hue: 0.0,
+            mid_amount: 0.0,
+            highlight_rolloff: 0.0,
+            shadow_rolloff: 0.0,
         }
     }
 }
@@ -422,6 +496,18 @@ impl Default for NegativeMeasurement {
     /// No measurement: the levels at 0 and the balance neutral (1 = none).
     fn default() -> Self {
         Self { base: [0.0; 3], black: [0.0; 3], white: [0.0; 3], balance: [1.0; 3] }
+    }
+}
+
+/// A tint hue in degrees brought into 0..360 by going round the circle (400° is 40°, −30° is 330°). A hue
+/// already in 0..=360 is kept as it is, so the slider's end stays at 360. Not finite: `default`.
+pub(crate) fn wrap_hue(v: f64, default: f64) -> f64 {
+    if !v.is_finite() {
+        default
+    } else if (0.0..=360.0).contains(&v) {
+        v
+    } else {
+        v.rem_euclid(360.0)
     }
 }
 
@@ -455,6 +541,17 @@ impl Negative {
         n.glow = fit(n.glow, -100.0, 100.0, 0.0);
         n.range = fit(n.range, 1.0, 10.0, 3.0);
         n.measure_border = fit(n.measure_border, 0.0, 0.45, DEFAULT_MEASURE_BORDER);
+        n.separation = fit(n.separation, -50.0, 50.0, 0.0);
+        n.highlight_hue = wrap_hue(n.highlight_hue, 0.0);
+        n.highlight_amount = fit(n.highlight_amount, 0.0, 100.0, 0.0);
+        n.highlight_reach = fit(n.highlight_reach, 0.0, 100.0, DEFAULT_TONING_REACH);
+        n.shadow_hue = wrap_hue(n.shadow_hue, 0.0);
+        n.shadow_amount = fit(n.shadow_amount, 0.0, 100.0, 0.0);
+        n.shadow_reach = fit(n.shadow_reach, 0.0, 100.0, DEFAULT_TONING_REACH);
+        n.mid_hue = wrap_hue(n.mid_hue, 0.0);
+        n.mid_amount = fit(n.mid_amount, 0.0, 100.0, 0.0);
+        n.highlight_rolloff = fit(n.highlight_rolloff, 0.0, 100.0, 0.0);
+        n.shadow_rolloff = fit(n.shadow_rolloff, 0.0, 100.0, 0.0);
         n.base = n.base.map(unit);
         n.gray = n.gray.map(unit);
         n.measured = n.measured.map(|m| NegativeMeasurement {
@@ -1072,6 +1169,64 @@ impl Default for Optics {
             ai_defringe: 0.0,
             ai_defringe_on: None,
         }
+    }
+}
+
+/// Detail and local-contrast settings the camera itself recorded in the raw file, on Camera Raw's slider scale: the
+/// `camera-raw-defaults` (`crd:`) XMP that Nikon Z bodies write from their Picture Control and noise reduction
+/// (issue #6397). Camera/file data like [`EmbeddedLens`], read from the file at import and, when the Import setting
+/// asks for it, applied over the camera defaults to make the photo's import look. Nothing is stored on the photo
+/// record. `None` fields keep LightCraft's own raw default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CameraDetail {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sharpen_amount: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sharpen_radius: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sharpen_detail: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sharpen_masking: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nr_luminance: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nr_detail: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nr_contrast: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nr_color: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nr_color_detail: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nr_color_smoothness: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clarity: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub texture: Option<f64>,
+}
+
+impl CameraDetail {
+    /// The recorded values over `s`, each kept within its slider's range.
+    pub fn apply_to(&self, s: &mut DevelopSettings) {
+        let set = |slot: &mut f64, v: Option<f64>, id: &str| {
+            if let Some(v) = v.filter(|v| v.is_finite()) {
+                *slot = crate::controls::find(id).map_or(v, |c| c.clamp(v));
+            }
+        };
+        let d = &mut s.detail;
+        set(&mut d.sharpen_amount, self.sharpen_amount, "detail.sharpenAmount");
+        set(&mut d.sharpen_radius, self.sharpen_radius, "detail.sharpenRadius");
+        set(&mut d.sharpen_detail, self.sharpen_detail, "detail.sharpenDetail");
+        set(&mut d.sharpen_masking, self.sharpen_masking, "detail.sharpenMasking");
+        set(&mut d.nr_luminance, self.nr_luminance, "detail.nrLuminance");
+        set(&mut d.nr_detail, self.nr_detail, "detail.nrDetail");
+        set(&mut d.nr_contrast, self.nr_contrast, "detail.nrContrast");
+        set(&mut d.nr_color, self.nr_color, "detail.nrColor");
+        set(&mut d.nr_color_detail, self.nr_color_detail, "detail.nrColorDetail");
+        set(&mut d.nr_color_smoothness, self.nr_color_smoothness, "detail.nrColorSmoothness");
+        set(&mut s.effects.clarity, self.clarity, "effects.clarity");
+        set(&mut s.effects.texture, self.texture, "effects.texture");
     }
 }
 

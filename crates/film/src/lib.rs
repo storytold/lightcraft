@@ -35,13 +35,16 @@
 pub mod analysis;
 pub mod color;
 pub mod film;
+pub mod frame;
 pub mod look;
 pub mod measure;
 pub mod preset;
+mod strip;
 pub mod tone;
 
 pub use analysis::{Analysis, ValueHistogram};
 pub use color::Encoding;
+pub use frame::{FilmFrame, Format, Method, NoFrame, find_frame};
 pub use look::{Look, WbPreset};
 pub use measure::{Frame, MeasureOptions, Measurement, Pool, measure_pooled};
 pub use preset::{PRESETS, Preset, SCAN_SPREAD, Sliders};
@@ -303,7 +306,7 @@ impl Converter {
     fn graded(&self, mut p: [f32; 3]) -> [f32; 3] {
         p = self.colour.apply(p);
         if self.monochrome {
-            p = [color::luminance(p).max(0.0); 3];
+            p = self.colour.tint_grey(color::luminance(p).max(0.0));
         }
         for v in &mut p {
             *v = self.points(*v);

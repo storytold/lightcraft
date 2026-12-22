@@ -1,5 +1,6 @@
 //! The Masking panel: create masks, list them, edit components and local adjustments.
 
+use craft::theme::TypeRole;
 use egui::{Rect, Sense, Stroke, pos2, vec2};
 use lightcraft_catalog::PhotoId;
 use lightcraft_develop::{ControlSpec, LocalAdjustments, MaskShape, Section, Track};
@@ -15,6 +16,8 @@ use crate::widgets::{divider, icon_button, one_line, register, text_button, text
 #[path = "mask_controls.rs"]
 pub(in crate::panels) mod controls;
 use controls::{Fill, Hit, measuring};
+#[path = "mask_layout.rs"]
+mod layout;
 use craft::ui::contract::{Props as _, Show as _, ShowContainer as _};
 use craft::ui::menu::{Menu, MenuItem};
 
@@ -61,6 +64,7 @@ pub const LOCAL: &[ControlSpec] = &[
     spec("clarity", "Clarity", -100.0, 100.0, 1.0, 0, Track::Centered),
     spec("dehaze", "Dehaze", -100.0, 100.0, 1.0, 0, Track::Centered),
     spec("hue", "Hue", -100.0, 100.0, 1.0, 0, Track::Rainbow),
+    // data: the track shows the saturation the slider gives
     spec("saturation", "Saturation", -100.0, 100.0, 1.0, 0, Track::Gradient { from: "#7a7a7a", to: "#e04a3a" }),
     spec("sharpness", "Sharpness", -100.0, 100.0, 1.0, 0, Track::Centered),
     spec("noise", "Noise", -100.0, 100.0, 1.0, 0, Track::Centered),
@@ -71,6 +75,20 @@ pub const LOCAL: &[ControlSpec] = &[
 
 pub fn local_get(a: &LocalAdjustments, key: &str) -> f64 {
     serde_json::to_value(a).ok().and_then(|v| v.get(key).and_then(|x| x.as_f64())).unwrap_or(0.0)
+}
+
+/// A component's row text: its name, else a Describe component's prompt in quotes, else the
+/// tool's label (a SAM sky selection reads "Sky", and a SAM subject "Subject" or, inverted,
+/// "Background", like legacy ones).
+pub(crate) fn component_label(c: &lightcraft_develop::MaskComponent) -> String {
+    c.name.clone().unwrap_or_else(|| match &c.shape {
+        // a Subject / Background selection (Find Subject's people and animals; Background inverted)
+        MaskShape::Prompt { text, .. } if text == lightcraft_engine::segment::SUBJECT_PROMPT => {
+            menu_label(if c.invert { "Background" } else { "Subject" }).to_string()
+        }
+        MaskShape::Prompt { text, .. } if text != "sky" => format!("“{text}”"),
+        shape => menu_label(kind_label(shape).0).to_string(),
+    })
 }
 
 fn kind_label(s: &MaskShape) -> (&'static str, Icon) {
@@ -85,6 +103,7 @@ fn kind_label(s: &MaskShape) -> (&'static str, Icon) {
         MaskShape::Sky => ("Sky", Icon::Sky),
         MaskShape::Background => ("Background", Icon::Subject),
         MaskShape::Object { .. } => ("Object", Icon::Subject),
+        MaskShape::Prompt { text, .. } if text == "sky" => ("Sky", Icon::Sky),
         MaskShape::Prompt { .. } => ("Describe", Icon::Subject),
         MaskShape::People { .. } => ("People", Icon::Subject),
         MaskShape::Landscape { .. } => ("Landscape", Icon::Sky),
@@ -125,343 +144,450 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     show_in_panel(app, ui, id, panel);
 }
 
+/// The Masking panel, top to bottom: the header (Masks, the eye, New Mask), the tiles and the Describe field
+/// of a new mask, the mask list with the selected mask's parts under it, what edits the selected mask's
+/// shape (Add / Subtract / Intersect / Invert, the brush, Refine Edges), the overlay row and the mask's
+/// adjustments (Effect, Amount, the groups of sliders, Lens Blur).
 pub(super) fn show_in_panel(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, panel: Rect) {
-    let t = Tokens::get(ui.ctx());
     let d = app.session.develop_of(id).unwrap_or_default();
-    header(ui, "Create New Mask");
+    let has_masks = !d.masks.is_empty();
+    let create_open = app.ui.mask_create_open == Some(id);
+    header_row(app, ui, id, has_masks);
+    creation_area(app, ui, panel, !has_masks || create_open);
+    divider(ui);
+    mask_list(app, ui, &d.masks);
+    let selected = app.session.active_mask.and_then(|mid| d.masks.iter().find(|m| m.id == mid));
+    if let Some(m) = selected {
+        divider(ui);
+        shape_tools(app, ui, id, m);
+    }
+    if has_masks {
+        layout::overlay_row(app, ui);
+    }
+    if let Some(m) = selected {
+        adjustments(app, ui, id, m);
+    }
+}
+
+/// "Masks", the eye that previews the photo without its masks, and New Mask (once there are masks: until then the
+/// tiles are always open).
+fn header_row(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: PhotoId, has_masks: bool) {
+    let row = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 46.0));
+    header(ui, "Masks");
+    let room = Rect::from_min_max(row.min, pos2(row.right() - crate::widgets::PANEL_RIGHT, row.bottom()));
+    let mut controls = ui.new_child(egui::UiBuilder::new().max_rect(room).layout(egui::Layout::right_to_left(egui::Align::Center)));
+    if has_masks {
+        let open = app.ui.mask_create_open == Some(photo);
+        let new = text_button(&mut controls, "maskNewToggle", crate::i18n::tr("New Mask"), open);
+        if !measuring(&controls) {
+            controls.ctx().accesskit_node_builder(new.response.id, |node| node.set_expanded(open));
+        }
+        if new.clicked() && !measuring(&controls) {
+            app.ui.mask_create_open = (!open).then_some(photo);
+        }
+    }
+    let shown = !app.mask_effects_hidden();
+    let icon = if shown { Icon::Eye } else { Icon::EyeOff };
+    let enabled = app.mask_preview_photo().is_some();
+    if icon_button(&mut controls, "maskEffects", icon, vec2(24.0, 24.0), shown, enabled, "Show mask adjustments").clicked()
+        && let Err(e) = app.run("view.maskEffects", json!({}))
+    {
+        app.toast(controls.ctx(), e);
+    }
+}
+
+/// The tiles (while they are open), the Describe field of a new mask, the segmenter's progress and the model
+/// download: those three show whether or not the tiles are open.
+fn creation_area(app: &mut LightcraftApp, ui: &mut egui::Ui, panel: Rect, tiles: bool) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     // Measure both margins from the panel edges. The scroll area can reserve space on the right.
     let gutter = craft::ui::runtime::env::Env::of(ui).tokens.space.inset.page_margin;
     let left = (panel.left() + gutter - ui.max_rect().left()).round().max(0.0) as i8;
     let right = (ui.max_rect().right() - panel.right() + gutter).round().max(0.0) as i8;
-    let margin = egui::Margin { left, right, top: 0, bottom: 10 };
+    let margin = egui::Margin { left, right, top: 0, bottom: 0 };
     egui::Frame::NONE.inner_margin(margin).show(ui, |ui| {
-        let tiles: [(&str, &str, Icon); 10] = [
-            ("object", "Object", Icon::Subject),
-            ("prompt", "Describe", Icon::Subject),
-            ("subject", "Subject", Icon::Subject),
-            ("sky", "Sky", Icon::Sky),
-            ("background", "Background", Icon::Subject),
-            ("brush", "Brush", Icon::Brush),
-            ("linear", "Linear", Icon::Linear),
-            ("radial", "Radial", Icon::Radial),
-            ("luminanceRange", "Luminance", Icon::Sliders),
-            ("colorRange", "Color", Icon::Picker),
-        ];
-        let tiles = if lightcraft_engine::segment::Segmenter::AVAILABLE { &tiles[..] } else { &tiles[2..] };
-        // four 52 pt tiles a row when they and their labels fit, else fewer (wider for a long label)
-        let widest = |size: f32| {
-            let font = t.font(size);
-            tiles
-                .iter()
-                .map(|(_, l, _)| ui.painter().layout_no_wrap(crate::i18n::tr(l).to_string(), font.clone(), t.text_dim).size().x)
-                .fold(0.0, f32::max)
-        };
-        let (cols, tile, size) = tile_layout(ui.available_width(), widest);
-        // Centre the whole grid so the shorter final row stays aligned with the columns above.
-        let grid_width = cols as f32 * tile + (cols - 1) as f32 * TILE_GAP;
-        let inset = ((ui.available_width() - grid_width) * 0.5).max(0.0);
-        let area = ui.available_rect_before_wrap().shrink2(vec2(inset, 0.0));
-        let mut grid = ui.new_child(egui::UiBuilder::new().max_rect(area));
-        let tiles = egui::Grid::new("mask-tiles").spacing(vec2(TILE_GAP, TILE_GAP)).show(&mut grid, |ui| {
-            for (i, (kind, label, icon)) in tiles.iter().enumerate() {
-                let (_, r) = ui.allocate_space(vec2(tile, 52.0));
-                let resp = Hit::new(&format!("maskNew:{kind}"), crate::i18n::tr(label)).fill(Fill::new(t.inset, t.hover, 4.0)).show_at(ui, r);
-                paint(ui.painter(), Rect::from_center_size(r.center() - vec2(0.0, 7.0), vec2(20.0, 20.0)), *icon, t.text_label);
-                // (cut short only in a panel too narrow for the label: the full name on hover)
-                let label = crate::i18n::tr(label);
-                let g = one_line(ui.painter(), label, t.font(size), t.text_dim, tile - 2.0 * TILE_PAD);
-                let elided = g.elided;
-                let at = pos2(r.center().x, r.bottom() - 9.0) - g.size() / 2.0;
-                register(ui, format!("maskNewLabel:{kind}"), Rect::from_min_size(at, g.size()));
-                ui.painter().galley(at, g, t.text_dim);
-                let resp = if elided { resp.on_hover_text(label) } else { resp };
-                if resp.clicked() {
-                    // a gradient picked before and not drawn is put down: another choice here replaces it, or
-                    // the next drag on the photo would still draw that gradient
-                    if crate::panels::detail::gradient_tool(&app.ui.tool).is_some() {
-                        app.ui.tool.clear();
-                    }
-                    match *kind {
-                        "colorRange" => {
-                            // an empty colour range; clicking the photo samples it
-                            let _ = app.run("mask.add", json!({"kind": "colorRange"}));
-                            app.ui.tool = "colorRange".into();
-                            app.toast(ui.ctx(), crate::i18n::tr("Click the photo to pick a colour · ⇧-click adds more"));
-                        }
-                        "object" => start_object(app, ui.ctx(), "new"),
-                        "prompt" => start_describe(app, "new"),
-                        "brush" => {
-                            let _ = app.run("tool.brush", json!({"new": true}));
-                        }
-                        // picked with the pointer, a drag on the photo draws it (#2311); by keyboard
-                        // or a screen reader, it is placed at once and its handles move with the arrows
-                        "linear" | "radial" if !resp.by_key() => {
-                            let _ = app.run(&format!("tool.{kind}"), json!({"draw": true}));
-                        }
-                        "linear" | "radial" => {
-                            let _ = app.run(&format!("tool.{kind}"), json!({}));
-                        }
-                        k => {
-                            let _ = app.run("mask.add", json!({"kind": k}));
-                        }
-                    }
-                }
-                if i % cols == cols - 1 {
-                    ui.end_row();
-                }
-            }
-        });
-        ui.advance_cursor_after_rect(tiles.response.rect);
-        describe_field(app, ui, true);
-        let seg = &app.session.segmenter;
-        let status = if seg.analyzing() {
-            Some("Analyzing the photo for AI masks…")
-        } else if seg.busy() {
-            Some("Selecting…")
-        } else if seg.detail_busy() || app.ui.detail_due.is_some() {
-            Some("Refining the mask's detail…")
-        } else {
-            None
-        };
-        if let Some(status) = status {
-            ui.add_space(4.0);
-            ui.horizontal_top(|ui| {
-                crate::progress::spinner(ui, 14.0);
-                ui.add(egui::Label::new(egui::RichText::new(crate::i18n::tr(status)).color(t.text_dim)).wrap());
-            });
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+        if tiles {
+            create_tiles(app, ui);
         }
-        // the model download, while its dialog is closed
-        let download = seg.download_status();
-        if download.running && app.ui.dialog.is_none() {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                // the bar takes what the Details button leaves
-                let details = ui.spacing().interact_size.x + 30.0;
-                sam_download_bar(ui, download.done, download.total, (ui.available_width() - details).max(96.0));
-                if text_button_quiet(ui, "maskSamDetails", crate::i18n::tr("Details"), false).clicked() {
-                    app.offer_sam_download(None);
-                }
-            });
+        let status = creation_status(app, ui);
+        if tiles || status {
+            ui.add_space(gap.item);
         }
     });
-    divider(ui);
-    // mask list
-    egui::Frame::NONE.inner_margin(egui::Margin { left: 16, right: 16, top: 8, bottom: 8 }).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.add(egui::Label::new(egui::RichText::new(crate::i18n::tr("Masks")).font(t.semibold(13.0)).color(t.text_label)).selectable(false));
-            let shown = !app.mask_effects_hidden();
-            let icon = if shown { Icon::Eye } else { Icon::EyeOff };
-            let enabled = app.mask_preview_photo().is_some();
-            if icon_button(ui, "maskEffects", icon, vec2(24.0, 24.0), shown, enabled, "Show mask adjustments").clicked()
-                && let Err(e) = app.run("view.maskEffects", json!({}))
-            {
-                app.toast(ui.ctx(), e);
+}
+
+/// The grid of mask types: a choice makes that mask and closes the grid.
+fn create_tiles(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    let t = Tokens::get(ui.ctx());
+    let tiles: [(&str, &str, Icon); 10] = [
+        ("object", "Object", Icon::Subject),
+        ("prompt", "Describe", Icon::Subject),
+        ("subject", "Subject", Icon::Subject),
+        ("sky", "Sky", Icon::Sky),
+        ("background", "Background", Icon::Subject),
+        ("brush", "Brush", Icon::Brush),
+        ("linear", "Linear", Icon::Linear),
+        ("radial", "Radial", Icon::Radial),
+        ("luminanceRange", "Luminance", Icon::Sliders),
+        ("colorRange", "Color", Icon::Picker),
+    ];
+    let tiles = if lightcraft_engine::segment::Segmenter::AVAILABLE { &tiles[..] } else { &tiles[2..] };
+    // four 52 pt tiles a row when they and their labels fit, else fewer (wider for a long label)
+    let widest = |size: f32| {
+        let font = t.font(size);
+        tiles
+            .iter()
+            .map(|(_, l, _)| ui.painter().layout_no_wrap(crate::i18n::tr(l).to_string(), font.clone(), t.text_dim).size().x)
+            .fold(0.0, f32::max)
+    };
+    let (cols, tile, size) = tile_layout(ui.available_width(), widest);
+    // Centre the whole grid so the shorter final row stays aligned with the columns above.
+    let grid_width = cols as f32 * tile + (cols - 1) as f32 * TILE_GAP;
+    let inset = ((ui.available_width() - grid_width) * 0.5).max(0.0);
+    let area = ui.available_rect_before_wrap().shrink2(vec2(inset, 0.0));
+    let mut grid = ui.new_child(egui::UiBuilder::new().max_rect(area));
+    let tiles = egui::Grid::new("mask-tiles").spacing(vec2(TILE_GAP, TILE_GAP)).show(&mut grid, |ui| {
+        for (i, (kind, label, icon)) in tiles.iter().enumerate() {
+            let (_, r) = ui.allocate_space(vec2(tile, 52.0));
+            let resp = Hit::new(&format!("maskNew:{kind}"), crate::i18n::tr(label)).fill(Fill::new(t.inset, t.hover, 4.0)).show_at(ui, r);
+            paint(ui.painter(), Rect::from_center_size(r.center() - vec2(0.0, 7.0), vec2(20.0, 20.0)), *icon, t.text_label);
+            // (cut short only in a panel too narrow for the label: the full name on hover)
+            let label = crate::i18n::tr(label);
+            let g = one_line(ui.painter(), label, t.font(size), t.text_dim, tile - 2.0 * TILE_PAD);
+            let elided = g.elided;
+            let at = pos2(r.center().x, r.bottom() - 9.0) - g.size() / 2.0;
+            register(ui, format!("maskNewLabel:{kind}"), Rect::from_min_size(at, g.size()));
+            ui.painter().galley(at, g, t.text_dim);
+            let resp = if elided { resp.on_hover_text(label) } else { resp };
+            if resp.clicked() {
+                create_mask(app, ui.ctx(), kind, resp.by_key());
+                app.ui.mask_create_open = None;
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // lit while the overlay is on to stay; a click does what O does
-                let on = app.ui.mask_overlay;
-                if icon_button(ui, "maskOverlay", Icon::Eye, vec2(24.0, 24.0), on, true, "Show overlay (O)").clicked()
-                    && let Err(e) = app.run("view.maskOverlay", json!({}))
-                {
-                    app.toast(ui.ctx(), e);
-                }
-                let all = app.ui.mask_overlay_all;
-                let all_mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
-                let all_base = crate::i18n::tr("Show all overlays");
-                let all_tip = match crate::shortcuts::shortcut_of(&app.ui.settings.keymap, "view.maskOverlayAll") {
-                    Some(sc) => format!("{all_base} ({})", crate::menubar::shortcut_text(sc, all_mac)),
-                    None => all_base.to_string(),
-                };
-                if icon_button(ui, "maskOverlayAll", Icon::Stack, vec2(24.0, 24.0), all, true, &all_tip).clicked() {
-                    app.ui.mask_overlay_all = !all;
-                }
-            });
+            if i % cols == cols - 1 {
+                ui.end_row();
+            }
+        }
+    });
+    ui.advance_cursor_after_rect(tiles.response.rect);
+}
+
+/// Starts the mask of a tile of [`create_tiles`]; `by_key` says the tile was picked by the keyboard or a screen reader.
+fn create_mask(app: &mut LightcraftApp, ctx: &egui::Context, kind: &str, by_key: bool) {
+    // a gradient picked before and not drawn is put down: another choice here replaces it, or
+    // the next drag on the photo would still draw that gradient
+    if crate::panels::detail::gradient_tool(&app.ui.tool).is_some() {
+        app.ui.tool.clear();
+    }
+    match kind {
+        "colorRange" => {
+            // an empty colour range; clicking the photo samples it
+            let _ = app.run("mask.add", json!({"kind": "colorRange"}));
+            app.ui.tool = "colorRange".into();
+            app.toast(ctx, crate::i18n::tr("Click the photo to pick a colour · ⇧-click adds more"));
+        }
+        "object" => start_object(app, ctx, "new"),
+        "prompt" => start_describe(app, "new"),
+        "brush" => {
+            let _ = app.run("tool.brush", json!({"new": true}));
+        }
+        // picked with the pointer, a drag on the photo draws it (#2311); by keyboard
+        // or a screen reader, it is placed at once and its handles move with the arrows
+        "linear" | "radial" if !by_key => {
+            let _ = app.run(&format!("tool.{kind}"), json!({"draw": true}));
+        }
+        "linear" | "radial" => {
+            let _ = app.run(&format!("tool.{kind}"), json!({}));
+        }
+        k => {
+            let _ = app.run("mask.add", json!({"kind": k}));
+        }
+    }
+}
+
+/// The Describe field of a new mask, what the segmenter is doing and the model's download. Says whether it showed
+/// anything.
+fn creation_status(app: &mut LightcraftApp, ui: &mut egui::Ui) -> bool {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    let t = Tokens::get(ui.ctx());
+    let mut shown = app.ui.describe.as_ref().is_some_and(|(op, _)| op == "new");
+    describe_field(app, ui, true);
+    let seg = &app.session.segmenter;
+    let status = if seg.analyzing() {
+        Some("Analyzing the photo for AI masks…")
+    } else if seg.busy() {
+        Some("Selecting…")
+    } else if seg.detail_busy() || app.ui.detail_due.is_some() {
+        Some("Refining the mask's detail…")
+    } else {
+        None
+    };
+    if let Some(status) = status {
+        shown = true;
+        ui.add_space(gap.row);
+        ui.horizontal_top(|ui| {
+            crate::progress::spinner(ui, 14.0);
+            ui.add(egui::Label::new(egui::RichText::new(crate::i18n::tr(status)).color(t.text_dim)).wrap());
         });
-        if d.masks.is_empty() {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+    }
+    // the model download, while its dialog is closed
+    let download = seg.download_status();
+    if download.running && app.ui.dialog.is_none() {
+        shown = true;
+        ui.add_space(gap.row);
+        ui.horizontal(|ui| {
+            // the bar takes what the Details button leaves
+            let details = ui.spacing().interact_size.x + 30.0;
+            sam_download_bar(ui, download.done, download.total, (ui.available_width() - details).max(96.0));
+            if text_button_quiet(ui, "maskSamDetails", crate::i18n::tr("Details"), false).clicked() {
+                app.offer_sam_download(None);
+            }
+        });
+    }
+    shown
+}
+
+/// The indent of the selected mask's parts under its row, where their tree line runs.
+const NEST_INDENT: f32 = 12.0;
+
+/// The masks of the photo, the selected one followed by its parts (and their range controls).
+fn mask_list(app: &mut LightcraftApp, ui: &mut egui::Ui, masks: &[lightcraft_develop::Mask]) {
+    let pad = craft::ui::runtime::env::Env::of(ui).tokens.space.pad;
+    let t = Tokens::get(ui.ctx());
+    egui::Frame::NONE.inner_margin(egui::Margin::symmetric(pad.roomy as i8, pad.regular as i8)).show(ui, |ui| {
+        if masks.is_empty() {
             ui.label(egui::RichText::new(crate::i18n::tr("No masks yet. Choose a mask type above.")).color(t.text_dim));
         }
-        let count = d.masks.len();
-        for (index, m) in d.masks.iter().enumerate() {
+        let count = masks.len();
+        for (index, m) in masks.iter().enumerate() {
             let sel = app.session.active_mask == Some(m.id);
-            if let Some((rid, name)) = app.ui.renaming_mask.as_mut().filter(|(rid, _)| *rid == m.id) {
+            mask_row(app, ui, m, index, count, sel);
+            if sel {
+                nested_parts(app, ui, m);
+            }
+        }
+    });
+}
+
+/// The eye of a mask's row: shows or hides the mask.
+fn mask_eye(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &lightcraft_develop::Mask, rect: Rect) {
+    let t = Tokens::get(ui.ctx());
+    let eye = Hit::new(&format!("maskVisible:{}", m.id), crate::i18n::tr("Show mask")).selected(m.visible).show_at(ui, rect);
+    paint(ui.painter(), rect.shrink(3.0), if m.visible { Icon::Eye } else { Icon::EyeOff }, if eye.hovered() { t.text } else { t.text_dim });
+    if eye.clicked() {
+        let _ = app.run("mask.visible", json!({"id": m.id}));
+    }
+}
+
+/// One mask of the list. Its name is cut short (with …) before the buttons on its right: the eye while the pointer
+/// is on the row or the mask is hidden, and on the selected mask's row the eye, Delete and "…" (the mask's menu,
+/// which a right click or Shift+F10 opens too).
+fn mask_row(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &lightcraft_develop::Mask, index: usize, count: usize, sel: bool) {
+    use craft::ui::contract::Trigger;
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    let t = Tokens::get(ui.ctx());
+    if let Some((rid, name)) = app.ui.renaming_mask.as_mut().filter(|(rid, _)| *rid == m.id) {
+        // inline rename: Enter (or leaving the field) commits, Escape cancels
+        let rid = *rid;
+        let widget = format!("maskRename:{rid}");
+        let r = crate::text_field::TextField::singleline(&widget, name).width(f32::INFINITY).select_on_focus(true).show(ui);
+        // a field that just appeared takes the keyboard at once
+        if !r.editing && r.ending.is_none() {
+            crate::text_field::focus_id(ui.ctx(), r.response.id);
+        }
+        if r.cancelled() {
+            app.ui.renaming_mask = None;
+        } else if r.committed() {
+            let name = name.trim().to_string();
+            app.ui.renaming_mask = None;
+            if !name.is_empty() && name != m.name {
+                let _ = app.run("mask.rename", json!({"id": rid, "name": name}));
+            }
+        }
+        return;
+    }
+    let (_, r) = ui.allocate_space(vec2(ui.available_width(), 30.0));
+    let plate = if sel { Fill::new(t.tool_active, t.tool_active, 4.0) } else { Fill::new(t.chrome, t.hover.gamma_multiply(0.7), 4.0) };
+    let resp = Hit::new(&format!("mask:{}", m.id), m.name.clone()).fill(plate).selected(sel).show_at(ui, r);
+    let icon = m.components.first().map(|c| kind_label(&c.shape).1).unwrap_or(Icon::Mask);
+    paint(ui.painter(), Rect::from_min_size(r.min + vec2(8.0, 7.0), vec2(16.0, 16.0)), icon, t.text_label);
+    // where the name ends: before the buttons
+    let mut name_right = r.right() - 32.0;
+    let mut more = None;
+    if sel {
+        let mut buttons =
+            ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(vec2(4.0, 0.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
+        buttons.spacing_mut().item_spacing.x = gap.tight;
+        more = Some(text_button_quiet(&mut buttons, &format!("maskMenu:{}", m.id), "…", false).on_hover_text(crate::i18n::tr("Mask options")));
+        if icon_button(&mut buttons, "maskDelete", Icon::Trash, vec2(26.0, 24.0), false, true, "Delete mask").clicked() {
+            delete_mask(app, None);
+        }
+        let (_, eye) = buttons.allocate_space(vec2(22.0, 22.0));
+        mask_eye(app, &mut buttons, m, eye);
+        name_right = buttons.min_rect().left() - 4.0;
+    } else if ui.rect_contains_pointer(r) || !m.visible {
+        // show / hide on hover (and always while hidden)
+        // (the pointer test, not `hovered`: over the eye, the row itself no longer counts as hovered)
+        let eye = Rect::from_center_size(pos2(r.right() - 16.0, r.center().y), vec2(22.0, 22.0));
+        mask_eye(app, ui, m, eye);
+    }
+    // a long name is cut short (with …) before the buttons, the full name on hover
+    let color = if m.visible { t.text } else { t.text_disabled };
+    let g = one_line(ui.painter(), &m.name, Tokens::role(ui, TypeRole::Body), color, (name_right - (r.left() + 32.0)).max(0.0));
+    let elided = g.elided;
+    let at = pos2(r.left() + 32.0, r.center().y - g.size().y / 2.0);
+    register(ui, format!("maskName:{}", m.id), Rect::from_min_size(at, g.size()));
+    ui.painter().galley(at, g, color);
+    let resp = if elided { resp.on_hover_text(&m.name) } else { resp };
+    // the mask's own row (name, eye, menu) is where its effect is judged, the eye switching it
+    // on and off: the pointer on it shows no overlay (a component row under it does)
+    if resp.clicked() {
+        let _ = app.run("mask.select", json!({"id": m.id}));
+    }
+    if resp.double_clicked() {
+        app.ui.renaming_mask = Some((m.id, m.name.clone()));
+    }
+    // (the framework's secondary click and Shift+F10, and the "…" of the selected row, which share the one menu;
+    // carrying photos opens nothing)
+    if !measuring(ui) && !crate::widgets::carrying(ui.ctx()) {
+        let mut menu = Menu::context(m.name.clone(), &resp.response).id_salt(("mask-context-menu", m.id));
+        if let Some(more) = &more {
+            menu = menu.opened_by(&more.response, Trigger::Click);
+        }
+        menu.show(ui, |ui, _| mask_menu(app, ui, m.id, &m.name, m.visible, index, count));
+    }
+}
+
+/// The parts of the selected mask, set in under its row with a thin line down their left.
+fn nested_parts(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &lightcraft_develop::Mask) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    let t = Tokens::get(ui.ctx());
+    let margin = egui::Margin { left: (NEST_INDENT + 10.0) as i8, right: 0, top: gap.tight as i8, bottom: gap.tight as i8 };
+    let block = egui::Frame::NONE.inner_margin(margin).show(ui, |ui| component_rows(app, ui, m));
+    let rect = block.response.rect;
+    let x = rect.left() + NEST_INDENT;
+    ui.painter().line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(1.0, t.divider));
+}
+
+/// A row for each part of mask `m`, each followed by its range controls.
+fn component_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &lightcraft_develop::Mask) {
+    let t = Tokens::get(ui.ctx());
+    for (i, c) in m.components.iter().enumerate() {
+        let (_, icon) = kind_label(&c.shape);
+        let label = component_label(c);
+        let row = ui.horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+            paint(ui.painter(), r, icon, t.text_label);
+            let op = match c.op {
+                lightcraft_develop::MaskOp::Add => "",
+                lightcraft_develop::MaskOp::Subtract => "− ",
+                lightcraft_develop::MaskOp::Intersect => {
+                    // drawn: Inter has no ∩, only the CJK faces do (issue #1950)
+                    let (r, _) = ui.allocate_exact_size(vec2(8.0, 16.0), Sense::hover());
+                    intersect_mark(ui.painter(), r, ui.visuals().text_color());
+                    ""
+                }
+            };
+            if let Some((_, _, name)) = app.ui.renaming_component.as_mut().filter(|(mid, k, _)| *mid == m.id && *k == i) {
                 // inline rename: Enter (or leaving the field) commits, Escape cancels
-                let rid = *rid;
-                let widget = format!("maskRename:{rid}");
-                let r = crate::text_field::TextField::singleline(&widget, name).width(f32::INFINITY).select_on_focus(true).show(ui);
+                let widget = format!("componentRename:{i}");
+                let r = crate::text_field::TextField::singleline(&widget, name)
+                    .width((ui.available_width() - 30.0).max(1.0))
+                    .select_on_focus(true)
+                    .show(ui);
                 // a field that just appeared takes the keyboard at once
                 if !r.editing && r.ending.is_none() {
                     crate::text_field::focus_id(ui.ctx(), r.response.id);
                 }
                 if r.cancelled() {
-                    app.ui.renaming_mask = None;
+                    app.ui.renaming_component = None;
                 } else if r.committed() {
                     let name = name.trim().to_string();
-                    app.ui.renaming_mask = None;
-                    if !name.is_empty() && name != m.name {
-                        let _ = app.run("mask.rename", json!({"id": rid, "name": name}));
+                    app.ui.renaming_component = None;
+                    if Some(&name) != c.name.as_ref() {
+                        let _ = app.run("mask.component", json!({"id": m.id, "component": i, "action": "rename", "name": name}));
                     }
                 }
-                continue;
+                return;
             }
-            let (_, r) = ui.allocate_space(vec2(ui.available_width(), 30.0));
-            let plate = if sel { Fill::new(t.tool_active, t.tool_active, 4.0) } else { Fill::new(t.chrome, t.hover.gamma_multiply(0.7), 4.0) };
-            let resp = Hit::new(&format!("mask:{}", m.id), m.name.clone()).fill(plate).selected(sel).show_at(ui, r);
-            let icon = m.components.first().map(|c| kind_label(&c.shape).1).unwrap_or(Icon::Mask);
-            paint(ui.painter(), Rect::from_min_size(r.min + vec2(8.0, 7.0), vec2(16.0, 16.0)), icon, t.text_label);
-            // a long name is cut short (with …) before the eye, the full name on hover
-            let color = if m.visible { t.text } else { t.text_disabled };
-            let g = one_line(ui.painter(), &m.name, t.font(13.0), color, r.width() - 32.0 - 32.0);
-            let elided = g.elided;
-            let at = pos2(r.left() + 32.0, r.center().y - g.size().y / 2.0);
-            register(ui, format!("maskName:{}", m.id), Rect::from_min_size(at, g.size()));
-            ui.painter().galley(at, g, color);
-            let resp = if elided { resp.on_hover_text(&m.name) } else { resp };
-            // the mask's own row (name, eye, menu) is where its effect is judged, the eye switching it
-            // on and off: the pointer on it shows no overlay (a component row under it does)
-            // show / hide on hover (and always while hidden)
-            // (the pointer test, not `hovered`: over the eye, the row itself no longer counts as hovered)
-            if ui.rect_contains_pointer(r) || !m.visible {
-                let er = Rect::from_center_size(pos2(r.right() - 16.0, r.center().y), vec2(22.0, 22.0));
-                let eye = Hit::new(&format!("maskVisible:{}", m.id), crate::i18n::tr("Show mask")).selected(m.visible).show_at(ui, er);
-                paint(
-                    ui.painter(),
-                    er.shrink(3.0),
-                    if m.visible { Icon::Eye } else { Icon::EyeOff },
-                    if eye.hovered() { t.text } else { t.text_dim },
-                );
-                if eye.clicked() {
-                    let _ = app.run("mask.visible", json!({"id": m.id}));
-                }
-            }
-            if resp.clicked() {
-                let _ = app.run("mask.select", json!({"id": m.id}));
-            }
+            // a long name is cut short (with …) before the options button, not past the panel
+            // (a SAM Background's label already says it is inverted)
+            let named_inverted =
+                c.name.is_none() && matches!(&c.shape, MaskShape::Prompt { text, .. } if text == lightcraft_engine::segment::SUBJECT_PROMPT);
+            let text = format!("{op}{label}{}", if c.invert && !named_inverted { crate::i18n::tr(" (inverted)") } else { "" });
+            let room = (ui.available_width() - crate::widgets::text_button_size(ui, "…") - ui.spacing().item_spacing.x).max(0.0);
+            let ink = ui.visuals().text_color();
+            let galley = one_line(ui.painter(), &text, egui::TextStyle::Body.resolve(ui.style()), ink, room);
+            let (_, name_rect) = ui.allocate_space(galley.size());
+            let resp = Hit::new(&format!("component:{i}"), text.clone()).show_at(ui, name_rect);
+            ui.painter().galley(name_rect.min, galley, ink);
             if resp.double_clicked() {
-                app.ui.renaming_mask = Some((m.id, m.name.clone()));
+                app.ui.renaming_component = Some((m.id, i, label.clone()));
             }
-            // (the framework's secondary click and Shift+F10; carrying photos opens nothing)
-            if !measuring(ui) && !crate::widgets::carrying(ui.ctx()) {
-                Menu::context(m.name.clone(), &resp.response)
-                    .id_salt(("mask-context-menu", m.id))
-                    .show(ui, |ui, _| mask_menu(app, ui, m.id, &m.name, m.visible, index, count));
-            }
-            if sel {
-                // right under the selected mask: ＋ adds to it, − takes away from it (any mask
-                // type; Describe… opens its field here)
-                ui.horizontal(|ui| {
-                    ui.add_space(30.0);
-                    let plus = text_button(ui, &format!("maskPlus:{}", m.id), "+", false).on_hover_text(crate::i18n::tr("Add to this mask"));
-                    opener_menu(ui, &plus, ("maskPlus", m.id), "Add to this mask", |ui| component_menu(app, ui, "add", ("maskPlus", m.id)));
-                    let minus = text_button(ui, &format!("maskMinus:{}", m.id), "−", false).on_hover_text(crate::i18n::tr("Subtract from this mask"));
-                    opener_menu(ui, &minus, ("maskMinus", m.id), "Subtract from this mask", |ui| {
-                        component_menu(app, ui, "subtract", ("maskMinus", m.id))
-                    });
-                });
-                describe_field(app, ui, false);
-            }
-        }
-        if !d.masks.is_empty() {
-            ui.add_space(6.0);
-            overlay_options(app, ui);
-        }
-    });
-    let Some(mid) = app.session.active_mask else { return };
-    let Some(m) = d.masks.iter().find(|m| m.id == mid).cloned() else { return };
-    divider(ui);
-    egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 8, bottom: 8 }).show(ui, |ui| {
-        for (i, c) in m.components.iter().enumerate() {
-            let (kind, icon) = kind_label(&c.shape);
-            let label = c.name.clone().unwrap_or_else(|| match &c.shape {
-                MaskShape::Prompt { text, .. } => format!("“{text}”"),
-                _ => menu_label(kind).to_string(),
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let more = text_button_quiet(ui, &format!("componentMenu{i}"), "…", false).on_hover_text(crate::i18n::tr("Component options"));
+                component_row_popup(app, ui, &resp, &more, m.id, i, &label, m.components.len());
             });
-            let row = ui.horizontal(|ui| {
-                let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
-                paint(ui.painter(), r, icon, t.text_label);
-                let op = match c.op {
-                    lightcraft_develop::MaskOp::Add => "",
-                    lightcraft_develop::MaskOp::Subtract => "− ",
-                    lightcraft_develop::MaskOp::Intersect => {
-                        // drawn: Inter has no ∩, only the CJK faces do (issue #1950)
-                        let (r, _) = ui.allocate_exact_size(vec2(8.0, 16.0), Sense::hover());
-                        intersect_mark(ui.painter(), r, ui.visuals().text_color());
-                        ""
-                    }
-                };
-                if let Some((_, _, name)) = app.ui.renaming_component.as_mut().filter(|(mid, k, _)| *mid == m.id && *k == i) {
-                    // inline rename: Enter (or leaving the field) commits, Escape cancels
-                    let widget = format!("componentRename:{i}");
-                    let r = crate::text_field::TextField::singleline(&widget, name)
-                        .width((ui.available_width() - 30.0).max(1.0))
-                        .select_on_focus(true)
-                        .show(ui);
-                    // a field that just appeared takes the keyboard at once
-                    if !r.editing && r.ending.is_none() {
-                        crate::text_field::focus_id(ui.ctx(), r.response.id);
-                    }
-                    if r.cancelled() {
-                        app.ui.renaming_component = None;
-                    } else if r.committed() {
-                        let name = name.trim().to_string();
-                        app.ui.renaming_component = None;
-                        if Some(&name) != c.name.as_ref() {
-                            let _ = app.run("mask.component", json!({"id": m.id, "component": i, "action": "rename", "name": name}));
-                        }
-                    }
-                    return;
-                }
-                // a long name is cut short (with …) before the options button, not past the panel
-                let text = format!("{op}{label}{}", if c.invert { crate::i18n::tr(" (inverted)") } else { "" });
-                let room = (ui.available_width() - crate::widgets::text_button_size(ui, "…") - ui.spacing().item_spacing.x).max(0.0);
-                let ink = ui.visuals().text_color();
-                let galley = one_line(ui.painter(), &text, egui::TextStyle::Body.resolve(ui.style()), ink, room);
-                let (_, name_rect) = ui.allocate_space(galley.size());
-                let resp = Hit::new(&format!("component:{i}"), text.clone()).show_at(ui, name_rect);
-                ui.painter().galley(name_rect.min, galley, ink);
-                if resp.double_clicked() {
-                    app.ui.renaming_component = Some((m.id, i, label.clone()));
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let more = text_button_quiet(ui, &format!("componentMenu{i}"), "…", false).on_hover_text(crate::i18n::tr("Component options"));
-                    component_row_popup(app, ui, &resp, &more, m.id, i, &label, m.components.len());
-                });
-            });
-            // the pointer on a component's row shows the whole mask's overlay, to see where it is
-            if ui.rect_contains_pointer(row.response.rect) {
-                app.ui.mask_hover = app.session.active().map(|photo| (photo, m.id));
-            }
-            range_controls(app, ui, i, &c.shape);
+        });
+        // the pointer on a component's row shows the whole mask's overlay, to see where it is
+        if ui.rect_contains_pointer(row.response.rect) {
+            app.ui.mask_hover = app.session.active().map(|photo| (photo, m.id));
         }
-        ui.add_space(6.0);
-        // wraps: the five actions are wider than a narrow panel
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.y = 6.0;
-            let add = text_button(ui, "maskAddComp", crate::i18n::tr("Add"), false);
+        range_controls(app, ui, i, &c.shape);
+    }
+}
+
+/// What shapes the selected mask: Add, Subtract, Intersect and Invert, the Describe field of a part, the brush
+/// while it is the tool, and Refine Edges.
+fn shape_tools(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, m: &lightcraft_develop::Mask) {
+    let stack = craft::ui::runtime::env::Env::of(ui).tokens.space.gap.stack;
+    egui::Frame::NONE.inner_margin(crate::widgets::panel_margin(stack, stack)).show(ui, |ui| {
+        // one row of four equal icon buttons: the words wrapped into two rows in a narrow German panel
+        let gap = stack;
+        let size = vec2((ui.available_width() - 3.0 * gap) / 4.0, 30.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            let add = mask_action(ui, "maskAddComp", Icon::MaskAdd, size, false, "Add", true);
             opener_menu(ui, &add, "maskAddComp", "Add", |ui| component_menu(app, ui, "add", "maskAddComp"));
-            let sub = text_button(ui, "maskSubComp", crate::i18n::tr("Subtract"), false);
+            let sub = mask_action(ui, "maskSubComp", Icon::MaskSubtract, size, false, "Subtract", true);
             opener_menu(ui, &sub, "maskSubComp", "Subtract", |ui| component_menu(app, ui, "subtract", "maskSubComp"));
-            let int = text_button(ui, "maskIntComp", crate::i18n::tr("Intersect"), false);
+            let int = mask_action(ui, "maskIntComp", Icon::MaskIntersect, size, false, "Intersect", true);
             opener_menu(ui, &int, "maskIntComp", "Intersect", |ui| component_menu(app, ui, "intersect", "maskIntComp"));
-            if text_button(ui, "maskInvert", crate::i18n::tr("Invert"), m.invert).clicked() {
+            if craft::ui::contract::clicked(&mask_action(ui, "maskInvert", Icon::Invert, size, m.invert, "Invert", false)) {
                 let _ = app.run("mask.invert", json!({}));
             }
-            if icon_button(ui, "maskDelete", Icon::Trash, vec2(26.0, 24.0), false, true, "Delete mask").clicked() {
-                delete_mask(app, None);
-            }
         });
+        // (a part to add: its Describe… field opens here)
+        describe_field(app, ui, false);
     });
     if app.ui.tool == "brush" {
         divider(ui);
         brush_settings(app, ui);
     }
-    divider(ui);
-    super::mask_effects::effect_row(app, ui, &m);
-    // (Lens Blur has its own block below)
-    for s in LOCAL.iter().filter(|s| s.id != "lens_blur") {
-        let v = local_get(&m.adjust, s.id);
-        mask_local_scalar(app, ui, (id, m.id), s, v);
+    const REFINE: ControlSpec = spec("refine", "Refine Edges", 0.0, 100.0, 1.0, 0, Track::Plain);
+    mask_local_scalar(app, ui, (id, m.id), &REFINE, m.refine);
+}
+
+/// One of the mask's action buttons: a filled icon button also known to automation as `button:{id}` (as when it was
+/// a text button). `menu` marks a button that opens a menu with a caret in its corner.
+fn mask_action(ui: &mut egui::Ui, id: &str, icon: Icon, size: egui::Vec2, active: bool, name: &str, menu: bool) -> egui::Response {
+    let response = crate::widgets::icon_button_filled(ui, id, icon, size, active, true, name).response;
+    if !measuring(ui) {
+        crate::widgets::register_response(format!("button:{id}"), response.rect, &response);
+        if menu {
+            let at = response.rect.right_bottom() - vec2(5.0, 5.0);
+            let tri = vec![pos2(at.x - 6.0, at.y - 4.0), pos2(at.x, at.y - 4.0), pos2(at.x - 3.0, at.y)];
+            let dim = Tokens::get(ui.ctx()).text_dim;
+            ui.painter().add(egui::Shape::convex_polygon(tri, dim, Stroke::NONE));
+        }
     }
+    response
+}
+
+/// The selected mask's adjustments: Effect, Amount, the groups of sliders and Lens Blur.
+fn adjustments(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, m: &lightcraft_develop::Mask) {
+    divider(ui);
+    super::mask_effects::effect_row(app, ui, m);
     let amt = ControlSpec {
         id: "amount",
         label: "Amount",
@@ -474,22 +600,21 @@ pub(super) fn show_in_panel(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Phot
         track: Track::Plain,
     };
     mask_local_scalar(app, ui, (id, m.id), &amt, m.adjust.amount);
-    let refine = ControlSpec {
-        id: "refine",
-        label: "Refine Edges",
-        section: Section::Light,
-        min: 0.0,
-        max: 100.0,
-        default: 0.0,
-        step: 1.0,
-        decimals: 0,
-        track: Track::Plain,
-    };
-    mask_local_scalar(app, ui, (id, m.id), &refine, m.refine);
+    layout::groups(app, ui, id, m);
     divider(ui);
-    lens_blur_block(app, ui, &m);
-    ui.add_space(30.0);
-    let _ = Stroke::NONE;
+    lens_blur_block(app, ui, m);
+    ui.add_space(craft::theme::Space::S32.px());
+}
+
+/// Opens every group of the mask's sliders, as a user does by clicking their headers.
+#[cfg(test)]
+pub(crate) fn open_all_mask_groups(app: &mut LightcraftApp) {
+    app.ui.mask_open_groups = layout::GROUPS.iter().map(|group| group.id.to_string()).collect();
+}
+
+/// Whether `id` is one of the groups of the mask's sliders (what [`crate::state::UiState::mask_open_groups`] names).
+pub(crate) fn is_mask_group(id: &str) -> bool {
+    layout::GROUPS.iter().any(|group| group.id == id)
 }
 
 /// LightCraft's shortcut gate lets a focused develop slider keep only its arrow keys; the framework may put
@@ -725,6 +850,7 @@ mod mask_local_track {
     use egui::{Color32, CornerRadius, Rect, Response, Vec2, pos2};
     use lightcraft_develop::Track;
     pub(super) fn face(track: Track) -> Option<craft::ui::value_drag::TrackFace<'static>> {
+        // data: a track shows the colours its slider produces, the same in every theme
         let stops = match track {
             Track::Temp => vec!["#193961", "#47566a", "#60666d", "#70705b", "#737339", "#75742a"],
             Track::Tint => vec!["#246123", "#2c552c", "#394739", "#4a3d4c", "#6b336b", "#872c87"],
@@ -802,9 +928,10 @@ mod mask_local_track {
 /// switches it off (the values kept), which side of the mask it blurs (`button:maskLensBlurSide-*`),
 /// then its Amount, Boost and Transition (`lens_blur*` local adjustments, `mask.adjust`).
 fn lens_blur_block(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &lightcraft_develop::Mask) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let a = &m.adjust;
     let open = !app.ui.section_folded("maskLensBlur");
-    let (resp, toggled) = crate::widgets::section_header(ui, "maskLensBlur", "Lens Blur", open, Some(!a.lens_blur_off));
+    let (resp, toggled) = crate::widgets::section_header(ui, "maskLensBlur", "Lens Blur", open, Some(!a.lens_blur_off), false);
     if let Some(on) = toggled {
         // switched on with nothing to blur: a visible amount, as the Edit section's Apply does
         let mut v = json!({"lens_blur_off": !on});
@@ -819,9 +946,9 @@ fn lens_blur_block(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &lightcraft_de
         return;
     }
     ui.add_enabled_ui(!a.lens_blur_off, |ui| {
-        egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 0, bottom: 6 }).show(ui, |ui| {
+        egui::Frame::NONE.inner_margin(crate::widgets::panel_margin(0.0, gap.stack)).show(ui, |ui| {
             let t = Tokens::get(ui.ctx());
-            ui.label(egui::RichText::new(crate::i18n::tr("Blur")).color(t.text_dim).size(11.5));
+            ui.label(egui::RichText::new(crate::i18n::tr("Blur")).color(t.text_dim).font(Tokens::role(ui, TypeRole::Label)));
             let items = [("Selection", "inside"), ("Outside", "outside")];
             let side = if a.lens_blur_outside { 1 } else { 0 };
             if let Some(i) = crate::widgets::segmented(ui, "maskLensBlurSide", &items, Some(side), 2)
@@ -912,7 +1039,7 @@ fn overlay_options(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         ui.add(egui::Label::new(egui::RichText::new(crate::i18n::tr("Overlay")).color(t.text_dim)).selectable(false));
         // Reserve the original dropdown's size and automatic response ID. The SDK owns
         // its list, real focus, proposals and cancellation; only a pick runs the command.
-        let g = one_line(ui.painter(), menu_label(view.label()), t.font(12.5), t.text_label, f32::INFINITY);
+        let g = one_line(ui.painter(), menu_label(view.label()), Tokens::role(ui, TypeRole::Body), t.text_label, f32::INFINITY);
         let (id, rect) = ui.allocate_space(vec2(g.size().x + 44.0, g.size().y.max(20.0)));
         let entries: Vec<_> = MaskView::ALL.into_iter().map(|v| Entry::new(v.name().to_owned(), menu_label(v.label()))).collect();
         let out = Select::new(crate::i18n::tr("Overlay"), Bind::given(view.name().to_owned()), &entries).id(id).enabled(real).show_at(ui, rect);
@@ -964,8 +1091,8 @@ fn overlay_options(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let w = ui.available_width();
     let (row, _) = ui.allocate_exact_size(vec2(w, t.slider_row_h), Sense::hover());
     let pins_id = ui.next_auto_id();
-    let label_rect = Rect::from_min_size(pos2(row.left() + 24.0, row.top() + 4.0), vec2(w - 46.0, 18.0));
-    let track_rect = Rect::from_min_max(pos2(row.left() + 24.0, row.top() + 22.0), pos2(row.right() - 22.0, row.top() + 40.0));
+    let label_rect = Rect::from_min_size(pos2(row.left(), row.top() + 4.0), vec2(w, 18.0));
+    let track_rect = Rect::from_min_max(pos2(row.left(), row.top() + 22.0), pos2(row.right(), row.top() + 40.0));
     let value_rect = Rect::from_min_max(pos2(label_rect.right() - 64.0, label_rect.top()), label_rect.max);
     // the reset hit area is the caption: the value field over the end of the row keeps its own presses
     let label_hit = Rect::from_min_max(label_rect.min, pos2(value_rect.left(), label_rect.bottom()));
@@ -984,7 +1111,7 @@ fn overlay_options(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         label_rect.left_center(),
         egui::Align2::LEFT_CENTER,
         crate::i18n::tr("Opacity"),
-        t.font(12.5),
+        Tokens::role(ui, TypeRole::Body),
         if enabled { t.text_label } else { t.text_disabled },
     );
     let out = Slider::new(Bind::bound(&mut value).reset(spec.default), spec.min..=spec.max)
@@ -1029,6 +1156,25 @@ fn overlay_options(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 app.ui.mask_overlay_opacity = value as f32;
             }
         }
+    }
+    // every visible mask at once, as Ctrl+Shift+O does
+    let all = app.ui.mask_overlay_all;
+    let all_mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
+    let all_base = crate::i18n::tr("Show all overlays");
+    let all_tip = match crate::shortcuts::shortcut_of(&app.ui.settings.keymap, "view.maskOverlayAll") {
+        Some(sc) => format!("{all_base} ({})", crate::menubar::shortcut_text(sc, all_mac)),
+        None => all_base.to_string(),
+    };
+    let all_changed = {
+        let out = Checkbox::new(Bind::given(all)).id_salt("mask-overlay-all").label(all_base.to_owned()).enabled(real).show(ui);
+        if real {
+            crate::widgets::register_response("button:maskOverlayAll", out.response.rect, &out.response);
+        }
+        out.response.clone().on_hover_text(all_tip);
+        out.events.committed().is_some()
+    };
+    if real && ui.is_enabled() && all_changed {
+        app.ui.mask_overlay_all = !all;
     }
     let mut pins = app.ui.mask_pins;
     let changed = {
@@ -1113,7 +1259,7 @@ fn range_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, comp: usize, shape
             label_rect.left_center(),
             egui::Align2::LEFT_CENTER,
             caption,
-            t.font(12.5),
+            Tokens::role(ui, TypeRole::Body),
             if enabled { t.text_label } else { t.text_disabled },
         );
         let track = Slider::new(Bind::given(value).reset(spec.default), spec.min..=spec.max)
@@ -1220,7 +1366,7 @@ fn range_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, comp: usize, shape
     };
     match shape {
         MaskShape::LuminanceRange { lo, hi, lo_feather, hi_feather } => {
-            ui.label(egui::RichText::new(crate::i18n::tr("Select Luminance Range")).color(t.text_dim).size(11.5));
+            ui.label(egui::RichText::new(crate::i18n::tr("Select Luminance Range")).color(t.text_dim).font(Tokens::role(ui, TypeRole::Label)));
             let (lo, hi) = (*lo, *hi);
             let w = ui.available_width().min(240.0);
             let (_, rect) = ui.allocate_space(vec2(w, 18.0));
@@ -1235,6 +1381,7 @@ fn range_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, comp: usize, shape
                     pos2(rect.left() + (a + 1.0 / n as f32) * w + 0.5, rect.bottom() - 4.0),
                 );
                 let g = (a * 255.0) as u8;
+                // data: the luminance the range selects
                 p.rect_filled(r, 0.0, egui::Color32::from_gray(g));
             }
             let x = |v: f64| rect.left() + v.clamp(0.0, 1.0) as f32 * w;
@@ -1245,8 +1392,8 @@ fn range_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, comp: usize, shape
                 egui::StrokeKind::Middle,
             );
             for v in [lo, hi] {
-                p.circle_filled(pos2(x(v), rect.center().y), 5.0, egui::Color32::WHITE);
-                p.circle_stroke(pos2(x(v), rect.center().y), 5.0, Stroke::new(1.0, egui::Color32::from_gray(40)));
+                p.circle_filled(pos2(x(v), rect.center().y), 5.0, t.photo_mark);
+                p.circle_stroke(pos2(x(v), rect.center().y), 5.0, Stroke::new(1.0, t.photo_shade));
             }
             // Choose at the press position, then keep that handle for the entire drag. Testing
             // proximity on every frame can move the opposite endpoint after a fast/crossing drag.
@@ -1346,22 +1493,34 @@ fn range_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, comp: usize, shape
                 }
                 app.run("mask.update", json!({"component": comp, "shape": s}))
             });
-            ui.label(egui::RichText::new(crate::i18n::tr("− harder border · + softer border")).color(t.text_dim).size(11.0));
+            ui.label(
+                egui::RichText::new(crate::i18n::tr("− harder border · + softer border")).color(t.text_dim).font(Tokens::role(ui, TypeRole::Caption)),
+            );
         }
         MaskShape::ColorRange { samples, refine } => {
             ui.horizontal(|ui| {
                 ui.label(
                     egui::RichText::new(crate::i18n::tr_format!("{} sample{}", samples.len(), if samples.len() == 1 { "" } else { "s" }))
                         .color(t.text_dim)
-                        .size(11.5),
+                        .font(Tokens::role(ui, TypeRole::Label)),
                 );
                 let picking = app.ui.tool == "colorRange";
-                if text_button(ui, &format!("colorPick{comp}"), crate::i18n::tr("Pick"), picking)
-                    .on_hover_text(crate::i18n::tr("Click the photo to pick a colour; ⇧-click adds more (up to 5)"))
-                    .clicked()
-                {
-                    app.ui.tool = if picking { String::new() } else { "colorRange".into() };
-                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let id = format!("colorPick{comp}");
+                    let hint = crate::i18n::tr("Click the photo to pick a colour; ⇧-click adds more (up to 5)");
+                    // the button's name is "Pick"; the hover text says how to pick
+                    let pick = crate::widgets::icon_button_filled(ui, &id, Icon::Picker, vec2(36.0, 26.0), picking, true, "Pick").on_hover_text(hint);
+                    if !measuring(ui) {
+                        crate::widgets::register_response(format!("button:{id}"), pick.response.rect, &pick.response);
+                        // what a screen reader adds to the name
+                        ui.ctx().accesskit_node_builder(pick.response.id, |node| {
+                            node.set_description(hint.to_owned());
+                        });
+                    }
+                    if pick.clicked() {
+                        app.ui.tool = if picking { String::new() } else { "colorRange".into() };
+                    }
+                });
             });
             let spec = ControlSpec {
                 id: "refine",
@@ -1664,7 +1823,8 @@ fn describe_field(app: &mut LightcraftApp, ui: &mut egui::Ui, new_mask: bool) {
     if (op == "new") != new_mask {
         return;
     }
-    ui.add_space(8.0);
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    ui.add_space(gap.item);
     let prompt = match op.as_str() {
         "subtract" => "Describe what to leave out",
         "intersect" => "Describe what to keep",
@@ -1725,7 +1885,7 @@ fn describe_field(app: &mut LightcraftApp, ui: &mut egui::Ui, new_mask: bool) {
 /// menu from the others'. Nothing is drawn while only measuring.
 fn opener_menu(
     ui: &mut egui::Ui,
-    opener: &crate::widgets::TextButtonOutput,
+    opener: &egui::Response,
     key: impl std::hash::Hash + std::fmt::Debug,
     label: &str,
     mut body: impl FnMut(&mut egui::Ui),
@@ -1736,24 +1896,24 @@ fn opener_menu(
     }
     // The open state lives here, a pass at a time: a menu whose opener stops drawing closes.
     let pass = ui.ctx().cumulative_pass_nr();
-    let open_id = opener.response.id.with("mask-opener-menu-open");
+    let open_id = opener.id.with("mask-opener-menu-open");
     let mut open = ui
         .data(|d| d.get_temp::<(u64, bool)>(open_id))
         .filter(|(last, _)| *last == pass || last.saturating_add(1) == pass)
         .is_some_and(|(_, open)| open);
     // Escape closes it while the keyboard is still on the button, outside the menu: a long press opens it there, and
     // the button has no use for the Escape the runtime hands it.
-    let opener_id = opener.response.id;
+    let opener_id = opener.id;
     // The button's own activation (pointer, long release, keyboard) toggles it; Manual, as the presets menu does, so
     // the menu's pointer trigger does not toggle it a second time.
-    if opener.clicked() {
+    if craft::ui::contract::clicked(opener) {
         open = !open;
     }
     let layer_id = open_id.with("layer");
     let menu_layer = ui.data(|d| d.get_temp::<egui::LayerId>(layer_id));
     Menu::new(crate::i18n::tr(label).to_owned())
         .id_salt(("mask-opener-menu", key))
-        .opened_by(&opener.response, Trigger::Manual)
+        .opened_by(opener, Trigger::Manual)
         .open(Bind::bound(&mut open))
         .show(ui, |ui, _| {
             // the rows' layer, so a later Escape on a row is known to be this menu's
@@ -1902,7 +2062,7 @@ fn brush_settings(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             label_rect.left_center(),
             egui::Align2::LEFT_CENTER,
             caption,
-            t.font(12.5),
+            Tokens::role(ui, TypeRole::Body),
             if enabled { t.text_label } else { t.text_disabled },
         );
         let mut value = current;
@@ -1969,11 +2129,11 @@ fn brush_settings(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         (enabled && value.is_finite() && value != current).then_some(value.clamp(spec.min, spec.max))
     }
 
-    let t = Tokens::get(ui.ctx());
     let owner = (app.session.library_generation(), app.session.active(), app.session.active_mask);
-    egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 6, bottom: 0 }).show(ui, |ui| {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    egui::Frame::NONE.inner_margin(crate::widgets::panel_margin(gap.stack, 0.0)).show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(crate::i18n::tr("Brush")).font(t.semibold(13.0)));
+            ui.label(egui::RichText::new(crate::i18n::tr("Brush")).font(Tokens::role(ui, TypeRole::BodyStrong)));
             if text_button(ui, "brushAdd", crate::i18n::tr("Add"), !app.ui.brush_erase).clicked() {
                 app.ui.brush_erase = false;
             }

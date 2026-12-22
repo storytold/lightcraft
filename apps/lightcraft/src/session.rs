@@ -109,12 +109,14 @@ pub(crate) fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::
                 .map(|p| p.to_string_lossy().to_string())
                 .collect()
         })),
-        pick_denoise_model: Some(Box::new(|| {
-            file_dialog()
-                .add_filter_nocase(lightcraft_ui_egui::i18n::tr("ONNX model"), &["onnx"])
-                .pick_file()
-                .map(|p| vec![p.to_string_lossy().into_owned()])
-                .unwrap_or_default()
+        pick_denoise_model: Some(Box::new(|allow_archive| {
+            let dialog = file_dialog();
+            let dialog = if allow_archive {
+                dialog.add_filter_nocase(lightcraft_ui_egui::i18n::tr("Denoise model"), &["onnx", "dtmodel"])
+            } else {
+                dialog.add_filter_nocase(lightcraft_ui_egui::i18n::tr("ONNX model"), &["onnx"])
+            };
+            dialog.pick_file().map(|p| vec![p.to_string_lossy().into_owned()]).unwrap_or_default()
         })),
         pick_preset_files: Some(Box::new(|| {
             file_dialog()
@@ -162,6 +164,11 @@ pub(crate) fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::
         screen_profile: win_screen_profile::service(cc),
         #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
         screen_profile: None,
+        // macOS: a running job keeps the Mac awake and the window out of App Nap
+        #[cfg(target_os = "macos")]
+        keep_awake: Some(keep_awake::service()),
+        #[cfg(not(target_os = "macos"))]
+        keep_awake: None,
         pick_display_profile: Some(Box::new(|| {
             let mut d = file_dialog()
                 .set_title(lightcraft_ui_egui::i18n::tr("Choose Monitor Profile"))
@@ -173,7 +180,7 @@ pub(crate) fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::
         })),
         save_preset_file: Some(Box::new(|name: &str| {
             file_dialog()
-                .set_title(lightcraft_ui_egui::i18n::tr("Export Presets"))
+                .set_title(lightcraft_ui_egui::i18n::tr_ctx(lightcraft_ui_egui::i18n::DEVELOP_PRESETS_CONTEXT, "Export Presets"))
                 .add_filter_nocase(lightcraft_ui_egui::i18n::tr("LightCraft Preset"), &["lcpreset"])
                 .set_file_name(name)
                 .save_file()

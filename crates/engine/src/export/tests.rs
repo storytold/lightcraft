@@ -173,6 +173,49 @@ fn size_limit_respected() {
     assert!(b.len() <= kb as usize * 1024);
 }
 
+/// The quantisation tables of a JPEG: what its quality sets, whatever the pixels.
+fn quant_tables(jpeg: &[u8]) -> Vec<u8> {
+    let (mut i, mut tables) = (2, Vec::new());
+    while jpeg[i] == 0xFF && jpeg[i + 1] != 0xDA {
+        let len = usize::from(u16::from_be_bytes([jpeg[i + 2], jpeg[i + 3]]));
+        if jpeg[i + 1] == 0xDB {
+            tables.extend_from_slice(&jpeg[i + 4..i + 2 + len]);
+        }
+        i += 2 + len;
+    }
+    assert!(!tables.is_empty(), "no quantisation tables");
+    tables
+}
+
+// Issue #3033: a size limit can cut the quality far below the requested one, so each file says
+// what it settled on; without a limit the file is written at the requested quality and says nothing
+#[test]
+fn a_size_limit_reports_the_quality_it_settled_on() {
+    let mut s = crate::Session::with_demo();
+    let ids: Vec<_> = s.visible().iter().copied().take(1).collect();
+    let limited = ExportOptions::from_json(&json!({"format": "jpeg", "quality": 90, "limitKb": 8, "width": 512}));
+    let (files, written, _) = lanes_batch(&mut s, &ids, &limited, 1, true, usize::MAX);
+    let files = files.unwrap();
+    let q = files[0]["quality"].as_u64().unwrap_or_else(|| panic!("no quality: {files:?}"));
+    assert!((1..90).contains(&q), "{files:?}");
+    assert!(files[0]["bytes"].as_u64().unwrap() <= 8 * 1024, "{files:?}");
+    // the number is the file's: it has the tables that quality writes (not the same bytes: a GPU
+    // render may differ from a CPU one by an LSB, see `shape`)
+    let at_q = encode_image(&test_image(), &ExportOptions { quality: q as u8, ..Default::default() }).unwrap();
+    assert_eq!(quant_tables(&written[0].1), quant_tables(&at_q), "reported quality {q}");
+    let plain = ExportOptions::from_json(&json!({"format": "jpeg", "quality": 90, "width": 512}));
+    let (files, _, _) = lanes_batch(&mut s, &ids, &plain, 1, true, usize::MAX);
+    assert!(files.unwrap()[0].get("quality").is_none());
+}
+
+#[test]
+fn a_size_limit_is_tight_below_half_a_bit_per_pixel() {
+    assert!(size_limit_is_tight(1024, 5152 * 7728), "1 MB over 40 MP is about 0.2 bits per pixel");
+    assert!(!size_limit_is_tight(1024, 1365 * 2048), "about 3 bits per pixel");
+    assert!(!size_limit_is_tight(200, 1365 * 2048), "0.6 bits per pixel: a smooth demo scene fits at quality 87");
+    assert!(!size_limit_is_tight(1024, 0));
+}
+
 #[test]
 fn hdr_jpeg_size_limit_respected() {
     let img = Rgba8::from_fn(256, 192, |x, y| {
@@ -188,12 +231,31 @@ fn hdr_jpeg_size_limit_respected() {
     let opts = ExportOptions { hdr: true, quality: 100, limit_kb: Some(u32::MAX), ..Default::default() };
     let full = encode_gain_map_jpeg(&img, &hdr, &opts, None).unwrap();
     let kb = (full.len() / 2048) as u32;
-    let limited = encode_gain_map_jpeg(&img, &hdr, &ExportOptions { limit_kb: Some(kb), ..opts.clone() }, None).unwrap();
+    let (limited, q) = encoding::encode_gain_map_with_quality(&img, &hdr, &ExportOptions { limit_kb: Some(kb), ..opts.clone() }, None).unwrap();
     assert!(limited.len() <= kb as usize * 1024, "{} bytes exceeds {kb} KB", limited.len());
+    assert!(q.is_some_and(|q| q < 100), "the limit lowered the quality: {q:?}");
     let decoded = lightcraft_codecs::gainmap::read_jpeg(&limited).unwrap();
     assert!(decoded.meta.alternate_headroom > 1.0, "the gain map must survive size limiting");
     let impossible = encode_gain_map_jpeg(&img, &hdr, &ExportOptions { limit_kb: Some(1), ..opts }, None);
     assert!(impossible.is_err_and(|e| e.contains("cannot fit within 1 KB")));
+}
+
+#[test]
+fn clipboard_watermark_survives_removal_of_the_graphic_during_rendering() {
+    let path = std::env::temp_dir().join(format!("lc-copy-mark-{}.png", std::process::id()));
+    let bytes = lightcraft_codecs::encode_png(&EncodeImage::rgba8(&test_image()), &EncodeMeta::default()).unwrap();
+    std::io::Write::write_all(&mut std::fs::File::create_new(&path).unwrap(), &bytes).unwrap();
+    let wm = Watermark { image: path.to_string_lossy().into(), opacity: 1.0, rotation: 90, ..Default::default() };
+    let logo = watermark_logo(&wm.image).unwrap();
+    let photo = test_image();
+    let mut expected = photo.clone();
+    draw_watermark(&mut expected, &wm);
+    std::fs::remove_file(path).unwrap();
+    assert!(photo.data != expected.data);
+    let options = ExportOptions { watermark: Some(wm), ..Default::default() };
+    let mut copy = photo;
+    encoding::finish_8bit_in_place(&mut copy, &options, Some(&logo));
+    assert!(copy.data == expected.data, "the validated logo must still be on the clipboard image");
 }
 
 #[test]
@@ -398,6 +460,129 @@ fn sharpen_deep_survives_non_finite_samples() {
     }
     let mut all_nan = DeepImage { width: 3, height: 3, space: OutputSpace::Srgb, samples: DeepSamples::F32(vec![nan; 27]) };
     output_sharpen_deep(&mut all_nan, SharpenFor::Screen, SharpenAmount::Standard);
+}
+
+/// Output sharpening works in place, a band of rows at a time: every pixel is bit for bit what filtering whole planes
+/// gives, for images that end around a band's edge or are smaller than a band or the filter, and for non-finite samples.
+#[test]
+fn banded_sharpening_matches_whole_image_sharpening() {
+    let band = encoding::SHARPEN_BAND;
+    for h in [3, 4, 7, band - 1, band, band + 1, band + 2, band + 3, band + 4, 2 * band + 1] {
+        assert_sharpens_like_whole_image(3, h, SharpenFor::Matte, SharpenAmount::High);
+    }
+    for target in [SharpenFor::Screen, SharpenFor::Glossy, SharpenFor::Matte] {
+        for amount in [SharpenAmount::Low, SharpenAmount::Standard, SharpenAmount::High] {
+            assert_sharpens_like_whole_image(8, band + 3, target, amount);
+        }
+    }
+}
+
+/// Noise in each sample type (the float one with samples out of range and non-finite ones), sharpened both ways.
+fn assert_sharpens_like_whole_image(w: usize, h: usize, target: SharpenFor, amount: SharpenAmount) {
+    let mut seed = 1u32;
+    let mut noise = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed
+    };
+    let whole = |src: Vec<[f32; 3]>| unsharp_whole(w, h, &src, target, amount).unwrap().into_flattened();
+    let deep = |samples: DeepSamples| {
+        let mut img = DeepImage { width: w, height: h, space: OutputSpace::Srgb, samples };
+        output_sharpen_deep(&mut img, target, amount);
+        img.samples
+    };
+    let case = format!("{w} x {h}, {target:?}, {amount:?}");
+
+    let mut img = Rgba8 { width: w, height: h, data: (0..w * h).map(|_| noise().to_le_bytes()).collect() };
+    let mut want = img.clone();
+    let sharp = whole(img.data.iter().map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]).collect());
+    for (p, v) in want.data.iter_mut().zip(sharp.as_chunks::<3>().0) {
+        for c in 0..3 {
+            p[c] = v[c].round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    output_sharpen(&mut img, target, amount);
+    assert!(img == want, "8-bit, {case}");
+
+    let v: Vec<u16> = (0..w * h * 3).map(|_| noise() as u16).collect();
+    let sharp = whole(v.as_chunks::<3>().0.iter().map(|p| p.map(|x| x as f32)).collect());
+    let want: Vec<u16> = sharp.iter().map(|s| s.round().clamp(0.0, 65535.0) as u16).collect();
+    let DeepSamples::U16(got) = deep(DeepSamples::U16(v)) else { panic!("expected U16 samples") };
+    assert!(got == want, "16-bit, {case}");
+
+    let v: Vec<f32> = (0..w * h * 3)
+        .map(|_| match noise() % 64 {
+            0 => f32::NAN,
+            1 => f32::INFINITY,
+            2 => f32::NEG_INFINITY,
+            _ => noise() as f32 / u32::MAX as f32 * 3.0 - 1.0,
+        })
+        .collect();
+    let sharp = whole(v.as_chunks::<3>().0.iter().map(|p| p.map(|x| if x.is_finite() { x } else { 0.0 })).collect());
+    let want: Vec<u32> = sharp.iter().map(|s| s.max(0.0).to_bits()).collect();
+    let DeepSamples::F32(got) = deep(DeepSamples::F32(v)) else { panic!("expected F32 samples") };
+    assert!(got.iter().map(|s| s.to_bits()).eq(want), "float, {case}");
+}
+
+/// The sharpened values of `src` (`w × h`) from filters over whole planes: the reference for the banded [`output_sharpen`].
+fn unsharp_whole(w: usize, h: usize, src: &[[f32; 3]], target: SharpenFor, amount: SharpenAmount) -> Option<Vec<[f32; 3]>> {
+    let (sigma, base) = match target {
+        SharpenFor::None => return None,
+        SharpenFor::Screen => (0.7f32, 0.65f32),
+        SharpenFor::Glossy => (0.8, 0.85),
+        SharpenFor::Matte => (1.0, 1.05),
+    };
+    let k = base
+        * match amount {
+            SharpenAmount::Low => 0.5,
+            SharpenAmount::Standard => 1.0,
+            SharpenAmount::High => 1.6,
+        };
+    if w < 3 || h < 3 {
+        return None;
+    }
+    let luma: Vec<f32> = src.iter().map(|p| 0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2]).collect();
+    let r = (3.0 * sigma).ceil() as isize;
+    let taps: Vec<f32> = (-r..=r).map(|d| (-((d * d) as f32) / (2.0 * sigma * sigma)).exp()).collect();
+    let norm: f32 = taps.iter().sum();
+    let taps: Vec<f32> = taps.iter().map(|t| t / norm).collect();
+    let gauss = |acc: f32, d: isize, v: f32| acc + v * taps[(d + r) as usize];
+    let blur = separable(&separable(&luma, w, h, r, true, 0.0, gauss), w, h, r, false, 0.0, gauss);
+    let lo = |acc: f32, _: isize, v: f32| acc.min(v);
+    let hi = |acc: f32, _: isize, v: f32| acc.max(v);
+    let lo = separable(&separable(&luma, w, h, 1, true, f32::INFINITY, lo), w, h, 1, false, f32::INFINITY, lo);
+    let hi = separable(&separable(&luma, w, h, 1, true, f32::NEG_INFINITY, hi), w, h, 1, false, f32::NEG_INFINITY, hi);
+    Some(
+        src.iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let (y, margin) = (luma[i], (hi[i] - lo[i]) * encoding::SHARPEN_OVERSHOOT);
+                // max/min rather than clamp: never panics, even on bounds a non-finite input left inverted or NaN.
+                let sharp = (y + (y - blur[i]) * k).max(lo[i] - margin).min(hi[i] + margin);
+                p.map(|v| v + sharp - y)
+            })
+            .collect(),
+    )
+}
+
+/// One pass of a separable filter over a `w × h` plane: each value folds (`f(acc, offset, value)`,
+/// from `init`) its neighbours up to `reach` away along a row (`horizontal`) or a column, edges repeated.
+fn separable(inp: &[f32], w: usize, h: usize, reach: isize, horizontal: bool, init: f32, f: impl Fn(f32, isize, f32) -> f32 + Sync) -> Vec<f32> {
+    let mut out = vec![0.0; inp.len()];
+    lightcraft_raster::par_rows(&mut out, w, |y, row| {
+        for (x, o) in row.iter_mut().enumerate() {
+            *o = (-reach..=reach).fold(init, |acc, d| {
+                let i = if horizontal {
+                    y * w + (x as isize + d).clamp(0, w as isize - 1) as usize
+                } else {
+                    (y as isize + d).clamp(0, h as isize - 1) as usize * w + x
+                };
+                f(acc, d, inp[i])
+            });
+        }
+    });
+    out
 }
 
 /// Exported files carry keywords as Lightroom Classic writes them: names flat in `dc:subject`
@@ -2121,6 +2306,7 @@ fn photos_of_one_batch_with_the_same_name_never_replace_or_skip_each_other() {
         sidecars: vec![("xmp", bytes.to_vec())],
         gpu_fallback: None,
         location_removed: None,
+        limit_quality: None,
     };
     for conflict in [Conflict::Overwrite, Conflict::Skip, Conflict::Unique] {
         let o = ExportOptions { conflict, ..Default::default() };
@@ -2156,6 +2342,7 @@ fn the_conflict_policy_still_applies_to_files_already_on_disk() {
         sidecars: Vec::new(),
         gpu_fallback: None,
         location_removed: None,
+        limit_quality: None,
     };
     for (conflict, want) in [(Conflict::Overwrite, Some("out/a.jpg")), (Conflict::Skip, None), (Conflict::Unique, Some("out/a-2.jpg"))] {
         let o = ExportOptions { conflict, ..Default::default() };
@@ -2202,6 +2389,7 @@ fn export_on_disk(blind: bool, before: &[(&str, &[u8])], batch: &[(&str, &[u8])]
             sidecars: Vec::new(),
             gpu_fallback: None,
             location_removed: None,
+            limit_quality: None,
         };
         placer.place(lightcraft_catalog::PhotoId(i as u64 + 1), name.to_string(), None, None, &guard, Ok(e)).unwrap();
     }
@@ -2335,6 +2523,7 @@ fn names_keep_both_photos_on_the_real_disk(tag: &str, first: &str, second: &str)
                 sidecars: Vec::new(),
                 gpu_fallback: None,
                 location_removed: None,
+                limit_quality: None,
             };
             placer.place(lightcraft_catalog::PhotoId(i as u64 + 1), name.into(), None, None, &guard, Ok(e)).unwrap();
         }
@@ -2345,4 +2534,96 @@ fn names_keep_both_photos_on_the_real_disk(tag: &str, first: &str, second: &str)
         assert_eq!(on_disk, vec![b"one".to_vec(), b"two".to_vec()], "{first} and {second}, round {round}: both photos, in two files");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What was shot on film is embedded as `lc:` properties. Make, Model and LensModel stay the scanner's unless the
+/// export is told to write the film camera there: then they name the film camera and lens, the scanner is kept in
+/// `lc:scanCamera` and `lc:scanLens`, and reading the file back puts the scanner back as the photo's camera.
+#[test]
+fn film_notes_are_embedded_and_the_film_camera_replaces_the_scanner_only_when_asked() {
+    use lightcraft_catalog::{Catalog, Photo, PhotoId, Source};
+    let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 0 }, "scan.jpg", "jpeg", 10, 10, "2026-09-30T00:00:00");
+    (p.meta.make, p.meta.camera) = ("Epson".into(), "Epson V600".into());
+    (p.meta.lens_make, p.meta.lens) = ("Optik".into(), "Scanner lens".into());
+    (p.meta.film_stock, p.meta.film_camera, p.meta.film_lens) = ("Portra 400".into(), "Pentax K1000".into(), "SMC 50mm f/2".into());
+    let embedded = |o: &ExportOptions| {
+        let m = export_metadata(&p, &Catalog::new(), o).unwrap();
+        let jpg = encode_with_metadata(&test_image(), o, Some(&m)).unwrap();
+        let xmp = lightcraft_meta::embedded(&jpg).xmp.expect("an XMP packet");
+        (lightcraft_meta::extract(&jpg), lightcraft_meta::parse_xmp(&xmp).unwrap().metadata.film, xmp)
+    };
+
+    let (exif, film, _) = embedded(&ExportOptions::default());
+    assert_eq!((exif.make.as_deref(), exif.model.as_deref(), exif.lens_model.as_deref()), (Some("Epson"), Some("V600"), Some("Scanner lens")));
+    assert_eq!(
+        (film.stock.as_deref(), film.camera.as_deref(), film.lens.as_deref()),
+        (Some("Portra 400"), Some("Pentax K1000"), Some("SMC 50mm f/2"))
+    );
+    assert_eq!((film.scan_camera, film.scan_lens), (None, None));
+
+    let no_camera = ExportOptions { metadata: MetadataPolicy::AllExceptCamera, ..Default::default() };
+    let (_, film, _) = embedded(&no_camera);
+    assert_eq!((film.stock.as_deref(), film.camera, film.lens), (Some("Portra 400"), None, None), "the stock is not camera identity");
+
+    let as_exif = ExportOptions { film_camera_as_exif: true, ..Default::default() };
+    let (exif, film, xmp) = embedded(&as_exif);
+    assert_eq!((exif.make, exif.model.as_deref(), exif.lens_model.as_deref()), (None, Some("Pentax K1000"), Some("SMC 50mm f/2")));
+    assert_eq!((film.scan_camera.as_deref(), film.scan_lens.as_deref()), (Some("Epson V600"), Some("Scanner lens")));
+    // the option does nothing under a policy that leaves the camera out
+    let (exif, _, _) = embedded(&ExportOptions { film_camera_as_exif: true, ..no_camera });
+    assert_eq!(exif.model, None);
+
+    // read back, as an import does: the file's Exif now says Pentax K1000, the packet says what it replaced
+    let mut back = Photo::new(PhotoId(2), Source::Demo { scene: 0 }, "scan.jpg", "jpeg", 10, 10, "2026-09-30T00:00:00");
+    (back.meta.camera, back.meta.lens) = ("Pentax K1000".into(), "SMC 50mm f/2".into());
+    let sc = crate::sidecar::parse_sidecar(&xmp, crate::crs::Target::Rendered).unwrap();
+    crate::sidecar::merge_into(&mut back, &sc, &[], "now");
+    assert_eq!((back.meta.make.as_str(), back.meta.camera.as_str()), ("Epson", "Epson V600"), "camera and its make come back as they were");
+    assert_eq!((back.meta.lens_make.as_str(), back.meta.lens.as_str()), ("Optik", "Scanner lens"));
+    assert_eq!((back.meta.film_camera.as_str(), back.meta.film_stock.as_str()), ("Pentax K1000", "Portra 400"));
+
+    // a scanner field that was blank stays blank on re-import, and a lens maker comes back without a lens name
+    for (camera, lens_make, lens) in [("", "", ""), ("Epson V600", "Optik", "")] {
+        let mut q = p.clone();
+        q.meta.camera = camera.into();
+        q.meta.make = if camera.is_empty() { String::new() } else { "Epson".into() };
+        (q.meta.lens_make, q.meta.lens) = (lens_make.into(), lens.into());
+        let m = export_metadata(&q, &Catalog::new(), &as_exif).unwrap();
+        let jpg = encode_with_metadata(&test_image(), &as_exif, Some(&m)).unwrap();
+        let xmp = lightcraft_meta::embedded(&jpg).xmp.expect("an XMP packet");
+        let mut back = Photo::new(PhotoId(3), Source::Demo { scene: 0 }, "scan.jpg", "jpeg", 10, 10, "2026-09-30T00:00:00");
+        (back.meta.camera, back.meta.lens) = ("Pentax K1000".into(), "SMC 50mm f/2".into());
+        let sc = crate::sidecar::parse_sidecar(&xmp, crate::crs::Target::Rendered).unwrap();
+        crate::sidecar::merge_into(&mut back, &sc, &[], "now");
+        assert_eq!((back.meta.camera.as_str(), back.meta.make.as_str()), (camera, q.meta.make.as_str()), "camera {camera:?}");
+        assert_eq!((back.meta.lens_make.as_str(), back.meta.lens.as_str()), (lens_make, lens), "lens {lens:?}");
+    }
+}
+
+/// `filmCameraAsExif` is a stored export option: off unless given, and refused when it is not a boolean.
+#[test]
+fn film_camera_as_exif_is_an_off_by_default_boolean_option() {
+    assert!(!ExportOptions::from_json(&json!({})).film_camera_as_exif);
+    assert!(ExportOptions::from_json(&json!({"filmCameraAsExif": true})).film_camera_as_exif);
+    assert!(ExportOptions::from_params(&json!({"filmCameraAsExif": "yes"})).is_err());
+}
+
+/// `filmCameraAsExif` replaces the scanner in Exif only where the file keeps it in XMP: an AVIF has no XMP, so its Exif
+/// keeps the scanner's Make and Model, while a JPEG gets the film camera.
+#[test]
+fn film_camera_as_exif_keeps_the_scanner_in_a_format_without_xmp() {
+    use lightcraft_catalog::{Catalog, Photo, PhotoId, Source};
+    let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 0 }, "scan.jpg", "jpeg", 10, 10, "2026-09-30T00:00:00");
+    (p.meta.make, p.meta.camera) = ("Epson".into(), "Epson V600".into());
+    (p.meta.film_camera, p.meta.film_lens) = ("Pentax K1000".into(), "SMC 50mm f/2".into());
+    let exif_of = |format| {
+        let o = ExportOptions { format, film_camera_as_exif: true, ..Default::default() };
+        let m = export_metadata(&p, &Catalog::new(), &o).unwrap();
+        let file = encode_with_metadata(&test_image(), &o, Some(&m)).unwrap();
+        lightcraft_meta::extract(&file)
+    };
+    let avif = exif_of(ExportFormat::Avif);
+    assert_eq!((avif.make.as_deref(), avif.model.as_deref()), (Some("Epson"), Some("V600")));
+    let jpeg = exif_of(ExportFormat::Jpeg);
+    assert_eq!((jpeg.make, jpeg.model.as_deref()), (None, Some("Pentax K1000")));
 }

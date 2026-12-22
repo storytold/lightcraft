@@ -21,6 +21,8 @@ struct Flaky {
     appends_only: bool,
     /// Simulate running out of space just after the upgrade snapshot.
     full_after_snapshot: bool,
+    /// `flush` times out, with nothing held that `unwritten` could name.
+    flush_times_out: Arc<AtomicBool>,
 }
 
 impl Flaky {
@@ -60,6 +62,12 @@ impl Store for Flaky {
     }
     fn truncate(&mut self, name: &str, len: u64) -> std::io::Result<()> {
         self.files.truncate(name, len)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        if self.flush_times_out.load(Ordering::SeqCst) {
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "the log was not flushed (test)"));
+        }
+        Ok(())
     }
     fn describe(&self) -> String {
         "flaky".into()
@@ -200,6 +208,30 @@ fn a_missing_preset_cannot_be_read_without_its_condition_by_an_older_build() {
 }
 
 #[test]
+fn jpeg_album_creation_waits_for_the_snapshot_upgrade() {
+    for version in [25, 27] {
+        let store = Flaky { snapshots_only: true, ..Default::default() };
+        let empty = lightcraft_catalog::Catalog::new().to_snapshot();
+        let snapshot = format!("{{\"format\":\"lightcraft-catalog\",\"version\":{version},\"seq\":0,\"catalog\":{empty}}}\n");
+        store.files.set("catalog.snap", snapshot.into_bytes());
+        store.set_failing(true);
+        let mut s = open(&store, false);
+        let args = json!({"name":"JPEG", "rules":{"jpegOnly":true}});
+        let before = s.catalog.albums().count();
+        assert!(s.execute("album.createSmart", &args).is_err(), "format {version}");
+        assert_eq!(s.catalog.albums().count(), before);
+        assert!(s.unsaved().is_none());
+        assert_eq!(open(&store.crash_copy(), false).catalog.albums().count(), before);
+
+        store.set_failing(false);
+        let added = s.execute("album.createSmart", &args).unwrap();
+        let id = lightcraft_catalog::AlbumId(added["id"].as_u64().unwrap());
+        let reopened = open(&store.crash_copy(), false);
+        assert!(reopened.catalog.album(id).unwrap().smart.as_deref().unwrap().jpeg_only);
+    }
+}
+
+#[test]
 fn a_jpeg_album_write_after_flushing_older_changes_reports_failure() {
     use lightcraft_catalog::{Album, Catalog, Op};
     let store = Flaky { full_after_snapshot: true, ..Default::default() };
@@ -244,6 +276,34 @@ fn a_jpeg_preset_waits_for_a_snapshot_that_preserves_the_file_type() {
     s.execute("library.filter", &json!({"jpegOnly":false})).unwrap();
     s.execute("filter.applyPreset", &preset).unwrap();
     assert!(s.filter.jpeg_only);
+}
+
+#[test]
+fn deferred_dng_upgrade_does_not_block_a_rating() {
+    use lightcraft_catalog::{Catalog, MediaKind, Op, Photo, Source};
+
+    let dir = super::TestDir::new("deferred-dng");
+    let file = dir.join("source.orf");
+    std::fs::write(&file, crate::files::tests::sensor_orf()).unwrap();
+    let mut catalog = Catalog::new();
+    let id = catalog.alloc_photo_id();
+    let mut photo = Photo::new(id, Source::File { path: file.to_string_lossy().into() }, "source.orf", "ORF", 8, 8, "");
+    photo.kind = MediaKind::Raw;
+    catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    let jpeg = catalog.alloc_photo_id();
+    let rendered = Photo::new(jpeg, Source::File { path: "other.jpg".into() }, "other.jpg", "JPEG", 8, 8, "");
+    catalog.apply(Op::AddPhoto { photo: Box::new(rendered) }).unwrap();
+    let store = Flaky { snapshots_only: true, ..Default::default() };
+    let snapshot = format!(r#"{{"format":"lightcraft-catalog","version":22,"seq":0,"catalog":{}}}"#, catalog.to_snapshot());
+    store.files.set("catalog.snap", snapshot.into_bytes());
+    store.set_failing(true);
+    let mut s = open(&store, false).with_fs();
+    let result = s.execute("photo.convertToDng", &json!({"ids":[jpeg]})).unwrap();
+    assert_eq!(result["skipped"][0][0], jpeg.0);
+    assert!(s.execute("photo.convertToDng", &json!({"ids":[id]})).is_err());
+    assert!(!file.with_extension("dng").exists() && s.unsaved().is_none());
+    s.execute("photo.rate", &json!({"ids":[id],"rating":4})).unwrap();
+    assert_eq!(open(&store.crash_copy(), false).catalog.photo(id).unwrap().rating, 4);
 }
 
 #[test]
@@ -333,7 +393,7 @@ fn automatic_lens_shading_waits_for_a_deferred_upgrade() {
 
     let result = |s: &Session| {
         let path = s.catalog.photo(id).unwrap().library_file().unwrap().to_string();
-        let item = Missing { id, path, checked: "stamp".into(), lookup: String::new(), complete_only: true, automatic: true };
+        let item = Missing { id, path, checked: "stamp".into(), lookup: String::new(), complete_only: true, replacement: false, automatic: true };
         vec![(item, Ok(ProbeInfo { embedded_lens: Some(complete), ..Default::default() }))]
     };
     let results = result(&s);
@@ -421,7 +481,8 @@ fn failed_append_of_undo_is_reported_and_retried() {
 fn failed_snapshot_does_not_fail_the_command() {
     let store = Flaky { snapshots_only: true, ..Default::default() };
     let mut s = open(&store, false);
-    s.library.as_mut().unwrap().journal_mut().policy = SnapshotPolicy { max_records: 1, max_bytes: u64::MAX };
+    s.library.as_mut().unwrap().journal_mut().policy =
+        SnapshotPolicy { max_records: 1, max_bytes: u64::MAX, snapshot_share: 0, ..Default::default() };
     store.set_failing(true);
     s.execute("album.create", &json!({"name": "A"})).unwrap();
     s.execute("album.create", &json!({"name": "B"})).unwrap();
@@ -499,6 +560,99 @@ fn a_preset_that_cannot_be_written_counts_as_unsaved_until_it_is() {
     s.persist().unwrap();
     assert!(s.unsaved().is_none(), "written once the disk works again");
     assert!(String::from_utf8_lossy(&stored(&files)).contains("Mine"));
+}
+
+/// Given a library with a large catalog, when it is closed after one change, then the snapshot
+/// is not rewritten for it: the change is in the log, and opening the library again shows it.
+/// A small library (the default) is compacted on close as before, and closing with nothing
+/// changed writes nothing.
+#[test]
+fn close_rewrites_a_large_snapshot_only_when_the_log_is_long() {
+    let store = Flaky::default();
+    let mut s = open(&store, true);
+    let id = s.selection.active.unwrap();
+    let snap = || store.files.get("catalog.snap").unwrap();
+    let log = || store.files.get("catalog.log").unwrap_or_default();
+
+    // small: compacted on close
+    s.execute("photo.rate", &json!({"rating": 2})).unwrap();
+    assert!(!log().is_empty());
+    s.close_library().unwrap();
+    assert!(log().is_empty());
+    let compacted = snap();
+
+    // nothing changed: nothing written
+    let written = s.library.as_ref().unwrap().journal().stats().snapshots;
+    s.close_library().unwrap();
+    assert_eq!(s.library.as_ref().unwrap().journal().stats().snapshots, written);
+
+    // "large": the snapshot is above what a close rewrites in passing
+    s.library.as_mut().unwrap().journal_mut().policy.close_bytes = 0;
+    s.execute("photo.rate", &json!({"rating": 5})).unwrap();
+    s.close_library().unwrap();
+    assert_eq!(snap(), compacted, "the snapshot was rewritten");
+    assert!(!log().is_empty());
+    let expect = s.catalog.to_snapshot();
+    drop(s);
+    let s2 = open(&store, true);
+    assert_eq!(s2.catalog.to_snapshot(), expect);
+    assert_eq!(s2.catalog.photo(id).unwrap().rating, 5);
+}
+
+/// A large snapshot is rewritten on close once the log is long, whatever `close_bytes` says: after a quit the log
+/// is never longer than that. The log is long here (one record) but not due for compaction in the session, since
+/// one record is far smaller than the snapshot.
+#[test]
+fn close_compacts_a_long_log_of_a_large_snapshot() {
+    let store = Flaky::default();
+    let mut s = open(&store, true);
+    let id = s.selection.active.unwrap();
+    s.library.as_mut().unwrap().journal_mut().policy =
+        SnapshotPolicy { max_records: 1, max_bytes: u64::MAX, snapshot_share: 1, log_cap_bytes: u64::MAX, close_bytes: 0 };
+    let before = store.files.get("catalog.snap").unwrap();
+    s.execute("photo.rate", &json!({"rating": 1})).unwrap();
+    assert!(!store.files.get("catalog.log").unwrap_or_default().is_empty(), "not compacted in the session");
+    assert_eq!(store.files.get("catalog.snap").unwrap(), before);
+    s.close_library().unwrap();
+    assert!(store.files.get("catalog.log").unwrap_or_default().is_empty(), "closing compacted the long log");
+    assert_ne!(store.files.get("catalog.snap").unwrap(), before, "the snapshot was rewritten");
+    drop(s);
+    assert_eq!(open(&store, true).catalog.photo(id).unwrap().rating, 1);
+}
+
+/// A library whose upgrade could not be written when it was opened is upgraded when it is closed once the disk
+/// takes writes again, however large its snapshot and short its log.
+#[test]
+fn close_writes_an_upgrade_that_could_not_be_written() {
+    let store = Flaky::default();
+    let older =
+        format!("{{\"format\":\"lightcraft-catalog\",\"version\":8,\"seq\":0,\"catalog\":{}}}\n", lightcraft_catalog::Catalog::new().to_snapshot());
+    store.files.set("catalog.snap", older.into_bytes());
+    store.set_failing(true);
+    let mut s = open(&store, false);
+    let version = |store: &Flaky| {
+        let head: serde_json::Value = serde_json::from_slice(&store.files.get("catalog.snap").unwrap()).unwrap();
+        head["version"].as_u64().unwrap()
+    };
+    assert_eq!(version(&store), 8, "the upgrade could not be written at open");
+    s.library.as_mut().unwrap().journal_mut().policy.close_bytes = 0;
+    store.set_failing(false);
+    s.close_library().unwrap();
+    assert_eq!(version(&store), u64::from(lightcraft_catalog::journal::VERSION), "closing wrote the upgrade");
+}
+
+/// A quit whose flush of the log fails without the log's thread holding anything it can name (it timed out, or the
+/// thread is gone) still writes the closing snapshot of a large catalog: the quit comes after `flush_log` failed, and
+/// the snapshot is what saves the records the log may not have.
+#[test]
+fn a_quit_snapshots_a_large_catalog_when_the_log_cannot_be_flushed() {
+    let store = Flaky::default();
+    let mut s = open(&store, true);
+    s.library.as_mut().unwrap().journal_mut().policy.close_bytes = 0;
+    s.execute("photo.rate", &json!({"rating": 3})).unwrap();
+    store.flush_times_out.store(true, Ordering::SeqCst);
+    s.close_library().unwrap();
+    assert!(s.snapshot_holds_everything());
 }
 
 /// A prefs.json write that failed (here: which photos' GPS is LightCraft's) is retried by the next
@@ -828,6 +982,9 @@ fn an_undo_step_that_cannot_be_rolled_back_whole_is_journaled_and_can_be_taken_b
         retry_sidecars: Vec::new(),
         stem_shares: Default::default(),
         album_selection: None,
+        trash: None,
+        sort: None,
+        preserve_faces: None,
     });
     let (undo_len, redo_len) = (s.undo.len(), s.redo.len());
 
@@ -895,6 +1052,9 @@ fn a_partly_applied_undo_step_keeps_its_retry_inverses() {
         retry_sidecars: Vec::new(),
         stem_shares: Default::default(),
         album_selection: None,
+        trash: None,
+        sort: None,
+        preserve_faces: None,
     });
     assert!(s.execute("edit.undo", &json!({})).is_err());
     let Some(Op::Batch { ops }) = s.redo.last().map(|r| r.op.clone()) else { panic!("the step that takes it back is a batch") };
