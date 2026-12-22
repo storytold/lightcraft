@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::job::PreparedItem;
-use crate::media::{DecodedSource, FileLoader, SourceLevel, SourceRef};
+use crate::media::{CameraProfiles, DecodedSource, FileLoader, SourceLevel, SourceRef};
 use crate::presets::preset_brings_auto_wb;
 use lightcraft_raw::dcp::DcpProfile;
 
@@ -151,8 +151,10 @@ pub(super) struct AutoReader {
     /// The default presets that name Auto (by id).
     auto_defaults: std::collections::HashSet<String>,
     default_profiles: HashMap<String, String>,
-    /// The imported camera profiles those names stand for, as a decode takes them.
-    profiles: HashMap<String, (String, Arc<DcpProfile>)>,
+    /// The camera profiles those names stand for, as a decode takes them.
+    profiles: Arc<CameraProfiles>,
+    /// The imported LUT profiles (one made for another camera stays off the photo).
+    luts: Vec<crate::cmd::lut_profiles::LutProfile>,
     loader: Option<FileLoader>,
 }
 
@@ -174,7 +176,8 @@ impl AutoReader {
             defaults: super::ImportDefaults::default(),
             auto_defaults: Default::default(),
             default_profiles: HashMap::new(),
-            profiles: s.media.camera_profiles_by_id(),
+            profiles: Arc::new(s.media.camera_profiles_now()),
+            luts: s.lut_profiles.clone(),
             loader: s.media.file_loader.clone(),
         };
         // (also when no preset names Auto: a sidecar that selects Auto without numbers is read on the profile and
@@ -197,18 +200,37 @@ impl AutoReader {
         reader
     }
 
-    /// The imported camera profile the settings of the new photo `r` develop with: the import's own preset's, else its
-    /// sidecar's, else its default preset's (the order the commit applies them in).
+    /// The camera profile the settings of the new photo `r` develop with: the import's own preset's, else its
+    /// sidecar's, else its default preset's (the order the commit applies them in), else its camera's automatic one.
     fn profile_of(&self, r: &super::job::ReadyFile) -> Option<(String, Arc<DcpProfile>)> {
         let sidecar = r.sidecar.as_ref().and_then(|sc| match sc.develop.as_ref()? {
             crate::sidecar::DevelopPatch::Full(d) => Some(d.profile.id.as_str()),
             crate::sidecar::DevelopPatch::Partial(v) => v.get("profile")?.get("id")?.as_str(),
         });
-        let id = self.own_profile.as_deref().or(sidecar).or_else(|| self.default_profile_of(r))?;
-        self.profiles.get(id).cloned()
+        self.decoded_with(r, [self.own_profile.as_deref(), sidecar, self.default_profile_of(r)])
     }
 
-    /// The imported camera profile the default preset that applies to `r` names: the one its import look develops with.
+    /// The camera profile the import look of the new photo `r` develops with: the default preset's, else its camera's
+    /// automatic one.
+    fn look_profile_of(&self, r: &super::job::ReadyFile) -> Option<(String, Arc<DcpProfile>)> {
+        self.decoded_with(r, [self.default_profile_of(r)])
+    }
+
+    /// The camera profile the new photo `r` is decoded with when the profiles of `ids` are put on it, the first one that
+    /// fits its camera staying ([`crate::presets::profile_fits_in`]).
+    fn decoded_with<const N: usize>(&self, r: &super::job::ReadyFile, ids: [Option<&str>; N]) -> Option<(String, Arc<DcpProfile>)> {
+        let info = &r.info;
+        let source = lightcraft_catalog::Source::File { path: r.stored.clone() };
+        let mut p = lightcraft_catalog::Photo::new(lightcraft_catalog::PhotoId(0), source, "", &info.format, info.width, info.height, "");
+        p.kind = info.kind;
+        p.set_preview_only(info.preview_only.clone());
+        p.meta = info.meta.clone();
+        let (folders, camera) = (&self.profiles.folders.snapshot, crate::presets::photo_camera(&p.meta));
+        let id = ids.into_iter().flatten().find(|id| crate::presets::profile_fits_in(&self.luts, folders, id, camera));
+        self.profiles.of(&p, id.unwrap_or_default())
+    }
+
+    /// The profile the default preset that applies to `r` names.
     fn default_profile_of(&self, r: &super::job::ReadyFile) -> Option<&str> {
         self.default_profiles.get(self.default_for(r)?).map(String::as_str)
     }
@@ -219,7 +241,7 @@ impl AutoReader {
         if !self.look_may_need_read(r) || !self.settings_may_need_read(r) {
             return None;
         }
-        let look = self.default_profile_of(r).and_then(|id| self.profiles.get(id)).cloned();
+        let look = self.look_profile_of(r);
         (look.as_ref().map(|p| &p.0) != self.profile_of(r).as_ref().map(|p| &p.0)).then(|| self.source_of(r, look))
     }
 
@@ -260,7 +282,7 @@ impl AutoReader {
         if !settings && !self.look_may_need_read(r) {
             return None;
         }
-        let profile = if settings { self.profile_of(r) } else { self.default_profile_of(r).and_then(|id| self.profiles.get(id)).cloned() };
+        let profile = if settings { self.profile_of(r) } else { self.look_profile_of(r) };
         let from = self.source_of(r, profile);
         let converts = self.own_negative
             || self.default_for(r).is_some_and(|id| self.negative_defaults.contains(id))

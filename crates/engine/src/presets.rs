@@ -1185,10 +1185,7 @@ pub fn profile_fits_in<'a>(
 ) -> bool {
     let camera = camera.into();
     match folders.by_id(id) {
-        Some(e) => {
-            let joined = format!("{} {}", camera.make, camera.camera);
-            e.camera_model.is_empty() || camera.camera.trim().is_empty() || crate::dcp_folders::same_camera(&joined, &e.camera_model)
-        }
+        Some(e) => e.fits(camera),
         None => profile_fits(luts, id, camera),
     }
 }

@@ -259,6 +259,13 @@ pub(crate) fn profile_shown(app: &LightcraftApp, id: PhotoId, d: &DevelopSetting
     // made for (many cameras have a profile of the same name)
     let missing = app.session.profile_is_missing(&d.profile.id);
     let note = if missing { None } else { app.session.profile_camera(&d.profile.id).map(title) };
+    // (a folder's profile made for another camera, read from a file before it was indexed: the photo renders without it)
+    let from_folder = app.session.media.dcp_folders.snapshot.by_id(&d.profile.id).is_some();
+    let note = if !from_folder || app.session.profile_fits_photo(&d.profile.id, id) {
+        note
+    } else {
+        note.map(|camera| crate::i18n::tr_format!("{camera} only, not used for this photo", camera = camera))
+    };
     (super::profiles::applied_profile_label(app, &d.profile.id).to_string(), note)
 }
 

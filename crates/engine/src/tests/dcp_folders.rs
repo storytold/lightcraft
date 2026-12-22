@@ -397,6 +397,12 @@ fn a_settings_file_that_cannot_be_read_is_kept_and_not_saved_over() {
     let kept = std::fs::read(config.join(format!("{}.bad", crate::dcp_folders::SETTINGS_FILE))).unwrap();
     assert_eq!(kept, b"{ not json", "what the user had is still there");
     assert_eq!(DcpFolders::new(Vec::new(), Some(&config)).settings.default_name, "Mine");
+    // a second time, with something of that name there already: neither copy is written over
+    std::fs::write(&file, b"{ again").unwrap();
+    f.update(|s| s.automatic = false).unwrap();
+    let copies =
+        |bytes: &[u8]| std::fs::read_dir(&*config).unwrap().filter(|e| std::fs::read(e.as_ref().unwrap().path()).is_ok_and(|b| b == bytes)).count();
+    assert_eq!((copies(b"{ not json"), copies(b"{ again")), (1, 1));
 }
 
 #[test]
@@ -537,16 +543,19 @@ fn a_remembered_preset_preview_is_dropped_when_the_default_profile_names_change(
     assert_ne!(s.preset_applied(id, &preset, 1.0).unwrap().light.exposure, 3.0, "worked out again");
 }
 
-/// An imported camera profile whose id starts like a folder's (`dcp:dir-…`, made for a camera named "Dir") is deleted
-/// as an imported one. Before, its id sent it to the folders, which refused it.
+/// An imported camera profile made for a camera named "Dir" gets no id that starts like a folder's (`dcp:dir-…`), and
+/// one that a library from before has is still deleted as an imported one. Before, its id sent it to the folders, which
+/// refused it.
 #[test]
 fn an_imported_profile_whose_id_looks_like_a_folders_is_deleted() {
     let dir = temp_dir("dir-id");
     std::fs::write(dir.join("x.dcp"), profile("Dir", "Mine", 1.0)).unwrap();
     let mut s = Session::new();
     s.execute("profile.import", &json!({"paths": [dir.to_string_lossy()]})).unwrap();
-    let id = s.dcp_profiles[0].id.clone();
-    assert!(id.starts_with(crate::dcp_folders::ID_PREFIX), "{id}");
+    let minted = s.dcp_profiles[0].id.clone();
+    assert!(minted.starts_with("dcp:") && !minted.starts_with(crate::dcp_folders::ID_PREFIX), "{minted}");
+    let id = format!("{}mine", crate::dcp_folders::ID_PREFIX);
+    s.dcp_profiles[0].id.clone_from(&id);
     s.execute("profile.deleteCamera", &json!({"id": id})).unwrap();
     assert!(s.dcp_profiles.is_empty());
 }
@@ -641,9 +650,8 @@ fn a_folder_favourite_is_offered_for_the_photo_asked_about_when_it_fits_its_came
     assert!(s.profile_favorites.contains(&id), "still a favourite");
 }
 
-/// Every new snapshot of the folders (a rescan, even of the same files) gives the profiles' stamp a value it never had,
-/// so the remembered Auto white balance is worked out again. Before, the stamp hashed the snapshot's address, which a
-/// later snapshot could get again once the first was freed.
+/// Every new snapshot of the folders (a rescan, even of the same files) changes the profiles' stamp, so the remembered
+/// Auto white balance is worked out again.
 #[test]
 fn each_new_snapshot_of_the_folders_changes_the_camera_profiles_stamp() {
     let root = temp_dir("stamp");
@@ -682,4 +690,244 @@ fn the_menu_without_a_photo_named_lists_the_active_raws_folder_profiles() {
     assert!(has_group(&s.execute("profiles.menu", &json!({"id": id.0})).unwrap()), "the photo named");
     assert!(has_group(&s.execute("profiles.menu", &json!({})).unwrap()), "the active photo");
     assert!(has_group(&s.profile_menu()));
+}
+
+/// The profiles of a folder no longer chosen can't be used from the moment it is removed, before any scan has finished,
+/// and a saved index never brings back a folder this session does not search (one removed before the app closed, or one
+/// only a CLI run was given). Before, the old index served until a new scan was published.
+#[test]
+fn profiles_of_a_folder_not_searched_now_are_not_used_whatever_was_indexed() {
+    let (root, config) = (temp_dir("revoked"), temp_dir("revoked-config"));
+    fill(&root);
+    let mut f = DcpFolders::new(Vec::new(), Some(&config));
+    f.set_folders(&[root.to_string_lossy().to_string()]).unwrap();
+    f.rescan_now(false);
+    let count = |f: &DcpFolders| f.snapshot.index.entries.len();
+    assert_eq!(count(&f), 3);
+    assert_eq!(count(&DcpFolders::new(Vec::new(), Some(&config))), 3, "the next start has them before its scan");
+    f.set_folders(&[]).unwrap();
+    assert_eq!((count(&f), f.snapshot.cameras()), (0, 0), "no scan has run since the removal");
+    assert_eq!(count(&DcpFolders::new(Vec::new(), Some(&config))), 0, "nor does the next start use the saved index");
+}
+
+/// Two sessions share the settings file: a save of one keeps what the other saved since, the folders it added and
+/// removed included. Before, each wrote its own copy of the whole file.
+#[test]
+fn a_save_keeps_what_another_session_saved_meanwhile() {
+    let config = temp_dir("two-sessions");
+    let open = || DcpFolders::new(Vec::new(), Some(&config));
+    let list = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+    open().set_folders(&list(&["old", "both"])).unwrap();
+    let (mut one, mut two) = (open(), open());
+    one.update(|s| s.automatic = false).unwrap();
+    one.set_folders(&list(&["both", "ones"])).unwrap();
+    two.set_folders(&list(&["old", "both", "twos"])).unwrap();
+    two.update(|s| s.default_name = "Mine".into()).unwrap();
+    let saved = open().settings;
+    assert!(!saved.automatic, "the first session's choice");
+    assert_eq!(saved.default_name, "Mine");
+    let mut folders = saved.folders.clone();
+    folders.sort();
+    assert_eq!(folders, list(&["both", "ones", "twos"]), "both additions, and the removal");
+    assert_eq!(two.settings, saved, "the second session goes by them too");
+}
+
+/// A folder another session added comes in with a save of this one's, and is then searched.
+#[test]
+fn a_folder_another_session_added_is_searched_once_it_comes_in() {
+    let (root, config) = (temp_dir("theirs"), temp_dir("theirs-config"));
+    fill(&root);
+    let mut s = Session::new();
+    s.media.dcp_folders = DcpFolders::new(Vec::new(), Some(&config));
+    DcpFolders::new(Vec::new(), Some(&config)).set_folders(&[root.to_string_lossy().to_string()]).unwrap();
+    s.execute("profiles.setAutomaticCameraProfile", &json!({"on": true})).unwrap();
+    s.poll_camera_profile_folders();
+    s.media.dcp_folders.wait();
+    assert_eq!(s.media.dcp_folders.snapshot.index.entries.len(), 3);
+}
+
+/// A session that continues without saving uses the choices and the profiles, and leaves the config folder as it was,
+/// through a scan and a change of every choice. Before, the scan saved its index and the choices were saved.
+#[test]
+fn a_session_that_saves_nothing_leaves_the_config_folder_as_it_was() {
+    let (root, config) = (temp_dir("unsaved-root"), temp_dir("unsaved-config"));
+    fill(&root);
+    DcpFolders::new(Vec::new(), Some(&config)).update(|s| s.default_name = DEFAULT.into()).unwrap();
+    let files = || {
+        let mut out: Vec<_> =
+            std::fs::read_dir(&*config).unwrap().map(|e| e.unwrap().path()).map(|p| (p.clone(), std::fs::read(p).unwrap())).collect();
+        out.sort();
+        out
+    };
+    let before = files();
+    let mut f = DcpFolders::new(Vec::new(), Some(&config)).unsaved();
+    assert_eq!(f.settings.default_name, DEFAULT, "the choices are read");
+    f.set_folders(&[root.to_string_lossy().to_string()]).unwrap();
+    f.rescan_now(false);
+    assert_eq!(f.snapshot.index.entries.len(), 3, "and the profiles used");
+    f.set_hidden(&[f.snapshot.index.entries[0].id()], true).unwrap();
+    f.update(|s| s.automatic = false).unwrap();
+    assert!(files() == before, "nothing was written");
+}
+
+/// A link in a chosen folder that leads out of it is not followed, to a folder or to a file; one that stays inside is.
+/// Before, the scan read whatever the links led to.
+#[test]
+fn links_out_of_a_chosen_folder_are_not_followed() {
+    let dir = temp_dir("links");
+    let (root, outside) = (dir.join("chosen"), dir.join("outside"));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(root.join("in.dcp"), profile("Nikon Z 8", "Inside", 1.0)).unwrap();
+    std::fs::write(outside.join("out.dcp"), profile("Nikon Z 8", "Outside", 1.1)).unwrap();
+    #[cfg(unix)]
+    let linked = std::os::unix::fs::symlink(&outside, root.join("way-out")).is_ok()
+        && std::os::unix::fs::symlink(outside.join("out.dcp"), root.join("out.dcp")).is_ok();
+    #[cfg(windows)]
+    let linked = {
+        use std::os::windows::process::CommandExt;
+        // (a junction needs no privilege; a link to a file does, so it is made where it can be)
+        let _ = std::os::windows::fs::symlink_file(outside.join("out.dcp"), root.join("out.dcp"));
+        let link = format!("mklink /J \"{}\" \"{}\"", root.join("way-out").display(), outside.display());
+        std::process::Command::new("cmd").arg("/C").raw_arg(link).output().is_ok_and(|o| o.status.success())
+    };
+    if !linked {
+        lightcraft_testkit::skip!(System, "the temporary folder's volume does not accept links");
+        return;
+    }
+    let names = |root: &Path| scan(&[root.to_path_buf()], &Index::default()).entries.into_iter().map(|e| e.name).collect::<Vec<_>>();
+    assert!(root.join("way-out").join("out.dcp").is_file(), "the link works");
+    assert_eq!(names(&root), ["Inside"]);
+    // seen from the folder above, the same links stay inside
+    assert_eq!(names(&dir).len(), 2);
+    // a folder chosen through a link is searched
+    assert_eq!(names(&root.join("way-out")), ["Outside"]);
+}
+
+/// A profile id a photo took over while no scan knew it (a sidecar, a preset) does not develop the photo once the scan
+/// finds that it is made for another camera. Before, the id alone was enough.
+#[test]
+fn a_profile_id_never_checked_does_not_render_on_a_camera_it_does_not_fit() {
+    let root = temp_dir("unchecked");
+    fill(&root);
+    let mut s = Session::new();
+    let sony = folders(&root).snapshot.for_camera("SONY ILCE-7M4", DEFAULT)[0].id();
+    let mut p = raw_photo("NIKON CORPORATION", "NIKON Z 8");
+    assert!(s.profile_fits_camera(&sony, crate::presets::photo_camera(&p.meta)), "nothing is known of it yet");
+    std::sync::Arc::make_mut(&mut p.develop).profile.id.clone_from(&sony);
+    s.media.dcp_folders = folders(&root);
+    assert!(s.media.camera_profile_of(&p).is_none());
+    assert_eq!(s.media.camera_profile_salt(&p, &sony), 0, "and its render keys say so");
+    // the same id on a photo of its camera
+    p.meta = raw_photo("SONY", "ILCE-7M4").meta;
+    assert!(s.media.camera_profile_of(&p).is_some());
+    assert_ne!(s.media.camera_profile_salt(&p, &sony), 0);
+}
+
+fn raw_photo(make: &str, camera: &str) -> lightcraft_catalog::Photo {
+    let source = lightcraft_catalog::Source::File { path: "a.raw".into() };
+    let mut p = lightcraft_catalog::Photo::new(PhotoId(1), source, "a.raw", "ARW", 8, 8, "2026-01-01T00:00:00");
+    p.kind = lightcraft_catalog::MediaKind::Raw;
+    p.meta.make = make.into();
+    p.meta.camera = camera.into();
+    p
+}
+
+/// Read Metadata from File goes by the same camera rule as an import: our own settings naming a folder profile of
+/// another camera leave the photo its own profile and give it the rest. Before, only imported profiles were checked.
+#[test]
+fn settings_read_from_a_file_leave_out_another_cameras_folder_profile() {
+    let root = temp_dir("read-metadata");
+    fill(&root);
+    let mut s = Session::new();
+    s.media.dcp_folders = folders(&root);
+    let p = raw_photo("NIKON CORPORATION", "NIKON Z 8");
+    let id = p.id;
+    s.commit("Add", lightcraft_catalog::Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let mut read = lightcraft_develop::DevelopSettings::default();
+    read.profile.id = s.media.dcp_folders.snapshot.for_camera("SONY ILCE-7M4", DEFAULT)[0].id();
+    read.light.exposure = 0.5;
+    let sc = crate::sidecar::SidecarData { develop: Some(crate::sidecar::DevelopPatch::Full(Box::new(read.clone()))), ..Default::default() };
+    let op = s.sidecar_op(id, sc).unwrap();
+    s.commit("Read", op).unwrap();
+    let d = s.develop_of(id).unwrap();
+    assert_ne!(d.profile.id, read.profile.id);
+    assert_eq!(d.light.exposure, read.light.exposure, "the rest is read");
+}
+
+/// Synchronize Folder reads a sidecar by the same rule: one that says nothing new but another camera's folder profile is
+/// no metadata update, since reading it changes nothing. Before, it was listed again at every synchronize.
+#[test]
+fn a_sidecar_with_another_cameras_folder_profile_is_no_update_to_synchronize() {
+    let (root, src) = (temp_dir("sync-profile"), temp_dir("sync-photos"));
+    fill(&root);
+    let image = lightcraft_raster::Rgba8 { width: 24, height: 16, data: (0..24 * 16).map(|i| [(i % 24 * 9) as u8, 40, 90, 255]).collect() };
+    let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&image), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+    std::fs::write(src.join("a.png"), png).unwrap();
+    let folder = src.to_string_lossy().to_string();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [folder]})).unwrap();
+    let p = s.catalog.photos().next().unwrap().clone();
+    let meta = raw_photo("NIKON CORPORATION", "NIKON Z 8").meta;
+    s.catalog.apply(lightcraft_catalog::Op::SetMeta { id: p.id, meta: Box::new(meta) }).unwrap();
+    let mut read = (*p.develop).clone();
+    read.profile.id = folders(&root).snapshot.for_camera("SONY ILCE-7M4", DEFAULT)[0].id();
+    let xmp = lightcraft_meta::write_xmp(&Default::default(), Some(&serde_json::to_string(&read).unwrap()));
+    std::fs::write(src.join("a.xmp"), xmp).unwrap();
+    let updates = |s: &mut Session| s.execute("folder.scanChanges", &json!({"path": folder})).unwrap()["metadata"].as_array().unwrap().len();
+    assert_eq!(updates(&mut s), 1, "a profile no folder has says nothing of its camera");
+    s.media.dcp_folders = folders(&root);
+    assert_eq!(updates(&mut s), 0);
+}
+
+/// An import measures the negatives it converts, and works out the Auto white balance of its photos, on the source the
+/// photo renders from: decoded with the folder profile its preset names, or with its camera's automatic one. Before, the
+/// worker knew the imported profiles only, so a measurement of another decode was stored and the Auto was dropped.
+#[test]
+fn an_import_reads_its_photos_with_the_folder_profile_they_render_with() {
+    let camera = lightcraft_meta::Metadata { make: Some("SONY".into()), model: Some("ILCE-7M4".into()), ..Default::default() };
+    let data: Vec<u16> = (0..96 * 64).map(|i| 300 + ((i % 96) * 90 + (i / 96) * 70) as u16).collect();
+    let bytes = crate::tests_xmp::synthetic_dng_of(96, 64, "RGGB", data, None, camera);
+    for chosen in [true, false] {
+        for negative in [true, false] {
+            let what = format!("chosen: {chosen}, negative: {negative}");
+            let (root, src) = (temp_dir("import-decode"), temp_dir("import-decode-src"));
+            fill(&root);
+            let raw = src.join("one.arw");
+            std::fs::write(&raw, &bytes).unwrap();
+            let mut s = Session::new().with_fs();
+            s.media.dcp_folders = folders(&root);
+            let mut settings = json!({"wb": {"mode": "auto", "temp": 3000.0, "tint": 40.0, "scale": "kelvin"}});
+            if negative {
+                settings["negative"] = json!({"enabled": true});
+            }
+            if chosen {
+                let neutral = s.media.dcp_folders.snapshot.index.entries.iter().find(|e| e.name == "Neutral").unwrap().id();
+                settings["profile"] = json!({"id": neutral});
+            }
+            let preset = lightcraft_develop::Preset {
+                id: "user.1.decode".into(),
+                name: "Decode".into(),
+                group: "User Presets".into(),
+                settings,
+                favorite: false,
+                builtin: false,
+            };
+            let opts = crate::import::ImportOptions { preset: Some(preset), ..Default::default() };
+            let report = crate::import::import_with(&mut s, &[raw.to_string_lossy().into_owned()], &opts).unwrap();
+            assert!(report.failed.is_empty() && report.not_measured.is_empty(), "{what}: {report:?}");
+            let p = s.catalog.photos().next().unwrap().clone();
+            let (tag, _) = s.media.camera_profile_of(&p).unwrap_or_else(|| panic!("{what}: {} {} {}", p.format, p.meta.make, p.meta.camera));
+            assert_eq!(tag.starts_with("auto:"), !chosen, "{what}: {tag}");
+            // the Auto the photo gets when it is worked out on what it renders from
+            let own = crate::tests::dcp::own_auto_with(&mut s, p.id, &p.develop);
+            assert_eq!((p.develop.wb.temp, p.develop.wb.tint), (own.temp, own.tint), "{what}");
+            if negative {
+                let imported = p.develop.negative.measured.expect("measured by the import");
+                s.execute("library.select", &json!({"ids": [p.id.0], "active": p.id.0})).unwrap();
+                s.execute("develop.negative", &json!({"measure": true})).unwrap();
+                assert_eq!(s.develop_of(p.id).unwrap().negative.measured, Some(imported), "{what}: measured again by the command");
+            }
+        }
+    }
 }

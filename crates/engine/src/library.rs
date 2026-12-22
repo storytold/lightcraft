@@ -963,6 +963,7 @@ impl Session {
             }
             return Err(e);
         }
+        self.save_camera_profile_folders_again();
         self.loaded_report()
     }
 

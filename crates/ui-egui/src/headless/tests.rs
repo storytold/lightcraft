@@ -7087,8 +7087,8 @@ fn coverage_runs_stretch_settle_timeouts_and_native_runs_keep_them() {
 fn settings_profiles_tab_imports_a_folder_deletes_adds_a_profile_folder_and_names_the_default() {
     use crate::state::Dialog;
     use lightcraft_raw::dcp::{DcpProfile, write_dcp};
-    let dir = std::env::temp_dir().join(format!("lc-settings-profiles-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
     std::fs::create_dir_all(dir.join("nested")).unwrap();
     for (i, (file, name)) in [("A.dcp", "Test A"), ("nested/B.dcp", "Test B")].iter().enumerate() {
         let m = lightcraft_raw::Mat3([[0.9 + i as f64 * 0.1, -0.2, 0.0], [-0.3, 1.2, 0.1], [0.0, -0.2, 0.9]]);
@@ -7158,7 +7158,6 @@ fn settings_profiles_tab_imports_a_folder_deletes_adds_a_profile_folder_and_name
         assert_eq!(r["ok"], true, "{method}: {r}");
     }
     assert_eq!(h.app.session.media.dcp_folders.settings.default_name, "Test B");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A raw left on Color and given a camera profile automatically names that profile in its Profile field,
@@ -7168,9 +7167,8 @@ fn settings_profiles_tab_imports_a_folder_deletes_adds_a_profile_folder_and_name
 fn the_profile_field_names_the_camera_profile_a_raw_gets_automatically() {
     use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
     use lightcraft_raw::dcp::{DcpProfile, write_dcp};
-    let dir = std::env::temp_dir().join(format!("lc-ui-auto-camera-profile-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
     for (i, name) in ["Soft Muted", "Everyday"].iter().enumerate() {
         let m = lightcraft_raw::Mat3([[0.9 + i as f64 * 0.1, -0.2, 0.0], [-0.3, 1.2, 0.1], [0.0, -0.2, 0.9]]);
         let color = lightcraft_raw::ColorData { illuminant: [21, 0], color_matrix: [Some(m), None], ..Default::default() };
@@ -7208,7 +7206,6 @@ fn the_profile_field_names_the_camera_profile_a_raw_gets_automatically() {
     // and with the automatic choice off, Color is Color
     h.app.session.execute("profiles.setAutomaticCameraProfile", &json!({"on": false})).unwrap();
     assert_ne!(shown(&h, &on_color).0, name);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Settings ▸ Profiles names a raw's automatic camera profile only while its file can be used: once the file is gone
@@ -7218,9 +7215,8 @@ fn the_profile_field_names_the_camera_profile_a_raw_gets_automatically() {
 fn settings_does_not_name_an_automatic_camera_profile_whose_file_is_gone() {
     use lightcraft_catalog::{MediaKind, Photo, PhotoId, Source};
     use lightcraft_raw::dcp::{DcpProfile, write_dcp};
-    let dir = std::env::temp_dir().join(format!("lc-ui-auto-camera-profile-gone-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
     let m = lightcraft_raw::Mat3([[0.9, -0.2, 0.0], [-0.3, 1.2, 0.1], [0.0, -0.2, 0.9]]);
     let color = lightcraft_raw::ColorData { illuminant: [21, 0], color_matrix: [Some(m), None], ..Default::default() };
     let bytes = write_dcp(&DcpProfile { name: "Everyday".into(), camera_model: "Olympus E-M5 Mark II".into(), color }).unwrap();
@@ -7241,8 +7237,8 @@ fn settings_does_not_name_an_automatic_camera_profile_whose_file_is_gone() {
     let gone = readout(&h);
     assert!(!gone.contains("(automatic)"), "{gone}");
     assert!(gone.contains("Everyday"), "names the profile it can't use: {gone}");
+    assert!(gone.contains("the camera's own colour"), "says the camera's own colour is used: {gone}");
     assert_eq!(found(&h), 1, "the index still counts it until a rescan");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A folder profile chosen for the photo whose file is gone before it was ever loaded: Settings does not say it is
@@ -7258,8 +7254,13 @@ fn settings_does_not_name_a_chosen_camera_profile_whose_file_is_gone() {
     let bytes = write_dcp(&DcpProfile { name: "Everyday".into(), camera_model: "Olympus E-M5 Mark II".into(), color }).unwrap();
     let file = dir.join("0.dcp");
     std::fs::write(&file, bytes).unwrap();
+    // (another profile of that camera: the automatic one once the first is gone)
+    let color = lightcraft_raw::ColorData { illuminant: [21, 0], color_matrix: [Some(m), None], ..Default::default() };
+    let other = write_dcp(&DcpProfile { name: "Spare".into(), camera_model: "Olympus E-M5 Mark II".into(), color }).unwrap();
+    std::fs::write(dir.join("1.dcp"), other).unwrap();
     let mut h = demo([1300.0, 900.0]);
     let mut folders = lightcraft_engine::dcp_folders::DcpFolders::new(vec![dir.clone()], None);
+    folders.settings.default_name = "Everyday".into();
     folders.rescan_now(false);
     h.app.session.media.dcp_folders = folders;
     let path = dir.join("P1.ORF").to_string_lossy().into_owned();
@@ -7276,9 +7277,14 @@ fn settings_does_not_name_a_chosen_camera_profile_whose_file_is_gone() {
     assert!(gone.contains("the camera's own colour"), "says the camera's own colour is used: {gone}");
     // …and once a rescan has dropped it, no automatic profile is named in its place
     h.app.session.media.dcp_folders.rescan_now(false);
+    assert!(h.app.session.media.auto_camera_profile(&raw).is_some(), "the camera has another profile");
     let dropped = readout(&h);
     assert!(dropped.contains("the camera's own colour") && !dropped.contains("(automatic)"), "{dropped}");
-    let _ = std::fs::remove_dir_all(&dir);
+    // a chosen profile made for another camera is not said to be in use either
+    std::sync::Arc::make_mut(&mut raw.develop).profile.id = h.app.session.media.dcp_folders.snapshot.for_camera(&raw.meta.camera, "")[0].id();
+    raw.meta.camera = "NIKON CORPORATION NIKON Z 8".into();
+    let other = crate::dialogs::settings::folder_profile_readout(&h.app, &raw, true);
+    assert!(other.contains("the camera's own colour") && !other.contains("chosen for this photo"), "{other}");
 }
 
 /// Bengali: no craft-fonts face covers it, so drawing it makes an installed OS fallback ask for a face.

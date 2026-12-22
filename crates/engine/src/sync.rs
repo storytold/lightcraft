@@ -110,8 +110,10 @@ pub struct SyncInput {
     /// sidecars' names and the colour label names a sidecar may use.
     labels: Arc<Catalog>,
     /// The library's imported profiles, which a sidecar's settings are read in as Read Metadata from File reads them
-    /// ([`crate::sidecar::merge_into`]).
+    /// ([`crate::sidecar::merge_into_with`]).
     luts: Arc<[crate::cmd::lut_profiles::LutProfile]>,
+    /// The camera profile folders' index, for the same reading.
+    folders: Arc<crate::dcp_folders::Snapshot>,
     /// [`Session::detector_region_edits`] of the folder's photos when the scan began.
     detector_edits: HashMap<PhotoId, u64>,
 }
@@ -161,6 +163,9 @@ pub struct FolderChanges {
     /// library's profiles are still these.
     #[serde(skip)]
     luts: Arc<[crate::cmd::lut_profiles::LutProfile]>,
+    /// The camera profile folders' index, likewise.
+    #[serde(skip)]
+    folders: Arc<crate::dcp_folders::Snapshot>,
 }
 
 /// A photo of the folder and its file.
@@ -234,7 +239,9 @@ impl SyncInput {
         let labels = scan.library();
         let detector_edits = ids.iter().filter_map(|id| s.detector_region_edits.get(id).map(|n| (*id, *n))).collect();
         let luts = s.lut_profiles.clone().into();
-        Ok(SyncInput { folder: path.to_string(), scan, ids, naming: s.xmp.naming, region_frame: s.xmp.region_frame, labels, luts, detector_edits })
+        let folders = s.media.dcp_folders.snapshot.clone();
+        let (naming, region_frame) = (s.xmp.naming, s.xmp.region_frame);
+        Ok(SyncInput { folder: path.to_string(), scan, ids, naming, region_frame, labels, luts, folders, detector_edits })
     }
 }
 
@@ -250,11 +257,11 @@ pub fn scan_with(input: SyncInput, progress: &SyncProgress) -> FolderChanges {
 
 /// Like [`scan_with`], with an explicit choice of checks for known photos.
 pub fn scan_with_mode(input: SyncInput, progress: &SyncProgress, mode: SyncMode) -> FolderChanges {
-    let SyncInput { folder, scan, ids, naming, region_frame, labels, luts, detector_edits } = input;
+    let SyncInput { folder, scan, ids, naming, region_frame, labels, luts, folders, detector_edits } = input;
     let seen: Vec<Arc<Photo>> = ids.iter().filter_map(|id| labels.photo(*id)).map(Arc::clone).collect();
     if !cfg!(target_arch = "wasm32") && !Path::new(&folder).is_dir() {
         progress.listed.store(true, std::sync::atomic::Ordering::Release);
-        return FolderChanges { path: folder, mode, seen, detector_edits, luts, offline: true, ..Default::default() };
+        return FolderChanges { path: folder, mode, seen, detector_edits, luts, folders, offline: true, ..Default::default() };
     }
     // (how each photo's sidecar is named: a pass over the library, made here and not while the
     // session waits, and not at all for a folder that is not there)
@@ -288,16 +295,17 @@ pub fn scan_with_mode(input: SyncInput, progress: &SyncProgress, mode: SyncMode)
     // ✕ during the listing: its result is not used, so nothing more is asked of the disk (the files' cached probes
     // would each be checked against the file, a round trip per file on a network share)
     if progress.files.cancel.load(std::sync::atomic::Ordering::Relaxed) {
-        return FolderChanges { path: folder, mode, seen, detector_edits, luts, ..Default::default() };
+        return FolderChanges { path: folder, mode, seen, detector_edits, luts, folders, ..Default::default() };
     }
     let listing = &listing;
     // (no threads on the web: one after the other there)
     #[cfg(target_arch = "wasm32")]
-    let (out, checks) = (crate::import::scan_files(scan, files, &progress.files), check_photos(&photos, (&labels, &luts), listing, progress));
+    let (out, checks) =
+        (crate::import::scan_files(scan, files, &progress.files), check_photos(&photos, (&labels, &luts, &folders), listing, progress));
     #[cfg(not(target_arch = "wasm32"))]
     let (out, checks) = std::thread::scope(|sc| {
         let photos = &photos;
-        let library = (&*labels, &*luts);
+        let library = (&*labels, &*luts, &*folders);
         let checks = sc.spawn(move || check_photos(photos, library, listing, progress));
         let out = crate::import::scan_files(scan, files, &progress.files);
         // (a check that panicked counts as nothing found; the scan still reports the rest)
@@ -308,7 +316,7 @@ pub fn scan_with_mode(input: SyncInput, progress: &SyncProgress, mode: SyncMode)
         listing.folders.len(),
         listing.asked.load(std::sync::atomic::Ordering::Relaxed)
     );
-    let mut changes = FolderChanges { path: folder, mode, seen, detector_edits, luts: luts.clone(), ..Default::default() };
+    let mut changes = FolderChanges { path: folder, mode, seen, detector_edits, luts: luts.clone(), folders: folders.clone(), ..Default::default() };
     for ((p, _), (check, replaced)) in photos.iter().zip(checks) {
         let Some(file) = p.library_file() else { continue };
         let found = FolderPhoto { id: p.id.0, path: file.to_string() };
@@ -696,6 +704,7 @@ impl Session {
         then.sort();
         // (the scan read the sidecars in the profiles the library had: an import or deletion since changes what is news)
         let unchanged = *c.luts == *self.lut_profiles
+            && c.folders.index.entries == self.media.dcp_folders.snapshot.index.entries
             && now == then
             && c.seen
                 .iter()
@@ -705,12 +714,12 @@ impl Session {
     }
 }
 
-/// The library a sidecar is read in: its colour label names and its imported profiles.
-type Library<'a> = (&'a Catalog, &'a [crate::cmd::lut_profiles::LutProfile]);
+/// The library a sidecar is read in: its colour label names, its imported profiles and the camera profile folders' index.
+type Library<'a> = (&'a Catalog, &'a [crate::cmd::lut_profiles::LutProfile], &'a crate::dcp_folders::Snapshot);
 
 /// Whether `p`'s XMP sidecar file was saved after the library last had its say about the photo
 /// (imported, or edited here) and says something the library doesn't.
-fn sidecar_has_news((labels, luts): Library<'_>, p: &Photo, naming: SidecarLookup, listing: &Listing) -> bool {
+fn sidecar_has_news((labels, luts, folders): Library<'_>, p: &Photo, naming: SidecarLookup, listing: &Listing) -> bool {
     let Source::File { path } = &p.source else { return false };
     // ([`crate::sidecar::find_sidecar`], each name looked up in the listing before the disk)
     // (a name the listing holds is read for its date next, and one that can't be read is passed
@@ -736,7 +745,7 @@ fn sidecar_has_news((labels, luts): Library<'_>, p: &Photo, naming: SidecarLooku
     let mut q = p.clone();
     // (read as Read Metadata from File reads it: the same profiles, the same camera rule; else a sidecar the read
     // changes nothing from would be news at every synchronize)
-    crate::sidecar::merge_into(&mut q, &sc, luts, "");
+    crate::sidecar::merge_into_with(&mut q, &sc, luts, folders, "");
     (q.rating, q.flag, q.label, &q.meta, &q.captured, &q.develop) != (p.rating, p.flag, p.label, &p.meta, &p.captured, &p.develop)
 }
 

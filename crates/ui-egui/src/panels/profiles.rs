@@ -268,9 +268,12 @@ fn show_with_thumbnail(
             && let Some((saved_id, saved_profile_id)) = ui.data(|m| m.get_temp::<(PhotoId, String)>(last_hover_id))
             && saved_id == id
         {
-            // (only a profile the browser still offers this photo: one imported again for another camera since, or
+            // (only a profile the browser still offers this photo: one imported again for another camera since, hidden or
             // deleted, is no longer in the list, so its preview and label go with it)
-            match app.session.profile_info(&saved_profile_id).filter(|_| app.session.profile_fits_photo(&saved_profile_id, id)) {
+            let snapshot = &app.session.media.dcp_folders.snapshot;
+            let offered =
+                app.session.profile_fits_photo(&saved_profile_id, id) && !snapshot.by_id(&saved_profile_id).is_some_and(|e| snapshot.is_hidden(e));
+            match app.session.profile_info(&saved_profile_id).filter(|_| offered) {
                 Some((p_name, _)) => {
                     let s = with_profile_id(&d, &saved_profile_id);
                     app.hover_preview = Some(HoverPreview {

@@ -52,10 +52,7 @@ fn grid_key(app: &LightcraftApp) -> u64 {
     for p in &app.session.dcp_profiles {
         p.id.hash(&mut h);
     }
-    let snap = &app.session.media.dcp_folders.snapshot;
-    (std::sync::Arc::as_ptr(snap) as usize).hash(&mut h);
-    snap.index.entries.len().hash(&mut h);
-    app.session.media.dcp_folders.settings.hidden.len().hash(&mut h);
+    app.session.media.dcp_folders.generation().hash(&mut h);
     h.finish()
 }
 
@@ -579,6 +576,11 @@ pub(crate) fn folder_profile_readout(app: &LightcraftApp, p: &lightcraft_catalog
     }
     let chosen = chosen_id.and_then(|id| app.session.profile_info(id).map(|(name, _)| (id, name)));
     if let Some((id, name)) = chosen {
+        // (a folder profile made for another camera, read from a file before it was indexed: the photo renders without it)
+        let camera_of = lightcraft_engine::presets::photo_camera(&p.meta);
+        if folders.snapshot.by_id(id).is_some_and(|e| !e.fits(camera_of)) {
+            return crate::i18n::tr_format!("{camera}: the camera's own colour ({name} is made for another camera)", camera = camera, name = name);
+        }
         // (a folder profile whose file changed or went since the scan: the photo renders without it)
         return if folders.snapshot.by_id(id).is_some_and(|e| folders.usable_fingerprint(e) == 0) {
             crate::i18n::tr_format!(

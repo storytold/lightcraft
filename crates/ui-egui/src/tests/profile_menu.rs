@@ -324,6 +324,38 @@ fn the_browser_does_not_restore_a_hover_for_a_profile_that_no_longer_fits() {
     assert!(ctx.data(|m| m.get_temp::<(lightcraft_catalog::PhotoId, String)>(saved)).is_none(), "the saved hover is dropped");
 }
 
+/// A camera profile folder's profile that was hidden since is no longer in the browser either: resting on an empty part
+/// of it does not preview it again. Before, only the camera was looked at.
+#[test]
+fn the_browser_does_not_restore_a_hover_for_a_hidden_folder_profile() {
+    use lightcraft_engine::dcp_folders::{DcpFolders, Entry, Index, Snapshot};
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    let photo = app.session.active().expect("an active photo");
+    let entry = Entry { path: "x.dcp".into(), size: 1, modified: 1, fingerprint: 1, name: "Folder Look".into(), camera_model: String::new() };
+    let id = entry.id();
+    let index = Index { entries: vec![entry], ..Default::default() };
+    app.session.media.dcp_folders = DcpFolders::default();
+    let ctx = egui::Context::default();
+    crate::theme::install_fonts(&ctx);
+    crate::theme::apply(&ctx);
+    let saved = egui::Id::unique("last-profile-hover");
+    let previewed = |app: &mut LightcraftApp, hidden: &[String]| {
+        app.session.media.dcp_folders.snapshot = std::sync::Arc::new(Snapshot::hiding(index.clone(), hidden));
+        app.hover_preview = None;
+        ctx.data_mut(|m| m.insert_temp(saved, (photo, id.clone())));
+        let rest = vec![egui::Event::PointerMoved(egui::pos2(200.0, 3990.0))];
+        let raw = crate::headless::HeadlessView::raw_input(egui::vec2(400.0, 4000.0), 1.0, 0.0, rest);
+        let mut out = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| crate::panels::profiles::show(app, ui, photo));
+        });
+        out.textures_delta.clear();
+        app.hover_preview.is_some()
+    };
+    assert!(previewed(&mut app, &[]), "a profile the browser offers is previewed again");
+    let hidden = [lightcraft_engine::dcp_folders::ID_PREFIX.to_string() + "0000000000000001"];
+    assert!(!previewed(&mut app, &hidden));
+}
+
 /// #6346: a photo whose profile was deleted names the profile as missing in the Profile dropdown, to screen readers
 /// too, not as "Color" (which it doesn't render as), and offers no Amount for it.
 #[test]

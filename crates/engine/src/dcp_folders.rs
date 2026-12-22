@@ -7,16 +7,22 @@
 //! `UniqueCameraModel`, a fingerprint of its bytes) is kept in an index, saved in the config folder so the next start
 //! re-reads only the files that changed. A change of the folders reads every file again. A profile itself is parsed
 //! only when a photo develops with it, and only a few are kept parsed ([`LOADED`]).
+//!
+//! Only what lies in the folders chosen now is used: links that lead out of them are not followed, and the entries of a
+//! folder no longer chosen leave the index at once ([`within`]), whatever index was saved.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, TryRecvError};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 use crate::activity::{Activity, Cancel};
 use crate::media::LoadedCameraProfile;
+use lightcraft_pipeline::imported::PhotoCamera;
 
 /// Profile id prefix of a camera profile from a folder (the imported ones' `dcp:`, so `develop.profile`, the decoder
 /// and the render keys treat both alike).
@@ -31,10 +37,17 @@ pub const SETTINGS_FILE: &str = "camera-profile-folders.json";
 pub const INDEX_FILE: &str = "camera-profile-folders-index.json";
 /// Parsed profiles kept in memory (one or two per camera in view).
 const LOADED: usize = 16;
+/// A larger file is not a camera profile (the decoder's own limit).
+const MAX_DCP_BYTES: u64 = 64 << 20;
 /// Failures kept for the report (a folder of damaged files must not grow the index without bound).
 const MAX_FAILURES: usize = 200;
-/// Index format version: an index of another version is read again from the files.
-const INDEX_VERSION: u32 = 1;
+/// Index format version: an index of another version is read again from the files. (2: links out of the folders are
+/// not followed.)
+const INDEX_VERSION: u32 = 2;
+/// How long a photo waits for a profile's file before it does without ([`Files::ask`]).
+const PATIENCE: Duration = Duration::from_secs(2);
+/// How long a save waits for another LightCraft session's save of the same settings.
+const LOCK_PATIENCE: Duration = Duration::from_secs(2);
 /// The activity stack's label for a scan (English; the stack translates it).
 pub const SCAN_LABEL: &str = "Reading camera profile folders";
 
@@ -90,6 +103,13 @@ impl Entry {
     /// The profile id photos are developed with.
     pub fn id(&self) -> String {
         format!("{ID_PREFIX}{:016x}", self.fingerprint)
+    }
+
+    /// Can a photo of `camera` develop with it: made for that camera ([`same_camera`]), or one of the two names none.
+    pub fn fits(&self, camera: PhotoCamera<'_>) -> bool {
+        self.camera_model.is_empty()
+            || camera.camera.trim().is_empty()
+            || same_camera(&format!("{} {}", camera.make, camera.camera), &self.camera_model)
     }
 }
 
@@ -188,7 +208,8 @@ impl Snapshot {
 
     /// The entry with profile id `id` (hidden or not: a photo developed with a hidden profile keeps it).
     pub fn by_id(&self, id: &str) -> Option<&Entry> {
-        let hex = id.strip_prefix(ID_PREFIX)?;
+        // (an imported profile's id can start alike, in a library from before the prefix was reserved)
+        let hex = id.strip_prefix(ID_PREFIX).filter(|h| h.len() == 16)?;
         let fingerprint = u64::from_str_radix(hex, 16).ok()?;
         self.index.entries.iter().find(|e| e.fingerprint == fingerprint)
     }
@@ -403,8 +424,35 @@ fn modified_ns(m: &std::fs::Metadata) -> u64 {
     m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
 }
 
+/// Does `path` lead out of the folder `root` once links are followed? Where the file system can't say, only a link does.
+fn leads_outside(root: &Path, path: &Path) -> bool {
+    match (std::fs::canonicalize(root), std::fs::canonicalize(path)) {
+        (Ok(root), Ok(path)) => !path.starts_with(root),
+        _ => is_link(path),
+    }
+}
+
+fn is_link(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+/// `index` with only what lies in `roots`: a saved index can hold the profiles of a folder removed since, or of folders
+/// only another process was given (`LIGHTCRAFT_DCP_DIRS`).
+fn within(mut index: Index, roots: &[PathBuf]) -> Index {
+    // (compared as the scan writes them)
+    let roots: Vec<String> = roots.iter().map(|r| r.display().to_string()).collect();
+    index.roots.retain(|r| roots.contains(&r.path));
+    let inside = |path: &str| roots.iter().any(|r| Path::new(path).starts_with(r));
+    index.entries.retain(|e| inside(&e.path));
+    let failed = index.failed.len();
+    index.failed.retain(|f| inside(&f.path));
+    index.failed_count = index.failed_count.saturating_sub(failed - index.failed.len());
+    index
+}
+
 /// Walk `roots` for camera profiles. A file with the path, size and modification time it had in `previous` is not
-/// read again. A profile found under two folders (the same bytes) is listed once, under the first.
+/// read again. A profile found under two folders (the same bytes) is listed once, under the first. A link that leads
+/// out of its root is not followed.
 pub fn scan(roots: &[PathBuf], previous: &Index) -> Index {
     let known: HashMap<&str, &Entry> = previous.entries.iter().map(|e| (e.path.as_str(), e)).collect();
     let mut index = Index { version: INDEX_VERSION, ..Index::default() };
@@ -419,8 +467,9 @@ pub fn scan(roots: &[PathBuf], previous: &Index) -> Index {
             index.roots.push(Root { path: shown, found: false, files: 0, profiles: 0, truncated: false });
             continue;
         }
-        let walked =
-            crate::walk::files_in(root, None, crate::walk::Limits::default(), |f| f.extension().is_some_and(|x| x.eq_ignore_ascii_case("dcp")));
+        let inside = |p: &Path| !is_link(p) || !leads_outside(root, p);
+        let is_dcp = |f: &Path| f.extension().is_some_and(|x| x.eq_ignore_ascii_case("dcp"));
+        let walked = crate::walk::files_in_entering(root, None, crate::walk::Limits::default(), |f| is_dcp(f) && inside(f), inside);
         let mut r = Root { path: shown, found: true, files: walked.files.len(), profiles: 0, truncated: walked.truncated };
         for f in walked.files {
             let path = f.display().to_string();
@@ -453,8 +502,13 @@ pub fn scan(roots: &[PathBuf], previous: &Index) -> Index {
     index
 }
 
+/// A profile file's bytes. A pipe or device is refused without waiting for it.
+fn read_dcp(f: &Path) -> std::io::Result<Vec<u8>> {
+    lightcraft_catalog::safe_file::read_regular(f, MAX_DCP_BYTES)
+}
+
 fn read_entry(f: &Path, path: String, size: u64, modified: u64) -> Result<Entry, String> {
-    let bytes = lightcraft_raw::dcp::read_dcp(f).map_err(|e| e.to_string())?;
+    let bytes = read_dcp(f).map_err(|e| e.to_string())?;
     let loaded = LoadedCameraProfile::parse(&bytes).map_err(|e| e.to_string())?;
     let p = &loaded.profile;
     let name = if p.name.trim().is_empty() {
@@ -469,6 +523,73 @@ fn read_entry(f: &Path, path: String, size: u64, modified: u64) -> Result<Entry,
 fn next_generation() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+type Job = Box<dyn FnOnce() + Send>;
+
+/// The profiles read so far, and the threads that read them: a photo is prepared on the UI thread too, which must not
+/// wait on a path that blocks (a network share that went away).
+#[derive(Default)]
+struct Files {
+    loaded: Mutex<Vec<LoadedCameraProfile>>,
+    /// Fingerprints of indexed files found changed or unreadable since the scan ([`DcpFolders::usable_fingerprint`]):
+    /// they render without their profile, as a scan will say.
+    gone: Mutex<std::collections::HashSet<u64>>,
+    /// Folders that did not answer in time, each with whether its question has ended since: nothing more is asked of
+    /// them until then.
+    stuck: Mutex<Vec<(String, Arc<AtomicBool>)>>,
+    /// Reading threads with nothing to do.
+    idle: Mutex<Vec<Sender<Job>>>,
+}
+
+impl Files {
+    /// The answer of `job`, a question about a file in `folder`, waited for [`PATIENCE`] at most. `None`: the folder does
+    /// not answer.
+    fn ask<T: Send + 'static>(&self, folder: &str, job: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+        {
+            let mut stuck = lock(&self.stuck);
+            stuck.retain(|(_, ended)| !ended.load(Ordering::Acquire));
+            if stuck.iter().any(|(f, _)| f == folder) {
+                return None;
+            }
+        }
+        let idle = lock(&self.idle).pop();
+        let worker = match idle {
+            Some(w) => w,
+            None => {
+                let (w, jobs) = std::sync::mpsc::channel::<Job>();
+                let run = move || jobs.into_iter().for_each(|job| job());
+                if std::thread::Builder::new().name("dcp-folders-read".into()).spawn(run).is_err() {
+                    return Some(job());
+                }
+                w
+            }
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ended = Arc::new(AtomicBool::new(false));
+        let done = ended.clone();
+        let asked = worker.send(Box::new(move || {
+            let answer = job();
+            done.store(true, Ordering::Release);
+            let _ = tx.send(answer);
+        }));
+        asked.ok()?;
+        match rx.recv_timeout(PATIENCE) {
+            Ok(answer) => {
+                lock(&self.idle).push(worker);
+                Some(answer)
+            }
+            Err(_) => {
+                log::warn!("camera profile folders: {folder} does not answer; photos develop without its profiles until it does");
+                lock(&self.stuck).push((folder.to_string(), ended));
+                None
+            }
+        }
+    }
 }
 
 /// The camera profile folders of a session: the folders, the user's choices, the current index and the profiles
@@ -488,10 +609,11 @@ pub struct DcpFolders {
     generation: u64,
     /// A scan under way: its index lands here.
     pending: Option<Mutex<Receiver<Index>>>,
-    loaded: Mutex<Vec<LoadedCameraProfile>>,
-    /// Fingerprints of indexed files found changed or unreadable since the scan ([`Self::usable_fingerprint`]): they
-    /// render without their profile, as a scan will say.
-    gone: Mutex<std::collections::HashSet<u64>>,
+    files: Arc<Files>,
+    /// Nothing is written to disk ([`Self::unsaved`]).
+    unsaved: bool,
+    /// The folders changed since the last scan was started ([`Self::needs_scan`]).
+    folders_changed: bool,
 }
 
 impl DcpFolders {
@@ -500,10 +622,44 @@ impl DcpFolders {
     pub fn new(base_roots: Vec<PathBuf>, config: Option<&Path>) -> DcpFolders {
         let settings_file = config.map(|d| d.join(SETTINGS_FILE));
         let index_file = config.map(|d| d.join(INDEX_FILE));
-        let settings = settings_file.as_deref().map(read_settings).unwrap_or_default();
+        let settings = settings_file.as_deref().map(read_settings).unwrap_or(Ok(None)).unwrap_or_else(|e| {
+            // (the file stays as it is: the first save sets it aside, or refuses, [`Self::update`])
+            log::warn!("camera profile folders: {e}; starting with the defaults");
+            None
+        });
+        let settings = settings.unwrap_or_default();
         let index = index_file.as_deref().and_then(read_json::<Index>).filter(|i| i.version == INDEX_VERSION).unwrap_or_default();
-        let snapshot = Arc::new(Snapshot::hiding(index, &settings.hidden));
-        DcpFolders { base_roots, settings, settings_file, index_file, snapshot, generation: next_generation(), ..DcpFolders::default() }
+        let mut f = DcpFolders { base_roots, settings, settings_file, index_file, ..DcpFolders::default() };
+        f.show(index);
+        f
+    }
+
+    /// The same folders for a session that saves nothing (its library could not be opened): the choices and the index
+    /// were read, a change of them ends with the session.
+    pub fn unsaved(self) -> DcpFolders {
+        DcpFolders { settings_file: None, index_file: None, unsaved: true, ..self }
+    }
+
+    /// Is this a service that saves nothing ([`Self::unsaved`])?
+    pub fn is_unsaved(&self) -> bool {
+        self.unsaved
+    }
+
+    /// What a worker needs to develop with these folders as they are now (it neither scans nor saves).
+    pub(crate) fn reader(&self) -> DcpFolders {
+        DcpFolders { settings: self.settings.clone(), snapshot: self.snapshot.clone(), files: self.files.clone(), ..DcpFolders::default() }
+    }
+
+    /// Have the folders changed with no scan started since? Another session's folders come in with a save
+    /// ([`Self::update`]).
+    pub fn needs_scan(&self) -> bool {
+        self.folders_changed
+    }
+
+    /// Use the profiles of `index` that lie in the folders searched now.
+    fn show(&mut self, index: Index) {
+        self.snapshot = Arc::new(Snapshot::hiding(within(index, &self.roots()), &self.settings.hidden));
+        self.generation = next_generation();
     }
 
     /// Every folder searched, the per-user one first.
@@ -522,6 +678,7 @@ impl DcpFolders {
     /// no thread can be started the walk runs here. `fresh` reads every file again; otherwise a file that has not
     /// changed since the last scan is not read.
     pub fn rescan(&mut self, activity: &Activity, fresh: bool) {
+        self.folders_changed = false;
         let previous = if fresh { Index::default() } else { self.snapshot.index.clone() };
         let roots = self.roots();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -543,6 +700,7 @@ impl DcpFolders {
     pub fn rescan_now(&mut self, fresh: bool) {
         let previous = if fresh { Index::default() } else { self.snapshot.index.clone() };
         let index = scan(&self.roots(), &previous);
+        self.folders_changed = false;
         self.pending = None;
         self.take(index);
     }
@@ -580,10 +738,21 @@ impl DcpFolders {
         if let Some(f) = &self.index_file {
             write_json(f, &index);
         }
-        self.snapshot = Arc::new(Snapshot::hiding(index, &self.settings.hidden));
-        self.generation = next_generation();
-        self.loaded.lock().unwrap_or_else(PoisonError::into_inner).clear();
-        self.gone.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        self.show(index);
+        lock(&self.files.loaded).clear();
+        lock(&self.files.gone).clear();
+    }
+
+    /// Search `folders` besides the per-user one, and save the choice. A folder another session added or removed since
+    /// this one read the settings stays added or removed.
+    pub fn set_folders(&mut self, folders: &[String]) -> Result<(), String> {
+        let before = self.settings.folders.clone();
+        self.update(|settings| {
+            let saved = std::mem::take(&mut settings.folders);
+            let mine = folders.iter().filter(|f| saved.contains(f) || !before.contains(f));
+            let theirs = saved.iter().filter(|f| !before.contains(f) && !folders.contains(f));
+            settings.folders = mine.chain(theirs).cloned().collect();
+        })
     }
 
     /// Hide (`hide`) or show again the profiles of `ids`, and save the choice. Their files are never touched.
@@ -602,23 +771,24 @@ impl DcpFolders {
         })
     }
 
-    /// Change the choices with `change` and save them. They change in this session only when they were saved: an
-    /// error (it says why) leaves them as they were.
+    /// Change the choices with `change` and save them. `change` is given the choices saved now, which another session
+    /// may have changed since this one read them; this session takes those over with its own. They change in this session
+    /// only when they were saved: an error (it says why) leaves them as they were.
     pub fn update(&mut self, change: impl FnOnce(&mut Settings)) -> Result<(), String> {
-        let mut next = self.settings.clone();
-        change(&mut next);
-        if let Some(f) = &self.settings_file {
-            let json = serde_json::to_vec_pretty(&next).map_err(|e| e.to_string())?;
-            if let Some(d) = f.parent() {
-                std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+        let next = match &self.settings_file {
+            Some(f) => save_settings(f, &self.settings, change)?,
+            None => {
+                let mut next = self.settings.clone();
+                change(&mut next);
+                next
             }
-            lightcraft_catalog::safe_file::write_atomic(f, &json).map_err(|e| format!("{}: {e}", f.display()))?;
-        }
-        let hidden_changed = next.hidden != self.settings.hidden;
+        };
+        let folders_changed = next.folders != self.settings.folders;
+        let changed = folders_changed || next.hidden != self.settings.hidden;
         self.settings = next;
-        if hidden_changed {
-            self.snapshot = Arc::new(Snapshot::hiding(self.snapshot.index.clone(), &self.settings.hidden));
-            self.generation = next_generation();
+        self.folders_changed |= folders_changed;
+        if changed {
+            self.show(self.snapshot.index.clone());
         }
         Ok(())
     }
@@ -629,30 +799,47 @@ impl DcpFolders {
         self.generation
     }
 
+    /// The profile raw photo `p` develops with when no camera profile is chosen ([`Snapshot::default_for`]). None when
+    /// that is turned off ([`Settings::automatic`]), and for a DNG (it has its own colour model).
+    pub fn automatic_for(&self, p: &lightcraft_catalog::Photo) -> Option<&Entry> {
+        if !self.settings.automatic || !p.develops_raw() || p.format.eq_ignore_ascii_case("DNG") {
+            return None;
+        }
+        self.snapshot.default_for(&p.meta.camera, &self.settings.default_name)
+    }
+
+    /// The folder `entry` was found in, as [`Files::ask`] names it.
+    fn folder_of(&self, entry: &Entry) -> String {
+        self.snapshot.root_of(entry).map_or_else(|| entry.path.clone(), |r| r.path.clone())
+    }
+
     /// What a render adds to its cache key for `entry`: its fingerprint while the profile can be used, 0 when its file
     /// changed or went since the scan (the render then has no profile, [`Self::load`]). A profile not parsed yet is
     /// checked against the file's size and time; one parsed is the bytes the key names, whatever the file does later.
+    /// 0, too, while its folder does not answer.
     pub fn usable_fingerprint(&self, entry: &Entry) -> u64 {
-        if self.gone.lock().unwrap_or_else(PoisonError::into_inner).contains(&entry.fingerprint) {
+        if lock(&self.files.gone).contains(&entry.fingerprint) {
             return 0;
         }
-        if self.loaded.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|l| l.fingerprint == entry.fingerprint) {
+        if lock(&self.files.loaded).iter().any(|l| l.fingerprint == entry.fingerprint) {
             return entry.fingerprint;
         }
-        match std::fs::metadata(&entry.path) {
-            Ok(m) if m.is_file() && m.len() == entry.size && modified_ns(&m) == entry.modified => entry.fingerprint,
-            _ => {
-                self.gone.lock().unwrap_or_else(PoisonError::into_inner).insert(entry.fingerprint);
+        let path = entry.path.clone();
+        match self.files.ask(&self.folder_of(entry), move || std::fs::metadata(path)) {
+            Some(Ok(m)) if m.is_file() && m.len() == entry.size && modified_ns(&m) == entry.modified => entry.fingerprint,
+            Some(_) => {
+                lock(&self.files.gone).insert(entry.fingerprint);
                 0
             }
+            None => 0,
         }
     }
 
     /// The parsed profile of `entry` (read from its file the first time; `None` when it can no longer be read, or
-    /// holds other bytes than when it was indexed).
+    /// holds other bytes than when it was indexed, or while its folder does not answer).
     pub fn load(&self, entry: &Entry) -> Option<LoadedCameraProfile> {
         {
-            let mut loaded = self.loaded.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut loaded = lock(&self.files.loaded);
             if let Some(i) = loaded.iter().position(|l| l.fingerprint == entry.fingerprint) {
                 let l = loaded.remove(i);
                 loaded.push(l.clone());
@@ -660,14 +847,23 @@ impl DcpFolders {
             }
         }
         // (read with no lock held: a path that blocks must not stall the profiles already loaded)
-        let parsed = lightcraft_raw::dcp::read_dcp(Path::new(&entry.path)).ok().and_then(|b| LoadedCameraProfile::parse(&b).ok());
+        let (folder, path) = (self.folder_of(entry), PathBuf::from(&entry.path));
+        let root = PathBuf::from(&folder);
+        // (a link put in its place since the scan may lead out of the folder)
+        let read = move || {
+            if leads_outside(&root, &path) {
+                return None;
+            }
+            read_dcp(&path).ok().and_then(|b| LoadedCameraProfile::parse(&b).ok())
+        };
+        let parsed = self.files.ask(&folder, read)?;
         let Some(l) = parsed.filter(|l| l.fingerprint == entry.fingerprint) else {
-            self.gone.lock().unwrap_or_else(PoisonError::into_inner).insert(entry.fingerprint);
+            lock(&self.files.gone).insert(entry.fingerprint);
             return None;
         };
         // (a file that came back as it was indexed is usable again: its renders key with it once more)
-        self.gone.lock().unwrap_or_else(PoisonError::into_inner).remove(&entry.fingerprint);
-        let mut loaded = self.loaded.lock().unwrap_or_else(PoisonError::into_inner);
+        lock(&self.files.gone).remove(&entry.fingerprint);
+        let mut loaded = lock(&self.files.loaded);
         loaded.retain(|x| x.fingerprint != l.fingerprint);
         if loaded.len() >= LOADED {
             loaded.remove(0);
@@ -688,17 +884,74 @@ fn read_json<T: serde::de::DeserializeOwned>(f: &Path) -> Option<T> {
     }
 }
 
-/// The choices saved in `f`. A file that is there but cannot be read is moved to `<file>.bad` first (with a
-/// warning), so the defaults the session starts with are not saved over what the user had.
-fn read_settings(f: &Path) -> Settings {
-    let Ok(bytes) = std::fs::read(f) else { return Settings::default() };
-    serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+/// The choices saved in `f` (`None`: there is no such file). A file that holds something else is `InvalidData`.
+fn read_settings(f: &Path) -> std::io::Result<Option<Settings>> {
+    let said = |e: &dyn std::fmt::Display| format!("{}: {e}", f.display());
+    match std::fs::read(f) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, said(&e))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(std::io::Error::new(e.kind(), said(&e))),
+    }
+}
+
+/// Save in `f` what `change` makes of the choices saved there (`ours` when there are none), and return them. Another
+/// session's save waits until this one is done, so neither writes over what the other just saved. A file there that
+/// holds no choices is set aside first; when it can't be read or set aside nothing is written.
+fn save_settings(f: &Path, ours: &Settings, change: impl FnOnce(&mut Settings)) -> Result<Settings, String> {
+    if let Some(d) = f.parent() {
+        std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+    }
+    // (held until this function returns; the system lets go of it if the process ends)
+    let _lock = lock_beside(f)?;
+    let mut next = match read_settings(f) {
+        Ok(saved) => saved.unwrap_or_else(|| ours.clone()),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            set_aside(f)?;
+            ours.clone()
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    change(&mut next);
+    let json = serde_json::to_vec_pretty(&next).map_err(|e| e.to_string())?;
+    lightcraft_catalog::safe_file::write_atomic(f, &json).map_err(|e| format!("{}: {e}", f.display()))?;
+    Ok(next)
+}
+
+/// The lock a save of `f` holds: `<file>.lock` beside it (`f` itself is replaced by the save), left there empty.
+fn lock_beside(f: &Path) -> Result<std::fs::File, String> {
+    let mut path = f.as_os_str().to_owned();
+    path.push(".lock");
+    let path = PathBuf::from(path);
+    let said = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+    let file = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(&path).map_err(|e| said(&e))?;
+    let until = Instant::now() + LOCK_PATIENCE;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) if Instant::now() < until => std::thread::sleep(Duration::from_millis(20)),
+            Err(std::fs::TryLockError::WouldBlock) => return Err(said(&"another LightCraft window is saving it; try again")),
+            // shortcut: a volume with no locks (some network shares) saves unlocked, two saves at the same instant can
+            // still lose one there
+            Err(std::fs::TryLockError::Error(e)) => {
+                log::info!("camera profile folders: no lock: {}", said(&e));
+                return Ok(file);
+            }
+        }
+    }
+}
+
+/// Move `f` to `<file>.bad`, or the first free `<file>.bad2`, `<file>.bad3`…
+fn set_aside(f: &Path) -> Result<(), String> {
+    let named = |n: u32| {
         let mut bad = f.as_os_str().to_owned();
-        bad.push(".bad");
-        log::warn!("{}: {e}; kept as {}, starting with the defaults", f.display(), Path::new(&bad).display());
-        let _ = std::fs::rename(f, &bad);
-        Settings::default()
-    })
+        bad.push(if n == 1 { ".bad".to_string() } else { format!(".bad{n}") });
+        PathBuf::from(bad)
+    };
+    let free = (1..100).map(named).find(|p| std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound));
+    let bad = free.ok_or_else(|| format!("{} can't be read, and there are too many copies set aside beside it", f.display()))?;
+    std::fs::rename(f, &bad).map_err(|e| format!("{} can't be read or set aside: {e}", f.display()))?;
+    log::warn!("{} can't be read; kept as {}", f.display(), bad.display());
+    Ok(())
 }
 
 fn write_json<T: Serialize>(f: &Path, v: &T) {
@@ -716,6 +969,29 @@ fn write_json<T: Serialize>(f: &Path, v: &T) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A folder that does not answer holds a question up for a moment only, is not asked again while that question is
+    /// open, holds up no other folder, and is asked again once it answered. Before, a photo waited on it without end.
+    #[test]
+    fn a_folder_that_does_not_answer_is_left_alone_until_it_does() {
+        let files = Files::default();
+        let (free, blocked) = std::sync::mpsc::channel::<()>();
+        assert_eq!(files.ask("hung", move || blocked.recv().is_ok()), None);
+        let asked = Arc::new(AtomicBool::new(false));
+        let ask = |files: &Files, folder: &str| {
+            let asked = asked.clone();
+            files.ask(folder, move || asked.swap(true, Ordering::AcqRel))
+        };
+        assert_eq!(ask(&files, "hung"), None);
+        assert!(!asked.load(Ordering::Acquire), "it was not even asked");
+        assert_eq!(ask(&files, "other"), Some(false), "another folder answers");
+        free.send(()).unwrap();
+        let until = Instant::now() + Duration::from_secs(30);
+        while ask(&files, "hung").is_none() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(ask(&files, "hung"), Some(true), "asked again once it answered");
+    }
 
     #[test]
     fn camera_names_fold_makes_written_twice_and_company_suffixes() {

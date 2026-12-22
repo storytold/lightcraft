@@ -261,6 +261,27 @@ impl Session {
         self
     }
 
+    /// [`Self::with_camera_profile_folders`] for a session whose library could not be opened: the profiles are used, and
+    /// nothing is written, neither the index nor a choice made in this session. Opening a library ends that
+    /// ([`Self::open_library`]).
+    pub fn with_unsaved_camera_profile_folders(mut self) -> Self {
+        let config = config_dir();
+        let own = config.as_deref().map(|d| d.join(crate::dcp_folders::USER_FOLDER)).filter(|d| d.is_dir());
+        let roots = own.into_iter().chain(crate::dcp_folders::env_roots()).collect();
+        self.media.dcp_folders = crate::dcp_folders::DcpFolders::new(roots, config.as_deref()).unsaved();
+        self.media.dcp_folders.rescan(&self.activity, false);
+        self
+    }
+
+    /// Save the camera profile folders again once a library is open
+    /// ([`Self::with_unsaved_camera_profile_folders`]): the choices are those on disk.
+    pub(crate) fn save_camera_profile_folders_again(&mut self) {
+        if self.media.dcp_folders.is_unsaved() {
+            self.media.dcp_folders = camera_profile_folders();
+            self.media.dcp_folders.rescan(&self.activity, false);
+        }
+    }
+
     /// [`Self::with_camera_profile_folders`] walking the folders before it returns (the CLI develops right after).
     pub fn with_camera_profile_folders_now(mut self) -> Self {
         self.media.dcp_folders = camera_profile_folders();

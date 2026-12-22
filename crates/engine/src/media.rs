@@ -36,9 +36,9 @@ mod source;
 mod tone_match;
 
 pub use cache::DenoiseIndex;
-pub(crate) use cache::chosen_lens;
 #[cfg(test)]
 pub(crate) use cache::rendered_budget;
+pub(crate) use cache::{CameraProfiles, chosen_lens};
 pub(crate) use cache::{FailedScan, FlatScan, scan_fingerprint};
 pub(crate) use quick::decoder_key;
 pub use quick::{QuickJob, QuickSource, content_key, lens_key, source_info};

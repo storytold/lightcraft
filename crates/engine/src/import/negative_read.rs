@@ -7,15 +7,14 @@
 //! made with ([`ScanRead`]), never the pixels. [`commit_prepared`](super::commit_prepared) stores the measurement when
 //! the settings the photo ends with still have those inputs ([`store`]).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::auto_read::{AutoRead, AutoReader};
 use super::job::{PreparedItem, ReadyFile};
 use super::{ImportDefaults, Photo, PhotoId, Source};
-use crate::media::{FileLoader, SourceRef};
+use crate::media::{CameraProfiles, FileLoader, SourceRef};
 use lightcraft_develop::{DevelopSettings, NegativeMeasurement, Preset};
-use lightcraft_raw::dcp::DcpProfile;
 
 /// What a measurement of a scan reads of the photo's settings: the framing the scan is measured in, the balance choice
 /// and border, and what the scan is decoded with.
@@ -25,7 +24,8 @@ struct ScanInputs {
     crop: lightcraft_develop::Crop,
     border: f64,
     neutral: bool,
-    /// The imported camera profile the scan is decoded with.
+    /// The camera profile the settings name (none: the photo's camera's automatic one, if any, which every setting of a
+    /// photo that names none shares).
     profile: Option<String>,
     /// Remove Hot Pixels (a raw's decode).
     outliers: bool,
@@ -44,17 +44,12 @@ impl ScanInputs {
     }
 }
 
-/// The camera profile the session decodes with for the scan inputs `inputs`, as [`ScanRead::decoded_with`] has it.
-fn decoded_with(s: &crate::Session, inputs: &ScanInputs) -> Option<String> {
-    inputs.profile.as_deref().and_then(|id| s.media.camera_profile_named(id)).map(|(id, _)| id)
-}
-
 /// A file's measurement, with the inputs it was made with, or why the scan has none.
 #[derive(Debug)]
 pub(super) struct ScanRead {
     inputs: ScanInputs,
-    /// The imported camera profile the scan was decoded with, as the worker's snapshot gave it (its id with the
-    /// fingerprint of its file); `None`: the scan was decoded without one.
+    /// The camera profile the scan was decoded with, as the worker's snapshot gave it (its tag,
+    /// [`crate::media::MediaCache::camera_profile_of`]); `None`: the scan was decoded without one.
     decoded_with: Option<String>,
     found: Result<NegativeMeasurement, String>,
 }
@@ -76,7 +71,7 @@ pub(super) fn store(s: &crate::Session, read: Option<ScanRead>, p: &mut Photo) -
         return None;
     }
     let read = match read {
-        Some(read) if read.inputs == ScanInputs::of(&p.develop) && read.decoded_with == decoded_with(s, &read.inputs) => read,
+        Some(read) if read.inputs == ScanInputs::of(&p.develop) && read.decoded_with == s.media.camera_profile_of(p).map(|(tag, _)| tag) => read,
         // (no read: none was asked for, the worker predicted settings that don't convert)
         Some(_) | None => return Some(CHANGED.into()),
     };
@@ -110,10 +105,8 @@ pub(super) struct ScanReader {
     presets: Vec<Preset>,
     /// The imported LUT profiles (a preset's profile made for another camera stays off the photo).
     luts: Vec<crate::cmd::lut_profiles::LutProfile>,
-    /// The camera profile folders' index (one of their profiles made for another camera stays off the photo too).
-    folders: Arc<crate::dcp_folders::Snapshot>,
-    /// The imported camera profiles, as a decode takes them.
-    profiles: HashMap<String, (String, Arc<DcpProfile>)>,
+    /// The camera profiles, as a decode takes them (a folder's one made for another camera stays off the photo too).
+    profiles: Arc<CameraProfiles>,
     loader: Option<FileLoader>,
     now: String,
 }
@@ -132,8 +125,7 @@ impl ScanReader {
             defaults: d.clone(),
             presets,
             luts: s.lut_profiles.clone(),
-            folders: s.media.dcp_folders.snapshot.clone(),
-            profiles: s.media.camera_profiles_by_id(),
+            profiles: Arc::new(s.media.camera_profiles_now()),
             loader: s.media.file_loader.clone(),
             now: (s.clock)(),
         }
@@ -153,7 +145,7 @@ impl ScanReader {
     ///
     /// Also the settings of the History step the preset adds, when the recipe changes them after it.
     fn predicted(&self, r: &ReadyFile) -> (Photo, Option<Arc<DevelopSettings>>) {
-        let info = &r.info;
+        let (info, folders) = (&r.info, &self.profiles.folders.snapshot);
         let name = std::path::Path::new(&r.stored).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| r.path.clone());
         let mut p = Photo::new(PhotoId(0), Source::File { path: r.stored.clone() }, &name, &info.format, info.width, info.height, &self.now);
         p.kind = info.kind;
@@ -162,13 +154,13 @@ impl ScanReader {
         p.proraw_local_tone = info.proraw_local_tone;
         p.set_preview_only(info.preview_only.clone());
         p.meta = info.meta.clone();
-        super::defaults::apply_default_look(&self.defaults, &self.presets, &self.luts, &self.folders, info.camera_detail.as_ref(), &mut p);
+        super::defaults::apply_default_look(&self.defaults, &self.presets, &self.luts, folders, info.camera_detail.as_ref(), &mut p);
         if let Some(sc) = &r.sidecar {
             let develop = crate::sidecar::SidecarData { develop: sc.develop.clone(), ..Default::default() };
-            crate::sidecar::merge_into_with(&mut p, &develop, &self.luts, &self.folders, &self.now);
+            crate::sidecar::merge_into_with(&mut p, &develop, &self.luts, folders, &self.now);
         }
         if let Some(preset) = &self.preset {
-            let fits = |id: &str| crate::presets::profile_fits_in(&self.luts, &self.folders, id, crate::presets::photo_camera(&p.meta));
+            let fits = |id: &str| crate::presets::profile_fits_in(&self.luts, folders, id, crate::presets::photo_camera(&p.meta));
             let (d, _) = crate::presets::apply_preset_to_photo(preset, &p.develop, None, 1.0, &crate::media::source_info(&p), &fits);
             p.develop = Arc::new(d);
         }
@@ -218,7 +210,7 @@ impl ScanReader {
                 continue;
             }
             let scan = needs_measuring(&p.develop).then(|| {
-                let profile = ScanInputs::of(&p.develop).profile.and_then(|id| self.profiles.get(&id).cloned());
+                let profile = self.profiles.of(&p, &p.develop.profile.id);
                 let from = SourceRef::File {
                     path: r.stored.clone(),
                     max_edge: crate::cmd::SCAN.max_edge(),

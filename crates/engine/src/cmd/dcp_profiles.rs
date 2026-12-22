@@ -143,7 +143,12 @@ pub fn import_files(s: &mut Session, paths: &[String]) -> Result<(Vec<Value>, Ve
             continue;
         }
         // (the file name keeps profiles with the same ProfileName apart, e.g. per-body copies)
-        let minted = super::lut_profiles::mint_id(DCP_PREFIX, &format!("{}-{stem}", profile.camera_model), &mut taken, &mut next);
+        let mut wanted = format!("{}-{stem}", profile.camera_model);
+        // (ids that start like a folder profile's are not given to imported ones)
+        if format!("{DCP_PREFIX}{}", crate::presets::slug(&wanted)).starts_with(crate::dcp_folders::ID_PREFIX) {
+            wanted.insert_str(0, "camera-");
+        }
+        let minted = super::lut_profiles::mint_id(DCP_PREFIX, &wanted, &mut taken, &mut next);
         let Some((id, copy)) = minted.and_then(|id| super::lut_profiles::copy_stem(&id, DCP_PREFIX).map(|c| (id, c))) else {
             failed.push(json!([shown, "no free profile id is left for it"]));
             continue;
@@ -216,9 +221,9 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"deleted": deleted, "failed": failed}))
 }
 
-/// Does `id` name a profile of the camera profile folders (or one that was), not an imported one? An imported
-/// profile's id can start like a folder's (`dcp:dir-x` for a profile made for a camera named "Dir"): the imported
-/// ones are looked up first.
+/// Does `id` name a profile of the camera profile folders (or one that was), not an imported one? In a library from
+/// before the prefix was reserved, an imported profile's id can start like a folder's (`dcp:dir-x` for a profile made
+/// for a camera named "Dir"): the imported ones are looked up first.
 fn is_folder_id(s: &Session, id: &str) -> bool {
     !s.dcp_profiles.iter().any(|x| x.id == id) && id.starts_with(crate::dcp_folders::ID_PREFIX)
 }
@@ -370,6 +375,10 @@ impl Session {
     /// Take the result of a scan of the camera profile folders that has finished: true when the profiles found
     /// changed (renders made before then are made again, their keys hold the profiles' fingerprints).
     pub fn poll_camera_profile_folders(&mut self) -> bool {
+        // (another session's folders came in with a save of this one's)
+        if self.media.dcp_folders.needs_scan() {
+            self.media.dcp_folders.rescan(&self.activity, false);
+        }
         self.media.dcp_folders.poll()
     }
 }
@@ -439,7 +448,7 @@ fn set_folders(s: &mut Session, p: &Value) -> Result<Value> {
             kept.push(f);
         }
     }
-    s.media.dcp_folders.update(|settings| settings.folders = kept).map_err(|e| bad(C, e))?;
+    s.media.dcp_folders.set_folders(&kept).map_err(|e| bad(C, e))?;
     reload_all(s, p.get("wait").and_then(Value::as_bool).unwrap_or(false));
     folders_report(s, &json!({}))
 }
@@ -483,7 +492,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Camera Profile Folders",
             [],
             None,
-            "{folders: [path], wait?: bool} — folders searched for camera profiles besides the per-user one (saved in the config folder); then every camera profile is read again",
+            "{folders: [path], wait?: bool} — folders searched for camera profiles besides the per-user one (saved in the config folder; one another LightCraft session added or removed meanwhile stays so); then every camera profile is read again",
             always,
             set_folders
         ),

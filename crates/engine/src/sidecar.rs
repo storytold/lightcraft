@@ -399,8 +399,7 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profi
 }
 
 /// [`merge_into`] with the camera profile folders' index `folders` in the camera rule too
-/// ([`crate::presets::profile_fits_in`]): an import's reads, where one of their profiles made for another camera stays
-/// off the photo.
+/// ([`crate::presets::profile_fits_in`]): one of their profiles made for another camera stays off the photo.
 pub fn merge_into_with(
     p: &mut Photo,
     sc: &SidecarData,
@@ -1956,7 +1955,7 @@ impl Session {
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
         let sc = sc.resolve_label(&self.catalog);
         let mut q = (**p).clone();
-        let merged = merge_into(&mut q, &sc, &self.lut_profiles, &(self.clock)());
+        let merged = merge_into_with(&mut q, &sc, &self.lut_profiles, &self.media.dcp_folders.snapshot, &(self.clock)());
         if merged.kept_own_profile {
             self.note_kept_own_profile(id);
         }
