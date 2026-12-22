@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Rating, flag and colour label changes confirm what happened
+- Rating, flag and colour label changes show the same bottom toast from shortcuts, menus and buttons. This includes
+  `Shift+X`, `Shift+Z`, `Shift+U`, grid `Shift+P` and `[` / `]`. When Shift or Auto Advance moves on, the toast reports
+  what was applied to the photo you just worked on. A refused shortcut shows no toast and leaves the photo unchanged.
+- For a batch, the toast counts distinct photos the command acted on, including any that already had the value
+  ("Rated ★★★ · 12 photos"). A bracket or backtick step that leaves mixed values says "Rating changed · 12 photos"
+  or "Flag changed · 12 photos".
+
 ### Undo after the first Custom Order move
 - Dragging photos in an album while another sort is on switches the view to Custom Order. Undoing that move now also
   brings back the sort that was shown before it, so the album looks as it did before the drag; redo switches to Custom

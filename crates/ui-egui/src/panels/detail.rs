@@ -746,7 +746,7 @@ fn prepare_ahead(app: &LightcraftApp) -> Prepare {
 /// built at least this big.
 fn note_loupe_edge(app: &mut LightcraftApp, canvas_long: f32, single: bool) {
     if single && matches!(app.ui.zoom, Zoom::Fit) && canvas_long.is_finite() && canvas_long >= 1.0 {
-        app.session.loupe_edge = canvas_long.ceil() as usize;
+        app.session.note_loupe_edge(canvas_long.ceil() as usize);
     }
 }
 

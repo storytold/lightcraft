@@ -2000,6 +2000,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("library.clearPreviews", "Discard Preview Cache", ["File"], None, "{}", always, |s, _| {
             s.media.rendered.clear();
             s.media.clear_sources();
+            s.forget_preview_sizes();
             ok()
         }),
     ]

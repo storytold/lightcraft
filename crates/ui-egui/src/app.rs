@@ -12,6 +12,7 @@ use craft::host::target::{Caps, ShellInfo};
 
 mod completion;
 mod control;
+mod cull_toast;
 mod frame;
 mod input;
 mod paste;
@@ -515,26 +516,70 @@ impl LightcraftApp {
         } else {
             params
         };
+        // The redo is not done yet, and the answer says so (`pending`). A control request is answered instead with the
+        // redo's own result or refusal when the check ends (`control::handle`).
         #[cfg(not(target_arch = "wasm32"))]
         if id == "edit.redo"
-            && let Some(check) = self.session.dng_redo_job()
+            && let Some(started) = self.start_dng_redo(&params)
         {
-            let generation = self.session.library_generation();
-            crate::tasks::spawn(self, "Checking converted DNG", Some("dngRedo"), check, move |app, ctx, result| {
-                if app.session.library_generation() != generation {
-                    return;
-                }
-                let r = result.and_then(|verified| verified.finish(&mut app.session)).map_err(CommandError::from);
-                app.after_command("edit.redo", &params, &r);
-                if let Err(e) = r {
-                    app.toast_error(ctx, crate::i18n::tr(&e.message));
-                }
-            })?;
-            return Ok(serde_json::json!({"checkingDng": true}));
+            started?;
+            return Ok(serde_json::json!({"pending": true, "checkingDng": true}));
         }
+        // the photos a rating, flag or label command acts on, read before it moves the selection on
+        let cull_targets = cull_toast::targets(self, id, &params);
         let r = self.session.execute(id, &params).map_err(CommandError::from);
         self.after_command(id, &params, &r);
+        if r.is_ok()
+            && let Some(targets) = cull_targets
+            && let Some((text, color)) = cull_toast::feedback(self, id, &params, &targets)
+        {
+            self.ui.toast = Some((text, self.tick_now() + TOAST_SECONDS, color));
+        }
         r
+    }
+
+    /// Redo of a Convert to DNG step whose DNG must be read again first: the read runs on a worker thread, then the
+    /// redo is applied. A control request waiting in [`crate::tasks::Tasks::reply_later`] gets the redo's result or
+    /// refusal then. A refusal nobody hears (the window's own Redo, or a control caller that stopped waiting) is
+    /// toasted, another library opened during the check included. `None` when the redo needs no check, so the engine
+    /// runs it in place.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start_dng_redo(&mut self, params: &Value) -> Option<Result<(), CommandError>> {
+        let check = self.session.dng_redo_job()?;
+        let reply = self.tasks.reply_later.take();
+        let generation = self.session.library_generation();
+        let params = params.clone();
+        // (a panic in the check is answered to the control request with its message: it would wait for the reply in vain)
+        let guarded = move || lightcraft_engine::guard::catch("Checking converted DNG", check);
+        let started = crate::tasks::spawn(self, "Checking converted DNG", Some("dngRedo"), guarded, move |app, ctx, result| {
+            // `false`: no one hears the answer (no control request, or its caller stopped waiting)
+            let heard = |answer| reply.is_some_and(|reply| reply.send(answer).is_ok());
+            if app.session.library_generation() != generation {
+                // (nothing was redone; the redo step belonged to the library before)
+                if !heard(crate::control::failure("edit.redo: another library was opened before the DNG check ended")) {
+                    app.toast_error(
+                        ctx,
+                        crate::i18n::tr("Another library was opened while the converted DNG was being checked. Nothing was redone."),
+                    );
+                }
+                return;
+            }
+            let r = result
+                .map_err(CommandError::from)
+                .and_then(|checked| checked.and_then(|verified| verified.finish(&mut app.session)).map_err(CommandError::from));
+            app.after_command("edit.redo", &params, &r);
+            match r {
+                Ok(v) => {
+                    heard(crate::control::success(v));
+                }
+                Err(e) => {
+                    if !heard(crate::control::failure(&e.message)) {
+                        app.toast_error(ctx, crate::i18n::tr(&e.message));
+                    }
+                }
+            }
+        });
+        Some(started.map_err(CommandError::from))
     }
 
     /// After `id` succeeded with `params`: a `crop.aspect` that chose a ratio updates the one picked in the menu ([`Self::set_picked_aspect`]).
@@ -633,20 +678,6 @@ impl LightcraftApp {
             self.ui.toast = Some((message, until, None));
         }
         self.toast_measurements(id, r);
-        if r.is_ok() && matches!(id, "photo.label" | "photo.clearLabel") {
-            // Clear Color Label takes no colour: whatever `label` it is given, the photo's label is cleared
-            let label = params.get("label").and_then(Value::as_str).and_then(lightcraft_catalog::ColorLabel::parse).filter(|_| id == "photo.label");
-            let text = match label {
-                Some(label) => {
-                    let name =
-                        self.session.catalog.custom_label_name(label).map(str::to_owned).unwrap_or_else(|| i18n::tr(&format!("{label:?}")).into());
-                    i18n::tr_format!("{name} Label", name = name)
-                }
-                None => i18n::tr("Color label cleared").into(),
-            };
-            let now = self.tick_now();
-            self.ui.toast = Some((text, now + TOAST_SECONDS, label));
-        }
         match r {
             Err(e) => {
                 log::warn!("{id}: {e}");
@@ -1020,6 +1051,8 @@ impl LightcraftApp {
     pub(crate) fn background_prep(&mut self, ctx: &egui::Context) {
         // the background build makes previews at Build Standard-Sized Previews' size (#3947)
         self.session.prep.edge = self.ui.settings.standard_build_edge(self.session.loupe_edge) as usize;
+        // (only an automatic size is rounded up: a chosen limit is built as it is)
+        self.session.prep.round_up = self.ui.settings.preview_limit == 0;
         let mode = panels::detail::prep_mode(self);
         // Quit Anyway can still leave the unsaved-changes prompt open. Resume only if quitting is cancelled.
         if self.defer_previews(ctx) || self.ui.quit || self.quit_confirmed || matches!(self.quit_prompt, Some(crate::QuitPrompt::Unsaved(_))) {
