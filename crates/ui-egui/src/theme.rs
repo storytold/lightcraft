@@ -48,14 +48,17 @@ pub struct Tokens {
     /// A thumbnail's place while its picture is still being made: static, apart from the grid, the
     /// cells and the canvas in every theme.
     pub skeleton: Color32,
-    /// The ring round the active photo (outer line, 3 pt): 3:1 or more against the grid and the
-    /// square grid's cells. The photo itself is parted from it by [`Tokens::ring_inner`].
+    /// The ring round the active photo (the grid's outer line, 3 pt): 3:1 or more against the grid
+    /// and the square grid's cells. In the grid the photo itself is parted from it by
+    /// [`Tokens::ring_inner`]. The filmstrip draws this colour at 2 pt, set apart from the photo by
+    /// a gap and without the inner line.
     pub ring_active: Color32,
-    /// The thin line (1 pt) between the active photo and its ring: the ring's opposite, so the ring
-    /// reads on a photo of any brightness.
+    /// The thin line (the grid's 1 pt) between the active photo and its ring: the ring's opposite,
+    /// so the ring reads on a photo of any brightness. The filmstrip does not draw it.
     pub ring_inner: Color32,
-    /// The ring round the other selected photos (1.5 pt, against the active one's 3 pt): 3:1 or
-    /// more against the grid.
+    /// The ring round the other selected photos (the grid's 1.5 pt, against the active one's 3 pt):
+    /// 3:1 or more against the grid. The filmstrip draws this colour at 1 pt, set apart from the
+    /// photo by a gap.
     pub ring_selected: Color32,
     pub divider: Color32,
     pub inset: Color32,
@@ -732,10 +735,13 @@ mod tests {
                 assert!(contrast(t.ring_active, surface) >= 3.0, "{kind:?}: active ring on the {what}: {:.2}", contrast(t.ring_active, surface));
             }
             // the filmstrip's rings sit on the strip: plain, label-tinted or hovered
-            let hovered = t.canvas.blend(t.cell_selected.gamma_multiply(0.6));
+            let hover_fill = t.cell_selected.gamma_multiply(0.6);
+            let hovered = t.canvas.blend(hover_fill);
             let mut strip = vec![("strip", t.canvas), ("hovered strip cell", hovered)];
             for label in lightcraft_catalog::ColorLabel::ALL {
                 strip.push(("labelled strip cell", label_background(t.canvas, Some(label), true)));
+                // the label tint over the hover fill, as the filmstrip paints a hovered, labelled cell
+                strip.push(("hovered labelled strip cell", t.canvas.blend(label_background(hover_fill, Some(label), true))));
             }
             for (what, surface) in strip {
                 for (ring, color) in [("active", t.ring_active), ("selected", t.ring_selected)] {

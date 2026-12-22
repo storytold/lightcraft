@@ -182,6 +182,14 @@ fn the_filmstrip_marks_the_active_photo_heavier_than_the_other_selected_one() {
                             && ring.bottom() > picture.bottom(),
                         "a gap parts the ring {ring:?} from the picture {picture:?}"
                     );
+                    let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+                    assert!(
+                        near(picture.left() - ring.left(), 2.0)
+                            && near(ring.right() - picture.right(), 2.0)
+                            && near(picture.top() - ring.top(), 2.0)
+                            && near(ring.bottom() - picture.bottom(), 2.0),
+                        "a 2 pt gap parts the ring {ring:?} from the picture {picture:?}"
+                    );
                     assert!(cell.contains_rect(outer), "the ring {outer:?} stays in the cell {cell:?}");
                     Some(rs.stroke)
                 }
@@ -193,5 +201,9 @@ fn the_filmstrip_marks_the_active_photo_heavier_than_the_other_selected_one() {
     assert_eq!((on_active.len(), on_other.len()), (1, 1), "one ring each: {on_active:?} {on_other:?}");
     assert_eq!((on_active[0].color, on_other[0].color), (t.ring_active, t.ring_selected));
     assert!(on_active[0].width > on_other[0].width, "{on_active:?} {on_other:?}");
+    assert!(
+        (on_active[0].width - 2.0).abs() < 0.01 && (on_other[0].width - 1.0).abs() < 0.01,
+        "the active ring is 2 pt and the other 1 pt: {on_active:?} {on_other:?}"
+    );
     assert!(on_unselected.is_empty(), "{on_unselected:?}");
 }
