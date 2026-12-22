@@ -746,13 +746,15 @@ fn loupe_without_face_boxes() -> (Headless, lightcraft_catalog::PhotoId) {
 fn adding_face_boxes_in_a_row_puts_each_in_a_spot_of_its_own() {
     let (mut h, id) = loupe_without_face_boxes();
     let t = Duration::from_secs(10);
-    for n in 1..=3 {
+    // (more boxes than a search along one diagonal, or any 64 spots, has room for)
+    let n = 65;
+    for k in 1..=n {
         let r = h.request("engine.execute", json!({"command": "photo.addFaceBox", "params": {}}), t);
-        assert_eq!(r["ok"], true, "box {n}: {r}");
-        assert_eq!(h.app.ui.placing_face.map(|p| p.index), Some(n - 1));
+        assert_eq!(r["ok"], true, "box {k}: {r}");
+        assert_eq!(h.app.ui.placing_face.map(|p| p.index), Some(k - 1));
     }
     let boxes: Vec<_> = h.app.session.catalog.photo(id).unwrap().meta.regions.iter().map(|r| r.rect).collect();
-    assert_eq!(boxes.len(), 3);
+    assert_eq!(boxes.len(), n);
     for (i, a) in boxes.iter().enumerate() {
         assert!(0.0 <= a.x0 && a.x0 < a.x1 && a.x1 <= 1.0 && 0.0 <= a.y0 && a.y0 < a.y1 && a.y1 <= 1.0, "{a:?}");
         for b in &boxes[i + 1..] {

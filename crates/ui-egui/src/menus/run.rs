@@ -115,9 +115,9 @@ fn add_face_box(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     let (w, h) = (f64::from(photo.width.max(1)), f64::from(photo.height.max(1)));
     let side = w.min(h) / 5.0;
     let (bw, bh) = (side / w, side / h);
-    // in the middle, or, when a face box is already there (one added and not yet moved), stepped down and to the
-    // right, round within the photo, to the first spot no face box has: `faces.add` refuses a second face with the
-    // same box
+    // in the middle, or, when a face box is already there (one added and not yet moved), the first spot no face box
+    // has, row by row across the photo from the middle, a quarter box apart (round within the photo): `faces.add`
+    // refuses a second face with the same box
     let taken = |x: f64, y: f64| {
         let near = |a: f64, b: f64| (a - b).abs() <= 1e-6;
         photo.meta.regions.iter().any(|r| {
@@ -129,13 +129,13 @@ fn add_face_box(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
         })
     };
     let (x0, y0) = (0.5 - bw / 2.0, 0.5 - bh / 2.0);
-    let (x, y) = (0..64u32)
-        .map(|k| {
-            let k = f64::from(k);
-            ((x0 + k * bw / 4.0).rem_euclid((1.0 - bw).max(f64::EPSILON)), (y0 + k * bh / 4.0).rem_euclid((1.0 - bh).max(f64::EPSILON)))
-        })
+    // the spots along one side: as many quarter boxes as fit in the room the box has there
+    let spots = |room: f64, step: f64| (0..((room / step).ceil().max(1.0) as u32)).map(move |k| f64::from(k) * step);
+    let (room_x, room_y) = ((1.0 - bw).max(f64::EPSILON), (1.0 - bh).max(f64::EPSILON));
+    let (x, y) = spots(room_y, bh / 4.0)
+        .flat_map(|dy| spots(room_x, bw / 4.0).map(move |dx| ((x0 + dx).rem_euclid(room_x), (y0 + dy).rem_euclid(room_y))))
         .find(|&(x, y)| !taken(x, y))
-        .unwrap_or((x0, y0));
+        .ok_or_else(|| format!("{C}: there is no free spot for another face box; move or remove one first"))?;
     // add first: a refused box leaves the selection as it was
     let r = app.session.execute("faces.add", &json!({"id": id.0, "rect": [x, y, bw, bh]})).map_err(|e| e.to_string())?;
     let index = r.get("index").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok()).ok_or_else(|| format!("{C}: no index"))?;
