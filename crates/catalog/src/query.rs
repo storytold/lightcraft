@@ -359,9 +359,9 @@ impl Filter {
         if self.people.is_empty() { self.person.as_deref().into_iter().collect() } else { self.people.iter().map(String::as_str).collect() }
     }
 
-    /// Whether `name` is one of [`Filter::people_shown`].
+    /// Whether the filter asks for `name`, in `person` or among `people`.
     pub fn names_person(&self, name: &str) -> bool {
-        self.people_shown().into_iter().any(|n| same_person(n, name))
+        self.person.iter().chain(&self.people).any(|n| same_person(n, name))
     }
 
     /// `people` trimmed, each person once; one alone becomes `person` when that is free, so a filter by one person is the

@@ -109,7 +109,7 @@ pub(super) fn picker(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             }
             egui::ScrollArea::vertical().id_salt("filter-people-list").max_height(LIST_HEIGHT).auto_shrink([false, true]).show(ui, |ui| {
                 for (name, count) in rows.iter().take(MOST) {
-                    let ticked = app.session.filter.names_person(name);
+                    let ticked = chosen.iter().any(|n| n.trim().to_lowercase() == name.trim().to_lowercase());
                     let mut on = ticked;
                     let shown = Checkbox::new(Bind::bound(&mut on)).id_salt(("filter-person", name)).label(format!("{name} ({count})")).show(ui);
                     if !real {

@@ -591,6 +591,8 @@ fn the_people_of_a_filter_are_tidied_follow_a_rename_and_keep_the_old_form() {
     assert_eq!(serde_json::from_str::<Filter>(&saved).unwrap(), f);
     f.rename_person("Cid", "Ann");
     assert_eq!(f, ann);
+    let mixed = Filter { person: Some("Ann".into()), people: vec!["Bob".into(), "Cid".into()], ..Default::default() };
+    assert!(["ann", "Bob", "Cid"].iter().all(|n| mixed.names_person(n)) && !mixed.names_person("Dee"), "each of them is asked for");
     let old = r#"{"person":"Ann"}"#;
     assert_eq!(serde_json::from_str::<Filter>(old).unwrap(), ann);
     let written = serde_json::to_value(&ann).unwrap();
