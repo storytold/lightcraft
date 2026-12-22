@@ -5937,8 +5937,8 @@ fn pushed_screen_profiles_follow_the_display_setting() {
     let chosen = dir.join("prophoto.icc");
     std::fs::write(&chosen, write_named(NamedSpace::ProPhoto)).unwrap();
     let chosen = chosen.to_string_lossy().into_owned();
-    let profile = Rc::new(RefCell::new(None));
-    let modes = Rc::new(RefCell::new(Vec::new()));
+    let profile: Rc<RefCell<Option<Arc<Vec<u8>>>>> = Rc::new(RefCell::new(None));
+    let modes: Rc<RefCell<Vec<bool>>> = Rc::new(RefCell::new(Vec::new()));
     let mut h = demo([1000.0, 700.0]);
     h.app.ui.settings.display_profile = chosen.clone();
     h.app.services.screen_profile = Some(crate::ScreenProfile::Watch(Box::new({
@@ -5951,16 +5951,16 @@ fn pushed_screen_profiles_follow_the_display_setting() {
             if !automatic {
                 profile.borrow_mut().take();
             }
-            profile.borrow().clone()
+            RefCell::borrow(&profile).clone()
         }
     })));
     h.step();
-    assert_eq!(*modes.borrow(), [false], "an explicit profile from preferences never enables the watcher");
+    assert_eq!(*RefCell::borrow(&modes), [false], "an explicit profile from preferences never enables the watcher");
     let explicit = h.app.renderer.display_id().unwrap();
 
     h.app.ui.settings.display_profile.clear();
     h.step();
-    assert_eq!(*modes.borrow(), [false, true]);
+    assert_eq!(*RefCell::borrow(&modes), [false, true]);
     assert!(h.app.renderer.display_id().is_none(), "sRGB while the watcher starts");
     *profile.borrow_mut() = Some(Arc::new(write_named(NamedSpace::DisplayP3)));
     h.step();
@@ -5971,10 +5971,10 @@ fn pushed_screen_profiles_follow_the_display_setting() {
     assert_eq!(reply["screen"], true, "choosing automatic again retains the live snapshot");
     assert_eq!(h.app.renderer.display_id(), Some(automatic));
     h.app.run("app.displayProfile", json!({"path": chosen})).unwrap();
-    assert_eq!(*modes.borrow(), [false, true, false], "the command pauses the watcher immediately");
+    assert_eq!(*RefCell::borrow(&modes), [false, true, false], "the command pauses the watcher immediately");
     assert_eq!(h.app.renderer.display_id(), Some(explicit));
     h.app.run("app.displayProfile", json!({"path": null})).unwrap();
-    assert_eq!(*modes.borrow(), [false, true, false, true]);
+    assert_eq!(*RefCell::borrow(&modes), [false, true, false, true]);
     assert!(h.app.renderer.display_id().is_none(), "re-enabling discards the earlier profile");
     *profile.borrow_mut() = Some(Arc::new(write_named(NamedSpace::DisplayP3)));
     h.step();
