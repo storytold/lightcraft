@@ -490,7 +490,8 @@ fn apply_place(s: &mut Session, p: &Value) -> Result<Value> {
     let Some(given) = p.get("place").filter(|v| v.is_object()) else {
         return Err(bad(C, "`place` is one of the places map.search found"));
     };
-    let part = |k: &str| given[k].as_str().unwrap_or_default().trim().chars().filter(|c| !c.is_control()).take(MAX_FIELD).collect::<String>();
+    let part =
+        |k: &str| given[k].as_str().unwrap_or_default().chars().filter(|c| !c.is_control()).take(MAX_FIELD).collect::<String>().trim().to_string();
     let place = lightcraft_geocode::Place {
         sublocation: part("location"),
         city: part("city"),
@@ -524,7 +525,8 @@ fn apply_place(s: &mut Session, p: &Value) -> Result<Value> {
     let mut ops = Vec::new();
     let mut owned = Vec::new();
     // a named photo the library no longer has refuses the batch, as photo.setGps does: nothing is written
-    let targets: Vec<PhotoId> = s.targets(p)?;
+    let mut seen = std::collections::HashSet::new();
+    let targets: Vec<PhotoId> = s.targets(p)?.into_iter().filter(|id| seen.insert(*id)).collect();
     if let Some(gone) = targets.iter().find(|id| s.catalog.photo(**id).is_none()) {
         return Err(bad(C, format!("no such photo {}", gone.0)));
     }
@@ -1107,6 +1109,21 @@ mod tests {
         let place = json!({"city": "Paris", "lat": 48.86, "lon": 2.34, "countryCode": "fr"});
         assert!(s.execute("map.applyPlace", &json!({"ids": [id.0, 9_999_999], "place": place, "overwrite": true})).is_err());
         assert_eq!(s.catalog.photo(id).unwrap().meta, before, "a refusal writes nothing");
+    }
+
+    /// Control characters are dropped before the text is trimmed, and a photo named twice is written once.
+    #[test]
+    fn apply_place_trims_after_dropping_control_characters_and_counts_a_repeated_photo_once() {
+        let mut s = Session::with_demo();
+        let id = s.visible_cloned()[0];
+        set_gps(&mut s, id, None, "");
+        let blank = json!({"city": "\u{0} \u{0}", "lat": 48.86, "lon": 2.34, "countryCode": ""});
+        let r = s.execute("map.applyPlace", &json!({"ids": [id.0], "place": blank, "overwrite": true})).unwrap();
+        assert_eq!(s.catalog.photo(id).unwrap().meta.city.trim(), s.catalog.photo(id).unwrap().meta.city, "{r}");
+        let place = json!({"city": "\u{0} Paris \u{0}", "lat": 48.86, "lon": 2.34});
+        let r = s.execute("map.applyPlace", &json!({"ids": [id.0, id.0], "place": place, "overwrite": true})).unwrap();
+        assert_eq!(r["changed"], 1, "{r}");
+        assert_eq!(s.catalog.photo(id).unwrap().meta.city, "Paris");
     }
 
     /// All Metadata shows what the catalog saved (GPS and copyright status too) when the original can't be read.
