@@ -2086,8 +2086,7 @@ mod tests {
         // the photo is rendered with its view render kept (the Edit panel closed, proofing off)
         assert!(app.session.loupe_job(PhotoId(1), 48, 32, true).unwrap().run().rendered.is_ok());
         frame(&mut app);
-        let first =
-            app.renderer.textures.get(&Slot::QuickFull).filter(|t| t.photo == PhotoId(1)).and_then(|t| t.pixels.as_ref()).map(|p| p.pixels[0]);
+        let first = app.renderer.textures.get(&Slot::QuickFull).filter(|t| t.photo == PhotoId(1)).and_then(Tex::cpu_image).map(|p| p.pixels[0]);
         assert!(first.is_some_and(|c| c.to_array() != CAMERA), "the camera JPEG, matched to LightCraft's render: {first:?}");
         // with the Edit panel open the loupe keeps no view render of its own, but the kept one still matches
         app.ui.right = crate::state::RightPanel::Edit;
