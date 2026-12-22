@@ -384,7 +384,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let keep: Vec<Item> = want.iter().map(|(id, _)| *id).collect();
     app.renderer.release_slides(&keep);
     let p = ui.painter_at(canvas);
-    p.rect_filled(canvas, 0.0, Color32::BLACK);
+    p.rect_filled(canvas, 0.0, crate::theme::Tokens::get(ui.ctx()).photo_shade);
     let physical_bounds = [canvas.width() * ui.ctx().pixels_per_point(), canvas.height() * ui.ctx().pixels_per_point()];
     let rect_of = |t: &crate::render::Tex| super::detail::fit_texture_rect(canvas, t.size);
     let view_of = |id: Item| {
@@ -466,7 +466,8 @@ fn controls(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect, now: f64) 
     // fade out over the last half second
     let alpha = (left / 0.5).clamp(0.0, 1.0) as f32;
     let p = ui.painter_at(canvas);
-    p.rect_filled(bar, 10.0, Color32::from_black_alpha((200.0 * alpha) as u8));
+    let t = crate::theme::Tokens::get(ui.ctx());
+    p.rect_filled(bar, 10.0, t.shade((200.0 * alpha) as u8));
     let mut child =
         ui.new_child(egui::UiBuilder::new().max_rect(bar.shrink2(vec2(10.0, 4.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
     child.set_opacity(alpha);
@@ -494,7 +495,7 @@ fn controls(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect, now: f64) 
         Align2::CENTER_CENTER,
         label,
         crate::theme::Tokens::role(&child, TypeRole::Body),
-        Color32::from_gray(230).gamma_multiply(alpha),
+        t.photo_text.gamma_multiply(alpha),
     );
     if icon_button(&mut child, "slideshowEnd", Icon::Close, size, false, true, "End slideshow (Esc)").clicked() {
         fire = Some("slideshow.end");

@@ -236,6 +236,26 @@ fn ui_zoom_preserves_host_pixels_and_scales_layout() {
 }
 
 #[test]
+fn shadow_capture_matches_thumbnails_uploaded_before_the_request() {
+    use crate::softpaint::TextureSource;
+
+    let mut h = demo([900.0, 600.0]);
+    h.app.ui.settings.gpu = false;
+    h.app.renderer.host_mirrors_textures = false; // exercise the desktop retention policy
+    assert!(h.step_until(SETTLE, |h| h.app.renderer.thumb_textures() > 0));
+    assert!(h.settle(SETTLE));
+
+    // The host saw the original uploads. The desktop shadow has to reconstruct them.
+    let uploaded: HashMap<_, _> =
+        h.app.renderer.textures.values().filter_map(|t| h.view.textures.texture(t.id()).map(|image| (t.id(), image.clone()))).collect();
+    let shot = h.app.headless_screenshot(&h.view.ctx, true).unwrap();
+    let shadow = h.app.shadow.as_ref().unwrap();
+    let expected = shadow.paint(&uploaded);
+    assert!(expected.pixels != shadow.paint(&HashMap::new()).pixels, "the frame must show a previously uploaded photo");
+    assert!(shot.pixels == expected.pixels, "the captured grid differs from the original uploads");
+}
+
+#[test]
 fn shadow_screenshot_keeps_the_zoomed_hosts_size_and_scale() {
     let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
     app.ui.settings.gpu = false;
@@ -623,6 +643,10 @@ fn demo_grid_snapshot_has_ui_pixels() {
     assert!(bright > 30, "no text in the top bar ({bright} bright px)");
     // thumbnails arrived (photo textures were drawn)
     assert!(h.app.renderer.thumb_textures() > 0);
+    // The software host already holds the upload. Retaining a packed copy would waste memory.
+    use crate::softpaint::TextureSource;
+    let thumb = h.app.session.catalog.photos().find_map(|photo| h.app.renderer.thumb(photo.id)).unwrap();
+    assert!(Arc::ptr_eq(&thumb.cpu_image().unwrap(), &h.view.textures.texture(thumb.id()).unwrap().image));
     // and are counted for benchmarks, a count that eviction doesn't lower
     let r = h.request("ui.inspect", json!({}), SETTLE);
     let made = r["result"]["perf"]["thumbsMade"].as_u64().unwrap_or(0);
@@ -5818,7 +5842,7 @@ fn display_profile_converts_previews() {
         height: c.size[1],
         data: c.pixels.iter().map(|p| p.to_array()).collect(),
     };
-    let tex = |h: &Headless, s: Slot| rgba(h.app.renderer.textures.get(&s).and_then(|t| t.pixels.clone()).as_deref().unwrap());
+    let tex = |h: &Headless, s: Slot| rgba(h.app.renderer.textures.get(&s).and_then(crate::render::Tex::cpu_image).as_deref().unwrap());
     let thumb = thumb_slot(&h).unwrap();
     let (main0, thumb0) = (tex(&h, Slot::Main), tex(&h, thumb));
     let hist0 = h.app.renderer.textures[&Slot::Main].histogram.clone().unwrap();
@@ -6588,6 +6612,65 @@ fn navigator_pans_the_zoomed_loupe() {
     h.request("engine.execute", json!({"command": "view.navigator"}), t);
     h.settle(SETTLE);
     assert!(!h.app.widgets.iter().any(|(w, _)| w == "canvas:navigator"), "toggled off");
+}
+
+/// Issue #6408: a Navigator drag asks for no region at each new pan, only once the pointer rests
+/// (the button may still be down). A click is one jump, so its region is not held back.
+#[test]
+fn a_navigator_drag_keeps_its_region_until_motion_settles() {
+    use crate::region::{HOLD_SECS, SNAP};
+    use crate::render::Slot;
+
+    let mut h = demo([1100.0, 650.0]);
+    let setup = h.request("ui.set", json!({"view": "detail", "right": "none", "leftPanel": false, "filmstrip": false}), Duration::from_secs(10));
+    assert_eq!(setup["ok"], true, "{setup}");
+    h.app.run("view.navigate", json!({"zoom": {"percent": 100.0}, "pan": [0.5, 0.5]})).unwrap();
+    let sharp = |h: &Headless| {
+        let view = h.app.region_view?;
+        h.app.renderer.textures.get(&Slot::Region).is_some_and(|tex| tex.key == view.key).then_some(view)
+    };
+    assert!(h.step_until(SETTLE, |h| sharp(h).is_some() && !h.app.renderer.is_pending(Slot::Region)));
+    let first = sharp(&h).unwrap();
+
+    let nav = h.app.widgets.iter().rev().find(|(w, _)| w == "canvas:navigator").map(|(_, r)| *r).unwrap();
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    let mut at = nav.center();
+    h.events.push(egui::Event::PointerMoved(at));
+    h.step();
+    h.events.push(button(at, true));
+    h.step();
+    let start_left = h.app.image_rect.unwrap().left();
+    // longer in all than one hold, so each move has to extend it
+    for _ in 0..6 {
+        at.x -= nav.width() * 0.25 / 6.0;
+        h.time += HOLD_SECS / 4.0;
+        h.events.push(egui::Event::PointerMoved(at));
+        h.step();
+        h.step();
+        assert_eq!(h.app.renderer.wanted(Slot::Region), Some(first.key), "a moving drag requested an intermediate region");
+    }
+    assert!(h.app.image_rect.unwrap().left() - start_left > (2 * SNAP) as f32, "the drag must cross region grid boundaries");
+
+    h.time += HOLD_SECS;
+    assert!(h.step_until(SETTLE, |h| sharp(h).is_some_and(|view| view.window.x < first.window.x)), "a paused drag did not get its sharp region");
+    let paused = sharp(&h).unwrap();
+
+    // along the map's border the photo is at its edge already: the pointer moves, the view doesn't
+    at.x = nav.left() + 4.0;
+    h.events.push(egui::Event::PointerMoved(at));
+    h.step();
+    assert!(h.app.size_hold.holding(h.time), "the drag reached the photo's edge");
+    h.time += HOLD_SECS;
+    at.x = nav.left() + 1.0;
+    h.events.push(egui::Event::PointerMoved(at));
+    h.step();
+    assert!(!h.app.size_hold.holding(h.time), "motion that draws nothing new must not hold the renders");
+    h.events.push(button(at, false));
+    h.step();
+
+    h.request("ui.clickWidget", json!({"id": "canvas:navigator", "fx": 0.75, "fy": 0.5}), Duration::from_secs(10));
+    assert!(!h.app.size_hold.holding(h.view.ctx.input(|i| i.time)), "a click must not hold the renders");
+    assert!(h.step_until(SETTLE, |h| sharp(h).is_some_and(|view| view.window.x > paused.window.x)), "the click did not get its sharp region");
 }
 
 /// While an edit renders, the loupe shows the last render: it says "Rendering…" once that has

@@ -29,7 +29,7 @@ fn detail() -> Headless {
 /// Share of the loupe render's pixels whose channels are all 0 or 255 (a clipping view).
 fn binary_share(h: &Headless) -> f64 {
     let t = h.app.renderer.textures.get(&crate::render::Slot::Main).expect("loupe render");
-    let px = &t.pixels.as_ref().expect("pixels kept").pixels;
+    let px = &t.cpu_image().expect("pixels kept").pixels;
     let binary = px.iter().filter(|c| [c.r(), c.g(), c.b()].iter().all(|v| *v == 0 || *v == 255)).count();
     binary as f64 / px.len().max(1) as f64
 }
@@ -73,7 +73,7 @@ fn alt_during_a_blacks_drag_shows_shadow_clipping_until_released() {
 /// Share of the loupe render's pixels painted exactly `c`.
 fn share_of(h: &Headless, c: [u8; 3]) -> f64 {
     let t = h.app.renderer.textures.get(&crate::render::Slot::Main).expect("loupe render");
-    let px = &t.pixels.as_ref().expect("pixels kept").pixels;
+    let px = &t.cpu_image().expect("pixels kept").pixels;
     let n = px.iter().filter(|p| [p.r(), p.g(), p.b()] == c).count();
     n as f64 / px.len().max(1) as f64
 }

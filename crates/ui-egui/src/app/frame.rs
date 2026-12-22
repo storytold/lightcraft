@@ -5,6 +5,10 @@ use super::{
 };
 use crate::startup;
 
+/// How long after the host could not take a hold before it is asked again for the same reason, in seconds: under the
+/// one-second repaint a holding job asks for, and not on every frame of a busy window.
+const AWAKE_RETRY: f64 = 0.5;
+
 impl LightcraftApp {
     fn install_ui_fonts(&self, ctx: &egui::Context) {
         if self.headless_host {
@@ -76,11 +80,54 @@ impl LightcraftApp {
         }
     }
 
+    /// Tell the host what should keep the machine awake (`services.keep_awake`), when that changes. While a job
+    /// holds, a repaint is asked for every second so its end is noticed (and the hold released) even when nothing
+    /// else is drawn. A reason the host could not take is not counted as told: it is asked again on a later pass, no
+    /// sooner than [`AWAKE_RETRY`] after the failure (a new reason is asked for at once). Once the app is shutting
+    /// down the hold is gone for good ([`LightcraftApp::release_keep_awake`]).
+    pub(super) fn sync_keep_awake(&mut self, ctx: &egui::Context) {
+        if lightcraft_engine::gpu::shutting_down() {
+            return;
+        }
+        let now = self.tick_now();
+        let Some(keep_awake) = self.services.keep_awake.as_mut() else { return };
+        let reason = self.session.activity.wake_reason();
+        if reason.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        }
+        if reason == self.awake_told {
+            self.awake_failed = None;
+            return;
+        }
+        if let Some((at, failed)) = &self.awake_failed
+            && reason.as_ref() == Some(failed)
+            && (0.0..AWAKE_RETRY).contains(&(now - at))
+        {
+            return;
+        }
+        if keep_awake(reason.as_deref()) {
+            self.awake_told = reason;
+            self.awake_failed = None;
+        } else {
+            self.awake_failed = reason.map(|r| (now, r));
+        }
+    }
+
+    /// Let go of the hold the host was told about, if any (quitting).
+    pub(super) fn release_keep_awake(&mut self) {
+        if let Some(keep_awake) = self.services.keep_awake.as_mut()
+            && self.awake_told.take().is_some()
+        {
+            keep_awake(None);
+        }
+    }
+
     /// Queues and timers. Each consumed queue is drained once per call; time-gated work uses the
     /// monotonic app clock, so a hidden `run_logic` keeps it advancing and a second layout pass is
     /// a no-op rather than a duplicate.
     pub(super) fn logic_background(&mut self, ctx: &egui::Context) {
         self.background_prep(ctx);
+        self.sync_keep_awake(ctx);
         panels::notices::logic(self, ctx);
         // closing the window (or Quit) with changes only in memory: retry, else ask first
         if ctx.input(|i| i.viewport().close_requested()) && !self.may_close_after_saving_edits(ctx) {
@@ -345,7 +392,7 @@ impl LightcraftApp {
         }
         let screen = ctx.content_rect();
         let keep = if self.ui.view == state::ViewMode::Detail { self.image_rect.or(self.canvas_rect) } else { self.canvas_rect };
-        let veil = egui::Color32::from_black_alpha((a.clamp(0.0, 1.0) * 255.0).round() as u8);
+        let veil = crate::theme::Tokens::get(ctx).shade((a.clamp(0.0, 1.0) * 255.0).round() as u8);
         let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::unique("lights-out")));
         let k = keep.unwrap_or(egui::Rect::NOTHING).intersect(screen);
         if !k.is_positive() {
@@ -631,7 +678,7 @@ impl LightcraftApp {
             let pointer_active = Self::fullscreen_pointer_active(&ctx);
             // full-screen preview: the photo alone on black
             egui::CentralPanel::default()
-                .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
+                .frame(egui::Frame::NONE.fill(crate::theme::Tokens::get(&ctx).photo_shade))
                 .show(background, |ui| if self.ui.slideshow.is_some() { panels::slideshow::show(self, ui) } else { panels::detail::show(self, ui) });
             panels::second::show(self, &ctx);
             updates_ui::show(self, &ctx);
@@ -810,4 +857,41 @@ impl FullscreenCursor {
 /// wall-clock gate cannot express that (a slow first pass could re-run it within one frame).
 pub(crate) fn import_tick_allowed(ctx: &egui::Context) -> bool {
     ctx.current_pass_index() == 0
+}
+
+#[cfg(test)]
+mod keep_awake_tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use crate::Services;
+    use lightcraft_engine::activity::Cancel;
+
+    use super::*;
+
+    /// A context that records every delay it is asked to repaint after.
+    fn recording_context() -> (egui::Context, Arc<Mutex<Vec<Duration>>>) {
+        let ctx = egui::Context::default();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let sink = asked.clone();
+        ctx.set_request_repaint_callback(move |info| sink.lock().unwrap().push(info.delay));
+        (ctx, asked)
+    }
+
+    fn app_with_keep_awake() -> LightcraftApp {
+        let keep_awake: crate::KeepAwakeFn = Box::new(|_| true);
+        LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, keep_awake: Some(keep_awake), ..Default::default() })
+    }
+
+    #[test]
+    fn a_holding_job_asks_for_a_repaint_within_a_second_and_an_idle_app_asks_for_none() {
+        let (ctx, asked) = recording_context();
+        let mut app = app_with_keep_awake();
+        app.sync_keep_awake(&ctx);
+        assert!(asked.lock().unwrap().is_empty(), "nothing runs: no repaint is asked for");
+
+        let _job = app.session.activity.start("export", "Exporting", Cancel::Yes);
+        app.sync_keep_awake(&ctx);
+        assert_eq!(*asked.lock().unwrap(), [Duration::from_secs(1)], "the end of the job is looked for every second");
+    }
 }

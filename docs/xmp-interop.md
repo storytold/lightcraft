@@ -305,6 +305,23 @@ unmapped adjustments. The packet bookkeeping beside them
 (auto-defaults, preview cache, file handling, profile match keys, `Converter`, `What`) is ignored silently. The
 coverage test in `crates/engine/src/crs/tests.rs` keeps every field of the Adobe registry in one of those buckets.
 
+## The camera's own defaults (`crd:`)
+
+Nikon Z bodies write the camera's settings, as Camera Raw slider values, into every NEF: an embedded XMP description in
+`http://ns.adobe.com/camera-raw-defaults/1.0/` (prefix `crd`, values as elements) with `Sharpness`, `SharpenRadius`,
+`SharpenDetail`, `SharpenEdgeMasking`, the six noise-reduction fields, `Exposure2012`, `Contrast2012`, `Saturation`,
+`Highlights2012`, `Shadows2012` and `CameraProfile`; the Z 8, Z 9 and Z f also write `Clarity2012` and `Texture`. They
+follow the Picture Control (a Standard Sharpening of 3 is `Sharpness` 40, a Sharpening of 9 is 136) and, under Auto,
+the values the camera chose for the frame.
+
+With Settings → Import → **Use the sharpening and noise reduction the camera recorded** (`library.preferences`
+`{"import": {"cameraDetail": true}}`, off by default) a raw's import look starts from the sharpening, noise-reduction,
+`Clarity2012` and `Texture` values its file records, read as the same `crs:` names are and kept within the sliders'
+ranges (`crates/engine/src/camera_detail.rs`, issue #6397). A raw that records none, or is shown only from its embedded
+preview, keeps the usual defaults, and so does any single value a file doesn't record. A default preset goes on top;
+Reset and Before return to it, and the photo counts as unedited. The tone and colour fields are not read: the camera
+look fitted to the embedded JPEG already follows them. Photos already in the library don't change when the setting does.
+
 ## Spot removal
 
 Heal and clone spots stored as `crs:RetouchAreas` (one structure per spot, a mask component inside) and the older
