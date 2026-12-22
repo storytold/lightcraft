@@ -2741,6 +2741,7 @@ fn a_batch_left_out_for_many_candidates_says_so_in_bounded_rows() {
         group: "Big Pack".into(),
         file: String::new(),
         look: Some(batch_file(i, "", "").info),
+        imported_as: None,
     }));
     let started = std::time::Instant::now();
     let versions: Vec<_> = (0..N).map(|i| batch_file(i, &format!("Lib {i}"), "5768")).collect();

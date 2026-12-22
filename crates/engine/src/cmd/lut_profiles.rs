@@ -26,6 +26,43 @@ pub struct LutProfile {
     /// What a profile read from an XMP file brings besides its name (`None`: a `.cube` LUT).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub look: Option<LookInfo>,
+    /// The name and group a `.cube` LUT was imported with, once either was changed (`None`: it still has them): its
+    /// file imported again is known by them, whatever the user calls the profile since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported_as: Option<ImportedAs>,
+}
+
+/// The name and group a file gave its profile ([`LutProfile::imported_as`]).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ImportedAs {
+    pub name: String,
+    pub group: String,
+}
+
+impl LutProfile {
+    /// Give it another name, or move it to another group: the ones its file gave it are remembered.
+    fn rename(&mut self, name: String) {
+        self.keep_origin();
+        self.name = name;
+    }
+
+    fn move_to(&mut self, group: String) {
+        self.keep_origin();
+        self.group = group;
+    }
+
+    /// (Only a `.cube` LUT's: a profile read from XMP is found by its UUID, else its name, see `look_profiles::add`.)
+    fn keep_origin(&mut self) {
+        if self.look.is_none() && self.imported_as.is_none() {
+            self.imported_as = Some(ImportedAs { name: self.name.clone(), group: self.group.clone() });
+        }
+    }
+
+    /// Whether its file gave it this name and group.
+    fn came_as(&self, name: &str, group: &str) -> bool {
+        let (n, g) = self.imported_as.as_ref().map_or((&self.name, &self.group), |o| (&o.name, &o.group));
+        n == name && g == group
+    }
 }
 
 /// A profile read from an XMP file (`crs:PresetType="Look"`).
@@ -558,10 +595,16 @@ fn same_copy(s: &Session, on_disk: bool, p: &LutProfile, lut: &Lut3d) -> bool {
     }
 }
 
-/// The same LUT imported again (name, group and table): the name already stands for the title, so a file without a
-/// TITLE line, named like it, is the same LUT.
-fn is_exact(s: &Session, on_disk: bool, p: &LutProfile, display: &str, group: &str, lut: &Lut3d) -> bool {
-    p.look.is_none() && p.name == display && p.group == group && same_copy(s, on_disk, p, lut)
+/// The library's profile a `.cube` file (its name, group and table) already is: the one that came with that name and
+/// group, else one the user has since given both (a second one would leave presets two to choose from). A LUT that only
+/// shares the table, or the table and the name, is a profile of its own, as presets name it by both. The name already
+/// stands for the title, so a file without a TITLE line, named like it, is the same LUT.
+fn already_imported<'a>(s: &'a Session, on_disk: bool, name: &str, group: &str, lut: &Lut3d) -> Option<&'a LutProfile> {
+    s.lut_profiles
+        .iter()
+        .filter(|p| p.look.is_none() && (p.came_as(name, group) || (p.name == name && p.group == group)))
+        .filter(|p| same_copy(s, on_disk, p, lut))
+        .min_by_key(|p| !p.came_as(name, group))
 }
 
 fn import(s: &mut Session, p: &Value) -> Result<Value> {
@@ -580,50 +623,17 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     // whole list from 2 for each one
     let mut taken: std::collections::HashSet<String> = s.lut_profiles.iter().map(|x| x.id.clone()).collect();
     let mut next_suffix: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
-    // the profiles there were before this batch: one of them renamed or moved since is still found by its table
-    let before = s.lut_profiles.len();
-    let on_disk = dir.is_some();
-    let mut parsed = Vec::with_capacity(files.len());
     for (name, text, group) in files {
-        match Lut3d::parse_cube(&text) {
-            Ok(lut) => {
-                let display = lut.title.clone().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| name.clone());
-                let group = super::super::preset_import::group_from_dir(&group.unwrap_or_default()).unwrap_or_else(|| "Imported".into());
-                // the library's profile this file is exactly, found before any file's fallback runs
-                let exact = s.lut_profiles.iter().find(|p| is_exact(s, on_disk, p, &display, &group, &lut)).map(|p| p.id.clone());
-                parsed.push((name, text, display, group, lut, exact));
+        let lut = match Lut3d::parse_cube(&text) {
+            Ok(l) => l,
+            Err(e) => {
+                failed.push(json!([name, e]));
+                continue;
             }
-            Err(e) => failed.push(json!([name, e])),
-        }
-    }
-    // which file of the batch each profile is kept for (by name and group): one a file matches exactly is reserved
-    // for it, and a fallback takes no profile another file already has
-    let mut kept_for: std::collections::HashMap<String, (String, String)> =
-        parsed.iter().filter_map(|(_, _, display, group, _, exact)| Some((exact.clone()?, (display.clone(), group.clone())))).collect();
-    for (name, text, display, group, lut, exact) in parsed {
-        let key = (display.clone(), group.clone());
-        // exactly one of the library's, or of the profiles this batch added (a folder and its zip)
-        let same = match exact {
-            Some(id) => s.lut_profiles.iter().find(|p| p.id == id),
-            None => s.lut_profiles[before..].iter().find(|p| is_exact(s, on_disk, p, &display, &group, &lut)),
-        }
-        .or_else(|| {
-            // else one of the library's renamed (same group) or moved since or its group renamed (same name); a LUT of
-            // another pack that only shares the table is its own profile, as its presets name it. The registered
-            // fingerprint rules out the others before a copy is read; one with nothing registered (its copy missing
-            // when the library opened, restored since) is compared by its copy alone
-            let reg = lightcraft_pipeline::imported::Registration { lut: Some(lut.clone()), look: None, table: None, camera: None, sdr_only: false };
-            let fingerprint = reg.fingerprint();
-            s.lut_profiles[..before].iter().find(|p| {
-                p.look.is_none()
-                    && (p.name == display || p.group == group)
-                    && kept_for.get(&p.id).is_none_or(|k| *k == key)
-                    && [0, fingerprint].contains(&s.media.imported_profiles.fingerprint(&p.id))
-                    && same_copy(s, on_disk, p, &lut)
-            })
-        });
-        if let Some(p) = same {
-            kept_for.insert(p.id.clone(), key);
+        };
+        let display = lut.title.clone().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| name.clone());
+        let group = super::super::preset_import::group_from_dir(&group.unwrap_or_default()).unwrap_or_else(|| "Imported".into());
+        if let Some(p) = already_imported(s, dir.is_some(), &display, &group, &lut) {
             // twice in one batch (a folder and its zip): one entry
             if !imported.iter().any(|i| i["id"] == p.id.as_str()) {
                 imported.push(json!({"id": p.id, "name": p.name, "group": p.group, "existing": true}));
@@ -659,7 +669,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
             // be read back when a library opens, and that takes its own list from its prefs)
             None => String::new(),
         };
-        let p = LutProfile { id: id.clone(), name: display.clone(), group: group.clone(), file, look: None };
+        let p = LutProfile { id: id.clone(), name: display.clone(), group: group.clone(), file, look: None, imported_as: None };
         p.publish(&mut s.media.imported_profiles, Some(lut), None);
         s.lut_profiles.push(p);
         imported.push(json!({"id": id, "name": display, "group": group}));
@@ -827,7 +837,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         return Err(bad(C, format!("the group `{group}` already has a profile named `{name}`")));
                     }
                     if let Some(x) = s.lut_profiles.iter_mut().find(|x| x.id == id) {
-                        x.name = name;
+                        x.rename(name);
                     }
                 } else if s.dcp_profiles.iter().any(|x| x.id == id) {
                     if let Some(x) = s.dcp_profiles.iter_mut().find(|x| x.id == id) {
@@ -882,7 +892,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 let before = lists(s);
                 if let Some(x) = s.lut_profiles.iter_mut().find(|x| x.id == id) {
-                    x.group = group;
+                    x.move_to(group);
                 }
                 // presets prefer the profile of their own group
                 crate::profile_refs::refresh(s);
@@ -907,7 +917,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     return Err(bad(C, format!("the group `{name}` already has a profile named `{other}`")));
                 }
                 let before = lists(s);
-                let renamed = s.lut_profiles.iter_mut().filter(|x| x.group == group).map(|x| x.group = name.clone()).count();
+                let renamed = s.lut_profiles.iter_mut().filter(|x| x.group == group).map(|x| x.move_to(name.clone())).count();
                 if renamed == 0 {
                     return Err(bad(C, format!("no imported profile group `{group}`")));
                 }

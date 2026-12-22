@@ -33,6 +33,7 @@ fn a_folder_of_many_imported_profiles_scrolls_inside_the_window() {
             group: FOLDER.into(),
             file: String::new(),
             look: None,
+            imported_as: None,
         });
     }
     let mut h = Headless::new(app, [1200.0, 900.0], 1.0);
@@ -62,6 +63,7 @@ fn edit_view(lut: bool) -> Headless {
             group: FOLDER.into(),
             file: String::new(),
             look: None,
+            imported_as: None,
         });
     }
     let mut h = Headless::new(app, [1200.0, 900.0], 1.0);
@@ -172,7 +174,7 @@ fn other_cameras_profiles_stay_out_of_favorites_recent_and_the_browser() {
     let mine = app.session.catalog.photo(photo).unwrap().meta.camera.clone();
     let look = |camera: &str| Some(LookInfo { camera_model: camera.into(), supports_amount: true, ..Default::default() });
     for (id, group, camera) in [("lut:cam-other", "Other Camera Looks", "Nobody Cam ZZ"), ("lut:cam-any", "Any Camera Looks", "")] {
-        let p = LutProfile { id: id.into(), name: id.into(), group: group.into(), file: String::new(), look: look(camera) };
+        let p = LutProfile { id: id.into(), name: id.into(), group: group.into(), file: String::new(), look: look(camera), imported_as: None };
         p.publish(&mut app.session.media.imported_profiles, None, None);
         app.session.lut_profiles.push(p);
         app.session.profile_favorites.push(id.into());
@@ -226,6 +228,7 @@ fn the_browser_does_not_restore_a_hover_for_a_profile_that_no_longer_fits() {
         group: "Refit Looks".into(),
         file: String::new(),
         look: Some(LookInfo { camera_model: camera.into(), supports_amount: true, ..Default::default() }),
+        imported_as: None,
     };
     let p = made_for("");
     p.publish(&mut app.session.media.imported_profiles, None, None);
