@@ -379,6 +379,7 @@ pub fn stitch_with(
             }
         });
     }
+    drop(best); // only the labels are read from here on
     check(progress, 0.7, "Blending")?;
     let mut blender = Blender::new(pw, ph, levels);
     for i in 0..tiles.len() {
