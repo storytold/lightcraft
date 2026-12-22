@@ -904,7 +904,9 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
     // a panel a command revealed comes to the front of the group this pass merged it into: one the saved layout
     // shows and this pass would draw behind another tab. In a layout that already shows it, or once the panel is
     // closed again, nothing is kept, so a reveal in a wide window does not choose the tab of a narrow one later
-    if let Some(panel) = app.dock_revealed.take()
+    // (a screenshot's own draw leaves it for the window's)
+    let revealed = if app.drawing_offscreen { app.dock_revealed } else { app.dock_revealed.take() };
+    if let Some(panel) = revealed
         && exposed_in(&workspace, panel)
         && !exposed_in(&fit, panel)
     {

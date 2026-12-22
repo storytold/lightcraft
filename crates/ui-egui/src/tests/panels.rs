@@ -265,6 +265,15 @@ fn a_command_brings_its_panel_to_the_front_of_the_merged_columns() {
     assert!(!tools_drawn(&h), "Presets, opened by its command, is in front of Tools");
     run(&mut h, "section.light");
     assert!(merged(&h) && tools_drawn(&h), "the section's command brings Tools back in front");
+    // a screenshot drawn before the window's next pass does not use the reveal up
+    run(&mut h, "panel.presets");
+    h.app.run("panel.presets", json!({})).unwrap();
+    let ctx = h.view.ctx.clone();
+    h.app.headless_screenshot(&ctx, false);
+    h.settle(SETTLE);
+    assert!(merged(&h) && !tools_drawn(&h), "Presets is in front in the window too");
+    run(&mut h, "section.light");
+    assert!(merged(&h) && tools_drawn(&h));
     assert_eq!(end_columns(&h), own_columns, "the saved layout is not changed");
     resize(&mut h, 1400.0);
     assert!(!merged(&h));
