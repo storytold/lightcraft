@@ -85,6 +85,70 @@ pub(crate) fn available_ram() -> Option<u64> {
     }
 }
 
+/// A demand-driven sample for loupe look-ahead. Procfs and cgroup reads run off the UI thread.
+#[derive(Debug, Default)]
+pub struct NeighbourMemory {
+    #[cfg(target_os = "linux")]
+    next: Option<web_time::Instant>,
+    #[cfg(target_os = "linux")]
+    sample: Option<std::sync::mpsc::Receiver<Option<u64>>>,
+    available: Option<u64>,
+}
+
+impl NeighbourMemory {
+    /// At most one read every two seconds. The caller can wake for a pending sample or while
+    /// speculative work is limited by pressure, even if the open photo hasn't changed.
+    pub fn poll(&mut self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(rx) = &self.sample {
+                match rx.try_recv() {
+                    Ok(available) => self.available = available,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => return true,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+                }
+                self.sample = None;
+            }
+            let now = web_time::Instant::now();
+            if self.next.is_none_or(|next| now >= next) {
+                if self.next.is_some_and(|next| now.saturating_duration_since(next) > std::time::Duration::from_secs(2)) {
+                    self.available = None;
+                }
+                self.next = Some(now + std::time::Duration::from_secs(2));
+                let (tx, rx) = std::sync::mpsc::channel();
+                if std::thread::Builder::new()
+                    .name("look-ahead-memory".into())
+                    .spawn(move || {
+                        let _ = tx.send(lightcraft_sysmem::available());
+                    })
+                    .is_ok()
+                {
+                    self.sample = Some(rx);
+                }
+            }
+            self.sample.is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    pub fn available(&self) -> Option<u64> {
+        self.available
+    }
+}
+
+/// The speculative share leaves the foreground its own decode allowance. When live headroom
+/// is known, reserve at least that much first and leave half the remainder to other activity.
+pub fn neighbour_room(budget: u64, available: Option<u64>, foreground: u64) -> u64 {
+    let share = budget / 4;
+    match available {
+        Some(bytes) => share.min(bytes.saturating_sub(share.max(foreground)) / 2),
+        None => budget / 8,
+    }
+}
+
 static BUDGET: AtomicUsize = AtomicUsize::new(0);
 
 /// The current budget (bytes).
@@ -398,6 +462,17 @@ impl crate::Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn neighbour_room_respects_the_budget_and_reserves_foreground_headroom() {
+        let budget = 512 << 20;
+        let fallback = neighbour_room(budget, None, 0);
+        let recovered = neighbour_room(budget, Some(budget * 4), 0);
+        assert!(fallback < recovered && recovered < budget);
+        assert_eq!(neighbour_room(budget, Some(budget / 8), 0), 0);
+        assert!(neighbour_room(budget, Some(budget), budget - fallback) < neighbour_room(budget, Some(budget), 0));
+        assert!(neighbour_room(budget / 2, Some(budget * 4), 0) < recovered);
+    }
 
     /// Inside a container or a systemd scope with `MemoryMax`, the budget is sized from the limit,
     /// not the machine's RAM (#3072).

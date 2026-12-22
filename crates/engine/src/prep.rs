@@ -62,6 +62,120 @@ impl Scope {
 /// The most photos prepared ahead of the one on screen.
 pub const MAX_AHEAD: u8 = 20;
 
+/// Working-memory estimates for one neighbour, from the catalog alone. Older records may
+/// have neither a file size nor dimensions, so keep a nonzero allowance for either case.
+#[derive(Clone, Copy, Debug)]
+pub struct NeighbourCost {
+    decode: u64,
+    small: u64,
+    embedded: Option<u64>,
+    quick: bool,
+}
+
+impl NeighbourCost {
+    pub fn of(photo: &lightcraft_catalog::Photo, embedded: bool, edge: Option<usize>) -> Self {
+        // A procedural scene generates only the requested source level, even when the
+        // catalogue lists a much larger sensor. Its working image is RGB f32.
+        if matches!(photo.source, lightcraft_catalog::Source::Demo { .. }) {
+            let long = u64::from(photo.width.max(photo.height).max(1));
+            let short = u64::from(photo.width.min(photo.height).max(1));
+            let bytes = |level: crate::media::SourceLevel| {
+                let side = long.min(level.max_edge() as u64);
+                side * (side * short).div_ceil(long) * 12
+            };
+            return Self {
+                decode: bytes(crate::media::SourceLevel::Preview),
+                small: bytes(crate::media::SourceLevel::Thumb),
+                embedded: None,
+                quick: edge.is_some(),
+            };
+        }
+        let pixels = if photo.width == 0 || photo.height == 0 { 12_000_000 } else { u64::from(photo.width) * u64::from(photo.height) };
+        let bytes_per_pixel = if photo.develops_raw() {
+            12
+        } else if ["JPEG", "JPG"].iter().any(|format| photo.format.eq_ignore_ascii_case(format)) {
+            4
+        } else {
+            8
+        };
+        // Use the larger of the pixel estimate and the filesystem loader's working weight.
+        let image = pixels.saturating_mul(bytes_per_pixel).max(2 << 20);
+        let decode = image.max(photo.file_size.saturating_mul(6));
+        // Embedded JPEG readers can fall back to reading the whole container. Leave room for
+        // that and copies of the fitted image. Other stand-ins can fall back to a sensor decode.
+        let side = edge.unwrap_or(1).clamp(1, crate::media::SourceLevel::Preview.max_edge()) as u64;
+        let embedded = embedded.then(|| photo.file_size.saturating_mul(2).saturating_add(side * side * 12).max(2 << 20));
+        let small = image.max(photo.file_size.saturating_mul(3));
+        Self { decode, small, embedded, quick: edge.is_some() }
+    }
+
+    pub fn decode(self) -> u64 {
+        self.decode
+    }
+}
+
+/// Indices into the same nearest-first list for both kinds of work. An expensive neighbour
+/// does not prevent a smaller one later in the list from fitting.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct NeighbourPlan {
+    /// (candidate index, whether reading and developing the original also fits).
+    pub quick: Vec<(usize, bool)>,
+    pub decode: Vec<usize>,
+    pub thumbnails: Vec<usize>,
+}
+
+impl NeighbourPlan {
+    pub fn new(costs: &[NeighbourCost], mut room: u64) -> Self {
+        let mut plan = Self::default();
+        for (i, cost) in costs.iter().enumerate().filter(|(_, cost)| cost.quick) {
+            let quick = cost.embedded.unwrap_or(cost.small);
+            if quick <= room {
+                room -= quick;
+                plan.quick.push((i, cost.embedded.is_none()));
+            }
+        }
+        for (i, cost) in costs.iter().enumerate() {
+            if cost.decode <= room {
+                room -= cost.decode;
+                plan.decode.push(i);
+            }
+        }
+        for (i, fallback) in &mut plan.quick {
+            let cost = &costs[*i];
+            if let Some(embedded) = cost.embedded {
+                let extra = cost.small.saturating_sub(embedded);
+                if extra <= room {
+                    room -= extra;
+                    *fallback = true;
+                }
+            }
+            // The thumbnail is a separate request and can also fall back to developing pixels.
+            if cost.small <= room {
+                room -= cost.small;
+                plan.thumbnails.push(*i);
+            }
+        }
+        plan
+    }
+}
+
+impl Session {
+    /// Snapshot a neighbour's render for the worker, without loading a smart preview here.
+    pub fn neighbour_job(&mut self, id: PhotoId, w: usize, h: usize, crop: bool, develop: bool) -> Option<crate::media::RenderJob> {
+        let mut job = self.queued_loupe_job(id, w, h, crop)?;
+        if job.level == crate::media::SourceLevel::Full {
+            return None;
+        }
+        if develop {
+            job.view_cache = None;
+            // A browsing render can be satisfied from the view cache without decoding anything.
+            // Give editing prep its own key so it runs even if that render was already requested.
+            job.key = lightcraft_preview::Hasher128::new().str("neighbour-decode").u64(job.key).finish().0 as u64;
+        }
+        Some(job)
+    }
+}
+
 /// What one mode prepares.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -1446,6 +1560,31 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lightcraft_catalog::{MediaKind, Photo, Source};
+
+    #[test]
+    fn neighbour_room_accounts_for_dimensions_format_and_aggregate_cost() {
+        let mut photo = Photo::new(PhotoId(1), Source::File { path: "test.jpg".into() }, "test.jpg", "JPEG", 4000, 3000, "");
+        let jpeg = NeighbourCost::of(&photo, false, Some(512));
+        photo.kind = MediaKind::Raw;
+        photo.format = "DNG".into();
+        let raw = NeighbourCost::of(&photo, true, Some(512));
+        assert!(raw.decode > jpeg.decode);
+        photo.file_size = raw.decode;
+        let large_file = NeighbourCost::of(&photo, true, Some(512));
+        assert!(large_file.decode > raw.decode);
+        photo.file_size = 0;
+        photo.width *= 2;
+        let large_sensor = NeighbourCost::of(&photo, true, Some(512));
+        assert!(large_sensor.decode > raw.decode);
+
+        let costs = [large_file, raw, jpeg, jpeg];
+        let plan = NeighbourPlan::new(&costs, jpeg.small + raw.embedded.unwrap());
+        assert_eq!(plan.quick, [(1, false), (2, true)], "the expensive neighbour is skipped and cheap work shares the remaining room");
+        assert!(plan.decode.is_empty());
+        let healthy = NeighbourPlan::new(&costs, costs.iter().map(|c| c.decode.saturating_mul(4)).sum());
+        assert_eq!(healthy.decode, [0, 1, 2, 3]);
+    }
 
     #[test]
     fn upgrading_the_middle_of_a_run_only_charges_that_photo() {

@@ -696,8 +696,12 @@ pub struct Renderer {
     missing_failed: std::collections::HashSet<PhotoId>,
     /// Photo → (the photo as it failed, the thumbnail buckets that failed for it since its failure first stood): see [`Self::thumb_failed_as_is`].
     thumb_failed_at: HashMap<PhotoId, (std::sync::Weak<lightcraft_catalog::Photo>, Vec<usize>)>,
-    /// Prefetch slot → key of the last job submitted (each runs once).
-    prefetched: HashMap<Slot, u64>,
+    /// Prefetch slot → last key and photo submitted (each runs once).
+    prefetched: HashMap<Slot, (u64, PhotoId)>,
+    /// Thumbnail requests owned solely by loupe look-ahead, keyed by slot and request id.
+    ahead_thumbnails: HashMap<Slot, u64>,
+    /// Stand-ins asked for with permission to fall back to developing the original.
+    ahead_fallback: std::collections::HashSet<Slot>,
     /// Variant key → frame it was last asked for (LRU of [`Slot::Variant`] textures).
     variant_used: HashMap<u64, u64>,
     /// How many variants the last frame's views showed at once (see [`Self::want_variants`]).
@@ -882,6 +886,8 @@ impl Renderer {
             missing_failed: std::collections::HashSet::new(),
             thumb_failed_at: HashMap::new(),
             prefetched: HashMap::new(),
+            ahead_thumbnails: HashMap::new(),
+            ahead_fallback: std::collections::HashSet::new(),
             variant_used: HashMap::new(),
             variant_want: 0,
             frame: 0,
@@ -1383,6 +1389,13 @@ impl Renderer {
             return;
         }
         self.quick_tried.insert(slot, job.key);
+        if matches!(slot, Slot::QuickAhead(_)) {
+            if job.small.is_some() {
+                self.ahead_fallback.insert(slot);
+            } else {
+                self.ahead_fallback.remove(&slot);
+            }
+        }
         if matches!(slot, Slot::Preview | Slot::QuickAhead(_)) {
             self.quick_edge.insert(slot, quick_edge(&job));
         }
@@ -1448,11 +1461,14 @@ impl Renderer {
         let slots: Vec<Slot> = (0..AHEAD_SLOTS).map(Slot::QuickAhead).collect();
         let held = |r: &Self, s: Slot| r.textures.get(&s).map(|t| t.key).or_else(|| r.quick_tried.get(&s).copied());
         // (a stand-in asked for at a smaller loupe size isn't kept for a larger one)
-        let wanted: HashMap<u64, usize> = jobs.iter().map(|j| (j.key, quick_edge(j))).collect();
+        let wanted: HashMap<u64, _> = jobs.iter().map(|j| (j.key, (quick_edge(j), j.small.is_some()))).collect();
         let mut free = Vec::new();
         for &s in &slots {
             let key = held(self, s);
-            if key.is_none_or(|k| wanted.get(&k).is_none_or(|&edge| !self.ahead_covers(s, edge))) {
+            let obsolete = key.is_none_or(|k| wanted.get(&k).is_none_or(|&(edge, _)| !self.ahead_covers(s, edge)));
+            let fallback_changed = !self.textures.contains_key(&s)
+                && key.and_then(|k| wanted.get(&k)).is_some_and(|&(_, fallback)| fallback != self.ahead_fallback.contains(&s));
+            if obsolete || fallback_changed {
                 self.textures.remove(&s);
                 // a job already running: its result is thrown away when it arrives (not left as a
                 // hidden stand-in), unless the loupe is waiting for just that one (a step to the
@@ -1507,10 +1523,10 @@ impl Renderer {
     /// Prepare a photo in the background (a [`Slot::Prefetch`] job runs once per key; a newer one
     /// replaces it while queued). Memory stays bounded by the engine's source caches.
     pub fn prefetch(&mut self, slot: Slot, mut job: RenderJob, priority: u32) {
-        if self.prefetched.get(&slot) == Some(&job.key) {
+        if self.prefetch_asked(slot, job.key) {
             return;
         }
-        self.prefetched.insert(slot, job.key);
+        self.prefetched.insert(slot, (job.key, job.photo));
         self.note_request(slot, job.key, priority, "prefetch requested", || render_subject(slot, job.photo, Some(&job.origin)));
         self.pending.insert(slot, (job.key, priority));
         job.request_id = lightcraft_preview::next_tick();
@@ -1532,6 +1548,59 @@ impl Renderer {
         self.pending.keys().filter(|s| matches!(s, Slot::Prefetch(_))).count()
     }
 
+    /// Drop obsolete queued decodes. Let an already running one finish before admitting more.
+    pub(crate) fn retain_prefetches(&mut self, keep: &[(Slot, PhotoId)]) -> bool {
+        let mut waiting = false;
+        let obsolete: Vec<_> = self
+            .prefetched
+            .iter()
+            .filter_map(|(&slot, &(_, photo))| (self.pending.contains_key(&slot) && !keep.contains(&(slot, photo))).then_some(slot))
+            .collect();
+        for slot in obsolete {
+            if self.drop_queued(slot) {
+                self.prefetched.remove(&slot);
+            } else {
+                waiting = true;
+            }
+        }
+        !waiting
+    }
+
+    pub(crate) fn neighbours_pending(&self) -> bool {
+        self.pending.keys().any(|s| matches!(s, Slot::Prefetch(_) | Slot::QuickAhead(_)) || self.ahead_thumbnails.contains_key(s))
+    }
+
+    /// Snapshot the thumbnail requests that another view already owns.
+    pub(crate) fn existing_thumbnails(&self, id: PhotoId) -> [Option<u64>; 2] {
+        [Slot::Thumb(id), Slot::ThumbQuick(id)]
+            .map(|slot| self.requests.get(&slot).filter(|r| self.ahead_thumbnails.get(&slot) != Some(&r.id)).map(|r| r.id))
+    }
+
+    pub(crate) fn remember_ahead_thumbnails(&mut self, id: PhotoId, existing: [Option<u64>; 2]) {
+        for (slot, old) in [Slot::Thumb(id), Slot::ThumbQuick(id)].into_iter().zip(existing) {
+            if let Some(request) = self.requests.get(&slot)
+                && Some(request.id) != old
+            {
+                self.ahead_thumbnails.insert(slot, request.id);
+            }
+        }
+    }
+
+    pub(crate) fn retain_ahead_thumbnails(&mut self, keep: &[PhotoId]) {
+        let owned = std::mem::take(&mut self.ahead_thumbnails);
+        for (slot, request) in owned {
+            let (Slot::Thumb(id) | Slot::ThumbQuick(id)) = slot else { continue };
+            if self.requests.get(&slot).is_none_or(|r| r.id != request) {
+                continue;
+            }
+            if keep.contains(&id) || !self.drop_queued(slot) {
+                self.ahead_thumbnails.insert(slot, request);
+            } else if slot == Slot::ThumbQuick(id) {
+                self.forget_quick_note(id);
+            }
+        }
+    }
+
     /// Prepared-ahead slots asked for since the renderer last forgot everything.
     pub fn prefetch_slots_asked(&self) -> usize {
         self.prefetched.keys().filter(|s| matches!(s, Slot::Prefetch(_))).count()
@@ -1539,7 +1608,7 @@ impl Renderer {
 
     /// Whether `slot` was last asked for the job of `key` (queued, running or done).
     pub fn prefetch_asked(&self, slot: Slot, key: u64) -> bool {
-        self.prefetched.get(&slot) == Some(&key)
+        self.prefetched.get(&slot).is_some_and(|&(k, _)| k == key)
     }
 
     /// The tile slot of each of `photos` in the second window: the one it had, else the lowest
@@ -1608,6 +1677,8 @@ impl Renderer {
         self.quick_tried.clear();
         self.failed.clear();
         self.prefetched.clear();
+        self.ahead_thumbnails.clear();
+        self.ahead_fallback.clear();
         self.pending.clear();
         self.queue.clear();
         self.free_natives();
@@ -2809,6 +2880,8 @@ impl Renderer {
     /// Note that something shows `id`'s thumbnail (every caller of `grid::request_thumb`).
     pub fn thumb_asked(&mut self, id: PhotoId) {
         self.thumbs_asked.insert(id);
+        self.ahead_thumbnails.remove(&Slot::Thumb(id));
+        self.ahead_thumbnails.remove(&Slot::ThumbQuick(id));
     }
 
     /// A frame was drawn: what was asked for in it is the frame before's now. The host's UI pass

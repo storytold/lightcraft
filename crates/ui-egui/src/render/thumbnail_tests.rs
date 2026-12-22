@@ -2276,7 +2276,7 @@ fn raw_loupe(n: u64) -> (crate::LightcraftApp, egui::Context) {
 }
 
 /// The look-ahead with every photo allowed (the default preparation settings).
-const ALL: crate::panels::detail::Prepare = crate::panels::detail::Prepare::Photos(lightcraft_engine::prep::Scope::All);
+const ALL: crate::panels::detail::Prepare = crate::panels::detail::Prepare::of(5, lightcraft_engine::prep::Scope::All);
 
 fn quick(app: &mut crate::LightcraftApp, id: u64, edge: usize) -> QuickJob {
     app.session.quick_view_job(PhotoId(id), edge, true).unwrap()
@@ -2308,6 +2308,65 @@ fn the_look_ahead_prepares_only_what_the_preparation_settings_allow() {
     let k3 = quick(&mut app, 3, 64).key;
     let queued: Vec<u64> = app.renderer.quick_tried.iter().filter(|(s, _)| matches!(s, Slot::QuickAhead(_))).map(|(_, k)| *k).collect();
     assert_eq!(queued, vec![k3], "only the rated photo is made ahead");
+}
+
+#[test]
+fn look_ahead_backs_off_and_recovers_around_the_same_photo() {
+    use crate::panels::detail::{Prepare, update_look_ahead};
+    use lightcraft_engine::prep::Scope;
+    use std::collections::HashSet;
+    let (mut app, _ctx) = raw_loupe(9);
+    app.session.sort.key = lightcraft_catalog::SortKey::FileName;
+    app.session.sort.ascending = true;
+    let id = PhotoId(2);
+    let prepare = Prepare::of(8, Scope::All);
+    let foreground = quick(&mut app, id.0, 64);
+    let foreground_key = foreground.key;
+    app.renderer.request_quick(Slot::Preview, foreground, 110);
+    update_look_ahead(&mut app, id, 64, true, prepare, 384 << 20);
+    let wanted = |r: &Renderer| r.quick_tried.iter().filter(|(s, _)| matches!(s, Slot::QuickAhead(_))).map(|(_, k)| *k).collect::<HashSet<_>>();
+    let healthy = wanted(&app.renderer);
+    assert_eq!(healthy.len(), usize::from(AHEAD_SLOTS), "five forward and one behind");
+    assert!(healthy.contains(&quick(&mut app, 1, 64).key));
+    let reduced = Prepare::of(1, Scope::All);
+    update_look_ahead(&mut app, id, 64, true, reduced, 384 << 20);
+    assert_eq!(wanted(&app.renderer).len(), 2, "one forward and one behind");
+
+    update_look_ahead(&mut app, id, 64, true, prepare, 0);
+    assert!(wanted(&app.renderer).is_empty());
+    assert_eq!(app.renderer.pool.queued(), 1, "only the foreground stand-in is queued");
+    assert_eq!(app.renderer.wanted(Slot::Preview), Some(foreground_key));
+    update_look_ahead(&mut app, id, 64, true, prepare, 384 << 20);
+    assert_eq!(wanted(&app.renderer), healthy);
+    assert_eq!(app.renderer.wanted(Slot::Preview), Some(foreground_key));
+}
+
+#[test]
+fn shrinking_look_ahead_drops_only_neighbour_owned_requests() {
+    let (mut app, _) = raw_loupe(3);
+    let current = PhotoId(1);
+    let neighbour = PhotoId(2);
+    let job = app.session.loupe_job(current, 64, 64, true).unwrap();
+    let key = job.key;
+    app.renderer.request(Slot::Main, job, 100);
+    let decode = app.session.loupe_job(neighbour, 64, 64, true).unwrap();
+    let decode_key = decode.key;
+    app.renderer.prefetch(Slot::Prefetch(2), decode, 4);
+    assert!(app.renderer.retain_prefetches(&[]));
+    assert!(!app.renderer.is_pending(Slot::Prefetch(2)));
+    assert!(!app.renderer.prefetch_asked(Slot::Prefetch(2), decode_key), "cancelled work can be scheduled again");
+
+    for id in [neighbour, PhotoId(3)] {
+        let existing = app.renderer.existing_thumbnails(id);
+        crate::panels::grid::request_thumb(&mut app, id, 256, 88);
+        app.renderer.remember_ahead_thumbnails(id, existing);
+        assert!(app.renderer.is_pending(Slot::ThumbQuick(id)));
+    }
+    app.renderer.thumb_asked(neighbour);
+    app.renderer.retain_ahead_thumbnails(&[]);
+    assert!(app.renderer.is_pending(Slot::ThumbQuick(neighbour)), "a thumbnail requested by a view still belongs to it");
+    assert!(!app.renderer.is_pending(Slot::ThumbQuick(PhotoId(3))));
+    assert_eq!(app.renderer.wanted(Slot::Main), Some(key));
 }
 
 /// A renderer reset (`forget_all`: a library switch, a colour-management change) drops the stand-ins asked
