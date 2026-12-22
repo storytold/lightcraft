@@ -379,7 +379,16 @@ fn each_tab_remembers_how_far_it_was_scrolled() {
         h.step();
     }
     h.settle(T);
-    let scrolled = rect(&h, "check:settings.perCamera").top();
+    // (the wheel's smooth scroll may still be a point short of where it stops: measured once it is at rest)
+    let mut scrolled = rect(&h, "check:settings.perCamera").top();
+    for _ in 0..30 {
+        h.step();
+        let now = rect(&h, "check:settings.perCamera").top();
+        if now == scrolled {
+            break;
+        }
+        scrolled = now;
+    }
     assert!(scrolled < top - 50.0);
     // When another tab is opened, it starts at its top
     show(&mut h, "interface");
@@ -387,12 +396,43 @@ fn each_tab_remembers_how_far_it_was_scrolled() {
     assert!(same(fresh, mode), "Interface is at its top, as when first opened: {fresh:?} -> {mode:?}");
     // And Import is where it was left
     show(&mut h, "import");
-    assert!((rect(&h, "check:settings.perCamera").top() - scrolled).abs() < 0.5, "Import is where it was left");
+    let back = rect(&h, "check:settings.perCamera").top();
+    assert!((back - scrolled).abs() < 0.5, "Import is where it was left: {top} scrolled to {scrolled}, back at {back}");
     // And it is still there when Settings is closed and opened again (documented in What's New)
     assert_eq!(h.request("ui.dialog.cancel", json!({}), T)["ok"], true);
     h.settle(T);
     show(&mut h, "import");
     assert!((rect(&h, "check:settings.perCamera").top() - scrolled).abs() < 0.5, "Import is where it was left after a reopen");
+}
+
+#[test]
+fn the_language_row_can_go_back_to_the_system_s_language() {
+    // Given the system's language is Russian and a language chosen in Settings ▸ General
+    crate::i18n::set_default_language(crate::i18n::Locale::Ru);
+    // (`LIGHTCRAFT_LANGUAGE`, when the environment sets it, wins over the installed default)
+    let host = crate::i18n::default_language();
+    // and a chosen language that is not the system's
+    let chosen = if host == crate::i18n::Locale::De { crate::i18n::Locale::Fr } else { crate::i18n::Locale::De };
+    let mut h = demo([1600.0, 1000.0]);
+    show(&mut h, "general");
+    let pick = |h: &mut Headless, key: &str| {
+        for id in ["combo:settingsLanguage".to_string(), format!("settingsLanguage:{key}")] {
+            let r = h.request("ui.clickWidget", json!({"id": id}), T);
+            assert_eq!(r["ok"], true, "{id}: {r}");
+            h.step();
+            h.step();
+        }
+    };
+    pick(&mut h, chosen.code());
+    assert_eq!((h.app.ui.language, h.app.ui.follow_system_language), (chosen, false));
+    // When Sync with System is chosen (the first choice)
+    pick(&mut h, "system");
+    // Then the language is the system's at once, and the choice is remembered
+    assert_eq!((h.app.ui.language, h.app.ui.follow_system_language), (host, true));
+    assert_eq!(crate::i18n::language(), host);
+    let saved = serde_json::to_string(&h.app.ui).unwrap();
+    assert!(saved.contains(r#""followSystemLanguage":true"#), "{saved}");
+    crate::i18n::set_language(crate::i18n::Locale::En);
 }
 
 /// Settings ▸ General ▸ Language is where the interface language is chosen (Edit has no Language

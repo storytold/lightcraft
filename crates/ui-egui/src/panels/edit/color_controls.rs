@@ -4,6 +4,7 @@
 
 use super::sliders::{REL_TEMP, REL_TINT, k_to_rel, rel_to_k};
 use craft::behavior::EditEvent;
+use craft::theme::TypeRole;
 use craft::ui::contract::overlay::Trigger;
 use craft::ui::contract::{Props as _, Show as _, ShowContainer as _};
 use craft::ui::menu::{Menu, MenuItem};
@@ -66,6 +67,7 @@ fn available(app: &LightcraftApp) -> bool {
 /// Preserve LightCraft's hovered-or-focused Up/Down policy (Shift = five steps). This reads
 /// host input before SDK hooks; it queues only bounded deltas, never edits a photo in a hidden
 /// logic tick. SDK typing, pointer gestures, wheel and all other shortcuts stay untouched.
+/// Runs after `value_keys::prepare_keys` (see `edit::prepare_keys`), which has already taken the arrows of a hovered value readout.
 pub(crate) fn prepare_keys(app: &LightcraftApp, ctx: &egui::Context, raw: &mut egui::RawInput) {
     // A delta belongs to this one host pass. If Tools disappeared before its UI phase, never
     // replay the old key when the user opens it again (including Up+F8 in one input batch).
@@ -218,7 +220,7 @@ pub(super) fn preset(app: &mut LightcraftApp, ui: &mut egui::Ui, mode: WbMode) {
     // WB presets are actions, not live-preview values: use the SDK's existing value menu.
     // Its rows own real responses and its menu lifecycle handles keyboard focus on close.
     let t = crate::theme::Tokens::get(ui.ctx());
-    let opener = crate::widgets::dropdown(ui, "wbMode", crate::i18n::tr(mode.label()), t.font(14.0), t.text_label);
+    let opener = crate::widgets::dropdown(ui, "wbMode", crate::i18n::tr(mode.label()), crate::theme::Tokens::role(ui, TypeRole::Body), t.text_label);
     let mut picked = None;
     Menu::new(crate::i18n::tr("White Balance")).id_salt(("wbMode", app.session.active())).values().opened_by(&opener, Trigger::Click).show(
         ui,
@@ -257,10 +259,10 @@ pub(super) fn preset(app: &mut LightcraftApp, ui: &mut egui::Ui, mode: WbMode) {
 }
 
 /// A numeric value in the existing Color section, on its original displayed scale, on the shared develop slider
-/// row (the Kelvin temperature has Lightroom's track there).
+/// row (the Kelvin temperature has the track the Temp slider scale setting picks there).
 fn control(app: &mut LightcraftApp, ui: &mut egui::Ui, spec: &ControlSpec, value: f64, enabled: bool) {
     let row = crate::widgets::SliderRow { spec, value, enabled, label: None, salt: egui::Id::unique(app.session.active()), record: None };
-    let shown = crate::widgets::slider_field(ui, &row);
+    let shown = crate::widgets::slider_field_on(ui, &row, None, app.ui.settings.temp_scale);
     if let Some(track) = shown.track
         && let Some(index) = NUMERIC.iter().position(|id| *id == spec.id)
     {
@@ -275,7 +277,7 @@ fn control(app: &mut LightcraftApp, ui: &mut egui::Ui, spec: &ControlSpec, value
         });
     }
     if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
-        for event in &shown.out.events {
+        for event in &shown.events {
             // Disabling a running control cancels its SDK gesture; that cancellation must
             // still close the existing engine transaction, while disabled edits never run.
             if enabled && ui.is_enabled() || matches!(event, EditEvent::Cancel { .. }) {

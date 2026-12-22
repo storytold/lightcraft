@@ -214,7 +214,10 @@ fn mcp_over_stdio_sets_exposure_and_renders() {
     let init = rpc(1, "initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "cli-test", "version": "0"}}));
     assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
     let tools = rpc(2, "tools/list", json!({}));
-    assert!(tools["result"]["tools"].as_array().unwrap().len() > 50);
+    // By default only the helper tools are listed; commands run through `command_run`.
+    let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+    assert!(!names.iter().any(|n| n.starts_with("cmd_")), "{names:?}");
+    assert!(names.contains(&"command_run") && names.contains(&"command_list"), "{names:?}");
     let base = tmp("base.png");
     let bright = tmp("bright.png");
     let r = rpc(3, "tools/call", json!({"name": "render_photo", "arguments": {"path": base.to_str().unwrap()}}));
@@ -229,6 +232,64 @@ fn mcp_over_stdio_sets_exposure_and_renders() {
     let (a, b) = (mean(&base), mean(&bright));
     println!("cli mcp: mean sRGB exposure 0 → {a:.1}, +1 → {b:.1}");
     assert!(b > a + 10.0, "{a} → {b}");
+}
+
+/// Plain `mcp` with the suite's `AI-MCP` flag looks for the open window per call; with none open
+/// it still lists its tools (without starting the app) and offers `agent_folders`, which names the
+/// default agent folder and says the folders are not enforced. `--when-closed` belongs to that mode
+/// only, and `--connect` works without a deprecation notice.
+#[test]
+fn mcp_window_options() {
+    let config = tmp("mcp-window-config");
+    let _ = std::fs::create_dir_all(&config);
+    let mcp = |args: &[&str], flags: &str| {
+        Command::new(binary())
+            .arg("mcp")
+            .args(args)
+            .env("CRAFT_FLAGS", flags)
+            .env("LIGHTCRAFT_CONFIG_DIR", &config)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let r = mcp(&["--when-closed", "later"], "AI-MCP");
+    assert!(!r.status.success() && String::from_utf8_lossy(&r.stderr).contains("launch, headless or error"), "{r:?}");
+    for (args, flags) in [(&["--headless", "--when-closed", "launch"][..], "AI-MCP"), (&["--when-closed", "launch"][..], "-AI-MCP")] {
+        let r = mcp(args, flags);
+        assert!(!r.status.success() && String::from_utf8_lossy(&r.stderr).contains("--when-closed"), "{args:?} {flags}: {r:?}");
+    }
+    let r = mcp(&["--connect", "127.0.0.1:9"], "-AI-MCP");
+    assert!(!String::from_utf8_lossy(&r.stderr).contains("deprecated"), "{r:?}");
+    // no settings folder: no window to look for, so it works without one, as before
+    let r = Command::new(binary()).arg("mcp").env("CRAFT_FLAGS", "AI-MCP").env("LIGHTCRAFT_CONFIG_DIR", "").stdin(Stdio::null()).output().unwrap();
+    assert!(r.status.success() && String::from_utf8_lossy(&r.stderr).contains("serving MCP on stdio"), "{r:?}");
+
+    let mut child = Command::new(binary())
+        .args(["mcp", "--when-closed", "error", "--command-tools"])
+        .env("CRAFT_FLAGS", "AI-MCP")
+        .env("LIGHTCRAFT_CONFIG_DIR", &config)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut rpc = |id: u64, method: &str, params: Value| -> Value {
+        writeln!(stdin, "{}", json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+    rpc(1, "initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "cli-test", "version": "0"}}));
+    let tools = rpc(2, "tools/list", json!({}));
+    let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+    assert!(names.contains(&"agent_folders") && names.iter().any(|n| n.starts_with("cmd_")), "{names:?}");
+    let r = rpc(3, "tools/call", json!({"name": "agent_folders", "arguments": {}}));
+    assert_eq!(r["result"]["structuredContent"]["confined"], json!(false), "{r}");
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
 }
 
 #[cfg(unix)]
@@ -268,6 +329,40 @@ fn non_unicode_argument_fails_without_a_panic_on_windows() {
     assert!(Command::new(binary()).arg("--version").status().unwrap().success());
 }
 
+/// Issue #3033: `render` says which quality a file-size limit settled on, and nothing when the limit
+/// lowered nothing or there is none.
+#[test]
+fn render_reports_the_quality_a_size_limit_settled_on() {
+    let input = tmp("limit-in.png");
+    let img = lightcraft_raster::Rgba8::from_fn(256, 192, |x, y| {
+        let n = (x as u32).wrapping_mul(73856093) ^ (y as u32).wrapping_mul(19349663);
+        [n as u8, (n >> 8) as u8, (n >> 16) as u8, 255]
+    });
+    let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &Default::default()).unwrap();
+    std::fs::write(&input, png).unwrap();
+    let out = tmp("limit-out.jpg");
+    let render = |extra: &[&str]| {
+        let o = Command::new(binary())
+            .args(["render", input.to_str().unwrap(), "-o", out.to_str().unwrap(), "--quality", "90"])
+            .args(extra)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(o.status.success(), "{stderr}");
+        stderr
+    };
+    assert!(!render(&[]).contains("JPEG quality"), "no limit, nothing to say");
+    let full_kb = std::fs::metadata(&out).unwrap().len() / 1024;
+    let roomy = format!("limitKb={}", full_kb * 4);
+    assert!(!render(&["--opt", &roomy]).contains("JPEG quality"), "the limit lowered nothing");
+    // a quarter, not a half: with a limit the chroma is 4:2:0, which already halves this noise
+    let kb = full_kb / 4;
+    let tight = format!("limitKb={kb}");
+    let said = render(&["--opt", &tight]);
+    assert!(said.contains("JPEG quality ") && said.contains(&format!("to fit {kb} KB")), "{said}");
+    assert!(std::fs::metadata(&out).unwrap().len() <= kb * 1024);
+}
+
 #[test]
 fn render_subcommand() {
     let input = tmp("r-in.png");
@@ -296,6 +391,22 @@ fn render_subcommand() {
         assert!(!o.status.success(), "{bad} must be refused");
         assert!(String::from_utf8_lossy(&o.stderr).contains("not a finite number"), "{bad}");
     }
+}
+
+/// Issue #5036: `render DIR` imported the whole folder, exported only the first photo and exited 0.
+#[test]
+fn render_refuses_a_folder() {
+    let dir = tmp("r-dir-in");
+    std::fs::create_dir_all(&dir).unwrap();
+    gradient_png(&dir.join("a.png"));
+    gradient_png(&dir.join("b.png"));
+    let out = tmp("r-folder-out.jpg");
+    let _ = std::fs::remove_file(&out);
+    let o = Command::new(binary()).args(["render", dir.to_str().unwrap(), "-o", out.to_str().unwrap()]).output().unwrap();
+    assert!(!o.status.success());
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("is a folder") && err.contains("app.export"), "{err}");
+    assert!(!out.exists());
 }
 
 /// Issue #1730: `render --settings` took a `.lcpreset` from `preset.export`, ignored its wrapper
@@ -379,11 +490,14 @@ fn render_export_options() {
     assert_eq!(d.space.named, Some(lightcraft_codecs::NamedSpace::DisplayP3));
     // original + sidecar named after the output
     let out = tmp("o-copy.png");
-    let st = Command::new(binary())
+    let result = Command::new(binary())
         .args(["render", input.to_str().unwrap(), "-o", out.to_str().unwrap(), "--set", "light.exposure=1", "--opt", "format=original"])
-        .status()
+        .output()
         .unwrap();
-    assert!(st.success());
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["path"], json!(out));
+    assert_eq!(report["sidecars"], json!([out.with_extension("xmp")]));
     assert_eq!(std::fs::read(&out).unwrap(), std::fs::read(&input).unwrap());
     let xmp = std::fs::read_to_string(out.with_extension("xmp")).unwrap();
     assert!(xmp.contains("exposure"), "{xmp}");
@@ -487,7 +601,8 @@ fn snapshot_script_failure_exits_non_zero() {
     std::fs::write(
         &script,
         format!(
-            "{}\n{}\n",
+            "{}\n{}\n{}\n",
+            json!({"id": 47, "command": "catalog.query"}),
             json!({"method": "ui.set", "params": {"view": "grid"}}), // not a view: `photoGrid`, `detail`, …
             json!({"method": "ui.set", "params": {"view": "photoGrid"}}),
         ),
@@ -500,12 +615,15 @@ fn snapshot_script_failure_exits_non_zero() {
         .unwrap();
     let stderr = String::from_utf8_lossy(&o.stderr);
     assert!(!o.status.success(), "a failed scripted request must fail the run\n{stderr}");
-    assert!(stderr.contains("1 scripted request(s) failed"), "{stderr}");
+    assert!(stderr.contains("2 scripted request(s) failed"), "{stderr}");
     let replies: Vec<Value> = String::from_utf8_lossy(&o.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-    assert_eq!(replies.len(), 2, "{replies:?}");
+    assert_eq!(replies.len(), 3, "{replies:?}");
+    assert_eq!(replies[0]["id"], 47);
+    assert!(replies[0]["error"].as_str().unwrap_or("").contains("engine.execute"));
+    assert_eq!(replies[1]["ok"], false);
     assert_eq!(replies[0]["ok"], false, "{replies:?}");
-    assert!(replies[0]["error"].as_str().unwrap_or("").contains("grid"), "{replies:?}");
-    assert_eq!(replies[1]["ok"], true, "{replies:?}");
+    assert!(replies[1]["error"].as_str().unwrap_or("").contains("grid"), "{replies:?}");
+    assert_eq!(replies[2]["ok"], true, "{replies:?}");
     // continue-and-report: the final screenshot is still written
     let d = lightcraft_codecs::decode(&std::fs::read(&out).unwrap(), Default::default()).unwrap();
     assert_eq!((d.width, d.height), (320, 200));
@@ -728,6 +846,37 @@ fn run_script_params_validate_before_any_commands() {
         assert_eq!(lines[0]["ok"], true, "{script}: {lines:?}");
     }
     std::fs::remove_file(path).unwrap();
+}
+
+/// Issue #2570: `curve.importPresets` refuses an oversized file, a device and a FIFO instead of reading
+/// them whole or waiting on them.
+#[test]
+fn run_curve_import_refuses_hostile_files_without_hanging() {
+    let dir = tmp("curve-import-hostile");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let big = dir.join("big.lccurve");
+    std::fs::File::create(&big).unwrap().set_len(2 << 20).unwrap();
+    let mut paths = vec![big.to_string_lossy().to_string()];
+    // A device exists only on unix; extending with an option keeps `paths` mutated on every platform.
+    paths.extend(cfg!(unix).then(|| "/dev/zero".to_string()));
+    #[cfg(target_os = "linux")]
+    {
+        let fifo = dir.join("pipe.lccurve");
+        if Command::new("mkfifo").arg(&fifo).status().is_ok_and(|s| s.success()) {
+            paths.push(fifo.to_string_lossy().to_string());
+        } else {
+            eprintln!("skipped the FIFO: no mkfifo");
+        }
+    }
+    let script = format!("{}\n", json!({"command": "curve.importPresets", "params": {"paths": paths}}));
+    let (ok, lines, err) = run_cli(&["--script", "-"], Some(&script));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(ok, "{err}");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["ok"], true, "{lines:?}");
+    assert!(lines[0]["result"]["imported"].as_array().is_some_and(Vec::is_empty), "{lines:?}");
+    assert_eq!(lines[0]["result"]["failed"].as_array().map(Vec::len), Some(paths.len()), "{lines:?}");
 }
 
 #[test]
@@ -1002,6 +1151,54 @@ fn a_library_open_in_another_process_is_refused() {
     assert!(!ok);
     assert!(stderr.contains("already open in lightcraft-cli") && stderr.contains(&format!("process {}", holder.id())), "{stderr}");
     assert!(stderr.contains("mcp --connect"), "{stderr}");
+
+    // A second stdio connection from the same client may never display stderr (#579).
+    // Keep its input open until it replies, just like a client waiting for initialization.
+    let mut second = Command::new(binary())
+        .args(["mcp", "--library", lib_s, "--compact"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = second.stdin.take().unwrap();
+    let init = json!({"jsonrpc":"2.0","method":"initialize","id":"chat-B","params":{
+        "protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"cli-test","version":"1"}
+    }});
+    writeln!(input, "{init}").unwrap();
+    assert_eq!(super::mcp_shutdown::wait_with_open_input(&mut second).code(), Some(1));
+    let out = second.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains(&format!("process {}", holder.id())), "{stderr}");
+    let reply: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("no initialization error: {e}, stderr: {stderr}"));
+    assert_eq!(reply["jsonrpc"], "2.0");
+    assert_eq!(reply["id"], "chat-B");
+    assert_eq!(reply["error"]["code"], -32000);
+    assert!(reply.get("result").is_none(), "{reply}");
+    let why = reply["error"]["message"].as_str().unwrap();
+    assert!(why.contains("lightcraft-cli") && why.contains(&format!("process {}", holder.id())), "{why}");
+    assert!(why.contains("mcp --connect") && why.contains("--library"), "{why}");
+    // A stalled client can keep stdin open without sending anything, stop
+    // midway through a frame, or fail to drain a reply larger than its pipe.
+    let large = json!({"jsonrpc":"2.0","method":"initialize","id":"x".repeat(800_000)}).to_string() + "\n";
+    for request in ["", r#"{"jsonrpc":"2.0","method":"initialize","id":0"#, large.as_str()] {
+        let mut stalled = Command::new(binary())
+            .args(["mcp", "--library", lib_s])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut pipe = stalled.stdin.take().unwrap();
+        pipe.write_all(request.as_bytes()).unwrap();
+        assert_eq!(super::mcp_shutdown::wait_with_open_input(&mut stalled).code(), Some(1));
+        let output = stalled.wait_with_output().unwrap();
+        assert!(String::from_utf8_lossy(&output.stderr).contains(&format!("process {}", holder.id())));
+        if !request.ends_with('\n') {
+            assert!(output.stdout.is_empty());
+        }
+    }
+    assert!(!run_cli(&["--library", lib_s, "library.info"], None).0, "the first process must still own the library");
 
     drop(holder.stdin.take()); // EOF: the server exits and lets go of the library
     assert!(holder.wait().unwrap().success());

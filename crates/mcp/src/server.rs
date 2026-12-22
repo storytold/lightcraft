@@ -9,7 +9,7 @@ mod progress;
 use serde_json::{Value, json};
 
 use crate::backend::Backend;
-use crate::tools::{ToolResult, call_tool, check_args, doc_inspect, tool_definitions};
+use crate::tools::{ToolResult, call_tool, check_args, doc_inspect, resolve_alias, tool_definitions};
 
 /// The MCP revision we implement.
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -54,6 +54,9 @@ pub struct Server {
     wire: Option<progress::Wire>,
     current: Option<(Value, Option<Value>)>,
     suppress: Arc<AtomicBool>,
+    /// What went wrong while the session was set up (a photo folder only partly read): said in `initialize`, since a
+    /// client may show only the protocol replies, never stderr.
+    startup_warnings: Vec<String>,
 }
 
 fn response(id: Value, result: Value) -> Value {
@@ -91,11 +94,20 @@ impl Server {
             wire: None,
             current: None,
             suppress: Arc::new(AtomicBool::new(false)),
+            startup_warnings: Vec::new(),
         }
     }
 
-    /// Whether `tools/list` includes one `cmd_*` tool per registered command (default true).
-    /// Off, every command stays reachable through `run_command`.
+    /// Warnings from setting up the session (a photo folder only partly read), for the client: the `initialize`
+    /// reply's instructions carry them, so a partial start isn't answered as a plain success.
+    pub fn with_startup_warnings(mut self, warnings: Vec<String>) -> Self {
+        self.startup_warnings = warnings;
+        self
+    }
+
+    /// Whether `tools/list` includes one `cmd_*` tool per registered command (the library default is true;
+    /// `lightcraft-cli mcp` turns it off unless given `--command-tools`).
+    /// Off, every command stays reachable through `command_run`.
     pub fn with_command_tools(mut self, on: bool) -> Self {
         self.command_tools = on;
         self
@@ -206,7 +218,7 @@ impl Server {
                     "protocolVersion": version,
                     "capabilities": {"tools": {"listChanged": self.command_tools}, "resources": {"subscribe": false, "listChanged": false}},
                     "serverInfo": {"name": "lightcraft", "title": "LightCraft", "version": env!("CARGO_PKG_VERSION")},
-                    "instructions": format!("{INSTRUCTIONS} Backend: {}.", self.backend.describe()),
+                    "instructions": self.instructions(),
                 }))
             }
             "ping" => Ok(json!({})),
@@ -219,11 +231,10 @@ impl Server {
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).ok_or((INVALID_PARAMS, "missing tool `name`".to_string()))?;
                 let args = params.get("arguments").cloned().unwrap_or(Value::Null);
+                let (name, args) = resolve_alias(name, &args).map_err(|e| (INVALID_PARAMS, e))?;
                 check_args(name, &args).map_err(|e| (INVALID_PARAMS, e))?;
-                let long = matches!(name, "export" | "cmd_app_export")
-                    || (name == "command_run" && args["id"] == "app.export")
-                    || (name == "run_command" && args["command"] == "app.export");
-                let hook = if long && !self.backend.has_ui() { self.progress_hook() } else { None };
+                let long = matches!(name, "export" | "cmd_app_export") || (name == "command_run" && args["id"] == "app.export");
+                let hook = if long && self.backend.runs_exports_here() { self.progress_hook() } else { None };
                 let result = self.guarded(|b| {
                     b.set_progress(hook);
                     call_tool(b, name, &args)
@@ -294,6 +305,15 @@ impl Server {
             eprintln!("lightcraft-cli mcp: command tools could not be listed ({reason}); will announce them when LightCraft is reachable");
         }
         self.commands_unlisted = unlisted.is_some();
+    }
+
+    /// The `initialize` reply's instructions: how to use the server, its backend, and what went wrong at startup.
+    fn instructions(&self) -> String {
+        let mut text = format!("{INSTRUCTIONS} Backend: {}.", self.backend.describe());
+        if !self.startup_warnings.is_empty() {
+            text.push_str(&format!(" Startup warnings (the library may be missing photos): {}.", self.startup_warnings.join("; ")));
+        }
+        text
     }
 
     /// After a failed command listing, probe the backend; once it answers, queue `tools/list_changed` (once).
