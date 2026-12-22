@@ -149,6 +149,50 @@ fn command_tools_are_announced_once_the_app_is_reachable() {
     assert!(out[reply(4)]["result"]["tools"].as_array().unwrap().len() > out[reply(2)]["result"]["tools"].as_array().unwrap().len());
 }
 
+/// A desktop may accept an import and silently ignore an option it doesn't know.
+struct ImportDesktop {
+    spec: &'static str,
+    imports: Vec<Value>,
+}
+
+impl Backend for ImportDesktop {
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        match method {
+            "engine.commands" => Ok(json!([{"id":"library.import", "params":self.spec}])),
+            "engine.execute" if params["command"] == "library.import" => {
+                self.imports.push(params["params"].clone());
+                Ok(json!({"imported":[1]}))
+            }
+            _ => Err(format!("unexpected method {method}")),
+        }
+    }
+
+    fn has_ui(&self) -> bool {
+        true
+    }
+
+    fn describe(&self) -> String {
+        "desktop".into()
+    }
+}
+
+#[test]
+fn creator_rules_are_checked_before_sending_an_import_to_a_desktop() {
+    let mut desktop = ImportDesktop { spec: "{metadataPreset?: name}", imports: vec![] };
+    let args = json!({"paths":["card/one.png"],"mode":"move","useCreatorRules":true});
+    assert!(call_tool(&mut desktop, "import", &args).is_error);
+    assert!(call_tool(&mut desktop, "cmd_library_import", &args).is_error);
+    let opt_out = json!({"paths":["card/one.png"],"useCreatorRules":false});
+    assert!(call_tool(&mut desktop, "cmd_library_import", &opt_out).is_error);
+    assert!(desktop.imports.is_empty(), "a desktop must honor an explicit override");
+
+    let plain = json!({"paths":["card/one.png"]});
+    assert!(!call_tool(&mut desktop, "cmd_library_import", &plain).is_error);
+    desktop.spec = "{useCreatorRules?: bool}";
+    assert!(!call_tool(&mut desktop, "command_run", &json!({"id":"library.import","params":args})).is_error);
+    assert_eq!(desktop.imports, [plain, args]);
+}
+
 /// The `import` helper passes the copy options through: a folder template files the copy.
 #[test]
 fn import_tool_copies_with_a_folder_template() {

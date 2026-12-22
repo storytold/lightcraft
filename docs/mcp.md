@@ -302,6 +302,10 @@ overrides the preference for one import. The default is off. Browsing in Local l
 rules off. When you import that record into the library, the same rules can fill a missing
 creator while keeping any credit already on the record.
 
+If you supply `useCreatorRules`, MCP checks support on the same connection it uses to import.
+An older desktop that lacks the option receives no import request. Omit the option to use the
+desktop's default behavior.
+
 Before using an older version without camera rules, save the `creatorRules` and
 `useCreatorRules` values from the `import` section of `library.preferences {}`.
 That version can drop both values when it writes preferences. After upgrading again,
