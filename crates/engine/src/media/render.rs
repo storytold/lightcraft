@@ -214,6 +214,20 @@ impl RenderJob {
         self
     }
 
+    /// Render without the edits `overlay`'s own view leaves out ([`lightcraft_pipeline::visualize::adjust_settings`]:
+    /// the dragged Colour Mixer band's) and draw nothing: for a measurement of the photo (the scopes) that must
+    /// agree with the loupe's overlay preview. Settings the overlay does not touch leave the job as it is;
+    /// otherwise it gets its own key and is never cached as the photo's preview or thumbnail.
+    pub fn without_overlay_edits(self, overlay: lightcraft_pipeline::Overlay) -> Self {
+        let mut settings = std::borrow::Cow::Borrowed(&*self.settings);
+        lightcraft_pipeline::visualize::adjust_settings(overlay, &mut settings);
+        match settings {
+            std::borrow::Cow::Borrowed(_) => self,
+            // (bit 4: the lower bits are the hidden wheels and the hidden masks)
+            std::borrow::Cow::Owned(s) => self.view_settings(s, 1 << 4),
+        }
+    }
+
     /// Soft-proof the result (see [`lightcraft_pipeline::Proof`]). Gets its own result key and is
     /// never kept as the photo's cached preview.
     pub fn with_proof(mut self, proof: Option<lightcraft_pipeline::Proof>) -> Self {
@@ -556,10 +570,11 @@ impl RenderJob {
                 // side by side (`crates/gpu/tests/it/thumbs_bench.rs`), and the cores stay free for
                 // decoding - but never wait for it: at startup they render on the CPU.
                 let gpu = self.cache.is_none() || lightcraft_gpu::ready();
-                // a clipping preview tests sRGB values, like the histogram: rendered in sRGB, then
-                // converted for the display below
-                let clip_view = self.request.overlay.is_clipping();
-                let request = if clip_view { RenderRequest { display: None, ..self.request } } else { self.request };
+                // a clipping preview tests sRGB values, like the histogram, and the Colour Mixer range
+                // classifies hues from them. Converting from sRGB below keeps the range consistent
+                // across displays, but clips colours outside sRGB for the duration of the preview.
+                let srgb_view = self.request.overlay.works_in_srgb();
+                let request = if srgb_view { RenderRequest { display: None, ..self.request } } else { self.request };
                 if let Err(e) = lightcraft_pipeline::check_brush_budget(src, &info, &self.settings, &request) {
                     return RenderResult {
                         request_id: self.request_id,
@@ -608,10 +623,10 @@ impl RenderJob {
                 // and the cached view preview stay sRGB
                 let mut srgb = None;
                 let display = match (&self.display, self.request.display) {
-                    // a diagnostic view: the histogram stays the photo's (taken before the overlay
-                    // was drawn), and nothing goes to the view cache
+                    // The histogram precedes the overlay, so range previews also omit the selected
+                    // adjustment from the histogram. Diagnostic views bypass the view cache.
                     (Some(d), Some(_)) if self.request.overlay != lightcraft_pipeline::Overlay::None => {
-                        let converted = if clip_view { d.profile.from_srgb(&mut rendered.image) } else { d.profile.correct(&mut rendered.image) };
+                        let converted = if srgb_view { d.profile.from_srgb(&mut rendered.image) } else { d.profile.correct(&mut rendered.image) };
                         if let Err(e) = converted {
                             log::warn!("display profile: {e}");
                         }
