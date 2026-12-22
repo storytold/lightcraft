@@ -238,6 +238,7 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
         return Ok(ProbeInfo {
             embedded_lens,
             proraw_local_tone: proraw_local_tone(&raw),
+            camera_detail: xmp.as_deref().and_then(crate::camera_detail::from_xmp),
             width: w,
             height: h,
             format,
@@ -304,6 +305,7 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
         content_hash,
         embedded_lens: None,
         proraw_local_tone: false,
+        camera_detail: None,
         xmp,
         orientation: m.orientation,
         stated_orientation: lightcraft_meta::exif_orientation(bytes),
