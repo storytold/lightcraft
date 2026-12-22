@@ -11,6 +11,8 @@ pub struct LibraryCounts {
 /// How often every library photo's file is checked for the Missing Photos count (each one once,
 /// after whatever the panels ask: a library on a share is not checked over and over).
 pub(crate) const SWEEP_SECONDS: f64 = 300.0;
+/// The seconds after which a check whose listing thread could not be started is tried again.
+const LISTING_RETRY_SECONDS: f64 = 10.0;
 
 /// The values the filter bar's pickers offer.
 #[derive(Clone, Debug, Default)]
@@ -241,7 +243,8 @@ impl Caches {
     /// Hand every library photo's file to the background checks (one at a time, after what is
     /// asked) when the library is new here, files came in that no check was asked for, or
     /// [`SWEEP_SECONDS`] passed since the last check ended; `now` is egui's time. The list is made
-    /// from a copy of the catalog on a worker thread. Returns whether a check is going on: the
+    /// from a copy of the catalog on a worker thread; when none could be started, the check is tried again
+    /// after [`LISTING_RETRY_SECONDS`]. Returns whether a check is going on (or was just tried): the
     /// caller keeps asking for frames then, because the time the last one ended is the time of the
     /// last frame that saw it going on.
     pub fn check_files(
@@ -275,12 +278,15 @@ impl Caches {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let epoch = files.restart_sweeps();
+            let revision = cat.revision;
             let (cat, files) = (cat.clone(), files.clone());
             let started = run_listing(&self.files_listing, move || {
                 files.sweep_in(epoch, lightcraft_engine::cmd::missing::candidates(&cat));
             });
             if let Err(e) = started {
-                // tried again at the next check
+                // (tried again after a short wait, not every frame and not after a whole sweep interval; the
+                // caller keeps asking for frames until then)
+                self.files_swept = Some((library, revision, now - SWEEP_SECONDS + LISTING_RETRY_SECONDS));
                 log::warn!("missing photos: no thread to list the library's files: {e}");
             }
         }

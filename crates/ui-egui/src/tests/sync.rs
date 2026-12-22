@@ -86,7 +86,7 @@ fn imported_folder(dir: &Scratch, then: impl FnOnce()) -> Headless {
     // Missing Photos row it adds above Folders moves every row below it down when the answer lands. Wait for that
     // row, so a row's place read after this is still right when it is right-clicked (a loaded machine took longer
     // than the quiet frames `settle` waits for).
-    h.step_until(T, |h| h.file_checks_done());
+    assert!(h.step_until(T, |h| h.file_checks_done()), "the background file checks did not finish");
     let gone = h.app.session.catalog.photos().any(|p| p.library_file().is_some_and(|f| !std::path::Path::new(f).exists()));
     if gone {
         assert!(h.step_until(T, |h| h.app.widgets.iter().any(|(w, _)| w == "source:missing")), "the Missing Photos row is drawn");

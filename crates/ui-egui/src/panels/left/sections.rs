@@ -386,8 +386,9 @@ fn new_album_menu(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 pub(super) fn missing_count(app: &mut LightcraftApp, ui: &mut egui::Ui) -> usize {
     let (library, now) = (app.session.library_generation(), app.tick_now());
     let s = &app.session;
-    let checking = app.caches.check_files(&s.catalog, library, &s.media.availability, now);
+    // (the count first: changes it could not follow photo by photo are checked in this frame, not at the next one)
     let n = app.caches.missing_count(&s.catalog, library, &s.media.availability, now);
+    let checking = app.caches.check_files(&s.catalog, library, &s.media.availability, now);
     if app.caches.missing_waiting() {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
     } else if checking {

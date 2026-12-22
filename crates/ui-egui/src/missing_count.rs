@@ -35,6 +35,8 @@ struct Recount {
 
 #[derive(Default)]
 pub struct MissingCount {
+    /// The library `ids`, `recount` and the rest belong to, whether or not `at` is known.
+    library: Option<u64>,
     /// The library and catalog revision `ids` are right for (before the edits since are followed).
     at: Option<(u64, u64)>,
     /// The generation of the files found gone `ids` are right for.
@@ -69,9 +71,10 @@ impl MissingCount {
     /// photo (the files of the photos that changed then need a check of every file).
     pub fn update(&mut self, cat: &Catalog, library: u64, files: &Availability, now: f64) -> (usize, bool) {
         self.waiting = false;
-        if self.at.is_some_and(|(l, _)| l != library) {
+        if self.library.is_some_and(|l| l != library) {
             *self = MissingCount { passes: self.passes, ..Default::default() };
         }
+        self.library = Some(library);
         let mut lost = self.adopt(library, cat, now);
         if let Some((_, rev)) = self.at.filter(|(_, rev)| *rev != cat.revision) {
             match cat.photos_changed_since(rev, READS) {
@@ -253,6 +256,18 @@ mod tests {
         // (the catalog was set from outside: its history doesn't reach back to the pass's revision)
         let (_, lost) = m.update(&Catalog::new(), 1, &a, 1.0);
         assert!(lost, "the pass's photos can't be followed up to the catalog");
+    }
+
+    /// Another library opened while the state has no revision to follow from (a lost change) does not show the
+    /// old library's count.
+    #[test]
+    fn another_library_does_not_show_the_old_ones_count_after_a_lost_change() {
+        let cat = catalog(100);
+        let a = files(&["gone_0.jpg"]);
+        let mut m = MissingCount::default();
+        until(&mut m, &cat, &a, 0.0, 1);
+        m.at = None;
+        assert_eq!(m.update(&Catalog::new(), 2, &a, 1.0).0, 0, "the new library has no photo");
     }
 
     /// A library that was just opened (its catalog has no history yet) with a file gone takes one pass over its
