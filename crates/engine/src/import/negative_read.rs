@@ -159,7 +159,7 @@ impl ScanReader {
         p.proraw_local_tone = info.proraw_local_tone;
         p.set_preview_only(info.preview_only.clone());
         p.meta = info.meta.clone();
-        super::defaults::apply_default_look(&self.defaults, &self.presets, &self.luts, &mut p);
+        super::defaults::apply_default_look(&self.defaults, &self.presets, &self.luts, info.camera_detail.as_ref(), &mut p);
         if let Some(sc) = &r.sidecar {
             let develop = crate::sidecar::SidecarData { develop: sc.develop.clone(), ..Default::default() };
             crate::sidecar::merge_into(&mut p, &develop, &self.luts, &self.now);

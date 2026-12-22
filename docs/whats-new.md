@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Raws can start from the camera's sharpening and noise reduction
+- Nikon Z cameras record their Picture Control's sharpening (and, on the Z 8, Z 9 and Z f, its clarity and mid-range
+  sharpening) and their noise reduction in every NEF. Turn on Settings → Import → **Use the sharpening and noise
+  reduction the camera recorded** and new raws start from those values instead of LightCraft's generic ones; a
+  default preset still goes on top, and Reset returns to that import look (the camera's values with the default
+  preset over them). Off by default; photos already in the library don't change. Agents: `library.preferences {"import": {"cameraDetail": true}}` (issue #6397).
+
 ### Rating, flag and colour label changes confirm what happened
 - Rating, flag and colour label changes show the same bottom toast from shortcuts, menus and buttons. This includes
   `Shift+X`, `Shift+Z`, `Shift+U`, grid `Shift+P` and `[` / `]`. When Shift or Auto Advance moves on, the toast reports
