@@ -567,9 +567,17 @@ pub(crate) fn folder_profile_readout(app: &LightcraftApp, p: &lightcraft_catalog
     let camera = p.meta.camera.clone();
     let folders = &app.session.media.dcp_folders;
     // a camera profile chosen for the photo comes first: the automatic choice is only for a photo with none
-    let chosen = Some(p.develop.profile.id.as_str())
-        .filter(|id| lightcraft_engine::cmd::dcp_profiles::is_dcp_id(id))
-        .and_then(|id| app.session.profile_info(id).map(|(name, _)| (id, name)));
+    let chosen_id = Some(p.develop.profile.id.as_str()).filter(|id| lightcraft_engine::cmd::dcp_profiles::is_dcp_id(id));
+    // (a chosen profile no longer indexed: the photo renders without it, and no automatic one takes its place)
+    if let Some(id) = chosen_id
+        && app.session.profile_info(id).is_none()
+    {
+        return crate::i18n::tr_format!(
+            "{camera}: the camera's own colour (the camera profile chosen for this photo is no longer in the folders; rescan them or choose another)",
+            camera = camera
+        );
+    }
+    let chosen = chosen_id.and_then(|id| app.session.profile_info(id).map(|(name, _)| (id, name)));
     if let Some((id, name)) = chosen {
         // (a folder profile whose file changed or went since the scan: the photo renders without it)
         return if folders.snapshot.by_id(id).is_some_and(|e| folders.usable_fingerprint(e) == 0) {

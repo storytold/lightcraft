@@ -424,7 +424,10 @@ pub fn scan(roots: &[PathBuf], previous: &Index) -> Index {
         let mut r = Root { path: shown, found: true, files: walked.files.len(), profiles: 0, truncated: walked.truncated };
         for f in walked.files {
             let path = f.display().to_string();
-            let Ok(meta) = std::fs::metadata(&f) else { continue };
+            // (a regular file only: a pipe or device named .dcp would block the read)
+            let Ok(meta) = std::fs::metadata(&f).and_then(|m| if m.is_file() { Ok(m) } else { Err(std::io::ErrorKind::InvalidInput.into()) }) else {
+                continue;
+            };
             let (size, modified) = (meta.len(), modified_ns(&meta));
             let entry = match known.get(path.as_str()) {
                 Some(e) if e.size == size && e.modified == modified => Ok((*e).clone()),
@@ -637,7 +640,7 @@ impl DcpFolders {
             return entry.fingerprint;
         }
         match std::fs::metadata(&entry.path) {
-            Ok(m) if m.len() == entry.size && modified_ns(&m) == entry.modified => entry.fingerprint,
+            Ok(m) if m.is_file() && m.len() == entry.size && modified_ns(&m) == entry.modified => entry.fingerprint,
             _ => {
                 self.gone.lock().unwrap_or_else(PoisonError::into_inner).insert(entry.fingerprint);
                 0
@@ -648,12 +651,15 @@ impl DcpFolders {
     /// The parsed profile of `entry` (read from its file the first time; `None` when it can no longer be read, or
     /// holds other bytes than when it was indexed).
     pub fn load(&self, entry: &Entry) -> Option<LoadedCameraProfile> {
-        let mut loaded = self.loaded.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(i) = loaded.iter().position(|l| l.fingerprint == entry.fingerprint) {
-            let l = loaded.remove(i);
-            loaded.push(l.clone());
-            return Some(l);
+        {
+            let mut loaded = self.loaded.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(i) = loaded.iter().position(|l| l.fingerprint == entry.fingerprint) {
+                let l = loaded.remove(i);
+                loaded.push(l.clone());
+                return Some(l);
+            }
         }
+        // (read with no lock held: a path that blocks must not stall the profiles already loaded)
         let parsed = lightcraft_raw::dcp::read_dcp(Path::new(&entry.path)).ok().and_then(|b| LoadedCameraProfile::parse(&b).ok());
         let Some(l) = parsed.filter(|l| l.fingerprint == entry.fingerprint) else {
             self.gone.lock().unwrap_or_else(PoisonError::into_inner).insert(entry.fingerprint);
@@ -661,6 +667,8 @@ impl DcpFolders {
         };
         // (a file that came back as it was indexed is usable again: its renders key with it once more)
         self.gone.lock().unwrap_or_else(PoisonError::into_inner).remove(&entry.fingerprint);
+        let mut loaded = self.loaded.lock().unwrap_or_else(PoisonError::into_inner);
+        loaded.retain(|x| x.fingerprint != l.fingerprint);
         if loaded.len() >= LOADED {
             loaded.remove(0);
         }

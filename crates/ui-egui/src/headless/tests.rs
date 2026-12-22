@@ -7168,9 +7168,8 @@ fn settings_does_not_name_an_automatic_camera_profile_whose_file_is_gone() {
 fn settings_does_not_name_a_chosen_camera_profile_whose_file_is_gone() {
     use lightcraft_catalog::{MediaKind, Photo, PhotoId, Source};
     use lightcraft_raw::dcp::{DcpProfile, write_dcp};
-    let dir = std::env::temp_dir().join(format!("lc-ui-chosen-camera-profile-gone-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
     let m = lightcraft_raw::Mat3([[0.9, -0.2, 0.0], [-0.3, 1.2, 0.1], [0.0, -0.2, 0.9]]);
     let color = lightcraft_raw::ColorData { illuminant: [21, 0], color_matrix: [Some(m), None], ..Default::default() };
     let bytes = write_dcp(&DcpProfile { name: "Everyday".into(), camera_model: "Olympus E-M5 Mark II".into(), color }).unwrap();
@@ -7191,6 +7190,11 @@ fn settings_does_not_name_a_chosen_camera_profile_whose_file_is_gone() {
     let gone = readout(&h);
     assert!(!gone.contains("chosen for this photo"), "{gone}");
     assert!(gone.contains("Everyday"), "names the profile it can't use: {gone}");
+    assert!(gone.contains("the camera's own colour"), "says the camera's own colour is used: {gone}");
+    // …and once a rescan has dropped it, no automatic profile is named in its place
+    h.app.session.media.dcp_folders.rescan_now(false);
+    let dropped = readout(&h);
+    assert!(dropped.contains("the camera's own colour") && !dropped.contains("(automatic)"), "{dropped}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
