@@ -6,7 +6,8 @@ use crate::{DecodeOptions, Decoded, Error, Format, Result};
 
 const F: Format = Format::Jxl;
 
-/// The image's size (orientation applied, as [`decode`] reports it) from its headers alone, no
+/// The image's size (orientation applied, so swapped for orientations 5–8 against the stored size
+/// [`decode`] reports as `source_width`/`source_height`) from its headers alone, no
 /// frame loaded: what a merge's memory plan reads before it decodes anything. Unlike
 /// [`crate::read_header`] (a small decode, as an import validates a file), it doesn't find a
 /// file truncated after its headers. The shared decoder reads the headers and checks the size

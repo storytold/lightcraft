@@ -218,10 +218,12 @@ pub fn read_header(bytes: &[u8]) -> Result<Header> {
         .unwrap_or_else(|_| Err(Error::Malformed(format, "header reader panicked".into())))
 }
 
-/// A file's width and height (orientation applied as a decode reports it) as cheaply as its
-/// format allows, for planning memory before a decode: [`read_header`]'s, except for JPEG XL, whose
+/// A file's width and height as cheaply as its format allows, for planning memory before a
+/// decode: [`read_header`]'s stored size (orientation not applied), except for JPEG XL, whose
 /// `read_header` is a small decode (an import validates the file with it), and whose size comes
-/// from its headers alone here. Formats without a header reader decode, as in [`read_header`].
+/// from its headers alone here, with its orientation applied (width and height swapped for
+/// orientations 5–8, unlike [`read_header`] and [`decode`]). Rely only on the pixel count and the
+/// long side. Formats without a header reader decode, as in [`read_header`].
 pub fn read_size(bytes: &[u8]) -> Result<(u32, u32)> {
     let format = sniff(bytes).ok_or(Error::UnknownFormat)?;
     std::panic::catch_unwind(|| read_size_unguarded(bytes, format)).unwrap_or_else(|_| Err(Error::Malformed(format, "header reader panicked".into())))
