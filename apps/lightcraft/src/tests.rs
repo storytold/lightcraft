@@ -359,13 +359,13 @@ fn asking_at_launch_opens_nothing_and_still_saves_the_settings() {
     app.library_problem = Some(LibraryProblem::choose_later(&app.ui.settings));
     let mut w = PrefsWriter { path: Some(path.clone()), ..Default::default() };
     app.ui.settings.recent_libraries.remove(0);
-    w.save(&app).unwrap();
+    w.save(&mut app).unwrap();
     let saved: UiState = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(saved.settings.recent_libraries, ["/gone/b"]);
     // the failed-library window still writes nothing
     app.library_problem = Some(LibraryProblem::new("/gone/b", "not there"));
     app.ui.settings.recent_libraries.clear();
-    w.save(&app).unwrap();
+    w.save(&mut app).unwrap();
     let saved: UiState = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(saved.settings.recent_libraries, ["/gone/b"]);
     let _ = std::fs::remove_dir_all(&d);
@@ -422,6 +422,55 @@ fn a_remembered_library_missing_at_launch_is_reported_not_made_anew() {
     assert!(problem.is_none() && s.library.is_some() && !s.catalog.is_empty(), "{problem:?}");
     assert!(lightcraft_engine::library::is_library(&fresh));
     drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Issue #6044: a library made in the default location whose first snapshot can't be written is
+/// not remembered while it has no catalog on disk. Once a later change is saved, the settings
+/// remember it, so the next launch opens it though the Pictures folder moved. Not when another
+/// library is the one open by then.
+#[test]
+fn a_default_library_is_remembered_once_its_catalog_reaches_the_disk() {
+    use lightcraft_engine::library::is_library;
+    use lightcraft_ui_egui::panels::library_problem::launch_plan;
+    let d = dir("late-catalog");
+    let (path, lib, moved) = (d.join("ui.json"), d.join("Afbeeldingen").join("Lib"), d.join("Bilder").join("Lib"));
+    // a folder where the snapshot is staged: writing it fails
+    let blocked = |lib: &std::path::Path| {
+        std::fs::create_dir_all(lib.join("catalog.snap.tmp")).unwrap();
+        let launch = launch_plan(false, None, None, None, || Some(lib.to_path_buf()));
+        let (s, problem) = open_session(false, &launch, false);
+        assert!(problem.is_none() && !is_library(lib), "open, with no catalog yet: {problem:?}");
+        let dir = s.library.as_ref().unwrap().dir.clone();
+        let writer = PrefsWriter { path: Some(path.clone()), default_library: Some((launch, dir)), ..Default::default() };
+        (LightcraftApp::new(s, Services::default()), writer)
+    };
+    let relaunch = || {
+        let (saved, _, _) = load_prefs_at(&path, false);
+        launch_plan(false, None, None, saved.as_ref().map(|ui| &ui.settings), || Some(moved.clone()))
+    };
+
+    let (mut app, mut writer) = blocked(&lib);
+    writer.save(&mut app).unwrap();
+    assert_eq!(relaunch(), Launch::Open { dir: Some(moved.clone()), alt_asks: true, remembered: false }, "no library to go back to");
+    app.run("album.create", serde_json::json!({"name": "Trip"})).unwrap();
+    app.session.persist().unwrap();
+    let wait = std::time::Instant::now();
+    while !is_library(&lib) && wait.elapsed() < std::time::Duration::from_secs(20) {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(is_library(&lib), "the change is in the catalog's log");
+    writer.save(&mut app).unwrap();
+    assert_eq!(relaunch(), Launch::Open { dir: Some(lib.clone()), alt_asks: true, remembered: true });
+
+    // another library is open when the settings are saved: the default one is not remembered
+    let late = d.join("Late").join("Lib");
+    let (mut app, mut writer) = blocked(&late);
+    app.session.open_library(d.join("Other"), false).unwrap();
+    std::fs::write(late.join("catalog.log"), b"").unwrap();
+    writer.save(&mut app).unwrap();
+    assert!(app.ui.settings.library_path.is_empty(), "{}", app.ui.settings.library_path);
+    drop(app);
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -1289,11 +1338,11 @@ fn the_settings_keep_how_the_window_was() {
     let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default());
     app.ui.settings.library_path = "/pictures/library".into();
     let mut writer = PrefsWriter { path: Some(path.clone()), ..Default::default() };
-    writer.save(&app).unwrap();
+    writer.save(&mut app).unwrap();
     assert!(!std::fs::read_to_string(&path).unwrap().contains("\"window\""), "nothing to remember yet");
     let window = WindowPlace { size: [1300.0, 800.0], zoomed: true };
     app.ui.window = Some(window);
-    writer.save(&app).unwrap();
+    writer.save(&mut app).unwrap();
     let (restored, warning, _) = load_prefs_at(&path, false);
     assert_eq!((restored.unwrap().window, warning), (Some(window), None));
 
