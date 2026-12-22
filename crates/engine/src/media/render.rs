@@ -329,9 +329,11 @@ impl RenderJob {
 
     /// [`Self::run`] for a staged export: `before_develop` runs once the source is loaded (decoded,
     /// denoised, defringed) and right before the develop step, so a caller can hold a scarce slot
-    /// (the GPU's) for the develop step only. Its error is this job's failure. It does not run
-    /// when the job ends before developing.
-    pub(crate) fn run_staged(self, before_develop: &mut dyn FnMut() -> Result<(), String>) -> RenderResult {
+    /// (the GPU's) for the develop step only. It says whether the GPU may be used for this render:
+    /// `false` renders on the CPU, whatever the GPU's state when the render starts. Its error is
+    /// this job's failure, and so is the app closing while it ran. It does not run when the job
+    /// ends before developing.
+    pub(crate) fn run_staged(self, before_develop: &mut dyn FnMut() -> Result<bool, String>) -> RenderResult {
         self.run_checked(false, Some(before_develop))
     }
 
@@ -340,7 +342,7 @@ impl RenderJob {
         self.run_checked(true, None)
     }
 
-    fn run_checked(self, require_thumbnail: bool, before_develop: Option<&mut dyn FnMut() -> Result<(), String>>) -> RenderResult {
+    fn run_checked(self, require_thumbnail: bool, before_develop: Option<&mut dyn FnMut() -> Result<bool, String>>) -> RenderResult {
         let failed = self.failed(String::new());
         crate::guard::catch("the render", || self.run_unguarded(require_thumbnail, before_develop))
             .unwrap_or_else(|e| RenderResult { rendered: Err(e), ..failed })
@@ -376,7 +378,7 @@ impl RenderJob {
     }
 
     /// [`Self::run_photo`], composed into its slide when this is a slide job (inside [`Self::run`]'s guard).
-    fn run_unguarded(self, require_thumbnail: bool, before_develop: Option<&mut dyn FnMut() -> Result<(), String>>) -> RenderResult {
+    fn run_unguarded(self, require_thumbnail: bool, before_develop: Option<&mut dyn FnMut() -> Result<bool, String>>) -> RenderResult {
         let slide = self.slide.clone();
         let mut r = self.run_photo(require_thumbnail, before_develop);
         if let (Some(slide), Ok(rendered)) = (slide, r.rendered.as_mut()) {
@@ -417,7 +419,7 @@ impl RenderJob {
     }
 
     /// The photo's render (without slide composition).
-    fn run_photo(self, require_thumbnail: bool, mut before_develop: Option<&mut dyn FnMut() -> Result<(), String>>) -> RenderResult {
+    fn run_photo(self, require_thumbnail: bool, mut before_develop: Option<&mut dyn FnMut() -> Result<bool, String>>) -> RenderResult {
         let keep_thumbnail = |cache: &PreviewCache, key, image| {
             if !cache.put_at(self.cache_generation, key, image) && require_thumbnail {
                 log::warn!("building previews: the grid thumbnail could not be kept");
@@ -589,24 +591,30 @@ impl RenderJob {
                     self.cache.is_some() || self.display.is_some() || (self.view_cache.is_some() && self.request.quality == Quality::Full);
                 let frame = (self.on_screen && !pixels_needed && gpu)
                     .then(|| develop_on_screen(src, &info, &self.settings, &request, self.stages.as_deref()));
+                let mut gpu_allowed = true;
                 if frame.is_none()
                     && let Some(hook) = before_develop.as_mut()
-                    && let Err(e) = hook()
                 {
-                    return RenderResult {
-                        request_id: self.request_id,
-                        source_key: self.source_key,
-                        photo: self.photo,
-                        level: self.level,
-                        key: self.key,
-                        rendered: Err(e),
-                        gpu_fallback: None,
-                        loaded: None,
-                        quick: None,
-                        display: None,
-                        frame: None,
-                        slide_photo: None,
-                    };
+                    // (the app may have started closing while the hook waited)
+                    match hook().and_then(|allowed| closing().map_or(Ok(allowed), Err)) {
+                        Ok(allowed) => gpu_allowed = allowed,
+                        Err(e) => {
+                            return RenderResult {
+                                request_id: self.request_id,
+                                source_key: self.source_key,
+                                photo: self.photo,
+                                level: self.level,
+                                key: self.key,
+                                rendered: Err(e),
+                                gpu_fallback: None,
+                                loaded: None,
+                                quick: None,
+                                display: None,
+                                frame: None,
+                                slide_photo: None,
+                            };
+                        }
+                    }
                 }
                 let (mut rendered, gpu_fallback) = match frame {
                     Some(OnScreen::Frame(frame, histogram)) => {
@@ -630,7 +638,7 @@ impl RenderJob {
                         };
                     }
                     Some(OnScreen::Pixels(r)) => (r, None),
-                    None => develop_reporting(src, &info, &self.settings, &request, self.stages.as_deref(), gpu),
+                    None => develop_reporting(src, &info, &self.settings, &request, self.stages.as_deref(), gpu && gpu_allowed),
                 };
                 // for a display profile: the image goes to the display's values, the histogram
                 // and the cached view preview stay sRGB

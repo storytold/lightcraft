@@ -79,7 +79,7 @@ impl RenderWork {
     fn render(
         self,
         file_name: String,
-        before_develop: &mut dyn FnMut() -> Result<(), String>,
+        before_develop: &mut dyn FnMut() -> Result<bool, String>,
     ) -> Result<impl FnOnce() -> Result<Exported, String> + use<>, String> {
         let RenderWork { mut job, hdr_job, meta, opts, locations_unknown } = self;
         job.request.omit_deep_preview = hdr_job.is_none();
@@ -464,7 +464,7 @@ impl PreparedExport {
 
     pub(super) fn render_for_batch(
         self,
-        before_develop: &mut dyn FnMut() -> Result<(), String>,
+        before_develop: &mut dyn FnMut() -> Result<bool, String>,
     ) -> Result<impl FnOnce() -> Result<Exported, String> + use<>, String> {
         let Work::Render(w) = self.work else { return Err("only a rendered export can be staged for encoding".into()) };
         w.render(self.file_name, before_develop)
@@ -520,7 +520,7 @@ impl PreparedExport {
     pub fn run(self) -> Result<Exported, String> {
         let file_name = self.file_name;
         match self.work {
-            Work::Render(w) => w.render(file_name, &mut || Ok(()))?(),
+            Work::Render(w) => w.render(file_name, &mut || Ok(true))?(),
             Work::File { path, read, packet, dng, quality, lossy_edge, label, size, remove_location, locations_unknown } => {
                 let bytes = match &read {
                     Some(r) => r(&path)?,

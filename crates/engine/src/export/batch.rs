@@ -160,12 +160,13 @@ impl Stages {
     /// Hold the render slot, when the GPU is in use, until it is waiting for an encoder.
     /// `render` gets a callback to run right before it develops, once its source is loaded: that
     /// takes the slot, so the decodes of the photos in a batch overlap and only the develop step
-    /// is one at a time. A photo that stops using the GPU while it waits for the slot goes on.
+    /// is one at a time. A photo that stops using the GPU while it waits for the slot goes on and
+    /// renders on the CPU; a photo that has no slot never renders on the GPU.
     fn run<T, F>(
         &self,
         memory: &WorkGate,
         weight: usize,
-        render: impl FnOnce(&mut dyn FnMut() -> Result<(), String>) -> Result<F, String>,
+        render: impl FnOnce(&mut dyn FnMut() -> Result<bool, String>) -> Result<F, String>,
     ) -> Result<T, String>
     where
         F: FnOnce() -> Result<T, String>,
@@ -176,6 +177,9 @@ impl Stages {
         let _memory = memory.acquire_unless(weight, &self.stop).ok_or_else(stopped)?;
         let mut rendering = None;
         let encode = render(&mut || {
+            if self.stop.load(Ordering::Relaxed) {
+                return Err(stopped());
+            }
             // Checked again after the wait: the GPU may have stopped while this photo queued.
             if (self.gpu)() {
                 let slot = self.render.acquire_until(1, || self.stop.load(Ordering::Relaxed) || !(self.gpu)());
@@ -184,7 +188,9 @@ impl Stages {
                 }
                 rendering = slot.filter(|_| (self.gpu)());
             }
-            Ok(())
+            // The GPU is used only under the slot: without it the photo renders on the CPU, even if
+            // the GPU comes back before the render starts.
+            Ok(rendering.is_some())
         })?;
         // Keep the render slot until the pixels can go straight to an encoder. Thus at
         // most one photo is developing or holding pixels waiting for an encoder (while the GPU is in use).
@@ -321,7 +327,7 @@ mod tests {
                 scope.spawn(move || {
                     stages
                         .run(memory, 1, |develop| {
-                            develop()?;
+                            assert!(!develop()?, "the CPU renders");
                             rendering.send(stages.render.usage().0).unwrap();
                             // both photos are inside `render` before either goes on
                             rx.recv().map_err(|e| e.to_string())?;
@@ -408,8 +414,8 @@ mod tests {
                 stages
                     .run(memory, 1, |develop| {
                         waiting.send(()).unwrap();
-                        develop()?;
-                        second_done.send(()).unwrap();
+                        let gpu = develop()?;
+                        second_done.send(gpu).unwrap();
                         Ok(|| Ok(()))
                     })
                     .unwrap();
@@ -418,11 +424,30 @@ mod tests {
             assert!(second.recv_timeout(Duration::from_millis(200)).is_err(), "it waits while the GPU is in use");
             GPU_UP.store(false, Ordering::Relaxed);
             // the first photo still holds the slot, and the second does not wait for it
-            second.recv_timeout(timeout).unwrap();
+            assert!(!second.recv_timeout(timeout).unwrap(), "without the slot it renders on the CPU");
             assert_eq!(stages.render.usage().0, 1);
             finish_first.send(()).unwrap();
         });
         assert_eq!((stages.render.usage().0, stages.encode.usage().0, memory.usage().0), (0, 0, 0));
+    }
+
+    #[test]
+    fn a_stopped_batch_does_not_develop_on_the_cpu() {
+        for gpu in [true, false] {
+            let stages = Stages { gpu: if gpu { || true } else { || false }, ..Stages::new(1) };
+            let memory = WorkGate::new(1);
+            let developed = std::cell::Cell::new(false);
+            let result = stages.run(&memory, 1, |develop| {
+                // the stop arrives while the source loads
+                stages.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                develop()?;
+                developed.set(true);
+                Ok(|| Ok(()))
+            });
+            assert!(!developed.get(), "gpu {gpu}: a stopped batch does not develop");
+            assert!(result.is_err());
+            assert_eq!((stages.render.usage().0, memory.usage().0), (0, 0));
+        }
     }
 
     #[test]
