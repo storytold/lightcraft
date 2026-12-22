@@ -884,7 +884,9 @@ pub mod xdg {
     /// (to keep the Trash on a bigger disk, say): the folder it leads to is then the Trash, and
     /// must be ours and private, or inside a private folder of ours, like any other. A link of
     /// someone else's, or one that leads nowhere, is refused. (`files/` and `info/` in it, and
-    /// a disk's own Trash, are never links.)
+    /// a disk's own Trash, are never links.) The home Trash counts as being on the disk it leads
+    /// to, so it takes only files of that disk: a file on the disk the link is on, when that is
+    /// another one, goes to its own disk's Trash (a file is never moved across disks).
     fn home_dirs(bin: &Path, uid: u32) -> std::io::Result<PathBuf> {
         use std::os::unix::fs::DirBuilderExt;
         let bin = match std::fs::symlink_metadata(bin) {
@@ -1619,9 +1621,11 @@ mod tests {
         assert!(photo.exists());
         std::fs::create_dir(&elsewhere).unwrap();
         std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // (where the link leads is found with its own links resolved, as a temp folder may be under one)
+        let real = elsewhere.canonicalize().unwrap();
         let at = trash(&photo, &places).unwrap();
-        assert_eq!(at, elsewhere.join("files/a.jpg"));
-        assert!(!photo.exists() && elsewhere.join("info/a.jpg.trashinfo").exists());
+        assert_eq!(at, real.join("files/a.jpg"));
+        assert!(!photo.exists() && real.join("info/a.jpg.trashinfo").exists());
         assert!(std::fs::symlink_metadata(&places.home_trash).unwrap().file_type().is_symlink());
     }
 
