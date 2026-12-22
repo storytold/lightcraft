@@ -3,6 +3,73 @@ use super::{ControlSpec, LightcraftApp, Section, SettingsGroup, Tokens, Track};
 
 mod core;
 
+/// Copy the active photo with the current draft. Leave the file export open and unchanged.
+pub(super) fn copy_photo(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &super::Dialog) {
+    use lightcraft_engine::export::{ExportOptions, MetadataPolicy};
+
+    let super::Dialog::Export { opts, full_size, resize, photos: None, .. } = dlg else { return };
+    if !opts.format.is_rendered() {
+        return;
+    }
+    // The clipboard never receives file metadata, destinations or naming preferences.
+    let pixels = ExportOptions { metadata: MetadataPolicy::None, ..opts.clone() };
+    let mut params = export_dialog_params(&pixels, *full_size, resize, 0);
+    if let Some(fields) = params.as_object_mut() {
+        fields.retain(|key, _| crate::export_task::clipboard_option(key));
+    }
+    if let Err(e) = app.run("app.copyPhoto", params) {
+        app.toast_error(ctx, e);
+    }
+}
+
+/// How many watermark previews for `ctx` are still rendering on their worker threads. The headless
+/// harness waits for them ([`crate::headless::Headless::busy`]): a render that lands after a test has
+/// scrolled to a field moves every row under the preview, and the field is no longer where the test clicks.
+/// Counted per context, so one harness's preview does not hold up another harness running in the same process.
+pub(crate) fn previews_rendering(ctx: &egui::Context) -> bool {
+    previews_counter(ctx).load(std::sync::atomic::Ordering::SeqCst) > 0
+}
+
+/// The counter behind [`previews_rendering`], kept in `ctx`'s temporary data.
+fn previews_counter(ctx: &egui::Context) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+    ctx.data_mut(|d| {
+        d.get_temp_mut_or_default::<std::sync::Arc<std::sync::atomic::AtomicUsize>>(egui::Id::unique("watermark-previews-rendering")).clone()
+    })
+}
+
+/// One preview render on its worker, counted from the start of the render until the worker
+/// ends. A thread that fails to start drops the closure unrun, which ends the count too.
+struct PreviewRender(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl PreviewRender {
+    fn start(ctx: &egui::Context) -> Self {
+        let counter = previews_counter(ctx);
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(counter)
+    }
+}
+
+impl Drop for PreviewRender {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod preview_rendering_tests {
+    use super::{PreviewRender, previews_rendering};
+
+    #[test]
+    fn a_preview_rendering_in_one_context_is_not_pending_work_in_another() {
+        let (rendering_ctx, other_ctx) = (egui::Context::default(), egui::Context::default());
+        let rendering = PreviewRender::start(&rendering_ctx);
+        assert!(previews_rendering(&rendering_ctx), "the preview's own context sees its render");
+        assert!(!previews_rendering(&other_ctx), "another context's harness is not held up by it");
+        drop(rendering);
+        assert!(!previews_rendering(&rendering_ctx), "the render is no longer pending once it ends");
+    }
+}
+
 /// SDK export settings over the existing dialog draft. Measuring never mutates the live draft.
 pub(super) fn export_body(app: &mut LightcraftApp, ui: &mut egui::Ui, tokens: &Tokens, dialog: &mut super::Dialog) {
     // The host already supplies the SDK theme mode in app::shell::prepare. This legacy
@@ -87,7 +154,10 @@ pub(super) fn watermark_preview(
                 *base.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = (1, Some(Err("no such photo".into())));
             } else {
                 let (out, repaint) = (base.clone(), ctx.clone());
+                let rendering = PreviewRender::start(&ctx);
                 let work = move || {
+                    // (counted until the last picture is stored, or the thread never starts)
+                    let _rendering = rendering;
                     for job in jobs {
                         // (a panic in the render is its failure: `RenderJob::run`)
                         let r = job.run().rendered.map(|r| r.image);
@@ -162,6 +232,35 @@ pub(super) fn watermark_preview(
     let r = ui.vertical_centered(|ui| ui.add(egui::Image::new((tex.id(), size * scale)))).inner;
     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, &label));
     crate::widgets::register(ui, "image:exportWatermarkPreview", r.rect);
+}
+
+/// Whether a `limit_kb` JPEG size limit is tight ([`lightcraft_engine::export::size_limit_is_tight`])
+/// for the largest photo being exported at the dialog's size: its cropped size, as
+/// [`lightcraft_engine::export::output_size`] gives it to the export. The photos are the dialog's
+/// captured `photos` when it holds some (the export writes those), else the selection, else the
+/// active photo. The largest size is worked out again only when the catalog, the photos or the size
+/// change.
+pub(super) fn size_limit_tight(
+    app: &mut LightcraftApp,
+    photos: Option<&[lightcraft_catalog::PhotoId]>,
+    full_size: bool,
+    resize: &lightcraft_engine::export::Resize,
+    limit_kb: u32,
+) -> bool {
+    use lightcraft_engine::export::{ExportOptions, output_size, size_limit_is_tight};
+    let resize = (!full_size).then_some(*resize);
+    let s = &app.session;
+    let size = resize.map(|r| (r.mode as u8, r.value.to_bits(), r.height, r.dont_enlarge));
+    // the live selection counts only while the dialog holds no photos of its own
+    let live = photos.is_none().then_some((&s.selection.ids, s.selection.active));
+    let what = ("exportLargestOutput", photos, live, size);
+    let pixels = app.caches.dialog_count(&s.catalog, what, || {
+        let o = ExportOptions { resize, ..Default::default() };
+        let ids = photos.map_or_else(|| s.selected(), <[lightcraft_catalog::PhotoId]>::to_vec);
+        let largest = ids.iter().filter_map(|id| s.catalog.photo(*id)).map(|p| output_size(p, &o)).map(|(w, h)| w.saturating_mul(h)).max();
+        largest.unwrap_or(0)
+    });
+    size_limit_is_tight(limit_kb, pixels)
 }
 
 /// The 16-bit note: LZW's byte dictionary does worse on 16-bit samples than storing them, so

@@ -2,6 +2,30 @@ use super::*;
 use lightcraft_catalog::{Catalog, Op, Photo, Source};
 
 #[test]
+fn a_second_window_tile_warns_about_a_failed_edit_over_an_older_texture() {
+    use crate::{headless::Headless, tests_fixtures::SyntheticLibrary};
+    use serde_json::json;
+    let library = SyntheticLibrary::with_photos("second-failed-edit", 2);
+    let mut h = Headless::new(library.app(), [1280.0, 900.0], 1.0);
+    h.app.run("view.secondWindow", json!({"view":"compare"})).unwrap();
+    assert!(h.settle(std::time::Duration::from_secs(30)));
+    let slot = Slot::SecondTile(0);
+    let r = &mut h.app.renderer;
+    // The failed edit requested the current key. An older image stays on screen.
+    let texture = r.textures.get_mut(&slot).unwrap();
+    let (id, current) = (texture.photo, texture.key);
+    texture.key = current.wrapping_add(1);
+    r.failed.insert(slot, (current, "unreadable image".into(), r.catalog_rev, id));
+    let warning = |h: &Headless| h.app.widgets.iter().any(|(name, _)| name == "second:renderFailed:0");
+    h.step();
+    assert!(warning(&h));
+    // Undoing the edit can make the displayed texture current again.
+    h.app.renderer.textures.get_mut(&slot).unwrap().key = current;
+    h.step();
+    assert!(!warning(&h));
+}
+
+#[test]
 fn render_failures_identify_the_file_for_thumbnail_and_view_slots() {
     let source = Source::File { path: "/photos/trip/IMG_0042.nef".into() };
     for slot in [Slot::Thumb(PhotoId(42)), Slot::Main, Slot::Before, Slot::Compare(1), Slot::Region] {
@@ -108,7 +132,7 @@ fn each_render_request_and_how_it_ended_is_a_debug_line_with_its_file() {
     app.renderer.request(slot, j, 10);
     let j = job(&mut app, 128);
     app.renderer.request(slot, j, 10);
-    app.renderer.evict_thumbs(&Default::default(), 0);
+    app.renderer.evict_thumbs_within(&Default::default(), 0);
     let j = job(&mut app, 64);
     app.renderer.request(slot, j, 5);
     app.renderer.forget_all();
@@ -146,7 +170,7 @@ fn each_render_request_and_how_it_ended_is_a_debug_line_with_its_file() {
     );
 }
 
-struct Blocked;
+pub(super) struct Blocked;
 impl RenderOffload for Blocked {
     fn try_start(&mut self, _: Slot, job: RenderJob) -> Option<RenderJob> {
         Some(job)
@@ -234,7 +258,7 @@ fn queue_promotions_running_work_and_cancellation() {
     assert!(r.thumb_current(&p, 384, 5));
     r.pending.clear();
     assert!(!r.thumb_current(&p, 384, 10));
-    r.evict_thumbs(&Default::default(), 600);
+    r.evict_thumbs(&Default::default());
     assert!(r.thumb_inputs.is_empty());
 }
 fn queued_quick_thumbnail(id: PhotoId) -> (Arc<Photo>, QuickJob) {
@@ -510,6 +534,42 @@ fn a_missing_file_found_back_is_asked_again_at_another_size() {
     app.renderer.poll(&ctx, &mut app.session);
     crate::panels::grid::request_thumb(&mut app, id, 512, 10);
     assert!(app.renderer.is_pending(Slot::Thumb(id)), "found back: asked again");
+}
+
+/// An unedited raw whose file is missing is edited, so the render's failure replaces its camera preview's, and the edit
+/// is undone: when the drive comes back, the preview is asked for again, not held back by the note of its first try
+/// with no failure left to show.
+#[test]
+fn a_missing_raw_edited_and_undone_asks_for_its_preview_again_when_found_back() {
+    let (mut app, work, ctx) = raw_quick_fixture();
+    app.renderer.pool = JobPool::new(0);
+    app.session.media.preview_loader = Some(Arc::new(|_, _| None));
+    app.session.media.file_loader = Some(Arc::new(|_, _, _| Err("No such file or directory (os error 2)".into())));
+    app.session.media.availability.set_probe(Arc::new(|_| false));
+    let id = PhotoId(1);
+    request(&mut app);
+    assert_eq!(app.renderer.pool.run_inline(1), 1);
+    app.renderer.poll(&ctx, &mut app.session);
+    assert!(app.renderer.failure(Slot::ThumbQuick(id)).is_some(), "the camera preview failed");
+
+    let mut edit = (*app.session.catalog.photo(id).unwrap().develop).clone();
+    edit.light.exposure += 0.5;
+    app.session.commit("Exposure", Op::SetDevelop { id, settings: Arc::new(edit), label: "Exposure".into(), edited: None }).unwrap();
+    app.renderer.poll(&ctx, &mut app.session);
+    // (an edited raw has no embedded preview: only its render is asked for)
+    request(&mut app);
+    let (slot, job) = take_job(&work);
+    assert_eq!(slot, Slot::Thumb(id));
+    finish(&mut app, &work, &ctx, slot, job.run());
+    assert!(app.renderer.failure(Slot::Thumb(id)).is_some(), "the render failed too");
+    assert!(app.renderer.failure(Slot::ThumbQuick(id)).is_none(), "and replaced the preview's failure");
+
+    app.run("edit.undo", serde_json::json!({})).unwrap();
+    app.renderer.poll(&ctx, &mut app.session);
+    app.session.media.availability.set_probe(Arc::new(|_| true));
+    app.renderer.poll(&ctx, &mut app.session);
+    request(&mut app);
+    assert!(app.renderer.is_pending(Slot::ThumbQuick(id)), "found back: the preview is asked for again");
 }
 
 /// Compare asks for its tiles' thumbnails at 256 px, outside `grid::request_thumb`, while the
@@ -2484,7 +2544,10 @@ fn a_thumbnail_replacing_its_stand_in_is_not_counted_again() {
     assert!(app.renderer.textures.contains_key(&Slot::Thumb(id)), "the render replaced the stand-in");
     assert_eq!(app.renderer.thumbs_made, 1, "still one photo");
     // evicted and made again (scrolled away and back): the same photo (CodeRabbit on #3055)
-    app.renderer.evict_thumbs(&Default::default(), 0);
+    // (two frames that don't ask for it: the trim keeps what was asked in this frame or the last)
+    app.renderer.frame_drawn();
+    app.renderer.frame_drawn();
+    app.renderer.evict_thumbs_within(&Default::default(), 0);
     assert!(!app.renderer.textures.contains_key(&Slot::Thumb(id)), "evicted");
     crate::panels::grid::request_thumb(&mut app, id, 384, 10);
     let (slot, job) = take_job(&work);
@@ -2541,6 +2604,63 @@ fn stepping_fast_drops_the_queued_before_render() {
     for slot in [Slot::Main, Slot::Before, Slot::Region, Slot::RegionBefore] {
         assert!(!app.renderer.is_pending(slot), "{slot:?} still queued");
     }
+}
+
+#[test]
+fn thumb_failure_reports_only_a_thumbnail_that_will_not_arrive() {
+    let id = PhotoId(5);
+    let mut r = Renderer::default();
+    assert_eq!(r.thumb_failure(id), None, "nothing failed");
+    // An unedited raw asks only for the embedded preview: its failure is final.
+    r.failed.insert(Slot::ThumbQuick(id), (1, "no embedded preview".into(), 0, id));
+    assert_eq!(r.thumb_failure(id), Some("no embedded preview"));
+    // While the full render is still on its way, the cell is loading, not unreadable.
+    r.pending.insert(Slot::Thumb(id), (2, 10));
+    assert_eq!(r.thumb_failure(id), None, "a pending thumbnail may still arrive");
+    r.failed.insert(Slot::Thumb(id), (2, "decode failed".into(), 0, id));
+    assert_eq!(r.thumb_failure(id), Some("decode failed"));
+}
+
+#[test]
+fn thumb_failure_waits_for_a_new_quick_request_but_not_for_a_retry_of_the_failed_one() {
+    let id = PhotoId(6);
+    let mut r = Renderer::default();
+    r.failed.insert(Slot::ThumbQuick(id), (1, "no embedded preview".into(), 0, id));
+    // the size changed: a new embedded-preview request (another key) is on its way, so the cell is loading
+    r.pending.insert(Slot::ThumbQuick(id), (3, 10));
+    assert_eq!(r.thumb_failure(id), None, "a replacement of the failed quick render is pending");
+    // the very request that failed is asked for again (after an eviction): until it answers the failure stands
+    r.pending.insert(Slot::ThumbQuick(id), (1, 10));
+    assert_eq!(r.thumb_failure(id), Some("no embedded preview"));
+}
+
+#[test]
+fn thumb_failure_waits_for_a_new_full_request_but_not_for_a_retry_of_the_failed_one() {
+    let id = PhotoId(7);
+    let mut r = Renderer::default();
+    r.failed.insert(Slot::Thumb(id), (1, "decode failed".into(), 0, id));
+    // the size changed or the file was relinked: a replacement with another key is on its way, so the cell is loading
+    r.pending.insert(Slot::Thumb(id), (3, 10));
+    assert_eq!(r.thumb_failure(id), None, "a replacement of the failed full render is pending");
+    // the very request that failed is asked for again: until it answers the failure stands
+    r.pending.insert(Slot::Thumb(id), (1, 10));
+    assert_eq!(r.thumb_failure(id), Some("decode failed"));
+}
+
+#[test]
+fn thumb_failure_waits_for_a_new_quick_request_after_a_full_failure_but_not_for_a_retry_of_the_failed_one() {
+    let id = PhotoId(8);
+    let mut r = Renderer::default();
+    // an edited raw's full render failed; its edit was undone, so only the embedded preview is asked for
+    r.failed.insert(Slot::Thumb(id), (1, "decode failed".into(), 0, id));
+    r.pending.insert(Slot::ThumbQuick(id), (3, 10));
+    assert_eq!(r.thumb_failure(id), None, "a quick request with another key is on its way: the cell is loading");
+    // the very request that failed is asked for again: until it answers the failure stands
+    r.pending.insert(Slot::ThumbQuick(id), (1, 10));
+    assert_eq!(r.thumb_failure(id), Some("decode failed"));
+    // nothing is on its way
+    r.pending.clear();
+    assert_eq!(r.thumb_failure(id), Some("decode failed"));
 }
 
 #[test]
@@ -2791,6 +2911,100 @@ fn only_an_online_only_failure_is_asked_again() {
     assert!(!r.request_needed(broken, 8, 5), "a real failure stays");
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_visibility_deferred_build_refreshes_thumbnails_and_reports_completion_or_failures() {
+    use crate::{headless::test_wait, tests_fixtures::SyntheticLibrary};
+    use lightcraft_engine::prep::{Mode, STEPS_BEFORE_BUILD};
+    use serde_json::json;
+    use std::sync::{Mutex, atomic::Ordering, mpsc};
+    use std::time::{Duration, Instant};
+
+    let photos = SyntheticLibrary::with_photos("deferred-build-results", 4);
+    let timeout = test_wait(Duration::from_secs(10));
+    for (single_photo, decode_fails, build_error) in
+        [(false, false, None), (false, true, None), (false, true, Some("preview worker unavailable")), (true, false, None)]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::new().with_fs();
+        session.open_library(dir.path(), false).unwrap();
+        session.execute("library.import", &json!({"paths": photos.paths()})).unwrap();
+        session.execute("denoise.pump", &json!({"pace": "pause"})).unwrap();
+        let ids = session.visible().to_vec();
+        let id = ids[0];
+        if single_photo {
+            session.execute("photo.rate", &json!({"ids": [id.0], "rating": 1})).unwrap();
+            session.execute("prefs.setBackgroundPrep", &json!({"library": true, "settings": {"library": {"scope": "marked"}}})).unwrap();
+        }
+
+        let (entered, decoding) = mpsc::channel();
+        let (release, gate) = mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
+        let load = session.media.file_loader.take().unwrap();
+        session.media.reduced_loader = None;
+        session.media.file_loader = Some(Arc::new(move |path, edge, raw| {
+            let _ = entered.send(());
+            // Dropping the sender also unblocks the worker if an assertion fails.
+            let _ = gate.lock().unwrap().recv();
+            if decode_fails { Err("unreadable photo".into()) } else { load(path, edge, raw) }
+        }));
+
+        let mut app = crate::LightcraftApp::new(session, crate::Services::default());
+        for &at in &ids[..STEPS_BEFORE_BUILD] {
+            app.session.prep_tick(Mode::Library, Some(at), false);
+        }
+        let build = app.session.preview_build.clone().expect("automatic preview preparation started");
+        decoding.recv_timeout(timeout).expect("an admitted photo began decoding");
+        app.session.defer_prep(Mode::Library);
+        assert!(build.deferred_for_visibility());
+        if let Some(error) = build_error {
+            *build.error.lock().unwrap() = Some(error.into());
+        }
+
+        let cloud = lightcraft_engine::media::ONLINE_ONLY;
+        app.renderer.failed.insert(Slot::Thumb(id), (7, cloud.into(), app.renderer.catalog_rev, id));
+        let ctx = egui::Context::default();
+        app.tick_preview_builds(&ctx);
+        assert_eq!(app.renderer.thumb_failure(id), Some(cloud), "the build is still draining");
+
+        drop(release);
+        let start = Instant::now();
+        while !build.finished.load(Ordering::Acquire) {
+            assert!(start.elapsed() < timeout, "the deferred build did not drain");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let done = build.done.load(Ordering::Relaxed);
+        if single_photo {
+            assert_eq!((done, build.total), (1, 1), "the last photo finished while hidden");
+        } else {
+            assert!((1..build.total).contains(&done), "hiding interrupted the build after some work");
+        }
+        app.tick_preview_builds(&ctx);
+        assert!(app.renderer.thumb_failure(id).is_none(), "the cell can check the thumbnail cache again");
+        let toast = app.ui.toast.take().map(|t| t.0);
+        if decode_fails {
+            let toast = toast.expect("the failures were reported");
+            let failed = build.failed.load(Ordering::Relaxed);
+            assert!(failed > 0);
+            if let Some(error) = build_error {
+                assert!(toast.contains(&format!("{error} · {failed} couldn't be rendered")), "{toast}");
+                assert!(!toast.contains("Previews ready"), "{toast}");
+            } else {
+                let plural = crate::i18n::plural_s(failed);
+                assert_eq!(toast, format!("Couldn't render previews for {failed} photo{plural}"));
+            }
+        } else if single_photo {
+            assert_eq!(toast.as_deref(), Some("Previews ready for 1 photo"));
+        } else {
+            assert!(toast.is_none(), "the interrupted build has no success toast");
+        }
+        let retried_at = app.renderer.online_only_retried_at;
+        app.tick_preview_builds(&ctx);
+        assert_eq!(app.renderer.online_only_retried_at, retried_at, "the thumbnail retry runs once");
+        assert!(app.ui.toast.is_none(), "the same result is only reported once");
+    }
+}
+
 /// Opening a photo downloads it, so only that photo's online-only cell is asked again, not every other one's.
 #[test]
 fn opening_a_photo_asks_again_for_its_own_online_only_cell_only() {
@@ -2828,7 +3042,7 @@ fn the_online_only_answer_wins_over_an_older_thumbnail_error() {
 }
 
 /// An unedited raw is asked only for its quick thumbnail, so that is where "online only" is remembered: the cell still
-/// shows its cloud, while a quick thumbnail's other failure leaves the cell as it was.
+/// shows its cloud, and a quick thumbnail's other failure, with nothing else on its way, is the cell's failure.
 #[test]
 fn a_cell_shows_the_online_only_answer_of_its_quick_thumbnail() {
     let mut r = Renderer::default();
@@ -2836,7 +3050,7 @@ fn a_cell_shows_the_online_only_answer_of_its_quick_thumbnail() {
     r.failed.insert(Slot::ThumbQuick(cloud), (7, lightcraft_engine::media::ONLINE_ONLY.into(), r.catalog_rev, cloud));
     r.failed.insert(Slot::ThumbQuick(broken), (8, "no quick preview".into(), r.catalog_rev, broken));
     assert_eq!(r.thumb_failure(cloud), Some(lightcraft_engine::media::ONLINE_ONLY));
-    assert_eq!(r.thumb_failure(broken), None);
+    assert_eq!(r.thumb_failure(broken), Some("no quick preview"));
 }
 
 /// A regular thumbnail error that arrives after the quick thumbnail's online-only answer is the newer one (the
@@ -2854,4 +3068,180 @@ fn a_thumbnail_error_after_an_online_only_quick_answer_replaces_it() {
     result.rendered = Err("bad header".into());
     finish(&mut app, &work, &ctx, slot, result);
     assert_eq!(app.renderer.thumb_failure(id), Some("bad header"));
+}
+
+/// A profile imported again keeps the photo's `Arc` (only the session's profiles change), which is how a thumbnail
+/// record knows its photo: a profile whose content changed makes the records of the photos that use it stale, so the
+/// grid and filmstrip ask for their thumbnails again, while one imported again unchanged, or another profile
+/// changing, keeps them (and their cached pictures).
+#[test]
+fn a_profile_reimported_with_other_content_refreshes_its_photos_thumbnails() {
+    use lightcraft_pipeline::imported::{ImportedProfiles, Registration};
+    let look = |contrast: f64| {
+        let mut d = lightcraft_develop::DevelopSettings::default();
+        d.light.contrast = contrast;
+        Registration { look: Some(lightcraft_pipeline::profiles::Look::new(&d, true)), ..Default::default() }
+    };
+    let mut catalog = Catalog::default();
+    let mut p = (*photo()).clone();
+    let mut d = lightcraft_develop::DevelopSettings::default();
+    d.profile.id = "lut:thumb-refresh".into();
+    p.develop = Arc::new(d);
+    catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let ph = catalog.photo(PhotoId(1)).unwrap().clone();
+    let mut profiles = ImportedProfiles::default();
+    profiles.set("lut:thumb-refresh", look(20.0));
+    profiles.set("lut:thumb-other", look(10.0));
+    let mut r = Renderer::default();
+    r.follow_profiles(&profiles);
+    let remember = |r: &mut Renderer| {
+        r.remember_thumb(&ph, 384, 77, false, 10);
+        r.pending.insert(Slot::Thumb(PhotoId(1)), (77, 10));
+    };
+    remember(&mut r);
+    assert!(r.thumb_current(&ph, 384, 10));
+    // imported again unchanged (a new registration, the same content): still current
+    let mut again = profiles.clone();
+    again.set("lut:thumb-refresh", look(20.0));
+    r.follow_profiles(&again);
+    assert!(r.thumb_current(&ph, 384, 10), "an unchanged import keeps the thumbnail");
+    // another profile's content changed: still current
+    again.set("lut:thumb-other", look(-30.0));
+    r.follow_profiles(&again);
+    assert!(r.thumb_current(&ph, 384, 10), "another profile's change keeps it");
+    // this photo's profile changed: asked for again
+    again.set("lut:thumb-refresh", look(60.0));
+    r.follow_profiles(&again);
+    assert!(!r.thumb_current(&ph, 384, 10), "the photo's profile changed: its thumbnail is stale");
+    // and once asked for again, it is current until the next change
+    remember(&mut r);
+    r.follow_profiles(&again);
+    assert!(r.thumb_current(&ph, 384, 10));
+    // deleted: stale too
+    again.remove("lut:thumb-refresh");
+    r.follow_profiles(&again);
+    assert!(!r.thumb_current(&ph, 384, 10), "the photo's profile was deleted");
+}
+
+/// A thumbnail that failed (a passing read error) under a profile's old content is asked for again once the profile is
+/// imported again with other content: its failure goes with its record, so Compare and Survey, which skip a thumbnail
+/// that failed as is, ask again too (issue #5772). Imported again unchanged, the failure stands. Before, only the
+/// record went and Compare kept the old failure.
+#[test]
+fn a_profile_reimported_with_other_content_drops_its_photos_thumbnail_failures() {
+    use lightcraft_pipeline::imported::{ImportedProfiles, Registration};
+    let look = |contrast: f64| {
+        let mut d = lightcraft_develop::DevelopSettings::default();
+        d.light.contrast = contrast;
+        Registration { look: Some(lightcraft_pipeline::profiles::Look::new(&d, true)), ..Default::default() }
+    };
+    let mut catalog = Catalog::default();
+    let mut p = (*photo()).clone();
+    let mut d = lightcraft_develop::DevelopSettings::default();
+    d.profile.id = "lut:thumb-failed".into();
+    p.develop = Arc::new(d);
+    catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let ph = catalog.photo(PhotoId(1)).unwrap().clone();
+    let mut profiles = ImportedProfiles::default();
+    profiles.set("lut:thumb-failed", look(20.0));
+    let mut r = Renderer::default();
+    r.follow_profiles(&profiles);
+    r.remember_thumb(&ph, 256, 77, false, 10);
+    r.note_thumb_failure(Slot::Thumb(PhotoId(1)), 77, "read error");
+    r.failed.insert(Slot::Thumb(PhotoId(1)), (77, "read error".into(), r.catalog_rev, PhotoId(1)));
+    // (left by a stand-in whose failure the thumbnail's replaced)
+    r.quick_tried.insert(Slot::ThumbQuick(PhotoId(1)), 77);
+    assert!(r.thumb_failed_as_is(&ph, 256));
+    let mut again = profiles.clone();
+    again.set("lut:thumb-failed", look(20.0));
+    r.follow_profiles(&again);
+    assert!(r.thumb_failed_as_is(&ph, 256), "an unchanged import keeps the failure");
+    again.set("lut:thumb-failed", look(60.0));
+    r.follow_profiles(&again);
+    assert!(!r.thumb_failed_as_is(&ph, 256), "the photo's profile changed: its thumbnail is asked for again");
+    assert!(!r.failed.contains_key(&Slot::Thumb(PhotoId(1))));
+    assert!(!r.quick_asked(Slot::ThumbQuick(PhotoId(1))), "its stand-in can be asked for again");
+}
+
+/// A profile imported again with only its camera restriction changed renders otherwise for the photos it now fits or
+/// no longer fits: their thumbnail records are stale, as their render keys changed; imported again unchanged, they
+/// stay. (Before, the catalogues compared equal, so the grid kept the old thumbnails under the old keys.)
+#[test]
+fn a_profile_reimported_with_only_another_camera_refreshes_its_photos_thumbnails() {
+    use lightcraft_pipeline::imported::{ImportedProfiles, Registration};
+    let made_for = |camera: &str| Registration {
+        look: Some(lightcraft_pipeline::profiles::Look::new(&lightcraft_develop::DevelopSettings::default(), true)),
+        camera: Some(camera.to_string()),
+        ..Default::default()
+    };
+    let mut catalog = Catalog::default();
+    let mut p = (*photo()).clone();
+    p.meta.camera = "Synthetic S1".into();
+    let mut d = lightcraft_develop::DevelopSettings::default();
+    d.profile.id = "lut:thumb-recamera".into();
+    p.develop = Arc::new(d);
+    catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let ph = catalog.photo(PhotoId(1)).unwrap().clone();
+    let mut profiles = ImportedProfiles::default();
+    profiles.set("lut:thumb-recamera", made_for("Synthetic X2"));
+    let mut r = Renderer::default();
+    r.follow_profiles(&profiles);
+    let remember = |r: &mut Renderer| {
+        r.remember_thumb(&ph, 384, 77, false, 10);
+        r.pending.insert(Slot::Thumb(PhotoId(1)), (77, 10));
+    };
+    remember(&mut r);
+    let mut again = profiles.clone();
+    again.set("lut:thumb-recamera", made_for("Synthetic X2"));
+    r.follow_profiles(&again);
+    assert!(r.thumb_current(&ph, 384, 10), "an unchanged import keeps the thumbnail");
+    // now made for this photo's camera: it renders with it from here on
+    again.set("lut:thumb-recamera", made_for("Synthetic S1"));
+    r.follow_profiles(&again);
+    assert!(!r.thumb_current(&ph, 384, 10), "the profile now fits this photo: its thumbnail is stale");
+    remember(&mut r);
+    // and back to another camera: it renders without it again
+    again.set("lut:thumb-recamera", made_for("Synthetic X2"));
+    r.follow_profiles(&again);
+    assert!(!r.thumb_current(&ph, 384, 10), "the profile no longer fits this photo");
+}
+
+/// The grid (and filmstrip, which asks the same way) after a profile is imported again: unchanged, the thumbnail it
+/// shows stays and no job is built; with other content, it is asked for again under a new key.
+#[test]
+fn the_grid_asks_again_only_when_its_photos_profile_content_changes() {
+    use lightcraft_pipeline::imported::Registration;
+    let look = |contrast: f64| {
+        let mut d = lightcraft_develop::DevelopSettings::default();
+        d.light.contrast = contrast;
+        Registration { look: Some(lightcraft_pipeline::profiles::Look::new(&d, true)), ..Default::default() }
+    };
+    let mut s = Session::new();
+    s.media.imported_profiles.set("lut:grid-refresh", look(20.0));
+    let mut p = (*photo()).clone();
+    let mut d = lightcraft_develop::DevelopSettings::default();
+    d.profile.id = "lut:grid-refresh".into();
+    p.develop = Arc::new(d);
+    let (mut app, work, ctx) = fixture_with(s, p);
+    request(&mut app);
+    let (slot, job) = take_job(&work);
+    let first = job.key;
+    finish(&mut app, &work, &ctx, slot, job.run());
+    request(&mut app);
+    assert_eq!(app.renderer.thumb_jobs_built, 1);
+    // imported again, the same content
+    app.session.media.imported_profiles.set("lut:grid-refresh", look(20.0));
+    app.renderer.poll(&ctx, &mut app.session);
+    for _ in 0..10 {
+        request(&mut app);
+    }
+    assert_eq!(app.renderer.thumb_jobs_built, 1, "an unchanged import keeps the thumbnail");
+    assert!(work.borrow().jobs.is_empty());
+    // imported again with other content
+    app.session.media.imported_profiles.set("lut:grid-refresh", look(60.0));
+    app.renderer.poll(&ctx, &mut app.session);
+    request(&mut app);
+    assert_eq!(app.renderer.thumb_jobs_built, 2, "the changed profile's thumbnail is asked for again");
+    let (_, job) = take_job(&work);
+    assert_ne!(job.key, first, "under the new content's key");
 }

@@ -6,6 +6,7 @@
 //! library. A model is fetched only when the user presses Download and accepts its terms.
 
 use crate::i18n::{tr, tr_format};
+use craft::theme::TypeRole;
 use egui::RichText;
 use lightcraft_catalog::PhotoId;
 use lightcraft_engine::denoise::PhotoState;
@@ -329,7 +330,7 @@ pub fn detail_status(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, am
     let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let pad = crate::widgets::panel_margin(0.0, gap.row);
     let note = |ui: &mut egui::Ui, text: &str, color: egui::Color32| {
-        ui.add(egui::Label::new(RichText::new(crate::i18n::tr(text)).size(11.0).color(color)).wrap());
+        ui.add(egui::Label::new(RichText::new(crate::i18n::tr(text)).font(Tokens::role(ui, craft::theme::TypeRole::Caption)).color(color)).wrap());
     };
     match state {
         PhotoState::NotApplicable | PhotoState::Ready => {}
@@ -421,7 +422,7 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     let installing = downloads.iter().any(|d| d["id"] == "local-install" && d["state"].as_str() == Some("installing"));
     let can_install = runtime && app.services.pick_denoise_model.is_some();
     if install_button(ui, can_install, installing)
-        && let Some(path) = app.services.pick_denoise_model.as_mut().and_then(|f| f().into_iter().next())
+        && let Some(path) = app.services.pick_denoise_model.as_mut().and_then(|f| f(true).into_iter().next())
     {
         match app.session.execute("denoise.models.inspect", &json!({"path": path})) {
             Ok(info) => {
@@ -434,6 +435,7 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     if let Some(why) = &app.caches.denoise.rejected {
         hint(ui, t, why);
     }
+    manifest_help(ui, t);
     if all.is_empty() {
         hint(
             ui,
@@ -454,6 +456,41 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     }
     hint(ui, t, "Works on raw files from cameras with a standard (Bayer) sensor. Other files keep their normal noise reduction.");
     work_section(app, ui, t, &list);
+}
+
+const MANIFEST_EXAMPLE: &str = r#"{
+  "id": "my-bayer-model",
+  "name": "My Bayer model",
+  "version": "1",
+  "domain": "bayerToRgb",
+  "tile": 512,
+  "overlap": 64,
+  "gain": { "kind": "none" }
+}"#;
+
+#[cfg(test)]
+mod manifest_help_tests {
+    #[test]
+    fn copied_example_is_accepted_by_the_model_manifest_parser() {
+        let model = lightcraft_denoise::manifest::parse(super::MANIFEST_EXAMPLE.as_bytes()).unwrap();
+        assert_eq!(model.tile, 512);
+        assert_eq!(model.overlap, 64);
+    }
+}
+
+fn manifest_help(ui: &mut egui::Ui, t: &Tokens) {
+    let help = egui::CollapsingHeader::new(tr("Model manifest help")).id_salt("denoiseManifestHelp").show(ui, |ui| {
+        hint(ui, t, "Save denoise-model.json beside the ONNX file. This example describes the format; tile, overlap and gain must match your model. A manifest cannot make an incompatible ONNX model compatible.");
+        hint(ui, t, "Required: id, name, version, domain, tile, overlap and gain. Use a unique id of 1–64 lowercase letters, digits, dots, underscores or hyphens, starting with a letter or digit. Do not use builtin. name allows 1–80 characters; version allows 1–40.");
+        hint(ui, t, "domain must be bayerToRgb: packed Bayer input, RGB output. tile is the model's input size in packed cells: a multiple of 16 from 64 to 2048. overlap must be even, at least 16 and less than half of tile.");
+        hint(ui, t, "gain uses kind: none when output and input have the same scale. For matchMean, supply nominal (0.000001–1000000000000) and max_deviation (0–0.5). These values describe the model, not the desired denoising strength.");
+        hint(ui, t, "Optional: licence, source, sha256, sizeBytes and provenance. source must be an HTTPS address; sha256 is 64 lowercase hexadecimal digits; sizeBytes is the ONNX file size, up to 2 GiB. The JSON file may be at most 64 KiB.");
+        ui.label(RichText::new(MANIFEST_EXAMPLE).monospace());
+        if crate::button::Button::new("Copy JSON example").widget("denoise:copyManifestExample").show(ui).clicked() {
+            ui.ctx().copy_text(MANIFEST_EXAMPLE.to_owned());
+        }
+    });
+    register(ui, "denoise:manifestHelp", help.header_response.rect);
 }
 
 /// What the cache holds, its limit, and what is being made.
@@ -702,11 +739,12 @@ fn install_button(ui: &mut egui::Ui, enabled: bool, installing: bool) -> bool {
 }
 
 fn model_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, dl: Option<&Value>, can_run: bool) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let id = m["id"].as_str().unwrap_or("").to_string();
     let (installed, selected) = (m["installed"].as_bool() == Some(true), m["selected"].as_bool() == Some(true));
     let dl_state = if installed { None } else { dl.and_then(|d| d["state"].as_str()) };
     let host = if can_run { m["downloadHost"].as_str().unwrap_or("").to_string() } else { String::new() };
-    egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 3)).show(ui, |ui| {
+    egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, gap.tight as i8)).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
@@ -721,17 +759,17 @@ fn model_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, 
                         ui.label(RichText::new(tr("installed")).color(t.text_dim));
                     }
                 });
-                ui.label(RichText::new(licence_line(m)).font(t.font(11.5)).color(if m["licence"]["commercial"] == "yes" {
+                ui.label(RichText::new(licence_line(m)).font(Tokens::role(ui, TypeRole::Label)).color(if m["licence"]["commercial"] == "yes" {
                     t.text_dim
                 } else {
                     t.caution
                 }));
                 match m["accepted"]["selfTest"].as_object() {
                     Some(test) if test.get("ok").and_then(Value::as_bool) == Some(true) => {
-                        ui.label(RichText::new(tr("Tested and works on this computer")).font(t.font(11.5)).color(t.text_dim));
+                        ui.label(RichText::new(tr("Tested and works on this computer")).font(Tokens::role(ui, TypeRole::Label)).color(t.text_dim));
                     }
                     Some(_) => {
-                        ui.label(RichText::new(tr("Failed its last test")).font(t.font(11.5)).color(t.caution));
+                        ui.label(RichText::new(tr("Failed its last test")).font(Tokens::role(ui, TypeRole::Label)).color(t.caution));
                     }
                     None => {}
                 }
@@ -752,12 +790,14 @@ fn model_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, 
                     (Some("done" | "installing"), _) => {
                         ui.horizontal(|ui| {
                             crate::progress::spinner(ui, 12.0);
-                            ui.label(RichText::new(tr("Downloaded and checked. Installing…")).font(t.font(11.5)).color(t.text_dim));
+                            ui.label(
+                                RichText::new(tr("Downloaded and checked. Installing…")).font(Tokens::role(ui, TypeRole::Label)).color(t.text_dim),
+                            );
                         });
                     }
                     (Some("failed"), Some(d)) => {
                         let why = download_failure(d);
-                        ui.add(egui::Label::new(RichText::new(why).font(t.font(11.5)).color(t.caution)).wrap());
+                        ui.add(egui::Label::new(RichText::new(why).font(Tokens::role(ui, TypeRole::Label)).color(t.caution)).wrap());
                     }
                     _ => {}
                 }
@@ -804,8 +844,8 @@ fn model_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, 
                             if !host.is_empty() {
                                 let label = if dl_state == Some("failed") { "Try again" } else { "Download" };
                                 let tip = tr_format!(
-                                    "Shows the model's terms, then downloads {} from {host}, installs it and sets it as the default. Nothing else is sent.",
-                                    mb(m["sizeBytes"].as_u64()),
+                                    "Shows the model's terms, then downloads and installs {} from {host}. Nothing else is sent.",
+                                    mb(m["downloadSizeBytes"].as_u64()),
                                     host = host
                                 );
                                 let r = model_button(ui, &format!("denoise:download:{id}"), label).on_hover_text(tip);
@@ -828,7 +868,7 @@ fn open_download_dialog(app: &mut LightcraftApp, m: &Value) {
         "kind": "known",
         "domain": "denoise",
         "fileName": m["id"],
-        "sizeBytes": m["sizeBytes"],
+        "sizeBytes": m["downloadSizeBytes"],
         "model": m,
         "alreadyInstalled": false,
         "download": m["id"],
@@ -849,7 +889,10 @@ pub fn install(app: &mut LightcraftApp, info: &Value, accepted: bool) -> Result<
         (id.to_string(), app.run("denoise.models.download", json!({"id": id, "acknowledged": true})))
     } else {
         let path = info["path"].as_str().ok_or_else(|| tr("There is no model file to install").to_string())?;
-        ("local-install".into(), app.run("denoise.models.install", json!({"path": path, "acknowledged": true, "background": true})))
+        (
+            "local-install".into(),
+            app.run("denoise.models.install", json!({"path": path, "acknowledged": true, "background": true, "inspectedModel": &info["model"]})),
+        )
     };
     if r.is_ok() {
         app.caches.denoise.dl_watch.push(id);
@@ -940,10 +983,11 @@ pub(super) fn open_page(app: &mut LightcraftApp, url: &str) {
 /// why; otherwise the name/size, download host, licence and provenance, an optional page link,
 /// and the acceptance checkbox in `accepted`.
 pub fn model_dialog(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, info: &Value, accepted: &mut bool) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let kind = info["kind"].as_str().unwrap_or("unsupported");
     let file = info["fileName"].as_str().unwrap_or("");
     if kind == "unsupported" {
-        ui.label(RichText::new(tr("This file cannot be used yet")).font(t.semibold(13.5)).color(t.caution));
+        ui.label(RichText::new(tr("This file cannot be used yet")).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.caution));
         ui.add(
             egui::Label::new(
                 RichText::new(sentence(tr(info["reason"].as_str().unwrap_or("It is not a denoise model LightCraft understands"))))
@@ -956,16 +1000,36 @@ pub fn model_dialog(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, info
     }
     let m = &info["model"];
     ui.horizontal(|ui| {
-        ui.label(RichText::new(m["name"].as_str().unwrap_or(file)).font(t.semibold(14.0)).color(t.text));
+        ui.label(RichText::new(m["name"].as_str().unwrap_or(file)).font(Tokens::role(ui, TypeRole::Title)).color(t.text));
         ui.label(RichText::new(mb(info["sizeBytes"].as_u64())).color(t.text_dim));
     });
     if info["alreadyInstalled"] == true {
         ui.label(RichText::new(tr("Already installed. Remove it before installing a replacement.")).color(t.text_dim));
     }
+    if info["ignoredManifest"] == true {
+        hint(
+            ui,
+            t,
+            "The adjacent denoise-model.json was ignored because it is unreadable or does not describe this model file. The catalog model and its terms are shown here.",
+        );
+    }
+    let catalog = &info["catalogIdentity"];
+    if let (Some(id), Some(version), Some(catalog_id), Some(catalog_version)) =
+        (m["id"].as_str(), m["version"].as_str(), catalog["id"].as_str(), catalog["version"].as_str())
+    {
+        let message = tr_format!(
+            "The adjacent manifest installs {id} ({version}). To restore {catalog_id} ({catalog_version}), import the ONNX from a folder without that manifest.",
+            id = id,
+            version = version,
+            catalog_id = catalog_id,
+            catalog_version = catalog_version
+        );
+        ui.add(egui::Label::new(RichText::new(message).color(t.text_label)).wrap());
+    }
     let download = info["download"].is_string();
     if download {
         let host = info["host"].as_str().unwrap_or("its own repository");
-        let after = if info["domain"] == "denoise" { "sets it as the default for AI Denoise" } else { "makes AI Denoise available" };
+        let after = if info["domain"] == "denoise" { "keeping your current default if set" } else { "makes AI Denoise available" };
         ui.add(
             egui::Label::new(
                 RichText::new(tr_format!(
@@ -981,7 +1045,7 @@ pub fn model_dialog(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, info
         hint(ui, t, "Installs this model and sets it as the default for AI Denoise.");
     }
     let commercial = m["licence"]["commercial"].as_str().unwrap_or("unknown");
-    ui.label(RichText::new(licence_line(m)).font(t.semibold(12.5)).color(if commercial == "yes" { t.text } else { t.caution }));
+    ui.label(RichText::new(licence_line(m)).font(Tokens::role(ui, TypeRole::BodyStrong)).color(if commercial == "yes" { t.text } else { t.caution }));
     let notice = m["licence"]["notice"].as_str().unwrap_or("");
     if !notice.is_empty() {
         ui.add(egui::Label::new(RichText::new(notice).color(t.text_label)).wrap());
@@ -991,10 +1055,15 @@ pub fn model_dialog(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, info
         ui.add(egui::Label::new(RichText::new(tr_format!("Trained on: {provenance}", provenance = provenance)).color(t.text_dim)).wrap());
     }
     if kind == "draft" {
-        ui.add_space(2.0);
+        ui.add_space(gap.tight);
         ui.label(RichText::new(tr("LightCraft does not know this model, so it assumed:")).color(t.text_label));
         for a in info["assumptions"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-            ui.add(egui::Label::new(RichText::new(tr_format!("•  {assumption}", assumption = tr(a))).font(t.font(12.0)).color(t.text_dim)).wrap());
+            ui.add(
+                egui::Label::new(
+                    RichText::new(tr_format!("•  {assumption}", assumption = tr(a))).font(Tokens::role(ui, TypeRole::Body)).color(t.text_dim),
+                )
+                .wrap(),
+            );
         }
     }
     if let Some(url) = m["source"].as_str().or(m["licence"]["url"].as_str()) {
@@ -1004,19 +1073,45 @@ pub fn model_dialog(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, info
             open_page(app, url);
         }
     }
-    ui.add_space(4.0);
+    ui.add_space(gap.row);
     check(ui, "denoiseModel.accept", accepted, "I have read these terms and accept them for my own use");
     let closing = if download {
         "Nothing is fetched until you accept. The model is kept on this computer only; LightCraft never uploads or shares it."
     } else {
         "The model is kept on this computer only. LightCraft never uploads or shares it."
     };
-    ui.label(RichText::new(tr(closing)).font(t.font(11.5)).color(t.text_dim));
+    ui.label(RichText::new(tr(closing)).font(Tokens::role(ui, TypeRole::Label)).color(t.text_dim));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn consent_shows_both_identities_when_a_sidecar_overrides_the_catalog() {
+        use crate::headless::Headless;
+        use crate::state::Dialog;
+
+        let custom_id = "my-custom-rawnind-bayer-with-a-separate-identity-for-old-edits";
+        let info = json!({
+            "kind": "model", "domain": "denoise", "fileName": "model.onnx",
+            "model": {"name": "RawNIND UtNet2 (Bayer)", "id": custom_id, "version": "custom-1", "licence": {"name": "CC-BY-4.0"}},
+            "catalogIdentity": {"id": "rawnind-bayer", "version": "1.0"},
+        });
+        let describes_restore = |text: &str| text.contains(custom_id) && text.contains("rawnind-bayer (1.0)") && text.contains("To restore");
+        for size in [[760.0, 520.0], [1040.0, 720.0]] {
+            let app = LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
+            let mut h = Headless::new(app, size, 1.0);
+            h.view.ctx.enable_accesskit();
+            h.app.ui.dialog = Some(Dialog::DenoiseModel { info: info.clone(), accepted: false });
+            h.step();
+            h.step();
+            assert!(h.painted_text().iter().any(|text| describes_restore(text)));
+            let tree = h.view.accesskit.as_ref().expect("consent accessibility tree");
+            assert!(tree.nodes.iter().any(|(_, node)| [node.value(), node.label()].into_iter().flatten().any(describes_restore)));
+            assert!(h.app.widgets.iter().any(|(id, _)| id == "check:denoiseModel.accept"));
+        }
+    }
 
     #[test]
     fn a_download_failure_without_a_reason_is_said_in_the_ui_language() {

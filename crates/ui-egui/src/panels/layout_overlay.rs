@@ -9,6 +9,7 @@
 //! be read says so at the canvas' bottom left. Graphics larger than [`MAX_SIDE`] are scaled down
 //! once, premultiplied so transparent edges stay clean.
 
+use craft::theme::TypeRole;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use egui::{Color32, Rect, pos2, vec2};
@@ -160,12 +161,11 @@ pub fn draw(app: &LightcraftApp, p: &egui::Painter, photo: Rect) {
 
 /// Why the layout image isn't shown, at the canvas' bottom left.
 fn note(p: &egui::Painter, why: &str) {
-    let t = Tokens::get(p.ctx());
     let canvas = p.clip_rect();
     let lines = [crate::i18n::tr("The layout image can't be shown"), why];
     let mut y = canvas.bottom() - 14.0;
     for (i, l) in lines.iter().enumerate().rev() {
-        let font = if i == 0 { t.semibold(13.0) } else { t.font(12.0) };
+        let font = Tokens::role_ctx(p.ctx(), if i == 0 { TypeRole::BodyStrong } else { TypeRole::Body });
         let g = p.layout_no_wrap(l.to_string(), font, Color32::WHITE);
         y -= g.size().y;
         let at = pos2(canvas.left() + 14.0, y);
