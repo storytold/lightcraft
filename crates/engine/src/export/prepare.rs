@@ -74,11 +74,17 @@ struct RenderWork {
 
 impl RenderWork {
     /// Return the encoder with its rendered pixels so a batch can release its GPU slot.
-    fn render(self, file_name: String) -> Result<impl FnOnce() -> Result<Exported, String>, String> {
+    /// `before_develop` runs after the source is loaded and right before the develop step
+    /// ([`crate::media::RenderJob::run_staged`]).
+    fn render(
+        self,
+        file_name: String,
+        before_develop: &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<impl FnOnce() -> Result<Exported, String> + use<>, String> {
         let RenderWork { mut job, hdr_job, meta, opts, locations_unknown } = self;
         job.request.omit_deep_preview = hdr_job.is_none();
         let deep_only = job.request.deep_only();
-        let result = job.run();
+        let result = job.run_staged(before_develop);
         let r = result.rendered?;
         let gpu_fallback = result.gpu_fallback;
         let (width, height) = if deep_only {
@@ -456,9 +462,12 @@ impl PreparedExport {
             && lightcraft_gpu::will_try(&w.job.settings, &w.job.request))
     }
 
-    pub(super) fn render_for_batch(self) -> Result<impl FnOnce() -> Result<Exported, String>, String> {
+    pub(super) fn render_for_batch(
+        self,
+        before_develop: &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<impl FnOnce() -> Result<Exported, String> + use<>, String> {
         let Work::Render(w) = self.work else { return Err("only a rendered export can be staged for encoding".into()) };
-        w.render(self.file_name)
+        w.render(self.file_name, before_develop)
     }
 
     /// The finished pixels for a desktop clipboard. No encoded file, sidecar or metadata
@@ -511,7 +520,7 @@ impl PreparedExport {
     pub fn run(self) -> Result<Exported, String> {
         let file_name = self.file_name;
         match self.work {
-            Work::Render(w) => w.render(file_name)?(),
+            Work::Render(w) => w.render(file_name, &mut || Ok(()))?(),
             Work::File { path, read, packet, dng, quality, lossy_edge, label, size, remove_location, locations_unknown } => {
                 let bytes = match &read {
                     Some(r) => r(&path)?,

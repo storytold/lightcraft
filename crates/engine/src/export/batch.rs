@@ -20,7 +20,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// Several photos render side by side ([`export_parallelism`], within the memory of
 /// [`crate::memory::export_gate`]), so one photo's decode, encode or GPU wait overlaps another's
 /// render (issue #496). A batch of 16-bit or linear float photos that the GPU will all attempt
-/// reserves one render slot beside its encoder lanes (issue #6331); the others use whole-photo lanes. Paths, writes, results and `progress` still follow the batch order, and the files
+/// reserves one render slot, held only while a photo develops, beside its encoder lanes (issue #6331);
+/// the others use whole-photo lanes. Paths, writes, results and `progress` still follow the batch order, and the files
 /// are the same as one at a time.
 pub fn run_batch(
     items: Vec<PreparedExport>,
@@ -134,7 +135,7 @@ fn run_gated(item: PreparedExport, stages: Option<&Stages>) -> Result<Exported, 
     let what = format!("exporting {}", item.file_name);
     crate::guard::catch(&what, || {
         if let Some(stages) = stages {
-            stages.run(export_gate(), item.weight, || item.render_for_batch())
+            stages.run(export_gate(), item.weight, |before_develop| item.render_for_batch(before_develop))
         } else {
             let _memory = export_gate().acquire(item.weight);
             item.run()
@@ -156,25 +157,37 @@ impl Stages {
         Self { render: WorkGate::new(1), encode: WorkGate::new(encoders), stop: AtomicBool::new(false), gpu: lightcraft_gpu::available }
     }
 
-    fn run<T, F>(&self, memory: &WorkGate, weight: usize, render: impl FnOnce() -> Result<F, String>) -> Result<T, String>
+    /// Hold the render slot, when the GPU is in use, until it is waiting for an encoder.
+    /// `render` gets a callback to run right before it develops, once its source is loaded: that
+    /// takes the slot, so the decodes of the photos in a batch overlap and only the develop step
+    /// is one at a time. A photo that stops using the GPU while it waits for the slot goes on.
+    fn run<T, F>(
+        &self,
+        memory: &WorkGate,
+        weight: usize,
+        render: impl FnOnce(&mut dyn FnMut() -> Result<(), String>) -> Result<F, String>,
+    ) -> Result<T, String>
     where
         F: FnOnce() -> Result<T, String>,
     {
         let stopped = || "export batch stopped".to_string();
-        // Checked again after the wait: the GPU may have stopped while this photo queued.
-        let mut rendering = None;
-        if (self.gpu)() {
-            rendering = Some(self.render.acquire_unless(1, &self.stop).ok_or_else(stopped)?);
-            if !(self.gpu)() {
-                rendering = None;
-            }
-        }
-        // Take the render slot before reserving memory so photos waiting to render
-        // leave the memory available. Encoders already have all their permits.
+        // Memory first: the decode needs it. Photos waiting for the render slot hold only their
+        // own reservation, which the memory gate already bounds.
         let _memory = memory.acquire_unless(weight, &self.stop).ok_or_else(stopped)?;
-        let encode = render()?;
+        let mut rendering = None;
+        let encode = render(&mut || {
+            // Checked again after the wait: the GPU may have stopped while this photo queued.
+            if (self.gpu)() {
+                let slot = self.render.acquire_until(1, || self.stop.load(Ordering::Relaxed) || !(self.gpu)());
+                if slot.is_none() && self.stop.load(Ordering::Relaxed) {
+                    return Err(stopped());
+                }
+                rendering = slot.filter(|_| (self.gpu)());
+            }
+            Ok(())
+        })?;
         // Keep the render slot until the pixels can go straight to an encoder. Thus at
-        // most one photo is rendering or holding pixels waiting for an encoder (while the GPU is in use).
+        // most one photo is developing or holding pixels waiting for an encoder (while the GPU is in use).
         let _encoding = self.encode.acquire_unless(1, &self.stop).ok_or_else(stopped)?;
         drop(rendering);
         encode()
@@ -307,7 +320,8 @@ mod tests {
                 let rendering = rendering.clone();
                 scope.spawn(move || {
                     stages
-                        .run(memory, 1, || {
+                        .run(memory, 1, |develop| {
+                            develop()?;
                             rendering.send(stages.render.usage().0).unwrap();
                             // both photos are inside `render` before either goes on
                             rx.recv().map_err(|e| e.to_string())?;
@@ -328,6 +342,90 @@ mod tests {
     }
 
     #[test]
+    fn photos_load_side_by_side_and_develop_one_at_a_time() {
+        let stages = &with_gpu(2);
+        let memory = &WorkGate::new(2);
+        std::thread::scope(|scope| {
+            let (loading, loaded) = channel();
+            let (developing, developed) = channel();
+            let mut release = Vec::new();
+            for _ in 0..2 {
+                let (tx, rx) = channel();
+                release.push(tx);
+                let (loading, developing) = (loading.clone(), developing.clone());
+                scope.spawn(move || {
+                    stages
+                        .run(memory, 1, |develop| {
+                            // the source is loaded before the render slot is taken
+                            loading.send(stages.render.usage().0).unwrap();
+                            rx.recv().map_err(|e| e.to_string())?;
+                            develop()?;
+                            developing.send(stages.render.usage().0).unwrap();
+                            Ok(|| Ok(()))
+                        })
+                        .unwrap();
+                });
+            }
+            let timeout = Duration::from_secs(60);
+            // both photos are loading at once, neither holds the slot
+            for _ in 0..2 {
+                assert_eq!(loaded.recv_timeout(timeout).unwrap(), 0);
+            }
+            for tx in release {
+                tx.send(()).unwrap();
+            }
+            for _ in 0..2 {
+                assert_eq!(developed.recv_timeout(timeout).unwrap(), 1, "the slot is held while developing");
+            }
+        });
+        assert_eq!((stages.render.usage().0, stages.encode.usage().0, memory.usage().0), (0, 0, 0));
+    }
+
+    #[test]
+    fn a_photo_waiting_for_the_render_slot_goes_on_when_the_gpu_stops() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static GPU_UP: AtomicBool = AtomicBool::new(true);
+        let stages = &Stages { gpu: || GPU_UP.load(Ordering::Relaxed), ..Stages::new(2) };
+        let memory = &WorkGate::new(2);
+        std::thread::scope(|scope| {
+            let (holding, held) = channel();
+            let (finish_first, first_may_finish) = channel::<()>();
+            scope.spawn(move || {
+                stages
+                    .run(memory, 1, |develop| {
+                        develop()?;
+                        holding.send(()).unwrap();
+                        first_may_finish.recv().map_err(|e| e.to_string())?;
+                        Ok(|| Ok(()))
+                    })
+                    .unwrap();
+            });
+            let timeout = Duration::from_secs(60);
+            held.recv_timeout(timeout).unwrap();
+            let (waiting, waited) = channel();
+            let (second_done, second) = channel();
+            scope.spawn(move || {
+                stages
+                    .run(memory, 1, |develop| {
+                        waiting.send(()).unwrap();
+                        develop()?;
+                        second_done.send(()).unwrap();
+                        Ok(|| Ok(()))
+                    })
+                    .unwrap();
+            });
+            waited.recv_timeout(timeout).unwrap();
+            assert!(second.recv_timeout(Duration::from_millis(200)).is_err(), "it waits while the GPU is in use");
+            GPU_UP.store(false, Ordering::Relaxed);
+            // the first photo still holds the slot, and the second does not wait for it
+            second.recv_timeout(timeout).unwrap();
+            assert_eq!(stages.render.usage().0, 1);
+            finish_first.send(()).unwrap();
+        });
+        assert_eq!((stages.render.usage().0, stages.encode.usage().0, memory.usage().0), (0, 0, 0));
+    }
+
+    #[test]
     fn another_photo_renders_while_all_encoders_hold_their_pixels() {
         for encoders in [1, 2] {
             let stages = &with_gpu(encoders);
@@ -341,7 +439,8 @@ mod tests {
                     let encoding = encoding.clone();
                     scope.spawn(move || {
                         stages
-                            .run(memory, 1, || {
+                            .run(memory, 1, |develop| {
+                                develop()?;
                                 Ok(move || {
                                     encoding.send(()).unwrap();
                                     rx.recv().map_err(|e| e.to_string())
@@ -357,7 +456,8 @@ mod tests {
                 }
                 let (rendering, rendered) = channel();
                 let extra = scope.spawn(move || {
-                    stages.run(memory, 1, || {
+                    stages.run(memory, 1, |develop| {
+                        develop()?;
                         rendering.send((memory.usage().0, stages.encode.usage().0)).unwrap();
                         Ok(|| Ok(()))
                     })
@@ -381,7 +481,8 @@ mod tests {
             let (rendering, rendered) = channel();
             let (finished, done) = channel();
             scope.spawn(move || {
-                let result = stages.run(memory, 1, || {
+                let result = stages.run(memory, 1, |develop| {
+                    develop()?;
                     rendering.send(()).unwrap();
                     Ok(|| Ok(()))
                 });
@@ -399,11 +500,16 @@ mod tests {
     fn stage_errors_and_panics_release_the_slots_and_memory() {
         let stages = with_gpu(1);
         let memory = WorkGate::new(1);
-        let result = stages.run(&memory, 1, || Err::<fn() -> Result<(), String>, _>("render failed".into()));
+        let result = stages.run(&memory, 1, |_| Err::<fn() -> Result<(), String>, _>("render failed".into()));
         assert_eq!(result.unwrap_err(), "render failed");
         assert_eq!((stages.render.usage().0, memory.usage().0), (0, 0));
 
-        let result = crate::guard::catch("encoding", || stages.run(&memory, 1, || Ok(|| -> Result<(), String> { panic!("encoding panicked") })));
+        let result = crate::guard::catch("encoding", || {
+            stages.run(&memory, 1, |develop| {
+                develop()?;
+                Ok(|| -> Result<(), String> { panic!("encoding panicked") })
+            })
+        });
         assert!(result.unwrap_err().contains("encoding panicked"));
         assert_eq!((stages.render.usage().0, stages.encode.usage().0, memory.usage().0), (0, 0, 0));
     }

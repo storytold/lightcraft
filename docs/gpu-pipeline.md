@@ -268,6 +268,8 @@ walks the drive.
   Its dimensions come from the deep image. Preview requests and HDR checks still get the 8-bit image.
   For batches of these SDR exports, one photo can render while earlier photos encode. The batch
   holds each photo's memory reservation through encoding and admits at most one extra render.
+  Source decoding, denoising and AI Defringe stay in parallel across the batch's lanes: a photo takes
+  the single render slot only for the develop step, after its source is loaded.
   A batch takes this path only when the GPU will attempt every photo; one with a device-profile
   soft proof or a Fill spot keeps the whole-photo lanes, so its CPU renders still run side by side.
   If the GPU stops in the middle of a staged batch, the remaining photos no longer wait for the
