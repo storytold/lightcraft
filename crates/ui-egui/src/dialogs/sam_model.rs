@@ -115,7 +115,7 @@ pub(super) fn sam_model_body(app: &mut LightcraftApp, ui: &mut egui::Ui, error: 
     }
     let seg = &app.session.segmenter;
     if d.running {
-        ui.add_space(4.0);
+        ui.add_space(craft::ui::runtime::env::Env::of(ui).tokens.space.gap.row);
         if sam_download(ui, &d) {
             app.session.segmenter.cancel_download();
         }

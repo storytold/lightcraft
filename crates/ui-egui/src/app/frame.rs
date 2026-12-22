@@ -26,10 +26,15 @@ impl LightcraftApp {
             // File → Add from Device lists cards scanned in the background: show hot-plugs
             let repaint = ctx.clone();
             lightcraft_engine::devices::on_change(move || repaint.request_repaint());
+            // Task starts, cancellations and completions wake the main window even if it is idle.
+            let repaint = ctx.clone();
+            self.session.activity.set_wake(move || repaint.request_repaint_of(egui::ViewportId::ROOT));
             // "is the original there?" (grid, Info panel, Missing Photos) answers from a cache a
             // worker fills: a sleeping NAS or a dropped share never stalls a frame
             let repaint = ctx.clone();
             self.session.media.availability.run_in_background(std::sync::Arc::new(move || repaint.request_repaint()));
+            let repaint = ctx.clone();
+            self.session.media.smart_availability.run_in_background(std::sync::Arc::new(move || repaint.request_repaint()));
             self.styled = true;
             self.font_language = self.ui.language;
         } else if self.font_language != self.ui.language {
@@ -78,10 +83,12 @@ impl LightcraftApp {
         self.background_prep(ctx);
         panels::notices::logic(self, ctx);
         // closing the window (or Quit) with changes only in memory: retry, else ask first
-        if ctx.input(|i| i.viewport().close_requested()) && !panels::notices::may_close(self) {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.may_close_after_saving_edits(ctx) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
         let now = self.tick_now();
+        // Commands can arrive before the first task poll. They must write to this host's context.
+        self.tasks.repaint = Some(ctx.clone());
         self.drain_control(ctx);
         // a panel shown since Hide All Panels drops its snapshot (commands do it as they run)
         self.ui.forget_hidden_panels_once_shown();
@@ -89,7 +96,13 @@ impl LightcraftApp {
         if self.queued_input_needs_repaint() {
             ctx.request_repaint();
         }
+        self.ui.scope_region = self.ui.scope_region.for_session(&self.session);
+        if self.ui.right != crate::state::RightPanel::Edit || self.ui.fullscreen || self.ui.scopes.is_empty() {
+            self.ui.scope_region.selecting = false;
+        }
         self.renderer.measure_scope = self.ui.scopes.front();
+        self.renderer.measure_lab = self.ui.histogram && self.ui.histogram_mode == crate::state::HistogramMode::Lab;
+        self.renderer.scope_region = self.ui.scope_region;
         self.renderer.poll(ctx, &mut self.session);
         merge::poll(self, ctx);
         import::poll_scan(self, ctx);
@@ -105,7 +118,7 @@ impl LightcraftApp {
         lightroom_import::tick(self, ctx);
         recheck::tick(self);
         tasks::poll(self, ctx);
-        // after the poll: a lookup that just finished is cleared, so photos queued meanwhile are looked up now
+        // Apply the previous lens lookup batch before scheduling the next one.
         crate::lens_db::tick(self);
         updates_ui::tick(self, ctx);
         self.tick_preview_builds(ctx);
@@ -118,6 +131,7 @@ impl LightcraftApp {
         self.prep_index_wake(ctx, now);
         panels::aidefringe::pump_background(self, ctx, now);
         panels::faces::pump_background(self, ctx, now);
+        panels::locations::pump(self, ctx, now);
         focus_scan::pump(self, ctx, now);
         // auto import: list the watched folder every few seconds (on a worker thread: it may be on
         // a network share), then import what's new like any import (also on a worker thread)
@@ -143,7 +157,7 @@ impl LightcraftApp {
                     if app.session.import_defaults.auto_folder.as_ref() != Some(&folder) {
                         return;
                     }
-                    let listing = match listing {
+                    let mut listing = match listing {
                         Ok(l) => {
                             if app.ui.auto_import_error.as_ref().is_some_and(|(f, _)| *f == folder) {
                                 app.ui.auto_import_error = None;
@@ -169,6 +183,7 @@ impl LightcraftApp {
                     if import::running(app) || app.sync.is_some() || app.sync_run.is_some() || app.lightroom.is_some() {
                         return;
                     }
+                    app.auto_import_retries.filter(&mut listing, &app.session, app.tick_now());
                     let p = serde_json::json!({"listing": listing, "start": false});
                     let Ok(r) = app.session.execute("library.autoImportScan", &p) else { return };
                     let Some(mut params) = r.get("import").cloned().filter(|_| app.import.is_none()) else { return };
@@ -263,7 +278,7 @@ impl LightcraftApp {
     /// `synthetic`, needs the next visible frame even when an earlier stall left the synthetic
     /// queue empty.
     pub(crate) fn queued_input_needs_repaint(&self) -> bool {
-        !self.synthetic.is_empty() || self.pointer_cleanup
+        !self.synthetic.is_empty() || !self.after_folder_shortcut.is_empty() || self.pointer_cleanup
     }
 
     /// Input, layout and setup for a known UI phase: at most once per host frame, and never from a
@@ -273,6 +288,7 @@ impl LightcraftApp {
         if ctx.current_pass_index() != 0 {
             return;
         }
+        self.folder_shortcut_prefix_len = None;
         // A prompt owns the keyboard and focus. A notice may have been added by this frame's logic
         // after `raw_input_hook`; capture its Tab/Enter/Space/Escape and drop everything else
         // before any panel, focused control or shortcut reads the input. A new prompt gets a
@@ -293,6 +309,7 @@ impl LightcraftApp {
         self.last_time = t;
         panels::denoise::pump_ui_input(self, ctx, now);
         panels::faces::pump_ui_input(self, ctx, now);
+        self.pace_previews(ctx);
         // A prompt or the blocking library window owns the library too: files dropped while either
         // is up wait in the queue and are imported on the first UI pass after it goes away, never
         // behind it. With no library open the window's `hold_dropped` path still takes the photos
@@ -314,6 +331,8 @@ impl LightcraftApp {
         if self.fonts_ready && !updates_ui::blocks_input(self) {
             shortcuts::handle(self, ctx);
         }
+        // the side buttons' presses are for this pass's shortcuts only: a second pass in the frame must not step again
+        self.side_button_presses.clear();
         panels::edit::color_frame_begin(self, ctx);
     }
 
@@ -351,9 +370,20 @@ impl LightcraftApp {
         // (the first library shown takes the place of none: nothing was searching another one)
         if self.shown_library.is_some() {
             crate::find_similar::library_changed(self);
+            // the aspect ratios picked per photo are of the other library's photos, which share ids with these
+            self.ui.crop_aspect_picked.clear();
+            // The control queue may have already set an area on the new library.
+            self.ui.scope_region = self.ui.scope_region.for_session(&self.session);
+            self.renderer.scope_region = self.ui.scope_region;
             self.ui.second_follow = crate::state::SecondFollow::Normal;
+            self.ui.second_compare = None;
+            self.cancel_stale_second_photo(generation);
         }
         self.shown_library = Some(generation);
+        // an edit still recorded names photos of the library that was left (their ids are local to
+        // it): it is dropped, never run against this one
+        drop(crate::text_field::take_all(ctx));
+        self.edit_saves_refused.1.clear();
         if let Some(l) = self.session.library.as_ref().filter(|l| l.on_disk) {
             let path = l.dir.to_string_lossy().into_owned();
             panels::settings::remember_library(&mut self.ui.settings.recent_libraries, &path);
@@ -402,25 +432,46 @@ impl LightcraftApp {
     }
 
     pub(super) fn presentation_snapshot(&mut self, ctx: &egui::Context) -> Snapshot {
+        // The host applies completions on its next tick, even if the disappearing field was
+        // the only thing that needed another frame.
+        if crate::text_field::has_left_behind(ctx) {
+            ctx.request_repaint();
+        }
         Snapshot {
             widgets: std::mem::take(&mut self.next_widgets),
             hits: std::mem::take(&mut self.next_widget_hits),
             image: self.image_rect,
             ui_time: ctx.input(|i| i.time),
             hidden: ctx.input(|i| i.viewport().visible() == Some(false)),
+            viewport: ctx.viewport_id(),
+            text_pass: ctx.cumulative_pass_nr(),
             gestures: self.completion_gestures(ctx, self.layout_epoch.wrapping_add(1), self.ui_passes.wrapping_add(1)),
             notice: panels::notices::capture_completion(self),
             library: panels::library_problem::capture_completion(self),
+            client_edits: false,
+            client_pastes: 0,
         }
     }
     pub(super) fn apply_ui_completion(&mut self, ctx: &egui::Context, body: Snapshot) {
         self.widgets = body.widgets;
         self.widget_hits = body.hits;
         self.image_rect = body.image;
+        let left = crate::text_field::take_left_behind(ctx, body.viewport, body.text_pass);
+        if !self.text_save_library_changed()
+            && let Err(e) = self.run_saves(ctx, left)
+        {
+            self.toast_error(ctx, e);
+        }
+        if self.edit_saves_refused.0 < body.text_pass && !crate::text_field::any_unfinished(ctx, body.viewport) {
+            self.edit_saves_refused.1.clear();
+        }
         // a frame without the loupe (grid, Compare, Survey, slideshow…) ends the loupe's step timing
         self.loupe_timing.end_frame(body.ui_time);
+        // Age thumbnail requests once the host accepts a drawn frame. Hidden logic ticks do not age them.
+        self.renderer.frame_drawn();
         panels::notices::apply_completion(self, body.notice);
         panels::library_problem::apply_completion(self, body.library);
+        self.client_pastes_asked = self.client_pastes_asked.saturating_add(body.client_pastes);
         self.ui_passes = body.gestures.passes;
         self.layout_epoch = body.gestures.epoch;
         if body.gestures.pastes.is_none() {
@@ -435,6 +486,79 @@ impl LightcraftApp {
             // nothing else may ask for the frame that applies its cancellation.
             ctx.request_repaint();
         }
+    }
+
+    /// Save the text edits under way, whether their fields are drawn or not: the window is closing
+    /// (or Quit was chosen), before the question about unsaved changes, which they may add to; or a
+    /// change is about to move what other boxes were typed for (Remove on a text overlay).
+    /// A save the engine refuses is an `Err` with its message, and the caller stops: the fields
+    /// still hold their text and record the saves again. Offered again unchanged, once the error
+    /// was shown, that text is given up (`Ok`): the person asked to leave twice.
+    pub fn save_unfinished_edits(&mut self, ctx: &egui::Context) -> Result<(), String> {
+        let saves = crate::text_field::take_all(ctx);
+        // (the same text offered again, after the error was shown: the person asked to leave twice;
+        // text put right or typed since is a new edit and is saved)
+        let refused = std::mem::take(&mut self.edit_saves_refused).1;
+        if self.text_save_library_changed() || (!saves.is_empty() && refused == saves) {
+            return Ok(());
+        }
+        let saved = self.run_saves(ctx, saves.clone());
+        if saved.is_err() {
+            self.edit_saves_refused = (ctx.cumulative_pass_nr(), saves);
+        }
+        saved
+    }
+
+    fn text_save_library_changed(&self) -> bool {
+        self.shown_library.is_some_and(|generation| generation != self.session.library_generation())
+    }
+
+    /// The one way to the question "may the app close now?", for the window's close button and
+    /// the menu bar's Quit alike: the edits under way are saved first (they may be the change the
+    /// unsaved-changes question is about), then [`panels::notices::may_close`] asks. A save the
+    /// engine refuses keeps the app open with the error shown. `false`: stay open.
+    pub fn may_close_after_saving_edits(&mut self, ctx: &egui::Context) -> bool {
+        match self.save_unfinished_edits(ctx) {
+            Ok(()) => panels::notices::may_close(self),
+            Err(e) => {
+                self.toast_error(ctx, e);
+                false
+            }
+        }
+    }
+
+    /// [`Self::save_unfinished_edits`] where no frame is at hand: before a library closes (Open
+    /// Library, New Library), whose photos the text was typed for.
+    pub(crate) fn save_edits_before_library_closes(&mut self) -> Result<(), String> {
+        match self.egui_ctx.clone() {
+            Some(ctx) => self.save_unfinished_edits(&ctx),
+            None => Ok(()),
+        }
+    }
+
+    /// Run the saves fields declared ([`crate::text_field::Save`]), all of them; the first
+    /// refusal's message is the `Err`. A text overlay's save whose list changed while it was
+    /// typed in is not run (it would bring back a removed overlay or overwrite another one); that
+    /// is an `Err` too, so the person is told the text was not saved.
+    fn run_saves(&mut self, ctx: &egui::Context, saves: Vec<crate::text_field::Save>) -> Result<(), String> {
+        if saves.is_empty() {
+            return Ok(());
+        }
+        let mut refused = Ok(());
+        let total = saves.len();
+        let saves: Vec<_> =
+            saves.into_iter().filter(|save| save.overlay_texts.as_ref().is_none_or(|texts| *texts == self.session.slide_overlays.texts)).collect();
+        let dropped = total - saves.len();
+        for save in saves {
+            if let Err(e) = self.run(save.command, save.params) {
+                refused = refused.and(Err(e));
+            }
+        }
+        if dropped > 0 {
+            refused = refused.and(Err(crate::i18n::tr("The text overlay changed while it was being typed in; the text was not saved").to_string()));
+        }
+        ctx.request_repaint();
+        refused
     }
 
     /// Presentation only: the window's panels, dialogs and overlays.
@@ -510,8 +634,8 @@ impl LightcraftApp {
                 .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
                 .show(background, |ui| if self.ui.slideshow.is_some() { panels::slideshow::show(self, ui) } else { panels::detail::show(self, ui) });
             panels::second::show(self, &ctx);
-            panels::dialogs::show_root(self, ui, notice_blocks);
             updates_ui::show(self, &ctx);
+            panels::dialogs::show_root(self, ui, notice_blocks);
             panels::library_problem::show(self, &ctx, notice_blocks);
             // (the prompt last, above every other modal of the pass)
             if notice_blocks {
@@ -521,6 +645,7 @@ impl LightcraftApp {
             if notice_blocks {
                 panels::notices::hide_background_pointer(&ctx);
             }
+            crate::library_open::show(self, &ctx);
             panels::toast(self, &ctx);
             drop_overlay::show(self, &ctx);
             if notice_blocks {
@@ -540,8 +665,8 @@ impl LightcraftApp {
         super::shell::show(self, background);
         self.lights_out(&ctx);
         panels::second::show(self, &ctx);
-        panels::dialogs::show_root(self, ui, notice_blocks);
         updates_ui::show(self, &ctx);
+        panels::dialogs::show_root(self, ui, notice_blocks);
         panels::library_problem::show(self, &ctx, notice_blocks);
         // The prompt is shown after every other modal of the pass: the framework makes the last modal shown the one
         // that takes the window's hits, and the prompt stands above whatever dialog it covers.
@@ -564,12 +689,13 @@ impl LightcraftApp {
             panels::left::section_drag_feedback(self, &ctx);
             panels::keyword_list::drag_feedback(self, &ctx);
         }
+        crate::library_open::show(self, &ctx);
         panels::toast(self, &ctx);
         drop_overlay::show(self, &ctx);
         // AppKit moves the window on a drag anywhere in the title-bar band unless the window isn't
         // movable: it stops being movable while the pointer is on a bar control or a panel over it
         #[cfg(target_os = "macos")]
-        craft_window::title_bar::sync_movable(&ctx, &mut self.window_movable);
+        crate::title_bar::sync_movable(&ctx, &mut self.window_movable);
         if notice_blocks {
             // Keep the real press/release state for the next pass: an ordinary click spans host
             // frames, and resetting it above must only hide it from this pass's dialogs.

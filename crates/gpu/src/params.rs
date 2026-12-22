@@ -81,6 +81,8 @@ const FIELDS: &[(&str, usize)] = &[
     ("VIG_POWER", 1),
     ("VIG_HL", 1),
     ("VIG_STYLE", 1),
+    // darken only up to SDR white, keeping the excess (`Vig::keep_headroom`: an HDR render with an SDR-only profile)
+    ("VIG_KEEP", 1),
     // the window's offset in the whole output and the whole output's size (pixels)
     ("VIG_VIEW", 4),
     ("GRAIN", 1),
@@ -108,8 +110,15 @@ const FIELDS: &[(&str, usize)] = &[
     ("LUT_OFF", 1),
     ("LUT_N", 1),
     ("LUT_AMT", 1),
+    ("LUT_CLIP", 1),
+    // where a colour table's grid reaches 0 and SDR white (`color_table::hdr_knees`)
+    ("LUT_KNEE0", 1),
+    ("LUT_KNEE", 1),
     ("LUT_MIN", 3),
     ("LUT_MAX", 3),
+    // a colour table that clips: linear output RGB to its linear RGB and back (`color_table::ClipSpace`)
+    ("LUT_INTO", 9),
+    ("LUT_BACK", 9),
     // soft proofing (matrix proofs; `ProofParams`): working → proof RGB, its luma, proof → output, warnings
     ("PROOF", 1),
     ("PROOF_M", 9),
@@ -119,6 +128,8 @@ const FIELDS: &[(&str, usize)] = &[
     ("PROOF_DISP_WARN", 1),
     // first row of a band dispatch (the kernel runs over rows Y0.., see `render`)
     ("Y0", 1),
+    // Frame row corresponding to row zero of the bound storage.
+    ("BAND_Y", 1),
     ("GRID_GROUPS", 1),
     ("GRID_DONE", 1),
     // process V4's calibrated Contrast, Blacks (`FinishParams::light`): the number of active
@@ -130,6 +141,10 @@ const FIELDS: &[(&str, usize)] = &[
     ("LIGHT_OFF", 1),
     // the render's peak over SDR white (`FinishParams::peak`; above 1: an HDR render)
     ("PEAK", 1),
+    ("MONOTONE_CHROMA", 1),
+    // `finish::ChromaBound`: working → linear sRGB, and the slopes the fit needs
+    ("CHROMA_REF_M", 9),
+    ("CHROMA_NEED", 2),
     // Apple ProRAW's tone in Lightroom's chain (`FinishParams::proraw`, `proraw::ProRawMap`): on
     // (its table on greys is the tone LUT), then its stages (`proraw::ToneStages`, Whites / Blacks
     // set): on, the stage tables' offsets in `aux` and the Blacks / Whites luminance-gain share
@@ -360,7 +375,7 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Pr
     let mut p = Block::new();
     proraw_fields(&mut p, &mut aux, fp);
     let lut_off = aux.len();
-    if let Some((l, _)) = &fp.lut {
+    if let Some((l, _)) = fp.lut() {
         aux.extend(l.data.iter().flatten());
     }
     // the crystal grain's tables follow `aux` on the GPU without being part of it: they stay
@@ -385,6 +400,11 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Pr
     }
     p.fs("LIGHT_W", &light.iter().map(|op| op.weight).collect::<Vec<f32>>());
     p.f("PEAK", fp.peak);
+    p.b("MONOTONE_CHROMA", fp.chroma_bound.is_some());
+    if let Some(bound) = &fp.chroma_bound {
+        p.fs("CHROMA_REF_M", bound.reference.as_flattened());
+        p.fs("CHROMA_NEED", &bound.need);
+    }
     p.b("DEEP", deep);
     p.u("GRID_GROUPS", grid_groups);
     p.u("W", fp.w as u32);
@@ -462,11 +482,14 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Pr
         p.f("VIG_ASPECT_MIX", v.aspect_mix);
         p.f("VIG_POWER", v.power);
         p.f("VIG_HL", v.highlights);
+        p.b("VIG_KEEP", v.keep_headroom);
         p.u(
             "VIG_STYLE",
             match v.style {
                 VignetteStyle::HighlightPriority => 1,
-                VignetteStyle::PaintOverlay => 2,
+                // 2 is the flat paint (process V24 and later); before that Paint renders like Color
+                VignetteStyle::PaintOverlay if v.paint_flat => 2,
+                VignetteStyle::PaintOverlay => 0,
                 VignetteStyle::ColorPriority => 0,
             },
         );
@@ -481,13 +504,21 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Pr
     let (trc, gamma) = fp.out_trc.code();
     p.u("OUT_TRC", trc);
     p.f("OUT_GAMMA", gamma);
-    if let Some((l, amount)) = &fp.lut {
+    if let Some((l, amount)) = fp.lut() {
         p.b("LUT", true);
         p.u("LUT_OFF", lut_off as u32);
         p.u("LUT_N", l.size as u32);
         p.f("LUT_AMT", *amount);
+        p.b("LUT_CLIP", fp.lut_clips());
+        let (k0, k1) = lightcraft_pipeline::color_table::hdr_knees(l.size, &l.domain_min, &l.domain_max);
+        p.u("LUT_KNEE0", k0 as u32);
+        p.u("LUT_KNEE", k1 as u32);
         p.fs("LUT_MIN", &l.domain_min);
         p.fs("LUT_MAX", &l.domain_max);
+        if let Some(c) = fp.lut_clip_space() {
+            p.fs("LUT_INTO", c.into.as_flattened());
+            p.fs("LUT_BACK", c.back.as_flattened());
+        }
     }
     if let Some(pp) = fp.proof.as_ref().filter(|pp| pp.table.is_none()) {
         p.b("PROOF", true);

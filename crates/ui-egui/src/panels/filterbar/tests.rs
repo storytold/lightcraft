@@ -17,6 +17,10 @@ pub(super) fn ask(h: &mut Headless, method: &str, params: Value) {
 }
 
 pub(super) fn fixture(width: f32) -> Headless {
+    fixture_in([width, 900.0])
+}
+
+pub(super) fn fixture_in(size: [f32; 2]) -> Headless {
     let mut session = lightcraft_engine::Session::new();
     for (id, kind, rating) in [(101, MediaKind::Image, 5), (102, MediaKind::Raw, 4), (103, MediaKind::Image, 1)] {
         let mut photo = Photo::new(PhotoId(id), Source::Demo { scene: 0 }, &format!("fixture-{id}"), "JPEG", 64, 64, "2026-11-19T00:00:00");
@@ -27,7 +31,7 @@ pub(super) fn fixture(width: f32) -> Headless {
     let mut app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
     app.ui.view = crate::state::ViewMode::PhotoGrid;
     app.ui.filter_bar = true;
-    let mut h = Headless::new(app, [width, 900.0], 1.0);
+    let mut h = Headless::new(app, size, 1.0);
     h.step();
     h.step();
     h
@@ -40,7 +44,11 @@ pub(super) fn visible(h: &mut Headless) -> Vec<u64> {
 /// Use the real rendered option's text bounds, not a fixed screenshot coordinate or a direct
 /// command dispatch. This also works on the previous native picker, which has no option IDs.
 fn pick(h: &mut Headless, text: &str) {
-    ask(h, "ui.clickWidget", json!({"id": "dropdown:filter-kind"}));
+    pick_from(h, "dropdown:filter-kind", text);
+}
+
+fn pick_from(h: &mut Headless, dropdown: &str, text: &str) {
+    ask(h, "ui.clickWidget", json!({"id": dropdown}));
     let pos = h
         .view
         .painted_shapes()
@@ -52,6 +60,36 @@ fn pick(h: &mut Headless, text: &str) {
         })
         .unwrap_or_else(|| panic!("visible option {text:?} not painted"));
     ask(h, "ui.click", json!({"x": pos.x, "y": pos.y}));
+}
+
+#[test]
+fn missing_metadata_picker_combines_with_the_rating_and_clears_just_itself() {
+    let mut h = fixture(1400.0);
+    h.app.ui.language = crate::i18n::Locale::En;
+    h.view.ctx.enable_accesskit();
+    ask(&mut h, "engine.execute", json!({"command":"library.select","params":{"ids":[101]}}));
+    ask(&mut h, "engine.execute", json!({"command":"photo.setMeta","params":{"ids":[101],"caption":"A hill"}}));
+    ask(&mut h, "engine.execute", json!({"command":"library.filter","params":{"rating":4}}));
+    let before = visible(&mut h);
+    assert_eq!(before.len(), 2);
+    pick_from(&mut h, "dropdown:filter-missing", "Caption");
+    assert_eq!(visible(&mut h), vec![102]);
+    let opener = h.app.widgets.iter().find(|(id, _)| id == "dropdown:filter-missing").unwrap().1;
+    assert!(h.view.painted_shapes().iter().any(|s| matches!(s,
+        egui::Shape::Text(t) if t.galley.job.text == "Missing Caption" && opener.contains(t.pos + t.galley.rect.center().to_vec2())
+    )));
+    let names: Vec<_> = h
+        .view
+        .accesskit
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .filter_map(|(_, n)| n.label().filter(|label| label.starts_with("Missing")).map(|label| (n.role(), label)))
+        .collect();
+    assert!(names.iter().any(|(role, name)| *role == egui::accesskit::Role::Button && name.starts_with("Missing Caption")), "{names:?}");
+    pick_from(&mut h, "dropdown:filter-missing", "Any photo");
+    assert_eq!(visible(&mut h), before);
 }
 
 #[test]

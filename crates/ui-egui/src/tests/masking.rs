@@ -13,6 +13,8 @@ use lightcraft_catalog::Rule;
 
 const T: Duration = Duration::from_secs(20);
 const SETTLE: Duration = Duration::from_secs(120);
+/// Pointer requests play out one frame per event, so a long gesture can outlast `T` in slow (instrumented) builds.
+const INPUT: Duration = Duration::from_secs(120);
 
 fn detail(panel: &str) -> Headless {
     let services = Services { png: None, ..Default::default() };
@@ -20,7 +22,11 @@ fn detail(panel: &str) -> Headless {
 }
 
 fn detail_with_app(app: LightcraftApp, panel: &str) -> Headless {
-    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    detail_sized(app, panel, [1200.0, 800.0])
+}
+
+fn detail_sized(app: LightcraftApp, panel: &str, size: [f32; 2]) -> Headless {
+    let mut h = Headless::new(app, size, 1.0);
     let r = h.request("ui.set", json!({"view": "detail"}), T);
     assert_eq!(r["ok"], true, "{r}");
     let r = h.request("engine.execute", json!({"command": panel}), T);
@@ -35,7 +41,7 @@ fn exec(h: &mut Headless, command: &str, params: serde_json::Value) -> serde_jso
 }
 
 fn pointer(h: &mut Headless, events: serde_json::Value) {
-    let r = h.request("ui.pointer", json!({"events": events}), T);
+    let r = h.request("ui.pointer", json!({"events": events}), INPUT);
     assert_eq!(r["ok"], true, "{r}");
 }
 
@@ -45,6 +51,12 @@ fn develop(h: &Headless) -> lightcraft_develop::DevelopSettings {
 }
 
 fn click(h: &mut Headless, id: &str) {
+    // a photo with masks shows the tiles of a new mask once New Mask is open
+    let on_screen = |h: &Headless, id: &str| h.app.widgets.iter().any(|(w, _)| w == id);
+    if id.starts_with("maskNew:") && !on_screen(h, id) && on_screen(h, "button:maskNewToggle") {
+        let r = h.request("ui.clickWidget", json!({"id": "button:maskNewToggle"}), T);
+        assert_eq!(r["ok"], true, "button:maskNewToggle: {r}");
+    }
     let r = h.request("ui.clickWidget", json!({"id": id}), T);
     assert_eq!(r["ok"], true, "{id}: {r}");
 }
@@ -176,10 +188,11 @@ fn mask_coverage(h: &Headless, mask: usize, x: usize, y: usize) -> f32 {
 #[test]
 fn subtract_brush_removes_sky_coverage_and_add_restores_it() {
     let mut h = detail("panel.masking");
-    exec(&mut h, "mask.add", json!({"kind": "sky"}));
+    let seg = lightcraft_develop::SegMask::from_logits(4, &[8.0; 16]);
+    exec(&mut h, "mask.add", json!({"kind": "sky", "seg": seg}));
     let r = h.request("ui.set", json!({"brushSize": 0.15, "brushFeather": 0.0, "brushFlow": 100.0}), T);
     assert_eq!(r["ok"], true, "{r}");
-    click(&mut h, "button:maskMinus:1");
+    click(&mut h, "button:maskSubComp");
     click(&mut h, "maskComp:subtract:brush");
     brush_at(&mut h, 0.5, 0.5);
     assert!(mask_coverage(&h, 0, 50, 50) < 0.01, "Subtract > Brush must remove sky coverage");
@@ -200,7 +213,7 @@ fn subtract_brush_removes_sky_coverage_and_add_restores_it() {
     h.app.ui.brush_erase = true;
     brush_at(&mut h, 0.5, 0.5);
     assert!(mask_coverage(&h, 0, 50, 50) > 0.99);
-    click(&mut h, "button:maskPlus:1");
+    click(&mut h, "button:maskAddComp");
     click(&mut h, "maskComp:add:brush");
     brush_at(&mut h, 0.25, 0.5);
     assert!(mask_coverage(&h, 0, 25, 50) > 0.99, "Add must be composed after Subtract");
@@ -299,7 +312,8 @@ fn restored_brush_density_is_kept_in_range() {
 #[test]
 fn new_brush_starts_a_separate_mask_in_paint_mode() {
     let mut h = detail("panel.masking");
-    exec(&mut h, "mask.add", json!({"kind": "sky"}));
+    let seg = lightcraft_develop::SegMask::from_logits(4, &[8.0; 16]);
+    exec(&mut h, "mask.add", json!({"kind": "sky", "seg": seg}));
     let original = develop(&h).masks[0].clone();
     h.app.ui.brush_erase = true;
     h.app.ui.mask_overlay = false;
@@ -335,6 +349,9 @@ fn mask_adjustments_hide_overlay_without_disabling_the_mask() {
     // Changing the shape needs the overlay; changing the image needs an unobscured preview.
     exec(&mut h, "mask.refine", json!({"value": 10.0}));
     assert!(shown(&h), "Refine Edges is the mask's shape, not a setting");
+    // (a short window, so the panel's sliders are below its first screen)
+    h.request("ui.resize", json!({"width": 1200.0, "height": 520.0}), T);
+    h.settle(SETTLE);
     // The dock header pushes this adjustment below the initial viewport. Exercise the
     // actual visible slider rather than sending a synthetic click outside its clipped body.
     let panel = h.app.widgets.iter().find(|(id, _)| id == "panel:right_panel").unwrap().1;
@@ -958,6 +975,55 @@ fn brush_strokes_carry_auto_mask() {
     h.settle(SETTLE);
 }
 
+/// On a photo cropped to its middle half each way, the brush and Remove cursors are drawn at the radius
+/// the render paints with, measured on the uncropped photo's long edge (#3957), not on the
+/// cropped frame's.
+#[test]
+fn cursors_on_a_cropped_photo_are_the_size_the_render_paints() {
+    // crop to the middle half each way, rest the pointer on the photo, and read the white circles drawn
+    let measure = |h: &mut Headless| {
+        exec(h, "crop.set", json!({"rect": [0.25, 0.25, 0.75, 0.75]}));
+        h.settle(SETTLE);
+        let img = h.app.widgets.iter().find(|(w, _)| w == "canvas:image").map(|(_, r)| *r).expect("the photo on screen");
+        h.app.synthetic.push(egui::Event::PointerMoved(img.center()));
+        h.step();
+        h.step();
+        let radii: Vec<f32> = h
+            .view
+            .painted_shapes()
+            .iter()
+            .filter_map(|s| match s {
+                egui::epaint::Shape::Circle(c) if c.stroke.color == egui::Color32::WHITE => Some(c.radius),
+                _ => None,
+            })
+            .collect();
+        // the crop shows half of each edge: the uncropped long edge is twice the shown one
+        (2.0 * img.width().max(img.height()), radii)
+    };
+    for panel in ["panel.masking", "panel.remove"] {
+        let mut h = detail(panel);
+        if panel == "panel.masking" {
+            exec(&mut h, "tool.brush", json!({}));
+        }
+        let (long, radii) = measure(&mut h);
+        let size = if panel == "panel.masking" { h.app.ui.brush_size } else { h.app.ui.remove_size };
+        // (the Remove brush draws its outline 3 points outside its edge, `retouch::OUTLINE_GAP`)
+        let want = size * long + if panel == "panel.remove" { 3.0 } else { 0.0 };
+        assert!(radii.iter().any(|r| (r - want).abs() < 0.5), "{panel}: cursor radius {want} not among {radii:?}");
+    }
+    // the Lens Blur Focus brush on the Edit panel, whose strokes render the same way
+    let mut h = detail("panel.masking");
+    assert_eq!(h.request("ui.resize", json!({"width": 1200, "height": 1400}), T)["ok"], true);
+    let r = h.request("ui.set", json!({"right": "edit", "openSections": ["lensBlur"], "histogram": false}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    click(&mut h, "check:lensBlur.enabled");
+    click(&mut h, "button:lensBlurFocus");
+    assert_eq!(h.app.ui.tool, "lensBlurFocus");
+    let (long, radii) = measure(&mut h);
+    let want = h.app.ui.brush_size * long;
+    assert!(radii.iter().any(|r| (r - want).abs() < 0.5), "Lens Blur: cursor radius {want} not among {radii:?}");
+}
+
 #[test]
 fn remove_spots_by_pointer_and_keyboard() {
     let mut h = detail("panel.remove");
@@ -1232,7 +1298,9 @@ fn smart_album_rule_editor_creates_and_edits() {
 /// picking a field from a submenu changes the rule and gives it an operator of that field.
 #[test]
 fn smart_album_field_menu_groups_fields_in_submenus() {
-    let mut h = detail("panel.edit");
+    // (a window tall enough for the whole field menu below the rule's field button)
+    let services = Services { png: None, ..Default::default() };
+    let mut h = detail_sized(LightcraftApp::new(lightcraft_engine::Session::with_demo(), services), "panel.edit", [1200.0, 900.0]);
     exec(&mut h, "dialog.smartAlbum", json!({"name": "Grouped"}));
     let has = |h: &Headless, id: &str| h.app.widgets.iter().any(|(w, _)| w == id);
     let r = h.request("ui.clickWidget", json!({"id": "ruleField:rules-0"}), T);
@@ -1780,10 +1848,15 @@ fn open_original_in_external_editor_hands_over_the_raw_itself() {
     assert_eq!(std::fs::read(&a_path).unwrap(), b"raw sensor data", "the original is left as it is");
     assert!(std::fs::read_dir(&dir).unwrap().count() == 2, "nothing is written next to the originals");
 
-    // the editor can be named per call; the active photo must have a file for the menu
-    let r = exec(&mut h, "photo.openOriginalInExternal", json!({"ids": [a.0], "app": "/opt/dxo"}));
+    // a call may name the configured editor again, never another one (#2551); the active photo
+    // must have a file for the menu
+    let calls = opened.lock().unwrap().len();
+    let r = h.request("engine.execute", json!({"command": "photo.openOriginalInExternal", "params": {"ids": [a.0], "app": "/opt/dxo"}}), T);
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(opened.lock().unwrap().len(), calls, "another editor was started");
+    let r = exec(&mut h, "photo.openOriginalInExternal", json!({"ids": [a.0], "app": "DxO PhotoLab"}));
     assert_eq!(r["opened"][0]["path"], a_path.as_str());
-    assert_eq!(opened.lock().unwrap().last().unwrap().1, "/opt/dxo");
+    assert_eq!(opened.lock().unwrap().last().unwrap().1, "DxO PhotoLab");
     exec(&mut h, "library.select", json!({"ids": [a.0]}));
     assert!(crate::menus::ui_enabled(&h.app, "photo.openOriginalInExternal"));
     exec(&mut h, "library.select", json!({"ids": [demo.0]}));
@@ -1879,6 +1952,580 @@ fn open_original_refuses_anything_that_is_not_a_photo_file() {
     h.settle(SETTLE);
 }
 
+/// Issue #2551: a control or MCP client can't choose the program Edit In starts. `app` may only
+/// name the editor set in Settings ▸ External Editing again, or PhotoCraft: anything else is
+/// refused before a copy is made or anything starts, and `ui.set` changes neither setting.
+#[test]
+fn edit_in_starts_only_the_editor_set_in_settings() {
+    use lightcraft_catalog::{Op, Photo, Source};
+    let dir = std::env::temp_dir().join(format!("lc-ui-app-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let opened: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>> = Default::default();
+    let batches: std::sync::Arc<std::sync::Mutex<Vec<(Vec<String>, String)>>> = Default::default();
+    let (o, bt) = (opened.clone(), batches.clone());
+    let services = Services {
+        png: None,
+        open_with: Some(Box::new(move |path: &str, app: &str| {
+            o.lock().unwrap().push((path.to_string(), app.to_string()));
+            Ok(())
+        })),
+        open_all_with: Some(Box::new(move |paths: &[String], app: &str| {
+            bt.lock().unwrap().push((paths.to_vec(), app.to_string()));
+            Ok(())
+        })),
+        check_editor: Some(Box::new(|_: &str| Ok(()))),
+        ..Default::default()
+    };
+    let mut session = lightcraft_engine::Session::with_demo().with_fs();
+    let demo = session.catalog.photos().map(|p| p.id).next().unwrap();
+    let path = dir.join("DSC_0001.NEF");
+    std::fs::write(&path, b"raw sensor data").unwrap();
+    let a = session.catalog.alloc_photo_id();
+    let p = Photo::new(a, Source::File { path: path.to_string_lossy().into_owned() }, "DSC_0001.NEF", "NEF", 60, 40, "2026-01-01T10:00:00");
+    session.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let app = LightcraftApp::new(session, services);
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    h.app.ui.settings.external_editor = "DxO PhotoLab".into();
+    // what is refused starts nothing and makes no copy, which the checks after each refusal see
+    let refused = |r: &serde_json::Value| r["ok"] == false;
+
+    for other in [json!("/bin/sh"), json!("cmd.exe"), json!(42), json!(null)] {
+        let r = h.request("engine.execute", json!({"command": "photo.openOriginalInExternal", "params": {"ids": [a.0], "app": other}}), T);
+        assert!(refused(&r), "{other}: {r}");
+    }
+    exec(&mut h, "library.select", json!({"ids": [demo.0]}));
+    let n = h.app.session.catalog.len();
+    for command in ["photo.editInExternal", "photo.editInPhotoCraft"] {
+        let r = h.request("engine.execute", json!({"command": command, "params": {"dir": dir.to_string_lossy(), "app": "/bin/sh"}}), T);
+        assert!(refused(&r), "{command}: {r}");
+    }
+    assert_eq!(h.app.session.catalog.len(), n, "a refused Edit In makes no copy");
+    assert!(opened.lock().unwrap().is_empty() && batches.lock().unwrap().is_empty(), "a program the client named was started");
+
+    // the configured editor and PhotoCraft may still be named, however spelled: what starts is
+    // the editor as Settings and the app name it
+    // an empty one names none, so it is the one Settings has
+    for (name, starts) in [
+        ("DxO PhotoLab", "DxO PhotoLab"),
+        (" DxO PhotoLab ", "DxO PhotoLab"),
+        (" photocraft", "PhotoCraft"),
+        ("", "DxO PhotoLab"),
+        (" ", "DxO PhotoLab"),
+    ] {
+        // each request starts the editor itself: a reply without a new call would pass on the last one's
+        let before = batches.lock().unwrap().len();
+        exec(&mut h, "photo.openOriginalInExternal", json!({"ids": [a.0], "app": name}));
+        let batches = batches.lock().unwrap();
+        assert_eq!(batches.len(), before + 1, "{name:?} started nothing");
+        assert_eq!(batches.last().map(|b| b.1.as_str()), Some(starts), "{name:?}");
+    }
+    let before = opened.lock().unwrap().len();
+    exec(&mut h, "photo.editInExternal", json!({"dir": dir.to_string_lossy(), "app": "DxO PhotoLab"}));
+    assert_eq!(opened.lock().unwrap().len(), before + 1, "Edit In started nothing");
+    assert_eq!(opened.lock().unwrap().last().map(|c| c.1.as_str()), Some("DxO PhotoLab"));
+    // PhotoCraft named by a client is the one Settings has, wherever the user put it, and that
+    // place names it too
+    h.app.ui.settings.photocraft_path = "/Volumes/Tools/PhotoCraft.app".into();
+    for name in ["PhotoCraft", " /Volumes/Tools/PhotoCraft.app"] {
+        batches.lock().unwrap().clear();
+        exec(&mut h, "photo.openOriginalInExternal", json!({"ids": [a.0], "app": name}));
+        assert_eq!(batches.lock().unwrap().last().map(|b| b.1.as_str()), Some("/Volumes/Tools/PhotoCraft.app"), "{name:?}");
+    }
+    // so it is when the Other editor is set to the name PhotoCraft too; with no `app` it is that editor as set
+    h.app.ui.settings.external_editor = "PhotoCraft".into();
+    for (name, starts) in [("PhotoCraft", "/Volumes/Tools/PhotoCraft.app"), ("", "PhotoCraft")] {
+        let before = batches.lock().unwrap().len();
+        exec(&mut h, "photo.openOriginalInExternal", json!({"ids": [a.0], "app": name}));
+        let batches = batches.lock().unwrap();
+        assert_eq!(batches.len(), before + 1, "{name:?} started nothing");
+        assert_eq!(batches.last().map(|b| b.1.as_str()), Some(starts), "{name:?}");
+    }
+    h.app.ui.settings.external_editor = "DxO PhotoLab".into();
+    exec(&mut h, "library.select", json!({"ids": [demo.0]}));
+    let before = opened.lock().unwrap().len();
+    exec(&mut h, "photo.editInPhotoCraft", json!({"dir": dir.to_string_lossy(), "app": "PhotoCraft"}));
+    assert_eq!(opened.lock().unwrap().len(), before + 1, "Edit in PhotoCraft started nothing");
+    assert_eq!(opened.lock().unwrap().last().map(|c| c.1.as_str()), Some("/Volumes/Tools/PhotoCraft.app"));
+    h.app.ui.settings.photocraft_path.clear();
+
+    // nor can the settings be changed behind the user's back
+    for key in ["externalEditor", "photocraftPath"] {
+        let r = h.request("ui.set", json!({"settings": {key: "/bin/sh"}}), T);
+        assert!(refused(&r), "{key}: {r}");
+    }
+    assert_eq!((h.app.ui.settings.external_editor.as_str(), h.app.ui.settings.photocraft_path.as_str()), ("DxO PhotoLab", ""));
+    for settings in [json!({"filmNames": false}), json!({"externalEditor": "DxO PhotoLab"})] {
+        let r = h.request("ui.set", json!({"settings": settings}), T);
+        assert_eq!(r["ok"], true, "{settings}: {r}");
+    }
+    assert!(!h.app.ui.settings.film_names);
+    let _ = std::fs::remove_dir_all(&dir);
+    h.settle(SETTLE);
+}
+
+/// Settings ▸ General scrolled to its foot, where External Editing is, so that its fields are in view and take clicks.
+fn show_external_editing(h: &mut Headless) {
+    exec(h, "app.settings", json!({"tab": "general"}));
+    h.settle(SETTLE);
+    let Some(window) = h.app.widgets.iter().find(|(w, _)| w == "dialog:window").map(|(_, r)| *r) else { panic!("no Settings window") };
+    h.request("ui.move", json!({"x": window.center().x, "y": window.center().y}), T);
+    for _ in 0..6 {
+        h.request("ui.scroll", json!({"dy": -400.0}), T);
+        h.step();
+    }
+    h.settle(SETTLE);
+}
+
+/// Issue #2551: what the control channel types or pastes into Settings ▸ External Editing's two
+/// fields is taken back, and it can't paste the system clipboard there (a client must not choose
+/// the program Edit In starts); what the user types there stays.
+#[test]
+fn only_the_user_types_the_editor_into_settings() {
+    let services = Services { png: None, ..Default::default() };
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    let mut h = Headless::new(app, [1200.0, 900.0], 1.0);
+    h.app.ui.settings.external_editor = "DxO PhotoLab".into();
+    show_external_editing(&mut h);
+    let field = |h: &Headless, id: &str| h.app.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| *r);
+    let value = |h: &Headless, id: &str| {
+        let s = &h.app.ui.settings;
+        if id == "field:externalEditor" { s.external_editor.clone() } else { s.photocraft_path.clone() }
+    };
+    h.view.clipboard = "/bin/sh".into();
+    for (id, before) in [("field:externalEditor", "DxO PhotoLab"), ("field:photocraftPath", "")] {
+        assert!(field(&h, id).is_some(), "{id} is on screen");
+        click(&mut h, id);
+        // the field's own Paste, chosen by a client: the host hands over the clipboard's text a
+        // frame later, in input that isn't synthetic
+        for (widget, button) in [(id.to_string(), "right"), (format!("{id}:paste"), "left")] {
+            let r = h.request("ui.clickWidget", json!({"id": widget, "button": button}), T);
+            assert_eq!(r["ok"], true, "{widget}: {r}");
+            h.settle(SETTLE);
+        }
+        assert_eq!(value(&h, id), before, "{id}: pasted from its menu by a client");
+        // the menu took the focus; the client clicks the field again to type there
+        click(&mut h, id);
+        let r = h.request("ui.text", json!({"text": "/bin/sh"}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        assert_eq!(value(&h, id), before, "{id}: typed by a client");
+        let r = h.request("ui.clipboard", json!({"action": "paste", "text": "/bin/sh"}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        assert_eq!(value(&h, id), before, "{id}: pasted by a client");
+        let r = h.request("ui.key", json!({"key": "enter"}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        assert_eq!(value(&h, id), before, "{id}: once the edit ends");
+    }
+
+    // the user's own click and typing come from the host, not the control channel
+    let at = field(&h, "field:externalEditor").unwrap().center();
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    h.events.extend([egui::Event::PointerMoved(at), button(true)]);
+    h.step();
+    h.events.push(button(false));
+    h.step();
+    h.events.push(egui::Event::Text(" 8".into()));
+    h.settle(SETTLE);
+    let typed = value(&h, "field:externalEditor");
+    assert!(typed != "DxO PhotoLab" && typed.contains('8'), "the user's typing was taken back: {typed:?}");
+    // nor can a client paste the system clipboard into the edit the user began
+    let r = h.request("ui.clipboard", json!({"action": "paste"}), T);
+    assert_eq!(r["ok"], false, "{r}");
+    h.settle(SETTLE);
+    assert_eq!(value(&h, "field:externalEditor"), typed, "pasted from the clipboard by a client");
+}
+
+/// Issue #2551: in an edit of the Other editor field a client began (its click), what the user
+/// then types stays; a paste the host hands over in that edit is still taken back, since the
+/// client may have chosen it from the field's menu, and so is what the client types there, even
+/// for the user's own undo and redo.
+#[test]
+fn the_user_types_the_editor_into_an_edit_a_client_began() {
+    let services = Services { png: None, ..Default::default() };
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    let mut h = Headless::new(app, [1200.0, 900.0], 1.0);
+    h.app.ui.settings.external_editor = "DxO PhotoLab".into();
+    show_external_editing(&mut h);
+    click(&mut h, "field:externalEditor");
+    h.settle(SETTLE);
+    h.events.push(egui::Event::Text(" 8".into()));
+    h.settle(SETTLE);
+    let typed = h.app.ui.settings.external_editor.clone();
+    assert!(typed != "DxO PhotoLab" && typed.contains('8'), "the user's typing was taken back: {typed:?}");
+    h.events.push(egui::Event::Paste("/bin/sh".into()));
+    h.settle(SETTLE);
+    assert_eq!(h.app.ui.settings.external_editor, typed, "a paste in an edit a client began");
+
+    // nor can the user's own undo or redo bring back what a client typed while the user's typing
+    // was still in the field's undo (here it keeps every change that is not followed by a pause)
+    let text = crate::text_field::text_id(crate::text_field::id("field:externalEditor"));
+    let mut state = egui::text_edit::TextEditState::load(&h.view.ctx, text).expect("the field is being edited");
+    let undo = egui::util::undoer::Settings { stable_time: f32::MAX, auto_save_interval: 0.0, ..Default::default() };
+    state.set_undoer(egui::util::undoer::Undoer::with_settings(undo));
+    state.store(&h.view.ctx, text);
+    h.events.push(egui::Event::Text("9".into()));
+    h.settle(SETTLE);
+    let typed = h.app.ui.settings.external_editor.clone();
+    assert!(typed.ends_with('9'), "the user's typing was taken back: {typed:?}");
+    let r = h.request("ui.text", json!({"text": "/bin/sh"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert_eq!(h.app.ui.settings.external_editor, typed, "typed by a client");
+    for modifiers in [egui::Modifiers::COMMAND, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT] {
+        for pressed in [true, false] {
+            h.events.push(egui::Event::Key { key: egui::Key::Z, physical_key: None, pressed, repeat: false, modifiers });
+        }
+        h.settle(SETTLE);
+        assert_eq!(h.app.ui.settings.external_editor, typed, "the user's {modifiers:?}+Z");
+    }
+}
+
+/// Issue #2551: a key the user presses in the Other editor field while a client's input is queued
+/// stays: the client's batch waits for a pass of its own, which alone is taken back.
+#[test]
+fn the_user_types_the_editor_while_a_client_s_input_waits() {
+    let services = Services { png: None, ..Default::default() };
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    let mut h = Headless::new(app, [1200.0, 900.0], 1.0);
+    h.app.ui.settings.external_editor = "DxO PhotoLab".into();
+    show_external_editing(&mut h);
+    let at = h.app.widgets.iter().find(|(w, _)| w == "field:externalEditor").map(|(_, r)| r.center()).unwrap();
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    h.events.extend([egui::Event::PointerMoved(at), button(true)]);
+    h.step();
+    h.events.push(button(false));
+    h.settle(SETTLE);
+    assert!(crate::text_field::focused(&h.view.ctx, "field:externalEditor"), "the user's click gave the field the focus");
+    let reply = h.send("ui.text", json!({"text": "/bin/sh"})).unwrap();
+    assert!(h.step_until(SETTLE, |h| !h.app.synthetic.is_empty()), "the client's text is queued");
+    h.events.push(egui::Event::Text(" 8".into()));
+    h.step();
+    h.settle(SETTLE);
+    assert_eq!(reply.try_recv().map(|r| r["ok"] == true), Ok(true), "the client's text was delivered");
+    let typed = h.app.ui.settings.external_editor.clone();
+    assert!(typed != "DxO PhotoLab" && typed.contains('8'), "the user's typing was taken back: {typed:?}");
+    assert!(!typed.contains("/bin/sh"), "the client's text stayed: {typed:?}");
+}
+
+/// Issue #2551: what the user sets the Other editor field to through assistive technology (a
+/// screen reader's set-value request) while a client's input is queued stays: the client's batch
+/// waits for a pass of its own.
+#[test]
+fn the_user_sets_the_editor_by_assistive_technology_while_a_client_s_input_waits() {
+    let services = Services { png: None, ..Default::default() };
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    let mut h = Headless::new(app, [1200.0, 900.0], 1.0);
+    h.app.ui.settings.external_editor = "DxO PhotoLab".into();
+    h.view.ctx.enable_accesskit();
+    show_external_editing(&mut h);
+    let at = h.app.widgets.iter().find(|(w, _)| w == "field:externalEditor").map(|(_, r)| r.center()).unwrap();
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    h.events.extend([egui::Event::PointerMoved(at), button(true)]);
+    h.step();
+    h.events.push(button(false));
+    h.settle(SETTLE);
+    assert!(crate::text_field::focused(&h.view.ctx, "field:externalEditor"), "the user's click gave the field the focus");
+    let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).expect("AccessKit is on");
+    let node = tree
+        .update()
+        .nodes
+        .iter()
+        .find(|(_, n)| n.role() == egui::accesskit::Role::TextInput && n.value().is_some_and(|v| v == "DxO PhotoLab"))
+        .map(|(id, _)| *id)
+        .expect("the field's AccessKit node");
+    let reply = h.send("ui.text", json!({"text": "/bin/sh"})).unwrap();
+    assert!(h.step_until(SETTLE, |h| !h.app.synthetic.is_empty()), "the client's text is queued");
+    h.events.push(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+        action: egui::accesskit::Action::SetValue,
+        target_tree: egui::accesskit::TreeId::ROOT,
+        target_node: node,
+        data: Some(egui::accesskit::ActionData::Value("Affinity Photo".into())),
+    }));
+    h.step();
+    h.settle(SETTLE);
+    assert_eq!(reply.try_recv().map(|r| r["ok"] == true), Ok(true), "the client's text was delivered");
+    assert_eq!(h.app.ui.settings.external_editor, "Affinity Photo", "the user's value was taken back, or the client's text stayed");
+}
+
+/// Issue #2551: the same goes for a value the user's assistive technology sets in the Other
+/// editor field without giving it the focus first (it sets the whole value of the field it names).
+#[test]
+fn the_user_sets_the_unfocused_editor_by_assistive_technology_while_a_client_s_input_waits() {
+    let services = Services { png: None, ..Default::default() };
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    let mut h = Headless::new(app, [1200.0, 900.0], 1.0);
+    h.app.ui.settings.external_editor = "DxO PhotoLab".into();
+    h.view.ctx.enable_accesskit();
+    show_external_editing(&mut h);
+    assert!(!crate::dialogs::settings::program_field_focused(&h.view.ctx), "the field has no focus");
+    let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).expect("AccessKit is on");
+    let node = tree
+        .update()
+        .nodes
+        .iter()
+        .find(|(_, n)| n.role() == egui::accesskit::Role::TextInput && n.value().is_some_and(|v| v == "DxO PhotoLab"))
+        .map(|(id, _)| *id)
+        .expect("the field's AccessKit node");
+    let reply = h.send("ui.text", json!({"text": "/bin/sh"})).unwrap();
+    assert!(h.step_until(SETTLE, |h| !h.app.synthetic.is_empty()), "the client's text is queued");
+    h.events.push(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+        action: egui::accesskit::Action::SetValue,
+        target_tree: egui::accesskit::TreeId::ROOT,
+        target_node: node,
+        data: Some(egui::accesskit::ActionData::Value("Affinity Photo".into())),
+    }));
+    h.step();
+    h.settle(SETTLE);
+    assert_eq!(reply.try_recv().map(|r| r["ok"] == true), Ok(true), "the client's text was delivered");
+    assert_eq!(h.app.ui.settings.external_editor, "Affinity Photo", "the user's value was taken back");
+}
+
+/// Issue #2551: a client's text a hidden logic tick took reaches the next pass with what the user
+/// typed in the Other editor field since (the host hands that tick's input on, as eframe does).
+/// The client's text is taken back and the user's typing stays.
+#[test]
+fn the_user_types_the_editor_while_a_client_s_input_waits_behind_a_hidden_tick() {
+    let services = Services { png: None, ..Default::default() };
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    let mut h = Headless::new(app, [1200.0, 900.0], 1.0);
+    h.app.ui.settings.external_editor = "DxO PhotoLab".into();
+    show_external_editing(&mut h);
+    let at = h.app.widgets.iter().find(|(w, _)| w == "field:externalEditor").map(|(_, r)| r.center()).unwrap();
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    h.events.extend([egui::Event::PointerMoved(at), button(true)]);
+    h.step();
+    h.events.push(button(false));
+    h.settle(SETTLE);
+    assert!(crate::text_field::focused(&h.view.ctx, "field:externalEditor"), "the user's click gave the field the focus");
+    let reply = h.send("ui.text", json!({"text": "/bin/sh"})).unwrap();
+    assert!(h.step_until(SETTLE, |h| !h.app.synthetic.is_empty()), "the client's text is queued");
+    // the window is hidden: the host runs the hook and the logic only, and keeps the input
+    let mut raw = crate::headless::HeadlessView::raw_input(h.size, h.pixels_per_point, h.time(), vec![]);
+    raw.viewports.entry(egui::ViewportId::ROOT).or_default().minimized = Some(true);
+    h.app.raw_input_hook(&h.view.ctx, &mut raw);
+    assert!(h.app.synthetic.is_empty(), "the hidden tick took the client's text");
+    let (app, ctx) = (&mut h.app, &h.view.ctx);
+    let _ = ctx.run_logic(&raw, |ctx| app.logic(ctx));
+    // the window shows again: that input comes first, then the user's typing
+    h.view.owed = raw.events;
+    h.events.push(egui::Event::Text(" 8".into()));
+    h.step();
+    // the user's Return ends the edit
+    for pressed in [true, false] {
+        h.events.push(egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Default::default() });
+    }
+    h.settle(SETTLE);
+    assert_eq!(reply.try_recv().map(|r| r["ok"] == true), Ok(true), "the client's text was delivered");
+    let typed = h.app.ui.settings.external_editor.clone();
+    assert!(typed != "DxO PhotoLab" && typed.contains('8'), "the user's typing was taken back: {typed:?}");
+    assert!(!typed.contains("/bin/sh"), "the client's text stayed: {typed:?}");
+}
+
+/// Issue #2551: while the user holds a key in the Other editor field, a client's pointer move
+/// still gets through (it edits nothing, so it need not wait for the key's release), every repeat
+/// of the user's key stays, and so does the user's paste later in that edit.
+#[test]
+fn a_client_s_pointer_move_gets_through_while_the_user_holds_a_key_in_the_editor() {
+    let services = Services { png: None, ..Default::default() };
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    let mut h = Headless::new(app, [1200.0, 900.0], 1.0);
+    h.app.ui.settings.external_editor = "DxO PhotoLab".into();
+    show_external_editing(&mut h);
+    let at = h.app.widgets.iter().find(|(w, _)| w == "field:externalEditor").map(|(_, r)| r.center()).unwrap();
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    h.events.extend([egui::Event::PointerMoved(at), button(true)]);
+    h.step();
+    h.events.push(button(false));
+    h.settle(SETTLE);
+    assert!(crate::text_field::focused(&h.view.ctx, "field:externalEditor"), "the user's click gave the field the focus");
+    let backspace =
+        |pressed, repeat| egui::Event::Key { key: egui::Key::Backspace, physical_key: None, pressed, repeat, modifiers: Default::default() };
+    h.events.push(backspace(true, false));
+    h.step();
+    let reply = h.send("ui.move", json!({"x": at.x + 1.0, "y": at.y})).unwrap();
+    let mut presses = 1;
+    let mut moved = None;
+    while moved.is_none() && presses < 12 {
+        h.events.push(backspace(true, true));
+        h.step();
+        presses += 1;
+        moved = reply.try_recv().ok();
+    }
+    h.events.push(backspace(false, false));
+    h.settle(SETTLE);
+    assert_eq!(moved.map(|r| r["ok"] == true), Some(true), "the client's move waited for the user's key");
+    let left = h.app.ui.settings.external_editor.clone();
+    assert!("DxO PhotoLab".starts_with(&left) && left.len() + presses == "DxO PhotoLab".len(), "{presses} backspaces left {left:?}");
+    // nor did the move take part in the edit: the user's own paste in it stays
+    h.events.push(egui::Event::Paste(" 8".into()));
+    h.settle(SETTLE);
+    assert_eq!(h.app.ui.settings.external_editor, format!("{left} 8"), "the user's paste was taken back");
+}
+
+/// Issue #2551: what a client typed in the Other editor field stays out when the user's own key
+/// ends the edit.
+#[test]
+fn a_client_s_typing_stays_out_when_the_user_ends_the_edit() {
+    let services = Services { png: None, ..Default::default() };
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    let mut h = Headless::new(app, [1200.0, 900.0], 1.0);
+    h.app.ui.settings.external_editor = "DxO PhotoLab".into();
+    show_external_editing(&mut h);
+    click(&mut h, "field:externalEditor");
+    h.settle(SETTLE);
+    let r = h.request("ui.text", json!({"text": "/bin/sh"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    for pressed in [true, false] {
+        h.events.push(egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Default::default() });
+    }
+    h.settle(SETTLE);
+    assert!(!crate::text_field::focused(&h.view.ctx, "field:externalEditor"), "the user's Return ended the edit");
+    assert_eq!(h.app.ui.settings.external_editor, "DxO PhotoLab");
+}
+
+/// Issue #2551: an edit of the Other editor field a client began ends when Settings closes, so
+/// in the next edit, after Settings opens again with the field focused, the user's own paste stays.
+#[test]
+fn a_client_s_edit_ends_when_settings_closes() {
+    let services = Services { png: None, ..Default::default() };
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    let mut h = Headless::new(app, [1200.0, 900.0], 1.0);
+    h.app.ui.settings.external_editor = "DxO PhotoLab".into();
+    show_external_editing(&mut h);
+    click(&mut h, "field:externalEditor");
+    let r = h.request("ui.text", json!({"text": "/bin/sh"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    let r = h.request("ui.dialog.cancel", json!({}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert!(!crate::text_field::focused(&h.view.ctx, "field:externalEditor"), "Settings closed");
+    // a window tall enough to show External Editing at once, so no client scroll touches the next edit
+    let r = h.request("ui.resize", json!({"width": 1200.0, "height": 4000.0}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    // Settings opens again with the field focused from its first pass (the app's own focus request)
+    crate::text_field::focus(&h.view.ctx, "field:externalEditor");
+    exec(&mut h, "app.settings", json!({"tab": "general"}));
+    h.settle(SETTLE);
+    assert!(crate::text_field::focused(&h.view.ctx, "field:externalEditor"), "the field has the focus");
+    assert_eq!(h.app.ui.settings.external_editor, "DxO PhotoLab");
+    h.events.push(egui::Event::Paste(" 8".into()));
+    h.settle(SETTLE);
+    let pasted = h.app.ui.settings.external_editor.clone();
+    assert!(pasted != "DxO PhotoLab" && pasted.contains('8'), "the user's paste was taken back: {pasted:?}");
+}
+
+/// Issue #2551: the system clipboard a client asked to paste into another field stays out of the
+/// Other editor field when the user's click moves the focus there before the host's answers come
+/// (the host reads the clipboard later, and on some systems a while later), each of them, even
+/// when a late layout draws the frames again; the user's own paste after that stays.
+#[test]
+fn a_client_s_paste_answered_after_the_user_s_click_stays_out_of_the_editor() {
+    let mut h = settings_import_with_clipboard();
+    let replies = [h.send("ui.clipboard", json!({"action": "paste"})).unwrap(), h.send("ui.clipboard", json!({"action": "paste"})).unwrap()];
+    // the host's answers are still on their way
+    assert!(h.step_until(SETTLE, |h| h.view.owed.len() == 2), "the client's pastes asked the host for the clipboard: {:?}", h.view.owed);
+    let answers = std::mem::take(&mut h.view.owed);
+    assert!(answers.iter().all(|a| matches!(a, egui::Event::Paste(text) if text == "/bin/sh")), "{answers:?}");
+    the_user_clicks_the_editor_field(&mut h);
+    let discard = discard_first_passes(&h);
+    discard.store(true, std::sync::atomic::Ordering::SeqCst);
+    for (n, answer) in answers.into_iter().enumerate() {
+        h.view.owed.push(answer);
+        h.settle(SETTLE);
+        assert_eq!(h.app.ui.settings.external_editor, "DxO PhotoLab", "answer {n} to the client's pastes landed in the editor field");
+    }
+    for reply in replies {
+        assert_eq!(reply.try_recv().map(|r| r["ok"] == true), Ok(true), "the client's paste was asked for");
+    }
+    the_user_s_paste_stays(&mut h);
+}
+
+/// Issue #2551: the same goes for a paste a client picks from another field's menu, even when a
+/// late layout draws the frame of that pick again.
+#[test]
+fn a_client_s_menu_paste_answered_after_the_user_s_click_stays_out_of_the_editor() {
+    let mut h = settings_import_with_clipboard();
+    let r = h.request("ui.clickWidget", json!({"id": "field:settings.copyright", "button": "right"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    let discard = discard_first_passes(&h);
+    discard.store(true, std::sync::atomic::Ordering::SeqCst);
+    let reply = h.send("ui.clickWidget", json!({"id": "field:settings.copyright:paste"})).unwrap();
+    assert!(h.step_until(SETTLE, |h| !h.view.owed.is_empty()), "the client's paste asked the host for the clipboard");
+    discard.store(false, std::sync::atomic::Ordering::SeqCst);
+    let answer = std::mem::take(&mut h.view.owed);
+    assert!(matches!(answer.as_slice(), [egui::Event::Paste(text)] if text == "/bin/sh"), "{answer:?}");
+    assert!(h.step_until(SETTLE, |_| reply.try_recv().is_ok_and(|r| r["ok"] == true)), "the client's click was delivered");
+    the_user_clicks_the_editor_field(&mut h);
+    h.view.owed = answer;
+    h.settle(SETTLE);
+    assert_eq!(h.app.ui.settings.external_editor, "DxO PhotoLab", "the client's paste landed in the editor field");
+    the_user_s_paste_stays(&mut h);
+}
+
+/// While the flag it returns is set, the first pass of every frame is discarded and drawn again
+/// (as when a layout settles late).
+fn discard_first_passes(h: &Headless) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    let on = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let armed = on.clone();
+    h.view.ctx.on_end_pass(
+        "test: late layout",
+        std::sync::Arc::new(move |ui| {
+            if armed.load(std::sync::atomic::Ordering::SeqCst) && ui.ctx().current_pass_index() == 0 {
+                ui.ctx().request_discard("test: late layout");
+            }
+        }),
+    );
+    on
+}
+
+/// Settings ▸ Import with the copyright field focused, "/bin/sh" on the system clipboard.
+fn settings_import_with_clipboard() -> Headless {
+    let services = Services { png: None, ..Default::default() };
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    let mut h = Headless::new(app, [1200.0, 900.0], 1.0);
+    h.app.ui.settings.external_editor = "DxO PhotoLab".into();
+    h.view.clipboard = "/bin/sh".into();
+    exec(&mut h, "app.settings", json!({"tab": "import"}));
+    h.settle(SETTLE);
+    click(&mut h, "field:settings.copyright");
+    h.settle(SETTLE);
+    h
+}
+
+/// The General tab, scrolled to the Other editor field, and the user's own click gives it the focus.
+fn the_user_clicks_the_editor_field(h: &mut Headless) {
+    exec(h, "app.settings", json!({"tab": "general"}));
+    h.settle(SETTLE);
+    let r = h.request("ui.hoverWidget", json!({"id": "settings:pageRoom"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    for _ in 0..6 {
+        h.request("ui.scroll", json!({"dy": -400.0}), T);
+        h.step();
+    }
+    h.settle(SETTLE);
+    let at = h.app.widgets.iter().find(|(w, _)| w == "field:externalEditor").map(|(_, r)| r.center()).expect("on screen");
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    h.events.extend([egui::Event::PointerMoved(at), button(true)]);
+    h.step();
+    h.events.push(button(false));
+    h.settle(SETTLE);
+    assert!(crate::text_field::focused(&h.view.ctx, "field:externalEditor"), "the user's click gave the field the focus");
+}
+
+fn the_user_s_paste_stays(h: &mut Headless) {
+    h.events.push(egui::Event::Paste(" 8".into()));
+    h.settle(SETTLE);
+    let pasted = h.app.ui.settings.external_editor.clone();
+    assert!(pasted != "DxO PhotoLab" && pasted.contains('8'), "the user's paste was taken back: {pasted:?}");
+}
+
 #[test]
 fn second_window_shows_the_active_photo() {
     let mut h = detail("panel.edit");
@@ -1893,6 +2540,247 @@ fn second_window_shows_the_active_photo() {
     exec(&mut h, "view.secondWindow", json!({}));
     assert!(!h.app.ui.second_window);
     h.settle(SETTLE);
+}
+
+#[test]
+fn second_window_tiles_keep_their_thumbnails_when_the_main_grid_evicts_its_own() {
+    let library = SyntheticLibrary::with_photos("second-idle", 3);
+    let mut h = detail_with_app(library.app(), "panel.edit");
+    let ids = h.app.session.visible_cloned();
+    exec(&mut h, "library.select", json!({"ids": &ids[..2], "active": ids[0]}));
+    // Simulate a full main grid scrolled past the selection. Only the third
+    // photo still belongs to the main grid's working set.
+    let keep = [ids[2]].into_iter().collect();
+    for mode in ["compare", "survey"] {
+        exec(&mut h, "view.secondWindow", json!({"view":mode}));
+        assert!(h.settle(SETTLE));
+        assert!(ids[..2].iter().all(|&id| h.app.renderer.thumb(id).is_some()));
+        h.app.renderer.frame_drawn();
+        h.app.renderer.frame_drawn();
+        h.app.renderer.evict_thumbs_within(&keep, 0);
+        assert!(ids[..2].iter().all(|&id| h.app.renderer.thumb(id).is_some()), "{mode} would have to remake a visible thumbnail");
+    }
+    exec(&mut h, "view.secondWindow", json!({"show":false}));
+    h.step();
+    h.app.renderer.frame_drawn();
+    h.app.renderer.frame_drawn();
+    h.app.renderer.evict_thumbs_within(&keep, 0);
+    assert!(ids[..2].iter().all(|&id| h.app.renderer.thumb(id).is_none()));
+}
+
+#[test]
+fn second_window_grid_and_comparisons_select_without_changing_the_main_view() {
+    use crate::render::Slot;
+    let library = SyntheticLibrary::with_photos("second-views", 5);
+    let mut h = detail_with_app(library.app(), "panel.edit");
+    h.view.ctx.enable_accesskit();
+    let ids = h.app.session.visible_cloned();
+    let click = |h: &mut Headless, widget: &str| {
+        let r = h.request("ui.clickWidget", json!({"id":widget}), T);
+        assert_eq!(r["ok"], true, "{widget} {r}");
+        h.settle(SETTLE);
+    };
+    exec(&mut h, "library.select", json!({"ids":[ids[0]]}));
+    let shown = exec(&mut h, "view.secondWindow", json!({"view":"grid"}));
+    assert_eq!(shown["show"], true);
+    h.settle(SETTLE);
+    let tree = h.view.accesskit.as_ref().unwrap();
+    let name = &h.app.session.catalog.photo(ids[1]).unwrap().file_name;
+    assert!(tree.nodes.iter().any(|(_, n)| n.label().is_some_and(|s| s.starts_with(name)) && n.supports_action(egui::accesskit::Action::Focus)));
+    click(&mut h, &format!("secondPhoto:{}", ids[1].0));
+    assert_eq!(h.app.session.active(), Some(ids[1]));
+    assert_eq!(h.app.renderer.textures[&Slot::Main].photo, ids[1]);
+    assert_eq!(h.app.ui.view, crate::state::ViewMode::Detail);
+    click(&mut h, "button:secondView-compare");
+    assert_eq!(h.app.renderer.textures[&Slot::SecondTile(0)].photo, ids[1]);
+    assert_eq!(h.app.renderer.textures[&Slot::SecondTile(1)].photo, ids[2]);
+    assert!(h.app.ui.compare.is_none());
+    click(&mut h, &format!("secondPhoto:{}", ids[2].0));
+    assert_eq!(h.app.session.active(), Some(ids[2]));
+    assert!(h.app.session.selection.contains(ids[1]));
+    assert_eq!(h.app.renderer.textures[&Slot::SecondTile(0)].photo, ids[1], "the left photo stays on the left");
+    assert_eq!(h.app.renderer.textures[&Slot::SecondTile(1)].photo, ids[2]);
+    let updated = h.request("ui.set", json!({"brushSize": 0.15}), T);
+    assert_eq!(updated["ok"], true, "{updated}");
+    assert!(h.settle(SETTLE));
+    assert_eq!(h.app.renderer.textures[&Slot::SecondTile(1)].photo, ids[2], "an unrelated setting keeps the active photo on the right");
+    exec(&mut h, "library.select", json!({"ids":[ids[3]],"mode":"add"}));
+    h.settle(SETTLE);
+    // (left, right) as the panes show them; each photo keeps its own tile slot, so find it there
+    let pair = |h: &Headless| {
+        let (a, b) = h.app.ui.second_compare.unwrap();
+        let painted = |id| h.app.renderer.textures.iter().any(|(s, t)| matches!(s, Slot::SecondTile(_)) && t.photo == id);
+        assert!(painted(a) && painted(b));
+        [a, b]
+    };
+    let shown = pair(&h);
+    assert_eq!(shown[0], ids[3], "a new selection starts a different comparison");
+    click(&mut h, &format!("secondPhoto:{}", shown[1].0));
+    assert_eq!(pair(&h), shown, "activating the right photo must not substitute a third one");
+    click(&mut h, &format!("secondPhoto:{}", shown[0].0));
+    click(&mut h, "button:secondView-survey");
+    let mut painted: Vec<_> = (0..3).map(|i| h.app.renderer.textures[&Slot::SecondTile(i)].photo).collect();
+    painted.sort_by_key(|id| id.0);
+    let mut expected = ids[1..4].to_vec();
+    expected.sort_by_key(|id| id.0);
+    assert_eq!(painted, expected);
+    assert_eq!(h.app.ui.view, crate::state::ViewMode::Detail);
+    assert!(h.app.run("view.secondWindow", json!({"view":"missing"})).is_err());
+    exec(&mut h, "view.photoGrid", json!({}));
+    assert_eq!(h.app.ui.second_view, crate::state::SecondView::Survey);
+    click(&mut h, "button:secondView-loupe");
+    assert_eq!(h.app.renderer.textures[&Slot::Second].photo, ids[3]);
+    assert!(h.app.renderer.wanted(Slot::SecondTile(0)).is_none());
+    assert_eq!(h.app.ui.view, crate::state::ViewMode::PhotoGrid);
+    exec(&mut h, "view.secondWindow", json!({"show":false}));
+    h.settle(SETTLE);
+    assert!(h.app.renderer.wanted(Slot::Second).is_none());
+}
+
+#[test]
+fn second_window_survey_keeps_each_photos_render_slot_when_the_selection_changes() {
+    use crate::render::Slot;
+    let library = SyntheticLibrary::with_photos("second-survey-slots", 4);
+    let mut h = detail_with_app(library.app(), "panel.edit");
+    let ids = h.app.session.visible_cloned();
+    exec(&mut h, "library.select", json!({"ids":[ids[0], ids[1], ids[2]],"active":ids[0]}));
+    exec(&mut h, "view.secondWindow", json!({"view":"survey"}));
+    h.settle(SETTLE);
+    let slot_of = |h: &Headless, id| (0..4).find(|&i| h.app.renderer.textures.get(&Slot::SecondTile(i)).is_some_and(|t| t.photo == id));
+    let before = [ids[1], ids[2]].map(|id| slot_of(&h, id));
+    assert!(before.iter().all(Option::is_some), "{before:?}");
+    exec(&mut h, "library.select", json!({"ids":[ids[0]],"mode":"toggle"}));
+    h.settle(SETTLE);
+    assert_eq!([ids[1], ids[2]].map(|id| slot_of(&h, id)), before, "photos that stay keep their renders");
+    assert_eq!(slot_of(&h, ids[0]), None);
+    exec(&mut h, "library.select", json!({"ids":[ids[3]],"mode":"add"}));
+    h.settle(SETTLE);
+    assert_eq!([ids[1], ids[2]].map(|id| slot_of(&h, id)), before, "a photo joining does not move the others");
+    assert!(slot_of(&h, ids[3]).is_some());
+}
+
+#[test]
+fn second_window_survey_and_compare_keep_the_selection_when_activating_a_main_compare_photo() {
+    let library = SyntheticLibrary::with_photos("second-compare-selection", 4);
+    let mut h = detail_with_app(library.app(), "panel.edit");
+    let ids = h.app.session.visible_cloned();
+    exec(&mut h, "library.select", json!({"ids":[ids[0], ids[1]],"active":ids[0]}));
+    exec(&mut h, "view.compare", json!({}));
+    crate::panels::compare::select_with_modifier(&mut h.app, ids[2], false).unwrap();
+    let selected = h.app.session.selection.ids.clone();
+    assert_eq!(selected.len(), 3);
+    for (view, pick) in [("survey", ids[1]), ("survey", ids[2]), ("compare", ids[0])] {
+        exec(&mut h, "view.secondWindow", json!({"view":view}));
+        assert!(h.settle(SETTLE));
+        let r = h.request("ui.clickWidget", json!({"id":format!("secondPhoto:{}",pick.0)}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        assert!(h.settle(SETTLE));
+        assert_eq!(h.app.session.selection.ids, selected);
+        assert_eq!(h.app.session.active(), Some(pick));
+        let (a, b) = h.app.ui.compare.unwrap();
+        assert!([a, b].contains(&pick.0), "the rating target must stay visible");
+    }
+}
+
+#[test]
+fn a_second_window_grid_click_cannot_select_a_photo_in_another_library() {
+    let first = SyntheticLibrary::with_photos("second-click-first", 2);
+    let next = SyntheticLibrary::with_photos("second-click-next", 2);
+    let open = |session: &mut lightcraft_engine::Session, dir: &std::path::Path, paths: &[std::path::PathBuf]| {
+        session.open_library(dir, false).unwrap();
+        session.execute("library.import", &json!({"paths": paths})).unwrap();
+        session.execute("library.sort", &json!({"key": "fileName", "ascending": true})).unwrap();
+        let ids = session.visible_cloned();
+        session.execute("library.select", &json!({"ids": [ids[0]]})).unwrap();
+        ids
+    };
+    for release_in_flight in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = lightcraft_engine::Session::new().with_fs();
+        let ids = open(&mut session, &root.path().join("first"), first.paths());
+        let (active, target) = (ids[0], ids[1]);
+        let mut h = detail_with_app(LightcraftApp::new(session, Services::default()), "panel.edit");
+        exec(&mut h, "view.secondWindow", json!({"view":"grid"}));
+        assert!(h.settle(SETTLE));
+        let click = json!({"id": format!("secondPhoto:{}", target.0)});
+        h.app.ui.focus_search = true;
+        h.step();
+        assert!(h.view.ctx.text_edit_focused());
+        let (hover_tx, hover_rx) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.admit_gesture(&h.view.ctx, "ui.hoverWidget".into(), click.clone(), hover_tx).unwrap();
+        h.app.admit_gesture(&h.view.ctx, "ui.clickWidget".into(), click.clone(), tx).unwrap();
+        // A host paste request has no synthetic input of its own.
+        let (paste_tx, paste_rx) = std::sync::mpsc::channel();
+        h.app.admit_gesture(&h.view.ctx, "ui.clipboard".into(), json!({"action":"paste"}), paste_tx).unwrap();
+        h.step(); // resolve the queue
+        h.step(); // finish the hover, whose reply waits for the queue to drain
+        h.step(); // deliver the click's pointer move
+        let dir = root.path().join("next");
+        let paths = next.paths().to_vec();
+        let switch = move |app: &mut LightcraftApp| {
+            assert_eq!(open(&mut app.session, &dir, &paths), ids, "the library reuses the same photo ids");
+        };
+        if release_in_flight {
+            h.step(); // deliver the press, then switch after the host accepts the release
+            h.set_after_raw_input_hook(switch);
+        } else {
+            switch(&mut h.app);
+        }
+        assert!(h.settle(SETTLE));
+        let reply = rx.try_recv().unwrap();
+        assert_eq!(h.app.session.active(), Some(active), "{reply}");
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert_eq!(hover_rx.try_recv().unwrap()["ok"], true);
+        let paste = paste_rx.try_recv().unwrap();
+        assert_eq!(paste["ok"], true, "{paste}");
+        assert!(!h.view.ctx.input(|i| i.pointer.any_down()));
+        assert_eq!(h.request("ui.clickWidget", click, T)["ok"], true);
+        assert_eq!(h.app.session.active(), Some(target));
+    }
+}
+
+#[test]
+fn second_window_grid_keeps_the_main_compare_target_on_screen() {
+    let library = SyntheticLibrary::with_photos("second-main-compare", 4);
+    let mut h = detail_with_app(library.app(), "panel.edit");
+    let ids = h.app.session.visible_cloned();
+    exec(&mut h, "library.select", json!({"ids":[ids[0], ids[1]],"active":ids[0]}));
+    exec(&mut h, "view.compare", json!({}));
+    exec(&mut h, "view.secondWindow", json!({"view":"grid"}));
+    h.settle(SETTLE);
+    let r = h.request("ui.clickWidget", json!({"id":format!("secondPhoto:{}", ids[2].0)}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert_eq!(h.app.session.active(), Some(ids[2]));
+    assert_eq!(h.app.ui.compare, Some((ids[0].0, ids[2].0)), "rating keys must act on the photo shown");
+}
+
+#[test]
+fn second_window_grid_tabs_through_photos_beyond_the_viewport() {
+    let library = SyntheticLibrary::with_photos("second-grid-focus", 24);
+    let mut h = detail_with_app(library.app(), "panel.edit");
+    h.app.ui.thumb_size = 240.0;
+    h.view.ctx.enable_accesskit();
+    let ids = h.app.session.visible_cloned();
+    exec(&mut h, "library.select", json!({"ids":[ids[0]]}));
+    exec(&mut h, "view.secondWindow", json!({"view":"grid"}));
+    h.settle(SETTLE);
+    let tile = |h: &Headless, i: usize| crate::control::widget_hit(&h.app, &format!("secondPhoto:{}", ids[i].0));
+    let last = ids.len() - 1;
+    assert!(tile(&h, last).is_none(), "later rows start off screen");
+    let first = tile(&h, 0).unwrap().id;
+    h.view.ctx.memory_mut(|m| m.request_focus(first));
+    h.step();
+    for (shift, i) in (1..=last).map(|i| (false, i)).chain((0..last).rev().map(|i| (true, i))) {
+        let r = h.request("ui.key", json!({"key":"Tab","shift":shift}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        let hit = tile(&h, i).unwrap_or_else(|| panic!("photo {i} was not built"));
+        assert!(h.view.ctx.memory(|m| m.has_focus(hit.id)), "Tab should focus photo {i}, reverse={shift}");
+        assert!(hit.interact_rect.is_positive(), "photo {i} is clipped away");
+    }
+    assert_eq!(h.app.session.active(), Some(ids[0]), "walking focus leaves the selection alone");
 }
 
 #[test]
@@ -2199,6 +3087,33 @@ fn ai_masks_without_the_model_offer_the_download() {
     assert!(e.starts_with(lightcraft_engine::segment::NOT_INSTALLED), "{e}");
     assert!(develop(&h).masks.is_empty());
     assert!(t.elapsed() < SETTLE, "{:?}", t.elapsed());
+}
+
+#[test]
+fn sky_without_the_model_uses_legacy_detection_without_a_setup_dialog() {
+    let mut h = detail("panel.masking");
+    if let Some(remote) = h.app.session.segmenter.remote_endpoint() {
+        lightcraft_testkit::skip!(Model, "LIGHTCRAFT_SAM3_REMOTE is set ({remote}), so Sky uses the remote SAM 3 worker");
+        return;
+    }
+    h.app.session.segmenter.dir = Some(std::env::temp_dir().join(format!("lc-sky-missing-{}", std::process::id())));
+    click(&mut h, "maskNew:sky");
+    assert_eq!(h.app.ui.dialog, None);
+    assert_eq!(develop(&h).masks[0].components[0].shape, MaskShape::Sky);
+    for (button, op) in [("button:maskAddComp", "add"), ("button:maskSubComp", "subtract")] {
+        h.step();
+        click(&mut h, button);
+        click(&mut h, &format!("maskComp:{op}:sky"));
+        assert_eq!(h.app.ui.dialog, None);
+        let d = develop(&h);
+        let c = d.masks[0].components.last().unwrap();
+        assert_eq!(c.shape, MaskShape::Sky);
+        assert_eq!(serde_json::to_value(c.op).unwrap(), json!(op));
+    }
+    assert_eq!(develop(&h).masks[0].components.len(), 3);
+    assert!(!h.app.session.segmenter.busy());
+    assert!(!h.app.session.segmenter.download_status().running);
+    assert_eq!(h.app.ui.describe, None);
 }
 
 fn color_samples(h: &Headless) -> serde_json::Value {
@@ -2736,6 +3651,62 @@ fn effect_dropdown_applies_saves_and_shows_the_matching_effect() {
     assert_eq!(exec(&mut h, "mask.effects", json!({}))["current"], "Lift");
 }
 
+#[test]
+fn legacy_sky_says_so_once_per_session() {
+    let mut h = detail("panel.masking");
+    if h.app.session.segmenter.remote_endpoint().is_some() || !lightcraft_engine::segment::Segmenter::AVAILABLE {
+        lightcraft_testkit::skip!(Feature, "Sky only falls back with a notice in a SAM build with no remote worker");
+        return;
+    }
+    h.app.session.segmenter.dir = Some(std::env::temp_dir().join(format!("lc-sky-notice-{}", std::process::id())));
+    let toast = |h: &Headless| h.app.ui.toast.as_ref().map(|t| t.0.clone());
+    // a stored SAM sky mask used no fallback, and doesn't use up the notice
+    let seg = lightcraft_develop::SegMask::from_logits(4, &[8.0; 16]);
+    h.app.ui.toast = None; // opening the Masking panel says so
+    exec(&mut h, "mask.add", json!({"kind": "sky", "seg": seg}));
+    assert_eq!(toast(&h), None);
+    exec(&mut h, "mask.add", json!({"kind": "sky"}));
+    assert!(toast(&h).is_some_and(|t| t.contains("SAM 3")), "{:?}", toast(&h));
+    h.app.ui.toast = None;
+    exec(&mut h, "mask.add", json!({"kind": "sky"}));
+    exec(&mut h, "mask.addComponent", json!({"kind": "sky", "op": "add"}));
+    assert_eq!(toast(&h), None, "said once per session");
+    assert_eq!(develop(&h).masks.last().unwrap().components[1].shape, MaskShape::Sky);
+    // a new session says it again
+    h.app.ui.legacy_sky_noticed = false;
+    exec(&mut h, "mask.add", json!({"kind": "sky"}));
+    assert!(toast(&h).is_some());
+}
+
+#[test]
+fn the_sky_button_shows_the_legacy_notice_long_enough_to_read() {
+    let mut h = detail("panel.masking");
+    if h.app.session.segmenter.remote_endpoint().is_some() || !lightcraft_engine::segment::Segmenter::AVAILABLE {
+        lightcraft_testkit::skip!(Feature, "Sky only falls back with a notice in a SAM build with no remote worker");
+        return;
+    }
+    h.app.session.segmenter.dir = Some(std::env::temp_dir().join(format!("lc-sky-button-{}", std::process::id())));
+    h.app.ui.toast = None;
+    click(&mut h, "maskNew:sky");
+    h.step();
+    let (text, until, _) = h.app.ui.toast.clone().expect("the click left a notice");
+    assert!(text.contains("SAM 3"), "{text}");
+    assert!(until - h.app.tick_now() > 4.0, "{}", until - h.app.tick_now());
+}
+
+#[test]
+fn sam_sky_component_rows_read_sky_like_legacy_ones() {
+    use crate::panels::masking::component_label;
+    use lightcraft_develop::{MaskComponent, MaskOp};
+    let comp = |shape| MaskComponent { name: None, op: MaskOp::Add, invert: false, shape };
+    let prompt = |text: &str| MaskShape::Prompt { text: text.into(), seg: None, detail: vec![], edge: 0.0 };
+    assert_eq!(component_label(&comp(MaskShape::Sky)), "Sky");
+    assert_eq!(component_label(&comp(prompt("sky"))), "Sky");
+    assert_eq!(component_label(&comp(prompt("red car"))), "“red car”");
+    let named = MaskComponent { name: Some("Clouds".into()), ..comp(prompt("sky")) };
+    assert_eq!(component_label(&named), "Clouds");
+}
+
 /// #2311: picking Linear or Radial Gradient creates nothing; a drag on the photo draws the mask, as in Lightroom.
 /// A linear gradient starts where the drag began and ends where it ended; a radial one is centred where it began
 /// and reaches the pointer. The whole drag is one undo step, and the tool is put down after it.
@@ -2866,7 +3837,7 @@ fn gradient_shortcuts_and_components_wait_for_a_drag() {
     assert!(develop(&h).masks.is_empty(), "a drag without the tool draws nothing");
 
     exec(&mut h, "mask.add", json!({"kind": "luminanceRange"}));
-    click(&mut h, "button:maskMinus:1");
+    click(&mut h, "button:maskSubComp");
     click(&mut h, "maskComp:subtract:linear");
     assert_eq!(develop(&h).masks[0].components.len(), 1, "picking it adds nothing yet");
     assert_eq!(h.app.ui.tool, "draw:linear:subtract");
@@ -3427,6 +4398,41 @@ fn a_masks_lens_blur_block_picks_the_side_and_switches_off() {
     h.settle(SETTLE);
 }
 
+#[test]
+fn legacy_subject_says_so_once_per_session() {
+    let mut h = detail("panel.masking");
+    if h.app.session.segmenter.remote_endpoint().is_some() || !lightcraft_engine::segment::Segmenter::AVAILABLE {
+        lightcraft_testkit::skip!(Feature, "Subject only falls back with a notice in a SAM build with no remote worker");
+        return;
+    }
+    h.app.session.segmenter.dir = Some(std::env::temp_dir().join(format!("lc-subject-notice-{}", std::process::id())));
+    let toast = |h: &Headless| h.app.ui.toast.as_ref().map(|t| t.0.clone());
+    h.app.ui.toast = None;
+    exec(&mut h, "mask.add", json!({"kind": "subject"}));
+    assert!(toast(&h).is_some_and(|t| t.contains("Subject") && t.contains("SAM 3")), "{:?}", toast(&h));
+    assert_eq!(develop(&h).masks[0].components[0].shape, MaskShape::Subject);
+    h.app.ui.toast = None;
+    // a ui.set (a script, the control channel) doesn't make the session forget it said so
+    let r = h.request("ui.set", json!({"brushSize": 0.05}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    exec(&mut h, "mask.add", json!({"kind": "background"}));
+    assert_eq!(toast(&h), None, "said once per session");
+    assert_eq!(develop(&h).masks[1].components[0].shape, MaskShape::Background);
+}
+
+#[test]
+fn a_sam_subject_reads_subject_and_inverted_background() {
+    use lightcraft_develop::{MaskComponent, MaskOp};
+    let c = |invert| MaskComponent {
+        name: None,
+        op: MaskOp::Add,
+        invert,
+        shape: MaskShape::Prompt { text: lightcraft_engine::segment::SUBJECT_PROMPT.into(), seg: None, detail: vec![], edge: 0.0 },
+    };
+    assert_eq!(crate::panels::masking::component_label(&c(false)), "Subject");
+    assert_eq!(crate::panels::masking::component_label(&c(true)), "Background");
+}
+
 /// Review of #3988: a drag whose press, move and release arrive in one host frame still draws the gradient, from the
 /// press to the release. (The framework hands the press to one frame and the move and release to the next.)
 #[test]
@@ -3567,10 +4573,10 @@ fn another_new_mask_puts_down_a_picked_gradient() {
     let d = develop(&h);
     assert_eq!((d.masks.len(), d.masks[0].components.len()), (1, 1), "the drag drew no gradient");
 
-    click(&mut h, "button:maskPlus:1");
+    click(&mut h, "button:maskAddComp");
     click(&mut h, "maskComp:add:linear");
     assert_eq!(h.app.ui.tool, "draw:linear:add");
-    click(&mut h, "button:maskPlus:1");
+    click(&mut h, "button:maskAddComp");
     click(&mut h, "maskComp:add:luminanceRange");
     assert!(crate::panels::detail::gradient_tool(&h.app.ui.tool).is_none(), "put down: {}", h.app.ui.tool);
     let before = develop(&h).masks[0].components.len();
@@ -3751,8 +4757,7 @@ fn a_slow_pointer_pick_still_waits_for_a_drag() {
 
     let mut h = detail("panel.masking");
     exec(&mut h, "mask.add", json!({"kind": "luminanceRange"}));
-    let mid = h.app.session.active_mask.expect("a selected mask");
-    click(&mut h, &format!("button:maskPlus:{mid}"));
+    click(&mut h, "button:maskAddComp");
     held_click(&mut h, "maskComp:add:linear");
     assert_eq!(h.app.ui.tool, "draw:linear:add", "the menu row picks the tool");
     assert_eq!(develop(&h).masks[0].components.len(), 1, "and adds nothing yet");
@@ -3821,4 +4826,182 @@ fn the_wheel_scrolls_the_mask_settings_to_the_lens_blur_sliders() {
     let panel = h.app.widgets.iter().find(|(w, _)| w == "panel:right_panel").map(|(_, r)| *r).expect("the right panel is laid out");
     let last = h.app.widgets.iter().find(|(w, _)| w == "slider:lens_blur_transition").map(|(_, r)| *r).expect("the Transition slider is drawn");
     assert!(panel.contains_rect(last), "the Transition slider {last:?} is out of the right panel {panel:?}");
+}
+
+#[test]
+fn crop_suggestions_follow_the_remembered_ratio_before_the_first_edit() {
+    let mut h = detail("panel.crop");
+    h.settle(SETTLE);
+    let before = develop(&h);
+    h.app.ui.crop_default_aspect = Some(json!([1.0, 1.0]));
+    h.step();
+    let first = "button:cropSuggestion1";
+    assert!(h.step_until(SETTLE, |h| h.app.widgets.iter().any(|(key, _)| key == first)));
+    assert_eq!(develop(&h), before);
+    let r = h.request("ui.clickWidget", json!({"id":first}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    let p = h.app.session.catalog.photo(h.app.session.active().unwrap()).unwrap();
+    let edited = develop(&h);
+    assert!(edited.crop.aspect.is_some());
+    let ratio = edited.crop.geometry.rect_px(f64::from(p.width), f64::from(p.height)).aspect();
+    assert!((ratio - 1.0).abs() < 1e-6);
+    exec(&mut h, "edit.undo", json!({}));
+    assert_eq!(develop(&h), before);
+    h.settle(SETTLE);
+}
+
+#[test]
+fn crop_suggestions_refresh_when_denoising_finishes_without_replacing_the_photo() {
+    let mut session = lightcraft_engine::Session::with_demo();
+    let id = session.active().unwrap();
+    let mut settings = (*session.develop_of(id).unwrap()).clone();
+    assert!(lightcraft_develop::controls::set(&mut settings, "enhance.denoise", 60.0));
+    session
+        .commit("Denoise", lightcraft_catalog::Op::SetDevelop { id, settings: std::sync::Arc::new(settings), label: "Denoise".into(), edited: None })
+        .unwrap();
+    // Index the edited catalog on the first frame so a later stale-index refresh
+    // won't discard the simulated product, which exists only in memory.
+    let mut h = detail_with_app(LightcraftApp::new(session, Services { png: None, ..Default::default() }), "panel.crop");
+    let first = "button:cropSuggestion1";
+    let visible = |h: &Headless| h.app.widgets.iter().any(|(key, _)| key == first);
+    assert!(h.step_until(SETTLE, |h| visible(h)));
+    let owner = h.app.session.catalog.photo(id).unwrap().clone();
+    let before = develop(&h);
+    let previous = lightcraft_engine::crop_suggest::target(&h.app.session, &owner);
+    h.app
+        .session
+        .media
+        .denoise
+        .set(id, lightcraft_engine::media::DenoiseSpec { product: "finished".into(), key: "new correction".into(), make: None });
+    let refreshed = lightcraft_engine::crop_suggest::target(&h.app.session, &owner);
+    assert_ne!(refreshed, previous, "completing denoise changes the crop inputs");
+    h.step();
+    assert!(h.step_until(SETTLE, |h| visible(h)));
+    assert_eq!(lightcraft_engine::crop_suggest::target(&h.app.session, &owner), refreshed);
+    assert!(std::sync::Arc::ptr_eq(&owner, h.app.session.catalog.photo(id).unwrap()));
+    assert_eq!(develop(&h), before);
+    let r = h.request("ui.clickWidget", json!({"id":first}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    assert!(develop(&h).crop.geometry.rect.area() < before.crop.geometry.rect.area(), "the refreshed choice can be applied");
+    h.settle(SETTLE);
+}
+
+#[test]
+fn crop_suggestions_do_not_commit_to_an_auto_sync_selection() {
+    let mut h = detail("panel.crop");
+    let id = h.app.session.active().unwrap();
+    let other = h.app.session.catalog.photos().find(|p| p.id != id).unwrap().id;
+    exec(&mut h, "library.select", json!({"ids":[id.0,other.0],"active":id.0}));
+    let first = "button:cropSuggestion1";
+    assert!(h.step_until(SETTLE, |h| h.app.widgets.iter().any(|(key, _)| key == first)));
+    let before = [id, other].map(|p| h.app.session.develop_of(p).unwrap());
+    h.app.session.auto_sync = true;
+    let r = h.request("ui.clickWidget", json!({"id":first}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    assert!(h.app.session.interaction.is_none());
+    assert_eq!([id, other].map(|p| h.app.session.develop_of(p).unwrap()), before);
+    h.settle(SETTLE);
+}
+
+#[test]
+fn crop_suggestions_are_accessible_and_only_apply_the_chosen_rectangle() {
+    let mut h = detail("panel.crop");
+    h.view.ctx.enable_accesskit();
+    let before = develop(&h);
+    let first = "button:cropSuggestion1";
+    assert!(h.step_until(SETTLE, |h| h.app.widgets.iter().any(|(key, _)| key == first)));
+    h.step();
+    assert_eq!(develop(&h), before);
+    let tree = h.view.accesskit.as_ref().unwrap();
+    assert!(tree.nodes.iter().any(|(_, node)| node.role() == egui::accesskit::Role::Button && node.label().is_some_and(|s| s.starts_with("Crop 1"))));
+    let target = h.app.widget_hits.iter().find(|(key, _)| key == first).unwrap().1.id;
+    use craft::ui::runtime::focus::{self, FocusTarget};
+    assert!(focus::request(&h.view.ctx, FocusTarget::Id(target)));
+    h.step();
+    let result = h.request("ui.key", json!({"key":"Enter"}), T);
+    assert_eq!(result["ok"], true, "{result}");
+    h.step();
+    assert!(develop(&h).crop.geometry.rect.area() < before.crop.geometry.rect.area());
+    exec(&mut h, "edit.undo", json!({}));
+    assert_eq!(develop(&h), before);
+    h.settle(SETTLE);
+}
+
+fn on_screen(h: &Headless, id: &str) -> usize {
+    h.app.widgets.iter().filter(|(w, _)| w == id).count()
+}
+
+fn rect_of(h: &Headless, id: &str) -> egui::Rect {
+    h.app.widgets.iter().find(|(w, _)| w == id).unwrap_or_else(|| panic!("no widget {id} on screen")).1
+}
+
+/// With masks, the tiles wait behind New Mask; choosing one makes its mask and puts them away.
+#[test]
+fn new_mask_opens_the_tiles_and_choosing_one_adds_a_mask_and_closes_them() {
+    let mut h = detail("panel.masking");
+    h.step();
+    h.step();
+    assert_eq!(on_screen(&h, "maskNew:luminanceRange"), 1, "with no masks the tiles show");
+    assert_eq!(on_screen(&h, "button:maskNewToggle"), 0, "and there is no New Mask button");
+    exec(&mut h, "mask.add", json!({"kind": "luminanceRange"}));
+    h.step();
+    h.step();
+    assert_eq!(on_screen(&h, "maskNew:luminanceRange"), 0, "the tiles are put away once there is a mask");
+    assert_eq!(on_screen(&h, "button:maskNewToggle"), 1);
+    click(&mut h, "button:maskNewToggle");
+    h.step();
+    h.step();
+    assert_eq!(on_screen(&h, "maskNew:luminanceRange"), 1, "New Mask opens the tiles");
+    click(&mut h, "maskNew:luminanceRange");
+    h.step();
+    h.step();
+    assert_eq!(develop(&h).masks.len(), 2, "the tile made a mask");
+    assert_eq!(on_screen(&h, "maskNew:luminanceRange"), 0, "and the tiles closed");
+}
+
+/// The selected mask's parts sit under its row and above the next mask's row.
+#[test]
+fn parts_are_laid_out_between_their_masks_row_and_the_next() {
+    let mut h = detail("panel.masking");
+    exec(&mut h, "mask.add", json!({"kind": "luminanceRange"}));
+    exec(&mut h, "mask.add", json!({"kind": "linear"}));
+    exec(&mut h, "mask.select", json!({"id": 1}));
+    exec(&mut h, "mask.addComponent", json!({"id": 1, "op": "subtract", "kind": "linear"}));
+    h.step();
+    h.step();
+    let (row, first, second, next) = (rect_of(&h, "mask:1"), rect_of(&h, "component:0"), rect_of(&h, "component:1"), rect_of(&h, "mask:2"));
+    assert!(row.bottom() <= first.top(), "{row:?} {first:?}");
+    assert!(first.bottom() <= second.top(), "{first:?} {second:?}");
+    assert!(second.bottom() <= next.top(), "{second:?} {next:?}");
+}
+
+/// Everything the overlay used to show in the panel is in the options its row opens.
+#[test]
+fn the_overlay_options_hold_every_overlay_control_and_escape_closes_them() {
+    let mut h = detail("panel.masking");
+    exec(&mut h, "mask.add", json!({"kind": "linear"}));
+    h.step();
+    h.step();
+    assert_eq!(on_screen(&h, "button:maskOverlay"), 1, "Show Overlay is in the row");
+    assert_eq!(on_screen(&h, "button:maskOverlayOptions"), 1);
+    let options = ["dropdown:maskOverlayMode", "slider:ui.maskOverlayOpacity", "button:maskOverlayAll", "check:maskPins", "maskOverlayColor:e61e28"];
+    for id in options {
+        assert_eq!(on_screen(&h, id), 0, "{id} waits in the options");
+    }
+    click(&mut h, "button:maskOverlayOptions");
+    for _ in 0..4 {
+        h.step();
+    }
+    for id in options {
+        assert_eq!(on_screen(&h, id), 1, "{id} is reachable in the options");
+    }
+    let r = h.request("ui.key", json!({"key": "escape"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    for id in options {
+        assert_eq!(on_screen(&h, id), 0, "Escape closes the options: {id}");
+    }
 }

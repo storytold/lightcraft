@@ -12,11 +12,12 @@
 //!
 //! The attribution of the source is painted by the views (always visible, bottom right).
 
+use craft::theme::TypeRole;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use egui::{Align2, Color32, ColorImage, FontId, Painter, Rect, Stroke, StrokeKind, TextureHandle, TextureOptions, pos2, vec2};
+use egui::{Align2, Color32, ColorImage, Painter, Rect, Stroke, StrokeKind, TextureHandle, TextureOptions, pos2, vec2};
 use lightcraft_engine::Session;
 use lightcraft_engine::map::{TileEvent, TileImage, TileKey, TileService, Viewport};
 use lightcraft_geom::LatLon;
@@ -137,7 +138,7 @@ pub fn draw(session: &mut Session, painter: &Painter, rect: Rect, center: LatLon
             at,
             Align2::CENTER_CENTER,
             crate::i18n::tr("Map tiles are off (Settings › Map)"),
-            FontId::proportional(12.0),
+            crate::theme::Tokens::role_ctx(&ctx, TypeRole::Label),
             Color32::from_rgb(90, 96, 104),
         );
         return Drawn { offline: true, ..Drawn::default() };
@@ -152,7 +153,7 @@ pub fn draw(session: &mut Session, painter: &Painter, rect: Rect, center: LatLon
             at,
             Align2::CENTER_CENTER,
             crate::i18n::tr("Map tiles can't load in this build"),
-            FontId::proportional(12.0),
+            crate::theme::Tokens::role_ctx(&ctx, TypeRole::Label),
             Color32::from_rgb(90, 96, 104),
         );
         return Drawn { offline: true, ..Drawn::default() };

@@ -129,7 +129,6 @@ pub struct Tokens {
     pub strip_w: f32,
     pub slider_row_h: f32,
     pub section_h: f32,
-    pub film_h: f32,
 }
 
 /// An interface theme. Each belongs to the dark or the light family.
@@ -232,7 +231,6 @@ impl Default for Tokens {
             strip_w: 48.0,
             slider_row_h: 45.0,
             section_h: 57.0,
-            film_h: 142.0,
         }
     }
 }
@@ -344,6 +342,25 @@ impl Tokens {
     }
     pub fn semibold(&self, size: f32) -> FontId {
         FontId::new(size, FontFamily::Name(FONT_SEMIBOLD.into()))
+    }
+    /// The font of a type role. Text with a job takes its role here; `font` and `semibold` stay
+    /// for panels not yet moved and for drawn surfaces that compute a size.
+    pub fn role(ui: &egui::Ui, role: craft::theme::TypeRole) -> FontId {
+        Self::role_font(role, craft::ui::runtime::env::Env::of(ui).tokens.typography.get(role))
+    }
+    /// [`Self::role`] where only the context is at hand (an area, a tooltip or a painter outside a `Ui`): the role as
+    /// the app's root sets it.
+    pub fn role_ctx(ctx: &egui::Context, role: craft::theme::TypeRole) -> FontId {
+        Self::role_font(role, craft::ui::runtime::env::Env::of_root(ctx).tokens.typography.get(role))
+    }
+    /// The role's face from the framework, at the size LightCraft sets for it ([`crate::app::role_size`]).
+    fn role_font(role: craft::theme::TypeRole, style: craft::theme::TypeStyle) -> FontId {
+        let family = match style.font {
+            craft::theme::FontSlot::Ui => FontFamily::Proportional,
+            craft::theme::FontSlot::Mono => FontFamily::Monospace,
+            craft::theme::FontSlot::UiSemibold | craft::theme::FontSlot::UiCondensed => FontFamily::Name(FONT_SEMIBOLD.into()),
+        };
+        FontId::new(crate::app::role_size(role).unwrap_or(style.size), family)
     }
 }
 
@@ -484,14 +501,15 @@ pub fn font_definitions_with_chinese(craft: &'static [lightcraft_engine::CraftFo
 }
 
 /// The font families used by this app instance, including the browser's separately loaded face.
+///
+/// The embedded craft-fonts are named as a group, not family by family: the list is long, and the About dialog
+/// (which does not scroll) grew taller than a short window with it.
 pub fn font_credits(chinese_loaded: bool) -> String {
     let mut families = vec!["Inter"];
-    for f in lightcraft_engine::CRAFT_FONTS {
-        if !families.contains(&f.family) {
-            families.push(f.family);
-        }
+    if !lightcraft_engine::CRAFT_FONTS.is_empty() {
+        families.push(crate::i18n::tr("the craft-fonts families"));
     }
-    if chinese_loaded && !families.contains(&"Noto Sans CJK SC") {
+    if chinese_loaded && !lightcraft_engine::CRAFT_FONTS.iter().any(|f| f.family == "Noto Sans CJK SC") {
         families.push("Noto Sans CJK SC");
     }
     families.join(" / ")
@@ -675,6 +693,8 @@ pub fn apply_kind(ctx: &egui::Context, kind: ThemeKind) {
         s.spacing.item_spacing = egui::vec2(6.0, 4.0);
         s.spacing.button_padding = egui::vec2(8.0, 3.0);
         s.spacing.interact_size.y = 22.0;
+        // egui's own text styles, for the egui widgets that read them: exact sizes, not LightCraft text (that takes
+        // its size from the type roles)
         s.text_styles.insert(egui::TextStyle::Body, FontId::proportional(13.0));
         s.text_styles.insert(egui::TextStyle::Button, FontId::proportional(13.0));
         s.text_styles.insert(egui::TextStyle::Small, FontId::proportional(11.0));
@@ -691,6 +711,14 @@ mod tests {
     use super::*;
     use crate::button::contrast;
     use crate::i18n::{Locale, set_language};
+
+    /// The About dialog does not scroll, so its font line must not grow with the number of embedded families.
+    #[test]
+    fn the_font_credit_does_not_list_every_embedded_family() {
+        let credit = font_credits(true);
+        assert!(credit.starts_with("Inter"), "{credit}");
+        assert!(credit.chars().count() < 80, "{credit}");
+    }
 
     /// The selection ring is a mark on the grid: 3:1 or more against what it is drawn over, in
     /// every theme. The active photo's ring reads on the grid and on a selected or unselected
