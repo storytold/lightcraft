@@ -227,16 +227,18 @@ fn zip_with(entries: &[(&str, &str, bool)]) -> Vec<u8> {
 }
 
 /// #6073: a zip entry that can't be unpacked goes to both halves of the import, which name it alike (the zip's path
-/// and its own); the toast names it once, not also as an unreadable preset, whether the zip's other entries are read
-/// or it has none.
+/// and its own); the toast names it once, not also as an unreadable preset, and the command's reply gives it once across
+/// both halves' `failed` lists, whether the zip's other entries are read (profiles or presets) or it has none.
 #[test]
 fn a_zip_entry_that_cant_be_unpacked_is_reported_once() {
     let dir = temp_dir("zipentry");
     let mut h = app();
     let good = look_file("Entry Good", "EEEE0001");
     let mixed = [("Pack/good.xmp", good.as_str(), false), ("Pack/cut.xmp", good.as_str(), true)];
+    let preset = good.replace(r#"crs:PresetType="Look""#, r#"crs:PresetType="Normal""#).replace("Entry Good", "Entry Preset");
+    let presets = [("Pack/preset.xmp", preset.as_str(), false), ("Pack/cut.xmp", good.as_str(), true)];
     let only = [("Pack/cut.xmp", good.as_str(), true)];
-    for (file, entries) in [("mixed.zip", &mixed[..]), ("only.zip", &only[..])] {
+    for (file, entries) in [("mixed.zip", &mixed[..]), ("presets.zip", &presets[..]), ("only.zip", &only[..])] {
         let zip = dir.join(file);
         std::fs::write(&zip, zip_with(entries)).unwrap();
         let r = import(&mut h, &[&zip]);
@@ -245,6 +247,11 @@ fn a_zip_entry_that_cant_be_unpacked_is_reported_once() {
         assert!(t.contains(file), "the zip is named: {t}");
         assert_eq!(t.matches("cut.xmp").count(), 1, "the entry is named once: {t}");
         assert!(!t.contains("not readable"), "counted a second time as an unreadable preset: {t}");
+        let reply = &r["result"];
+        assert_eq!(reply["imported"].as_array().map(Vec::len), Some(usize::from(file == "presets.zip")), "{reply}");
+        let failed = [&reply["failed"], &reply["profiles"]["failed"]].map(|f| f.as_array().cloned().unwrap_or_default()).concat();
+        assert_eq!(failed.len(), 1, "one failure in the whole reply: {reply}");
+        assert!(failed[0][0].as_str().is_some_and(|name| name.contains(file) && name.ends_with("cut.xmp")), "{reply}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

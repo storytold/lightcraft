@@ -3255,14 +3255,14 @@ pub(crate) fn every_entry_said(zip: &str, reason: &str, said: &std::collections:
 }
 
 /// Import the preset files; adds to what `news` reports, and says what the import did with its profiles (both
-/// halves', one row per profile).
+/// halves', one row per profile). The reply's `failed` leaves out the failures `news` already has from the profile half.
 fn import_preset_files(app: &mut LightcraftApp, preset_paths: &[&String], news: &mut ImportNews) -> Result<Value, String> {
     if preset_paths.is_empty() {
         say_profiles(news);
         return Ok(json!({"imported": [], "failed": [], "skipped": 0}));
     }
-    let r = app.session.execute("preset.import", &json!({"paths": preset_paths})).map_err(|e| e.to_string());
-    if let Ok(v) = &r {
+    let mut r = app.session.execute("preset.import", &json!({"paths": preset_paths})).map_err(|e| e.to_string());
+    if let Ok(v) = &mut r {
         // Lightroom local adjustment presets land in the Masking panel's Effect menu: part of the same toast
         if v["effects"].as_array().is_some_and(|e| !e.is_empty()) {
             news.parts.push(crate::panels::mask_effects::import_toast(v));
@@ -3282,9 +3282,9 @@ fn import_preset_files(app: &mut LightcraftApp, preset_paths: &[&String], news: 
             }
         }
         let profile_news = !news.parts.is_empty() || !news.problems.is_empty();
-        // a zip goes to both halves: one the profile half already listed as a problem is not counted again (#6016)
-        let mut shown = v.clone();
-        if let Some(failed) = shown["failed"].as_array_mut() {
+        // a zip goes to both halves: a failure the profile half already listed is left out of this half's, so the toast
+        // counts it once (#6016) and the command's reply gives it once (in `profiles.failed`)
+        if let Some(failed) = v["failed"].as_array_mut() {
             let said: std::collections::HashSet<&str> = news.problems.iter().map(String::as_str).collect();
             let longest = said.iter().map(|row| row.len()).max().unwrap_or_default();
             // (the profile half names a file by its stem, and a zip's entry by the zip's path and its own; this half
@@ -3308,7 +3308,7 @@ fn import_preset_files(app: &mut LightcraftApp, preset_paths: &[&String], news: 
                 !(zip && every_entry_said(name, reason, &said, longest))
             });
         }
-        news.parts.extend(presets_sentence(&shown, profile_news));
+        news.parts.extend(presets_sentence(v, profile_news));
         if v["imported"].as_array().is_some_and(|i| !i.is_empty()) {
             app.ui.presets = true;
         }
