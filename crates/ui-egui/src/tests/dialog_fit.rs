@@ -74,6 +74,29 @@ fn export_dialog_fits_a_short_window_and_its_button_exports() {
     }
 }
 
+// Scenario: with a watermark, the Export dialog still scrolls down to its last row (#5663: the preview was left out
+// of the measured height, so the rows under it ran past the end of the scroll)
+#[test]
+fn export_dialog_with_a_watermark_scrolls_to_its_last_row() {
+    let mut h = export_dialog([1366.0, 690.0]);
+    if let Some(crate::state::Dialog::Export { opts, .. }) = &mut h.app.ui.dialog {
+        opts.watermark = Some(lightcraft_engine::export::Watermark { text: "© LightCraft".into(), ..Default::default() });
+    }
+    let shown = h.step_until(T, |h| h.app.widgets.iter().any(|(w, _)| w == "image:exportWatermarkPreview"));
+    assert!(shown, "the watermark preview is shown");
+    h.settle(T);
+    let dialog = rect(&h, "dialog:window");
+    h.request("ui.move", json!({"x": dialog.center().x, "y": dialog.center().y}), T);
+    for _ in 0..20 {
+        h.request("ui.scroll", json!({"dy": -2000.0}), T);
+        h.step();
+    }
+    h.settle(T);
+    let save = rect(&h, "button:exportSavePreset");
+    let footer = rect(&h, "button:dialogOk");
+    assert!(save.bottom() <= footer.top() && save.top() >= dialog.top(), "Save preset {save:?} is out of reach above the footer {footer:?}");
+}
+
 // Scenario: Cancel is on screen too, and closes the dialog
 #[test]
 fn export_dialog_cancel_is_on_screen_in_a_short_window() {
@@ -208,5 +231,27 @@ fn performance_tab_shows_where_ai_masks_run() {
         assert_eq!(fallback == CPU_CHOSEN, want == RunOn::Cpu, "{fallback}");
         // (its text says why it runs on the CPU now, so only its width changes)
         assert_eq!(rect(&h, "settings:aiMasksDevice").min, device.min, "the device line stays put");
+    }
+}
+
+// Regression for #6039: About reopens after OK, and its backdrop stops intercepting clicks after close.
+#[test]
+fn about_opens_again_after_ok_closed_it() {
+    let mut h = demo([1400.0, 900.0]);
+    let r = h.request("ui.set", json!({"view": "photoGrid"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    for _ in 0..2 {
+        open(&mut h, "app.about");
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, h.size);
+        assert!(screen.contains_rect(rect(&h, "button:dialogOk")), "About's OK is on screen");
+        let r = h.request("ui.clickWidget", json!({"id": "button:dialogOk"}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(T);
+        assert!(h.app.ui.dialog.is_none(), "OK closed About");
+
+        let photo = h.app.session.visible_cloned().into_iter().find(|&id| Some(id) != h.app.session.active()).expect("another grid photo");
+        let r = h.request("ui.clickWidget", json!({"id": format!("thumb:{}", photo.0)}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(h.app.session.active(), Some(photo), "grid clicks work after OK");
     }
 }

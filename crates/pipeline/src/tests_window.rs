@@ -133,6 +133,28 @@ fn spatial_adjustments_agree_inside_the_halo() {
     }
 }
 
+// Given process V18's Highlights (relative to the frame's tonal range), a window takes the range of the whole frame,
+// not of its own pixels: a window over the bright or the dark part renders as the full render does there
+#[test]
+fn highlights_take_the_frames_range_not_the_windows() {
+    let mut s = DevelopSettings::default();
+    assert!(s.process.process() >= lightcraft_develop::Process::V18);
+    controls::set(&mut s, "light.highlights", -100.0);
+    for (x, y) in [(0, 0), (W - 400, H - 300), (300, 180)] {
+        check("highlights", &s, PixelWindow { x, y, w: 400, h: 300 }, 6, 0.8);
+    }
+}
+
+// Given process V18's Highlights, a thumbnail and a large render measure the same frame range
+#[test]
+fn highlights_range_is_the_same_for_small_and_large_renders() {
+    let mut s = DevelopSettings::default();
+    controls::set(&mut s, "light.highlights", -60.0);
+    let range = |w: usize, h: usize| crate::plan(&scene(), &SourceInfo::default(), &s, &RenderRequest::fit(w, h)).hs_range.expect("range");
+    let (small, large) = (range(160, 120), range(W, H));
+    assert!((small.lo - large.lo).abs() < 1e-4 && (small.hi - large.hi).abs() < 1e-4, "{small:?} {large:?}");
+}
+
 // Given a huge virtual frame (48000 px: an 800 % zoom), only the window is rendered
 #[test]
 fn a_window_of_a_huge_frame_is_cheap() {
@@ -374,6 +396,17 @@ fn a_spot_with_its_source_outside_the_window_matches_the_whole_render() {
 fn a_spot_overlapping_the_window_edge_matches_the_whole_render() {
     let s = with_spot(lightcraft_develop::SpotMode::Heal, (0.30, 0.5), Some((-0.1, 0.0)));
     check_whole("edge", &s, PixelWindow { x: 300, y: 200, w: 240, h: 240 }, 1, 0.1);
+}
+
+// Given a saved spot without a source at the photo's edge, a window reaching that edge shows what the whole render
+// does: such spots keep the source they always had (new sources are picked differently, near edges)
+#[test]
+fn an_auto_source_spot_at_the_edge_matches_the_whole_render() {
+    use lightcraft_develop::SpotMode;
+    for mode in [SpotMode::Remove, SpotMode::Heal] {
+        let s = with_spot(mode, (0.99, 0.5), None);
+        check_whole(&format!("{mode:?}"), &s, PixelWindow { x: 700, y: 200, w: 260, h: 240 }, 1, 0.1);
+    }
 }
 
 /// Given a spot whose reads span exactly the 8192 px a window may grow to, a window over it is grown
