@@ -1207,7 +1207,8 @@ fn person_more_confirms_all_above_with_one_undo_step() {
     h.request("ui.move", json!({"x": 1, "y": 1}), t);
     set_page(&mut h);
     // Keyboard focus on the candidate makes the same batch action available without hovering it.
-    h.view.ctx.memory_mut(|m| m.request_focus(egui::Id::unique(("more-face", ids[2].0, 0_usize))));
+    let tile = crate::control::widget_hit(&h.app, &tile_id).expect("visible candidate with a registered hit");
+    h.view.ctx.memory_mut(|m| m.request_focus(tile.id));
     h.request("ui.key", json!({"key": "a"}), t);
     h.step();
     assert_eq!(

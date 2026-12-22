@@ -1118,6 +1118,40 @@ fn rereading_xmp_preserves_ignored_regions_and_other_metadata() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// Two people can share a rectangle. Reordering the packet or omitting the ignored
+/// person on export must not transfer the local decision to the other person.
+#[test]
+fn rereading_xmp_keeps_the_active_name_when_two_faces_share_a_box() {
+    let src = temp_dir("ignored-same-box");
+    let file = src.join("portrait.png");
+    write_png(&file, 9);
+    let sidecar = src.join("portrait.xmp");
+    // The local XMP writer omits regions. Duplicate the existing synthetic MWG entry
+    // to model a foreign editor writing two different names on the same box.
+    let (before, entries) = MWG_REGIONS.split_once("<rdf:Bag>").unwrap();
+    let (entry, after) = entries.split_once("</rdf:Bag>").unwrap();
+    let write = |names: &[&str]| {
+        let rows: String = names.iter().map(|name| entry.replace("Jane Doe", name)).collect();
+        std::fs::write(&sidecar, format!("{before}<rdf:Bag>{rows}</rdf:Bag>{after}")).unwrap();
+    };
+    write(&["Person A", "Person B"]);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    let active = s.catalog.photo(id).unwrap().meta.regions[0].clone();
+    s.execute("faces.ignore", &json!({"faces":[{"photo":id,"index":1,"rect":active.rect}]})).unwrap();
+    let ignored = s.catalog.photo(id).unwrap().meta.regions[1].clone();
+    for incoming in [&["Person A", "Person B"][..], &["Person B", "Person A"], &["Person A"], &["Person A", "Renamed B"]] {
+        write(incoming);
+        let read = s.execute("photo.readMetadataFromFile", &json!({"ids":[id]})).unwrap();
+        assert_eq!(read["failed"], json!([]), "{read}");
+        let regions = &s.catalog.photo(id).unwrap().meta.regions;
+        assert_eq!(regions.len(), 2);
+        assert!(regions.contains(&active) && regions.contains(&ignored), "{regions:?}");
+    }
+    let _ = std::fs::remove_dir_all(src);
+}
+
 /// A face region written by Lightroom (MWG-RS) into a sidecar reaches `Photo.meta.regions` on
 /// import — the same path real catalogs use, exercised end to end rather than just at the parser.
 #[test]

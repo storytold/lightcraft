@@ -39,6 +39,7 @@ use std::sync::Arc;
 
 use lightcraft_catalog::{ColorLabel, Flag, MediaKind, Op, Photo, PhotoId, Source};
 use lightcraft_develop::DevelopSettings;
+use lightcraft_meta::{Region, RegionKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -466,19 +467,7 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profi
             let frame = if sc.stored_regions { lightcraft_meta::RegionFrame::Stored } else { lightcraft_meta::RegionFrame::Detect };
             lightcraft_meta::upright_regions(&mut regions, frame, sc.regions_drawn_on, o, Some(stored));
         }
-        for ignored in m.regions.iter().filter(|r| r.kind == lightcraft_meta::RegionKind::IgnoredFace) {
-            let same_box = |r: &&mut lightcraft_meta::Region| {
-                r.kind == lightcraft_meta::RegionKind::Face
-                    && [r.rect.x0 - ignored.rect.x0, r.rect.y0 - ignored.rect.y0, r.rect.x1 - ignored.rect.x1, r.rect.y1 - ignored.rect.y1]
-                        .iter()
-                        .all(|delta| delta.abs() <= 1e-6)
-            };
-            if let Some(region) = regions.iter_mut().find(same_box) {
-                *region = ignored.clone();
-            } else {
-                regions.push(ignored.clone());
-            }
-        }
+        preserve_ignored_faces(&m.regions, &mut regions);
         m.regions = regions;
     }
     let merged = merge_develop(p, sc, luts, now);
@@ -486,6 +475,34 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profi
     // beside that sidecar's profile reference keeps the reference while the photo still has it ([`ProfileAtSave`])
     p.sidecar_read_profile = (!matches!(sc.develop, Some(DevelopPatch::Full(_)))).then(|| p.develop.profile.id.clone());
     merged
+}
+
+/// A foreign list can contain several names on the same upright box, in any order.
+/// Match all known ignores by name before a renamed face can take another's slot.
+fn preserve_ignored_faces(catalog: &[Region], incoming: &mut Vec<Region>) {
+    fn same_box(face: &Region, ignored: &Region) -> bool {
+        let (a, b) = (face.rect, ignored.rect);
+        face.kind == RegionKind::Face && [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|delta| delta.abs() <= 1e-6)
+    }
+
+    let mut unmatched = Vec::new();
+    for ignored in catalog.iter().filter(|r| r.kind == RegionKind::IgnoredFace) {
+        if let Some(face) = incoming.iter_mut().find(|r| same_box(r, ignored) && r.name == ignored.name) {
+            *face = ignored.clone();
+        } else {
+            unmatched.push(ignored);
+        }
+    }
+    for ignored in unmatched {
+        // Keep the geometry fallback for renames, but the file may simply have
+        // omitted the ignored face and kept a different, still-active person.
+        let active: HashSet<_> = catalog.iter().filter(|r| same_box(r, ignored)).map(|r| r.name.as_deref()).collect();
+        if let Some(face) = incoming.iter_mut().find(|r| same_box(r, ignored) && !active.contains(&r.name.as_deref())) {
+            *face = ignored.clone();
+        } else {
+            incoming.push(ignored.clone());
+        }
+    }
 }
 
 /// The develop half of [`merge_into`].

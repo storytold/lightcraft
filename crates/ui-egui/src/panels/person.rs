@@ -200,12 +200,12 @@ pub(crate) fn handle_bulk_key(app: &mut LightcraftApp, ctx: &egui::Context) -> b
             app.widgets.iter().any(|(id, rect)| id == &widget && pointer.is_some_and(|p| rect.contains(p)))
         })
         .or_else(|| {
-            page.more.iter().filter(|f| !app.ui.dismissed_faces.contains(&(f.photo, f.index))).find(|f| {
-                ctx.memory(|m| {
-                    m.has_focus(egui::Id::unique(("more-face", f.photo, f.index)))
-                        || m.has_focus(egui::Id::unique(("more-face-above", f.photo, f.index)))
-                })
-            })
+            let focused = ctx.memory(|m| m.focused())?;
+            let widget = app.widget_hits.iter().find(|(_, hit)| hit.id == focused).map(|(id, _)| id.as_str())?;
+            page.more
+                .iter()
+                .filter(|f| !app.ui.dismissed_faces.contains(&(f.photo, f.index)))
+                .find(|f| widget == format!("more-face:{}:{}", f.photo, f.index) || widget == format!("more-face-above:{}:{}", f.photo, f.index))
         });
     let Some(target) = target else { return false };
     let more: Vec<&Face> = page.more.iter().filter(|f| !app.ui.dismissed_faces.contains(&(f.photo, f.index))).collect();
@@ -517,7 +517,12 @@ fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, spec: &TileSpec) -> Hit {
     let target = host(name.to_string()).tooltip(tip);
     let target =
         if !more && app.ui.person_selection.active { target.selected(app.ui.person_selection.faces.contains(&(f.photo, f.index))) } else { target };
-    let resp = super::detail::host::target(ui, (salt, f.photo, f.index), r, target);
+    // The context menu follows its opener's ID. A refreshed box at this slot must
+    // be a new opener, even though its automation name still addresses the slot.
+    let lightcraft_geom::Rect { x0, y0, x1, y1 } = f.rect;
+    let box_key = [x0, y0, x1, y1].map(f64::to_bits);
+    let owner = (salt, app.session.library_generation(), name, f.photo, f.index, box_key);
+    let resp = super::detail::host::target(ui, owner, r, target);
     let real = super::detail::host::live(ui);
     if real {
         register_response(format!("{salt}:{}:{}", f.photo, f.index), r, &resp);
@@ -677,6 +682,45 @@ mod tests {
             }
             assert_eq!(h.app.session.undo.len(), undo, "{action}: a refused stale action adds no undo step");
         }
+    }
+
+    #[test]
+    fn refreshing_a_confirmed_face_does_not_retarget_its_open_ignore_menu() {
+        let timeout = std::time::Duration::from_secs(15);
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Default::default());
+        let id = app.session.active().unwrap();
+        let original = lightcraft_geom::Rect { x0: 0.1, y0: 0.1, x1: 0.3, y1: 0.4 };
+        let replacement = lightcraft_geom::Rect { x0: 0.5, y0: 0.2, x1: 0.8, y1: 0.6 };
+        let mut meta = app.session.catalog.photo(id).unwrap().meta.clone();
+        meta.regions =
+            vec![lightcraft_meta::Region { rect: original, kind: lightcraft_meta::RegionKind::Face, name: Some("Person".into()), description: None }];
+        app.session.commit("setup", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+        let mut h = crate::headless::Headless::new(app, [1400.0, 900.0], 1.0);
+        h.app.run("view.person", json!({"name": "Person"})).unwrap();
+        h.settle(timeout);
+        let tile = format!("person-face:{}:0", id.0);
+        let opened = h.request("ui.clickWidget", json!({"id": tile, "button": "right"}), timeout);
+        assert_eq!(opened["ok"], true, "{opened}");
+        h.step();
+        let old_action = h.app.widgets.iter().find(|(widget, _)| widget == "person:ignoreFace").expect("open Ignore menu").1.center();
+
+        h.app.run("photo.setRegion", json!({"id": id, "index": 0, "rect": replacement})).unwrap();
+        h.step();
+        h.step();
+        let (_, _, _, _, page) = h.app.caches.person_page.as_ref().unwrap();
+        assert_eq!(page.confirmed[0].rect, replacement, "the rendered page has received the replacement");
+        let undo = h.app.session.undo.len();
+        let clicked = h.request("ui.click", json!({"x": old_action.x, "y": old_action.y}), timeout);
+        assert_eq!(clicked["ok"], true, "{clicked}");
+        let face = &h.app.session.catalog.photo(id).unwrap().meta.regions[0];
+        assert_eq!(face.kind, lightcraft_meta::RegionKind::Face);
+        assert_eq!(face.rect, replacement);
+        assert_eq!(h.app.session.undo.len(), undo, "the stale menu cannot create an Undo step");
+
+        assert_eq!(h.request("ui.clickWidget", json!({"id": tile, "button": "right"}), timeout)["ok"], true);
+        h.step();
+        assert_eq!(h.request("ui.clickWidget", json!({"id": "person:ignoreFace"}), timeout)["ok"], true);
+        assert_eq!(h.app.session.catalog.photo(id).unwrap().meta.regions[0].kind, lightcraft_meta::RegionKind::IgnoredFace);
     }
 
     /// The suggested-face context menu must persist ignoring, without confirming the suggestion.

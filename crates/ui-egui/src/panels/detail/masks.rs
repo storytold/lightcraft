@@ -525,6 +525,10 @@ fn layout_labels(
         .iter()
         .enumerate()
         .map(|(index, r)| {
+            let (_, box_rect) = boxes[index];
+            if box_rect == Rect::NOTHING {
+                return None;
+            }
             // what the label says: the name, a guess to confirm ("Jane Doe?"), or on hover an invitation to name the face
             let is_face = r.kind == lightcraft_meta::RegionKind::Face;
             let hint = regions.hints.and_then(|h| h.by_index.get(&index));
@@ -540,8 +544,8 @@ fn layout_labels(
             if invitation {
                 return Some(Label { text, galley, color, fill_alpha, invitation, rect: Rect::NOTHING, caret: None });
             }
-            let (rect, caret) = place_label(boxes[index].1, galley.size() + pad * 2.0, clip, &placed, caret);
-            if boxes[index].1.intersects(clip) {
+            let (rect, caret) = place_label(box_rect, galley.size() + pad * 2.0, clip, &placed, caret);
+            if box_rect.intersects(clip) {
                 placed.push(rect);
             }
             Some(Label { text, galley, color, fill_alpha, invitation, rect, caret })
@@ -630,11 +634,15 @@ pub(super) fn region_overlay(
     // the box being dragged: (region index, its box so far)
     let drag_key = egui::Id::unique("region-drag");
     let live = live_drag(ui, drag_key, photo);
-    // each box as shown (normalized, and on screen)
+    // Keep catalog indices for commands. An ignored region has no screen box, so it
+    // cannot reserve room for its remove button or win hit testing over another box.
     let boxes: Vec<(lightcraft_geom::Rect, Rect)> = all
         .iter()
         .enumerate()
         .map(|(index, r)| {
+            if r.kind == lightcraft_meta::RegionKind::IgnoredFace {
+                return (r.rect, Rect::NOTHING);
+            }
             let norm = orient.map_norm_rect(live.filter(|(i, _)| *i == index).map_or(r.rect, |(_, n)| n));
             (norm, Rect::from_two_pos(map.screen(Point::new(norm.x0, norm.y0)), map.screen(Point::new(norm.x1, norm.y1))))
         })
@@ -658,7 +666,8 @@ pub(super) fn region_overlay(
         focus = Some((index, keys.activate));
         edit = keys.edit;
     }
-    for index in (0..all.len()).filter(|i| Some(*i) != hot).chain(hot) {
+    let order = (0..all.len()).filter(|&i| Some(i) != hot).chain(hot);
+    for index in order.filter(|&i| boxes[i].1 != Rect::NOTHING) {
         let r = &all[index];
         let dragging = live.filter(|(i, _)| *i == index);
         let (norm, rect) = boxes[index];
