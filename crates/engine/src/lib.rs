@@ -2214,6 +2214,22 @@ impl Session {
         self.catalog.photo(id).map(|p| p.develop.clone())
     }
 
+    /// The most masks whose adjustments a photo's full-size export applies, and its previews with it (`None`: its size is
+    /// unknown). The adjustments of a mask past it are left out ([`Self::masks_past_limit`]); Lens Blur can still keep
+    /// what it selects in focus. An export enlarged past the photo's size can apply fewer; a demo photo, drawn afresh at
+    /// each size, can show more in a preview than its export has.
+    pub fn max_masks(&self, id: PhotoId) -> Option<usize> {
+        let p = self.catalog.photo(id).filter(|p| p.width > 0 && p.height > 0)?;
+        Some(lightcraft_pipeline::masks::cap_for(p.width as usize, p.height as usize))
+    }
+
+    /// The photo's masks whose adjustments its renders leave out because [`Self::max_masks`] others come before them, in
+    /// order. A hidden mask, or one without components, is never one.
+    pub fn masks_past_limit(&self, id: PhotoId) -> Vec<u32> {
+        let (Some(p), Some(max)) = (self.catalog.photo(id), self.max_masks(id)) else { return Vec::new() };
+        lightcraft_pipeline::masks::past_limit(&p.develop.masks, max).map(|m| m.id).collect()
+    }
+
     /// Change a photo's develop settings. During an interaction the change is previewed without an
     /// undo step; otherwise it is committed with a history entry.
     pub fn set_develop(&mut self, id: PhotoId, settings: DevelopSettings, label: &str) -> Result<()> {

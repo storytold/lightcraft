@@ -517,6 +517,16 @@ Replies use `{id, ok, result}` or `{id, ok: false, error}`. In the photo snapsho
 (6500 = as shot) elsewhere, as described above. Re-read values after edits to reflect the stored result.
 Local mask adjustments are in the photo snapshot's `develop.masks`; use the mask commands from the
 registry (e.g. `mask.adjust`) for those, rather than treating global control values as mask values.
+A photo's renders apply the adjustments of only its first `maxMasks` visible masks that have components: fewer
+the larger the photo, about 22 at 24 MP and 5 at 100 MP. `photo.inspect` and the mask edits that reply with
+`activeMask` return `maxMasks` (`null` while the photo's size is unknown) and `appliedMasks`, the ids of those
+masks, in order. The adjustments of a visible mask with components that is missing from `appliedMasks` are left
+out of the preview and the export; hide, delete or combine others to make room. Lens Blur can still use such a
+mask as its `focus_mask`. Hidden masks and masks without components are not listed either, but take no room.
+`appliedMasks` does not say that a selection is ready: an Object mask with no clicks yet is listed and selects
+nothing. While `maxMasks` is `null`, `appliedMasks` lists every visible mask with components and says nothing about
+the limit: a render still caps by the size of the decoded source, so it can leave out some of them. An export
+enlarged past the photo's own size can apply fewer.
 
 Feedback uses polling: the channel sends replies to requests, with no unsolicited change events.
 Compare successive `photo.inspect` snapshots for photo-id or develop-setting changes, including GUI

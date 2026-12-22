@@ -71,6 +71,18 @@ mod tests {
         assert_eq!(app.ui.mask_overlay_hidden, [(photo, 8)]);
     }
 
+    /// A finished paste reports `changed` alone: the panel marks its masks, no notice pops up later.
+    #[test]
+    fn only_a_found_describe_mask_past_the_limit_is_announced() {
+        let mut app = LightcraftApp::new(crate::Session::with_demo(), crate::Services::default());
+        let ctx = egui::Context::default();
+        app.apply_ai_mask_results(&ctx, 0.0, Polled { changed: true, ..Default::default() });
+        assert!(app.ui.toast.is_none());
+        app.apply_ai_mask_results(&ctx, 0.0, Polled { changed: true, past_limit: true, ..Default::default() });
+        let max = app.session.max_masks(app.session.active().unwrap()).unwrap();
+        assert_eq!(app.ui.toast.as_ref().map(|t| t.0.clone()), Some(crate::panels::masking::mask_limit_text(max)));
+    }
+
     #[test]
     fn empty_pastes_do_not_announce_changes() {
         let mut app = app();
