@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### A Global wheel in Color Grading
+- Color Grading has a fifth tab, **Global**, for the wheel that tints all tones at once, with its Hue, Saturation and
+  Luminance. Its tint already showed on photos imported with one, but the panel had no way to see or change it. A dot on
+  the tab marks a photo that has a global tint (issue #6521).
+
 ### A clearer selection in the filmstrip
 - A selected thumbnail in the filmstrip now has a ring set a little apart from the picture, in place of the grey
   cell behind it. The active photo's ring is the heavier one. The grid, Compare and Survey are unchanged.

@@ -253,16 +253,16 @@ impl RenderJob {
         self
     }
 
-    /// Render with some colour grading wheels (shadows, midtones, highlights) switched off for
+    /// Render with some colour grading wheels (shadows, midtones, highlights, global) switched off for
     /// viewing (the wheel eyes in the Edit panel). The photo's settings are untouched; the result
     /// gets its own key and is never cached as the photo's preview or thumbnail.
-    pub fn with_hidden_grading(self, hidden: [bool; 3]) -> Self {
+    pub fn with_hidden_grading(self, hidden: [bool; 4]) -> Self {
         if !hidden.iter().any(|h| *h) {
             return self;
         }
         let mut s = (*self.settings).clone();
         let g = &mut s.grading;
-        for (off, wheel) in hidden.into_iter().zip([&mut g.shadows, &mut g.midtones, &mut g.highlights]) {
+        for (off, wheel) in hidden.into_iter().zip([&mut g.shadows, &mut g.midtones, &mut g.highlights, &mut g.global]) {
             if off {
                 *wheel = lightcraft_develop::Wheel::default();
             }
@@ -284,8 +284,8 @@ impl RenderJob {
             mask.visible = false;
             Some(mask.id) == s.lens_blur.focus_mask
         });
-        // The three lower bits identify the hidden grading wheels.
-        self.view_settings(s, 1 << 3)
+        // The four lower bits identify the hidden grading wheels.
+        self.view_settings(s, 1 << 4)
     }
 
     /// A temporary view needs a distinct result key and must never populate the photo's caches.

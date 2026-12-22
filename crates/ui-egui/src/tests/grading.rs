@@ -1,5 +1,5 @@
 //! Headless tests of the Color Grading flyout (issue #737): the 3-Way / Shadows / Midtones /
-//! Highlights tabs, the equal-size wheels, and each wheel's eye that hides its effect for viewing.
+//! Highlights / Global tabs, the equal-size wheels, and each wheel's eye that hides its effect for viewing.
 
 use std::time::Duration;
 
@@ -74,7 +74,7 @@ fn the_eye_hides_a_wheel_for_viewing_only_and_resets_on_another_photo() {
     h.step();
     h.step();
     click(&mut h, "wheelEye:midtones");
-    assert_eq!(h.app.ui.grading_hidden_for(id), [false, true, false]);
+    assert_eq!(h.app.ui.grading_hidden_for(id), [false, true, false, false]);
     // not an edit
     assert_eq!(h.app.session.catalog.photo(id).unwrap().develop.grading.midtones.sat, 50.0);
     // the eye stays on screen while the wheel is hidden, and shows it again
@@ -82,11 +82,84 @@ fn the_eye_hides_a_wheel_for_viewing_only_and_resets_on_another_photo() {
     h.step();
     assert!(widget(&h, "wheelEye:midtones").is_some());
     click(&mut h, "wheelEye:midtones");
-    assert_eq!(h.app.ui.grading_hidden_for(id), [false; 3]);
+    assert_eq!(h.app.ui.grading_hidden_for(id), [false; 4]);
     // hidden state belongs to one photo
     h.app.ui.set_grading_hidden(id, 0, true);
     let other = lightcraft_catalog::PhotoId(id.0 + 1);
-    assert_eq!(h.app.ui.grading_hidden_for(other), [false; 3]);
+    assert_eq!(h.app.ui.grading_hidden_for(other), [false; 4]);
+}
+
+#[test]
+fn the_global_tab_shows_one_bigger_wheel_without_blending_or_balance() {
+    let mut h = demo();
+    let small = widget(&h, "wheel:shadows").unwrap().width();
+    assert!(widget(&h, "wheel:global").is_none(), "3-Way has no global wheel");
+    click(&mut h, "icon:grading-global");
+    assert!(widget(&h, "wheel:global").unwrap().width() > small);
+    for key in ["shadows", "midtones", "highlights"] {
+        assert!(widget(&h, &format!("wheel:{key}")).is_none(), "{key}");
+    }
+    let slider = |c: &str| h.app.widgets.iter().any(|(w, _)| w.contains(c));
+    for c in ["grading.global.hue", "grading.global.sat", "grading.global.lum"] {
+        assert!(slider(c), "slider {c}");
+    }
+    assert!(!slider("grading.blending") && !slider("grading.balance"));
+}
+
+#[test]
+fn dragging_the_global_wheel_edits_only_it_in_one_undo_step_and_a_double_click_resets_it() {
+    let mut h = demo();
+    let id = h.app.session.active().unwrap();
+    click(&mut h, "icon:grading-global");
+    let grading = |h: &Headless| h.app.session.catalog.photo(id).unwrap().develop.grading;
+    let before = grading(&h);
+    let undo = h.app.session.undo.len();
+    let r = h.request("ui.dragWidget", json!({"id": "wheel:global", "dx": 20.0, "dy": -20.0, "steps": 12}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+    let after = grading(&h);
+    assert!(after.global.sat > 0.0 && after.global.hue != before.global.hue, "{:?}", after.global);
+    assert_eq!((after.shadows, after.midtones, after.highlights), (before.shadows, before.midtones, before.highlights));
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step per drag");
+    // not counted into the drag's press
+    for _ in 0..60 {
+        h.step();
+    }
+    let r = h.request("ui.clickWidget", json!({"id": "wheel:global", "count": 2, "fx": 0.7, "fy": 0.3}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+    assert_eq!((grading(&h).global.hue, grading(&h).global.sat), (0.0, 0.0));
+}
+
+#[test]
+fn a_global_tint_marks_the_global_tab_until_it_is_cleared() {
+    let mut h = demo();
+    assert!(widget(&h, "gradingEdited:global").is_none());
+    for control in ["grading.global.sat", "grading.global.lum"] {
+        for (value, marked) in [(20, true), (0, false)] {
+            h.app.session.execute("develop.set", &json!({"values": {control: value}})).unwrap();
+            h.step();
+            h.step();
+            assert_eq!(widget(&h, "gradingEdited:global").is_some(), marked, "{control} = {value}");
+        }
+    }
+}
+
+#[test]
+fn the_global_eye_hides_the_global_tint_for_viewing_only() {
+    let mut h = demo();
+    let id = h.app.session.active().unwrap();
+    h.app.session.execute("develop.set", &json!({"values": {"grading.global.sat": 50}})).unwrap();
+    click(&mut h, "icon:grading-global");
+    let r = h.request("ui.hoverWidget", json!({"id": "wheel:global"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+    click(&mut h, "wheelEye:global");
+    assert_eq!(h.app.ui.grading_hidden_for(id), [false, false, false, true]);
+    assert_eq!(h.app.session.catalog.photo(id).unwrap().develop.grading.global.sat, 50.0);
 }
 
 #[test]
