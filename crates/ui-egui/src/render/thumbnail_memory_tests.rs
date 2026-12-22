@@ -144,6 +144,9 @@ fn a_stand_in_is_asked_for_again_once_its_failure_is_forgotten() {
     app.renderer.quick_tried.insert(Slot::ThumbQuick(PhotoId(3)), 99);
     fail(&mut app.renderer, Slot::ThumbQuick(PhotoId(3)), 3);
 
+    // (photo 4's thumbnail failure replaced its stand-in's: only the note of that one is left)
+    app.renderer.quick_tried.insert(Slot::ThumbQuick(PhotoId(4)), 4);
+
     // a long scroll away from photo 1: more failures than are kept, nothing asks for it, photo 2 is on screen
     for id in 4..=MAX_FAILED_THUMBS as u64 + 4 {
         fail(&mut app.renderer, Slot::Thumb(PhotoId(id)), id);
@@ -152,6 +155,7 @@ fn a_stand_in_is_asked_for_again_once_its_failure_is_forgotten() {
     app.renderer.frame_drawn();
     app.renderer.evict_thumbs(&on_screen([2]));
     assert!(!app.renderer.failed.contains_key(&Slot::ThumbQuick(PhotoId(1))), "forgotten with the others");
+    assert!(!app.renderer.quick_asked(Slot::ThumbQuick(PhotoId(4))), "no note outlives the thumbnail's failure");
     assert!(app.renderer.failed.contains_key(&Slot::ThumbQuick(PhotoId(2))), "the cell on screen keeps its failure");
     ask(&mut app, 2);
     assert_eq!(app.renderer.pool.queued(), 0, "and the decoder isn't asked again for it");

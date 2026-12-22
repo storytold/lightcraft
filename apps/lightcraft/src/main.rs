@@ -37,6 +37,8 @@ mod control_server;
 mod dialog_filter;
 mod editors;
 mod hdr_display;
+#[cfg(target_os = "macos")]
+mod keep_awake;
 mod logging;
 #[cfg(target_os = "macos")]
 mod native_menu;
@@ -602,6 +604,11 @@ fn main() -> eframe::Result {
     let restart_library = library_dir.clone();
     if let Ok(mut l) = RESTART_LIBRARY.lock() {
         *l = restart_library.clone();
+    }
+    // "Auto" follows the system's preferred languages, as the web build follows the browser's:
+    // installed before the settings load, since a library without saved settings starts in it.
+    if let Some(language) = lightcraft_ui_egui::i18n::locale_from_tags(&sys_locale::get_locales().collect::<Vec<_>>()) {
+        lightcraft_ui_egui::i18n::set_default_language(language);
     }
     let (prefs, prefs_warning, keep_prefs_file) = load_prefs(in_memory);
     // the saved language from the start, so a failed start is reported in it too
