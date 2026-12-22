@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### A preset's preview on the next photo
+- Resting the pointer on a preset or profile now previews it on every photo. After a preview on one photo, the same
+  preset on another photo with the same settings and size (the next shot of a series, a virtual copy) showed no
+  preview until another preset was hovered.
+
 ### A clearer selection in the filmstrip
 - A selected thumbnail in the filmstrip now has a ring set a little apart from the picture, in place of the grey
   cell behind it. The active photo's ring is the heavier one. The grid, Compare and Survey are unchanged.
