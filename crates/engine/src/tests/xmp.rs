@@ -2857,7 +2857,8 @@ fn external_edit_reports_the_copies_made_before_a_failure() {
     // no `dir`: a demo photo has no folder for its copy
     assert!(s.execute("photo.editExternal", &json!({"ids": [demos[0], file]})).is_err(), "no copy was made: the error");
     assert_eq!((s.catalog.len(), edit_files()), (photos, 0), "the photo after the failure got no copy");
-    let r = s.execute("photo.editExternal", &json!({"ids": [file, demos[0], demos[1]]})).expect("one copy was made");
+    // (a photo named twice is not also one without a copy)
+    let r = s.execute("photo.editExternal", &json!({"ids": [file, demos[0], file, demos[1]]})).expect("one copy was made");
     let copies = r["copies"].as_array().unwrap();
     assert_eq!(copies.len(), 1, "{r}");
     assert_eq!(copies[0]["original"].as_u64(), Some(file), "{r}");
