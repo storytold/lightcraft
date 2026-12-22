@@ -871,8 +871,9 @@ pub struct UiState {
     /// toast, each while it has not expired: a toast set meanwhile does not replace it or shorten it.
     #[serde(skip)]
     pub kept_wb_toast: Option<(String, f64)>,
-    /// The error a Read Metadata from File left for photos it couldn't read, with its expiry. Drawn (and announced) on
-    /// its own line under the toast, so the same read's kept-profile notice in the toast stays beside it.
+    /// The error a Read Metadata from File or Save Metadata to File left for photos it couldn't read or write, with its
+    /// expiry. Drawn (and announced) on its own line under the toast, so a read's kept-profile notice in the toast
+    /// stays beside it.
     #[serde(skip)]
     pub metadata_failed_toast: Option<(String, f64)>,
     /// The result of the last Find Missing Photos (it searches in the background).

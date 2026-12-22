@@ -236,7 +236,7 @@ pub fn preview(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, max_h: f3
         if !tpl.description.is_empty() {
             said = format!("{said}\n{}", tpl.description);
         }
-        let galley = ui.painter().layout(said, Tokens::role(ui, TypeRole::Caption), Color32::WHITE, (room.width() - 8.0).max(1.0));
+        let galley = ui.painter().layout(said, Tokens::role(ui, TypeRole::Caption), t.photo_mark, (room.width() - 8.0).max(1.0));
         let band = Rect::from_min_size(
             pos2(room.left(), (room.bottom() - galley.size().y - 6.0).max(room.top())),
             vec2(room.width(), galley.size().y + 6.0),
@@ -245,8 +245,8 @@ pub fn preview(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, max_h: f3
             .ctx()
             .layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("settingsSlideshowTemplateSaid")))
             .with_clip_rect(room.intersect(ui.clip_rect()));
-        paint.rect_filled(band, 0.0, Color32::from_black_alpha(190));
-        paint.galley(pos2(band.left() + 4.0, band.top() + 3.0), galley, Color32::WHITE);
+        paint.rect_filled(band, 0.0, t.shade(190));
+        paint.galley(pos2(band.left() + 4.0, band.top() + 3.0), galley, t.photo_mark);
     }
     if let Some(title) = crate::panels::slide_titles::preview_shows(ui.ctx()) {
         title_preview(app, ui, t, rect, title, &look);
@@ -259,7 +259,7 @@ pub fn preview(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, max_h: f3
             Align2::CENTER_CENTER,
             crate::i18n::tr("Select a photo to preview its slide"),
             Tokens::role(ui, TypeRole::Label),
-            Color32::from_gray(200),
+            t.photo_text,
         );
         return;
     };
@@ -299,7 +299,7 @@ pub fn preview(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, max_h: f3
         |ui: &mut egui::Ui| hint(ui, t, "The selected photo as a slide. Playback fills the screen; the aspect preview only changes this preview.");
     let Some(tex) = app.renderer.textures.get(&Slot::SlidePreview).filter(|tex| tex.photo == id) else {
         p.rect_filled(rect, 0.0, Color32::from_rgb(s.backdrop_color[0], s.backdrop_color[1], s.backdrop_color[2]));
-        p.text(rect.center(), Align2::CENTER_CENTER, crate::i18n::tr("Rendering…"), Tokens::role(ui, TypeRole::Label), Color32::from_gray(200));
+        p.text(rect.center(), Align2::CENTER_CENTER, crate::i18n::tr("Rendering…"), Tokens::role(ui, TypeRole::Label), t.photo_text);
         // (the hint too: the render lands on a frame nobody can name, and a line that came with it would push
         // the pinned preview's block, and the page under it, down while a control is being clicked)
         say(ui);
@@ -312,7 +312,7 @@ pub fn preview(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, max_h: f3
         let aspect = app.session.slide_photo_aspect(id).unwrap_or(1.5);
         let l = lightcraft_slideshow::layout(&s, aspect, tex.size[0], tex.size[1]);
         let (kx, ky) = (drawn.width() / tex.size[0].max(1) as f32, drawn.height() / tex.size[1].max(1) as f32);
-        let stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(120, 170, 255, 200));
+        let stroke = Stroke::new(1.0, t.photo_accent.gamma_multiply_u8(200));
         let x = |v: f64| drawn.left() + v as f32 * kx;
         let y = |v: f64| drawn.top() + v as f32 * ky;
         for gx in [x(l.cell.x0), x(l.cell.x1)] {
@@ -355,7 +355,7 @@ fn title_preview(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, rect: R
         None => {
             let c = look.titles.screen(title).color;
             p.rect_filled(rect, 0.0, Color32::from_rgb(c[0], c[1], c[2]));
-            p.text(rect.center(), Align2::CENTER_CENTER, crate::i18n::tr("Rendering…"), Tokens::role(ui, TypeRole::Label), Color32::from_gray(200));
+            p.text(rect.center(), Align2::CENTER_CENTER, crate::i18n::tr("Rendering…"), Tokens::role(ui, TypeRole::Label), t.photo_text);
         }
     }
     let hint_text = match (title, look.titles.screen(title).enabled) {
