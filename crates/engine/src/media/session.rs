@@ -816,7 +816,9 @@ impl crate::Session {
 
     /// The White Balance Selector's preview-level source of photo `id` and its facts, loading it now when it isn't in
     /// memory, and keeping it there so the loupe and the pick read the same pixels (the source the selector holds
-    /// for the loupe, when the preview slot refused it, is read as it is, not loaded again). `learn`: record what the decode
+    /// for the loupe, when the preview slot refused it, is read as it is, not loaded again; when none can be loaded,
+    /// the photo's thumbnail-level source in memory is read instead, and the error is the load's only without one).
+    /// `learn`: record what the decode
     /// read of the file in the catalog; without it (a read-only query) a source that would teach something is not
     /// kept, as in [`Self::cache_source_read_only`].
     pub(crate) fn wb_source_now(&mut self, id: PhotoId, learn: bool) -> Result<(Arc<Rgb32f>, SourceInfo), String> {
@@ -829,7 +831,16 @@ impl crate::Session {
             let facts = self.wb_facts(&p, &src);
             return Ok((src.image, facts));
         }
-        let src = self.media.wb_source_ref(&p).load_source()?;
+        let src = match self.media.wb_source_ref(&p).load_source() {
+            Ok(src) => src,
+            // no preview-level source can be had: a thumbnail-level one in memory stands in, as it did for a pick
+            // before the loupe (it is read as it is, and kept nowhere)
+            Err(e) => {
+                let thumb = self.media.standing_source(&p, SourceLevel::Thumb).ok_or(e)?;
+                let facts = self.wb_facts(&p, &thumb);
+                return Ok((thumb.image, facts));
+            }
+        };
         let (image, facts) = (src.image.clone(), self.wb_facts(&p, &src));
         let teaches = src.info.as_ref().is_some_and(|info| self.as_shot_wb_to_learn(id, info).is_some());
         if learn && let Some(info) = &src.info {
@@ -842,7 +853,8 @@ impl crate::Session {
     }
 
     /// [`Self::wb_source_now`] from memory alone: `None` when no preview-level source there stands in and the
-    /// selector holds none loaded for the photo's decode now ([`Self::wb_finish_load`]).
+    /// selector holds none for the photo's decode now (what loaded, or after a failed load the thumbnail-level source
+    /// in memory: [`Self::wb_finish_load`]).
     pub(crate) fn wb_source_cached(&mut self, id: PhotoId) -> Option<(Arc<Rgb32f>, SourceInfo)> {
         let p = self.catalog.photo(id)?.clone();
         let src = match self.media.standing_source(&p, SourceLevel::Preview) {
@@ -879,10 +891,23 @@ impl crate::Session {
 
     /// Keep what a [`WbLoadJob`] loaded, when the photo is still decoded the way the job was made for (else it is
     /// dropped). A source the preview cache refuses (it lacks the denoised picture the photo has on record) is kept
-    /// for the selector alone, so the loupe shows it, and no render stands on it. The error is the load's own.
+    /// for the selector alone, so the loupe shows it, and no render stands on it. A load that failed leaves the
+    /// photo's thumbnail-level source in memory, when one stands in, held the same way (the pick reads it too,
+    /// [`Self::wb_source_now`]). The error is the load's own.
     pub fn wb_finish_load(&mut self, loaded: WbLoaded) -> Result<(), String> {
         let WbLoaded { id, key, result } = loaded;
-        let src = result?;
+        let src = match result {
+            Ok(src) => src,
+            Err(e) => {
+                if self.wb_source_key(id).as_ref() == Some(&key)
+                    && let Some(p) = self.catalog.photo(id).cloned()
+                    && let Some(thumb) = self.media.standing_source(&p, SourceLevel::Thumb)
+                {
+                    self.media.hold_wb_source(id, key, thumb);
+                }
+                return Err(e);
+            }
+        };
         if self.wb_source_key(id).as_ref() == Some(&key) {
             if let Some(info) = &src.info {
                 self.learn_as_shot_wb(id, info);

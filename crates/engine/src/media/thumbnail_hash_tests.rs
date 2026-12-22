@@ -320,6 +320,30 @@ fn the_selector_reads_a_loaded_source_the_preview_cache_refuses() {
     assert!(s.wb_source_cached(id).is_none());
 }
 
+/// When the preview-level source cannot be loaded, a thumbnail-level one in memory stands in for the pick, the sample
+/// and (once its load failed) the loupe; with none in memory the load's error stands.
+#[test]
+fn a_pick_falls_back_to_a_thumbnail_in_memory_when_the_preview_cannot_be_loaded() {
+    let id = PhotoId(1);
+    let mut s = session();
+    s.media.file_loader =
+        Some(Arc::new(
+            |_, edge, _: crate::media::RawDecode<'_>| {
+                if edge > 600 { Err("the original is gone".to_string()) } else { Ok((Rgb32f::new(8, 8), SourceInfo::default())) }
+            },
+        ));
+    assert!(s.wb_source_now(id, true).is_err(), "nothing in memory: the load's error");
+    let thumb = s.source_now(id, SourceLevel::Thumb).unwrap();
+    let (read, _) = s.wb_source_now(id, true).unwrap();
+    assert!(Arc::ptr_eq(&read, &thumb), "the pick reads the thumbnail");
+    assert!(!s.media.has_source(id, SourceLevel::Preview), "and keeps it nowhere else");
+    assert!(s.wb_source_cached(id).is_none(), "the loupe tries the load first");
+    let job = s.wb_load_job(id).unwrap();
+    assert!(s.wb_finish_load(job.load()).is_err(), "the load's own error");
+    let (shown, _) = s.wb_source_cached(id).unwrap();
+    assert!(Arc::ptr_eq(&shown, &thumb), "the loupe reads what the pick reads");
+}
+
 /// A pick and a sample read the pixels the loupe shows from the held source (not another load), the held source is
 /// counted in the memory report, and it goes when the photo's decode changes.
 #[test]
