@@ -1183,14 +1183,12 @@ pub fn specs() -> Vec<CommandSpec> {
                 {
                     return Err(bad("develop.profile", format!("unknown profile `{id}`")));
                 }
-                // an imported camera profile whose file is missing or damaged: choosing it would develop with the
-                // file's own colour without saying so
-                if crate::cmd::dcp_profiles::is_dcp_id(&id) && !s.media.camera_profiles.contains_key(&id) {
-                    return Err(bad("develop.profile", format!("camera profile `{id}` can't be used: its file is missing or damaged")));
-                }
-                // the same for an imported LUT that couldn't be loaded: the photo would render with no profile
-                if s.lut_profiles.iter().any(|x| x.id == id && !x.usable(&s.media.imported_profiles)) {
-                    return Err(bad("develop.profile", format!("LUT profile `{id}` can't be used: its file is missing or damaged")));
+                // an imported camera profile whose file is missing or damaged (choosing it would develop with the
+                // file's own colour without saying so), or an imported LUT that couldn't be loaded (the photo would
+                // render with no profile)
+                if s.profile_is_missing(&id) {
+                    let kind = if crate::cmd::dcp_profiles::is_dcp_id(&id) { "camera" } else { "LUT" };
+                    return Err(bad("develop.profile", format!("{kind} profile `{id}` can't be used: its file is missing or damaged")));
                 }
                 // a profile made for one camera (`crs:CameraModelRestriction`) is for that camera's photos only: on
                 // another, it would render as no profile
@@ -1644,6 +1642,26 @@ pub fn specs() -> Vec<CommandSpec> {
                     d.geometry.upright_transform = None;
                     Ok(())
                 })
+            }
+        ),
+        cmd!(
+            "geometry.constrainCrop",
+            "Constrain Crop",
+            [],
+            None,
+            "{enabled?: bool (default: toggle)} — keep the crop inside the warped photo: turning it on tightens the stored crop until no blank corner is left → {enabled}",
+            has_active,
+            |s, p| {
+                let id = active(s, "geometry.constrainCrop")?;
+                let enabled = match p.get("enabled") {
+                    None => !s.develop_of(id).unwrap_or_default().geometry.constrain_crop,
+                    Some(v) => v.as_bool().ok_or_else(|| bad("geometry.constrainCrop", "`enabled` must be true or false"))?,
+                };
+                edit(s, "geometry.constrainCrop", "Constrain Crop", |d| {
+                    d.geometry.constrain_crop = enabled;
+                    Ok(())
+                })?;
+                Ok(json!({"enabled": enabled}))
             }
         ),
         // ---- copy / paste / sync

@@ -2,6 +2,108 @@
 
 ## Unreleased
 
+### Raws can start from the camera's sharpening and noise reduction
+- Nikon Z cameras record their Picture Control's sharpening (and, on the Z 8, Z 9 and Z f, its clarity and mid-range
+  sharpening) and their noise reduction in every NEF. Turn on Settings → Import → **Use the sharpening and noise
+  reduction the camera recorded** and new raws start from the values their file records instead of LightCraft's
+  generic ones. A raw that records none, or is shown only from its embedded preview, keeps the usual defaults, and so
+  does any single value a file doesn't record. A default preset still goes on top, and Reset returns to that import
+  look (the camera's values with the default preset over them). Off by default; photos already in the library don't
+  change. Agents: `library.preferences {"import": {"cameraDetail": true}}` (issue #6397).
+
+### Language: Sync with System
+- Settings ▸ General ▸ Language has a new first choice, Sync with System. Choosing it switches to the system's
+  preferred language right away (the browser's in the web build) and keeps following it each time LightCraft starts.
+  Before, a language chosen once was kept for good and nothing went back. A new installation starts with it chosen,
+  and choosing any language turns it off.
+
+### The desktop app starts in the system's language
+- On macOS, Windows and Linux, a library with no saved settings now opens in the first of the system's preferred
+  languages that LightCraft has a catalog for (Russian for `ru-SK`, German for `de-AT`), as the web build follows the
+  browser's languages. Before, it opened in English unless `LIGHTCRAFT_LANGUAGE` was set. A language chosen in
+  Settings ▸ General ▸ Language is kept as before.
+
+### Rating, flag and colour label changes confirm what happened
+- Rating, flag and colour label changes show the same bottom toast from shortcuts, menus and buttons. This includes
+  `Shift+X`, `Shift+Z`, `Shift+U`, grid `Shift+P` and `[` / `]`. When Shift or Auto Advance moves on, the toast reports
+  what was applied to the photo you just worked on. A refused shortcut shows no toast and leaves the photo unchanged.
+- For a batch, the toast counts distinct photos the command acted on, including any that already had the value
+  ("Rated ★★★ · 12 photos"). A bracket or backtick step that leaves mixed values says "Rating changed · 12 photos"
+  or "Flag changed · 12 photos".
+
+### Undo after the first Custom Order move
+- Dragging photos in an album while another sort is on switches the view to Custom Order. Undoing that move now also
+  brings back the sort that was shown before it, so the album looks as it did before the drag; redo switches to Custom
+  Order again. A sort chosen after the move stays (issue #6373).
+
+### Lightroom catalog imports clear stale edits
+
+- When the import applies an edited photo's catalog develop settings, omitted sliders, masks and crop return to
+  their defaults. This clears stale values from cached XMP, file sidecars and existing records. If the catalog
+  supplies an invalid or deferred crop, the import keeps the crop it already has and applies the remaining
+  settings. Cached XMP still supplies metadata and heal and clone spots. For edited photos without readable
+  develop settings, the import continues to use the cached XMP when available.
+
+### Leaving a text field saves your edit
+- Edits to Info, Copyright, Creator, the Auto Import album, slideshow text and template names, and effect preset
+  names now save even when you hide the field, switch libraries, close the window or quit. Press Esc to cancel.
+- If an edit can't be saved, LightCraft stops the close, quit or library switch and shows the error. Correct the
+  text to save it, or repeat the action without changing the text to discard it.
+
+### Develop compressed Olympus and OM System ORFs
+- Supported lossless ORFs now open with their sensor data. To update a photo previously marked **Preview only**,
+  connect the original and open its library or revisit its folder in Local. LightCraft keeps your edits and history
+  and updates existing Smart Previews. See [ORF support and recovery](orf-compression.md).
+
+### The grid's thumbnails follow the memory budget, and unreadable files stop filling the log
+- The thumbnails the grid and the filmstrip kept off screen were capped at 600 pictures whatever Settings ▸ Performance ▸
+  Memory for caches said: a small budget still gave them up to about 400 MB, and a large one never used its room. Those
+  off screen are now kept up to a quarter of the budget (the ones on screen stay, over it if need be), so a smaller
+  budget keeps fewer pictures off screen and a larger one more.
+- A folder whose files can't be read (a drive that went to sleep, a card of damaged files) wrote a warning, with the
+  file's path, for every photo the grid asked about, and kept a note of each one for as long as the app ran. The log
+  now has the first 20 such warnings and then one a second, saying how many it left out (in a line of its own once
+  the failures stop); `LIGHTCRAFT_LOG=debug` still lists every one. The notes, which keep the grid from asking for
+  the same file every frame, are kept for the photos on screen, and for 1,024 others at most.
+- `ui.inspect` reports the grid's thumbnails and the budget past which the ones off screen are dropped, and
+  `library.memory` the photo records of the catalog, which the memory budget doesn't limit (`docs/control-protocol.md`,
+  `docs/gpu-pipeline.md`).
+
+### Loading thumbnails look different from unreadable ones
+- A grid cell or filmstrip tile whose thumbnail hasn't arrived yet now shows three small dots on its gray placeholder.
+  One whose file can't be read still shows its warning icon. The dots stand still (so a Reduce motion setting has
+  nothing to stop), and they are left off tiles too small to hold them. A video's placeholder stays plain.
+
+### Custom Order in albums
+- Put an album's photos in the order of your story: View → Sort → Custom Order (or the sort menu in the bottom
+  bar), then drag photos in the grid; a line shows where they land. Dragging while another sort is on switches to
+  Custom Order, as in Lightroom Classic. Without dragging, View → Sort → Move Earlier in Album (⌘⇧←, Ctrl+Shift+← on Windows and Linux) and Move Later in
+  Album (⌘⇧→) move the selected photos one place. A stack moves as one, wherever its photos are. The order is saved with the album; photos added later go at
+  the end. Rename `{seq}` and export number a selection in this order. Agents: `album.orderPhotos`,
+  `album.setPhotoOrder`, `album.moveEarlier`, `album.moveLater`, `library.sort {"key": "custom"}`. Duplicate Album
+  (`album.duplicate`) keeps the order, so the copy can be arranged independently. Libraries saved with it can't
+  be opened by older versions (catalog format 26).
+
+### Catalog format 27 remembers which raw a DNG came from
+- LightCraft now saves a content hash for both the original raw and the converted DNG. This lets Import recognise
+  the raw after you reopen the library and lets Restore check that the DNG still matches.
+- **Older versions cannot open a library upgraded to format 27**, even if you never convert a photo. On desktop,
+  LightCraft backs up the old catalog files in the library folder before upgrading. If it has to defer the upgrade,
+  compatible changes can still be saved. Saving a DNG’s origin requires a successful upgrade first.
+  See [how to go back to an older version](catalog-persistence.md#going-back-to-an-older-version).
+
+### A key for Constrain Crop
+- In Help ▸ Keyboard Shortcuts, enable **Show commands without a shortcut** to assign a key to Constrain Crop.
+  The key toggles the setting and announces its new state even with the Geometry panel closed. Scripts can run
+  `geometry.constrainCrop` (issue #4874).
+
+### Previews are built once
+- Background preparation now builds previews at the same size as File ▸ Previews ▸ Build Standard-Sized Previews
+  (the Settings → Performance size, else at least 2560 px), so that build skips them instead of rendering every one
+  again (issue #3947).
+- A library whose photos were prepared in the background before this change is prepared once more, at the new size,
+  the first time it is opened.
+
 ### Naming faces no longer makes the window wait
 - In People, the unnamed faces are put in order in the background. Naming a face takes it off the list at once and the
   others stay where they are until the new order is ready. The comparisons with the other named people are reused.
@@ -314,6 +416,12 @@
   be written to at all (or is a link) is refused before any photo is imported, naming it, since the import index must
   be saved there; a failed import-index write now names the file instead of reporting "invalid parameters".
 
+### Background previews wait for the face scan
+- While faces are being found, the background preparation (Settings ▸ Performance) no longer builds the previews of
+  every photo in view at the same time: both decode and develop each photo, and side by side they slowed the scan and
+  the window. A preparation already under way pauses, and the previews are built once the scan is done, also when you
+  are back in the grid by then (issue #5466).
+
 ### Show in Folders lands on the photo
 - Photo ▸ Show in Folders, and the same item in a photo's right-click menu, now make that photo the active one in its
   folder. From a multi-selection that is the photo you right-clicked, and the selected photos in that folder stay
@@ -353,6 +461,13 @@
 - Import Lightroom Catalog… and XMP sidecars now keep the colour labels of a Lightroom Classic used in German, French,
   Spanish or Italian, whose default label set names the colours in that language (`Rot`, `Jaune`, `Verde`, `Viola`…).
   Before, those photos came in with no label (issue #4560).
+
+### A new sort order or a reshuffle keeps your place
+- Choosing another sort, flipping its direction, pressing Reshuffle or changing the date grouping no longer leaves the
+  grid scrolled to where the photos used to be. If the active photo was on screen, the grid scrolls to wherever it
+  landed (the filmstrip follows it too); if you had scrolled away from it, the grid starts at the top of the new
+  arrangement. Rating or editing a photo under a sort it affects still never moves the scroll position.
+
 ## 0.23.0 (2026-12-13)
 
 ### Profile XMP files import as profiles
@@ -605,6 +720,13 @@
 - With lens or perspective correction on, the White Balance Selector read the photo's colour at another spot than the
   one under the pointer: the correction moves pixels, and the click wasn't moved back with them. Near the edges of a
   strongly corrected photo that was often the colour next to the one you clicked. It now samples the pixel you click.
+
+### A slow render says so even with the loading message off
+- With View Options' Show message when loading or rendering photos turned off, the loupe now still says "Rendering…"
+  once a render has been on its way for 3 seconds, so the old picture on screen doesn't look like a frozen app. A render
+  that finishes sooner stays quiet, as the setting asks. The same goes for a photo with nothing on screen yet: its
+  centred "Rendering…" appears after 3 seconds. With the message on, nothing changes: it still appears after half a
+  second (at once over an empty canvas).
 
 ### Screen readers name filmstrip thumbnails like the grid's and read thumbnails as selectable items
 - A thumbnail in the filmstrip is now named as the grid's cell for the same photo is: the file name, then its rating,

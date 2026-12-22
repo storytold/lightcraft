@@ -24,7 +24,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use lightcraft_engine::Session;
-use lightcraft_mcp::{Backend, DEFAULT_ADDR, Headless, Remote, Server, expand_paths};
+use lightcraft_mcp::{Backend, DEFAULT_ADDR, Headless, Remote, Server, expand_paths, expand_startup_paths};
 use serde_json::{Value, json};
 
 const USAGE: &str = "\
@@ -414,6 +414,8 @@ fn mcp(args: &[String]) -> Result<(), String> {
     if when_closed.is_some() && !live {
         return Err("--when-closed decides what happens while LightCraft is closed; this session works without a window (--headless, FILES, --demo, --library, --connect, no AI-MCP flag or no settings folder)".into());
     }
+    // what went wrong reading the startup folders, for the client as well as stderr
+    let mut startup_warnings = Vec::new();
     let backend: Box<dyn Backend> = match (connect, live_dir) {
         (Some(addr), _) => {
             if !files.is_empty() || demo || library.is_some() {
@@ -438,6 +440,7 @@ fn mcp(args: &[String]) -> Result<(), String> {
             Box::new(live::Live::new(config))
         }
         (None, None) => {
+            let (paths, warnings) = expand_startup_paths(&files).inspect_err(|message| Server::reject_stdio(message))?;
             let mut h = match &library {
                 Some(dir) => {
                     let mut h = Headless::default();
@@ -454,8 +457,11 @@ fn mcp(args: &[String]) -> Result<(), String> {
                 None if demo => Headless::demo(),
                 None => Headless::default(),
             };
+            for warning in &warnings {
+                eprintln!("lightcraft-cli mcp: warning: {warning}");
+            }
+            startup_warnings = warnings;
             if !files.is_empty() {
-                let paths = expand_paths(&files);
                 // A folder with no photos yet still serves (photos come later through `import`);
                 // `library.import` refuses an empty list, which would end the server before it starts.
                 if paths.is_empty() {
@@ -469,7 +475,7 @@ fn mcp(args: &[String]) -> Result<(), String> {
         }
     };
     eprintln!("lightcraft-cli mcp: serving MCP on stdio ({})", backend.describe());
-    let mut server = Server::new(backend).with_command_tools(command_tools);
+    let mut server = Server::new(backend).with_command_tools(command_tools).with_startup_warnings(startup_warnings);
     server.serve_stdio(std::io::stdout()).map_err(|e| e.to_string())
 }
 
@@ -903,7 +909,9 @@ fn render(args: &[String]) -> Result<(), String> {
         lightcraft_engine::export::write_file(sc, bytes)?;
         eprintln!("lightcraft-cli: wrote {sc}");
     }
-    eprintln!("lightcraft-cli: wrote {output} ({}×{})", e.width, e.height);
+    let limit =
+        e.limit_quality.filter(|q| *q < o.quality).zip(o.limit_kb).map(|(q, kb)| format!(", JPEG quality {q} to fit {kb} KB")).unwrap_or_default();
+    eprintln!("lightcraft-cli: wrote {output} ({}×{}{limit})", e.width, e.height);
     if let Some(photos) = after.run(&[json!({"path": output})], false) {
         if let Some(err) = photos.get("error").and_then(Value::as_str) {
             return Err(format!("render: {output} was written, but {err}"));

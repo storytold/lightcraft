@@ -5758,6 +5758,7 @@ dependencies = [
  "raw-window-handle",
  "rfd",
  "serde_json",
+ "sys-locale",
  "thiserror 2.0.21",
  "winit",
  "winresource",
@@ -5770,6 +5771,7 @@ name = "lightcraft-catalog"
 version = "0.23.0"
 dependencies = [
  "chrono",
+ "craft-i18n",
  "crc32fast",
  "dhat",
  "libc",
@@ -5778,8 +5780,10 @@ dependencies = [
  "lightcraft-meta",
  "lightcraft-raw",
  "lightcraft-testkit",
+ "lightcraft-wincolor",
  "log",
  "proptest",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

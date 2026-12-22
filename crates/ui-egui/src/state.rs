@@ -1,5 +1,7 @@
 //! UI state (serde: saved as preferences, readable/settable through the control channel).
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 
 mod dialog;
@@ -375,6 +377,14 @@ pub struct UiState {
     pub docking_version: u32,
     #[serde(default = "crate::i18n::default_language")]
     pub language: crate::i18n::Locale,
+    /// Settings ▸ General ▸ Language ▸ "Sync with System": `language` is the host's default
+    /// ([`crate::i18n::default_language`]) at each start, not the one saved. On for a fresh install
+    /// (its first language is the system's, not a choice), off for a file without it (the settings
+    /// of an older build hold a chosen language); written only while on, so a file of an explicit
+    /// choice reads unchanged by an older build, which also keeps the language saved beside it
+    /// when it reads a file with the flag on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub follow_system_language: bool,
     /// Saving the library is failing (announced with a toast; the top bar shows a warning until
     /// a later save succeeds).
     #[serde(skip)]
@@ -402,6 +412,9 @@ pub struct UiState {
     #[serde(skip)]
     pub crop_pan_photo: Option<(u64, u64)>,
     pub view: ViewMode,
+    /// The grid last on show (Photo Grid or Square Grid): where Esc and G from a photo, and the
+    /// paths that bring up the grid, go back to (see [`UiState::grid`]).
+    pub last_grid: ViewMode,
     pub left_panel: bool,
     pub right: RightPanel,
     /// The right panel F8 (`view.rightPanel`) hid, which the next F8 shows again.
@@ -798,6 +811,9 @@ pub struct UiState {
     /// `keywordList`); the others are open.
     #[serde(deserialize_with = "lenient_ids")]
     pub folded_sections: Vec<String>,
+    /// The Crop panel's Manual Adjustments (the seven Geometry sliders) are open. Saved with the other panel state
+    /// (`cropManualOpen`); closed when a preferences file from before it has no such field.
+    pub crop_manual_open: bool,
     /// The photo the Masking panel's New Mask tiles were opened for (the New Mask button): they show although the
     /// photo has masks, and only for that photo. Choosing a tile closes them. Not kept between sessions.
     #[serde(skip)]
@@ -855,8 +871,9 @@ pub struct UiState {
     /// toast, each while it has not expired: a toast set meanwhile does not replace it or shorten it.
     #[serde(skip)]
     pub kept_wb_toast: Option<(String, f64)>,
-    /// The error a Read Metadata from File left for photos it couldn't read, with its expiry. Drawn (and announced) on
-    /// its own line under the toast, so the same read's kept-profile notice in the toast stays beside it.
+    /// The error a Read Metadata from File or Save Metadata to File left for photos it couldn't read or write, with its
+    /// expiry. Drawn (and announced) on its own line under the toast, so a read's kept-profile notice in the toast
+    /// stays beside it.
     #[serde(skip)]
     pub metadata_failed_toast: Option<(String, f64)>,
     /// The result of the last Find Missing Photos (it searches in the background).
@@ -883,6 +900,15 @@ pub struct UiState {
     /// Photos to look up for a lens profile on the next frame (Enable Lens Corrections ticked without one).
     #[serde(skip)]
     pub lens_lookup_ids: Vec<lightcraft_catalog::PhotoId>,
+    /// Local database profiles already saved by an explicit lookup waiting to resume.
+    #[serde(skip)]
+    pub lens_lookup_committed_local: HashSet<lightcraft_catalog::PhotoId>,
+    /// Local photos whose database profiles need replacing after an interrupted explicit lookup.
+    #[serde(skip)]
+    pub lens_replacement_ids: Vec<lightcraft_catalog::PhotoId>,
+    /// Library generation that owns the queued photo IDs.
+    #[serde(skip)]
+    pub lens_lookup_library: Option<u64>,
     #[serde(skip)]
     pub status: String,
     #[serde(skip)]
@@ -905,6 +931,28 @@ pub struct UiState {
 pub const TOGGLE_HISTORY: usize = 16;
 
 impl UiState {
+    pub(crate) fn lens_lookup_queue(&mut self, library: u64) -> &mut Vec<lightcraft_catalog::PhotoId> {
+        if self.lens_lookup_library != Some(library) {
+            self.lens_lookup_ids.clear();
+            self.lens_lookup_committed_local.clear();
+            self.lens_replacement_ids.clear();
+            self.lens_lookup_library = Some(library);
+        }
+        &mut self.lens_lookup_ids
+    }
+
+    /// The grid to go to: the one on show, or else the one last on show.
+    pub fn grid(&self) -> ViewMode {
+        if self.view.is_grid() { self.view } else { self.last_grid }
+    }
+
+    /// Notes the grid on show, for [`UiState::grid`].
+    pub fn note_grid(&mut self) {
+        if self.view.is_grid() {
+            self.last_grid = self.view;
+        }
+    }
+
     /// Notes the panel on show: a tool panel opened from another panel (or from none) remembers
     /// that one, to put it back when the tool closes; any other panel forgets it.
     pub fn note_right(&mut self) {
@@ -1033,6 +1081,7 @@ impl Default for UiState {
             docking: None,
             docking_version: crate::docking::DOCKING_VERSION,
             language: crate::i18n::default_language(),
+            follow_system_language: true,
             unsaved_seen: false,
             frame_rate: std::env::var("LIGHTCRAFT_FPS").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes")),
             crop_pan: egui::Vec2::ZERO,
@@ -1041,6 +1090,7 @@ impl Default for UiState {
             crop_pan_photo: None,
             luminance_map_restore: None,
             view: ViewMode::Detail,
+            last_grid: ViewMode::PhotoGrid,
             left_panel: false,
             left_width: LEFT_WIDTH.default,
             right_width: RIGHT_WIDTH.default,
@@ -1186,6 +1236,7 @@ impl Default for UiState {
             keywording_view: KeywordingView::default(),
             keyword_chips_all: None,
             folded_sections: Vec::new(),
+            crop_manual_open: false,
             mask_create_open: None,
             mask_open_groups: vec!["maskLight".into()],
             keyword_list_open: Vec::new(),
@@ -1219,6 +1270,9 @@ impl Default for UiState {
             lens_download_checked: false,
             lens_refreshed: None,
             lens_lookup_ids: Vec::new(),
+            lens_lookup_committed_local: HashSet::new(),
+            lens_replacement_ids: Vec::new(),
+            lens_lookup_library: None,
             status: String::new(),
             dialog: None,
             print: Default::default(),
@@ -1350,6 +1404,12 @@ impl UiState {
             self.open_flyouts.push(id.to_string());
         }
     }
+    /// Syncing with the system's language: the language is the host's now ([`crate::i18n::default_language`]).
+    pub fn resolve_language(&mut self) {
+        if self.follow_system_language {
+            self.language = crate::i18n::default_language();
+        }
+    }
     /// Carry over from `now`, the state a `ui.set` replaces, the saved or built-in ratio picked by name in the aspect
     /// menu (runtime only): two ratios of one shape are told apart only by it. The one picked with the remembered
     /// ratio goes with that ratio, so it stays only while the call leaves the remembered ratio as it is.
@@ -1379,6 +1439,7 @@ impl UiState {
 
     /// Clamp values restored from disk.
     pub fn sanitized(mut self) -> Self {
+        self.resolve_language();
         if !self.lab_channels.contains(&true) {
             self.lab_channels = [true; 3];
         }
@@ -1418,9 +1479,13 @@ impl UiState {
         if !crate::state::PREVIEW_LIMITS.contains(&self.settings.preview_limit) {
             self.settings.preview_limit = AppSettings::default().preview_limit;
         }
+        if !self.last_grid.is_grid() {
+            self.last_grid = ViewMode::PhotoGrid;
+        }
+        self.note_grid();
         match self.settings.startup_view {
             StartupView::Last => {}
-            StartupView::Grid => self.view = ViewMode::PhotoGrid,
+            StartupView::Grid => self.view = self.last_grid,
             StartupView::Detail => self.view = ViewMode::Detail,
         }
         self
@@ -1462,22 +1527,20 @@ fn lenient_ids<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D:
 /// the control's id alone would then restore the client's settings instead of the drag's, and close its edit.
 #[derive(Clone, Debug)]
 pub struct InteractionOwner {
-    photo: lightcraft_catalog::PhotoId,
-    label: String,
-    /// The settings the interaction began from. The interaction never replaces them, and holding a clone keeps
-    /// their address from being reused, so two interactions are told apart by where they hold them.
+    serial: u64,
+    /// Serials are session-local. Keep the original settings to distinguish sessions too.
     original: std::sync::Arc<lightcraft_develop::DevelopSettings>,
 }
 
 impl InteractionOwner {
     /// The owner of `interaction`, for the gesture that began it.
     pub fn of(interaction: &lightcraft_engine::Interaction) -> Self {
-        Self { photo: interaction.photo, label: interaction.label.clone(), original: interaction.original.clone() }
+        Self { serial: interaction.serial, original: interaction.original.clone() }
     }
 
     /// Whether `interaction` is the one this owner began.
     pub fn owns(&self, interaction: &lightcraft_engine::Interaction) -> bool {
-        interaction.photo == self.photo && interaction.label == self.label && std::sync::Arc::ptr_eq(&interaction.original, &self.original)
+        interaction.serial == self.serial && std::sync::Arc::ptr_eq(&interaction.original, &self.original)
     }
 
     /// Whether the session's live interaction is this one. `false` once another client replaced it, so the

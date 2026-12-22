@@ -124,6 +124,16 @@ pub enum Icon {
     Warning,
     /// A virtual copy: a page with a folded corner.
     VirtualCopy,
+    /// Turn the photo a quarter turn to the left: an open circle with an arrowhead pointing counter-clockwise.
+    RotateLeft,
+    /// Turn the photo a quarter turn to the right: [`Icon::RotateLeft`] mirrored.
+    RotateRight,
+    /// Mirror the photo left to right: two triangles either side of a vertical dashed axis.
+    FlipHorizontal,
+    /// Mirror the photo top to bottom: two triangles either side of a horizontal dashed axis.
+    FlipVertical,
+    /// Swap the crop's orientation: a portrait and a landscape frame with a small turn arrow.
+    SwapAspect,
     /// Auto Fix (#4856): a magic wand, a diagonal stick with sparkles round its tip.
     Wand,
 }
@@ -769,6 +779,60 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
                 pen.dot(x, 8.5, 1.1);
             }
         }
+        RotateLeft => turn_arrow(&pen, false),
+        RotateRight => turn_arrow(&pen, true),
+        FlipHorizontal => {
+            dashes(&pen, (10.0, 2.5), (10.0, 17.5));
+            pen.closed(&[(8.0, 5.0), (8.0, 15.0), (3.0, 15.0)]);
+            pen.closed(&[(12.0, 5.0), (12.0, 15.0), (17.0, 15.0)]);
+        }
+        FlipVertical => {
+            dashes(&pen, (2.5, 10.0), (17.5, 10.0));
+            pen.closed(&[(5.0, 8.0), (15.0, 8.0), (15.0, 3.0)]);
+            pen.closed(&[(5.0, 12.0), (15.0, 12.0), (15.0, 17.0)]);
+        }
+        SwapAspect => {
+            // a portrait frame and a landscape one, and a turn arrow over the landscape one
+            pen.rect(3.0, 4.0, 8.5, 14.0, 1.0);
+            pen.rect(9.5, 11.5, 17.0, 16.5, 1.0);
+            pen.arc(13.0, 8.5, 3.5, 200.0, 340.0);
+            pen.line(&[(17.5, 4.3), (16.4, 7.2), (13.7, 5.6)]);
+        }
+    }
+}
+
+/// A turn arrow: three quarters of a circle with an arrowhead on the end that points counter-clockwise; `right` mirrors
+/// it across the vertical axis, so the two turns are mirror images.
+fn turn_arrow(pen: &Pen<'_>, right: bool) {
+    let m = |x: f32| if right { 20.0 - x } else { x };
+    let (cx, cy, r) = (10.0_f32, 10.5_f32, 6.0_f32);
+    let start = 205.0_f32.to_radians();
+    let arc: Vec<(f32, f32)> = (0..=24)
+        .map(|i| {
+            let a = (205.0 + 265.0 * i as f32 / 24.0).to_radians();
+            (m(cx + r * a.cos()), cy + r * a.sin())
+        })
+        .collect();
+    pen.line(&arc);
+    // the head sits on the arc's start, along the tangent that runs against the arc's own direction
+    let tip = (cx + r * start.cos(), cy + r * start.sin());
+    let along = (start.sin(), -start.cos());
+    let across = (-along.1, along.0);
+    let back = (tip.0 - along.0 * 3.4, tip.1 - along.1 * 3.4);
+    let barb = |side: f32| (m(back.0 + across.0 * side * 2.8), back.1 + across.1 * side * 2.8);
+    pen.line(&[barb(1.0), (m(tip.0), tip.1), barb(-1.0)]);
+}
+
+/// A dashed straight line from `a` to `b` on the 20×20 grid.
+fn dashes(pen: &Pen<'_>, a: (f32, f32), b: (f32, f32)) {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let len = dx.hypot(dy);
+    let (dash, gap) = (2.0_f32, 1.5_f32);
+    let mut at = 0.0_f32;
+    while at < len {
+        let end = (at + dash).min(len);
+        pen.line(&[(a.0 + dx * at / len, a.1 + dy * at / len), (a.0 + dx * end / len, a.1 + dy * end / len)]);
+        at += dash + gap;
     }
 }
 

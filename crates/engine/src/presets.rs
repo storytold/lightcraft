@@ -757,6 +757,21 @@ impl Session {
         self.dcp_profiles.iter().find(|p| p.id == id).map(|p| (p.name.as_str(), crate::cmd::dcp_profiles::DCP_GROUP))
     }
 
+    /// Whether a photo's profile setting `id` names a profile this library can't render with: one that was deleted (a
+    /// history step or snapshot from before keeps its id), an imported camera profile whose file is missing or damaged,
+    /// or an imported LUT that couldn't be loaded. The photo then renders without it; the id stays, so the profile is
+    /// used again once it is back. `develop.profile` refuses to choose such a profile.
+    pub fn profile_is_missing(&self, id: &str) -> bool {
+        // (an empty id renders as Color)
+        if id.is_empty() || profile(id).is_some() {
+            return false;
+        }
+        if let Some(p) = self.lut_profiles.iter().find(|p| p.id == id) {
+            return !p.usable(&self.media.imported_profiles);
+        }
+        !(self.dcp_profiles.iter().any(|p| p.id == id) && self.media.camera_profiles.contains_key(id))
+    }
+
     /// The imported profiles as (id, name, group): LUT profiles, then camera profiles (`.dcp`). A camera profile
     /// whose file is missing or damaged (not loaded when the library opened) is left out, so it can't be chosen; its
     /// entry stays and it is offered again once the file is back.

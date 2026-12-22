@@ -1,6 +1,7 @@
 //! The Detail (loupe) view: the developed photo, before/after, zoom & pan, the filmstrip, and the
 //! on-canvas tools (crop, brush/gradient masks, remove spots, white-balance picker).
 
+use craft::theme::TypeRole;
 use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use lightcraft_catalog::PhotoId;
 use lightcraft_develop::{DevelopSettings, MaskShape};
@@ -18,6 +19,8 @@ mod brush;
 mod crop;
 mod filmstrip;
 mod geometry;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod hidden_preview_tests;
 pub(crate) mod host;
 mod info;
 mod lens_blur;
@@ -51,14 +54,12 @@ pub use geometry::CanvasMap;
 pub(crate) use geometry::focus_box;
 use geometry::{animated_rect, middle_pan};
 pub(crate) use geometry::{fit_rect, fit_texture_rect, focus_pan, navigate_gesture, output_px, pan_image, render_size, snap_fit_rect, texture_side};
-#[cfg(test)]
-use info::RENDERING_AFTER_SECS;
 use info::camera_preview_badge;
 use info::{
     FILTER_PILL_HEIGHT, FILTER_PILL_INSET, brief_info, filter_pill, filter_pill_shown, info_overlay, info_overlay_extent, label_badge_rect,
     preview_only_pill, quick_name,
 };
-pub(crate) use info::{draw_focus_point, failed_pill, loupe_pill, rendering_overdue};
+pub(crate) use info::{RENDERING_AFTER_SECS, SLOW_RENDERING_AFTER_SECS, draw_focus_point, failed_pill, loupe_pill, rendering_overdue_for};
 use lens_blur::{lens_blur_brush_overlay, lens_blur_shape_overlay};
 use look_ahead::BEHIND;
 pub use look_ahead::LookAhead;
@@ -298,12 +299,14 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // hovering a preset or profile: the photo with that look, shown instead of the loupe render
     // once it is ready (nothing is committed)
     let hover_key = request_hover(app, &ask, [sw, sh]);
-    if !interacting {
+    // A screenshot can paint a hidden desktop viewport without needing its neighbours.
+    let prepare_neighbours = !interacting && !app.defer_previews(ui.ctx());
+    if prepare_neighbours {
         prefetch_neighbours(app, id, main_area, ppp, texture_side, !crop_tool);
     }
     // until the loupe has this photo: show its cached render / embedded preview / a thumbnail
     request_stand_in(app, id, want, !crop_tool);
-    if !interacting {
+    if prepare_neighbours {
         // (what Settings ▸ Performance lets this mode prepare ahead)
         let prepare = prepare_ahead(app);
         look_ahead(app, id, want.max(8), !crop_tool, prepare);
@@ -347,11 +350,12 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let draw = |slot: Slot, r: Rect, clip: Rect| draw_slot(app, &p, id, ppp, &SlotDraw { slot, r, clip, turn });
     // soft proofing: a paper-white surround and the proof's name, as Lightroom shows it
     if app.ui.soft_proof && !fullscreen {
-        proof_surround(app, &p, &t, canvas);
+        proof_surround(app, &p, canvas);
     }
     let (shown, painted);
     // the Before label's pill, painted once the window renders are down (they would cover it)
     let mut before_badge: Option<(Rect, std::sync::Arc<egui::Galley>)> = None;
+    let mut none_up = false;
     // below what else lives in the canvas' top-left corner: the filter pill, the info overlay
     let pill_inset = if !fullscreen && filter_pill_shown(app) { FILTER_PILL_INSET + FILTER_PILL_HEIGHT } else { 0.0 };
     let badge_top_inset = pill_inset.max(info_overlay_extent(app, &p, &photo));
@@ -372,7 +376,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         none_message(app, ui, &p, canvas, id, Slot::Before, shown);
         // on the photo itself, so it gets the hover label's dark pill to stay readable over light
         // pictures; painted after the window renders below, which would cover it zoomed in
-        let g = p.layout_no_wrap(crate::i18n::tr("Before").to_string(), t.font(12.0), Color32::WHITE);
+        let g = p.layout_no_wrap(crate::i18n::tr("Before").to_string(), Tokens::role_ctx(p.ctx(), TypeRole::Label), Color32::WHITE);
         before_badge = Some((label_badge_rect(img_rect, canvas, g.size(), badge_top_inset), g));
     } else if let Some((_key, label)) = &hover_key
         && let Some(tex) = app.renderer.textures.get(&Slot::Hover).filter(|t| t.photo == id)
@@ -380,7 +384,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         // the hovered look is the edits with it, so a wipe keeps it on the After side too (#2248), with its label
         let after_side = wipe.after_clip(app.ui.before_after);
         (_, painted) = draw(Slot::Hover, img_rect, after_side);
-        let g = p.layout_no_wrap(label.to_string(), t.font(12.0), Color32::WHITE);
+        let g = p.layout_no_wrap(label.to_string(), Tokens::role_ctx(p.ctx(), TypeRole::Label), Color32::WHITE);
         let bg = label_badge_rect(fit_texture_rect(img_rect, tex.size), after_side, g.size(), badge_top_inset);
         paint_badge(&p, bg, g);
         shown = "hover";
@@ -388,8 +392,11 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         // a wipe draws the After view only on its side of the line: the Before side is the Before view's (#2248)
         let after_side = wipe.after_clip(app.ui.before_after);
         (shown, painted) = draw(Slot::Main, img_rect, after_side);
-        none_message(app, ui, &p, after_side, id, Slot::Main, shown);
+        none_up = none_message(app, ui, &p, after_side, id, Slot::Main, shown);
     }
+    // (forgets the wait unless the canvas is still empty and waiting; a stand-in that lands now carries
+    // the wait on to the pill, so it covers the whole render, not each display state on its own)
+    let empty_wait = end_empty_wait(ui.ctx(), id, none_up, now);
     // a wipe shows the Before whole-frame render on its side of the line…
     let line = crate::region::wipe_line(wipe.cut, canvas);
     draw_wipe_before(app, ui, &p, id, ppp, &wipe, show_before);
@@ -434,13 +441,16 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // Space held over a tool: the view's hand takes the pointer from it (#1895)
     crate::space_hand::interact(app, ui, canvas, (main_area, img_rect), split.then(|| (areas[0], before_img)));
     // drawn and hit-tested above the loupe and its tools: clicks on it pan
-    let nav = navigator(app, ui, canvas, img_rect, id);
+    let nav = navigator(app, ui, (canvas, main_area), img_rect, id);
     // what is on screen isn't the render on its way (a stand-in, the last render after an edit,
     // a magnified frame under its window): say so once that has lasted a moment
     let coming = render_coming(app, shown, &windows, ViewMode { split, show_before, split_view });
     let keys =
         [Slot::Main, Slot::Before, Slot::Region, Slot::RegionBefore].map(|s| app.renderer.textures.get(&s).filter(|t| t.photo == id).map(|t| t.key));
-    let rendering = ui.ctx().data_mut(|d| rendering_overdue(d.get_temp_mut_or(egui::Id::unique("loupe-rendering"), None), keys, coming, now));
+    let rendering = ui.ctx().data_mut(|d| {
+        let state = d.get_temp_mut_or(egui::Id::unique("loupe-rendering"), (id, None));
+        pill_overdue(state, id, keys, coming, (now, rendering_wait(app)), empty_wait)
+    });
     // the render failed while a stand-in is up: what is on screen is all there will be (also while
     // a library change retries it)
     let failed = failed_render(app, id, !rendering && (!show_before || split), shown);
@@ -736,7 +746,7 @@ fn prepare_ahead(app: &LightcraftApp) -> Prepare {
 /// built at least this big.
 fn note_loupe_edge(app: &mut LightcraftApp, canvas_long: f32, single: bool) {
     if single && matches!(app.ui.zoom, Zoom::Fit) && canvas_long.is_finite() && canvas_long >= 1.0 {
-        app.session.loupe_edge = canvas_long.ceil() as usize;
+        app.session.note_loupe_edge(canvas_long.ceil() as usize);
     }
 }
 
@@ -809,23 +819,83 @@ fn window_views(mode: ViewMode, v: &Views) -> Vec<WindowView> {
 /// that it is rendering. A failed Before render shows only its error: the photo itself may open
 /// fine (the After pane beside it can show it), so the "can't be opened" heading is for Main; under
 /// the error, where to go from there, and both for screen readers.
-fn none_message(app: &LightcraftApp, ui: &egui::Ui, p: &egui::Painter, canvas: Rect, id: PhotoId, slot: Slot, shown: &str) {
+/// With View Options' Show message when loading or rendering photos off, the "Rendering…" of Main
+/// and of Before waits until the canvas has been empty for [`SLOW_RENDERING_AFTER_SECS`], so a slow
+/// render isn't a blank canvas.
+/// It returns whether Main's canvas is waiting for a render (no failure to show).
+fn none_message(app: &LightcraftApp, ui: &egui::Ui, p: &egui::Painter, canvas: Rect, id: PhotoId, slot: Slot, shown: &str) -> bool {
     if shown != "none" {
-        return;
+        if slot != Slot::Main {
+            // Main's wait is ended by `end_empty_wait`; this slot's next empty canvas starts its own
+            empty_rendering_overdue(ui.ctx(), slot, id, false, ui.input(|i| i.time));
+        }
+        return false;
     }
     let t = Tokens::get(ui.ctx());
-    match app.renderer.failure_of(slot, id) {
+    let failure = app.renderer.failure_of(slot, id);
+    let overdue = empty_rendering_overdue(ui.ctx(), slot, id, failure.is_none(), ui.input(|i| i.time));
+    match failure {
         Some(e) if slot == Slot::Before => before_failed(app, ui, p, canvas, id, e),
         Some(e) => {
             // wrapped and clipped to `canvas`, which is the After side of a wipe: a long error stays off the Before side
             let heading = crate::i18n::tr("This photo can't be opened");
-            centred_lines(p, canvas, &[(heading, t.semibold(14.0), t.text), (e, t.font(12.0), t.text_dim)], 4.0);
+            centred_lines(p, canvas, &[(heading, Tokens::role(ui, TypeRole::Title), t.text), (e, Tokens::role(ui, TypeRole::Body), t.text_dim)], 4.0);
         }
-        None if app.ui.settings.loupe_messages => {
-            p.text(canvas.center(), Align2::CENTER_CENTER, crate::i18n::tr("Rendering…"), t.font(13.0), t.text_dim);
+        None if app.ui.settings.loupe_messages || overdue => {
+            p.text(canvas.center(), Align2::CENTER_CENTER, crate::i18n::tr("Rendering…"), Tokens::role(ui, TypeRole::Body), t.text_dim);
         }
         None => {}
     }
+    slot == Slot::Main && failure.is_none()
+}
+
+/// Whether the empty canvas has waited [`SLOW_RENDERING_AFTER_SECS`] for a render (`coming`; false
+/// forgets the wait, so the next empty canvas starts its own).
+fn empty_rendering_overdue(ctx: &egui::Context, slot: Slot, id: PhotoId, coming: bool, now: f64) -> bool {
+    ctx.data_mut(|d| {
+        rendering_overdue_for(
+            d.get_temp_mut_or(egui::Id::unique(("loupe-empty-rendering", slot)), (id, None)),
+            id,
+            [None; 4],
+            coming,
+            now,
+            SLOW_RENDERING_AFTER_SECS,
+        )
+    })
+}
+
+/// Ends the empty canvas' wait when the canvas is no longer empty (`still_empty` false) and returns
+/// when it began and whether it was up, for the pill's wait to go on from; while the canvas is still
+/// empty it runs the wait and returns nothing.
+fn end_empty_wait(ctx: &egui::Context, id: PhotoId, still_empty: bool, now: f64) -> Option<(f64, bool)> {
+    if still_empty {
+        empty_rendering_overdue(ctx, Slot::Main, id, true, now);
+        return None;
+    }
+    let ended: (PhotoId, info::RenderingWait) =
+        ctx.data_mut(|d| *d.get_temp_mut_or(egui::Id::unique(("loupe-empty-rendering", Slot::Main)), (id, None)));
+    empty_rendering_overdue(ctx, Slot::Main, id, false, now);
+    (ended.0 == id).then_some(ended.1).flatten().map(|(_, since, up)| (since, up))
+}
+
+/// [`rendering_overdue_for`] for the pill over the photo, started from the wait of the empty canvas
+/// that just ended (`empty_wait`, see [`end_empty_wait`]) when the pill has none of its own yet.
+/// `at` is the time now and the wait.
+fn pill_overdue(
+    state: &mut (PhotoId, info::RenderingWait),
+    id: PhotoId,
+    keys: [Option<u64>; 4],
+    coming: bool,
+    (now, after): (f64, f64),
+    empty_wait: Option<(f64, bool)>,
+) -> bool {
+    if state.0 != id {
+        *state = (id, None);
+    }
+    if coming && state.1.is_none() {
+        state.1 = empty_wait.map(|(since, up)| (keys, since, up));
+    }
+    rendering_overdue_for(state, id, keys, coming, now, after)
 }
 
 /// A failed Before render's message in its empty view, pane or wipe side: the error and where to go from there
@@ -835,7 +905,8 @@ fn before_failed(app: &LightcraftApp, ui: &egui::Ui, p: &egui::Painter, canvas: 
     let t = Tokens::get(ui.ctx());
     let offline = app.session.catalog.photo(id).is_some_and(|ph| crate::thumb::offline_original(app, ph).is_some());
     let hint = crate::thumb::failure_hint(offline);
-    let r = centred_lines(p, canvas, &[(error, t.font(12.0), t.text_dim), (hint, t.font(12.0), t.text_dim)], 6.0);
+    let r =
+        centred_lines(p, canvas, &[(error, Tokens::role(ui, TypeRole::Body), t.text_dim), (hint, Tokens::role(ui, TypeRole::Body), t.text_dim)], 6.0);
     let said = format!("{error}\n{hint}");
     let resp = ui.interact(r.intersect(canvas), egui::Id::unique(("loupe-before-failed", id.0)), egui::Sense::hover());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, said.clone()));
@@ -875,8 +946,14 @@ fn failed_render<'a>(app: &'a LightcraftApp, id: PhotoId, settled: bool, shown: 
         .flatten()
 }
 
+/// How long a render may be on its way before the loupe says "Rendering…": View Options' Show message when loading or
+/// rendering photos on, half a second; off, only a render that stays slow says so.
+fn rendering_wait(app: &LightcraftApp) -> f64 {
+    if app.ui.settings.loupe_messages { RENDERING_AFTER_SECS } else { SLOW_RENDERING_AFTER_SECS }
+}
+
 /// The pill over the photo (the After in two views; in the crop tool's wide margin, under it): the
-/// failure, or View Options' "Show message when loading or rendering photos".
+/// failure, or "Rendering…" (the caller shows it once [`rendering_overdue_for`] says it is due).
 fn status_pill(
     ui: &mut egui::Ui,
     app: &LightcraftApp,
@@ -895,18 +972,23 @@ fn status_pill(
             ui.interact(r, egui::Id::unique(("loupe-offline", photo.id.0)), egui::Sense::hover())
                 .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
         }
-        None if app.ui.settings.loupe_messages => {
+        None => {
             loupe_pill(ui, canvas, over, nav, "loupe:rendering", crate::i18n::tr("Rendering…"), false);
         }
-        None => {}
     }
 }
 
 /// Soft proofing: a paper-white surround and the proof's name, as Lightroom shows it.
-fn proof_surround(app: &LightcraftApp, p: &egui::Painter, t: &Tokens, canvas: Rect) {
+fn proof_surround(app: &LightcraftApp, p: &egui::Painter, canvas: Rect) {
     p.rect_filled(canvas, 0.0, Color32::from_gray(238));
     let label = crate::i18n::tr_format!("Proof Preview · {}", app.ui.proof.space.label());
-    p.text(pos2(canvas.right() - 16.0, canvas.top() + 14.0), Align2::RIGHT_CENTER, label, t.font(12.5), Color32::from_gray(60));
+    p.text(
+        pos2(canvas.right() - 16.0, canvas.top() + 14.0),
+        Align2::RIGHT_CENTER,
+        label,
+        Tokens::role_ctx(p.ctx(), TypeRole::Body),
+        Color32::from_gray(60),
+    );
 }
 
 /// Request the window renders, remember which sides have one, and release the slot of a side without.
@@ -1565,8 +1647,8 @@ fn loupe_margin(fullscreen: bool, crop_tool: bool) -> f32 {
 /// The labels under each photo, or under its pane when the photo reaches past it.
 fn split_labels(p: &egui::Painter, t: &Tokens, [before, after]: [(Rect, Rect); 2]) {
     let label_at = |r: Rect, pane: Rect| pos2(r.left().max(pane.left()), r.bottom().min(pane.bottom()) + 14.0);
-    p.text(label_at(before.0, before.1), Align2::LEFT_CENTER, crate::i18n::tr("Before"), t.font(12.0), t.text_dim);
-    p.text(label_at(after.0, after.1), Align2::LEFT_CENTER, crate::i18n::tr("After"), t.font(12.0), t.text_dim);
+    p.text(label_at(before.0, before.1), Align2::LEFT_CENTER, crate::i18n::tr("Before"), Tokens::role_ctx(p.ctx(), TypeRole::Label), t.text_dim);
+    p.text(label_at(after.0, after.1), Align2::LEFT_CENTER, crate::i18n::tr("After"), Tokens::role_ctx(p.ctx(), TypeRole::Label), t.text_dim);
 }
 
 /// What is drawn over the photo.
@@ -1899,7 +1981,14 @@ pub(crate) fn click_zoom_and_pan(app: &mut LightcraftApp, resp: &egui::Response,
         app.ui.zoom_anim = true;
     }
     if zoomed && resp.dragged() {
-        pan_image(app, canvas, img, resp.drag_delta());
+        let pan = app.ui.pan;
+        let delta = resp.drag_delta();
+        pan_image(app, canvas, img, delta);
+        if delta != egui::Vec2::ZERO && app.ui.pan != pan {
+            // The render requests for this frame used the old pan. Hold them when the new pan is drawn.
+            app.size_hold.extend(resp.ctx.input(|i| i.time));
+            resp.ctx.request_repaint();
+        }
     }
 }
 
@@ -2281,20 +2370,78 @@ mod tests {
     /// a moment with nothing new on screen, and doesn't blink while slow drafts arrive.
     #[test]
     fn the_loupe_says_rendering_when_the_screen_falls_behind() {
-        use super::{RENDERING_AFTER_SECS as WAIT, rendering_overdue};
+        use super::{RENDERING_AFTER_SECS as WAIT, SLOW_RENDERING_AFTER_SECS as SLOW, info::rendering_overdue};
         let key = |k| [Some(k), None, None, None];
         let mut wait = None;
-        assert!(!rendering_overdue(&mut wait, key(1), false, 0.0), "nothing coming");
+        assert!(!rendering_overdue(&mut wait, key(1), false, 0.0, WAIT), "nothing coming");
         // an edit after an idle spell: the wait starts now, not at the last frame drawn
-        assert!(!rendering_overdue(&mut wait, key(1), true, 30.0), "a render just asked for");
-        assert!(!rendering_overdue(&mut wait, key(1), true, 30.0 + WAIT * 0.8), "a quick render never shows it");
-        assert!(rendering_overdue(&mut wait, key(1), true, 30.0 + WAIT * 1.2), "nothing new for the wait");
-        assert!(rendering_overdue(&mut wait, key(2), true, 31.0 + WAIT), "once up, a slow draft doesn't blink it");
-        assert!(!rendering_overdue(&mut wait, key(3), false, 32.0), "done");
+        assert!(!rendering_overdue(&mut wait, key(1), true, 30.0, WAIT), "a render just asked for");
+        assert!(!rendering_overdue(&mut wait, key(1), true, 30.0 + WAIT * 0.8, WAIT), "a quick render never shows it");
+        assert!(rendering_overdue(&mut wait, key(1), true, 30.0 + WAIT * 1.2, WAIT), "nothing new for the wait");
+        assert!(rendering_overdue(&mut wait, key(2), true, 31.0 + WAIT, WAIT), "once up, a slow draft doesn't blink it");
+        assert!(!rendering_overdue(&mut wait, key(3), false, 32.0, WAIT), "done");
         // a drag whose drafts keep up: always something coming, a new draft every 0.1 s
         for i in 1..30u32 {
-            assert!(!rendering_overdue(&mut wait, key(u64::from(i)), true, 40.0 + f64::from(i) * 0.1), "draft {i}");
+            assert!(!rendering_overdue(&mut wait, key(u64::from(i)), true, 40.0 + f64::from(i) * 0.1, WAIT), "draft {i}");
         }
+        // with the message off the same logic waits for the longer time
+        let mut wait = None;
+        assert!(!rendering_overdue(&mut wait, key(1), true, 50.0, SLOW));
+        assert!(!rendering_overdue(&mut wait, key(1), true, 50.0 + SLOW * 0.8, SLOW), "a render that is only a little slow stays quiet");
+        assert!(rendering_overdue(&mut wait, key(1), true, 50.0 + SLOW * 1.2, SLOW), "one that stays slow says so");
+        // the pill came up after the short wait, then the message was turned off: a render not yet past
+        // the long wait loses it, one that is keeps it
+        let mut wait = None;
+        assert!(!rendering_overdue(&mut wait, key(1), true, 60.0, WAIT));
+        assert!(rendering_overdue(&mut wait, key(1), true, 60.0 + WAIT * 1.2, WAIT));
+        assert!(!rendering_overdue(&mut wait, key(1), true, 60.0 + WAIT * 1.4, SLOW), "a longer wait takes it down");
+        assert!(rendering_overdue(&mut wait, key(1), true, 60.0 + SLOW * 1.2, SLOW), "a render past the long wait keeps it");
+    }
+
+    /// A stand-in that lands partway through the empty canvas' wait does not start the pill's wait
+    /// again: it goes on from the empty canvas' start, so the pill is up when the whole render has
+    /// been slow, and one that was already up stays up.
+    #[test]
+    fn a_stand_in_landing_partway_goes_on_with_the_wait_of_the_empty_canvas() {
+        use super::{PhotoId, SLOW_RENDERING_AFTER_SECS as SLOW, end_empty_wait, pill_overdue};
+        let id = PhotoId(1);
+        let key = [Some(7), None, None, None];
+        for (lands, up_at_once) in [(2.5, false), (4.0, true)] {
+            let ctx = egui::Context::default();
+            let mut pill = (id, None);
+            // the canvas is empty from 10 s on
+            for i in 0..=((lands * 10.0) as u32) {
+                assert_eq!(end_empty_wait(&ctx, id, true, 10.0 + f64::from(i) / 10.0), None);
+            }
+            let handed = end_empty_wait(&ctx, id, false, 10.0 + lands);
+            assert_eq!(handed.map(|h| h.1), Some(up_at_once), "the empty canvas' wait is handed on");
+            let mut at = |now: f64, handed| pill_overdue(&mut pill, id, key, true, (now, SLOW), handed);
+            assert_eq!(at(10.0 + lands, handed), up_at_once, "the frame the stand-in lands");
+            if !up_at_once {
+                assert!(!at(10.0 + SLOW * 0.95, None), "not before the whole render has waited");
+                assert!(at(10.0 + SLOW * 1.05, None), "up once the whole render has waited, not the stand-in's own wait");
+            }
+        }
+        // without an empty canvas before it, the pill's wait starts at the stand-in
+        let mut pill = (id, None);
+        assert!(!pill_overdue(&mut pill, id, key, true, (20.0 + SLOW * 1.1, SLOW), None));
+    }
+
+    /// The wait belongs to the photo on screen: a slow render's pill doesn't stay up for the next
+    /// photo, whose render may well come in under the wait.
+    #[test]
+    fn the_rendering_wait_starts_afresh_for_the_next_photo() {
+        use super::{PhotoId, RENDERING_AFTER_SECS as WAIT, info::rendering_overdue_for};
+        let key = |k| [Some(k), None, None, None];
+        let mut state = (PhotoId(1), None);
+        assert!(!rendering_overdue_for(&mut state, PhotoId(1), key(1), true, 10.0, WAIT));
+        assert!(rendering_overdue_for(&mut state, PhotoId(1), key(1), true, 10.0 + WAIT * 1.2, WAIT), "a slow render of the first photo");
+        // the next photo's render is pending at once: its own wait just began
+        assert!(
+            !rendering_overdue_for(&mut state, PhotoId(2), key(1), true, 10.0 + WAIT * 1.3, WAIT),
+            "the pill of the last photo does not carry over"
+        );
+        assert!(rendering_overdue_for(&mut state, PhotoId(2), key(1), true, 10.0 + WAIT * 2.6, WAIT), "its own wait can still run out");
     }
 
     /// Issue #652: a native host reports the GPU's texture limit in the first frame's input only.
