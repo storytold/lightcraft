@@ -1348,16 +1348,27 @@ fn fire_command(app: &mut LightcraftApp, ctx: &egui::Context, f: &str, rotate_fi
         }
         return;
     }
-    // an export that can't start (e.g. no folder) says why instead of doing nothing
-    if let Err(e) = app.run(f, json!({}))
-        && says_refusal(f)
+    let result = match app.run(f, json!({})) {
+        Ok(result) => result,
+        Err(e) => {
+            if says_refusal(f) || matches!(f, "edit.undo" | "edit.redo") {
+                app.toast_error(ctx, e);
+            }
+            return;
+        }
+    };
+    let (action, label, reversed) = match f {
+        "edit.undo" => (crate::i18n::tr("Undo"), &result["undone"], app.session.redo.last()),
+        "edit.redo" => (crate::i18n::tr("Redo"), &result["redone"], app.session.undo.last()),
+        _ => return,
+    };
+    // The engine appends recovery details to the result, leaving the history label unchanged.
+    if let (Some(message), Some(entry)) = (label.as_str(), reversed)
+        && message != entry.label
     {
-        app.toast_error(ctx, e);
-    }
-    match f {
-        "edit.undo" => app.toast(ctx, crate::i18n::tr("Undo")),
-        "edit.redo" => app.toast(ctx, crate::i18n::tr("Redo")),
-        _ => {}
+        app.toast_error(ctx, message);
+    } else {
+        app.toast(ctx, action);
     }
 }
 

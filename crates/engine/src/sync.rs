@@ -780,11 +780,11 @@ pub struct SyncCommit {
     /// The library the run was readied for: steps never land in another one (File › Open
     /// Library while the work runs), whose photo ids name other photos.
     library: Arc<()>,
-    /// The run's own undo steps so far, and the history's length after the last of them: they
+    /// The run's own undo steps so far, and the commit count and undo depth after the last one. They
     /// are merged only while nothing else came in between (an Undo or an edit made meanwhile
     /// stays its own step, and the run's parts stay theirs).
     own: usize,
-    after_last: Option<usize>,
+    after_last: Option<(u64, usize)>,
     interleaved: bool,
     report: SyncReport,
 }
@@ -939,13 +939,13 @@ impl SyncCommit {
             return;
         }
         let commits = s.commits();
-        if self.after_last.is_some_and(|n| n != s.undo.len()) {
+        if self.after_last.is_some_and(|last| last != (commits, s.undo.len())) {
             self.interleaved = true;
         }
         self.apply_step(s, step);
         if s.commits() != commits {
             self.own += usize::try_from(s.commits().wrapping_sub(commits)).unwrap_or(0);
-            self.after_last = Some(s.undo.len());
+            self.after_last = Some((s.commits(), s.undo.len()));
         }
     }
 
@@ -1017,7 +1017,7 @@ impl SyncCommit {
     pub fn finish(mut self, s: &mut Session) -> SyncReport {
         // a report line once, however many steps came after a library switch
         self.report.failed.dedup();
-        let ours = Arc::ptr_eq(&self.library, &s.library_identity) && !self.interleaved && self.after_last == Some(s.undo.len());
+        let ours = Arc::ptr_eq(&self.library, &s.library_identity) && !self.interleaved && self.after_last == Some((s.commits(), s.undo.len()));
         let steps = if ours { self.own.min(s.undo.len()) } else { 0 };
         s.merge_undo(steps, "Synchronize Folder");
         if let Some(last) = s.undo.last_mut().filter(|_| steps == 1) {

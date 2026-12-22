@@ -5,8 +5,9 @@ use craft::theme::TypeRole;
 const NAV_W: f32 = 180.0;
 
 /// The Navigator: while zoomed in, a mini map of the photo at the canvas' bottom right with the
-/// visible region outlined; click or drag on it to pan. Returns the area it covers.
-pub(super) fn navigator(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect, img: Rect, id: PhotoId) -> Option<Rect> {
+/// visible region outlined; click or drag on it to pan. `area` is what the photo is fitted into (its
+/// pane beside Before). Returns the area it covers.
+pub(super) fn navigator(app: &mut LightcraftApp, ui: &mut egui::Ui, (canvas, area): (Rect, Rect), img: Rect, id: PhotoId) -> Option<Rect> {
     let zoomed = img.width() > canvas.width() + 1.0 || img.height() > canvas.height() + 1.0;
     if !app.ui.navigator || !zoomed || app.ui.fullscreen {
         return None;
@@ -39,7 +40,15 @@ pub(super) fn navigator(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect
         // centre the view on the point under the pointer
         let u = ((q.x - frame.left()) / frame.width()).clamp(0.0, 1.0);
         let v = ((q.y - frame.top()) / frame.height()).clamp(0.0, 1.0);
+        // Hold the renders while a drag moves the photo, as the loupe's own drag does: near the map's border the pan
+        // changes but the photo stays at its edge. A click gets its sharp view at once.
+        let drawn = |pan| super::geometry::bounded_pan(area, img.size(), pan);
+        let moved = drawn(app.ui.pan) != drawn((u, v));
         app.ui.pan = (u, v);
+        if moved && resp.dragged() {
+            app.size_hold.extend(resp.ctx.input(|i| i.time));
+            resp.ctx.request_repaint();
+        }
     }
     Some(frame.expand(5.0))
 }
@@ -164,6 +173,10 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, vie
             // the cells begin under the grip's lowest points, which stay the grip's
             let hit = Rect::from_min_max(pos2(cr.left(), cr.top().max(edge.bottom())), cr.max);
             let resp = ui.interact(hit, egui::Id::unique(("film", id.0)), Sense::click_and_drag());
+            let img_area = Rect::from_min_max(cr.min + vec2(10.0, 22.0), cr.max - vec2(10.0, 8.0));
+            // at least the usual size; a taller strip draws its thumbnails bigger, so it asks for a picture that big
+            let px = ((256.0 * ppp.min(2.0) / 2.0) as usize * 2).max(crate::panels::grid::thumb_px(img_area.width().max(img_area.height()), ppp));
+            crate::panels::grid::request_thumb(app, *id, px, 8);
             let failure = app.renderer.thumb(*id).is_none().then(|| app.renderer.thumb_failure(*id)).flatten();
             let state = app.session.selection.state_of(*id);
             let selected = state != lightcraft_engine::SelectionState::NotSelected;
@@ -172,6 +185,7 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, vie
             let spoken = match failure {
                 // not a failure: opening the photo downloads it
                 Some(e) if crate::thumb::online_only(e) => film_spoken_online_only(&name),
+                None if crate::panels::grid::thumb_loading(app, *id) => format!("{name}, {}", crate::i18n::tr("Thumbnail loading")),
                 other => film_spoken(&name, other.is_some()),
             };
             crate::widgets::announce_cell(&resp, spoken, selected);
@@ -209,10 +223,6 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, vie
                     crate::widgets::elide_head(&film_label(name), room, |s| p.layout_no_wrap(s.to_string(), font.clone(), t.text_dim).size().x);
                 p.text(pos2(cr.left() + 8.0, cr.top() + 10.0), Align2::LEFT_CENTER, shown, font, t.text_dim);
             }
-            let img_area = Rect::from_min_max(cr.min + vec2(10.0, 22.0), cr.max - vec2(10.0, 8.0));
-            // at least the usual size; a taller strip draws its thumbnails bigger, so it asks for a picture that big
-            let px = ((256.0 * ppp.min(2.0) / 2.0) as usize * 2).max(crate::panels::grid::thumb_px(img_area.width().max(img_area.height()), ppp));
-            crate::panels::grid::request_thumb(app, *id, px, 8);
             let mut badge = None;
             if let Some(photo) = app.session.catalog.photo(*id).cloned() {
                 let (photo_rect, failure) = if let Some(tex) = app.renderer.thumb(*id) {
@@ -226,7 +236,11 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, vie
                     let ph = crate::thumb::placeholder_rect(img_area, crate::panels::grid::photo_aspect(Some(&*photo)));
                     crate::thumb::paint_placeholder(p, ph, &t);
                     crate::panels::grid::selection_ring(p, &t, ph, state);
-                    (ph, app.renderer.thumb_failure(*id).map(str::to_owned))
+                    let failure = app.renderer.thumb_failure(*id).map(str::to_owned);
+                    if failure.is_none() && crate::panels::grid::thumb_may_arrive(app, *id) {
+                        crate::panels::grid::paint_loading_cue(p, &t, img_area, ph, "film:badge:loading:", id.0);
+                    }
+                    (ph, failure)
                 };
                 let stack = app.session.catalog.stack_of(*id).map(|st| (st.id, st.position(*id).unwrap_or(0)));
                 let overlay = crate::thumb::Thumb {

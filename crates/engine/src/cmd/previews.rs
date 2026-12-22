@@ -416,6 +416,10 @@ fn row_of(what: &str, background: bool) -> (&'static str, &'static str) {
 fn task_for(s: &Session, state: &PreviewBuild) -> TaskGuard {
     let (kind, label) = row_of(state.what, state.background);
     let task = s.activity.start(kind, label, Cancel::Flag(state.cancel.clone()));
+    if state.background {
+        // starts by itself: it never keeps the machine awake
+        task.set_automatic();
+    }
     task.progress(0, state.total as u64);
     task
 }
