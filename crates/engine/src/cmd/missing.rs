@@ -198,15 +198,18 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         Ok([op]) => op,
         Err(ops) => Op::Batch { ops },
     };
-    s.commit("Relink Photo", op)?;
-    if never_read {
+    let commits = s.commits();
+    let committed = s.commit("Relink Photo", op);
+    // (a relink only partly applied has its undo step too, and fails: that step is marked all the same)
+    if never_read && s.commits() != commits {
         // the sidecar beside the file was never read either: a write now, or by undo and redo, would drop what it
         // says (its title)
-        s.skip_auto_write = true;
+        s.skip_auto_write |= committed.is_ok();
         if let Some(step) = s.undo.last_mut() {
             step.leave_sidecars = true;
         }
     }
+    committed?;
     s.media.forget(id);
     Ok(json!({"id": id.0, "path": abs}))
 }

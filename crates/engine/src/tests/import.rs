@@ -1454,7 +1454,7 @@ fn locating_a_never_read_photo_leaves_its_unread_sidecar() {
     s.execute("edit.redo", &json!({})).unwrap();
     assert!(s.catalog.photo(imported.id).unwrap().meta.aperture.is_some(), "filled again");
     assert!(unread(), "after redo");
-    // located while an import was running, which then folds the steps made since into one
+    // located while an import was running, which then folds the steps made since into one, all but this one
     s.execute("album.create", &json!({"name": "Meanwhile"})).unwrap();
     s.merge_undo(2, "Add 1 Photo");
     for command in ["edit.undo", "edit.undo", "edit.redo", "edit.redo"] {
@@ -1462,6 +1462,41 @@ fn locating_a_never_read_photo_leaves_its_unread_sidecar() {
         assert!(unread(), "after {command} beside another step");
     }
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// An import that ran while the photo was located still folds its own steps into one: one Undo takes them all
+/// back and leaves the photo located. A photo edited before it was located keeps that order.
+#[test]
+fn locating_a_never_read_photo_leaves_the_steps_around_it_one_step() {
+    for rated in [false, true] {
+        let (dir, mut s, imported) = never_read_photo(if rated { "relink-merge-rated" } else { "relink-merge" }, None);
+        let found = dir.join("found/test.png");
+        write_png_with_exposure(&found, 9, None);
+        let (undo0, albums) = (s.undo.len(), s.catalog.albums().count());
+        s.execute("album.create", &json!({"name": "Before"})).unwrap();
+        if rated {
+            s.execute("photo.rate", &json!({"ids": [imported.id.0], "rating": 4})).unwrap();
+        }
+        s.execute("photo.relink", &json!({"id": imported.id.0, "path": found.to_string_lossy()})).unwrap();
+        let located = s.catalog.photo(imported.id).unwrap().clone();
+        s.execute("album.create", &json!({"name": "After"})).unwrap();
+        s.merge_undo(s.undo.len() - undo0, "Add 1 Photo");
+        assert_eq!(s.undo.len(), undo0 + 2, "rated: {rated}");
+        // the folded step is on top, unless it holds the rating the relink came after
+        let (first, second) = if rated { ("Relink Photo", "Add 1 Photo") } else { ("Add 1 Photo", "Relink Photo") };
+        assert_eq!(s.undo.last().unwrap().label, first);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.catalog.albums().count(), if rated { albums + 2 } else { albums }, "rated: {rated}");
+        assert_eq!(s.undo.last().unwrap().label, second);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.catalog.albums().count(), albums);
+        assert_eq!(s.catalog.photo(imported.id).unwrap(), &imported);
+        s.execute("edit.redo", &json!({})).unwrap();
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.catalog.albums().count(), albums + 2);
+        assert_eq!(s.catalog.photo(imported.id).unwrap(), &located);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 /// A scan dated by its year alone: the catalog takes no such capture time, so the photo is located without one
