@@ -154,6 +154,9 @@ fn probe_with(hash: &str, recipe: Option<lightcraft_meta::FujiRecipe>) -> crate:
     let hash = hash.to_string();
     std::sync::Arc::new(move |_| {
         Ok(crate::media::ProbeInfo {
+            width: 100,
+            height: 100,
+            file_size: 1,
             content_hash: Some(hash.clone()),
             meta: lightcraft_catalog::Meta { fuji_recipe: recipe.clone(), fuji_recipe_known: true, ..Default::default() },
             ..Default::default()
@@ -166,6 +169,8 @@ fn relink_refreshes_recipes_for_family_members_at_the_destination() {
     let dir = super::TestDir::new("fuji-relink");
     let file = dir.join("other.jpg");
     std::fs::write(&file, b"x").unwrap();
+    let alias = dir.join("alias.jpg");
+    std::fs::hard_link(&file, &alias).unwrap();
     let path = file.to_string_lossy().to_string();
 
     let mut s = Session::new();
@@ -181,29 +186,40 @@ fn relink_refreshes_recipes_for_family_members_at_the_destination() {
     same_file.source = Source::File { path: path.clone() };
     same_file.meta.title = "Copy title".into();
     same_file.meta.camera = "Copy camera".into();
+    let mut aliased_copy = same_file.clone();
+    aliased_copy.id = s.catalog.alloc_photo_id();
+    aliased_copy.source = Source::File { path: alias.to_string_lossy().into_owned() };
+    let mut unrelated = aliased_copy.clone();
+    unrelated.id = s.catalog.alloc_photo_id();
+    unrelated.copy_of = None;
     let mut old_file = photo.clone();
     old_file.id = s.catalog.alloc_photo_id();
     old_file.copy_of = Some(id);
     s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
-    for copy in [&same_file, &old_file] {
+    for copy in [&same_file, &aliased_copy, &old_file, &unrelated] {
         s.catalog.apply(Op::AddPhoto { photo: Box::new(copy.clone()) }).unwrap();
     }
 
-    let assert_copies = |s: &Session, recipe, known| {
-        let mut expected = same_file.clone();
-        expected.meta.fuji_recipe = recipe;
-        expected.meta.fuji_recipe_known = known;
-        assert_eq!(s.catalog.photo(same_file.id).unwrap().as_ref(), &expected);
+    let assert_copies = |s: &Session, recipe: Option<lightcraft_meta::FujiRecipe>, known, hash: &str| {
+        for copy in [&same_file, &aliased_copy] {
+            let mut expected = copy.clone();
+            expected.content_hash = Some(hash.into());
+            expected.file_size = s.catalog.photo(id).unwrap().file_size;
+            expected.meta.fuji_recipe = recipe.clone();
+            expected.meta.fuji_recipe_known = known;
+            assert_eq!(s.catalog.photo(copy.id).unwrap().as_ref(), &expected);
+        }
         assert_eq!(s.catalog.photo(old_file.id).unwrap().as_ref(), &old_file);
+        assert_eq!(s.catalog.photo(unrelated.id).unwrap().as_ref(), &unrelated);
     };
     s.execute("photo.relink", &json!({"id": id.0, "path": path})).unwrap();
     let ph = s.catalog.photo(id).unwrap();
     assert!(ph.meta.fuji_recipe.is_none() && !ph.meta.fuji_recipe_known, "no probe: the old recipe is not kept");
     assert_eq!(ph.meta.title, "Mine");
-    assert_copies(&s, None, false);
+    assert_copies(&s, None, false, "old");
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(s.catalog.photo(id).unwrap().meta.fuji_recipe.as_ref().map(|r| r.rows[0].value.as_str()), Some("Classic Chrome"));
-    assert_copies(&s, Some(film("Classic Chrome")), true);
+    assert_copies(&s, Some(film("Classic Chrome")), true, "old");
 
     s.media.file_probe = Some(probe_with("new", Some(film("Eterna"))));
     s.execute("photo.relink", &json!({"id": id.0, "path": path})).unwrap();
@@ -211,11 +227,11 @@ fn relink_refreshes_recipes_for_family_members_at_the_destination() {
     assert_eq!(ph.meta.fuji_recipe.as_ref().map(|r| r.rows[0].value.as_str()), Some("Eterna"));
     assert!(ph.meta.fuji_recipe_known);
     assert_eq!(ph.meta.title, "Mine");
-    assert_copies(&s, Some(film("Eterna")), true);
+    assert_copies(&s, Some(film("Eterna")), true, "new");
 
     s.media.file_probe = Some(probe_with("newer", None));
     s.execute("photo.relink", &json!({"id": id.0, "path": path})).unwrap();
     let ph = s.catalog.photo(id).unwrap();
     assert!(ph.meta.fuji_recipe.is_none() && ph.meta.fuji_recipe_known, "a probed file with no recipe stays empty");
-    assert_copies(&s, None, true);
+    assert_copies(&s, None, true, "newer");
 }

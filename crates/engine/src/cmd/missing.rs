@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+use lightcraft_catalog::safe_file::same_file;
 use lightcraft_catalog::{Aspects, Catalog, Meta, Op, Photo, PhotoId, Source};
 use serde_json::{Value, json};
 
@@ -147,8 +148,16 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     // Relink moves only the selected photo. Its recipe also belongs to family members already at the destination.
     let root = ph.copy_of.unwrap_or(id);
     for member in s.catalog.photos().filter(|member| {
-        member.id != id && member.copy_of.unwrap_or(member.id) == root && matches!(&member.source, Source::File { path } if *path == abs)
+        member.id != id
+            && member.copy_of.unwrap_or(member.id) == root
+            && matches!(&member.source, Source::File { path } if *path == abs
+                || lightcraft_sysmem::quiet_drive_errors(|| same_file(Path::new(path), Path::new(&abs))))
     }) {
+        // Find Missing verifies a stored recipe against the photo's content hash.
+        // Record the identity of the bytes that supplied it, even for known absence.
+        if let Some(info) = probed.as_ref().filter(|info| info.meta.fuji_recipe_known) {
+            ops.extend(convert::content_facts_op(member.id, member, &member.format, info));
+        }
         let mut meta = member.meta.clone();
         if relink_recipe(member, &mut meta, probed.as_ref()) {
             ops.push(Op::SetMeta { id: member.id, meta: Box::new(meta) });

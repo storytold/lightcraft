@@ -528,28 +528,43 @@ impl LightcraftApp {
         }
         // the photos a rating, flag or label command acts on, read before it moves the selection on
         let cull_targets = cull_toast::targets(self, id, &params);
-        let relink_photo = if id == "photo.relink" {
-            params.get("id").and_then(Value::as_u64).map(lightcraft_catalog::PhotoId).or(self.session.active())
+        let relinked = if id == "photo.relink" {
+            params
+                .get("id")
+                .and_then(Value::as_u64)
+                .map(lightcraft_catalog::PhotoId)
+                .or(self.session.active())
+                .and_then(|id| self.session.catalog.photo(id).cloned())
         } else {
             None
         };
-        let recipe_key = |session: &Session, id| {
-            let photo = session.catalog.photo(id)?;
-            crate::fuji_recipe::RecipeKey::from_photo(session.library_generation(), photo)
-        };
-        let old_recipe_key = relink_photo.and_then(|id| recipe_key(&self.session, id));
         let r = self.session.execute(id, &params).map_err(CommandError::from);
         if r.is_ok() || r.as_ref().is_err_and(|e| e.kind == ErrorKind::NotSaved) {
-            // A relink can replace bytes without changing the path, hash or size, even if saving failed.
-            for key in old_recipe_key.into_iter().chain(relink_photo.and_then(|id| recipe_key(&self.session, id))) {
-                self.recipes.forget(&key);
+            let library = self.session.library_generation();
+            if let Some(photo) = relinked {
+                // A relink can replace bytes at a path shared by copies with other spellings or hashes.
+                // Invalidate the old path and every family path without probing the disk again.
+                let root = photo.copy_of.unwrap_or(photo.id);
+                let paths = std::iter::once(&photo)
+                    .chain(self.session.catalog.photos().filter(|p| p.copy_of.unwrap_or(p.id) == root))
+                    .filter_map(|p| match &p.source {
+                        lightcraft_catalog::Source::File { path } => Some(path.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                self.recipes.forget_paths(library, &paths);
             }
             // A found file may have been cached on an earlier visit to its destination.
             if matches!(id, "library.findMissing" | "library.findMissingOnOtherDrives")
                 && let Some(found) = r.as_ref().unwrap_or(&params).get("found").and_then(Value::as_array)
             {
                 for id in found.iter().filter_map(|f| f.get("id")?.as_u64()) {
-                    if let Some(key) = recipe_key(&self.session, lightcraft_catalog::PhotoId(id)) {
+                    if let Some(key) = self
+                        .session
+                        .catalog
+                        .photo(lightcraft_catalog::PhotoId(id))
+                        .and_then(|photo| crate::fuji_recipe::RecipeKey::from_photo(library, photo))
+                    {
                         self.recipes.forget(&key);
                     }
                 }

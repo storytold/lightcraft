@@ -4,7 +4,7 @@
 //! worker thread and remembers the answer. The memory key includes the library generation: photo
 //! ids start at 1 in every catalog, and egui would otherwise keep the previous library's text.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 use lightcraft_catalog::{Photo, Source};
 
@@ -76,13 +76,22 @@ pub(crate) struct Recipes {
 }
 
 impl Recipes {
-    /// A relink may replace a file without changing its key. Its old worker must not refill the cache.
+    /// A relink may replace a file cached under several paths or hashes.
+    pub(crate) fn forget_paths(&mut self, library: u64, paths: &HashSet<&str>) {
+        self.forget_matching(|key| key.library == library && paths.contains(key.path.as_str()));
+    }
+
+    /// A found file may have been cached on an earlier visit to its destination.
     pub(crate) fn forget(&mut self, key: &RecipeKey) {
-        self.entries.retain(|(old, _)| old != key);
-        if self.wanted.as_ref() == Some(key) {
+        self.forget_matching(|old| old == key);
+    }
+
+    fn forget_matching(&mut self, matches: impl Fn(&RecipeKey) -> bool) {
+        self.entries.retain(|(key, _)| !matches(key));
+        if self.wanted.as_ref().is_some_and(&matches) {
             self.wanted = None;
         }
-        if self.inflight.as_ref() == Some(key) {
+        if self.inflight.as_ref().is_some_and(matches) {
             self.discard_inflight = true;
         }
     }
@@ -472,6 +481,39 @@ mod tests {
             }
         }
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn relink_invalidates_destination_copies_across_hashes_and_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("destination.jpg");
+        let alias = dir.path().join("alias.jpg");
+        std::fs::write(&file, b"replacement").unwrap();
+        std::fs::hard_link(&file, &alias).unwrap();
+
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
+        let original = photo(1, "old.jpg", "JPEG");
+        let mut copy = photo(2, file.to_str().unwrap(), "JPEG");
+        copy.copy_of = Some(original.id);
+        copy.content_hash = Some("copy-hash".into());
+        let mut aliased_copy = photo(3, alias.to_str().unwrap(), "JPEG");
+        aliased_copy.copy_of = Some(original.id);
+        for photo in [&original, &copy, &aliased_copy] {
+            app.session.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(photo.clone()) }).unwrap();
+        }
+
+        let library = app.session.library_generation();
+        let copy_key = key(library, &copy);
+        let alias_key = key(library, &aliased_copy);
+        assert!(app.recipes.reserve(&copy_key));
+        app.recipes.finish(&copy_key, Ok(Some(recipe("Acros"))), library, 0.0);
+        assert!(app.recipes.reserve(&alias_key));
+        assert_eq!(app.recipes.plan(library, &original, 0.0), Plan::Wait);
+
+        app.run("photo.relink", serde_json::json!({"id": original.id.0, "path": file})).unwrap();
+        assert!(app.recipes.finish(&alias_key, Ok(Some(recipe("Eterna"))), library, 1.0).is_none());
+        assert_eq!(app.recipes.plan(library, &copy, 2.0), Plan::Start(copy_key));
+        assert_eq!(app.recipes.plan(library, &aliased_copy, 2.0), Plan::Start(alias_key));
     }
 
     trait Tap {
