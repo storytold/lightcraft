@@ -1937,10 +1937,11 @@ fn deep_sdr_gradients_match_at_export_depth() {
     s.hdr.enabled = true;
     s.hdr.sdr_brightness = 20.0;
     let crop = PixelWindow { x: 7, y: 5, w: 753, h: 119 };
-    // 256 KiB fits 28 rows of RGB, including one entirely black band and a partial last band.
+    // 250 KiB fits 27 rows of RGB. Each band has an odd sample count, including one
+    // entirely black band and the partial last band.
     let cases = [
         (OutputSpace::Srgb, None, None),
-        (OutputSpace::Srgb, None, Some(256 << 10)),
+        (OutputSpace::Srgb, None, Some(250 << 10)),
         (OutputSpace::ProPhoto, Some(crop), None),
         (OutputSpace::Rec2020, None, None),
     ];

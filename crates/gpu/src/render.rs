@@ -167,6 +167,9 @@ const FLUSH_INVOCATIONS: u64 = 16 << 20;
 /// Target pixels per dispatch of the resampling and finish stages.
 const BAND_PIXELS: usize = 4 << 20;
 
+/// The U16 pack kernel consumes two RGB pixels per invocation, 256 invocations per group.
+pub(crate) const U16_PACK_PIXELS: usize = 512;
+
 impl<'a> Cx<'a> {
     pub fn new(gpu: &'a Gpu) -> Cx<'a> {
         Cx { gpu, enc: Some(gpu.encoder()), pending: 0, grid_groups: 0, completed: None, partial_crop: false, held: Vec::new() }
@@ -245,7 +248,7 @@ impl<'a> Cx<'a> {
         out
     }
 
-    /// Submit what is recorded and read back `len` values of `b`.
+    /// Submit what is recorded and read back `len` 32-bit words of `b` as `T` values.
     pub fn read<T: bytemuck::Pod>(&mut self, b: &Buf, len: usize) -> Vec<T> {
         self.pending = 0;
         let enc = self.enc.take().unwrap_or_else(|| self.gpu.encoder());
@@ -980,10 +983,10 @@ pub fn render(
     };
     let out = finish.dispatch(&mut cx, &inputs, 0..h, fault)?;
     if finish.deep {
-        let words = read_sample_words(&mut cx, &out, n, None)?;
         let samples = if req.depth == OutputDepth::U16 {
-            DeepSamples::U16(words.map(|v| v as u16).collect())
+            DeepSamples::U16(read_u16_samples(&mut cx, &out, n, None)?)
         } else {
+            let words = read_sample_words(&mut cx, &out, n, None)?;
             DeepSamples::F32(words.map(f32::from_bits).collect())
         };
         let rendered = deep_output(samples, &plan, req);
@@ -1063,6 +1066,50 @@ fn read_sample_words(cx: &mut Cx<'_>, out: &Buf, n: usize, band: Option<Band>) -
     let missing = words.as_chunks::<3>().0.iter().filter(|p| p.iter().any(|v| v & DEEP_WRITTEN == 0)).count();
     written(missing, n, band)?;
     Some(words.into_iter().map(|v| v & !DEEP_WRITTEN))
+}
+
+fn read_u16_samples(cx: &mut Cx<'_>, marked: &Buf, n: usize, band: Option<Band>) -> Option<Vec<u16>> {
+    let n_groups = n.div_ceil(U16_PACK_PIXELS);
+    let sample_words = (3 * n).div_ceil(2);
+    // Payload plus the completion tail fits wherever the three marked words per pixel fit.
+    let packed = cx.zeroed(sample_words + n_groups);
+    let groups_per_dispatch = (BAND_PIXELS / U16_PACK_PIXELS).min(cx.gpu.device.limits().max_compute_workgroups_per_dimension as usize);
+    for first in (0..n_groups).step_by(groups_per_dispatch) {
+        let groups = (n_groups - first).min(groups_per_dispatch);
+        cx.run("pack_u16", &[n as u32, first as u32], &[Some(marked), Some(&packed)], [groups as u32, 1, 1]);
+    }
+    read_packed_u16(cx, &packed, n, band)
+}
+
+fn read_packed_u16(cx: &mut Cx<'_>, packed: &Buf, n: usize, band: Option<Band>) -> Option<Vec<u16>> {
+    if crate::ctx::failed() {
+        return None;
+    }
+    let sample_words = (3 * n).div_ceil(2);
+    let mut samples = cx.read::<u16>(packed, sample_words + n.div_ceil(U16_PACK_PIXELS));
+    if crate::ctx::failed() {
+        return None;
+    }
+    #[cfg(target_endian = "big")]
+    for pair in samples.as_chunks_mut::<2>().0 {
+        pair.swap(0, 1);
+    }
+    // Each tail word counts complete RGB pixels, so a cleared word also detects a skipped
+    // packing workgroup. Read the payload directly into its final U16 allocation.
+    let missing = samples[2 * sample_words..]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .enumerate()
+        .map(|(group, &[low, high])| {
+            let pixels = (n - group * U16_PACK_PIXELS).min(U16_PACK_PIXELS);
+            let valid = usize::from(low) | (usize::from(high) << 16);
+            pixels.checked_sub(valid).unwrap_or(pixels)
+        })
+        .sum();
+    written(missing, n, band)?;
+    samples.truncate(3 * n);
+    Some(samples)
 }
 
 /// The rows of a `width`×`height` frame that one banded readback covers.
@@ -1317,7 +1364,7 @@ fn banded(
         let out = finish.dispatch(&mut cx, &inputs, y..y + height, last_fault)?;
         let band = Some(Band { y, rows: height, width: w, height: h });
         match &mut samples {
-            Some(DeepSamples::U16(samples)) => samples.extend(read_sample_words(&mut cx, &out, n, band)?.map(|v| v as u16)),
+            Some(DeepSamples::U16(samples)) => samples.extend(read_u16_samples(&mut cx, &out, n, band)?),
             Some(DeepSamples::F32(samples)) => samples.extend(read_sample_words(&mut cx, &out, n, band)?.map(f32::from_bits)),
             None => pixels.extend(read_pixels(&mut cx, &out, n, band)?),
         }
@@ -2374,6 +2421,51 @@ mod tests {
         crate::inject_fault(crate::Fault::Limit(1 << 20));
         assert!(crate::try_render(&src, &info, &s, &req, None).is_ok());
         assert_eq!(BAND_PREPARATIONS.get(), before + 1);
+    }
+
+    #[test]
+    fn packed_u16_readback_preserves_samples_and_checks_each_group() {
+        let _serial = crate::DEVICE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(gpu) = crate::device() else {
+            let why = crate::unavailable_reason().unwrap_or_default();
+            assert!(!why.contains("kernels failed to build"), "{why}");
+            lightcraft_testkit::skip!(Gpu, "no GPU adapter");
+            return;
+        };
+        let _scope = crate::ctx::RenderScope::new(gpu);
+        let mut cx = Cx::new(gpu);
+        // The largest case visits every U16 value. The small cases exercise single-pixel
+        // output, both sides of a group boundary and the half-word at the end of odd images.
+        for n in [1, 2, U16_PACK_PIXELS - 1, U16_PACK_PIXELS, U16_PACK_PIXELS + 1, 21847] {
+            let expected: Vec<_> = (0..3 * n).map(|i| (i as u16).wrapping_mul(40503)).collect();
+            let marked: Vec<_> = expected.iter().map(|&value| u32::from(value) | DEEP_WRITTEN).collect();
+            let marked = gpu.upload(&marked);
+            let actual = read_u16_samples(&mut cx, &marked, n, None).expect("packed U16 readback");
+            assert_eq!(actual, expected, "{n} pixels");
+        }
+
+        let n = U16_PACK_PIXELS + 1;
+        let mut marked = vec![DEEP_WRITTEN; 3 * n];
+        for sample in [0, 1, 4, 3 * n - 1] {
+            marked[sample] = 0;
+        }
+        let marked = gpu.upload(&marked);
+        assert!(read_u16_samples(&mut cx, &marked, n, None).is_none());
+        let failure = crate::ctx::take_failure().expect("missing finish markers");
+        assert_eq!(failure.kind, FailKind::Incomplete);
+        assert!(failure.reason.contains(&format!("3 of {n} pixels unwritten")), "{}", failure.reason);
+
+        let marked = gpu.upload(&vec![DEEP_WRITTEN; 3 * n]);
+        for (first, missing) in [(0, 1), (1, U16_PACK_PIXELS)] {
+            let packed = cx.zeroed((3 * n).div_ceil(2) + n.div_ceil(U16_PACK_PIXELS));
+            // Dispatch one group of valid black. Only the completion words distinguish its
+            // payload from the cleared samples of the skipped group.
+            cx.run("pack_u16", &[n as u32, first], &[Some(&marked), Some(&packed)], [1, 1, 1]);
+            assert!(read_packed_u16(&mut cx, &packed, n, None).is_none());
+            let failure = crate::ctx::take_failure().expect("missing pack group");
+            assert_eq!(failure.kind, FailKind::Incomplete);
+            assert!(failure.reason.contains(&format!("{missing} of {n} pixels unwritten")), "{}", failure.reason);
+        }
     }
 
     #[test]
