@@ -27,6 +27,8 @@
 //! It runs on the scene-linear image (white-balanced and denoised, before exposure: a blur is
 //! linear, so exposure commutes with it). Both renderers share CPU circle-of-confusion preparation.
 
+use std::sync::{Arc, Mutex, PoisonError};
+
 use lightcraft_develop::{BrushStroke, DevelopSettings, Mask, MaskShape};
 use lightcraft_raster::{Plane, Rgb32f};
 
@@ -296,6 +298,12 @@ impl SubjectEstimate {
 /// subject estimate (switched on, no focus mask, no fixed shape) of a photo without a person
 /// matte; `None` otherwise (the focus then needs no whole-photo data).
 pub fn subject_estimate(src: &Rgb32f, s: &DevelopSettings, mattes: Option<&Mattes>) -> Option<SubjectEstimate> {
+    let (frame, (w, h)) = estimate_frame(src, s, mattes)?;
+    Some(estimate_in(src, s, frame, w, h))
+}
+
+/// Whether [`subject_estimate`] makes an estimate: if so, the uncropped frame it is made in and its size.
+fn estimate_frame(src: &Rgb32f, s: &DevelopSettings, mattes: Option<&Mattes>) -> Option<(Frame, (usize, usize))> {
     if !active(s) || focus_mask(s).is_some() || s.lens_blur.focus_area(s.crop_center()).is_some() || mattes.is_some_and(Mattes::selects_subject) {
         return None;
     }
@@ -304,9 +312,11 @@ pub fn subject_estimate(src: &Rgb32f, s: &DevelopSettings, mattes: Option<&Matte
     }
     let frame = Frame::new(src.width, src.height, s, false);
     let (w, h) = frame.fit(ESTIMATE_EDGE, ESTIMATE_EDGE);
-    if w == 0 || h == 0 {
-        return None;
-    }
+    (w != 0 && h != 0).then_some((frame, (w, h)))
+}
+
+/// The estimate of `src` in `frame` at `w × h` (as [`estimate_frame`] gave them).
+fn estimate_in(src: &Rgb32f, s: &DevelopSettings, frame: Frame, w: usize, h: usize) -> SubjectEstimate {
     let mut img = frame.sample(src, w, h);
     // the subject of a negative is the positive's
     crate::negative::apply_in(&mut img, s, Some(&frame));
@@ -314,7 +324,53 @@ pub fn subject_estimate(src: &Rgb32f, s: &DevelopSettings, mattes: Option<&Matte
     let mut plane = masks::shape_alpha(&MaskShape::Subject, &frame, w, h, &img, &log_l, 0.0, None);
     // the saliency heuristic gives a flat centre about 0.5: in focus too
     plane.data.iter_mut().for_each(|v| *v = smooth(0.25, 0.55, *v));
-    Some(SubjectEstimate { plane, frame })
+    SubjectEstimate { plane, frame }
+}
+
+/// How many estimates an [`EstimateCache`] keeps (one per photo and orientation being edited; each ≤ 0.6 MB).
+const ESTIMATES_KEPT: usize = 4;
+
+/// The latest [`SubjectEstimate`]s, by what they are made from: the source ([`crate::optics::fingerprint`]),
+/// Convert Negative's settings when it is on, and the uncropped frame (the estimate's own). Most renders of
+/// one photo share an estimate, and making it resamples the whole source (issue #5346).
+struct EstimateCache(Mutex<Vec<EstimateEntry>>);
+
+type EstimateEntry = (u64, Option<String>, Arc<SubjectEstimate>);
+
+impl EstimateCache {
+    const fn new() -> EstimateCache {
+        EstimateCache(Mutex::new(Vec::new()))
+    }
+
+    /// [`subject_estimate`], made only when no kept one is of the same source, conversion and frame.
+    fn get(&self, src: &Rgb32f, s: &DevelopSettings, mattes: Option<&Mattes>) -> Option<Arc<SubjectEstimate>> {
+        let (frame, (w, h)) = estimate_frame(src, s, mattes)?;
+        let print = crate::optics::fingerprint(src);
+        let negative = crate::negative::enabled(s).then(|| format!("{:?}", s.negative));
+        let found =
+            |c: &[EstimateEntry], frame: &Frame| c.iter().find(|e| e.0 == print && e.1 == negative && e.2.frame == *frame).map(|e| e.2.clone());
+        if let Some(est) = found(&self.0.lock().unwrap_or_else(PoisonError::into_inner), &frame) {
+            return Some(est);
+        }
+        // (made without the lock: the renders of other photos don't wait for it)
+        let est = Arc::new(estimate_in(src, s, frame, w, h));
+        let mut c = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        // another render made the same one meanwhile: keep one
+        if let Some(first) = found(&c, &est.frame) {
+            return Some(first);
+        }
+        c.push((print, negative, est.clone()));
+        if c.len() > ESTIMATES_KEPT {
+            c.remove(0);
+        }
+        Some(est)
+    }
+}
+
+/// [`subject_estimate`] for a render's plan: the renders of one photo that need the same estimate share it.
+pub(crate) fn subject_estimate_shared(src: &Rgb32f, s: &DevelopSettings, mattes: Option<&Mattes>) -> Option<Arc<SubjectEstimate>> {
+    static CACHE: EstimateCache = EstimateCache::new();
+    CACHE.get(src, s, mattes)
 }
 
 /// Where the photo's subject most likely is, for a photo whose camera recorded no focus point: the
@@ -934,6 +990,44 @@ mod tests {
         let of_positive = estimate(&positive(&scan, &converting), &off);
         assert!(apart(&of_positive, &estimate(&scan, &off)) > 0.5, "the fixture tells the scan from the positive");
         assert!(apart(&estimate(&scan, &converting), &of_positive) < 0.05);
+    }
+
+    /// Renders that differ in what the estimate doesn't read share one; another source, orientation or
+    /// conversion gets its own.
+    #[test]
+    fn an_estimate_is_shared_only_by_renders_it_is_the_same_for() {
+        let cache = EstimateCache::new();
+        let img = Rgb32f::from_fn(96, 64, |x, _| if x % 8 < 4 { [0.3; 3] } else { [0.1; 3] });
+        let get = |img: &Rgb32f, s: &DevelopSettings| cache.get(img, s, None).unwrap();
+        let s = on(50.0);
+        let first = get(&img, &s);
+        let mut brighter = s.clone();
+        brighter.light.exposure = 1.0;
+        assert!(Arc::ptr_eq(&first, &get(&img, &brighter)), "exposure comes after the estimate");
+
+        // (every pixel differs: the source's fingerprint samples only some)
+        let other = Rgb32f::from_fn(96, 64, |x, _| if x % 8 < 4 { [0.6; 3] } else { [0.2; 3] });
+        assert!(!Arc::ptr_eq(&first, &get(&other, &s)), "another source");
+        let mut turned = s.clone();
+        turned.orientation = lightcraft_geom::Orientation::Rotate90;
+        assert!(!Arc::ptr_eq(&first, &get(&img, &turned)), "another orientation");
+        let mut converting = s.clone();
+        converting.negative.enabled = true;
+        let positive = get(&img, &converting);
+        assert!(!Arc::ptr_eq(&first, &positive), "a negative");
+        let mut denser = converting.clone();
+        denser.negative.exposure = 1.0;
+        assert!(!Arc::ptr_eq(&positive, &get(&img, &denser)), "another conversion");
+    }
+
+    #[test]
+    fn a_render_that_focuses_on_no_estimate_shares_none() {
+        let img = Rgb32f::from_fn(96, 64, |x, _| if x % 8 < 4 { [0.3; 3] } else { [0.1; 3] });
+        assert!(subject_estimate_shared(&img, &on(50.0), None).is_some());
+        assert!(subject_estimate_shared(&img, &DevelopSettings::default(), None).is_none(), "Lens Blur off");
+        let mut fixed = on(50.0);
+        fixed.lens_blur.shape = lightcraft_develop::FocusShape::Round;
+        assert!(subject_estimate_shared(&img, &fixed, None).is_none(), "a fixed focus area");
     }
 
     #[test]

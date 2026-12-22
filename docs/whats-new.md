@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Lens Blur on the subject does less work per render
+- With Lens Blur focused on the photo's subject (no focus mask, no fixed focus area, no person found), every render
+  made a small copy of the whole photo to estimate the subject from, including a turned copy of a rotated photo.
+  The estimate is now kept and shared by the renders it is the same for, such as those of a slider drag or of panning
+  a zoomed view; another photo, orientation, lens or perspective correction, or Convert Negative setting makes a new
+  one. The picture is the same (issue #5346).
+
 ### A clearer selection in the filmstrip
 - A selected thumbnail in the filmstrip now has a ring set a little apart from the picture, in place of the grey
   cell behind it. The active photo's ring is the heavier one. The grid, Compare and Survey are unchanged.
