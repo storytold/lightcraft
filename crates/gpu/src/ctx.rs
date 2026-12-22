@@ -27,6 +27,7 @@ const MODULES: &[Module] = &[
         ],
         entries: &["main"],
     },
+    Module { src: include_str!("wgsl/pack_u16.wgsl"), bindings: &[("marked", false, "u32"), ("dst", true, "u32")], entries: &["pack_u16"] },
     Module {
         src: include_str!("wgsl/blur.wgsl"),
         bindings: &[("src", false, "f32"), ("dst", true, "f32")],
@@ -212,7 +213,7 @@ fn build_jobs(
             layout: Some(&p.pipeline_layout),
             module: &p.module,
             entry_point: Some(entry),
-            // The median, transpose and Lens Blur kernels write every workgroup element they
+            // The kernels using workgroup memory write every workgroup element they
             // read before the barrier, so wgpu's default zeroing is not needed. On DX12 it is
             // written out as one assignment per element, which made FXC take about 87 s over
             // these kernels at every start of a release build.
@@ -491,6 +492,8 @@ fn constants() -> String {
         TORI[0], TORI[1], TILE_PER_LONG as f32
     );
     s += &format!("const DEEP_WRITTEN: u32 = {}u;\n", crate::params::DEEP_WRITTEN);
+    s += &format!("const U16_PACK_PIXELS: u32 = {}u;\n", crate::render::U16_PACK_PIXELS);
+    s += &format!("const DEEP_U16: u32 = {}u;\n", crate::params::DEEP_U16);
     for (name, idx) in crate::params::finish_fields() {
         s += &format!("const F_{name}: u32 = {idx}u;\n");
     }
@@ -881,8 +884,8 @@ impl Gpu {
     ///
     /// A failed readback (device lost, map error, timeout) or a `len` past the buffer's end fails
     /// the render ([`FailKind::Fatal`]) and returns zeros, which the caller discards; after an
-    /// earlier failure in the same render nothing more is submitted. `T` is always a 32-bit type
-    /// at the call sites (the copy and the readback tail are defined in 32-bit words).
+    /// earlier failure in the same render nothing more is submitted. On success the returned
+    /// vector contains as many `T` values as fit in the requested words.
     pub fn finish_and_read<T: bytemuck::Pod>(&self, mut enc: wgpu::CommandEncoder, src: &Buf, len: usize) -> Vec<T> {
         let zeros = || vec![<T as bytemuck::Zeroable>::zeroed(); len];
         if failed() {

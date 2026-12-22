@@ -3,7 +3,7 @@
 //! The CPU pipeline (`lightcraft-pipeline`) is the reference: every kernel here is a port of a CPU
 //! stage, both read the same resolved parameters ([`lightcraft_pipeline::Plan`],
 //! [`lightcraft_pipeline::finish::FinishParams`]), and the equivalence tests (`tests/`) render the
-//! same settings on both and bound the difference in 8-bit sRGB. Stages without a kernel run on the
+//! same settings on both and compare previews and native export samples. Stages without a kernel run on the
 //! CPU inside the same render (per-stage hybrid); see `docs/gpu-pipeline.md`.
 //!
 //! Which backends wgpu may load (DX12 only on Windows; `LIGHTCRAFT_GPU_BACKEND`, `WGPU_BACKEND`) and
@@ -152,7 +152,7 @@ pub fn last_fallback() -> Option<String> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Fallback {
     /// The GPU was not tried: it is unavailable, disabled or closing ([`unavailable_reason`]), or
-    /// the request is one only the CPU renders (high bit depth, soft proof, HDR range overlay).
+    /// the request is one only the CPU renders (device proof, HDR range overlay).
     NotTried,
     /// The render was tried on the GPU and failed, for this reason (the same text
     /// [`last_fallback`] reports). The CPU renders it instead.
@@ -704,17 +704,24 @@ pub fn render(src: &Arc<Rgb32f>, info: &SourceInfo, s: &DevelopSettings, req: &R
     try_render(src, info, s, req, stages).ok()
 }
 
-/// Whether the GPU renders requests of this kind at all (a given render can still fall back to
-/// the CPU): the kernel writes 8-bit output and the float HDR render (`F32Hdr`, in
-/// [`Rendered::deep`](lightcraft_pipeline::Rendered::deep)); 16-bit and linear float exports render
-/// on the CPU, and so do soft proofs against an output-device profile (`device_proof`: its 3D table
-/// is CPU-side) and Visualize HDR, which draws the float render over the 8-bit one. [`try_render`]
-/// follows it, and the loupe sizes its slider-drag drafts by it (issue #330), so the two can't drift
-/// apart.
-pub fn handles(depth: lightcraft_pipeline::OutputDepth, device_proof: bool, overlay: lightcraft_pipeline::Overlay) -> bool {
-    matches!(depth, lightcraft_pipeline::OutputDepth::U8 | lightcraft_pipeline::OutputDepth::F32Hdr)
-        && !device_proof
-        && overlay != lightcraft_pipeline::Overlay::HdrRange
+/// Whether the GPU can attempt this request. It supports all output depths. Soft proofs against
+/// an output-device profile use a CPU-side 3D table, and Visualize HDR draws a float render over
+/// the 8-bit one on the CPU. [`try_render`] and the loupe's slider-drag drafts use the same check
+/// (issue #330).
+pub fn handles(_depth: lightcraft_pipeline::OutputDepth, device_proof: bool, overlay: lightcraft_pipeline::Overlay) -> bool {
+    !device_proof && overlay != lightcraft_pipeline::Overlay::HdrRange
+}
+
+/// Whether the request soft-proofs against an output-device profile (a CPU-side 3D table).
+fn uses_device_proof(req: &RenderRequest) -> bool {
+    req.proof.is_some_and(|p| lightcraft_pipeline::proof_profile(p.profile).is_some())
+}
+
+/// Whether [`try_render`] would attempt this render on the GPU, for the request as given:
+/// [`handles`] it. It does not look at whether a device exists ([`available`]) or whether the GPU
+/// breaks later.
+pub fn will_try(req: &RenderRequest) -> bool {
+    handles(req.depth, uses_device_proof(req), req.overlay)
 }
 
 /// [`render`], reporting why this render made no GPU image: [`Fallback::NotTried`] when the GPU
@@ -855,8 +862,7 @@ fn run(
         // sections switched off with their eye render as if at their defaults (issue #316)
         let effective = s.effective();
         let s: &DevelopSettings = &effective;
-        let device_proof = req.proof.is_some_and(|p| lightcraft_pipeline::proof_profile(p.profile).is_some());
-        if !enabled() || !handles(req.depth, device_proof, req.overlay) {
+        if !enabled() || !handles(req.depth, uses_device_proof(req), req.overlay) {
             return Err(Fallback::NotTried);
         }
         let s = &*lightcraft_pipeline::settings_for(s, req);
@@ -894,7 +900,10 @@ fn run(
                     e.clear();
                 }
                 let what = match &r {
-                    Some(Output::Image(r)) => format!("{}×{}", r.image.width, r.image.height),
+                    Some(Output::Image(r)) => match &r.deep {
+                        Some(deep) => format!("{}×{}", deep.width, deep.height),
+                        None => format!("{}×{}", r.image.width, r.image.height),
+                    },
                     Some(Output::Display { frame, .. }) => format!("{}×{}", frame.width, frame.height),
                     None => "GPU render".into(),
                 };
@@ -965,17 +974,14 @@ mod tests {
         assert!(super::validate_wgsl("twice", &twice).is_err());
     }
 
-    // Given a request the 8-bit kernel can't draw (high bit depth, a soft proof, Visualize HDR),
-    // the GPU doesn't take it; the loupe and diagnostic overlays it can draw stay on the GPU
     #[test]
-    fn the_gpu_handles_8_bit_unproofed_renders_without_the_hdr_range() {
-        assert!(super::handles(OutputDepth::U8, false, Overlay::None));
+    fn all_depths_support_gpu_rendering_with_the_same_proof_and_hdr_range_exclusions() {
+        for depth in [OutputDepth::U8, OutputDepth::U16, OutputDepth::F32Linear, OutputDepth::F32Hdr] {
+            assert!(super::handles(depth, false, Overlay::None));
+            assert!(!super::handles(depth, true, Overlay::None));
+            assert!(!super::handles(depth, false, Overlay::HdrRange));
+        }
         assert!(super::handles(OutputDepth::U8, false, Overlay::Spots(50)));
-        assert!(super::handles(OutputDepth::F32Hdr, false, Overlay::None));
-        assert!(!super::handles(OutputDepth::U16, false, Overlay::None));
-        assert!(!super::handles(OutputDepth::F32Linear, false, Overlay::None));
-        assert!(!super::handles(OutputDepth::U8, true, Overlay::None));
-        assert!(!super::handles(OutputDepth::U8, false, Overlay::HdrRange));
     }
 
     // An older AMD card keeps the GPU off unless the environment asks for it or the app's preference
