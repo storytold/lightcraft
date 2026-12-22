@@ -311,6 +311,12 @@ impl eframe::App for App {
         if let Err(e) = self.0.session.close_library() {
             log::error!("saving the library failed: {e}");
         }
+        // a default library whose catalog only the save above put on disk is remembered now
+        if self.1.default_library.is_some()
+            && let Err(e) = self.1.save(&mut self.0)
+        {
+            log::error!("{e}");
+        }
         // last, with everything saved: no render may be inside the GPU driver when the process ends
         stop_background_work_at_exit(&mut self.0, EXIT_WAIT);
         // a render that finished during that wait may have come back incomplete: no frame follows

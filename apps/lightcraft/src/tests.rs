@@ -1468,6 +1468,50 @@ fn on_exit_removes_the_lock_owner_note() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Issue #6044: a default library whose catalog first reaches the disk as the app quits is remembered, though the
+/// settings are saved before the library. In a child, as `on_exit` ends the process on macOS.
+#[test]
+fn on_exit_remembers_a_default_library_it_first_puts_on_disk() {
+    use lightcraft_engine::library::is_library;
+    use lightcraft_ui_egui::panels::library_problem::launch_plan;
+    if let Some(d) = std::env::var_os("LIGHTCRAFT_TEST_EXIT_DEFAULT") {
+        let d = std::path::PathBuf::from(d);
+        let lib = d.join("Lib");
+        // a folder where the snapshot is staged: writing it fails until the app quits
+        let staged = lib.join("catalog.snap.tmp");
+        std::fs::create_dir_all(&staged).unwrap();
+        let launch = launch_plan(false, None, None, None, || Some(lib.clone()));
+        let (session, problem) = open_session(false, &launch, false);
+        assert!(problem.is_none() && !is_library(&lib), "open, with no catalog yet: {problem:?}");
+        let dir = session.library.as_ref().unwrap().dir.clone();
+        let writer = PrefsWriter { path: Some(d.join("ui.json")), default_library: Some((launch, dir)), ..Default::default() };
+        let mut app = App(
+            LightcraftApp::new(session, Services::default()),
+            writer,
+            None,
+            NightlyExit::none(),
+            #[cfg(target_os = "macos")]
+            None,
+        );
+        std::fs::remove_dir(&staged).unwrap();
+        eframe::App::on_exit(&mut app, None);
+        return;
+    }
+    let d = dir("exit-default");
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "tests::on_exit_remembers_a_default_library_it_first_puts_on_disk", "--nocapture"])
+        .env("LIGHTCRAFT_TEST_EXIT_DEFAULT", &d)
+        .env("LIGHTCRAFT_NO_PREFS", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(is_library(&d.join("Lib")), "quitting saved the library");
+    let (saved, _, _) = load_prefs_at(&d.join("ui.json"), false);
+    let next = launch_plan(false, None, None, saved.as_ref().map(|ui| &ui.settings), || Some(d.join("Moved")));
+    assert_eq!(next, Launch::Open { dir: Some(d.join("Lib")), alt_asks: true, remembered: true });
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Quitting waits for a GPU device warm-up still inside the driver, past the exit wait for renders
 /// (issue #620): the process can't end safely until it leaves. Shown with a substitute warm-up held
 /// on the gate the real one enters, so no GPU and no race; in a child, since shutting down is
