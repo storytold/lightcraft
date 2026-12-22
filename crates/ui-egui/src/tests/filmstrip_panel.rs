@@ -1,0 +1,375 @@
+//! The filmstrip as a dock panel (issue #2342): it goes to any side of the photo, floats, shares a
+//! tab group and closes like the other panels, runs down beside the photo and across below it, and
+//! the views without a filmstrip leave its place alone.
+
+use std::time::Duration;
+
+use egui::Rect;
+use serde_json::{Value, json};
+
+use super::filmstrip_height::{dividers, drag};
+use crate::docking::Panel;
+use crate::headless::Headless;
+use crate::{LightcraftApp, Services};
+
+const T: Duration = Duration::from_secs(20);
+const SETTLE: Duration = Duration::from_secs(120);
+
+fn with(ui: Value, window: [f32; 2]) -> Headless {
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    app.ui.settings.gpu = false;
+    let mut h = Headless::new(app, window, 1.0);
+    set(&mut h, ui);
+    let first = h.app.session.visible_cloned()[0].0;
+    h.app.run("library.select", json!({"ids": [first]})).unwrap();
+    h.settle(SETTLE);
+    h
+}
+
+fn loupe() -> Headless {
+    with(json!({"view": "detail", "right": "edit", "leftPanel": true}), [1500.0, 1000.0])
+}
+
+fn set(h: &mut Headless, ui: Value) {
+    let r = h.request("ui.set", ui, T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+}
+
+fn run(h: &mut Headless, command: &str, params: Value) {
+    h.app.run(command, params.clone()).unwrap_or_else(|e| panic!("{command} {params}: {e}"));
+    h.settle(SETTLE);
+}
+
+fn dock(h: &mut Headless, zone: &str) {
+    run(h, "ui.dock", json!({"operation": "move", "panel": "filmstrip", "target": "canvas", "zone": zone}));
+}
+
+fn widget(h: &Headless, id: &str) -> Option<Rect> {
+    h.app.widgets.iter().rev().find(|(w, _)| w == id).map(|(_, r)| *r)
+}
+
+fn strip(h: &Headless) -> Rect {
+    widget(h, "filmstrip").expect("the filmstrip is drawn")
+}
+
+fn photo(h: &Headless) -> Rect {
+    h.app.canvas_rect.expect("the photo's area")
+}
+
+fn active_in_view(h: &Headless) -> bool {
+    let id = h.app.session.active().expect("an active photo");
+    widget(h, &format!("film:{}", id.0)).is_some_and(|cell| strip(h).expand(1.0).contains_rect(cell))
+}
+
+fn key(h: &mut Headless, name: &str) {
+    let r = h.request("ui.key", json!({"key": name}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+}
+
+#[test]
+fn the_strip_docks_on_every_side_of_the_photo_and_runs_along_it() {
+    let mut h = loupe();
+    let ids = h.app.session.visible_cloned();
+    for zone in ["left", "right", "top", "bottom"] {
+        dock(&mut h, zone);
+        let (strip, photo) = (strip(&h), photo(&h));
+        match zone {
+            "left" => assert!(strip.right() <= photo.left(), "{zone}: {strip:?} {photo:?}"),
+            "right" => assert!(strip.left() >= photo.right(), "{zone}: {strip:?} {photo:?}"),
+            "top" => assert!(strip.bottom() <= photo.top(), "{zone}: {strip:?} {photo:?}"),
+            _ => assert!(strip.top() >= photo.bottom(), "{zone}: {strip:?} {photo:?}"),
+        }
+        let upright = matches!(zone, "left" | "right");
+        assert_eq!(strip.height() > strip.width(), upright, "{zone}: {strip:?}");
+        // the photos follow one another along it
+        let cells = [0, 1].map(|i| widget(&h, &format!("film:{}", ids[i].0)).unwrap_or_else(|| panic!("{zone}: cell {i}")));
+        let (down, over) = (cells[1].top() - cells[0].bottom(), cells[1].left() - cells[0].right());
+        assert!((if upright { down } else { over }).abs() < 1.0, "{zone}: {cells:?}");
+        assert!(cells[0].width().min(cells[0].height()) > 60.0, "{zone}: big enough to see: {cells:?}");
+        assert!(active_in_view(&h), "{zone}");
+    }
+}
+
+#[test]
+fn arrow_keys_step_photos_and_the_strip_follows_whichever_way_it_runs() {
+    let mut h = loupe();
+    let ids = h.app.session.visible_cloned();
+    for zone in ["left", "bottom"] {
+        dock(&mut h, zone);
+        for (next, back) in [("right", "left"), ("down", "up")] {
+            run(&mut h, "library.select", json!({"ids": [ids[0].0]}));
+            for i in 1..=12 {
+                key(&mut h, next);
+                assert_eq!(h.app.session.active(), Some(ids[i]), "{zone}: {next}");
+                assert!(active_in_view(&h), "{zone}: {next}, photo {i}");
+            }
+            key(&mut h, back);
+            assert_eq!(h.app.session.active(), Some(ids[11]), "{zone}: {back}");
+        }
+    }
+}
+
+#[test]
+fn the_wheel_scrolls_the_strip_either_way_and_a_click_selects() {
+    let mut h = loupe();
+    for zone in ["right", "top"] {
+        dock(&mut h, zone);
+        let at = strip(&h).center();
+        let before = h.app.film_scroll.expect("drawn");
+        let r = h.request("ui.move", json!({"x": at.x, "y": at.y}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        let r = h.request("ui.scroll", json!({"dy": -200.0}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        assert!(h.app.film_scroll.expect("drawn") > before, "{zone}: scrolled on");
+        let ids = h.app.session.visible_cloned();
+        let under = ids.iter().copied().find(|id| widget(&h, &format!("film:{}", id.0)).is_some_and(|r| r.contains(at))).expect("a photo there");
+        let r = h.request("ui.clickWidget", json!({"id": format!("film:{}", under.0)}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        assert_eq!(h.app.session.active(), Some(under), "{zone}");
+        run(&mut h, "library.select", json!({"ids": [ids[0].0]}));
+    }
+}
+
+/// The height it has below the photo and the width it has beside it are two values, and each comes back with the side.
+#[test]
+fn the_strip_remembers_its_height_and_its_width() {
+    let mut h = loupe();
+    set(&mut h, json!({"filmHeight": 230.0}));
+    let low = strip(&h);
+    dock(&mut h, "left");
+    let usual = strip(&h);
+    assert!(usual.width() < usual.height());
+    set(&mut h, json!({"filmWidth": 260.0}));
+    let wide = strip(&h);
+    assert!(wide.width() > usual.width() + 50.0, "{usual:?} → {wide:?}");
+    assert_eq!(h.app.ui.film_height, 230.0, "the height is kept");
+    dock(&mut h, "bottom");
+    assert!((strip(&h).height() - low.height()).abs() < 1.0, "{low:?} → {:?}", strip(&h));
+    dock(&mut h, "right");
+    assert!((strip(&h).width() - wide.width()).abs() < 1.0, "{wide:?} → {:?}", strip(&h));
+    // in a column of its own beside the Library too, not at the Library's width
+    run(&mut h, "ui.dock", json!({"operation": "move", "panel": "filmstrip", "target": "library", "zone": "right"}));
+    assert!((strip(&h).width() - wide.width()).abs() < 3.0, "{wide:?} → {:?}", strip(&h));
+    assert_eq!((h.app.ui.film_height, h.app.ui.film_width), (230.0, 260.0));
+}
+
+/// A size set while the strip is closed is the one it opens with, whichever way it is opened.
+#[test]
+fn a_size_set_while_the_strip_is_closed_is_kept() {
+    let mut h = loupe();
+    for (open, height) in [("view.filmstrip", 250.0), ("ui.dock", 180.0)] {
+        run(&mut h, "ui.dock", json!({"operation": "close", "panel": "filmstrip"}));
+        set(&mut h, json!({"filmHeight": height}));
+        let params = if open == "ui.dock" { json!({"operation": "open", "panel": "filmstrip"}) } else { json!({}) };
+        run(&mut h, open, params);
+        assert_eq!(h.app.ui.film_height, height, "{open}");
+        assert!((strip(&h).height() - height).abs() < 45.0, "{open}: drawn at it, less its header: {:?}", strip(&h));
+    }
+}
+
+/// A floating strip the grid leaves out covers nothing there: photos still drop on what lies under its place.
+#[test]
+fn a_floating_strip_the_grid_hides_covers_nothing() {
+    let mut h = loupe();
+    run(&mut h, "ui.dock", json!({"operation": "float", "panel": "filmstrip", "rect": [40, 300, 500, 200]}));
+    let at = egui::pos2(100.0, 400.0);
+    assert!(crate::docking::floating_window_at(&h.view.ctx, at), "it covers the Library");
+    set(&mut h, json!({"view": "photoGrid"}));
+    assert!(!crate::docking::floating_window_at(&h.view.ctx, at));
+    set(&mut h, json!({"view": "detail"}));
+    assert!(crate::docking::floating_window_at(&h.view.ctx, at), "and again in Detail");
+}
+
+/// A bigger strip shows the active photo whole, also the first one at its start.
+#[test]
+fn a_bigger_strip_does_not_cut_off_the_active_photo() {
+    let mut h = loupe();
+    for (zone, size) in [("bottom", json!({"filmHeight": 300.0})), ("left", json!({"filmWidth": 280.0}))] {
+        dock(&mut h, zone);
+        assert!(active_in_view(&h), "{zone}");
+        set(&mut h, size);
+        assert!(active_in_view(&h), "{zone}, bigger");
+    }
+}
+
+/// Its width beside the photo resizes by the divider, and the thumbnails grow with it.
+#[test]
+fn dragging_the_divider_beside_an_upright_strip_makes_its_thumbnails_bigger() {
+    let mut h = loupe();
+    dock(&mut h, "left");
+    let first = format!("film:{}", h.app.session.visible_cloned()[0].0);
+    let (strip0, cell0, photo0) = (strip(&h), widget(&h, &first).unwrap(), photo(&h));
+    let width0 = h.app.ui.film_width;
+    let from = egui::pos2((strip0.right() + photo0.left()) / 2.0, photo0.center().y);
+    drag(&mut h, from, egui::vec2(90.0, 0.0));
+    let (strip1, cell1) = (strip(&h), widget(&h, &first).unwrap());
+    assert!((strip1.width() - strip0.width() - 90.0).abs() < 4.0, "{strip0:?} → {strip1:?}");
+    assert!(cell1.width() > cell0.width() * 1.3 && cell1.height() > cell0.height() * 1.3, "{cell0:?} → {cell1:?}");
+    assert!(photo(&h).width() < photo0.width(), "the photo gives up the room");
+    assert!((h.app.ui.film_width - width0 - 90.0).abs() < 4.0, "remembered: {width0} → {}", h.app.ui.film_width);
+}
+
+#[test]
+fn the_strip_floats_shares_a_tab_group_and_closes_and_comes_back_after_a_restart() {
+    let mut h = loupe();
+    run(&mut h, "ui.dock", json!({"operation": "float", "panel": "filmstrip", "rect": [500, 300, 500, 200]}));
+    assert!(h.app.widgets.iter().any(|(id, _)| id == "filmstrip"), "drawn in its own window");
+    assert!(h.app.ui.docking.as_ref().unwrap().layout().floating.len() == 1);
+    run(&mut h, "ui.dock", json!({"operation": "move", "panel": "filmstrip", "target": "library", "zone": "center"}));
+    assert!(widget(&h, "filmstrip").is_some(), "the tab just dropped shows");
+    run(&mut h, "ui.dock", json!({"operation": "activate", "panel": "library"}));
+    assert!(widget(&h, "filmstrip").is_none() && h.app.ui.filmstrip, "behind the Library tab, still open");
+    // `/` brings a strip behind a tab to the front, and hides one on show
+    run(&mut h, "view.filmstrip", json!({}));
+    assert!(widget(&h, "filmstrip").is_some());
+    run(&mut h, "view.filmstrip", json!({}));
+    assert!(widget(&h, "filmstrip").is_none() && !h.app.ui.filmstrip, "closed");
+    run(&mut h, "view.filmstrip", json!({}));
+    dock(&mut h, "right");
+    // the settings as saved, read by another run
+    let saved: crate::UiState = serde_json::from_value(serde_json::to_value(&h.app.ui).unwrap()).unwrap();
+    let place = strip(&h);
+    let mut again = loupe();
+    again.app.ui = saved;
+    again.settle(SETTLE);
+    assert!((strip(&again).left() - place.left()).abs() < 1.0 && (strip(&again).width() - place.width()).abs() < 1.0, "{place:?}");
+}
+
+/// Settings from before the filmstrip was a panel: the arrangement stays, the strip lands under the photo at the height
+/// it had, and one that was hidden stays hidden.
+#[test]
+fn an_arrangement_saved_without_the_panel_gets_the_strip_under_the_photo() {
+    for (shown, locked) in [(true, false), (true, true), (false, false)] {
+        let mut h = loupe();
+        run(&mut h, "ui.dock", json!({"operation": "move", "panel": "tools", "target": "library", "zone": "bottom"}));
+        // the strip out of the layout and out of the closed panels' places
+        run(&mut h, "ui.dock", json!({"operation": "close", "panel": "filmstrip"}));
+        let mut old = h.app.ui.clone();
+        let mut wire = serde_json::to_value(old.docking.as_ref().unwrap()).unwrap();
+        wire["hidden"].as_array_mut().unwrap().retain(|place| place[0] != "filmstrip");
+        assert!(!wire.to_string().contains("filmstrip"), "{wire}");
+        wire["locked"] = json!(locked);
+        old.docking = Some(serde_json::from_value(wire).unwrap());
+        old.filmstrip = shown;
+        old.film_height = 210.0;
+        h.app.ui = old;
+        h.settle(SETTLE);
+        let layout = h.app.ui.docking.as_ref().unwrap();
+        assert_eq!(h.app.ui.filmstrip, shown);
+        assert_eq!(layout.locked, locked, "the lock stays");
+        assert!(layout.layout().contains(&Panel::Library) && layout.layout().contains(&Panel::Tools), "the panels stay");
+        assert_eq!(layout.layout().contains(&Panel::Filmstrip), shown);
+        assert_eq!(widget(&h, "filmstrip").is_some(), shown);
+        assert_eq!(h.app.ui.film_height, 210.0, "the height it had");
+        if shown {
+            assert!(strip(&h).top() > photo(&h).bottom());
+        }
+    }
+}
+
+#[test]
+fn the_grids_and_people_hide_the_strip_and_leave_its_place_alone() {
+    let mut h = loupe();
+    for zone in ["left", "bottom"] {
+        dock(&mut h, zone);
+        let (place, layout) = (strip(&h), h.app.ui.docking.clone());
+        for view in ["photoGrid", "squareGrid", "people"] {
+            set(&mut h, json!({"view": view}));
+            assert!(widget(&h, "filmstrip").is_none(), "{view}: no strip");
+            assert!(h.app.ui.filmstrip, "{view}: it stays switched on");
+            assert_eq!(h.app.ui.docking, layout, "{view}: the arrangement is untouched");
+        }
+        for view in ["map", "detail"] {
+            set(&mut h, json!({"view": view}));
+            assert_eq!(strip(&h), place, "{zone}, {view}: back where it was");
+        }
+    }
+}
+
+/// The side panels still resize while the grid hides the strip: the resize must reach the right frame of the saved
+/// arrangement, not one the hidden strip shifted.
+#[test]
+fn a_panel_beside_the_photo_resizes_in_the_grid_with_the_strip_hidden() {
+    let mut h = loupe();
+    // Tools in a frame of its own under the photo and the strip beside both: hiding the strip shortens the path
+    run(&mut h, "ui.dock", json!({"operation": "move", "panel": "tools", "target": "canvas", "zone": "bottom"}));
+    dock(&mut h, "left");
+    set(&mut h, json!({"view": "photoGrid"}));
+    let tools = |h: &Headless| widget(h, "panel:right_panel").expect("Tools is drawn");
+    let was = tools(&h);
+    let film = (h.app.ui.film_height, h.app.ui.film_width);
+    let from = dividers(&mut h)
+        .into_iter()
+        .map(|(rect, ..)| rect.center())
+        .filter(|p| p.y < was.top() && was.x_range().contains(p.x))
+        .max_by(|a, b| a.y.total_cmp(&b.y))
+        .expect("the divider above Tools");
+    drag(&mut h, from, egui::vec2(0.0, -80.0));
+    assert!((tools(&h).height() - was.height() - 80.0).abs() < 4.0, "{was:?} → {:?}", tools(&h));
+    assert_eq!((h.app.ui.film_height, h.app.ui.film_width), film, "the hidden strip keeps its size");
+}
+
+/// Compare, Survey, Reference and the map show the strip in its place, and use the room when it is closed.
+#[test]
+fn every_photo_view_shares_the_room_with_the_strip() {
+    let mut h = loupe();
+    let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(3).map(|id| id.0).collect();
+    run(&mut h, "library.select", json!({"ids": ids}));
+    dock(&mut h, "right");
+    for view in ["compare", "survey", "reference", "map"] {
+        set(&mut h, json!({"view": view}));
+        let area = |h: &mut Headless| match view {
+            "map" => widget(h, "map:canvas").expect("the map"),
+            _ => photo(h),
+        };
+        let beside = area(&mut h);
+        assert!(strip(&h).left() >= beside.right() - 0.5, "{view}: {beside:?} {:?}", strip(&h));
+        run(&mut h, "view.filmstrip", json!({}));
+        assert!(widget(&h, "filmstrip").is_none(), "{view}");
+        assert!(area(&mut h).width() > beside.width() + 100.0, "{view}: takes the room back");
+        run(&mut h, "view.filmstrip", json!({}));
+        assert_eq!(area(&mut h), beside, "{view}: and gives it up again");
+    }
+}
+
+/// The strip joins a panel above the photo as a tab: the group keeps its height, and the strip its own.
+#[test]
+fn the_strip_as_a_tab_leaves_the_height_of_the_panel_it_joins() {
+    let mut h = loupe();
+    run(&mut h, "ui.dock", json!({"operation": "move", "panel": "tools", "target": "canvas", "zone": "top"}));
+    dock(&mut h, "left");
+    let (tools, height) = (widget(&h, "panel:right_panel").unwrap(), h.app.ui.film_height);
+    run(&mut h, "ui.dock", json!({"operation": "move", "panel": "filmstrip", "target": "tools", "zone": "center"}));
+    assert!((strip(&h).height() - tools.height()).abs() < 20.0, "{tools:?} → {:?}", strip(&h));
+    assert_eq!(h.app.ui.film_height, height, "the group's height is not the strip's");
+}
+
+/// Next to another panel the strip's width is that place's: the one it has beside the photo stays.
+#[test]
+fn a_width_next_to_another_panel_is_not_the_one_beside_the_photo() {
+    let mut h = loupe();
+    run(&mut h, "ui.dock", json!({"operation": "move", "panel": "tools", "target": "filmstrip", "zone": "right"}));
+    let usual = h.app.ui.film_width;
+    let (strip0, tools0) = (strip(&h), widget(&h, "panel:right_panel").unwrap());
+    let edge = egui::pos2((strip0.right() + tools0.left()) / 2.0, strip0.center().y);
+    drag(&mut h, edge, egui::vec2(80.0, 0.0));
+    h.settle(SETTLE);
+    assert!(strip(&h).width() > strip0.width() + 40.0, "{strip0:?} → {:?}", strip(&h));
+    assert_eq!(h.app.ui.film_width, usual);
+    dock(&mut h, "left");
+    assert!((strip(&h).width() - usual).abs() < 10.0, "{:?}", strip(&h));
+}
+
+#[test]
+fn a_locked_arrangement_keeps_the_strip_on_show() {
+    let mut h = loupe();
+    set(&mut h, json!({"docking": {"locked": true}}));
+    assert!(h.app.run("view.filmstrip", json!({})).is_err(), "a locked arrangement keeps its panels");
+    assert!(h.app.run("view.allPanels", json!({})).is_err());
+    h.settle(SETTLE);
+    assert!(h.app.ui.filmstrip && widget(&h, "filmstrip").is_some());
+}

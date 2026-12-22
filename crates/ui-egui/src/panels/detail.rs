@@ -181,21 +181,15 @@ pub enum Gesture {
     },
 }
 
-/// Draw the Develop loupe: the optional filmstrip, the fitted or zoomed photo (before/after and
+/// Draw the Develop loupe: the fitted or zoomed photo (before/after and
 /// full-screen aware), crop overlays and the render requests for the current view, or, when no
 /// photo is active, the empty-library message if the library is empty and "No photo selected"
 /// otherwise.
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
-    let full = ui.max_rect();
+    let canvas = ui.max_rect();
     let fullscreen = app.ui.fullscreen;
-    let show_film = app.ui.filmstrip && !fullscreen;
-    let film_h = if show_film { crate::state::film_height(app.ui.film_height, full.height()) } else { 0.0 };
-    let canvas = Rect::from_min_max(full.min, pos2(full.right(), full.bottom() - film_h));
     app.canvas_rect = Some(canvas);
-    if show_film {
-        filmstrip(app, ui, Rect::from_min_max(pos2(full.left(), canvas.bottom()), full.max), full.height());
-    }
     let Some(id) = app.session.active() else {
         show_no_photo(app, ui, canvas);
         return;

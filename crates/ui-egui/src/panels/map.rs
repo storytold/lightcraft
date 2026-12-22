@@ -284,7 +284,7 @@ pub struct PinDrag {
 pub struct MapDrawn {
     /// The map canvas (screen points), `None` when the Map view wasn't drawn.
     pub canvas: Option<Rect>,
-    /// Whether the filmstrip was drawn under the map.
+    /// Whether the filmstrip panel showed beside the map.
     pub filmstrip: bool,
     /// Each pin or cluster: its photos, how many of them are selected, and where it is.
     pub pins: Vec<DrawnPin>,
@@ -727,27 +727,16 @@ fn fit(app: &mut LightcraftApp) {
     m.zoom = v.zoom.max(min_zoom(max_zoom));
 }
 
-/// Draw the Map view: the map, and the shared filmstrip under it when it is on (View ▸
-/// Filmstrip, `/`), as in Detail. Photos dragged from the filmstrip onto the map get
-/// the drop point's position (`photo.setGps`, one undo step).
+/// Draw the Map view. Photos dragged from the filmstrip onto the map get the drop point's position
+/// (`photo.setGps`, one undo step).
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
-    let full = ui.available_rect_before_wrap();
+    let rect = ui.available_rect_before_wrap();
     app.map_drawn = MapDrawn::default();
-    if full.width() <= 10.0 || full.height() <= 10.0 {
+    if rect.width() <= 10.0 || rect.height() <= 10.0 {
         return;
     }
-    // the filmstrip takes the bottom, unless the window is too short to leave a map above it
-    let want_h = crate::state::film_height(app.ui.film_height, full.height());
-    let show_film = app.ui.filmstrip && !app.ui.fullscreen && full.height() - want_h >= 2.0 * TOOLBAR_H;
-    let film_h = if show_film { want_h } else { 0.0 };
-    let rect = Rect::from_min_max(full.min, pos2(full.right(), full.bottom() - film_h));
-    // a hover the Detail view's strip left, or one from a strip that isn't drawn here, doesn't pulse a pin
-    app.film_hover = None;
-    if show_film {
-        crate::panels::detail::filmstrip(app, ui, Rect::from_min_max(pos2(full.left(), rect.bottom()), full.max), full.height());
-    }
-    app.map_drawn.filmstrip = show_film;
+    app.map_drawn.filmstrip = crate::docking::exposed(app, crate::docking::Panel::Filmstrip);
 
     let source = app.session.map.effective_source();
     let max_zoom = f64::from(source.max_zoom());

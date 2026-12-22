@@ -107,6 +107,39 @@ fn real_drag_float_close_reopen_and_state_reload_keep_photo_tool_mode() {
     assert_eq!(reloaded.state().ui.right, RightPanel::Crop);
 }
 
+/// The filmstrip's tab is dragged to each side of the photo and back below it, as a person would.
+#[test]
+fn the_filmstrip_is_dragged_to_every_side_of_the_photo() {
+    let mut h = harness(None, 1400.0, 1.0);
+    h.state_mut().ui.view = lightcraft_ui_egui::state::ViewMode::Detail;
+    h.run_steps(8);
+    for side in ["left", "right", "top", "bottom"] {
+        let tab = h.get_by_role_and_label(egui::accesskit::Role::Tab, "Filmstrip").rect().center();
+        let photo = h.state().canvas_rect.expect("the photo's area");
+        let to = match side {
+            "left" => photo.left_center() + vec2(20.0, 0.0),
+            "right" => photo.right_center() - vec2(20.0, 0.0),
+            "top" => photo.center_top() + vec2(0.0, 20.0),
+            // under the bottom bar, at the window's edge
+            _ => egui::pos2(photo.center().x, 880.0),
+        };
+        drag(&mut h, tab, to);
+        h.run_steps(4);
+        let photo = h.state().canvas_rect.expect("the photo's area");
+        let strip = h.state().widgets.iter().rev().find(|(id, _)| id == "filmstrip").map(|(_, r)| *r).expect("the filmstrip is drawn");
+        assert!(
+            match side {
+                "left" => strip.right() <= photo.left(),
+                "right" => strip.left() >= photo.right(),
+                "top" => strip.bottom() <= photo.top(),
+                _ => strip.top() >= photo.bottom(),
+            },
+            "{side}: {strip:?} {photo:?}"
+        );
+        assert_eq!(strip.height() > strip.width(), matches!(side, "left" | "right"), "{side}: {strip:?}");
+    }
+}
+
 #[test]
 fn dragging_a_group_by_its_bar_moves_the_whole_group() {
     let mut h = harness(None, 1400.0, 1.0);

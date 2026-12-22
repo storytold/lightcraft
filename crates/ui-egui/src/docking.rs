@@ -3,8 +3,8 @@
 //! (`craft::ui::patterns::dock`). Document contents remain owned by their existing view implementations.
 
 use craft::behavior::dock::{
-    Action, Column, ColumnLocation, DockEdge, DockError, DockPlacement, DockSide, Group, GroupLocation, Layout, Location, Node, PanelState,
-    Permissions, SplitSize,
+    Action, Column, ColumnLocation, DockEdge, DockError, DockPlacement, DockSide, Floating, Group, GroupLocation, Layout, Location, Node, PanelPlace,
+    PanelState, Permissions, SplitSize, node_at, tree_panels,
 };
 use craft::behavior::{Axis, CancelReason};
 use craft::host::target::WindowKind;
@@ -23,16 +23,18 @@ pub enum Panel {
     Library,
     Tools,
     Presets,
+    Filmstrip,
 }
 
 impl Panel {
-    pub const ALL: &[Self] = &[Self::Canvas, Self::Library, Self::Tools, Self::Presets];
+    pub const ALL: &[Self] = &[Self::Canvas, Self::Library, Self::Tools, Self::Presets, Self::Filmstrip];
     pub fn id(self) -> &'static str {
         match self {
             Self::Canvas => "canvas",
             Self::Library => "library",
             Self::Tools => "tools",
             Self::Presets => "presets",
+            Self::Filmstrip => "filmstrip",
         }
     }
     fn label(self) -> &'static str {
@@ -41,6 +43,7 @@ impl Panel {
             Self::Library => "Library",
             Self::Tools => "Tools",
             Self::Presets => "Presets",
+            Self::Filmstrip => "Filmstrip",
         }
     }
     /// The dock the panel opens in when it has no recorded place.
@@ -54,11 +57,15 @@ impl Panel {
             Self::Library => crate::state::LEFT_WIDTH.default,
             Self::Tools => crate::state::RIGHT_WIDTH.default,
             Self::Presets => PRESETS_WIDTH,
+            Self::Filmstrip => crate::state::FILM_WIDTH.default,
         }
     }
 }
 
 const PRESETS_WIDTH: f32 = 300.0;
+
+/// The least height of the filmstrip's body, under its header.
+const FILM_BODY_MIN: f32 = 86.0;
 
 /// The name of the dock area that draws the panels; its root id comes from it, so it is not translated.
 const AREA: &str = "Panels";
@@ -165,30 +172,33 @@ fn column(panel: Panel, width: f32) -> Column<Panel> {
     Column::new(vec![Group::new(vec![panel], 0)]).with_width(width)
 }
 
-/// Library in a start dock and Tools in an end dock beside the photo. Presets has a column of
-/// its own on Tools' photo side rather than a group under Tools: both are tall lists that are
-/// read side by side while trying presets, and stacking them would halve both.
-fn docked(left: f32, right: f32) -> Workspace {
+/// Library in a start dock and Tools in an end dock beside the photo, and the filmstrip, `film`
+/// points high, under the photo between them. Presets has a column of its own on Tools' photo side
+/// rather than a group under Tools: both are tall lists that are read side by side while trying
+/// presets, and stacking them would halve both.
+fn docked(left: f32, right: f32, film: f32) -> Workspace {
     let start = Node::dock(DockEdge::Start, vec![column(Panel::Library, left)]);
     let end = Node::dock(DockEdge::End, vec![column(Panel::Tools, right), column(Panel::Presets, PRESETS_WIDTH)]);
+    let photo = split(Axis::Y, SplitSize::FixedSecond(film), tabs(Panel::Canvas), tabs(Panel::Filmstrip));
     Workspace::new(Layout::new(
-        Some(split(
-            Axis::X,
-            SplitSize::FixedFirst(left),
-            start,
-            split(Axis::X, SplitSize::FixedSecond(right + PRESETS_WIDTH), tabs(Panel::Canvas), end),
-        )),
+        Some(split(Axis::X, SplitSize::FixedFirst(left), start, split(Axis::X, SplitSize::FixedSecond(right + PRESETS_WIDTH), photo, end))),
         Vec::new(),
     ))
 }
 
 pub fn default_workspace() -> Workspace {
-    docked(crate::state::LEFT_WIDTH.default, crate::state::RIGHT_WIDTH.default)
+    docked(crate::state::LEFT_WIDTH.default, crate::state::RIGHT_WIDTH.default, crate::state::FILM_HEIGHT.default)
 }
 
 /// Where a panel without a usable recorded place opens: its own column at its dock's window
-/// edge, or Presets on the photo side of Tools while Tools is in the end dock.
+/// edge, Presets on the photo side of Tools while Tools is in the end dock, or the filmstrip
+/// under the photo.
 fn home(layout: &Layout<Panel>, panel: Panel) -> Location<Panel> {
+    if panel == Panel::Filmstrip {
+        let mut location = Location::new(Some(Panel::Canvas), DockPlacement::Split(DockSide::Bottom));
+        location.size = Some(SplitSize::FixedSecond(crate::state::FILM_HEIGHT.default));
+        return location;
+    }
     let column = ColumnLocation::new(Some(panel.home_side()), Some(panel.home_width()), false, None);
     let docked_at =
         |other: Panel| layout.location(&other).ok().and_then(|location| location.group).and_then(|group| group.column).and_then(|c| c.side);
@@ -439,21 +449,109 @@ fn run(workspace: &mut Workspace, params: &Value) -> Result<(), String> {
 }
 
 fn from_ui(app: &crate::LightcraftApp) -> Workspace {
-    docked(crate::state::LEFT_WIDTH.clamp(app.ui.left_width), crate::state::RIGHT_WIDTH.clamp(app.ui.right_width))
+    docked(
+        crate::state::LEFT_WIDTH.clamp(app.ui.left_width),
+        crate::state::RIGHT_WIDTH.clamp(app.ui.right_width),
+        crate::state::FILM_HEIGHT.clamp(app.ui.film_height),
+    )
+}
+
+/// The size the filmstrip's place gives it, and the axis it is along: its height above or below the
+/// photo, its width beside it. No size where the place has none of its own yet. `None` where the size
+/// is not the filmstrip's: closed, floating, in a frame or dock column it shares, or next to other panels
+/// only.
+fn strip_size(layout: &Layout<Panel>) -> Option<(Axis, Option<f32>)> {
+    let place = layout.place(&Panel::Filmstrip)?;
+    if let Some(column) = layout.column(&place) {
+        let docked = matches!(place, PanelPlace::Dock { .. });
+        return (docked && column.panels().all(|panel| *panel == Panel::Filmstrip)).then_some((Axis::X, column.width));
+    }
+    let (is_second, parent) = place.tree_path()?.split_last()?;
+    let Node::Split { axis, size, first, second, .. } = node_at(layout.root.as_ref()?, parent)? else { return None };
+    let (frame, beside) = if *is_second { (second, first) } else { (first, second) };
+    if tree_panels(frame) != [&Panel::Filmstrip] || !tree_panels(beside).contains(&&Panel::Canvas) {
+        return None;
+    }
+    let points = match (*size, *is_second) {
+        (SplitSize::FixedFirst(points), false) | (SplitSize::FixedSecond(points), true) => Some(points),
+        _ => None,
+    };
+    Some((*axis, points))
+}
+
+/// Gives the filmstrip `height` or `width`, whichever its place has.
+fn resize_strip(workspace: &mut Workspace, height: f32, width: f32) -> Result<(), String> {
+    let layout = workspace.layout();
+    let (Some((axis, _)), Some(place)) = (strip_size(layout), layout.place(&Panel::Filmstrip)) else { return Ok(()) };
+    let points = if axis == Axis::X { width } else { height };
+    let action = match place.tree_path().and_then(<[bool]>::split_last) {
+        Some((second, parent)) => {
+            Action::resize_split(parent.to_vec(), if *second { SplitSize::FixedSecond(points) } else { SplitSize::FixedFirst(points) })
+        }
+        None => Action::resize_column(Panel::Filmstrip, points),
+    };
+    apply(workspace, action)
+}
+
+/// Runs `edit` and gives the filmstrip the size it last had that way round where that puts it in a new place.
+fn keep_strip_size(workspace: &mut Workspace, ui: &crate::UiState, edit: impl FnOnce(&mut Workspace) -> Result<(), String>) -> Result<(), String> {
+    let at = |workspace: &Workspace| (workspace.layout().place(&Panel::Filmstrip), strip_size(workspace.layout()).map(|(axis, _)| axis));
+    let before = at(workspace);
+    edit(workspace)?;
+    match strip_size(workspace.layout()) {
+        Some((_, size)) if size.is_none() || before != at(workspace) => resize_strip(workspace, ui.film_height, ui.film_width),
+        _ => Ok(()),
+    }
+}
+
+/// Whether the view on show has a filmstrip: the grids and People show the photos themselves.
+fn view_has_strip(app: &crate::LightcraftApp) -> bool {
+    !app.ui.view.is_grid() && app.ui.view != crate::state::ViewMode::People
+}
+
+/// `workspace` without the filmstrip, as a view that has none shows it; the saved layout keeps the
+/// panel where it is. Also the split its frame leaves with it: the path of that split and which
+/// child is left in its place, for [`saved_path`].
+fn without_strip(workspace: &Workspace) -> (Workspace, Option<(Vec<bool>, bool)>) {
+    let mut shown = workspace.clone();
+    // only what is drawn changes, so a lock does not matter
+    if shown.model.apply(Action::close(Panel::Filmstrip), false, permissions).is_err() {
+        return (workspace.clone(), None);
+    }
+    let layout = workspace.layout();
+    let gone = layout.place(&Panel::Filmstrip).and_then(|place| {
+        let (PanelPlace::Node(path) | PanelPlace::Dock { path, .. }) = &place else { return None };
+        let frame = node_at(layout.root.as_ref()?, path)?;
+        let (second, split) = path.split_last()?;
+        // a frame it shares stays, and its split with it
+        (tree_panels(frame) == [&Panel::Filmstrip]).then(|| (split.to_vec(), !*second))
+    });
+    (shown, gone)
+}
+
+/// A split's path in the saved layout, from its path in the one [`without_strip`] shows.
+fn saved_path(path: Vec<bool>, gone: Option<&(Vec<bool>, bool)>) -> Vec<bool> {
+    match gone {
+        Some((at, kept)) if path.starts_with(at) => [at.as_slice(), &[*kept], &path[at.len()..]].concat(),
+        _ => path,
+    }
 }
 
 fn sync(workspace: &mut Workspace, app: &crate::LightcraftApp) -> Result<(), String> {
-    let panels =
-        [(Panel::Library, app.ui.left_panel), (Panel::Tools, app.ui.right != crate::state::RightPanel::None), (Panel::Presets, app.ui.presets)];
+    let panels = [
+        (Panel::Library, app.ui.left_panel),
+        (Panel::Tools, app.ui.right != crate::state::RightPanel::None),
+        (Panel::Presets, app.ui.presets),
+        (Panel::Filmstrip, app.ui.filmstrip),
+    ];
     if panels.iter().all(|(panel, visible)| workspace.layout().contains(panel) == *visible) {
         return Ok(());
     }
     // Apply pending visibility changes together. A refused close in a locked workspace leaves
     // the other panels and their recorded places alone as well.
     let mut next = workspace.clone();
-    for (panel, visible) in panels {
-        set_visible(&mut next, panel, visible)?;
-    }
+    // (a layout saved before the filmstrip was a panel gets it in its home, under the photo)
+    keep_strip_size(&mut next, &app.ui, |next| panels.into_iter().try_for_each(|(panel, visible)| set_visible(next, panel, visible)))?;
     *workspace = next;
     Ok(())
 }
@@ -462,6 +560,12 @@ fn publish_visibility(app: &mut crate::LightcraftApp, workspace: &Workspace) {
     let layout = workspace.layout();
     app.ui.left_panel = layout.contains(&Panel::Library);
     app.ui.presets = layout.contains(&Panel::Presets);
+    app.ui.filmstrip = layout.contains(&Panel::Filmstrip);
+    match strip_size(layout) {
+        Some((Axis::X, Some(width))) => app.ui.film_width = crate::state::FILM_WIDTH.clamp(width),
+        Some((Axis::Y, Some(height))) => app.ui.film_height = crate::state::FILM_HEIGHT.clamp(height),
+        _ => {}
+    }
     if !layout.contains(&Panel::Tools) {
         app.ui.right = crate::state::RightPanel::None;
     } else if app.ui.right == crate::state::RightPanel::None {
@@ -498,6 +602,8 @@ pub(crate) fn reveal_command(app: &mut crate::LightcraftApp, id: &str) -> Result
     } else if id == "app.showInFolders" {
         // the sidebar it scrolls, also when it is a tab behind another panel
         Some(Panel::Library)
+    } else if id == "view.filmstrip" && app.ui.filmstrip {
+        Some(Panel::Filmstrip)
     } else if (id.starts_with("panel.") && id != "panel.close" && id != "panel.presets"
         || id == "view.rightPanel"
         || id == "view.colorMixer"
@@ -533,13 +639,20 @@ fn float_bounds_key() -> egui::Id {
     egui::Id::unique("lightcraft-dock-float-bounds")
 }
 
+/// The floating windows the last pass drew: without the filmstrip's in a view that shows none.
+fn drawn_floating(ctx: &egui::Context) -> Vec<Floating<Panel>> {
+    let (rendered, strip) =
+        ctx.data(|data| (data.get_temp::<Option<Arc<Workspace>>>(rendered_key()), data.get_temp::<bool>(strip_shown_key()).unwrap_or(true)));
+    let Some(Some(rendered)) = rendered else { return Vec::new() };
+    let drawn = |window: &&Floating<Panel>| strip || window.panels().any(|panel| *panel != Panel::Filmstrip);
+    rendered.layout().floating.iter().filter(drawn).cloned().collect()
+}
+
 /// The framework keeps floating windows inside the dock bounds without updating their saved rects.
 /// Preserve the integrated title bar's protection for windows placed across the top of the body.
 pub(crate) fn floating_window_at(ctx: &egui::Context, pos: egui::Pos2) -> bool {
-    let (rendered, bounds) =
-        ctx.data(|data| (data.get_temp::<Option<Arc<Workspace>>>(rendered_key()), data.get_temp::<(egui::Rect, f32)>(float_bounds_key())));
-    let Some(Some(rendered)) = rendered else { return false };
-    rendered.layout().floating.iter().any(|window| {
+    let bounds = ctx.data(|data| data.get_temp::<(egui::Rect, f32)>(float_bounds_key()));
+    drawn_floating(ctx).iter().any(|window| {
         let Some((bounds, chrome)) = bounds else { return window.rect.contains(pos) };
         // DockArea uses the first panel's limits for the entire floating frame, before fitting it to the body.
         let Some(&anchor) = window.panels().next() else { return false };
@@ -554,8 +667,7 @@ pub(crate) fn floating_window_at(ctx: &egui::Context, pos: egui::Pos2) -> bool {
 /// Whether a floating dock window the last pass drew covers `pos` over a target at `rect` outside that window. The
 /// framework's floating windows are not egui areas, so egui's layer test does not see them over the dock.
 fn under_floating_window(ctx: &egui::Context, rect: egui::Rect, pos: egui::Pos2) -> bool {
-    let Some(Some(rendered)) = ctx.data(|data| data.get_temp::<Option<Arc<Workspace>>>(rendered_key())) else { return false };
-    rendered.layout().floating.iter().any(|window| window.rect.contains(pos) && !window.rect.contains_rect(rect))
+    drawn_floating(ctx).iter().any(|window| window.rect.contains(pos) && !window.rect.contains_rect(rect))
 }
 
 /// Ends the dock's running gestures without a drop: a tab or group drag, and a held divider or
@@ -591,7 +703,7 @@ fn command_impl(app: &mut crate::LightcraftApp, reset: bool, params: &Value, ren
         set_visible(&mut workspace, Panel::Presets, false)?;
     } else {
         sync(&mut workspace, app)?;
-        run(&mut workspace, params)?;
+        keep_strip_size(&mut workspace, &app.ui, |workspace| run(workspace, params))?;
     }
     if !renderer_action {
         cancel_replaced_gesture(app, Some(&workspace));
@@ -614,7 +726,12 @@ impl PanelSpecs<Panel> for Specs {
         // LightCraft's panels frame and pad their own content, as they did before the dock: the dock shows their
         // bodies edge to edge, without its panel padding (only a document's group does that; LightCraft has no OS
         // windows for the kind to change). A framework gap: no body-padding option of its own.
-        if *panel == Panel::Canvas { spec.canvas() } else { spec.window_kind(WindowKind::Document) }
+        match panel {
+            Panel::Canvas => spec.canvas(),
+            // its cells are laid out in LightCraft's own spacing
+            Panel::Filmstrip => spec.window_kind(WindowKind::Document).host_body(),
+            _ => spec.window_kind(WindowKind::Document),
+        }
     }
 
     fn permissions(&self, panel: &Panel) -> Permissions {
@@ -814,6 +931,7 @@ impl DockPanels<Panel> for Content<'_> {
                 crate::widgets::announce_region(ui, egui::accesskit::Role::Complementary, crate::i18n::tr(Panel::Presets.label()));
                 crate::panels::presets::show(app, ui);
             }
+            Panel::Filmstrip => crate::panels::detail::filmstrip(app, ui),
         }
     }
 
@@ -894,10 +1012,13 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
     // A window too narrow for the docks' widths and the photo's minimum shows the docks narrower, each giving way in
     // proportion to what it has above its minimum, as the side panels did; the saved widths stay.
     let front = ui.data(|d| d.get_temp::<Option<Panel>>(front_key())).flatten();
-    let shown = shown_workspace(&fitted(&workspace, ui.available_width(), front));
+    let (drawn, gone) = if view_has_strip(app) { (workspace.clone(), None) } else { without_strip(&workspace) };
+    let shown = shown_workspace(&fitted(&drawn, ui.available_width(), front));
     let specs = specs();
     // the Info panel's map is this frame's only (`map.state` reports none once it is gone)
     app.mini_map = None;
+    // the thumbnail under the pointer is the filmstrip's to say, if it is drawn
+    app.film_hover = None;
     // the Map view's location filter narrows the photos only while it is shown
     crate::panels::map::sync_location_filter(app);
     // a track log read on a worker thread lands here
@@ -976,6 +1097,10 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
     // `ui.dock` as a command's are, then the panel bodies' requests.
     let actions = if stale_press { Vec::new() } else { output.actions };
     for action in actions.into_iter().chain(output.requested) {
+        let action = match action {
+            Action::ResizeSplit { path, size, .. } => Action::resize_split(saved_path(path, gone.as_ref()), size),
+            action => action,
+        };
         if let Err(error) = serde_json::to_value(action)
             .map_err(|error| error.to_string())
             .and_then(|action| command_impl(app, false, &json!({"action": action}), true))
@@ -996,10 +1121,18 @@ fn stale_press_key() -> egui::Id {
     egui::Id::unique("lightcraft-dock-stale-press")
 }
 
+/// Where [`show`] keeps whether the view has a filmstrip.
+fn strip_shown_key() -> egui::Id {
+    egui::Id::unique("lightcraft-dock-strip-shown")
+}
+
 /// Keeps the workspace the pass leaves, so the next pass can tell a replacement made between passes.
 fn remember_rendered(ctx: &egui::Context, app: &crate::LightcraftApp) {
     let rendered = app.ui.docking.clone().map(Arc::new);
-    ctx.data_mut(|data| data.insert_temp(rendered_key(), rendered));
+    ctx.data_mut(|data| {
+        data.insert_temp(rendered_key(), rendered);
+        data.insert_temp(strip_shown_key(), view_has_strip(app));
+    });
 }
 
 /// Whether `workspace` lays the panels out otherwise than the last pass left them: something outside the dock
@@ -1014,10 +1147,15 @@ fn rendered_differs(ctx: &egui::Context, workspace: &Workspace) -> bool {
 pub(crate) fn set_widths(state: &mut crate::UiState, params: &Value) -> Result<(), String> {
     state.left_width = crate::state::LEFT_WIDTH.clamp(state.left_width);
     state.right_width = crate::state::RIGHT_WIDTH.clamp(state.right_width);
+    state.film_height = crate::state::FILM_HEIGHT.clamp(state.film_height);
+    state.film_width = crate::state::FILM_WIDTH.clamp(state.film_width);
     let Some(workspace) = state.docking.as_mut() else {
         return Ok(());
     };
     validate(workspace)?;
+    if params.get("filmHeight").is_some() || params.get("filmWidth").is_some() {
+        resize_strip(workspace, state.film_height, state.film_width)?;
+    }
     for (key, panel, width) in [("leftWidth", Panel::Library, state.left_width), ("rightWidth", Panel::Tools, state.right_width)] {
         if params.get(key).is_none() {
             continue;
@@ -1090,6 +1228,8 @@ fn panel_limits(panel: Panel) -> SizeLimits {
         Panel::Library => (egui::vec2(crate::state::LEFT_WIDTH.min, 120.0), crate::state::LEFT_WIDTH.max),
         Panel::Tools => (egui::vec2(crate::state::RIGHT_WIDTH.min, 120.0), crate::state::RIGHT_WIDTH.max),
         Panel::Presets => (egui::vec2(250.0, 120.0), 520.0),
+        // it lies along any side, so neither direction has a limit of its own
+        Panel::Filmstrip => (egui::vec2(crate::state::FILM_WIDTH.min, FILM_BODY_MIN), SizeLimits::BOUND),
     };
     SizeLimits::new(min, egui::vec2(max_width, SizeLimits::BOUND))
 }
@@ -1248,7 +1388,7 @@ mod tests {
     }
 
     #[test]
-    fn default_workspace_docks_library_at_the_start_and_tools_and_presets_at_the_end() {
+    fn default_workspace_docks_library_at_the_start_tools_and_presets_at_the_end_and_the_strip_under_the_photo() {
         let workspace = default_workspace();
         validate(&workspace).unwrap();
         assert_eq!(columns(&workspace, DockEdge::Start), [(crate::state::LEFT_WIDTH.default, vec![vec![Panel::Library]])]);
@@ -1259,7 +1399,8 @@ mod tests {
         );
         let Some(Node::Split { second, .. }) = &workspace.layout().root else { panic!("{:?}", workspace.layout().root) };
         let Node::Split { first, .. } = &**second else { panic!("{second:?}") };
-        assert_eq!(**first, tabs(Panel::Canvas), "the photo sits between the docks");
+        let Node::Split { axis: Axis::Y, first, second, .. } = &**first else { panic!("{first:?}") };
+        assert_eq!((&**first, &**second), (&tabs(Panel::Canvas), &tabs(Panel::Filmstrip)), "the photo between the docks, the filmstrip under it");
         assert!(workspace.layout().floating.is_empty());
         let app = app_with_widths();
         let workspace = from_ui(&app);
@@ -1270,7 +1411,7 @@ mod tests {
     #[test]
     fn dock_column_widths_publish_and_follow_width_controls() {
         let mut app = app_with_widths();
-        let workspace = docked(300.0, 310.0);
+        let workspace = docked(300.0, 310.0, 180.0);
         publish_visibility(&mut app, &workspace);
         assert_eq!((app.ui.left_width, app.ui.right_width), (300.0, 310.0));
         let mut state = crate::UiState { docking: Some(workspace), left_width: 350.0, right_width: 400.0, ..Default::default() };

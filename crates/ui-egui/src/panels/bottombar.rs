@@ -314,7 +314,7 @@ fn right_side(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, compact_zo
         // no zoom or thumbnail size in Survey
     } else if app.ui.view == ViewMode::Map {
         // the map has its own zoom; the grid's thumbnail size means nothing here, the filmstrip
-        // under the map (to drag photos onto it) does
+        // (to drag photos onto the map) does
         if icon_button(&mut child, "filmstrip", Icon::Filmstrip, vec2(30.0, 30.0), app.ui.filmstrip, true, "Filmstrip (/)").clicked() {
             let _ = app.run("view.filmstrip", json!({}));
         }

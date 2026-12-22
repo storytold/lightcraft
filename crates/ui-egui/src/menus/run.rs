@@ -18,6 +18,13 @@ fn locked_close_error() -> String {
     crate::i18n::tr("Unlock the workspace to close panels").into()
 }
 
+/// Whether a panel's toggle leaves it open: in front it closes (refused in a locked workspace), behind another tab or
+/// minimized it comes forward.
+fn toggled(app: &LightcraftApp, open: bool, panel: crate::docking::Panel) -> Result<bool, String> {
+    let closing = open && crate::docking::exposed(app, panel);
+    if closing && workspace_locked(app) { Err(locked_close_error()) } else { Ok(!closing) }
+}
+
 fn panel(app: &mut LightcraftApp, ctx: &egui::Context, p: RightPanel, name: &str) -> Result<Value, String> {
     // toggled off: back to exactly what the right column showed before (in the same frame: no flash, no jump),
     // closed when it was closed (note 21)
@@ -1127,7 +1134,10 @@ fn ui_commands_4(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
             }
         }
         "view.filmstrip" => {
-            app.ui.filmstrip = !app.ui.filmstrip;
+            match toggled(app, app.ui.filmstrip, crate::docking::Panel::Filmstrip) {
+                Ok(open) => app.ui.filmstrip = open,
+                Err(error) => return Some(Err(error)),
+            }
             Ok(Value::Null)
         }
         "view.frameRate" => {
@@ -1173,7 +1183,7 @@ fn ui_commands_4(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
             let hide = forced.unwrap_or(!(u.all_panels_hidden() || u.no_panel_shown() && u.hidden_panels.is_none()));
             if hide {
                 // a locked workspace keeps its panels: nothing is hidden, not even the filmstrip
-                if workspace_locked(app) && (app.ui.left_panel || app.ui.presets || app.ui.right != RightPanel::None) {
+                if workspace_locked(app) && !app.ui.no_panel_shown() {
                     return Some(Err(locked_close_error()));
                 }
                 if !app.ui.no_panel_shown() {
@@ -1708,11 +1718,10 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         "panel.activity" => panel(app, ctx, RightPanel::Activity, "History"),
         "panel.bursts" => panel(app, ctx, RightPanel::Bursts, "Bursts"),
         "panel.presets" => {
-            let closing = app.ui.presets && crate::docking::exposed(app, crate::docking::Panel::Presets);
-            if closing && workspace_locked(app) {
-                return Some(Err(locked_close_error()));
+            match toggled(app, app.ui.presets, crate::docking::Panel::Presets) {
+                Ok(open) => app.ui.presets = open,
+                Err(error) => return Some(Err(error)),
             }
-            app.ui.presets = !closing;
             if app.ui.presets && app.ui.view != ViewMode::Detail {
                 app.ui.view = ViewMode::Detail;
             }
