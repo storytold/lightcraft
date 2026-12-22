@@ -51,17 +51,24 @@ pub struct MixerStage {
 /// dependence shared by all bands' sliders of one kind (docs/mixer-stage.md).
 fn response(slider: usize, out: usize, t: f64, c: f64, l: f64, h: f64) -> f64 {
     let (band, kind) = (slider / 3, slider % 3);
-    let (Some([centre, left, right]), Some(k), Some(amp)) =
-        (m::BANDS.get(band), m::KINDS.get(kind).and_then(|k| k.get(out)), m::AMPS.get(band).and_then(|a| a.get(kind)).and_then(|a| a.get(out)))
+    let (Some(k), Some(amp)) = (m::KINDS.get(kind).and_then(|k| k.get(out)), m::AMPS.get(band).and_then(|a| a.get(kind)).and_then(|a| a.get(out)))
     else {
         return 0.0;
     };
     let [g1, g2, g3, g4, g5, g6, ac, al] = *k;
     let (at, dc, dl) = (t.abs(), (c - m::REF_CHROMA.0) / m::REF_CHROMA.1, (l - m::REF_LIGHT.0) / m::REF_LIGHT.1);
     let gain = if t < 0.0 { g1 * at + g2 * at * at + g3 * at * at * at } else { g4 * at + g5 * at * at + g6 * at * at * at };
+    amp * gain * band_weight(band, h) * (ac * dc + al * dl).exp()
+}
+
+/// The fitted hue weight for one band at OkLCh hue `h` in degrees.
+pub(crate) fn band_weight(band: usize, h: f64) -> f64 {
+    let Some([centre, left, right]) = m::BANDS.get(band) else {
+        return 0.0;
+    };
     let d = (h - centre + 180.0).rem_euclid(360.0) - 180.0;
     let z = d / (if d < 0.0 { *left } else { *right }).exp();
-    amp * gain * (-0.5 * z * z).exp() * (ac * dc + al * dl).exp()
+    (-0.5 * z * z).exp()
 }
 
 /// The combined table of `(slider, amount)` pairs: hue and lightness changes add, chroma changes multiply.
@@ -105,14 +112,7 @@ fn combine(sliders: &[(usize, f32)]) -> Option<Box<[f32; TABLE_LEN]>> {
 /// that render that colour.
 pub fn band_weights(h: f32) -> [f32; 8] {
     let h = f64::from(h).to_degrees();
-    std::array::from_fn(|band| {
-        let Some([centre, left, right]) = m::BANDS.get(band) else {
-            return 0.0;
-        };
-        let d = (h - centre + 180.0).rem_euclid(360.0) - 180.0;
-        let z = d / (if d < 0.0 { *left } else { *right }).exp();
-        (-0.5 * z * z).exp() as f32
-    })
+    std::array::from_fn(|band| band_weight(band, h) as f32)
 }
 
 /// Position of `x` between the three levels `keys`: (lower, upper, weight of the upper), clamped.
