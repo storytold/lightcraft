@@ -634,7 +634,8 @@ one pixel.
   run — but the exit status is non-zero when any request failed, as with `run --keep-going`, so
   CI and nightly runs can judge a snapshot by its exit status. A `ui.screenshot` without
   `path` writes `-o` (then `OUT-2.png`, `OUT-3.png`, …); `ui.settle {timeoutMs?}` waits until no
-  renders are in flight. Each request runs frames until it is answered and its injected input
+  renders are in flight and the background checks of the library's files (the Missing Photos row they add moves
+  the rows below it) are done, within `timeoutMs`; `settled` is false when they are not. Each request runs frames until it is answered and its injected input
   (clicks, keys, drags) has played out. Widget ids for `ui.clickWidget` come from `ui.widgets`
   (e.g. `dropdown:upright`, then `upright:auto` from its menu). A 1600×1000 demo snapshot takes ~1–2 s (debug build).
 

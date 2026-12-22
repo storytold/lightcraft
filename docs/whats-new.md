@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Fewer file checks for the Missing Photos count
+- With My Photos open, LightCraft checks library files in the background and updates the count as files
+  disappear or return. It checks new and moved files as they change. Rating a photo, adding a keyword or
+  changing an album no longer triggers another scan of the whole library.
+- Full checks start when you open a library and resume five minutes after the previous round ends.
+  They pause during imports, import review scans, folder synchronization and Local folder listings.
+  Switching libraries stops the previous library’s check.
+
 ### A clearer selection in the filmstrip
 - A selected thumbnail in the filmstrip now has a ring set a little apart from the picture, in place of the grey
   cell behind it. The active photo's ring is the heavier one. The grid, Compare and Survey are unchanged.

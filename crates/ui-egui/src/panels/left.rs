@@ -35,7 +35,10 @@ pub(crate) use folders::move_folder_to;
 pub(crate) use folders::{created_text, folder_row_of, keep_selection_visible, move_photos, moved_text};
 use folders::{folder_rows, reveal_chosen};
 use keywords::keyword_rows;
-pub(crate) use local::{fs_cached, fs_cached_running, local_listing_pending, observe_browse, reset_local_listing_pending, same_folder};
+pub(crate) use local::{
+    fs_cached, fs_cached_running, fs_lane_counters, fs_running_counter, local_listing_pending, observe_browse, reset_local_listing_pending,
+    same_folder,
+};
 use local::{local_now, local_rows};
 pub(crate) use rows::disclosure_name;
 #[cfg(test)]
@@ -50,6 +53,9 @@ pub(crate) use sections::{PlacedSection, adopt_drags, with_visible_right};
 pub(crate) fn sidebar_visible_right(ctx: &egui::Context) -> f32 {
     sections::visible_right_of(ctx)
 }
+/// The sidebar's Missing Photos count and its frame requests, drawn alone: a test reads what the sidebar asks for.
+#[cfg(test)]
+pub(crate) use sections::missing_count as draw_missing_count;
 #[cfg(test)]
 pub(crate) use sections::section_drop_before;
 use sections::{SECTION_GAP, missing_count, pinned_header, section, section_drag, sidebar_title};
@@ -89,7 +95,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             // where the visible part of the content ends (screen x), for what stays at the edge
             ui.data_mut(|d| d.insert_temp(egui::Id::unique("left-visible-right"), ui.cursor().left() + viewport.max.x));
             let src = app.session.source;
-            // photos whose files can't be found (checked every few seconds, not every frame)
+            // photos whose files the background checks found gone
             let (missing, kde_mount) = missing_count(app, ui);
             let mut sources = vec![
                 SideRow::new("all", "image", crate::i18n::tr("All Photos")).count(Some(total)),
