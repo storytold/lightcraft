@@ -249,6 +249,22 @@ fn a_zip_entry_that_cant_be_unpacked_is_reported_once() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #6073: a zip the preset half read nothing from is left out only when each entry it names has a row already. A zip
+/// that changed between the two halves' reads can name fewer entries than the rows do; one with an entry not said yet
+/// stays, and an entry's own name can hold the separator.
+#[test]
+fn a_zips_reason_is_said_already_when_each_of_its_entries_is() {
+    let rows = ["/a/pack.zip/one.xmp: truncated", "/a/pack.zip/two; three.xmp: truncated", "/b/pack.zip/four.xmp: truncated"];
+    let said = std::collections::HashSet::from(rows);
+    let longest = rows.iter().map(|r| r.len()).max().unwrap();
+    let every = |reason: &str| crate::menus::every_entry_said("/a/pack.zip", reason, &said, longest);
+    assert!(every("one.xmp: truncated"), "fewer entries than the rows");
+    assert!(every("two; three.xmp: truncated; one.xmp: truncated"), "a name with the separator, and another order");
+    assert!(!every("one.xmp: truncated; five.lrtemplate: no settings"), "an entry not said yet");
+    assert!(!every("four.xmp: truncated"), "another zip's entry");
+    assert!(!every("not a zip file") && !every(""), "no entry named");
+}
+
 /// A profile XMP file `name` in `group`, with `uuid` (none when empty).
 fn look_file(name: &str, uuid: &str) -> String {
     let uuid = if uuid.is_empty() { String::new() } else { format!(r#"crs:UUID="{uuid}""#) };

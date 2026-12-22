@@ -3235,6 +3235,25 @@ fn presets_sentence(v: &Value, profile_news: bool) -> Option<String> {
     Some(msg + &not_carried_over(v))
 }
 
+/// Whether `reason`, why nothing in the zip `zip` could be read (its entries' `path inside it: reason`, joined with
+/// "; "), names only entries `said` already has rows for (`zip/path inside it: reason`). `longest`: the longest of
+/// those rows, in bytes.
+pub(crate) fn every_entry_said(zip: &str, reason: &str, said: &std::collections::HashSet<&str>, longest: usize) -> bool {
+    let mut start = 0;
+    for end in reason.match_indices("; ").map(|(i, _)| i).chain([reason.len()]) {
+        // an entry's own name can hold "; ": a piece without a row is tried again with the piece after it, up to the
+        // longest row there is
+        let row = format!("{zip}/{}", reason.get(start..end).unwrap_or_default());
+        if said.contains(row.as_str()) {
+            start = end + 2;
+        } else if row.len() >= longest {
+            return false;
+        }
+    }
+    // (past the end: the last piece had a row too)
+    start > reason.len()
+}
+
 /// Import the preset files; adds to what `news` reports, and says what the import did with its profiles (both
 /// halves', one row per profile).
 fn import_preset_files(app: &mut LightcraftApp, preset_paths: &[&String], news: &mut ImportNews) -> Result<Value, String> {
@@ -3267,6 +3286,7 @@ fn import_preset_files(app: &mut LightcraftApp, preset_paths: &[&String], news: 
         let mut shown = v.clone();
         if let Some(failed) = shown["failed"].as_array_mut() {
             let said: std::collections::HashSet<&str> = news.problems.iter().map(String::as_str).collect();
+            let longest = said.iter().map(|row| row.len()).max().unwrap_or_default();
             // (the profile half names a file by its stem, and a zip's entry by the zip's path and its own; this half
             // names a file by its path)
             failed.retain(|f| {
@@ -3284,9 +3304,8 @@ fn import_preset_files(app: &mut LightcraftApp, preset_paths: &[&String], news: 
                 if path.ancestors().skip(1).any(is_zip) && said.contains(failed_line(f).as_str()) {
                     return false;
                 }
-                // a zip this half read nothing from, with no reason but the entries the profile half named (#6073)
-                let entries: Vec<&str> = news.problems.iter().filter_map(|p| p.strip_prefix(name)?.strip_prefix('/')).collect();
-                !(zip && !entries.is_empty() && entries.join("; ") == reason)
+                // a zip this half read nothing from, with no reason but entries the profile half named (#6073)
+                !(zip && every_entry_said(name, reason, &said, longest))
             });
         }
         news.parts.extend(presets_sentence(&shown, profile_news));
