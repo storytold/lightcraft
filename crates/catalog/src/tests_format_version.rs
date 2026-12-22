@@ -809,10 +809,10 @@ fn fuji_recipes_wait_for_the_snapshot_upgrade_and_replay() {
     };
     meta.fuji_recipe = Some(recipe);
     let update = Op::SetMeta { id, meta: Box::new(meta.clone()) };
-    let Op::AddPhoto { photo: mut added } = photo(&mut catalog) else { unreachable!() };
-    let added_id = added.id;
+    let added_id = catalog.alloc_photo_id();
+    let mut added = Photo::new(added_id, Source::File { path: "/p/new.jpg".into() }, "new.jpg", "JPEG", 4, 3, "2026-01-01");
     added.meta.fuji_recipe_known = true;
-    let import = Op::Batch { ops: vec![Op::AddPhoto { photo: added }] };
+    let import = Op::Batch { ops: vec![Op::AddPhoto { photo: Box::new(added) }] };
     let before = files.get(LOG);
     for op in [&update, &import] {
         assert!(journal.append(std::slice::from_ref(op)).is_err());
