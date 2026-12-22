@@ -564,7 +564,7 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
     // lit: the window buttons the OS draws over it do not dim. It is an area below the dialog's layer.
     if real {
         egui::Area::new(egui::Id::unique("dialog-dim")).order(egui::Order::Middle).fixed_pos(screen.min).interactable(false).show(&ctx, |ui| {
-            ui.painter().rect_filled(below_title_bar(screen, title_bar), 0.0, egui::Color32::from_black_alpha(crate::theme::SCRIM_ALPHA));
+            ui.painter().rect_filled(below_title_bar(screen, title_bar), 0.0, crate::theme::Tokens::get(ui.ctx()).shade(crate::theme::SCRIM_ALPHA));
         });
     }
     // What the body leaves the confirm this pass: the footer's state follows the draft the body just wrote.

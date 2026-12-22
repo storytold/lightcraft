@@ -18,10 +18,11 @@ pub(super) fn navigator(app: &mut LightcraftApp, ui: &mut egui::Ui, (canvas, are
     let tex = app.renderer.thumb(id).or_else(|| app.renderer.main_for_fit(id, [w * ppp, h * ppp]));
     let frame = Rect::from_min_size(pos2(canvas.right() - w - 16.0, canvas.bottom() - h - 16.0), vec2(w, h));
     let p = ui.painter_at(canvas);
-    p.rect_filled(frame.expand(5.0), 4.0, Color32::from_black_alpha(190));
+    let t = Tokens::get(ui.ctx());
+    p.rect_filled(frame.expand(5.0), 4.0, t.shade(190));
     match tex {
-        Some(t) => p.image(t.id(), frame, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE),
-        None => p.rect_filled(frame, 0.0, Tokens::get(ui.ctx()).skeleton),
+        Some(thumb) => p.image(thumb.id(), frame, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE),
+        None => p.rect_filled(frame, 0.0, t.skeleton),
     };
     // the visible part of the photo, in normalized image coordinates
     let vis = canvas.intersect(img);
@@ -29,8 +30,8 @@ pub(super) fn navigator(app: &mut LightcraftApp, ui: &mut egui::Ui, (canvas, are
     let (a, b) = (n(vis.min), n(vis.max));
     let to_nav = |q: Pos2| pos2(frame.left() + q.x * frame.width(), frame.top() + q.y * frame.height());
     let view = Rect::from_min_max(to_nav(a), to_nav(b));
-    p.rect_stroke(view, 0.0, Stroke::new(1.5, Color32::WHITE), StrokeKind::Inside);
-    p.rect_stroke(view.expand(1.5), 0.0, Stroke::new(1.0, Color32::from_black_alpha(160)), StrokeKind::Outside);
+    p.rect_stroke(view, 0.0, Stroke::new(1.5, t.photo_mark), StrokeKind::Inside);
+    p.rect_stroke(view.expand(1.5), 0.0, Stroke::new(1.0, t.shade(160)), StrokeKind::Outside);
     register(ui, "canvas:navigator", frame);
     let resp = ui.interact(frame.expand(5.0), egui::Id::unique("navigator"), Sense::click_and_drag());
     crate::widgets::announce(&resp, crate::i18n::tr("Navigator"));
