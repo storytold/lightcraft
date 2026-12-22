@@ -3266,6 +3266,7 @@ fn import_preset_files(app: &mut LightcraftApp, preset_paths: &[&String], news: 
         // a zip goes to both halves: one the profile half already listed as a problem is not counted again (#6016)
         let mut shown = v.clone();
         if let Some(failed) = shown["failed"].as_array_mut() {
+            let said: std::collections::HashSet<&str> = news.problems.iter().map(String::as_str).collect();
             // (the profile half names a file by its stem, and a zip's entry by the zip's path and its own; this half
             // names a file by its path)
             failed.retain(|f| {
@@ -3276,11 +3277,11 @@ fn import_preset_files(app: &mut LightcraftApp, preset_paths: &[&String], news: 
                 let zip = is_zip(path);
                 let stem = path.file_stem().and_then(|s| s.to_str());
                 let reason = f.get(1).and_then(Value::as_str).unwrap_or_default();
-                if zip && stem.is_some_and(|stem| news.problems.contains(&format!("{stem}: {reason}"))) {
+                if zip && stem.is_some_and(|stem| said.contains(format!("{stem}: {reason}").as_str())) {
                     return false;
                 }
                 // an entry of a zip that can't be unpacked: both halves name it by the zip's path and its own (#6073)
-                if path.ancestors().skip(1).any(is_zip) && news.problems.contains(&failed_line(f)) {
+                if path.ancestors().skip(1).any(is_zip) && said.contains(failed_line(f).as_str()) {
                     return false;
                 }
                 // a zip this half read nothing from, with no reason but the entries the profile half named (#6073)

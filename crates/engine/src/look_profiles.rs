@@ -238,9 +238,9 @@ pub fn files(paths: &[String]) -> (Vec<LookFile>, Vec<Value>) {
                     continue;
                 }
             };
-            // an entry that can't be unpacked is reported here (the `.cube` half of `profile.import` leaves it to this
-            // one), named by the zip's path and its own inside it, as `preset.import` names it: two zips' damaged
-            // `look.xmp` are two rows that say which to fix, and the app tells the two commands' rows for one apart
+            // an entry that can't be unpacked is named by the zip's path and its own inside it, as `preset.import` and
+            // the `.cube` half of `profile.import` name it: two zips' damaged `look.xmp` are two rows that say which to
+            // fix, and the rows for one entry are the same
             failed.extend(entries.failed.iter().map(|(inner, e)| json!([format!("{p}/{inner}"), e])));
             let entries = entries.files;
             for (inner, data) in entries {

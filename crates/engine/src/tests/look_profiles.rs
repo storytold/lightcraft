@@ -1469,6 +1469,9 @@ fn a_zip_entry_that_cant_be_unpacked_is_reported() {
     // the reader of profile XMP files reports it too when used on its own, not only through `profile.import`
     let (_, alone) = crate::look_profiles::files(&[paths[0].to_string_lossy().to_string()]);
     assert!(matches!(alone.as_slice(), [f] if f[0].as_str().is_some_and(|n| n.contains(name))), "{alone:?}");
+    // and so does the reader of `.cube` files, which opens the zip first: it may be another file by the second read
+    let cubes = crate::cmd::lut_profiles::cube_files(&[paths[0].to_string_lossy().to_string()]).failed;
+    assert_eq!(cubes, alone, "the same row, so `profile.import` can say it once");
     assert!(s.lut_profiles.iter().any(|p| p.name == "Inflate Good"), "the good entry is imported: {r}");
     let _ = std::fs::remove_dir_all(&src);
 }
