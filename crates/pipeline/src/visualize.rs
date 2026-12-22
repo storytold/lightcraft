@@ -149,8 +149,14 @@ fn unpack_mask(v: u64) -> Overlay {
     }
 }
 
+/// Whether `band` is one of the Colour Mixer's bands ([`lightcraft_develop::MIXER_BANDS`]).
+fn has_mixer_band(band: u8) -> bool {
+    (band as usize) < lightcraft_develop::MIXER_BANDS.len()
+}
+
 impl Overlay {
-    /// A plain (kind, value) pair, e.g. for sending a request to a web worker.
+    /// A plain (kind, value) pair, e.g. for sending a request to a web worker. A
+    /// [`Overlay::MixerBand`] whose band does not exist is sent as no overlay.
     pub fn to_parts(self) -> (u8, f64) {
         match self {
             Overlay::None => (0, 0.0),
@@ -165,7 +171,9 @@ impl Overlay {
             Overlay::SharpenDetail => (9, 0.0),
             Overlay::SharpenMask => (10, 0.0),
             Overlay::ClipWarnings => (11, 0.0),
-            Overlay::MixerBand { band, sat } => (12, (band as u32 + if sat { 8 } else { 0 }) as f64),
+            Overlay::MixerBand { band, sat } if has_mixer_band(band) => (12, (band as u32 + if sat { 8 } else { 0 }) as f64),
+            // a band that does not exist draws nothing, so it is sent as no overlay
+            Overlay::MixerBand { .. } => (0, 0.0),
         }
     }
 
@@ -195,7 +203,8 @@ impl Overlay {
         }
     }
 
-    /// A stable value for render-cache keys (0 = no overlay).
+    /// A stable value for render-cache keys (0 = no overlay, which a [`Overlay::MixerBand`] with a
+    /// band that does not exist also gets).
     pub fn key(self) -> u64 {
         match self {
             Overlay::None => 0,
@@ -210,7 +219,9 @@ impl Overlay {
             Overlay::SharpenDetail => 0x5003,
             Overlay::SharpenMask => 0x5004,
             Overlay::ClipWarnings => 0x5005,
-            Overlay::MixerBand { band, sat } => 0x1100 + band as u64 + if sat { 8 } else { 0 },
+            Overlay::MixerBand { band, sat } if has_mixer_band(band) => 0x1100 + band as u64 + if sat { 8 } else { 0 },
+            // a band that does not exist draws nothing, so it keys like no overlay
+            Overlay::MixerBand { .. } => 0,
         }
     }
 
@@ -930,6 +941,12 @@ mod tests {
             assert_eq!(all.iter().filter(|p| p.key() == o.key()).count(), 1, "{o:?}");
         }
         assert_eq!(Overlay::from_parts(12, 16.0), Overlay::None, "no such band");
+        // a band that does not exist is no overlay: it never shares a key or parts with a real band
+        for sat in [false, true] {
+            let none = Overlay::MixerBand { band: 8, sat };
+            assert_eq!(none.key(), Overlay::None.key());
+            assert_eq!(none.to_parts(), Overlay::None.to_parts());
+        }
     }
 
     #[test]
