@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Preview a Color Mixer band's range
+- Hold **Alt** (**Option** on a Mac) while dragging a **Hue**, **Saturation** or **Luminance** slider to see the
+  selected colours against grey. The preview and histogram leave out that band's edits until you release Alt.
+  The preview estimates the range from the rendered photo, so strong colour edits or desaturation can change
+  which colours appear highlighted. B&W mix sliders have no range preview (issue #3397).
+
 ### Photos are known by their SHA-256
 - LightCraft now knows each photo's original file by its SHA-256, the checksum other tools compute too, and uses it
   to tell whether two files are the same photo: when importing duplicates, finding missing photos, moving a folder's
