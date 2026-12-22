@@ -184,7 +184,7 @@ fn list_rect(canvas: Rect, at: Pos2, m: &MapUi) -> Rect {
 
 /// The place the search pin shows, while the list is closed (the box under the field).
 fn pinned_place(m: &MapUi) -> Option<&FoundPlace> {
-    m.search_pin.as_ref().and_then(|h| h.place.as_ref()).filter(|_| !open(m))
+    m.search_pin.as_ref().and_then(|h| h.place.as_ref()).filter(|_| !open(m) && !m.search.trim().is_empty())
 }
 
 /// The box under the field for the pinned place: a question or the button, a note, the credit.
@@ -423,7 +423,7 @@ fn apply_place(app: &mut LightcraftApp, ctx: &egui::Context, place: &FoundPlace,
     let (fields, ids) = (json!(place), selected_ids(app));
     if !overwrite {
         // (counted, not run: a dry run changes nothing)
-        match app.session.execute("map.applyPlace", &json!({"ids": ids, "place": fields, "dryRun": true})) {
+        match app.session.execute("map.applyPlace", &json!({"ids": ids, "place": fields, "clearPlace": place.clear_place, "dryRun": true})) {
             Ok(r) if r["replaces"].as_u64().unwrap_or(0) > 0 || r["areaGps"].as_u64().unwrap_or(0) > 0 => {
                 let question: Question =
                     (place.clone(), ids, stamp(app), r["replaces"].as_u64().unwrap_or(0) > 0, r["areaGps"].as_u64().unwrap_or(0) > 0);
@@ -438,7 +438,7 @@ fn apply_place(app: &mut LightcraftApp, ctx: &egui::Context, place: &FoundPlace,
         }
     }
     forget_question(ctx, asking_key);
-    match app.run("map.applyPlace", json!({"ids": ids, "place": fields, "overwrite": overwrite})) {
+    match app.run("map.applyPlace", json!({"ids": ids, "place": fields, "clearPlace": place.clear_place, "overwrite": overwrite})) {
         Ok(r) => {
             let n = r["changed"].as_u64().unwrap_or(0);
             let says = match n {

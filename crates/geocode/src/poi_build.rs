@@ -330,7 +330,7 @@ mod tests {
         let dump = [
             row(["Paris", "Paris", "", "48.85", "2.35", "P", "PPLC", "FR", "2138551", ""]),
             row(["Schloss Kehl", "Schloss Kehl", "Chateau de Kehl", "48.87", "2.36", "S", "CSTL", "DE", "0", ""]),
-            row(["Musée du Louvre", "Musee du Louvre", "Louvre", "48.8611", "2.3380", "S", "MUS", "FR", "0", ""]),
+            row(["Musée du Louvre", "Musee du Louvre", "Joconde", "48.8611", "2.3380", "S", "MUS", "FR", "0", ""]),
         ]
         .concat();
         let o = Options { min_pop: 1000, aliases: 0 };
@@ -338,7 +338,12 @@ mod tests {
             extract(dump.as_bytes(), "FR.11\tÎle-de-France\n", "FR\tFRA\t250\tFR\tFrance\nDE\tDEU\t276\tDE\tGermany\n", &o, &mut |_| true).unwrap();
         let i = PoiIndex::from_bytes(bytes).unwrap();
         assert_eq!(i.search("musee", 5)[0].name, "Musée du Louvre", "the ASCII spelling is kept with --aliases 0");
-        assert!(i.search("louvre", 5).iter().all(|f| f.name != "Louvre"), "other names obey the quota");
+        assert!(i.search("joconde", 5).is_empty(), "an alias is not kept with --aliases 0");
+        let o = Options { min_pop: 1000, aliases: 3 };
+        let (bytes, _) =
+            extract(dump.as_bytes(), "FR.11\tÎle-de-France\n", "FR\tFRA\t250\tFR\tFrance\nDE\tDEU\t276\tDE\tGermany\n", &o, &mut |_| true).unwrap();
+        let with = PoiIndex::from_bytes(bytes).unwrap();
+        assert_eq!(with.search("joconde", 5)[0].name, "Musée du Louvre", "the same alias finds the museum when aliases are kept");
         let castle = &i.search("schloss", 5)[0];
         assert_eq!((castle.city.as_str(), castle.state.as_str()), ("", ""), "a castle in DE takes no town of FR");
         // a dump with nothing usable, and a stop, leave the old file as it was

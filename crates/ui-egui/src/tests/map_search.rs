@@ -154,6 +154,8 @@ fn tab_out_of_the_field_keeps_the_list() {
 /// Pin a place the way picking it from the list does, so the box under the field is there.
 fn pin(h: &mut Headless, place: FoundPlace) {
     let hit = Hit { label: place.name.clone(), lat: place.lat, lon: place.lon, kind: Kind::Place, zoom: 15.0, place: Some(place) };
+    // a pick fills the field with its label, as the list does
+    h.app.ui.map.search = hit.label.clone();
     search::go_to(&mut h.app.ui.map, hit, 19.0);
     frames(h, 2);
 }
@@ -242,6 +244,38 @@ fn a_towns_centre_is_given_as_gps_only_after_asking() {
     assert!(gps(&h).is_none() && widget(&h, "map:search:replace").is_some(), "asked before giving an area's centre");
     click(&mut h, "map:search:replace");
     assert!(gps(&h).is_some(), "set after the yes");
+}
+
+/// Given typed coordinates pinned (no place text), When Set GPS is clicked on a photo that has a city, Then the
+/// replace question comes first and the yes clears the old place text as well as setting the position.
+#[test]
+fn typed_coordinates_ask_then_replace_the_position_and_wipe_the_old_place_text() {
+    let mut h = demo();
+    let id = h.app.session.visible_cloned()[0].0;
+    h.app.run("photo.setMeta", json!({"ids": [id], "city": "Lyon", "country": "France", "gps": null})).unwrap();
+    h.app.run("library.select", json!({"ids": [id]})).unwrap();
+    pin(
+        &mut h,
+        FoundPlace {
+            name: "48.0, 2.0".into(),
+            lat: 48.0,
+            lon: 2.0,
+            location: String::new(),
+            city: String::new(),
+            state: String::new(),
+            country: String::new(),
+            country_code: String::new(),
+            clear_place: true,
+            ..louvre()
+        },
+    );
+    click(&mut h, "map:search:apply");
+    let meta = |h: &Headless| h.app.session.catalog.photo(lightcraft_catalog::PhotoId(id)).unwrap().meta.clone();
+    assert_eq!(meta(&h).city, "Lyon", "asked before the old text is wiped");
+    assert!(widget(&h, "map:search:replace").is_some(), "the question is shown");
+    click(&mut h, "map:search:replace");
+    let m = meta(&h);
+    assert!(m.gps.is_some() && m.city.is_empty() && m.country.is_empty(), "the position is set and the old text is gone");
 }
 
 /// Given a place pinned, When the pin is cleared with Esc, Then the box is gone and the question with it.
