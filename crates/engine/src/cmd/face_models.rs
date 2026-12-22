@@ -276,7 +276,13 @@ fn install_file(s: &mut Session, c: &str, src: &Path, ins: Inspection, acknowled
     let (part, final_path) = (home.join("model.onnx.part"), home.join("model.onnx"));
     let moved = verified && std::fs::rename(src, &part).is_ok();
     let placed = if moved {
-        Ok(())
+        // the staged file was moved, not copied: its name is shared by every download, so what is there now is hashed
+        // here (not taken from the digest an earlier look recorded) before it can be installed under this model
+        match sha256_file(&part) {
+            Ok(h) if h == ins.sha256 => Ok(()),
+            Ok(_) => Err(EngineError::Other("the downloaded file is not the one that was checked (download it again)".into())),
+            Err(e) => Err(fail("could not check the downloaded file", e)),
+        }
     } else {
         std::fs::copy(src, &part).map_err(|e| fail("could not copy the model (is the disk full?)", e)).and_then(|_| match sha256_file(&part) {
             Ok(h) if h == ins.sha256 => Ok(()),

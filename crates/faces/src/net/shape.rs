@@ -2,6 +2,12 @@
 use super::{Data, Graph, HashMap, MAX_TENSOR, NetError, Node, Result, pads, pair, shape_err, unsupported};
 use crate::graph::{Attr, Weight};
 
+/// Most multiply-adds (and pooled comparisons) one run of a network may need, summed over its layers: about 7 times a
+/// ResNet-100 face recognizer at 112x112 (some 12 G), so no model in use is near it, while a graph that reuses one
+/// constant across thousands of expensive layers (all within the tensor limits) is refused when it is lowered or
+/// checked instead of monopolising the thread that installs or runs it.
+pub(super) const MAX_WORK: usize = 1 << 38;
+
 pub(super) fn elements(s: &[usize]) -> Result<usize> {
     if s.len() > 8 || s.contains(&0) {
         return shape_err("a tensor has a zero dimension or excessive rank");
@@ -269,6 +275,9 @@ pub(super) fn infer_all(g: &Graph, input: &[usize]) -> Result<(Vec<Vec<usize>>, 
     // Scratch grows independently and remains allocated across all subsequent layers.
     let mut scratch_lower = 0;
     let mut scratch_product = 0;
+    let mut work = 0usize;
+    // batch-norm parameter sets already checked: a graph can name the same constants from thousands of nodes
+    let mut normalizations = std::collections::HashSet::new();
     let mut last = HashMap::new();
     for (i, n) in g.nodes.iter().enumerate() {
         for s in &n.inputs {
@@ -318,12 +327,14 @@ pub(super) fn infer_all(g: &Graph, input: &[usize]) -> Result<(Vec<Vec<usize>>, 
                 }
                 let eps = float(n, "epsilon", 1e-5);
                 let (s, b, m, v) = (floats(n, g, 1)?, floats(n, g, 2)?, floats(n, g, 3)?, floats(n, g, 4)?);
-                for (((&s, &b), &m), &v) in s.iter().zip(b).zip(m).zip(v) {
-                    let variance = v + eps;
-                    let coefficient = s / variance.sqrt();
-                    let offset = b - m * coefficient;
-                    if !variance.is_finite() || !coefficient.is_finite() || !offset.is_finite() {
-                        return shape_err("BatchNormalization coefficients overflow");
+                if normalizations.insert((n.inputs.iter().skip(1).map(String::as_str).collect::<Vec<_>>(), eps.to_bits())) {
+                    for (((&s, &b), &m), &v) in s.iter().zip(b).zip(m).zip(v) {
+                        let variance = v + eps;
+                        let coefficient = s / variance.sqrt();
+                        let offset = b - m * coefficient;
+                        if !variance.is_finite() || !coefficient.is_finite() || !offset.is_finite() {
+                            return shape_err("BatchNormalization coefficients overflow");
+                        }
                     }
                 }
 
@@ -447,6 +458,20 @@ pub(super) fn infer_all(g: &Graph, input: &[usize]) -> Result<(Vec<Vec<usize>>, 
             _ => a.clone(),
         };
         let out_count = elements(&out)?;
+        let per_output = match n.op.as_str() {
+            // input channels per group x kernel area
+            "Conv" => weight(n, g, 1)?.dims.get(1..).map_or(1, |d| d.iter().fold(1usize, |p, &x| p.saturating_mul(x))),
+            "MaxPool" => {
+                let (kh, kw) = pair(n, "kernel_shape", 1)?;
+                kh.saturating_mul(kw)
+            }
+            "Gemm" => a.get(usize::from(n.int("transA").unwrap_or(0) == 0)).copied().unwrap_or(1),
+            _ => 1,
+        };
+        work = work.saturating_add(out_count.saturating_mul(per_output));
+        if work > MAX_WORK {
+            return shape_err("the network needs more computation per run than the limit allows");
+        }
         let mut copied_constants = 0usize;
         for (j, name) in n.inputs.iter().enumerate() {
             // Execution borrows operator weights, but get(0) and binary get(1) materialize constants.

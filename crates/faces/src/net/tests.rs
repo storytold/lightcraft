@@ -380,3 +380,22 @@ fn unsupported_and_inconsistent_models_are_errors() {
         assert!(run(g, x.clone()).is_err(), "{what}");
     }
 }
+
+/// Layers that each fit the tensor limits but together need far more computation than any model: the sum is refused
+/// before anything runs (no tensor of the hostile size is made: the checks only count).
+#[test]
+fn a_graph_that_repeats_a_costly_layer_is_refused_by_its_total_work() {
+    let pool = |i: usize| {
+        let mut n = node("MaxPool", &["x"], &[("kernel_shape", Attr::Ints(vec![2048, 2048])), ("strides", Attr::Ints(vec![1, 1]))]);
+        n.outputs = vec![format!("y{i}")];
+        n
+    };
+    let shape = [1, 16, 2048, 2048];
+    let mut one = graph(vec![pool(0)], vec![]);
+    one.outputs = vec!["y0".into()];
+    assert!(shape::infer_all(&one, &shape).is_ok(), "one such layer is cheap");
+    let mut many = graph((0..5000).map(pool).collect(), vec![]);
+    many.outputs = vec!["y0".into()];
+    let err = shape::infer_all(&many, &shape).unwrap_err().to_string();
+    assert!(err.contains("computation"), "{err}");
+}
