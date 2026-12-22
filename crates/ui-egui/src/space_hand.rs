@@ -1,7 +1,7 @@
 //! Space held over a tool on the photo: the view's hand, as in Lightroom (issue #1895).
 //!
-//! Crop, Masking, Remove, Red Eye and the pickers (white balance, colour range, point colour, a
-//! targeted adjustment) take the primary click and drag on the photo, so the loupe's own click
+//! Crop, Masking, Remove, Red Eye and the pickers (white balance, colour range, point colour, Convert
+//! Negative's Film Base and Gray Point selectors, a targeted adjustment) take the primary click and drag on the photo, so the loupe's own click
 //! zoom and drag pan are out of reach while one is open. Holding Space lends them back until the
 //! key goes up: a click zooms (Fit ↔ the click-zoom ratio, at the point clicked), a drag pans the
 //! zoomed photo, and the tool sees neither. A quick tap with no click still toggles the zoom, on
@@ -30,7 +30,8 @@ pub struct SpaceHand {
 pub(crate) fn tool_owns_pointer(app: &LightcraftApp) -> bool {
     // the full-screen preview shows no tool overlays, but a picker still takes its click there
     let panel = !app.ui.fullscreen && matches!(app.ui.right, RightPanel::Crop | RightPanel::Masking | RightPanel::Remove | RightPanel::RedEye);
-    let picker = matches!(app.ui.tool.as_str(), "wbPicker" | "colorRange" | "pointColor") || app.ui.tool.starts_with("tat:");
+    let picker = matches!(app.ui.tool.as_str(), "wbPicker" | "mixerPicker" | "colorRange" | "pointColor" | "negBase" | "negGray")
+        || app.ui.tool.starts_with("tat:");
     app.ui.view == ViewMode::Detail && app.ui.slideshow.is_none() && app.session.active().is_some() && (panel || picker)
 }
 

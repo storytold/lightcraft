@@ -572,6 +572,9 @@ impl OverlaySettings {
                 "showWatermark" => s.show_watermark = boolean("", k, v).map_err(|_| format!("`showWatermark` must be true or false, not {v}"))?,
                 "watermark" => {
                     crate::export::ExportOptions::validate_watermark("slideshow.overlays", v).map_err(|e| e.to_string())?;
+                    if v.get("photoTags").and_then(Value::as_bool) == Some(true) {
+                        return Err("Use a text overlay for photo tags on slides. Watermark tags are only available for photo exports.".into());
+                    }
                     s.watermark = match v {
                         Value::String(t) => Watermark { text: t.clone(), ..s.watermark.clone() },
                         _ => {

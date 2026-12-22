@@ -5,7 +5,7 @@
 //! app, CLI, MCP and the web build share it; writing the file is the caller's job.
 
 use lightcraft_codecs::{ChromaSubsampling, EncodeImage, EncodeMeta, JxlColour, JxlOptions, NamedSpace, Samples, encode, icc};
-pub use lightcraft_codecs::{JxlEffort, TiffCompression};
+pub use lightcraft_codecs::{JxlEffort, PngCompression, TiffCompression};
 use lightcraft_meta::{DateTime, Gps, Metadata};
 pub use lightcraft_pipeline::{DeepImage, DeepSamples, OutputDepth, OutputSpace};
 use lightcraft_raster::Rgba8;
@@ -30,18 +30,23 @@ pub use encoding::{
     output_sharpen_deep, removes_location, srgb8_in,
 };
 pub use options::{
-    Conflict, DestinationMode, ExportFormat, ExportPreset, HdrCurve, MAX_ENLARGED_PIXELS, MetadataPolicy, Resize, ResizeMode, SharpenAmount,
-    SharpenFor, builtin_presets,
+    Conflict, DestinationMode, ExportFormat, ExportPreset, HdrCurve, MAX_ENLARGED_PIXELS, MetadataPolicy, Resize, ResizeMode, RightsOverride,
+    SharpenAmount, SharpenFor, TIGHT_LIMIT_BITS_PER_PIXEL, builtin_presets, size_limit_is_tight,
 };
 pub use params::{
-    OPTION_PARAMS, TARGET_PARAMS, WATERMARK_IMAGE_WIDTH_RANGE, WATERMARK_INSET_RANGE, WATERMARK_PARAMS, WATERMARK_SIZE_RANGE,
+    OPTION_PARAMS, RIGHTS_PARAMS, TARGET_PARAMS, WATERMARK_IMAGE_WIDTH_RANGE, WATERMARK_INSET_RANGE, WATERMARK_PARAMS, WATERMARK_SIZE_RANGE,
     apple_photos_unsupported,
 };
 #[cfg(test)]
 use place::Placer;
-pub use place::{write_file, write_file_durable, write_file_new};
+#[cfg(any(test, not(target_arch = "wasm32")))]
+pub(crate) use place::fold_key;
+pub use place::{Disk, clean_album_name, clean_subfolder, expand_subfolder, write_file, write_file_durable, write_file_new};
 pub use prepare::{
-    AfterExport, Destination, DngCompression, Exported, PreparedExport, export_batch, export_photo, output_size, prepare_batch, prepare_export,
+    AfterExport, Destination, DngCompression, Exported, PreparedExport, SUBFOLDER_ALBUM_NAME_EMPTY_PART, SUBFOLDER_ALBUM_NAME_EMPTY_TO_FOLDER,
+    SUBFOLDER_ALBUM_NAME_EMPTY_TO_ORIGINALS, SUBFOLDER_ALBUM_WARNINGS, SUBFOLDER_NO_ALBUM_PART, SUBFOLDER_NO_ALBUM_TO_FOLDER,
+    SUBFOLDER_NO_ALBUM_TO_ORIGINALS, export_batch, export_photo, output_size, prepare_batch, prepare_export, refresh_guards, subfolder_album_warning,
+    subfolder_album_warning_for,
 };
 #[cfg(test)]
 use prepare::{render_weight, too_big_for_memory};
@@ -74,18 +79,34 @@ pub struct ExportOptions {
     pub start_number: u32,
     /// A specific folder for the whole batch, or each photo's own folder.
     pub destination_mode: DestinationMode,
-    /// Created inside the destination folder (empty = none).
+    /// Relative folder template, stored as typed in presets. Rename tokens expand for each photo.
+    /// `{date:FORMAT}` uses its capture date (or import date). Bare `{date}` and `{hour}` use the
+    /// batch's local export time (YYYYMMDD and HHMM). `{album}` is empty outside an album view.
+    /// Empty levels are skipped and unknown tokens stay literal.
     pub subfolder: String,
     /// When a file of the same name exists in the destination folder.
     pub conflict: Conflict,
     /// TIFF compression.
     pub tiff_compression: TiffCompression,
+    /// PNG compression (zlib effort).
+    pub png_compression: PngCompression,
     /// DNG export: how the raw data is stored.
     pub dng_compression: DngCompression,
     pub metadata: MetadataPolicy,
     /// Strip GPS / location even when the policy would include it.
     pub remove_location: bool,
-    /// Text watermark (none when absent or the text is empty).
+    /// Under the `All` policy and in a format that carries XMP (not AVIF), write the photo's film camera and film
+    /// lens as the file's Exif `Model` and `LensModel` (`Make` and `LensMake` are left out), and keep the device they
+    /// replace in `lc:scanCamera` and `lc:scanLens` (with `lc:scanMake` and `lc:scanLensMake`). Each half applies only
+    /// when its film field is not blank. Off: Make, Model and LensModel name the device that made the file, as they do
+    /// on import.
+    pub film_camera_as_exif: bool,
+    /// Rights metadata written into the exported files in place of the photo's own (issue #5067); the
+    /// catalogue and the sidecar are not changed. The creator also feeds `{creator}` in file names, and
+    /// the creator and copyright feed `{creator}` and `{copyright}` in a text watermark with photo tags,
+    /// even on a rendered export with `metadata` none. `None` = the photo's values.
+    pub rights: Option<Box<RightsOverride>>,
+    /// Text watermark (optionally with photo tags) or graphic.
     pub watermark: Option<Watermark>,
     /// Output colour space (AVIF is always sRGB: its muxer cannot embed a profile; lossy JPEG XL
     /// writes Adobe RGB and ProPhoto as Rec. 2020, see [`ExportOptions::effective_space`]).

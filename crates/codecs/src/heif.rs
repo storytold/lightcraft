@@ -75,26 +75,43 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
         Some(t) => t,
         None => craft_heif::decode(bytes, &options).map_err(err)?,
     };
+    let c = decoded.colour;
+    let cicp = craft_image_codecs::cicp::Cicp { primaries: c.primaries, transfer: c.transfer, matrix: c.matrix, full_range: c.full_range };
+    // PQ or HLG (a camera's HDR HEIF): decoded to linear light as the shared decoders do for AVIF
+    // (1.0 = BT.2408's 203 cd/m² white, highlights above it), on the declared primaries; an ICC
+    // profile beside it described the encoded samples, not linear light
+    let (buf, transfer, icc) = if cicp.is_hdr() {
+        let layout = if decoded.has_alpha { craft_image_codecs::ChannelLayout::Rgba } else { craft_image_codecs::ChannelLayout::Rgb };
+        let hdr_err = |e: craft_image_codecs::CodecError| Error::Malformed(F, e.to_string());
+        let img = craft_image_codecs::Image::from_u16(decoded.width, decoded.height, layout, &decoded.data).map_err(hdr_err)?;
+        let linear = craft_image_codecs::cicp::linearize(img, cicp).map_err(hdr_err)?;
+        let samples = linear.to_f32_samples().ok_or_else(|| Error::Malformed(F, "expected float samples".into()))?;
+        (Buf::F32(samples), craft_image_codecs::cicp::Cicp::TRANSFER_LINEAR, None)
+    } else {
+        (Buf::U16(std::mem::take(&mut decoded.data)), c.transfer, decoded.icc)
+    };
     let raw = Raw {
         width: decoded.width as usize,
         height: decoded.height as usize,
         model: Model::Rgb,
         alpha: decoded.has_alpha,
         premultiplied: false,
-        buf: Buf::U16(std::mem::take(&mut decoded.data)),
+        buf,
         bit_depth: decoded.bit_depth,
     };
-    let c = decoded.colour;
     let meta = Meta {
-        icc: decoded.icc,
+        icc,
         exif: decoded.exif,
         xmp: decoded.xmp,
         orientation: Some(1),
         // Used when there is no (usable) ICC profile.
-        hint: crate::space::SourceSpace::from_cicp(c.primaries, c.transfer),
+        hint: crate::space::SourceSpace::from_cicp(c.primaries, transfer),
         ..Default::default()
     };
-    finish(F, raw, meta, (info.width, info.height), opts)
+    let mut result = finish(F, raw, meta, (info.width, info.height), opts)?;
+    // HEIF samples are integer, also when HDR decoding made them float (`bit_depth` stays the file's)
+    result.float = false;
+    Ok(result)
 }
 
 #[cfg(test)]

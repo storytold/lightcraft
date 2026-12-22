@@ -1,10 +1,30 @@
 # AI Denoise
 
+Settings ▸ AI Denoise ▸ **Model manifest help**, below **Install from file…**, explains
+the required fields and limits of `denoise-model.json`. **Copy JSON example** copies
+a minimal manifest to the clipboard. Save it beside the ONNX file and adjust the
+model-specific values to the model's documented input and output; the example is
+not a compatibility converter for arbitrary ONNX models.
+
 Edit ▸ Detail ▸ **AI Denoise** is a per-photo switch above **Amount** (0–100).
 Turning it on starts at 50, or preserves an already positive Amount. Turning it off
 preserves Amount and mixes none of the cleaned picture. It affects only the requesting
 photo, independently of Auto Sync, and is undoable. Manual luminance and colour noise
 reduction remain separate controls.
+
+You can start with the built-in denoiser without downloading anything. To use your
+own ONNX model, see [Installing your own model](#installing-your-own-model).
+
+**Denoise Method** chooses the built-in denoiser or an installed model for the active photo.
+You can choose a method with AI Denoise switched off. The first time you use AI
+Denoise on a photo, it remembers the current default. The choice travels with its
+edit history and saved versions. Changing the default later leaves those edits
+alone. If the chosen model is missing, reinstall that version or choose another
+method for the photo before exporting with AI Denoise. On an older library's
+first upgrade, previous denoise edits are assigned the denoiser that the old
+version would use. Existing built-in products can be reused. External models
+rebuild their cached pictures on demand because older products did not identify
+the manifest version or processing parameters.
 
 ## The built-in denoiser
 
@@ -130,24 +150,49 @@ at each level is the lowest that stays within about a quarter of a decibel of th
 noise instead of its estimate, the same filter did the right thing at every level; the new estimator is as good as that from
 ISO 6400 up.
 
-## Models and terms (optional)
+## Installing your own model
 
-**No model weights are bundled.** Choosing a model replaces the built-in denoiser; **Stop using**
-(or removing the model) goes back to it. Models live in the per-user `denoise-models` folder
-(override with `LIGHTCRAFT_DENOISE_MODELS`). Settings provides **Install from file…**
-for a user-supplied ONNX file with a `denoise-model.json` beside it. The default build
-offers no model downloads. The separate `rawnind-model` Cargo feature enables the
-pinned RawNIND offer only when a release's model policy permits it.
+**No model weights are bundled.** Models live in the per-user `denoise-models` folder
+(override with `LIGHTCRAFT_DENOISE_MODELS`).
+
+1. If your model already comes with a LightCraft `denoise-model.json`, put it in the same folder as the ONNX.
+   If you only have the ONNX and know its input and output contract, use the example below to create the manifest.
+2. In Settings ▸ AI Denoise, choose **Install from file…** and select the **ONNX file**.
+3. Review the model's terms and confirm the installation.
+4. Choose the installed model under Edit ▸ Detail ▸ **Denoise Method** for the active photo,
+   or choose **Set as Default** next to the model in Settings to use it for new denoise edits.
+
+The desktop app and the CLI also offer the pinned RawNIND model as a download (their default
+`rawnind-model` feature); a build with `--no-default-features --features denoise` offers
+user-supplied models only.
 Terms must be acknowledged before installation or
 download. Downloads use the shared pure-Rust `lightcraft-fetch` client, with resume,
 progress, cancellation, size limits and SHA-256 verification.
 
-RawNIND's optional ONNX weights are **GPL-3.0**, as recorded in the pinned model catalog.
-They are downloaded separately after consent and read by our own Rust executor.
-Whether releases should offer this download remains a maintainer policy decision;
-permissively licensed or independently trained weights remain a gap. This is not a
-claim that optional downloading settles licensing questions. No GPL decoder or neural
-runtime code is included. Model metadata is in `crates/denoise-core/src/known.rs`.
+The Bayer download is the [RAWmakase ONNX conversion][rawnind-card] of Benoit Brummer's
+RawNIND UtNet2 checkpoint 4350000, distributed under **CC BY 4.0**. Its [attribution notice][rawnind-notice]
+covers the conversion and the terms are shown before download. The weights are downloaded
+separately and read by LightCraft's Rust executor.
+
+The download uses model ID `rawnind-bayer-rawmakase`. Existing `rawnind-bayer` installs
+and photo assignments still refer to the darktable export. A download keeps any configured
+default model.
+
+To restore the catalog model `rawnind-bayer` for existing edits, go to Settings ▸ AI Denoise ▸
+**Install from file…** and select either the recognized `rawdenoise-nind.dtmodel` archive or
+the exact darktable ONNX from a folder without `denoise-model.json`. The archive always uses
+the catalog identity and ignores any adjacent manifest.
+
+A local ONNX with a valid `denoise-model.json` can restore a custom model identity and its
+terms. LightCraft checks the ONNX against any SHA-256 declared in the manifest before asking
+for consent. If the manifest selects a different ID or version for a recognized ONNX, the
+dialog names both identities before you confirm. When the manifest reuses the catalog ID and
+version, its rendering parameters must match the catalog. For a recognized ONNX with an invalid
+manifest or conflicting rendering parameters under that identity, the dialog flags the ignored
+manifest and shows the catalog model and its terms.
+
+[rawnind-card]: https://huggingface.co/pch/rawmakase-models/blob/ce76dbfa066e6eafb1162048613534ae204346b3/rawnind-utnet2-bayer/MODEL_CARD.md
+[rawnind-notice]: https://huggingface.co/pch/rawmakase-models/blob/ce76dbfa066e6eafb1162048613534ae204346b3/rawnind-utnet2-bayer/NOTICE
 
 Installation checks the manifest, model hash and size, then runs a synthetic self-test:
 finite output of the promised shape, repeatability, the declared scale and reduced
@@ -161,12 +206,58 @@ The synchronous command remains available for scripts that require the result im
 The current contract is `bayerToRgb`: normalized, black-subtracted, non-white-balanced
 RGGB planes `[1, 4, tile, tile]` produce camera RGB `[1, 3, 2*tile, 2*tile]`.
 RawNIND uses a 512-cell tile, 64-cell overlap and a mean-matched nominal gain of 1e6.
-See `DenoiserManifest` for the validated JSON schema.
+
+### Denoise manifest example
+
+Save the following as `denoise-model.json` beside the ONNX. Adapt the example to the
+model author's specification. The example values for tile size, overlap and gain
+only apply to a model that uses those values.
+
+```json
+{
+  "id": "my-bayer-model",
+  "name": "My Bayer model",
+  "version": "1",
+  "domain": "bayerToRgb",
+  "tile": 512,
+  "overlap": 64,
+  "gain": { "kind": "none" }
+}
+```
+
+All fields shown above are required.
+
+| Field | What to enter |
+| --- | --- |
+| `id` | A unique identifier of 1–64 lowercase ASCII letters, digits, dots, underscores or hyphens, starting with a letter or digit. `builtin` is reserved. |
+| `name`, `version` | The display name (1–80 characters) and model version (1–40 characters). Both are strings. |
+| `domain` | `bayerToRgb`, for the packed Bayer input and camera RGB output described above. |
+| `tile` | The input side in packed Bayer cells, a multiple of 16 from 64 to 2048. |
+| `overlap` | Shared packed cells between adjacent tiles. Use an even number at least 16 and less than half of `tile`. |
+| `gain` | Use `{"kind":"none"}` for output on the input's scale. A gain with `"kind":"matchMean"` requires numeric `nominal` (1e-6 to 1e12) and `max_deviation` (0 to 0.5), as specified by the model author. |
+
+Optional fields are `licence` (an object with `name`, `commercial` as `"yes"`, `"no"` or
+`"unknown"`, `url`, and `notice`), `source` (an HTTPS URL), `provenance` (training-data
+description), `sha256` (64 lowercase hexadecimal digits) and `sizeBytes` (the ONNX file
+size in bytes, up to 2 GiB). The manifest itself is limited to 64 KiB. See the
+[manifest parser](../crates/denoise-core/src/manifest.rs) for the full validation rules.
+
+Use the terms published by the model's author to fill in `licence`. If those
+terms are unclear, keep `commercial` as `"unknown"` and check with the author
+before using the model commercially.
+
+If installation fails, use the error shown in Settings to check the field or model
+requirement it names. A valid JSON file cannot change an ONNX model's input, output or
+operators. AI Defringe uses a [different, optional manifest](ai-defringe.md#the-model-contract).
 
 ## Photos, previews and exports
 
 Original RAW files stay untouched. A cleaned picture is cached under
 `<library>/denoise/<key>.lcdn`, keyed by source content, model and algorithm version.
+A photo with Detail ▸ Remove Hot Pixels on is denoised from the mosaic with its hot
+photosites replaced, as its plain picture is, so they don't come back in the cleaned
+picture (issue #5650); its key then also holds the hot pixel limit (Settings ▸ Performance),
+and switching the box or changing the limit makes the picture again.
 The compressed half-float cache has checked headers, bounded windows and checksums.
 It can be cleared or recreated; it is not a new catalog photo or a duplicate DNG.
 
@@ -287,7 +378,8 @@ the tile's samples as little-endian half floats, byte-shuffled (low bytes, then 
 
 ## Commands and limits
 
-UI, CLI, control channel and MCP dispatch `denoise.toggle`, `denoise.settings`,
+UI, CLI, control channel and MCP dispatch `denoise.toggle`, `denoise.photo.info`,
+`denoise.photo.model`, `denoise.settings`,
 `denoise.queue`, `.cancel`, `.status`, `.pump`, `.clear`, and `denoise.models.*`
 (`list`, `install`, `download`, `downloads`, `downloadCancel`, `test`, `remove`,
 `select`). The develop control is `enhance.denoise`.
