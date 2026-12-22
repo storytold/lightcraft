@@ -24,6 +24,8 @@ pub(super) struct Snapshot {
     pub image: Option<egui::Rect>,
     pub ui_time: f64,
     pub hidden: bool,
+    pub viewport: egui::ViewportId,
+    pub text_pass: u64,
     pub gestures: GestureFacts,
     pub notice: panels::notices::PromptCompletion,
     pub library: panels::library_problem::LibraryCompletion,

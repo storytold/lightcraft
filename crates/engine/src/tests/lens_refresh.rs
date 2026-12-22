@@ -79,6 +79,7 @@ fn each_result_reaches_its_photos_virtual_copies_and_no_others() {
     for (id, of) in [(11, 1), (12, 1), (21, 2), (31, 3)] {
         let mut copy = raw(id, "50mm F1.8", false);
         copy.copy_of = Some(PhotoId(of));
+        copy.source = s.catalog.photo(PhotoId(of)).unwrap().source.clone();
         s.catalog.apply(Op::AddPhoto { photo: Box::new(copy) }).unwrap();
     }
     let probed = [1, 2].map(|id| {
@@ -172,6 +173,7 @@ fn photos_get_their_profile_when_the_database_arrives() {
     // a result read from a file the photo no longer has (moved meanwhile) is dropped, for its virtual copies too
     let mut copy = raw(5, "300mm F4", false);
     copy.copy_of = Some(PhotoId(3));
+    copy.source = p(3).source.clone();
     s.catalog.apply(Op::AddPhoto { photo: Box::new(copy) }).unwrap();
     let stale = crate::cmd::lens_refresh::Missing {
         id: PhotoId(3),
@@ -190,6 +192,92 @@ fn photos_get_their_profile_when_the_database_arrives() {
     // without file access the command says so instead of clearing anything
     assert!(s.execute("library.refreshLensProfiles", &json!({})).is_err());
     assert!(s.execute("library.refreshLensProfiles", &json!({"ids": "x"})).is_err());
+}
+
+/// #6010: an explicit lookup can read and update a Local photo.
+#[test]
+fn a_photo_browsed_under_local_is_looked_up_when_asked_for_by_id() {
+    use crate::cmd::lens_refresh::{apply, missing};
+    use crate::media::ProbeInfo;
+
+    let mut s = Session::new();
+    let mut p = raw(1, "50mm F1.8", false);
+    p.local = true;
+    let id = p.id;
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let db = lightcraft_lensdb::LensDb::parse(DB).unwrap();
+    for again in [false, true] {
+        assert!(missing(&s.catalog, &db, None, again).is_empty(), "library sweeps skip Local photos");
+    }
+    let listed = missing(&s.catalog, &db, Some(&[id]), false);
+    assert_eq!(listed.len(), 1);
+    let item = listed.into_iter().next().unwrap();
+    apply(&mut s, vec![(item.clone(), Ok(ProbeInfo::default()))]).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().lens_checked, item.checked, "a Local miss is remembered");
+
+    let item = missing(&s.catalog, &db, Some(&[id]), false).pop().expect("an explicit lookup can retry a miss");
+    let correction = lens(-0.01);
+    let info = ProbeInfo { embedded_lens: Some(correction), ..Default::default() };
+    assert_eq!(apply(&mut s, vec![(item, Ok(info))]).unwrap(), [id]);
+    assert_eq!(lens_of(&s, id), Some(correction));
+    assert!(s.catalog.photo(id).unwrap().lens_checked.is_empty());
+}
+
+#[test]
+fn an_explicit_local_lookup_drops_a_result_for_old_contents_at_the_same_path() {
+    use crate::cmd::{lens_refresh, reload};
+    use crate::media::ProbeInfo;
+
+    let mut s = Session::new();
+    let mut p = compact(1);
+    p.local = true;
+    p.content_hash = Some("original bytes".into());
+    let id = p.id;
+    let mut old = ProbeInfo { content_hash: p.content_hash.clone(), embedded_lens: Some(lens(-0.01)), ..Default::default() };
+    old.meta.lens = "Lens from the old file".into();
+    let revised =
+        ProbeInfo { width: p.width, height: p.height, file_size: p.file_size, content_hash: Some("revised bytes".into()), ..Default::default() };
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+
+    let db = compacts();
+    let stale = lens_refresh::missing(&s.catalog, &db, Some(&[id]), false).pop().unwrap();
+    let items = reload::plan(&mut s, &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(reload::apply(&mut s, items, vec![Ok(revised)]).unwrap().reloaded, [id]);
+    let fresh = lens_refresh::missing(&s.catalog, &db, Some(&[id]), false).pop().unwrap();
+    assert_eq!(stale.path, fresh.path);
+    assert_ne!(stale.lookup, fresh.lookup);
+    lens_refresh::apply(&mut s, vec![(fresh, Ok(ProbeInfo::default()))]).unwrap();
+    let before = s.catalog.photo(id).unwrap().clone();
+    assert!(!before.lens_checked.is_empty(), "the current file's miss was recorded");
+
+    assert!(lens_refresh::apply(&mut s, vec![(stale, Ok(old))]).unwrap().is_empty());
+    let after = s.catalog.photo(id).unwrap();
+    assert_eq!(after.lens_checked, before.lens_checked);
+    assert_eq!(after.embedded_lens, before.embedded_lens);
+    assert_eq!(after.meta, before.meta);
+}
+
+#[test]
+fn a_library_sweep_drops_the_result_when_the_photo_returns_to_local() {
+    use crate::cmd::lens_refresh::{Plan, missing};
+    use crate::media::ProbeInfo;
+
+    let mut s = Session::new();
+    let p = compact(1);
+    let id = p.id;
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let db = compacts();
+    let mut plan = Plan::new(&mut s, &db, None, false).unwrap();
+    let item = plan.next_batch().pop().unwrap();
+    s.catalog.apply(Op::SetLocal { id, local: true }).unwrap();
+    let mut info = ProbeInfo { embedded_lens: Some(lens(-0.01)), ..Default::default() };
+    info.meta.lens = "Lens read from file".into();
+    assert!(plan.apply(&mut s, vec![(item, Ok(info))]).unwrap().is_empty());
+    let photo = s.catalog.photo(id).unwrap();
+    assert!(photo.embedded_lens.is_none());
+    assert!(photo.meta.lens.is_empty());
+    assert!(photo.lens_checked.is_empty());
+    assert_eq!(missing(&s.catalog, &db, Some(&[id]), false).len(), 1);
 }
 
 #[test]
@@ -235,7 +323,9 @@ fn a_lookup_that_found_nothing_is_not_repeated_until_the_database_changes() {
     let mut s = Session::new();
     let mut copy = raw(2, &name, false);
     copy.copy_of = Some(PhotoId(1));
-    for p in [raw(1, &name, false), copy] {
+    let original = raw(1, &name, false);
+    copy.source = original.source.clone();
+    for p in [original, copy] {
         s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
     }
     let db = lightcraft_lensdb::LensDb::parse(DB).unwrap();
@@ -538,6 +628,228 @@ fn a_sweep_does_not_stamp_a_copy_relinked_to_another_file() {
     assert!(s.catalog.photo(PhotoId(2)).unwrap().lens_checked.is_empty(), "the copy's own file wasn't read");
 }
 
+#[test]
+fn ordinary_lookups_only_apply_lens_data_to_family_members_sharing_the_probed_file() {
+    use crate::cmd::lens_refresh::{apply, missing};
+    use crate::media::ProbeInfo;
+
+    let mut s = Session::new();
+    let original = compact(1);
+    let mut relinked = compact(2);
+    relinked.copy_of = Some(original.id);
+    relinked.lens_checked = "separate file".into();
+    let mut deleted = compact(3);
+    deleted.copy_of = Some(original.id);
+    deleted.source = original.source.clone();
+    deleted.deleted = true;
+    deleted.lens_checked = "recently deleted".into();
+    let mut local = compact(4);
+    local.copy_of = Some(original.id);
+    local.source = original.source.clone();
+    local.local = true;
+    for p in [original, relinked, deleted, local] {
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+
+    let db = compacts();
+    let listed = missing(&s.catalog, &db, None, false);
+    assert_eq!(listed.iter().map(|m| m.id).collect::<Vec<_>>(), [PhotoId(1)]);
+    let mut info = ProbeInfo { embedded_lens: Some(lens(-0.01)), ..Default::default() };
+    info.meta.lens = "Original lens".into();
+    let mut found = apply(&mut s, listed.into_iter().map(|item| (item, Ok(info.clone()))).collect()).unwrap();
+    found.sort_unstable();
+    assert_eq!(found, [PhotoId(1), PhotoId(3)]);
+    let local = s.catalog.photo(PhotoId(4)).unwrap();
+    assert!(local.embedded_lens.is_none() && local.meta.lens.is_empty() && local.lens_checked.is_empty());
+    let deleted = s.catalog.photo(PhotoId(3)).unwrap();
+    assert_eq!(deleted.meta.lens, "Original lens");
+    assert_eq!(deleted.lens_checked, "recently deleted");
+    let relinked = s.catalog.photo(PhotoId(2)).unwrap();
+    assert!(relinked.embedded_lens.is_none());
+    assert!(relinked.meta.lens.is_empty());
+    assert_eq!(relinked.lens_checked, "separate file");
+
+    let mut listed = missing(&s.catalog, &db, Some(&[PhotoId(2)]), false);
+    assert_eq!(listed.len(), 1);
+    let item = listed.pop().unwrap();
+    assert_eq!(item.id, PhotoId(2));
+    assert_eq!(Some(item.path.as_str()), relinked.library_file());
+    let different_lens = lens(-0.03);
+    let mut info = ProbeInfo { embedded_lens: Some(different_lens), ..Default::default() };
+    info.meta.lens = "Relinked lens".into();
+    assert_eq!(apply(&mut s, vec![(item, Ok(info))]).unwrap(), [PhotoId(2)]);
+    assert_eq!(lens_of(&s, PhotoId(2)), Some(different_lens));
+    assert_eq!(s.catalog.photo(PhotoId(2)).unwrap().meta.lens, "Relinked lens");
+}
+
+#[test]
+fn explicit_lookups_skip_deleted_originals_and_copies() {
+    use crate::cmd::lens_refresh::{apply, missing};
+    use crate::media::ProbeInfo;
+
+    let db = compacts();
+    for (deleted, live) in [(PhotoId(1), PhotoId(2)), (PhotoId(2), PhotoId(1))] {
+        let mut s = Session::new();
+        let mut original = compact(1);
+        let mut copy = compact(2);
+        copy.copy_of = Some(original.id);
+        copy.source = original.source.clone();
+        for p in [&mut original, &mut copy] {
+            p.deleted = p.id == deleted;
+            p.local = p.id == live;
+            p.lens_checked = "old check".into();
+        }
+        for p in [original, copy] {
+            s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        }
+
+        assert!(missing(&s.catalog, &db, Some(&[deleted]), false).is_empty());
+        let mut listed = missing(&s.catalog, &db, Some(&[live]), false);
+        assert_eq!(listed.len(), 1);
+        let item = listed.pop().unwrap();
+        assert_eq!(item.id, live);
+        let profile = lens(-0.01);
+        let mut info = ProbeInfo { embedded_lens: Some(profile), ..Default::default() };
+        info.meta.lens = "Read from file".into();
+        assert_eq!(apply(&mut s, vec![(item, Ok(info))]).unwrap(), [live]);
+
+        let photo = s.catalog.photo(live).unwrap();
+        assert_eq!(photo.meta.lens, "Read from file");
+        assert!(photo.lens_checked.is_empty());
+        assert_eq!(lens_of(&s, live), Some(profile));
+        let photo = s.catalog.photo(deleted).unwrap();
+        assert!(photo.meta.lens.is_empty());
+        assert_eq!(photo.lens_checked, "old check");
+        assert_eq!(lens_of(&s, deleted), None);
+    }
+}
+
+#[test]
+fn explicit_lookups_require_a_raw_file_before_mapping_to_the_original() {
+    use crate::cmd::lens_refresh::missing;
+
+    let db = compacts();
+    for (ineligible, eligible) in [(PhotoId(1), PhotoId(2)), (PhotoId(2), PhotoId(1))] {
+        for (source, kind) in [(compact(1).source, MediaKind::Image), (Source::Demo { scene: 0 }, MediaKind::Raw)] {
+            let mut s = Session::new();
+            let mut original = compact(1);
+            let mut copy = compact(2);
+            copy.copy_of = Some(original.id);
+            copy.source = original.source.clone();
+            let photo = if original.id == ineligible { &mut original } else { &mut copy };
+            photo.source = source;
+            photo.kind = kind;
+            for p in [original, copy] {
+                s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+            }
+
+            assert!(missing(&s.catalog, &db, Some(&[ineligible]), false).is_empty());
+            let listed = missing(&s.catalog, &db, Some(&[eligible]), false);
+            assert_eq!(listed.iter().map(|item| item.id).collect::<Vec<_>>(), [eligible]);
+        }
+    }
+}
+
+#[test]
+fn explicit_lookups_read_each_file_once_when_copies_cannot_use_the_original() {
+    use crate::cmd::lens_refresh::{apply, missing};
+    use crate::media::ProbeInfo;
+
+    let db = compacts();
+    let original = compact(1);
+    let mut deleted = original.clone();
+    deleted.deleted = true;
+    let mut non_raw = original.clone();
+    non_raw.kind = MediaKind::Image;
+    let relinked = Photo { source: compact(6).source, ..original.clone() };
+    for root in [deleted, non_raw, relinked] {
+        let mut s = Session::new();
+        let mut requested = vec![root.id];
+        let mut paths = Vec::new();
+        if !root.deleted && root.develops_raw() {
+            paths.push(compact(6).source);
+        }
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(root) }).unwrap();
+        for (ids, source) in [([2, 3], original.source.clone()), ([4, 5], compact(4).source)] {
+            paths.push(source.clone());
+            for id in ids {
+                let copy = Photo { copy_of: Some(original.id), source: source.clone(), ..compact(id) };
+                requested.push(copy.id);
+                s.catalog.apply(Op::AddPhoto { photo: Box::new(copy) }).unwrap();
+            }
+        }
+
+        let listed = missing(&s.catalog, &db, Some(&requested), false);
+        let read: Vec<_> = listed.iter().map(|item| Source::File { path: item.path.clone() }).collect();
+        assert_eq!(read, paths);
+        let results = listed.into_iter().map(|item| (item, Ok(ProbeInfo { embedded_lens: Some(lens(-0.01)), ..Default::default() }))).collect();
+        let mut found = apply(&mut s, results).unwrap();
+        found.sort_unstable();
+        let eligible: Vec<_> = s.catalog.photos().filter(|p| !p.deleted && p.develops_raw()).map(|p| p.id).collect();
+        assert_eq!(found, eligible, "each eligible photo is counted once");
+    }
+}
+
+#[test]
+fn an_explicit_lookup_can_fill_a_copy_whose_same_file_original_already_has_a_profile() {
+    use crate::cmd::lens_refresh::{apply, missing};
+    use crate::media::ProbeInfo;
+
+    let db = compacts();
+    let mut s = Session::new();
+    let existing = lens(-0.01);
+    let profile = lens(-0.03);
+    let original = with_lens(compact(1), Some(existing), true);
+    let copy = Photo { local: true, copy_of: Some(original.id), source: original.source.clone(), ..compact(2) };
+    let ids = [original.id, copy.id];
+    for p in [original, copy] {
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+
+    let mut listed = missing(&s.catalog, &db, Some(&[ids[1]]), false);
+    assert_eq!(listed.len(), 1);
+    let item = listed.pop().unwrap();
+    assert_eq!(item.id, ids[1]);
+    let info = ProbeInfo { embedded_lens: Some(profile), ..Default::default() };
+    assert_eq!(apply(&mut s, vec![(item, Ok(info))]).unwrap(), [ids[1]]);
+    assert_eq!(lens_of(&s, ids[0]), Some(existing));
+    assert_eq!(lens_of(&s, ids[1]), Some(profile));
+}
+
+#[test]
+fn an_explicit_lookup_fills_the_requested_photo_after_a_copy_chooses_a_profile() {
+    use crate::cmd::lens_refresh::Plan;
+    use crate::media::ProbeInfo;
+
+    let db = lightcraft_lensdb::LensDb::parse(DB).unwrap();
+    let mut s = Session::new();
+    let original = raw(1, "50mm F1.8", false);
+    let id = original.id;
+    let copy_id = PhotoId(2);
+    let copy = with_lens(Photo { id: copy_id, copy_of: Some(id), ..original.clone() }, Some(lens(-0.02)), true);
+    for photo in [original, copy] {
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    }
+
+    let mut plan = Plan::new(&mut s, &db, Some(&[id]), false).unwrap();
+    let item = plan.next_batch().pop().unwrap();
+    let file = lightcraft_meta::Metadata {
+        make: Some("Testcam".into()),
+        model: Some("TC-1".into()),
+        lens_model: Some("Testcam 50mm f/1.8".into()),
+        focal_length: Some(50.0),
+        ..Default::default()
+    };
+    let profile = crate::lens_profiles::lookup(&db, &file, 600.0, 400.0, lightcraft_geom::Orientation::Normal).unwrap();
+
+    let chosen = EmbeddedLens { source: LensSource::Chosen, ..lens(-0.03) };
+    s.catalog.apply(Op::SetEmbeddedLens { id: copy_id, lens: Some(Box::new(chosen)) }).unwrap();
+    let info = ProbeInfo { embedded_lens: Some(profile), ..Default::default() };
+    assert_eq!(plan.apply(&mut s, vec![(item, Ok(info))]).unwrap(), [id]);
+    assert_eq!(lens_of(&s, id), Some(profile));
+    assert_eq!(lens_of(&s, copy_id), Some(chosen));
+}
+
 /// A metadata-only reload (content unchanged) also clears a virtual copy's stamp, since the copy shares the file the lookup keys on.
 #[test]
 fn a_metadata_only_reload_clears_a_virtual_copys_lens_miss_stamp_too() {
@@ -753,9 +1065,10 @@ fn a_sweep_searches_each_camera_and_lens_triple_once() {
         if i % 4 == 3 {
             p.meta.camera = "Testcam TC-2".into();
         }
-        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
         let mut copy = raw(i + 101, lenses[(i % 4) as usize], false);
-        copy.copy_of = Some(PhotoId(i + 1));
+        copy.copy_of = Some(p.id);
+        copy.source = p.source.clone();
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
         s.catalog.apply(Op::AddPhoto { photo: Box::new(copy) }).unwrap();
     }
     let db = lightcraft_lensdb::LensDb::parse(DB).unwrap();
@@ -786,11 +1099,14 @@ fn a_sweep_searches_each_camera_and_lens_triple_once() {
 #[test]
 fn virtual_copies_share_their_originals_search() {
     let mut s = Session::new();
-    s.catalog.apply(Op::AddPhoto { photo: Box::new(raw(1, "50mm F1.8", false)) }).unwrap();
-    for id in [2, 3, 4] {
-        // a copy's own lens name is never searched: the original's is
-        let mut copy = raw(id, "other lens", false);
-        copy.copy_of = Some(PhotoId(1));
+    let original = raw(1, "50mm F1.8", false);
+    let (id, source) = (original.id, original.source.clone());
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(original) }).unwrap();
+    for copy_id in [2, 3, 4] {
+        // A same-file copy uses the original's lens name.
+        let mut copy = raw(copy_id, "other lens", false);
+        copy.copy_of = Some(id);
+        copy.source = source.clone();
         s.catalog.apply(Op::AddPhoto { photo: Box::new(copy) }).unwrap();
     }
     let mut searched = Vec::new();
@@ -1128,6 +1444,45 @@ fn a_replacement_lookup_resumes_failed_and_unstarted_files_after_reopen() {
     assert_eq!(lens_of(&reopened, PhotoId(unnamed + 1)).unwrap().source, LensSource::Chosen);
     assert_eq!(lens_of(&reopened, PhotoId(unnamed + 2)).unwrap().source, LensSource::File);
     assert!(Plan::new(&mut reopened, &db, None, false).unwrap().is_empty(), "successful reads are not repeated");
+}
+
+#[test]
+fn an_explicit_plan_replaces_local_database_profiles_without_queuing_them() {
+    use crate::cmd::lens_refresh::{Plan, missing};
+    use crate::media::ProbeInfo;
+
+    let db = lightcraft_lensdb::LensDb::parse(DB).unwrap();
+    let mut s = Session::new();
+    let old = lens(-0.01);
+    let new = lens(-0.03);
+    let chosen = EmbeddedLens { source: LensSource::Chosen, ..old };
+    let first = raw(1, "50mm F1.8", false);
+    let copy = Photo { copy_of: Some(first.id), source: first.source.clone(), ..raw(3, "50mm F1.8", false) };
+    for (mut p, profile) in [(first, old), (raw(2, "50mm F1.8", false), old), (copy, chosen), (raw(4, "50mm F1.8", false), old)] {
+        p.local = true;
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(with_lens(p, Some(profile), true)) }).unwrap();
+    }
+
+    let ids = [PhotoId(1), PhotoId(2)];
+    let mut plan = Plan::new(&mut s, &db, Some(&ids), true).unwrap();
+    let listed = plan.next_batch();
+    assert_eq!(listed, missing(&s.catalog, &db, Some(&ids), true));
+    assert_eq!(listed.len(), ids.len());
+    assert!(listed.iter().all(|item| item.replacement && !item.automatic));
+    assert!(s.catalog.photos().all(|p| p.lens_checked.is_empty()));
+
+    let results = listed
+        .into_iter()
+        .map(|item| {
+            let info = ProbeInfo { embedded_lens: (item.id == ids[0]).then_some(new), ..Default::default() };
+            (item, Ok(info))
+        })
+        .collect();
+    assert_eq!(plan.apply(&mut s, results).unwrap(), [ids[0]]);
+    assert_eq!(lens_of(&s, ids[0]), Some(new));
+    assert_eq!(lens_of(&s, ids[1]), None);
+    assert_eq!(lens_of(&s, PhotoId(3)), Some(chosen));
+    assert_eq!(lens_of(&s, PhotoId(4)), Some(old));
 }
 
 #[test]

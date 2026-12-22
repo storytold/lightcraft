@@ -47,14 +47,26 @@ pub(super) const RENDERED_MEM_BYTES: usize = 128 << 20;
 
 /// The smallest disk budget for the thumbnail and preview cache.
 pub const DISK_CACHE_BYTES: u64 = 2 << 30;
-/// What one photo's previews take on disk, about: its standard preview (a 2048 px JPEG, ~1 MB)
-/// and its grid thumbnails. The default disk budget grows by this per photo of the library, so
-/// built previews of a whole wedding are not pruned while they are being made (PERF-PREVIEW-REUSE).
+/// Estimated space for a 2048 px JPEG and its grid thumbnails.
 pub const DISK_CACHE_PER_PHOTO: u64 = 3 << 19;
 /// The default disk budget for a library of `photos`: [`DISK_CACHE_BYTES`], or room for every
 /// photo's previews ([`DISK_CACHE_PER_PHOTO`]) when that is more.
 pub fn default_disk_cache_bytes(photos: usize) -> u64 {
-    DISK_CACHE_BYTES.max((photos as u64).saturating_mul(DISK_CACHE_PER_PHOTO))
+    disk_cache_bytes(photos, 0)
+}
+
+/// Additional space for one view larger than the standard preview, by pixel count.
+pub(crate) fn preview_extra_bytes(edge: usize) -> u64 {
+    let edge = edge.clamp(2048, 8192) as u64;
+    DISK_CACHE_PER_PHOTO * (edge * edge - 2048 * 2048) / (2048 * 2048)
+}
+
+/// Count a large selection only once. Apply the minimum after adding the allowance
+/// for its previews, so a small library on a large display keeps the same floor.
+pub(crate) fn disk_cache_bytes(photos: usize, extra: u64) -> u64 {
+    let photos = photos as u64;
+    let extra = extra.min(photos.saturating_mul(preview_extra_bytes(8192)));
+    DISK_CACHE_BYTES.max(photos.saturating_mul(DISK_CACHE_PER_PHOTO).saturating_add(extra))
 }
 /// A cached view render this much smaller than asked for still serves the loupe (rounding: a
 /// fit of the same frame into a box one pixel different).
@@ -328,7 +340,7 @@ pub enum SourceRef {
         loader: Option<FileLoader>,
         /// The photo's smart preview, used when the original can't be read (offline drive). The
         /// UI thread never checks whether the original is there; the render worker finds out.
-        fallback: Option<std::path::PathBuf>,
+        fallback: Option<crate::smart::PreviewPath>,
         /// The photo has a cached denoised picture: load it with the plain one (see [`PairLoader`]).
         denoise: Option<(DenoiseSpec, PairLoader)>,
         /// The photo's imported camera profile (id and profile): its raw file is developed with it.
@@ -342,7 +354,9 @@ pub enum SourceRef {
     },
     /// A smart preview standing in for a missing original.
     Smart {
-        path: std::path::PathBuf,
+        path: crate::smart::PreviewPath,
+        /// A single synchronous job keeps validated pixels if the proxy is unlinked before it runs.
+        decoded: Option<Box<DecodedSource>>,
     },
 }
 
@@ -351,6 +365,7 @@ impl SourceRef {
         self.load_source().map(|s| s.image)
     }
 
+    /// Resolve this reference to pixels and decoder facts, trying a compatible proxy when its original cannot be read.
     pub fn load_source(&self) -> Result<DecodedSource, String> {
         let image = match self {
             SourceRef::Loaded(a) => return Ok((**a).clone()),
@@ -420,14 +435,14 @@ impl SourceRef {
                 // An offline original renders from its smart preview (no decoder facts: header ones).
                 return match (r, fallback) {
                     #[cfg(not(target_arch = "wasm32"))]
-                    (Err(e), Some(sp)) if denoise.as_ref().is_none_or(|(spec, _)| spec.make.is_none()) && crate::smart::is_valid(sp) => {
-                        crate::smart::load(sp).map_err(|e2| format!("{e}; smart preview: {e2}"))
+                    (Err(e), Some(sp)) if denoise.as_ref().is_none_or(|(spec, _)| spec.make.is_none()) && sp.any_file_exists() => {
+                        sp.load().map_err(|e2| format!("{e}; smart preview: {e2}"))
                     }
                     (r, _) => r,
                 };
             }
             #[cfg(not(target_arch = "wasm32"))]
-            SourceRef::Smart { path } => return crate::smart::load(path),
+            SourceRef::Smart { path, decoded } => return decoded.as_deref().cloned().map_or_else(|| path.load(), Ok),
             #[cfg(target_arch = "wasm32")]
             SourceRef::Smart { .. } => return Err("smart previews are not available here".into()),
         };

@@ -31,6 +31,13 @@ pub enum SecondView {
     Survey,
 }
 
+impl ViewMode {
+    /// Photo Grid or Square Grid.
+    pub fn is_grid(self) -> bool {
+        matches!(self, ViewMode::PhotoGrid | ViewMode::SquareGrid)
+    }
+}
+
 /// The right-hand tool/panel shown next to the tool strip.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

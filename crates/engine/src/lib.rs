@@ -282,8 +282,24 @@ pub struct UndoEntry {
     pub(crate) stem_shares: rename::StemShares,
     /// Session-only selection displaced by removing photos from the displayed album.
     album_selection: Option<Box<(lightcraft_catalog::AlbumId, Selection)>>,
+    /// The session's sort the step changed along with the catalog ([`SortSwap`]): a drag in another sort
+    /// switches the view to Custom Order, and undoing it brings the sort shown before back (issue #6373).
+    pub(crate) sort: Option<SortSwap>,
     /// The file bytes changed in a verified lossless DNG conversion, but its sensor data was kept.
     pub(crate) preserve_faces: Option<Arc<ConversionHashes>>,
+}
+
+/// A sort an undo or redo step puts back: `to`, while the session is still in the `from` the step left it in
+/// (a sort chosen since is the person's, and stays). It goes by the sort's value: a sort chosen since that is
+/// that same `from` again (Custom Order chosen again after a move switched to it) is put back too, so undoing
+/// the move shows the album as before it rather than in a Custom Order with no saved order. The sort is one
+/// value for the whole session, so it is put back only while `album`, the one the move was made in, is still
+/// the one shown.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SortSwap {
+    pub(crate) album: lightcraft_catalog::AlbumId,
+    pub(crate) from: lightcraft_catalog::Sort,
+    pub(crate) to: lightcraft_catalog::Sort,
 }
 
 /// The one photo an undo step changes, when it changes exactly one through its edit, rating, flag,
@@ -758,7 +774,7 @@ pub struct Session {
     /// The long edge (px) the loupe renders at on this screen, as the frontend last said
     /// (0: not known). Standard previews are built at least this big, so the loupe can use them.
     pub loupe_edge: usize,
-    /// Builds that ended and were replaced by the next one before a frontend announced them
+    /// Builds that were replaced before a frontend announced them, including builds still draining
     /// ([`Session::take_unreported_builds`]).
     unreported_builds: Vec<std::sync::Arc<cmd::previews::PreviewBuild>>,
     /// Develop defaults applied on import (persisted in prefs.json).
@@ -1027,20 +1043,27 @@ impl Session {
         }
     }
 
-    /// A build that ended is replaced by the next one before a frontend announced it: keep it (at most 16; the oldest
-    /// goes first) for [`Session::take_unreported_builds`].
+    /// Keep the 16 newest displaced builds in each state, finished and draining.
     pub(crate) fn keep_unreported_build(&mut self, build: std::sync::Arc<cmd::previews::PreviewBuild>) {
         const KEEP: usize = 16;
-        if self.unreported_builds.len() >= KEEP {
-            self.unreported_builds.remove(0);
-        }
         self.unreported_builds.push(build);
+        let mut finished_slots = KEEP;
+        let mut draining_slots = KEEP;
+        for index in (0..self.unreported_builds.len()).rev() {
+            let finished = self.unreported_builds[index].finished.load(std::sync::atomic::Ordering::Acquire);
+            let remaining = if finished { &mut finished_slots } else { &mut draining_slots };
+            if *remaining == 0 {
+                self.unreported_builds.remove(index);
+            } else {
+                *remaining -= 1;
+            }
+        }
     }
 
-    /// The builds that ended and were replaced before a frontend announced them, oldest first, once. The frontend
-    /// announces each (and sets its `reported`) like the current build's end.
+    /// Take finished displaced builds once, in queue order. Builds still draining stay queued. The frontend announces
+    /// each (and sets its `reported`) like the current build's end.
     pub fn take_unreported_builds(&mut self) -> Vec<std::sync::Arc<cmd::previews::PreviewBuild>> {
-        std::mem::take(&mut self.unreported_builds)
+        self.unreported_builds.extract_if(.., |build| build.finished.load(std::sync::atomic::Ordering::Acquire)).collect()
     }
 
     /// Start the tasks waiting in line whose lane is free ([`crate::activity`]), each by running the command it was
@@ -1265,6 +1288,7 @@ impl Session {
             retry_sidecars: Vec::new(),
             stem_shares: rename::StemShares::new(),
             album_selection,
+            sort: None,
             preserve_faces,
         });
         self.commits = self.commits.wrapping_add(1);
@@ -1425,11 +1449,23 @@ impl Session {
                     .map_err(|_| EngineError::Other("Duplicate cleanup is in progress. Try again when it finishes.".into()))?,
             )
         };
-        // (a batch that was only partly taken back changed the catalog all the same: what hangs on its photos goes too)
-        let applied = apply(&mut self.catalog, op);
-        if applied.is_err() && !matches!(applied, Err(CatalogError::PartlyApplied { .. })) {
-            return applied.map_err(Into::into);
-        }
+        let applied = {
+            // Hold the discard lock through the catalog change and its retention updates.
+            #[cfg(not(target_arch = "wasm32"))]
+            let retention = self.preview_build.as_ref().filter(|b| b.running()).and_then(|b| b.discard_retention.as_ref());
+            #[cfg(not(target_arch = "wasm32"))]
+            let discard = retention.filter(|_| !invalidated.is_empty()).map(|r| cmd::previews::DiscardRetention::for_edit(r)).transpose()?;
+            let applied = apply(&mut self.catalog, op);
+            // A partially applied batch changed the catalog, so refresh its retention and caches too.
+            if applied.is_err() && !matches!(applied, Err(CatalogError::PartlyApplied { .. })) {
+                return applied.map_err(Into::into);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(mut retention) = discard {
+                retention.refresh(&self.catalog, invalidated.iter().map(|&(id, _)| id));
+            }
+            applied
+        };
         for id in ownership {
             let path = self.catalog.photo(id).and_then(|p| match &p.source {
                 lightcraft_catalog::Source::File { path } => Some(path.to_owned()),
@@ -1568,16 +1604,18 @@ impl Session {
     }
 
     /// Fold the last `n` undo steps into one, labelled `label` (commands that commit step by step because each op
-    /// depends on the state the previous one left). They stay apart when one of them moved a folder or was applied in
-    /// part, or when the files they moved can't each be moved back by one move as undoing them one by one would
-    /// ([`Session::merged_stem_shares`]).
+    /// depends on the state the previous one left). They stay apart when one of them moved a folder, was applied in
+    /// part or switched the sort ([`UndoEntry::sort`]: a merged step has no one sort to put back), or when the files
+    /// they moved can't each be moved back by one move as undoing them one by one would ([`Session::merged_stem_shares`]).
     pub fn merge_undo(&mut self, n: usize, label: &str) {
         if n < 2 || n > self.undo.len() {
             return;
         }
         let Some(entries) = self.undo.get(self.undo.len() - n..) else { return };
-        // Folder moves, partially applied file steps and lossless conversions stay on their own.
-        if entries.iter().any(|e| e.folder.is_some() || !e.retry_inverse.is_empty() || !e.retry_sidecars.is_empty() || e.preserve_faces.is_some()) {
+        // Folder moves, partially applied file steps, lossless conversions and sort switches stay on their own.
+        if entries.iter().any(|e| {
+            e.folder.is_some() || !e.retry_inverse.is_empty() || !e.retry_sidecars.is_empty() || e.preserve_faces.is_some() || e.sort.is_some()
+        }) {
             return;
         }
         let Some(stem_shares) = self.merged_stem_shares(&rename::RealFs, entries) else { return };
@@ -1591,6 +1629,7 @@ impl Session {
             retry_sidecars: Vec::new(),
             stem_shares,
             album_selection: None,
+            sort: None,
             preserve_faces: None,
         });
     }
@@ -1759,6 +1798,7 @@ impl Session {
             }
         };
         let album_selection = self.follow_album_change(album_order, e.album_selection);
+        let sort = self.put_back_sort(e.sort);
         self.show_undone(&e.op);
         self.reconcile_view();
         self.forget_stale_subject_requests();
@@ -1771,6 +1811,7 @@ impl Session {
             retry_sidecars: Vec::new(),
             stem_shares: std::mem::take(&mut e.stem_shares),
             album_selection,
+            sort,
             preserve_faces: e.preserve_faces.clone(),
         });
         Ok(e.label)
@@ -1799,6 +1840,7 @@ impl Session {
             retry_sidecars: Vec::new(),
             stem_shares: e.stem_shares.clone(),
             album_selection: None,
+            sort: None,
             preserve_faces: e.preserve_faces.clone(),
         })
     }
@@ -1865,6 +1907,7 @@ impl Session {
             }
         };
         let album_selection = self.follow_album_change(album_order, e.album_selection);
+        let sort = self.put_back_sort(e.sort);
         // (a drag still open takes the redone edit as its start, as a committed one: its end must not put the
         // white balance from before the redo back)
         self.follow_edit_in_interaction(&e.op);
@@ -1880,9 +1923,18 @@ impl Session {
             retry_sidecars: Vec::new(),
             stem_shares: std::mem::take(&mut e.stem_shares),
             album_selection,
+            sort,
             preserve_faces: e.preserve_faces.clone(),
         });
         Ok(e.label)
+    }
+
+    /// Puts back the sort an undo or redo step `swap` carries, if the session is still in the one the step left
+    /// it in and the album the step was made in is still the one shown; returns what the opposite step puts back.
+    fn put_back_sort(&mut self, swap: Option<SortSwap>) -> Option<SortSwap> {
+        let swap = swap.filter(|w| self.sort == w.from && self.custom_order_album() == Some(w.album))?;
+        self.sort = swap.to;
+        Some(SortSwap { album: swap.album, from: swap.to, to: swap.from })
     }
 
     /// After an undo or redo that changed one photo (its edit, rating, flag, label, metadata or

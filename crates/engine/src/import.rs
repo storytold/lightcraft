@@ -64,6 +64,8 @@ pub use files::{
 pub(crate) use files::{expand_noting, probe_all, probe_paths, probe_with};
 #[cfg(test)]
 use job::PreparedItem;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use job::with_verified_source;
 pub(crate) use job::{CopyOutput, RestoreCheck, RestoreStamp, check_dng_redo, copy_path_stamp, restore_stamp};
 pub use job::{ImportJob, Prepared, backup_folder_error, backup_refusal, candidate_thumb_key, import, import_with};
 pub use naming::{IMPORT_TOKENS, file_name, import_tag, uses_event};

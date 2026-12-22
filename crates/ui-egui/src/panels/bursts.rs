@@ -92,6 +92,7 @@ type Drop = Option<(Target, Option<Rect>)>;
 
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     egui::ScrollArea::vertical().id_salt("bursts-scroll").auto_shrink([false, false]).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         super::left::drag_auto_scroll(app, ui);
@@ -106,7 +107,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         } else {
             "Drag a photo to its place: the first of a burst is its pick. Drag one into another burst, or a burst by its title onto another to merge them."
         };
-        egui::Frame::NONE.inner_margin(egui::Margin { left: INSET as i8, right: INSET as i8, top: 0, bottom: 10 }).show(ui, |ui| {
+        egui::Frame::NONE.inner_margin(egui::Margin { left: INSET as i8, right: INSET as i8, top: 0, bottom: gap.item as i8 }).show(ui, |ui| {
             ui.set_width(width - 2.0 * INSET);
             ui.label(egui::RichText::new(crate::i18n::tr(explain)).color(t.text_dim).font(Tokens::role(ui, TypeRole::Label)));
         });
@@ -122,7 +123,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         {
             drop_on(app, ui, &shown, &ids, tgt, mark);
         }
-        ui.add_space(12.0);
+        ui.add_space(gap.section);
     });
 }
 
@@ -213,7 +214,7 @@ fn burst_title(
 /// The drop places for a new burst and for none. Sets `target` when a drag is over one.
 fn drop_zones(ui: &mut egui::Ui, t: &Tokens, pointer: Option<egui::Pos2>, dragging: bool, target: &mut Drop) {
     let width = ui.available_width();
-    ui.add_space(8.0);
+    ui.add_space(craft::ui::runtime::env::Env::of(ui).tokens.space.gap.item);
     for (key, label, tgt) in [("burst:new", "New burst", Target::New), ("burst:none", "Not in a burst", Target::Nowhere)] {
         let (row, _) = ui.allocate_exact_size(vec2(width, 40.0), Sense::hover());
         let zone = row.shrink2(vec2(INSET, 4.0));
@@ -245,7 +246,7 @@ fn photo_cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect) 
     // Any thumbnail will do at this size: one is asked for only when there is none, so the grid's
     // larger ones are never asked again at this size (and back) every frame. Above the grid's own
     // priorities: a member hidden in a collapsed stack isn't in the grid, which evicts the rest.
-    app.renderer.thumbs_in_use.insert(id);
+    app.renderer.thumb_asked(id);
     if app.renderer.thumb(id).is_none() && !app.renderer.is_pending(crate::render::Slot::Thumb(id)) {
         let px = (CELL * ui.ctx().pixels_per_point()).ceil() as usize;
         super::grid::request_thumb(app, id, px, 12);
