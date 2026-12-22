@@ -779,7 +779,7 @@ fn candidate_cell(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDial
     }
     // checkbox
     let cb = Rect::from_min_size(img.min + vec2(6.0, 6.0), vec2(16.0, 16.0));
-    p.rect(cb, 3.0, if on { t.accent } else { t.shade(150) }, Stroke::new(1.0, t.photo_text_dim), StrokeKind::Inside);
+    p.rect(cb, 3.0, if on { t.accent } else { t.shade(150) }, Stroke::new(1.0, t.photo_text), StrokeKind::Inside);
     if on {
         p.line_segment([cb.left_center() + vec2(3.5, 0.5), cb.center_bottom() + vec2(-1.0, -4.0)], Stroke::new(2.0, t.on_accent));
         p.line_segment([cb.center_bottom() + vec2(-1.0, -4.0), cb.right_top() + vec2(-3.5, 4.0)], Stroke::new(2.0, t.on_accent));

@@ -186,7 +186,7 @@ pub(crate) fn histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId)
                 "hdrHistogramInfo",
                 info,
                 crate::panels::detail::host::Target::new(crate::i18n::tr("About the HDR histogram")).tooltip(crate::i18n::tr(
-                    "Left: the standard (SDR) range up to SDR white. Right: the HDR range, one band per stop above SDR white (the orange line: the HDR headroom). With Visualize HDR range on, the bands take its colours.",
+                    "Left: the standard (SDR) range up to SDR white. Right: the HDR range, one band per stop above SDR white (the marked line: the HDR headroom). With Visualize HDR range on, the bands take its colours.",
                 )),
             );
         }

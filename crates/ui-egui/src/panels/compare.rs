@@ -751,7 +751,7 @@ fn show_survey(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 super::detail::host::Target::new(crate::i18n::tr("Remove from survey")).tooltip(crate::i18n::tr("Remove from survey")),
             );
             ui.painter().circle_filled(xr.center(), 10.0, t.shade(if xresp.hovered() { 230 } else { 160 }));
-            paint(ui.painter(), xr.shrink(4.0), Icon::Close, t.text);
+            paint(ui.painter(), xr.shrink(4.0), Icon::Close, t.photo_text);
             if xresp.clicked() {
                 let _ = app.run("library.select", json!({"ids": [id.0], "mode": "toggle"}));
             }
