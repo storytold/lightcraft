@@ -120,6 +120,15 @@ fn remapped_copy_and_the_edit_menu_copy_all_but_previous_uses_the_checklist() {
     check_paste(&mut h, false);
     let r = h.request("ui.menu.invoke", json!({"command": "develop.copy"}), T);
     assert_eq!(r["ok"], true, "{r}");
+    check_paste(&mut h, false);
+
+    // Replaying the actual Edit menu item includes its explicit Copy All parameters.
+    let tree = h.request("ui.menu.tree", json!({}), T);
+    let edit = tree["result"].as_array().unwrap().iter().find(|menu| menu["label"] == "Edit").unwrap();
+    let copy = edit["children"].as_array().unwrap().iter().find(|item| item["id"] == "develop.copy").unwrap();
+    let r = h.request("ui.menu.invoke", json!({"command": copy["id"], "params": copy["params"]}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["result"]["groups"], json!(lightcraft_develop::SettingsGroup::ALL));
     check_paste(&mut h, true);
     exec(&mut h, "library.select", json!({"ids": [ids[1]]}));
     key(&mut h, json!({"key": "V", "cmd": true, "alt": true}));

@@ -1325,7 +1325,7 @@ fn fire_command(app: &mut LightcraftApp, ctx: &egui::Context, f: &str, rotate_fi
         return;
     }
     if f == "develop.copy" {
-        let _ = crate::menubar::run_item(app, f, Value::Null);
+        let _ = app.run(f, crate::menubar::copy_all_params());
         return;
     }
     if matches!(f, "library.up" | "library.down") {

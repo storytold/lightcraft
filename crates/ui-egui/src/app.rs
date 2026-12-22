@@ -659,7 +659,7 @@ impl LightcraftApp {
                         names.join(", ")
                     )
                 }),
-                "develop.copy" if params["all"] == true => {
+                "develop.copy" if params["groups"] == "all" => {
                     Some(i18n::tr("All edit settings copied. Pasting will replace existing masks.").to_string())
                 }
                 "library.compact" => Some(format!("✓ {}", i18n::tr("Optimize Library"))),

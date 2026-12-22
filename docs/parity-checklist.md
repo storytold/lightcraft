@@ -358,7 +358,7 @@ differences and missing bindings are in [ui-parity.md](ui-parity.md#shortcuts).
 
 | Id | Feature | Tier | Status | Evidence | Missing / notes |
 |---|---|---|---|---|---|
-| LR-SYNC-COPY | Copy edit settings | P0 | ✅ | `cmd:develop.copy` | ⌘C or Ctrl+C copies all edit groups once (`all: true`), including masks and crop. The bottom bar and Paste from Previous reuse the saved checklist. |
+| LR-SYNC-COPY | Copy edit settings | P0 | ✅ | `cmd:develop.copy` | ⌘C or Ctrl+C copies all edit groups once (`{"groups":"all"}`), including masks and crop. The bottom bar, plain Copy through either control method and Paste from Previous reuse the saved checklist. |
 | LR-SYNC-CHOOSE | Choose settings to copy | P0 | ✅ | `cmd:dialog.copySettings` | groups are coarser than per-slider |
 | LR-SYNC-PASTE | Paste to selection | P0 | ✅ | `cmd:develop.paste`, `cmd:dialog.pasteSettings` | choose copied groups at paste time; included Object/Describe masks recomputed per destination with SAM 3, asynchronously in the app; successive clicks queue captured targets/settings in order, with independent Activity cancellation and one undo step per click; cancellation removes the operation on the next poll without waiting for a worker reply; failures/cancel leave that whole paste unapplied |
 | LR-SYNC-SYNCBTN | Sync active → selected | P1 | ✅ | `cmd:develop.sync` | |

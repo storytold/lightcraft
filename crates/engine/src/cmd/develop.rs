@@ -1670,21 +1670,22 @@ pub fn specs() -> Vec<CommandSpec> {
             "Copy Edit Settings",
             ["Edit"],
             Some("Cmd+C"),
-            "{groups?: [settingsGroup] | all?: bool} → {groups} — remember these groups or reuse the saved selection. all copies every group once.",
+            r#"{groups?: [settingsGroup] | "all"} → {groups} — a list saves the selection, omission reuses it, and "all" copies every group once without changing the selection."#,
             has_active,
             |s, p| {
                 let c = "develop.copy";
                 let id = active(s, c)?;
-                match (p.get("all"), groups_param(p, c)?) {
-                    (Some(Value::Bool(true)), None) => s.copy_groups = SettingsGroup::ALL.to_vec(),
-                    (Some(Value::Bool(true)), Some(_)) => return Err(bad(c, "choose either all or groups")),
-                    (None | Some(Value::Bool(false) | Value::Null), groups) => {
-                        if let Some(g) = groups {
-                            s.chosen_copy_groups = g;
-                        }
-                        s.copy_groups.clone_from(&s.chosen_copy_groups);
+                // Older engines reject a non-list `groups` value but silently ignore a new flag.
+                if p.get("all").is_some() {
+                    return Err(bad(c, r#"use "groups": "all" to copy every group once"#));
+                }
+                if p["groups"] == "all" {
+                    s.copy_groups = SettingsGroup::ALL.to_vec();
+                } else {
+                    if let Some(groups) = groups_param(p, c)? {
+                        s.chosen_copy_groups = groups;
                     }
-                    _ => return Err(bad(c, "all must be a boolean")),
+                    s.copy_groups.clone_from(&s.chosen_copy_groups);
                 }
                 let d = s.develop_of(id).unwrap_or_default();
                 s.clipboard = Some(lightcraft_develop::extract_groups(&d, &s.copy_groups));

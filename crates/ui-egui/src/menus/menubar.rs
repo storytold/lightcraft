@@ -1098,6 +1098,11 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
     })
 }
 
+/// Copy All is a parameterized action. Plain `develop.copy` reuses the checklist.
+pub(crate) fn copy_all_params() -> Value {
+    json!({"groups": "all"})
+}
+
 /// Resolve a live menu row, including contextual keys and borrowed grid-cycle hints.
 fn node(app: &LightcraftApp, e: &MenuEntry) -> MenuNode {
     // Shift+P picks and advances in Library; don't advertise it on Presets in those views.
@@ -1114,7 +1119,8 @@ fn node(app: &LightcraftApp, e: &MenuEntry) -> MenuNode {
         _ if shortcut.is_some_and(|sc| crate::shortcuts::map_view_takes(app, &e.id, sc)) => None,
         _ => shortcut,
     };
-    item(&e.id, Value::Null, live_label(app, &e.id, &e.label), shortcut, e.enabled, checked(app, &e.id))
+    let params = if e.id == "develop.copy" { copy_all_params() } else { Value::Null };
+    item(&e.id, params, live_label(app, &e.id, &e.label), shortcut, e.enabled, checked(app, &e.id))
 }
 
 /// Drop leading, trailing and doubled separators (also inside submenus) and empty submenus.
@@ -1240,11 +1246,6 @@ pub fn menu_bar(app: &LightcraftApp) -> Vec<(String, Vec<MenuNode>)> {
 /// Compare/Survey; Auto Advance moves on).
 pub fn run_item(app: &mut LightcraftApp, id: &str, params: Value) -> Result<Value, String> {
     let mut params = if params.is_null() { json!({}) } else { params };
-    // Keep the command id (and its saved shortcut) while leaving the bottom bar's
-    // unparameterized copy and the checklist's explicit groups alone.
-    if id == "develop.copy" && params.as_object().is_some_and(serde_json::Map::is_empty) {
-        params = json!({"all": true});
-    }
     let culling_cmd = matches!(
         id,
         "photo.rate"
