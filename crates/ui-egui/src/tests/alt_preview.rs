@@ -147,10 +147,8 @@ fn is_grey(c: [u8; 3]) -> bool {
 #[test]
 fn alt_during_a_colour_mixer_drag_greys_everything_outside_that_colours_band() {
     for (group, band) in [("hue", "orange"), ("sat", "orange"), ("lum", "orange"), ("hue", "blue")] {
-        let dir = std::env::temp_dir().join(format!("lc-alt-mixer-{group}-{band}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let app = LightcraftApp::new(two_colour_photo(&dir), Services { png: None, ..Default::default() });
+        let dir = tempfile::tempdir().unwrap();
+        let app = LightcraftApp::new(two_colour_photo(dir.path()), Services { png: None, ..Default::default() });
         let mut h = Headless::new(app, [1300.0, 2600.0], 1.0);
         let r = h.request("ui.set", json!({"view": "detail", "right": "edit"}), T);
         assert_eq!(r["ok"], true, "{r}");
@@ -175,13 +173,16 @@ fn alt_during_a_colour_mixer_drag_greys_everything_outside_that_colours_band() {
         };
         // a plain drag, button held: the photo as usual (the other colour is untouched by this band's edit)
         let from = track.center();
+        let drag_step = egui::vec2(-6.0, 0.0);
         h.app.synthetic.push(Event::PointerMoved(from));
         h.app.synthetic.push(Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
         for i in 1..=8 {
-            h.app.synthetic.push(Event::PointerMoved(from + egui::vec2(6.0 * i as f32, 0.0)));
+            h.app.synthetic.push(Event::PointerMoved(from + drag_step * i as f32));
         }
         h.settle(SETTLE);
         assert_eq!(h.app.ui.dragging_control.as_deref(), Some(control.as_str()), "{control}: the drag is on");
+        let edited = pick(&h, keep);
+        assert!((0..3).any(|c| edited[c].abs_diff(photo[keep][c]) > 4), "{control}: the drag changes the patch: {edited:?} vs {:?}", photo[keep]);
         assert!(!is_grey(pick(&h, away)), "{control}: no preview without Alt: {:?}", pick(&h, away));
         // Alt pressed mid-drag: the band's own colour stays, the other colour goes grey
         h.app.synthetic.push(Event::ModifiersChanged(Modifiers::ALT));
@@ -194,9 +195,11 @@ fn alt_during_a_colour_mixer_drag_greys_everything_outside_that_colours_band() {
         // Alt released: the photo again, the drag still on
         h.app.synthetic.push(Event::ModifiersChanged(Modifiers::NONE));
         h.settle(SETTLE);
+        assert_eq!(h.app.ui.dragging_control.as_deref(), Some(control.as_str()), "{control}: the drag is still on after Alt release");
+        assert_eq!(pick(&h, keep), edited, "{control}: the edited patch is back");
         assert!(!is_grey(pick(&h, away)), "{control}: the photo is back: {:?}", pick(&h, away));
         h.app.synthetic.push(Event::PointerButton {
-            pos: from + egui::vec2(48.0, 0.0),
+            pos: from + drag_step * 8.0,
             button: PointerButton::Primary,
             pressed: false,
             modifiers: Modifiers::NONE,
@@ -207,7 +210,5 @@ fn alt_during_a_colour_mixer_drag_greys_everything_outside_that_colours_band() {
         let d = h.app.session.develop_of(id).expect("develop");
         let moved = lightcraft_develop::controls::get(&d, &control).expect("control");
         assert!(moved != 0.0, "{control}: the drag itself still moved the slider: {moved}");
-        drop(h);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
