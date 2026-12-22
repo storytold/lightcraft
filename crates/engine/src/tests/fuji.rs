@@ -26,7 +26,7 @@ fn i32_inline(tag: u16, v: i32) -> [u8; 12] {
     inline(tag, 9, 1, v.to_le_bytes())
 }
 
-fn sample_raf() -> Vec<u8> {
+fn recipe_ifd() -> IfdBuilder {
     let mut entries = vec![
         inline(0x100a, 9, 2, [0, 0, 0, 0]),
         i32_inline(0x1040, -32),
@@ -54,7 +54,11 @@ fn sample_raf() -> Vec<u8> {
     let mut ifd0 = IfdBuilder::new();
     ifd0.set(tags::MAKE, Value::Ascii("FUJIFILM".into()));
     ifd0.set_child(tags::EXIF_IFD, exif);
-    let tiff = TiffWriter::new(ByteOrder::Little, false).write(&[ifd0]).unwrap();
+    ifd0
+}
+
+fn sample_raf() -> Vec<u8> {
+    let tiff = TiffWriter::new(ByteOrder::Little, false).write(&[recipe_ifd()]).unwrap();
     let mut payload = b"Exif\0\0".to_vec();
     payload.extend_from_slice(&tiff);
     let len = (payload.len() + 2) as u16;
@@ -78,6 +82,22 @@ fn add(s: &mut Session, path: &str, name: &str) -> u64 {
         .apply(Op::AddPhoto { photo: Box::new(Photo::new(id, Source::File { path: path.to_string() }, name, "RAF", 100, 100, "2026-10-12")) })
         .unwrap();
     id.0
+}
+
+#[test]
+fn legacy_dng_without_a_camera_name_reads_the_retained_maker_note() {
+    let dir = super::TestDir::new("fuji-dng");
+    let file = dir.join("legacy.dng");
+    let mut ifd = recipe_ifd();
+    ifd.set(tags::DNG_VERSION, Value::Byte(vec![1, 4, 0, 0]));
+    std::fs::write(&file, TiffWriter::new(ByteOrder::Little, false).write(&[ifd]).unwrap()).unwrap();
+
+    let mut s = Session::new().with_fs();
+    let id = s.catalog.alloc_photo_id();
+    let photo = Photo::new(id, Source::File { path: file.to_string_lossy().into_owned() }, "legacy.dng", "DNG", 100, 100, "");
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    let result = s.execute("photo.fujiRecipe", &json!({"id": id.0})).unwrap();
+    assert!(result["text"].as_str().unwrap().contains("Classic Chrome"));
 }
 
 #[test]
@@ -234,4 +254,63 @@ fn relink_refreshes_recipes_for_family_members_at_the_destination() {
     let ph = s.catalog.photo(id).unwrap();
     assert!(ph.meta.fuji_recipe.is_none() && ph.meta.fuji_recipe_known, "a probed file with no recipe stays empty");
     assert_copies(&s, None, true, "newer");
+}
+
+#[test]
+fn relink_refreshes_source_corrections_for_copies_with_a_recipe() {
+    use lightcraft_catalog::MediaKind;
+    use lightcraft_develop::{EmbeddedLens, LensSource, WbMode};
+
+    let dir = super::TestDir::new("fuji-relink-corrections");
+    let file = dir.join("moved.dng");
+    std::fs::write(&file, b"x").unwrap();
+    let path = file.to_string_lossy().into_owned();
+    let recipe = film("Eterna");
+    let mut s = Session::new();
+    let id = s.catalog.alloc_photo_id();
+    let mut photo = Photo::new(id, Source::File { path: "Z:/old/original.dng".into() }, "original.dng", "DNG", 100, 100, "");
+    photo.kind = MediaKind::Raw;
+    photo.file_size = 1;
+    photo.content_hash = Some("current".into());
+    photo.embedded_lens = Some(Box::default());
+
+    let mut copy = photo.clone();
+    copy.id = s.catalog.alloc_photo_id();
+    copy.copy_of = Some(id);
+    copy.source = Source::File { path: path.clone() };
+    copy.content_hash = Some("old".into());
+    copy.as_shot_wb = Some((4400.0, 7.0));
+    copy.embedded_lens = Some(Box::new(EmbeddedLens { source: LensSource::Database, ..Default::default() }));
+    copy.lens_checked = "replacement-pending:1:queued|1:old".into();
+    copy.meta.title = "Copy title".into();
+    std::sync::Arc::make_mut(&mut copy.develop).wb.mode = WbMode::Custom;
+
+    let mut chosen = copy.clone();
+    chosen.id = s.catalog.alloc_photo_id();
+    chosen.embedded_lens = Some(Box::new(EmbeddedLens { source: LensSource::Chosen, ..Default::default() }));
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    for before in [&copy, &chosen] {
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(before.clone()) }).unwrap();
+    }
+    let probe = probe_with("current", Some(recipe.clone()));
+    s.media.file_probe = Some(std::sync::Arc::new(move |path| {
+        Ok(crate::media::ProbeInfo { kind: MediaKind::Raw, format: "DNG".into(), embedded_lens: Some(EmbeddedLens::default()), ..probe(path)? })
+    }));
+
+    s.execute("photo.relink", &json!({"id": id.0, "path": path})).unwrap();
+    for before in [&copy, &chosen] {
+        let mut expected = before.clone();
+        expected.content_hash = Some("current".into());
+        expected.meta.fuji_recipe = Some(recipe.clone());
+        expected.meta.fuji_recipe_known = true;
+        expected.as_shot_wb = None;
+        expected.lens_checked = "replacement-pending:1:queued".into();
+        if before.id == copy.id {
+            expected.embedded_lens = Some(Box::default());
+        }
+        assert_eq!(s.catalog.photo(before.id).unwrap().as_ref(), &expected);
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(copy.id).unwrap().as_ref(), &copy);
+    assert_eq!(s.catalog.photo(chosen.id).unwrap().as_ref(), &chosen);
 }

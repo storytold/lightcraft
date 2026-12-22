@@ -147,6 +147,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         s.media.file_probe.as_ref().and_then(|_| crate::import::probe_paths(s, std::slice::from_ref(&abs)).pop()).and_then(std::result::Result::ok);
     // Relink moves only the selected photo. Its recipe also belongs to family members already at the destination.
     let root = ph.copy_of.unwrap_or(id);
+    let mut stale_misses = Vec::new();
     for member in s.catalog.photos().filter(|member| {
         member.id != id
             && member.copy_of.unwrap_or(member.id) == root
@@ -159,7 +160,13 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
             && info.meta.fuji_recipe_known
             && (info.meta.fuji_recipe.is_some() || member.meta.fuji_recipe.is_some())
         {
-            ops.extend(convert::content_facts_op(member.id, member, &member.format, info));
+            let lens = convert::lens_ops(member.id, member, info);
+            if convert::file_changed(member, info) || !lens.is_empty() {
+                stale_misses.push(member.id);
+            }
+            ops.extend(convert::content_op(member.id, member, info));
+            ops.extend(convert::reload_wb_op(member, info, &member.meta.camera, true));
+            ops.extend(lens);
         }
         let mut meta = member.meta.clone();
         if relink_recipe(member, &mut meta, probed.as_ref()) {
@@ -211,8 +218,9 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     // Only a verified match keeps the remembered lens miss for the original and its copies.
     // Pending database replacements still need a read at the new path.
     if !confirmed {
-        ops.extend(convert::clear_lens_stamps(&s.catalog, [id]));
+        stale_misses.extend(convert::file_family(&s.catalog, id));
     }
+    ops.extend(convert::clear_lens_misses(&s.catalog, stale_misses));
     let op = match <[Op; 1]>::try_from(ops) {
         Ok([op]) => op,
         Err(ops) => Op::Batch { ops },

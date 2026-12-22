@@ -33,9 +33,10 @@ locally under their supplied development/test permission; none are redistributed
 
 Import and Reload from Disk store the recipe, including known absence. Reload also
 refreshes corrected recipe labels when the file bytes are unchanged. Older
-eligible photos are read on a worker when Info needs them; opening Info does not
-change the library. Cache identity includes the library and file identity. Relink
-and Convert to DNG refresh or invalidate the recipe, and undo restores it. A
+eligible photos, including DNGs with no recorded camera name, are read on a
+worker when Info needs them. Opening Info does not change the library. The cache
+key identifies the library and file. Relink and Convert to DNG refresh or
+invalidate the recipe, and undo restores it. A
 synchronous Find Missing search retains a recipe only after verifying the current
 file hash. A submitted/background search plan invalidates it so whole-file hash
 reads do not block the UI; Info can then read it again on a worker.

@@ -1212,7 +1212,7 @@ impl Journal {
     /// Strip the rebuildable recipe cache from pending log entries while the upgrade is
     /// deferred. The live catalog keeps it for the next snapshot. Older logs can still
     /// save the import and the user's edits, and reopening can read the original again.
-    pub fn omit_deferred_recipes(&self, ops: &mut [Op]) {
+    pub fn omit_deferred_recipes(&mut self, ops: &mut [Op]) {
         if self.behind.is_none_or(|version| version >= FUJI_RECIPE_FORMAT_VERSION) {
             return;
         }
@@ -1227,6 +1227,19 @@ impl Journal {
                 }
                 _ => continue,
             };
+            if !has_fuji_recipe_metadata(meta) {
+                continue;
+            }
+            // A SetMeta in the tail replaces the entire snapshot value. Resolve an
+            // in-flight upgrade before choosing which format to write for this edit.
+            if self.snapshot_running() {
+                if let Err(e) = self.wait() {
+                    log::warn!("catalog: finishing the deferred upgrade before an edit: {e}");
+                }
+                if self.behind.is_none() {
+                    return;
+                }
+            }
             meta.fuji_recipe = None;
             meta.fuji_recipe_known = false;
         }

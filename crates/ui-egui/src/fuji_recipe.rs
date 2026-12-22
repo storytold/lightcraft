@@ -78,17 +78,9 @@ pub(crate) struct Recipes {
 impl Recipes {
     /// A relink may replace a file cached under several paths or hashes.
     pub(crate) fn forget_paths(&mut self, library: u64, paths: &HashSet<&str>) {
-        self.forget_matching(|key| key.library == library && paths.contains(key.path.as_str()));
-    }
-
-    /// A found file may have been cached on an earlier visit to its destination.
-    pub(crate) fn forget(&mut self, key: &RecipeKey) {
-        self.forget_matching(|old| old == key);
-    }
-
-    fn forget_matching(&mut self, matches: impl Fn(&RecipeKey) -> bool) {
+        let matches = |key: &RecipeKey| key.library == library && paths.contains(key.path.as_str());
         self.entries.retain(|(key, _)| !matches(key));
-        if self.wanted.as_ref().is_some_and(&matches) {
+        if self.wanted.as_ref().is_some_and(matches) {
             self.wanted = None;
         }
         if self.inflight.as_ref().is_some_and(matches) {
@@ -318,8 +310,12 @@ mod tests {
     }
 
     #[test]
-    fn a_nikon_raw_is_not_queued_and_a_failure_waits_before_retrying() {
+    fn legacy_files_are_checked_unless_the_camera_rules_them_out_and_failures_back_off() {
         let mut cache = Recipes::default();
+        let mut dng = photo(6, "C:/legacy.DNG", "DNG");
+        assert!(matches!(cache.plan(1, &dng, 0.0), Plan::Start(_)));
+        dng.meta.camera = "NIKON Z 9".into();
+        assert_eq!(cache.plan(1, &dng, 0.0), Plan::Hidden);
         let mut nikon = photo(3, "C:/DSC_0001.NEF", "NEF");
         nikon.meta.camera = "NIKON Z 9".into();
         assert!(matches!(cache.plan(1, &nikon, 0.0), Plan::Hidden));
@@ -411,13 +407,13 @@ mod tests {
         let kb = key(1, &busy);
         assert!(cache.reserve(&kb));
         assert!(matches!(cache.plan(1, &waiting, 0.0), Plan::Wait));
-        cache.forget(&key(1, &photo(3, "C:/other.jpg", "JPEG")));
+        cache.forget_paths(1, &HashSet::from(["C:/other.jpg"]));
         let next = cache.finish(&kb, Ok(Some(recipe("Acros"))), 1, 1.0).expect("another file stays queued");
         assert_eq!(next, key(1, &waiting));
 
         assert!(cache.reserve(&kb));
         assert!(matches!(cache.plan(1, &waiting, 2.0), Plan::Wait));
-        cache.forget(&key(1, &waiting));
+        cache.forget_paths(1, &HashSet::from(["C:/waiting.jpg"]));
         assert!(cache.finish(&kb, Ok(Some(recipe("Acros"))), 1, 3.0).is_none(), "a relinked file must not restart from the old queue");
     }
 
@@ -431,8 +427,12 @@ mod tests {
         let destination = key(library, &photo(1, "found.jpg", "JPEG"));
         assert!(app.recipes.reserve(&destination));
         app.recipes.finish(&destination, Ok(Some(recipe("Acros"))), library, 0.0);
+        let busy = key(library, &photo(2, "busy.jpg", "JPEG"));
+        assert!(app.recipes.reserve(&busy));
+        assert_eq!(app.recipes.plan(library, app.session.catalog.photo(id).unwrap(), 0.0), Plan::Wait);
         let plan = serde_json::json!({"found": [{"id": id.0, "from": "old.jpg", "to": "found.jpg"}]});
         app.run("library.findMissing", plan).unwrap();
+        assert!(app.recipes.finish(&busy, Ok(None), library, 1.0).is_none());
         let found = app.session.catalog.photo(id).unwrap();
         assert!(matches!(app.recipes.plan(library, found, 1.0), Plan::Start(k) if k == destination));
     }

@@ -554,20 +554,13 @@ impl LightcraftApp {
                     .collect();
                 self.recipes.forget_paths(library, &paths);
             }
-            // A found file may have been cached on an earlier visit to its destination.
+            // A queued read can still point to the missing file. Drop both paths,
+            // including entries cached under a different hash on an earlier visit.
             if matches!(id, "library.findMissing" | "library.findMissingOnOtherDrives")
                 && let Some(found) = r.as_ref().unwrap_or(&params).get("found").and_then(Value::as_array)
             {
-                for id in found.iter().filter_map(|f| f.get("id")?.as_u64()) {
-                    if let Some(key) = self
-                        .session
-                        .catalog
-                        .photo(lightcraft_catalog::PhotoId(id))
-                        .and_then(|photo| crate::fuji_recipe::RecipeKey::from_photo(library, photo))
-                    {
-                        self.recipes.forget(&key);
-                    }
-                }
+                let paths = found.iter().flat_map(|hit| ["from", "to"].map(|field| hit.get(field).and_then(Value::as_str))).flatten().collect();
+                self.recipes.forget_paths(library, &paths);
             }
         }
         self.after_command(id, &params, &r);
