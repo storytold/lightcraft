@@ -2232,7 +2232,7 @@ fn a_step_takes_over_the_camera_preview_made_ahead() {
     };
     let ahead_of = |r: &Renderer, id: u64| r.textures.iter().any(|(s, t)| matches!(s, Slot::QuickAhead(_)) && t.photo == PhotoId(id));
     let jobs = vec![job(&mut app, 2), job(&mut app, 3)];
-    app.renderer.look_ahead(jobs, 96);
+    app.renderer.look_ahead_uncosted(jobs, 96);
     wait(&mut app, &|r| ahead_of(r, 2) && ahead_of(r, 3));
     // the step to photo 2: its stand-in is the loupe's at once, nothing is made again
     let q = job(&mut app, 2);
@@ -2243,7 +2243,7 @@ fn a_step_takes_over_the_camera_preview_made_ahead() {
     // the next look-ahead (3 and 4): 3 keeps its slot and is not made again
     let held = gate.lock().unwrap();
     let jobs = vec![job(&mut app, 3), job(&mut app, 4)];
-    app.renderer.look_ahead(jobs, 96);
+    app.renderer.look_ahead_uncosted(jobs, 96);
     assert!(ahead_of(&app.renderer, 3), "a photo still wanted keeps what was made for it");
     let pending_ahead: Vec<Slot> = app.renderer.pending.keys().copied().filter(|s| matches!(s, Slot::QuickAhead(_))).collect();
     assert_eq!(pending_ahead.len(), 1, "only photo 4 is being made: {pending_ahead:?}");
@@ -2382,6 +2382,15 @@ fn the_look_ahead_leaves_a_views_thumbnail_request_in_flight() {
     app.renderer.retain_ahead_thumbnails(&[]);
     let after = [Slot::Thumb(neighbour), Slot::ThumbQuick(neighbour)].map(|s| app.renderer.requests.get(&s).map(|r| r.id));
     assert_eq!(after, held, "the view's request was not replaced or cancelled");
+    // the view lets go of it (scrolled away): the look-ahead asks for that thumbnail itself, on the same photo
+    app.renderer.forget(Slot::Thumb(neighbour));
+    app.renderer.forget(Slot::ThumbQuick(neighbour));
+    look_ahead(&mut app, PhotoId(1), 64, true, ALL);
+    assert!(
+        app.renderer.is_pending(Slot::ThumbQuick(neighbour)) || app.renderer.is_pending(Slot::Thumb(neighbour)),
+        "the neighbour's thumbnail is asked for once the view has dropped it"
+    );
+    assert!(!app.renderer.thumbnail_held_by_view(neighbour), "and it is the look-ahead's own request");
 }
 
 /// A renderer reset (`forget_all`: a library switch, a colour-management change) drops the stand-ins asked
@@ -2407,14 +2416,14 @@ fn a_kept_ahead_job_moves_to_its_new_place_in_the_order() {
     let (mut app, _ctx) = raw_loupe(3);
     let jobs = vec![quick(&mut app, 2, 64), quick(&mut app, 3, 64)];
     let (k2, k3) = (jobs[0].key, jobs[1].key);
-    app.renderer.look_ahead(jobs, 96);
+    app.renderer.look_ahead_uncosted(jobs, 96);
     let priority_of = |r: &Renderer, key: u64| {
         let slot = r.quick_tried.iter().find(|(s, k)| matches!(s, Slot::QuickAhead(_)) && **k == key).map(|(s, _)| *s).unwrap();
         r.pending[&slot].1
     };
     assert_eq!((priority_of(&app.renderer, k2), priority_of(&app.renderer, k3)), (96, 95));
     let jobs = vec![quick(&mut app, 3, 64), quick(&mut app, 2, 64)];
-    app.renderer.look_ahead(jobs, 96);
+    app.renderer.look_ahead_uncosted(jobs, 96);
     assert_eq!((priority_of(&app.renderer, k3), priority_of(&app.renderer, k2)), (96, 95));
     assert_eq!(app.renderer.pool.queued(), 2, "nothing is queued twice");
 }
@@ -2449,10 +2458,10 @@ fn an_ahead_stand_in_no_longer_wanted_is_dropped_when_it_arrives() {
     let any_ahead = |r: &Renderer| r.textures.keys().any(|s| matches!(s, Slot::QuickAhead(_)));
     let held = gate.lock().unwrap();
     let job = quick(&mut app, 2, 64);
-    app.renderer.look_ahead(vec![job], 96);
+    app.renderer.look_ahead_uncosted(vec![job], 96);
     wait(&mut app, &|r| r.pool.queued() == 0, "the stand-in never started");
     // not wanted any more (the user went elsewhere) while it is being made
-    app.renderer.look_ahead(Vec::new(), 96);
+    app.renderer.look_ahead_uncosted(Vec::new(), 96);
     assert!(!app.renderer.pending.keys().any(|s| matches!(s, Slot::QuickAhead(_))));
     let done = app.renderer.completed;
     drop(held);
@@ -2461,13 +2470,73 @@ fn an_ahead_stand_in_no_longer_wanted_is_dropped_when_it_arrives() {
     // the step to photo 2 while its stand-in is being made: the loupe takes it when it arrives
     let held = gate.lock().unwrap();
     let job = quick(&mut app, 2, 32);
-    app.renderer.look_ahead(vec![job], 96);
+    app.renderer.look_ahead_uncosted(vec![job], 96);
     wait(&mut app, &|r| r.pool.queued() == 0, "the stand-in never started");
     let job = quick(&mut app, 2, 32);
     app.renderer.request_quick(Slot::Preview, job, 110);
-    app.renderer.look_ahead(Vec::new(), 96);
+    app.renderer.look_ahead_uncosted(Vec::new(), 96);
     drop(held);
     wait(&mut app, &|r| r.textures.get(&Slot::Preview).is_some_and(|t| t.photo == PhotoId(2)), "the loupe never got its stand-in");
+}
+
+/// A stand-in running when a replan drops it goes on holding its memory: the look-ahead makes no
+/// replacement in the freed slot until that worker is done, and makes it then.
+#[test]
+fn a_dropped_running_stand_in_still_counts_against_the_look_ahead_room() {
+    use crate::panels::detail::{Prepare, update_look_ahead};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let gate = Arc::new(std::sync::Mutex::new(()));
+    let started = Arc::new(AtomicUsize::new(0));
+    let mut s = Session::new();
+    let (g, n) = (gate.clone(), started.clone());
+    s.media.preview_loader = Some(Arc::new(move |_: &str, _| {
+        n.fetch_add(1, Ordering::SeqCst);
+        drop(g.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        Some(lightcraft_raster::Rgba8 { width: 4, height: 4, data: vec![[200, 100, 50, 255]; 16] })
+    }));
+    let raw = |id: u64| {
+        let mut p = Photo::new(PhotoId(id), Source::File { path: format!("r{id}.cr3") }, &format!("r{id}.cr3"), "CR3", 6000, 4000, "2026-01-01");
+        p.kind = lightcraft_catalog::MediaKind::Raw;
+        p.develop = Arc::new(p.camera_defaults());
+        p
+    };
+    let (mut app, _, ctx) = fixture_with(s, raw(1));
+    for id in 2..=4 {
+        app.session.catalog.apply(Op::AddPhoto { photo: Box::new(raw(id)) }).unwrap();
+    }
+    app.session.sort.key = lightcraft_catalog::SortKey::FileName;
+    app.session.sort.ascending = true;
+    let wait = |app: &mut crate::LightcraftApp, done: &dyn Fn(&Renderer) -> bool, what: &str| {
+        let t0 = std::time::Instant::now();
+        while !done(&app.renderer) {
+            assert!(t0.elapsed() < std::time::Duration::from_secs(20), "{what}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            app.renderer.poll(&ctx, &mut app.session);
+        }
+    };
+    // room for one stand-in and not for a second
+    let one = {
+        let photo = app.session.catalog.photo(PhotoId(2)).unwrap();
+        let embedded = app.session.embedded_thumb_is_final(photo);
+        lightcraft_engine::prep::NeighbourCost::of(photo, embedded, Some(64)).quick(!embedded)
+    };
+    let room = one + one / 2;
+    let prepare = Prepare::of(3, lightcraft_engine::prep::Scope::All);
+    let ahead = |r: &Renderer| r.pending.keys().filter(|s| matches!(s, Slot::QuickAhead(_))).count();
+    let held = gate.lock().unwrap();
+    update_look_ahead(&mut app, PhotoId(1), 64, true, prepare, room);
+    assert_eq!(ahead(&app.renderer), 1, "photo 2's stand-in is made ahead");
+    wait(&mut app, &|_| started.load(Ordering::SeqCst) == 1, "the stand-in never started");
+    // the step to photo 3: photo 2's stand-in is not wanted, and it is running
+    update_look_ahead(&mut app, PhotoId(3), 64, true, prepare, room);
+    assert!(app.renderer.ahead_orphaned() >= one, "the running stand-in's memory stays counted");
+    assert_eq!(ahead(&app.renderer), 0, "nothing new is made while that memory is held");
+    assert!(app.renderer.neighbours_pending(), "the look-ahead is told to come back");
+    // the worker is done: its room is free again, and photo 4's stand-in is made
+    drop(held);
+    wait(&mut app, &|r| r.ahead_orphaned() == 0, "the stand-in never finished");
+    update_look_ahead(&mut app, PhotoId(3), 64, true, prepare, room);
+    assert!(app.renderer.quick_tried.keys().any(|s| matches!(s, Slot::QuickAhead(_))), "photo 4's stand-in is asked for once there is room");
 }
 
 /// The loupe waits for a stand-in made ahead that is still being made when the next look-ahead
@@ -2509,7 +2578,7 @@ fn a_running_stand_in_the_loupe_waits_for_keeps_its_slot() {
     let held_first = first.lock().unwrap();
     let held_later = later.lock().unwrap();
     let job = quick(&mut app, 2, 64);
-    app.renderer.look_ahead(vec![job], 96);
+    app.renderer.look_ahead_uncosted(vec![job], 96);
     wait(&mut app, &|r| r.pool.queued() == 0, "photo 2's stand-in never started");
     wait(&mut app, &|_| calls.load(std::sync::atomic::Ordering::SeqCst) == 1, "photo 2's preview was never read");
     // the step to photo 2, then the next look-ahead, for photos 3 and 1
@@ -2517,7 +2586,7 @@ fn a_running_stand_in_the_loupe_waits_for_keeps_its_slot() {
     app.renderer.request_quick(Slot::Preview, job, 110);
     assert!(app.renderer.is_pending(Slot::Preview));
     let jobs = vec![quick(&mut app, 3, 64), quick(&mut app, 1, 64)];
-    app.renderer.look_ahead(jobs, 96);
+    app.renderer.look_ahead_uncosted(jobs, 96);
     let done = app.renderer.completed;
     drop(held_first);
     wait(&mut app, &|r| r.completed > done, "photo 2's stand-in never finished");
@@ -2533,7 +2602,7 @@ fn a_stand_in_made_ahead_shows_after_the_loupes_own_request_failed() {
     let (mut app, ctx) = raw_loupe(2);
     let job = quick(&mut app, 2, 64);
     let key = job.key;
-    app.renderer.look_ahead(vec![job], 96);
+    app.renderer.look_ahead_uncosted(vec![job], 96);
     let job = quick(&mut app, 2, 64);
     app.renderer.request_quick(Slot::Preview, job, 110);
     assert!(app.renderer.is_pending(Slot::Preview));
@@ -2548,7 +2617,7 @@ fn a_stand_in_made_ahead_shows_after_the_loupes_own_request_failed() {
     let (mut app, ctx) = raw_loupe(3);
     let job = quick(&mut app, 2, 64);
     let key = job.key;
-    app.renderer.look_ahead(vec![job], 96);
+    app.renderer.look_ahead_uncosted(vec![job], 96);
     let job = quick(&mut app, 2, 64);
     app.renderer.request_quick(Slot::Preview, job, 110);
     assert!(app.renderer.drop_queued(Slot::Preview));
@@ -2572,7 +2641,7 @@ fn a_stand_in_made_ahead_for_a_smaller_loupe_is_not_taken_over() {
     let small = quick(&mut app, 2, 32);
     let large = quick(&mut app, 2, 64);
     assert_eq!(small.key, large.key, "the same stand-in, at another size");
-    app.renderer.look_ahead(vec![small], 96);
+    app.renderer.look_ahead_uncosted(vec![small], 96);
     assert_eq!(app.renderer.pool.run_inline(1), 1);
     app.renderer.poll(&ctx, &mut app.session);
     assert!(app.renderer.textures.keys().any(|s| matches!(s, Slot::QuickAhead(_))));
@@ -2582,7 +2651,7 @@ fn a_stand_in_made_ahead_for_a_smaller_loupe_is_not_taken_over() {
     // the same size is taken over at once
     let (mut app, ctx) = raw_loupe(2);
     let job = quick(&mut app, 2, 64);
-    app.renderer.look_ahead(vec![job], 96);
+    app.renderer.look_ahead_uncosted(vec![job], 96);
     assert_eq!(app.renderer.pool.run_inline(1), 1);
     app.renderer.poll(&ctx, &mut app.session);
     let job = quick(&mut app, 2, 64);

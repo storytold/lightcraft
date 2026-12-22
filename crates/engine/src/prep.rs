@@ -130,6 +130,17 @@ impl NeighbourCost {
     pub fn decode(self) -> u64 {
         self.decode
     }
+
+    /// What a stand-in job holds while it runs, as [`NeighbourPlan`] charges it: `fallback` says the
+    /// plan let it develop a small picture when the embedded preview is missing or too small.
+    pub fn quick(self, fallback: bool) -> u64 {
+        match self.embedded {
+            Some(embedded) if fallback && self.renders => embedded.max(self.small),
+            Some(embedded) => embedded,
+            None if self.renders => self.small,
+            None => 0,
+        }
+    }
 }
 
 /// Indices into the same nearest-first list for both kinds of work. An expensive neighbour
