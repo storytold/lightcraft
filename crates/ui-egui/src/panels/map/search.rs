@@ -4,7 +4,7 @@
 //! the selected photos' place fields (`map.applyPlace`) from the box under the field, which carries the
 //! GeoNames credit.
 
-use egui::{Color32, Painter, Pos2, Rect, Stroke, pos2, vec2};
+use egui::{Painter, Pos2, Rect, Stroke, pos2, vec2};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -472,6 +472,6 @@ pub fn draw_pin(p: &Painter, t: &Tokens, at: Pos2) {
     let head = pos2(at.x, at.y - 12.0);
     p.line_segment([pos2(at.x, at.y - 5.0), at], Stroke::new(2.0, t.accent));
     p.circle_filled(head, 7.0, t.accent);
-    p.circle_stroke(head, 7.0, Stroke::new(1.5, Color32::WHITE));
-    p.circle_filled(head, 2.5, Color32::WHITE);
+    p.circle_stroke(head, 7.0, Stroke::new(1.5, t.map_mark_text));
+    p.circle_filled(head, 2.5, t.map_mark_text);
 }
