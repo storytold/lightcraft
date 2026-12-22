@@ -2877,12 +2877,7 @@ fn reload_turns_face_boxes_when_the_files_orientation_changed() {
     s.commit("Faces", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
 
     // the same pixels, now stated upright as stored
-    let img = lightcraft_raster::Rgba8::from_fn(32, 24, |x, y| [(x * 7) as u8, (y * 9) as u8, 90, 255]);
-    let exif =
-        lightcraft_meta::write_exif(&lightcraft_meta::Metadata { orientation: Some(lightcraft_meta::Orientation::Normal), ..Default::default() });
-    let meta = lightcraft_codecs::EncodeMeta { exif: Some(&exif), ..Default::default() };
-    std::fs::write(&file, lightcraft_codecs::encode_jpeg(&lightcraft_codecs::EncodeImage::rgba8(&img), 90, Default::default(), &meta).unwrap())
-        .unwrap();
+    write_upright_jpeg(&file);
     assert_eq!(s.execute("photo.reload", &json!({"ids": [id.0]})).unwrap()["reloaded"], json!([id.0]));
 
     let p = s.catalog.photo(id).unwrap();
@@ -2912,5 +2907,51 @@ fn reload_of_an_unchanged_file_does_not_only_keep_its_orientation() {
     meta.file_orientation = None;
     s.commit("Older catalog", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
     assert_eq!(s.execute("photo.reload", &json!({"ids": [id.0]})).unwrap()["reloaded"], json!([]));
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// [`write_turned_jpeg`]'s pixels with Exif orientation 1: the same photo, stored and shown 32 × 24.
+fn write_upright_jpeg(path: &Path) {
+    let img = lightcraft_raster::Rgba8::from_fn(32, 24, |x, y| [(x * 7) as u8, (y * 9) as u8, 90, 255]);
+    let exif =
+        lightcraft_meta::write_exif(&lightcraft_meta::Metadata { orientation: Some(lightcraft_meta::Orientation::Normal), ..Default::default() });
+    let meta = lightcraft_codecs::EncodeMeta { exif: Some(&exif), ..Default::default() };
+    let bytes = lightcraft_codecs::encode_jpeg(&lightcraft_codecs::EncodeImage::rgba8(&img), 90, Default::default(), &meta).unwrap();
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// Review of #4997: Locate Photo points a photo at a file turned another way (Exif 6 before, 1 now). The face box
+/// turns with it and the new orientation is kept, so a sidecar saved right after, before any Reload, reads back with
+/// the box on the same face.
+#[test]
+fn relink_to_a_file_turned_another_way_turns_face_boxes_before_a_save() {
+    use lightcraft_meta::{Rect, Region, RegionKind};
+    let src = temp_dir("relink-turn");
+    write_turned_jpeg(&src.join("t.jpg"), None);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.join("t.jpg").to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    // on the upright photo (the stored one turned a quarter clockwise)
+    let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+    meta.regions =
+        vec![Region { rect: Rect { x0: 0.6, y0: 0.1, x1: 0.8, y1: 0.3 }, kind: RegionKind::Face, name: Some("Ann".into()), description: None }];
+    s.commit("Faces", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+
+    let other = src.join("u.jpg");
+    write_upright_jpeg(&other);
+    s.execute("photo.relink", &json!({"id": id.0, "path": other.to_string_lossy()})).unwrap();
+    let p = s.catalog.photo(id).unwrap();
+    assert_eq!(p.meta.file_orientation, Some(lightcraft_meta::Orientation::Normal), "the new file's orientation is kept");
+    // where the stored pixels have the face: the upright box turned a quarter back
+    let want = [0.1, 0.2, 0.3, 0.4];
+    let close = |r: Rect| [r.x0, r.y0, r.x1, r.y1].iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9);
+    assert!(close(p.meta.regions[0].rect), "relinked: {:?}", p.meta.regions[0].rect);
+
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    assert!(src.join("u.xmp").is_file(), "the sidecar is written beside the new file");
+    s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    let r = &s.catalog.photo(id).unwrap().meta.regions;
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert!(close(r[0].rect), "read back from the sidecar: {:?}", r[0].rect);
     let _ = std::fs::remove_dir_all(&src);
 }

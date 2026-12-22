@@ -126,11 +126,12 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let abs = abs.to_string_lossy().to_string();
     // the file may differ from the one imported (another export, a raw that decodes now or not):
-    // its size, dimensions and preview-only state follow it
+    // its size, dimensions and preview-only state follow it, and so do its orientation and the face boxes on it
     let mut ops = vec![relink_op(id, &abs)];
     if s.media.file_probe.is_some()
         && let (Some(Ok(info)), Some(ph)) = (crate::import::probe_paths(s, std::slice::from_ref(&abs)).pop(), s.catalog.photo(id))
     {
+        ops.extend(crate::cmd::convert::orientation_op(id, ph, &info));
         ops.extend(crate::cmd::convert::content_op(id, ph, info));
     }
     let op = match <[Op; 1]>::try_from(ops) {
