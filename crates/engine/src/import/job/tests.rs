@@ -9,6 +9,77 @@ use crate::Session;
 use crate::import::ImportCandidate;
 use crate::media::QuickSource;
 
+#[cfg(unix)]
+#[test]
+fn restore_rechecks_a_known_name_replaced_by_a_symlink_between_chunks() {
+    let dir = crate::tests::TestDir::new("restore-alias-chunk");
+    let known = dir.join("known");
+    let incoming = dir.join("incoming");
+    std::fs::write(&known, b"old").unwrap();
+    std::fs::write(&incoming, b"new").unwrap();
+    // Make the directory change visible even on coarse timestamp filesystems.
+    std::fs::File::open(&*dir).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+    let mut index = super::RestorePaths::default();
+    index.add(known.to_string_lossy().into_owned());
+    let index = Arc::new(index);
+    assert!(!super::RestorePaths::for_batch(index.clone()).contains(&incoming.to_string_lossy()));
+    std::fs::remove_file(&known).unwrap();
+    std::os::unix::fs::symlink(&incoming, &known).unwrap();
+    assert!(super::RestorePaths::for_batch(index).contains(&incoming.to_string_lossy()));
+}
+
+#[cfg(unix)]
+#[test]
+fn restore_tracks_a_changed_intermediate_link_in_another_directory() {
+    use std::os::unix::fs::symlink;
+    let dir = crate::tests::TestDir::new("restore-link-chain");
+    let folder = dir.join("catalog");
+    std::fs::create_dir(&folder).unwrap();
+    let (known, bridge, old, new) = (folder.join("known"), dir.join("bridge"), dir.join("old"), dir.join("new"));
+    std::fs::write(&old, b"old").unwrap();
+    std::fs::write(&new, b"new").unwrap();
+    symlink(&old, &bridge).unwrap();
+    symlink(&bridge, &known).unwrap();
+    let mut index = super::RestorePaths::default();
+    index.add(known.to_string_lossy().into_owned());
+    std::fs::remove_file(&bridge).unwrap();
+    symlink(&new, &bridge).unwrap();
+    assert!(super::RestorePaths::for_batch(Arc::new(index)).contains(&new.to_string_lossy()));
+}
+
+#[test]
+fn cancel_during_local_verification_keeps_only_the_completed_conversion() {
+    use crate::import::{ImportJob, ImportMode, ImportOptions, commit_prepared, import_with};
+    use std::sync::atomic::AtomicBool;
+    let dir = crate::tests::TestDir::new("cancel-local-verification");
+    let raw = dir.join("source.nef");
+    std::fs::write(&raw, crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+    let (dng, _, _) = crate::cmd::convert::write_dng_with(None, &raw.to_string_lossy(), None).unwrap();
+    let mut s = Session::new().with_fs();
+    let local = import_with(&mut s, std::slice::from_ref(&dng), &ImportOptions { local: true, ..Default::default() }).unwrap();
+    let id = lightcraft_catalog::PhotoId(local.imported[0]);
+    let opts = ImportOptions {
+        mode: ImportMode::Copy,
+        destination: Some(dir.join("copies").to_string_lossy().into()),
+        convert_dng: true,
+        ..Default::default()
+    };
+    let mut job = ImportJob::new(&mut s, opts.clone()).unwrap();
+    let twin = dir.join("twin.dng");
+    std::fs::copy(&dng, &twin).unwrap();
+    let mut prepared = job.prepare_files(vec![dng, twin.to_string_lossy().into(), raw.to_string_lossy().into()], &AtomicBool::new(false));
+    // Replay the point between finishing the copy and checking the promotion.
+    assert!(prepared.restore_checks.remove(&id).is_some());
+    job.verify_promotion_owners(&mut prepared, &AtomicBool::new(true));
+    assert!(prepared.cut_short);
+    let result = commit_prepared(&mut s, &opts, job.now(), prepared).unwrap();
+    assert!(s.catalog.photo(id).unwrap().local);
+    assert_eq!(result.imported.len(), 1);
+    assert!(result.failed.is_empty(), "{result:?}");
+    assert_eq!(result.duplicates.len(), 1);
+    assert_eq!(result.duplicates[0].existing, Some(result.imported[0]));
+}
+
 /// Synthetic raw, bounded decoder and camera JPEG, with reads counted independently of pixels.
 fn fixture(preview_edge: Option<usize>, renderable: bool, preview_only: bool) -> (Session, ImportCandidate, Arc<AtomicUsize>) {
     let mut session = Session::new();

@@ -6,12 +6,15 @@ stdio (protocol revision `2025-06-18`; `2025-03-26` and `2024-11-05` clients are
 server lives in `crates/mcp` (`lightcraft-mcp`, layer L5) and is hand-written: no async runtime,
 no C dependencies.
 
-It runs in one of two modes:
+It runs in one of these modes:
 
 | Mode | Command | What it drives |
 |---|---|---|
-| **Headless** (default) | `lightcraft-cli mcp [--demo] [FILES/FOLDERS…]` | An in-process engine `Session`. Develop, render and export without a window. |
-| **Connect** | `lightcraft-cli mcp --connect [127.0.0.1:7980]` | A running desktop app started with `lightcraft --control 7980`, through its loopback JSON-lines control channel ([control-protocol.md](control-protocol.md)). Adds the UI tools (screenshot, clicks, keys, pointer gestures). |
+| **Open window** | `lightcraft-cli mcp [--when-closed launch\|headless\|error]` | While the open LightCraft window accepts agents (Settings › AI Agents shows whether it does), each tool call goes to it, found by itself: no port, token or flag in the client's configuration. Otherwise a session without a window. See [Agents in the open window](#agents-in-the-open-window). |
+| **Headless** | `lightcraft-cli mcp --headless`, or with `--demo`, `--library DIR` or FILES/FOLDERS | An in-process engine `Session`. Develop, render and export without a window. Plain `mcp` is this mode while no window accepts agents. |
+| **Connect** | `lightcraft-cli mcp --connect [127.0.0.1:7980]` | A running desktop app started with `lightcraft --control 7980`, through its loopback JSON-lines control channel ([control-protocol.md](control-protocol.md)). Use the same port in both. |
+
+The connect mode, and the open-window mode while it can reach a window, add the UI tools (screenshot, clicks, keys, pointer gestures); a session without a window doesn't list them, with the exceptions below. In the open-window mode that means an established headless session (it stays headless until the MCP server restarts) and a session where agents aren't allowed. The exception: before a route is established, with agents allowed, the UI tools are listed even without an open window when the closed-app choice is `launch` (a UI call opens the app) or `error` (the call's message says to open it); with `headless` and no open window they are not listed.
 
 Options: `--library DIR` opens (or creates) a persistent LightCraft library — the same crash-safe
 format the desktop app uses (`~/Pictures/LightCraft Library` by default there) — so ratings, edits and albums
@@ -20,8 +23,13 @@ is open in one program at a time (`catalog.lock` in the library folder): while t
 it open, `--library` on the same folder fails with "This library is already open in LightCraft
 (process N …)" — use connect mode to work with the running app instead;
 `--demo` starts the headless session with the procedurally generated demo library;
-`--compact` lists only the helper tools (see below). In connect mode the server starts even when
+`--command-tools` also lists one tool per command (see below; by default only the helper tools are
+listed, and `--compact`, which used to ask for that, is still accepted). In connect mode the server starts even when
 the app is not running yet and connects on the first call (and reconnects if the app restarts).
+With `--command-tools`, an initial `tools/list` while the app is offline contains only helper tools.
+The server does not poll while idle. After the app starts, request `tools/list` again to get the full list,
+or allow the next `tools/call` or `resources/read` request to trigger the connection check. A successful check after an incomplete list
+can send `notifications/tools/list_changed`, telling the client to refresh its list.
 A request is sent again (once) only when it never reached the app: it could not be sent, or the app's
 idle-close notice came back in its place (the app closed the idle connection without reading it; see
 [control-protocol.md](control-protocol.md)). If the connection drops after a request
@@ -35,6 +43,41 @@ as a pre-dispatch refusal (for example, too many control connections); the next 
 
 Logs go to stderr; stdout carries only protocol messages.
 
+## Agents in the open window
+
+While the desktop app accepts agents in its window (Settings › AI Agents shows whether it does and on which
+port), it:
+
+- serves its control channel for agents on `127.0.0.1` (Settings › AI Agents › Control Port; 0, the default,
+  picks a free port), with a token kept in its settings folder (`agent-control.token`, readable by its owner only);
+- publishes where in `agent-connection.json` beside it, which `lightcraft-cli mcp` reads on every tool call, so
+  the app may start, quit or change port while the MCP client stays connected;
+- stops the server and removes the file as soon as it stops accepting agents, without a restart. A file a crashed
+  launch left behind is removed at the next start.
+
+The CLI signs in with a challenge handshake: the app first proves it holds the token, and the token itself
+never crosses the wire, so a program that took the port of an app that quit learns nothing. The window's
+requests run through the same control methods as `--control` ([control-protocol.md](control-protocol.md));
+replies are capped at 8 MiB on this channel, so ask for screenshots and renders with a `path` or a `maxSize`.
+
+While agents may use LightCraft but it is closed, Settings › AI Agents › *When LightCraft is closed* decides
+(`--when-closed` overrides it for one session): open LightCraft and wait for it, work without a window, or an
+error that tells the agent to ask you to open it. A session that went headless stays headless, so the library
+doesn't change under the agent. Listing the tools never starts the app; only a tool call does.
+
+`lightcraft --control PORT` keeps its own server for the whole run, which connect mode reaches; Settings › AI
+Agents then says the launch options manage the connection. LightCraft Nightly and in-memory sessions (`--memory`, `--demo`) take no agents this way, and the web version has no
+connection for them.
+
+Settings › AI Agents changes only by your own input: no command writes it, and a change made by control input
+(an agent's click or typing) is not saved. The folders there are what the `agent_folders` tool tells the
+agent (empty: `Documents/ArtCraft/Agents/LightCraft`). LightCraft doesn't hold an agent to them yet, on any
+path, and `agent_folders` says so (`"confined": false`). Their Browse… buttons don't open a folder picker yet;
+type the path.
+
+LightCraft writes no MCP client configuration itself: add `lightcraft-cli mcp` to your client as below. To drive
+a window that doesn't accept agents, start it with `lightcraft --control 7980` and use connect mode.
+
 ## Wiring it into a client
 
 Build once: `cargo build --release -p lightcraft-cli` (binary: `target/release/lightcraft-cli`).
@@ -45,7 +88,10 @@ Build once: `cargo build --release -p lightcraft-cli` (binary: `target/release/l
 # headless, with a folder of photos imported at start
 claude mcp add lightcraft -- /path/to/lightcraft/target/release/lightcraft-cli mcp ~/Pictures/shoot
 
-# or: drive the running desktop app (start it with `lightcraft --control 7980`)
+# or: the open desktop app, while it accepts agents
+claude mcp add lightcraft-app -- /path/to/lightcraft/target/release/lightcraft-cli mcp
+
+# or: a desktop app started with `lightcraft --control 7980`
 claude mcp add lightcraft-app -- /path/to/lightcraft/target/release/lightcraft-cli mcp --connect 127.0.0.1:7980
 ```
 
@@ -56,7 +102,7 @@ Or check a project-scoped `.mcp.json` into your repo:
   "mcpServers": {
     "lightcraft": {
       "command": "/path/to/lightcraft/target/release/lightcraft-cli",
-      "args": ["mcp", "--connect", "127.0.0.1:7980"]
+      "args": ["mcp"]
     }
   }
 }
@@ -74,18 +120,60 @@ Register the CLI's stdio server with Codex using its **absolute** installed path
 # Headless: a persistent library whose edits survive MCP restarts.
 codex mcp add lightcraft -- "/absolute/path/lightcraft-cli" mcp --library "/absolute/path/library"
 
-# Live desktop: start the app on the matching loopback port first.
+# Live desktop: the open window, while it accepts agents.
+codex mcp add lightcraft-app -- "/absolute/path/lightcraft-cli" mcp
+
+# Live desktop on a loopback port: start the app first, on the matching port.
 "/absolute/path/LightCraft.app/Contents/MacOS/LightCraft" --library "/absolute/path/library" --control 7980
 codex mcp add lightcraft-app -- "/absolute/path/lightcraft-cli" mcp --connect 127.0.0.1:7980
 ```
 
+### Clients that start several connections
+
+Even a single desktop client can start a separate stdio server for each chat or a
+background discovery session. Each `mcp --library` process needs exclusive access.
+The first can hold the library even when you see no other chat. A second process
+returns an initialization error with the lock owner (program, process ID and
+computer when available) and exits. If the client shows only a failed handshake,
+check its server stderr log or the library's `catalog.lock.owner` for clues.
+Close the owning session normally. Do not delete the lock files.
+
+On a failed library open, the CLI writes the diagnostic to stderr and exits
+with status 1. For piped stdio it also makes a best-effort JSON-RPC error
+reply (code `-32000`) to the first complete `initialize` request with a
+string or integer ID, echoing that ID. Notifications, responses, null IDs and
+other methods do not get a startup reply. The CLI reads at most 1 MiB in
+total and waits up to two seconds for the newline-delimited request and
+the reply together. An incomplete request or a stalled pipe can leave the
+client with only the stderr diagnostic. These limits apply only to failed
+startup, not normal sessions.
+
+For concurrent connections, use the loopback example above. Open the intended
+library once in the desktop app with `--control 7980` and replace the headless
+registration with `mcp --connect 127.0.0.1:7980` for every connection. The desktop
+app owns the library and all clients share its state, including the selection.
+Check the active photo before editing.
+
 Choose one mode for a library: a headless server cannot open a library already locked by
-the desktop app. Connect mode edits the window's actual library and reconnects after the
-app restarts. An external library path keeps the catalog on that drive. Copy/move imports
+the desktop app. The open-window and connect modes edit the window's actual library and find
+the app again after it restarts. An external library path keeps the catalog on that drive. Copy/move imports
 default to the library's `Originals/` folder; add-mode imports keep the originals at their
 existing paths. The library path does not relocate settings, logs or optional models (see
 the README's settings/log locations). Make sure an external drive is mounted before
 starting either process.
+
+Use `folder.scanChanges` with `{"path":"…","mode":"fast"}` to check names of
+known photos. The result counts originals with listed sidecars in `sidecars`.
+Fast skips checks for replaced originals and changed sidecar contents. It still
+probes new files for duplicates and moves, and verifies uncertain paths when a
+directory listing is inconclusive. Use `mode: "full"` (default) to check sizes
+and sidecar contents. Pass `scanned: true` to `folder.synchronize` to act on
+the reviewed scan. A different explicit mode requires a new scan, and
+`readMetadata: true` requires Full.
+
+Folder imports, Local browsing and Synchronize Folder scans skip the library's managed
+folders, including `Originals/`, `thumbs/` and links to files inside them. Photo folders
+beside the catalog remain browsable. Import still attempts explicitly selected files.
 
 `codex mcp list` confirms registration, not a successful tool call. After adding the server,
 restart the client's MCP connections and verify `doc_inspect` or `query_photos` against the
@@ -100,7 +188,7 @@ The release packages ship `lightcraft-cli` alongside the desktop app, so no buil
 |---|---|
 | Windows (MSI) | `%LOCALAPPDATA%\Programs\ArtCraft\LightCraft\lightcraft-cli.exe` by default (`C:\Program Files\ArtCraft\LightCraft\lightcraft-cli.exe` for an all-users install, under `Program Files (x86)` instead for the 32-bit build, or wherever you installed it otherwise), not on `PATH` |
 | Linux (deb, rpm) | `/usr/bin/lightcraft-cli` |
-| macOS | the separate `lightcraft-cli-<version>-macos-<arch>.zip` release asset (the `.app` holds only the desktop app) |
+| macOS | `LightCraft.app/Contents/MacOS/lightcraft-cli` (inside the app), or the separate `lightcraft-cli-<version>-macos-<arch>.zip` release asset |
 
 ```sh
 # Windows (PowerShell), default install folder
@@ -131,8 +219,8 @@ During development you can also point the client at `cargo run --release -p ligh
 ## Shared core tools
 
 These follow the same conventions as [filmcraft #28](https://github.com/storytold/filmcraft/pull/28).
-They are listed in both full and compact mode; existing documented helpers remain listed too.
-There are no hidden compatibility aliases.
+They are listed with or without `--command-tools`; existing documented helpers remain listed too.
+The older `list_commands` and `run_command` names remain callable but are not advertised.
 
 | Tool | Arguments | Result |
 |---|---|---|
@@ -142,23 +230,46 @@ There are no hidden compatibility aliases.
 | `doc_inspect` | none | Library state and catalog counts |
 | `render_preview` | `id?`, `max_side?`, `format?` | Image; neither changes selection nor saves a file |
 
-Each edit in a batch has its own undo step. Connect mode also lists `ui_inspect` and
-`ui_screenshot` (the latter has no output-path argument). The existing `inspect_ui`,
-`screenshot`, `list_commands`, `run_command` and `render_photo` keep their documented arguments.
+Each edit in a batch has its own undo step. Connect mode also lists `ui_inspect`,
+`ui_screenshot` and `screenshot`. `render_preview` and `ui_screenshot` only return an image, while
+`render_photo` and `screenshot` can also save it to `path`. The older names `list_commands`,
+`run_command {command, params?}` and `inspect_ui` are no longer listed but stay callable as aliases
+of `command_list`, `command_run {id, params?}` and `ui_inspect`, so existing clients and scripts
+keep working.
 Ports and connect mode are unchanged.
 
-Every listed tool has a title and all four MCP hints. Generated command tools are conservatively
-marked as edits. `export`, `render_photo` and `screenshot` have `readOnlyHint: false` and
+Every listed tool has a title and all four MCP hints. Generated command tools are marked as edits
+unless the engine reports `read_only: true` in `engine.commands`. UI-only commands omit the field
+and are treated as edits. A read-only command itself makes no edit; internal caches may refresh,
+and a call can still advance work already queued by the app, such as retrying an earlier save.
+Generated read-only commands are marked read-only, idempotent and non-destructive.
+`export`, `render_photo` and `screenshot` have `readOnlyHint: false` and
 `destructiveHint: true`: their caller-supplied output paths can replace existing files, even
 when a path is optional. The image-only `render_preview` and `ui_screenshot` remain read-only
 and non-destructive. These annotations are client hints, not a file-access sandbox.
 `export` is not idempotent because the default conflict policy chooses a new filename on repeated calls.
 Unknown helper argument keys return JSON-RPC `-32602` naming the key and accepted arguments.
-Generated `cmd_*` tools and nested command params remain free-form: the registry has prose
-parameter docs, not machine-readable schemas. Existing command validation (including strict
+Generated `cmd_*` tools accept any keys: the registry has prose parameter docs, not
+machine-readable schemas. Each tool's input schema lists the top-level keys its doc names (with the
+doc's words as their description), typed only where that is certain: `boolean` for `bool` params and
+`string` for text keys such as `name`, `title` and `path`. Clients send untyped arguments as strings
+(`{"id": "11"}`), so the server turns a string that is a JSON number, boolean, null, list or object
+back into that value before the command runs, reading that command's doc to tell text from
+numbers: a key holds text when it is a known text key or its doc says text or name (`photosAlbum?:
+top-level album name`, `watermark?: text | {…}`). Text keeps its text, so an album can be named
+`2008`; it is only decoded when the string is a JSON list or object, or `null` where the doc offers
+it. Nested params stay free-form. Existing command validation (including strict
 export options) is preserved. Escaped tool panics return `isError: true`, and the session keeps
 serving; backend panics during resource reads or tool listing return an internal error.
+`prefs.setBackgroundPrep` rejects unknown setting names and rejects `settings` when `reset` is true.
+Reset requires an open library.
 The headless backend owns its session directly, without a session mutex.
+
+`import`, `set_develop`, `command_batch`, `render_photo`, `render_preview` and the screenshot tools
+declare an `outputSchema`; each successful result carries a conforming `structuredContent` (the
+text block stays for older clients). The image tools return `{id?, width, height, path?}` as
+`structuredContent` next to the image. Other tools declare none: their result shape depends on the
+command or the backend (`export` answers differently with and without the desktop app).
 
 `lightcraft://document` and `lightcraft://commands` contain JSON matching `doc_inspect` and
 `command_list`. Existing resources remain available. Requests declaring MCP 2026-07-28 in
@@ -170,18 +281,30 @@ per-request `_meta` receive `resultType: complete` and list/read cache hints; re
 
 | Tool | Does |
 |---|---|
-| `list_commands {filter?}` | Every command: id, label, menu, shortcut, parameter doc, enabled now |
-| `run_command {command, params?}` | Run any command by id |
-| `import {paths, album?, mode?, destination?, organize?, rename?}` | Import files/folders (folders are scanned recursively); the first new photo becomes active. `mode: "copy"` copies into `destination` (default: the library's Originals/), `mode: "move"` moves there (each original and its XMP sidecars are removed from the source only after the copy is verified and catalogued; duplicates and failures keep their sources; the result's `moved` / `kept` list what moved and what stayed, and why; undo leaves the moved files at the destination), filed by `organize`: `date` (YYYY/YYYY-MM-DD), `month`, `flat` or a folder template such as `{date:%Y}/{date:%Y%m%d}` (→ `2026/20260114`) or `{date:%Y}/{date:%B}` (→ `2026/January`; capture date, else the import date; always inside the destination), and named by the `rename` template (`run_command photo.renameTokens` lists the tags) |
-| `query_photos {filter?, sort?, offset?, limit?}` | Photos in the current view (or matching a catalog `Filter`) |
+| `command_list {filter?, enabled_only?}` | Every command: id, label, menu, shortcut, parameter doc, enabled now |
+| `command_run {id, params?}` | Run any command by id. `develop.beginInteraction` returns `{interaction: number}`; passing `interaction` in `params` on follow-up commands (`develop.set`, `crop.*`, `develop.endInteraction`, `develop.cancelInteraction`) rejects the call with an error (`interaction <n> was replaced by interaction <m>` or `interaction <n> has ended`) instead of writing into or ending another client's interaction. Omitting `interaction` keeps the unscoped behaviour. |
+| `import {paths, album?, mode?, destination?, organize?, missingDate?, rename?, event?}` | Import files/folders (folders are scanned recursively); the first new photo becomes active. `mode: "copy"` copies into `destination` (default: the library's Originals/), `mode: "move"` moves there (each original and its XMP sidecars are removed from the source only after the copy is verified and catalogued; duplicates and failures keep their sources; the result's `moved` / `kept` list what moved and what stayed, and why; undo leaves the moved files at the destination), filed by `organize`: `date` (YYYY/YYYY-MM-DD), `month` (YYYY/YYYY-MM), `yearMonth` (YYYY-MM), `flat` or a folder template such as `{date:%Y}/{date:%Y%m%d}` (→ `2026/20260114`) or `{date:%Y}/{date:%B}` (→ `2026/January`; capture date, else the file date or import date; always inside the destination), and named by the `rename` template (`command_run photo.renameTokens` lists the shared tags). Both import templates accept `{camera_serial_number}`, `{camera_make}`, `{lens_make}` and `{event}`. To combine a camera body serial number, capture time and original trailing digits, use `{camera_serial_number}_{date:%Y%m%d%H%M%S}_{num}`. In a file name, missing metadata leaves a gap; in a folder template, a level with missing metadata is named `unknown`. When using `{event}`, supply `event` for that import, for example `"organize": "{date:%Y}/{event}", "rename": "{event}-{seq:3}", "event": "Spring concert"`. Slashes in the event name cannot make folders, and braces are literal. Without a capture date, `missingDate` can use the file date (`file`, default), a single `Unknown Date` folder (`unknown`) or `0000-00` (`zero`). The choice leaves file names and catalog dates alone and has no effect on a flat destination. Use `command_run library.autoImport` with `copy: true` and the same `organize` and `missingDate` settings for a watched folder. Its template cannot use `{event}`. |
+| `query_photos {filter?, sort?, offset?, limit?}` | Photos in the current view (or matching a catalog `Filter`, e.g. `{"rating":3}`). Unknown filter fields return an error with the valid names. Use `{"filter":{"text":"-keyword:Occasion"}}` to find photos without the keyword Occasion or any of its descendants. The same text works in the rules of `album.createSmart`. |
 | `select_photos {ids, active?, mode?}` | Set the selection / active photo. Every id (and `active`) must be in the library: an unknown id is a tool error (`no such photo 9999`) and the selection and active photo are left as they were |
 | `list_controls {section?}` | Every develop slider: id (`light.exposure`…), range, default, current value |
-| `get_develop {id?}` | Full develop-settings JSON, with `process`: the rendering process the photo is on ([process-versions.md](process-versions.md)) |
+| `get_develop {id?}` | Full develop-settings JSON, with `process`: the rendering process the photo is on ([process-versions.md](process-versions.md)), and `profile.missing: true` when the profile it names can't be rendered with (deleted, or its file missing or damaged): the photo keeps the id and renders without the profile (also in `lightcraft://photo/…` under `develop.profile`) |
 | `set_develop {id?, values?, settings?, label?}` | `values`: `{controlId: number}`; `settings`: partial develop JSON deep-merged. Undoable. A `crop.angle` value turns the crop as `crop.straighten` does: kept if it still fits, else shrunk to the largest crop of its aspect inside the photo (`settings` is merged as given, unfitted). White balance: `values` with `wb.temp` / `wb.tint` is Kelvin on raws with colour matrices (DNG, and cameras LightCraft has matrices for) and relative (6500 = as shot) elsewhere; a `settings.wb` with `temp` / `tint` and no `"scale": "kelvin"` is read on the relative scale on every raw, and one that names only `temp` or only `tint` resolves the field it leaves out against the photo, so that field keeps its look; on a photo still on As Shot (or on a named white balance preset, on a raw with matrices) the white it really renders is written out as Custom values first, so the number named takes effect instead of being stored unread (#2910, and its review); `apply_preset` resolves a preset that names one number the same way (see [control-protocol.md](control-protocol.md)) |
-| `apply_preset {preset, amount?, ids?}` | Apply a preset (ids from `cmd_presets_list`) |
+| `apply_preset {preset, amount?, ids?}` | Apply a preset (ids from the `presets.list` command) |
 | `crop {id?, rect?, angle?, reset?}` | Normalized crop rect `[x0,y0,x1,y1]` and straighten angle; at least one of `rect`, `angle`, `reset: true`. The crop always ends inside the photo: an `angle` alone keeps the crop if it still fits, else shrinks it to the largest of its aspect that does |
 | `render_photo {id?, size?, format?, path?}` | Render with current settings → **image content** (PNG, or JPEG with `format: "jpeg"`), long edge `size` (default 1024) |
-| `export {path \| dir, id? \| ids?, format?, longEdge? \| shortEdge? \| width?/height? \| megapixels? \| percent?, dontEnlarge?, ppi?, quality?, colorSpace?, bitDepth?, …}` | Full-quality render to `.png` / `.jpg` / `.tif` / `.webp` / `.avif` / `.jxl` (`jxlLossless`, `jxlEffort`, `jxlProgressive`); `format: "original"` copies the file + an XMP sidecar with the edits, `format: "dng"` writes raw photos as DNG with the edits embedded. No size param = 3000 px long edge; `longEdge: 0` = full size (cropped, native resolution); `width` + `height` fit either orientation (Lightroom's Dimensions); with `fit: "widthHeight"` they limit the width and the height as the photo stands (Width & Height); `dontEnlarge` defaults to true |
+| `export {path \| dir, id? \| ids?, format?, longEdge? \| shortEdge? \| width?/height? \| megapixels? \| percent?, dontEnlarge?, ppi?, quality?, colorSpace?, bitDepth?, watermark?, …}` | Full-quality render to `.png` / `.jpg` / `.tif` / `.webp` / `.avif` / `.jxl` (`jxlLossless`, `jxlEffort`, `jxlProgressive`); `format: "original"` copies the file + an XMP sidecar with the edits, `format: "dng"` writes raw photos as DNG with the edits embedded. No size param = 3000 px long edge; `longEdge: 0` = full size (cropped, native resolution); `width` + `height` fit either orientation (Lightroom's Dimensions); with `fit: "widthHeight"` they limit the width and the height as the photo stands (Width & Height); `dontEnlarge` defaults to true |
+| `agent_folders` | Where to open and save files: `read_folder` and `write_folder` (Settings › AI Agents, else `Documents/ArtCraft/Agents/LightCraft`), and `confined: false` (LightCraft doesn't hold an agent to them yet) |
+
+For rendered exports, `"watermark": {"text": "{title} — {caption}", "photoTags": true}`
+draws each photo’s own text. A plain string or an object without `photoTags: true` prints
+the text literally, including braces. In the Export dialog, **Insert…** turns on **Use photo tags**.
+You can also turn it on when typing tags yourself. Use `{date}` for the
+capture date (or import date if missing), `{date:%Y}` for the year, `{filename}` for the
+original file name without its extension and `{file}` for the full name. `{creator}` and
+`{copyright}` follow any export rights overrides. Missing values are blank and unknown tags
+stay literal. Watermarks are visible pixels even with `"metadata": "none"`. With that policy,
+include only rights overrides for the creator or copyright tags drawn in the text.
+A graphic replaces the text.
 
 `get_develop {id}` and `render_photo {id}` use that photo without changing the selection.
 `set_develop`, `crop` and `export` with a supplied photo `id` end the current edit interaction,
@@ -189,29 +312,30 @@ replace the selection with that one photo and make it active. Without `id`,
 `get_develop`, `set_develop` and `crop` use the active photo; `render_photo` also falls back to the first
 selected photo, and `export` uses the selection for batch export, as above.
 
-### Connect mode only
+### Open-window and connect modes only
 
 | Tool | Does |
 |---|---|
 | `screenshot {maxSize?, format?, path?}` | The app window as an image, after pending renders finish |
-| `inspect_ui` | View, panel, window/image rects, selection, status |
+| `ui_inspect` | View, panel, window/image rects, selection, status |
 | `set_ui {state}` | Merge UI state, e.g. `{"view": "detail"}` |
 | `list_widgets {filter?}` / `click {widget \| x,y, count?, button?}` | Widgets by automation id; real egui clicks (`button: "right"` right-clicks) |
+| `reveal_widget {widget}` | Scrolls a Keyword List row (`keywordRow:<keyword>`, `keywordRowToggle:`, `keywordCheck:`, `keywordShow:`) into view, opening the levels above it; only rows near the view are built and listed |
 | `press_key {key, cmd?, shift?, alt?}` / `type_text {text}` | Keyboard input (shortcuts) |
-| `clipboard {action, text?}` | Cut, copy or paste in the focused text field (⌘X / ⌘C / ⌘V; refused when none has the focus; cut and copy write the system clipboard); `inspect_ui` → `copied` is what was copied |
+| `clipboard {action, text?}` | Cut, copy or paste in the focused text field (⌘X / ⌘C / ⌘V; refused when none has the focus; cut and copy write the system clipboard); `ui_inspect` → `copied` is what was copied |
 | `pointer_gesture {events}` | Gestures in normalized image coordinates (brush strokes, gradients, crop handles) |
 
 In headless mode these return a tool error explaining how to start the app.
 
 ### One tool per command
 
-Everything is a command in LightCraft, so `tools/list` also contains one tool per entry of the
-command registry (engine commands, plus the app's UI commands such as `view.detail` when
+Everything is a command in LightCraft. With `--command-tools`, `tools/list` also contains one tool per
+entry of the command registry (engine commands, plus the app's UI commands such as `view.detail` when
 connected): the id with `.` replaced by `_` and a `cmd_` prefix — `photo.rate` → `cmd_photo_rate`,
 `develop.set` → `cmd_develop_set`, `edit.undo` → `cmd_edit_undo`. Arguments are the command's
-JSON params (documented in each tool's description and by `list_commands`). Pass `--compact` to
-leave these per-command tools out when a client struggles with a large tool list; `run_command`
-still reaches every command.
+JSON params (documented in each tool's description and by `command_list`). Per-command tools are
+not advertised by default, but `command_run` still reaches every command. When both flags are
+passed, the last one wins; `--compact` turns per-command advertising off again.
 
 Slideshow slides, for example: `cmd_slideshow_layout` reads or changes the slide layout (margins,
 zoom to fill, stroke border, cast shadow, backdrop colour, colour wash, background image; saved with
@@ -234,13 +358,23 @@ sequence in a folder, or an AV1 video (no audio). It runs in the background and 
 `cmd_slideshow_exportStatus` gives the result (`pages`, `files`, or `frames` / `samples` / `seconds` for video) or the
 error. With `wait: true` the call blocks and replies with the result.
 
+### Find photos with missing metadata
+
+Pass `{"filter":{"missing":"caption"}}` to `query_photos` to find blank captions.
+Other choices are `gps`, `keywords`, `title`, `camera`, `lens`, `creator`, `copyright`,
+`rating`, `flag` and `label`. You can combine this with other filters.
+
+In Connect mode the app must confirm `missingMetadataApplied: true` on each
+`catalog.query` page that uses this filter or a Missing Value rule. If an older app
+omits the confirmation, the MCP server returns a tool error and withholds the photo IDs.
+
 ### Preview-only raws after an update
 
 A raw LightCraft couldn't decode when it was imported is shown from its embedded preview
 (`previewOnly` in `catalog.query`). The desktop app rechecks such photos in the background when a
 library opens in a newer (or older) LightCraft version, so a raw the new decoder handles develops
 from its raw data without a manual Reload. Headless sessions don't do this on their own: call
-`cmd_library_recheckPreviewOnly` (`{all: true}` ignores the version stamps, e.g. to test a decoder
+`command_run` with `id: "library.recheckPreviewOnly"` (`params: {all: true}` ignores the version stamps, e.g. to test a decoder
 build) → `{checked, updated, cleared}`. Like the app's recheck, it isn't an undo step and keeps
 develop settings and history.
 
@@ -252,9 +386,17 @@ develop settings and history.
 |---|---|
 | `lightcraft://library` | Source, filter, sort, selection, undo/redo labels (`library.state`) |
 | `lightcraft://photos` | Photos in the current view (`catalog.query`) |
-| `lightcraft://photo/active` | Everything about the active photo (`photo.inspect`), including the camera's focus point as `meta.focus` when the file records one ([focus-points.md](focus-points.md); `run_command photo.readFocusPoints {wait: true}` reads it for photos imported before it was read, a few KB per file) |
+| `lightcraft://photo/active` | Everything about the active photo (`photo.inspect`), including the camera's focus point as `meta.focus` when the file records one ([focus-points.md](focus-points.md); `command_run photo.readFocusPoints {wait: true}` reads it for photos imported before it was read, a few KB per file) |
 | `lightcraft://develop/active` | The active photo's develop settings (`develop.get`) |
 | `lightcraft://controls` | Every develop control with its current value (`develop.controls`) |
+
+`resources/templates/list` lists two templates that read any photo by id without changing the
+selection or the active photo; an unknown or non-numeric id is `-32002`:
+
+| URI template | Content |
+|---|---|
+| `lightcraft://photo/{id}` | Everything about that photo (`photo.inspect {id}`) |
+| `lightcraft://develop/{id}` | That photo's develop settings (`develop.get {id}`) |
 
 Read these resources again to poll current state; they are snapshots, and `initialize` advertises
 `resources.subscribe: false`. `lightcraft://photo/active` includes the photo's `id` and `develop`
@@ -283,6 +425,16 @@ invalid params, -32002 resource not found).
 With `--library`, a command whose change can't be written to disk (disk full, …) is an error too:
 `saved in memory but not written to disk: <reason>; LightCraft will retry` — the change is applied in the session and
 written by the next successful save (see [control-protocol.md](control-protocol.md#when-the-library-cant-be-saved)).
+
+Use `command_run` with `photo.labHistogram` to count CIE Lab samples in
+a render of the photo with its stored edits. It takes an optional photo `id`,
+render `size` and scope `space`. Like `photo.waveform` and `photo.vectorscope`,
+it decodes the file when needed without updating the catalog. As in Pixel
+Values, Lab uses the sRGB appearance and D65 white. It measures the edit
+without the window's soft proofing or hidden color grading wheels, so its
+counts differ from the Edit panel's Lab histogram while either is on.
+The arrays `l`, `a` and `b` each sum to `total`. L* bins run from 0 to 100.
+Subtract 128 from an a* or b* index for its signed value.
 
 ## One-shot commands: `lightcraft-cli run`
 
@@ -343,8 +495,8 @@ can add what](apple-photos.md#how-it-works).
 
 ## Export progress and cancellation
 
-Headless direct `export`, `command_run` / `run_command` with `app.export`, and `cmd_app_export`
-calls report photo-count progress when `params._meta.progressToken` is a string or number.
+Headless direct `export`, `command_run` with `app.export`, and `cmd_app_export`
+(listed with `--command-tools`) calls report photo-count progress when `params._meta.progressToken` is a string or number.
 Notifications are strictly increasing, at most ten per second plus the final total. No token
 means no notifications. `ping` is answered at photo boundaries; other requests wait in order
 until the export ends. EOF lets a pending export finish and preserves queued requests.
@@ -353,7 +505,13 @@ until the export ends. EOF lets a pending export finish and preserves queued req
 photo, suppressing its response. Unknown/completed request ids are ignored. A photo already
 being processed finishes first: completed photos remain, each written with the existing atomic
 file writer, and there are no partial files to delete. Unrelated outputs and earlier exports
-are untouched. A failed export is an `isError` tool result. Transport mutexes recover poisoning.
+are untouched. In a headless batch export, a photo that fails while it is exported (a missing
+original, for one) is listed as `{photo, file, error}` in `files` and later photos continue
+exporting; when every photo fails, the request is an `isError` tool result that names the
+first failure. A photo that can't be prepared (a generated demo photo exported as Original, an
+export too large for the computer's memory) makes the whole request an `isError` tool result
+before anything is written, as in the desktop app. A failed single-photo export is an `isError`
+tool result. Transport mutexes recover poisoning.
 
 If a protocol write or flush fails, the CLI reports the output error and shuts down without
 waiting for stdin to close. Output failures are observable only when writing. An active direct

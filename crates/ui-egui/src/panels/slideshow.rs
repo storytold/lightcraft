@@ -28,6 +28,7 @@
 //! where they are. A photo drawn on its own, and a slide with overlays (drawn into its texture,
 //! where they can cross the cell's edge), move as a whole. A title screen does not move.
 
+use craft::theme::TypeRole;
 use egui::{Align2, Color32, Pos2, Rect, pos2, vec2};
 use lightcraft_catalog::PhotoId;
 use lightcraft_engine::slideshow::{Item, Playback, Tick, Title};
@@ -91,7 +92,7 @@ pub fn start(app: &mut LightcraftApp, p: &Value, now: f64) -> Result<Value, Stri
     app.ui.fullscreen = true;
     app.ui.zoom = crate::state::Zoom::Fit;
     app.ui.tool.clear();
-    let _ = app.session.end_interaction();
+    app.end_drag();
     Ok(out)
 }
 
@@ -270,9 +271,9 @@ fn wanted(play: &Playback, now: f64) -> Vec<(Item, u32)> {
 /// The texture to draw for slide `item`: its own render, else (a photo) the loupe's or a
 /// thumbnail (a slide stepped to with ←/→ shows at once, sharp when its render lands). A title
 /// screen has nothing to stand in for it: the black canvas shows until it lands.
-fn texture(app: &LightcraftApp, item: Item) -> Option<&crate::render::Tex> {
+fn texture(app: &LightcraftApp, item: Item, physical_bounds: [f32; 2]) -> Option<&crate::render::Tex> {
     let Item::Photo(id) = item else { return app.renderer.textures.get(&Slot::Slide(item)) };
-    slide_texture(app, id).or_else(|| app.renderer.textures.get(&Slot::Main).filter(|t| t.photo == id)).or_else(|| app.renderer.thumb(id))
+    slide_texture(app, id).or_else(|| app.renderer.main_for_fit(id, physical_bounds)).or_else(|| app.renderer.thumb(id))
 }
 
 /// Photo `id`'s own slide render.
@@ -384,6 +385,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     app.renderer.release_slides(&keep);
     let p = ui.painter_at(canvas);
     p.rect_filled(canvas, 0.0, Color32::BLACK);
+    let physical_bounds = [canvas.width() * ui.ctx().pixels_per_point(), canvas.height() * ui.ctx().pixels_per_point()];
     let rect_of = |t: &crate::render::Tex| super::detail::fit_texture_rect(canvas, t.size);
     let view_of = |id: Item| {
         if id == frame.current {
@@ -395,7 +397,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         }
     };
     let draw_on = |p: &egui::Painter, id: Item, alpha: f32| -> Option<Rect> {
-        let t = texture(app, id)?;
+        let t = texture(app, id, physical_bounds)?;
         let r = rect_of(t);
         paint(p, t, r, moving_part(app, id, t), view_of(id), Color32::WHITE.gamma_multiply(alpha.clamp(0.0, 1.0)));
         Some(r)
@@ -417,8 +419,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         // crossfade: where the slides overlap the new one goes over the old at `k`; where only
         // the old one is, it fades to the backdrop
         (Some(from), None) => {
-            let new_rect = texture(app, frame.current).map(rect_of);
-            if let Some(r) = texture(app, from).map(rect_of) {
+            let new_rect = texture(app, frame.current, physical_bounds).map(rect_of);
+            if let Some(r) = texture(app, from, physical_bounds).map(rect_of) {
                 match new_rect {
                     Some(n) => {
                         draw_on(&p.with_clip_rect(n.intersect(canvas)), from, 1.0);
@@ -444,7 +446,6 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 /// The playback controls: previous, play / pause, next, slide n of N, end. They appear when the
 /// pointer moves and fade out [`CONTROLS_SECS`] after it stops (or stay while it is over them).
 fn controls(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect, now: f64) {
-    let t = crate::theme::Tokens::get(ui.ctx());
     let pos = ui.input(|i| i.pointer.latest_pos());
     let pressed = ui.input(|i| i.pointer.any_pressed());
     let bar = Rect::from_center_size(pos2(canvas.center().x, canvas.bottom() - 56.0), vec2(300.0, 44.0));
@@ -469,7 +470,7 @@ fn controls(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect, now: f64) 
     let mut child =
         ui.new_child(egui::UiBuilder::new().max_rect(bar.shrink2(vec2(10.0, 4.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
     child.set_opacity(alpha);
-    child.spacing_mut().item_spacing.x = 4.0;
+    child.spacing_mut().item_spacing.x = craft::ui::runtime::env::Env::of(&child).tokens.space.gap.inline;
     let size = vec2(36.0, 36.0);
     let mut fire = None;
     if icon_button(&mut child, "slideshowPrevious", Icon::ChevronLeft, size, false, true, "Previous slide (←)").clicked() {
@@ -488,7 +489,13 @@ fn controls(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect, now: f64) 
         Some(Title::Ending) => crate::i18n::tr("End").to_string(),
         None => format!("{n} / {of}"),
     };
-    child.painter().text(r.center(), Align2::CENTER_CENTER, label, t.font(13.0), Color32::from_gray(230).gamma_multiply(alpha));
+    child.painter().text(
+        r.center(),
+        Align2::CENTER_CENTER,
+        label,
+        crate::theme::Tokens::role(&child, TypeRole::Body),
+        Color32::from_gray(230).gamma_multiply(alpha),
+    );
     if icon_button(&mut child, "slideshowEnd", Icon::Close, size, false, true, "End slideshow (Esc)").clicked() {
         fire = Some("slideshow.end");
     }
