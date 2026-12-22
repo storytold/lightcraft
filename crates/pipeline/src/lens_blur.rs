@@ -155,16 +155,16 @@ pub fn window_for_reads(
 pub fn key(s: &DevelopSettings, limit: usize) -> String {
     let mut k = String::new();
     if active(s) {
-        k = match focus_mask(s) {
-            Some(m) => format!("{:?}|{m:?}", s.lens_blur),
-            None => format!("{:?}", s.lens_blur),
-        };
+        k = format!("{:?}", s.lens_blur);
     }
-    for m in blurring_masks(s, limit) {
+    let mut masked = false;
+    for m in focus_mask(s).filter(|_| active(s)).into_iter().chain(blurring_masks(s, limit)) {
         k.push_str(&format!("|{m:?}"));
+        masked = true;
     }
-    // a mask's luminance / colour ranges select on the exposed image
-    if !k.is_empty() {
+    // a mask's luminance / colour ranges select on the exposed image; nothing else here reads the exposure, so
+    // without a mask an exposure drag keeps the blurred image (#5346)
+    if masked {
         k.push_str(&format!("|{}", s.light.exposure.to_bits()));
     }
     k
@@ -946,6 +946,29 @@ mod tests {
         assert_eq!(made(&s), 0, "exposure comes after the blur");
         s.lens_blur.amount = 30.0;
         assert_eq!(made(&s), 1, "another blur");
+    }
+
+    /// The exposure moves what a luminance range selects, so a blur that follows one is rendered again.
+    #[test]
+    fn a_cached_blur_follows_the_exposure_its_mask_selects_on() {
+        use crate::{RenderRequest, SourceInfo, StageCache, render, render_cached};
+        let src = std::sync::Arc::new(Rgb32f::from_fn(96, 64, |x, y| if (x / 4 + y / 4) % 2 == 0 { [0.6; 3] } else { [0.3; 3] }));
+        let shape = MaskShape::LuminanceRange { lo: 0.5, hi: 1.0, lo_feather: 0.1, hi_feather: 0.1 };
+        let range = Mask { id: 7, components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }], ..Mask::default() };
+        let mut focused = on(60.0);
+        focused.lens_blur.focus_mask = Some(7);
+        focused.lens_blur.transition = 0.0;
+        focused.masks.push(range.clone());
+        let mut blurring = DevelopSettings::default();
+        blurring.masks.push(range);
+        blurring.masks[0].adjust.lens_blur = 60.0;
+        for (name, mut s) in [("focus mask", focused), ("blurring mask", blurring)] {
+            let (info, req, cache) = (SourceInfo::default(), RenderRequest::fit(96, 64), StageCache::default());
+            render_cached(&src, &info, &s, &req, &cache);
+            // the range takes in both tones before, neither after
+            s.light.exposure = -5.0;
+            assert!(render_cached(&src, &info, &s, &req, &cache).image == render(&src, &info, &s, &req).image, "{name}");
+        }
     }
 
     #[test]

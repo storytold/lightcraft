@@ -2,11 +2,11 @@
 
 ## Unreleased
 
-### Slider drags with Lens Blur on the subject do less work
-- With Lens Blur focused on the photo's subject (no focus mask, no fixed focus area, no person found), every render
-  made a small copy of the whole photo to estimate the subject from, including a turned copy of a rotated photo. That
-  is now made only when the blur itself is rendered again, so dragging Exposure or another slider that comes after the
-  blur skips it. The picture is the same (issue #5346).
+### Slider drags with Lens Blur on do less work
+- Dragging Exposure no longer renders the blur again at every step, unless a mask sets the focus or has a blur of its
+  own (it may select by brightness). With the focus on the photo's subject, sliders that come after the blur, such as
+  Contrast, also no longer estimate the subject from the whole photo at every step. The picture is the same
+  (issue #5346).
 
 ### A clearer selection in the filmstrip
 - A selected thumbnail in the filmstrip now has a ring set a little apart from the picture, in place of the grey
