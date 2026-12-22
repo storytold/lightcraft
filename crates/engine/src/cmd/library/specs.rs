@@ -1111,6 +1111,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     if n == 0 {
                         return Ok(json!({"changed": 0}));
                     }
+                    s.skip_auto_write_for_library_only(&ops);
                     s.commit("Edit Info", Op::Batch { ops })?;
                     // marked once the commit landed (a refused one marks nothing)
                     s.own_gps(owned);

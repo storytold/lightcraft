@@ -1790,6 +1790,23 @@ pub(crate) fn lookups_in(
 }
 
 impl Session {
+    /// Leaves the automatic sidecar write out of the next command when `ops` change only what files do not hold
+    /// yet (the country code, [`lightcraft_catalog::Meta::COUNTRY_CODE_LIBRARY_ONLY`]): a sidecar would be created or
+    /// rewritten for a change it cannot carry.
+    pub(crate) fn skip_auto_write_for_library_only(&mut self, ops: &[Op]) {
+        let library_only = |op: &Op| match op {
+            Op::SetMeta { id, meta } => self.catalog.photo(*id).is_some_and(|ph| {
+                let mut same = ph.meta.clone();
+                same.country_code.clone_from(&meta.country_code);
+                same == **meta
+            }),
+            _ => false,
+        };
+        if lightcraft_catalog::Meta::COUNTRY_CODE_LIBRARY_ONLY.is_some() && !ops.is_empty() && ops.iter().all(library_only) {
+            self.skip_auto_write = true;
+        }
+    }
+
     /// The sidecar naming for photo `id`: the library's, except under Stem naming when another
     /// catalogued file shares the stem (`IMG_0001.CR3` + `IMG_0001.JPG`) and owns the stem
     /// sidecar — a raw first, else the first by file name. The others use Full naming
