@@ -164,10 +164,10 @@ fn the_second_windows_grid_says_a_thumbnail_is_loading() {
     assert_eq!(r["ok"], true, "{r}");
     h.step();
     h.step();
-    let tiles = ids(&h, crate::panels::second::PHOTO_WIDGET_PREFIX);
-    assert!(!tiles.is_empty(), "the second window's grid is drawn");
-    let second = spoken_loading(&h) - main;
-    assert!(second > 0 && second <= tiles.len(), "{second} of the second window's {} tiles say they are loading", tiles.len());
+    // (the tiles painted: one scrolled out of the window shows no cue and says nothing of it)
+    let painted = h.app.renderer.second_grid.len();
+    assert!(painted > 0, "the second window's grid is drawn: {:?}", ids(&h, crate::panels::second::PHOTO_WIDGET_PREFIX));
+    assert_eq!(spoken_loading(&h) - main, painted, "every painted tile says it is loading");
     open.set(true);
     assert!(h.settle(SETTLE));
     h.step();
