@@ -316,10 +316,11 @@ the values the camera chose for the frame.
 
 With Settings → Import → **Use the sharpening and noise reduction the camera recorded** (`library.preferences`
 `{"import": {"cameraDetail": true}}`, off by default) a raw's import look starts from the sharpening, noise-reduction,
-`Clarity2012` and `Texture` values, read as the same `crs:` names are and kept within the sliders' ranges
-(`crates/engine/src/camera_detail.rs`, issue #6397). A default preset goes on top; Reset and Before return to it, and
-the photo counts as unedited. The tone and colour fields are not read: the camera look fitted to the embedded JPEG
-already follows them. Photos already in the library don't change when the setting does.
+`Clarity2012` and `Texture` values its file records, read as the same `crs:` names are and kept within the sliders'
+ranges (`crates/engine/src/camera_detail.rs`, issue #6397). A raw that records none, or is shown only from its embedded
+preview, keeps the usual defaults, and so does any single value a file doesn't record. A default preset goes on top;
+Reset and Before return to it, and the photo counts as unedited. The tone and colour fields are not read: the camera
+look fitted to the embedded JPEG already follows them. Photos already in the library don't change when the setting does.
 
 ## Spot removal
 

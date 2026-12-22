@@ -5,9 +5,11 @@
 ### Raws can start from the camera's sharpening and noise reduction
 - Nikon Z cameras record their Picture Control's sharpening (and, on the Z 8, Z 9 and Z f, its clarity and mid-range
   sharpening) and their noise reduction in every NEF. Turn on Settings → Import → **Use the sharpening and noise
-  reduction the camera recorded** and new raws start from those values instead of LightCraft's generic ones; a
-  default preset still goes on top, and Reset returns to that import look (the camera's values with the default
-  preset over them). Off by default; photos already in the library don't change. Agents: `library.preferences {"import": {"cameraDetail": true}}` (issue #6397).
+  reduction the camera recorded** and new raws start from the values their file records instead of LightCraft's
+  generic ones. A raw that records none, or is shown only from its embedded preview, keeps the usual defaults, and so
+  does any single value a file doesn't record. A default preset still goes on top, and Reset returns to that import
+  look (the camera's values with the default preset over them). Off by default; photos already in the library don't
+  change. Agents: `library.preferences {"import": {"cameraDetail": true}}` (issue #6397).
 
 ### Leaving a text field saves your edit
 - Edits to Info, Copyright, Creator, the Auto Import album, slideshow text and template names, and effect preset
