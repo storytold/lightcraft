@@ -774,6 +774,7 @@ fn op_variants_are_versioned() {
             Op::SetDngOrigin { .. } => 27,
             Op::SetSidecarReadProfile { .. } => 23,
             Op::SetAlbumPhotoOrder { .. } => 26,
+            Op::SetCountryCode { .. } => 28,
         }
     }
     /// v28: `Meta.country_code`; v27: `Photo.dng_origin`.
@@ -1070,6 +1071,7 @@ fn country_codes_wait_for_the_format_28_snapshot() {
     photo.meta.country_code = "FR".into();
     let coded = Op::SetMeta { id, meta: Box::new(photo.meta.clone()) };
     assert!(journal.append(&[Op::Batch { ops: vec![coded.clone()] }]).is_err());
+    assert!(journal.append(&[Op::SetCountryCode { id, code: "FR".into() }]).is_err());
     assert!(journal.append(&[Op::AddPhoto { photo: Box::new(photo) }]).is_err());
     journal.append(&[plain]).unwrap();
     drop(journal);
@@ -1079,8 +1081,20 @@ fn country_codes_wait_for_the_format_28_snapshot() {
     assert!(snapshot_version(&files) > 27, "a format-27 build refuses the library");
     journal.append(&[coded]).unwrap();
     drop(journal);
-    let (_, reopened, _) = Journal::open(Box::new(files)).unwrap();
+    let (mut journal, mut reopened, _) = Journal::open(Box::new(files.clone())).unwrap();
     assert_eq!(reopened.photo(id).unwrap().meta.country_code, "FR");
+    // a change of the code alone has its own op, with an exact inverse, and replays
+    let mut meta = reopened.photo(id).unwrap().meta.clone();
+    meta.country_code = "DE".into();
+    let alone = Op::set_meta(reopened.photo(id).unwrap(), meta.clone());
+    assert_eq!(alone, Op::SetCountryCode { id, code: "DE".into() });
+    assert_eq!(reopened.apply(alone.clone()).unwrap(), Op::SetCountryCode { id, code: "FR".into() });
+    meta.city = "Berlin".into();
+    assert!(matches!(Op::set_meta(reopened.photo(id).unwrap(), meta), Op::SetMeta { .. }), "with other text it is a metadata change");
+    journal.append(&[alone]).unwrap();
+    drop(journal);
+    let (_, reopened, _) = Journal::open(Box::new(files)).unwrap();
+    assert_eq!(reopened.photo(id).unwrap().meta.country_code, "DE");
 }
 
 // ---- an upgrade keeps what it replaces

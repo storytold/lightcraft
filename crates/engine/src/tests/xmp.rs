@@ -3776,17 +3776,32 @@ fn a_country_code_alone_is_left_out_of_the_sidecar_write_per_photo_and_on_undo_a
     s.execute("edit.undo", &json!({})).unwrap();
     s.execute("edit.redo", &json!({})).unwrap();
     assert!(!src.join("a.xmp").exists(), "undo and redo of a country code alone write no sidecar");
-    // a direct undo (no command around it) leaves nothing behind for the next command
-    s.undo_step().unwrap();
-    s.redo_step().unwrap();
-    assert!(s.auto_write_exempt.is_empty(), "no exemption is left for a later command");
     // the same code again changes nothing a file holds
     let _ = std::fs::remove_file(src.join("a.xmp"));
     s.execute("photo.setMeta", &json!({"ids": [a], "countryCode": "DE"})).unwrap();
     assert!(!src.join("a.xmp").exists(), "a repeated code alone writes no sidecar");
-    // a position cleared on purpose is still written
+    // a position cleared on purpose is still written, undone and redone too
     s.execute("photo.setMeta", &json!({"ids": [a], "gps": null, "countryCode": "IT"})).unwrap();
     assert!(src.join("a.xmp").exists(), "an explicit position change keeps its sidecar write");
+    for step in ["edit.undo", "edit.redo"] {
+        std::fs::remove_file(src.join("a.xmp")).unwrap();
+        s.execute(step, &json!({})).unwrap();
+        assert!(src.join("a.xmp").exists(), "{step} of an explicit position change");
+    }
+    // a code alone on that photo, whose position is LightCraft's now, writes none, undone and redone neither
+    std::fs::remove_file(src.join("a.xmp")).unwrap();
+    s.execute("photo.setMeta", &json!({"ids": [a], "countryCode": "ES"})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(!src.join("a.xmp").exists(), "a code alone on a photo with its own position");
+    // a code alone, the library saved, then other text, all in one command: the text still reaches the sidecar
+    s.execute_fn("test.saveBetween", |s| {
+        s.execute("photo.setMeta", &json!({"ids": [a], "countryCode": "PT"}))?;
+        s.execute("library.compact", &json!({}))?;
+        s.execute("photo.setMeta", &json!({"ids": [a], "title": "Later"}))
+    })
+    .unwrap();
+    assert!(std::fs::read_to_string(src.join("a.xmp")).is_ok_and(|x| x.contains("Later")), "an edit after a save inside the command");
     drop(s);
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&lib);
@@ -3812,7 +3827,6 @@ fn a_later_country_code_request_does_not_suppress_an_earlier_write_in_the_same_c
     s.execute("photo.setMeta", &json!({"ids": [id], "countryCode": "FR"})).unwrap();
     s.depth -= 1;
     s.auto_write_sidecars_since(log_start);
-    s.auto_write_exempt.clear();
     assert!(src.join("a.xmp").exists(), "the title edit in the same command still reaches the sidecar");
     drop(s);
     let _ = std::fs::remove_dir_all(&src);

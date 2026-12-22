@@ -333,6 +333,13 @@ fn untouched_of(photos: &[&Photo]) -> HashSet<PhotoId> {
 }
 
 impl Op {
+    /// The op that gives `photo` the metadata `meta`: [`Op::SetCountryCode`] when nothing but the code would change.
+    pub fn set_meta(photo: &crate::Photo, meta: crate::Meta) -> Self {
+        let mut coded = photo.meta.clone();
+        coded.country_code.clone_from(&meta.country_code);
+        if coded == meta { Op::SetCountryCode { id: photo.id, code: meta.country_code } } else { Op::SetMeta { id: photo.id, meta: Box::new(meta) } }
+    }
+
     /// Every photo the op refers to.
     pub fn photo_ids(&self, out: &mut impl FnMut(PhotoId)) {
         match self {
@@ -343,6 +350,7 @@ impl Op {
             | Op::SetLabel { id, .. }
             | Op::SetDevelop { id, .. }
             | Op::SetMeta { id, .. }
+            | Op::SetCountryCode { id, .. }
             | Op::SetDeleted { id, .. }
             | Op::SetLocal { id, .. }
             | Op::SetVersions { id, .. }
