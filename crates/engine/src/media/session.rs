@@ -145,10 +145,10 @@ impl crate::Session {
             }
             (source, salt)
         } else {
-            // (a temporary render keeps the photo's own decode: a look decode for a hovered look, or a plain one for a
-            // hovered profile, would replace the cached one and decode the raw again at the next ordinary render)
-            let source = if temporary { self.media.source_ref_temporary(p, &q, level) } else { self.media.source_ref(&q, level) };
-            (source, self.media.denoise_salt(p.id, settings))
+            // (these settings are not the photo's own, so the source keeps the photo's own decode: a look decode for a
+            // hovered look or a Before side without one, or a plain one for a hovered profile or a Before side with
+            // a look, would replace the cached one and decode the raw again at the next ordinary render)
+            (self.media.source_ref_temporary(p, &q, level), self.media.denoise_salt(p.id, settings))
         }
     }
 
@@ -168,7 +168,8 @@ impl crate::Session {
         } else {
             source_edge_needed(&p, &settings, apply_crop, max_w.max(max_h))
         });
-        // the Before side develops with the Before settings' camera profile (or none), not the edit's
+        // the Before side develops with the Before settings' camera profile (or none), not the edit's, from the photo's
+        // own decode (a photo with a look has the look's decode, whatever its Before settings name)
         let (source, denoise_salt) = if before {
             self.snapshot_source(&p, &settings, level, false)
         } else {

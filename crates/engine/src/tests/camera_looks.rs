@@ -237,7 +237,12 @@ fn a_hover_preview_keeps_the_photos_own_decode() {
 
         let mut settings = (*s.catalog.photo(id).unwrap().develop).clone();
         settings.profile.id = hovered.into();
-        let jobs = [s.preview_job(id, 96, 64, true, &settings).unwrap(), s.variant_job(id, &settings, 64).unwrap()];
+        // (and the Before side, which develops with settings of its own)
+        let jobs = [
+            s.preview_job(id, 96, 64, true, &settings).unwrap(),
+            s.variant_job(id, &settings, 64).unwrap(),
+            s.render_job(id, 96, 64, true, true).unwrap(),
+        ];
         for job in jobs {
             let r = job.run();
             assert!(r.rendered.is_ok());
