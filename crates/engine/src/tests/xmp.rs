@@ -3730,3 +3730,23 @@ fn film_fields_round_trip_through_the_sidecar() {
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&lib);
 }
+
+#[test]
+fn a_country_code_edit_alone_writes_no_sidecar_but_other_text_does() {
+    let src = temp_dir("code-only");
+    let lib = temp_dir("code-only-library");
+    write_png(&src.join("a.png"), 3);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src]})).unwrap();
+    let id = s.catalog.photos().find(|p| p.file_name == "a.png").unwrap().id.0;
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    s.execute("photo.setMeta", &json!({"ids": [id], "countryCode": "FR"})).unwrap();
+    assert_eq!(s.catalog.photo(lightcraft_catalog::PhotoId(id)).unwrap().meta.country_code, "FR");
+    assert!(!src.join("a.xmp").exists(), "a code only the library holds makes no sidecar");
+    s.execute("photo.setMeta", &json!({"ids": [id], "city": "Paris", "countryCode": "DE"})).unwrap();
+    assert!(src.join("a.xmp").exists(), "other text still reaches the sidecar");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
