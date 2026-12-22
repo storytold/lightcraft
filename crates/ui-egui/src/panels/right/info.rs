@@ -731,6 +731,14 @@ fn meta_field(app: &mut LightcraftApp, ui: &mut egui::Ui, label: &str, key: &str
     });
     if let Some(save) = r.save {
         // a refused edit (a country code that isn't two letters) says why instead of silently reverting
+        let refused = save.params[key].as_str().filter(|t| key == "countryCode" && lightcraft_catalog::Meta::country_code_of(t).is_none());
+        if let (Some(typed), Some(crate::text_field::Ending::Return)) = (refused, r.ending) {
+            // the text typed stays in the field, still edited, to be corrected (Esc gives it up; leaving the field does too)
+            let seen = ui.ctx().cumulative_pass_nr();
+            let edit = FieldEdit { text: typed.to_owned(), start: value.to_owned(), targets: Arc::clone(targets), mixed, typed: true, seen };
+            ui.data_mut(|d| d.insert_temp(id, Some(edit)));
+            crate::text_field::focus(ui.ctx(), &widget);
+        }
         if let Err(e) = app.run(save.command, save.params) {
             app.toast_error(ui.ctx(), e);
         }
