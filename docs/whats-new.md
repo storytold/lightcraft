@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Language: Sync with System
+- Settings ▸ General ▸ Language has a new first choice, Sync with System. Choosing it switches to the system's
+  preferred language right away (the browser's in the web build) and keeps following it each time LightCraft starts.
+  Before, a language chosen once was kept for good and nothing went back. A new installation starts with it chosen,
+  and choosing any language turns it off.
+
+### The desktop app starts in the system's language
+- On macOS, Windows and Linux, a library with no saved settings now opens in the first of the system's preferred
+  languages that LightCraft has a catalog for (Russian for `ru-SK`, German for `de-AT`), as the web build follows the
+  browser's languages. Before, it opened in English unless `LIGHTCRAFT_LANGUAGE` was set. A language chosen in
+  Settings ▸ General ▸ Language is kept as before.
+
 ### Rating, flag and colour label changes confirm what happened
 - Rating, flag and colour label changes show the same bottom toast from shortcuts, menus and buttons. This includes
   `Shift+X`, `Shift+Z`, `Shift+U`, grid `Shift+P` and `[` / `]`. When Shift or Auto Advance moves on, the toast reports

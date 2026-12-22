@@ -5,8 +5,9 @@ use craft::theme::TypeRole;
 const NAV_W: f32 = 180.0;
 
 /// The Navigator: while zoomed in, a mini map of the photo at the canvas' bottom right with the
-/// visible region outlined; click or drag on it to pan. Returns the area it covers.
-pub(super) fn navigator(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect, img: Rect, id: PhotoId) -> Option<Rect> {
+/// visible region outlined; click or drag on it to pan. `area` is what the photo is fitted into (its
+/// pane beside Before). Returns the area it covers.
+pub(super) fn navigator(app: &mut LightcraftApp, ui: &mut egui::Ui, (canvas, area): (Rect, Rect), img: Rect, id: PhotoId) -> Option<Rect> {
     let zoomed = img.width() > canvas.width() + 1.0 || img.height() > canvas.height() + 1.0;
     if !app.ui.navigator || !zoomed || app.ui.fullscreen {
         return None;
@@ -39,7 +40,15 @@ pub(super) fn navigator(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect
         // centre the view on the point under the pointer
         let u = ((q.x - frame.left()) / frame.width()).clamp(0.0, 1.0);
         let v = ((q.y - frame.top()) / frame.height()).clamp(0.0, 1.0);
+        // Hold the renders while a drag moves the photo, as the loupe's own drag does: near the map's border the pan
+        // changes but the photo stays at its edge. A click gets its sharp view at once.
+        let drawn = |pan| super::geometry::bounded_pan(area, img.size(), pan);
+        let moved = drawn(app.ui.pan) != drawn((u, v));
         app.ui.pan = (u, v);
+        if moved && resp.dragged() {
+            app.size_hold.extend(resp.ctx.input(|i| i.time));
+            resp.ctx.request_repaint();
+        }
     }
     Some(frame.expand(5.0))
 }

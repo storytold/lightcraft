@@ -462,6 +462,129 @@ fn sharpen_deep_survives_non_finite_samples() {
     output_sharpen_deep(&mut all_nan, SharpenFor::Screen, SharpenAmount::Standard);
 }
 
+/// Output sharpening works in place, a band of rows at a time: every pixel is bit for bit what filtering whole planes
+/// gives, for images that end around a band's edge or are smaller than a band or the filter, and for non-finite samples.
+#[test]
+fn banded_sharpening_matches_whole_image_sharpening() {
+    let band = encoding::SHARPEN_BAND;
+    for h in [3, 4, 7, band - 1, band, band + 1, band + 2, band + 3, band + 4, 2 * band + 1] {
+        assert_sharpens_like_whole_image(3, h, SharpenFor::Matte, SharpenAmount::High);
+    }
+    for target in [SharpenFor::Screen, SharpenFor::Glossy, SharpenFor::Matte] {
+        for amount in [SharpenAmount::Low, SharpenAmount::Standard, SharpenAmount::High] {
+            assert_sharpens_like_whole_image(8, band + 3, target, amount);
+        }
+    }
+}
+
+/// Noise in each sample type (the float one with samples out of range and non-finite ones), sharpened both ways.
+fn assert_sharpens_like_whole_image(w: usize, h: usize, target: SharpenFor, amount: SharpenAmount) {
+    let mut seed = 1u32;
+    let mut noise = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed
+    };
+    let whole = |src: Vec<[f32; 3]>| unsharp_whole(w, h, &src, target, amount).unwrap().into_flattened();
+    let deep = |samples: DeepSamples| {
+        let mut img = DeepImage { width: w, height: h, space: OutputSpace::Srgb, samples };
+        output_sharpen_deep(&mut img, target, amount);
+        img.samples
+    };
+    let case = format!("{w} x {h}, {target:?}, {amount:?}");
+
+    let mut img = Rgba8 { width: w, height: h, data: (0..w * h).map(|_| noise().to_le_bytes()).collect() };
+    let mut want = img.clone();
+    let sharp = whole(img.data.iter().map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]).collect());
+    for (p, v) in want.data.iter_mut().zip(sharp.as_chunks::<3>().0) {
+        for c in 0..3 {
+            p[c] = v[c].round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    output_sharpen(&mut img, target, amount);
+    assert!(img == want, "8-bit, {case}");
+
+    let v: Vec<u16> = (0..w * h * 3).map(|_| noise() as u16).collect();
+    let sharp = whole(v.as_chunks::<3>().0.iter().map(|p| p.map(|x| x as f32)).collect());
+    let want: Vec<u16> = sharp.iter().map(|s| s.round().clamp(0.0, 65535.0) as u16).collect();
+    let DeepSamples::U16(got) = deep(DeepSamples::U16(v)) else { panic!("expected U16 samples") };
+    assert!(got == want, "16-bit, {case}");
+
+    let v: Vec<f32> = (0..w * h * 3)
+        .map(|_| match noise() % 64 {
+            0 => f32::NAN,
+            1 => f32::INFINITY,
+            2 => f32::NEG_INFINITY,
+            _ => noise() as f32 / u32::MAX as f32 * 3.0 - 1.0,
+        })
+        .collect();
+    let sharp = whole(v.as_chunks::<3>().0.iter().map(|p| p.map(|x| if x.is_finite() { x } else { 0.0 })).collect());
+    let want: Vec<u32> = sharp.iter().map(|s| s.max(0.0).to_bits()).collect();
+    let DeepSamples::F32(got) = deep(DeepSamples::F32(v)) else { panic!("expected F32 samples") };
+    assert!(got.iter().map(|s| s.to_bits()).eq(want), "float, {case}");
+}
+
+/// The sharpened values of `src` (`w × h`) from filters over whole planes: the reference for the banded [`output_sharpen`].
+fn unsharp_whole(w: usize, h: usize, src: &[[f32; 3]], target: SharpenFor, amount: SharpenAmount) -> Option<Vec<[f32; 3]>> {
+    let (sigma, base) = match target {
+        SharpenFor::None => return None,
+        SharpenFor::Screen => (0.7f32, 0.65f32),
+        SharpenFor::Glossy => (0.8, 0.85),
+        SharpenFor::Matte => (1.0, 1.05),
+    };
+    let k = base
+        * match amount {
+            SharpenAmount::Low => 0.5,
+            SharpenAmount::Standard => 1.0,
+            SharpenAmount::High => 1.6,
+        };
+    if w < 3 || h < 3 {
+        return None;
+    }
+    let luma: Vec<f32> = src.iter().map(|p| 0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2]).collect();
+    let r = (3.0 * sigma).ceil() as isize;
+    let taps: Vec<f32> = (-r..=r).map(|d| (-((d * d) as f32) / (2.0 * sigma * sigma)).exp()).collect();
+    let norm: f32 = taps.iter().sum();
+    let taps: Vec<f32> = taps.iter().map(|t| t / norm).collect();
+    let gauss = |acc: f32, d: isize, v: f32| acc + v * taps[(d + r) as usize];
+    let blur = separable(&separable(&luma, w, h, r, true, 0.0, gauss), w, h, r, false, 0.0, gauss);
+    let lo = |acc: f32, _: isize, v: f32| acc.min(v);
+    let hi = |acc: f32, _: isize, v: f32| acc.max(v);
+    let lo = separable(&separable(&luma, w, h, 1, true, f32::INFINITY, lo), w, h, 1, false, f32::INFINITY, lo);
+    let hi = separable(&separable(&luma, w, h, 1, true, f32::NEG_INFINITY, hi), w, h, 1, false, f32::NEG_INFINITY, hi);
+    Some(
+        src.iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let (y, margin) = (luma[i], (hi[i] - lo[i]) * encoding::SHARPEN_OVERSHOOT);
+                // max/min rather than clamp: never panics, even on bounds a non-finite input left inverted or NaN.
+                let sharp = (y + (y - blur[i]) * k).max(lo[i] - margin).min(hi[i] + margin);
+                p.map(|v| v + sharp - y)
+            })
+            .collect(),
+    )
+}
+
+/// One pass of a separable filter over a `w × h` plane: each value folds (`f(acc, offset, value)`,
+/// from `init`) its neighbours up to `reach` away along a row (`horizontal`) or a column, edges repeated.
+fn separable(inp: &[f32], w: usize, h: usize, reach: isize, horizontal: bool, init: f32, f: impl Fn(f32, isize, f32) -> f32 + Sync) -> Vec<f32> {
+    let mut out = vec![0.0; inp.len()];
+    lightcraft_raster::par_rows(&mut out, w, |y, row| {
+        for (x, o) in row.iter_mut().enumerate() {
+            *o = (-reach..=reach).fold(init, |acc, d| {
+                let i = if horizontal {
+                    y * w + (x as isize + d).clamp(0, w as isize - 1) as usize
+                } else {
+                    (y as isize + d).clamp(0, h as isize - 1) as usize * w + x
+                };
+                f(acc, d, inp[i])
+            });
+        }
+    });
+    out
+}
+
 /// Exported files carry keywords as Lightroom Classic writes them: names flat in `dc:subject`
 /// (with the keywords containing them), full paths in `lr:hierarchicalSubject`, and nothing of
 /// a keyword left out of export. They used to carry the `a|b` paths in `dc:subject`.
