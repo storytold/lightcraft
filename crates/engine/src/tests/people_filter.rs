@@ -106,3 +106,25 @@ fn a_smart_album_made_from_rules_keeps_its_people_as_the_filter_does() {
     let all = s.execute("album.setRules", &json!({"id": id.0, "replace": true, "rules": {"people": [" "]}})).unwrap();
     assert_eq!((all["count"].as_u64(), rules(&s)), (Some(5), Default::default()), "a blank name asks for nobody");
 }
+
+/// The people chosen in the filter bar narrow a smart album that has people of its own; saving that view keeps both.
+#[test]
+fn saving_a_smart_albums_view_keeps_its_own_people_beside_the_filter_bars() {
+    let mut s = Session::new();
+    add_photos(&mut s);
+    for (album, bar, both) in [
+        (json!({"people": ["Ann", "Cid"]}), json!({"people": ["Bob", "Cid"]}), vec![2, 4]),
+        (json!({"people": ["Ann", "Bob"], "peopleAll": true}), json!({"people": ["Bob", "Cid"]}), vec![2]),
+        (json!({"person": "Ann"}), json!({"people": ["Bob"]}), vec![2]),
+        (json!({"people": ["Ann", "Cid"]}), json!({"rating": 0}), vec![1, 2, 4]),
+    ] {
+        s.execute("library.clearFilter", &json!({})).unwrap();
+        let own = s.execute("album.createSmart", &json!({"name": "Own", "rules": album})).unwrap()["id"].clone();
+        s.execute("library.source", &json!({"kind": "album", "id": own})).unwrap();
+        assert_eq!(filter(&mut s, bar.clone()), both, "{album} and {bar} in the view");
+        let saved = s.execute("album.createSmart", &json!({"name": "Saved"})).unwrap()["id"].clone();
+        s.execute("library.clearFilter", &json!({})).unwrap();
+        s.execute("library.source", &json!({"kind": "album", "id": saved})).unwrap();
+        assert_eq!(shown(&mut s), both, "{album} and {bar} saved");
+    }
+}

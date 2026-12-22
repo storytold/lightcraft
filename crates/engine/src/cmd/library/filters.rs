@@ -69,9 +69,14 @@ pub(super) fn view_rules(s: &Session) -> lightcraft_catalog::Filter {
                 patch.insert("rating".into(), cur["rating"].clone());
                 patch.insert("ratingOp".into(), cur["ratingOp"].clone());
             }
+            // so are the people and whether all of them are needed: "any" is the default, which alone would leave the
+            // album's own "all" with the bar's people
+            if !s.filter.people.is_empty() {
+                patch.insert("peopleAll".into(), s.filter.people_all.into());
+            }
             // the view as it is: a rule that no longer checks (its album was deleted) just matches
             // nothing there, and mustn't cost the filter bar's settings
-            let album_missing = base.missing.clone();
+            let album = base.clone();
             // Both filters are stored state. Either can contain a missing field
             // that a new command in this version wouldn't accept.
             let value = crate::cmd::filters::merged_filter_value(&base, &Value::Object(patch));
@@ -80,18 +85,24 @@ pub(super) fn view_rules(s: &Session) -> lightcraft_catalog::Filter {
                 rules.upgrade();
             }
             saved.only_none |= no_match;
-            // `missing` holds one value: when the bar chose another, the album's own condition
-            // stays as a Missing Value rule that must match too, as it does in the view
-            if let Some(own) = album_missing
-                && saved.missing.as_deref() != Some(own.as_str())
-                && saved.missing.is_some()
-            {
-                use lightcraft_catalog::rules::{Match, Rule, RuleSet};
-                let mut rules = Vec::new();
-                if let Some(existing) = saved.rule_set.take() {
-                    rules.push(Rule::Group { group: existing });
-                }
-                rules.push(Rule::Field { field: "missing".into(), op: "is".into(), value: Value::String(own) });
+            // `missing` holds one value and the people one choice: when the bar chose others, the album's own
+            // condition stays as a rule that must match too, as it does in the view
+            use lightcraft_catalog::rules::{Match, Rule, RuleSet};
+            let is = |field: &str, value: &str| Rule::Field { field: field.into(), op: "is".into(), value: value.into() };
+            let mut own = Vec::new();
+            if let Some(field) = album.missing.as_deref().filter(|own| saved.missing.as_deref() != Some(*own)) {
+                own.push(is("missing", field));
+            }
+            if let Some(name) = album.person.as_deref().filter(|own| saved.person.as_deref() != Some(*own)) {
+                own.push(is("person", name));
+            }
+            if !album.people.is_empty() && (&album.people, album.people_all) != (&saved.people, saved.people_all) {
+                let mode = if album.people_all { Match::All } else { Match::Any };
+                own.push(Rule::Group { group: RuleSet { mode, rules: album.people.iter().map(|name| is("person", name)).collect() } });
+            }
+            if !own.is_empty() {
+                let mut rules: Vec<Rule> = saved.rule_set.take().map(|group| Rule::Group { group }).into_iter().collect();
+                rules.append(&mut own);
                 saved.rule_set = Some(RuleSet { mode: Match::All, rules });
             }
             saved
