@@ -63,6 +63,8 @@ fn mark_broken(why: &str) {
         *w = Some(why.to_string());
     }
     BROKEN.store(true, Ordering::Relaxed);
+    // wake the workers queued for a turn so they see it now
+    PACE_FREED.notify_all();
 }
 
 /// Why the GPU stopped being used for faces (a device error), if it did.
@@ -278,10 +280,12 @@ struct Turn {
 impl Turn {
     fn take() -> Result<Self, String> {
         let mut p = PACE.lock().unwrap_or_else(PoisonError::into_inner);
+        // a waiter gives up as soon as the device is marked broken, not only once a slot frees up
+        check_device()?;
         while p.running >= p.concurrent {
             p = PACE_FREED.wait_timeout(p, Duration::from_millis(200)).map(|(g, _)| g).unwrap_or_else(|e| e.into_inner().0);
+            check_device()?;
         }
-        check_device()?;
         p.running += 1;
         Ok(Self { share: p.share, started: std::time::Instant::now() })
     }
@@ -514,8 +518,9 @@ impl FaceGpu {
         let d = self.dev;
         let commands = enc.finish();
         check_device()?;
+        // No check between the submit and the wait: an accepted submission is always waited for (bounded by
+        // TIMEOUT) before the caller lets go of its shutdown guard; the device is checked again right after.
         let index = d.queue.submit([commands]);
-        check_device()?;
         let slice = staging.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| {
