@@ -97,6 +97,7 @@
 //! | 25 | film stock, film camera and film lens (#5897) | `Meta.film_stock`, `Meta.film_camera`, `Meta.film_lens` |
 //! | 26 | Custom Order of an album's photos | `Op::SetAlbumPhotoOrder`, `Album.photo_order` |
 //! | 27 | raw duplicate detection after conversion | `Photo.dng_origin`, `Op::SetDngOrigin` |
+//! | 28 | Remove Hot Pixels on at import, for Before / After (#4256) | `Photo.imported_hot_pixels_on` |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -168,9 +169,12 @@ const FILM_FORMAT_VERSION: u32 = 25;
 const ALBUM_ORDER_FORMAT_VERSION: u32 = 26;
 /// The format that journals the original raw hash with its converted DNG.
 const DNG_ORIGIN_FORMAT_VERSION: u32 = 27;
+/// The format that records whether import turned Remove Hot Pixels on (`Photo.imported_hot_pixels_on`); an older
+/// reader silently drops it.
+const HOT_PIXELS_FORMAT_VERSION: u32 = 28;
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 27;
+pub const VERSION: u32 = 28;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 ///
@@ -1204,7 +1208,8 @@ impl Journal {
 
     /// Whether `ops` hold what a reader of the library's older format cannot replay, so a snapshot
     /// must upgrade it first: source facts before v18, measured lens shading before v20, smart album
-    /// filters on missing metadata before v21, film notes and film rules before v25 and DNG origins before v27. Always false when
+    /// filters on missing metadata before v21, film notes and film rules before v25, DNG origins before v27 and the import's
+    /// Remove Hot Pixels record before v28. Always false when
     /// the library is in this build's format. Other format changes need not block writes when an
     /// upgrade is deferred.
     pub fn needs_snapshot_for(&self, ops: &[Op]) -> bool {
@@ -1214,10 +1219,12 @@ impl Journal {
         let origin = self.needs_snapshot_for_dng_origin();
 
         let film = behind < FILM_FORMAT_VERSION;
+        let hot_pixels = behind < HOT_PIXELS_FORMAT_VERSION;
         let mut pending: Vec<_> = ops.iter().collect();
         while let Some(op) = pending.pop() {
             match op {
                 Op::SetDngOrigin { .. } if origin => return true,
+                Op::AddPhoto { photo } if hot_pixels && photo.imported_hot_pixels_on => return true,
                 Op::AddPhoto { photo } if origin && photo.dng_origin.is_some() => return true,
                 Op::Relink { kind: Some(_), .. } | Op::SetSourceWb { .. } if facts => return true,
                 Op::AddPhoto { photo } if (facts && photo.source_relative_wb.is_some()) || (film && has_film_notes(&photo.meta)) => return true,
@@ -1244,7 +1251,7 @@ impl Journal {
         }
         if self.needs_snapshot_for(ops) {
             return Err(CatalogError::Io(format!(
-                "save a format v{VERSION} snapshot before journaling source facts, lens shading, missing-metadata filters, film fields or DNG origins"
+                "save a format v{VERSION} snapshot before journaling source facts, lens shading, missing-metadata filters, film fields, DNG origins or import records"
             )));
         }
         let t0 = web_time::Instant::now();

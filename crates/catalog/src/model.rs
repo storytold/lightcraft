@@ -440,6 +440,10 @@ pub struct Photo {
     /// sidecar was read, or a save has since written LightCraft's settings beside the reference.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sidecar_read_profile: Option<String>,
+    /// Import gave the photo Remove Hot Pixels on. Clearing history can't lose it. Omitted when false, which photos
+    /// imported before it was recorded also read as.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub imported_hot_pixels_on: bool,
     /// Assisted culling scores (`None` until analysed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analysis: Option<Analysis>,
@@ -593,6 +597,7 @@ impl Photo {
             copy_name: None,
             import_look: None,
             sidecar_read_profile: None,
+            imported_hot_pixels_on: false,
             analysis: None,
             preview_only: None,
             preview_checked: String::new(),

@@ -698,6 +698,23 @@ fn v18_and_v19_can_still_journal_source_facts_during_a_deferred_lens_upgrade() {
     }
 }
 
+/// An older build drops the import's Remove Hot Pixels record when it replays an added photo, so a library whose
+/// upgrade is deferred must not journal one.
+#[test]
+fn an_import_record_waits_for_the_snapshot_upgrade() {
+    let (base, _, _) = legacy_parts();
+    let mut added = (**base.photos().next().unwrap()).clone();
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(27, &base, ""));
+    let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, _, _) = Journal::open(Box::new(store)).unwrap();
+    added.imported_hot_pixels_on = true;
+    let add = Op::AddPhoto { photo: Box::new(added) };
+    assert!(journal.needs_snapshot_for(std::slice::from_ref(&add)));
+    assert!(journal.append(std::slice::from_ref(&add)).is_err());
+    assert!(files.get(LOG).is_none_or(|log| log.is_empty()), "nothing reached the log");
+}
+
 /// A reader through v22 would lose the raw alias on Add or refuse to replay a legacy DNG repair.
 #[test]
 fn dng_origins_wait_for_the_snapshot_upgrade_and_replay_together() {
@@ -776,14 +793,14 @@ fn op_variants_are_versioned() {
             Op::SetAlbumPhotoOrder { .. } => 26,
         }
     }
-    /// v27: `Photo.dng_origin`.
+    /// v28: `Photo.imported_hot_pixels_on`; v27: `Photo.dng_origin`.
     /// v26: `Album.photo_order`; v25: `Meta.film_stock`, `film_camera` and `film_lens`.
     /// v24: the `Negative` toning controls; v23: `Photo.sidecar_read_profile`; v22: `HistoryStep.start`;
     /// v21 adds `Filter.missing` to saved smart albums;
     /// v20: `EmbeddedVignette.k` attenuation; v19: `Negative.measure_border`;
     /// v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
     /// Earlier fields include the lens lookup stamp (v16), denoiser choice (v15), rank (v14) and Lens Blur (v13).
-    const NEWEST_FIELDS: u32 = 27;
+    const NEWEST_FIELDS: u32 = 28;
     let newest = since(&Op::SetDngOrigin { id: PhotoId(1), origin: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
@@ -876,6 +893,25 @@ fn format_21_toning_controls_survive_the_upgrade() {
     drop(journal);
     let (_, again, _) = Journal::open(Box::new(files)).unwrap();
     assert_eq!(again.photo(id).unwrap().develop.negative, expected);
+}
+
+#[test]
+fn format_19_library_upgrades_and_keeps_the_import_hot_pixels_record() {
+    let (mut catalog, _, _) = legacy_parts();
+    let id = catalog.photos().next().unwrap().id;
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(19, &catalog, ""));
+    let (journal, reopened, report) = Journal::open(Box::new(files.clone())).unwrap();
+    assert_eq!(report.upgraded_from, Some(19));
+    assert!(!reopened.photo(id).unwrap().imported_hot_pixels_on, "older photos have no record");
+    assert_eq!(snapshot_version(&files), u64::from(VERSION));
+    drop(journal);
+
+    catalog.photo_mut(id).unwrap().imported_hot_pixels_on = true;
+    let snapshot = catalog.to_snapshot();
+    assert!(snapshot.contains("imported_hot_pixels_on"));
+    let restored = Catalog::from_snapshot(&snapshot).unwrap();
+    assert!(restored.photo(id).unwrap().imported_hot_pixels_on);
 }
 
 #[test]
