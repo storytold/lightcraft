@@ -12,6 +12,8 @@
   selected photo's record can be removed without appearing in `noTrash`. Passing `"noTrash": "delete"`
   explicitly allows permanent erasure on those disks. Undo can restore the library records and recover
   files still available in the Trash. It cannot recover erased files.
+- To approve only a previous `noTrash` list, pass its `retryOf` value with `"noTrash": "delete"`.
+  Without it, Empty Recently Deleted targets the entire current bin, including newly deleted photos.
 - If a file was replaced or relinked between attempts, check `changedOriginals` in the result. Verify
   each listed photo's current file and get fresh approval before retrying. After restarting LightCraft,
   request a new `noTrash` list before allowing permanent deletion.

@@ -1,40 +1,81 @@
 //! Synchronous command entry points for moving photos' files to the system Trash.
 
 use std::collections::HashSet;
-use std::sync::atomic::AtomicBool;
+use std::hash::{BuildHasher, RandomState};
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use lightcraft_catalog::PhotoId;
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, cmd};
-use crate::trash_job::{TrashFinish, TrashPlan};
+use crate::trash_job::{TrashFinish, TrashPlan, TrashRetryReports};
 use crate::{Result, Session};
 
 /// What to do with files on a disk without a Trash.
 #[derive(Clone, Copy)]
-pub(crate) enum NoTrash {
+pub(crate) enum NoTrash<'a> {
     Keep,
     Erase,
+    Retry(&'a str),
 }
 
-impl NoTrash {
-    pub(crate) fn read(params: &Value, command: &str) -> Result<Self> {
-        match params.get("noTrash").filter(|v| !v.is_null()).map(Value::as_str) {
-            None | Some(Some("keep")) => Ok(Self::Keep),
-            Some(Some("delete")) => Ok(Self::Erase),
-            _ => Err(bad(command, "`noTrash` is \"keep\" (the default) or \"delete\"")),
+impl<'a> NoTrash<'a> {
+    pub(crate) fn read(params: &'a Value, command: &str) -> Result<Self> {
+        let mode = match params.get("noTrash").filter(|v| !v.is_null()).map(Value::as_str) {
+            None | Some(Some("keep")) => Self::Keep,
+            Some(Some("delete")) => Self::Erase,
+            _ => return Err(bad(command, "`noTrash` is \"keep\" (the default) or \"delete\"")),
+        };
+        match params.get("retryOf") {
+            None => Ok(mode),
+            Some(value) if matches!(mode, Self::Erase) => value
+                .as_str()
+                .filter(|report| !report.is_empty())
+                .map(Self::Retry)
+                .ok_or_else(|| bad(command, "`retryOf` must be a nonempty report string")),
+            Some(_) => Err(bad(command, "`retryOf` requires `noTrash: \"delete\"`")),
         }
     }
 }
 
-pub(crate) fn trash_files(s: &mut Session, ids: &[PhotoId], no_trash: NoTrash, command: &str) -> Result<Value> {
+fn new_report_id(command: &str) -> Result<String> {
+    static PROCESS: LazyLock<u64> = LazyLock::new(|| RandomState::new().hash_one(web_time::SystemTime::now()));
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let serial = NEXT
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |serial| serial.checked_add(1))
+        .map_err(|_| bad(command, "no more Trash retry report IDs are available"))?;
+    Ok(format!("{:016x}{serial:016x}", *PROCESS))
+}
+
+pub(crate) fn recently_deleted_retry_ids(s: &Session, report: &str, command: &str) -> Result<Vec<PhotoId>> {
+    let mut ids: Vec<_> = TrashRetryReports::for_library(s)
+        .into_iter()
+        .flat_map(|reports| reports.ids(report))
+        .filter(|id| s.catalog.photo(*id).is_some_and(|photo| photo.deleted))
+        .collect();
+    if ids.is_empty() {
+        return Err(bad(command, "`retryOf` has no matching photos in Recently Deleted"));
+    }
+    ids.sort_unstable();
+    Ok(ids)
+}
+
+pub(crate) fn trash_files(s: &mut Session, ids: &[PhotoId], no_trash: NoTrash<'_>, command: &str) -> Result<Value> {
+    let previous = TrashRetryReports::for_library(s);
+    if let NoTrash::Retry(report) = no_trash
+        && (ids.is_empty() || !previous.is_some_and(|p| ids.iter().all(|id| p.contains(report, *id) && s.catalog.photo(*id).is_some())))
+    {
+        return Err(bad(command, "`retryOf` does not match the requested photos in this library session"));
+    }
     let plan = TrashPlan::new(s, ids, command)?;
+    let report = new_report_id(command)?;
     let cancel = AtomicBool::new(false);
     let mut survey = plan.survey(&cancel, None);
     let erase = match no_trash {
         NoTrash::Keep => HashSet::new(),
-        NoTrash::Erase => {
-            if let Some(previous) = &s.trash_retry_survey {
+        NoTrash::Erase | NoTrash::Retry(_) => {
+            if let Some(previous) = previous {
                 survey.reuse_erase_candidates(previous, ids);
             }
             survey.no_trash_ids().collect()
@@ -45,9 +86,9 @@ pub(crate) fn trash_files(s: &mut Session, ids: &[PhotoId], no_trash: NoTrash, c
         s.end_interaction()?;
     }
     let work = plan.work(s, survey, &erase, &cancel, None)?;
-    let TrashFinish { result, recovery, retry_survey } = work.finish(s, command);
-    if result.is_ok() {
-        retry_survey.remember_for_retry(s, ids);
+    let TrashFinish { mut result, recovery, retry_survey } = work.finish(s, command);
+    if let Ok(value) = &mut result {
+        retry_survey.remember_for_retry(s, &report, value);
     }
     s.keep_trash_recovery(recovery);
     result
@@ -83,12 +124,12 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             "Move Files to Trash",
             [],
             None,
-            "{id?: photoId, ids?: [photoIds], noTrash?: keep|delete} → {removed, trashed, erased, missing, shared, sidecarsLeft, noTrash: [ids], changedOriginals: [ids], failed: [{id, path, why}], skipped, stopped, pendingRestores} — removes the selected or named photos from the library and moves their originals and unshared XMP sidecars to the system Trash. Works on library photos, including Recently Deleted. Local-only photos are skipped. Trash moves are one undo step and restorations depend on the files still being in the Trash and their original destinations being free. Other photos that use a file or sidecar keep it. A missing file in a reachable folder lets its photo leave. An unreachable folder or a failed move leaves the photo in the library. Files on disks without a Trash stay by default and their photo IDs are returned in noTrash. To erase those files, pass noTrash: \"delete\". If the disk first reports that it has no Trash during the move, retry the reported photos with noTrash: \"delete\". If changedOriginals lists an ID, verify the current file and get fresh approval before retrying. Retry evidence lasts only for this session. Erased files cannot be restored and their sidecars stay. The operation runs on the session thread and stopped is always zero. Unavailable on Windows and in the browser.",
+            "{id?: photoId, ids?: [photoIds], noTrash?: keep|delete, retryOf?: string} → {removed, trashed, erased, missing, shared, sidecarsLeft, noTrash: [ids], retryOf?: string, changedOriginals: [ids], failed: [{id, path, why}], skipped, stopped, pendingRestores} — removes the selected or named photos from the library and moves their originals and unshared XMP sidecars to the system Trash. Works on library photos, including Recently Deleted. Local-only photos are skipped. Trash moves are one undo step and restorations depend on the files still being in the Trash and their original destinations being free. Other photos that use a file or sidecar keep it. A missing file in a reachable folder lets its photo leave. An unreachable folder or a failed move leaves the photo in the library. Files on disks without a Trash stay by default and their photo IDs are returned in noTrash, with a retryOf report ID. For a direct delete, use noTrash: \"delete\" with the selected or named photos. To retry a report, pass its retryOf with noTrash: \"delete\" and target only the photos it reported. If changedOriginals lists an ID, verify the current file and get fresh approval before using the new report. Reports expire when superseded or when this library session ends. Erased files cannot be restored and their sidecars stay. The operation runs on the session thread and stopped is always zero. Unavailable on Windows and in the browser.",
             always,
             |s, p| {
                 const C: &str = "photo.trashFiles";
                 let params = p.as_object().ok_or_else(|| bad(C, "expected an object"))?;
-                if let Some(key) = params.keys().find(|key| !matches!(key.as_str(), "id" | "ids" | "noTrash")) {
+                if let Some(key) = params.keys().find(|key| !matches!(key.as_str(), "id" | "ids" | "noTrash" | "retryOf")) {
                     return Err(bad(C, format!("unknown parameter `{key}`")));
                 }
                 let no_trash = NoTrash::read(p, C)?;

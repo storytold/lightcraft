@@ -293,6 +293,25 @@ selecting another mask puts it down). A `draw` that is not `true` or `false`, an
 are refused. Esc puts the picked gradient down. `mask.add` and `mask.addComponent` with a `kind` of `linear` or
 `radial` place one without a drag.
 
+### Retrying a Trash request
+
+For `photo.trashFiles`, send the photo IDs in `ids`. For `library.emptyRecentlyDeleted`, use
+`engine.executeWithTrash` with `"files": "trash"`. Both commands immediately move eligible files.
+If the result lists IDs in `noTrash`, keep the accompanying `retryOf` value with that list.
+
+After approval, repeat the command with `"noTrash": "delete"` and the returned `retryOf` string.
+For `photo.trashFiles`, name only approved IDs from that result. For Empty Recently Deleted, a scoped
+retry excludes photos added to Recently Deleted after the report. Omitting `retryOf` makes a fresh
+request against the current selection or the entire current bin. Never drop it to bypass a stale
+report error. A new report for any of the same IDs expires the earlier report. Review the current
+originals and obtain new approval if the report expires or
+`changedOriginals` lists a photo.
+
+File moves happen before the catalog journal is durable. After a timeout or interruption, check
+the catalog and the original paths before repeating a request. A new session cannot resume the old
+session's restore queue. Use the system Trash to put back missing originals and XMP sidecars while
+they are still available. Permanent erasure cannot be undone.
+
 ### When the library can't be saved
 
 With a persistent library, every command that changes something is written to the catalog journal (fsynced) before

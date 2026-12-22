@@ -132,6 +132,30 @@ struct EraseCandidate {
     identity: Option<EraseIdentity>,
 }
 
+pub(crate) struct TrashRetryReports {
+    library: Arc<()>,
+    candidates: HashMap<PhotoId, ReportedEraseCandidate>,
+}
+
+struct ReportedEraseCandidate {
+    report: Option<Arc<str>>,
+    evidence: EraseCandidate,
+}
+
+impl TrashRetryReports {
+    pub(crate) fn for_library(s: &Session) -> Option<&Self> {
+        s.trash_retry_survey.as_ref().filter(|reports| Arc::ptr_eq(&reports.library, &s.library_identity))
+    }
+
+    pub(crate) fn contains(&self, report: &str, id: PhotoId) -> bool {
+        self.candidates.get(&id).is_some_and(|candidate| candidate.report.as_deref() == Some(report))
+    }
+
+    pub(crate) fn ids<'a>(&'a self, report: &'a str) -> impl Iterator<Item = PhotoId> + 'a {
+        self.candidates.iter().filter(move |(_, candidate)| candidate.report.as_deref() == Some(report)).map(|(id, _)| *id)
+    }
+}
+
 /// Identity of the entry itself, including a timestamp to guard against reuse of its file ID.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct EraseIdentity {
@@ -212,28 +236,36 @@ impl Survey {
         self.folders.get(folder).map_or(TrashHere::Unknown, |f| f.trash)
     }
 
-    /// A retry must use the evidence last shown for each photo, even after a relink.
-    pub(crate) fn reuse_erase_candidates(&mut self, previous: &Self, ids: &[PhotoId]) {
-        if Arc::ptr_eq(&self.library, &previous.library) {
-            self.candidates.extend(ids.iter().filter_map(|id| Some((*id, previous.candidates.get(id)?.clone()))));
-        }
+    /// Recheck previously reported evidence even if the path has since been relinked.
+    pub(crate) fn reuse_erase_candidates(&mut self, previous: &TrashRetryReports, ids: &[PhotoId]) {
+        self.candidates.extend(ids.iter().filter_map(|id| Some((*id, previous.candidates.get(id)?.evidence.clone()))));
     }
 
-    pub(crate) fn remember_for_retry(mut self, s: &mut Session, ids: &[PhotoId]) {
+    pub(crate) fn remember_for_retry(self, s: &mut Session, report: &str, result: &mut Value) {
         if !Arc::ptr_eq(&self.library, &s.library_identity) {
             return;
         }
-        if let Some(previous) = s.trash_retry_survey.take().filter(|previous| Arc::ptr_eq(&self.library, &previous.library)) {
-            let mut candidates = previous.candidates;
-            for id in ids {
-                if s.catalog.photo(*id).is_none() {
-                    candidates.remove(id);
-                }
+        let mut candidates = s
+            .trash_retry_survey
+            .take()
+            .filter(|previous| Arc::ptr_eq(&self.library, &previous.library))
+            .map_or_else(HashMap::new, |previous| previous.candidates);
+        // A new report for any member supersedes its entire earlier report. Keep the evidence
+        // for the other members so a tokenless delete still rechecks the files last shown.
+        let superseded: HashSet<_> = self.candidates.keys().filter_map(|id| candidates.get(id)?.report.clone()).collect();
+        candidates.retain(|id, candidate| {
+            if candidate.report.as_ref().is_some_and(|report| superseded.contains(report)) {
+                candidate.report = None;
             }
-            candidates.extend(self.candidates);
-            self.candidates = candidates;
+            s.catalog.photo(*id).is_some()
+        });
+        if !self.candidates.is_empty() {
+            result["retryOf"] = json!(report);
+            let report = Arc::<str>::from(report);
+            candidates
+                .extend(self.candidates.into_iter().map(|(id, evidence)| (id, ReportedEraseCandidate { report: Some(report.clone()), evidence })));
         }
-        s.trash_retry_survey = (!self.candidates.is_empty()).then_some(self);
+        s.trash_retry_survey = (!candidates.is_empty()).then_some(TrashRetryReports { library: self.library, candidates });
     }
 
     /// The photos whose files can be offered for explicit erase consent: those whose file is

@@ -589,8 +589,8 @@ pub struct Session {
     pending_trash_restores: Vec<trash_job::TrashRecovery>,
     /// Irreversible outcomes of the most recent rejected Trash commit in this session.
     last_failed_trash_commit: Vec<Value>,
-    /// Evidence already reported for files awaiting erase consent in this library.
-    trash_retry_survey: Option<trash_job::Survey>,
+    /// Reports and original-file evidence for files awaiting erase consent in this library.
+    trash_retry_survey: Option<trash_job::TrashRetryReports>,
     pub interaction: Option<Interaction>,
     /// The number the last begun interaction was given ([`Interaction::serial`]).
     interaction_serial: u64,

@@ -2411,6 +2411,142 @@ fn empty_recently_deleted_takes_the_same_answer_about_disks_without_a_trash() {
 }
 
 #[test]
+fn trash_files_rejects_unreported_ids_and_invalid_retry_tokens() {
+    const C: &str = "photo.trashFiles";
+    let dir = Scratch::new("photo-retry-scope");
+    let (far, near) = (dir.file("nas/a.jpg", "A"), dir.file("b.jpg", "B"));
+    let mut s = session(&dir);
+    let (a, b) = (add(&mut s, &far), add(&mut s, &near));
+    let report = s.execute(C, &json!({"id": a})).unwrap();
+    assert_eq!(report["noTrash"], json!([a]));
+    let token = report["retryOf"].as_str().unwrap();
+
+    for params in [
+        json!({"ids": [a, b], "noTrash": "delete", "retryOf": token}),
+        json!({"id": a, "retryOf": token}),
+        json!({"id": a, "noTrash": "delete", "retryOf": "unknown"}),
+        json!({"id": a, "noTrash": "delete", "retryOf": ""}),
+        json!({"id": a, "noTrash": "delete", "retryOf": null}),
+        json!({"id": a, "noTrash": "delete", "retryOf": 1}),
+    ] {
+        let error = s.execute(C, &params).unwrap_err().to_string();
+        assert!(error.contains("retryOf"), "{params}: {error}");
+        assert!(has(&s, a) && has(&s, b) && exists(&far) && exists(&near), "{params}");
+    }
+    let retry = json!({"id": a, "noTrash": "delete", "retryOf": token});
+    std::fs::rename(&far, dir.at("nas/saved.jpg")).unwrap();
+    std::fs::write(&far, "REPLACEMENT").unwrap();
+    let changed = s.execute(C, &retry).unwrap();
+    assert_eq!(changed["changedOriginals"], json!([a]), "{changed}");
+    assert_eq!(changed["noTrash"], json!([a]), "{changed}");
+    assert!(has(&s, a) && exists(&far));
+    let fresh = changed["retryOf"].as_str().unwrap();
+    assert_ne!(token, fresh);
+    assert!(s.execute(C, &retry).unwrap_err().to_string().contains("retryOf"));
+
+    let accepted = json!({"id": a, "noTrash": "delete", "retryOf": fresh});
+    let result = s.execute(C, &accepted).unwrap();
+    assert_eq!(result["erased"], 1, "{result}");
+    assert!(result.get("retryOf").is_none(), "{result}");
+    assert!(!has(&s, a) && !exists(&far));
+    assert!(s.execute(C, &accepted).unwrap_err().to_string().contains("retryOf"));
+    assert!(has(&s, b) && exists(&near));
+}
+
+#[test]
+fn empty_recently_deleted_retries_only_reported_photos_still_in_the_bin() {
+    const C: &str = "library.emptyRecentlyDeleted";
+    let dir = Scratch::new("bulk-retry-scope");
+    let (first, restored, later) = (dir.file("nas/a.jpg", "A"), dir.file("nas/b.jpg", "B"), dir.file("nas/c.jpg", "C"));
+    let mut s = session(&dir);
+    let (a, b, c) = (add(&mut s, &first), add(&mut s, &restored), add(&mut s, &later));
+    run(&mut s, "photo.delete", &[a, b], json!({})).unwrap();
+    let report = s.execute(C, &json!({"files": "trash"})).unwrap();
+    assert_eq!(report["noTrash"].as_array().unwrap().len(), 2, "{report}");
+    let token = report["retryOf"].as_str().unwrap();
+    run(&mut s, "photo.restore", &[b], json!({})).unwrap();
+    run(&mut s, "photo.delete", &[c], json!({})).unwrap();
+
+    for params in [
+        json!({"noTrash": "delete", "retryOf": token}),
+        json!({"files": "trash", "noTrash": "delete", "retryOf": []}),
+        json!({"files": "trash", "noTrash": "delete", "retryOf": "unknown"}),
+    ] {
+        let error = s.execute(C, &params).unwrap_err().to_string();
+        assert!(error.contains("retryOf"), "{params}: {error}");
+        assert!(has(&s, a) && has(&s, b) && has(&s, c) && exists(&first) && exists(&restored) && exists(&later));
+    }
+
+    let retry = json!({"files": "trash", "noTrash": "delete", "retryOf": token});
+    let result = s.execute(C, &retry).unwrap();
+    assert_eq!(result["deleted"], 1, "{result}");
+    assert_eq!(result["erased"], 1, "{result}");
+    assert!(!has(&s, a) && !exists(&first));
+    assert!(has(&s, b) && exists(&restored));
+    assert!(s.execute(C, &retry).unwrap_err().to_string().contains("retryOf"));
+    assert!(s.catalog.photo(PhotoId(c)).unwrap().deleted && exists(&later));
+
+    let direct = s.execute(C, &json!({"files": "trash", "noTrash": "delete"})).unwrap();
+    assert_eq!(direct["erased"], 1, "{direct}");
+    assert!(!has(&s, c) && !exists(&later));
+    assert!(s.execute(C, &retry).unwrap_err().to_string().contains("retryOf"), "even when the bin is empty");
+}
+
+#[test]
+fn an_overlapping_report_expires_the_old_report_for_both_commands() {
+    const PHOTO: &str = "photo.trashFiles";
+    const BULK: &str = "library.emptyRecentlyDeleted";
+    let dir = Scratch::new("overlapping-reports");
+    let (first, second) = (dir.file("nas/a.jpg", "ORIGINAL"), dir.file("nas/b.jpg", "B"));
+    let mut s = session(&dir);
+    let (a, b) = (add(&mut s, &first), add(&mut s, &second));
+    run(&mut s, "photo.delete", &[a, b], json!({})).unwrap();
+    let old = s.execute(BULK, &json!({"files": "trash"})).unwrap();
+    let old_token = old["retryOf"].as_str().unwrap();
+
+    std::fs::rename(&first, dir.at("nas/saved.jpg")).unwrap();
+    std::fs::write(&first, "REPLACEMENT").unwrap();
+    let new = s.execute(PHOTO, &json!({"id": a})).unwrap();
+    let new_token = new["retryOf"].as_str().unwrap();
+    assert_ne!(new_token, old_token);
+
+    for id in [a, b] {
+        let params = json!({"id": id, "noTrash": "delete", "retryOf": old_token});
+        assert!(s.execute(PHOTO, &params).unwrap_err().to_string().contains("retryOf"));
+    }
+    let params = json!({"files": "trash", "noTrash": "delete", "retryOf": old_token});
+    assert!(s.execute(BULK, &params).unwrap_err().to_string().contains("retryOf"));
+    assert_eq!(std::fs::read_to_string(&first).unwrap(), "REPLACEMENT");
+    assert!(has(&s, a) && has(&s, b) && exists(&second));
+
+    let result = s.execute(BULK, &json!({"files": "trash", "noTrash": "delete", "retryOf": new_token})).unwrap();
+    assert_eq!(result["erased"], 1, "{result}");
+    assert!(!has(&s, a) && !exists(&first));
+    assert!(has(&s, b) && exists(&second));
+}
+
+#[test]
+fn merging_reports_prunes_candidates_for_photos_removed_elsewhere() {
+    const C: &str = "photo.trashFiles";
+    let dir = Scratch::new("prune-reports");
+    let (first, second) = (dir.file("nas/a.jpg", "A"), dir.file("nas/b.jpg", "B"));
+    let mut s = session(&dir);
+    let (a, b) = (add(&mut s, &first), add(&mut s, &second));
+    let old = s.execute(C, &json!({"id": a})).unwrap();
+    let token = old["retryOf"].as_str().unwrap();
+    run(&mut s, "photo.deletePermanently", &[a], json!({})).unwrap();
+    assert!(!has(&s, a) && exists(&first));
+
+    let other = s.execute(C, &json!({"id": b})).unwrap();
+    assert_eq!(other["noTrash"], json!([b]));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(has(&s, a));
+    let retry = json!({"id": a, "noTrash": "delete", "retryOf": token});
+    assert!(s.execute(C, &retry).unwrap_err().to_string().contains("retryOf"));
+    assert!(has(&s, a) && exists(&first));
+}
+
+#[test]
 fn the_photos_named_must_be_there_and_a_browsed_photo_is_refused() {
     let dir = Scratch::new("ids");
     let local_path = dir.file("local.jpg", "L");
@@ -2543,8 +2679,18 @@ fn a_new_library_does_not_inherit_erase_evidence_for_the_same_photo_id() {
     let id = add(&mut s, &file);
     let first = run(&mut s, "photo.trashFiles", &[id], json!({})).unwrap();
     assert_eq!(first["noTrash"], json!([id]), "{first}");
+    let token = first["retryOf"].as_str().unwrap();
+
+    let mut other = session(&dir);
+    let other_id = add(&mut other, &file);
+    assert_eq!(id, other_id);
+    let report = other.execute("photo.trashFiles", &json!({"id": id})).unwrap();
+    assert_ne!(report["retryOf"].as_str().unwrap(), token);
+    let scoped = json!({"id": id, "noTrash": "delete", "retryOf": token});
+    assert!(other.execute("photo.trashFiles", &scoped).unwrap_err().to_string().contains("retryOf"));
 
     s.library_identity = Arc::new(());
+    assert!(s.execute("photo.trashFiles", &scoped).unwrap_err().to_string().contains("retryOf"));
     let original = dir.at("nas/original.jpg");
     std::fs::rename(&file, &original).unwrap();
     std::fs::write(&file, "NEW LIBRARY").unwrap();

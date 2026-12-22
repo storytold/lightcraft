@@ -1317,6 +1317,7 @@ impl Session {
             crate::cmd::previews::refresh_stale_smart_previews(self);
         }
         self.library_identity = std::sync::Arc::new(());
+        self.trash_retry_survey = None;
         // a library open is a new session for the low-disk alert: look at the drive now
         self.disk_alert.reset();
         self.check_disk_space(true);
@@ -1589,6 +1590,7 @@ impl Session {
             self.finish_prep_handoff();
             self.release_preview_budget(true);
             self.library_identity = std::sync::Arc::new(());
+            self.trash_retry_survey = None;
         }
         Ok(())
     }

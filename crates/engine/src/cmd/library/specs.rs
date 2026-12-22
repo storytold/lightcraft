@@ -957,14 +957,14 @@ pub fn specs() -> Vec<CommandSpec> {
             "Empty Recently Deleted",
             ["Photo"],
             None,
-            "{files?: keep|trash, noTrash?: keep|delete} → {deleted, filesKept, keptPaths} — removes every photo in Recently Deleted from the library. By default all files stay on disk. keptPaths lists, sorted, the distinct recorded source paths no remaining photo uses, including unavailable paths. filesKept counts them. With `files: \"trash\"`, use the same file handling and result as photo.trashFiles, with `deleted` equal to `removed`. An empty Recently Deleted returns zero counts and an empty keptPaths list.",
+            "{files?: keep|trash, noTrash?: keep|delete, retryOf?: string} → {deleted, filesKept, keptPaths} — removes every photo in Recently Deleted from the library by default. All files stay on disk unless files is \"trash\". keptPaths lists, sorted, the distinct recorded source paths no remaining photo uses, including unavailable paths. filesKept counts them. With files: \"trash\", use the same file handling and result as photo.trashFiles, with deleted equal to removed. A direct call with files: \"trash\" and noTrash: \"delete\" targets the whole bin. To retry a report, also pass its retryOf to target only its photos still in Recently Deleted. An empty Recently Deleted returns zero counts and an empty keptPaths list for a direct call.",
             always,
             |s, p| {
-                use crate::cmd::trash::{NoTrash, trash_files};
+                use crate::cmd::trash::{NoTrash, recently_deleted_retry_ids, trash_files};
 
                 const C: &str = "library.emptyRecentlyDeleted";
                 let params = p.as_object().ok_or_else(|| bad(C, "expected an object"))?;
-                if let Some(key) = params.keys().find(|key| !matches!(key.as_str(), "files" | "noTrash")) {
+                if let Some(key) = params.keys().find(|key| !matches!(key.as_str(), "files" | "noTrash" | "retryOf")) {
                     return Err(bad(C, format!("unknown parameter `{key}`")));
                 }
                 let trash = match p.get("files").filter(|v| !v.is_null()).map(Value::as_str) {
@@ -973,7 +973,12 @@ pub fn specs() -> Vec<CommandSpec> {
                     _ => return Err(bad(C, "`files` is \"keep\" (the default) or \"trash\"")),
                 };
                 let no_trash = NoTrash::read(p, C)?;
-                let (ids, files_kept) = if trash {
+                let (ids, files_kept) = if let NoTrash::Retry(report) = no_trash {
+                    if !trash {
+                        return Err(bad(C, "`retryOf` requires `files: \"trash\"`"));
+                    }
+                    (recently_deleted_retry_ids(s, report, C)?, Vec::new())
+                } else if trash {
                     (s.catalog.photos().filter(|p| p.deleted).map(|p| p.id).collect(), Vec::new())
                 } else {
                     recently_deleted_files(&s.catalog)
