@@ -796,6 +796,17 @@ struct Content<'a> {
 
 impl DockPanels<Panel> for Content<'_> {
     fn body(&mut self, panel: &Panel, ui: &mut egui::Ui, _: &mut BodyCx<'_>) {
+        // A flyout first measures its body at infinite height. A scroll area drawn then shares its state with the
+        // one on screen (the same id), so it would reset the offset, or store a NaN one during a scrollbar drag.
+        // Report the room the panel fills and draw nothing.
+        if craft::ui::runtime::measure::active(ui.ctx()) {
+            if *panel != Panel::Canvas {
+                let (room, window) = (ui.available_size(), ui.ctx().content_rect().size());
+                let or_window = |room: f32, window: f32| if room.is_finite() { room } else { window };
+                ui.allocate_space(egui::vec2(or_window(room.x, window.x), or_window(room.y, window.y)));
+            }
+            return;
+        }
         let app = &mut *self.app;
         match panel {
             // The photo view's group is the host's (`group_view`).

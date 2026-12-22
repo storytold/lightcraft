@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Panels scroll again when their column is collapsed to icons
+- Opening Tools, Presets or Library from the icon of a collapsed column now scrolls as it does when the column is
+  expanded. Before, the mouse wheel did nothing there, and dragging the scroll bar could leave the panel blank
+  (issue #6028, #5720).
+
 ### A clearer selection in the filmstrip
 - A selected thumbnail in the filmstrip now has a ring set a little apart from the picture, in place of the grey
   cell behind it. The active photo's ring is the heavier one. The grid, Compare and Survey are unchanged.
