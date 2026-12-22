@@ -161,8 +161,8 @@ RGB space.
   (the catalog doesn't keep a raw's sensor size, and a file can have changed since it was imported): when the plan no
   longer holds the merge stops before decoding it, naming the file (and, when its header differs from the catalog, saying it
   looks changed since import, so its folder needs synchronizing).
-- A preview's photos are planned at full size too (a JPEG other than a lossless one may decode at a smaller DCT scale;
-  the plan keeps the full size as a margin), and decoded several at once: one at a time when several don't fit, and the
+- A preview's photos are planned at full size too (every format, a JPEG included, is decoded at full size and then
+  resampled to the preview's frame: the JPEG decoder this app uses has no DCT-domain scaling), and decoded several at once: one at a time when several don't fit, and the
   preview is refused when not even that, or the merge of its small frames after it, fits. A preview's panorama is
   made down to 1 MP (or its frames' size, when less), not to the floor of the panorama it previews; its stitch checks
   that floor.
