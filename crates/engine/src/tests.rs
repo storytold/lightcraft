@@ -152,19 +152,27 @@ fn sync_and_paste_with_nothing_to_change_keep_the_redo_history() {
 
 #[test]
 fn empty_copy_or_paste_selection_preserves_history() {
-    let mut s = demo();
-    let target = s.visible_cloned()[1];
-    let before = s.catalog.photo(target).unwrap().clone();
-    let commits = s.commits();
     // None in the paste checklist and None in the copy checklist both produce an
     // empty patch, even if the clipboard retains the full source for later use.
     for (copy, mut params) in [(json!({"groups": ["light"]}), json!({"groups": []})), (json!({"groups": []}), json!({}))] {
+        let mut s = demo();
+        let photos = s.visible_cloned();
+        let (source, target) = (photos[0], photos[1]);
+        s.execute("library.select", &json!({"ids": [source.0]})).unwrap();
+        s.execute("develop.set", &json!({"values": {"light.exposure": 0.75}})).unwrap();
+        let edited = s.develop_of(source).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_ne!(s.develop_of(source).unwrap(), edited);
+        let before = s.catalog.photo(target).unwrap().clone();
+        let commits = s.commits();
         s.execute("develop.copy", &copy).unwrap();
         params["ids"] = json!([target.0]);
         let out = s.execute("develop.paste", &params).unwrap();
         assert_eq!(out["changed"], 0);
         assert_eq!(s.commits(), commits);
         assert_eq!(s.catalog.photo(target).unwrap(), &before);
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.develop_of(source).unwrap(), edited);
     }
 }
 
