@@ -767,8 +767,14 @@ impl Default for ToneCurve {
 }
 
 impl ToneCurve {
+    /// No points, or points on the diagonal that reach both corners. Ends moved in along the
+    /// diagonal are not: the curve holds flat below the black point and above the white one.
     pub fn point_curve_is_identity(pts: &[Point]) -> bool {
-        pts.is_empty() || pts.iter().all(|p| (p.x - p.y).abs() < 1e-9)
+        if pts.len() < 2 {
+            return true;
+        }
+        let (lo, hi) = pts.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| (lo.min(p.x), hi.max(p.x)));
+        pts.iter().all(|p| (p.x - p.y).abs() < 1e-9) && lo <= 1e-9 && hi >= 1.0 - 1e-9
     }
 }
 
