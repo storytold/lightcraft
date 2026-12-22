@@ -270,6 +270,8 @@ walks the drive.
   holds each photo's memory reservation through encoding and admits at most one extra render.
   A batch takes this path only when the GPU will attempt every photo; one with a device-profile
   soft proof or a Fill spot keeps the whole-photo lanes, so its CPU renders still run side by side.
+  If the GPU stops in the middle of a staged batch, the remaining photos no longer wait for the
+  render slot: they render on the CPU side by side, still within the memory gate and the encoders.
 - Visualize HDR (it draws the float render over the 8-bit one), soft proofs to an output device's
   profile (a printer or paper profile), and photos with a content-aware Fill spot (no GPU kernel
   for it) render on the CPU.

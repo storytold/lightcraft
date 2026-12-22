@@ -146,11 +146,14 @@ struct Stages {
     render: WorkGate,
     encode: WorkGate,
     stop: AtomicBool,
+    /// Whether the GPU is still in use. The render slot serves the GPU's one render at a time; once the
+    /// GPU stops mid-batch the photos render on the CPU and no longer wait for that slot.
+    gpu: fn() -> bool,
 }
 
 impl Stages {
     fn new(encoders: usize) -> Self {
-        Self { render: WorkGate::new(1), encode: WorkGate::new(encoders), stop: AtomicBool::new(false) }
+        Self { render: WorkGate::new(1), encode: WorkGate::new(encoders), stop: AtomicBool::new(false), gpu: lightcraft_gpu::available }
     }
 
     fn run<T, F>(&self, memory: &WorkGate, weight: usize, render: impl FnOnce() -> Result<F, String>) -> Result<T, String>
@@ -158,13 +161,20 @@ impl Stages {
         F: FnOnce() -> Result<T, String>,
     {
         let stopped = || "export batch stopped".to_string();
-        let rendering = self.render.acquire_unless(1, &self.stop).ok_or_else(stopped)?;
+        // Checked again after the wait: the GPU may have stopped while this photo queued.
+        let mut rendering = None;
+        if (self.gpu)() {
+            rendering = Some(self.render.acquire_unless(1, &self.stop).ok_or_else(stopped)?);
+            if !(self.gpu)() {
+                rendering = None;
+            }
+        }
         // Take the render slot before reserving memory so photos waiting to render
         // leave the memory available. Encoders already have all their permits.
         let _memory = memory.acquire_unless(weight, &self.stop).ok_or_else(stopped)?;
         let encode = render()?;
         // Keep the render slot until the pixels can go straight to an encoder. Thus at
-        // most one photo is rendering or holding pixels waiting for an encoder.
+        // most one photo is rendering or holding pixels waiting for an encoder (while the GPU is in use).
         let _encoding = self.encode.acquire_unless(1, &self.stop).ok_or_else(stopped)?;
         drop(rendering);
         encode()
@@ -279,10 +289,48 @@ mod tests {
     use std::sync::mpsc::channel;
     use std::time::Duration;
 
+    /// Stages as when the GPU renders: no device is needed to test the order of the stages.
+    fn with_gpu(encoders: usize) -> Stages {
+        Stages { gpu: || true, ..Stages::new(encoders) }
+    }
+
+    #[test]
+    fn photos_render_side_by_side_once_the_gpu_has_stopped() {
+        let stages = &Stages { gpu: || false, ..Stages::new(1) };
+        let memory = &WorkGate::new(2);
+        std::thread::scope(|scope| {
+            let (rendering, rendered) = channel();
+            let mut release = Vec::new();
+            for _ in 0..2 {
+                let (tx, rx) = channel();
+                release.push(tx);
+                let rendering = rendering.clone();
+                scope.spawn(move || {
+                    stages
+                        .run(memory, 1, || {
+                            rendering.send(stages.render.usage().0).unwrap();
+                            // both photos are inside `render` before either goes on
+                            rx.recv().map_err(|e| e.to_string())?;
+                            Ok(|| Ok(()))
+                        })
+                        .unwrap();
+                });
+            }
+            let timeout = Duration::from_secs(60);
+            for _ in 0..2 {
+                assert_eq!(rendered.recv_timeout(timeout).unwrap(), 0, "no render slot is held");
+            }
+            for tx in release {
+                tx.send(()).unwrap();
+            }
+        });
+        assert_eq!((stages.render.usage().0, stages.encode.usage().0, memory.usage().0), (0, 0, 0));
+    }
+
     #[test]
     fn another_photo_renders_while_all_encoders_hold_their_pixels() {
         for encoders in [1, 2] {
-            let stages = &Stages::new(encoders);
+            let stages = &with_gpu(encoders);
             let memory = &WorkGate::new(encoders + 1);
             std::thread::scope(|scope| {
                 let (encoding, started) = channel();
@@ -326,7 +374,7 @@ mod tests {
 
     #[test]
     fn stop_discards_rendered_pixels_while_the_encoder_is_busy() {
-        let stages = &Stages::new(1);
+        let stages = &with_gpu(1);
         let memory = &WorkGate::new(2);
         std::thread::scope(|scope| {
             let _busy = stages.encode.acquire(1);
@@ -349,7 +397,7 @@ mod tests {
 
     #[test]
     fn stage_errors_and_panics_release_the_slots_and_memory() {
-        let stages = Stages::new(1);
+        let stages = with_gpu(1);
         let memory = WorkGate::new(1);
         let result = stages.run(&memory, 1, || Err::<fn() -> Result<(), String>, _>("render failed".into()));
         assert_eq!(result.unwrap_err(), "render failed");
