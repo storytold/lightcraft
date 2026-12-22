@@ -526,7 +526,9 @@ mask as its `focus_mask`. Hidden masks and masks without components are not list
 `appliedMasks` does not say that a selection is ready: an Object mask with no clicks yet is listed and selects
 nothing. While `maxMasks` is `null`, `appliedMasks` lists every visible mask with components and says nothing about
 the limit: a render still caps by the size of the decoded source, so it can leave out some of them. An export
-enlarged past the photo's own size can apply fewer.
+enlarged past the photo's own size can apply fewer. `maxMasks` is the limit at the photo's own size, which is
+the export's: a built-in demo photo is drawn afresh at each size, so a preview of one drawn smaller can apply a mask
+that `appliedMasks` omits, though its export does not.
 
 Feedback uses polling: the channel sends replies to requests, with no unsolicited change events.
 Compare successive `photo.inspect` snapshots for photo-id or develop-setting changes, including GUI
