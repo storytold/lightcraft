@@ -439,7 +439,7 @@ pub fn stitch_with(
         }
     });
     check(progress, 0.92, "Finishing")?;
-    let (mut image, alpha) = finish::boundary_warp(&image, &alpha, opts.boundary_warp / 100.0);
+    let (mut image, alpha) = finish::boundary_warp(image, alpha, opts.boundary_warp / 100.0);
     let crop = if opts.auto_crop {
         finish::auto_crop(&alpha).map(|(x, y, w, h)| [x as f64 / cw as f64, y as f64 / ch as f64, w as f64 / cw as f64, h as f64 / ch as f64])
     } else {
