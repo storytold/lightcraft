@@ -95,9 +95,10 @@ fn patch(app: &mut LightcraftApp, ctx: &egui::Context, params: Value) {
 }
 
 fn heading(ui: &mut Ui, t: &Tokens, text: &str) {
-    ui.add_space(8.0);
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    ui.add_space(gap.item);
     ui.label(egui::RichText::new(crate::i18n::tr(text)).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.text));
-    ui.add_space(2.0);
+    ui.add_space(gap.tight);
 }
 
 fn row<R>(ui: &mut Ui, t: &Tokens, label: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
@@ -189,7 +190,7 @@ fn check(ui: &mut Ui, id: &str, label: &str, value: bool) -> Option<bool> {
 
 fn choice<V: PartialEq + Copy>(ui: &mut Ui, id: &str, options: &[(V, &str)], current: V) -> Option<V> {
     let mut out = None;
-    ui.spacing_mut().item_spacing.x = 3.0;
+    ui.spacing_mut().item_spacing.x = craft::ui::runtime::env::Env::of(ui).tokens.space.gap.inline;
     for (i, (v, l)) in options.iter().enumerate() {
         if text_button(ui, &format!("{id}-{i}"), l, current == *v).clicked() && current != *v {
             out = Some(*v);
@@ -586,7 +587,7 @@ fn folder_rows(
     for (i, name) in &rows {
         let (i, name) = (*i, name.as_str());
         ui.horizontal(|ui| {
-            ui.add_space(20.0);
+            ui.add_space(craft::theme::Space::S20.px());
             let resp = ui.add(egui::Label::new(egui::RichText::new(name).color(t.text_label)).sense(Sense::click_and_drag()));
             register(ui, format!("printTemplate-{i}"), resp.rect);
             if resp.drag_started() {
@@ -642,6 +643,7 @@ fn template_drag_feedback(ctx: &egui::Context, t: &Tokens, pu: &mut PrintUi) {
     egui::Area::new(egui::Id::unique("drag-print-template")).order(egui::Order::Tooltip).interactable(false).fixed_pos(at + vec2(14.0, 10.0)).show(
         ctx,
         |ui| {
+            // Drag ghost: the same fixed pill shape as every drag ghost, not a layout gap.
             egui::Frame::NONE.fill(t.accent).corner_radius(10.0).inner_margin(egui::Margin::symmetric(9, 3)).show(ui, |ui| {
                 ui.label(egui::RichText::new(name).color(Color32::WHITE).font(Tokens::role(ui, TypeRole::BodyStrong)));
             });
@@ -716,12 +718,13 @@ fn page_section(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens, st: &PrintSett
 }
 
 fn settings(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens, pu: &mut PrintUi, st: &PrintSettings, photos: usize) -> bool {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let ctx = ui.ctx().clone();
     let l = &st.layout;
     let unit = st.guides.units;
     // main's density: the SDK rows are a little taller than the old native ones, so a 5 pt gap pushed the last
     // margin row (Bottom) out of the column
-    ui.spacing_mut().item_spacing.y = 3.0;
+    ui.spacing_mut().item_spacing.y = gap.tight;
     ui.label(egui::RichText::new(crate::i18n::tr_format!("{n} photo{}", if photos == 1 { "" } else { "s" }, n = photos)).color(t.text_dim));
 
     let close = templates_section(app, ui, t, pu);
@@ -774,7 +777,7 @@ fn settings(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens, pu: &mut PrintUi, 
         Style::PicturePackage | Style::CustomPackage => {
             ui.label(egui::RichText::new(crate::i18n::tr("Add a cell")).color(t.text_label));
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+                ui.spacing_mut().item_spacing = vec2(gap.inline, gap.tight);
                 for (i, (w, h)) in CELL_SIZES.iter().enumerate() {
                     if text_button(ui, &format!("printAddCell-{i}"), &format!("{} × {}", trim(*w), trim(*h)), false).clicked() {
                         add_cell(app, &ctx, pu, *w, *h);
@@ -1247,7 +1250,7 @@ fn inspector(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens, pu: &mut PrintUi,
     };
     let (id, r, unit) = (cell.id, cell.rect, st.guides.units);
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.spacing_mut().item_spacing.x = craft::ui::runtime::env::Env::of(ui).tokens.space.gap.inline;
         if let Some(v) = length(ui, "printCellX", r.x, unit, 0.0, 60.0) {
             run(app, &ctx, "print.cell.move", json!({"id": id, "x": v, "y": r.y}));
         }
@@ -1324,16 +1327,8 @@ fn paint_cell(
         painter.rect_filled(frame.intersect(cell), 0.0, Color32::from_rgb(c[0], c[1], c[2]));
     }
     let clip = painter.with_clip_rect(avail.intersect(painter.clip_rect()));
-    let tex = photo.and_then(|id| {
-        // Use the library's thumbnail, asked for every frame as the grid does, so an edit made where
-        // no grid or filmstrip showed the photo still reaches the page. A thumbnail is kept at one
-        // size, so it is asked for at the size it already has: asking for another size here every
-        // frame made the preview and the grid behind the dialog re-render each other's thumbnail
-        // for as long as the dialog stayed open.
-        let px = app.renderer.thumb_bucket(id).unwrap_or_else(|| (shown.width().max(shown.height()) * 2.0).clamp(64.0, 1024.0) as usize);
-        crate::panels::grid::request_thumb(app, id, px, 10);
-        app.renderer.thumb(id).map(|tex| tex.id())
-    });
+    let px = (shown.width().max(shown.height()) * 2.0).clamp(64.0, 1024.0) as usize;
+    let tex = photo.and_then(|id| cell_thumbnail(app, id, px));
     match tex {
         Some(id) => {
             let mut mesh = egui::Mesh::with_texture(id);
@@ -1370,6 +1365,15 @@ fn paint_cell(
         painter.galley(at, galley, Color32::WHITE);
     }
     Some(visible)
+}
+
+/// Ask every frame so edits refresh the print preview. Reuse the existing size bucket so the
+/// print cell and the grid share one thumbnail. The request also protects the cell's thumbnail
+/// from the grid's trim, which runs before the dialog draws.
+pub(crate) fn cell_thumbnail(app: &mut LightcraftApp, id: PhotoId, px: usize) -> Option<egui::TextureId> {
+    let px = app.renderer.thumb_bucket(id).unwrap_or(px);
+    crate::panels::grid::request_thumb(app, id, px, 10);
+    app.renderer.thumb(id).map(|tex| tex.id())
 }
 
 /// The Page Options as the print draws them ([`compose`]): crop marks at the corners of each

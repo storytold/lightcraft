@@ -181,12 +181,13 @@ fn progress(app: &LightcraftApp) -> Option<ScanStage> {
 /// The dialog's body.
 pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, dlg: &mut Dialog) {
     let Dialog::SynchronizeFolder { path, name, counts, import_new, relink_moved, remove_missing, read_metadata, .. } = dlg else { return };
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let t = Tokens::get(ui.ctx());
     ui.set_min_width(420.0);
     ui.label(crate::i18n::tr("Bring the library up to date with this folder and the folders inside it:"));
     ui.label(egui::RichText::new(name.as_str()).strong());
     ui.label(egui::RichText::new(path.as_str()).color(t.text_dim));
-    ui.add_space(6.0);
+    ui.add_space(gap.stack);
     let mode = app.ui.settings.sync_mode;
     let modes = [
         craft::ui::contract::Entry::new(SyncMode::Full, crate::i18n::tr("Full").to_string()),
@@ -270,7 +271,7 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, dlg: &mut Dialog) {
     if c.mode == SyncMode::Full {
         choice(ui, read_metadata, c.metadata, count("Read metadata updates from XMP sidecars", c.metadata), "syncReadMetadata");
     }
-    ui.add_space(6.0);
+    ui.add_space(gap.stack);
     if c.missing > 0 {
         dim(ui, crate::i18n::tr("Missing photos move to Recently Deleted and can be restored; no file on disk is touched."));
     }

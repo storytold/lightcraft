@@ -193,7 +193,7 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
         tool(
             "get_develop",
             "Get develop settings",
-            "The full develop settings JSON of a photo (white balance, light, color, curves, mixer, grading, effects, crop, masks, spots…).",
+            "The full develop settings JSON of a photo (white balance, light, color, curves, mixer, grading, effects, crop, masks, spots…). `profile.missing: true` means the profile it names can't be rendered with (deleted, or its file missing or damaged): the photo renders without it.",
             json!({"id": {"type": "integer", "description": "Photo id (default: the active photo). Reads without changing the selection."}}),
             &[],
         ),
@@ -432,6 +432,8 @@ pub fn command_tools(backend: &mut dyn Backend) -> Result<Vec<Value>, String> {
         .filter_map(|c| {
             let id = c["id"].as_str()?;
             let label = c["label"].as_str().unwrap_or(id);
+            let params = c["params"].as_str().unwrap_or("");
+            crate::command_params::remember_doc(&command_tool_name(id), params);
             let mut d = format!("{label} (command `{id}`).");
             if let Some(p) = c["params"].as_str().filter(|p| !p.is_empty()) {
                 d.push_str(&format!(" Params: {p}."));
@@ -449,7 +451,7 @@ pub fn command_tools(backend: &mut dyn Backend) -> Result<Vec<Value>, String> {
                 "name": command_tool_name(id),
                 "title": label,
                 "description": d,
-                "inputSchema": {"type": "object", "additionalProperties": true},
+                "inputSchema": crate::command_params::schema(params),
                 "annotations": hints(label, read_only, read_only),
             }))
         })
@@ -862,7 +864,19 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
     let s = |k: &str| args.get(k).and_then(Value::as_str);
     if let Some(rest) = name.strip_prefix(COMMAND_TOOL_PREFIX) {
         // Command ids never contain `_`, so the mapping is reversible.
-        return ToolResult::from(exec(b, &rest.replace('_', "."), args.clone()));
+        // clients stringify arguments a free-form schema doesn't type (`"11"` for 11): undo that,
+        // reading the command's doc (listed by `tools/list`; asked for here when it wasn't)
+        let doc = crate::command_params::doc_of(name).or_else(|| {
+            // only to fill the doc cache: a list that fails leaves no doc, and the args are repaired
+            // by shape only (no doc is known). A list that lacks this command is remembered as a miss,
+            // so the next call doesn't list again.
+            if command_tools(b).is_ok() && crate::command_params::doc_of(name).is_none() {
+                crate::command_params::remember_doc(name, "");
+            }
+            crate::command_params::doc_of(name)
+        });
+        let args = crate::command_params::repair_args(args, &doc.unwrap_or_default());
+        return ToolResult::from(exec(b, &rest.replace('_', "."), args));
     }
     match name {
         #[cfg(not(target_arch = "wasm32"))]

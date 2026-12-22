@@ -127,7 +127,8 @@ fn right_click_on_a_dropdown_group_offers_rename_and_delete_for_imported_groups_
     assert!(has_text(&h, "Rename Group…") && has_text(&h, "Delete Group…"), "imported group");
 }
 
-/// Import Profiles… takes LUTs and camera profiles only: a preset file is skipped (and said so), nothing becomes a preset.
+/// Import Profiles… takes profiles only: a preset file is skipped, and an XMP preset is turned away by the profile
+/// import (each said so, with the way to import it); nothing becomes a preset.
 #[test]
 fn import_profiles_takes_only_profiles_and_skips_presets() {
     let dir = std::env::temp_dir().join(format!("lc-import-profiles-{}", std::process::id()));
@@ -136,17 +137,20 @@ fn import_profiles_takes_only_profiles_and_skips_presets() {
     std::fs::write(&cube, "TITLE \"Look\"\nLUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n").unwrap();
     let preset = dir.join("warm.xmp");
     std::fs::write(&preset, "<x:xmpmeta/>").unwrap();
+    let template = dir.join("fade.lrtemplate");
+    std::fs::write(&template, "s = { title = \"Fade\", settings = { Exposure2012 = 0.5 } }").unwrap();
     let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
     let presets_before = app.session.presets.len();
     let mut h = Headless::new(app, [1200.0, 900.0], 1.0);
-    let paths = [cube.to_string_lossy().to_string(), preset.to_string_lossy().to_string()];
+    let paths = [cube.to_string_lossy().to_string(), preset.to_string_lossy().to_string(), template.to_string_lossy().to_string()];
     let r = h.request("engine.execute", json!({"command": "file.importProfiles", "params": {"paths": paths}}), T);
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(r["result"]["skipped"], 1, "{r}");
     assert_eq!(h.app.session.lut_profiles.len(), 1, "the LUT became a profile");
-    assert_eq!(h.app.session.presets.len(), presets_before, "the preset file was not imported");
+    assert_eq!(h.app.session.presets.len(), presets_before, "the preset files were not imported");
     let said = h.app.ui.toast.clone().map(|t| t.0).unwrap_or_default();
-    assert!(said.contains("warm.xmp") && said.contains("Import Presets"), "the toast names the skipped file and the way to import it: {said}");
+    assert!(said.contains("fade.lrtemplate") && said.contains("warm"), "the toast names both preset files: {said}");
+    assert_eq!(said.matches("Import Presets").count(), 2, "and the way to import each: {said}");
 
     // a folder holding only presets is taken as it comes, and said to hold no profiles
     let presets = dir.join("presets-only");
@@ -158,6 +162,40 @@ fn import_profiles_takes_only_profiles_and_skips_presets() {
     assert_eq!(h.app.session.lut_profiles.len(), 1, "nothing new");
     let said = h.app.ui.toast.clone().map(|t| t.0).unwrap_or_default();
     assert!(said.contains("Import Presets"), "the toast points to Import Presets…: {said}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A look profile saved as an `.xmp` file and chosen on its own is imported by Import Profiles…, as it is from a folder
+/// or zip, instead of being turned away as a preset (#6270). The toast says it was imported and that its colour table
+/// can't be used, so a look that applies only in part isn't imported in silence.
+#[test]
+fn import_profiles_takes_a_look_profile_chosen_as_a_file() {
+    let dir = std::env::temp_dir().join(format!("lc-import-profiles-xmp-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let look = dir.join("chosen look.xmp");
+    std::fs::write(
+        &look,
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+ <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+   crs:PresetType="Look" crs:UUID="6270A1B2C3D4E5F60718293A4B5C6D7E" crs:SupportsAmount="True" crs:Contrast2012="+30"
+   crs:RGBTable="6270AAAABBBBCCCCDDDDEEEEFFFF0000" crs:Table_6270AAAABBBBCCCCDDDDEEEEFFFF0000="QmFzZTY0IGlzIG5vdCB0aGUgcmVhbCBlbmNvZGluZw">
+  <crs:Name><rdf:Alt><rdf:li xml:lang="x-default">Chosen Look</rdf:li></rdf:Alt></crs:Name>
+  <crs:Group><rdf:Alt><rdf:li xml:lang="x-default">Chosen Looks 6270</rdf:li></rdf:Alt></crs:Group>
+ </rdf:Description></rdf:RDF></x:xmpmeta>"#,
+    )
+    .unwrap();
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    let (profiles_before, presets_before) = (app.session.lut_profiles.len(), app.session.presets.len());
+    let mut h = Headless::new(app, [1200.0, 900.0], 1.0);
+    let r = h.request("engine.execute", json!({"command": "file.importProfiles", "params": {"paths": [look.to_string_lossy()]}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["result"]["skipped"], 0, "{r}");
+    assert!(h.app.session.lut_profiles.len() > profiles_before, "the look profile was imported: {r}");
+    assert_eq!(h.app.session.presets.len(), presets_before, "and not as a preset");
+    let said = h.app.ui.toast.clone().map(|t| t.0).unwrap_or_default();
+    assert!(said.contains("Imported 1 profile"), "{said}");
+    assert!(said.contains("its colour table can't be used"), "{said}");
+    assert!(!said.contains("not a profile"), "{said}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -259,4 +297,68 @@ fn the_browser_does_not_restore_a_hover_for_a_profile_that_no_longer_fits() {
     frame(&mut app, 2);
     assert!(app.hover_preview.is_none(), "{:?}", app.hover_preview.as_ref().map(|h| h.label.clone()));
     assert!(ctx.data(|m| m.get_temp::<(lightcraft_catalog::PhotoId, String)>(saved)).is_none(), "the saved hover is dropped");
+}
+
+/// #6346: a photo whose profile was deleted names the profile as missing in the Profile dropdown, to screen readers
+/// too, not as "Color" (which it doesn't render as), and offers no Amount for it.
+#[test]
+fn a_deleted_profile_shows_as_missing_in_the_dropdown() {
+    let mut h = edit_view(false);
+    h.view.ctx.enable_accesskit();
+    // a profile read from XMP: usable without a file
+    h.app.session.lut_profiles.push(lightcraft_engine::cmd::lut_profiles::LutProfile {
+        id: "lut:gone".into(),
+        name: "Gone Look".into(),
+        group: FOLDER.into(),
+        file: String::new(),
+        look: Some(Default::default()),
+    });
+    let combo = |h: &Headless, name: &str| {
+        h.view.accesskit.as_ref().unwrap().nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::ComboBox && n.label() == Some(name))
+    };
+    let run = |h: &mut Headless, command: &str| {
+        let r = h.request("engine.execute", json!({"command": command, "params": {"id": "lut:gone"}}), T);
+        assert_eq!(r["ok"], true, "{command}: {r}");
+        h.settle(SETTLE);
+    };
+    run(&mut h, "develop.profile");
+    assert!(combo(&h, "Gone Look") && widget(&h, "slider:profile.amount").is_some(), "applied, with its Amount");
+    run(&mut h, "profile.deleteImported");
+    assert!(combo(&h, "Missing Profile") && !combo(&h, "Gone Look") && !combo(&h, "Color"), "deleted: named as missing");
+    assert!(widget(&h, "slider:profile.amount").is_none(), "deleted: no Amount");
+}
+
+#[test]
+fn deleting_the_profile_mid_drag_ends_the_amount_drag() {
+    use egui::{Event, Modifiers, PointerButton};
+    let mut h = edit_view(false);
+    h.app.session.lut_profiles.push(lightcraft_engine::cmd::lut_profiles::LutProfile {
+        id: "lut:gone".into(),
+        name: "Gone Look".into(),
+        group: FOLDER.into(),
+        file: String::new(),
+        look: Some(Default::default()),
+    });
+    let run = |h: &mut Headless, command: &str| {
+        let r = h.request("engine.execute", json!({"command": command, "params": {"id": "lut:gone"}}), T);
+        assert_eq!(r["ok"], true, "{command}: {r}");
+        h.settle(SETTLE);
+    };
+    run(&mut h, "develop.profile");
+    let from = widget(&h, "slider:profile.amount").expect("Amount slider on screen").center();
+    h.app.synthetic.push(Event::PointerMoved(from));
+    h.app.synthetic.push(Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    for i in 1..=4 {
+        h.app.synthetic.push(Event::PointerMoved(from - egui::vec2(6.0 * i as f32, 0.0)));
+    }
+    h.settle(SETTLE);
+    assert_eq!(h.app.ui.dragging_control.as_deref(), Some("profile.amount"));
+    assert!(h.app.session.interaction.is_some(), "the drag began an interaction");
+    // an automation client deletes the profile while the button is still held
+    run(&mut h, "profile.deleteImported");
+    assert!(widget(&h, "slider:profile.amount").is_none(), "the slider is gone");
+    assert_eq!(h.app.ui.dragging_control, None, "the hidden slider's drag is over");
+    assert!(h.app.session.interaction.is_none(), "and its interaction ended, not left open");
+    h.app.synthetic.push(Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    h.settle(SETTLE);
 }

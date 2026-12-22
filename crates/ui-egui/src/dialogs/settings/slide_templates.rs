@@ -125,17 +125,21 @@ fn template_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, tpl: &Te
 
 /// The row of a template being renamed: its name in a text field.
 fn rename_row(app: &mut LightcraftApp, ui: &mut egui::Ui, ctx: &egui::Context, tpl: &Template, id: String, mut text: String) {
-    let r = TextField::singleline("field:slideshowTemplateRename", &mut text)
+    let field = TextField::singleline("field:slideshowTemplateRename", &mut text)
+        .label(crate::i18n::tr("Rename"))
         .width(ui.available_width().clamp(80.0, 260.0))
         .select_on_focus(true)
-        .show(ui);
+        .saves_with(|typed| {
+            (typed.trim() != tpl.name).then(|| crate::text_field::Save::new("slideshow.templates.rename", json!({"id": id, "name": typed})))
+        });
+    let r = super::widgets::field(ui, field);
     if !r.editing && r.ending.is_none() {
         crate::text_field::focus_id(ctx, r.response.id);
     }
     if r.committed() {
         set_pending(ctx, None);
-        if text.trim() != tpl.name {
-            act(app, ctx, "slideshow.templates.rename", json!({"id": id, "name": text}), |_| String::new());
+        if let Some(save) = r.save {
+            act(app, ctx, save.command, save.params, |_| String::new());
         }
     } else if r.cancelled() {
         set_pending(ctx, None);
@@ -249,7 +253,8 @@ fn menu(app: &mut LightcraftApp, ui: &mut egui::Ui, tpl: &Template, name: &str) 
 
 /// A group heading inside the browser.
 fn group(ui: &mut egui::Ui, t: &Tokens, text: &str) {
-    ui.add_space(2.0);
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    ui.add_space(gap.tight);
     ui.label(RichText::new(crate::i18n::tr(text)).font(Tokens::role(ui, TypeRole::Caption)).color(t.text_dim));
 }
 
@@ -282,7 +287,8 @@ pub fn section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     set_hovered(&ctx, over);
 
     // save the current settings as a new template
-    ui.add_space(4.0);
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    ui.add_space(gap.row);
     ui.horizontal(|ui| {
         let mem = egui::Id::unique("settingsSlideshowTemplateNewName");
         let mut name: String = ui.data(|d| d.get_temp(mem)).unwrap_or_default();

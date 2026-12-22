@@ -136,6 +136,7 @@ pub fn section(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, d: &Deve
 
 /// Settings ▸ AI Defringe: the installed model, and installing or removing one.
 pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let status = app.session.execute("aiDefringe.status", &json!({})).unwrap_or(Value::Null);
     heading(ui, t, "AI Defringe");
     hint(
@@ -154,7 +155,7 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     }
     let m = &status["model"];
     if m.is_object() {
-        ui.add_space(4.0);
+        ui.add_space(gap.row);
         ui.horizontal(|ui| {
             ui.label(RichText::new(m["name"].as_str().unwrap_or("")).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.text));
             ui.label(RichText::new(m["version"].as_str().unwrap_or("")).color(t.text_dim));
@@ -175,14 +176,14 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
             "No defringe model is installed. LightCraft doesn't come with one: install any ONNX defringe model. A defringe-model.json beside it gives its name and licence; without one, LightCraft names it after its file.",
         );
     }
-    ui.add_space(6.0);
+    ui.add_space(gap.stack);
     let r = crate::button::Button::new("Install from file…")
         .enabled(runtime && app.services.pick_denoise_model.is_some())
         .widget("aidefringe:installFile")
         .show(ui);
     // (the desktop app's ONNX picker, shared with AI Denoise)
     if r.clicked()
-        && let Some(path) = app.services.pick_denoise_model.as_mut().and_then(|f| f().into_iter().next())
+        && let Some(path) = app.services.pick_denoise_model.as_mut().and_then(|f| f(false).into_iter().next())
     {
         match app.session.execute("aiDefringe.models.inspect", &json!({"path": path})) {
             Ok(info) => {
