@@ -185,6 +185,43 @@ fn probe_with(hash: &str, recipe: Option<lightcraft_meta::FujiRecipe>) -> crate:
 }
 
 #[test]
+fn redo_relink_reads_replacement_bytes_instead_of_replaying_a_recipe_or_known_absence() {
+    let dir = super::TestDir::new("fuji-redo");
+    let file = dir.join("replacement.raf");
+    let path = file.to_string_lossy().into_owned();
+    for previous in [Some(film("Eterna")), None] {
+        std::fs::write(&file, b"old").unwrap();
+        let mut s = Session::new();
+        let id = s.catalog.alloc_photo_id();
+        let mut original = Photo::new(id, Source::File { path: "old.raf".into() }, "old.raf", "RAF", 100, 100, "");
+        original.meta.title = "My title".into();
+        let mut copy = original.clone();
+        copy.id = s.catalog.alloc_photo_id();
+        copy.copy_of = Some(id);
+        copy.source = Source::File { path: path.clone() };
+        // The copy already had the probed answer, so relinking did not record a SetMeta for it.
+        copy.meta.fuji_recipe = previous.clone();
+        copy.meta.fuji_recipe_known = true;
+        let copy_id = copy.id;
+        for photo in [original, copy] {
+            s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        }
+        s.media.file_probe = Some(probe_with("old", previous));
+        s.execute("photo.relink", &json!({"id": id.0, "path": path})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        std::fs::write(&file, sample_raf()).unwrap();
+        s.execute("edit.redo", &json!({})).unwrap();
+        for target in [id, copy_id] {
+            let meta = &s.catalog.photo(target).unwrap().meta;
+            assert_eq!(meta.title, "My title");
+            assert!(!meta.fuji_recipe_known && meta.fuji_recipe.is_none());
+            let answer = s.execute("photo.fujiRecipe", &json!({"id": target.0})).unwrap();
+            assert!(answer["text"].as_str().unwrap().contains("Classic Chrome"));
+        }
+    }
+}
+
+#[test]
 fn relink_refreshes_recipes_for_family_members_at_the_destination() {
     let dir = super::TestDir::new("fuji-relink");
     let file = dir.join("other.jpg");

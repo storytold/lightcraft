@@ -129,6 +129,48 @@ fn relink_recipe(ph: &Photo, meta: &mut Meta, info: Option<&ProbeInfo>) -> bool 
     }
 }
 
+pub(crate) const RELINK_LABEL: &str = "Relink Photo";
+
+fn at_destination(member: &Photo, root: PhotoId, destination: &str) -> bool {
+    member.copy_of.unwrap_or(member.id) == root
+        && matches!(&member.source, Source::File { path } if path == destination
+            || lightcraft_sysmem::quiet_drive_errors(|| same_file(Path::new(path), Path::new(destination))))
+}
+
+/// Redo restores paths and file facts without probing the original. The destination
+/// can have been replaced since Undo, even when the recorded size and hash match.
+/// Invalidate the recorded answer so the normal recipe reader checks the file.
+pub(crate) fn redo_relink(cat: &Catalog, op: Op) -> Op {
+    let mut ops = match op {
+        Op::Batch { ops } => ops,
+        single => vec![single],
+    };
+    let Some(Op::Relink { id, source: Source::File { path }, .. }) = ops.first() else {
+        return Op::Batch { ops };
+    };
+    let id = *id;
+    let root = cat.photo(id).and_then(|p| p.copy_of).unwrap_or(id);
+    let offline = lightcraft_sysmem::quiet_drive_errors(|| matches!(Path::new(path).try_exists(), Ok(false)));
+    let mut targets: HashSet<_> = cat.photos().filter(|p| p.id == id || at_destination(p, root, path)).map(|p| p.id).collect();
+    // Keep an offline negative result for offline history replay. Never restore a
+    // positive recipe from history, or a negative result for an online replacement.
+    for op in &mut ops {
+        if let Op::SetMeta { id, meta } = op {
+            targets.remove(id);
+            if !offline || meta.fuji_recipe.is_some() {
+                convert::forget_fuji_recipe(meta);
+            }
+        }
+    }
+    // A matching recipe at the original relink produced no SetMeta to edit.
+    for photo in targets.into_iter().filter_map(|id| cat.photo(id)) {
+        if !offline || photo.meta.fuji_recipe.is_some() {
+            ops.extend(convert::forget_fuji_recipe_op(photo));
+        }
+    }
+    Op::Batch { ops }
+}
+
 fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "photo.relink";
     let id = super::photo_id(p, C)?.or(s.active()).ok_or_else(|| bad(C, "no photo (give `id`)"))?;
@@ -148,12 +190,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     // Relink moves only the selected photo. Its recipe also belongs to family members already at the destination.
     let root = ph.copy_of.unwrap_or(id);
     let mut stale_misses = Vec::new();
-    for member in s.catalog.photos().filter(|member| {
-        member.id != id
-            && member.copy_of.unwrap_or(member.id) == root
-            && matches!(&member.source, Source::File { path } if *path == abs
-                || lightcraft_sysmem::quiet_drive_errors(|| same_file(Path::new(path), Path::new(&abs))))
-    }) {
+    for member in s.catalog.photos().filter(|member| member.id != id && at_destination(member, root, &abs)) {
         // Find Missing verifies a stored recipe against the photo's content hash.
         // When neither file has a recipe, leave the copy's pending source reads alone.
         if let Some(info) = &probed
@@ -225,7 +262,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         Ok([op]) => op,
         Err(ops) => Op::Batch { ops },
     };
-    s.commit("Relink Photo", op)?;
+    s.commit(RELINK_LABEL, op)?;
     s.media.forget(id);
     Ok(json!({"id": id.0, "path": abs}))
 }

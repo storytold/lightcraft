@@ -1952,6 +1952,11 @@ impl Session {
         })
     }
 
+    /// Whether the next Redo restores an ordinary photo relink without a new probe.
+    pub fn redo_is_relink(&self) -> bool {
+        self.redo.last().is_some_and(|entry| entry.label == cmd::missing::RELINK_LABEL)
+    }
+
     pub fn redo_step(&mut self) -> Result<String> {
         self.redo_step_with(&rename::RealFs)
     }
@@ -1993,7 +1998,11 @@ impl Session {
     }
 
     fn redo_checked_step(&mut self, fs: &dyn rename::MoveFs) -> Result<String> {
+        let relink = self.redo_is_relink();
         let mut e = self.redo.pop().ok_or_else(|| EngineError::Other("nothing to redo".into()))?;
+        if relink {
+            e.op = cmd::missing::redo_relink(&self.catalog, e.op);
+        }
         let album_order = self.album_removal_order(&e.op);
         // Finish the drag with its original Auto Sync selection. A new edit
         // clears redo, so hold this entry out of the stack until it commits.
