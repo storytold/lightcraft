@@ -1244,10 +1244,13 @@ mod cache_tests {
         assert_eq!(c.rules_view(&cat, 0, &rules, super::Editing::default(), now, &ctx).1, super::Count { n: Some(1), updating: true });
         assert_eq!(c.rules_count.jobs, jobs, "resting");
         let t0 = std::time::Instant::now();
-        while c.rules_count.jobs == jobs {
+        loop {
             assert!(t0.elapsed() < std::time::Duration::from_secs(30), "the rest ends");
             std::thread::sleep(std::time::Duration::from_millis(5));
             assert_eq!(c.rules_view(&cat, 0, &rules, super::Editing::default(), now, &ctx).1, super::Count { n: Some(1), updating: true });
+            if c.rules_count.jobs != jobs {
+                break;
+            }
         }
         assert_eq!(c.rules_count.jobs, jobs + 1, "rested, counting");
         assert_eq!(rules_counted(&mut c, &cat, &rules, now).1.n, Some(2));
