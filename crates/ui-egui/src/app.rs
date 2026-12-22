@@ -225,6 +225,7 @@ impl LightcraftApp {
             export: None,
             export_queue: Default::default(),
             tasks: Default::default(),
+            recipes: Default::default(),
             lens_lookup: None,
             last_export_result: None,
             slideshow_export_reported: true,
@@ -527,7 +528,33 @@ impl LightcraftApp {
         }
         // the photos a rating, flag or label command acts on, read before it moves the selection on
         let cull_targets = cull_toast::targets(self, id, &params);
+        let relink_photo = if id == "photo.relink" {
+            params.get("id").and_then(Value::as_u64).map(lightcraft_catalog::PhotoId).or(self.session.active())
+        } else {
+            None
+        };
+        let recipe_key = |session: &Session, id| {
+            let photo = session.catalog.photo(id)?;
+            crate::fuji_recipe::RecipeKey::from_photo(session.library_generation(), photo)
+        };
+        let old_recipe_key = relink_photo.and_then(|id| recipe_key(&self.session, id));
         let r = self.session.execute(id, &params).map_err(CommandError::from);
+        if r.is_ok() || r.as_ref().is_err_and(|e| e.kind == ErrorKind::NotSaved) {
+            // A relink can replace bytes without changing the path, hash or size, even if saving failed.
+            for key in old_recipe_key.into_iter().chain(relink_photo.and_then(|id| recipe_key(&self.session, id))) {
+                self.recipes.forget(&key);
+            }
+            // A found file may have been cached on an earlier visit to its destination.
+            if matches!(id, "library.findMissing" | "library.findMissingOnOtherDrives")
+                && let Some(found) = r.as_ref().unwrap_or(&params).get("found").and_then(Value::as_array)
+            {
+                for id in found.iter().filter_map(|f| f.get("id")?.as_u64()) {
+                    if let Some(key) = recipe_key(&self.session, lightcraft_catalog::PhotoId(id)) {
+                        self.recipes.forget(&key);
+                    }
+                }
+            }
+        }
         self.after_command(id, &params, &r);
         if r.is_ok()
             && let Some(targets) = cull_targets

@@ -132,12 +132,11 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let abs = abs.to_string_lossy().to_string();
     // the file may differ from the one imported (another export, a raw that decodes now or not):
-    // its size, dimensions and preview-only state follow it
+    // its size, dimensions and preview-only state follow it, and so does its film recipe
     let mut ops = vec![relink_op(id, &abs)];
+    let probed = s.media.file_probe.as_ref().and_then(|_| crate::import::probe_paths(s, std::slice::from_ref(&abs)).pop());
     let mut confirmed = false;
-    if s.media.file_probe.is_some()
-        && let (Some(Ok(info)), Some(ph)) = (crate::import::probe_paths(s, std::slice::from_ref(&abs)).pop(), s.catalog.photo(id))
-    {
+    if let (Some(Ok(info)), Some(ph)) = (probed, s.catalog.photo(id)) {
         confirmed = info.content_hash.is_some() && !crate::cmd::convert::file_changed(ph, &info);
         let known_type = !info.format.is_empty();
         if known_type && let Some(Op::Relink { format, kind, .. }) = ops.first_mut() {
@@ -153,17 +152,25 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         let make = source_name(&info.meta.make, &ph.meta.make, same_content);
         let lens = source_name(&info.meta.lens, &ph.meta.lens, same_content);
         let lens_make = source_name(&info.meta.lens_make, &ph.meta.lens_make, same_content);
-        if camera != ph.meta.camera || make != ph.meta.make || lens != ph.meta.lens || lens_make != ph.meta.lens_make {
-            let mut meta = ph.meta.clone();
+        let mut meta = ph.meta.clone();
+        let facts_meta_changed = camera != ph.meta.camera || make != ph.meta.make || lens != ph.meta.lens || lens_make != ph.meta.lens_make;
+        if facts_meta_changed {
             meta.camera = camera.to_string();
             meta.make = make.to_string();
             meta.lens = lens.to_string();
             meta.lens_make = lens_make.to_string();
+        }
+        let recipe_changed = if info.meta.fuji_recipe_known {
+            crate::cmd::convert::adopt_fuji_recipe(&mut meta, &info.meta)
+        } else {
+            !same_content && crate::cmd::convert::forget_fuji_recipe(&mut meta)
+        };
+        if facts_meta_changed || recipe_changed {
             ops.push(Op::SetMeta { id, meta: Box::new(meta) });
         }
         let same_path = matches!(&ph.source, Source::File { path } if *path == abs);
         ops.extend(crate::cmd::convert::reload_wb_op(ph, &info, camera, same_path));
-        confirmed &= !ops.iter().any(|op| matches!(op, Op::SetMeta { .. }));
+        confirmed &= !facts_meta_changed;
         // a profile the user chose stays whatever the file says (as in Reload)
         let chosen = ph.embedded_lens.as_ref().is_some_and(|l| l.source == lightcraft_develop::LensSource::Chosen);
         let lens_differs = !chosen && info.embedded_lens.as_ref() != ph.embedded_lens.as_deref();
@@ -171,6 +178,8 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         if lens_differs {
             ops.push(Op::SetEmbeddedLens { id, lens: info.embedded_lens.map(Box::new) });
         }
+    } else if let Some(ph) = s.catalog.photo(id) {
+        ops.extend(crate::cmd::convert::forget_fuji_recipe_op(ph));
     }
     // Only a verified match keeps the remembered lens miss for the original and its copies.
     // Pending database replacements still need a read at the new path.
@@ -373,7 +382,9 @@ pub struct FoundFile {
     pub to: String,
     pub by: MatchBy,
     /// The file's content hash was read and is the one the library recorded. Without it (same name and size
-    /// only) the file is not known to be the same, and relinking it drops the photo's remembered lens miss.
+    /// only) the file is not known to be the same, and relinking it drops the photo's remembered lens miss
+    /// and the stored film recipe. When a plan is submitted later this is only a planning hint: recipes are
+    /// invalidated rather than trusting it as current proof.
     pub verified: bool,
     // Only a pending worker match needs the value it actually checked.
     verified_hash: Option<String>,
@@ -568,7 +579,8 @@ pub fn plan_find_missing(snapshot: &FindSnapshot, folder: &str) -> std::result::
         let verified = confirmed.is_some();
         let mut hit = confirmed;
         // 3. same name and size only (no hash, or the file was edited in place): one candidate
-        //    is taken, several are ambiguous and skipped rather than guessed
+        //    is taken, several are ambiguous and skipped rather than guessed. The bytes were not
+        //    confirmed, so a stored film recipe must not be kept.
         if hit.is_none() {
             let size = c.size;
             let named: Vec<&String> = by_name
@@ -886,7 +898,7 @@ fn find_missing_on_other_drives(s: &mut Session, p: &Value) -> Result<Value> {
     let verify_hash = hash_param(p, true).map_err(|e| bad(C, e))?;
     let only = only_paths(p).map_err(|e| bad(C, e))?;
     let plan = plan_other_drives(&find_candidates(s), &drive_roots(), verify_hash, only.as_ref());
-    commit_find(s, plan)
+    commit_find(s, plan, true)
 }
 
 /// Relink what [`plan_find_missing`] found, in one undoable step, re-checked against the
@@ -894,8 +906,9 @@ fn find_missing_on_other_drives(s: &mut Session, p: &Value) -> Result<Value> {
 /// photo that no longer points at the path it was missing from (relinked, removed) is left
 /// alone, and a file that is now some photo's original — or that the plan names twice — is not
 /// used (that photo stays missing). `missing` is the plan's count, corrected for what changed
-/// among the photos the plan names.
-fn commit_find(s: &mut Session, plan: FindPlan) -> Result<Value> {
+/// among the photos the plan names. Only synchronous searches recheck recipe hashes;
+/// submitted plans invalidate recipes without reading whole files on the UI thread.
+fn commit_find(s: &mut Session, plan: FindPlan, verify_recipes: bool) -> Result<Value> {
     if plan.snapshot_library.is_some_and(|library| library != s.library_generation()) {
         return Err(bad("library.findMissing", "another library was opened before the search ended"));
     }
@@ -903,7 +916,7 @@ fn commit_find(s: &mut Session, plan: FindPlan) -> Result<Value> {
     // A fallback depends on *every* missing photo having had first pick by
     // content. Undo can restore another photo's missing path without changing
     // either endpoint of this match. If that pass may be stale, leave the
-    // fallback for a new search. Never re-read files on the session thread.
+    // fallback for a new search.
     let stale = plan.snapshot_revision.is_some_and(|revision| {
         revision != s.catalog.revision
             // Only photo changes matter. Album edits and browsing a Local
@@ -913,7 +926,7 @@ fn commit_find(s: &mut Session, plan: FindPlan) -> Result<Value> {
     let mut in_use: HashSet<String> = candidates(&s.catalog).iter().map(|c| path_key(c)).collect();
     let mut found = Vec::new();
     let mut missing = plan.missing;
-    for f in plan.found {
+    for mut f in plan.found {
         if !still_at(&s.catalog, f.id, &f.from) {
             continue;
         }
@@ -925,6 +938,12 @@ fn commit_find(s: &mut Session, plan: FindPlan) -> Result<Value> {
             missing = missing.saturating_add(1);
             continue;
         }
+        // Only the synchronous command may read whole files here. The UI submits a worker's
+        // plan on its drawing thread: it must invalidate recipes instead of blocking on I/O.
+        if verify_recipes {
+            f.verified =
+                f.verified && s.catalog.photo(f.id).and_then(|p| stored_hash(p)).is_some_and(|hash| file_hash(&f.to).as_deref() == Some(hash));
+        }
         in_use.insert(path_key(&f.to));
         found.push(f);
     }
@@ -933,7 +952,17 @@ fn commit_find(s: &mut Session, plan: FindPlan) -> Result<Value> {
     // ambiguous photos relinked meanwhile aren't missing any more
     missing = missing.saturating_sub(planned - ambiguous.len());
     if !found.is_empty() {
-        let mut ops: Vec<Op> = found.iter().map(|f| relink_op(f.id, &f.to)).collect();
+        let mut ops: Vec<Op> = Vec::new();
+        for f in &found {
+            ops.push(relink_op(f.id, &f.to));
+            // A submitted plan's verified flag is only a planning hint, not proof of current contents.
+            // The Info panel reads invalidated recipes on its worker, and undo restores them.
+            if (!verify_recipes || !f.verified)
+                && let Some(ph) = s.catalog.photo(f.id)
+            {
+                ops.extend(crate::cmd::convert::forget_fuji_recipe_op(ph));
+            }
+        }
         // a file found by name and size alone is not known to be the one a lens lookup remembered finding nothing
         // in ([`lightcraft_catalog::Photo::lens_checked`]): the photos that refer to it are looked up again
         ops.extend(crate::cmd::convert::clear_lens_stamps(&s.catalog, found.iter().filter(|f| !f.verified).map(|f| f.id)));
@@ -959,11 +988,11 @@ fn find_missing(s: &mut Session, p: &Value) -> Result<Value> {
         {
             return Err(bad(C, "invalid search snapshot"));
         }
-        return commit_find(s, plan);
+        return commit_find(s, plan, false);
     }
     let folder = str_param(p, "folder").ok_or_else(|| bad(C, "missing `folder`"))?;
     let plan = plan_find_missing(&find_candidates(s), folder).map_err(|e| bad(C, e))?;
-    commit_find(s, plan)
+    commit_find(s, plan, true)
 }
 
 pub fn specs() -> Vec<CommandSpec> {

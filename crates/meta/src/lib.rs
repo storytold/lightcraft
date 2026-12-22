@@ -27,6 +27,7 @@ pub use craft_metadata::DateTime;
 pub use craft_metadata::cr3;
 pub use craft_metadata::{Embedded, jpeg_segments, png_chunks, webp_chunks};
 pub use craft_metadata::{Flash, Gps, RegionKind};
+pub use craft_metadata::{FujiRecipe, FujiRow, might_hold_fuji_recipe, read_recipe_file, recipe_from_bytes, recipe_from_exif};
 pub use craft_metadata::{GpxError, Match, TrackPoint, Tracklog, parse_gpx};
 pub use craft_metadata::{TagRow, tag_rows};
 
@@ -215,6 +216,9 @@ pub struct Metadata {
     /// Where the camera focused, from its maker notes ([`focus`]; Sony only for now), on the upright photo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus: Option<FocusPoint>,
+    /// Fujifilm in-camera film recipe from the MakerNote. Not written back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fuji_recipe: Option<FujiRecipe>,
     /// What was shot on film, written to and read from XMP as `lc:` properties.
     #[serde(default, skip_serializing_if = "FilmNotes::is_empty")]
     pub film: FilmNotes,
@@ -271,7 +275,8 @@ impl Metadata {
             orientation,
             gps,
             width,
-            height
+            height,
+            fuji_recipe
         );
         self.fill_missing_descriptive(other);
     }
@@ -413,6 +418,9 @@ fn extract_embedded(e: Embedded, mut m: Metadata, xmp: Option<XmpData>, frame: R
         if let (Some(drawn_on), Some(orientation)) = (xmp.region_frame_hint(), exif_orientation) {
             upright_regions(&mut m.regions, frame, drawn_on, orientation, stored);
         }
+    }
+    if let Some(exif) = e.exif.as_deref() {
+        m.fuji_recipe = recipe_from_exif(exif);
     }
     m
 }

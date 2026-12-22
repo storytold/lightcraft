@@ -495,6 +495,7 @@ fn relink_converted_source(
         });
         ops.extend(content_facts_op(copy.id, copy, &info.format, info));
         ops.extend(reload_wb_op(copy, info, &info.meta.camera, false));
+        ops.extend(fuji_recipe_op(copy, &info.meta));
         let lens = converted_lens(copy, info);
         if lens.as_ref() != copy.embedded_lens.as_deref() {
             ops.push(Op::SetEmbeddedLens { id: copy.id, lens: lens.map(Box::new) });
@@ -693,8 +694,13 @@ pub(crate) fn content_facts_op(
     })
 }
 
-/// Ops that fill a photo's empty camera fields (camera, lens, exposure, GPS, capture time) from a fresh probe.
-pub(crate) fn fill_missing_meta(id: lightcraft_catalog::PhotoId, ph: &lightcraft_catalog::Photo, info: &crate::media::ProbeInfo) -> Vec<Op> {
+/// Fill empty camera fields. Only a current probe may replace the file's recipe.
+pub(crate) fn fill_missing_meta(
+    id: lightcraft_catalog::PhotoId,
+    ph: &lightcraft_catalog::Photo,
+    info: &crate::media::ProbeInfo,
+    refresh_recipe: bool,
+) -> Vec<Op> {
     let (mut m, src) = (ph.meta.clone(), &info.meta);
     let before = m.clone();
     if m.camera.is_empty() {
@@ -728,6 +734,9 @@ pub(crate) fn fill_missing_meta(id: lightcraft_catalog::PhotoId, ph: &lightcraft
     if m.focus.is_none() {
         m.focus = src.focus.clone();
     }
+    if refresh_recipe {
+        adopt_fuji_recipe(&mut m, src);
+    }
     let mut ops = Vec::new();
     if m != before {
         ops.push(Op::SetMeta { id, meta: Box::new(m) });
@@ -736,6 +745,44 @@ pub(crate) fn fill_missing_meta(id: lightcraft_catalog::PhotoId, ph: &lightcraft
         ops.push(Op::SetCaptured { id, captured: info.captured.clone() });
     }
     ops
+}
+
+/// `SetMeta` that stores the probe's film recipe on `ph`, or nothing when the photo already has it.
+fn fuji_recipe_op(ph: &lightcraft_catalog::Photo, fresh: &lightcraft_catalog::Meta) -> Option<Op> {
+    let mut meta = ph.meta.clone();
+    adopt_fuji_recipe(&mut meta, fresh).then(|| Op::SetMeta { id: ph.id, meta: Box::new(meta) })
+}
+
+/// Drop a stored film recipe. The photo now points at a file that was not confirmed to be the same
+/// bytes, and there is no probe of it. The Info panel may read that file. Nothing when the photo
+/// had no recipe and had not been checked.
+pub(crate) fn forget_fuji_recipe_op(ph: &lightcraft_catalog::Photo) -> Option<Op> {
+    let mut meta = ph.meta.clone();
+    forget_fuji_recipe(&mut meta).then(|| Op::SetMeta { id: ph.id, meta: Box::new(meta) })
+}
+
+/// Drop a stored film recipe from `meta`; returns whether it changed.
+pub(crate) fn forget_fuji_recipe(meta: &mut lightcraft_catalog::Meta) -> bool {
+    if meta.fuji_recipe.is_none() && !meta.fuji_recipe_known {
+        return false;
+    }
+    meta.fuji_recipe = None;
+    meta.fuji_recipe_known = false;
+    true
+}
+
+/// Accept a known fresh recipe, including absence. Reload also refreshes labels after parser
+/// improvements when the file's bytes did not change. Returns whether `meta` changed.
+pub(crate) fn adopt_fuji_recipe(meta: &mut lightcraft_catalog::Meta, fresh: &lightcraft_catalog::Meta) -> bool {
+    if !fresh.fuji_recipe_known {
+        return false;
+    }
+    if meta.fuji_recipe == fresh.fuji_recipe && meta.fuji_recipe_known {
+        return false;
+    }
+    meta.fuji_recipe.clone_from(&fresh.fuji_recipe);
+    meta.fuji_recipe_known = true;
+    true
 }
 
 /// A change to a metadata field the decode of the file may read (what the cached decode of a photo was made with).
@@ -764,6 +811,8 @@ pub(crate) fn render_metadata_changed(old: &lightcraft_catalog::Meta, new: &ligh
         || old.exposure_bias != new.exposure_bias
         || old.serial_number != new.serial_number
         || old.focus != new.focus
+        || old.fuji_recipe_known != new.fuji_recipe_known
+        || old.fuji_recipe != new.fuji_recipe
 }
 
 /// Repair only the shutter data an old import wrote, keeping independently edited metadata.
@@ -857,11 +906,14 @@ pub(crate) fn reload_ops(
     // Only current same-file family members share a probe.
     for c in targets.into_iter().filter_map(|id| cat.photo(id)).filter(|c| shares_reload_source(c, ph)) {
         let metadata = if metadata_target(c.id) {
-            fill_missing_meta(c.id, c, info)
+            fill_missing_meta(c.id, c, info, true)
         } else {
             // Repair recognizable legacy shutter values without filling a copy's independent metadata.
+            // A recipe is file metadata, so a copy takes the same known recipe as the original.
             let mut meta = c.meta.clone();
-            repair_legacy_shutter(&mut meta, &info.meta).then(|| Op::SetMeta { id: c.id, meta: Box::new(meta) }).into_iter().collect()
+            let shutter = repair_legacy_shutter(&mut meta, &info.meta);
+            let recipe = adopt_fuji_recipe(&mut meta, &info.meta);
+            (shutter || recipe).then(|| Op::SetMeta { id: c.id, meta: Box::new(meta) }).into_iter().collect()
         };
         let camera = metadata
             .iter()
@@ -1151,7 +1203,7 @@ mod tests {
         info.meta.lens = "RF24-105mm".into();
         info.meta.iso = Some(400);
         info.meta.aperture = Some(6.3);
-        let ops = fill_missing_meta(PhotoId(1), &ph, &info);
+        let ops = fill_missing_meta(PhotoId(1), &ph, &info, true);
         let Some(Op::SetMeta { meta, .. }) = ops.first() else { panic!("{ops:?}") };
         assert_eq!((meta.camera.as_str(), meta.lens.as_str(), meta.aperture), ("Canon EOS R6 Mark III", "RF24-105mm", Some(6.3)));
         assert_eq!((meta.title.as_str(), meta.iso), ("Mine", Some(800)), "set fields are kept");
@@ -1159,7 +1211,89 @@ mod tests {
         // nothing missing → nothing to do
         ph.meta = (**meta).clone();
         ph.captured = Some("2026-10-04T08:16:11".into());
-        assert!(fill_missing_meta(PhotoId(1), &ph, &info).is_empty());
+        assert!(fill_missing_meta(PhotoId(1), &ph, &info, true).is_empty());
+    }
+
+    fn eterna() -> lightcraft_meta::FujiRecipe {
+        lightcraft_meta::FujiRecipe { rows: vec![lightcraft_meta::FujiRow { tag: 0x1401, label: "Film simulation".into(), value: "Eterna".into() }] }
+    }
+
+    /// Reload stores a recipe the file already had when the photo was imported before recipes were
+    /// kept, and replaces it when a different file is now at that path. A virtual copy shares the file.
+    #[test]
+    fn reload_adopts_a_fuji_recipe_and_refreshes_it_when_the_file_changes() {
+        let mut ph = Photo::new(PhotoId(1), Source::File { path: "/a.jpg".into() }, "a.jpg", "JPEG", 100, 80, "2026-10-12T00:00:00");
+        ph.meta.title = "Mine".into();
+        ph.content_hash = Some("old".into());
+        let mut info = crate::media::ProbeInfo { content_hash: Some("old".into()), ..Default::default() };
+        info.meta.fuji_recipe_known = true;
+        info.meta.fuji_recipe = Some(eterna());
+        let ops = fill_missing_meta(PhotoId(1), &ph, &info, true);
+        let Some(Op::SetMeta { meta, .. }) = ops.first() else { panic!("{ops:?}") };
+        assert_eq!(meta.title, "Mine");
+        assert!(meta.fuji_recipe_known);
+        assert_eq!(meta.fuji_recipe.as_ref().map(|r| r.rows[0].value.as_str()), Some("Eterna"));
+        ph.meta = (**meta).clone();
+        assert!(fill_missing_meta(PhotoId(1), &ph, &info, true).is_empty(), "the same file is not written again");
+
+        info.content_hash = Some("new".into());
+        info.meta.fuji_recipe = None;
+        let ops = fill_missing_meta(PhotoId(1), &ph, &info, true);
+        let Some(Op::SetMeta { meta, .. }) = ops.first() else { panic!("{ops:?}") };
+        assert!(meta.fuji_recipe_known && meta.fuji_recipe.is_none(), "a replaced file drops the old recipe");
+
+        let mut cat = lightcraft_catalog::Catalog::new();
+        let id = cat.alloc_photo_id();
+        let original = Photo::new(id, Source::File { path: "/a.jpg".into() }, "a.jpg", "JPEG", 100, 80, "t");
+        cat.apply(Op::AddPhoto { photo: Box::new(original.clone()) }).unwrap();
+        let cid = cat.alloc_photo_id();
+        let mut copy = original.clone();
+        copy.id = cid;
+        copy.copy_of = Some(id);
+        copy.copy_name = Some("Copy 1".into());
+        cat.apply(Op::AddPhoto { photo: Box::new(copy) }).unwrap();
+        info.meta.fuji_recipe = Some(eterna());
+        info.content_hash = Some("old".into());
+        let mut ops = Vec::new();
+        let mut changed = Vec::new();
+        reload_ops(&cat, id, &info, &mut ops, &mut changed, cat.photos().map(|p| p.id), |target| target == id);
+        let recipes: Vec<_> = ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::SetMeta { id, meta } if meta.fuji_recipe.is_some() => Some(id.0),
+                _ => None,
+            })
+            .collect();
+        assert!(recipes.contains(&id.0) && recipes.contains(&cid.0), "{ops:?}");
+    }
+
+    #[test]
+    fn reload_refreshes_a_known_recipe_from_the_same_bytes() {
+        let mut ph = Photo::new(PhotoId(1), Source::File { path: "/a.jpg".into() }, "a.jpg", "JPEG", 100, 80, "t");
+        ph.content_hash = Some("same".into());
+        ph.meta.title = "Mine".into();
+        ph.meta.fuji_recipe_known = true;
+        let mut old = eterna();
+        old.rows[0].value = "F2/Fujichrome (Velvia)".into();
+        ph.meta.fuji_recipe = Some(old);
+        let mut fresh = eterna();
+        fresh.rows[0].value = "Velvia/Vivid".into();
+        for recipe in [Some(fresh), None] {
+            let info = crate::media::ProbeInfo {
+                content_hash: ph.content_hash.clone(),
+                meta: lightcraft_catalog::Meta { fuji_recipe: recipe.clone(), fuji_recipe_known: true, ..Default::default() },
+                ..Default::default()
+            };
+            let ops = fill_missing_meta(ph.id, &ph, &info, true);
+            let Some(Op::SetMeta { meta, .. }) = ops.first() else { panic!("{ops:?}") };
+            assert_eq!(meta.fuji_recipe, recipe);
+            assert!(meta.fuji_recipe_known);
+            assert_eq!(meta.title, "Mine");
+            assert!(fill_missing_meta(ph.id, &ph, &info, false).is_empty(), "a superseded probe cannot change the recipe");
+            let mut refreshed = ph.clone();
+            refreshed.meta = (**meta).clone();
+            assert!(fill_missing_meta(ph.id, &refreshed, &info, true).is_empty(), "unchanged recipes add no operation");
+        }
     }
 
     /// Reload from Disk repairs a shutter speed an older import rounded (0.4 s stored as `1/2`, with no
@@ -1175,24 +1309,24 @@ mod tests {
             info.meta.shutter = lightcraft_meta::format_exposure_time(t).unwrap();
             ph.meta.shutter = legacy.into();
             ph.meta.exposure_time = None;
-            let ops = fill_missing_meta(PhotoId(1), &ph, &info);
+            let ops = fill_missing_meta(PhotoId(1), &ph, &info, true);
             let Some(Op::SetMeta { meta, .. }) = ops.first() else { panic!("{t}: {ops:?}") };
             assert_eq!((meta.shutter.as_str(), meta.exposure_time), (shown, Some(t)), "{t}");
             assert_eq!(meta.shutter_seconds(), Some(t), "{t}");
             // repaired → nothing more to do
             ph.meta = (**meta).clone();
-            assert!(fill_missing_meta(PhotoId(1), &ph, &info).is_empty(), "{t}");
+            assert!(fill_missing_meta(PhotoId(1), &ph, &info, true).is_empty(), "{t}");
         }
         // typed by hand, not what any import wrote for this file
         info.meta.exposure_time = Some(0.4);
         info.meta.shutter = "0.4".into();
         ph.meta.shutter = "1/8".into();
         ph.meta.exposure_time = None;
-        assert!(fill_missing_meta(PhotoId(1), &ph, &info).is_empty(), "a hand-set shutter speed is kept");
+        assert!(fill_missing_meta(PhotoId(1), &ph, &info, true).is_empty(), "a hand-set shutter speed is kept");
         // already has an exact time (the text was edited afterwards): kept
         ph.meta.shutter = "1/2".into();
         ph.meta.exposure_time = Some(0.4);
-        assert!(fill_missing_meta(PhotoId(1), &ph, &info).is_empty(), "a photo with an exact time is left alone");
+        assert!(fill_missing_meta(PhotoId(1), &ph, &info, true).is_empty(), "a photo with an exact time is left alone");
     }
 
     #[test]
@@ -1248,11 +1382,11 @@ mod tests {
         ph.captured = Some("2026-10-04T08:16:11".into());
         let mut info = crate::media::ProbeInfo { captured: ph.captured.clone(), ..Default::default() };
         info.meta.focus = Some(fp(0.3));
-        let ops = fill_missing_meta(PhotoId(1), &ph, &info);
+        let ops = fill_missing_meta(PhotoId(1), &ph, &info, true);
         let Some(Op::SetMeta { meta, .. }) = ops.first() else { panic!("{ops:?}") };
         assert_eq!(meta.focus, Some(fp(0.3)));
         ph.meta.focus = Some(fp(0.1));
-        assert!(fill_missing_meta(PhotoId(1), &ph, &info).is_empty(), "a known focus point is kept");
+        assert!(fill_missing_meta(PhotoId(1), &ph, &info, true).is_empty(), "a known focus point is kept");
     }
 
     fn lens() -> lightcraft_develop::EmbeddedLens {
