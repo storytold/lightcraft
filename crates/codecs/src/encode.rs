@@ -193,11 +193,13 @@ pub enum TiffCompression {
 }
 
 /// Encode TIFF: 8/16-bit integer or 32-bit float, gray/RGB with optional (unassociated) alpha.
-/// ICC and XMP are embedded; EXIF is not (write it through the TIFF writer in `craft-tiff`).
+/// ICC, EXIF and XMP are embedded: the EXIF block's Exif and GPS directories become the file's own (IFD0
+/// points to them), with its descriptive IFD0 tags (make, model, artist, copyright, ...).
 pub fn encode_tiff(img: &EncodeImage, compression: TiffCompression, meta: &EncodeMeta) -> Result<Vec<u8>> {
     img.validate()?;
     let mut ic_img = shared_image(img, None)?;
     ic_img.icc = meta.icc.map(|b| b.to_vec());
+    ic_img.meta.exif = meta.exif.map(|b| b.to_vec());
     ic_img.meta.xmp = meta.xmp.map(|x| x.to_string());
     ic_img.meta.dpi = meta.ppi.filter(|p| *p > 0).map(|p| (p as f32, p as f32));
     let tiff_compression = match compression {
@@ -481,6 +483,42 @@ mod hlg_tests {
         assert_eq!(decoded.exif.as_deref(), Some(exif.as_slice()));
         assert_eq!(decoded.xmp.as_deref(), Some(xmp));
         assert_eq!(decoded.icc.as_deref(), Some(icc.as_slice()));
+    }
+
+    /// The camera, in IFD0, and the lens, in the Exif directory, are in the file, where other programs look for them.
+    #[test]
+    fn tiff_export_carries_the_camera_and_lens_exif() {
+        const MAKE: u16 = 0x010F;
+        const EXIF_IFD: u16 = 0x8769;
+        const LENS_MODEL: u16 = 0xA434;
+        let mut exif = b"II*\0\x08\0\0\0".to_vec();
+        let entry = |v: &mut Vec<u8>, tag: u16, typ: u16, count: u32, value: u32| {
+            v.extend_from_slice(&tag.to_le_bytes());
+            v.extend_from_slice(&typ.to_le_bytes());
+            v.extend_from_slice(&count.to_le_bytes());
+            v.extend_from_slice(&value.to_le_bytes());
+        };
+        // IFD0 at 8 (two entries), the Exif directory at 38 (one), the two texts at 56 and 66
+        exif.extend_from_slice(&2u16.to_le_bytes());
+        entry(&mut exif, MAKE, 2, 10, 56);
+        entry(&mut exif, EXIF_IFD, 4, 1, 38);
+        exif.extend_from_slice(&0u32.to_le_bytes());
+        exif.extend_from_slice(&1u16.to_le_bytes());
+        entry(&mut exif, LENS_MODEL, 2, 10, 66);
+        exif.extend_from_slice(&0u32.to_le_bytes());
+        exif.extend_from_slice(b"Testmaker\0Test 50mm\0");
+
+        let pixels = [10u8, 120, 230].repeat(4);
+        let img = EncodeImage::new(2, 2, 3, Samples::U8(&pixels));
+        let meta = EncodeMeta { exif: Some(&exif), ..Default::default() };
+        let file = encode_tiff(&img, TiffCompression::None, &meta).unwrap();
+
+        let tiff = crate::exif::Tiff::new(&file).unwrap();
+        let (ifd0, _) = tiff.ifd(tiff.first_ifd().unwrap()).unwrap();
+        let find = |ifd: &[crate::exif::Entry], tag| ifd.iter().copied().find(|e| e.tag == tag).unwrap_or_else(|| panic!("no tag {tag:#06x}"));
+        assert_eq!(tiff.bytes(&find(&ifd0, MAKE)).unwrap(), b"Testmaker\0");
+        let (dir, _) = tiff.ifd(tiff.uint(&find(&ifd0, EXIF_IFD)).unwrap() as usize).unwrap();
+        assert_eq!(tiff.bytes(&find(&dir, LENS_MODEL)).unwrap(), b"Test 50mm\0");
     }
 
     #[test]
