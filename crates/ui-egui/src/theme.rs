@@ -704,6 +704,26 @@ pub fn framework_theme(kind: ThemeKind) -> Option<Arc<craft::theme::ThemeDef>> {
 /// The dim behind a modal dialog: the window's colours at about 45%, as LightCraft's dialogs always dimmed it.
 pub const SCRIM_ALPHA: u8 = 140;
 
+// Fixed data colours: they show something that is not interface chrome, so no theme changes them. Each is named
+// here (#5666) instead of sitting as a literal where it is drawn, and `fixed_data_colours_do_their_job`
+// checks them. Colours that are computed (a hue wheel's mesh, a slider track's gradient) or picked by the user
+// (a mask overlay, a print page, a slideshow backdrop) stay where they are made.
+
+/// The keyline round a grading wheel: darker than every hue at the wheel's rim, in every theme.
+pub const WHEEL_RIM: Color32 = Color32::from_gray(40);
+/// The tint of an import thumbnail whose file can't be imported: the picture dimmed, not a theme colour.
+pub const UNAVAILABLE_TINT: Color32 = Color32::from_gray(110);
+/// The photo drawn in a theme card (Settings, Appearance): its own colours, the same in every theme. The sky.
+pub const CARD_PHOTO_SKY: Color32 = Color32::from_rgb(0x6f, 0x8f, 0xb4);
+/// The far hill of the theme card's photo.
+pub const CARD_PHOTO_FAR_HILL: Color32 = Color32::from_rgb(0x4a, 0x55, 0x66);
+/// The near hill of the theme card's photo.
+pub const CARD_PHOTO_NEAR_HILL: Color32 = Color32::from_rgb(0x5a, 0x63, 0x72);
+/// The ground of the theme card's photo.
+pub const CARD_PHOTO_GROUND: Color32 = Color32::from_rgb(0x3d, 0x5a, 0x3a);
+/// The first filmstrip thumbnail's colour in a theme card; each further one is 8 brighter in red.
+pub const CARD_THUMB_BASE: [u8; 3] = [0x6f, 0x80, 0x8f];
+
 fn build_framework_theme(kind: ThemeKind) -> Option<craft::theme::ThemeDef> {
     use craft::theme::{ColorToken as C, ModeSeeds, Rgba, ThemeId, Variants};
     let base = craft::theme::builtins().iter().find(|theme| theme.id.as_str() == craft::theme::SUITE_DEFAULT)?;
@@ -992,6 +1012,25 @@ mod tests {
                 assert!(ratio >= 3.0, "{kind:?}: {name} on photo_shade: {ratio:.2}");
             }
         }
+    }
+
+    /// #5666: the fixed data colours do their job, whatever the theme: the wheel's rim is darker than every hue it
+    /// borders, a file that can't be imported shows clearly dimmer than one that can, and the theme card's photo
+    /// keeps its hills and ground apart from its sky.
+    #[test]
+    fn fixed_data_colours_do_their_job() {
+        let rim_hues = [(255, 0, 0), (255, 255, 0), (0, 255, 0), (0, 255, 255), (0, 0, 255), (255, 0, 255)];
+        for (r, g, b) in rim_hues {
+            let ratio = contrast(Color32::from_rgb(r, g, b), WHEEL_RIM);
+            assert!(ratio >= 1.5, "WHEEL_RIM on ({r}, {g}, {b}): {ratio:.2}");
+        }
+        let dimmed = contrast(Color32::WHITE, UNAVAILABLE_TINT);
+        assert!(dimmed >= 3.0, "UNAVAILABLE_TINT against an untinted thumbnail: {dimmed:.2}");
+        for (name, part) in [("far hill", CARD_PHOTO_FAR_HILL), ("near hill", CARD_PHOTO_NEAR_HILL), ("ground", CARD_PHOTO_GROUND)] {
+            let ratio = contrast(part, CARD_PHOTO_SKY);
+            assert!(ratio >= 1.5, "{name} against the sky: {ratio:.2}");
+        }
+        assert!(u16::from(CARD_THUMB_BASE[0]) + 8 * 4 <= 255, "the card's five thumbnails stay in range");
     }
 
     /// #5667: a control is a clear step off the panel it sits on, in every theme, and the

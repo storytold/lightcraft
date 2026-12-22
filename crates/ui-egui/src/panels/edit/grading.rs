@@ -462,8 +462,7 @@ pub(crate) fn wheel_pick(v: egui::Vec2, rad: f32, lock: Option<WheelLock>) -> (f
 
 fn paint_wheel(p: &egui::Painter, c: Pos2, rad: f32) {
     p.add(wheel_mesh(c, rad));
-    // data: the rim is a dark keyline around the wheel's colours, in every theme
-    p.circle_stroke(c, rad, Stroke::new(1.0, Color32::from_gray(40)));
+    p.circle_stroke(c, rad, Stroke::new(1.0, crate::theme::WHEEL_RIM));
 }
 
 /// The picture of a grading wheel: a hue disc whose rim is fully saturated display sRGB at full
