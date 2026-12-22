@@ -52,6 +52,7 @@ pub struct MissingCount {
     /// The generation of the files found gone `ids` follow.
     gone: u64,
     ids: HashSet<PhotoId>,
+    kde_ids: HashSet<PhotoId>,
     /// (hash of the photo's file, photo), for the photos looked at so far. A hash may be shared by
     /// two files and an entry may be of a photo that has moved since: a lookup checks the file.
     paths: BTreeSet<(u64, PhotoId)>,
@@ -70,6 +71,15 @@ fn key(path: &str) -> u64 {
     h.finish()
 }
 
+fn is_kde_session_mount(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/run/user/") else { return false };
+    let mut parts = rest.split('/');
+    let uid = parts.next().unwrap_or_default();
+    !uid.is_empty()
+        && uid.bytes().all(|b| b.is_ascii_digit())
+        && parts.next().and_then(|part| part.strip_prefix("kio-fuse-")).is_some_and(|suffix| !suffix.is_empty())
+}
+
 impl MissingCount {
     /// Walks over every photo started so far (tests).
     pub fn walks(&self) -> usize {
@@ -79,6 +89,10 @@ impl MissingCount {
     /// A walk over the photos is under way: the caller asks for another frame to go on with it.
     pub fn walking(&self) -> bool {
         matches!(self.walk, Walk::Under(_))
+    }
+
+    pub(crate) fn has_kde_mount(&self) -> bool {
+        !self.kde_ids.is_empty()
     }
 
     /// Whether the count is of `cat` as it is now and has taken in every file found gone or back.
@@ -125,7 +139,7 @@ impl MissingCount {
     /// Photo `id` came in, moved, went or came back.
     fn follow_photo(&mut self, cat: &Catalog, files: &Availability, id: PhotoId) {
         let Some(file) = cat.photo(id).and_then(|p| p.library_file()) else {
-            self.ids.remove(&id);
+            self.set(id, None);
             return;
         };
         // (the file of a photo that came in or moved is asked about at once)
@@ -133,14 +147,19 @@ impl MissingCount {
         if self.walk != Walk::Idle {
             self.paths.insert((key(file), id));
         }
-        self.set(id, files.is_gone(file));
+        self.set(id, files.is_gone(file).then_some(file));
     }
 
-    fn set(&mut self, id: PhotoId, gone: bool) {
-        if gone {
+    fn set(&mut self, id: PhotoId, gone: Option<&str>) {
+        if gone.is_some() {
             self.ids.insert(id);
         } else {
             self.ids.remove(&id);
+        }
+        if gone.is_some_and(is_kde_session_mount) {
+            self.kde_ids.insert(id);
+        } else {
+            self.kde_ids.remove(&id);
         }
     }
 
@@ -149,6 +168,7 @@ impl MissingCount {
         if files.gone_len() == 0 {
             // nothing is gone: no photo is missing (and no walk to find it out)
             self.ids.clear();
+            self.kde_ids.clear();
             self.paths.clear();
             self.walk = Walk::Idle;
             self.stale = false;
@@ -185,7 +205,7 @@ impl MissingCount {
         let gone = files.is_gone(path);
         for id in found {
             if cat.photo(id).and_then(|p| p.library_file()) == Some(path) {
-                self.set(id, gone);
+                self.set(id, gone.then_some(path));
             } else {
                 match cat.photo(id).and_then(|p| p.library_file()) {
                     // (another file with the same hash: its entry stays for that file's changes)
@@ -196,7 +216,7 @@ impl MissingCount {
                     }
                     None => {
                         self.paths.remove(&(h, id));
-                        self.ids.remove(&id);
+                        self.set(id, None);
                     }
                 }
             }
@@ -213,10 +233,10 @@ impl MissingCount {
             match p.library_file() {
                 Some(file) => {
                     self.paths.insert((key(file), p.id));
-                    self.set(p.id, files.is_gone(file));
+                    self.set(p.id, files.is_gone(file).then_some(file));
                 }
                 None => {
-                    self.ids.remove(&p.id);
+                    self.set(p.id, None);
                 }
             }
         }
@@ -224,6 +244,7 @@ impl MissingCount {
             if self.stale {
                 // (made for another catalog: what is not in this one's library is not missing)
                 self.ids.retain(|id| cat.photo(*id).is_some_and(|p| p.library_file().is_some()));
+                self.kde_ids.retain(|id| self.ids.contains(id));
                 self.stale = false;
             }
             self.walk = Walk::Done;
@@ -239,6 +260,14 @@ mod tests {
     use lightcraft_catalog::{Op, Photo, Source};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn kde_session_mount_matches_only_the_runtime_mount_component() {
+        assert!(is_kde_session_mount("/run/user/1000/kio-fuse-ABC123/smb/nas/photo.jpg"));
+        for ordinary in ["/mnt/nas/kio-fuse-ABC123/photo.jpg", "/run/user/1000/gvfs/photo.jpg", "/run/user/test/kio-fuse-ABC123/photo.jpg"] {
+            assert!(!is_kde_session_mount(ordinary));
+        }
+    }
 
     fn catalog(n: usize) -> Catalog {
         catalog_with(n, 2)

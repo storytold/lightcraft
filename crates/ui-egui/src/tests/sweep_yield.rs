@@ -19,6 +19,7 @@ fn the_sweeps_yield_check_never_waits_for_the_context_lock() {
     let activity = Activity::default();
     let busy = sweep_gives_way(activity.clone(), &ctx);
     let listings = crate::panels::left::fs_running_counter(&ctx);
+    let [first_listing, ..] = crate::panels::left::fs_lane_counters(&ctx);
 
     let (asked, answers) = mpsc::channel();
     let (release, hold) = mpsc::channel::<()>();
@@ -43,17 +44,21 @@ fn the_sweeps_yield_check_never_waits_for_the_context_lock() {
             listings.fetch_add(1, Ordering::AcqRel);
             let listing = busy();
             listings.fetch_sub(1, Ordering::AcqRel);
+            first_listing.fetch_add(1, Ordering::AcqRel);
+            let recursive = busy();
+            first_listing.fetch_sub(1, Ordering::AcqRel);
             let _guard = activity.start("scan", "Reading photos", Cancel::No);
             let scanning = busy();
-            let _ = done.send((idle, listing, scanning));
+            let _ = done.send((idle, listing, recursive, scanning));
         }
     });
     let outcome = result.recv_timeout(Duration::from_secs(3));
     let _ = release.send(());
     held.join().unwrap();
     worker.join().unwrap();
-    let (idle, listing, scanning) = outcome.expect("the yield check waited for the egui Context lock");
+    let (idle, listing, recursive, scanning) = outcome.expect("the yield check waited for the egui Context lock");
     assert!(!idle, "nothing running: the sweep goes on");
     assert!(listing, "a Local listing running: the sweep gives way");
+    assert!(recursive, "a Local branch is listing: the sweep gives way");
     assert!(scanning, "a scan running: the sweep gives way");
 }

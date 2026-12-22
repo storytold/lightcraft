@@ -49,7 +49,8 @@ struct State {
     /// path → (exists, when checked)
     known: HashMap<String, (bool, std::time::Instant)>,
     queue: VecDeque<String>,
-    queued: HashSet<String>,
+    /// A visible request for an already queued path upgrades it to wake the window.
+    queued: HashMap<String, bool>,
     /// What a sweep has left to check: after the queue, whatever it holds.
     sweep: VecDeque<String>,
     /// The files found not there (and not found there since).
@@ -58,6 +59,9 @@ struct State {
     ask_worker: bool,
     /// Whether the worker for the sweeps runs.
     sweep_worker: bool,
+    /// Probes in flight and whether a write or delete made their answers obsolete.
+    ask_probe: Option<InFlight>,
+    sweep_probe: Option<InFlight>,
     /// Bumped when the sweep under way is dropped for another one ([`Availability::restart_sweeps`]).
     sweep_epoch: u64,
     /// Whether file work a sweep gives way to is going on.
@@ -71,10 +75,23 @@ struct State {
     gone_log_floor: u64,
 }
 
+struct InFlight {
+    path: String,
+    invalidated: bool,
+}
+
 /// The most changes of the files found gone remembered; older ones are answered with "anything may have changed".
 const MAX_GONE_LOG: usize = 8192;
 
 impl State {
+    fn invalidate_probes(&mut self, path: &str) {
+        for probe in [&mut self.ask_probe, &mut self.sweep_probe].into_iter().flatten() {
+            if probe.path == path {
+                probe.invalidated = true;
+            }
+        }
+    }
+
     /// Keep the answer for `path`: whether it differs from the one known before, and whether the
     /// file was found gone or back by it.
     fn record(&mut self, path: String, ok: bool) -> (bool, bool) {
@@ -107,6 +124,8 @@ fn lock(m: &Mutex<State>) -> MutexGuard<'_, State> {
 pub struct Availability {
     probe: ExistsProbe,
     background: Option<Waker>,
+    /// This caller only needs to warm the cache. Other clones can still request immediate answers.
+    prefetch: bool,
     state: Arc<Mutex<State>>,
     /// Signalled when the worker for what is asked has nothing left (the sweep's worker waits).
     asked_done: Arc<Condvar>,
@@ -114,7 +133,7 @@ pub struct Availability {
 
 impl Default for Availability {
     fn default() -> Self {
-        Self { probe: Arc::new(fs_exists), background: None, state: Arc::default(), asked_done: Arc::default() }
+        Self { probe: Arc::new(fs_exists), background: None, prefetch: false, state: Arc::default(), asked_done: Arc::default() }
     }
 }
 
@@ -163,6 +182,27 @@ impl Availability {
         self.background.is_some()
     }
 
+    /// Forget a changed file and refuse any probe that began before the change. A queued or
+    /// in-flight request is rechecked; otherwise the next caller queues it. Never performs I/O.
+    pub fn invalidate(&self, path: &str) {
+        let mut st = lock(&self.state);
+        st.known.remove(path);
+        if st.gone.remove(path) {
+            st.note_gone_change(path.to_string());
+        }
+        st.invalidate_probes(path);
+        drop(st);
+        if let Some(wake) = &self.background {
+            wake();
+        }
+    }
+
+    /// A handle for work that has its own progress wake, sharing the same cache and worker.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn for_prefetch(&self) -> Self {
+        Self { prefetch: true, ..self.clone() }
+    }
+
     /// Does `path` exist? Synchronous mode: checked now. Background mode: the cached answer
     /// (`None` while unknown); unknown or stale answers are queued for the worker.
     pub fn exists(&self, path: &str) -> Option<bool> {
@@ -172,15 +212,39 @@ impl Availability {
         let mut st = lock(&self.state);
         let now = std::time::Instant::now();
         let cached = st.known.get(path).copied();
-        if cached.is_none_or(|(_, at)| now.saturating_duration_since(at) >= RECHECK) && !st.queued.contains(path) {
-            st.queued.insert(path.to_string());
-            st.queue.push_back(path.to_string());
+        if cached.is_none_or(|(_, at)| now.saturating_duration_since(at) >= RECHECK) {
+            if let Some(notify) = st.queued.get_mut(path) {
+                *notify |= !self.prefetch;
+            } else {
+                st.queued.insert(path.to_string(), !self.prefetch);
+                st.queue.push_back(path.to_string());
+            }
         }
         // (an earlier question may still wait, if no thread could be started for it)
         if !st.queue.is_empty() {
             self.start_asking(st, wake);
         }
         cached.map(|c| c.0)
+    }
+
+    /// `path` is there now (a file put back by this app): the cache says so at once, instead of
+    /// keeping a "gone" answer until the next check. Wakes the UI when that changes an answer.
+    /// No effect in synchronous mode, which checks every time.
+    pub fn found(&self, path: &str) {
+        let Some(wake) = &self.background else { return };
+        let changed = {
+            let mut st = lock(&self.state);
+            st.invalidate_probes(path);
+            let was_gone = st.gone.remove(path);
+            if was_gone {
+                st.note_gone_change(path.to_string());
+            }
+            let before = st.known.insert(path.to_string(), (true, std::time::Instant::now()));
+            was_gone || before.is_some_and(|(there, _)| !there)
+        };
+        if changed {
+            wake();
+        }
     }
 
     /// Known to be missing (unknown counts as present).
@@ -317,15 +381,27 @@ impl Availability {
                         asked_done.notify_all();
                         return;
                     };
+                    st.ask_probe = Some(InFlight { path: p.clone(), invalidated: false });
                     p
                 };
                 let ok = probe(&path);
-                let (changed, gone_changed) = {
+                let notify = {
                     let mut st = lock(&state);
-                    st.queued.remove(&path);
-                    st.record(path, ok)
+                    let invalidated = st.ask_probe.take().is_some_and(|p| p.invalidated);
+                    if invalidated && !st.known.contains_key(&path) {
+                        // Keep the request and its wake preference while it is retried.
+                        st.queue.push_back(path);
+                        continue;
+                    }
+                    let notify = st.queued.remove(&path).unwrap_or_default();
+                    // A restore supplied a newer answer, so no retry is needed.
+                    if invalidated {
+                        continue;
+                    }
+                    let (changed, gone_changed) = st.record(path, ok);
+                    notify && (changed || gone_changed)
                 };
-                if changed || gone_changed {
+                if notify {
                     wake();
                 }
             }
@@ -343,7 +419,7 @@ impl Availability {
             loop {
                 // the sweep's next file, when nothing asked waits or is being checked (unless it was
                 // checked a moment ago)
-                let (path, epoch) = {
+                let (path, epoch, began) = {
                     let mut st = lock(&state);
                     while st.ask_worker {
                         st = asked_done.wait(st).unwrap_or_else(PoisonError::into_inner);
@@ -367,18 +443,28 @@ impl Availability {
                         let fresh = st.known.get(&p).is_some_and(|(_, at)| at.elapsed() < RECHECK);
                         // (one still queued here has no thread to check it: the sweep does)
                         if !fresh {
-                            break (p, st.sweep_epoch);
+                            st.sweep_probe = Some(InFlight { path: p.clone(), invalidated: false });
+                            break (p, st.sweep_epoch, std::time::Instant::now());
                         }
                     }
                 };
-                let began = std::time::Instant::now();
                 let ok = probe(&path);
                 let gone_changed = {
                     let mut st = lock(&state);
+                    let invalidated = st.sweep_probe.take().is_some_and(|p| p.invalidated);
                     // the answer of a sweep dropped meanwhile must not pass for a check by the next
                     // one, and it is older than one recorded since this check began
                     let outdated = st.sweep_epoch != epoch || st.known.get(&path).is_some_and(|(_, at)| *at >= began);
-                    !outdated && st.record(path, ok).1
+                    if outdated {
+                        continue;
+                    }
+                    if invalidated {
+                        if !st.ask_worker || !st.queued.contains_key(&path) {
+                            st.sweep.push_front(path);
+                        }
+                        continue;
+                    }
+                    st.record(path, ok).1
                 };
                 if gone_changed {
                     wake();
@@ -409,6 +495,62 @@ mod tests {
         assert_eq!(n.load(Ordering::SeqCst), 3, "every question is a fresh check");
     }
 
+    /// Invalidation wins over a probe already in flight, for both stale positive and negative answers.
+    #[test]
+    fn invalidation_rechecks_in_flight_answers_before_caching_them() {
+        for previous in [false, true] {
+            let mut a = Availability::default();
+            let count = Arc::new(AtomicUsize::new(0));
+            let (started, starts) = std::sync::mpsc::channel();
+            let (release, released) = std::sync::mpsc::channel();
+            let released = Mutex::new(released);
+            a.set_probe(Arc::new(move |_| {
+                let n = count.fetch_add(1, Ordering::SeqCst);
+                started.send(n).unwrap();
+                released.lock().unwrap().recv().unwrap();
+                if n == 0 { previous } else { !previous }
+            }));
+            a.run_in_background(Arc::new(|| {}));
+            assert_eq!(a.exists("changed"), None);
+            assert_eq!(starts.recv_timeout(Duration::from_secs(5)).unwrap(), 0);
+            a.invalidate("changed");
+            release.send(()).unwrap();
+            assert_eq!(starts.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+            assert_eq!(a.exists("changed"), None, "the obsolete answer was not restored");
+            release.send(()).unwrap();
+            wait_until("new answer", || a.exists("changed") == Some(!previous));
+        }
+    }
+
+    #[test]
+    fn review_invalidated_sweep_reuses_the_explicit_queued_request() {
+        let mut a = Availability::default();
+        let count = Arc::new(AtomicUsize::new(0));
+        let calls = count.clone();
+        let (started, starts) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let released = Mutex::new(released);
+        a.set_probe(Arc::new(move |path| {
+            if path == "blocker" || calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                started.send(()).unwrap();
+                released.lock().unwrap().recv().unwrap();
+            }
+            true
+        }));
+        a.run_in_background(Arc::new(|| {}));
+        assert!(a.sweep(vec!["changed".into()]));
+        starts.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Hold the separate request worker so the explicit check is still queued at invalidation.
+        assert_eq!(a.exists("blocker"), None);
+        starts.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(a.exists("changed"), None);
+        a.invalidate("changed");
+        release.send(()).unwrap();
+        release.send(()).unwrap();
+        wait_until("invalidated sweep and explicit request", || a.idle());
+        assert_eq!(count.load(Ordering::SeqCst), 2, "one queued request already retries the obsolete sweep answer");
+    }
+
     #[test]
     fn background_answers_from_the_cache_without_blocking() {
         let mut a = Availability::default();
@@ -437,9 +579,12 @@ mod tests {
         }
         assert_eq!(a.exists("here"), Some(true));
         assert_eq!(a.exists("gone"), Some(false));
+        // Cache publication precedes its wake callback. Check these two notifications before
+        // querying another unknown path, whose notification must not satisfy this assertion.
+        wait_until("availability wake notifications", || woke.load(Ordering::SeqCst) >= 2);
+        assert!(woke.load(Ordering::SeqCst) >= 2);
         assert!(a.is_offline("gone") && !a.is_offline("here") && !a.is_offline("unknown"));
         assert_eq!(on_caller.load(Ordering::SeqCst), 0, "never probed on the calling thread");
-        assert!(woke.load(Ordering::SeqCst) >= 2);
         assert!(a.gone_generation() >= 2);
     }
 
@@ -448,6 +593,33 @@ mod tests {
         while !done() {
             assert!(std::time::Instant::now() < deadline, "timed out waiting: {what}");
             std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn a_probe_already_in_flight_cannot_mark_a_restored_file_gone() {
+        for asked in [true, false] {
+            let (started, start) = std::sync::mpsc::channel();
+            let (release, proceed) = std::sync::mpsc::channel();
+            let proceed = Mutex::new(proceed);
+            let mut a = Availability::default();
+            a.set_probe(Arc::new(move |_| {
+                started.send(()).unwrap();
+                held(&proceed).recv().unwrap();
+                false
+            }));
+            a.run_in_background(Arc::new(|| {}));
+            if asked {
+                assert_eq!(a.exists("photo"), None);
+            } else {
+                assert!(a.sweep(vec!["photo".into()]));
+            }
+            start.recv_timeout(Duration::from_secs(20)).unwrap();
+            a.found("photo");
+            release.send(()).unwrap();
+            wait_until("the probe to finish", || a.idle());
+            assert_eq!(a.exists("photo"), Some(true));
+            assert!(!a.is_gone("photo") && !lock(&a.state).queued.contains_key("photo"));
         }
     }
 
@@ -491,9 +663,14 @@ mod tests {
         paths.sort();
         assert_eq!((g1, paths), (a.gone_generation(), vec!["gone 1".to_string(), "gone 2".to_string()]));
         assert_eq!(a.gone_changes_since(g1), Some((g1, vec![])), "nothing since");
-        // a file found back is a change too
+        // Restoring a file or dropping its cached availability also changes the count.
+        a.found("gone 1");
+        a.invalidate("gone 2");
+        let (restored, paths) = a.gone_changes_since(g1).expect("remembered");
+        assert_eq!(paths, vec!["gone 1".to_string(), "gone 2".to_string()]);
+        assert_eq!(restored, a.gone_generation());
         a.set_probe(Arc::new(|_: &str| true));
-        assert!(a.gone_changes_since(g0).is_none(), "replacing the checks changes any file");
+        assert!(a.gone_changes_since(restored).is_none(), "replacing the checks changes any file");
         let g2 = a.gone_generation();
         assert_eq!(a.gone_changes_since(g2), Some((g2, vec![])));
         // more changes than are remembered: the oldest are answered with "anything"

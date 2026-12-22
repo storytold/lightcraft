@@ -19,6 +19,15 @@ struct Rig {
     endings: Vec<Ending>,
     widgets: Vec<(String, Rect)>,
     time: f64,
+    /// The field declares a save (`saves_with`): the text other than `start`.
+    declares: bool,
+    start: String,
+    /// The saves the field handed over on the frame its edit ended.
+    saved: Vec<Save>,
+    /// The saves the sweep at the end of each pass took, because their field was not drawn in it.
+    swept: Vec<Save>,
+    /// The app's sweep runs at the end of each pass (off: the pass is one egui throws away).
+    sweep: bool,
 }
 
 impl Rig {
@@ -33,6 +42,11 @@ impl Rig {
             endings: vec![],
             widgets: vec![],
             time: 0.0,
+            declares: false,
+            start: text.to_string(),
+            saved: vec![],
+            swept: vec![],
+            sweep: true,
         };
         rig.frame(vec![]);
         rig
@@ -49,16 +63,24 @@ impl Rig {
         let mut raw = HeadlessView::raw_input(egui::vec2(400.0, 300.0), 1.0, self.time, events);
         raw.focused = self.window_focused;
         let (text, select, shown, endings, editing) = (&mut self.text, self.select_on_focus, self.shown, &mut self.endings, &mut self.editing);
+        let (declares, start, saved, swept, sweep) = (self.declares, &self.start, &mut self.saved, &mut self.swept, self.sweep);
         self.view.run(raw, |ui| {
             ui.add_space(20.0);
-            if !shown {
-                return;
+            if shown {
+                let start = start.as_str();
+                let field = TextField::singleline(FIELD, text).width(200.0).select_on_focus(select);
+                let field = if declares { field.saves_with(|typed| (typed != start).then(|| city(typed))) } else { field };
+                let r = field.show(ui);
+                endings.extend(r.ending);
+                saved.extend(r.save);
+                *editing = r.editing;
+                if focus_after {
+                    focus(ui.ctx(), FIELD);
+                }
             }
-            let r = TextField::singleline(FIELD, text).width(200.0).select_on_focus(select).show(ui);
-            endings.extend(r.ending);
-            *editing = r.editing;
-            if focus_after {
-                ui.memory_mut(|m| m.request_focus(id(FIELD)));
+            // (the app's sweep at the end of each pass)
+            if sweep {
+                swept.extend(take_left_behind(ui.ctx(), ui.ctx().viewport_id(), ui.ctx().cumulative_pass_nr()));
             }
         });
         self.widgets = crate::widgets::take_registry(&self.view.ctx);
@@ -185,18 +207,23 @@ fn right_clicking_again_moves_the_menu() {
     assert!(rig.endings.is_empty(), "the edit goes on");
 }
 
+/// A click back in the field closes its menu and goes no further: the selection stays. The
+/// next click places a caret.
 #[test]
-fn clicking_back_into_field_dismisses_its_menu_and_places_a_new_caret() {
+fn clicking_back_into_field_dismisses_its_menu_and_the_next_click_places_a_caret() {
     let mut rig = Rig::new("Lisbon");
     rig.select_all_by_keys();
     rig.click(FIELD, PointerButton::Secondary);
     let rect = rig.rect(FIELD).unwrap();
-    rig.click_at(egui::pos2(rect.left() + 2.0, rect.center().y), PointerButton::Primary);
-    let range = egui::text_edit::TextEditState::load(&rig.view.ctx, id(FIELD)).unwrap().cursor.char_range().unwrap();
-    assert!(range.is_empty(), "a click back in the field places a caret: {range:?}");
+    let at = egui::pos2(rect.left() + 2.0, rect.center().y);
+    rig.click_at(at, PointerButton::Primary);
+    assert!(rig.rect(&format!("{FIELD}:cut")).is_none(), "the menu closed");
+    rig.click_at(at, PointerButton::Primary);
+    let range = egui::text_edit::TextEditState::load(&rig.view.ctx, text_id(id(FIELD))).unwrap().cursor.char_range().unwrap();
+    assert!(range.is_empty(), "the second click places a caret: {range:?}");
     rig.type_text("X");
     assert_eq!(rig.text, "XLisbon");
-    assert!(rig.endings.is_empty(), "dismissing into the field keeps the edit open");
+    assert!(rig.endings.is_empty(), "the edit stays open");
 }
 
 /// With nothing selected, Cut and Copy are greyed out: clicking one does nothing, as in a native
@@ -240,17 +267,19 @@ fn return_ends_the_edit() {
     assert_eq!(rig.endings, vec![Ending::Return]);
 }
 
-/// Return with the menu open ends the edit as Return does, and closes the menu.
+/// Return with the menu open closes the menu and runs none of its rows (no row is lit); it
+/// does not reach the field, as with a native menu. The next Return ends the edit.
 #[test]
-fn return_with_the_menu_open_ends_the_edit() {
+fn return_with_the_menu_open_closes_it() {
     let mut rig = Rig::new("Lisbon");
     rig.select_all_by_keys();
     rig.type_text("Rome");
     rig.click(FIELD, PointerButton::Secondary);
     rig.key(Key::Enter, Modifiers::NONE);
-    assert_eq!(rig.endings, vec![Ending::Return]);
-    assert_eq!(rig.text, "Rome");
     assert!(rig.rect(&format!("{FIELD}:cut")).is_none(), "the menu closed");
+    assert_eq!((rig.text.as_str(), rig.endings.clone()), ("Rome", vec![]), "no row ran and the edit goes on");
+    rig.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(rig.endings, vec![Ending::Return]);
 }
 
 /// Esc with the menu open closes only the menu, as in native menus: the edit goes on, and a
@@ -293,12 +322,18 @@ fn clicking_away_ends_the_edit() {
     assert_eq!(rig.endings, vec![Ending::Away]);
 }
 
-/// Opening the menu and closing it without a choice (a click outside) leaves the field.
+/// A click outside the menu only closes it, as a native menu does: the click reaches nothing
+/// below, and the field keeps the focus and its edit. The next click outside leaves the field.
 #[test]
-fn dismissing_the_menu_leaves_the_field() {
+fn dismissing_the_menu_keeps_the_edit() {
     let mut rig = Rig::new("Lisbon");
-    rig.click(FIELD, PointerButton::Primary);
+    rig.select_all_by_keys();
+    rig.type_text("Rome");
     rig.click(FIELD, PointerButton::Secondary);
+    rig.click_at(egui::pos2(300.0, 250.0), PointerButton::Primary);
+    assert!(rig.rect(&format!("{FIELD}:cut")).is_none(), "the menu closed");
+    assert!(rig.focused(), "the field keeps the focus");
+    assert_eq!(rig.endings, vec![]);
     rig.click_at(egui::pos2(300.0, 250.0), PointerButton::Primary);
     assert!(!rig.focused());
     assert_eq!(rig.endings, vec![Ending::Away]);
@@ -323,7 +358,7 @@ fn text_typed_on_the_first_focused_pass_replaces_the_whole_text() {
     rig.select_on_focus = true;
     // the dialog draws the field, then asks for its focus: effective on the next pass
     rig.frame_with(vec![], true);
-    assert!(rig.view.ctx.memory(|m| m.has_focus(id(FIELD))), "focused for the next pass");
+    assert!(focused(&rig.view.ctx, FIELD), "focused for the next pass");
     // the pass the focus takes effect already carries the text
     rig.frame(vec![Event::Text("Fresh".into())]);
     assert_eq!(rig.text, "Fresh", "the first keystroke replaced the selected text");
@@ -419,4 +454,127 @@ fn a_drag_into_a_field_that_selects_on_focus_selects_what_it_covers() {
     rig.settle();
     rig.type_text("X");
     assert!(rig.text.starts_with("Lisbon") && rig.text.ends_with('X') && rig.text != "X", "{:?}", rig.text);
+}
+
+/// A rig whose field declares its save (`saves_with`), with `Lisbon` as the text before the edit.
+fn saving_rig() -> Rig {
+    let mut rig = Rig::new("Lisbon");
+    rig.declares = true;
+    rig.select_all_by_keys();
+    rig
+}
+
+fn city(text: &str) -> Save {
+    Save::new("city.set", serde_json::json!({ "city": text }))
+}
+
+/// A field that stays drawn hands its save over on the frame its edit ends, once, and leaves
+/// nothing for the sweep or for the window closing.
+#[test]
+fn a_field_that_stays_drawn_hands_over_its_save_once() {
+    let mut rig = saving_rig();
+    rig.type_text("Rome");
+    assert!(rig.saved.is_empty(), "nothing before the edit ends");
+    rig.click_at(egui::pos2(300.0, 250.0), PointerButton::Primary);
+    for _ in 0..4 {
+        rig.frame(vec![]);
+    }
+    assert_eq!(rig.saved, vec![city("Rome")], "one save, with the text as it ended");
+    assert!(rig.swept.is_empty(), "and nothing for the sweep");
+    assert!(take_all(&rig.view.ctx).is_empty(), "or for the window closing");
+}
+
+/// Return ends the edit the same way.
+#[test]
+fn return_hands_over_the_save() {
+    let mut rig = saving_rig();
+    rig.type_text("Rome");
+    rig.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(rig.saved, vec![city("Rome")]);
+    assert!(take_all(&rig.view.ctx).is_empty());
+}
+
+/// A field not drawn again mid-edit (its panel or dialog went) leaves its save for the sweep,
+/// which takes it once.
+#[test]
+fn a_field_not_drawn_mid_edit_leaves_its_save_for_the_sweep() {
+    let mut rig = saving_rig();
+    rig.type_text("Rome");
+    assert!(rig.swept.is_empty(), "still drawn: not left behind");
+    rig.shown = false;
+    rig.frame(vec![]);
+    assert!(rig.saved.is_empty(), "the field was not there to hand it over");
+    assert_eq!(rig.swept, vec![city("Rome")], "the text as it was when the field went");
+    rig.frame(vec![]);
+    assert_eq!(rig.swept, vec![city("Rome")], "taken once");
+    assert!(take_all(&rig.view.ctx).is_empty(), "and not again at close");
+}
+
+/// The same with the field's own menu open (the focus is on the menu) when the field goes.
+#[test]
+fn a_field_not_drawn_with_its_menu_open_leaves_its_save_for_the_sweep() {
+    let mut rig = saving_rig();
+    rig.type_text("Rome");
+    rig.click(FIELD, PointerButton::Secondary);
+    rig.shown = false;
+    rig.frame(vec![]);
+    assert_eq!(rig.swept, vec![city("Rome")]);
+}
+
+/// The window closing saves every edit under way, drawn or not.
+#[test]
+fn closing_takes_the_save_of_a_field_still_drawn() {
+    let mut rig = saving_rig();
+    rig.type_text("Rome");
+    assert_eq!(take_all(&rig.view.ctx), vec![city("Rome")]);
+}
+
+/// Esc gives the edit up: nothing is handed over or left.
+#[test]
+fn escape_leaves_no_save() {
+    let mut rig = saving_rig();
+    rig.type_text("Rome");
+    rig.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(rig.text, "Lisbon");
+    assert!(rig.saved.is_empty());
+    assert!(take_all(&rig.view.ctx).is_empty(), "nothing left to save");
+}
+
+/// An edit that changed nothing declares nothing.
+#[test]
+fn an_unchanged_text_has_no_save() {
+    let mut rig = Rig::new("Lisbon");
+    rig.declares = true;
+    rig.click(FIELD, PointerButton::Primary);
+    assert!(take_all(&rig.view.ctx).is_empty(), "nothing typed, nothing recorded");
+    rig.click_at(egui::pos2(300.0, 250.0), PointerButton::Primary);
+    assert!(rig.saved.is_empty());
+}
+
+/// A field that does not opt in (a dialog's, where Cancel must not save) records nothing.
+#[test]
+fn a_field_that_does_not_opt_in_leaves_nothing() {
+    let mut rig = Rig::new("Lisbon");
+    rig.select_all_by_keys();
+    rig.type_text("Rome");
+    rig.shown = false;
+    rig.frame(vec![]);
+    assert!(rig.swept.is_empty());
+    assert!(take_all(&rig.view.ctx).is_empty());
+}
+
+/// A pass egui throws away (a notice or library window's first frame) draws no field and runs no
+/// sweep: the field, drawn again in the pass after, must leave its save for the sweep, not drop it.
+#[test]
+fn a_save_is_kept_across_a_pass_that_was_thrown_away() {
+    let mut rig = saving_rig();
+    rig.type_text("Rome");
+    rig.shown = false;
+    rig.sweep = false;
+    rig.frame(vec![]);
+    rig.shown = true;
+    rig.sweep = true;
+    rig.frame(vec![]);
+    assert!(rig.saved.is_empty(), "the field was not in an edit to hand it over");
+    assert_eq!(rig.swept, vec![city("Rome")], "the sweep ran it");
 }

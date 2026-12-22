@@ -1,0 +1,224 @@
+//! Issue #78: a GPU render that cannot be trusted — over the device's buffer limits, a device
+//! error, work that silently did not run — must come back as `None` (the caller renders on the
+//! CPU) with the reason recorded, never as an image of zeros. One test, sequential: the simulated
+//! fatal faults stop GPU use on this thread until `reset_failures` (issue #675: on this thread
+//! only, so a test of the fallback can run beside tests that render on the GPU).
+//! Skips (passes with a note) when no GPU adapter exists.
+
+use std::sync::Arc;
+
+use lightcraft_develop::{DevelopSettings, Mask, MaskComponent, MaskOp, MaskShape};
+use lightcraft_geom::Point;
+use lightcraft_gpu::{Fallback, Fault};
+use lightcraft_pipeline::{RenderRequest, SourceInfo, render};
+use lightcraft_raster::Rgba8;
+
+fn mean_abs_diff(a: &Rgba8, b: &Rgba8) -> f64 {
+    let sum: u64 = a.data.iter().zip(&b.data).map(|(p, q)| (0..3).map(|c| p[c].abs_diff(q[c]) as u64).sum::<u64>()).sum();
+    sum as f64 / (a.data.len() * 3) as f64
+}
+
+fn masked(s: &mut DevelopSettings, k: usize) {
+    for i in 0..k {
+        let c = Point::new(0.2 + 0.2 * i as f64, 0.5);
+        s.masks.push(Mask {
+            id: i as u32 + 1,
+            components: vec![MaskComponent {
+                name: None,
+                op: MaskOp::Add,
+                invert: false,
+                shape: MaskShape::Radial { center: c, rx: 0.2, ry: 0.15, angle: 0.0, feather: 50.0, invert: false },
+            }],
+            ..Default::default()
+        });
+        s.masks[i].adjust.exposure = 0.5;
+    }
+}
+
+#[test]
+fn failed_gpu_renders_fall_back_with_a_reason() {
+    if !lightcraft_gpu::available() {
+        lightcraft_testkit::skip!(Gpu, "no GPU adapter ({})", lightcraft_gpu::unavailable_reason().unwrap_or_default());
+        return;
+    }
+    assert_eq!(lightcraft_gpu::unavailable_reason(), None);
+    let (w, h) = (1200, 800);
+    let src = Arc::new(lightcraft_scenes::demo_library()[0].render(w, h));
+    let info = SourceInfo { raw: true, ..Default::default() };
+    let mut s = DevelopSettings::default();
+    s.light.exposure = 0.3;
+    s.effects.clarity = 20.0;
+    masked(&mut s, 2);
+    s.masks[0].adjust.moire = 40.0;
+    let req = RenderRequest::fit(w, h);
+    let cpu = render(&src, &info, &s, &req).image;
+    let ok = |what: &str| {
+        let g = lightcraft_gpu::render(&src, &info, &s, &req, None)
+            .unwrap_or_else(|| panic!("{what}: gpu render ({:?})", lightcraft_gpu::last_fallback()));
+        let d = mean_abs_diff(&cpu, &g.image);
+        assert!(d < 0.5, "{what}: GPU differs from the CPU by {d:.3} LSB");
+    };
+    ok("healthy");
+    // the render that fell back says why itself; the process-wide diagnostic agrees
+    let failed = |what: &str| -> String {
+        match lightcraft_gpu::try_render(&src, &info, &s, &req, None) {
+            Ok(_) => panic!("{what}: the GPU render must fall back"),
+            Err(Fallback::NotTried) => panic!("{what}: the render must be tried on the GPU ({:?})", lightcraft_gpu::unavailable_reason()),
+            Err(Fallback::Failed(why)) => {
+                assert_eq!(lightcraft_gpu::last_fallback().as_deref(), Some(why.as_str()), "{what}");
+                why
+            }
+        }
+    };
+
+    // A binding too small for even one row is still a recoverable limit error.
+    lightcraft_gpu::inject_fault(Fault::Limit(1024));
+    let why = failed("one row over the limit");
+    assert!(why.contains("limit"), "{why}");
+    assert!(lightcraft_gpu::available(), "a limit is no device failure");
+
+    // The RGB image exceeds the first limit. Only the packed alpha and chroma planes exceed the second.
+    for limit in [1 << 20, (w * h * 3 * 4 + 1024) as u64] {
+        lightcraft_gpu::inject_fault(Fault::Limit(limit));
+        ok("banded output");
+    }
+    ok("after the limit faults");
+
+    // A view's render (with a stage cache) over the limit is not banded: it falls back to the CPU, which reuses the
+    // view's cached stages instead of redoing the whole CPU preparation on every slider frame.
+    let cache = lightcraft_pipeline::StageCache::default();
+    for limit in [1 << 20, (w * h * 3 * 4 + 1024) as u64] {
+        lightcraft_gpu::inject_fault(Fault::Limit(limit));
+        match lightcraft_gpu::try_render(&src, &info, &s, &req, Some(&cache)) {
+            Err(Fallback::Failed(why)) => assert!(why.contains("limit"), "{why}"),
+            other => panic!("a cached view over the limit falls back to the CPU: {:?}", other.map(|_| ())),
+        }
+        assert!(lightcraft_gpu::available(), "a limit is no device failure");
+    }
+    ok("after the cached-view limit faults");
+
+    // a device (validation) error: captured by the render's error scope; the GPU is not used again
+    // on this thread — other threads keep it (a simulated failure, not a real one)
+    lightcraft_gpu::inject_fault(Fault::Validation);
+    let why = failed("validation error");
+    assert!(why.contains("device error"), "{why}");
+    assert!(!lightcraft_gpu::available());
+    assert!(lightcraft_gpu::unavailable_reason().is_some_and(|r| r.contains("device error")), "{:?}", lightcraft_gpu::unavailable_reason());
+    assert_eq!(lightcraft_gpu::render(&src, &info, &s, &req, None).map(|_| ()), None, "no GPU render on this thread after a fatal fault");
+    let elsewhere = std::thread::spawn(|| (lightcraft_gpu::available(), lightcraft_gpu::unavailable_reason())).join();
+    assert_eq!(elsewhere.ok(), Some((true, None)), "a simulated failure switches the GPU off for its own thread only");
+    lightcraft_gpu::reset_failures();
+    assert_eq!(lightcraft_gpu::unavailable_reason(), None);
+    ok("after a device error");
+
+    // the per-pixel work never runs (a driver dropping a submission without an error): before
+    // the fix this came back as a fully black image
+    lightcraft_gpu::inject_fault(Fault::DropWork);
+    let why = failed("dropped work");
+    assert!(why.contains("incomplete"), "an unwritten image must not be returned: {why}");
+    assert!(!lightcraft_gpu::available());
+    lightcraft_gpu::reset_failures();
+    ok("after dropped work");
+    // ... and the float render, where a cleared word would pass for a valid 0
+    lightcraft_gpu::inject_fault(Fault::DropWork);
+    let hdr = RenderRequest { depth: lightcraft_pipeline::OutputDepth::F32Hdr, ..req };
+    match lightcraft_gpu::try_render(&src, &info, &s, &hdr, None) {
+        Err(Fallback::Failed(why)) => assert!(why.contains("incomplete"), "an unwritten float image must not be returned: {why}"),
+        other => panic!("a float render with dropped work is redone on the CPU: {:?}", other.map(|_| ())),
+    }
+    lightcraft_gpu::reset_failures();
+    ok("after dropped float work");
+
+    // a black photo is still rendered (on the CPU, to be sure)
+    let black = Arc::new(lightcraft_raster::Rgb32f::from_fn(256, 256, |_, _| [0.0; 3]));
+    let s0 = DevelopSettings::default();
+    match lightcraft_gpu::try_render(&black, &info, &s0, &RenderRequest::fit(256, 256), None) {
+        Err(Fallback::Failed(why)) => assert!(why.contains("black"), "{why}"),
+        other => panic!("a black result is redone on the CPU: {:?}", other.map(|_| ())),
+    }
+    assert!(lightcraft_gpu::last_fallback().unwrap_or_default().contains("black"));
+    assert!(lightcraft_gpu::available());
+
+    // a request the GPU never renders is not a fallback
+    let deep = RenderRequest { depth: lightcraft_pipeline::OutputDepth::U16, ..RenderRequest::fit(256, 256) };
+    assert_eq!(lightcraft_gpu::try_render(&src, &info, &s, &deep, None).err(), Some(Fallback::NotTried));
+}
+
+#[test]
+fn unfinished_crop_cannot_become_an_opaque_band() {
+    if !lightcraft_gpu::available() {
+        lightcraft_testkit::skip!(Gpu, "no GPU adapter");
+        return;
+    }
+    // A decoded JPEG or embedded preview. The finish shader writes opaque pixels even
+    // where a geometry dispatch left a cleared buffer untouched (#3037).
+    let src = Arc::new(lightcraft_raster::Rgb32f::filled(601, 401, [0.3; 3]));
+    let info = SourceInfo::default();
+    let mut s = DevelopSettings::default();
+    s.crop.geometry.angle = 3.0;
+    s.crop.geometry.rect = lightcraft_geom::Rect::new(0.05, 0.05, 0.95, 0.95);
+    let req = RenderRequest::fit(601, 401);
+    let stages = lightcraft_pipeline::StageCache::default();
+    lightcraft_gpu::inject_fault(Fault::PartialCrop);
+    let result = lightcraft_gpu::try_render(&src, &info, &s, &req, Some(&stages));
+    lightcraft_gpu::reset_failures();
+    match result {
+        Err(Fallback::Failed(why)) => assert!(why.contains("incomplete"), "{why}"),
+        Err(Fallback::NotTried) => panic!("expected GPU rendering"),
+        Ok(r) => {
+            let rows = r.image.data.rchunks_exact(r.image.width).take_while(|row| row.iter().all(|p| *p == [0, 0, 0, 255])).count();
+            panic!("accepted {rows} opaque black rows in a {}×{} crop", r.image.width, r.image.height);
+        }
+    }
+    assert_eq!(lightcraft_gpu::stage_bytes(&stages), 0, "a later edit could reuse the failed crop");
+    // Float exports use a separate readback and a different written marker.
+    let deep = RenderRequest { depth: lightcraft_pipeline::OutputDepth::F32Hdr, ..req };
+    lightcraft_gpu::inject_fault(Fault::PartialCrop);
+    let result = lightcraft_gpu::try_render(&src, &info, &s, &deep, Some(&stages));
+    lightcraft_gpu::reset_failures();
+    assert!(matches!(result, Err(Fallback::Failed(ref why)) if why.contains("incomplete")));
+    assert_eq!(lightcraft_gpu::stage_bytes(&stages), 0);
+    let retry = lightcraft_gpu::try_render(&src, &info, &s, &req, Some(&stages)).expect("healthy render");
+    assert!(retry.image.data.iter().all(|p| p[0] > 0 && p[3] == 255));
+}
+
+#[test]
+fn a_short_rgb_source_cannot_turn_into_a_complete_crop() {
+    if !lightcraft_gpu::available() {
+        lightcraft_testkit::skip!(Gpu, "no GPU adapter");
+        return;
+    }
+    let mut s = DevelopSettings::default();
+    s.crop.geometry.rect = lightcraft_geom::Rect::new(0.1, 0.05, 0.9, 0.95);
+    let stages = lightcraft_pipeline::StageCache::default();
+    for (width, height) in [(601, 401), (usize::MAX, 2), (0, 1)] {
+        let src = Arc::new(lightcraft_raster::Rgb32f { width, height, data: vec![[0.3; 3]; 601 * 260] });
+        let r = lightcraft_gpu::try_render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(601, 401), Some(&stages));
+        if let Ok(r) = r {
+            let black = r.image.data.rchunks_exact(r.image.width).take_while(|row| row.iter().all(|p| *p == [0, 0, 0, 255])).count();
+            panic!("accepted malformed {width}×{height} source with {black} opaque black rows");
+        }
+        assert_eq!(lightcraft_gpu::stage_bytes(&stages), 0);
+        assert!(lightcraft_gpu::available());
+    }
+}
+
+#[test]
+fn a_grid_over_the_device_limit_only_declines_that_render() {
+    if !lightcraft_gpu::available() {
+        lightcraft_testkit::skip!(Gpu, "no GPU adapter");
+        return;
+    }
+    // A single row fits in 12 MiB but takes 65,536 groups in X. Devices
+    // allowing that many can render it. Others must remain usable.
+    let w = 1 << 20;
+    let src = Arc::new(lightcraft_raster::Rgb32f::filled(w, 1, [0.3; 3]));
+    lightcraft_gpu::inject_fault(Fault::Limit(128 << 20));
+    let result = lightcraft_gpu::try_render(&src, &SourceInfo::default(), &DevelopSettings::default(), &RenderRequest::fit(w, 1), None);
+    assert!(lightcraft_gpu::available(), "{:?}", lightcraft_gpu::unavailable_reason());
+    match result {
+        Err(Fallback::Failed(reason)) => assert!(reason.contains("limit"), "{reason}"),
+        Err(Fallback::NotTried) => panic!("expected GPU rendering"),
+        Ok(r) => assert!(r.image.data.iter().all(|p| p[0] > 0)),
+    }
+}

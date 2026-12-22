@@ -34,7 +34,11 @@ pub fn monotonic_ms() -> f64 {
 /// the others. The listing count is therefore fetched here, on the UI thread, and the worker only reads the atomic.
 pub(crate) fn sweep_gives_way(activity: lightcraft_engine::activity::Activity, ctx: &egui::Context) -> lightcraft_engine::availability::Busy {
     let listings = crate::panels::left::fs_running_counter(ctx);
-    std::sync::Arc::new(move || activity.any_of(&["scan", "import", "sync"]) || listings.load(std::sync::atomic::Ordering::Acquire) > 0)
+    let lanes = crate::panels::left::fs_lane_counters(ctx);
+    std::sync::Arc::new(move || {
+        activity.any_of(&["scan", "import", "sync"])
+            || std::iter::once(&listings).chain(lanes.iter()).any(|count| count.load(std::sync::atomic::Ordering::Acquire) > 0)
+    })
 }
 
 /// Wall-clock milliseconds since the Unix epoch, only for names that must be unique in the world

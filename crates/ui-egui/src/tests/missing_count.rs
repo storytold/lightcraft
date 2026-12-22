@@ -16,6 +16,13 @@ use crate::{LightcraftApp, Services};
 
 const T: Duration = Duration::from_secs(30);
 
+pub(super) fn slow_file_probe(app: &mut LightcraftApp, delay: Duration) {
+    app.session.media.availability.set_probe(Arc::new(move |path| {
+        std::thread::sleep(delay);
+        std::path::Path::new(path).exists()
+    }));
+}
+
 fn photo(id: PhotoId, folder: &str, name: &str) -> Photo {
     Photo::new(id, Source::File { path: format!("/lightcraft-counts/{folder}/{name}") }, name, "JPEG", 60, 40, "2026-10-16T08:00:00")
 }
@@ -146,6 +153,7 @@ fn a_rating_or_an_album_asks_about_no_file_and_a_photo_moved_to_a_missing_file_i
         file_name: "gone_x.jpg".into(),
         source: Source::File { path: "/lightcraft-counts/A/gone_x.jpg".into() },
         format: None,
+        kind: None,
     };
     h.app.session.execute_fn("photo.relink", |s| s.commit("Relink", op).map(|()| Value::Null)).unwrap();
     assert_eq!(reach(&mut h, 1), 1, "the file the photo points at now is checked and found gone");
