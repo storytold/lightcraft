@@ -322,15 +322,27 @@ fn a_library_that_imported_the_catalog_gets_its_previews_later() {
 }
 
 /// The library may spell an original's folder another way than the catalog does, through a link (`~/Dropbox` is
-/// `~/Library/CloudStorage/Dropbox`): its photo still gets the preview.
+/// `~/Library/CloudStorage/Dropbox`): its photo still gets the preview,
+/// whether the original is online only or missing.
 #[cfg(unix)]
 #[test]
 fn a_library_that_names_the_folder_through_a_link_gets_the_previews() {
-    let (dir, source) = catalog_with_settings("linked", true, Some("s = { Exposure2012 = 0.5 }"));
+    for (name, original) in [("linked", true), ("linked-missing", false)] {
+        linked_folder_gets_the_previews(name, original);
+    }
+}
+
+#[cfg(unix)]
+fn linked_folder_gets_the_previews(name: &str, original: bool) {
+    let (dir, source) = catalog_with_settings(name, original, Some("s = { Exposure2012 = 0.5 }"));
     let mut s = crate::Session::new().with_fs();
     s.open_library(dir.join("Library"), false).unwrap();
     counting_probe(&mut s);
-    let mut job = crate::lightroom_job::LightroomJob::new(&mut s, source.clone(), false).unwrap().with_placeholder_check(|_| true);
+    let mut job = crate::lightroom_job::LightroomJob::new(&mut s, source.clone(), false).unwrap().with_placeholder_check(if original {
+        |_| true
+    } else {
+        |_| false
+    });
     let prepared = job.prepare(&AtomicBool::new(false)).unwrap();
     crate::lightroom_job::commit_prepared(&mut s, prepared).unwrap().finalization.finish().unwrap();
     // the catalog now names the photos' folder through a link to it
@@ -344,7 +356,7 @@ fn a_library_that_names_the_folder_through_a_link_gets_the_previews() {
         vec![Null, Integer(1), Text("s = { Exposure2012 = 0.5 }".into())],
     ));
     std::fs::write(&source, native_catalog(&tables)).unwrap();
-    let (seed, report) = find(&source, |_| true, &AtomicBool::new(false)).unwrap().plan(&mut s).unwrap();
-    assert_eq!(report["previews"].as_u64(), Some(1), "{report}");
+    let (seed, report) = find(&source, if original { |_| true } else { |_| false }, &AtomicBool::new(false)).unwrap().plan(&mut s).unwrap();
+    assert_eq!(report["previews"].as_u64(), Some(1), "{name}: {report}");
     assert!(seed.is_some());
 }

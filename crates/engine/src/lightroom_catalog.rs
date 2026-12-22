@@ -367,13 +367,16 @@ impl ImportIndex {
     }
 
     /// [`Self::photo`], also when the library spells the original's path another way than the catalog does, through a
-    /// link (`~/Dropbox` for `~/Library/CloudStorage/Dropbox`): both name the same file. Only the paths are resolved;
-    /// no file is opened.
+    /// link (`~/Dropbox` for `~/Library/CloudStorage/Dropbox`): both name the same file. A missing original does
+    /// not resolve, so it is matched by its resolved folder and its file name. Only the paths are resolved; no file is
+    /// opened.
     pub(crate) fn photo_of_file(&self, s: &crate::Session, data: &CatalogImport, src: &CatalogPhoto) -> Option<PhotoId> {
         let id = self.photos.get(&identity(data, src)).copied().map(PhotoId)?;
         let path = source_path(s.catalog.photo(id)?)?;
-        let same = |a: &str, b: &str| matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b);
-        (key(path) == key(&src.path) || same(path, &src.path)).then_some(id)
+        let same = |a: &Path, b: &Path| matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b);
+        let (a, b) = (Path::new(path), Path::new(&src.path));
+        let same_in_folder = || a.file_name() == b.file_name() && matches!((a.parent(), b.parent()), (Some(a), Some(b)) if same(a, b));
+        (key(path) == key(&src.path) || same(a, b) || same_in_folder()).then_some(id)
     }
 }
 
