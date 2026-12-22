@@ -104,6 +104,7 @@ mod sync_same;
 pub mod text;
 pub mod tracklog;
 pub mod trash;
+pub mod trash_job;
 mod view;
 pub mod walk;
 
@@ -289,11 +290,22 @@ pub struct UndoEntry {
     pub(crate) stem_shares: rename::StemShares,
     /// Session-only selection displaced by removing photos from the displayed album.
     album_selection: Option<Box<(lightcraft_catalog::AlbumId, Selection)>>,
+    /// Files to put back from the Trash (undo), or to move there again (redo), once `op` is
+    /// applied: a step of `photo.trashFiles`.
+    pub(crate) trash: Option<trash::TrashStep>,
     /// The session's sort the step changed along with the catalog ([`SortSwap`]): a drag in another sort
     /// switches the view to Custom Order, and undoing it brings the sort shown before back (issue #6373).
     pub(crate) sort: Option<SortSwap>,
     /// The file bytes changed in a verified lossless DNG conversion, but its sensor data was kept.
     pub(crate) preserve_faces: Option<Arc<ConversionHashes>>,
+}
+
+/// An undo or redo step's label, with what could not be done about its files.
+fn noted(label: String, note: Option<String>) -> String {
+    match note {
+        Some(note) => format!("{label} ({note})"),
+        None => label,
+    }
 }
 
 /// A sort an undo or redo step puts back: `to`, while the session is still in the `from` the step left it in
@@ -580,6 +592,8 @@ pub struct Session {
     pub redo: Vec<UndoEntry>,
     /// Exact filesystem repairs from discarded history; catalog inverses stay discarded.
     pub(crate) pending_sidecar_repairs: Vec<rename::SidecarMove>,
+    /// File restores that no longer have a matching undo or redo step.
+    pending_trash_restores: Vec<trash_job::TrashRecovery>,
     pub interaction: Option<Interaction>,
     /// The number the last begun interaction was given ([`Interaction::serial`]).
     interaction_serial: u64,
@@ -662,6 +676,8 @@ pub struct Session {
     pub media: media::MediaCache,
     /// Current time provider (ISO 8601); injectable for tests and wasm.
     pub clock: Box<dyn Fn() -> String + Send>,
+    /// The Trash `photo.trashFiles` moves files to (the system's; tests use one of their own).
+    pub trash: std::sync::Arc<dyn trash::Bin>,
     depth: u32,
     /// [`Session::start_waiting`] is starting tasks (the commands it runs don't start more themselves).
     starting_waiting: bool,
@@ -879,6 +895,7 @@ impl Session {
             commits: 0,
             redo: Vec::new(),
             pending_sidecar_repairs: Vec::new(),
+            pending_trash_restores: Vec::new(),
             interaction: None,
             interaction_serial: 0,
             skip_auto_write: false,
@@ -916,6 +933,7 @@ impl Session {
             pending_log: Vec::new(),
             media: media::MediaCache::default(),
             clock: Box::new(|| "2026-09-30T12:00:00".to_string()),
+            trash: std::sync::Arc::new(trash::SystemBin),
             depth: 0,
             starting_waiting: false,
             active_mask: None,
@@ -1301,6 +1319,7 @@ impl Session {
             folder: None,
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
+            trash: None,
             stem_shares: rename::StemShares::new(),
             album_selection,
             sort: None,
@@ -1311,9 +1330,8 @@ impl Session {
             let mut dropped = self.undo.remove(0);
             self.pending_sidecar_repairs.append(&mut dropped.retry_sidecars);
         }
-        for mut dropped in self.redo.drain(..) {
-            self.pending_sidecar_repairs.append(&mut dropped.retry_sidecars);
-        }
+        let redo = std::mem::take(&mut self.redo);
+        self.discard_redo(redo);
         failure.map_or(Ok(()), Err)
     }
 
@@ -1645,9 +1663,14 @@ impl Session {
             return;
         }
         let Some(entries) = self.undo.get(self.undo.len() - n..) else { return };
-        // Folder moves, partially applied file steps, lossless conversions and sort switches stay on their own.
+        // Trash steps, folder moves, partially applied file steps, lossless conversions and sort switches stay on their own.
         if entries.iter().any(|e| {
-            e.folder.is_some() || !e.retry_inverse.is_empty() || !e.retry_sidecars.is_empty() || e.preserve_faces.is_some() || e.sort.is_some()
+            e.folder.is_some()
+                || !e.retry_inverse.is_empty()
+                || !e.retry_sidecars.is_empty()
+                || e.trash.is_some()
+                || e.preserve_faces.is_some()
+                || e.sort.is_some()
         }) {
             return;
         }
@@ -1672,6 +1695,7 @@ impl Session {
             folder: None,
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
+            trash: None,
             stem_shares,
             album_selection: None,
             sort: None,
@@ -1763,10 +1787,44 @@ impl Session {
         if self.commits == commits {
             self.restore_redo(redo);
         } else {
-            for mut dropped in redo {
-                self.pending_sidecar_repairs.append(&mut dropped.retry_sidecars);
+            self.discard_redo(redo);
+        }
+    }
+
+    fn discard_redo(&mut self, redo: Vec<UndoEntry>) {
+        let mut groups = Vec::new();
+        for mut dropped in redo {
+            self.pending_sidecar_repairs.append(&mut dropped.retry_sidecars);
+            if let Some(step) = dropped.trash {
+                groups.extend(step.into_recovery_groups());
             }
         }
+        self.retain_trash_restores(groups);
+    }
+
+    fn retain_trash_restores(&mut self, groups: Vec<trash::Returned>) {
+        if groups.is_empty() {
+            return;
+        }
+        let recovery = trash_job::TrashRecovery::from_history(self, groups);
+        if recovery.pending() > 0 {
+            self.pending_trash_restores.push(recovery);
+        }
+    }
+
+    /// Files with a known Trash location whose history can no longer restore them.
+    pub fn pending_trash_restores(&self) -> usize {
+        self.pending_trash_restores.iter().map(trash_job::TrashRecovery::pending).sum()
+    }
+
+    /// Retry those copies from the Trash without replaying catalog history.
+    /// Returns a message if some files still could not be put back.
+    pub fn retry_trash_restores(&mut self) -> Option<String> {
+        let mut recovery = std::mem::take(&mut self.pending_trash_restores);
+        let notes: Vec<_> = recovery.iter_mut().filter_map(|batch| batch.retry(self)).collect();
+        recovery.retain(|batch| batch.pending() > 0);
+        self.pending_trash_restores = recovery;
+        (!notes.is_empty()).then(|| notes.join("; "))
     }
 
     /// Put `redo`, set aside by [`Session::before_step`], in front of what the redo history holds now.
@@ -1782,6 +1840,7 @@ impl Session {
     /// library's log yet, it leaves the queue, so neither it nor its reversal reaches the disk; otherwise the reversal
     /// is logged like an undo. A step that can't be taken back stays on the undo stack, and the error says why; when
     /// its reversal fails part-way, what is left of it goes to the redo stack, as an undo's does.
+    /// Steps with Trash file work require normal undo.
     pub(crate) fn take_back(&mut self, step: CommittedStep, before: BeforeStep) -> Result<()> {
         // A later commit changes the count; an undo, a redo or a merge changes the stack's length (at the cap a commit
         // leaves the length as it was, but changes the count). Undos and redos that bring the length back, with no commit
@@ -1790,6 +1849,10 @@ impl Session {
         if self.commits != step.commits || self.undo.len() != step.undo_len {
             self.step_kept(before);
             return Err(EngineError::Other("the step to take back is no longer the last one".into()));
+        }
+        if self.undo.last().is_some_and(|e| e.trash.is_some()) {
+            self.step_kept(before);
+            return Err(EngineError::Other("Use Undo to take back a step that moved files to the Trash.".into()));
         }
         let Some(mut e) = self.undo.pop() else {
             self.step_kept(before);
@@ -1823,6 +1886,33 @@ impl Session {
         Ok(())
     }
 
+    /// The file work of a `photo.trashFiles` step being undone or redone, once its catalog op is
+    /// applied: files come back from the Trash, or go there again. Returns the step that
+    /// reverses it and what could not be done (the catalog step stands either way: a photo
+    /// whose file did not come back shows as missing).
+    fn trash_step(&self, step: Option<&trash::TrashStep>) -> (Option<trash::TrashStep>, Option<String>) {
+        let Some(step) = step else { return (None, None) };
+        let bin = self.trash.clone();
+        let ran = step.run(bin.as_ref(), trash_job::library_holds(self));
+        // (a file that did not come back is left alone: it is checked again as any other)
+        self.files_found(&ran.back);
+        // what a redo took to the Trash is not there now, whatever was cached about it (an undo that
+        // finds the Trash item gone must not leave the photo showing as present)
+        for path in ran.left.iter().filter_map(|p| p.to_str()) {
+            self.media.availability.invalidate(path);
+        }
+        (Some(ran.next), ran.note)
+    }
+
+    /// Files put back where they were: they are there now, whatever was cached about them (a
+    /// photo whose file the sweep found gone is not missing any more).
+    pub(crate) fn files_found(&self, paths: &[std::path::PathBuf]) {
+        // Restoring a symlink succeeds even if its target disappeared while it was in the Trash.
+        for path in paths.iter().filter(|p| p.is_file()).filter_map(|p| p.to_str()) {
+            self.media.availability.found(path);
+        }
+    }
+
     /// Undo the latest step using the real filesystem; retain the step if applying it fails.
     pub fn undo_step(&mut self) -> Result<String> {
         self.undo_step_with(&rename::RealFs)
@@ -1844,6 +1934,7 @@ impl Session {
                 return Err(err);
             }
         };
+        let (trash, note) = self.trash_step(e.trash.as_ref());
         let album_selection = self.follow_album_change(album_order, e.album_selection);
         let sort = self.put_back_sort(e.sort);
         self.show_undone(&e.op);
@@ -1862,20 +1953,24 @@ impl Session {
             folder: e.folder.as_ref().map(FolderMove::reversed),
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
+            trash,
             stem_shares: std::mem::take(&mut e.stem_shares),
             album_selection,
             sort,
             preserve_faces: e.preserve_faces.clone(),
         });
-        Ok(e.label)
+        Ok(noted(e.label, note))
     }
 
     /// The step that takes back what an undo or redo step (`e`) left in the catalog when it failed part-way
     /// ([`CatalogError::PartlyApplied`]); `None` when it failed without changing anything. The step itself cannot be
-    /// tried again from where the catalog now is, so its sidecars to repair are handed on.
+    /// tried again from where the catalog now is, so any pending file repairs are handed on.
     fn rest_of_partial_step(&mut self, e: &mut UndoEntry, err: &EngineError) -> Option<UndoEntry> {
         let EngineError::Catalog(CatalogError::PartlyApplied { remaining, .. }) = err else { return None };
         self.pending_sidecar_repairs.append(&mut e.retry_sidecars);
+        if let Some(step) = e.trash.take() {
+            self.retain_trash_restores(step.into_recovery_groups());
+        }
         // (the inverses of path corrections it kept come after what is left, as when a step succeeds)
         let op = match (**remaining).clone() {
             op if e.retry_inverse.is_empty() => op,
@@ -1894,6 +1989,8 @@ impl Session {
             retry_sidecars: Vec::new(),
             stem_shares: e.stem_shares.clone(),
             album_selection: None,
+            // The catalog reversal leaves the Trash files where they are.
+            trash: None,
             sort: None,
             preserve_faces: e.preserve_faces.clone(),
         })
@@ -1962,6 +2059,7 @@ impl Session {
                 return Err(err);
             }
         };
+        let (trash, note) = self.trash_step(e.trash.as_ref());
         let album_selection = self.follow_album_change(album_order, e.album_selection);
         let sort = self.put_back_sort(e.sort);
         // (a drag still open takes the redone edit as its start, as a committed one: its end must not put the
@@ -1983,12 +2081,13 @@ impl Session {
             folder: e.folder.as_ref().map(FolderMove::reversed),
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
+            trash,
             stem_shares: std::mem::take(&mut e.stem_shares),
             album_selection,
             sort,
             preserve_faces: e.preserve_faces.clone(),
         });
-        Ok(e.label)
+        Ok(noted(e.label, note))
     }
 
     /// Puts back the sort an undo or redo step `swap` carries, if the session is still in the one the step left
