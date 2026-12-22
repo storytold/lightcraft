@@ -1560,6 +1560,10 @@ fn kept_path_buttons(
 /// The body of the SystemInfo dialog.
 fn system_info_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
     let Dialog::SystemInfo { rows } = dlg else { return };
+    // a GPU row taken while the device was starting says how it ended, once it has
+    crate::bug_report::watch_gpu(ui.ctx(), rows);
+    let shown = crate::bug_report::rows_now(rows);
+    let rows = &*shown;
     egui::Grid::new("sysinfo").num_columns(2).spacing([16.0, 4.0]).striped(true).show(ui, |ui| {
         for (k, v) in rows.iter() {
             ui.label(egui::RichText::new(crate::i18n::tr(k)).color(t.text_dim));
