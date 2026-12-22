@@ -2547,3 +2547,110 @@ fn late_export_collisions_preserve_the_winner_and_keep_the_group_together() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+fn image_with_sidecars(sidecars: Vec<(&'static str, Vec<u8>)>) -> Exported {
+    Exported {
+        file_name: "image.jpg".into(),
+        bytes: b"image".to_vec(),
+        width: 1,
+        height: 1,
+        sidecars,
+        gpu_fallback: None,
+        location_removed: None,
+        limit_quality: None,
+    }
+}
+
+/// The XMP is published, another writer wins the image name, and the rollback can't remove the XMP: the failure
+/// names the XMP left behind and is no collision, so Skip doesn't report a clean skip and Unique doesn't go on to a
+/// numbered name.
+#[test]
+fn an_incomplete_rollback_is_reported_with_the_file_left_behind() {
+    use lightcraft_catalog::safe_file::{IncompleteRollback, fail_rollback_removals, write_new_group};
+    let dir = std::env::temp_dir().join(format!("lc-export-rollback-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let (image, xmp) = (dir.join("direct.jpg"), dir.join("direct.xmp"));
+    std::fs::write(&image, b"winner").unwrap();
+    let err = {
+        let _stuck = fail_rollback_removals();
+        write_new_group(&[(&xmp, b"edits"), (&image, b"image")]).unwrap_err()
+    };
+    assert_ne!(err.kind(), std::io::ErrorKind::AlreadyExists, "{err}");
+    let rollback = err.get_ref().and_then(|e| e.downcast_ref::<IncompleteRollback>()).unwrap_or_else(|| panic!("{err}"));
+    assert_eq!(rollback.remaining.iter().map(|(p, _)| p).collect::<Vec<_>>(), [&xmp]);
+    assert_eq!(rollback.cause.kind(), std::io::ErrorKind::AlreadyExists);
+
+    let guard = crate::originals::OriginalGuard::default();
+    for conflict in [Conflict::Skip, Conflict::Unique] {
+        let main = dir.join(format!("race-{conflict:?}.jpg"));
+        let xmp = main.with_extension("xmp");
+        let to = Destination { dir: String::new(), exact: Some(main.to_string_lossy().into_owned()) };
+        let o = ExportOptions { conflict, ..Default::default() };
+        // The competing image exists at publication but was missing at the probe.
+        std::fs::write(&main, b"winner").unwrap();
+        let disk = Disk { exists: &|_| false, ..Disk::native() };
+        let mut write = crate::export::write_file;
+        let mut placer = Placer::new(&o, &to, &mut write, disk, false);
+        {
+            let _stuck = fail_rollback_removals();
+            let e = image_with_sidecars(vec![("xmp", b"edits".to_vec())]);
+            placer.place(lightcraft_catalog::PhotoId(1), "image.jpg".into(), None, None, &guard, Ok(e)).unwrap();
+        }
+        assert_eq!(placer.out.len(), 1, "{conflict:?}: {:?}", placer.out);
+        let entry = &placer.out[0];
+        assert!(entry.get("skipped").is_none() && entry.get("path").is_none(), "{conflict:?}: {entry}");
+        let error = entry["error"].as_str().unwrap_or_else(|| panic!("{conflict:?}: no error in {entry}"));
+        assert!(error.contains(xmp.to_string_lossy().as_ref()), "{conflict:?}: {error}");
+        assert_eq!(std::fs::read(&main).unwrap(), b"winner");
+        assert_eq!(std::fs::read(&xmp).unwrap(), b"edits", "{conflict:?}: the XMP the rollback could not remove");
+        assert!(!dir.join(format!("race-{conflict:?}-2.jpg")).exists(), "{conflict:?}: went on to a numbered name");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A single file on a destination that supplies no file ID (with hard links or without): a free name is written under
+/// Unique and Skip, and a name taken after the probe is neither replaced nor removed — Skip skips it, Unique moves on —
+/// and no temp file stays behind.
+#[test]
+fn a_single_export_without_file_ids_publishes_without_replacing_anything() {
+    use lightcraft_catalog::safe_file::{without_file_ids, without_hard_links};
+    let dir = std::env::temp_dir().join(format!("lc-export-no-file-id-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let guard = crate::originals::OriginalGuard::default();
+    let _no_ids = without_file_ids();
+    for fallback in [false, true] {
+        let _no_links = fallback.then(without_hard_links);
+        for conflict in [Conflict::Skip, Conflict::Unique] {
+            let o = ExportOptions { conflict, ..Default::default() };
+            let (free, taken) = (dir.join(format!("free-{fallback}-{conflict:?}.jpg")), dir.join(format!("taken-{fallback}-{conflict:?}.jpg")));
+            std::fs::write(&taken, b"theirs").unwrap();
+            for target in [&free, &taken] {
+                let to = Destination { dir: String::new(), exact: Some(target.to_string_lossy().into_owned()) };
+                // The taken name looks free at the probe, as when another writer creates it meanwhile.
+                let disk = Disk { exists: &|_| false, ..Disk::native() };
+                let mut write = crate::export::write_file;
+                let mut placer = Placer::new(&o, &to, &mut write, disk, true);
+                placer.place(lightcraft_catalog::PhotoId(1), "image.jpg".into(), None, None, &guard, Ok(image_with_sidecars(Vec::new()))).unwrap();
+                let entry = &placer.out[0];
+                if target == &free {
+                    assert_eq!(entry["path"], free.to_string_lossy().as_ref(), "{fallback} {conflict:?}: {entry}");
+                } else if conflict == Conflict::Skip {
+                    assert_eq!(entry["skipped"], taken.to_string_lossy().as_ref(), "{fallback} {conflict:?}: {entry}");
+                } else {
+                    let renamed = dir.join(format!("taken-{fallback}-{conflict:?}-2.jpg"));
+                    assert_eq!(entry["path"], renamed.to_string_lossy().as_ref(), "{fallback} {conflict:?}: {entry}");
+                    assert_eq!(std::fs::read(&renamed).unwrap(), b"image");
+                }
+            }
+            assert_eq!(std::fs::read(&free).unwrap(), b"image", "{fallback} {conflict:?}");
+            assert_eq!(std::fs::read(&taken).unwrap(), b"theirs", "{fallback} {conflict:?}: the taken name was replaced");
+        }
+    }
+    let left: Vec<_> =
+        std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with('.')).collect();
+    assert!(left.is_empty(), "temp files left: {left:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
