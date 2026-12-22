@@ -311,7 +311,7 @@ fn section_header(app: &mut LightcraftApp, ui: &mut egui::Ui, section: SidebarSe
         top_level_drop_target(app, ui, r);
     }
     if let Some(button) = button {
-        show_header_button(app, ui, r, &button, pinned);
+        show_header_button(app, ui, section, r, &button, pinned);
     }
     HeaderOutcome { open, toggled }
 }
@@ -366,11 +366,16 @@ fn header_button_rect(ui: &egui::Ui, header: Rect) -> Rect {
     Rect::from_min_max(pos2(right - 50.0, header.top()), pos2(right, header.bottom()))
 }
 
-/// Draw `button` at the end of `header` and act on it.
-fn show_header_button(app: &mut LightcraftApp, ui: &mut egui::Ui, header: Rect, button: &HeaderButton, pinned: bool) {
+/// Draw `button` at the end of `section`'s `header` and act on it.
+fn show_header_button(app: &mut LightcraftApp, ui: &mut egui::Ui, section: SidebarSection, header: Rect, button: &HeaderButton, pinned: bool) {
     let mut hdr =
         ui.new_child(egui::UiBuilder::new().max_rect(header_button_rect(ui, header)).layout(egui::Layout::right_to_left(egui::Align::Center)));
     let resp = icon_button(&mut hdr, button.id, button.icon, vec2(HEADER_BUTTON, HEADER_BUTTON), false, true, button.tooltip);
+    // A folder shortcut refuses here as on the header. (The button shares its egui focus with the
+    // rest of the dock, so its response's `has_focus` can't tell.)
+    if !measuring(ui) && ui.is_enabled() && craft::ui::runtime::focus::is_focused(ui.ctx(), resp.id) {
+        super::set_focused_folder(ui.ctx(), super::FocusedFolder::Header(section));
+    }
     match button.action {
         HeaderAction::Run(run) => {
             if resp.clicked() {

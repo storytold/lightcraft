@@ -263,9 +263,8 @@ walks the drive.
   `finish` kernel keeps values up to the edit's peak, encodes with the exact sRGB curve and writes
   three linear floats per pixel into `out` (within 1 step of 8 on the sRGB curve of the CPU's float
   render, 0.02 on average: `hdr_float_render_matches`). These render on the CPU: 16-bit and linear float exports,
-  Visualize HDR (it draws the float render over the 8-bit one), soft proofs to an output device's
-  profile (a printer or paper profile), and photos with a content-aware Fill spot (no GPU kernel
-  for it).
+  Visualize HDR (it draws the float render over the 8-bit one), and soft proofs to an output device's
+  profile (a printer or paper profile).
 - Anything the GPU path cannot do returns `None` and the CPU renders instead: no adapter (CI
   machines, software-only adapters), `LIGHTCRAFT_GPU=0` or `LIGHTCRAFT_GPU_BACKEND=off` (whole
   process; see [Backends](#backends-environment-variables-and-troubleshooting-issue-136)), the `app.gpu {enabled}`
@@ -305,7 +304,10 @@ walks the drive.
   the Heal tone correction as two device Gaussians, `spot_apply`; Remove's 48 candidate sources are
   scored by `spot_score` and only the scores are read back; layout and candidates from
   `spots::{layout, candidates, ring_dirs, score_radii, rank}`) run on the device in `lin_cpu`'s
-  order. The histogram is counted on the device (`hist`, atomics, the same sampling grid as
+  order. Content-aware Fill in every process version and all spots from V14 onward use the
+  CPU for each spot's rectangle. They read patches from the original image, blend against the
+  current pixels in stroke order and upload the corrected rectangle. The rest of the render
+  stays on the device. The histogram is counted on the device (`hist`, atomics, the same sampling grid as
   `Histogram::of_srgb8`, so it is exact).
 - Soft proofing against an output space (`RenderRequest::proof`, with its destination and display gamut
   warnings) runs in `finish`; a proof against an output-device profile (its 3D table) renders on the CPU.
