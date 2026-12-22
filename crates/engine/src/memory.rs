@@ -111,9 +111,6 @@ impl NeighbourMemory {
             }
             let now = web_time::Instant::now();
             if self.next.is_none_or(|next| now >= next) {
-                if self.next.is_some_and(|next| now.saturating_duration_since(next) > std::time::Duration::from_secs(2)) {
-                    self.available = None;
-                }
                 self.next = Some(now + std::time::Duration::from_secs(2));
                 let (tx, rx) = std::sync::mpsc::channel();
                 if std::thread::Builder::new()

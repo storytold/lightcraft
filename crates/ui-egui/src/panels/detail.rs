@@ -337,8 +337,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     }
     let single = hover_key.is_none() && !split && !show_before && !split_view && !interacting;
     let camera_full = request_camera_full(app, &photo, single && !windows.is_empty(), native_long.min(texture_side), !crop_tool, overlay);
-    let ready = plan_neighbours(app, ui.ctx(), &ask, &photo, want.max(8), settling);
-    prefetch_neighbours(app, main_area, ppp, texture_side, !crop_tool, ready);
+    if let Some(ready) = plan_neighbours(app, ui.ctx(), &ask, &photo, want.max(8), settling) {
+        prefetch_neighbours(app, main_area, ppp, texture_side, !crop_tool, ready);
+    }
     let p = ui.painter_at(canvas);
     let turn = transformed.then_some((crop_pan, crop_angle));
     let draw = |slot: Slot, r: Rect, clip: Rect| draw_slot(app, &p, id, ppp, &SlotDraw { slot, r, clip, turn });
@@ -668,7 +669,11 @@ fn draw_wipe_before(app: &LightcraftApp, ui: &egui::Ui, p: &egui::Painter, id: P
     none_message(app, ui, p, side, id, Slot::Before, shown);
 }
 
-/// Plan stand-ins after requesting the foreground views. Decodes wait for those views.
+/// Plan stand-ins after requesting the foreground views. Decodes wait for those views. Returns
+/// whether the foreground is ready for the neighbours' decodes, or `None` while the user is
+/// interacting or previews are deferred: nothing is planned or dropped then, so the stand-ins and
+/// prefetches already made survive a slider drag (a screenshot can also paint a hidden desktop
+/// viewport without needing its neighbours).
 fn plan_neighbours(
     app: &mut LightcraftApp,
     ctx: &egui::Context,
@@ -676,10 +681,13 @@ fn plan_neighbours(
     photo: &lightcraft_catalog::Photo,
     edge: usize,
     settling: bool,
-) -> bool {
+) -> Option<bool> {
+    if ask.interacting || app.defer_previews(ctx) {
+        return None;
+    }
     let mode = prep_mode(app);
     let prep = app.session.prep_settings();
-    let prepare = if ask.interacting || app.defer_previews(ctx) { Prepare::Nothing } else { Prepare::of(prep.ahead(mode), prep.scope(mode)) };
+    let prepare = Prepare::of(prep.ahead(mode), prep.scope(mode));
     let ready = !settling && foreground_ready(app, ask.id);
     let room = if prepare == Prepare::Nothing {
         0
@@ -688,7 +696,7 @@ fn plan_neighbours(
         look_ahead::room(app, ctx, foreground)
     };
     look_ahead::update(app, ask.id, edge, ask.with_crop, prepare, room);
-    ready
+    Some(ready)
 }
 
 /// Once a photo is on screen, prepare its neighbours in filmstrip order (source decoded and kept,

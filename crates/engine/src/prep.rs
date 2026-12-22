@@ -68,8 +68,12 @@ pub const MAX_AHEAD: u8 = 20;
 pub struct NeighbourCost {
     decode: u64,
     small: u64,
+    /// What the look-ahead thumbnail costs: the embedded read when that preview is final, else `small`.
+    thumbnail: u64,
     embedded: Option<u64>,
     quick: bool,
+    /// Whether the stand-in can fall back to developing a small picture (see [`Self::cached_only`]).
+    renders: bool,
 }
 
 impl NeighbourCost {
@@ -86,8 +90,10 @@ impl NeighbourCost {
             return Self {
                 decode: bytes(crate::media::SourceLevel::Preview),
                 small: bytes(crate::media::SourceLevel::Thumb),
+                thumbnail: bytes(crate::media::SourceLevel::Thumb),
                 embedded: None,
                 quick: edge.is_some(),
+                renders: true,
             };
         }
         let pixels = if photo.width == 0 || photo.height == 0 { 12_000_000 } else { u64::from(photo.width) * u64::from(photo.height) };
@@ -106,7 +112,19 @@ impl NeighbourCost {
         let side = edge.unwrap_or(1).clamp(1, crate::media::SourceLevel::Preview.max_edge()) as u64;
         let embedded = embedded.then(|| photo.file_size.saturating_mul(2).saturating_add(side * side * 12).max(2 << 20));
         let small = image.max(photo.file_size.saturating_mul(3));
-        Self { decode, small, embedded, quick: edge.is_some() }
+        // A thumbnail of a photo whose embedded preview is final only reads that preview and never
+        // develops the original, so charge it for the read.
+        let thumbnail = if embedded.is_some() { photo.file_size.saturating_mul(2).max(2 << 20) } else { small };
+        Self { decode, small, thumbnail, embedded, quick: edge.is_some(), renders: true }
+    }
+
+    /// For a stand-in job without a small-render fallback (the loupe without the crop applied): with
+    /// no embedded preview it can only show an already cached render, which develops nothing, so
+    /// it takes no allowance for one.
+    #[must_use]
+    pub fn cached_only(mut self) -> Self {
+        self.renders = false;
+        self
     }
 
     pub fn decode(self) -> u64 {
@@ -128,7 +146,7 @@ impl NeighbourPlan {
     pub fn new(costs: &[NeighbourCost], mut room: u64) -> Self {
         let mut plan = Self::default();
         for (i, cost) in costs.iter().enumerate().filter(|(_, cost)| cost.quick) {
-            let quick = cost.embedded.unwrap_or(cost.small);
+            let quick = cost.embedded.unwrap_or(if cost.renders { cost.small } else { 0 });
             if quick <= room {
                 room -= quick;
                 plan.quick.push((i, cost.embedded.is_none()));
@@ -142,16 +160,17 @@ impl NeighbourPlan {
         }
         for (i, fallback) in &mut plan.quick {
             let cost = &costs[*i];
-            if let Some(embedded) = cost.embedded {
+            if let Some(embedded) = cost.embedded.filter(|_| cost.renders) {
                 let extra = cost.small.saturating_sub(embedded);
                 if extra <= room {
                     room -= extra;
                     *fallback = true;
                 }
             }
-            // The thumbnail is a separate request and can also fall back to developing pixels.
-            if cost.small <= room {
-                room -= cost.small;
+            // The thumbnail is a separate request; it can fall back to developing pixels unless
+            // the embedded preview is final.
+            if cost.thumbnail <= room {
+                room -= cost.thumbnail;
                 plan.thumbnails.push(*i);
             }
         }
@@ -1584,6 +1603,30 @@ mod tests {
         assert!(plan.decode.is_empty());
         let healthy = NeighbourPlan::new(&costs, costs.iter().map(|c| c.decode.saturating_mul(4)).sum());
         assert_eq!(healthy.decode, [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn a_final_embedded_preview_is_charged_for_its_read_not_for_developing() {
+        let mut photo = Photo::new(PhotoId(1), Source::File { path: "a.dng".into() }, "a.dng", "DNG", 6000, 4000, "");
+        photo.kind = MediaKind::Raw;
+        photo.file_size = 30 << 20;
+        let embedded = NeighbourCost::of(&photo, true, Some(512));
+        let developed = NeighbourCost::of(&photo, false, Some(512));
+        assert!(embedded.thumbnail < developed.thumbnail);
+        // room for the stand-in and the read, not for developing the original
+        let plan = NeighbourPlan::new(&[embedded], embedded.embedded.unwrap() + embedded.thumbnail);
+        assert_eq!(plan.thumbnails, [0]);
+        assert!(NeighbourPlan::new(&[developed], embedded.embedded.unwrap() + embedded.thumbnail).thumbnails.is_empty());
+    }
+
+    #[test]
+    fn a_stand_in_that_can_only_show_a_cached_render_reserves_no_room() {
+        let photo = Photo::new(PhotoId(1), Source::File { path: "a.jpg".into() }, "a.jpg", "JPEG", 4000, 3000, "");
+        let cost = NeighbourCost::of(&photo, false, Some(512));
+        assert!(NeighbourPlan::new(&[cost], cost.small - 1).quick.is_empty());
+        assert_eq!(NeighbourPlan::new(&[cost.cached_only()], 0).quick.len(), 1);
+        let plan = NeighbourPlan::new(&[cost.cached_only()], cost.decode);
+        assert_eq!(plan.decode, [0], "the decode still fits");
     }
 
     #[test]

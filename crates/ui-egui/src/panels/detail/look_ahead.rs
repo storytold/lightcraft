@@ -157,7 +157,9 @@ pub(crate) fn update(app: &mut LightcraftApp, id: PhotoId, edge: usize, crop: bo
                     app.look_ahead.targets.push((at, nid));
                     let behind = (at < i) != app.look_ahead.backward();
                     let quick = behind || i.abs_diff(at) < usize::from(AHEAD_SLOTS);
-                    app.look_ahead.costs.push(NeighbourCost::of(photo, app.session.embedded_thumb_is_final(photo), quick.then_some(edge)));
+                    let cost = NeighbourCost::of(photo, app.session.embedded_thumb_is_final(photo), quick.then_some(edge));
+                    // (without the crop applied the stand-in job has no small render to fall back to)
+                    app.look_ahead.costs.push(if crop { cost } else { cost.cached_only() });
                 }
             }
         }
