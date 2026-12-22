@@ -153,13 +153,25 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         let make = source_name(&info.meta.make, &ph.meta.make, same_content);
         let lens = source_name(&info.meta.lens, &ph.meta.lens, same_content);
         let lens_make = source_name(&info.meta.lens_make, &ph.meta.lens_make, same_content);
-        if camera != ph.meta.camera || make != ph.meta.make || lens != ph.meta.lens || lens_make != ph.meta.lens_make {
-            let mut meta = ph.meta.clone();
-            meta.camera = camera.to_string();
-            meta.make = make.to_string();
-            meta.lens = lens.to_string();
-            meta.lens_make = lens_make.to_string();
+        let mut meta = ph.meta.clone();
+        meta.camera = camera.to_string();
+        meta.make = make.to_string();
+        meta.lens = lens.to_string();
+        meta.lens_make = lens_make.to_string();
+        // a record that was never read (a catalog import whose file was absent) has no content hash: this is
+        // the first read of its file, so its other empty fields (exposure, capture time) are filled as Reload does
+        let never_read = stored_hash(ph).is_none() && ph.copy_of.is_none();
+        if never_read {
+            crate::cmd::convert::fill_empty_meta(&mut meta, &info.meta);
+        }
+        if meta != ph.meta {
             ops.push(Op::SetMeta { id, meta: Box::new(meta) });
+        }
+        // a date the catalog does not take (a year alone, as on a scan) is left out: `SetCaptured` would refuse
+        // it and the relink with it
+        let captured = info.captured.as_deref().filter(|c| lightcraft_catalog::dates::iso_seconds(c).is_some());
+        if let Some(captured) = captured.filter(|_| never_read && ph.captured.is_none()) {
+            ops.push(Op::SetCaptured { id, captured: Some(captured.to_string()) });
         }
         let same_path = matches!(&ph.source, Source::File { path } if *path == abs);
         ops.extend(crate::cmd::convert::reload_wb_op(ph, &info, camera, same_path));
@@ -976,7 +988,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Locate Photo",
             [],
             None,
-            "{id?, path} — point a photo at its file's new location; the file's kind and type, white balance and lens profile follow it, and camera and lens names too when it is another file (undo never moves files, and restores the earlier facts)",
+            "{id?, path} — point a photo at its file's new location; the file's kind and type, white balance and lens profile follow it, and camera and lens names too when it is another file; a photo whose file was never read (a catalog import that did not find it) also gets its empty exposure, position and capture time from the file (undo never moves files, and restores the earlier facts)",
             always,
             relink
         ),

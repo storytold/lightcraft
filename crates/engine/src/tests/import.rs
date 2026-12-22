@@ -1325,6 +1325,133 @@ fn find_missing_does_not_take_a_look_alike_for_a_file_name_with_a_backslash() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A PNG whose Exif records an exposure, a position and a capture time; `xmp` replaces the capture time.
+fn write_png_with_exposure(path: &Path, seed: u8, xmp: Option<&str>) {
+    let capture = lightcraft_meta::DateTime { year: 2019, month: 7, day: 4, hour: 6, minute: 30, ..Default::default() };
+    let exif = lightcraft_meta::write_exif(&lightcraft_meta::Metadata {
+        exposure_time: Some(1.0 / 250.0),
+        f_number: Some(2.8),
+        iso: Some(400),
+        focal_length: Some(35.0),
+        gps: Some(lightcraft_meta::Gps { latitude: 43.7904, longitude: -110.6818, altitude: None }),
+        capture_time: xmp.is_none().then_some(capture),
+        ..Default::default()
+    });
+    write_png_with_metadata(path, seed, Some(&exif), xmp);
+}
+
+/// The exposure a photo's record holds: shutter, aperture, ISO and focal length.
+fn exposure(p: &lightcraft_catalog::Photo) -> (&str, Option<f32>, Option<u32>, Option<f32>) {
+    (&p.meta.shutter, p.meta.aperture, p.meta.iso, p.meta.focal_mm)
+}
+
+/// A library with the one photo of a Lightroom catalog whose file was absent at the import, so never read; the
+/// catalog gives it the capture time `captured`, if any. With the folder to remove and the record.
+fn never_read_photo(tag: &str, captured: Option<&str>) -> (PathBuf, Session, std::sync::Arc<lightcraft_catalog::Photo>) {
+    use crate::lightroom_fixture as fixture;
+    let dir = fixture::dir(tag);
+    let mut tables = fixture::one_photo(&dir.join("originals"), "s = { Exposure2012 = 1.25 }");
+    if let Some(captured) = captured {
+        let images = tables.iter_mut().find(|t| t.name == "Adobe_images").unwrap();
+        images.columns = "id_local INTEGER PRIMARY KEY, id_global UNIQUE NOT NULL, fileFormat NOT NULL DEFAULT 'unset', fileHeight, fileWidth, masterImage INTEGER, pick NOT NULL DEFAULT 0, rating, rootFile INTEGER NOT NULL DEFAULT 0, captureTime";
+        images.rows[0].push(fixture::text(captured));
+    }
+    let catalog = dir.join("test.lrcat");
+    fixture::write(&catalog, &tables);
+    let mut s = Session::new().with_fs();
+    crate::lightroom_catalog::import(&mut s, &catalog, false).unwrap();
+    let photo = s.catalog.photos().next().unwrap().clone();
+    assert!(photo.content_hash.is_none(), "the record was never read");
+    assert_eq!(exposure(&photo), ("", None, None, None));
+    (dir, s, photo)
+}
+
+/// What a file import reads of `path`.
+fn read_at_import(path: &Path) -> std::sync::Arc<lightcraft_catalog::Photo> {
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
+    s.catalog.photos().next().unwrap().clone()
+}
+
+/// Issue #3965: a Lightroom catalog import leaves a photo whose file was absent as a record made from the catalog's
+/// row alone. Locating its file is the first read of it, so the exposure and the capture time are filled as a file
+/// import reads them.
+#[test]
+fn locating_a_never_read_photo_fills_its_exposure() {
+    let (dir, mut s, before) = never_read_photo("relink-never-read", None);
+    assert_eq!(before.captured, None);
+    let found = dir.join("found/test.png");
+    write_png_with_exposure(&found, 3, None);
+    s.execute("photo.relink", &json!({"id": before.id.0, "path": found.to_string_lossy()})).unwrap();
+    let read = read_at_import(&found);
+    assert!(matches!(exposure(&read), (shutter, Some(_), Some(_), Some(_)) if !shutter.is_empty()), "{:?}", read.meta);
+    assert!(read.captured.is_some());
+    let after = s.catalog.photo(before.id).unwrap();
+    assert_eq!(exposure(after), exposure(&read));
+    assert_eq!(after.meta.exposure_time, read.meta.exposure_time);
+    assert_eq!(after.captured, read.captured);
+    // one undo step: the old path, and the record as the catalog import left it
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(before.id).unwrap(), &before);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The fill takes nothing from the record: the capture time the catalog gave and a field set by hand stay, beside
+/// the fields the file fills.
+#[test]
+fn locating_a_never_read_photo_keeps_what_its_record_holds() {
+    let (dir, mut s, imported) = never_read_photo("relink-never-read-kept", Some("2001-02-03T04:05:06"));
+    assert!(imported.captured.is_some(), "the catalog's capture time was read");
+    let found = dir.join("found/test.png");
+    write_png_with_exposure(&found, 5, None);
+    let read = read_at_import(&found);
+    assert_ne!(read.captured, imported.captured);
+    let mut meta = imported.meta.clone();
+    meta.iso = read.meta.iso.map(|iso| iso * 2);
+    s.catalog.apply(lightcraft_catalog::Op::SetMeta { id: imported.id, meta: Box::new(meta.clone()) }).unwrap();
+    s.execute("photo.relink", &json!({"id": imported.id.0, "path": found.to_string_lossy()})).unwrap();
+    let after = s.catalog.photo(imported.id).unwrap();
+    assert_eq!(after.captured, imported.captured);
+    assert_eq!(after.meta.iso, meta.iso);
+    assert_eq!(after.meta.aperture, read.meta.aperture, "the empty fields are filled");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A scan dated by its year alone: the catalog takes no such capture time, so the photo is located without one
+/// instead of the relink being refused.
+#[test]
+fn locating_a_never_read_photo_dated_by_a_year_alone_still_relinks() {
+    const XMP: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/" photoshop:DateCreated="1983"/></rdf:RDF></x:xmpmeta>"#;
+    let (dir, mut s, before) = never_read_photo("relink-never-read-year", None);
+    let found = dir.join("found/test.png");
+    write_png_with_exposure(&found, 6, Some(XMP));
+    s.execute("photo.relink", &json!({"id": before.id.0, "path": found.to_string_lossy()})).unwrap();
+    let after = s.catalog.photo(before.id).unwrap();
+    assert_ne!(after.source, before.source);
+    assert_eq!(after.captured, None);
+    assert!(after.meta.aperture.is_some(), "the rest of the file's details are filled");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Locating the moved file of a photo that was read at import fills nothing in: a field cleared by hand stays empty.
+#[test]
+fn locating_a_read_photo_keeps_a_cleared_field() {
+    let dir = super::TestDir::new("relink-read");
+    let (old, new) = (dir.join("old/a.png"), dir.join("moved/a.png"));
+    write_png_with_exposure(&old, 4, None);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [old.to_string_lossy()]})).unwrap();
+    let id = s.active().unwrap();
+    assert!(s.catalog.photo(id).unwrap().content_hash.is_some(), "the record was read");
+    assert!(s.catalog.photo(id).unwrap().meta.gps.is_some());
+    s.execute("photo.removeGps", &json!({"ids": [id.0]})).unwrap();
+    let before = s.catalog.photo(id).unwrap().meta.clone();
+    std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+    std::fs::rename(&old, &new).unwrap();
+    s.execute("photo.relink", &json!({"id": id.0, "path": new.to_string_lossy()})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().meta, before);
+}
+
 #[test]
 fn missing_files_are_found_and_relinked() {
     let dir = std::env::temp_dir().join(format!("lc-missing-{}", std::process::id()));

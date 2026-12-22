@@ -709,8 +709,20 @@ pub(crate) fn content_facts_op(
 
 /// Ops that fill a photo's empty camera fields (camera, lens, exposure, GPS, capture time) from a fresh probe.
 pub(crate) fn fill_missing_meta(id: lightcraft_catalog::PhotoId, ph: &lightcraft_catalog::Photo, info: &crate::media::ProbeInfo) -> Vec<Op> {
-    let (mut m, src) = (ph.meta.clone(), &info.meta);
-    let before = m.clone();
+    let mut m = ph.meta.clone();
+    fill_empty_meta(&mut m, &info.meta);
+    let mut ops = Vec::new();
+    if m != ph.meta {
+        ops.push(Op::SetMeta { id, meta: Box::new(m) });
+    }
+    if ph.captured.is_none() && info.captured.is_some() {
+        ops.push(Op::SetCaptured { id, captured: info.captured.clone() });
+    }
+    ops
+}
+
+/// Fills the empty camera fields of `m` (camera, lens, exposure, GPS, focus point) from `src`, a file's.
+pub(crate) fn fill_empty_meta(m: &mut lightcraft_catalog::Meta, src: &lightcraft_catalog::Meta) {
     if m.camera.is_empty() {
         m.camera = src.camera.clone();
     }
@@ -727,7 +739,7 @@ pub(crate) fn fill_missing_meta(id: lightcraft_catalog::PhotoId, ph: &lightcraft
         m.shutter = src.shutter.clone();
         m.exposure_time = src.exposure_time;
     } else {
-        repair_legacy_shutter(&mut m, src);
+        repair_legacy_shutter(m, src);
     }
     m.focal_mm = m.focal_mm.or(src.focal_mm);
     m.aperture = m.aperture.or(src.aperture);
@@ -742,14 +754,6 @@ pub(crate) fn fill_missing_meta(id: lightcraft_catalog::PhotoId, ph: &lightcraft
     if m.focus.is_none() {
         m.focus = src.focus.clone();
     }
-    let mut ops = Vec::new();
-    if m != before {
-        ops.push(Op::SetMeta { id, meta: Box::new(m) });
-    }
-    if ph.captured.is_none() && info.captured.is_some() {
-        ops.push(Op::SetCaptured { id, captured: info.captured.clone() });
-    }
-    ops
 }
 
 /// A change to a metadata field the decode of the file may read (what the cached decode of a photo was made with).
