@@ -2,6 +2,7 @@
 
 mod views;
 
+use craft::theme::TypeRole;
 use egui::{Color32, Rect, pos2, vec2};
 
 use crate::LightcraftApp;
@@ -126,7 +127,9 @@ fn body(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let t = crate::theme::Tokens::get(ui.ctx());
     let widest = choices
         .iter()
-        .map(|(label, _)| ui.painter().layout_no_wrap(crate::i18n::tr(label).to_owned(), t.semibold(11.5), t.text).size().x)
+        .map(|(label, _)| {
+            ui.painter().layout_no_wrap(crate::i18n::tr(label).to_owned(), crate::theme::Tokens::role(ui, TypeRole::Label), t.text).size().x
+        })
         .fold(0.0, f32::max)
         + 2.0 * ui.spacing().button_padding.x;
     let per_row = if ui.available_width() >= 4.0 * widest {
@@ -167,7 +170,7 @@ fn loupe(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let t = crate::theme::Tokens::get(ui.ctx());
     let width = ui.available_width() / MODES.len() as f32;
     let fits = MODES.iter().all(|(label, _)| {
-        let text = ui.painter().layout_no_wrap(tr(label).to_string(), t.semibold(11.5), t.text);
+        let text = ui.painter().layout_no_wrap(tr(label).to_string(), crate::widgets::text_button_font(ui), t.text);
         text.size().x + ui.spacing().button_padding.x * 2.0 <= width
     });
     let per_row = if fits { MODES.len() } else { 1 };
@@ -219,6 +222,7 @@ fn fit_photo(app: &mut LightcraftApp, ui: &egui::Ui, id: PhotoId, area: Rect, sl
         let priority = if matches!(slot, Slot::SecondTile(_)) { 60 } else { 95 };
         app.renderer.request(slot, job, priority);
     }
+    app.renderer.thumb_asked(id);
     let mine = |s: Slot| app.renderer.textures.get(&s).filter(|t| t.photo == id);
     // Main can be explicitly zoomed while this automatic Fit view is open. Do not borrow
     // its nearest sampler: use the smooth thumbnail until this window's render is ready.

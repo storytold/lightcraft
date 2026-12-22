@@ -10,6 +10,7 @@ pub enum StartupView {
     /// Whatever was showing at quit.
     #[default]
     Last,
+    /// The grid last on show (Photo Grid or Square Grid).
     Grid,
     Detail,
 }
@@ -168,6 +169,12 @@ pub struct AppSettings {
     /// values the selected photos share and marks each field where they differ (Selected Photos),
     /// false shows the active photo's values (Target Photo) (`view.infoSelectedPhotos`).
     pub info_selected_photos: bool,
+    /// Settings ▸ Missing photos: after a Lightroom catalog import, the originals it couldn't find are looked for at
+    /// the same path on the other drives (`file.findMissingOnOtherDrives`).
+    pub missing_other_drives_auto: bool,
+    /// Settings ▸ Missing photos: that search also compares a found file's whole content with the hash the library
+    /// knows (reads the whole file; off: the size and the capture time decide).
+    pub missing_other_drives_hash: bool,
     /// Filmstrip: file names and formats. On shows them above every thumbnail; off (the default) shows them
     /// only on the thumbnail under the pointer or with the keyboard focus.
     pub film_names: bool,
@@ -176,7 +183,8 @@ pub struct AppSettings {
     /// Grid: when to show the rating / flag / edited badges.
     pub grid_badges: GridBadges,
     /// View ▸ Loupe Overlay ▸ View Options… ▸ Show message when loading or rendering photos: the loupe says
-    /// "Rendering…" while the photo it shows is not the finished render.
+    /// "Rendering…" while the photo it shows is not the finished render: the pill over a stand-in or an earlier
+    /// render after half a second, the centred text over an empty canvas at once; off, both only after 3 s.
     pub loupe_messages: bool,
     /// Settings ▸ Performance ▸ Prepare photos in the background, app-wide (a library may keep its
     /// own in its `prefs.json`): handed to the session at launch and kept in step with it. Read
@@ -278,6 +286,8 @@ impl Default for AppSettings {
             memory_mb: 0,
             hot_pixel_limit: HOT_PIXEL_LIMIT_DEFAULT,
             info_selected_photos: true,
+            missing_other_drives_auto: true,
+            missing_other_drives_hash: true,
             film_names: false,
             film_badges: true,
             grid_badges: GridBadges::Auto,
@@ -455,9 +465,24 @@ impl AppSettings {
         wanted.min(native_long_edge.max(8)).min(WINDOW_FRAME_CEILING)
     }
 
-    /// The edge Build Standard-Sized Previews uses.
+    /// The edge standard previews have without a loupe: the chosen limit, else the standard size.
+    /// (Build Standard-Sized Previews uses [`Self::standard_build_edge`].)
     pub fn standard_preview_edge(&self) -> u32 {
         if self.preview_limit == 0 { STANDARD_PREVIEW_EDGE } else { self.preview_limit }
+    }
+
+    /// The long edge standard previews are built at, by Build Standard-Sized Previews and by the
+    /// background preparation alike: a chosen limit as is; on Automatic the standard size, or the
+    /// loupe's size on this screen (`loupe_edge`, 0: no loupe drawn yet) when that is bigger,
+    /// capped at 8192 px. The size is the same with or without a loupe drawn only up to 2560 px;
+    /// above that it follows the loupe. A build skips the previews an earlier one made at that
+    /// size (#3947).
+    pub fn standard_build_edge(&self, loupe_edge: usize) -> u32 {
+        if self.preview_limit != 0 {
+            return self.preview_limit;
+        }
+        let loupe = u32::try_from(loupe_edge.min(8192)).unwrap_or(8192);
+        STANDARD_PREVIEW_EDGE.max(loupe)
     }
 }
 

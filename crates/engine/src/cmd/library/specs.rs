@@ -1,9 +1,10 @@
 use super::filters::{covers_other_disks, merge_rules, view_rules};
 use super::gps::parse_gps;
-use super::import::{import_batch_done, import_params, list_auto_import_folder};
+use super::import::{import_batch_done, import_params, list_auto_import_folder, missing_date, organization};
 use super::selection::{
-    album_param, album_targets, album_targets_or_err, change_flag, change_rating, cull, flip, for_targets, has_library, mark_deleted,
-    opt_album_param, rotate, row_step, select_after_deletion, select_by, step, strs,
+    album_param, album_targets, album_targets_or_err, change_flag, change_rating, cull, custom_album, flip, for_targets, has_library,
+    in_custom_album, mark_deleted, move_before, move_step, opt_album_param, order_ids, rotate, row_step, select_after_deletion, select_by,
+    set_custom_order, shown_order, step, strs,
 };
 use super::{
     Album, AlbumId, ColorLabel, CommandSpec, CopyrightStatus, Filter, Flag, GroupBy, LibrarySource, Op, PhotoId, Result, Selection, Session, Sort,
@@ -254,6 +255,11 @@ pub fn specs() -> Vec<CommandSpec> {
                 if let Some(problems) = f.rule_set.as_ref().filter(|_| sets_rules).map(|rs| rs.check(&s.catalog)).filter(|p| !p.is_empty()) {
                     return Err(bad("library.filter", problems.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")));
                 }
+                // an album this call names is one the library has (one named before and since
+                // deleted is let go of, `Session::reconcile_view`)
+                if p.get("album").is_some_and(|a| !a.is_null()) && f.album.is_some_and(|a| s.catalog.album(a).is_none()) {
+                    return Err(bad("library.filter", "no such album"));
+                }
                 s.filter = f;
                 s.shelved_filter = None;
                 Ok(json!({"count": s.visible().len()}))
@@ -415,7 +421,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Sort",
             ["View", "Sort"],
             None,
-            "{key?: captureDate|importDate|editDate|fileName|rating|flag|fileSize|random, ascending?: bool (flag: descending puts picks first, then unflagged, then rejected), group?: auto|none|day|month|year, seed?: u64 (the shuffle `random` gives)}",
+            "{key?: captureDate|importDate|editDate|fileName|rating|flag|fileSize|random|custom (Custom Order: a regular album's order set by hand), ascending?: bool (flag: descending puts picks first, then unflagged, then rejected), group?: auto|none|day|month|year, seed?: u64 (the shuffle `random` gives)}",
             always,
             |s, p| {
                 let key: SortKey = match p.get("key") {
@@ -428,11 +434,30 @@ pub fn specs() -> Vec<CommandSpec> {
                 };
                 let mut seed = seed_param(p, "library.sort", s.sort.seed)?;
                 let explicit = p.get("seed").is_some_and(|v| !v.is_null());
+                let mut ascending = bool_or(p, "ascending", s.sort.ascending);
+                // asked for by name, Custom Order needs a regular album shown, whatever the sort was
+                // (a direction change alone keeps a Custom Order left over from an album, as capture date)
+                if key == SortKey::Custom && p.get("key").is_some() {
+                    let Some(a) = custom_album(s) else {
+                        return Err(bad("library.sort", "Custom Order sorts a regular album: open one first"));
+                    };
+                    if s.sort.key != SortKey::Custom {
+                        // no order of its own yet: it starts from what is shown now
+                        // (nothing to save when that is the order it has anyway, an empty album too)
+                        if s.catalog.album(a).is_some_and(|al| al.photo_order.is_empty()) {
+                            let order = shown_order(s, a);
+                            if order != s.catalog.album_photo_order(a) {
+                                s.commit("Custom Order", Op::SetAlbumPhotoOrder { id: a, order })?;
+                            }
+                        }
+                        ascending = bool_or(p, "ascending", true);
+                    }
+                }
                 if key == SortKey::Random && s.sort.key != SortKey::Random && !explicit {
                     // switching to Random is a fresh shuffle, not whatever seed was left behind
                     seed = next_seed(seed, &(s.clock)());
                 }
-                s.sort = Sort { key, ascending: bool_or(p, "ascending", s.sort.ascending), group, seed };
+                s.sort = Sort { key, ascending, group, seed };
                 ok()
             }
         ),
@@ -501,7 +526,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     Some(g) => GroupBy::parse(g).ok_or_else(|| bad("library.groups", "by must be auto|none|day|month|year"))?,
                     None => s.sort.group,
                 };
-                let Some(key) = s.source.group_key(s.sort.key) else {
+                let Some(key) = s.source.group_key(s.view_sort().key) else {
                     return Ok(serde_json::json!([]));
                 };
                 let vis = s.visible_cloned();
@@ -973,6 +998,9 @@ pub fn specs() -> Vec<CommandSpec> {
                         p.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>())
                     };
                     let targets = s.targets(p)?;
+                    if targets.is_empty() {
+                        has_selection(s).map_err(|why| crate::EngineError::Disabled("photo.setMeta".into(), why))?;
+                    }
                     // GPS: "lat, lon" (decimal or 51°30'26"N 0°7'39"W), [lat, lon], or null / "" to clear
                     let gps: Option<Option<(f64, f64)>> = match p.get("gps") {
                         None => None,
@@ -1068,13 +1096,16 @@ pub fn specs() -> Vec<CommandSpec> {
                         ops.push(Op::SetMeta { id, meta: Box::new(m) });
                     }
                     let n = ops.len();
+                    if n == 0 {
+                        return Ok(json!({"changed": 0}));
+                    }
                     s.commit("Edit Info", Op::Batch { ops })?;
                     // marked once the commit landed (a refused one marks nothing)
                     s.own_gps(owned);
                     // keywords just added become the Recent Keywords set
                     let added: Vec<String> =
                         strs("addKeywords").unwrap_or_default().into_iter().chain(strs("keywords").unwrap_or_default()).collect();
-                    if n > 0 && !added.is_empty() {
+                    if !added.is_empty() {
                         crate::cmd::keywords::note_recent(s, &added);
                     }
                     Ok(json!({"changed": n}))
@@ -1087,7 +1118,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "New Album",
             ["File"],
             None,
-            "{name, parent?: folderId, folder?: bool, addSelected?: bool, ids?: photo ids (instead of the selection)} → {id, skipped} (skipped: Local photos of the selection, which albums can't hold)",
+            "{name, parent?: folderId, folder?: bool, addSelected?: bool (a collapsed stack brings all its photos), ids?: photo ids (instead of the selection, exactly these)} → {id, skipped} (skipped: Local photos of the selection, which albums can't hold)",
             always,
             |s, p| {
                 let name = str_param(p, "name").unwrap_or("Untitled Album").trim().to_string();
@@ -1101,17 +1132,81 @@ pub fn specs() -> Vec<CommandSpec> {
                 } else if let Some(ids) = crate::cmd::photo_ids(p, "album.create")? {
                     album_targets(s, ids)
                 } else if bool_or(p, "addSelected", false) {
-                    album_targets(s, s.selected())
+                    // in the order they are shown (a Custom Order or sort carries over), not selection order
+                    let (photos, skipped) = album_targets(s, s.selected_with_stacks());
+                    (s.in_shown_order(photos), skipped)
                 } else {
                     (vec![], 0)
                 };
                 let id = s.catalog.alloc_album_id();
                 let cover = photos.first().copied();
+                // a descending Custom Order is shown reversed: the new album keeps the shown order by saving it forward
+                let photo_order = if s.sort.key == SortKey::Custom && !s.sort.ascending && photos.len() > 1 {
+                    photos.iter().rev().copied().collect()
+                } else {
+                    vec![]
+                };
                 s.commit(
                     if folder { "New Folder" } else { "New Album" },
-                    Op::AddAlbum { album: Album { id, name, parent, folder, photos, cover, smart: None, quick: false, order: None } },
+                    Op::AddAlbum { album: Album { id, name, parent, folder, photos, cover, smart: None, quick: false, order: None, photo_order } },
                 )?;
                 Ok(json!({"id": id.0, "skipped": skipped}))
+            }
+        ),
+        cmd!(
+            "album.duplicate",
+            "Duplicate Album",
+            [],
+            None,
+            "{id, name?} — a new regular album with the same photos and Custom Order (a second order of the same photos), in the same folder: right after it when the folder is ordered by hand, else where its name sorts → {id}",
+            always,
+            |s, p| {
+                const C: &str = "album.duplicate";
+                let id = p.get("id").and_then(Value::as_u64).map(AlbumId).ok_or_else(|| bad(C, "missing `id`"))?;
+                let a = s.catalog.album(id).cloned().ok_or_else(|| bad(C, format!("no album {}", id.0)))?;
+                if a.folder || a.smart.is_some() || a.quick {
+                    return Err(bad(C, "only a regular album can be duplicated"));
+                }
+                let name =
+                    str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| format!("{} copy", a.name));
+                let new = s.catalog.alloc_album_id();
+                let photo_order = s.catalog.album_photo_order(id);
+                // in a folder ordered by hand the copy takes the place right after the album, the later ones
+                // moving down one (listed by name, it goes where its name sorts)
+                let mut places = Vec::new();
+                let mut order = None;
+                if s.catalog.album_children_are_ordered(a.parent) {
+                    let mut siblings: Vec<AlbumId> = s.catalog.album_children(a.parent).iter().map(|x| x.id).collect();
+                    let at = siblings.iter().position(|x| *x == id).map_or(siblings.len(), |i| i + 1);
+                    siblings.insert(at, new);
+                    for (i, sib) in siblings.iter().enumerate() {
+                        let want = u32::try_from(i).ok();
+                        if *sib == new {
+                            order = want;
+                        } else if s.catalog.album(*sib).and_then(|x| x.order) != want {
+                            places.push(Op::SetAlbumOrder { id: *sib, order: want });
+                        }
+                    }
+                }
+                let album = Album {
+                    id: new,
+                    name,
+                    parent: a.parent,
+                    folder: false,
+                    photos: a.photos.clone(),
+                    cover: a.cover,
+                    smart: None,
+                    quick: false,
+                    order,
+                    photo_order,
+                };
+                let op = if places.is_empty() {
+                    Op::AddAlbum { album }
+                } else {
+                    Op::Batch { ops: std::iter::once(Op::AddAlbum { album }).chain(places).collect() }
+                };
+                s.commit("Duplicate Album", op)?;
+                Ok(json!({"id": new.0}))
             }
         ),
         cmd!(
@@ -1119,7 +1214,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "New Smart Album…",
             [],
             None,
-            "{name, rules?: partial Filter (rating, ratingOp, flag, flags, label, labels, unlabeled, kind, edited, virtualCopy?: bool (true: only virtual copies, false: only originals), keyword, camera, lens, dateFrom, dateTo, date, text, album, missing?: gps|keywords|title|caption|camera|lens|creator|copyright|rating|flag|label (only photos without a value for it), ruleSet: {match: all|any|none, rules: [{field, op, value} | {group: ruleSet}]} — see album.ruleFields), parent?: folderId} — without `rules`, saves the current view (source + filter)",
+            "{name, rules?: partial Filter (rating, ratingOp, flag, flags, label, labels, unlabeled, kind, edited, virtualCopy?: bool (true: only virtual copies, false: only originals), keyword, camera, lens, filmStock, filmCamera, filmLens (film notes; text also takes film:, filmcamera: and filmlens: tokens), dateFrom, dateTo, date, text, album, missing?: gps|keywords|title|caption|camera|lens|creator|copyright|rating|flag|label (only photos without a value for it), ruleSet: {match: all|any|none, rules: [{field, op, value} | {group: ruleSet}]} — see album.ruleFields), parent?: folderId} — without `rules`, saves the current view (source + filter)",
             always,
             |s, p| {
                 let name = str_param(p, "name").unwrap_or("Smart Album").trim().to_string();
@@ -1202,9 +1297,10 @@ pub fn specs() -> Vec<CommandSpec> {
                         r.library_folder = folder;
                     }
                     // nor one for the album or folder of albums a saved view is limited to
-                    // (`album: null` drops it)
+                    // (`album: null` drops it). One that is gone is let go of: this is where
+                    // the mark on such an album sends the person
                     if replace && p.get("rules").and_then(|r| r.get("album")).is_none() {
-                        r.album = album;
+                        r.album = album.filter(|a| s.catalog.album(*a).is_some());
                     }
                     // Keep a saved missing field unless the editor explicitly
                     // removes it with `missing: null`.
@@ -1291,10 +1387,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     (1, false) => "Delete Album".to_string(),
                     (n, _) => format!("Delete {n} Albums"),
                 };
+                // a deleted album that was being shown gives way to All Photos, as after any
+                // other way it goes (`Session::reconcile_view`)
                 s.commit(&label, Op::Batch { ops })?;
-                if matches!(s.source, LibrarySource::Album(current) if removed.contains(&current)) {
-                    s.source = LibrarySource::All;
-                }
                 if several { Ok(json!({"deleted": ids.len()})) } else { ok() }
             }
         ),
@@ -1366,6 +1461,83 @@ pub fn specs() -> Vec<CommandSpec> {
             }
         ),
         cmd!(
+            "album.orderPhotos",
+            "Move in Custom Order",
+            [],
+            None,
+            "{album?: albumId (default: the album shown), ids: [photoIds], before?: photoId (default: to the end)} — moves the photos, in their current order, to just left of `before` in the grid, or to the end of the grid (the right end) without it; when the album is shown in a descending Custom Order, left is later in the saved order, which is saved reversed; `before` a photo of an expanded stack other than the first one the grid shows lands after the stack; sorts the view by Custom Order → {order}",
+            always,
+            |s, p| {
+                const C: &str = "album.orderPhotos";
+                let a = match opt_album_param(p, "album", C)? {
+                    Some(a) => a,
+                    None => custom_album(s).ok_or_else(|| bad(C, "missing `album` (no album is shown)"))?,
+                };
+                if !s.catalog.has_custom_order(a) {
+                    return Err(bad(C, "only regular albums have a custom order"));
+                }
+                let moved = order_ids(s, a, p, C)?;
+                if moved.is_empty() {
+                    return Err(bad(C, "missing `ids`"));
+                }
+                let before = match p.get("before") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => {
+                        let b = v.as_u64().map(PhotoId).ok_or_else(|| bad(C, "`before` must be a photo id or null"))?;
+                        if !s.catalog.album(a).is_some_and(|al| al.photos.contains(&b)) {
+                            return Err(bad(C, format!("photo {} is not in the album", b.0)));
+                        }
+                        Some(b)
+                    }
+                };
+                // `before` means "left of it in the grid" (see `move_before`)
+                move_before(s, a, &moved, before, "Move in Custom Order")
+            }
+        ),
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "album.moveEarlier",
+                "Move Earlier in Album",
+                ["View", "Sort"],
+                Some("Cmd+Shift+Left"),
+                "{ids?} — the selected photos (or `ids`) one place earlier in the shown album's Custom Order, as the grid shows it; photos that weren't side by side end up together; a photo that isn't in the album is an error; sorts the view by Custom Order when something moves → {order, moved: false when they were already first, and nothing changes}",
+                in_custom_album,
+                |s, p| move_step(s, p, false)
+            )
+        },
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "album.moveLater",
+                "Move Later in Album",
+                ["View", "Sort"],
+                Some("Cmd+Shift+Right"),
+                "{ids?} — the selected photos (or `ids`) one place later in the shown album's Custom Order, as the grid shows it; photos that weren't side by side end up together; a photo that isn't in the album is an error; sorts the view by Custom Order when something moves → {order, moved: false when they were already last, and nothing changes}",
+                in_custom_album,
+                |s, p| move_step(s, p, true)
+            )
+        },
+        cmd!(
+            "album.setPhotoOrder",
+            "Set Custom Order",
+            [],
+            None,
+            "{album: albumId, ids: [photoIds]} — the album's Custom Order (repeats ignored; members not listed follow in their current order) → {order}",
+            always,
+            |s, p| {
+                const C: &str = "album.setPhotoOrder";
+                let a = album_param(p, "album", C)?;
+                if !s.catalog.has_custom_order(a) {
+                    return Err(bad(C, "only regular albums have a custom order"));
+                }
+                let mut order = order_ids(s, a, p, C)?;
+                let listed: std::collections::HashSet<PhotoId> = order.iter().copied().collect();
+                order.extend(s.catalog.album_photo_order(a).into_iter().filter(|x| !listed.contains(x)));
+                set_custom_order(s, a, order, "Set Custom Order")
+            }
+        ),
+        cmd!(
             "album.sort",
             "Sort Albums by Name",
             [],
@@ -1396,17 +1568,23 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Add to Album",
                 ["Photo"],
                 None,
-                "{id: albumId, ids?: [photoIds]} (default: selection) → {added, skipped}; Local photos are skipped (albums hold library photos), only Local ones is an error; ids the library doesn't have are dropped; nothing new to add changes nothing (no undo step)",
+                "{id: albumId, ids?: [photoIds]} (default: selection, where a collapsed stack brings all its photos) → {added, skipped}; Local photos are skipped (albums hold library photos), only Local ones is an error; ids the library doesn't have are dropped; nothing new to add changes nothing (no undo step)",
                 has_library_selection,
                 |s, p| {
                     crate::cmd::enabled_unless_ids(s, p, "album.addPhotos", has_library_selection)?;
                     let id = album_param(p, "id", "album.addPhotos")?;
-                    let targets = crate::cmd::photo_ids(p, "album.addPhotos")?.unwrap_or_else(|| s.selected());
+                    // a collapsed stack in the selection is all its photos: else the album would show the stack
+                    // with only its top photo in it (issue #4977)
+                    let targets = crate::cmd::photo_ids(p, "album.addPhotos")?.unwrap_or_else(|| s.selected_with_stacks());
                     let al = s.catalog.album(id).ok_or_else(|| bad("album.addPhotos", "no such album"))?;
                     if al.is_smart() || al.folder {
                         return Err(bad("album.addPhotos", "smart albums and folders can't hold photos"));
                     }
                     let (targets, skipped) = album_targets_or_err(s, "album.addPhotos", targets)?;
+                    // nothing left to add: the album is unchanged, so no undo step
+                    if targets.is_empty() {
+                        return Ok(json!({"added": 0, "skipped": skipped}));
+                    }
                     let mut photos = al.photos.clone();
                     let before = photos.len();
                     // looked up, not searched for: adding thousands to a big album stays linear
@@ -1435,14 +1613,14 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Add to Target Album",
                 [],
                 None,
-                "{ids?} — B: adds the photos to the target album (the Quick Collection unless one is set), or removes them when they're all in it → {album, added, toggled, skipped}; Local photos are skipped, ids the library doesn't have are dropped (none left: nothing changes and `added` is null)",
+                "{ids?} (default: selection, where a collapsed stack brings all its photos) — B: adds the photos to the target album (the Quick Collection unless one is set), or removes them when they're all in it → {album, added, toggled, skipped}; Local photos are skipped, ids the library doesn't have are dropped (none left: nothing changes and `added` is null)",
                 has_library_selection,
                 |s, p| {
                     crate::cmd::enabled_unless_ids(s, p, "album.toggleTarget", has_library_selection)?;
                     let targets = album_targets_or_err(
                         s,
                         "album.toggleTarget",
-                        crate::cmd::photo_ids(p, "album.toggleTarget")?.unwrap_or_else(|| s.selected()),
+                        crate::cmd::photo_ids(p, "album.toggleTarget")?.unwrap_or_else(|| s.selected_with_stacks()),
                     )?;
                     let (targets, skipped) = targets;
                     // nothing left to toggle (every id named is gone): no album is made or changed
@@ -1517,9 +1695,16 @@ pub fn specs() -> Vec<CommandSpec> {
             "Auto Import Settings",
             [],
             None,
-            "{folder?: path | null (off), copy?: bool (copy into the library's Originals, else add in place), album?: name | null} — a watched folder whose new photos are added as they arrive (library.autoImportScan; the app scans every few seconds) → the settings",
+            "{folder?: path | null (off), copy?: bool (copy into the library's Originals, else add in place), organize?: date | month | yearMonth | flat | a folder template as for library.import (except {event}), missingDate?: file | unknown | zero, album?: name | null} — a watched folder whose new photos are added as they arrive. Date presets support linked calendar folders. Custom templates must stay within the resolved Originals folder (library.autoImportScan; the app scans every few seconds) → the settings",
             always,
             |s, p| {
+                if let crate::import::Organize::Template(t) = organization("library.autoImport", p)?
+                    && crate::import::uses_event(&t)
+                {
+                    return Err(bad("library.autoImport", "the {event} tag requires a manual import"));
+                }
+                let missing = missing_date("library.autoImport", p)?;
+                let before = s.import_defaults.clone();
                 if let Some(f) = p.get("folder") {
                     s.import_defaults.auto_folder = match f.as_str().map(str::trim).filter(|f| !f.is_empty()) {
                         Some(f) if std::path::Path::new(f).is_dir() || cfg!(target_arch = "wasm32") => Some(f.to_string()),
@@ -1530,12 +1715,19 @@ pub fn specs() -> Vec<CommandSpec> {
                 if let Some(c) = p.get("copy").and_then(Value::as_bool) {
                     s.import_defaults.auto_copy = c;
                 }
+                if p.get("organize").is_some() {
+                    s.import_defaults.auto_organize = str_param(p, "organize").map(str::to_owned);
+                }
+                if p.get("missingDate").is_some() {
+                    s.import_defaults.auto_missing_date = missing;
+                }
                 if let Some(a) = p.get("album") {
                     s.import_defaults.auto_album = a.as_str().map(str::trim).filter(|a| !a.is_empty()).map(str::to_string);
                 }
-                s.save_prefs()?;
+                s.save_prefs_or_undo(|s| s.import_defaults = before)?;
                 let d = &s.import_defaults;
-                Ok(json!({"folder": d.auto_folder, "copy": d.auto_copy, "album": d.auto_album}))
+                Ok(json!({"folder": d.auto_folder, "copy": d.auto_copy, "album": d.auto_album,
+                          "organize": d.auto_organize.as_deref().unwrap_or("date"), "missingDate": d.auto_missing_date}))
             }
         ),
         cmd!(
@@ -1543,7 +1735,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Auto Import Now",
             [],
             None,
-            "{listing?: [[path, size]] (the folder as listed by the caller, e.g. on a worker thread), start?: bool (false: return the `library.import` params as `import` instead of importing)} — add the watched folder's new photos (files the library doesn't have yet; partial / still-copying files wait for the next scan) → {imported, folder, warnings?: [{path, code, profile?, mode?, fields?}], import?}",
+            "{listing?: [[path, size]] (the folder as listed by the caller, e.g. on a worker thread), start?: bool (false: return `import` to pass unchanged to `library.import` in this session, including the watchBatch reservation for copies)} — add the watched folder's new photos (partial files wait, failed copies can be retried) → {imported, folder, failed?: [[path, error]], warnings?: [{path, code, profile?, mode?, fields?}], import?}",
             always,
             |s, p| {
                 let Some(folder) = s.import_defaults.auto_folder.clone() else { return Ok(json!({"imported": [], "folder": null})) };
@@ -1563,10 +1755,10 @@ pub fn specs() -> Vec<CommandSpec> {
                 };
                 let mut fresh = Vec::new();
                 for (ps, size) in listing {
-                    if known.contains(&ps) {
+                    if known.contains(&ps) || s.watched_copies.pending(&ps) {
                         continue;
                     }
-                    // each file is tried once (a non-photo isn't retried every scan)
+                    // A completed or deliberately skipped file is not tried again.
                     if s.auto_import_seen.get(&ps) == Some(&u64::MAX) {
                         continue;
                     }
@@ -1582,6 +1774,13 @@ pub fn specs() -> Vec<CommandSpec> {
                 // a photo deleted from the library doesn't come back on its own because its file
                 // is still in the watched folder (a copy's source is not a known path)
                 let mut params = json!({"paths": fresh, "mode": mode, "onDeleted": "skip"});
+                if s.import_defaults.auto_copy {
+                    params["watchBatch"] = json!(s.watched_copies.reserve(&fresh));
+                    if let Some(organize) = &s.import_defaults.auto_organize {
+                        params["organize"] = json!(organize);
+                    }
+                    params["missingDate"] = json!(s.import_defaults.auto_missing_date);
+                }
                 if let Some(a) = s.import_defaults.auto_album.clone() {
                     match s.catalog.albums().find(|al| al.name.eq_ignore_ascii_case(&a) && !al.folder && !al.is_smart()) {
                         Some(al) => params["album"] = json!(al.id.0),
@@ -1589,17 +1788,25 @@ pub fn specs() -> Vec<CommandSpec> {
                     }
                 }
                 for f in &fresh {
-                    s.auto_import_seen.insert(f.clone(), u64::MAX);
+                    // A copy becomes final only after commit_prepared handles it.
+                    // Keep the stable size until then, including for worker imports.
+                    if !s.import_defaults.auto_copy || !crate::import::is_supported(std::path::Path::new(f)) {
+                        s.auto_import_seen.insert(f.clone(), u64::MAX);
+                    }
                 }
                 if p.get("start").and_then(Value::as_bool) == Some(false) {
                     // the caller imports them (the app: on a worker thread)
                     return Ok(json!({"imported": [], "folder": folder, "import": params}));
                 }
                 let sel = s.selection.clone();
-                let r = s.execute("library.import", &params)?;
+                let r = s.execute("library.import", &params);
                 // arriving photos don't take over the selection
                 s.selection = sel;
+                let r = r?;
                 let mut result = json!({"imported": r["imported"], "folder": folder});
+                if r["failed"].as_array().is_some_and(|files| !files.is_empty()) {
+                    result["failed"] = r["failed"].clone();
+                }
                 if let Some(warnings) = r.get("warnings") {
                     result["warnings"] = warnings.clone();
                 }
@@ -1675,7 +1882,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Review Import",
             [],
             None,
-            "{paths: [file or folder (recursive)]} → {candidates: [{path, name, format, kind, width, height, fileSize, captured, duplicate?: path|content, existing?, error?, previewOnly?: why a raw can only be shown from its embedded preview}], duplicates, scanned, scanLimited: bool (the folder walk stopped at its scan limit: there may be more photos), skipped: {unreadable (folders that could not be listed), unsupported (files in the folders that are not a supported photo type, XMP sidecars not counted; a file named in paths is always tried)}} — nothing is added. Folder scans skip the library's managed folders; explicitly selected files are still attempted.",
+            "{paths: [file or folder (recursive)]} → {candidates: [{path, name, format, kind, width, height, fileSize, captured, duplicate?: path|content, existing?, restoreRefused?: why restoring the deleted photo at this path would fail (its file is not the recorded one; importing the file as new is not affected), error?, previewOnly?: why a raw can only be shown from its embedded preview}], duplicates, scanned, scanLimited: bool (the folder walk stopped at its scan limit: there may be more photos), skipped: {unreadable (folders that could not be listed), inaccessible? (links whose target metadata could not be read, excluding missing targets; they are still tried and reported as failed; omitted when zero), unsupported (files in the folders that are not a supported photo type, XMP sidecars not counted; a file named in paths is always tried)}} — nothing is added. Folder scans skip the library's managed folders; explicitly selected files are still attempted.",
             always,
             |s, p| {
                 let paths = strs(p, "paths");
@@ -1684,12 +1891,13 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 let out = crate::import::scan_report(s, &paths);
                 let dups = out.candidates.iter().filter(|c| c.duplicate.is_some()).count();
+                let skipped = crate::import::Skipped { unreadable: out.unreadable, unsupported: out.unsupported, inaccessible: out.inaccessible };
                 Ok(json!({
                     "scanned": out.candidates.len(),
                     "duplicates": dups,
                     "candidates": out.candidates,
                     "scanLimited": out.truncated,
-                    "skipped": {"unreadable": out.unreadable, "unsupported": out.unsupported},
+                    "skipped": skipped,
                 }))
             }
         ),
@@ -1698,16 +1906,26 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Photos",
             ["File"],
             Some("Cmd+Shift+I"),
-            "{paths: [file or folder (recursive)], mode?: add|copy|move (add = reference the files in place; copy = into the library's Originals/YYYY/YYYY-MM-DD/; move = as copy, then each original and its XMP sidecars are removed from the source — only after the copy is verified (a hard link on the same volume, else copied, synced and compared byte for byte) and its catalog record is saved; failed, duplicate and unchecked files keep their sources; a taken name gets -1, -2…; undo removes the photos from the library but leaves the files at the destination), destination?: folder for copies / moves, organize?: date (YYYY/YYYY-MM-DD) | month (YYYY/YYYY-MM) | flat | a folder template, e.g. `{date:%Y}/{date:%Y%m%d}` → 2026/20260114 (the template's `/` make the folders, each level expanded with the rename tokens and made a safe folder name: never outside the destination; must be relative, no `..`; a level with missing metadata is `unknown`) — dated by capture time, else the import time, rename?: file-name template for copies, original extension added (tokens: {name} {num} {seq} {seq:N} {date} {date:%Y%m%d} {folder} {camera} {lens} {iso} {rating} {title} {creator} {ext}; photo.renameTokens explains each; blank = keep names), renameStart?: 1 (must fit this platform; later files are reported failed if the sequence runs out), metadataPreset?: name, dng?: bool (copy raws as DNG; copy only), backup?: folder (copy or move: each file the import copies or moves is also copied here, under the same folders and name as in the destination — a mirror of it — and verified like the main copy; a bad backup copy is removed and reported, a different file already at its place is left alone and reported; must be outside the destination and not contain it; a move keeps the original of a photo with no backup copy), local?: bool (browsing: the photos stay out of the library, like library.browse; not with move), album?: albumId, albumName?: new album, preset?: presetId, recipe?: [{id: a plain develop control (develop.controls; no white balance, geometry or crop), value}] (a batch-edit recipe: each control is set to its value, clamped to the control's range, on every photo this import adds, after its sidecar, camera default and preset, as one extra History step named Import adjustments; a photo the library already has — a duplicate, one restored from Recently Deleted, one joined from a browsed folder — is not changed; a control a recipe may not name is refused before anything is imported; preset.saveRecipe keeps a recipe for reuse), keywords?: [..], onDeleted?: restore|skip|fresh (a file that is in Recently Deleted: restore (default) = bring the photo back with its edits — relinked to the file when its own is gone, skip = leave it there and say so, fresh = delete the trashed record and import the file as new)} → {imported, duplicates: [{path, existing, reason, existingDeleted?}], restored?: [photoId], failed, skipped: {unreadable, unsupported} (what the folder walk left out, as library.importPreview counts it; a file named in paths is always tried, so it is never counted here), warnings?: [{path, code: cameraProfile|uprightGeometry|unmappedXmp|skippedXmpMetadata, profile?, mode?: off|auto|level|vertical|full|guided|unknown, fields?}], moved?: [{from, to, sidecars?}], kept?: [{path, reason}] (move: sources left in place and why), backups?: [{path, to}] (backup: the copy in the destination and its backup), backupFailed?: [{path, reason}] (backup: imported photos with no backup copy, and why), album?}. Folder scans skip the library's managed folders; explicitly selected files are still attempted.",
+            "{paths: [file or folder (recursive)], mode?: add|copy|move (add = reference the files in place; copy = into the library's Originals/YYYY/YYYY-MM-DD/; move = as copy, then each original and its XMP sidecars are removed from the source — only after the copy is verified (a hard link on the same volume, else copied, synced and compared byte for byte) and its catalog record is saved; failed, duplicate and unchecked files keep their sources; a taken name gets -1, -2…; undo removes the photos from the library but leaves the files at the destination), destination?: folder for copies / moves, organize?: date (YYYY/YYYY-MM-DD) | month (YYYY/YYYY-MM) | yearMonth (YYYY-MM) | flat | a folder template, e.g. `{date:%Y}/{date:%Y%m%d}` → 2026/20260114 (the template's `/` make the folders, each level expanded with the rename tokens and made a safe folder name: never outside the destination; must be relative, no `..`; a level with missing metadata is `unknown`) — missingDate?: file (default, use file date then import date when no capture date is available) | unknown (Unknown Date folder) | zero (0000-00 folder). Flat ignores this setting. The catalog and file names keep their dates, rename?: file-name template for copies, original extension added (tokens: {name} {num} {seq} {seq:N} {date} {date:%Y%m%d} {folder} {camera} {lens} {iso} {rating} {title} {creator} {ext}; photo.renameTokens explains shared tags. Import also supports {camera_serial_number} (camera body), {camera_make}, {lens_make} and {event} in both templates, e.g. {camera_serial_number}_{date:%Y%m%d%H%M%S}_{num}. Missing metadata leaves an empty gap. Blank = keep names), event?: text for this import only (required when organize or rename uses {event}, for example organize = {date:%Y}/{event} and rename = {event}-{seq:3}. Its text cannot add path levels or tags), renameStart?: 1 (must fit this platform; later files are reported failed if the sequence runs out), metadataPreset?: name, dng?: bool (copy raws as DNG; copy only), backup?: folder (copy or move: each file the import copies or moves is also copied here, under the same folders and name as in the destination — a mirror of it — and verified like the main copy; a bad backup copy is removed and reported, a different file already at its place is left alone and reported; must be outside the destination and not contain it; a move keeps the original of a photo with no backup copy), local?: bool (browsing: the photos stay out of the library, like library.browse; not with move), album?: albumId, albumName?: new album, preset?: presetId, recipe?: [{id: a plain develop control (develop.controls; no white balance, geometry or crop), value}] (a batch-edit recipe: each control is set to its value, clamped to the control's range, on every photo this import adds, after its sidecar, camera default and preset, as one extra History step named Import adjustments; a photo the library already has — a duplicate, one restored from Recently Deleted, one joined from a browsed folder — is not changed; a control a recipe may not name is refused before anything is imported; preset.saveRecipe keeps a recipe for reuse), keywords?: [..], onDeleted?: restore|skip|fresh (a file that is in Recently Deleted: restore (default) = bring the photo back with its edits — relinked to the file when its own is gone, skip = leave it there and say so, fresh = delete the trashed record and import the file as new)} → {imported, duplicates: [{path, existing, reason, existingDeleted?}], restored?: [photoId], failed, skipped: {unreadable, unsupported, inaccessible?} (what the folder walk left out, as library.importPreview counts it; a file named in paths is always tried, so it is never counted here), warnings?: [{path, code: cameraProfile|uprightGeometry|unmappedXmp|skippedXmpMetadata, profile?, mode?: off|auto|level|vertical|full|guided|unknown, fields?}], moved?: [{from, to, sidecars?}], kept?: [{path, reason}] (move: sources left in place and why), backups?: [{path, to}] (backup: the copy in the destination and its backup), backupFailed?: [{path, reason}] (backup: imported photos with no backup copy, and why), notMeasured?: [{id, reason}] (imported photos whose settings convert a negative and have no measurement of the scan, and why: the film preset's levels apply), album?}. Folder scans skip the library's managed folders; explicitly selected files are still attempted.",
             always,
             |s, p| {
-                let req = import_params(s, p)?;
+                let req = import_params(s, p).inspect_err(|_| {
+                    // A deferred command can become invalid before it runs
+                    // (for example its album was deleted). Release only the
+                    // reservation that still belongs to this handoff.
+                    if let Some(id) = p["watchBatch"].as_u64()
+                        && s.watched_copies.batch(id, &strs(p, "paths")).is_some()
+                    {
+                        s.finish_auto_import(Some(id));
+                    }
+                })?;
                 if req.paths.is_empty() {
                     return Err(bad("library.import", "no paths"));
                 }
                 let undo0 = s.undo.len();
-                let report = crate::import::import_with(s, &req.paths, &req.opts)?;
-                let report = import_batch_done(s, report, req.album, req.album_name.as_deref())?;
+                let report = crate::import::import_with(s, &req.paths, &req.opts);
+                s.finish_auto_import(p["watchBatch"].as_u64());
+                let report = import_batch_done(s, report?, req.album, req.album_name.as_deref())?;
                 // one undo step for the whole import
                 let ids_of = |k: &str| -> Vec<u64> { report[k].as_array().map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default() };
                 let (imported, restored) = (ids_of("imported"), ids_of("restored"));
@@ -1784,6 +2002,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("library.clearPreviews", "Discard Preview Cache", ["File"], None, "{}", always, |s, _| {
             s.media.rendered.clear();
             s.media.clear_sources();
+            s.forget_preview_sizes();
             ok()
         }),
     ]

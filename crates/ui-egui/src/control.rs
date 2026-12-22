@@ -24,6 +24,63 @@ use crate::LightcraftApp;
 
 pub type ControlResponse = Value;
 
+/// Read and decode status-query files on a tracked worker, then reply on completion. The
+/// response belongs to the snapshotted library, never a different library opened meanwhile.
+fn smart_preview_status(app: &mut LightcraftApp, params: &Value, reply: Sender<Value>) -> Outcome {
+    const LABEL: &str = "Smart Preview Status";
+    let job = match lightcraft_engine::cmd::previews::smart_status_job(&app.session, params) {
+        Ok(job) => job,
+        Err(e) => return err(e.to_string()),
+    };
+    let library = app.session.library_generation();
+    let id = match app.session.targets(params) {
+        Ok(ids) => ids.first().copied(),
+        Err(e) => return err(e.to_string()),
+    };
+    let Some(id) = id else {
+        return err("photo.smartPreview: no photo");
+    };
+    // A disconnected client may retry while its previous probe of the same photo is still blocked;
+    // other photos start their own probes.
+    let key = (library, id);
+    let in_flight = app.tasks.smart_status.clone();
+    if !in_flight.lock().unwrap_or_else(|e| e.into_inner()).insert(key) {
+        return err("photo.smartPreview is already checking availability");
+    }
+    struct Release(
+        std::sync::Arc<std::sync::Mutex<std::collections::HashSet<(u64, lightcraft_catalog::PhotoId)>>>,
+        (u64, lightcraft_catalog::PhotoId),
+    );
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.1);
+        }
+    }
+    let release = Release(in_flight, key);
+    let started = crate::tasks::spawn(
+        app,
+        LABEL,
+        Some("smartPreviewStatus"),
+        move || lightcraft_engine::guard::catch(LABEL, job),
+        move |app, _, result| {
+            drop(release);
+            let response = if app.session.library_generation() != library {
+                failure("Smart Preview Status: another library was opened before the check ended")
+            } else {
+                match result {
+                    Ok(value) => success(value),
+                    Err(e) => failure(e),
+                }
+            };
+            let _ = reply.send(response);
+        },
+    );
+    match started {
+        Ok(()) => Outcome::Later,
+        Err(e) => err(e),
+    }
+}
+
 pub struct ControlRequest {
     pub method: String,
     pub params: Value,
@@ -136,6 +193,7 @@ pub fn inspect(app: &LightcraftApp, ctx: &egui::Context) -> Value {
         "selection": app.session.selection.ids.iter().map(|p| p.0).collect::<Vec<_>>(),
         "activeMask": app.session.active_mask,
         "widgetCount": app.widgets.len(),
+        "localExpansion": crate::panels::left::local_expansion_status(app, ctx),
         "perf": {"viewFollowed": app.session.view_followed, "viewWorkedOut": app.session.view_worked_out, "frameMs": app.perf.frame_ms, "logicMs": app.perf.logic_ms, "updateMs": app.perf.update_ms, "maxUpdateMs": app.perf.max_update_ms, "fps": app.perf.fps, "lastRenderMs": app.renderer.last_main_ms, "renderQueue": app.renderer.queued(), "rendersInFlight": app.renderer.in_flight(), "pendingSlots": app.renderer.pending_slots(), "mergeRunning": app.merge.busy(), "lastMerge": app.merge.last_result, "rendersDone": app.renderer.completed, "thumbTextures": app.renderer.thumb_textures(), "thumbsMade": app.renderer.thumbs_made, "variantTextures": app.renderer.variant_textures(), "gpu": (lightcraft_engine::gpu::ready() && lightcraft_engine::gpu::available()).then(lightcraft_engine::gpu::adapter_name).flatten(), "gpuReason": lightcraft_engine::gpu::unavailable_reason(), "gpuFallback": lightcraft_engine::gpu::last_fallback(), "gpuWindowDevice": lightcraft_engine::gpu::on_window_device(), "screenTextures": app.renderer.has_screen_textures(), "mainOnGpu": app.renderer.textures.get(&crate::render::Slot::Main).is_some_and(|t| t.native.is_some()), "loupeSteps": app.loupe_timing.to_json(), "previewCache": preview_cache_json(app)},
         "loupe": app.loupe_shown.map(|(p, src)| json!({
             "photo": p.0,
@@ -185,11 +243,12 @@ fn agents_json(_: &LightcraftApp) -> Value {
     Value::Null
 }
 
-/// Bytes held by the engine's caches and the renderer's (`ui.inspect` → `memory`).
+/// Bytes held by the engine's and renderer's caches, including the thumbnail eviction threshold.
 pub fn memory(app: &LightcraftApp) -> Value {
     let mut v = serde_json::to_value(app.session.memory_report()).unwrap_or_default();
     if let (Some(o), Value::Object(r)) = (v.as_object_mut(), app.renderer.memory()) {
         o.extend(r);
+        o.insert("thumbnails".into(), app.renderer.thumbnail_memory());
     }
     v
 }
@@ -388,6 +447,7 @@ fn dialog_stays_open<T>(app: &LightcraftApp, d: &crate::state::Dialog, r: &Resul
                     // a report that can't be written or opened keeps what was typed (#1128 review)
                     | crate::state::Dialog::ReportBug { .. }
                     | crate::state::Dialog::TextPrompt { .. }
+                    | crate::state::Dialog::PasteSettings { .. }
             )))
         || (r.is_ok() && crate::panels::dialogs::keeps_open(app, d))
         || (r.is_err() && crate::lightroom_destination::keeps_open_on_error(app, d))
@@ -409,6 +469,74 @@ fn ui_set_refusal(app: &LightcraftApp, u: &crate::UiState) -> Option<String> {
     None
 }
 
+/// Engine commands that look at every photo's file or the other drives run on a worker thread and are answered when
+/// done, not by holding this thread: `None` when `id` is not one of them (or is asked in a way that runs inline).
+fn on_worker(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, params: &Value, req: &ControlRequest) -> Option<Outcome> {
+    if id == "library.missing" {
+        // looks at every photo's file: on a worker thread, answered when it is done
+        let started = crate::missing_sweep::ask(app, req.reply.clone());
+        ctx.request_repaint();
+        return Some(started);
+    }
+    if id == "library.findMissing"
+        && !params.get("found").is_some_and(Value::is_array)
+        && let Some(folder) = params.get("folder").and_then(Value::as_str)
+    {
+        // checks every photo's file and walks `folder`: on a worker thread, answered when it is done
+        let started = crate::menus::find_missing_for_control(app, folder.to_string(), req.reply.clone());
+        ctx.request_repaint();
+        return Some(started);
+    }
+    if id == "library.findMissingOnOtherDrives" {
+        // probes every drive and reads the files it finds: on a worker thread, answered when it is done
+        let started = crate::menus::find_missing_on_other_drives_for_control(app, params, req.reply.clone());
+        ctx.request_repaint();
+        return Some(started);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if matches!(id, "library.inspectLightroom" | "library.importLightroom") && params.get("wait").and_then(Value::as_bool) == Some(true) {
+        // the task runs on a worker: answered when it is done, not by holding this thread
+        let started = crate::lightroom_import::ask(app, id, params, req.reply.clone());
+        ctx.request_repaint();
+        return Some(started);
+    }
+    if id == "library.findSimilar" {
+        // reads every photo: on a worker thread, answered when it is done
+        let started = crate::find_similar::ask(app, params, req.reply.clone());
+        ctx.request_repaint();
+        return Some(started);
+    }
+    None
+}
+
+/// Run the engine or UI command a request names, answering it at once or, for work that finishes on a worker
+/// thread, when that work ends.
+fn execute(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest) -> Outcome {
+    let (id, params) = match command_request(req) {
+        Ok(command) => command,
+        Err(why) => return err(why),
+    };
+    if let Some(started) = on_worker(app, ctx, id, &params, req) {
+        return started;
+    }
+    if id == "photo.smartPreview" {
+        let started = smart_preview_status(app, &params, req.reply.clone());
+        ctx.request_repaint();
+        return started;
+    }
+    // a Redo of Convert to DNG that must read the DNG again first is answered when the redo is done or refused,
+    // not with `pending` before the catalog has changed (the task that checks the DNG takes the reply)
+    if id == "edit.redo" {
+        app.tasks.reply_later = Some(req.reply.clone());
+    }
+    let r = app.run(id, params);
+    ctx.request_repaint();
+    if app.tasks.reply_later.take().is_none() && id == "edit.redo" && r.is_ok() {
+        return Outcome::Later;
+    }
+    wrap(r)
+}
+
 /// Dispatch one control request: run engine commands, list menus/widgets, inspect state, queue
 /// file drops and synthetic input, capture screenshots, or return an error for an unknown or
 /// invalid request. Requests that need fresh widget geometry are queued as `Outcome` values.
@@ -417,43 +545,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
     let s = |k: &str| p.get(k).and_then(Value::as_str);
     let f = |k: &str| p.get(k).and_then(Value::as_f64);
     match req.method.as_str() {
-        "engine.execute" | "ui.menu.invoke" | "command" | "engine.executeWithFileTypes" => {
-            let (id, params) = match command_request(req) {
-                Ok(command) => command,
-                Err(why) => return err(why),
-            };
-            if id == "library.missing" {
-                // looks at every photo's file: on a worker thread, answered when it is done
-                let started = crate::missing_sweep::ask(app, req.reply.clone());
-                ctx.request_repaint();
-                return started;
-            }
-            if id == "library.findMissing"
-                && !params.get("found").is_some_and(Value::is_array)
-                && let Some(folder) = params.get("folder").and_then(Value::as_str)
-            {
-                // checks every photo's file and walks `folder`: on a worker thread, answered when it is done
-                let started = crate::menus::find_missing_for_control(app, folder.to_string(), req.reply.clone());
-                ctx.request_repaint();
-                return started;
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            if matches!(id, "library.inspectLightroom" | "library.importLightroom") && params.get("wait").and_then(Value::as_bool) == Some(true) {
-                // the task runs on a worker: answered when it is done, not by holding this thread
-                let started = crate::lightroom_import::ask(app, id, &params, req.reply.clone());
-                ctx.request_repaint();
-                return started;
-            }
-            if id == "library.findSimilar" {
-                // reads every photo: on a worker thread, answered when it is done
-                let started = crate::find_similar::ask(app, &params, req.reply.clone());
-                ctx.request_repaint();
-                return started;
-            }
-            let r = app.run(id, params);
-            ctx.request_repaint();
-            wrap(r)
-        }
+        "engine.execute" | "ui.menu.invoke" | "command" | "engine.executeWithFileTypes" => execute(app, ctx, req),
         "engine.commands" => ok(all_commands(app)),
         "ui.menu.list" => ok(serde_json::to_value(crate::menus::menu_entries(app)).unwrap_or_default()),
         "ui.menu.tree" => {
@@ -508,8 +600,16 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
             };
             let mut v = serde_json::to_value(&app.ui).unwrap_or_default();
             lightcraft_develop::presets::deep_merge(&mut v, p);
+            // a language named here is a choice: it ends the sync with the system's, unless the same request turns it on
+            if p.get("language").is_some()
+                && p.get("followSystemLanguage").is_none()
+                && let Some(fields) = v.as_object_mut()
+            {
+                fields.remove("followSystemLanguage");
+            }
             match serde_json::from_value::<crate::UiState>(v) {
                 Ok(mut u) => {
+                    u.resolve_language();
                     if let Some(refused) = ui_set_refusal(app, &u) {
                         return err(refused);
                     }
@@ -540,6 +640,13 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                         ctx.request_repaint();
                         return err(e);
                     }
+                    if app.ui.crop_manual_open
+                        && !u.crop_manual_open
+                        && let Err(e) = app.finish_crop_manual_drag()
+                    {
+                        ctx.request_repaint();
+                        return err(e);
+                    }
                     u.toast = app.ui.toast.clone();
                     u.kept_wb_toast = app.ui.kept_wb_toast.clone();
                     u.keep_second_compare(&app.ui);
@@ -555,6 +662,16 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     u.right_shown_by_f8 = app.ui.right_shown_by_f8;
                     u.dialog = app.ui.dialog.clone();
                     u.status = app.ui.status.clone();
+                    // (session state: "said once per session" must survive a ui.set)
+                    u.legacy_sky_noticed = app.ui.legacy_sky_noticed;
+                    u.legacy_subject_noticed = app.ui.legacy_subject_noticed;
+                    // Lens lookups and the startup download check live only in the running session.
+                    u.lens_download_checked = app.ui.lens_download_checked;
+                    u.lens_refreshed = app.ui.lens_refreshed;
+                    u.lens_lookup_ids = std::mem::take(&mut app.ui.lens_lookup_ids);
+                    u.lens_lookup_committed_local = std::mem::take(&mut app.ui.lens_lookup_committed_local);
+                    u.lens_replacement_ids = std::mem::take(&mut app.ui.lens_replacement_ids);
+                    u.lens_lookup_library = app.ui.lens_lookup_library;
                     // the crop pan in progress or kept (runtime only, so a rebuild would drop it and
                     // the photo and frame would jump back)
                     u.crop_pan = app.ui.crop_pan;
@@ -563,6 +680,8 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     u.crop_pan_photo = app.ui.crop_pan_photo;
                     // the crop a Straighten drag began with: the drag's next step does not begin it again
                     u.crop_angle_from = app.ui.crop_angle_from;
+                    u.dragging_control = app.ui.dragging_control.take();
+                    u.dragging_interaction = app.ui.dragging_interaction.take();
                     u.keep_picked_aspect(&app.ui);
                     u.scope_region = app.ui.scope_region;
                     // the Map view's state that isn't saved (a copied position, Show Map approvals)
@@ -591,7 +710,10 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     (Ok(made), crate::state::Dialog::TextPrompt { .. }) => crate::dialogs::toast_created_folder(app, ctx, &d, made),
                     _ => {}
                 }
-                if dialog_stays_open(app, &d, &r) {
+                if dialog_stays_open(app, &d, &r)
+                    // a refused paste that opened the model download offer leaves that offer in place
+                    && !(matches!(d, crate::state::Dialog::PasteSettings { .. }) && app.ui.dialog.is_some())
+                {
                     app.ui.dialog = Some(d);
                 }
                 wrap(r)
@@ -1159,6 +1281,45 @@ fn preview_cache_json(app: &crate::LightcraftApp) -> serde_json::Value {
         "diskBudget": disk.map(|d| d.budget()),
         "loupeEdge": app.session.loupe_edge,
     })
+}
+
+#[test]
+fn ui_set_preserves_lens_lookup_runtime_state() {
+    use lightcraft_catalog::PhotoId;
+
+    let ctx = egui::Context::default();
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
+    let library = app.session.library_generation();
+    app.ui.lens_lookup_queue(library).push(PhotoId(1));
+    app.ui.lens_lookup_committed_local.insert(PhotoId(2));
+    app.ui.lens_replacement_ids.push(PhotoId(3));
+    app.ui.lens_refreshed = Some((library, 4, 5));
+    app.ui.lens_download_checked = true;
+
+    let (req, _) = ControlRequest::new(
+        "ui.set",
+        json!({
+            "showClipping": true,
+            "lensDownloadChecked": false,
+            "lensRefreshed": null,
+            "lensLookupIds": [],
+            "lensLookupCommittedLocal": [],
+            "lensReplacementIds": [],
+            "lensLookupLibrary": null,
+        }),
+    );
+    let Outcome::Done(reply) = handle(&mut app, &ctx, &req) else { panic!("expected a reply") };
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert!(app.ui.show_clipping);
+    assert!(app.ui.lens_download_checked);
+    assert_eq!(app.ui.lens_refreshed, Some((library, 4, 5)));
+    assert_eq!(app.ui.lens_lookup_library, Some(library));
+    assert_eq!(app.ui.lens_lookup_ids, [PhotoId(1)]);
+    assert_eq!(app.ui.lens_lookup_committed_local, std::collections::HashSet::from([PhotoId(2)]));
+    assert_eq!(app.ui.lens_replacement_ids, [PhotoId(3)]);
+    for key in req.params.as_object().unwrap().keys().filter(|key| key.starts_with("lens")) {
+        assert!(reply["result"].get(key).is_none(), "serialized runtime field {key}");
+    }
 }
 
 #[cfg(test)]

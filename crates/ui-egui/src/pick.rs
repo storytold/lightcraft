@@ -59,6 +59,33 @@ impl PickRequest {
 
 /// What File ▸ Import Profiles & Presets… opens.
 pub const PRESET_EXTENSIONS: &[&str] = &["lcpreset", "xmp", "lrtemplate", "zip", "dng", "lmp", "mplumpack", "cube", "dcp", "lceffect"];
+/// What Import Profiles… opens: LUTs, camera profiles and look profiles (`.xmp`), alone or in a folder or zip; no
+/// presets (an `.xmp` that turns out to be one is reported, not imported).
+pub const PROFILE_EXTENSIONS: &[&str] = &["cube", "dcp", "zip", "xmp"];
+
+/// Does `path` name something only profiles come from: a `.cube`, `.dcp` or `.zip` file, or a folder? (An `.xmp` may
+/// be a preset or a profile: see [`is_xmp_path`].)
+pub fn is_profile_path(path: &str) -> bool {
+    let l = path.to_ascii_lowercase();
+    ["cube", "dcp", "zip"].iter().any(|e| l.ends_with(&format!(".{e}"))) || std::path::Path::new(path).is_dir()
+}
+
+/// Does `path` name an `.xmp` file, which may hold a preset or a look profile?
+pub fn is_xmp_path(path: &str) -> bool {
+    path.to_ascii_lowercase().ends_with(".xmp")
+}
+
+/// Does `path` name a file Import Presets… takes (by its extension)?
+pub fn is_preset_path(path: &str) -> bool {
+    let l = path.to_ascii_lowercase();
+    PRESET_EXTENSIONS.iter().any(|e| l.ends_with(&format!(".{e}")))
+}
+
+/// Can this host ask for the files Import Profiles… takes? (The web build has no file dialog.)
+pub fn can_pick_profiles(app: &LightcraftApp) -> bool {
+    app.services.picker.is_some() || app.services.pick_preset_files.is_some()
+}
+
 /// What Import Point Curve Presets… opens.
 pub const CURVE_PRESET_EXTENSIONS: &[&str] = &["lccurve", "json"];
 
@@ -193,7 +220,7 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
 /// for itself). The same words whether the dialog answered at once or later.
 pub fn answered_message(command: &str, result: &Value) -> Option<String> {
     match command {
-        "folder.move" => Some(crate::i18n::tr_format!("Moved; {} photo(s) relinked", result["relinked"])),
+        "folder.move" => crate::panels::left::folder_moved_message(result),
         "photo.moveToFolder" => {
             Some(crate::panels::left::moved_text(result["moved"].as_u64().unwrap_or(0), &folder_name(result["folder"].as_str().unwrap_or_default())))
         }
@@ -315,6 +342,23 @@ mod tests {
         assert_eq!(p, json!({"group": "Mine", "path": "/tmp/Mine.lcpreset"}));
         assert_eq!(with_answer(&Value::Null, "paths", PickKind::Files, &["a".to_string(), "b".to_string()]), json!({"paths": ["a", "b"]}));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The preset dialogs are titled after the menu item that opened them: a group's Export
+    /// Group… names the group, File ▸ Import Profiles & Presets… says profiles too, a panel's
+    /// Import Presets… doesn't.
+    #[test]
+    fn the_preset_dialogs_are_titled_after_their_menu_item() {
+        let (mut h, asked) = app_with_picker();
+        let mut title = |command: &str, p: Value| {
+            h.app.pending_picks.clear();
+            h.app.run(command, p).unwrap();
+            asked.lock().unwrap().last().and_then(|(r, _)| r.title.clone()).unwrap_or_default()
+        };
+        assert_eq!(title("file.exportPresets", json!({})), "Export Presets");
+        assert_eq!(title("file.exportPresets", json!({"group": "Portraits"})), "Export Group “Portraits”");
+        assert_eq!(title("file.importPresets", json!({})), "Import Profiles & Presets");
+        assert_eq!(title("file.importPresets", json!({"from": "panel"})), "Import Presets");
     }
 
     /// Photo ids are numbered per library: a Move to Folder… whose dialog is answered after another library was

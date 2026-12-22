@@ -2579,5 +2579,6 @@
   "Export time (HHMM)": "Čas exportu (HHMM)",
   "Insert variable": "Vložit proměnnou",
   "Insert…": "Vložit…",
-  "none  ({album}, {date}, {hour})": "žádné  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "žádné  ({album}, {date}, {hour})",
+  "Subject used basic detection. Install the SAM 3 model for better results.": "Objekt bylo vybráno základní detekcí. Pro lepší výsledky nainstalujte model SAM 3."
 }

@@ -1,6 +1,7 @@
 //! The right-hand panel next to the tool strip: Edit, Crop, Remove, Masking, Red Eye, Info,
 //! Keywords, Versions, Activity, Bursts.
 
+use craft::theme::TypeRole;
 use egui::{Align2, Rect, Sense, pos2, vec2};
 use lightcraft_catalog::PhotoId;
 use serde_json::json;
@@ -23,6 +24,7 @@ pub(crate) use crop::{tool_overlay_options, upright_note};
 #[cfg(test)]
 use history::{HistoryRow, history_row, short_time};
 use history::{activity, versions};
+pub(crate) use info::InfoData;
 use info::info;
 #[cfg(test)]
 pub(crate) use info::mixed_meta;
@@ -66,7 +68,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             }
             if app.ui.right == RightPanel::Info && !super::empty_library::shown(&app.session) {
                 header(ui, "Info");
-                let any_gps = lightcraft_engine::cmd::geocode::has_usable_gps(&app.session, &app.session.selected());
+                let any_gps = info::info_data(app, None).any_gps;
                 padded(ui, |ui| super::locations::controls(app, ui, any_gps));
                 return;
             }
@@ -165,10 +167,21 @@ fn held_offset(ctx: &egui::Context) -> Option<f32> {
 }
 
 pub fn header(ui: &mut egui::Ui, title: &str) {
+    header_rect(ui, title);
+}
+
+/// [`header`], answering with the room the title row takes, for a panel that puts a control on the same line.
+fn header_rect(ui: &mut egui::Ui, title: &str) -> Rect {
     let t = Tokens::get(ui.ctx());
     let title = crate::i18n::tr(title);
     let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::hover());
-    ui.painter().text(pos2(r.left() + 24.0, r.center().y + 2.0), Align2::LEFT_CENTER, title, t.semibold(15.0), t.text);
+    ui.painter().text(
+        pos2(r.left() + 24.0, r.center().y + 2.0),
+        Align2::LEFT_CENTER,
+        title,
+        Tokens::role(ui, craft::theme::TypeRole::Heading),
+        t.text,
+    );
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, title));
     // Keep the label's bounds, and expose the title as a heading with a single spoken name.
     ui.ctx().accesskit_node_builder(response.id, |node| {
@@ -177,6 +190,7 @@ pub fn header(ui: &mut egui::Ui, title: &str) {
         node.clear_value();
         node.set_label(title);
     });
+    r
 }
 
 /// A panel title that folds its section shut and open again (`section:{id}`; kept in
@@ -201,7 +215,7 @@ pub fn fold_title(app: &mut LightcraftApp, ui: &egui::Ui, id: &str, r: Rect, res
     if resp.has_focus() {
         p.rect_stroke(r.shrink(2.0), 4.0, egui::Stroke::new(1.5, t.accent), egui::StrokeKind::Inside);
     }
-    p.text(pos2(r.left() + 24.0, r.center().y + 2.0), Align2::LEFT_CENTER, title, t.semibold(15.0), t.text);
+    p.text(pos2(r.left() + 24.0, r.center().y + 2.0), Align2::LEFT_CENTER, title, Tokens::role(ui, craft::theme::TypeRole::Heading), t.text);
     let chevron = Rect::from_center_size(pos2(r.right() - 30.0, r.center().y + 2.0), vec2(14.0, 14.0));
     paint(p, chevron, if open { Icon::ChevronDown } else { Icon::ChevronRight }, t.icon);
     if craft::ui::contract::clicked(resp) {
@@ -213,12 +227,13 @@ pub fn fold_title(app: &mut LightcraftApp, ui: &egui::Ui, id: &str, r: Rect, res
 pub fn label_row(ui: &mut egui::Ui, label: &str, value: &str) {
     let t = Tokens::get(ui.ctx());
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
-    ui.painter().text(pos2(r.left() + 24.0, r.center().y), Align2::LEFT_CENTER, crate::i18n::tr(label), t.font(12.5), t.text_dim);
-    ui.painter().text(pos2(r.left() + 110.0, r.center().y), Align2::LEFT_CENTER, value, t.font(12.5), t.text_label);
+    ui.painter().text(pos2(r.left() + 24.0, r.center().y), Align2::LEFT_CENTER, crate::i18n::tr(label), Tokens::role(ui, TypeRole::Body), t.text_dim);
+    ui.painter().text(pos2(r.left() + 110.0, r.center().y), Align2::LEFT_CENTER, value, Tokens::role(ui, TypeRole::Body), t.text_label);
 }
 
 fn padded(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 6, bottom: 6 }).show(ui, add);
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    egui::Frame::NONE.inner_margin(crate::widgets::panel_margin(gap.stack, gap.stack)).show(ui, add);
 }
 
 #[cfg(test)]

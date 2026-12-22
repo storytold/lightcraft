@@ -445,7 +445,7 @@ fn sidebar_menu_items(h: &Headless) -> Vec<(String, Option<bool>)> {
     let children = window
         .iter()
         .find_map(|n| match n {
-            MenuNode::Submenu { label, children } if label == "Sidebar Sections" => Some(children.clone()),
+            MenuNode::Submenu { label, children, .. } if label == "Sidebar Sections" => Some(children.clone()),
             _ => None,
         })
         .expect("Window ▸ Sidebar Sections");
@@ -2217,6 +2217,8 @@ fn show_in_folders_takes_a_photo_a_held_view_still_shows() {
     h.app.run("photo.rate", json!({"rating": 0, "ids": [b.0]})).unwrap();
     h.step();
     assert!(!h.app.session.view_matches(b) && h.app.session.visible().contains(&b), "held in the view, out of the filter");
+    // the rating change above confirms itself with a toast; only a refusal from Show in Folders is meant below
+    h.app.ui.toast = None;
     h.app.run("app.showInFolders", json!({"id": b.0})).unwrap();
     h.step();
     assert_eq!(h.app.session.active(), Some(b), "the photo on screen is made active");
@@ -2268,7 +2270,8 @@ fn show_in_folders_from_the_grid_says_why_the_filter_refuses_the_photo() {
     h.app.run("photo.rate", json!({"rating": 0, "ids": [b.0]})).unwrap();
     h.settle(SETTLE);
     assert!(!h.app.session.view_matches(b) && h.app.session.visible().contains(&b), "held in the view, out of the filter");
-    assert!(h.app.ui.toast.is_none());
+    // the rating change above confirms itself with a toast; only a refusal from Show in Folders is meant below
+    h.app.ui.toast = None;
     let at = widget(&h, &format!("thumb:{}", b.0)).center();
     let r = h.request("ui.click", json!({"x": at.x, "y": at.y, "button": "right"}), T);
     assert_eq!(r["ok"], true, "{r}");
@@ -2913,7 +2916,7 @@ fn the_selection_bar_spans_the_row() {
     assert!((bar.width() - all.width()).abs() < 1.0, "the bar {bar:?} is as wide as the other rows {all:?}");
 }
 
-/// Select All in the loupe: every filmstrip cell of a selected photo is drawn selected, not just
+/// Select All in the loupe: every filmstrip cell of a selected photo is marked selected, not just
 /// the active one (issue #298).
 #[test]
 fn filmstrip_marks_every_selected_photo() {
@@ -2926,6 +2929,7 @@ fn filmstrip_marks_every_selected_photo() {
     let t = crate::theme::Tokens::get(&h.view.ctx);
     let ids = h.app.session.visible_cloned();
     assert!(ids.len() > 3 && h.app.session.selection.ids.len() == ids.len());
+    let shapes = h.view.painted_shapes();
     let mut checked = 0;
     for id in ids.iter().filter(|id| **id != active) {
         let Some(r) = h.app.widgets.iter().find(|(w, _)| *w == format!("film:{}", id.0)).map(|(_, r)| *r) else { continue };
@@ -2933,9 +2937,12 @@ fn filmstrip_marks_every_selected_photo() {
         if r.max.x > 1400.0 - RIGHT_WIDTH.default - 48.0 {
             continue;
         }
-        // a pixel in the cell's left margin at mid height, clear of the name text and the thumbnail
+        let ringed =
+            shapes.iter().any(|s| matches!(s, egui::epaint::Shape::Rect(rs) if rs.stroke.color == t.ring_selected && r.contains_rect(rs.rect)));
+        assert!(ringed, "film cell of selected photo {} is ringed", id.0);
+        // a pixel in the cell's left margin at mid height, clear of the name text, the thumbnail and its ring
         let (x, y) = ((r.min.x + 4.0) as usize, r.center().y as usize);
-        assert_eq!(img[(x, y)], t.cell_selected, "film cell of selected photo {} is drawn selected", id.0);
+        assert_ne!(img[(x, y)], t.cell_selected, "film cell of selected photo {} has no selected fill", id.0);
         checked += 1;
     }
     assert!(checked >= 3, "checked {checked} cells");
@@ -3083,6 +3090,31 @@ fn recognise_faces_stays_off_until_a_model_is_chosen() {
 }
 
 /// Issue #684: albums hold library photos. For a browsed (Local) photo the grid's right-click
+/// Right-clicking a Local photo explains the restriction and cannot dispatch any album action.
+fn check_local_album_context_menu(h: &mut Headless, local: lightcraft_catalog::PhotoId, album_id: lightcraft_catalog::AlbumId, thumb: egui::Rect) {
+    // right-click: Add to Album is there but off, so hovering opens no album entries
+    let r = h.request("ui.click", json!({"x": thumb.center().x, "y": thumb.center().y, "button": "right"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+    assert!(h.app.session.selection.contains(local));
+    let r = h.request("ui.hoverWidget", json!({"id": "button:contextAddToAlbum"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+    assert!(!h.app.widgets.iter().any(|(w, _)| w.starts_with("button:contextAlbum:")), "the submenu must not open for a Local photo");
+    assert!(!h.app.widgets.iter().any(|(w, _)| w == "button:contextNewAlbum"));
+    let hint = crate::i18n::tr("Albums hold library photos: Add to My Photos first");
+    assert!(h.step_until(T, |h| h.painted_text().iter().any(|text| text == hint)), "the Local-only context menu explains how to add the photo");
+    assert_eq!(h.request("ui.clickWidget", json!({"id": "button:contextAddToAlbum"}), T)["ok"], true);
+    h.step();
+    assert!(h.app.ui.dialog.is_none());
+    assert!(h.app.session.catalog.album(album_id).unwrap().photos.is_empty(), "a disabled menu must never add the Local photo");
+    let r = h.request("ui.key", json!({"key": "Escape"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+}
+
 /// Add to Album is off, Photo ▸ Add to Album says to Add to My Photos first with its entries off,
 /// and a drop onto an album row is refused with that hint; once the photo is in My Photos all
 /// three work.
@@ -3106,20 +3138,7 @@ fn local_photos_cannot_be_added_to_albums_until_they_join_my_photos() {
     assert!(h.app.session.catalog.photo(local).unwrap().local);
     let thumb = widget(&h, &format!("thumb:{}", local.0));
 
-    // right-click: Add to Album is there but off, so hovering opens no album entries
-    let r = h.request("ui.click", json!({"x": thumb.center().x, "y": thumb.center().y, "button": "right"}), T);
-    assert_eq!(r["ok"], true, "{r}");
-    h.step();
-    h.step();
-    assert!(h.app.session.selection.contains(local));
-    let r = h.request("ui.hoverWidget", json!({"id": "button:contextAddToAlbum"}), T);
-    assert_eq!(r["ok"], true, "{r}");
-    h.step();
-    h.step();
-    assert!(!h.app.widgets.iter().any(|(w, _)| w.starts_with("button:contextAlbum:")), "the submenu must not open for a Local photo");
-    let r = h.request("ui.key", json!({"key": "Escape"}), T);
-    assert_eq!(r["ok"], true, "{r}");
-    h.step();
+    check_local_album_context_menu(&mut h, local, album_id, thumb);
 
     // Photo ▸ Add to Album: the album and New Album… off, and Add to My Photos is not repeated in it: the Photo
     // menu's own item, right below the submenu, is the one row for that command (on for a Local photo)
@@ -3129,7 +3148,7 @@ fn local_photos_cannot_be_added_to_albums_until_they_join_my_photos() {
         photo
             .iter()
             .find_map(|n| match n {
-                crate::menubar::MenuNode::Submenu { label, children } if label == "Add to Album" => Some(children.clone()),
+                crate::menubar::MenuNode::Submenu { label, children, .. } if label == "Add to Album" => Some(children.clone()),
                 _ => None,
             })
             .expect("Add to Album submenu")

@@ -2537,5 +2537,6 @@
   "Export time (HHMM)": "匯出時間 (HHMM)",
   "Insert variable": "插入變數",
   "Insert…": "插入…",
-  "none  ({album}, {date}, {hour})": "無  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "無  ({album}, {date}, {hour})",
+  "Subject used basic detection. Install the SAM 3 model for better results.": "主體使用基本偵測選取。安裝 SAM 3 模型以獲得更好的效果。"
 }
