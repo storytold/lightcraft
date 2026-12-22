@@ -229,6 +229,8 @@ impl Session {
 pub struct WbSourceKey {
     pub(crate) identity: Hash128,
     pub(crate) hot_pixels: bool,
+    /// The lens profile chosen by hand, which the identity leaves out.
+    pub(crate) lens: Option<Box<lightcraft_develop::EmbeddedLens>>,
     pub(crate) camera_profile: Option<String>,
     pub(crate) denoise: Option<String>,
 }

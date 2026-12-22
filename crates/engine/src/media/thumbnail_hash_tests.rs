@@ -293,6 +293,17 @@ fn source_from_before_a_lens_profile_change_is_not_accepted() {
     s.accept(&new);
     assert_ne!(s.media.source_usage().0, 0);
 }
+/// A lens profile chosen by hand changes what the selector's source is decoded with, so a load made before the
+/// choice is not the one the loupe waits for.
+#[test]
+fn the_selector_source_key_follows_a_chosen_lens_profile() {
+    let mut s = session();
+    let before = s.wb_source_key(PhotoId(1)).unwrap();
+    let lens = lightcraft_develop::EmbeddedLens { source: lightcraft_develop::LensSource::Chosen, ..Default::default() };
+    s.catalog.apply(Op::SetEmbeddedLens { id: PhotoId(1), lens: Some(Box::new(lens)) }).unwrap();
+    assert!(s.wb_source_key(PhotoId(1)).unwrap() != before, "a chosen lens starts a new load");
+}
+
 /// The loupe's hover preview (a preset or profile under the pointer) is cached by its key, so a database lens
 /// profile looked up again gives it a new key and the hover renders afresh instead of showing the old correction.
 #[test]

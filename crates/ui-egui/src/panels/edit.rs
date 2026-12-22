@@ -86,7 +86,13 @@ fn wb_options(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(crate::i18n::tr("Sample size")).font(Tokens::role(ui, TypeRole::Body)).color(t.text_dim));
             let mut size = app.ui.settings.wb_sample_size();
-            let sizes: [(usize, &str); 5] = [(5, "5 × 5"), (11, "11 × 11"), (25, "25 × 25"), (51, "51 × 51"), (101, "101 × 101")];
+            let mut sizes: Vec<(usize, String)> =
+                [(5, "5 × 5"), (11, "11 × 11"), (25, "25 × 25"), (51, "51 × 51"), (101, "101 × 101")].map(|(n, l)| (n, l.to_owned())).into();
+            // A size set through `tool.wbOptions` that is not one of these is added last, so the one in use shows as chosen.
+            if !sizes.iter().any(|(n, _)| *n == size) {
+                sizes.push((size, format!("{size} × {size}")));
+            }
+            let sizes: Vec<(usize, &str)> = sizes.iter().map(|(n, l)| (*n, l.as_str())).collect();
             if choices(ui, "wbSampleSize", &sizes, &mut size) {
                 change = Some(json!({"size": size}));
             }

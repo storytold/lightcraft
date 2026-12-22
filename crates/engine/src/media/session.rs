@@ -846,6 +846,7 @@ impl crate::Session {
         Some(WbSourceKey {
             identity: super::quick::source_identity(p),
             hot_pixels: p.develop.removes_hot_pixels(),
+            lens: super::cache::chosen_lens(p),
             camera_profile: self.media.camera_profile_of(p).map(|(tag, _)| tag),
             denoise: self.media.denoise.spec(id).map(|s| s.key.clone()),
         })

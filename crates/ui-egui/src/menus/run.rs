@@ -1780,7 +1780,13 @@ fn ui_commands_8(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             };
             let size = match p.get("size") {
                 None | Some(Value::Null) => None,
-                Some(v) => match v.as_u64().and_then(|n| usize::try_from(n).ok()).filter(|n| lightcraft_engine::wb_sample::valid_size(*n)) {
+                // a whole number, also as a float such as 25.0, as `develop.wbPick` and `develop.wbSample` read it
+                Some(v) => match v
+                    .as_u64()
+                    .or_else(|| v.as_f64().filter(|f| f.is_finite() && *f >= 0.0 && f.fract() == 0.0 && *f <= u32::MAX as f64).map(|f| f as u64))
+                    .and_then(|n| usize::try_from(n).ok())
+                    .filter(|n| lightcraft_engine::wb_sample::valid_size(*n))
+                {
                     Some(n) => Some(n),
                     None => return Some(Err(format!("{id}: `size` must be an odd whole number from 5 to 101, not {v}"))),
                 },

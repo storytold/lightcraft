@@ -183,7 +183,8 @@ fn beside(q: Pos2, size: egui::Vec2, bounds: Rect) -> Option<Rect> {
         .find(|r| bounds.expand(0.5).contains_rect(*r) && !r.contains(q))
 }
 
-/// `announce`: the loupe follows the keyboard cursor, so its reading is read out.
+/// The reading is a named status node either way; `announce`: the loupe follows the keyboard cursor, so it is also
+/// read out.
 fn paint(ui: &mut egui::Ui, q: Pos2, pane: Rect, content: &Content, announce: bool) {
     let t = Tokens::get(ui.ctx());
     let lines: Vec<String> = match content {
@@ -227,10 +228,13 @@ fn paint(ui: &mut egui::Ui, q: Pos2, pane: Rect, content: &Content, announce: bo
         y += galley.size().y;
     }
     crate::widgets::register(ui, "wbLoupe", frame);
-    if announce && let Some(reading) = lines.first() {
+    if let Some(reading) = lines.first() {
         let node = ui.interact(frame, egui::Id::unique("lc-wb-loupe-reading"), egui::Sense::hover());
         let name = crate::i18n::tr_format!("White Balance selector reading: {reading}", reading = reading);
         node.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Status, true, name.clone()));
-        crate::widgets::announce_live(&node);
+        // only the keyboard cursor's moves are announced, not the pointer's
+        if announce {
+            crate::widgets::announce_live(&node);
+        }
     }
 }
