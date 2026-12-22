@@ -163,6 +163,34 @@ fn the_global_eye_hides_the_global_tint_for_viewing_only() {
 }
 
 #[test]
+fn a_hidden_global_wheel_is_marked_on_its_tab_from_every_tab() {
+    let mut h = demo();
+    let id = h.app.session.active().unwrap();
+    click(&mut h, "icon:grading-global");
+    assert!(widget(&h, "gradingHidden:global").is_none());
+    let r = h.request("ui.hoverWidget", json!({"id": "wheel:global"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+    click(&mut h, "wheelEye:global");
+    assert_eq!(h.app.ui.grading_hidden_for(id), [false, false, false, true]);
+    assert!(widget(&h, "gradingHidden:global").is_some(), "marked in the Global tab");
+    // 3-Way mounts no Global eye: the tab says so
+    click(&mut h, "icon:grading-3way");
+    assert!(widget(&h, "wheelEye:global").is_none());
+    assert!(widget(&h, "gradingHidden:global").is_some(), "marked in 3-Way");
+    // the mark is for the hidden state, not for an edit
+    assert!(widget(&h, "gradingEdited:global").is_none());
+    click(&mut h, "icon:grading-shadows");
+    assert!(widget(&h, "gradingHidden:global").is_some(), "marked in a range tab");
+    // showing the wheel again clears it
+    h.app.ui.set_grading_hidden(id, 3, false);
+    h.step();
+    h.step();
+    assert!(widget(&h, "gradingHidden:global").is_none());
+}
+
+#[test]
 fn hovering_a_three_way_wheel_shows_its_hue_and_saturation() {
     let mut h = demo();
     h.app.session.execute("develop.set", &json!({"values": {"grading.shadows.hue": 220, "grading.shadows.sat": 45}})).unwrap();

@@ -104,8 +104,10 @@ pub(super) fn grading(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSet
                 }
                 let shown =
                     crate::widgets::icon_button(ui, &format!("grading-{key}"), icon, vec2(28.0, 28.0), key == mode, true, crate::i18n::tr(tip));
-                if global && (d.grading.global.sat != 0.0 || d.grading.global.lum != 0.0) {
-                    global_edited_dot(ui, &shown);
+                if global {
+                    let edited = d.grading.global.sat != 0.0 || d.grading.global.lum != 0.0;
+                    let hidden = app.ui.grading_hidden_for(photo).get(3).copied().unwrap_or(false);
+                    global_tab_marks(ui, &shown, edited, hidden);
                 }
                 if shown.clicked() {
                     app.ui.grading_mode = key.to_string();
@@ -146,17 +148,37 @@ pub(super) fn grading(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSet
     }
 }
 
-/// The dot in the Global tab's corner while that wheel tints the photo, so a tint that came with an
-/// import is noticed from the other tabs.
-fn global_edited_dot(ui: &egui::Ui, tab: &egui::Response) {
-    // colour alone says nothing to a screen reader: the tab itself carries the word
-    let changed = crate::i18n::tr("Changed").to_string();
-    tab.ctx.accesskit_node_builder(tab.id, |node| node.set_description(changed));
-    let r = EDITED_DOT_RADIUS;
-    let dot = Rect::from_center_size(tab.rect.right_top() + vec2(-r, r), vec2(2.0 * r, 2.0 * r));
-    ui.painter().circle_filled(dot.center(), r, Tokens::get(ui.ctx()).focus);
-    if !eye_measuring(ui) {
-        crate::widgets::register(ui, "gradingEdited:global", dot);
+/// What the Global tab shows about its wheel, so it is noticed from the other tabs (3-Way mounts no
+/// Global eye). `edited`: a dot in the tab's top corner while the wheel has saturation or luminance,
+/// so a tint that came with an import is seen. `hidden`: an eye-off mark in its bottom corner while
+/// the eye hides the wheel's effect for viewing, as the preview then leaves that effect out.
+fn global_tab_marks(ui: &egui::Ui, tab: &egui::Response, edited: bool, hidden: bool) {
+    // colour alone says nothing to a screen reader: the tab itself carries the words
+    let mut words = Vec::new();
+    if edited {
+        words.push(crate::i18n::tr("Changed").to_string());
+    }
+    if hidden {
+        words.push(crate::i18n::tr("Hidden").to_string());
+    }
+    if !words.is_empty() {
+        let description = words.join(". ");
+        tab.ctx.accesskit_node_builder(tab.id, |node| node.set_description(description));
+    }
+    if edited {
+        let r = EDITED_DOT_RADIUS;
+        let dot = Rect::from_center_size(tab.rect.right_top() + vec2(-r, r), vec2(2.0 * r, 2.0 * r));
+        ui.painter().circle_filled(dot.center(), r, Tokens::get(ui.ctx()).focus);
+        if !eye_measuring(ui) {
+            crate::widgets::register(ui, "gradingEdited:global", dot);
+        }
+    }
+    if hidden {
+        let mark = Rect::from_center_size(tab.rect.right_bottom() + vec2(-6.0, -6.0), vec2(12.0, 12.0));
+        paint(ui.painter(), mark, Icon::EyeOff, Tokens::get(ui.ctx()).text_dim);
+        if !eye_measuring(ui) {
+            crate::widgets::register(ui, "gradingHidden:global", mark);
+        }
     }
 }
 
