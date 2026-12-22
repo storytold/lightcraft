@@ -633,16 +633,14 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         };
         let display = lut.title.clone().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| name.clone());
         let group = super::super::preset_import::group_from_dir(&group.unwrap_or_default()).unwrap_or_else(|| "Imported".into());
-        if let Some(p) = already_imported(s, dir.is_some(), &display, &group, &lut) {
+        if let Some(p) = already_imported(s, dir.is_some(), &display, &group, &lut).cloned() {
             // twice in one batch (a folder and its zip): one entry
             if !imported.iter().any(|i| i["id"] == p.id.as_str()) {
                 imported.push(json!({"id": p.id, "name": p.name, "group": p.group, "existing": true}));
             }
-            // one with nothing registered (its copy restored since the library opened) renders from now on
-            if s.media.imported_profiles.fingerprint(&p.id) == 0 {
-                let p = p.clone();
-                p.publish(&mut s.media.imported_profiles, Some(lut), None);
-            }
+            // published again: its copy may have been restored or changed since the library opened, so what is
+            // registered can be missing or another table
+            p.publish(&mut s.media.imported_profiles, Some(lut), None);
             continue;
         }
         let Some(id) = mint_id(LUT_PREFIX, &format!("{group}-{display}"), &mut taken, &mut next_suffix) else {

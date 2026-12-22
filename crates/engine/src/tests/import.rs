@@ -2851,6 +2851,28 @@ fn renamed_cube_missing_at_open_and_restored_imported_again_is_the_profile_there
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A LUT whose copy holds another table than the one loaded from it: importing that table's file finds the profile
+/// there is, which renders with it from then on.
+#[test]
+fn cube_whose_copy_changed_since_it_was_loaded_imported_again_renders_the_new_table() {
+    let dir = temp_dir("cubechanged");
+    let (lib, file) = (dir.join("lib"), dir.join("Warm.cube"));
+    std::fs::write(&file, format!("TITLE \"Warm\"\n{SAME_TABLE}")).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let import = |s: &mut Session| s.execute("profile.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let id = import(&mut s)["imported"][0]["id"].as_str().unwrap().to_string();
+    let changed = format!("TITLE \"Warm\"\n{}", SAME_TABLE.replace("0.8", "0.4"));
+    std::fs::write(&file, &changed).unwrap();
+    std::fs::write(&s.lut_profiles[0].file, &changed).unwrap();
+    let again = import(&mut s);
+    assert_eq!(again["imported"][0]["id"], id.as_str(), "the profile there is: {again}");
+    assert_eq!(s.lut_profiles.len(), 1, "{:?}", s.lut_profiles);
+    let table = lightcraft_pipeline::lut::Lut3d::parse_cube(&changed).unwrap().data;
+    assert_eq!(s.media.imported_profiles.lut(&id).unwrap().data, table, "renders with what its copy holds now");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Folder rename / move on disk: files and sidecars go along, the photos are relinked and
 /// still render; clashes and moving into itself are refused.
 #[test]
