@@ -4407,6 +4407,47 @@ fn a_focused_slider_keeps_up_down_and_leaves_left_right_to_the_photos() {
     assert_eq!(h.app.session.develop_of(ids[1]).unwrap().light.exposure, next);
 }
 
+/// Unbinding Previous Photo leaves Left to the track. A simultaneous Right must wait for that edit.
+#[test]
+fn an_unbound_slider_arrow_edits_the_source_before_the_bound_arrow_navigates() {
+    check_unbound_slider_arrow("edit", "light.exposure");
+}
+
+#[test]
+fn an_unbound_slider_arrow_does_not_change_the_next_photos_geometry() {
+    check_unbound_slider_arrow("crop", "geometry.vertical");
+}
+
+fn check_unbound_slider_arrow(panel: &str, control: &str) {
+    let mut h = demo([1300.0, 1200.0]);
+    let t = Duration::from_secs(10);
+    let ids = h.app.session.visible_cloned();
+    let (source, next) = (ids[1], ids[2]);
+    h.app.run("library.select", json!({"ids": [source.0]})).unwrap();
+    h.request("ui.set", json!({"view": "detail", "right": panel}), t);
+    if panel == "crop" {
+        h.app.ui.crop_manual_open = true;
+    }
+    h.settle(SETTLE);
+    crate::shortcuts::assign(&mut h.app.ui.settings.keymap, "library.previous", None).unwrap();
+    assert_eq!(h.request("ui.clickWidget", json!({"id": format!("slider:{control}")}), t)["ok"], true);
+    assert!(crate::widgets::slider_has_focus(&h.view.ctx));
+    let value = |h: &Headless, id| lightcraft_develop::controls::get(&h.app.session.develop_of(id).unwrap(), control).unwrap();
+    let initial = value(&h, source);
+    h.request("ui.key", json!({"key": "left"}), t);
+    assert_eq!(h.app.session.active(), Some(source));
+    assert!(value(&h, source) < initial, "unbound Left alone adjusts the slider");
+    let (before, untouched) = (value(&h, source), value(&h, next));
+    for key in [egui::Key::ArrowLeft, egui::Key::ArrowRight] {
+        h.events.push(egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+    }
+    h.step();
+    h.settle(SETTLE);
+    assert_eq!(value(&h, next), untouched, "Left must not edit the destination");
+    assert_eq!(h.app.session.active(), Some(next), "Right must still navigate");
+    assert!(value(&h, source) < before, "Left must reach the focused slider");
+}
+
 /// The hover targets of the frame that navigated still belong to the old photo; an Up in the very next frame (no repaint
 /// between) must nudge the new photo's value, not be lost on the old photo's row.
 #[test]

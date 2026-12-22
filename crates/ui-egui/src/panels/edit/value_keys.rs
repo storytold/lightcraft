@@ -183,6 +183,8 @@ pub(crate) fn prepare_keys(app: &LightcraftApp, ctx: &egui::Context, raw: &mut e
             }
             egui::Key::ArrowLeft | egui::Key::ArrowRight => {
                 if (hovered.is_none() && !modifiers.is_none()) || !crate::shortcuts::bound(app, *modifiers, *key) {
+                    // A horizontal key left to the focused track can edit it when drawn, just like Up/Down.
+                    held.after_edit |= slider_focused && *pressed;
                     return true;
                 }
                 if *pressed {
