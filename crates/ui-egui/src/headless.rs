@@ -12,6 +12,7 @@
 //!   draws the app's UI into a shadow context from `logic`, which keeps ticking when the window
 //!   is occluded.
 
+use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
@@ -267,6 +268,14 @@ impl HeadlessView {
 
     /// Rasterize the last frame. `extra` textures (by id) take precedence over the context's own.
     pub fn paint(&self, extra: &HashMap<TextureId, CpuTexture>) -> ColorImage {
+        self.paint_with_textures(|_| extra)
+    }
+
+    /// Collect extra textures from the tessellated frame just before rasterizing it.
+    pub(crate) fn paint_with_textures<T: Borrow<HashMap<TextureId, CpuTexture>>>(
+        &self,
+        extra: impl FnOnce(&[egui::ClippedPrimitive]) -> T,
+    ) -> ColorImage {
         if viewport_pixels([self.size[0] as f32, self.size[1] as f32], 1.0).is_err()
             || !self.pixels_per_point.is_finite()
             || self.pixels_per_point <= 0.0
@@ -274,7 +283,8 @@ impl HeadlessView {
             return ColorImage::new([0, 0], Vec::new());
         }
         let prims = self.ctx.tessellate(self.shapes.clone(), self.pixels_per_point);
-        softpaint::paint(&prims, &Layered { over: extra, base: &self.textures }, self.size_px(), self.pixels_per_point, CLEAR)
+        let extra = extra(&prims);
+        softpaint::paint(&prims, &Layered { over: extra.borrow(), base: &self.textures }, self.size_px(), self.pixels_per_point, CLEAR)
     }
 }
 
@@ -364,6 +374,7 @@ impl Headless {
         let (tx, rx) = std::sync::mpsc::channel();
         let mut app = app.with_control(rx);
         app.headless_host = true;
+        app.renderer.host_mirrors_textures = true;
         let view = HeadlessView::new();
         app.install_framework(&view.ctx);
         Headless {

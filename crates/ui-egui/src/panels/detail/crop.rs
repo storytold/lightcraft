@@ -42,6 +42,7 @@ pub(super) fn crop_overlay(
         }
         None => d,
     };
+    let t = Tokens::get(ui.ctx());
     let lr = app.ui.settings.crop_lightroom();
     let pan = app.ui.crop_pan;
     let angle = d.crop.geometry.angle;
@@ -62,7 +63,7 @@ pub(super) fn crop_overlay(
     if straighten_active && pts.len() == 4 {
         let p = loupe_painter(app, ui);
         let at = |(u, v): (f32, f32)| pts[0] + (pts[1] - pts[0]) * u + (pts[3] - pts[0]) * v;
-        let g = Stroke::new(1.0, Color32::from_white_alpha(200));
+        let g = Stroke::new(1.0, t.mark(200));
         for t in [0.25, 0.5, 0.75] {
             p.add(egui::Shape::line(vec![at((t, 0.0)), at((t, 1.0))], g));
             p.add(egui::Shape::line(vec![at((0.0, t)), at((1.0, t))], g));
@@ -85,7 +86,7 @@ pub(super) fn crop_overlay(
     // axis-aligned one, over the turned photo only (not the empty canvas past its edges)
     let quad = flipped_corners(&pts, frame.flip_h, frame.flip_v);
     if pts.len() == 4 {
-        let color = Color32::from_black_alpha(150);
+        let color = t.shade(150);
         if lr {
             let c = map.rect.center();
             let xf = Affine::rotate_about(display_angle(angle, frame.flip_h, frame.flip_v).to_radians(), Point::new(f64::from(c.x), f64::from(c.y)));
@@ -98,10 +99,10 @@ pub(super) fn crop_overlay(
             p.add(outside_crop_mesh(map.rect, &quad, color));
         }
     }
-    p.add(egui::Shape::closed_line(pts.clone(), Stroke::new(1.0, Color32::WHITE)));
+    p.add(egui::Shape::closed_line(pts.clone(), Stroke::new(1.0, t.photo_mark)));
     // overlay guides
     let lerp = |a: Pos2, b: Pos2, t: f32| a + (b - a) * t;
-    let guide = Stroke::new(0.8, Color32::from_white_alpha(150));
+    let guide = Stroke::new(0.8, t.mark(150));
     // (u, v) across / down the (rotated) crop frame
     let at = |(u, v): (f32, f32)| pts[0] + (pts[1] - pts[0]) * u + (pts[3] - pts[0]) * v;
     let (cw, ch) = (pts[0].distance(pts[1]), pts[0].distance(pts[3]));
@@ -113,8 +114,8 @@ pub(super) fn crop_overlay(
     for (i, h) in handles.iter().enumerate() {
         register(ui, format!("cropHandle:{i}"), Rect::from_center_size(*h, vec2(14.0, 14.0)));
         let s = if i < 4 { 12.0 } else { 9.0 };
-        p.rect_filled(Rect::from_center_size(*h, vec2(s, 3.0)), 0.0, Color32::WHITE);
-        p.rect_filled(Rect::from_center_size(*h, vec2(3.0, s)), 0.0, Color32::WHITE);
+        p.rect_filled(Rect::from_center_size(*h, vec2(s, 3.0)), 0.0, t.photo_mark);
+        p.rect_filled(Rect::from_center_size(*h, vec2(3.0, s)), 0.0, t.photo_mark);
     }
     // the keyboard: each handle (and the box itself) a stand-in Tab reaches and the arrows move
     if crop_keys(app, ui, map, &handles, &pts, d, frame) {
@@ -650,8 +651,9 @@ fn rotate_cursor(ui: &egui::Ui, at: Pos2, turn: f32, headless: bool) -> egui::Cu
     }
 
     let p = top_painter(ui, "crop-rotate-cursor");
-    p.circle_filled(at, 12.0, Color32::from_black_alpha(150));
-    crate::icons::paint_turned(&p, r.shrink(2.0), crate::icons::Icon::RotateDrag, Color32::WHITE, turn);
+    let t = Tokens::get(ui.ctx());
+    p.circle_filled(at, 12.0, t.shade(150));
+    crate::icons::paint_turned(&p, r.shrink(2.0), crate::icons::Icon::RotateDrag, t.photo_mark, turn);
     egui::CursorIcon::None
 }
 
@@ -687,10 +689,11 @@ pub(super) fn rotate_cursor_turn(pts: &[Pos2], q: Pos2, inside: bool) -> f32 {
 /// pointer's other side when it would run past an edge.
 fn angle_readout(ui: &egui::Ui, at: Pos2, angle: f64, bounds: Rect) {
     let p = top_painter(ui, "crop-angle-readout");
-    let galley = p.layout_no_wrap(crop_angle_label(angle), Tokens::role(ui, TypeRole::Body), Color32::WHITE);
+    let t = Tokens::get(ui.ctx());
+    let galley = p.layout_no_wrap(crop_angle_label(angle), Tokens::role(ui, TypeRole::Body), t.photo_mark);
     let rect = readout_rect(at, galley.size() + vec2(12.0, 6.0), bounds);
-    p.rect_filled(rect, 4.0, Color32::from_black_alpha(170));
-    p.galley(rect.min + vec2(6.0, 3.0), galley, Color32::WHITE);
+    p.rect_filled(rect, 4.0, t.shade(170));
+    p.galley(rect.min + vec2(6.0, 3.0), galley, t.photo_mark);
     register(ui, "cropAngleReadout", rect);
 }
 
@@ -712,10 +715,11 @@ pub(crate) fn crop_size_text(app: &LightcraftApp, id: PhotoId) -> Option<String>
 /// angle readout.
 fn size_readout(ui: &egui::Ui, at: Pos2, text: &str, bounds: Rect) {
     let p = top_painter(ui, "crop-size-readout");
-    let galley = p.layout_no_wrap(text.to_string(), Tokens::role(ui, TypeRole::Body), Color32::WHITE);
+    let t = Tokens::get(ui.ctx());
+    let galley = p.layout_no_wrap(text.to_string(), Tokens::role(ui, TypeRole::Body), t.photo_mark);
     let rect = readout_rect(at, galley.size() + vec2(12.0, 6.0), bounds);
-    p.rect_filled(rect, 4.0, Color32::from_black_alpha(170));
-    p.galley(rect.min + vec2(6.0, 3.0), galley, Color32::WHITE);
+    p.rect_filled(rect, 4.0, t.shade(170));
+    p.galley(rect.min + vec2(6.0, 3.0), galley, t.photo_mark);
     register(ui, "cropSizeReadout", rect);
 }
 
@@ -731,16 +735,17 @@ fn guided_overlay(
     id: PhotoId,
 ) {
     let p = ui.painter_at(map.rect.expand(8.0));
-    let col = Color32::from_rgb(255, 196, 40);
+    let t = Tokens::get(ui.ctx());
+    let col = t.photo_guide;
     // the selected guide: brighter, so the Delete key has a visible target
     let selected = app.ui.selected_guide.filter(|(photo, _)| *photo == id.0).map(|(_, i)| i);
     let draw = |a: Pos2, b: Pos2, sel: bool| {
         let (edge, core, at) = if sel { (3.5, 2.5, 5.0) } else { (3.0, 1.5, 4.0) };
-        p.line_segment([a, b], Stroke::new(edge, Color32::from_black_alpha(120)));
-        p.line_segment([a, b], Stroke::new(core, if sel { Color32::WHITE } else { col }));
+        p.line_segment([a, b], Stroke::new(edge, t.shade(120)));
+        p.line_segment([a, b], Stroke::new(core, if sel { t.photo_mark } else { col }));
         for q in [a, b] {
-            p.circle_filled(q, at, if sel { Color32::WHITE } else { col });
-            p.circle_stroke(q, at, Stroke::new(1.0, Color32::BLACK));
+            p.circle_filled(q, at, if sel { t.photo_mark } else { col });
+            p.circle_stroke(q, at, Stroke::new(1.0, t.photo_shade));
         }
     };
     let on_screen = |guide: &(Point, Point)| {
@@ -1060,8 +1065,9 @@ fn straighten_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::R
     let Some(Gesture::StraightenLine { a }) = app.gesture.clone() else { return };
     let Some(b) = resp.interact_pointer_pos().or(resp.hover_pos()) else { return };
     let p = loupe_painter(app, ui);
-    p.line_segment([a, b], Stroke::new(3.0, Color32::from_black_alpha(140)));
-    p.line_segment([a, b], Stroke::new(1.5, Color32::WHITE));
+    let t = Tokens::get(ui.ctx());
+    p.line_segment([a, b], Stroke::new(3.0, t.shade(140)));
+    p.line_segment([a, b], Stroke::new(1.5, t.photo_mark));
     if resp.drag_stopped() {
         app.gesture = None;
         let v = b - a;

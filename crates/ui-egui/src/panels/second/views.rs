@@ -99,11 +99,15 @@ pub(super) fn tiles(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 
 fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, cell: Rect, slot: Option<Slot>) {
     let Some(photo) = app.session.catalog.photo(id) else { return };
-    let spoken = thumbnails::photo_spoken(&app.session.catalog, photo);
+    let mut spoken = thumbnails::photo_spoken(&app.session.catalog, photo);
     let painted = (slot.is_some() || ui.is_rect_visible(cell)).then(|| photo.clone()).map(|photo| {
         let status = paint_tile(app, ui, &photo, cell, slot);
         (photo, status)
     });
+    // (asked once the tile is painted, which is what requests its thumbnail; a render's wait has a pill of its own)
+    if matches!(painted, Some((_, Painted::Thumbnail { .. }))) && thumbnails::thumb_loading(app, id) {
+        spoken.push_str(&format!(", {}", crate::i18n::tr("Thumbnail loading")));
+    }
     // A release can already be in this frame's input when the library changes.
     let key = ("second-photo", app.session.library_generation(), id.0);
     let hit = host::target(ui, key, cell, host::Target::new(spoken).selected(app.session.selection.contains(id)));

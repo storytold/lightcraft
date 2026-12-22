@@ -2663,6 +2663,7 @@ fn external_edit_copy_is_stacked() {
     assert_eq!(d.bit_depth, 16);
     let new = lightcraft_catalog::PhotoId(r["id"].as_u64().unwrap());
     assert_eq!(s.active(), Some(new));
+    assert_eq!(r["stacked"], true, "the result says the copy is stacked: {r}");
     let st = s.catalog.stack_of(new).expect("stacked");
     assert_eq!((st.top(), st.photos.contains(&orig)), (new, true));
     let r2 = s.execute("photo.editExternal", &json!({"colorSpace": "proPhoto"})).unwrap();

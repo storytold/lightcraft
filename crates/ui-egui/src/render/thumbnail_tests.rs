@@ -803,6 +803,50 @@ fn request(app: &mut crate::LightcraftApp) {
     crate::panels::grid::request_thumb(app, PhotoId(1), 256, 10);
 }
 
+#[test]
+fn thumbnail_cpu_copies_preserve_colors_and_follow_texture_lifetime() {
+    let photo = PhotoId(1);
+    let opaque = [[255, 80, 0, 255], [19, 37, 249, 255]];
+    let translucent = [[255, 80, 0, 255], [230, 180, 20, 96]];
+    for slot in [Slot::Thumb(photo), Slot::ThumbQuick(photo)] {
+        let (mut app, work, ctx) = fixture();
+        let upload = |app: &mut crate::LightcraftApp, keep, data: [[u8; 4]; 2]| {
+            app.renderer.keep_pixels = keep;
+            let mut job = app.session.render_job(photo, 64, 64, false, true).unwrap();
+            job.key = lightcraft_preview::next_tick();
+            app.renderer.request(slot, job, 100);
+            let (_, job) = take_job(&work);
+            let mut result = job.run();
+            result.rendered.as_mut().unwrap().image = lightcraft_raster::Rgba8 { width: 2, height: 1, data: data.to_vec() };
+            finish(app, &work, &ctx, slot, result);
+            app.renderer.textures[&slot].id()
+        };
+        let copy_bytes = |r: &Renderer| r.memory()["textures"]["cpuCopyBytes"].as_u64().unwrap();
+
+        let id = upload(&mut app, false, opaque);
+        assert!(app.renderer.cpu_textures().is_empty());
+        assert_eq!(copy_bytes(&app.renderer), 0);
+
+        assert_eq!(upload(&mut app, true, opaque), id);
+        let cpu = app.renderer.cpu_textures_for(&HashSet::from([id]));
+        assert_eq!(cpu[&id].image.size, [2, 1]);
+        assert_eq!(cpu[&id].image.pixels, [egui::Color32::from_rgb(255, 80, 0), egui::Color32::from_rgb(19, 37, 249)]);
+        assert_eq!(copy_bytes(&app.renderer), 6);
+        assert!(app.renderer.cpu_textures_for(&HashSet::from([egui::TextureId::User(1)])).is_empty());
+
+        assert_eq!(upload(&mut app, true, translucent), id);
+        let cpu = app.renderer.cpu_textures_for(&HashSet::from([id]));
+        assert_eq!(cpu[&id].image.pixels, [egui::Color32::from_rgb(255, 80, 0), egui::Color32::from_rgba_unmultiplied(230, 180, 20, 96)]);
+        assert_eq!(copy_bytes(&app.renderer), 8);
+
+        assert_eq!(upload(&mut app, true, opaque), id);
+        assert_eq!(copy_bytes(&app.renderer), 6);
+        app.renderer.release(slot);
+        assert_eq!(copy_bytes(&app.renderer), 0);
+        assert!(app.renderer.cpu_textures_for(&HashSet::from([id])).is_empty());
+    }
+}
+
 /// What a [`TestScreen`] was asked to show: (the id to update, the sampling).
 #[cfg(not(target_arch = "wasm32"))]
 type Shown = std::sync::Arc<std::sync::Mutex<Vec<(Option<egui::TextureId>, egui::TextureOptions)>>>;
@@ -815,6 +859,7 @@ struct TestScreen(
     lightcraft_engine::gpu::wgpu::Queue,
     std::sync::Arc<std::sync::Mutex<Vec<egui::TextureId>>>,
     Shown,
+    std::rc::Rc<std::cell::Cell<usize>>,
 );
 #[cfg(not(target_arch = "wasm32"))]
 impl ScreenTextures for TestScreen {
@@ -831,6 +876,7 @@ impl ScreenTextures for TestScreen {
         self.2.lock().unwrap().push(id);
     }
     fn read(&self, frame: &lightcraft_engine::media::ScreenFrame) -> Option<egui::ColorImage> {
+        self.4.set(self.4.get() + 1);
         let img = lightcraft_engine::gpu::read_texture(&self.0, &self.1, &frame.texture, frame.width, frame.height).ok()?;
         Some(color_image(&img))
     }
@@ -847,6 +893,7 @@ impl ScreenTextures for TestScreen {
 fn gpu_drawn_fixture(
     freed: std::sync::Arc<std::sync::Mutex<Vec<egui::TextureId>>>,
     shown: Shown,
+    reads: std::rc::Rc<std::cell::Cell<usize>>,
 ) -> Result<(crate::LightcraftApp, std::rc::Rc<std::cell::RefCell<Work>>, egui::Context, lightcraft_engine::media::ScreenFrame), &'static str> {
     use lightcraft_engine::gpu::wgpu;
     // The render device (created if need be, also while another test has turned GPU rendering
@@ -903,7 +950,7 @@ fn gpu_drawn_fixture(
         }
     }
     let (mut app, work, ctx) = fixture();
-    app.renderer.set_screen_textures(Box::new(TestScreen(device, queue, freed, shown)));
+    app.renderer.set_screen_textures(Box::new(TestScreen(device, queue, freed, shown, reads)));
     Ok((app, work, ctx, lightcraft_engine::media::ScreenFrame { texture, width: w, height: h }))
 }
 
@@ -913,7 +960,8 @@ fn gpu_drawn_fixture(
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_headless_screenshot_reads_back_a_view_drawn_from_the_gpu() {
-    let (mut app, work, ctx, frame) = match gpu_drawn_fixture(Default::default(), Default::default()) {
+    let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+    let (mut app, work, ctx, frame) = match gpu_drawn_fixture(Default::default(), Default::default(), reads.clone()) {
         Ok(fixture) => fixture,
         Err(why) => {
             lightcraft_testkit::skip!(Gpu, "{why}");
@@ -929,10 +977,14 @@ fn a_headless_screenshot_reads_back_a_view_drawn_from_the_gpu() {
     result.frame = Some(frame);
     finish(&mut app, &work, &ctx, slot, result);
     let t = app.renderer.textures.get(&Slot::Main).unwrap();
-    assert_eq!(t.id(), egui::TextureId::User(7), "the draft is drawn from the GPU");
+    let id = t.id();
+    assert_eq!(id, egui::TextureId::User(7), "the draft is drawn from the GPU");
     assert!(t.pixels.is_none());
-    let cpu = app.renderer.cpu_textures();
-    let shot = cpu.get(&egui::TextureId::User(7)).expect("the headless screenshot has the view's pixels");
+    assert!(app.renderer.cpu_textures_for(&HashSet::from([egui::TextureId::Managed(0)])).is_empty());
+    assert_eq!(reads.get(), 0, "no mesh uses the GPU texture");
+    let cpu = app.renderer.cpu_textures_for(&HashSet::from([id]));
+    assert_eq!(reads.get(), 1, "the visible texture is read once");
+    let shot = cpu.get(&id).expect("the headless screenshot has the view's pixels");
     assert_eq!(shot.image.size, [w, h]);
     assert_eq!(shot.image.pixels[4], egui::Color32::from_rgb(40, 100, 200));
 }
@@ -944,7 +996,7 @@ fn a_headless_screenshot_reads_back_a_view_drawn_from_the_gpu() {
 #[test]
 fn releasing_a_slot_frees_its_gpu_texture() {
     let freed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let (mut app, work, ctx, frame) = match gpu_drawn_fixture(freed.clone(), Default::default()) {
+    let (mut app, work, ctx, frame) = match gpu_drawn_fixture(freed.clone(), Default::default(), Default::default()) {
         Ok(fixture) => fixture,
         Err(why) => {
             lightcraft_testkit::skip!(Gpu, "{why}");
@@ -972,7 +1024,7 @@ fn releasing_a_slot_frees_its_gpu_texture() {
 #[test]
 fn a_gpu_drawn_native_render_reaches_the_host_with_nearest_magnification() {
     let shown: Shown = Default::default();
-    let (mut app, work, ctx, frame) = match gpu_drawn_fixture(Default::default(), shown.clone()) {
+    let (mut app, work, ctx, frame) = match gpu_drawn_fixture(Default::default(), shown.clone(), Default::default()) {
         Ok(fixture) => fixture,
         Err(why) => {
             lightcraft_testkit::skip!(Gpu, "{why}");
@@ -1479,10 +1531,7 @@ fn library_reset_rejects_old_job_even_when_photo_id_and_key_are_reused() {
     let expected = new.clone().run().rendered.unwrap().image.as_bytes();
     finish(&mut app, &work, &ctx, slot, new.run());
     finish(&mut app, &work, &ctx, slot, old_result);
-    assert_eq!(
-        app.renderer.thumb(PhotoId(1)).unwrap().pixels.as_ref().unwrap().pixels.iter().flat_map(|c| c.to_array()).collect::<Vec<_>>(),
-        expected
-    );
+    assert_eq!(app.renderer.thumb(PhotoId(1)).unwrap().cpu_image().unwrap().pixels.iter().flat_map(|c| c.to_array()).collect::<Vec<_>>(), expected);
 }
 
 #[test]
@@ -1512,7 +1561,7 @@ fn late_results_and_errors_cannot_replace_newest_pixels_or_sources() {
             finish(&mut app, &work, &ctx, slot, new.run());
         }
         assert_eq!(
-            app.renderer.thumb(PhotoId(1)).unwrap().pixels.as_ref().unwrap().pixels.iter().flat_map(|c| c.to_array()).collect::<Vec<_>>(),
+            app.renderer.thumb(PhotoId(1)).unwrap().cpu_image().unwrap().pixels.iter().flat_map(|c| c.to_array()).collect::<Vec<_>>(),
             expected
         );
         assert!(app.renderer.failure(slot).is_none());
@@ -1526,7 +1575,7 @@ fn undo_to_existing_texture_supersedes_pending_edit() {
     let (slot, first) = take_job(&work);
     let key = first.key;
     finish(&mut app, &work, &ctx, slot, first.run());
-    let original = app.renderer.thumb(PhotoId(1)).unwrap().pixels.clone().unwrap();
+    let original = app.renderer.thumb(PhotoId(1)).unwrap().cpu_image().unwrap();
     let mut edit = lightcraft_develop::DevelopSettings::default();
     edit.light.exposure = 1.0;
     let undo = app.session.catalog.apply(Op::SetDevelop { id: PhotoId(1), settings: Arc::new(edit), label: "edit".into(), edited: None }).unwrap();
@@ -1538,7 +1587,7 @@ fn undo_to_existing_texture_supersedes_pending_edit() {
     assert_eq!(restored.key, key);
     finish(&mut app, &work, &ctx, slot, restored.run());
     finish(&mut app, &work, &ctx, slot, edited.run());
-    assert_eq!(app.renderer.thumb(PhotoId(1)).unwrap().pixels.as_ref().unwrap().pixels, original.pixels);
+    assert_eq!(app.renderer.thumb(PhotoId(1)).unwrap().cpu_image().unwrap().pixels, original.pixels);
 }
 
 /// First request: other buckets must not replace the pending job. Returns the pending key.
@@ -1880,7 +1929,7 @@ fn explicit_clear_repairs_same_key_bad_pixels_and_rejects_old_same_key_job() {
     request(&mut app);
     let (slot, corrupt) = take_job(&work);
     finish(&mut app, &work, &ctx, slot, corrupt.run());
-    assert_eq!(app.renderer.thumb(PhotoId(1)).unwrap().pixels.as_ref().unwrap().pixels[0].to_array(), [255, 0, 255, 255]);
+    assert_eq!(app.renderer.thumb(PhotoId(1)).unwrap().cpu_image().unwrap().pixels[0].to_array(), [255, 0, 255, 255]);
     // An old job can have the SAME render key and stale decoded pixels.
     let mut old = job.clone();
     old.source = lightcraft_engine::media::SourceRef::Loaded(Box::new(lightcraft_engine::media::DecodedSource::new(
@@ -1900,7 +1949,7 @@ fn explicit_clear_repairs_same_key_bad_pixels_and_rejects_old_same_key_job() {
     finish(&mut app, &work, &ctx, slot, old.run());
     assert_eq!(cache.get(key).unwrap().as_bytes(), expected.as_bytes());
     assert_eq!(
-        app.renderer.thumb(PhotoId(1)).unwrap().pixels.as_ref().unwrap().pixels.iter().flat_map(|c| c.to_array()).collect::<Vec<_>>(),
+        app.renderer.thumb(PhotoId(1)).unwrap().cpu_image().unwrap().pixels.iter().flat_map(|c| c.to_array()).collect::<Vec<_>>(),
         expected.as_bytes()
     );
 }
@@ -1925,7 +1974,7 @@ fn undo_to_embedded_thumb_rejects_late_full_render() {
     let (key_a, pixels_a) = {
         let shown = app.renderer.thumb(id).unwrap();
         assert_eq!(shown.quick, Some(QuickSource::Embedded));
-        (shown.key, shown.pixels.as_ref().unwrap().pixels.clone())
+        (shown.key, shown.cpu_image().unwrap().pixels.clone())
     };
     assert!(app.renderer.textures.contains_key(&quick_slot));
     assert!(!app.renderer.textures.contains_key(&full_slot));
@@ -1950,7 +1999,7 @@ fn undo_to_embedded_thumb_rejects_late_full_render() {
     {
         let restored = app.renderer.thumb(id).unwrap();
         assert_eq!(restored.key, key_a);
-        assert_eq!(restored.pixels.as_ref().unwrap().pixels, pixels_a);
+        assert_eq!(restored.cpu_image().unwrap().pixels, pixels_a);
         assert_eq!(restored.quick, Some(QuickSource::Embedded));
     }
     assert!(work.borrow().jobs.is_empty(), "restoring embedded-final A needs no full render");
@@ -1964,12 +2013,12 @@ fn undo_to_embedded_thumb_rejects_late_full_render() {
 
     let shown = app.renderer.thumb(id).unwrap();
     assert_eq!(shown.key, key_a, "late edited Thumb(B) must not replace restored embedded ThumbQuick(A)");
-    assert_eq!(shown.pixels.as_ref().unwrap().pixels, pixels_a);
+    assert_eq!(shown.cpu_image().unwrap().pixels, pixels_a);
     assert_eq!(shown.quick, Some(QuickSource::Embedded));
     let quick = app.renderer.textures.get(&quick_slot).expect("the correct embedded thumbnail must remain installed");
     assert_eq!(quick.key, key_a);
     assert_eq!(quick.quick, Some(QuickSource::Embedded));
-    assert_eq!(quick.pixels.as_ref().unwrap().pixels, pixels_a);
+    assert_eq!(quick.cpu_image().unwrap().pixels, pixels_a);
     assert!(!app.renderer.is_pending(full_slot));
 }
 
@@ -2847,7 +2896,7 @@ fn native_small_main_stays_linear_in_fit() {
     assert_eq!(options, egui::TextureOptions::LINEAR, "native small Main in Fit");
     let id = t.tex.id();
     let key = t.key;
-    let pixels = t.pixels.clone().unwrap();
+    let pixels = t.cpu_image().unwrap();
     assert_eq!(app.renderer.cpu_textures()[&id].magnification, egui::TextureFilter::Linear);
     // No render finishes during these switches: exercise the retained SizeHold texture.
     for (zoom, filter, changed) in [
@@ -2864,7 +2913,7 @@ fn native_small_main_stays_linear_in_fit() {
         assert_eq!(t.tex.id(), id);
         assert_eq!(t.tex.size(), [512, 512]);
         assert_eq!(t.key, key);
-        assert!(Arc::ptr_eq(t.pixels.as_ref().unwrap(), &pixels));
+        assert!(Arc::ptr_eq(&t.cpu_image().unwrap(), &pixels));
         let mut delta = ctx.tex_manager().write().take_delta();
         if changed {
             let updates = &delta.set[&id];
