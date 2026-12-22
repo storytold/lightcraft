@@ -8,13 +8,14 @@ use std::time::SystemTime;
 /// The largest profile file read (real display profiles are a few KiB to a few MiB).
 pub const MAX_PROFILE: u64 = 16 << 20;
 
-/// The bytes of profile file `path`, `None` when it can't be read or is implausibly large.
-pub fn load(path: &Path) -> Option<Vec<u8>> {
+/// The bytes of profile file `path`. `Ok(None)` is a file that is refused (empty or implausibly
+/// large); `Err` is a read that failed, which may work when tried again.
+fn read(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
     use std::io::Read as _;
-    let file = std::fs::File::open(path).ok()?;
+    let file = std::fs::File::open(path)?;
     let mut bytes = Vec::new();
-    file.take(MAX_PROFILE + 1).read_to_end(&mut bytes).ok()?;
-    (!bytes.is_empty() && bytes.len() as u64 <= MAX_PROFILE).then_some(bytes)
+    file.take(MAX_PROFILE + 1).read_to_end(&mut bytes)?;
+    Ok((!bytes.is_empty() && bytes.len() as u64 <= MAX_PROFILE).then_some(bytes))
 }
 
 #[derive(PartialEq, Eq)]
@@ -56,8 +57,13 @@ impl Cached {
         if stamp == self.stamp {
             return false;
         }
-        let bytes = stamp.as_ref().and_then(|stamp| load(&stamp.path));
-        self.stamp = stamp;
+        let (bytes, read_failed) = match stamp.as_ref().map(|stamp| read(&stamp.path)) {
+            Some(Ok(bytes)) => (bytes, false),
+            Some(Err(_)) => (None, true),
+            None => (None, false),
+        };
+        // A failed read is not remembered, so the next update reads the file again.
+        self.stamp = if read_failed { None } else { stamp };
         if bytes.as_ref() == self.bytes.as_deref() {
             return false;
         }
@@ -73,6 +79,10 @@ impl Cached {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn load(path: &Path) -> Option<Vec<u8>> {
+        read(path).ok().flatten()
+    }
 
     #[test]
     fn profile_files_are_read_with_a_size_cap() {
@@ -146,6 +156,22 @@ mod tests {
         std::fs::rename(temp, &path).unwrap();
         assert!(cache.update(Some(&path)));
         assert_eq!(cache.bytes().unwrap().as_slice(), b"other");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_read_is_not_remembered_but_a_refused_file_is() {
+        let dir = std::env::temp_dir().join(format!("profile-failed-read-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cache = Cached::default();
+        // The metadata is there but reading a directory fails.
+        assert!(read(&dir).is_err());
+        assert!(!cache.update(Some(&dir)));
+        assert!(cache.stamp.is_none(), "the next update must read again");
+        let empty = dir.join("empty.icc");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(!cache.update(Some(&empty)));
+        assert!(cache.stamp.is_some(), "a refused file is not read again until it changes");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

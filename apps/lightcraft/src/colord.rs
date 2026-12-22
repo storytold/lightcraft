@@ -33,10 +33,20 @@ const PROFILE: &str = "org.freedesktop.ColorManager.Profile";
 pub fn service(ctx: egui::Context) -> lightcraft_ui_egui::ScreenProfileWatch {
     let mut automatic = false;
     let mut worker: Option<Worker> = None;
+    // After a failed thread spawn, the earliest time to try again.
+    let mut retry_at: Option<Instant> = None;
     Box::new(move |enabled| {
         if automatic != enabled {
             automatic = enabled;
-            worker = enabled.then(|| Worker::start(ctx.clone())).flatten();
+            worker = None;
+            retry_at = None;
+            if enabled {
+                worker = Worker::start(ctx.clone());
+                retry_at = worker.is_none().then(|| Instant::now() + RETRY);
+            }
+        } else if enabled && worker.is_none() && retry_at.is_some_and(|at| Instant::now() >= at) {
+            worker = Worker::start(ctx.clone());
+            retry_at = worker.is_none().then(|| Instant::now() + RETRY);
         }
         worker.as_ref().and_then(|worker| worker.profile.lock().unwrap_or_else(PoisonError::into_inner).clone())
     })
@@ -69,6 +79,8 @@ type Wake = Weak<mpsc::SyncSender<()>>;
 fn watch(ctx: &egui::Context, published: &Mutex<Option<Arc<Vec<u8>>>>, changes: &mpsc::Receiver<()>, wake: &Wake) {
     let mut file = crate::profile_file::Cached::default();
     let mut connection = None;
+    // The last path colord answered with. A passing error keeps checking it instead of dropping the profile.
+    let mut last_path: Option<PathBuf> = None;
     while wake.strong_count() > 0 {
         if connection.is_none() {
             connection = connect().map(|conn| {
@@ -78,18 +90,25 @@ fn watch(ctx: &egui::Context, published: &Mutex<Option<Arc<Vec<u8>>>>, changes: 
         }
         let (path, wait) = match &connection {
             Some((conn, subscribed)) => match profile_path(conn, wake) {
-                Ok(path) => (path, if *subscribed { REFRESH } else { POLL }),
+                Ok(path) => {
+                    last_path.clone_from(&path);
+                    (path, if *subscribed { REFRESH } else { POLL })
+                }
                 Err(zbus::Error::MethodError(name, _, _))
                     if matches!(name.as_str(), "org.freedesktop.DBus.Error.ServiceUnknown" | "org.freedesktop.DBus.Error.NameHasNoOwner") =>
                 {
+                    last_path = None;
                     (None, RETRY)
                 }
                 Err(_) => {
                     close(connection.take());
-                    (None, RETRY)
+                    (last_path.clone(), POLL)
                 }
             },
-            None => (None, RETRY),
+            None => {
+                last_path = None;
+                (None, RETRY)
+            }
         };
         let deadline = Instant::now() + wait;
         // A calibrator can rewrite the selected file without notifying colord. Check just
