@@ -893,7 +893,10 @@ fn run(
                     e.clear();
                 }
                 let what = match &r {
-                    Some(Output::Image(r)) => format!("{}×{}", r.image.width, r.image.height),
+                    Some(Output::Image(r)) => match &r.deep {
+                        Some(deep) => format!("{}×{}", deep.width, deep.height),
+                        None => format!("{}×{}", r.image.width, r.image.height),
+                    },
                     Some(Output::Display { frame, .. }) => format!("{}×{}", frame.width, frame.height),
                     None => "GPU render".into(),
                 };

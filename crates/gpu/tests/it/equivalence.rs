@@ -1960,6 +1960,16 @@ fn deep_sdr_gradients_match_at_export_depth() {
             assert_eq!(gpu.image, gd.to_rgba8(), "{case}");
             assert_eq!(gpu.histogram, lightcraft_raster::Histogram::of_srgb8(&gpu.image), "{case}");
 
+            if let Some(limit) = limit {
+                inject_fault(Fault::Limit(limit));
+            }
+            let deep_only = RenderRequest { omit_deep_preview: true, ..req };
+            let export = try_render(&src, &info, &s, &deep_only, None).unwrap_or_else(|err| panic!("{case}: {err:?}"));
+            assert_eq!(export.deep.as_ref(), Some(&gd), "{case}");
+            assert_eq!((export.image.width, export.image.height), (0, 0), "{case}");
+            assert!(export.image.is_empty(), "{case}");
+            assert_eq!(export.histogram.total, 0, "{case}");
+
             let len = out_w * out_h * 3;
             match (depth, cd.samples, gd.samples) {
                 (OutputDepth::U16, DeepSamples::U16(c), DeepSamples::U16(g)) => {

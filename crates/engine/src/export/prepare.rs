@@ -460,10 +460,18 @@ impl PreparedExport {
         let file_name = self.file_name;
         match self.work {
             Work::Render(w) => {
-                let RenderWork { job, hdr_job, meta, opts, locations_unknown } = *w;
+                let RenderWork { mut job, hdr_job, meta, opts, locations_unknown } = *w;
+                job.request.omit_deep_preview = hdr_job.is_none();
+                let deep_only = job.request.deep_only();
                 let result = job.run();
                 let r = result.rendered?;
                 let gpu_fallback = result.gpu_fallback;
+                let (width, height) = if deep_only {
+                    let deep = r.deep.as_ref().ok_or("the export render has no high-bit-depth samples")?;
+                    (deep.width, deep.height)
+                } else {
+                    (r.image.width, r.image.height)
+                };
                 let (bytes, limit_quality) = match hdr_job {
                     Some(hj) => {
                         let hr = hj.run().rendered?;
@@ -475,8 +483,8 @@ impl PreparedExport {
                 Ok(Exported {
                     file_name,
                     bytes,
-                    width: r.image.width,
-                    height: r.image.height,
+                    width,
+                    height,
                     sidecars: Vec::new(),
                     gpu_fallback,
                     location_removed: locations_unknown.map(str::to_string),

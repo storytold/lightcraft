@@ -1344,14 +1344,13 @@ fn deep_output(samples: DeepSamples, plan: &Plan<'_>, req: &RenderRequest) -> Op
         Some(k) => deep.crop(k.x, k.y, k.w, k.h),
         None => deep,
     };
-    let image = deep.to_rgba8();
-    let histogram = Histogram::of_srgb8(&image);
+    let rendered = Rendered::from_deep(deep, req);
     // Keep the HDR safety check. For SDR exports, even a nonzero shadow can round to
     // black in the preview. Check the write markers at native depth instead.
     if req.depth == OutputDepth::F32Hdr {
-        nonblank(&histogram, w * h)?;
+        nonblank(&rendered.histogram, w * h)?;
     }
-    Some(Rendered { image, histogram, deep: Some(deep) })
+    Some(rendered)
 }
 
 /// The finished output `out` (`w × h` packed RGBA8) as a texture on the device, with its
