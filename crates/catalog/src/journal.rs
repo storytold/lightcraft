@@ -616,15 +616,15 @@ fn write_snapshot_owned(store: &mut dyn Store, seq: u64, mut snapshot: Catalog) 
         write!(b, "{{\"format\":\"{FORMAT}\",\"version\":{VERSION},\"seq\":{seq},\"catalog\":")?;
         // The shared grids, in first-appearance order. The pool is a serialization detail:
         // `snapshot` itself is never modified (log records, presets and XMP stay inline).
-        let mut pool: Vec<String> = Vec::new();
+        let mut pool: Vec<std::sync::Arc<str>> = Vec::new();
         let mut index: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
         {
             let mut see = |s: &lightcraft_develop::DevelopSettings| {
                 s.visit_seg_masks(&mut |m| {
                     // borrowed lookup: a grid every history step shares is not cloned just to
                     // find it already indexed (only a new grid is copied, into pool and table)
-                    if !m.data.is_empty() && !index.contains_key(m.data.as_str()) {
-                        index.insert(m.data.clone(), pool.len() as u32);
+                    if !m.data.is_empty() && !index.contains_key(&*m.data) {
+                        index.insert(m.data.to_string(), pool.len() as u32);
                         pool.push(m.data.clone());
                     }
                 });

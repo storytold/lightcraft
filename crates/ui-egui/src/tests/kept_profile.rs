@@ -99,7 +99,7 @@ fn a_mixed_metadata_read_shows_the_kept_profile_and_the_failure_apart() {
     let both = json!({"keptOwnProfile": 1, "failed": [{"id": 7, "error": "no readable sidecar"}]});
     app.after_command("photo.readMetadataFromFile", &json!({}), &Ok(both.clone()));
     let kept = crate::app::kept_own_profile_text(1).unwrap();
-    let failed = crate::app::metadata_read_failures(&both).unwrap();
+    let failed = crate::app::metadata_file_failures("photo.readMetadataFromFile", &both).unwrap();
     assert!(failed.contains("no readable sidecar") && !failed.contains(&kept), "{failed}");
     assert_eq!(app.ui.toast.as_ref().map(|t| t.0.as_str()), Some(kept.as_str()), "the profile notice is the toast");
     assert_eq!(app.ui.metadata_failed_toast.as_ref().map(|t| t.0.as_str()), Some(failed.as_str()), "the failure is its own message");
@@ -110,7 +110,11 @@ fn a_mixed_metadata_read_shows_the_kept_profile_and_the_failure_apart() {
     app.after_command("photo.readMetadataFromFile", &json!({}), &Ok(json!({"failed": [{"id": 7, "error": "no readable sidecar"}]})));
     assert!(app.ui.toast.is_none(), "{:?}", app.ui.toast);
     assert_eq!(app.ui.metadata_failed_toast.as_ref().map(|t| t.0.as_str()), Some(failed.as_str()));
-    assert_eq!(crate::app::metadata_read_failures(&json!({"keptOwnProfile": 1})), None, "no failure: the profile notice alone");
+    assert_eq!(
+        crate::app::metadata_file_failures("photo.readMetadataFromFile", &json!({"keptOwnProfile": 1})),
+        None,
+        "no failure: the profile notice alone"
+    );
 }
 
 /// A Read Metadata from File that reads every photo, after one that couldn't read a photo, clears the earlier failure

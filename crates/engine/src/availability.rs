@@ -171,6 +171,28 @@ impl Availability {
         cached.map(|c| c.0)
     }
 
+    /// `path` is there now (a file put back by this app): the cache says so at once, instead of
+    /// keeping a "gone" answer until the next check. Wakes the UI when that changes an answer.
+    /// No effect in synchronous mode, which checks every time.
+    pub fn found(&self, path: &str) {
+        let Some(wake) = &self.background else { return };
+        let changed = {
+            let mut st = lock(&self.state);
+            if st.in_flight.as_deref() == Some(path) {
+                st.invalidated = true;
+            }
+            let was_gone = st.gone.remove(path);
+            if was_gone {
+                st.gone_generation += 1;
+            }
+            let before = st.known.insert(path.to_string(), (true, std::time::Instant::now()));
+            was_gone || before.is_some_and(|(there, _)| !there)
+        };
+        if changed {
+            wake();
+        }
+    }
+
     /// Known to be missing (unknown counts as present).
     pub fn is_offline(&self, path: &str) -> bool {
         self.exists(path) == Some(false)
@@ -288,7 +310,7 @@ impl Availability {
                 let wakes = {
                     let mut st = lock(&state);
                     st.in_flight = None;
-                    if st.invalidated {
+                    if st.invalidated && !st.known.contains_key(&path) {
                         // The answer predates a write/delete. Keep the request pending and
                         // retry instead of restoring stale state after the invalidation.
                         st.queued.entry(path.clone()).or_insert(true);
@@ -299,6 +321,10 @@ impl Availability {
                         continue;
                     }
                     let notify = asked && st.queued.remove(&path).unwrap_or_default();
+                    // A restore supplied a newer answer, so no retry is needed.
+                    if st.invalidated {
+                        continue;
+                    }
                     let gone_changed = if ok { st.gone.remove(&path) } else { st.gone.insert(path.clone()) };
                     let prev = st.known.insert(path, (ok, std::time::Instant::now()));
                     let changed = prev.map(|p| p.0) != Some(ok);
@@ -435,6 +461,33 @@ mod tests {
         while !done() {
             assert!(std::time::Instant::now() < deadline, "timed out waiting: {what}");
             std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn a_probe_already_in_flight_cannot_mark_a_restored_file_gone() {
+        for asked in [true, false] {
+            let (started, start) = std::sync::mpsc::channel();
+            let (release, proceed) = std::sync::mpsc::channel();
+            let proceed = Mutex::new(proceed);
+            let mut a = Availability::default();
+            a.set_probe(Arc::new(move |_| {
+                started.send(()).unwrap();
+                held(&proceed).recv().unwrap();
+                false
+            }));
+            a.run_in_background(Arc::new(|| {}));
+            if asked {
+                assert_eq!(a.exists("photo"), None);
+            } else {
+                assert!(a.sweep(vec!["photo".into()]));
+            }
+            start.recv_timeout(Duration::from_secs(20)).unwrap();
+            a.found("photo");
+            release.send(()).unwrap();
+            wait_until("the probe to finish", || !lock(&a.state).worker);
+            assert_eq!(a.exists("photo"), Some(true));
+            assert!(!a.is_gone("photo") && !lock(&a.state).queued.contains_key("photo"));
         }
     }
 

@@ -1172,6 +1172,64 @@ impl Default for Optics {
     }
 }
 
+/// Detail and local-contrast settings the camera itself recorded in the raw file, on Camera Raw's slider scale: the
+/// `camera-raw-defaults` (`crd:`) XMP that Nikon Z bodies write from their Picture Control and noise reduction
+/// (issue #6397). Camera/file data like [`EmbeddedLens`], read from the file at import and, when the Import setting
+/// asks for it, applied over the camera defaults to make the photo's import look. Nothing is stored on the photo
+/// record. `None` fields keep LightCraft's own raw default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CameraDetail {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sharpen_amount: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sharpen_radius: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sharpen_detail: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sharpen_masking: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nr_luminance: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nr_detail: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nr_contrast: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nr_color: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nr_color_detail: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nr_color_smoothness: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clarity: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub texture: Option<f64>,
+}
+
+impl CameraDetail {
+    /// The recorded values over `s`, each kept within its slider's range.
+    pub fn apply_to(&self, s: &mut DevelopSettings) {
+        let set = |slot: &mut f64, v: Option<f64>, id: &str| {
+            if let Some(v) = v.filter(|v| v.is_finite()) {
+                *slot = crate::controls::find(id).map_or(v, |c| c.clamp(v));
+            }
+        };
+        let d = &mut s.detail;
+        set(&mut d.sharpen_amount, self.sharpen_amount, "detail.sharpenAmount");
+        set(&mut d.sharpen_radius, self.sharpen_radius, "detail.sharpenRadius");
+        set(&mut d.sharpen_detail, self.sharpen_detail, "detail.sharpenDetail");
+        set(&mut d.sharpen_masking, self.sharpen_masking, "detail.sharpenMasking");
+        set(&mut d.nr_luminance, self.nr_luminance, "detail.nrLuminance");
+        set(&mut d.nr_detail, self.nr_detail, "detail.nrDetail");
+        set(&mut d.nr_contrast, self.nr_contrast, "detail.nrContrast");
+        set(&mut d.nr_color, self.nr_color, "detail.nrColor");
+        set(&mut d.nr_color_detail, self.nr_color_detail, "detail.nrColorDetail");
+        set(&mut d.nr_color_smoothness, self.nr_color_smoothness, "detail.nrColorSmoothness");
+        set(&mut s.effects.clarity, self.clarity, "effects.clarity");
+        set(&mut s.effects.texture, self.texture, "effects.texture");
+    }
+}
+
 /// Lens corrections embedded in the file, converted to the oriented, default-cropped image: a DNG's `OpcodeList3`
 /// (`WarpRectilinear`, `FixVignetteRadial`), or a raw reader's equivalent of the camera's own correction (Panasonic /
 /// Leica RW2 distortion, `lightcraft_raw`'s `vendor/rw2.rs`). This is camera/file data (stored on the photo record, not in the develop

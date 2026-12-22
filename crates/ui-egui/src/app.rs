@@ -240,6 +240,8 @@ impl LightcraftApp {
             display_error: None,
             screen_profile: None,
             screen_profile_read: None,
+            awake_told: None,
+            awake_failed: None,
             system_reduce_motion: None,
             system_reduce_motion_read: None,
             library_problem: None,
@@ -688,10 +690,10 @@ impl LightcraftApp {
                 }
             }
             Ok(v) if id == "faces.detect" => self.ui.status = detect_summary(v),
-            // (a read with no failures clears an earlier read's: it would otherwise stay beside the new result)
-            Ok(v) if id == "photo.readMetadataFromFile" => {
+            // (a read or save with no failures clears an earlier one's: it would otherwise stay beside the new result)
+            Ok(v) if ["photo.readMetadataFromFile", "photo.saveMetadataToFile"].contains(&id) => {
                 let until = self.tick_now() + ERROR_TOAST_SECONDS;
-                self.ui.metadata_failed_toast = metadata_read_failures(v).map(|message| (message, until));
+                self.ui.metadata_failed_toast = metadata_file_failures(id, v).map(|message| (message, until));
             }
             Ok(v) if id == "faces.renamePerson" => {
                 let to = v["to"].as_str().unwrap_or("").to_string();
@@ -1185,6 +1187,7 @@ impl LightcraftApp {
     /// up on, so it is waited for past `timeout`, up to [`WARM_UP_EXIT_WAIT`]. `false`: a deadline
     /// passed first (the host exits anyway). The app renders nothing afterwards.
     pub fn shutdown(&mut self, timeout: std::time::Duration) -> bool {
+        self.release_keep_awake();
         lightcraft_engine::gpu::begin_shutdown();
         #[cfg(not(target_arch = "wasm32"))]
         let t0 = std::time::Instant::now();
@@ -1407,15 +1410,20 @@ pub(crate) fn detect_summary(v: &Value) -> String {
     }
 }
 
-/// The error toast of a Read Metadata from File whose result names photos it couldn't read (`None` when it read them
-/// all): how many it couldn't read, and the first one's reason. It shows on its own line
+/// The error toast of a Read Metadata from File or Save Metadata to File (`id`) whose result names photos it couldn't
+/// read or write (`None` when it did them all): how many, and the first one's reason. It shows on its own line
 /// ([`crate::state::UiState::metadata_failed_toast`]), so a mixed result keeps the profile notice
 /// [`LightcraftApp::toast_kept_notices`] gave for the same read beside it.
-pub(crate) fn metadata_read_failures(v: &Value) -> Option<String> {
+pub(crate) fn metadata_file_failures(id: &str, v: &Value) -> Option<String> {
     let failed = v["failed"].as_array()?;
     let reason = failed.first()?["error"].as_str().unwrap_or_default();
     let n = failed.len();
-    Some(i18n::tr_format!("Couldn't read metadata for {n} photo{}: {reason}", i18n::plural_s(n), n = n, reason = reason))
+    let s = i18n::plural_s(n);
+    Some(if id == "photo.saveMetadataToFile" {
+        i18n::tr_format!("Couldn't save metadata for {n} photo{}: {reason}", s, n = n, reason = reason)
+    } else {
+        i18n::tr_format!("Couldn't read metadata for {n} photo{}: {reason}", s, n = n, reason = reason)
+    })
 }
 
 /// What to say when a SAM 3 download ended while its dialog was closed: the text, and whether it is
