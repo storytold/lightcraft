@@ -2555,7 +2555,7 @@ fn preview_build_at_the_test_gate_completes_without_cancel() {
 }
 
 /// Colour range: a click samples the colour under it, so the mask selects that colour (white
-/// in the mask view) and not a different one; ⇧ adds samples, up to five.
+/// in the mask view) and not a different one; ⇧ adds samples, up to the list's limit.
 #[test]
 fn color_range_sampling_selects_the_clicked_colour() {
     use lightcraft_pipeline::{MaskView, Overlay};
@@ -2581,16 +2581,49 @@ fn color_range_sampling_selects_the_clicked_colour() {
     let img = mask(&mut s);
     let (centre, corner) = (at(&img, 0.5, 0.5), at(&img, 0.03, 0.03));
     assert!(centre > 200 && corner < centre / 2, "the sampled colour is selected: centre {centre}, corner {corner}");
-    // ⇧-click adds, at most five
-    for _ in 0..6 {
+    // ⇧-click adds, until the list is full
+    let max = lightcraft_develop::MAX_COLOR_RANGE_SAMPLES;
+    for _ in 1..max {
         s.execute("mask.sampleColor", &json!({"x": 0.03, "y": 0.03, "add": true})).unwrap();
     }
-    let n = s.execute("mask.sampleColor", &json!({"x": 0.5, "y": 0.52, "add": true})).unwrap()["samples"].as_array().unwrap().len();
-    assert_eq!(n, 5);
+    let samples = |s: &Session| s.develop_of(id).unwrap().masks[0].components[0].shape.clone();
+    let full = samples(&s);
+    assert!(matches!(&full, lightcraft_develop::MaskShape::ColorRange { samples, .. } if samples.len() == max));
+    assert!(s.execute("mask.sampleColor", &json!({"x": 0.5, "y": 0.52, "add": true})).is_err(), "the list is full");
+    assert!(s.execute("mask.sampleColor", &json!({"x": 0.4, "y": 0.4, "x2": 0.6, "y2": 0.6, "add": true})).is_err(), "the list is full");
+    assert_eq!(samples(&s), full);
     assert!(at(&mask(&mut s), 0.03, 0.03) > 200, "the added colour is selected too");
     // a plain click starts over
     assert_eq!(s.execute("mask.sampleColor", &json!({"x": 0.5, "y": 0.5})).unwrap()["samples"].as_array().unwrap().len(), 1);
     assert!(s.execute("mask.sampleColor", &json!({"x": 1.5, "y": 0.5})).is_err());
+}
+
+/// Colour range: an area samples the colours under it, replacing the samples or (⇧) adding what
+/// they don't cover yet, in one undo step.
+#[test]
+fn color_range_sampling_an_area() {
+    let mut s = demo();
+    let id = s.catalog.photos().find(|p| p.meta.keywords.iter().any(|k| k == "flower")).unwrap().id;
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    s.execute("mask.add", &json!({"kind": "colorRange"})).unwrap();
+    let count = |r: &Value| r["samples"].as_array().unwrap().len();
+    let r = s.execute("mask.sampleColor", &json!({"x": 0.3, "y": 0.3, "x2": 0.7, "y2": 0.7})).unwrap();
+    assert!(count(&r) >= 1 && r["added"] == count(&r), "{r}");
+    // (areas of one pixel: the centre, then the differently coloured corner)
+    let r = s.execute("mask.sampleColor", &json!({"x": 0.5, "y": 0.5, "x2": 0.5, "y2": 0.5})).unwrap();
+    assert_eq!(count(&r), 1, "an area replaces the samples: {r}");
+    let centre = r["samples"][0].clone();
+    let corner = json!({"x": 0.03, "y": 0.03, "x2": 0.03, "y2": 0.03, "add": true});
+    let r = s.execute("mask.sampleColor", &corner).unwrap();
+    assert!(count(&r) == 2 && r["added"] == 1 && r["samples"][0] == centre, "{r}");
+    let r = s.execute("mask.sampleColor", &corner).unwrap();
+    assert!(count(&r) == 2 && r["added"] == 0, "already sampled: {r}");
+    // one undo takes back the last area that added something, not the one that didn't
+    s.execute("edit.undo", &json!({})).unwrap();
+    let d = s.develop_of(id).unwrap();
+    assert!(matches!(&d.masks[0].components[0].shape, lightcraft_develop::MaskShape::ColorRange { samples, .. } if samples.len() == 1));
+    assert!(s.execute("mask.sampleColor", &json!({"x": 0.3, "y": 0.3, "x2": 0.7})).is_err(), "x2 without y2");
+    assert!(s.execute("mask.sampleColor", &json!({"x": 1.2, "y": 0.3, "x2": 1.6, "y2": 0.7})).is_err(), "off the photo");
 }
 
 #[test]

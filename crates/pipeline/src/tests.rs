@@ -1543,3 +1543,35 @@ fn camera_chroma_bound_starts_at_v28() {
     let v28 = at(Process::V28.version());
     assert!(v26.iter().zip(&v28).any(|(a, b)| (a - b).abs() > 1e-4), "V28 bounds the camera chroma, V26 does not");
 }
+
+#[test]
+fn color_range_area_sampling_picks_the_colours_under_the_rectangle() {
+    use crate::{color_range_sample, color_range_sample_area};
+    use lightcraft_geom::Point;
+    // two flat colours side by side
+    let src = Rgb32f::from_fn(640, 64, |x, _| if x < 320 { [0.3, 0.05, 0.05] } else { [0.05, 0.1, 0.35] });
+    let info = SourceInfo::default();
+    let s = DevelopSettings::default();
+    let req = RenderRequest::fit(640, 64);
+    let point = |x: f64| color_range_sample(&src, &info, &s, &req, Point::new(x, 0.5)).unwrap();
+    let (left, right) = (point(0.2), point(0.8));
+    let area = |a: (f64, f64), b: (f64, f64), near: &[[f64; 3]]| {
+        color_range_sample_area(&src, &info, &s, &req, [Point::new(a.0, a.1), Point::new(b.0, b.1)], near, 8)
+    };
+    let close = |a: &[f64; 3], b: &[f64; 3]| crate::masks::color_range_distance(a.map(|v| v as f32), b.map(|v| v as f32)) < 0.02;
+
+    let both = area((0.1, 0.1), (0.9, 0.9), &[]).unwrap();
+    assert!(both.iter().any(|c| close(c, &left)) && both.iter().any(|c| close(c, &right)), "{both:?}");
+    assert!(both.iter().all(|c| close(c, &left) || close(c, &right)), "{both:?}");
+    assert!(area((0.1, 0.1), (0.9, 0.9), &both).unwrap().is_empty(), "nothing new the second time");
+
+    // (a grid as fine as the pixels has points on the edge: their blend is not one of the colours)
+    let edge = area((0.475, 0.1), (0.525, 0.9), &[]).unwrap();
+    assert!(edge.iter().all(|c| close(c, &left) || close(c, &right)), "{edge:?}");
+
+    let half = area((0.05, 0.1), (0.4, 0.9), &[]).unwrap();
+    assert!(!half.is_empty() && half.iter().all(|c| close(c, &left)), "{half:?}");
+    let past = area((0.6, -0.5), (1.8, 1.7), &[]).unwrap();
+    assert!(!past.is_empty() && past.iter().all(|c| close(c, &right)), "clipped to the photo: {past:?}");
+    assert!(area((1.2, 0.2), (1.6, 0.8), &[]).is_none(), "wholly outside");
+}

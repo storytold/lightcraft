@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Drag over the photo to pick a range of colours
+- With a Color Range mask's eyedropper, drag a rectangle over the photo to pick the colours under it, up to eight at
+  a time, leaving out colours already picked. A click still picks one colour, ⇧ adds to the samples, and Esc gives
+  up a rectangle while you drag. A mask now takes up to 64 samples (before, five). Agents: `mask.sampleColor` takes
+  `x2` and `y2`, the opposite corner of the rectangle (issue #6532).
+
 ### A clearer selection in the filmstrip
 - A selected thumbnail in the filmstrip now has a ring set a little apart from the picture, in place of the grey
   cell behind it. The active photo's ring is the heavier one. The grid, Compare and Survey are unchanged.

@@ -3296,6 +3296,79 @@ fn color_range_pick_button_samples_the_photo() {
     h.settle(SETTLE);
 }
 
+/// A photo with an empty colour range and the eyedropper armed.
+fn color_range_armed() -> Headless {
+    let mut h = detail("panel.masking");
+    exec(&mut h, "mask.add", json!({"kind": "colorRange"}));
+    h.app.ui.tool = "colorRange".into();
+    h.settle(SETTLE);
+    h
+}
+
+/// Drags the eyedropper from `a` to `b` (fractions of the photo on screen).
+fn drag_area(h: &mut Headless, a: (f64, f64), b: (f64, f64), shift: bool) {
+    let events = json!([{"kind": "down", "x": a.0, "y": a.1}, {"kind": "drag", "x": b.0, "y": b.1}, {"kind": "up", "x": b.0, "y": b.1}]);
+    let r = h.request("ui.pointer", json!({"shift": shift, "events": events}), INPUT);
+    assert_eq!(r["ok"], true, "{r}");
+}
+
+#[test]
+fn color_range_drag_samples_the_area_under_it() {
+    let mut h = color_range_armed();
+    let area = json!({"x": 0.21, "y": 0.31, "x2": 0.63, "y2": 0.73});
+    drag_area(&mut h, (0.21, 0.31), (0.63, 0.73), false);
+    let dragged = color_samples(&h);
+    exec(&mut h, "mask.sampleColor", area.clone());
+    assert_close(&color_samples(&h), &dragged);
+
+    // ⇧ keeps the earlier samples
+    let first = json!({"x": 0.05, "y": 0.05});
+    exec(&mut h, "mask.sampleColor", first.clone());
+    let earlier = color_samples(&h);
+    let mut add = area;
+    add["add"] = json!(true);
+    exec(&mut h, "mask.sampleColor", add);
+    let expected = color_samples(&h);
+    exec(&mut h, "mask.sampleColor", first);
+    drag_area(&mut h, (0.21, 0.31), (0.63, 0.73), true);
+    let got = color_samples(&h);
+    assert_close(&got, &expected);
+    assert_eq!(got[0], earlier[0]);
+    assert!(got.as_array().unwrap().len() > 1, "{got}");
+}
+
+#[test]
+fn escape_gives_up_only_the_color_range_rectangle() {
+    let mut h = color_range_armed();
+    brush_at(&mut h, 0.05, 0.05);
+    let before = color_samples(&h);
+    let view = h.app.ui.view;
+    pointer(&mut h, json!([{"kind": "down", "x": 0.2, "y": 0.3}, {"kind": "drag", "x": 0.6, "y": 0.7}]));
+    let r = h.request("ui.key", json!({"key": "Escape"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    pointer(&mut h, json!([{"kind": "drag", "x": 0.7, "y": 0.8}, {"kind": "up", "x": 0.7, "y": 0.8}]));
+    assert_eq!(color_samples(&h), before, "a cancelled rectangle samples nothing");
+    assert_eq!(h.app.ui.tool, "colorRange", "the eyedropper stays armed");
+    assert_eq!(h.app.ui.view, view);
+    drag_area(&mut h, (0.2, 0.3), (0.6, 0.7), false);
+    assert_ne!(color_samples(&h), before, "the next drag samples");
+}
+
+#[test]
+fn color_range_drag_maps_through_crop_and_zoom() {
+    let mut h = color_range_armed();
+    exec(&mut h, "crop.set", json!({"rect": [0.2, 0.1, 0.9, 0.8]}));
+    h.app.ui.zoom = crate::state::Zoom::Percent(200.0);
+    h.app.ui.pan = (0.5, 0.5);
+    h.settle(SETTLE);
+    drag_area(&mut h, (0.47, 0.47), (0.53, 0.53), false);
+    let dragged = color_samples(&h);
+    let c = develop(&h).crop.geometry.rect;
+    let (x, y) = (|f: f64| c.x0 + f * (c.x1 - c.x0), |f: f64| c.y0 + f * (c.y1 - c.y0));
+    exec(&mut h, "mask.sampleColor", json!({"x": x(0.47), "y": y(0.47), "x2": x(0.53), "y2": y(0.53)}));
+    assert_close(&color_samples(&h), &dragged);
+}
+
 #[test]
 fn a_selected_develop_slider_accepts_wheel_nudges() {
     let mut h = detail("panel.edit");
