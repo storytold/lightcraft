@@ -8399,6 +8399,7 @@ fn an_infrared_negative_import_measures_auto_for_its_stock_before_look() {
         assert!(p.develop.infrared && p.develop.negative.measured.is_some());
         assert!(!look.infrared);
         assert_eq!(look.negative.enabled, before_converts);
+        assert_eq!(look.negative.measured.is_some(), before_converts, "the look is measured on its own scan");
         for (d, pixels) in [(&p.develop, &infrared), (look, &stock)] {
             let mut expected = (**d).clone();
             crate::work_out_auto_wb(pixels, &info, &mut expected);

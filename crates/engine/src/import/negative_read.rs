@@ -3,8 +3,9 @@
 //! A photo whose settings come out of the import with Convert Negative on and no measurement is measured as
 //! `develop.negative` measures a photo it switches on: on the preview-size scan, inside the photo's crop and orientation,
 //! with its own measurement border and balance choice. The scan is read in [`ImportJob::prepare`] (on the import's
-//! worker), with the settings the worker predicts for the file; a file holds only the measurement and the inputs it was
-//! made with ([`ScanRead`]), never the pixels. [`commit_prepared`](super::commit_prepared) stores the measurement when
+//! worker), with the settings the worker predicts for the file (and again for its import look, when the look converts a
+//! negative with other scan inputs); a file holds only the measurements and the inputs they were made with
+//! ([`ScanRead`]), never the pixels. [`commit_prepared`](super::commit_prepared) stores the measurement when
 //! the settings the photo ends with still have those inputs ([`store`]).
 
 use std::collections::HashMap;
@@ -59,6 +60,18 @@ pub(super) struct ScanRead {
     /// fingerprint of its file); `None`: the scan was decoded without one.
     decoded_with: Option<String>,
     found: Result<NegativeMeasurement, String>,
+    /// The import look's own scan, when the look converts a negative with other inputs than the settings (another infrared
+    /// mode, say) and so can't take this measurement. A failed look scan leaves the look unmeasured, as it was.
+    look: Option<Box<ScanRead>>,
+}
+
+impl ScanRead {
+    /// The measurements this read made (the settings' and the import look's) that `usable` accepts, each with the inputs it
+    /// was made with.
+    fn measurements(&self, usable: impl Fn(&ScanRead) -> bool) -> Vec<(&ScanInputs, NegativeMeasurement)> {
+        let reads = std::iter::once(self).chain(self.look.as_deref());
+        reads.filter(|r| usable(r)).filter_map(|r| r.found.as_ref().ok().map(|m| (&r.inputs, *m))).collect()
+    }
 }
 
 /// Shown for a photo whose final settings convert it while the worker predicted another conversion or none.
@@ -82,19 +95,20 @@ pub(super) fn store(s: &crate::Session, read: Option<ScanRead>, p: &mut Photo) -
         // (no read: none was asked for, the worker predicted settings that don't convert)
         Some(_) | None => return Some(CHANGED.into()),
     };
-    let m = match read.found {
-        Ok(m) => m,
-        Err(why) => return Some(why),
-    };
+    // (the look's own scan is stored even when the settings' failed: the look can be restored on its own)
+    // (a measurement made with a camera profile that the session no longer has was made for other settings)
+    let found = read.measurements(|r| r.decoded_with == decoded_with(s, &r.inputs));
     let put = |d: &mut Arc<DevelopSettings>| {
-        if needs_measuring(d) && ScanInputs::of(d) == read.inputs {
-            Arc::make_mut(d).negative.measured = Some(m);
+        if needs_measuring(d)
+            && let Some((_, m)) = found.iter().find(|(inputs, _)| ScanInputs::of(d) == **inputs)
+        {
+            Arc::make_mut(d).negative.measured = Some(*m);
         }
     };
     put(&mut p.develop);
     p.import_look.iter_mut().for_each(put);
     p.history.iter_mut().for_each(|step| put(&mut step.settings));
-    None
+    read.found.as_ref().err().cloned()
 }
 
 /// Which new photos the import measures, and with which settings: taken from the session when the job is made.
@@ -184,6 +198,8 @@ impl ScanReader {
             i: usize,
             /// The scan to measure, with the profile it is decoded with.
             scan: Option<(SourceRef, Option<String>)>,
+            /// The import look's own scan, when it converts a negative with other scan inputs than the settings.
+            look_scan: Option<(SourceRef, Option<String>)>,
             /// The thumbnail for Auto, and the import look's thumbnail when it uses a different decode.
             auto: Option<(SourceRef, Option<SourceRef>)>,
             /// The settings the photo is predicted to end with.
@@ -201,8 +217,8 @@ impl ScanReader {
             if p.is_video() {
                 continue;
             }
-            let scan = needs_measuring(&p.develop).then(|| {
-                let profile = ScanInputs::of(&p.develop).profile.and_then(|id| self.profiles.get(&id).cloned());
+            let scan_of = |d: &DevelopSettings| {
+                let profile = ScanInputs::of(d).profile.and_then(|id| self.profiles.get(&id).cloned());
                 let from = SourceRef::File {
                     path: r.stored.clone(),
                     max_edge: crate::cmd::SCAN.max_edge(),
@@ -210,16 +226,24 @@ impl ScanReader {
                     fallback: None,
                     denoise: None,
                     camera_profile: profile.clone(),
-                    outliers: p.develop.removes_hot_pixels(),
-                    infrared: crate::media::uses_infrared(&p, &p.develop),
+                    outliers: d.removes_hot_pixels(),
+                    infrared: crate::media::uses_infrared(&p, d),
                     lens: crate::media::chosen_lens(&p),
                     reduced: None,
                 };
                 (from, profile.map(|(id, _)| id))
-            });
+            };
+            let scan = needs_measuring(&p.develop).then(|| scan_of(&p.develop));
+            // (an import look that can't take the settings' measurement, with another infrared mode or profile, say, is
+            // measured on the scan decoded for it)
+            let look_scan = p
+                .import_look
+                .as_deref()
+                .filter(|l| scan.is_some() && needs_measuring(l) && ScanInputs::of(l) != ScanInputs::of(&p.develop))
+                .map(scan_of);
             let auto = auto.ask(r).map(|from| (from, auto.ask_look(r)));
             if scan.is_some() || auto.is_some() {
-                asked.push(Ask { i, scan, auto, d: p.develop, look: p.import_look, before_recipe });
+                asked.push(Ask { i, scan, look_scan, auto, d: p.develop, look: p.import_look, before_recipe });
             }
         }
         // (a few files at once: each is a preview-size image until it is measured)
@@ -232,21 +256,23 @@ impl ScanReader {
                     if cancel.load(Relaxed) {
                         return None;
                     }
-                    let scan = a.scan.as_ref().map(|(from, decoded_with)| {
-                        let found =
-                            from.load_source().and_then(|src| crate::cmd::measure_read(&src.image, &a.d, "library.import").map_err(|u| u.why));
-                        ScanRead { inputs: ScanInputs::of(&a.d), decoded_with: decoded_with.clone(), found }
+                    let measure = |(from, decoded_with): &(SourceRef, Option<String>), d: &DevelopSettings| {
+                        let found = from.load_source().and_then(|src| crate::cmd::measure_read(&src.image, d, "library.import").map_err(|u| u.why));
+                        ScanRead { inputs: ScanInputs::of(d), decoded_with: decoded_with.clone(), found, look: None }
+                    };
+                    let scan = a.scan.as_ref().map(|from| {
+                        let look = a.look_scan.as_ref().zip(a.look.as_deref()).map(|(from, d)| Box::new(measure(from, d)));
+                        ScanRead { look, ..measure(from, &a.d) }
                     });
                     let auto_read = a.auto.as_ref().and_then(|(from, look_from)| match from.load_source() {
                         Ok(src) => {
                             // (the settings the commit will hold, each with the measurement `store` gives it: one Auto per
                             // distinct conversion, and one result where they match)
-                            let found = scan.as_ref().and_then(|s| s.found.as_ref().ok().map(|m| (&s.inputs, *m)));
+                            let found = scan.as_ref().map(|s| s.measurements(|_| true)).unwrap_or_default();
                             let with_scan = |d: &DevelopSettings| {
                                 let mut d = d.clone();
-                                if let Some((inputs, m)) = &found
-                                    && needs_measuring(&d)
-                                    && ScanInputs::of(&d) == **inputs
+                                if needs_measuring(&d)
+                                    && let Some((_, m)) = found.iter().find(|(inputs, _)| ScanInputs::of(&d) == **inputs)
                                 {
                                     d.negative.measured = Some(*m);
                                 }
