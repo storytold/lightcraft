@@ -712,7 +712,11 @@ fn meta_field(app: &mut LightcraftApp, ui: &mut egui::Ui, label: &str, key: &str
     let value = if mixed { "" } else { value };
     let widget = format!("field:{key}");
     let library_only = lightcraft_catalog::Meta::COUNTRY_CODE_LIBRARY_ONLY.filter(|_| key == "countryCode").map(crate::i18n::tr);
+    let mut begun = None;
     let r = edit_field(ui, id, value, mixed, targets, |ui, text, edit| {
+        if key == "countryCode" {
+            begun = Some(edit.clone());
+        }
         let field = if lines > 1 {
             crate::text_field::TextField::multiline(&widget, text).rows(lines)
         } else {
@@ -732,10 +736,10 @@ fn meta_field(app: &mut LightcraftApp, ui: &mut egui::Ui, label: &str, key: &str
     if let Some(save) = r.save {
         // a refused edit (a country code that isn't two letters) says why instead of silently reverting
         let refused = save.params[key].as_str().filter(|t| key == "countryCode" && lightcraft_catalog::Meta::country_code_of(t).is_none());
-        if let (Some(typed), Some(crate::text_field::Ending::Return)) = (refused, r.ending) {
+        if let (Some(typed), Some(crate::text_field::Ending::Return), Some(begun)) = (refused, r.ending, begun) {
             // the text typed stays in the field, still edited, to be corrected (Esc gives it up; leaving the field does too)
             let seen = ui.ctx().cumulative_pass_nr();
-            let edit = FieldEdit { text: typed.to_owned(), start: value.to_owned(), targets: Arc::clone(targets), mixed, typed: true, seen };
+            let edit = FieldEdit { text: typed.to_owned(), typed: true, seen, ..begun };
             ui.data_mut(|d| d.insert_temp(id, Some(edit)));
             crate::text_field::focus(ui.ctx(), &widget);
         }
