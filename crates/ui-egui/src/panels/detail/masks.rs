@@ -957,7 +957,9 @@ pub(super) fn color_range_pick(app: &mut LightcraftApp, ui: &egui::Ui, resp: &eg
     if ui.input(|i| i.pointer.primary_pressed()) {
         let at = ui.input(|i| i.pointer.press_origin()).filter(|q| resp.is_pointer_button_down_on() && clip.contains(*q));
         ui.data_mut(|d| match at {
-            Some(q) => d.insert_temp(color_area_press(), (photo, q)),
+            Some(q) => {
+                d.insert_temp(color_area_press(), (photo, q));
+            }
             None => d.remove::<(PhotoId, Pos2)>(color_area_press()),
         });
     }
