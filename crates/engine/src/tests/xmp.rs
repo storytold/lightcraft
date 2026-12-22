@@ -3750,3 +3750,35 @@ fn a_country_code_edit_alone_writes_no_sidecar_but_other_text_does() {
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&lib);
 }
+
+#[test]
+fn a_country_code_alone_is_left_out_of_the_sidecar_write_per_photo_and_on_undo_and_redo() {
+    let src = temp_dir("code-per-photo");
+    let lib = temp_dir("code-per-photo-library");
+    write_png(&src.join("a.png"), 3);
+    write_png(&src.join("b.png"), 4);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src]})).unwrap();
+    let id = |s: &Session, name: &str| s.catalog.photos().find(|p| p.file_name == name).unwrap().id.0;
+    let (a, b) = (id(&s, "a.png"), id(&s, "b.png"));
+    s.execute("photo.setMeta", &json!({"ids": [a], "city": "Paris"})).unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    let _ = std::fs::remove_file(src.join("a.xmp"));
+    let _ = std::fs::remove_file(src.join("b.xmp"));
+    // a already has the city, b has not: only b's text changes, so only b gets a sidecar
+    s.execute("photo.setMeta", &json!({"ids": [a, b], "city": "Paris", "countryCode": "FR"})).unwrap();
+    assert!(!src.join("a.xmp").exists() && src.join("b.xmp").exists(), "the sidecar of the photo changed in its code alone is left out");
+    // undo and redo of a code alone write none either
+    let _ = std::fs::remove_file(src.join("a.xmp"));
+    s.execute("photo.setMeta", &json!({"ids": [a], "countryCode": "DE"})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(!src.join("a.xmp").exists(), "undo and redo of a country code alone write no sidecar");
+    // a position cleared on purpose is still written
+    s.execute("photo.setMeta", &json!({"ids": [a], "gps": null, "countryCode": "IT"})).unwrap();
+    assert!(src.join("a.xmp").exists(), "an explicit position change keeps its sidecar write");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}

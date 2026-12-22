@@ -279,7 +279,7 @@ fn apply_fill(s: &mut Session, p: &Value) -> Result<Value> {
     let changed = ops.len();
     let job_id = job.id;
     // (a code only the library holds, on a photo whose text was complete, makes no sidecar)
-    s.skip_auto_write_for_library_only(&ops);
+    s.exempt_library_only_from_auto_write(&ops, &[]);
     if changed > 0
         && let Err(e) = s.commit("Fill locations in view", Op::Batch { ops })
     {
@@ -553,7 +553,7 @@ fn reverse(s: &mut Session, p: &Value) -> Result<Value> {
     drop(task);
     let changed = ops.len();
     if !bool_or(p, "dryRun", false) && changed > 0 {
-        s.skip_auto_write_for_library_only(&ops);
+        s.exempt_library_only_from_auto_write(&ops, &[]);
         s.commit("Reverse Geocode", Op::Batch { ops })?;
     }
     Ok(json!({"looked": todo.len(), "found": found.len(), "changed": changed, "photos": found, "attribution": GEONAMES_ATTRIBUTION}))
