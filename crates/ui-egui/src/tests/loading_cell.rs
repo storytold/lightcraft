@@ -152,6 +152,28 @@ fn the_filmstrip_tells_loading_from_unreadable_too() {
     assert_eq!(spoken_loading(&h), 0, "no tile says it is loading once the failure is known");
 }
 
+/// The second window's grid paints the same cue, so its tiles' accessible names say it too, and stop once the
+/// failure is known.
+#[test]
+fn the_second_windows_grid_says_a_thumbnail_is_loading() {
+    let (mut h, open) = app_with_held_thumbnails(ViewMode::PhotoGrid);
+    h.view.ctx.enable_accesskit();
+    first_grid_frame(&mut h);
+    let main = spoken_loading(&h);
+    let r = h.request("engine.execute", serde_json::json!({"command": "view.secondWindow", "params": {"view": "grid"}}), Duration::ZERO);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+    let tiles = ids(&h, crate::panels::second::PHOTO_WIDGET_PREFIX);
+    assert!(!tiles.is_empty(), "the second window's grid is drawn");
+    let second = spoken_loading(&h) - main;
+    assert!(second > 0 && second <= tiles.len(), "{second} of the second window's {} tiles say they are loading", tiles.len());
+    open.set(true);
+    assert!(h.settle(SETTLE));
+    h.step();
+    assert_eq!(spoken_loading(&h), 0, "no tile says it is loading once the failure is known");
+}
+
 /// An unedited raw asks only for its embedded preview, so a preview that can't be read is the tile's whole
 /// failure: the loading dots go, the failure mark is drawn and the tile is announced as unopenable, though
 /// the full thumbnail was never asked for.
