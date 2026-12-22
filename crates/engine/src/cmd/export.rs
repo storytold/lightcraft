@@ -65,8 +65,11 @@ impl Session {
             if own.iter().any(|(k, v)| size(k) && !v.is_null()) {
                 o.retain(|k, _| !size(k) && k != "fit");
             }
-            // a null size is "not given": it leaves the preset's size as it is
-            for (k, v) in own.iter().filter(|(k, v)| *k != "preset" && !(size(k) && v.is_null())) {
+            for (k, v) in own.iter().filter(|(k, _)| *k != "preset") {
+                // a null size is "not given": it leaves the preset's size as it is
+                if size(k) && v.is_null() && o.contains_key(k) {
+                    continue;
+                }
                 o.insert(k.clone(), v.clone());
             }
         }
