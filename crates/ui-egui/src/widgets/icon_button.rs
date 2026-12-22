@@ -36,14 +36,14 @@ impl Palette {
     fn over_photo(t: &Tokens) -> Self {
         Self {
             active: t.photo_accent_fill,
-            hover: t.mark(40),
+            hover: t.mark(28),
             icon: t.photo_text_dim,
             text: t.photo_mark,
             selected: t.photo_mark,
             disabled: t.photo_text_dim.gamma_multiply(0.5),
             focus: t.photo_accent,
             button: t.photo_plate,
-            button_hover: t.mark(40),
+            button_hover: t.mark(28),
             pressed: t.photo_accent_fill,
         }
     }

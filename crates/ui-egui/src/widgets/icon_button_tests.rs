@@ -549,12 +549,15 @@ fn slideshow_control_bar_icons_and_focus_read_in_every_theme() {
         for (bg_name, bg) in [("black", Color32::BLACK), ("white", Color32::WHITE)] {
             let bar_bg = bg.blend(bar_fill);
             let hover_bg = bar_bg.blend(hover_plate);
+            assert_ne!(hover_bg, bar_bg, "{kind:?} over {bg_name}: hover plate must visibly change the bar");
             for (name, ink) in [("previous", prev_glyph), ("end", end_glyph), ("focus ring", focus_color)] {
                 let ratio = contrast(ink, bar_bg);
                 assert!(ratio >= 3.0, "{kind:?} over {bg_name}: {name} on bar ({ratio:.2}:1) below 3:1");
             }
             let hover_ratio = contrast(next_glyph, hover_bg);
             assert!(hover_ratio >= 3.0, "{kind:?} over {bg_name}: hovered next glyph on hover plate ({hover_ratio:.2}:1) below 3:1");
+            let focus_hover_ratio = contrast(focus_color, hover_bg);
+            assert!(focus_hover_ratio >= 3.0, "{kind:?} over {bg_name}: focus ring on hover plate ({focus_hover_ratio:.2}:1) below 3:1");
             assert!(bar_rect.contains(next_rect.center()), "{kind:?}: hovered button is inside bar");
         }
 
