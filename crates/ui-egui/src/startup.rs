@@ -41,14 +41,16 @@ pub fn parse_version(version: &str) -> Option<(u64, u64, u64)> {
 /// first-run tour. `None` stays reserved for no settings at all.
 pub const LEGACY_SEEN_VERSION: &str = "0.0.0";
 
-/// Migrate the settings shared by the desktop and browser before decoding UiState.
-pub fn migrate_saved_ui(fields: &mut serde_json::Map<String, serde_json::Value>) {
-    migrate_legacy_seen_version(fields);
-    // Early Last Used builds wrote a string where older versions require a percentage.
-    if fields.get("clickZoom").and_then(serde_json::Value::as_str) == Some("lastUsed") {
-        fields.remove("clickZoom");
-        fields.insert("clickZoomLastUsed".into(), serde_json::Value::Bool(true));
+/// Early Last Used builds wrote a string where older readers require a percentage.
+/// Capture only this change before other startup adjustments. Hosts must decode the
+/// complete settings successfully before replacing a stored file with these bytes.
+pub fn migrate_click_zoom(fields: &mut serde_json::Map<String, serde_json::Value>) -> Option<Vec<u8>> {
+    if fields.get("clickZoom").and_then(serde_json::Value::as_str) != Some("lastUsed") {
+        return None;
     }
+    fields.insert("clickZoom".into(), serde_json::json!(100));
+    fields.insert("clickZoomLastUsed".into(), serde_json::Value::Bool(true));
+    serde_json::to_vec_pretty(fields).ok()
 }
 
 /// The legacy `seenVersion` migration both settings loaders share — the desktop settings file

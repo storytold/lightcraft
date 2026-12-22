@@ -67,7 +67,7 @@ fn reload(mut h: Headless, library: &Path, ui_file: &Path) -> Headless {
     assert!(ui_file.is_file(), "actual desktop UI state reached disk");
     h.app.session.close_library().unwrap();
     drop(h);
-    let (saved, warning, keep_file) = load_prefs_at(ui_file, false);
+    let (saved, warning, keep_file, ..) = load_prefs_at(ui_file, false);
     assert_eq!(warning, None);
     assert!(!keep_file);
     let mut h = open(library);

@@ -1,16 +1,23 @@
 use lightcraft_ui_egui::UiState;
 
+use crate::files::Files;
+
 /// Only a missing file or a successful decode permits autosaving, including after a backup restore.
 pub(super) struct UiPrefs {
     written: Option<Vec<u8>>,
 }
 
 impl UiPrefs {
-    pub(super) fn load(bytes: Option<Vec<u8>>, ui: &mut UiState) -> Self {
-        let Some(bytes) = bytes else { return Self { written: Some(Vec::new()) } };
+    pub(super) fn load(files: &Files, ui: &mut UiState, read_failed: bool) -> Self {
+        let Some(bytes) = files.get("ui.json") else { return Self { written: Some(Vec::new()) } };
         match decode(&bytes) {
-            Ok(saved) => {
+            Ok((saved, migration)) => {
                 *ui = saved;
+                // Backup reads the mirror directly, even before the first autosave.
+                if !read_failed && let Some(updated) = migration {
+                    files.write("ui.json", &updated);
+                    return Self { written: Some(updated) };
+                }
                 Self { written: Some(bytes) }
             }
             Err(e) => {
@@ -35,13 +42,15 @@ impl UiPrefs {
     }
 }
 
-fn decode(bytes: &[u8]) -> serde_json::Result<UiState> {
+fn decode(bytes: &[u8]) -> serde_json::Result<(UiState, Option<Vec<u8>>)> {
     let mut saved: serde_json::Value = serde_json::from_slice(bytes)?;
+    let mut migration = None;
     if let Some(fields) = saved.as_object_mut() {
+        migration = lightcraft_ui_egui::startup::migrate_click_zoom(fields);
         lightcraft_ui_egui::docking::drop_outdated(fields);
-        lightcraft_ui_egui::startup::migrate_saved_ui(fields);
+        lightcraft_ui_egui::startup::migrate_legacy_seen_version(fields);
     }
-    serde_json::from_value(saved)
+    Ok((serde_json::from_value(saved)?, migration))
 }
 
 #[cfg(test)]
@@ -58,13 +67,23 @@ mod tests {
         }
 
         let mut ui = UiState::default();
-        let mut prefs = UiPrefs::load(Some(br#"{"clickZoom":"lastUsed","filmstrip":false}"#.to_vec()), &mut ui);
+        let files = Files::default();
+        files.preload("ui.json", br#"{"clickZoom":"lastUsed","filmstrip":false}"#.to_vec());
+        UiPrefs::load(&files, &mut ui, true);
+        assert!(!files.is_dirty());
+        let mut prefs = UiPrefs::load(&files, &mut ui, false);
+        let backup = files.get("ui.json").unwrap_or_default();
+        let restored: OlderPrefs = serde_json::from_slice(&backup)?;
+        assert_eq!(restored.click_zoom, UiState::default().click_zoom);
+        assert!(!restored.filmstrip);
+        assert!(decode(&backup)?.0.click_zoom_last_used);
+        ui.click_zoom = 300;
         assert!(ui.click_zoom_last_used);
         let bytes = prefs.changed(&ui).unwrap_or_default();
         let old: OlderPrefs = serde_json::from_slice(bytes)?;
-        assert_eq!(old.click_zoom, UiState::default().click_zoom);
+        assert_eq!(old.click_zoom, 300);
         assert!(!old.filmstrip);
-        assert!(decode(bytes)?.click_zoom_last_used);
+        assert!(decode(bytes)?.0.click_zoom_last_used);
         Ok(())
     }
 
@@ -72,13 +91,15 @@ mod tests {
     fn click_zoom_unreadable_preferences_survive_autosave() {
         for bytes in [b"{".as_slice(), br#"{"clickZoom":"unknown"}"#, b""] {
             let mut ui = UiState::default();
-            let mut prefs = UiPrefs::load(Some(bytes.to_vec()), &mut ui);
+            let files = Files::default();
+            files.preload("ui.json", bytes.to_vec());
+            let mut prefs = UiPrefs::load(&files, &mut ui, false);
             assert!(prefs.unreadable());
             ui.filmstrip = !ui.filmstrip;
             assert!(prefs.changed(&ui).is_none());
         }
         let ui = &mut UiState::default();
-        let mut fresh = UiPrefs::load(None, ui);
+        let mut fresh = UiPrefs::load(&Files::default(), ui, false);
         assert!(fresh.changed(ui).is_some());
         assert!(fresh.changed(ui).is_none());
     }

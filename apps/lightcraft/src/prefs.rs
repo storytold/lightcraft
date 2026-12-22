@@ -52,6 +52,9 @@ pub(crate) fn prefs_path() -> Option<std::path::PathBuf> {
     config_dir().map(|d| d.join("ui.json"))
 }
 
+/// Loaded state, warning, write protection and any pending rollback-compatible rewrite.
+type LoadedPrefs = (Option<UiState>, Option<String>, bool, Option<Vec<u8>>);
+
 /// The saved UI state and app settings (`<config>/ui.json`), if any, and a warning for the user
 /// when the file exists but can't be used (issue #103): a damaged file is kept as
 /// `ui.json.corrupt-<unix time>` first, so the next save can't lose the library location in it;
@@ -59,16 +62,17 @@ pub(crate) fn prefs_path() -> Option<std::path::PathBuf> {
 ///
 /// A `--memory` session reads the settings (so it looks like the user's app) but writes nothing
 /// (issue #164), so a damaged file is left as it is there, not set aside.
-pub(crate) fn load_prefs(in_memory: bool) -> (Option<UiState>, Option<String>, bool) {
-    let Some(path) = prefs_path() else { return (None, None, false) };
+pub(crate) fn load_prefs(in_memory: bool) -> LoadedPrefs {
+    let Some(path) = prefs_path() else { return (None, None, false, None) };
     load_prefs_at(&path, !in_memory)
 }
 
 /// Compatibility recovery is limited to persisted docking, not runtime UiState commands. An
 /// arrangement from an older docking version starts again from the default without a warning.
-fn decode_saved_ui(bytes: &[u8]) -> Result<(UiState, bool), String> {
+fn decode_saved_ui(bytes: &[u8]) -> Result<(UiState, bool, Option<Vec<u8>>), String> {
     let mut saved: serde_json::Value = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
     let fields = saved.as_object_mut().ok_or("settings must be an object")?;
+    let migration = lightcraft_ui_egui::startup::migrate_click_zoom(fields);
     lightcraft_ui_egui::docking::drop_outdated(fields);
     let recovered =
         fields.get("docking").is_some_and(|value| match serde_json::from_value::<Option<lightcraft_ui_egui::docking::Workspace>>(value.clone()) {
@@ -83,32 +87,32 @@ fn decode_saved_ui(bytes: &[u8]) -> Result<(UiState, bool), String> {
     // is there, so this is an installation that has been run, due What's New — never the
     // first-run tour. Shared with the browser's loader, which runs the same migration on its
     // stored `ui.json` (`startup::migrate_legacy_seen_version` carries the full story).
-    lightcraft_ui_egui::startup::migrate_saved_ui(fields);
+    lightcraft_ui_egui::startup::migrate_legacy_seen_version(fields);
     let ui = serde_json::from_value(saved).map_err(|error| error.to_string())?;
-    Ok((ui, recovered))
+    Ok((ui, recovered, migration))
 }
 
-pub(crate) fn load_prefs_at(path: &std::path::Path, set_aside_damaged: bool) -> (Option<UiState>, Option<String>, bool) {
+pub(crate) fn load_prefs_at(path: &std::path::Path, set_aside_damaged: bool) -> LoadedPrefs {
     let bytes = match std::fs::read(path) {
         Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (None, None, false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (None, None, false, None),
         Err(e) => {
             let msg = format!("The app settings ({}) couldn't be read: {e}. Defaults are used, and the file isn't overwritten.", path.display());
-            return (None, Some(msg), true);
+            return (None, Some(msg), true, None);
         }
     };
     match decode_saved_ui(&bytes) {
-        Ok((ui, false)) => (Some(ui.sanitized()), None, false),
-        Ok((ui, true)) => {
+        Ok((ui, false, migration)) => (Some(ui.sanitized()), None, false, migration),
+        Ok((ui, true, _)) => {
             let msg = format!(
                 "The saved panel layout in {} couldn't be restored. Other settings were loaded; the original file is preserved and settings won't be saved this session.",
                 path.display()
             );
-            (Some(ui.sanitized()), Some(msg), true)
+            (Some(ui.sanitized()), Some(msg), true, None)
         }
         Err(e) if !set_aside_damaged => {
             let msg = format!("The app settings ({}) are damaged ({e}). Defaults are used; nothing is saved in this session.", path.display());
-            (None, Some(msg), true)
+            (None, Some(msg), true, None)
         }
         Err(e) => {
             let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
@@ -122,7 +126,7 @@ pub(crate) fn load_prefs_at(path: &std::path::Path, set_aside_damaged: bool) -> 
                 "The app settings ({}) are damaged ({e}); {what}. Defaults are used — reopen your library with Settings → Open Library… if it isn't shown.",
                 path.display()
             );
-            (None, Some(msg), kept.is_err())
+            (None, Some(msg), kept.is_err(), None)
         }
     }
 }
@@ -162,6 +166,8 @@ pub(crate) struct PrefsWriter {
     /// Where to write; `None` writes nothing (`--memory`, `LIGHTCRAFT_NO_PREFS`, no home folder).
     pub(crate) path: Option<std::path::PathBuf>,
     pub(crate) written: Vec<u8>,
+    /// A legacy file still needs rewriting even if the UI matches the startup snapshot.
+    pub(crate) migration: Option<Vec<u8>>,
     pub(crate) library: String,
     pub(crate) checked: f64,
     /// The last write failed (reported once until a write works).
@@ -215,13 +221,17 @@ impl PrefsWriter {
             lightcraft_ui_egui::docking::validate(workspace)?;
         }
         let bytes = serde_json::to_vec_pretty(ui).map_err(|e| e.to_string())?;
-        if bytes == self.written {
-            return Ok(());
-        }
+        let to_write = if bytes == self.written {
+            let Some(migration) = self.migration.as_deref() else { return Ok(()) };
+            migration
+        } else {
+            &bytes
+        };
         path.parent()
             .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| write_atomic(&path, &bytes))
+            .and_then(|()| write_atomic(&path, to_write))
             .map_err(|e| format!("saving the app settings failed: {e}"))?;
+        self.migration = None;
         self.written = bytes;
         self.library = ui.settings.library_path.clone();
         Ok(())

@@ -6384,6 +6384,17 @@ fn show_briefly_when_photo_changes_in_view_options() {
     assert_eq!(h.app.ui.settings.loupe_info.briefly, InfoOverlay::Off, "a refused change changes nothing");
 }
 
+#[test]
+fn click_zoom_numeric_patch_selects_fixed_unless_overridden() {
+    let mut h = demo([1000.0, 700.0]);
+    let t = Duration::from_secs(10);
+    for (patch, expected) in [(json!({"clickZoom": 200, "clickZoomLastUsed": true}), json!("lastUsed")), (json!({"clickZoom": 200}), json!(2))] {
+        let reply = h.request("ui.set", patch, t);
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(h.app.run("view.clickZoom", json!({})).unwrap()["ratio"], expected);
+    }
+}
+
 /// A click on the image zooms to the chosen click-zoom ratio (1:1 by default), animating the
 /// loupe while rendering once at the final size; Z uses the same ratio; a second click returns to Fit.
 #[test]

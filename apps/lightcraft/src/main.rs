@@ -601,7 +601,7 @@ fn main() -> eframe::Result {
     if let Some(language) = lightcraft_ui_egui::i18n::locale_from_tags(&sys_locale::get_locales().collect::<Vec<_>>()) {
         lightcraft_ui_egui::i18n::set_default_language(language);
     }
-    let (prefs, prefs_warning, keep_prefs_file) = load_prefs(in_memory);
+    let (prefs, prefs_warning, keep_prefs_file, migration) = load_prefs(in_memory);
     // the saved language from the start, so a failed start is reported in it too
     if let Some(ui) = &prefs {
         lightcraft_ui_egui::i18n::set_language(ui.language);
@@ -780,6 +780,7 @@ fn main() -> eframe::Result {
                 }
                 // what's on disk now: only changes are written
                 let mut writer = PrefsWriter {
+                    migration,
                     path: if in_memory { None } else { prefs_path() },
                     written: serde_json::to_vec_pretty(&app.ui).unwrap_or_default(),
                     library: app.ui.settings.library_path.clone(),
@@ -790,6 +791,13 @@ fn main() -> eframe::Result {
                     ),
                     ..Default::default()
                 };
+                // Finish a legacy zoom migration before the first frame if saving is allowed.
+                // A failed or deferred rewrite remains pending for the normal save checks.
+                if writer.migration.is_some()
+                    && let Err(e) = writer.save_ui(&app.ui, problem.as_ref().is_some_and(LibraryProblem::saves_nothing))
+                {
+                    app.notices.push(Notice::new(notices::SETTINGS_NOT_SAVED, e));
+                }
                 // a library opened from its catalog file is the one in use from now on, as Open Library makes it
                 // (after the snapshot above, so the writer saves it)
                 if opened_by_argument

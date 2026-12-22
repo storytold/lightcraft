@@ -619,6 +619,13 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
             };
             let mut v = serde_json::to_value(&app.ui).unwrap_or_default();
             lightcraft_develop::presets::deep_merge(&mut v, p);
+            // Older clients select a fixed ratio by sending only the numeric percentage.
+            if p.get("clickZoom").is_some()
+                && p.get("clickZoomLastUsed").is_none()
+                && let Some(fields) = v.as_object_mut()
+            {
+                fields.remove("clickZoomLastUsed");
+            }
             // a language named here is a choice: it ends the sync with the system's, unless the same request turns it on
             if p.get("language").is_some()
                 && p.get("followSystemLanguage").is_none()

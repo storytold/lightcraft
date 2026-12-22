@@ -630,7 +630,7 @@ impl WebApp {
         let services = services(originals.clone(), backend.clone(), files.clone(), frozen.clone(), cc.egui_ctx.clone(), bridge.clone());
         let mut app = LightcraftApp::new(session, services).with_chinese_font(chinese_font);
         app.try_install_framework(&cc.egui_ctx)?;
-        let ui_prefs = crate::ui_prefs::UiPrefs::load(files.get("ui.json"), &mut app.ui);
+        let ui_prefs = crate::ui_prefs::UiPrefs::load(&files, &mut app.ui, read_failed);
         if ui_prefs.unreadable() {
             notice(lightcraft_ui_egui::i18n::tr("Could not load interface settings. Using defaults without overwriting your saved settings."));
         }
