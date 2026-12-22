@@ -1790,21 +1790,36 @@ pub(crate) fn lookups_in(
 }
 
 impl Session {
-    /// Leaves the automatic sidecar write out of the next command when `ops` change only what files do not hold
-    /// yet (the country code, [`lightcraft_catalog::Meta::COUNTRY_CODE_LIBRARY_ONLY`]): a sidecar would be created or
-    /// rewritten for a change it cannot carry.
-    pub(crate) fn skip_auto_write_for_library_only(&mut self, ops: &[Op]) {
-        let library_only = |op: &Op| match op {
-            Op::SetMeta { id, meta } => self.catalog.photo(*id).is_some_and(|ph| {
+    /// Leaves the sidecar of each photo that `ops` change in nothing but the country code (what files do not hold
+    /// yet, [`lightcraft_catalog::Meta::COUNTRY_CODE_LIBRARY_ONLY`]) out of the automatic write of this command: a
+    /// sidecar would be created or rewritten for a change it cannot carry. A photo in `keep` (its position was
+    /// set or cleared on purpose: the sidecar must follow) and any photo with another change are written as always.
+    /// Call it before the ops are applied (the catalog still holds what they replace).
+    pub(crate) fn exempt_library_only_from_auto_write(&mut self, ops: &[Op], keep: &[PhotoId]) {
+        if lightcraft_catalog::Meta::COUNTRY_CODE_LIBRARY_ONLY.is_none() {
+            return;
+        }
+        let mut exempt = Vec::new();
+        let mut visit = |op: &Op| {
+            if let Op::SetMeta { id, meta } = op
+                && !keep.contains(id)
+                && let Some(ph) = self.catalog.photo(*id)
+                && ph.meta.country_code != meta.country_code
+            {
                 let mut same = ph.meta.clone();
                 same.country_code.clone_from(&meta.country_code);
-                same == **meta
-            }),
-            _ => false,
+                if same == **meta {
+                    exempt.push(*id);
+                }
+            }
         };
-        if lightcraft_catalog::Meta::COUNTRY_CODE_LIBRARY_ONLY.is_some() && !ops.is_empty() && ops.iter().all(library_only) {
-            self.skip_auto_write = true;
+        for op in ops {
+            match op {
+                Op::Batch { ops } => ops.iter().for_each(&mut visit),
+                op => visit(op),
+            }
         }
+        self.auto_write_exempt.extend(exempt);
     }
 
     /// The sidecar naming for photo `id`: the library's, except under Stem naming when another
@@ -2000,6 +2015,7 @@ impl Session {
     }
 
     fn auto_write_sidecar_ids(&mut self, mut ids: Vec<PhotoId>) {
+        ids.retain(|id| !self.auto_write_exempt.contains(id));
         // Only the dragged photo holds a live preview. Other photos need their sidecars
         // now, before the catalog save clears the command's ops.
         if let Some(drag) = &mut self.interaction {
