@@ -270,11 +270,13 @@ fn create_tiles(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     ui.advance_cursor_after_rect(tiles.response.rect);
 }
 
-/// Says how to use the tool just picked, unless adding its mask left the notice that the photo can't use one more
-/// ([`mask_limit_text`]) on screen: that one stays.
+/// Says how to use the tool just picked, unless the notice that its mask is past the photo's limit
+/// ([`mask_limit_text`]) is still on screen: that one stays.
 fn tool_hint(app: &mut LightcraftApp, ctx: &egui::Context, hint: &str) {
     let notice = app.session.active().and_then(|id| app.session.max_masks(id)).map(mask_limit_text);
-    if notice.is_none() || app.ui.toast.as_ref().map(|toast| &toast.0) != notice.as_ref() {
+    let now = app.tick_now();
+    let showing = app.ui.toast.as_ref().is_some_and(|(text, until, _)| now <= *until && Some(text) == notice.as_ref());
+    if !showing {
         app.toast(ctx, hint);
     }
 }
@@ -358,10 +360,10 @@ fn creation_status(app: &mut LightcraftApp, ui: &mut egui::Ui) -> bool {
 /// The indent of the selected mask's parts under its row, where their tree line runs.
 const NEST_INDENT: f32 = 12.0;
 
-/// Why a mask past the photo's limit does nothing, `max` being the limit.
+/// Why the adjustments of a mask past the photo's limit do nothing, `max` being the limit.
 pub(crate) fn mask_limit_text(max: usize) -> String {
     crate::i18n::tr_format!(
-        "This photo can use at most {max} mask{plural} at its size. The masks after that are not applied.",
+        "At its size, this photo has room for the adjustments of {max} mask{plural}. Those of masks further down are not applied.",
         max = max,
         plural = crate::i18n::plural_s(max)
     )
@@ -405,8 +407,8 @@ fn mask_eye(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &lightcraft_develop::
 
 /// One mask of the list. Its name is cut short (with …) before the buttons on its right: the eye while the pointer
 /// is on the row or the mask is hidden, and on the selected mask's row the eye, Delete and "…" (the mask's menu,
-/// which a right click or Shift+F10 opens too). `not_applied` says why the photo can't use this mask: a warning mark
-/// after the name, and "not applied" in the name a screen reader reads.
+/// which a right click or Shift+F10 opens too). `not_applied` says why this mask's adjustments are left out: a
+/// warning mark after the name, and "adjustments not applied" in the name a screen reader reads.
 fn mask_row(
     app: &mut LightcraftApp,
     ui: &mut egui::Ui,
@@ -440,7 +442,7 @@ fn mask_row(
     }
     let (_, r) = ui.allocate_space(vec2(ui.available_width(), 30.0));
     let plate = if sel { Fill::new(t.tool_active, t.tool_active, 4.0) } else { Fill::new(t.chrome, t.hover.gamma_multiply(0.7), 4.0) };
-    let label = if not_applied.is_some() { crate::i18n::tr_format!("{name} (not applied)", name = m.name) } else { m.name.clone() };
+    let label = if not_applied.is_some() { crate::i18n::tr_format!("{name} (adjustments not applied)", name = m.name) } else { m.name.clone() };
     let resp = Hit::new(&format!("mask:{}", m.id), label).fill(plate).selected(sel).show_at(ui, r);
     let icon = m.components.first().map(|c| kind_label(&c.shape).1).unwrap_or(Icon::Mask);
     paint(ui.painter(), Rect::from_min_size(r.min + vec2(8.0, 7.0), vec2(16.0, 16.0)), icon, t.text_label);

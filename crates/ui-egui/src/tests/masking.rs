@@ -5030,7 +5030,7 @@ fn a_mask_the_photo_cannot_use_is_marked_in_the_list_and_said_when_added() {
     h.view.ctx.enable_accesskit();
     let toast = |h: &Headless| h.app.ui.toast.as_ref().map(|t| t.0.clone());
     let why = crate::panels::masking::mask_limit_text(max);
-    // the labels of the masks' rows that say the mask is not applied, and whether the panel says why
+    // the labels of the masks' rows that say its adjustments are not applied, and whether the panel says why
     let marked = |h: &mut Headless| {
         h.app.ui.toast = None;
         h.step();
@@ -5038,7 +5038,7 @@ fn a_mask_the_photo_cannot_use_is_marked_in_the_list_and_said_when_added() {
         let tree = h.view.accesskit.as_ref().unwrap();
         let labels: Vec<String> = tree.nodes.iter().filter_map(|(_, n)| n.label().map(str::to_string)).collect();
         let said = tree.nodes.iter().any(|(_, n)| n.value() == Some(why.as_str()) || n.label() == Some(why.as_str()));
-        (labels.into_iter().filter(|l| l.ends_with("(not applied)")).collect::<Vec<_>>(), said)
+        (labels.into_iter().filter(|l| l.ends_with("(adjustments not applied)")).collect::<Vec<_>>(), said)
     };
     for _ in 0..max {
         exec(&mut h, "mask.add", json!({"kind": "radial"}));
@@ -5050,7 +5050,7 @@ fn a_mask_the_photo_cannot_use_is_marked_in_the_list_and_said_when_added() {
     click(&mut h, "maskNew:colorRange");
     assert_eq!(toast(&h), Some(why.clone()));
     let extra = develop(&h).masks.last().unwrap().clone();
-    assert_eq!(marked(&mut h), (vec![format!("{} (not applied)", extra.name)], true));
+    assert_eq!(marked(&mut h), (vec![format!("{} (adjustments not applied)", extra.name)], true));
 
     // a hidden mask is off, not past the limit, and hiding an earlier one makes room
     exec(&mut h, "mask.visible", json!({"id": extra.id}));

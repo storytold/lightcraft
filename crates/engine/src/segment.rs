@@ -126,6 +126,9 @@ pub struct Polled {
     pub messages: Vec<String>,
     /// A mask that got a new selection (worth a detail pass).
     pub refine: Option<u32>,
+    /// A Describe selection that was found put one more mask past the photo's limit ([`Session::masks_past_limit`]).
+    /// Not set by a finished paste.
+    pub past_limit: bool,
 }
 
 /// The model download (`segment.model.*`).
@@ -1005,6 +1008,7 @@ impl Session {
                 if let Some(n) = name {
                     p["name"] = serde_json::json!(n);
                 }
+                let left_out = self.masks_past_limit(photo).len();
                 let r = match mask {
                     None => self.execute("mask.add", &p),
                     Some(m) => {
@@ -1020,6 +1024,7 @@ impl Session {
                     Ok(_) => {
                         polled.changed = true;
                         polled.refine = self.active_mask;
+                        polled.past_limit |= self.masks_past_limit(photo).len() > left_out;
                     }
                     Err(e) => polled.messages.push(e.to_string()),
                 }
