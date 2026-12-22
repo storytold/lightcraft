@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Edit In opens the copies it made when a later photo fails
+- When Edit In ran on several photos and one of them could not get its copy (a full disk, a file that is gone), the
+  copies already made stayed in the library but nothing opened and only the error showed. Now those copies are
+  selected and open in the editor, and the message says how many photos got no copy and why. Edit In stops at the
+  first photo that fails. Agents: `photo.editExternal` then succeeds with `notMade: [{id, error?}]` beside `copies`
+  (the photo that failed, with its `error`, and those not tried after it); it is still an error when no copy was made
+  (issue #6116).
+
 ### A clearer selection in the filmstrip
 - A selected thumbnail in the filmstrip now has a ring set a little apart from the picture, in place of the grey
   cell behind it. The active photo's ring is the heavier one. The grid, Compare and Survey are unchanged.
