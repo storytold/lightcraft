@@ -759,6 +759,22 @@ fn smart_cancellations(jobs: &[SmartJob], action: SmartAction) -> Vec<Arc<Atomic
     cancellations
 }
 
+/// Register on the requesting thread, before handing work to a worker. Dropping a batch that
+/// could not be spawned releases its flags; the writer registry holds only weak references.
+#[cfg(not(target_arch = "wasm32"))]
+struct SmartBatch {
+    jobs: Vec<SmartJob>,
+    cancellations: Vec<Arc<AtomicBool>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SmartBatch {
+    fn new(jobs: Vec<SmartJob>, action: SmartAction) -> Self {
+        let cancellations = smart_cancellations(&jobs, action);
+        Self { jobs, cancellations }
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn discard_smart_preview(dir: &std::path::Path, path: std::path::PathBuf) -> bool {
     let mut writers = SMART_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -833,7 +849,7 @@ fn smart_run(
     action: SmartAction,
     rendered: &lightcraft_preview::PreviewCache,
     proxy_refreshes: &crate::media::ProxyRefreshes,
-    jobs: Vec<SmartJob>,
+    batch: SmartBatch,
     state: Option<(&PreviewBuild, &TaskGuard)>,
 ) -> std::result::Result<SmartCounts, String> {
     let mut n = SmartCounts::default();
@@ -845,8 +861,7 @@ fn smart_run(
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
     }
-    let cancellations = smart_cancellations(&jobs, action);
-    for ((id, path, source, ages), cancelled) in jobs.into_iter().zip(cancellations) {
+    for ((id, path, source, ages), cancelled) in batch.jobs.into_iter().zip(batch.cancellations) {
         if state.is_some_and(|(st, _)| st.cancel.load(Ordering::Relaxed)) {
             break;
         }
@@ -1039,16 +1054,27 @@ fn smart(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let custom = s.smart_previews_dir.is_some();
     let action = if discard { SmartAction::Discard } else { SmartAction::Build };
+    let batch = SmartBatch::new(jobs, action);
     let rendered = s.media.rendered.clone();
     let proxy_refreshes = s.media.proxy_refreshes.clone();
     if background {
-        let state = Arc::new(PreviewBuild { total: jobs.len(), what, ..Default::default() });
+        let state = Arc::new(PreviewBuild {
+            total: batch.jobs.len(),
+            what,
+            #[cfg(test)]
+            gate: test_gate::take(),
+            ..Default::default()
+        });
         let previous = s.preview_build.clone();
         set_current(s, state.clone());
         // (this build always has its row)
         let run = Running { task: Some(task_for(s, &state)), state: state.clone() };
         let work = move || {
-            if let Err(e) = smart_run(&dir, custom, action, &rendered, &proxy_refreshes, jobs, run.task.as_ref().map(|task| (&*run.state, task))) {
+            #[cfg(test)]
+            if let Some(gate) = &run.state.gate {
+                gate.enter();
+            }
+            if let Err(e) = smart_run(&dir, custom, action, &rendered, &proxy_refreshes, batch, run.task.as_ref().map(|task| (&*run.state, task))) {
                 log::warn!("{C}: {e}");
                 *run.state.error.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(e);
             }
@@ -1075,7 +1101,7 @@ fn smart(s: &mut Session, p: &Value) -> Result<Value> {
         }
         return Ok(state.json());
     }
-    let r = smart_run(&dir, custom, action, &rendered, &proxy_refreshes, jobs, None).map_err(|e| bad(C, e))?;
+    let r = smart_run(&dir, custom, action, &rendered, &proxy_refreshes, batch, None).map_err(|e| bad(C, e))?;
     Ok(
         json!({"built": r.built, "repaired": r.repaired, "refreshed": r.refreshed, "staleKept": r.stale_kept, "newerKept": r.newer_kept, "removed": r.removed, "failed": r.failed}),
     )
@@ -1098,6 +1124,7 @@ pub(crate) fn refresh_stale_smart_previews(s: &mut Session) -> Option<std::threa
         photos.iter().map(|p| (p.id, crate::smart::sharded_file_path(&dir, p), Some(s.media.origin_ref_of(p, max_edge)), Ages::of(p))).collect();
     let rendered = s.media.rendered.clone();
     let proxy_refreshes = s.media.proxy_refreshes.clone();
+    let jobs = SmartBatch::new(jobs, SmartAction::Refresh);
     std::thread::Builder::new()
         .name("lc-smart-look".into())
         .spawn(move || refresh_stale(&dir, jobs, &rendered, &proxy_refreshes))
@@ -1109,7 +1136,7 @@ pub(crate) fn refresh_stale_smart_previews(s: &mut Session) -> Option<std::threa
 #[cfg(not(target_arch = "wasm32"))]
 fn refresh_stale(
     dir: &std::path::Path,
-    jobs: Vec<SmartJob>,
+    jobs: SmartBatch,
     rendered: &lightcraft_preview::PreviewCache,
     proxy_refreshes: &crate::media::ProxyRefreshes,
 ) {
@@ -1404,18 +1431,90 @@ mod tests {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod smart_provenance_tests {
-    use super::{Ages, SmartAction, smart_run};
+    use super::{Ages, SmartAction, SmartBatch};
     use crate::media::{SourceLevel, SourceRef};
     use lightcraft_catalog::{MediaKind, Photo, PhotoId, Source};
     use lightcraft_preview::PreviewCache;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    fn smart_run(
+        dir: &std::path::Path,
+        custom: bool,
+        action: SmartAction,
+        rendered: &PreviewCache,
+        proxy_refreshes: &crate::media::ProxyRefreshes,
+        jobs: Vec<super::SmartJob>,
+        state: Option<(&super::PreviewBuild, &super::TaskGuard)>,
+    ) -> std::result::Result<super::SmartCounts, String> {
+        super::smart_run(dir, custom, action, rendered, proxy_refreshes, SmartBatch::new(jobs, action), state)
+    }
+
+    fn refresh_stale(dir: &std::path::Path, jobs: Vec<super::SmartJob>, rendered: &PreviewCache, proxy_refreshes: &crate::media::ProxyRefreshes) {
+        super::refresh_stale(dir, SmartBatch::new(jobs, SmartAction::Refresh), rendered, proxy_refreshes);
+    }
+
     fn temp(tag: &str) -> std::io::Result<std::path::PathBuf> {
         let dir = std::env::temp_dir().join(format!("lc-smart-provenance-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir)?;
         Ok(dir)
+    }
+
+    #[test]
+    fn discard_before_a_background_smart_worker_runs_cancels_only_the_older_build() {
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        for present in [false, true] {
+            let dir = Cleanup(temp(if present { "startup-existing" } else { "startup-missing" }).unwrap());
+            let photo = Photo::new(
+                PhotoId(1),
+                Source::File { path: dir.0.join("original.arw").to_string_lossy().into_owned() },
+                "original.arw",
+                "ARW",
+                32,
+                24,
+                "2026-12-07T00:00:00",
+            );
+            let path = crate::smart::sharded_file_path(&dir.0, &photo);
+            if present {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, b"damaged").unwrap();
+            }
+            let mut session = crate::Session::new();
+            session.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+            session.media.smart_dir = Some(dir.0.clone());
+            session.media.file_loader = Some(Arc::new(|_, _, _| Ok((lightcraft_raster::Rgb32f::new(32, 24), Default::default()))));
+            let gate = super::test_gate::PreviewGate::new();
+            let release = super::test_gate::ReleaseOnDrop(gate.clone());
+            super::test_gate::install(gate.clone());
+            session.execute("library.smartPreviews", &serde_json::json!({"ids": [1], "background": true})).unwrap();
+            let worker = session.preview_build.clone().unwrap();
+            assert!(gate.wait_entered(1), "hold the worker before it executes its batch");
+            let discarded = session.execute("library.smartPreviews", &serde_json::json!({"ids": [1], "discard": true})).unwrap();
+            assert_eq!(discarded["removed"], usize::from(present));
+            // A new request after Discard can build this same path, even while the old worker waits.
+            let newer = session.execute("library.smartPreviews", &serde_json::json!({"ids": [1]})).unwrap();
+            assert_eq!(newer["built"], 1);
+            assert!(crate::smart::is_valid(&path));
+            // Remove that newer file so a late write by the original worker is observable.
+            session.execute("library.smartPreviews", &serde_json::json!({"ids": [1], "discard": true})).unwrap();
+            gate.release();
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while worker.running() && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(!worker.running(), "the released worker must finish");
+            assert!(!path.exists(), "a build requested before Discard must not recreate its proxy");
+            drop(release);
+            let rebuilt = session.execute("library.smartPreviews", &serde_json::json!({"ids": [1]})).unwrap();
+            assert_eq!(rebuilt["built"], 1);
+            assert!(crate::smart::is_valid(&path));
+        }
     }
 
     #[test]
@@ -1465,7 +1564,7 @@ mod smart_provenance_tests {
                         (id, path.clone(), Some(source), Ages { look: true, source: true, scope: lightcraft_preview::Hash128(0) })
                     })
                     .collect();
-                super::refresh_stale(&dir.0, jobs, &PreviewCache::memory(1 << 20), &Default::default());
+                refresh_stale(&dir.0, jobs, &PreviewCache::memory(1 << 20), &Default::default());
             };
             refresh(&mut session);
             assert_eq!(crate::smart::look_checked(&dir.0), readable, "an unrefreshed proxy must keep the opening scan pending");
@@ -1857,7 +1956,7 @@ mod smart_provenance_tests {
                 crate::lens_profiles::reload();
                 std::fs::write(&target, &old).unwrap();
                 let source = session.media.origin_ref(&origin, SourceLevel::Preview.max_edge());
-                super::refresh_stale(
+                refresh_stale(
                     &dir,
                     vec![(PhotoId(1), target.clone(), Some(source), Ages { look: true, source: true, scope: lightcraft_preview::Hash128(0) })],
                     &PreviewCache::memory(1 << 20),
@@ -1870,7 +1969,7 @@ mod smart_provenance_tests {
                 let pixels = image.clone();
                 session.media.file_loader = Some(Arc::new(move |_, _, _| Ok((pixels.clone(), Default::default()))));
                 let source = session.media.origin_ref(&origin, SourceLevel::Preview.max_edge());
-                super::refresh_stale(
+                refresh_stale(
                     &dir,
                     vec![(PhotoId(1), target.clone(), Some(source), Ages { look: true, source: true, scope: lightcraft_preview::Hash128(0) })],
                     &PreviewCache::memory(1 << 20),
@@ -1904,7 +2003,7 @@ mod smart_provenance_tests {
         session.media.file_loader = Some(Arc::new(move |_, _, _| Ok((image.clone(), Default::default()))));
         let second_source = src(&mut session);
         let ages = Ages { look: true, source: true, scope: lightcraft_preview::Hash128(0) };
-        super::refresh_stale(
+        refresh_stale(
             &dir,
             vec![(PhotoId(1), first.clone(), Some(first_source), ages), (PhotoId(2), second.clone(), Some(second_source.clone()), ages)],
             &PreviewCache::memory(1 << 20),
@@ -1919,12 +2018,7 @@ mod smart_provenance_tests {
         assert_eq!(crate::lens_profiles::cache_key(), key_a);
         assert!(crate::smart::is_stale_for(&second, true));
         assert!(!crate::smart::look_checked(&dir), "the aborted scan must invalidate A's old folder marker");
-        super::refresh_stale(
-            &dir,
-            vec![(PhotoId(2), second.clone(), Some(second_source), ages)],
-            &PreviewCache::memory(1 << 20),
-            &Default::default(),
-        );
+        refresh_stale(&dir, vec![(PhotoId(2), second.clone(), Some(second_source), ages)], &PreviewCache::memory(1 << 20), &Default::default());
         assert!(!crate::smart::is_stale_for(&second, true));
         assert!(crate::smart::look_checked(&dir), "a stable scan makes the folder current again");
     }
