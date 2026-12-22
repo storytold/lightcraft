@@ -48,6 +48,11 @@
   `library.memory` the photo records of the catalog, which the memory budget doesn't limit (`docs/control-protocol.md`,
   `docs/gpu-pipeline.md`).
 
+### Loading thumbnails look different from unreadable ones
+- A grid cell or filmstrip tile whose thumbnail hasn't arrived yet now shows three small dots on its gray placeholder.
+  One whose file can't be read still shows its warning icon. The dots stand still (so a Reduce motion setting has
+  nothing to stop), and they are left off tiles too small to hold them. A video's placeholder stays plain.
+
 ### Custom Order in albums
 - Put an album's photos in the order of your story: View → Sort → Custom Order (or the sort menu in the bottom
   bar), then drag photos in the grid; a line shows where they land. Dragging while another sort is on switches to
