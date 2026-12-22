@@ -1,20 +1,21 @@
 //! `faces.detect`: find faces with the YuNet detector the user has downloaded (Settings > Faces).
 //!
-//! The photo is rendered upright and uncropped with default settings (so edits, crops and rotations you have
-//! made do not matter), the detector runs on it, and the faces come back as fractions of the photo's width
-//! and height, the same frame face regions from XMP use. Unless `apply` is false, they are added to the photo as
-//! unnamed face regions in one undoable step; earlier detections are replaced, and regions that came from XMP (or
-//! that you drew or named) are never touched. Like every region edit it is catalog-only: no sidecar is written.
+//! The detector sees the uncropped photo with the user's orientation and otherwise default develop settings.
+//! Detected boxes and landmarks are returned in normalized coordinates on the EXIF-oriented photo, the same frame
+//! face regions from XMP use. Unless `apply` is false, the boxes become unnamed face regions in one undoable step.
+//! Earlier detections are replaced and regions from XMP or ones you drew or named are preserved. The edit is catalog-only.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
-use lightcraft_catalog::Op;
+use lightcraft_catalog::{Op, PhotoId};
 use lightcraft_develop::DevelopSettings;
 use lightcraft_faces::known::YUNET_ID;
 use lightcraft_faces::yunet::{Detector, Face, Options};
+use lightcraft_geom::{Orientation, Rect};
 use lightcraft_meta::{Region, RegionKind};
+use lightcraft_raster::Rgba8;
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, cmd, has_selection};
@@ -219,6 +220,27 @@ fn face_json(f: &Face) -> Value {
     })
 }
 
+fn face_rect(f: &Face) -> Rect {
+    Rect::new(f64::from(f.x0), f64::from(f.y0), f64::from(f.x1), f64::from(f.y1))
+}
+
+/// Undo the user's orientation so the detection is in the catalog's EXIF-oriented frame.
+fn face_in_exif_frame(f: Face, orientation: Orientation) -> Face {
+    let inverse = orientation.inverse();
+    let rect = inverse.map_norm_rect(face_rect(&f));
+    Face {
+        x0: rect.x0 as f32,
+        y0: rect.y0 as f32,
+        x1: rect.x1 as f32,
+        y1: rect.y1 as f32,
+        landmarks: f.landmarks.map(|(x, y)| {
+            let (x, y) = inverse.map(f64::from(x), f64::from(y), 1.0, 1.0);
+            (x as f32, y as f32)
+        }),
+        ..f
+    }
+}
+
 /// A detected face that lies on a region the photo already has (from XMP, drawn or named) is that region, not a new face.
 fn overlaps_existing(f: &Face, regions: &[Region]) -> bool {
     regions.iter().any(|r| {
@@ -236,14 +258,19 @@ pub(crate) fn is_detected(r: &Region) -> bool {
     r.description.as_deref().is_some_and(|d| d.starts_with(MARK))
 }
 
-/// The photo as the faces see it: upright, uncropped, default settings, as 8-bit RGB with its size, its long edge at
-/// most `edge`.
-pub(crate) fn render_rgb(s: &mut Session, id: lightcraft_catalog::PhotoId, edge: usize) -> std::result::Result<(Vec<u8>, usize, usize), String> {
-    let settings = DevelopSettings::default();
+/// A region the face detector made, in background detection or a manual Detect Faces, and nobody has named: what a
+/// saved folder scan ignores (see [`crate::sync::FolderChanges`]) and what [`Session::detector_region_edits`] counts the
+/// undo steps of (a user's resize or removal, a manual Detect Faces, an undo or a redo).
+pub(crate) fn detector_made(r: &Region) -> bool {
+    r.name.is_none() && is_detected(r)
+}
+
+/// The detector's uncropped view with only the user's orientation applied.
+fn render_for_detection(s: &mut Session, id: PhotoId, edge: usize) -> std::result::Result<(Rgba8, Orientation), String> {
+    let orientation = s.catalog.photo(id).ok_or("no such photo")?.develop.orientation;
+    let settings = DevelopSettings { orientation, ..DevelopSettings::default() };
     let job = s.preview_job(id, edge, edge, false, &settings).ok_or("no such photo")?;
-    let image = job.run().rendered?.image;
-    let rgb: Vec<u8> = image.data.iter().flat_map(|px| [px[0], px[1], px[2]]).collect();
-    Ok((rgb, image.width, image.height))
+    Ok((job.run().rendered?.image, orientation))
 }
 
 fn detect(s: &mut Session, p: &Value) -> Result<Value> {
@@ -258,15 +285,16 @@ fn detect(s: &mut Session, p: &Value) -> Result<Value> {
     let started = Instant::now();
     let (mut results, mut ops) = (Vec::new(), Vec::new());
     for id in s.targets(p)? {
-        let (rgb, width, height) = match render_rgb(s, id, LOOK_EDGE) {
-            Ok(r) => r,
+        let (image, orientation) = match render_for_detection(s, id, LOOK_EDGE) {
+            Ok(rendered) => rendered,
             Err(e) => {
                 results.push(json!({"id": id.0, "error": e}));
                 continue;
             }
         };
-        let faces = match detector.detect(&rgb, width, height, &opts) {
-            Ok(f) => f,
+        let rgb: Vec<u8> = image.data.iter().flat_map(|px| [px[0], px[1], px[2]]).collect();
+        let faces = match detector.detect(&rgb, image.width, image.height, &opts) {
+            Ok(faces) => faces.into_iter().map(|f| face_in_exif_frame(f, orientation)).collect::<Vec<_>>(),
             Err(e) => {
                 results.push(json!({"id": id.0, "error": e.to_string()}));
                 continue;
@@ -277,12 +305,7 @@ fn detect(s: &mut Session, p: &Value) -> Result<Value> {
             meta.regions.retain(|r| !is_detected(r));
             let fresh: Vec<&Face> = faces.iter().filter(|f| !overlaps_existing(f, &meta.regions)).collect();
             for f in fresh {
-                meta.regions.push(Region {
-                    rect: lightcraft_geom::Rect { x0: f64::from(f.x0), y0: f64::from(f.y0), x1: f64::from(f.x1), y1: f64::from(f.y1) },
-                    kind: RegionKind::Face,
-                    name: None,
-                    description: Some(format!("{MARK}{LABEL}")),
-                });
+                meta.regions.push(Region { rect: face_rect(f), kind: RegionKind::Face, name: None, description: Some(format!("{MARK}{LABEL}")) });
             }
             ops.push(Op::SetMeta { id, meta: Box::new(meta) });
         }
@@ -302,9 +325,9 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(
             "faces.detect",
             "Detect Faces",
-            ["Photo"],
+            ["Photo", "Metadata"],
             None,
-            "{ids?, apply?: bool (default true), score?: 0.6, nmsIou?: 0.3, maxFaces?} → {photos: [{id, faces: [{rect, score, landmarks}]}]}. Finds faces with the YuNet detector (download it first: `faces.models.download {id: \"yunet-2023mar\"}`) and, unless `apply` is false, adds them as unnamed face regions (one undo step), replacing earlier detections but never regions from XMP or ones you named; the sidecar is not touched",
+            "{ids?, apply?: bool (default true), score?: 0.6, nmsIou?: 0.3, maxFaces?} → {photos: [{id, faces: [{rect, score, landmarks}]}]}. Finds faces with the YuNet detector (download it first: `faces.models.download {id: \"yunet-2023mar\"}`). The detector sees each photo with the user's Rotate Left/Right but without crops or other edits; `rect` and `landmarks` are fractions of the EXIF-oriented photo, the frame XMP regions use, not of the turned view. Unless `apply` is false, it adds the faces as unnamed face regions (one undo step), replacing earlier detections but never regions from XMP or ones you named; the sidecar is not touched",
             has_selection,
             detect
         ),
@@ -313,7 +336,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Face Models on the GPU",
             [],
             None,
-            "{cpuOnly?: bool} → {cpuOnly, detection, recognition}: where the face models run, each as {checking, device, why} (null until it is loaded). The GPU is used only after a background check shows it gives the CPU's results faster; `cpuOnly: true` keeps every face model on the CPU (Settings ▸ Faces), `false` checks the GPU again",
+            "{cpuOnly?: bool} → {cpuOnly, detection, recognition}: where the face models run, each as {checking, device, why} (null until it is loaded). The GPU is used only after a background check shows it gives the CPU's results faster; `cpuOnly: true` keeps every face model on the CPU (Settings → Faces), `false` checks the GPU again",
             always,
             gpu
         ),
@@ -328,7 +351,42 @@ mod tests {
         Face { x0, y0, x1, y1, score: 0.9, landmarks: [(0.0, 0.0); 5] }
     }
     fn region(x0: f64, y0: f64, x1: f64, y1: f64) -> Region {
-        Region { rect: lightcraft_geom::Rect { x0, y0, x1, y1 }, kind: RegionKind::Face, name: Some("Ann".into()), description: None }
+        Region { rect: Rect::new(x0, y0, x1, y1), kind: RegionKind::Face, name: Some("Ann".into()), description: None }
+    }
+
+    #[test]
+    fn detection_render_turns_the_photo_and_ignores_other_edits() {
+        let mut s = Session::with_demo();
+        let id = s.active().unwrap();
+        let render = |s: &mut Session| render_for_detection(s, id, 96).unwrap().0;
+        let upright = render(&mut s);
+        assert_ne!(upright.width, upright.height);
+
+        let mut settings = DevelopSettings { orientation: Orientation::Rotate90, ..DevelopSettings::default() };
+        s.set_develop(id, settings.clone(), "Rotate Right").unwrap();
+        let turned = render(&mut s);
+        assert_eq!((turned.width, turned.height), (upright.height, upright.width));
+
+        settings.crop.geometry.rect = Rect::new(0.25, 0.25, 0.75, 0.5);
+        settings.light.exposure = -2.0;
+        s.set_develop(id, settings, "Crop and darken").unwrap();
+        assert!(render(&mut s) == turned, "the crop and exposure must leave the detector's pixels unchanged");
+    }
+
+    #[test]
+    fn turned_detection_round_trips_to_the_existing_exif_region() {
+        let existing = [region(0.125, 0.25, 0.375, 0.625)];
+        let turned = Face {
+            landmarks: [(0.625, 0.1875), (0.625, 0.3125), (0.5625, 0.25), (0.5, 0.1875), (-0.0625, 0.3125)],
+            ..face(0.375, 0.125, 0.75, 0.375)
+        };
+        assert!(!overlaps_existing(&turned, &existing));
+
+        let upright = face_in_exif_frame(turned, Orientation::Rotate90);
+        assert_eq!(face_rect(&upright), existing[0].rect);
+        assert_eq!(upright.landmarks, [(0.1875, 0.375), (0.3125, 0.375), (0.25, 0.4375), (0.1875, 0.5), (0.3125, 1.0625)]);
+        assert_eq!(upright.score, turned.score);
+        assert!(overlaps_existing(&upright, &existing));
     }
 
     #[test]
