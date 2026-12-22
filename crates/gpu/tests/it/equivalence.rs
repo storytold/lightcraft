@@ -2389,9 +2389,11 @@ fn a_sub_pixel_click_paints_the_same_pixel_on_the_gpu() {
     let plain = render(&src, &info, &DevelopSettings::default(), &req).image;
     // radii in output pixels: the smallest dab, and one between FRAC_1_SQRT_2 and its f32 rounding
     let edge = (std::f64::consts::FRAC_1_SQRT_2 + f64::from(std::f32::consts::FRAC_1_SQRT_2)) / 2.0;
-    for r in [0.5, edge] {
+    // a pixel corner, and a point whose position rounds to the photo's right and bottom edges in f32
+    let clicks = [Point::new(0.5, 0.5), Point::new(1.0 - 1e-9, 1.0 - 1e-9)];
+    for (r, at) in [0.5, edge].into_iter().flat_map(|r| clicks.map(|at| (r, at))) {
         for feather in [0.0, 100.0] {
-            let stroke = BrushStroke { points: vec![Point::new(0.5, 0.5)], size: r / w as f64, feather, ..Default::default() };
+            let stroke = BrushStroke { points: vec![at], size: r / w as f64, feather, ..Default::default() };
             let s = DevelopSettings {
                 masks: vec![Mask {
                     components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: MaskShape::Brush { strokes: vec![stroke] } }],
@@ -2403,11 +2405,11 @@ fn a_sub_pixel_click_paints_the_same_pixel_on_the_gpu() {
             let cpu = render(&src, &info, &s, &req).image;
             let gpu = lightcraft_gpu::try_render(&src, &info, &s, &req, None).expect("GPU render without fallback").image;
             let painted = cpu.data.iter().zip(&plain.data).filter(|(a, b)| a.iter().zip(b.iter()).any(|(a, b)| a.abs_diff(*b) > MAX_LSB)).count();
-            assert!(painted > 0, "radius {r} px, Feather {feather}: the CPU painted nothing");
+            assert!(painted > 0, "radius {r} px, Feather {feather}, click {at:?}: the CPU painted nothing");
             for (i, (a, b)) in cpu.data.iter().zip(&gpu.data).enumerate() {
                 assert!(
                     a.iter().zip(b.iter()).all(|(a, b)| a.abs_diff(*b) <= MAX_LSB),
-                    "radius {r} px, Feather {feather}, pixel {:?}: {a:?} vs {b:?}",
+                    "radius {r} px, Feather {feather}, click {at:?}, pixel {:?}: {a:?} vs {b:?}",
                     (i % w, i / w)
                 );
             }

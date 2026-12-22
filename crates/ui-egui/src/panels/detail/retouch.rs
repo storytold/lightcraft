@@ -226,13 +226,15 @@ const CROSS: (f32, f32) = (2.0, 6.0);
 
 /// The brush cursor: a solid circle at the outer edge of `band`, a faint one at its inner edge (where
 /// the blend is full), and a cross at the centre, so the brush's place shows however small it is
-/// (#5400). All white over a dark halo, to show on bright and dark photos alike.
+/// (#5400). A circle that would lie in the cross's gap is left out, to keep the pixel there in view.
+/// All white over a dark halo, to show on bright and dark photos alike.
 pub(super) fn brush_cursor(p: &egui::Painter, at: Pos2, band: (f32, f32)) {
-    let rings = [(band.1, Color32::WHITE), (band.0.max(1.0).min(band.1), Color32::from_white_alpha(140))];
+    let rings = [(band.1, Color32::WHITE), (band.0.min(band.1), Color32::from_white_alpha(140))];
+    let rings = rings.into_iter().filter(|(rr, _)| *rr >= CROSS.0);
     let arms = [vec2(1.0, 0.0), vec2(-1.0, 0.0), vec2(0.0, 1.0), vec2(0.0, -1.0)].map(|d| [at + d * CROSS.0, at + d * CROSS.1]);
     // every halo first, so none darkens a white line drawn before it
     let halo = Stroke::new(2.0, Color32::from_black_alpha(90));
-    for (rr, _) in rings {
+    for (rr, _) in rings.clone() {
         p.circle_stroke(at, rr, halo);
     }
     for arm in arms {

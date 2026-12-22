@@ -523,7 +523,8 @@ fn a_click_paints_its_flow() {
 }
 
 /// A brush one pixel wide paints however its click falls on the pixel grid (#5400): a dab on a
-/// pixel's corner, away from every pixel centre, paints about as much as one on a pixel centre.
+/// pixel's corner, away from every pixel centre, paints about as much as one on a pixel centre, and
+/// so does one so close to the right or bottom edge that its position rounds to the edge in f32.
 #[test]
 fn a_one_pixel_click_paints_wherever_it_lands() {
     let (w, h) = (64, 64);
@@ -536,9 +537,12 @@ fn a_one_pixel_click_paints_wherever_it_lands() {
     };
     for feather in [0.0, 100.0] {
         let centre = paint(32.5, 32.5, feather);
-        let corner = paint(32.0, 32.0, feather);
-        assert!(corner > 0.0, "Feather {feather}: a click on a pixel corner paints nothing (centre paints {centre})");
-        assert!(corner > 0.5 * centre && corner < 2.0 * centre, "Feather {feather}: corner {corner} vs centre {centre}");
+        let edge = 64.0 - 1e-7;
+        for (what, x, y) in [("a pixel corner", 32.0, 32.0), ("the right edge", edge, 32.5), ("the bottom edge", 32.5, edge)] {
+            let v = paint(x, y, feather);
+            assert!(v > 0.0, "Feather {feather}: a click on {what} paints nothing (centre paints {centre})");
+            assert!(v > 0.5 * centre && v < 2.0 * centre, "Feather {feather}: {what} {v} vs centre {centre}");
+        }
     }
 }
 

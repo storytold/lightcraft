@@ -146,7 +146,7 @@ impl LiveStroke {
             }
             // the distance from the dab's centre at which pixel (x, y) takes its paint, as the
             // committed stroke's (a dab narrower than a pixel paints the pixel it lands in)
-            let small = small_dab_pixel(d, r);
+            let small = small_dab_pixel(d, r, (self.w, self.h));
             let reach = |x: usize, y: usize| match small {
                 Some(at) => (at == (x as f64, y as f64)).then_some(0.0),
                 None => Some(Point::new(x as f64 + 0.5, y as f64 + 0.5).dist(d)).filter(|&dd| dd <= r),

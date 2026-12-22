@@ -1734,8 +1734,9 @@ const MAX_DABS: usize = 4096;
 /// V16, [`lightcraft_pipeline::masks::stroke_feather`]), whether a dab paints the pixel it lands in
 /// alone ([`lightcraft_pipeline::masks::small_dab_pixel`], decided here: `r` rounded to f32 can
 /// cross the threshold)) then each dab's centre and the flow it adds (3 words; the stroke's flow
-/// before process V15, [`lightcraft_pipeline::masks::BrushDabs::dab`]).
-fn brush_aux(dabs: &[&lightcraft_pipeline::masks::BrushDabs], erase: bool) -> Vec<f32> {
+/// before process V15, [`lightcraft_pipeline::masks::BrushDabs::dab`]). A small dab's centre is that
+/// of the pixel it paints in the output of `size` pixels, so the kernel can't round it to another.
+fn brush_aux(dabs: &[&lightcraft_pipeline::masks::BrushDabs], size: (usize, usize), erase: bool) -> Vec<f32> {
     let mut aux = Vec::new();
     let mut off = 14 * dabs.len();
     for d in dabs {
@@ -1755,7 +1756,10 @@ fn brush_aux(dabs: &[&lightcraft_pipeline::masks::BrushDabs], erase: bool) -> Ve
         off += 3 * d.dabs.len();
     }
     for d in dabs {
-        aux.extend(d.dabs.iter().enumerate().flat_map(|(i, q)| [q.x as f32, q.y as f32, d.dab(i).2]));
+        aux.extend(d.dabs.iter().enumerate().flat_map(|(i, q)| {
+            let (x, y) = lightcraft_pipeline::masks::small_dab_pixel(*q, d.r, size).map_or((q.x, q.y), |(x, y)| (x + 0.5, y + 0.5));
+            [x as f32, y as f32, d.dab(i).2]
+        }));
     }
     aux
 }
@@ -1886,7 +1890,7 @@ fn masks(cx: &mut Cx<'_>, lin: &Buf, prep: &Prep, plan: &Plan<'_>, host: &mut Ho
                             q[2] = 4;
                             q[3] = 0;
                             q.push(1);
-                            let aux = cx.gpu.upload(&brush_aux(&[d], false));
+                            let aux = cx.gpu.upload(&brush_aux(&[d], (w, h), false));
                             cx.run("shape", &q, &[Some(lin), Some(&prep.log_l), Some(&aux), Some(&stroke), Some(&brush)], groups2(w, h, [16, 16]));
                             let refined = d.auto.then(|| {
                                 let (sigma, eps) = lightcraft_pipeline::masks::auto_refine(d.r);
@@ -1907,7 +1911,7 @@ fn masks(cx: &mut Cx<'_>, lin: &Buf, prep: &Prep, plan: &Plan<'_>, host: &mut Ho
                         None
                     } else {
                         p.push(dabs.len() as u32);
-                        aux = brush_aux(&dabs.iter().collect::<Vec<_>>(), true);
+                        aux = brush_aux(&dabs.iter().collect::<Vec<_>>(), (w, h), true);
                         Some(4)
                     }
                 }

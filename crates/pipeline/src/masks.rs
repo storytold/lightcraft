@@ -883,10 +883,15 @@ pub const SMALL_DAB: f64 = std::f64::consts::FRAC_1_SQRT_2;
 /// [`SMALL_DAB`]: the one it lands in, which takes the paint of the dab's centre (`dab_alpha` at
 /// distance 0). `None` for a wider dab, which paints the pixels whose centres it covers. The pixel
 /// is found at f32 precision, like the GPU kernel's and [`dab_pixel`]'s (an Auto Mask dab samples
-/// its reference colour from the same pixel it paints).
+/// its reference colour from the same pixel it paints). A dab inside the `w × h` output stays inside
+/// it: just short of the right or bottom edge, `d` rounded to f32 can land on the edge itself.
 #[inline]
-pub fn small_dab_pixel(d: Point, r: f64) -> Option<(f64, f64)> {
-    (r < SMALL_DAB).then(|| (f64::from((d.x as f32).floor()), f64::from((d.y as f32).floor())))
+pub fn small_dab_pixel(d: Point, r: f64, (w, h): (usize, usize)) -> Option<(f64, f64)> {
+    let landing = |v: f64, n: usize| {
+        let (at, n) = (f64::from((v as f32).floor()), n as f64);
+        if v < n { at.min(n - 1.0) } else { at }
+    };
+    (r < SMALL_DAB).then(|| (landing(d.x, w), landing(d.y, h)))
 }
 
 /// A stroke's coverage `v` after another dab paints `a` there: flow accumulates up to density.
@@ -1056,8 +1061,15 @@ fn stroke_bounds(bd: &BrushDabs, w: usize, h: usize) -> (usize, usize, usize, us
     (x0, y0, clip(x1.ceil(), w).max(x0), clip(y1.ceil(), h).max(y0))
 }
 
-/// Stamp the dabs in image coordinates into the local alpha plane at `origin`.
-fn stamp_stroke(bd: &BrushDabs, bounds: (usize, usize, usize, usize), origin: (usize, usize), guide: Option<(&Rgb32f, &Plane)>, alpha: &mut Plane) {
+/// Stamp the dabs in image coordinates (an image of `size` pixels) into the local alpha plane at `origin`.
+fn stamp_stroke(
+    bd: &BrushDabs,
+    size: (usize, usize),
+    bounds: (usize, usize, usize, usize),
+    origin: (usize, usize),
+    guide: Option<(&Rgb32f, &Plane)>,
+    alpha: &mut Plane,
+) {
     let (left, top, right, bottom) = bounds;
     let (width, height) = (right - left, bottom - top);
     // Cache colour only when the dabs overlap enough to pay for visiting their bounding rectangle.
@@ -1078,7 +1090,7 @@ fn stamp_stroke(bd: &BrushDabs, bounds: (usize, usize, usize, usize), origin: (u
         let y1 = ((d.y + r).ceil() as usize).min(bottom);
         // Reject the corners cheaply. Leave ties at the circle boundary to the original distance test.
         let outer2 = r.next_up().powi(2);
-        let small = small_dab_pixel(*d, r);
+        let small = small_dab_pixel(*d, r, size);
         for y in y0..y1 {
             for x in x0..x1 {
                 let dd = if let Some(at) = small {
@@ -1147,7 +1159,7 @@ pub(crate) fn rasterize_brush(strokes: &[BrushStroke], frame: &Frame, guide: Opt
         let (left, top) = (x0.saturating_sub(margin), y0.saturating_sub(margin));
         let (right, bottom) = (x1.saturating_add(margin).min(w), y1.saturating_add(margin).min(h));
         let mut alpha = Plane::new(right - left, bottom - top);
-        stamp_stroke(&bd, bounds, (left, top), guide, &mut alpha);
+        stamp_stroke(&bd, (w, h), bounds, (left, top), guide, &mut alpha);
         if let Some((log_l, (sigma, eps))) = refine {
             let crop = (alpha.width != w || alpha.height != h).then(|| log_l.crop(left, top, alpha.width, alpha.height));
             let q = guided_cross(crop.as_ref().unwrap_or(log_l), &alpha, sigma, eps);
