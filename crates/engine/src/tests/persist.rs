@@ -230,6 +230,37 @@ fn deferred_dng_upgrade_does_not_block_a_rating() {
 }
 
 #[test]
+fn deferred_recipe_upgrade_keeps_imports_and_edits_writable() {
+    use lightcraft_catalog::{Catalog, Op, Photo, Source};
+
+    let store = Flaky { snapshots_only: true, ..Default::default() };
+    let snapshot = format!("{{\"format\":\"lightcraft-catalog\",\"version\":27,\"seq\":0,\"catalog\":{}}}\n", Catalog::new().to_snapshot());
+    store.files.set("catalog.snap", snapshot.into_bytes());
+    store.set_failing(true);
+    let mut s = open(&store, false);
+    let id = s.catalog.alloc_photo_id();
+    let mut photo = Photo::new(id, Source::File { path: "photo.jpg".into() }, "photo.jpg", "JPEG", 4, 3, "");
+    photo.meta.fuji_recipe_known = true;
+    s.commit("Import", Op::Batch { ops: vec![Op::AddPhoto { photo: Box::new(photo) }] }).unwrap();
+    s.persist().unwrap();
+    let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+    meta.title = "Keep this title".into();
+    meta.fuji_recipe = Some(lightcraft_meta::FujiRecipe {
+        rows: vec![lightcraft_meta::FujiRow { tag: 0x1401, label: "Film simulation".into(), value: "Eterna".into() }],
+    });
+    s.commit("Metadata", Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    s.persist().unwrap();
+    s.execute("photo.rate", &json!({"ids":[id],"rating":4})).unwrap();
+    assert!(s.catalog.photo(id).unwrap().meta.fuji_recipe.is_some());
+
+    let recovered = open(&store.crash_copy(), false);
+    let saved = recovered.catalog.photo(id).unwrap();
+    assert_eq!(saved.rating, 4);
+    assert_eq!(saved.meta.title, "Keep this title");
+    assert!(!saved.meta.fuji_recipe_known && saved.meta.fuji_recipe.is_none());
+}
+
+#[test]
 fn source_fact_upgrade_saves_the_committed_catalog_during_an_interaction() {
     use lightcraft_catalog::{Catalog, MediaKind, Op, Photo, Source};
 

@@ -42,7 +42,9 @@ reads do not block the UI; Info can then read it again on a worker.
 
 LightCraft upgrades opened libraries to catalog format 28. Older builds refuse the
 new format. If the upgrade is deferred, LightCraft requires a format 28 snapshot
-before saving recipe metadata. See [catalog persistence](catalog-persistence.md#going-back-to-an-older-version)
+before saving recipe metadata. Imports and compatible edits still save to the older
+log without the recipe cache. Until a snapshot succeeds, reopening the library
+may require the original files to display recipes. See [catalog persistence](catalog-persistence.md#going-back-to-an-older-version)
 for the files kept during the upgrade.
 
 [#3330](https://github.com/storytold/lightcraft/pull/3330) proposed searching by

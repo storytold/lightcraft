@@ -1209,6 +1209,29 @@ impl Journal {
         self.behind.is_some_and(|version| version < DNG_ORIGIN_FORMAT_VERSION)
     }
 
+    /// Strip the rebuildable recipe cache from pending log entries while the upgrade is
+    /// deferred. The live catalog keeps it for the next snapshot. Older logs can still
+    /// save the import and the user's edits, and reopening can read the original again.
+    pub fn omit_deferred_recipes(&self, ops: &mut [Op]) {
+        if self.behind.is_none_or(|version| version >= FUJI_RECIPE_FORMAT_VERSION) {
+            return;
+        }
+        let mut pending: Vec<_> = ops.iter_mut().collect();
+        while let Some(op) = pending.pop() {
+            let meta = match op {
+                Op::AddPhoto { photo } => &mut photo.meta,
+                Op::SetMeta { meta, .. } => meta.as_mut(),
+                Op::Batch { ops } => {
+                    pending.extend(ops);
+                    continue;
+                }
+                _ => continue,
+            };
+            meta.fuji_recipe = None;
+            meta.fuji_recipe_known = false;
+        }
+    }
+
     /// Whether `ops` hold what a reader of the library's older format cannot replay, so a snapshot
     /// must upgrade it first: source facts before v18, measured lens shading before v20, smart album
     /// filters on missing metadata before v21, film notes and film rules before v25, DNG origins before v27,
