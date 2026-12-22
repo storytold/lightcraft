@@ -551,32 +551,45 @@ fn folders_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     });
     // the active raw photo: which profile it develops with
     if let Some(p) = app.session.active().and_then(|id| app.session.catalog.photo(id)).filter(|p| p.develops_raw()).map(|p| (**p).clone()) {
-        // how many profiles the folders have for its camera (hidden ones left out)
-        let found = app.session.media.dcp_folders.snapshot.for_camera(&p.meta.camera, "").len();
-        let camera = p.meta.camera.clone();
-        // a camera profile chosen for the photo comes first: the automatic choice is only for a photo with none
-        let chosen = Some(p.develop.profile.id.as_str())
-            .filter(|id| lightcraft_engine::cmd::dcp_profiles::is_dcp_id(id))
-            .and_then(|id| app.session.profile_info(id))
-            .map(|(name, _)| name);
-        let text = match app.session.media.auto_camera_profile(&p).filter(|_| chosen.is_none()) {
-            _ if chosen.is_some() => {
-                crate::i18n::tr_format!("{camera}: {name} (chosen for this photo)", camera = camera, name = chosen.unwrap_or_default())
-            }
-            Some(e) => crate::i18n::tr_format!("{camera}: {name} (automatic)", camera = camera, name = e.name),
-            None if !automatic => crate::i18n::tr_format!("{camera}: the camera's own colour (automatic choice off)", camera = camera),
-            None if p.format.eq_ignore_ascii_case("DNG") => crate::i18n::tr_format!("{camera}: the DNG's own colour profile", camera = camera),
-            None if found > 0 => crate::i18n::tr_format!(
-                "{camera}: the camera's own colour (none of its {n} camera profiles has one of these names, or a name more cameras have than the others)",
-                camera = camera,
-                n = found
-            ),
-            None => crate::i18n::tr_format!("{camera}: the camera's own colour (no camera profile for this model in the folders)", camera = camera),
-        };
+        let text = folder_profile_readout(app, &p, automatic);
         row(ui, t, "Selected photo", |ui| {
             let r = ui.label(text);
             register(ui, "settings:folderProfileForActive", r.rect);
         });
+    }
+}
+
+/// What Settings says raw photo `p` develops with (`automatic`: the automatic choice is on). The automatic profile is
+/// named only while its file can be used; the count of the camera's indexed profiles is said apart from it.
+pub(crate) fn folder_profile_readout(app: &LightcraftApp, p: &lightcraft_catalog::Photo, automatic: bool) -> String {
+    // how many profiles the folders have for its camera (hidden ones left out)
+    let found = app.session.media.dcp_folders.snapshot.for_camera(&p.meta.camera, "").len();
+    let camera = p.meta.camera.clone();
+    // a camera profile chosen for the photo comes first: the automatic choice is only for a photo with none
+    let chosen = Some(p.develop.profile.id.as_str())
+        .filter(|id| lightcraft_engine::cmd::dcp_profiles::is_dcp_id(id))
+        .and_then(|id| app.session.profile_info(id))
+        .map(|(name, _)| name);
+    if let Some(name) = chosen {
+        return crate::i18n::tr_format!("{camera}: {name} (chosen for this photo)", camera = camera, name = name);
+    }
+    let folders = &app.session.media.dcp_folders;
+    match app.session.media.auto_camera_profile(p) {
+        Some(e) if folders.usable_fingerprint(e) != 0 => crate::i18n::tr_format!("{camera}: {name} (automatic)", camera = camera, name = e.name),
+        // (indexed, but its file changed or went since the scan: the photo renders without it)
+        Some(e) => crate::i18n::tr_format!(
+            "{camera}: the camera's own colour ({name} changed or went since the last scan; rescan the folders)",
+            camera = camera,
+            name = e.name
+        ),
+        None if !automatic => crate::i18n::tr_format!("{camera}: the camera's own colour (automatic choice off)", camera = camera),
+        None if p.format.eq_ignore_ascii_case("DNG") => crate::i18n::tr_format!("{camera}: the DNG's own colour profile", camera = camera),
+        None if found > 0 => crate::i18n::tr_format!(
+            "{camera}: the camera's own colour (none of its {n} camera profiles has one of these names, or a name more cameras have than the others)",
+            camera = camera,
+            n = found
+        ),
+        None => crate::i18n::tr_format!("{camera}: the camera's own colour (no camera profile for this model in the folders)", camera = camera),
     }
 }
 

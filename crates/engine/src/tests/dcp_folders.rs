@@ -446,6 +446,9 @@ fn a_profile_file_replaced_after_the_scan_leaves_the_render_keys_at_once() {
     assert_eq!(f.usable_fingerprint(&e), e.fingerprint);
     // other bytes under the same name, before the profile was ever loaded: the render has no profile, and its key says so
     std::fs::write(&e.path, profile("Sony ILCE-7M4", DEFAULT, 1.9)).unwrap();
+    // (a coarse file clock could leave the same time, and the same size is likely: say it was changed later)
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+    std::fs::File::options().write(true).open(&e.path).unwrap().set_modified(later).unwrap();
     assert_eq!(f.usable_fingerprint(&e), 0);
     assert!(f.load(&e).is_none());
     assert_eq!(f.usable_fingerprint(&e), 0, "and stays so until a scan reads the file again");
@@ -636,4 +639,47 @@ fn a_folder_favourite_is_offered_for_the_photo_asked_about_when_it_fits_its_came
     assert!(favourite(&s.execute("profiles.menu", &json!({"id": sony.0})).unwrap()));
     assert!(!favourite(&s.execute("profiles.menu", &json!({"id": nikon.0})).unwrap()), "judged by the photo asked about");
     assert!(s.profile_favorites.contains(&id), "still a favourite");
+}
+
+/// Every new snapshot of the folders (a rescan, even of the same files) gives the profiles' stamp a value it never had,
+/// so the remembered Auto white balance is worked out again. Before, the stamp hashed the snapshot's address, which a
+/// later snapshot could get again once the first was freed.
+#[test]
+fn each_new_snapshot_of_the_folders_changes_the_camera_profiles_stamp() {
+    let root = temp_dir("stamp");
+    fill(&root);
+    let mut s = Session::new();
+    s.media.dcp_folders = folders(&root);
+    let first = s.media.camera_profiles_stamp();
+    s.media.dcp_folders.rescan_now(false);
+    let second = s.media.camera_profiles_stamp();
+    s.media.dcp_folders.rescan_now(false);
+    let third = s.media.camera_profiles_stamp();
+    assert!(first != second && second != third && first != third, "{first:x} {second:x} {third:x}");
+}
+
+/// `profiles.menu` with no photo named lists the active raw's camera profile folder group, as it does for the photo
+/// when it is named. Before, only the favourites and the imported profiles followed the active photo.
+#[test]
+fn the_menu_without_a_photo_named_lists_the_active_raws_folder_profiles() {
+    let root = temp_dir("menu-active");
+    fill(&root);
+    let mut s = Session::new();
+    s.media.dcp_folders = folders(&root);
+    let id = s.catalog.alloc_photo_id();
+    let mut p =
+        lightcraft_catalog::Photo::new(id, lightcraft_catalog::Source::File { path: "a.arw".into() }, "a.arw", "ARW", 8, 8, "2026-01-01T00:00:00");
+    p.kind = lightcraft_catalog::MediaKind::Raw;
+    p.meta.camera = "SONY ILCE-7M4".into();
+    s.commit("Add", lightcraft_catalog::Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let has_group = |menu: &serde_json::Value| {
+        menu["groups"]
+            .as_array()
+            .is_some_and(|g| g.iter().any(|g| g["name"] == crate::dcp_folders::GROUP && g["profiles"].as_array().is_some_and(|l| !l.is_empty())))
+    };
+    assert!(!has_group(&s.profile_menu()), "no photo active");
+    s.execute("library.select", &json!({"ids": [id.0], "active": id.0})).unwrap();
+    assert!(has_group(&s.execute("profiles.menu", &json!({"id": id.0})).unwrap()), "the photo named");
+    assert!(has_group(&s.execute("profiles.menu", &json!({})).unwrap()), "the active photo");
+    assert!(has_group(&s.profile_menu()));
 }

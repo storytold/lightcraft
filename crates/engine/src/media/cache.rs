@@ -557,12 +557,7 @@ impl MediaCache {
             self.camera_profiles.iter().fold(0u64, |a, (id, d)| a.wrapping_add(Hasher128::new().str(id).u64(d.fingerprint).finish().0 as u64));
         let f = &self.dcp_folders;
         // (a new scan, and every profile hidden or shown again, makes a new snapshot)
-        let folders = Hasher128::new()
-            .u64(Arc::as_ptr(&f.snapshot) as usize as u64)
-            .u64(u64::from(f.settings.automatic))
-            .str(&f.settings.default_name)
-            .finish()
-            .0 as u64;
+        let folders = Hasher128::new().u64(f.generation()).u64(u64::from(f.settings.automatic)).str(&f.settings.default_name).finish().0 as u64;
         imported.wrapping_add(folders)
     }
 

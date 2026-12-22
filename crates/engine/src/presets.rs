@@ -930,12 +930,14 @@ impl Session {
         self.profile_menu_for(None)
     }
 
-    /// [`Self::profile_menu`] for photo `photo` (the active one when `None`); for a raw `photo` of a camera that has
+    /// [`Self::profile_menu`] for photo `photo` (the active one when `None`); for a raw photo of a camera that has
     /// profiles in the camera profile folders, with those profiles as a group of their own, last (the one of the
     /// default name marked `default`).
     pub fn profile_menu_for(&self, photo: Option<lightcraft_catalog::PhotoId>) -> Value {
         let item =
             |p: &ProfileInfo| json!({"id": p.id, "name": p.name, "group": p.group, "favorite": self.profile_favorites.iter().any(|f| f == p.id)});
+        // (one photo for every section: the folder group, too, follows the active photo when none is asked about)
+        let photo = photo.or_else(|| self.menu_photo());
         let camera = photo.and_then(|id| self.catalog.photo(id)).filter(|p| p.develops_raw()).map(|p| p.meta.camera.clone());
         let camera = camera.as_deref();
         let imported = self.offered_profiles(photo);

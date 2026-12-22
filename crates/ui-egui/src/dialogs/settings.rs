@@ -33,6 +33,8 @@ mod libraries;
 mod map;
 mod performance;
 mod profiles;
+#[cfg(test)]
+pub(crate) use profiles::folder_profile_readout;
 mod slideshow;
 mod widgets;
 

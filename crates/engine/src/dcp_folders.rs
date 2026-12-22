@@ -462,6 +462,12 @@ fn read_entry(f: &Path, path: String, size: u64, modified: u64) -> Result<Entry,
     Ok(Entry { path, size, modified, fingerprint: loaded.fingerprint, name, camera_model: p.camera_model.trim().to_string() })
 }
 
+/// A number no snapshot of this process had before ([`DcpFolders::generation`]).
+fn next_generation() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The camera profile folders of a session: the folders, the user's choices, the current index and the profiles
 /// parsed so far. `Default` finds nothing (tests, the web): [`DcpFolders::new`] with folders, then
 /// [`DcpFolders::rescan`], make it look.
@@ -474,6 +480,9 @@ pub struct DcpFolders {
     settings_file: Option<PathBuf>,
     index_file: Option<PathBuf>,
     pub snapshot: Arc<Snapshot>,
+    /// A number of [`Self::snapshot`] no other snapshot of this process had ([`Self::generation`]): its address could
+    /// be reused once it is freed, this number never.
+    generation: u64,
     /// A scan under way: its index lands here.
     pending: Option<Mutex<Receiver<Index>>>,
     loaded: Mutex<Vec<LoadedCameraProfile>>,
@@ -491,7 +500,7 @@ impl DcpFolders {
         let settings = settings_file.as_deref().map(read_settings).unwrap_or_default();
         let index = index_file.as_deref().and_then(read_json::<Index>).filter(|i| i.version == INDEX_VERSION).unwrap_or_default();
         let snapshot = Arc::new(Snapshot::hiding(index, &settings.hidden));
-        DcpFolders { base_roots, settings, settings_file, index_file, snapshot, ..DcpFolders::default() }
+        DcpFolders { base_roots, settings, settings_file, index_file, snapshot, generation: next_generation(), ..DcpFolders::default() }
     }
 
     /// Every folder searched, the per-user one first.
@@ -569,6 +578,7 @@ impl DcpFolders {
             write_json(f, &index);
         }
         self.snapshot = Arc::new(Snapshot::hiding(index, &self.settings.hidden));
+        self.generation = next_generation();
         self.loaded.lock().unwrap_or_else(PoisonError::into_inner).clear();
         self.gone.lock().unwrap_or_else(PoisonError::into_inner).clear();
     }
@@ -605,8 +615,15 @@ impl DcpFolders {
         self.settings = next;
         if hidden_changed {
             self.snapshot = Arc::new(Snapshot::hiding(self.snapshot.index.clone(), &self.settings.hidden));
+            self.generation = next_generation();
         }
         Ok(())
+    }
+
+    /// A number that changes each time the profiles found or hidden change (a new snapshot); what
+    /// [`crate::media::MediaCache::camera_profiles_stamp`] hashes for them.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// What a render adds to its cache key for `entry`: its fingerprint while the profile can be used, 0 when its file

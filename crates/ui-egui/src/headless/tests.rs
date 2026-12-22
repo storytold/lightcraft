@@ -7128,6 +7128,40 @@ fn the_profile_field_names_the_camera_profile_a_raw_gets_automatically() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Settings ▸ Profiles names a raw's automatic camera profile only while its file can be used: once the file is gone
+/// the photo renders without it, and Settings says so, though the index still counts the camera's profiles.
+/// Profiles are synthetic, in a temporary folder.
+#[test]
+fn settings_does_not_name_an_automatic_camera_profile_whose_file_is_gone() {
+    use lightcraft_catalog::{MediaKind, Photo, PhotoId, Source};
+    use lightcraft_raw::dcp::{DcpProfile, write_dcp};
+    let dir = std::env::temp_dir().join(format!("lc-ui-auto-camera-profile-gone-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let m = lightcraft_raw::Mat3([[0.9, -0.2, 0.0], [-0.3, 1.2, 0.1], [0.0, -0.2, 0.9]]);
+    let color = lightcraft_raw::ColorData { illuminant: [21, 0], color_matrix: [Some(m), None], ..Default::default() };
+    let bytes = write_dcp(&DcpProfile { name: "Everyday".into(), camera_model: "Olympus E-M5 Mark II".into(), color }).unwrap();
+    let file = dir.join("0.dcp");
+    std::fs::write(&file, bytes).unwrap();
+    let mut h = demo([1300.0, 900.0]);
+    let mut folders = lightcraft_engine::dcp_folders::DcpFolders::new(vec![dir.clone()], None);
+    folders.rescan_now(false);
+    h.app.session.media.dcp_folders = folders;
+    let path = dir.join("P1.ORF").to_string_lossy().into_owned();
+    let mut raw = Photo::new(PhotoId(1), Source::File { path }, "P1.ORF", "ORF", 4608, 3456, "2026-11-01T00:00:00");
+    raw.kind = MediaKind::Raw;
+    raw.meta.camera = "OLYMPUS IMAGING CORP. E-M5MarkII".into();
+    let readout = |h: &Headless| crate::dialogs::settings::folder_profile_readout(&h.app, &raw, true);
+    let found = |h: &Headless| h.app.session.media.dcp_folders.snapshot.for_camera(&raw.meta.camera, "").len();
+    assert!(readout(&h).contains("Everyday (automatic)"), "{}", readout(&h));
+    std::fs::remove_file(&file).unwrap();
+    let gone = readout(&h);
+    assert!(!gone.contains("(automatic)"), "{gone}");
+    assert!(gone.contains("Everyday"), "names the profile it can't use: {gone}");
+    assert_eq!(found(&h), 1, "the index still counts it until a rescan");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Bengali: no craft-fonts face covers it, so drawing it makes an installed OS fallback ask for a face.
 #[cfg(not(target_arch = "wasm32"))]
 const BENGALI: &str = "নমস্কার পৃথিবী";
