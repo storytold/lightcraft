@@ -1636,6 +1636,18 @@ fn before_of_an_older_raw_leaves_remove_hot_pixels_off() {
     assert!(!s.before_settings(photo).detail.nr_outliers);
     s.execute("beforeAfter.copyBeforeToAfter", &json!({})).unwrap();
     assert!(!s.develop_of(PhotoId(1)).unwrap().detail.nr_outliers);
+    // ticking the box afterwards leaves Before as it was, so copying it back clears the box
+    let tick = json!({"settings": {"detail": {"nr_outliers": true}}, "label": "Remove Hot Pixels"});
+    s.execute("develop.merge", &tick).unwrap();
+    assert!(!s.before_settings(s.catalog.photo(PhotoId(1)).unwrap()).detail.nr_outliers);
+    s.execute("beforeAfter.copyBeforeToAfter", &json!({})).unwrap();
+    assert!(!s.develop_of(PhotoId(1)).unwrap().detail.nr_outliers);
+    // the same from a history that starts with that tick, with no Import step under it
+    s.execute("develop.merge", &tick).unwrap();
+    let photo = s.catalog.photo(PhotoId(1)).unwrap();
+    let ticked: Vec<_> = photo.history.iter().rev().find(|h| h.label == "Remove Hot Pixels").cloned().into_iter().collect();
+    s.catalog.apply(Op::SetHistory { id: PhotoId(1), history: ticked }).unwrap();
+    assert!(!s.before_settings(s.catalog.photo(PhotoId(1)).unwrap()).detail.nr_outliers);
 }
 
 /// #4256: a raw imported now whose Remove Hot Pixels the user switches off keeps it on in Before, and Copy Before to

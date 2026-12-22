@@ -22,12 +22,17 @@ impl Session {
 
 /// The before side nobody has set: the photo as imported. A raw imported before Remove Hot Pixels existed has the box
 /// off, so a camera default must not switch it on (#4256). Import records the box ([`Photo::imported_hot_pixels_on`]);
-/// a photo imported before that was recorded had it on if its history shows the box on, or Remove Hot Pixels changed.
+/// a photo imported before that was recorded reads it from its oldest History step, else from its settings now.
 fn default_before(p: &Photo) -> DevelopSettings {
     let mut d = p.import_defaults();
-    let touched = p.history.iter().any(|h| h.settings.detail.nr_outliers || h.label == "Remove Hot Pixels");
-    if p.import_look.is_none() && !p.imported_hot_pixels_on && !touched {
-        d.detail.nr_outliers &= p.develop.detail.nr_outliers;
+    // the Import step holds the settings from before the first edit; an older history without one starts after an
+    // edit, which left the box as it was unless that edit is the box's own
+    let was_on = match p.history.first() {
+        Some(h) => h.settings.detail.nr_outliers != (!h.start && h.label == "Remove Hot Pixels"),
+        None => p.develop.detail.nr_outliers,
+    };
+    if p.import_look.is_none() && !p.imported_hot_pixels_on {
+        d.detail.nr_outliers &= was_on;
     }
     d
 }
