@@ -652,11 +652,11 @@ fn check_overlay(name: &str, s: &DevelopSettings, overlay: crate::Overlay, win: 
     assert!(max <= max_ok && mean <= mean_ok, "{name}: max {max} (≤ {max_ok}), mean {mean:.3} (≤ {mean_ok})");
 }
 
-// Given a diagnostic overlay (Visualize Spots, a Point Color range, Visualize HDR), a window shows
-// the same pixels as the whole-frame render, so the loupe can draw them as a zoom window
+// A diagnostic overlay shows the same pixels in a loupe window as in the whole-frame render.
 #[test]
 fn diagnostic_overlays_in_a_window_match_the_full_render() {
     use crate::Overlay;
+    use lightcraft_develop::Process;
     let mut spots = DevelopSettings::default();
     spots.detail.sharpen_amount = 60.0;
     // a binary threshold: a pixel at the threshold may flip on a one-level difference underneath
@@ -667,6 +667,15 @@ fn diagnostic_overlays_in_a_window_match_the_full_render() {
     let mut pc = DevelopSettings::default();
     pc.point_colors.push(lightcraft_develop::PointColor { lum: 0.6, chroma: 0.08, hue: 60.0, hue_shift: 40.0, ..Default::default() });
     check_overlay("point colour range", &pc, Overlay::PointColorRange(0), MID, 1, 0.1);
+    for process in [Process::V17, Process::LATEST] {
+        let mut mixer = DevelopSettings { process: process.version(), ..Default::default() };
+        mixer.mixer.orange.hue = 40.0;
+        mixer.mixer.green.sat = 40.0;
+        for sat in [false, true] {
+            let name = format!("colour mixer band range ({process:?}, sat {sat})");
+            check_overlay(&name, &mixer, Overlay::MixerBand { band: 1, sat }, MID, 1, 0.1);
+        }
+    }
     let mut hdr = DevelopSettings::default();
     hdr.hdr.enabled = true;
     hdr.hdr.max_ev = 3.0;
