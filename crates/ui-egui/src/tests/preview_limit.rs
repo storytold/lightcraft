@@ -402,8 +402,8 @@ mod in_the_loupe {
         h.request("engine.execute", json!({"command": "view.zoom100"}), T);
         h.settle(SETTLE);
         let view = h.app.region_view.expect("a window render");
-        let tile = h.app.renderer.textures.get(&Slot::Region).and_then(|t| t.pixels.clone()).expect("tile pixels");
-        let main = h.app.renderer.textures.get(&Slot::Main).and_then(|t| t.pixels.clone()).expect("main pixels");
+        let tile = h.app.renderer.textures.get(&Slot::Region).and_then(crate::render::Tex::cpu_image).expect("tile pixels");
+        let main = h.app.renderer.textures.get(&Slot::Main).and_then(crate::render::Tex::cpu_image).expect("main pixels");
         let mean_difference = |offset: usize| {
             let (mut sum, mut n) = (0.0f32, 0.0f32);
             for j in (8..tile.size[1] - 8).step_by(37) {
@@ -1657,8 +1657,8 @@ mod in_the_loupe {
         h.step();
         for i in 0..2u8 {
             let view = h.app.compare_windows[i as usize].expect("a window");
-            let tile = h.app.renderer.textures.get(&Slot::CompareRegion(i)).and_then(|t| t.pixels.clone()).expect("tile pixels");
-            let main = h.app.renderer.textures.get(&Slot::Compare(i)).and_then(|t| t.pixels.clone()).expect("pane pixels");
+            let tile = h.app.renderer.textures.get(&Slot::CompareRegion(i)).and_then(crate::render::Tex::cpu_image).expect("tile pixels");
+            let main = h.app.renderer.textures.get(&Slot::Compare(i)).and_then(crate::render::Tex::cpu_image).expect("pane pixels");
             let mean_difference = |offset: usize| {
                 let (mut sum, mut n) = (0.0f32, 0.0f32);
                 for j in (8..tile.size[1] - 8).step_by(37) {

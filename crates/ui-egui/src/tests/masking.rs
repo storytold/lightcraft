@@ -79,7 +79,7 @@ fn mask_effects_eye_previews_only_global_edits_and_restores_each_masks_visibilit
     exec(&mut h, "view.maskOverlay", json!({"show": false}));
     let render = |h: &mut Headless| {
         assert!(h.settle(SETTLE));
-        h.app.renderer.textures[&crate::render::Slot::Main].pixels.clone().unwrap()
+        h.app.renderer.textures[&crate::render::Slot::Main].cpu_image().unwrap()
     };
     let light = |image: &egui::ColorImage| image.pixels.iter().map(|p| u64::from(p.g())).sum::<u64>();
     let edited = render(&mut h);
@@ -2964,7 +2964,7 @@ fn soft_proofing_flags_out_of_gamut_colours_and_makes_proof_copies() {
     exec(&mut h, "develop.set", json!({"control": "color.vibrance", "value": 100}));
     let red = |h: &Headless| {
         let t = h.app.renderer.textures.get(&crate::render::Slot::Main).expect("loupe render");
-        t.pixels.as_ref().expect("pixels kept").pixels.iter().filter(|c| c.r() == 255 && c.g() == 0 && c.b() == 0).count()
+        t.cpu_image().expect("pixels kept").pixels.iter().filter(|c| c.r() == 255 && c.g() == 0 && c.b() == 0).count()
     };
     h.settle(SETTLE);
     let before = red(&h);
