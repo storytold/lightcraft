@@ -142,8 +142,13 @@ Cancel, a missing or damaged model, a destination edited while waiting or comput
 interaction still open on any destination when computation finishes leaves the entire paste
 unapplied. Finish or cancel the interaction, then paste again; interactions on unrelated photos
 do not block the paste.
-A description with no match produces an empty selection. SAM 3 must already be installed
-(or a remote worker configured); nothing downloads automatically.
+SAM 3 must already be installed or a remote worker configured. Nothing downloads automatically.
+
+If an Object or Describe component finds no match, the batch stores an empty selection.
+Look for a warning triangle on the thumbnail in either grid or the filmstrip. Hover over it
+to see the first affected mask’s name, then open **Masking** to review it. Other components
+of that mask can still affect the photo. The warning clears when no unmatched selections remain.
+Automation clients can check `aiMaskNoMatch` on each photo in `catalog.query` results.
 
 Immediate refusals are shown as errors from every paste entry point. Paste Selected Settings
 keeps the chosen groups open on refusal so they can be corrected and retried. A queued paste

@@ -435,7 +435,7 @@ impl Pending {
 
     fn accept(&mut self, selection: Selection, outcome: worker::Outcome) -> std::result::Result<lightcraft_develop::SegMask, String> {
         // No match is an empty selection, never the source photo's selection or Object's fallback.
-        let result = outcome.result?.unwrap_or_else(|| lightcraft_develop::SegMask::from_logits(1, &[-16.0]));
+        let result = outcome.result?.unwrap_or_else(|| lightcraft_develop::SegMask::no_match().clone());
         self.store(selection, result.clone())?;
         Ok(result)
     }

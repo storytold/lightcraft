@@ -988,6 +988,10 @@ pub(crate) fn photo_spoken(catalog: &lightcraft_catalog::Catalog, photo: &lightc
     if let Some(l) = photo.label {
         spoken.push_str(&crate::i18n::tr_format!(", {} label", crate::i18n::color_label(catalog, l)));
     }
+    if let Some(warning) = crate::thumb::ai_mask_warning(photo) {
+        spoken.push_str(", ");
+        spoken.push_str(&warning);
+    }
     spoken
 }
 

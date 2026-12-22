@@ -1742,6 +1742,19 @@ impl Default for Mask {
 }
 
 impl DevelopSettings {
+    /// The first mask with a completed AI selection that found nothing. An unfinished
+    /// selection has no grid yet and a later detail pass can supply a selection of its own.
+    pub fn unmatched_ai_mask(&self) -> Option<&Mask> {
+        self.masks.iter().find(|m| {
+            m.components.iter().any(|c| match &c.shape {
+                MaskShape::Object { seg: Some(seg), detail, .. } | MaskShape::Prompt { seg: Some(seg), detail, .. } => {
+                    detail.is_empty() && seg.side == 1 && seg == crate::SegMask::no_match()
+                }
+                _ => false,
+            })
+        })
+    }
+
     /// Calls `f` for every segmentation grid stored in these settings (the `seg` and `detail`
     /// of Object and Prompt mask shapes).
     pub fn visit_seg_masks(&self, f: &mut impl FnMut(&crate::SegMask)) {

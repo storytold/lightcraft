@@ -41,6 +41,13 @@ pub struct SegMask {
 }
 
 impl SegMask {
+    /// A completed model request with no match. Keep the one-cell grid already stored by Paste.
+    /// Comparing it is cheap on the thumbnail path, without inflating grids or running the model.
+    pub fn no_match() -> &'static Self {
+        static EMPTY: std::sync::LazyLock<SegMask> = std::sync::LazyLock::new(|| SegMask::from_logits(1, &[-16.0]));
+        &EMPTY
+    }
+
     /// From `side × side` logits over the whole image.
     pub fn from_logits(side: usize, logits: &[f32]) -> SegMask {
         let q: Vec<u8> = logits.iter().take(side * side).map(|l| ((l * SCALE).round().clamp(-127.0, 127.0) as i8) as u8).collect();

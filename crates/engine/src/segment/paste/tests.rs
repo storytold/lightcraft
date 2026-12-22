@@ -958,6 +958,11 @@ fn sync_and_preset_resolve_describe_on_each_destination_in_one_step() {
             assert!(seg.is_some());
             assert_ne!(new.components[0], d.masks[0].components[0]);
         }
+        let page = s.execute("catalog.query", &json!({})).unwrap();
+        for (id, missed) in [(source, false), (first, false), (second, true)] {
+            let item = page["photos"].as_array().unwrap().iter().find(|p| p["id"] == id.0).unwrap();
+            assert_eq!(item["aiMaskNoMatch"], missed);
+        }
         assert_ne!(after[0].masks.last().unwrap().components, after[1].masks.last().unwrap().components);
         s.undo_step().unwrap();
         assert_eq!([first, second].map(|id| s.develop_of(id).unwrap()), before);
