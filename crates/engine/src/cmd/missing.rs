@@ -145,29 +145,31 @@ pub(crate) fn redo_relink(cat: &Catalog, op: Op) -> Op {
         Op::Batch { ops } => ops,
         single => vec![single],
     };
-    let Some(Op::Relink { id, source: Source::File { path }, .. }) = ops.first() else {
+    let Some((Op::Relink { id, source: Source::File { path }, format, file_name, .. }, rest)) = ops.split_first_mut() else {
         return Op::Batch { ops };
     };
-    let id = *id;
-    let root = cat.photo(id).and_then(|p| p.copy_of).unwrap_or(id);
-    let offline = lightcraft_sysmem::quiet_drive_errors(|| matches!(Path::new(path).try_exists(), Ok(false)));
-    let mut targets: HashSet<_> = cat.photos().filter(|p| p.id == id || at_destination(p, root, path)).map(|p| p.id).collect();
-    // Keep an offline negative result for offline history replay. Never restore a
-    // positive recipe from history, or a negative result for an online replacement.
-    for op in &mut ops {
+    let Some(original) = cat.photo(*id) else { return Op::Batch { ops } };
+    let root = original.copy_of.unwrap_or(*id);
+    let format = format.as_deref().unwrap_or(&original.format);
+    // Leave unrelated formats alone. An extra SetMeta would cancel a copy's pending reload.
+    let needs_read = |meta: &Meta| meta.fuji_recipe.is_some() || lightcraft_meta::might_hold_fuji_recipe(&meta.camera, format, file_name);
+    let mut targets: HashSet<_> = cat.photos().filter(|p| p.id == *id || at_destination(p, root, path)).map(|p| p.id).collect();
+    for op in rest {
         if let Op::SetMeta { id, meta } = op {
             targets.remove(id);
-            if !offline || meta.fuji_recipe.is_some() {
+            if needs_read(meta) {
                 convert::forget_fuji_recipe(meta);
             }
         }
     }
     // A matching recipe at the original relink produced no SetMeta to edit.
-    for photo in targets.into_iter().filter_map(|id| cat.photo(id)) {
-        if !offline || photo.meta.fuji_recipe.is_some() {
-            ops.extend(convert::forget_fuji_recipe_op(photo));
-        }
-    }
+    let extra: Vec<_> = targets
+        .into_iter()
+        .filter_map(|id| cat.photo(id))
+        .filter(|p| needs_read(&p.meta))
+        .filter_map(|p| convert::forget_fuji_recipe_op(p))
+        .collect();
+    ops.extend(extra);
     Op::Batch { ops }
 }
 
