@@ -524,7 +524,9 @@ masks, in order. The adjustments of a visible mask with components that is missi
 out of the preview and the export; hide, delete or combine others to make room. Lens Blur can still use such a
 mask as its `focus_mask`. Hidden masks and masks without components are not listed either, but take no room.
 `appliedMasks` does not say that a selection is ready: an Object mask with no clicks yet is listed and selects
-nothing. An export enlarged past the photo's own size can apply fewer.
+nothing. While `maxMasks` is `null`, `appliedMasks` lists every visible mask with components and says nothing about
+the limit: a render still caps by the size of the decoded source, so it can leave out some of them. An export
+enlarged past the photo's own size can apply fewer.
 
 Feedback uses polling: the channel sends replies to requests, with no unsolicited change events.
 Compare successive `photo.inspect` snapshots for photo-id or develop-setting changes, including GUI

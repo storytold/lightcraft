@@ -128,7 +128,12 @@ pub struct Polled {
     pub refine: Option<u32>,
     /// A Describe selection that was found put one more mask past the photo's limit ([`Session::masks_past_limit`]).
     /// Not set by a finished paste.
+    /// Set when the poll ends, and only if such a mask is still past the limit then (a later failure in the same poll can
+    /// take a waiting mask away and let it fall back within the limit).
     pub past_limit: bool,
+    /// The masks that went past the limit in this poll, to check again when it ends.
+    /// (Working data of `segment_poll`: empty in what it returns.)
+    pub added_past_limit: Vec<(PhotoId, u32)>,
 }
 
 /// The model download (`segment.model.*`).
@@ -926,6 +931,9 @@ impl Session {
                 self.segmenter.pending.clear();
             }
             self.poll_mask_paste(&mut polled);
+            // (only now: a later outcome of this poll can have removed the mask again)
+            let added = std::mem::take(&mut polled.added_past_limit);
+            polled.past_limit = added.into_iter().any(|(photo, mask)| self.masks_past_limit(photo).contains(&mask));
         }
         polled
     }
@@ -1024,7 +1032,9 @@ impl Session {
                     Ok(_) => {
                         polled.changed = true;
                         polled.refine = self.active_mask;
-                        polled.past_limit |= self.masks_past_limit(photo).len() > left_out;
+                        if let Some(id) = self.active_mask.filter(|_| self.masks_past_limit(photo).len() > left_out) {
+                            polled.added_past_limit.push((photo, id));
+                        }
                     }
                     Err(e) => polled.messages.push(e.to_string()),
                 }

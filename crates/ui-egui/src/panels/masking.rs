@@ -270,12 +270,15 @@ fn create_tiles(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     ui.advance_cursor_after_rect(tiles.response.rect);
 }
 
-/// Says how to use the tool just picked, unless the notice that its mask is past the photo's limit
-/// ([`mask_limit_text`]) is still on screen: that one stays.
+/// Says how to use the tool just picked, unless its mask (the active one) is past the photo's limit and the notice
+/// for that ([`mask_limit_text`]) is still on screen: that one stays. A notice left from an earlier mask doesn't.
 fn tool_hint(app: &mut LightcraftApp, ctx: &egui::Context, hint: &str) {
-    let notice = app.session.active().and_then(|id| app.session.max_masks(id)).map(mask_limit_text);
+    let photo = app.session.active();
+    let past = photo.zip(app.session.active_mask).is_some_and(|(id, mask)| app.session.masks_past_limit(id).contains(&mask));
+    let notice = photo.and_then(|id| app.session.max_masks(id)).map(mask_limit_text);
     let now = app.tick_now();
-    let showing = app.ui.toast.as_ref().is_some_and(|(text, until, _)| now <= *until && Some(text) == notice.as_ref());
+    let showing =
+        past && app.ui.toast.as_ref().is_some_and(|(text, until, _)| now <= *until && notice.as_ref().is_some_and(|n| text.contains(n.as_str())));
     if !showing {
         app.toast(ctx, hint);
     }
