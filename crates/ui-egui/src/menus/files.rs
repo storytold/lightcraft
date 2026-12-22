@@ -307,7 +307,7 @@ fn edit_in_inner(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value, photoc
         let why = n.iter().find_map(|photo| photo["error"].as_str()).unwrap_or_default();
         crate::i18n::tr_format!("{missing} of {total} photos got no copy: {e}", missing = n.len(), total = copies.len() + n.len(), e = why)
     });
-    let mut problems: Vec<String> = shortfall.into_iter().collect();
+    let mut problems: Vec<String> = shortfall.clone().into_iter().collect();
     if let Some(e) = r["notSaved"].as_str() {
         problems.push(e.to_string());
         // told with the rest here: the app's own notice of it would replace this toast
@@ -340,7 +340,10 @@ fn edit_in_inner(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value, photoc
         if problems.is_empty() {
             app.toast(ctx, text);
         } else {
-            app.toast_error(ctx, format!("{text} · {}", problems.join(" · ")));
+            let shown = format!("{text} · {}", problems.join(" · "));
+            let rest = shortfall.map_or_else(|| text.clone(), |s| format!("{text} · {s}"));
+            app.ui.toast_once_saved = Some((shown.clone(), rest));
+            app.toast_error(ctx, shown);
         }
         return Ok(r);
     }
@@ -359,7 +362,14 @@ fn edit_in_inner(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value, photoc
         _ => crate::i18n::tr_format!("{n} photos opened for editing, but not all are stacked with their originals", n = copies.len()),
     };
     if !problems.is_empty() {
-        app.toast_error(ctx, format!("{text} · {}", problems.join(" · ")));
+        let shown = format!("{text} · {}", problems.join(" · "));
+        // what saving doesn't put right: a photo without a copy, or a copy left unstacked
+        let rest = match shortfall {
+            Some(s) => Some(format!("{text} · {s}")),
+            None => (!stacked).then_some(text),
+        };
+        app.ui.toast_once_saved = rest.map(|rest| (shown.clone(), rest));
+        app.toast_error(ctx, shown);
     } else if stacked {
         app.toast(ctx, text);
     } else {

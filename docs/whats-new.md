@@ -9,7 +9,8 @@
   first photo that fails. Agents: `photo.editExternal` then succeeds with `notMade: [{id, error?}]` beside `copies`
   (the photo that failed, with its `error`, and those not tried after it); it is still an error when no copy was made.
   When the library can't be saved after the copies were made, `notSaved` gives the reason beside them, in place of an
-  error without them (issue #6116).
+  error without them (issue #6116). `lightcraft-cli run`, `lightcraft-cli snapshot` and the MCP `command_batch`
+  tool still count that as a failure. When saving works again, the message keeps saying which photos got no copy.
 
 ### A clearer selection in the filmstrip
 - A selected thumbnail in the filmstrip now has a ring set a little apart from the picture, in place of the grey

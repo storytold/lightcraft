@@ -1,5 +1,6 @@
 //! A failed save is an error, not a silent success: a command whose journal append fails returns
 //! [`EngineError::NotSaved`], its change stays applied and queued, and the next save writes it.
+//! (Edit In says so in its result instead, as `notSaved` beside the copies it made.)
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
