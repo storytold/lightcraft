@@ -230,7 +230,7 @@ fn grading_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings
     }
     // the neutral centre (issue #559), under the point
     ui.painter().circle_filled(c, 2.0, t.photo_mark);
-    ui.painter().circle_filled(dot, 5.0, if hidden { Color32::from_gray(150) } else { t.photo_mark });
+    ui.painter().circle_filled(dot, 5.0, if hidden { t.photo_text_dim } else { t.photo_mark });
     ui.painter().circle_stroke(dot, 5.0, Stroke::new(1.0, t.photo_shade));
     ui.painter().text(pos2(c.x, c.y + rad + 12.0), Align2::CENTER_CENTER, crate::i18n::tr(label), Tokens::role(ui, TypeRole::Label), t.text_label);
     if wheel_input && resp.drag_started() {
