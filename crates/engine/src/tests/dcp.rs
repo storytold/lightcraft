@@ -921,3 +921,29 @@ fn an_import_look_with_another_camera_profile_does_not_use_the_settings_read() {
     assert_ne!((look.wb.temp, look.wb.tint), (p.develop.wb.temp, p.develop.wb.tint), "the profiles differ: so do the Autos");
     assert_ne!((p.develop.wb.temp, p.develop.wb.tint), (2500.0, -10.0), "the settings' own Auto");
 }
+
+/// A camera's exposure offset on the default base curve is in the cache keys of the photos it changes, and only there:
+/// a new offset leaves every other stored preview valid (an online-only original can't redraw its own).
+#[test]
+fn an_exposure_offset_keys_only_its_cameras_renders_without_a_profile_curve() {
+    use lightcraft_raw::profile::ToneCurve;
+    let mut s = Session::with_demo();
+    let mut curved = swapping_profile("Curved");
+    curved.color.profile.tone_curve = ToneCurve::from_tag(&[0.0, 0.0, 0.18, 0.45, 1.0, 1.0]);
+    for (id, profile) in [("dcp:plain", swapping_profile("Plain")), ("dcp:curved", curved)] {
+        s.media.camera_profiles.insert(id.into(), crate::media::LoadedCameraProfile { profile: std::sync::Arc::new(profile), fingerprint: 7 });
+    }
+    let mut p = s.catalog.photos().next().unwrap().clone();
+    let mut salt = |make: &str, camera: &str, id: &str| {
+        let photo = std::sync::Arc::make_mut(&mut p);
+        (photo.meta.make, photo.meta.camera) = (make.into(), camera.into());
+        s.media.camera_profile_salt(&p, id)
+    };
+    let other = salt("SONY", "SONY ILCE-7M4", "dcp:plain");
+    assert_eq!(other, 7, "a camera without an offset keeps its key");
+    assert_ne!(salt("SONY", "SONY ILCE-7CR", "dcp:plain"), other);
+    // (a photo added before the catalog kept the maker)
+    assert_ne!(salt("", "SONY ILCE-7CR", "dcp:plain"), other);
+    assert_eq!(salt("SONY", "SONY ILCE-7CR", "dcp:curved"), other, "a profile with its own curve has no offset");
+    assert_eq!(salt("SONY", "SONY ILCE-7CR", ""), 0);
+}

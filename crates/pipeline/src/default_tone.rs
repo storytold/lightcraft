@@ -11,6 +11,7 @@
 
 use crate::SourceInfo;
 use crate::default_tone_model as m;
+use crate::imported::{PhotoCamera, camera_matches};
 use crate::tone::CameraTone;
 use lightcraft_color::spline::MonotoneCurve;
 use lightcraft_develop::{DevelopSettings, Process};
@@ -31,6 +32,12 @@ const CAMERA_EV: [(&str, &str, f32); 5] = [
 /// The measured exposure offset of a camera in stops, 0 for a camera not measured.
 pub fn camera_ev(make: &str, model: &str) -> f32 {
     CAMERA_EV.iter().find(|(m, n, _)| make.trim().eq_ignore_ascii_case(m) && model.trim().eq_ignore_ascii_case(n)).map_or(0.0, |c| c.2)
+}
+
+/// [`camera_ev`] by the camera as the catalog has it (maker and model in one text), for cache keys. A camera that isn't
+/// recorded may be any of them, so it gets an offset too.
+pub fn catalog_camera_ev(camera: PhotoCamera<'_>) -> f32 {
+    CAMERA_EV.iter().find(|(make, model, _)| camera_matches(&format!("{make} {model}"), camera)).map_or(0.0, |c| c.2)
 }
 
 /// The default curve of `info` under `s`: from process V18, for a raw whose profile has no tone curve.

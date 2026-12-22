@@ -551,7 +551,8 @@ impl MediaCache {
         self.camera_profiles.iter().fold(0u64, |a, (id, d)| a.wrapping_add(Hasher128::new().str(id).u64(d.fingerprint).finish().0 as u64))
     }
 
-    /// What a render with profile `profile_id` adds to its cache keys: the imported camera profile's fingerprint, or
+    /// What a render with profile `profile_id` adds to its cache keys: the imported camera profile's fingerprint (with
+    /// the camera's exposure offset in the high half, when the render uses one), or
     /// the fingerprint of what an imported creative profile (`.cube` LUT, profile read from XMP) renders with in
     /// [`Self::imported_profiles`] (the same for the same content, so a profile imported again unchanged keeps its
     /// cached renders, and a new one when it is replaced or removed); 0 for any other profile and for a camera
@@ -562,7 +563,15 @@ impl MediaCache {
         if !crate::cmd::dcp_profiles::is_dcp_id(profile_id) {
             return self.imported_profiles.fingerprint_for(profile_id, crate::presets::photo_camera(&p.meta));
         }
-        self.camera_profiles.get(profile_id).map_or(0, |d| u128::from(d.fingerprint))
+        let Some(d) = self.camera_profiles.get(profile_id) else { return 0 };
+        // a profile without a tone curve renders on the default base curve at the camera's exposure offset
+        // (`lightcraft_pipeline::default_tone`): a new or changed offset redraws that camera's photos alone
+        let ev = if d.profile.color.profile.tone_curve.is_none() {
+            lightcraft_pipeline::default_tone::catalog_camera_ev(crate::presets::photo_camera(&p.meta))
+        } else {
+            0.0
+        };
+        u128::from(d.fingerprint) | u128::from(ev.to_bits()) << 64
     }
 
     /// Whether `a` was decoded as settings of photo `p` that have the profile setting `profile_id` need: with the camera
