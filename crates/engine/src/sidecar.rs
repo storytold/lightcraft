@@ -1790,16 +1790,17 @@ pub(crate) fn lookups_in(
 }
 
 impl Session {
-    /// Leaves the sidecar of each photo that `ops` change in nothing but the country code (what files do not hold
-    /// yet, [`lightcraft_catalog::Meta::COUNTRY_CODE_LIBRARY_ONLY`]) out of the automatic write of this command: a
-    /// sidecar would be created or rewritten for a change it cannot carry (an unchanged code too). A photo in `keep` (its position was
-    /// set or cleared on purpose: the sidecar must follow) and any photo with another change are written as always.
-    /// Call it before the ops are applied (the catalog still holds what they replace).
-    pub(crate) fn exempt_library_only_from_auto_write(&mut self, ops: &[Op], keep: &[PhotoId]) {
-        if lightcraft_catalog::Meta::COUNTRY_CODE_LIBRARY_ONLY.is_none() {
-            return;
-        }
+    /// The photos that `ops` change in nothing but the country code (what files do not hold yet,
+    /// [`lightcraft_catalog::Meta::COUNTRY_CODE_LIBRARY_ONLY`]), once per change (an unchanged code too): a sidecar
+    /// would be created or rewritten for a change it cannot carry. A photo in `keep` (its position was set or cleared
+    /// on purpose: the sidecar must follow) and any photo with another change are not among them.
+    /// Call it before the ops are applied (the catalog still holds what they replace), and give the photos to
+    /// [`Session::exempt_from_auto_write`] once they are.
+    pub(crate) fn library_only_changes(&self, ops: &[Op], keep: &[PhotoId]) -> Vec<PhotoId> {
         let mut exempt: Vec<PhotoId> = Vec::new();
+        if lightcraft_catalog::Meta::COUNTRY_CODE_LIBRARY_ONLY.is_none() {
+            return exempt;
+        }
         let mut visit = |op: &Op| {
             if let Op::SetMeta { id, meta } = op
                 && !keep.contains(id)
@@ -1818,7 +1819,13 @@ impl Session {
                 op => visit(op),
             }
         }
-        for id in exempt {
+        exempt
+    }
+
+    /// Leaves the sidecars of `changed` ([`Session::library_only_changes`], now applied and logged) out of the
+    /// automatic write of this command.
+    pub(crate) fn exempt_from_auto_write(&mut self, changed: Vec<PhotoId>) {
+        for id in changed {
             *self.auto_write_exempt.entry(id).or_default() += 1;
         }
     }
@@ -2018,7 +2025,8 @@ impl Session {
                         op => count(op),
                     }
                 }
-                self.auto_write_exempt.retain(|id, n| seen.get(id) == Some(n));
+                // (only here: a write a drag still owes from an earlier command is written whatever this one changed)
+                ids.retain(|id| self.auto_write_exempt.get(id).is_none_or(|n| seen.get(id) != Some(n)));
             }
         }
         self.auto_write_sidecar_ids(ids);
@@ -2033,7 +2041,6 @@ impl Session {
     }
 
     fn auto_write_sidecar_ids(&mut self, mut ids: Vec<PhotoId>) {
-        ids.retain(|id| !self.auto_write_exempt.contains_key(id));
         // Only the dragged photo holds a live preview. Other photos need their sidecars
         // now, before the catalog save clears the command's ops.
         if let Some(drag) = &mut self.interaction {

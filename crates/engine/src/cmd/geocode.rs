@@ -220,13 +220,14 @@ fn apply_fill(s: &mut Session, p: &Value) -> Result<Value> {
     let changed = ops.len();
     let job_id = job.id;
     // (a code only the library holds, on a photo whose text was complete, makes no sidecar)
-    s.exempt_library_only_from_auto_write(&ops, &[]);
+    let library_only = s.library_only_changes(&ops, &[]);
     if changed > 0
         && let Err(e) = s.commit("Fill locations in view", Op::Batch { ops })
     {
         s.place_names.last_fill = Some(json!({"job":job_id,"saved":false,"error":e.to_string()}));
         return Err(e);
     }
+    s.exempt_from_auto_write(library_only);
     // (whether it reached the library is known only once the command's write is done: metadata.pumpLocations says)
     s.place_names.last_fill = Some(json!({"job":job_id,"changed":changed,"total":total}));
     Ok(json!({"complete":true,"changed":changed,"total":total,"job":job_id}))
@@ -439,8 +440,9 @@ fn reverse(s: &mut Session, p: &Value) -> Result<Value> {
     drop(task);
     let changed = ops.len();
     if !bool_or(p, "dryRun", false) && changed > 0 {
-        s.exempt_library_only_from_auto_write(&ops, &[]);
+        let library_only = s.library_only_changes(&ops, &[]);
         s.commit("Reverse Geocode", Op::Batch { ops })?;
+        s.exempt_from_auto_write(library_only);
     }
     Ok(json!({"looked": todo.len(), "found": found.len(), "changed": changed, "photos": found, "attribution": GEONAMES_ATTRIBUTION}))
 }

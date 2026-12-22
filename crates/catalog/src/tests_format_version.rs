@@ -776,14 +776,14 @@ fn op_variants_are_versioned() {
             Op::SetAlbumPhotoOrder { .. } => 26,
         }
     }
-    /// v27: `Photo.dng_origin`.
+    /// v28: `Meta.country_code`; v27: `Photo.dng_origin`.
     /// v26: `Album.photo_order`; v25: `Meta.film_stock`, `film_camera` and `film_lens`.
     /// v24: the `Negative` toning controls; v23: `Photo.sidecar_read_profile`; v22: `HistoryStep.start`;
     /// v21 adds `Filter.missing` to saved smart albums;
     /// v20: `EmbeddedVignette.k` attenuation; v19: `Negative.measure_border`;
     /// v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
     /// Earlier fields include the lens lookup stamp (v16), denoiser choice (v15), rank (v14) and Lens Blur (v13).
-    const NEWEST_FIELDS: u32 = 27;
+    const NEWEST_FIELDS: u32 = 28;
     let newest = since(&Op::SetDngOrigin { id: PhotoId(1), origin: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
@@ -1053,6 +1053,34 @@ fn film_fields_wait_for_the_format_22_snapshot() {
     assert!(!journal.needs_snapshot_for_filter(&rule("camera")));
     let plain = Op::SetMeta { id, meta: Box::new(catalog.photo(id).unwrap().meta.clone()) };
     journal.append(&[plain, Op::SetAlbumRules { id: AlbumId(1), rules: Box::new(rule("camera")) }]).unwrap();
+}
+
+/// A country code is held by the library alone, and a format-27 build drops it on replay: while the library is still in
+/// that format an edit that keeps one waits for the upgrade, and once it is journaled the snapshot refuses that build.
+#[test]
+fn country_codes_wait_for_the_format_28_snapshot() {
+    let (base, _, _) = legacy_parts();
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(27, &base, ""));
+    let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, catalog, _) = Journal::open(Box::new(blocked)).unwrap();
+    let mut photo = (**catalog.photos().next().unwrap()).clone();
+    let id = photo.id;
+    let plain = Op::SetMeta { id, meta: Box::new(photo.meta.clone()) };
+    photo.meta.country_code = "FR".into();
+    let coded = Op::SetMeta { id, meta: Box::new(photo.meta.clone()) };
+    assert!(journal.append(&[Op::Batch { ops: vec![coded.clone()] }]).is_err());
+    assert!(journal.append(&[Op::AddPhoto { photo: Box::new(photo) }]).is_err());
+    journal.append(&[plain]).unwrap();
+    drop(journal);
+
+    let (mut journal, _, report) = Journal::open(Box::new(files.clone())).unwrap();
+    assert_eq!(report.upgraded_from, Some(27));
+    assert!(snapshot_version(&files) > 27, "a format-27 build refuses the library");
+    journal.append(&[coded]).unwrap();
+    drop(journal);
+    let (_, reopened, _) = Journal::open(Box::new(files)).unwrap();
+    assert_eq!(reopened.photo(id).unwrap().meta.country_code, "FR");
 }
 
 // ---- an upgrade keeps what it replaces

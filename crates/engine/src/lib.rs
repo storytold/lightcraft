@@ -595,7 +595,7 @@ pub struct Session {
     pub(crate) skip_auto_write: bool,
     /// Photos with how many of their changes in this command are only what files do not hold yet (the country code):
     /// their sidecar is left out of the automatic write when all their changes are such
-    /// ([`Session::exempt_library_only_from_auto_write`]); emptied when the command ends.
+    /// ([`Session::exempt_from_auto_write`]); emptied when the command ends.
     pub(crate) auto_write_exempt: std::collections::HashMap<PhotoId, usize>,
     /// The folder metadata save or read waiting for `folder.metadataPump` ([`cmd::folder_metadata`]); dropped when another library opens.
     pub(crate) folder_metadata: Option<cmd::folder_metadata::FolderMetadataJob>,
@@ -1883,10 +1883,12 @@ impl Session {
         let mut e = self.undo.pop().ok_or_else(|| EngineError::Other("nothing to undo".into()))?;
         // (a photo whose position LightCraft owns keeps its sidecar write: the step may carry an explicit position change)
         // (only inside a command, whose end clears it: a direct call has no automatic write to leave it out of)
-        if self.depth > 0 {
+        let library_only = if self.depth > 0 {
             let owned: Vec<PhotoId> = self.gps_edited.iter().copied().collect();
-            self.exempt_library_only_from_auto_write(std::slice::from_ref(&e.op), &owned);
-        }
+            self.library_only_changes(std::slice::from_ref(&e.op), &owned)
+        } else {
+            Vec::new()
+        };
         let album_order = self.album_removal_order(&e.op);
         let redo = match self.apply_with_files(&mut e, fs) {
             Ok(r) => r,
@@ -1907,6 +1909,7 @@ impl Session {
         self.reconcile_view();
         self.forget_stale_subject_requests();
         self.pending_log.push(e.op);
+        self.exempt_from_auto_write(library_only);
         self.redo.push(UndoEntry {
             label: e.label.clone(),
             op: redo,
@@ -1999,10 +2002,12 @@ impl Session {
         let mut e = self.redo.pop().ok_or_else(|| EngineError::Other("nothing to redo".into()))?;
         // (a photo whose position LightCraft owns keeps its sidecar write: the step may carry an explicit position change)
         // (only inside a command, whose end clears it: a direct call has no automatic write to leave it out of)
-        if self.depth > 0 {
+        let library_only = if self.depth > 0 {
             let owned: Vec<PhotoId> = self.gps_edited.iter().copied().collect();
-            self.exempt_library_only_from_auto_write(std::slice::from_ref(&e.op), &owned);
-        }
+            self.library_only_changes(std::slice::from_ref(&e.op), &owned)
+        } else {
+            Vec::new()
+        };
         let album_order = self.album_removal_order(&e.op);
         // Finish the drag with its original Auto Sync selection. A new edit
         // clears redo, so hold this entry out of the stack until it commits.
@@ -2032,6 +2037,7 @@ impl Session {
         self.reconcile_view();
         self.forget_stale_subject_requests();
         self.pending_log.push(e.op);
+        self.exempt_from_auto_write(library_only);
         self.undo.push(UndoEntry {
             label: e.label.clone(),
             op: undo,

@@ -3818,3 +3818,33 @@ fn a_later_country_code_request_does_not_suppress_an_earlier_write_in_the_same_c
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&lib);
 }
+
+/// A drag holds back the sidecar write of a rating committed while it runs. A later command that only sets the country
+/// code and cancels the drag must still write it, and a code change that failed must not hide another edit.
+#[test]
+fn a_country_code_request_does_not_drop_a_sidecar_write_owed_from_before() {
+    let src = temp_dir("code-cancel-drag");
+    let lib = temp_dir("code-cancel-drag-library");
+    write_png(&src.join("a.png"), 3);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src]})).unwrap();
+    let id = s.catalog.photos().find(|p| p.file_name == "a.png").unwrap().id;
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    let _ = std::fs::remove_file(src.join("a.xmp"));
+    s.begin_interaction("Exposure").unwrap();
+    s.execute("photo.rate", &json!({"ids": [id.0], "rating": 4})).unwrap();
+    assert!(!src.join("a.xmp").exists() && s.interaction.as_ref().unwrap().deferred_sidecar, "the drag holds the write back");
+    s.execute_fn("test.codeAndCancel", |s| {
+        s.execute("photo.setMeta", &json!({"ids": [id.0], "countryCode": "FR"}))?;
+        s.cancel_interaction()?;
+        Ok(json!(null))
+    })
+    .unwrap();
+    let xmp = std::fs::read_to_string(src.join("a.xmp")).expect("the rating's sidecar is written when the drag is cancelled");
+    assert!(xmp.contains("Rating"), "{xmp}");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}

@@ -101,3 +101,9 @@ the place of `catalog.log` like any kept log (the older version reads it up to t
 before), beside the kept snapshot when there is one. The older version opens the library as it was when it was upgraded (where the upgrade came
 from a later snapshot: as it was when it was opened, so the changes made between that and the upgrade are not carried
 back either); changes made since, in the newer version, are in the files that were moved away.
+
+The settings of the library (`prefs.json` beside the catalog: metadata presets, the preset applied on import) are not kept
+that way, and an older version skips a preset field it doesn't know without saying so. A preset saved with an ISO country
+code (kept since catalog format 28) sets its other fields there, but not the code, also on the photos an import applies it
+to. Before going back, choose another preset for import (or none), or expect to set those codes again in the newer version:
+opening the library there does not apply the preset to photos already imported.
