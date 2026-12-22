@@ -578,9 +578,10 @@ pub struct Session {
     /// Set by a command whose change must not rewrite the photo's XMP sidecar even with auto-write on
     /// (a catalog-only edit of data the sidecar writer does not emit); consumed when the command ends.
     pub(crate) skip_auto_write: bool,
-    /// Photos whose change in this command is only what files do not hold yet (the country code): their sidecar is left
-    /// out of the automatic write ([`Session::exempt_library_only_from_auto_write`]); emptied when the command ends.
-    pub(crate) auto_write_exempt: std::collections::HashSet<PhotoId>,
+    /// Photos with how many of their changes in this command are only what files do not hold yet (the country code):
+    /// their sidecar is left out of the automatic write when all their changes are such
+    /// ([`Session::exempt_library_only_from_auto_write`]); emptied when the command ends.
+    pub(crate) auto_write_exempt: std::collections::HashMap<PhotoId, usize>,
     /// The folder metadata save or read waiting for `folder.metadataPump` ([`cmd::folder_metadata`]); dropped when another library opens.
     pub(crate) folder_metadata: Option<cmd::folder_metadata::FolderMetadataJob>,
     /// The photos whose Auto white balance a command left as it was because their pixels didn't load

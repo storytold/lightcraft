@@ -1799,7 +1799,7 @@ impl Session {
         if lightcraft_catalog::Meta::COUNTRY_CODE_LIBRARY_ONLY.is_none() {
             return;
         }
-        let mut exempt = Vec::new();
+        let mut exempt: Vec<PhotoId> = Vec::new();
         let mut visit = |op: &Op| {
             if let Op::SetMeta { id, meta } = op
                 && !keep.contains(id)
@@ -1818,7 +1818,9 @@ impl Session {
                 op => visit(op),
             }
         }
-        self.auto_write_exempt.extend(exempt);
+        for id in exempt {
+            *self.auto_write_exempt.entry(id).or_default() += 1;
+        }
     }
 
     /// The sidecar naming for photo `id`: the library's, except under Stem naming when another
@@ -2001,6 +2003,23 @@ impl Session {
         let mut ids = Vec::new();
         if let Some(ops) = self.pending_log.get(log_start..) {
             ops.iter().for_each(|o| op_photos(o, &mut ids));
+            // a photo is left out only when every change this command made to it was a library-only one: an
+            // earlier title edit, or a rating, in the same command still needs its sidecar
+            if !self.auto_write_exempt.is_empty() {
+                let mut seen: HashMap<PhotoId, usize> = HashMap::new();
+                let mut count = |op: &Op| {
+                    let mut one = Vec::new();
+                    op_photos(op, &mut one);
+                    one.into_iter().for_each(|id| *seen.entry(id).or_default() += 1);
+                };
+                for op in ops {
+                    match op {
+                        Op::Batch { ops } => ops.iter().for_each(&mut count),
+                        op => count(op),
+                    }
+                }
+                self.auto_write_exempt.retain(|id, n| seen.get(id) == Some(n));
+            }
         }
         self.auto_write_sidecar_ids(ids);
     }
@@ -2014,7 +2033,7 @@ impl Session {
     }
 
     fn auto_write_sidecar_ids(&mut self, mut ids: Vec<PhotoId>) {
-        ids.retain(|id| !self.auto_write_exempt.contains(id));
+        ids.retain(|id| !self.auto_write_exempt.contains_key(id));
         // Only the dragged photo holds a live preview. Other photos need their sidecars
         // now, before the catalog save clears the command's ops.
         if let Some(drag) = &mut self.interaction {
