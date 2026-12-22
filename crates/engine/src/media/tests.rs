@@ -226,6 +226,18 @@ fn hidden_grading_wheels_render_neutral_without_touching_the_photo() {
     assert_eq!(*global.settings, expected, "only the global wheel is neutral");
     assert_ne!(global.key, job.key);
     assert_ne!(global.key, job.clone().with_hidden_grading([true, false, false, false]).key, "each wheel has its own key");
+
+    let tonal = job.clone().with_hidden_grading([true, false, true, false]);
+    let all = job.clone().with_hidden_grading([true, false, true, true]);
+    let mut expected = (*job.settings).clone();
+    expected.grading.shadows = Default::default();
+    expected.grading.highlights = Default::default();
+    expected.grading.global = Default::default();
+    assert_eq!(*all.settings, expected, "the global wheel hides together with tonal wheels");
+    assert_eq!(all.settings.grading.midtones, job.settings.grading.midtones);
+    assert_ne!(all.key, tonal.key, "the global wheel adds its own bit to the key");
+    assert_ne!(all.key, global.key);
+    assert!(all.view_cache.is_none() && all.cache.is_none());
 }
 
 #[test]
