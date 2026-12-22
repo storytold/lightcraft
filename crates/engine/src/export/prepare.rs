@@ -98,8 +98,19 @@ pub fn prepare_export(
     prepare_guarded(session, id, o, seq, guard, None, album_name.as_deref())
 }
 
-/// [`prepare_export`] for each of `ids` in order (`{seq}` = position, from 1).
+/// [`prepare_export`] for each of `ids` in order (`{seq}` = position, from 1). The first photo that can't be prepared
+/// fails the batch; [`prepare_each`] goes on past it.
 pub fn prepare_batch(session: &mut crate::Session, ids: &[lightcraft_catalog::PhotoId], o: &ExportOptions) -> Result<Vec<PreparedExport>, String> {
+    prepare_each(session, ids, o).collect()
+}
+
+/// [`prepare_batch`], one result per photo of `ids`: a photo that can't be prepared is its own error. Each is prepared
+/// as it is asked for.
+pub(crate) fn prepare_each<'a>(
+    session: &'a mut crate::Session,
+    ids: &'a [lightcraft_catalog::PhotoId],
+    o: &'a ExportOptions,
+) -> impl Iterator<Item = Result<PreparedExport, String>> + 'a {
     let guard = std::sync::Arc::new(session.original_guard());
     // the whole batch goes to one dated folder: the time is read once
     let now = super::place::local_now();
@@ -107,7 +118,7 @@ pub fn prepare_batch(session: &mut crate::Session, ids: &[lightcraft_catalog::Ph
         crate::LibrarySource::Album(aid) => session.catalog.album(aid).map(|a| a.name.clone()),
         _ => None,
     };
-    ids.iter().enumerate().map(|(i, id)| prepare_guarded(session, *id, o, i + 1, guard.clone(), now, album_name.as_deref())).collect()
+    ids.iter().enumerate().map(move |(i, id)| prepare_guarded(session, *id, o, i + 1, guard.clone(), now, album_name.as_deref()))
 }
 
 fn prepare_guarded(

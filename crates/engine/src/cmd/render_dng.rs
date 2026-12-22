@@ -49,7 +49,36 @@ pub struct Plan {
     names: Vec<String>,
     /// Photos refused before anything was rendered: `{photo, file, error}`.
     refused: Vec<Value>,
+    /// The names the library's photos already have.
+    held: HeldPaths,
 }
+
+/// The paths the library's DNGs are recorded at, also those whose file isn't there any more (moved outside the app, or
+/// on a disk that is away). A new DNG at one of them would be taken for the photo already recorded there, so it never
+/// gets such a name.
+pub struct HeldPaths(std::collections::HashSet<String>);
+
+impl HeldPaths {
+    fn of(catalog: &lightcraft_catalog::Catalog) -> Self {
+        let dngs = catalog.photos().filter_map(|p| match &p.source {
+            Source::File { path } => Some(Self::key(path)).filter(|k| k.ends_with(".dng")),
+            _ => None,
+        });
+        Self(dngs.collect())
+    }
+
+    /// Letter case and the kind of slash don't tell two names apart: on many disks they are one file.
+    fn key(path: &str) -> String {
+        path.replace('\\', "/").to_lowercase()
+    }
+
+    pub fn contains(&self, path: &str) -> bool {
+        self.0.contains(&Self::key(path))
+    }
+}
+
+/// Writes one DNG: `(path picked, bytes, names it must not take)` → the path it was written to ([`write_new`]).
+pub type WriteDng<'a> = dyn FnMut(&str, &[u8], &HeldPaths) -> std::result::Result<String, String> + 'a;
 
 impl Plan {
     /// How many photos will be rendered.
@@ -66,22 +95,17 @@ impl Plan {
         self.items.len() + self.refused.len()
     }
 
-    /// Render each photo and hand its DNG to `write` (path, bytes), which answers with the path it
-    /// wrote ([`write_new`]). Doesn't touch the session.
+    /// Render each photo and hand its DNG to `write`, which answers with the path it wrote
+    /// ([`write_new`]). Doesn't touch the session.
     /// `progress(done, next file)` is called before each photo; once `cancel` is set no further
     /// photo is started. A photo that fails is reported and the others still render.
-    pub fn render(
-        self,
-        write: &mut dyn FnMut(&str, &[u8]) -> std::result::Result<String, String>,
-        cancel: &AtomicBool,
-        progress: &mut dyn FnMut(usize, &str),
-    ) -> Rendered {
-        let Plan { items, opts, photos, names, refused } = self;
-        let exists = |path: &str| std::path::Path::new(path).exists();
+    pub fn render(self, write: &mut WriteDng<'_>, cancel: &AtomicBool, progress: &mut dyn FnMut(usize, &str)) -> Rendered {
+        let Plan { items, opts, photos, names, refused, held } = self;
+        let exists = |path: &str| held.contains(path) || std::path::Path::new(path).exists();
         // the DNGs written under another name than the free one the batch picked: that was taken since
         let mut renamed = std::collections::HashMap::new();
         let mut place = |path: &str, bytes: &[u8]| {
-            let at = write(path, bytes)?;
+            let at = write(path, bytes, &held)?;
             if at != path {
                 renamed.insert(path.to_string(), at);
             }
@@ -104,15 +128,16 @@ impl Plan {
 
 /// Write a rendered DNG as the new file `path`, synced to disk, and return the path it got. A file is
 /// never replaced: when the name was taken after it was picked (by another render, or by anything
-/// else), the DNG gets the next free one (`a-Rendered.dng`, `a-Rendered-2.dng`, …).
-pub fn write_new(path: &str, bytes: &[u8]) -> std::result::Result<String, String> {
+/// else), the DNG gets the next free one (`a-Rendered.dng`, `a-Rendered-2.dng`, …) that isn't in `held`.
+pub fn write_new(path: &str, bytes: &[u8], held: &HeldPaths) -> std::result::Result<String, String> {
     let p = std::path::Path::new(path);
     let stem = p.file_stem().unwrap_or_default().to_string_lossy();
     // a name that has a number already goes on from it
     let numbered = stem.rsplit_once('-').filter(|(base, _)| base.ends_with(SUFFIX)).and_then(|(base, n)| Some((base, n.parse::<u32>().ok()?)));
     let (base, n) = numbered.unwrap_or((&stem, 1));
     let later = (n.saturating_add(1)..).map(|n| p.with_file_name(format!("{base}-{n}.dng")));
-    let at = lightcraft_catalog::safe_file::write_new_unique(&mut std::iter::once(p.to_path_buf()).chain(later), bytes);
+    let mut free = std::iter::once(p.to_path_buf()).chain(later).filter(|p| !held.contains(&p.to_string_lossy()));
+    let at = lightcraft_catalog::safe_file::write_new_unique(&mut free, bytes);
     at.map(|at| at.to_string_lossy().into_owned()).map_err(|e| format!("{path}: {e}"))
 }
 
@@ -134,15 +159,16 @@ impl Rendered {
 }
 
 /// The photos `p` targets (`ids`, else the selection) set up for rendering. A demo photo (no folder
-/// of its own), a video or a photo that isn't in the library is refused here and reported by
-/// [`apply`]. No file-system calls.
+/// of its own), a video, a photo that isn't in the library or one whose render can't be set up (its AI
+/// Defringe model isn't installed) is refused here and reported by [`apply`]; the others still render. No
+/// file-system calls.
 pub fn plan(s: &mut Session, p: &Value) -> Result<Plan> {
     let mut seen = std::collections::HashSet::new();
     let ids: Vec<PhotoId> = s.targets(p)?.into_iter().filter(|id| seen.insert(*id)).collect();
     if ids.is_empty() {
         return Err(bad(C, "no photos selected"));
     }
-    let (mut photos, mut names, mut refused) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut wanted, mut refused) = (Vec::new(), Vec::new());
     for id in ids {
         let Some(ph) = s.catalog.photo(id) else {
             refused.push(json!({"photo": id.0, "file": Value::Null, "error": "the photo is not in the library"}));
@@ -155,15 +181,24 @@ pub fn plan(s: &mut Session, p: &Value) -> Result<Plan> {
         };
         match why {
             Some(why) => refused.push(json!({"photo": id.0, "file": ph.file_name, "error": why})),
-            None => {
-                photos.push(id);
-                names.push(ph.file_name.clone());
-            }
+            None => wanted.push((id, ph.file_name.clone())),
         }
     }
     let opts = options();
-    let items = crate::export::prepare_batch(s, &photos, &opts).map_err(|e| bad(C, e))?;
-    Ok(Plan { items, opts, photos, names, refused })
+    let held = HeldPaths::of(&s.catalog);
+    let ids: Vec<PhotoId> = wanted.iter().map(|(id, _)| *id).collect();
+    let (mut items, mut photos, mut names) = (Vec::new(), Vec::new(), Vec::new());
+    for ((id, name), item) in wanted.into_iter().zip(crate::export::prepare_each(s, &ids, &opts)) {
+        match item {
+            Ok(item) => {
+                items.push(item);
+                photos.push(id);
+                names.push(name);
+            }
+            Err(e) => refused.push(json!({"photo": id.0, "file": name, "error": e})),
+        }
+    }
+    Ok(Plan { items, opts, photos, names, refused, held })
 }
 
 /// Add what [`Plan::render`] wrote to the library: each DNG is imported, stacked on top of its

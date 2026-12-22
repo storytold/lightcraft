@@ -127,7 +127,7 @@ fn a_cancelled_render_writes_and_adds_nothing() {
     let photos = s.catalog.photos().count();
     let plan = render_dng::plan(&mut s, &json!({"ids": [originals[0].0, originals[1].0]})).unwrap();
     let mut written = Vec::new();
-    let mut write = |path: &str, _: &[u8]| {
+    let mut write = |path: &str, _: &[u8], _: &render_dng::HeldPaths| {
         written.push(path.to_string());
         Ok(path.to_string())
     };
@@ -250,10 +250,10 @@ fn a_file_that_takes_the_name_first_is_not_replaced() {
     let (mut s, originals) = library_with(&dir.0, &["fjord.png"]);
     let plan = render_dng::plan(&mut s, &json!({"ids": [originals[0].0]})).unwrap();
     let mut picked = String::new();
-    let mut write = |path: &str, bytes: &[u8]| {
+    let mut write = |path: &str, bytes: &[u8], held: &render_dng::HeldPaths| {
         picked = path.to_string();
         std::fs::write(path, b"another job's render").unwrap();
-        render_dng::write_new(path, bytes)
+        render_dng::write_new(path, bytes, held)
     };
     let rendered = plan.render(&mut write, &AtomicBool::new(false), &mut |_, _| {});
     let r = render_dng::apply(&mut s, rendered).unwrap();
@@ -262,4 +262,62 @@ fn a_file_that_takes_the_name_first_is_not_replaced() {
     assert_ne!(path, picked);
     assert!(brightness(path) > 0.0, "the DNG is whole under its own name");
     assert_eq!(files(&dir.0).len(), 3, "the original, the other file and the DNG: {:?}", files(&dir.0));
+}
+
+/// A DNG moved outside the app leaves its record at the old path. A new render doesn't take that name, neither when it
+/// is picked nor when the picked one is taken before the write: it would be given as the photo recorded there, with
+/// that photo's edits (wanikhawar on #4896).
+#[test]
+fn a_render_never_takes_the_path_of_a_photo_whose_file_is_away() {
+    let dir = temp_dir("held");
+    let (mut s, originals) = library_with(&dir.0, &["cove.png"]);
+    let id = originals[0].0;
+    let render = |s: &mut Session, exposure: f64, race: bool| {
+        s.execute("develop.set", &json!({"ids": [id], "control": "light.exposure", "value": exposure})).unwrap();
+        let plan = render_dng::plan(s, &json!({"ids": [id]})).unwrap();
+        let mut write = |path: &str, bytes: &[u8], held: &render_dng::HeldPaths| {
+            if race {
+                std::fs::write(path, b"another job's render").unwrap();
+            }
+            render_dng::write_new(path, bytes, held)
+        };
+        let rendered = plan.render(&mut write, &AtomicBool::new(false), &mut |_, _| {});
+        let r = render_dng::apply(s, rendered).unwrap();
+        let v = r["rendered"][0].clone();
+        (v["id"].as_u64().unwrap_or_else(|| panic!("{r}")), v["path"].as_str().unwrap().to_string())
+    };
+    let first = render(&mut s, 0.0, false);
+    // it is moved: its name looks free
+    std::fs::rename(&first.1, dir.0.join("moved.dng")).unwrap();
+    let second = render(&mut s, 0.5, false);
+    assert!(second.0 != first.0 && second.1 != first.1, "a photo of its own: {first:?} {second:?}");
+    // a free name (3) before one whose file is away too (4): when the free one is taken before the write, the next to
+    // try is the one that only looks free
+    let between = dir.0.join("cove-Rendered-3.dng");
+    std::fs::write(&between, b"in the way").unwrap();
+    let third = render(&mut s, 1.0, false);
+    std::fs::remove_file(&third.1).unwrap();
+    std::fs::remove_file(&between).unwrap();
+    let fourth = render(&mut s, 1.5, true);
+    assert!(between.exists(), "the free name was picked, and taken first: {:?}", files(&dir.0));
+    assert!([&first, &second, &third].iter().all(|x| x.0 != fourth.0 && x.1 != fourth.1), "a photo of its own: {third:?} {fourth:?}");
+}
+
+/// A photo whose render can't be set up (AI Defringe is on and its model isn't installed) is reported, and the photos
+/// around it still render (wanikhawar on #4896).
+#[test]
+fn a_photo_that_cant_be_prepared_doesnt_stop_the_others() {
+    let dir = temp_dir("prepare");
+    let (mut s, originals) = library_with(&dir.0, &["a.png", "b.png", "c.png"]);
+    let mut d = (*s.develop_of(originals[1]).unwrap_or_default()).clone();
+    d.optics.ai_defringe = 100.0;
+    d.optics.ai_defringe_on = Some(true);
+    s.set_develop(originals[1], d, "AI Defringe").unwrap();
+    let ids: Vec<u64> = originals.iter().map(|id| id.0).collect();
+    let r = s.execute("photo.renderDng", &json!({"ids": ids})).unwrap();
+    let done: Vec<_> = r["rendered"].as_array().unwrap().iter().map(|v| v["original"].as_u64()).collect();
+    assert_eq!(done, [Some(ids[0]), Some(ids[2])], "{r}");
+    assert_eq!(r["failed"].as_array().unwrap().len(), 1, "{r}");
+    assert_eq!((r["failed"][0]["photo"].as_u64(), r["failed"][0]["file"].as_str()), (Some(ids[1]), Some("b.png")), "{r}");
+    assert!(r["failed"][0]["error"].as_str().is_some_and(|e| !e.is_empty()), "{r}");
 }

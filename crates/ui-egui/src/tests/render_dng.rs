@@ -69,7 +69,7 @@ fn the_other_library_toast_says_when_nothing_was_written() {
     // a demo photo is refused at plan time; an empty plan still yields a render that wrote nothing
     let id = session.active().unwrap();
     let plan = lightcraft_engine::cmd::render_dng::plan(&mut session, &json!({"ids": [id.0]})).unwrap();
-    let mut write = |path: &str, _: &[u8]| Ok(path.to_string());
+    let mut write = |path: &str, _: &[u8], _: &lightcraft_engine::cmd::render_dng::HeldPaths| Ok(path.to_string());
     let rendered = plan.render(&mut write, &std::sync::atomic::AtomicBool::new(true), &mut |_, _| {});
     assert_eq!(rendered.written(), 0);
     let m = crate::render_dng::other_library(&rendered);
