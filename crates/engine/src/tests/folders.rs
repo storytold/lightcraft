@@ -688,6 +688,32 @@ fn a_name_taken_in_the_destination_refuses_the_move_and_overwrites_nothing() {
     assert_eq!(file_of(&s, a), dir.path("in/a.jpg"));
 }
 
+/// A photo whose file is missing from the destination would show whatever file took its name there: such a move is
+/// refused before anything is touched, for a library photo and for a Local one.
+#[test]
+fn a_name_a_missing_photo_has_in_the_destination_refuses_the_move() {
+    use lightcraft_catalog::Op;
+    for local in [false, true] {
+        let dir = Scratch::new(if local { "move-claimed-local" } else { "move-claimed" });
+        std::fs::create_dir_all(dir.0.join("in")).unwrap();
+        std::fs::create_dir_all(dir.0.join("out")).unwrap();
+        let mut s = Session::new();
+        let missing = add_file(&mut s, &dir.path("out/a.jpg"), "OLD");
+        std::fs::remove_file(dir.path("out/a.jpg")).unwrap();
+        let a = add_file(&mut s, &dir.path("in/A.jpg"), "NEW");
+        std::fs::write(dir.path("in/A.xmp"), "SIDECAR").unwrap();
+        s.catalog.apply(Op::SetLocal { id: a, local }).unwrap();
+        let before = s.catalog.to_snapshot();
+        let e = s.execute("photo.moveToFolder", &json!({"ids": [a.0], "folder": dir.path("out")})).unwrap_err().to_string();
+        assert!(e.contains("A.jpg belongs to a photo whose file is missing") && e.contains("nothing was moved"), "{e}");
+        assert_eq!(s.catalog.to_snapshot(), before, "both records are as they were");
+        assert_eq!((file_of(&s, missing), file_of(&s, a)), (dir.path("out/a.jpg"), dir.path("in/A.jpg")));
+        assert_eq!(std::fs::read_to_string(dir.path("in/A.jpg")).unwrap(), "NEW");
+        assert!(dir.0.join("in/A.xmp").is_file());
+        assert_eq!(std::fs::read_dir(dir.path("out")).unwrap().count(), 0, "nothing arrived");
+    }
+}
+
 /// #4415: a library-wide move that clashes on thousands of names says so in a few words. Each
 /// name is listed once, the first five of them with a count of the rest, and a name two of the
 /// photos would both take is told apart from one already in the folder.
