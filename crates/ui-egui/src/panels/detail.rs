@@ -337,20 +337,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     }
     let single = hover_key.is_none() && !split && !show_before && !split_view && !interacting;
     let camera_full = request_camera_full(app, &photo, single && !windows.is_empty(), native_long.min(texture_side), !crop_tool, overlay);
-    // A screenshot can paint a hidden viewport. Give the foreground its requests before looking ahead.
-    let mode = prep_mode(app);
-    let prep = app.session.prep_settings();
-    let prepare = if interacting || app.defer_previews(ui.ctx()) { Prepare::Nothing } else { Prepare::of(prep.ahead(mode), prep.scope(mode)) };
-    let ready = !settling && foreground_ready(app, id);
-    let room = if prepare == Prepare::Nothing {
-        0
-    } else {
-        let foreground = if ready { 0 } else { lightcraft_engine::prep::NeighbourCost::of(&photo, false, None).decode() };
-        look_ahead::room(app, ui.ctx(), foreground)
-    };
-    look_ahead::update(app, id, want.max(8), !crop_tool, prepare, room);
-    let develop = mode == lightcraft_engine::prep::Mode::Develop;
-    prefetch_neighbours(app, main_area, ppp, texture_side, !crop_tool, ready, develop);
+    let ready = plan_neighbours(app, ui.ctx(), &ask, &photo, want.max(8), settling);
+    prefetch_neighbours(app, main_area, ppp, texture_side, !crop_tool, ready);
     let p = ui.painter_at(canvas);
     let turn = transformed.then_some((crop_pan, crop_angle));
     let draw = |slot: Slot, r: Rect, clip: Rect| draw_slot(app, &p, id, ppp, &SlotDraw { slot, r, clip, turn });
@@ -680,9 +668,32 @@ fn draw_wipe_before(app: &LightcraftApp, ui: &egui::Ui, p: &egui::Painter, id: P
     none_message(app, ui, p, side, id, Slot::Before, shown);
 }
 
+/// Plan stand-ins after requesting the foreground views. Decodes wait for those views.
+fn plan_neighbours(
+    app: &mut LightcraftApp,
+    ctx: &egui::Context,
+    ask: &LoupeAsk,
+    photo: &lightcraft_catalog::Photo,
+    edge: usize,
+    settling: bool,
+) -> bool {
+    let mode = prep_mode(app);
+    let prep = app.session.prep_settings();
+    let prepare = if ask.interacting || app.defer_previews(ctx) { Prepare::Nothing } else { Prepare::of(prep.ahead(mode), prep.scope(mode)) };
+    let ready = !settling && foreground_ready(app, ask.id);
+    let room = if prepare == Prepare::Nothing {
+        0
+    } else {
+        let foreground = if ready { 0 } else { lightcraft_engine::prep::NeighbourCost::of(photo, false, None).decode() };
+        look_ahead::room(app, ctx, foreground)
+    };
+    look_ahead::update(app, ask.id, edge, ask.with_crop, prepare, room);
+    ready
+}
+
 /// Once a photo is on screen, prepare its neighbours in filmstrip order (source decoded and kept,
 /// view render cached) so stepping to them is instant.
-fn prefetch_neighbours(app: &mut LightcraftApp, main_area: Rect, ppp: f32, texture_side: usize, with_crop: bool, ready: bool, develop: bool) {
+fn prefetch_neighbours(app: &mut LightcraftApp, main_area: Rect, ppp: f32, texture_side: usize, with_crop: bool, ready: bool) {
     if !ready {
         app.renderer.retain_prefetches(&[]);
         return;
@@ -700,7 +711,7 @@ fn prefetch_neighbours(app: &mut LightcraftApp, main_area: Rect, ppp: f32, textu
         if app.renderer.is_pending(slot) {
             continue;
         }
-        let Some(job) = neighbour_job(app, nid, main_area, ppp, texture_side, with_crop, develop) else { continue };
+        let Some(job) = neighbour_job(app, nid, main_area, ppp, texture_side, with_crop) else { continue };
         // (asked for already, in this slot: queued, running or made)
         if app.renderer.prefetch_asked(slot, job.key) {
             continue;
@@ -723,7 +734,6 @@ fn neighbour_job(
     ppp: f32,
     texture_side: usize,
     with_crop: bool,
-    develop: bool,
 ) -> Option<lightcraft_engine::media::RenderJob> {
     let np = app.session.catalog.photo(nid)?;
     let nf = Frame::with_lens(np.width.max(1) as usize, np.height.max(1) as usize, &np.develop, with_crop, np.embedded_lens.as_deref());
@@ -731,6 +741,7 @@ fn neighbour_job(
     let nr = fit_rect(main_area, na, app.ui.zoom, output_px(&nf), ppp, app.ui.pan);
     let nw = app.ui.settings.prefetch_edge(nr.width().max(nr.height()) * ppp, output_px(&nf).into_iter().max().unwrap_or(1), texture_side);
     let (w, h) = if na >= 1.0 { (nw, (nw as f32 / na) as usize) } else { ((nw as f32 * na) as usize, nw) };
+    let develop = prep_mode(app) == lightcraft_engine::prep::Mode::Develop;
     app.session.neighbour_job(nid, w.max(8), h.max(8), with_crop, develop)
 }
 
