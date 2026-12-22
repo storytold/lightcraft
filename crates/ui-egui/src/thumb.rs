@@ -8,7 +8,7 @@
 //! running over the photo's edge (see [`bar_layout`], [`copy_tag_layout`], [`stack_layout`] and
 //! [`preview_pill_place`], pure functions of the room on offer).
 
-use egui::{Align2, Color32, Painter, Rect, Sense, Stroke, pos2, vec2};
+use egui::{Align2, Painter, Rect, Sense, Stroke, pos2, vec2};
 use lightcraft_catalog::{Flag, Photo, PhotoId, StackId};
 
 use crate::{
@@ -25,16 +25,17 @@ pub(crate) enum Surface {
     Grid,
     /// The strip under the loupe.
     Film,
+    /// The second window's grid, which shows only the failure mark.
+    Second,
 }
 
 /// The sizes, in points, of a surface's marks.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Metrics {
-    /// A star's side and the distance between two, and the shared rating drawing of that size (its
-    /// side and step are the same numbers).
+    /// A star's side and the distance between two, at the surface's own size (the grid's are those of
+    /// `RatingSize::Medium`); [`Metrics::marks_scaled`] grows the filmstrip's with its height.
     star: f32,
     star_pitch: f32,
-    rating: crate::rating::RatingSize,
     /// The room a digit takes in a compact rating.
     digit: f32,
     /// The flag's icon, and the room it takes (a gap to what is left of it included).
@@ -68,13 +69,36 @@ pub(crate) struct Metrics {
     band: bool,
 }
 
+impl Metrics {
+    /// The marks row (stars, flag, edited mark, label dot, the row itself and its text) `k` times its size: a taller
+    /// filmstrip grows its marks with its thumbnails (issue #4110). The corner badges keep theirs.
+    pub(crate) fn marks_scaled(self, k: f32) -> Metrics {
+        let k = if k.is_finite() { k.max(1.0) } else { 1.0 };
+        Metrics {
+            star: self.star * k,
+            star_pitch: self.star_pitch * k,
+            digit: self.digit * k,
+            flag_icon: self.flag_icon * k,
+            flag: self.flag * k,
+            edited_icon: self.edited_icon * k,
+            edited: self.edited * k,
+            dot: self.dot * k,
+            label: self.label * k,
+            bar: self.bar * k,
+            pad: self.pad * k,
+            gap: self.gap * k,
+            font: self.font * k,
+            ..self
+        }
+    }
+}
+
 impl Surface {
     pub(crate) fn metrics(self) -> Metrics {
         match self {
-            Surface::Grid => Metrics {
+            Surface::Grid | Surface::Second => Metrics {
                 star: 12.0,
                 star_pitch: 13.0,
-                rating: crate::rating::RatingSize::Medium,
                 digit: 7.0,
                 flag_icon: 14.0,
                 flag: 18.0,
@@ -99,7 +123,6 @@ impl Surface {
             Surface::Film => Metrics {
                 star: 8.0,
                 star_pitch: 9.0,
-                rating: crate::rating::RatingSize::Small,
                 digit: 5.0,
                 flag_icon: 10.0,
                 flag: 12.0,
@@ -133,7 +156,11 @@ impl Surface {
             Mark::Failed => ("badge:failed", "film:failed"),
             Mark::Offline => ("badge:offline", "film:offline"),
         };
-        format!("{}:{}", if self == Surface::Grid { grid } else { film }, id.0)
+        match self {
+            Surface::Grid => format!("{grid}:{}", id.0),
+            Surface::Film => format!("{film}:{}", id.0),
+            Surface::Second => format!("second:{grid}:{}", id.0),
+        }
     }
 }
 
@@ -376,19 +403,36 @@ pub(crate) fn spoken_rating(rating: u8) -> String {
 
 /// What the failure mark says on hover: why the photo has no thumbnail, in plain words, where to
 /// go from there, and the error itself. (The loupe's pill uses the same two headlines.)
-pub(crate) fn failure_text(offline: bool, error: &str) -> String {
+fn failure_text(surface: Surface, offline: bool, error: &str) -> String {
     if online_only(error) {
         // not a failure: the grid doesn't download an online-only original for its thumbnail
         let head = crate::i18n::tr("Online only · no preview kept");
-        let hint = crate::i18n::tr("Open the photo to download it, or build its previews.");
+        let hint = crate::i18n::tr(if surface == Surface::Second {
+            "Open the photo in the main window to download it, or build its previews."
+        } else {
+            "Open the photo to download it, or build its previews."
+        });
         return format!("{head}\n{hint}");
     }
-    let (head, hint) = if offline {
-        (crate::i18n::tr("Original offline · no smart preview"), crate::i18n::tr("Right-click ▸ Locate Missing File… to find it again."))
-    } else {
-        (crate::i18n::tr("This photo can't be opened"), crate::i18n::tr("Right-click ▸ Reload from Disk to try again."))
+    let head = crate::i18n::tr(if offline { "Original offline · no smart preview" } else { "This photo can't be opened" });
+    let hint = match (surface, offline) {
+        (Surface::Second, true) => {
+            crate::i18n::tr("In the main window’s grid, right-click the photo and choose Locate Missing File… to find it again.")
+        }
+        (Surface::Second, false) => crate::i18n::tr("In the main window’s grid, right-click the photo and choose Reload from Disk to try again."),
+        (_, offline) => failure_hint(offline),
     };
     format!("{head}\n{hint}\n{error}")
+}
+
+/// Where to go from a failed render, in the photo's context menu (the grid's and the loupe's): find
+/// an offline original again, else read the file again.
+pub(crate) fn failure_hint(offline: bool) -> &'static str {
+    crate::i18n::tr(if offline {
+        "Right-click → Locate Missing File… to find it again."
+    } else {
+        "Right-click → Reload from Disk to try again."
+    })
 }
 
 fn stack_tip(collapsed: bool) -> &'static str {
@@ -431,19 +475,28 @@ pub(crate) struct Thumb<'a> {
     /// Whether the surface tints the cell around the photo with its colour label (the square grid
     /// and the filmstrip do; the justified grid has no surround).
     pub surround: bool,
+    /// How much bigger than the surface's own the marks row is drawn (1: as ever; a taller filmstrip's is more).
+    pub marks_scale: f32,
+}
+
+impl Thumb<'_> {
+    /// The sizes this thumbnail's marks are drawn at.
+    fn metrics(&self) -> Metrics {
+        self.surface.metrics().marks_scaled(self.marks_scale)
+    }
 }
 
 /// Draws the overlay; returns the stack badge's response, which covers part of the cell, so that
 /// its caller can give it the cell's context menu.
 pub(crate) fn overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, th: &Thumb) -> Option<egui::Response> {
     let t = Tokens::get(ui.ctx());
-    let m = th.surface.metrics();
+    let m = th.metrics();
     let photo = th.photo;
     let p = clipped(ui, th);
     let rect = th.rect;
     // (a rejected photo is dimmed under its marks, not over them)
     if photo.flag == Flag::Reject {
-        p.rect_filled(rect, 0.0, Color32::from_black_alpha(110));
+        p.rect_filled(rect, 0.0, t.shade(110));
     }
     if let Some(error) = &th.failure {
         failure_mark(app, ui, th, &t, error);
@@ -483,6 +536,24 @@ pub(crate) fn online_only(error: &str) -> bool {
     error == lightcraft_engine::media::ONLINE_ONLY
 }
 
+/// The failure mark of a thumbnail in the second grid, with recovery steps for the main window.
+pub(crate) fn second_failure(app: &LightcraftApp, ui: &mut egui::Ui, photo: &Photo, rect: Rect, error: String) {
+    let th = Thumb {
+        surface: Surface::Second,
+        photo,
+        rect,
+        stack: None,
+        marks: false,
+        extras: false,
+        hot: false,
+        failure: None,
+        surround: false,
+        marks_scale: 1.0,
+    };
+    let t = Tokens::get(ui.ctx());
+    failure_mark(app, ui, &th, &t, &error);
+}
+
 fn failure_mark(app: &LightcraftApp, ui: &mut egui::Ui, th: &Thumb, t: &Tokens, error: &str) {
     let id = th.photo.id;
     let side = (th.rect.width().min(th.rect.height()) * 0.4).clamp(12.0, 22.0);
@@ -493,7 +564,7 @@ fn failure_mark(app: &LightcraftApp, ui: &mut egui::Ui, th: &Thumb, t: &Tokens, 
     let target = icon.expand(4.0).intersect(th.rect);
     register(ui, th.surface.widget(Mark::Failed, id), target);
     let offline = matches!(&th.photo.source, lightcraft_catalog::Source::File { path } if app.session.media.availability.is_offline(path));
-    let text = failure_text(offline, error);
+    let text = failure_text(th.surface, offline, error);
     let resp = ui.interact(target, egui::Id::unique((th.surface, "thumb-failed", id.0)), Sense::hover()).on_hover_text(&text);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text.replace('\n', ": ")));
 }
@@ -506,11 +577,7 @@ pub(crate) fn offline_original(app: &LightcraftApp, photo: &Photo) -> Option<boo
     if !avail.is_offline(path) {
         return None;
     }
-    Some(app.session.media.smart_dir.as_ref().is_some_and(|d| {
-        let shard = lightcraft_engine::smart::sharded_file_path(d, photo);
-        let legacy = d.join(lightcraft_engine::smart::file_name(photo));
-        avail.exists(&shard.to_string_lossy()) == Some(true) || avail.exists(&legacy.to_string_lossy()) == Some(true)
-    }))
+    Some(app.session.media.smart_dir.as_ref().is_some_and(|dir| app.session.media.smart_availability.exists(dir, photo)))
 }
 
 /// What the offline mark and the loupe say: the original is offline, and whether edits go to a smart preview.
@@ -541,12 +608,12 @@ fn offline_mark(ui: &mut egui::Ui, th: &Thumb, t: &Tokens, smart: bool, copy: Op
     let side = m.badge;
     let br = offline_mark_rect(th.rect, &m, copy, stack)?;
     let p = clipped(ui, th);
-    p.rect_filled(br, side / 2.0, Color32::from_black_alpha(165));
+    p.rect_filled(br, side / 2.0, t.shade(165));
     let icon = side * 0.62;
-    paint(&p, Rect::from_center_size(br.center(), vec2(icon, icon)), Icon::Warning, t.caution);
+    paint(&p, Rect::from_center_size(br.center(), vec2(icon, icon)), Icon::Warning, t.photo_caution);
     let id = th.photo.id;
     register(ui, th.surface.widget(Mark::Offline, id), br);
-    let tip = format!("{}\n{}", offline_headline(smart), crate::i18n::tr("Right-click ▸ Locate Missing File… to find it again."));
+    let tip = format!("{}\n{}", offline_headline(smart), crate::i18n::tr("Right-click → Locate Missing File… to find it again."));
     ui.interact(br, egui::Id::unique((th.surface, "offline-mark", id.0)), Sense::hover())
         .on_hover_text(&tip)
         .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, tip.replace('\n', ": ")));
@@ -572,14 +639,14 @@ fn marks_row(ctx: &egui::Context, p: &Painter, t: &Tokens, m: &Metrics, th: &Thu
     let layout = bar_layout(rect.width(), marks, m, !th.surround);
     let bar = marks_extent(rect, marks, th.hot, only_label, !th.surround, m)?;
     if !only_label && (th.hot || m.band) {
-        p.rect_filled(bar, 0.0, Color32::from_black_alpha(120));
+        p.rect_filled(bar, 0.0, t.shade(120));
     }
     let y = bar.center().y;
     let mut x = bar.left() + m.pad;
     match layout.stars {
         Stars::None => {}
         Stars::Row(n) => {
-            let width = crate::rating::paint_rating(p, pos2(x, y), n, m.rating, t.star);
+            let width = crate::rating::paint_stars(p, pos2(x, y), n, (m.star, m.star_pitch), t.star);
             mark("stars", Rect::from_min_size(pos2(x, y - m.star / 2.0), vec2(width, m.star)));
             x += width;
         }
@@ -594,7 +661,7 @@ fn marks_row(ctx: &egui::Context, p: &Painter, t: &Tokens, m: &Metrics, th: &Thu
         let at = Rect::from_min_size(pos2(x + m.flag - m.flag_icon, y - m.flag_icon / 2.0), vec2(m.flag_icon, m.flag_icon));
         match photo.flag {
             Flag::Pick => paint(p, at, Icon::FlagPickFilled, t.pick),
-            Flag::Reject => paint(p, at, Icon::FlagReject, t.reject),
+            Flag::Reject => paint(p, at, Icon::FlagReject, t.photo_reject),
             Flag::None => {}
         }
         mark("flag", at);
@@ -603,7 +670,7 @@ fn marks_row(ctx: &egui::Context, p: &Painter, t: &Tokens, m: &Metrics, th: &Thu
     if layout.label
         && let Some(l) = photo.label
     {
-        p.circle(pos2(right - m.label / 2.0, y), m.dot, crate::theme::label_color(l), Stroke::new(1.0, Color32::from_black_alpha(120)));
+        p.circle(pos2(right - m.label / 2.0, y), m.dot, crate::theme::label_color(l), Stroke::new(1.0, t.shade(120)));
         mark("label", Rect::from_center_size(pos2(right - m.label / 2.0, y), vec2(m.label, m.label)));
         right -= m.label;
     }
@@ -620,13 +687,14 @@ fn marks_row(ctx: &egui::Context, p: &Painter, t: &Tokens, m: &Metrics, th: &Thu
 /// its icon, then the `i/` of `i/n`, on a narrow photo, and is never painted outside the photo.
 /// Returns the badge's rectangle (as laid out, before clipping) and its response.
 fn stack_badge(app: &mut LightcraftApp, ui: &mut egui::Ui, th: &Thumb, t: &Tokens, sid: StackId, pos: usize) -> Option<(Rect, egui::Response)> {
+    // a corner badge: the surface's own size, as its height and inset are, however big the marks row is drawn
     let m = th.surface.metrics();
     let st = app.session.catalog.stack(sid)?;
     let (n, collapsed) = (st.photos.len(), st.collapsed);
     let id = th.photo.id;
     let p = clipped(ui, th);
-    let count = p.layout_no_wrap(n.to_string(), t.semibold(m.font), Color32::WHITE);
-    let full = if collapsed { count.clone() } else { p.layout_no_wrap(format!("{}/{n}", pos + 1), t.semibold(m.font), Color32::WHITE) };
+    let count = p.layout_no_wrap(n.to_string(), t.semibold(m.font), t.photo_mark);
+    let full = if collapsed { count.clone() } else { p.layout_no_wrap(format!("{}/{n}", pos + 1), t.semibold(m.font), t.photo_mark) };
     let (shape, w) = stack_layout(th.rect.width() - 2.0 * m.inset, full.size().x, count.size().x, &m);
     let br = Rect::from_min_size(th.rect.min + vec2(m.inset, m.inset), vec2(w, m.badge));
     let hit = br.intersect(th.rect);
@@ -634,7 +702,7 @@ fn stack_badge(app: &mut LightcraftApp, ui: &mut egui::Ui, th: &Thumb, t: &Token
     // a button to assistive technology, named as its tooltip (the click is handled by the caller)
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, stack_tip(collapsed)));
     register(ui, th.surface.widget(Mark::Stack, id), hit);
-    let fill = if resp.hovered() { Color32::from_black_alpha(220) } else { Color32::from_black_alpha(165) };
+    let fill = if resp.hovered() { t.shade(220) } else { t.shade(165) };
     p.rect_filled(br, m.badge / 2.0, fill);
     if pos == 0 && !collapsed {
         p.rect_stroke(br, m.badge / 2.0, Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
@@ -643,11 +711,11 @@ fn stack_badge(app: &mut LightcraftApp, ui: &mut egui::Ui, th: &Thumb, t: &Token
     match shape {
         StackShape::Full => {
             let icon = m.badge - 6.0;
-            paint(&p, Rect::from_min_size(br.min + vec2(m.badge * 0.3, 3.0), vec2(icon, icon)), Icon::Stack, Color32::WHITE);
-            p.galley(pos2(br.min.x + m.stack_extra - 6.0, br.center().y - text.size().y / 2.0), text, Color32::WHITE);
+            paint(&p, Rect::from_min_size(br.min + vec2(m.badge * 0.3, 3.0), vec2(icon, icon)), Icon::Stack, t.photo_mark);
+            p.galley(pos2(br.min.x + m.stack_extra - 6.0, br.center().y - text.size().y / 2.0), text, t.photo_mark);
         }
         StackShape::NoIcon | StackShape::CountOnly => {
-            p.galley(br.center() - text.size() / 2.0, text, Color32::WHITE);
+            p.galley(br.center() - text.size() / 2.0, text, t.photo_mark);
         }
     }
     // a double-click (Lightroom's way) toggles once: its second click would undo the first
@@ -660,9 +728,10 @@ fn stack_badge(app: &mut LightcraftApp, ui: &mut egui::Ui, th: &Thumb, t: &Token
 /// The virtual-copy tag at the photo's top right, so that a copy and its master tell apart.
 /// Returns where it is, when it is drawn.
 fn copy_tag(ui: &mut egui::Ui, th: &Thumb, t: &Tokens, name: &str, stack_w: Option<f32>) -> Option<Rect> {
+    // a corner badge, as the stack badge: the surface's own size, however big the marks row is drawn
     let m = th.surface.metrics();
     let p = clipped(ui, th);
-    let g = p.layout_no_wrap(name.to_string(), t.semibold(m.micro + 1.0), Color32::WHITE);
+    let g = p.layout_no_wrap(name.to_string(), t.semibold(m.micro + 1.0), t.photo_mark);
     let mode = copy_tag_layout(th.rect.width(), stack_w, g.size().x, &m);
     let w = match mode {
         CopyTag::Full => g.size().x + m.copy_extra,
@@ -670,12 +739,12 @@ fn copy_tag(ui: &mut egui::Ui, th: &Thumb, t: &Tokens, name: &str, stack_w: Opti
         CopyTag::Hidden => return None,
     };
     let br = Rect::from_min_size(pos2(th.rect.right() - m.inset - w, th.rect.top() + m.inset), vec2(w, m.badge));
-    p.rect_filled(br, m.badge / 2.0, Color32::from_black_alpha(165));
+    p.rect_filled(br, m.badge / 2.0, t.shade(165));
     let icon = m.badge * 0.55;
     let at = if mode == CopyTag::Full { pos2(br.left() + m.badge * 0.65, br.center().y) } else { br.center() };
-    paint(&p, Rect::from_center_size(at, vec2(icon, icon)), Icon::VirtualCopy, Color32::WHITE);
+    paint(&p, Rect::from_center_size(at, vec2(icon, icon)), Icon::VirtualCopy, t.photo_mark);
     if mode == CopyTag::Full {
-        p.galley(pos2(br.left() + m.copy_extra - 4.0, br.center().y - g.size().y / 2.0), g, Color32::WHITE);
+        p.galley(pos2(br.left() + m.copy_extra - 4.0, br.center().y - g.size().y / 2.0), g, t.photo_mark);
     }
     let id = th.photo.id;
     register(ui, th.surface.widget(Mark::Copy, id), br);
@@ -689,17 +758,17 @@ fn copy_tag(ui: &mut egui::Ui, th: &Thumb, t: &Tokens, name: &str, stack_w: Opti
 /// A raw shown from its embedded JPEG: a small amber "Preview" pill above the marks row, always
 /// shown (it changes what editing does) wherever it fits clear of the other marks.
 fn preview_pill(ui: &mut egui::Ui, th: &Thumb, t: &Tokens, why: &str, stack: Option<Rect>, hard: &[Rect], soft: &[Rect]) {
-    let m = th.surface.metrics();
+    let m = th.metrics();
     let p = clipped(ui, th);
-    let g = p.layout_no_wrap(crate::i18n::tr("Preview").into(), t.semibold(m.micro), Color32::WHITE);
+    let g = p.layout_no_wrap(crate::i18n::tr("Preview").into(), t.semibold(m.micro), t.photo_mark);
     let place = preview_pill_place(th.rect, g.size().x, stack, hard, soft, &m);
     let (br, full, h) = (place.rect, place.full, place.rect.height());
-    p.rect_filled(br, h / 2.0, Color32::from_black_alpha(170));
+    p.rect_filled(br, h / 2.0, t.shade(170));
     let icon = h - 4.0;
     let centre = if full { pos2(br.left() + h * 0.55, br.center().y) } else { br.center() };
-    paint(&p, Rect::from_center_size(centre, vec2(icon, icon)), Icon::Info, t.caution);
+    paint(&p, Rect::from_center_size(centre, vec2(icon, icon)), Icon::Info, t.photo_caution);
     if full {
-        p.galley(pos2(br.left() + h * 0.55 + icon / 2.0 + 2.0, br.center().y - g.size().y / 2.0), g, Color32::WHITE);
+        p.galley(pos2(br.left() + h * 0.55 + icon / 2.0 + 2.0, br.center().y - g.size().y / 2.0), g, t.photo_mark);
     }
     let id = th.photo.id;
     register(ui, th.surface.widget(Mark::Preview, id), br);
@@ -1017,12 +1086,12 @@ mod tests {
 
     #[test]
     fn a_missing_original_points_at_locate_and_anything_else_at_reload() {
-        let missing = failure_text(true, "No such file");
+        let missing = failure_text(Surface::Grid, true, "No such file");
         assert!(missing.contains("Original offline") && missing.contains("Locate Missing File") && missing.ends_with("No such file"), "{missing}");
-        let broken = failure_text(false, "bad header");
+        let broken = failure_text(Surface::Grid, false, "bad header");
         assert!(broken.contains("can't be opened") && broken.contains("Reload from Disk") && !broken.contains("Locate"), "{broken}");
         // an online-only original isn't broken: the grid just doesn't download it
-        let cloud = failure_text(false, lightcraft_engine::media::ONLINE_ONLY);
+        let cloud = failure_text(Surface::Grid, false, lightcraft_engine::media::ONLINE_ONLY);
         assert!(cloud.contains("Online only") && !cloud.contains("can't be opened") && !cloud.contains("Reload"), "{cloud}");
     }
 }

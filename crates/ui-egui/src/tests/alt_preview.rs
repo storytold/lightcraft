@@ -29,7 +29,7 @@ fn detail() -> Headless {
 /// Share of the loupe render's pixels whose channels are all 0 or 255 (a clipping view).
 fn binary_share(h: &Headless) -> f64 {
     let t = h.app.renderer.textures.get(&crate::render::Slot::Main).expect("loupe render");
-    let px = &t.pixels.as_ref().expect("pixels kept").pixels;
+    let px = &t.cpu_image().expect("pixels kept").pixels;
     let binary = px.iter().filter(|c| [c.r(), c.g(), c.b()].iter().all(|v| *v == 0 || *v == 255)).count();
     binary as f64 / px.len().max(1) as f64
 }
@@ -73,7 +73,7 @@ fn alt_during_a_blacks_drag_shows_shadow_clipping_until_released() {
 /// Share of the loupe render's pixels painted exactly `c`.
 fn share_of(h: &Headless, c: [u8; 3]) -> f64 {
     let t = h.app.renderer.textures.get(&crate::render::Slot::Main).expect("loupe render");
-    let px = &t.pixels.as_ref().expect("pixels kept").pixels;
+    let px = &t.cpu_image().expect("pixels kept").pixels;
     let n = px.iter().filter(|p| [p.r(), p.g(), p.b()] == c).count();
     n as f64 / px.len().max(1) as f64
 }
@@ -105,11 +105,10 @@ fn j_paints_clipped_highlights_red_and_clipped_shadows_blue() {
     assert!(share_of(&h, red) < 0.01, "nothing blown at -5 EV: {}", share_of(&h, red));
 }
 
-/// A real file of two colours at the centres of Colour Mixer bands: the left half Orange (pure sRGB
-/// hue 30°), the right half Blue (225°).
+/// Two patches near the current Orange and Blue band centres (OkLCh hues 52° and 251°).
 fn two_colour_photo(dir: &std::path::Path) -> lightcraft_engine::Session {
     let (w, h) = (64usize, 32usize);
-    let data = (0..w * h).map(|i| if i % w < w / 2 { [255, 128, 0, 255] } else { [0, 64, 255, 255] }).collect();
+    let data = (0..w * h).map(|i| if i % w < w / 2 { [255, 128, 0, 255] } else { [0, 147, 255, 255] }).collect();
     let png = lightcraft_codecs::encode_png(
         &lightcraft_codecs::EncodeImage::rgba8(&lightcraft_raster::Rgba8 { width: w, height: h, data }),
         &Default::default(),

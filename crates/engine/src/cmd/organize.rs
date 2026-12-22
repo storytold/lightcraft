@@ -131,7 +131,7 @@ fn virtual_copies(s: &mut Session, targets: &[PhotoId], name: Option<&str>) -> R
         copy.copy_of = Some(orig.copy_of.unwrap_or(src));
         copy.copy_name = Some(name);
         copy.versions.clear();
-        copy.history = vec![HistoryStep { label: "Virtual Copy".into(), settings: copy.develop.clone() }];
+        copy.history = vec![HistoryStep { label: "Virtual Copy".into(), settings: copy.develop.clone(), start: false }];
         copy.deleted = false;
         ops.push(Op::AddPhoto { photo: Box::new(copy) });
         copies
@@ -165,7 +165,13 @@ fn virtual_copies(s: &mut Session, targets: &[PhotoId], name: Option<&str>) -> R
             ops.push(Op::AddStack { stack: Stack { id, photos, collapsed: false } });
         }
     }
-    s.commit("Create Virtual Copy", Op::Batch { ops })?;
+    let result = s.commit("Create Virtual Copy", Op::Batch { ops });
+    for (source, copies) in copies {
+        for copy in copies.into_iter().filter(|id| s.catalog.photo(*id).is_some()) {
+            s.reload_tickets.inherit_copy(copy, source);
+        }
+    }
+    result?;
     Ok(made)
 }
 
