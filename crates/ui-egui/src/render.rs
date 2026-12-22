@@ -1570,6 +1570,13 @@ impl Renderer {
         self.pending.keys().any(|s| matches!(s, Slot::Prefetch(_) | Slot::QuickAhead(_)) || self.ahead_thumbnails.contains_key(s))
     }
 
+    /// Whether another view (not the look-ahead) has a thumbnail request in flight for `id`. The
+    /// look-ahead leaves it alone: its own request could take that one over, and a later replan
+    /// would then cancel what the view still waits for.
+    pub(crate) fn thumbnail_held_by_view(&self, id: PhotoId) -> bool {
+        self.existing_thumbnails(id).iter().any(Option::is_some)
+    }
+
     /// Snapshot the thumbnail requests that another view already owns.
     pub(crate) fn existing_thumbnails(&self, id: PhotoId) -> [Option<u64>; 2] {
         [Slot::Thumb(id), Slot::ThumbQuick(id)]

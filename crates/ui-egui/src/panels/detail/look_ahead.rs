@@ -188,6 +188,10 @@ pub(crate) fn update(app: &mut LightcraftApp, id: PhotoId, edge: usize, crop: bo
         let thumbnails: Vec<_> = plan.thumbnails.iter().map(|&i| app.look_ahead.targets[i].1).collect();
         app.renderer.retain_ahead_thumbnails(&thumbnails);
         for nid in thumbnails {
+            // (a view's request for this photo stays in flight: taking it over would make it ours to cancel)
+            if app.renderer.thumbnail_held_by_view(nid) {
+                continue;
+            }
             let existing = app.renderer.existing_thumbnails(nid);
             crate::panels::grid::request_thumb(app, nid, AHEAD_THUMB_EDGE, AHEAD_PRIORITY + 2);
             app.renderer.remember_ahead_thumbnails(nid, existing);

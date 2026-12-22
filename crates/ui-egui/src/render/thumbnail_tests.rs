@@ -2369,6 +2369,21 @@ fn shrinking_look_ahead_drops_only_neighbour_owned_requests() {
     assert_eq!(app.renderer.wanted(Slot::Main), Some(key));
 }
 
+#[test]
+fn the_look_ahead_leaves_a_views_thumbnail_request_in_flight() {
+    use crate::panels::detail::look_ahead;
+    let (mut app, _) = raw_loupe(3);
+    let neighbour = PhotoId(2);
+    // a view (the filmstrip) asks for the neighbour's thumbnail, at a lower priority than the look-ahead's
+    crate::panels::grid::request_thumb(&mut app, neighbour, 1024, 40);
+    let held = [Slot::Thumb(neighbour), Slot::ThumbQuick(neighbour)].map(|s| app.renderer.requests.get(&s).map(|r| r.id));
+    assert!(held.iter().any(Option::is_some));
+    look_ahead(&mut app, PhotoId(1), 64, true, ALL);
+    app.renderer.retain_ahead_thumbnails(&[]);
+    let after = [Slot::Thumb(neighbour), Slot::ThumbQuick(neighbour)].map(|s| app.renderer.requests.get(&s).map(|r| r.id));
+    assert_eq!(after, held, "the view's request was not replaced or cancelled");
+}
+
 /// A renderer reset (`forget_all`: a library switch, a colour-management change) drops the stand-ins asked
 /// for ahead; the same photo asks for them again (CodeRabbit on #3577: the look-ahead took them for made).
 #[test]
