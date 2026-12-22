@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Put the filmstrip where you want it
+- The filmstrip is a panel now, like Library, Tools and Presets. Drag its tab to dock it above, below, left or right
+  of the photo, to float it, or to group it with another panel. Beside the photo it runs downwards, above or below it
+  across, and the mouse wheel and the arrow keys work both ways (issues #2342 and #2343).
+- Drag its edge for a bigger strip with bigger thumbnails and easier-to-read stars. LightCraft remembers its height
+  and its width separately (issue #4110). In a window too narrow for a strip beside the photo it moves below the
+  photo, and goes back when there is room.
+- It starts below the photo as before, now under the bottom bar instead of above it, and your other panels stay where
+  you put them. Window ▸ Filmstrip and `/` hide it and bring it back to its place, and Reset Panel Layout puts it
+  below the photo again.
+
 ### A clearer selection in the filmstrip
 - A selected thumbnail in the filmstrip now has a ring set a little apart from the picture, in place of the grey
   cell behind it. The active photo's ring is the heavier one. The grid, Compare and Survey are unchanged.
@@ -436,11 +447,6 @@
 - When the filter bar hides the photo in its folder, Show in Folders says so and asks you to clear or change the
   filter, instead of showing the folder without a word. In the Map view, when its Location Filter hides the photo,
   the message says so and asks you to set it to None.
-
-### A taller filmstrip
-- Drag the filmstrip's top edge up to make it taller, with bigger thumbnails and easier-to-read stars, as in
-  Lightroom; double-click the edge for the usual height. From the keyboard, Tab to the edge and use Up and Down,
-  Home for the usual height and End for the tallest. LightCraft remembers the height (issue #4110).
 
 ### Exports wait their turn
 - Starting an export while another is still running no longer fails with "an export is already running": the new

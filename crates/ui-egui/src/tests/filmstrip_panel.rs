@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use super::filmstrip_height::{dividers, drag};
 use crate::docking::Panel;
 use crate::headless::Headless;
+use crate::state::{FILM_WIDTH, MIN_PHOTO_WIDTH};
 use crate::{LightcraftApp, Services};
 
 const T: Duration = Duration::from_secs(20);
@@ -38,6 +39,12 @@ fn set(h: &mut Headless, ui: Value) {
 
 fn run(h: &mut Headless, command: &str, params: Value) {
     h.app.run(command, params.clone()).unwrap_or_else(|e| panic!("{command} {params}: {e}"));
+    h.settle(SETTLE);
+}
+
+fn resize(h: &mut Headless, width: f32) {
+    let r = h.request("ui.resize", json!({"width": width, "height": 1000.0}), T);
+    assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
 }
 
@@ -334,6 +341,46 @@ fn every_photo_view_shares_the_room_with_the_strip() {
         run(&mut h, "view.filmstrip", json!({}));
         assert_eq!(area(&mut h), beside, "{view}: and gives it up again");
     }
+}
+
+#[test]
+fn a_narrow_window_keeps_the_photo_usable_and_the_strip_reachable() {
+    let mut h = loupe();
+    for zone in ["left", "right", "bottom"] {
+        dock(&mut h, zone);
+        for width in [1200.0, 1050.0, 950.0, 860.0] {
+            resize(&mut h, width);
+            let (photo, strip) = (photo(&h), strip(&h));
+            assert!(photo.width() >= MIN_PHOTO_WIDTH - 1.0, "{zone}, {width}: the photo keeps its width: {photo:?}");
+            assert!(strip.width() >= FILM_WIDTH.min - 1.0, "{zone}, {width}: {strip:?}");
+            for other in [photo, widget(&h, "panel:left_panel").unwrap(), widget(&h, "panel:right_panel").unwrap()] {
+                let shared = other.intersect(strip);
+                assert!(shared.width() < 1.0 || shared.height() < 1.0, "{zone}, {width}: the strip {strip:?} is over {other:?}");
+            }
+        }
+    }
+}
+
+/// A strip beside the photo goes under it while the window is too narrow, where its height can be dragged, and back
+/// when there is room again.
+#[test]
+fn a_strip_a_narrow_window_moved_under_the_photo_resizes_there_and_goes_back() {
+    let mut h = loupe();
+    dock(&mut h, "left");
+    let beside = strip(&h);
+    resize(&mut h, 900.0);
+    let below = strip(&h);
+    assert!(below.top() >= photo(&h).bottom(), "{below:?}");
+    let columns = |h: &Headless| (widget(h, "panel:left_panel").unwrap(), widget(h, "panel:right_panel").unwrap());
+    let around = columns(&h);
+    let edge = dividers(&mut h).into_iter().map(|(rect, ..)| rect).find(|rect| rect.width() > rect.height()).expect("a divider above the strip");
+    drag(&mut h, edge.center(), egui::vec2(0.0, -60.0));
+    h.settle(SETTLE);
+    assert!(strip(&h).height() > below.height() + 40.0, "{below:?} → {:?}", strip(&h));
+    assert_eq!(columns(&h), around, "the panels beside it stay");
+    resize(&mut h, 1500.0);
+    let back = strip(&h);
+    assert!((back.left() - beside.left()).abs() < 1.0 && (back.width() - beside.width()).abs() < 1.0, "{beside:?} → {back:?}");
 }
 
 /// The strip joins a panel above the photo as a tab: the group keeps its height, and the strip its own.

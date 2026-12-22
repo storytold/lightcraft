@@ -34,7 +34,7 @@ valid GPS position as pins. A position that is out of range or not a number coun
   that have none. Drag them onto the map from the filmstrip (below), type a position in the Info panel, or use
   Photo ▸ Auto-Tag from Tracklog….
 
-The filmstrip runs under the map, as in Detail: View ▸ Filmstrip, `/` (F6), or the Filmstrip button at the
+The filmstrip shows beside the map in the place it has in Detail (under it, unless you moved it): View ▸ Filmstrip, `/` (F6), or the Filmstrip button at the
 right of the bottom bar, which in the Map view takes the place of the grid's thumbnail size.
 
 **Performance.** Clustering 50,000 photos in view (spread over Europe, zoom 5, 240 clusters) took 1.7 ms in a

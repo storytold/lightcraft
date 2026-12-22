@@ -479,6 +479,13 @@ fn strip_size(layout: &Layout<Panel>) -> Option<(Axis, Option<f32>)> {
     Some((*axis, points))
 }
 
+/// The width of a filmstrip that shares the photo's room, rather than a dock column's.
+fn strip_beside_photo(workspace: &Workspace) -> Option<f32> {
+    let layout = workspace.layout();
+    layout.place(&Panel::Filmstrip)?.tree_path()?;
+    strip_size(layout).filter(|(axis, _)| *axis == Axis::X)?.1
+}
+
 /// Gives the filmstrip `height` or `width`, whichever its place has.
 fn resize_strip(workspace: &mut Workspace, height: f32, width: f32) -> Result<(), String> {
     let layout = workspace.layout();
@@ -535,6 +542,18 @@ fn saved_path(path: Vec<bool>, gone: Option<&(Vec<bool>, bool)>) -> Vec<bool> {
         Some((at, kept)) if path.starts_with(at) => [at.as_slice(), &[*kept], &path[at.len()..]].concat(),
         _ => path,
     }
+}
+
+/// `workspace` with the filmstrip under the photo at `height`, as a window too narrow for one beside it shows it;
+/// the saved layout keeps its place. Also what [`without_strip`] says of the frame it left, and the path of the
+/// split it is in now, which the saved layout does not have.
+fn strip_below(workspace: &Workspace, height: f32) -> Option<(Workspace, Option<(Vec<bool>, bool)>, Vec<bool>)> {
+    let (mut shown, gone) = without_strip(workspace);
+    let below = DockPlacement::Split(DockSide::Bottom);
+    shown.model.apply(Action::open_at(Panel::Filmstrip, Panel::Canvas, below), false, permissions).ok()?;
+    resize_strip(&mut shown, height, height).ok()?;
+    let split = shown.layout().place(&Panel::Filmstrip)?.tree_path()?.split_last()?.1.to_vec();
+    Some((shown, gone, split))
 }
 
 fn sync(workspace: &mut Workspace, app: &crate::LightcraftApp) -> Result<(), String> {
@@ -786,12 +805,15 @@ fn docked_columns(workspace: &Workspace) -> (Vec<DockedColumn>, usize) {
     (docked, docks)
 }
 
-/// `workspace` with its dock columns narrowed to leave the photo [`crate::state::MIN_PHOTO_WIDTH`] of `room`: each
-/// column gives way in proportion to its width above its minimum. Unchanged when everything fits.
+/// `workspace` with its dock columns, and a filmstrip beside the photo, narrowed to leave the photo
+/// [`crate::state::MIN_PHOTO_WIDTH`] of `room`: each gives way in proportion to its width above its minimum.
+/// Unchanged when everything fits.
 fn narrowed(workspace: &Workspace, room: f32) -> Workspace {
     let (docked, _) = docked_columns(workspace);
-    let excess = docked.iter().map(|column| column.width).sum::<f32>() + crate::state::MIN_PHOTO_WIDTH - room;
-    let give: f32 = docked.iter().map(|column| (column.width - column.min).max(0.0)).sum();
+    let strip = strip_beside_photo(workspace);
+    let above_min = |width: f32| (width - crate::state::FILM_WIDTH.min).max(0.0);
+    let excess = docked.iter().map(|column| column.width).sum::<f32>() + strip.unwrap_or(0.0) + crate::state::MIN_PHOTO_WIDTH - room;
+    let give = docked.iter().map(|column| (column.width - column.min).max(0.0)).sum::<f32>() + strip.map_or(0.0, above_min);
     // (`>` rather than `>=` so a NaN width or room leaves the workspace as it is)
     let narrows = room.is_finite() && excess > 0.0 && give > 0.0;
     if !narrows {
@@ -802,16 +824,21 @@ fn narrowed(workspace: &Workspace, room: f32) -> Workspace {
     for DockedColumn { first, width, min } in docked {
         let _ = apply(&mut narrowed, Action::resize_column(first, width - (width - min).max(0.0) * share));
     }
+    if let Some(width) = strip {
+        let width = width - above_min(width) * share;
+        let _ = resize_strip(&mut narrowed, width, width);
+    }
     narrowed
 }
 
-/// Whether the docked columns at their minimum widths leave the photo its minimum in `room`. Always when `room` is
-/// not a number.
+/// Whether the docked columns, and a filmstrip beside the photo, at their minimum widths leave the photo its minimum
+/// in `room`. Always when `room` is not a number.
 fn fits_at_minimum(workspace: &Workspace, room: f32) -> bool {
     let (docked, docks) = docked_columns(workspace);
     let columns: f32 = docked.iter().map(|column| column.min + COLUMN_CHROME).sum();
+    let strip = strip_beside_photo(workspace).map_or(0.0, |_| crate::state::FILM_WIDTH.min + DOCK_GAP);
     // (a NaN room counts as fitting; written without a negated comparison, which clippy rejects on floats)
-    room.is_nan() || columns + docks as f32 * DOCK_GAP + crate::state::MIN_PHOTO_WIDTH <= room
+    room.is_nan() || columns + strip + docks as f32 * DOCK_GAP + crate::state::MIN_PHOTO_WIDTH <= room
 }
 
 /// `workspace` with the photo-side column of one dock that has two or more merged into the column outside it, its
@@ -1013,7 +1040,14 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
     // proportion to what it has above its minimum, as the side panels did; the saved widths stay.
     let front = ui.data(|d| d.get_temp::<Option<Panel>>(front_key())).flatten();
     let (drawn, gone) = if view_has_strip(app) { (workspace.clone(), None) } else { without_strip(&workspace) };
-    let shown = shown_workspace(&fitted(&drawn, ui.available_width(), front));
+    // a strip beside the photo that does not fit there goes under it
+    let room = ui.available_width();
+    let moved = (strip_beside_photo(&drawn).is_some() && !fits_at_minimum(&drawn, room)).then(|| strip_below(&drawn, app.ui.film_height));
+    let (drawn, gone, below) = match moved.flatten() {
+        Some((drawn, gone, split)) => (drawn, gone, Some(split)),
+        None => (drawn, gone, None),
+    };
+    let shown = shown_workspace(&fitted(&drawn, room, front));
     let specs = specs();
     // the Info panel's map is this frame's only (`map.state` reports none once it is gone)
     app.mini_map = None;
@@ -1098,6 +1132,13 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
     let actions = if stale_press { Vec::new() } else { output.actions };
     for action in actions.into_iter().chain(output.requested) {
         let action = match action {
+            Action::ResizeSplit { path, size, .. } if below.as_ref() == Some(&path) => {
+                // the strip a narrow window put under the photo: its height there, its place as saved
+                if let SplitSize::FixedSecond(height) = size {
+                    app.ui.film_height = crate::state::FILM_HEIGHT.clamp(height);
+                }
+                continue;
+            }
             Action::ResizeSplit { path, size, .. } => Action::resize_split(saved_path(path, gone.as_ref()), size),
             action => action,
         };

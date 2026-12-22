@@ -685,7 +685,7 @@ surfaces. `button:contextNewAlbum` opens New Album… on either surface.
 
 ## Panel docking
 
-Library, Tools, and Presets panels can be regrouped, split, floated within the app window, closed, and reopened. Tools keeps the current Edit/Crop/Masking mode; the photo view and filmstrip stay together. The document/session view is protected. Layouts, active tabs, panel visibility, and floating rectangles are saved with the app's existing UI preferences under `docking`. The framework records `version`, `layout`, `hidden` and optional `floated` return locations. LightCraft also preserves the optional `saved` layout and the `locked` flag. A workspace without its own `version` reads as version 1. Preferences that predate the app's separate `dockingVersion` start with the default panel arrangement. These operations do not edit document contents.
+The Library, Tools, Presets and Filmstrip panels can be regrouped, split, floated within the app window, closed, and reopened. Tools keeps the current Edit/Crop/Masking mode. The filmstrip runs along the longer side of its panel; `ui.set {filmHeight, filmWidth}` sets its size in points above or below the photo and beside it, header included. A window too narrow for it beside the photo shows it under the photo until there is room again; the saved layout keeps its place. The grids and People do not show it, and leave its place in the layout as it is. The document/session view is protected. Layouts, active tabs, panel visibility, and floating rectangles are saved with the app's existing UI preferences under `docking`. The framework records `version`, `layout`, `hidden` and optional `floated` return locations. LightCraft also preserves the optional `saved` layout and the `locked` flag. A workspace without its own `version` reads as version 1. Preferences that predate the app's separate `dockingVersion` start with the default panel arrangement. These operations do not edit document contents.
 
 In the interface, the double chevrons collapse a column to icons; they do not close its panels.
 Right-click a panel's tab and choose **Close** to remove it. The fixed right-hand tool icons
@@ -711,7 +711,7 @@ locked workspace has either panel visible, the command returns an error and pres
 To lock an existing arrangement through the control channel, send
 `{"method":"ui.set","params":{"docking":{"locked":true}}}`. Set `locked` to `false` to unlock it.
 
-Panel IDs: `library`, `tools`, `presets`. The protected center is `canvas`.
+Panel IDs: `library`, `tools`, `presets`, `filmstrip`. The protected center is `canvas`.
 
 `ui.dock` accepts `operation` and `panel`. Operations are `open`, `close`, `activate`, `float` (with finite positive `rect: [x, y, width, height]`), or `move` (with `target` and `zone: center|tab|left|right|top|bottom|above|below`; `Center`, `Left`, `Right`, `Top` and `Bottom` also parse, while `tab`, `above` and `below` are lowercase only). Center and tab group with the target; side zones split beside it; above and below put the panel in a new group above or below the target's group. `ui.dock.reset` restores the default arrangement. Invalid moves return an error without changing the layout. Both commands return `{"docking": workspace}`.
 
