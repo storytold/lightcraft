@@ -8,7 +8,7 @@ What Lightroom does with the machine's hardware, per platform, and what LightCra
 
 | Feature | Target | LightCraft: macOS | Windows | Linux / BSD | Web | Status |
 |---|---|---|---|---|---|---|
-| GPU for display and editing | Metal / DX12, "Use GPU for display / image processing / export" | wgpu Metal: geometry, resize, blur, WB, NR, guided filter, dehaze, masks, finish; CPU fallback per render | DX12 only (Vulkan opt-in, #136) | Vulkan (CPU ↔ GPU equivalence verified on an AMD Radeon 8060S, RADV) | CPU only (no WebGPU yet) | 🟡 defringe, spot removal, heuristic masks, long brushes and high-bit exports stay on CPU |
+| GPU for display and editing | Metal / DX12, "Use GPU for display / image processing / export" | wgpu Metal: geometry, resize, blur, WB, NR, guided filter, dehaze, masks, finish; CPU fallback per render | DX12 only (Vulkan opt-in, #136) | Vulkan (CPU ↔ GPU equivalence verified on an AMD Radeon 8060S, RADV, and an Intel Iris Xe, ANV) | CPU only (no WebGPU yet) | 🟡 defringe, spot removal, heuristic masks, long brushes and high-bit exports stay on CPU |
 | GPU export | ✅ | ✅ (6000 × 4000 in ~0.3 s vs ~1.2 s CPU) | ✅ | ✅ | — | ✅ (black-export fix on an Intel iGPU, #78) |
 | AI on GPU / neural engine | Metal / DirectML / Core ML, model per feature | AI denoise on the Neural Engine (Core ML, Apple silicon), GPU or CPU (setting; 7.8 ms vs 238 ms a tile on an A18 Pro); SAM 3 on Metal via candle; faces on GPU when faster (CPU-only setting) | CPU / GPU denoise; SAM 3 image encoder, necks, DETR encoder and mask decoder on the GPU (wgpu, DX12), the rest of the heads on CPU (untested on DX12 so far); faces GPU / CPU | CPU / GPU denoise; SAM 3 image encoder, necks, DETR encoder and mask decoder on the GPU (wgpu, Vulkan), the rest of the heads on CPU (a photo's analysis ~0.6 s on an RTX 5070 vs ~33 s on a Ryzen 9 3900X, a description ~0.5–0.7 s vs ~4.5 s); faces GPU / CPU | — | 🟡 no DirectML; Core ML only for denoise (Apple silicon); SAM 3's click decoder, text encoder and DETR decoder on CPU outside macOS; faces have no Core ML / Neural Engine path |
 | HDR (EDR) display | ✅ (macOS EDR, Windows HDR) | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ (LR-VIEW-HDR-DISPLAY) |
@@ -27,11 +27,11 @@ What Lightroom does with the machine's hardware, per platform, and what LightCra
 
 **~40% ready** (estimated): the GPU editing path is real and fast (measured: 24 MP exposure drag
 3.9 ms on GPU vs 22–42 ms CPU; NR drag 18 ms vs 301–471 ms), but HDR display, pen pressure,
-tethering, printing and per-monitor profiles on Linux are missing. AI denoise runs on the Neural Engine; the
-Neural Engine work still missing is SAM 3 and face processing. GPU
-correctness is proven on Apple GPUs and on one AMD GPU on Linux (Radeon 8060S, Vulkan / RADV: the
-equivalence suite passes with the same max 1–2 LSB as on Metal, [gpu-pipeline.md](gpu-pipeline.md#correctness-cpu-oracle-and-equivalence-tests)).
-NVIDIA, Intel and Windows DX12 still rely on user reports.
+tethering, printing, per-monitor profiles on Linux and Neural Engine inference for SAM 3 and faces are missing. GPU
+correctness is proven on Apple GPUs and on Linux on one AMD GPU (Radeon 8060S, Vulkan / RADV) and one
+Intel iGPU (Iris Xe, Vulkan / ANV): the equivalence suite passes with the same max 1–2 LSB as on Metal,
+[gpu-pipeline.md](gpu-pipeline.md#correctness-cpu-oracle-and-equivalence-tests).
+NVIDIA and Windows DX12 still rely on user reports.
 
 ## Remaining (Opus 5.5 agent hours)
 
@@ -50,6 +50,7 @@ NVIDIA, Intel and Windows DX12 still rely on user reports.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-11 | minor | CPU ↔ GPU equivalence suite run on an Intel Iris Xe (RPL-U, Vulkan, ANV, Mesa 26.0.8, Linux): 35 tests / 419 cases pass, max 1 LSB, no test skipped; first Intel GPU verified |
 | 2026-12-10 | minor | Correction to the 2026-10-30 entry: the Core ML rescale is exact in real arithmetic (powers of two); the 16-bit rounding is not exact and is counted (`fp16_report`: a few weights round to zero) |
 | 2026-11-05 | minor | Score: AI denoise on the Neural Engine is no longer listed as missing; SAM 3 and faces remain |
 | 2026-10-30 | minor | AI Denoise runs on the Apple Neural Engine through Core ML (`crates/coreml`, the model rewritten in pure Rust with an exact fp16 rescale); AI row updated, remaining hours revised |
