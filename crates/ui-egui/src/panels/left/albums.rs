@@ -65,8 +65,12 @@ fn album_tree(app: &mut LightcraftApp, ui: &egui::Ui, reveal: Option<u64>) -> Ar
         language: crate::i18n::language(),
     };
     let counts = app.caches.album_counts(cat, key.library, &(app.session.clock)(), ui.ctx());
+    // The folder counter belongs to one egui context, the cache to the app: an offscreen (screenshot) pass runs in
+    // a context of its own, so it neither reads nor fills the cache.
+    let shared = !app.drawing_offscreen;
     // A worker publishes a new snapshot without changing the catalog revision.
     if reveal.is_none()
+        && shared
         && let Some(tree) = &app.caches.album_sidebar.tree
         && tree.key == key
         && (Arc::ptr_eq(&counts, &tree.counts) || (counts.is_empty() && tree.counts.is_empty()))
@@ -88,7 +92,9 @@ fn album_tree(app: &mut LightcraftApp, ui: &egui::Ui, reveal: Option<u64>) -> Ar
     // Revealing a newly created album may have opened its ancestors.
     key.folders = tree_generation(ui.ctx());
     let tree = Arc::new(AlbumTree { key, counts, rows, meta });
-    app.caches.album_sidebar.tree = Some(tree.clone());
+    if shared {
+        app.caches.album_sidebar.tree = Some(tree.clone());
+    }
     tree
 }
 
@@ -97,8 +103,9 @@ fn album_tree(app: &mut LightcraftApp, ui: &egui::Ui, reveal: Option<u64>) -> Ar
 pub(crate) fn albums_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, reveal: Option<u64>, salt: &str) {
     let tree = album_tree(app, ui, reveal);
     let meta = &tree.meta;
+    // only an album whose row is in the tree (not one inside a folded folder, or gone) is the list's selection
     let selected = match app.session.source {
-        LibrarySource::Album(id) => Some(format!("album:{}", id.0)),
+        LibrarySource::Album(id) => Some(format!("album:{}", id.0)).filter(|key| meta.contains_key(key)),
         _ => None,
     };
     let spec = SideSpec::new(salt, crate::i18n::tr("Albums"), app.ui.show_counts).selected(selected.as_deref()).album_drag();
