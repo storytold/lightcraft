@@ -304,6 +304,22 @@ fn the_selector_source_key_follows_a_chosen_lens_profile() {
     assert!(s.wb_source_key(PhotoId(1)).unwrap() != before, "a chosen lens starts a new load");
 }
 
+/// A selector load without the denoised picture the photo has on record is not a source renders stand on, but the
+/// loupe still reads its pixels (it did load); another photo's or a forgotten source is not read.
+#[test]
+fn the_selector_reads_a_loaded_source_the_preview_cache_refuses() {
+    let id = PhotoId(1);
+    let mut s = session();
+    s.media.denoise.set(id, source::DenoiseSpec { product: "none.lcdn".into(), key: "k".into(), make: None });
+    let key = s.wb_source_key(id).unwrap();
+    let src = source::DecodedSource::new(Arc::new(Rgb32f::new(64, 64)), Some(SourceInfo::default()));
+    s.wb_finish_load(crate::wb_sample::WbLoaded { id, key, result: Ok(src) }).unwrap();
+    assert!(s.media.standing_source(s.catalog.photo(id).unwrap(), SourceLevel::Preview).is_none(), "no render stands on it");
+    assert!(s.wb_source_cached(id).is_some(), "the loupe reads what loaded");
+    s.media.forget(id);
+    assert!(s.wb_source_cached(id).is_none());
+}
+
 /// The loupe's hover preview (a preset or profile under the pointer) is cached by its key, so a database lens
 /// profile looked up again gives it a new key and the hover renders afresh instead of showing the old correction.
 #[test]

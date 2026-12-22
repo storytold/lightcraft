@@ -832,10 +832,14 @@ impl crate::Session {
         Ok((image, facts))
     }
 
-    /// [`Self::wb_source_now`] from memory alone: `None` when no preview-level source there stands in.
+    /// [`Self::wb_source_now`] from memory alone: `None` when no preview-level source there stands in and the
+    /// selector holds none loaded for the photo's decode now ([`Self::wb_finish_load`]).
     pub(crate) fn wb_source_cached(&mut self, id: PhotoId) -> Option<(Arc<Rgb32f>, SourceInfo)> {
         let p = self.catalog.photo(id)?.clone();
-        let src = self.media.standing_source(&p, SourceLevel::Preview)?;
+        let src = match self.media.standing_source(&p, SourceLevel::Preview) {
+            Some(src) => src,
+            None => self.media.held_wb_source(id, &self.wb_source_key(id)?)?,
+        };
         let facts = self.wb_facts(&p, &src);
         Some((src.image, facts))
     }
@@ -861,7 +865,8 @@ impl crate::Session {
     }
 
     /// Keep what a [`WbLoadJob`] loaded, when the photo is still decoded the way the job was made for (else it is
-    /// dropped). The error is the load's own.
+    /// dropped). A source the preview cache refuses (it lacks the denoised picture the photo has on record) is kept
+    /// for the selector alone, so the loupe shows it, and no render stands on it. The error is the load's own.
     pub fn wb_finish_load(&mut self, loaded: WbLoaded) -> Result<(), String> {
         let WbLoaded { id, key, result } = loaded;
         let src = result?;
@@ -869,7 +874,10 @@ impl crate::Session {
             if let Some(info) = &src.info {
                 self.learn_as_shot_wb(id, info);
             }
-            self.keep_source(id, SourceLevel::Preview, src);
+            let held = src.clone();
+            if !self.keep_source(id, SourceLevel::Preview, src) {
+                self.media.hold_wb_source(id, key, held);
+            }
         }
         Ok(())
     }

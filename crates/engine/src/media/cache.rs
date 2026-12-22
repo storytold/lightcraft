@@ -59,6 +59,7 @@ impl Default for MediaCache {
             previews: Vec::new(),
             unmeasurable_scans: HashMap::new(),
             full: Vec::new(),
+            wb_held: None,
             full_capacity: 1,
             on_screen: None,
             preview_capacity: 0,
@@ -156,6 +157,7 @@ impl MediaCache {
         self.previews.clear();
         self.unmeasurable_scans.clear();
         self.full.clear();
+        self.wb_held = None;
     }
 
     /// How many full-resolution originals to keep at once (at least one). Compare and Reference
@@ -373,6 +375,20 @@ impl MediaCache {
         self.previews.retain(|e| e.0 != id);
         self.unmeasurable_scans.remove(&id);
         self.full.retain(|e| e.0 != id);
+        if self.wb_held.as_ref().is_some_and(|h| h.0 == id) {
+            self.wb_held = None;
+        }
+    }
+
+    /// Hold `src`, loaded for photo `id` as `key` says, for the White Balance Selector alone (it replaces the one held).
+    pub(crate) fn hold_wb_source(&mut self, id: PhotoId, key: crate::wb_sample::WbSourceKey, src: DecodedSource) {
+        self.wb_held = Some((id, key, src));
+    }
+
+    /// The source held by [`Self::hold_wb_source`] for photo `id`, when it was decoded for `key` (the photo's
+    /// decode now).
+    pub(crate) fn held_wb_source(&self, id: PhotoId, key: &crate::wb_sample::WbSourceKey) -> Option<DecodedSource> {
+        self.wb_held.as_ref().filter(|h| h.0 == id && h.1 == *key).map(|h| h.2.clone())
     }
 
     /// (decoded thumbnail sources, bytes).

@@ -82,6 +82,10 @@ pub struct MediaCache {
     /// The last full-resolution originals (exports, zoomed views; ~300 MB each at 24 MP), with
     /// their last use. Normally one; see [`Self::set_full_capacity`].
     full: Vec<(PhotoId, DecodedSource, u64)>,
+    /// The one source the White Balance Selector loaded that the preview slot refuses (a fallback without the denoised
+    /// picture the photo has on record), with what it was decoded for. Only the selector reads it: it is never a source
+    /// a render stands on ([`Self::standing_source`]).
+    wb_held: Option<(PhotoId, crate::wb_sample::WbSourceKey, DecodedSource)>,
     /// How many full-resolution originals to keep (LRU, at least one).
     full_capacity: usize,
     /// The photo the loupe shows ([`Self::set_on_screen`]): its original is not evicted for the budget.
