@@ -63,6 +63,8 @@ mod opened_folder;
 mod orf_adoption;
 mod organize;
 mod persist;
+#[cfg(feature = "sam")]
+pub(crate) use persist::session_with_failing_store;
 mod prefs;
 mod preset_groups;
 mod preset_ids;

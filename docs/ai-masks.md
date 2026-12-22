@@ -162,14 +162,19 @@ the model. Those shapes were computed on the source photo, so check them on each
 
 Legacy Subject, Sky and Background shapes still evaluate during rendering.
 
-Control/MCP commands `develop.paste`, `develop.pastePrevious`, `develop.sync` and `preset.apply` return `{pending: true, changed: 0,
-targets, queued, task}` in the desktop app when inference is pending. `queued` distinguishes a
-waiting operation from one started immediately; `task` is its stable Activity id.
-`activity.list` reports progress (`kind: "segment"`); `activity.cancel` discards the operation
+In the desktop app the panel can queue work and remain responsive. Connected CLI and MCP
+calls to `develop.sync` and `preset.apply` wait for their own batch to finish before the next
+step runs. Sync returns `{changed}` and Apply Preset returns its usual result, including any
+partial-result notices. Cancellation, inference failure or a failed catalog append returns
+an error. An edit that could not be saved stays in memory for retry.
+
+Connected `develop.paste` and `develop.pastePrevious` still return
+`{pending: true, changed: 0, targets, queued, task}` when inference is pending. `queued`
+distinguishes a waiting operation from one started immediately. `task` is its Activity id.
+`activity.list` reports progress (`kind: "segment"`). `activity.cancel` discards the operation
 and removes its row on the next poll, even if the worker has not replied. Inference already
-submitted to the shared worker may finish in the background, but its result is ignored; later
-pastes keep their place and may still wait for that worker. Waiting-mode clients complete the
-computation before returning `{changed}` for Paste and Sync or the usual preset result.
+submitted to the shared worker may finish in the background. Its result is ignored and later
+pastes keep their place.
 
 ## Where it runs
 

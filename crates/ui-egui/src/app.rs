@@ -434,6 +434,10 @@ impl LightcraftApp {
         // photos whose Auto white balance stayed as it was, their pixels not loading: said, not only logged (shown
         // apart from the toast, so the same command's kept-profile notice stays with it)
         let kept = r.and_then(|v| v.get("autoWbKept")).and_then(Value::as_array).map_or(0, Vec::len);
+        self.toast_kept_wb(kept);
+    }
+
+    fn toast_kept_wb(&mut self, kept: usize) {
         if kept > 0 {
             let message =
                 i18n::tr_format!("Auto white balance kept on {count} photo{}: the pixels could not be read.", i18n::plural_s(kept), count = kept);
@@ -1099,6 +1103,7 @@ impl LightcraftApp {
             }
             ctx.request_repaint();
         }
+        self.toast_kept_wb(polled.auto_wb_kept);
         if let Some((id, photos)) = polled.applied_preset {
             crate::panels::presets::completed(ctx, self, &id, photos);
         }

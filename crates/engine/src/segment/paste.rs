@@ -258,6 +258,21 @@ impl Memo {
     }
 }
 
+impl super::Segmenter {
+    /// Let a connected caller wait for its own batch without blocking the UI. Returns
+    /// false if the task is no longer pending or already has a waiting caller.
+    pub fn on_paste_finished(&mut self, task: u64, reply: impl FnOnce(Result<Value>) + Send + 'static) -> bool {
+        #[cfg(feature = "sam")]
+        if let Some(p) = self.paste.iter_mut().chain(&mut self.paste_queue).find(|p| p.task.id() == task && p.reply.is_none()) {
+            p.reply = Some(Box::new(reply));
+            return true;
+        }
+        #[cfg(not(feature = "sam"))]
+        let _ = (task, reply);
+        false
+    }
+}
+
 #[cfg(feature = "sam")]
 pub(super) struct Pending {
     targets: Vec<Target>,
@@ -265,8 +280,12 @@ pub(super) struct Pending {
     flight: Option<Flight>,
     label: String,
     preset: Option<(String, Vec<PhotoId>)>,
+    /// Explicit preset numbers and destination Auto balances already used by the model.
     numbers: Vec<PhotoId>,
+    /// Auto reads that fell back to the destination's prior white balance.
+    wb_kept: Vec<PhotoId>,
     task: TaskGuard,
+    reply: Option<Box<dyn FnOnce(Result<Value>) + Send>>,
     total: u64,
     done: u64,
     library: Arc<()>,
@@ -344,8 +363,10 @@ impl Pending {
             flight: None,
             label: label.into(),
             numbers: Vec::new(),
+            wb_kept: Vec::new(),
             preset: None,
             task,
+            reply: None,
             total,
             done: 0,
             library: s.library_identity.clone(),
@@ -356,6 +377,12 @@ impl Pending {
             #[cfg(test)]
             targets_checked: std::cell::Cell::new(0),
         })
+    }
+
+    fn fail(&mut self, reason: &str) {
+        if let Some(reply) = self.reply.take() {
+            reply(Err(crate::EngineError::Other(reason.into())));
+        }
     }
 
     fn submit_next(&mut self, s: &mut Session) -> std::result::Result<(), String> {
@@ -397,6 +424,15 @@ impl Pending {
                 // Leave the masks out while building it: cloning every component per selection
                 // would make a paste with many components quadratic.
                 let masks = std::mem::take(&mut target.settings.masks);
+                // Resolve only the destination about to render. Queued and cancelled photos
+                // need no eager decode, and the model key and commit use the same numbers.
+                if crate::needs_own_auto(&target.before, &target.settings) && !self.numbers.contains(&id) {
+                    if let Err(e) = s.refresh_auto_wb(id, &target.before, &mut target.settings) {
+                        log::warn!("Auto white balance on photo {}: {e}", id.0);
+                        self.wb_kept.push(id);
+                    }
+                    self.numbers.push(id);
+                }
                 let model = s.segment_key_for(id, &target.settings);
                 target.settings.masks = masks;
                 target.model = Some(model.ok_or("no such photo")?);
@@ -478,6 +514,7 @@ impl Pending {
         if changed > 0 {
             s.commit_keeping_wb_of(&self.label, Op::Batch { ops }, &self.numbers)?;
         }
+        s.auto_wb_kept.extend(self.wb_kept);
         self.failed.remember(s);
         Ok(changed)
     }
@@ -511,10 +548,17 @@ impl Session {
     pub(super) fn drop_stale_pastes(&mut self) -> usize {
         let identity = &self.library_identity;
         let before = self.segmenter.paste_queue.len() + usize::from(self.segmenter.paste.is_some());
-        if self.segmenter.paste.as_ref().is_some_and(|p| !Arc::ptr_eq(&p.library, identity)) {
+        let current = |p: &mut Pending| {
+            let open = Arc::ptr_eq(&p.library, identity);
+            if !open {
+                p.fail("The library was closed before the AI masks could be applied.");
+            }
+            open
+        };
+        if self.segmenter.paste.as_mut().is_some_and(|p| !current(p)) {
             self.segmenter.paste = None;
         }
-        self.segmenter.paste_queue.retain(|p| Arc::ptr_eq(&p.library, identity));
+        self.segmenter.paste_queue.retain_mut(current);
         before - self.segmenter.paste_queue.len() - usize::from(self.segmenter.paste.is_some())
     }
 
@@ -523,8 +567,9 @@ impl Session {
             polled.messages.push("Dropped AI mask pastes from a closed library; no settings were changed.".into());
         }
         let mut cancelled = false;
-        self.segmenter.paste_queue.retain(|pending| {
+        self.segmenter.paste_queue.retain_mut(|pending| {
             if pending.task.is_cancelled() {
+                pending.fail("Cancelled a queued AI mask paste.");
                 cancelled = true;
                 false
             } else {
@@ -537,7 +582,9 @@ impl Session {
         let Some(mut pending) = self.segmenter.paste.take().or_else(|| self.segmenter.paste_queue.pop_front()) else { return };
         // An unanswered worker must not keep a cancelled paste's row and queue slot alive.
         if pending.task.is_cancelled() {
-            polled.messages.push("AI mask paste cancelled; no settings were changed.".into());
+            let reason = "AI mask paste cancelled; no settings were changed.";
+            pending.fail(reason);
+            polled.messages.push(reason.into());
             return;
         }
         let result = if let Some(flight) = pending.flight.take() {
@@ -557,28 +604,39 @@ impl Session {
             Ok(())
         };
         if let Err(e) = result.and_then(|()| pending.submit_next(self)) {
+            pending.fail(&e);
             polled.messages.push(e);
             return;
         }
         if pending.flight.is_some() {
             self.segmenter.paste = Some(pending);
         } else {
-            let log_start = self.pending_log.len();
+            let reply = pending.reply.take();
             let preset = pending.preset.take();
-            match pending.finish(self) {
-                Ok(changed) => {
-                    if changed > 0 {
+            let mut changed = false;
+            // Use the ordinary command's save gate, sidecar handling and partial-result
+            // reporting. An unsaved edit still needs a repaint, but no success marker.
+            let result = self.execute_fn("AI mask batch", |s| {
+                for &id in &pending.kept_profiles {
+                    s.note_kept_own_profile(id);
+                }
+                let listed = std::mem::take(&mut pending.failed.listed);
+                let count = pending.finish(s)?;
+                changed = count > 0;
+                Ok(if preset.is_some() { Value::Null } else { crate::cmd::pasted(count, &listed) })
+            });
+            polled.changed |= changed;
+            match &result {
+                Err(e) => polled.messages.push(e.to_string()),
+                Ok(value) => {
+                    polled.auto_wb_kept = value.get("autoWbKept").and_then(Value::as_array).map_or(0, Vec::len);
+                    if changed {
                         polled.applied_preset = preset;
                     }
-                    polled.changed |= changed > 0;
-                    if self.xmp.auto_write {
-                        self.auto_write_sidecars_since(log_start);
-                    }
-                    if let Err(e) = self.persist() {
-                        polled.messages.push(e.to_string());
-                    }
                 }
-                Err(e) => polled.messages.push(e.to_string()),
+            }
+            if let Some(reply) = reply {
+                reply(result);
             }
         }
     }

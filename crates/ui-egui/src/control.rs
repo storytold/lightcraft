@@ -535,6 +535,22 @@ fn execute(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest) -
     if app.tasks.reply_later.take().is_none() && id == "edit.redo" && r.is_ok() {
         return Outcome::Later;
     }
+    // A connected script may immediately export or read these settings. Hold its
+    // response until this exact batch commits, fails or is cancelled.
+    if matches!(id, "develop.sync" | "preset.apply")
+        && let Ok(v) = &r
+        && v.get("pending") == Some(&Value::Bool(true))
+        && let Some(task) = v.get("task").and_then(Value::as_u64)
+    {
+        let reply = req.reply.clone();
+        let waiting = app.session.segmenter.on_paste_finished(task, move |result| {
+            let _ = reply.send(match result {
+                Ok(value) => success(value),
+                Err(e) => failure(e),
+            });
+        });
+        return if waiting { Outcome::Later } else { err("The AI mask task is no longer available.") };
+    }
     wrap(r)
 }
 

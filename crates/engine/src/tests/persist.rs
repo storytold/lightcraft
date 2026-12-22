@@ -75,6 +75,14 @@ fn open(store: &Flaky, seed: bool) -> Session {
     s
 }
 
+#[cfg(feature = "sam")]
+pub(crate) fn session_with_failing_store() -> Session {
+    let store = Flaky::default();
+    let s = open(&store, true);
+    store.set_failing(true);
+    s
+}
+
 #[test]
 fn failed_append_fails_the_command_and_is_retried() {
     let store = Flaky::default();

@@ -38,11 +38,23 @@ struct AppliedPreset {
     selected: Vec<lightcraft_catalog::PhotoId>,
     active: Option<lightcraft_catalog::PhotoId>,
     commits: u64,
+    // Updates can change a preset's mask recipe without changing its id, name or undo label.
+    generation: u64,
+    settings: Option<Arc<serde_json::Value>>,
 }
 
 impl AppliedPreset {
     fn new(session: &lightcraft_engine::Session, id: String, amount: f64) -> Self {
-        Self { id, amount, selected: session.selection.ids.clone(), active: session.active(), commits: session.commits() }
+        let settings = session.presets.iter().find(|p| p.id == id).map(|p| Arc::new(p.settings.clone()));
+        Self {
+            id,
+            amount,
+            selected: session.selection.ids.clone(),
+            active: session.active(),
+            commits: session.commits(),
+            generation: session.presets.generation(),
+            settings,
+        }
     }
 
     fn is_current(&self, session: &lightcraft_engine::Session) -> bool {
@@ -54,10 +66,13 @@ impl AppliedPreset {
         !(self.commits == session.commits()
             && session.interaction.is_none()
             && session.redo.is_empty()
-            && session
-                .undo
-                .last()
-                .is_some_and(|entry| session.presets.iter().any(|preset| preset.id == self.id && entry.label == format!("Preset: {}", preset.name))))
+            && session.undo.last().is_some_and(|entry| {
+                session.presets.iter().any(|preset| {
+                    preset.id == self.id
+                        && entry.label == format!("Preset: {}", preset.name)
+                        && (self.generation == session.presets.generation() || self.settings.as_deref() == Some(&preset.settings))
+                })
+            }))
     }
 }
 
@@ -267,6 +282,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         let marked = AppliedByPhoto::of(ui.ctx(), &app.session, active);
         let thumbs = app.ui.preset_thumbs && active.is_some();
         let row_h = if thumbs { 54.0 } else { 26.0 };
+        let last_hover_id = egui::Id::unique("last-preset-hover");
         let groups = grouped(ui.ctx(), &app.session.presets);
         let scroll = egui::ScrollArea::vertical().id_salt("presets-scroll").auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -340,18 +356,17 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                             crate::widgets::register_response("presetApplied", r, &resp);
                         }
                     }
-                    if resp.hovered() && !measuring && look.is_none() {
-                        look = active.and_then(|id| app.session.preset_applied(id, &pr, 1.0));
-                    }
-                    // resting on a preset previews it in the loupe (no history entry)
-                    if !measuring
-                        && resp.hovered()
-                        && let Some(s) = look
-                    {
-                        let label = crate::i18n::tr_format!("Preset: {name}", name = name);
-                        app.hover_preview = Some(HoverPreview { label: label.clone(), settings: s });
-                        if let Some(id) = active {
-                            ui.data_mut(|d| d.insert_temp(egui::Id::unique("last-preset-hover"), (id, pr.clone(), label)));
+                    if resp.hovered() && !measuring {
+                        if !thumbs {
+                            look = active.and_then(|id| app.session.preset_applied(id, &pr, 1.0));
+                        }
+                        if let Some((id, settings)) = active.zip(look) {
+                            let label = crate::i18n::tr_format!("Preset: {name}", name = name);
+                            app.hover_preview = Some(HoverPreview { label: label.clone(), settings });
+                            ui.data_mut(|d| d.insert_temp(last_hover_id, (id, pr.clone(), label)));
+                        } else {
+                            // A row without a preview is not blank space between rows.
+                            ui.data_mut(|d| d.remove::<(lightcraft_catalog::PhotoId, Preset, String)>(last_hover_id));
                         }
                     }
                     // the release that ends carrying a keyword or photos is their drop, not a pick of the preset under it
@@ -361,12 +376,14 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                         && craft::ui::contract::clicked(&resp)
                         && let Ok(result) = app.run("preset.apply", json!({"id": pid, "amount": 100}))
                     {
-                        if result.get("pending").is_none() {
+                        if result.get("pending").is_some() {
+                            ui.data_mut(|d| d.remove::<AppliedPreset>(amt_id));
+                        } else {
                             AppliedByPhoto::remember(ui.ctx(), &app.session, &pid);
                             ui.data_mut(|d| d.insert_temp(amt_id, AppliedPreset::new(&app.session, pid.clone(), 100.0)));
                             app.toast(ui.ctx(), crate::i18n::tr_format!("Preset: {name}", name = name));
                         }
-                        ui.data_mut(|d| d.remove::<(lightcraft_catalog::PhotoId, Preset, String)>(egui::Id::unique("last-preset-hover")));
+                        ui.data_mut(|d| d.remove::<(lightcraft_catalog::PhotoId, Preset, String)>(last_hover_id));
                     }
                     let (builtin, group) = (pr.builtin, pr.group.clone());
                     if !measuring {
@@ -429,7 +446,6 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             }
             ui.add_space(craft::theme::Space::S32.px());
         });
-        let last_hover_id = egui::Id::unique("last-preset-hover");
         let pointer_in_scroll = ui.ctx().input(|i| i.pointer.hover_pos()).is_some_and(|pos| scroll.inner_rect.contains(pos));
         if !measuring && pointer_in_scroll {
             if app.hover_preview.is_none()
@@ -720,6 +736,77 @@ mod tests {
         h.run_steps(3);
         assert!(h.state().hover_preview.is_none());
         assert_eq!(h.state().session.develop_of(active).unwrap(), before);
+    }
+
+    fn add_describe(h: &mut Harness<'_, LightcraftApp>, row: &str) {
+        let session = &mut h.state_mut().session;
+        let preset = session.presets.iter_mut().find(|p| row == format!("preset:{}", p.id)).unwrap();
+        preset.settings["masks"] = json!([lightcraft_develop::Mask {
+            name: "Describe".into(),
+            components: vec![lightcraft_develop::MaskComponent {
+                name: None,
+                op: lightcraft_develop::MaskOp::Add,
+                invert: false,
+                shape: lightcraft_develop::MaskShape::Prompt { text: "sky".into(), seg: None, detail: vec![], edge: 0.0 },
+            }],
+            ..Default::default()
+        }]);
+    }
+
+    #[test]
+    fn queuing_an_ai_preset_retires_the_previous_amount_control_before_commit() {
+        if !lightcraft_engine::segment::Segmenter::AVAILABLE {
+            return;
+        }
+        let mut h = panel_harness(600.0);
+        let ai = first_row(&h);
+        add_describe(&mut h, &ai);
+        h.run_steps(3);
+        let other = h
+            .state()
+            .widgets
+            .iter()
+            .find(|(id, r)| id.starts_with("preset:") && id != &ai && r.top() > 60.0 && r.bottom() < 450.0)
+            .unwrap()
+            .0
+            .clone();
+        pointer(&mut h, &other, egui::PointerButton::Primary);
+        assert!(h.state().widgets.iter().any(|(id, _)| id == "slider:presetAmount"));
+        let commits = h.state().session.commits();
+        let _model = crate::tests::queue_ai_masks(&mut h.state_mut().session);
+        pointer(&mut h, &ai, egui::PointerButton::Primary);
+        assert!(h.state().session.segmenter.busy());
+        assert_eq!(h.state().session.commits(), commits);
+        assert!(!h.state().widgets.iter().any(|(id, _)| id == "slider:presetAmount"));
+    }
+
+    #[test]
+    fn updated_ai_preset_disables_amount_and_does_not_restore_an_old_hover() {
+        if !lightcraft_engine::segment::Segmenter::AVAILABLE {
+            return;
+        }
+        let mut h = panel_harness(600.0);
+        let row = first_row(&h);
+        pointer(&mut h, &row, egui::PointerButton::Primary);
+        assert!(h.state().widgets.iter().any(|(id, _)| id == "slider:presetAmount"));
+        add_describe(&mut h, &row);
+        h.run_steps(3);
+        let other = h
+            .state()
+            .widgets
+            .iter()
+            .find(|(id, r)| id.starts_with("preset:") && id != &row && r.top() > 60.0 && r.bottom() < 500.0)
+            .unwrap()
+            .1
+            .center();
+        h.event(egui::Event::PointerMoved(other));
+        h.run_steps(3);
+        assert!(h.state().hover_preview.is_some());
+        let pos = h.state().widgets.iter().find(|(id, _)| id == &row).unwrap().1.center();
+        h.event(egui::Event::PointerMoved(pos));
+        h.run_steps(3);
+        assert!(h.state().hover_preview.is_none(), "the previous row's preview must not leak into an AI row");
+        assert!(!h.state().widgets.iter().any(|(id, _)| id == "slider:presetAmount"), "a slider must not undo before queued inference");
     }
 
     #[test]

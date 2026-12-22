@@ -125,6 +125,8 @@ pub struct Polled {
     pub changed: bool,
     /// Errors and notices from background work, for the user.
     pub messages: Vec<String>,
+    /// Number of photos that kept their previous white balance after a failed Auto read.
+    pub auto_wb_kept: usize,
     /// Preset and destinations committed by a completed background batch.
     pub applied_preset: Option<(String, Vec<PhotoId>)>,
     /// A mask that got a new selection (worth a detail pass).

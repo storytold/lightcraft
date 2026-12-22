@@ -178,3 +178,14 @@ mod read_metadata;
 mod real_journey;
 mod save_metadata;
 mod update_links;
+
+pub(crate) fn queue_ai_masks(session: &mut lightcraft_engine::Session) -> tempfile::TempDir {
+    // Admit the request without downloading weights. The test controls the first poll.
+    let dir = tempfile::tempdir().unwrap();
+    for file in ["model.safetensors", "vocab.json", "merges.txt"] {
+        std::fs::write(dir.path().join(file), b"invalid").unwrap();
+    }
+    session.segmenter.dir = Some(dir.path().to_owned());
+    session.segmenter.background = true;
+    dir
+}

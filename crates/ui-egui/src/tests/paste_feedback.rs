@@ -178,3 +178,26 @@ fn both_context_menu_paste_actions_report_refusal_for_the_whole_selection() {
         assert_eq!(f.h.app.session.selection.ids, f.ids);
     }
 }
+
+#[test]
+fn connected_sync_waits_for_the_batch_and_reports_cancellation() {
+    use crate::control::{ControlRequest, Outcome, handle};
+    if !lightcraft_engine::segment::Segmenter::AVAILABLE {
+        return;
+    }
+    let mut f = Fixture::new();
+    let app = &mut f.h.app;
+    let source = app.session.visible_cloned()[0];
+    app.run("library.select", json!({"ids":[source.0, f.ids[0].0], "active":source.0})).unwrap();
+    let _model = crate::tests::queue_ai_masks(&mut app.session);
+    let (request, reply) = ControlRequest::new("engine.execute", json!({"command":"develop.sync","params":{"groups":["masks"]}}));
+    assert!(matches!(handle(app, &egui::Context::default(), &request), Outcome::Later));
+    assert!(matches!(reply.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+    let batch = app.session.activity.list().into_iter().find(|t| t.kind == "segment").unwrap();
+    app.session.activity.cancel(batch.id).unwrap();
+    app.session.segment_poll();
+    let response = reply.try_recv().unwrap();
+    assert_eq!(response["ok"], false);
+    assert!(response["error"].as_str().unwrap().contains("cancelled"));
+    f.unchanged();
+}
