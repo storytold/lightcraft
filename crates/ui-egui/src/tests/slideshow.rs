@@ -48,7 +48,7 @@ fn fixture_grid(count: usize, open: Rc<Cell<bool>>) -> (RenderFixture, Headless)
     // consume the wall-clock budget before the slideshow scheduling assertions begin.
     assert!(open.get(), "the native grid setup gate starts open");
     h.app.renderer.set_offload(Box::new(RenderGate::new(open)));
-    assert!(h.settle(super::ui_settle_timeout()), "the grid renders settle before controlling slide renders");
+    assert!(h.settle(SETTLE), "the grid renders settle before controlling slide renders");
     assert_eq!(h.app.session.catalog.len(), count, "the slideshow fixture photos");
     let id = h.app.session.active().expect("a photo is open");
     let photo = h.app.session.catalog.photo(id).expect("it is in the catalog");
@@ -196,7 +196,7 @@ fn a_fade_only_runs_between_rendered_slides() {
     run(&mut h, "view.slideshow", json!({"interval": 0.5, "fadeDuration": 0.4, "preparePreviews": false}));
     let mut fades = 0;
     let t0 = std::time::Instant::now();
-    while fades < 20 && t0.elapsed() < SETTLE {
+    while fades < 20 && t0.elapsed() < crate::headless::test_wait(SETTLE) {
         h.step();
         let f = play(&h).frame(h.time());
         if let Some(from) = f.from {
@@ -241,7 +241,7 @@ fn a_manual_slideshow_waits_for_the_arrow_keys() {
     assert_eq!(r["settings"]["manual"], true, "{r}");
     // once the first two slides are rendered, and far longer than the slide duration: the first
     // photo stays up
-    assert!(h.step_until(super::ui_settle_timeout(), |h| has_slide(h, photos[0]) && has_slide(h, photos[1])), "the slides are rendered");
+    assert!(h.step_until(SETTLE, |h| has_slide(h, photos[0]) && has_slide(h, photos[1])), "the slides are rendered");
     for _ in 0..120 {
         h.step();
     }
@@ -555,7 +555,7 @@ fn pan_and_zoom_moves_the_composed_strip_of_an_extreme_crop() {
         let tex = h.app.renderer.textures.get(&slot).unwrap();
         assert_eq!(tex.size, [1000, 700]);
         // where the photo is in the composed slide: every pixel that is not the red backdrop
-        let px = tex.pixels.as_ref().expect("the slide's pixels");
+        let px = tex.cpu_image().expect("the slide's pixels");
         let [w, rows] = px.size;
         let (mut x0, mut y0, mut x1, mut y1) = (w, rows, 0, 0);
         for y in 0..rows {
@@ -739,11 +739,24 @@ fn the_settings_page_does_not_move_when_the_slide_preview_finishes_rendering() {
 fn a_click_on_a_control_scrolled_out_of_the_settings_page_is_refused() {
     // A compact window leaves the lower controls of the Slideshow settings page outside the
     // scrolled page room, but they are still laid out and registered.
-    let mut h = grid_sized([1000.0, 560.0]);
+    let fixture = SyntheticLibrary::new("slideshow-clipped-control");
+    let mut h = Headless::new(fixture.app(), [1000.0, 560.0], 1.0);
+    let preview = h.app.session.active().expect("there is a photo for the real preview");
     run(&mut h, "view.slideshowOptions", json!({}));
-    assert!(h.settle(SETTLE), "the settings page settles");
-    let target = latest_widget_rect(&h, "check:settings.slideshowRandom").expect("the checkbox is registered");
-    let hit = crate::control::widget_hit(&h.app, "check:settings.slideshowRandom").expect("the checkbox has an egui hit owner");
+    let checkbox = "check:settings.slideshowRandom";
+    let ready = |h: &Headless| {
+        let renderer = &h.app.renderer;
+        renderer
+            .textures
+            .get(&Slot::SlidePreview)
+            .is_some_and(|texture| texture.photo == preview && Some(texture.key) == renderer.wanted(Slot::SlidePreview))
+            && !renderer.is_pending(Slot::SlidePreview)
+            && latest_widget_rect(h, checkbox).is_some()
+            && crate::control::widget_hit(&h.app, checkbox).is_some()
+    };
+    assert!(h.step_until(SETTLE, ready), "the preview and checkbox are laid out: {:?}", h.app.renderer.pending_slots());
+    let target = latest_widget_rect(&h, checkbox).expect("the checkbox is registered");
+    let hit = crate::control::widget_hit(&h.app, checkbox).expect("the checkbox has an egui hit owner");
     assert!(
         !crate::control::widget_target_visible(&h.view.ctx, Some(hit), target.center()),
         "the random-order checkbox is clipped out of the page: {target:?}"
@@ -769,7 +782,7 @@ fn a_photo_deleted_while_it_plays_does_not_stall_the_slideshow() {
     run(&mut h, "photo.delete", json!({"ids": [next.0]}));
     run(&mut h, "photo.deletePermanently", json!({"ids": [next.0]}));
     assert!(h.app.session.catalog.photo(next).is_none());
-    assert!(h.step_until(super::ui_settle_timeout(), |h| h.app.ui.slideshow.as_ref().is_some_and(|r| r.play.position().0 >= 3)), "it plays on");
+    assert!(h.step_until(SETTLE, |h| h.app.ui.slideshow.as_ref().is_some_and(|r| r.play.position().0 >= 3)), "it plays on");
     assert!(photos.len() > 3);
     h.settle(SETTLE);
 }
@@ -942,7 +955,7 @@ fn settings_shows_the_slide_layout_and_a_live_preview() {
         assert!(has(&h, w), "{w}");
     }
     // the preview is the composed slide, rendered off the UI thread
-    assert!(h.step_until(super::ui_settle_timeout(), |h| h.app.renderer.textures.get(&Slot::SlidePreview).is_some_and(|t| t.photo == first)));
+    assert!(h.step_until(SETTLE, |h| h.app.renderer.textures.get(&Slot::SlidePreview).is_some_and(|t| t.photo == first)));
     // a checkbox goes through slideshow.layout, and its controls appear (scrolled into view)
     reveal(&mut h, "check:settings.slideshowShadow");
     let r = h.request("ui.clickWidget", json!({"id": "check:settings.slideshowShadow"}), T);
@@ -953,7 +966,7 @@ fn settings_shows_the_slide_layout_and_a_live_preview() {
     // a changed layout renders the preview again (once it has settled)
     let before = h.app.renderer.textures.get(&Slot::SlidePreview).map(|t| t.key);
     run(&mut h, "slideshow.layout", json!({"margins": 0.2, "backdropColor": "#00ff00"}));
-    assert!(h.step_until(super::ui_settle_timeout(), |h| h.app.renderer.textures.get(&Slot::SlidePreview).map(|t| t.key) != before));
+    assert!(h.step_until(SETTLE, |h| h.app.renderer.textures.get(&Slot::SlidePreview).map(|t| t.key) != before));
     h.step();
     // (the preview is pinned above the page: in view already)
     reveal(&mut h, "slideshow:preview");
@@ -963,7 +976,7 @@ fn settings_shows_the_slide_layout_and_a_live_preview() {
         let rect = h.app.widgets.iter().find(|(id, _)| id == "slideshow:preview").map(|(_, r)| *r).unwrap();
         let img = h.paint();
         let c = painted(&img, (rect.left() + 3.0) as usize, (rect.center().y) as usize);
-        if (c[1] > 200 && c[0] < 60) || t0.elapsed() > T {
+        if (c[1] > 200 && c[0] < 60) || t0.elapsed() > crate::headless::test_wait(T) {
             break c;
         }
         h.step();
@@ -1141,7 +1154,7 @@ fn titles_survive_deleting_the_only_photo_and_need_photos_to_start() {
         if !seen.contains(&r.play.current()) {
             seen.push(r.play.current());
         }
-        assert!(t0.elapsed() < SETTLE, "the show plays on to its end: {seen:?}");
+        assert!(t0.elapsed() < crate::headless::test_wait(SETTLE), "the show plays on to its end: {seen:?}");
         h.step();
     }
     assert_eq!(seen, vec![Item::INTRO, Item::Photo(photos[0]), Item::ENDING], "intro, the (gone) photo, ending");
@@ -1373,4 +1386,106 @@ fn the_slide_preview_stays_in_view_while_the_templates_are_browsed() {
         assert!(preview.top() >= tabs.bottom(), "{size:?}: under the tab bar, not scrolled up behind it: {preview:?} {tabs:?}");
         assert!(preview.bottom() <= room.top() + 1.0, "{size:?}: above the page, not in it: {preview:?} {room:?}");
     }
+}
+
+/// Press the primary button at `at`, step a frame, release it, step a frame: a mouse's click, whose
+/// press and release reach the app in separate frames (the control channel's `ui.click` sends both
+/// in one).
+fn press_and_release(h: &mut Headless, at: egui::Pos2) {
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.events.extend([egui::Event::PointerMoved(at), button(true)]);
+    h.step();
+    h.events.push(button(false));
+    h.step();
+    for _ in 0..3 {
+        h.step();
+    }
+}
+
+/// The Intro title's text field with `typed` typed into it, Settings open on Slideshow.
+fn typing_in_the_intro_text(typed: &str) -> Headless {
+    let mut h = grid();
+    let first = h.app.session.visible_cloned()[0];
+    run(&mut h, "library.select", json!({"ids": [first.0]}));
+    run(&mut h, "slideshow.titles", json!({"intro": {"enabled": true, "content": "text"}, "ending": {"enabled": true, "content": "text"}}));
+    run(&mut h, "view.slideshowOptions", json!({}));
+    reveal(&mut h, "field:slideshowIntroText");
+    let r = h.request("ui.clickWidget", json!({"id": "field:slideshowIntroText"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    let r = h.request("ui.text", json!({"text": typed}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(!h.app.session.slide_titles.intro.text.contains(typed), "the title is saved when the edit ends, not as it is typed");
+    h
+}
+
+/// A click on another Settings tab (press and release in separate frames) keeps what was typed in a
+/// title's text box: the page switched on the release, the frame in which egui takes the focus away
+/// from the box, so the box was not drawn again to say its edit ended.
+#[test]
+fn a_click_on_another_settings_tab_keeps_the_text_typed_in_a_title_box() {
+    let mut h = typing_in_the_intro_text("Rome");
+    let tab = latest_widget_rect(&h, "button:settingsTab-general").expect("the General tab");
+    press_and_release(&mut h, tab.center());
+    assert!(latest_widget_rect(&h, "field:slideshowIntroText").is_none(), "the page is General's now");
+    assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::Settings { ref tab }) if tab == "general"), "{:?}", h.app.ui.dialog);
+    assert!(latest_widget_rect(&h, "check:settings.autoAdvance").is_some(), "General's page is drawn");
+    assert!(h.app.session.slide_titles.intro.text.contains("Rome"), "the typed title was dropped: {:?}", h.app.session.slide_titles.intro.text);
+    h.settle(SETTLE);
+}
+
+/// A click inside the box goes on editing: nothing is saved yet.
+#[test]
+fn a_click_in_the_title_box_being_edited_keeps_editing() {
+    let mut h = typing_in_the_intro_text("Rome");
+    let field = latest_widget_rect(&h, "field:slideshowIntroText").expect("the field");
+    press_and_release(&mut h, field.center());
+    assert!(crate::text_field::focused(&h.view.ctx, "field:slideshowIntroText"), "still being edited");
+    assert!(!h.app.session.slide_titles.intro.text.contains("Rome"), "not saved before the edit ends");
+    h.settle(SETTLE);
+}
+
+/// A click that only moves the focus to another box of the page saves the first box's edit, and the
+/// second box is being edited.
+#[test]
+fn a_click_in_another_box_of_the_page_saves_the_first_and_edits_the_second() {
+    let mut h = typing_in_the_intro_text("Rome");
+    reveal(&mut h, "field:slideshowEndingText");
+    let second = latest_widget_rect(&h, "field:slideshowEndingText").expect("the ending's field");
+    press_and_release(&mut h, second.center());
+    assert!(h.app.session.slide_titles.intro.text.contains("Rome"), "{:?}", h.app.session.slide_titles.intro.text);
+    assert!(crate::text_field::focused(&h.view.ctx, "field:slideshowEndingText"), "the second box has the focus");
+    h.settle(SETTLE);
+}
+
+/// Text 2 is being edited and Remove is clicked on Text 1: the settings page returns before Text 2's
+/// box is drawn again, and the overlay it was typed for is now at index 0. The text typed is saved
+/// first, while the indices are right, not sent for the old list afterwards (it would go onto
+/// another overlay and bring the removed one back).
+#[test]
+fn removing_an_overlay_above_the_one_being_edited_saves_the_edit_first() {
+    let mut h = grid();
+    let first = h.app.session.visible_cloned()[0];
+    run(&mut h, "library.select", json!({"ids": [first.0]}));
+    run(&mut h, "view.slideshowOptions", json!({}));
+    run(&mut h, "slideshow.overlays", json!({"texts": [{"text": "{title}"}, {"text": "{iso}"}]}));
+    h.step();
+    h.step();
+    reveal(&mut h, "field:slideshowText1");
+    let r = h.request("ui.clickWidget", json!({"id": "field:slideshowText1"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    let r = h.request("ui.text", json!({"text": "x"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+    reveal(&mut h, "button:slideshowText0Remove");
+    let r = h.request("ui.clickWidget", json!({"id": "button:slideshowText0Remove"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    for _ in 0..4 {
+        h.step();
+    }
+    let texts: Vec<String> = h.app.session.slide_overlays.texts.iter().map(|t| t.text.clone()).collect();
+    assert!(texts.len() == 1 && texts[0].contains('x') && texts[0].contains("{iso}"), "the text typed in Text 2 was lost: {texts:?}");
 }

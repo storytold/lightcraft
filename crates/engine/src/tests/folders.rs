@@ -264,6 +264,27 @@ fn following_a_folder_reads_both_spellings_the_same_way() {
 }
 
 #[test]
+fn a_folder_criterion_of_the_filter_follows_the_folder_when_it_moves() {
+    // the standalone `folder` criterion, not the library folder: the photos moved with it must keep matching
+    let mut s = Session::new();
+    s.filter.folder = Some("/a/b/sub".into());
+    crate::cmd::browse::follow_folder(&mut s, "/a/b", "/a/c");
+    same_folder(s.filter.folder.as_deref(), "/a/c/sub", "the folder criterion follows its folder");
+    s.filter.folder = Some("/a/b".into());
+    crate::cmd::browse::follow_folder(&mut s, "/a/b", "/a/c");
+    same_folder(s.filter.folder.as_deref(), "/a/c", "the moved folder itself is followed too");
+    // other folders are left alone, a sibling sharing only a name prefix among them
+    for other in ["/elsewhere/b", "/a/bc/sub"] {
+        let mut s = Session::new();
+        s.filter.folder = Some(other.into());
+        s.filter.library_folder = Some("/elsewhere/lib".into());
+        crate::cmd::browse::follow_folder(&mut s, "/a/b", "/a/c");
+        assert_eq!(s.filter.folder.as_deref(), Some(other), "{other} is left alone");
+        assert_eq!(s.filter.library_folder.as_deref(), Some("/elsewhere/lib"), "a library folder outside the move is left alone");
+    }
+}
+
+#[test]
 fn following_a_folder_keeps_the_case_of_the_subfolder_names() {
     // Windows compares folders in lower case; the name the user sees must not change with it
     let mut s = Session::new();
@@ -665,6 +686,49 @@ fn a_name_taken_in_the_destination_refuses_the_move_and_overwrites_nothing() {
     assert_eq!(std::fs::read_to_string(dir.path("out/b.jpg")).unwrap(), "OTHER");
     assert!(dir.0.join("in/a.jpg").is_file() && !dir.0.join("out/a.jpg").exists(), "all or nothing");
     assert_eq!(file_of(&s, a), dir.path("in/a.jpg"));
+}
+
+/// #4415: a library-wide move that clashes on thousands of names says so in a few words. Each
+/// name is listed once, the first five of them with a count of the rest, and a name two of the
+/// photos would both take is told apart from one already in the folder.
+#[test]
+fn a_move_that_clashes_on_many_names_lists_a_few_once() {
+    let dir = Scratch::new("move-many-clashes");
+    let mut s = Session::new();
+    let mut ids = Vec::new();
+    // Eight names already in the destination, and one name in three source folders.
+    std::fs::create_dir_all(dir.0.join("out")).unwrap();
+    std::fs::create_dir_all(dir.0.join("in")).unwrap();
+    for i in 0..8 {
+        ids.push(add_file(&mut s, &dir.path(&format!("in/taken{i}.jpg")), "A").0);
+        std::fs::write(dir.path(&format!("out/taken{i}.jpg")), "OTHER").unwrap();
+    }
+    for f in ["x", "y", "z"] {
+        std::fs::create_dir_all(dir.0.join(f)).unwrap();
+        ids.push(add_file(&mut s, &dir.path(&format!("{f}/same.jpg")), "S").0);
+    }
+    let free = add_file(&mut s, &dir.path("in/free.jpg"), "F");
+    ids.push(free.0);
+    let e = s.execute("photo.moveToFolder", &json!({"ids": ids, "folder": dir.path("out")})).unwrap_err().to_string();
+    // Five names in the whole message (after CodeRabbit's review), the four others counted.
+    assert!(e.contains("taken0.jpg, taken1.jpg, taken2.jpg, taken3.jpg, taken4.jpg already in"), "{e}");
+    assert!(e.contains("; 4 more names clash: nothing was moved"), "{e}");
+    assert!(!e.contains("taken5.jpg") && !e.contains("same.jpg"), "{e}");
+    assert_eq!(file_of(&s, free), dir.path("in/free.jpg"), "all or nothing");
+    // Only photos that share a name: no "already in".
+    let e = s.execute("photo.moveToFolder", &json!({"ids": &ids[8..11], "folder": dir.path("out")})).unwrap_err().to_string();
+    assert!(e.contains("same.jpg would be moved there by more than one photo: nothing was moved"), "{e}");
+    assert!(!e.contains("already in"), "{e}");
+    // One name in two cases, once already in the folder and twice among the photos: listed once.
+    for (f, name) in [("p", "A.jpg"), ("q", "a.jpg"), ("r", "a.jpg")] {
+        std::fs::create_dir_all(dir.0.join(f)).unwrap();
+        let id = add_file(&mut s, &dir.path(&format!("{f}/{name}")), f);
+        ids.push(id.0);
+    }
+    std::fs::write(dir.path("out/A.jpg"), "OTHER").unwrap();
+    let e = s.execute("photo.moveToFolder", &json!({"ids": &ids[ids.len() - 3..], "folder": dir.path("out")})).unwrap_err().to_string();
+    assert_eq!(e.to_lowercase().matches("a.jpg").count(), 1, "{e}");
+    assert!(e.contains("A.jpg already in") && !e.contains("more than one photo"), "{e}");
 }
 
 #[test]

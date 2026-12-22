@@ -3,7 +3,7 @@ name = "lightcraft-wincolor"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "LightCraft wincolor (L0): the colour profile Windows assigns to the monitor showing a window. One of the two crates allowed `unsafe` (Win32 calls)."
+description = "LightCraft wincolor (L0): the colour profile Windows assigns to the monitor showing a window, and the identity of an open file. One of the two crates allowed `unsafe` (Win32 calls)."
 
 # The workspace lints: they deny `unsafe_code` (deny, not forbid), which the `win32` module in
 # src/lib.rs allows for its Win32 calls; every other crate root has `#![forbid(unsafe_code)]`. See
@@ -17,6 +17,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Graphics_Gdi",
     "Win32_UI_ColorSystem",
     "Win32_Devices_Display",
+    "Win32_Storage_FileSystem",
 ] }
 
 [dev-dependencies]

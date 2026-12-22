@@ -669,7 +669,7 @@ fn pick_actual_egui_sizing_press_real_release_no_replay_then_fresh_positive() {
 fn pick_actual_frozen_native_focus_order_with_only_pick_insertion() {
     for compare in [false, true] {
         let mut r = Review::new(compare);
-        // Tab visits the right-hand group first (it is shown first), then the view buttons and Sort, then the three
+        // Tab visits the right-hand group first (it is shown first), then Second Window, the view buttons and Sort, then the three
         // flags, Copy and the gear. The thumbnail slider and the zoom menus are framework stops too.
         let native: Vec<&str> = if compare {
             vec![
@@ -678,16 +678,29 @@ fn pick_actual_frozen_native_focus_order_with_only_pick_insertion() {
                 "icon:filmstrip",
                 "dropdown:zoom",
                 "dropdown:clickZoom",
+                "icon:secondWindow",
                 "icon:photoGrid",
                 "icon:squareGrid",
                 "icon:detail",
                 "icon:compare",
                 "icon:survey",
                 "icon:people",
+                "icon:map",
                 "icon:sort",
             ]
         } else {
-            vec!["slider:thumbSize", "icon:photoGrid", "icon:squareGrid", "icon:detail", "icon:compare", "icon:survey", "icon:people", "icon:sort"]
+            vec![
+                "slider:thumbSize",
+                "icon:secondWindow",
+                "icon:photoGrid",
+                "icon:squareGrid",
+                "icon:detail",
+                "icon:compare",
+                "icon:survey",
+                "icon:people",
+                "icon:map",
+                "icon:sort",
+            ]
         };
         // The rating pill's stars are one framework stop (the focused star) between Sort and the flags.
         let mut expected = native.clone();
