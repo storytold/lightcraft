@@ -6,7 +6,7 @@
 //! AI shapes (Sky, Subject, Background, People) use the segmentation [`Mattes`] the source carries
 //! (DNG semantic masks, e.g. iPhone ProRAW's) when it has a matching one, else a heuristic.
 
-use lightcraft_develop::{BrushStroke, LocalAdjustments, Mask, MaskOp, MaskShape, SegMask};
+use lightcraft_develop::{BrushStroke, LocalAdjustments, Mask, MaskComponent, MaskOp, MaskShape, SegMask};
 use lightcraft_geom::{Orientation, Point};
 use lightcraft_raster::{Image, Plane, Rgb32f};
 use std::sync::{Arc, Weak};
@@ -279,13 +279,111 @@ fn reads(m: &Mask) -> (bool, bool) {
     (image, exposure)
 }
 
-/// Feeds `Debug` output to a hasher without building the string.
-struct HashWrite<'a, H: std::hash::Hasher>(&'a mut H);
+/// Hashes a float by its bits (distinct values, signed zeros and NaN payloads hash apart).
+fn hash_f64(v: f64, h: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    v.to_bits().hash(h);
+}
 
-impl<H: std::hash::Hasher> std::fmt::Write for HashWrite<'_, H> {
-    fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        self.0.write(s.as_bytes());
-        Ok(())
+fn hash_points(points: &[Point], h: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    points.len().hash(h);
+    for p in points {
+        let Point { x, y } = *p;
+        hash_f64(x, h);
+        hash_f64(y, h);
+    }
+}
+
+/// Hashes a stored segmentation: its grid size, bytes (as bytes, not through `Debug`), covered
+/// rectangle and snapshot reference.
+fn hash_seg(s: &SegMask, h: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    let SegMask { side, data, rect, grid } = s;
+    side.hash(h);
+    data.hash(h);
+    rect.is_some().hash(h);
+    for v in rect.iter().flatten() {
+        hash_f64(*v, h);
+    }
+    grid.hash(h);
+}
+
+fn hash_segs(seg: &Option<SegMask>, detail: &[SegMask], h: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    seg.is_some().hash(h);
+    if let Some(s) = seg {
+        hash_seg(s, h);
+    }
+    detail.len().hash(h);
+    for d in detail {
+        hash_seg(d, h);
+    }
+}
+
+/// Hashes everything of a shape (every field of every variant: a new one fails to compile here
+/// until it is decided whether the alpha reads it).
+fn hash_shape(shape: &MaskShape, h: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    std::mem::discriminant(shape).hash(h);
+    match shape {
+        MaskShape::Brush { strokes } => {
+            strokes.len().hash(h);
+            for s in strokes {
+                let BrushStroke { points, size, feather, flow, density, erase, auto_mask, pressure } = s;
+                hash_points(points, h);
+                for v in [size, feather, flow, density] {
+                    hash_f64(*v, h);
+                }
+                (erase, auto_mask).hash(h);
+                pressure.len().hash(h);
+                for p in pressure {
+                    p.to_bits().hash(h);
+                }
+            }
+        }
+        MaskShape::Linear { start, end } => hash_points(&[*start, *end], h),
+        MaskShape::Radial { center, rx, ry, angle, feather, invert } => {
+            hash_points(&[*center], h);
+            for v in [rx, ry, angle, feather] {
+                hash_f64(*v, h);
+            }
+            invert.hash(h);
+        }
+        MaskShape::ColorRange { samples, refine } => {
+            samples.len().hash(h);
+            for v in samples.iter().flatten() {
+                hash_f64(*v, h);
+            }
+            hash_f64(*refine, h);
+        }
+        MaskShape::LuminanceRange { lo, hi, lo_feather, hi_feather } => {
+            for v in [lo, hi, lo_feather, hi_feather] {
+                hash_f64(*v, h);
+            }
+        }
+        MaskShape::DepthRange { lo, hi, feather } => {
+            for v in [lo, hi, feather] {
+                hash_f64(*v, h);
+            }
+        }
+        MaskShape::Subject | MaskShape::Sky | MaskShape::Background => {}
+        MaskShape::Object { hint, exclude, seg, detail, edge } => {
+            hash_points(hint, h);
+            hash_points(exclude, h);
+            hash_segs(seg, detail, h);
+            hash_f64(*edge, h);
+        }
+        MaskShape::Prompt { text, seg, detail, edge } => {
+            text.hash(h);
+            hash_segs(seg, detail, h);
+            hash_f64(*edge, h);
+        }
+        MaskShape::People { person, parts } => {
+            person.hash(h);
+            parts.hash(h);
+        }
+        MaskShape::Landscape { class } => class.hash(h),
     }
 }
 
@@ -293,21 +391,26 @@ impl<H: std::hash::Hasher> std::fmt::Write for HashWrite<'_, H> {
 /// [`evaluate_one`] reads — its components, Refine Edges, Invert and Amount, the frame its
 /// coordinates are on ([`Mask::on_photo`]: on the photo before the warp, or an old mask's corrected
 /// frame), the render's frame, and the image and exposure for the masks that read them ([`reads`]).
-/// Not its other sliders, its components' names, its name or id.
+/// Not its other sliders, its components' names, its name or id. The definition is hashed
+/// field by field (floats by their bits, a stored segmentation's text as bytes), not through
+/// `Debug`, so the cost of a key does not grow with formatting the strokes and grids.
 pub fn alpha_key(m: &Mask, keys: AlphaKeys, ev: f32) -> u64 {
-    use std::fmt::Write;
     use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher, Hash, Hasher};
+    // (a field added to `Mask` or `MaskComponent` fails to compile here until it is decided
+    // whether the alpha reads it)
+    let Mask { id: _, name: _, visible: _, invert, components, adjust, refine, on_photo } = m;
     let (image, exposure) = reads(m);
     let mut h = BuildHasherDefault::<DefaultHasher>::default().build_hasher();
     keys.geo.hash(&mut h);
     image.then_some(keys.image).hash(&mut h);
     exposure.then_some(ev.to_bits()).hash(&mut h);
-    (m.refine.to_bits(), m.invert, m.adjust.amount.to_bits(), m.on_photo).hash(&mut h);
-    // each component's op, invert and shape, as `evaluate_one` reads them (not its name); `Debug`
-    // of an f64 round-trips, so distinct definitions write distinct text
-    m.components.len().hash(&mut h);
-    for c in &m.components {
-        let _ = write!(HashWrite(&mut h), "{:?}", (c.op, c.invert, &c.shape));
+    (refine.to_bits(), invert, adjust.amount.to_bits(), on_photo).hash(&mut h);
+    // each component's op, invert and shape, as `evaluate_one` reads them (not its name)
+    components.len().hash(&mut h);
+    for c in components {
+        let MaskComponent { name: _, op, invert, shape } = c;
+        (std::mem::discriminant(op), invert).hash(&mut h);
+        hash_shape(shape, &mut h);
     }
     h.finish()
 }
@@ -1131,14 +1234,39 @@ fn guided_coeffs(guide: &Plane, p: &Plane, sigma: f32, eps: f32, with_edge: bool
     let mut a = Plane::new(p.width, p.height);
     let mut b = Plane::new(p.width, p.height);
     let mut edge = Plane::new(if with_edge { p.width } else { 0 }, if with_edge { p.height } else { 0 });
-    for i in 0..p.data.len() {
-        let var = (cii.data[i] - mi.data[i] * mi.data[i]).max(0.0);
-        let k = (cip.data[i] - mi.data[i] * mp.data[i]) / (var + eps);
-        a.data[i] = k;
-        b.data[i] = mp.data[i] - k * mi.data[i];
-        if let Some(e) = edge.data.get_mut(i) {
-            *e = var / (var + eps);
+    let w = p.width;
+    fn rows(q: &Plane, y: usize, n: usize) -> Option<&[f32]> {
+        q.data.get(y * q.width..y * q.width + n)
+    }
+    for_rows(&mut a.data, w, |y, row| {
+        let (Some(cii), Some(mi), Some(cip), Some(mp)) =
+            (rows(&cii, y, row.len()), rows(&mi, y, row.len()), rows(&cip, y, row.len()), rows(&mp, y, row.len()))
+        else {
+            return;
+        };
+        for ((((k, cii), mi), cip), mp) in row.iter_mut().zip(cii).zip(mi).zip(cip).zip(mp) {
+            let var = (cii - mi * mi).max(0.0);
+            *k = (cip - mi * mp) / (var + eps);
         }
+    });
+    for_rows(&mut b.data, w, |y, row| {
+        let (Some(a), Some(mi), Some(mp)) = (rows(&a, y, row.len()), rows(&mi, y, row.len()), rows(&mp, y, row.len())) else {
+            return;
+        };
+        for (((v, k), mi), mp) in row.iter_mut().zip(a).zip(mi).zip(mp) {
+            *v = mp - k * mi;
+        }
+    });
+    if with_edge {
+        for_rows(&mut edge.data, w, |y, row| {
+            let (Some(cii), Some(mi)) = (rows(&cii, y, row.len()), rows(&mi, y, row.len())) else {
+                return;
+            };
+            for ((e, cii), mi) in row.iter_mut().zip(cii).zip(mi) {
+                let var = (cii - mi * mi).max(0.0);
+                *e = var / (var + eps);
+            }
+        });
     }
     Guided { a: gaussian(&a, sigma), b: gaussian(&b, sigma), mean: mp, edge: with_edge.then(|| gaussian(&edge, sigma)) }
 }
@@ -1148,9 +1276,16 @@ fn guided_coeffs(guide: &Plane, p: &Plane, sigma: f32, eps: f32, with_edge: bool
 pub fn guided_cross(guide: &Plane, p: &Plane, sigma: f32, eps: f32) -> Plane {
     let g = guided_coeffs(guide, p, sigma, eps, false);
     let mut q = Plane::new(p.width, p.height);
-    for i in 0..q.data.len() {
-        q.data[i] = (g.a.data[i] * guide.data[i] + g.b.data[i]).clamp(0.0, 1.0);
-    }
+    let w = q.width;
+    for_rows(&mut q.data, w, |y, row| {
+        let n = row.len();
+        let (Some(a), Some(b), Some(gd)) = (g.a.data.get(y * w..y * w + n), g.b.data.get(y * w..y * w + n), guide.data.get(y * w..y * w + n)) else {
+            return;
+        };
+        for (((v, a), b), gd) in row.iter_mut().zip(a).zip(b).zip(gd) {
+            *v = (a * gd + b).clamp(0.0, 1.0);
+        }
+    });
     q
 }
 
