@@ -449,7 +449,12 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
         match started {
             Ok(run) => {
                 let label = if task.browse { "Reading folder" } else { "Importing" };
-                task.guard = Some(app.session.activity.start("import", label, lightcraft_engine::activity::Cancel::Flag(run.cancel.clone())));
+                let guard = app.session.activity.start("import", label, lightcraft_engine::activity::Cancel::Flag(run.cancel.clone()));
+                if task.auto {
+                    // the watched folder started it, not the person: it does not keep the Mac awake
+                    guard.set_automatic();
+                }
+                task.guard = Some(guard);
                 task.run = Some(run);
             }
             Err(e) => {

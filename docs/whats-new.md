@@ -1065,6 +1065,11 @@
   process 5: new photos (and Reset) get it, photos you already edited keep their look until you choose Photo ▸ Update
   to Current Process. See [process versions](process-versions.md).
 
+### On macOS, a long job keeps the Mac awake
+- While an export, import, preview build, merge or other job you started is running, the Mac no longer goes to sleep
+  on its own and macOS no longer slows the app down when its window is hidden or minimized. Both end as soon as the
+  last job finishes or is canceled.
+
 ### A synchronize canceled at the very end says it finished
 - Canceling Synchronize Folder when it had already handed over its last piece of work still showed "Stopped · Imported N",
   although every photo had come in. "Stopped" now appears only when something was left undone; a Cancel that
