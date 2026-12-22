@@ -228,6 +228,68 @@ fn a_narrow_window_with_three_panels_open_tabs_the_inner_one_instead_of_overlapp
     assert!(tools.zip(presets).is_some_and(|(tools, presets)| apart(tools, presets)), "{tools:?} {presets:?}");
 }
 
+/// While a narrow window shows Presets as a tab of Tools' column, a command that opens or reveals one of the two
+/// brings its tab to the front (#5600); a panel opened in a wide window does not choose the tab of a narrow one.
+#[test]
+fn a_command_brings_its_panel_to_the_front_of_the_merged_columns() {
+    use crate::docking::{Panel, column_rect, columns};
+    use craft::behavior::dock::DockEdge;
+    let mut h = demo([1400.0, 900.0], json!({"view": "detail", "right": "edit", "leftPanel": true}));
+    let run = |h: &mut Headless, command: &str| {
+        h.app.run(command, json!({})).unwrap();
+        h.settle(SETTLE);
+    };
+    let resize = |h: &mut Headless, width: f32| {
+        h.request("ui.resize", json!({"width": width, "height": 800.0}), T);
+        h.settle(SETTLE);
+    };
+    let end_columns =
+        |h: &Headless| columns(h.app.ui.docking.as_ref().unwrap(), DockEdge::End).into_iter().map(|(_, groups)| groups).collect::<Vec<_>>();
+    let own_columns = vec![vec![vec![Panel::Tools]], vec![vec![Panel::Presets]]];
+    // Presets drawn without a column of its own: a tab of Tools' column
+    let merged =
+        |h: &Headless| h.app.ui.presets && column_rect(&h.view.ctx, Panel::Tools).is_some() && column_rect(&h.view.ctx, Panel::Presets).is_none();
+    // (the Tools body draws only while its tab is in front)
+    let tools_drawn = |h: &Headless| h.app.widgets.iter().any(|(id, _)| id == "panel:right_panel");
+    run(&mut h, "panel.presets");
+    assert!(!merged(&h) && tools_drawn(&h), "the wide window has room for both columns");
+    // the three panels at their least widths (200, 250, 250) and the photo at its own (360) need more than this
+    let narrow = 1000.0;
+    resize(&mut h, narrow);
+    assert!(merged(&h), "the narrow window merges the columns");
+    assert!(tools_drawn(&h), "Presets, opened in the wide window, does not come in front in the narrow one");
+    run(&mut h, "panel.presets");
+    assert!(!h.app.ui.presets);
+    run(&mut h, "panel.presets");
+    assert!(merged(&h));
+    assert!(!tools_drawn(&h), "Presets, opened by its command, is in front of Tools");
+    run(&mut h, "section.light");
+    assert!(merged(&h) && tools_drawn(&h), "the section's command brings Tools back in front");
+    // a screenshot drawn before the window's next pass does not use the reveal up
+    run(&mut h, "panel.presets");
+    h.app.run("panel.presets", json!({})).unwrap();
+    let ctx = h.view.ctx.clone();
+    h.app.headless_screenshot(&ctx, false);
+    h.settle(SETTLE);
+    assert!(merged(&h) && !tools_drawn(&h), "Presets is in front in the window too");
+    run(&mut h, "section.light");
+    assert!(merged(&h) && tools_drawn(&h));
+    assert_eq!(end_columns(&h), own_columns, "the saved layout is not changed");
+    resize(&mut h, 1400.0);
+    assert!(!merged(&h));
+    resize(&mut h, narrow);
+    assert!(merged(&h) && tools_drawn(&h), "Tools is still in front");
+    // opened and closed again before the dock draws, Presets is not kept for the next time the columns merge
+    run(&mut h, "panel.presets");
+    h.app.run("panel.presets", json!({})).unwrap();
+    run(&mut h, "panel.presets");
+    assert!(!h.app.ui.presets);
+    resize(&mut h, 1400.0);
+    run(&mut h, "panel.presets");
+    resize(&mut h, narrow);
+    assert!(merged(&h) && tools_drawn(&h), "Tools is in front, as it was when Presets closed");
+}
+
 /// The left sidebar's Albums, Local, By Date and Keywords headers fold their sections; the choice
 /// is part of the saved UI state.
 #[test]

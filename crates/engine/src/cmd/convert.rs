@@ -597,21 +597,24 @@ fn edit_copy(s: &mut Session, p: &Value, id: lightcraft_catalog::PhotoId, opts: 
         // the render is the same bytes as a copy the library already has (the last one was never changed): that copy
         // is the one to open, and the file just written is an orphan nobody would ever see (#3617), unless import
         // restored a trashed copy by relinking it to this very file
-        let existing = r["restored"]
+        let found = r["restored"]
             .get(0)
             .and_then(Value::as_u64)
             .or_else(|| r["duplicates"].get(0).and_then(|d| d["existing"].as_u64()))
             .and_then(|i| s.catalog.photo(lightcraft_catalog::PhotoId(i)))
             .filter(|p| !p.deleted)
             .and_then(|p| match &p.source {
-                // only a copy this command could have made (next to the original, named `<name>-Edit…`: same bytes
-                // alone don't make another photo this one's copy) and whose file is still there
-                Source::File { path } if is_edit_copy_name(&ph.file_name, &dir, path) && Path::new(path).is_file() => Some((p.id.0, path.clone())),
+                Source::File { path } if Path::new(path).is_file() => Some((p.id.0, path.clone())),
                 _ => None,
             });
-        if existing.as_ref().is_none_or(|(_, path)| *path != out) {
+        // that photo's file can be the render itself, whatever the spelling of its path (#6158): then it must stay
+        let is_render = found.as_ref().is_some_and(|(_, path)| *path == out || (crate::export::Disk::native().same_file)(path, &out));
+        if !is_render {
             let _ = std::fs::remove_file(&out);
         }
+        // else only a copy this command could have made (next to the original, named `<name>-Edit…`): same bytes alone
+        // don't make another photo this one's copy
+        let existing = found.filter(|(_, path)| is_render || is_edit_copy_name(&ph.file_name, &dir, path));
         return match existing {
             Some((copy, path)) => {
                 // as for a new copy, it ends on top of the original's stack and the stack is open, so both show: a restored
