@@ -108,11 +108,10 @@ pub fn file_name(model: &str) -> String {
 
 /// Read and validate a profile file.
 pub fn load(path: &Path) -> Result<CameraProfile, String> {
-    let size = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?.len();
-    if size > MAX_FILE {
-        return Err(format!("{}: {size} bytes is too large for a camera profile", path.display()));
-    }
-    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let bytes = crate::read_file::read_regular(path, MAX_FILE).map_err(|e| match e.kind() {
+        std::io::ErrorKind::InvalidData => format!("{}: too large for a camera profile ({e})", path.display()),
+        _ => format!("{}: {e}", path.display()),
+    })?;
     parse(&bytes, &path.display().to_string())
 }
 
@@ -458,6 +457,17 @@ impl Pool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn load_refuses_what_is_not_a_regular_file_or_is_too_big() {
+        let dir = std::env::temp_dir().join(format!("lc-camera-load-bound-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(load(&dir).is_err());
+        let big = dir.join("big.json");
+        std::fs::File::create(&big).unwrap().set_len(MAX_FILE + 1).unwrap();
+        assert!(load(&big).unwrap_err().contains("too large"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     fn profile() -> CameraProfile {
         let table = HsvTable { hue_divisions: 4, sat_divisions: 2, val_divisions: 1, data: vec![[5.0, 1.2, 1.0]; 8], srgb_value: false };
