@@ -443,3 +443,15 @@ fn an_upgrade_the_user_stopped_stays_stopped_until_asked_for() {
     s.close_library().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Given a run that left photos as they are, when the job is pumped while idle, then the answer (made on every frame)
+/// says only that nothing is running: the run's list of photos is not made again for it.
+#[test]
+fn an_idle_pump_does_not_repeat_the_last_runs_list() {
+    let dir = temp_dir("idle-pump");
+    let mut s = older_library(&dir, 2);
+    std::fs::remove_file(dir.join("000.png")).unwrap();
+    assert_eq!(counts(&run(&mut s)).2, 1);
+    assert_eq!(s.execute("contentHashes.pump", &json!({})).unwrap(), json!({"active": false, "running": null}));
+    let _ = std::fs::remove_dir_all(&dir);
+}

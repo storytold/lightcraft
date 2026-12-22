@@ -645,9 +645,15 @@ fn step(s: &mut Session, pace: Pace) -> bool {
     true
 }
 
-fn status(s: &Session) -> Value {
+/// `ended`: this call is the one that ended a run, and says what it did. Every other says only whether one is
+/// running: this answer is made on every frame, and a run's list of photos can be long.
+fn status(s: &Session, ended: bool) -> Value {
     let running = s.content_hashes.job.as_ref().map(|j| json!({"done": j.summary.done, "total": j.summary.total, "upgraded": j.summary.upgraded}));
-    json!({"active": running.is_some(), "running": running, "last": s.content_hashes.last.as_ref().map(Summary::json)})
+    let mut status = json!({"active": running.is_some(), "running": running});
+    if ended && let Some(last) = &s.content_hashes.last {
+        status["last"] = last.json();
+    }
+    status
 }
 
 fn threads(s: &Session) -> usize {
@@ -664,6 +670,7 @@ pub(crate) fn pump(s: &mut Session, p: &Value) -> Result<Value> {
     follow_library(s);
     let pace = Pace::parse(p.get("pace").and_then(Value::as_str));
     s.content_hashes.pace = pace;
+    let was_running = s.content_hashes.job.is_some();
     if !step(s, pace) && !s.content_hashes.auto_checked {
         // once per library opening: start by itself when photos are left on the older hash
         s.content_hashes.auto_checked = true;
@@ -676,7 +683,8 @@ pub(crate) fn pump(s: &mut Session, p: &Value) -> Result<Value> {
             log::warn!("{e}");
         }
     }
-    Ok(status(s))
+    let ended = was_running && s.content_hashes.job.is_none();
+    Ok(status(s, ended))
 }
 
 /// `library.upgradeContentHashes {wait?, ids?}`.
