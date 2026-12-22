@@ -850,6 +850,14 @@ pub(crate) fn resolve_alias<'a>(name: &'a str, args: &Value) -> Result<(&'a str,
     }
 }
 
+/// Whether the backend's `develop.merge` takes slider values with the settings.
+fn merge_takes_values(b: &mut dyn Backend) -> Result<bool, String> {
+    let commands = b.call("engine.commands", json!({}))?;
+    Ok(commands
+        .as_array()
+        .is_some_and(|c| c.iter().any(|c| c["id"] == "develop.merge" && c["params"].as_str().is_some_and(|p| p.contains("values?")))))
+}
+
 /// Run one tool.
 pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
     let (name, args) = match resolve_alias(name, args) {
@@ -989,6 +997,13 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
                     (_, Some(st)) => {
                         let mut p = json!({"settings": st});
                         if let Some(v) = values {
+                            // an older app connected to would drop `values` and report success
+                            if !merge_takes_values(b)? {
+                                return Err(
+                                    "the connected app is older and would ignore `values` next to `settings`: update it, or send them in two calls"
+                                        .to_string(),
+                                );
+                            }
                             p["values"] = v.clone();
                         }
                         if let Some(l) = args.get("label") {

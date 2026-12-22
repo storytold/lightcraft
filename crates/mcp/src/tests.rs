@@ -587,6 +587,33 @@ fn set_develop_is_one_change_or_none() {
     assert_eq!(light(&b), edited, "one undo step");
 }
 
+/// An app from before `develop.merge` took `values` would apply only the settings, so nothing is sent to it.
+#[test]
+fn set_develop_refuses_both_parts_for_an_app_that_would_drop_the_values() {
+    struct Older(Headless);
+    impl Backend for Older {
+        fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+            let mut r = self.0.call(method, params)?;
+            if method == "engine.commands" {
+                r.as_array_mut().into_iter().flatten().for_each(|c| c["params"] = json!("{settings, label?}"));
+            }
+            Ok(r)
+        }
+        fn has_ui(&self) -> bool {
+            false
+        }
+        fn describe(&self) -> String {
+            "older".into()
+        }
+    }
+    let mut b = Older(Headless::demo());
+    let first = b.0.session.visible_cloned()[0];
+    let before = b.0.session.develop_of(first).unwrap().light.contrast;
+    let r = call_tool(&mut b, "set_develop", &json!({"id": first.0, "values": {"light.exposure": 1.25}, "settings": {"light": {"contrast": 20}}}));
+    assert!(r.is_error, "{r:?}");
+    assert_eq!(b.0.session.develop_of(first).unwrap().light.contrast, before);
+}
+
 #[test]
 fn crop_needs_a_rect_angle_or_reset() {
     let mut b = Headless::demo();

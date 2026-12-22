@@ -658,7 +658,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let info = s.source_info(id);
                 let before = s.develop_of(id).unwrap_or_default();
                 // slider values given with the settings are set first: checked together, written once (#5727)
-                let vals = if p.get("values").is_some() { control_values(p, "develop.merge")? } else { Vec::new() };
+                let vals = if p.get("values").is_some_and(|v| !v.is_null()) { control_values(p, "develop.merge")? } else { Vec::new() };
                 let mut base = (*before).clone();
                 if !vals.is_empty() {
                     apply_values(&vals, &mut base, &info, crop_dims(s, id));
@@ -672,7 +672,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 // (Auto keeps its mode and reads them back); a partial that names Auto, or brings it, is the photo's own
                 // Auto, worked out by the commit
                 let numbers_only = partial.get("wb").and_then(Value::as_object).is_some_and(|w| !w.contains_key("mode"));
-                if numbers_only && base.wb.mode == WbMode::Auto && super::converts_alike(&base, &d) {
+                if numbers_only && base.wb.mode == WbMode::Auto && super::converts_alike(&before, &d) {
                     s.set_develop_with_wb_numbers(id, d, &label)?;
                 } else {
                     s.set_develop(id, d, &label)?;
