@@ -261,6 +261,18 @@ fn same_auto(a: &DevelopSettings, b: &DevelopSettings) -> bool {
     a.wb == b.wb && crate::cmd::converts_alike(a, b) && a.profile == b.profile && a.removes_hot_pixels() == b.removes_hot_pixels()
 }
 
+/// Presets append masks. The photo's existing selections never go to the model.
+pub(crate) fn added_ai_selections(current: &DevelopSettings, proposed: &DevelopSettings) -> usize {
+    use lightcraft_develop::MaskShape;
+    proposed
+        .masks
+        .iter()
+        .skip(current.masks.len())
+        .flat_map(|m| &m.components)
+        .filter(|c| matches!(c.shape, MaskShape::Prompt { .. } | MaskShape::Object { .. }))
+        .count()
+}
+
 impl Session {
     /// The settings after applying `preset` to photo `id` at `amount`: [`Session::preset_composed`], and
     /// for a photo on Auto that the preset converts differently, the Auto white balance of that positive
@@ -272,6 +284,10 @@ impl Session {
         const MEMO: usize = 64;
         let current = self.develop_of(id)?;
         let mut d = self.preset_composed(id, preset, amount)?;
+        // A hover must neither run inference nor show another photo's selection, even inverted.
+        if crate::segment::Segmenter::AVAILABLE && added_ai_selections(&current, &d) > 0 {
+            return None;
+        }
         // a preset that names only the balance choice measures the scan again, as `preset.apply` does
         let names = preset.settings.get("negative").and_then(serde_json::Value::as_object).is_some_and(|n| n.contains_key("measured"));
         let remeasure = crate::cmd::choice_needs_measuring(&current, &d, names);

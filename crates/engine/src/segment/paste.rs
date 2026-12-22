@@ -13,6 +13,13 @@ const TOO_MANY: &str = "AI mask pastes can queue at most 10,000 selections. Past
 #[cfg(feature = "sam")]
 const MAX_PASTES: usize = 64;
 
+pub(crate) fn check_selection_count(count: usize) -> Result<()> {
+    if count > MAX_SELECTIONS {
+        return Err(crate::EngineError::Other(TOO_MANY.into()));
+    }
+    Ok(())
+}
+
 fn prepare_paste_partial(partial: &mut Value) -> Result<usize> {
     if partial.get("masks").is_none() {
         return Ok(0);
@@ -47,12 +54,11 @@ impl Session {
         // the copied shapes, which render without the model, and applies everything immediately.
         let copied_ai = if super::Segmenter::AVAILABLE { prepare_paste_partial(&mut partial)? } else { 0 };
         // Bound inference work before expanding the settings to every target.
-        if copied_ai.saturating_mul(ids.len()) > MAX_SELECTIONS {
-            return Err(crate::EngineError::Other(TOO_MANY.into()));
-        }
+        let selections = copied_ai.saturating_mul(ids.len());
+        check_selection_count(selections)?;
         #[cfg(feature = "sam")]
         if copied_ai > 0 {
-            self.check_paste_queue(ids, copied_ai)?;
+            self.check_paste_queue(ids, selections)?;
         }
         let paste = crate::cmd::paste_items(self, ids, source, &partial);
         let keep = crate::LensBlurKeep::of_partial(&partial);
@@ -75,46 +81,72 @@ impl Session {
         self.segmenter.require_model()?;
         #[cfg(feature = "sam")]
         {
-            let listed = paste.failed.listed.clone();
             let mut pending = Pending::new(self, paste.settings, label).map_err(crate::EngineError::Other)?;
             pending.keep = keep;
             pending.kept_profiles = paste.kept_profiles;
             pending.failed = paste.failed;
-            let targets = pending.targets.len();
-            if self.segmenter.background {
-                let task = pending.task.id();
-                // Do not jump ahead of jobs waiting between the previous completion and the next poll.
-                let queued = self.segmenter.paste.is_some() || !self.segmenter.paste_queue.is_empty();
-                if queued {
-                    pending.task.label("Queued AI mask paste");
-                    self.segmenter.paste_queue.push_back(pending);
-                } else {
-                    pending.submit_next(self).map_err(crate::EngineError::Other)?;
-                    self.segmenter.paste = Some(pending);
-                }
-                let mut out = json!({"pending": true, "changed": 0, "targets": targets, "queued": queued, "task": task});
-                if !listed.is_empty() {
-                    out["notMeasured"] = crate::cmd::negative::not_measured_json(&listed);
-                }
-                return Ok(out);
-            }
-            pending.submit_next(self).map_err(crate::EngineError::Other)?;
-            while let Some(flight) = pending.flight.take() {
-                let outcome =
-                    flight.rx.recv_timeout(super::WAIT).map_err(|_| crate::EngineError::Other("the AI model took too long; try again".into()))?;
-                self.segmenter.messages.extend(outcome.notice.clone());
-                pending.answer(self, flight, outcome).map_err(crate::EngineError::Other)?;
-                pending.submit_next(self).map_err(crate::EngineError::Other)?;
-            }
-            let changed = pending.finish(self)?;
-            Ok(crate::cmd::pasted(changed, &listed))
+            self.start_recompute(pending)
         }
         #[cfg(not(feature = "sam"))]
         Err(crate::EngineError::Other("AI masks are not available in this build".into()))
     }
 
     #[cfg(feature = "sam")]
-    fn check_paste_queue(&mut self, ids: &[PhotoId], copied_ai: usize) -> Result<()> {
+    pub(crate) fn recompute_preset(
+        &mut self,
+        batch: crate::cmd::PasteItems,
+        label: &str,
+        keep: crate::LensBlurKeep,
+        numbers: Vec<PhotoId>,
+        pid: &str,
+        selections: usize,
+    ) -> Result<Value> {
+        let ids: Vec<_> = batch.settings.iter().map(|(id, _)| *id).collect();
+        self.check_paste_queue(&ids, selections)?;
+        self.segmenter.require_model()?;
+        let mut pending = Pending::build(self, batch.settings, label, true).map_err(crate::EngineError::Other)?;
+        pending.keep = keep;
+        pending.kept_profiles = batch.kept_profiles;
+        pending.numbers = numbers;
+        pending.preset = Some((pid.to_owned(), ids));
+        self.start_recompute(pending)
+    }
+
+    #[cfg(feature = "sam")]
+    fn start_recompute(&mut self, mut pending: Pending) -> Result<Value> {
+        let listed = pending.failed.listed.clone();
+        let targets = pending.targets.len();
+        if self.segmenter.background {
+            let task = pending.task.id();
+            // Do not jump ahead of jobs waiting between the previous completion and the next poll.
+            let queued = self.segmenter.paste.is_some() || !self.segmenter.paste_queue.is_empty();
+            if queued {
+                pending.task.label("Queued AI mask paste");
+                self.segmenter.paste_queue.push_back(pending);
+            } else {
+                pending.submit_next(self).map_err(crate::EngineError::Other)?;
+                self.segmenter.paste = Some(pending);
+            }
+            let mut out = json!({"pending": true, "changed": 0, "targets": targets, "queued": queued, "task": task});
+            if !listed.is_empty() {
+                out["notMeasured"] = crate::cmd::negative::not_measured_json(&listed);
+            }
+            return Ok(out);
+        }
+        pending.submit_next(self).map_err(crate::EngineError::Other)?;
+        while let Some(flight) = pending.flight.take() {
+            let outcome =
+                flight.rx.recv_timeout(super::WAIT).map_err(|_| crate::EngineError::Other("the AI model took too long; try again".into()))?;
+            self.segmenter.messages.extend(outcome.notice.clone());
+            pending.answer(self, flight, outcome).map_err(crate::EngineError::Other)?;
+            pending.submit_next(self).map_err(crate::EngineError::Other)?;
+        }
+        let changed = pending.finish(self)?;
+        Ok(crate::cmd::pasted(changed, &listed))
+    }
+
+    #[cfg(feature = "sam")]
+    fn check_paste_queue(&mut self, ids: &[PhotoId], selections: usize) -> Result<()> {
         // Pastes of a closed library will only be thrown away: they must not count against the limits.
         self.drop_stale_pastes();
         let pending = || self.segmenter.paste.iter().chain(&self.segmenter.paste_queue);
@@ -122,7 +154,7 @@ impl Session {
             return Err(crate::EngineError::Other("At most 64 AI mask pastes can be pending. Wait or cancel a paste in Activity first.".into()));
         }
         // Bound all captured settings and inference work, not just each individual click.
-        let selections = pending().fold(copied_ai.saturating_mul(ids.len()) as u64, |n, p| n.saturating_add(p.total));
+        let selections = pending().fold(selections as u64, |n, p| n.saturating_add(p.total));
         if selections > MAX_SELECTIONS as u64 {
             return Err(crate::EngineError::Other(TOO_MANY.into()));
         }
@@ -232,6 +264,8 @@ pub(super) struct Pending {
     queue: VecDeque<Selection>,
     flight: Option<Flight>,
     label: String,
+    preset: Option<(String, Vec<PhotoId>)>,
+    numbers: Vec<PhotoId>,
     task: TaskGuard,
     total: u64,
     done: u64,
@@ -250,11 +284,16 @@ pub(super) struct Pending {
 #[cfg(feature = "sam")]
 impl Pending {
     fn new(s: &Session, proposed: Vec<(PhotoId, DevelopSettings)>, label: &str) -> std::result::Result<Self, String> {
+        Self::build(s, proposed, label, false)
+    }
+
+    fn build(s: &Session, proposed: Vec<(PhotoId, DevelopSettings)>, label: &str, appended_only: bool) -> std::result::Result<Self, String> {
         let mut targets = Vec::new();
         let mut queue = VecDeque::new();
         for (id, mut settings) in proposed {
             let photo = s.catalog.photo(id).ok_or("no such photo")?;
-            for (mask, m) in settings.masks.iter_mut().enumerate() {
+            let start = if appended_only { photo.develop.masks.len() } else { 0 };
+            for (mask, m) in settings.masks.iter_mut().enumerate().skip(start) {
                 for (component, c) in m.components.iter_mut().enumerate() {
                     match &mut c.shape {
                         MaskShape::Object { hint, exclude, seg, detail, .. } => {
@@ -304,6 +343,8 @@ impl Pending {
             queue,
             flight: None,
             label: label.into(),
+            numbers: Vec::new(),
+            preset: None,
             task,
             total,
             done: 0,
@@ -435,7 +476,7 @@ impl Pending {
         let changed = ops.len();
         // nothing to change: no empty undo step, which would clear the redo history
         if changed > 0 {
-            s.commit(&self.label, Op::Batch { ops })?;
+            s.commit_keeping_wb_of(&self.label, Op::Batch { ops }, &self.numbers)?;
         }
         self.failed.remember(s);
         Ok(changed)
@@ -523,8 +564,12 @@ impl Session {
             self.segmenter.paste = Some(pending);
         } else {
             let log_start = self.pending_log.len();
+            let preset = pending.preset.take();
             match pending.finish(self) {
                 Ok(changed) => {
+                    if changed > 0 {
+                        polled.applied_preset = preset;
+                    }
                     polled.changed |= changed > 0;
                     if self.xmp.auto_write {
                         self.auto_write_sidecars_since(log_start);

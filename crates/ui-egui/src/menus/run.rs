@@ -2013,6 +2013,10 @@ fn ui_commands_9(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
             app.ui.focus_search = true;
             Ok(Value::Null)
         }
+        "dialog.syncSettings" => {
+            app.ui.dialog = Some(Dialog::SyncSettings { groups: crate::state::default_preset_groups() });
+            Ok(Value::Null)
+        }
         "dialog.copySettings" => {
             let groups =
                 app.session.copy_groups.iter().filter_map(|g| serde_json::to_value(g).ok().and_then(|v| v.as_str().map(str::to_string))).collect();

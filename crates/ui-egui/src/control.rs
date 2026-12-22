@@ -447,6 +447,7 @@ fn dialog_stays_open<T>(app: &LightcraftApp, d: &crate::state::Dialog, r: &Resul
                     // a report that can't be written or opened keeps what was typed (#1128 review)
                     | crate::state::Dialog::ReportBug { .. }
                     | crate::state::Dialog::TextPrompt { .. }
+                    | crate::state::Dialog::SyncSettings { .. }
                     | crate::state::Dialog::PasteSettings { .. }
             )))
         || (r.is_ok() && crate::panels::dialogs::keeps_open(app, d))
@@ -712,7 +713,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                 }
                 if dialog_stays_open(app, &d, &r)
                     // a refused paste that opened the model download offer leaves that offer in place
-                    && !(matches!(d, crate::state::Dialog::PasteSettings { .. }) && app.ui.dialog.is_some())
+                    && !(matches!(d, crate::state::Dialog::PasteSettings { .. } | crate::state::Dialog::SyncSettings { .. }) && app.ui.dialog.is_some())
                 {
                     app.ui.dialog = Some(d);
                 }

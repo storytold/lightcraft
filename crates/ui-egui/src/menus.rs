@@ -54,6 +54,7 @@ pub fn ui_enabled(app: &LightcraftApp, id: &str) -> bool {
         "photo.editInPhotoCraft" | "photo.editInExternal" => app.session.active().is_some() && app.services.open_with.is_some(),
         "app.exportPrevious" => app.session.active().is_some() && app.session.last_export.is_some(),
         "app.copyPhoto" => crate::export_task::can_copy_photo(app),
+        "dialog.syncSettings" => app.session.active().is_some_and(|id| app.session.selection.ids.iter().any(|other| *other != id)),
         "dialog.pasteSettings" => app.session.active().is_some() && app.session.clipboard.is_some(),
         "photo.openOriginalInExternal" => {
             // only a file type LightCraft reads can be handed over (#2135); the extension alone

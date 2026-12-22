@@ -704,7 +704,7 @@ impl LightcraftApp {
             }
             Ok(_) => {}
         }
-        if matches!(id, "develop.paste" | "develop.pastePrevious") {
+        if matches!(id, "develop.paste" | "develop.pastePrevious") || (matches!(id, "develop.sync" | "preset.apply") && r.is_err()) {
             self.paste_feedback(r);
         }
     }
@@ -1098,6 +1098,9 @@ impl LightcraftApp {
                 crate::panels::masking::forget_missing_overlays(self);
             }
             ctx.request_repaint();
+        }
+        if let Some((id, photos)) = polled.applied_preset {
+            crate::panels::presets::completed(ctx, self, &id, photos);
         }
         if let Some(mask) = polled.refine {
             // (a new selection from a click or a description shows by the overlay rule while its

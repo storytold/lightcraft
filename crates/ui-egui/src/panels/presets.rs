@@ -73,9 +73,13 @@ impl AppliedByPhoto {
     /// Remember `preset` on the photos `preset.apply` just changed (the selection, else the active
     /// photo; an active photo outside the selection wasn't changed and isn't marked).
     fn remember(ctx: &egui::Context, session: &lightcraft_engine::Session, preset: &str) {
+        Self::remember_on(ctx, session, preset, session.selected());
+    }
+
+    fn remember_on(ctx: &egui::Context, session: &lightcraft_engine::Session, preset: &str, photos: Vec<lightcraft_catalog::PhotoId>) {
         let id = egui::Id::unique(Self::ID);
         let mut map: Self = ctx.data(|d| d.get_temp(id)).unwrap_or_default();
-        for photo in session.selected() {
+        for photo in photos {
             if let Some(d) = session.develop_of(photo) {
                 map.0.insert(photo, (preset.to_string(), d));
             }
@@ -90,6 +94,16 @@ impl AppliedByPhoto {
         let (preset, then) = map.0.get(&photo)?;
         let now = session.develop_of(photo)?;
         (Arc::ptr_eq(then, &now) || **then == *now).then(|| preset.clone())
+    }
+}
+
+/// Mark the captured photos, even if the user moved on while their masks were being computed.
+/// The Amount slider undoes and reapplies on every tick, which is unsafe for a queued preset.
+pub(crate) fn completed(ctx: &egui::Context, app: &mut LightcraftApp, id: &str, photos: Vec<lightcraft_catalog::PhotoId>) {
+    AppliedByPhoto::remember_on(ctx, &app.session, id, photos);
+    if let Some(pr) = app.session.presets.iter().find(|p| p.id == id) {
+        let name = crate::i18n::builtin_label(&pr.name, pr.builtin).to_string();
+        app.toast(ctx, crate::i18n::tr_format!("Preset: {name}", name = name));
     }
 }
 
@@ -345,12 +359,14 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                     if !measuring
                         && !carrying
                         && craft::ui::contract::clicked(&resp)
-                        && app.run("preset.apply", json!({"id": pid, "amount": 100})).is_ok()
+                        && let Ok(result) = app.run("preset.apply", json!({"id": pid, "amount": 100}))
                     {
-                        AppliedByPhoto::remember(ui.ctx(), &app.session, &pid);
-                        ui.data_mut(|d| d.insert_temp(amt_id, AppliedPreset::new(&app.session, pid.clone(), 100.0)));
+                        if result.get("pending").is_none() {
+                            AppliedByPhoto::remember(ui.ctx(), &app.session, &pid);
+                            ui.data_mut(|d| d.insert_temp(amt_id, AppliedPreset::new(&app.session, pid.clone(), 100.0)));
+                            app.toast(ui.ctx(), crate::i18n::tr_format!("Preset: {name}", name = name));
+                        }
                         ui.data_mut(|d| d.remove::<(lightcraft_catalog::PhotoId, Preset, String)>(egui::Id::unique("last-preset-hover")));
-                        app.toast(ui.ctx(), crate::i18n::tr_format!("Preset: {name}", name = name));
                     }
                     let (builtin, group) = (pr.builtin, pr.group.clone());
                     if !measuring {

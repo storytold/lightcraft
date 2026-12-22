@@ -889,3 +889,82 @@ fn identical_selections_on_the_same_look_ask_the_model_once() {
     let (relit, _) = run(&mut s, &d);
     assert!(relit > 0, "a different look reused selections computed for another model input");
 }
+
+#[cfg(feature = "sam")]
+#[test]
+fn sync_and_preset_resolve_describe_on_each_destination_in_one_step() {
+    let model = DamagedModel::new();
+    for preset in [false, true] {
+        let (mut s, source, first) = copied();
+        let second = s.catalog.photos().find(|p| p.id != source && p.id != first).unwrap().id;
+        let mut d = settings();
+        d.masks[0].components.remove(1);
+        let MaskShape::Prompt { text, .. } = &mut d.masks[0].components[0].shape else { unreachable!() };
+        *text = "Background".into();
+        s.set_develop(source, d.clone(), "Describe").unwrap();
+        let original = s.develop_of(source).unwrap();
+        s.set_develop(first, settings(), "Own").unwrap();
+        let before = [first, second].map(|id| s.develop_of(id).unwrap());
+        let pid = s.execute("preset.create", &json!({"name":"Describe", "groups":["masks"]})).unwrap()["id"].clone();
+        s.execute("library.select", &json!({"ids":[source.0,first.0,second.0],"active":source.0})).unwrap();
+        s.segmenter.background = true;
+        s.segmenter.dir = Some(model.0.clone());
+        let apply = |s: &mut Session| {
+            if preset {
+                s.execute("preset.apply", &json!({"id":pid,"ids":[first.0,second.0]}))
+            } else {
+                s.execute("develop.sync", &json!({"groups":["masks"]}))
+            }
+        };
+        if preset {
+            let saved = s.presets.iter().find(|p| p.id == pid.as_str().unwrap()).unwrap().clone();
+            assert!(s.preset_applied(first, &saved, 1.0).is_none(), "no hover preview with another photo's grid");
+            assert!(s.preset_applied(first, &saved, 0.0).is_some());
+        }
+        let result = apply(&mut s).unwrap();
+        assert_eq!(result["pending"], true, "preset={preset}: {result}");
+        assert_eq!(result["targets"], 2);
+        // Supply distinct worker answers, including a valid no-match on one photo.
+        let mut pending = s.segmenter.paste.take().unwrap();
+        let mut asked = vec![];
+        while let Some(flight) = pending.flight.take() {
+            let id = pending.targets[flight.selection.target].id;
+            asked.push(id);
+            let found = (id == first).then(|| SegMask::from_logits(2, &[-8.0, 8.0, 8.0, -8.0]));
+            pending.answer(&mut s, flight, outcome(Ok(found))).unwrap();
+            pending.submit_next(&mut s).unwrap();
+        }
+        assert_eq!(asked, [first, second]);
+        assert_eq!([first, second].map(|id| s.develop_of(id).unwrap()), before);
+        s.segmenter.paste = Some(pending);
+        let done = s.segment_poll();
+        assert!(done.changed);
+        if preset {
+            let (applied, photos) = done.applied_preset.unwrap();
+            assert_eq!(applied, pid.as_str().unwrap());
+            assert_eq!(photos, [first, second]);
+        }
+        assert_eq!(s.develop_of(source).unwrap(), original);
+        let after = [first, second].map(|id| s.develop_of(id).unwrap());
+        for (i, dst) in after.iter().enumerate() {
+            let own = if preset { before[i].masks.as_slice() } else { &[] };
+            let (new, old) = dst.masks.split_last().unwrap();
+            assert_eq!(old, own);
+            assert_eq!(new.adjust, d.masks[0].adjust);
+            assert_eq!(new.components[1], d.masks[0].components[1]);
+            let MaskShape::Prompt { text, seg, detail, .. } = &new.components[0].shape else { unreachable!() };
+            assert_eq!(text, "Background");
+            assert!(detail.is_empty());
+            assert!(seg.is_some());
+            assert_ne!(new.components[0], d.masks[0].components[0]);
+        }
+        assert_ne!(after[0].masks.last().unwrap().components, after[1].masks.last().unwrap().components);
+        s.undo_step().unwrap();
+        assert_eq!([first, second].map(|id| s.develop_of(id).unwrap()), before);
+        if preset {
+            s.redo_step().unwrap();
+            assert!(apply(&mut s).unwrap().get("pending").is_none());
+            assert_eq!([first, second].map(|id| s.develop_of(id).unwrap()), after);
+        }
+    }
+}

@@ -314,6 +314,9 @@ pub enum Dialog {
         #[serde(default = "default_preset_groups")]
         groups: Vec<String>,
     },
+    SyncSettings {
+        groups: Vec<String>,
+    },
     CopySettings {
         groups: Vec<String>,
     },

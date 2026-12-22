@@ -122,7 +122,7 @@ pub(super) fn trailing_button_row(ui: &mut egui::Ui, add: impl FnOnce(&mut egui:
 /// Dialogs that Return confirms with nothing focused (those with text fields confirm from the
 /// field: `dialog_field`).
 pub(super) fn return_confirms(dlg: &Dialog) -> bool {
-    matches!(dlg, Dialog::CopySettings { .. } | Dialog::PasteSettings { .. })
+    matches!(dlg, Dialog::CopySettings { .. } | Dialog::PasteSettings { .. } | Dialog::SyncSettings { .. })
 }
 
 /// A dialog's one text field: it takes the focus when the dialog opens, and opens with its text

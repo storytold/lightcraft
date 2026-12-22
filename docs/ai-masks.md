@@ -87,6 +87,24 @@ The result is stored with the mask: the model's 288 × 288 mask logits over the 
 need the model, so masks survive moving the library to a machine without it, and the web build
 renders them. Editing the photo's look later does not recompute a mask (click again to update).
 
+### Reusing a description on a selection
+
+For example, type `Background` in **Describe** and lower Exposure on that mask. The desktop app
+sends the same text to SAM 3 for each destination. It does not switch to the Background tool.
+There are two ways to apply this edit without using the clipboard.
+
+- Select the photos with the edited photo active. Choose **Edit ▸ Sync Settings…**, click **None**,
+  check **Masking** and click **Sync**. This replaces all masks on the other selected photos.
+  The active photo stays as it was.
+- For a reusable preset, choose **Create Preset…**, include **Masking** and save. Select the
+  destinations and click the preset. It adds masks alongside each photo's existing masks.
+  Applying the same preset again skips masks with the same name and components, even when
+  their computed shapes differ. Existing masks are left alone. At zero amount no masks are added.
+
+An AI preset has no hover preview while its new selections are unknown. After a background
+apply, adjust the masks in Masking. The preset Amount slider is unavailable for that operation.
+Auto Sync and applying presets during import do not run this recomputation.
+
 ### Pasting settings with masks
 
 When **Masking** is included in copied settings, **Paste Edit Settings**, **Paste Selected
@@ -97,7 +115,7 @@ segmentation and detail patches are not reused. Object masks reuse their normali
 points; check the result if the subject moved far from those points. An Object without include
 points must be selected on the source photo before copying.
 
-Each destination photo is analyzed once per paste, and identical selections are computed once:
+The same queue handles Paste, Sync Settings and preset clicks. Each destination photo is analyzed once per operation, and identical selections are computed once:
 the same description or the same Object points on the same destination and pasted look reuse the
 first result. This covers a mask duplicated and inverted, the same description in several masks,
 and pasting the same masks to a photo again (from the same or another source photo) while the
@@ -133,22 +151,20 @@ shows progress in Activity. “Settings pasted” appears after a synchronous pa
 to at least one destination, including destinations that already had those settings.
 
 Builds without the AI model (the web build, the CLI and MCP, where the model can never be
-installed) do not recompute: the same pastes apply every chosen group immediately, and the
+installed) do not recompute: these operations apply immediately, and the
 Object and Describe components keep the shapes stored with the copied masks, which render without
 the model. Those shapes were computed on the source photo, so check them on each destination.
 
-Subject, Sky and Background already evaluate on each photo during rendering; their current
-heuristic/model limitations are unchanged. Sync Settings, Auto Sync and presets are not covered
-by this paste-specific recomputation yet.
+Legacy Subject, Sky and Background shapes still evaluate during rendering.
 
-Control/MCP: `develop.paste` and `develop.pastePrevious` return `{pending: true, changed: 0,
+Control/MCP commands `develop.paste`, `develop.pastePrevious`, `develop.sync` and `preset.apply` return `{pending: true, changed: 0,
 targets, queued, task}` in the desktop app when inference is pending. `queued` distinguishes a
 waiting operation from one started immediately; `task` is its stable Activity id.
 `activity.list` reports progress (`kind: "segment"`); `activity.cancel` discards the operation
 and removes its row on the next poll, even if the worker has not replied. Inference already
 submitted to the shared worker may finish in the background, but its result is ignored; later
 pastes keep their place and may still wait for that worker. Waiting-mode clients complete the
-computation before returning `{changed}`.
+computation before returning `{changed}` for Paste and Sync or the usual preset result.
 
 ## Where it runs
 

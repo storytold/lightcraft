@@ -71,6 +71,7 @@ fn groups_param(p: &Value, c: &str) -> Result<Option<Vec<SettingsGroup>>> {
     }
 }
 
+#[derive(Default)]
 pub(crate) struct PasteItems {
     pub(crate) settings: Vec<(PhotoId, DevelopSettings)>,
     /// Photos that kept their own profile in this carry.
@@ -96,17 +97,6 @@ pub(crate) fn paste_items(s: &mut Session, ids: &[PhotoId], source: Option<&str>
         .collect();
     let failed = super::negative::measure_unmeasured(s, &mut settings, partial);
     PasteItems { settings, kept_profiles, failed }
-}
-
-/// The ops that put the settings `partial` names on `ids` (a paste or a sync). A conversion that comes without its
-/// measurement onto a photo with none is measured on that photo's own scan ([`super::negative::measure_unmeasured`]);
-/// the photos that could not be measured are returned with the reason.
-fn paste_ops(s: &mut Session, ids: &[PhotoId], source: Option<&str>, partial: &Value, label: &str) -> (Vec<Op>, super::negative::NotMeasured) {
-    let PasteItems { settings, kept_profiles, failed } = paste_items(s, ids, source, partial);
-    let keep = crate::LensBlurKeep::of_partial(partial);
-    // (a photo the camera rule leaves as it was, its own profile kept by this carry, gets no History entry)
-    let ops = settings.into_iter().filter_map(|(id, d)| s.develop_op_carried(id, d, label, keep, kept_profiles.contains(&id))).collect();
-    (ops, failed)
 }
 
 /// For a Convert Negative group the preset holds (`conversion`: the film, tone and sliders, `measurement`: the
@@ -1729,7 +1719,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Sync Settings",
             [],
             None,
-            "{groups?} — copy the active photo's settings to all selected photos → {changed, notMeasured?: [{id, reason}], keptOwnProfile?: photos that kept their own profile and Amount, the carried one being made for another camera} (as develop.paste)",
+            "{groups?} — copy the active photo's settings to the other selected photos. With Masking, recompute AI masks as for develop.paste → {pending, targets, queued, task, changed: 0} or {changed, notMeasured?: [{id, reason}], keptOwnProfile?: photos that kept their own profile and Amount, the carried one being made for another camera} (as develop.paste)",
             has_selection,
             |s, p| {
                 let c = "develop.sync";
@@ -1738,14 +1728,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let d = s.develop_of(id).unwrap_or_default();
                 let partial = lightcraft_develop::extract_groups(&d, &groups);
                 let ids: Vec<PhotoId> = s.selection.ids.clone().into_iter().filter(|x| *x != id).collect();
-                let (ops, failed) = paste_ops(s, &ids, Some(&d.profile.id), &partial, "Sync Settings");
-                let n = ops.len();
-                // nothing to change: no empty undo step, which would clear the redo history
-                if n > 0 {
-                    s.commit("Sync Settings", Op::Batch { ops })?;
-                }
-                failed.remember(s);
-                Ok(pasted(n, &failed.listed))
+                s.paste_settings(&ids, Some(&d.profile.id), partial, "Sync Settings")
             }
         ),
         cmd!(
@@ -1848,15 +1831,21 @@ pub fn specs() -> Vec<CommandSpec> {
             "Apply Preset",
             [],
             None,
-            "{id: presetId, amount?: 0..200 (percent), ids?} → null, or {keptOwnProfile?: photos that kept their own profile and Amount, the carried one being made for another camera}",
+            "{id: presetId, amount?: 0..200 (percent), ids?} → {pending, targets, queued, task, changed: 0} while computing new AI masks, null, or {keptOwnProfile?: photos that kept their own profile and Amount, the carried one being made for another camera}",
             has_selection,
             |s, p| {
                 let pid = str_param(p, "id").ok_or_else(|| bad("preset.apply", "missing id"))?;
-                let preset = s.presets.iter().find(|x| x.id == pid).cloned().ok_or_else(|| bad("preset.apply", format!("unknown preset `{pid}`")))?;
+                let mut preset =
+                    s.presets.iter().find(|x| x.id == pid).cloned().ok_or_else(|| bad("preset.apply", format!("unknown preset `{pid}`")))?;
                 let amount = f64_or(p, "amount", 100.0).clamp(0.0, 200.0) / 100.0;
                 // `id` names the preset here: the photos are `ids`, else the selection
                 let ids = s.targets(&json!({"ids": p.get("ids")}))?;
-                let (mut ops, mut kept_noop) = (Vec::new(), false);
+                // Keep existing masks on each destination. Only the masks a preset appends need inference.
+                let ai = crate::segment::Segmenter::AVAILABLE && amount > 0.0 && preset.clear_ai_selections();
+                let mut batch = PasteItems::default();
+                let mut selections = 0usize;
+                let label = format!("Preset: {}", preset.name);
+                let keep = crate::LensBlurKeep::of_partial(&preset.settings);
                 let (mut kept, mut masks_skipped) = (0usize, 0usize);
                 // a preset that names white balance numbers and no mode, applied to a photo on Auto: the numbers are set (Auto
                 // keeps its mode and reads them back), as `develop.merge` does; the photo's own Auto is worked out for the rest
@@ -1876,17 +1865,17 @@ pub fn specs() -> Vec<CommandSpec> {
                         continue;
                     }
                     if kept_own {
+                        batch.kept_profiles.insert(id);
                         s.note_kept_own_profile(id);
                     }
                     if preset_keeps_wb_numbers(&preset.settings, &before, &next) {
                         numbers.push(id);
                     }
-                    // (a photo the camera rule leaves as it was, its own profile kept, gets no History entry)
-                    let keep = crate::LensBlurKeep::of_partial(&preset.settings);
-                    match s.develop_op_carried(id, next, &format!("Preset: {}", preset.name), keep, kept_own) {
-                        Some(op) => ops.push(op),
-                        None => kept_noop = true,
+                    if ai {
+                        selections = selections.saturating_add(crate::presets::added_ai_selections(&before, &next));
+                        crate::segment::check_selection_count(selections)?;
                     }
+                    batch.settings.push((id, next));
                 }
                 // Reported here, once per apply, never by the previews (the panel composes every visible
                 // row on every frame): fixed categories and counts only, no preset values, names or paths.
@@ -1896,10 +1885,20 @@ pub fn specs() -> Vec<CommandSpec> {
                 if masks_skipped > 0 {
                     log::debug!("preset.apply: {masks_skipped} preset mask(s) did not parse and were skipped");
                 }
-                // the camera rule left every photo as it was: no empty undo step, which would clear the redo history
-                // (otherwise committed as ever, an empty batch included)
-                if !(ops.is_empty() && kept_noop) {
-                    s.commit_keeping_wb_of(&format!("Preset: {}", preset.name), Op::Batch { ops }, &numbers)?;
+                #[cfg(feature = "sam")]
+                if selections > 0 {
+                    let result = s.recompute_preset(batch, &label, keep, numbers, pid, selections)?;
+                    return if result.get("pending").is_some() { Ok(result) } else { ok() };
+                }
+                // The camera rule leaving every photo unchanged must not clear redo.
+                let empty = batch.settings.is_empty();
+                let ops: Vec<_> = batch
+                    .settings
+                    .into_iter()
+                    .filter_map(|(id, d)| s.develop_op_carried(id, d, &label, keep, batch.kept_profiles.contains(&id)))
+                    .collect();
+                if empty || !ops.is_empty() {
+                    s.commit_keeping_wb_of(&label, Op::Batch { ops }, &numbers)?;
                 }
                 ok()
             }
