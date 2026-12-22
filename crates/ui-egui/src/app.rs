@@ -986,7 +986,12 @@ impl LightcraftApp {
             }
             (None, true) => {
                 self.ui.unsaved_seen = false;
-                self.toast(ctx, crate::i18n::tr("Library saved"));
+                let now = self.tick_now();
+                // a toast still up that tells of more than the save keeps the rest, until the same time
+                match (self.ui.toast.as_mut(), self.ui.toast_once_saved.take()) {
+                    (Some((text, until, _)), Some((shown, rest))) if *text == shown && *until > now => *text = rest,
+                    _ => self.toast(ctx, crate::i18n::tr("Library saved")),
+                }
             }
             (Some(_), true) => ctx.request_repaint_after(std::time::Duration::from_secs(2)), // retry
             (None, false) => {}

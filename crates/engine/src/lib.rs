@@ -603,6 +603,9 @@ pub struct Session {
     /// Set by a command whose change must not rewrite the photo's XMP sidecar even with auto-write on
     /// (a catalog-only edit of data the sidecar writer does not emit); consumed when the command ends.
     pub(crate) skip_auto_write: bool,
+    /// Set by a command that has made files a caller must learn of even when the catalog can't be saved: the save's
+    /// error is then `notSaved` in its result, in place of [`EngineError::NotSaved`]; consumed when the command ends.
+    pub(crate) not_saved_in_result: bool,
     /// The folder metadata save or read waiting for `folder.metadataPump` ([`cmd::folder_metadata`]); dropped when another library opens.
     pub(crate) folder_metadata: Option<cmd::folder_metadata::FolderMetadataJob>,
     /// The photos whose Auto white balance a command left as it was because their pixels didn't load
@@ -898,6 +901,7 @@ impl Session {
             interaction: None,
             interaction_serial: 0,
             skip_auto_write: false,
+            not_saved_in_result: false,
             folder_metadata: None,
             auto_wb_kept: Vec::new(),
             auto_wb_memo: Vec::new(),
@@ -1117,7 +1121,8 @@ impl Session {
 
     /// Run `f` as command `id` with what [`Session::execute`] does around every command: the
     /// panic guard, auto versions, XMP sidecar auto-write and the durable save (a failed save is
-    /// `NotSaved`). Not journaled. The app's import task commits its batches this way.
+    /// `NotSaved`, or `notSaved` in the result of a command that asks for that: `not_saved_in_result`).
+    /// Not journaled. The app's import task commits its batches this way.
     pub fn execute_fn(&mut self, id: &str, f: impl FnOnce(&mut Session) -> Result<Value>) -> Result<Value> {
         self.run_command(id, None, f)
     }
@@ -1201,19 +1206,26 @@ impl Session {
             // whatever the command changed, and however it ended: the view points at what is there
             self.reconcile_view();
         }
+        let in_result = self.depth == 0 && std::mem::take(&mut self.not_saved_in_result);
         if self.depth == 0 && self.library.is_some() {
             // Make the command durable before reporting success (natively: handed to the catalog
             // log's own thread, which syncs it right after and holds it until it can). When the command's own records
-            // can't be appended, it fails with `NotSaved`: the change stays applied in memory and
-            // queued, and the next save (any later command, or the frame loop) retries it. Other
-            // persistence trouble (a failed compaction, an older queued change still unwritten by
+            // can't be appended, it fails with `NotSaved`, except that a command which set `not_saved_in_result`
+            // and answers with an object succeeds with the save's error as `notSaved` in its result. Either way the
+            // change stays applied in memory and queued, and the next save (any later command, or the frame loop)
+            // retries it. Other persistence trouble (a failed compaction, an older queued change still unwritten by
             // a command that changed nothing) doesn't fail the command; `library.info` reports it.
             let produced = self.pending_log.len() > log_start;
             if let Err(e @ EngineError::NotSaved(_)) = self.persist()
                 && produced
-                && r.is_ok()
+                && let Ok(v) = &mut r
             {
-                return Err(e);
+                match v {
+                    Value::Object(o) if in_result => {
+                        o.insert("notSaved".into(), Value::from(e.to_string()));
+                    }
+                    _ => return Err(e),
+                }
             }
         }
         r
