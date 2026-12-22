@@ -264,6 +264,10 @@ walks the drive.
   (`U16`), the finish kernel applies the output space's transfer curve and rounds to the nearest
   16-bit value without dithering. Linear float (`F32Linear`) stays in 0–1. HDR float (`F32Hdr`)
   keeps values up to the edit's peak. The encoders receive the same sample types as on the CPU.
+  A 16-bit SDR or linear float file export skips the 8-bit preview and histogram on both paths.
+  Its dimensions come from the deep image. Preview requests and HDR checks still get the 8-bit image.
+  For batches of these SDR exports, one photo can render while earlier photos encode. The batch
+  holds each photo's memory reservation through encoding and admits at most one extra render.
 - Visualize HDR (it draws the float render over the 8-bit one), soft proofs to an output device's
   profile (a printer or paper profile), and photos with a content-aware Fill spot (no GPU kernel
   for it) render on the CPU.
@@ -370,7 +374,10 @@ cannot vouch for:
 - **Sanity checks on the result.** The output buffer is cleared before the per-pixel stage.
   Each 8-bit pixel gets alpha 255. For deeper output, each RGB channel gets a marker in the
   high bit of its own 32-bit word, so even a zero sample can be distinguished from a missing
-  write. A missing marker stops GPU use (`incomplete image`). For 8-bit and HDR output, an
+  write. For U16, a second kernel checks those markers and packs two samples into each word
+  before readback. Each group records how many of its 512 pixels were complete in a separate
+  word after the payload. A group that never ran leaves a zero count, even on an all-black frame.
+  A missing marker or incomplete group stops GPU use (`incomplete image`). For 8-bit and HDR output, an
   entirely black preview (n ≥ 4096 pixels) triggers a CPU retry. For 16-bit and linear float SDR
   exports, a fully written black image is valid. Deep shadows can also round to black in the preview.
 
