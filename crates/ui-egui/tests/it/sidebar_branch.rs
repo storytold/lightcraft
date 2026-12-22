@@ -923,7 +923,7 @@ fn branch_commands_do_not_fall_back_to_selected_folder_while_sidebar_has_focus()
         json!({
             "view": "photoGrid",
             "leftPanel": true,
-            "sidebar": [{"id": "albums", "hidden": true}, "folders", {"id": "local", "hidden": true}, "byDate", "keywords"]
+            "sidebar": ["albums", "folders", {"id": "local", "hidden": true}, "byDate", "keywords"]
         }),
         T,
     );
@@ -981,6 +981,20 @@ fn branch_commands_do_not_fall_back_to_selected_folder_while_sidebar_has_focus()
     assert!(has(&h, "source:libfolder:/2025/01/RAW"), "the title shortcut must leave /2025 expanded");
     let error = h.app.run("folder.collapseAll", json!({})).unwrap_err();
     assert!(error.contains("no subfolders"), "{error}");
+
+    // A header's + is in the sidebar too, whether it opens a menu (Albums) or a dialog (Keywords).
+    use craft::ui::runtime::focus;
+    for button in ["icon:albumNew", "icon:keywordNew"] {
+        let id = h.app.widget_hits.iter().find(|(id, _)| id == button).unwrap().1.id;
+        focus::request(&h.view.ctx, focus::FocusTarget::Id(id));
+        frames(&mut h);
+        assert!(focus::is_focused(&h.view.ctx, id), "{button} holds focus");
+        let r = h.request("engine.execute", json!({"command": "folder.collapseAll"}), T);
+        let error = r["error"].as_str().unwrap_or_default();
+        assert!(error.contains("no subfolders"), "{button} must refuse instead of using the selected folder: {r}");
+        frames(&mut h);
+        assert!(has(&h, "source:libfolder:/2025/01/RAW"), "{button} must leave /2025 expanded");
+    }
 }
 
 #[test]
