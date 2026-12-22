@@ -954,6 +954,19 @@ fn reload(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(r::apply(s, items, results)?.to_json())
 }
 
+/// Copy `src` to `dst`, which must not exist (not even as a link): `AlreadyExists` when it does.
+fn copy_new(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let mut from = crate::read_file::open_regular(src)?;
+    let permissions = from.metadata()?.permissions();
+    let mut to = std::fs::OpenOptions::new().write(true).create_new(true).open(dst)?;
+    let done = std::io::copy(&mut from, &mut to).and_then(|_| to.set_permissions(permissions));
+    if done.is_err() {
+        drop(to);
+        let _ = std::fs::remove_file(dst);
+    }
+    done
+}
+
 /// Duplicate: copy the file next to itself (`<name>-copy`, never overwriting) and add it with the
 /// same settings, metadata, rating, flag, label and albums. → {ids}
 fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
@@ -968,11 +981,18 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
         let dir = src.parent().unwrap_or(Path::new(""));
         let mut dst = dir.join(format!("{stem}-copy{ext}"));
         let mut n = 2;
-        while dst.exists() {
-            dst = dir.join(format!("{stem}-copy-{n}{ext}"));
-            n += 1;
+        // the copy is created exclusively (`create_new` also refuses a dangling link at the name), so a name taken
+        // since the check, or planted as a link, is skipped and never written through
+        loop {
+            match copy_new(src, &dst) {
+                Ok(()) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    dst = dir.join(format!("{stem}-copy-{n}{ext}"));
+                    n += 1;
+                }
+                Err(e) => return Err(bad(C, format!("{path}: {e}"))),
+            }
         }
-        std::fs::copy(src, &dst).map_err(|e| bad(C, format!("{path}: {e}")))?;
         let new = s.catalog.alloc_photo_id();
         let mut q = ph.clone();
         q.id = new;
@@ -1037,6 +1057,23 @@ pub fn edit_specs() -> Vec<CommandSpec> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn copy_new_never_writes_through_a_link_at_the_name() {
+        let dir = std::env::temp_dir().join(format!("lc-copy-new-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (src, victim, link) = (dir.join("a.jpg"), dir.join("victim"), dir.join("a-copy.jpg"));
+        std::fs::write(&src, b"photo").unwrap();
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        let e = copy_new(&src, &link).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(!victim.exists());
+        let fresh = dir.join("b.jpg");
+        copy_new(&src, &fresh).unwrap();
+        assert_eq!(std::fs::read(&fresh).unwrap(), b"photo");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     use super::*;
     use lightcraft_catalog::{Photo, PhotoId, Source};
 

@@ -221,12 +221,23 @@ fn negotiate(accept_encoding: &str, has: impl Fn(&str) -> bool) -> Option<(&'sta
 fn serve_dir(dir: &Path, port: u16) -> Result<(), String> {
     let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("bind 127.0.0.1:{port}: {e}"))?;
     println!("serving {} at http://127.0.0.1:{port}/  (Ctrl+C to stop)", dir.display());
+    // at most this many connections at once, each given a few seconds to send its request: idle sockets can't pile up threads
+    static OPEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    const MAX_OPEN: usize = 64;
+    const IDLE: std::time::Duration = std::time::Duration::from_secs(10);
     for stream in listener.incoming().flatten() {
+        if OPEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel) >= MAX_OPEN {
+            OPEN.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            continue;
+        }
         let dir = dir.to_path_buf();
         std::thread::spawn(move || {
+            let _ = stream.set_read_timeout(Some(IDLE));
+            let _ = stream.set_write_timeout(Some(IDLE));
             if let Err(e) = handle(stream, &dir) {
                 eprintln!("http: {e}");
             }
+            OPEN.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
         });
     }
     Ok(())

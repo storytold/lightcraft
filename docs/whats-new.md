@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Folder renames, duplicates and preset folders check what is really on disk
+- Renaming a folder to a name that differs only in letter case no longer replaces a different folder on a case-sensitive volume. Duplicating a photo never writes through a link that appeared at the new name. Importing presets from a folder reads a folder reached through several links once.
+
 ### Language: Sync with System
 - Settings ▸ General ▸ Language has a new first choice, Sync with System. Choosing it switches to the system's
   preferred language right away (the browser's in the web build) and keeps following it each time LightCraft starts.

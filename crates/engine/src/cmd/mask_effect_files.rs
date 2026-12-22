@@ -440,14 +440,24 @@ pub fn add_found(s: &mut Session, found: Vec<Found>, group: Option<&str>, dry: b
 /// The files under `paths` an effect import reads (folders walked, at most 8 levels), each with
 /// the group its folder gives and whether it was named (not found in a folder).
 fn effect_files(paths: &[String]) -> Vec<(String, Option<String>, bool)> {
-    fn walk(dir: &std::path::Path, base: &std::path::Path, depth: usize, out: &mut Vec<(String, Option<String>, bool)>) {
+    fn walk(
+        dir: &std::path::Path,
+        base: &std::path::Path,
+        depth: usize,
+        seen: &mut std::collections::HashSet<std::path::PathBuf>,
+        out: &mut Vec<(String, Option<String>, bool)>,
+    ) {
+        // a folder reached again through a link is read once (links that branch would multiply the walk)
+        if !std::fs::canonicalize(dir).is_ok_and(|c| seen.insert(c)) {
+            return;
+        }
         let Ok(rd) = std::fs::read_dir(dir) else { return };
         let mut entries: Vec<_> = rd.flatten().map(|e| e.path()).collect();
         entries.sort();
         for p in entries {
             if p.is_dir() {
                 if depth < 8 {
-                    walk(&p, base, depth + 1, out);
+                    walk(&p, base, depth + 1, seen, out);
                 }
             } else if p.extension().is_some_and(|e| ["lrtemplate", EFFECT_EXT, "xmp", "zip"].iter().any(|x| e.eq_ignore_ascii_case(x))) {
                 let rel = p.parent().and_then(|d| d.strip_prefix(base).ok()).map(|d| d.to_string_lossy().to_string());
@@ -456,10 +466,11 @@ fn effect_files(paths: &[String]) -> Vec<(String, Option<String>, bool)> {
         }
     }
     let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for x in paths {
         let p = std::path::Path::new(x);
         if p.is_dir() {
-            walk(p, p.parent().unwrap_or(std::path::Path::new("")), 0, &mut out);
+            walk(p, p.parent().unwrap_or(std::path::Path::new("")), 0, &mut seen, &mut out);
         } else {
             out.push((x.clone(), None, true));
         }
@@ -531,6 +542,21 @@ pub fn export_effects(s: &mut Session, p: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_reached_through_links_is_walked_once() {
+        let dir = std::env::temp_dir().join(format!("lc-effect-walk-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("real")).unwrap();
+        std::fs::write(dir.join("real/a.xmp"), b"x").unwrap();
+        for n in 0..4 {
+            std::os::unix::fs::symlink(dir.join("real"), dir.join(format!("alias{n}"))).unwrap();
+        }
+        std::os::unix::fs::symlink(&dir, dir.join("real/loop")).unwrap();
+        let found = effect_files(&[dir.to_string_lossy().to_string()]);
+        assert_eq!(found.len(), 1, "{found:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     use super::*;
 
     // A synthetic template in the shape Lightroom writes (our own values).

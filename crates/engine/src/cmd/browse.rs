@@ -347,7 +347,9 @@ pub(crate) fn rename_folder_on_disk(from: &str, to: &str) -> std::result::Result
     if !src.is_dir() {
         return Err(format!("{from} is not a folder (moved or deleted?)"));
     }
-    let case_only = from != to && from.to_lowercase() == to.to_lowercase();
+    // a case-only rename is one whose destination is this very folder: on a case-sensitive volume `Foo` and `foo` are two
+    // folders, and renaming onto an empty one would replace it
+    let case_only = from != to && from.to_lowercase() == to.to_lowercase() && dst.exists() && same_dir_entry(src, dst);
     if dst.exists() && !case_only {
         return Err(format!("{to} already exists"));
     }
@@ -917,6 +919,22 @@ fn refuse_protected_place_in(command: &str, from: &str, home: Option<&Path>) -> 
 
 #[cfg(test)]
 mod tests {
+    /// On a case-sensitive volume `Foo` and `foo` are two folders: a rename of one onto the other is refused.
+    #[test]
+    fn a_rename_onto_a_distinct_folder_that_differs_in_case_is_refused() {
+        let dir = std::env::temp_dir().join(format!("lc-folder-case-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Foo")).unwrap();
+        if std::fs::create_dir(dir.join("foo")).is_err() {
+            // a case-insensitive volume: the two names are one folder, nothing to check
+            std::fs::remove_dir_all(&dir).ok();
+            return;
+        }
+        let (a, b) = (dir.join("Foo"), dir.join("foo"));
+        assert!(super::rename_folder_on_disk(&a.to_string_lossy(), &b.to_string_lossy()).is_err());
+        assert!(a.is_dir() && b.is_dir());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     use super::{is_protected_place, library_spelling, path_starts_with_ignore_case, refuse_protected_place_in, strip_prefix_ignore_case};
     use std::path::{Path, PathBuf};
 
