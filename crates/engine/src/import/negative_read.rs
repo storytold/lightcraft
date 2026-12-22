@@ -29,6 +29,7 @@ struct ScanInputs {
     profile: Option<String>,
     /// Remove Hot Pixels (a raw's decode).
     outliers: bool,
+    infrared: bool,
 }
 
 impl ScanInputs {
@@ -40,6 +41,7 @@ impl ScanInputs {
             neutral: d.negative.measure_neutral,
             profile: Some(d.profile.id.clone()).filter(|id| crate::cmd::dcp_profiles::is_dcp_id(id)),
             outliers: d.removes_hot_pixels(),
+            infrared: d.infrared,
         }
     }
 }
@@ -224,6 +226,7 @@ impl ScanReader {
                     denoise: None,
                     camera_profile: profile.clone(),
                     outliers: p.develop.removes_hot_pixels(),
+                    infrared: crate::media::uses_infrared(&p, &p.develop),
                     lens: crate::media::chosen_lens(&p),
                     reduced: None,
                 };

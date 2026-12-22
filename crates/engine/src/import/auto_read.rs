@@ -117,7 +117,7 @@ impl AutoRead {
     }
 
     fn apply_own(&self, s: &crate::Session, p: &lightcraft_catalog::Photo, d: &mut lightcraft_develop::DevelopSettings) -> bool {
-        if !s.media.decoded_fits(&self.src, p, &d.profile.id) {
+        if !s.media.decoded_fits(&self.src, p, d) {
             return false;
         }
         let info = self.src.info_or(crate::media::source_info(p));
@@ -220,7 +220,7 @@ impl AutoReader {
             return None;
         }
         let look = self.default_profile_of(r).and_then(|id| self.profiles.get(id)).cloned();
-        (look.as_ref().map(|p| &p.0) != self.profile_of(r).as_ref().map(|p| &p.0)).then(|| self.source_of(r, look))
+        (Self::infrared(r) || look.as_ref().map(|p| &p.0) != self.profile_of(r).as_ref().map(|p| &p.0)).then(|| self.source_of(r, look, false))
     }
 
     /// Whether the settings of the new photo `r` may end on an Auto a read has to work out: the import's preset names
@@ -232,8 +232,19 @@ impl AutoReader {
                 && (self.look_may_need_read(r) || r.sidecar.as_ref().is_some_and(|sc| sc.selects_auto_alone())))
     }
 
-    /// The thumbnail source of `r` decoded with `camera_profile`.
-    fn source_of(&self, r: &super::job::ReadyFile, camera_profile: Option<(String, Arc<DcpProfile>)>) -> SourceRef {
+    /// An infrared edit in a sidecar affects the photo's pixels, but not the import look used for Before.
+    fn infrared(r: &super::job::ReadyFile) -> bool {
+        if !r.info.develops_raw() || !lightcraft_catalog::relative_wb_format(&r.info.format) {
+            return false;
+        }
+        match r.sidecar.as_ref().and_then(|sc| sc.develop.as_ref()) {
+            Some(crate::sidecar::DevelopPatch::Full(d)) => d.infrared,
+            Some(crate::sidecar::DevelopPatch::Partial(v)) => v.get("infrared").and_then(serde_json::Value::as_bool) == Some(true),
+            None => false,
+        }
+    }
+
+    fn source_of(&self, r: &super::job::ReadyFile, camera_profile: Option<(String, Arc<DcpProfile>)>, infrared: bool) -> SourceRef {
         SourceRef::File {
             path: r.stored.clone(),
             max_edge: SourceLevel::Thumb.max_edge(),
@@ -242,6 +253,7 @@ impl AutoReader {
             denoise: None,
             camera_profile,
             outliers: r.info.kind == lightcraft_catalog::MediaKind::Raw,
+            infrared,
             lens: None,
             reduced: None,
         }
@@ -261,7 +273,7 @@ impl AutoReader {
             return None;
         }
         let profile = if settings { self.profile_of(r) } else { self.default_profile_of(r).and_then(|id| self.profiles.get(id)).cloned() };
-        let from = self.source_of(r, profile);
+        let from = self.source_of(r, profile, settings && Self::infrared(r));
         let converts = self.own_negative
             || self.default_for(r).is_some_and(|id| self.negative_defaults.contains(id))
             || r.sidecar.as_ref().is_some_and(|sc| sc.converts_negative());

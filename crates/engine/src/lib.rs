@@ -1351,6 +1351,30 @@ impl Session {
         }
     }
 
+    /// Track which cached pixels and negative measurements an edit supersedes.
+    fn track_decode_change(
+        &self,
+        p: &lightcraft_catalog::Photo,
+        settings: &DevelopSettings,
+        invalidated: &mut Vec<(PhotoId, bool)>,
+        forget_measurements: &mut Vec<PhotoId>,
+    ) {
+        // A different fit also selects a different smart preview. Forgetting the source
+        // clears its failed measurements too.
+        if p.fitted_look() && p.develop.infrared != settings.infrared {
+            invalidated.push((p.id, true));
+            return;
+        }
+        // Only imported camera profiles affect decoding. Creative profiles apply afterwards.
+        let camera_salt = |id: &str| if cmd::dcp_profiles::is_dcp_id(id) { self.media.camera_profile_salt(p, id) } else { 0 };
+        let profile_changed = p.develop.profile.id != settings.profile.id && camera_salt(&p.develop.profile.id) != camera_salt(&settings.profile.id);
+        let raw_changed = p.develops_raw() && (profile_changed || p.develop.removes_hot_pixels() != settings.removes_hot_pixels());
+        // A batch can leave a failed measurement without a preview to check against the next decode.
+        if raw_changed || lightcraft_pipeline::negative::enabled(&p.develop) != lightcraft_pipeline::negative::enabled(settings) {
+            forget_measurements.push(p.id);
+        }
+    }
+
     /// Apply `op` with `apply` (the catalog's way in for a new edit or for bringing back what
     /// was), then forget what the session cached of the photos it replaced.
     fn apply_through(
@@ -1405,17 +1429,7 @@ impl Session {
                                 None => denoise_changed.push((*id, model_changed)),
                             }
                         }
-                        // A batch can leave a failed measurement without a preview to
-                        // check against the next raw decode. Invalidate it on a change
-                        // of decode inputs as well as a real change of conversion state.
-                        // (only an imported camera profile is a decode input: a creative profile is applied after decoding)
-                        let camera_salt = |id: &str| if cmd::dcp_profiles::is_dcp_id(id) { self.media.camera_profile_salt(p, id) } else { 0 };
-                        let profile_changed =
-                            p.develop.profile.id != settings.profile.id && camera_salt(&p.develop.profile.id) != camera_salt(&settings.profile.id);
-                        let raw_changed = p.develops_raw() && (profile_changed || p.develop.removes_hot_pixels() != settings.removes_hot_pixels());
-                        if raw_changed || lightcraft_pipeline::negative::enabled(&p.develop) != lightcraft_pipeline::negative::enabled(settings) {
-                            forget_measurements.push(*id);
-                        }
+                        self.track_decode_change(p, settings, &mut invalidated, &mut forget_measurements);
                     }
                 }
                 Op::Relink { id, kind, .. } => {
@@ -2452,7 +2466,8 @@ impl Session {
         new_json["lens_blur"] = serde_json::json!(new.lens_blur);
         let mut delta = json_delta(&old_json, &new_json)?;
         if let Some(o) = delta.as_object_mut() {
-            for k in ["spots", "red_eye", "version", "process"] {
+            // A selection can mix converted and ordinary cameras, even of the same model.
+            for k in ["spots", "red_eye", "version", "process", "infrared"] {
                 o.remove(k);
             }
             // Automatic assignment follows each photo's own choice. Explicit Detail copy/paste can carry it.

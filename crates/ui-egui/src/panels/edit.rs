@@ -7,6 +7,7 @@ use egui::epaint::{Mesh, Vertex};
 use egui::{Align2, Color32, Pos2, Rect, RichText, Sense, Stroke, pos2, vec2};
 use lightcraft_catalog::PhotoId;
 use lightcraft_develop::{ControlSpec, DevelopSettings, Section, Track, WbMode, controls};
+use lightcraft_engine::cmd::dcp_profiles::is_dcp_id;
 use lightcraft_geom::Point;
 use lightcraft_pipeline::{PARAM_AMOUNTS, ParametricGraph};
 use lightcraft_raster::Histogram;
@@ -72,22 +73,13 @@ pub use sliders::{apply_slider_out, sub_title};
 pub(crate) use sliders::{control, control_override, end_hidden_drag, reload_preview_only};
 use sliders::{hdr_row, header_buttons, profile_menu, quick_develop, reset_tip, section};
 
-/// The source-info gate and existing merge command stay at the original photo's row.
-/// A binding proposes only this pass's bool; no UI copy of the develop value is kept.
-fn camera_local_tone_checkbox(ui: &mut egui::Ui, owner: PhotoId, current: bool) -> Option<bool> {
+/// A profile checkbox proposes a change to the displayed photo's setting.
+fn profile_checkbox(ui: &mut egui::Ui, owner: PhotoId, key: &str, label: &str, tooltip: &str, current: bool) -> Option<bool> {
     use craft::behavior::Proposal;
     use craft::ui::contract::Sizing;
 
-    let key = "check:profile.cameraLocalTone";
-    let label = crate::i18n::tr("Camera local tone mapping");
-    let tooltip = crate::i18n::tr("Apply the local tone mapping stored in the raw (Apple ProRAW), as the camera renders it");
-    let checkbox = || {
-        Checkbox::new(Bind::given(current))
-            .id_salt(("camera-local-tone", owner))
-            .label(label.to_owned())
-            .tooltip(tooltip.to_owned())
-            .sizing(Sizing::FillWidth)
-    };
+    let checkbox =
+        || Checkbox::new(Bind::given(current)).id_salt((key, owner)).label(label.to_owned()).tooltip(tooltip.to_owned()).sizing(Sizing::FillWidth);
     if ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx()) {
         // Measurement must not mount a live target or consume an old owner's release.
         let child = ui.new_child(egui::UiBuilder::new().max_rect(ui.available_rect_before_wrap()).sizing_pass().invisible());
@@ -384,19 +376,42 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         });
     });
     let local_tone = app.session.source_info(id).local_tone.is_some();
+    let infrared = app.session.catalog.photo(id).filter(|p| p.fitted_look() && !is_dcp_id(&p.develop.profile.id)).map(|p| p.develop.infrared);
     if super::profiles::shows_profile_amount(app, &d.profile.id) {
         control(app, ui, &d, "profile.amount", true);
-        // the check box below belongs to the same group
-        ui.add_space(if local_tone { gap.row } else { gap.section });
+        ui.add_space(if local_tone || infrared.is_some() { gap.row } else { gap.section });
     } else {
         end_hidden_drag(app, "profile.amount");
     }
-    // a raw carrying its own local tone mapping (Apple ProRAW's gain table map): off renders it as
-    // Lightroom Classic does, on as the camera does
-    if local_tone {
+    if local_tone || infrared.is_some() {
         egui::Frame::NONE.inner_margin(panel_margin(0.0, gap.section)).show(ui, |ui| {
-            if let Some(on) = camera_local_tone_checkbox(ui, id, d.profile.camera_local_tone) {
+            if local_tone
+                && let Some(on) = profile_checkbox(
+                    ui,
+                    id,
+                    "check:profile.cameraLocalTone",
+                    crate::i18n::tr("Camera local tone mapping"),
+                    crate::i18n::tr("Apply the local tone mapping stored in the raw (Apple ProRAW), as the camera renders it"),
+                    d.profile.camera_local_tone,
+                )
+            {
                 let _ = app.run("develop.merge", json!({"settings": {"profile": {"camera_local_tone": on}}, "label": "Camera Local Tone Mapping"}));
+            }
+            if let Some(current) = infrared
+                && let Some(enabled) = profile_checkbox(
+                    ui,
+                    id,
+                    "check:profile.infrared",
+                    crate::i18n::tr("Infrared camera look"),
+                    crate::i18n::tr("For infrared-converted cameras, use a look fitted to this RAW photo’s embedded JPEG. A fit may be unavailable."),
+                    current,
+                )
+                && app.session.active() == Some(id)
+            {
+                match app.run("develop.infrared", json!({"enabled": enabled})) {
+                    Ok(_) => ui.ctx().request_repaint(),
+                    Err(error) => app.toast(ui.ctx(), error),
+                }
             }
         });
     }

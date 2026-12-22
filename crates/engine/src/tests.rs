@@ -242,6 +242,41 @@ fn reset_edits_restores_a_raws_import_defaults() {
 }
 
 #[test]
+fn infrared_is_an_undoable_choice_for_one_fitted_raw_even_with_auto_sync() {
+    use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
+    let mut s = Session::new();
+    for (id, format) in [(1, "ARW"), (2, "ARW"), (3, "DNG"), (4, "JPEG")] {
+        let name = format!("frame-{id}.{format}");
+        let mut photo = Photo::new(PhotoId(id), Source::File { path: name.clone() }, &name, format, 16, 16, "");
+        if format != "JPEG" {
+            photo.kind = MediaKind::Raw;
+        }
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    }
+    s.execute("library.select", &json!({"ids":[1,2], "active":1})).unwrap();
+    s.execute("develop.autoSync", &json!({"on":true})).unwrap();
+    let original = active_dev(&s);
+    assert!(original.to_json().get("infrared").is_none());
+    assert!(s.execute("develop.infrared", &json!({"enabled":"yes"})).is_err());
+    s.execute("develop.infrared", &json!({"enabled":true})).unwrap();
+    assert_eq!(s.execute("develop.get", &json!({})).unwrap()["infrared"], true);
+    assert!(!s.develop_of(PhotoId(2)).unwrap().infrared);
+    let saved = active_dev(&s).to_json();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(active_dev(&s), original);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(active_dev(&s).to_json(), saved);
+    s.execute("develop.reset", &json!({})).unwrap();
+    assert!(!active_dev(&s).infrared);
+    for id in [3, 4] {
+        s.execute("library.select", &json!({"ids":[id]})).unwrap();
+        assert!(s.execute("develop.infrared", &json!({"enabled":true})).is_err());
+        assert!(s.execute("develop.merge", &json!({"settings":{"infrared":true}})).is_err());
+        assert!(!active_dev(&s).infrared);
+    }
+}
+
+#[test]
 fn demo_library_loads() {
     let mut s = demo();
     assert_eq!(s.visible().len(), 24);

@@ -293,6 +293,68 @@ fn source_from_before_a_lens_profile_change_is_not_accepted() {
     s.accept(&new);
     assert_ne!(s.media.source_usage().0, 0);
 }
+
+#[test]
+fn infrared_jobs_use_the_requested_raw_source() {
+    let mut s = crate::Session::new();
+    let id = PhotoId(1);
+    let mut photo = Photo::new(id, Source::File { path: "infrared.arw".into() }, "infrared.arw", "ARW", 32, 24, "");
+    photo.kind = MediaKind::Raw;
+    let stock = photo.camera_defaults();
+    photo.develop = Arc::new(stock.clone());
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    s.media.file_loader = Some(Arc::new(|_, _, with| {
+        let value = if with.infrared { [0.4, 0.2, 0.1] } else { [0.2; 3] };
+        Ok((Rgb32f::filled(32, 24, value), SourceInfo { raw: true, relative_wb: true, ..Default::default() }))
+    }));
+    s.media.preview_loader = Some(Arc::new(|_, _| Some(Rgba8::new(16, 16))));
+    let mut infrared = stock.clone();
+    infrared.infrared = true;
+
+    let stock_job = s.render_job(id, 1024, 1024, false, true).unwrap();
+    let stock_result = stock_job.run();
+    assert!(stock_result.rendered.is_ok());
+    s.accept(&stock_result);
+    let stock_tile = s.variant_job(id, &stock, 256).unwrap();
+    assert!(matches!(stock_tile.source, SourceRef::Fit { .. }));
+    let stock_key = stock_tile.key;
+
+    let infrared_tile = s.variant_job(id, &infrared, 256).unwrap();
+    assert_ne!(infrared_tile.key, stock_key);
+    assert_ne!(infrared_tile.source_key, stock_tile.source_key);
+    let tinted = infrared_tile.source.load_source().unwrap();
+    assert!(tinted.infrared && tinted.image.data[0][0] > tinted.image.data[0][2]);
+    let hover = s.preview_job(id, 1024, 1024, true, &infrared).unwrap();
+    assert_eq!(hover.source_key, infrared_tile.source_key);
+    assert!(hover.source.load_source().unwrap().infrared);
+
+    s.set_develop_keeping_wb(id, infrared, "Infrared").unwrap();
+    let infrared_job = s.render_job(id, 1024, 1024, false, true).unwrap();
+    assert_eq!(infrared_job.source_key, infrared_tile.source_key);
+    let infrared_result = infrared_job.run();
+    assert!(infrared_result.rendered.is_ok());
+    s.accept(&infrared_result);
+    s.accept(&stock_result);
+    let live = s.render_job(id, 1024, 1024, false, true).unwrap();
+    assert!(matches!(live.source, SourceRef::Loaded(ref src) if src.infrared), "a delayed stock decode cannot replace the cached IR source");
+    let before = s.render_job(id, 1024, 1024, true, true).unwrap();
+    assert_eq!(before.source_key, stock_tile.source_key);
+    assert!(!before.source.load_source().unwrap().infrared);
+    assert!(s.quick_view_job(id, 512, true).unwrap().embedded.is_none());
+    let export = s.export_job(id, 1800, 1800, lightcraft_pipeline::OutputSpace::Srgb, lightcraft_pipeline::OutputDepth::U8).unwrap();
+    assert_eq!(export.level, SourceLevel::Full);
+    assert!(export.source.load_source().unwrap().infrared);
+
+    s.undo_step().unwrap();
+    let undone = s.render_job(id, 1024, 1024, false, true).unwrap();
+    assert_eq!(undone.source_key, stock_tile.source_key);
+    let undone = undone.run();
+    s.accept(&undone);
+    s.accept(&infrared_result);
+    let live = s.render_job(id, 1024, 1024, false, true).unwrap();
+    assert!(matches!(live.source, SourceRef::Loaded(ref src) if !src.infrared), "a delayed IR decode cannot replace a stock source after Undo");
+}
+
 /// The loupe's hover preview (a preset or profile under the pointer) is cached by its key, so a database lens
 /// profile looked up again gives it a new key and the hover renders afresh instead of showing the old correction.
 #[test]

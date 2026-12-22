@@ -449,6 +449,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     // saved settings leave V1 out (`ProcessVersion::is_legacy`); here it is always stated
                     if let Some(o) = v.as_object_mut() {
                         o.insert("process".into(), json!(d.process));
+                        o.insert("infrared".into(), json!(d.infrared));
                     }
                     mark_missing_profile(s, v.pointer_mut("/profile"));
                     v

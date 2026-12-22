@@ -255,16 +255,18 @@ impl MediaCache {
 
     /// The facts of photo `id`'s cached sources: the decoder's when one has them, else `header`
     /// (with a smart preview's stored camera tone curve). Only sources developed with `profile` (the photo's imported
-    /// camera profile tag, [`Self::camera_profile_of`], or none) and with the profile chosen by hand `lens`
-    /// ([`chosen_lens`]) count: one made with another has its facts.
-    pub(super) fn source_facts(&self, id: PhotoId, header: SourceInfo, profile: Option<&str>, lens: Option<&EmbeddedLens>) -> SourceInfo {
+    /// camera profile tag, [`Self::camera_profile_of`], or none), the photo's infrared mode and its chosen lens
+    /// ([`chosen_lens`]) count.
+    pub(super) fn source_facts(&self, p: &Photo, header: SourceInfo, profile: Option<&str>, lens: Option<&EmbeddedLens>) -> SourceInfo {
+        let id = p.id;
+        let infrared = super::uses_infrared(p, &p.develop);
         let cached = || {
             self.thumbs
                 .peek(&id)
                 .into_iter()
                 .chain(self.previews.iter().filter(|e| e.0 == id).map(|e| &e.1))
                 .chain(self.full.iter().filter(|e| e.0 == id).map(|e| &e.1))
-                .filter(|s| s.camera_profile.as_deref() == profile && s.fits_lens(lens))
+                .filter(|s| s.infrared == infrared && s.camera_profile.as_deref() == profile && s.fits_lens(lens))
         };
         match cached().find(|s| s.info.is_some()).or_else(|| cached().next()) {
             Some(s) => s.info_or(header),
@@ -446,6 +448,7 @@ impl MediaCache {
 
     fn source_ref_plain(&mut self, p: &Photo, level: SourceLevel, cached: bool, wanted: Option<(String, Arc<DcpProfile>)>) -> SourceRef {
         let outliers = p.develop.removes_hot_pixels();
+        let infrared = super::uses_infrared(p, &p.develop);
         let lens = chosen_lens(p);
         // (a source developed with another camera profile, or none, doesn't stand in; a smart preview
         // has no camera profile, so a cached proxy source only stands in while the original is offline —
@@ -489,18 +492,20 @@ impl MediaCache {
                 }
             }
             let mut r = self.origin_ref(&p.source, max_edge);
-            if let SourceRef::File { fallback, camera_profile, outliers: o, lens: l, .. } = &mut r {
+            if let SourceRef::File { fallback, camera_profile, outliers: o, infrared: ir, lens: l, .. } = &mut r {
                 *fallback = Some(sp);
                 *camera_profile = wanted;
                 *o = outliers;
+                *ir = infrared;
                 *l = lens;
             }
             return r;
         }
         let mut r = self.origin_ref(&p.source, max_edge);
-        if let SourceRef::File { camera_profile, outliers: o, lens: l, .. } = &mut r {
+        if let SourceRef::File { camera_profile, outliers: o, infrared: ir, lens: l, .. } = &mut r {
             *camera_profile = wanted;
             *o = outliers;
+            *ir = infrared;
             *l = lens;
         }
         r
@@ -565,27 +570,30 @@ impl MediaCache {
         self.camera_profiles.get(profile_id).map_or(0, |d| u128::from(d.fingerprint))
     }
 
-    /// Whether `a` was decoded as settings of photo `p` that have the profile setting `profile_id` need: with the camera
-    /// profile it names and the lens chosen by hand for `p` (a raw's Remove Hot Pixels, which moves a single photosite,
-    /// is not asked). The import look of a photo may name another camera profile than its settings do.
-    pub(crate) fn decoded_fits(&self, a: &DecodedSource, p: &Photo, profile_id: &str) -> bool {
-        let wanted = self.camera_profile_named(profile_id);
-        a.camera_profile.as_deref() == wanted.as_ref().map(|(id, _)| id.as_str()) && a.fits_lens(chosen_lens(p).as_deref())
+    /// Whether `a` uses the settings' infrared mode and camera profile, and the photo's chosen lens.
+    /// An import look can have different settings from the photo's current edit.
+    pub(crate) fn decoded_fits(&self, a: &DecodedSource, p: &Photo, settings: &DevelopSettings) -> bool {
+        let wanted = self.camera_profile_named(&settings.profile.id);
+        a.infrared == super::uses_infrared(p, settings)
+            && a.camera_profile.as_deref() == wanted.as_ref().map(|(id, _)| id.as_str())
+            && a.fits_lens(chosen_lens(p).as_deref())
     }
 
     /// A cached decoded source may stand in for photo `p` developed with camera profile `wanted`.
     /// A source decoded from a smart preview only stands in while the original is offline: its
     /// camera profile is also none, so a profile match would keep the proxy after the drive returns.
     fn cached_source_stands_in(&self, a: &DecodedSource, p: &Photo, wanted: Option<&(String, Arc<DcpProfile>)>) -> bool {
-        if a.from_proxy { self.original_offline(p) } else { a.camera_profile.as_deref() == wanted.map(|(id, _)| id.as_str()) }
+        a.infrared == super::uses_infrared(p, &p.develop)
+            && if a.from_proxy { self.original_offline(p) } else { a.camera_profile.as_deref() == wanted.map(|(id, _)| id.as_str()) }
     }
 
     /// How to load photo `p`'s original at most `max_edge` pixels long, with the photo's Remove Hot
-    /// Pixels setting and its profile chosen by hand (the opening smart-preview refresh must not drop either).
+    /// Pixels and infrared settings and its profile chosen by hand.
     pub fn origin_ref_of(&mut self, p: &Photo, max_edge: usize) -> SourceRef {
         let mut r = self.origin_ref(&p.source, max_edge);
-        if let SourceRef::File { outliers: o, lens, .. } = &mut r {
-            *o = p.develop.removes_hot_pixels();
+        if let SourceRef::File { outliers, infrared, lens, .. } = &mut r {
+            *outliers = p.develop.removes_hot_pixels();
+            *infrared = super::uses_infrared(p, &p.develop);
             *lens = chosen_lens(p);
         }
         r
@@ -609,6 +617,7 @@ impl MediaCache {
                         denoise: None,
                         camera_profile: None,
                         outliers: false,
+                        infrared: false,
                         lens: None,
                         reduced: None,
                     },
@@ -622,6 +631,7 @@ impl MediaCache {
                 denoise: None,
                 camera_profile: None,
                 outliers: false,
+                infrared: false,
                 lens: None,
                 reduced: None,
             },

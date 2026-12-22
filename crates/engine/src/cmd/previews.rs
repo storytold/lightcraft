@@ -1263,8 +1263,8 @@ fn original_only(source: crate::media::SourceRef) -> Option<crate::media::Source
     use crate::media::SourceRef;
     match source {
         // (a smart preview keeps the file's own colour: an imported camera profile is applied when the original is read)
-        SourceRef::File { path, max_edge, loader, denoise, outliers, lens, .. } => {
-            Some(SourceRef::File { path, max_edge, loader, fallback: None, denoise, camera_profile: None, outliers, lens, reduced: None })
+        SourceRef::File { path, max_edge, loader, denoise, outliers, infrared, lens, .. } => {
+            Some(SourceRef::File { path, max_edge, loader, fallback: None, denoise, camera_profile: None, outliers, infrared, lens, reduced: None })
         }
         SourceRef::Loaded(d) if d.info.is_some() && !d.from_proxy && !d.reduced => Some(SourceRef::Loaded(d)),
         source @ SourceRef::Demo { .. } => Some(source),
@@ -1307,7 +1307,7 @@ pub(super) fn orf_upgrade(
     if photo.preview_only.is_none() || !photo.format.eq_ignore_ascii_case("ORF") {
         return None;
     }
-    let source = s.media.origin_ref_of(&photo, crate::media::SourceLevel::Preview.max_edge());
+    let mut source = s.media.origin_ref_of(&photo, crate::media::SourceLevel::Preview.max_edge());
     let availability = s.media.smart_availability.clone();
     Some(move |info: &crate::media::ProbeInfo| {
         if info.preview_only.is_some() || !info.format.eq_ignore_ascii_case("ORF") || info.kind != lightcraft_catalog::MediaKind::Raw {
@@ -1323,6 +1323,9 @@ pub(super) fn orf_upgrade(
         sensor.preview_only = None;
         sensor.content_hash.clone_from(&info.content_hash);
         sensor.file_size = info.file_size;
+        if let crate::media::SourceRef::File { infrared, .. } = &mut source {
+            *infrared = crate::media::uses_infrared(&sensor, &sensor.develop);
+        }
         let path = crate::smart::PreviewPath::new(&dir, &sensor);
         let job = SmartJob { refresh_only: false, id, path, source: Some(source), ages: Ages::of(&sensor), availability };
         let counts = smart_jobs(&dir, None, vec![job], None, Some((&previous, info)));
@@ -1394,6 +1397,7 @@ fn smart_jobs(
             let valid = reusable.is_some();
             let existing = reusable.unwrap_or_else(|| path.resolve());
             let expected_raw = path.expected_raw();
+            let expected_infrared = path.expected_infrared();
             if valid {
                 availability.confirm(&existing, expected_raw);
             }
@@ -1454,6 +1458,9 @@ fn smart_jobs(
                         {
                             mismatch = true;
                             return Err("source interpretation changed; use Reload from Disk before building smart previews".into());
+                        }
+                        if src.infrared != expected_infrared {
+                            return Err("smart preview needs the original decoded with its infrared setting".into());
                         }
                         let info = src.info_or(Default::default());
                         crate::smart::encode_with_lens_key(&src.image, Some(&info), lens_key)
@@ -1533,7 +1540,7 @@ fn smart(s: &mut Session, p: &Value) -> Result<Value> {
             continue;
         }
         let path = crate::smart::PreviewPath::new(&dir, &ph);
-        // Decode the original afresh, with the photo's hot-pixel setting. Cached sources may
+        // Decode the original afresh, with the photo's hot-pixel and infrared settings. Cached sources may
         // carry an imported profile or predate the lens database captured by smart_run.
         let source = (!discard).then(|| s.media.origin_ref_of(&ph, crate::media::SourceLevel::Preview.max_edge()));
         jobs.push(SmartJob { refresh_only: false, id, path, source, ages: Ages::of(&ph), availability: s.media.smart_availability.clone() });
@@ -1922,6 +1929,7 @@ mod tests {
             denoise: None,
             camera_profile: None,
             outliers: false,
+            infrared: false,
             lens: None,
             reduced: None,
         };
@@ -2280,6 +2288,43 @@ mod smart_provenance_tests {
             check_pixels();
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[test]
+    fn infrared_smart_previews_keep_separate_pixels_from_stock() {
+        let dir = temp("infrared-proxy").unwrap();
+        let mut stock = rendered_photo(&dir, 1, "original.arw");
+        stock.format = "ARW".into();
+        stock.kind = MediaKind::Raw;
+        let mut infrared = stock.clone();
+        Arc::make_mut(&mut infrared.develop).infrared = true;
+        let original_proxy = PreviewPath::new(&dir, &stock);
+        let infrared_proxy = PreviewPath::new(&dir, &infrared);
+        let mut session = crate::Session::new();
+        session.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(stock.clone()) }).unwrap();
+        session.media.smart_dir = Some(dir.clone());
+        session.media.file_loader = Some(Arc::new(|_, _, with| {
+            assert!(with.dcp.is_none());
+            let value = if with.infrared { [0.4, 0.2, 0.1] } else { [0.2; 3] };
+            Ok((lightcraft_raster::Rgb32f::filled(32, 24, value), lightcraft_pipeline::SourceInfo { raw: true, ..Default::default() }))
+        }));
+        let command = serde_json::json!({"ids": [1]});
+        assert_eq!(session.execute("library.smartPreviews", &command).unwrap()["built"], 1);
+        let legacy = dir.join(format!("{:032x}.lcsp", lightcraft_preview::Hasher128::new().str(&crate::media::content_key(&stock)).finish().0));
+        std::fs::copy(original_proxy.write_path(), &legacy).unwrap();
+        assert!(infrared_proxy.load().is_err(), "the stock shard and content-only proxy cannot serve IR");
+
+        session.set_develop_keeping_wb(infrared.id, (*infrared.develop).clone(), "Infrared").unwrap();
+        assert_eq!(session.execute("library.smartPreviews", &command).unwrap()["built"], 1);
+        session.media.file_loader = None;
+        let proxy = session.media.source_ref(&infrared, SourceLevel::Preview).load_source().unwrap();
+        assert!(proxy.infrared && proxy.from_proxy);
+        assert!(proxy.image.data[0][0] > proxy.image.data[0][2] + 0.1);
+        session.media.insert_source(infrared.id, SourceLevel::Preview, proxy);
+        let proxy = session.media.source_ref(&stock, SourceLevel::Preview).load_source().unwrap();
+        assert!(!proxy.infrared && proxy.from_proxy);
+        assert!((proxy.image.data[0][0] - proxy.image.data[0][2]).abs() < 0.02);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
