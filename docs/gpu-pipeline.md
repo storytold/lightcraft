@@ -30,6 +30,28 @@ per-pixel decision. At 6000 × 4000 with lens warp + perspective the mask takes
 ~2.7 ms (32 threads; ~24.5 ms on one) instead of ~30 ms (~580 ms), and only
 when warped geometry rebuilds.
 
+## Lens Blur
+
+The CPU prepares a circle of confusion for each pixel from the focus shape,
+subject estimate, brushes or mask. Each active pass uploads that single float
+plane. For a 24 MP global blur this transfers 96 MB instead of reading and
+writing 288 MB of scene-linear RGB each way. A linear-stage cache hit skips
+the pass entirely.
+
+The GPU reuses one weighted grid to build four disc-filtered levels. The grids
+follow the full image origin when the renderer zooms. A single pass samples
+the two levels around each pixel’s blur strength and writes the result back
+to the linear image. The strength plane takes 4 bytes per pixel, the weighted
+grid takes 16 bytes per cell of the largest level, and the filtered levels
+take 12 bytes per cell in total. These figures exclude the input, staging
+buffers and pooled allocations.
+
+Masks run in order. A single blur pass checks its buffer limits before
+changing any pixels. With multiple passes the renderer also keeps one RGB
+copy, so if a later mask needs image data (for example a luminance range
+or Auto Mask), or a later pass exceeds a device limit or the free-memory
+budget, the CPU can replay the stack from the original.
+
 ## Backends, environment variables and troubleshooting (issue #136)
 wgpu loads the driver of **every** backend in an instance's set while it enumerates adapters — even
 when it then picks another one. A Vulkan driver that crashes there (issue #136: an access violation
@@ -52,6 +74,18 @@ Overrides (read once at launch):
 - else `WGPU_BACKEND` (wgpu's own variable, same names) — before #136 only the window honoured it,
   the compute device always used Vulkan + DX12 (+ Metal).
 - `LIGHTCRAFT_GPU=0`: GPU rendering off for the process (the window is unaffected).
+- `LIGHTCRAFT_GPU=1` (also `on`, `true`, `yes`): GPU rendering on whatever the card. It overrides the
+  older-AMD rule below (the preference still applies in the app).
+- On macOS, an older AMD card (GCN up to Polaris, driven by `AMDRadeonX4000`: Radeon R7/R9 M-series,
+  HD 7000/8000, FirePro D300/D500/D700, Radeon Pro 450–580X, RX 460–590; `backend::is_older_amd`) keeps the
+  GPU off for the process, because GPU rendering has frozen the whole Mac there (issues #5813, #5951). The
+  card `pick_adapter` would choose is looked up once, adapter only, never a device. The CLI and MCP
+  stay on the CPU unless `LIGHTCRAFT_GPU=1`. The desktop app lets its preference decide instead
+  (`gpu::allow_older_amd`): the first start on such a Mac saves *Use the GPU for rendering* unchecked
+  (`olderAmdChecked` in `ui.json`) with a notice, and after that the checkbox rules, live. The AI mask
+  model (SAM 3 on Metal) follows the same switch, except that with `LIGHTCRAFT_GPU=1` set it can use Metal
+  even while the box is unchecked; choose CPU under Settings ▸ Performance ▸ AI masks ▸ Run on to keep it
+  off the GPU.
 - Both `LIGHTCRAFT_GPU=0` and `LIGHTCRAFT_GPU_BACKEND=off` also keep AI Denoise, the face models
   and the AI mask model (SAM 3 on Metal) on the CPU.
 - `LIGHTCRAFT_GPU_ADAPTER=<part of a card's name>` (any case, e.g. `4070`, `radeon`, `"rtx 4070 super"`):
@@ -126,12 +160,16 @@ hung inside the Vulkan loader as it opened the driver.
 `~/.config/lightcraft`) just before the compute device is created and its kernels are compiled (and, on the first
 AI denoise, before that network's kernels are) and removes it as soon as that returns, successfully or
 not (issue #250: Apple's Metal compiler, `MTLCompilerService`, aborting on a kernel on an older Intel
-Mac). A kernel the driver refuses without crashing is caught by wgpu error scopes: the log says why
+Mac). The file is flushed to disk when it is written, as a machine reset can follow. It also covers
+GPU renders (#5951): from the start of each render until the first one in the process has finished on the GPU, and
+afterwards only for a render that has run longer than 5 s (a watcher thread writes it then, and
+removes it when that render ends; renders that finish sooner touch no file). A kernel the driver refuses without crashing is caught by wgpu error scopes: the log says why
 (`gpu: rendering on the CPU: …`) and renders stay on the CPU. `LIGHTCRAFT_GPU=0` (or Settings ▸
 uncheck *Use the GPU for rendering*) forces the CPU path from the start. If the marker is still there at the next launch, the process died inside
 the driver: LightCraft starts with GPU rendering off (the preference is saved unchecked), removes the
 marker and says so in a notice. Checking *Use the GPU for rendering* again tries the GPU once more
-(and re-arms the sentinel). Not with `LIGHTCRAFT_NO_PREFS` (tests, scripts), and not in a `--memory` session,
+(and re-arms the sentinel). The marker is per settings folder, so starting a second LightCraft while the
+first is in a marked render can read that marker, report a crash and turn the GPU off. Not with `LIGHTCRAFT_NO_PREFS` (tests, scripts), and not in a `--memory` session,
 which writes nothing: it neither arms the sentinel nor removes a marker it finds (it still starts with GPU
 rendering off when one is there, and the next ordinary launch reports and clears it). Killing the app during
 the ~0.3 s of device creation, or two instances starting at the same moment, can trip it falsely —
@@ -187,6 +225,18 @@ restart, or launch files still waiting for the library chooser, end in the "Ligh
 dialog instead, and the next start renders on the CPU; a `--memory` session also stops, but records
 nothing. Turn the GPU back on in Settings ▸ Performance after a driver update.
 
+**The whole Mac freezes or restarts while photos render (macOS, older AMD cards; issues #5813, #5951).**
+On Radeon cards driven by `AMDRadeonX4000` (a MacBook Pro with a Radeon Pro 4xx/5xx or R9 M-series,
+an iMac or Mac Pro with an older Radeon or FirePro) the driver can hang in GPU rendering and take
+WindowServer, and then the Mac, with it. LightCraft starts with GPU rendering off on such a Mac and says
+so. Turn it on in Settings ▸ Performance ▸ *Use the GPU for rendering* at your own risk. If a freeze or
+reset happens while the render marker above is written, it is found at the next launch and the GPU goes off
+again. After the first render of a run has succeeded, a whole-machine freeze within the first 5 s of a later
+render can leave no marker: then uncheck the box yourself. Start with `LIGHTCRAFT_GPU=0` to keep GPU rendering off for certain. If the window itself
+freezes, `LIGHTCRAFT_GPU_BACKEND=glow` draws it with OpenGL instead of Metal. `LIGHTCRAFT_GPU=1`
+overrides the older-AMD rule for that start. A render that came back with pixels the GPU never wrote ("incomplete image") is
+recorded in `gpu-lost.marker` too, so the next launch renders on the CPU.
+
 **Window never appears, "not responding" (Windows, NVIDIA; issue #374).** With *Shader Cache Size*
 set to **Disabled** in NVIDIA Control Panel (Manage 3D settings → Global Settings), NVIDIA's driver
 walks the whole system drive while the window's GPU device is created (`D3D12CreateDevice` →
@@ -213,15 +263,17 @@ walks the drive.
   `finish` kernel keeps values up to the edit's peak, encodes with the exact sRGB curve and writes
   three linear floats per pixel into `out` (within 1 step of 8 on the sRGB curve of the CPU's float
   render, 0.02 on average: `hdr_float_render_matches`). These render on the CPU: 16-bit and linear float exports,
-  Visualize HDR (it draws the float render over the 8-bit one), soft proofs to an output device's
-  profile (a printer or paper profile), and photos with a content-aware Fill spot (no GPU kernel
-  for it).
+  Visualize HDR (it draws the float render over the 8-bit one), and soft proofs to an output device's
+  profile (a printer or paper profile).
 - Anything the GPU path cannot do returns `None` and the CPU renders instead: no adapter (CI
   machines, software-only adapters), `LIGHTCRAFT_GPU=0` or `LIGHTCRAFT_GPU_BACKEND=off` (whole
   process; see [Backends](#backends-environment-variables-and-troubleshooting-issue-136)), the `app.gpu {enabled}`
-  command (runtime preference; `ui.inspect` → `perf.gpu` shows the adapter), a buffer larger than
-  the device's storage-buffer limit, or a render the device did not complete correctly (see
-  [Limits, failures and the CPU fallback](#limits-failures-and-the-cpu-fallback)).
+  command (runtime preference; `ui.inspect` → `perf.gpu` shows the adapter), a view render (with a
+  stage cache), an overlay, a row, or an auxiliary table larger than the device's storage-buffer
+  limit, or a render the device did not complete correctly (see
+  [Limits, failures and the CPU fallback](#limits-failures-and-the-cpu-fallback)). An export whose
+  frame buffers exceed that limit does not fall back: the GPU finishes it in row bands (see
+  [Limits](#limits-failures-and-the-cpu-fallback)).
 - wasm32: the crate compiles to the CPU fallback (WebGPU needs asynchronous device creation and a
   device shared with the canvas — open item below).
 
@@ -252,7 +304,10 @@ walks the drive.
   the Heal tone correction as two device Gaussians, `spot_apply`; Remove's 48 candidate sources are
   scored by `spot_score` and only the scores are read back; layout and candidates from
   `spots::{layout, candidates, ring_dirs, score_radii, rank}`) run on the device in `lin_cpu`'s
-  order. The histogram is counted on the device (`hist`, atomics, the same sampling grid as
+  order. Content-aware Fill in every process version and all spots from V14 onward use the
+  CPU for each spot's rectangle. They read patches from the original image, blend against the
+  current pixels in stroke order and upload the corrected rectangle. The rest of the render
+  stays on the device. The histogram is counted on the device (`hist`, atomics, the same sampling grid as
   `Histogram::of_srgb8`, so it is exact).
 - Soft proofing against an output space (`RenderRequest::proof`, with its destination and display gamut
   warnings) runs in `finish`; a proof against an output-device profile (its 3D table) renders on the CPU.
@@ -298,13 +353,21 @@ cannot vouch for:
 - **Readback.** The wait has a timeout (60 s); a failed wait, map error or missing map callback
   fails the render (before, a lost device left the readback waiting forever).
 - **Limits.** The device is created with the adapter's limits; every buffer is checked against
-  `min(max_storage_buffer_binding_size, max_buffer_size)` when it is created. A render with a
-  buffer over the limit (24 MP RGB f32 = 275 MiB; a 128 MiB WebGPU-default device; many masks)
-  falls back for that render, without a device error. Dispatches stay under 65535 workgroups per
-  dimension (`groups1` folds 1-D kernels onto two axes). Exports over the limit are not tiled:
-  most stages need neighbourhoods tens to hundreds of pixels wide (guided filters at clarity /
-  base radius, dehaze dark channel) and some need global values (airlight percentile), so tiles
-  would need wide overlaps and a two-pass plan — the CPU renders those exports instead.
+  `min(max_storage_buffer_binding_size, max_buffer_size)` when it is created. If RGB f32 or the packed mask
+  and chroma planes exceed that limit (24 MP RGB needs 275 MiB on a 128 MiB adapter), ordinary
+  8-bit and float HDR renders without a view's stage cache (exports) prepare the full frame on the CPU. This keeps neighbourhood
+  filters and global values such as dehaze airlight consistent. The GPU finishes one band of
+  rows at a time, using local buffer indices and full-frame coordinates for vignette, grain
+  and dither. The same input buffers are refilled after each checked readback. Mask and
+  detail planes are packed directly at the actual row count, including a short final band.
+  A failed band invalidates the entire result. Different band heights yield identical samples
+  for the same preparation. Whole-frame GPU preparation can round differently from CPU
+  preparation, so comparisons across that boundary use the CPU/GPU tolerances above.
+  A view's render (with a stage cache) is not banded: it falls back to the CPU render, which
+  reuses the cached stages instead of redoing the whole preparation on every slider frame.
+  Host memory still scales with the full frame. Oversized diagnostic overlays, a row that cannot fit, or an oversized auxiliary
+  table still trigger CPU fallback. Dispatches stay under 65535 workgroups per dimension
+  (`groups1` folds 1-D kernels onto two axes).
 - **Sanity checks on the result.** The output buffer is cleared before the per-pixel stage, which
   writes alpha 255 everywhere: any pixel without it means work did not run, and the GPU is not used
   again (`incomplete image`). An entirely black result (n ≥ 4096 pixels) is re-rendered on the CPU
@@ -359,6 +422,11 @@ non-Apple GPU verified: all 16 tests pass, 135 compared cases. 124 differ by max
 bit-identical, and one (the point colour range overlay) has max 2 LSB on 0.0002% of pixels. Worst
 mean 0.0003 LSB. That is the same picture as on Metal, inside the bounds
 (`cargo test -p lightcraft-gpu --release --test it equivalence:: -- --nocapture`).
+
+**Intel Iris Xe (RPL-U, ANV, Mesa 26.0.8, Linux 7.0), 2026-12-11**, the first Intel GPU verified: all
+35 tests pass with an empty skip log, 419 compared cases. 28 are bit-identical and every 8-bit case
+differs by max 1 LSB. The float HDR cases differ by at most 0.135 of an 8-bit step (the banded
+3000 × 2000 render), the others by at most 0.028.
 
 **Running them without a GPU (issue #1050).** `Gpu::new` turns down software adapters, so on a
 machine without a hardware GPU (a VM, a container) every GPU test skips.
@@ -495,8 +563,12 @@ view shows a GPU-resident draft reads that texture back for the picture (`Screen
 A view's stages keep an uploaded source only up to 96 MB (a Preview-level source); a bigger one (the original a zoom window is cut from) is kept once, outside the views' stages, for all views of the photo (the Before and After windows and every pan share it; the Before window of a Before/After waits at first open until the After's job has handed the original over, or each would decode and upload its own copy) and given back when the app idles with no zoom window on screen (a zoomed view keeps it for its next pan: a 64 MP original is 800 MB to upload again; issue #323: kept per view it counted against the stage budget on every tick of a drag, and not kept every new window uploaded 288 MB again).
 - `library.memory` reports what the engine's caches hold (decoded thumbnail / preview / full-size
   sources, rendered previews) and the GPU renderer's device buffers (allocated, of which pooled
-  and retired); `ui.inspect` → `memory` adds the loupe's stage caches (CPU images, GPU buffers)
-  and the textures.
+  and retired), and beside them the `catalog`: how many photos it holds and the least their
+  records take, which no share of the budget limits. `ui.inspect` → `memory` adds the loupe's
+  stage caches (CPU images, GPU buffers), the textures, and the grid's `thumbnails`: how many
+  pictures, their bytes, the budget (a quarter of the memory budget) past which the ones off
+  screen are dropped (those on screen or asked for in the last two frames stay, over it if need
+  be) and the failures remembered (past 1,024 those of photos off screen are dropped).
 - Heap profile: build `lightcraft-cli` with `--features dhat-heap`; `library.memory` then also
   reports live/peak heap bytes and the run writes `dhat-heap.json` (`LIGHTCRAFT_DHAT_FILE`), whose
   allocation sites at the peak (`t-gmax`) show who holds the memory.
@@ -516,6 +588,10 @@ A view's stages keep an uploaded source only up to 96 MB (a Preview-level source
   and cgroup limits: on Linux it is the smaller of `MemTotal` and the process's cgroup memory limit
   (`memory.max`, walking the process's cgroup and up to 64 ancestor levels towards the mount point;
   v1 `memory.limit_in_bytes`), as is merge's 75 %.
+- On desktop, after 60 s without rendering, the renderer clears per-view CPU and GPU stage
+  caches and frees any buffers they return to the pool. The displayed textures stay on screen.
+  The next edit rebuilds the stages. Pending work or a zoom window (including Before and
+  Compare) prevents both idle trims so the next pan can reuse the uploaded original.
 - Decodes free the file's bytes and the raw samples as soon as they are consumed and colour /
   crop / orient in place. macOS keeps freed large blocks resident ("reusable") until the system
   is short of memory, so the resident size climbed with every photo decoded; the apps install
@@ -697,9 +773,10 @@ on the GPU. Settings ▸ Performance ▸ AI masks ▸ Run on: CPU keeps all of i
 ## Open items
 - WebGPU in the browser build (async init, single device per canvas).
 - Sky/Subject heuristics (replaced by the segmenter in M12); the ProRAW local tone map.
-- Tiling for sources / outputs beyond the buffer limit (24 MP+ on WebGPU-default limits, 60 MP+
-  on most desktop adapters; these render on the CPU now): tile with overlap equal to the largest
-  filter radius, with global values (airlight) from a first pass.
+- Streaming or tiled export, and whole-frame GPU preparation, for outputs beyond the buffer limit
+  (24 MP+ on WebGPU-default limits, 60 MP+ on most desktop adapters): these now prepare on the
+  CPU and finish on the GPU in row bands, with host memory still scaling with the frame. Tile with
+  overlap equal to the largest filter radius, with global values (airlight) from a first pass.
 - Integrated GPUs much slower than the CPU (issue #78's GT1): a measured per-device choice of the
   faster path for exports.
 - Large-radius blurs at full size (dehaze dark channel at 24 MP) dominate the export: a summed-area

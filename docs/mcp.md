@@ -253,8 +253,16 @@ when a path is optional. The image-only `render_preview` and `ui_screenshot` rem
 and non-destructive. These annotations are client hints, not a file-access sandbox.
 `export` is not idempotent because the default conflict policy chooses a new filename on repeated calls.
 Unknown helper argument keys return JSON-RPC `-32602` naming the key and accepted arguments.
-Generated `cmd_*` tools and nested command params remain free-form: the registry has prose
-parameter docs, not machine-readable schemas. Existing command validation (including strict
+Generated `cmd_*` tools accept any keys: the registry has prose parameter docs, not
+machine-readable schemas. Each tool's input schema lists the top-level keys its doc names (with the
+doc's words as their description), typed only where that is certain: `boolean` for `bool` params and
+`string` for text keys such as `name`, `title` and `path`. Clients send untyped arguments as strings
+(`{"id": "11"}`), so the server turns a string that is a JSON number, boolean, null, list or object
+back into that value before the command runs, reading that command's doc to tell text from
+numbers: a key holds text when it is a known text key or its doc says text or name (`photosAlbum?:
+top-level album name`, `watermark?: text | {…}`). Text keeps its text, so an album can be named
+`2008`; it is only decoded when the string is a JSON list or object, or `null` where the doc offers
+it. Nested params stay free-form. Existing command validation (including strict
 export options) is preserved. Escaped tool panics return `isError: true`, and the session keeps
 serving; backend panics during resource reads or tool listing return an internal error.
 `prefs.setBackgroundPrep` rejects unknown setting names and rejects `settings` when `reset` is true.
@@ -279,11 +287,11 @@ per-request `_meta` receive `resultType: complete` and list/read cache hints; re
 |---|---|
 | `command_list {filter?, enabled_only?}` | Every command: id, label, menu, shortcut, parameter doc, enabled now |
 | `command_run {id, params?}` | Run any command by id. `develop.beginInteraction` returns `{interaction: number}`; passing `interaction` in `params` on follow-up commands (`develop.set`, `crop.*`, `develop.endInteraction`, `develop.cancelInteraction`) rejects the call with an error (`interaction <n> was replaced by interaction <m>` or `interaction <n> has ended`) instead of writing into or ending another client's interaction. Omitting `interaction` keeps the unscoped behaviour. |
-| `import {paths, album?, mode?, destination?, organize?, rename?}` | Import files/folders (folders are scanned recursively); the first new photo becomes active. `mode: "copy"` copies into `destination` (default: the library's Originals/), `mode: "move"` moves there (each original and its XMP sidecars are removed from the source only after the copy is verified and catalogued; duplicates and failures keep their sources; the result's `moved` / `kept` list what moved and what stayed, and why; undo leaves the moved files at the destination), filed by `organize`: `date` (YYYY/YYYY-MM-DD), `month`, `flat` or a folder template such as `{date:%Y}/{date:%Y%m%d}` (→ `2026/20260114`) or `{date:%Y}/{date:%B}` (→ `2026/January`; capture date, else the import date; always inside the destination), and named by the `rename` template (`command_run photo.renameTokens` lists the tags) |
+| `import {paths, album?, mode?, destination?, organize?, missingDate?, rename?, event?}` | Import files/folders (folders are scanned recursively); the first new photo becomes active. `mode: "copy"` copies into `destination` (default: the library's Originals/), `mode: "move"` moves there (each original and its XMP sidecars are removed from the source only after the copy is verified and catalogued; duplicates and failures keep their sources; the result's `moved` / `kept` list what moved and what stayed, and why; undo leaves the moved files at the destination), filed by `organize`: `date` (YYYY/YYYY-MM-DD), `month` (YYYY/YYYY-MM), `yearMonth` (YYYY-MM), `flat` or a folder template such as `{date:%Y}/{date:%Y%m%d}` (→ `2026/20260114`) or `{date:%Y}/{date:%B}` (→ `2026/January`; capture date, else the file date or import date; always inside the destination), and named by the `rename` template (`command_run photo.renameTokens` lists the shared tags). Both import templates accept `{camera_serial_number}`, `{camera_make}`, `{lens_make}` and `{event}`. To combine a camera body serial number, capture time and original trailing digits, use `{camera_serial_number}_{date:%Y%m%d%H%M%S}_{num}`. In a file name, missing metadata leaves a gap; in a folder template, a level with missing metadata is named `unknown`. When using `{event}`, supply `event` for that import, for example `"organize": "{date:%Y}/{event}", "rename": "{event}-{seq:3}", "event": "Spring concert"`. Slashes in the event name cannot make folders, and braces are literal. Without a capture date, `missingDate` can use the file date (`file`, default), a single `Unknown Date` folder (`unknown`) or `0000-00` (`zero`). The choice leaves file names and catalog dates alone and has no effect on a flat destination. Use `command_run library.autoImport` with `copy: true` and the same `organize` and `missingDate` settings for a watched folder. Its template cannot use `{event}`. |
 | `query_photos {filter?, sort?, offset?, limit?}` | Photos in the current view (or matching a catalog `Filter`, e.g. `{"rating":3}`). Unknown filter fields return an error with the valid names. Use `{"filter":{"text":"-keyword:Occasion"}}` to find photos without the keyword Occasion or any of its descendants. The same text works in the rules of `album.createSmart`. Use `{"filter":{"missing":"caption"}}` to find blank captions; other choices are `gps`, `keywords`, `title`, `camera`, `lens`, `creator`, `copyright`, `rating`, `flag` and `label`. Use `{"filter":{"jpegOnly":true}}` for JPEG photos. |
 | `select_photos {ids, active?, mode?}` | Set the selection / active photo. Every id (and `active`) must be in the library: an unknown id is a tool error (`no such photo 9999`) and the selection and active photo are left as they were |
 | `list_controls {section?}` | Every develop slider: id (`light.exposure`…), range, default, current value |
-| `get_develop {id?}` | Full develop-settings JSON, with `process`: the rendering process the photo is on ([process-versions.md](process-versions.md)) |
+| `get_develop {id?}` | Full develop-settings JSON, with `process`: the rendering process the photo is on ([process-versions.md](process-versions.md)), and `profile.missing: true` when the profile it names can't be rendered with (deleted, or its file missing or damaged): the photo keeps the id and renders without the profile (also in `lightcraft://photo/…` under `develop.profile`) |
 | `set_develop {id?, values?, settings?, label?}` | `values`: `{controlId: number}`; `settings`: partial develop JSON deep-merged. Undoable. A `crop.angle` value turns the crop as `crop.straighten` does: kept if it still fits, else shrunk to the largest crop of its aspect inside the photo (`settings` is merged as given, unfitted). White balance: `values` with `wb.temp` / `wb.tint` is Kelvin on raws with colour matrices (DNG, and cameras LightCraft has matrices for) and relative (6500 = as shot) elsewhere; a `settings.wb` with `temp` / `tint` and no `"scale": "kelvin"` is read on the relative scale on every raw, and one that names only `temp` or only `tint` resolves the field it leaves out against the photo, so that field keeps its look; on a photo still on As Shot (or on a named white balance preset, on a raw with matrices) the white it really renders is written out as Custom values first, so the number named takes effect instead of being stored unread (#2910, and its review); `apply_preset` resolves a preset that names one number the same way (see [control-protocol.md](control-protocol.md)) |
 | `apply_preset {preset, amount?, ids?}` | Apply a preset (ids from the `presets.list` command) |
 | `crop {id?, rect?, angle?, reset?}` | Normalized crop rect `[x0,y0,x1,y1]` and straighten angle; at least one of `rect`, `angle`, `reset: true`. The crop always ends inside the photo: an `angle` alone keeps the crop if it still fits, else shrinks it to the largest of its aspect that does |
@@ -421,6 +429,16 @@ invalid params, -32002 resource not found).
 With `--library`, a command whose change can't be written to disk (disk full, …) is an error too:
 `saved in memory but not written to disk: <reason>; LightCraft will retry` — the change is applied in the session and
 written by the next successful save (see [control-protocol.md](control-protocol.md#when-the-library-cant-be-saved)).
+
+Use `command_run` with `photo.labHistogram` to count CIE Lab samples in
+a render of the photo with its stored edits. It takes an optional photo `id`,
+render `size` and scope `space`. Like `photo.waveform` and `photo.vectorscope`,
+it decodes the file when needed without updating the catalog. As in Pixel
+Values, Lab uses the sRGB appearance and D65 white. It measures the edit
+without the window's soft proofing or hidden color grading wheels, so its
+counts differ from the Edit panel's Lab histogram while either is on.
+The arrays `l`, `a` and `b` each sum to `total`. L* bins run from 0 to 100.
+Subtract 128 from an a* or b* index for its signed value.
 
 ## One-shot commands: `lightcraft-cli run`
 

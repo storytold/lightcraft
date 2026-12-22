@@ -26,7 +26,7 @@
 
 mod alloc_release;
 mod appearance;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 mod appkit_defaults;
 #[cfg(test)]
 mod build_channel;
@@ -37,6 +37,8 @@ mod control_server;
 mod dialog_filter;
 mod editors;
 mod hdr_display;
+#[cfg(target_os = "macos")]
+mod keep_awake;
 mod logging;
 #[cfg(target_os = "macos")]
 mod native_menu;
@@ -74,7 +76,7 @@ mod session;
 
 use gpu_crash::{
     gpu_crash_check, gpu_lost_check_at, gpu_lost_marker_path, gpu_lost_reason, gpu_lost_restart_check, lost_again_too_soon, lost_device_panic,
-    record_gpu_lost, restart_after_gpu_lost, window_files,
+    older_amd_start, record_gpu_lost, remember_incomplete_image, restart_after_gpu_lost, window_files,
 };
 #[cfg(test)]
 use gpu_crash::{gpu_crash_check_at, gpu_crash_notice, restart_args, window_wgpu_options};
@@ -240,6 +242,19 @@ fn adopt_window_device(rs: &eframe::egui_wgpu::RenderState, ctx: &egui::Context)
     WindowTextures { device: rs.device.clone(), queue: rs.queue.clone(), renderer: rs.renderer.clone() }
 }
 
+impl App {
+    /// The app settings (`ui.json`) as the app quits: with what the session changed since the last logic pass, and the
+    /// window's last size.
+    fn save_settings_at_exit(&mut self) {
+        self.0.sync_settings_at_exit();
+        // (a size the window was just given is remembered too)
+        self.0.ui.window = self.1.window_at_exit(self.0.ui.window);
+        if let Err(e) = self.1.save(&self.0) {
+            log::error!("{e}");
+        }
+    }
+}
+
 impl eframe::App for App {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         // The transparency-capable DirectComposition window is a presentation workaround;
@@ -248,11 +263,12 @@ impl eframe::App for App {
     }
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         note_for_restart(&self.0);
+        remember_incomplete_image(MEMORY_SESSION.load(std::sync::atomic::Ordering::Relaxed), false);
         self.0.drain_ui_completions(ctx);
         #[cfg(target_os = "macos")]
         if let Some(m) = self.4.as_mut()
             && m.update(&mut self.0, ctx)
-            && lightcraft_ui_egui::panels::notices::may_close(&mut self.0)
+            && self.0.may_close_after_saving_edits(ctx)
         {
             // Quit from the menu bar: save exactly what closing the window saves (settings and
             // library, after the unsaved-changes check; otherwise its prompt shows), then end the
@@ -293,16 +309,14 @@ impl eframe::App for App {
         if let Some(window) = &self.2 {
             self.0.drain_ui_completions(&window.ctx);
         }
-        // (a size the window was just given is remembered too)
-        self.0.ui.window = self.1.window_at_exit(self.0.ui.window);
-        if let Err(e) = self.1.save(&self.0) {
-            log::error!("{e}");
-        }
+        self.save_settings_at_exit();
         if let Err(e) = self.0.session.close_library() {
             log::error!("saving the library failed: {e}");
         }
         // last, with everything saved: no render may be inside the GPU driver when the process ends
         stop_background_work_at_exit(&mut self.0, EXIT_WAIT);
+        // a render that finished during that wait may have come back incomplete: no frame follows
+        remember_incomplete_image(MEMORY_SESSION.load(std::sync::atomic::Ordering::Relaxed), true);
         // macOS only: the process ends below without running destructors, and only the lock's
         // `Drop` removes `catalog.lock.owner` (the OS frees the lock, not the note), so let go of
         // the library's lock here, saved or not (we leave either way). Elsewhere eframe drops the
@@ -340,7 +354,7 @@ fn stop_background_work_at_exit(app: &mut LightcraftApp, render_wait: std::time:
 }
 
 /// Import files passed on the command line once the library is open. Preserve an explicit Detail
-/// startup view; Grid and Last keep the existing Photo Grid launch behavior.
+/// startup view; Grid and Last open the remembered grid (#6404).
 fn start_launch_files(app: &mut LightcraftApp, files: Vec<String>) {
     if files.is_empty() {
         return;
@@ -349,7 +363,7 @@ fn start_launch_files(app: &mut LightcraftApp, files: Vec<String>) {
         log::warn!("import at launch: {e}");
     }
     if app.ui.settings.startup_view != lightcraft_ui_egui::state::StartupView::Detail {
-        app.ui.view = lightcraft_ui_egui::state::ViewMode::PhotoGrid;
+        app.ui.view = app.ui.grid();
     }
 }
 
@@ -555,6 +569,7 @@ fn main() -> eframe::Result {
     // portable `LightCraftData` folder for the crash log (a panic until here still reaches
     // standard error).
     install_panic_hooks(logger, in_memory);
+    MEMORY_SESSION.store(in_memory, std::sync::atomic::Ordering::Relaxed);
     // The log file: opened after the arguments, so `--version`, `--help` and a usage error leave
     // no file behind. Records logged until now are written to it first.
     let mut log_file = None;
@@ -573,11 +588,11 @@ fn main() -> eframe::Result {
         }
     }
     // before the menu bar exists, after the arguments: AppKit reads these defaults when it builds
-    // its menus, and `--version` / `--help` / a --memory session (issue #164) write nothing
+    // its menus, and `--version` / `--help` / a --memory session (issue #164) write nothing; a
+    // --memory session only reads the domains above the app's own. The keys a launch argument or
+    // an installed profile keeps on are told to the user once the window is up, in their language.
     #[cfg(target_os = "macos")]
-    if !in_memory {
-        appkit_defaults::install();
-    }
+    let appkit_rows_on = if in_memory { appkit_defaults::held_on_outside() } else { appkit_defaults::install() };
     // what the arguments name, resolved now: an empty or relative argument never becomes a drive
     // root, and a whole drive or home folder is not walked (issue #374)
     let LaunchArgs { files, library: launch_library, notices: launch_notices } = launch_imports(&files);
@@ -589,6 +604,11 @@ fn main() -> eframe::Result {
     let restart_library = library_dir.clone();
     if let Ok(mut l) = RESTART_LIBRARY.lock() {
         *l = restart_library.clone();
+    }
+    // "Auto" follows the system's preferred languages, as the web build follows the browser's:
+    // installed before the settings load, since a library without saved settings starts in it.
+    if let Some(language) = lightcraft_ui_egui::i18n::locale_from_tags(&sys_locale::get_locales().collect::<Vec<_>>()) {
+        lightcraft_ui_egui::i18n::set_default_language(language);
     }
     let (prefs, prefs_warning, keep_prefs_file) = load_prefs(in_memory);
     // the saved language from the start, so a failed start is reported in it too
@@ -607,17 +627,30 @@ fn main() -> eframe::Result {
     // GPU compute: off if the preference says so, or if the last launch died creating the device
     // (issue #136) — before anything can create it
     let gpu_crash = gpu_crash_check(in_memory);
-    let gpu_lost = if gpu_crash.is_none() { gpu_lost_check_at(gpu_lost_marker_path().as_deref(), in_memory) } else { None };
+    // read even when the first is there: stopping mid-render can leave both, and one kept for later
+    // would turn the GPU off again after the user turned it back on
+    let gpu_lost = gpu_lost_check_at(gpu_lost_marker_path().as_deref(), in_memory);
     // started again after the window's GPU device was lost (read once into process state before
     // anything can spawn; spawned children strip these one-shot markers via `window_gpu::strip_relaunch_env`)
     let relaunch_env = window_gpu::init_relaunch_env();
     let restart_notice = gpu_lost_restart_check();
     let gpu_crash = gpu_crash.or(gpu_lost);
-    let gpu_on = prefs.as_ref().is_none_or(|u| u.settings.gpu) && gpu_crash.is_none();
+    // an older AMD card on macOS: the preference governs from here on, and its first start has the GPU off (#5813, #5951)
+    lightcraft_engine::gpu::allow_older_amd(true);
+    let gpu_preference = prefs.as_ref().is_none_or(|u| u.settings.gpu);
+    let older_amd = older_amd_start(
+        lightcraft_engine::gpu::env_off_reason().is_some(),
+        lightcraft_engine::gpu::env_forced_on(),
+        prefs.as_ref().is_some_and(|u| u.settings.older_amd_checked),
+        gpu_preference,
+        lightcraft_engine::gpu::backend::older_amd_card,
+    );
+    let crash_notice_shown = gpu_crash.is_some();
+    let gpu_on = gpu_preference && gpu_crash.is_none() && older_amd.is_none();
     // `cpu_only` for a renderer retry: the GPU is off for a crash or loss marker removed above, or
     // because the relaunch that started this process set `LIGHTCRAFT_GPU=0` (children no longer
     // inherit it, so the retry has to set it again)
-    let gpu_off_unsaved = gpu_crash.is_some() || relaunch_env.relaunch_set_gpu_off;
+    let gpu_off_unsaved = gpu_crash.is_some() || older_amd.is_some() || relaunch_env.relaunch_set_gpu_off;
     lightcraft_engine::gpu::set_enabled(gpu_on);
     // the window's renderer: probed (Windows) and with a fallback chain, so a driver that can't
     // build egui's pipeline never kills the start-up
@@ -685,6 +718,11 @@ fn main() -> eframe::Result {
             lightcraft_ui_egui::channel::name(),
             options,
             Box::new(move |cc| {
+                // Outside Windows, eframe creates the device without our probe. Cover the first
+                // frame and windows the compute renderer never adopts (#2826).
+                if let Some(rs) = &cc.wgpu_render_state {
+                    window_gpu::install_error_handler(&rs.device);
+                }
                 // the window's renderer is up (eframe calls this after creating it)
                 win_files_app.started(window_renderer);
                 came_up_app.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -718,6 +756,8 @@ fn main() -> eframe::Result {
                 app.notices.extend(launch_notices);
                 app.notices.extend(window_notice.map(|text| Notice::new(notices::GRAPHICS_PROBLEM, text)));
                 app.notices.extend(restart_notice.map(|text| Notice::new(notices::GRAPHICS_PROBLEM, text)));
+                #[cfg(target_os = "macos")]
+                app.notices.extend(appkit_defaults::still_on_notice(&appkit_rows_on).map(|text| Notice::new(notices::SYSTEM_MENU_ROW_SHOWN, text)));
                 app.gpu_notice = true;
                 app.disk_space_notice = true;
                 if session_broken {
@@ -768,6 +808,14 @@ fn main() -> eframe::Result {
                 if let Some(notice) = gpu_crash {
                     app.ui.settings.gpu = false;
                     app.notices.push(Notice::new(notices::GRAPHICS_PROBLEM, notice));
+                }
+                // (a crash or loss notice shown above is the only one)
+                if let Some(start) = older_amd {
+                    app.ui.settings.gpu = false;
+                    app.ui.settings.older_amd_checked = true;
+                    if !crash_notice_shown {
+                        app.notices.extend(start.notice.map(|text| Notice::new(notices::GRAPHICS_PROBLEM, text)));
+                    }
                 }
                 if let Some(port) = control_port {
                     let rx = control_server::start(port, cc.egui_ctx.clone());
@@ -879,6 +927,8 @@ fn main() -> eframe::Result {
     started
 }
 
+/// This is a `--memory` session: it writes nothing to the settings folder.
+static MEMORY_SESSION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Launch files are held for the library chooser (`pending_import`), not yet imported.
 static LAUNCH_FILES_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 

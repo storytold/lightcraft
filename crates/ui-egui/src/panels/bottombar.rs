@@ -1,5 +1,6 @@
-//! The bottom bar: view modes, sort, rating/flags pill, copy/paste settings, zoom and view toggles.
+//! The bottom bar: second window, view modes, sort, rating/flags pill, copy/paste settings, zoom and view toggles.
 
+use craft::theme::TypeRole;
 use craft::ui::buttons::Button;
 use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _, Trigger};
 use craft::ui::controls::disclosure::DisclosureGlyph;
@@ -8,7 +9,7 @@ use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::value_drag::Slider;
 use egui::{Rect, pos2, vec2};
 use lightcraft_catalog::Flag;
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::LightcraftApp;
 use crate::icons::{Icon, paint};
@@ -40,9 +41,10 @@ const ZOOM_MENU: &[(&str, Zoom)] = &[
 
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     egui::Panel::bottom("bottom_bar")
         .exact_size(t.bottom_bar_h)
-        .frame(egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin { left: 12, right: 12, top: 0, bottom: 0 }))
+        .frame(egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin::symmetric(craft::theme::Space::S12.px() as i8, 0)))
         .show(ui, |ui| {
             crate::widgets::announce_region(ui, egui::accesskit::Role::Toolbar, crate::i18n::tr("Bottom bar"));
             let full = ui.max_rect();
@@ -52,18 +54,21 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             let mut left_ui = ui.new_child(egui::UiBuilder::new().max_rect(left_rect));
             let left_end = left_ui
                 .horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    if left_rect.width() >= 270.0 {
+                    ui.spacing_mut().item_spacing.x = gap.tight;
+                    second_window_button(app, ui);
+                    // Keep the rating/flag pill and its gap beside the full view/sort row;
+                    // otherwise the compact View menu preserves those culling controls.
+                    if ui.available_width() >= 291.0 + 12.0 + PILL_W {
                         for &(id, icon, mode, tip) in VIEW_MODES {
                             if icon_button(ui, id, icon, vec2(32.0, 32.0), app.ui.view == mode, true, tip).clicked() {
                                 let _ = app.run(&format!("view.{id}"), json!({}));
                             }
                         }
-                        ui.add_space(10.0);
+                        ui.add_space(gap.item);
                         // a rule of its own size: one that fills its row would take part in sizing the row
                         let (rule, _) = ui.allocate_exact_size(vec2(1.0, 22.0), egui::Sense::hover());
                         Divider::vertical().id_salt("view-sort-rule").show_at(ui, rule);
-                        ui.add_space(10.0);
+                        ui.add_space(gap.item);
                         let sort = icon_button(ui, "sort", Icon::Sort, vec2(30.0, 30.0), false, true, "Sort");
                         let sort_enabled = ui.is_enabled();
                         sort_menu(app, ui, &sort.response, sort_enabled);
@@ -87,6 +92,17 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         });
 }
 
+fn second_window_button(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    let label = crate::i18n::tr("Second Window");
+    let mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
+    let tooltip = crate::shortcuts::shortcut_of(&app.ui.settings.keymap, "view.secondWindow")
+        .map(|sc| format!("{label} ({})", crate::menubar::shortcut_text(sc, mac)))
+        .unwrap_or_else(|| label.to_string());
+    if icon_button(ui, "secondWindow", Icon::SecondWindow, vec2(32.0, 32.0), app.ui.second_window, true, &tooltip).clicked() {
+        let _ = app.run("view.secondWindow", json!({}));
+    }
+}
+
 /// Five 19-point stars, three 22-point flags, seven 3-point gaps, a 6-point group gap
 /// and 10-point padding at both ends.
 const PILL_W: f32 = 208.0;
@@ -97,7 +113,7 @@ fn centre(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, from: f32, to:
     let t = Tokens::get(ui.ctx());
     let has_clip = app.session.clipboard.is_some();
     let label = crate::i18n::tr(if has_clip { "Paste Edit Settings" } else { "Copy Edit Settings" });
-    let copy_width = (ui.painter().layout_no_wrap(label.to_string(), t.font(13.0), t.text_label).size().x + 24.0).max(136.0);
+    let copy_width = (ui.painter().layout_no_wrap(label.to_string(), Tokens::role(ui, TypeRole::Body), t.text_label).size().x + 24.0).max(136.0);
     let centre_width = PILL_W + 10.0 + copy_width + 4.0 + 30.0;
     let room = to - from;
     if room < PILL_W {
@@ -112,6 +128,7 @@ fn centre(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, from: f32, to:
     ui.painter().rect_filled(pill, 15.0, t.canvas);
     let mut pill_ui =
         ui.new_child(egui::UiBuilder::new().max_rect(pill.shrink2(vec2(10.0, 4.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    // Pill geometry: the 3 and 6 point gaps are counted into PILL_W.
     pill_ui.spacing_mut().item_spacing.x = 3.0;
     let rating = active.as_ref().map(|p| p.rating).unwrap_or(0);
     if let Some(r) = crate::rating::Rating::new("bottom", rating).show(&mut pill_ui) {
@@ -220,12 +237,10 @@ fn settings_transfer_sdk(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens,
         && settings_transfer_owner(app) == context
     {
         // Paste remains selection-wide in Compare. Do not use Pick's target_active adapter.
-        let r = if has_clip { app.run("develop.paste", json!({})) } else { app.run("develop.copy", json!({})) };
-        // (a paste that left frames unmeasured has said so already: its toast stays)
-        let unmeasured = r.as_ref().ok().and_then(|v| v.get("notMeasured")).and_then(Value::as_array).is_some_and(|a| !a.is_empty());
-        if !unmeasured {
-            let msg = if has_clip { "Settings pasted" } else { "Edit settings copied" };
-            app.toast(ui.ctx(), crate::i18n::tr(msg));
+        // Paste feedback is shared by every entry point; a pending or refused paste is not success.
+        let result = if has_clip { app.run("develop.paste", json!({})) } else { app.run("develop.copy", json!({})) };
+        if !has_clip && result.is_ok() {
+            app.toast(ui.ctx(), crate::i18n::tr("Edit settings copied"));
         }
         context = settings_transfer_owner(app);
     }
@@ -274,12 +289,13 @@ impl craft::ui::primitives::Glyph for FlagGlyph {
 
 /// The right-hand group (zoom, view toggles or thumbnail size); returns its left edge.
 fn right_side(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, compact_zoom: bool) -> f32 {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let mut child = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(Rect::from_min_max(pos2((full.right() - 360.0).max(full.left()), full.top()), full.right_bottom()))
             .layout(egui::Layout::right_to_left(egui::Align::Center)),
     );
-    child.spacing_mut().item_spacing.x = 6.0;
+    child.spacing_mut().item_spacing.x = gap.inline;
     if matches!(app.ui.view, ViewMode::Compare | ViewMode::Survey)
         && icon_button(
             &mut child,
@@ -316,7 +332,7 @@ fn right_side(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, compact_zo
         if icon_button(&mut child, "filmstrip", Icon::Filmstrip, vec2(30.0, 30.0), app.ui.filmstrip, true, "Filmstrip (/)").clicked() {
             let _ = app.run("view.filmstrip", json!({}));
         }
-        child.add_space(10.0);
+        child.add_space(gap.item);
         let zoom_label = match app.ui.zoom {
             Zoom::Fit => "Fit".to_string(),
             Zoom::Fill => "Fill".to_string(),
@@ -338,7 +354,7 @@ fn right_side(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, compact_zo
             app.ui.pan = (0.5, 0.5);
         }
         if !compact_zoom {
-            child.add_space(6.0);
+            child.add_space(gap.inline);
             let cz = dropdown_face(&mut child, "clickZoom", &crate::i18n::tr_format!("Click {}:1", app.ui.click_zoom / 100));
             let mut ratio = None;
             Menu::new(crate::i18n::tr("Click zoom")).id_salt("click-zoom-menu").values().opened_by(&cz, Trigger::Click).show(&mut child, |ui, _| {
@@ -438,6 +454,9 @@ fn sort_rows(app: &LightcraftApp, ui: &mut egui::Ui, enabled: bool, pick: &mut O
     use lightcraft_catalog::SortKey::*;
     let cur = app.session.sort;
     MenuItem::heading(crate::i18n::tr("Sort by")).show(ui);
+    // Custom Order outside a regular album sorts by capture date (`SortKey::Custom`): that row shows as on
+    let in_album = crate::panels::grid::custom_order_album(app).is_some();
+    let shown_key = app.session.view_sort().key;
     for (label, key, k) in [
         ("Capture Date", CaptureDate, "captureDate"),
         ("Import Date", ImportDate, "importDate"),
@@ -448,9 +467,13 @@ fn sort_rows(app: &LightcraftApp, ui: &mut egui::Ui, enabled: bool, pick: &mut O
         ("File Size", FileSize, "fileSize"),
         ("Random", Random, "random"),
     ] {
-        if sort_choice(ui, &format!("sort:key:{k}"), label, cur.key == key, enabled) {
+        if sort_choice(ui, &format!("sort:key:{k}"), label, shown_key == key, enabled) {
             *pick = Some(("library.sort", json!({"key": k})));
         }
+    }
+    // Custom Order: the order set by hand in a regular album (drag photos in the grid)
+    if sort_choice(ui, "sort:key:custom", "Custom Order", shown_key == Custom, enabled && in_album) {
+        *pick = Some(("library.sort", json!({"key": "custom"})));
     }
     if cur.key == Random {
         let row = MenuItem::new(crate::i18n::tr("Reshuffle")).id_salt("sort-reshuffle").enabled(enabled).show(ui);
@@ -610,7 +633,9 @@ mod visual_regressions {
 
     #[test]
     fn bottom_bar_controls_do_not_overlap_in_narrow_canvas() {
-        for width in [280.0, 400.0, 600.0, 1000.0] {
+        // Grid widths 450–470 leave 270–290 points after the Second Window button,
+        // where the full view/sort row used to run into the thumbnail slider.
+        for width in [280.0, 400.0, 450.0, 460.0, 470.0, 471.0, 480.0, 600.0, 1000.0] {
             for view in [
                 ViewMode::PhotoGrid,
                 ViewMode::SquareGrid,
@@ -632,6 +657,11 @@ mod visual_regressions {
                     assert_eq!(ctx.pixels_per_point(), scale);
                     let controls = crate::widgets::take_registry(&ctx);
                     assert!(!controls.is_empty());
+                    assert!(controls.iter().any(|(id, _)| id == "icon:secondWindow"), "second window remains visible in {view:?} at {width}");
+                    if matches!(view, ViewMode::PhotoGrid | ViewMode::SquareGrid) && (450.0..=470.0).contains(&width) {
+                        assert!(controls.iter().any(|(id, _)| id == "icon:viewOptions"), "use the compact view menu at {width}");
+                        assert!(!controls.iter().any(|(id, _)| id == "icon:sort"), "Sort belongs in the compact menu at {width}");
+                    }
                     for (index, (id, rect)) in controls.iter().enumerate() {
                         assert!(rect.left() >= 0.0 && rect.right() <= width, "{view:?} at {width}: {id} outside viewport: {rect:?}");
                         for (other_id, other) in controls.iter().skip(index + 1) {
@@ -642,6 +672,44 @@ mod visual_regressions {
             }
         }
     }
+    #[test]
+    fn rating_and_flags_remain_visible_when_the_view_row_crowds_them() {
+        // These widths fit the pill beside the view row before Second Window was added.
+        // Survey and Map have narrower controls on the right than the thumbnail views.
+        for (view, width) in [
+            (ViewMode::PhotoGrid, 660.0),
+            (ViewMode::PhotoGrid, 680.0),
+            (ViewMode::PhotoGrid, 691.0),
+            (ViewMode::PhotoGrid, 692.0),
+            (ViewMode::PhotoGrid, 700.0),
+            (ViewMode::SquareGrid, 690.0),
+            (ViewMode::People, 660.0),
+            (ViewMode::Reference, 680.0),
+            (ViewMode::Survey, 590.0),
+            (ViewMode::Map, 590.0),
+        ] {
+            for scale in [1.0, 1.5, 2.0] {
+                let ctx = egui::Context::default();
+                crate::theme::install_fonts(&ctx);
+                crate::theme::apply(&ctx);
+                let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), Default::default());
+                app.ui.view = view;
+                let mut output = ctx.run_ui(scaled_input(vec2(width, 100.0), scale), |ui| show(&mut app, ui));
+                output.textures_delta.clear();
+                let controls = crate::widgets::take_registry(&ctx);
+                for id in ["star:bottom:1", "flag:unflag", "flag:pick", "flag:reject", "icon:secondWindow"] {
+                    assert!(controls.iter().any(|(name, _)| name == id), "{view:?} at {width} ({scale}x): {id} remains visible");
+                }
+                for (index, (id, rect)) in controls.iter().enumerate() {
+                    assert!(rect.left() >= 0.0 && rect.right() <= width, "{view:?} at {width}: {id} outside viewport: {rect:?}");
+                    for (other_id, other) in controls.iter().skip(index + 1) {
+                        assert!(!rect.intersect(*other).is_positive(), "{view:?} at {width}: {id} overlaps {other_id}: {rect:?} / {other:?}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn compact_view_menu_opens_and_changes_view_by_keyboard() {
         use egui_kittest::kittest::Queryable;
@@ -672,7 +740,7 @@ mod visual_regressions {
             for _ in 0..12 {
                 harness.key_press(egui::Key::Tab);
                 harness.run_steps(3);
-                focused = harness.get_by_label("View").is_focused();
+                focused = harness.get_by_role_and_label(egui::accesskit::Role::Button, "View").is_focused();
                 if focused {
                     break;
                 }
@@ -715,6 +783,86 @@ mod tests {
                 assert_eq!(*label, format!("{p:.0}%"), "the entry's label matches the bar's zoom readout");
             }
         }
+    }
+
+    #[test]
+    fn second_window_button_tracks_clicks_menu_shortcut_and_native_close() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let close = Arc::new(AtomicBool::new(false));
+        let requested = close.clone();
+        egui::Context::set_immediate_viewport_renderer(move |ctx, viewport| {
+            let id = viewport.ids.this;
+            let mut input = egui::RawInput { viewport_id: id, ..Default::default() };
+            let info = input.viewports.entry(id).or_default();
+            info.parent = Some(viewport.ids.parent);
+            if requested.swap(false, Ordering::Relaxed) {
+                info.events.push(egui::ViewportEvent::Close);
+            }
+            let mut callback = viewport.viewport_ui_cb;
+            let mut output = ctx.run_ui(input, |ui| callback(ui));
+            output.textures_delta.clear();
+        });
+        let app = LightcraftApp::new(lightcraft_engine::Session::new(), Services::default());
+        let mut ready = false;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1000.0, 640.0)).build_ui_state(
+            move |ui, app: &mut LightcraftApp| {
+                if !ready {
+                    crate::theme::install_fonts(ui.ctx());
+                    crate::theme::apply(ui.ctx());
+                    // SDK buttons need the same input runtime that the desktop host installs.
+                    app.install_framework(ui.ctx());
+                    ui.ctx().set_embed_viewports(false);
+                    ready = true;
+                    return;
+                }
+                crate::shortcuts::handle(app, ui.ctx());
+                show(app, ui);
+                super::super::second::show(app, ui.ctx());
+            },
+            app,
+        );
+        h.run_steps(4);
+        let assert_state = |h: &egui_kittest::Harness<'_, LightcraftApp>, open: bool| {
+            assert_eq!(h.state().ui.second_window, open);
+            assert_eq!(
+                h.get_by_label("Second Window").accesskit_node().toggled(),
+                Some(if open { egui::accesskit::Toggled::True } else { egui::accesskit::Toggled::False })
+            );
+        };
+        assert_state(&h, false);
+        let shortcut = crate::menubar::shortcut_text("Cmd+F11", h.ctx.os() == egui::os::OperatingSystem::Mac);
+        assert_eq!(h.get_by_label("Second Window").accesskit_node().description().as_deref(), Some(shortcut.as_str()));
+        h.get_by_label("Second Window").click();
+        h.run_steps(3);
+        assert_state(&h, true);
+        h.get_by_label("Second Window").click();
+        h.run_steps(3);
+        assert_state(&h, false);
+        crate::menubar::run_item(h.state_mut(), "view.secondWindow", json!({})).unwrap();
+        h.run_steps(3);
+        assert_state(&h, true);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::F11);
+        h.run_steps(3);
+        assert_state(&h, false);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::F11);
+        h.run_steps(3);
+        assert_state(&h, true);
+        close.store(true, Ordering::Relaxed);
+        h.run_steps(3);
+        assert_state(&h, false);
+
+        h.ctx.set_os(egui::os::OperatingSystem::Mac);
+        h.run_steps(3);
+        assert_eq!(h.get_by_label("Second Window").accesskit_node().description().as_deref(), Some("⌘F11"));
+        crate::shortcuts::assign(&mut h.state_mut().ui.settings.keymap, "view.secondWindow", Some("Shift+F11")).unwrap();
+        h.run_steps(3);
+        let shortcut = crate::menubar::shortcut_text("Shift+F11", true);
+        assert_eq!(h.get_by_label("Second Window").accesskit_node().description().as_deref(), Some(shortcut.as_str()));
     }
 
     #[test]
