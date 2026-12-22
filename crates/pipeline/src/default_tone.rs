@@ -20,8 +20,13 @@ use lightcraft_develop::{DevelopSettings, Process};
 /// they were measured against. Each offset's photos, days and before/after error are in `docs/default-tone.md`, "The
 /// exposure offset"; the measurements stay outside the repository and only the fitted offsets are kept, as for the
 /// other V18 stages.
-const CAMERA_EV: [(&str, &str, f32); 4] =
-    [("Panasonic", "DC-S9", -0.10), ("Panasonic", "DC-S5", -0.04), ("Panasonic", "DC-S5M2", -0.03), ("Panasonic", "DC-S5M2X", -0.05)];
+const CAMERA_EV: [(&str, &str, f32); 5] = [
+    ("Panasonic", "DC-S9", -0.10),
+    ("Panasonic", "DC-S5", -0.04),
+    ("Panasonic", "DC-S5M2", -0.03),
+    ("Panasonic", "DC-S5M2X", -0.05),
+    ("Sony", "ILCE-7CR", 0.35),
+];
 
 /// The measured exposure offset of a camera in stops, 0 for a camera not measured.
 pub fn camera_ev(make: &str, model: &str) -> f32 {

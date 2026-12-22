@@ -11,6 +11,12 @@
   look (the camera's values with the default preset over them). Off by default; photos already in the library don't
   change. Agents: `library.preferences {"import": {"cameraDetail": true}}` (issue #6397).
 
+### Sony α7CR: brightness with Adobe Standard matches Lightroom
+- Unedited Sony α7CR (ILCE-7CR) raws developed with an imported camera profile that has no tone curve of its own, such
+  as Adobe Standard, now start as bright as in Lightroom. They started about a third of a stop too dark. Photos you
+  already edited with such a profile become brighter by the same amount, except those on a rendering process before 18.
+  See [The default base curve](default-tone.md).
+
 ### Language: Sync with System
 - Settings ▸ General ▸ Language has a new first choice, Sync with System. Choosing it switches to the system's
   preferred language right away (the browser's in the web build) and keeps following it each time LightCraft starts.
