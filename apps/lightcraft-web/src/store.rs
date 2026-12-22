@@ -149,7 +149,7 @@ impl Originals {
 
     /// [`Self::hooks`] for a session: its probe takes a file's older hash too while `older_hash` is set
     /// (`MediaCache::older_hash`).
-    fn hooks_for(&self, older_hash: Arc<std::sync::atomic::AtomicBool>) -> (FileLoader, FileProbe) {
+    fn hooks_for(&self, older_hash: Arc<lightcraft_engine::media::OlderHash>) -> (FileLoader, FileProbe) {
         let s = self.clone();
         // (an imported camera profile is not applied on the web, as in the render worker: a raw keeps its own colour,
         // whether it decodes in a worker or inline when workers are unavailable)
@@ -160,7 +160,7 @@ impl Originals {
         let s = self.clone();
         let probe: FileProbe = Arc::new(move |path: &str| {
             let bytes = s.get(path).ok_or_else(|| format!("{path}: not loaded"))?;
-            probe_bytes(path, &bytes, older_hash.load(std::sync::atomic::Ordering::Relaxed))
+            probe_bytes(path, &bytes, older_hash.taken())
         });
         (loader, probe)
     }

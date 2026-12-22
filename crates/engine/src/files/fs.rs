@@ -83,7 +83,7 @@ pub fn fs_hooks() -> (FileLoader, FileProbe) {
 
 /// [`fs_hooks`] for a session: its probe takes a file's older hash too while `older_hash` is set
 /// ([`crate::media::MediaCache::older_hash`]).
-pub fn fs_hooks_for(older_hash: Arc<std::sync::atomic::AtomicBool>) -> (FileLoader, FileProbe) {
+pub fn fs_hooks_for(older_hash: Arc<crate::media::OlderHash>) -> (FileLoader, FileProbe) {
     let loader: FileLoader =
         Arc::new(|path: &str, max_edge: usize, with: RawDecode<'_>| fs_load(path, max_edge, |bytes| load_vec(bytes, max_edge, with)));
     let probe: FileProbe = Arc::new(move |path: &str| {
@@ -94,7 +94,7 @@ pub fn fs_hooks_for(older_hash: Arc<std::sync::atomic::AtomicBool>) -> (FileLoad
         let len = meta.as_ref().map_or(0, |m| usize::try_from(m.len()).unwrap_or(usize::MAX));
         let _permit = crate::memory::work_gate().acquire(len);
         let bytes = crate::read_file::read_open(file, crate::read_file::MAX_MEDIA_BYTES).map_err(|e| format!("{path}: {e}"))?;
-        let mut info = probe_bytes(path, &bytes, older_hash.load(std::sync::atomic::Ordering::Relaxed))?;
+        let mut info = probe_bytes(path, &bytes, older_hash.taken())?;
         info.file_modified = meta.as_ref().and_then(modified_iso);
         Ok(info)
     });

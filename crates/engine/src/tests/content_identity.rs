@@ -252,3 +252,34 @@ fn find_missing_takes_the_sha256_on_record_over_the_hash() {
     assert_eq!(found(lost_as(Some(read.sha256.clone()), false)), it, "a photo known by its SHA-256 alone");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Given an import whose view of the library was taken while a photo was known by its older hash, when the upgrade
+/// gives that photo its SHA-256 before the import reads its files, then a copy of the photo's file is still its
+/// duplicate: the import takes the older hash for as long as it compares with that view.
+#[test]
+fn an_upgrade_during_an_import_does_not_make_it_import_a_photo_twice() {
+    let dir = temp_dir("upgrade-mid-import");
+    let original = dir.join("original").join("a.png");
+    write_png(&original, 5);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [original.to_string_lossy()]})).unwrap();
+    let id = s.active().unwrap();
+    s.apply_digests(vec![Op::SetHashes { id, content_hash: older(&content(&original)), sha256: None }]);
+    let copy = dir.join("incoming").join("copy.png");
+    std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    std::fs::copy(&original, &copy).unwrap();
+
+    let opts = crate::import::ImportOptions::default();
+    let mut job = crate::import::ImportJob::new(&mut s, opts.clone()).unwrap();
+    s.execute("library.upgradeContentHashes", &json!({"wait": true})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().content_hash, None);
+    let batch = job.prepare(&[copy.to_string_lossy().to_string()], &std::sync::atomic::AtomicBool::new(false));
+    let report = crate::import::commit_prepared(&mut s, &opts, job.now(), batch).unwrap();
+    assert_eq!((report.imported.len(), report.duplicates.len()), (0, 1), "{report:?}");
+    assert_eq!(s.catalog.photos().count(), 1);
+    // once the import is gone, files that come in are read for the SHA-256 alone again
+    drop(job);
+    let probed = crate::import::probe_paths(&s, &[copy.to_string_lossy().to_string()]).pop().unwrap().unwrap();
+    assert_eq!(probed.content_hash, None);
+    let _ = std::fs::remove_dir_all(&dir);
+}

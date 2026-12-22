@@ -54,6 +54,8 @@ pub struct ImportJob {
     restore_sources: HashMap<PhotoId, RestoreSource>,
     restore_index: Option<std::sync::Arc<RestorePaths>>,
     pub(super) probe: Option<crate::media::FileProbe>,
+    /// Held for as long as the job lives.
+    _older_hash: Option<crate::media::OlderHashHold>,
     file_bytes: Option<crate::merge::ByteReader>,
     /// Probes from a preceding scan (not read again).
     pub(super) cache: HashMap<String, ProbeInfo>,
@@ -986,11 +988,10 @@ impl ImportJob {
             by_hash: HashMap::new(),
             restore_sources: HashMap::new(),
             restore_index: None,
-            probe: {
-                // (the older hash is taken with the SHA-256 while the library has photos known by it alone)
-                s.older_hash_wanted();
-                s.media.file_probe.clone()
-            },
+            // (the older hash is taken with the SHA-256 while the library this job compares with has photos known by
+            // it alone, also after an upgrade has given them their SHA-256)
+            _older_hash: s.hold_older_hash(),
+            probe: s.media.file_probe.clone(),
             file_bytes: s.media.file_bytes.clone(),
             cache: std::mem::take(&mut s.import_probes),
             naming: s.xmp.naming,

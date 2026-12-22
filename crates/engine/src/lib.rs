@@ -1627,8 +1627,14 @@ impl Session {
     /// ([`media::MediaCache::older_hash`]).
     pub fn older_hash_wanted(&self) -> bool {
         let wanted = self.catalog.on_older_hash() > 0;
-        self.media.older_hash.store(wanted, std::sync::atomic::Ordering::Relaxed);
+        self.media.older_hash.want(wanted);
         wanted
+    }
+
+    /// For what compares files with the library as it is now, and may still do so after it has changed: see
+    /// [`media::OlderHash`].
+    pub(crate) fn hold_older_hash(&self) -> Option<media::OlderHashHold> {
+        self.older_hash_wanted().then(|| self.media.older_hash.hold())
     }
 
     /// Leaving photo `id` after editing it: keep its settings as an automatic version (when they

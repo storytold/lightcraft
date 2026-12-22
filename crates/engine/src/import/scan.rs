@@ -16,6 +16,8 @@ pub struct ScanInput {
     cache: HashMap<String, ProbeInfo>,
     /// The folders the scan listed, for the import that follows.
     listed: ListedFolders,
+    /// Held for as long as the snapshot is compared with.
+    _older_hash: Option<crate::media::OlderHashHold>,
 }
 
 /// The library's photos of `files`: path → (photo, its summary as a candidate that is there
@@ -112,10 +114,9 @@ impl ScanInput {
         // millions of photos. The scan looks up what it finds)
         let library = std::sync::Arc::new(s.catalog.clone());
         let input = ScanInput {
-            probe: {
-                s.older_hash_wanted();
-                s.media.file_probe.clone()
-            },
+            // (held with the snapshot above: an upgrade that finishes meanwhile leaves this scan comparing with it)
+            _older_hash: s.hold_older_hash(),
+            probe: s.media.file_probe.clone(),
             skip,
             library,
             cache: std::mem::take(&mut s.import_probes),
