@@ -423,6 +423,48 @@ macro_rules! perspective_mode {
     };
 }
 
+/// The `control`+`value` / `values` a command names, every control known and every value a number.
+fn control_values(p: &Value, c: &str) -> Result<Vec<(String, f64)>> {
+    let mut vals: Vec<(String, f64)> = Vec::new();
+    if let (Some(k), Some(v)) = (str_param(p, "control"), p.get("value").and_then(Value::as_f64)) {
+        vals.push((k.to_string(), v));
+    }
+    if let Some(o) = p.get("values").and_then(Value::as_object) {
+        for (k, v) in o {
+            vals.push((k.clone(), v.as_f64().ok_or_else(|| bad(c, format!("`{k}` must be a number")))?));
+        }
+    }
+    if vals.is_empty() {
+        return Err(bad(c, "give `control`+`value` or `values`"));
+    }
+    for (k, _) in &vals {
+        if controls::find(k).is_none() {
+            return Err(bad(c, format!("unknown control `{k}`")));
+        }
+    }
+    Ok(vals)
+}
+
+/// Sets `vals` on `d`, as `develop.set` does.
+fn apply_values(vals: &[(String, f64)], d: &mut DevelopSettings, info: &lightcraft_pipeline::SourceInfo, dims: (f64, f64)) {
+    let angle = vals.iter().any(|(k, _)| k == CROP_ANGLE);
+    let before = d.crop.geometry;
+    if vals.iter().any(|(k, _)| k == "wb.temp" || k == "wb.tint") {
+        lightcraft_pipeline::local::normalize_wb(d, info);
+        if d.wb.mode == WbMode::AsShot {
+            d.wb.temp = info.as_shot_temp;
+            d.wb.tint = info.as_shot_tint;
+        }
+    }
+    for (k, v) in vals {
+        controls::set(d, k, *v);
+        if k == "wb.temp" || k == "wb.tint" {
+            d.wb.mode = WbMode::Custom;
+        }
+    }
+    refit_crop_angle(angle, before, d, dims);
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
@@ -433,42 +475,9 @@ pub fn specs() -> Vec<CommandSpec> {
             "{control?: controlId, value?: number, values?: {controlId: number}, ids?: [photo], interaction?: number} — see develop.controls; `crop.angle` turns the crop as crop.straighten does (kept if it still fits, else the largest of its aspect inside the photo)",
             has_active,
             |s, p| {
-                let mut vals: Vec<(String, f64)> = Vec::new();
-                if let (Some(c), Some(v)) = (str_param(p, "control"), p.get("value").and_then(Value::as_f64)) {
-                    vals.push((c.to_string(), v));
-                }
-                if let Some(o) = p.get("values").and_then(Value::as_object) {
-                    for (k, v) in o {
-                        vals.push((k.clone(), v.as_f64().ok_or_else(|| bad("develop.set", format!("`{k}` must be a number")))?));
-                    }
-                }
-                if vals.is_empty() {
-                    return Err(bad("develop.set", "give `control`+`value` or `values`"));
-                }
-                for (k, _) in &vals {
-                    if controls::find(k).is_none() {
-                        return Err(bad("develop.set", format!("unknown control `{k}`")));
-                    }
-                }
+                let vals = control_values(p, "develop.set")?;
                 let label = if vals.len() == 1 { controls::find(&vals[0].0).map(|c| c.label).unwrap_or("Edit").to_string() } else { "Edit".into() };
-                let angle = vals.iter().any(|(k, _)| k == CROP_ANGLE);
-                let apply = |d: &mut DevelopSettings, info: &lightcraft_pipeline::SourceInfo, dims: (f64, f64)| {
-                    let before = d.crop.geometry;
-                    if vals.iter().any(|(k, _)| k == "wb.temp" || k == "wb.tint") {
-                        lightcraft_pipeline::local::normalize_wb(d, info);
-                        if d.wb.mode == WbMode::AsShot {
-                            d.wb.temp = info.as_shot_temp;
-                            d.wb.tint = info.as_shot_tint;
-                        }
-                    }
-                    for (k, v) in &vals {
-                        controls::set(d, k, *v);
-                        if k == "wb.temp" || k == "wb.tint" {
-                            d.wb.mode = WbMode::Custom;
-                        }
-                    }
-                    refit_crop_angle(angle, before, d, dims);
-                };
+                let apply = |d: &mut DevelopSettings, info: &lightcraft_pipeline::SourceInfo, dims: (f64, f64)| apply_values(&vals, d, info, dims);
                 if let Some(ids) = super::photo_ids(p, "develop.set")? {
                     let ops = ids
                         .iter()
@@ -515,20 +524,34 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(())
             })
         }),
-        cmd!("develop.merge", "Apply Settings JSON", [], None, "{settings: partial DevelopSettings JSON, label?}", has_active, |s, p| {
-            let partial = p.get("settings").cloned().ok_or_else(|| bad("develop.merge", "missing settings"))?;
-            let label = str_param(p, "label").unwrap_or("Edit").to_string();
-            let id = active(s, "develop.merge")?;
-            let info = s.source_info(id);
-            let before = s.develop_of(id).unwrap_or_default();
-            let mut d = merge_settings_for_photo(&before, &partial, &info).map_err(|e| bad("develop.merge", e.to_string()))?;
-            // (a changed balance choice without a measurement of its own measures the scan again)
-            super::negative::measure_for_choice(s, id, &before, &mut d, &partial, "develop.merge")?;
-            // (a white balance the merge names is asked for, also during a drag: see `edit_naming_wb`)
-            s.names_wb = wb_partial_names_a_field(&partial);
-            s.set_develop(id, d, &label)?;
-            ok()
-        }),
+        cmd!(
+            "develop.merge",
+            "Apply Settings JSON",
+            [],
+            None,
+            "{settings: partial DevelopSettings JSON, values?: {controlId: number} (set first, in the same undo step), label?}",
+            has_active,
+            |s, p| {
+                let partial = p.get("settings").cloned().ok_or_else(|| bad("develop.merge", "missing settings"))?;
+                let label = str_param(p, "label").unwrap_or("Edit").to_string();
+                let id = active(s, "develop.merge")?;
+                let info = s.source_info(id);
+                let before = s.develop_of(id).unwrap_or_default();
+                // slider values given with the settings are set first: checked together, written once (#5727)
+                let vals = if p.get("values").is_some() { control_values(p, "develop.merge")? } else { Vec::new() };
+                let mut base = (*before).clone();
+                if !vals.is_empty() {
+                    apply_values(&vals, &mut base, &info, crop_dims(s, id));
+                }
+                let mut d = merge_settings_for_photo(&base, &partial, &info).map_err(|e| bad("develop.merge", e.to_string()))?;
+                // (a changed balance choice without a measurement of its own measures the scan again)
+                super::negative::measure_for_choice(s, id, &base, &mut d, &partial, "develop.merge")?;
+                // (a white balance the merge names is asked for, also during a drag: see `edit_naming_wb`)
+                s.names_wb = wb_partial_names_a_field(&partial) || vals.iter().any(|(k, _)| k.starts_with("wb."));
+                s.set_develop(id, d, &label)?;
+                ok()
+            }
+        ),
         cmd!("develop.reset", "Reset Edits", ["Photo"], Some("Cmd+Shift+R"), "{ids?}", has_selection, |s, p| {
             let ids = s.targets(p)?;
             let ops = ids

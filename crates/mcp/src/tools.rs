@@ -955,23 +955,22 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
                 if values.is_none() && settings.is_none() {
                     return Err("give `values` ({controlId: number}) and/or `settings` (partial develop JSON)".to_string());
                 }
-                if let Some(v) = values {
-                    exec(b, "develop.set", json!({"values": v}))?;
-                }
-                if let Some(st) = settings {
-                    let mut p = json!({"settings": st});
-                    if let Some(l) = args.get("label") {
-                        p["label"] = l.clone();
-                    }
-                    if let Err(e) = exec(b, "develop.merge", p) {
-                        // one call is one change: the slider values already applied are taken back (#5727)
-                        if values.is_some()
-                            && let Err(u) = exec(b, "edit.undo", json!({}))
-                        {
-                            return Err(format!("{e} (the slider values could not be taken back: {u}; check the photo before retrying)"));
+                // one command either way: both parts are checked before anything is written, as one undo step (#5727)
+                match (values, settings) {
+                    (_, Some(st)) => {
+                        let mut p = json!({"settings": st});
+                        if let Some(v) = values {
+                            p["values"] = v.clone();
                         }
-                        return Err(e);
+                        if let Some(l) = args.get("label") {
+                            p["label"] = l.clone();
+                        }
+                        exec(b, "develop.merge", p)?;
                     }
+                    (Some(v), None) => {
+                        exec(b, "develop.set", json!({"values": v}))?;
+                    }
+                    (None, None) => {}
                 }
                 // Echo the resulting values of the touched sliders.
                 let controls = exec(b, "develop.controls", json!({}))?;

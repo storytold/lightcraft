@@ -427,16 +427,33 @@ fn set_develop_values_and_settings() {
     assert!(call_tool(&mut b, "set_develop", &json!({"values": {"no.such": 1}})).is_error);
 }
 
-/// #5727: when the settings are refused, the slider values given with them are not left applied.
+/// #5727: one `set_develop` call is one change. A refused call writes nothing, so the redo stack stays; a
+/// successful one with both parts is a single undo step.
 #[test]
-fn set_develop_refused_settings_leave_the_values_unapplied() {
+fn set_develop_is_one_change_or_none() {
     let mut b = Headless::demo();
     let first = b.session.visible_cloned()[0];
-    let before = b.session.develop_of(first).unwrap().light.exposure;
+    let light = |b: &Headless| {
+        let l = b.session.develop_of(first).unwrap().light;
+        (l.exposure, l.contrast)
+    };
+    let before = light(&b);
+    // an edit that was undone, so that there is something to redo
+    assert!(!call_tool(&mut b, "set_develop", &json!({"id": first.0, "values": {"light.exposure": 0.5}})).is_error);
+    b.session.execute("edit.undo", &json!({})).unwrap();
     let r =
         call_tool(&mut b, "set_develop", &json!({"id": first.0, "values": {"light.exposure": 1.25}, "settings": {"light": {"contrast": "much"}}}));
     assert!(r.is_error, "{r:?}");
-    assert_eq!(b.session.develop_of(first).unwrap().light.exposure, before, "the values stayed applied");
+    assert_eq!(light(&b), before);
+    b.session.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(light(&b).0, 0.5, "the redo stack was lost");
+
+    let edited = light(&b);
+    let r = call_tool(&mut b, "set_develop", &json!({"id": first.0, "values": {"light.exposure": 1.25}, "settings": {"light": {"contrast": 20}}}));
+    assert!(!r.is_error, "{r:?}");
+    assert_eq!(light(&b), (1.25, 20.0));
+    b.session.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(light(&b), edited, "one undo step");
 }
 
 #[test]
