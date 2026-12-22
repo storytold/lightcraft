@@ -581,3 +581,120 @@ fn an_unmoved_lens_blur_shape_follows_a_quarter_turn_and_a_pasted_shape_stays() 
     assert_eq!(db.orientation, da.orientation);
     assert_eq!(db.lens_blur.shape, FocusShape::Wide);
 }
+
+/// A mask, a spot and a red eye at `p` on the photo, in place of its own.
+fn with_corrections_at(d: &mut DevelopSettings, p: Point) {
+    d.masks = vec![radial_at(p)];
+    d.spots = vec![Spot { points: vec![p], ..Default::default() }];
+    d.red_eye = vec![RedEye { center: p, rx: 0.03, ry: 0.01, ..Default::default() }];
+}
+
+fn corrections_are_at(d: &DevelopSettings, p: Point) -> bool {
+    let near = |a: Point| (a.x - p.x).abs() < 1e-9 && (a.y - p.y).abs() < 1e-9;
+    near(centre(d).0) && near(d.spots[0].points[0]) && near(d.red_eye[0].center)
+}
+
+/// Where the corrections of the tests below are, and where a quarter turn to the right takes them.
+const PLACE: Point = Point { x: 0.2, y: 0.3 };
+const TURNED: Point = Point { x: 0.7, y: 0.2 };
+
+/// Two photos with the same corrections at [`PLACE`], the first (active) one turned to the right.
+fn a_turned_photo_and_one_with_the_same_corrections() -> (Session, lightcraft_catalog::PhotoId, lightcraft_catalog::PhotoId) {
+    let mut s = Session::with_demo();
+    let ids: Vec<_> = s.visible().iter().copied().take(2).collect();
+    let (a, b) = (ids[0], ids[1]);
+    s.execute("library.select", &json!({"ids": [a.0], "active": a.0})).unwrap();
+    s.execute("photo.rotateRight", &json!({})).unwrap();
+    for id in [a, b] {
+        let mut d = (*s.develop_of(id).unwrap()).clone();
+        with_corrections_at(&mut d, PLACE);
+        s.set_develop(id, d, "Corrections").unwrap();
+    }
+    (s, a, b)
+}
+
+#[test]
+fn pasted_corrections_equal_to_the_photos_own_stay_as_copied_and_uncopied_ones_turn() {
+    for (groups, place) in [(json!(["crop", "masks", "spots", "redEye"]), PLACE), (json!(["crop"]), TURNED)] {
+        let (mut s, a, b) = a_turned_photo_and_one_with_the_same_corrections();
+        s.execute("develop.copy", &json!({"groups": groups})).unwrap();
+        s.execute("develop.paste", &json!({"ids": [b.0]})).unwrap();
+        let d = s.develop_of(b).unwrap();
+        assert_eq!(d.orientation, s.develop_of(a).unwrap().orientation);
+        assert!(corrections_are_at(&d, place), "{groups}: {:?} {:?} {:?}", d.masks, d.spots, d.red_eye);
+    }
+}
+
+#[test]
+fn a_restored_version_and_a_read_sidecar_keep_corrections_equal_to_the_photos_own() {
+    let (mut s, a, b) = a_turned_photo_and_one_with_the_same_corrections();
+    let saved = s.develop_of(a).unwrap();
+    s.execute("version.create", &json!({})).unwrap();
+    let upright = s.develop_of(b).unwrap();
+    s.set_develop(a, DevelopSettings { orientation: upright.orientation, ..Default::default() }, "Start again").unwrap();
+    let mut d = active_dev(&s);
+    with_corrections_at(&mut d, PLACE);
+    s.set_develop(a, d, "Corrections").unwrap();
+    s.execute("version.restore", &json!({"index": 0})).unwrap();
+    assert_eq!(active_dev(&s).orientation, saved.orientation);
+    assert!(corrections_are_at(&active_dev(&s), PLACE), "{:?}", active_dev(&s).masks);
+
+    let sidecar = crate::sidecar::SidecarData { develop: Some(crate::sidecar::DevelopPatch::Full(Box::new((*saved).clone()))), ..Default::default() };
+    let op = s.sidecar_op(b, sidecar).unwrap();
+    s.commit("Read", op).unwrap();
+    let d = s.develop_of(b).unwrap();
+    assert_eq!(d.orientation, saved.orientation);
+    assert!(corrections_are_at(&d, PLACE), "{:?}", d.masks);
+}
+
+/// A preset's masks join the photo's own, and below half strength it leaves the photo's spots alone:
+/// those the photo keeps turn with it.
+#[test]
+fn a_preset_that_turns_the_photo_turns_the_corrections_the_photo_keeps() {
+    let (mut s, a, b) = a_turned_photo_and_one_with_the_same_corrections();
+    let mut supplied = (*s.develop_of(a).unwrap()).clone();
+    supplied.masks[0].name = "Preset's".into();
+    let settings = json!({"orientation": supplied.orientation, "masks": supplied.masks, "spots": supplied.spots});
+    s.presets.push(lightcraft_develop::Preset {
+        id: "user.turn".into(),
+        name: "Turn".into(),
+        group: "User".into(),
+        settings,
+        favorite: false,
+        builtin: false,
+    });
+    s.execute("preset.apply", &json!({"id": "user.turn", "ids": [b.0]})).unwrap();
+    let mut d = (*s.develop_of(b).unwrap()).clone();
+    assert_eq!((d.orientation, d.spots.clone()), (supplied.orientation, supplied.spots));
+    assert_eq!(d.masks.pop().map(|m| m.components), Some(supplied.masks[0].components.clone()), "the preset's mask is as supplied");
+    d.spots = vec![Spot { points: vec![d.red_eye[0].center], ..Default::default() }];
+    assert!(corrections_are_at(&d, TURNED), "{:?} {:?}", d.masks, d.red_eye);
+
+    // at 30 % the photo goes back to the orientation it was imported with and keeps its own spots
+    let mut photo = (**s.catalog.photo(a).unwrap()).clone();
+    photo.import_look = Some(std::sync::Arc::new(DevelopSettings { orientation: supplied.orientation.rotated(false), ..Default::default() }));
+    s.catalog.apply(lightcraft_catalog::Op::RemovePhoto { id: a }).unwrap();
+    s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    s.execute("preset.apply", &json!({"id": "user.turn", "ids": [a.0], "amount": 30})).unwrap();
+    let d = s.develop_of(a).unwrap();
+    assert_eq!(d.orientation, supplied.orientation.rotated(false));
+    let spot = d.spots[0].points[0];
+    assert!((spot.x - 0.3).abs() < 1e-9 && (spot.y - 0.8).abs() < 1e-9, "{spot:?}");
+}
+
+/// Auto Sync sends the active photo's masks as they were before they turned with it: one edit that
+/// turns the photo and adds a mask leaves the synced photos with the same masks.
+#[test]
+fn auto_sync_turns_a_mask_both_photos_have_when_the_edit_also_adds_one() {
+    let (mut s, a, b) = a_turned_photo_and_one_with_the_same_corrections();
+    let turned = s.develop_of(a).unwrap().orientation.rotated(true);
+    s.execute("library.select", &json!({"ids": [a.0, b.0], "active": a.0})).unwrap();
+    s.auto_sync = true;
+    let mut added = radial_at(Point::new(0.6, 0.6));
+    added.id = 2;
+    s.execute("develop.merge", &json!({"settings": {"orientation": turned, "masks": [radial_at(PLACE), added]}})).unwrap();
+    let (first, second) = (s.develop_of(a).unwrap(), s.develop_of(b).unwrap());
+    assert_eq!(second.masks.len(), 2);
+    assert_eq!((first.orientation, second.orientation), (turned, turned));
+    assert_ne!(centre(&second).0, PLACE, "the mask the photo had turned with it");
+}
