@@ -92,6 +92,7 @@ const FILM_BODY: f32 = 98.0;
 /// side.
 pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let r = ui.max_rect();
+    app.film_rect = Some(r);
     let upright = r.height() > r.width();
     let t = Tokens::get(ui.ctx());
     ui.painter().rect_filled(r, 0.0, t.canvas);

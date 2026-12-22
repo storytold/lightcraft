@@ -284,8 +284,6 @@ pub struct PinDrag {
 pub struct MapDrawn {
     /// The map canvas (screen points), `None` when the Map view wasn't drawn.
     pub canvas: Option<Rect>,
-    /// Whether the filmstrip panel showed beside the map.
-    pub filmstrip: bool,
     /// Each pin or cluster: its photos, how many of them are selected, and where it is.
     pub pins: Vec<DrawnPin>,
     /// Photos carried over the map: how many, the pointer, and where they would land.
@@ -330,6 +328,9 @@ pub fn state(app: &LightcraftApp) -> Value {
         .take(500)
         .map(|p| json!({"ids": p.ids, "count": p.ids.len(), "selected": p.selected, "x": p.at.x, "y": p.at.y, "lat": p.pos.lat, "lon": p.pos.lon}))
         .collect();
+    let rect = |r: Option<Rect>| r.map(|r| json!({"x": r.left(), "y": r.top(), "width": r.width(), "height": r.height()}));
+    // the filmstrip as drawn with the map
+    let film = d.canvas.and(app.film_rect);
     let mut out = json!({
         "lat": app.ui.map.center_lat,
         "lon": app.ui.map.center_lon,
@@ -339,8 +340,8 @@ pub fn state(app: &LightcraftApp) -> Value {
         "offline": source.is_offline(),
         "attribution": app.session.map.attribution(),
         "shown": app.ui.view == ViewMode::Map && d.canvas.is_some(),
-        "canvas": d.canvas.map(|r| json!({"x": r.left(), "y": r.top(), "width": r.width(), "height": r.height()})),
-        "filmstrip": d.filmstrip,
+        "canvas": rect(d.canvas),
+        "filmstrip": film.is_some(),
         "pins": pins,
         "clusterCount": d.pins.len(),
         "clusterMs": d.cluster_ms,
@@ -373,11 +374,12 @@ pub fn state(app: &LightcraftApp) -> Value {
             "lat": m.center.lat,
             "lon": m.center.lon,
             "zoom": m.zoom,
-            "rect": {"x": m.rect.left(), "y": m.rect.top(), "width": m.rect.width(), "height": m.rect.height()},
+            "rect": rect(Some(m.rect)),
             "pin": {"x": m.pin.x, "y": m.pin.y},
             "tiles": {"drawn": m.tiles.tiles, "fromParent": m.tiles.from_parent, "missing": m.tiles.missing, "offline": m.tiles.offline},
         })),
     });
+    out["filmstripRect"] = json!(rect(film));
     out["hoverPhoto"] = json!(d.hover_photo);
     out["hoverCard"] = json!(app.ui.map.hover_card.as_ref().map(|c| json!({"ids": c.ids, "index": c.index})));
     tracks::state(app, &mut out);
@@ -736,7 +738,6 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if rect.width() <= 10.0 || rect.height() <= 10.0 {
         return;
     }
-    app.map_drawn.filmstrip = crate::docking::exposed(app, crate::docking::Panel::Filmstrip);
 
     let source = app.session.map.effective_source();
     let max_zoom = f64::from(source.max_zoom());

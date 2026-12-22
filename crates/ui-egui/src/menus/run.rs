@@ -13,16 +13,11 @@ fn workspace_locked(app: &LightcraftApp) -> bool {
     app.ui.docking.as_ref().is_some_and(|workspace| workspace.locked)
 }
 
-/// What a command that would close a panel answers in a locked workspace.
-fn locked_close_error() -> String {
-    crate::i18n::tr("Unlock the workspace to close panels").into()
-}
-
 /// Whether a panel's toggle leaves it open: in front it closes (refused in a locked workspace), behind another tab or
 /// minimized it comes forward.
 fn toggled(app: &LightcraftApp, open: bool, panel: crate::docking::Panel) -> Result<bool, String> {
     let closing = open && crate::docking::exposed(app, panel);
-    if closing && workspace_locked(app) { Err(locked_close_error()) } else { Ok(!closing) }
+    if closing && workspace_locked(app) { Err(crate::docking::locked_close_error()) } else { Ok(!closing) }
 }
 
 fn panel(app: &mut LightcraftApp, ctx: &egui::Context, p: RightPanel, name: &str) -> Result<Value, String> {
@@ -30,7 +25,7 @@ fn panel(app: &mut LightcraftApp, ctx: &egui::Context, p: RightPanel, name: &str
     // closed when it was closed (note 21)
     let exposed = crate::docking::exposed(app, crate::docking::Panel::Tools);
     if app.ui.refuses_panel_toggle(p, exposed) {
-        return Err(locked_close_error());
+        return Err(crate::docking::locked_close_error());
     }
     let tool_before = app.ui.tool.clone();
     let on = app.ui.toggle_panel(p, exposed);
@@ -1147,7 +1142,7 @@ fn ui_commands_4(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
         }
         "view.leftPanel" => {
             if app.ui.left_panel && workspace_locked(app) {
-                return Some(Err(locked_close_error()));
+                return Some(Err(crate::docking::locked_close_error()));
             }
             app.ui.left_panel = !app.ui.left_panel;
             Ok(Value::Null)
@@ -1157,7 +1152,7 @@ fn ui_commands_4(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
             // none was hidden). Hiding a tool ends it, as closing its panel does.
             if app.ui.right != RightPanel::None && crate::docking::exposed(app, crate::docking::Panel::Tools) {
                 if workspace_locked(app) {
-                    return Some(Err(locked_close_error()));
+                    return Some(Err(crate::docking::locked_close_error()));
                 }
                 hide_right_panel(app);
             } else if app.ui.right == RightPanel::None {
@@ -1184,7 +1179,7 @@ fn ui_commands_4(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
             if hide {
                 // a locked workspace keeps its panels: nothing is hidden, not even the filmstrip
                 if workspace_locked(app) && !app.ui.no_panel_shown() {
-                    return Some(Err(locked_close_error()));
+                    return Some(Err(crate::docking::locked_close_error()));
                 }
                 if !app.ui.no_panel_shown() {
                     let u = &mut app.ui;
@@ -1733,7 +1728,7 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             if app.ui.dialog.is_none() && matches!(app.ui.right, Crop | Remove | RedEye | Masking | Negative) {
                 // (nothing to go back to would close the Tools panel, which a locked workspace keeps)
                 if app.ui.refuses_panel_toggle(app.ui.right, true) {
-                    return Some(Err(locked_close_error()));
+                    return Some(Err(crate::docking::locked_close_error()));
                 }
                 if app.ui.right == Crop {
                     app.apply_crop_preview();
@@ -1748,7 +1743,7 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         "view.colorMixer" => color_mixer_layout(app, p),
         "panel.close" => {
             if (app.ui.right != RightPanel::None || app.ui.presets) && workspace_locked(app) {
-                return Some(Err(locked_close_error()));
+                return Some(Err(crate::docking::locked_close_error()));
             }
             crate::panels::negative::put_selector_away(app);
             app.ui.right = RightPanel::None;

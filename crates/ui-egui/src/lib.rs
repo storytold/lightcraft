@@ -356,6 +356,8 @@ pub struct LightcraftApp {
     /// The photo whose filmstrip thumbnail is under the pointer (set by the filmstrip each frame it
     /// is drawn, taken by the Map view, which highlights its pin).
     pub film_hover: Option<u64>,
+    /// Where the filmstrip was drawn this frame (screen points), `None` when it wasn't.
+    pub film_rect: Option<egui::Rect>,
     /// What the Map view drew last frame (pins, the drop under the pointer), for `map.state`.
     pub map_drawn: panels::map::MapDrawn,
     /// The Map view's pins: the current list's positions, projected once per change of the list.

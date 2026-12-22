@@ -42,8 +42,12 @@ fn state(h: &mut Headless) -> Value {
 }
 
 fn canvas(s: &Value) -> Rect {
-    let c = &s["canvas"];
-    let f = |k: &str| c[k].as_f64().unwrap_or_else(|| panic!("canvas.{k}: {s}")) as f32;
+    rect(s, "canvas")
+}
+
+/// A rect of `map.state`.
+pub(super) fn rect(s: &Value, name: &str) -> Rect {
+    let f = |k: &str| s[name][k].as_f64().unwrap_or_else(|| panic!("{name}.{k}: {s}")) as f32;
     Rect::from_min_size(egui::pos2(f("x"), f("y")), egui::vec2(f("width"), f("height")))
 }
 

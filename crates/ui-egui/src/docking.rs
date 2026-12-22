@@ -257,6 +257,11 @@ fn apply_all(workspace: &mut Workspace, actions: Vec<Action<Panel>>) -> Result<(
     Ok(())
 }
 
+/// What a command that would close a panel answers in a locked workspace.
+pub(crate) fn locked_close_error() -> String {
+    crate::i18n::tr("Unlock the workspace to close panels").into()
+}
+
 /// Shows a panel at its recorded place, else in its dock column ([`home`]). A panel that
 /// already has the asked visibility keeps its tab selection.
 fn set_visible(workspace: &mut Workspace, panel: Panel, visible: bool) -> Result<(), String> {
@@ -264,7 +269,7 @@ fn set_visible(workspace: &mut Workspace, panel: Panel, visible: bool) -> Result
         return Ok(());
     }
     if !visible {
-        return apply(workspace, Action::close(panel));
+        return if workspace.locked { Err(locked_close_error()) } else { apply(workspace, Action::close(panel)) };
     }
     validate(workspace)?;
     // A recorded place that can't be rebuilt falls back to joining the fallback's tabs. The
@@ -556,12 +561,12 @@ fn strip_below(workspace: &Workspace, height: f32) -> Option<(Workspace, Option<
     Some((shown, gone, split))
 }
 
-fn sync(workspace: &mut Workspace, app: &crate::LightcraftApp) -> Result<(), String> {
+fn sync(workspace: &mut Workspace, ui: &crate::UiState) -> Result<(), String> {
     let panels = [
-        (Panel::Library, app.ui.left_panel),
-        (Panel::Tools, app.ui.right != crate::state::RightPanel::None),
-        (Panel::Presets, app.ui.presets),
-        (Panel::Filmstrip, app.ui.filmstrip),
+        (Panel::Library, ui.left_panel),
+        (Panel::Tools, ui.right != crate::state::RightPanel::None),
+        (Panel::Presets, ui.presets),
+        (Panel::Filmstrip, ui.filmstrip),
     ];
     if panels.iter().all(|(panel, visible)| workspace.layout().contains(panel) == *visible) {
         return Ok(());
@@ -570,9 +575,28 @@ fn sync(workspace: &mut Workspace, app: &crate::LightcraftApp) -> Result<(), Str
     // the other panels and their recorded places alone as well.
     let mut next = workspace.clone();
     // (a layout saved before the filmstrip was a panel gets it in its home, under the photo)
-    keep_strip_size(&mut next, &app.ui, |next| panels.into_iter().try_for_each(|(panel, visible)| set_visible(next, panel, visible)))?;
+    keep_strip_size(&mut next, ui, |next| panels.into_iter().try_for_each(|(panel, visible)| set_visible(next, panel, visible)))?;
     *workspace = next;
     Ok(())
+}
+
+/// Puts the panel visibility `state` asks for into its layout at once, so that the reply to a `ui.set` with `params`
+/// says what came of it. A locked layout keeps its panels: closing one the request names is refused, and one it does
+/// not name shows as the layout has it.
+pub(crate) fn set_visibility(state: &mut crate::UiState, params: &Value) -> Result<(), String> {
+    let Some(mut workspace) = state.docking.take() else { return Ok(()) };
+    if workspace.locked {
+        let kept = |key: &str, panel| params.get(key).is_none() && workspace.layout().contains(&panel);
+        state.left_panel |= kept("leftPanel", Panel::Library);
+        state.presets |= kept("presets", Panel::Presets);
+        state.filmstrip |= kept("filmstrip", Panel::Filmstrip);
+        if state.right == crate::state::RightPanel::None && kept("right", Panel::Tools) {
+            state.right = crate::state::RightPanel::Edit;
+        }
+    }
+    let synced = sync(&mut workspace, state);
+    state.docking = Some(workspace);
+    synced
 }
 
 fn publish_visibility(app: &mut crate::LightcraftApp, workspace: &Workspace) {
@@ -637,7 +661,7 @@ pub(crate) fn reveal_command(app: &mut crate::LightcraftApp, id: &str) -> Result
     };
     if let Some(panel) = panel {
         let mut workspace = current(app);
-        sync(&mut workspace, app)?;
+        sync(&mut workspace, &app.ui)?;
         reveal(&mut workspace, panel)?;
         cancel_replaced_gesture(app, Some(&workspace));
         app.ui.docking = Some(workspace);
@@ -721,7 +745,7 @@ fn command_impl(app: &mut crate::LightcraftApp, reset: bool, params: &Value, ren
         set_visible(&mut workspace, Panel::Library, false)?;
         set_visible(&mut workspace, Panel::Presets, false)?;
     } else {
-        sync(&mut workspace, app)?;
+        sync(&mut workspace, &app.ui)?;
         keep_strip_size(&mut workspace, &app.ui, |workspace| run(workspace, params))?;
     }
     if !renderer_action {
@@ -1015,7 +1039,7 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
         app.ui.toast = Some((crate::i18n::tr_format!("Panel layout could not be restored: {error}", error = error), app.tick_now() + 8.0, None));
         workspace = from_ui(app);
     }
-    if let Err(error) = sync(&mut workspace, app) {
+    if let Err(error) = sync(&mut workspace, &app.ui) {
         // A locked workspace can refuse a legacy visibility request. Keep the valid layout.
         publish_visibility(app, &workspace);
         app.ui.toast = Some((crate::i18n::tr_format!("Panel move was not applied: {error}", error = error), app.tick_now() + 8.0, None));
@@ -1053,6 +1077,7 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
     app.mini_map = None;
     // the thumbnail under the pointer is the filmstrip's to say, if it is drawn
     app.film_hover = None;
+    app.film_rect = None;
     // the Map view's location filter narrows the photos only while it is shown
     crate::panels::map::sync_location_filter(app);
     // a track log read on a worker thread lands here
@@ -1112,7 +1137,7 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
 
     let rendered = workspace;
     let mut workspace = current(app);
-    let synced = sync(&mut workspace, app);
+    let synced = sync(&mut workspace, &app.ui);
     let stale = workspace.locked != rendered.locked || workspace.layout() != rendered.layout() || workspace.hidden() != rendered.hidden();
     if stale {
         cancel_gestures(ui.ctx());

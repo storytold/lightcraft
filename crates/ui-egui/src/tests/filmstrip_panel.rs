@@ -8,6 +8,7 @@ use egui::Rect;
 use serde_json::{Value, json};
 
 use super::filmstrip_height::{dividers, drag};
+use super::map_filmstrip::rect;
 use crate::docking::Panel;
 use crate::headless::Headless;
 use crate::state::{FILM_WIDTH, MIN_PHOTO_WIDTH};
@@ -35,6 +36,16 @@ fn set(h: &mut Headless, ui: Value) {
     let r = h.request("ui.set", ui, T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
+}
+
+/// The reply to a `ui.set` that arrives together with what ran before it, with no frame drawn in between.
+fn set_before_the_next_frame(h: &mut Headless, ui: Value) -> Value {
+    let (request, _reply) = crate::control::ControlRequest::new("ui.set", ui);
+    let ctx = h.view.ctx.clone();
+    match crate::control::handle(&mut h.app, &ctx, &request) {
+        crate::control::Outcome::Done(reply) => reply,
+        _ => panic!("ui.set answers at once"),
+    }
 }
 
 fn run(h: &mut Headless, command: &str, params: Value) {
@@ -419,4 +430,92 @@ fn a_locked_arrangement_keeps_the_strip_on_show() {
     assert!(h.app.run("view.allPanels", json!({})).is_err());
     h.settle(SETTLE);
     assert!(h.app.ui.filmstrip && widget(&h, "filmstrip").is_some());
+}
+
+/// A script that closes a panel of a locked arrangement with `ui.set` is told that it stays, and nothing of its
+/// request is applied (CodeRabbit on #6560).
+#[test]
+fn ui_set_says_when_a_locked_arrangement_keeps_a_panel() {
+    let mut h = loupe();
+    set(&mut h, json!({"docking": {"locked": true}}));
+    for close in [json!({"filmstrip": false}), json!({"leftPanel": false}), json!({"right": "none"})] {
+        let mut request = close.clone();
+        request["view"] = json!("compare");
+        let r = h.request("ui.set", request, T);
+        assert_eq!((&r["ok"], &r["error"]), (&json!(false), &json!("Unlock the workspace to close panels")), "{close}: {r}");
+        assert!(h.app.ui.view == crate::state::ViewMode::Detail, "{close}: nothing else of the request is applied");
+        h.settle(SETTLE);
+        assert!(h.app.ui.filmstrip && h.app.ui.left_panel && widget(&h, "filmstrip").is_some(), "{close}");
+    }
+    // a request that closes nothing still works, and so does one that unlocks the arrangement first
+    set(&mut h, json!({"filmstrip": true, "histogram": true}));
+    let r = h.request("ui.set", json!({"docking": {"locked": false}, "filmstrip": false}), T);
+    assert_eq!((&r["ok"], &r["result"]["filmstrip"]), (&json!(true), &json!(false)), "{r}");
+    assert!(
+        r["result"]["docking"]["hidden"].as_array().is_some_and(|hidden| hidden.iter().any(|h| h[0] == "filmstrip")),
+        "the layout says so too: {r}"
+    );
+    h.settle(SETTLE);
+    assert!(!h.app.ui.filmstrip && widget(&h, "filmstrip").is_none());
+}
+
+/// A locked layout sent back as it was saved brings its panels: closing them was not asked for.
+#[test]
+fn ui_set_takes_a_locked_layout_whose_panels_are_closed_now() {
+    let mut h = loupe();
+    set(&mut h, json!({"presets": true, "docking": {"locked": true}}));
+    let saved = serde_json::to_value(&h.app.ui).unwrap()["docking"].clone();
+    set(&mut h, json!({"docking": {"locked": false}, "presets": false}));
+    let r = h.request("ui.set", json!({"docking": saved}), T);
+    assert_eq!((&r["ok"], &r["result"]["presets"], &r["result"]["docking"]["locked"]), (&json!(true), &json!(true), &json!(true)), "{r}");
+    h.settle(SETTLE);
+    assert!(h.app.ui.presets && h.app.ui.docking.as_ref().is_some_and(|w| w.layout().contains(&Panel::Presets)));
+}
+
+/// A panel closed by a command stays closed when the workspace is locked before the next frame.
+#[test]
+fn locking_right_after_closing_the_strip_keeps_it_closed() {
+    let mut h = loupe();
+    h.app.run("view.filmstrip", json!({})).unwrap();
+    let r = set_before_the_next_frame(&mut h, json!({"docking": {"locked": true}}));
+    assert_eq!((&r["ok"], &r["result"]["filmstrip"]), (&json!(true), &json!(false)), "{r}");
+    h.settle(SETTLE);
+    assert!(!h.app.ui.filmstrip && widget(&h, "filmstrip").is_none());
+}
+
+/// A damaged layout is replaced by the one a `ui.set` brings, also with a panel still to be closed in it.
+#[test]
+fn ui_set_replaces_a_damaged_layout() {
+    let mut h = loupe();
+    let good = serde_json::to_value(&h.app.ui).unwrap()["docking"].clone();
+    let mut damaged = good.clone();
+    damaged["hidden"] = json!([["filmstrip", {"anchor": "canvas", "placement": {"Split": "Bottom"}}]]);
+    h.app.ui.docking = Some(serde_json::from_value(damaged).expect("reads"));
+    assert!(crate::docking::validate(h.app.ui.docking.as_ref().unwrap()).is_err(), "the strip is both shown and hidden");
+    h.app.ui.presets = !h.app.ui.presets;
+    let r = set_before_the_next_frame(&mut h, json!({"docking": good}));
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert!(widget(&h, "filmstrip").is_some());
+}
+
+/// `map.state` says where the strip is drawn, which in a narrow window is not where the saved layout has it.
+#[test]
+fn map_state_says_where_the_strip_is() {
+    let mut h = loupe();
+    dock(&mut h, "left");
+    set(&mut h, json!({"view": "map"}));
+    let rects = |h: &mut Headless| {
+        let s = h.app.run("map.state", json!({})).unwrap();
+        assert_eq!(s["filmstrip"], true, "{s}");
+        (rect(&s, "filmstripRect"), rect(&s, "canvas"))
+    };
+    let (at, map) = rects(&mut h);
+    assert!(at.right() <= map.left() && at.contains_rect(strip(&h)), "beside the map: {at:?} {map:?}");
+    resize(&mut h, 950.0);
+    let (at, map) = rects(&mut h);
+    assert!(at.top() >= map.bottom() && at.contains_rect(strip(&h)), "under it: {at:?} {map:?}");
+    set(&mut h, json!({"filmstrip": false}));
+    let s = h.app.run("map.state", json!({})).unwrap();
+    assert!(s["filmstrip"] == false && s["filmstripRect"].is_null(), "{s}");
 }
