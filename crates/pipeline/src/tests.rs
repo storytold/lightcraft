@@ -1546,7 +1546,7 @@ fn camera_chroma_bound_starts_at_v28() {
 
 #[test]
 fn color_range_area_sampling_picks_the_colours_under_the_rectangle() {
-    use crate::{color_range_sample, color_range_sample_area};
+    use crate::{Covered, color_range_sample, color_range_sample_area};
     use lightcraft_geom::Point;
     // two flat colours side by side
     let src = Rgb32f::from_fn(640, 64, |x, _| if x < 320 { [0.3, 0.05, 0.05] } else { [0.05, 0.1, 0.35] });
@@ -1556,7 +1556,8 @@ fn color_range_area_sampling_picks_the_colours_under_the_rectangle() {
     let point = |x: f64| color_range_sample(&src, &info, &s, &req, Point::new(x, 0.5)).unwrap();
     let (left, right) = (point(0.2), point(0.8));
     let area = |a: (f64, f64), b: (f64, f64), near: &[[f64; 3]]| {
-        color_range_sample_area(&src, &info, &s, &req, [Point::new(a.0, a.1), Point::new(b.0, b.1)], near, 8)
+        color_range_sample_area(&src, &info, &s, &req, [Point::new(a.0, a.1), Point::new(b.0, b.1)], Covered { colors: near, refine: 50.0 }, 8)
+            .map(|f| f.colors)
     };
     let close = |a: &[f64; 3], b: &[f64; 3]| crate::masks::color_range_distance(a.map(|v| v as f32), b.map(|v| v as f32)) < 0.02;
 
@@ -1574,4 +1575,57 @@ fn color_range_area_sampling_picks_the_colours_under_the_rectangle() {
     let past = area((0.6, -0.5), (1.8, 1.7), &[]).unwrap();
     assert!(!past.is_empty() && past.iter().all(|c| close(c, &right)), "clipped to the photo: {past:?}");
     assert!(area((1.2, 0.2), (1.6, 0.8), &[]).is_none(), "wholly outside");
+}
+
+#[test]
+fn color_range_area_sampling_reads_coverage_at_the_masks_refine() {
+    use crate::{Covered, color_range_sample, color_range_sample_area};
+    use lightcraft_geom::Point;
+    // two flat colours side by side, the right one a little off the left one
+    let src = Rgb32f::from_fn(640, 64, |x, _| if x < 320 { [0.3, 0.05, 0.05] } else { [0.3, 0.07, 0.05] });
+    let info = SourceInfo::default();
+    let s = DevelopSettings::default();
+    let req = RenderRequest::fit(640, 64);
+    let left = color_range_sample(&src, &info, &s, &req, Point::new(0.2, 0.5)).unwrap();
+    let right = color_range_sample(&src, &info, &s, &req, Point::new(0.8, 0.5)).unwrap();
+    let apart = crate::masks::color_range_distance(left.map(|v| v as f32), right.map(|v| v as f32));
+    // the right colour is selected fully at Refine 100 but not at Refine 0
+    assert!(apart <= crate::masks::color_range_tolerance(100.0) * 0.5 && apart > crate::masks::color_range_tolerance(0.0) * 0.5, "{apart}");
+    let on_right = |refine: f64| {
+        color_range_sample_area(&src, &info, &s, &req, [Point::new(0.6, 0.1), Point::new(0.9, 0.9)], Covered { colors: &[left], refine }, 8).unwrap()
+    };
+    assert!(on_right(100.0).colors.is_empty(), "covered at Refine 100");
+    assert!(!on_right(0.0).colors.is_empty(), "not covered at Refine 0");
+}
+
+#[test]
+fn color_range_area_sampling_says_what_it_left_out() {
+    use crate::{Covered, color_range_sample_area};
+    use lightcraft_geom::Point;
+    // a large flat area with a small bird (under 5 %) and a second large colour
+    let src = Rgb32f::from_fn(640, 64, |x, _| match x {
+        0..=299 => [0.3, 0.05, 0.05],
+        300..=319 => [0.05, 0.3, 0.05],
+        _ => [0.05, 0.1, 0.35],
+    });
+    let info = SourceInfo::default();
+    let s = DevelopSettings::default();
+    let req = RenderRequest::fit(640, 64);
+    let area = |near: &[[f64; 3]], max: usize| {
+        color_range_sample_area(&src, &info, &s, &req, [Point::new(0.0, 0.0), Point::new(1.0, 1.0)], Covered { colors: near, refine: 50.0 }, max)
+            .unwrap()
+    };
+    let all = area(&[], 8);
+    assert!(all.colors.len() >= 2 && !all.capped, "{all:?}");
+    let capped = area(&[], 1);
+    assert!(capped.colors.len() == 1 && capped.capped, "{capped:?}");
+    // with the two large colours already sampled, the speck is left out, and says so
+    let big: Vec<[f64; 3]> = all.colors.iter().take(2).copied().collect();
+    let rest = area(&big, 8);
+    assert!(rest.colors.is_empty() && rest.specks && !rest.capped, "{rest:?}");
+    // with the speck sampled too, there is nothing left out
+    let green = crate::color_range_sample(&src, &info, &s, &req, Point::new(0.49, 0.5)).unwrap();
+    let near: Vec<[f64; 3]> = all.colors.iter().copied().chain([green]).collect();
+    let covered = area(&near, 8);
+    assert!(covered.colors.is_empty() && !covered.specks, "{covered:?}");
 }

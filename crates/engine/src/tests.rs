@@ -2624,6 +2624,17 @@ fn color_range_sampling_an_area() {
     assert!(matches!(&d.masks[0].components[0].shape, lightcraft_develop::MaskShape::ColorRange { samples, .. } if samples.len() == 1));
     assert!(s.execute("mask.sampleColor", &json!({"x": 0.3, "y": 0.3, "x2": 0.7})).is_err(), "x2 without y2");
     assert!(s.execute("mask.sampleColor", &json!({"x": 1.2, "y": 0.3, "x2": 1.6, "y2": 0.7})).is_err(), "off the photo");
+    // an area that fills the last slots says that colours were left out
+    let whole = json!({"x": 0.0, "y": 0.0, "x2": 1.0, "y2": 1.0});
+    let r = s.execute("mask.sampleColor", &whole).unwrap();
+    assert!(count(&r) >= 3 && r["full"] == false, "room enough: {r}");
+    let far: Vec<[f64; 3]> = vec![[0.9, 0.5, 0.5]; lightcraft_develop::MAX_COLOR_RANGE_SAMPLES - 2];
+    let shape = json!({"kind": "colorRange", "samples": far, "refine": 50.0});
+    s.execute("mask.update", &json!({"shape": shape})).unwrap();
+    let mut add = whole.clone();
+    add["add"] = json!(true);
+    let r = s.execute("mask.sampleColor", &add).unwrap();
+    assert!(r["added"] == 2 && r["full"] == true, "the list is full and colours were left out: {r}");
 }
 
 #[test]

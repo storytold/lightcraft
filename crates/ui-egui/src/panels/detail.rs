@@ -165,9 +165,11 @@ pub enum Gesture {
     Eye {
         a: Point,
     },
-    /// Colour Range eyedropper: a rectangle being dragged from corner `a` (normalized) over `photo`.
+    /// Colour Range eyedropper: a rectangle being dragged from corner `a` (normalized) over `photo`,
+    /// for the selected mask `mask`.
     ColorArea {
         photo: PhotoId,
+        mask: Option<u32>,
         a: Point,
     },
     /// Targeted adjustment drag from `at` (normalized); `acc` = vertical travel not yet applied.

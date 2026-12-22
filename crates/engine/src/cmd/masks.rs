@@ -4,6 +4,7 @@ use lightcraft_develop::{
     BrushStroke, LocalAdjustments, MAX_COLOR_RANGE_SAMPLES, MAX_RED_EYES, Mask, MaskComponent, MaskOp, MaskShape, RedEye, Spot, SpotMode,
 };
 use lightcraft_geom::Point;
+use lightcraft_pipeline::Covered;
 use serde_json::{Value, json};
 
 use super::{CommandSpec, bad, bool_or, cmd, f64_or, has_active, ok, point, str_param};
@@ -542,7 +543,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Sample Mask Color",
             [],
             None,
-            "{x, y: normalized image point, x2?, y2?: the opposite corner, to sample the colours of that rectangle (as the photo is shown), add?: bool (⇧: add to the samples, at most 64), id?, component?} — the colour range of the selected mask (its first colour-range component) samples the colour there → {samples, added}",
+            "{x, y: normalized image point, x2?, y2?: the opposite corner, to sample the colours of that rectangle (as the photo is shown), add?: bool (⇧: add to the samples, at most 64), id?, component?} — the colour range of the selected mask (its first colour-range component) samples the colour there; an area leaves out the colours it already covers at the component's Refine → {samples, added, leftOut: colours too small to keep (under 5 % of the area) were left out, full: the list is now full and colours of the area did not fit}",
             has_active,
             |s, p| {
                 let c = "mask.sampleColor";
@@ -562,7 +563,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let k = comp
                     .or_else(|| m.components.iter().position(|x| matches!(x.shape, MaskShape::ColorRange { .. })))
                     .ok_or_else(|| bad(c, "the mask has no colour range"))?;
-                let Some(MaskShape::ColorRange { samples: current, .. }) = m.components.get(k).map(|x| &x.shape) else {
+                let Some(MaskShape::ColorRange { samples: current, refine }) = m.components.get(k).map(|x| &x.shape) else {
                     return Err(bad(c, "not a colour range component"));
                 };
                 let near: &[[f64; 3]] = if add { current } else { &[] };
@@ -573,18 +574,34 @@ pub fn specs() -> Vec<CommandSpec> {
                 let src = s.source_now(id, crate::media::SourceLevel::Thumb).map_err(|e| bad(c, e))?;
                 let info = s.source_info(id);
                 let req = lightcraft_pipeline::RenderRequest::fit(384, 384);
-                let new = match corner {
-                    None => vec![
-                        lightcraft_pipeline::color_range_sample(&src, &info, &d, &req, at).ok_or_else(|| bad(c, "the point is outside the photo"))?,
-                    ],
-                    Some(to) => lightcraft_pipeline::color_range_sample_area(&src, &info, &d, &req, [at, to], near, MAX_AREA_SAMPLES.min(room))
-                        .ok_or_else(|| bad(c, "the area is outside the photo"))?,
+                // (what an area left out: `specks` too small to keep, `capped` for want of room)
+                let (new, specks, capped) = match corner {
+                    None => {
+                        let one = lightcraft_pipeline::color_range_sample(&src, &info, &d, &req, at)
+                            .ok_or_else(|| bad(c, "the point is outside the photo"))?;
+                        (vec![one], false, false)
+                    }
+                    Some(to) => {
+                        let area = lightcraft_pipeline::color_range_sample_area(
+                            &src,
+                            &info,
+                            &d,
+                            &req,
+                            [at, to],
+                            Covered { colors: near, refine: *refine },
+                            MAX_AREA_SAMPLES.min(room),
+                        )
+                        .ok_or_else(|| bad(c, "the area is outside the photo"))?;
+                        (area.colors, area.specks, area.capped)
+                    }
                 };
                 // (an area with nothing new in it is no edit and no undo step)
                 if new.is_empty() {
-                    return Ok(json!({"samples": current, "added": 0}));
+                    return Ok(json!({"samples": current, "added": 0, "leftOut": specks, "full": false}));
                 }
                 let added = new.len();
+                // the list is now full and colours of the area did not fit
+                let full = capped && added == room;
                 let mut out = Vec::new();
                 masks_edit(s, c, "Color Range", |masks, _| {
                     let i = find(masks, mid, c)?;
@@ -598,7 +615,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     out = samples.clone();
                     Ok(())
                 })?;
-                Ok(json!({"samples": out, "added": added}))
+                Ok(json!({"samples": out, "added": added, "leftOut": specks, "full": full}))
             }
         ),
         cmd!(

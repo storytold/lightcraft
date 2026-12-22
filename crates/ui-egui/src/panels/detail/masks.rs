@@ -947,9 +947,9 @@ pub(crate) fn forget_color_area_press(ctx: &egui::Context) {
 /// `clip` is the pane the photo shows in: a rectangle begins only there and stays inside it.
 pub(super) fn color_range_pick(app: &mut LightcraftApp, ui: &egui::Ui, resp: &egui::Response, map: &CanvasMap, clip: Rect) {
     let Some(photo) = app.session.active() else { return };
-    // a rectangle from another photo, or one whose release never came here, samples nothing
-    if let Some(Gesture::ColorArea { photo: of, .. }) = app.gesture
-        && (of != photo || !(ui.input(|i| i.pointer.primary_down()) || resp.drag_stopped()))
+    // a rectangle from another photo or mask, or one whose release never came here, samples nothing
+    if let Some(Gesture::ColorArea { photo: of, mask, .. }) = app.gesture
+        && (of != photo || mask != app.session.active_mask || !(ui.input(|i| i.pointer.primary_down()) || resp.drag_stopped()))
     {
         app.gesture = None;
     }
@@ -983,7 +983,7 @@ pub(super) fn color_range_pick(app: &mut LightcraftApp, ui: &egui::Ui, resp: &eg
         && press_in_clip(clip, Some(q))
     {
         // from where the button went down (a drag is recognized only after some movement)
-        app.gesture = Some(Gesture::ColorArea { photo, a: map.norm(q) });
+        app.gesture = Some(Gesture::ColorArea { photo, mask: app.session.active_mask, a: map.norm(q) });
     }
     if let Some(Gesture::ColorArea { a, .. }) = app.gesture {
         if let Some(q) = released {
@@ -1013,7 +1013,17 @@ fn sample_color_area(app: &mut LightcraftApp, ui: &egui::Ui, map: &CanvasMap, a:
     }
     let (a, b) = (map.norm(a), map.norm(b));
     match app.run("mask.sampleColor", json!({"x": a.x, "y": a.y, "x2": b.x, "y2": b.y, "add": add})) {
-        Ok(v) if v["added"].as_u64() == Some(0) => app.toast(ui.ctx(), crate::i18n::tr("These colours are already sampled")),
+        Ok(v) if v["added"].as_u64() == Some(0) => {
+            let text = if v["leftOut"].as_bool() == Some(true) {
+                crate::i18n::tr("The new colours are too small here: click them or drag a tighter area")
+            } else {
+                crate::i18n::tr("These colours are already sampled")
+            };
+            app.toast(ui.ctx(), text);
+        }
+        Ok(v) if v["full"].as_bool() == Some(true) => {
+            app.toast(ui.ctx(), crate::i18n::tr("The colour range is now full (64 samples): some colours were left out"));
+        }
         Ok(_) => {}
         Err(e) => app.toast(ui.ctx(), e),
     }

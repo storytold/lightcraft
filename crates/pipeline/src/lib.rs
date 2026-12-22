@@ -1138,23 +1138,43 @@ pub fn color_range_sample(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, 
 /// Points of the sampling grid across each side of an area ([`color_range_sample_area`]).
 const AREA_GRID: usize = 32;
 
+/// The colours a colour range already holds, and its Refine (0..100): what an area leaves out.
+#[derive(Debug, Clone, Copy)]
+pub struct Covered<'a> {
+    pub colors: &'a [[f64; 3]],
+    pub refine: f64,
+}
+
+/// What [`color_range_sample_area`] found.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AreaColors {
+    /// The representative colours, at most the `max` asked for.
+    pub colors: Vec<[f64; 3]>,
+    /// Colours not covered by `near` were left out because their group is under 5 % of the area.
+    pub specks: bool,
+    /// Colours not covered by `near` were left out because `max` was reached.
+    pub capped: bool,
+}
+
 /// The colours a colour-range mask would sample over the rectangle with opposite corners `a` and
 /// `b` (normalized image points, as [`color_range_sample`] takes them): at most `max`
-/// representative ones, leaving out what the colours in `near` (already sampled) select.
+/// representative ones, leaving out what the colours in `near` (already sampled) select fully at
+/// their Refine.
 ///
 /// The rectangle is axis-aligned in output pixels, the photo as it is shown (cropped and
 /// straightened), so it is exactly the rectangle drawn on screen, also with a rotated crop. It is
 /// clipped to the image; `None` when nothing of it is on the image. An empty list with a
-/// non-empty `near` means everything there is already covered.
+/// non-empty `near` means everything there is already covered, unless `specks` says that the
+/// colours that are not were too small to keep.
 pub fn color_range_sample_area(
     src: &Rgb32f,
     info: &SourceInfo,
     s: &DevelopSettings,
     req: &RenderRequest,
     [a, b]: [lightcraft_geom::Point; 2],
-    near: &[[f64; 3]],
+    near: Covered<'_>,
     max: usize,
-) -> Option<Vec<[f64; 3]>> {
+) -> Option<AreaColors> {
     with_select_image(src, info, s, req, |plan, img, gain| {
         let to_out = plan.frame.norm_to_out(plan.w, plan.h);
         let (a, b) = (to_out.apply(a), to_out.apply(b));
@@ -1231,17 +1251,21 @@ fn select_lab_3x3(img: &Rgb32f, w: usize, h: usize, cx: usize, cy: usize, gain: 
     acc.map(|v| v / n)
 }
 
-/// Up to `max` colours standing for `points`: first those `near` selects are dropped, then the
-/// largest group within reach of one point is taken, its mean kept, until none are left or the
-/// groups get too small to matter. Ties go to the first point, so the result is deterministic.
-fn representative_colors(mut points: Vec<[f64; 3]>, near: &[[f64; 3]], max: usize) -> Vec<[f64; 3]> {
-    // what a sample selects fully at the default Refine
+/// Up to `max` colours standing for `points`: first those `near` selects fully at its Refine are
+/// dropped, then the largest group within reach of one point is taken, its mean kept, until none
+/// are left or the groups get too small to matter. Ties go to the first point, so the result is
+/// deterministic.
+fn representative_colors(mut points: Vec<[f64; 3]>, near: Covered<'_>, max: usize) -> AreaColors {
+    let dist = |a: &[f64; 3], b: &[f64; 3]| masks::color_range_distance(a.map(|v| v as f32), b.map(|v| v as f32));
+    // what a sample selects fully at the mask's Refine: a colour beyond it is not covered
+    let covered = masks::color_range_tolerance(near.refine) * 0.5;
+    // grouping stays at what a sample selects fully at the default Refine
     let radius = masks::color_range_tolerance(50.0) * 0.5;
-    let within = |a: &[f64; 3], b: &[f64; 3]| masks::color_range_distance(a.map(|v| v as f32), b.map(|v| v as f32)) <= radius;
+    let within = |a: &[f64; 3], b: &[f64; 3]| dist(a, b) <= radius;
     let total = points.len();
-    points.retain(|p| !near.iter().any(|s| within(p, s)));
-    let mut out = Vec::new();
-    while out.len() < max {
+    points.retain(|p| !near.colors.iter().any(|s| dist(p, s) <= covered));
+    let mut found = AreaColors::default();
+    loop {
         let mut best: Option<([f64; 3], usize)> = None;
         for p in &points {
             let count = points.iter().filter(|q| within(q, p)).count();
@@ -1252,7 +1276,12 @@ fn representative_colors(mut points: Vec<[f64; 3]>, near: &[[f64; 3]], max: usiz
         let Some((centre, count)) = best else { break };
         // a speck (under 5 % of the area) is left out, unless it is all there is to start with: that is also what one
         // line of the grid along a hard edge comes to, whose 3 × 3 means blend the colours on both sides
-        if count * 20 < total && !(out.is_empty() && near.is_empty()) {
+        if count * 20 < total && !(found.colors.is_empty() && near.colors.is_empty()) {
+            found.specks = true;
+            break;
+        }
+        if found.colors.len() >= max {
+            found.capped = true;
             break;
         }
         let mut sum = [0f64; 3];
@@ -1270,9 +1299,9 @@ fn representative_colors(mut points: Vec<[f64; 3]>, near: &[[f64; 3]], max: usiz
         if n == 0.0 {
             break;
         }
-        out.push(sum.map(|v| v / n));
+        found.colors.push(sum.map(|v| v / n));
     }
-    out
+    found
 }
 
 /// The plane an overlay shows: a sharpening view's detail plane, or the alpha of a mask overlay
