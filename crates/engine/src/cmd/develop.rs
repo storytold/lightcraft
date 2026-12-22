@@ -29,15 +29,22 @@ fn merge_into(s: &mut Session, p: &Value, cmd: &str, id: PhotoId, vals: &[(Strin
     }
     let info = s.source_info(id);
     let before = s.develop_of(id).unwrap_or_default();
+    let wb = partial.get("wb").and_then(Value::as_object);
+    let named = |key: &str| wb.is_some_and(|w| w.contains_key(key));
+    let numbers_only = !named("mode") && (named("temp") || named("tint"));
     let mut base = (*before).clone();
     if !vals.is_empty() {
         apply_values(vals, &mut base, &info, crop_dims(s, id));
-        // values that change a scan's conversion get its Auto worked out now, so the settings merge over it
+        // values that change a scan's conversion, with one white balance number given: the other comes from the new
+        // conversion's Auto. Only then, as a refresh made here counts as an edit for Auto Sync
         if base.wb.mode == WbMode::Auto
+            && numbers_only
+            && !(named("temp") && named("tint"))
             && !super::converts_alike(&before, &base)
             && let Err(e) = s.refresh_auto_wb(id, &before, &mut base)
         {
             log::warn!("Auto white balance on photo {}: {e}", id.0);
+            s.auto_wb_kept.push(id);
         }
     }
     let mut d = merge_settings_for_photo(&base, &partial, &info).map_err(|e| bad(cmd, e.to_string()))?;
@@ -51,7 +58,6 @@ fn merge_into(s: &mut Session, p: &Value, cmd: &str, id: PhotoId, vals: &[(Strin
     // a partial that names white balance numbers but no mode on a photo already on Auto sets those numbers
     // (Auto keeps its mode and reads them back); a partial that names Auto, or brings it, is the photo's own
     // Auto, worked out by the commit
-    let numbers_only = partial.get("wb").and_then(Value::as_object).is_some_and(|w| !w.contains_key("mode"));
     if numbers_only && base.wb.mode == WbMode::Auto && super::converts_alike(&base, &d) {
         s.set_develop_with_wb_numbers(id, d, &label)?;
     } else {

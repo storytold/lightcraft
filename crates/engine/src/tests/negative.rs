@@ -604,6 +604,33 @@ mod auto_wb_follows {
         assert_eq!(d.wb.mode, lightcraft_develop::WbMode::Auto);
     }
 
+    /// With Auto Sync, a conversion value given with settings naming no white balance leaves the other photos'
+    /// white balance alone, as `develop.set` does.
+    #[test]
+    fn set_and_merge_does_not_sync_the_active_photos_auto() {
+        let mut s = converted();
+        let a = s.active().unwrap();
+        let b = s.visible_cloned().into_iter().find(|id| *id != a).unwrap();
+        s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+        s.execute("library.select", &json!({"ids": [b.0]})).unwrap();
+        s.execute("develop.wb", &json!({"mode": "custom", "temp": 4200, "tint": 7})).unwrap();
+        let other = s.develop_of(b).unwrap().wb;
+        s.execute("library.select", &json!({"ids": [a.0, b.0], "active": a.0})).unwrap();
+        s.auto_sync = true;
+        s.execute("develop.setAndMerge", &json!({"values": {"negative.temp": 20}, "settings": {"light": {"contrast": 20}}})).unwrap();
+        assert_eq!(s.develop_of(b).unwrap().light.contrast, 20.0, "the premise: Auto Sync ran");
+        assert_eq!(s.develop_of(b).unwrap().wb, other);
+    }
+
+    /// An Auto that could not be worked out is named in the result, also when one number is given over it.
+    #[test]
+    fn set_and_merge_names_an_auto_it_could_not_work_out() {
+        let (mut s, _) = unreadable_auto();
+        s.execute("develop.merge", &json!({"settings": {"negative": {"enabled": true}}})).unwrap();
+        let r = s.execute("develop.setAndMerge", &json!({"values": {"negative.temp": 20}, "settings": {"wb": {"temp": 6000}}})).unwrap();
+        assert!(r.get("autoWbKept").is_some(), "{r}");
+    }
+
     /// The balance choice alone does not change the positive: the measurement it made does. Stored
     /// without a measurement, a change of it leaves Auto alone (the photo is unreadable, so a
     /// refresh attempt would be named).
