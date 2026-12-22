@@ -376,11 +376,21 @@ fn a_hidden_desktop_reclaims_cold_caches_once_until_confirmed_visible() {
 
     app.ui.second_window = true;
     app.ui.second_view = crate::state::SecondView::Compare;
+    app.session.selection.ids = vec![active, cold];
     app.ui.second_compare = Some((active, cold));
     minimized(&mut app);
     assert_eq!(held(&app, cold), (true, true), "the second window's compare pair is in use");
     tick(&mut app, Some(false), Some(false));
+    // A stored pair the next draw would replace (its second photo is no longer selected) does not
+    // protect its photos; the pair the draw would choose is kept.
+    cache(&mut app, cold);
+    app.ui.second_compare = Some((active, last));
+    minimized(&mut app);
+    assert_eq!(held(&app, cold), (true, true), "the pair the next draw shows is in use");
+    assert_eq!(app.ui.second_compare, Some((active, cold)));
+    tick(&mut app, Some(false), Some(false));
     app.ui.second_compare = None;
+    app.session.selection.ids = vec![active];
 
     // A Loupe locked on, or pointing at, a photo other than the active one keeps that photo.
     app.ui.second_view = crate::state::SecondView::Loupe;

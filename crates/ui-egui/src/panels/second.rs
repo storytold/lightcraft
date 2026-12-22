@@ -48,7 +48,7 @@ pub(crate) fn photos_in_use(app: &mut LightcraftApp) -> Vec<PhotoId> {
     }
     match app.ui.second_view {
         SecondView::Loupe => target(app).into_iter().collect(),
-        SecondView::Compare => app.ui.second_compare.map_or_else(Vec::new, |(a, b)| vec![a, b]),
+        SecondView::Compare => views::pair(app).map_or_else(Vec::new, |(a, b)| vec![a, b]),
         SecondView::Survey => super::compare::survey_photos(app),
         SecondView::Grid => Vec::new(),
     }

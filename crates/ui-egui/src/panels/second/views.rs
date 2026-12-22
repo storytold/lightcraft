@@ -54,7 +54,9 @@ pub(super) fn grid(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     }
 }
 
-fn pair(app: &mut LightcraftApp) -> Option<(PhotoId, PhotoId)> {
+/// The Compare pair the next draw shows: the stored pair while it still holds the active photo, is
+/// selected and is live, else one chosen from the selection (and stored).
+pub(super) fn pair(app: &mut LightcraftApp) -> Option<(PhotoId, PhotoId)> {
     if let Some((a, b)) = app.ui.second_compare
         && app.session.active().is_some_and(|id| id == a || id == b)
         && [a, b].into_iter().all(|id| app.session.selection.contains(id) && compare::live(app, id))
