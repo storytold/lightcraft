@@ -154,8 +154,11 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
                 || lightcraft_sysmem::quiet_drive_errors(|| same_file(Path::new(path), Path::new(&abs))))
     }) {
         // Find Missing verifies a stored recipe against the photo's content hash.
-        // Record the identity of the bytes that supplied it, even for known absence.
-        if let Some(info) = probed.as_ref().filter(|info| info.meta.fuji_recipe_known) {
+        // When neither file has a recipe, leave the copy's pending source reads alone.
+        if let Some(info) = &probed
+            && info.meta.fuji_recipe_known
+            && (info.meta.fuji_recipe.is_some() || member.meta.fuji_recipe.is_some())
+        {
             ops.extend(convert::content_facts_op(member.id, member, &member.format, info));
         }
         let mut meta = member.meta.clone();
