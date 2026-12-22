@@ -1364,6 +1364,17 @@ impl Session {
         }
     }
 
+    /// Count changes that invalidate a folder scan even if Undo restores the original
+    /// values before the next poll. Record them only after the catalog has changed.
+    fn record_sync_edits(&mut self, detector_regions_changed: Vec<PhotoId>, exclusion_edits: Vec<String>) {
+        for id in detector_regions_changed {
+            *self.detector_region_edits.entry(id).or_default() += 1;
+        }
+        for root in exclusion_edits {
+            *self.sync_exclusion_edits.entry(root).or_default() += 1;
+        }
+    }
+
     /// Apply `op` with `apply` (the catalog's way in for a new edit or for bringing back what
     /// was), then forget what the session cached of the photos it replaced.
     fn apply_through(
@@ -1515,12 +1526,7 @@ impl Session {
         if requeue_faces {
             self.faces.requeue_reserve();
         }
-        for id in detector_regions_changed {
-            *self.detector_region_edits.entry(id).or_default() += 1;
-        }
-        for root in exclusion_edits {
-            *self.sync_exclusion_edits.entry(root).or_default() += 1;
-        }
+        self.record_sync_edits(detector_regions_changed, exclusion_edits);
         for (id, model_changed) in denoise_changed {
             self.denoise_photo_changed(id, model_changed);
         }
