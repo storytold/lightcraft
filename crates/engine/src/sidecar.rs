@@ -1524,6 +1524,8 @@ pub(crate) fn op_photos(op: &Op, out: &mut Vec<PhotoId>) {
         {
             out.push(*id);
         }
+        // (a change of the country code alone: a sidecar would be rewritten for what it cannot carry)
+        Op::SetCountryCode { id, .. } if lightcraft_catalog::Meta::COUNTRY_CODE_IN_FILES && !out.contains(id) => out.push(*id),
         Op::Batch { ops } => ops.iter().for_each(|o| op_photos(o, out)),
         _ => {}
     }
@@ -1790,46 +1792,6 @@ pub(crate) fn lookups_in(
 }
 
 impl Session {
-    /// The photos that `ops` change in nothing but the country code (what files do not hold yet,
-    /// [`lightcraft_catalog::Meta::COUNTRY_CODE_LIBRARY_ONLY`]), once per change (an unchanged code too): a sidecar
-    /// would be created or rewritten for a change it cannot carry. A photo in `keep` (its position was set or cleared
-    /// on purpose: the sidecar must follow) and any photo with another change are not among them.
-    /// Call it before the ops are applied (the catalog still holds what they replace), and give the photos to
-    /// [`Session::exempt_from_auto_write`] once they are.
-    pub(crate) fn library_only_changes(&self, ops: &[Op], keep: &[PhotoId]) -> Vec<PhotoId> {
-        let mut exempt: Vec<PhotoId> = Vec::new();
-        if lightcraft_catalog::Meta::COUNTRY_CODE_LIBRARY_ONLY.is_none() {
-            return exempt;
-        }
-        let mut visit = |op: &Op| {
-            if let Op::SetMeta { id, meta } = op
-                && !keep.contains(id)
-                && let Some(ph) = self.catalog.photo(*id)
-            {
-                let mut same = ph.meta.clone();
-                same.country_code.clone_from(&meta.country_code);
-                if same == **meta {
-                    exempt.push(*id);
-                }
-            }
-        };
-        for op in ops {
-            match op {
-                Op::Batch { ops } => ops.iter().for_each(&mut visit),
-                op => visit(op),
-            }
-        }
-        exempt
-    }
-
-    /// Leaves the sidecars of `changed` ([`Session::library_only_changes`], now applied and logged) out of the
-    /// automatic write of this command.
-    pub(crate) fn exempt_from_auto_write(&mut self, changed: Vec<PhotoId>) {
-        for id in changed {
-            *self.auto_write_exempt.entry(id).or_default() += 1;
-        }
-    }
-
     /// The sidecar naming for photo `id`: the library's, except under Stem naming when another
     /// catalogued file shares the stem (`IMG_0001.CR3` + `IMG_0001.JPG`) and owns the stem
     /// sidecar — a raw first, else the first by file name. The others use Full naming
@@ -2010,24 +1972,6 @@ impl Session {
         let mut ids = Vec::new();
         if let Some(ops) = self.pending_log.get(log_start..) {
             ops.iter().for_each(|o| op_photos(o, &mut ids));
-            // a photo is left out only when every change this command made to it was a library-only one: an
-            // earlier title edit, or a rating, in the same command still needs its sidecar
-            if !self.auto_write_exempt.is_empty() {
-                let mut seen: HashMap<PhotoId, usize> = HashMap::new();
-                let mut count = |op: &Op| {
-                    let mut one = Vec::new();
-                    op_photos(op, &mut one);
-                    one.into_iter().for_each(|id| *seen.entry(id).or_default() += 1);
-                };
-                for op in ops {
-                    match op {
-                        Op::Batch { ops } => ops.iter().for_each(&mut count),
-                        op => count(op),
-                    }
-                }
-                // (only here: a write a drag still owes from an earlier command is written whatever this one changed)
-                ids.retain(|id| self.auto_write_exempt.get(id).is_none_or(|n| seen.get(id) != Some(n)));
-            }
         }
         self.auto_write_sidecar_ids(ids);
     }
