@@ -406,11 +406,13 @@ pub fn preview_only_notice(ui: &mut Ui, key: &str, reason: &str) -> bool {
     let t = Tokens::get(ui.ctx());
     let title_font = Tokens::role(ui, TypeRole::BodyStrong);
     let note_font = Tokens::role(ui, TypeRole::Caption);
+    let space = craft::ui::runtime::env::Env::of(ui).tokens.space;
+    let (gap, pad) = (space.gap, space.pad);
     let r = egui::Frame::NONE
         .fill(t.canvas)
         .stroke(Stroke::new(1.0, t.caution.gamma_multiply(0.45)))
         .corner_radius(6.0)
-        .inner_margin(egui::Margin { left: 10, right: 10, top: 8, bottom: 9 })
+        .inner_margin(egui::Margin::same(pad.regular as i8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -418,9 +420,9 @@ pub fn preview_only_notice(ui: &mut Ui, key: &str, reason: &str) -> bool {
                 paint(ui.painter(), ir, Icon::Info, t.caution);
                 ui.label(egui::RichText::new(crate::i18n::tr("Preview only")).font(title_font).color(t.text));
             });
-            ui.add_space(2.0);
+            ui.add_space(gap.tight);
             ui.label(egui::RichText::new(preview_only_explanation(reason)).font(note_font).color(t.text_label));
-            ui.add_space(6.0);
+            ui.add_space(gap.stack);
             reload = text_button_outlined(ui, &format!("reloadPreviewOnly:{key}"), "Reload from Disk", false).clicked();
         })
         .response;

@@ -11,6 +11,27 @@
   look (the camera's values with the default preset over them). Off by default; photos already in the library don't
   change. Agents: `library.preferences {"import": {"cameraDetail": true}}` (issue #6397).
 
+### Rating, flag and colour label changes confirm what happened
+- Rating, flag and colour label changes show the same bottom toast from shortcuts, menus and buttons. This includes
+  `Shift+X`, `Shift+Z`, `Shift+U`, grid `Shift+P` and `[` / `]`. When Shift or Auto Advance moves on, the toast reports
+  what was applied to the photo you just worked on. A refused shortcut shows no toast and leaves the photo unchanged.
+- For a batch, the toast counts distinct photos the command acted on, including any that already had the value
+  ("Rated ★★★ · 12 photos"). A bracket or backtick step that leaves mixed values says "Rating changed · 12 photos"
+  or "Flag changed · 12 photos".
+
+### Undo after the first Custom Order move
+- Dragging photos in an album while another sort is on switches the view to Custom Order. Undoing that move now also
+  brings back the sort that was shown before it, so the album looks as it did before the drag; redo switches to Custom
+  Order again. A sort chosen after the move stays (issue #6373).
+
+### Lightroom catalog imports clear stale edits
+
+- When the import applies an edited photo's catalog develop settings, omitted sliders, masks and crop return to
+  their defaults. This clears stale values from cached XMP, file sidecars and existing records. If the catalog
+  supplies an invalid or deferred crop, the import keeps the crop it already has and applies the remaining
+  settings. Cached XMP still supplies metadata and heal and clone spots. For edited photos without readable
+  develop settings, the import continues to use the cached XMP when available.
+
 ### Leaving a text field saves your edit
 - Edits to Info, Copyright, Creator, the Auto Import album, slideshow text and template names, and effect preset
   names now save even when you hide the field, switch libraries, close the window or quit. Press Esc to cancel.
@@ -35,6 +56,11 @@
 - `ui.inspect` reports the grid's thumbnails and the budget past which the ones off screen are dropped, and
   `library.memory` the photo records of the catalog, which the memory budget doesn't limit (`docs/control-protocol.md`,
   `docs/gpu-pipeline.md`).
+
+### Loading thumbnails look different from unreadable ones
+- A grid cell or filmstrip tile whose thumbnail hasn't arrived yet now shows three small dots on its gray placeholder.
+  One whose file can't be read still shows its warning icon. The dots stand still (so a Reduce motion setting has
+  nothing to stop), and they are left off tiles too small to hold them. A video's placeholder stays plain.
 
 ### Custom Order in albums
 - Put an album's photos in the order of your story: View → Sort → Custom Order (or the sort menu in the bottom

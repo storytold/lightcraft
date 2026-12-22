@@ -3358,15 +3358,17 @@ fn file_import_presets_command(app: &mut LightcraftApp, ctx: &egui::Context, id:
     })
 }
 
-/// The `file.importProfiles` command: `.cube` LUTs and `.dcp` camera profiles, alone or in folders (a zip is read for its `.cube` LUTs). A file of
-/// another kind (a preset) is not imported: it is reported as skipped, with the way to import it.
+/// The `file.importProfiles` command: `.cube` LUTs, `.dcp` camera profiles and `.xmp` look profiles, alone or in folders (a zip is read for its
+/// `.cube` LUTs and look profiles). An `.xmp` goes to `profile.import`, which imports a look profile and reports an XMP preset with the way to
+/// import it. A file of another kind (a preset) is not imported: it is reported as skipped, with the way to import it.
 fn file_import_profiles_command(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Value) -> Result<Value, String> {
     let request = PickRequest::files(Some(crate::i18n::tr("Import Profiles").into()), crate::i18n::tr("Profiles"), crate::pick::PROFILE_EXTENSIONS);
     let paths = match paths_or_pick(app, id, p, request, |s| s.pick_preset_files.as_mut().map(|f| f())) {
         Ok(paths) => paths,
         Err(answer) => return answer,
     };
-    let (profile_paths, others): (Vec<&String>, Vec<&String>) = paths.iter().partition(|p| crate::pick::is_profile_path(p));
+    let (profile_paths, others): (Vec<&String>, Vec<&String>) =
+        paths.iter().partition(|p| crate::pick::is_profile_path(p) || crate::pick::is_xmp_path(p));
     let mut news = ImportNews::default();
     for other in &others {
         let name = std::path::Path::new(other.as_str()).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| other.to_string());
@@ -3379,6 +3381,8 @@ fn file_import_profiles_command(app: &mut LightcraftApp, ctx: &egui::Context, id
         news.problems.push(format!("{name}: {why}"));
     }
     let profiles = if profile_paths.is_empty() { Value::Null } else { import_luts(app, &profile_paths, &mut news) };
+    // (no preset half here to say them after)
+    say_profiles(&mut news);
     // a zip or folder is taken as it comes: one without a single profile in it is most likely presets
     let found_nothing = profiles["imported"].as_array().is_some_and(Vec::is_empty) && profiles["failed"].as_array().is_none_or(Vec::is_empty);
     if found_nothing {

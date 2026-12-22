@@ -478,6 +478,7 @@ pub(super) fn finish(ui: &mut Ui, rs: &mut RuleSet, salt: &str, refocus: &mut Re
         None => (drag.label.clone(), t.accent, Color32::WHITE, t.accent),
     };
     egui::Area::new(Id::unique("drag-rule")).order(egui::Order::Tooltip).interactable(false).fixed_pos(pos + vec2(14.0, 10.0)).show(&ctx, |ui| {
+        // Drag ghost: the same fixed pill shape as every drag ghost, not a layout gap.
         egui::Frame::NONE.fill(fill).stroke(Stroke::new(1.0, edge)).corner_radius(10.0).inner_margin(egui::Margin::symmetric(9, 3)).show(ui, |ui| {
             ui.add(
                 egui::Label::new(RichText::new(text).color(ink).font(Tokens::role(ui, TypeRole::BodyStrong))).wrap_mode(egui::TextWrapMode::Extend),

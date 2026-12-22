@@ -230,7 +230,8 @@ fn menu_rows(effects: &[MaskEffect], query: &str) -> Vec<(String, String, String
 /// The Effect menu above the mask's sliders.
 pub fn effect_row(app: &mut LightcraftApp, ui: &mut egui::Ui, mask: &Mask) {
     let t = Tokens::get(ui.ctx());
-    egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 2, bottom: 4 }).show(ui, |ui| {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    egui::Frame::NONE.inner_margin(crate::widgets::panel_margin(gap.tight, gap.row)).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.add(
                 egui::Label::new(egui::RichText::new(crate::i18n::tr("Effect")).font(Tokens::role(ui, TypeRole::Label)).color(t.text_label))
@@ -272,6 +273,7 @@ fn menu_keys(field: &crate::text_field::TextFieldResponse, ui: &egui::Ui, rows: 
 
 /// The menu's body; whether a choice was made and the menu is to close.
 fn menu(app: &mut LightcraftApp, ui: &mut egui::Ui, mask: &Mask, current: Option<&str>) -> bool {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let t = Tokens::get(ui.ctx());
     ui.set_min_width(260.0);
     ui.set_max_width(320.0);
@@ -315,7 +317,7 @@ fn menu(app: &mut LightcraftApp, ui: &mut egui::Ui, mask: &Mask, current: Option
             if section != Some(group.as_str()) {
                 section = Some(group.as_str());
                 if !group.is_empty() {
-                    ui.add_space(4.0);
+                    ui.add_space(gap.row);
                     let heading = if group == "★ Favorites" { crate::i18n::tr("★ Favorites").to_string() } else { group.clone() };
                     ui.label(egui::RichText::new(heading).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.text_dim));
                 }
@@ -765,6 +767,7 @@ pub fn manage_body(
     new_group: &mut String,
 ) {
     let t = Tokens::get(ui.ctx());
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     ui.set_min_width(500.0);
     // effects that went away (deleted, renamed) leave the selection
     selected.retain(|n| app.session.mask_effects.iter().any(|e| &e.name == n));
@@ -796,7 +799,7 @@ pub fn manage_body(
             if list.is_empty() {
                 continue;
             }
-            ui.add_space(4.0);
+            ui.add_space(gap.row);
             let heading = if group.is_empty() { crate::i18n::tr("Ungrouped").to_string() } else { group.clone() };
             let caption = format!("{heading}  ({})", list.len());
             let galley = ui.painter().layout_no_wrap(caption.clone(), Tokens::role(ui, TypeRole::BodyStrong), t.text_label);

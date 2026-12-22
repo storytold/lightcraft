@@ -93,7 +93,7 @@ pub(super) fn info(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             if crate::widgets::preview_only_notice(ui, "info", why) {
                 crate::panels::edit::reload_preview_only(app, ui.ctx(), id);
             }
-            ui.add_space(6.0);
+            ui.add_space(space.gap.stack);
         }
         if let Some(name) = &p.copy_name {
             let of = p
@@ -238,7 +238,7 @@ pub(super) fn info(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                 .filter(|(key, _)| !app.ui.map.private_shown.contains(key))
                 .map(|(key, name)| (key, crate::i18n::tr_format!("In private location “{name}”", name = name)));
             let ask = crate::panels::map::tile_gate(app, &app.ui.map, private);
-            ui.add_space(6.0);
+            ui.add_space(space.gap.stack);
             match ask {
                 Some((key, incomplete, note)) => {
                     ui.horizontal_wrapped(|ui| {
@@ -253,7 +253,7 @@ pub(super) fn info(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                 }
                 None => crate::panels::map::mini_map(app, ui, id, pos, width),
             }
-            ui.add_space(4.0);
+            ui.add_space(space.gap.row);
         }
         // (one photo's place: not shown while the selected photos' places differ)
         if let Some((la, lo)) = gps_data.shown_gps {
@@ -309,7 +309,7 @@ pub(super) fn info(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             if a.group.is_some() {
                 line.push_str(if a.best { " · best of its burst" } else { " · in a burst" });
             }
-            ui.add_space(4.0);
+            ui.add_space(space.gap.row);
             ui.label(egui::RichText::new(line).font(body.clone()).color(t.text_dim));
         }
         // offline originals / smart previews
@@ -324,11 +324,11 @@ pub(super) fn info(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                     (false, false) => "Original offline · no smart preview",
                     _ => "Smart preview available",
                 };
-                ui.add_space(6.0);
+                ui.add_space(space.gap.stack);
                 ui.label(egui::RichText::new(crate::i18n::tr(text)).font(body.clone()).color(if online { t.text_dim } else { t.accent }));
             }
         }
-        ui.add_space(10.0);
+        ui.add_space(space.gap.section);
         if text_button(ui, "allMetadata", crate::i18n::tr("All Metadata…"), false)
             .on_hover_text(crate::i18n::tr("EXIF, GPS, XMP and saved catalog metadata"))
             .clicked()
@@ -556,6 +556,7 @@ fn from_library(
 ) {
     use craft::ui::contract::{Props as _, ShowContainer as _, Trigger};
     use craft::ui::menu::Menu;
+    let gap = Env::of(ui).tokens.space.gap;
     if library.is_empty() {
         return;
     }
@@ -563,7 +564,7 @@ fn from_library(
     let face = crate::panels::filterbar::dropdown_face(ui, &format!("info-{key}"), &text, false);
     // (a measuring or sizing run draws no menu: its rows would claim the menu's ids a second time in the pass)
     if crate::panels::filterbar::measuring(ui) {
-        ui.add_space(6.0);
+        ui.add_space(gap.stack);
         return;
     }
     let mut chosen = None;
@@ -586,7 +587,7 @@ fn from_library(
             Err(e) => app.toast_error(ui.ctx(), e),
         }
     }
-    ui.add_space(6.0);
+    ui.add_space(gap.stack);
 }
 
 /// Target Photo / Selected Photos: whose metadata the fields below show while several photos
@@ -602,7 +603,7 @@ fn metadata_for(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             }
         }
     });
-    ui.add_space(6.0);
+    ui.add_space(Env::of(ui).tokens.space.gap.stack);
 }
 
 /// Copyright Status: Unknown / Copyrighted / Public Domain (`xmpRights:Marked`). `mixed`: the

@@ -100,6 +100,16 @@ fn album_json(a: &Album, all: &[Album], counts: &HashMap<AlbumId, usize>, cat: &
     v
 }
 
+/// Adds `missing: true` to a reported profile setting (`{id, amount, …}`) whose profile can't be rendered with
+/// ([`Session::profile_is_missing`]), so a script can tell it from a profile that applies.
+fn mark_missing_profile(s: &Session, profile: Option<&mut Value>) {
+    if let Some(o) = profile.and_then(Value::as_object_mut)
+        && o.get("id").and_then(Value::as_str).is_some_and(|id| s.profile_is_missing(id))
+    {
+        o.insert("missing".into(), json!(true));
+    }
+}
+
 /// The photo a query is about: `id` when given (which must be in the library), else the active one.
 fn photo_arg(s: &Session, p: &Value, c: &str) -> crate::Result<PhotoId> {
     match super::photo_id(p, c)? {
@@ -414,10 +424,11 @@ pub fn specs() -> Vec<CommandSpec> {
             let counts = lightcraft_catalog::tally::AlbumTally::of(&s.catalog);
             Ok(Value::Array(all.iter().filter(|a| a.parent.is_none()).map(|a| album_json(a, &all, counts.counts(), &s.catalog, 0)).collect()))
         }),
-        cmd!(read "photo.inspect", "Inspect Photo", [], None, "{id?}", always, |s, p| {
+        cmd!(read "photo.inspect", "Inspect Photo", [], None, "{id?} → the photo, its albums, history and stack; `develop.profile.missing: true` as in develop.get", always, |s, p| {
             let id = photo_arg(s, p, "photo.inspect")?;
             let ph = s.catalog.photo(id).ok_or_else(|| bad("photo.inspect", "no such photo"))?;
             let mut v = serde_json::to_value(ph.as_ref()).unwrap_or_default();
+            mark_missing_profile(s, v.pointer_mut("/develop/profile"));
             v["albums"] = json!(s.catalog.albums_of(id).iter().map(|a| a.0).collect::<Vec<_>>());
             v["history"] = json!(ph.history.iter().map(|h| h.label.clone()).collect::<Vec<_>>());
             if let Some(st) = s.catalog.stack_of(id) {
@@ -430,7 +441,7 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             Ok(v)
         }),
-        cmd!(read "develop.get", "Get Develop Settings", [], None, "{id?} → the photo's develop settings; `process` is the rendering process they are interpreted by (see develop.updateProcess)", always, |s, p| {
+        cmd!(read "develop.get", "Get Develop Settings", [], None, "{id?} → the photo's develop settings; `process` is the rendering process they are interpreted by (see develop.updateProcess); `profile.missing: true` when the profile it names can't be rendered with (deleted, or its file missing or damaged): the photo renders without it", always, |s, p| {
             let id = photo_arg(s, p, "develop.get")?;
             Ok(s.develop_of(id)
                 .map(|d| {
@@ -439,6 +450,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     if let Some(o) = v.as_object_mut() {
                         o.insert("process".into(), json!(d.process));
                     }
+                    mark_missing_profile(s, v.pointer_mut("/profile"));
                     v
                 })
                 .unwrap_or(Value::Null))

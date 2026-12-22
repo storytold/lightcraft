@@ -4853,26 +4853,32 @@ fn crop_suggestions_follow_the_remembered_ratio_before_the_first_edit() {
 
 #[test]
 fn crop_suggestions_refresh_when_denoising_finishes_without_replacing_the_photo() {
-    let mut h = detail("panel.crop");
-    let id = h.app.session.active().unwrap();
-    let mut settings = develop(&h);
+    let mut session = lightcraft_engine::Session::with_demo();
+    let id = session.active().unwrap();
+    let mut settings = (*session.develop_of(id).unwrap()).clone();
     assert!(lightcraft_develop::controls::set(&mut settings, "enhance.denoise", 60.0));
-    h.app
-        .session
+    session
         .commit("Denoise", lightcraft_catalog::Op::SetDevelop { id, settings: std::sync::Arc::new(settings), label: "Denoise".into(), edited: None })
         .unwrap();
+    // Index the edited catalog on the first frame so a later stale-index refresh
+    // won't discard the simulated product, which exists only in memory.
+    let mut h = detail_with_app(LightcraftApp::new(session, Services { png: None, ..Default::default() }), "panel.crop");
     let first = "button:cropSuggestion1";
     let visible = |h: &Headless| h.app.widgets.iter().any(|(key, _)| key == first);
     assert!(h.step_until(SETTLE, |h| visible(h)));
     let owner = h.app.session.catalog.photo(id).unwrap().clone();
     let before = develop(&h);
+    let previous = lightcraft_engine::crop_suggest::target(&h.app.session, &owner);
     h.app
         .session
         .media
         .denoise
         .set(id, lightcraft_engine::media::DenoiseSpec { product: "finished".into(), key: "new correction".into(), make: None });
+    let refreshed = lightcraft_engine::crop_suggest::target(&h.app.session, &owner);
+    assert_ne!(refreshed, previous, "completing denoise changes the crop inputs");
     h.step();
     assert!(h.step_until(SETTLE, |h| visible(h)));
+    assert_eq!(lightcraft_engine::crop_suggest::target(&h.app.session, &owner), refreshed);
     assert!(std::sync::Arc::ptr_eq(&owner, h.app.session.catalog.photo(id).unwrap()));
     assert_eq!(develop(&h), before);
     let r = h.request("ui.clickWidget", json!({"id":first}), T);

@@ -2217,6 +2217,8 @@ fn show_in_folders_takes_a_photo_a_held_view_still_shows() {
     h.app.run("photo.rate", json!({"rating": 0, "ids": [b.0]})).unwrap();
     h.step();
     assert!(!h.app.session.view_matches(b) && h.app.session.visible().contains(&b), "held in the view, out of the filter");
+    // the rating change above confirms itself with a toast; only a refusal from Show in Folders is meant below
+    h.app.ui.toast = None;
     h.app.run("app.showInFolders", json!({"id": b.0})).unwrap();
     h.step();
     assert_eq!(h.app.session.active(), Some(b), "the photo on screen is made active");
@@ -2268,7 +2270,8 @@ fn show_in_folders_from_the_grid_says_why_the_filter_refuses_the_photo() {
     h.app.run("photo.rate", json!({"rating": 0, "ids": [b.0]})).unwrap();
     h.settle(SETTLE);
     assert!(!h.app.session.view_matches(b) && h.app.session.visible().contains(&b), "held in the view, out of the filter");
-    assert!(h.app.ui.toast.is_none());
+    // the rating change above confirms itself with a toast; only a refusal from Show in Folders is meant below
+    h.app.ui.toast = None;
     let at = widget(&h, &format!("thumb:{}", b.0)).center();
     let r = h.request("ui.click", json!({"x": at.x, "y": at.y, "button": "right"}), T);
     assert_eq!(r["ok"], true, "{r}");
