@@ -2,6 +2,7 @@
 //! `win_screen_profile` on Windows).
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 /// The largest profile file read (real display profiles are a few KiB to a few MiB).
@@ -16,27 +17,56 @@ pub fn load(path: &Path) -> Option<Vec<u8>> {
     (!bytes.is_empty() && bytes.len() as u64 <= MAX_PROFILE).then_some(bytes)
 }
 
-/// A profile file read again only when it changes: the services are asked about once a second, and
-/// calibration software rewrites its profile under the same name.
-#[cfg_attr(not(windows), allow(dead_code))]
-#[derive(Default)]
-pub struct Cached {
-    /// The file last read: its path, length and modification time.
-    stamp: Option<(PathBuf, u64, Option<SystemTime>)>,
-    bytes: Option<Vec<u8>>,
+#[derive(PartialEq, Eq)]
+struct Stamp {
+    path: PathBuf,
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(target_os = "linux")]
+    identity: (u64, u64, i64, i64),
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+impl Stamp {
+    fn read(path: &Path) -> Option<Self> {
+        let metadata = std::fs::metadata(path).ok()?;
+        Some(Self {
+            path: path.to_path_buf(),
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            #[cfg(target_os = "linux")]
+            identity: {
+                use std::os::unix::fs::MetadataExt as _;
+                (metadata.dev(), metadata.ino(), metadata.ctime(), metadata.ctime_nsec())
+            },
+        })
+    }
+}
+
+/// A profile file read again only when it changes, including a rewrite under the same name.
+#[derive(Default)]
+pub struct Cached {
+    stamp: Option<Stamp>,
+    bytes: Option<Arc<Vec<u8>>>,
+}
+
 impl Cached {
-    /// The bytes of profile file `path`, read again when it isn't the file read last time or has
-    /// changed since (see [`load`]).
-    pub fn read(&mut self, path: &Path) -> Option<Vec<u8>> {
-        let stamp = std::fs::metadata(path).ok().map(|m| (path.to_path_buf(), m.len(), m.modified().ok()));
-        if stamp.is_none() || stamp != self.stamp {
-            self.bytes = stamp.as_ref().and_then(|_| load(path));
-            self.stamp = stamp;
+    /// Refresh the selected file and report whether its contents changed.
+    pub fn update(&mut self, path: Option<&Path>) -> bool {
+        let stamp = path.and_then(Stamp::read);
+        if stamp == self.stamp {
+            return false;
         }
-        self.bytes.clone()
+        let bytes = stamp.as_ref().and_then(|stamp| load(&stamp.path));
+        self.stamp = stamp;
+        if bytes.as_ref() == self.bytes.as_deref() {
+            return false;
+        }
+        self.bytes = bytes.map(Arc::new);
+        true
+    }
+
+    pub fn bytes(&self) -> Option<&Arc<Vec<u8>>> {
+        self.bytes.as_ref()
     }
 }
 
@@ -69,19 +99,53 @@ mod tests {
         std::fs::write(&a, b"first").unwrap();
         std::fs::write(&b, b"other").unwrap();
         let mut cache = Cached::default();
-        assert_eq!(cache.read(&a).as_deref(), Some(&b"first"[..]));
-        assert_eq!(cache.read(&a).as_deref(), Some(&b"first"[..]));
+        assert!(cache.update(Some(&a)));
+        let first = cache.bytes().unwrap().clone();
+        assert_eq!(first.as_slice(), b"first");
+        assert!(!cache.update(Some(&a)));
+        assert!(Arc::ptr_eq(&first, cache.bytes().unwrap()));
         // another monitor's profile
-        assert_eq!(cache.read(&b).as_deref(), Some(&b"other"[..]));
+        assert!(cache.update(Some(&b)));
+        assert_eq!(cache.bytes().unwrap().as_slice(), b"other");
+        // Another path with identical contents does not change the displayed profile.
+        std::fs::write(&a, b"other").unwrap();
+        let shared = cache.bytes().unwrap().clone();
+        assert!(!cache.update(Some(&a)));
+        assert!(Arc::ptr_eq(&shared, cache.bytes().unwrap()));
+        assert!(!cache.update(Some(&b)));
         // rewritten under the same name (a different length, so the change shows whatever the
         // file system's time resolution)
         std::fs::write(&b, b"calibrated").unwrap();
-        assert_eq!(cache.read(&b).as_deref(), Some(&b"calibrated"[..]));
+        assert!(cache.update(Some(&b)));
+        assert_eq!(cache.bytes().unwrap().as_slice(), b"calibrated");
         // gone: nothing, then read again once it is back
         std::fs::remove_file(&b).unwrap();
-        assert_eq!(cache.read(&b), None);
+        assert!(cache.update(Some(&b)));
+        assert!(cache.bytes().is_none());
         std::fs::write(&b, b"back").unwrap();
-        assert_eq!(cache.read(&b).as_deref(), Some(&b"back"[..]));
+        assert!(cache.update(Some(&b)));
+        assert_eq!(cache.bytes().unwrap().as_slice(), b"back");
+        assert!(cache.update(None));
+        assert!(!cache.update(None));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_replacement_with_the_same_length_and_mtime_is_read() {
+        let dir = std::env::temp_dir().join(format!("profile-replacement-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("profile.icc");
+        let temp = dir.join("replacement.icc");
+        std::fs::write(&path, b"first").unwrap();
+        let mut cache = Cached::default();
+        assert!(cache.update(Some(&path)));
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::write(&temp, b"other").unwrap();
+        std::fs::OpenOptions::new().write(true).open(&temp).unwrap().set_times(std::fs::FileTimes::new().set_modified(modified)).unwrap();
+        std::fs::rename(temp, &path).unwrap();
+        assert!(cache.update(Some(&path)));
+        assert_eq!(cache.bytes().unwrap().as_slice(), b"other");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

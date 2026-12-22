@@ -113,7 +113,7 @@ pub use clock::{monotonic_ms, now_ms};
 pub use services::OpenModelFolderFn;
 pub use services::{
     CheckEditorFn, HostAction, KeepAwakeFn, OpenAllWithFn, OpenUrlFn, OpenWithFn, PickFiles, PickFolder, PngEncode, RevealFn, RevealManyFn, Revealed,
-    SaveFile, ScreenProfileFn, Services, SharedWrite, SystemReduceMotionFn, SystemThemeFn, WriteFn,
+    SaveFile, ScreenProfile, ScreenProfileWatch, Services, SharedWrite, SystemReduceMotionFn, SystemThemeFn, WriteFn,
 };
 use state::{GestureFrame, InjectedPress};
 
@@ -495,7 +495,7 @@ pub struct LightcraftApp {
     pub display_error: Option<String>,
     /// The screen profile in use while no display profile is chosen (`services.screen_profile`),
     /// and when it was last read (egui time, s).
-    pub(crate) screen_profile: Option<Vec<u8>>,
+    pub(crate) screen_profile: Option<std::sync::Arc<Vec<u8>>>,
     pub(crate) screen_profile_read: Option<f64>,
     /// What the host last took as keeping the machine awake (`services.keep_awake`): the reason, or `None` for idle.
     pub(crate) awake_told: Option<String>,
