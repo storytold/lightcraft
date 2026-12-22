@@ -194,9 +194,10 @@ pub struct UiState {
     /// Whether Assisted Culling stacked its bursts the last time it was confirmed (this session).
     #[serde(skip)]
     pub cull_stack: bool,
-    /// "More" faces the user hid, for this session: (photo, region index).
+    /// "More" faces the user hid, for this session: per photo, the box of each. Not the region's index, which another
+    /// face gets when a region before it is removed.
     #[serde(skip)]
-    pub dismissed_faces: std::collections::HashSet<(u64, usize)>,
+    pub dismissed_faces: std::collections::HashMap<u64, Vec<lightcraft_geom::Rect>>,
     /// The unnamed faces selected in the People view (photo, region), the name being typed for them, the face last
     /// clicked (Shift-click selects a range from it) and whether the name box should take the keyboard.
     #[serde(skip)]

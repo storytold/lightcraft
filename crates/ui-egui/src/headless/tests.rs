@@ -1078,7 +1078,7 @@ fn person_more_selects_all_above_for_one_confirm() {
         h.app.caches.person_page = Some(("Jane Doe".into(), h.app.session.catalog.revision, h.app.caches.faces_indexed, 0.0, Arc::new(page.clone())));
         h.step();
     };
-    h.app.ui.dismissed_faces.insert((ids[4].0, 0));
+    h.app.ui.dismissed_faces.insert(ids[4].0, vec![region(None).rect]);
     set_page(&mut h);
     let bulk_id = format!("more-face-above:{}:0", ids[2].0);
     assert!(h.request("ui.widgets", json!({"filter": "more-face-above:"}), t).to_string().contains(&bulk_id));
@@ -1223,7 +1223,7 @@ fn suggestions_are_selected_then_confirmed_or_hidden() {
     set_page(&mut h);
     click(&mut h, tile(4), false);
     click(&mut h, "person:hideSelected".into(), false);
-    assert!(h.app.ui.dismissed_faces.contains(&(ids[4].0, 0)), "Hide hides it");
+    assert!(h.app.ui.dismissed_faces.contains_key(&ids[4].0), "Hide hides it");
     assert_eq!(name(&h, 4), None, "without naming it");
     let r = h.request("ui.clickWidget", json!({"id": tile(2), "count": 2}), t);
     assert_eq!(r["ok"], true, "{r}");
