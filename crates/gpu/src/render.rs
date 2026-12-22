@@ -11,7 +11,7 @@ use lightcraft_geom::Orientation;
 use lightcraft_pipeline::finish::{FinishParams, FinishParamsInput, MASK_TERMS, mask_terms};
 use lightcraft_pipeline::geometry::SampleMode;
 use lightcraft_pipeline::local::plane_at;
-use lightcraft_pipeline::masks::{self as cpu_masks, BrushDabs};
+use lightcraft_pipeline::masks::{self as cpu_masks, AlphaCache, AlphaKeys, BrushDabs, alpha_key};
 use lightcraft_pipeline::nrc_joint::JointNoise;
 use lightcraft_pipeline::{Plan, RenderRequest, Rendered, SourceInfo, local};
 use lightcraft_raster::resample::Filter;
@@ -43,6 +43,9 @@ struct Entry {
     /// The noise at black the signed spot heal works in (`lightcraft_pipeline::black_noise`), keyed by `Plan::black_key`.
     black_noise: Option<(u64, Option<f32>)>,
     planes: Planes,
+    /// Alphas of the last render's masks, as [`lightcraft_pipeline::masks::AlphaCache`] keeps them
+    /// on the CPU (same keys).
+    masks: AlphaCache<Buf>,
 }
 
 /// Spatial planes of one linear image (`key` = its `lin_key`), each tagged with its radius.
@@ -125,6 +128,7 @@ impl GpuStages {
             p.sharpen.iter().for_each(|(_, b)| add(b));
             p.dark.iter().for_each(|(_, b, _)| add(b));
             p.chroma.iter().for_each(|(_, b)| add(b));
+            e.masks.planes().for_each(&mut add);
         }
         if let Some((_, b)) = &*self.source.lock().unwrap_or_else(|e| e.into_inner()) {
             add(b);
@@ -922,6 +926,7 @@ pub fn render(
     lap("wb/nr", &mut t, &mut cx);
 
     // 3. spatial planes
+    let mut alphas = stages.map(|_| cached.as_ref().map(|e| e.masks.clone()).unwrap_or_default());
     let mut planes = match cached.map(|e| e.planes) {
         Some(p) if p.key == plan.lin_key => p,
         _ => Planes { key: plan.lin_key, ..Default::default() },
@@ -932,20 +937,28 @@ pub fn render(
         prep.air = a;
     }
     lap("planes", &mut t, &mut cx);
+
+    // 4. masks
+    let (masks, terms) = masks(&mut cx, &lin, &prep, &plan, &mut host, alphas.as_mut());
+    lap("masks", &mut t, &mut cx);
     // A concurrent view must not reuse these stages before finish verifies their workgroup count.
-    let entry = stages.map(|c| {
-        (c, Entry { src: Arc::downgrade(src), geo: plan.geo, sampled, lin: Some((plan.lin_key, lin.clone())), colour_noise, black_noise, planes })
-    });
     let verified = |output| {
-        if let Some((cache, entry)) = entry {
-            cache.put(entry);
+        if let Some((cache, alphas)) = stages.zip(alphas)
+            && !crate::ctx::failed()
+        {
+            cache.put(Entry {
+                src: Arc::downgrade(src),
+                geo: plan.geo,
+                sampled,
+                lin: Some((plan.lin_key, lin.clone())),
+                colour_noise,
+                black_noise,
+                planes,
+                masks: alphas,
+            });
         }
         output
     };
-
-    // 4. masks
-    let (masks, terms) = masks(&mut cx, &lin, &prep, &plan, &mut host);
-    lap("masks", &mut t, &mut cx);
 
     // 5. per-pixel stage
     let present = Present {
@@ -2013,14 +2026,25 @@ fn guided_cross(cx: &mut Cx<'_>, guide: &Buf, p: &Buf, w: usize, h: usize, sigma
 
 /// Evaluate the masks (`lightcraft_pipeline::masks::evaluate`): their alpha planes (concatenated,
 /// followed by the blurred chromaticity when local Moiré / Noise need it) and their adjustment
-/// terms. Shapes without a kernel (Sky, Subject, …) run on the CPU.
-fn masks(cx: &mut Cx<'_>, lin: &Buf, prep: &Prep, plan: &Plan<'_>, host: &mut Host) -> (Option<Buf>, Vec<[f32; MASK_TERMS]>) {
+/// terms. Shapes without a kernel (Sky, Subject, …) run on the CPU. A mask whose alpha `alphas`
+/// holds (same [`alpha_key`]) is copied from there; `alphas` keeps this render's.
+fn masks(
+    cx: &mut Cx<'_>,
+    lin: &Buf,
+    prep: &Prep,
+    plan: &Plan<'_>,
+    host: &mut Host,
+    mut alphas: Option<&mut AlphaCache<Buf>>,
+) -> (Option<Buf>, Vec<[f32; MASK_TERMS]>) {
     use lightcraft_develop::{MaskOp, MaskShape};
     let s = &*plan.settings;
     let list: Vec<_> = lightcraft_pipeline::masks::evaluated(&s.masks, &plan.frame, plan.w, plan.h).collect();
+    let old = alphas.as_mut().map(|cache| cache.take(plan.mattes.as_ref())).unwrap_or_default();
     if list.is_empty() {
         return (None, Vec::new());
     }
+    let keys = AlphaKeys { geo: plan.geo, image: plan.lin_key };
+    let mut used = Vec::new();
     let (w, h) = (plan.w, plan.h);
     let n = w * h;
     let frame = &plan.frame;
@@ -2035,6 +2059,14 @@ fn masks(cx: &mut Cx<'_>, lin: &Buf, prep: &Prep, plan: &Plan<'_>, host: &mut Ho
     }
     let comp_plane = cx.gpu.buffer(n);
     for (mi, m) in list.iter().enumerate() {
+        let key = alphas.is_some().then(|| alpha_key(m, keys, ev));
+        if let Some(key) = key
+            && let Some((_, b)) = old.iter().find(|(k, _)| *k == key)
+        {
+            cx.copy_into(b, &alpha, mi * n);
+            used.push((key, b.clone()));
+            continue;
+        }
         // its coordinates on the photo before the warp (`masks::evaluate_one`): through a lens or
         // perspective warp the kernels' affine positions don't hold, so its shapes run on the CPU
         let mframe = plan.frame.for_mask(m.on_photo);
@@ -2177,6 +2209,12 @@ fn masks(cx: &mut Cx<'_>, lin: &Buf, prep: &Prep, plan: &Plan<'_>, host: &mut Ho
             &[None, None, None, Some(&comp_plane), Some(&alpha)],
             groups1(n),
         );
+        if let Some(key) = key {
+            used.push((key, Arc::new(cx.slice(&alpha, mi * n, n))));
+        }
+    }
+    if let Some(cache) = alphas {
+        cache.keep(plan.mattes.as_ref(), used);
     }
     let terms = list.iter().map(|m| mask_terms(&m.adjust)).collect();
     (Some(alpha), terms)
@@ -2257,7 +2295,7 @@ mod tests {
             let mut cx = Cx::new(gpu);
             let prep = prepare(&mut cx, &lin, &plan, &req, &mut Planes::default());
             let mut host = Host::default();
-            let (alpha, _) = masks(&mut cx, &lin, &prep, &plan, &mut host);
+            let (alpha, _) = masks(&mut cx, &lin, &prep, &plan, &mut host, None);
             assert!(host.lin.is_none() && host.log_l.is_none(), "{process:?} read back inputs for CPU mask evaluation");
             let got: Vec<f32> = cx.read(&alpha.expect("brush alpha buffer"), w * h * s.masks.len());
             let planes = got.chunks_exact(w * h);
@@ -2326,7 +2364,7 @@ mod tests {
             let prep = prepare(&mut cx, &lin, &plan, &req, &mut Planes::default());
 
             let mut host = Host::default();
-            let (alpha, _) = masks(&mut cx, &lin, &prep, &plan, &mut host);
+            let (alpha, _) = masks(&mut cx, &lin, &prep, &plan, &mut host, None);
             assert_eq!((host.lin.is_some(), host.log_l.is_some()), (needs_guide, needs_guide), "{label}, visible");
             let visible_alpha: Vec<f32> = cx.read(&alpha.expect("visible alpha buffer"), w * h);
             let mut host = Host::default();
