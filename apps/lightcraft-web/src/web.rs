@@ -258,6 +258,8 @@ fn services(
 ) -> Services {
     let (backup_backend, backup_files, backup_bridge) = (backend.clone(), files, bridge.clone());
     let restore_backend = backend.clone();
+    let backup_originals = originals.clone();
+    let next_backup = Cell::new(0u32);
     // what would be downloaded goes to the page framing LightCraft instead, when there is one
     let write: WriteFn = match bridge {
         Some(bridge) => Box::new(move |path: &str, bytes: &[u8]| bridge.save(path, bytes)),
@@ -270,42 +272,32 @@ fn services(
         pick_display_profile: None,
         screen_profile: None,
         system_reduce_motion: None,
-        backup_library: Some(Box::new(move |session: &mut Session| {
-            let Some(b) = backup_backend.clone() else { return Err("nothing is stored in this browser session (?store=memory)".into()) };
-            if let Some(why) = crate::backup::unsaved_refusal(session.unsaved()) {
-                return Err(why);
-            }
+        backup_library: Some(Box::new(move |session: &mut Session, ui: &UiState, task| {
+            let files = crate::backup::prepare_library(session, ui, &backup_files)?;
+            let backup_id = next_backup.get().wrapping_add(1);
+            next_backup.set(backup_id);
+            let b = backup_backend.clone();
             // the photos' own names for the originals in the zip
             let names: std::collections::HashMap<String, String> = session
                 .catalog
                 .photos()
                 .filter_map(|p| match &p.source {
-                    Source::File { path } => crate::store::hash_of_path(path).map(|h| (h.to_string(), p.file_name.clone())),
+                    Source::File { path, .. } => crate::store::hash_of_path(path).map(|h| (h.to_string(), p.file_name.clone())),
                     _ => None,
                 })
                 .collect();
-            let files = backup_files.clone();
-            // awaited by `backup`: "backed up" is said only once the page has the file
+            let resident = backup_originals.snapshot();
+            // Wait until the ZIP has been handed to the page, just as ordinary File backup does.
+            let hosted = backup_bridge.is_some();
             let deliver: safety::Deliver = match backup_bridge.clone() {
                 Some(bridge) => Box::new(move |name: String, blob: web_sys::Blob| Box::pin(async move { bridge.save_blob(name, blob).await })),
                 None => Box::new(|name: String, blob: web_sys::Blob| Box::pin(async move { safety::download_blob(&name, &blob) })),
             };
-            notice(if backup_bridge.is_some() {
-                "Backing up the library… (handed to the page when it's ready)"
-            } else {
-                "Backing up the library… (the download starts when it's ready)"
-            });
             wasm_bindgen_futures::spawn_local(async move {
-                match safety::backup(files, b, names, deliver).await {
-                    Ok((n, bytes)) => notice(format!(
-                        "Library backed up: {n} original{} ({:.1} MB). Keep the file somewhere safe.",
-                        if n == 1 { "" } else { "s" },
-                        bytes / 1e6
-                    )),
-                    Err(e) => notice(format!("Backup failed: {e}")),
-                }
+                let _task = task;
+                safety::backup_completed(backup_id, safety::backup(files, b, resident, names, deliver).await, hosted);
             });
-            Ok(json!({"started": true}))
+            Ok(json!({"started": true, "backupId": backup_id}))
         })),
         restore_library: Some(Box::new(move |_session: &mut Session| {
             let Some(b) = restore_backend.clone() else { return Err("nothing is stored in this browser session (?store=memory)".into()) };
@@ -783,7 +775,7 @@ impl WebApp {
     /// Load originals the main thread asked for (and the active photo's, ahead of time).
     fn load_originals(&mut self, ctx: &egui::Context) {
         if let Some(id) = self.app.session.selection.active
-            && let Some(Source::File { path }) = self.app.session.catalog.photo(id).map(|p| &p.source)
+            && let Some(Source::File { path, .. }) = self.app.session.catalog.photo(id).map(|p| &p.source)
             && !self.originals.contains(path)
         {
             self.originals.prefetch(path);
@@ -856,6 +848,9 @@ thread_local! {
     /// Commands from JavaScript ([`command`]), run on the next frame.
     static INBOX: std::cell::RefCell<Vec<(String, String, Reply)>> = const { std::cell::RefCell::new(Vec::new()) };
     static CTX: std::cell::RefCell<Option<egui::Context>> = const { std::cell::RefCell::new(None) };
+    /// Keep the exact live session even if a graphics failure tears down eframe's runner.
+    /// It is released with this page, only after an explicit reload.
+    static APP: RefCell<Option<Rc<RefCell<WebApp>>>> = const { RefCell::new(None) };
 }
 
 /// Run a command by id from JavaScript (automation, tests): `await command("library.info", "{}")`
@@ -864,9 +859,89 @@ thread_local! {
 #[wasm_bindgen]
 pub fn command(id: String, params: String) -> js_sys::Promise {
     js_sys::Promise::new(&mut |resolve, reject| {
-        INBOX.with(|q| q.borrow_mut().push((id.clone(), params.clone(), (resolve, reject))));
-        CTX.with(|c| c.borrow().as_ref().map(|c| c.request_repaint()));
+        if crate::recovery::active() {
+            let result = recovery_command(&id, &params);
+            reply(result, resolve, reject);
+        } else {
+            INBOX.with(|q| q.borrow_mut().push((id.clone(), params.clone(), (resolve, reject))));
+            CTX.with(|c| c.borrow().as_ref().map(|c| c.request_repaint()));
+        }
     })
+}
+
+fn reply(result: Result<serde_json::Value, String>, resolve: js_sys::Function, reject: js_sys::Function) {
+    let _ = match result {
+        Ok(value) => resolve.call1(&JsValue::NULL, &value.to_string().into()),
+        Err(error) => reject.call1(&JsValue::NULL, &error.into()),
+    };
+}
+
+/// No queued editing command may run after loss, even if the browser restores WebGL later.
+pub(crate) fn pause_for_recovery() {
+    for (_, _, (_, reject)) in INBOX.with(|q| std::mem::take(&mut *q.borrow_mut())) {
+        let _ = reject.call1(&JsValue::NULL, &crate::recovery::paused_message().into());
+    }
+    let bridge = APP.with(|slot| slot.borrow().clone().and_then(|app| app.borrow().bridge.clone()));
+    if let Some(bridge) = bridge {
+        for message in bridge.take_incoming() {
+            let response = match message {
+                Incoming::Cmd { .. } => Outgoing::Response { ok: false, value: crate::recovery::paused_message() },
+                _ => Outgoing::Failed(crate::recovery::paused_message()),
+            };
+            bridge.post(&response);
+        }
+    }
+}
+
+pub(crate) fn recovery_command(id: &str, params: &str) -> Result<serde_json::Value, String> {
+    crate::automation::params(params).map_err(|e| format!("{id}: {e}"))?;
+    match id {
+        "web.recoveryBackup" | "file.backupLibrary" => crate::recovery::request_backup(),
+        "web.stats" => APP.with(|slot| slot.borrow().clone().map(|app| app.borrow().web_stats()).ok_or_else(crate::recovery::paused_message)),
+        _ => Err(crate::recovery::paused_message()),
+    }
+}
+
+/// The DOM button and exported command call the registered UI action on the same live session,
+/// not an inbox that depends on eframe getting another frame after WebGL loss.
+pub(crate) fn start_recovery_backup() -> Result<u32, String> {
+    APP.with(|slot| {
+        let app = slot.borrow().clone().ok_or_else(crate::recovery::paused_message)?;
+        let mut app = app.borrow_mut();
+        // Keep the existing storage retry/backoff path alive even without animation frames.
+        // A still-failing save refuses this attempt; once its flush succeeds, retry can capture
+        // the current view and queued catalog edits without resuming any editing or rendering.
+        app.save();
+        let result = app.app.run("web.recoveryBackup", json!({}))?;
+        result["backupId"]
+            .as_u64()
+            .and_then(|id| u32::try_from(id).ok())
+            .ok_or_else(|| lightcraft_ui_egui::i18n::tr("Backup did not start. Keep this page open and try again.").to_string())
+    })
+}
+
+/// Share ownership without moving the engine out of the runner. After loss every runner entry
+/// point stays paused, including after restoration: no stale GPU work or input is replayed.
+struct SharedWebApp(Rc<RefCell<WebApp>>);
+
+impl eframe::App for SharedWebApp {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if !crate::recovery::active() {
+            eframe::App::logic(&mut *self.0.borrow_mut(), ctx, frame);
+        }
+    }
+
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if !crate::recovery::active() {
+            eframe::App::raw_input_hook(&mut *self.0.borrow_mut(), ctx, raw);
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        if !crate::recovery::active() {
+            eframe::App::ui(&mut *self.0.borrow_mut(), ui, frame);
+        }
+    }
 }
 
 impl WebApp {
@@ -1053,8 +1128,28 @@ pub fn start(chinese_font: Vec<u8>) {
             return;
         };
         let boot = boot(opts, bridge.clone()).await;
+        // Install before eframe's listeners: preserve the session even if its runner stops on loss.
+        if let Err(error) = crate::recovery::install(&canvas) {
+            log::error!("installing graphics recovery: {error:?}");
+            let message = lightcraft_ui_egui::i18n::tr("Graphics recovery could not start. Reload this page before opening or editing photos.");
+            safety::show_blocking(message);
+            if let Some(bridge) = &bridge {
+                bridge.post(&Outgoing::Failed(message.to_string()));
+            }
+            return;
+        }
         let runner = eframe::WebRunner::new();
-        let r = runner.start(canvas, eframe::WebOptions::default(), Box::new(move |cc| Ok(Box::new(WebApp::new(cc, boot, chinese_font)?)))).await;
+        let r = runner
+            .start(
+                canvas,
+                eframe::WebOptions::default(),
+                Box::new(move |cc| {
+                    let app = Rc::new(RefCell::new(WebApp::new(cc, boot, chinese_font)?));
+                    APP.with(|slot| *slot.borrow_mut() = Some(app.clone()));
+                    Ok(Box::new(SharedWebApp(app)))
+                }),
+            )
+            .await;
         match r {
             Ok(()) => {
                 if let Some(el) = window().and_then(|w| w.document()).and_then(|d| d.get_element_by_id("lightcraft_loading")) {

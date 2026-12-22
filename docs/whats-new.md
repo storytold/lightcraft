@@ -75,6 +75,15 @@
   (`album.duplicate`) keeps the order, so the copy can be arranged independently. Libraries saved with it can't
   be opened by older versions (catalog format 26).
 
+### Protect browser work after graphics loss
+- A lost WebGL connection pauses editing and opens a keyboard-accessible recovery dialog. Back up
+  the current catalog, edits and available originals before explicitly reloading; graphics restoration
+  does not resume stale work. Backup works even when the canvas no longer updates.
+- Known missing originals are named in the dialog and `MISSING-ORIGINALS.txt`. If storage cannot list
+  its originals, `BACKUP-WARNINGS.txt` separately explains the uncertain coverage. Keep source photos.
+  Temporary memory sessions can back up their resident originals too; restore the ZIP in a
+  browser-storage session. A failed library save or backup keeps reload disabled.
+
 ### Catalog format 27 remembers which raw a DNG came from
 - LightCraft now saves a content hash for both the original raw and the converted DNG. This lets Import recognise
   the raw after you reopen the library and lets Restore check that the DNG still matches.

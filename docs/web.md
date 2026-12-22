@@ -114,18 +114,23 @@ are the same in every version, so serve them with `Cache-Control: no-cache` (not
   those originals without a storage backend. The originals cache evicts older entries to meet a 768 MiB budget. A single larger
   original stays in memory after the others are evicted. An evicted original cannot be reloaded from browser storage. Keep the source files.
   Reloading discards the temporary catalog, edits and settings. The frame takes no library Web Lock.
-  Backup and restore are unavailable. A same-origin host receives exports in a `lightcraft:save` message. For a cross-origin parent or a frame with an opaque origin, exports download instead.
+  Backup preserves the current catalog, edits, UI preferences and resident originals; catalogued originals
+  already evicted from memory are listed as missing. Restore requires browser storage and is unavailable
+  in a memory session. A same-origin host receives exports and backups in a `lightcraft:save` message;
+  this means handed to the page, not confirmed saved by that page. For a cross-origin parent or a frame
+  with an opaque origin, exports and backups download instead.
   The `lightcraft:dirty` signal tracks pending writes, flushes and save errors. Even a periodic UI
   settings write can turn it on. Without a backend to flush those writes, it can stay on after
   export. A false signal also gives no guarantee that temporary work will survive a reload.
 - **Keeping the library safe** (experimental: the library lives only in this browser):
   - The app asks for persistent storage (`navigator.storage.persist()`); when the browser doesn't
     grant it, a notice says the library may be evicted under storage pressure.
-  - **File ▸ Back Up Library…** downloads a zip of the library files and every stored original
-    (`originals/<hash>/<file name>`, so an unzipped backup is browsable; entries are stored, not
-    compressed; at most 4 GB). While a save is failing it refuses to start and says how many
-    changes are unsaved and why: the zip copies the stored library files, so it would miss them
-    (issue #1508). **File ▸ Restore Library from Backup…** reads such a zip into a
+  - **File ▸ Back Up Library…** downloads a zip of the library files and the stored originals
+    it can read (known missing or unreadable ones are named in `MISSING-ORIGINALS.txt`;
+    `originals/<hash>/<file name>`, so an unzipped backup is browsable; entries are stored, not
+    compressed; at most 4 GB). While a save is failing it refuses to start and explains why:
+    presets, prefs and view state come from the saved in-memory file mirror, so
+    it would miss them (issue #1508). **File ▸ Restore Library from Backup…** reads such a zip into a
     new library folder (`library-restored-<time>/`; originals already stored are skipped, every
     entry's checksum is verified, and each restored original must match its content hash) and
     only then switches to it (`active-library` names the folder in use) and reloads: the previous
@@ -150,6 +155,40 @@ are the same in every version, so serve them with `Cache-Control: no-cache` (not
     is saved; the stored library is left as it was.
   - A panic (wasm is built with `panic = "abort"`) replaces the page with a message saying the
     stored library is kept and to reload, instead of a frozen canvas.
+  - A lost WebGL connection leaves the editing session open and shows a keyboard-accessible
+    recovery panel instead of a blank canvas. **Back up library** downloads the current catalog,
+    edits, and available originals; only then is **Reload after backup** enabled. Confirm that
+    the ZIP is saved before reloading. In `?store=memory`, reload discards the temporary session:
+    restore its backup in a browser-storage session and keep the source photos. There is no
+    automatic graphics restart or silent reload.
+    The Rust/web-sys modal dialog uses the active UI language, native controls and system colours.
+    Tab and Shift-Tab stay within its controls and keyboard-scrollable status; Escape cannot dismiss
+    the warning. Changes are announced in a live status region. Its registered `web.recoveryBackup`
+    command and File ▸ Back Up Library share the same backup action and live session. The recovery
+    button and exported command invoke that action directly, even if eframe never ticks again.
+    A same-origin embedding page can invoke it through `lightcraft:cmd` too; it receives the ZIP
+    through `lightcraft:save`, and must save it before the user reloads.
+    Editing, incoming file opens, and other automation commands stay paused after context loss,
+    including after WebGL restoration. Queued commands are refused, not replayed. The heading follows
+    lost → restored → lost again, and another loss invalidates an earlier backup's reload permission.
+    Missing or unreadable originals do not prevent saving the catalog, edits, and available
+    photos: a visible warning names them, and `MISSING-ORIGINALS.txt` inside the ZIP records the
+    same omissions. Keep those source files separately. This also covers originals evicted from
+    a temporary memory session. A failed ZIP build or download keeps reload disabled.
+    If browser storage cannot list its originals, backup still reads the known catalog and
+    resident-memory originals. The completion warning and `BACKUP-WARNINGS.txt` explain that
+    other stored photos may be omitted; a successful download does not certify complete source
+    coverage. These warnings remain separate from the known missing originals; an enumeration failure
+    is not a claim that every omitted file has been named.
+    After library saves succeed, backup captures a separate current catalog snapshot and UI
+    preferences; it refuses to start while library saves or browser storage report an error.
+    Recovery attempts also run the normal storage-save retry path without a frame. After freeing
+    storage space, retry backup once saving succeeds; editing does not need to resume.
+    A normal backup already in flight cannot enable the recovery panel's reload: completion must
+    match that panel's requested backup.
+    Both backup entry points hold one non-cancellable **Backing up library** activity row until
+    the ZIP download starts, the ZIP is handed to the host page, or backup fails. The recovery panel
+    keeps its backup button disabled while that same action is running; File backup has no separate preparing toast.
 - **Importing photos with no filesystem.** *File ▸ Import Photos…* (<kbd>⇧⌘I</kbd>) opens the
   browser's file picker. You can also drop files anywhere on the page. The bytes are written to
   storage, then imported and decoded by the same engine code as the desktop app

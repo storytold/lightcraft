@@ -330,11 +330,12 @@ mod bridge {
                     let parent = parent.clone();
                     let origin = origin.clone();
                     let incoming = self.incoming.clone();
+                    let bridge = self.clone();
                     let on_message = Closure::<dyn Fn(web_sys::MessageEvent)>::new(move |event: web_sys::MessageEvent| {
                         if event.origin() != origin || !event.source().is_some_and(|s| js_sys::Object::is(&s, &parent)) {
                             return;
                         }
-                        deliver(&incoming, &ctx, &event.data(), None);
+                        deliver(&bridge, &incoming, &ctx, &event.data(), None);
                     });
                     if web_sys::window().is_some_and(|w| w.add_event_listener_with_callback("message", on_message.as_ref().unchecked_ref()).is_ok()) {
                         // the listener lives as long as the page
@@ -345,13 +346,14 @@ mod bridge {
                     // non-bubbling events: the page dispatches on the canvas, the canvas listens
                     for kind in ["lightcraft:open", "lightcraft:cmd"] {
                         let incoming = self.incoming.clone();
+                        let bridge = self.clone();
                         let ctx = ctx.clone();
                         let event_type = kind.to_string();
                         // `Fn`, not `FnMut`: a page event is dispatched synchronously, and a host
                         // that answers one event with another would re-enter an `FnMut` listener.
                         let on_custom = Closure::<dyn Fn(web_sys::Event)>::new(move |event: web_sys::Event| {
                             let Some(custom) = event.dyn_ref::<web_sys::CustomEvent>() else { return };
-                            deliver(&incoming, &ctx, &custom.detail(), Some(event_type.as_str()));
+                            deliver(&bridge, &incoming, &ctx, &custom.detail(), Some(event_type.as_str()));
                         });
                         if canvas.add_event_listener_with_callback(kind, on_custom.as_ref().unchecked_ref()).is_ok() {
                             // the listener lives as long as the page
@@ -413,7 +415,28 @@ mod bridge {
     /// A message from the host (the `data` of a window message, or the `detail` of a page-mode
     /// `CustomEvent`), read with the same field code both transports share, and pushed for the
     /// next frame.
-    fn deliver(incoming: &Rc<RefCell<Vec<Incoming>>>, ctx: &egui::Context, data: &JsValue, event_type: Option<&str>) {
+    fn deliver(bridge: &Bridge, incoming: &Rc<RefCell<Vec<Incoming>>>, ctx: &egui::Context, data: &JsValue, event_type: Option<&str>) {
+        // Recovery must answer without another frame, and reject edits before copying a photo.
+        // The paused session never drains an old open/command after graphics restoration.
+        if crate::recovery::active() {
+            match super::incoming_kind(event_type, string(data, "type")).as_deref() {
+                Some("lightcraft:cmd") => {
+                    if let Some(id) = string(data, "id") {
+                        let result = crate::web::recovery_command(&id, &string(data, "params").unwrap_or_default());
+                        let response = match result {
+                            Ok(value) => Outgoing::Response { ok: true, value: value.to_string() },
+                            Err(error) => Outgoing::Response { ok: false, value: error },
+                        };
+                        bridge.post(&response);
+                    }
+                }
+                Some("lightcraft:open") => {
+                    bridge.post(&Outgoing::Failed(crate::recovery::paused_message()));
+                }
+                _ => {}
+            }
+            return;
+        }
         // moved, not cloned: an accepted photo can be hundreds of MB
         let (bytes, oversize) = match bytes(data) {
             Some(Ok(b)) => (Some(b), None),

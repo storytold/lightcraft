@@ -35,6 +35,8 @@ pub mod wire;
 
 #[cfg(target_arch = "wasm32")]
 mod backend;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod recovery;
 #[cfg(target_arch = "wasm32")]
 mod safety;
 #[cfg(target_arch = "wasm32")]

@@ -37,9 +37,100 @@ const DOS_DATE: u16 = (1 << 5) | 1;
 /// The readme inside every backup.
 pub const README: &str = "LightCraft library backup (browser version)\n\n\
 library/      the catalog (catalog.snap + catalog.log), presets, view state and preferences\n\
-originals/    every imported photo, as originals/<content hash>/<file name>\n\n\
+originals/    available imported photos, as originals/<content hash>/<file name>\n\n\
 Restore it in LightCraft for the web with File > Restore Library from Backup...\n\
 The photos in originals/ are the untouched files you imported; edits live in the catalog.\n";
+
+/// A completed backup can preserve edits even when some source photos are unavailable.
+#[derive(serde::Serialize)]
+pub struct BackupReport {
+    pub originals: usize,
+    pub bytes: f64,
+    pub missing: Vec<String>,
+    /// Non-fatal failures that leave the backup's source-photo coverage uncertain.
+    pub warnings: Vec<String>,
+}
+
+/// Both File backup and graphics recovery must refuse stale small files, even when only the
+/// view save failed (that failure does not appear in `Session::unsaved`).
+pub fn prepare_library(
+    session: &mut lightcraft_engine::Session,
+    ui: &lightcraft_ui_egui::UiState,
+    files: &crate::files::Files,
+) -> Result<crate::files::Files, String> {
+    use lightcraft_ui_egui::i18n::tr;
+    session.end_interaction().map_err(|e| {
+        tr("Backup not started: the current edit could not be saved ({error}). Keep this page open and retry once saving succeeds.")
+            .replace("{error}", &e.to_string())
+    })?;
+    // A previous failed edit remains queued even after storage starts working again. Recovery
+    // does not run the ordinary logic pump, so this entry point must retry that save itself.
+    session.persist().map_err(|e| {
+        tr("Backup not started: library changes could not be saved ({error}). Keep this page open and retry once saving succeeds.")
+            .replace("{error}", &e.to_string())
+    })?;
+    session.save_view();
+    if let Some(why) = unsaved_refusal(session.unsaved()) {
+        return Err(why);
+    }
+    if let Some(error) = files.error() {
+        return Err(tr(
+            "Backup not started: browser storage is failing ({error}), so the backup may miss recent changes. Free up storage space and retry once saving succeeds.",
+        ).replace("{error}", &error));
+    }
+    capture_library(session, ui, files)
+}
+
+/// Report delivery, known omissions and uncertain coverage without claiming the user saved the ZIP.
+pub fn backup_outcome(result: &Result<BackupReport, String>, hosted: bool) -> String {
+    use lightcraft_ui_egui::i18n::tr;
+    let report = match result {
+        Ok(report) => report,
+        Err(error) => return tr("Backup failed. Keep this page open; do not reload until your work is protected. {error}").replace("{error}", error),
+    };
+    let mut outcome = tr(if hosted {
+        "Library backup handed to the host page. Confirm the host saved the ZIP before reloading."
+    } else {
+        "Library backup download started. Confirm the ZIP is saved before reloading."
+    })
+    .to_string();
+    for warning in &report.warnings {
+        outcome.push('\n');
+        outcome.push_str(warning);
+    }
+    if !report.missing.is_empty() {
+        outcome.push('\n');
+        outcome.push_str(tr("Backup excludes unavailable originals. Keep these source photos separately:"));
+        outcome.push('\n');
+        outcome.push_str(&report.missing.join("\n"));
+    }
+    outcome
+}
+
+/// Freeze a restorable catalog and small files without writing to the failing browser store.
+/// The catalog itself includes pending operations and the current interactive edit.
+pub fn capture_library(
+    session: &lightcraft_engine::Session,
+    ui: &lightcraft_ui_egui::UiState,
+    files: &crate::files::Files,
+) -> Result<crate::files::Files, String> {
+    use lightcraft_engine::catalog::{
+        Journal,
+        journal::{LOG, SNAPSHOT},
+    };
+    let captured = crate::files::Files::default();
+    for name in crate::files::LIBRARY_FILES {
+        if !matches!(name, LOG | SNAPSHOT)
+            && let Some(data) = files.get(name)
+        {
+            captured.preload(name, data);
+        }
+    }
+    let (mut journal, _, _) = Journal::open(Box::new(captured.store())).map_err(|e| e.to_string())?;
+    journal.snapshot(&session.catalog).map_err(|e| e.to_string())?;
+    captured.preload("ui.json", serde_json::to_vec_pretty(ui).map_err(|e| e.to_string())?);
+    Ok(captured)
+}
 
 /// Is `name` a safe library folder name (`library` or `library-<letters, digits, ->`)?
 pub fn valid_library_dir(name: &str) -> bool {
@@ -57,11 +148,12 @@ pub fn valid_hash(h: &str) -> bool {
 /// library files, so it would report success while missing them; `None` when everything is saved.
 pub fn unsaved_refusal(unsaved: Option<(usize, &str)>) -> Option<String> {
     let (ops, why) = unsaved?;
-    let changes = if ops == 1 { "1 change".to_string() } else { format!("{ops} changes") };
-    Some(format!(
-        "Backup not started: {changes} could not be saved to browser storage yet ({why}), so the backup would miss them. \
-         Free up storage space; LightCraft retries the save with every change. Back up once nothing is left unsaved."
-    ))
+    let source = if ops == 1 {
+        "Backup not started: {count} change could not be saved to browser storage yet ({error}), so the backup may miss recent changes. Free up storage space and retry once saving succeeds."
+    } else {
+        "Backup not started: {count} changes could not be saved to browser storage yet ({error}), so the backup may miss recent changes. Free up storage space and retry once saving succeeds."
+    };
+    Some(lightcraft_ui_egui::i18n::tr(source).replace("{count}", &ops.to_string()).replace("{error}", why))
 }
 
 /// Zip entry name for an original.
@@ -301,6 +393,131 @@ mod tests {
         }
         out.extend(w.finish().unwrap());
         out
+    }
+
+    #[test]
+    fn capture_keeps_pending_and_interactive_edits_without_repairing_failed_storage() {
+        use lightcraft_engine::{
+            Session,
+            catalog::{
+                Journal,
+                journal::{LOG, SNAPSHOT},
+            },
+        };
+        use serde_json::json;
+        let live = crate::files::Files::default();
+        let mut session = Session::new();
+        let stores = lightcraft_engine::library::LibraryStores {
+            dir: "browser:test".into(),
+            catalog: Box::new(live.store()),
+            files: Box::new(live.store()),
+            on_disk: false,
+        };
+        session.open_library_in(stores, true).unwrap();
+        let original = live.get(SNAPSHOT).unwrap();
+        let id = session.active().unwrap();
+        live.set_error(Some("quota exhausted".into()));
+        assert!(session.execute("photo.rate", &json!({"rating": 5})).is_err());
+        session.begin_interaction("Exposure").unwrap();
+        session.execute("develop.set", &json!({"control": "light.exposure", "value": 0.7})).unwrap();
+        let captured = capture_library(&session, &Default::default(), &live).unwrap();
+        let (_, recovered, report) = Journal::open(Box::new(captured.store())).unwrap();
+        let photo = recovered.photo(id).unwrap();
+        assert_eq!(photo.rating, 5);
+        assert_eq!(photo.develop.light.exposure, 0.7);
+        assert!(report.damaged.is_none());
+        assert_eq!(captured.get(LOG).unwrap(), b"");
+        assert_eq!(live.get(SNAPSHOT).unwrap(), original);
+        assert_eq!(live.error().as_deref(), Some("quota exhausted"));
+        assert!(session.unsaved().is_some());
+        assert!(session.interaction.is_some());
+    }
+
+    #[test]
+    fn backup_refuses_view_save_failure_and_recaptures_after_storage_recovers() {
+        use lightcraft_engine::{Session, library::LibraryStores};
+        use serde_json::json;
+        let live = crate::files::Files::default();
+        let mut session = Session::new();
+        session
+            .open_library_in(
+                LibraryStores { dir: "browser:test".into(), catalog: Box::new(live.store()), files: Box::new(live.store()), on_disk: false },
+                true,
+            )
+            .unwrap();
+        // Opening a new library does not write the unchanged default view. Persist a real
+        // selection first, then change it again while the store refuses the view update.
+        let initial = session.active().unwrap();
+        let (previous, selected) = {
+            let mut others = session.catalog.photos().map(|p| p.id).filter(|&id| id != initial);
+            (others.next().unwrap(), others.next().unwrap())
+        };
+        session.execute("library.select", &json!({"ids": [previous.0]})).unwrap();
+        session.save_view();
+        let old_view = live.get("view.json").unwrap();
+        session.execute("library.select", &json!({"ids": [selected.0]})).unwrap();
+        live.set_error(Some("view-only quota failure".into()));
+        assert!(session.unsaved().is_none(), "view failures do not count as unsaved catalog operations");
+        assert!(prepare_library(&mut session, &Default::default(), &live).err().unwrap().contains("view-only quota failure"));
+        assert_eq!(live.get("view.json").unwrap(), old_view);
+        live.set_error(None);
+        let captured = prepare_library(&mut session, &Default::default(), &live).unwrap();
+        assert_ne!(captured.get("view.json").unwrap(), old_view);
+        let mut restored = Session::new();
+        restored
+            .open_library_in(
+                LibraryStores {
+                    dir: "browser:restored".into(),
+                    catalog: Box::new(captured.store()),
+                    files: Box::new(captured.store()),
+                    on_disk: false,
+                },
+                true,
+            )
+            .unwrap();
+        assert_eq!(restored.selection.active, Some(selected));
+    }
+
+    #[test]
+    fn backup_retries_a_queued_catalog_save_after_storage_recovers_without_a_logic_tick() {
+        use lightcraft_engine::{Session, catalog::Journal, library::LibraryStores};
+        use serde_json::json;
+        let live = crate::files::Files::default();
+        let mut session = Session::new();
+        session
+            .open_library_in(
+                LibraryStores { dir: "browser:test".into(), catalog: Box::new(live.store()), files: Box::new(live.store()), on_disk: false },
+                true,
+            )
+            .unwrap();
+        let id = session.active().unwrap();
+        live.set_error(Some("synthetic quota failure".into()));
+        assert!(session.execute("photo.rate", &json!({"rating": 5})).is_err());
+        assert!(prepare_library(&mut session, &Default::default(), &live).is_err());
+        assert!(session.unsaved().is_some());
+        live.set_error(None);
+        let captured = prepare_library(&mut session, &Default::default(), &live).unwrap();
+        let (_, restored, _) = Journal::open(Box::new(captured.store())).unwrap();
+        assert_eq!(restored.photo(id).unwrap().rating, 5);
+        assert!(session.unsaved().is_none());
+    }
+
+    #[test]
+    fn backup_outcome_keeps_unknown_coverage_separate_from_named_missing_photos() {
+        let report = BackupReport {
+            originals: 1,
+            bytes: 10.0,
+            missing: vec!["missing.raw (abc)".into()],
+            warnings: vec!["Unlisted originals may be omitted".into()],
+        };
+        let outcome = backup_outcome(&Ok(report), true);
+        assert!(outcome.contains("host page"));
+        assert!(outcome.contains("Unlisted originals may be omitted"));
+        assert!(outcome.contains("missing.raw (abc)"));
+        assert!(!outcome.contains("download started"));
+        let failed = backup_outcome(&Err("synthetic ZIP failure".into()), false);
+        assert!(failed.contains("do not reload"));
+        assert!(failed.contains("synthetic ZIP failure"));
     }
 
     #[test]
