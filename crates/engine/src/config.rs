@@ -49,6 +49,17 @@ pub fn config_dir() -> Option<PathBuf> {
     config_dir_from(profile_root(), platform, |name| std::env::var_os(name), portable_dir)
 }
 
+/// Whether the Stable settings folder was moved, by `$LIGHTCRAFT_CONFIG_DIR` or portable mode. Such a
+/// folder can travel between computers, so a path that belongs to one of them should not be saved in it
+/// unasked.
+pub fn settings_relocated() -> bool {
+    settings_relocated_with(|name| std::env::var_os(name), portable_dir)
+}
+
+fn settings_relocated_with(env: impl Fn(&str) -> Option<OsString>, portable: impl FnOnce() -> Option<PathBuf>) -> bool {
+    env("LIGHTCRAFT_CONFIG_DIR").is_some() || portable().is_some()
+}
+
 /// The Nightly desktop's private root, selected once before any host service reads a folder.
 /// `None` for Stable, which keeps every rule below unchanged.
 static PROFILE_ROOT: OnceLock<PathBuf> = OnceLock::new();
@@ -321,6 +332,14 @@ mod config_tests {
             assert_eq!(actual, Some(data));
             let _ = std::fs::remove_dir_all(&exe);
         }
+    }
+
+    /// A settings folder that can move between computers is told apart from the platform one (#6582).
+    #[test]
+    fn an_override_or_portable_mode_relocates_the_settings() {
+        assert!(settings_relocated_with(|name| (name == "LIGHTCRAFT_CONFIG_DIR").then(|| OsString::from("shared")), no_portable_probe));
+        assert!(settings_relocated_with(|_| None, || Some(PathBuf::from("LightCraftData"))));
+        assert!(!settings_relocated_with(|_| None, || None));
     }
 
     /// A marked folder that can't hold the data folder (here: a file is in its place) is reported, not used.
