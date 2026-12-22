@@ -323,6 +323,9 @@ fn build_places(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, build: &
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
             Some(crate::i18n::tr("Building the places file… (progress is in the activity list)").to_string())
         }
+        Some("done") if build["current"].as_bool() == Some(false) => Some(
+            crate::i18n::tr("The places file built here has since been replaced or removed: the counts of that build no longer apply.").to_string(),
+        ),
         Some("done") => Some(
             crate::i18n::tr_format!(
                 "Built: {towns} towns and {sights} sights. Choose All places to use it.",

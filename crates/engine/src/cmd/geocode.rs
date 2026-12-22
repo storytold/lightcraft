@@ -34,24 +34,62 @@ static SAMPLE: &[u8] = &[];
 /// The name the built-in sample goes by in the cache.
 const SAMPLE_NAME: &str = "built-in sample";
 
-/// What `map.search` and Fill Location say when All places is chosen and there is no places file.
+/// What `map.search` says when All places is chosen and there is no places file.
 const ALL_MISSING: &str = "All places is chosen but the places file (places.lcpoi) isn't in the place names folder: choose Towns of 15,000+ in Settings ▸ Map, or put the file there";
 
-/// All places is chosen but its file is missing or damaged: back to the town list, and the reason kept for Settings
-/// ([`place_source`]). Returns the reason when it just happened.
-fn check_all(s: &mut Session, dir: &Path) -> Option<String> {
+/// A file as it was seen: its path, size and modification time.
+type FileStamp = (PathBuf, u64, Option<SystemTime>);
+
+fn stamp_of(file: &Path) -> Option<FileStamp> {
+    std::fs::metadata(file).ok().map(|m| (file.to_path_buf(), m.len(), m.modified().ok()))
+}
+
+/// What to do about a places file that can't answer (`why`).
+fn places_unusable(why: &str) -> String {
+    format!(
+        "{why}: the Map search uses Towns of 15,000+ instead and Fill Location waits. Build the file again in Settings ▸ Map ▸ Place names, or choose Towns of 15,000+ there"
+    )
+}
+
+/// All places is chosen but its file is missing or damaged: the reason, kept for Settings ([`place_source`]) while the
+/// file is the one seen here. The choice itself stays the user's: a lookup changes no setting.
+fn places_problem(s: &mut Session, dir: &Path) -> Option<String> {
     if !s.place_names.all {
         return None;
     }
     let why = match s.place_names.load_poi(dir) {
-        Ok(Some(_)) => return None,
-        Ok(None) => "The places file (places.lcpoi) isn't in the place names folder".to_string(),
-        Err(e) => format!("The places file isn't usable ({e})"),
+        Ok(Some(_)) => None,
+        Ok(None) => Some(places_unusable("The places file (places.lcpoi) isn't in the place names folder")),
+        Err(e) => Some(places_unusable(&format!("The places file isn't usable ({e})"))),
     };
-    let note = format!("{why}: using Towns of 15,000+ instead. Build the file in Settings ▸ Map ▸ Place names, then choose All places again.");
-    s.place_names.all = false;
-    s.place_names.fallback = Some(note.clone());
-    Some(note)
+    s.place_names.problem = why.clone().map(|w| (stamp_of(&dir.join(POI_FILE)), w));
+    why
+}
+
+/// The place names Fill Location looks the nearest town up in ([`PlaceNames::fill_names`]).
+struct FillNames {
+    /// The towns of the places file the user built (All places).
+    places: Option<Arc<GeoNames>>,
+    /// The downloaded town list.
+    towns: Option<Arc<GeoNames>>,
+}
+
+impl FillNames {
+    /// The nearest town of either list, and the list it is from: a places file of one region doesn't know the nearer
+    /// town across its border, nor any elsewhere.
+    fn reverse(&self, at: LatLon) -> Option<(lightcraft_geocode::Place, &'static str)> {
+        let nearest = |names: &Option<Arc<GeoNames>>| names.as_ref().and_then(|n| n.reverse(at));
+        match (nearest(&self.places), nearest(&self.towns)) {
+            (Some(place), Some(town)) if town.distance < place.distance => Some((town, "towns")),
+            (Some(place), _) => Some((place, "places")),
+            (None, town) => town.map(|t| (t, "towns")),
+        }
+    }
+
+    /// The lists it looks in, by the names [`FillNames::reverse`] gives them.
+    fn sources(&self) -> Vec<&'static str> {
+        [(&self.places, "places"), (&self.towns, "towns")].into_iter().filter(|(n, _)| n.is_some()).map(|(_, name)| name).collect()
+    }
 }
 
 /// Where the place names live: `dataset` (a folder) or `<settings>/geonames`.
@@ -69,6 +107,9 @@ pub enum BuildState {
         towns: usize,
         sights: usize,
         bytes: u64,
+        /// The file as this build left it; another build (`lightcraft-cli places build`, a second LightCraft) can
+        /// replace it since.
+        file: Option<FileStamp>,
     },
     Failed(String),
 }
@@ -102,8 +143,8 @@ pub struct PlaceNames {
     /// Settings ▸ Map ▸ Place names: search and Fill Location use the places file (all places) instead of the
     /// town list. The app keeps it with its settings; `map.placeSource` sets it.
     pub all: bool,
-    /// Why All places was switched back to the town list (its file missing or damaged), until the user chooses again.
-    fallback: Option<String>,
+    /// Why the places file could not answer when something last looked in it, and that file ([`places_problem`]).
+    problem: Option<(Option<FileStamp>, String)>,
     /// The last places-file build ([`build`]).
     builder: Arc<Mutex<BuildState>>,
     pub(crate) fill_job: Option<FillJob>,
@@ -131,8 +172,8 @@ pub(crate) struct FillJob {
     /// field the user clears while the lookup runs stays cleared (and one typed meanwhile stays as typed).
     empty: std::collections::HashMap<PhotoId, [bool; 4]>,
     cursor: usize,
-    found: Vec<(PhotoId, LatLon, lightcraft_geocode::Place)>,
-    names: Arc<GeoNames>,
+    found: Vec<(PhotoId, LatLon, lightcraft_geocode::Place, &'static str)>,
+    names: FillNames,
     task: crate::activity::TaskGuard,
 }
 
@@ -177,8 +218,9 @@ fn start_fill(s: &mut Session, p: &Value) -> Result<Value> {
         })
         .collect();
     let dir = dataset_dir(p).ok_or_else(|| bad(C, "no settings folder: give `dataset`"))?;
-    check_all(s, &dir);
+    places_problem(s, &dir);
     let names = s.place_names.fill_names(&dir).map_err(|e| bad(C, e))?;
+    let sources = names.sources();
     let total = todo.len();
     let task = s.activity.start("geocode", "Filling locations", Cancel::Yes);
     task.progress(0, total as u64);
@@ -187,7 +229,7 @@ fn start_fill(s: &mut Session, p: &Value) -> Result<Value> {
     s.place_names.last_fill = None;
     let (epoch, seen) = (s.library_generation(), s.catalog.revision);
     s.place_names.fill_job = Some(FillJob { id, epoch, seen, typed: Default::default(), todo, empty, cursor: 0, found: Vec::new(), names, task });
-    Ok(json!({"started":true,"total":total,"job":id}))
+    Ok(json!({"started":true,"total":total,"job":id,"sources":sources}))
 }
 
 /// Run the next batch of lookups. Changes no photo: once every lookup is done the job waits, with its results,
@@ -248,7 +290,8 @@ fn apply_fill(s: &mut Session, p: &Value) -> Result<Value> {
     job.observe(&s.catalog);
     job.look_up(usize::MAX);
     let mut ops = Vec::new();
-    for (id, at, place) in job.found {
+    let mut sources = std::collections::BTreeMap::new();
+    for (id, at, place, source) in job.found {
         let Some(ph) = s.catalog.photo(id) else { continue };
         if ph.deleted || ph.meta.gps != Some((at.lat, at.lon)) {
             continue;
@@ -274,6 +317,7 @@ fn apply_fill(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if meta != ph.meta {
             ops.push(Op::SetMeta { id, meta: Box::new(meta) });
+            *sources.entry(source).or_insert(0usize) += 1;
         }
     }
     let changed = ops.len();
@@ -288,8 +332,8 @@ fn apply_fill(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.exempt_from_auto_write(library_only);
     // (whether it reached the library is known only once the command's write is done: metadata.pumpLocations says)
-    s.place_names.last_fill = Some(json!({"job":job_id,"changed":changed,"total":total}));
-    Ok(json!({"complete":true,"changed":changed,"total":total,"job":job_id}))
+    s.place_names.last_fill = Some(json!({"job":job_id,"changed":changed,"total":total,"sources":sources}));
+    Ok(json!({"complete":true,"changed":changed,"total":total,"job":job_id,"sources":sources}))
 }
 
 impl PlaceNames {
@@ -345,8 +389,8 @@ impl FillJob {
         let total = self.todo.len();
         let end = self.cursor.saturating_add(n).min(total);
         for &(id, at) in self.todo.get(self.cursor..end).unwrap_or_default() {
-            if let Some(place) = self.names.reverse(at) {
-                self.found.push((id, at, place));
+            if let Some((place, source)) = self.names.reverse(at) {
+                self.found.push((id, at, place, source));
             }
         }
         self.cursor = end;
@@ -426,19 +470,25 @@ impl PlaceNames {
         Ok(self.load_poi(dir)?.and_then(|_| self.poi.as_ref().map(|p| p.4.clone())))
     }
 
-    /// The towns Fill Location looks the nearest one up in: those of the places file when All places is chosen and
-    /// the user built one that holds some (a regional extract may hold sights only), else the town list. Never the
-    /// built-in sample of Canada: it is for searching, and a point just across the border (Detroit) would be given
-    /// the nearest Canadian town (Windsor), a place written into the photo's metadata.
-    fn fill_names(&mut self, dir: &Path) -> std::result::Result<Arc<GeoNames>, String> {
-        if self.all
-            && let Some(towns) = self.load_poi_towns(dir).map_err(|e| e.to_string())?
-            && !towns.is_empty()
-            && self.poi.as_ref().is_none_or(|p| p.0.as_os_str() != SAMPLE_NAME)
-        {
-            return Ok(towns);
+    /// The towns Fill Location looks the nearest one up in: the town list and, when All places is chosen and the user
+    /// built a places file, that file's. Never the built-in sample of Canada: it is for searching, and a point just
+    /// across the border (Detroit) would be given the nearest Canadian town (Windsor), a place written into the
+    /// photo's metadata. An error when neither is there, and when the places file chosen is damaged: a photo isn't
+    /// filled from another list than the one chosen without the user knowing.
+    fn fill_names(&mut self, dir: &Path) -> std::result::Result<FillNames, String> {
+        let mut places = None;
+        if self.all {
+            places = self
+                .load_poi_towns(dir)
+                .map_err(|e| places_unusable(&format!("The places file isn't usable ({e})")))?
+                .filter(|_| self.poi.as_ref().is_none_or(|p| p.0.as_os_str() != SAMPLE_NAME))
+                // (a regional file may hold sights only)
+                .filter(|towns| !towns.is_empty());
         }
-        self.load(dir).map_err(|e| format!("{e}: download the place names first (Photo → Metadata → Download Place Names)"))
+        match (places, self.load(dir)) {
+            (None, Err(e)) => Err(format!("{e}: download the place names first (Photo → Metadata → Download Place Names)")),
+            (places, towns) => Ok(FillNames { places, towns: towns.ok() }),
+        }
     }
 
     /// The gazetteer in `dir`, parsed once and re-read only when the cities file's size or time changes.
@@ -524,7 +574,7 @@ fn reverse(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "none of these photos has a GPS position"));
     }
     let dir = dataset_dir(p).ok_or_else(|| bad(C, "no settings folder: give `dataset`"))?;
-    check_all(s, &dir);
+    places_problem(s, &dir);
     let names = s.place_names.fill_names(&dir).map_err(|e| bad(C, e))?;
     // a large selection shows in the activity stack and can be stopped
     let task = (todo.len() > 1).then(|| s.activity.start("geocode", "Looking up places", Cancel::Yes));
@@ -537,7 +587,7 @@ fn reverse(s: &mut Session, p: &Value) -> Result<Value> {
             }
             t.progress(n as u64, todo.len() as u64);
         }
-        let Some(mut place) = names.reverse(*at) else { continue };
+        let Some((mut place, source)) = names.reverse(*at) else { continue };
         // too far from the town found: State and Country still hold, City (and below) doesn't
         let too_far = max_distance.is_some_and(|m| place.distance > m);
         let nearest_city = too_far.then(|| std::mem::take(&mut place.city));
@@ -550,7 +600,7 @@ fn reverse(s: &mut Session, p: &Value) -> Result<Value> {
         if meta != ph.meta {
             ops.push(Op::SetMeta { id: *id, meta: Box::new(meta) });
         }
-        let mut entry = json!({"id": id.0, "place": place});
+        let mut entry = json!({"id": id.0, "place": place, "source": source});
         if let Some(city) = nearest_city {
             entry["nearestCity"] = json!(city);
         }
@@ -589,19 +639,25 @@ fn query_and_limit<'a>(c: &str, p: &'a Value, max: usize) -> Result<(&'a str, us
 fn place_source(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(v) = p.get("all").filter(|v| !v.is_null()) {
         s.place_names.all = v.as_bool().ok_or_else(|| bad("map.placeSource", "`all` is true or false"))?;
-        s.place_names.fallback = None;
+        s.place_names.problem = None;
     }
-    // no `check_all` here: Settings asks on every frame, and the file is only parsed when something searches
+    // no `places_problem` here: Settings asks on every frame, and the file is only parsed when something searches
     let dir = dataset_dir(p);
-    let bytes = dir.as_ref().and_then(|d| std::fs::metadata(d.join(POI_FILE)).ok()).map(|m| m.len());
+    let file = dir.as_ref().and_then(|d| stamp_of(&d.join(POI_FILE)));
+    let bytes = file.as_ref().map(|f| f.1);
+    let notice = s.place_names.problem.as_ref().filter(|(seen, _)| *seen == file).map(|(_, why)| why);
     let build = match &*s.place_names.builder.lock().unwrap_or_else(PoisonError::into_inner) {
         BuildState::Idle => json!({"state": "idle"}),
         BuildState::Running => json!({"state": "running"}),
-        BuildState::Done { towns, sights, bytes } => json!({"state": "done", "towns": towns, "sights": sights, "bytes": bytes}),
+        // another build may have replaced the file since: its counts are then not those of the file in use
+        BuildState::Done { towns, sights, bytes, file } => {
+            let current = file.as_ref().is_some_and(|f| f.1 == *bytes && stamp_of(&f.0).as_ref() == Some(f));
+            json!({"state": "done", "towns": towns, "sights": sights, "bytes": bytes, "current": current})
+        }
         BuildState::Failed(e) => json!({"state": "failed", "error": e}),
     };
     Ok(
-        json!({"all": s.place_names.all, "notice": s.place_names.fallback, "placesFile": bytes.is_some(), "placesFileBytes": bytes, "sample": s.place_names.all && bytes.is_none() && !SAMPLE.is_empty(), "build": build, "attribution": GEONAMES_ATTRIBUTION}),
+        json!({"all": s.place_names.all, "notice": notice, "placesFile": bytes.is_some(), "placesFileBytes": bytes, "sample": s.place_names.all && bytes.is_none() && !SAMPLE.is_empty(), "build": build, "attribution": GEONAMES_ATTRIBUTION}),
     )
 }
 
@@ -614,8 +670,8 @@ fn search(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let dir = dataset_dir(p).ok_or_else(|| bad(C, "no settings folder: give `dataset`"))?;
     // All places: the places file (sights too); else the town list
-    let notice = check_all(s, &dir);
-    if s.place_names.all {
+    let notice = places_problem(s, &dir);
+    if s.place_names.all && notice.is_none() {
         let poi = s.place_names.load_poi(&dir).map_err(|e| bad(C, e.to_string()))?.ok_or_else(|| bad(C, ALL_MISSING))?;
         let mut places: Vec<Value> = poi.search(query, limit).iter().map(poi_json).collect();
         // the places file may not cover the place (the built-in sample is Canada only): the downloaded towns of
@@ -770,7 +826,7 @@ fn apply_place(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::String(t)) => Some(t),
         Some(_) => return Err(bad(C, "`preview` is the text a dryRun returned")),
     };
-    let preview = (dry_run || wanted.is_some()).then(|| preview_of(s, &targets, &json!([place, gps, area])));
+    let preview = (dry_run || wanted.is_some()).then(|| preview_of(s, &targets, &json!([place, gps, area, clear])));
     if !dry_run && wanted.is_some() && wanted != preview.as_ref() {
         return Err(bad(C, "the place, the photos or the library are not those of this `preview` any more: run dryRun again"));
     }
@@ -1002,7 +1058,7 @@ mod build {
 
     use lightcraft_geocode::poi_build::{self, DUMP_FILES, Options};
 
-    use super::{Arc, BuildState, Cancel, GEONAMES_ATTRIBUTION, POI_FILE, PoisonError, Result, Session, Value, bad, json, str_param};
+    use super::{Arc, BuildState, Cancel, GEONAMES_ATTRIBUTION, POI_FILE, PoisonError, Result, Session, Value, bad, json, stamp_of, str_param};
     use crate::activity::Unit;
 
     /// Starts a background build (shown in the activity stack, cancellable). The file always goes to the place names
@@ -1070,7 +1126,7 @@ mod build {
                 })
             }));
             let end = match run {
-                Ok(Ok((c, bytes))) => BuildState::Done { towns: c.towns, sights: c.sights, bytes },
+                Ok(Ok((c, bytes))) => BuildState::Done { towns: c.towns, sights: c.sights, bytes, file: stamp_of(&out) },
                 _ if cancel.load(Ordering::Relaxed) => BuildState::Idle,
                 Ok(Err(e)) => BuildState::Failed(format!("Could not build the places file: {e}")),
                 Err(_) => BuildState::Failed("Building the places file stopped unexpectedly. Try again.".into()),
@@ -1096,7 +1152,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Fill Locations in Current View",
             ["Photo", "Metadata"],
             None,
-            "{ids?, dataset?: folder} — fill missing City / State / Country and ISO country code (the code only beside an empty or the same Country) for a snapshot of the current view (folder, subfolders and filters included); lookup advances with metadata.pumpLocations and is saved by metadata.applyLocations, cancellable, one undo step; saves in catalog and follows existing XMP preferences",
+            "{ids?, dataset?: folder} → {started, total, job?, sources?: [\"places\", \"towns\"] (the lists looked in: the places file with map.placeSource {all: true}, the town list; the nearer town of the two is taken)} — fill missing City / State / Country and ISO country code (the code only beside an empty or the same Country) for a snapshot of the current view (folder, subfolders and filters included); lookup advances with metadata.pumpLocations and is saved by metadata.applyLocations, cancellable, one undo step; saves in catalog and follows existing XMP preferences",
             always,
             start_fill
         ),
@@ -1107,7 +1163,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Save Filled Locations",
             [],
             None,
-            "{job?} → {complete, changed, total, job} — save a running Fill view's places (`job`: the number metadata.fillLocations returned; another Fill view is left alone) (finishing any lookups still to do) as one undo step; fields edited or GPS changed since the start are kept; an error when no filling is running or it was cancelled",
+            "{job?} → {complete, changed, total, job, sources: {places?, towns?} (photos filled from each list)} — save a running Fill view's places (`job`: the number metadata.fillLocations returned; another Fill view is left alone) (finishing any lookups still to do) as one undo step; fields edited or GPS changed since the start are kept; an error when no filling is running or it was cancelled",
             always,
             apply_fill
         ),
@@ -1116,7 +1172,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Fill Location from GPS",
             ["Photo", "Metadata"],
             None,
-            "{ids?, overwrite?: bool (also replace place fields that already have text; default false: only empty ones are filled), dryRun?, dataset?: folder, maxDistance?: metres (past this distance from the town found, City is left empty and the town is given as nearestCity)} → {looked, found, changed, photos: [{id, place: {sublocation, city, state, country, iso, distance}, nearestCity?}], attribution} — fills City / State / Country, the ISO country code (without overwrite only beside an empty or the same Country) and Sublocation when known from GPS with the offline GeoNames place names (download them first); one undo step. The place names list towns of 15 000 people or more (GeoNames cities15000): a photo taken in a smaller town gets the nearest larger one, up to 50 km away (`distance` says how far); `maxDistance` keeps such a town out of City",
+            "{ids?, overwrite?: bool (also replace place fields that already have text; default false: only empty ones are filled), dryRun?, dataset?: folder, maxDistance?: metres (past this distance from the town found, City is left empty and the town is given as nearestCity)} → {looked, found, changed, photos: [{id, place: {sublocation, city, state, country, iso, distance}, source: \"places\"|\"towns\" (the places file or the town list, whichever has the nearer town), nearestCity?}], attribution} — fills City / State / Country, the ISO country code (without overwrite only beside an empty or the same Country) and Sublocation when known from GPS with the offline GeoNames place names (download them first); one undo step. The place names list towns of 15 000 people or more (GeoNames cities15000): a photo taken in a smaller town gets the nearest larger one, up to 50 km away (`distance` says how far); `maxDistance` keeps such a town out of City",
             has_selection,
             reverse
         ),
@@ -1125,7 +1181,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Place Names Used",
             [],
             None,
-            "{all?: bool, dataset?: folder} → {all, placesFile, placesFileBytes, attribution} — which place names `map.search` and `metadata.reverseGeocode` use: all: false (the default) the town list (towns of 15 000 people or more), all: true the places file `places.lcpoi` next to it (towns of 1 000 or more, peaks, museums, beaches and other sights; built with `map.buildPlaces`). Kept with the app settings (Settings ▸ Map). With all: true and no usable places file the choice goes back to false and `notice` says why; `build` says how the last `map.buildPlaces` stands (idle, running, done, failed)",
+            "{all?: bool, dataset?: folder} → {all, notice, placesFile, placesFileBytes, sample, build, attribution} — which place names `map.search` and `metadata.reverseGeocode` use: all: false (the default) the town list (towns of 15 000 people or more), all: true the places file `places.lcpoi` next to it (towns of 1 000 or more, peaks, museums, beaches and other sights; built with `map.buildPlaces`). Kept with the app settings (Settings ▸ Map). With all: true and a damaged places file `map.search` answers from the town list, `metadata.reverseGeocode` and `metadata.fillLocations` refuse, and `notice` says why (the choice stays); `build` says how the last `map.buildPlaces` stands (idle, running, done, failed; done with `current: false`: another build replaced the file since)",
             always,
             place_source
         ),
@@ -1728,8 +1784,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `map.applyPlace` fills empty place fields, replaces typed text only with `overwrite` (`dryRun`
-    /// says it would), needs photos, and is one undo step.
     /// Typed coordinates carry no place text: with `clearPlace` the photos get the position and lose the text that
     /// no longer matches it, after the user's yes.
     #[test]
@@ -1752,6 +1806,8 @@ mod tests {
         assert_eq!(meta(&s).city, "Lyon");
     }
 
+    /// `map.applyPlace` fills empty place fields, replaces typed text only with `overwrite` (`dryRun`
+    /// says it would), needs photos, and is one undo step.
     #[test]
     fn apply_place_fills_empty_fields_and_asks_before_replacing() {
         let mut s = Session::with_demo();
@@ -1876,7 +1932,7 @@ mod tests {
         assert_eq!((town["kind"].as_str(), town["location"].as_str(), town["area"].as_bool()), (Some("town"), Some(""), Some(true)));
         set_gps(&mut s, id, None, "");
         assert!(s.execute("map.applyPlace", &json!({"ids": [id.0], "place": town})).is_err());
-        // Fill Location takes the nearest town of the places file too: Paris is there, the town list's Paris is not used
+        // Fill Location takes the nearest town of the places file too
         set_gps(&mut s, id, Some((48.86, 2.34)), "");
         s.execute("metadata.reverseGeocode", &json!({"ids": [id.0], "dataset": ds})).unwrap();
         let m = s.catalog.photo(id).unwrap().meta.clone();
@@ -1899,14 +1955,65 @@ mod tests {
         s.execute("map.placeSource", &json!({"all": true, "dataset": ds})).unwrap();
         assert!(s.execute("metadata.reverseGeocode", &json!({"ids": [id.0], "dataset": ds})).is_err(), "no town list: nothing to fill from");
         assert!(s.catalog.photo(id).unwrap().meta.city.is_empty(), "no Canadian town written");
-        // a damaged places file goes back to Towns the first time something searches, in words
+        // a damaged places file is found by the first search, which answers from the towns and says why
         std::fs::write(dir.join(POI_FILE), b"junk").unwrap();
         let st = s.execute("map.placeSource", &json!({"all": true, "dataset": ds})).unwrap();
-        assert_eq!(st["all"].as_bool(), Some(true), "the status does not open the file: {st}");
-        let _ = s.execute("map.search", &json!({"query": "paris", "dataset": ds}));
+        assert!(st["notice"].is_null(), "the status does not open the file: {st}");
+        std::fs::write(dir.join(GEONAMES_FILES[0]), CITIES).unwrap();
+        let r = s.execute("map.search", &json!({"query": "paris", "dataset": ds})).unwrap();
+        assert!(r["places"][0]["name"] == "Paris" && r["notice"].is_string(), "the town list answers, and says why: {r}");
         let st = s.execute("map.placeSource", &json!({"dataset": ds})).unwrap();
-        assert_eq!(st["all"].as_bool(), Some(false), "{st}");
+        assert_eq!(st["all"].as_bool(), Some(true), "a lookup is read-only: the choice stays: {st}");
         assert!(st["notice"].as_str().is_some_and(|n| n.contains("isn't usable")), "{st}");
+        // a photo is not filled from the other list without the user choosing it
+        set_gps(&mut s, id, Some((48.86, 2.34)), "");
+        for fill in ["metadata.reverseGeocode", "metadata.fillLocations"] {
+            let e = s.execute(fill, &json!({"ids": [id.0], "dataset": ds})).unwrap_err().to_string();
+            assert!(e.contains("isn't usable") && e.contains("Towns of 15,000+"), "{fill}: {e}");
+        }
+        s.execute("map.placeSource", &json!({"all": false, "dataset": ds})).unwrap();
+        let r = s.execute("metadata.reverseGeocode", &json!({"ids": [id.0], "dataset": ds})).unwrap();
+        assert_eq!((r["changed"].as_u64(), r["photos"][0]["source"].as_str()), (Some(1), Some("towns")), "{r}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A places file of one region is not the only list Fill Location asks: the nearer town of the two is taken, so a
+    /// photo across the region's border, or far from it, is not filled wrongly or left out.
+    #[test]
+    fn fill_location_takes_the_nearer_town_of_a_regional_places_file_and_the_town_list() {
+        use lightcraft_geocode::poi::{PoiIn, build};
+        let dir = dataset("regional");
+        // a "British" file whose only town is some 20 km from the centre of Paris, and nothing near London
+        let village = PoiIn {
+            name: "Elsewhere".into(),
+            city: "Elsewhere".into(),
+            state: String::new(),
+            country: "Regionland".into(),
+            iso: "RL".into(),
+            lat: 49.03,
+            lon: 2.34,
+            kind: 0,
+            score: 5,
+            aliases: vec![],
+        };
+        std::fs::write(dir.join(POI_FILE), build(&[village]).unwrap()).unwrap();
+        let mut s = Session::new();
+        for (id, gps) in [(1, (48.86, 2.34)), (2, (49.02, 2.34)), (3, (51.5, -0.1))] {
+            view_photo(&mut s, id, &format!("/photos/{id}.jpg"), Some(gps));
+        }
+        s.source = crate::LibrarySource::Folder;
+        s.browse = Some(crate::Browse { path: "/photos".into(), subfolders: true });
+        s.execute("library.select", &json!({"ids": [1]})).unwrap();
+        s.place_names.all = true;
+        let cities = |s: &Session| [1, 2, 3].map(|id| s.catalog.photo(PhotoId(id)).unwrap().meta.city.clone());
+        let r = s.execute("metadata.reverseGeocode", &json!({"ids": [1, 2, 3], "dataset": dir})).unwrap();
+        assert_eq!(cities(&s), ["Paris", "Elsewhere", "London"]);
+        assert_eq!([0, 1, 2].map(|i| r["photos"][i]["source"].as_str().unwrap_or("")), ["towns", "places", "towns"], "{r}");
+        s.undo_step().unwrap();
+        let r = s.execute("metadata.fillLocations", &json!({"ids": [1, 2, 3], "dataset": dir})).unwrap();
+        assert_eq!(r["sources"], json!(["places", "towns"]));
+        let r = s.execute("metadata.applyLocations", &json!({})).unwrap();
+        assert_eq!((cities(&s), r["sources"].clone()), (["Paris", "Elsewhere", "London"].map(String::from), json!({"places": 1, "towns": 2})));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1948,10 +2055,17 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         assert_eq!(state, "done");
+        let current = |s: &mut Session| s.execute("map.placeSource", &json!({"dataset": ds})).unwrap()["build"]["current"].clone();
+        assert_eq!(current(&mut s), true, "the file in use is this build's");
         let st = s.execute("map.placeSource", &json!({"all": true, "dataset": ds})).unwrap();
         assert_eq!((st["all"].as_bool(), st["placesFile"].as_bool()), (Some(true), Some(true)), "{st}");
         let r = s.execute("map.search", &json!({"query": "louvre", "dataset": ds})).unwrap();
         assert_eq!((r["places"][0]["kind"].as_str(), r["places"][0]["city"].as_str()), (Some("museum"), Some("Paris")), "{r}");
+        // another program's build in its place: the counts reported are not that file's
+        let options = poi_build::Options { aliases: 0, ..Default::default() };
+        std::fs::write(dump.join("allCountries.txt"), line("Paris", "48.85", "2.35", "PPLC", "2138551")).unwrap();
+        poi_build::build_dir(&dump, &out.join(POI_FILE), &options, &mut |_, _| true).unwrap();
+        assert_eq!(current(&mut s), false, "replaced since");
         let _ = std::fs::remove_dir_all(&dump);
         let _ = std::fs::remove_dir_all(&out);
     }
