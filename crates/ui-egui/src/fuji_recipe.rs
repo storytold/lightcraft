@@ -278,6 +278,7 @@ mod tests {
         // a read started in library 1 that finishes after the switch must not replace that
         // library's answer, and must not become library 2's answer
         let late = key(1, &shot);
+        assert!(cache.reserve(&late));
         assert!(cache.finish(&late, Ok(Some(recipe("Eterna"))), 2, 1.0).is_none());
         assert!(matches!(cache.plan(2, &other, 1.0), Plan::Start(_)));
         assert!(matches!(cache.plan(1, &shot, 1.0), Plan::Show(view) if view.text.contains("Classic Chrome")));
@@ -409,6 +410,22 @@ mod tests {
         assert!(matches!(cache.plan(1, &waiting, 2.0), Plan::Wait));
         cache.forget(&key(1, &waiting));
         assert!(cache.finish(&kb, Ok(Some(recipe("Acros"))), 1, 3.0).is_none(), "a relinked file must not restart from the old queue");
+    }
+
+    #[test]
+    fn find_missing_discards_a_cached_recipe_at_the_destination() {
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
+        let shot = photo(1, "old.jpg", "JPEG");
+        let id = shot.id;
+        app.session.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(shot) }).unwrap();
+        let library = app.session.library_generation();
+        let destination = key(library, &photo(1, "found.jpg", "JPEG"));
+        assert!(app.recipes.reserve(&destination));
+        app.recipes.finish(&destination, Ok(Some(recipe("Acros"))), library, 0.0);
+        let plan = serde_json::json!({"found": [{"id": id.0, "from": "old.jpg", "to": "found.jpg"}]});
+        app.run("library.findMissing", plan).unwrap();
+        let found = app.session.catalog.photo(id).unwrap();
+        assert!(matches!(app.recipes.plan(library, found, 1.0), Plan::Start(k) if k == destination));
     }
 
     #[test]
