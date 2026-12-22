@@ -214,6 +214,20 @@ impl RenderJob {
         self
     }
 
+    /// Render without the edits `overlay`'s own view leaves out ([`lightcraft_pipeline::visualize::adjust_settings`]:
+    /// the dragged Colour Mixer band's) and draw nothing: for a measurement of the photo (the scopes) that must
+    /// agree with the loupe's overlay preview. Settings the overlay does not touch leave the job as it is;
+    /// otherwise it gets its own key and is never cached as the photo's preview or thumbnail.
+    pub fn without_overlay_edits(self, overlay: lightcraft_pipeline::Overlay) -> Self {
+        let mut settings = std::borrow::Cow::Borrowed(&*self.settings);
+        lightcraft_pipeline::visualize::adjust_settings(overlay, &mut settings);
+        match settings {
+            std::borrow::Cow::Borrowed(_) => self,
+            // (bit 4: the lower bits are the hidden wheels and the hidden masks)
+            std::borrow::Cow::Owned(s) => self.view_settings(s, 1 << 4),
+        }
+    }
+
     /// Soft-proof the result (see [`lightcraft_pipeline::Proof`]). Gets its own result key and is
     /// never kept as the photo's cached preview.
     pub fn with_proof(mut self, proof: Option<lightcraft_pipeline::Proof>) -> Self {
