@@ -527,6 +527,24 @@ pub struct Preset {
 }
 
 impl Preset {
+    /// Discard the source photo's selections once, before composing a working copy on many photos.
+    /// Leave other fields (including malformed entries for the normal skip report) alone.
+    pub fn clear_ai_selections(&mut self) -> bool {
+        let mut found = false;
+        for mask in self.settings.get_mut("masks").and_then(Value::as_array_mut).into_iter().flatten() {
+            for c in mask.get_mut("components").and_then(Value::as_array_mut).into_iter().flatten() {
+                if let Some(shape) = c.get_mut("shape").and_then(Value::as_object_mut)
+                    && matches!(shape.get("kind").and_then(Value::as_str), Some("prompt" | "object"))
+                {
+                    shape.remove("seg");
+                    shape.remove("detail");
+                    found = true;
+                }
+            }
+        }
+        found
+    }
+
     pub fn from_settings(id: &str, name: &str, group: &str, s: &DevelopSettings, groups: &[SettingsGroup]) -> Preset {
         Preset { id: id.into(), name: name.into(), group: group.into(), settings: preset_settings(s, groups), favorite: false, builtin: false }
     }
@@ -582,6 +600,23 @@ impl Preset {
     }
 }
 
+/// A recomputed selection differs from the original grid. Reapplying its preset must still
+/// recognise the same mask, including its operations, manual components and edge settings.
+fn same_components(own: &[crate::MaskComponent], incoming: &[crate::MaskComponent]) -> bool {
+    use crate::MaskShape::{Object, Prompt};
+    own.len() == incoming.len()
+        && own.iter().zip(incoming).all(|(a, b)| {
+            if a.name != b.name || a.op != b.op || a.invert != b.invert {
+                return false;
+            }
+            match (&a.shape, &b.shape) {
+                (Prompt { text, edge, .. }, Prompt { text: t, edge: e, .. }) => text == t && edge == e,
+                (Object { hint, exclude, edge, .. }, Object { hint: h, exclude: x, edge: e, .. }) => hint == h && exclude == x && edge == e,
+                _ => a.shape == b.shape,
+            }
+        })
+}
+
 /// The preset's masks, added to the photo's own (ones it already has are skipped), their effect
 /// scaled by the amount. Returns how many of the preset's masks did not parse and were skipped.
 fn add_masks(out: &mut DevelopSettings, masks: &[Value], amount: f64) -> usize {
@@ -599,7 +634,8 @@ fn add_masks(out: &mut DevelopSettings, masks: &[Value], amount: f64) -> usize {
             skipped += 1;
             continue;
         };
-        if by_name.get(&m.name).is_some_and(|ix| ix.iter().any(|&i| out.masks.get(i).is_some_and(|q| q.components == m.components))) {
+        if by_name.get(&m.name).is_some_and(|ix| ix.iter().any(|&i| out.masks.get(i).is_some_and(|q| same_components(&q.components, &m.components))))
+        {
             continue;
         }
         // ids run on from the first free one, past any a mask already has (a scan for the

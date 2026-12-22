@@ -10,7 +10,7 @@ impl LightcraftApp {
         if let Err(e) = result
             && lightcraft_engine::segment::Segmenter::AVAILABLE
             && e.kind == ErrorKind::ModelMissing(AiModel::Sam3)
-            && matches!(self.ui.dialog, None | Some(state::Dialog::PasteSettings { .. }))
+            && matches!(self.ui.dialog, None | Some(state::Dialog::PasteSettings { .. } | state::Dialog::SyncSettings { .. }))
         {
             self.ui.dialog = None;
             self.offer_sam_download(None);
@@ -87,18 +87,20 @@ mod tests {
 
     #[test]
     fn a_missing_model_refusal_offers_the_download() {
-        for open_paste_dialog in [false, true] {
+        for dialog in [
+            None,
+            Some(state::Dialog::PasteSettings { groups: vec!["masks".into()] }),
+            Some(state::Dialog::SyncSettings { groups: vec!["masks".into()] }),
+        ] {
             let mut app = app();
-            if open_paste_dialog {
-                app.ui.dialog = Some(state::Dialog::PasteSettings { groups: vec!["masks".into()] });
-            }
+            app.ui.dialog = dialog.clone();
             let missing = CommandError { message: "The SAM 3 model is not installed".into(), kind: ErrorKind::ModelMissing(AiModel::Sam3) };
             app.paste_feedback(&Err(missing));
             assert_eq!(app.ui.toast.as_ref().map(|t| t.0.as_str()), Some("The SAM 3 model is not installed"));
             if lightcraft_engine::segment::Segmenter::AVAILABLE {
                 assert_eq!(app.ui.dialog, Some(state::Dialog::SamModel { then: None, error: None }));
             } else {
-                assert_eq!(app.ui.dialog.is_some(), open_paste_dialog, "no offer without AI masks in this build");
+                assert_eq!(app.ui.dialog, dialog, "no offer without AI masks in this build");
             }
         }
     }

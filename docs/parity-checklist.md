@@ -328,7 +328,7 @@ differences and missing bindings are in [ui-parity.md](ui-parity.md#shortcuts).
 | LR-MASK-OVERLAYALL | Show all mask overlays | P1 | ✅ | `cmd:view.maskOverlayAll`, `crates/ui-egui/src/panels/masking.rs`, `crates/pipeline/src/visualize.rs` | one diagnostic tint over every visible mask at once (CPU + GPU): the masks still stack their adjustments as before — this only paints each mask's region together, so you can see all masked areas at a glance (⌘⇧O / Ctrl+Shift+O; also the Show all overlays check box in the overlay options) |
 | LR-MASK-PINS | Pins | P1 | ✅ | `cmd:view.maskPins`, `cmd:view.toolOverlay`, `crates/ui-egui/src/panels/detail.rs`, `crates/ui-egui/src/tests/tool_overlay.rs`, `crates/ui-egui/src/tests/masking.rs` | a pin per radial/linear/brush component: click selects its mask, drag moves it; Object (at its first click) and Describe (on what it found) components have pins too: click selects, drag changes nothing (issue #3049); Show Pins on follows the Tool Overlay mode (Auto: while the pointer is over the photo, hidden while brushing; Always; Selected: the selected mask's; Never; ⇧H cycles, #224); no pins for range components or Subject, Sky, Background, People and Landscape |
 | LR-MASK-UPDATE | Recompute AI masks | P2 | 🟡 | `cmd:develop.paste`, `cmd:develop.pastePrevious`, `crates/engine/src/segment/paste.rs` | pasted Object/Describe components recomputed per destination with SAM 3, in the background with cancellable Activity progress; adjustments and manual components preserved, one undo step; no standalone Update AI Masks action yet |
-| LR-MASK-SYNC | Copy masks to other photos | P1 | 🟡 | `cmd:develop.copy` (`groups`), `cmd:develop.paste`, `cmd:develop.pastePrevious` | Paste recomputes Object/Describe shapes and discards source detail patches; copied normalized object clicks may need refinement if the subject moved. Sync Settings, Auto Sync and presets still transfer cached AI shapes |
+| LR-MASK-SYNC | Copy masks to other photos | P1 | 🟡 | `cmd:develop.copy` (`groups`), `cmd:develop.paste`, `cmd:develop.pastePrevious` | Paste recomputes Object/Describe shapes and discards source detail patches; copied normalized object clicks may need refinement if the subject moved. Desktop `cmd:develop.sync` with Masking replaces masks and `cmd:preset.apply` appends new ones, recomputing Object/Describe per destination. An unmatched component marks the grid and filmstrip thumbnail and sets `aiMaskNoMatch` in `cmd:catalog.query`. Auto Sync and import presets still transfer cached AI shapes |
 | LR-MASK-ADAPTIVE | Adaptive presets | P2 | ⬜ | | |
 
 ## L. Presets (PRE)
@@ -361,7 +361,7 @@ differences and missing bindings are in [ui-parity.md](ui-parity.md#shortcuts).
 | LR-SYNC-COPY | Copy edit settings | P0 | ✅ | `cmd:develop.copy` | |
 | LR-SYNC-CHOOSE | Choose settings to copy | P0 | ✅ | `cmd:dialog.copySettings` | groups are coarser than per-slider |
 | LR-SYNC-PASTE | Paste to selection | P0 | ✅ | `cmd:develop.paste`, `cmd:dialog.pasteSettings` | choose copied groups at paste time; included Object/Describe masks recomputed per destination with SAM 3, asynchronously in the app; successive clicks queue captured targets/settings in order, with independent Activity cancellation and one undo step per click; cancellation removes the operation on the next poll without waiting for a worker reply; failures/cancel leave that whole paste unapplied |
-| LR-SYNC-SYNCBTN | Sync active → selected | P1 | ✅ | `cmd:develop.sync` | |
+| LR-SYNC-SYNCBTN | Sync active → selected | P1 | ✅ | `cmd:develop.sync` | Edit ▸ Sync Settings… chooses groups independently of the clipboard. Masking is off by default |
 | LR-SYNC-PREVIOUS | Paste from previous / auto sync [Classic] | P2 | ✅ | `cmd:develop.pastePrevious`, `cmd:develop.autoSync` | ⌥⌘V pastes the previously active photo's settings (copy groups); Auto Sync (⌥⇧⌘A) |
 
 ## O. Merge (MERGE)
@@ -831,6 +831,8 @@ GPU equivalence covers V18, V26 and V28 in SDR and HDR.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-22 15:47:59 +01:00 | minor | LR-MASK-SYNC. A thumbnail warning names the first mask with an unmatched AI selection. The photo summary reports the same state. Status unchanged |
+| 2026-12-22 14:54:20 +01:00 | minor | LR-MASK-SYNC and LR-SYNC-SYNCBTN. Sync Settings has a group checklist. Sync and explicit presets share Paste’s per-photo AI recomputation on desktop. Status unchanged |
 | 2026-12-22 | patch | LR-VIEW-FILMSTRIP: selected thumbnails are marked by a ring set apart from the picture by a small gap, the active one's heavier, in place of the selected cell background (#5671). Status and counts unchanged. |
 | 2026-10-27 | minor | LR-BEHAV-BG-TASKS: on macOS a running job the person started (export, import, preview build, merge, Synchronize Folder…) keeps the Mac from idle sleep and the app out of App Nap until the last one ends or is cancelled; status unchanged (✅) |
 | 2026-12-21 | patch | LR-BEHAV-TEXTFIELD saves pending edits when fields disappear, on close and before switching libraries (#3156). Status unchanged. |

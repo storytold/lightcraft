@@ -455,12 +455,16 @@ fn queued_cancellation_does_not_wait_for_or_cancel_the_active_paste() {
     let active_id = active.task.id();
     s.segmenter.paste = Some(active);
     let cancelled = completed_paste(&s, &[second]);
-    s.activity.cancel(cancelled.task.id()).unwrap();
+    let cancelled_id = cancelled.task.id();
+    s.activity.cancel(cancelled_id).unwrap();
     s.segmenter.paste_queue.push_back(cancelled);
+    let (reply, result) = mpsc::channel();
+    assert!(s.segmenter.on_paste_finished(cancelled_id, move |r| reply.send(r).unwrap()));
     s.segmenter.paste_queue.push_back(completed_paste(&s, &[third]));
     let polled = s.segment_poll();
     assert!(!polled.changed);
     assert_eq!(s.segmenter.paste_queue.len(), 1);
+    assert!(result.try_recv().unwrap().unwrap_err().to_string().contains("Cancelled"));
     assert_eq!(s.activity.list().len(), 2, "cancelled queued row disappears while the active worker waits");
     assert!(!s.segmenter.paste.as_ref().unwrap().task.is_cancelled());
     s.activity.cancel(active_id).unwrap();
@@ -888,4 +892,158 @@ fn identical_selections_on_the_same_look_ask_the_model_once() {
     d.light.exposure += 1.0;
     let (relit, _) = run(&mut s, &d);
     assert!(relit > 0, "a different look reused selections computed for another model input");
+}
+
+#[cfg(feature = "sam")]
+fn assert_describe_result(dst: &DevelopSettings, own: &[Mask], source: &Mask) {
+    let (new, old) = dst.masks.split_last().unwrap();
+    assert_eq!(old, own);
+    assert_eq!(new.adjust, source.adjust);
+    assert_eq!(new.components[1], source.components[1]);
+    let MaskShape::Prompt { text, seg, detail, .. } = &new.components[0].shape else { panic!("expected a Describe component") };
+    assert_eq!(text, "Background");
+    assert!(detail.is_empty());
+    assert!(seg.is_some());
+    assert_ne!(new.components[0], source.components[0]);
+}
+
+#[cfg(feature = "sam")]
+#[test]
+fn sync_and_preset_resolve_describe_on_each_destination_in_one_step() {
+    let model = DamagedModel::new();
+    for preset in [false, true] {
+        let (mut s, source, first) = copied();
+        let second = s.catalog.photos().find(|p| p.id != source && p.id != first).unwrap().id;
+        let mut d = settings();
+        d.masks[0].components.remove(1);
+        let MaskShape::Prompt { text, .. } = &mut d.masks[0].components[0].shape else { panic!("expected a Describe component") };
+        *text = "Background".into();
+        s.set_develop(source, d.clone(), "Describe").unwrap();
+        let original = s.develop_of(source).unwrap();
+        s.set_develop(first, settings(), "Own").unwrap();
+        let before = [first, second].map(|id| s.develop_of(id).unwrap());
+        let pid = s.execute("preset.create", &json!({"name":"Describe", "groups":["masks"]})).unwrap()["id"].clone();
+        s.execute("library.select", &json!({"ids":[source.0,first.0,second.0],"active":source.0})).unwrap();
+        s.segmenter.background = true;
+        s.segmenter.dir = Some(model.0.clone());
+        let apply = |s: &mut Session| {
+            if preset {
+                s.execute("preset.apply", &json!({"id":pid,"ids":[first.0,second.0]}))
+            } else {
+                s.execute("develop.sync", &json!({"groups":["masks"]}))
+            }
+        };
+        if preset {
+            let saved = s.presets.iter().find(|p| p.id == pid.as_str().unwrap()).unwrap().clone();
+            assert!(s.preset_applied(first, &saved, 1.0).is_none(), "no hover preview with another photo's grid");
+            assert!(s.preset_applied(first, &saved, 0.0).is_some());
+        }
+        let result = apply(&mut s).unwrap();
+        assert_eq!(result["pending"], true, "preset={preset}: {result}");
+        assert_eq!(result["targets"], 2);
+        let (reply, completion) = mpsc::channel();
+        assert!(s.segmenter.on_paste_finished(result["task"].as_u64().unwrap(), move |r| reply.send(r).unwrap()));
+        // Supply distinct worker answers, including a valid no-match on one photo.
+        let mut pending = s.segmenter.paste.take().unwrap();
+        let mut asked = vec![];
+        while let Some(flight) = pending.flight.take() {
+            let id = pending.targets[flight.selection.target].id;
+            asked.push(id);
+            let found = (id == first).then(|| SegMask::from_logits(2, &[-8.0, 8.0, 8.0, -8.0]));
+            pending.answer(&mut s, flight, outcome(Ok(found))).unwrap();
+            pending.submit_next(&mut s).unwrap();
+        }
+        assert_eq!(asked, [first, second]);
+        assert_eq!([first, second].map(|id| s.develop_of(id).unwrap()), before);
+        s.segmenter.paste = Some(pending);
+        assert!(matches!(completion.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        let done = s.segment_poll();
+        assert!(done.changed);
+        let response = completion.try_recv().unwrap().unwrap();
+        assert_eq!(response, if preset { Value::Null } else { json!({"changed": 2}) });
+        if preset {
+            let (applied, photos) = done.applied_preset.unwrap();
+            assert_eq!(applied, pid.as_str().unwrap());
+            assert_eq!(photos, [first, second]);
+        }
+        assert_eq!(s.develop_of(source).unwrap(), original);
+        let after = [first, second].map(|id| s.develop_of(id).unwrap());
+        for (i, dst) in after.iter().enumerate() {
+            let own = if preset { before[i].masks.as_slice() } else { &[] };
+            assert_describe_result(dst, own, &d.masks[0]);
+        }
+        let page = s.execute("catalog.query", &json!({})).unwrap();
+        for (id, missed) in [(source, false), (first, false), (second, true)] {
+            let item = page["photos"].as_array().unwrap().iter().find(|p| p["id"] == id.0).unwrap();
+            assert_eq!(item["aiMaskNoMatch"], missed);
+        }
+        assert_ne!(after[0].masks.last().unwrap().components, after[1].masks.last().unwrap().components);
+        s.undo_step().unwrap();
+        assert_eq!([first, second].map(|id| s.develop_of(id).unwrap()), before);
+        if preset {
+            s.redo_step().unwrap();
+            assert!(apply(&mut s).unwrap().get("pending").is_none());
+            assert_eq!([first, second].map(|id| s.develop_of(id).unwrap()), after);
+        }
+    }
+}
+
+#[cfg(feature = "sam")]
+#[test]
+fn inference_uses_the_committed_destination_auto_or_explicit_preset_numbers() {
+    let model = DamagedModel::new();
+    for explicit in [false, true] {
+        let (mut s, source, target) = copied();
+        let mut d = settings();
+        d.wb.mode = lightcraft_develop::WbMode::Auto;
+        d.wb.temp = 2200.0;
+        s.set_develop_keeping_wb(source, d.clone(), "Source").unwrap();
+        let mut expected = d.clone();
+        let before = s.develop_of(target).unwrap();
+        s.refresh_auto_wb(target, &before, &mut expected).unwrap();
+        assert_ne!(expected.wb, d.wb);
+        s.segmenter.background = true;
+        s.segmenter.dir = Some(model.0.clone());
+        if explicit {
+            s.set_develop_keeping_wb(target, DevelopSettings { wb: expected.wb, ..Default::default() }, "Auto").unwrap();
+            let mut preset = lightcraft_develop::Preset::from_settings("numbers", "Numbers", "", &d, &[lightcraft_develop::SettingsGroup::Masks]);
+            preset.settings["wb"] = json!({"temp": d.wb.temp, "tint": d.wb.tint});
+            s.presets.push(preset);
+            s.execute("preset.apply", &json!({"id":"numbers","ids":[target.0]})).unwrap();
+            // The two explicit numbers with no scale are on the preset's legacy scale.
+            expected.wb = d.wb;
+        } else {
+            s.execute("library.select", &json!({"ids":[source.0,target.0],"active":source.0})).unwrap();
+            s.execute("develop.sync", &json!({"groups":["masks","whiteBalance"]})).unwrap();
+        }
+        let mut pending = s.segmenter.paste.take().unwrap();
+        let input = pending.targets[0].model.as_ref().unwrap().1.wb;
+        assert_eq!(input, expected.wb);
+        while let Some(flight) = pending.flight.take() {
+            pending.answer(&mut s, flight, outcome(Ok(None))).unwrap();
+            pending.submit_next(&mut s).unwrap();
+        }
+        pending.finish(&mut s).unwrap();
+        assert_eq!(s.develop_of(target).unwrap().wb, input);
+    }
+}
+
+#[cfg(feature = "sam")]
+#[test]
+fn an_unsaved_preset_repaints_but_fails_its_waiter_and_gets_no_success_marker() {
+    let mut s = crate::tests::session_with_failing_store();
+    let id = s.active().unwrap();
+    let before = s.develop_of(id).unwrap();
+    let mut pending = completed_paste(&s, &[id]);
+    pending.preset = Some(("demo".into(), vec![id]));
+    let task = pending.task.id();
+    s.segmenter.paste = Some(pending);
+    let (tx, rx) = mpsc::channel();
+    assert!(s.segmenter.on_paste_finished(task, move |r| tx.send(r).unwrap()));
+    let done = s.segment_poll();
+    assert!(matches!(rx.try_recv().unwrap(), Err(crate::EngineError::NotSaved(_))));
+    assert!(done.changed && done.applied_preset.is_none());
+    assert_ne!(s.develop_of(id).unwrap(), before);
+    s.undo_step().unwrap();
+    assert_eq!(s.develop_of(id).unwrap(), before);
 }

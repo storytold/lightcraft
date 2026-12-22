@@ -105,7 +105,10 @@ impl Checklist {
     }
     fn groups(&self) -> Vec<String> {
         match self.app.ui.dialog.as_ref().unwrap() {
-            Dialog::CopySettings { groups } | Dialog::PasteSettings { groups } | Dialog::CreatePreset { groups, .. } => groups.clone(),
+            Dialog::SyncSettings { groups }
+            | Dialog::CopySettings { groups }
+            | Dialog::PasteSettings { groups }
+            | Dialog::CreatePreset { groups, .. } => groups.clone(),
             other => panic!("wrong installed caller: {other:?}"),
         }
     }
@@ -541,4 +544,26 @@ fn settings_groups_sdk_standalone_sizing_publishes_no_targets_and_cannot_capture
     frame(&f.ctx, &mut tick, &mut groups, vec![up], false);
     assert!(groups.is_empty(), "fresh genuine live click works after sizing");
     assert_eq!(f.state(), before);
+}
+
+#[test]
+fn sync_masking_can_be_selected_by_keyboard_without_copying_other_settings() {
+    let mut f = Checklist::new();
+    let [source, target] = f.ids;
+    f.select_source();
+    f.app.run("mask.add", json!({"kind":"radial"})).unwrap();
+    f.app.run("library.select", json!({"ids":[source,target],"active":source})).unwrap();
+    let before = f.app.session.develop_of(target).unwrap();
+    f.open("dialog.syncSettings");
+    f.click("syncGroup:none");
+    f.tab_to("syncGroup:masks");
+    f.key(Key::Space);
+    assert_eq!(f.groups(), ["masks"]);
+    f.click("button:dialogOk");
+    let after = f.app.session.develop_of(target).unwrap();
+    assert!(!after.masks.is_empty());
+    assert_eq!(after.masks, f.app.session.develop_of(source).unwrap().masks);
+    assert_eq!(after.light, before.light);
+    f.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(f.app.session.develop_of(target).unwrap(), before);
 }

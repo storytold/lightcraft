@@ -447,6 +447,7 @@ fn dialog_stays_open<T>(app: &LightcraftApp, d: &crate::state::Dialog, r: &Resul
                     // a report that can't be written or opened keeps what was typed (#1128 review)
                     | crate::state::Dialog::ReportBug { .. }
                     | crate::state::Dialog::TextPrompt { .. }
+                    | crate::state::Dialog::SyncSettings { .. }
                     | crate::state::Dialog::PasteSettings { .. }
             )))
         || (r.is_ok() && crate::panels::dialogs::keeps_open(app, d))
@@ -533,6 +534,22 @@ fn execute(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest) -
     ctx.request_repaint();
     if app.tasks.reply_later.take().is_none() && id == "edit.redo" && r.is_ok() {
         return Outcome::Later;
+    }
+    // A connected script may immediately export or read these settings. Hold its
+    // response until this exact batch commits, fails or is cancelled.
+    if matches!(id, "develop.sync" | "preset.apply")
+        && let Ok(v) = &r
+        && v.get("pending") == Some(&Value::Bool(true))
+        && let Some(task) = v.get("task").and_then(Value::as_u64)
+    {
+        let reply = req.reply.clone();
+        let waiting = app.session.segmenter.on_paste_finished(task, move |result| {
+            let _ = reply.send(match result {
+                Ok(value) => success(value),
+                Err(e) => failure(e),
+            });
+        });
+        return if waiting { Outcome::Later } else { err("The AI mask task is no longer available.") };
     }
     wrap(r)
 }
@@ -712,7 +729,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                 }
                 if dialog_stays_open(app, &d, &r)
                     // a refused paste that opened the model download offer leaves that offer in place
-                    && !(matches!(d, crate::state::Dialog::PasteSettings { .. }) && app.ui.dialog.is_some())
+                    && !(matches!(d, crate::state::Dialog::PasteSettings { .. } | crate::state::Dialog::SyncSettings { .. }) && app.ui.dialog.is_some())
                 {
                     app.ui.dialog = Some(d);
                 }

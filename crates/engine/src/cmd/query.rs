@@ -27,6 +27,7 @@ pub fn photo_summary(p: &Photo) -> Value {
         "flag": p.flag,
         "label": p.label,
         "edited": p.is_edited(),
+        "aiMaskNoMatch": p.develop.unmatched_ai_mask().is_some(),
         "title": p.meta.title,
         "keywords": p.meta.keywords,
         "camera": p.meta.camera,

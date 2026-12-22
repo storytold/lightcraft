@@ -111,3 +111,37 @@ fn the_active_filmstrip_thumbnail_is_announced_as_selected() {
     // (a selectable cell with its selected state on, as the grid's cells are)
     assert_eq!(node.accesskit_node().is_selected(), Some(true), "the active photo's thumbnail is selected: {:?}", node.accesskit_node().data());
 }
+
+#[test]
+fn an_unmatched_ai_selection_marks_its_photo_until_undo() {
+    use lightcraft_develop::{Mask, MaskComponent, MaskOp, MaskShape, SegMask};
+    for (view, prefix) in [(ViewMode::PhotoGrid, "badge"), (ViewMode::SquareGrid, "badge"), (ViewMode::Detail, "film")] {
+        let (mut h, files) = harness(view);
+        let id = h.state_mut().session.visible_cloned()[0];
+        let mut d = (*h.state().session.develop_of(id).unwrap()).clone();
+        let prompt = |seg| MaskComponent {
+            name: None,
+            op: MaskOp::Add,
+            invert: false,
+            shape: MaskShape::Prompt { text: "person".into(), seg, detail: vec![], edge: 0.0 },
+        };
+        // The one-cell empty selection stored by older versions of Paste, after an ordinary hit.
+        d.masks.push(Mask {
+            name: "Portrait".into(),
+            components: vec![prompt(Some(SegMask::from_logits(1, &[8.0]))), prompt(Some(SegMask::from_logits(1, &[-16.0])))],
+            ..Default::default()
+        });
+        let mark = format!("{prefix}:aiMaskNoMatch:{}", id.0);
+        let marked = |app: &LightcraftApp| app.widgets.iter().any(|(key, _)| key == &mark);
+        h.state_mut().session.set_develop(id, d, "Mask").unwrap();
+        h.run_steps(3);
+        assert!(marked(h.state()), "{view:?} shows the warning on the photo");
+        let labels = cells(&h);
+        assert!(cell_for(&labels, &files[0]).contains("Portrait"));
+        assert!(!cell_for(&labels, &files[1]).contains("Portrait"));
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        h.run_steps(3);
+        assert!(!marked(h.state()));
+        assert!(!cell_for(&cells(&h), &files[0]).contains("Portrait"));
+    }
+}

@@ -135,6 +135,7 @@ fn every_interactive_node_has_a_name_in_every_view_and_tool() {
     for dialog in [
         "dialog.export",
         "dialog.copySettings",
+        "dialog.syncSettings",
         "dialog.pasteSettings",
         "dialog.createPreset",
         "dialog.rename",

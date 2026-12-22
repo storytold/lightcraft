@@ -154,6 +154,7 @@ impl Surface {
             Mark::Copy => ("copy", "film:copy"),
             Mark::Preview => ("badge:previewOnly", "film:previewOnly"),
             Mark::Failed => ("badge:failed", "film:failed"),
+            Mark::AiMaskNoMatch => ("badge:aiMaskNoMatch", "film:aiMaskNoMatch"),
             Mark::Offline => ("badge:offline", "film:offline"),
         };
         match self {
@@ -171,6 +172,7 @@ enum Mark {
     Preview,
     Failed,
     Offline,
+    AiMaskNoMatch,
 }
 
 // ------------------------------------------------------------------------ the marks row
@@ -519,11 +521,9 @@ pub(crate) fn overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, th: &Thumb) ->
     }
     // a thumbnail that drew from the cache says nothing of its original: the mark does, as Lightroom's "!"
     // (a failed one already says it in its failure mark)
-    if th.failure.is_none()
-        && let Some(smart) = offline_original(app, photo)
-    {
-        hard.extend(offline_mark(ui, th, &t, smart, copy, stack_rect));
-    }
+    let offline = if th.failure.is_none() { offline_original(app, photo) } else { None };
+    // Share the corner and its hover target when both warnings apply, even on a narrow filmstrip.
+    hard.extend(warning_mark(ui, th, &t, offline, copy, stack_rect));
     if let Some(why) = &photo.preview_only {
         preview_pill(ui, th, &t, why, stack_rect, &hard, bar.as_slice());
     }
@@ -585,12 +585,17 @@ pub(crate) fn offline_headline(smart: bool) -> &'static str {
     crate::i18n::tr(if smart { "Original offline · editing the smart preview" } else { "Original offline · no smart preview" })
 }
 
-/// The offline mark at the photo's top right (left of the virtual-copy tag), clear of the stack badge;
-/// returns where it is, when it fits.
-/// Where the offline mark goes on a tile: left of the copy tag in the top row (the top right corner without
+pub(crate) fn ai_mask_warning(photo: &Photo) -> Option<String> {
+    photo
+        .develop
+        .unmatched_ai_mask()
+        .map(|mask| crate::i18n::tr_format!("An AI selection in “{name}” found no match. Check Masking.", name = mask.name))
+}
+
+/// Where the warning goes on a tile: left of the copy tag in the top row (the top right corner without
 /// one), else under the copy tag when the top row is full (a narrow tile with a stack badge and "Copy 1").
 /// `None` when neither place is free.
-fn offline_mark_rect(tile: Rect, m: &Metrics, copy: Option<Rect>, stack: Option<Rect>) -> Option<Rect> {
+fn warning_mark_rect(tile: Rect, m: &Metrics, copy: Option<Rect>, stack: Option<Rect>) -> Option<Rect> {
     let side = m.badge;
     let top_row = {
         let right = copy.map_or(tile.right() - m.inset, |c| c.left() - 3.0);
@@ -603,18 +608,32 @@ fn offline_mark_rect(tile: Rect, m: &Metrics, copy: Option<Rect>, stack: Option<
         .find(|r| tile.contains_rect(*r) && !stack.is_some_and(|s| s.expand(2.0).intersects(*r)) && !copy.is_some_and(|c| c.intersects(*r)))
 }
 
-fn offline_mark(ui: &mut egui::Ui, th: &Thumb, t: &Tokens, smart: bool, copy: Option<Rect>, stack: Option<Rect>) -> Option<Rect> {
+fn warning_mark(ui: &mut egui::Ui, th: &Thumb, t: &Tokens, offline: Option<bool>, copy: Option<Rect>, stack: Option<Rect>) -> Option<Rect> {
+    let ai = ai_mask_warning(th.photo);
+    if ai.is_none() && offline.is_none() {
+        return None;
+    }
     let m = th.surface.metrics();
     let side = m.badge;
-    let br = offline_mark_rect(th.rect, &m, copy, stack)?;
+    let br = warning_mark_rect(th.rect, &m, copy, stack)?;
     let p = clipped(ui, th);
     p.rect_filled(br, side / 2.0, t.shade(165));
     let icon = side * 0.62;
     paint(&p, Rect::from_center_size(br.center(), vec2(icon, icon)), Icon::Warning, t.photo_caution);
     let id = th.photo.id;
-    register(ui, th.surface.widget(Mark::Offline, id), br);
-    let tip = format!("{}\n{}", offline_headline(smart), crate::i18n::tr("Right-click → Locate Missing File… to find it again."));
-    ui.interact(br, egui::Id::unique((th.surface, "offline-mark", id.0)), Sense::hover())
+    let mut tip = String::new();
+    if let Some(text) = ai {
+        register(ui, th.surface.widget(Mark::AiMaskNoMatch, id), br);
+        tip = text;
+    }
+    if let Some(smart) = offline {
+        register(ui, th.surface.widget(Mark::Offline, id), br);
+        if !tip.is_empty() {
+            tip.push('\n');
+        }
+        tip.push_str(&format!("{}\n{}", offline_headline(smart), crate::i18n::tr("Right-click → Locate Missing File… to find it again.")));
+    }
+    ui.interact(br, egui::Id::unique((th.surface, "thumbnail-warning", id.0)), Sense::hover())
         .on_hover_text(&tip)
         .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, tip.replace('\n', ": ")));
     Some(br)
@@ -935,16 +954,16 @@ mod tests {
         let tile = Rect::from_min_size(pos2(0.0, 0.0), vec2(124.0, 124.0));
         let row = |x0: f32, x1: f32| Rect::from_min_max(pos2(x0, m.inset), pos2(x1, m.inset + m.badge));
         let (stack, copy) = (row(5.0, 53.0), row(59.0, 119.0));
-        let r = offline_mark_rect(tile, &m, Some(copy), Some(stack)).expect("the mark keeps a place");
+        let r = warning_mark_rect(tile, &m, Some(copy), Some(stack)).expect("the mark keeps a place");
         assert!(r.top() > copy.bottom() && tile.contains_rect(r) && !r.intersects(stack.expand(2.0)), "{r:?}");
         // room in the top row: left of the tag, as before
-        let r = offline_mark_rect(tile, &m, Some(row(90.0, 119.0)), Some(row(5.0, 30.0))).unwrap();
+        let r = warning_mark_rect(tile, &m, Some(row(90.0, 119.0)), Some(row(5.0, 30.0))).unwrap();
         assert_eq!((r.top(), r.right()), (m.inset, 87.0));
         // no copy tag: the top right corner
-        let r = offline_mark_rect(tile, &m, None, Some(stack)).unwrap();
+        let r = warning_mark_rect(tile, &m, None, Some(stack)).unwrap();
         assert_eq!(r.right(), tile.right() - m.inset);
         // a tile too small for anything
-        assert_eq!(offline_mark_rect(Rect::from_min_size(pos2(0.0, 0.0), vec2(8.0, 8.0)), &m, None, None), None);
+        assert_eq!(warning_mark_rect(Rect::from_min_size(pos2(0.0, 0.0), vec2(8.0, 8.0)), &m, None, None), None);
     }
 
     #[test]
