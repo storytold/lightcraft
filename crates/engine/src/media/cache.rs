@@ -406,6 +406,29 @@ impl MediaCache {
         }
     }
 
+    /// The decoded source of photo `p` in memory at `level` that stands in for it as it is now (see
+    /// [`Self::source_ref`]).
+    pub(super) fn standing_source(&mut self, p: &Photo, level: SourceLevel) -> Option<DecodedSource> {
+        let outliers = p.develop.removes_hot_pixels();
+        let lens = chosen_lens(p);
+        let wanted = self.camera_profile_of(p);
+        self.get_source(p.id, level)
+            .filter(|a| a.fits_outliers(outliers) && a.fits_lens(lens.as_deref()) && self.cached_source_stands_in(a, p, wanted.as_ref()))
+    }
+
+    /// Where the White Balance Selector reads photo `p` from, at preview level: the preview source in
+    /// memory, else one fitted from a full-size source in memory (not with a denoised picture, which it
+    /// would lose), else as [`Self::source_ref`] loads it.
+    pub(super) fn wb_source_ref(&mut self, p: &Photo) -> SourceRef {
+        if self.standing_source(p, SourceLevel::Preview).is_none()
+            && self.denoise.spec(p.id).is_none()
+            && let Some(full) = self.standing_source(p, SourceLevel::Full)
+        {
+            return SourceRef::Fit { from: Box::new(full), max_edge: SourceLevel::Preview.max_edge() };
+        }
+        self.source_ref(p, SourceLevel::Preview)
+    }
+
     /// How to load photo `p` at `level`: from the cache when its source is there, else from its file (with its denoised
     /// picture beside it when it has one), its smart preview or the demo scene.
     pub fn source_ref(&mut self, p: &Photo, level: SourceLevel) -> SourceRef {

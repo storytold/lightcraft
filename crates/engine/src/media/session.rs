@@ -3,6 +3,7 @@ use super::render::{OriginalKeys, RenderJob, RenderResult};
 use super::settings_hash::with_process;
 use super::source::{PreviewLoader, RENDER_CACHE_VERSION, SourceLevel, SourceRef, THUMB_SIZES, face_edge, source_edge_needed, thumb_bucket};
 use super::{Arc, DevelopSettings, Hash128, Hasher128, MediaKind, Op, Photo, PhotoId, RenderRequest, Rendered, Rgb32f, Source, SourceInfo};
+use crate::wb_sample::{WbLoadJob, WbLoaded, WbSourceKey};
 
 /// Every render uses the same interpretation, including original-cache fallback
 /// and relative white balance. Keep the existing decoder-specific ORF identity.
@@ -792,14 +793,84 @@ impl crate::Session {
         if !r.source_key.is_none_or(|key| self.catalog.photo(r.photo).is_some_and(|p| super::quick::source_identity(p) == key)) {
             return None;
         }
+        self.keep_source(r.photo, r.level, src.clone()).then_some(())?;
+        src.info.as_ref()
+    }
+
+    /// Put a loaded source of photo `id` in the cache, when its denoised picture is still the photo's.
+    fn keep_source(&mut self, id: PhotoId, level: SourceLevel, src: super::source::DecodedSource) -> bool {
         if let Some(twin) = &src.denoised {
             self.denoise_note_product(&twin.product_key);
         }
-        if src.denoised.as_ref().map(|t| &t.product_key) != self.media.denoise.spec(r.photo).map(|s| &s.key) {
-            return None;
+        if src.denoised.as_ref().map(|t| &t.product_key) != self.media.denoise.spec(id).map(|s| &s.key) {
+            return false;
         }
-        self.media.insert_source(r.photo, r.level, src.clone());
-        src.info.as_ref()
+        self.media.insert_source(id, level, src);
+        true
+    }
+
+    /// What photo `p` renders `src` against, as its decoder saw it.
+    fn wb_facts(&self, p: &Photo, src: &super::source::DecodedSource) -> SourceInfo {
+        src.info_or(self.media.with_profiles_for(p, source_info(p)))
+    }
+
+    /// The White Balance Selector's preview-level source of photo `id` and its facts, loading it now when it isn't in
+    /// memory, and keeping it there so the loupe and the pick read the same pixels. `learn`: record what the decode
+    /// read of the file in the catalog; without it (a read-only query) a source that would teach something is not
+    /// kept, as in [`Self::cache_source_read_only`].
+    pub(crate) fn wb_source_now(&mut self, id: PhotoId, learn: bool) -> Result<(Arc<Rgb32f>, SourceInfo), String> {
+        let p = self.catalog.photo(id).ok_or("no such photo")?.clone();
+        let src = self.media.wb_source_ref(&p).load_source()?;
+        let (image, facts) = (src.image.clone(), self.wb_facts(&p, &src));
+        let teaches = src.info.as_ref().is_some_and(|info| self.as_shot_wb_to_learn(id, info).is_some());
+        if learn && let Some(info) = &src.info {
+            self.learn_as_shot_wb(id, info);
+        }
+        if learn || !teaches {
+            self.media.insert_source(id, SourceLevel::Preview, src);
+        }
+        Ok((image, facts))
+    }
+
+    /// [`Self::wb_source_now`] from memory alone: `None` when no preview-level source there stands in.
+    pub(crate) fn wb_source_cached(&mut self, id: PhotoId) -> Option<(Arc<Rgb32f>, SourceInfo)> {
+        let p = self.catalog.photo(id)?.clone();
+        let src = self.media.standing_source(&p, SourceLevel::Preview)?;
+        let facts = self.wb_facts(&p, &src);
+        Some((src.image, facts))
+    }
+
+    /// What selects the decode [`Self::wb_load_job`] makes of photo `id`; `None` when there is no such photo.
+    pub fn wb_source_key(&self, id: PhotoId) -> Option<WbSourceKey> {
+        let p = self.catalog.photo(id)?;
+        Some(WbSourceKey {
+            identity: super::quick::source_identity(p),
+            hot_pixels: p.develop.removes_hot_pixels(),
+            camera_profile: self.media.camera_profile_of(p).map(|(tag, _)| tag),
+            denoise: self.media.denoise.spec(id).map(|s| s.key.clone()),
+        })
+    }
+
+    /// The load of photo `id`'s preview-level source, to run on another thread ([`WbLoadJob::load`]) and hand back
+    /// to [`Self::wb_finish_load`].
+    pub fn wb_load_job(&mut self, id: PhotoId) -> Option<WbLoadJob> {
+        let key = self.wb_source_key(id)?;
+        let p = self.catalog.photo(id)?.clone();
+        Some(WbLoadJob { id, key, source: self.media.wb_source_ref(&p) })
+    }
+
+    /// Keep what a [`WbLoadJob`] loaded, when the photo is still decoded the way the job was made for (else it is
+    /// dropped). The error is the load's own.
+    pub fn wb_finish_load(&mut self, loaded: WbLoaded) -> Result<(), String> {
+        let WbLoaded { id, key, result } = loaded;
+        let src = result?;
+        if self.wb_source_key(id).as_ref() == Some(&key) {
+            if let Some(info) = &src.info {
+                self.learn_as_shot_wb(id, info);
+            }
+            self.keep_source(id, SourceLevel::Preview, src);
+        }
+        Ok(())
     }
 
     /// Record the as-shot white balance a decode of photo `id`'s file read (`info`) when the catalog has another:

@@ -503,7 +503,7 @@ pub(crate) fn reveal_command(app: &mut crate::LightcraftApp, id: &str) -> Result
         || id == "view.colorMixer"
         || id == "photo.convertNegative"
         || id.starts_with("section.")
-        || id.starts_with("tool.") && id != "tool.none")
+        || id.starts_with("tool.") && id != "tool.none" && id != "tool.wbOptions")
         && app.ui.right != crate::state::RightPanel::None
     {
         Some(Panel::Tools)
