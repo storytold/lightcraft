@@ -126,9 +126,9 @@ fn toast_id() -> egui::Id {
 }
 
 /// What the HUD toast shows at `now` (seconds of app time) and when it ends: the toast, then the warning that a
-/// command's photo could not be read, then the photos a Read Metadata from File couldn't read, on separate lines, each
-/// only while it has not expired. They are set apart so a toast set while a warning shows neither replaces it nor cuts
-/// it short.
+/// command's photo could not be read, then the photos whose metadata couldn't be read from or saved to file, on separate
+/// lines, each only while it has not expired. They are set apart so a toast set while a warning shows neither replaces
+/// it nor cuts it short.
 pub(crate) fn shown_toast(ui: &crate::state::UiState, now: f64) -> Option<(String, f64)> {
     fn line(t: &Option<(String, f64)>) -> Option<(&str, f64)> {
         t.as_ref().map(|(text, until)| (text.as_str(), *until))
