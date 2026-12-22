@@ -5,8 +5,8 @@
 ### Edits embedded in original JPEGs can be applied on import
 - Settings ▸ Import has a new switch, Apply edits embedded in JPEG files, off by default. With it on, importing a JPEG
   or using Read Metadata from File applies the develop settings another app saved inside the file, for originals whose
-  pixels don't have those edits yet. Files marked as already having them are left alone, and so are JPEGs LightCraft
-  exported (`library.xmpPreferences` `jpegDevelop`, issue #2993).
+  pixels don't have those edits yet. Files marked as already having them are left alone
+  (`library.xmpPreferences` `jpegDevelop`, issue #2993).
 
 ### Language: Sync with System
 - Settings ▸ General ▸ Language has a new first choice, Sync with System. Choosing it switches to the system's

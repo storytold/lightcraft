@@ -30,7 +30,8 @@
 //! fields ([`crate::crs`]). Without a sidecar, a raw or a non-JPEG image gives the packet import takes
 //! (`files::embedded_packet`, which includes one written from an Exif rating), and a JPEG gives the first complete
 //! standard XMP APP1 in a bounded header (see `read_jpeg_xmp`). Only a raw's embedded packet gives develop settings:
-//! a rendered file's are already in its pixels and are dropped.
+//! a rendered file's are taken to be in its pixels already and are dropped, except a JPEG's `crs:` ones when the library
+//! asks for them ([`XmpPrefs::jpeg_develop`]).
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
@@ -221,8 +222,8 @@ pub struct SidecarData {
 impl SidecarData {
     /// For a packet embedded in the original itself: drops the develop settings its pixels already hold. A raw keeps
     /// them. A rendered file doesn't, except a JPEG when the library asks for them ([`XmpPrefs::jpeg_develop`]), and
-    /// then only another app's `crs:` settings: [`parse_sidecar_with`] reads none from a packet marked
-    /// `crs:AlreadyApplied`, and `lc:settings` in a JPEG are those LightCraft rendered it with.
+    /// then only `crs:` settings: [`parse_sidecar_with`] reads none from a packet marked `crs:AlreadyApplied`. A JPEG
+    /// with `lc:settings` keeps nothing: no export writes them into one, so whether its pixels have them isn't known.
     pub(crate) fn drop_rendered_develop(&mut self, kind: MediaKind, format: &str, jpeg_develop: bool) {
         let asked_for = jpeg_develop && format.eq_ignore_ascii_case("JPEG") && matches!(self.develop, Some(DevelopPatch::Partial(_)));
         if kind != MediaKind::Raw && !asked_for {

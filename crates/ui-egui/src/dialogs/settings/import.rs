@@ -333,7 +333,7 @@ pub(super) fn import_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens)
         ui,
         t,
         crate::i18n::tr(
-            "For original JPEGs that carry edits their pixels don't have yet. Leave it off for exported JPEGs, which may be edited twice. Files that say their edits are already applied are left alone.",
+            "For original JPEGs that carry edits their pixels don't have yet. Leave it off for exported JPEGs, which may be edited twice. Files that say their edits are already applied are left alone. For photos already in the library, use Read Metadata from File after turning it on.",
         ),
     );
     if !cfg!(target_arch = "wasm32") {

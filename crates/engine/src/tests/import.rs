@@ -5217,15 +5217,15 @@ fn import_rendered_file_ignores_embedded_develop_settings() {
 }
 
 /// With `jpegDevelop` on, a JPEG's own `crs:` settings are applied on import and by Read Metadata from File alike
-/// (#2993). Never settings marked as already applied, LightCraft's own `lc:settings` (what it rendered the file with), or
-/// another rendered format's. Off, the default, none are.
+/// (#2993), a tone curve included. Never settings marked as already applied, a packet with `lc:settings`, or another
+/// rendered format's. Off, the default, none are.
 #[test]
 fn a_jpegs_embedded_edits_are_applied_only_when_the_library_asks() {
     use lightcraft_codecs::{ChromaSubsampling, EncodeImage, EncodeMeta, Samples, encode_jpeg, encode_png};
     let src = temp_dir("embedded-jpeg-develop-test");
     let packet = |rest: &str| {
         format!(
-            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" xmlns:lc="{}" xmp:Rating="3" crs:HasSettings="True" {rest}/></rdf:RDF></x:xmpmeta>"#,
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" xmlns:lc="{}" xmp:Rating="3" crs:HasSettings="True" {rest}><crs:ToneCurvePV2012><rdf:Seq><rdf:li>0, 0</rdf:li><rdf:li>128, 160</rdf:li><rdf:li>255, 255</rdf:li></rdf:Seq></crs:ToneCurvePV2012></rdf:Description></rdf:RDF></x:xmpmeta>"#,
             lightcraft_meta::LC_NS
         )
     };
@@ -5249,6 +5249,11 @@ fn a_jpegs_embedded_edits_are_applied_only_when_the_library_asks() {
         ["edit.jpg", "applied.jpg", "own.jpg", "edit.png"].map(|n| {
             let p = s.catalog.photos().find(|p| p.file_name == n).unwrap();
             assert_eq!(p.rating, 3, "{n}: the rest of the packet is read either way");
+            assert_eq!(
+                p.develop.curve.master != p.camera_defaults().curve.master,
+                p.develop.light.exposure != 0.0,
+                "{n}: the curve goes with the rest"
+            );
             p.develop.light.exposure
         })
     };
