@@ -59,15 +59,30 @@ one-way step, the upgrade first keeps the files the library was, byte for byte, 
   recovery files secured, move any leftover staging files aside without editing them.
 - Nothing removes the kept files. They are as large as the library was; LightCraft says so once when it has upgraded
   a library (and `library.info` lists it under `settingsWarnings`). Delete them once the older version is no longer
-  wanted. The browser build keeps damaged logs but no rollback snapshots.
+  wanted.
 
-**To go back**, record the exact filenames in the upgrade notice before closing LightCraft. If the refusal names both
-files, record them before retrying, since a retry can repair the log without reporting the earlier upgrade. A damaged
-log and its snapshot can have different suffixes. Several logs can share a change number, so use the name shown for
-this upgrade. A library that had a snapshot requires that kept snapshot to go back.
+**To go back on desktop**, record the exact filenames in the upgrade notice before closing LightCraft. If the refusal
+names both files, record them before retrying, since a retry can repair the log without reporting the earlier upgrade.
+A damaged log and its snapshot can have different suffixes. Several logs can share a change number, so use the name
+shown for this upgrade. A library that had a snapshot requires that kept snapshot to go back.
 
-With LightCraft closed, move the current `catalog.snap` and `catalog.log` aside. Rename the kept snapshot to
-`catalog.snap` and the kept log to `catalog.log`. If the original library had only one file, restore it and leave the
-other name unused.
-The older version reads a damaged log up to the damage. It opens the library as it was at upgrade time or, for a
-deferred upgrade, when the session began. Later changes remain in the files you moved aside.
+1. With LightCraft closed, make an independent copy of the whole library folder, with no hard links to the original.
+   Leave the original folder untouched. It holds your later changes and all retained copies.
+2. In the copy, move any current `catalog.snap` and `catalog.log` aside. Move all copied `catalog.log.damaged-*`
+   files to a new folder outside both libraries. An older build may overwrite `catalog.log.damaged-<seq>` when
+   it repairs a log.
+3. Copy the exact kept snapshot and log from the original folder into the library copy as `catalog.snap` and
+   `catalog.log`. If the library had only one file before the upgrade, restore it and leave the other name unused.
+4. Open the copy with the older build. The catalog reflects the state at upgrade time or, for a deferred upgrade,
+   when the session began. The older build replays a damaged log only up to the damage.
+
+## Damaged logs in the browser
+
+The browser build keeps damaged logs but no rollback snapshots. To repair a damaged log, the page must hold the
+library's Web Lock to prevent concurrent repairs in different tabs. This applies to both OPFS and
+IndexedDB, even if an identical damaged log has already been kept. Without the lock, LightCraft refuses the repair
+and leaves the stored catalog as it was.
+
+To retry, close other LightCraft tabs or windows for the site and reload the page in the same browser profile with
+the same storage settings. If the browser cannot grant the lock, keep the library in storage until the lock is
+available. Avoid `?reset` and clearing site data, which delete the stored library. See [browser storage](web.md#what-works).
