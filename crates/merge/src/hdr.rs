@@ -5,7 +5,9 @@
 //!    and the output's default brightness come from it). Everything below runs in that order, so
 //!    the result is the same whatever order the frames come in.
 //! 2. **Auto align** ([`crate::align`]): each frame is registered to the reference and resampled
-//!    into its geometry.
+//!    into its geometry. **Camera response** ([`crate::response`]): display-referred frames (JPEG…) with exposure
+//!    times then have the camera's tone curve recovered from the bracket (Debevec & Malik 1997) and undone, when it
+//!    explains the bracket clearly better than linear light.
 //! 3. **Exposure normalisation.** The exposure ratio between brightness-adjacent frames is
 //!    measured robustly — the median of log ratios over pixels well exposed in both — and chained
 //!    to the reference; EXIF is the fallback when too few pixels overlap. Radiance
@@ -31,6 +33,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::align::{self, Alignment};
 use crate::frame::{Frame, FrameColor, consensus_multipliers};
+use crate::response::{Linear, ResponseCurve, Samples};
 use crate::{MergeError, Progress, Result, check};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,6 +95,11 @@ pub struct HdrResult {
     /// The inputs' as-shot white-balance multipliers they agree on ([`crate::frame::consensus_multipliers`]), already in
     /// `color`; kept so merged brackets stitched into a panorama can vote as frames of their own.
     pub wb_multipliers: Option<[f32; 3]>,
+    /// The camera response recovered from display-referred inputs and undone before merging; `None` when the inputs
+    /// were taken as linear (raws, float files, or brackets without exposure times or that need no curve).
+    pub response: Option<ResponseCurve>,
+    /// Why display-referred inputs kept the linear assumption (`None`: a curve was used, or the inputs were linear).
+    pub linear: Option<Linear>,
 }
 
 /// Long edge (at most) of the frames the deghost test compares: small moving things (a star at 200 mm) still span a few
@@ -110,7 +118,78 @@ fn maxc(p: [f32; 3]) -> f32 {
 }
 
 /// Merge exposure brackets. Frames must share their pixel size (and orientation).
-pub fn merge_hdr(mut frames: Vec<Frame>, opts: &HdrOptions, progress: &Progress) -> Result<HdrResult> {
+pub fn merge_hdr(frames: Vec<Frame>, opts: &HdrOptions, progress: &Progress) -> Result<HdrResult> {
+    let aligned = align_bracket(frames, opts, progress)?;
+    let curve = aligned.curve_samples().and_then(|s| crate::response::fit(std::slice::from_ref(&s)).map_err(Some));
+    merge_aligned(aligned, curve, opts, progress)
+}
+
+/// Merge the brackets of an HDR panorama, one result per bracket. Display-referred brackets get one camera response
+/// fitted from all of them, or all keep the linear assumption: a position that is mostly sky could otherwise stay
+/// tone-curved next to linearised neighbours, and the panorama's exposure compensation corrects gain, not tone.
+pub fn merge_hdr_brackets(brackets: Vec<Vec<Frame>>, opts: &HdrOptions, progress: &Progress) -> Result<Vec<HdrResult>> {
+    let count = brackets.len().max(1) as f32;
+    // each bracket's alignment fills its share of the first 45 %, its merge its share of the rest
+    let mut aligned = Vec::with_capacity(brackets.len());
+    for (g, frames) in brackets.into_iter().enumerate() {
+        let p = |f: f32, s: &str| progress(0.45 * (g as f32 + f / 0.45) / count, s);
+        aligned.push(align_bracket(frames, opts, &p)?);
+    }
+    let curve = shared_curve(&aligned);
+    let mut out = Vec::with_capacity(aligned.len());
+    for (g, a) in aligned.into_iter().enumerate() {
+        let p = |f: f32, s: &str| progress(0.45 + 0.55 * (g as f32 + (f - 0.45) / 0.55) / count, s);
+        out.push(merge_aligned(a, curve.clone(), opts, &p)?);
+    }
+    Ok(out)
+}
+
+/// The one response for a panorama's brackets ([`merge_hdr_brackets`]).
+fn shared_curve(aligned: &[Aligned]) -> std::result::Result<ResponseCurve, Option<Linear>> {
+    let sets: Vec<std::result::Result<Samples, Option<Linear>>> = aligned.iter().map(Aligned::curve_samples).collect();
+    let display_referred = sets.iter().filter(|s| !matches!(s, Err(None))).count();
+    if display_referred == 0 {
+        return Err(None);
+    }
+    if display_referred < sets.len() {
+        return Err(Some(Linear::Mixed));
+    }
+    let mut samples = Vec::with_capacity(sets.len());
+    for s in sets {
+        samples.push(s?);
+    }
+    crate::response::fit(&samples).map_err(Some)
+}
+
+/// A bracket ordered by brightness and aligned to its reference: [`merge_hdr`] up to the camera response.
+pub struct Aligned {
+    /// In brightness order (`input[p]` is the caller's index of position `p`).
+    frames: Vec<Frame>,
+    valid: Vec<Option<Vec<bool>>>,
+    exif: Option<Vec<f64>>,
+    medians: Vec<f32>,
+    input: Vec<usize>,
+    alignments: Vec<Alignment>,
+}
+
+impl Aligned {
+    /// The bracket's samples for a camera response fit, or why it gives none: `Err(None)` when it isn't display-referred
+    /// (its decode is linear light already), `Err(Some(_))` when it is but can't have a curve.
+    pub fn curve_samples(&self) -> std::result::Result<Samples, Option<Linear>> {
+        if !self.frames.iter().all(|f| f.display_referred) {
+            return Err(None);
+        }
+        let Some(e) = &self.exif else { return Err(Some(Linear::NoExposureTimes)) };
+        if !e.iter().any(|v| (v - e[0]).abs() > 0.1) {
+            return Err(Some(Linear::SameExposure));
+        }
+        let ln_dt: Vec<f64> = e.iter().map(|v| v * std::f64::consts::LN_2).collect();
+        Ok(crate::response::samples(&self.frames, &self.valid, &ln_dt))
+    }
+}
+
+/// Order a bracket by brightness and align it (the first 45 % of [`merge_hdr`]'s progress).
+pub fn align_bracket(mut frames: Vec<Frame>, opts: &HdrOptions, progress: &Progress) -> Result<Aligned> {
     let n = frames.len();
     if n < 2 {
         return Err(MergeError::TooFew(n, 2));
@@ -159,7 +238,6 @@ pub fn merge_hdr(mut frames: Vec<Frame>, opts: &HdrOptions, progress: &Progress)
     let exif: Option<Vec<f64>> = exif.map(|e| input.iter().map(|&i| e[i]).collect());
     let medians: Vec<f32> = input.iter().map(|&i| medians[i]).collect();
     let brightness: Vec<f64> = input.iter().map(|&i| brightness[i]).collect();
-    let order: Vec<usize> = (0..n).collect();
     let reference = n / 2;
 
     // 2. alignment
@@ -200,6 +278,39 @@ pub fn merge_hdr(mut frames: Vec<Frame>, opts: &HdrOptions, progress: &Progress)
         }
     }
     check(progress, 0.45, "Normalising exposures")?;
+    Ok(Aligned { frames, valid, exif, medians, input, alignments })
+}
+
+/// Merge an aligned bracket (the rest of [`merge_hdr`]'s progress, from 45 %). `curve` is the camera response to undo
+/// first, or why there is none ([`Aligned::curve_samples`]).
+pub fn merge_aligned(
+    aligned: Aligned,
+    curve: std::result::Result<ResponseCurve, Option<Linear>>,
+    opts: &HdrOptions,
+    progress: &Progress,
+) -> Result<HdrResult> {
+    let Aligned { mut frames, valid, exif, medians, input, alignments } = aligned;
+    let n = frames.len();
+    let Some((w, h)) = frames.first().map(|f| (f.width(), f.height())) else { return Err(MergeError::TooFew(0, 2)) };
+    let order: Vec<usize> = (0..n).collect();
+    let reference = n / 2;
+
+    // 2b. display-referred frames (JPEG…) carry the camera's tone curve: recovered from the bracket (or, in a panorama,
+    // from all its brackets), it is undone first, so the ratios and the mean below see linear light. Without exposure
+    // times, or when the curve explains the samples no better than linear light does, the frames are taken as linear,
+    // as before, and `linear` says why.
+    let (response, linear) = match curve {
+        Ok(c) => (Some(c), None),
+        Err(why) => (None, why),
+    };
+    if let Some(curve) = &response {
+        // each frame is a full-resolution pass: a cancel is seen before the next one and before the ratios
+        for (i, f) in frames.iter_mut().enumerate() {
+            check(progress, 0.45 + 0.08 * i as f32 / n as f32, "Normalising exposures")?;
+            curve.linearise(f);
+        }
+        check(progress, 0.53, "Normalising exposures")?;
+    }
 
     // 3. exposure ratios between brightness neighbours, chained to the reference (ln units)
     let mut step_ln = vec![0f64; n.saturating_sub(1)];
@@ -334,6 +445,8 @@ pub fn merge_hdr(mut frames: Vec<Frame>, opts: &HdrOptions, progress: &Progress)
         baseline_exposure: rf.baseline_exposure,
         lens: rf.lens.clone(),
         wb_multipliers,
+        response,
+        linear,
     })
 }
 

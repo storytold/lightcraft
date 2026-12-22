@@ -28,6 +28,7 @@
 //! where they are. A photo drawn on its own, and a slide with overlays (drawn into its texture,
 //! where they can cross the cell's edge), move as a whole. A title screen does not move.
 
+use craft::theme::TypeRole;
 use egui::{Align2, Color32, Pos2, Rect, pos2, vec2};
 use lightcraft_catalog::PhotoId;
 use lightcraft_engine::slideshow::{Item, Playback, Tick, Title};
@@ -91,7 +92,7 @@ pub fn start(app: &mut LightcraftApp, p: &Value, now: f64) -> Result<Value, Stri
     app.ui.fullscreen = true;
     app.ui.zoom = crate::state::Zoom::Fit;
     app.ui.tool.clear();
-    let _ = app.session.end_interaction();
+    app.end_drag();
     Ok(out)
 }
 
@@ -445,7 +446,6 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 /// The playback controls: previous, play / pause, next, slide n of N, end. They appear when the
 /// pointer moves and fade out [`CONTROLS_SECS`] after it stops (or stay while it is over them).
 fn controls(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect, now: f64) {
-    let t = crate::theme::Tokens::get(ui.ctx());
     let pos = ui.input(|i| i.pointer.latest_pos());
     let pressed = ui.input(|i| i.pointer.any_pressed());
     let bar = Rect::from_center_size(pos2(canvas.center().x, canvas.bottom() - 56.0), vec2(300.0, 44.0));
@@ -470,7 +470,7 @@ fn controls(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect, now: f64) 
     let mut child =
         ui.new_child(egui::UiBuilder::new().max_rect(bar.shrink2(vec2(10.0, 4.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
     child.set_opacity(alpha);
-    child.spacing_mut().item_spacing.x = 4.0;
+    child.spacing_mut().item_spacing.x = craft::ui::runtime::env::Env::of(&child).tokens.space.gap.inline;
     let size = vec2(36.0, 36.0);
     let mut fire = None;
     if icon_button(&mut child, "slideshowPrevious", Icon::ChevronLeft, size, false, true, "Previous slide (←)").clicked() {
@@ -489,7 +489,13 @@ fn controls(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect, now: f64) 
         Some(Title::Ending) => crate::i18n::tr("End").to_string(),
         None => format!("{n} / {of}"),
     };
-    child.painter().text(r.center(), Align2::CENTER_CENTER, label, t.font(13.0), Color32::from_gray(230).gamma_multiply(alpha));
+    child.painter().text(
+        r.center(),
+        Align2::CENTER_CENTER,
+        label,
+        crate::theme::Tokens::role(&child, TypeRole::Body),
+        Color32::from_gray(230).gamma_multiply(alpha),
+    );
     if icon_button(&mut child, "slideshowEnd", Icon::Close, size, false, true, "End slideshow (Esc)").clicked() {
         fire = Some("slideshow.end");
     }

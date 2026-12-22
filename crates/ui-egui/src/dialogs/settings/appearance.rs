@@ -1,21 +1,23 @@
 use super::widgets::{choices, heading};
 use super::{RichText, Tokens, register};
+use craft::theme::TypeRole;
 
 /// Appearance Mode (`button:settingsAppearance-{0,1,2}`: Auto, Dark, Light) above the light and
 /// dark theme cards (`radio:theme-{id}`), each with a preview of the chosen theme. The card in
 /// use is outlined. Applied on the next frame ([`LightcraftApp::sync_theme`]).
 pub(super) fn appearance(ui: &mut egui::Ui, t: &Tokens, s: &mut crate::state::AppSettings, system: Option<egui::Theme>) {
     use crate::state::{AppearanceMode as M, DarkTheme, LightTheme};
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     heading(ui, t, "Appearance");
     ui.label(RichText::new(crate::i18n::tr("Appearance Mode")).color(t.text_label));
     ui.horizontal_wrapped(|ui| {
         choices(ui, "settingsAppearance", &[(M::Auto, "Sync with System"), (M::Dark, "Dark Mode"), (M::Light, "Light Mode")], &mut s.appearance_mode);
     });
-    ui.add_space(4.0);
+    ui.add_space(gap.row);
     let light_active = s.theme(system) == s.light_theme.kind();
     let available = ui.available_width();
     let mut cards = |ui: &mut egui::Ui, width: f32| {
-        ui.spacing_mut().item_spacing.x = 12.0;
+        ui.spacing_mut().item_spacing.x = gap.card_column;
         let light: Vec<_> = LightTheme::ALL.iter().map(|l| (*l, l.kind())).collect();
         theme_card(
             ui,
@@ -30,9 +32,9 @@ pub(super) fn appearance(ui: &mut egui::Ui, t: &Tokens, s: &mut crate::state::Ap
     if available < 440.0 {
         ui.vertical(|ui| cards(ui, available));
     } else {
-        ui.horizontal_top(|ui| cards(ui, ((available - 12.0) / 2.0).floor()));
+        ui.horizontal_top(|ui| cards(ui, ((available - gap.card_column) / 2.0).floor()));
     }
-    ui.add_space(2.0);
+    ui.add_space(gap.tight);
 }
 
 /// What a theme family's card shows.
@@ -48,19 +50,20 @@ struct ThemeCard<'a, V> {
 /// selected theme and a radio button per theme.
 fn theme_card<V: PartialEq + Copy>(ui: &mut egui::Ui, t: &Tokens, card: ThemeCard<V>, value: &mut V, favorites: &mut Vec<String>) {
     let ThemeCard { title, active, options, width } = card;
+    let margin = egui::Margin::from(craft::ui::runtime::env::Env::of(ui).tokens.space.pad.regular);
     egui::Frame::new()
         .fill(t.inset)
         .stroke(egui::Stroke::new(1.0, if active { t.accent } else { t.field_border }))
         .corner_radius(6)
-        .inner_margin(8)
+        .inner_margin(margin)
         .show(ui, |ui| {
             ui.vertical(|ui| {
-                let inner = (width - 18.0).clamp(120.0, 240.0);
+                let inner = (width - margin.sum().x - 2.0).clamp(120.0, 240.0);
                 ui.set_width(inner);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(crate::i18n::tr(title)).font(t.semibold(12.0)).color(t.text));
+                    ui.label(RichText::new(crate::i18n::tr(title)).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.text));
                     if active {
-                        ui.label(RichText::new(crate::i18n::tr("In Use")).size(11.0).color(t.accent));
+                        ui.label(RichText::new(crate::i18n::tr("In Use")).font(Tokens::role(ui, TypeRole::Caption)).color(t.accent));
                     }
                 });
                 let shown = options.iter().find(|(v, _)| v == value).or(options.first()).map(|(_, k)| *k).unwrap_or_default();
@@ -195,7 +198,7 @@ fn theme_preview(ui: &mut egui::Ui, kind: crate::theme::ThemeKind, width: f32) {
         painter.circle_filled(pos2(stars_x + i as f32 * 5.0, bottom.center().y), 1.4, p.star);
     }
     let copy = Rect::from_min_size(pos2(stars_x + 28.0, bottom.top() + 2.5), vec2(30.0, 7.0));
-    painter.rect(copy, 3.0, p.button, Stroke::new(1.0, p.button_border), StrokeKind::Inside);
+    painter.rect_filled(copy, 3.0, p.button);
     // tool strip on the right edge, the first tool (Edit) active
     let strip = Rect::from_min_max(pos2(rect.right() - 12.0, top.bottom()), pos2(rect.right(), bottom.top()));
     painter.rect_filled(strip, 0.0, p.chrome);

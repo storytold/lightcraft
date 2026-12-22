@@ -707,7 +707,7 @@ fn many_far_flung_strokes_share_one_dab_budget() {
     let strokes = vec![s; 1000];
     let t = std::time::Instant::now();
     let mut out = Plane::new(w, h);
-    rasterize_brush(&strokes, &frame(w, h), w, h, &Rgb32f::new(w, h), &Plane::new(w, h), &mut out);
+    assert!(rasterize_brush(&strokes, &frame(w, h), None, &mut out).is_some());
     assert!(t.elapsed().as_secs() < 30, "took {:?}", t.elapsed());
     assert!(out.data.iter().any(|&v| v > 0.0), "the strokes crossing the photo still paint it");
 }
@@ -739,6 +739,82 @@ fn a_brush_mask_that_exactly_fills_the_budget_is_not_over_it() {
     let k = MAX_STROKE_DABS / m;
     assert!(!brush_over_budget(&vec![s.clone(); k], &frame(w, h), w, h), "{k} strokes of {m} dabs fill the budget exactly");
     assert!(brush_over_budget(&vec![s; k + 1], &frame(w, h), w, h), "one more stroke is over it");
+}
+
+#[test]
+fn the_evaluated_mask_count_is_bounded_by_the_alpha_plane_memory() {
+    let fr = |w: f64, h: f64| Frame::new(w as usize, h as usize, &Default::default(), true);
+    // a 24 MP render keeps a couple of dozen planes, a 100 MP one fewer, and a huge one a single plane
+    let n = max_masks(&fr(6000.0, 4000.0), 6000, 4000);
+    assert!(n >= 16 && n as u64 * 6000 * 4000 * 4 <= MAX_ALPHA_BYTES);
+    let n = max_masks(&fr(10_000.0, 10_000.0), 10_000, 10_000);
+    assert!(n >= 1 && n as u64 * 10_000 * 10_000 * 4 <= MAX_ALPHA_BYTES);
+    assert_eq!(max_masks(&fr(20_000.0, 20_000.0), 20_000, 20_000), 1);
+    assert_eq!(max_masks(&fr(30_000.0, 30_000.0), 30_000, 30_000), 1);
+    assert!(max_masks(&fr(1.0, 1.0), 1, 1) >= 1000);
+    assert!(max_masks(&fr(1.0, 1.0), 0, 0) >= 1);
+}
+
+#[test]
+fn a_window_applies_the_same_masks_as_the_full_frame() {
+    let f = Frame::new(6000, 4000, &Default::default(), true);
+    let full = max_masks(&f, 6000, 4000);
+    let win = f.window(6000, 4000, crate::PixelWindow { x: 0, y: 0, w: 600, h: 400 });
+    assert_eq!(max_masks(&win, 600, 400), full);
+}
+
+#[test]
+fn a_preview_applies_the_same_masks_as_the_full_export() {
+    let f = Frame::new(6000, 4000, &Default::default(), true);
+    let export = max_masks(&f, 6000, 4000);
+    // downscaled preview of the full-resolution source
+    assert_eq!(max_masks(&f, 1600, 1067), export);
+    // proxy whose rounded aspect differs from the original (2560x1707 vs 5016x3344: 32 vs 31 if rounded)
+    let orig = Frame::new(5016, 3344, &Default::default(), true);
+    let orig_cap = max_masks(&orig, 5016, 3344);
+    let proxy = crate::frame_for(
+        &Rgb32f::new(2560, 1707),
+        &crate::SourceInfo { native_long: Some(5016), native_size: Some((5016, 3344)), ..Default::default() },
+        &Default::default(),
+        true,
+    );
+    assert_eq!(max_masks(&proxy, 2560, 1707), orig_cap);
+    // fallback when a caller only supplies native_long
+    let proxy_long =
+        crate::frame_for(&Rgb32f::new(1600, 1067), &crate::SourceInfo { native_long: Some(6000), ..Default::default() }, &Default::default(), true);
+    assert_eq!(max_masks(&proxy_long, 1600, 1067), export);
+    // an upscaled render still obeys the alpha-plane memory budget
+    let upscaled = max_masks(&f, 12_000, 8000);
+    assert!(upscaled < export && upscaled as u64 * 12_000 * 8000 * 4 <= MAX_ALPHA_BYTES);
+}
+
+#[test]
+fn evaluate_caps_visible_masks_at_max_masks() {
+    let win = Frame::new(13_000, 13_000, &Default::default(), true).window(13_000, 13_000, crate::PixelWindow { x: 0, y: 0, w: 4, h: 4 });
+    let shape = MaskShape::Linear { start: Point::new(0.0, 0.0), end: Point::new(1.0, 0.0) };
+    let mut masks = vec![
+        Mask {
+            id: 100,
+            visible: false,
+            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: shape.clone() }],
+            ..Default::default()
+        },
+        Mask { id: 101, visible: true, components: Vec::new(), ..Default::default() },
+    ];
+    for id in 1..=20u32 {
+        masks.push(Mask {
+            id,
+            visible: true,
+            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: shape.clone() }],
+            ..Default::default()
+        });
+    }
+    let img = Rgb32f::new(4, 4);
+    let log_l = Plane::new(4, 4);
+    let out = evaluate(&masks, &win, 4, 4, &img, &log_l, 0.0, None);
+    let ids: Vec<u32> = out.iter().map(|e| e.id).collect();
+    // three 13,000 x 13,000 planes fit the budget, a fourth does not
+    assert_eq!(ids, vec![1, 2, 3]);
 }
 
 #[test]
@@ -888,7 +964,7 @@ fn local_auto_mask_keeps_the_full_frame_filter_fringe_when_painting_and_erasing(
         let (sigma, eps) = auto_refine(bd.r);
         let refined = guided_cross(&guide, &raw, sigma, eps);
         let mut actual = Plane::filled(w, h, if erase { 1.0 } else { 0.0 });
-        rasterize_brush(&[stroke], &f, w, h, &img, &guide, &mut actual);
+        assert!(rasterize_brush(&[stroke], &f, Some((&img, &guide)), &mut actual).is_some());
         for ((&paint, q), a) in raw.data.iter().zip(refined.data).zip(actual.data) {
             let coverage = paint.max(q);
             let expected = if erase { 1.0 - coverage } else { coverage };

@@ -242,6 +242,29 @@ fn startup_view_grid_with_file() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// #6404: a launch with files opens the remembered grid, and keeps it remembered.
+#[test]
+fn startup_view_grid_with_file_keeps_the_remembered_grid() {
+    use lightcraft_ui_egui::state::{StartupView, ViewMode};
+    for startup in [StartupView::Grid, StartupView::Last] {
+        let (root, mut h) = startup_headless("startup-remembered-grid", startup, false);
+        let mut ui = h.app.ui.clone();
+        ui.view = ViewMode::SquareGrid;
+        ui.last_grid = ViewMode::SquareGrid;
+        h.app.ui = ui.sanitized();
+        let file = root.join("square.png");
+        startup_png(&file, 200);
+
+        start_launch_photo(&mut h, &file);
+        h.app.ui.note_grid();
+
+        assert_eq!(h.app.ui.view, ViewMode::SquareGrid, "{startup:?}: the launch opens the remembered grid");
+        assert_eq!(h.app.ui.last_grid, ViewMode::SquareGrid, "{startup:?}: the remembered grid is kept");
+        drop(h);
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
 #[test]
 fn startup_view_without_files_preserves_preferences() {
     use lightcraft_ui_egui::state::{StartupView, ViewMode};
@@ -282,7 +305,11 @@ fn launch_arguments_never_walk_a_drive_or_the_home_folder() {
     assert_eq!(library, None);
     assert_eq!(files, [home.join("Trip").to_string_lossy().to_string()]);
     assert_eq!(notices.len(), 2, "{notices:?}");
-    assert!(notices.iter().all(|n| n.contains("was not imported")), "{notices:?}");
+    // (headed as an import that was refused, not as a library that wasn't opened: CodeRabbit on #5706)
+    assert!(
+        notices.iter().all(|n| n.text.contains("was not imported") && n.heading == lightcraft_ui_egui::panels::notices::NOT_IMPORTED),
+        "{notices:?}"
+    );
     // the working folder is a drive root (a launcher's choice): `.` is never the whole drive
     let root = home.ancestors().last().unwrap().to_path_buf();
     let LaunchArgs { files, notices, .. } = launch_imports_in(&[".".to_string()], Some(&root), None);
@@ -364,6 +391,30 @@ fn asking_at_launch_opens_nothing_and_still_saves_the_settings() {
     w.save(&app).unwrap();
     let saved: UiState = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(saved.settings.recent_libraries, ["/gone/b"]);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Review of #3762: a change to the crop tool's aspect list made after the last logic pass is still in the ui.json
+/// written as the app quits.
+#[test]
+fn the_aspect_list_changed_just_before_quitting_is_saved() {
+    let d = dir("exit-aspects");
+    let path = d.join("ui.json");
+    let mut h = lightcraft_ui_egui::headless::Headless::new(LightcraftApp::new(Session::new(), Services::default()), [800.0, 600.0], 1.0);
+    h.step();
+    h.app.run("crop.customAspect.save", serde_json::json!({"name": "Story", "aspect": [9, 16]})).unwrap();
+    let app = std::mem::replace(&mut h.app, LightcraftApp::new(Session::new(), Services::default()));
+    let mut app = App(
+        app,
+        PrefsWriter { path: Some(path.clone()), ..Default::default() },
+        None,
+        NightlyExit::none(),
+        #[cfg(target_os = "macos")]
+        None,
+    );
+    app.save_settings_at_exit();
+    let saved: UiState = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved.settings.crop_aspects.custom.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["Story"]);
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -639,12 +690,104 @@ fn a_gpu_lost_while_running_turns_the_gpu_off_next_time() {
     assert_eq!(gpu_lost_check_at(Some(&m), false), None, "said once");
     // the message box: LightCraft stopped (not "could not open its window"), and why
     let text = stopped_text("its window stopped drawing (the renderer panicked)", Some("device lost (Unknown): Device is lost"));
-    assert!(text.contains("reset the GPU (device lost (Unknown)") && text.contains("renders on the CPU from its next start"), "{text}");
+    assert!(text.contains("device lost (Unknown)") && text.contains("renders on the CPU from its next start"), "{text}");
     assert_eq!(stopped_text("its window stopped drawing", None), "its window stopped drawing");
     let (title, body) = lightcraft_ui_egui::i18n::stopped_message(&text, Some("/logs/lightcraft.log"));
     assert_eq!(title, "LightCraft stopped");
     assert!(body.starts_with("LightCraft stopped unexpectedly: its window stopped drawing") && body.ends_with("/logs/lightcraft.log"), "{body}");
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// An allocation failure reports the available diagnostic and does not trigger a device-loss restart.
+#[test]
+fn gpu_out_of_memory_is_not_reported_as_device_loss() {
+    let d = dir("gpu-oom");
+    let marker = d.join("gpu-lost.marker");
+    let reason = "device error: Out of Memory";
+    assert!(record_gpu_lost(Some(&marker), reason));
+    let notice = gpu_lost_check_at(Some(&marker), false).unwrap();
+    let stopped = stopped_text("its window stopped drawing", Some(reason));
+    for text in [notice, stopped] {
+        assert!(text.contains(reason) && !text.contains("reset") && !text.contains("device was lost"), "{text}");
+    }
+    let payload: Box<dyn std::any::Any + Send> = Box::new("wgpu error: Out of Memory");
+    assert_eq!(lost_device_panic(payload.as_ref(), false), None);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Issue #1337: the window's own device was lost (DX12 "device instance has been suspended",
+/// 0x887A0005) and wgpu-core panicked in `PendingWrites::activate` with `Err(Lost)`; the compute
+/// device never noticed, so the stop was not even recognised as a GPU loss. The panic payload says
+/// it; other panics are not mistaken for one.
+#[test]
+fn a_lost_window_device_is_recognised_from_the_panic() {
+    let payload: Box<dyn std::any::Any + Send> = Box::new("called `Result::unwrap()` on an `Err` value: Lost".to_string());
+    assert_eq!(lost_device_panic(payload.as_ref(), false).as_deref(), Some("the window's GPU device was lost"));
+    let payload: Box<dyn std::any::Any + Send> = Box::new("Validation Error\n\nCaused by:\n  Parent device is lost");
+    assert!(lost_device_panic(payload.as_ref(), false).is_some());
+    let payload: Box<dyn std::any::Any + Send> = Box::new("device lost (Unknown): Device is lost".to_string());
+    assert!(lost_device_panic(payload.as_ref(), false).is_some());
+    for other in ["index out of bounds: the len is 3 but the index is 7", "called `Result::unwrap()` on an `Err` value: Lost connection to peer"] {
+        let payload: Box<dyn std::any::Any + Send> = Box::new(other.to_string());
+        assert_eq!(lost_device_panic(payload.as_ref(), false), None, "{other}");
+    }
+    let payload: Box<dyn std::any::Any + Send> = Box::new(42u32);
+    assert_eq!(lost_device_panic(payload.as_ref(), false), None, "not a message");
+}
+
+/// Issue #5566: on Linux/Vulkan the window shares its device with the GPU renderer, which got the
+/// device-lost callback; egui-wgpu then panicked with a message that does not name the loss. With
+/// the shared device reported lost the panic is a lost window device; on a healthy device the same
+/// panic is not mistaken for one.
+#[test]
+fn a_renderer_panic_after_the_shared_device_was_lost_is_a_lost_window_device() {
+    let msg = "Failed to create staging buffer for index data. Index count: 70338. Required index buffer size: 281352. Actual size 434064 and capacity: 434064 (bytes)";
+    let payload: Box<dyn std::any::Any + Send> = Box::new(msg.to_string());
+    assert!(lost_device_panic(payload.as_ref(), true).is_some());
+    assert_eq!(lost_device_panic(payload.as_ref(), false), None);
+}
+
+/// Issue #1337: the restart keeps the options and the library the launch chose (also one named
+/// by a `catalog.snap` or folder argument), but not the files, which were imported already.
+#[test]
+fn a_gpu_loss_restart_keeps_the_options_and_the_library_not_the_files() {
+    let os = |a: &[&str]| -> Vec<std::ffi::OsString> { a.iter().map(Into::into).collect() };
+    let lib = std::path::Path::new("D:\\Lib");
+    let kept = restart_args(os(&["--control", "7980", "a.jpg", "--library", "E:\\Old", "--no-demo", "b.arw", "--", "--c.jpg"]), Some(lib));
+    assert_eq!(kept, os(&["--control", "7980", "--no-demo", "--library", "D:\\Lib"]));
+    assert_eq!(restart_args(os(&["x.arw"]), None), os(&[]), "no library chosen: the remembered one opens");
+}
+
+/// Issue #1337: a Nightly Launcher start's profile header survives the restart, with its values,
+/// and the child's own parser accepts it; the files after the Launcher's `--` do not.
+#[test]
+fn a_gpu_loss_restart_keeps_the_nightly_header_and_parses_again() {
+    let root = if cfg!(windows) { r"C:\NightlyData\profiles\lightcraft" } else { "/nightly-data/profiles/lightcraft" };
+    let library = std::path::Path::new(if cfg!(windows) { r"D:\Lib" } else { "/lib" });
+    let argv: Vec<std::ffi::OsString> =
+        ["--launch-profile", craft_nightly::NIGHTLY_V1_CONTRACT, "--profile-root", root, "--", "a.jpg"].iter().map(Into::into).collect();
+    let restarted = restart_args(argv, Some(library));
+    let launch = craft_nightly::parse_startup(
+        craft_nightly::BuildFlavor::NightlyV1,
+        &crate::profile_root::app_profile_spec(),
+        restarted,
+        &craft_nightly::StartupOptions::new(),
+    )
+    .unwrap();
+    assert!(launch.profile.is_nightly());
+    let rest = launch.passthrough_args_with_launcher_separator();
+    let at = rest.iter().position(|a| a == "--library").unwrap();
+    assert_eq!(rest.get(at + 1).map(std::path::PathBuf::from).as_deref(), Some(library));
+    assert!(!rest.iter().any(|a| a == "a.jpg"));
+}
+
+/// Issue #1337: a GPU loss soon after a GPU-loss restart is not restarted again.
+#[test]
+fn a_gpu_loss_right_after_a_restart_is_not_restarted_again() {
+    use crate::gpu_crash::{RAPID_REPEAT, lost_again_too_soon};
+    assert!(lost_again_too_soon(true, RAPID_REPEAT / 2));
+    assert!(!lost_again_too_soon(true, RAPID_REPEAT * 2));
+    assert!(!lost_again_too_soon(false, RAPID_REPEAT / 2));
 }
 
 /// Issue #136: a GPU init marker left by a crashed launch is reported once and removed.
@@ -658,6 +801,46 @@ fn gpu_crash_marker_is_reported_once() {
     let notice = gpu_crash_notice(&what);
     assert!(notice.contains("GPU rendering is now off") && notice.contains("Use the GPU for rendering"), "{notice}");
     assert!(!m.exists());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Issues #5813, #5951: the first start on a Mac with an older AMD card has GPU rendering off, once,
+/// and says so only when the preference was on; the environment, an earlier start and other cards
+/// leave the preference alone.
+#[test]
+fn the_first_start_on_an_older_amd_card_turns_the_gpu_off_once() {
+    let card = || Some("AMD Radeon Pro 560");
+    let started = older_amd_start(false, false, false, true, card).unwrap();
+    assert!(started.notice.as_deref().is_some_and(|n| n.contains("AMD Radeon Pro 560") && n.contains("Use the GPU for rendering")), "{started:?}");
+    assert_eq!(older_amd_start(false, false, false, false, card).map(|s| s.notice), Some(None), "off already: no notice");
+    assert_eq!(older_amd_start(false, false, true, true, card), None, "the user's checkbox rules after that");
+    assert_eq!(older_amd_start(true, false, false, true, card), None, "LIGHTCRAFT_GPU=0");
+    assert_eq!(older_amd_start(false, true, false, true, card), None, "LIGHTCRAFT_GPU=1");
+    assert_eq!(older_amd_start(false, false, false, true, || None), None, "another card");
+    // the card is not even looked up when the answer does not depend on it
+    let looked_up = std::cell::Cell::new(false);
+    let spy = || {
+        looked_up.set(true);
+        card()
+    };
+    assert_eq!(older_amd_start(true, false, false, true, spy), None);
+    assert!(!looked_up.get());
+}
+
+/// Only an incomplete GPU image is recorded for the next launch (the GPU renders on the CPU
+/// again), and not by a `--memory` session.
+#[test]
+fn an_incomplete_gpu_image_is_recorded_for_the_next_launch() {
+    use crate::gpu_crash::record_incomplete_image;
+    let d = dir("gpu-incomplete");
+    let m = d.join("gpu-lost.marker");
+    let why = "the GPU returned an incomplete image (3 of 100 pixels unwritten)";
+    assert!(!record_incomplete_image(None, Some(&m), false), "nothing incomplete");
+    assert!(!record_incomplete_image(Some(why), Some(&m), true), "--memory writes nothing");
+    assert!(!m.exists());
+    assert!(record_incomplete_image(Some(why), Some(&m), false));
+    let notice = gpu_lost_check_at(Some(&m), false).unwrap();
+    assert!(notice.contains("incomplete image") && notice.contains("GPU rendering is now off"), "{notice}");
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -1333,6 +1516,7 @@ fn quit_warns_when_an_ordinary_render_outlasts_the_deadline() {
             denoise: None,
             camera_profile: None,
             outliers: false,
+            lens: None,
             reduced: None,
         };
         app.renderer.request(Slot::Main, job, 1);
