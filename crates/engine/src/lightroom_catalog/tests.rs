@@ -561,6 +561,7 @@ fn update_existing_keeps_what_the_sidecar_gave_an_original_this_import_added() {
         assert_eq!(r["imported"], 1, "updateExisting {update_existing}: {r}");
         let p = s.catalog.photos().next().unwrap();
         assert_eq!(p.develop.light.exposure, 1.0, "updateExisting {update_existing}: the sidecar's Exposure stays: {r}");
+        assert_eq!(r["preservedExistingEdits"], 0, "updateExisting {update_existing}: a first import had no edits to keep: {r}");
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
