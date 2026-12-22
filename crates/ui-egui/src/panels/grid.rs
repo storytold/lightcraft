@@ -883,7 +883,7 @@ fn paint_cell_thumbnail(
         crate::thumb::paint_placeholder(p, ph, t);
         // not drawn yet (or unreadable): the selection is still visible
         selection_ring(p, t, ph, state);
-        (ph, app.renderer.failure(Slot::Thumb(id)).map(str::to_owned))
+        (ph, app.renderer.thumb_failure(id).map(str::to_owned))
     };
     (photo_rect, failure)
 }

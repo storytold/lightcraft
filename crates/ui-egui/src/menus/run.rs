@@ -795,7 +795,7 @@ fn ui_commands_4(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
                 Some(other) => return Some(Err(format!("view.allPanels: `hide` must be true or false, not {other}"))),
             };
             let u = &app.ui;
-            let hide = forced.unwrap_or(!u.all_panels_hidden() && !(u.no_panel_shown() && u.hidden_panels.is_none()));
+            let hide = forced.unwrap_or(!(u.all_panels_hidden() || u.no_panel_shown() && u.hidden_panels.is_none()));
             if hide {
                 if !app.ui.no_panel_shown() {
                     let u = &mut app.ui;

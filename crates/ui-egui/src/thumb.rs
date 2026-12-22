@@ -375,6 +375,12 @@ pub(crate) fn spoken_rating(rating: u8) -> String {
 /// What the failure mark says on hover: why the photo has no thumbnail, in plain words, where to
 /// go from there, and the error itself. (The loupe's pill uses the same two headlines.)
 pub(crate) fn failure_text(offline: bool, error: &str) -> String {
+    if online_only(error) {
+        // not a failure: the grid doesn't download an online-only original for its thumbnail
+        let head = crate::i18n::tr("Online only · no preview kept");
+        let hint = crate::i18n::tr("Open the photo to download it, or build its previews.");
+        return format!("{head}\n{hint}");
+    }
     let (head, hint) = if offline {
         (crate::i18n::tr("Original offline · no smart preview"), crate::i18n::tr("Right-click ▸ Locate Missing File… to find it again."))
     } else {
@@ -460,12 +466,19 @@ pub(crate) fn overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, th: &Thumb) ->
     stack.map(|(_, r)| r)
 }
 
+/// Whether a thumbnail's failure is only that its original is online only and no picture of it is kept
+/// ([`lightcraft_engine::media::ONLINE_ONLY`]).
+pub(crate) fn online_only(error: &str) -> bool {
+    error == lightcraft_engine::media::ONLINE_ONLY
+}
+
 fn failure_mark(app: &LightcraftApp, ui: &mut egui::Ui, th: &Thumb, t: &Tokens, error: &str) {
     let id = th.photo.id;
     let side = (th.rect.width().min(th.rect.height()) * 0.4).clamp(12.0, 22.0);
     let icon = Rect::from_center_size(th.rect.center(), vec2(side, side));
     // (the text colour: it stands 3:1 on every theme's placeholder, which the amber does not on the light ones)
-    paint(&clipped(ui, th), icon, Icon::Warning, t.text);
+    let mark = if online_only(error) { Icon::Cloud } else { Icon::Warning };
+    paint(&clipped(ui, th), icon, mark, t.text);
     let target = icon.expand(4.0).intersect(th.rect);
     register(ui, th.surface.widget(Mark::Failed, id), target);
     let offline = matches!(&th.photo.source, lightcraft_catalog::Source::File { path } if app.session.media.availability.is_offline(path));
@@ -922,5 +935,8 @@ mod tests {
         assert!(missing.contains("Original offline") && missing.contains("Locate Missing File") && missing.ends_with("No such file"), "{missing}");
         let broken = failure_text(false, "bad header");
         assert!(broken.contains("can't be opened") && broken.contains("Reload from Disk") && !broken.contains("Locate"), "{broken}");
+        // an online-only original isn't broken: the grid just doesn't download it
+        let cloud = failure_text(false, lightcraft_engine::media::ONLINE_ONLY);
+        assert!(cloud.contains("Online only") && !cloud.contains("can't be opened") && !cloud.contains("Reload"), "{cloud}");
     }
 }

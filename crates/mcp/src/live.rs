@@ -131,6 +131,8 @@ pub struct Live {
     config_dir: PathBuf,
     default_folder: Option<PathBuf>,
     allowed: fn() -> bool,
+    /// The closed-app override (`--when-closed`); the saved setting decides without it.
+    when_closed: Option<WhenAppClosed>,
     /// Answers the command listing (`tools/list`) while no call has picked a route yet and no
     /// window is open, so listing the tools never starts the app.
     lister: Option<Headless>,
@@ -164,12 +166,18 @@ impl Live {
         shared.launch = launch;
         shared.launch_timeout = launch_timeout;
         shared.default_folder = default_folder.clone();
-        Live { shared: agents::Live::new(shared), config_dir, default_folder, allowed, lister: None, progress: None }
+        Live { shared: agents::Live::new(shared), config_dir, default_folder, allowed, when_closed, lister: None, progress: None }
     }
 
     /// The folders the `agent_folders` tool names for this session.
     pub fn agent_folders(&self) -> Value {
         agent_folders(Some(&self.config_dir), self.default_folder.as_deref())
+    }
+
+    /// Whether the person lets agents use the app now: the launcher's switch and Allow Agent
+    /// Control, as the shared lookup reads them.
+    fn agents_allowed(&self, settings: &agent_settings::AgentSettings) -> bool {
+        (self.allowed)() && settings.allow_agent_control
     }
 
     /// The command listing from the open window, through the window route's connection when it is
@@ -211,6 +219,18 @@ impl Backend for Live {
                 window.call(method, params)
             }
             Route::Headless(session) => {
+                if crate::headless::needs_window(method) {
+                    let app = APP_NAME;
+                    return Err(if self.agents_allowed(&agent_settings::load(&self.config_dir)) {
+                        format!(
+                            "`{method}` needs the {app} window, and this MCP session works without one: a session that started without a window keeps working without one. Restart the MCP server once {app} is open."
+                        )
+                    } else {
+                        format!(
+                            "`{method}` needs the {app} window, and agents can't use it now: turn {app} on in ArtCraft Launcher › Settings › AI agents, open {app}, and then restart the MCP server: a session that started without a window keeps working without one."
+                        )
+                    });
+                }
                 let mut session = session.lock().unwrap_or_else(PoisonError::into_inner);
                 // the tool call's hook stays with the session until its export takes it: an export
                 // of one photo first selects it, a call that must not drop the hook
@@ -223,8 +243,19 @@ impl Backend for Live {
     }
 
     fn has_ui(&self) -> bool {
-        // the open window answers the UI methods; a headless session says it has no window
-        true
+        // The window answers the UI tools; a session without one refuses them, so they aren't
+        // listed while calls go there: the session went headless (it stays so), agents aren't
+        // allowed, or no window is open and the closed-app choice is to work without one. Launch
+        // (a UI call opens the app) and Error (its message says to open it) keep them listed.
+        if matches!(self.shared.current(), Some(Route::Headless(_))) {
+            return false;
+        }
+        let settings = agent_settings::load(&self.config_dir);
+        if !self.agents_allowed(&settings) {
+            return false;
+        }
+        let window_open = matches!(agents::find_window(&self.config_dir, APP_NAME), Ok(Some(_)));
+        window_open || self.when_closed.unwrap_or(settings.when_app_closed) != WhenAppClosed::Headless
     }
 
     fn describe(&self) -> String {
@@ -378,6 +409,47 @@ mod tests {
 
         let mut headless = live(&dir, || true, Some(WhenAppClosed::Headless));
         assert!(headless.call("engine.execute", json!({"command": "library.select", "params": {"ids": []}})).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// While the switch is off the session works without a window, so the window-only tools are not
+    /// listed and calling one says how to get a window, not how to connect to one. With the
+    /// switch on and a window open they are listed.
+    #[test]
+    fn without_the_switch_the_window_only_tools_are_not_offered() {
+        let _serial = crate::serial_sockets_and_children();
+        let names = |live: &mut Live| -> Vec<String> {
+            let (tools, _) = crate::tools::tool_definitions(live, false);
+            tools.iter().filter_map(|t| t["name"].as_str().map(str::to_owned)).collect()
+        };
+        let dir = temp("no-switch-tools");
+        let mut off = live(&dir, || false, None);
+        let listed = names(&mut off);
+        assert!(!listed.iter().any(|n| n == "click" || n == "ui_screenshot"), "{listed:?}");
+        let err = off.call("ui.screenshot", json!({})).unwrap_err();
+        assert!(err.contains("ArtCraft Launcher") && !err.contains("--connect"), "{err}");
+        let _ = std::fs::remove_dir_all(dir);
+
+        let dir = temp("switch-tools");
+        let (port, _seen) = agent_server(TOKEN);
+        publish(&dir, port, TOKEN);
+        let mut on = live(&dir, || true, None);
+        let listed = names(&mut on);
+        assert!(listed.iter().any(|n| n == "click") && listed.iter().any(|n| n == "ui_screenshot"), "{listed:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A session that went without a window stays so, so it stops offering the window-only tools,
+    /// and refuses one with advice for this mode.
+    #[test]
+    fn a_session_that_went_headless_stops_offering_the_window_only_tools() {
+        let dir = temp("went-headless");
+        let mut live = live(&dir, || true, Some(WhenAppClosed::Headless));
+        assert!(!live.has_ui(), "no window and the closed-app choice is to work without one");
+        assert!(live.call("engine.execute", json!({"command": "library.select", "params": {"ids": []}})).is_ok());
+        assert!(!live.has_ui());
+        let err = live.call("ui.inspect", json!({})).unwrap_err();
+        assert!(err.contains("Restart") && !err.contains("--connect") && !err.contains("--control"), "{err}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

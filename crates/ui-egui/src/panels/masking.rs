@@ -1714,6 +1714,7 @@ fn component_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, op: &str, scope: i
     }
 }
 
+/// The brush's Add / Erase, Auto Mask, Pen Pressure and its Size, Feather, Flow and Density sliders.
 fn brush_settings(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     use craft::ui::contract::{Bind, Props as _, Show as _};
 
@@ -1868,16 +1869,19 @@ fn brush_settings(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         check(ui, owner, "brushAutoMask", "Auto Mask", "Paint only areas like the one under the brush", &mut app.ui.brush_auto_mask);
         check(ui, owner, "brushPressure", "Pen Pressure", "A pen's pressure sets the size and flow of the brush", &mut app.ui.brush_pressure);
     });
-    for (id, label, min, max, get) in [
-        ("ui.brushSize", "Size", 1.0, 100.0, (app.ui.brush_size * 400.0) as f64),
-        ("ui.brushFeather", "Feather", 0.0, 100.0, app.ui.brush_feather as f64),
-        ("ui.brushFlow", "Flow", 1.0, 100.0, app.ui.brush_flow as f64),
+    // (double-click resets a slider to `default`: Density to full, the others to their minimum)
+    for (id, label, min, max, default, get) in [
+        ("ui.brushSize", "Size", 1.0, 100.0, 1.0, (app.ui.brush_size * 400.0) as f64),
+        ("ui.brushFeather", "Feather", 0.0, 100.0, 0.0, app.ui.brush_feather as f64),
+        ("ui.brushFlow", "Flow", 1.0, 100.0, 1.0, app.ui.brush_flow as f64),
+        ("ui.brushDensity", "Density", 1.0, 100.0, 100.0, app.ui.brush_density as f64),
     ] {
-        let s = ControlSpec { id, label, section: Section::Light, min, max, default: min, step: 1.0, decimals: 0, track: Track::Plain };
+        let s = ControlSpec { id, label, section: Section::Light, min, max, default, step: 1.0, decimals: 0, track: Track::Plain };
         if let Some(v) = scalar(app, ui, &s, get) {
             match id {
                 "ui.brushSize" => app.ui.brush_size = (v / 400.0) as f32,
                 "ui.brushFeather" => app.ui.brush_feather = v as f32,
+                "ui.brushDensity" => app.ui.brush_density = v as f32,
                 _ => app.ui.brush_flow = v as f32,
             }
         }

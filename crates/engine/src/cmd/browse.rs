@@ -17,7 +17,7 @@ use lightcraft_catalog::{Op, PhotoId, Source};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, bool_or, cmd, str_param};
-use crate::import::{ImportMode, ImportOptions, import_with, is_supported};
+use crate::import::{ImportMode, ImportOptions, import_with};
 use crate::{Browse, LibrarySource, Result, Session};
 
 fn browse(s: &mut Session, p: &Value) -> Result<Value> {
@@ -27,22 +27,14 @@ fn browse(s: &mut Session, p: &Value) -> Result<Value> {
     if !dir.is_dir() {
         return Err(bad(C, format!("{path}: not a folder")));
     }
+    // the folder as the listing below names its files (`.` and `..` taken out as the disk resolves them)
+    let dir = crate::import::browse_path(&dir).map_err(|e| bad(C, format!("{path}: {e}")))?;
     let dir_s = dir.to_string_lossy().trim_end_matches(['/', '\\']).to_string();
     let subfolders = bool_or(p, "subfolders", s.browse.as_ref().is_some_and(|b| b.subfolders));
-    let files: Vec<String> = if subfolders {
-        crate::import::expand(std::slice::from_ref(&dir_s), None)
-    } else {
-        let mut v: Vec<String> = std::fs::read_dir(&dir)
-            .map_err(|e| bad(C, format!("{path}: {e}")))?
-            .flatten()
-            .filter(|e| !crate::walk::is_hidden_entry(e))
-            .map(|e| e.path())
-            .filter(|f| f.is_file() && is_supported(f))
-            .map(|f| f.to_string_lossy().to_string())
-            .collect();
-        v.sort();
-        v
-    };
+    let (mut input, _) = crate::import::ScanInput::new(s, &[]);
+    let files = crate::import::browse_files(&input, &dir.to_string_lossy(), subfolders);
+    s.import_probes = input.take_probes();
+    let files = files.map_err(|e| bad(C, format!("{path}: {e}")))?;
     // looking at a folder never brings its deleted photos back (importing the files does)
     let opts = ImportOptions { mode: ImportMode::Add, local: true, on_deleted: crate::import::OnDeleted::Skip, ..Default::default() };
     let report = import_with(s, &files, &opts)?;

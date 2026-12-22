@@ -689,6 +689,8 @@ fn brush_tool(
         let _ = app.run("develop.endInteraction", json!({}));
     }
     let active = app.session.active_mask;
+    // (`ui.set` takes any number: a stroke at density 0 would paint nothing)
+    let density = app.ui.brush_density.clamp(1.0, 100.0);
     // the stroke goes into the selected mask (or a new one): in its coordinates
     let map = &map.for_mask_id(d, active);
     let long = (map.rect.width().max(map.rect.height())) as f64;
@@ -748,7 +750,7 @@ fn brush_tool(
             r,
             hard: r * (1.0 - (app.ui.brush_feather / 100.0).clamp(0.0, 1.0)),
             flow: (app.ui.brush_flow / 100.0).clamp(0.0, 1.0),
-            density: 1.0,
+            density: density / 100.0,
             per_radius: lightcraft_pipeline::masks::flow_per_radius(d),
             // (an Auto Mask stroke keeps V15's accumulation, as the committed one does)
             by_stroke: lightcraft_pipeline::masks::stroke_feather(d) && !app.ui.brush_auto_mask,
@@ -771,7 +773,7 @@ fn brush_tool(
         let connect = shift && resp.clicked() && pts.len() == 1;
         let _ = app.run(
             "mask.brushStroke",
-            json!({"points": pts, "size": app.ui.brush_size, "feather": app.ui.brush_feather, "flow": app.ui.brush_flow,
+            json!({"points": pts, "size": app.ui.brush_size, "feather": app.ui.brush_feather, "flow": app.ui.brush_flow, "density": density,
                    "erase": erase, "autoMask": app.ui.brush_auto_mask, "pressure": pressure, "connect": connect && live.is_none(),
                    "continue": live.is_some()}),
         );
@@ -794,9 +796,10 @@ fn live_stroke(app: &mut LightcraftApp, ui: &egui::Ui) {
         let _ = app.run("develop.beginInteraction", json!({"label": "Brush"}));
     }
     let erase = app.ui.brush_erase != ui.input(|i| i.modifiers.alt);
+    let density = app.ui.brush_density.clamp(1.0, 100.0);
     let sent = app.run(
         "mask.brushStroke",
-        json!({"points": pts, "size": app.ui.brush_size, "feather": app.ui.brush_feather, "flow": app.ui.brush_flow,
+        json!({"points": pts, "size": app.ui.brush_size, "feather": app.ui.brush_feather, "flow": app.ui.brush_flow, "density": density,
                "erase": erase, "autoMask": app.ui.brush_auto_mask, "pressure": pressure, "continue": !first}),
     );
     // only a stroke that reached the photo is live: else the release would replace the mask's

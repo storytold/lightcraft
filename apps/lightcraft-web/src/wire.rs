@@ -271,7 +271,10 @@ impl ThumbIndex {
         self.entries.drain().map(|(key, _)| key).collect()
     }
     pub fn from_json(bytes: &[u8]) -> ThumbIndex {
-        let mut i: ThumbIndex = serde_json::from_slice(bytes).unwrap_or_default();
+        let mut i: ThumbIndex = serde_json::from_slice(bytes).unwrap_or_else(|e| {
+            log::warn!("thumbnail index is unreadable, starting empty: {e}");
+            ThumbIndex::default()
+        });
         i.total = i.entries.values().map(|e| e.0).sum();
         i
     }

@@ -533,6 +533,8 @@ impl LightcraftApp {
         }
         let msgs: Vec<String> = ended.iter().filter(|b| !b.reported.swap(true, Ordering::Relaxed)).map(|b| Self::build_message(b)).collect();
         if !msgs.is_empty() {
+            // (what the build kept may be the thumbnail of a cell that showed the cloud)
+            self.renderer.retry_online_only(None);
             self.toast(ctx, msgs.join("; "));
         }
     }

@@ -690,16 +690,21 @@ fn render_and_screenshot_pngs_go_through_a_private_folder() {
 }
 
 /// A relative save `path` is made absolute in this process before the desktop checks it, so the check
-/// and the write name the same file whatever the two processes' working directories are.
+/// and the write name the same file whatever the two processes' working directories are (#4157, #5189).
 #[test]
-fn a_relative_save_path_is_checked_as_the_absolute_path_that_is_written() {
+fn a_relative_save_path_is_checked_and_written_as_the_same_absolute_path() {
     struct Rec(Vec<(String, Value)>);
     impl Backend for Rec {
         fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
             self.0.push((method.into(), params.clone()));
             match method {
                 "engine.execute" => Ok(json!({})),
-                _ => Err("stop".into()),
+                "ui.render" | "ui.screenshot" => {
+                    let path = std::path::PathBuf::from(params["path"].as_str().ok_or("no path")?);
+                    crate::write_image(&path, &lightcraft_raster::Rgba8::new(1, 1), 92)?;
+                    Ok(json!({"width": 1, "height": 1}))
+                }
+                _ => Err(format!("unexpected {method}")),
             }
         }
         fn has_ui(&self) -> bool {
@@ -709,12 +714,39 @@ fn a_relative_save_path_is_checked_as_the_absolute_path_that_is_written() {
             "rec".into()
         }
     }
-    let mut b = Rec(Vec::new());
-    let _ = call_tool(&mut b, "render_photo", &json!({"id": 1, "path": "out/x.png"}));
-    let checked = b.0.iter().find(|(m, p)| m == "engine.execute" && p["command"] == "export.checkTarget").expect("the target was checked");
-    let path = checked.1["params"]["path"].as_str().unwrap();
-    assert!(std::path::Path::new(path).is_absolute(), "{path}");
-    assert!(path.ends_with("x.png"));
+    /// Removes the folder the test made in the working directory, even when an assertion fails.
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    for (tool, id) in [("render_photo", Some(1)), ("screenshot", None)] {
+        let dir = format!("lightcraft-mcp-save-test-{}-{tool}", std::process::id());
+        std::fs::create_dir_all(&dir).unwrap();
+        let _cleanup = Cleanup(dir.clone().into());
+        let rel = format!("{dir}/x.png");
+        let mut args = json!({"path": rel});
+        if let Some(id) = id {
+            args["id"] = json!(id);
+        }
+        let mut b = Rec(Vec::new());
+        let r = call_tool(&mut b, tool, &args);
+        assert!(!r.is_error, "{tool}: {r:?}");
+        let checked =
+            b.0.iter()
+                .find(|(m, p)| m == "engine.execute" && p["command"] == "export.checkTarget")
+                .unwrap_or_else(|| panic!("{tool}: the target was checked"));
+        let checked = checked.1["params"]["path"].as_str().unwrap();
+        assert!(std::path::Path::new(checked).is_absolute(), "{tool}: {checked}");
+        assert_eq!(r.structured.as_ref().and_then(|s| s["path"].as_str()), Some(checked), "{tool}: {r:?}");
+        assert!(std::path::Path::new(checked).is_file(), "{tool}: nothing written at {checked}");
+        assert_eq!(
+            std::path::Path::new(checked),
+            std::path::absolute(&rel).unwrap(),
+            "{tool}: not resolved against this process's working directory"
+        );
+    }
 }
 
 /// Issue #4496: the Gemini API takes only string `enum`s in a tool's parameters and refuses the whole tool list
