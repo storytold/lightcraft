@@ -405,6 +405,7 @@ impl Session {
             let fingerprint = look.as_deref().and_then(crate::profile_refs::kept_fingerprint).filter(|_| p.settings.pointer("/profile/id").is_none());
             if let Some(look) = look.and_then(serde_json::Value::as_object_mut) {
                 look.remove(crate::profile_refs::FINGERPRINT);
+                look.remove(crate::profile_refs::PROVISIONAL);
             }
             ((p.name.clone(), p.group.clone(), settings), fingerprint)
         };
