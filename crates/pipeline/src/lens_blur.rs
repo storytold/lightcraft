@@ -419,8 +419,9 @@ pub fn needs_image(plan: &crate::Plan<'_>) -> bool {
 /// in output pixels, the normalized highlight boost, and the output window's pixel origin.
 /// A radius below half a pixel emits no pass. Returns `false` if preparation needs the rendered
 /// image or the callback fails, or if the global blur has a bokeh shape other than a circle (the
-/// device blurs circles only: the caller replays [`apply_with`] on the CPU, before any pass has run). Some passes may already have run, so the caller must discard
-/// their results and replay [`apply_with`] from the original image.
+/// device blurs circles only: the caller replays [`apply_with`] on the CPU, before any pass has
+/// run). Some passes may already have run, so the caller must discard their results and replay
+/// [`apply_with`] from the original image.
 pub fn for_each_blur(plan: &crate::Plan<'_>, mut pass: impl FnMut(&[f32], f32, f32, (usize, usize)) -> bool) -> bool {
     let passes = BlurPasses {
         s: &plan.settings,
