@@ -59,6 +59,10 @@ pub type OpenModelFolderFn = std::sync::Arc<dyn Fn(&str) -> Result<(), String> +
 /// not known).
 pub type ScreenProfileFn = Box<dyn FnMut() -> Option<Vec<u8>>>;
 
+/// Told when the work that should keep the machine awake changes: `Some(reason)` while a job the person started runs
+/// (the reason names it), `None` once nothing needs it. Answers whether the host now does what was asked. Called on a
+/// change, and again (not on every frame) while the answer is `false`, always from the UI thread.
+pub type KeepAwakeFn = Box<dyn FnMut(Option<&str>) -> bool>;
 /// Whether the system asks for reduced motion (`None`: not known).
 pub type SystemReduceMotionFn = Box<dyn FnMut() -> Option<bool>>;
 
@@ -166,4 +170,6 @@ pub struct Services {
     pub restore_library: Option<HostAction>,
     /// The system appearance for Appearance Mode ▸ Auto, ahead of egui's own report.
     pub system_theme: Option<SystemThemeFn>,
+    /// Keep the system from sleeping or throttling the app while a long job runs (macOS App Nap and idle sleep).
+    pub keep_awake: Option<KeepAwakeFn>,
 }

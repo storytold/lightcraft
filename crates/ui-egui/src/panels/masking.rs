@@ -64,6 +64,7 @@ pub const LOCAL: &[ControlSpec] = &[
     spec("clarity", "Clarity", -100.0, 100.0, 1.0, 0, Track::Centered),
     spec("dehaze", "Dehaze", -100.0, 100.0, 1.0, 0, Track::Centered),
     spec("hue", "Hue", -100.0, 100.0, 1.0, 0, Track::Rainbow),
+    // data: the track shows the saturation the slider gives
     spec("saturation", "Saturation", -100.0, 100.0, 1.0, 0, Track::Gradient { from: "#7a7a7a", to: "#e04a3a" }),
     spec("sharpness", "Sharpness", -100.0, 100.0, 1.0, 0, Track::Centered),
     spec("noise", "Noise", -100.0, 100.0, 1.0, 0, Track::Centered),
@@ -849,6 +850,7 @@ mod mask_local_track {
     use egui::{Color32, CornerRadius, Rect, Response, Vec2, pos2};
     use lightcraft_develop::Track;
     pub(super) fn face(track: Track) -> Option<craft::ui::value_drag::TrackFace<'static>> {
+        // data: a track shows the colours its slider produces, the same in every theme
         let stops = match track {
             Track::Temp => vec!["#193961", "#47566a", "#60666d", "#70705b", "#737339", "#75742a"],
             Track::Tint => vec!["#246123", "#2c552c", "#394739", "#4a3d4c", "#6b336b", "#872c87"],
@@ -1379,6 +1381,7 @@ fn range_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, comp: usize, shape
                     pos2(rect.left() + (a + 1.0 / n as f32) * w + 0.5, rect.bottom() - 4.0),
                 );
                 let g = (a * 255.0) as u8;
+                // data: the luminance the range selects
                 p.rect_filled(r, 0.0, egui::Color32::from_gray(g));
             }
             let x = |v: f64| rect.left() + v.clamp(0.0, 1.0) as f32 * w;
@@ -1389,8 +1392,8 @@ fn range_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, comp: usize, shape
                 egui::StrokeKind::Middle,
             );
             for v in [lo, hi] {
-                p.circle_filled(pos2(x(v), rect.center().y), 5.0, egui::Color32::WHITE);
-                p.circle_stroke(pos2(x(v), rect.center().y), 5.0, Stroke::new(1.0, egui::Color32::from_gray(40)));
+                p.circle_filled(pos2(x(v), rect.center().y), 5.0, t.photo_mark);
+                p.circle_stroke(pos2(x(v), rect.center().y), 5.0, Stroke::new(1.0, t.photo_shade));
             }
             // Choose at the press position, then keep that handle for the entire drag. Testing
             // proximity on every frame can move the opposite endpoint after a fast/crossing drag.

@@ -383,26 +383,20 @@ pub fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, list: &Unnamed, i: usize
         p.image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
     }
     if selected {
-        p.rect_filled(r, 3.0, Color32::from_rgba_unmultiplied(70, 130, 255, 55));
-        p.rect_stroke(r, 3.0, Stroke::new(2.0, Color32::from_rgb(110, 160, 255)), StrokeKind::Inside);
+        p.rect_filled(r, 3.0, t.photo_accent_fill.gamma_multiply_u8(55));
+        p.rect_stroke(r, 3.0, Stroke::new(2.0, t.photo_accent), StrokeKind::Inside);
         // a check at the top left
         let c = pos2(r.left() + 13.0, r.top() + 13.0);
-        p.circle_filled(c, 9.0, Color32::from_rgb(70, 130, 255));
-        p.line_segment([pos2(c.x - 4.0, c.y), pos2(c.x - 1.0, c.y + 3.5)], Stroke::new(1.8, Color32::WHITE));
-        p.line_segment([pos2(c.x - 1.0, c.y + 3.5), pos2(c.x + 4.5, c.y - 3.5)], Stroke::new(1.8, Color32::WHITE));
+        p.circle_filled(c, 9.0, t.photo_accent_fill);
+        p.line_segment([pos2(c.x - 4.0, c.y), pos2(c.x - 1.0, c.y + 3.5)], Stroke::new(1.8, t.photo_mark));
+        p.line_segment([pos2(c.x - 1.0, c.y + 3.5), pos2(c.x + 4.5, c.y - 3.5)], Stroke::new(1.8, t.photo_mark));
     } else if hovered {
-        p.rect_stroke(r, 3.0, Stroke::new(1.0, Color32::WHITE), StrokeKind::Inside);
+        p.rect_stroke(r, 3.0, Stroke::new(1.0, t.photo_mark), StrokeKind::Inside);
     }
     if let Some(name) = &f.suggestion {
-        p.rect_filled(strip, 0.0, Color32::from_black_alpha(165));
+        p.rect_filled(strip, 0.0, t.shade(165));
         let label = super::people::fit(p, name, Tokens::role(ui, TypeRole::Caption), r.width() - 18.0);
-        p.text(
-            pos2(r.left() + 5.0, strip.center().y),
-            Align2::LEFT_CENTER,
-            format!("{label}?"),
-            Tokens::role(ui, TypeRole::Caption),
-            Color32::from_gray(225),
-        );
+        p.text(pos2(r.left() + 5.0, strip.center().y), Align2::LEFT_CENTER, format!("{label}?"), Tokens::role(ui, TypeRole::Caption), t.photo_text);
     }
     if let (Some(a), Some(who)) = (&accept, &f.suggestion)
         && a.clicked()

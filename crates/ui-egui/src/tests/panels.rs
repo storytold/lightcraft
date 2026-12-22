@@ -2916,7 +2916,7 @@ fn the_selection_bar_spans_the_row() {
     assert!((bar.width() - all.width()).abs() < 1.0, "the bar {bar:?} is as wide as the other rows {all:?}");
 }
 
-/// Select All in the loupe: every filmstrip cell of a selected photo is drawn selected, not just
+/// Select All in the loupe: every filmstrip cell of a selected photo is marked selected, not just
 /// the active one (issue #298).
 #[test]
 fn filmstrip_marks_every_selected_photo() {
@@ -2929,6 +2929,7 @@ fn filmstrip_marks_every_selected_photo() {
     let t = crate::theme::Tokens::get(&h.view.ctx);
     let ids = h.app.session.visible_cloned();
     assert!(ids.len() > 3 && h.app.session.selection.ids.len() == ids.len());
+    let shapes = h.view.painted_shapes();
     let mut checked = 0;
     for id in ids.iter().filter(|id| **id != active) {
         let Some(r) = h.app.widgets.iter().find(|(w, _)| *w == format!("film:{}", id.0)).map(|(_, r)| *r) else { continue };
@@ -2936,9 +2937,12 @@ fn filmstrip_marks_every_selected_photo() {
         if r.max.x > 1400.0 - RIGHT_WIDTH.default - 48.0 {
             continue;
         }
-        // a pixel in the cell's left margin at mid height, clear of the name text and the thumbnail
+        let ringed =
+            shapes.iter().any(|s| matches!(s, egui::epaint::Shape::Rect(rs) if rs.stroke.color == t.ring_selected && r.contains_rect(rs.rect)));
+        assert!(ringed, "film cell of selected photo {} is ringed", id.0);
+        // a pixel in the cell's left margin at mid height, clear of the name text, the thumbnail and its ring
         let (x, y) = ((r.min.x + 4.0) as usize, r.center().y as usize);
-        assert_eq!(img[(x, y)], t.cell_selected, "film cell of selected photo {} is drawn selected", id.0);
+        assert_ne!(img[(x, y)], t.cell_selected, "film cell of selected photo {} has no selected fill", id.0);
         checked += 1;
     }
     assert!(checked >= 3, "checked {checked} cells");

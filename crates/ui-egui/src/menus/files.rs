@@ -326,12 +326,25 @@ fn edit_in_inner(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value, photoc
         app.toast(ctx, crate::i18n::tr_format!("Couldn't open the editor: {e}", e = e));
         return Ok(r);
     }
+    // (a copy can be in the library without being stacked: that is not reported as done, #5982)
+    let stacked = r["stacked"] != false;
     match copies.as_slice() {
         [(path, _)] => {
             let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            app.toast(ctx, crate::i18n::tr_format!("{name} opened for editing; it is stacked with the original", name = name));
+            if stacked {
+                app.toast(ctx, crate::i18n::tr_format!("{name} opened for editing; it is stacked with the original", name = name));
+            } else {
+                app.toast_error(
+                    ctx,
+                    crate::i18n::tr_format!("{name} opened for editing, but it could not be stacked with the original", name = name),
+                );
+            }
         }
-        _ => app.toast(ctx, crate::i18n::tr_format!("{n} photos opened for editing; each is stacked with its original", n = copies.len())),
+        _ if stacked => app.toast(ctx, crate::i18n::tr_format!("{n} photos opened for editing; each is stacked with its original", n = copies.len())),
+        _ => app.toast_error(
+            ctx,
+            crate::i18n::tr_format!("{n} photos opened for editing, but not all are stacked with their originals", n = copies.len()),
+        ),
     }
     Ok(r)
 }

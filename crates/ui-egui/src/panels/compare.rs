@@ -402,7 +402,7 @@ fn photo_tile(
         p.rect_filled(img.intersect(img_area), 0.0, t.skeleton);
     }
     if photo.flag == Flag::Reject {
-        p.rect_filled(display, 0.0, Color32::from_black_alpha(110));
+        p.rect_filled(display, 0.0, t.shade(110));
     }
     let grid = app.ui.view == ViewMode::Survey && app.ui.composition_grid;
     super::detail::composition_grid(&p, &t, grid.then_some(display));
@@ -767,8 +767,8 @@ fn show_survey(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 xr,
                 super::detail::host::Target::new(crate::i18n::tr("Remove from survey")).tooltip(crate::i18n::tr("Remove from survey")),
             );
-            ui.painter().circle_filled(xr.center(), 10.0, Color32::from_black_alpha(if xresp.hovered() { 230 } else { 160 }));
-            paint(ui.painter(), xr.shrink(4.0), Icon::Close, t.text);
+            ui.painter().circle_filled(xr.center(), 10.0, t.shade(if xresp.hovered() { 230 } else { 160 }));
+            paint(ui.painter(), xr.shrink(4.0), Icon::Close, t.photo_text);
             if xresp.clicked() {
                 let _ = app.run("library.select", json!({"ids": [id.0], "mode": "toggle"}));
             }
