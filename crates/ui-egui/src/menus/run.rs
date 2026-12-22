@@ -2800,14 +2800,24 @@ pub(crate) fn find_missing_for_control(app: &mut LightcraftApp, folder: String, 
     }
 }
 
-/// The `photo.locate` command.
+/// The `photo.locate` command: `{id?, path?}`, the active photo without `id`.
 fn photo_locate_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
-    let Some(id) = app.session.active() else { return Err("no photo selected".into()) };
+    // the photo whose menu was used may be another than the active one
+    let id = match p.get("id") {
+        None | Some(Value::Null) => app.session.active().ok_or("no photo selected")?,
+        Some(v) => lightcraft_catalog::PhotoId(v.as_u64().ok_or("photo.locate: `id` must be a photo id")?),
+    };
+    if app.session.catalog.photo(id).is_none() {
+        return Err(format!("photo.locate: no photo {}", id.0));
+    }
     let path = match p.get("path").and_then(Value::as_str) {
         Some(x) => Some(x.to_string()),
         None => {
             let req = PickRequest::file(crate::i18n::tr("Locate Missing File…"), crate::i18n::tr("Photos"), lightcraft_engine::import::EXTENSIONS);
-            match crate::pick::ask(app, "photo.locate", p, "path", req, |s| s.pick_files.as_mut().map(|f| f())) {
+            // a dialog answered later relinks the photo it was opened for, whichever is active by then
+            let mut asked = p.as_object().cloned().unwrap_or_default();
+            asked.insert("id".to_string(), json!(id.0));
+            match crate::pick::ask(app, "photo.locate", &Value::Object(asked), "path", req, |s| s.pick_files.as_mut().map(|f| f())) {
                 Picked::Now(v) => v.into_iter().next(),
                 Picked::Later | Picked::Unavailable | Picked::Failed(_) => None,
             }
