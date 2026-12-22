@@ -10,6 +10,17 @@ use lightcraft_ui_egui::{LightcraftApp, Services};
 
 #[test]
 fn shutdown_leaves_no_render_worker_running() {
+    // Start with an empty window while the process-wide photo GPU is still cold.
+    {
+        let services = Services { png: None, ..Default::default() };
+        let mut empty = Headless::new(LightcraftApp::new(lightcraft_engine::Session::new(), services), [1200.0, 760.0], 1.0);
+        empty.step();
+        if lightcraft_engine::gpu::enabled() {
+            assert!(lightcraft_engine::gpu::wait_warm_up(Duration::ZERO), "an empty first frame must not start GPU warm-up");
+            assert!(!lightcraft_engine::gpu::ready(), "the photo GPU must still be uninitialized");
+        }
+    }
+
     let services = Services { png: None, ..Default::default() };
     let mut h = Headless::new(LightcraftApp::new(lightcraft_engine::Session::with_demo(), services), [1200.0, 760.0], 1.0);
     // frames until the grid's thumbnails are being rendered on the workers

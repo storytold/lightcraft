@@ -506,8 +506,7 @@ pub fn specs() -> Vec<CommandSpec> {
             if let Some(on) = p.get("enabled").and_then(Value::as_bool) {
                 lightcraft_gpu::set_enabled(on);
             }
-            // the UI applies the setting on its first frame: it must not wait seconds for the
-            // device there (issue #136; `warm_up` creates it off the UI thread)
+            // `warm_up` creates the device in the background for a caller that cannot wait (issue #136).
             if p.get("wait").and_then(Value::as_bool) == Some(false) && !lightcraft_gpu::ready() {
                 // off (preference, environment): known at once, and asking the adapter would
                 // create the device; on: still being created, so nothing is known yet
