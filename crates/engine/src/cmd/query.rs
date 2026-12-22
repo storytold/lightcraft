@@ -100,6 +100,16 @@ fn album_json(a: &Album, all: &[Album], counts: &HashMap<AlbumId, usize>, cat: &
     v
 }
 
+/// Adds `missing: true` to a reported profile setting (`{id, amount, …}`) whose profile can't be rendered with
+/// ([`Session::profile_is_missing`]), so a script can tell it from a profile that applies.
+fn mark_missing_profile(s: &Session, profile: Option<&mut Value>) {
+    if let Some(o) = profile.and_then(Value::as_object_mut)
+        && o.get("id").and_then(Value::as_str).is_some_and(|id| s.profile_is_missing(id))
+    {
+        o.insert("missing".into(), json!(true));
+    }
+}
+
 /// The photo a query is about: `id` when given (which must be in the library), else the active one.
 fn photo_arg(s: &Session, p: &Value, c: &str) -> crate::Result<PhotoId> {
     match super::photo_id(p, c)? {
@@ -109,7 +119,7 @@ fn photo_arg(s: &Session, p: &Value, c: &str) -> crate::Result<PhotoId> {
     }
 }
 
-/// What the scope queries (`photo.vectorscope`, `photo.waveform`) are asked for.
+/// What the scope queries are asked for.
 struct ScopeQuery {
     area: Option<crate::scope::ScopeArea>,
     /// The sRGB render they measure, its long edge `size` (64..=2048, 512 unless given).
@@ -144,14 +154,8 @@ fn scope_space_arg(p: &Value, cmd: &str) -> crate::Result<lightcraft_pipeline::O
     }
 }
 
-enum ScopeInput {
-    InMemory,
-    AllowDecode,
-}
-
 /// Read a scope query's `id`, `size`, `at`, `cells` and `space` and render the photo for it.
-fn scope_query(s: &mut Session, p: &Value, cmd: &str, input: ScopeInput) -> crate::Result<ScopeQuery> {
-    use crate::media::SourceRef;
+fn scope_query(s: &mut Session, p: &Value, cmd: &str) -> crate::Result<ScopeQuery> {
     if !p.is_object() {
         return Err(bad(cmd, "parameters must be an object"));
     }
@@ -182,9 +186,6 @@ fn scope_query(s: &mut Session, p: &Value, cmd: &str, input: ScopeInput) -> crat
     // (not through `render_now`, which also records what the decode learned in the catalog: a
     // read changes nothing, and keeps the decoded file only when that leaves nothing unlearned)
     let job = s.render_job(id, size, size, false, true).ok_or_else(|| bad(cmd, "no such photo"))?.with_space(space);
-    if matches!(input, ScopeInput::InMemory) && !matches!(&job.source, SourceRef::Demo { .. } | SourceRef::Loaded(_) | SourceRef::Fit { .. }) {
-        return Err(bad(cmd, "the requested preview is not decoded in memory"));
-    }
     let result = job.run();
     s.cache_source_read_only(&result);
     let rendered = result.rendered.map_err(|e| bad(cmd, e))?;
@@ -196,7 +197,7 @@ fn lab_histogram(s: &mut Session, p: &Value) -> crate::Result<Value> {
     if let Some(key) = ["area", "at", "cells"].into_iter().find(|key| p.get(key).is_some_and(|v| !v.is_null())) {
         return Err(bad(CMD, format!("`{key}` is not a parameter of this command")));
     }
-    let ScopeQuery { image, space, .. } = scope_query(s, p, CMD, ScopeInput::InMemory)?;
+    let ScopeQuery { image, space, .. } = scope_query(s, p, CMD)?;
     let h = lightcraft_raster::scope::LabHistogram::of(&image, &space.scope_space());
     Ok(json!({"space":space.id(),"white":"D65","total":h.total,"l":&h.l[..],"a":&h.a[..],"b":&h.b[..]}))
 }
@@ -205,7 +206,7 @@ fn lab_histogram(s: &mut Session, p: &Value) -> crate::Result<Value> {
 fn vectorscope(s: &mut Session, p: &Value) -> crate::Result<Value> {
     use lightcraft_raster::scope::{SkinTones, Vectorscope, chroma_in, hue_degrees};
     const CMD: &str = "photo.vectorscope";
-    let query = scope_query(s, p, CMD, ScopeInput::AllowDecode)?;
+    let query = scope_query(s, p, CMD)?;
     let ScopeQuery { ref image, area, at, cells, space } = query;
     let scope_space = space.scope_space();
     let crop = area.map(|a| a.crop(image));
@@ -254,7 +255,7 @@ fn vectorscope(s: &mut Session, p: &Value) -> crate::Result<Value> {
 fn waveform(s: &mut Session, p: &Value) -> crate::Result<Value> {
     use lightcraft_raster::scope::{Waveform, luma_in};
     const CMD: &str = "photo.waveform";
-    let query = scope_query(s, p, CMD, ScopeInput::AllowDecode)?;
+    let query = scope_query(s, p, CMD)?;
     let ScopeQuery { ref image, area, at, cells, space } = query;
     let scope_space = space.scope_space();
     let crop = area.map(|a| a.crop(image));
@@ -404,7 +405,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Lab Histogram",
             [],
             None,
-            "{id?, size?: 512, space?: \"srgb\"} → {space, white, total, l, a, b}. Sample a demo or an edited preview already decoded in memory. Uses the chosen scope space, converted to sRGB as in Pixel Values. CIE Lab with D65 white. Without the window's soft proofing or hidden color grading wheels, which the Edit panel's Lab histogram applies. Counts at integer values of L* (0 to 100) and a*, b* (−128 to 127, neutral at index 128).",
+            "{id?, size?: 512, space?: \"srgb\"} → {space, white, total, l, a, b}. Sample a render of the photo with its stored edits, decoding the file when needed. Uses the chosen scope space, converted to sRGB as in Pixel Values. CIE Lab with D65 white. Without the window's soft proofing or hidden color grading wheels, which the Edit panel's Lab histogram applies. Counts at integer values of L* (0 to 100) and a*, b* (−128 to 127, neutral at index 128).",
             always,
             lab_histogram
         ),
@@ -423,10 +424,11 @@ pub fn specs() -> Vec<CommandSpec> {
             let counts = lightcraft_catalog::tally::AlbumTally::of(&s.catalog);
             Ok(Value::Array(all.iter().filter(|a| a.parent.is_none()).map(|a| album_json(a, &all, counts.counts(), &s.catalog, 0)).collect()))
         }),
-        cmd!(read "photo.inspect", "Inspect Photo", [], None, "{id?}", always, |s, p| {
+        cmd!(read "photo.inspect", "Inspect Photo", [], None, "{id?} → the photo, its albums, history and stack; `develop.profile.missing: true` as in develop.get", always, |s, p| {
             let id = photo_arg(s, p, "photo.inspect")?;
             let ph = s.catalog.photo(id).ok_or_else(|| bad("photo.inspect", "no such photo"))?;
             let mut v = serde_json::to_value(ph.as_ref()).unwrap_or_default();
+            mark_missing_profile(s, v.pointer_mut("/develop/profile"));
             v["albums"] = json!(s.catalog.albums_of(id).iter().map(|a| a.0).collect::<Vec<_>>());
             v["history"] = json!(ph.history.iter().map(|h| h.label.clone()).collect::<Vec<_>>());
             if let Some(st) = s.catalog.stack_of(id) {
@@ -439,7 +441,7 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             Ok(v)
         }),
-        cmd!(read "develop.get", "Get Develop Settings", [], None, "{id?} → the photo's develop settings; `process` is the rendering process they are interpreted by (see develop.updateProcess)", always, |s, p| {
+        cmd!(read "develop.get", "Get Develop Settings", [], None, "{id?} → the photo's develop settings; `process` is the rendering process they are interpreted by (see develop.updateProcess); `profile.missing: true` when the profile it names can't be rendered with (deleted, or its file missing or damaged): the photo renders without it", always, |s, p| {
             let id = photo_arg(s, p, "develop.get")?;
             Ok(s.develop_of(id)
                 .map(|d| {
@@ -448,6 +450,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     if let Some(o) = v.as_object_mut() {
                         o.insert("process".into(), json!(d.process));
                     }
+                    mark_missing_profile(s, v.pointer_mut("/profile"));
                     v
                 })
                 .unwrap_or(Value::Null))
@@ -530,7 +533,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "lastFallback": lightcraft_gpu::last_fallback(),
             }))
         }),
-        cmd!(read "library.memory", "Memory Usage", [], None, "{} — bytes held by each cache (decoded sources, rendered previews, GPU buffers; heap when instrumented)", always, |s, _| {
+        cmd!(read "library.memory", "Memory Usage", [], None, "{} — bytes held by each cache (decoded sources, rendered previews, GPU buffers; heap when instrumented), and the catalog's photo records beside them", always, |s, _| {
             Ok(serde_json::to_value(s.memory_report()).unwrap_or_default())
         }),
         cmd!(query "app.memoryBudget", "Memory Budget", [], None, "{mb?: number} — the process's memory budget shared by the caches, in MB; returns the memory report. Missing: report only. 0: automatic, a quarter of RAM or of the cgroup memory limit, at most 1536 MB (under a small limit it can be below 64 MB). 64..1048576: that many MB", always, |s, p| {

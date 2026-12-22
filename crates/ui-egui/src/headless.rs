@@ -12,6 +12,7 @@
 //!   draws the app's UI into a shadow context from `logic`, which keeps ticking when the window
 //!   is occluded.
 
+use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
@@ -267,6 +268,14 @@ impl HeadlessView {
 
     /// Rasterize the last frame. `extra` textures (by id) take precedence over the context's own.
     pub fn paint(&self, extra: &HashMap<TextureId, CpuTexture>) -> ColorImage {
+        self.paint_with_textures(|_| extra)
+    }
+
+    /// Collect extra textures from the tessellated frame just before rasterizing it.
+    pub(crate) fn paint_with_textures<T: Borrow<HashMap<TextureId, CpuTexture>>>(
+        &self,
+        extra: impl FnOnce(&[egui::ClippedPrimitive]) -> T,
+    ) -> ColorImage {
         if viewport_pixels([self.size[0] as f32, self.size[1] as f32], 1.0).is_err()
             || !self.pixels_per_point.is_finite()
             || self.pixels_per_point <= 0.0
@@ -274,7 +283,8 @@ impl HeadlessView {
             return ColorImage::new([0, 0], Vec::new());
         }
         let prims = self.ctx.tessellate(self.shapes.clone(), self.pixels_per_point);
-        softpaint::paint(&prims, &Layered { over: extra, base: &self.textures }, self.size_px(), self.pixels_per_point, CLEAR)
+        let extra = extra(&prims);
+        softpaint::paint(&prims, &Layered { over: extra.borrow(), base: &self.textures }, self.size_px(), self.pixels_per_point, CLEAR)
     }
 }
 
@@ -307,6 +317,9 @@ pub struct Headless {
     /// create a prompt after the host input was already filtered for the previous frame.
     #[cfg(test)]
     after_raw_input_hook: Option<Box<dyn FnMut(&mut LightcraftApp)>>,
+    /// Test-only: the next frame carries the window's close request ([`Self::request_close`]).
+    #[cfg(test)]
+    close_next: bool,
 }
 
 /// How much longer this crate's own tests wait for [`Headless::settle`] and
@@ -361,6 +374,7 @@ impl Headless {
         let (tx, rx) = std::sync::mpsc::channel();
         let mut app = app.with_control(rx);
         app.headless_host = true;
+        app.renderer.host_mirrors_textures = true;
         let view = HeadlessView::new();
         app.install_framework(&view.ctx);
         Headless {
@@ -380,6 +394,8 @@ impl Headless {
             last_cursor: egui::CursorIcon::Default,
             #[cfg(test)]
             after_raw_input_hook: None,
+            #[cfg(test)]
+            close_next: false,
         }
     }
 
@@ -389,6 +405,13 @@ impl Headless {
     #[cfg(test)]
     pub(crate) fn set_after_raw_input_hook(&mut self, hook: impl FnMut(&mut LightcraftApp) + 'static) {
         self.after_raw_input_hook = Some(Box::new(hook));
+    }
+
+    /// The next frame carries the window's close request, as the close button (or the host's Quit)
+    /// sends it.
+    #[cfg(test)]
+    pub(crate) fn request_close(&mut self) {
+        self.close_next = true;
     }
 
     pub fn frames(&self) -> u64 {
@@ -426,12 +449,17 @@ impl Headless {
         self.app.install_framework(&self.view.ctx);
         self.app.raw_input_hook(&self.view.ctx, &mut raw);
         #[cfg(test)]
+        if std::mem::take(&mut self.close_next) {
+            raw.viewports.entry(ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+        }
+        #[cfg(test)]
         if let Some(mut hook) = self.after_raw_input_hook.take() {
             hook(&mut self.app);
         }
         let app = &mut self.app;
         let mut cursor = egui::CursorIcon::Default;
         let commands = self.view.run(raw, |ui| {
+            crate::panels::left::reset_local_listing_pending(ui.ctx());
             app.logic(ui.ctx());
             app.ui(ui);
             cursor = ui.ctx().output(|output| output.cursor_icon);
@@ -457,9 +485,11 @@ impl Headless {
                     self.window_commands.push(c);
                 }
                 // recorded, not carried out: the simulated pointer moves only when a test moves it
-                ViewportCommand::Minimized(_) | ViewportCommand::StartDrag | ViewportCommand::CursorPosition(_) | ViewportCommand::CursorGrab(_) => {
-                    self.window_commands.push(c)
-                }
+                ViewportCommand::CancelClose
+                | ViewportCommand::Minimized(_)
+                | ViewportCommand::StartDrag
+                | ViewportCommand::CursorPosition(_)
+                | ViewportCommand::CursorGrab(_) => self.window_commands.push(c),
                 _ => {}
             }
         }
@@ -471,9 +501,11 @@ impl Headless {
         self.app.renderer.in_flight() > 0
             || self.app.renderer.measuring_scopes()
             || crate::panels::left::fs_cached_running(&self.view.ctx) > 0
+            || crate::panels::left::local_listing_pending(&self.view.ctx)
             || self.app.caches.album_recount_running()
             || self.app.caches.timeline_pending
             || self.app.merge.busy()
+            || self.app.caches.count_running(&self.view.ctx)
             || self.app.scan.is_some()
             || self.app.sync.is_some()
             || self.app.sync_run.is_some()
@@ -485,6 +517,7 @@ impl Headless {
             || self.app.survey_motion.moving(self.time)
             || !self.app.tasks.is_empty()
             || !self.app.synthetic.is_empty()
+            || !self.app.after_folder_shortcut.is_empty()
             || !self.app.pending_gestures.is_empty()
             || !self.events.is_empty()
     }
@@ -608,7 +641,7 @@ impl Headless {
         };
         // let injected input (clicks, keys, drags) play out before the next request
         let t1 = Instant::now();
-        while (!self.app.synthetic.is_empty() || !self.events.is_empty()) && t1.elapsed() < timeout {
+        while (!self.app.synthetic.is_empty() || !self.app.after_folder_shortcut.is_empty() || !self.events.is_empty()) && t1.elapsed() < timeout {
             self.step();
         }
         self.step();

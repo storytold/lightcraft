@@ -69,7 +69,7 @@ use lens_blur::lens_blur;
 use mixer::mixer;
 pub(crate) use mixer::{MIXER_ADJUST, MIXER_GROUPS, MIXER_TABS, drop_hidden_mixer_tool};
 pub use sliders::{apply_slider_out, sub_title};
-pub(crate) use sliders::{control, control_override, reload_preview_only};
+pub(crate) use sliders::{control, control_override, end_hidden_drag, reload_preview_only};
 use sliders::{hdr_row, header_buttons, profile_menu, quick_develop, reset_tip, section};
 
 /// The source-info gate and existing merge command stay at the original photo's row.
@@ -122,7 +122,7 @@ fn optics_checkboxes(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, d:
         // Only a successfully enabled target may enter the existing deferred lookup path.
         if ok && lp {
             let without = crate::lens_db::to_look_up(&app.session, id);
-            app.ui.lens_lookup_ids.extend(without);
+            app.ui.lens_lookup_queue(app.session.library_generation()).extend(without);
         }
     }
     lp
@@ -294,6 +294,22 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             let _ = app.run("develop.hdr", json!({"enabled": !d.hdr.enabled}));
         }
         reset_clicked = clicks.reset;
+        // Auto Fix (#4856) on a row of its own: one more header button would push Reset onto a second row.
+        // The wand and a wider button make it the panel's one-click start, not one more toggle.
+        ui.add_space(6.0);
+        if crate::button::Button::new("Auto Fix")
+            .icon(Icon::Wand)
+            .small()
+            .widget("button:fix")
+            .tooltip("Correct light and colour cast in one step")
+            .show(ui)
+            .clicked()
+        {
+            // (a second one while the first runs is refused: say so, as the white balance picker does)
+            if let Err(e) = app.run("develop.autoFix", json!({})) {
+                app.toast(ui.ctx(), e);
+            }
+        }
     });
     if let Some(why) = &preview_only {
         let reload =
@@ -327,14 +343,13 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     egui::Frame::NONE.inner_margin(panel_margin(gap.section, gap.section)).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(crate::i18n::tr("Profile")).font(Tokens::role(ui, TypeRole::Body)).color(t.text_dim));
-            let name = app.session.profile_info(&d.profile.id).map(|(name, _)| name).unwrap_or("Color");
             // a long name is cut short before Browse Profiles: a wider row would widen the whole panel's
             // content, and the sliders below would run past its edge
             let max = ui.available_width() - 28.0 - ui.spacing().item_spacing.x;
             let r = crate::widgets::dropdown_within(
                 ui,
                 "profile",
-                crate::i18n::profile_label(&d.profile.id, name),
+                super::profiles::applied_profile_label(app, &d.profile.id),
                 Tokens::role(ui, TypeRole::Body),
                 t.text_label,
                 max,
@@ -369,10 +384,12 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         });
     });
     let local_tone = app.session.source_info(id).local_tone.is_some();
-    if d.profile.id != "lc.color" {
+    if super::profiles::shows_profile_amount(app, &d.profile.id) {
         control(app, ui, &d, "profile.amount", true);
         // the check box below belongs to the same group
         ui.add_space(if local_tone { gap.row } else { gap.section });
+    } else {
+        end_hidden_drag(app, "profile.amount");
     }
     // a raw carrying its own local tone mapping (Apple ProRAW's gain table map): off renders it as
     // Lightroom Classic does, on as the camera does
