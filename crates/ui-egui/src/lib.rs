@@ -184,6 +184,9 @@ pub struct LightcraftApp {
     pub text_focus: bool,
     /// The host is [`headless::Headless`] (it answers viewport screenshot commands itself).
     pub headless_host: bool,
+    /// The last confirmed desktop visibility was hidden and its cold caches were released.
+    #[cfg(not(target_arch = "wasm32"))]
+    reclaimed_while_hidden: bool,
     /// Warnings to show one at a time, each under its own heading (damaged settings files, an
     /// upgraded library…, issues #103 and #5658).
     pub notices: Vec<panels::notices::Notice>,

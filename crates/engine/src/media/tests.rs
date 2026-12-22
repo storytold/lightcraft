@@ -1,5 +1,36 @@
 use super::*;
 
+#[test]
+fn releasing_cold_sources_keeps_the_pinned_and_in_use_photos() {
+    let mut media = MediaCache::default();
+    media.set_budget(1 << 20);
+    media.set_full_capacity(3);
+    let (pinned, active, cold) = (PhotoId(1), PhotoId(2), PhotoId(3));
+    let levels = [SourceLevel::Thumb, SourceLevel::Preview, SourceLevel::Full];
+    for id in [pinned, active, cold] {
+        for level in levels {
+            media.insert(id, level, Arc::new(Rgb32f::new(8, 8)));
+        }
+    }
+    media.set_on_screen(Some(pinned));
+    let key = Hash128(1);
+    let generation = media.rendered.generation();
+    assert!(media.rendered.put_at(generation, key, Arc::new(Rgba8::new(8, 8))));
+    let before = media.held();
+    let budget = media.budget();
+
+    media.release_cold_sources(|id| id == active);
+
+    for level in levels {
+        assert!(media.has_source(pinned, level));
+        assert!(media.has_source(active, level));
+        assert!(!media.has_source(cold, level));
+    }
+    assert!(media.held() < before);
+    assert!(media.rendered.get_at(generation, key).is_some());
+    assert_eq!(media.budget(), budget);
+}
+
 /// A loupe job with a display fit returns its image shrunk to the drawn size, aspect kept;
 /// a draft, and a render no larger than the drawn size, are left as rendered.
 #[test]

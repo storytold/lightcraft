@@ -103,6 +103,8 @@ impl LightcraftApp {
             recording_shortcut: None,
             text_focus: false,
             headless_host: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            reclaimed_while_hidden: false,
             notices: vec![],
             updates_rt: Default::default(),
             auto_import_retries: Default::default(),
