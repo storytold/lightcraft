@@ -1229,7 +1229,11 @@ fn adjust_scene_pixel(p: &Prepared, fp: &FinishParams, index: usize, raw: [f32; 
         && let Some(blur) = &p.chroma_blur
     {
         let (luminance, original, blurred) = (luminance_2020(color), crate::masks::chromaticity(raw), blur.data[index]);
-        color = std::array::from_fn(|channel| clip((original[channel] + (blurred[channel] - original[channel]) * moire) * luminance));
+        // (a signed pixel at or below zero luminance has no level to scale its chromaticity by, and one below it would
+        // come out sign-flipped and amplified: it stays)
+        if !signed || luminance > 0.0 {
+            color = std::array::from_fn(|channel| clip((original[channel] + (blurred[channel] - original[channel]) * moire) * luminance));
+        }
     }
     let defringe = l_defringe.clamp(0.0, 1.0);
     if defringe > 0.0
@@ -1278,8 +1282,15 @@ fn adjust_scene_pixel(p: &Prepared, fp: &FinishParams, index: usize, raw: [f32; 
     if l_temp != 0.0 || l_tint != 0.0 {
         let luminance_before = luminance_2020(color);
         color = [color[0] * (1.0 + 0.3 * l_temp), color[1] * (1.0 - 0.22 * l_tint), color[2] * (1.0 - 0.3 * l_temp).max(0.0)];
-        let luminance_after = luminance_2020(color).max(1e-9);
-        color = color.map(|value| value * luminance_before / luminance_after);
+        let luminance_after = luminance_2020(color);
+        if !signed {
+            let luminance_after = luminance_after.max(1e-9);
+            color = color.map(|value| value * luminance_before / luminance_after);
+        } else if luminance_before > 0.0 && luminance_after > 1e-9 {
+            // (a signed colour at or below zero luminance, before or after the matrix, has no level to keep: the 1e-9
+            // floor would scale it by up to 1e5, and flip its sign when it is negative)
+            color = color.map(|value| value * luminance_before / luminance_after);
+        }
     }
 
     let l0 = p.log_l.data[index] + fp.ev;

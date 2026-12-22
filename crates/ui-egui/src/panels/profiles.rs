@@ -240,7 +240,7 @@ fn show_with_thumbnail(
                 Some((p_name, _)) => {
                     let s = with_profile_id(&d, &saved_profile_id);
                     app.hover_preview = Some(HoverPreview {
-                        label: crate::i18n::tr_format!("Profile: {}", crate::i18n::profile_label(&saved_profile_id, p_name)),
+                        label: crate::i18n::tr_format!("Profile: {}", crate::i18n::profile_label_alone(&saved_profile_id, p_name)),
                         settings: s,
                     });
                 }
@@ -522,7 +522,7 @@ fn cell_ui(
     }
     if real && hovered && !applied && !over_star {
         app.hover_preview =
-            Some(HoverPreview { label: crate::i18n::tr_format!("Profile: {}", crate::i18n::profile_label(p_id, p_name)), settings: s.clone() });
+            Some(HoverPreview { label: crate::i18n::tr_format!("Profile: {}", crate::i18n::profile_label_alone(p_id, p_name)), settings: s.clone() });
         ui.data_mut(|m| m.insert_temp(egui::Id::unique("last-profile-hover"), (id, p_id.to_string())));
     } else if real && hovered && applied {
         // resting on the applied profile shows it (no preview), not the last other profile hovered
@@ -561,7 +561,8 @@ pub(crate) fn profile_context_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, t
     }
     Menu::context(crate::i18n::profile_label(p_id, p_name).to_string(), tile).id_salt(("profile-context-menu", tile.id)).show(ui, |ui, _| {
         // (worked out only while the menu is open: the browser draws one of these per tile, every frame)
-        let imported = lightcraft_engine::presets::profile(p_id).is_none();
+        // (a measured camera look ships with the app, like the built-in profiles)
+        let imported = !crate::i18n::is_builtin_profile(p_id);
         let fav = app.session.profile_favorites.iter().any(|f| f == p_id);
         if MenuItem::new(crate::i18n::tr(if fav { "Remove from Favorites" } else { "Add to Favorites" })).show(ui).ran
             && let Err(e) = app.run("profile.favorite", json!({"id": p_id}))

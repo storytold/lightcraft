@@ -6,7 +6,7 @@
 //! the pipeline once per process, and a damaged file is skipped with a warning. They hold measured colour only.
 use std::sync::{Arc, OnceLock};
 
-use lightcraft_pipeline::looks::{self, Axis, Look};
+use lightcraft_pipeline::looks::{self, Axis, Look, LookLabel};
 use serde::Deserialize;
 
 /// Format version of the look files.
@@ -91,19 +91,9 @@ fn parse(json: &str, origin: &str) -> Result<Vec<Look>, String> {
         .iter()
         .map(|e| {
             let nodes = decode_nodes(&e.nodes, f.node_offset, f.node_step).map_err(|why| format!("{origin}, {}: {why}", e.id))?;
-            Look::new(
-                &profile_id(&f.model, &e.id),
-                &f.model,
-                &e.name,
-                &f.group,
-                &e.description,
-                f.input.forward_matrix,
-                f.input.white,
-                axis(f.input.lightness),
-                axis(f.input.ab),
-                nodes,
-            )
-            .map_err(|why| format!("{origin}: {why}"))
+            let label = LookLabel { id: &profile_id(&f.model, &e.id), model: &f.model, name: &e.name, group: &f.group, description: &e.description };
+            Look::new(label, f.input.forward_matrix, f.input.white, axis(f.input.lightness), axis(f.input.ab), nodes)
+                .map_err(|why| format!("{origin}: {why}"))
         })
         .collect()
 }
@@ -290,8 +280,9 @@ mod tests {
         assert!(set(&mut s, 1).is_ok());
         assert_eq!(s.develop_of(PhotoId(1)).unwrap().profile.id, "look:x-t4/velvia");
         let e = set(&mut s, 2).unwrap_err().to_string();
-        assert!(e.contains("X-T4 raws only"), "{e}");
-        assert!(set(&mut s, 3).is_err(), "another camera");
+        assert!(e.contains("X-T4 raws only") && !e.contains("DNG"), "a JPEG: {e}");
+        let e = set(&mut s, 3).unwrap_err().to_string();
+        assert!(e.contains("X-T4 raws only") && !e.contains("DNG"), "another camera: {e}");
         let e = set(&mut s, 4).unwrap_err().to_string();
         assert!(e.contains("X-T4 raws only, not DNG files"), "an X-T4 raw converted to DNG: {e}");
         assert_eq!(s.develop_of(PhotoId(4)).unwrap().profile.id, "lc.color");

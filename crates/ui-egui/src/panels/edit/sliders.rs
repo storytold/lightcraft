@@ -242,9 +242,9 @@ pub(super) fn profile_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &Devel
     if let Some((name, _)) = app.session.profile_info(cur) {
         let fav = app.session.profile_favorites.iter().any(|f| f == cur);
         let label = if fav {
-            crate::i18n::tr_format!("Remove “{}” from Favorites", crate::i18n::profile_label(cur, name))
+            crate::i18n::tr_format!("Remove “{}” from Favorites", crate::i18n::profile_label_alone(cur, name))
         } else {
-            crate::i18n::tr_format!("Add “{}” to Favorites", crate::i18n::profile_label(cur, name))
+            crate::i18n::tr_format!("Add “{}” to Favorites", crate::i18n::profile_label_alone(cur, name))
         };
         if crate::widgets::menu_row(ui, "profile-toggle-favorite", Some("profileMenu:toggleFavorite"), &label, None, false, true) {
             let _ = app.run("profile.favorite", json!({"id": cur}));
@@ -271,8 +271,10 @@ pub(super) fn profile_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &Devel
         let mut s = d.clone();
         s.profile.id = hovered_id.clone();
         s.profile.amount = 100.0;
-        app.hover_preview =
-            Some(crate::HoverPreview { label: crate::i18n::tr_format!("Profile: {}", crate::i18n::profile_label(hovered_id, name)), settings: s });
+        app.hover_preview = Some(crate::HoverPreview {
+            label: crate::i18n::tr_format!("Profile: {}", crate::i18n::profile_label_alone(hovered_id, name)),
+            settings: s,
+        });
     }
     if let Some(id) = pick.0 {
         let _ = app.run("develop.profile", json!({"id": id}));

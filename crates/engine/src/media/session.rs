@@ -145,7 +145,10 @@ impl crate::Session {
             }
             (source, salt)
         } else {
-            (self.media.source_ref(&q, level), self.media.denoise_salt(p.id, settings))
+            // (a temporary render keeps the photo's own decode: a look decode for a hovered look, or a plain one for a
+            // hovered profile, would replace the cached one and decode the raw again at the next ordinary render)
+            let source = if temporary { self.media.source_ref_temporary(p, &q, level) } else { self.media.source_ref(&q, level) };
+            (source, self.media.denoise_salt(p.id, settings))
         }
     }
 

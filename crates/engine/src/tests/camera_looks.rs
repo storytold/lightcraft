@@ -204,6 +204,53 @@ fn library_with_a_look(tag: &str) -> (Session, PhotoId, PathBuf, PathBuf) {
     (s, id, src, lib)
 }
 
+/// A hovered profile or look, and a browser's tile of one, render from the photo's own decode: accepting the result
+/// leaves it in the source cache, so the photo's next render doesn't read the raw again. In either direction, a look
+/// hovered on a photo without one and a profile hovered on a photo with one.
+#[test]
+fn a_hover_preview_keeps_the_photos_own_decode() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for (own, hovered) in [("lc.color", VELVIA), (VELVIA, "lc.color")] {
+        let (src, lib) = (temp_dir("hover-src"), temp_dir("hover-lib"));
+        write_png(&src.join("xt4.png"), 3);
+        let mut s = session();
+        s.open_library(&lib, false).unwrap();
+        let (plain_reads, look_reads) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let counter = plain_reads.clone();
+        s.media.file_loader = Some(Arc::new(move |_: &str, _, _| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok(x_t4_raw_plain())
+        }));
+        let counter = look_reads.clone();
+        s.media.look_loader = Some(Arc::new(move |_: &str, _, _| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok(x_t4_raw())
+        }));
+        s.execute("library.import", &json!({"paths": [src.join("xt4.png").to_string_lossy()]})).unwrap();
+        let id = s.active().unwrap();
+        s.execute("develop.profile", &json!({"id": own})).unwrap();
+        forget(&mut s, id);
+        s.render_now(id, 96, 64).unwrap();
+        let reads = || (plain_reads.load(Ordering::SeqCst), look_reads.load(Ordering::SeqCst));
+        let first = reads();
+        assert_eq!(first.0 + first.1, 1, "{own}: the photo's own decode, once");
+
+        let mut settings = (*s.catalog.photo(id).unwrap().develop).clone();
+        settings.profile.id = hovered.into();
+        let jobs = [s.preview_job(id, 96, 64, true, &settings).unwrap(), s.variant_job(id, &settings, 64).unwrap()];
+        for job in jobs {
+            let r = job.run();
+            assert!(r.rendered.is_ok());
+            s.accept(&r);
+        }
+        s.media.rendered.clear();
+        s.render_now(id, 96, 64).unwrap();
+        assert_eq!(reads(), first, "{own}: previewing {hovered} didn't decode the raw again");
+        let _ = std::fs::remove_dir_all(&src);
+        let _ = std::fs::remove_dir_all(&lib);
+    }
+}
+
 fn proxy_path(s: &Session, id: PhotoId) -> PathBuf {
     crate::smart::file_path(s.media.smart_dir.as_deref().unwrap(), s.catalog.photo(id).unwrap())
 }

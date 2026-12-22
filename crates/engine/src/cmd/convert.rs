@@ -286,6 +286,17 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     // not change until the batch is committed
     let holders = std::cell::OnceCell::new();
     let mut skipped = Vec::new();
+    // the photos whose own profile, or a virtual copy's, is a measured look, with that look: listed once for the batch
+    // (the catalog does not change until it is committed), the first in catalog order for a photo
+    let mut with_look = std::collections::HashMap::new();
+    for c in s.catalog.photos() {
+        if let Some(look) = crate::camera_looks::find(&c.develop.profile.id) {
+            with_look.entry(c.id).or_insert(look);
+            if let Some(original) = c.copy_of {
+                with_look.entry(original).or_insert(look);
+            }
+        }
+    }
     for id in ids {
         let Some(ph) = s.catalog.photo(id).cloned() else { continue };
         let Source::File { path } = &ph.source else {
@@ -307,9 +318,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
         }
         // a measured look renders from the camera's own raw only: converted, the photo (or a virtual copy, which follows
         // it) would lose the look without a word
-        if let Some(look) =
-            s.catalog.photos().filter(|c| c.id == id || c.copy_of == Some(id)).find_map(|c| crate::camera_looks::find(&c.develop.profile.id))
-        {
+        if let Some(look) = with_look.get(&id) {
             skipped.push(json!([id.0, format!("the profile “{}” doesn't render on a DNG: choose another profile first", look.name)]));
             continue;
         }

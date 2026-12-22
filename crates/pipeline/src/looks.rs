@@ -85,22 +85,30 @@ pub struct Look {
     to_working: [[f32; 3]; 3],
 }
 
+/// What names and describes a look, for [`Look::new`].
+#[derive(Clone, Copy, Debug)]
+pub struct LookLabel<'a> {
+    /// The profile id (`look:…`).
+    pub id: &'a str,
+    /// The camera model as its files report it.
+    pub model: &'a str,
+    pub name: &'a str,
+    pub group: &'a str,
+    pub description: &'a str,
+}
+
 impl Look {
     /// A look from its parts, checked: finite and bounded numbers, an invertible forward matrix, a positive white,
     /// and one output per grid node.
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
-        id: &str,
-        model: &str,
-        name: &str,
-        group: &str,
-        description: &str,
+        label: LookLabel<'_>,
         forward: [[f64; 3]; 3],
         white: [f64; 3],
         lightness: Axis,
         ab: Axis,
         nodes: Vec<[f32; 3]>,
     ) -> Result<Look, String> {
+        let LookLabel { id, model, name, group, description } = label;
         if !is_look_profile(id) || id.len() <= PREFIX.len() {
             return Err(format!("look id `{id}` must start with `{PREFIX}`"));
         }
@@ -464,7 +472,7 @@ mod tests {
                 }
             }
         }
-        Look::new(id, "X-T4", "Test", "X-T4 looks", "", FORWARD, WHITE, L, AB, nodes).unwrap()
+        Look::new(LookLabel { id, model: "X-T4", name: "Test", group: "X-T4 looks", description: "" }, FORWARD, WHITE, L, AB, nodes).unwrap()
     }
 
     /// CIELAB → Adobe RGB encoded (the camera output a colorimetric look would write).
@@ -504,7 +512,8 @@ mod tests {
     /// Wrong node counts, non-finite numbers, a bad prefix, model, matrix, white or axis are refused.
     #[test]
     fn damaged_looks_are_refused() {
-        let ok = |nodes: Vec<[f32; 3]>| Look::new("look:t/x", "X-T4", "T", "G", "", FORWARD, WHITE, L, AB, nodes);
+        let label = |id, model| LookLabel { id, model, name: "T", group: "G", description: "" };
+        let ok = |nodes: Vec<[f32; 3]>| Look::new(label("look:t/x", "X-T4"), FORWARD, WHITE, L, AB, nodes);
         let n = L.n * AB.n * AB.n;
         assert!(ok(vec![[0.5; 3]; n]).is_ok());
         assert!(ok(vec![[0.5; 3]; n - 1]).is_err(), "node count");
@@ -512,12 +521,12 @@ mod tests {
         nan[7][1] = f32::NAN;
         assert!(ok(nan).is_err(), "non-finite node");
         let nodes = vec![[0.5; 3]; n];
-        assert!(Look::new("lut:t/x", "X-T4", "T", "G", "", FORWARD, WHITE, L, AB, nodes.clone()).is_err(), "prefix");
-        assert!(Look::new("look:t/x", "", "T", "G", "", FORWARD, WHITE, L, AB, nodes.clone()).is_err(), "model");
-        assert!(Look::new("look:t/x", "X-T4", "T", "G", "", [[0.0; 3]; 3], WHITE, L, AB, nodes.clone()).is_err(), "singular");
-        assert!(Look::new("look:t/x", "X-T4", "T", "G", "", FORWARD, [1.0, 0.0, 1.0], L, AB, nodes.clone()).is_err(), "white");
+        assert!(Look::new(label("lut:t/x", "X-T4"), FORWARD, WHITE, L, AB, nodes.clone()).is_err(), "prefix");
+        assert!(Look::new(label("look:t/x", ""), FORWARD, WHITE, L, AB, nodes.clone()).is_err(), "model");
+        assert!(Look::new(label("look:t/x", "X-T4"), [[0.0; 3]; 3], WHITE, L, AB, nodes.clone()).is_err(), "singular");
+        assert!(Look::new(label("look:t/x", "X-T4"), FORWARD, [1.0, 0.0, 1.0], L, AB, nodes.clone()).is_err(), "white");
         let bad = Axis { min: 1.0, max: 1.0, n: 17 };
-        assert!(Look::new("look:t/x", "X-T4", "T", "G", "", FORWARD, WHITE, bad, AB, nodes).is_err(), "axis");
+        assert!(Look::new(label("look:t/x", "X-T4"), FORWARD, WHITE, bad, AB, nodes).is_err(), "axis");
     }
 
     /// Looks are found by profile id and by camera model, and unregister.

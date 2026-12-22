@@ -207,6 +207,34 @@ fn apply_luminance(img: &mut Rgb32f, nr: NrLum, contrast: f32) {
     });
 }
 
+/// The chromaticity ([`masks::chromaticity`]) of `img` blurred by `sigma`. On signed samples (a look decode), a pixel at
+/// or below zero luminance has none: its channels over the 1e-6 floor are hundreds of times the pixel, and would spill
+/// into every neighbour. Such a pixel is left out of the average (the others weigh in by their share of it), and keeps
+/// its own value where no pixel above zero is near. A nonnegative image is blurred as it is.
+pub(crate) fn blurred_chromaticity(img: &Rgb32f, sigma: f32) -> Rgb32f {
+    let chroma = img.map(masks::chromaticity);
+    if !img.data.iter().flatten().any(|&v| v < 0.0) {
+        return gaussian(&chroma, sigma);
+    }
+    let above = |p: [f32; 3]| lightcraft_color::luminance_2020(p) > 0.0;
+    let mut kept = chroma.clone();
+    for (c, p) in kept.data.iter_mut().zip(&img.data) {
+        if !above(*p) {
+            *c = [0.0; 3];
+        }
+    }
+    let weight = img.map(|p| if above(p) { [1.0; 3] } else { [0.0; 3] });
+    let (sum, norm) = (gaussian(&kept, sigma), gaussian(&weight, sigma));
+    let data = sum
+        .data
+        .iter()
+        .zip(&norm.data)
+        .zip(&chroma.data)
+        .map(|((s, n), c)| std::array::from_fn(|k| if n[k] > 1e-6 { s[k] / n[k] } else { c[k] }))
+        .collect();
+    Rgb32f { data, ..sum }
+}
+
 pub fn denoise(img: &mut Rgb32f, s: &DevelopSettings, scale: f32, colour_noise: Option<&crate::nrc_joint::JointNoise>) {
     // Run luminance here so Contrast and V19's signed-sample guard apply, then use the
     // shared colour step wherever it preserves the input's sign policy.
@@ -221,12 +249,17 @@ pub fn denoise(img: &mut Rgb32f, s: &DevelopSettings, scale: f32, colour_noise: 
         // The shared legacy filter floors each channel at black. A deferred camera decode
         // needs its signed chromaticity for the look's inverse transform.
         let chroma = img.map(masks::chromaticity);
-        let blurred = gaussian(&chroma, nr.sigma);
+        let blurred = blurred_chromaticity(img, nr.sigma);
         let w = img.width;
         for_rows(&mut img.data, w, |y, row| {
             for (x, p) in row.iter_mut().enumerate() {
                 let i = y * w + x;
                 let yl = lightcraft_color::luminance_2020(*p);
+                // (a pixel at or below zero luminance has no level to scale its chromaticity by: it stays, as in
+                // `apply_luminance`)
+                if yl <= 0.0 {
+                    continue;
+                }
                 let a = chroma.data[i];
                 let b = blurred.data[i];
                 *p = std::array::from_fn(|k| no_lower((a[k] + (b[k] - a[k]) * nr.t) * yl, p[k], b[k] * yl));
@@ -375,7 +408,7 @@ pub(crate) fn prepare(img: Arc<Rgb32f>, plan: &Plan<'_>, q: Quality, planes: &mu
     let chroma_blur = chroma_sigma.map(|sg| match sch {
         Some((k, c)) if *k == sg.to_bits() => c.clone(),
         _ => {
-            let c = timed("chroma", || Arc::new(gaussian(&img.map(masks::chromaticity), sg)));
+            let c = timed("chroma", || Arc::new(blurred_chromaticity(&img, sg)));
             *sch = Some((sg.to_bits(), c.clone()));
             c
         }
@@ -581,6 +614,27 @@ pub fn airlight(dark: &Plane) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Colour noise reduction on a look decode's signed samples leaves a pixel whose luminance is at or below zero as it
+    /// is: its chromaticity (divided by a 1e-6 floor) times a negative luminance would flip its channels and scale them up.
+    #[test]
+    fn colour_nr_leaves_signed_pixels_at_or_below_zero_luminance_alone() {
+        use lightcraft_develop::{DevelopSettings, Process};
+        let dark = [0.0003, -0.0002, 0.0001];
+        assert!(lightcraft_color::luminance_2020(dark) < 0.0);
+        let mut img = Rgb32f::from_fn(24, 24, |x, y| if (x + y) % 3 == 0 { [0.2, 0.1, 0.05] } else { dark });
+        let before = img.clone();
+        let mut s = DevelopSettings { process: Process::V5.version(), ..Default::default() };
+        s.detail.nr_color = 100.0;
+        assert!(!joint_colour_nr(&s) && nr_params(&s, 1.0).1.is_some());
+        denoise(&mut img, &s, 1.0, None);
+        for (a, b) in img.data.iter().zip(&before.data) {
+            if lightcraft_color::luminance_2020(*b) <= 0.0 {
+                assert_eq!(a, b);
+            }
+            assert!(a.iter().all(|v| v.is_finite() && *v < 0.5));
+        }
+    }
 
     /// Highlights' range is measured on the tones it adjusts: with the camera's local tone mapping on, the range proxy
     /// gets the same gain as the render before its base (review on #4100).

@@ -440,6 +440,16 @@ impl MediaCache {
         self.source_ref_for(p, level, true, None, false)
     }
 
+    /// [`Self::source_ref`] for a temporary render of photo `p` with the settings of `q` (a copy of `p` that holds
+    /// them: a hovered preset or profile, a browser tile). The source is developed with `q`'s camera profile, but
+    /// decoded the way `p` itself needs, so rendering it neither decodes the raw again nor replaces `p`'s cached
+    /// decode with one for another profile.
+    pub fn source_ref_temporary(&mut self, p: &Photo, q: &Photo, level: SourceLevel) -> SourceRef {
+        let wanted = self.camera_profile_of(q);
+        let for_look = self.for_look(p);
+        self.source_ref_for(q, level, true, wanted, for_look)
+    }
+
     fn source_ref_with(&mut self, p: &Photo, level: SourceLevel, cached: bool) -> SourceRef {
         let wanted = self.camera_profile_of(p);
         let for_look = self.for_look(p);

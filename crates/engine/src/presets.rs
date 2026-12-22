@@ -845,7 +845,9 @@ impl Session {
             return None;
         }
         if let Some(look) = crate::camera_looks::find(id) {
-            return Some(format!("“{}” renders {} raws only, not DNG files made from them", look.name, look.model));
+            // (a DNG is developed with its own colour, so say so only for one; a JPEG or another camera's raw isn't a DNG problem)
+            let dng = self.catalog.photo(photo).is_some_and(|p| p.format.eq_ignore_ascii_case("DNG"));
+            return Some(format!("“{}” renders {} raws only{}", look.name, look.model, if dng { ", not DNG files made from them" } else { "" }));
         }
         let p = self.lut_profiles.iter().find(|x| x.id == id)?;
         let model = p.camera_model().unwrap_or_default();
