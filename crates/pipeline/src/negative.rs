@@ -308,16 +308,23 @@ impl RollMeasure {
         // The film measurement reads at most `max_samples` pixels on a regular grid: each sample is
         // the mean of a `step × step` block of the scan (in linear light, before the conversion and
         // its clamp), so grain in a dense channel averages out instead of setting its white point
-        // (#6577). A scan under `max_samples` has `step` 1: its own pixels.
+        // (#6577). A scan under `max_samples` has `step` 1: its own pixels. A block at the border reads
+        // only what is inside it, as the film measurement leaves the border out of the grid.
         let (w, h) = (src.width, src.height);
         let step = (((w as f64 * h as f64) / o.max_samples.max(1) as f64).sqrt().ceil() as usize).max(1);
         let (sw, sh) = (w.div_ceil(step), h.div_ceil(step));
+        let (bx, by) = ((w as f32 * border as f32) as usize, (h as f32 * border as f32) as usize);
+        let inside = |i: usize, len: usize, edge: usize| {
+            let block = i * step..((i + 1) * step).min(len);
+            let kept = block.start.max(edge)..block.end.min(len.saturating_sub(edge));
+            if kept.is_empty() { block } else { kept }
+        };
         let px: Vec<[f32; 3]> = (0..sh)
             .into_par_iter()
             .flat_map_iter(|y| {
-                let rows = y * step..((y + 1) * step).min(h);
+                let rows = inside(y, h, by);
                 (0..sw).map(move |x| {
-                    let cols = x * step..((x + 1) * step).min(w);
+                    let cols = inside(x, w, bx);
                     let (mut sum, mut n) = ([0.0f64; 3], 0usize);
                     for v in rows.clone().filter_map(|r| src.data.get(r * w + cols.start..r * w + cols.end)).flatten() {
                         if v.iter().all(|c| c.is_finite()) {
@@ -767,6 +774,32 @@ mod tests {
                 pixels[c]
             );
         }
+    }
+
+    /// What the border leaves out stays out of the blocks at its edge: a scan whose size isn't a multiple of the block
+    /// measures the same whatever its border holds. (At 398 × 398 in 4 × 4 blocks, the last block kept on the right
+    /// and at the bottom reaches one pixel into the border.)
+    #[test]
+    fn the_blocks_at_the_border_read_nothing_of_it() {
+        let (w, h) = (398, 398);
+        let with_border = |edge: [f32; 3]| {
+            let back = to_rec2020().to_f32();
+            let (bx, by) = ((w as f32 * 0.08) as usize, (h as f32 * 0.08) as usize);
+            let mut img = Rgb32f::new(w, h);
+            for y in 0..h {
+                for x in 0..w {
+                    let inside = (bx..w - bx).contains(&x) && (by..h - by).contains(&y);
+                    let t = x as f32 / w as f32;
+                    let srgb = if inside { [0.3, 0.1, 0.03].map(|v: f32| v * (1.0 - 0.9 * t)) } else { edge };
+                    img.data[y * w + x] = back.map(|r| r[0] * srgb[0] + r[1] * srgb[1] + r[2] * srgb[2]);
+                }
+            }
+            let mut roll = RollMeasure::new(true);
+            roll.options.max_samples = 10_000;
+            roll.add(&img, 0.08).unwrap();
+            roll.finish().unwrap()
+        };
+        assert_eq!(with_border([0.9, 0.9, 0.9]), with_border([0.0, 0.0, 0.0]));
     }
 
     #[test]
