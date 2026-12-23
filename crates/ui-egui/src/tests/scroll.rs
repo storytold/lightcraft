@@ -302,6 +302,56 @@ fn docked_edit_sliders_replay_while_the_grid_scrolls() {
     assert!(panel.contains_rect(widget(&h, "slider:light.exposure")));
 }
 
+#[test]
+fn tools_flyout_fills_the_dock_until_given_a_height() {
+    use craft::behavior::dock::Action;
+    use egui::accesskit::Role;
+
+    use crate::docking::{Panel, column_rect};
+
+    let services = Services { png: None, ..Default::default() };
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    app.run("ui.dock.reset", json!({})).unwrap();
+    app.run("ui.dock", json!({"action": Action::set_iconic(Panel::Tools, true)})).unwrap();
+    app.ui = serde_json::from_value(serde_json::to_value(&app.ui).unwrap()).unwrap();
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    h.view.ctx.enable_accesskit();
+    h.step();
+    h.step();
+    assert!(widget_opt(&h, "panel:right_panel").is_none(), "Tools starts collapsed");
+    let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).unwrap();
+    let icon = tree.update().nodes.iter().map(|(_, node)| node).find(|node| node.role() == Role::Button && node.label() == Some("Tools"));
+    let bounds = icon.and_then(|node| node.bounds()).expect("the collapsed Tools icon has bounds");
+    let r = h.request("ui.click", json!({"x": (bounds.x0 + bounds.x1) / 2.0, "y": (bounds.y0 + bounds.y1) / 2.0}), T);
+    assert_eq!(r["ok"], true, "{r}");
+
+    let grow_window = |h: &mut Headless| {
+        h.size.y += 300.0;
+        h.step();
+        h.step();
+    };
+    let tools_height = |h: &Headless| widget(h, "panel:right_panel").height();
+    let assert_fills_dock = |h: &Headless| {
+        let column = column_rect(&h.view.ctx, Panel::Tools).expect("the Tools column is drawn");
+        let height = tools_height(h);
+        assert!((column.height() - height).abs() < 64.0, "flyout body {height} should fill {column:?} except for its chrome");
+    };
+    assert_fills_dock(&h);
+    let initial = tools_height(&h);
+    grow_window(&mut h);
+    assert_fills_dock(&h);
+    assert!(tools_height(&h) > initial, "the open flyout grows with the window");
+
+    let requested = 360.0;
+    h.app.run("ui.dock", json!({"action": Action::resize_flyout_height(Panel::Tools, Some(requested))})).unwrap();
+    h.step();
+    h.step();
+    let resized = tools_height(&h);
+    assert!((requested - resized).abs() < 64.0, "flyout body {resized} should use the requested height except for its chrome");
+    grow_window(&mut h);
+    assert!((tools_height(&h) - resized).abs() < 1.0, "the flyout keeps its explicit height when the window grows");
+}
+
 /// A mouse wheel notch scrolls the grid a third of its height, as in Lightroom (two rows of six), not the
 /// `theme::WHEEL_LINE_POINTS` a side panel scrolls: at big thumbnails that was a quarter of a row. Exactly
 /// a third, not whole rows, so the photos don't land where the last ones were, and at once, without a

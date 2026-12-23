@@ -803,6 +803,7 @@ fn dock_config() -> DockConfig {
 struct Content<'a> {
     app: &'a mut crate::LightcraftApp,
     canvas: Option<egui::Ui>,
+    dock_height: f32,
 }
 
 impl DockPanels<Panel> for Content<'_> {
@@ -828,7 +829,12 @@ impl DockPanels<Panel> for Content<'_> {
         }
     }
 
-    fn group_view(&mut self, panels: &[Panel], _: usize, ui: &mut egui::Ui, at: GroupAt, _: &mut BodyCx<'_>) -> Option<f32> {
+    fn group_view(&mut self, panels: &[Panel], active: usize, ui: &mut egui::Ui, at: GroupAt, _: &mut BodyCx<'_>) -> Option<f32> {
+        if matches!(at, GroupAt::Measure(_)) && panels.get(active) == Some(&Panel::Tools) {
+            // Tools scrolls in the space it is given. Size its auto-height flyout from the current
+            // dock so it can fill that space even before the hosted body has drawn.
+            return Some(self.dock_height);
+        }
         if !panels.contains(&Panel::Canvas) {
             return None;
         }
@@ -927,7 +933,7 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
     // a track log read on a worker thread lands here
     crate::panels::map::tracks::poll(app, ui.ctx());
     let (output, canvas) = {
-        let mut content = Content { app: &mut *app, canvas: None };
+        let mut content = Content { app: &mut *app, canvas: None, dock_height: ui.available_height() };
         let area = if workspace.locked {
             DockArea::read_only(AREA, &shown, &*specs, &mut content, dock_config())
         } else {
