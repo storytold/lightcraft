@@ -579,15 +579,7 @@ fn edit_copy(s: &mut Session, p: &Value, id: lightcraft_catalog::PhotoId, opts: 
         },
     };
     // The edit copy becomes a library photo. Publish it durably even under Unique.
-    let disk = crate::export::Disk {
-        publish_new: Some(|files| {
-            for &(path, bytes) in files {
-                lightcraft_catalog::safe_file::write_new(path, bytes)?;
-            }
-            Ok(())
-        }),
-        ..crate::export::Disk::native()
-    };
+    let disk = crate::export::Disk { publish_new: Some(lightcraft_catalog::safe_file::write_new_group_durable), ..crate::export::Disk::native() };
     let mut write = crate::export::write_file_durable;
     let to = crate::export::Destination { dir: dir.clone(), exact: None };
     let files = crate::export::export_batch(s, &[id], opts, &to, &mut write, disk).map_err(|e| bad(C, e))?;

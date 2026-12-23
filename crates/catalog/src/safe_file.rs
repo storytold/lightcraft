@@ -369,13 +369,26 @@ pub fn write_new(path: &Path, data: &[u8]) -> io::Result<()> {
 /// published, but a single file has nothing to roll back and is published without one
 /// ([`publish_unidentified`]).
 pub fn write_new_group(files: &[(&Path, &[u8])]) -> io::Result<()> {
+    write_group(files, false)
+}
+
+/// [`write_new_group`] for files that must survive a crash (an edit copy that becomes a library
+/// photo): each file is synced before it is published, and the folders after, as [`write_new`]
+/// does. A single file on a destination without file IDs is published the same way as there.
+pub fn write_new_group_durable(files: &[(&Path, &[u8])]) -> io::Result<()> {
+    write_group(files, true)
+}
+
+fn write_group(files: &[(&Path, &[u8])], durable: bool) -> io::Result<()> {
     let mut staged = Vec::new();
     let result = (|| {
         for &(path, data) in files {
-            let (tmp, _, file) = write_temp(path, false, false, &mut |w| w.write_all(data))?;
+            let (tmp, _, file) = write_temp(path, durable, false, &mut |w| w.write_all(data))?;
             if !output_identified(&file) {
                 if files.len() == 1 {
-                    return publish_unidentified(&tmp, path, &file, data, &|| {});
+                    publish_unidentified(&tmp, path, &file, data, durable, &|| {})?;
+                    sync_published(files, durable);
+                    return Ok(());
                 }
                 return Err(discard_unidentified_output(&tmp, &file));
             }
@@ -399,6 +412,7 @@ pub fn write_new_group(files: &[(&Path, &[u8])]) -> io::Result<()> {
                 return Err(io::Error::other(IncompleteRollback { cause: error, remaining }));
             }
         }
+        sync_published(files, durable);
         Ok(())
     })();
     for (tmp, _, file) in staged {
@@ -407,6 +421,15 @@ pub fn write_new_group(files: &[(&Path, &[u8])]) -> io::Result<()> {
         }
     }
     result
+}
+
+/// Make the new names of a durable group durable (their folders).
+fn sync_published(files: &[(&Path, &[u8])], durable: bool) {
+    if durable {
+        for &(path, _) in files {
+            sync_dir(parent_of(path));
+        }
+    }
 }
 
 /// [`write_new_group`] failed and its rollback could not remove files it had already published:
@@ -475,15 +498,16 @@ fn output_identified(file: &File) -> bool {
 /// ([`write_in_place`]) an exclusive create of `path` that `data` is then written into. A taken
 /// name is `AlreadyExists` with nothing replaced. The only entries removed are the temp file and a
 /// partly written `path`, each through the handle that made it. `before_claim` runs just before the
-/// exclusive create (a test hook).
-fn publish_unidentified(tmp: &Path, path: &Path, file: &File, data: &[u8], before_claim: &dyn Fn()) -> io::Result<()> {
+/// exclusive create (a test hook). With `durable` the data is synced before it is taken for
+/// published.
+fn publish_unidentified(tmp: &Path, path: &Path, file: &File, data: &[u8], durable: bool, before_claim: &dyn Fn()) -> io::Result<()> {
     let result = match hard_link(tmp, path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
         // no hard links on this volume, or any other hard-link failure, as in `publish_new`
         Err(_) => {
             before_claim();
-            write_in_place(path, data)
+            write_in_place(path, data, durable)
         }
     };
     // The temp name still names the new file: discard it by its handle (a failure leaves only a
@@ -496,12 +520,13 @@ fn publish_unidentified(tmp: &Path, path: &Path, file: &File, data: &[u8], befor
 /// `data` into it. Unlike a rename, the file shows under its name while it is written, and a process
 /// that dies part-way leaves it short. A write that fails removes the file through the handle that
 /// created it ([`discard_by_handle`]), never whatever may have the name by then.
-fn write_in_place(path: &Path, data: &[u8]) -> io::Result<()> {
+fn write_in_place(path: &Path, data: &[u8], durable: bool) -> io::Result<()> {
     let out = OpenOptions::new().read(true).write(true).create_new(true).open(path)?;
     let written = (|| {
         let mut w = Limited { inner: &out, n: 0, limit: FAIL_AFTER.with(Cell::get) };
         w.write_all(data)?;
-        w.flush()
+        w.flush()?;
+        if durable { sync_file(&out) } else { Ok(()) }
     })();
     let Err(e) = written else { return Ok(()) };
     match discard_by_handle(path, &out) {
@@ -1040,15 +1065,15 @@ mod tests {
         let d = temp("in-place");
         let dest = d.join("IMG_1.jpg");
         fs::write(&dest, b"other writer").unwrap();
-        assert_eq!(write_in_place(&dest, b"new").unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(write_in_place(&dest, b"new", false).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(&dest).unwrap(), b"other writer");
         fs::remove_file(&dest).unwrap();
         {
             let _full = fail_writes_after(2);
-            write_in_place(&dest, b"new").unwrap_err();
+            write_in_place(&dest, b"new", false).unwrap_err();
         }
         assert!(!dest.exists(), "the partly written file is left");
-        write_in_place(&dest, b"new").unwrap();
+        write_in_place(&dest, b"new", false).unwrap();
         assert_eq!(fs::read(&dest).unwrap(), b"new");
         let _ = fs::remove_dir_all(&d);
     }
