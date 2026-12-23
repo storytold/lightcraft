@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use craft::behavior::dock::{Action, DockEdge, DockPlacement};
+use craft::behavior::dock::{Action, DockEdge, DockPlacement, Target};
 use serde_json::{Value, json};
 
 use crate::docking::Panel;
@@ -163,7 +163,14 @@ fn dock_commands_keep_a_hidden_scope_in_its_column_when_its_fellow_moves() {
     let move_to_tools = json!({"operation": "move", "panel": "vectorscope", "target": "tools", "zone": "below"});
     let raw_float = Action::float(Panel::Vectorscope, egui::Rect::from_min_size(egui::pos2(200.0, 150.0), egui::vec2(340.0, 280.0)));
     let raw_move = Action::move_beside(Panel::Vectorscope, Panel::Tools, DockPlacement::group(true, None));
+    let to_tools = || Target::at(Panel::Tools, DockPlacement::group(true, None));
+    let raw_panel = Action::move_panel(Panel::Vectorscope, to_tools());
+    let raw_group = Action::move_group(Panel::Vectorscope, to_tools());
+    let raw_column = Action::move_column(Panel::Vectorscope, to_tools());
     for (params, destination, closed) in [
+        (json!({"action": raw_panel}), "docked", false),
+        (json!({"action": raw_group}), "docked", false),
+        (json!({"action": raw_column}), "docked", false),
         (float.clone(), "floating", false),
         (float, "floating", true),
         (move_to_tools.clone(), "docked", false),

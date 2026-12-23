@@ -758,10 +758,34 @@ fn apply_dock_action(workspace: &mut Workspace, action: Action<Panel>) -> Result
         {
             *panel
         }
+        Action::MoveGroup { .. } | Action::MoveColumn { .. } | Action::MoveWindow { .. } => return apply_container_move(workspace, action),
         _ => return apply(workspace, action),
     };
     let mut next = workspace.clone();
     preserve_scope_place(&mut next, panel, None)?;
+    apply(&mut next, action)?;
+    if next.layout() != workspace.layout() {
+        *workspace = next;
+    }
+    Ok(())
+}
+
+/// Moves a group, column or floating window. A shown scope inside it that ends elsewhere is handled as a single
+/// moved scope is: a hidden scope anchored on it keeps its own place, unless that is where the moved container
+/// puts the scope's kind of place as well.
+fn apply_container_move(workspace: &mut Workspace, action: Action<Panel>) -> Result<(), String> {
+    let mut after = workspace.clone();
+    apply(&mut after, action.clone())?;
+    let mut next = workspace.clone();
+    for scope in Scope::ALL {
+        let panel = Panel::of_scope(scope);
+        if workspace.layout().contains(&panel)
+            && after.layout().contains(&panel)
+            && workspace.layout().location(&panel).ok() != after.layout().location(&panel).ok()
+        {
+            preserve_scope_place(&mut next, panel, Some(scope_place_in(after.layout(), panel)))?;
+        }
+    }
     apply(&mut next, action)?;
     if next.layout() != workspace.layout() {
         *workspace = next;
