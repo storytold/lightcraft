@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Export Slideshow's running time rolls over to the next minute
+- The Export Slideshow dialog could show a running time of "0:60", for example for 17 photos at 3.5 seconds each.
+  It now shows "1:00".
+
 ### Misspelled print colour settings are refused
 - `print.set` and imported print templates now refuse an unknown name inside `job.color`, such as `sixteenbit` for
   `sixteenBit`, as they already did in every other section. Before, it was ignored and the command reported success.
