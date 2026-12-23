@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Sync and Paste switch HDR off
+- Sync Settings, Copy and Paste, and Paste Settings from Previous with the **Light** group now switch HDR off on
+  a photo when the photo the settings come from has HDR off. Before, the target took the Light sliders but stayed
+  an HDR edit, though Auto Sync already switched it off. Presets are unchanged: one made from a photo without HDR
+  leaves HDR as it is.
+
 ### Long-named slideshow templates import a second time
 - Importing a slideshow template with a long name (about 60 characters or more), when a template of that name is
   already there, now adds it as a copy ending in " (2)", " (3)"… like any other. Before, the import was refused
