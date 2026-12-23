@@ -841,6 +841,14 @@ fn group_header(app: &mut LightcraftApp, ui: &mut egui::Ui, run: &DateRun, ids: 
 /// [`lightcraft_engine::media::Session::embedded_thumb_is_final`]), which for a folder of raws on a
 /// network share is the difference between reading every file whole and reading a preview each.
 pub fn request_thumb(app: &mut LightcraftApp, id: PhotoId, size: usize, priority: u32) {
+    request_thumb_with(app, id, size, priority, true);
+}
+
+/// [`request_thumb`] for the loupe's look-ahead too: with `fallback` false, an unedited raw's camera
+/// preview that can't be read is not made good by developing the original (its room was not set
+/// aside, see `NeighbourPlan::thumbnail_fallback`), and nothing is recorded as failed: a view that
+/// asks for the thumbnail later gets the ordinary fallback.
+pub(crate) fn request_thumb_with(app: &mut LightcraftApp, id: PhotoId, size: usize, priority: u32, fallback: bool) {
     // (the grid's trim keeps what any view asked for in this frame or the last, see `evict_thumbs`)
     app.renderer.thumb_asked(id);
     // A slider drag changes the photo every frame: its thumbnail follows once the drag ends, so its
@@ -876,11 +884,20 @@ pub fn request_thumb(app: &mut LightcraftApp, id: PhotoId, size: usize, priority
     {
         app.renderer.thumb_jobs_built += 1;
     }
-    let quick = if app.renderer.textures.contains_key(&Slot::Thumb(id)) { None } else { app.session.quick_thumb_job(&job) };
+    let mut quick = if app.renderer.textures.contains_key(&Slot::Thumb(id)) { None } else { app.session.quick_thumb_job(&job) };
+    // (a thumbnail left behind by an edit undone suppresses the preview request, and the direct render
+    // below would develop the original: not for a request made without room for that)
+    if !fallback && quick.is_none() && app.session.catalog.photo(id).is_some_and(|p| app.session.embedded_thumb_is_final(p)) {
+        return;
+    }
     // A cached render is a stand-in for whatever comes next; an embedded camera preview of an
     // unedited raw is the picture itself, so no sensor decode is scheduled behind it.
     let embedded_is_final =
         quick.is_some() && app.session.catalog.photo(id).is_some_and(|p| skips_the_real_render(app.session.embedded_thumb_is_final(p), true));
+    let deferred = embedded_is_final && !fallback;
+    if deferred && let Some(q) = quick.as_mut() {
+        q.small = None;
+    }
     if let Some(photo) = app.session.catalog.photo(id) {
         if embedded_is_final {
             app.renderer.remember_embedded_thumb(photo, bucket, job.key, priority);
@@ -890,7 +907,11 @@ pub fn request_thumb(app: &mut LightcraftApp, id: PhotoId, size: usize, priority
     }
     match quick {
         Some(q) => {
+            let before = app.renderer.request_id(Slot::ThumbQuick(id));
             app.renderer.request_quick(Slot::ThumbQuick(id), q, priority + 1);
+            if deferred {
+                app.renderer.note_deferred_fallback(Slot::ThumbQuick(id), before);
+            }
             if !embedded_is_final && !app.renderer.is_pending(Slot::ThumbQuick(id)) {
                 app.renderer.request(Slot::Thumb(id), job, BACKGROUND_THUMB_PRIORITY);
             }
