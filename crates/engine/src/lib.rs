@@ -107,6 +107,7 @@ pub mod trash;
 pub mod trash_job;
 mod view;
 pub mod walk;
+pub mod wb_sample;
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
@@ -598,6 +599,10 @@ pub struct Session {
     pub(crate) pending_sidecar_repairs: Vec<rename::SidecarMove>,
     /// File restores that no longer have a matching undo or redo step.
     pending_trash_restores: Vec<trash_job::TrashRecovery>,
+    /// Irreversible outcomes of the most recent rejected Trash commit in this session.
+    last_failed_trash_commit: Vec<Value>,
+    /// Reports and original-file evidence for files awaiting erase consent in this library.
+    trash_retry_survey: Option<trash_job::TrashRetryReports>,
     pub interaction: Option<Interaction>,
     /// The number the last begun interaction was given ([`Interaction::serial`]).
     interaction_serial: u64,
@@ -899,6 +904,8 @@ impl Session {
             redo: Vec::new(),
             pending_sidecar_repairs: Vec::new(),
             pending_trash_restores: Vec::new(),
+            last_failed_trash_commit: Vec::new(),
+            trash_retry_survey: None,
             interaction: None,
             interaction_serial: 0,
             skip_auto_write: false,
@@ -1129,6 +1136,8 @@ impl Session {
     }
 
     fn run_command(&mut self, id: &str, journal: Option<&Value>, f: impl FnOnce(&mut Session) -> Result<Value>) -> Result<Value> {
+        let sequence = |s: &Session| s.library.as_ref().map(|lib| lib.journal().seq());
+        let before = sequence(self);
         let log_start = self.pending_log.len();
         let was_active = self.active();
         if self.depth == 0 {
@@ -1197,6 +1206,9 @@ impl Session {
                 self.journal.drain(..1000);
             }
         }
+        // Preparing a newer filter can flush the old queue before the command adds its
+        // own operation. After a flush all remaining entries belong to this command.
+        let log_start = if sequence(self) == before { log_start } else { 0 };
         if self.depth == 0 {
             let skip = std::mem::take(&mut self.skip_auto_write);
             if r.is_ok() && !skip && self.xmp.auto_write && self.pending_log.len() > log_start {
@@ -1785,7 +1797,10 @@ impl Session {
         if groups.is_empty() {
             return;
         }
-        let recovery = trash_job::TrashRecovery::from_history(self, groups);
+        self.keep_trash_recovery(trash_job::TrashRecovery::from_history(self, groups));
+    }
+
+    fn keep_trash_recovery(&mut self, recovery: trash_job::TrashRecovery) {
         if recovery.pending() > 0 {
             self.pending_trash_restores.push(recovery);
         }

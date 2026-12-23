@@ -34,13 +34,13 @@ const REGION_HANDLES: [(f32, f32, egui::CursorIcon); 8] = [
     (0.0, 0.5, egui::CursorIcon::ResizeHorizontal),
 ];
 
-/// Face/pet/focus regions read from XMP (MWG-RS), drawn as boxes over the photo. Hovering a box shows
+/// Face/pet regions read from XMP (MWG-RS), drawn as boxes over the photo ([`has_box`]). Hovering a box shows
 /// a × in its corner and eight resize handles, and dragging its body moves it (not under a tool that
 /// draws on the photo). A drag previews the new box live and is reported once,
 /// on release (one undo step); the × reports the region to remove. Both are catalog-only edits:
 /// LightCraft doesn't write regions to XMP. Regions are stored on the upright (EXIF-oriented) photo;
 /// `orient` is the user's Rotate / Flip on top of it, which the loupe's normalized frame includes.
-/// What the face/pet/focus regions of a photo are drawn from.
+/// What the face/pet regions of a photo are drawn from.
 pub(super) struct RegionContext<'a> {
     pub photo: &'a lightcraft_catalog::Photo,
     /// the user's Rotate / Flip on top of the upright photo
@@ -526,6 +526,9 @@ fn layout_labels(
         .iter()
         .enumerate()
         .map(|(index, r)| {
+            if !has_box(r) {
+                return None;
+            }
             // what the label says: the name, a guess to confirm ("Jane Doe?"), or on hover an invitation to name the face
             let is_face = r.kind == lightcraft_meta::RegionKind::Face;
             let hint = regions.hints.and_then(|h| h.by_index.get(&index));
@@ -617,6 +620,12 @@ fn check_face_focus(
     }
 }
 
+/// Whether a region is drawn as a box: not where the camera focused, which an iPhone writes over the face it focused
+/// on. It isn't a face to name, move or remove, and its box would take the face's controls.
+fn has_box(r: &lightcraft_meta::Region) -> bool {
+    r.kind != lightcraft_meta::RegionKind::Focus
+}
+
 pub(super) fn region_overlay(
     ui: &mut egui::Ui,
     p: &egui::Painter,
@@ -638,6 +647,10 @@ pub(super) fn region_overlay(
         .enumerate()
         .map(|(index, r)| {
             let norm = orient.map_norm_rect(live.filter(|(i, _)| *i == index).map_or(r.rect, |(_, n)| n));
+            // (kept in the list, so an index is the region's, but out of the view: nothing is drawn or hit there)
+            if !has_box(r) {
+                return (norm, Rect::NOTHING);
+            }
             (norm, Rect::from_two_pos(map.screen(Point::new(norm.x0, norm.y0)), map.screen(Point::new(norm.x1, norm.y1))))
         })
         .collect();
@@ -660,7 +673,7 @@ pub(super) fn region_overlay(
         focus = Some((index, keys.activate));
         edit = keys.edit;
     }
-    for index in (0..all.len()).filter(|i| Some(*i) != hot).chain(hot) {
+    for index in (0..all.len()).filter(|i| Some(*i) != hot && has_box(&all[*i])).chain(hot) {
         let r = &all[index];
         let dragging = live.filter(|(i, _)| *i == index);
         let (norm, rect) = boxes[index];
@@ -2019,7 +2032,13 @@ mod region_drag_tests {
 
     /// A 400 × 400 px loupe showing a 100 × 100 photo with these face boxes (so 0.01 is 4 px): its context, and a
     /// frame runner.
-    fn loupe(regions: Vec<lightcraft_geom::Rect>) -> (egui::Context, impl FnMut(&[egui::Event]) -> Option<RegionEdit>) {
+    fn loupe(faces: Vec<lightcraft_geom::Rect>) -> (egui::Context, impl FnMut(&[egui::Event]) -> Option<RegionEdit>) {
+        let face = |rect| lightcraft_meta::Region { rect, kind: lightcraft_meta::RegionKind::Face, name: Some("Jane".into()), description: None };
+        loupe_of(faces.into_iter().map(face).collect())
+    }
+
+    /// [`loupe`] with any regions.
+    fn loupe_of(regions: Vec<lightcraft_meta::Region>) -> (egui::Context, impl FnMut(&[egui::Event]) -> Option<RegionEdit>) {
         let ctx = egui::Context::default();
         crate::theme::install_fonts(&ctx);
         crate::theme::apply(&ctx);
@@ -2036,10 +2055,7 @@ mod region_drag_tests {
             100,
             "2026-10-01T00:00:00",
         );
-        photo.meta.regions = regions
-            .into_iter()
-            .map(|rect| lightcraft_meta::Region { rect, kind: lightcraft_meta::RegionKind::Face, name: Some("Jane".into()), description: None })
-            .collect();
+        photo.meta.regions = regions;
         let mut editing = None;
         let runner = ctx.clone();
         let frame = move |events: &[egui::Event]| {
@@ -2067,6 +2083,32 @@ mod region_drag_tests {
     fn click(at: Pos2) -> [egui::Event; 2] {
         let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
         [press(true), press(false)]
+    }
+
+    /// An iPhone writes where it focused as a region of its own, a little smaller than the face it focused on: that one
+    /// has no box, so a drag over both moves the face.
+    #[test]
+    fn a_focus_region_leaves_the_face_under_it_its_controls() {
+        use lightcraft_meta::{Region, RegionKind};
+        let region = |kind, inset: f64| Region {
+            rect: lightcraft_geom::Rect { x0: 0.2 + inset, y0: 0.2 + inset, x1: 0.6 - inset, y1: 0.6 - inset },
+            kind,
+            name: None,
+            description: None,
+        };
+        let (_, mut frame) = loupe_of(vec![region(RegionKind::Face, 0.0), region(RegionKind::Focus, 0.02)]);
+        let at = pos2(160.0, 160.0);
+        frame(&[egui::Event::PointerMoved(at)]);
+        let [down, up] = click(at);
+        let mut edits = vec![frame(&[down])];
+        for step in [10.0, 20.0, 30.0] {
+            edits.push(frame(&[egui::Event::PointerMoved(at + vec2(step, step))]));
+        }
+        let egui::Event::PointerButton { button, pressed, modifiers, .. } = up else { return };
+        edits.push(frame(&[egui::Event::PointerButton { pos: at + vec2(30.0, 30.0), button, pressed, modifiers }]));
+        edits.push(frame(&[]));
+        let moved: Vec<usize> = edits.iter().filter_map(|e| if let Some(RegionEdit::Resize(i, _)) = e { Some(*i) } else { None }).collect();
+        assert_eq!(moved, [0], "the face moved, not the focus region");
     }
 
     /// A box's × stays clickable when a smaller box lies over it: reaching the × doesn't hand the controls to the

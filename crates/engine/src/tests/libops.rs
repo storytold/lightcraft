@@ -49,6 +49,20 @@ fn set_meta_refuses_a_country_code_that_is_not_text_and_all_metadata_lists_the_c
     assert!(other["catalog"].as_array().unwrap().iter().all(|r| r["name"] != "Country Code"), "no row for an empty code: {other}");
 }
 
+/// Setting the code a photo already has adds no undo step, so what was undone can still be redone.
+#[test]
+fn set_meta_with_the_same_country_code_keeps_redo() {
+    let mut s = Session::with_demo();
+    let id = s.visible_cloned()[0].0;
+    s.execute("photo.setMeta", &json!({"ids": [id], "countryCode": "DE"})).unwrap();
+    s.execute("photo.setMeta", &json!({"ids": [id], "city": "Berlin"})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let same = s.execute("photo.setMeta", &json!({"ids": [id], "countryCode": "de"})).unwrap();
+    assert_eq!(same["changed"], 0, "{same}");
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(lightcraft_catalog::PhotoId(id)).unwrap().meta.city, "Berlin");
+}
+
 /// Date headers follow the grid order and the sort's grouping.
 #[test]
 fn date_groups_follow_sort_and_grouping() {

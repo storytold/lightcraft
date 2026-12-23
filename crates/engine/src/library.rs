@@ -733,7 +733,7 @@ fn kept_note(kept: &[String], damaged: Option<&String>) -> Option<String> {
     // (a library whose log was damaged: that log is the other half of what it was)
     let kept: Vec<&str> = kept.iter().chain(damaged).map(String::as_str).collect();
     Some(format!(
-        "This library was upgraded for this version of LightCraft, and earlier versions can't open it now. The library as it was is kept beside it as {}: delete it once the earlier version is no longer wanted (docs/catalog-persistence.md, \"Going back to an older version\").",
+        "Earlier versions of LightCraft cannot open this upgraded library. The previous catalog is kept as {}. You can delete these copies when you no longer need the older version. Before going back, set aside prefs.json with the newer catalog to protect saved filters. See docs/catalog-persistence.md, \"Going back to an older version\".",
         kept.join(" and ")
     ))
 }
@@ -1430,6 +1430,8 @@ impl Session {
             crate::cmd::previews::refresh_stale_smart_previews(self);
         }
         self.library_identity = std::sync::Arc::new(());
+        self.trash_retry_survey = None;
+        self.last_failed_trash_commit.clear();
         // a library open is a new session for the low-disk alert: look at the drive now
         self.disk_alert.reset();
         self.check_disk_space(true);
@@ -1703,6 +1705,8 @@ impl Session {
             self.finish_prep_handoff();
             self.release_preview_budget(true);
             self.library_identity = std::sync::Arc::new(());
+            self.trash_retry_survey = None;
+            self.last_failed_trash_commit.clear();
         }
         Ok(())
     }
