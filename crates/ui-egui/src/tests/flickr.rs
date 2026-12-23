@@ -598,6 +598,9 @@ fn click_widget(h: &mut Headless, id: &str) {
 fn the_photo_right_click_menu_in_develop_shares_to_flickr() {
     let (mut h, _) = app("http://127.0.0.1:9");
     signed_in(&mut h);
+    // Develop's photo menu is taller than the 800-point window: clamped to it, its last rows (Share among them)
+    // fall in the strip it clips and cannot be hovered
+    assert_eq!(h.request("ui.resize", json!({"width": 1200, "height": 1100}), T)["ok"], true);
     let r = h.request("ui.set", json!({"view": "detail", "right": "edit"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(T);
