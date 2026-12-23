@@ -20,10 +20,9 @@ one-way step, the upgrade first keeps the files the library was, byte for byte, 
   A file already there under such a name is never replaced or removed (a library restored from an older backup can reach
   the same format and change as a set kept before): if it holds other bytes, the new files are kept as `…-2` (then
   `-3`, and so on, up to 100 sets, after which the upgrade is refused) instead, both alike; if it holds the same bytes, it is the copy already.
-- The files kept at open stay unless the library is known to be in its old format still, because the upgrade at open
-  did not happen (then the files that open wrote are removed again; a copy kept earlier stays): once the upgrade is written, nothing that fails
-  after it takes them away. The files a later snapshot keeps (below) stay too, even if that snapshot then fails and
-  the library is still in its old format.
+- For an undamaged log, if the upgrade at open fails and the old format is still on disk, LightCraft removes
+  only the copies that attempt created. Once the upgrade is written, the copies stay. Copies made by a later
+  snapshot also stay even if that snapshot fails.
 - A library whose files can't be kept, or whose upgrade can't be written (a full disk, a folder that can't be written
   to), is not upgraded: it opens as it is, and the next open tries again. If what is on
   disk after a failed write can't be read back to say whether the upgrade was written, the library is refused instead
@@ -40,8 +39,10 @@ one-way step, the upgrade first keeps the files the library was, byte for byte, 
   those changes, and tells so; the files kept earlier stay beside it.)
 - A library whose log was damaged is upgraded like any other. The upgrade notice names its kept snapshot and its kept
   log, `catalog.log.damaged-<seq>` with a suffix such as `-2` if needed. The snapshot alone omits the changes held in
-  that log. If the snapshot can't be kept, the library is refused and left as it was. If the damaged log can't be
-  replaced after the upgrade was written, the library is refused. It is also refused if the snapshot can't be read
+  that log. If the library had a snapshot, LightCraft records the kept snapshot and damaged log in a text file,
+  one filename per line, before replacing the active snapshot. If it cannot keep the snapshot or record the pair,
+  the upgrade stops. Both copies stay even if the upgrade later fails. If the damaged log can't be replaced after
+  the upgrade was written, the library is refused. It is also refused if the snapshot can't be read
   back after a failed write to determine whether the upgrade was written. In both cases the error names the kept
   damaged log and its matching snapshot if one was kept. Appending to the damaged log would put new changes after
   the damage, where the next open would miss them.
@@ -64,7 +65,10 @@ one-way step, the upgrade first keeps the files the library was, byte for byte, 
 **To go back on desktop**, record the exact filenames in the upgrade notice before closing LightCraft. If the refusal
 names both files, record them before retrying, since a retry can repair the log without reporting the earlier upgrade.
 A damaged log and its snapshot can have different suffixes. Several logs can share a change number, so use the name
-shown for this upgrade. A library that had a snapshot requires that kept snapshot to go back.
+shown for this upgrade. If the app closed before showing the notice, look for a file such as
+`catalog.snap.v6-4-2.with-catalog.log.damaged-4-3.txt`. It identifies the two files that belong together. A record
+also survives a failed attempt, so it does not prove an upgrade finished. If several pairs are present and you
+cannot identify the one you need, keep them all and do not guess from their suffixes.
 
 1. With LightCraft closed, make an independent copy of the whole library folder, with no hard links to the original.
    Leave the original folder untouched. It holds your later changes and all retained copies.
@@ -82,6 +86,16 @@ The browser build keeps damaged logs but no rollback snapshots. To repair a dama
 library's Web Lock to prevent concurrent repairs in different tabs. This applies to both OPFS and
 IndexedDB, even if an identical damaged log has already been kept. Without the lock, LightCraft refuses the repair
 and leaves the stored catalog as it was.
+
+At startup LightCraft checks at most 32 retained logs and reads up to 32 MiB in total. OPFS supplies file sizes.
+IndexedDB stores the size with each new recovery copy in the same transaction. Older IndexedDB copies without a
+size, unreadable copies and copies outside the budget keep their names without loading their contents. A retry
+can keep another copy when it cannot compare the bytes. A failure to list the folder or read an active library
+file still stops startup.
+
+If saving fails on OPFS, leave the page open for the automatic retry. Closing it between file creation and commit
+can leave an empty entry. A new page cannot prove it created that entry, so it reserves the name and tries the next
+one. If all 100 names are occupied, repair stops with the damaged journal intact.
 
 To retry, close other LightCraft tabs or windows for the site and reload the page in the same browser profile with
 the same storage settings. If the browser cannot grant the lock, keep the library in storage until the lock is

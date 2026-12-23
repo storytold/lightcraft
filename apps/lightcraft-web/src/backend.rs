@@ -1,10 +1,11 @@
 //! Browser storage, asynchronous: OPFS (Origin Private File System) when the page can write it
 //! from the main thread (`FileSystemFileHandle.createWritable`), else IndexedDB. Used from the
-//! window and from render workers alike. Keys are `/`-separated paths (OPFS directories; plain
-//! IndexedDB keys).
+//! window and from render workers alike. File keys are `/`-separated paths (OPFS directories or
+//! IndexedDB string keys).
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::panic::UnwindSafe;
 use std::rc::Rc;
 
 use js_sys::{Reflect, Uint8Array};
@@ -73,25 +74,47 @@ fn opfs_writable() -> bool {
         .is_some_and(|f| f.is_function())
 }
 
-/// Resolve an IndexedDB request.
-async fn idb_req(req: &web_sys::IdbRequest) -> Result<JsValue, String> {
-    let r1 = req.clone();
-    let p = js_sys::Promise::new(&mut |resolve, reject| {
-        let r2 = r1.clone();
-        let ok = Closure::once_into_js(move || {
-            let _ = resolve.call1(&JsValue::NULL, &r2.result().unwrap_or(JsValue::UNDEFINED));
+/// Handle the result while the transaction is active, so the handler can queue another request.
+fn idb_request(
+    req: &web_sys::IdbRequest,
+    on_success: impl FnOnce(JsValue) -> Result<JsValue, JsValue> + Clone + UnwindSafe + 'static,
+) -> js_sys::Promise {
+    js_sys::Promise::new(&mut |resolve, reject| {
+        let result_req = req.clone();
+        let on_success = on_success.clone();
+        let reject_result = reject.clone();
+        let ok = Closure::once_into_js(move || match result_req.result().and_then(on_success) {
+            Ok(v) => {
+                let _ = resolve.call1(&JsValue::NULL, &v);
+            }
+            Err(e) => {
+                let _ = reject_result.call1(&JsValue::NULL, &e);
+            }
         });
         let fail = Closure::once_into_js(move |e: JsValue| {
             let _ = reject.call1(&JsValue::NULL, &e);
         });
-        r1.set_onsuccess(Some(ok.unchecked_ref()));
-        r1.set_onerror(Some(fail.unchecked_ref()));
-    });
-    JsFuture::from(p).await.map_err(err)
+        req.set_onsuccess(Some(ok.unchecked_ref()));
+        req.set_onerror(Some(fail.unchecked_ref()));
+    })
+}
+
+async fn idb_req(req: &web_sys::IdbRequest) -> Result<JsValue, String> {
+    JsFuture::from(idb_request(req, Ok)).await.map_err(err)
+}
+
+/// Recovery lengths use array keys so they can never collide with file paths.
+fn idb_size_key(path: &str) -> js_sys::Array {
+    js_sys::Array::of1(&path.into())
 }
 
 /// Wait for the commit or abort. A request error may fire before the transaction has aborted.
-async fn idb_done(tx: &web_sys::IdbTransaction) -> Result<(), String> {
+async fn idb_done(tx: &web_sys::IdbTransaction, queued: Result<web_sys::IdbRequest, JsValue>) -> Result<(), String> {
+    if let Err(e) = queued {
+        // A synchronous exception does not abort earlier requests in the transaction.
+        let _ = tx.abort();
+        return Err(err(e));
+    }
     let t1 = tx.clone();
     let p = js_sys::Promise::new(&mut |resolve, reject| {
         let ok = Closure::once_into_js(move || {
@@ -191,8 +214,7 @@ impl Backend {
         self.read_with_limit(path, None).await
     }
 
-    /// With a byte limit, return `None` if the file is too large. OPFS checks the size before reading;
-    /// IndexedDB fetches the value first, since it exposes the size only then.
+    /// With a byte limit, return `None` if the size is unknown or exceeds the limit.
     pub async fn read_with_limit(&self, path: &str, max_bytes: Option<usize>) -> Result<Option<Vec<u8>>, String> {
         match self {
             Backend::Opfs { root, .. } => {
@@ -205,9 +227,22 @@ impl Backend {
                 Ok(Some(Uint8Array::new(&buf).to_vec()))
             }
             Backend::Idb(db) => {
-                // IndexedDB exposes the size only after fetching the value.
                 let (_tx, store) = Self::idb_store(db, false)?;
-                let v = idb_req(&store.get(&path.into()).map_err(err)?).await?;
+                let v = if let Some(limit) = max_bytes {
+                    let size = store.get(idb_size_key(path).as_ref()).map_err(err)?;
+                    let key = JsValue::from_str(path);
+                    let read = idb_request(&size, move |size| {
+                        if size.as_f64().is_some_and(|n| n.fract() == 0.0 && (0.0..=limit as f64).contains(&n)) {
+                            let req = store.get(&key)?;
+                            Ok(idb_request(&req, Ok).into())
+                        } else {
+                            Ok(JsValue::UNDEFINED)
+                        }
+                    });
+                    JsFuture::from(read).await.map_err(err)?
+                } else {
+                    idb_req(&store.get(&path.into()).map_err(err)?).await?
+                };
                 if v.is_undefined() || v.is_null() {
                     return Ok(None);
                 }
@@ -235,8 +270,10 @@ impl Backend {
             Backend::Opfs { root, pending_creates } => Self::opfs_create(root, pending_creates, path, data).await,
             Backend::Idb(db) => {
                 let (tx, store) = Self::idb_store(db, true)?;
-                store.add_with_key(&Uint8Array::from(data), &path.into()).map_err(err)?;
-                idb_done(&tx).await
+                let size = JsValue::from_f64(data.len() as f64);
+                let queued =
+                    store.add_with_key(&Uint8Array::from(data), &path.into()).and_then(|_| store.put_with_key(&size, idb_size_key(path).as_ref()));
+                idb_done(&tx, queued).await
             }
         }
     }
@@ -338,8 +375,8 @@ impl Backend {
                     }
                     None => Uint8Array::from(data),
                 };
-                store.put_with_key(&value, &path.into()).map_err(err)?;
-                idb_done(&tx).await
+                let queued = store.put_with_key(&value, &path.into()).and_then(|_| store.delete(idb_size_key(path).as_ref()));
+                idb_done(&tx, queued).await
             }
         }
     }
@@ -368,8 +405,8 @@ impl Backend {
             }
             Backend::Idb(db) => {
                 let (tx, store) = Self::idb_store(db, true)?;
-                store.delete(&path.into()).map_err(err)?;
-                idb_done(&tx).await
+                let queued = store.delete(&path.into()).and_then(|_| store.delete(idb_size_key(path).as_ref()));
+                idb_done(&tx, queued).await
             }
         }
     }
@@ -444,8 +481,7 @@ impl Backend {
             }
             Backend::Idb(db) => {
                 let (tx, store) = Self::idb_store(db, true)?;
-                store.clear().map_err(err)?;
-                idb_done(&tx).await
+                idb_done(&tx, store.clear()).await
             }
         }
     }

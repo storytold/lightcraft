@@ -948,20 +948,54 @@ fn damaged_v6_with_earlier_copies() -> (MemStore, Vec<u8>, Vec<u8>) {
 /// can't be replaced, then the library is refused (working in it would add changes after the
 /// damage, where the next open would not read them). The refusal names the two files kept for
 /// this upgrade even when their suffixes differ. It opens, repaired, once the log can be written.
+/// The pairing stays on disk after a clean reopen, when there is no upgrade or damage report.
 #[test]
 fn a_damaged_older_library_is_not_worked_in_with_its_damaged_log_in_place() {
     let (m, snap, damaged) = damaged_v6_with_earlier_copies();
     let kept_snap = "catalog.snap.v6-4-2";
     let kept_log = "catalog.log.damaged-4-3";
+    let pair = format!("{kept_snap}.with-{kept_log}.txt");
+    let names = format!("{kept_snap}\n{kept_log}\n");
     let store = Refusing { files: m.clone(), refuse: |name| name == LOG };
     let e = Journal::open(Box::new(store)).err().expect("refused");
     assert!(matches!(&e, CatalogError::Io(why) if why.contains("damaged log") && why.contains(kept_snap) && why.contains(kept_log)), "{e}");
     assert_eq!(snapshot_version(&m), u64::from(VERSION));
-    assert_eq!((m.get(kept_snap), m.get(kept_log)), (Some(snap), Some(damaged)), "its way back stays");
+    assert_eq!((m.get(kept_snap), m.get(kept_log)), (Some(snap.clone()), Some(damaged.clone())), "its way back stays");
+    assert_eq!(m.get(&pair).as_deref(), Some(names.as_bytes()));
 
     let (_, c, r) = Journal::open(Box::new(m.clone())).unwrap();
     assert_eq!(c.photos().count(), 3);
     assert!(r.damaged.is_some() && m.get(LOG).unwrap().is_empty(), "{r:?}");
+
+    let (_, _, r) = Journal::open(Box::new(m.clone())).unwrap();
+    assert!(r.damaged.is_none() && r.upgraded_from.is_none() && r.kept.is_empty(), "{r:?}");
+    assert_eq!(m.get(&pair).as_deref(), Some(names.as_bytes()));
+    assert_eq!((m.get(kept_snap), m.get(kept_log)), (Some(snap), Some(damaged)), "its way back stays");
+    for name in EARLIER_COPIES {
+        assert_eq!(m.get(name).as_deref(), Some(b"earlier copy".as_slice()), "{name}");
+    }
+}
+
+/// An upgrade that fails before replacing the active snapshot leaves its pairing usable.
+#[test]
+fn a_damaged_upgrade_reuses_its_pairing_after_the_snapshot_write_fails() {
+    let (m, snap, damaged) = damaged_v6_with_earlier_copies();
+    let kept_snap = "catalog.snap.v6-4-2";
+    let kept_log = "catalog.log.damaged-4-3";
+    let pair = format!("{kept_snap}.with-{kept_log}.txt");
+    let names = format!("{kept_snap}\n{kept_log}\n");
+    let store = Refusing { files: m.clone(), refuse: |name| name == SNAPSHOT };
+    assert!(Journal::open(Box::new(store)).is_err());
+    assert_eq!((m.get(SNAPSHOT), m.get(LOG)), (Some(snap.clone()), Some(damaged.clone())));
+    assert_eq!((m.get(kept_snap), m.get(kept_log)), (Some(snap), Some(damaged)));
+    assert_eq!(m.get(&pair).as_deref(), Some(names.as_bytes()));
+
+    let store = Refusing { files: m.clone(), refuse: |name| name.ends_with(".txt") };
+    let (_, _, r) = Journal::open(Box::new(store)).unwrap();
+    assert_eq!(r.upgraded_from, Some(6));
+    assert_eq!(r.kept, [kept_snap]);
+    assert_eq!(r.damaged.as_deref(), Some(kept_log));
+    assert_eq!(m.get(&pair).as_deref(), Some(names.as_bytes()));
 }
 
 /// Given an older library whose upgrade fails in a way that leaves it unknown whether it was
