@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Ctrl+Shift+H no longer starts an HDR merge (Windows and Linux)
+- Ctrl+Shift+H ran two commands: it showed or hid the Histogram, and with two or more photos selected it also
+  started an HDR merge with the last settings. It is now the Histogram's key only, and HDR with Last Settings is
+  on Ctrl+Alt+H. macOS keeps its keys.
+- On Windows and Linux, giving a command a Ctrl key that a merge command has now takes the key from the merge
+  command, as it does for every other command.
+
 ### The Keyword List follows a keyword renamed in the sidebar
 - Renaming a keyword from the left panel's Keywords section (right-click → **Rename Keyword…**) left the Keyword
   List in the right panel on the old name: the renamed level folded shut, nothing was picked any more, **−** went

@@ -69,7 +69,7 @@ pub fn binding<'a>(keymap: &'a Keymap, id: &str, default: Option<&'a str>) -> Op
 fn assigned_elsewhere(keymap: &Keymap, id: &str, sc: &str) -> bool {
     let Some(key) = parse(sc) else { return false };
     saved_keys(keymap)
-        .any(|(other, k)| other != id && k == key && !CONTEXTUAL.iter().any(|(x, y)| (*x == id && *y == other) || (*y == id && *x == other)))
+        .any(|(other, k)| other != id && same_key(k, key) && !CONTEXTUAL.iter().any(|(x, y)| (*x == id && *y == other) || (*y == id && *x == other)))
 }
 
 /// The keys the keymap gives to known commands, with each command's id. Entries for commands this
@@ -88,13 +88,19 @@ pub fn shortcut_of<'a>(keymap: &'a Keymap, id: &str) -> Option<&'a str> {
 /// lock under the Crop panel).
 pub const CONTEXTUAL: &[(&str, &str)] = &[("photo.reject", "crop.rotateAspect"), ("view.visualizeSpots", "crop.lockAspect")];
 
+/// Whether one key press is both shortcuts: off macOS `Ctrl` and `Cmd` are the same key (see [`key_matches`]).
+fn same_key(a: (Modifiers, Key), b: (Modifiers, Key)) -> bool {
+    let fold = |(m, k): (Modifiers, Key)| (Modifiers { ctrl: false, command: m.command || m.ctrl, ..m }, k);
+    a == b || (!cfg!(target_os = "macos") && fold(a) == fold(b))
+}
+
 /// Commands other than `id` whose shortcut is the key `sc` (contextual partners excepted).
 pub fn conflicts(keymap: &Keymap, id: &str, sc: &str) -> Vec<&'static str> {
     let Some(key) = parse(sc) else { return vec![] };
     bindable()
         .iter()
         .filter(|b| b.id != id && !CONTEXTUAL.iter().any(|(x, y)| (*x == id && *y == b.id) || (*y == id && *x == b.id)))
-        .filter(|b| binding(keymap, b.id, b.default).and_then(parse) == Some(key))
+        .filter(|b| binding(keymap, b.id, b.default).and_then(parse).is_some_and(|k| same_key(k, key)))
         .map(|b| b.id)
         .collect()
 }

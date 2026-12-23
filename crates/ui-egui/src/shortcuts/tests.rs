@@ -726,6 +726,32 @@ fn contextual_partners_are_not_conflicts() {
     assert!(conflicts(&keymap, "photo.reject", "X").is_empty());
 }
 
+/// Off macOS Control is Cmd, so a `Ctrl` shortcut and a `Cmd` one can be the same press: no press runs
+/// two commands (Ctrl+Shift+H used to show the Histogram and start an HDR merge).
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn no_press_runs_two_commands_where_control_is_cmd() {
+    let bound: Vec<_> = bindable().iter().filter_map(|b| Some((b.id, b.default.and_then(parse)?))).collect();
+    for (i, (a, (m, k))) in bound.iter().enumerate() {
+        let held = m.ctrl || m.command;
+        let press = Modifiers { ctrl: held, command: held, ..*m };
+        for (b, (m2, k2)) in &bound[i + 1..] {
+            let contextual = CONTEXTUAL.iter().any(|(x, y)| (x == a && y == b) || (x == b && y == a));
+            assert!(contextual || !key_matches(*k, None, press, *m2, *k2), "{a} and {b} run on the same press");
+        }
+    }
+}
+
+/// There, a key recorded for one command is also taken from the command that has it as `Ctrl`.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn a_recorded_key_is_taken_from_its_control_spelling() {
+    let mut keymap = Keymap::new();
+    assert_eq!(shortcut_of(&keymap, "dialog.mergeHdr"), Some("Ctrl+H"));
+    assert_eq!(assign(&mut keymap, "view.photoGrid", Some("Cmd+H")).unwrap(), ["dialog.mergeHdr"]);
+    assert_eq!(shortcut_of(&keymap, "dialog.mergeHdr"), None);
+}
+
 /// No key fires two different actions (a UI command may shadow the engine command it wraps).
 #[test]
 fn no_conflicting_bindings() {
