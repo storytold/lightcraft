@@ -1820,7 +1820,7 @@ fn edit_in_opens_the_copies_made_and_says_which_photos_got_none() {
     let why = r["notMade"][0]["error"].as_str().expect("the photo without a copy says why").to_string();
     let calls = opened.lock().unwrap().clone();
     assert!(calls.len() == 1 && std::path::Path::new(&calls[0]).exists(), "the copy made is opened: {calls:?}");
-    let (text, until, _) = h.app.ui.toast.clone().expect("a toast");
+    let (text, until, _, _) = h.app.ui.toast.clone().expect("a toast");
     assert!(text.contains(&why), "{text}");
     assert!(until - h.app.tick_now() > crate::TOAST_SECONDS, "an error toast: it stays to be read ({})", until - h.app.tick_now());
 
@@ -1830,14 +1830,14 @@ fn edit_in_opens_the_copies_made_and_says_which_photos_got_none() {
     let calls = opened.lock().unwrap().clone();
     assert!(calls.len() == 2 && calls[1] != calls[0] && std::path::Path::new(&calls[1]).exists(), "{calls:?}");
     let (why, unsaved) = (r["notMade"][0]["error"].as_str().unwrap(), r["notSaved"].as_str().expect("the save's error"));
-    let (text, until, _) = h.app.ui.toast.clone().expect("a toast");
+    let (text, until, _, _) = h.app.ui.toast.clone().expect("a toast");
     assert!(text.contains(why) && text.contains(unsaved), "{text}");
     // saving works again: the save's part goes, and why photos got no copy stays as long as it would have
     store.fail.store(false, std::sync::atomic::Ordering::SeqCst);
     exec(&mut h, "library.info", json!({}));
     h.step();
     h.step();
-    let (after, still, _) = h.app.ui.toast.clone().expect("a toast");
+    let (after, still, _, _) = h.app.ui.toast.clone().expect("a toast");
     assert!(after.contains(why) && !after.contains(unsaved), "{after}");
     assert_eq!(still, until, "{after}");
     let _ = std::fs::remove_dir_all(&dir);
