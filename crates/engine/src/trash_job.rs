@@ -872,14 +872,10 @@ impl<'a> Worker<'a> {
         let Some(approved) = self.erase.get(&p.id).filter(|candidate| candidate.path == p.file && candidate.disk.as_deref() == Some(disk)) else {
             return false;
         };
-        if approved.identity == Some(identity) {
-            return true;
-        }
+        let approved_now = approved.identity == Some(identity);
         #[cfg(unix)]
-        if self.unlink_identities.get(&identity).copied().is_some_and(|before| approved.identity == Some(before)) {
-            return true;
-        }
-        false
+        let approved_now = approved_now || self.unlink_identities.get(&identity).copied().is_some_and(|before| approved.identity == Some(before));
+        approved_now
     }
 
     #[cfg(unix)]
