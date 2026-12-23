@@ -76,6 +76,10 @@ impl Shared {
     /// The file `staged` has arrived and been checked: `done`, unless it was cancelled during the
     /// check, when the transfer no longer looks at the request.
     fn finish(&self, staged: &Path, done: State) {
+        // the row's ✕ sets the request without the lock: one accepted before this is seen below, a later one is refused
+        if let Some(task) = &self.task {
+            task.set_cancellable(false);
+        }
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         *state = if self.cancel.load(Ordering::Relaxed) {
             let _ = std::fs::remove_file(staged);
