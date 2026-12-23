@@ -75,6 +75,15 @@ fn photo(h: &Headless) -> Rect {
     h.app.canvas_rect.expect("the photo's area")
 }
 
+/// Whether the photos follow one another downwards in the strip, rather than across.
+fn runs_down(h: &mut Headless) -> bool {
+    let ids = h.app.session.visible_cloned();
+    let cells = [0, 1].map(|i| widget(h, &format!("film:{}", ids[i].0)).unwrap_or_else(|| panic!("cell {i} in {:?}", strip(h))));
+    let (down, across) = (cells[1].top() - cells[0].bottom(), cells[1].left() - cells[0].right());
+    assert!((down.abs() < 1.0) != (across.abs() < 1.0), "{cells:?}");
+    down.abs() < 1.0
+}
+
 fn active_in_view(h: &Headless) -> bool {
     let id = h.app.session.active().expect("an active photo");
     widget(h, &format!("film:{}", id.0)).is_some_and(|cell| strip(h).expand(1.0).contains_rect(cell))
@@ -101,11 +110,9 @@ fn the_strip_docks_on_every_side_of_the_photo_and_runs_along_it() {
         }
         let upright = matches!(zone, "left" | "right");
         assert_eq!(strip.height() > strip.width(), upright, "{zone}: {strip:?}");
-        // the photos follow one another along it
-        let cells = [0, 1].map(|i| widget(&h, &format!("film:{}", ids[i].0)).unwrap_or_else(|| panic!("{zone}: cell {i}")));
-        let (down, over) = (cells[1].top() - cells[0].bottom(), cells[1].left() - cells[0].right());
-        assert!((if upright { down } else { over }).abs() < 1.0, "{zone}: {cells:?}");
-        assert!(cells[0].width().min(cells[0].height()) > 60.0, "{zone}: big enough to see: {cells:?}");
+        assert_eq!(runs_down(&mut h), upright, "{zone}: the photos follow one another along it");
+        let cell = widget(&h, &format!("film:{}", ids[0].0)).unwrap();
+        assert!(cell.width().min(cell.height()) > 60.0, "{zone}: big enough to see: {cell:?}");
         assert!(active_in_view(&h), "{zone}");
     }
 }
@@ -114,11 +121,6 @@ fn the_strip_docks_on_every_side_of_the_photo_and_runs_along_it() {
 /// floats or shares a frame has no side and runs along its longer side (wanikhawar on #6560).
 #[test]
 fn the_side_of_the_photo_decides_which_way_the_strip_runs() {
-    fn runs_down(h: &mut Headless) -> bool {
-        let ids = h.app.session.visible_cloned();
-        let cells = [0, 1].map(|i| widget(h, &format!("film:{}", ids[i].0)).unwrap_or_else(|| panic!("cell {i} in {:?}", strip(h))));
-        (cells[1].top() - cells[0].bottom()).abs() < 1.0
-    }
     let alone = json!({"view": "detail", "right": "none", "leftPanel": false});
     // below and above the photo, higher than the window is wide
     let mut h = with(alone.clone(), [600.0, 1500.0]);
@@ -126,6 +128,7 @@ fn the_side_of_the_photo_decides_which_way_the_strip_runs() {
         dock(&mut h, zone);
         set(&mut h, json!({"filmHeight": 700.0}));
         assert!(strip(&h).height() > strip(&h).width() && !runs_down(&mut h), "{zone}: {:?}", strip(&h));
+        assert!(active_in_view(&h), "{zone}: the active photo is shown whole");
     }
     // beside it, wider than the window is high
     let mut h = with(alone, [1600.0, 600.0]);
@@ -133,6 +136,7 @@ fn the_side_of_the_photo_decides_which_way_the_strip_runs() {
         dock(&mut h, zone);
         set(&mut h, json!({"filmWidth": 640.0}));
         assert!(strip(&h).width() > strip(&h).height() && runs_down(&mut h), "{zone}: {:?}", strip(&h));
+        assert!(active_in_view(&h), "{zone}: the active photo is shown whole");
     }
     // floating, and as a tab of the panel above the photo: the longer side
     let mut h = loupe();
@@ -506,7 +510,7 @@ fn ui_set_takes_no_other_layout_into_a_locked_workspace() {
         run(&mut h, "ui.dock", json!({"operation": "move", "panel": "filmstrip", "target": "library", "zone": "below"}));
         h
     };
-    let layout = |h: &Headless| serde_json::to_value(&h.app.ui).unwrap()["docking"]["layout"].clone();
+    let layout = |h: &Headless| h.app.ui.docking.as_ref().unwrap().layout().clone();
     for (change, flag) in [
         (json!({"operation": "close", "panel": "library"}), json!({"leftPanel": false})),
         (json!({"operation": "close", "panel": "tools"}), json!({"right": "none"})),
@@ -518,7 +522,7 @@ fn ui_set_takes_no_other_layout_into_a_locked_workspace() {
         let mut changed = start();
         run(&mut changed, "ui.dock", change.clone());
         let mut request = flag;
-        request["docking"] = serde_json::to_value(&changed.app.ui).unwrap()["docking"].clone();
+        request["docking"] = serde_json::to_value(&changed.app.ui.docking).unwrap();
         request["docking"]["locked"] = json!(true);
         request["histogram"] = json!(false);
         let mut h = start();
@@ -534,11 +538,19 @@ fn ui_set_takes_no_other_layout_into_a_locked_workspace() {
         set(&mut h, request);
         assert!(layout(&h) == layout(&changed) && !h.app.ui.histogram, "{change}");
     }
+    // no layout at all, which would come back as a new, unlocked one
+    let mut h = start();
+    set(&mut h, json!({"docking": {"locked": true}}));
+    let before = layout(&h);
+    let r = h.request("ui.set", json!({"docking": null}), T);
+    assert_eq!((&r["ok"], &r["error"]), (&json!(false), &json!("Unlock the workspace to change its layout")), "{r}");
+    h.settle(SETTLE);
+    assert!(layout(&h) == before && h.app.ui.docking.as_ref().is_some_and(|w| w.locked));
     // what a lock allows still works: its own layout sent back, a width, and opening a closed panel
     let mut h = start();
     set(&mut h, json!({"presets": false}));
     set(&mut h, json!({"docking": {"locked": true}}));
-    let same = serde_json::to_value(&h.app.ui).unwrap()["docking"].clone();
+    let same = serde_json::to_value(&h.app.ui.docking).unwrap();
     set(&mut h, json!({"docking": same}));
     set(&mut h, json!({"leftWidth": 300.0, "presets": true}));
     assert!(h.app.ui.presets && h.app.ui.docking.as_ref().is_some_and(|w| w.locked && w.layout().contains(&Panel::Presets)));

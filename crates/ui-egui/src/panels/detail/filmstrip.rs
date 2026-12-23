@@ -68,14 +68,17 @@ const CELL_TOP: f32 = 22.0;
 const CELL_BOTTOM: f32 = 8.0;
 
 /// The size of a filmstrip cell across `across` points of strip: `upright` cells are as wide as the strip, the others
-/// as tall. The other side keeps the picture area at a fixed shape, so a bigger strip shows bigger thumbnails.
-fn cell_size(upright: bool, across: f32) -> egui::Vec2 {
+/// as tall. The other side keeps the picture area at a fixed shape, so a bigger strip shows bigger thumbnails, up to
+/// the strip's `length`, so that a whole one fits.
+fn cell_size(upright: bool, across: f32, length: f32) -> egui::Vec2 {
+    // the usual width, which holds a landscape photo in the usual height
+    const USUAL: f32 = 120.0;
+    let most = length.max(USUAL);
     if upright {
         let picture = (across - 2.0 * CELL_SIDE).max(1.0);
-        vec2(across, picture * 0.75 + CELL_TOP + CELL_BOTTOM)
+        vec2(across, (picture * 0.75 + CELL_TOP + CELL_BOTTOM).min(most))
     } else {
-        // at least the usual width, which holds a landscape photo in the usual height
-        vec2(120.0 * (across / FILM_BODY).max(1.0), across)
+        vec2((USUAL * (across / FILM_BODY).max(1.0)).min(most), across)
     }
 }
 
@@ -120,7 +123,7 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, upright: boo
     // a vertical mouse wheel scrolls a sideways strip too (horizontal trackpad scrolls still work)
     child.style_mut().always_scroll_the_only_direction = true;
     // the cells grow with the strip
-    let cell_size = cell_size(upright, room);
+    let cell_size = cell_size(upright, room, along(child.max_rect().size()));
     let step = along(cell_size);
     // a new active photo, the strip appearing or another order (sort, reshuffle) scrolls it; see
     // `grid::follow_active`
@@ -145,7 +148,7 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, upright: boo
         // the same share of the strip before it, so a turned strip, of another length, still shows it
         let length = along(child.max_rect().size());
         let mut before = (anchor - start) / span.max(1.0) * length;
-        if active_at.is_some() && step < length {
+        if active_at.is_some() && step <= length {
             // whole, not cut off at an end
             before = before.clamp(step / 2.0, length - step / 2.0);
         }

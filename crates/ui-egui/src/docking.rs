@@ -580,15 +580,16 @@ fn sync(workspace: &mut Workspace, ui: &crate::UiState) -> Result<(), String> {
     Ok(())
 }
 
-/// Refuses a `ui.set` that brings another layout into a locked workspace and leaves it locked: a whole layout does not
-/// move, float or close what a command may not. A damaged layout can still be replaced.
+/// Refuses a `ui.set` that brings another layout into a locked workspace and leaves it locked, so that a whole layout
+/// does not move, float or close what a command may not. Also one that differs only in a size or a front tab: those
+/// have their own commands. A damaged layout can still be replaced.
 pub(crate) fn check_lock(now: &crate::UiState, next: &crate::UiState) -> Result<(), String> {
-    match (&now.docking, &next.docking) {
-        (Some(now), Some(next)) if now.locked && next.locked && now.layout() != next.layout() && validate(now).is_ok() => {
-            Err("Unlock the workspace to change its layout".into())
-        }
-        _ => Ok(()),
+    let Some(now) = now.docking.as_ref().filter(|now| now.locked && validate(now).is_ok()) else { return Ok(()) };
+    // no layout at all would come back as a new, unlocked one
+    if next.docking.as_ref().is_none_or(|next| next.locked && now.layout() != next.layout()) {
+        return Err("Unlock the workspace to change its layout".into());
     }
+    Ok(())
 }
 
 /// Puts the panel visibility `state` asks for into its layout at once, so that the reply to a `ui.set` with `params`
@@ -977,8 +978,8 @@ fn dock_config() -> DockConfig {
 struct Content<'a> {
     app: &'a mut crate::LightcraftApp,
     canvas: Option<egui::Ui>,
-    /// The axis the filmstrip's size is along in the layout drawn, where it has a place of its own ([`strip_size`]).
-    strip: Option<Axis>,
+    /// Whether the filmstrip runs down, where its side of the photo decides it.
+    strip_upright: Option<bool>,
 }
 
 impl DockPanels<Panel> for Content<'_> {
@@ -1002,9 +1003,9 @@ impl DockPanels<Panel> for Content<'_> {
                 crate::panels::presets::show(app, ui);
             }
             Panel::Filmstrip => {
-                // beside the photo it runs down, above or below it across; without a side, along its longer one
+                // floating or sharing a frame it has no side, and runs along its longer one
                 let size = ui.max_rect().size();
-                let upright = self.strip.map_or(size.y > size.x, |axis| axis == Axis::X);
+                let upright = self.strip_upright.unwrap_or(size.y > size.x);
                 crate::panels::detail::filmstrip(app, ui, upright);
             }
         }
@@ -1110,18 +1111,13 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
     }
     let shown = shown_workspace(&fit);
     let specs = specs();
-    // the Info panel's map is this frame's only (`map.state` reports none once it is gone)
-    app.mini_map = None;
-    // the thumbnail under the pointer is the filmstrip's to say, if it is drawn
-    app.film_hover = None;
-    app.film_rect = None;
     // the Map view's location filter narrows the photos only while it is shown
     crate::panels::map::sync_location_filter(app);
     // a track log read on a worker thread lands here
     crate::panels::map::tracks::poll(app, ui.ctx());
     let (output, canvas) = {
-        let strip = strip_size(shown.layout()).map(|(axis, _)| axis);
-        let mut content = Content { app: &mut *app, canvas: None, strip };
+        let strip_upright = strip_size(shown.layout()).map(|(axis, _)| axis == Axis::X);
+        let mut content = Content { app: &mut *app, canvas: None, strip_upright };
         let area = if workspace.locked {
             DockArea::read_only(AREA, &shown, &*specs, &mut content, dock_config())
         } else {
@@ -1130,8 +1126,6 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
         let output = area.show(ui);
         (output, content.canvas.take())
     };
-    // what the Map view drew is this frame's only (`map.state` reports no pins once it is gone)
-    app.map_drawn = Default::default();
     // a tab chosen in a group the narrow window merged stays in front while the columns stay merged
     if !stale_press
         && let Some(panel) =
