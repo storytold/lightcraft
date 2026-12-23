@@ -668,6 +668,22 @@ fn mask_overlay_color_refuses_anything_but_six_hex_digits() {
 }
 
 #[test]
+fn ui_set_refuses_a_custom_overlay_colour_the_colour_in_use_would_replace() {
+    let mut h = detail("panel.masking");
+    exec(&mut h, "view.maskOverlayColor", json!({"color": "#2870f0"}));
+    let r = h.request("ui.set", json!({"maskOverlayCustomColor": [10, 20, 30]}), T);
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(h.app.ui.overlay_custom_color(), Some([0x28, 0x70, 0xf0]));
+    // the colour in use as the custom one, or a preset in use, is kept
+    let r = h.request("ui.set", json!({"maskOverlayCustomColor": [0x28, 0x70, 0xf0]}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    exec(&mut h, "view.maskOverlayColor", json!({"color": "#e61e28"}));
+    let r = h.request("ui.set", json!({"maskOverlayCustomColor": [10, 20, 30]}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(h.app.ui.overlay_custom_color(), Some([10, 20, 30]));
+}
+
+#[test]
 fn mask_overlay_keys_and_pins() {
     use lightcraft_pipeline::{MaskView, Overlay};
     let mut h = detail("panel.masking");

@@ -457,9 +457,22 @@ fn dialog_stays_open<T>(app: &LightcraftApp, d: &crate::state::Dialog, r: &Resul
 }
 
 /// Why `ui.set` refuses the UI state `u` it was asked for, if it does.
-fn ui_set_refusal(app: &LightcraftApp, u: &crate::UiState) -> Option<String> {
+fn ui_set_refusal(app: &LightcraftApp, u: &crate::UiState, asked_for: &Value) -> Option<String> {
     if !u.lab_channels.contains(&true) {
         return Some("ui.set: keep at least one Lab channel visible".to_string());
+    }
+    // while the overlay colour in use is not a preset it is the custom colour, so another one asked for here would be lost
+    // at the next preset pick (a preset-valued one is left out of the custom entry the same way)
+    if asked_for.get("maskOverlayCustomColor").is_some_and(|c| !c.is_null())
+        && let Some(custom) = u.mask_overlay_custom_color
+        && !crate::panels::masking::OVERLAY_COLORS.contains(&custom)
+        && !crate::panels::masking::OVERLAY_COLORS.contains(&u.mask_overlay_color)
+        && custom != u.mask_overlay_color
+    {
+        return Some(
+            "ui.set: maskOverlayCustomColor cannot differ from maskOverlayColor while that is not one of the five preset colours: it is the custom colour then"
+                .to_string(),
+        );
     }
     // the programs Edit In starts are the user's to choose, never a client's (#2551)
     let (now, asked) = (&app.ui.settings, &u.settings);
@@ -632,7 +645,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
             match serde_json::from_value::<crate::UiState>(v) {
                 Ok(mut u) => {
                     u.resolve_language();
-                    if let Some(refused) = ui_set_refusal(app, &u) {
+                    if let Some(refused) = ui_set_refusal(app, &u, p) {
                         return err(refused);
                     }
                     if let Err(error) = u.fold_legacy_scope_key(p) {
