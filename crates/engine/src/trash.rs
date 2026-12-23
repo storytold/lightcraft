@@ -236,6 +236,14 @@ impl RestoreParent {
         Ok(Self { volume, file_id, created: meta.created().ok() })
     }
 
+    /// Whether `now` is the same folder. On Unix the device number can change when a disk is connected again, so it
+    /// decides only where the folder has no creation time, which otherwise tells it from another disk's folder with
+    /// the same inode. (A Windows volume serial number stays with the disk.)
+    fn is_same(&self, now: &Self) -> bool {
+        let device_may_change = cfg!(unix) && self.created.is_some();
+        self.file_id == now.file_id && self.created == now.created && (device_may_change || self.volume == now.volume)
+    }
+
     #[cfg(unix)]
     fn id(_folder: &Path, meta: &std::fs::Metadata) -> std::io::Result<(u64, u64)> {
         use std::os::unix::fs::MetadataExt;
@@ -433,7 +441,7 @@ impl Undone {
                 // (another file under that name: not put back, the Trash is not asked)
                 let put = if FileMark::swapped(mark, path) {
                     Err("another file has its name in the Trash now".to_string())
-                } else if !RestoreParent::of(&t.from).is_ok_and(|now| now == *parent) {
+                } else if !RestoreParent::of(&t.from).is_ok_and(|now| parent.is_same(&now)) {
                     Err(format!("{}: the original folder changed or cannot be reached", t.from.display()))
                 } else {
                     bin.put_back(path, &t.from).map_err(|e| e.to_string())
@@ -2144,6 +2152,35 @@ mod tests {
         assert!(calls.iter().all(|c| !c.starts_with("erase")), "{calls:?}");
         let trashes: Vec<&String> = calls.iter().filter(|c| c.starts_with("trash")).collect();
         assert_eq!(trashes, [&format!("trash {a}"), &format!("trash {ax}"), &format!("trash {e}")], "originals before sidecars");
+    }
+
+    /// A disk connected again can get another device number: undo still puts its files back. A folder made since then,
+    /// or one on another device where nothing else tells the two apart, is not the one the file came from.
+    #[test]
+    fn undo_puts_a_file_back_after_its_disk_got_another_device_number() {
+        let (_dir, d) = folder("reconnected");
+        let photo = format!("{d}/a.jpg");
+        let here = RestoreParent::of(Path::new(&photo)).unwrap();
+        let elsewhere = here.volume.wrapping_add(1);
+        let later = here.created.unwrap_or(std::time::UNIX_EPOCH) + std::time::Duration::from_secs(60);
+        let puts_back = |parent: RestoreParent| {
+            let from = trashed(&photo, Whereabouts::At { path: in_bin(&photo).into(), mark: None, parent });
+            let bin = FakeBin::default();
+            let ran = TrashStep::PutBack(vec![taken(from, vec![])]).run(&bin, |_| false);
+            assert_eq!(ran.back.is_empty(), bin.calls.lock().unwrap().is_empty(), "the Trash is asked only for what may go back");
+            !ran.back.is_empty()
+        };
+        assert!(puts_back(here.clone()));
+        // (a file system without creation times has only the device number to go by)
+        assert_eq!(puts_back(RestoreParent { volume: elsewhere, ..here.clone() }), here.created.is_some());
+        assert!(!puts_back(RestoreParent { created: Some(later), ..here.clone() }), "another folder at that path");
+        assert!(!puts_back(RestoreParent { file_id: here.file_id.wrapping_add(1), ..here.clone() }), "another folder at that path");
+        // (the same on every file system, whether or not this one has creation times)
+        let dated = RestoreParent { created: Some(later), ..here.clone() };
+        assert!(dated.is_same(&RestoreParent { volume: elsewhere, ..dated.clone() }));
+        let undated = RestoreParent { created: None, ..here.clone() };
+        assert!(undated.is_same(&undated));
+        assert!(!undated.is_same(&RestoreParent { volume: elsewhere, ..undated.clone() }), "nothing else tells the disks apart");
     }
 
     /// A redo whose file can't go to the Trash again leaves it where it is, whatever the reason
