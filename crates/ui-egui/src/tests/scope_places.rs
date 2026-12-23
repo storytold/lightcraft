@@ -1,0 +1,267 @@
+//! Moving a scope out of the histogram to a dock panel and back (`view.scopePlace`): where the panel sits, what is
+//! measured there, how closing, hiding, resetting, saving and a locked workspace treat it, and that it works from
+//! the keyboard.
+
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use crate::docking::Panel;
+use crate::headless::Headless;
+use crate::state::{Scope, UiState};
+use crate::{LightcraftApp, Services};
+
+const T: Duration = Duration::from_secs(20);
+const SETTLE: Duration = Duration::from_secs(120);
+
+/// The demo library in Detail with the Edit panel on a selected photo.
+fn edit_panel() -> Headless {
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1400.0, 1000.0], 1.0);
+    let id = h.app.session.visible_cloned()[0].0;
+    let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [id]}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    let r = h.request("ui.set", json!({"view": "detail", "right": "edit"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    settled(&mut h);
+    h
+}
+
+fn settled(h: &mut Headless) {
+    h.settle(SETTLE);
+    for _ in 0..3 {
+        h.step();
+    }
+    h.settle(SETTLE);
+}
+
+fn run(h: &mut Headless, command: &str, params: Value) -> Value {
+    let r = h.request("engine.execute", json!({"command": command, "params": params}), T);
+    settled(h);
+    r
+}
+
+fn done(h: &mut Headless, command: &str, params: Value) -> Value {
+    let r = run(h, command, params);
+    assert_eq!(r["ok"], true, "{command}: {r}");
+    r["result"].clone()
+}
+
+fn place(h: &mut Headless, scope: &str, place: &str) -> Value {
+    done(h, "view.scopePlace", json!({"scope": scope, "place": place}))
+}
+
+fn widget(h: &Headless, id: &str) -> Option<egui::Rect> {
+    h.app.widgets.iter().rev().find(|(w, _)| w == id).map(|(_, r)| *r)
+}
+
+fn rect(h: &Headless, id: &str) -> egui::Rect {
+    widget(h, id).unwrap_or_else(|| panic!("no widget {id} on screen"))
+}
+
+fn docked(h: &Headless, panel: Panel) -> bool {
+    h.app.ui.docking.as_ref().is_some_and(|workspace| workspace.layout().contains(&panel))
+}
+
+fn has_tabs(h: &Headless) -> bool {
+    widget(h, "scopeTab:vectorscope").is_some() || widget(h, "scopeTab:waveform").is_some()
+}
+
+/// An edit makes a newer frame, and `scope`'s plot is of it.
+fn measures_an_edit(h: &mut Headless, scope: Scope, value: i32) {
+    let before = h.app.renderer.scope_frame.as_ref().map(|f| f.key);
+    done(h, "develop.set", json!({"control": "color.saturation", "value": value}));
+    let frame = h.app.renderer.scope_frame.as_ref().map(|f| f.key);
+    assert_ne!(frame, before, "a newer frame");
+    assert_eq!(h.app.renderer.scope_measurement(scope).map(|m| m.key), frame, "{scope:?} is measured on the newest frame");
+}
+
+#[test]
+fn a_scope_leaves_the_histogram_for_a_dock_panel_and_comes_back() {
+    let mut h = edit_panel();
+    done(&mut h, "view.vectorscope", json!({"show": true}));
+    done(&mut h, "view.waveform", json!({"show": true}));
+    assert!(has_tabs(&h) && !docked(&h, Panel::Vectorscope) && !docked(&h, Panel::Waveform), "under the histogram until moved");
+    let r = place(&mut h, "waveform", "column");
+    assert_eq!((&r["place"], &r["on"], &r["front"]), (&json!("column"), &json!(true), &json!(true)), "{r}");
+    assert!(docked(&h, Panel::Waveform) && !has_tabs(&h), "one scope left under the histogram: no tabs");
+    let panel = rect(&h, "panel:waveform");
+    assert!(panel.contains_rect(rect(&h, "waveform")), "drawn in its panel");
+    assert!(!panel.intersects(rect(&h, "vectorscope")), "the other stays under the histogram");
+    let r = place(&mut h, "waveform", "histogram");
+    assert_eq!(r["place"], "histogram", "{r}");
+    assert!(!docked(&h, Panel::Waveform) && has_tabs(&h));
+    assert_eq!(h.app.ui.scopes.front(), Some(Scope::Waveform), "back in front");
+}
+
+#[test]
+fn each_place_is_where_it_says_and_both_scopes_are_measured_there() {
+    for to in ["column", "below", "floating"] {
+        let mut h = edit_panel();
+        assert_eq!(place(&mut h, "vectorscope", to)["place"], to);
+        assert_eq!(place(&mut h, "waveform", to)["place"], to);
+        let canvas = h.app.canvas_rect.expect("the photo");
+        let (v, w) = (rect(&h, "panel:vectorscope"), rect(&h, "panel:waveform"));
+        for panel in [v, w] {
+            match to {
+                "column" => assert!(panel.left() >= canvas.right(), "beside the photo: {panel:?} {canvas:?}"),
+                "below" => assert!(panel.top() >= canvas.bottom(), "below the photo: {panel:?} {canvas:?}"),
+                _ => assert!(panel.intersects(canvas), "over the photo: {panel:?} {canvas:?}"),
+            }
+        }
+        match to {
+            "column" => assert!(w.top() >= v.bottom(), "the second goes under the first: {v:?} {w:?}"),
+            "below" => assert!(w.left() >= v.right(), "the second goes beside the first: {v:?} {w:?}"),
+            _ => {}
+        }
+        measures_an_edit(&mut h, Scope::Vectorscope, 40);
+        measures_an_edit(&mut h, Scope::Waveform, -40);
+    }
+}
+
+#[test]
+fn a_bigger_panel_draws_a_bigger_plot() {
+    for (scope, panel) in [("vectorscope", "vectorscope"), ("waveform", "waveform")] {
+        let mut h = edit_panel();
+        done(&mut h, "view.scopePlace", json!({"scope": scope, "place": "floating", "rect": [100, 100, 300, 260]}));
+        let small = rect(&h, scope);
+        done(&mut h, "ui.dock", json!({"operation": "moveFloating", "panel": panel, "rect": [100, 100, 600, 560]}));
+        let big = rect(&h, scope);
+        assert!(big.width() > small.width() && big.height() > small.height(), "{scope}: {small:?} {big:?}");
+    }
+}
+
+#[test]
+fn closing_turns_a_scope_off_and_it_reopens_where_it_was() {
+    let mut h = edit_panel();
+    place(&mut h, "waveform", "below");
+    done(&mut h, "ui.dock", json!({"operation": "close", "panel": "waveform"}));
+    assert!(!h.app.ui.scopes.is_on(Scope::Waveform) && !docked(&h, Panel::Waveform));
+    let r = done(&mut h, "view.waveform", json!({}));
+    assert_eq!((&r["show"], &r["place"], &r["front"]), (&json!(true), &json!("below"), &json!(true)), "{r}");
+    assert!(docked(&h, Panel::Waveform));
+    let r = done(&mut h, "view.waveform", json!({"show": false}));
+    assert!(!docked(&h, Panel::Waveform), "{r}");
+    done(&mut h, "view.waveform", json!({"show": true}));
+    assert!(docked(&h, Panel::Waveform));
+    // Hide All Panels takes the panel with the others and brings it back
+    done(&mut h, "view.allPanels", json!({"hide": true}));
+    assert!(!docked(&h, Panel::Waveform) && !h.app.ui.scopes.is_on(Scope::Waveform));
+    done(&mut h, "view.allPanels", json!({"hide": false}));
+    assert!(docked(&h, Panel::Waveform) && h.app.ui.scopes.is_on(Scope::Waveform));
+    done(&mut h, "ui.dock.reset", json!({}));
+    assert!(!docked(&h, Panel::Waveform) && h.app.ui.scopes.is_on(Scope::Waveform), "back under the histogram, still on");
+    assert_eq!(done(&mut h, "view.waveform", json!({"show": true}))["place"], "histogram");
+    // ui.dock opens a scope that isn't shown before floating it
+    done(&mut h, "ui.dock", json!({"operation": "float", "panel": "vectorscope", "rect": [200, 200, 320, 280]}));
+    assert!(docked(&h, Panel::Vectorscope) && h.app.ui.scopes.is_on(Scope::Vectorscope));
+}
+
+#[test]
+fn places_survive_a_save_and_settings_without_them_load_as_before() {
+    let mut h = edit_panel();
+    done(&mut h, "view.scopePlace", json!({"scope": "vectorscope", "place": "floating", "rect": [200, 150, 340, 280]}));
+    place(&mut h, "waveform", "column");
+    let load = |ui: &UiState| serde_json::from_value::<UiState>(serde_json::to_value(ui).expect("serialize")).expect("deserialize").sanitized();
+    let back = load(&h.app.ui);
+    assert_eq!(back.docking, h.app.ui.docking, "places, sizes and the floating rect");
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default());
+    app.ui = back;
+    let mut again = Headless::new(app, [1400.0, 1000.0], 1.0);
+    settled(&mut again);
+    assert!(docked(&again, Panel::Vectorscope) && docked(&again, Panel::Waveform));
+    assert_eq!(done(&mut again, "view.waveform", json!({"show": true}))["place"], "column");
+    assert_eq!(done(&mut again, "view.vectorscope", json!({"show": true}))["place"], "floating");
+    let mut plain = UiState::default();
+    plain.scopes.show(Scope::Waveform);
+    let plain = load(&plain);
+    assert!(plain.scopes.is_on(Scope::Waveform) && !plain.docked_scope_shown(Scope::Waveform));
+}
+
+#[test]
+fn a_locked_workspace_and_bad_params_change_nothing() {
+    let mut h = edit_panel();
+    done(&mut h, "view.vectorscope", json!({"show": true}));
+    place(&mut h, "waveform", "column");
+    for bad in [
+        json!({}),
+        json!({"scope": "parade", "place": "column"}),
+        json!({"scope": "vectorscope", "place": "docked"}),
+        json!({"scope": "vectorscope", "place": "floating", "rect": [0, 0, 0, 100]}),
+        json!({"scope": "vectorscope", "place": "floating", "rect": "big"}),
+        json!({"scope": "vectorscope", "place": "column", "rect": [0, 0, 100, 100]}),
+    ] {
+        let before = (h.app.ui.docking.clone(), h.app.ui.scopes.clone());
+        let r = run(&mut h, "view.scopePlace", bad.clone());
+        assert_eq!(r["ok"], false, "{bad}: {r}");
+        assert_eq!((h.app.ui.docking.clone(), h.app.ui.scopes.clone()), before, "{bad}");
+    }
+    let r = h.request("ui.set", json!({"docking": {"locked": true}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    settled(&mut h);
+    let before = (h.app.ui.docking.clone(), h.app.ui.scopes.clone());
+    for (command, params) in [
+        ("view.scopePlace", json!({"scope": "vectorscope", "place": "below"})),
+        ("view.scopePlace", json!({"scope": "waveform", "place": "histogram"})),
+        ("view.waveform", json!({"show": false})),
+    ] {
+        let r = run(&mut h, command, params.clone());
+        assert_eq!(r["ok"], false, "{params}: {r}");
+        assert_eq!((h.app.ui.docking.clone(), h.app.ui.scopes.clone()), before, "{params}");
+    }
+}
+
+#[test]
+fn a_docked_scope_measures_in_other_tools_and_with_tools_closed() {
+    let mut h = edit_panel();
+    place(&mut h, "waveform", "below");
+    for (right, value) in [("crop", 30), ("none", -30)] {
+        let r = h.request("ui.set", json!({"right": right}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        settled(&mut h);
+        measures_an_edit(&mut h, Scope::Waveform, value);
+    }
+    // the selected area's controls are in its panel then
+    let r = done(&mut h, "view.waveform", json!({"show": true, "selectArea": true}));
+    assert_eq!(r["selectArea"], true, "{r}");
+    assert!(rect(&h, "panel:waveform").intersects(rect(&h, "button:scopeSelectArea")));
+}
+
+/// A key pressed through the automation interface.
+fn key(h: &mut Headless, name: &str) {
+    let r = h.request("ui.key", json!({"key": name, "shift": false}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    for _ in 0..3 {
+        h.step();
+    }
+}
+
+fn focused(h: &Headless) -> Option<egui::Id> {
+    craft::ui::runtime::focus::focused_rec(&h.view.ctx).map(|focus| focus.stop.id)
+}
+
+#[test]
+fn the_settings_menu_moves_a_scope_from_the_keyboard_and_says_so() {
+    let mut h = edit_panel();
+    done(&mut h, "view.vectorscope", json!({"show": true}));
+    let settings = h.app.widget_hits.iter().find(|(name, _)| name == "button:vectorscopeSettings").map(|(_, hit)| hit.id).expect("the button");
+    for _ in 0..120 {
+        if focused(&h) == Some(settings) {
+            break;
+        }
+        key(&mut h, "Tab");
+    }
+    assert_eq!(focused(&h), Some(settings), "Tab reaches the settings button");
+    key(&mut h, "Enter");
+    // under the histogram the last row is Float
+    key(&mut h, "End");
+    key(&mut h, "Enter");
+    settled(&mut h);
+    let workspace = h.app.ui.docking.as_ref().expect("a workspace");
+    assert!(workspace.layout().floating.iter().any(|window| window.contains(&Panel::Vectorscope)), "moved to a floating window");
+    let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    assert_eq!(toast, "Vectorscope floating", "the move is announced");
+    let panel = rect(&h, "panel:vectorscope");
+    let focus = focused(&h).expect("the focus is not dropped");
+    assert!(h.app.widget_hits.iter().any(|(_, hit)| hit.id == focus && panel.intersects(hit.interact_rect)), "the focus followed the scope");
+}

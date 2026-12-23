@@ -53,10 +53,13 @@ pub enum Scope {
     Waveform,
 }
 
-/// Which scopes are on under the histogram, in the order they were turned on, and which of them is in front
-/// (drawn under the tab strip, and the only one measured). This is where scopes live, apart from how they
-/// draw ([`VectorscopeSettings`], [`WaveformSettings`]), so a later placement (a floating or docked scope)
-/// can be added here without a new save format. Never holds a scope twice, and `front` is always one of `on`
+impl Scope {
+    pub const ALL: [Self; 2] = [Self::Vectorscope, Self::Waveform];
+}
+
+/// Which scopes are on, in the order they were turned on, and which of them is in front of the tabs under the
+/// histogram. Where each scope is drawn, under the histogram or in a dock panel, is the dock workspace's to say
+/// ([`crate::docking`]), apart from how they draw ([`VectorscopeSettings`], [`WaveformSettings`]). Never holds a scope twice, and `front` is always one of `on`
 /// (also after a hand-edited settings file is read).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "RawScopeStack", rename_all = "camelCase")]
@@ -112,6 +115,14 @@ impl ScopeStack {
             self.on.push(scope);
         }
         self.front = Some(scope);
+    }
+
+    /// Turn `scope` on without changing which one is in front (a scope with a dock panel of its own).
+    pub fn turn_on(&mut self, scope: Scope) {
+        if !self.is_on(scope) {
+            self.on.push(scope);
+        }
+        self.front = self.front.or(Some(scope));
     }
 
     /// Turn `scope` off. When it was in front, the next one in order comes forward, else the previous one.
@@ -1293,12 +1304,24 @@ pub struct HiddenPanels {
     pub right: RightPanel,
     pub presets: bool,
     pub filmstrip: bool,
+    /// The scopes that were showing in dock panels.
+    pub vectorscope: bool,
+    pub waveform: bool,
 }
 
 impl UiState {
-    /// The side panels, the Presets column and the filmstrip are all hidden.
+    /// The side panels, the Presets column, the scopes' dock panels and the filmstrip are all hidden.
     pub fn no_panel_shown(&self) -> bool {
-        !self.left_panel && self.right == RightPanel::None && !self.presets && !self.filmstrip
+        !self.left_panel
+            && self.right == RightPanel::None
+            && !self.presets
+            && !self.filmstrip
+            && !Scope::ALL.iter().any(|&scope| self.docked_scope_shown(scope))
+    }
+
+    /// Whether `scope` has a dock panel in the layout.
+    pub fn docked_scope_shown(&self, scope: Scope) -> bool {
+        self.docking.as_ref().is_some_and(|workspace| workspace.layout().contains(&crate::docking::Panel::of_scope(scope)))
     }
 
     /// Hide All Panels is in effect: its snapshot is kept and nothing has been shown since. (Showing

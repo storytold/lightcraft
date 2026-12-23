@@ -16,6 +16,8 @@ use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::sync::Arc;
 
+use crate::state::Scope;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Panel {
@@ -23,16 +25,35 @@ pub enum Panel {
     Library,
     Tools,
     Presets,
+    Vectorscope,
+    Waveform,
 }
 
 impl Panel {
-    pub const ALL: &[Self] = &[Self::Canvas, Self::Library, Self::Tools, Self::Presets];
+    pub const ALL: &[Self] = &[Self::Canvas, Self::Library, Self::Tools, Self::Presets, Self::Vectorscope, Self::Waveform];
     pub fn id(self) -> &'static str {
         match self {
             Self::Canvas => "canvas",
             Self::Library => "library",
             Self::Tools => "tools",
             Self::Presets => "presets",
+            Self::Vectorscope => "vectorscope",
+            Self::Waveform => "waveform",
+        }
+    }
+    /// The panel that shows `scope` outside the histogram.
+    pub fn of_scope(scope: Scope) -> Self {
+        match scope {
+            Scope::Vectorscope => Self::Vectorscope,
+            Scope::Waveform => Self::Waveform,
+        }
+    }
+    /// The scope the panel shows, if it is a scope's.
+    pub fn scope(self) -> Option<Scope> {
+        match self {
+            Self::Vectorscope => Some(Scope::Vectorscope),
+            Self::Waveform => Some(Scope::Waveform),
+            Self::Canvas | Self::Library | Self::Tools | Self::Presets => None,
         }
     }
     fn label(self) -> &'static str {
@@ -41,6 +62,8 @@ impl Panel {
             Self::Library => "Library",
             Self::Tools => "Tools",
             Self::Presets => "Presets",
+            Self::Vectorscope => "Vectorscope",
+            Self::Waveform => "Waveform",
         }
     }
     /// The dock the panel opens in when it has no recorded place.
@@ -54,11 +77,17 @@ impl Panel {
             Self::Library => crate::state::LEFT_WIDTH.default,
             Self::Tools => crate::state::RIGHT_WIDTH.default,
             Self::Presets => PRESETS_WIDTH,
+            Self::Vectorscope | Self::Waveform => SCOPE_WIDTH,
         }
     }
 }
 
 const PRESETS_WIDTH: f32 = 300.0;
+/// A scope's own column, and its height under the photo view.
+const SCOPE_WIDTH: f32 = 300.0;
+const SCOPE_BELOW_HEIGHT: f32 = 240.0;
+/// A scope's floating window, when no rect is given.
+const SCOPE_FLOAT: egui::Vec2 = egui::vec2(380.0, 270.0);
 
 /// The name of the dock area that draws the panels; its root id comes from it, so it is not translated.
 const AREA: &str = "Panels";
@@ -187,13 +216,19 @@ pub fn default_workspace() -> Workspace {
 }
 
 /// Where a panel without a usable recorded place opens: its own column at its dock's window
-/// edge, or Presets on the photo side of Tools while Tools is in the end dock.
+/// edge, or Presets and the scopes on the photo side of Tools while Tools is in the end dock. A scope
+/// whose fellow is in a dock column goes under it there.
 fn home(layout: &Layout<Panel>, panel: Panel) -> Location<Panel> {
     let column = ColumnLocation::new(Some(panel.home_side()), Some(panel.home_width()), false, None);
     let docked_at =
         |other: Panel| layout.location(&other).ok().and_then(|location| location.group).and_then(|group| group.column).and_then(|c| c.side);
-    let beside = (panel == Panel::Presets && docked_at(Panel::Tools) == Some(DockEdge::End)).then_some(Panel::Tools);
-    let placement = if beside.is_some() { DockPlacement::column(true) } else { DockPlacement::tab(None) };
+    let other = panel.scope().and_then(|own| Scope::ALL.into_iter().find(|&s| s != own)).map(Panel::of_scope);
+    let by_tools = (panel == Panel::Presets || panel.scope().is_some()) && docked_at(Panel::Tools) == Some(DockEdge::End);
+    let (beside, placement) = match other.filter(|&other| docked_at(other).is_some()) {
+        Some(other) => (Some(other), DockPlacement::group(true, None)),
+        None if by_tools => (Some(Panel::Tools), DockPlacement::column(true)),
+        None => (None, DockPlacement::tab(None)),
+    };
     let mut location = Location::new(beside, placement);
     location.group = Some(GroupLocation::new(false, None, Some(column)));
     location
@@ -266,8 +301,14 @@ fn set_visible(workspace: &mut Workspace, panel: Panel, visible: bool) -> Result
             return Ok(());
         }
     }
+    let location = home(workspace.layout(), panel);
+    open_at(workspace, panel, location)
+}
+
+/// Opens a panel that is not in the layout at `location`.
+fn open_at(workspace: &mut Workspace, panel: Panel, location: Location<Panel>) -> Result<(), String> {
     let mut hidden: Vec<_> = workspace.hidden().iter().filter(|(hidden, _)| *hidden != panel).cloned().collect();
-    hidden.push((panel, home(workspace.layout(), panel)));
+    hidden.push((panel, location));
     let mut next = workspace.clone();
     next.replace_hidden(hidden);
     next.model.set_visible(panel, true, Some(Panel::Canvas), next.locked, permissions).map_err(error)?;
@@ -290,6 +331,205 @@ fn reveal(workspace: &mut Workspace, panel: Panel) -> Result<(), String> {
 
 pub fn exposed_in(workspace: &Workspace, panel: Panel) -> bool {
     workspace.layout().panel_state(&panel) == PanelState::Front
+}
+
+/// Whether a scope's panel is in the layout or has a recorded place to reopen at.
+pub(crate) fn has_place(workspace: &Workspace, panel: Panel) -> bool {
+    workspace.layout().contains(&panel) || workspace.hidden().iter().any(|(hidden, _)| *hidden == panel)
+}
+
+/// Where a scope is: under the histogram, or how its dock panel sits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScopePlace {
+    Histogram,
+    Column,
+    Below,
+    Floating,
+    /// Any other arrangement the user dragged it to.
+    Docked,
+}
+
+impl ScopePlace {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Histogram => "histogram",
+            Self::Column => "column",
+            Self::Below => "below",
+            Self::Floating => "floating",
+            Self::Docked => "docked",
+        }
+    }
+
+    /// A place a scope can be moved to, by name.
+    pub fn parse(name: &str) -> Option<Self> {
+        [Self::Histogram, Self::Column, Self::Below, Self::Floating].into_iter().find(|place| place.name() == name)
+    }
+}
+
+/// The panels under `node`.
+fn panels_in(node: &Node<Panel>) -> Vec<Panel> {
+    Layout::new(Some(node.clone()), Vec::new()).panels().into_iter().copied().collect()
+}
+
+/// Whether `panel` is split out under the photo view, with nothing but scopes beside it.
+fn under_photo(layout: &Layout<Panel>, panel: Panel) -> bool {
+    let mut nodes: Vec<_> = layout.root.iter().collect();
+    while let Some(node) = nodes.pop() {
+        if let Node::Split { axis, first, second, .. } = node {
+            let below = panels_in(second);
+            if *axis == Axis::Y && below.contains(&panel) && below.iter().all(|p| p.scope().is_some()) && panels_in(first).contains(&Panel::Canvas) {
+                return true;
+            }
+            nodes.push(first);
+            nodes.push(second);
+        }
+    }
+    false
+}
+
+/// Whether `panel` is in a dock column, in a group of nothing but scopes.
+fn in_scope_column(layout: &Layout<Panel>, panel: Panel) -> bool {
+    let mut nodes: Vec<_> = layout.root.iter().collect();
+    while let Some(node) = nodes.pop() {
+        match node {
+            Node::Split { first, second, .. } => nodes.extend([&**first, &**second]),
+            Node::Dock { columns, .. }
+                if columns
+                    .iter()
+                    .flat_map(|c| c.groups.iter())
+                    .any(|g| g.panels.contains(&panel) && g.panels.iter().all(|p| p.scope().is_some())) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Where `scope` is, or for one that is off, where it opens again.
+pub(crate) fn scope_place(app: &crate::LightcraftApp, scope: Scope) -> ScopePlace {
+    let panel = Panel::of_scope(scope);
+    let Some(workspace) = app.ui.docking.as_ref().filter(|workspace| has_place(workspace, panel)) else {
+        return ScopePlace::Histogram;
+    };
+    let reopened;
+    let layout = if workspace.layout().contains(&panel) {
+        workspace.layout()
+    } else {
+        let mut trial = workspace.clone();
+        trial.locked = false;
+        if set_visible(&mut trial, panel, true).is_err() {
+            return ScopePlace::Docked;
+        }
+        reopened = trial;
+        reopened.layout()
+    };
+    if layout.floating.iter().any(|window| window.contains(&panel)) {
+        ScopePlace::Floating
+    } else if in_scope_column(layout, panel) {
+        ScopePlace::Column
+    } else if under_photo(layout, panel) {
+        ScopePlace::Below
+    } else {
+        ScopePlace::Docked
+    }
+}
+
+/// A floating scope's window when none is given: near the bottom left of the photo area, as the last pass drew it.
+fn default_float(app: &crate::LightcraftApp) -> [f32; 4] {
+    let area = app.egui_ctx.as_ref().and_then(|ctx| ctx.data(|data| data.get_temp::<(egui::Rect, f32)>(float_bounds_key()))).map(|(area, _)| area);
+    let (width, height) = (SCOPE_FLOAT.x, SCOPE_FLOAT.y);
+    match area.filter(|area| area.is_positive()) {
+        Some(area) => {
+            let library = if app.ui.left_panel { app.ui.left_width } else { 0.0 };
+            [area.left() + library + 16.0, (area.bottom() - height - 16.0).max(area.top()), width, height]
+        }
+        None => [80.0, 80.0, width, height],
+    }
+}
+
+/// Moves `scope` to `place` and turns it on. All or nothing: a locked workspace or an arrangement that can't be
+/// made changes nothing.
+pub(crate) fn place_scope(app: &mut crate::LightcraftApp, scope: Scope, place: ScopePlace, rect: Option<[f32; 4]>) -> Result<(), String> {
+    let mut workspace = current(app);
+    if workspace.locked {
+        return Err(crate::i18n::tr("Unlock the workspace to move panels").into());
+    }
+    sync(&mut workspace, app)?;
+    validate(&workspace)?;
+    let panel = Panel::of_scope(scope);
+    if workspace.layout().contains(&panel) {
+        apply(&mut workspace, Action::close(panel))?;
+    }
+    workspace.model.forget_hidden(|hidden| *hidden == panel);
+    let location = match place {
+        ScopePlace::Histogram => None,
+        ScopePlace::Column => Some(home(workspace.layout(), panel)),
+        ScopePlace::Below => {
+            let other = Scope::ALL.into_iter().find(|&s| s != scope).map(Panel::of_scope);
+            Some(match other.filter(|&other| under_photo(workspace.layout(), other)) {
+                Some(other) => Location::new(Some(other), DockPlacement::Split(DockSide::End)),
+                None => {
+                    let mut location = Location::new(Some(Panel::Canvas), DockPlacement::Split(DockSide::Bottom));
+                    location.size = Some(SplitSize::FixedSecond(SCOPE_BELOW_HEIGHT));
+                    location
+                }
+            })
+        }
+        ScopePlace::Floating => {
+            let mut location = Location::new(None, DockPlacement::tab(None));
+            location.floating = Some(rect4(rect.unwrap_or_else(|| default_float(app))));
+            Some(location)
+        }
+        ScopePlace::Docked => return Err("a scope can't be moved to that place".into()),
+    };
+    match location {
+        Some(location) => {
+            open_at(&mut workspace, panel, location)?;
+            app.ui.scopes.turn_on(scope);
+            app.dock_revealed = Some(panel);
+        }
+        None => app.ui.scopes.show(scope),
+    }
+    commit(app, workspace);
+    Ok(())
+}
+
+/// Installs a workspace a command made.
+fn commit(app: &mut crate::LightcraftApp, workspace: Workspace) {
+    cancel_replaced_gesture(app, Some(&workspace));
+    publish_visibility(app, &workspace);
+    app.ui.docking = Some(workspace);
+    if let Some(ctx) = &app.egui_ctx {
+        ctx.request_repaint();
+    }
+}
+
+/// Opens or closes the dock panel of a scope that has a dock place, turning it on or off with it.
+pub(crate) fn set_scope_shown(app: &mut crate::LightcraftApp, scope: Scope, show: bool) -> Result<(), String> {
+    let mut workspace = current(app);
+    let panel = Panel::of_scope(scope);
+    set_visible(&mut workspace, panel, show)?;
+    if show {
+        app.ui.scopes.turn_on(scope);
+        app.dock_revealed = Some(panel);
+    } else {
+        app.ui.scopes.hide(scope);
+    }
+    cancel_replaced_gesture(app, Some(&workspace));
+    app.ui.docking = Some(workspace);
+    Ok(())
+}
+
+/// Brings a docked scope's panel to the front.
+pub(crate) fn reveal_scope(app: &mut crate::LightcraftApp, scope: Scope) -> Result<(), String> {
+    let mut workspace = current(app);
+    let panel = Panel::of_scope(scope);
+    reveal(&mut workspace, panel)?;
+    app.dock_revealed = Some(panel);
+    commit(app, workspace);
+    Ok(())
 }
 
 /// `ui.dock` params: a raw dock action, or an operation.
@@ -424,6 +664,8 @@ fn run(workspace: &mut Workspace, params: &Value) -> Result<(), String> {
     let command: UiDock = serde_json::from_value(params.clone()).map_err(|error| error.to_string())?;
     let action = match command {
         UiDock::Operation(DockOperation::Open { panel }) => return reveal(workspace, panel),
+        // A closed scope reopens where it was, not as a tab of whatever dock is there.
+        UiDock::Operation(DockOperation::Activate { panel }) if panel.scope().is_some() => return reveal(workspace, panel),
         // Activating a closed panel shows it at its last location first.
         UiDock::Operation(DockOperation::Activate { panel }) if !workspace.layout().contains(&panel) => {
             let mut next = workspace.clone();
@@ -433,7 +675,23 @@ fn run(workspace: &mut Workspace, params: &Value) -> Result<(), String> {
             return Ok(());
         }
         UiDock::Action { action } => action,
-        UiDock::Operation(operation) => operation.action(workspace.layout())?,
+        UiDock::Operation(operation) => {
+            // Moving or floating a scope that is not shown opens it first.
+            let closed = match &operation {
+                DockOperation::Move { panel, .. } | DockOperation::Float { panel, .. } => Some(*panel),
+                _ => None,
+            }
+            .filter(|panel| panel.scope().is_some() && !workspace.layout().contains(panel));
+            if let Some(panel) = closed {
+                let mut next = workspace.clone();
+                set_visible(&mut next, panel, true)?;
+                let action = operation.action(next.layout())?;
+                apply(&mut next, action)?;
+                *workspace = next;
+                return Ok(());
+            }
+            operation.action(workspace.layout())?
+        }
     };
     apply(workspace, action)
 }
@@ -445,13 +703,21 @@ fn from_ui(app: &crate::LightcraftApp) -> Workspace {
 fn sync(workspace: &mut Workspace, app: &crate::LightcraftApp) -> Result<(), String> {
     let panels =
         [(Panel::Library, app.ui.left_panel), (Panel::Tools, app.ui.right != crate::state::RightPanel::None), (Panel::Presets, app.ui.presets)];
-    if panels.iter().all(|(panel, visible)| workspace.layout().contains(panel) == *visible) {
+    // A scope without a dock place is under the histogram: it is never opened here. The ones to show go first, as
+    // reopening one of a group closed together brings back the others.
+    let mut scopes: Vec<_> = Scope::ALL
+        .into_iter()
+        .map(|scope| (Panel::of_scope(scope), app.ui.scopes.is_on(scope)))
+        .filter(|(panel, _)| has_place(workspace, *panel))
+        .collect();
+    scopes.sort_by_key(|(_, visible)| !*visible);
+    if panels.iter().chain(&scopes).all(|(panel, visible)| workspace.layout().contains(panel) == *visible) {
         return Ok(());
     }
     // Apply pending visibility changes together. A refused close in a locked workspace leaves
     // the other panels and their recorded places alone as well.
     let mut next = workspace.clone();
-    for (panel, visible) in panels {
+    for (panel, visible) in panels.into_iter().chain(scopes) {
         set_visible(&mut next, panel, visible)?;
     }
     *workspace = next;
@@ -462,6 +728,17 @@ fn publish_visibility(app: &mut crate::LightcraftApp, workspace: &Workspace) {
     let layout = workspace.layout();
     app.ui.left_panel = layout.contains(&Panel::Library);
     app.ui.presets = layout.contains(&Panel::Presets);
+    for scope in Scope::ALL {
+        let panel = Panel::of_scope(scope);
+        if !has_place(workspace, panel) {
+            continue;
+        }
+        if layout.contains(&panel) {
+            app.ui.scopes.turn_on(scope);
+        } else {
+            app.ui.scopes.hide(scope);
+        }
+    }
     if !layout.contains(&Panel::Tools) {
         app.ui.right = crate::state::RightPanel::None;
     } else if app.ui.right == crate::state::RightPanel::None {
@@ -820,6 +1097,13 @@ impl DockPanels<Panel> for Content<'_> {
                 crate::widgets::announce_region(ui, egui::accesskit::Role::Complementary, crate::i18n::tr(Panel::Presets.label()));
                 crate::panels::presets::show(app, ui);
             }
+            Panel::Vectorscope | Panel::Waveform => {
+                if let Some(scope) = panel.scope() {
+                    crate::widgets::announce_region(ui, egui::accesskit::Role::Complementary, crate::i18n::tr(panel.label()));
+                    crate::widgets::register(ui, format!("panel:{}", panel.id()), ui.max_rect());
+                    crate::panels::scopes::show_docked(app, ui, scope);
+                }
+            }
         }
     }
 
@@ -921,13 +1205,18 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
     crate::panels::map::sync_location_filter(app);
     // a track log read on a worker thread lands here
     crate::panels::map::tracks::poll(app, ui.ctx());
+    // a panel its menu moved takes the keyboard focus (a screenshot's own draw leaves it for the window's)
+    let focus = if app.drawing_offscreen { None } else { app.dock_focus.take() };
     let (output, canvas) = {
         let mut content = Content { app: &mut *app, canvas: None };
-        let area = if workspace.locked {
+        let mut area = if workspace.locked {
             DockArea::read_only(AREA, &shown, &*specs, &mut content, dock_config())
         } else {
             DockArea::new(AREA, Bind::given(shown), &*specs, &mut content, dock_config())
         };
+        if let Some(panel) = focus {
+            area = area.focus(panel);
+        }
         let output = area.show(ui);
         (output, content.canvas.take())
     };
@@ -1109,6 +1398,7 @@ fn panel_limits(panel: Panel) -> SizeLimits {
         Panel::Library => (egui::vec2(crate::state::LEFT_WIDTH.min, 120.0), crate::state::LEFT_WIDTH.max),
         Panel::Tools => (egui::vec2(crate::state::RIGHT_WIDTH.min, 120.0), crate::state::RIGHT_WIDTH.max),
         Panel::Presets => (egui::vec2(250.0, 120.0), 520.0),
+        Panel::Vectorscope | Panel::Waveform => (egui::vec2(200.0, 160.0), SizeLimits::BOUND),
     };
     SizeLimits::new(min, egui::vec2(max_width, SizeLimits::BOUND))
 }

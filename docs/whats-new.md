@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Move the Vectorscope and Waveform where you want them
+- Each scope's settings menu can move it to its own column, below the photo view or into a floating window, and back
+  under the histogram. A scope in its own panel grows with the panel and stays up with any tool open. Its place is
+  remembered. For agents and scripts, the new `view.scopePlace` command does the same.
+
 ### Saved locations count library photos only
 - For agents and scripts, a saved location's `photos` count and the ids from `map.location.photos` and
   `map.folder.photos` (without `inView`) no longer include photos that were only browsed in Local and never added to

@@ -254,19 +254,37 @@ fn histogram_command(app: &mut LightcraftApp, command: &str, p: &Value) -> Resul
 }
 
 /// Refuse `selectArea: true` where the controls would not stay open: they close at once unless the Edit panel is
-/// open, the view is not full screen and a scope (`scope` once `show` is applied, or another one) is on.
+/// open or a scope's dock panel is showing, the view is not full screen and a scope (`scope` once `show` is applied,
+/// or another one) is on.
 fn scope_selectable(app: &LightcraftApp, command: &str, p: &Value, scope: crate::state::Scope, show: bool) -> Result<(), String> {
     if p.get("selectArea") != Some(&Value::Bool(true)) {
         return Ok(());
     }
-    if app.ui.right != crate::state::RightPanel::Edit {
+    let edit = app.ui.right == crate::state::RightPanel::Edit;
+    // a dock panel that draws after this command: turning a scope on opens its panel in front
+    let exposed = crate::panels::scopes::docked_exposed(app);
+    let in_dock = crate::state::Scope::ALL.iter().any(|&s| {
+        crate::panels::scopes::placed(app, s)
+            && if s == scope { show && (exposed.contains(&s) || !app.ui.docked_scope_shown(s)) } else { exposed.contains(&s) }
+    });
+    if !edit && !in_dock {
         return Err(format!("{command}: `selectArea` needs the Edit panel open"));
     }
     if app.ui.fullscreen {
         return Err(format!("{command}: `selectArea` is not available in full screen"));
     }
-    if !show && !app.ui.scopes.on().iter().any(|s| *s != scope) {
+    let in_strip = edit
+        && crate::state::Scope::ALL.iter().any(|&s| !crate::panels::scopes::placed(app, s) && if s == scope { show } else { app.ui.scopes.is_on(s) });
+    if !in_dock && !in_strip {
         return Err(format!("{command}: `selectArea` needs a scope that is on"));
+    }
+    Ok(())
+}
+
+/// Refuse to turn off a scope whose dock panel a locked workspace keeps.
+fn scope_closable(app: &LightcraftApp, scope: crate::state::Scope, show: bool) -> Result<(), String> {
+    if !show && workspace_locked(app) && app.ui.docked_scope_shown(scope) {
+        return Err(locked_close_error());
     }
     Ok(())
 }
@@ -357,11 +375,12 @@ fn vectorscope_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, Stri
     let region = scope_region_param(app, COMMAND, p)?;
     changed |= space.is_some() || region.is_some();
     let show = scope_shown_after(app, COMMAND, p, crate::state::Scope::Vectorscope, changed)?;
+    scope_closable(app, crate::state::Scope::Vectorscope, show)?;
     scope_selectable(app, COMMAND, p, crate::state::Scope::Vectorscope, show)?;
+    scope_set(app, crate::state::Scope::Vectorscope, show)?;
     app.ui.scope_region = region.unwrap_or(app.ui.scope_region);
     app.ui.vectorscope = set;
     app.ui.scope_space = space.unwrap_or(app.ui.scope_space);
-    scope_set(app, crate::state::Scope::Vectorscope, show);
     Ok(scope_result(app, crate::state::Scope::Vectorscope, set))
 }
 
@@ -396,11 +415,12 @@ fn waveform_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String>
     let region = scope_region_param(app, COMMAND, p)?;
     changed |= space.is_some() || region.is_some();
     let show = scope_shown_after(app, COMMAND, p, crate::state::Scope::Waveform, changed)?;
+    scope_closable(app, crate::state::Scope::Waveform, show)?;
     scope_selectable(app, COMMAND, p, crate::state::Scope::Waveform, show)?;
+    scope_set(app, crate::state::Scope::Waveform, show)?;
     app.ui.scope_region = region.unwrap_or(app.ui.scope_region);
     app.ui.waveform = set;
     app.ui.scope_space = space.unwrap_or(app.ui.scope_space);
-    scope_set(app, crate::state::Scope::Waveform, show);
     Ok(scope_result(app, crate::state::Scope::Waveform, set))
 }
 
@@ -411,23 +431,34 @@ fn scope_shown_after(app: &LightcraftApp, command: &str, p: &Value, scope: crate
     Ok(bool_param(command, p, "show")?.unwrap_or(if changed { on } else { !on }))
 }
 
-/// Turn `scope` on (it comes to the front, unless it already was on and `show` only repeats that) or off.
-fn scope_set(app: &mut LightcraftApp, scope: crate::state::Scope, show: bool) {
-    match (show, app.ui.scopes.is_on(scope)) {
+/// Turn `scope` on or off. Under the histogram it comes to the front, unless it already was on and `show` only
+/// repeats that; with a dock place, its panel opens there or closes.
+fn scope_set(app: &mut LightcraftApp, scope: crate::state::Scope, show: bool) -> Result<(), String> {
+    let on = app.ui.scopes.is_on(scope);
+    if crate::panels::scopes::placed(app, scope) {
+        if show != on {
+            return crate::docking::set_scope_shown(app, scope, show);
+        }
+        return Ok(());
+    }
+    match (show, on) {
         (true, false) => app.ui.scopes.show(scope),
         (false, true) => app.ui.scopes.hide(scope),
         _ => {}
     }
+    Ok(())
 }
 
-/// A scope command's result: its settings, whether it is on (`show`), whether it is in front (`front`), the
+/// A scope command's result: its settings, whether it is on (`show`), where it is (`place`), whether it is in front
+/// (`front`: the tab under the histogram, or showing in its dock panel), the
 /// colour space the scopes measure in (`space`), and the shared rectangle (`area`, null for the whole photo) and
 /// whether its controls are open (`selectArea`).
 fn scope_result(app: &LightcraftApp, scope: crate::state::Scope, set: impl serde::Serialize) -> Value {
     let mut out = serde_json::to_value(set).unwrap_or_default();
     if let Some(o) = out.as_object_mut() {
         o.insert("show".into(), json!(app.ui.scopes.is_on(scope)));
-        o.insert("front".into(), json!(app.ui.scopes.front() == Some(scope)));
+        o.insert("front".into(), json!(scope_in_front(app, scope)));
+        o.insert("place".into(), json!(crate::docking::scope_place(app, scope).name()));
         o.insert("space".into(), json!(app.ui.scope_space.id()));
         let region = app.ui.scope_region.for_session(&app.session);
         o.insert("area".into(), json!(region.area));
@@ -436,8 +467,55 @@ fn scope_result(app: &LightcraftApp, scope: crate::state::Scope, set: impl serde
     out
 }
 
+/// Whether `scope` is the tab in front under the histogram, or showing in its dock panel.
+fn scope_in_front(app: &LightcraftApp, scope: crate::state::Scope) -> bool {
+    if crate::panels::scopes::placed(app, scope) {
+        crate::panels::scopes::docked_exposed(app).contains(&scope)
+    } else {
+        crate::panels::scopes::strip_front(app) == Some(scope)
+    }
+}
+
+/// `view.scopePlace {scope: "vectorscope" | "waveform", place: "histogram" | "column" | "below" | "floating",
+/// rect?: [x, y, width, height]}`: move a scope under the histogram or to a dock panel (a column of its own, under
+/// the photo view, or floating, at `rect` when given), turning it on. Bad parameters and a locked workspace are
+/// errors and change nothing.
+fn scope_place_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
+    use crate::docking::ScopePlace;
+    const COMMAND: &str = "view.scopePlace";
+    let scope = p
+        .get("scope")
+        .and_then(|s| serde_json::from_value::<crate::state::Scope>(s.clone()).ok())
+        .ok_or_else(|| format!("{COMMAND}: `scope` must be vectorscope or waveform"))?;
+    let place = p
+        .get("place")
+        .and_then(Value::as_str)
+        .and_then(ScopePlace::parse)
+        .ok_or_else(|| format!("{COMMAND}: `place` must be histogram, column, below or floating"))?;
+    let rect = match p.get("rect") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let rect = serde_json::from_value::<[f32; 4]>(value.clone())
+                .ok()
+                .filter(|r| r.iter().all(|v| v.is_finite()) && r[2] > 0.0 && r[3] > 0.0)
+                .ok_or_else(|| format!("{COMMAND}: `rect` must be [x, y, width, height] with a positive size"))?;
+            if place != ScopePlace::Floating {
+                return Err(format!("{COMMAND}: `rect` only goes with the floating place"));
+            }
+            Some(rect)
+        }
+    };
+    crate::docking::place_scope(app, scope, place, rect)?;
+    Ok(json!({
+        "scope": scope,
+        "place": crate::docking::scope_place(app, scope).name(),
+        "on": app.ui.scopes.is_on(scope),
+        "front": scope_in_front(app, scope),
+    }))
+}
+
 /// `view.scopeFront {scope: "vectorscope" | "waveform"}`: bring a scope that is on to the front of the tabs under the
-/// histogram. A scope that is off, or one that is unknown, is an error and changes nothing. Returns the scope in front
+/// histogram, or show its dock panel. A scope that is off, or one that is unknown, is an error and changes nothing. Returns the scope in front
 /// and the ones that are on, in order.
 fn scope_front_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     const COMMAND: &str = "view.scopeFront";
@@ -445,8 +523,13 @@ fn scope_front_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, Stri
         .get("scope")
         .and_then(|s| serde_json::from_value::<crate::state::Scope>(s.clone()).ok())
         .ok_or_else(|| format!("{COMMAND}: `scope` must be vectorscope or waveform"))?;
-    if !app.ui.scopes.bring_to_front(scope) {
+    let docked = crate::panels::scopes::placed(app, scope);
+    let on = if docked { app.ui.scopes.is_on(scope) } else { app.ui.scopes.bring_to_front(scope) };
+    if !on {
         return Err(format!("{COMMAND}: the {} is not on; turn it on first", crate::i18n::tr(crate::panels::scopes::label_of(scope))));
+    }
+    if docked {
+        crate::docking::reveal_scope(app, scope)?;
     }
     Ok(json!({"front": scope, "on": app.ui.scopes.on()}))
 }
@@ -1174,13 +1257,26 @@ fn ui_commands_4(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
             let hide = forced.unwrap_or(!(u.all_panels_hidden() || u.no_panel_shown() && u.hidden_panels.is_none()));
             if hide {
                 // a locked workspace keeps its panels: nothing is hidden, not even the filmstrip
-                if workspace_locked(app) && (app.ui.left_panel || app.ui.presets || app.ui.right != RightPanel::None) {
+                let docked = crate::state::Scope::ALL.map(|scope| app.ui.docked_scope_shown(scope));
+                if workspace_locked(app) && (app.ui.left_panel || app.ui.presets || app.ui.right != RightPanel::None || docked.contains(&true)) {
                     return Some(Err(locked_close_error()));
                 }
                 if !app.ui.no_panel_shown() {
+                    for (scope, shown) in crate::state::Scope::ALL.into_iter().zip(docked) {
+                        if shown && let Err(error) = scope_set(app, scope, false) {
+                            return Some(Err(error));
+                        }
+                    }
+                    let [vectorscope, waveform] = docked;
                     let u = &mut app.ui;
-                    u.hidden_panels =
-                        Some(crate::state::HiddenPanels { left_panel: u.left_panel, right: u.right, presets: u.presets, filmstrip: u.filmstrip });
+                    u.hidden_panels = Some(crate::state::HiddenPanels {
+                        left_panel: u.left_panel,
+                        right: u.right,
+                        presets: u.presets,
+                        filmstrip: u.filmstrip,
+                        vectorscope,
+                        waveform,
+                    });
                     u.left_panel = false;
                     u.presets = false;
                     u.filmstrip = false;
@@ -1196,6 +1292,11 @@ fn ui_commands_4(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
                         app.ui.filmstrip = was.filmstrip;
                         if was.right != RightPanel::None {
                             show_right_panel(app, false);
+                        }
+                        for (scope, shown) in crate::state::Scope::ALL.into_iter().zip([was.vectorscope, was.waveform]) {
+                            if shown && let Err(error) = scope_set(app, scope, true) {
+                                return Some(Err(error));
+                            }
                         }
                     }
                     _ => {
@@ -1373,6 +1474,7 @@ fn ui_commands_5(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         "view.vectorscope" => vectorscope_command(app, p),
         "view.waveform" => waveform_command(app, p),
         "view.scopeFront" => scope_front_command(app, p),
+        "view.scopePlace" => scope_place_command(app, p),
         "view.maskEffects" => bool_param(id, p, "show").and_then(|show| {
             let photo = app.mask_preview_photo().ok_or("view.maskEffects needs a photo with masks in the Masking panel")?;
             let hidden = app.mask_effects_hidden();

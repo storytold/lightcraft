@@ -114,6 +114,7 @@ impl LightcraftApp {
             quit_confirmed: false,
             egui_ctx: None,
             dock_revealed: None,
+            dock_focus: None,
             edit_saves_refused: (0, Vec::new()),
             text_save_escape: false,
             control_rx: None,
