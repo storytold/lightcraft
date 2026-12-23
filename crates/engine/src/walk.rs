@@ -37,7 +37,7 @@ pub const MAX_ENTRIES: usize = 1_000_000;
 pub struct Walked {
     /// The files `keep` accepted, in path order, folder by folder (depth first).
     pub files: Vec<PathBuf>,
-    /// The walk stopped at a [`Limits`] bound: there may be more files.
+    /// A walk or the shared folder set reached a [`Limits`] bound: files may be missing or repeated.
     pub truncated: bool,
     /// Directory entries looked at.
     pub entries: usize,
@@ -327,14 +327,82 @@ pub(crate) fn already_named(files: &mut FileNames, path: &Path) -> bool {
     path.file_name().and_then(|name| files.get_mut(name)).is_some_and(|seen| std::mem::replace(seen, true))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Coverage {
+    Listed,
+    Complete,
+}
+
+#[derive(Default)]
+pub(crate) struct FolderVisits {
+    folders: std::collections::HashMap<PathBuf, Coverage>,
+    // The current depth-first branch, including ancestors reached through links.
+    ancestors: Vec<(usize, PathBuf)>,
+}
+
+impl FolderVisits {
+    fn coverage(&mut self, depth: usize, dir: Option<&Path>) -> Option<Coverage> {
+        while self.ancestors.last().is_some_and(|(level, _)| *level >= depth) {
+            self.ancestors.pop();
+        }
+        self.folders.get(dir?).copied()
+    }
+
+    // A later root can reach farther. Revisit these folders for their subfolders only.
+    fn incomplete(&mut self) {
+        for (_, parent) in self.ancestors.drain(..) {
+            self.folders.insert(parent, Coverage::Listed);
+        }
+    }
+
+    fn listed(&mut self, dir: PathBuf, depth: usize, limit: usize, out: &mut Walked) {
+        if self.folders.len() < limit || self.folders.contains_key(&dir) {
+            self.folders.insert(dir.clone(), Coverage::Complete);
+            self.ancestors.push((depth, dir));
+        } else {
+            // Keep the files from each root even when we cannot remember any more folders.
+            if !out.truncated {
+                log::warn!("import: reached the shared limit of {limit} folders, overlapping sources may repeat files");
+            }
+            out.truncated = true;
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct WalkOptions<'a> {
     pub note: Option<(NoteFolder<'a>, bool)>,
     /// Known regular files needed only in the listing (Fast sync).
     pub list_only: Option<&'a dyn Fn(&Path) -> bool>,
     /// Folders already listed in this import, shared across overlapping roots.
-    pub visited: Option<&'a mut HashSet<PathBuf>>,
+    pub visited: Option<&'a mut FolderVisits>,
     pub named: Option<&'a mut NamedFiles>,
+}
+
+fn listed_type(e: &std::fs::DirEntry, p: &Path, listed: &mut Option<Vec<(std::ffi::OsString, EntryKind)>>) -> Option<std::fs::FileType> {
+    let mut size = None;
+    let is_hidden = hidden_with_metadata(p, || {
+        let metadata = e.metadata()?;
+        size = Some(metadata.len());
+        Ok(metadata)
+    });
+    if is_hidden && listed.is_none() {
+        return None;
+    }
+    let ft = e.file_type();
+    if let Some(listed) = listed.as_mut() {
+        let kind = match &ft {
+            Ok(t) if t.is_symlink() => EntryKind::Other,
+            Ok(t) if t.is_dir() => EntryKind::Folder,
+            Ok(t) if t.is_file() => EntryKind::File(size),
+            _ => EntryKind::Other,
+        };
+        listed.push((e.file_name(), kind));
+    }
+    if is_hidden {
+        return None;
+    }
+    ft.ok()
 }
 
 pub(crate) fn walk(
@@ -365,18 +433,23 @@ pub(crate) fn walk(
         if library.as_ref().is_some_and(|l| l.keeps_out(&path)) {
             continue;
         }
-        if let (Some(seen), Some(dir)) = (&visited, &resolved)
-            && seen.contains(dir)
-        {
+        let coverage = visited.as_mut().and_then(|v| v.coverage(depth, resolved.as_deref()));
+        if coverage == Some(Coverage::Complete) {
             continue;
         }
         if depth >= limits.max_depth {
             out.truncated = true;
+            if let Some(v) = &mut visited {
+                v.incomplete();
+            }
             continue;
         }
         let modified = if note.as_ref().is_some_and(|n| n.1) { settled_time(&path) } else { None };
         let Ok(rd) = std::fs::read_dir(&path) else {
             out.unreadable = out.unreadable.saturating_add(1);
+            if let Some(v) = &mut visited {
+                v.incomplete();
+            }
             continue;
         };
         let mut children = Vec::new();
@@ -405,29 +478,7 @@ pub(crate) fn walk(
                 listed.push((e.file_name(), EntryKind::File(None)));
                 continue;
             }
-            let mut size = None;
-            let is_hidden = hidden_with_metadata(&p, || {
-                let metadata = e.metadata()?;
-                size = Some(metadata.len());
-                Ok(metadata)
-            });
-            if is_hidden && listed.is_none() {
-                continue;
-            }
-            let ft = e.file_type();
-            if let Some(listed) = listed.as_mut() {
-                let kind = match &ft {
-                    Ok(t) if t.is_symlink() => EntryKind::Other,
-                    Ok(t) if t.is_dir() => EntryKind::Folder,
-                    Ok(t) if t.is_file() => EntryKind::File(size),
-                    _ => EntryKind::Other,
-                };
-                listed.push((e.file_name(), kind));
-            }
-            if is_hidden {
-                continue;
-            }
-            let Ok(ft) = ft else { continue };
+            let Some(ft) = listed_type(&e, &p, &mut listed) else { continue };
             let mut child = None;
             let dir = if ft.is_symlink() {
                 if library.as_ref().is_some_and(|l| l.keeps_file_out(&p)) {
@@ -465,10 +516,7 @@ pub(crate) fn walk(
             } else {
                 false
             };
-            if !dir
-                && let Some(files) = explicit.as_mut()
-                && already_named(files, &p)
-            {
+            if !dir && (coverage == Some(Coverage::Listed) || explicit.as_mut().is_some_and(|files| already_named(files, &p))) {
                 continue;
             }
             children.push((p, dir, child));
@@ -478,12 +526,12 @@ pub(crate) fn walk(
         {
             break;
         }
-        // A later explicit root still gets its own budget if this listing was cut short.
-        if complete
-            && let (Some(seen), Some(dir)) = (&mut visited, resolved)
-            && seen.len() < limits.max_entries
-        {
-            seen.insert(dir);
+        if let Some(v) = &mut visited {
+            if complete && let Some(dir) = resolved {
+                v.listed(dir, depth, limits.max_entries, &mut out);
+            } else {
+                v.incomplete();
+            }
         }
         children.sort();
         let below = depth.saturating_add(1);

@@ -234,16 +234,16 @@ pub fn parse_preset_file(name: &str, bytes: &[u8]) -> Result<Vec<Preset>, String
 /// Expand files/folders (recursively, bounded: see [`crate::walk`]) into preset files
 /// (`.lcpreset`, `.xmp`).
 pub fn expand_preset_paths(paths: &[String]) -> Vec<String> {
-    preset_batches(paths).flat_map(|(_, _, files)| files).collect()
+    preset_batches(paths).flat_map(|(_, _, files, _)| files).collect()
 }
 
 /// Keep each folder's files together so its spelling still decides their preset group.
-pub(crate) fn preset_batches(paths: &[String]) -> impl Iterator<Item = (&str, bool, Vec<String>)> {
+pub(crate) fn preset_batches(paths: &[String]) -> impl Iterator<Item = (&str, bool, Vec<String>, bool)> {
     let preset_file = |p: &Path| {
         let ext = p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
         ext == LCPRESET_EXT || ["xmp", "lrtemplate", "zip", "lmp", "mplumpack", crate::cmd::mask_effect_files::EFFECT_EXT].contains(&ext.as_str())
     };
-    let mut visited = std::collections::HashSet::new();
+    let mut visited = crate::walk::FolderVisits::default();
     let mut named = crate::walk::NamedFiles::new();
     let mut unique = std::collections::HashSet::new();
     let inputs: Vec<_> = paths
@@ -270,17 +270,19 @@ pub(crate) fn preset_batches(paths: &[String]) -> impl Iterator<Item = (&str, bo
         .collect();
     inputs.into_iter().map(move |(p, from_dir, parent)| {
         let path = Path::new(p);
+        let mut truncated = false;
         let files = if from_dir {
             let options =
                 crate::walk::WalkOptions { visited: (paths.len() > 1).then_some(&mut visited), named: Some(&mut named), ..Default::default() };
             let w = crate::walk::walk(path, None, Default::default(), preset_file, |_| true, options);
+            truncated = w.truncated;
             w.files.into_iter().map(|f| f.to_string_lossy().into_owned()).collect()
         } else if parent.and_then(|dir| named.get_mut(&dir)).is_some_and(|files| crate::walk::already_named(files, path)) {
             Vec::new()
         } else {
             vec![p.clone()]
         };
-        (p.as_str(), from_dir, files)
+        (p.as_str(), from_dir, files, truncated)
     })
 }
 

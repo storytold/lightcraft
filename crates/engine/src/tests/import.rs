@@ -8616,9 +8616,42 @@ fn overlapping_roots_keep_a_depth_limited_child_eligible() {
 }
 
 #[test]
+fn overlapping_roots_reach_a_grandchild_without_repeating_the_childs_files() {
+    let dir = temp_dir("overlapping-grandchild");
+    let child = nested(&dir, 1);
+    let photo = nested(&child, 1).join("photo.png");
+    write_png(&photo, 1);
+    std::fs::write(child.join("notes.txt"), "x").unwrap();
+    let paths = [dir.to_string_lossy().into_owned(), child.to_string_lossy().into_owned()];
+    let report = crate::import::expand_report(&paths, None, crate::walk::Limits { max_depth: 2, max_entries: 10 });
+    assert!(report.truncated);
+    assert_eq!(report.files, [photo.to_string_lossy()]);
+    assert_eq!(report.unsupported, 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn overlapping_roots_report_when_the_folder_cache_fills() {
+    let dir = temp_dir("overlapping-cache");
+    let child = nested(&dir, 1);
+    let other = dir.join("other");
+    write_png(&child.join("one.png"), 1);
+    write_png(&other.join("two.png"), 2);
+    let paths = [child.to_string_lossy().into_owned(), other.to_string_lossy().into_owned()];
+    let limits = crate::walk::Limits { max_depth: 2, max_entries: 1 };
+    let report = crate::import::expand_report(&paths, None, limits);
+    assert_eq!(report.files.len(), 2, "both roots have their own entry budget");
+    assert!(report.truncated, "the shared folder set could not remember both roots");
+    assert!(!crate::import::expand_report(&[paths[0].clone(), paths[0].clone()], None, limits).truncated);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn overlapping_preset_paths_keep_repeated_missing_files_once() {
-    let missing = temp_dir("missing-preset").join("absent.xmp").to_string_lossy().into_owned();
+    let dir = temp_dir("missing-preset");
+    let missing = dir.join("absent.xmp").to_string_lossy().into_owned();
     assert_eq!(crate::presets::expand_preset_paths(&[missing.clone(), missing.clone()]), [missing]);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(unix)]

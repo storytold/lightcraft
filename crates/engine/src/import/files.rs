@@ -99,7 +99,7 @@ pub(crate) fn expand_noting(
 pub struct Expansion {
     /// Supported files, folders walked recursively and deduplicated by path, in walk order.
     pub files: Vec<String>,
-    /// A walk stopped at a depth or entry bound: there may be more files.
+    /// A walk or the shared folder set hit a limit: files may be missing or repeated.
     pub truncated: bool,
     /// Folders whose contents couldn't be listed (permissions, a folder that vanished or went offline).
     pub unreadable: usize,
@@ -156,7 +156,7 @@ fn expand_filtered(
     known: Option<&std::collections::HashSet<&Path>>,
 ) -> Expansion {
     let mut out = Expansion::default();
-    let mut visited = std::collections::HashSet::new();
+    let mut visited = crate::walk::FolderVisits::default();
     for p in paths {
         let p = Path::new(p);
         // (the library's folder itself is walked too: the walk stays out of its data folders)
@@ -180,7 +180,7 @@ fn expand_filtered(
             let w = crate::walk::walk(p, skip, limits, keep, |_| true, options);
             if w.truncated {
                 log::warn!(
-                    "import: stopped looking in {} after {} entries (limits: {} entries, {} folder levels)",
+                    "import: reached a limit in {} after {} entries (limits: {} entries or shared folders, {} folder levels)",
                     p.display(),
                     w.entries,
                     limits.max_entries,
