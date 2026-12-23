@@ -267,9 +267,9 @@ fn hex_field(ui: &mut egui::Ui, owner: egui::Id, name: &str, rgb: [u8; 3]) -> Op
     }
     let out = TextField::new(crate::i18n::tr("Hex"), Bind::bound(&mut text)).id(key.with("field")).submits().show_at(ui, rect);
     crate::widgets::register_response(format!("field:{name}Hex"), out.response.rect, &out.response);
-    // (what is typed is kept while the field has the keyboard; otherwise it shows the colour)
+    // (what is typed is kept while the field, or the text part in it, has the keyboard; otherwise it shows the colour)
     let committed = out.events.committed().cloned();
-    if out.response.has_focus() && committed.is_none() {
+    if crate::text_field::has_focus_id(ui.ctx(), key.with("field")) && committed.is_none() {
         ui.data_mut(|d| d.insert_temp(key, text));
     } else {
         ui.data_mut(|d| d.remove::<String>(key));
