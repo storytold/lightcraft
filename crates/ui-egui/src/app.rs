@@ -111,6 +111,7 @@ impl LightcraftApp {
             smart_rules_refocus: Default::default(),
             quit_confirmed: false,
             egui_ctx: None,
+            dock_revealed: None,
             edit_saves_refused: (0, Vec::new()),
             text_save_escape: false,
             control_rx: None,
@@ -226,6 +227,7 @@ impl LightcraftApp {
             export: None,
             export_queue: Default::default(),
             tasks: Default::default(),
+            recipes: Default::default(),
             lens_lookup: None,
             last_export_result: None,
             slideshow_export_reported: true,
@@ -530,7 +532,53 @@ impl LightcraftApp {
         }
         // the photos a rating, flag or label command acts on, read before it moves the selection on
         let cull_targets = cull_toast::targets(self, id, &params);
+        let relinked = if id == "photo.relink" {
+            params
+                .get("id")
+                .and_then(Value::as_u64)
+                .map(lightcraft_catalog::PhotoId)
+                .or(self.session.active())
+                .and_then(|id| self.session.catalog.photo(id).cloned())
+        } else {
+            None
+        };
+        let redo_relink = id == "edit.redo" && self.session.redo_is_relink();
         let r = self.session.execute(id, &params).map_err(CommandError::from);
+        let not_saved = r.as_ref().is_err_and(|e| e.kind == ErrorKind::NotSaved);
+        if r.is_ok() || not_saved {
+            let library = self.session.library_generation();
+            if redo_relink {
+                self.recipes.forget_library(library);
+            }
+            if let Some(photo) = relinked {
+                // A relink can replace bytes at a path shared by copies with other spellings or hashes.
+                // Invalidate the old path and every family path without probing the disk again.
+                let root = photo.copy_of.unwrap_or(photo.id);
+                let paths = std::iter::once(&photo)
+                    .chain(self.session.catalog.photos().filter(|p| p.copy_of.unwrap_or(p.id) == root))
+                    .filter_map(|p| match &p.source {
+                        lightcraft_catalog::Source::File { path } => Some(path.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                self.recipes.forget_paths(library, &paths);
+            }
+            if matches!(id, "library.findMissing" | "library.findMissingOnOtherDrives") {
+                let found = r
+                    .as_ref()
+                    .ok()
+                    .or((id == "library.findMissing").then_some(&params))
+                    .and_then(|value| value.get("found"))
+                    .and_then(Value::as_array);
+                if let Some(found) = found {
+                    let paths = found.iter().flat_map(|hit| ["from", "to"].map(|field| hit.get(field).and_then(Value::as_str))).flatten().collect();
+                    self.recipes.forget_paths(library, &paths);
+                } else if not_saved {
+                    // A direct search applied the relinks in memory but lost the updated paths with the result.
+                    self.recipes.forget_library(library);
+                }
+            }
+        }
         self.after_command(id, &params, &r);
         if r.is_ok()
             && let Some(targets) = cull_targets
@@ -1371,7 +1419,7 @@ impl LightcraftApp {
     }
 }
 
-/// The app's first frame starts the GPU device warm-up (`app.gpu`), on a thread that loads the
+/// Photo work or an explicit GPU request can start warming up the GPU on a thread that loads the
 /// driver. A process that ends while it does crashes inside the driver (issue #620; in CI, tests
 /// killed by SIGSEGV after they had passed). The window ends through [`LightcraftApp::shutdown`],
 /// which decides that itself; any other end (a test returning, a headless run) passes through here

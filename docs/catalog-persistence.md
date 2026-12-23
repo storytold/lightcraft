@@ -104,7 +104,7 @@ back either); changes made since, in the newer version, are in the files that we
 
 The settings of the library (`prefs.json` beside the catalog: metadata presets, the preset applied on import) are not kept
 that way, and an older version skips a preset field it doesn't know without saying so. A preset saved with an ISO country
-code (kept since catalog format 28) sets its other fields there, but not the code, also on the photos an import applies it
+code (kept since catalog format 29) sets its other fields there, but not the code, also on the photos an import applies it
 to. Before going back, choose another preset for import (or none), or expect to set those codes again in the newer version:
 opening the library there does not apply the preset to photos already imported.
 
