@@ -6,6 +6,7 @@ use super::{
 use crate::panels::masking::controls::Hit;
 use crate::state::RegionTarget;
 use craft::theme::TypeRole;
+use lightcraft_catalog::PhotoId;
 
 /// What the user did to a face box this frame.
 pub(super) enum RegionEdit {
@@ -941,18 +942,124 @@ fn radial_body_contains(shape: &MaskShape, at: Point, map: &CanvasMap) -> bool {
     x * x + y * y <= 1.0
 }
 
+/// A press the Colour Range eyedropper's pane took: the photo and selected mask it was made on, and its
+/// place (normalized by the map of the pane it began in).
+type AreaPress = (PhotoId, Option<u32>, Point);
+
+/// Memory key: the [`AreaPress`] still held, kept for the frame of its release, where egui no longer
+/// has it.
+fn color_area_press() -> egui::Id {
+    egui::Id::unique("lc-color-area-press")
+}
+
+/// Forget that press: the release that comes samples no rectangle.
+pub(crate) fn forget_color_area_press(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove::<AreaPress>(color_area_press()));
+}
+
 /// Colour Range eyedropper: a click samples the colour under it for the selected mask's
-/// colour range, at normalized frame coordinates (crop, rotation and zoom aware);
-/// ⇧-click adds a sample (up to 5).
-pub(super) fn color_range_pick(app: &mut LightcraftApp, ui: &egui::Ui, resp: &egui::Response, map: &CanvasMap) {
-    if resp.clicked()
-        && let Some(q) = resp.interact_pointer_pos()
+/// colour range, and a drag samples the colours of the rectangle it draws, at normalized frame
+/// coordinates (crop, rotation and zoom aware); ⇧ adds to the samples.
+///
+/// `clip` is the pane the photo shows in: a rectangle begins only there and stays inside it.
+pub(super) fn color_range_pick(app: &mut LightcraftApp, ui: &egui::Ui, resp: &egui::Response, map: &CanvasMap, clip: Rect) {
+    let Some(photo) = app.session.active() else { return };
+    // a rectangle from another photo or mask, or one whose release never came here, samples nothing
+    if let Some(Gesture::ColorArea { photo: of, mask, .. }) = app.gesture
+        && (of != photo || mask != app.session.active_mask || !(ui.input(|i| i.pointer.primary_down()) || resp.drag_stopped()))
     {
-        let n = map.norm(q);
-        let add = ui.input(|i| i.modifiers.shift);
-        if let Err(e) = app.run("mask.sampleColor", json!({"x": n.x, "y": n.y, "add": add})) {
-            app.toast(ui.ctx(), e);
+        app.gesture = None;
+        forget_color_area_press(ui.ctx());
+    }
+    // The framework gives a frame at most one press, as its last pointer event: a release in this frame
+    // is an earlier press's, so it is paired before this frame's press is kept.
+    let release = release_event(ui);
+    let released = release.map(|(pos, _)| pos);
+    let ended: Option<AreaPress> = released.and_then(|_| ui.data(|d| d.get_temp(color_area_press())));
+    if released.is_some() {
+        forget_color_area_press(ui.ctx());
+    }
+    // (a press on a popup or another control over the photo, or off the pane, forgets an older one)
+    if ui.input(|i| i.pointer.primary_pressed()) {
+        // egui's response drops the button on a frame that also holds a release, so ask its hit test
+        // who has this point (the navigator shares the loupe's layer)
+        let at = ui
+            .input(|i| i.pointer.press_origin())
+            .filter(|q| clip.contains(*q) && ui.ctx().widgets_at(ui.ctx().viewport_id(), *q).is_some_and(|(_, _, drag)| drag == Some(resp.id)));
+        let mask = app.session.active_mask;
+        ui.data_mut(|d| match at {
+            Some(q) => {
+                d.insert_temp(color_area_press(), (photo, mask, map.norm(q)));
+            }
+            None => d.remove::<AreaPress>(color_area_press()),
+        });
+    }
+    // ⇧ as it was held at the release, which may be gone from the frame's state by its end
+    let add = match release {
+        Some((_, m)) => m.shift,
+        None => ui.input(|i| i.modifiers.shift),
+    };
+    if resp.clicked() {
+        // (where it was let go: the pointer may be on the next press by now)
+        if let Some(q) = released.or_else(|| resp.interact_pointer_pos()) {
+            let n = map.norm(q);
+            if let Err(e) = app.run("mask.sampleColor", json!({"x": n.x, "y": n.y, "add": add})) {
+                app.toast(ui.ctx(), e);
+            }
         }
+        return;
+    }
+    if resp.drag_started_by(egui::PointerButton::Primary)
+        && let Some((of, on, a)) = ui.data(|d| d.get_temp::<AreaPress>(color_area_press()))
+        && of == photo
+        && on == app.session.active_mask
+    {
+        // from where the button went down (a drag is recognized only after some movement), and only
+        // on the mask it went down on
+        app.gesture = Some(Gesture::ColorArea { photo, mask: on, a });
+    }
+    if let Some(Gesture::ColorArea { a, .. }) = app.gesture {
+        if let Some(q) = released {
+            app.gesture = None;
+            sample_color_area(app, ui, map, map.screen(a), clip.clamp(q), add);
+        } else if let Some(q) = resp.interact_pointer_pos() {
+            let t = Tokens::get(ui.ctx());
+            let p = ui.painter_at(clip);
+            let area = Rect::from_two_pos(map.screen(a), clip.clamp(q));
+            p.rect_stroke(area, 0.0, Stroke::new(3.0, t.shade(140)), StrokeKind::Middle);
+            p.rect_stroke(area, 0.0, Stroke::new(1.5, t.photo_mark), StrokeKind::Middle);
+        }
+    } else if let Some(q) = released
+        && let Some((of, on, a)) = ended
+        && of == photo
+        && on == app.session.active_mask
+    {
+        // a fast flick moves and lets go without egui ever reporting a drag (on the mask it began on)
+        sample_color_area(app, ui, map, map.screen(a), clip.clamp(q), add);
+    }
+}
+
+/// Sample the colours of the rectangle between screen points `a` and `b`. One that never opened
+/// (a press held still) samples nothing.
+fn sample_color_area(app: &mut LightcraftApp, ui: &egui::Ui, map: &CanvasMap, a: Pos2, b: Pos2, add: bool) {
+    if a.distance(b) < 2.0 {
+        return;
+    }
+    let (a, b) = (map.norm(a), map.norm(b));
+    match app.run("mask.sampleColor", json!({"x": a.x, "y": a.y, "x2": b.x, "y2": b.y, "add": add})) {
+        Ok(v) if v["added"].as_u64() == Some(0) => {
+            let text = if v["leftOut"].as_bool() == Some(true) {
+                crate::i18n::tr("The new colours are too small here: click them or drag a tighter area")
+            } else {
+                crate::i18n::tr("These colours are already sampled")
+            };
+            app.toast(ui.ctx(), text);
+        }
+        Ok(v) if v["full"].as_bool() == Some(true) => {
+            app.toast(ui.ctx(), crate::i18n::tr("The colour range is now full (64 samples): some colours were left out"));
+        }
+        Ok(_) => {}
+        Err(e) => app.toast(ui.ctx(), e),
     }
 }
 
@@ -1033,7 +1140,7 @@ pub(super) fn mask_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &eg
         if resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         }
-        color_range_pick(app, ui, resp, map);
+        color_range_pick(app, ui, resp, map, clip);
         return;
     }
     if app.ui.tool == "object" {
@@ -1644,9 +1751,15 @@ fn grip_gestures(
 
 /// Where a primary release among this frame's events let go.
 fn released_at(ui: &egui::Ui) -> Option<egui::Pos2> {
+    release_event(ui).map(|(pos, _)| pos)
+}
+
+/// Where a primary release among this frame's events let go, and the modifiers held at that moment
+/// (the frame's own modifiers are those at its end, after a key lifted in the same frame).
+fn release_event(ui: &egui::Ui) -> Option<(egui::Pos2, egui::Modifiers)> {
     ui.input(|i| {
         i.events.iter().find_map(|e| match e {
-            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => Some(*pos),
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers } => Some((*pos, *modifiers)),
             _ => None,
         })
     })
