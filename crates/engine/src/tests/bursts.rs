@@ -280,10 +280,16 @@ fn a_virtual_copy_is_no_look_alike_of_its_photo() {
     assert_eq!((&r["groups"], &r["picked"]), (&json!(0), &json!(0)), "{r}");
     assert_eq!((an(&s, photo).group, an(&s, copy).group), (None, None));
     let all: Vec<PhotoId> = shots.iter().map(|p| p.1).chain([copy]).collect();
-    let r = s.execute("photo.analyze", &json!({"ids": all.iter().map(|p| p.0).collect::<Vec<_>>()})).unwrap();
-    assert_eq!(r["groups"], 1, "{r}");
-    assert!(an(&s, copy).group.is_some());
-    assert!(all.iter().all(|id| an(&s, *id).group == an(&s, copy).group), "one burst: {r}");
-    assert_eq!(all.iter().filter(|id| an(&s, **id).best).count(), 1, "{r}");
+    // also when the capture time of one of the two was edited
+    for (moved, to) in [(copy, "2026-05-01T10:00:00"), (copy, "2026-05-01T09:00:00"), (copy, "2026-05-01T11:00:00"), (photo, "2026-05-01T09:00:00")] {
+        for (id, time) in [(photo, "2026-05-01T10:00:00"), (copy, "2026-05-01T10:00:00"), (moved, to)] {
+            s.commit("t", Op::SetCaptured { id, captured: Some(time.into()) }).unwrap();
+        }
+        let r = s.execute("photo.analyze", &json!({"ids": all.iter().map(|p| p.0).collect::<Vec<_>>()})).unwrap();
+        assert_eq!(r["groups"], 1, "{r}");
+        assert!(an(&s, copy).group.is_some());
+        assert!(all.iter().all(|id| an(&s, *id).group == an(&s, copy).group), "one burst: {r}");
+        assert_eq!(all.iter().filter(|id| an(&s, **id).best).count(), 1, "{r}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
