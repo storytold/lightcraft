@@ -4,13 +4,17 @@
 
 use craft::behavior::dock::{
     Action, Column, ColumnLocation, DockEdge, DockError, DockPlacement, DockSide, Group, GroupLocation, Layout, Location, Node, PanelState,
-    Permissions, SplitSize,
+    Permissions, SplitSize, Target,
 };
 use craft::behavior::{Axis, CancelReason};
 use craft::host::target::WindowKind;
-use craft::ui::contract::{Bind, BodyCx, PlainData, SizeLimits, Tracked};
-use craft::ui::docking::{DockConfig, DockPanels, GroupAt, PanelSpec, PanelSpecs};
+use craft::ui::contract::{Bind, BodyCx, DropMark, DropOperation, DropTarget, DropZone, PlainData, SizeLimits, Tracked};
+use craft::ui::docking::{
+    DockConfig, DockDrag, DockPanels, DockSizes, DockTargets, DragUnit, FloatSpace, GroupAt, PanelSpec, PanelSpecs, Placing, float_drop, placed_rect,
+    resolve_drop,
+};
 use craft::ui::patterns::dock::DockArea;
+use craft::ui::runtime::drag;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use std::cell::RefCell;
@@ -457,7 +461,7 @@ impl ScopePlace {
 
     /// A place a scope can be moved to, by name.
     pub fn parse(name: &str) -> Option<Self> {
-        [Self::Histogram, Self::Column, Self::Below, Self::Floating].into_iter().find(|place| place.name() == name)
+        [Self::Histogram, Self::Column, Self::Below, Self::Floating, Self::Docked].into_iter().find(|place| place.name() == name)
     }
 }
 
@@ -584,9 +588,15 @@ fn preserve_scope_place(workspace: &mut Workspace, panel: Panel, destination: Op
     Ok(())
 }
 
-/// Moves `scope` to `place` and turns it on. All or nothing: a locked workspace or an arrangement that can't be
-/// made changes nothing.
-pub(crate) fn place_scope(app: &mut crate::LightcraftApp, scope: Scope, place: ScopePlace, rect: Option<[f32; 4]>) -> Result<(), String> {
+/// Moves `scope` to `place` and turns it on; the docked place is at `to`. All or nothing: a locked workspace or an
+/// arrangement that can't be made changes nothing.
+pub(crate) fn place_scope(
+    app: &mut crate::LightcraftApp,
+    scope: Scope,
+    place: ScopePlace,
+    rect: Option<[f32; 4]>,
+    to: Option<Target<Panel>>,
+) -> Result<(), String> {
     let mut workspace = current(app);
     if workspace.locked {
         return Err(crate::i18n::tr("Unlock the workspace to move panels").into());
@@ -613,16 +623,19 @@ pub(crate) fn place_scope(app: &mut crate::LightcraftApp, scope: Scope, place: S
             location.size = Some(SplitSize::FixedSecond(SCOPE_BELOW_HEIGHT));
             location
         }),
-        ScopePlace::Floating => {
+        // a docked target is reached from a floating window, which it can be taken out of to anywhere
+        ScopePlace::Floating | ScopePlace::Docked => {
             let mut location = Location::new(None, DockPlacement::tab(None));
             location.floating = Some(rect.map_or_else(|| default_float(app, workspace.layout(), fellow), rect4));
             Some(location)
         }
-        ScopePlace::Docked => return Err("a scope can't be moved to that place".into()),
     };
     match location {
         Some(location) => {
             open_at(&mut workspace, panel, location)?;
+            if let Some(to) = to {
+                apply(&mut workspace, Action::move_panel(panel, to))?;
+            }
             app.ui.scopes.turn_on(scope);
             app.dock_revealed = Some(panel);
         }
@@ -669,6 +682,141 @@ pub(crate) fn reveal_scope(app: &mut crate::LightcraftApp, scope: Scope) -> Resu
     app.dock_revealed = Some(panel);
     commit(app, workspace);
     Ok(())
+}
+
+/// A scope's tab, dragged off the strip under the histogram.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ScopeDrag(pub Scope);
+
+impl DockDrag<Panel> for ScopeDrag {
+    fn unit(&self, _layout: &Layout<Panel>) -> Option<DragUnit<Panel>> {
+        Some(DragUnit::Panel(Panel::of_scope(self.0)))
+    }
+}
+
+/// The scopes a dock drag of `unit` moves, or `None` when it moves any other panel too.
+pub(crate) fn dragged_scopes(layout: &Layout<Panel>, unit: &DragUnit<Panel>) -> Option<Vec<Scope>> {
+    let panels: Vec<Panel> = match unit {
+        DragUnit::Panel(panel) => vec![*panel],
+        DragUnit::Group(lead) => {
+            let place = layout.place(lead)?;
+            match (layout.group(&place), layout.node_of(&place)) {
+                (Some(group), _) => group.panels.clone(),
+                (None, Some(Node::Tabs { panels, .. })) => panels.clone(),
+                _ => return None,
+            }
+        }
+        DragUnit::Window(lead) => layout.floating.iter().find(|window| window.contains(lead))?.panels().copied().collect(),
+        DragUnit::Column(lead) => layout.column(&layout.place(lead)?)?.groups.iter().flat_map(|group| group.panels.iter().copied()).collect(),
+        _ => return None,
+    };
+    panels.into_iter().map(Panel::scope).collect::<Option<Vec<_>>>().filter(|scopes| !scopes.is_empty())
+}
+
+/// Where a scope's tab may be let go over the dock area: a dock spot, else a floating window.
+struct TabTarget<'a> {
+    ctx: &'a egui::Context,
+    dock: egui::Id,
+    /// The layout the area shows, with the scope's panel floating: the spots are resolved against it.
+    layout: &'a Layout<Panel>,
+    /// The strip and histogram, where letting go leaves the tab as it was.
+    strip: Option<egui::Rect>,
+    space: &'a FloatSpace<Panel>,
+    sizes: DockSizes,
+    rtl: bool,
+}
+
+/// The `view.scopePlace` params a release makes, and what is marked for it.
+struct TabDrop {
+    params: Value,
+    mark: DropMark,
+}
+
+impl TabTarget<'_> {
+    fn floating(&self, scope: Scope, at: egui::Pos2) -> Option<TabDrop> {
+        let unit = DragUnit::Panel(Panel::of_scope(scope));
+        let float = float_drop(&unit, self.space, at, Some(SCOPE_FLOAT), None, self.rtl);
+        let Action::Float { rect, .. } = float.action else { return None };
+        let rect = [rect.left(), rect.top(), rect.width(), rect.height()];
+        Some(TabDrop { params: json!({"scope": scope, "place": "floating", "rect": rect}), mark: float.mark })
+    }
+
+    fn docked(&self, scope: Scope, at: egui::Pos2, action: Action<Panel>) -> Option<TabDrop> {
+        let panel = Panel::of_scope(scope);
+        let to = match &action {
+            Action::Move { anchor, placement, .. } => Target::at(*anchor, placement.clone()),
+            Action::MovePanel { to, .. } => to.clone(),
+            _ => return None,
+        };
+        let params = json!({"scope": scope, "place": "docked", "to": serde_json::to_value(to).ok()?});
+        let mut after = self.layout.clone();
+        let region = after.apply_with_permissions(action, permissions).ok().and_then(|_| {
+            let room = DockTargets::<Panel>::room(self.ctx, self.dock)?;
+            let specs = specs();
+            let spec = |panel: &Panel| specs.spec(panel);
+            let protected = |panel: &Panel| permissions(panel).is_protected();
+            placed_rect(&after, &[panel], room, &Placing::new(self.sizes, &spec, &protected), self.rtl)
+        });
+        let mark = match region {
+            Some(region) => DropMark::region(region),
+            None => {
+                let (spot, applies) = DockTargets::<Panel>::resolve(self.ctx, self.dock, at)?;
+                spot.mark(applies, self.rtl)?
+            }
+        };
+        Some(TabDrop { params, mark })
+    }
+}
+
+impl DropTarget<ScopeDrag> for TabTarget<'_> {
+    type Drop = TabDrop;
+
+    fn accept(&self, payload: &ScopeDrag, at: egui::Pos2, op: DropOperation) -> Option<TabDrop> {
+        if !matches!(op, DropOperation::Move) || self.strip.is_some_and(|strip| strip.contains(at)) {
+            return None;
+        }
+        // Ctrl or Cmd held at the release floats it, as for a docked panel.
+        if drag::drop_modifiers(self.ctx).cmd {
+            return self.floating(payload.0, at);
+        }
+        match resolve_drop(self.ctx, self.dock, self.layout, at, payload, &permissions) {
+            Some(action) => self.docked(payload.0, at, action),
+            None => self.floating(payload.0, at),
+        }
+    }
+
+    fn mark(&self, drop: &TabDrop) -> DropMark {
+        drop.mark
+    }
+}
+
+/// Takes a scope's tab let go over the dock `area`, which shows `shown`.
+fn drop_scope_tab(app: &mut crate::LightcraftApp, ui: &egui::Ui, shown: &Workspace, area: &egui::Response, space: &FloatSpace<Panel>) {
+    let Some(dragged) = drag::active::<ScopeDrag>(ui.ctx()) else { return };
+    let panel = Panel::of_scope(dragged.0);
+    // under the histogram the panel is in no layout, and the spots are resolved for a panel that is in one
+    let mut trial = shown.clone();
+    trial.locked = false;
+    if !trial.layout().contains(&panel) {
+        let mut location = Location::new(None, DockPlacement::tab(None));
+        location.floating = Some(egui::Rect::from_min_size(area.rect.min, SCOPE_FLOAT));
+        if open_at(&mut trial, panel, location).is_err() {
+            return;
+        }
+    }
+    let target = TabTarget {
+        ctx: ui.ctx(),
+        dock: area.id,
+        layout: trial.layout(),
+        strip: app.scope_strip,
+        space,
+        sizes: DockSizes::of_scope(ui),
+        rtl: craft::ui::runtime::env::Env::of(ui).direction.is_rtl(),
+    };
+    let zone = DropZone::new(ui.layer_id(), area.rect);
+    if let Some(dropped) = drag::zone_target::<ScopeDrag, _>(ui, egui::Id::unique("lc-scope-tab-drop"), zone, &target) {
+        crate::panels::scopes::run_place(app, ui.ctx(), dragged.0, dropped.params);
+    }
 }
 
 /// `ui.dock` params: a raw dock action, or an operation.
@@ -1424,6 +1572,10 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
     let specs = specs();
     // the Info panel's map is this frame's only (`map.state` reports none once it is gone)
     app.mini_map = None;
+    // the strip under the histogram says where it is as it draws (a screenshot's own draw leaves the window's)
+    if !app.drawing_offscreen {
+        app.scope_strip = None;
+    }
     // the Map view's location filter narrows the photos only while it is shown
     crate::panels::map::sync_location_filter(app);
     // a track log read on a worker thread lands here
@@ -1494,6 +1646,13 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
     }
     // no map drawn for two frames: the tile service stops fetching (only what is in view)
     crate::panels::map::tiles::end_frame(&app.session, ui.ctx());
+    // after the photo view, so that a tab let go over it floats there
+    if !workspace.locked
+        && !app.drawing_offscreen
+        && let Some(space) = &output.float_space
+    {
+        drop_scope_tab(app, ui, &fit, &output.response, space);
+    }
 
     let rendered = workspace;
     let mut workspace = current(app);
