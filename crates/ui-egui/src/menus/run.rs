@@ -2,8 +2,9 @@ use super::files::{edit_in, open_log_folder, open_original_in, show_in_finder, s
 use super::ui_commands::{UI_COMMANDS, language_from_command};
 use super::{BeforeAfter, Dialog, LightcraftApp, PickRequest, Picked, RightPanel, Value, ViewMode, Zoom, json, thumb_size_view};
 
-/// A picker tool armed from the Edit panel that outlives panel switches (one click on the photo, then
-/// it ends): closing or switching a panel must not end it.
+/// A picker tool armed from the Edit panel that outlives panel switches (it ends with a pick on the
+/// photo, the White Balance Selector only while Close after a pick is on): closing or switching a panel
+/// must not end it.
 fn picker_alive(tool: &str) -> bool {
     matches!(tool, "wbPicker" | "mixerPicker")
 }
@@ -1771,6 +1772,31 @@ fn ui_commands_8(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             }
             Ok(Value::Null)
         }),
+        "tool.wbOptions" => {
+            // {loupe?, size?, autoDismiss?} sets what is given; replies with all three
+            let (loupe, close) = match (bool_param(id, p, "loupe"), bool_param(id, p, "autoDismiss")) {
+                (Ok(loupe), Ok(close)) => (loupe, close),
+                (Err(e), _) | (_, Err(e)) => return Some(Err(e)),
+            };
+            let size = match p.get("size") {
+                None | Some(Value::Null) => None,
+                // a whole number, also as a float such as 25.0, as `develop.wbPick` and `develop.wbSample` read it
+                Some(v) => match v
+                    .as_u64()
+                    .or_else(|| v.as_f64().filter(|f| f.is_finite() && *f >= 0.0 && f.fract() == 0.0 && *f <= u32::MAX as f64).map(|f| f as u64))
+                    .and_then(|n| usize::try_from(n).ok())
+                    .filter(|n| lightcraft_engine::wb_sample::valid_size(*n))
+                {
+                    Some(n) => Some(n),
+                    None => return Some(Err(format!("{id}: `size` must be an odd whole number from 5 to 101, not {v}"))),
+                },
+            };
+            let settings = &mut app.ui.settings;
+            settings.wb_loupe = loupe.unwrap_or(settings.wb_loupe);
+            settings.wb_sample_size = size.unwrap_or(settings.wb_sample_size());
+            settings.wb_close_after_pick = close.unwrap_or(settings.wb_close_after_pick);
+            Ok(json!({"loupe": settings.wb_loupe, "size": settings.wb_sample_size, "autoDismiss": settings.wb_close_after_pick}))
+        }
         s if s.starts_with("tool.") => {
             let tool = &s["tool.".len()..];
             // a gradient picked for drawing: a bad `draw` or `op` is refused before anything changes (a held stroke

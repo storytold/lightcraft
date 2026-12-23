@@ -107,6 +107,7 @@ pub mod trash;
 pub mod trash_job;
 mod view;
 pub mod walk;
+pub mod wb_sample;
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
