@@ -24,7 +24,7 @@ use crate::widgets::register;
 
 mod agents;
 mod appearance;
-mod controls;
+pub(crate) mod controls;
 mod display;
 mod general;
 pub(crate) use general::{program_field_focused, program_field_targeted};
