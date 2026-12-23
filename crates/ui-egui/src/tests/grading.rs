@@ -16,10 +16,14 @@ fn demo() -> Headless {
 }
 
 fn demo_at_width(right_width: f32) -> Headless {
+    demo_at_size(right_width, 2400.0)
+}
+
+fn demo_at_size(right_width: f32, height: f32) -> Headless {
     let services = Services { png: None, ..Default::default() };
     let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
     app.ui.right_width = right_width;
-    let mut h = Headless::new(app, [1400.0, 2400.0], 1.0);
+    let mut h = Headless::new(app, [1400.0, height], 1.0);
     let r = h.request("ui.set", json!({"view": "detail", "right": "edit"}), T);
     assert_eq!(r["ok"], true, "{r}");
     if !h.app.ui.section_open("color") {
@@ -811,6 +815,32 @@ fn closing_grading_finishes_an_off_centre_hue_drag() {
     h.step();
     assert!(h.app.session.interaction_serial().is_none());
     assert_eq!(h.app.session.undo.len(), undo + 1);
+}
+
+#[test]
+fn scrolling_the_panel_under_a_still_pointer_leaves_a_dragged_hue_alone() {
+    // tall enough to show the wheel, short enough that the Edit panel has somewhere to scroll
+    let mut h = demo_at_size(crate::state::RIGHT_WIDTH.default, 1500.0);
+    set_wheel(&mut h, "midtones", 90.0, 45.0);
+    let press = widget(&h, "wheelHue:midtones").unwrap().center();
+    start_wheel_drag(&mut h, press);
+    let before = wheel_value(&h, "midtones");
+    let top = widget(&h, "wheel:midtones").unwrap().top();
+    pointer_event(
+        &mut h,
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -60.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        },
+    );
+    for _ in 0..30 {
+        h.step();
+    }
+    assert!(widget(&h, "wheel:midtones").unwrap().top() < top, "the panel must scroll for this test");
+    assert_eq!(wheel_value(&h, "midtones"), before);
 }
 
 #[test]

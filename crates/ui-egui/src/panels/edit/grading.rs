@@ -111,18 +111,22 @@ fn hue_angle(v: egui::Vec2) -> Option<f32> {
 
 /// A drag of the hue handle: the hue so far (unrounded) and the pointer's last angle. The hue
 /// turns by the angle the pointer travels rather than jumping to the pointer's angle, so a press
-/// off the dot's centre changes nothing and Alt can fine-adjust.
+/// off the dot's centre changes nothing and Alt can fine-adjust. Angles are read about the
+/// wheel's centre as it was at the grab, so scrolling the panel under a still pointer changes
+/// nothing.
 #[derive(Clone, Debug)]
 struct HueGrab {
     owner: crate::state::InteractionOwner,
     hue: f32,
     angle: f32,
+    /// The wheel's centre at the grab.
+    c: Pos2,
 }
 
 impl HueGrab {
-    /// The grab after the pointer moved to offset `v` from the centre.
-    fn turn(self, v: egui::Vec2, fine: bool) -> Self {
-        let Some(angle) = hue_angle(v) else { return self };
+    /// The grab after the pointer moved to `q`.
+    fn turn(self, q: Pos2, fine: bool) -> Self {
+        let Some(angle) = hue_angle(q - self.c) else { return self };
         // the short way round, so crossing ±180° doesn't count as a full turn
         let travel = (angle - self.angle + 180.0).rem_euclid(360.0) - 180.0;
         let hue = (self.hue + travel * if fine { WHEEL_FINE } else { 1.0 }).rem_euclid(360.0);
@@ -170,7 +174,7 @@ fn hue_handle(app: &mut LightcraftApp, ui: &mut egui::Ui, h: &HueHandle, eye_pre
         && app.run("develop.beginInteraction", json!({"label": crate::i18n::tr_format!("{label} Grading", label = h.label)})).is_ok()
         && let Some(interaction) = &app.session.interaction
     {
-        let grab = HueGrab { hue: hue as f32, angle, owner: crate::state::InteractionOwner::of(interaction) };
+        let grab = HueGrab { hue: hue as f32, angle, c: h.c, owner: crate::state::InteractionOwner::of(interaction) };
         ui.data_mut(|m| m.insert_temp(grab_id, grab));
     }
     if resp.dragged()
@@ -178,7 +182,7 @@ fn hue_handle(app: &mut LightcraftApp, ui: &mut egui::Ui, h: &HueHandle, eye_pre
         && let Some(grab) = ui.data(|m| m.get_temp::<HueGrab>(grab_id))
         && grab.owner.is_live(&app.session)
     {
-        let grab = grab.turn(q - h.c, ui.input(|i| i.modifiers.alt));
+        let grab = grab.turn(q, ui.input(|i| i.modifiers.alt));
         // rounded before wrapping, so 360 is written as 0
         let _ = app.run("develop.set", json!({"values": {format!("grading.{}.hue", h.key): grab.hue.round().rem_euclid(360.0)}}));
         ui.data_mut(|m| m.insert_temp(grab_id, grab));
