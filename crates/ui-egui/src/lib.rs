@@ -175,6 +175,9 @@ pub struct LightcraftApp {
     pub window_movable: Option<bool>,
     /// The host installed a native menu bar (no in-window menus then).
     pub native_menu: bool,
+    /// The windowing backend the host opens its window on (`X11` unless it says Wayland). Set it
+    /// before [`LightcraftApp::try_install_framework`].
+    pub window_backend: craft::host::target::Backend,
     /// Shortcuts the native menu bar currently handles (`Cmd+Z`, `G`…): the egui shortcut handler
     /// leaves them alone so nothing fires twice.
     pub native_shortcuts: std::collections::HashSet<String>,

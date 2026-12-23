@@ -692,7 +692,7 @@ fn profile_colour_is_pooled_and_then_used_as_given() {
         assert!((0..3).all(|c| (a[c] / la - b[c] / lb).abs() < 0.01), "{x:?}: {a:?} vs {b:?}");
     }
     let (sensor, reference) = photo(9, 3.5);
-    let look = fit_pairs_with(&sensor, &reference, Some((matrix, None))).unwrap();
+    let look = fit_look(&sensor, &reference, &[], Some((matrix, None))).unwrap();
     assert_eq!(look.matrix, matrix);
     assert!(look.hue_sat.is_none());
     let tone = ToneMap::camera(&look.tone, 0.0, 0.0, 0.0);
@@ -707,6 +707,13 @@ fn profile_colour_is_pooled_and_then_used_as_given() {
         .sum::<f64>()
         / sensor.data.len() as f64;
     assert!(error.sqrt() < 0.02, "this photo's own tone is followed: RMS {}", error.sqrt());
+
+    let infrared = FitContext { policy: FitPolicy::InfraredPhoto, pairs: highlights(&sensor, &reference), ..FitContext::default() };
+    let own = fit_look_with(&sensor, &reference, &[], None, &infrared, None).expect("the photo has a usable fit");
+    let with_profile = fit_look_with(&sensor, &reference, &[], Some((matrix, None)), &infrared, None).unwrap();
+    assert_ne!(own.matrix, matrix);
+    assert_eq!(with_profile.matrix, own.matrix);
+    assert_eq!(with_profile.tone, own.tone);
 }
 
 #[test]
@@ -1078,7 +1085,8 @@ fn dng_tone_fit_keeps_fitted_chroma() {
     assert!(original.iter().any(|k| *k > 1.0), "fixture has a gain above unity: {original:?}");
     assert!(original.iter().any(|k| *k < 1.0), "fixture has a gain below unity: {original:?}");
     let fitted_for_dng = fitted.clone();
-    let (_, t, look) = super::colour::starting_colour_for_with(&mut raw, &[], None, None, false, move |_, _, _, _| Some(fitted_for_dng));
+    let (_, t, look) =
+        super::colour::starting_colour_for_with(&mut raw, &[], None, None, false, FitPolicy::StandardPhoto, move |_, _, _, _| Some(fitted_for_dng));
     assert!(!t.matrix_is_fallback, "a DNG with its own matrices is not a fallback");
     let look = look.expect("the DNG branch returns the fitted look");
     assert_eq!(look.matrix, fitted.matrix);
@@ -2302,8 +2310,8 @@ fn corpus_cr3_profile_geometry_diagnostics() {
             let sensor = without_clipped(&v.0, &v.2).unwrap_or_else(|| v.0.clone());
             collect_pairs(&sensor, &v.1, 0.05, None, false).map_or(0, |v| v.0.len())
         };
-        let before = fit_preview(&raw, &bytes, &transform, lens.as_ref(), plain_correction.as_ref()).0.is_some();
-        let after = fit_preview(&raw, &bytes, &transform, lens.as_ref(), correction.as_ref()).0.is_some();
+        let before = fit_preview(&raw, &bytes, &transform, lens.as_ref(), plain_correction.as_ref(), FitPolicy::StandardPhoto).0.is_some();
+        let after = fit_preview(&raw, &bytes, &transform, lens.as_ref(), correction.as_ref(), FitPolicy::StandardPhoto).0.is_some();
         let id = diagnostic_artifact_id(name);
         for (label, image) in [("plain", &plain.0), ("chosen", &chosen.0), ("jpeg", &chosen.1)] {
             let to_srgb = lightcraft_color::SRGB.from_xyz().mul(&REC2020.to_xyz());
@@ -2421,7 +2429,7 @@ fn corpus_cr3_gets_a_framing_aligned_camera_look() {
     assert_eq!(raw.format, RawFormat::Cr3);
     assert_eq!(raw.info().developed_size(), (6000, 4000));
     let transform = lightcraft_raw::color::camera_transform(&raw, lightcraft_raw::color::as_shot_white_xy(&raw));
-    let look = fit_preview(&raw, &bytes, &transform, None, None).0;
+    let look = fit_preview(&raw, &bytes, &transform, None, None, FitPolicy::StandardPhoto).0;
     eprintln!("R100 guarded colour fit accepted: {}", look.is_some());
     assert!(look.is_some(), "this R100 corpus photo has enough matching colour after camera-framing alignment");
     let (_, info) = crate::files::load_bytes(&bytes, 400).unwrap();
@@ -2458,7 +2466,7 @@ fn corpus_uses_the_bundled_profile(file: &str, model: &str) {
     let lens = lens_geometry(&raw.opcodes.list3);
     raw.opcodes.list3.retain(|op| !op.is_lens_correction());
     let transform = lightcraft_raw::color::camera_transform(&raw, lightcraft_raw::color::as_shot_white_xy(&raw));
-    let look = fit_preview(&raw, &bytes, &transform, lens.as_ref(), None).0.expect("fit accepted");
+    let look = fit_preview(&raw, &bytes, &transform, lens.as_ref(), None, FitPolicy::StandardPhoto).0.expect("fit accepted");
     let expected = bundled.matrix().mul(&transform.matrix.inverse().unwrap());
     for (row, want) in look.matrix.0.iter().zip(expected.0) {
         for (got, want) in row.iter().zip(want) {
@@ -3073,7 +3081,7 @@ fn corpus_arw_with_dro_is_lowered_to_the_dro_off_tone() {
         let mut raw = lightcraft_raw::decode(&bytes).unwrap();
         raw.opcodes.list3.retain(|op| !op.is_lens_correction());
         let transform = lightcraft_raw::color::camera_transform(&raw, lightcraft_raw::color::as_shot_white_xy(&raw));
-        let look = fit_preview(&raw, &bytes, &transform, None, None).0.expect("a camera look");
+        let look = fit_preview(&raw, &bytes, &transform, None, None, FitPolicy::StandardPhoto).0.expect("a camera look");
         // the look fitted to the JPEG, as before this change
         let (sensor, reference, clipped, _) = proxies(&raw, &bytes, &transform, PROXY, 0.0, None, None).unwrap();
         let profile = raw.metadata.model.as_deref().and_then(crate::camera_profiles::get);
@@ -3366,7 +3374,7 @@ fn clipped_fit_falls_back_to_all_pixels() {
     let none = fit_look(&sensor, &reference, &vec![false; sensor.data.len()], None).unwrap();
     assert_eq!((none.matrix.0, none.tone), (all.matrix.0, all.tone));
     // without clipped pixels the refit keeps the accepted attempt (here: all pixels, own colour, quantile tone)
-    let check = HighlightCheck { jpeg_space: None, pairs: highlights(&sensor, &reference), clipped: Vec::new(), dro: false, grey: false };
+    let check = FitContext { pairs: highlights(&sensor, &reference), ..FitContext::default() };
     let (_, attempt) = search_ordered(&sensor, &reference, None, TONE_FITS, &check).unwrap();
     assert_eq!(attempt, Attempt { tone: ToneFit::Quantile, profile: false, away_from_edges: false, dark: false });
     assert!(without_clipped(&sensor, &[true; 3]).is_none(), "a mask of another size is ignored");
@@ -3665,7 +3673,8 @@ fn partial_look_takes_the_measured_colour() {
     let measured = Mat3([[1.8, -0.4, -0.1], [-0.2, 1.5, -0.1], [-0.05, -0.3, 1.7]]);
     let none = vec![false; w * h];
     let generic = fit_look(&sensor, &reference, &none, None).expect("a partial look");
-    let look = fit_look_with(&sensor, &reference, &none, None, false, None, Some(measured)).expect("a partial look in the measured colour");
+    let check = FitContext { pairs: highlights(&sensor, &reference), ..FitContext::default() };
+    let look = fit_look_with(&sensor, &reference, &none, None, &check, Some(measured)).expect("a partial look in the measured colour");
     assert_eq!(look.matrix, measured);
     assert!(look.hue_sat.is_none());
     let error = |look: &CameraLook| {
@@ -3685,11 +3694,11 @@ fn partial_look_keeps_the_generic_colour_when_the_measured_one_misses_the_gates(
     let generic = fit_look(&sensor, &reference, &none, None).expect("a partial look");
     // a grey that is red minus blue: its brightness doesn't follow the scene's, so no tone curve can fix it
     let wrong = Mat3([[1.0, 0.0, -1.0], [1.0, 0.0, -1.0], [1.0, 0.0, -1.0]]);
-    let check = HighlightCheck { jpeg_space: None, pairs: highlights(&sensor, &reference), clipped: Vec::new(), dro: false, grey: false };
+    let check = FitContext { pairs: highlights(&sensor, &reference), ..FitContext::default() };
     let partial = fit_partial(&sensor, &reference, &check, Some(wrong)).expect("the generic partial look");
     assert!(partial.matrix != wrong, "the measured colour misses the gates");
     assert_eq!((partial.matrix.0, partial.tone), (generic.matrix.0, generic.tone));
-    let look = fit_look_with(&sensor, &reference, &none, None, false, None, Some(wrong)).expect("the generic partial look");
+    let look = fit_look_with(&sensor, &reference, &none, None, &check, Some(wrong)).expect("the generic partial look");
     assert_eq!((look.matrix.0, look.tone), (generic.matrix.0, generic.tone));
 }
 
@@ -3716,12 +3725,12 @@ fn fit_preview_gives_a_covered_models_partial_look_its_measured_colour() {
     // no camera profile, whatever this machine's profiles folder holds (a local profile of the model takes the place of this path)
     let transform = camera_transform(&raw, as_shot_white_xy(&raw));
     let measured = measured_colour(&raw, &transform).expect("the EOS 5D Mark III has measured matrices");
-    let look = fit_preview_with(&raw, &bytes, &transform, None, None, None).0.expect("a partial look");
+    let look = fit_preview_with(&raw, &bytes, &transform, None, None, None, FitPolicy::StandardPhoto).0.expect("a partial look");
     assert_eq!(look.matrix, measured, "the partial look takes the model's measured colour");
     assert!(look.hue_sat.is_none(), "a partial look, not a full one");
 
     raw.metadata.model = Some("Canon EOS Unknown".into());
-    let generic = fit_preview_with(&raw, &bytes, &transform, None, None, None).0.expect("the generic partial look");
+    let generic = fit_preview_with(&raw, &bytes, &transform, None, None, None, FitPolicy::StandardPhoto).0.expect("the generic partial look");
     assert_ne!(generic.matrix, measured);
     assert!(generic.hue_sat.is_none());
 }
@@ -3918,7 +3927,7 @@ fn held_out_render_error(pairs: &[Pair], map: &ToneMap, matrix: Mat3, encode: im
 fn a_mostly_bright_frame_gets_its_sky_from_the_bright_pairs() {
     let (sensor, reference) = bright_sky_scene();
     let none = vec![false; sensor.data.len()];
-    let check = HighlightCheck { jpeg_space: None, pairs: highlights(&sensor, &reference), clipped: Vec::new(), dro: false, grey: false };
+    let check = FitContext { pairs: highlights(&sensor, &reference), ..FitContext::default() };
     let midtones_only = [None, Some(EDGE_CONTRAST)].into_iter().find_map(|e| fit_partial_on(&sensor, &reference, e, &check, true, false, None));
     assert!(midtones_only.is_none(), "on the midtones alone the look is no clear gain");
     let look = fit_look(&sensor, &reference, &none, None).expect("a partial look from the bright pairs");
@@ -4024,7 +4033,7 @@ fn the_bright_pairs_attempt_follows_the_camera_toe() {
         }
     }
     assert!(dark.len() > 200);
-    let check = HighlightCheck { jpeg_space: None, pairs: highlights(&sensor, &reference), clipped: Vec::new(), dro: false, grey: false };
+    let check = FitContext { pairs: highlights(&sensor, &reference), ..FitContext::default() };
     let mut without_dark = sensor.clone();
     for &i in &dark {
         without_dark.data[i] = [f32::NAN; 3];
@@ -4084,7 +4093,7 @@ fn partial_look_only_when_clearly_better_than_the_neutral_fallback() {
     let neutral = ToneMap::new(0.0, 0.0, 0.0);
     let mut reference = sensor.clone();
     reference.map_in_place(|p| displayed(p.map(f64::from), &neutral).map(|v| v as f32));
-    let check = HighlightCheck { jpeg_space: None, pairs: highlights(&sensor, &reference), clipped: Vec::new(), dro: false, grey: false };
+    let check = FitContext { pairs: highlights(&sensor, &reference), ..FitContext::default() };
     assert!(fit_partial(&sensor, &reference, &check, None).is_none(), "no clear gain over the fallback");
     // an unrelated picture
     for (i, p) in reference.data.iter_mut().enumerate() {
@@ -4518,7 +4527,7 @@ fn dng_tone_fit_keeps_the_files_colour_and_follows_the_camera_tone() {
         }
     }
     let colour = Some((Mat3::IDENTITY, None));
-    let check = HighlightCheck { jpeg_space: None, pairs: highlights(&sensor, &reference), clipped: Vec::new(), dro: false, grey: false };
+    let check = FitContext { pairs: highlights(&sensor, &reference), ..FitContext::default() };
     let look =
         fit_attempt(&sensor, &reference, &colour, Attempt { tone: ToneFit::Quantile, profile: true, away_from_edges: false, dark: true }, &check)
             .expect("tone fitted");
@@ -4976,7 +4985,8 @@ fn a_narrow_curve_is_checked_as_lowered_for_dro() {
         *dst = p.map(|v| v * (0.6 + (y - 0.07) * 0.25) / y);
     }
     let neutral = luma(displayed([0.9; 3], &ToneMap::new(0.0, 0.0, 0.0)));
-    if let Some(look) = fit_look_with(&sensor, &reference, &vec![false; sensor.data.len()], None, true, None, None) {
+    let check = FitContext { pairs: highlights(&sensor, &reference), dro: true, ..FitContext::default() };
+    if let Some(look) = fit_look_with(&sensor, &reference, &[], None, &check, None) {
         let look = with_dro_off_tone(look);
         let tone = ToneMap::camera(&look.tone, 0.0, 0.0, 0.0);
         let correction = look.hue_sat.as_ref().and_then(HueSat::new);
@@ -5148,8 +5158,7 @@ fn dro_bright_retries_keep_their_rendered_midtones() {
                             *r = displayed(s.map(f64::from), &neutral).map(|v| v as f32);
                         }
                     }
-                    let check =
-                        HighlightCheck { jpeg_space: None, pairs: highlights(&sensor, &reference), clipped: Vec::new(), dro: true, grey: false };
+                    let check = FitContext { pairs: highlights(&sensor, &reference), dro: true, ..FitContext::default() };
                     if [None, Some(EDGE_CONTRAST)]
                         .into_iter()
                         .any(|edge| fit_partial_on(&sensor, &reference, edge, &check, true, false, None).is_some())
@@ -5159,7 +5168,7 @@ fn dro_bright_retries_keep_their_rendered_midtones() {
                     if fit_pairs(&sensor, &reference).is_some() {
                         continue;
                     }
-                    let Some(look) = fit_look_with(&sensor, &reference, &vec![false; w * h], None, true, None, None) else { continue };
+                    let Some(look) = fit_look_with(&sensor, &reference, &[], None, &check, None) else { continue };
                     accepted += 1;
                     let used = super::look_fit::dro_off(&look.tone);
                     let map = ToneMap::camera(&used, 0.0, 0.0, 0.0);
@@ -5232,7 +5241,7 @@ fn a_fit_from_one_hue_keeps_grey_neutral_and_a_diverse_fit_is_unchanged() {
             }
         }
     }
-    let fitted = fit_matrix(&pairs_of(&a7r3, &olive), true).expect("an anchored fit is kept");
+    let fitted = fit_matrix(&pairs_of(&a7r3, &olive), FitPolicy::StandardPhoto).expect("an anchored fit is kept");
     assert!(neutral_tint(&fitted) <= MAX_NEUTRAL_TINT, "grey is back near neutral: {:?}", fitted.0);
     assert!(neutral_tint(&fitted) < neutral_tint(&a7r3));
 
@@ -5248,12 +5257,54 @@ fn a_fit_from_one_hue_keeps_grey_neutral_and_a_diverse_fit_is_unchanged() {
             }
         }
     }
-    let kept = fit_matrix(&pairs_of(&z7_ii, &diverse), true).expect("a neutral fit is kept");
+    let kept = fit_matrix(&pairs_of(&z7_ii, &diverse), FitPolicy::StandardPhoto).expect("a neutral fit is kept");
     for (row, want) in kept.0.iter().zip(&z7_ii.0) {
         for (got, want) in row.iter().zip(want) {
             assert!((got - want).abs() < 0.03, "{:?} vs {:?}", kept.0, z7_ii.0);
         }
     }
+}
+
+#[test]
+fn infrared_fits_allow_cross_channel_colour_and_tinted_grey() {
+    use super::pairs::{MAX_NEUTRAL_TINT, fit_matrix, improves_chromaticity, neutral_tint, plausible_matrix};
+
+    // Both transforms preserve luminance, so normalization leaves the generating matrix
+    // as the exact least-squares solution.
+    let pairs_for = |matrix: Mat3| {
+        let mut pairs = Vec::new();
+        let levels = [0.1, 0.3, 0.5, 0.7];
+        for r in levels {
+            for g in levels {
+                for b in levels {
+                    let x = [r, g, b];
+                    pairs.push((x, matrix.apply(x)));
+                }
+            }
+        }
+        pairs
+    };
+    let red_to_green = luma([1.0, 0.0, 0.0]) / luma([0.0, 1.0, 0.0]);
+    let mixed = Mat3([[0.0, 1.0, 0.0], [red_to_green, 1.0 - red_to_green, 0.0], [0.0, 0.0, 1.0]]);
+    let pairs = pairs_for(mixed);
+    assert!(fit_matrix(&pairs, FitPolicy::StandardPhoto).is_none());
+    assert!(fit_profile(&pairs).is_none());
+    let infrared = fit_matrix(&pairs, FitPolicy::InfraredPhoto).expect("infrared allows the channel mix");
+    assert!(!plausible_matrix(&infrared));
+    assert!(neutral_tint(&infrared) <= MAX_NEUTRAL_TINT);
+    assert!(improves_chromaticity(&pairs, &infrared, &mixed, FitPolicy::InfraredPhoto));
+    assert!(!improves_chromaticity(&pairs, &infrared, &mixed, FitPolicy::StandardPhoto));
+
+    let tinted = Mat3([[0.75, 0.0, 0.0], [0.25 * red_to_green, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+    let pairs = pairs_for(tinted);
+    let standard = fit_matrix(&pairs, FitPolicy::StandardPhoto).expect("standard fits anchor grey");
+    let infrared = fit_matrix(&pairs, FitPolicy::InfraredPhoto).expect("infrared fits retain the tint");
+    let (pooled, _) = fit_profile(&pairs).expect("pooled fits retain a plausible tint");
+    assert!(neutral_tint(&standard) <= MAX_NEUTRAL_TINT);
+    assert!(neutral_tint(&infrared) > MAX_NEUTRAL_TINT);
+    assert_eq!(infrared, pooled);
+    assert!(improves_chromaticity(&pairs, &infrared, &tinted, FitPolicy::InfraredPhoto));
+    assert!(!improves_chromaticity(&pairs, &infrared, &tinted, FitPolicy::StandardPhoto));
 }
 
 /// Build camera JPEGs that apply none, some, or all of an off-centre database vignette before distortion and
@@ -5646,7 +5697,7 @@ fn unprofiled_partial_look_checks_the_subject_colour_after_fitting_chroma() {
             let out = (0.017 + y * 1.6) * if wall(i) { 1.2 } else { 1.0 };
             *t = target.map(|c| c * out / luminance_2020(target));
         }
-        let check = HighlightCheck { jpeg_space: None, pairs: highlights(&sensor, &reference), clipped: Vec::new(), dro: false, grey: false };
+        let check = FitContext { pairs: highlights(&sensor, &reference), ..FitContext::default() };
         let filtered = fit_partial_with(&sensor, &reference, &check, false, None).unwrap();
         let selected = fit_partial(&sensor, &reference, &check, None).unwrap();
         if colour_matches {

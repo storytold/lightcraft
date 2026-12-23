@@ -229,6 +229,9 @@ pub struct DevelopSettings {
     /// `hash64` (and every cached preview stays valid).
     #[serde(skip_serializing_if = "Negative::is_default")]
     pub negative: Negative,
+    /// Fit this RAW's colour to its infrared preview. This belongs to the photo, not a creative profile.
+    #[serde(skip_serializing_if = "is_false")]
+    pub infrared: bool,
     pub profile: Profile,
     pub treatment: Treatment,
     pub wb: WhiteBalance,
@@ -274,6 +277,7 @@ impl Default for DevelopSettings {
             version: SCHEMA_VERSION,
             process: ProcessVersion::LATEST,
             negative: Negative::default(),
+            infrared: false,
             profile: Profile::default(),
             treatment: Treatment::Color,
             wb: WhiteBalance::default(),
