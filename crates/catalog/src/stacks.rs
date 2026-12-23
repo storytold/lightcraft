@@ -254,7 +254,8 @@ impl Catalog {
 
 impl Catalog {
     /// `ids` with one photo per file, in order: a photo and its virtual copies share a file, which is one frame to a
-    /// merge however often it is named. Where a photo and a copy of it are both given, the photo is the one kept.
+    /// merge however often it is named. Where a photo and a copy of it are both given, the photo is the one kept,
+    /// unless it is in Recently Deleted and the copy is not.
     pub fn one_per_file(&self, ids: &[PhotoId]) -> Vec<PhotoId> {
         let mut at: HashMap<&str, usize> = HashMap::new();
         let mut kept: Vec<PhotoId> = Vec::new();
@@ -264,12 +265,11 @@ impl Catalog {
                 kept.push(*id);
                 continue;
             };
-            let copy = |id: PhotoId| self.photos.get(&id).is_some_and(|p| p.copy_of.is_some());
+            let rank = |id: PhotoId| self.photos.get(&id).map(|p| (p.deleted, p.copy_of.is_some()));
             match at.get(path.as_str()).copied() {
                 Some(i) => {
                     if let Some(first) = kept.get_mut(i)
-                        && copy(*first)
-                        && !copy(*id)
+                        && rank(*id) < rank(*first)
                     {
                         *first = *id;
                     }
@@ -535,6 +535,10 @@ mod tests {
         // the copy named before its photo: the photo is the one kept, in the copy's place
         assert_eq!(c.one_per_file(&[ids[0], copy, ids[2], ids[1]]), vec![ids[0], ids[1], ids[2]]);
         assert_eq!(c.one_per_file(&[copy, ids[2]]), vec![copy, ids[2]], "a copy alone stands for its file");
+        // a photo in Recently Deleted gives way to its copy, which then stands in for it in the bracket
+        c.apply(Op::SetDeleted { id: ids[1], deleted: true }).unwrap();
+        assert_eq!(c.bracket_sets(&[ids[0], ids[1], copy, ids[2]]), vec![vec![ids[0], copy, ids[2]]]);
+        c.apply(Op::SetDeleted { id: ids[1], deleted: false }).unwrap();
         let stack = c.alloc_stack_id();
         c.apply(Op::AddStack { stack: Stack { id: stack, photos: vec![ids[1], copy], collapsed: false } }).unwrap();
         assert_eq!(c.bracket_sets(&[ids[1], copy]), Vec::<Vec<PhotoId>>::new());
