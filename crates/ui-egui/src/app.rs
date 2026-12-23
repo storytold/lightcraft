@@ -1302,6 +1302,7 @@ impl LightcraftApp {
     /// hidden, from `Context::run_logic`. It may read the refreshed viewport fields only: never
     /// `i.time`, events, keys or dropped files.
     pub fn logic(&mut self, ctx: &egui::Context) {
+        crate::shortcuts::note_os(ctx);
         self.drain_ui_completions(ctx);
         self.ui.note_grid();
         self.sync_prep_settings();

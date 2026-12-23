@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use egui::{Key, Modifiers};
 use serde_json::{Value, json};
@@ -88,10 +89,30 @@ pub fn shortcut_of<'a>(keymap: &'a Keymap, id: &str) -> Option<&'a str> {
 /// lock under the Crop panel).
 pub const CONTEXTUAL: &[(&str, &str)] = &[("photo.reject", "crop.rotateAspect"), ("view.visualizeSpots", "crop.lockAspect")];
 
-/// Whether one key press is both shortcuts: off macOS `Ctrl` and `Cmd` are the same key (see [`key_matches`]).
+/// Whether the app runs on macOS, where Control and ⌘ are separate keys. Native builds know it at compile time; the
+/// web app is one build for every system, so the host reports it each pass ([`note_os`]).
+static MAC_KEYS: AtomicBool = AtomicBool::new(cfg!(target_os = "macos"));
+
+/// Record from the host's OS whether Control and ⌘ are separate keys. Called at the start of every pass, before
+/// shortcuts are looked at.
+pub(crate) fn note_os(ctx: &egui::Context) {
+    MAC_KEYS.store(ctx.os().is_mac(), Ordering::Relaxed);
+}
+
+/// Whether `Ctrl` and `Cmd` are the same key on this system (everywhere but macOS, in the browser too; see
+/// [`key_matches`]).
+fn control_is_cmd() -> bool {
+    #[cfg(test)]
+    if let Some(mac) = tests::MAC_OVERRIDE.with(std::cell::Cell::get) {
+        return !mac;
+    }
+    !MAC_KEYS.load(Ordering::Relaxed)
+}
+
+/// Whether one key press is both shortcuts: where `Ctrl` and `Cmd` are the same key they compare equal.
 fn same_key(a: (Modifiers, Key), b: (Modifiers, Key)) -> bool {
     let fold = |(m, k): (Modifiers, Key)| (Modifiers { ctrl: false, command: m.command || m.ctrl, ..m }, k);
-    a == b || (!cfg!(target_os = "macos") && fold(a) == fold(b))
+    a == b || (control_is_cmd() && fold(a) == fold(b))
 }
 
 /// Commands other than `id` whose shortcut is the key `sc` (contextual partners excepted).
@@ -115,7 +136,7 @@ pub fn assign(keymap: &mut Keymap, id: &str, sc: Option<&str>) -> Result<Vec<&'s
             let key = parse(s).ok_or_else(|| format!("not a shortcut: {s}"))?;
             // store the canonical spelling so equal keys compare equal (menus, native accelerators)
             let canonical = format(key.0, key.1).unwrap_or_else(|| s.to_string());
-            if RESERVED.iter().any(|r| parse(r) == Some(key)) {
+            if RESERVED.iter().any(|r| parse(r).is_some_and(|r| same_key(r, key))) {
                 return Err(format!("{canonical} is reserved for the app menu"));
             }
             Some(canonical)

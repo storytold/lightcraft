@@ -752,6 +752,52 @@ fn a_recorded_key_is_taken_from_its_control_spelling() {
     assert_eq!(shortcut_of(&keymap, "dialog.mergeHdr"), None);
 }
 
+thread_local! {
+    /// What a test says the host's OS is (`Some(true)` = a Mac), for this test's thread only: `None` = the build's own.
+    pub(super) static MAC_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `f` as if on a Mac (or not), whatever the build target.
+fn on_os<T>(mac: bool, f: impl FnOnce() -> T) -> T {
+    MAC_OVERRIDE.with(|o| o.set(Some(mac)));
+    let out = f();
+    MAC_OVERRIDE.with(|o| o.set(None));
+    out
+}
+
+/// A Mac browser runs the web build, where the build target says nothing: there Control and ⌘ are two keys, so
+/// Cmd+H does not take the merge dialog's Ctrl+H, and Ctrl+Q is no Quit key.
+#[test]
+fn control_and_cmd_stay_apart_on_a_mac_whatever_the_build() {
+    on_os(true, || {
+        let mut keymap = Keymap::new();
+        assert_eq!(assign(&mut keymap, "view.photoGrid", Some("Cmd+H")).unwrap(), Vec::<&str>::new());
+        assert_eq!(shortcut_of(&keymap, "dialog.mergeHdr"), Some("Ctrl+H"));
+        assert!(assign(&mut keymap, "view.survey", Some("Ctrl+Q")).is_ok());
+        assert!(assign(&mut keymap, "view.survey", Some("Cmd+Q")).is_err());
+        // a keymap saved with Cmd+H keeps the Ctrl+H default
+        let saved: Keymap = [("view.photoGrid".to_string(), "Cmd+H".to_string())].into();
+        assert_eq!(shortcut_of(&saved, "dialog.mergeHdr"), Some("Ctrl+H"));
+    });
+    on_os(false, || {
+        let mut keymap = Keymap::new();
+        assert_eq!(assign(&mut keymap, "view.photoGrid", Some("Cmd+H")).unwrap(), ["dialog.mergeHdr"]);
+    });
+}
+
+/// Where Control is Cmd, Ctrl+Q and Ctrl+, are the reserved keys too: they can't take Quit's or Settings' key.
+#[test]
+fn control_spellings_of_the_reserved_keys_are_refused_where_control_is_cmd() {
+    on_os(false, || {
+        let mut keymap = Keymap::new();
+        for sc in ["Ctrl+Q", "Ctrl+,", "Cmd+Q", "Cmd+,"] {
+            assert!(assign(&mut keymap, "view.survey", Some(sc)).is_err(), "{sc}");
+        }
+        assert!(keymap.is_empty());
+        assert_eq!(shortcut_of(&keymap, "app.quit"), Some("Cmd+Q"));
+    });
+}
+
 /// No key fires two different actions (a UI command may shadow the engine command it wraps).
 #[test]
 fn no_conflicting_bindings() {
