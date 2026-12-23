@@ -68,6 +68,11 @@
   the tab marks a photo whose Global saturation or luminance is not zero, and an eye-off mark on it shows while the
   Global eye hides that wheel for viewing, so the tab says so from 3-Way too (issue #6521).
 
+### `lightcraft-cli merge` stops when a file can't be read
+- `lightcraft-cli merge hdr`, `panorama` and `hdr-panorama` now stop with an error that names each file that could
+  not be read, and write nothing. Before, they merged the files that were left and reported success, so a bracket
+  or panorama could be missing a frame without a word. `hdr-batch` is unchanged.
+
 ### Edit In opens the copies it made when a later photo fails
 - When Edit In ran on several photos and one of them could not get its copy (a full disk, a file that is gone), the
   copies already made stayed in the library but nothing opened and only the error showed. Now those copies are
