@@ -985,9 +985,10 @@ fn film_defects(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, interac
             let running = app.tasks.is_running(crate::film_defects::LABEL);
             let button = ui
                 .add_enabled_ui(!running, |ui| {
-                    text_button(ui, "findFilmDefects", crate::i18n::tr("Find Film Defects"), false)
-                        .on_hover_text(crate::i18n::tr("Heal the dust, hairs and scratches that are dark on a film scan, before conversion"))
-                        .on_disabled_hover_text(crate::i18n::tr(crate::film_defects::RUNNING))
+                    let mut button = text_button(ui, "findFilmDefects", crate::i18n::tr("Find Film Defects"), false)
+                        .on_hover_text(crate::i18n::tr("Heal the dust, hairs and scratches that are dark on a film scan, before conversion"));
+                    button.response = button.response.on_disabled_hover_text(crate::i18n::tr(crate::film_defects::RUNNING));
+                    button
                 })
                 .inner;
             // (a disabled button loses the keyboard focus: it gets it back when the search ends, unless it went elsewhere)

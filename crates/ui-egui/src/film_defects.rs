@@ -65,7 +65,8 @@ fn start(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
         move |app, ctx, (plan, found)| {
             // a stop that came after the worker finished still stops the apply
             let found = if stopped.load(Ordering::Relaxed) { Err("cancelled".to_string()) } else { found };
-            finish(app, ctx, found.and_then(|found| apply(app, &plan, &read, found)));
+            let result = found.and_then(|found| apply(app, &plan, &read, found));
+            finish(app, ctx, result);
         },
     )?;
     Ok(json!({"pending": true}))
@@ -348,10 +349,9 @@ mod tests {
     fn a_result_for_another_lens_or_a_deleted_photo_is_refused() {
         use lightcraft_catalog::Op;
         use lightcraft_develop::{EmbeddedLens, LensSource};
-        let lens = |source, distortion: f32| {
-            let mut l = EmbeddedLens { source, ..Default::default() };
-            l.distortion[0] = distortion;
-            Some(Box::new(l))
+        let lens = |source, center: f64| {
+            let warp = lightcraft_develop::EmbeddedWarp { center: lightcraft_geom::Point::new(center, center), ..Default::default() };
+            Some(Box::new(EmbeddedLens { source, warp: Some(warp), ..Default::default() }))
         };
         let refused = |before: Option<Box<EmbeddedLens>>, change: &dyn Fn(lightcraft_catalog::PhotoId) -> Op| {
             let mut app = app();
@@ -367,7 +367,7 @@ mod tests {
             assert_eq!(app.session.develop_of(id).unwrap().spots.is_empty(), r.is_err());
             r.is_err()
         };
-        let chosen = |v: f32| lens(LensSource::Chosen, v);
+        let chosen = |v: f64| lens(LensSource::Chosen, v);
         assert!(refused(chosen(0.01), &|id| Op::SetEmbeddedLens { id, lens: chosen(0.05) }), "another profile chosen");
         assert!(refused(None, &|id| Op::SetEmbeddedLens { id, lens: lens(LensSource::Database, 0.05) }), "the database's profile looked up");
         assert!(!refused(None, &|id| Op::SetEmbeddedLens { id, lens: lens(LensSource::File, 0.05) }), "the file's own correction noted");
