@@ -51,7 +51,9 @@ pub mod sam3;
 mod vram;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use render::{DisplayFrame, GpuStages, Output};
+use render::Presentation;
+#[cfg(not(target_arch = "wasm32"))]
+pub use render::{DisplayCorrection, DisplayFrame, GpuStages, Output};
 /// The wgpu the renderer is built on (the same crate eframe uses: hosts hand over its device).
 #[cfg(not(target_arch = "wasm32"))]
 pub use wgpu;
@@ -785,7 +787,7 @@ pub fn try_render(
 ) -> Result<Rendered, Fallback> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        match run(src, info, s, req, stages, false)? {
+        match run(src, info, s, req, stages, Presentation::Pixels)? {
             render::Output::Image(r) => Ok(r),
             // (not asked for)
             render::Output::Display { .. } => Err(Fallback::NotTried),
@@ -803,7 +805,22 @@ pub fn try_render(
 /// otherwise pixels as from [`render`]. `None`: render on the CPU instead.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn render_display(src: &Arc<Rgb32f>, info: &SourceInfo, s: &DevelopSettings, req: &RenderRequest, stages: Option<&StageCache>) -> Option<Output> {
-    run(src, info, s, req, stages, true).ok()
+    run(src, info, s, req, stages, Presentation::Unprofiled).ok()
+}
+
+/// Draft window render for a matrix/TRC display. A texture is device-encoded and carries an
+/// sRGB histogram. When a texture cannot be used, the pixels are still in the proxy encoding
+/// and require the caller's usual CPU display conversion.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn render_profiled_display(
+    src: &Arc<Rgb32f>,
+    info: &SourceInfo,
+    s: &DevelopSettings,
+    req: &RenderRequest,
+    stages: Option<&StageCache>,
+    display: DisplayCorrection<'_>,
+) -> Result<Output, Fallback> {
+    run(src, info, s, req, stages, Presentation::Profiled(display))
 }
 
 /// Whether renders run on the window's device (and so can be handed over as textures).
@@ -905,7 +922,7 @@ fn run(
     s: &DevelopSettings,
     req: &RenderRequest,
     stages: Option<&StageCache>,
-    display: bool,
+    display: Presentation<'_>,
 ) -> Result<Output, Fallback> {
     {
         // sections switched off with their eye render as if at their defaults (issue #316)

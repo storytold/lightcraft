@@ -72,12 +72,11 @@ pub struct RulesView {
     pub albums: Vec<album_picker::AlbumEntry>,
 }
 
-/// Which smart album the rule dialog edits: `id` (`None`: a new album), and whether the dialog drops the album's
-/// saved missing-photos field (`remove_missing`).
+/// The smart album being edited (if any) and the saved conditions cleared in this draft.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Editing {
     pub id: Option<u64>,
-    pub remove_missing: bool,
+    pub cleared: crate::state::ClearedAlbumFilters,
 }
 
 /// How many photos a dialog's filter matches ([`LiveCount::of`]).
@@ -889,8 +888,8 @@ impl Caches {
     /// when `now` (the session clock, ISO) enters a new minute, so such counts follow the clock
     /// within a minute without rescanning every frame.
     /// [`RulesView`] for `rules` edited in smart album `editing` (`None`: a new album), within the constraints that album
-    /// keeps when its rules are replaced (the folder or album it was made from, and its missing-photos field unless
-    /// `remove_missing`): worked out again only when the catalog, the rules, the
+    /// keeps when its rules are replaced (the source folder or album, and any saved conditions still selected).
+    /// The view is computed again only when the catalog, the rules, the
     /// language or (for "in the last…" rules) the minute changes, not every frame. How many photos the rules match in
     /// the library `library` ([`lightcraft_engine::Session::library_generation`]) is counted on a worker thread
     /// ([`LiveCount`]): the [`Count`] is the last one made while the catalog changes under it (an import commits a
@@ -904,17 +903,22 @@ impl Caches {
         now: &str,
         ctx: &egui::Context,
     ) -> (std::sync::Arc<RulesView>, Count) {
-        let Editing { id: editing, remove_missing } = draft;
-        // what a saved album keeps when its rules are replaced (the folder or album it was made from, a missing-photos
-        // field) is not in the editor, but it counts
+        let Editing { id: editing, cleared } = draft;
         let saved = editing.and_then(|id| cat.album(lightcraft_catalog::AlbumId(id))).and_then(|a| a.smart.as_deref());
-        let folder = saved.and_then(|f| f.library_folder.clone());
-        let album = saved.and_then(|f| f.album);
-        let missing = saved.filter(|_| !remove_missing).and_then(|f| f.missing.clone());
+        let mut scope = saved.map(|f| f.album_rule_scope(cat)).unwrap_or_default();
+        if cleared.missing {
+            scope.missing = None;
+        }
+        if cleared.jpeg {
+            scope.jpeg_only = false;
+        }
+        if cleared.kind {
+            scope.kind = None;
+        }
         let relative = rules.depends_on_now();
         let minute = if relative { now.get(..16).unwrap_or(now) } else { "" };
         let written = serde_json::to_string(rules).unwrap_or_default();
-        let k = key_of((cat.revision, &written, editing, &folder, minute, i18n::language().code()));
+        let k = key_of((cat.revision, &written, editing, &scope.library_folder, minute, i18n::language().code()));
         let view = match &self.rules_view {
             Some((key, v)) if *key == k => v.clone(),
             _ => {
@@ -929,14 +933,8 @@ impl Caches {
             return (view, Count::default());
         }
         // (each library's catalog starts again at revision 0: the library tells their counts apart)
-        let what = key_of((library, &written, &folder, album, &missing));
-        let filter = || lightcraft_catalog::Filter {
-            rule_set: Some(rules.clone()),
-            library_folder: folder.clone(),
-            album,
-            missing: missing.clone(),
-            ..Default::default()
-        };
+        let what = key_of((library, &written, &scope.library_folder, scope.album, &scope.missing, scope.jpeg_only, scope.kind));
+        let filter = || lightcraft_catalog::Filter { rule_set: Some(rules.clone()), ..scope };
         let count = self.rules_count.of(cat, what, minute, filter, now, ctx);
         (view, count)
     }

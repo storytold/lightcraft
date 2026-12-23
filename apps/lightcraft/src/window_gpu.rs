@@ -160,12 +160,17 @@ impl Files {
     /// The window's renderer is up: empty the marker (it is never deleted, so every copy locks the
     /// same file; an empty one names no failed start) and (Windows) remember the renderer.
     pub fn started(&self, r: WindowRenderer) {
+        self.disarm();
+        if cfg!(windows) {
+            Self::write(self.remembered(), r);
+        }
+    }
+    /// Empty the marker this copy armed and unlock it, remembering no renderer: the next start
+    /// reads no failed one.
+    pub fn disarm(&self) {
         if let Some(f) = self.held().take() {
             Self::clear(&f, self.marker());
             let _ = f.unlock();
-        }
-        if cfg!(windows) {
-            Self::write(self.remembered(), r);
         }
     }
     /// Whether this copy armed the marker and the start has not come up.
@@ -576,6 +581,20 @@ mod tests {
         let none = Files::new(None);
         none.arm(dx);
         assert!(!none.armed() && !relaunch_after_failure(&none, false, || {}));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A start that failed for no renderer's fault is not held against the renderer: the next
+    /// start reads no failed one, and nothing is remembered.
+    #[test]
+    fn a_disarmed_start_is_not_a_failed_one() {
+        let d = dir("disarm-marker");
+        let f = Files::new(Some(d.clone()));
+        f.arm(WindowRenderer::Glow);
+        f.disarm();
+        assert!(!f.armed());
+        assert_eq!(Files::new(Some(d.clone())).take_failed(), None);
+        assert_eq!(Files::read(f.remembered()), None);
         let _ = std::fs::remove_dir_all(&d);
     }
 
