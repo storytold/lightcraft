@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### A smart album's summary names its Type, album and import date
+- The **Matches:** line of New Smart Album, a smart album's tooltip in the sidebar and `rulesText` in `album.list`
+  now say when the rules are a **Type** of HDR, Panoramas or HDR Panoramas, an album, Recently Added's import
+  date, or a fixed set of photos (a Find Similar result). Before, these were left out, so a smart album saved from
+  such a view read "all photos" above a count of only some. Which photos match is unchanged. In languages other
+  than English the **Matches:** line and the tooltip still leave out the album and the import date.
+
 ### Preview a Color Mixer band's range
 - Hold **Alt** (**Option** on a Mac) while dragging a **Hue**, **Saturation** or **Luminance** slider to see the
   selected colours against grey. The preview and histogram leave out that band's edits until you release Alt.
