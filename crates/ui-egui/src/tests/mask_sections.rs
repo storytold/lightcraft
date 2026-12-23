@@ -39,9 +39,25 @@ fn mask(h: &Headless) -> Mask {
     d.masks.iter().find(|m| Some(m.id) == h.app.session.active_mask).cloned().expect("a selected mask")
 }
 
+/// The panel's foldable groups, with the engine section each one's eye switches.
+const GROUPS: [(&str, &str); 5] =
+    [("maskLight", "tone"), ("maskColor", "color"), ("maskEffectsGroup", "effects"), ("maskDetail", "detail"), ("maskPointColor", "pointColor")];
+
+/// Opens the groups of sliders, as a user does by clicking their headers (Light is open at first).
+fn open_slider_groups(h: &mut Headless) {
+    for (group, _) in &GROUPS[..4] {
+        if !h.app.ui.mask_group_open(group) {
+            h.app.ui.toggle_mask_group(group);
+        }
+    }
+    h.step();
+    h.step();
+}
+
 fn click_eye(h: &mut Headless, section: &str) {
-    assert_eq!(h.request("ui.hoverWidget", json!({"id": format!("section:mask:{section}")}), T)["ok"], true, "{section}");
-    let r = h.request("ui.clickWidget", json!({"id": format!("sectionEye:mask:{section}")}), T);
+    let (group, _) = GROUPS.iter().find(|(_, s)| *s == section).expect("a section with a header");
+    assert_eq!(h.request("ui.hoverWidget", json!({"id": format!("section:{group}")}), T)["ok"], true, "{section}");
+    let r = h.request("ui.clickWidget", json!({"id": format!("sectionEye:{group}")}), T);
     assert_eq!(r["ok"], true, "{section}: {r}");
     h.step();
 }
@@ -76,9 +92,10 @@ fn every_local_slider_sits_under_the_header_of_its_engine_section() {
 #[test]
 fn the_selected_mask_shows_a_header_with_an_eye_per_section() {
     let mut h = mask_panel();
+    open_slider_groups(&mut h);
     let all = widgets(&mut h);
-    for id in ["tone", "color", "effects", "detail", "pointColor"] {
-        assert!(all.contains(&format!("section:mask:{id}")), "header {id}: {all}");
+    for (id, _) in GROUPS {
+        assert!(all.contains(&format!("section:{id}")), "header {id}: {all}");
     }
     // every slider stays shown with the section on
     for s in LOCAL {

@@ -3,10 +3,10 @@ name = "lightcraft-sysmem"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "LightCraft sysmem (L0): returns freed allocator memory to the OS. The workspace's only crate allowed `unsafe` (one FFI call)."
+description = "LightCraft sysmem (L0): returns freed allocator memory to the OS, reads the memory the process may use (cgroup limits) and keeps Windows from asking about drives without a medium. One of the two crates allowed `unsafe` (FFI calls)."
 
-# Opts out of the workspace lints only to keep `unsafe_code = "deny"` overridable for the single FFI
-# module below; every other crate root has `#![forbid(unsafe_code)]`. See AGENTS.md.
+# Opts out of the workspace lints only to keep `unsafe_code = "deny"` overridable for the FFI modules
+# in src/lib.rs; every other crate root but wincolor's has `#![forbid(unsafe_code)]`. See AGENTS.md.
 [lints.rust]
 unsafe_code = "deny"
 

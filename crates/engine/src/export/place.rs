@@ -106,7 +106,7 @@ pub(super) struct Placer<'a> {
 /// disk folds them (`ϴ` and `θ`, `ẞ` and `ß`). Decomposed before the case change, so canonically
 /// equivalent names give one key. Wider than a disk's own folding, which only costs a
 /// [`Disk::same_file`] question.
-fn fold_key(path: &str) -> String {
+pub(crate) fn fold_key(path: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
     path.nfd().collect::<String>().to_lowercase().to_uppercase().nfd().collect()
 }
@@ -334,6 +334,12 @@ impl<'a> Placer<'a> {
                 let mut entry = json!({"path": path, "width": e.width, "height": e.height, "bytes": e.bytes.len(), "sidecars": sidecars});
                 if let Some(why) = &e.gpu_fallback {
                     entry["gpuFallback"] = json!(why);
+                }
+                if let Some(why) = &e.location_removed {
+                    entry["locationRemoved"] = json!(why);
+                }
+                if let Some(q) = e.limit_quality {
+                    entry["quality"] = json!(q);
                 }
                 self.out.push(entry);
             }

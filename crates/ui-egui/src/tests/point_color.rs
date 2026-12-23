@@ -41,7 +41,7 @@ fn mask_open() -> Headless {
     exec(&mut h, "panel.masking", json!({}));
     exec(&mut h, "mask.add", json!({"kind": "radial"}));
     h.step();
-    click(&mut h, "section:mask:pointColor");
+    click(&mut h, "section:maskPointColor");
     h.step();
     h
 }
@@ -174,11 +174,11 @@ fn the_masks_eyedropper_is_disarmed_when_its_block_closes_or_no_mask_is_selected
     click(&mut h, "icon:maskPointColorPicker");
     assert_eq!(h.app.ui.tool, "maskPointColor");
     // closing the block disarms it
-    click(&mut h, "section:mask:pointColor");
+    click(&mut h, "section:maskPointColor");
     h.step();
     assert!(h.app.ui.tool.is_empty(), "closing the Point Color block disarms the eyedropper");
     // armed with the block open, deselecting every mask disarms it too
-    click(&mut h, "section:mask:pointColor");
+    click(&mut h, "section:maskPointColor");
     click(&mut h, "icon:maskPointColorPicker");
     assert_eq!(h.app.ui.tool, "maskPointColor");
     h.app.session.active_mask = None;

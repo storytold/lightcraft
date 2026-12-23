@@ -1,3 +1,4 @@
+use super::registry::{ADOBE_CRS_FIELDS, MAPPED_CRS_FIELDS, METADATA_SKIPPED_CRS_FIELDS, REPORTED_CRS_FIELDS};
 use super::*;
 use lightcraft_develop::{DevelopSettings, Upright, VignetteStyle, WbMode, apply_partial};
 
@@ -32,6 +33,208 @@ const SIDECAR: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
 
 fn props(x: &str) -> Props {
     lightcraft_meta::parse_xmp(x).unwrap().properties
+}
+
+// The registry and its field decisions live in `super::registry`, beside `NON_ADJUSTMENT`;
+// the tests below check that classification against the mapping and the docs.
+
+/// Fields the report deliberately leaves out at any value (`to_partial_report`'s `quiet`):
+/// panel switches and names that change nothing by themselves. The value-conditional fields
+/// report away from their default and live in the reported list with a note.
+fn quietly_ignored(f: &str) -> bool {
+    f.starts_with("Enable")
+        || f.starts_with("ToneCurveName")
+        || matches!(f, "AutoBrightness" | "AutoContrast" | "AutoExposure" | "AutoShadows" | "AutoTone" | "AutoGrayscaleMix")
+}
+
+/// Every Adobe field must have a decision: read, skipped as metadata, ignored as packet
+/// bookkeeping, quietly skipped, or reported with a reason. A field in none of them falls
+/// through the import (#4435).
+#[test]
+fn every_adobe_crs_field_gets_a_decision() {
+    let unclassified: Vec<&str> = ADOBE_CRS_FIELDS
+        .iter()
+        .copied()
+        .filter(|f| {
+            !MAPPED_CRS_FIELDS.contains(f)
+                && !METADATA_SKIPPED_CRS_FIELDS.contains(f)
+                && !REPORTED_CRS_FIELDS.contains(f)
+                && !NON_ADJUSTMENT.contains(&format!("crs:{f}").as_str())
+                && !quietly_ignored(f)
+        })
+        .collect();
+    assert!(
+        unclassified.is_empty(),
+        "no import decision yet: map it, ignore it as bookkeeping, or report it ({}) {unclassified:?}",
+        unclassified.len()
+    );
+}
+
+/// The reported list is not just intent: every field of it reaches the import's report, since
+/// the mapping reads none of them (#4435).
+#[test]
+fn every_reported_crs_field_reaches_the_report() {
+    for &f in REPORTED_CRS_FIELDS {
+        let x = format!(
+            r#"<rdf:Description xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:{f}="1"/>"#
+        );
+        let (_, report) = to_partial_report(&props(&x), None, Target::Any, 1.5);
+        assert!(report.iter().any(|r| r == f), "{f} should reach the report, got {report:?}");
+    }
+}
+
+/// One field, one content decision (applied, skipped as metadata, or reported - never two of
+/// them), every listed name a real registry field, and a reported field never bookkeeping (#4435).
+#[test]
+fn the_classification_lists_are_consistent() {
+    let decisions = |f: &str| {
+        [MAPPED_CRS_FIELDS.contains(&f), METADATA_SKIPPED_CRS_FIELDS.contains(&f), REPORTED_CRS_FIELDS.contains(&f)]
+            .into_iter()
+            .filter(|present| *present)
+            .count()
+    };
+    for &f in ADOBE_CRS_FIELDS {
+        assert!(decisions(f) <= 1, "{f} carries more than one content decision");
+    }
+    for f in MAPPED_CRS_FIELDS.iter().chain(METADATA_SKIPPED_CRS_FIELDS).chain(REPORTED_CRS_FIELDS) {
+        assert!(ADOBE_CRS_FIELDS.contains(f), "{f} is not in the Adobe registry");
+        if REPORTED_CRS_FIELDS.contains(f) {
+            assert!(!NON_ADJUSTMENT.contains(&format!("crs:{f}").as_str()), "{f} is reported but listed as bookkeeping");
+        }
+    }
+    for k in NON_ADJUSTMENT {
+        assert!(ADOBE_CRS_FIELDS.contains(&k.trim_start_matches("crs:")), "{k} is not in the Adobe registry");
+    }
+}
+
+/// The conditional fields report only away from their default: at it, `quiet` keeps them out of
+/// the report; anywhere else they are real gaps (#4435).
+#[test]
+fn conditional_fields_report_away_from_their_default() {
+    let at = |name: &str, value: &str| {
+        let x = format!(
+            r#"<rdf:Description xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:{name}="{value}"/>"#
+        );
+        to_partial_report(&props(&x), None, Target::Any, 1.5).1
+    };
+    // the lens-profile strength trio at 100 % is the profile's own bookkeeping (Lightroom
+    // writes DistortionScale at 100 on every sidecar of a real set); any other strength is a
+    // correction LightCraft does not carry over
+    for scale in ["LensProfileDistortionScale", "LensProfileVignettingScale", "LensProfileChromaticAberrationScale"] {
+        assert!(at(scale, "100").is_empty(), "{scale} at its default is quiet");
+        assert_eq!(at(scale, "60"), [scale], "{scale} away from its default is reported");
+    }
+    // an empty Point Colors set is the profile's own bookkeeping; a used slot is a real gap
+    assert!(at("PointColors", "-1.000000, -1.000000, -1.000000, -1.000000").is_empty());
+    assert_eq!(at("PointColors", "0.5, 0.2, 0.1, 10, 0, 0, 0, 0"), ["PointColors"]);
+}
+
+/// The grouped notations `docs/xmp-interop.md` writes instead of every field name on its own,
+/// expanded here so the drift guard sees through them.
+const DOC_GROUPS: &[(&str, &[&str])] = &[
+    (
+        "HueAdjustment<Band>",
+        &[
+            "HueAdjustmentRed",
+            "HueAdjustmentOrange",
+            "HueAdjustmentYellow",
+            "HueAdjustmentGreen",
+            "HueAdjustmentAqua",
+            "HueAdjustmentBlue",
+            "HueAdjustmentPurple",
+            "HueAdjustmentMagenta",
+        ],
+    ),
+    (
+        "SaturationAdjustment<Band>",
+        &[
+            "SaturationAdjustmentRed",
+            "SaturationAdjustmentOrange",
+            "SaturationAdjustmentYellow",
+            "SaturationAdjustmentGreen",
+            "SaturationAdjustmentAqua",
+            "SaturationAdjustmentBlue",
+            "SaturationAdjustmentPurple",
+            "SaturationAdjustmentMagenta",
+        ],
+    ),
+    (
+        "LuminanceAdjustment<Band>",
+        &[
+            "LuminanceAdjustmentRed",
+            "LuminanceAdjustmentOrange",
+            "LuminanceAdjustmentYellow",
+            "LuminanceAdjustmentGreen",
+            "LuminanceAdjustmentAqua",
+            "LuminanceAdjustmentBlue",
+            "LuminanceAdjustmentPurple",
+            "LuminanceAdjustmentMagenta",
+        ],
+    ),
+    (
+        "GrayMixer<Band>",
+        &[
+            "GrayMixerRed",
+            "GrayMixerOrange",
+            "GrayMixerYellow",
+            "GrayMixerGreen",
+            "GrayMixerAqua",
+            "GrayMixerBlue",
+            "GrayMixerPurple",
+            "GrayMixerMagenta",
+        ],
+    ),
+    ("ToneCurvePV2012Red/Green/Blue", &["ToneCurvePV2012Red", "ToneCurvePV2012Green", "ToneCurvePV2012Blue"]),
+    ("SplitToningShadowHue/Saturation", &["SplitToningShadowHue", "SplitToningShadowSaturation"]),
+    ("SplitToningHighlightHue/Saturation", &["SplitToningHighlightHue", "SplitToningHighlightSaturation"]),
+    ("ColorGradeMidtoneHue/Sat/Lum", &["ColorGradeMidtoneHue", "ColorGradeMidtoneSat", "ColorGradeMidtoneLum"]),
+    ("ColorGradeGlobalHue/Sat/Lum", &["ColorGradeGlobalHue", "ColorGradeGlobalSat", "ColorGradeGlobalLum"]),
+    (
+        "PostCropVignetteAmount/Midpoint/Roundness/Feather/HighlightContrast",
+        &[
+            "PostCropVignetteAmount",
+            "PostCropVignetteMidpoint",
+            "PostCropVignetteRoundness",
+            "PostCropVignetteFeather",
+            "PostCropVignetteHighlightContrast",
+        ],
+    ),
+    (
+        "DefringePurple/GreenAmount/HueLo/HueHi",
+        &["DefringePurpleAmount", "DefringeGreenAmount", "DefringePurpleHueLo", "DefringePurpleHueHi", "DefringeGreenHueLo", "DefringeGreenHueHi"],
+    ),
+    ("RedHue/Saturation", &["RedHue", "RedSaturation"]),
+    ("GreenHue/Saturation", &["GreenHue", "GreenSaturation"]),
+    ("BlueHue/Saturation", &["BlueHue", "BlueSaturation"]),
+    ("CropLeft/Top/Right/Bottom", &["CropLeft", "CropTop", "CropRight", "CropBottom"]),
+    (
+        "PerspectiveVertical/Horizontal/Rotate/Scale/Aspect/X/Y",
+        &[
+            "PerspectiveVertical",
+            "PerspectiveHorizontal",
+            "PerspectiveRotate",
+            "PerspectiveScale",
+            "PerspectiveAspect",
+            "PerspectiveX",
+            "PerspectiveY",
+        ],
+    ),
+];
+
+/// The mapped list follows `docs/xmp-interop.md`: a mapping without a doc row is a review miss.
+#[test]
+fn every_mapped_crs_field_is_documented() {
+    let docs = include_str!("../../../../docs/xmp-interop.md");
+    let missing: Vec<&str> = MAPPED_CRS_FIELDS
+        .iter()
+        .copied()
+        .filter(|f| {
+            !docs.contains(&format!("`{f}`"))
+                && !docs.contains(&format!("`crs:{f}`"))
+                && !DOC_GROUPS.iter().any(|(form, fields)| docs.contains(&format!("`{form}`")) && fields.contains(f))
+        })
+        .collect();
+    assert!(missing.is_empty(), "mapped fields missing from docs/xmp-interop.md: {missing:?}");
 }
 
 #[test]
@@ -290,6 +493,15 @@ fn element_form_bw_and_incremental_wb() {
 }
 
 #[test]
+fn incremental_temperature_minus_15_gives_5000k() {
+    // One incremental step is 100 K, so -15 from 6500 K is 5000 K.
+    let x = r#"<rdf:Description xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+             crs:IncrementalTemperature="-15"/>"#;
+    let rendered = apply_partial(&DevelopSettings::default(), &to_partial(&props(x), Target::Rendered), 1.0);
+    assert!((rendered.wb.temp - 5000.0).abs() < 50.0, "{}", rendered.wb.temp);
+}
+
+#[test]
 fn named_wb_and_already_applied() {
     let x = r#"<rdf:Description xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
              crs:WhiteBalance="Daylight" crs:Temperature="5500" crs:Tint="10" crs:AlreadyApplied="True"/>"#;
@@ -357,7 +569,8 @@ fn target_follows_the_file() {
     assert_eq!(Target::for_file(MediaKind::Raw, "ARW", false, ""), Target::RawRelative);
     assert_eq!(Target::for_file(MediaKind::Raw, "nef", false, "NIKON CORPORATION NIKON D7500"), Target::RawRelative);
     // Lightroom's `fileFormat` name for proprietary raws
-    assert_eq!(Target::for_file(MediaKind::Raw, "RAW", false, "SONY ILCE-7M2"), Target::RawRelative);
+    assert_eq!(Target::for_file(MediaKind::Raw, "RAW", false, "SONY DSC-R1"), Target::RawRelative);
+    assert_eq!(Target::for_file(MediaKind::Raw, "SR2", false, "SONY DSC-R1"), Target::RawRelative);
     assert_eq!(Target::for_file(MediaKind::Raw, "DNG", false, ""), Target::RawAbsolute);
     // a raw shown from its embedded preview develops like a rendered file
     assert_eq!(Target::for_file(MediaKind::Raw, "ARW", true, "SONY ILCE-7M3"), Target::Rendered);
@@ -386,15 +599,15 @@ fn kelvin_is_direct_on_raws_whose_camera_has_matrices() {
     let p = props(x);
     let a7m3 = Target::for_file(MediaKind::Raw, "ARW", false, "SONY ILCE-7M3");
     assert_eq!(to_partial(&p, a7m3)["wb"], json!({"mode": "custom", "temp": 4650.0, "tint": 3.0, "scale": "kelvin"}));
-    let a7m2 = Target::for_file(MediaKind::Raw, "ARW", false, "SONY ILCE-7M2");
-    let shifted = to_partial(&p, a7m2);
+    let r1 = Target::for_file(MediaKind::Raw, "SR2", false, "SONY DSC-R1");
+    let shifted = to_partial(&p, r1);
     assert!(shifted["wb"]["temp"].as_f64().is_some_and(|t| t > 5000.0 && t < 6500.0), "{shifted}");
     assert_eq!(shifted["wb"]["tint"], 4.0);
     assert!(shifted["wb"].get("scale").is_none());
     // without the reference the Kelvin camera still reads it, the other stays As Shot
     let bare = props(&x.replace(r#" crs:AsShotTemperature="5400" crs:AsShotTint="-1""#, ""));
     assert_eq!(to_partial(&bare, a7m3)["wb"]["temp"], 4650.0);
-    assert_eq!(to_partial(&bare, a7m2)["wb"], json!({"mode": "asShot"}));
+    assert_eq!(to_partial(&bare, r1)["wb"], json!({"mode": "asShot"}));
     // a named preset carries no numbers either way
     let daylight = props(&x.replace(r#"crs:WhiteBalance="Custom""#, r#"crs:WhiteBalance="Daylight""#));
     assert_eq!(to_partial(&daylight, a7m3)["wb"], json!({"mode": "daylight"}));
@@ -573,6 +786,19 @@ fn lightroom_profile_bookkeeping_is_not_reported() {
     assert_eq!(unmapped(&scaled), ["LensProfileDistortionScale"]);
 }
 
+/// Only outright digests of LightCraft's own state are non-rendering: a dropped local
+/// correction changes the render whatever its component is named (#3050).
+#[test]
+fn only_outright_digests_are_non_rendering() {
+    assert!(non_rendering("AutoToneDigest"));
+    // Lightroom writes these beside their digests: checksums too, just not suffix-shaped
+    assert!(non_rendering("AutoToneDigestNoSat"));
+    assert!(non_rendering("InputDigestVersion"));
+    assert!(!non_rendering("ColorVariance"), "the Variance slider is an adjustment");
+    assert!(!non_rendering("Spot: FutureDigest"), "a dropped spot changes the render");
+    assert!(!non_rendering("Mask: FutureDigest"), "so does a dropped mask");
+}
+
 #[test]
 fn disabled_lens_profile_switch_keeps_embedded_corrections() {
     // Lightroom applies a file's built-in lens corrections regardless of its profile switch,
@@ -583,4 +809,54 @@ fn disabled_lens_profile_switch_keeps_embedded_corrections() {
     assert!(apply_partial(&d, &to_partial(&p, Target::Any), 1.0).optics.lens_profile);
     let on = props(&preset_packet("", "").replace(r#"crs:LensProfileEnable="0""#, r#"crs:LensProfileEnable="1""#));
     assert!(apply_partial(&DevelopSettings::default(), &to_partial(&on, Target::Any), 1.0).optics.lens_profile);
+}
+
+/// [`mapped_paths`] names every develop setting [`to_partial`] writes, and each one it names is a
+/// develop setting a packet can write: a mapping added without its path would leave that setting at
+/// a stale value where a packet is the whole of a photo's settings (a Lightroom catalog's develop
+/// text), and a path named but never written would be reset to its default with nothing to restore it.
+#[test]
+fn mapped_paths_name_every_setting_the_mapping_writes() {
+    let value = |k: &str| -> Vec<String> {
+        match k {
+            _ if k.starts_with("ToneCurve") => vec!["0, 0".into(), "128, 140".into(), "255, 255".into()],
+            "HasCrop" | "HDREditMode" | "ConvertToGrayscale" | "LensProfileEnable" | "AutoLateralCA" => vec!["True".into()],
+            "WhiteBalance" => vec!["Custom".into()],
+            "CropLeft" | "CropTop" => vec!["0.1".into()],
+            "CropRight" | "CropBottom" => vec!["0.9".into()],
+            "Temperature" | "AsShotTemperature" => vec!["5000".into()],
+            "PostCropVignetteStyle" | "PerspectiveUpright" => vec!["1".into()],
+            _ => vec!["10".into()],
+        }
+    };
+    let full: Props = MAPPED_CRS_FIELDS.iter().map(|&k| (format!("crs:{k}"), value(k))).collect();
+    let old: Props = full.iter().filter(|(k, _)| !k.contains("2012")).map(|(k, v)| (k.clone(), v.clone())).collect();
+    let paths = mapped_paths();
+    // the paths a value of `v` sits at: a named path (an object of its own, like crop.geometry) or a leaf
+    fn written(v: &Value, at: &str, paths: &BTreeSet<String>, out: &mut Vec<String>) {
+        match v {
+            _ if paths.contains(at) => out.push(at.to_string()),
+            Value::Object(m) => m.iter().for_each(|(k, v)| written(v, &if at.is_empty() { k.clone() } else { format!("{at}.{k}") }, paths, out)),
+            _ => out.push(at.to_string()),
+        }
+    }
+    let (mut seen, mut merged) = (BTreeSet::new(), Vec::new());
+    for props in [&full, &old] {
+        for target in [Target::Any, Target::Rendered, Target::RawAbsolute, Target::RawRelative] {
+            let partial = to_partial(props, target);
+            let mut at = Vec::new();
+            written(&partial, "", paths, &mut at);
+            let unnamed: Vec<_> = at.iter().filter(|p| !paths.contains(*p)).collect();
+            assert!(unnamed.is_empty(), "{target:?}: written but not in mapped_paths: {unnamed:?}");
+            seen.extend(at);
+            merged.push(DevelopSettings::default().merged(&partial).unwrap().to_json());
+        }
+    }
+    // each named path is written by some packet, and is a develop setting (it is in the settings a
+    // packet writing it makes: settings at their default can leave a section out, like `hdr`)
+    for p in paths {
+        assert!(seen.contains(p), "{p} is in mapped_paths but no packet writes it");
+        let pointer = format!("/{}", p.replace('.', "/"));
+        assert!(merged.iter().any(|m| m.pointer(&pointer).is_some()), "{p} is not a develop setting");
+    }
 }

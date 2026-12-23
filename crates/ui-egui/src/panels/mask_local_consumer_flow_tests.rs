@@ -49,6 +49,8 @@ impl Fixture {
         let target = app.session.active_mask.unwrap();
         app.run("mask.adjust", json!({"values":{"exposure":0.01,"contrast":3,"clarity":4}})).unwrap();
         app.run("panel.masking", json!({})).unwrap();
+        // the sliders sit in groups: a user opens them by their headers
+        super::open_all_mask_groups(&mut app);
         app.ui.tool.clear();
         let ctx = egui::Context::default();
         crate::theme::install_fonts(&ctx);
