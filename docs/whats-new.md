@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Long-named slideshow templates import a second time
+- Importing a slideshow template whose name has 64 characters or more, when a template of that name is
+  already there, now adds it as a copy ending in " (2)", " (3)"… like any other. Before, the import was refused
+  with "too many templates named …". The copy's name is shortened to 64 characters to make room for the number.
+
 ### Saved locations count library photos only
 - For agents and scripts, a saved location's `photos` count and the ids from `map.location.photos` and
   `map.folder.photos` (without `inView`) no longer include photos that were only browsed in Local and never added to
