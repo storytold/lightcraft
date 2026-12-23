@@ -811,7 +811,9 @@ fn fill_missing_meta_for(
 /// catalogued: its face boxes are written in the frame that file is stored in (`Meta::file_orientation`). Returns
 /// whether `meta` changed.
 pub(crate) fn adopt_orientation(meta: &mut lightcraft_catalog::Meta, ph: &lightcraft_catalog::Photo, info: &crate::media::ProbeInfo) -> bool {
-    if !file_changed(ph, info) || meta.file_orientation == info.upright_by {
+    // (the same bytes read by another version of a decoder are stored the same way up)
+    let same_bytes = info.content_hash.is_some() && info.content_hash.as_deref() == super::missing::stored_hash(ph);
+    if same_bytes || !file_changed(ph, info) || meta.file_orientation == info.upright_by {
         return false;
     }
     meta.file_orientation = info.upright_by;
