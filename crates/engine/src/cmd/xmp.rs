@@ -22,9 +22,7 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
                 if r.merged {
                     merged.push(path.clone());
                 }
-                if r.faces_left {
-                    faces_not_written.push(json!({"id": id.0, "path": path, "error": "the file's orientation can't be read, so its face regions and names were not written; the sidecar's are left as they are"}));
-                }
+                faces_not_written.extend(r.faces_not_written(id));
                 if let Some(b) = r.backup {
                     backups.push(json!({"path": path, "backup": b.display().to_string()}));
                 }

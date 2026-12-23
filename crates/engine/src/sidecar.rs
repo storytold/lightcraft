@@ -1843,6 +1843,15 @@ pub struct SidecarSaved {
     pub faces_left: bool,
 }
 
+impl SidecarSaved {
+    /// The `facesNotWritten` entry of a save command's result for photo `id`, when its faces weren't written.
+    pub(crate) fn faces_not_written(&self, id: PhotoId) -> Option<Value> {
+        self.faces_left.then(|| {
+            serde_json::json!({"id": id.0, "path": self.path.display().to_string(), "error": "the file's orientation can't be read, so its face regions and names were not written; the sidecar's are left as they are"})
+        })
+    }
+}
+
 /// The new contents for the sidecar at `path`: `fresh` merged into the existing file, if any.
 /// Returns (contents, merged, backup).
 ///

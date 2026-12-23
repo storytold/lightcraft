@@ -3790,6 +3790,8 @@ fn a_save_leaves_the_sidecars_faces_when_the_orientation_cant_be_told() {
     s.execute("photo.rate", &json!({"ids": [id.0], "rating": 4})).unwrap();
     let r = s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
     assert_eq!(r["facesNotWritten"].as_array().map(Vec::len), Some(1), "the save says so: {r}");
+    let folder = s.execute("folder.saveMetadata", &json!({"path": src.to_string_lossy()})).unwrap();
+    assert_eq!(folder["facesNotWritten"], r["facesNotWritten"], "and so does a save of its folder: {folder}");
     let x = std::fs::read_to_string(src.join("t.xmp")).unwrap();
     let d = lightcraft_meta::parse_xmp(&x).unwrap();
     assert_eq!(d.values.get("xmp:Rating").and_then(|v| v.text()), Some("4"), "the rest is written: {x}");
