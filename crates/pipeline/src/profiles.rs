@@ -200,32 +200,36 @@ impl Look {
 
 /// A look's point curve `c` at `k` (the Amount as a fraction, 0–2): each point moved that far from the diagonal.
 ///
-/// A straight curve with its ends moved in has every point on the diagonal: its effect is what it holds flat past
-/// them. Below full strength that part is scaled instead, from the diagonal toward the hold. A point close to each
-/// side of an end keeps the corner there as sharp as at full strength.
+/// A curve that stops short of a corner also holds flat past its first and last point (the spline keeps their `y`
+/// for every `x` beyond), and that part has an effect of its own. Below full strength it is scaled too, from the
+/// diagonal toward the hold: points at the corner (`x` = 0 or 1) and just outside the end carry the hold's `y` before
+/// the move, so it follows `k` instead of staying whole at any Amount above 0. A point just inside each such end,
+/// on the full-strength curve, keeps the corner there as sharp as at full strength. A curve the spline draws as the
+/// identity has nothing to hold.
 fn scaled(c: &[Point], k: f64) -> Vec<Point> {
-    let (lo, hi) = c.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| (lo.min(p.x), hi.max(p.x)));
-    // (a curve the spline draws as the identity, the same distinct-point rule, has no ends to hold: `!identity`)
-    if k < 1.0 && c.iter().all(|p| (p.x - p.y).abs() < 1e-9) && !identity(c) {
-        let gap = ((hi - lo) / 4.0).min(0.01);
-        let at = |x: f64| Point::new(x, x + (x.clamp(lo, hi) - x) * k);
-        let mut xs = Vec::new();
-        if lo > 1e-9 {
-            xs.extend([0.0, lo - gap.min(lo / 2.0), lo]);
+    let mut pts: Vec<Point> = c.to_vec();
+    if k < 1.0 && !identity(c) {
+        // the points the spline keeps: finite, sorted by x, those within 1e-9 of the one before merged
+        let mut p: Vec<Point> = c.iter().copied().filter(|p| p.x.is_finite() && p.y.is_finite()).collect();
+        p.sort_by(|a, b| a.x.total_cmp(&b.x));
+        p.dedup_by(|a, b| (a.x - b.x).abs() < 1e-9);
+        let spline = lightcraft_color::spline::MonotoneCurve::new(&p.iter().map(|q| (q.x, q.y)).collect::<Vec<_>>());
+        let n = p.len();
+        let (lo, hi) = (p[0], p[n - 1]);
+        if lo.x > 1e-9 {
+            let out = 0.01_f64.min(lo.x / 2.0);
+            let inner = ((p[1].x - lo.x) / 4.0).min(0.01);
+            pts.extend([Point::new(0.0, lo.y), Point::new(lo.x - out, lo.y)]);
+            pts.push(Point::new(lo.x + inner, spline.eval(lo.x + inner)));
         }
-        xs.extend([lo + gap, hi - gap]);
-        if hi < 1.0 - 1e-9 {
-            xs.extend([hi, hi + gap.min((1.0 - hi) / 2.0), 1.0]);
+        if hi.x < 1.0 - 1e-9 {
+            let out = 0.01_f64.min((1.0 - hi.x) / 2.0);
+            let inner = ((hi.x - p[n - 2].x) / 4.0).min(0.01);
+            pts.extend([Point::new(1.0, hi.y), Point::new(hi.x + out, hi.y)]);
+            pts.push(Point::new(hi.x - inner, spline.eval(hi.x - inner)));
         }
-        if lo <= 1e-9 {
-            xs.insert(0, 0.0);
-        }
-        if hi >= 1.0 - 1e-9 {
-            xs.push(1.0);
-        }
-        return xs.into_iter().map(at).collect();
     }
-    c.iter().map(|p| Point::new(p.x, (p.x + (p.y - p.x) * k).clamp(0.0, 1.0))).collect()
+    pts.iter().map(|p| Point::new(p.x, (p.x + (p.y - p.x) * k).clamp(0.0, 1.0))).collect()
 }
 
 /// The settings the pipeline actually renders: user settings plus the profile's look (an imported
@@ -312,6 +316,31 @@ mod tests {
         let pts = scaled(&[Point::new(0.0, 0.0), Point::new(0.8, 0.8)], 0.5).iter().map(|p| (p.x, p.y)).collect::<Vec<_>>();
         let curve = lightcraft_color::spline::MonotoneCurve::new(&pts);
         assert!(curve.eval(0.0).abs() < 1e-9 && (curve.eval(1.0) - 0.9).abs() < 1e-9);
+    }
+
+    /// A look curve with an end moved in and a point off the diagonal holds flat past the end at full strength only:
+    /// what it holds follows the Amount, from the diagonal (Amount 0) to the full-strength hold.
+    #[test]
+    fn a_looks_curve_with_a_moved_end_and_a_point_off_the_diagonal_follows_the_amount() {
+        let eval = |c: &[Point], k: f64, x: f64| {
+            let pts = scaled(c, k).iter().map(|p| (p.x, p.y)).collect::<Vec<_>>();
+            lightcraft_color::spline::MonotoneCurve::new(&pts).eval(x)
+        };
+        // a black point: everything darker than 0.1 goes to black at full strength
+        let black = [Point::new(0.1, 0.0), Point::new(1.0, 1.0)];
+        let mut last = f64::INFINITY;
+        for k in [0.0, 0.01, 0.25, 0.5, 0.75, 0.99, 1.0] {
+            let y = eval(&black, k, 0.05);
+            assert!((y - 0.05 * (1.0 - k)).abs() < 0.003, "Amount {k}: {y}");
+            assert!(y < last, "falls steadily towards the full-strength value");
+            last = y;
+        }
+        // a lifted black and a held white, both off the diagonal
+        let ends = [Point::new(0.2, 0.3), Point::new(0.5, 0.5), Point::new(0.8, 0.7)];
+        for k in [0.01, 0.5, 0.99, 1.0] {
+            assert!((eval(&ends, k, 0.0) - 0.3 * k).abs() < 0.003, "Amount {k}: black {}", eval(&ends, k, 0.0));
+            assert!((eval(&ends, k, 1.0) - (1.0 + (0.7 - 1.0) * k)).abs() < 0.003, "Amount {k}: white {}", eval(&ends, k, 1.0));
+        }
     }
 
     /// Two diagonal points the spline merges (within 1e-9) draw the identity at Amount 100, so the look has no curve
