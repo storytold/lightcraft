@@ -1177,6 +1177,8 @@ fn scene_for_tone(
 /// Stage global SDR pixels together. This keeps the matrix and
 /// transfer loops independent of the scene and tone lookup dependencies.
 fn finish_sdr_rows(p: &Prepared, fp: &FinishParams) -> Vec<[u8; 4]> {
+    #[cfg(test)]
+    tests::SDR_ROW_RENDERS.with(|n| n.set(n.get() + 1));
     let w = p.img.width;
     let mut out = vec![[0; 4]; p.img.len()];
     let neutral = fp.tone.chroma_lut().iter().all(|&v| v == 1.0);
@@ -1745,6 +1747,11 @@ mod tests {
     use super::*;
     use lightcraft_develop::Process;
 
+    thread_local! {
+        /// How many renders on this thread took the 32-pixel global SDR path ([`finish_sdr_rows`]).
+        pub(super) static SDR_ROW_RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
     #[test]
     fn neutral_mask_keeps_global_render_float_bits() {
         let src = lightcraft_raster::Rgb32f::from_fn(83, 17, |x, y| [x as f32 / 69.0, y as f32 / 13.0, (x + y) as f32 / 97.0]);
@@ -1822,7 +1829,12 @@ mod tests {
             for w in [1, 7, 8, 9, 23, 31, 32, 33, 55] {
                 let req = crate::RenderRequest { window: Some(crate::PixelWindow { x: 3, y: 5, w, h: 13 }), ..crate::RenderRequest::fit(61, 29) };
                 let render = |s| crate::render(&src, &info, s, &req).image;
-                assert_eq!(render(&settings), render(&masked), "width {w}, raw {}", info.raw);
+                let before = SDR_ROW_RENDERS.with(std::cell::Cell::get);
+                let fast = render(&settings);
+                assert_eq!(SDR_ROW_RENDERS.with(std::cell::Cell::get), before + 1, "the unmasked render takes the 32-pixel path, width {w}");
+                let general = render(&masked);
+                assert_eq!(SDR_ROW_RENDERS.with(std::cell::Cell::get), before + 1, "the masked render takes the general path, width {w}");
+                assert_eq!(fast, general, "width {w}, raw {}", info.raw);
             }
         }
     }
