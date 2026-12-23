@@ -153,6 +153,41 @@ fn micro(points: usize, pending: bool) {
     request_thumb(&mut app, PhotoId(1), 512, 10);
     assert_eq!(app.renderer.wanted(Slot::Thumb(PhotoId(1))), Some(app.session.thumb_job(PhotoId(1), 512).unwrap().key));
 }
+/// Compare the old face request path with input reuse, without including worker/decode time.
+fn faces(points: usize, reuse: bool) {
+    let frames = frames();
+    let mut app = LightcraftApp::new(Session::new(), Services::default());
+    app.renderer.set_offload(Box::new(Blocked));
+    let n = 120;
+    for i in 1..=n {
+        let mut photo = Photo::new(PhotoId(i), Source::Demo { scene: 0 }, "face", "JPEG", 6000, 4000, "2026-01-01");
+        photo.content_hash = Some(format!("{i:032x}"));
+        photo.develop = Arc::new(settings(points));
+        app.session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    }
+    let rect = lightcraft_geom::Rect { x0: 0.1, y0: 0.1, x1: 0.3, y1: 0.4 };
+    let request = |app: &mut LightcraftApp| {
+        for i in 1..=n {
+            if reuse {
+                black_box(app.renderer.face(&mut app.session, PhotoId(i), rect, 128));
+            } else {
+                let job = app.session.face_job(PhotoId(i), rect, 128).unwrap();
+                black_box(app.renderer.variant(job));
+            }
+        }
+    };
+    request(&mut app);
+    let mut times = Vec::with_capacity(frames);
+    let (a0, b0) = allocs();
+    for _ in 0..frames {
+        let start = Instant::now();
+        request(black_box(&mut app));
+        times.push(start.elapsed().as_secs_f64() * 1000.0);
+    }
+    let (a1, b1) = allocs();
+    println!("faces,points={points},reuse={reuse},allocs_per_frame={},bytes_per_frame={}", (a1 - a0) / frames as u64, (b1 - b0) / frames as u64);
+    summary(&format!("faces,points={points},reuse={reuse},cells={n}"), times);
+}
 fn collect(root: &std::path::Path, ext: &str, paths: &mut Vec<std::path::PathBuf>) {
     for e in std::fs::read_dir(root).unwrap() {
         let p = e.unwrap().path();
@@ -342,6 +377,14 @@ fn real() {
     println!("undo,pixels_restored=true");
 }
 fn main() {
+    if std::env::var_os("FACE_REQUEST_BENCH").is_some() {
+        for points in [0, 1000] {
+            for reuse in [false, true] {
+                faces(points, reuse);
+            }
+        }
+        return;
+    }
     println!("mode={}", std::env::var("THUMB_AUDIT_MODE").unwrap_or_else(|_| "baseline".into()));
     if std::env::var_os("SKIP_MICRO").is_none() {
         for points in [0, 200, 1000] {

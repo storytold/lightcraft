@@ -63,6 +63,8 @@ Beta-blocking gaps (B) total **~230–430 h**; with the stability and platform w
 
 ## Face grouping coverage
 
+Visible face tiles reuse pending and ready thumbnail requests across repaints, avoiding repeated develop-settings copies and hashes in the People, person and group-review grids. Cold photo decoding remains a separate cost.
+
 Unnamed faces can now be grouped across the library, reviewed and named in one undo step (`faces.groupUnnamed`, `view.unnamedGroups`; `docs/faces.md`). Grouping uses existing people and the original More gallery score, with varied examples for unnamed groups; multiple groups/faces can be assigned to existing names together, with Shift-click/drag exclusion; completed groups persist with the library until explicitly refreshed; assigned faces can be removed individually or in selected batches with undo; identity quality on live faces, per-person rejection and continuous regrouping during active scans remain open. The review currently supports up to 100,000 indexed unnamed faces. No readiness estimate changes.
 
 ## Closed recently (kept for calibration)
@@ -256,6 +258,7 @@ Offline Fill view fills missing City, State and Country in the current folder/fi
 | 2026-11-02 | patch | LRC-LIB-PEOPLE: rebase grouping and assignment review onto current upstream modules; matching calibration and readiness estimates unchanged. |
 | 2026-11-02 | patch | LRC-LIB-PEOPLE: protect person selections against shifted boxes, refresh stale reviews after content changes, save groups in the background, and localize review controls; readiness estimates unchanged. |
 | 2026-11-05 | minor | Gap 9: a Windows leg runs clippy and the tests of the crates with Windows-only code when a pull request or push changes that code, or a pull request is labelled `full-ci`; gap not closed (macOS, GPU tests) |
+| 2026-12-23 | patch | LRC-LIB-PEOPLE: reuse visible face thumbnail requests across repaints; edits, relinks, face-box and size changes, profile changes, eviction and library changes still refresh them. Status and counts unchanged. |
 
 ## External-profile correspondence geometry
 

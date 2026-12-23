@@ -541,6 +541,9 @@ pub const VARIANT_TEXTURES: usize = 96;
 /// The most a view can raise that to ([`Renderer::want_variants`]): a screenful of small faces is a few hundred pictures of
 /// a few tens of kilobytes each.
 pub const MAX_VARIANT_TEXTURES: usize = 800;
+
+type FaceInput = (PhotoId, [u64; 4], usize);
+type FaceRequest = (std::sync::Weak<lightcraft_catalog::Photo>, u64);
 /// Priority of variant thumbnail jobs: below on-screen grid thumbnails and the loupe.
 const VARIANT_PRIORITY: u32 = 6;
 /// Native-resolution photo textures: shrinking blends, magnifying past 100 % shows each pixel as a block, so zooming in
@@ -640,6 +643,15 @@ pub struct Renderer {
     profiles_seen: Option<lightcraft_pipeline::imported::ImportedProfiles>,
     /// Photos whose grid thumbnail is the camera's embedded preview itself (no render behind it).
     embedded_thumbs: HashMap<PhotoId, (std::sync::Weak<lightcraft_catalog::Photo>, usize, u64)>,
+    /// Face inputs already represented by a queued render or texture. Avoid cloning and hashing
+    /// the photo's entire develop settings for every visible face on every repaint. Dropped when the
+    /// catalog changes and when an imported profile does ([`Self::follow_profiles`]).
+    face_inputs: HashMap<FaceInput, FaceRequest>,
+    /// [`lightcraft_engine::availability::Availability::gone_generation`] when `face_inputs` was last checked: a file
+    /// gone or found back can switch a tile to or from its Smart Preview.
+    face_files: u64,
+    #[cfg(test)]
+    face_jobs_built: usize,
     pool: JobPool<Slot, Finished>,
     /// The context the pool's workers wake (see [`Self::wake_pool_for`]).
     #[cfg(not(target_arch = "wasm32"))]
@@ -877,6 +889,10 @@ impl Renderer {
             #[cfg(not(target_arch = "wasm32"))]
             woken: None,
             thumb_inputs: HashMap::new(),
+            face_inputs: HashMap::new(),
+            face_files: 0,
+            #[cfg(test)]
+            face_jobs_built: 0,
             profiles_seen: None,
             embedded_thumbs: HashMap::new(),
             offload: None,
@@ -1628,6 +1644,7 @@ impl Renderer {
         self.preview_generation = None;
         self.pool.reprioritize(|_, _| None);
         self.thumb_inputs.clear();
+        self.face_inputs.clear();
         self.embedded_thumbs.clear();
         self.thumb_failed_at.clear();
         self.missing_failed.clear();
@@ -1855,6 +1872,7 @@ impl Renderer {
             }
         }
         self.catalog_rev = rev;
+        self.face_inputs.clear();
     }
 
     /// Follow the session's imported profiles (`profiles`): a thumbnail record ([`Self::thumb_current`]) knows its
@@ -1877,6 +1895,7 @@ impl Renderer {
             seen.fingerprint_for(id, camera) != profiles.fingerprint_for(id, camera)
         };
         self.thumb_inputs.retain(|_, (photo, ..)| photo.upgrade().is_none_or(|p| !changed(&p)));
+        self.face_inputs.retain(|_, (photo, _)| photo.upgrade().is_none_or(|p| !changed(&p)));
         self.embedded_thumbs.retain(|_, (photo, ..)| photo.upgrade().is_none_or(|p| !changed(&p)));
         // a thumbnail that failed under the old content may not fail under the new: its failure goes too, or Compare
         // and Survey, which skip a thumbnail that failed as is ([`Self::thumb_failed_as_is`]), never asked again
@@ -1956,6 +1975,39 @@ impl Renderer {
         self.textures.get(&slot)
     }
 
+    /// Request a face only when its photo, display box or size changed, or its texture was evicted.
+    /// Weak photo identities also invalidate edits, relinks and undo without retaining old photos.
+    /// A tile whose picture can change while its photo stays the same (an AI Defringe correction that
+    /// arrives later, an offline original shown from its Smart Preview) is asked for afresh every time.
+    pub fn face(&mut self, session: &mut Session, id: PhotoId, rect: lightcraft_geom::Rect, edge: usize) -> Option<&Tex> {
+        let edge = lightcraft_engine::media::face_edge(edge);
+        let input = (id, [rect.x0.to_bits(), rect.y0.to_bits(), rect.x1.to_bits(), rect.y1.to_bits()], edge);
+        let files = session.media.availability.gone_generation();
+        if self.face_files != files {
+            self.face_files = files;
+            self.face_inputs.clear();
+        }
+        let photo = session.catalog.photo(id)?;
+        if let Some((old, key)) = self.face_inputs.get(&input)
+            && old.as_ptr() == Arc::as_ptr(photo)
+            && !self.request_needed(Slot::Variant(*key), *key, VARIANT_PRIORITY)
+        {
+            self.variant_used.insert(*key, self.frame);
+            return self.textures.get(&Slot::Variant(*key));
+        }
+        let identity = Arc::downgrade(photo);
+        let corrected = photo.develop.ai_defringe_amount() > 0.0;
+        let job = session.face_job(id, rect, edge)?;
+        #[cfg(test)]
+        {
+            self.face_jobs_built += 1;
+        }
+        if !corrected && job.original_keys.cache.is_none() {
+            self.face_inputs.insert(input, (identity, job.key));
+        }
+        self.variant(job)
+    }
+
     /// A view that shows `n` variants at once (the People view's faces) says so each frame, so the cache holds them all:
     /// with a fixed budget a screen of more than [`VARIANT_TEXTURES`] pictures evicts, and re-requests, the same few every
     /// frame, and those tiles stay blank. The budget is the most asked for in the last frame, a quarter more, up to
@@ -2017,6 +2069,18 @@ impl Renderer {
             let textures = &self.textures;
             let pending = &self.pending;
             self.variant_used.retain(|k, _| textures.contains_key(&Slot::Variant(*k)) || pending.contains_key(&Slot::Variant(*k)));
+        }
+        // Scrolling/size changes must not retain an unbounded input history.
+        if self.face_inputs.len() > 4 * budget {
+            let used = &self.variant_used;
+            self.face_inputs.retain(|_, (photo, key)| photo.strong_count() > 0 && !stale(used.get(key)));
+            // Different boxes can clamp to the same render key. Even if that key remains live,
+            // keep a hard bound on their input aliases; rebuilding a request is harmless.
+            let excess = self.face_inputs.len().saturating_sub(4 * budget);
+            let drop: Vec<_> = self.face_inputs.keys().take(excess).copied().collect();
+            for input in drop {
+                self.face_inputs.remove(&input);
+            }
         }
     }
 

@@ -125,7 +125,13 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     );
     // until face recognition is set up: what it takes, and a button that does the next step
     crate::dialogs::faces::setup_banner(app, ui);
-    if super::face_groups::button(ui, "unnamed:autoGroup", crate::i18n::tr("Auto group unnamed faces"), true, "") {
+    let group = ui
+        .horizontal(|ui| {
+            ui.add_space(PAD);
+            super::face_groups::button(ui, "unnamed:autoGroup", crate::i18n::tr("Auto group unnamed faces"), true, "")
+        })
+        .inner;
+    if group {
         let _ = app.run("view.unnamedGroups", json!({}));
     }
     // the filters narrowing the list (a date, a keyword…), removable here
@@ -240,9 +246,7 @@ fn card(app: &mut LightcraftApp, ui: &mut egui::Ui, person: &Person, r: Rect, ed
     let view = app.session.face_view(person.photo, person.face);
     let p = ui.painter();
     p.rect_filled(face, 3.0, t.canvas);
-    if let Some(job) = app.session.face_job(person.photo, view, (edge * ppp).ceil() as usize)
-        && let Some(tex) = app.renderer.variant(job)
-    {
+    if let Some(tex) = app.renderer.face(&mut app.session, person.photo, view, (edge * ppp).ceil() as usize) {
         p.image(tex.id(), face, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
     }
     // how many photos they are in, on the picture

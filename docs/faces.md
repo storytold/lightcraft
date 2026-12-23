@@ -425,6 +425,19 @@ and 10 % of the frame, 176 and 352 px tiles): an α1 ARW (74 MB, 8640 × 5760 Ad
 read 24.3 MiB in 0.38–0.56 s and reads 1.1 MiB in 0.04–0.09 s. The tiles differ from the develop path's by 2–6 levels
 of 255 on average (the camera's rendering against LightCraft's camera look, which is fitted to it).
 
+Visible face thumbnails reuse their pending and completed requests across repaints. This avoids
+copying and hashing each photo's develop settings every frame, including while a large group is
+loading. Edits, relinks, changed face boxes, size buckets and evicted textures still refresh.
+Photos with AI Defringe on and offline originals shown from a Smart Preview are always asked for afresh, because their
+picture can change without an edit.
+To compare request overhead without decoding/rendering, set `FACE_REQUEST_BENCH=1` and run
+`cargo run -p lightcraft-ui-egui --example thumb_request_bench`.
+
+On Windows (2026-12-23, optimized dev build, 120 pending tiles), the median request time per frame was
+1.25 → 0.06 ms for default settings and 11.5 → 0.06 ms with a 1,000-point brush edit per photo. Repeated requests
+allocated nothing after warm-up (previously 1.3 MB / 10.2 MB per frame). These synthetic measurements exclude decoding,
+tile rendering and the rest of the UI; they do not measure cold group load time.
+
 Rendered faces are kept like other thumbnails: in memory, and in the library's thumbnail cache on disk (`thumbs/`,
 within the Settings ▸ Performance cache budget, least recently used files go first). The key is the photo's content
 hash, its develop settings with the face's square as the crop, the tile size, the renderer version and the camera

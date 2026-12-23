@@ -3294,3 +3294,58 @@ fn the_grid_asks_again_only_when_its_photos_profile_content_changes() {
     let (_, job) = take_job(&work);
     assert_ne!(job.key, first, "under the new content's key");
 }
+
+#[test]
+fn face_tiles_reuse_pending_and_finished_requests_and_invalidate_changed_inputs() {
+    let (mut app, work, ctx) = fixture();
+    let rect = lightcraft_geom::Rect { x0: 0.2, y0: 0.2, x1: 0.4, y1: 0.5 };
+    for _ in 0..180 {
+        assert!(app.renderer.face(&mut app.session, PhotoId(1), rect, 97).is_none());
+    }
+    assert_eq!(app.renderer.face_jobs_built, 1);
+    let (slot, job) = take_job(&work);
+    finish(&mut app, &work, &ctx, slot, job.run());
+    for _ in 0..180 {
+        assert!(app.renderer.face(&mut app.session, PhotoId(1), rect, 98).is_some());
+    }
+    assert_eq!(app.renderer.face_jobs_built, 1, "sizes in the same bucket reuse the texture");
+    app.renderer.textures.remove(&slot);
+    app.renderer.face(&mut app.session, PhotoId(1), rect, 97);
+    assert_eq!(app.renderer.face_jobs_built, 2, "evicted tiles are requested again");
+    let mut edit = lightcraft_develop::DevelopSettings::default();
+    edit.light.exposure = 1.0;
+    app.session.catalog.apply(Op::SetDevelop { id: PhotoId(1), settings: Arc::new(edit), label: "edit".into(), edited: None }).unwrap();
+    app.renderer.face(&mut app.session, PhotoId(1), rect, 97);
+    assert_eq!(app.renderer.face_jobs_built, 3, "an edit invalidates the old photo identity");
+    let moved = lightcraft_geom::Rect { x0: 0.1, ..rect };
+    app.renderer.face(&mut app.session, PhotoId(1), moved, 97);
+    app.renderer.face(&mut app.session, PhotoId(1), moved, 200);
+    assert_eq!(app.renderer.face_jobs_built, 5, "face boxes and size buckets invalidate independently");
+    app.renderer.forget_all();
+    assert!(app.renderer.face_inputs.is_empty());
+    // Hostile out-of-frame boxes may all clamp to the same live tile. Their aliases
+    // still have to fit the input budget, rather than growing as long as the tile lives.
+    app.renderer.set_offload(Box::new(Blocked));
+    for i in 0..500 {
+        let x = -f64::from(i) - 1.0;
+        let outside = lightcraft_geom::Rect { x0: x, x1: x + 0.1, y0: -1.0, y1: -0.9 };
+        app.renderer.face(&mut app.session, PhotoId(1), outside, 97);
+    }
+    app.renderer.evict_variants();
+    assert!(app.renderer.face_inputs.len() <= 4 * VARIANT_TEXTURES);
+}
+
+/// The correction arrives without an edit, so a remembered request would keep the uncorrected tile.
+#[test]
+fn face_tiles_waiting_for_ai_defringe_are_asked_for_afresh() {
+    let (mut app, _work, _ctx) = fixture();
+    let rect = lightcraft_geom::Rect { x0: 0.2, y0: 0.2, x1: 0.4, y1: 0.5 };
+    let mut edit = lightcraft_develop::DevelopSettings::default();
+    edit.optics.ai_defringe = 60.0;
+    app.session.catalog.apply(Op::SetDevelop { id: PhotoId(1), settings: Arc::new(edit), label: "edit".into(), edited: None }).unwrap();
+    for _ in 0..3 {
+        app.renderer.face(&mut app.session, PhotoId(1), rect, 97);
+    }
+    assert_eq!(app.renderer.face_jobs_built, 3);
+    assert!(app.renderer.face_inputs.is_empty());
+}

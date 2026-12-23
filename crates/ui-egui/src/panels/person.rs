@@ -332,10 +332,17 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
         }
     });
     if app.ui.person_selection.active {
-        if page.total > page.confirmed.len() {
-            ui.label(crate::i18n::tr("Select all is unavailable because not all faces are shown."));
+        let truncated = page.total > page.confirmed.len();
+        let hints = truncated
+            .then(|| crate::i18n::tr("Select all is unavailable because not all faces are shown."))
+            .into_iter()
+            .chain([crate::i18n::tr("Click faces to select or deselect. Shift-click extends that action to a range. Double-click opens a photo.")]);
+        for hint in hints {
+            ui.horizontal_wrapped(|ui| {
+                ui.add_space(PAD);
+                ui.label(hint);
+            });
         }
-        ui.label(crate::i18n::tr("Click faces to select or deselect. Shift-click extends that action to a range. Double-click opens a photo."));
     }
     if page.total == 0 {
         super::empty_message(
@@ -549,9 +556,7 @@ fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, spec: &TileSpec) -> Hit {
     let hovered = resp.hovered() || x_resp.as_ref().is_some_and(|x| x.hovered()) || above_resp.as_ref().is_some_and(|x| x.hovered());
     let p = ui.painter();
     p.rect_filled(r, 3.0, t.canvas);
-    if let Some(job) = app.session.face_job(lightcraft_catalog::PhotoId(f.photo), f.rect, (r.width() * ppp).ceil() as usize)
-        && let Some(tex) = app.renderer.variant(job)
-    {
+    if let Some(tex) = app.renderer.face(&mut app.session, lightcraft_catalog::PhotoId(f.photo), f.rect, (r.width() * ppp).ceil() as usize) {
         p.image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
     }
     if hovered {

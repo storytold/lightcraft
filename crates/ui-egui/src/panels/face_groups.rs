@@ -362,8 +362,8 @@ fn assignment_bar(app: &mut LightcraftApp, ui: &mut egui::Ui, groups: &[Value], 
 fn paint_face(app: &mut LightcraftApp, ui: &egui::Ui, face: &Value, r: Rect) {
     let Some(photo) = face["photo"].as_u64() else { return };
     let Ok(rect) = serde_json::from_value::<lightcraft_geom::Rect>(face["view"].clone()) else { return };
-    if let Some(job) = app.session.face_job(lightcraft_catalog::PhotoId(photo), rect, (r.width() * ui.ctx().pixels_per_point()).ceil() as usize)
-        && let Some(tex) = app.renderer.variant(job)
+    if let Some(tex) =
+        app.renderer.face(&mut app.session, lightcraft_catalog::PhotoId(photo), rect, (r.width() * ui.ctx().pixels_per_point()).ceil() as usize)
     {
         ui.painter().image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
     }
