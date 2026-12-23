@@ -14,6 +14,10 @@
   grey and **+** no longer offered to put the new keyword inside the picked one. Now the pick and the open levels
   move with the keyword, as they do when it is renamed in the Keyword List itself.
 
+### A mask component rename left open does not come back
+- Closing LightCraft while a mask component's name was being edited reopened that name field on the next launch, on
+  any photo with a matching mask. The unfinished rename is now dropped when the app closes.
+
 ### Saved locations count library photos only
 - For agents and scripts, a saved location's `photos` count and the ids from `map.location.photos` and
   `map.folder.photos` (without `inView`) no longer include photos that were only browsed in Local and never added to
