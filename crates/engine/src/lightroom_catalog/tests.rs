@@ -268,6 +268,38 @@ fn imports_copies_collections_ratings_and_mapped_edits_in_one_undo_step() {
     assert!(s.catalog.albums().next().is_none());
     assert!(data.photos[1].settings.contains("CameraProfile")); // unmapped source stays intact
 }
+/// Lightroom keeps keywords and a caption per virtual copy. A new copy starts as its master's record, so one the
+/// catalog gives none was left with its master's.
+#[test]
+fn a_new_virtual_copy_without_keywords_or_caption_does_not_take_its_masters() {
+    let mut s = crate::Session::new();
+    let mut data = sample();
+    data.photos.iter_mut().find(|p| p.source_id == 1).unwrap().caption = "Master caption".into();
+    data.photos.iter_mut().find(|p| p.source_id == 2).unwrap().keywords.clear();
+    let r = apply(&mut s, data, false).unwrap();
+    let master = s.catalog.photo(PhotoId(r["mapping"]["1"].as_u64().unwrap())).unwrap();
+    assert!(!master.meta.keywords.is_empty() && !master.meta.caption.is_empty(), "the master keeps its own: {r}");
+    let copy = s.catalog.photos().find(|p| p.copy_of.is_some()).unwrap();
+    assert!(copy.meta.keywords.is_empty(), "the copy has no keywords in the catalog: {:?}", copy.meta.keywords);
+    assert!(copy.meta.caption.is_empty(), "the copy has no caption in the catalog: {:?}", copy.meta.caption);
+}
+/// A catalog whose keyword and caption tables weren't read (it has none, or they were skipped) has no row with
+/// either. A new copy without a packet of its own then keeps what its master's packet gave: nothing says it differs.
+#[test]
+fn a_new_virtual_copy_keeps_its_masters_keywords_and_caption_when_the_catalog_read_none() {
+    let mut s = crate::Session::new();
+    let mut data = sample();
+    let mut described = Photo::new(PhotoId(0), Source::File { path: "/missing/test.ARW".into() }, "test.ARW", "ARW", 20, 10, "t");
+    described.meta.keywords = vec!["Harbour".into()];
+    described.meta.caption = "Harbour at dawn".into();
+    data.photos.iter_mut().for_each(|p| p.keywords.clear());
+    data.photos.iter_mut().find(|p| p.source_id == 1).unwrap().xmp = crate::sidecar::sidecar_packet(&described, &s.catalog);
+    let r = apply(&mut s, data, false).unwrap();
+    let master = s.catalog.photo(PhotoId(r["mapping"]["1"].as_u64().unwrap())).unwrap();
+    assert!(!master.meta.keywords.is_empty() && !master.meta.caption.is_empty(), "the master's packet was read: {r}");
+    let copy = s.catalog.photos().find(|p| p.copy_of.is_some()).unwrap();
+    assert_eq!((&copy.meta.keywords, &copy.meta.caption), (&master.meta.keywords, &master.meta.caption), "{r}");
+}
 /// A photo Lightroom marks untouched (`hasDevelopAdjustmentsEx` = -1) keeps the settings a file
 /// import gives it, even when its catalog settings would read as an edit (an older process
 /// version's sliders here); its edited virtual copy still gets its edits.

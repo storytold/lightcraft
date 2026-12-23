@@ -1687,6 +1687,18 @@ fn apply_caption(p: &mut Photo, src: &CatalogPhoto) {
     }
 }
 
+/// A new virtual copy without the keywords and caption it was cloned with. Lightroom keeps both per copy: the copy's own
+/// row and packet give it its own, so one that has none isn't left with its master's. Where the catalog's weren't read,
+/// its master's are the nearest known and stay.
+fn leave_masters_text(copy: &mut Photo, keywords_read: bool, captions_read: bool) {
+    if keywords_read {
+        copy.meta.keywords.clear();
+    }
+    if captions_read {
+        copy.meta.caption.clear();
+    }
+}
+
 /// Turn the read catalog into library records in one undo step and return the import report
 /// (added, missing, failed, warnings and skipped images).
 pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, context: ApplyPrepared<'_>) -> crate::Result<AppliedImport> {
@@ -1733,6 +1745,10 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         let mut seen = HashSet::new();
         data.photos.iter().map(|p| key(&p.path)).filter(|k| !seen.insert(k.clone())).collect()
     };
+    // Whether the catalog's keyword assignments and captions were read: a row that has one says so. A catalog without
+    // the table, or one whose table was skipped, leaves every row empty, as a photo that has none is.
+    let keywords_read = data.photos.iter().any(|p| !p.keywords.is_empty());
+    let captions_read = data.photos.iter().any(|p| !p.caption.is_empty());
     let mut default_denoiser = None;
     let mut added = AddedRecords::default();
     for src in photos {
@@ -1797,6 +1813,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             p.copy_name = Some(text(&src.image, "copyName").to_string());
             // a new copy of a master in Recently Deleted is imported, not trashed with it
             p.deleted = false;
+            leave_masters_text(&mut p, keywords_read, captions_read);
             // an untouched copy has its master's import look, not the edits the master was given
             back_to_file_import_look(&mut p, src.untouched);
             p
