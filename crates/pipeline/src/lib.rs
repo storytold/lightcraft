@@ -239,6 +239,9 @@ pub struct RenderRequest {
     pub space: OutputSpace,
     /// Sample format: 8-bit only, or also a 16-bit / linear float [`Rendered::deep`] (exports).
     pub depth: OutputDepth,
+    /// Omit the 8-bit companion and histogram for a U16 or F32Linear render used only for encoding.
+    /// U8 and F32Hdr still produce their usual image and histogram.
+    pub omit_deep_preview: bool,
     /// Soft proofing (a proof against an output-device profile renders on the CPU; see [`Proof`]).
     pub proof: Option<Proof>,
     /// Render only this window of the output that `max_w × max_h` describes (a zoomed view):
@@ -320,6 +323,7 @@ impl RenderRequest {
             overlay: Overlay::None,
             space: OutputSpace::Srgb,
             depth: OutputDepth::U8,
+            omit_deep_preview: false,
             proof: None,
             window: None,
             display: None,
@@ -330,6 +334,11 @@ impl RenderRequest {
     /// Render to a final size calculated from the original photo, even from a rounded proxy.
     pub fn exact(width: usize, height: usize) -> Self {
         Self { exact_size: true, ..Self::fit(width, height) }
+    }
+
+    /// Whether this request needs only the deep samples.
+    pub fn deep_only(&self) -> bool {
+        self.omit_deep_preview && matches!(self.depth, OutputDepth::U16 | OutputDepth::F32Linear)
     }
 
     /// The output size for `frame`. An exact box stands against a proxy that only rounds the photo's
@@ -344,10 +353,26 @@ impl RenderRequest {
 
 pub struct Rendered {
     /// The result, 8-bit (for deep renders: `deep` reduced to 8 bits, display-encoded).
+    /// A [`RenderRequest::deep_only`] render has no companion (`0 × 0`, no pixels).
     pub image: Rgba8,
+    /// A [`RenderRequest::deep_only`] render has no histogram (empty channels and zero total).
     pub histogram: Histogram,
     /// The high-bit-depth result when [`RenderRequest::depth`] asks for one.
     pub deep: Option<DeepImage>,
+}
+
+impl Rendered {
+    /// Assemble finished deep samples and, when requested, their 8-bit companion and histogram.
+    pub fn from_deep(deep: DeepImage, req: &RenderRequest) -> Self {
+        let (image, histogram) = if req.deep_only() {
+            (Rgba8::new(0, 0), Histogram { r: Vec::new(), g: Vec::new(), b: Vec::new(), luma: Vec::new(), total: 0, hdr: None, hdr_union: None })
+        } else {
+            let image = deep.to_rgba8();
+            let histogram = Histogram::of_srgb8(&image);
+            (image, histogram)
+        };
+        Self { image, histogram, deep: Some(deep) }
+    }
 }
 
 /// Everything the per-pixel stage needs, precomputed at output resolution.
@@ -411,10 +436,11 @@ pub fn frame_for(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, apply_cro
 ///
 /// Each stage is keyed by exactly the inputs it depends on: the resampled source by the source
 /// buffer, framing and output size; the white-balanced, retouched, denoised image by those plus
-/// white balance, spots and noise reduction; each spatial plane by that plus its own radius. So a
-/// tone or colour slider drag (or exposure) re-runs only the per-pixel stage, a clarity drag skips
-/// resampling and noise reduction, and so on. Holds the last few output sizes (a draft-size and a
-/// full-size render of the same view both stay warm).
+/// white balance, spots and noise reduction; each spatial plane by that plus its own radius; each
+/// mask's alpha by its definition, the framing and, for masks that read them, that image and the
+/// exposure ([`masks::alpha_key`]). Tone and colour edits can reuse the spatial stages, while an
+/// exposure edit invalidates alphas that use exposure. Holds the last few output sizes (a
+/// draft-size and a full-size render of the same view both stay warm).
 pub struct StageCache {
     entries: Mutex<Vec<CacheEntry>>,
     capacity: usize,
@@ -489,7 +515,8 @@ impl StageCache {
             }
             let pl = &e.planes;
             let planes = pl.log_l.iter().chain(pl.base.iter().map(|x| &x.1)).chain(pl.clarity.iter().map(|x| &x.1));
-            for p in planes.chain(pl.texture.iter().map(|x| &x.1)).chain(pl.sharpen.iter().map(|x| &x.1)).chain(pl.dark.iter().map(|x| &x.1)) {
+            let planes = planes.chain(pl.texture.iter().map(|x| &x.1)).chain(pl.sharpen.iter().map(|x| &x.1));
+            for p in planes.chain(pl.dark.iter().map(|x| &x.1)).chain(e.masks.planes()) {
                 add(Arc::as_ptr(p) as usize, size(p));
             }
             // the chroma plane of a Moiré or Noise mask is a whole colour image (#6007)
@@ -541,6 +568,9 @@ struct CacheEntry {
     /// The noise at black the signed spot heal works in ([`black_noise`]), keyed by [`Plan::black_key`].
     black_noise: Option<(u64, Option<f32>)>,
     planes: local::Planes,
+    /// Alphas of the last render's masks (kept across changes to the image: those of masks that
+    /// don't read it stay valid).
+    masks: masks::AlphaCache,
 }
 
 fn hash_of(parts: impl std::hash::Hash) -> u64 {
@@ -946,7 +976,7 @@ pub fn hdr_histogram(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, req: 
         max_w: size(req.max_w),
         max_h: size(req.max_h),
         depth: OutputDepth::F32Hdr,
-        overlay: Overlay::None,
+        overlay: req.overlay.for_hdr_histogram(),
         proof: None,
         window: None,
         display: None,
@@ -1041,7 +1071,8 @@ fn prepare_cpu(
         }
     };
     lap("wb/spots/nr", t);
-    let mut planes = match cached.map(|e| e.planes) {
+    let (planes, mut alphas) = cached.map_or_else(|| (None, masks::AlphaCache::default()), |e| (Some(e.planes), e.masks));
+    let mut planes = match planes {
         Some(p) if p.key == lin_key => p,
         // A draft while noise reduction changes (a slider drag): the wide, edge-aware planes of the
         // image before the change stand in (noise reduction barely moves a blur that wide); the
@@ -1050,14 +1081,24 @@ fn prepare_cpu(
         Some(p) if req.quality == Quality::Draft && p.pre_nr == plan.pre_nr_key => p.for_other_nr(),
         _ => local::Planes { key: lin_key, pre_nr: plan.pre_nr_key, ..Default::default() },
     };
-    let mut prep = local::prepare(lin.clone(), plan, req.quality, &mut planes);
+    let alpha_cache = cache_target.as_ref().map(|_| &mut alphas);
+    let mut prep = local::prepare(lin.clone(), plan, req.quality, &mut planes, alpha_cache);
     if let Some(a) = plan.fixed_air {
         prep.air = a;
     }
     prep.hs_range = plan.hs_range;
     lap("prepare", t);
     if let Some((a, c, sampled)) = cache_target {
-        c.put(CacheEntry { src: Arc::downgrade(a), geo, sampled, lin: Some((lin_key, lin)), colour_noise, black_noise: black, planes });
+        c.put(CacheEntry {
+            src: Arc::downgrade(a),
+            geo,
+            sampled,
+            lin: Some((lin_key, lin)),
+            colour_noise,
+            black_noise: black,
+            planes,
+            masks: alphas,
+        });
     }
     prep
 }
@@ -1088,10 +1129,9 @@ fn render_impl(
             Some(k) => deep.crop(k.x, k.y, k.w, k.h),
             None => deep,
         };
-        let image = deep.to_rgba8();
-        let histogram = Histogram::of_srgb8(&image);
+        let rendered = Rendered::from_deep(deep, req);
         lap("finish (deep)", &mut t);
-        return Rendered { image, histogram, deep: Some(deep) };
+        return rendered;
     }
     let image = finish::finish(&prep, &plan, info, req);
     lap("finish", &mut t);
@@ -1168,7 +1208,7 @@ fn overlay_alpha(o: Overlay, plan: &Plan<'_>, prep: &Prepared) -> Option<Plane> 
     }
     let m = o.mask(&plan.settings)?;
     if let Some(e) = prep.masks.iter().find(|e| e.id == m.id) {
-        return Some(e.alpha.clone());
+        return Some(e.alpha.as_ref().clone());
     }
     let ev = plan.settings.light.exposure as f32;
     Some(masks::evaluate_one(m, &plan.frame, plan.w, plan.h, &prep.img, &prep.log_l, ev, plan.mattes.as_deref()))
@@ -1185,7 +1225,7 @@ fn overlay_alphas_all<'a>(o: Overlay, plan: &Plan<'_>, prep: &'a Prepared) -> Op
     // the same first `max_masks` the render evaluates, so an over-cap document shows the same masks on every backend
     for m in masks::evaluated(&plan.settings.masks, &plan.frame, prep.img.width, prep.img.height) {
         if let Some(e) = prep.masks.iter().find(|e| e.id == m.id) {
-            out.push(Cow::Borrowed(&e.alpha));
+            out.push(Cow::Borrowed(e.alpha.as_ref()));
         } else {
             out.push(Cow::Owned(masks::evaluate_one(m, &plan.frame, plan.w, plan.h, &prep.img, &prep.log_l, ev, plan.mattes.as_deref())));
         }
