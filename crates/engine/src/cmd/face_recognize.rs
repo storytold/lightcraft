@@ -412,7 +412,8 @@ mod imp {
         }
         let job = s.preview_job(id, EDGE, EDGE, false, &DevelopSettings::default())?;
         let preview = s.scan_preview_of(&photo);
-        Some(Prepared { tag, epoch: s.faces.epoch, id, content: crate::media::content_key(&photo), job, preview, todo, detect, detector })
+        let (content, turn) = (crate::media::content_key(&photo), photo.develop.orientation);
+        Some(Prepared { tag, epoch: s.faces.epoch, id, content, job, preview, todo, detect, detector, turn })
     }
 
     /// The faces the detector found in a photo that had none become its face regions: unnamed, marked as detected (so a
@@ -445,12 +446,14 @@ mod imp {
     }
 
     /// Take a finished photo into the index (ignored when it was made for another model or another library, or from
-    /// a file the photo no longer has: issue #1524). Returns (embedded, failed).
+    /// a file the photo no longer has: issue #1524, or at a turn it no longer has: the rotation queued it again).
+    /// Returns (embedded, failed).
     fn ingest(s: &mut Session, d: Done) -> (usize, usize) {
         if d.epoch != s.faces.epoch || d.tag != s.faces.index.tag {
             return (0, 0);
         }
-        if s.catalog.photo(d.id).is_none_or(|p| !p.in_library() || crate::media::content_key(p) != d.content) {
+        let stale = |p: &Photo| crate::media::content_key(p) != d.content || p.develop.orientation != d.turn;
+        if s.catalog.photo(d.id).is_none_or(|p| !p.in_library() || stale(p)) {
             return (0, 0);
         }
         if d.detect_wanted {
@@ -1060,8 +1063,8 @@ mod imp {
         }
 
         fn finished(s: &Session, id: PhotoId, found: Option<Vec<Rect>>, results: Vec<(Rect, Option<Vec<f32>>, Rect)>) -> Done {
-            let content = s.catalog.photo(id).map(|p| crate::media::content_key(p)).unwrap_or_default();
-            Done { tag: s.faces.index.tag.clone(), epoch: s.faces.epoch, id, content, results, detect_wanted: true, found }
+            let (content, turn) = s.catalog.photo(id).map(|p| (crate::media::content_key(p), p.develop.orientation)).unwrap_or_default();
+            Done { tag: s.faces.index.tag.clone(), epoch: s.faces.epoch, id, content, results, detect_wanted: true, found, turn }
         }
 
         #[test]

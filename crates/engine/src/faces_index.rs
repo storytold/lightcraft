@@ -155,15 +155,20 @@ impl Index {
     /// Drop every face of `photo` (its file was replaced, so they were made from other pixels): they are embedded
     /// again, and the cache file is rewritten without them at the next save.
     pub fn forget_photo(&mut self, photo: u64) {
+        self.forget_photos(&[photo].into());
+    }
+
+    /// [`Self::forget_photo`] for several photos, in one pass over the index however many they are.
+    pub fn forget_photos(&mut self, photos: &std::collections::HashSet<u64>) {
         self.generation = self.generation.wrapping_add(1);
         self.edit_generation = self.edit_generation.wrapping_add(1);
         let before = self.entries.len();
-        self.entries.retain(|k, _| k.0 != photo);
-        self.unsaved.retain(|(k, _)| k.0 != photo);
-        self.skipped.retain(|k| k.0 != photo);
+        self.entries.retain(|k, _| !photos.contains(&k.0));
+        self.unsaved.retain(|(k, _)| !photos.contains(&k.0));
+        self.skipped.retain(|k| !photos.contains(&k.0));
         self.rewrite |= self.entries.len() != before;
         if self.load_failed {
-            self.forgotten.insert(photo);
+            self.forgotten.extend(photos);
         }
     }
 
@@ -1301,5 +1306,18 @@ impl FacesState {
         self.index.forget_photo(id.0);
         self.scanned.remove(id.0);
         self.scan_failed.remove(&id.0);
+    }
+
+    /// The user turned these photos (Rotate Left/Right): their faces were read from the picture as it was turned before,
+    /// so, as in [`Self::content_replaced`], they are dropped and the photos searched again (issue #6620).
+    pub fn turned(&mut self, photos: &std::collections::HashSet<u64>) {
+        if photos.is_empty() {
+            return;
+        }
+        self.index.forget_photos(photos);
+        for id in photos {
+            self.scanned.remove(*id);
+            self.scan_failed.remove(id);
+        }
     }
 }
