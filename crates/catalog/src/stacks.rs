@@ -302,15 +302,14 @@ impl Catalog {
                         sets.push(set);
                     } else if frames.len() >= 2 {
                         // a photo stacked only with its virtual copies is as good as unstacked
-                        loose.extend(set);
+                        loose.extend(frames);
                     }
                 }
                 Some(_) => {}
                 None => loose.push(*id),
             }
         }
-        // (capture second, file name, id, shutter seconds, EV)
-        let mut timed: Vec<(i64, &str, PhotoId, f64, f64)> = loose
+        let mut timed: Vec<Timed<'_>> = loose
             .iter()
             .filter_map(|id| self.photos.get(id))
             .filter(|p| !p.deleted && !merged(p))
@@ -324,22 +323,33 @@ impl Catalog {
             .collect();
         timed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| cmp_name(a.1, b.1)).then(a.2.cmp(&b.2)));
         timed.dedup_by_key(|x| x.2);
-        let mut runs: Vec<Vec<(i64, &str, PhotoId, f64, f64)>> = Vec::new();
-        for x in timed {
-            match runs.last_mut() {
-                Some(r) if r.last().is_some_and(|l| (x.0 - l.0) as f64 <= l.3.ceil() + 1.0) => r.push(x),
-                _ => runs.push(vec![x]),
-            }
-        }
-        for r in runs {
-            let (lo, hi) = r.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| (lo.min(x.4), hi.max(x.4)));
-            let set = self.one_per_file(&r.iter().map(|x| x.2).collect::<Vec<_>>());
-            if set.len() >= 2 && hi - lo >= 0.5 {
-                sets.push(set);
+        for r in capture_runs(timed) {
+            // one frame per file, then the runs again: a dropped copy may have bridged two of them
+            let kept: HashSet<PhotoId> = self.one_per_file(&r.iter().map(|x| x.2).collect::<Vec<_>>()).into_iter().collect();
+            for r in capture_runs(r.into_iter().filter(|x| kept.contains(&x.2)).collect()) {
+                let (lo, hi) = r.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| (lo.min(x.4), hi.max(x.4)));
+                if r.len() >= 2 && hi - lo >= 0.5 {
+                    sets.push(r.iter().map(|x| x.2).collect());
+                }
             }
         }
         sets
     }
+}
+
+/// A photo in a capture run: capture second, file name, id, shutter seconds, EV.
+type Timed<'a> = (i64, &'a str, PhotoId, f64, f64);
+
+/// Photos in capture order as runs, each photo starting within about a second of the previous one's end.
+fn capture_runs(timed: Vec<Timed<'_>>) -> Vec<Vec<Timed<'_>>> {
+    let mut runs: Vec<Vec<Timed<'_>>> = Vec::new();
+    for x in timed {
+        match runs.last_mut() {
+            Some(r) if r.last().is_some_and(|l| (x.0 - l.0) as f64 <= l.3.ceil() + 1.0) => r.push(x),
+            _ => runs.push(vec![x]),
+        }
+    }
+    runs
 }
 
 /// Seconds since 1970-01-01 for an ISO 8601 local time (`2026-04-01T10:00:00`, `2026-04-01 10:00`,
@@ -544,6 +554,22 @@ mod tests {
         let undo = c.apply(Op::SetCaptured { id: ids[1], captured: Some("2026-08-01T12:00:00".into()) }).unwrap();
         assert_eq!(c.bracket_sets(&[ids[0], ids[1], copy, ids[2]]), vec![vec![ids[0], copy, ids[2]]]);
         c.apply(undo).unwrap();
+        // two brackets a few seconds apart stay two, though a copy timed between them bridges the gap
+        let at = |c: &mut Catalog, id: PhotoId, s: u32| c.apply(Op::SetCaptured { id, captured: Some(format!("2026-08-01T10:00:0{s}")) }).unwrap();
+        let mut later = Vec::new();
+        for i in [0, 2] {
+            let id = c.alloc_photo_id();
+            let mut p = (**c.photos.get(&ids[i]).unwrap()).clone();
+            p.id = id;
+            p.source = Source::File { path: format!("/p/B{i}.ARW") };
+            c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+            later.push(id);
+        }
+        let undo = [(ids[0], 0), (ids[1], 1), (copy, 3), (later[0], 5), (later[1], 6)].map(|(id, s)| at(&mut c, id, s));
+        assert_eq!(c.bracket_sets(&[ids[0], ids[1], copy, later[0], later[1]]), vec![vec![ids[0], ids[1]], later]);
+        for op in undo {
+            c.apply(op).unwrap();
+        }
         let stack = c.alloc_stack_id();
         c.apply(Op::AddStack { stack: Stack { id: stack, photos: vec![ids[1], copy], collapsed: false } }).unwrap();
         assert_eq!(c.bracket_sets(&[ids[1], copy]), Vec::<Vec<PhotoId>>::new());
