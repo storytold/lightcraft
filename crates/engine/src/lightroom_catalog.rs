@@ -2113,8 +2113,17 @@ fn library_row_start(
 ) -> Photo {
     let Some(staged) = planned.get(&stored.id) else { return stored.clone() };
     let mut p = staged.clone();
-    let packet_edit =
-        || !src.xmp.is_empty() && crate::sidecar::parse_sidecar(&src.xmp, crate::crs::Target::for_photo(stored)).is_ok_and(|sc| sc.develop.is_some());
+    // (a packet of bookkeeping alone, such as a digest, maps to no setting and has no adjustment left unmapped)
+    let packet_edit = || {
+        !src.xmp.is_empty()
+            && crate::sidecar::parse_sidecar(&src.xmp, crate::crs::Target::for_photo(stored)).is_ok_and(|sc| match &sc.develop {
+                Some(crate::sidecar::DevelopPatch::Full(_)) => true,
+                Some(crate::sidecar::DevelopPatch::Partial(v)) => {
+                    v.as_object().is_none_or(|o| !o.is_empty()) || sc.warnings.iter().any(|w| w.code == crate::import::ImportWarningCode::UnmappedXmp)
+                }
+                None => false,
+            })
+    };
     if !src.untouched && (!src.settings.is_empty() || packet_edit()) {
         StartState::of(stored, files.kept_own_profile_photos.contains(&stored.id.0)).restore(&mut p, kept);
     }
