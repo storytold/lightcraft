@@ -1307,7 +1307,7 @@ fn finish_moves(s: &mut Session, placed: Vec<(crate::import_move::Placed, Option
             Ok(()) => {
                 let sidecars = p.sidecars.iter().map(|sc| sc.dst.to_string_lossy().to_string()).collect();
                 report.moved.push(Moved { from, to: p.dst.to_string_lossy().to_string(), sidecars });
-                gone.push(p);
+                gone.push((p, backup.and_then(Result::ok)));
             }
             Err(reason) => {
                 log::warn!("import: move {from}: {reason}");
@@ -1315,8 +1315,8 @@ fn finish_moves(s: &mut Session, placed: Vec<(crate::import_move::Placed, Option
             }
         }
     }
-    for p in &gone {
-        report.kept.extend(crate::import_move::finish_sidecars(p).into_iter().map(|(path, reason)| Kept { path, reason }));
+    for (p, backup) in &gone {
+        report.kept.extend(crate::import_move::finish_sidecars(p, backup.as_deref()).into_iter().map(|(path, reason)| Kept { path, reason }));
     }
     if s.pending_log.len() < before && !auto.is_empty() {
         s.auto_write_sidecars(&auto);

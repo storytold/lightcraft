@@ -388,19 +388,22 @@ pub(crate) fn backup_copy(file: &Path, root: &Path, backup: &Path, expect: Optio
 /// beside it with the same bytes as its own (the backup mirrors the destination, so they share a
 /// folder there too). `Err`: what is missing or changed.
 pub(crate) fn backup_intact(p: &Placed, backup: &Path) -> Result<(), String> {
-    let check = |placed: &Path, copy: &Path| match same_bytes(placed, copy) {
+    same_backup(&p.dst, backup)?;
+    p.sidecars.iter().try_for_each(|sc| sidecar_backup_intact(sc, backup))
+}
+
+/// The backup of a placed sidecar, beside its photo's (`backup`), as [`backup_intact`] checks it.
+fn sidecar_backup_intact(sc: &PlacedSidecar, backup: &Path) -> Result<(), String> {
+    let dir = backup.parent().unwrap_or(backup);
+    sc.dst.file_name().map_or(Ok(()), |name| same_backup(&sc.dst, &dir.join(name)))
+}
+
+fn same_backup(placed: &Path, copy: &Path) -> Result<(), String> {
+    match same_bytes(placed, copy) {
         Ok(true) => Ok(()),
         Ok(false) => Err(format!("the backup copy {} changed", copy.display())),
         Err(e) => Err(format!("the backup copy {} can't be read: {e}", copy.display())),
-    };
-    check(&p.dst, backup)?;
-    let dir = backup.parent().unwrap_or(backup);
-    for sc in &p.sidecars {
-        if let Some(name) = sc.dst.file_name() {
-            check(&sc.dst, &dir.join(name))?;
-        }
     }
-    Ok(())
 }
 
 /// Undo a [`place`]: remove what it created at the destination (the sources were never touched). A file that is
@@ -467,15 +470,21 @@ pub(crate) fn finish(p: &Placed) -> Result<(), String> {
 }
 
 /// Remove the source sidecars of a photo whose own source [`finish`] removed: each only when its
-/// copy is still there with the same bytes, and a shared one only when no photo is left beside it.
+/// copy is still there with the same bytes, and so is its backup when the photo has one (`backup`);
+/// a shared one only when no photo is left beside it.
 /// Called once every photo of the import is finished, so a pair that both moved doesn't keep its
 /// sidecar for each other. Lists the sidecars kept (path, why).
-pub(crate) fn finish_sidecars(p: &Placed) -> Vec<(String, String)> {
+pub(crate) fn finish_sidecars(p: &Placed, backup: Option<&Path>) -> Vec<(String, String)> {
     let mut kept = Vec::new();
     for sc in &p.sidecars {
         let path = sc.src.to_string_lossy().to_string();
         if !same_bytes(&sc.src, &sc.dst).unwrap_or(false) {
             kept.push((path, format!("{} is missing or changed: the sidecar is kept", sc.dst.display())));
+            continue;
+        }
+        // (looked at again: the rest of the import was finished since the photo's check)
+        if let Some(Err(why)) = backup.map(|b| sidecar_backup_intact(sc, b)) {
+            kept.push((path, format!("it has no backup copy ({why}): the sidecar is kept")));
             continue;
         }
         if sc.stem

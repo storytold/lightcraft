@@ -559,10 +559,38 @@ fn a_sidecar_whose_copy_changed_stays_at_the_source() {
     std::fs::remove_file(dest.join("x.xmp")).unwrap();
     std::fs::write(dest.join("x.xmp"), xmp(4)).unwrap();
     assert!(finish(&placed).is_ok());
-    assert_eq!(finish_sidecars(&placed).len(), 1);
+    assert_eq!(finish_sidecars(&placed, None).len(), 1);
     assert_eq!(files_under(&card), ["x.xmp"]);
     assert_eq!(std::fs::read_to_string(card.join("x.xmp")).unwrap(), xmp(2));
     let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A sidecar whose backup is gone or changed by the time it would be removed stays at the source,
+/// though the backup was there when its photo was removed.
+#[test]
+fn a_sidecar_whose_backup_is_gone_stays_at_the_source() {
+    use crate::import_move::{backup_intact, finish, finish_sidecars, place};
+    for (name, now) in [("gone", None), ("changed", Some(xmp(4))), ("intact", Some(xmp(2)))] {
+        let base = temp_dir(&format!("sidecar-backup-{name}"));
+        let (card, dest, backup) = (base.join("card"), base.join("dest"), base.join("bk"));
+        for dir in [&card, &backup] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("x.jpg"), b"photo bytes").unwrap();
+            std::fs::write(dir.join("x.xmp"), xmp(2)).unwrap();
+        }
+        let placed = place(&card.join("x.jpg"), &dest, "x.jpg", true).unwrap();
+        backup_intact(&placed, &backup.join("x.jpg")).unwrap();
+        finish(&placed).unwrap();
+        std::fs::remove_file(backup.join("x.xmp")).unwrap();
+        if let Some(text) = now {
+            std::fs::write(backup.join("x.xmp"), text).unwrap();
+        }
+        let kept = finish_sidecars(&placed, Some(&backup.join("x.jpg")));
+        let stays = name != "intact";
+        assert_eq!(kept.len(), usize::from(stays), "{name}: {kept:?}");
+        assert_eq!(card.join("x.xmp").exists(), stays, "{name}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
 
 /// Into the open library's Originals/ (default destination): the records are saved before the
