@@ -7,7 +7,8 @@
   sidecar from the source once both photos have moved. Before, it could stay behind on the card, reported as kept
   beside a photo that was already gone. It still stays when one of the two is not moved, and when its copy at the
   destination or in the backup folder is no longer the same. A large import in the app moves its files in groups:
-  a pair that falls into two groups still leaves its sidecar, reported as kept.
+  a pair that falls into two groups can still leave its sidecar on the card, and
+  the earlier group can report it as kept even when the later group removes it.
 
 ### Preview a Color Mixer band's range
 - Hold **Alt** (**Option** on a Mac) while dragging a **Hue**, **Saturation** or **Luminance** slider to see the
