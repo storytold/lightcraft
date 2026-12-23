@@ -99,6 +99,10 @@ thread_local! {
     static NO_HARD_LINKS: Cell<bool> = const { Cell::new(false) };
     #[cfg(feature = "fault-injection")]
     static FALLBACK_PUBLISHES: Cell<u64> = const { Cell::new(0) };
+    #[cfg(feature = "fault-injection")]
+    static FAIL_ROLLBACK: Cell<bool> = const { Cell::new(false) };
+    #[cfg(feature = "fault-injection")]
+    static NO_FILE_IDS: Cell<bool> = const { Cell::new(false) };
     #[cfg(all(test, unix))]
     static NO_FULL_FLUSH: Cell<bool> = const { Cell::new(false) };
     /// Plain `fsync` fallbacks on regular files (not folders: `sync_dir` uses `sync_file` too).
@@ -210,6 +214,48 @@ pub struct NoHardLinksGuard {
 impl Drop for NoHardLinksGuard {
     fn drop(&mut self) {
         NO_HARD_LINKS.with(|c| c.set(self.previous));
+    }
+}
+
+/// Fault injection for tests (in any crate): while the returned guard lives, every removal that
+/// [`write_new_group`]'s rollback makes **on the calling thread** fails, as on a file that another
+/// process holds open or a share that went read-only. Only with the `fault-injection` feature.
+#[cfg(feature = "fault-injection")]
+#[doc(hidden)]
+pub fn fail_rollback_removals() -> FaultFlagGuard {
+    FaultFlagGuard::set(&FAIL_ROLLBACK)
+}
+
+/// Fault injection for tests (in any crate): while the returned guard lives, the new files that
+/// [`write_new_group`] writes **on the calling thread** have no file ID, as on a Windows
+/// destination that supplies neither kind. Only with the `fault-injection` feature.
+#[cfg(feature = "fault-injection")]
+#[doc(hidden)]
+pub fn without_file_ids() -> FaultFlagGuard {
+    FaultFlagGuard::set(&NO_FILE_IDS)
+}
+
+/// Ends a [`fail_rollback_removals`] or a [`without_file_ids`] when dropped, putting back what was
+/// set before. It stays on the thread whose flag it set (not `Send`).
+#[cfg(feature = "fault-injection")]
+#[doc(hidden)]
+pub struct FaultFlagGuard {
+    flag: &'static std::thread::LocalKey<Cell<bool>>,
+    previous: bool,
+    _same_thread: std::marker::PhantomData<*const ()>,
+}
+
+#[cfg(feature = "fault-injection")]
+impl FaultFlagGuard {
+    fn set(flag: &'static std::thread::LocalKey<Cell<bool>>) -> FaultFlagGuard {
+        FaultFlagGuard { flag, previous: flag.with(|c| c.replace(true)), _same_thread: std::marker::PhantomData }
+    }
+}
+
+#[cfg(feature = "fault-injection")]
+impl Drop for FaultFlagGuard {
+    fn drop(&mut self) {
+        self.flag.with(|c| c.set(self.previous));
     }
 }
 
@@ -358,6 +404,199 @@ pub fn write_new(path: &Path, data: &[u8]) -> io::Result<()> {
     write_new_unique(&mut std::iter::once(path.to_path_buf()), data).map(|_| ())
 }
 
+/// Publish complete files in order. The caller holds the export lock across publication
+/// and rollback. Keep each handle even when the rename fallback consumes the temp name. When
+/// a publish fails, every earlier file that still is ours is removed and the publish error is
+/// returned with its kind (`AlreadyExists` included). When the rollback leaves a published file
+/// behind, the error is an [`IncompleteRollback`] instead (kind `Other`), naming the files that
+/// remain, so a caller never takes it for a plain collision.
+///
+/// A member needs a file ID to be verified before rollback removes it. Where the destination
+/// supplies none (some Windows volumes), a group of several files is refused before anything is
+/// published, but a single file has nothing to roll back and is published without one
+/// ([`publish_unidentified`]).
+pub fn write_new_group(files: &[(&Path, &[u8])]) -> io::Result<()> {
+    write_group(files, false)
+}
+
+/// [`write_new_group`] for files that must survive a crash (an edit copy that becomes a library
+/// photo): each file is synced before it is published, and the folders after, as [`write_new`]
+/// does. A single file on a destination without file IDs is published the same way as there.
+pub fn write_new_group_durable(files: &[(&Path, &[u8])]) -> io::Result<()> {
+    write_group(files, true)
+}
+
+fn write_group(files: &[(&Path, &[u8])], durable: bool) -> io::Result<()> {
+    let mut staged = Vec::new();
+    let result = (|| {
+        for &(path, data) in files {
+            let (tmp, _, file) = write_temp(path, durable, false, &mut |w| w.write_all(data))?;
+            if !output_identified(&file) {
+                if files.len() == 1 {
+                    publish_unidentified(&tmp, path, &file, data, durable, &|| {})?;
+                    sync_published(files, durable);
+                    return Ok(());
+                }
+                return Err(discard_unidentified_output(&tmp, &file));
+            }
+            staged.push((tmp, path, file));
+        }
+        for (i, (tmp, path, _)) in staged.iter().enumerate() {
+            if let Err(error) = publish_new(tmp, path) {
+                // Finish the whole rollback; keep the publish error (its kind drives Unique and
+                // Skip) only when nothing published is left behind.
+                let mut remaining = Vec::new();
+                for (_, path, file) in staged[..i].iter().rev() {
+                    if names_handle(path, file)
+                        && let Err(e) = remove_published(path)
+                    {
+                        remaining.push((path.to_path_buf(), e));
+                    }
+                }
+                if remaining.is_empty() {
+                    return Err(error);
+                }
+                return Err(io::Error::other(IncompleteRollback { cause: error, remaining }));
+            }
+        }
+        sync_published(files, durable);
+        Ok(())
+    })();
+    for (tmp, _, file) in staged {
+        if names_handle(&tmp, &file) {
+            let _ = fs::remove_file(tmp);
+        }
+    }
+    result
+}
+
+/// Make the new names of a durable group durable (their folders).
+fn sync_published(files: &[(&Path, &[u8])], durable: bool) {
+    if durable {
+        for &(path, _) in files {
+            sync_dir(parent_of(path));
+        }
+    }
+}
+
+/// [`write_new_group`] failed and its rollback could not remove files it had already published:
+/// they are still on disk, beside whatever took the name that failed. Wrapped in an `io::Error`
+/// of kind `Other` (find it with `get_ref` and `downcast_ref`), never `AlreadyExists`, so Unique
+/// and Skip don't take it for a collision.
+#[derive(Debug)]
+pub struct IncompleteRollback {
+    /// Why publication failed.
+    pub cause: io::Error,
+    /// The published files the rollback left behind, each with why it could not be removed.
+    pub remaining: Vec<(PathBuf, io::Error)>,
+}
+
+impl std::fmt::Display for IncompleteRollback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}; incomplete rollback, still on disk:", self.cause)?;
+        for (i, (path, e)) in self.remaining.iter().enumerate() {
+            write!(f, "{} {} ({e})", if i == 0 { "" } else { "," }, path.display())?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for IncompleteRollback {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.cause)
+    }
+}
+
+/// Rollback's removal of a published file, failing under [`fail_rollback_removals`].
+fn remove_published(path: &Path) -> io::Result<()> {
+    #[cfg(feature = "fault-injection")]
+    {
+        if FAIL_ROLLBACK.with(Cell::get) {
+            return Err(io::Error::other("removal failed (injected fault)"));
+        }
+    }
+    fs::remove_file(path)
+}
+
+/// Whether the new file behind `file` has an identity to verify it by before a rollback removes
+/// it: on Windows a file ID from the destination ([`open_file_id`]); elsewhere always (device and
+/// inode). Never under [`without_file_ids`].
+fn output_identified(file: &File) -> bool {
+    #[cfg(feature = "fault-injection")]
+    {
+        if NO_FILE_IDS.with(Cell::get) {
+            return false;
+        }
+    }
+    #[cfg(windows)]
+    {
+        open_file_id(file).is_some()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = file;
+        true
+    }
+}
+
+/// Publish the single complete temp file `tmp` (opened as `file`, holding `data`) as `path` on a
+/// destination that supplies no file ID to verify a name by. A single file has nothing to roll
+/// back. `path` is given only while free, and nothing is ever renamed over it: a hard link, or else
+/// ([`write_in_place`]) an exclusive create of `path` that `data` is then written into. A taken
+/// name is `AlreadyExists` with nothing replaced. The only entries removed are the temp file and a
+/// partly written `path`, each through the handle that made it. `before_claim` runs just before the
+/// exclusive create (a test hook). With `durable` the data is synced before it is taken for
+/// published.
+fn publish_unidentified(tmp: &Path, path: &Path, file: &File, data: &[u8], durable: bool, before_claim: &dyn Fn()) -> io::Result<()> {
+    let result = match hard_link(tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
+        // no hard links on this volume, or any other hard-link failure, as in `publish_new`
+        Err(_) => {
+            before_claim();
+            write_in_place(path, data, durable)
+        }
+    };
+    // The temp name still names the new file: discard it by its handle (a failure leaves only a
+    // hidden temp file, as other writes here do).
+    let _ = discard_by_handle(tmp, file);
+    result
+}
+
+/// Create `path` exclusively (`AlreadyExists` when it is taken; nothing is replaced) and write
+/// `data` into it. Unlike a rename, the file shows under its name while it is written, and a process
+/// that dies part-way leaves it short. A write that fails removes the file through the handle that
+/// created it ([`discard_by_handle`]), never whatever may have the name by then.
+fn write_in_place(path: &Path, data: &[u8], durable: bool) -> io::Result<()> {
+    let out = OpenOptions::new().read(true).write(true).create_new(true).open(path)?;
+    let written = (|| {
+        let mut w = Limited { inner: &out, n: 0, limit: FAIL_AFTER.with(Cell::get) };
+        w.write_all(data)?;
+        w.flush()?;
+        if durable { sync_file(&out) } else { Ok(()) }
+    })();
+    let Err(e) = written else { return Ok(()) };
+    match discard_by_handle(path, &out) {
+        Ok(()) => Err(e),
+        Err(d) => Err(io::Error::other(format!("{e}; could not remove the partly written {} ({d})", path.display()))),
+    }
+}
+
+/// Remove the new file `file`, opened as `path`, never by a name that may have been reused since:
+/// on Windows by its handle ([`discard_open_output`]); elsewhere by `path` only while it still
+/// names `file` (device and inode).
+fn discard_by_handle(path: &Path, file: &File) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        let _ = path;
+        discard_open_output(file)
+    }
+    #[cfg(not(windows))]
+    {
+        if names_handle(path, file) { fs::remove_file(path) } else { Ok(()) }
+    }
+}
+
 /// [`write_new`] under the first free name of `candidates` (all in the same folder, e.g.
 /// `IMG_1.dng`, `IMG_1-2.dng`, …): the file is written once and then given the first name that
 /// is not taken. Returns that name; `AlreadyExists` when every candidate is taken.
@@ -503,10 +742,9 @@ pub fn require_new_output_id(path: &Path, file: &File) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(windows)]
 fn discard_unidentified_output(path: &Path, file: &File) -> io::Error {
     let reason = format!("{}: the destination did not provide a file ID for verification", path.display());
-    match discard_open_output(file) {
+    match discard_by_handle(path, file) {
         Ok(()) => io::Error::new(io::ErrorKind::Unsupported, reason),
         Err(e) => io::Error::other(format!("{reason}; could not remove the new file ({e})")),
     }
@@ -891,6 +1129,24 @@ mod tests {
         assert_eq!(names(&d), vec!["repro.dng", "repro.xmp"], "no temp file left");
         assert!(after_replace > before, "the replaced sidecar was flushed with fsync, not left unflushed");
         assert!(after_create > after_replace, "the new file was flushed with fsync, not left unflushed");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_write_in_place_never_replaces_and_removes_only_its_own_partial_file() {
+        let d = temp("in-place");
+        let dest = d.join("IMG_1.jpg");
+        fs::write(&dest, b"other writer").unwrap();
+        assert_eq!(write_in_place(&dest, b"new", false).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&dest).unwrap(), b"other writer");
+        fs::remove_file(&dest).unwrap();
+        {
+            let _full = fail_writes_after(2);
+            write_in_place(&dest, b"new", false).unwrap_err();
+        }
+        assert!(!dest.exists(), "the partly written file is left");
+        write_in_place(&dest, b"new", false).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"new");
         let _ = fs::remove_dir_all(&d);
     }
 

@@ -52,6 +52,8 @@ mod reduce_motion;
 mod screen_profile;
 #[cfg(windows)]
 mod win_screen_profile;
+#[cfg(all(unix, not(target_os = "macos")))]
+mod window_backend;
 // plain arithmetic: only macOS calls it, and its tests build and run on every platform
 #[cfg(any(target_os = "macos", test))]
 mod traffic_layout;
@@ -649,6 +651,10 @@ fn main() -> eframe::Result {
     let compose_window =
         prefs.as_ref().map_or_else(|| lightcraft_ui_egui::state::AppSettings::default().compose_window, |ui| ui.settings.compose_window)
             && std::env::var_os("WGPU_BACKEND").is_none();
+    // before the start marker is armed: the X server is tried here, and an interruption must not
+    // leave a marker that blames a renderer at the next start
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let display = window_backend::choose();
     let win_files = std::sync::Arc::new(window_files(in_memory));
     let window_gpu::Chosen { renderer, wgpu_options, which: window_renderer, notice: window_notice } = window_gpu::choose(&win_files, compose_window);
     win_files.arm(window_renderer);
@@ -698,8 +704,21 @@ fn main() -> eframe::Result {
     // winit has no file drag-and-drop on Wayland (only on X11), so dropping files from the file
     // manager showed a "no" cursor. Run through XWayland when it's there; LIGHTCRAFT_WAYLAND=1
     // keeps the native Wayland backend.
+    // An X server that can't be reached falls back to Wayland (`window_backend`).
+    // eframe calls the window hook from inside the running event loop, just before it builds the
+    // window: set, the loop ran, so an OS error from it is not a failed connection to the display
     #[cfg(all(unix, not(target_os = "macos")))]
-    if std::env::var_os("DISPLAY").is_some() && std::env::var_os("LIGHTCRAFT_WAYLAND").is_none() {
+    let event_loop_ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let ran = event_loop_ran.clone();
+        options.window_builder = Some(Box::new(move |b| {
+            ran.store(true, std::sync::atomic::Ordering::Relaxed);
+            b
+        }));
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if display == window_backend::WindowBackend::ForceX11 {
         options.event_loop_builder = Some(Box::new(|b| {
             use winit::platform::x11::EventLoopBuilderExtX11;
             b.with_x11();
@@ -739,6 +758,10 @@ fn main() -> eframe::Result {
                     // The SDK needs the same menu choice at install time as the desktop host uses below.
                     app.native_menu = std::env::var_os("LIGHTCRAFT_NO_NATIVE_MENU").is_none();
                 }
+                #[cfg(all(unix, not(target_os = "macos")))]
+                {
+                    app.window_backend = display.backend();
+                }
                 app.try_install_framework(&cc.egui_ctx)?;
                 if let Some(ui) = prefs {
                     app.ui = ui;
@@ -756,6 +779,8 @@ fn main() -> eframe::Result {
                 app.notices.extend(launch_notices);
                 app.notices.extend(window_notice.map(|text| Notice::new(notices::GRAPHICS_PROBLEM, text)));
                 app.notices.extend(restart_notice.map(|text| Notice::new(notices::GRAPHICS_PROBLEM, text)));
+                #[cfg(all(unix, not(target_os = "macos")))]
+                app.notices.extend(display.notice());
                 #[cfg(target_os = "macos")]
                 app.notices.extend(appkit_defaults::still_on_notice(&appkit_rows_on).map(|text| Notice::new(notices::SYSTEM_MENU_ROW_SHOWN, text)));
                 app.gpu_notice = true;
@@ -918,6 +943,8 @@ fn main() -> eframe::Result {
     // prevent it): an error like any other failed start
     let started = started.unwrap_or_else(|_| Err(eframe::Error::AppCreation("the window's renderer panicked while starting".into())));
     if let Err(e) = &started {
+        #[cfg(all(unix, not(target_os = "macos")))]
+        window_backend::forget_start_without_display(e, &win_files, event_loop_ran.load(std::sync::atomic::Ordering::Relaxed));
         // the renderer never came up: start again, which tries the next one in the chain. The
         // Nightly record is finished first (a clean hand-off), so the new process owns its own
         // session instead of joining this one's doomed record as a secondary.

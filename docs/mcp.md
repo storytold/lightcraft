@@ -284,7 +284,7 @@ per-request `_meta` receive `resultType: complete` and list/read cache hints; re
 | `command_list {filter?, enabled_only?}` | Every command: id, label, menu, shortcut, parameter doc, enabled now |
 | `command_run {id, params?}` | Run any command by id. `develop.beginInteraction` returns `{interaction: number}`; passing `interaction` in `params` on follow-up commands (`develop.set`, `crop.*`, `develop.endInteraction`, `develop.cancelInteraction`) rejects the call with an error (`interaction <n> was replaced by interaction <m>` or `interaction <n> has ended`) instead of writing into or ending another client's interaction. Omitting `interaction` keeps the unscoped behaviour. |
 | `import {paths, album?, mode?, destination?, organize?, missingDate?, rename?, event?}` | Import files/folders (folders are scanned recursively); the first new photo becomes active. `mode: "copy"` copies into `destination` (default: the library's Originals/), `mode: "move"` moves there (each original and its XMP sidecars are removed from the source only after the copy is verified and catalogued; duplicates and failures keep their sources; the result's `moved` / `kept` list what moved and what stayed, and why; undo leaves the moved files at the destination), filed by `organize`: `date` (YYYY/YYYY-MM-DD), `month` (YYYY/YYYY-MM), `yearMonth` (YYYY-MM), `flat` or a folder template such as `{date:%Y}/{date:%Y%m%d}` (→ `2026/20260114`) or `{date:%Y}/{date:%B}` (→ `2026/January`; capture date, else the file date or import date; always inside the destination), and named by the `rename` template (`command_run photo.renameTokens` lists the shared tags). Both import templates accept `{camera_serial_number}`, `{camera_make}`, `{lens_make}` and `{event}`. To combine a camera body serial number, capture time and original trailing digits, use `{camera_serial_number}_{date:%Y%m%d%H%M%S}_{num}`. In a file name, missing metadata leaves a gap; in a folder template, a level with missing metadata is named `unknown`. When using `{event}`, supply `event` for that import, for example `"organize": "{date:%Y}/{event}", "rename": "{event}-{seq:3}", "event": "Spring concert"`. Slashes in the event name cannot make folders, and braces are literal. Without a capture date, `missingDate` can use the file date (`file`, default), a single `Unknown Date` folder (`unknown`) or `0000-00` (`zero`). The choice leaves file names and catalog dates alone and has no effect on a flat destination. Use `command_run library.autoImport` with `copy: true` and the same `organize` and `missingDate` settings for a watched folder. Its template cannot use `{event}`. |
-| `query_photos {filter?, sort?, offset?, limit?}` | Photos in the current view (or matching a catalog `Filter`, e.g. `{"rating":3}`). Unknown filter fields return an error with the valid names. Use `{"filter":{"text":"-keyword:Occasion"}}` to find photos without the keyword Occasion or any of its descendants. The same text works in the rules of `album.createSmart`. |
+| `query_photos {filter?, sort?, offset?, limit?}` | Photos in the current view (or matching a catalog `Filter`, e.g. `{"rating":3}`). Unknown filter fields return an error with the valid names. Use `{"filter":{"text":"-keyword:Occasion"}}` to find photos without the keyword Occasion or any of its descendants. The same text works in the rules of `album.createSmart`. Use `{"filter":{"missing":"caption"}}` to find blank captions; other choices are `gps`, `keywords`, `title`, `camera`, `lens`, `creator`, `copyright`, `rating`, `flag` and `label`. Use `{"filter":{"jpegOnly":true}}` for JPEG photos. |
 | `select_photos {ids, active?, mode?}` | Set the selection / active photo. Every id (and `active`) must be in the library: an unknown id is a tool error (`no such photo 9999`) and the selection and active photo are left as they were |
 | `list_controls {section?}` | Every develop slider: id (`light.exposure`…), range, default, current value |
 | `get_develop {id?}` | Full develop-settings JSON, with `process`: the rendering process the photo is on ([process-versions.md](process-versions.md)), and `profile.missing: true` when the profile it names can't be rendered with (deleted, or its file missing or damaged): the photo keeps the id and renders without the profile (also in `lightcraft://photo/…` under `develop.profile`) |
@@ -305,6 +305,20 @@ original file name without its extension and `{file}` for the full name. `{creat
 stay literal. Watermarks are visible pixels even with `"metadata": "none"`. With that policy,
 include only rights overrides for the creator or copyright tags drawn in the text.
 A graphic replaces the text.
+
+An explicit `path` requires exactly one photo. Use `dir` for multiple photos.
+The `conflict` policy applies to both `path` and `dir`, including when a preset supplies the policy.
+Earlier versions silently replaced an existing file at an explicit `path`. Scripts that depend on
+replacement now need `"conflict": "overwrite"`. By default, `unique` keeps the existing file and
+tries `name-2.ext`, `name-3.ext` and so on. Read `files[].path` for the actual destination.
+With `skip`, a collision returns a `{"skipped": path}` entry.
+
+An Original export keeps the image and XMP sidecar together. A collision on either name,
+including a dangling symlink, applies to both. With an explicit `path`, an absent sidecar reserved
+for a catalogued original also counts as a collision. Folder exports refuse to create that sidecar.
+Overwrite cannot write a protected file. Every policy rejects an explicit `path` naming a folder,
+a catalogued original or its sidecar, or an Original export name like `chosen.xmp` that gives the
+image and its sidecar the same path.
 
 `get_develop {id}` and `render_photo {id}` use that photo without changing the selection.
 `set_develop`, `crop` and `export` with a supplied photo `id` end the current edit interaction,
