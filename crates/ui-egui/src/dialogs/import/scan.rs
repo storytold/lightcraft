@@ -140,18 +140,42 @@ pub(crate) fn cards_seen(app: &mut LightcraftApp, now: Vec<lightcraft_engine::de
     }
 }
 
+/// Tests: override how `import::open` checks whether scanned paths belong to a mounted card.
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) enum TestDeviceCheck {
+    /// Match against a fixed list of devices without scanning the host's mount parents.
+    Devices(Vec<lightcraft_engine::devices::Device>),
+    /// Run the real parent-based check with custom mount parents and a custom alias cache
+    /// (allowing tests to inject a blocking lookup for an unrelated parent).
+    Mounted { parents: Vec<std::path::PathBuf>, aliases: std::sync::Arc<lightcraft_engine::devices::ParentAliasCache> },
+}
+
 /// Whether any scanned path or discovered candidate lies on a mounted camera or memory card.
 /// Runs on the scan worker thread and only probes the volume(s) referenced by the scanned paths,
 /// never enumerating unrelated mounts or updating the shared device cache.
 fn sources_on_device(
     paths: &[String],
     candidates: &[lightcraft_engine::import::ImportCandidate],
-    #[cfg(test)] test_devices: Option<Vec<lightcraft_engine::devices::Device>>,
+    #[cfg(test)] test_devices: Option<TestDeviceCheck>,
 ) -> bool {
     #[cfg(test)]
-    if let Some(devices) = test_devices {
-        return lightcraft_engine::devices::any_on_device(paths, &devices)
-            || lightcraft_engine::devices::any_on_device(candidates.iter().map(|c| c.path.as_str()), &devices);
+    if let Some(check) = test_devices {
+        return match check {
+            TestDeviceCheck::Devices(devices) => {
+                lightcraft_engine::devices::any_on_device(paths, &devices)
+                    || lightcraft_engine::devices::any_on_device(candidates.iter().map(|c| c.path.as_str()), &devices)
+            }
+            TestDeviceCheck::Mounted { parents, aliases } => {
+                lightcraft_engine::devices::any_path_on_mounted_device_with(paths, &parents, false, &aliases)
+                    || lightcraft_engine::devices::any_path_on_mounted_device_with(
+                        candidates.iter().map(|c| c.path.as_str()),
+                        &parents,
+                        false,
+                        &aliases,
+                    )
+            }
+        };
     }
     if cfg!(target_arch = "wasm32") {
         return false;

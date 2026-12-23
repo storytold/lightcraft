@@ -4525,11 +4525,11 @@ fn importing_files_or_folders_from_a_mounted_card_defaults_to_copy() {
     std::fs::write(&card_file, &png).unwrap();
     std::fs::write(&local_file, &png).unwrap();
 
-    h.app.test_devices = Some(vec![lightcraft_engine::devices::Device {
+    h.app.test_devices = Some(crate::import::TestDeviceCheck::Devices(vec![lightcraft_engine::devices::Device {
         name: "EOS_DIGITAL".into(),
         path: card_root.join("DCIM").to_string_lossy().to_string(),
         root: card_root.to_string_lossy().to_string(),
-    }]);
+    }]));
 
     let open_review = |h: &mut Headless, command: &str, params: serde_json::Value| -> (bool, bool) {
         h.app.ui.dialog = None;
