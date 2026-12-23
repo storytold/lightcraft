@@ -234,9 +234,11 @@ fn a_face_is_read_again_the_way_a_rotated_photo_is_shown() {
     let r = s.execute("library.import", &json!({"paths": paths})).unwrap();
     let ids: Vec<PhotoId> = r["imported"].as_array().unwrap().iter().map(|v| PhotoId(v.as_u64().unwrap())).collect();
     let (a, b) = (ids[0], ids[1]);
-    // one face in the middle of the picture, the same square of it in each file's own frame
+    // one face, the same square of the picture in each file's own frame; it is off the middle, so that a box turned the
+    // wrong way round lands on another part of the picture
     let face = |rect: Rect| Region { rect, kind: RegionKind::Face, name: None, description: None };
-    let (on_upright, on_sideways) = (Rect { x0: 0.3125, y0: 0.25, x1: 0.6875, y1: 0.75 }, Rect { x0: 0.25, y0: 0.3125, x1: 0.75, y1: 0.6875 });
+    let on_upright = Rect { x0: 0.0625, y0: 0.125, x1: 0.4375, y1: 0.625 };
+    let on_sideways = Orientation::Rotate90.inverse().map_norm_rect(on_upright);
     set_regions(&mut s, a, vec![face(on_upright)]);
     set_regions(&mut s, b, vec![face(on_sideways)]);
     let index = |s: &mut Session| {

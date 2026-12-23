@@ -290,8 +290,8 @@ Turning recognition on starts a scan of the whole library, once, in the backgrou
 - Photos you have named faces in go first, then the rest. Raw files are read through the camera's embedded preview (much
   faster than decoding the raw); everything else is rendered at 2048 pixels.
 - The scan follows **Rotate Left** and **Rotate Right**, as Detect Faces does: it reads the photo the way you turned it,
-  and a photo you turn later has its faces read again (and is searched again if it had no face boxes). Boxes the scan
-  made on the sideways picture stay: run Detect Faces on such a photo to find its faces afresh. A turn only reaches the
+  and a photo you turn later has its faces read again. It is not searched again: boxes the scan made on the sideways
+  picture stay, and faces it missed there stay missed, until you run Detect Faces on the photo. A turn only reaches the
   results that are loaded: a photo turned while recognition is off, from a session that has not run it (a single
   `lightcraft-cli` command) or while another recognition model is chosen keeps the old result for that model until it
   is turned again.

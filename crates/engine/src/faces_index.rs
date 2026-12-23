@@ -1309,15 +1309,13 @@ impl FacesState {
     }
 
     /// The user turned these photos (Rotate Left/Right): their faces were read from the picture as it was turned before,
-    /// so, as in [`Self::content_replaced`], they are dropped and the photos searched again (issue #6620).
+    /// so what was read is dropped, to be read again (issue #6620). A photo already searched for faces stays searched,
+    /// unlike in [`Self::content_replaced`]: having no boxes may mean that the user removed them.
     pub fn turned(&mut self, photos: &std::collections::HashSet<u64>) {
         if photos.is_empty() {
             return;
         }
         self.index.forget_photos(photos);
-        for id in photos {
-            self.scanned.remove(*id);
-            self.scan_failed.remove(id);
-        }
+        self.scan_failed.retain(|id| !photos.contains(id));
     }
 }
