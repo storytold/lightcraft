@@ -61,32 +61,36 @@ impl XmpData {
 
     /// Which way to turn the regions of a photo whose pixels were turned after they were drawn
     /// ([`crate::place_regions`]). Apple's face regions say how each face leans on the frame they were drawn on
-    /// (`apple-fi:AngleInfoRoll`, degrees): about 180 on most of them is a photo shot with the phone upside down
-    /// (Exif orientation 3); else by the first, about 270 is one shot upright on a phone held the usual way (6), about
-    /// 90 one held the other way (8). Without that, the usual way.
+    /// (`apple-fi:AngleInfoRoll`, degrees): about 180 on most of the faces, counting those that don't say, is a photo
+    /// shot with the phone upside down (Exif orientation 3); else by the first region that says, about 270 is one shot
+    /// upright on a phone held the usual way (6), about 90 one held the other way (8). Without that, the usual way.
     pub fn regions_turn(&self) -> crate::Orientation {
-        let rolls = self.values.get("mwg-rs:Regions").and_then(|r| r.field("mwg-rs:RegionList")).map_or(&[][..], XmpValue::items);
-        let rolls: Vec<f64> = rolls
-            .iter()
-            .filter_map(|r| {
-                let XmpValue::Struct(ext) = r.field("mwg-rs:Extensions")? else { return None };
-                ext.iter()
-                    .find(|(k, _)| k.ends_with(":AngleInfoRoll"))
-                    .and_then(|(_, v)| v.text())
-                    .and_then(|t| t.trim().parse::<f64>().ok())
-                    .filter(|r| r.is_finite())
-                    .map(|r| r.rem_euclid(360.0))
-            })
-            .collect();
+        let regions = self.values.get("mwg-rs:Regions").and_then(|r| r.field("mwg-rs:RegionList")).map_or(&[][..], XmpValue::items);
         // most of them, not one: a face can lie upside down, or be something Apple took for one
-        if rolls.iter().filter(|r| (135.0..225.0).contains(*r)).count() * 2 > rolls.len() {
+        let (mut faces, mut upside_down) = (0usize, 0usize);
+        for r in regions.iter().filter(|r| is_face(r)) {
+            faces += 1;
+            upside_down += usize::from(apple_roll(r).is_some_and(|roll| (135.0..225.0).contains(&roll)));
+        }
+        if upside_down * 2 > faces {
             return crate::Orientation::Rotate180;
         }
-        match rolls.first() {
-            Some(r) if (45.0..135.0).contains(r) => crate::Orientation::Rotate270,
+        match regions.iter().find_map(apple_roll) {
+            Some(r) if (45.0..135.0).contains(&r) => crate::Orientation::Rotate270,
             _ => crate::Orientation::Rotate90,
         }
     }
+}
+
+fn is_face(region: &XmpValue) -> bool {
+    region.field("mwg-rs:Type").and_then(XmpValue::text).is_some_and(|t| t.eq_ignore_ascii_case("face"))
+}
+
+/// The lean Apple gives a region (`apple-fi:AngleInfoRoll`), from 0 up to 360 degrees.
+fn apple_roll(region: &XmpValue) -> Option<f64> {
+    let XmpValue::Struct(ext) = region.field("mwg-rs:Extensions")? else { return None };
+    let (_, roll) = ext.iter().find(|(k, _)| k.ends_with(":AngleInfoRoll"))?;
+    roll.text()?.trim().parse::<f64>().ok().filter(|r| r.is_finite()).map(|r| r.rem_euclid(360.0))
 }
 
 fn applied_to(regions: &XmpValue) -> Option<(f64, f64)> {

@@ -3913,7 +3913,8 @@ fn faces_drawn_before_the_pixels_were_turned_follow_a_half_turn_or_mirror() {
 /// An iPhone photo shot with the phone upside down and saved upright (as iCloud's JPEG download is): the shape doesn't
 /// say so, but Apple's `AngleInfoRoll` near 180 on most faces does. The boxes are turned half round, once, when the
 /// file states no orientation or states that half turn; one that states Normal shows faces that are upside down in
-/// the picture, and one odd face doesn't turn the others. The same under both `regionFrame` settings.
+/// the picture, and one odd face doesn't turn the others, whether or not they say how they lean. Only faces count.
+/// The same under both `regionFrame` settings.
 #[test]
 fn faces_drawn_upside_down_on_a_photo_saved_upright_land_on_the_faces() {
     let src = temp_dir("regions-half-turned-pixels");
@@ -3924,13 +3925,22 @@ fn faces_drawn_upside_down_on_a_photo_saved_upright_land_on_the_faces() {
         packet[a..b].to_string()
     };
     let upright = entry(&turned_face_packet(4));
-    let one_odd = turned_face_packet(172).replace("</rdf:Seq>", &format!("{upright}{upright}</rdf:Seq>"));
+    let odd = entry(&turned_face_packet(172));
+    let with = |packet: String, more: &[&str]| packet.replace("</rdf:Seq>", &format!("{}</rdf:Seq>", more.concat()));
+    let silent = upright.replace(r#" apple-fi:AngleInfoRoll="4""#, "");
+    assert_ne!(silent, upright);
+    let focus = |face: &str| face.replace(r#"mwg-rs:Type="Face""#, r#"mwg-rs:Type="Focus""#);
     let cases = [
         ("dropped", turned_face_packet(172), None, turned),
         ("half-turn", turned_face_packet(189), Some(3), turned),
         ("normal", turned_face_packet(172), Some(1), written),
         ("upright", turned_face_packet(4), None, written),
-        ("one-odd", one_odd, None, written),
+        ("one-odd", with(turned_face_packet(172), &[&upright, &upright]), None, written),
+        ("one-odd-others-silent", with(turned_face_packet(172), &[&silent, &silent]), None, written),
+        ("half-odd", with(turned_face_packet(172), &[&silent]), None, written),
+        ("most-odd", with(turned_face_packet(172), &[&odd, &silent]), None, turned),
+        ("odd-focus-areas", with(turned_face_packet(4), &[&focus(&odd), &focus(&odd)]), None, written),
+        ("upright-focus-areas", with(turned_face_packet(172), &[&focus(&upright), &focus(&silent)]), None, turned),
     ];
     for frame in ["detect", "stored"] {
         for (name, xmp, orientation, want) in &cases {
