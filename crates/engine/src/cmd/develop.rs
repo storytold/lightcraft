@@ -8,7 +8,16 @@ use lightcraft_geom::{CropGeometry, CropHandle, MIN_CROP_FRACTION, Point, Rect, 
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, bool_or, cmd, f64_or, f64_req, has_active, has_clipboard, has_selection, index_req, ok, opt_crop, str_param};
-use crate::{Result, Session, media::SourceLevel};
+use crate::{Result, Session, media::SourceLevel, wb_sample};
+
+/// The optional `size` of the White Balance Selector's sample ([`wb_sample`]).
+fn size_param(p: &Value, c: &str) -> Result<usize> {
+    let invalid = || bad(c, format!("`size` must be an odd whole number from {} to {}", wb_sample::SIZE_MIN, wb_sample::SIZE_MAX));
+    match p.get("size").filter(|v| !v.is_null()) {
+        None => Ok(wb_sample::SIZE_DEFAULT),
+        Some(_) => index_req(p, "size", c).ok().filter(|n| wb_sample::valid_size(*n)).ok_or_else(invalid),
+    }
+}
 
 /// Strokes one Lens Blur refinement brush keeps (a document can't grow without bound).
 const MAX_LENS_BLUR_STROKES: usize = 2000;
@@ -241,24 +250,6 @@ fn refit_crop_angle(touched: bool, before: CropGeometry, d: &mut DevelopSettings
 }
 
 const CROP_ANGLE: &str = "crop.angle";
-
-/// The mean colour of the 5×5 neighbourhood at normalized `(x, y)` of the oriented source, with
-/// `convert` applied to each pixel before the mean (a negative's positive): how the pickers (white
-/// balance, Channel Mixer Neutral) sample a point.
-fn sample_point_with(src: &lightcraft_raster::Rgb32f, d: &DevelopSettings, x: f64, y: f64, convert: impl Fn([f32; 3]) -> [f32; 3]) -> [f32; 3] {
-    let o = src.oriented(d.orientation);
-    let (cx, cy) = ((x.clamp(0.0, 1.0) * o.width as f64) as isize, (y.clamp(0.0, 1.0) * o.height as f64) as isize);
-    let mut acc = [0.0f32; 3];
-    for dy in -2..=2 {
-        for dx in -2..=2 {
-            let c = convert(o.get_clamped(cx + dx, cy + dy));
-            for i in 0..3 {
-                acc[i] += c[i] / 25.0;
-            }
-        }
-    }
-    acc
-}
 
 /// Whether a white balance mode renders its own white instead of the numbers stored on the photo: `As Shot`
 /// renders the source's as-shot white, and on a raw edited in Kelvin a named preset renders its own Kelvin / tint
@@ -808,7 +799,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Find Subject",
             [],
             None,
-            "{} — selects the photo's subject with an Object mask (SAM 3) clicked where the camera focused, when the file records it, else at the likeliest subject; Lens Blur is switched on and keeps that mask in focus → {mask, point: [x,y], from: \"camera\"|\"photo\", pending?}",
+            "{} — selects the photo's subject with an Object mask (SAM 3) clicked where the camera focused, when the file records it, else at the likeliest subject; Lens Blur is switched on and keeps that mask in focus → {mask, point: [x,y], from: \"camera\"|\"photo\", pending?, activeMask, appliedMasks, maxMasks} (the last three as mask.add)",
             has_active,
             |s, _| {
                 const C: &str = "lensBlur.findSubject";
@@ -1041,24 +1032,49 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(json!({"temp": t, "tint": tint}))
             }
         ),
-        cmd!("develop.wbPick", "White Balance Selector", [], Some("W"), "{x, y} normalized image coords of a neutral point", has_active, |s, p| {
-            let (x, y) = (f64_req(p, "x", "develop.wbPick")?, f64_req(p, "y", "develop.wbPick")?);
-            let id = active(s, "develop.wbPick")?;
-            let src = s.source_now(id, SourceLevel::Thumb).map_err(|e| bad("develop.wbPick", e))?;
-            let info = s.source_info(id);
-            let d = s.develop_of(id).unwrap_or_default();
-            let positive = lightcraft_pipeline::negative::pixel_converter(&d);
-            let patch = lightcraft_raster::Rgb32f::filled(4, 4, sample_point_with(&src, &d, x, y, positive));
-            let (t, tint) = lightcraft_pipeline::auto::auto_wb(&patch, &info);
-            edit_naming_wb(s, "develop.wbPick", "White Balance", true, |d| {
-                lightcraft_pipeline::local::normalize_wb(d, &info);
-                d.wb.mode = WbMode::Custom;
-                d.wb.temp = t;
-                d.wb.tint = tint;
-                Ok(())
-            })?;
-            Ok(json!({"temp": t, "tint": tint}))
-        }),
+        cmd!(
+            "develop.wbPick",
+            "White Balance Selector",
+            [],
+            Some("W"),
+            "{x, y, size?} normalized image coords (0..1) of a neutral point; size: the side of the sampled square in pixels of a 2560 px source, odd, 5..101 (default 25)",
+            has_active,
+            |s, p| {
+                let (x, y) = (f64_req(p, "x", "develop.wbPick")?, f64_req(p, "y", "develop.wbPick")?);
+                // (checked before the photo is read: a refused size changes nothing)
+                let size = size_param(p, "develop.wbPick")?;
+                let id = active(s, "develop.wbPick")?;
+                let (src, info) = s.wb_source_now(id, true).map_err(|e| bad("develop.wbPick", e))?;
+                let d = s.develop_of(id).unwrap_or_default();
+                let positive = lightcraft_pipeline::negative::pixel_converter(&d);
+                let side = wb_sample::actual_side(size, src.width.max(src.height));
+                let patch = lightcraft_raster::Rgb32f::filled(4, 4, wb_sample::sample_point_with(&src, d.orientation, x, y, side, positive));
+                let (t, tint) = lightcraft_pipeline::auto::auto_wb(&patch, &info);
+                edit_naming_wb(s, "develop.wbPick", "White Balance", true, |d| {
+                    lightcraft_pipeline::local::normalize_wb(d, &info);
+                    d.wb.mode = WbMode::Custom;
+                    d.wb.temp = t;
+                    d.wb.tint = tint;
+                    Ok(())
+                })?;
+                Ok(json!({"temp": t, "tint": tint}))
+            }
+        ),
+        cmd!(
+            read "develop.wbSample",
+            "White Balance Sample",
+            [],
+            None,
+            "Params: {x, y, size?} normalized image coords (0..1); size as develop.wbPick's (odd, 5..101, default 25, pixels of a 2560 px source). Returns: {size: the side of the square actually read, in the source's pixels; rgb: [r, g, b] in percent 0..100}. The mean of the pixels develop.wbPick would sample there, with the photo's current white balance applied, in sRGB: a spot that already looks neutral reads equal numbers. No exposure or tone is applied, so these are not the numbers of the rendered photo. Changes nothing",
+            has_active,
+            |s, p| {
+                let (x, y) = (f64_req(p, "x", "develop.wbSample")?, f64_req(p, "y", "develop.wbSample")?);
+                let size = size_param(p, "develop.wbSample")?;
+                let id = active(s, "develop.wbSample")?;
+                let reading = s.wb_reading_now(id, x, y, size).map_err(|e| bad("develop.wbSample", e))?;
+                Ok(json!({"size": reading.size, "rgb": reading.rgb}))
+            }
+        ),
         cmd!(
             "develop.mixerNeutralPick",
             "Channel Mixer Neutral",
@@ -1084,7 +1100,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 // region. The channel mixer itself keeps its own eye (below): `effective()` never
                 // resets it.
                 // a converted negative is picked on its positive, as the render shows it
-                let sample = sample_point_with(&src, &d, x, y, lightcraft_pipeline::negative::pixel_converter(&d));
+                // (always the 5×5 of the thumbnail-level source)
+                let sample = wb_sample::sample_point_with(&src, d.orientation, x, y, 5, lightcraft_pipeline::negative::pixel_converter(&d));
                 let c = lightcraft_pipeline::local::wb_matrix_for(&info, &d.effective()).map_or(sample, |m| {
                     [
                         m[0][0] * sample[0] + m[0][1] * sample[1] + m[0][2] * sample[2],

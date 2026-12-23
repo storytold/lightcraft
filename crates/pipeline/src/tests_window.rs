@@ -26,6 +26,31 @@ fn window(s: &DevelopSettings, win: PixelWindow) -> Rgba8 {
     render(&scene(), &SourceInfo::default(), s, &req).image
 }
 
+#[test]
+fn deep_only_window_keeps_samples_and_omits_the_preview() {
+    let src = Rgb32f::from_fn(32, 24, |x, y| [x as f32 / 32.0, y as f32 / 24.0, 0.3]);
+    let info = SourceInfo::default();
+    let s = DevelopSettings::default();
+    let window = Some(PixelWindow { x: 3, y: 5, w: 19, h: 11 });
+    for depth in [OutputDepth::U16, OutputDepth::F32Linear, OutputDepth::F32Hdr, OutputDepth::U8] {
+        let req = RenderRequest { depth, window, ..RenderRequest::fit(32, 24) };
+        let preview = render(&src, &info, &s, &req);
+        let export = render(&src, &info, &s, &RenderRequest { omit_deep_preview: true, ..req });
+        assert_eq!(export.deep, preview.deep, "{depth:?}");
+        assert_eq!((preview.image.width, preview.image.height, preview.histogram.total), (19, 11, 19 * 11), "{depth:?}");
+        if matches!(depth, OutputDepth::U16 | OutputDepth::F32Linear) {
+            assert!(export.deep.is_some(), "{depth:?}");
+            assert_eq!((export.image.width, export.image.height), (0, 0), "{depth:?}");
+            assert!(export.image.is_empty(), "{depth:?}");
+            assert_eq!(export.histogram.total, 0, "{depth:?}");
+            assert!(export.histogram.luma.is_empty(), "{depth:?}");
+        } else {
+            assert_eq!(export.image, preview.image, "{depth:?}");
+            assert_eq!(export.histogram, preview.histogram, "{depth:?}");
+        }
+    }
+}
+
 /// Largest per-channel difference and mean absolute difference between `win` (rendered for
 /// `at`, kept `HALO` px in from its edges) and the same pixels of `full`.
 fn compare(full: &Rgba8, win: &Rgba8, at: PixelWindow) -> (u8, f64) {
@@ -652,11 +677,11 @@ fn check_overlay(name: &str, s: &DevelopSettings, overlay: crate::Overlay, win: 
     assert!(max <= max_ok && mean <= mean_ok, "{name}: max {max} (≤ {max_ok}), mean {mean:.3} (≤ {mean_ok})");
 }
 
-// Given a diagnostic overlay (Visualize Spots, a Point Color range, Visualize HDR), a window shows
-// the same pixels as the whole-frame render, so the loupe can draw them as a zoom window
+// A diagnostic overlay shows the same pixels in a loupe window as in the whole-frame render.
 #[test]
 fn diagnostic_overlays_in_a_window_match_the_full_render() {
     use crate::Overlay;
+    use lightcraft_develop::Process;
     let mut spots = DevelopSettings::default();
     spots.detail.sharpen_amount = 60.0;
     // a binary threshold: a pixel at the threshold may flip on a one-level difference underneath
@@ -667,6 +692,15 @@ fn diagnostic_overlays_in_a_window_match_the_full_render() {
     let mut pc = DevelopSettings::default();
     pc.point_colors.push(lightcraft_develop::PointColor { lum: 0.6, chroma: 0.08, hue: 60.0, hue_shift: 40.0, ..Default::default() });
     check_overlay("point colour range", &pc, Overlay::PointColorRange(0), MID, 1, 0.1);
+    for process in [Process::V17, Process::LATEST] {
+        let mut mixer = DevelopSettings { process: process.version(), ..Default::default() };
+        mixer.mixer.orange.hue = 40.0;
+        mixer.mixer.green.sat = 40.0;
+        for sat in [false, true] {
+            let name = format!("colour mixer band range ({process:?}, sat {sat})");
+            check_overlay(&name, &mixer, Overlay::MixerBand { band: 1, sat }, MID, 1, 0.1);
+        }
+    }
     let mut hdr = DevelopSettings::default();
     hdr.hdr.enabled = true;
     hdr.hdr.max_ev = 3.0;

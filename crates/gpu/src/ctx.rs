@@ -27,6 +27,7 @@ const MODULES: &[Module] = &[
         ],
         entries: &["main"],
     },
+    Module { src: include_str!("wgsl/pack_u16.wgsl"), bindings: &[("marked", false, "u32"), ("dst", true, "u32")], entries: &["pack_u16"] },
     Module {
         src: include_str!("wgsl/blur.wgsl"),
         bindings: &[("src", false, "f32"), ("dst", true, "f32")],
@@ -212,7 +213,7 @@ fn build_jobs(
             layout: Some(&p.pipeline_layout),
             module: &p.module,
             entry_point: Some(entry),
-            // The median, transpose and Lens Blur kernels write every workgroup element they
+            // The kernels using workgroup memory write every workgroup element they
             // read before the barrier, so wgpu's default zeroing is not needed. On DX12 it is
             // written out as one assignment per element, which made FXC take about 87 s over
             // these kernels at every start of a release build.
@@ -491,6 +492,8 @@ fn constants() -> String {
         TORI[0], TORI[1], TILE_PER_LONG as f32
     );
     s += &format!("const DEEP_WRITTEN: u32 = {}u;\n", crate::params::DEEP_WRITTEN);
+    s += &format!("const U16_PACK_PIXELS: u32 = {}u;\n", crate::render::U16_PACK_PIXELS);
+    s += &format!("const DEEP_U16: u32 = {}u;\n", crate::params::DEEP_U16);
     for (name, idx) in crate::params::finish_fields() {
         s += &format!("const F_{name}: u32 = {idx}u;\n");
     }
@@ -513,10 +516,8 @@ impl Gpu {
     /// Create a device on the best available adapter (no software adapter unless
     /// `LIGHTCRAFT_GPU_ALLOW_SOFTWARE`), or why there is none.
     pub fn new(backends: wgpu::Backends) -> Result<Gpu, String> {
-        // only these drivers are loaded (`crate::backend`: never Vulkan on Windows unless asked)
-        let instance = crate::backend::compute_instance(backends);
         // the card LIGHTCRAFT_GPU_ADAPTER names, else the high-performance one
-        let adapter = crate::backend::pick_adapter(&instance, backends)?;
+        let (_instance, adapter) = crate::backend::compute_adapter(backends)?;
         let info = adapter.get_info();
         if refuse_adapter(info.device_type, software_allowed()) {
             log::info!("gpu: only a software adapter ({}), using the CPU pipeline", info.name);
@@ -881,8 +882,8 @@ impl Gpu {
     ///
     /// A failed readback (device lost, map error, timeout) or a `len` past the buffer's end fails
     /// the render ([`FailKind::Fatal`]) and returns zeros, which the caller discards; after an
-    /// earlier failure in the same render nothing more is submitted. `T` is always a 32-bit type
-    /// at the call sites (the copy and the readback tail are defined in 32-bit words).
+    /// earlier failure in the same render nothing more is submitted. On success the returned
+    /// vector contains as many `T` values as fit in the requested words.
     pub fn finish_and_read<T: bytemuck::Pod>(&self, mut enc: wgpu::CommandEncoder, src: &Buf, len: usize) -> Vec<T> {
         let zeros = || vec![<T as bytemuck::Zeroable>::zeroed(); len];
         if failed() {
@@ -1525,8 +1526,10 @@ mod tests {
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         desc.backends = backends;
         desc.backend_options = crate::backend::backend_options();
-        let instance = wgpu::Instance::new(desc);
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
+        let (_instance, adapter) = crate::backend::instance_and_adapter(desc, |instance| {
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).map_err(|e| e.to_string())
+        })
+        .ok()?;
         let info = adapter.get_info();
         if info.device_type == wgpu::DeviceType::Cpu {
             return None;

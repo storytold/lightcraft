@@ -2868,6 +2868,25 @@ impl Renderer {
         self.thumbs_asked.clear();
     }
 
+    /// Photos with recent thumbnail requests in either window or thumbnail work in flight.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn thumbnail_photos_in_use(&self) -> impl Iterator<Item = PhotoId> + '_ {
+        let pending = self.pending.keys().filter_map(|slot| match *slot {
+            Slot::Thumb(id) | Slot::ThumbQuick(id) => Some(id),
+            _ => None,
+        });
+        self.thumbs_asked.iter().chain(&self.thumbs_asked_last).chain(&self.second_grid).copied().chain(pending)
+    }
+
+    /// Drop unused grid and filmstrip textures and allow evicted stand-ins to be requested again.
+    /// This leaves the render queues alone.
+    pub(crate) fn release_unused_thumbnail_textures(&mut self, keep: impl Fn(&PhotoId) -> bool) {
+        self.textures.retain(|s, _| !matches!(s, Slot::Thumb(id) | Slot::ThumbQuick(id) if !keep(id)));
+        // Keep the note for a known failure so returning to the photo doesn't retry it.
+        let failed = &self.failed;
+        self.quick_tried.retain(|s, k| !matches!(s, Slot::ThumbQuick(id) if !keep(id)) || failed.get(s).map(|f| f.0) == Some(*k));
+    }
+
     /// [`Self::evict_thumbs`] with the bytes the thumbnails may hold given (the tests ask for 0:
     /// every picture nothing shows goes).
     pub(crate) fn evict_thumbs_within(&mut self, keep: &std::collections::HashSet<PhotoId>, max_bytes: usize) {
@@ -2902,11 +2921,7 @@ impl Renderer {
             self.decided(|| abandoned_line(s, request.as_ref(), "scrolled out of view before it started"));
         }
         if self.thumb_bytes() > max_bytes {
-            self.textures.retain(|s, _| !matches!(s, Slot::Thumb(id) | Slot::ThumbQuick(id) if !shown(id)));
-            // (a failure still remembered keeps its note: `request_quick` decides from the note
-            // alone, so the unreadable file would be decoded again when its photo comes back)
-            let failed = &self.failed;
-            self.quick_tried.retain(|s, k| !matches!(s, Slot::ThumbQuick(id) if !shown(id)) || failed.get(s).map(|f| f.0) == Some(*k));
+            self.release_unused_thumbnail_textures(shown);
         }
         // A failure is remembered so that the grid, which asks every frame, doesn't send the same
         // unreadable file back to the decoder: the cells on screen keep theirs. A stand-in is asked
