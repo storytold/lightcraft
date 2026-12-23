@@ -68,14 +68,14 @@ impl Session {
                 let flag = |v: Option<&Value>| v.and_then(|v| v.get("dontEnlarge")).and_then(Value::as_bool);
                 if flag(own.get("resize")).is_some() {
                     o.remove("dontEnlarge");
-                } else if let Some(nested) = flag(o.get("resize")) {
-                    o.entry("dontEnlarge").or_insert(json!(nested));
+                } else if let (Some(nested), None | Some(Value::Null)) = (flag(o.get("resize")), o.get("dontEnlarge")) {
+                    o.insert("dontEnlarge".to_string(), json!(nested));
                 }
                 o.retain(|k, _| !size(k) && k != "fit");
             }
             for (k, v) in own.iter().filter(|(k, _)| *k != "preset") {
-                // a null size is "not given": it leaves the preset's size as it is
-                if size(k) && v.is_null() && o.contains_key(k) {
+                // a null size or `dontEnlarge` is "not given": it leaves the preset's as it is
+                if (size(k) || k == "dontEnlarge") && v.is_null() && o.contains_key(k) {
                     continue;
                 }
                 o.insert(k.clone(), v.clone());

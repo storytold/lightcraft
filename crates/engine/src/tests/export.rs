@@ -203,21 +203,24 @@ fn a_size_in_the_call_replaces_the_presets_size() {
     // the Export dialog saves a `resize` object
     let saved = Resize { dont_enlarge: false, ..Resize::long_edge(4000) };
     s.execute("export.savePreset", &json!({"name": "Big", "params": ExportOptions::resize_json(Some(&saved))})).unwrap();
-    let smaller = size(&s, json!({"preset": "Big", "longEdge": 800})).unwrap();
-    assert!(smaller.value < saved.value, "{smaller:?}");
-    assert!(!smaller.dont_enlarge, "the preset's dontEnlarge stays");
+    let own = Resize { dont_enlarge: saved.dont_enlarge, height: 0, ..Resize::long_edge(800) };
+    assert_eq!(size(&s, json!({"preset": "Big", "longEdge": 800})), Some(own), "the call's size, the preset's dontEnlarge");
     assert_eq!(size(&s, json!({"preset": "Big", "longEdge": 0})), None, "0 = full size");
     assert_eq!(size(&s, json!({"preset": "Big", "longEdge": null})), Some(saved));
-    // also when the preset has it only inside its `resize`; the call's own flag wins, inside its `resize` or beside it
-    let nested = json!({"resize": {"mode": "longEdge", "value": 4000, "dontEnlarge": false}});
+    // also when the preset has it only inside its `resize`; the call's own flag wins, inside its `resize` or beside it;
+    // a null flag, the preset's or the call's, is no flag
+    let mut nested = json!({"resize": {"mode": "longEdge", "value": 4000, "dontEnlarge": false}});
     s.execute("export.savePreset", &json!({"name": "Nested", "params": nested})).unwrap();
-    for preset in ["Big", "Nested"] {
+    nested["dontEnlarge"] = json!(null);
+    s.execute("export.savePreset", &json!({"name": "Null", "params": nested})).unwrap();
+    for preset in ["Big", "Nested", "Null"] {
         let keeps_small = |own: serde_json::Value| {
             let mut p = own;
             p["preset"] = json!(preset);
             size(&s, p).unwrap().dont_enlarge
         };
         assert!(!keeps_small(json!({"longEdge": 3000})), "{preset}");
+        assert!(!keeps_small(json!({"longEdge": 3000, "dontEnlarge": null})), "{preset}");
         assert!(!keeps_small(json!({"resize": {"mode": "longEdge", "value": 3000}})), "{preset}");
         assert!(keeps_small(json!({"resize": {"mode": "longEdge", "value": 3000, "dontEnlarge": true}})), "{preset}");
         assert!(keeps_small(json!({"longEdge": 3000, "dontEnlarge": true})), "{preset}");
