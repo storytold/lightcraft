@@ -627,6 +627,34 @@ fn promotion_replaces_a_pre_facts_proxy_before_its_pixels_can_be_read_as_sensor(
 }
 
 #[test]
+fn relink_replaces_a_pre_facts_proxy_before_promoting_to_sensor() {
+    let mut x = Lib::new("relink-promotes", false);
+    let dir = x.smart_dir();
+    let legacy = old_path(&dir, &x.photo(), true);
+    let bytes = write_pre_facts_proxy(&legacy, Some(2));
+    let moved = x.dir.join("moved.dng");
+    std::fs::rename(&x.file, &moved).unwrap();
+    let params = json!({"id": x.id.0, "path": moved.to_string_lossy()});
+
+    // A sensor read that fails refuses the relink: nothing is committed, so the old file is never adopted.
+    let loader = x.s.media.file_loader.replace(Arc::new(|_, _, _| Err("sensor read interrupted".into())));
+    let refused = x.s.execute("photo.relink", &params).unwrap_err();
+    assert!(refused.to_string().contains("sensor read interrupted"), "{refused}");
+    assert!(x.photo().preview_only.is_some());
+    assert_eq!(x.photo().source, lightcraft_catalog::Source::File { path: x.file.to_string_lossy().into() });
+    x.s.media.file_loader = loader;
+
+    x.s.execute("photo.relink", &params).unwrap();
+    let promoted = x.photo();
+    assert!(promoted.develops_raw());
+    assert!(crate::smart::sharded_file_path(&dir, &promoted).exists(), "a verified sensor proxy replaces the ambiguous file");
+    std::fs::remove_file(&moved).unwrap();
+    let source = x.offline_source().unwrap();
+    assert!(source.from_proxy && source.info.unwrap().raw, "the stored sensor facts, not the catalog's, describe the pixels");
+    assert_eq!(std::fs::read(&legacy).unwrap(), bytes);
+}
+
+#[test]
 fn promotion_builds_nothing_without_a_pre_facts_proxy() {
     for command in ["library.recheckPreviewOnly", "photo.reload"] {
         let mut x = Lib::new(&format!("promote-nothing-{command}"), false);

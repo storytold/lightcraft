@@ -88,7 +88,7 @@ pub struct Checked {
 pub fn probe_job(s: &mut Session, fp: FileProbe, stale: Vec<Stale>) -> impl FnOnce() -> Checked + Send + use<> {
     #[cfg(not(target_arch = "wasm32"))]
     let upgrades: Vec<_> =
-        stale.iter().enumerate().filter_map(|(i, item)| super::previews::promotion_upgrade(s, item.id, true).map(|job| (i, job))).collect();
+        stale.iter().enumerate().filter_map(|(i, item)| super::previews::promotion_upgrade(s, item.id, true, None).map(|job| (i, job))).collect();
     #[cfg(target_arch = "wasm32")]
     let _ = s;
     move || {

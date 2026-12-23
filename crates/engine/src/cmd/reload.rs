@@ -242,18 +242,26 @@ pub fn probe(
 /// The worker step after [`probe`] for photos Reload may promote from preview-only to sensor decoding:
 /// an old Smart Preview without decoder facts could hold the embedded preview's pixels, so a verified
 /// sensor proxy replaces it first. A photo whose proxy cannot be replaced reads as a failed probe and
-/// stays as it is. Prepared on the session's thread (it only captures file references), run on the worker.
+/// stays as it is. Once `cancel` is set no further replacement is started, and a promotion left
+/// without its replacement reads as a stopped probe. Prepared on the session's thread (it only
+/// captures file references), run on the worker.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn upgrade_job(s: &mut Session, items: &[Item]) -> impl FnOnce(&mut [std::result::Result<ProbeInfo, String>]) + Send + use<> {
+pub fn upgrade_job(s: &mut Session, items: &[Item]) -> impl FnOnce(&mut [std::result::Result<ProbeInfo, String>], &AtomicBool) + Send + use<> {
     let upgrades: Vec<_> =
-        items.iter().enumerate().filter_map(|(i, item)| super::previews::promotion_upgrade(s, item.id, false).map(|job| (i, job))).collect();
-    move |results| {
+        items.iter().enumerate().filter_map(|(i, item)| super::previews::promotion_upgrade(s, item.id, false, None).map(|job| (i, job))).collect();
+    move |results, cancel| {
         for (i, upgrade) in upgrades {
             if let Some(result) = results.get_mut(i)
                 && let Ok(info) = result
-                && let Err(reason) = upgrade(info)
             {
-                *result = Err(reason);
+                if cancel.load(Ordering::Relaxed) {
+                    // still preview-only: nothing to promote, so nothing to replace
+                    if info.preview_only.is_none() {
+                        *result = Err("stopped before the Smart Preview was replaced".into());
+                    }
+                } else if let Err(reason) = upgrade(info) {
+                    *result = Err(reason);
+                }
             }
         }
     }
@@ -261,8 +269,8 @@ pub fn upgrade_job(s: &mut Session, items: &[Item]) -> impl FnOnce(&mut [std::re
 
 /// Without Smart Previews on disk there is nothing to replace.
 #[cfg(target_arch = "wasm32")]
-pub fn upgrade_job(_: &mut Session, _: &[Item]) -> impl FnOnce(&mut [std::result::Result<ProbeInfo, String>]) + Send + use<> {
-    |_| {}
+pub fn upgrade_job(_: &mut Session, _: &[Item]) -> impl FnOnce(&mut [std::result::Result<ProbeInfo, String>], &AtomicBool) + Send + use<> {
+    |_, _| {}
 }
 
 /// What Reload read, changed, or couldn't read.

@@ -63,7 +63,7 @@ pub fn command(app: &mut LightcraftApp, p: &Value) -> Option<Result<Value, Strin
         let total = items.len() as u64;
         task.progress(0, total);
         let mut results = reload::probe(Some(&probe), &items, &flag, &|done| task.progress(done as u64, total));
-        upgrade(&mut results);
+        upgrade(&mut results, &flag);
         (items, results)
     };
     let done = move |app: &mut LightcraftApp, ctx: &egui::Context, (items, results): (Vec<reload::Item>, _)| {

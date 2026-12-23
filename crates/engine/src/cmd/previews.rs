@@ -1299,13 +1299,15 @@ fn smart_run(
 /// (`with_orf`; a Reload leaves ORFs as they are). For another RAW, a content-only proxy without
 /// decoder facts could hold the embedded preview's pixels, which the catalog's new sensor
 /// interpretation would otherwise adopt: a verified sensor proxy replaces it first. A failed
-/// replacement defers the promotion. Capture only file references here. All file checks and
-/// decoding run on the worker.
+/// replacement defers the promotion. `destination` is the file the probe read when the photo is
+/// not yet recorded there (Relink); the original is read from it. Capture only file references
+/// here. All file checks and decoding run on the worker.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn promotion_upgrade(
     s: &mut Session,
     id: lightcraft_catalog::PhotoId,
     with_orf: bool,
+    destination: Option<&str>,
 ) -> Option<impl FnOnce(&crate::media::ProbeInfo) -> std::result::Result<(), String> + Send + use<>> {
     let dir = s.media.smart_dir.clone()?;
     let custom = s.smart_previews_dir.is_some();
@@ -1314,7 +1316,15 @@ pub(super) fn promotion_upgrade(
     if photo.preview_only.is_none() || (orf && !with_orf) {
         return None;
     }
-    let source = s.media.origin_ref_of(&photo, crate::media::SourceLevel::Preview.max_edge());
+    let max_edge = crate::media::SourceLevel::Preview.max_edge();
+    let source = match destination {
+        Some(path) => {
+            let mut located = (*photo).clone();
+            located.source = lightcraft_catalog::Source::File { path: path.to_owned() };
+            s.media.origin_ref_of(&located, max_edge)
+        }
+        None => s.media.origin_ref_of(&photo, max_edge),
+    };
     let availability = s.media.smart_availability.clone();
     Some(move |info: &crate::media::ProbeInfo| {
         if info.preview_only.is_some() || info.format.eq_ignore_ascii_case("ORF") != orf || info.kind != lightcraft_catalog::MediaKind::Raw {
@@ -1334,6 +1344,11 @@ pub(super) fn promotion_upgrade(
         let before: &lightcraft_catalog::Photo = if orf { &photo } else { &sensor };
         let previous = crate::smart::PreviewPath::new(&dir, before);
         let path = crate::smart::PreviewPath::new(&dir, &sensor).without_pre_facts_proxies();
+        // A sensor proxy that states its interpretation is already usable offline. Refreshing a
+        // stale one is Build's business, not a reason to refuse a promotion.
+        if !orf && path.has_candidate() {
+            return Ok(());
+        }
         let job = SmartJob { refresh_only: false, id, path, source: Some(source), ages: Ages::of(&sensor), availability };
         let counts = smart_jobs(&dir, None, vec![job], None, Some((&previous, info)));
         counts.failed.into_iter().next().map_or(Ok(()), |(_, reason)| Err(reason))
