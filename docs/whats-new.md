@@ -26,6 +26,11 @@
   the library. A location folder's `photos` count follows. `inView` still counts the photos in view, so it can be the
   larger of the two while a Local folder is shown. The Saved Locations panel is unchanged.
 
+### Delete All Masks in the Masks panel
+- Right-click a mask in the Masks panel and choose **Delete All Masks** (right under Delete Mask) to remove every mask
+  of the photo at once, for example after trying several AI masks. It is one undo step, so Undo brings all of them
+  back (issue #2466).
+
 ### Move Files to Trash from automation
 - `photo.trashFiles` removes the selected photos or the photos named in `ids` from the library and moves
   their files and unshared XMP sidecars to the system Trash. This runs immediately, without a confirmation.
