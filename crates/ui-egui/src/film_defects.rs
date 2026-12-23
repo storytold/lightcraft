@@ -66,15 +66,16 @@ fn start(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
             // a stop that came after the worker finished still stops the apply
             let found = if stopped.load(Ordering::Relaxed) { Err("cancelled".to_string()) } else { found };
             let result = found.and_then(|found| apply(app, &plan, &read, found));
-            finish(app, ctx, result);
+            finish(app, ctx, plan.id, result);
         },
     )?;
     Ok(json!({"pending": true}))
 }
 
 /// Tells how a search ended, in a toast and in the status text (`ui.inspect` reads that: the command itself answered only
-/// `pending`). What went wrong or is left to heal stays long enough to read.
-fn finish(app: &mut LightcraftApp, ctx: &egui::Context, result: Result<Outcome, String>) {
+/// `pending`). What went wrong or is left to heal stays long enough to read. When another photo is shown by now, the message
+/// names the searched one.
+fn finish(app: &mut LightcraftApp, ctx: &egui::Context, id: lightcraft_catalog::PhotoId, result: Result<Outcome, String>) {
     let (message, brief) = match result {
         Ok(outcome) => (outcome.message(), outcome.complete()),
         Err(e) if e == "cancelled" => (crate::i18n::tr("Find Film Defects stopped").to_string(), true),
@@ -82,6 +83,11 @@ fn finish(app: &mut LightcraftApp, ctx: &egui::Context, result: Result<Outcome, 
             log::warn!("{ID}: {e}");
             (if e == engine::SMART_PREVIEW_ONLY { crate::i18n::tr(engine::SMART_PREVIEW_ONLY).to_string() } else { e }, false)
         }
+    };
+    let elsewhere = app.session.active() != Some(id);
+    let message = match app.session.catalog.photo(id).filter(|_| elsewhere) {
+        Some(p) => format!("{}: {message}", p.file_name),
+        None => message,
     };
     app.ui.status = message.clone();
     if brief {
@@ -385,8 +391,25 @@ mod tests {
         assert!(!e.contains("parameters") && !e.contains(ID), "{e}");
         // (automation reads the same words)
         let ctx = egui::Context::default();
-        finish(&mut app, &ctx, Err(e.clone()));
+        finish(&mut app, &ctx, plan.id, Err(e.clone()));
         assert_eq!((app.ui.status.as_str(), app.ui.toast.as_ref().map(|t| t.0.as_str())), (e.as_str(), Some(e.as_str())));
+    }
+
+    /// A search that ends while another photo is shown says which photo it is about.
+    #[test]
+    fn a_search_that_ends_on_another_photo_names_its_own() {
+        let mut app = app();
+        let id = app.session.active().unwrap();
+        let name = app.session.catalog.photo(id).unwrap().file_name.clone();
+        let other = app.session.catalog.photos().map(|p| p.id).find(|p| *p != id).unwrap();
+        let ctx = egui::Context::default();
+        for (shown, named) in [(id, false), (other, true)] {
+            app.session.selection = lightcraft_engine::Selection::single(shown);
+            for result in [Err("cancelled".to_string()), Err("unreadable".to_string())] {
+                finish(&mut app, &ctx, id, result);
+                assert_eq!(app.ui.status.contains(&name), named, "{}", app.ui.status);
+            }
+        }
     }
 
     /// A search whose findings all have spots already says so.

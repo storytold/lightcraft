@@ -991,18 +991,28 @@ fn film_defects(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, interac
                     button
                 })
                 .inner;
-            // (a disabled button loses the keyboard focus: it gets it back when the search ends, unless it went elsewhere)
-            if !running && std::mem::take(&mut app.ui.film_defects_refocus) && ui.memory(|m| m.focused().is_none()) {
-                button.request_focus();
+            // (a disabled button loses the keyboard focus: it gets it back when the search ends, unless the user went
+            // elsewhere meanwhile: another control took the focus, the panel left the photo, or it was not drawn)
+            let frame = ui.ctx().cumulative_frame_nr();
+            if interactive
+                && let Some((photo, drawn)) = app.ui.film_defects_refocus.take()
+                && photo == id
+                && frame.saturating_sub(drawn) <= 1
+            {
+                match ui.memory(|m| m.focused()) {
+                    Some(focused) if focused != button.id => {}
+                    _ if running => app.ui.film_defects_refocus = Some((id, frame)),
+                    _ => button.request_focus(),
+                }
             }
             if button.clicked() && interactive {
-                app.ui.film_defects_refocus = button.has_focus();
                 let mut params = json!({"sensitivity": f64::from(app.ui.film_defect_sensitivity)});
                 if app.ui.film_defect_crop {
                     params["area"] = json!("crop");
                 }
-                if let Err(e) = app.run("spot.findFilmDefects", params) {
-                    app.toast_error(ui.ctx(), e);
+                match app.run("spot.findFilmDefects", params) {
+                    Ok(_) => app.ui.film_defects_refocus = button.has_focus().then_some((id, frame)),
+                    Err(e) => app.toast_error(ui.ctx(), e),
                 }
             }
         });

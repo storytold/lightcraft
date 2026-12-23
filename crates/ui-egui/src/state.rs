@@ -756,8 +756,9 @@ pub struct UiState {
     /// Remove tool: Find Film Defects, its sensitivity 0..100 and whether it searches only the crop.
     pub film_defect_sensitivity: f32,
     pub film_defect_crop: bool,
-    /// The button that started the search had the keyboard focus: it takes it back when the search ends.
-    pub film_defects_refocus: bool,
+    /// The button that started the search had the keyboard focus: it takes it back when the search ends, while the panel
+    /// stays on this photo. With the last frame that drew the button.
+    pub film_defects_refocus: Option<(lightcraft_catalog::PhotoId, u64)>,
     /// The library filter bar above the grid.
     pub filter_bar: bool,
     /// The optional capture-date chart. Auto drills down as the date filter narrows.
@@ -1179,7 +1180,7 @@ impl Default for UiState {
             spots_threshold: 50.0,
             film_defect_sensitivity: 35.0,
             film_defect_crop: false,
-            film_defects_refocus: false,
+            film_defects_refocus: None,
             auto_advance: false,
             fullscreen: false,
             lights_out: LightsOut::On,
