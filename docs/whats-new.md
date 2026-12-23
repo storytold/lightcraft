@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Locate Missing File reads the exposure of a photo that was never read
+- A Lightroom catalog import keeps a photo whose file was not there as a record without shutter speed, aperture,
+  ISO or focal length. Locate Missing File (`photo.relink`) now fills those empty details from the file it is pointed
+  at, and with them an empty map position, flash, exposure compensation, serial number, focus point and capture
+  time (so the photo can move in a date sort), as one undo step with the new location; before, they stayed empty
+  until Reload from Disk. What the catalog gave is kept, and a position you removed stays removed. A photo that was
+  read when it was imported is relinked as before, and Find Missing Photos does not read them yet (issue #3965).
+
 ### A Location changed in another app is read from the sidecar
 - **Read Metadata from File**, import and folder synchronisation now take a photo's **Location** from the sidecar's
   standard property (`Iptc4xmpCore:Location`). Before, when another app had changed it, LightCraft kept the value it
