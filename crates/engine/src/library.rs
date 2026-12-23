@@ -285,6 +285,9 @@ mod home_tests {
 pub struct Library {
     /// The library directory, or a descriptive pseudo-path when the library isn't on disk.
     pub dir: PathBuf,
+    /// Canonical cache identity, computed while opening so grouping frames do no path I/O.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) face_groups_save_key: PathBuf,
     /// The library is a real directory: photos can be copied into `Originals/` and thumbnails are
     /// cached in `thumbs/`.
     pub on_disk: bool,
@@ -1372,10 +1375,14 @@ impl Session {
             self.tidy_thumbnail_cache();
         }
         let view_written = self.view_json();
+        #[cfg(not(target_arch = "wasm32"))]
+        let face_groups_save_key = if on_disk { crate::face_groups::save_key(&dir) } else { dir.join("unnamed-face-groups.json") };
         // (a damaged log is only part of "what the library was" when opening upgraded it, and the store keeps what an upgrade replaces: a library in this format that lost its log's tail was not upgraded, and the browser's store keeps no snapshot for the log to go with)
         let kept = kept_note(&report.kept, report.damaged.as_ref().filter(|_| report.upgraded_from.is_some() && report.kept_files));
         self.library = Some(Library {
             dir,
+            #[cfg(not(target_arch = "wasm32"))]
+            face_groups_save_key,
             on_disk,
             journal,
             files,

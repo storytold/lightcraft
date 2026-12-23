@@ -584,6 +584,7 @@ fn a_partly_applied_step_whose_files_cannot_be_moved_back_keeps_what_is_left_of_
             ],
         };
         let entry = crate::UndoEntry {
+            catalog_only: false,
             label: "Broken".into(),
             op: step,
             folder: None,
@@ -643,6 +644,7 @@ fn what_is_left_of_a_rollback_moves_no_file_that_is_already_back() {
             ],
         };
         let entry = crate::UndoEntry {
+            catalog_only: false,
             label: "Broken".into(),
             op: step,
             folder: None,
@@ -753,6 +755,7 @@ fn three_photos_whose_old_names_are_empty(redo: bool, through_rename: bool) {
             ],
         };
         let entry = crate::UndoEntry {
+            catalog_only: false,
             label: "Broken".into(),
             op: step,
             folder: None,
@@ -873,6 +876,7 @@ fn partial_rollback_follows_a_stranded_original_and_recovers_it() {
                 .collect();
             ops.push(Op::SetFile { id: PhotoId(4), file_name: "b.jpg".into(), source: Source::File { path: path("b.jpg") } });
             let entry = crate::UndoEntry {
+                catalog_only: false,
                 label: "Rename".into(),
                 op: Op::Batch { ops },
                 folder: None,
@@ -926,6 +930,7 @@ fn refused_catalog_rename_with_stranded_file_can_be_undone() {
             s.execute_fn("photo.rename", |s| Ok(json!(s.apply_rename_with(&fs, &plans)?))).unwrap_err();
         } else {
             let entry = crate::UndoEntry {
+                catalog_only: false,
                 label: "Rename".into(),
                 op: Op::SetFile { id: PhotoId(1), file_name: String::new(), source: Source::File { path: plans[0].to_path.clone().unwrap() } },
                 folder: None,

@@ -332,5 +332,15 @@
   "{n} already there": "{n} đã có sẵn",
   "Rule {n} of {m}: {what}. Move with the arrow keys": "Quy tắc {n}/{m}: {what}. Di chuyển bằng phím mũi tên",
   "Group {n} of {m}: match {mode}, {count} inside. Move with the arrow keys": "Nhóm {n}/{m}: khớp {mode}, bên trong: {count}. Di chuyển bằng phím mũi tên",
-  ", rating {} of 5": ", xếp hạng: {} trên 5"
+  ", rating {} of 5": ", xếp hạng: {} trên 5",
+  "Remove {count} faces from {name}": "Xóa {count} khuôn mặt khỏi {name}",
+  "Grouping similar faces… {done} of {total}": "Tự động nhóm khuôn mặt chưa đặt tên… {done} / {total}",
+  "{groups} groups · {unindexed} faces awaiting recognition": "Tất cả nhóm: {groups} · {unindexed} Khuôn mặt · Đang chờ nhận diện",
+  "Scanning: {count} photos remaining": "Đang quét: {count} Ảnh · còn lại",
+  "{count} faces selected": "{count} Khuôn mặt · Đã chọn",
+  "Assign {n} faces": "Gán: {n} Khuôn mặt",
+  "Assign all {n} selected faces to {name}": "Gán: {n} Khuôn mặt · Đã chọn → {name}",
+  "{count} faces": "{count} Khuôn mặt",
+  "{selected} of {count} selected": "{selected} / {count} · Đã chọn",
+  "Remove from {name}": "Xóa khỏi {name}"
 }

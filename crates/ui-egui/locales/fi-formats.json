@@ -332,5 +332,15 @@
   "{n} already there": "jo albumissa: {n}",
   "Rule {n} of {m}: {what}. Move with the arrow keys": "Sääntö {n}/{m}: {what}. Siirrä nuolinäppäimillä",
   "Group {n} of {m}: match {mode}, {count} inside. Move with the arrow keys": "Ryhmä {n}/{m}: täsmää {mode}, sisällä: {count}. Siirrä nuolinäppäimillä",
-  ", rating {} of 5": ", luokitus: {} / 5"
+  ", rating {} of 5": ", luokitus: {} / 5",
+  "Remove {count} faces from {name}": "Poista {count} kasvoa henkilöltä {name}",
+  "Grouping similar faces… {done} of {total}": "Ryhmittele nimeämättömät kasvot automaattisesti… {done} / {total}",
+  "{groups} groups · {unindexed} faces awaiting recognition": "Kaikki ryhmät: {groups} · {unindexed} Kasvot · Odottaa tunnistusta",
+  "Scanning: {count} photos remaining": "Skannaus: {count} Kuvat · jäljellä",
+  "{count} faces selected": "{count} Kasvot · Valittu",
+  "Assign {n} faces": "Määritä: {n} Kasvot",
+  "Assign all {n} selected faces to {name}": "Määritä: {n} Kasvot · Valittu → {name}",
+  "{count} faces": "{count} Kasvot",
+  "{selected} of {count} selected": "{selected} / {count} · Valittu",
+  "Remove from {name}": "Poista henkilöltä {name}"
 }

@@ -336,5 +336,15 @@
   "Add “{keyword}” to {n} photo{}": "Добавить «{keyword}» к фото: {n}{:.0}",
   "Rule {n} of {m}: {what}. Move with the arrow keys": "Условие {n} из {m}: {what}. Перемещение стрелками",
   "Group {n} of {m}: match {mode}, {count} inside. Move with the arrow keys": "Группа {n} из {m}: совпадение {mode}, внутри {count}. Перемещение стрелками",
-  ", rating {} of 5": ", оценка: {} из 5"
+  ", rating {} of 5": ", оценка: {} из 5",
+  "Remove {count} faces from {name}": "Удалить {count} лиц у {name}",
+  "Grouping similar faces… {done} of {total}": "Автоматически группировать лица без имени… {done} из {total}",
+  "{groups} groups · {unindexed} faces awaiting recognition": "Все группы: {groups} · {unindexed} Лица · Ожидают распознавания",
+  "Scanning: {count} photos remaining": "Сканирование: {count} Фото · осталось",
+  "{count} faces selected": "{count} Лица · Выделено",
+  "Assign {n} faces": "Назначить: {n} Лица",
+  "Assign all {n} selected faces to {name}": "Назначить: {n} Лица · Выделено → {name}",
+  "{count} faces": "{count} Лица",
+  "{selected} of {count} selected": "{selected} из {count} · Выделено",
+  "Remove from {name}": "Удалить у {name}"
 }

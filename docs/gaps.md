@@ -61,6 +61,12 @@ Beta-blocking gaps (B) total **~230–430 h**; with the stability and platform w
 - **Quality / fidelity:** 1, 3, 32
 - **Stability and platforms:** 9, 26, 27
 
+## Face grouping coverage
+
+Visible face tiles reuse pending and ready thumbnail requests across repaints, avoiding repeated develop-settings copies and hashes in the People, person and group-review grids. Cold photo decoding remains a separate cost.
+
+Unnamed faces can now be grouped across the library, reviewed and named in one undo step (`faces.groupUnnamed`, `view.unnamedGroups`; `docs/faces.md`). Grouping uses existing people and the original More gallery score, with varied examples for unnamed groups; multiple groups/faces can be assigned to existing names together, with Shift-click/drag exclusion; completed groups persist with the library until explicitly refreshed; assigned faces can be removed individually or in selected batches with undo; identity quality on live faces, per-person rejection and continuous regrouping during active scans remain open. The review currently supports up to 100,000 indexed unnamed faces. No readiness estimate changes.
+
 ## Closed recently (kept for calibration)
 
 - 2026-11-19: shared ORF adoption adds app import/render/offline-preview checks and preserves the withdrawal/provenance record in [orf-compression.md](orf-compression.md). The decoder is from Craft Libs #2356. Gap and coverage counts stay unchanged. Legacy support stamps are rechecked on open, including records from the same app version.
@@ -246,7 +252,13 @@ Offline Fill view fills missing City, State and Country in the current folder/fi
 | 2026-10-24 | patch | LR-META-XMP: sidecar keywords are written as names in `dc:subject` and paths in `lr:hierarchicalSubject`, so other DAMs can search them; ranked gaps and estimates unchanged |
 | 2026-10-20 | minor | Opt-in Windows DirectComposition preference added; VRR hardware verification pending; parity counts unchanged |
 | 2026-10-25 | minor | Gap 1: first chart-calibrated model, the Canon EOS D60 (ColorChecker Classic under tungsten and sun, `crates/raw/src/chart_table.rs`); the gap stays open, hours unchanged |
+| 2026-10-21 | minor | LRC-LIB-PEOPLE: saved unnamed grouping, bulk assignment/correction and content identity validation on reviewed batches; partial status and counts unchanged |
+| 2026-10-22 | patch | LRC-LIB-PEOPLE: mixed face edits/history and ordinary metadata commands retain XMP auto-write; wholly catalog-only commands stay suppressed. Double-click navigation preserves confirmed-face selections and anchors. Status and counts unchanged. |
+| 2026-10-24 | minor | LRC-LIB-PEOPLE: retain saved grouping, bulk assignment/removal, person selection and catalog-only face history; remove persistent ignored faces and the catalog-format migration. Status and counts unchanged. |
+| 2026-11-02 | patch | LRC-LIB-PEOPLE: rebase grouping and assignment review onto current upstream modules; matching calibration and readiness estimates unchanged. |
+| 2026-11-02 | patch | LRC-LIB-PEOPLE: protect person selections against shifted boxes, refresh stale reviews after content changes, save groups in the background, and localize review controls; readiness estimates unchanged. |
 | 2026-11-05 | minor | Gap 9: a Windows leg runs clippy and the tests of the crates with Windows-only code when a pull request or push changes that code, or a pull request is labelled `full-ci`; gap not closed (macOS, GPU tests) |
+| 2026-12-23 | patch | LRC-LIB-PEOPLE: reuse visible face thumbnail requests across repaints; edits, relinks, face-box and size changes, profile changes, eviction and library changes still refresh them. Status and counts unchanged. |
 
 ## External-profile correspondence geometry
 

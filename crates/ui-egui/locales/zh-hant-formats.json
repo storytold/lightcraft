@@ -336,5 +336,15 @@
   "Add “{keyword}” to {n} photo{}": "將「{keyword}」加入 {n} 張照片{:.0}",
   "Rule {n} of {m}: {what}. Move with the arrow keys": "規則 {n}/{m}：{what}。用方向鍵移動",
   "Group {n} of {m}: match {mode}, {count} inside. Move with the arrow keys": "群組 {n}/{m}：符合{mode}，內含 {count} 項。用方向鍵移動",
-  ", rating {} of 5": "，評分：{}/5"
+  ", rating {} of 5": "，評分：{}/5",
+  "Remove {count} faces from {name}": "從{name}移除{count}張臉孔",
+  "Grouping similar faces… {done} of {total}": "自動群組未命名的臉孔… {done}／{total}",
+  "{groups} groups · {unindexed} faces awaiting recognition": "所有群組: {groups} · {unindexed} 人臉 · 等待辨識",
+  "Scanning: {count} photos remaining": "掃描中: {count} 照片 · 剩餘",
+  "{count} faces selected": "{count} 人臉 · 已選取",
+  "Assign {n} faces": "指派: {n} 人臉",
+  "Assign all {n} selected faces to {name}": "指派: {n} 人臉 · 已選取 → {name}",
+  "{count} faces": "{count} 人臉",
+  "{selected} of {count} selected": "{selected}／{count} · 已選取",
+  "Remove from {name}": "從{name}移除"
 }

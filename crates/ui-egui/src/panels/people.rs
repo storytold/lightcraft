@@ -59,7 +59,12 @@ pub(super) fn fit(painter: &egui::Painter, text: &str, font: egui::FontId, max_w
     (1..chars.len()).rev().map(|n| chars[..n].iter().collect::<String>() + "…").find(|s| width(s) <= max_w).unwrap_or_else(|| "…".to_string())
 }
 
+/// Show named people and unnamed crops, or dispatch the active face-review screen.
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    if app.ui.unnamed_groups.is_some() {
+        super::face_groups::show(app, ui);
+        return;
+    }
     if let Some(name) = app.ui.person_page.clone() {
         return super::person::show(app, ui, &name);
     }
@@ -119,7 +124,16 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         t.text_dim,
     );
     // until face recognition is set up: what it takes, and a button that does the next step
-    super::faces::setup_banner(app, ui);
+    crate::dialogs::faces::setup_banner(app, ui);
+    let group = ui
+        .horizontal(|ui| {
+            ui.add_space(PAD);
+            super::face_groups::button(ui, "unnamed:autoGroup", crate::i18n::tr("Auto group unnamed faces"), true, "")
+        })
+        .inner;
+    if group {
+        let _ = app.run("view.unnamedGroups", json!({}));
+    }
     // the filters narrowing the list (a date, a keyword…), removable here
     let chips = lightcraft_engine::filter_chips(&app.session.filter, &app.session.catalog);
     super::chips::show(app, ui, &chips);
@@ -232,9 +246,7 @@ fn card(app: &mut LightcraftApp, ui: &mut egui::Ui, person: &Person, r: Rect, ed
     let view = app.session.face_view(person.photo, person.face);
     let p = ui.painter();
     p.rect_filled(face, 3.0, t.canvas);
-    if let Some(job) = app.session.face_job(person.photo, view, (edge * ppp).ceil() as usize)
-        && let Some(tex) = app.renderer.variant(job)
-    {
+    if let Some(tex) = app.renderer.face(&mut app.session, person.photo, view, (edge * ppp).ceil() as usize) {
         p.image(tex.id(), face, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
     }
     // how many photos they are in, on the picture

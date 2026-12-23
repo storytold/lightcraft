@@ -290,6 +290,7 @@ fn render_for_detection(s: &mut Session, id: PhotoId, edge: usize) -> std::resul
     Ok((job.run().rendered?.image, orientation))
 }
 
+/// Detect selected photos and commit new face regions without automatic sidecar writes.
 fn detect(s: &mut Session, p: &Value) -> Result<Value> {
     let apply = p.get("apply").and_then(Value::as_bool).unwrap_or(true);
     let defaults = Options::default();
@@ -330,9 +331,7 @@ fn detect(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let applied = !ops.is_empty();
     if applied {
-        s.commit("Detect Faces", Op::Batch { ops })?;
-        // regions are not written to XMP, so a sidecar must not be rewritten for this
-        s.skip_auto_write = true;
+        s.commit_catalog_only("Detect Faces", Op::Batch { ops })?;
     }
     Ok(json!({"detector": LABEL, "applied": applied, "photos": results, "ms": started.elapsed().as_secs_f64() * 1000.0}))
 }

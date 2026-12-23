@@ -335,5 +335,15 @@
   "Add “{keyword}” to {n} photo{}": "Přidat „{keyword}“ k fotografiím: {n}{:.0}",
   "Rule {n} of {m}: {what}. Move with the arrow keys": "Pravidlo {n} z {m}: {what}. Přesun pomocí šipek",
   "Group {n} of {m}: match {mode}, {count} inside. Move with the arrow keys": "Skupina {n} z {m}: shoda {mode}, uvnitř {count}. Přesun pomocí šipek",
-  ", rating {} of 5": ", hodnocení: {} z 5"
+  ", rating {} of 5": ", hodnocení: {} z 5",
+  "Remove {count} faces from {name}": "Odebrat {count} tváří od osoby {name}",
+  "Grouping similar faces… {done} of {total}": "Automaticky seskupit nepojmenované tváře… {done} z {total}",
+  "{groups} groups · {unindexed} faces awaiting recognition": "Všechny skupiny: {groups} · {unindexed} Obličeje · Čeká na rozpoznání",
+  "Scanning: {count} photos remaining": "Skenování: {count} Fotografie · zbývá",
+  "{count} faces selected": "{count} Obličeje · Vybrané",
+  "Assign {n} faces": "Přiřadit: {n} Obličeje",
+  "Assign all {n} selected faces to {name}": "Přiřadit: {n} Obličeje · Vybrané → {name}",
+  "{count} faces": "{count} Obličeje",
+  "{selected} of {count} selected": "{selected} z {count} · Vybrané",
+  "Remove from {name}": "Odebrat od {name}"
 }

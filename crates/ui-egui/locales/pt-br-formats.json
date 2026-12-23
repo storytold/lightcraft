@@ -336,5 +336,15 @@
   "Add “{keyword}” to {n} photo{}": "Adicionar “{keyword}” a {n} foto{}",
   "Rule {n} of {m}: {what}. Move with the arrow keys": "Regra {n} de {m}: {what}. Mova com as setas",
   "Group {n} of {m}: match {mode}, {count} inside. Move with the arrow keys": "Grupo {n} de {m}: igualar {mode}, {count} dentro. Mova com as setas",
-  ", rating {} of 5": ", avaliação: {} de 5"
+  ", rating {} of 5": ", avaliação: {} de 5",
+  "Remove {count} faces from {name}": "Remover {count} rostos de {name}",
+  "Grouping similar faces… {done} of {total}": "Agrupar automaticamente rostos sem nome… {done} de {total}",
+  "{groups} groups · {unindexed} faces awaiting recognition": "Todos os grupos: {groups} · {unindexed} Rostos · Aguardando reconhecimento",
+  "Scanning: {count} photos remaining": "Varrendo: {count} Fotos · restantes",
+  "{count} faces selected": "{count} Rostos · Selecionada",
+  "Assign {n} faces": "Atribuir: {n} Rostos",
+  "Assign all {n} selected faces to {name}": "Atribuir: {n} Rostos · Selecionada → {name}",
+  "{count} faces": "{count} Rostos",
+  "{selected} of {count} selected": "{selected} de {count} · Selecionada",
+  "Remove from {name}": "Remover de {name}"
 }

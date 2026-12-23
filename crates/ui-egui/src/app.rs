@@ -656,6 +656,23 @@ impl LightcraftApp {
     /// Brings the UI in line with a command's result: crop/filter/mask controls, completion toasts, the
     /// kept Auto white balance warning, the unmeasured-negative notice, and status or follow-up on errors.
     pub(crate) fn after_command(&mut self, id: &str, params: &Value, r: &Result<Value, CommandError>) {
+        // (here and not in `run_command`, so a redo that ends on a worker thread counts too)
+        if r.is_ok()
+            && matches!(
+                id,
+                "edit.undo"
+                    | "edit.redo"
+                    | "faces.nameFaces"
+                    | "faces.setName"
+                    | "faces.renamePerson"
+                    | "faces.detect"
+                    | "photo.removeRegion"
+                    | "photo.setRegion"
+            )
+            && let Some(view) = &mut self.ui.unnamed_groups
+        {
+            view.invalidate();
+        }
         if r.is_ok() {
             self.picked_aspect_after(id, params);
         }

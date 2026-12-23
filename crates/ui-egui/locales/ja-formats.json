@@ -336,5 +336,15 @@
   "Add “{keyword}” to {n} photo{}": "写真{n}枚に「{keyword}」を追加{:.0}",
   "Rule {n} of {m}: {what}. Move with the arrow keys": "条件 {n}/{m}：{what}。矢印キーで移動",
   "Group {n} of {m}: match {mode}, {count} inside. Move with the arrow keys": "グループ {n}/{m}：一致条件 {mode}、中に {count} 件。矢印キーで移動",
-  ", rating {} of 5": "、評価: 5段階中{}"
+  ", rating {} of 5": "、評価: 5段階中{}",
+  "Remove {count} faces from {name}": "{name}から{count}個の顔を削除",
+  "Grouping similar faces… {done} of {total}": "名前のない顔を自動でグループ化… {total}件中{done}件",
+  "{groups} groups · {unindexed} faces awaiting recognition": "すべてのグループ: {groups} · {unindexed} 顔 · 認識待ち",
+  "Scanning: {count} photos remaining": "スキャン中: {count} 写真 · 残り",
+  "{count} faces selected": "{count} 顔 · 選択中",
+  "Assign {n} faces": "割り当て: {n} 顔",
+  "Assign all {n} selected faces to {name}": "割り当て: {n} 顔 · 選択中 → {name}",
+  "{count} faces": "{count} 顔",
+  "{selected} of {count} selected": "{count}件中{selected}件 · 選択中",
+  "Remove from {name}": "{name}から削除"
 }

@@ -1054,6 +1054,7 @@ fn an_undo_step_that_cannot_be_rolled_back_whole_is_journaled_and_can_be_taken_b
     let torn =
         Op::Batch { ops: vec![Op::RemovePhoto { id: ids[0] }, Op::RemoveStack { id: stack }, Op::SetRating { id: PhotoId(9_999), rating: 1 }] };
     s.undo.push(crate::UndoEntry {
+        catalog_only: false,
         label: "Broken".into(),
         op: torn,
         folder: None,
@@ -1124,6 +1125,7 @@ fn a_partly_applied_undo_step_keeps_its_retry_inverses() {
     let step =
         Op::Batch { ops: vec![Op::RemovePhoto { id: ids[0] }, Op::RemoveStack { id: stack }, Op::SetRating { id: PhotoId(9_999), rating: 1 }] };
     s.undo.push(crate::UndoEntry {
+        catalog_only: false,
         label: "Broken".into(),
         op: step,
         folder: None,
