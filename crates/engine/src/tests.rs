@@ -2889,6 +2889,24 @@ fn mask_component_delete_of_another_mask_keeps_the_selection() {
     assert_eq!(s.active_mask, Some(ids[2]));
 }
 
+/// Undoing "add mask" leaves the mask it took away selected; deleting another mask's last component then selects
+/// a mask that exists.
+#[test]
+fn mask_component_delete_replaces_a_selection_that_undo_took_away() {
+    let mut s = demo();
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        s.execute("mask.add", &json!({"kind": "linear"})).unwrap();
+        ids.push(s.active_mask.unwrap());
+    }
+    s.undo_step().unwrap();
+    let left = |s: &Session| active_dev(s).masks.iter().map(|m| m.id).collect::<Vec<_>>();
+    assert_eq!(left(&s), ids[..2]);
+    s.execute("mask.component", &json!({"id": ids[1], "component": 0, "action": "delete"})).unwrap();
+    assert_eq!(left(&s), ids[..1]);
+    assert_eq!(s.active_mask, Some(ids[0]));
+}
+
 #[test]
 fn curve_reset_by_channel_and_whole() {
     let mut s = demo();

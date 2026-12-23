@@ -936,8 +936,9 @@ pub fn specs() -> Vec<CommandSpec> {
                             comps.remove(k);
                             if comps.is_empty() {
                                 masks.remove(i);
-                                // as mask.delete: deleting another mask (by id) keeps the selection
-                                if *active == Some(mid) {
+                                // deleting another mask (by id) keeps the selection, unless that mask is gone too:
+                                // undoing "add mask" leaves the mask it took away selected
+                                if active.is_some_and(|a| !masks.iter().any(|m| m.id == a)) {
                                     *active = masks.last().map(|m| m.id);
                                 }
                             }
