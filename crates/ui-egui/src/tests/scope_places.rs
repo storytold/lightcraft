@@ -103,20 +103,56 @@ fn each_place_is_where_it_says_and_both_scopes_are_measured_there() {
         assert_eq!(place(&mut h, "waveform", to)["place"], to);
         let canvas = h.app.canvas_rect.expect("the photo");
         let (v, w) = (rect(&h, "panel:vectorscope"), rect(&h, "panel:waveform"));
-        for panel in [v, w] {
-            match to {
-                "column" => assert!(panel.left() >= canvas.right(), "beside the photo: {panel:?} {canvas:?}"),
-                "below" => assert!(panel.top() >= canvas.bottom(), "below the photo: {panel:?} {canvas:?}"),
-                _ => assert!(panel.intersects(canvas), "over the photo: {panel:?} {canvas:?}"),
-            }
-        }
         match to {
-            "column" => assert!(w.top() >= v.bottom(), "the second goes under the first: {v:?} {w:?}"),
-            "below" => assert!(w.left() >= v.right(), "the second goes beside the first: {v:?} {w:?}"),
-            _ => {}
+            "column" => {
+                assert!(v.left() >= canvas.right() && w.left() >= canvas.right(), "beside the photo: {v:?} {w:?} {canvas:?}");
+                assert!(w.top() >= v.bottom(), "the second goes under the first: {v:?} {w:?}");
+            }
+            "below" => {
+                let view = rect(&h, "panel:photoView");
+                let strip = rect(&h, "filmstrip");
+                assert!(strip.is_positive() && view.contains_rect(strip) && strip.top() >= canvas.bottom());
+                let view_bottom = view.bottom();
+                assert!(v.top() >= view_bottom && w.top() >= view_bottom, "below the photo and filmstrip: {v:?} {w:?}, bottom {view_bottom}");
+                assert!(w.left() >= v.right(), "the second goes beside the first: {v:?} {w:?}");
+            }
+            _ => {
+                assert!(v.intersects(canvas) && w.intersects(canvas), "over the photo: {v:?} {w:?} {canvas:?}");
+                assert_ne!(v.min, w.min, "both default floats have distinct positions: {v:?} {w:?}");
+            }
         }
         measures_an_edit(&mut h, Scope::Vectorscope, 40);
         measures_an_edit(&mut h, Scope::Waveform, -40);
+    }
+}
+
+#[test]
+fn an_explicit_float_rect_can_coincide_with_another_scope() {
+    let mut h = edit_panel();
+    place(&mut h, "vectorscope", "floating");
+    let floating_rect = |h: &Headless, panel: Panel| {
+        let workspace = h.app.ui.docking.as_ref().expect("a workspace");
+        workspace.layout().floating.iter().find(|window| window.contains(&panel)).expect("a floating scope").rect
+    };
+    let r = floating_rect(&h, Panel::Vectorscope);
+    done(&mut h, "view.scopePlace", json!({"scope": "waveform", "place": "floating", "rect": [r.left(), r.top(), r.width(), r.height()]}));
+    assert_eq!(floating_rect(&h, Panel::Waveform), r, "honors the explicit rect");
+}
+
+#[test]
+fn a_closed_scope_keeps_its_place_when_its_anchor_moves() {
+    for (original, destination) in [("below", "histogram"), ("column", "floating")] {
+        let mut h = edit_panel();
+        place(&mut h, "vectorscope", original);
+        place(&mut h, "waveform", original);
+        done(&mut h, "ui.dock", json!({"operation": "close", "panel": "waveform"}));
+        assert_eq!(place(&mut h, "vectorscope", destination)["place"], destination);
+        let hidden = done(&mut h, "view.waveform", json!({"show": false}));
+        assert_eq!(hidden["place"], original, "the closed scope's recorded place");
+        assert!(!docked(&h, Panel::Waveform), "moving its anchor leaves the scope closed");
+        let reopened = done(&mut h, "view.waveform", json!({"show": true}));
+        assert_eq!(reopened["place"], original, "the reopened scope's place");
+        assert!(docked(&h, Panel::Waveform));
     }
 }
 
@@ -278,7 +314,11 @@ fn a_scope_sharing_a_column_with_tools_is_not_in_a_column_of_its_own() {
     assert_eq!(place(&mut h, "vectorscope", "column")["place"], "column");
     let columns = crate::docking::columns(h.app.ui.docking.as_ref().expect("a workspace"), DockEdge::End);
     let holds = |groups: &[Vec<Panel>], panel: Panel| groups.iter().any(|group| group.contains(&panel));
-    assert!(columns.iter().any(|(_, groups)| holds(groups, Panel::Vectorscope) && !holds(groups, Panel::Tools)), "{columns:?}");
+    assert!(
+        columns.iter().any(|(_, groups)| holds(groups, Panel::Vectorscope) && groups.iter().flatten().all(|panel| panel.scope().is_some())),
+        "{columns:?}"
+    );
+    assert!(columns.iter().any(|(_, groups)| holds(groups, Panel::Waveform) && holds(groups, Panel::Tools)), "{columns:?}");
 }
 
 #[test]

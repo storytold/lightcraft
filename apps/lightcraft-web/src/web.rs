@@ -821,7 +821,7 @@ impl WebApp {
         if now - self.last_save >= SAVE_EVERY_MS {
             self.last_save = now;
             self.app.session.save_view();
-            if let Ok(ui) = serde_json::to_vec_pretty(&self.app.ui)
+            if let Ok(ui) = lightcraft_ui_egui::docking::encode_prefs(&self.app.ui)
                 && ui != self.ui_written
             {
                 self.files.write("ui.json", &ui);

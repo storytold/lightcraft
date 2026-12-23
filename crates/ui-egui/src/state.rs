@@ -1310,7 +1310,8 @@ pub struct HiddenPanels {
 }
 
 impl UiState {
-    /// The side panels, the Presets column, the scopes' dock panels and the filmstrip are all hidden.
+    /// The side panels, the Presets column and the filmstrip are all hidden.
+    /// Detached scopes also count as panels.
     pub fn no_panel_shown(&self) -> bool {
         !self.left_panel
             && self.right == RightPanel::None

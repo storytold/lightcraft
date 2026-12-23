@@ -116,6 +116,7 @@ impl LightcraftApp {
             dock_revealed: None,
             dock_room: None,
             dock_front: None,
+            dock_flyout: None,
             dock_focus: None,
             edit_saves_refused: (0, Vec::new()),
             text_save_escape: false,

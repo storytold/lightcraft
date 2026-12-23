@@ -213,6 +213,8 @@ pub struct LightcraftApp {
     /// The tab to keep in front in a group of columns a narrow window merged: the one the user clicked, or one a
     /// command revealed.
     dock_front: Option<docking::Panel>,
+    /// The panel showing in a collapsed column’s flyout.
+    dock_flyout: Option<docking::Panel>,
     /// The panel the next dock pass puts keyboard focus in (one a panel's menu just moved).
     dock_focus: Option<docking::Panel>,
     /// The saves the engine refused the last time the text edits under way were saved before

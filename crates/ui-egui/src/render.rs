@@ -666,7 +666,8 @@ pub struct Renderer {
     /// front shows its last plot while the new one is made), and the one being made on a worker thread
     /// ([`Renderer::advance_scope_measurement`]).
     pub scope_measurements: Vec<Arc<ScopeMeasurement>>,
-    scope_measuring: Option<(u64, std::sync::mpsc::Receiver<ScopeOutcome>)>,
+    /// A running worker keeps its receiver even when its result key has been invalidated.
+    scope_measuring: Option<(Option<u64>, std::sync::mpsc::Receiver<ScopeOutcome>)>,
     /// Per scope, the frame whose plot failed to measure (not tried again for that scope).
     scope_measure_failed: Vec<(crate::state::Scope, u64)>,
     /// The scopes whose plot was tried, the longest ago first: the order they take turns in.
@@ -1640,8 +1641,14 @@ impl Renderer {
         self.textures.clear();
         self.curve_histogram = None;
         self.scope_frame = None;
+        self.scope_spaces.clear();
         self.scope_measurements.clear();
-        self.scope_measuring = None;
+        if let Some((key, _)) = &mut self.scope_measuring {
+            *key = None;
+        }
+        self.scope_measure_failed.clear();
+        self.scope_turns.clear();
+        self.lab_measure_failed = None;
         self.curve_input_request = None;
         self.stages.clear();
         self.quick_tried.clear();
@@ -2263,7 +2270,9 @@ impl Renderer {
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => self.scope_measuring = None,
                 Ok(outcome) => {
                     self.scope_measuring = None;
-                    arrived = self.keep_scope_outcome(measuring, outcome);
+                    if let Some(key) = measuring {
+                        arrived = self.keep_scope_outcome(key, outcome);
+                    }
                 }
             }
         }
@@ -2303,7 +2312,7 @@ impl Renderer {
             });
             match spawned {
                 Ok(_) => {
-                    self.scope_measuring = Some((key, rx));
+                    self.scope_measuring = Some((Some(key), rx));
                     return arrived;
                 }
                 Err(e) => log::warn!("scopes: can't start a thread ({e}); measuring here"),
@@ -3177,6 +3186,30 @@ fn lab_and_plot_results_follow_the_frame_and_fail_on_their_own() {
     r.keep_scope_outcome(4, ScopeOutcome::of_parts(photo, 4, Srgb, None, Some((Scope::Waveform, Ok(plot))), Some(Err("lab".into()))));
     assert!(r.lab_measure_failed() && !r.scope_measure_failed(Scope::Waveform));
     assert_eq!(r.scope_measurement(Scope::Waveform).map(|m| m.key), Some(4));
+}
+
+#[test]
+fn forgetting_scopes_waits_for_the_worker_and_discards_its_outcome() {
+    use crate::state::Scope::Waveform;
+    use lightcraft_engine::pipeline::OutputSpace::Srgb;
+
+    let (photo, key) = (PhotoId(1), 1);
+    let image = Arc::new(lightcraft_raster::Rgba8 { width: 1, height: 1, data: vec![[255; 4]] });
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut r = Renderer { scope_measuring: Some((Some(key), rx)), ..Default::default() };
+    let ctx = egui::Context::default();
+
+    r.forget_all();
+    // A different library can reuse the same photo id and frame key.
+    r.scope_frame = Some(ScopeFrame { photo, key, space: Srgb, image: image.clone() });
+    r.measure_scopes = vec![Waveform];
+    assert!(!r.advance_scope_measurement(&ctx));
+    let stale = ScopeOutcome::measure(photo, key, ScopeRequest { plot: Some(Waveform), lab: false }, Srgb, None, &image);
+    assert!(tx.send(stale).is_ok(), "the original receiver is still held");
+    r.measure_scopes.clear();
+    assert!(!r.advance_scope_measurement(&ctx));
+    assert!(!r.measuring_scopes());
+    assert!(r.scope_measurement(Waveform).is_none());
 }
 
 #[test]

@@ -253,29 +253,30 @@ fn histogram_command(app: &mut LightcraftApp, command: &str, p: &Value) -> Resul
     Ok(json!({"show":show,"mode":mode,"l":channels[0],"a":channels[1],"b":channels[2]}))
 }
 
-/// Refuse `selectArea: true` where the controls would not stay open: they close at once unless the Edit panel is
-/// open or a scope's dock panel is showing, the view is not full screen and a scope (`scope` once `show` is applied,
-/// or another one) is on.
+/// `selectArea: true` requires a visible scope or one this command will show.
 fn scope_selectable(app: &LightcraftApp, command: &str, p: &Value, scope: crate::state::Scope, show: bool) -> Result<(), String> {
     if p.get("selectArea") != Some(&Value::Bool(true)) {
         return Ok(());
     }
-    let edit = app.ui.right == crate::state::RightPanel::Edit;
+    if app.ui.fullscreen {
+        return Err(format!("{command}: `selectArea` is not available in full screen"));
+    }
+    let edit = app.ui.right == crate::state::RightPanel::Edit && crate::docking::drawn_exposed(app, crate::docking::Panel::Tools);
     // a dock panel that draws after this command: turning a scope on opens its panel in front
     let exposed = crate::panels::scopes::docked_exposed(app);
     let in_dock = crate::state::Scope::ALL.iter().any(|&s| {
         crate::panels::scopes::placed(app, s)
             && if s == scope { show && (exposed.contains(&s) || !app.ui.docked_scope_shown(s)) } else { exposed.contains(&s) }
     });
-    if !edit && !in_dock {
-        return Err(format!("{command}: `selectArea` needs the Edit panel open"));
-    }
-    if app.ui.fullscreen {
-        return Err(format!("{command}: `selectArea` is not available in full screen"));
-    }
     let in_strip = edit
         && crate::state::Scope::ALL.iter().any(|&s| !crate::panels::scopes::placed(app, s) && if s == scope { show } else { app.ui.scopes.is_on(s) });
     if !in_dock && !in_strip {
+        if show && app.ui.docked_scope_shown(scope) {
+            return Err(format!("{command}: use `view.scopeFront` to show the scope before selecting an area"));
+        }
+        if !edit {
+            return Err(format!("{command}: `selectArea` needs the Edit panel open"));
+        }
         return Err(format!("{command}: `selectArea` needs a scope that is on"));
     }
     Ok(())

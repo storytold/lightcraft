@@ -2,16 +2,16 @@
 
 ## Unreleased
 
-### Move the Vectorscope and Waveform where you want them
-- Each scope's settings menu can move it to its own column, below the photo view or into a floating window, and back
-  under the histogram. A scope in its own panel grows with the panel and stays up with any tool open. Its place is
-  remembered. For agents and scripts, the new `view.scopePlace` command does the same.
-
 ### The Keyword List follows a keyword renamed in the sidebar
 - Renaming a keyword from the left panel's Keywords section (right-click → **Rename Keyword…**) left the Keyword
   List in the right panel on the old name: the renamed level folded shut, nothing was picked any more, **−** went
   grey and **+** no longer offered to put the new keyword inside the picked one. Now the pick and the open levels
   move with the keyword, as they do when it is renamed in the Keyword List itself.
+
+### Move the Vectorscope and Waveform where you want them
+- Each scope's settings menu can move it to its own column, below the photo view or into a floating window, and back
+  under the histogram. A scope in its own panel grows with the panel and stays up with any tool open. Its place is
+  remembered. For agents and scripts, the new `view.scopePlace` command does the same.
 
 ### Saved locations count library photos only
 - For agents and scripts, a saved location's `photos` count and the ids from `map.location.photos` and
