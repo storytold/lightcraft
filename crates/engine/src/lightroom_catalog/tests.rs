@@ -3986,37 +3986,47 @@ fn a_later_edited_catalog_row_replaces_the_earlier_rows_settings() {
 
 /// A later row of the same library photo whose packet carries only metadata (a caption, no develop values) is no edit
 /// of its own: the photo keeps the earlier row's settings, and gets the later row's caption. A digest beside the caption
-/// (`crs:AutoToneDigest`, bookkeeping that cannot change the render) is no edit either.
+/// (`crs:AutoToneDigest`, bookkeeping that cannot change the render) is no edit either; an adjustment no setting maps
+/// (an Upright transform) is one.
 #[test]
 fn a_later_catalog_row_with_only_metadata_in_its_packet_keeps_the_earlier_rows_settings() {
     for digest in ["", r#"xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:AutoToneDigest="0123456789ABCDEF""#] {
-        let mut s = crate::Session::new();
-        let id = library_photo(&mut s, "/missing/test.ARW", |p| {
-            p.format = "ARW".into();
-            p.kind = lightcraft_catalog::MediaKind::Raw;
-        });
-        let mut data = sample();
-        data.photos.retain(|p| number(&p.image, "masterImage") == 0);
-        data.members.retain(|m| number(m, "image") != 2);
-        data.photos[0].settings = String::new();
-        data.photos[0].caption = String::new();
-        data.photos[0].xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+        assert!(later_row_keeps_exposure(digest), "{digest:?}: the first row's exposure stays");
+    }
+    // (a packet with only an Upright transform is an edit, though no setting maps it: the row is the whole edit, as
+    // alone, and starts from the stored settings)
+    assert!(!later_row_keeps_exposure(r#"xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:UprightTransform_0="1,0,0.1,0,1,0,0,0,1""#));
+}
+
+/// Imports a library photo's two rows, the first with Exposure -0.75 and the second with no settings text and a
+/// packet with a caption and `extra` (attributes of its description): whether the photo keeps the first row's exposure.
+fn later_row_keeps_exposure(extra: &str) -> bool {
+    let mut s = crate::Session::new();
+    let id = library_photo(&mut s, "/missing/test.ARW", |p| {
+        p.format = "ARW".into();
+        p.kind = lightcraft_catalog::MediaKind::Raw;
+    });
+    let mut data = sample();
+    data.photos.retain(|p| number(&p.image, "masterImage") == 0);
+    data.members.retain(|m| number(m, "image") != 2);
+    data.photos[0].settings = String::new();
+    data.photos[0].caption = String::new();
+    data.photos[0].xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
 <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="-0.75"/>
 </rdf:RDF></x:xmpmeta>"#
-            .into();
-        let mut twin = data.photos[0].clone();
-        (twin.source_id, twin.uuid) = (9011, "a-twin-with-a-caption".into());
-        twin.xmp = format!(
-            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
-<rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/" {digest}><dc:description><rdf:Alt><rdf:li xml:lang="x-default">a caption from the packet</rdf:li></rdf:Alt></dc:description></rdf:Description>
+        .into();
+    let mut twin = data.photos[0].clone();
+    (twin.source_id, twin.uuid) = (9011, "a-twin-with-a-caption".into());
+    twin.xmp = format!(
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/" {extra}><dc:description><rdf:Alt><rdf:li xml:lang="x-default">a caption from the packet</rdf:li></rdf:Alt></dc:description></rdf:Description>
 </rdf:RDF></x:xmpmeta>"#
-        );
-        data.photos.push(twin);
-        let r = apply(&mut s, data, true).unwrap();
-        let p = s.catalog.photo(id).unwrap_or_else(|| panic!("{r}"));
-        assert!(p.develop.light.exposure < 0.0, "{digest:?}: the first row's exposure stays: {}", p.develop.light.exposure);
-        assert_eq!(p.meta.caption, "a caption from the packet", "{digest:?}: the second row's caption is read");
-    }
+    );
+    data.photos.push(twin);
+    let r = apply(&mut s, data, true).unwrap();
+    let p = s.catalog.photo(id).unwrap_or_else(|| panic!("{r}"));
+    assert_eq!(p.meta.caption, "a caption from the packet", "{extra:?}: the second row's caption is read");
+    p.develop.light.exposure < 0.0
 }
 
 /// Every before/after comparison of a repeated catalogue row is with the photo as the earlier row staged it. Here the
