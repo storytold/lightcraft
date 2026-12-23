@@ -1342,7 +1342,7 @@ impl LightcraftApp {
         } else {
             frame_rate::forget(ctx);
         }
-        panels::edit::wheel_pointer_frame_end(ctx);
+        panels::edit::wheel_pointer_frame_end(self, ctx);
         panels::right::forget_stale_enter_keywords(self, ctx);
         ctx.output(|o| {
             for c in &o.commands {

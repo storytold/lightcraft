@@ -12,8 +12,13 @@ const T: Duration = Duration::from_secs(20);
 const SETTLE: Duration = Duration::from_secs(120);
 
 fn demo() -> Headless {
+    demo_at_width(crate::state::RIGHT_WIDTH.default)
+}
+
+fn demo_at_width(right_width: f32) -> Headless {
     let services = Services { png: None, ..Default::default() };
-    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    app.ui.right_width = right_width;
     let mut h = Headless::new(app, [1400.0, 2400.0], 1.0);
     let r = h.request("ui.set", json!({"view": "detail", "right": "edit"}), T);
     assert_eq!(r["ok"], true, "{r}");
@@ -46,6 +51,24 @@ fn three_way_is_the_default_with_three_equal_wheels() {
     assert!(sizes.iter().all(|w| (w - sizes[0]).abs() < 0.5), "{sizes:?}");
     for tab in ["3way", "shadows", "midtones", "highlights"] {
         assert!(widget(&h, &format!("icon:grading-{tab}")).is_some(), "tab {tab}");
+    }
+}
+
+#[test]
+fn three_way_targets_are_separate_at_minimum_panel_width() {
+    let mut h = demo_at_width(crate::state::RIGHT_WIDTH.min);
+    let keys = ["shadows", "midtones", "highlights"];
+    // Face the lower handles toward each other, then toward the upper row.
+    for hues in [[0.0, 270.0, 180.0], [90.0, 270.0, 90.0]] {
+        for (key, hue) in keys.into_iter().zip(hues) {
+            set_wheel(&mut h, key, hue, 50.0);
+        }
+        let targets = keys.map(|key| ["wheel", "wheelHue", "wheelEye"].map(|part| widget(&h, &format!("{part}:{key}")).unwrap()));
+        for (i, wheel) in targets.iter().enumerate() {
+            for other in targets.iter().skip(i + 1) {
+                assert!(wheel.iter().all(|r| other.iter().all(|s| !r.intersects(*s))), "{wheel:?} overlaps {other:?}");
+            }
+        }
     }
 }
 
@@ -205,16 +228,25 @@ fn a_hidden_global_wheel_is_marked_on_its_tab_from_every_tab() {
 
 #[test]
 fn hovering_a_three_way_wheel_shows_its_hue_and_saturation() {
-    let mut h = demo();
-    h.app.session.execute("develop.set", &json!({"values": {"grading.shadows.hue": 220, "grading.shadows.sat": 45}})).unwrap();
-    h.step();
-    let readout = "H 220°  S 45";
-    assert!(!h.painted_text().iter().any(|t| t == readout), "hidden until hovered");
-    let r = h.request("ui.hoverWidget", json!({"id": "wheel:shadows"}), T);
-    assert_eq!(r["ok"], true, "{r}");
-    h.step();
-    h.step();
-    assert!(h.painted_text().iter().any(|t| t == readout), "{:?}", h.painted_text());
+    let mut h = demo_at_width(crate::state::RIGHT_WIDTH.min);
+    for (key, hue, readout) in [("shadows", 220.0, "H 220°  S 100"), ("highlights", 310.0, "H 310°  S 100")] {
+        set_wheel(&mut h, key, hue, 100.0);
+        assert!(!h.painted_text().iter().any(|t| t == readout), "hidden until hovered");
+        let r = h.request("ui.hoverWidget", json!({"id": format!("wheel:{key}")}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        h.step();
+        let shapes = h.view.painted_shapes();
+        let text_rect = |label: &str| {
+            shapes.iter().find_map(|shape| match shape {
+                egui::Shape::Text(text) if text.galley.text() == label => Some(text.visual_bounding_rect()),
+                _ => None,
+            })
+        };
+        let label_rect = text_rect(crate::i18n::tr("Midtones")).unwrap();
+        let readout_rect = text_rect(readout).unwrap();
+        assert!(readout_rect.top() > label_rect.bottom(), "{key} readout {readout_rect:?} must clear Midtones {label_rect:?}");
+    }
 }
 
 #[test]
@@ -572,7 +604,7 @@ fn the_hue_handle_changes_the_hue_and_leaves_the_saturation_alone() {
             set_wheel(&mut h, "midtones", hue, sat);
             let ((new_hue, new_sat), undo) = drag_hue_handle(&mut h, turn, &[]);
             let turned = hue_turn(hue, new_hue);
-            assert!(turned * f64::from(turn) > 0.0 && turned.abs() > f64::from(turn.abs()) / 2.0, "{hue} by {turn}: {new_hue}");
+            assert!((turned - f64::from(turn)).abs() <= 1.0, "{hue} by {turn}: turned {turned} to {new_hue}");
             assert!((0.0..360.0).contains(&new_hue), "{new_hue}");
             assert_eq!(new_sat, sat, "{hue} by {turn}");
             assert_eq!(undo, 1, "one undo step per drag");
@@ -584,11 +616,14 @@ fn the_hue_handle_changes_the_hue_and_leaves_the_saturation_alone() {
 fn alt_drag_of_the_hue_handle_turns_about_a_tenth_as_far() {
     let mut h = demo();
     set_wheel(&mut h, "midtones", 100.0, 0.0);
-    let ((free, _), _) = drag_hue_handle(&mut h, 80.0, &[]);
+    let turn = 100.0;
+    let ((free, _), _) = drag_hue_handle(&mut h, turn, &[]);
     set_wheel(&mut h, "midtones", 100.0, 0.0);
-    let ((fine, sat), undo) = drag_hue_handle(&mut h, 80.0, &["alt"]);
-    let (free, fine) = (hue_turn(100.0, free), hue_turn(100.0, fine));
-    assert!(fine > 0.0 && (fine * 10.0 - free).abs() < free * 0.2, "{fine} vs {free}");
+    let ((fine, sat), undo) = drag_hue_handle(&mut h, turn, &["alt"]);
+    let turned = hue_turn(100.0, fine);
+    let expected = hue_turn(100.0, free) * 0.1;
+    assert!(expected > 0.0);
+    assert!((turned - expected).abs() <= 0.5, "Alt turned {turned}°, expected {expected}° before rounding");
     assert_eq!((sat, undo), (0.0, 1));
 }
 
@@ -611,6 +646,28 @@ fn the_hue_handle_leaves_the_eye_and_the_puck_usable() {
     let ((_, sat), undo) = drag_wheel(&mut h, from, -from * 0.5, &[]);
     assert!(sat < 90.0, "dragged inward: {sat}");
     assert_eq!(undo, 1);
+}
+
+#[test]
+fn dragging_from_the_eye_and_hue_handle_overlap_leaves_the_wheel_alone() {
+    let mut h = demo();
+    let id = h.app.session.active().unwrap();
+    set_wheel(&mut h, "midtones", 225.0, 40.0);
+    let eye = widget(&h, "wheelEye:midtones").unwrap();
+    let handle = widget(&h, "wheelHue:midtones").unwrap();
+    let overlap = eye.intersect(handle);
+    assert!(overlap.is_positive(), "the eye and handle must overlap for this drag");
+    let undo = h.app.session.undo.len();
+    let from = overlap.center();
+    let to = from + egui::vec2(14.0, 14.0);
+    pointer_event(&mut h, egui::Event::PointerMoved(from));
+    button(&mut h, from, true);
+    pointer_event(&mut h, egui::Event::PointerMoved(to));
+    h.step();
+    button(&mut h, to, false);
+    assert_eq!(wheel_value(&h, "midtones"), (225.0, 40.0));
+    assert_eq!(h.app.session.undo.len(), undo);
+    assert_eq!(h.app.ui.grading_hidden_for(id), [false; 4]);
 }
 
 // ------------------------------------------------------------------ the held pointer (issue #1899)
@@ -733,4 +790,42 @@ fn a_wheel_that_goes_away_mid_drag_gives_the_pointer_back() {
     assert!(widget(&h, "wheel:midtones").is_none());
     assert_ne!(h.last_cursor, egui::CursorIcon::None);
     assert_eq!(cursor_moves(&h), [press]);
+}
+
+#[test]
+fn closing_grading_finishes_an_off_centre_hue_drag() {
+    let mut h = demo();
+    set_wheel(&mut h, "midtones", 90.0, 45.0);
+    let undo = h.app.session.undo.len();
+    let centre = widget(&h, "wheel:midtones").unwrap().center();
+    let press = widget(&h, "wheelHue:midtones").unwrap().center() + egui::vec2(5.0, 0.0);
+    let at = start_wheel_drag(&mut h, press);
+    let angle = |p: egui::Pos2| (centre.y - p.y).atan2(p.x - centre.x).to_degrees();
+    let expected = 90.0 + f64::from(angle(at) - angle(press));
+    let (hue, sat) = wheel_value(&h, "midtones");
+    assert!((hue - expected).abs() <= 0.5, "{hue} vs {expected}");
+    assert_eq!(sat, 45.0);
+    assert!(h.app.session.interaction_serial().is_some());
+    h.app.ui.toggle_flyout("grading");
+    h.step();
+    h.step();
+    assert!(h.app.session.interaction_serial().is_none());
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+}
+
+#[test]
+fn hue_drag_leaves_a_replacement_interaction_alone() {
+    let mut h = demo();
+    set_wheel(&mut h, "midtones", 90.0, 45.0);
+    let press = widget(&h, "wheelHue:midtones").unwrap().center();
+    let at = start_wheel_drag(&mut h, press);
+    let before = wheel_value(&h, "midtones");
+    h.app.run("develop.beginInteraction", json!({"label":"Other edit"})).unwrap();
+    let other = h.app.session.interaction_serial().unwrap();
+    let to = at + egui::vec2(20.0, 0.0);
+    pointer_event(&mut h, egui::Event::PointerMoved(to));
+    button(&mut h, to, false);
+    h.step();
+    assert_eq!(wheel_value(&h, "midtones"), before);
+    assert_eq!(h.app.session.interaction_serial(), Some(other));
 }
