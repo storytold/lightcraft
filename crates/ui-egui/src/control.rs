@@ -462,7 +462,8 @@ fn ui_set_refusal(app: &LightcraftApp, u: &crate::UiState, asked_for: &Value) ->
         return Some("ui.set: keep at least one Lab channel visible".to_string());
     }
     // while the overlay colour in use is not a preset it is the custom colour, so another one asked for here would be lost
-    // at the next preset pick (a preset-valued one is left out of the custom entry the same way)
+    // at the next preset pick (null and a preset-valued one are not refused: null clears it, and a preset-valued one is
+    // left out of the custom entry)
     if asked_for.get("maskOverlayCustomColor").is_some_and(|c| !c.is_null())
         && let Some(custom) = u.mask_overlay_custom_color
         && !crate::panels::masking::OVERLAY_COLORS.contains(&custom)
@@ -648,6 +649,8 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     if let Some(refused) = ui_set_refusal(app, &u, p) {
                         return err(refused);
                     }
+                    // a colour asked for alone keeps or replaces the custom one as the overlay command does
+                    u.settle_overlay_custom_color(&app.ui, p.get("maskOverlayCustomColor").is_some());
                     if let Err(error) = u.fold_legacy_scope_key(p) {
                         return err(error);
                     }

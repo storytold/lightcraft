@@ -1319,6 +1319,18 @@ impl UiState {
         self.mask_overlay_color = rgb;
     }
 
+    /// Settle the custom overlay colour of `self`, the state a `ui.set` merged over `before`, as
+    /// [`Self::set_overlay_color`] would have: the custom colour in use before is kept unless the request
+    /// gave one (`asked_custom`), and a colour in use that is not a preset is the custom colour.
+    pub(crate) fn settle_overlay_custom_color(&mut self, before: &UiState, asked_custom: bool) {
+        if !asked_custom {
+            self.mask_overlay_custom_color = before.overlay_custom_color();
+        }
+        if !crate::panels::masking::OVERLAY_COLORS.contains(&self.mask_overlay_color) {
+            self.mask_overlay_custom_color = Some(self.mask_overlay_color);
+        }
+    }
+
     /// The side panels, the Presets column and the filmstrip are all hidden.
     pub fn no_panel_shown(&self) -> bool {
         !self.left_panel && self.right == RightPanel::None && !self.presets && !self.filmstrip
