@@ -51,7 +51,9 @@ The export runs on a worker thread with a row in the activity stack ("Exporting 
 video, and the slide being rendered; ✕ or `activity.cancel {id: taskId}` stops it). Every output is written as
 `<file>.part` and renamed when complete, so a cancelled or failed export leaves nothing behind (for a JPEG sequence, all
 files are renamed at the end). A `<file>.part` already there is left alone, and `<file>.2.part` and so on is used
-instead; one that LightCraft left when it was closed during an export can be deleted. A photo that can't be rendered (its file gone or unreadable) is skipped
+instead; one that LightCraft left when it was closed during an export can be deleted. While a
+JPEG sequence is written, another JPEG export into the same folder is refused, also from another LightCraft program; the
+lock file `.lightcraft-export.lock` that is there meanwhile is removed at the end. A photo that can't be rendered (its file gone or unreadable) is skipped
 and named in the result's `warnings`; a full disk or an unwritable folder is an error. An original in the library is
 never overwritten (`check_write_target` before and after).
 

@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use lightcraft_catalog::PhotoId;
+use lightcraft_catalog::{PhotoId, safe_file};
 use lightcraft_codecs::video::{Av1Encoder, Container, VideoConfig, VideoWriter};
 use lightcraft_pipeline::{OutputDepth, OutputSpace};
 use lightcraft_raster::Rgba8;
@@ -365,20 +365,47 @@ pub type Progress<'a> = &'a dyn Fn(u64, u64, &str);
 
 const CANCELLED: &str = "Slideshow export cancelled";
 
-/// `name` as the start of a sequence's file names (`<name>-001.jpg`): 1–120 characters and at most
-/// 200 bytes in UTF-8 (so `<name>-0001.jpg.part` stays inside the 255 bytes most file systems
-/// allow), without path separators, a drive's colon or other characters a file name can't hold
-/// on some system. Print's JPEG files are named the same way.
-pub(crate) fn file_name_prefix(name: &str) -> Result<String, String> {
+/// `name` as the start of a sequence's file names (`<name>-001.jpg`): 1–120 characters, without
+/// path separators, a drive's colon or other characters a file name can't hold on some system.
+fn file_name_prefix(name: &str) -> Result<String, String> {
     let n = name.trim();
     if n.is_empty()
         || n.chars().count() > 120
-        || n.len() > 200
         || n.chars().any(|c| c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
     {
-        return Err(format!("`name` must be 1–120 characters (at most 200 bytes) without path separators or reserved characters, not {n:?}"));
+        return Err(format!("`name` must be 1–120 characters without path separators or reserved characters, not {n:?}"));
     }
     Ok(n.to_string())
+}
+
+/// The digits of a sequence of `count` files: `001`, more when there are more than 999.
+pub(crate) fn sequence_digits(count: usize) -> usize {
+    count.to_string().len().max(3)
+}
+
+/// Whether the names of a sequence of `count` files fit in `folder`, the longest being the staging
+/// name `<prefix>-001.jpg.part` (`.prev` is as long; `.2.part`, for when that one is taken, isn't counted). File systems count differently (ext4 bytes,
+/// APFS and NTFS UTF-16 units), so this one is asked: looking a too long name up fails as such.
+/// Nothing is made; for a folder that isn't there yet the nearest one above it is asked.
+pub(crate) fn sequence_fits(folder: &Path, prefix: &str, count: usize) -> bool {
+    let there = folder.ancestors().find(|p| p.is_dir()).unwrap_or(Path::new("."));
+    let longest = there.join(format!("{prefix}-{count:0digits$}.jpg.part", digits = sequence_digits(count)));
+    !std::fs::symlink_metadata(longest).is_err_and(|e| e.kind() == std::io::ErrorKind::InvalidFilename)
+}
+
+/// What the names of a sequence of up to `count` files in `folder` start with: `name`, or without
+/// one the folder's name when it can name them, else `fallback`. Print's JPEG files are named the
+/// same way.
+pub(crate) fn sequence_prefix(name: Option<&str>, folder: &Path, count: usize, fallback: &str) -> Result<String, String> {
+    let Some(name) = name else {
+        let own = folder.file_name().and_then(|n| file_name_prefix(&n.to_string_lossy()).ok());
+        return Ok(own.filter(|n| sequence_fits(folder, n, count)).unwrap_or_else(|| fallback.into()));
+    };
+    let prefix = file_name_prefix(name)?;
+    if !sequence_fits(folder, &prefix, count) {
+        return Err(format!("`name` is too long for a file name in {}: {prefix:?}", folder.display()));
+    }
+    Ok(prefix)
 }
 
 /// A file written under a staging name (`<path>.part`) and renamed over `path` when complete;
@@ -435,32 +462,124 @@ impl Drop for PartFile {
     }
 }
 
-/// Folders a JPEG export (print's or a slideshow's) is writing into, in this process. Two exports
-/// writing one folder at once would take each other's `.prev` files (#4676 review),
-/// so the second is refused until the first has named its files or put the folder back.
+/// Folders a JPEG export (print's or a slideshow's) is writing into, in this process: what keeps
+/// two of its exports apart where the file system has no locks ([`FolderLock`]).
 static WRITING: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
-/// A folder one export holds ([`claim_folder`]) until it is dropped.
-pub(crate) struct FolderClaim(PathBuf);
+/// The file whose lock says that an export is writing into its folder. It is removed when the export
+/// ends; one that a crash left is not locked and doesn't count.
+const EXPORT_LOCK: &str = ".lightcraft-export.lock";
+/// How often [`FolderLock::take`] tries again when the file is removed while it is being locked.
+const LOCK_TRIES: u32 = 20;
 
-/// Holds `folder` (made if it isn't there) for one export, before its first file is staged; another
-/// export in this process holding it refuses this one. Hold the claim until the files have their
-/// names or the export has failed: declared before the staged files, it is dropped after them.
+/// An OS lock on [`EXPORT_LOCK`] in a folder, which also keeps the exports of other processes out
+/// (the app and `lightcraft-cli`, #4676 review). The system lets go of it when the process ends.
+pub(crate) struct FolderLock {
+    path: PathBuf,
+    file: std::fs::File,
+}
+
+impl FolderLock {
+    /// `None` on a file system without locks, as a library there opens unlocked too.
+    pub(crate) fn take(folder: &Path) -> Result<Option<FolderLock>, String> {
+        let path = folder.join(EXPORT_LOCK);
+        for attempt in 1..=LOCK_TRIES {
+            let (file, made) = match FolderLock::open(&path) {
+                Ok(opened) => opened,
+                Err(e) if attempt == LOCK_TRIES || e.kind() == std::io::ErrorKind::InvalidInput => {
+                    let left = if std::fs::symlink_metadata(&path).is_ok() { "; if no export is running, delete it" } else { "" };
+                    return Err(format!("{}: {e}{left}", path.display()));
+                }
+                // another export is removing it at this moment
+                Err(_) => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                }
+            };
+            match file.try_lock() {
+                // The export that had it may have removed it after it was opened here, and a third may
+                // hold a new one by now: only the file at the name counts.
+                Ok(()) if safe_file::names_handle(&path, &file) => return Ok(Some(FolderLock { path, file })),
+                // (a share that gives files no identity can't tell; the lock is good there all the same)
+                Ok(()) if attempt == LOCK_TRIES && safe_file::same_file_identity(&path, &path).is_none() => {
+                    return Ok(Some(FolderLock { path, file }));
+                }
+                Ok(()) => {
+                    let _ = file.unlock();
+                }
+                Err(std::fs::TryLockError::WouldBlock) => return Err(folder_in_use(folder)),
+                Err(std::fs::TryLockError::Error(e)) => {
+                    log::warn!("{}: can't lock ({e}); exporting without protection against another program's export", path.display());
+                    if made {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                    return Ok(None);
+                }
+            }
+        }
+        // removed by one export after another each time it was locked here
+        Err(folder_in_use(folder))
+    }
+
+    /// The lock file at `path`, and whether this made it; never through a link. One that another
+    /// user's export left in a shared folder may only be readable, which is enough to lock it.
+    fn open(path: &Path) -> std::io::Result<(std::fs::File, bool)> {
+        match safe_file::open_or_create_regular(path, std::fs::OpenOptions::new().read(true).write(true)) {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                safe_file::open_regular(path, std::fs::OpenOptions::new().read(true))?.map(|f| (f, false)).ok_or(e)
+            }
+            opened => opened,
+        }
+    }
+}
+
+impl Drop for FolderLock {
+    fn drop(&mut self) {
+        // removed while it is still locked: whoever opened it before sees that it is gone
+        if safe_file::names_handle(&self.path, &self.file) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+        // not left to closing it: a process being spawned can hold a copy of the handle (#680)
+        let _ = self.file.unlock();
+    }
+}
+
+fn folder_in_use(folder: &Path) -> String {
+    format!("{}: another export is writing JPEG files into this folder; try again when it has finished", folder.display())
+}
+
+/// A folder one export holds ([`claim_folder`]) until it is dropped.
+pub(crate) struct FolderClaim {
+    key: PathBuf,
+    lock: Option<FolderLock>,
+}
+
+/// Holds `folder` (made if it isn't there) for one export, before its first file is staged. Two
+/// exports writing one folder at once would take each other's `.prev` files (#4676 review), so
+/// another one is refused meanwhile, in this process or another. Hold the claim until the files have
+/// their names or the export has failed: declared before the staged files, it is dropped after them.
 pub(crate) fn claim_folder(folder: &Path) -> Result<FolderClaim, String> {
     std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
     // one folder however it is spelt (`a/./b`, a link to it)
     let key = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
-    let mut held = WRITING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if held.contains(&key) {
-        return Err(format!("{}: another export is writing JPEG files into this folder; try again when it has finished", folder.display()));
+    {
+        let mut held = WRITING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if held.contains(&key) {
+            return Err(folder_in_use(folder));
+        }
+        held.push(key.clone());
     }
-    held.push(key.clone());
-    Ok(FolderClaim(key))
+    // (from here on a failure lets the folder go again)
+    let mut claim = FolderClaim { key, lock: None };
+    claim.lock = FolderLock::take(folder)?;
+    Ok(claim)
 }
 
 impl Drop for FolderClaim {
     fn drop(&mut self) {
-        WRITING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|p| p != &self.0);
+        // first, or this process's next export could still find it locked
+        self.lock = None;
+        WRITING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|p| p != &self.key);
     }
 }
 
@@ -691,14 +810,8 @@ impl Prepared {
 
     fn run_jpeg(mut self, progress: Progress, cancel: &AtomicBool) -> Result<Outcome, String> {
         let dir = PathBuf::from(&self.request.path);
-        let prefix = self
-            .request
-            .name
-            .clone()
-            // the folder's name when it can name files, as print's JPEG files do
-            .or_else(|| dir.file_name().and_then(|n| file_name_prefix(&n.to_string_lossy()).ok()))
-            .unwrap_or_else(|| "Slideshow".into());
-        let digits = self.slides.len().to_string().len().max(3);
+        let prefix = sequence_prefix(self.request.name.as_deref(), &dir, self.slides.len(), "Slideshow")?;
+        let digits = sequence_digits(self.slides.len());
         let (w, h) = (self.width, self.height);
         let total = self.slides.len() as u64;
         let mut warnings = std::mem::take(&mut self.warnings);

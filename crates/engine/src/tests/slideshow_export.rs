@@ -173,11 +173,42 @@ fn jpeg_sequence_is_numbered_in_a_folder() {
     let r = export(&mut s, json!({"format": "jpeg", "path": out, "size": 64, "name": "Slide", "ids": [ids[0]]}));
     assert_eq!(r["files"][0].as_str().unwrap(), Path::new(&out).join("Slide-001.jpg").to_string_lossy());
     assert_eq!(r["warnings"], json!([]));
-    // a folder whose name can't name files (too long once `-001.jpg.part` is added) gives
-    // "Slideshow", as print's JPEG files give "Print"
-    let long = dir.path(&"é".repeat(101));
+    // 101 two-byte characters fit a file name with `-001.jpg.part` added, from the folder or given
+    // (#4676 review)
+    let wide = "é".repeat(101);
+    for (folder, name) in [(wide.as_str(), None), ("Wide", Some(wide.as_str()))] {
+        let out = dir.path(folder);
+        let r = export(&mut s, json!({"format": "jpeg", "path": out, "size": 64, "name": name, "ids": [ids[0]]}));
+        assert_eq!(r["files"][0].as_str().unwrap(), Path::new(&out).join(format!("{wide}-001.jpg")).to_string_lossy());
+    }
+    // a folder whose name is too long to name files gives "Slideshow", as print's give "Print"
+    let long = dir.path(&"x".repeat(121));
     let r = export(&mut s, json!({"format": "jpeg", "path": long, "size": 64, "ids": [ids[0]]}));
     assert_eq!(r["files"][0].as_str().unwrap(), Path::new(&long).join("Slideshow-001.jpg").to_string_lossy());
+}
+
+/// The file system says whether a sequence's longest name fits (#4676 review), for a folder that
+/// isn't there yet too, and nothing is made to find out.
+#[test]
+fn a_sequence_name_is_checked_against_the_file_system() {
+    use crate::slideshow_export::{sequence_fits, sequence_prefix};
+    let dir = Scratch::new("jpeg-fits");
+    for folder in [dir.path(""), dir.path("not/there")] {
+        let folder = Path::new(&folder);
+        // `-001.jpg.part` is 13 characters, `-10000.jpg.part` 15
+        assert!(sequence_fits(folder, &"x".repeat(242), 999));
+        assert!(!sequence_fits(folder, &"x".repeat(243), 999));
+        assert!(!sequence_fits(folder, &"x".repeat(242), 10_000));
+        // three bytes a character: 259 bytes in all where a name is 255 bytes
+        #[cfg(target_os = "linux")]
+        {
+            let e = sequence_prefix(Some(&"界".repeat(82)), folder, 1, "Slideshow").unwrap_err();
+            assert!(e.contains("too long for a file name"), "{e}");
+            assert_eq!(sequence_prefix(None, &folder.join("界".repeat(82)), 1, "Slideshow").unwrap(), "Slideshow");
+        }
+        assert_eq!(sequence_prefix(Some(&"界".repeat(80)), folder, 1, "Slideshow").unwrap(), "界".repeat(80));
+    }
+    assert!(dir.files("").is_empty());
 }
 
 /// A slideshow's JPEG files and a print's never write one folder at once (#4676 review): while a
@@ -190,7 +221,7 @@ fn a_jpeg_sequence_waits_for_a_print_into_the_same_folder() {
     let held = crate::slideshow_export::claim_folder(Path::new(&out)).unwrap();
     let e = s.execute("slideshow.export", &json!({"format": "jpeg", "path": out, "size": 64, "ids": ids, "wait": true})).unwrap_err();
     assert!(e.to_string().contains("another export is writing JPEG files"), "{e}");
-    assert!(dir.files("Trip").is_empty(), "nothing written");
+    assert_eq!(dir.files("Trip"), vec![".lightcraft-export.lock"], "nothing written");
     drop(held);
     export(&mut s, json!({"format": "jpeg", "path": out, "size": 64, "ids": ids}));
     assert_eq!(dir.files("Trip"), vec!["Trip-001.jpg"]);

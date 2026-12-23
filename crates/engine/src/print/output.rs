@@ -11,7 +11,7 @@ use super::{MAX_JOB_PAGES, PageRaster, PrintJob};
 use crate::originals::OriginalGuard;
 use crate::print_color::PrintColorJob;
 use crate::print_pdf::ImageData;
-use crate::slideshow_export::{FileOps, PartFile, claim_folder, commit_all, file_name_prefix};
+use crate::slideshow_export::{FileOps, PartFile, claim_folder, commit_all, sequence_digits, sequence_prefix};
 use lightcraft_color::transfer::encode_srgb8;
 use lightcraft_color::{REC2020, SRGB};
 use lightcraft_pipeline::OutputSpace;
@@ -77,10 +77,7 @@ pub fn write(pages: &[PageRaster], job: &PrintJob, title: &str) -> Result<Vec<u8
 /// The name of a print's JPEG files (`<name>-001.jpg`…): `name`, else the folder's own name when it
 /// can name files, else "Print". `name` follows the slideshow's rule for its JPEG files.
 pub fn jpeg_name(name: Option<&str>, folder: &str) -> Result<String, String> {
-    match name {
-        Some(n) => file_name_prefix(n),
-        None => Ok(Path::new(folder).file_name().and_then(|n| file_name_prefix(&n.to_string_lossy()).ok()).unwrap_or_else(|| "Print".into())),
-    }
+    sequence_prefix(name, Path::new(folder), MAX_JOB_PAGES, "Print")
 }
 
 /// `quality` for one print to JPEG files: a whole number from 1 to 100, or none (null or absent)
@@ -127,6 +124,19 @@ pub fn write_jpegs(
     guard: &OriginalGuard,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<WrittenJpegs, String> {
+    write_jpegs_by(pages, job, folder, name, guard, cancelled, &FileOps::REAL)
+}
+
+/// [`write_jpegs`] through `ops`, which a test can stop half way.
+fn write_jpegs_by(
+    pages: &[PageRaster],
+    job: &PrintJob,
+    folder: &Path,
+    name: &str,
+    guard: &OriginalGuard,
+    cancelled: &dyn Fn() -> bool,
+    ops: &FileOps,
+) -> Result<WrittenJpegs, String> {
     if pages.is_empty() {
         return Err("nothing to print".into());
     }
@@ -135,7 +145,7 @@ pub fn write_jpegs(
     }
     let color = PrintColorJob::new(&job.color)?;
     color.jpeg_ready()?;
-    let digits = pages.len().to_string().len().max(3);
+    let digits = sequence_digits(pages.len());
     // the folder is this print's until its files have their names (dropped after `parts`)
     let _claim = claim_folder(folder)?;
     let mut parts = Vec::with_capacity(pages.len());
@@ -157,7 +167,7 @@ pub fn write_jpegs(
         return Err("Print cancelled".into());
     }
     let files = parts.iter().map(|p| p.target.to_string_lossy().into_owned()).collect();
-    let warnings = commit_all(parts, guard, &FileOps::REAL)?;
+    let warnings = commit_all(parts, guard, ops)?;
     Ok(WrittenJpegs { files, bytes, warnings })
 }
 
@@ -272,12 +282,15 @@ mod tests {
         assert!(write_jpegs(&[], &job, &again, "Proofs", &guard, &|| false).is_err());
         // a name is a plain file name: no path, drive or reserved character; a folder whose name
         // can't name files gives "Print"
-        // 101 characters, but 202 bytes: `<name>-0001.jpg.part` would pass 255 bytes
-        let long = "é".repeat(101);
+        let long = "é".repeat(121);
         for bad in ["a/b", "a\\b", "D:lab", "", "x\u{0}y", long.as_str()] {
             assert!(jpeg_name(Some(bad), "/tmp/out").is_err(), "{bad:?}");
         }
         assert_eq!(jpeg_name(Some(" Lab order "), "/tmp/out").unwrap(), "Lab order");
+        // 240 bytes: `<name>-001.jpg.part` still fits (#4676 review), given or from the folder
+        let wide = "é".repeat(120);
+        assert_eq!(jpeg_name(Some(&wide), "/tmp/out").unwrap(), wide);
+        assert_eq!(jpeg_name(None, &format!("/tmp/{wide}")).unwrap(), wide);
         // a prefix only starts file names: ".." gives "..-001.jpg" in the folder, not its parent
         assert_eq!(jpeg_name(Some(".."), "/tmp/out").unwrap(), "..");
         assert_eq!(jpeg_name(None, "/tmp/Proofs").unwrap(), "Proofs");
@@ -439,12 +452,150 @@ mod tests {
             let err = write_jpegs(&pages, &job, &spelt, "Proofs", &guard, &|| false).unwrap_err();
             assert!(err.contains("another export is writing JPEG files"), "{err}");
         }
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "nothing staged");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing staged beside the lock");
         drop(held);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "the lock's file goes with it");
         assert_eq!(write_jpegs(&pages, &job, &dir, "Proofs", &guard, &|| false).unwrap().files.len(), 1);
         // a failed or cancelled print lets the folder go too
         assert!(write_jpegs(&pages, &job, &dir, "Proofs", &guard, &|| true).is_err());
         drop(claim_folder(&dir).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The same between two processes (#4676 review), the app and `lightcraft-cli` say, both printing
+    /// the page `Proofs-001.jpg`: the other one is stopped where the old page waits at `.prev` and the
+    /// new one has no name yet. A print here is refused and takes nothing. When that process has
+    /// finished, or was killed, the folder is free again.
+    #[test]
+    fn a_folder_another_process_is_writing_is_refused() {
+        let dir = std::env::temp_dir().join(format!("lc-print-jpeg-two-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let out = dir.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let (page, prev, part) = (out.join("Proofs-001.jpg"), out.join("Proofs-001.jpg.prev"), out.join("Proofs-001.jpg.part"));
+        std::fs::write(&page, b"the old page").unwrap();
+        let pages = [raster(40, 30, [255, 255, 255])];
+        let print = || write_jpegs(&pages, &PrintJob::default(), &out, "Proofs", &OriginalGuard::default(), &|| false);
+        let names = || {
+            let mut n: Vec<_> = std::fs::read_dir(&out).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            n.sort();
+            n
+        };
+        for killed in [true, false] {
+            for signal in ["naming", "go"] {
+                let _ = std::fs::remove_file(dir.join(signal));
+            }
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "print::output::tests::printing_child", "--ignored", "--test-threads=1"])
+                .env("LC_PRINT_JPEG_CHILD_DIR", &dir)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while !dir.join("naming").exists() {
+                assert!(child.try_wait().unwrap().is_none(), "the child exited before it named its page");
+                assert!(std::time::Instant::now() < deadline, "the child never got to naming its page");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let here = print();
+            let meanwhile = names();
+            if killed {
+                child.kill().unwrap();
+            } else {
+                std::fs::write(dir.join("go"), b"").unwrap();
+            }
+            let status = child.wait().unwrap();
+            assert!(here.as_ref().is_err_and(|e| e.contains("another export is writing JPEG files")), "{here:?}");
+            assert_eq!(meanwhile, [".lightcraft-export.lock", "Proofs-001.jpg.part", "Proofs-001.jpg.prev"], "nothing of the other's is taken");
+            assert_eq!(status.success(), !killed);
+            if killed {
+                // the lock is free, and the old page the crash left at `.prev` is still not written over
+                let e = print().unwrap_err();
+                assert!(e.contains("is in the way"), "{e}");
+                assert_eq!(std::fs::read(&prev).unwrap(), b"the old page");
+                std::fs::rename(&prev, &page).unwrap();
+                std::fs::remove_file(&part).unwrap();
+                assert_eq!(names(), ["Proofs-001.jpg"], "the crashed export's lock file is gone too");
+            } else {
+                assert!(std::fs::read(&page).unwrap().starts_with(&[0xff, 0xd8]), "the other process's page");
+                print().unwrap();
+                assert_eq!(names(), ["Proofs-001.jpg"]);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Run by [`a_folder_another_process_is_writing_is_refused`] in a child process: a print that
+    /// stops before its page takes its name, says so, and goes on once told to.
+    #[test]
+    #[ignore = "helper process"]
+    fn printing_child() {
+        let Some(dir) = std::env::var_os("LC_PRINT_JPEG_CHILD_DIR").map(std::path::PathBuf::from) else { return };
+        let rename = |from: &Path, to: &Path| {
+            if from.extension().is_some_and(|e| e == "part") {
+                std::fs::write(dir.join("naming"), b"")?;
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                while !dir.join("go").exists() {
+                    assert!(std::time::Instant::now() < deadline, "never told to go on");
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+            std::fs::rename(from, to)
+        };
+        let ops = FileOps { rename: &rename, ..FileOps::REAL };
+        let pages = [raster(40, 30, [0, 0, 0])];
+        write_jpegs_by(&pages, &PrintJob::default(), &dir.join("out"), "Proofs", &OriginalGuard::default(), &|| false, &ops).unwrap();
+    }
+
+    /// A lock file another user's export left in a shared folder can only be read: it is locked all
+    /// the same, and while it is held a print is refused as usual.
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_file_that_is_only_readable_still_locks() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("lc-print-jpeg-readonly-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock = dir.join(".lightcraft-export.lock");
+        std::fs::write(&lock, b"").unwrap();
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let print = || write_jpegs(&[raster(40, 30, [255, 255, 255])], &PrintJob::default(), &dir, "Proofs", &OriginalGuard::default(), &|| false);
+        let other = std::fs::File::open(&lock).unwrap();
+        other.try_lock().unwrap();
+        let e = print().unwrap_err();
+        assert!(e.contains("another export is writing JPEG files"), "{e}");
+        other.unlock().unwrap();
+        assert_eq!(print().unwrap().files.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Only the lock of the file at the name counts: threads that take and drop the claim as fast as
+    /// they can, past this process's own list, never hold it two at a time, and no file is left.
+    #[test]
+    fn the_folder_lock_is_never_held_twice() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let dir = std::env::temp_dir().join(format!("lc-print-jpeg-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (holders, taken) = (AtomicU32::new(0), AtomicU32::new(0));
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..500 {
+                        if let Ok(lock) = crate::slideshow_export::FolderLock::take(&dir) {
+                            assert!(lock.is_some(), "the temp folder has locks");
+                            assert_eq!(holders.fetch_add(1, Ordering::SeqCst), 0, "held twice");
+                            taken.fetch_add(1, Ordering::SeqCst);
+                            std::thread::sleep(std::time::Duration::from_micros(50));
+                            holders.fetch_sub(1, Ordering::SeqCst);
+                        }
+                    }
+                });
+            }
+        });
+        assert!(taken.load(Ordering::SeqCst) > 0);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
