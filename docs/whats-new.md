@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Recent Keywords keep their numbers after a restart
+- Adding a keyword with Alt+1…9 (⌥1…9 on macOS) from Recent Keywords left it under the same number until LightCraft
+  was closed, but the saved list had it moved to number 1. Quitting soon after and starting again could find the
+  keywords under different numbers than before. Now Recent Keywords come back in the order they were left in.
+
 ### Preview a Color Mixer band's range
 - Hold **Alt** (**Option** on a Mac) while dragging a **Hue**, **Saturation** or **Luminance** slider to see the
   selected colours against grey. The preview and histogram leave out that band's edits until you release Alt.
