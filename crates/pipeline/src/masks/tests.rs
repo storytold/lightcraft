@@ -707,7 +707,7 @@ fn many_far_flung_strokes_share_one_dab_budget() {
     let strokes = vec![s; 1000];
     let t = std::time::Instant::now();
     let mut out = Plane::new(w, h);
-    rasterize_brush(&strokes, &frame(w, h), w, h, &Rgb32f::new(w, h), &Plane::new(w, h), &mut out);
+    assert!(rasterize_brush(&strokes, &frame(w, h), None, &mut out).is_some());
     assert!(t.elapsed().as_secs() < 30, "took {:?}", t.elapsed());
     assert!(out.data.iter().any(|&v| v > 0.0), "the strokes crossing the photo still paint it");
 }
@@ -739,6 +739,108 @@ fn a_brush_mask_that_exactly_fills_the_budget_is_not_over_it() {
     let k = MAX_STROKE_DABS / m;
     assert!(!brush_over_budget(&vec![s.clone(); k], &frame(w, h), w, h), "{k} strokes of {m} dabs fill the budget exactly");
     assert!(brush_over_budget(&vec![s; k + 1], &frame(w, h), w, h), "one more stroke is over it");
+}
+
+#[test]
+fn the_evaluated_mask_count_is_bounded_by_the_alpha_plane_memory() {
+    let fr = |w: f64, h: f64| Frame::new(w as usize, h as usize, &Default::default(), true);
+    // a 24 MP render keeps a couple of dozen planes, a 100 MP one fewer, and a huge one a single plane
+    let n = max_masks(&fr(6000.0, 4000.0), 6000, 4000);
+    assert!(n >= 16 && n as u64 * 6000 * 4000 * 4 <= MAX_ALPHA_BYTES);
+    let n = max_masks(&fr(10_000.0, 10_000.0), 10_000, 10_000);
+    assert!(n >= 1 && n as u64 * 10_000 * 10_000 * 4 <= MAX_ALPHA_BYTES);
+    assert_eq!(max_masks(&fr(20_000.0, 20_000.0), 20_000, 20_000), 1);
+    assert_eq!(max_masks(&fr(30_000.0, 30_000.0), 30_000, 30_000), 1);
+    assert!(max_masks(&fr(1.0, 1.0), 1, 1) >= 1000);
+    assert!(max_masks(&fr(1.0, 1.0), 0, 0) >= 1);
+}
+
+#[test]
+fn a_window_applies_the_same_masks_as_the_full_frame() {
+    let f = Frame::new(6000, 4000, &Default::default(), true);
+    let full = max_masks(&f, 6000, 4000);
+    let win = f.window(6000, 4000, crate::PixelWindow { x: 0, y: 0, w: 600, h: 400 });
+    assert_eq!(max_masks(&win, 600, 400), full);
+}
+
+#[test]
+fn a_preview_applies_the_same_masks_as_the_full_export() {
+    let f = Frame::new(6000, 4000, &Default::default(), true);
+    let export = max_masks(&f, 6000, 4000);
+    // downscaled preview of the full-resolution source
+    assert_eq!(max_masks(&f, 1600, 1067), export);
+    // proxy whose rounded aspect differs from the original (2560x1707 vs 5016x3344: 32 vs 31 if rounded)
+    let orig = Frame::new(5016, 3344, &Default::default(), true);
+    let orig_cap = max_masks(&orig, 5016, 3344);
+    let proxy = crate::frame_for(
+        &Rgb32f::new(2560, 1707),
+        &crate::SourceInfo { native_long: Some(5016), native_size: Some((5016, 3344)), ..Default::default() },
+        &Default::default(),
+        true,
+    );
+    assert_eq!(max_masks(&proxy, 2560, 1707), orig_cap);
+    // fallback when a caller only supplies native_long
+    let proxy_long =
+        crate::frame_for(&Rgb32f::new(1600, 1067), &crate::SourceInfo { native_long: Some(6000), ..Default::default() }, &Default::default(), true);
+    assert_eq!(max_masks(&proxy_long, 1600, 1067), export);
+    // an upscaled render still obeys the alpha-plane memory budget
+    let upscaled = max_masks(&f, 12_000, 8000);
+    assert!(upscaled < export && upscaled as u64 * 12_000 * 8000 * 4 <= MAX_ALPHA_BYTES);
+}
+
+#[test]
+fn evaluate_caps_visible_masks_at_max_masks() {
+    let win = Frame::new(13_000, 13_000, &Default::default(), true).window(13_000, 13_000, crate::PixelWindow { x: 0, y: 0, w: 4, h: 4 });
+    let shape = MaskShape::Linear { start: Point::new(0.0, 0.0), end: Point::new(1.0, 0.0) };
+    let mut masks = vec![
+        Mask {
+            id: 100,
+            visible: false,
+            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: shape.clone() }],
+            ..Default::default()
+        },
+        Mask { id: 101, visible: true, components: Vec::new(), ..Default::default() },
+    ];
+    for id in 1..=20u32 {
+        masks.push(Mask {
+            id,
+            visible: true,
+            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: shape.clone() }],
+            ..Default::default()
+        });
+    }
+    let img = Rgb32f::new(4, 4);
+    let log_l = Plane::new(4, 4);
+    let out = evaluate(&masks, &win, 4, 4, &img, &log_l, 0.0, None);
+    let ids: Vec<u32> = out.iter().map(|e| e.id).collect();
+    // three 13,000 x 13,000 planes fit the budget, a fourth does not
+    assert_eq!(ids, vec![1, 2, 3]);
+}
+
+/// The render's mask evaluation through the alpha cache keeps to the same budget as [`evaluate`]:
+/// it evaluates, and the cache then holds, only the first [`max_masks`] masks.
+#[test]
+fn evaluate_cached_caps_visible_masks_at_max_masks() {
+    let win = Frame::new(13_000, 13_000, &Default::default(), true).window(13_000, 13_000, crate::PixelWindow { x: 0, y: 0, w: 4, h: 4 });
+    let shape = MaskShape::Linear { start: Point::new(0.0, 0.0), end: Point::new(1.0, 0.0) };
+    let masks: Vec<Mask> = (1..=20u32)
+        .map(|id| Mask {
+            id,
+            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: shape.clone() }],
+            ..Default::default()
+        })
+        .collect();
+    let (img, log_l) = (Rgb32f::new(4, 4), Plane::new(4, 4));
+    let want: Vec<u32> = evaluate(&masks, &win, 4, 4, &img, &log_l, 0.0, None).iter().map(|e| e.id).collect();
+    assert!(want.len() < masks.len(), "the budget must cut this list");
+    let mut cache = AlphaCache::default();
+    let keys = AlphaKeys { geo: 1, image: 2 };
+    // a cold cache, then a warm one
+    for _ in 0..2 {
+        let out = evaluate_cached(&masks, &win, (&img, &log_l), 0.0, None, keys, &mut cache);
+        assert_eq!(out.iter().map(|e| e.id).collect::<Vec<_>>(), want);
+        assert_eq!(cache.len(), want.len());
+    }
 }
 
 #[test]
@@ -855,6 +957,49 @@ fn an_auto_mask_stroke_keeps_v9_accumulation() {
     assert_eq!(paint(Process::V16).data, paint(Process::V15).data);
 }
 
+#[test]
+fn local_auto_mask_keeps_the_full_frame_filter_fringe_when_painting_and_erasing() {
+    let (w, h) = (157, 113);
+    let f = frame(w, h);
+    let img = Rgb32f::from_fn(w, h, |x, y| {
+        let l = 0.1 + (y % 9) as f32 * 0.002;
+        if x % 23 < 12 { [l, l, l * 1.1] } else { [l * 1.2, l, l] }
+    });
+    let guide = img.map(crate::local::log_lum);
+    for (points, erase) in [
+        (vec![Point::new(0.57, 0.39)], false),
+        (vec![Point::new(0.01, 0.98)], true),
+        ((0..9).map(|i| Point::new(if i % 2 == 0 { 0.43 } else { 0.61 }, 0.39)).collect(), false),
+    ] {
+        let dense = points.len() > 1;
+        let stroke = BrushStroke { points, size: 0.065, feather: 30.0, auto_mask: true, erase, ..Default::default() };
+        let bd = brush_dabs(&stroke, &f, w, h);
+        if dense {
+            let (left, top, right, bottom) = stroke_bounds(&bd, w, h);
+            assert!(bd.dabs.len() as f64 * bd.r * bd.r > ((right - left) * (bottom - top)) as f64);
+        }
+        let raw = Plane::from_fn(w, h, |x, y| {
+            let pixel = Point::new(x as f64 + 0.5, y as f64 + 0.5);
+            bd.dabs.iter().enumerate().fold(0.0, |alpha, (k, &centre)| {
+                let reference = dab_pixel(centre, w, h);
+                let (r, hard, flow) = bd.dab(k);
+                let sim = auto_similarity(guide.get(x, y), chromaticity(img.get(x, y)), guide.data[reference], chromaticity(img.data[reference]));
+                accumulate(alpha, dab_alpha(pixel.dist(centre), r, hard) * sim, flow, bd.density)
+            })
+        });
+        let (sigma, eps) = auto_refine(bd.r);
+        let refined = guided_cross(&guide, &raw, sigma, eps);
+        let mut actual = Plane::filled(w, h, if erase { 1.0 } else { 0.0 });
+        assert!(rasterize_brush(&[stroke], &f, Some((&img, &guide)), &mut actual).is_some());
+        for ((&paint, q), a) in raw.data.iter().zip(refined.data).zip(actual.data) {
+            let coverage = paint.max(q);
+            let expected = if erase { 1.0 - coverage } else { coverage };
+            // Cropping changes where the Gaussian running sums start.
+            assert!((a - expected).abs() < 5e-5, "dense={dense}, erase={erase}: {a} versus {expected}");
+        }
+    }
+}
+
 /// Process V16's edge plane covers only the stroke's bounds: a stroke across the corner of the
 /// frame and one in the middle paint as a full-frame plane would (nothing outside the bounds).
 #[test]
@@ -898,4 +1043,83 @@ fn a_saved_process_keeps_its_brush_look() {
         }
         assert_ne!(by_stroke.data, per_radius.data, "V16 feathers the stroke (Flow {flow}, Feather {feather})");
     }
+}
+
+/// The alpha cache's key changes with everything an alpha is evaluated from (a stale key would
+/// put a stale mask on screen), and not with the mask's other sliders.
+#[test]
+fn alpha_keys_change_with_every_input_of_the_alpha() {
+    let keys = AlphaKeys { geo: 1, image: 2 };
+    let comp = |shape| MaskComponent { name: None, op: MaskOp::Add, invert: false, shape };
+    let one = |shape| Mask { components: vec![comp(shape)], ..Default::default() };
+    let radial = one(MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 0.3, ry: 0.2, angle: 0.0, feather: 50.0, invert: false });
+    let lum = one(MaskShape::LuminanceRange { lo: 0.3, hi: 0.7, lo_feather: 0.1, hi_feather: 0.1 });
+    let key = |m: &Mask| alpha_key(m, keys, 0.0);
+    // a stored segmentation of the same size with other logits
+    let object = |v: f32| {
+        let seg = Some(SegMask::from_logits(4, &[v; 16]));
+        one(MaskShape::Object { hint: vec![Point::new(0.5, 0.5)], exclude: vec![], seg, detail: vec![], edge: 0.0 })
+    };
+    assert_ne!(key(&object(4.0)), key(&object(-4.0)));
+    // a stored segmentation follows the photo's edges (#3272): it reads the image, not the exposure
+    let seg = Some(SegMask::from_logits(4, &[4.0; 16]));
+    let prompt = one(MaskShape::Prompt { text: "sky".into(), seg, detail: vec![], edge: 0.0 });
+    for m in [&object(4.0), &prompt] {
+        assert_ne!(alpha_key(m, AlphaKeys { image: 4, ..keys }, 0.0), key(m), "{:?}", m.components[0].shape);
+        assert_eq!(alpha_key(m, keys, 1.0), key(m));
+    }
+    let empty = one(MaskShape::Prompt { text: "sky".into(), seg: None, detail: vec![], edge: 0.0 });
+    assert_eq!(alpha_key(&empty, AlphaKeys { image: 4, ..keys }, 0.0), key(&empty), "nothing computed yet reads nothing");
+    let edits: [fn(&mut Mask); 8] = [
+        |m| m.refine = 10.0,
+        // (#3550: under a warp, the same coordinates on the photo and on the corrected frame differ)
+        |m| m.on_photo = !m.on_photo,
+        |m| m.invert = true,
+        |m| m.adjust.amount = 50.0,
+        |m| m.components[0].invert = true,
+        |m| m.components[0].op = MaskOp::Intersect,
+        |m| {
+            if let MaskShape::Radial { feather, .. } = &mut m.components[0].shape {
+                *feather = 50.5;
+            }
+        },
+        |m| {
+            let shape = MaskShape::Linear { start: Point::new(0.0, 0.0), end: Point::new(0.0, 1.0) };
+            m.components.push(MaskComponent { name: None, op: MaskOp::Subtract, invert: false, shape });
+        },
+    ];
+    for (i, edit) in edits.iter().enumerate() {
+        let mut m = radial.clone();
+        edit(&mut m);
+        assert_ne!(key(&m), key(&radial), "edit {i}");
+    }
+    let mut m = radial.clone();
+    (m.id, m.name, m.adjust.exposure, m.adjust.clarity) = (9, "Renamed".into(), 1.0, 30.0);
+    // (a component's name: `evaluate_one` never reads it)
+    m.components[0].name = Some("Renamed component".into());
+    assert_eq!(key(&m), key(&radial));
+    // the frame for every mask; the image and the exposure for the masks that read them
+    let (other_geo, other_image) = (AlphaKeys { geo: 3, ..keys }, AlphaKeys { image: 4, ..keys });
+    let refined = Mask { refine: 40.0, ..radial.clone() };
+    for m in [&radial, &lum, &refined] {
+        assert_ne!(alpha_key(m, other_geo, 0.0), key(m));
+    }
+    assert_eq!((alpha_key(&radial, other_image, 0.0), alpha_key(&radial, keys, 1.0)), (key(&radial), key(&radial)));
+    assert_ne!(alpha_key(&lum, other_image, 0.0), key(&lum));
+    assert_ne!(alpha_key(&lum, keys, 1.0), key(&lum));
+    assert_ne!(alpha_key(&refined, other_image, 0.0), key(&refined));
+    assert_eq!(alpha_key(&refined, keys, 1.0), key(&refined));
+}
+
+/// Alphas are only handed back to a render with the segmentation mattes they were evaluated
+/// with (another photo's mattes, or none, start empty).
+#[test]
+fn alpha_cache_is_tied_to_the_mattes() {
+    let (a, b) = (Arc::new(Mattes::default()), Arc::new(Mattes::default()));
+    let mut c = AlphaCache::<Plane>::default();
+    c.keep(Some(&a), vec![(1, Arc::new(Plane::new(2, 2)))]);
+    assert!(c.clone().take(Some(&b)).is_empty());
+    assert!(c.clone().take(None).is_empty());
+    assert_eq!(c.take(Some(&a)).len(), 1);
+    assert!(c.is_empty());
 }

@@ -4,6 +4,7 @@
 
 use std::{cell::Cell, rc::Rc, time::Duration};
 
+use craft::ui::runtime::overlay::{OpenFilter, any_open};
 use egui::epaint::Shape;
 use egui::{Color32, Rect};
 use lightcraft_catalog::{ColorLabel, PhotoId};
@@ -138,6 +139,25 @@ fn a_failed_thumbnail_shows_a_mark_that_explains_itself_in_the_grid_and_the_film
     assert!(hover_says(&mut h, &film_mark, says), "{:?}", h.painted_text());
 }
 
+/// A failed filmstrip thumbnail has no picture, so its accessible name says why after the photo's name as the grid
+/// says it (the painted `!` is no node of the cell's).
+#[test]
+fn a_failed_filmstrip_thumbnail_tells_screen_readers_why_it_has_no_picture() {
+    let mut h = demo();
+    h.view.ctx.enable_accesskit();
+    h.app.renderer.set_offload(Box::new(RenderGate::failing(Rc::new(Cell::new(true)), |s| matches!(s, Slot::Thumb(_)))));
+    let id = first_photos(&mut h, 1)[0];
+    h.request("ui.set", json!({"view": "detail"}), T);
+    let film_mark = format!("film:failed:{}", id.0);
+    assert!(h.step_until(SETTLE, |h| widget(h, &film_mark).is_some()), "the filmstrip draws the mark");
+    h.step();
+    let photo = h.app.session.catalog.photo(id).expect("a demo photo");
+    let expected = format!("{}, {}", crate::panels::grid::photo_spoken(&h.app.session.catalog, photo), crate::i18n::tr("This photo can't be opened"));
+    let tree = h.view.accesskit.as_ref().expect("AccessKit is on");
+    let cells: Vec<_> = tree.nodes.iter().filter(|(_, n)| n.role() == egui::accesskit::Role::ListItem).filter_map(|(_, n)| n.label()).collect();
+    assert!(cells.contains(&expected.as_str()), "the thumbnail is named {expected:?}: {cells:?}");
+}
+
 fn label_dot_in(h: &Headless, cell: Rect) -> bool {
     let red = crate::theme::label_color(ColorLabel::Red);
     h.view.painted_shapes().iter().any(|s| matches!(s, Shape::Circle(c) if c.fill == red && cell.contains(c.center)))
@@ -181,6 +201,11 @@ fn with_ratings_and_flags_off_the_justified_grid_still_shows_the_label() {
     assert!(label_dot_in(&h, cell), "the label is not a rating or a flag: it stays, the grid has no surround to tint");
 }
 
+fn assert_photo_menu(h: &Headless) {
+    assert!(any_open(&h.view.ctx, OpenFilter::Keys), "a framework popup opened");
+    assert!(h.painted_text().iter().any(|text| text == "Open in Detail"), "the popup is the photo menu");
+}
+
 #[test]
 fn right_clicking_the_filmstrips_stack_badge_opens_the_photo_menu() {
     let mut h = demo();
@@ -188,11 +213,11 @@ fn right_clicking_the_filmstrips_stack_badge_opens_the_photo_menu() {
     run(&mut h, "stack.group", json!({"ids": [ids[0].0, ids[1].0], "collapsed": false}));
     h.request("ui.set", json!({"view": "detail"}), T);
     h.settle(SETTLE);
-    assert!(!egui::Popup::is_any_open(&h.view.ctx));
+    assert!(!any_open(&h.view.ctx, OpenFilter::Keys));
     let r = h.request("ui.clickWidget", json!({"id": format!("film:stack:{}", ids[0].0), "button": "right"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
-    assert!(egui::Popup::is_any_open(&h.view.ctx), "the photo's menu, as on the rest of the cell");
+    assert_photo_menu(&h);
 }
 
 #[test]
@@ -201,11 +226,11 @@ fn right_clicking_the_grids_stack_badge_opens_the_photo_menu() {
     let ids = first_photos(&mut h, 2);
     run(&mut h, "stack.group", json!({"ids": [ids[0].0, ids[1].0], "collapsed": false}));
     h.settle(SETTLE);
-    assert!(!egui::Popup::is_any_open(&h.view.ctx));
+    assert!(!any_open(&h.view.ctx, OpenFilter::Keys));
     let r = h.request("ui.clickWidget", json!({"id": format!("stack:{}", ids[0].0), "button": "right"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
-    assert!(egui::Popup::is_any_open(&h.view.ctx), "the photo's menu, as on the rest of the cell");
+    assert_photo_menu(&h);
 }
 
 /// The overlay's wiring: a photo with no marks drawn has nothing for the pill to dodge, so on a
