@@ -41,7 +41,8 @@ millimeters of film (see Resolution).
 Sizes (the detector's scales, the widest hair, the largest speck, the longest hair, the widest edge)
 are stated for a 6400 dpi scan (250 pixels per millimeter of film) and scaled by the scan's pixels
 per millimeter, so a camera scan or a 2400 dpi flatbed gets the same physical thresholds. The scale is
-the TIFF's resolution tag (XResolution with its unit) when the file has one. Otherwise it is the scan's
+the TIFF's resolution tag (XResolution with its unit) when the file has one of 1000 dpi or more (a camera scan
+often carries a print resolution, such as 240 or 300 dpi, which says nothing about the film). Otherwise it is the scan's
 long edge over 36 mm, the length of a 35 mm frame: a scan of a medium format frame, or a crop of a
 frame, needs `pxPerMm` on the command. A scan finer than a pixel at the smallest scale is clamped to
 0.8 px, so very low resolutions (under about 80 px/mm) see only the larger defects.
@@ -80,24 +81,27 @@ error unless `wait: true` or `add: false` asks for a run in place.
   (a slider drag) is open on the photo, because its spots would be a preview with no undo step of their
   own; run it again after the interaction.
 - At most 400 spots per run. Findings outside the area, outside the photo (Geometry can push a part of the scan
-  out of it) or inside an existing spot are refused before the detector caps its findings, so they do not use up
-  the cap, and a second run adds only what the cap left out of the first. A stroke longer than 16 radii is cut
+  out of it), inside an existing spot or without a clear source do not use up the limit, however many they are, and a
+  second run adds only what the limit left out of the first. A stroke longer than 16 radii is cut
   into several spots.
 - Each spot has its source chosen on the scan, beside the defect and clear of every other finding,
   including the ones that get no spot (outside the area, covered, or left out by the cap). A part of a defect with
   no clear place near it gets no spot, and the defect is counted in `noSource`. Among the clear places, one that
-  also avoids the marks the tests above refused goes first; when there is none, a source can lie on such a mark.
+  also avoids the marks the tests above refused, and what existing spots heal, goes first; when there is none, a source can
+  lie on such a mark.
 - With a lens or Geometry warp the sources are checked where the spots are placed, against the spot itself and
-  every other finding, and a spot takes the larger of the two scales at its place, so it covers a defect the
+  every other finding, and off the empty canvas past the scan's edge, and a spot takes the larger of the two scales at its place, so it covers a defect the
   warp stretches.
 - On a cropped photo the part of a spot that shows takes its source from inside the crop, because the render
   holds nothing past it. A crop changed after the run can leave a source outside.
-- The findings are taken strongest first, equally strong ones in the order of the scan.
+- The findings are taken strongest first, equally strong ones in an order that does not change between runs.
 - A run reads the 4 million strongest ridge pixels. A scan with more (texture or noise all over) gives
   `truncated: true`: weaker marks may be missing, and searching an area reads them.
 - Result: `{spots: [{x, y, size, kind, points?}], added, skipped: {weak, shape, edge, colored, glow,
   soft, line, parallel, duplicate, noSource}, capped, truncated}`. The counts are of findings (a long scratch is one
-  finding and several spots): `duplicate` those that existing spots cover, `capped` those the limit left out.
+  finding and several spots): `duplicate` those that existing spots cover, `capped` those the limit left out
+  (some of them may have no clear source). The other counts of `skipped` include marks up to 2 mm outside the area, which are
+  read to judge the lines that cross it.
 
 ## Limits
 

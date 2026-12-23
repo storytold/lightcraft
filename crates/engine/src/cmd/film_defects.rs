@@ -25,11 +25,6 @@ pub const SMART_PREVIEW_ONLY: &str = "only a smart preview is available, and it 
 /// Most spots one run adds.
 pub const MAX_SPOTS: usize = 400;
 
-/// How many findings the detector keeps per spot a run may add. Findings outside the area or inside
-/// an existing spot are refused before the detector counts them, and a finding can give several
-/// spots, so the spot limit is enforced on the pieces and this one only bounds the work.
-const FINDINGS_PER_SPOT: usize = 4;
-
 /// Feather of the spots a run adds: the defect lies inside the 0.76 of the radius that replaces fully.
 const FEATHER: f64 = 30.0;
 
@@ -134,7 +129,8 @@ pub fn plan(s: &mut Session, p: &Value, c: &str) -> Result<Plan> {
 }
 
 /// The resolution a TIFF file states (XResolution with its unit), in pixels per millimeter; `None`
-/// for any other file, or one that states nothing sensible (under 100 or over 25600 dpi).
+/// for any other file, or one that states no film scan's (under 1000 or over 25600 dpi): a camera scan often carries the
+/// resolution to print it at, such as 240 or 300 dpi.
 pub(crate) fn tiff_px_per_mm(path: &str) -> Option<f32> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(path).ok()?;
@@ -187,7 +183,7 @@ pub(crate) fn tiff_px_per_mm(path: &str) -> Option<f32> {
         3 => value * 2.54,
         _ => return None,
     };
-    (100.0..=25600.0).contains(&per_inch).then(|| (per_inch / 25.4) as f32)
+    (1000.0..=25600.0).contains(&per_inch).then(|| (per_inch / 25.4) as f32)
 }
 
 /// The inverse of the orientation `o`.
@@ -270,7 +266,8 @@ pub(crate) fn run_capped(
     let long = ow.max(oh);
     // what the photo shows, at the scan's resolution: the render holds only this, and a heal that reads
     // past it repeats the pixels of its edge
-    let shown = Frame::with_lens(w, h, &settings, true, info.lens.as_ref());
+    // (the renderer's own frame: Remove CA can move the crop's edges)
+    let shown = lightcraft_pipeline::frame_for(img, &info, &settings, true);
     let (shown_w, shown_h) = shown.native_size();
     let (shown_w, shown_h) = (shown_w.round().max(1.0), shown_h.round().max(1.0));
     let to_shown = shown.norm_to_out(shown_w as usize, shown_h as usize);
@@ -281,6 +278,7 @@ pub(crate) fn run_capped(
         AreaSpec::Rect(a) => vec![Point::new(a[0], a[1]), Point::new(a[2], a[1]), Point::new(a[2], a[3]), Point::new(a[0], a[3])],
         AreaSpec::Crop => shown.crop_quad_norm().to_vec(),
     };
+    let px_per_mm = plan.px_per_mm.or_else(|| plan.tiff.as_deref().and_then(tiff_px_per_mm)).unwrap_or(w.max(h) as f32 / 36.0);
     // the polygon's outline as a rectangle of the scan: through the warp and the inverse orientation,
     // widened by a margin because the warp bends its edges; the findings there are checked against the
     // polygon itself below
@@ -300,30 +298,34 @@ pub(crate) fn run_capped(
                 film_dust::to_oriented(inverse(o), ow as usize, oh as usize, (p.x, p.y))
             })
             .collect();
-        let margin = 0.02 * long;
+        // (and by the 2 mm past which a line's direction tells a wire from a scratch: one that crosses the area is read at
+        // that length)
+        let margin = (0.02 * long).max(2.0 * f64::from(px_per_mm)).min(long);
         let (mut lo, mut hi) = ((f64::INFINITY, f64::INFINITY), (f64::NEG_INFINITY, f64::NEG_INFINITY));
         for c in &scan {
             (lo, hi) = ((lo.0.min(c.0), lo.1.min(c.1)), (hi.0.max(c.0), hi.1.max(c.1)));
         }
         [lo.0 - margin, lo.1 - margin, hi.0 + margin, hi.1 + margin]
     });
-    let px_per_mm = plan.px_per_mm.or_else(|| plan.tiff.as_deref().and_then(tiff_px_per_mm));
     let options = film_dust::Options {
         sensitivity: plan.sensitivity,
         area,
-        max_findings: max_spots.saturating_mul(FINDINGS_PER_SPOT),
-        px_per_mm: px_per_mm.unwrap_or(w.max(h) as f32 / 36.0),
+        // (the limit is on the spots: only placing a finding tells whether it has a source, and any number of stronger ones
+        // may have none)
+        max_findings: usize::MAX,
+        px_per_mm,
     };
     // a finding inside an existing spot's footprint is left out, so a second run adds only what the
     // cap left out of the first
-    let existing: Vec<(Vec<Point>, f64)> =
-        plan.settings.spots.iter().filter(|sp| sp.opacity > 0.0).map(|sp| (sp.points.clone(), sp.size * long)).collect();
+    // (in the spots' frame, in pixels)
+    let at = |n: Point| ((n.x * ow) as f32, (n.y * oh) as f32);
+    let existing = film_dust::Discs::new(plan.settings.spots.iter().filter(|sp| sp.opacity > 0.0).flat_map(|sp| {
+        let r = (sp.size * long) as f32;
+        sp.points.iter().map(move |p| (at(*p).0, at(*p).1, r))
+    }));
     let duplicates = std::cell::Cell::new(0usize);
     let within = |q: &(f32, f32)| norm(*q).is_some_and(|n| in_convex(&polygon, n));
-    let covered = |q: &(f32, f32)| {
-        let Some(n) = norm(*q) else { return false };
-        existing.iter().any(|(pts, r)| pts.iter().any(|e| ((e.x - n.x) * ow).hypot((e.y - n.y) * oh) < *r))
-    };
+    let covered = |q: &(f32, f32)| norm(*q).is_some_and(|n| existing.any_within(at(n), 0.0));
     // where the line between two points outside the area crosses it, when a scan point lies there
     let crossing = |a: (f32, f32), b: (f32, f32)| {
         let (from, to) = clip_line(&polygon, norm(a)?, norm(b)?)?;
@@ -358,7 +360,6 @@ pub(crate) fn run_capped(
         (runs.into_iter().map(|points| film_dust::Piece { points, radius: piece.radius, offset: None }).collect(), met)
     };
     let (min_r, max_r) = ((SPOT_SIZE.0 * long) as f32, (SPOT_SIZE.1 * long) as f32);
-    // made on the findings before the detector caps them, so the cap counts only what becomes a spot
     // (the search region is wider than the area, and the warp bends it): a finding stays while any
     // part of it is still to heal
     let accept = |f: &film_dust::Finding| {
@@ -377,7 +378,9 @@ pub(crate) fn run_capped(
     if cancel.load(std::sync::atomic::Ordering::Relaxed) {
         return Err("cancelled".into());
     }
-    let refine = |piece: film_dust::Piece| usable(piece).0;
+    // (a cancelled run keeps nothing, so placing ends without looking for more sources)
+    let stopped = || cancel.load(std::sync::atomic::Ordering::Relaxed);
+    let refine = |piece: film_dust::Piece| if stopped() { Vec::new() } else { usable(piece).0 };
     // whether the part of a spot that shows reads its source from what the photo shows (half a pixel past
     // it still rounds to the pixel of the edge)
     let reads_shown = |piece: &film_dust::Piece, size: f64, source: Point| {
@@ -411,6 +414,9 @@ pub(crate) fn run_capped(
         let footprints = found.findings.iter().chain(&found.avoid).flat_map(|f| film_dust::footprint(f, min_r, max_r));
         film_dust::Discs::new(footprints.flat_map(|p| {
             let disc = |q: &(f32, f32)| {
+                if stopped() {
+                    return None;
+                }
                 let (n, (_, scale)) = (norm(*q)?, scales(*q)?);
                 Some(((n.x * ow) as f32, (n.y * oh) as f32, (spot_size(p.radius, scale) * long) as f32))
             };
@@ -419,14 +425,12 @@ pub(crate) fn run_capped(
     });
     let reads_defect = |piece: &film_dust::Piece, size: f64, source: Point| {
         warped_defects.as_ref().is_some_and(|defects| {
-            piece.points.iter().any(|q| {
-                norm(*q).is_none_or(|n| !defects.clear((((n.x + source.x) * ow) as f32, ((n.y + source.y) * oh) as f32), (size * long) as f32))
-            })
+            piece.points.iter().any(|q| norm(*q).is_none_or(|n| !defects.clear(at(Point::new(n.x + source.x, n.y + source.y)), (size * long) as f32)))
         })
     };
     // the size of a piece's spot and where a source at `d` scan pixels lies from it, in the spots' frame, and whether that
-    // source reads a mark the detector refused; `None` when it reaches the spot or another finding there, or lies outside
-    // what the photo shows
+    // source reads a mark the detector refused, or what an existing spot heals (a source is read as it was before every
+    // spot); `None` when it reaches the spot or another finding there, or lies outside what the photo shows or the scan
     let placed = |piece: &film_dust::Piece, d: (f32, f32)| -> Option<(f64, Point, bool)> {
         let q = *piece.points.first()?;
         let (low, high) = scales(q)?;
@@ -436,7 +440,18 @@ pub(crate) fn run_capped(
         }
         // (how far the spot reaches on the scan, along the direction the warp compresses)
         let reach = (size * long / low) as f32;
-        Some((size, source, !piece.points.iter().all(|q| found.refused.clear((q.0 + d.0, q.1 + d.1), reach))))
+        // (past the scan's edge a warp shows an empty canvas)
+        let on_scan = |q: &(f32, f32)| {
+            let (x, y) = (q.0 + d.0, q.1 + d.1);
+            x >= reach && y >= reach && x <= w as f32 - reach && y <= h as f32 - reach
+        };
+        if !piece.points.iter().all(on_scan) {
+            return None;
+        }
+        let healed =
+            |q: &(f32, f32)| norm(*q).is_none_or(|n| existing.any_within(at(Point::new(n.x + source.x, n.y + source.y)), (size * long) as f32));
+        let marked = |q: &(f32, f32)| !found.refused.clear((q.0 + d.0, q.1 + d.1), reach) || healed(q);
+        Some((size, source, piece.points.iter().any(marked)))
     };
     let place = |piece: &film_dust::Piece, d: (f32, f32)| match placed(piece, d) {
         None => film_dust::Place::No,
@@ -444,6 +459,9 @@ pub(crate) fn run_capped(
         Some((.., false)) => film_dust::Place::Clean,
     };
     let (pieces, capped, unsourced) = film_dust::pieces(img, &found.findings, &found.avoid, (min_r, max_r), max_spots, &refine, &place);
+    if stopped() {
+        return Err("cancelled".into());
+    }
     let spots = pieces
         .iter()
         .filter_map(|piece| {

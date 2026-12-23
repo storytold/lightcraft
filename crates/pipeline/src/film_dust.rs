@@ -3,7 +3,7 @@
 //! at once (the image is dye density with its own color), with sharp edges, on film grain.
 //!
 //! - **Measurement.** The log of each channel is combined with weights from the channels' grain. The
-//!   largest Hessian eigenvalue of that plane at four scales is the strength of a dark ridge or blob.
+//!   largest Hessian eigenvalue of that plane at six scales is the strength of a dark ridge or blob.
 //!   It is normalized per 64 px block by the block's median and MAD, so the threshold follows the
 //!   grain. Only ridge centers count (valley bottom, non-maximum suppression across the ridge).
 //! - **Shape.** Ridge pixels are joined into candidates by hysteresis. A candidate is a speck
@@ -119,6 +119,8 @@ const BLOCK: usize = 64;
 const EPS: f32 = 1.0 / 8192.0;
 /// Most ridge pixels one run reads, the strongest first: it bounds the memory on a scan that is texture all over.
 const MAX_RIDGE_PIXELS: usize = 4_000_000;
+/// Tiles searched before their ridge pixels join the strongest so far: only a batch is held beyond [`MAX_RIDGE_PIXELS`].
+const TILE_BATCH: usize = 32;
 /// Largest candidate (pixels) examined: bigger ones are texture.
 const MAX_CANDIDATE: usize = 20_000;
 
@@ -979,25 +981,27 @@ pub fn detect_where(
     }
     let total = tiles.len();
     let done = Mutex::new(0);
-    let per: Vec<Vec<Cand>> = tiles
-        .par_iter()
-        .map(|t| {
-            if cancel.load(Ordering::Relaxed) {
-                return Vec::new();
-            }
-            let c = tile_candidates(&scan, *t, z_lo, &sigma_set);
-            // counted and reported under one lock: the last count reported is the last tile's
-            let mut n = done.lock().unwrap_or_else(PoisonError::into_inner);
-            *n += 1;
-            progress(*n, total);
-            drop(n);
-            c
-        })
-        .collect();
-    if cancel.load(Ordering::Relaxed) {
-        return Found::default();
+    let search = |t: &[usize; 4]| {
+        if cancel.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let c = tile_candidates(&scan, *t, z_lo, &sigma_set);
+        // counted and reported under one lock: the last count reported is the last tile's
+        let mut n = done.lock().unwrap_or_else(PoisonError::into_inner);
+        *n += 1;
+        progress(*n, total);
+        drop(n);
+        c
+    };
+    let mut strongest = Strongest::new(MAX_RIDGE_PIXELS);
+    for batch in tiles.chunks(TILE_BATCH) {
+        let per: Vec<Vec<Cand>> = batch.par_iter().map(search).collect();
+        if cancel.load(Ordering::Relaxed) {
+            return Found::default();
+        }
+        strongest.add(per);
     }
-    let (cands, truncated) = strongest(per.into_iter().flatten().collect(), MAX_RIDGE_PIXELS);
+    let Strongest { kept: cands, truncated, .. } = strongest;
     let index: HashMap<(i32, i32), u32> = cands.iter().enumerate().map(|(i, c)| ((c.x, c.y), i as u32)).collect();
     let mut dsu = Dsu((0..cands.len() as u32).collect());
     for (i, c) in cands.iter().enumerate() {
@@ -1041,6 +1045,7 @@ pub fn detect_where(
         return Found::default();
     }
     let refused = refused_marks(groups.iter().zip(&results).filter(|(_, r)| r.is_err()).flat_map(|(g, _)| g));
+    let refused: Vec<(f32, f32, f32)> = refused.collect();
     let mut findings = Vec::new();
     for r in results {
         match r {
@@ -1055,7 +1060,9 @@ pub fn detect_where(
         }
     }
     findings.sort_by(|a, b| b.strength.total_cmp(&a.strength));
-    drop_parallel_families(&mut findings, &mut skipped, cancel);
+    let families = drop_parallel_families(&mut findings, &mut skipped, cancel);
+    let families = families.iter().flat_map(|f| f.points.iter().map(|q| (q.0, q.1, f.radius)));
+    let refused = Discs::new(refused.into_iter().chain(families));
     let (findings, avoid, capped) = select(findings, opts.max_findings, cancel, accept);
     if cancel.load(Ordering::Relaxed) {
         return Found::default();
@@ -1063,27 +1070,48 @@ pub fn detect_where(
     Found { findings, skipped, capped, avoid, refused, truncated }
 }
 
-/// The `max` strongest of `cands`, and whether any was left out.
-fn strongest(mut cands: Vec<Cand>, max: usize) -> (Vec<Cand>, bool) {
-    if cands.len() <= max {
-        return (cands, false);
-    }
-    cands.sort_by(|a, b| b.z.total_cmp(&a.z));
-    cands.truncate(max);
-    (cands, true)
+/// The `max` strongest candidates of those added so far, the first added of equally strong ones. How they were split
+/// into batches does not change them.
+struct Strongest {
+    max: usize,
+    /// In the order they were added, and strongest first once `truncated`.
+    kept: Vec<Cand>,
+    /// Whether any was left out.
+    truncated: bool,
 }
 
-/// Where refused ridge pixels lie: one disc for each 8 px square that has any, of the widest mark there.
-fn refused_marks<'a>(cands: impl Iterator<Item = &'a Cand>) -> Discs {
-    let mut squares: HashMap<(i32, i32), (f32, f32, f32)> = HashMap::new();
-    for c in cands {
-        let disc = (c.x as f32 + 0.5, c.y as f32 + 0.5, 1.4 * c.sigma);
-        let d = squares.entry((c.x / 8, c.y / 8)).or_insert(disc);
-        if disc.2 > d.2 {
-            *d = disc;
+impl Strongest {
+    fn new(max: usize) -> Self {
+        Strongest { max, kept: Vec::new(), truncated: false }
+    }
+
+    /// Adds the candidates of a batch of tiles.
+    fn add(&mut self, batch: Vec<Vec<Cand>>) {
+        // (once some were left out, one that is not stronger than the weakest kept cannot enter)
+        let floor = if self.truncated { self.kept.last().map(|c| c.z) } else { None };
+        let enters = |c: &Cand| floor.is_none_or(|f| c.z.total_cmp(&f).is_gt());
+        self.kept.extend(batch.into_iter().flatten().filter(enters));
+        if self.kept.len() > self.max {
+            // (a stable sort: equally strong ones stay in the order they were added)
+            self.kept.sort_by(|a, b| b.z.total_cmp(&a.z));
+            self.kept.truncate(self.max);
+            self.truncated = true;
         }
     }
-    Discs::new(squares.into_values())
+}
+
+/// Discs over refused ridge pixels: one for each 8 px square that has any, wide enough for every mark in it.
+fn refused_marks<'a>(cands: impl Iterator<Item = &'a Cand>) -> impl Iterator<Item = (f32, f32, f32)> {
+    let mut squares: HashMap<(i32, i32), f32> = HashMap::new();
+    let middle = |s: (i32, i32)| (s.0 as f32 * 8.0 + 4.0, s.1 as f32 * 8.0 + 4.0);
+    for c in cands {
+        let square = (c.x / 8, c.y / 8);
+        let m = middle(square);
+        let reach = (c.x as f32 + 0.5 - m.0).hypot(c.y as f32 + 0.5 - m.1) + 1.4 * c.sigma;
+        let r = squares.entry(square).or_insert(reach);
+        *r = r.max(reach);
+    }
+    squares.into_iter().map(move |(s, r)| (middle(s).0, middle(s).1, r))
 }
 
 /// Of `findings` (strongest first), at most `max` that `accept` takes, the others, and how many that it takes the limit left
@@ -1107,8 +1135,8 @@ fn select(findings: Vec<Finding>, max: usize, cancel: &AtomicBool, accept: &dyn 
 }
 
 /// Strokes with four or more neighbors of nearly the same direction close by (railings, lines of
-/// text, grids) belong to the scene.
-fn drop_parallel_families(findings: &mut Vec<Finding>, skipped: &mut Skipped, cancel: &AtomicBool) {
+/// text, grids) belong to the scene. Returns those taken out of `findings`.
+fn drop_parallel_families(findings: &mut Vec<Finding>, skipped: &mut Skipped, cancel: &AtomicBool) -> Vec<Finding> {
     // how close: 40 widths, and at least 80 pixels, the side of a bucket. A stroke reads the buckets in its own reach and
     // stops at the fourth neighbor, so the work follows the area the strokes cover, not the square of their number
     const BUCKET: f32 = 80.0;
@@ -1149,10 +1177,10 @@ fn drop_parallel_families(findings: &mut Vec<Finding>, skipped: &mut Skipped, ca
         cells.filter_map(|c| grid.get(&c)).flatten().filter(near).nth(3).is_some()
     };
     let family: Vec<bool> = (0..findings.len()).into_par_iter().map(in_family).collect();
-    let before = findings.len();
-    let mut family = family.into_iter();
-    findings.retain(|_| !family.next().unwrap_or(false));
-    skipped.parallel += before - findings.len();
+    let (dropped, kept): (Vec<_>, Vec<_>) = std::mem::take(findings).into_iter().zip(family).partition(|(_, family)| *family);
+    *findings = kept.into_iter().map(|(f, _)| f).collect();
+    skipped.parallel += dropped.len();
+    dropped.into_iter().map(|(f, _)| f).collect()
 }
 
 /// A scan point (pixels, centers at `.5`) in the scan after `o` turned it (`Rgb32f::oriented`);
@@ -1206,39 +1234,47 @@ pub fn footprint(f: &Finding, min_r: f32, max_r: f32) -> Vec<Piece> {
     mine
 }
 
-/// Discs a heal source must stay clear of, in buckets of [`Discs::CELL`] pixels.
+/// Discs on the plane, in buckets about as wide as the largest is, so that a query reads a few buckets whatever the sizes.
 #[derive(Clone, Debug, Default)]
 pub struct Discs {
     grid: HashMap<(i32, i32), Vec<(f32, f32, f32)>>,
+    /// The side of a bucket.
+    cell: f32,
     /// The largest radius.
     max: f32,
 }
 
 impl Discs {
-    const CELL: f32 = 64.0;
-
     /// `discs`: `(x, y, radius)`.
     pub fn new(discs: impl Iterator<Item = (f32, f32, f32)>) -> Self {
-        let mut grid: HashMap<(i32, i32), Vec<(f32, f32, f32)>> = HashMap::new();
-        let mut max = 1.0f32;
+        let discs: Vec<(f32, f32, f32)> = discs.collect();
+        let max = discs.iter().fold(1.0f32, |m, d| m.max(d.2));
+        let mut out = Discs { grid: HashMap::new(), cell: max.max(64.0), max };
         for d in discs {
-            max = max.max(d.2);
-            grid.entry(Self::bucket((d.0, d.1))).or_default().push(d);
+            out.grid.entry(out.bucket((d.0, d.1))).or_default().push(d);
         }
-        Discs { grid, max }
+        out
     }
 
-    fn bucket(q: (f32, f32)) -> (i32, i32) {
-        ((q.0 / Self::CELL) as i32, (q.1 / Self::CELL) as i32)
+    fn bucket(&self, q: (f32, f32)) -> (i32, i32) {
+        ((q.0 / self.cell).floor() as i32, (q.1 / self.cell).floor() as i32)
+    }
+
+    /// Whether any of them lies less than `reach` from `q`.
+    pub fn any_within(&self, q: (f32, f32), reach: f32) -> bool {
+        if self.grid.is_empty() {
+            return false;
+        }
+        let n = ((self.max + reach) / self.cell).ceil() as i32;
+        let (cx, cy) = self.bucket(q);
+        (-n..=n)
+            .flat_map(|dy| (-n..=n).map(move |dx| (cx + dx, cy + dy)))
+            .any(|cell| self.grid.get(&cell).is_some_and(|discs| discs.iter().any(|o| (o.0 - q.0).hypot(o.1 - q.1) < o.2 + reach)))
     }
 
     /// Whether a disc of radius `r` at `q` stays two pixels away from all of them.
     pub fn clear(&self, q: (f32, f32), r: f32) -> bool {
-        let reach = ((self.max + r + 2.0) / Self::CELL).ceil() as i32;
-        let (cx, cy) = Self::bucket(q);
-        (-reach..=reach)
-            .flat_map(|dy| (-reach..=reach).map(move |dx| (cx + dx, cy + dy)))
-            .all(|cell| self.grid.get(&cell).is_none_or(|discs| discs.iter().all(|o| (o.0 - q.0).hypot(o.1 - q.1) >= o.2 + r + 2.0)))
+        !self.any_within(q, r + 2.0)
     }
 }
 
@@ -1758,13 +1794,61 @@ mod tests {
         }
     }
 
+    /// The rails of a railing are no findings, but a heal source is judged against them as against any other refused mark.
+    #[test]
+    fn a_dropped_family_counts_as_refused_marks() {
+        let mut img = grain(21);
+        let rail = |i: usize| (30.0 + 40.0 * i as f32, 90.0);
+        for i in 0..7 {
+            let (x, y) = rail(i);
+            paint(&mut img, line(vec![(x, y), (x + 6.0, y + 60.0)], 1.5), 0.9, ALL);
+        }
+        let found = run(&img, 50.0);
+        assert!(found.skipped.parallel > 0, "{:?}", found.skipped);
+        for i in 0..7 {
+            let (x, y) = (rail(i).0 + 3.0, rail(i).1 + 30.0);
+            let is_finding = found.findings.iter().any(|f| dist_to(&f.points, x, y) < 4.0);
+            assert!(is_finding || !found.refused.clear((x, y), 1.0), "rail {i}: {:?}", found.skipped);
+            assert!(found.refused.clear((x + 20.0, y), 1.0), "beside rail {i}");
+        }
+    }
+
     /// Ridge pixels past the limit are dropped weakest first, and the run says so.
     #[test]
     fn ridge_pixels_past_the_limit_are_reported() {
         let cands: Vec<Cand> = (0..10).map(|i| Cand { x: i, y: 0, z: (i % 5) as f32, sigma: 1.0 }).collect();
-        assert!(matches!(strongest(cands.clone(), 10), (all, false) if all.len() == 10));
-        let (kept, truncated) = strongest(cands, 4);
+        let strongest = |max: usize| {
+            let mut s = Strongest::new(max);
+            s.add(vec![cands.clone()]);
+            (s.kept, s.truncated)
+        };
+        assert!(matches!(strongest(10), (all, false) if all.len() == 10));
+        let (kept, truncated) = strongest(4);
         assert!(truncated && kept.len() == 4 && kept.iter().all(|c| c.z >= 3.0));
+    }
+
+    /// Ridge pixels added in batches of any size give the ones that sorting them all at once gives, ties included, and no
+    /// more than the limit stays in memory between batches.
+    #[test]
+    fn batches_keep_the_same_ridge_pixels_as_one_sort() {
+        let cands: Vec<Cand> = (0..200).map(|i| Cand { x: i, y: 0, z: (i * 37 % 11) as f32, sigma: 1.0 }).collect();
+        for max in [1, 7, 60, 199, 200, 300] {
+            let mut sorted = cands.clone();
+            if max < cands.len() {
+                sorted.sort_by(|a, b| b.z.total_cmp(&a.z));
+                sorted.truncate(max);
+            }
+            let expected: Vec<i32> = sorted.iter().map(|c| c.x).collect();
+            for size in [1, 3, 50, 200] {
+                let mut s = Strongest::new(max);
+                for batch in cands.chunks(size) {
+                    s.add(vec![batch.to_vec(), Vec::new()]);
+                    assert!(s.kept.len() <= max);
+                }
+                assert_eq!(s.kept.iter().map(|c| c.x).collect::<Vec<_>>(), expected, "{max} of batches of {size}");
+                assert_eq!(s.truncated, max < cands.len(), "{max} of batches of {size}");
+            }
+        }
     }
 
     /// A speck that the edge of the scan cuts is found with its middle on the scan, at each of the four edges.
@@ -1789,7 +1873,7 @@ mod tests {
         let one = Rgb32f::filled(1, 1, [0.5; 3]);
         let short = Rgb32f { width: 64, height: 64, data: vec![[0.5; 3]; 10] };
         for img in [&flat, &nan, &one, &short] {
-            assert!(run(img, 100.0).findings.len() < 2000);
+            assert!(run(img, 100.0).findings.is_empty());
         }
         assert!(run(&one, 50.0).findings.is_empty() && run(&short, 50.0).findings.is_empty());
         let img = grain(16);
