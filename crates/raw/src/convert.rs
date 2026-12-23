@@ -138,6 +138,7 @@ pub(crate) fn color(c: craft_raw::ColorData) -> ColorData {
 }
 
 /// Account for the gains baked into a downsized lossless ARW's linear RGB samples (#4078).
+/// Use the Exif model that selects the measured matrices and identifies the source during DNG restore.
 fn image_color(mut c: craft_raw::ColorData, format: RawFormat, cpp: usize, model: Option<&str>, wb: Option<[f32; 3]>) -> ColorData {
     if format == RawFormat::Arw
         && cpp == 3
@@ -178,7 +179,7 @@ fn image(r: craft_raw::RawImage, metadata: Metadata) -> RawImage {
         active_area: r.active_area,
         crop: r.crop,
         orientation: orientation(r.orientation),
-        color: image_color(r.color, r.format, r.cpp, r.camera.model.as_deref(), r.wb_multipliers),
+        color: image_color(r.color, r.format, r.cpp, metadata.model.as_deref(), r.wb_multipliers),
         wb_multipliers: r.wb_multipliers,
         linearized: r.linearized,
         pixel_aspect: r.pixel_aspect,
@@ -203,7 +204,7 @@ fn header_image(i: craft_raw::RawInfo, metadata: Metadata) -> RawImage {
         active_area: i.active_area,
         crop: i.crop,
         orientation: orientation(i.orientation),
-        color: image_color(i.color, i.format, i.cpp, i.camera.model.as_deref(), i.wb_multipliers),
+        color: image_color(i.color, i.format, i.cpp, metadata.model.as_deref(), i.wb_multipliers),
         wb_multipliers: i.wb_multipliers,
         linearized: false,
         pixel_aspect: i.pixel_aspect,
