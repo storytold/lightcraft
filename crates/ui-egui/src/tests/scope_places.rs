@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use craft::behavior::dock::{Action, DockEdge, DockPlacement, Target};
+use craft::behavior::dock::{Action, DockEdge, DockPlacement, Location, Target};
 use serde_json::{Value, json};
 
 use crate::docking::Panel;
@@ -167,8 +167,10 @@ fn dock_commands_keep_a_hidden_scope_in_its_column_when_its_fellow_moves() {
     let raw_panel = Action::move_panel(Panel::Vectorscope, to_tools());
     let raw_group = Action::move_group(Panel::Vectorscope, to_tools());
     let raw_column = Action::move_column(Panel::Vectorscope, to_tools());
+    let raw_restore = Action::restore(Panel::Vectorscope, Location::new(Some(Panel::Tools), DockPlacement::group(true, None)));
     for (params, destination, closed) in [
         (json!({"action": raw_panel}), "docked", false),
+        (json!({"action": raw_restore}), "docked", false),
         (json!({"action": raw_group}), "docked", false),
         (json!({"action": raw_column}), "docked", false),
         (float.clone(), "floating", false),

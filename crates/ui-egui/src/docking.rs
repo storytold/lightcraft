@@ -108,8 +108,8 @@ pub fn encode_prefs(ui: &crate::UiState) -> serde_json::Result<Vec<u8>> {
     let fallback = Workspace {
         model: DockModel::from_parts(
             layout_without_scopes(workspace.layout())?,
-            locations_without_scopes(workspace.hidden()),
-            locations_without_scopes(workspace.floated()),
+            locations_without_scopes(workspace, workspace.hidden()),
+            locations_without_scopes(workspace, workspace.floated()),
         ),
         saved: workspace.saved.as_ref().map(layout_without_scopes).transpose()?,
         locked: workspace.locked,
@@ -128,16 +128,49 @@ fn layout_without_scopes(layout: &Layout<Panel>) -> serde_json::Result<Layout<Pa
     Ok(fallback)
 }
 
-fn locations_without_scopes(locations: &[(Panel, Location<Panel>)]) -> Vec<(Panel, Location<Panel>)> {
+/// The recorded places older builds can read: a scope's own are left out, and a place that refers to a scope moves
+/// to the panel the scope itself hung on ([`surviving_anchor`]), so the panel reopens near where it was. One that has
+/// no such panel is left out and reopens at its home place.
+fn locations_without_scopes(workspace: &Workspace, locations: &[(Panel, Location<Panel>)]) -> Vec<(Panel, Location<Panel>)> {
     locations
         .iter()
-        .filter(|(panel, location)| {
-            panel.scope().is_none()
-                && location.anchor.iter().chain(&location.sibling).chain(&location.closed_with).all(|panel| panel.scope().is_none())
-                && !matches!(location.placement, DockPlacement::Tab { before: Some(panel), .. } if panel.scope().is_some())
+        .filter(|(panel, _)| panel.scope().is_none())
+        .filter_map(|(panel, location)| {
+            let mut location = location.clone();
+            if let Some(anchor) = location.anchor.filter(|anchor| anchor.scope().is_some()) {
+                location.anchor = Some(surviving_anchor(workspace, anchor)?);
+            }
+            location.sibling.retain(|panel| panel.scope().is_none());
+            location.closed_with.retain(|panel| panel.scope().is_none());
+            if let DockPlacement::Tab { before, .. } = &mut location.placement
+                && before.is_some_and(|panel| panel.scope().is_some())
+            {
+                *before = None;
+            }
+            // the photo view takes no tabs, so a place over it is not one a panel can come back to
+            let over_canvas = location.anchor == Some(Panel::Canvas)
+                && matches!(location.placement, DockPlacement::Tab { .. } | DockPlacement::Split(DockSide::Center));
+            (!over_canvas).then_some((*panel, location))
         })
-        .cloned()
         .collect()
+}
+
+/// The panel without a scope that `scope`'s place hangs on: its anchor, or past other scopes, theirs. Read from the
+/// layout while it is shown, else from its recorded place.
+fn surviving_anchor(workspace: &Workspace, scope: Panel) -> Option<Panel> {
+    let mut at = scope;
+    for _ in 0..=Scope::ALL.len() {
+        let location =
+            workspace.layout().location(&at).ok().or_else(|| {
+                workspace.hidden().iter().chain(workspace.floated()).find(|(panel, _)| *panel == at).map(|(_, location)| location.clone())
+            })?;
+        let anchor = location.anchor?;
+        if anchor.scope().is_none() {
+            return Some(anchor);
+        }
+        at = anchor;
+    }
+    None
 }
 
 // Scan the workspace's wire representation so references in recorded locations count too.
@@ -1847,10 +1880,13 @@ mod tests {
         set_visible(&mut hidden, Panel::Waveform, false).unwrap();
         let mut floating = docked.clone();
         apply(&mut floating, Action::float(Panel::Waveform, rect4([12.0, 34.0, 390.0, 450.0]))).unwrap();
+        // a place on a scope that is shown moves to what the scope hangs on; one on a scope with no place is left out
+        let mut projected = docked.clone();
+        projected.replace_hidden(vec![(Panel::Presets, Location::new(Some(Panel::Waveform), DockPlacement::column(true)))]);
         let mut anchored = ordinary;
         anchored.replace_hidden(vec![(Panel::Presets, Location::new(Some(Panel::Vectorscope), DockPlacement::column(true)))]);
 
-        for (mut workspace, keeps_hidden) in [(docked, true), (floating, true), (hidden, true), (saved, true), (anchored, false)] {
+        for (mut workspace, keeps_hidden) in [(docked, true), (floating, true), (hidden, true), (saved, true), (projected, true), (anchored, false)] {
             workspace.locked = true;
             validate(&workspace).unwrap();
             ui.docking = Some(workspace.clone());
