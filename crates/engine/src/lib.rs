@@ -598,6 +598,10 @@ pub struct Session {
     pub(crate) pending_sidecar_repairs: Vec<rename::SidecarMove>,
     /// File restores that no longer have a matching undo or redo step.
     pending_trash_restores: Vec<trash_job::TrashRecovery>,
+    /// Irreversible outcomes of the most recent rejected Trash commit in this session.
+    last_failed_trash_commit: Vec<Value>,
+    /// Reports and original-file evidence for files awaiting erase consent in this library.
+    trash_retry_survey: Option<trash_job::TrashRetryReports>,
     pub interaction: Option<Interaction>,
     /// The number the last begun interaction was given ([`Interaction::serial`]).
     interaction_serial: u64,
@@ -899,6 +903,8 @@ impl Session {
             redo: Vec::new(),
             pending_sidecar_repairs: Vec::new(),
             pending_trash_restores: Vec::new(),
+            last_failed_trash_commit: Vec::new(),
+            trash_retry_survey: None,
             interaction: None,
             interaction_serial: 0,
             skip_auto_write: false,
@@ -1785,7 +1791,10 @@ impl Session {
         if groups.is_empty() {
             return;
         }
-        let recovery = trash_job::TrashRecovery::from_history(self, groups);
+        self.keep_trash_recovery(trash_job::TrashRecovery::from_history(self, groups));
+    }
+
+    fn keep_trash_recovery(&mut self, recovery: trash_job::TrashRecovery) {
         if recovery.pending() > 0 {
             self.pending_trash_restores.push(recovery);
         }
