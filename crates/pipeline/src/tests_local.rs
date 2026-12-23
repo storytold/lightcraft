@@ -210,6 +210,19 @@ fn local_grain_zero_renders_as_before_and_adds_to_the_global_grain() {
 }
 
 #[test]
+fn local_grain_over_the_whole_frame_matches_the_global_grain() {
+    let src = Rgb32f::from_fn(W, H, |_, _| [0.18; 3]);
+    let mut global = DevelopSettings::default();
+    global.grain.amount = 40.0;
+    let mut local = left_mask(LocalAdjustments { grain: 40.0, ..Default::default() });
+    // the gradient starts past the right edge, so the mask is full everywhere
+    local.masks[0].components[0].shape = MaskShape::Linear { start: Point::new(2.0, 0.5), end: Point::new(2.01, 0.5) };
+    let (plain, global, local) = (shot(&src, &DevelopSettings::default()), shot(&src, &global), shot(&src, &local));
+    assert!(max_diff(&plain, &global, 0, W) > 1, "the grain changes the photo");
+    assert!(max_diff(&global, &local, 0, W) <= 1, "full-frame local grain matches the global grain");
+}
+
+#[test]
 fn a_mask_section_with_its_eye_off_renders_neutral_and_comes_back() {
     let src = Rgb32f::from_fn(W, H, |_, _| [0.18; 3]);
     let plain = shot(&src, &DevelopSettings::default());
