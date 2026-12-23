@@ -289,9 +289,55 @@ impl LightcraftApp {
         }
         self.session.persist_if_dirty();
         self.expire_gestures();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.reclaim_cold_caches_when_hidden(ctx);
         self.collect_screenshots(ctx);
         self.issue_screenshots(ctx);
         self.request_paint_while_hidden(ctx);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn reclaim_cold_caches_when_hidden(&mut self, ctx: &egui::Context) {
+        use lightcraft_catalog::PhotoId;
+
+        if self.headless_host {
+            return;
+        }
+        match ctx.input(|i| i.viewport().visible()) {
+            Some(false) if !self.reclaimed_while_hidden => self.reclaimed_while_hidden = true,
+            Some(true) => {
+                self.reclaimed_while_hidden = false;
+                return;
+            }
+            Some(false) => return,
+            // A restored window. Windows never reports occlusion, so it reads
+            // `minimized: Some(false)` with `occluded: None`, which `visible()` calls unknown.
+            // Headless input (`minimized: None`) stays unknown and does not rearm.
+            None => {
+                if ctx.input(|i| i.viewport().minimized) == Some(false) {
+                    self.reclaimed_while_hidden = false;
+                }
+                return;
+            }
+        }
+
+        let mut keep: std::collections::HashSet<_> = self.renderer.thumbnail_photos_in_use().collect();
+        keep.extend(self.session.active());
+        keep.extend(self.session.interaction.as_ref().map(|edit| edit.photo));
+        match self.ui.view {
+            state::ViewMode::Compare => {
+                if let Some((a, b)) = self.ui.compare {
+                    keep.extend([PhotoId(a), PhotoId(b)]);
+                }
+            }
+            state::ViewMode::Reference => keep.extend(self.ui.reference.map(PhotoId)),
+            state::ViewMode::Survey => keep.extend(crate::panels::compare::survey_photos(self)),
+            _ => {}
+        }
+        keep.extend(crate::panels::second::photos_in_use(self));
+        self.session.media.release_cold_sources(|id| keep.contains(&id));
+        self.renderer.release_unused_thumbnail_textures(|id| keep.contains(id));
+        lightcraft_engine::memory::release();
     }
 
     /// While hidden, queued captures and an injected gesture step need a real UI pass; a pending

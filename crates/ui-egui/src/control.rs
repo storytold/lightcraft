@@ -671,6 +671,9 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                         return err(e);
                     }
                     u.toast = app.ui.toast.clone();
+                    // a failing save and the toast that tells of it with something else carry on across a ui.set
+                    u.unsaved_seen = app.ui.unsaved_seen;
+                    u.toast_once_saved = app.ui.toast_once_saved.clone();
                     u.kept_wb_toast = app.ui.kept_wb_toast.clone();
                     u.keep_second_compare(&app.ui);
                     u.metadata_failed_toast = app.ui.metadata_failed_toast.clone();
@@ -1342,6 +1345,20 @@ fn ui_set_preserves_lens_lookup_runtime_state() {
     for key in req.params.as_object().unwrap().keys().filter(|key| key.starts_with("lens")) {
         assert!(reply["result"].get(key).is_none(), "serialized runtime field {key}");
     }
+}
+
+#[test]
+fn ui_set_preserves_the_save_toast_state() {
+    let ctx = egui::Context::default();
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
+    app.ui.unsaved_seen = true;
+    app.ui.toast_once_saved = Some(("both".to_string(), "the rest".to_string()));
+
+    let (req, _) = ControlRequest::new("ui.set", json!({ "leftPanel": true }));
+    let Outcome::Done(reply) = handle(&mut app, &ctx, &req) else { panic!("expected a reply") };
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert!(app.ui.unsaved_seen);
+    assert_eq!(app.ui.toast_once_saved, Some(("both".to_string(), "the rest".to_string())));
 }
 
 #[cfg(test)]

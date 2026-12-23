@@ -103,6 +103,8 @@ impl LightcraftApp {
             recording_shortcut: None,
             text_focus: false,
             headless_host: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            reclaimed_while_hidden: false,
             notices: vec![],
             updates_rt: Default::default(),
             auto_import_retries: Default::default(),
@@ -366,7 +368,16 @@ impl LightcraftApp {
         self.selection_changes();
         self.check_face_editor();
         let mask = self.session.active_mask;
+        let (photo, left_out) = self.masks_left_out();
+        let toast_before = self.ui.toast.clone();
         let r = self.run_command(id, params);
+        // (the commands that add or show a mask: Lens Blur's Find Subject adds one too)
+        if ["mask.", "tool.", "lensBlur."].iter().any(|family| id.starts_with(family)) {
+            let (now, past) = self.masks_left_out();
+            if now == photo && past > left_out {
+                self.mask_limit_notice(toast_before.as_ref());
+            }
+        }
         self.check_face_editor();
         // A fixed perspective shortcut can leave Guided while its drawing tool is still open.
         if self.ui.tool == "guidedUpright"
@@ -976,7 +987,12 @@ impl LightcraftApp {
             }
             (None, true) => {
                 self.ui.unsaved_seen = false;
-                self.toast(ctx, crate::i18n::tr("Library saved"));
+                let now = self.tick_now();
+                // a toast still up that tells of more than the save keeps the rest, until the same time
+                match (self.ui.toast.as_mut(), self.ui.toast_once_saved.take()) {
+                    (Some((text, until, _)), Some((shown, rest))) if *text == shown && *until > now => *text = rest,
+                    _ => self.toast(ctx, crate::i18n::tr("Library saved")),
+                }
             }
             (Some(_), true) => ctx.request_repaint_after(std::time::Duration::from_secs(2)), // retry
             (None, false) => {}
@@ -985,6 +1001,32 @@ impl LightcraftApp {
 
     pub fn toast(&mut self, ctx: &egui::Context, text: impl Into<String>) {
         self.toast_for(ctx, text, TOAST_SECONDS);
+    }
+
+    /// The active photo and how many of its masks are past its limit ([`lightcraft_engine::Session::masks_past_limit`]).
+    fn masks_left_out(&self) -> (Option<lightcraft_catalog::PhotoId>, usize) {
+        let photo = self.session.active();
+        (photo, photo.map_or(0, |id| self.session.masks_past_limit(id).len()))
+    }
+
+    /// Says that a mask just added, copied or shown is past the active photo's limit: adjusting it will change nothing.
+    /// `before` is the toast from before the work that added the mask. A toast on screen stays, with this sentence
+    /// after it: one different from `before` was set by that same work (an error, the once-a-session advice on basic
+    /// detection), and an unchanged one that has not expired is an earlier refusal (a refused paste to submit again)
+    /// that the add did not replace. Only an expired one is replaced.
+    fn mask_limit_notice(&mut self, before: Option<&(String, f64, Option<lightcraft_catalog::ColorLabel>)>) {
+        if let Some(max) = self.session.active().and_then(|id| self.session.max_masks(id)) {
+            let now_secs = self.tick_now();
+            let until = now_secs + LEGACY_SKY_NOTICE_SECONDS;
+            let text = crate::panels::masking::mask_limit_text(max);
+            self.ui.toast = match self.ui.toast.take() {
+                Some(now) if before != Some(&now) || now.1 >= now_secs => {
+                    let joined = if now.0.contains(&text) { now.0 } else { format!("{} {text}", now.0) };
+                    Some((joined, now.1.max(until), now.2))
+                }
+                _ => Some((text, until, None)),
+            };
+        }
     }
 
     /// Says once per session when a mask selection fell back to legacy detection.
@@ -1167,8 +1209,12 @@ impl LightcraftApp {
             // mask has no settings: `panels::detail::overlay_mask`)
             self.ui.detail_due = Some((now + 0.3, mask));
         }
+        let toast_before = self.ui.toast.clone();
         if let Some(e) = polled.messages.into_iter().last() {
             self.ai_error(ctx, e, None);
+        }
+        if polled.past_limit {
+            self.mask_limit_notice(toast_before.as_ref());
         }
     }
 

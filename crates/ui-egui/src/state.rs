@@ -389,6 +389,10 @@ pub struct UiState {
     /// a later save succeeds).
     #[serde(skip)]
     pub unsaved_seen: bool,
+    /// A toast that tells of the failing save and of something else, and what of it still holds once the library is
+    /// saved: that replaces it then, in place of "Library saved".
+    #[serde(skip)]
+    pub toast_once_saved: Option<(String, String)>,
     /// Help ▸ Debug ▸ Frame Rate (`view.frameRate`): the frame-rate display
     /// (`crate::frame_rate`). A debugging aid, never saved; `LIGHTCRAFT_FPS=1` starts with it on.
     #[serde(skip)]
@@ -722,12 +726,12 @@ pub struct UiState {
     pub mixer_adjust: String,
     /// The HSL group shown: "hue" | "sat" | "lum" | "all". Remembered.
     pub mixer_group: String,
-    /// Selected colour grading tab: "3way" | "shadows" | "midtones" | "highlights".
+    /// Selected colour grading tab: "3way" | "shadows" | "midtones" | "highlights" | "global".
     pub grading_mode: String,
-    /// Colour grading wheels (shadows, midtones, highlights) hidden for viewing by their eye, and
+    /// Colour grading wheels (shadows, midtones, highlights, global) hidden for viewing by their eye, and
     /// the photo that applies to: not an edit, and forgotten on moving to another photo or quitting.
     #[serde(skip)]
-    pub grading_hidden: Option<(lightcraft_catalog::PhotoId, [bool; 3])>,
+    pub grading_hidden: Option<(lightcraft_catalog::PhotoId, [bool; 4])>,
     /// Active on-canvas tool: "", "brush", "linear", "radial", "wbPicker", "mixerPicker", "negBase", "negGray", "straighten", "remove",
     /// "lensBlurFocus" / "lensBlurBlur" (Lens Blur Brush Refinement, in the Edit panel).
     /// "draw:linear" / "draw:radial": picked, the next drag on the photo draws one ("draw:linear:subtract",
@@ -1083,6 +1087,7 @@ impl Default for UiState {
             language: crate::i18n::default_language(),
             follow_system_language: true,
             unsaved_seen: false,
+            toast_once_saved: None,
             frame_rate: std::env::var("LIGHTCRAFT_FPS").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes")),
             crop_pan: egui::Vec2::ZERO,
             crop_pan_norm: [0.0; 2],
@@ -1324,15 +1329,15 @@ impl UiState {
         self.dragging_photos.is_some() || self.dragging_album.is_some() || self.dragging_section.is_some() || self.dragging_keyword.is_some()
     }
 
-    /// Which colour grading wheels (shadows, midtones, highlights) are hidden for viewing `photo`.
-    pub fn grading_hidden_for(&self, photo: lightcraft_catalog::PhotoId) -> [bool; 3] {
+    /// Which colour grading wheels (shadows, midtones, highlights, global) are hidden for viewing `photo`.
+    pub fn grading_hidden_for(&self, photo: lightcraft_catalog::PhotoId) -> [bool; 4] {
         match self.grading_hidden {
             Some((p, h)) if p == photo => h,
-            _ => [false; 3],
+            _ => [false; 4],
         }
     }
 
-    /// Show or hide colour grading wheel `i` (0 shadows, 1 midtones, 2 highlights) on `photo`.
+    /// Show or hide colour grading wheel `i` (0 shadows, 1 midtones, 2 highlights, 3 global) on `photo`.
     pub fn set_grading_hidden(&mut self, photo: lightcraft_catalog::PhotoId, i: usize, hidden: bool) {
         let mut h = self.grading_hidden_for(photo);
         if let Some(slot) = h.get_mut(i) {
