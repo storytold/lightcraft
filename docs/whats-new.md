@@ -25,6 +25,10 @@
   grey and **+** no longer offered to put the new keyword inside the picked one. Now the pick and the open levels
   move with the keyword, as they do when it is renamed in the Keyword List itself.
 
+### Cancelling a model download works up to the end
+- A face recognition or noise reduction model whose download was cancelled while the finished file was being
+  checked was still installed and switched on. It is now thrown away, as at any other time.
+
 ### Saved locations count library photos only
 - For agents and scripts, a saved location's `photos` count and the ids from `map.location.photos` and
   `map.folder.photos` (without `inView`) no longer include photos that were only browsed in Local and never added to

@@ -74,6 +74,26 @@ impl Shared {
     fn get(&self) -> State {
         self.state.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
+
+    /// Ask the thread to stop; the state it was in. Under the state's lock, so a download either is
+    /// [`State::Done`] here or sees the request in [`Shared::finish`].
+    fn stop(&self) -> State {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        self.cancel.store(true, Ordering::Relaxed);
+        state.clone()
+    }
+
+    /// The file `staged` has arrived and been checked: `done`, unless it was cancelled during the
+    /// check, when the transfer no longer looks at the request.
+    fn finish(&self, staged: &Path, done: State) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        *state = if self.cancel.load(Ordering::Relaxed) {
+            let _ = std::fs::remove_file(staged);
+            State::Cancelled
+        } else {
+            done
+        };
+    }
 }
 
 /// The downloads of one session, by model id.
@@ -133,8 +153,7 @@ impl Downloads {
     /// Stop a running download, or discard a finished one (its staged file is deleted). `true` if there was one.
     pub fn discard(&mut self, id: &str) -> bool {
         let Some(job) = self.jobs.get(id) else { return false };
-        job.cancel.store(true, Ordering::Relaxed);
-        match job.get() {
+        match job.stop() {
             // the thread notices, deletes the partial file and marks itself cancelled
             State::Running { .. } | State::Installing => {}
             State::Done { path, .. } => {
@@ -221,7 +240,7 @@ fn run(approved: Arc<ApprovedDownload>, mirror: &str, staging: &Path, shared: &S
     let target = staging.join(&spec.file_name);
     let part = staging.join(format!("{}.part", spec.file_name));
     match fetch(spec, mirror, staging, shared) {
-        Ok(()) => shared.set(State::Done { path: target, approved }),
+        Ok(()) => shared.finish(&target, State::Done { path: target.clone(), approved }),
         #[cfg(not(target_arch = "wasm32"))]
         Err(lightcraft_fetch::DownloadError::Cancelled) => {
             let _ = std::fs::remove_file(&part);
@@ -410,6 +429,21 @@ mod tests {
         run(approved, &serve("200 OK", b"abc".to_vec()), &staging, &shared);
         assert_eq!(shared.get(), State::Cancelled);
         assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Cancelled after the last byte, while the file is checked: nothing is left to install.
+    #[test]
+    fn a_download_cancelled_during_its_check_is_not_done() {
+        let dir = scratch("cancel-late");
+        let approved = Arc::new(approved_fixture("test-model", b"abc"));
+        // already whole in the staging folder: the fetch only checks it and never looks at the request
+        std::fs::write(dir.join(&approved.spec.file_name), b"abc").unwrap();
+        let shared = Shared::new(3);
+        shared.stop();
+        run(approved, "http://127.0.0.1:1/m", &dir, &shared);
+        assert_eq!(shared.get(), State::Cancelled);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
