@@ -317,7 +317,7 @@ fn register_method_options(
 pub(crate) fn detail_bar(ui: &mut egui::Ui, done: u64, total: u64) -> egui::Response {
     let fraction = crate::progress::fraction_of(done, total);
     let text = match fraction {
-        Some(f) => tr_format!("Making the denoised picture… {}%", crate::progress::percent(f)),
+        Some(f) => tr_format!("Denoising… {}%", crate::progress::percent(f)),
         None => tr("Starting…").to_string(),
     };
     crate::progress::Progress::new(fraction).label(text).width(ui.available_width().min(240.0)).widget("denoise:progress").show(ui)
@@ -353,9 +353,9 @@ pub fn detail_status(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, am
                 });
             } else if amount > 0.0 {
                 egui::Frame::NONE.inner_margin(pad).show(ui, |ui| {
-                    note(ui, "Its denoised picture is not made yet, and pictures are not made on their own (Settings, AI Denoise).", t.text_dim);
+                    note(ui, "Not denoised yet. Automatic denoising is off (Settings, AI Denoise).", t.text_dim);
                     ui.add_space(gap.row);
-                    let r = ui.small_button(crate::i18n::tr("Make it now"));
+                    let r = ui.small_button(crate::i18n::tr("Denoise now"));
                     register(ui, "denoise:make", r.rect);
                     if r.clicked() {
                         let _ = app.run("denoise.queue", json!({"ids": [id.0]}));
@@ -463,7 +463,7 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     let list = models(app, ui.ctx());
     heading(ui, t, "AI Denoise");
     if list["dir"].is_null() {
-        hint(ui, t, "This build has nowhere to keep your own denoise models, so it cannot use one. (The desktop app has.)");
+        hint(ui, t, "This version can't store your own denoise models. Use the desktop app for that.");
         return;
     }
     hint(
@@ -571,7 +571,7 @@ fn speed_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, list: &
     hint(
         ui,
         t,
-        "Automatic uses the graphics card where it is faster than the processor: both are timed on this computer the first time a photo is made.",
+        "Automatic uses whichever is faster on this computer, the graphics card or the processor. Both are timed the first time a photo is denoised.",
     );
     hint(ui, t, &device_line(&status["device"], run_on));
     if run_on != "cpu" && status["device"]["retry"] == true {
@@ -606,11 +606,11 @@ fn speed_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, list: &
 fn photos_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, list: &Value, status: &Value) {
     heading(ui, t, "Photos");
     let mut auto = list["auto"].as_bool().unwrap_or(true);
-    if check(ui, "settings.denoiseAuto", &mut auto, "Make the denoised picture of the photos I am looking at") {
+    if check(ui, "settings.denoiseAuto", &mut auto, "Denoise photos automatically when I view them") {
         let _ = app.run("denoise.settings", json!({"auto": auto}));
         app.caches.denoise.epoch += 1;
     }
-    hint(ui, t, "Only photos whose AI Denoise amount is above 0 are made. Exports always make theirs if it is missing.");
+    hint(ui, t, "Applies to photos with AI Denoise above 0. Exports of those photos are always denoised, even when this is off.");
     let (running, queued) = (app.caches.denoise.running, app.caches.denoise.queued);
     progress_line(app, ui, t, status, running, queued);
     photos_queue_actions(ui, running, queued, |command, params| {
@@ -627,7 +627,7 @@ fn photos_queue_actions(ui: &mut egui::Ui, running: Option<(u64, u64)>, queued: 
     ui.horizontal(|ui| {
         // Measurement must neither publish automation targets nor dispatch commands.
         let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
-        let queue = Button::new(tr("Denoise all photos with an Amount")).id_salt("denoise:queueAll").show(ui);
+        let queue = Button::new(tr("Denoise all photos with AI Denoise above 0")).id_salt("denoise:queueAll").show(ui);
         if real {
             crate::widgets::register_response("denoise:queueAll", queue.response.rect, &queue.response);
         }
@@ -668,7 +668,7 @@ fn progress_line(app: &LightcraftApp, ui: &mut egui::Ui, t: &Tokens, status: &Va
         None if queued > 0 => hint(ui, t, &count(queued, "photo waiting", "photos waiting")),
         None => {
             let ready = status["ready"].as_u64().unwrap_or(0);
-            hint(ui, t, &count(ready, "photo has its denoised picture.", "photos have their denoised picture."))
+            hint(ui, t, &count(ready, "photo denoised.", "photos denoised."))
         }
     }
 }
@@ -681,8 +681,8 @@ fn cache_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, list: &
         ui,
         t,
         &tr_format!(
-            "{} · {}. Kept in the library's “denoise” folder; the oldest ones that no photo uses go first when the limit is reached.",
-            count(files, "cached picture", "cached pictures"),
+            "{} · {}. Stored in the library's “denoise” folder. When the limit is reached, the oldest unused ones are deleted first.",
+            count(files, "cached file", "cached files"),
             mb(Some(bytes))
         ),
     );
@@ -742,12 +742,12 @@ fn cache_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, list: &
 /// computer's, and only the comparison matters.
 fn device_line(d: &Value, run_on: &str) -> String {
     match d["kind"].as_str() {
-        _ if run_on == "cpu" => tr("The processor does the work.").into(),
+        _ if run_on == "cpu" => tr("Running on the processor.").into(),
         Some("gpu") => tr_format!("Running on {}.", d["adapter"].as_str().unwrap_or(tr("the graphics card"))),
         Some("cpu") => {
             tr_format!("Running on the processor: {}.", tr(d["reason"].as_str().unwrap_or("the graphics card is not used")).trim_end_matches('.'))
         }
-        _ => tr("The graphics card is set up when the next photo is made.").into(),
+        _ => tr("The graphics card is set up when the next photo is denoised.").into(),
     }
 }
 
@@ -1083,18 +1083,12 @@ pub fn model_dialog(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, info
     let download = info["download"].is_string();
     if download {
         let host = info["host"].as_str().unwrap_or("its own repository");
-        let after = if info["domain"] == "denoise" { "keeping your current default if set" } else { "makes AI Denoise available" };
-        ui.add(
-            egui::Label::new(
-                RichText::new(tr_format!(
-                    "Downloads from {host}. Once it has arrived and checked out, LightCraft installs it, {after}.",
-                    host = host,
-                    after = tr(after)
-                ))
-                .color(t.text_label),
-            )
-            .wrap(),
-        );
+        let text = if info["domain"] == "denoise" {
+            tr_format!("Downloads from {host}. LightCraft then verifies and installs the model, keeping your current default if set.", host = host)
+        } else {
+            tr_format!("Downloads from {host}. LightCraft then verifies and installs the model, and makes AI Denoise available.", host = host)
+        };
+        ui.add(egui::Label::new(RichText::new(text).color(t.text_label)).wrap());
     } else if info["domain"] == "denoise" && info["alreadyInstalled"] != true {
         hint(ui, t, "Installs this model and sets it as the default for AI Denoise.");
     }
