@@ -72,6 +72,8 @@ for entry in document_types:
     name = entry.get("CFBundleTypeName", "")
     assert entry.get("CFBundleTypeRole") == "Viewer", f"Info.plist document type {name!r} is not a Viewer"
     assert entry.get("LSHandlerRank") == "Alternate", f"Info.plist document type {name!r} is not Alternate rank"
+    extra_claims = {"CFBundleTypeExtensions", "CFBundleTypeOSTypes"} & set(entry)
+    assert not extra_claims, f"Info.plist document type {name!r} claims {sorted(extra_claims)}"
 claimed = {claimed for entry in document_types for claimed in entry.get("LSItemContentTypes", [])}
 assert claimed == {"com.adobe.raw-image"}, \
     f"Info.plist claims document types beyond the DNG claim of issue #3595: {sorted(claimed)}"
