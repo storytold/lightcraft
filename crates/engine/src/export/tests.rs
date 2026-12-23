@@ -620,7 +620,7 @@ fn metadata_policies() {
     assert_eq!(all.model.as_deref(), Some("Synthetic X2"));
     assert!((all.exposure_time.unwrap() - 0.004).abs() < 1e-9);
     // exposure compensation is a capture setting: it goes where the shutter time goes
-    assert!(all.exposure_bias.is_some_and(|ev| ev < 0.0));
+    assert_eq!(all.exposure_bias, p.meta.exposure_bias.map(f64::from));
     assert!(all.gps.is_some());
     let o = ExportOptions { metadata: MetadataPolicy::AllExceptCamera, remove_location: true, ..Default::default() };
     let m = export_metadata(&p, &Catalog::new(), &o).unwrap();
@@ -643,7 +643,7 @@ fn metadata_policies() {
     assert_eq!((back.copyright_marked, back.usage_terms.as_deref()), (Some(true), Some("Editorial use only")));
     assert_eq!(back.copyright_url.as_deref(), Some("https://example.com/rights"));
     assert!(back.gps.is_some());
-    assert!(back.exposure_bias.is_some_and(|ev| ev < 0.0), "{:?}", back.exposure_bias);
+    assert_eq!(back.exposure_bias, all.exposure_bias);
 }
 
 #[test]
