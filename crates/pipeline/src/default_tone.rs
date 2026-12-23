@@ -11,7 +11,6 @@
 
 use crate::SourceInfo;
 use crate::default_tone_model as m;
-use crate::imported::{PhotoCamera, camera_matches};
 use crate::tone::CameraTone;
 use lightcraft_color::spline::MonotoneCurve;
 use lightcraft_develop::{DevelopSettings, Process};
@@ -20,7 +19,7 @@ use lightcraft_develop::{DevelopSettings, Process};
 /// of the curve that leaves the camera's unedited photos no brighter or darker on average than the reference renders
 /// they were measured against. Each offset's photos, days and before/after error are in `docs/default-tone.md`, "The
 /// exposure offset"; the measurements stay outside the repository and only the fitted offsets are kept, as for the
-/// other V18 stages. New cameras go at the end ([`SHIPPED_EV`]).
+/// other V18 stages.
 const CAMERA_EV: [(&str, &str, f32); 5] = [
     ("Panasonic", "DC-S9", -0.10),
     ("Panasonic", "DC-S5", -0.04),
@@ -29,23 +28,9 @@ const CAMERA_EV: [(&str, &str, f32); 5] = [
     ("Sony", "ILCE-7CR", 0.35),
 ];
 
-/// How many of [`CAMERA_EV`], from the first, shipped with process V18.
-const SHIPPED_EV: usize = 4;
-
 /// The measured exposure offset of a camera in stops, 0 for a camera not measured.
 pub fn camera_ev(make: &str, model: &str) -> f32 {
     CAMERA_EV.iter().find(|(m, n, _)| make.trim().eq_ignore_ascii_case(m) && model.trim().eq_ignore_ascii_case(n)).map_or(0.0, |c| c.2)
-}
-
-/// What the offsets added after the curve shipped put in the cache key of a render on it, by the photo's camera as the
-/// catalog has it. 0 when none can apply: the camera isn't measured, or its offset shipped with the curve, so renders
-/// stored since then have it. The render takes the camera from the file ([`camera_ev`]), and the catalog may know less:
-/// a camera without its maker is matched by its model, and one that isn't recorded may be any of them, so its key has
-/// them all and no render from before an offset passes for a current one.
-pub fn added_ev_key(camera: PhotoCamera<'_>) -> u64 {
-    let may_be = |make: &str, model: &str| camera_matches(model, camera) || camera_matches(&format!("{make} {model}"), camera);
-    let added = CAMERA_EV.iter().skip(SHIPPED_EV).filter(|(make, model, _)| may_be(make, model));
-    added.fold(0, |key, (_, _, ev)| key.rotate_left(13) ^ u64::from(ev.to_bits()))
 }
 
 /// The default curve of `info` under `s`: from process V18, for a raw whose profile has no tone curve.
