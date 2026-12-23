@@ -61,8 +61,10 @@ pub fn sample(
         ops.vibrance = 0.;
         ops.saturation = 0.;
     }
-    // V18's Colour Grading acts after every probe's target
-    fp.ops.measured_grading = None;
+    // V18's Colour Grading acts after every target except a mask's Point Color
+    if input != ColorInput::MaskPoint {
+        fp.ops.measured_grading = None;
+    }
     let pixels = finish_with(&p, &fp, false, Stop::Color(input), |_, _, rgb| rgb);
     let q = plan.frame.norm_to_out(w, h).apply(pos);
     let mut lab = [0.; 3];

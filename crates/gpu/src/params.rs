@@ -317,6 +317,21 @@ fn proraw_fields(p: &mut Block, aux: &mut Vec<f32>, fp: &FinishParams) {
     }
 }
 
+/// Appends the masks' own Point Color table to `aux` and says whether any mask has a sample. `None` fails the render
+/// ([`FailKind::Fatal`]): there are more than [`MAX_MASK_POINTS`] samples.
+fn mask_point_table(aux: &mut Vec<f32>, masks: usize, mask_points: &[&[PointK]]) -> Option<bool> {
+    let total: usize = mask_points.iter().map(|k| k.len()).sum();
+    if total > MAX_MASK_POINTS {
+        fail(FailKind::Fatal, format!("{total} mask Point Color samples, at most {MAX_MASK_POINTS}"));
+        return None;
+    }
+    if total > 0 {
+        aux.extend((0..masks).map(|m| mask_points.get(m).map_or(0, |k| k.len()) as f32));
+        aux.extend(mask_points.iter().take(masks).flat_map(|k| k.iter().flat_map(|k| k.words())));
+    }
+    Some(total > 0)
+}
+
 /// The `finish` kernel's parameter block and auxiliary table (tone LUT | chroma curve | sRGB LUT | curve LUTs |
 /// mask terms | mask Point Color | light operator tables | ProRAW tone tables | LUT profile) for `fp` with `masks`
 /// (their local adjustments' terms) and `mask_points` (each mask's Point Color samples, in the same order). The crystal
@@ -383,15 +398,9 @@ pub fn finish_block(
     }
     // the masks' own Point Color: one sample count per mask, then every mask's samples in mask order
     let mpc_off = aux.len();
-    let total: usize = mask_points.iter().map(|k| k.len()).sum();
-    if total > MAX_MASK_POINTS {
-        fail(FailKind::Fatal, format!("{total} mask Point Color samples, at most {MAX_MASK_POINTS}"));
+    let Some(has_mpc) = mask_point_table(&mut aux, masks.len(), mask_points) else {
         return (Vec::new(), aux);
-    }
-    if total > 0 {
-        aux.extend((0..masks.len()).map(|m| mask_points.get(m).map_or(0, |k| k.len()) as f32));
-        aux.extend(mask_points.iter().take(masks.len()).flat_map(|k| k.iter().flat_map(|k| k.words())));
-    }
+    };
     let light_off = aux.len();
     let light = fp.light.as_ref().map_or(&[][..], |l| &l.ops[..]);
     let light = &light[..light.len().min(2)];
@@ -444,7 +453,7 @@ pub fn finish_block(
     p.u("H", fp.h as u32);
     p.u("NMASK", masks.len() as u32);
     p.u("MASK_OFF", mask_off as u32);
-    p.b("HAS_MPC", total > 0);
+    p.b("HAS_MPC", has_mpc);
     p.u("MPC_OFF", mpc_off as u32);
     p.u("SRGB_OFF", srgb_off as u32);
     p.u("CURVE_OFF", curve_off as u32);
