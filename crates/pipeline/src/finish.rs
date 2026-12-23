@@ -2112,6 +2112,25 @@ mod tests {
     }
 
     #[test]
+    fn a_straight_point_curve_with_its_ends_moved_in_holds_flat_past_them() {
+        // On the diagonal, but from (0.2, 0.2) to (0.8, 0.8): darker than 0.2 is held at 0.2, and
+        // lighter than 0.8 at 0.8, as the curve is drawn. Not a linear curve.
+        let ends = vec![Point::new(0.2, 0.2), Point::new(0.8, 0.8)];
+        let c = ToneCurve { master: ends.clone(), ..ToneCurve::default() };
+        let luts = curve_luts(&c).expect("ends moved in change the picture");
+        assert!((luts[1].v[0] - 0.2).abs() < 1e-3, "black held at 0.2: {}", luts[1].v[0]);
+        assert!((luts[1].v[1023] - 0.8).abs() < 1e-3, "white held at 0.8: {}", luts[1].v[1023]);
+        // On a channel too.
+        let c = ToneCurve { red: ends, ..ToneCurve::default() };
+        let luts = curve_luts(&c).expect("ends moved in change the picture");
+        assert!((luts[0].v[0] - 0.2).abs() < 1e-3);
+        assert!(luts[1].v[0].abs() < 1e-3, "green untouched");
+        // Points on the diagonal that reach both corners are linear.
+        let c = ToneCurve { master: vec![Point::new(0.0, 0.0), Point::new(0.5, 0.5), Point::new(1.0, 1.0)], ..ToneCurve::default() };
+        assert!(curve_luts(&c).is_none());
+    }
+
+    #[test]
     fn shared_tone_and_finish_match_pinned_legacy_values_at_neutral_highlights_and_channel_edges() {
         let disp = ToneMap::display(0.0, 0.0, 0.0);
         assert_eq!(disp.apply(0.0), 0.0);
