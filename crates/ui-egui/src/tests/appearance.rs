@@ -25,7 +25,7 @@ fn frame(app: &mut LightcraftApp, ctx: &egui::Context) {
 fn toast_colors(kind: ThemeKind, label: Option<lightcraft_catalog::ColorLabel>) -> (egui::Color32, egui::Color32) {
     let mut a = app();
     a.canvas_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 480.0)));
-    a.ui.toast = Some(("Edit on".into(), a.tick_now() + 10.0, label));
+    a.ui.toast = Some(("Edit on".into(), a.tick_now() + 10.0, label, None));
     let ctx = egui::Context::default();
     crate::theme::apply_kind(&ctx, kind);
     let mut output = ctx.run_ui(egui::RawInput::default(), |ui| crate::panels::toast(&mut a, ui.ctx()));

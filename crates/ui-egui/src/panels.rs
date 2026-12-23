@@ -155,7 +155,7 @@ pub fn toast(app: &mut LightcraftApp, ctx: &egui::Context) {
     let now = app.tick_now();
 
     if app.ui.toast.as_ref().is_some_and(|(_, until, _, _)| now > *until) {
-=======        app.ui.toast = None;
+        app.ui.toast = None;
     }
     if app.ui.kept_wb_toast.as_ref().is_some_and(|(_, until)| now > *until) {
         app.ui.kept_wb_toast = None;
@@ -207,7 +207,7 @@ pub fn toast(app: &mut LightcraftApp, ctx: &egui::Context) {
         }
         app.ui.kept_wb_toast = None;
         app.ui.metadata_failed_toast = None;
-=======        return;
+        return;
     }
     ctx.request_repaint_after(std::time::Duration::from_millis(TOAST_REPAINT_MS));
 }
@@ -215,7 +215,6 @@ pub fn toast(app: &mut LightcraftApp, ctx: &egui::Context) {
 fn toast_layer() -> egui::LayerId {
     egui::LayerId::new(egui::Order::Foreground, toast_id())
 }
-
 
 fn toast_surface_id() -> egui::Id {
     egui::Id::unique("toast-surface")
@@ -265,7 +264,6 @@ fn toast_live_region(ctx: &egui::Context, ends: [u64; 3], text: String, rect: Re
 fn toast_dismissed(ctx: &egui::Context, rect: Rect) -> bool {
     if craft::ui::runtime::measure::active(ctx) {
         return false;
-=======
     }
     let mut ui = egui::Ui::new(ctx.clone(), egui::Id::unique("toast-ui"), egui::UiBuilder::new().layer_id(toast_layer()).max_rect(rect));
     let surface = ui.interact(rect, toast_surface_id(), egui::Sense::CLICK);
@@ -285,6 +283,7 @@ fn toast_dismissed(ctx: &egui::Context, rect: Rect) -> bool {
     // egui also moves focus with the arrows: a canvas handle's must not land on a toast that just appeared
     if crate::canvas_keys::has_focus(ctx) {
         ctx.memory_mut(|m| m.ignore_focus(toast_close_id()));
+    }
     surface.is_pointer_button_down_on() || shown.clicked()
 }
 
