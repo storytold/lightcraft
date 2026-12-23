@@ -319,9 +319,9 @@ fn a_fujifilm_x_trans_iii_raf_reads_kelvin_through_its_neutral_pair() {
 }
 
 /// A merged DNG (Photo Merge) of a raw without colour matrices shows the As Shot temperature and tint its source
-/// shows, on every scale: through the measured matrices (ILCE-7M3), through the presets (ILCA-99M2), the relative
-/// scale's 6500 K / 0 (DSC-R1) and a file's own white (an unfitted format). Merges of real ILCE-7M3 brackets
-/// opened at 6113–7307 K / +115 where the ARWs show 3932–5268 K / +7.
+/// shows, on every scale: through the measured matrices (ILCE-7M3 and the RX1RM3 with AnalogBalance), through the
+/// presets (ILCA-99M2), the relative scale's 6500 K / 0 (DSC-R1) and a file's own white (an unfitted format).
+/// Merges of real ILCE-7M3 brackets opened at 6113–7307 K / +115 where the ARWs show 3932–5268 K / +7.
 #[test]
 fn a_merged_dng_shows_the_white_balance_its_source_shows() {
     use lightcraft_raw::{ColorData, RawFormat};
@@ -335,8 +335,20 @@ fn a_merged_dng_shows_the_white_balance_its_source_shows() {
         (8500.0, g(3136.0, 1300.0)),
     ]);
     let with_presets = ColorData { kelvin_presets: presets, ..Default::default() };
+    let rx1rm3 = meta("SONY", "DSC-RX1RM3");
+    let sensor_wb = [2.2929688f32, 1.0, 1.8417969];
+    let remaining_wb = [1.7126185f32, 1.0, 0.4980195];
+    let analog_balance = std::array::from_fn(|i| f64::from(sensor_wb[i]) / f64::from(remaining_wb[i]));
+    let balanced = ColorData { analog_balance: Some(analog_balance), ..Default::default() };
+    let camera = lightcraft_raw::spectral::find(rx1rm3.make.as_deref(), "DSC-RX1RM3").unwrap();
+    let expected = lightcraft_raw::spectral::as_shot_white_through(camera, &ColorData::default(), Some(sensor_wb)).unwrap();
+    let scale = WbScaleOf::new(RawFormat::Arw, &balanced, Some(remaining_wb), &rx1rm3);
+    let actual = scale.scale_white.unwrap();
+    assert!((actual.x - expected.x).abs() < 1e-6 && (actual.y - expected.y).abs() < 1e-6, "{actual:?} vs {expected:?}");
+
     let cases = [
         (RawFormat::Arw, ColorData::default(), [2.5039f32, 1.0, 1.5078], meta("SONY", "ILCE-7M3")),
+        (RawFormat::Arw, balanced, remaining_wb, rx1rm3),
         (RawFormat::Arw, with_presets, g(2500.0, 1668.0), meta("SONY", "ILCA-99M2")),
         (RawFormat::Arw, ColorData::default(), [2.2, 1.0, 1.6], meta("SONY", "DSC-R1")),
         (RawFormat::Rw2, ColorData::default(), [2.0, 1.0, 1.4], meta("Panasonic", "DC-G9")),
@@ -346,25 +358,11 @@ fn a_merged_dng_shows_the_white_balance_its_source_shows() {
         let source = WbScaleOf::new(format, &color, Some(mul), &meta);
         let t = lightcraft_raw::color::camera_transform_of(&color, own);
         let dng = crate::camera_preview::dng_colour(&color, &source.dng_white(&color, own), &t, None).unwrap();
+        assert_eq!(dng.analog_balance, color.analog_balance);
         let merged = WbScaleOf::new(RawFormat::Dng, &dng, None, &meta);
         let shown = source.as_shot(own);
         assert_eq!(merged.as_shot(lightcraft_raw::color::as_shot_white_of(&dng, None)), shown, "{:?}", meta.model);
     }
-}
-
-/// Sony M/S YCbCr ARWs carry `AnalogBalance` (`0x7313 / 0x7039`) and unapplied `wb_multipliers` (`0x7039`);
-/// without colour matrices in the file or presets, As Shot must not interpret `0x7039` alone through the sRGB
-/// fallback (which reads warm-shot files at >40000 K), and instead multiplies by `AnalogBalance`.
-#[test]
-fn sony_ycbcr_without_matrices_uses_full_sensor_wb_for_as_shot() {
-    use lightcraft_raw::{ColorData, RawFormat};
-    let meta = lightcraft_meta::Metadata { make: Some("SONY".into()), model: Some("DSC-RX1RM3".into()), ..Default::default() };
-    let color = ColorData { analog_balance: Some([1.338867, 1.0, 3.698242]), ..Default::default() };
-    let wb = [1.7126185f32, 1.0, 0.4980195];
-    let scale = WbScaleOf::new(RawFormat::Arw, &color, Some(wb), &meta);
-    let own = lightcraft_raw::color::as_shot_white_of(&color, Some(wb));
-    let (temp, _) = scale.as_shot(own);
-    assert!((4000.0..8000.0).contains(&temp), "expected daylight-range fallback, got {temp} K");
 }
 
 /// A RAF whose preview pointer is in its header, then a large raw tail the reader must not need.

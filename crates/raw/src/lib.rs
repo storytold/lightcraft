@@ -217,9 +217,8 @@ pub struct ColorData {
     /// ARWs store white-balanced linear YCbCr, so their `wb_multipliers` are unit and render as delivered. A white
     /// balance scale reads As Shot from these instead. Not a DNG tag.
     ///
-    /// Preparatory (issue #4078): nothing sets this for a decoded file yet. The RAW converter (`convert::color`)
-    /// passes `None` until LightCraft's `craft-raw` pin includes craft-libs#1413 and a follow-up maps its value, so
-    /// real M / S files still read As Shot from their unit multipliers.
+    /// Decoded files leave this unset until imported profiles develop for the same white (issue #4078).
+    /// For the RX1RM3 the converter splits the shot balance into analog balance and the gains still to apply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub balanced_with: Option<[f32; 3]>,
 }

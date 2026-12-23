@@ -136,20 +136,18 @@ fn load_bytes_now(
         // to its camera JPEG. (A chart pins colour, not a rendering: its curve would be a choice, and this one is the
         // camera's.)
         let kept_tone = match dcp {
-            Some(p) if p.color.profile.tone_curve.is_none() && p.default_black_render != 1 => {
-                raw.color.profile.tone_curve.as_ref().and_then(dng_tone_curve).or_else(|| {
-                    let own = raw.color.clone();
-                    // the same proxy as the starting colour's fit below: the DNG's lens opcodes back in, no embedded lens
-                    // (fitted with the file's baseline exposure on, as this profile's render keeps it: `applied_to` adds it)
-                    let tone = with_dng_lens_ops(&mut raw, dng_lens_ops.as_ref(), fitted.as_ref(), list3, |raw, embedded| {
-                        crate::camera_preview::starting_colour_at_file_gain(raw, &bytes, lens_geometry.as_ref(), embedded)
-                    })
-                    .2
-                    .map(|look| look.tone);
-                    raw.color = own;
-                    tone
+            Some(p) if p.color.profile.tone_curve.is_none() => raw.color.profile.tone_curve.as_ref().and_then(dng_tone_curve).or_else(|| {
+                let own = raw.color.clone();
+                // the same proxy as the starting colour's fit below: the DNG's lens opcodes back in, no embedded lens
+                // (fitted with the file's baseline exposure on, as this profile's render keeps it: `applied_to` adds it)
+                let tone = with_dng_lens_ops(&mut raw, dng_lens_ops.as_ref(), fitted.as_ref(), list3, |raw, embedded| {
+                    crate::camera_preview::starting_colour_at_file_gain(raw, &bytes, lens_geometry.as_ref(), embedded)
                 })
-            }
+                .2
+                .map(|look| look.tone);
+                raw.color = own;
+                tone
+            }),
             _ => None,
         };
         // An imported camera profile replaces the file's colour model (its matrices and look; the shot's white stays), so
@@ -354,16 +352,7 @@ impl WbScaleOf {
         let as_shot = usable_balance(color).or(wb_multipliers);
         let scale_white = match camera {
             Some(c) => lightcraft_raw::spectral::as_shot_white_through(c, color, as_shot),
-            None if presets => {
-                // `kelvin_presets` are calibrated in raw sensor space before `AnalogBalance` (e.g. Sony M/S ARWs
-                // where `wb_multipliers` holds unapplied `0x7039` and `analog_balance` holds `0x7313 / 0x7039`).
-                let sensor_wb = match (as_shot, color.analog_balance) {
-                    (Some(wb), Some(ab)) => Some([wb[0] * ab[0] as f32, wb[1] * ab[1] as f32, wb[2] * ab[2] as f32]),
-                    _ => as_shot,
-                };
-                lightcraft_raw::kelvin_presets::as_shot_white(color, sensor_wb)
-                    .or_else(|| color.analog_balance.map(|_| lightcraft_raw::color::as_shot_white_of(color, sensor_wb)))
-            }
+            None if presets => lightcraft_raw::kelvin_presets::as_shot_white(color, as_shot),
             None => None,
         };
         let covered = camera.is_some() || presets;

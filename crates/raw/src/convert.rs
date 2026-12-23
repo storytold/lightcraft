@@ -19,14 +19,16 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
     let format = crate::probe(bytes);
     // the white balance of these two is measured from the samples, so the probe decodes them too
     let estimate_wb = matches!(format, Some(RawFormat::Erf | RawFormat::Mef));
-    let mut img = if mode == Mode::Full || estimate_wb {
+    let (mut img, balanced_with) = if mode == Mode::Full || estimate_wb {
         let raw = craft_raw::decode(bytes)?;
         let metadata = metadata(bytes, raw.format, &raw.camera, raw.info().developed_size());
-        image(raw, metadata)
+        let balanced_with = raw.color.balanced_with;
+        (image(raw, metadata), balanced_with)
     } else {
         let info = craft_raw::probe_info(bytes)?;
         let metadata = metadata(bytes, info.format, &info.camera, info.developed_size());
-        header_image(info, metadata)
+        let balanced_with = info.color.balanced_with;
+        (header_image(info, metadata), balanced_with)
     };
     if estimate_wb && img.wb_multipliers.is_none() {
         img.wb_multipliers = estimated_wb(bytes, &img);
@@ -34,7 +36,7 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
     if mode == Mode::Header {
         img.data = craft_raw::RawData::U16(Vec::new());
     }
-    finish(bytes, &mut img);
+    finish(bytes, &mut img, balanced_with);
     Ok(img)
 }
 
@@ -43,33 +45,37 @@ pub(crate) fn decode_reduced(bytes: &[u8], min_long: usize) -> Result<Option<Raw
     // the developed size of the whole picture, which the metadata reports whatever copy the samples come from
     let full = craft_raw::probe_info(bytes)?;
     let metadata = metadata(bytes, full.format, &full.camera, full.developed_size());
+    let balanced_with = raw.color.balanced_with;
     let mut img = image(raw, metadata);
-    finish(bytes, &mut img);
+    finish(bytes, &mut img, balanced_with);
     Ok(Some(img))
 }
 
-/// Sony raw-IFD tag holding the unapplied white-balance gains `[R, G, B]` on downsized lossless (M / S) YCbCr
-/// ARWs: `0x7313` (`WB_RGGBLevels`) is the full shot WB, so `0x7313 / 0x7039` is the balance already baked into the
-/// YCbCr samples (`AnalogBalance`) and `0x7039` is the remaining gain to apply (`wb_multipliers`).
+const SONY_TONE_CURVE: u16 = 0x7010;
+
+/// The remaining white-balance gains `[R, G, B]` in an RX1RM3 downsized lossless YCbCr raw IFD.
+/// The full as-shot gains (`WB_RGGBLevels`, tag `0x7313`) divided by these gains give the
+/// `AnalogBalance` already baked into the samples.
 const SONY_YCBCR_WB: u16 = 0x7039;
 
 /// What LightCraft adds to every decoded file of these makers.
-fn finish(bytes: &[u8], img: &mut RawImage) {
+fn finish(bytes: &[u8], img: &mut RawImage, balanced_with: Option<[f32; 3]>) {
     // DNG writers state a white level the sensor may never reach; samples stuck at the real saturation point are
     // raised to the white level so they count as clipped
     if matches!(img.format, RawFormat::Dng | RawFormat::CfaTiff) {
         img.lift_clipped_samples();
     }
-    if img.format == RawFormat::Arw && img.cpp == 3 {
-        finish_sony_ycbcr_wb(bytes, img);
-    }
-    if img.format == RawFormat::Arw
-        && img.color.baseline_exposure == 0.0
-        && img.metadata.model.as_deref().is_some_and(|m| m.trim().eq_ignore_ascii_case("DSC-RX1RM3"))
-    {
-        // Matches Adobe DNG Converter's BaselineExposure (+0.35 EV) so DCP BaselineExposureOffset (-0.35)
-        // yields identical brightness between .ARW and .dng.
-        img.color.baseline_exposure = 0.35;
+    if img.format == RawFormat::Arw && img.metadata.model.as_deref().is_some_and(|m| m.trim().eq_ignore_ascii_case("DSC-RX1RM3")) {
+        if img.cpp == 3
+            && let Some(full_wb) = balanced_with
+        {
+            finish_sony_ycbcr_wb(bytes, img, full_wb);
+        }
+        if img.color.baseline_exposure == 0.0 {
+            // Matches Adobe DNG Converter's BaselineExposure (+0.35 EV) so DCP BaselineExposureOffset (-0.35)
+            // yields identical brightness between .ARW and .dng.
+            img.color.baseline_exposure = 0.35;
+        }
     }
     // a CRW's rotation is its ImageInfo record's, not an Exif tag's
     if img.format == RawFormat::Crw {
@@ -80,31 +86,29 @@ fn finish(bytes: &[u8], img: &mut RawImage) {
     }
 }
 
-fn finish_sony_ycbcr_wb(bytes: &[u8], img: &mut RawImage) {
-    let Ok(tiff) = Tiff::parse_with(bytes, &craft_tiff::ParseOptions { max_ifds: 64, ..Default::default() }) else {
+fn finish_sony_ycbcr_wb(bytes: &[u8], img: &mut RawImage, full_wb: [f32; 3]) {
+    if !full_wb.iter().all(|x| x.is_finite() && *x > 0.0) {
         return;
-    };
-    let Some(ifd0) = tiff.ifds.first() else { return };
-    let raw = ifd0.sub_ifds.first().unwrap_or(ifd0);
-    let Some(v) = raw.f64s(SONY_YCBCR_WB) else { return };
+    }
+    let Ok(tiff) = Tiff::parse(bytes) else { return };
+    // Use the same image directory as craft-raw's ARW decoder.
+    let raw = tiff
+        .all_ifds()
+        .into_iter()
+        .filter(|i| i.u16(t::PHOTOMETRIC) == Some(t::photometric::CFA) || i.contains(SONY_TONE_CURVE))
+        .max_by_key(|i| i.u64(t::IMAGE_WIDTH).unwrap_or(0).saturating_mul(i.u64(t::IMAGE_LENGTH).unwrap_or(0)));
+    let Some(v) = raw.and_then(|i| i.f64s(SONY_YCBCR_WB)) else { return };
     let &[r, g, b] = v.as_slice() else { return };
     if !(r.is_finite() && g.is_finite() && b.is_finite() && r > 0.0 && g > 0.0 && b > 0.0) {
         return;
     }
-    let wb_unapplied = [r / g, 1.0, b / g];
-    if !(0.1..=16.0).contains(&wb_unapplied[0]) || !(0.1..=16.0).contains(&wb_unapplied[2]) {
+    let wb = [r / g, 1.0, b / g];
+    if !(0.1..=16.0).contains(&wb[0]) || !(0.1..=16.0).contains(&wb[2]) {
         return;
     }
-    img.wb_multipliers = Some(wb_unapplied.map(|x| x as f32));
-    if let Some(full_wb) = img.color.balanced_with.take()
-        && full_wb.iter().all(|x| x.is_finite() && *x > 0.0)
-    {
-        let g_full = f64::from(full_wb[1]);
-        let ab = [f64::from(full_wb[0]) / g_full / wb_unapplied[0], 1.0, f64::from(full_wb[2]) / g_full / wb_unapplied[2]];
-        if ab.iter().all(|x| x.is_finite() && *x > 0.0) {
-            img.color.analog_balance = Some(ab);
-        }
-    }
+    let [r, g, b] = full_wb.map(f64::from);
+    img.color.analog_balance = Some([r / g / wb[0], 1.0, b / g / wb[2]]);
+    img.wb_multipliers = Some(wb.map(|x| x as f32));
 }
 
 /// The file's Exif as [`Metadata`], with `size` (the developed size) as its width and height. A CRW has no Exif:
@@ -175,7 +179,8 @@ pub(crate) fn color(c: craft_raw::ColorData) -> ColorData {
         baseline_sharpness: c.baseline_sharpness,
         profile: c.profile,
         kelvin_presets: c.kelvin_presets.and_then(|k| kelvin_presets(&k)),
-        balanced_with: c.balanced_with,
+        // The decoder's balance is used only to split the RX1RM3 YCbCr gains in finish.
+        balanced_with: None,
     }
 }
 
@@ -212,83 +217,6 @@ fn image(r: craft_raw::RawImage, metadata: Metadata) -> RawImage {
         opcodes: r.opcodes,
         metadata,
         lens_metadata: r.lens_metadata,
-    }
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod sony_ycbcr_tests {
-    use super::*;
-
-    fn synthetic_sony_ycbcr_tiff(with_7039: bool) -> Vec<u8> {
-        use craft_tiff::writer::srational;
-        use craft_tiff::{ByteOrder, IfdBuilder, TiffWriter, Value};
-        let mut sub = IfdBuilder::new();
-        sub.set(t::IMAGE_WIDTH, Value::Short(vec![4]));
-        sub.set(t::IMAGE_LENGTH, Value::Short(vec![4]));
-        if with_7039 {
-            sub.set(
-                SONY_YCBCR_WB,
-                Value::Rational(
-                    [1.7126185, 1.0, 0.4980195]
-                        .into_iter()
-                        .map(|v| {
-                            let (n, d) = srational(v);
-                            (n as u32, d as u32)
-                        })
-                        .collect(),
-                ),
-            );
-        }
-        let mut ifd0 = IfdBuilder::new();
-        ifd0.set(t::MAKE, Value::Ascii("SONY".into()));
-        ifd0.set(t::MODEL, Value::Ascii("DSC-RX1RM3".into()));
-        ifd0.add_sub_ifd(sub);
-        TiffWriter::new(ByteOrder::Little, false).write(&[ifd0]).unwrap()
-    }
-
-    #[test]
-    fn sony_ycbcr_reads_unapplied_wb_and_analog_balance() {
-        let tiff = synthetic_sony_ycbcr_tiff(true);
-        let mut img = RawImage {
-            format: RawFormat::Arw,
-            width: 4,
-            height: 4,
-            cpp: 3,
-            data: crate::RawData::U16(Vec::new()),
-            cfa: None,
-            bits: 14,
-            black: Default::default(),
-            white: vec![16895.0],
-            active_area: Rect { x: 0, y: 0, width: 4, height: 4 },
-            crop: Rect { x: 0, y: 0, width: 4, height: 4 },
-            orientation: Orientation::Normal,
-            color: ColorData { balanced_with: Some([2.2929688, 1.0, 1.8417969]), ..Default::default() },
-            wb_multipliers: Some([1.0, 1.0, 1.0]),
-            linearized: false,
-            pixel_aspect: 1.0,
-            opcodes: Default::default(),
-            metadata: Default::default(),
-            lens_metadata: Default::default(),
-        };
-        finish(&tiff, &mut img);
-        let wb = img.wb_multipliers.unwrap();
-        assert!((wb[0] - 1.7126).abs() < 1e-3 && (wb[2] - 0.4980).abs() < 1e-3, "{wb:?}");
-        let ab = img.color.analog_balance.unwrap();
-        assert!((ab[0] - 1.3389).abs() < 1e-3 && (ab[2] - 3.6982).abs() < 1e-3, "{ab:?}");
-        assert_eq!(img.color.balanced_with, None);
-
-        // Without 0x7039, unit multipliers and balanced_with stay intact.
-        let tiff_no = synthetic_sony_ycbcr_tiff(false);
-        let mut img_no = RawImage {
-            wb_multipliers: Some([1.0, 1.0, 1.0]),
-            color: ColorData { balanced_with: Some([2.2929688, 1.0, 1.8417969]), ..Default::default() },
-            ..img
-        };
-        finish(&tiff_no, &mut img_no);
-        assert_eq!(img_no.wb_multipliers, Some([1.0, 1.0, 1.0]));
-        assert_eq!(img_no.color.analog_balance, None);
-        assert!(img_no.color.balanced_with.is_some());
     }
 }
 
@@ -438,5 +366,80 @@ mod tests {
         assert_eq!(iso(&rw2(None, None)), Some(160));
         assert_eq!(iso(&rw2(None, Some(320))), Some(320));
         assert_eq!(iso(&rw2(Some(400), Some(320))), Some(400));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod sony_ycbcr_tests {
+    use super::*;
+
+    fn synthetic_sony_ycbcr_tiff(model: &str, with_7039: bool) -> Vec<u8> {
+        use craft_tiff::{ByteOrder, IfdBuilder, TiffWriter, Value};
+        let mut sub = IfdBuilder::new();
+        sub.set(t::IMAGE_WIDTH, Value::Short(vec![4]));
+        sub.set(t::IMAGE_LENGTH, Value::Short(vec![4]));
+        sub.set(SONY_TONE_CURVE, Value::Short(vec![0; 4]));
+        if with_7039 {
+            sub.set(SONY_YCBCR_WB, Value::Rational(vec![(17_126_185, 10_000_000), (1, 1), (4_980_195, 10_000_000)]));
+        }
+        let mut ifd0 = IfdBuilder::new();
+        ifd0.set(t::MAKE, Value::Ascii("SONY".into()));
+        ifd0.set(t::MODEL, Value::Ascii(model.into()));
+        let mut preview = IfdBuilder::new();
+        preview.set(t::IMAGE_WIDTH, Value::Short(vec![8]));
+        preview.set(t::IMAGE_LENGTH, Value::Short(vec![8]));
+        preview.set(SONY_YCBCR_WB, Value::Short(vec![3, 1, 2]));
+        ifd0.add_sub_ifd(preview);
+        ifd0.add_sub_ifd(sub);
+        TiffWriter::new(ByteOrder::Little, false).write(&[ifd0]).unwrap()
+    }
+
+    #[test]
+    fn sony_ycbcr_reads_unapplied_wb_and_analog_balance() {
+        let rx1rm3 = "DSC-RX1RM3";
+        let full_wb = Some([2.2929688, 1.0, 1.8417969]);
+        let tiff = synthetic_sony_ycbcr_tiff(rx1rm3, true);
+        let raw = RawImage {
+            format: RawFormat::Arw,
+            width: 4,
+            height: 4,
+            cpp: 3,
+            data: crate::RawData::U16(Vec::new()),
+            cfa: None,
+            bits: 14,
+            black: Default::default(),
+            white: vec![16895.0],
+            active_area: Rect { x: 0, y: 0, width: 4, height: 4 },
+            crop: Rect { x: 0, y: 0, width: 4, height: 4 },
+            orientation: Orientation::Normal,
+            color: color(craft_raw::ColorData { balanced_with: full_wb, ..Default::default() }),
+            wb_multipliers: Some([1.0, 1.0, 1.0]),
+            linearized: false,
+            pixel_aspect: 1.0,
+            opcodes: Default::default(),
+            metadata: Metadata { model: Some(rx1rm3.into()), ..Default::default() },
+            lens_metadata: Default::default(),
+        };
+        let mut img = raw.clone();
+        finish(&tiff, &mut img, full_wb);
+        let wb = img.wb_multipliers.unwrap();
+        assert!((wb[0] - 1.7126).abs() < 1e-3 && (wb[2] - 0.4980).abs() < 1e-3, "{wb:?}");
+        let ab = img.color.analog_balance.unwrap();
+        assert!((ab[0] - 1.3389).abs() < 1e-3 && (ab[2] - 3.6982).abs() < 1e-3, "{ab:?}");
+        assert_eq!(img.color.balanced_with, None);
+
+        for (model, cpp, with_7039, source_balance) in
+            [(rx1rm3, 3, false, full_wb), ("ILCE-7RM5", 3, true, full_wb), (rx1rm3, 1, true, full_wb), (rx1rm3, 3, true, None)]
+        {
+            let tiff = synthetic_sony_ycbcr_tiff(model, with_7039);
+            let mut img = raw.clone();
+            img.metadata.model = Some(model.into());
+            img.cpp = cpp;
+            finish(&tiff, &mut img, source_balance);
+            assert_eq!(img.wb_multipliers, raw.wb_multipliers, "{model}, {cpp}, {with_7039}");
+            assert_eq!(img.color.analog_balance, None);
+            assert_eq!(img.color.balanced_with, None);
+        }
     }
 }
