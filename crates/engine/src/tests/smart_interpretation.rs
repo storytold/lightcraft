@@ -151,12 +151,67 @@ fn opening_refresh_keeps_a_usable_flat_proxy_if_the_shard_cannot_be_written() {
     let target = crate::smart::sharded_file_path(&dir, &x.photo());
     let flat = dir.join(target.file_name().unwrap());
     let bytes = write_proxy(&flat, Some(&SourceInfo { raw: true, ..Default::default() }), true);
+    let decoded = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = decoded.clone();
+    let loader = x.s.media.file_loader.clone().unwrap();
+    x.s.media.file_loader = Some(Arc::new(move |path, edge, options| {
+        let source = loader(path, edge, options)?;
+        count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(source)
+    }));
     std::fs::create_dir_all(&target).unwrap();
     crate::cmd::previews::refresh_stale_smart_previews(&mut x.s).unwrap().join().unwrap();
-    assert!(crate::cmd::previews::refresh_stale_smart_previews(&mut x.s).is_none());
+    assert!(decoded.load(std::sync::atomic::Ordering::Relaxed) > 0, "the original decoded before the write failed");
+    assert!(!crate::smart::look_checked(&dir), "failed writes must leave the opening refresh pending");
+    assert!(!crate::smart::source_checked(&dir));
     assert_eq!(std::fs::read(&flat).unwrap(), bytes);
     assert!(x.status());
     assert!(!x.build()["failed"].as_array().unwrap().is_empty(), "an explicit retry reports the write failure");
+    std::fs::remove_dir(&target).unwrap();
+    drop(x.s);
+    x.s = Session::new().with_fs();
+    x.s.open_library(x.dir.join("library"), false).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !crate::smart::look_checked(&dir) || !crate::smart::source_checked(&dir) {
+        assert!(Instant::now() < deadline, "reopening retries and completes the recovered refresh");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(crate::smart::is_valid(&target));
+    assert!(!crate::smart::is_stale(&target));
+}
+
+#[test]
+fn refreshing_legacy_proxies_invalidates_decoded_sources_from_every_layout() {
+    for (name, content_only, flat) in [("flat", false, true), ("legacy-shard", true, false), ("legacy-flat", true, true)] {
+        let mut x = Lib::new(&format!("decoded-{name}"), true);
+        let photo = x.photo();
+        let dir = x.smart_dir();
+        let target = crate::smart::sharded_file_path(&dir, &photo);
+        let previous = if content_only { old_path(&dir, &photo, flat) } else { dir.join(target.file_name().unwrap()) };
+        write_proxy(&previous, Some(&SourceInfo { raw: true, ..Default::default() }), true);
+        let offline = x.dir.join("offline.dng");
+        std::fs::rename(&x.file, &offline).unwrap();
+        let old = x.s.media.source_ref(&photo, SourceLevel::Preview).load_source().unwrap();
+        assert_eq!(old.proxy_path.as_ref(), Some(&previous));
+        let levels = [SourceLevel::Thumb, SourceLevel::Preview, SourceLevel::Full];
+        for level in levels {
+            x.s.media.insert_source(x.id, level, old.clone());
+            assert!(x.s.media.has_source(x.id, level));
+        }
+        std::fs::rename(&offline, &x.file).unwrap();
+        crate::cmd::previews::refresh_stale_smart_previews(&mut x.s).unwrap().join().unwrap();
+        assert!(crate::smart::is_valid(&target));
+        assert!(!crate::smart::is_stale(&target));
+        std::fs::rename(&x.file, &offline).unwrap();
+        for level in levels {
+            assert!(!x.s.media.has_source(x.id, level), "the old {level:?} decode must expire after migration");
+            x.s.media.insert_source(x.id, level, old.clone());
+            assert!(!x.s.media.has_source(x.id, level), "late old decodes must stay out of the cache");
+            let fresh = x.s.media.source_ref(&photo, level).load_source().unwrap();
+            assert_eq!(fresh.proxy_path.as_ref(), Some(&target));
+            assert!(!Arc::ptr_eq(&old.image, &fresh.image));
+        }
+    }
 }
 
 #[test]

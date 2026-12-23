@@ -1257,7 +1257,7 @@ struct SmartCounts {
     /// Of those kept as they were: out of date, but the original can't be read now (offline), so
     /// the stored look stays and the next run with the original online rebuilds them.
     stale_kept: usize,
-    /// A usable stale proxy is waiting for its original to come back online.
+    /// A usable stale proxy could not be replaced and needs another opening refresh.
     retry_refresh: bool,
     /// Of those kept as they were: written by a newer build (a look, encode or raw decode version above this build's).
     newer_kept: usize,
@@ -1541,10 +1541,11 @@ fn smart_jobs(
                         rendered
                             .update_scope(ages.scope, || {
                                 write()?;
+                                let tick = lightcraft_preview::next_tick();
                                 refreshes
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .insert(path.to_owned(), lightcraft_preview::next_tick());
+                                    .extend(candidates.iter().cloned().map(|candidate| (candidate, tick)));
                                 Ok(true)
                             })
                             .map(|_| ())
@@ -1570,7 +1571,7 @@ fn smart_jobs(
                         log::info!("smart preview {} keeps its older look: {e}", existing.display());
                         n.built += 1;
                         n.stale_kept += 1;
-                        n.retry_refresh |= !loaded;
+                        n.retry_refresh = true;
                     }
                     // As with an old look, retry an unreadable original on explicit Build.
                     // A broken proxy is neither usable nor a reason to rescan the entire library.
