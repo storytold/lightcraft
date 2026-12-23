@@ -26,7 +26,7 @@
   move with the keyword, as they do when it is renamed in the Keyword List itself.
 
 ### Name boxes find people by any part of their name
-- Naming a face now offers every named person whose name contains what you type, so "jane" finds "Doe, Jane" too.
+- Naming a face now also offers named people whose name contains what you type, so "jane" finds "Doe, Jane" too.
   Names that start with it still come first. This works in the unnamed faces' name box and in the one under a face
   in Detail.
 
