@@ -973,7 +973,8 @@ pub(super) fn color_range_pick(app: &mut LightcraftApp, ui: &egui::Ui, resp: &eg
     }
     // The framework gives a frame at most one press, as its last pointer event: a release in this frame
     // is an earlier press's, so it is paired before this frame's press is kept.
-    let released = released_at(ui);
+    let release = release_event(ui);
+    let released = release.map(|(pos, _)| pos);
     let ended: Option<AreaPress> = released.and_then(|_| ui.data(|d| d.get_temp(color_area_press())));
     if released.is_some() {
         forget_color_area_press(ui.ctx());
@@ -993,7 +994,11 @@ pub(super) fn color_range_pick(app: &mut LightcraftApp, ui: &egui::Ui, resp: &eg
             None => d.remove::<AreaPress>(color_area_press()),
         });
     }
-    let add = ui.input(|i| i.modifiers.shift);
+    // ⇧ as it was held at the release, which may be gone from the frame's state by its end
+    let add = match release {
+        Some((_, m)) => m.shift,
+        None => ui.input(|i| i.modifiers.shift),
+    };
     if resp.clicked() {
         // (where it was let go: the pointer may be on the next press by now)
         if let Some(q) = released.or_else(|| resp.interact_pointer_pos()) {
@@ -1746,9 +1751,15 @@ fn grip_gestures(
 
 /// Where a primary release among this frame's events let go.
 fn released_at(ui: &egui::Ui) -> Option<egui::Pos2> {
+    release_event(ui).map(|(pos, _)| pos)
+}
+
+/// Where a primary release among this frame's events let go, and the modifiers held at that moment
+/// (the frame's own modifiers are those at its end, after a key lifted in the same frame).
+fn release_event(ui: &egui::Ui) -> Option<(egui::Pos2, egui::Modifiers)> {
     ui.input(|i| {
         i.events.iter().find_map(|e| match e {
-            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => Some(*pos),
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers } => Some((*pos, *modifiers)),
             _ => None,
         })
     })
