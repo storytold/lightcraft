@@ -105,6 +105,22 @@ An AI preset has no hover preview while its new selections are unknown. After a 
 apply, adjust the masks in Masking. The preset Amount slider is unavailable for that operation.
 Auto Sync and applying presets during import do not run this recomputation.
 
+### When only some settings need AI
+
+If SAM 3 cannot run, a Sync or preset that needs new AI selections leaves every
+destination unchanged, including adjustments such as exposure. This keeps the edit
+together and avoids using a selection from the wrong photo.
+
+- To sync the other settings now, reopen **Sync Settings…**, clear **Masking** and sync again.
+- For a saved preset, restore the model or the connection to the worker and retry.
+  To work offline without the model, save a separate preset without **Masking** from
+  the edited source photo. Applying a preset always uses its saved groups.
+
+A successful calculation that finds no match still applies the other adjustments.
+The thumbnail warning identifies the empty selection.
+
+### Remote processing
+
 If you set `LIGHTCRAFT_SAM3_REMOTE`, the [remote worker](#remote-metal-inference) receives
 a rendered preview of each destination that needs inference and the descriptions or clicks.
 This includes Sync with Masking and presets that add AI masks, even when applied by a

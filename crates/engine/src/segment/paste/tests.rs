@@ -1089,3 +1089,36 @@ fn replacing_a_recipe_while_inference_runs_does_not_credit_the_replacement() {
     assert!(done.changed);
     assert!(done.applied_preset.is_none());
 }
+
+#[cfg(feature = "sam")]
+#[test]
+fn failed_inference_keeps_mixed_edits_together_and_light_can_sync_separately() {
+    let model = DamagedModel::new();
+    let (mut s, source, target) = copied();
+    let before = s.develop_of(target).unwrap();
+    let exposure = s.develop_of(source).unwrap().light.exposure;
+    assert_ne!(before.light.exposure, exposure);
+    let groups = json!(["light", "masks"]);
+    let preset = s.execute("preset.create", &json!({"name":"Mixed", "groups":groups})).unwrap();
+    s.execute("library.select", &json!({"ids":[source.0,target.0],"active":source.0})).unwrap();
+    s.segmenter.background = true;
+    s.segmenter.dir = Some(model.0.clone());
+    let commits = s.commits();
+    for (command, params) in [("develop.sync", json!({"groups":groups})), ("preset.apply", json!({"id":preset["id"], "ids":[target.0]}))] {
+        s.execute(command, &params).unwrap();
+        let pending = s.segmenter.paste.as_mut().unwrap();
+        assert_eq!(pending.targets[0].settings.light.exposure, exposure);
+        let (tx, rx) = mpsc::channel();
+        pending.flight.as_mut().unwrap().rx = rx;
+        tx.send(outcome(Err("inference failed".into()))).unwrap();
+        let result = s.segment_poll();
+        assert!(!result.changed && result.applied_preset.is_none());
+        assert_eq!(result.messages, ["inference failed"]);
+        assert_eq!(s.develop_of(target).unwrap(), before);
+        assert_eq!(s.commits(), commits);
+    }
+    s.execute("develop.sync", &json!({"groups":["light"]})).unwrap();
+    let after = s.develop_of(target).unwrap();
+    assert_eq!(after.light.exposure, exposure);
+    assert_eq!(after.masks, before.masks);
+}
