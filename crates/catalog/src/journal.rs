@@ -1675,6 +1675,7 @@ mod tests_format_table {
             FILM_FORMAT_VERSION,
             ALBUM_ORDER_FORMAT_VERSION,
             DNG_ORIGIN_FORMAT_VERSION,
+            FUJI_RECIPE_FORMAT_VERSION,
         ];
         let mut sorted = versions.to_vec();
         sorted.sort_unstable();
@@ -1689,6 +1690,8 @@ mod tests_format_table {
             .lines()
             .skip_while(|line| line.trim_end() != "//! # Format versions")
             .map_while(|line| line.strip_prefix("//!"))
+            .skip(1)
+            .take_while(|line| !line.trim_start().starts_with('#'))
             .filter_map(|line| line.trim_start().trim_start_matches('|').split_once('|'))
             .filter_map(|(cell, _)| cell.trim().parse::<u32>().ok())
             .collect()
@@ -1707,5 +1710,11 @@ mod tests_format_table {
     fn format_table_row_without_a_leading_pipe_is_counted() {
         let source = "//! # Format versions\n//!\n//! | Version | Adds |\n//! |---|---|\n//! | 1 | one |\n//! 1 | another |\n";
         assert_eq!(format_table_rows(source), [1, 1]);
+    }
+
+    #[test]
+    fn format_table_rows_stop_at_the_next_heading() {
+        let source = "//! # Format versions\n//!\n//! | 1 | one |\n//!\n//! # Later section\n//!\n//! | 7 | other |\n";
+        assert_eq!(format_table_rows(source), [1]);
     }
 }
