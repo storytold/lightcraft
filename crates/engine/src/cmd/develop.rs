@@ -26,6 +26,55 @@ fn active(s: &Session, c: &str) -> Result<PhotoId> {
     s.active().ok_or_else(|| bad(c, "no active photo"))
 }
 
+/// `develop.merge` on photo `id`, with the slider values `vals` set first: checked together, written once.
+/// `select`: make `id` the selection once every check has passed.
+fn merge_into(s: &mut Session, p: &Value, cmd: &str, id: PhotoId, vals: &[(String, f64)], select: bool) -> Result<Value> {
+    let partial = p.get("settings").cloned().ok_or_else(|| bad(cmd, "missing settings"))?;
+    let label = edit_label(p, cmd)?.to_string();
+    // the camera rule `develop.profile` keeps: a profile made for another camera than this photo's is refused,
+    // naming both cameras (it would render as no profile here)
+    if let Some(why) = partial.get("profile").and_then(|g| g.get("id")).and_then(Value::as_str).and_then(|pid| s.profile_misfit(pid, id)) {
+        return Err(bad(cmd, why));
+    }
+    let info = s.source_info(id);
+    let before = s.develop_of(id).unwrap_or_default();
+    let wb = partial.get("wb").and_then(Value::as_object);
+    let named = |key: &str| wb.is_some_and(|w| w.contains_key(key));
+    let numbers_only = !named("mode") && (named("temp") || named("tint"));
+    let mut base = (*before).clone();
+    if !vals.is_empty() {
+        apply_values(vals, &mut base, &info, crop_dims(s, id));
+        // values that change a scan's conversion, with one white balance number given: the other comes from the new
+        // conversion's Auto. Only then, as a refresh made here counts as an edit for Auto Sync
+        if base.wb.mode == WbMode::Auto
+            && numbers_only
+            && !(named("temp") && named("tint"))
+            && !super::converts_alike(&before, &base)
+            && let Err(e) = s.refresh_auto_wb(id, &before, &mut base)
+        {
+            log::warn!("Auto white balance on photo {}: {e}", id.0);
+            s.auto_wb_kept.push(id);
+        }
+    }
+    let mut d = merge_settings_for_photo(&base, &partial, &info).map_err(|e| bad(cmd, e.to_string()))?;
+    // (a changed balance choice without a measurement of its own measures the scan again)
+    super::negative::measure_for_choice(s, id, &base, &mut d, &partial, cmd)?;
+    if select {
+        s.execute("library.select", &serde_json::json!({"ids": [id.0], "active": id.0}))?;
+    }
+    // (a white balance the merge names is asked for, also during a drag: see `edit_naming_wb`)
+    s.names_wb = wb_partial_names_a_field(&partial) || vals.iter().any(|(k, _)| k.starts_with("wb."));
+    // a partial that names white balance numbers but no mode on a photo already on Auto sets those numbers
+    // (Auto keeps its mode and reads them back); a partial that names Auto, or brings it, is the photo's own
+    // Auto, worked out by the commit
+    if numbers_only && base.wb.mode == WbMode::Auto && super::converts_alike(&base, &d) {
+        s.set_develop_with_wb_numbers(id, d, &label)?;
+    } else {
+        s.set_develop(id, d, &label)?;
+    }
+    ok()
+}
+
 /// Modify the active photo's settings with `f` and commit (or preview during an interaction).
 pub(super) fn edit(s: &mut Session, c: &str, label: &str, f: impl FnOnce(&mut DevelopSettings) -> Result<()>) -> Result<Value> {
     edit_naming_wb(s, c, label, false, f)
@@ -528,6 +577,48 @@ macro_rules! perspective_mode {
     };
 }
 
+/// The `control`+`value` / `values` a command names, every control known and every value a number.
+fn control_values(p: &Value, c: &str) -> Result<Vec<(String, f64)>> {
+    let mut vals: Vec<(String, f64)> = Vec::new();
+    if let (Some(k), Some(v)) = (str_param(p, "control"), p.get("value").and_then(Value::as_f64)) {
+        vals.push((k.to_string(), v));
+    }
+    if let Some(o) = p.get("values").and_then(Value::as_object) {
+        for (k, v) in o {
+            vals.push((k.clone(), v.as_f64().ok_or_else(|| bad(c, format!("`{k}` must be a number")))?));
+        }
+    }
+    if vals.is_empty() {
+        return Err(bad(c, "give `control`+`value` or `values`"));
+    }
+    for (k, _) in &vals {
+        if controls::find(k).is_none() {
+            return Err(bad(c, format!("unknown control `{k}`")));
+        }
+    }
+    Ok(vals)
+}
+
+/// Sets `vals` on `d`, as `develop.set` does.
+fn apply_values(vals: &[(String, f64)], d: &mut DevelopSettings, info: &lightcraft_pipeline::SourceInfo, dims: (f64, f64)) {
+    let angle = vals.iter().any(|(k, _)| k == CROP_ANGLE);
+    let before = d.crop.geometry;
+    if vals.iter().any(|(k, _)| k == "wb.temp" || k == "wb.tint") {
+        lightcraft_pipeline::local::normalize_wb(d, info);
+        if d.wb.mode == WbMode::AsShot {
+            d.wb.temp = info.as_shot_temp;
+            d.wb.tint = info.as_shot_tint;
+        }
+    }
+    for (k, v) in vals {
+        controls::set(d, k, *v);
+        if k == "wb.temp" || k == "wb.tint" {
+            d.wb.mode = WbMode::Custom;
+        }
+    }
+    refit_crop_angle(angle, before, d, dims);
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
@@ -538,42 +629,9 @@ pub fn specs() -> Vec<CommandSpec> {
             "{control?: controlId, value?: number, values?: {controlId: number}, ids?: [photo], interaction?: number} — see develop.controls; `crop.angle` turns the crop as crop.straighten does (kept if it still fits, else the largest of its aspect inside the photo)",
             has_active,
             |s, p| {
-                let mut vals: Vec<(String, f64)> = Vec::new();
-                if let (Some(c), Some(v)) = (str_param(p, "control"), p.get("value").and_then(Value::as_f64)) {
-                    vals.push((c.to_string(), v));
-                }
-                if let Some(o) = p.get("values").and_then(Value::as_object) {
-                    for (k, v) in o {
-                        vals.push((k.clone(), v.as_f64().ok_or_else(|| bad("develop.set", format!("`{k}` must be a number")))?));
-                    }
-                }
-                if vals.is_empty() {
-                    return Err(bad("develop.set", "give `control`+`value` or `values`"));
-                }
-                for (k, _) in &vals {
-                    if controls::find(k).is_none() {
-                        return Err(bad("develop.set", format!("unknown control `{k}`")));
-                    }
-                }
+                let vals = control_values(p, "develop.set")?;
                 let label = if vals.len() == 1 { controls::find(&vals[0].0).map(|c| c.label).unwrap_or("Edit").to_string() } else { "Edit".into() };
-                let angle = vals.iter().any(|(k, _)| k == CROP_ANGLE);
-                let apply = |d: &mut DevelopSettings, info: &lightcraft_pipeline::SourceInfo, dims: (f64, f64)| {
-                    let before = d.crop.geometry;
-                    if vals.iter().any(|(k, _)| k == "wb.temp" || k == "wb.tint") {
-                        lightcraft_pipeline::local::normalize_wb(d, info);
-                        if d.wb.mode == WbMode::AsShot {
-                            d.wb.temp = info.as_shot_temp;
-                            d.wb.tint = info.as_shot_tint;
-                        }
-                    }
-                    for (k, v) in &vals {
-                        controls::set(d, k, *v);
-                        if k == "wb.temp" || k == "wb.tint" {
-                            d.wb.mode = WbMode::Custom;
-                        }
-                    }
-                    refit_crop_angle(angle, before, d, dims);
-                };
+                let apply = |d: &mut DevelopSettings, info: &lightcraft_pipeline::SourceInfo, dims: (f64, f64)| apply_values(&vals, d, info, dims);
                 if let Some(ids) = super::photo_ids(p, "develop.set")? {
                     let ops = ids
                         .iter()
@@ -621,32 +679,33 @@ pub fn specs() -> Vec<CommandSpec> {
             })
         }),
         cmd!("develop.merge", "Apply Settings JSON", [], None, "{settings: partial DevelopSettings JSON, label?}", has_active, |s, p| {
-            let partial = p.get("settings").cloned().ok_or_else(|| bad("develop.merge", "missing settings"))?;
-            let label = edit_label(p, "develop.merge")?.to_string();
             let id = active(s, "develop.merge")?;
-            // the camera rule `develop.profile` keeps: a profile made for another camera than this photo's is refused,
-            // naming both cameras (it would render as no profile here)
-            if let Some(why) = partial.get("profile").and_then(|g| g.get("id")).and_then(Value::as_str).and_then(|pid| s.profile_misfit(pid, id)) {
-                return Err(bad("develop.merge", why));
-            }
-            let info = s.source_info(id);
-            let before = s.develop_of(id).unwrap_or_default();
-            let mut d = merge_settings_for_photo(&before, &partial, &info).map_err(|e| bad("develop.merge", e.to_string()))?;
-            // (a changed balance choice without a measurement of its own measures the scan again)
-            super::negative::measure_for_choice(s, id, &before, &mut d, &partial, "develop.merge")?;
-            // (a white balance the merge names is asked for, also during a drag: see `edit_naming_wb`)
-            s.names_wb = wb_partial_names_a_field(&partial);
-            // a partial that names white balance numbers but no mode on a photo already on Auto sets those numbers
-            // (Auto keeps its mode and reads them back); a partial that names Auto, or brings it, is the photo's own
-            // Auto, worked out by the commit
-            let numbers_only = partial.get("wb").and_then(Value::as_object).is_some_and(|w| !w.contains_key("mode"));
-            if numbers_only && before.wb.mode == WbMode::Auto && super::converts_alike(&before, &d) {
-                s.set_develop_with_wb_numbers(id, d, &label)?;
-            } else {
-                s.set_develop(id, d, &label)?;
-            }
-            ok()
+            merge_into(s, p, "develop.merge", id, &[], false)
         }),
+        // a command of its own, so an app too old to take `values` refuses the call instead of dropping them (#5727)
+        cmd!(
+            "develop.setAndMerge",
+            "Apply Settings JSON",
+            [],
+            None,
+            "{id?: photo (then selected), values: {controlId: number} (set first), settings: partial DevelopSettings JSON, label?} — one undo step; refused while a slider drag is open",
+            always,
+            |s, p| {
+                const CMD: &str = "develop.setAndMerge";
+                let named = super::photo_id(p, CMD)?;
+                let id = match named {
+                    Some(id) if s.catalog.photo(id).is_some() => id,
+                    Some(id) => return Err(bad(CMD, format!("no such photo {}", id.0))),
+                    None => active(s, CMD)?,
+                };
+                // during a drag the edit would be a preview, lost if the drag is cancelled
+                if s.interaction.is_some() {
+                    return Err(bad(CMD, "a slider drag is open: end or cancel it first"));
+                }
+                let vals = control_values(p, CMD)?;
+                merge_into(s, p, CMD, id, &vals, named.is_some())
+            }
+        ),
         cmd!("develop.reset", "Reset Edits", ["Photo"], Some("Cmd+Shift+R"), "{ids?}", has_selection, |s, p| {
             let ids = s.targets(p)?;
             let ops = ids

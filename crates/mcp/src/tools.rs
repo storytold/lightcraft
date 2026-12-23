@@ -200,7 +200,7 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
         tool(
             "set_develop",
             "Set develop settings",
-            "Edit a photo (one undo step each for values and settings). `values` sets sliders by control id (see list_controls), e.g. {\"light.exposure\": 0.7, \"light.contrast\": 20}. `settings` deep-merges a partial develop-settings JSON (as returned by get_develop).",
+            "Edit a photo (one undo step per call; values are set before settings). `values` sets sliders by control id (see list_controls), e.g. {\"light.exposure\": 0.7, \"light.contrast\": 20}. `settings` deep-merges a partial develop-settings JSON (as returned by get_develop).",
             json!({
                 "id": photo_id,
                 "values": {"type": "object", "additionalProperties": {"type": "number"}, "description": "controlId → value"},
@@ -986,21 +986,36 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
         "get_develop" => ToolResult::from(exec(b, "develop.get", obj(args, &["id"]))),
         "set_develop" => {
             let r = (|| {
-                activate(b, args)?;
                 let values = args.get("values").filter(|v| v.as_object().is_some_and(|o| !o.is_empty()));
                 let settings = args.get("settings").filter(|v| v.as_object().is_some_and(|o| !o.is_empty()));
-                if values.is_none() && settings.is_none() {
-                    return Err("give `values` ({controlId: number}) and/or `settings` (partial develop JSON)".to_string());
-                }
-                if let Some(v) = values {
-                    exec(b, "develop.set", json!({"values": v}))?;
-                }
-                if let Some(st) = settings {
-                    let mut p = json!({"settings": st});
-                    if let Some(l) = args.get("label") {
-                        p["label"] = l.clone();
+                // one command either way: everything is checked before anything is written, as one undo step (#5727)
+                match (values, settings) {
+                    (Some(v), Some(st)) => {
+                        // the command selects `id` itself, after its checks
+                        let mut p = obj(args, &["id", "label"]);
+                        p["values"] = v.clone();
+                        p["settings"] = st.clone();
+                        exec(b, "develop.setAndMerge", p).map_err(|e| {
+                            if e.contains("unknown command") {
+                                format!("{e}: the connected app is older. Update it, or send `values` and `settings` in two calls")
+                            } else {
+                                e
+                            }
+                        })?;
                     }
-                    exec(b, "develop.merge", p)?;
+                    (None, Some(st)) => {
+                        activate(b, args)?;
+                        let mut p = json!({"settings": st});
+                        if let Some(l) = args.get("label") {
+                            p["label"] = l.clone();
+                        }
+                        exec(b, "develop.merge", p)?;
+                    }
+                    (Some(v), None) => {
+                        activate(b, args)?;
+                        exec(b, "develop.set", json!({"values": v}))?;
+                    }
+                    (None, None) => return Err("give `values` ({controlId: number}) and/or `settings` (partial develop JSON)".to_string()),
                 }
                 // Echo the resulting values of the touched sliders.
                 let controls = exec(b, "develop.controls", json!({}))?;

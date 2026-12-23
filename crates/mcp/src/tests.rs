@@ -558,6 +558,59 @@ fn set_develop_values_and_settings() {
     assert!(call_tool(&mut b, "set_develop", &json!({"values": {"no.such": 1}})).is_error);
 }
 
+/// #5727: one `set_develop` call is one change. A refused call writes nothing, so the redo stack stays; a
+/// successful one with both parts is a single undo step.
+#[test]
+fn set_develop_is_one_change_or_none() {
+    let mut b = Headless::demo();
+    let first = b.session.visible_cloned()[0];
+    let light = |b: &Headless| {
+        let l = b.session.develop_of(first).unwrap().light;
+        (l.exposure, l.contrast)
+    };
+    let before = light(&b);
+    // an edit that was undone, so that there is something to redo
+    assert!(!call_tool(&mut b, "set_develop", &json!({"id": first.0, "values": {"light.exposure": 0.5}})).is_error);
+    b.session.execute("edit.undo", &json!({})).unwrap();
+    let r =
+        call_tool(&mut b, "set_develop", &json!({"id": first.0, "values": {"light.exposure": 1.25}, "settings": {"light": {"contrast": "much"}}}));
+    assert!(r.is_error, "{r:?}");
+    assert_eq!(light(&b), before);
+    b.session.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(light(&b).0, 0.5, "the redo stack was lost");
+
+    let edited = light(&b);
+    let r = call_tool(&mut b, "set_develop", &json!({"id": first.0, "values": {"light.exposure": 1.25}, "settings": {"light": {"contrast": 20}}}));
+    assert!(!r.is_error, "{r:?}");
+    assert_eq!(light(&b), (1.25, 20.0));
+    b.session.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(light(&b), edited, "one undo step");
+}
+
+/// A refused `values` + `settings` call writes nothing, keeps the selection and leaves a slider drag open.
+#[test]
+fn a_refused_set_develop_leaves_the_selection_and_an_open_drag() {
+    let mut b = Headless::demo();
+    let photos = b.session.visible_cloned();
+    let (first, second) = (photos[0], photos[1]);
+    b.call("engine.execute", json!({"command": "library.select", "params": {"ids": [first.0]}})).unwrap();
+    let before = b.session.develop_of(second).unwrap();
+    let both = json!({"id": second.0, "values": {"light.exposure": 1.25}, "settings": {"light": {"contrast": 20}}});
+    let bad = json!({"id": second.0, "values": {"light.exposure": 1.25}, "settings": {"light": {"contrast": "much"}}});
+    let r = call_tool(&mut b, "set_develop", &bad);
+    assert!(r.is_error, "{r:?}");
+    b.session.begin_interaction("Exposure").unwrap();
+    let r = call_tool(&mut b, "set_develop", &both);
+    assert!(r.is_error, "{r:?}");
+    assert!(b.session.interaction.is_some());
+    assert_eq!(b.session.active(), Some(first));
+    assert_eq!(b.session.develop_of(second).unwrap(), before);
+    b.session.cancel_interaction().unwrap();
+    let r = call_tool(&mut b, "set_develop", &both);
+    assert!(!r.is_error, "{r:?}");
+    assert_eq!(b.session.active(), Some(second));
+}
+
 #[test]
 fn crop_needs_a_rect_angle_or_reset() {
     let mut b = Headless::demo();
