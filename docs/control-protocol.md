@@ -173,6 +173,13 @@ filmstrip is visible.
 | `engine.execute {command: "dialog.slideshowExport"}` / `app.slideshowExport` | `{format?}` / `{format, size?, quality?, fps?, container?, fullScreen?, path?}` | View ▸ Slideshow ▸ Export Slideshow…: opens the dialog; `app.slideshowExport` asks for the path with a save dialog when none is given, then starts `slideshow.export` |
 | `app.quit` | — | Close the app |
 
+The White Balance Selector: `develop.wbPick {x, y, size?}` picks at normalized coordinates, `size` being the side
+of the sampled square in pixels of a 2560 px source (odd, 5..101, default 25; scaled to smaller sources, never
+below 5). The read-only `develop.wbSample {x, y, size?}` replies `{size, rgb}`: the side read in the source's
+pixels and the mean R, G, B in percent of those pixels with the current white balance, without exposure or tone.
+`tool.wbOptions {loupe?, size?, autoDismiss?}` sets the loupe, the sample size and whether a pick in the app
+closes the selector, and replies with all three.
+
 White balance (`develop.set` with `wb.temp` / `wb.tint`, `develop.wb`, `develop.wbPick`) is in Kelvin and tint on
 raws with colour matrices — in the file (DNG) or measured for the camera model (`lightcraft_raw::spectral`; issue
 #730) — and on raws whose white-balance presets give the scale (`lightcraft_raw::kelvin_presets`), where As Shot
@@ -641,7 +648,8 @@ one pixel.
   as failed), as with `run --keep-going`, so
   CI and nightly runs can judge a snapshot by its exit status. A `ui.screenshot` without
   `path` writes `-o` (then `OUT-2.png`, `OUT-3.png`, …); `ui.settle {timeoutMs?}` waits until no
-  renders are in flight. Each request runs frames until it is answered and its injected input
+  renders are in flight and the background checks of the library's files (the Missing Photos row they add moves
+  the rows below it) are done, within `timeoutMs`; `settled` is false when they are not. Each request runs frames until it is answered and its injected input
   (clicks, keys, drags) has played out. Widget ids for `ui.clickWidget` come from `ui.widgets`
   (e.g. `dropdown:upright`, then `upright:auto` from its menu). A 1600×1000 demo snapshot takes ~1–2 s (debug build).
 
