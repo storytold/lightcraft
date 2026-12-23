@@ -609,6 +609,48 @@ fn an_album_with_a_custom_order_is_protected_while_the_library_is_in_its_old_for
     }
 }
 
+#[test]
+fn a_bokeh_shape_is_protected_while_the_library_is_in_its_old_format() {
+    use lightcraft_develop::Bokeh;
+    let files = MemStore::new();
+    let (base, old_log, _) = legacy_parts();
+    let old_snap = format!("{{\"format\":\"lightcraft-catalog\",\"version\":27,\"seq\":2,\"catalog\":{}}}\n", base.to_snapshot());
+    files.set(SNAPSHOT, old_snap.into_bytes());
+    files.set(LOG, old_log.into_bytes());
+    let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, mut catalog, report) = Journal::open(Box::new(store)).unwrap();
+    assert_eq!(report.upgraded_from, None);
+    let seq = journal.seq();
+    let id = catalog.photos().next().unwrap().id;
+    let set = |bokeh: Bokeh| {
+        let mut settings = DevelopSettings::default();
+        settings.lens_blur.bokeh = bokeh;
+        Op::SetDevelop { id, settings: Arc::new(settings), label: "Bokeh".into(), edited: None }
+    };
+    let (circle, ring) = (set(Bokeh::Circle), set(Bokeh::Ring));
+    let batch = Op::Batch { ops: vec![set(Bokeh::CatEye)] };
+    catalog.apply(circle.clone()).unwrap();
+    catalog.apply(ring.clone()).unwrap();
+    catalog.apply(batch.clone()).unwrap();
+    journal.append(&[circle.clone(), ring.clone(), batch.clone()]).unwrap();
+    let log = String::from_utf8(files.get(LOG).unwrap()).unwrap();
+    let mut tail = log.lines().rev();
+    let (protected_batch, protected_ring) = (tail.next().unwrap(), tail.next().unwrap());
+    assert_eq!(tail.next().unwrap(), encode_record(seq + 1, &circle), "a circle stays readable");
+    for (line, op) in [(protected_ring, &ring), (protected_batch, &batch)] {
+        assert_eq!(journal::decode_record(line).map(|(_, op)| op), Some(op.clone()));
+        let body = line.split_once(",\"op\":").unwrap().1.strip_suffix('}').unwrap();
+        assert!(serde_json::from_str::<Op>(body).is_err(), "an older build refuses it");
+    }
+
+    // a crash before the upgrade replays the tagged records
+    let crashed = MemStore::new();
+    crashed.set(SNAPSHOT, files.get(SNAPSHOT).unwrap());
+    crashed.set(LOG, log.into_bytes());
+    let (_, reopened, _) = Journal::open(Box::new(crashed)).unwrap();
+    assert_eq!(reopened.photo(id).unwrap().develop.lens_blur.bokeh, Bokeh::CatEye);
+}
+
 /// Both automatic and hand-picked profiles used five gain coefficients before v20. A library whose upgrade
 /// is deferred must not journal measured attenuation, which an older reader would refuse the whole library for;
 /// it is journaled once a snapshot has upgraded the library.

@@ -131,7 +131,9 @@
 //!   Until the new snapshot is written, ops carrying a denoiser pin use a journal tag older
 //!   builds refuse (while the library is below the format that records denoiser choices), and an
 //!   album with a Custom Order (`Op::AddAlbum`, alone or in a batch) uses a tag that every build
-//!   before format 26 refuses. Otherwise they would accept the op and silently drop the new field.
+//!   before format 26 refuses. Develop settings with a Lens Blur bokeh shape other than Circle (in a
+//!   photo, its versions, history or import look, alone or in a batch) use a tag that every build before
+//!   format 28 refuses. Otherwise they would accept the op and silently drop the new field.
 //! - **A newer format is refused, untouched**: a snapshot whose `version` is above [`VERSION`],
 //!   or a log record whose CRC matches (so it is exactly what was written) but whose op doesn't
 //!   parse, fails [`Journal::open`] with [`CatalogError::Newer`] before any file is modified — it
@@ -169,6 +171,9 @@ const FILM_FORMAT_VERSION: u32 = 25;
 const ALBUM_ORDER_FORMAT_VERSION: u32 = 26;
 /// The format that journals the original raw hash with its converted DNG.
 const DNG_ORIGIN_FORMAT_VERSION: u32 = 27;
+/// The format that records and replays the Lens Blur bokeh shape (`LensBlur.bokeh`); an older reader
+/// silently drops it.
+const BOKEH_FORMAT_VERSION: u32 = 28;
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
 pub const VERSION: u32 = 28;
@@ -426,12 +431,18 @@ enum ProtectedOp<T> {
     /// An album with a Custom Order (format 26): a build from format 15 to 25 reads `PinnedDenoise` and
     /// `StartStep` and would keep the album and drop its order, so this tag is new.
     PinnedAlbumOrder { change: T },
+    /// Develop settings with a Lens Blur bokeh shape other than Circle (format 28): a build from format 15 to 27
+    /// reads the tags above and would keep the settings and drop the shape, so this tag is new.
+    BokehShape { change: T },
 }
 
 impl<T> ProtectedOp<T> {
     fn change(self) -> T {
         match self {
-            ProtectedOp::PinnedDenoise { change } | ProtectedOp::StartStep { change } | ProtectedOp::PinnedAlbumOrder { change } => change,
+            ProtectedOp::PinnedDenoise { change }
+            | ProtectedOp::StartStep { change }
+            | ProtectedOp::PinnedAlbumOrder { change }
+            | ProtectedOp::BokehShape { change } => change,
         }
     }
 }
@@ -458,6 +469,21 @@ fn has_denoiser_pin(op: &Op) -> bool {
         Op::SetHistory { history, .. } => history.iter().any(|h| h.settings.enhance.denoise_model.is_some()),
         Op::PushHistory { step, .. } => step.settings.enhance.denoise_model.is_some(),
         Op::Batch { ops } => ops.iter().any(has_denoiser_pin),
+        _ => false,
+    }
+}
+
+/// Develop settings with a Lens Blur bokeh shape other than Circle, in the photo, its versions, its history or its
+/// import look: an older build would keep the settings and drop the shape.
+fn has_bokeh_shape(op: &Op) -> bool {
+    let shaped = |s: &lightcraft_develop::DevelopSettings| s.lens_blur.bokeh != lightcraft_develop::Bokeh::Circle;
+    match op {
+        Op::AddPhoto { photo } => photo.settings_holders().any(|s| shaped(s)),
+        Op::SetDevelop { settings, .. } => shaped(settings),
+        Op::SetVersions { versions, .. } => versions.iter().any(|v| shaped(&v.settings)),
+        Op::SetHistory { history, .. } => history.iter().any(|h| shaped(&h.settings)),
+        Op::PushHistory { step, .. } => shaped(&step.settings),
+        Op::Batch { ops } => ops.iter().any(has_bokeh_shape),
         _ => false,
     }
 }
@@ -1259,6 +1285,8 @@ impl Journal {
                 record(seq, serde_json::to_string(&ProtectedOp::StartStep { change: op }).unwrap_or_default())
             } else if self.behind.is_some_and(|version| version < DENOISER_FORMAT_VERSION) && has_denoiser_pin(op) {
                 record(seq, serde_json::to_string(&ProtectedOp::PinnedDenoise { change: op }).unwrap_or_default())
+            } else if self.behind.is_some_and(|version| version < BOKEH_FORMAT_VERSION) && has_bokeh_shape(op) {
+                record(seq, serde_json::to_string(&ProtectedOp::BokehShape { change: op }).unwrap_or_default())
             } else {
                 encode_record(seq, op)
             };
