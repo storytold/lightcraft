@@ -690,6 +690,9 @@ pub struct Session {
     /// Held by a Move Files to Trash at work ([`trash_job::TrashPlan`]): another one, and the
     /// commands that move files, wait for it ([`Session::refuse_while_trashing`]).
     pub(crate) trash_busy: Arc<std::sync::atomic::AtomicBool>,
+    /// Only the session owns this token. Unlike library_identity, it expires even if a
+    /// background job still holds the old library's identity for recovery.
+    trash_library: Arc<()>,
     depth: u32,
     /// [`Session::start_waiting`] is starting tasks (the commands it runs don't start more themselves).
     starting_waiting: bool,
@@ -964,6 +967,7 @@ impl Session {
             library: None,
             library_identity: Arc::new(()),
             trash_busy: Arc::default(),
+            trash_library: Arc::default(),
             xmp: sidecar::XmpPrefs::default(),
             last_export: None,
             last_merge: Default::default(),

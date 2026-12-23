@@ -716,6 +716,52 @@ fn a_cancelled_job_keeps_the_photos_it_did_not_reach() {
 }
 
 #[test]
+fn resolved_trash_work_stops_when_the_library_changes() {
+    use std::sync::mpsc::{Sender, channel};
+
+    struct PauseAfterFirst {
+        inner: Arc<FolderBin>,
+        pause: Mutex<Option<Sender<Sender<()>>>>,
+    }
+
+    impl Bin for PauseAfterFirst {
+        fn trash(&self, path: &Path) -> Result<Option<PathBuf>, BinError> {
+            let moved = self.inner.trash(path)?;
+            if let Some(pause) = self.pause.lock().unwrap().take() {
+                let (resume, wait) = channel();
+                pause.send(resume).unwrap();
+                wait.recv().unwrap();
+            }
+            Ok(moved)
+        }
+    }
+
+    let dir = Scratch::new("switch-during-trash");
+    let mut s = session(&dir).with_fs();
+    s.open_library(dir.0.join("first"), false).unwrap();
+    let (pause, paused) = channel();
+    s.trash = Arc::new(PauseAfterFirst { inner: bin(&dir), pause: Mutex::new(Some(pause)) });
+    let ids = ["a", "b"].map(|stem| {
+        dir.file(&format!("{stem}.xmp"), "metadata");
+        PhotoId(add(&mut s, &dir.file(&format!("{stem}.jpg"), "photo")))
+    });
+    let cancel = AtomicBool::new(false);
+    let plan = TrashPlan::new(&s, &ids, "photo.trashFiles").unwrap();
+    let survey = plan.survey(&cancel, None);
+    let resolved = plan.resolve(&s, survey).unwrap();
+    let worker = std::thread::spawn(move || resolved.work_real(&cancel, None));
+    let resume = paused.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+    s.open_library(dir.0.join("second"), false).unwrap();
+    resume.send(()).unwrap();
+    let work = worker.join().unwrap();
+    assert_eq!(work.stopped(), 1);
+    assert_eq!(in_bin(&dir).len(), 1);
+    assert!(exists(&dir.at("a.xmp")) && exists(&dir.at("b.xmp")));
+    assert!(work.finish(&mut s, "photo.trashFiles").result.is_err());
+    assert!(exists(&dir.at("a.jpg")) && exists(&dir.at("b.jpg")) && in_bin(&dir).is_empty());
+}
+
+#[test]
 fn abandoned_trash_work_holds_the_library_lock_until_put_back() {
     let dir = Scratch::new("trash-lock");
     let library = dir.0.join("library");
@@ -2291,13 +2337,11 @@ fn compensation_retries_only_files_it_could_not_put_back() {
         let error = finished.result.unwrap_err().to_string();
         assert!(error.contains("could not be put back"), "{error}");
         assert!(!error.contains("nothing was changed"), "{error}");
-        // a photo changed meanwhile: the sidecar waits in the Trash for its original, which cannot
-        // come back yet; a refused commit puts the sidecar back whatever became of the original
-        let (pending, sidecar_back) = if refuse_commit { (1, true) } else { (2, false) };
-        assert_eq!(finished.recovery.pending(), pending);
-        assert!(has(&s, id.0) && exists(&sidecar) == sidecar_back);
+        assert_eq!(finished.recovery.pending(), 2);
+        assert!(has(&s, id.0) && !exists(&sidecar));
         assert!(finished.recovery.retry(&s).is_some());
-        assert_eq!(exists(&sidecar), sidecar_back);
+        assert_eq!(finished.recovery.pending(), 2);
+        assert!(!exists(&sidecar));
         assert_eq!(std::fs::read_to_string(&photo).unwrap(), "IN THE WAY");
 
         std::fs::remove_file(&photo).unwrap();

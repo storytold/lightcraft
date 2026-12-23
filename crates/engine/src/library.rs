@@ -1170,6 +1170,7 @@ impl Session {
         let sidecar_notice = self.finish_sidecar_retries()?;
         // Only now is the switch certain. Stop old view writes before saving
         // the size hint, while it still belongs to the old library.
+        self.trash_library = Arc::default();
         self.release_preview_budget(true);
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(discard) = &discard
@@ -1709,6 +1710,7 @@ impl Session {
     pub fn close_library(&mut self) -> Result<()> {
         self.closing_snapshot()?;
         if self.library.is_some() {
+            self.trash_library = Arc::default();
             self.finish_prep_handoff();
             self.release_preview_budget(true);
             self.library_identity = std::sync::Arc::new(());

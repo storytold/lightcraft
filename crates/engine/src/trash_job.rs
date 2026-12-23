@@ -24,7 +24,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use lightcraft_catalog::{Aspects, Catalog, CatalogError, Op, PhotoId, Source, file_name_index_key, folder_index_key, photo_folder_index_key};
 use serde_json::{Value, json};
@@ -47,6 +47,7 @@ const WHAT: &str = "move files to the Trash";
 struct TrashLease {
     /// Keep a successor from opening the library until the last move or put-back finishes.
     _library_lock: Option<Arc<lightcraft_catalog::LibraryLock>>,
+    active_library: Weak<()>,
     busy: Arc<AtomicBool>,
     recovery: Arc<Mutex<Vec<TrashRecovery>>>,
     /// The session's file availability (the clone shares its cache): what a work that is dropped
@@ -61,6 +62,7 @@ impl TrashLease {
             .map_err(|_| bad(c, "files are already being moved to the Trash: wait for that to finish"))?;
         Ok(Self {
             _library_lock: s.library.as_ref().and_then(|library| library.lock.clone()),
+            active_library: Arc::downgrade(&s.trash_library),
             busy: Arc::clone(&s.trash_busy),
             recovery: Arc::clone(&s.pending_trash_restores),
             availability: s.media.availability.clone(),
@@ -149,7 +151,7 @@ pub struct ResolvedTrashPlan {
 }
 
 impl ResolvedTrashPlan {
-    /// Move originals and their sidecars to the Trash, stopping on cancellation. A disk
+    /// Move originals and their sidecars to the Trash, stopping on cancellation or a library change. A disk
     /// without a Trash is reported for a later, explicitly approved synchronous retry.
     pub fn work_real(self, cancel: &AtomicBool, row: Option<&TaskHandle>) -> TrashWork {
         let Self { plan, survey, paths } = self;
@@ -552,6 +554,7 @@ impl TrashPlan {
         let entry_owners = EntryOwners::new(paths(), &entries, &HashMap::new(), cancel);
         let order = entry_owners.move_order(&named, &real_folders, cancel);
         let mut moved = Moved { groups: Vec::new(), bin: Arc::clone(&bin), library, lease };
+        let stopped = || cancel.load(Ordering::Relaxed) || moved.lease.active_library.upgrade().is_none();
         let mut w = Worker {
             bin: bin.as_ref(),
             fs,
@@ -562,7 +565,7 @@ impl TrashPlan {
             entry_owners,
             moved_links: HashMap::new(),
             erase: &erase,
-            cancel,
+            should_stop: &stopped,
             confirmed: HashMap::new(),
             real_folders: &real_folders,
             done: HashMap::new(),
@@ -585,7 +588,7 @@ impl TrashPlan {
         };
         let total = named.len() as u64;
         for (i, p) in order.iter().copied().enumerate() {
-            if cancel.load(Ordering::Relaxed) {
+            if stopped() {
                 for q in order[i..].iter().copied() {
                     if w.kept.contains(&q.id) {
                         continue;
@@ -617,7 +620,7 @@ impl TrashPlan {
         let mut sidecars = Sidecars {
             fs,
             bin: bin.as_ref(),
-            cancel,
+            should_stop: &stopped,
             beside: &beside,
             listings: HashMap::new(),
             taken: HashSet::new(),
@@ -744,7 +747,7 @@ struct Worker<'a> {
     /// The original targets of moved symlinks, for following a new owner's path at finish.
     moved_links: MovedLinks,
     erase: &'a HashMap<PhotoId, &'a EraseCandidate>,
-    cancel: &'a AtomicBool,
+    should_stop: &'a dyn Fn() -> bool,
     /// What a real attempt said about a folder's Trash this run (over the survey's hint), and for
     /// "no Trash" the disk it was said of.
     confirmed: HashMap<PathBuf, (TrashHere, Option<Arc<Disk>>)>,
@@ -806,7 +809,7 @@ impl<'a> Worker<'a> {
 
     /// Whether the work was stopped: then `p` stays, and is counted as such.
     fn stopped_at(&mut self, p: &Planned) -> bool {
-        if !self.cancel.load(Ordering::Relaxed) {
+        if !(self.should_stop)() {
             return false;
         }
         self.stopped += 1;
@@ -1284,7 +1287,7 @@ impl SidecarListing {
 struct Sidecars<'a> {
     fs: &'a dyn MoveFs,
     bin: &'a dyn Bin,
-    cancel: &'a AtomicBool,
+    should_stop: &'a dyn Fn() -> bool,
     beside: &'a Kept,
     /// One listing per folder, taken on first need after the originals moved.
     listings: HashMap<PathBuf, Option<SidecarListing>>,
@@ -1350,7 +1353,7 @@ impl Sidecars<'_> {
             if self.taken.contains(&sidecar) {
                 continue;
             }
-            if g.erased || self.cancel.load(Ordering::Relaxed) || !self.is_free(g, &sidecar) || self.cancel.load(Ordering::Relaxed) {
+            if g.erased || (self.should_stop)() || !self.is_free(g, &sidecar) || (self.should_stop)() {
                 self.leave_behind(sidecar);
                 continue;
             }
@@ -1564,7 +1567,7 @@ impl<'a> NewOwners<'a> {
                     aliases: Vec::new(),
                     sidecars: vec![sidecar],
                 };
-                let put = recovery.restore(Some(s), [detached], RestoreMode::Compensate);
+                let put = recovery.restore(Some(s), [detached], RestoreMode::DetachedSidecar);
                 sidecars_left += put.sidecars;
                 if let Some(why) = put.note {
                     failed.push(json!({"id": id.0, "path": path, "why": why}));
@@ -1616,8 +1619,8 @@ impl RecoveryGroup {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RestoreMode {
-    /// An independent sidecar or legacy synchronous compensation.
-    Compensate,
+    /// Restore a detached sidecar for a new owner.
+    DetachedSidecar,
     /// Restore sidecars only after restoring their original.
     Together,
     /// Recheck the original, including one manually restored since the first attempt.
@@ -1675,10 +1678,6 @@ impl TrashRecovery {
         self.restore(Some(s), taken.into_iter().map(RecoveryGroup::from_taken), RestoreMode::Together).note
     }
 
-    fn compensate(&mut self, s: &Session, taken: impl IntoIterator<Item = Taken>) -> Option<String> {
-        self.restore(Some(s), taken.into_iter().map(RecoveryGroup::from_taken), RestoreMode::Compensate).note
-    }
-
     /// Undo owns these files after a partial catalog commit. Keep each file's location in
     /// history as the put-backs succeed or fail, so only one path can retry a failed restore.
     fn compensate_for_history(&self, s: &mut Session, mut groups: Vec<Taken>) -> Option<String> {
@@ -1731,7 +1730,7 @@ impl TrashRecovery {
             let original_lost = matches!(&group.original, Place::Out(Trashed { now: Whereabouts::InTrash | Whereabouts::Erased, .. }));
             let original_back = put_now || group.original.verified_at_destination();
             group.sidecars.retain(|sidecar| {
-                if mode != RestoreMode::Compensate && !original_back {
+                if mode != RestoreMode::DetachedSidecar && !original_back {
                     if original_lost {
                         left_in_trash += 1;
                         return false;
@@ -1952,7 +1951,7 @@ impl TrashWork {
             let (for_history, for_recovery): (Vec<_>, Vec<_>) =
                 taken.into_iter().partition(|(id, _)| partial && s.catalog.photo(*id).is_none() && !still_used.contains(id));
             let pending_history = recovery.compensate_for_history(s, for_history.into_iter().map(|(_, group)| group).collect());
-            let pending_recovery = recovery.compensate(s, for_recovery.into_iter().map(|(_, group)| group));
+            let pending_recovery = recovery.put_back_together(s, for_recovery.into_iter().map(|(_, group)| group));
             if partial {
                 crate::cmd::library::select_after_deletion(s, &before);
             }
