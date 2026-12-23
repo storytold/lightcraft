@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### A Location changed in another app is read from the sidecar
+- **Read Metadata from File**, import and folder synchronisation now take a photo's **Location** from the sidecar's
+  standard property (`Iptc4xmpCore:Location`). Before, when another app had changed it, LightCraft kept the value it
+  had saved itself, and the next save wrote that old value back over the other app's.
+
 ### A Global wheel in Color Grading
 - Color Grading has a fifth tab, **Global**, for the wheel that tints all tones at once, with its Hue, Saturation and
   Luminance. Its tint already showed on photos imported with one, but the panel had no way to see or change it. A dot on
