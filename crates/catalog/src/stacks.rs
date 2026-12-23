@@ -322,14 +322,39 @@ impl Catalog {
             .collect();
         timed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| cmp_name(a.1, b.1)).then(a.2.cmp(&b.2)));
         timed.dedup_by_key(|x| x.2);
-        // First one photo per file, so that no copy bridges two brackets or splits one. A copy then only stands in for a
-        // photo that found no bracket itself (its capture time was changed, say).
-        let ids = |frames: &[Timed<'_>]| frames.iter().map(|x| x.2).collect::<Vec<_>>();
-        let photos: HashSet<PhotoId> = self.one_per_file(&ids(&timed)).into_iter().collect();
+        // a copy of a photo in a stacked bracket is no frame of another one
+        let stacked = self.files_of(&sets);
+        timed.retain(|x| !self.is_copy(x.2) || self.file_of(x.2).is_none_or(|path| !stacked.contains(path)));
+        sets.extend(self.loose_sets(timed));
+        sets
+    }
+
+    /// The bracket sets among unstacked photos, in capture order. The photos' own brackets come first, looked for without
+    /// any virtual copy. A copy then stands in for a photo that is in none of them (its capture time was changed, or it
+    /// isn't selected): it may join a bracket or make one with other photos, but not split a bracket or bridge two.
+    fn loose_sets(&self, mut timed: Vec<Timed<'_>>) -> Vec<Vec<PhotoId>> {
+        let ids: Vec<PhotoId> = timed.iter().map(|x| x.2).collect();
+        let order: HashMap<PhotoId, usize> = ids.iter().enumerate().map(|(i, id)| (*id, i)).collect();
+        let photos: HashSet<PhotoId> = self.one_per_file(&ids).into_iter().filter(|id| !self.is_copy(*id)).collect();
         let own = self.capture_sets(timed.iter().copied().filter(|x| photos.contains(&x.2)).collect());
-        let framed: HashSet<&str> = own.iter().flatten().filter_map(|id| self.file_of(*id)).collect();
-        timed.retain(|x| photos.contains(&x.2) || self.file_of(x.2).is_none_or(|path| !framed.contains(path)));
+        let owner: HashMap<PhotoId, &Vec<PhotoId>> = own.iter().flat_map(|set| set.iter().map(move |id| (*id, set))).collect();
+        // it holds one of the photos' own brackets whole, or no part of any
+        let keeps_own = |set: &Vec<PhotoId>| {
+            let owners: Vec<_> = set.iter().filter_map(|id| owner.get(id)).collect();
+            owners.first().is_none_or(|own| own.len() == owners.len() && owners.iter().all(|o| std::ptr::eq(**o, **own)))
+        };
+        let framed = self.files_of(&own);
+        timed.retain(|x| owner.contains_key(&x.2) || self.file_of(x.2).is_none_or(|path| !framed.contains(path)));
+        let mut sets = self.capture_sets(timed.clone());
+        sets.retain(keeps_own);
+        let used: HashSet<PhotoId> = sets.iter().flatten().copied().collect();
+        sets.extend(own.iter().filter(|set| !set.iter().any(|id| used.contains(id))).cloned());
+        // what a set turned down above leaves over
+        let used: HashSet<PhotoId> = sets.iter().flatten().copied().collect();
+        let framed = self.files_of(&sets);
+        timed.retain(|x| !used.contains(&x.2) && self.file_of(x.2).is_none_or(|path| !framed.contains(path)));
         sets.extend(self.capture_sets(timed));
+        sets.sort_by_key(|set| set.first().and_then(|id| order.get(id)).copied());
         sets
     }
 
@@ -347,6 +372,15 @@ impl Catalog {
             }
         }
         sets
+    }
+
+    fn is_copy(&self, id: PhotoId) -> bool {
+        self.photos.get(&id).is_some_and(|p| p.copy_of.is_some())
+    }
+
+    /// The files the photos of `sets` are of.
+    fn files_of(&self, sets: &[Vec<PhotoId>]) -> HashSet<&str> {
+        sets.iter().flatten().filter_map(|id| self.file_of(*id)).collect()
     }
 
     /// The file photo `id` is of.
@@ -587,7 +621,7 @@ mod tests {
             later.push(id);
         }
         let undo = [(ids[0], 0), (ids[1], 1), (copy, 3), (later[0], 5), (later[1], 6)].map(|(id, s)| at(&mut c, id, s));
-        assert_eq!(c.bracket_sets(&[ids[0], ids[1], copy, later[0], later[1]]), vec![vec![ids[0], ids[1]], later]);
+        assert_eq!(c.bracket_sets(&[ids[0], ids[1], copy, later[0], later[1]]), vec![vec![ids[0], ids[1]], later.clone()]);
         for op in undo {
             c.apply(op).unwrap();
         }
@@ -597,6 +631,30 @@ mod tests {
         long.shutter = "4".into();
         let shutter = c.apply(Op::SetMeta { id: ids[0], meta: Box::new(long) }).unwrap();
         assert_eq!(c.bracket_sets(&[ids[0], ids[1], copy, ids[2]]), vec![ids.clone()]);
+        // nor does the copy of another photo, one that is in no bracket, whether or not that photo is selected too
+        let other = c.alloc_photo_id();
+        let mut p = (**c.photos.get(&later[0]).unwrap()).clone();
+        p.id = other;
+        p.copy_of = Some(later[0]);
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        at(&mut c, other, 2);
+        let noon = Op::SetCaptured { id: later[0], captured: Some("2026-08-01T12:00:00".into()) };
+        let noon = c.apply(noon).unwrap();
+        assert_eq!(c.bracket_sets(&[ids[0], ids[1], ids[2], later[0], other]), vec![ids.clone()]);
+        assert_eq!(c.bracket_sets(&[ids[0], ids[1], ids[2], other]), vec![ids.clone()]);
+        // though it is a frame where the photos make no bracket without it
+        assert_eq!(c.bracket_sets(&[ids[0], later[0], other]), vec![vec![ids[0], other]]);
+        c.apply(noon).unwrap();
+        let back = at(&mut c, ids[2], 4);
+        let away = c.apply(Op::SetCaptured { id: ids[1], captured: Some("2026-08-01T12:00:00".into()) }).unwrap();
+        // a copy of a photo in a stacked bracket stays out of another one
+        let stack = c.alloc_stack_id();
+        c.apply(Op::AddStack { stack: Stack { id: stack, photos: vec![ids[1], later[0]], collapsed: false } }).unwrap();
+        assert_eq!(c.bracket_sets(&[ids[0], ids[1], copy, ids[2]]), vec![vec![ids[1], later[0]], vec![ids[0], ids[2]]]);
+        c.apply(Op::RemoveStack { id: stack }).unwrap();
+        for op in [away, back] {
+            c.apply(op).unwrap();
+        }
         c.apply(shutter).unwrap();
         for op in undo {
             c.apply(op).unwrap();
