@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### A Location changed in another app is read from the sidecar
+- **Read Metadata from File**, import and folder synchronisation now take a photo's **Location** from the sidecar's
+  standard property (`Iptc4xmpCore:Location`). Before, when another app had changed it, LightCraft kept the value it
+  had saved itself, and the next save wrote that old value back over the other app's.
+
 ### Rotated JPEG XL photos get the right size
 - A JPEG XL photo stored turned a quarter (a portrait saved sideways, say) was catalogued with its width and height
   swapped, though it showed upright: the size read as landscape and a smart album on aspect ratio filed it on the
