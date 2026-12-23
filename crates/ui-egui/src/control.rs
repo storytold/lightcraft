@@ -4,6 +4,8 @@
 //! - `engine.execute {command, params}` / `ui.menu.invoke`: run any engine or UI command
 //! - `engine.executeWithFileTypes {command, params}`: `engine.execute` for a catalog import with
 //!   `fileTypes` or an inspection with `typesOnly` (an older app refuses it instead of ignoring them)
+//! - `engine.executeWithColorArea {command, params}`: `engine.execute` for `mask.sampleColor` with an
+//!   opposite corner `x2` / `y2` (an older app refuses it instead of sampling the first corner alone)
 //! - `engine.executeWithTrash {command, params}`: Empty Recently Deleted with explicit file options
 //! - `engine.commands`: engine + UI commands with enablement
 //! - `ui.inspect`: UI state, panels, view, canvas/image rects, perf
@@ -416,7 +418,8 @@ pub(crate) fn widget_target_visible(ctx: &egui::Context, hit: Option<crate::widg
     top_modal == at_layer && !above_modal
 }
 
-/// Older hosts reject these methods before dispatch, so they cannot silently ignore file options.
+/// Older hosts reject the option-specific methods before dispatch so they cannot silently ignore
+/// file options or sample one point for a colour area.
 fn command_request(req: &ControlRequest) -> Result<(&str, Value), &'static str> {
     let p = &req.params;
     let id = p["command"].as_str().or_else(|| p["id"].as_str()).ok_or("missing `command`")?;
@@ -429,6 +432,12 @@ fn command_request(req: &ControlRequest) -> Result<(&str, Value), &'static str> 
             "library.importLightroom" | "file.importLightroom" if params.get("fileTypes").is_some() => {}
             "library.inspectLightroom" if params.get("typesOnly").is_some() => {}
             _ => return Err("expected a catalog import with fileTypes or an inspection with typesOnly"),
+        }
+    }
+    if req.method == "engine.executeWithColorArea" {
+        let corner = ["x2", "y2"].iter().any(|k| params.get(k).is_some_and(|v| !v.is_null()));
+        if id != "mask.sampleColor" || !corner {
+            return Err("expected mask.sampleColor with x2 or y2");
         }
     }
     Ok((id, params))
@@ -567,7 +576,12 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
     let s = |k: &str| p.get(k).and_then(Value::as_str);
     let f = |k: &str| p.get(k).and_then(Value::as_f64);
     match req.method.as_str() {
-        "engine.execute" | "ui.menu.invoke" | "command" | "engine.executeWithFileTypes" | "engine.executeWithTrash" => execute(app, ctx, req),
+        "engine.execute"
+        | "ui.menu.invoke"
+        | "command"
+        | "engine.executeWithFileTypes"
+        | "engine.executeWithTrash"
+        | "engine.executeWithColorArea" => execute(app, ctx, req),
         "engine.commands" => ok(all_commands(app)),
         "ui.menu.list" => ok(serde_json::to_value(crate::menus::menu_entries(app)).unwrap_or_default()),
         "ui.menu.tree" => {

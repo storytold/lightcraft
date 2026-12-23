@@ -1082,7 +1082,8 @@ fn popup_open(app: &LightcraftApp, ctx: &egui::Context) -> bool {
     let popup_open = menu_open(ctx) || app.text_focus;
     // a drag in progress: Esc gives it up (`LightcraftApp::end_drags`) and does nothing else, even when no
     // button is down any more (a hidden pass can take the release before `end_drags` sees it)
-    popup_open || app.ui.drag_active()
+    // (the Colour Range eyedropper's rectangle too: Esc gives it up and leaves the tool armed)
+    popup_open || app.ui.drag_active() || matches!(app.gesture, Some(crate::panels::detail::Gesture::ColorArea { .. }))
 }
 
 /// Whether a popup (a menu, a date picker's calendar) is open: it closes on Esc itself

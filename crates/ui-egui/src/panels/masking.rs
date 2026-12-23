@@ -294,10 +294,10 @@ fn create_mask(app: &mut LightcraftApp, ctx: &egui::Context, kind: &str, by_key:
     }
     match kind {
         "colorRange" => {
-            // an empty colour range; clicking the photo samples it
+            // An empty colour range; click or drag on the photo to sample it.
             let _ = app.run("mask.add", json!({"kind": "colorRange"}));
             app.ui.tool = "colorRange".into();
-            tool_hint(app, ctx, crate::i18n::tr("Click the photo to pick a colour · ⇧-click adds more"));
+            tool_hint(app, ctx, crate::i18n::tr("Click or drag over the photo to pick colours · ⇧ adds more"));
         }
         "object" => start_object(app, ctx, "new"),
         "prompt" => start_describe(app, "new"),
@@ -1552,7 +1552,7 @@ fn range_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, comp: usize, shape
                 let picking = app.ui.tool == "colorRange";
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let id = format!("colorPick{comp}");
-                    let hint = crate::i18n::tr("Click the photo to pick a colour; ⇧-click adds more (up to 5)");
+                    let hint = crate::i18n::tr("Click or drag over the photo to pick colours; ⇧ adds more (up to 64)");
                     // the button's name is "Pick"; the hover text says how to pick
                     let pick = crate::widgets::icon_button_filled(ui, &id, Icon::Picker, vec2(36.0, 26.0), picking, true, "Pick").on_hover_text(hint);
                     if !measuring(ui) {

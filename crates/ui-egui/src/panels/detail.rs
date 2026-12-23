@@ -27,7 +27,7 @@ mod lens_blur;
 mod look_ahead;
 mod masks;
 mod point_pick;
-pub(crate) use masks::{gradient_press, gradient_tool, gradient_wait_release};
+pub(crate) use masks::{forget_color_area_press, gradient_press, gradient_tool, gradient_wait_release};
 mod retouch;
 mod wb_loupe;
 mod window;
@@ -165,6 +165,13 @@ pub enum Gesture {
     },
     /// Red Eye: an ellipse being dragged from corner `a` (normalized).
     Eye {
+        a: Point,
+    },
+    /// Colour Range eyedropper: a rectangle being dragged from corner `a` (normalized) over `photo`,
+    /// for the selected mask `mask`.
+    ColorArea {
+        photo: PhotoId,
+        mask: Option<u32>,
         a: Point,
     },
     /// Targeted adjustment drag from `at` (normalized); `acc` = vertical travel not yet applied.
@@ -1956,7 +1963,7 @@ fn general_interaction(
         return;
     }
     if app.ui.tool == "colorRange" {
-        color_range_pick(app, ui, resp, map);
+        color_range_pick(app, ui, resp, map, canvas);
         return;
     }
     click_zoom_and_pan(app, resp, img, canvas);
