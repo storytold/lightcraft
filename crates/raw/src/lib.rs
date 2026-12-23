@@ -49,7 +49,7 @@ pub use craft_raw::sparse;
 pub mod spectral;
 mod wb_estimate;
 
-pub use convert::is_supported_downsized_sony_arw;
+pub use convert::{dng_lacks_analog_balance, is_supported_downsized_sony_arw};
 pub use craft_raw::{
     BlackLevel, Cfa, MAX_SAMPLES, PREVIEW_PREFIX, PreviewColorSpace, PreviewRange, RawData, RawError, RawFormat, Rect, Result, SemanticMask,
     bounded_preview, embedded_preview, embedded_preview_color_space, embedded_preview_covering, embedded_preview_dynamic_range_optimized,

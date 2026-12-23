@@ -143,6 +143,13 @@ pub fn is_supported_downsized_sony_arw(format: RawFormat, cpp: usize, model: Opt
     format == RawFormat::Arw && cpp == 3 && matches!(model, Some("ILCE-7M4" | "ILCE-7RM5" | "ILCE-7CM2")) && wb == Some([1.0; 3])
 }
 
+/// Only a complete TIFF directory scan can establish that a legacy DNG omitted AnalogBalance.
+/// A present tag with invalid gains also decodes to `None` and must not select the legacy conversion.
+pub fn dng_lacks_analog_balance(bytes: &[u8]) -> bool {
+    let Ok((tiff, true)) = Tiff::parse_with_status(bytes, &Default::default()) else { return false };
+    !tiff.all_ifds().iter().any(|ifd| ifd.contains(t::ANALOG_BALANCE))
+}
+
 /// Account for the gains baked into a downsized lossless ARW's linear RGB samples (#4078).
 fn image_color(mut c: craft_raw::ColorData, format: RawFormat, cpp: usize, model: Option<&str>, wb: Option<[f32; 3]>) -> ColorData {
     if is_supported_downsized_sony_arw(format, cpp, model, wb)

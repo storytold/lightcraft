@@ -868,7 +868,7 @@ fn restore_reference(mut source: lightcraft_raw::RawImage, bytes: Vec<u8>, dng: 
     // The saved header only selects the converter. All tags and samples must still match its output.
     if lightcraft_raw::is_supported_downsized_sony_arw(source.format, source.cpp, source.metadata.model.as_deref(), source.wb_multipliers)
         && source.color.analog_balance.is_some()
-        && lightcraft_raw::probe_info(dng).ok()?.color.analog_balance.is_none()
+        && lightcraft_raw::dng_lacks_analog_balance(dng)
     {
         source.color.analog_balance = None;
     }
