@@ -1189,6 +1189,18 @@ fn mask_overlay_menu_lists_modes_and_colors_with_the_current_one_checked() {
     let kids = mask_menu(&a);
     assert_eq!(checked_of(&kids, "view.maskOverlayMode"), vec![json!({"mode": MaskView::WhiteOnBlack.name()})]);
     assert_eq!(checked_of(&kids, "view.maskOverlayColor"), vec![json!({"color": "#28c846"})]);
+    // a colour of the user's own adds a Custom item, which stays when a preset is picked again
+    let custom = |kids: &[MenuNode]| {
+        kids.iter().find_map(|n| match n {
+            MenuNode::Item { label, params, checked, .. } if label == "Custom" => Some((params.clone(), *checked)),
+            _ => None,
+        })
+    };
+    assert_eq!(custom(&kids), None);
+    run_item(&mut a, "view.maskOverlayColor", json!({"color": "#123456"})).unwrap();
+    assert_eq!(custom(&mask_menu(&a)), Some((json!({"color": "#123456"}), Some(true))));
+    run_item(&mut a, "view.maskOverlayColor", json!({"color": "#28c846"})).unwrap();
+    assert_eq!(custom(&mask_menu(&a)), Some((json!({"color": "#123456"}), Some(false))));
 }
 
 /// Given the menu bar, Then an item that turns something on or off is named for the thing,

@@ -668,6 +668,46 @@ fn mask_overlay_color_refuses_anything_but_six_hex_digits() {
 }
 
 #[test]
+fn ui_set_refuses_a_custom_overlay_colour_the_colour_in_use_would_replace() {
+    let mut h = detail("panel.masking");
+    exec(&mut h, "view.maskOverlayColor", json!({"color": "#2870f0"}));
+    let r = h.request("ui.set", json!({"maskOverlayCustomColor": [10, 20, 30]}), T);
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(h.app.ui.overlay_custom_color(), Some([0x28, 0x70, 0xf0]));
+    // the colour in use as the custom one, or a preset in use, is kept
+    let r = h.request("ui.set", json!({"maskOverlayCustomColor": [0x28, 0x70, 0xf0]}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    exec(&mut h, "view.maskOverlayColor", json!({"color": "#e61e28"}));
+    let r = h.request("ui.set", json!({"maskOverlayCustomColor": [10, 20, 30]}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(h.app.ui.overlay_custom_color(), Some([10, 20, 30]));
+}
+
+#[test]
+fn ui_set_of_the_overlay_colour_alone_keeps_the_custom_colour_a_preset_pick_would() {
+    let mut h = detail("panel.masking");
+    // a stored custom colour, a preset in use
+    exec(&mut h, "view.maskOverlayColor", json!({"color": "#0a141e"}));
+    exec(&mut h, "view.maskOverlayColor", json!({"color": "#e61e28"}));
+    // a colour alone replaces the custom one, as the command does, and a preset pick then keeps it
+    let r = h.request("ui.set", json!({"maskOverlayColor": [1, 2, 3]}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(h.app.ui.overlay_custom_color(), Some([1, 2, 3]));
+    assert_eq!(h.app.ui.mask_overlay_custom_color, Some([1, 2, 3]), "the reply and the saved settings agree");
+    exec(&mut h, "view.maskOverlayColor", json!({"color": "#e61e28"}));
+    assert_eq!(h.app.ui.overlay_custom_color(), Some([1, 2, 3]));
+    // a preset alone, from a colour in use that was never stored, keeps that colour
+    h.app.ui.mask_overlay_color = [4, 5, 6];
+    h.app.ui.mask_overlay_custom_color = None;
+    let r = h.request("ui.set", json!({"maskOverlayColor": [230, 30, 40]}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(h.app.ui.overlay_custom_color(), Some([4, 5, 6]));
+    // a stored colour sent back with the preset in use is accepted
+    let r = h.request("ui.set", json!({"maskOverlayColor": [230, 30, 40], "maskOverlayCustomColor": [4, 5, 6]}), T);
+    assert_eq!(r["ok"], true, "{r}");
+}
+
+#[test]
 fn mask_overlay_keys_and_pins() {
     use lightcraft_pipeline::{MaskView, Overlay};
     let mut h = detail("panel.masking");
