@@ -260,13 +260,12 @@ impl Catalog {
         let mut at: HashMap<&str, usize> = HashMap::new();
         let mut kept: Vec<PhotoId> = Vec::new();
         for id in ids {
-            let photo = self.photos.get(id);
-            let Some(Source::File { path }) = photo.map(|p| &p.source) else {
+            let Some(path) = self.file_of(*id) else {
                 kept.push(*id);
                 continue;
             };
             let rank = |id: PhotoId| self.photos.get(&id).map(|p| (p.deleted, p.copy_of.is_some()));
-            match at.get(path.as_str()).copied() {
+            match at.get(path).copied() {
                 Some(i) => {
                     if let Some(first) = kept.get_mut(i)
                         && rank(*id) < rank(*first)
@@ -275,7 +274,7 @@ impl Catalog {
                     }
                 }
                 None => {
-                    at.insert(path.as_str(), kept.len());
+                    at.insert(path, kept.len());
                     kept.push(*id);
                 }
             }
@@ -323,6 +322,20 @@ impl Catalog {
             .collect();
         timed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| cmp_name(a.1, b.1)).then(a.2.cmp(&b.2)));
         timed.dedup_by_key(|x| x.2);
+        // First one photo per file, so that no copy bridges two brackets or splits one. A copy then only stands in for a
+        // photo that found no bracket itself (its capture time was changed, say).
+        let ids = |frames: &[Timed<'_>]| frames.iter().map(|x| x.2).collect::<Vec<_>>();
+        let photos: HashSet<PhotoId> = self.one_per_file(&ids(&timed)).into_iter().collect();
+        let own = self.capture_sets(timed.iter().copied().filter(|x| photos.contains(&x.2)).collect());
+        let framed: HashSet<&str> = own.iter().flatten().filter_map(|id| self.file_of(*id)).collect();
+        timed.retain(|x| photos.contains(&x.2) || self.file_of(x.2).is_none_or(|path| !framed.contains(path)));
+        sets.extend(self.capture_sets(timed));
+        sets
+    }
+
+    /// The runs of `timed` ([`capture_runs`]) that are bracket sets, each with one frame per file.
+    fn capture_sets(&self, timed: Vec<Timed<'_>>) -> Vec<Vec<PhotoId>> {
+        let mut sets = Vec::new();
         for r in capture_runs(timed) {
             // one frame per file, then the runs again: a dropped copy may have bridged two of them
             let kept: HashSet<PhotoId> = self.one_per_file(&r.iter().map(|x| x.2).collect::<Vec<_>>()).into_iter().collect();
@@ -334,6 +347,14 @@ impl Catalog {
             }
         }
         sets
+    }
+
+    /// The file photo `id` is of.
+    fn file_of(&self, id: PhotoId) -> Option<&str> {
+        match &self.photos.get(&id)?.source {
+            Source::File { path } => Some(path),
+            _ => None,
+        }
     }
 }
 
@@ -567,6 +588,16 @@ mod tests {
         }
         let undo = [(ids[0], 0), (ids[1], 1), (copy, 3), (later[0], 5), (later[1], 6)].map(|(id, s)| at(&mut c, id, s));
         assert_eq!(c.bracket_sets(&[ids[0], ids[1], copy, later[0], later[1]]), vec![vec![ids[0], ids[1]], later]);
+        for op in undo {
+            c.apply(op).unwrap();
+        }
+        // one bracket stays one, though a copy timed into its first long exposure would end the run there
+        let undo = [(ids[0], 0), (ids[1], 5), (copy, 2), (ids[2], 6)].map(|(id, s)| at(&mut c, id, s));
+        let mut long = c.photos.get(&ids[0]).unwrap().meta.clone();
+        long.shutter = "4".into();
+        let shutter = c.apply(Op::SetMeta { id: ids[0], meta: Box::new(long) }).unwrap();
+        assert_eq!(c.bracket_sets(&[ids[0], ids[1], copy, ids[2]]), vec![ids.clone()]);
+        c.apply(shutter).unwrap();
         for op in undo {
             c.apply(op).unwrap();
         }
