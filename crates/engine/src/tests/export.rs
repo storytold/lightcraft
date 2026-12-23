@@ -211,6 +211,11 @@ fn a_size_in_the_call_replaces_the_presets_size() {
     // and a preset's `width` gives way to the call's `longEdge`
     s.execute("export.savePreset", &json!({"name": "Wide", "params": {"width": 64}})).unwrap();
     assert_eq!(size(&s, json!({"preset": "Wide", "longEdge": 800})).map(|r| r.mode), Some(ResizeMode::LongEdge));
+    // the preset's `fit` was about its own `width` and `height`, and goes with them
+    let boxed = json!({"width": 640, "height": 480, "fit": "widthHeight"});
+    s.execute("export.savePreset", &json!({"name": "Box", "params": boxed})).unwrap();
+    assert_eq!(size(&s, json!({"preset": "Box"})).map(|r| r.mode), Some(ResizeMode::WidthHeight));
+    assert_eq!(size(&s, json!({"preset": "Box", "width": 320, "height": 200})).map(|r| r.mode), Some(ResizeMode::Dimensions));
     // with a preset that has no size, a null one is passed on: whoever fills in a default size leaves it at full size
     s.execute("export.savePreset", &json!({"name": "Plain", "params": {"quality": 80}})).unwrap();
     assert!(ExportOptions::has_size_param(&s.export_params(&json!({"preset": "Plain", "longEdge": null})).unwrap()));
