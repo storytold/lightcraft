@@ -541,26 +541,30 @@ fn float_bounds_key() -> egui::Id {
 /// The framework keeps floating windows inside the dock bounds without updating their saved rects.
 /// Preserve the integrated title bar's protection for windows placed across the top of the body.
 pub(crate) fn floating_window_at(ctx: &egui::Context, pos: egui::Pos2) -> bool {
+    any_floating_frame(ctx, |frame| frame.contains(pos))
+}
+
+/// Whether `test` holds for the frame of a floating dock window, as the last pass drew it.
+fn any_floating_frame(ctx: &egui::Context, test: impl Fn(egui::Rect) -> bool) -> bool {
     let (rendered, bounds) =
         ctx.data(|data| (data.get_temp::<Option<Arc<Workspace>>>(rendered_key()), data.get_temp::<(egui::Rect, f32)>(float_bounds_key())));
     let Some(Some(rendered)) = rendered else { return false };
     rendered.layout().floating.iter().any(|window| {
-        let Some((bounds, chrome)) = bounds else { return window.rect.contains(pos) };
+        let Some((bounds, chrome)) = bounds else { return test(window.rect) };
         // DockArea uses the first panel's limits for the entire floating frame, before fitting it to the body.
         let Some(&anchor) = window.panels().next() else { return false };
         let limits = panel_limits(anchor).around(egui::vec2(0.0, chrome));
         let frame = egui::Rect::from_min_size(window.rect.min, limits.clamp(window.rect.size()));
         let mut rect = craft::ui::contract::keep_inside(frame, bounds).intersect(bounds);
         rect.min.y = rect.min.y.min(window.rect.top());
-        rect.contains(pos)
+        test(rect)
     })
 }
 
 /// Whether a floating dock window the last pass drew covers `pos` over a target at `rect` outside that window. The
 /// framework's floating windows are not egui areas, so egui's layer test does not see them over the dock.
 fn under_floating_window(ctx: &egui::Context, rect: egui::Rect, pos: egui::Pos2) -> bool {
-    let Some(Some(rendered)) = ctx.data(|data| data.get_temp::<Option<Arc<Workspace>>>(rendered_key())) else { return false };
-    rendered.layout().floating.iter().any(|window| window.rect.contains(pos) && !window.rect.contains_rect(rect))
+    any_floating_frame(ctx, |frame| frame.contains(pos) && !frame.contains_rect(rect))
 }
 
 /// Ends the dock's running gestures without a drop: a tab or group drag, and a held divider or

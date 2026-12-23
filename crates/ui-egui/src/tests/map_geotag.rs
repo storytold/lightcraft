@@ -1136,3 +1136,19 @@ fn a_release_over_a_floating_panel_changes_no_position() {
     drag(&mut h, handle, over);
     assert_eq!(saved(&mut h), before, "the location");
 }
+
+#[test]
+fn a_floating_panel_covers_the_map_where_it_is_drawn() {
+    let (mut h, ids) = demo();
+    // saved smaller than the Library's minimum size, so it is drawn larger than its saved rect
+    h.app.run("ui.dock", json!({"operation": "float", "panel": "library", "rect": [600, 500, 150, 100]})).unwrap();
+    view(&mut h, 48.857, 2.32, 14.0);
+    let s = state(&mut h);
+    let over = egui::pos2(775.0, 580.0);
+    assert!(canvas(&s).contains(over) && crate::docking::floating_window_at(&h.view.ctx, over), "the panel is over the map: {s}");
+    let before = gps(&h, ids[0]);
+    let steps = h.app.session.undo.len();
+    let thumb = widget(&h, &format!("film:{}", ids[0])).expect("the thumbnail").center();
+    drag(&mut h, thumb, over);
+    assert_eq!((gps(&h, ids[0]), h.app.session.undo.len()), (before, steps), "the photo");
+}
