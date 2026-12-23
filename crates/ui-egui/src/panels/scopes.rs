@@ -196,7 +196,8 @@ fn tabs(app: &mut LightcraftApp, ui: &mut egui::Ui, front: Scope) {
 }
 
 /// Ask for the scopes' render of `id` as the loupe shows it: cropped, soft-proofed and with hidden
-/// grading wheels hidden, a draft while a control is being dragged, in the scopes' colour space.
+/// grading wheels hidden and without the edit the loupe's Alt preview of a Colour Mixer band leaves out, a draft
+/// while a control is being dragged, in the scopes' colour space.
 pub(crate) fn request(app: &mut LightcraftApp, id: PhotoId) -> Option<u64> {
     let job = job(app, id)?;
     let key = job.key;
@@ -208,6 +209,10 @@ pub(crate) fn request(app: &mut LightcraftApp, id: PhotoId) -> Option<u64> {
 fn job(app: &mut LightcraftApp, id: PhotoId) -> Option<lightcraft_engine::media::RenderJob> {
     let job = app.session.render_job(id, EDGE, EDGE, false, true)?;
     let job = if app.session.interaction.is_some() { job.draft() } else { job };
+    // the loupe's Alt preview of a Colour Mixer band leaves that band's edit out: the scopes measure the same photo,
+    // without the preview's grey
+    let overlay = super::detail::view_overlay(app, &job.settings);
+    let job = if matches!(overlay, lightcraft_pipeline::Overlay::MixerBand { .. }) { job.without_overlay_edits(overlay) } else { job };
     Some(super::detail::view_edits(app, job.with_proof(app.ui.soft_proof.then_some(app.ui.proof)).with_space(app.ui.scope_space)))
 }
 
@@ -490,5 +495,27 @@ mod tests {
         let side = |pos| frame_point(pos, zoomed, canvas, after, BeforeAfter::SideBySide, false);
         assert_eq!(side(pos2(100.0, 150.0)), None, "the Before pane");
         assert!(side(pos2(300.0, 150.0)).is_some(), "the After pane");
+    }
+
+    /// The scopes measure the photo the loupe's Alt preview of a Colour Mixer band shows: without that band's edit.
+    #[test]
+    fn the_scopes_leave_out_the_edit_the_alt_preview_leaves_out() {
+        let library = crate::tests_fixtures::SyntheticLibrary::with_dimensions("scope-alt", 1, [64, 48]);
+        let mut app = library.app();
+        let id = app.session.visible_cloned()[0];
+        app.session.execute("develop.set", &serde_json::json!({"values": {"mixer.orange.hue": 40, "mixer.blue.hue": 30}})).unwrap();
+        app.ui.right = crate::state::RightPanel::Edit;
+        let mixer = |app: &mut LightcraftApp| job(app, id).unwrap().settings.mixer;
+        let edited = mixer(&mut app);
+        let key = job(&mut app, id).unwrap().key;
+        app.ui.dragging_control = Some("mixer.orange.hue".into());
+        assert_eq!(mixer(&mut app), edited, "no Alt: the photo as edited");
+        app.ui.alt_held = true;
+        let shown = mixer(&mut app);
+        assert_eq!(shown.orange, lightcraft_develop::Hsl::default(), "Alt on the band's slider: its edit is left out");
+        assert_eq!(shown.blue, edited.blue);
+        assert_ne!(job(&mut app, id).unwrap().key, key, "the measurement is asked for again");
+        app.ui.dragging_control = Some("light.contrast".into());
+        assert_eq!(mixer(&mut app), edited, "another control's Alt preview leaves the mixer alone");
     }
 }

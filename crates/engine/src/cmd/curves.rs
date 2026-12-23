@@ -142,13 +142,14 @@ pub struct CurvePreset {
     pub builtin: bool,
 }
 
-/// Points clamped to 0..1, sorted by x, duplicates in x dropped; a linear curve becomes empty.
+/// Points clamped to 0..1, sorted by x, duplicates in x dropped; a linear curve becomes empty
+/// (linear as the render takes it: see `ToneCurve::point_curve_is_identity`).
 fn normalize(v: &[[f64; 2]]) -> Vec<[f64; 2]> {
     let mut out: Vec<[f64; 2]> =
         v.iter().filter(|p| p[0].is_finite() && p[1].is_finite()).map(|p| [p[0].clamp(0.0, 1.0), p[1].clamp(0.0, 1.0)]).collect();
     out.sort_by(|a, b| a[0].total_cmp(&b[0]));
     out.dedup_by(|a, b| (a[0] - b[0]).abs() < 1e-6);
-    if out.len() < 2 || out.iter().all(|p| (p[0] - p[1]).abs() < 1e-9) {
+    if ToneCurve::point_curve_is_identity(&out.iter().map(|p| Point::new(p[0], p[1])).collect::<Vec<_>>()) {
         out.clear();
     }
     out
@@ -391,4 +392,23 @@ fn export_presets(s: &mut Session, p: &Value) -> Result<Value> {
     s.check_write_target(&target).map_err(|e| bad(C, e))?;
     crate::export::write_file_durable(&target, to_file(&chosen).as_bytes()).map_err(crate::EngineError::Other)?;
     Ok(json!({"path": path.display().to_string(), "count": chosen.len()}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_straight_curve_is_linear_only_when_it_reaches_both_corners() {
+        assert!(normalize(&[[0.0, 0.0], [0.5, 0.5], [1.0, 1.0]]).is_empty());
+        assert!(normalize(&[]).is_empty());
+        // Ends moved in along the diagonal: the render holds flat past them, so it is a shape.
+        assert_eq!(normalize(&[[0.2, 0.2], [0.8, 0.8]]), vec![[0.2, 0.2], [0.8, 0.8]]);
+        let moved = CurvePreset { name: "Ends".into(), master: vec![[0.2, 0.2], [1.0, 1.0]], ..Default::default() };
+        assert!(!moved.is_linear());
+        let mut c = ToneCurve::default();
+        moved.apply(&mut c);
+        assert_eq!(c.master.len(), 2, "the preset applies its ends");
+        assert!(moved.matches(&c));
+    }
 }

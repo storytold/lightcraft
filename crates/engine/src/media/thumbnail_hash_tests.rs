@@ -293,6 +293,139 @@ fn source_from_before_a_lens_profile_change_is_not_accepted() {
     s.accept(&new);
     assert_ne!(s.media.source_usage().0, 0);
 }
+/// A lens profile chosen by hand changes what the selector's source is decoded with, so a load made before the
+/// choice is not the one the loupe waits for.
+#[test]
+fn the_selector_source_key_follows_a_chosen_lens_profile() {
+    let mut s = session();
+    let before = s.wb_source_key(PhotoId(1)).unwrap();
+    let lens = lightcraft_develop::EmbeddedLens { source: lightcraft_develop::LensSource::Chosen, ..Default::default() };
+    s.catalog.apply(Op::SetEmbeddedLens { id: PhotoId(1), lens: Some(Box::new(lens)) }).unwrap();
+    assert!(s.wb_source_key(PhotoId(1)).unwrap() != before, "a chosen lens starts a new load");
+}
+
+/// A selector load without the denoised picture the photo has on record is not a source renders stand on, but the
+/// loupe still reads its pixels (it did load); another photo's or a forgotten source is not read.
+#[test]
+fn the_selector_reads_a_loaded_source_the_preview_cache_refuses() {
+    let id = PhotoId(1);
+    let mut s = session();
+    s.media.denoise.set(id, source::DenoiseSpec { product: "none.lcdn".into(), key: "k".into(), make: None });
+    let key = s.wb_source_key(id).unwrap();
+    let src = source::DecodedSource::new(Arc::new(Rgb32f::new(64, 64)), Some(SourceInfo::default()));
+    s.wb_finish_load(crate::wb_sample::WbLoaded { id, key, result: Ok(src) }).unwrap();
+    assert!(s.media.standing_source(s.catalog.photo(id).unwrap(), SourceLevel::Preview).is_none(), "no render stands on it");
+    assert!(s.wb_source_cached(id).is_some(), "the loupe reads what loaded");
+    s.media.forget(id);
+    assert!(s.wb_source_cached(id).is_none());
+}
+
+/// When the preview-level source cannot be loaded, a thumbnail-level one in memory stands in for the pick, the sample
+/// and (once its load failed) the loupe; with none in memory the load's error stands.
+#[test]
+fn a_pick_falls_back_to_a_thumbnail_in_memory_when_the_preview_cannot_be_loaded() {
+    let id = PhotoId(1);
+    let mut s = session();
+    s.media.file_loader =
+        Some(Arc::new(
+            |_, edge, _: crate::media::RawDecode<'_>| {
+                if edge > 600 { Err("the original is gone".to_string()) } else { Ok((Rgb32f::new(8, 8), SourceInfo::default())) }
+            },
+        ));
+    assert!(s.wb_source_now(id, true).is_err(), "nothing in memory: the load's error");
+    let thumb = s.source_now(id, SourceLevel::Thumb).unwrap();
+    let (read, _) = s.wb_source_now(id, true).unwrap();
+    assert!(Arc::ptr_eq(&read, &thumb), "the pick reads the thumbnail");
+    assert!(!s.media.has_source(id, SourceLevel::Preview), "and keeps it nowhere else");
+    assert!(s.wb_source_cached(id).is_none(), "the loupe tries the load first");
+    let job = s.wb_load_job(id).unwrap();
+    assert!(s.wb_finish_load(job.load()).is_err(), "the load's own error");
+    let (shown, _) = s.wb_source_cached(id).unwrap();
+    assert!(Arc::ptr_eq(&shown, &thumb), "the loupe reads what the pick reads");
+}
+
+/// A pick and a sample read the pixels the loupe shows from the held source (not another load), the held source is
+/// counted in the memory report, and it goes when the photo's decode changes.
+#[test]
+fn a_pick_reads_the_held_source_and_a_changed_decode_releases_it() {
+    let id = PhotoId(1);
+    let mut s = session();
+    s.media.denoise.set(id, source::DenoiseSpec { product: "none.lcdn".into(), key: "k".into(), make: None });
+    let key = s.wb_source_key(id).unwrap();
+    let image = Arc::new(Rgb32f::new(64, 64));
+    let src = source::DecodedSource::new(image.clone(), Some(SourceInfo::default()));
+    s.wb_finish_load(crate::wb_sample::WbLoaded { id, key, result: Ok(src) }).unwrap();
+    assert!(s.media.usage().1.bytes > 0, "the held source is counted");
+    let (read, _) = s.wb_source_now(id, true).unwrap();
+    assert!(Arc::ptr_eq(&read, &image), "the pick reads the held pixels");
+    s.media.denoise.set(id, source::DenoiseSpec { product: "none.lcdn".into(), key: "other".into(), make: None });
+    assert!(s.wb_source_cached(id).is_none(), "another decode");
+    assert_eq!(s.media.usage().1.bytes, 0, "released");
+}
+
+#[test]
+fn infrared_jobs_use_the_requested_raw_source() {
+    let mut s = crate::Session::new();
+    let id = PhotoId(1);
+    let mut photo = Photo::new(id, Source::File { path: "infrared.arw".into() }, "infrared.arw", "ARW", 32, 24, "");
+    photo.kind = MediaKind::Raw;
+    let stock = photo.camera_defaults();
+    photo.develop = Arc::new(stock.clone());
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    s.media.file_loader = Some(Arc::new(|_, _, with: crate::media::RawDecode<'_>| {
+        let value = if with.infrared { [0.4, 0.2, 0.1] } else { [0.2; 3] };
+        Ok((Rgb32f::filled(32, 24, value), SourceInfo { raw: true, relative_wb: true, ..Default::default() }))
+    }));
+    s.media.preview_loader = Some(Arc::new(|_, _| Some(Rgba8::new(16, 16))));
+    let mut infrared = stock.clone();
+    infrared.infrared = true;
+
+    let stock_job = s.render_job(id, 1024, 1024, false, true).unwrap();
+    let stock_result = stock_job.run();
+    assert!(stock_result.rendered.is_ok());
+    s.accept(&stock_result);
+    let stock_tile = s.variant_job(id, &stock, 256).unwrap();
+    assert!(matches!(stock_tile.source, SourceRef::Fit { .. }));
+    let stock_key = stock_tile.key;
+
+    let infrared_tile = s.variant_job(id, &infrared, 256).unwrap();
+    assert_ne!(infrared_tile.key, stock_key);
+    assert_ne!(infrared_tile.source_key, stock_tile.source_key);
+    let tinted = infrared_tile.source.load_source().unwrap();
+    assert!(tinted.infrared && tinted.image.data[0][0] > tinted.image.data[0][2]);
+    let hover = s.preview_job(id, 1024, 1024, true, &infrared).unwrap();
+    assert_eq!(hover.source_key, infrared_tile.source_key);
+    assert!(hover.source.load_source().unwrap().infrared);
+
+    let stock_wb = s.wb_source_key(id).unwrap();
+    s.set_develop_keeping_wb(id, infrared, "Infrared").unwrap();
+    assert!(s.wb_source_key(id).unwrap() != stock_wb, "the selector must reload after switching infrared mode");
+    let infrared_job = s.render_job(id, 1024, 1024, false, true).unwrap();
+    assert_eq!(infrared_job.source_key, infrared_tile.source_key);
+    let infrared_result = infrared_job.run();
+    assert!(infrared_result.rendered.is_ok());
+    s.accept(&infrared_result);
+    s.accept(&stock_result);
+    let live = s.render_job(id, 1024, 1024, false, true).unwrap();
+    assert!(matches!(live.source, SourceRef::Loaded(ref src) if src.infrared), "a delayed stock decode cannot replace the cached IR source");
+    let before = s.render_job(id, 1024, 1024, true, true).unwrap();
+    assert_eq!(before.source_key, stock_tile.source_key);
+    assert!(!before.source.load_source().unwrap().infrared);
+    assert!(s.quick_view_job(id, 512, true).unwrap().embedded.is_none());
+    let export = s.export_job(id, 1800, 1800, lightcraft_pipeline::OutputSpace::Srgb, lightcraft_pipeline::OutputDepth::U8).unwrap();
+    assert_eq!(export.level, SourceLevel::Full);
+    assert!(export.source.load_source().unwrap().infrared);
+
+    s.undo_step().unwrap();
+    let undone = s.render_job(id, 1024, 1024, false, true).unwrap();
+    assert_eq!(undone.source_key, stock_tile.source_key);
+    let undone = undone.run();
+    s.accept(&undone);
+    s.accept(&infrared_result);
+    let live = s.render_job(id, 1024, 1024, false, true).unwrap();
+    assert!(matches!(live.source, SourceRef::Loaded(ref src) if !src.infrared), "a delayed IR decode cannot replace a stock source after Undo");
+}
+
 /// The loupe's hover preview (a preset or profile under the pointer) is cached by its key, so a database lens
 /// profile looked up again gives it a new key and the hover renders afresh instead of showing the old correction.
 #[test]

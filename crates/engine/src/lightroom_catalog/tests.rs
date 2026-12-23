@@ -623,6 +623,7 @@ fn a_content_duplicate_of_a_trashed_photo_or_virtual_copy_is_a_new_live_photo() 
                     stated_orientation: None,
                     sidecar: None,
                     proraw_local_tone: false,
+                    camera_detail: None,
                 })),
             }],
             ..Default::default()
@@ -3988,6 +3989,43 @@ fn a_repeated_catalog_row_compares_the_sidecar_read_profile_with_the_earlier_row
     let photo = s.catalog.photo(id).unwrap();
     assert_eq!(photo.develop.light.exposure, -0.5, "the second row's settings: {r}");
     assert_eq!(photo.sidecar_read_profile, None, "the second row read our own packet: {r}");
+}
+
+/// An untouched later row of a library photo puts it back to its file import look, and with it the profile recorded
+/// when a sidecar was read: the photo ends as that row alone leaves it. Before, it kept the record of the earlier
+/// row's packet next to settings that packet never gave it, so a later save judged the wrong profile.
+#[test]
+fn an_untouched_later_row_puts_back_the_sidecar_read_profile() {
+    for stored in [None, Some("lc.vivid".to_string())] {
+        let import = |rows: std::ops::Range<usize>| {
+            let mut s = crate::Session::new();
+            let id = library_photo(&mut s, "/missing/test.ARW", |p| {
+                p.format = "ARW".into();
+                p.kind = lightcraft_catalog::MediaKind::Raw;
+                p.sidecar_read_profile = stored.clone();
+            });
+            let mut data = sample();
+            data.photos.retain(|p| number(&p.image, "masterImage") == 0);
+            data.members.retain(|m| number(m, "image") != 2);
+            data.photos.truncate(1);
+            data.photos[0].settings = String::new();
+            data.photos[0].xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="+1.00"/>
+</rdf:RDF></x:xmpmeta>"#
+                .into();
+            let mut twin = data.photos[0].clone();
+            (twin.source_id, twin.uuid, twin.xmp, twin.untouched) = (9006, "an-untouched-twin".into(), String::new(), true);
+            data.photos.push(twin);
+            data.photos = data.photos.drain(rows).collect();
+            apply(&mut s, data, true).unwrap();
+            let photo = s.catalog.photo(id).unwrap();
+            (photo.sidecar_read_profile.clone(), photo.develop.light.exposure)
+        };
+        let (edited, untouched, both) = (import(0..1), import(1..2), import(0..2));
+        assert_ne!(edited, untouched, "the first row's packet is read: {edited:?}");
+        assert_eq!(untouched.0, stored, "an untouched row reads no packet");
+        assert_eq!(both, untouched, "the untouched row comes last");
+    }
 }
 
 /// A catalogue photo the other app marks untouched keeps a file import's settings, and that meets the profile a photo

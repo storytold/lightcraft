@@ -34,7 +34,7 @@ What we write (standard namespaces, so other tools can read the metadata):
 | Keywords | `dc:subject` (names: `Places`, `Italy`, `Rome`) and, when any keyword has levels, `lr:hierarchicalSubject` (paths: `Places\|Italy\|Rome`, with the flat keywords too) |
 | Capture time, GPS | `exif:DateTimeOriginal`, `photoshop:DateCreated`, `exif:GPSLatitude`/`GPSLongitude` |
 | Pick / reject flag | `lc:flag` (`pick`, `reject`, `none`) |
-| Location | `lc:location` |
+| Location | `Iptc4xmpCore:Location`, and `lc:location` (read only when the IPTC property is absent or blank) |
 | Film stock / film camera / film lens | `lc:filmStock` / `lc:filmCamera` / `lc:filmLens` (free text, written only when set) |
 | Develop settings | `lc:settings` — our complete `DevelopSettings` as JSON (exact round trip, incl. masks, spots, crop and the rendering process; settings without `process` are V1, see [process-versions.md](process-versions.md)) |
 
@@ -177,7 +177,8 @@ sidecar.
 LightCraft reads face, pet, focus and barcode regions in the Metadata Working Group's region schema
 (`mwg-rs:Regions`, `http://www.metadataworkinggroup.com/schemas/regions/`), as Lightroom, digiKam, Picasa and others
 write them, from sidecars and from XMP embedded in the file. Named faces become people in the People view
-(LR-LIB-PEOPLE in [`parity-checklist.md`](parity-checklist.md)), and every region is drawn as a box in the loupe.
+(LR-LIB-PEOPLE in [`parity-checklist.md`](parity-checklist.md)), and every region is drawn as a box in the loupe except focus
+regions: an iPhone writes one over the face it focused on, and it is no face to name or move.
 
 - **Read only.** LightCraft never writes `mwg-rs:Regions`; saving a sidecar keeps another application's regions byte
   for byte. Removing or resizing a box in the loupe changes the library only.
@@ -304,6 +305,23 @@ lens-profile strengths away from their default (`LensProfileDistortionScale`, `L
 unmapped adjustments. The packet bookkeeping beside them
 (auto-defaults, preview cache, file handling, profile match keys, `Converter`, `What`) is ignored silently. The
 coverage test in `crates/engine/src/crs/tests.rs` keeps every field of the Adobe registry in one of those buckets.
+
+## The camera's own defaults (`crd:`)
+
+Nikon Z bodies write the camera's settings, as Camera Raw slider values, into every NEF: an embedded XMP description in
+`http://ns.adobe.com/camera-raw-defaults/1.0/` (prefix `crd`, values as elements) with `Sharpness`, `SharpenRadius`,
+`SharpenDetail`, `SharpenEdgeMasking`, the six noise-reduction fields, `Exposure2012`, `Contrast2012`, `Saturation`,
+`Highlights2012`, `Shadows2012` and `CameraProfile`; the Z 8, Z 9 and Z f also write `Clarity2012` and `Texture`. They
+follow the Picture Control (a Standard Sharpening of 3 is `Sharpness` 40, a Sharpening of 9 is 136) and, under Auto,
+the values the camera chose for the frame.
+
+With Settings → Import → **Use the sharpening and noise reduction the camera recorded** (`library.preferences`
+`{"import": {"cameraDetail": true}}`, off by default) a raw's import look starts from the sharpening, noise-reduction,
+`Clarity2012` and `Texture` values its file records, read as the same `crs:` names are and kept within the sliders'
+ranges (`crates/engine/src/camera_detail.rs`, issue #6397). A raw that records none, or is shown only from its embedded
+preview, keeps the usual defaults, and so does any single value a file doesn't record. A default preset goes on top;
+Reset and Before return to it, and the photo counts as unedited. The tone and colour fields are not read: the camera
+look fitted to the embedded JPEG already follows them. Photos already in the library don't change when the setting does.
 
 ## Spot removal
 

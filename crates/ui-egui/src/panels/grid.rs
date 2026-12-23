@@ -496,6 +496,7 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     ui.ctx().data_mut(|d| d.insert_temp(seen_key, settled));
     app.caches.grid_stats.cells_visited += visited;
     app.renderer.evict_thumbs(&visible_ids);
+    // never painted
     let _ = (Color32::BLACK, StrokeKind::Inside, Stroke::NONE);
 }
 
@@ -840,6 +841,14 @@ fn group_header(app: &mut LightcraftApp, ui: &mut egui::Ui, run: &DateRun, ids: 
 /// [`lightcraft_engine::media::Session::embedded_thumb_is_final`]), which for a folder of raws on a
 /// network share is the difference between reading every file whole and reading a preview each.
 pub fn request_thumb(app: &mut LightcraftApp, id: PhotoId, size: usize, priority: u32) {
+    request_thumb_with(app, id, size, priority, true);
+}
+
+/// [`request_thumb`] for the loupe's look-ahead too: with `fallback` false, an unedited raw's camera
+/// preview that can't be read is not made good by developing the original (its room was not set
+/// aside, see `NeighbourPlan::thumbnail_fallback`), and nothing is recorded as failed: a view that
+/// asks for the thumbnail later gets the ordinary fallback.
+pub(crate) fn request_thumb_with(app: &mut LightcraftApp, id: PhotoId, size: usize, priority: u32, fallback: bool) {
     // (the grid's trim keeps what any view asked for in this frame or the last, see `evict_thumbs`)
     app.renderer.thumb_asked(id);
     // A slider drag changes the photo every frame: its thumbnail follows once the drag ends, so its
@@ -875,11 +884,20 @@ pub fn request_thumb(app: &mut LightcraftApp, id: PhotoId, size: usize, priority
     {
         app.renderer.thumb_jobs_built += 1;
     }
-    let quick = if app.renderer.textures.contains_key(&Slot::Thumb(id)) { None } else { app.session.quick_thumb_job(&job) };
+    let mut quick = if app.renderer.textures.contains_key(&Slot::Thumb(id)) { None } else { app.session.quick_thumb_job(&job) };
+    // (a thumbnail left behind by an edit undone suppresses the preview request, and the direct render
+    // below would develop the original: not for a request made without room for that)
+    if !fallback && quick.is_none() && app.session.catalog.photo(id).is_some_and(|p| app.session.embedded_thumb_is_final(p)) {
+        return;
+    }
     // A cached render is a stand-in for whatever comes next; an embedded camera preview of an
     // unedited raw is the picture itself, so no sensor decode is scheduled behind it.
     let embedded_is_final =
         quick.is_some() && app.session.catalog.photo(id).is_some_and(|p| skips_the_real_render(app.session.embedded_thumb_is_final(p), true));
+    let deferred = embedded_is_final && !fallback;
+    if deferred && let Some(q) = quick.as_mut() {
+        q.small = None;
+    }
     if let Some(photo) = app.session.catalog.photo(id) {
         if embedded_is_final {
             app.renderer.remember_embedded_thumb(photo, bucket, job.key, priority);
@@ -889,7 +907,11 @@ pub fn request_thumb(app: &mut LightcraftApp, id: PhotoId, size: usize, priority
     }
     match quick {
         Some(q) => {
+            let before = app.renderer.request_id(Slot::ThumbQuick(id));
             app.renderer.request_quick(Slot::ThumbQuick(id), q, priority + 1);
+            if deferred {
+                app.renderer.note_deferred_fallback(Slot::ThumbQuick(id), before);
+            }
             if !embedded_is_final && !app.renderer.is_pending(Slot::ThumbQuick(id)) {
                 app.renderer.request(Slot::Thumb(id), job, BACKGROUND_THUMB_PRIORITY);
             }
@@ -1081,7 +1103,7 @@ fn paint_cell_caption(app: &LightcraftApp, p: &egui::Painter, t: &Tokens, photo:
         let fmt = photo.format.clone();
         let g = p.layout_no_wrap(fmt, Tokens::role_ctx(p.ctx(), TypeRole::Caption), t.text_label);
         let br = Rect::from_min_size(pos2(r.right() - g.size().x - 14.0, r.top() + 5.0), g.size() + vec2(8.0, 3.0));
-        p.rect_filled(br, 2.0, Color32::from_gray(26));
+        p.rect_filled(br, 2.0, t.inset);
         p.galley(br.min + vec2(4.0, 1.5), g, t.text_label);
     }
 }
@@ -1470,7 +1492,7 @@ pub fn drag_feedback(app: &mut LightcraftApp, ctx: &egui::Context) {
             // Drag ghost: the same fixed pill shape as every drag ghost, not a layout gap.
             egui::Frame::NONE.fill(t.accent).corner_radius(10.0).inner_margin(egui::Margin::symmetric(9, 3)).show(ui, |ui| {
                 let label =
-                    ui.add(egui::Label::new(egui::RichText::new(text).color(Color32::WHITE).font(Tokens::role(ui, TypeRole::BodyStrong))).extend());
+                    ui.add(egui::Label::new(egui::RichText::new(text).color(t.on_accent).font(Tokens::role(ui, TypeRole::BodyStrong))).extend());
                 crate::widgets::register(ui, "dragPhotos", label.rect);
             });
         },
