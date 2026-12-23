@@ -9,6 +9,13 @@
   such a view read "all photos" above a count of only some. Which photos match is unchanged. In languages other
   than English the **Matches:** line and the tooltip still leave out the album and the import date.
 
+### See what the White Balance Selector is about to pick
+- While the selector is armed, a loupe beside the pointer (or the keyboard cursor) magnifies the pixels it would
+  sample and shows their red, green and blue in percent with the current white balance applied, so a neutral spot
+  reads equal numbers. Exposure and tone are not included. Options under the White Balance row hide the loupe, set
+  the sample size, and keep the selector open after a pick until you press Escape or its button. Agents:
+  `develop.wbSample`, `develop.wbPick {size}` and `tool.wbOptions` (issue #6528).
+
 ### A Global wheel in Color Grading
 - Color Grading has a fifth tab, **Global**, for the wheel that tints all tones at once, with its Hue, Saturation and
   Luminance. Its tint already showed on photos imported with one, but the panel had no way to see or change it. A dot on
