@@ -113,4 +113,6 @@ sidecars follow the library. That list stays as the newer version left it, while
 positions: a sidecar saved in the older version would put those over the newer ones, or remove them. Before going back,
 turn off writing XMP sidecars automatically; in the older version, read the metadata of the photos you placed since from
 their files before you save it or turn automatic writing on again. (A position that was never saved to a sidecar is only
-in the files that were moved away.)
+in the files that were moved away.) Reading metadata does not take a position away, and does not replace a capture time
+the library already has: before saving or turning automatic writing on, remove again the positions you removed since,
+and set again the capture times you corrected since.
