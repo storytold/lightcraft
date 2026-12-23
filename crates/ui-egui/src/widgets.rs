@@ -801,6 +801,19 @@ pub(crate) fn icon_button_filled(
     icon_button::show_filled(ui, id, icon, size, active, enabled, tooltip)
 }
 
+/// [`icon_button`] with fixed over-photo colours, for buttons on a dark bar over a photo.
+pub(crate) fn icon_button_over_photo(
+    ui: &mut Ui,
+    id: &str,
+    icon: Icon,
+    size: egui::Vec2,
+    active: bool,
+    enabled: bool,
+    tooltip: &str,
+) -> IconButtonOutput {
+    icon_button::show_over_photo(ui, id, icon, size, active, enabled, tooltip)
+}
+
 /// [`icon_button`] named `name` as it is, not as a tooltip with a key hint in brackets: for a name that
 /// is a person's own text (a folder called "Trips (2019)" is not "Trips" with a hint "2019").
 pub fn icon_button_named(ui: &mut Ui, id: &str, icon: Icon, size: egui::Vec2, active: bool, enabled: bool, name: &str) -> IconButtonOutput {

@@ -152,7 +152,8 @@ impl LightcraftApp {
         // from egui input. The app's drop targets must see that cancellation too, before a
         // primary release in the same pass can commit a drop. Keep the key for the framework.
         let escape = raw.events.iter().any(|event| matches!(event, egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat: false, .. }));
-        self.drop_cancel_requested |= self.ui.drag_active() && escape;
+        let area = matches!(self.gesture, Some(panels::detail::Gesture::ColorArea { .. }));
+        self.drop_cancel_requested |= (self.ui.drag_active() || area) && escape;
         self.text_save_escape |= escape;
         // Decide the app-owned bare panel shortcut before the framework's Tab traversal. Then
         // retain clipboard events on the actual input egui gets for the shortcut pass.
