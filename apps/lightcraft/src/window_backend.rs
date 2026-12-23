@@ -69,17 +69,32 @@ fn choose_with(display: bool, wayland: bool, opted_into_wayland: bool, probe: im
 }
 
 /// A start that failed to reach the display server is no renderer's fault: clear the start marker,
-/// so no other renderer is tried, now or at the next start. An exit failure is left alone (a
-/// graphics driver may cause it).
-pub fn forget_start_without_display(error: &eframe::Error, files: &Files) {
-    if matches!(error, eframe::Error::WinitEventLoop(EventLoopError::Os(_) | EventLoopError::NotSupported(_))) {
+/// so no other renderer is tried, now or at the next start. That is so only when the event loop
+/// never ran (`event_loop_ran` false: eframe's window hook was not called), the one time winit
+/// reports a display connection that could not be made. Once the loop ran, an OS error can be an X
+/// error left behind by the window's renderer, which winit returns in place of the renderer's own
+/// failure; it and an exit failure are left alone (a graphics driver may cause them).
+pub fn forget_start_without_display(error: &eframe::Error, files: &Files, event_loop_ran: bool) {
+    if is_display_failure(error, event_loop_ran) {
         files.disarm();
     }
+}
+
+fn is_display_failure(error: &eframe::Error, event_loop_ran: bool) -> bool {
+    !event_loop_ran && matches!(error, eframe::Error::WinitEventLoop(EventLoopError::Os(_) | EventLoopError::NotSupported(_)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only an event loop that never ran can have failed to reach the display server.
+    #[test]
+    fn a_failure_other_than_the_display_connection_keeps_the_start_marker() {
+        let renderer_failed = eframe::Error::AppCreation("no adapter".into());
+        assert!(!is_display_failure(&renderer_failed, false));
+        assert!(!is_display_failure(&renderer_failed, true));
+    }
 
     /// The X server is tried only when Wayland could take its place, and only then does a failure
     /// move the window to Wayland.

@@ -659,6 +659,10 @@ fn main() -> eframe::Result {
     let compose_window =
         prefs.as_ref().map_or_else(|| lightcraft_ui_egui::state::AppSettings::default().compose_window, |ui| ui.settings.compose_window)
             && std::env::var_os("WGPU_BACKEND").is_none();
+    // before the start marker is armed: the X server is tried here, and an interruption must not
+    // leave a marker that blames a renderer at the next start
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let display = window_backend::choose();
     let win_files = std::sync::Arc::new(window_files(in_memory));
     let window_gpu::Chosen { renderer, wgpu_options, which: window_renderer, notice: window_notice } = window_gpu::choose(&win_files, compose_window);
     win_files.arm(window_renderer);
@@ -709,8 +713,18 @@ fn main() -> eframe::Result {
     // manager showed a "no" cursor. Run through XWayland when it's there; LIGHTCRAFT_WAYLAND=1
     // keeps the native Wayland backend.
     // An X server that can't be reached falls back to Wayland (`window_backend`).
+    // eframe calls the window hook from inside the running event loop, just before it builds the
+    // window: set, the loop ran, so an OS error from it is not a failed connection to the display
     #[cfg(all(unix, not(target_os = "macos")))]
-    let display = window_backend::choose();
+    let event_loop_ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let ran = event_loop_ran.clone();
+        options.window_builder = Some(Box::new(move |b| {
+            ran.store(true, std::sync::atomic::Ordering::Relaxed);
+            b
+        }));
+    }
     #[cfg(all(unix, not(target_os = "macos")))]
     if display == window_backend::WindowBackend::ForceX11 {
         options.event_loop_builder = Some(Box::new(|b| {
@@ -925,7 +939,7 @@ fn main() -> eframe::Result {
     let started = started.unwrap_or_else(|_| Err(eframe::Error::AppCreation("the window's renderer panicked while starting".into())));
     if let Err(e) = &started {
         #[cfg(all(unix, not(target_os = "macos")))]
-        window_backend::forget_start_without_display(e, &win_files);
+        window_backend::forget_start_without_display(e, &win_files, event_loop_ran.load(std::sync::atomic::Ordering::Relaxed));
         // the renderer never came up: start again, which tries the next one in the chain. The
         // Nightly record is finished first (a clean hand-off), so the new process owns its own
         // session instead of joining this one's doomed record as a secondary.
