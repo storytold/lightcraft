@@ -366,8 +366,11 @@ decoder facts only for non-ORF RAW photos recorded as sensor-derived. Such a fil
 sensor pixels or the embedded preview's, so when Reload from Disk, Recheck Preview-Only Raws or Relink promotes a
 preview-only photo with such a file to sensor decoding, a verified sensor Smart Preview is built from the original first. The
 promotion waits (and the photo stays as it is) if that build fails, or if the Smart Previews folder was
-changed meanwhile. Such a file is read only while the photo has no Smart Preview of its current identity, so a
-damaged replacement is never swapped for it. For an unusable preview,
+changed meanwhile; Relink still moves the photo then and reports the reason as a warning. Such a file is read only
+while the photo has no Smart Preview of its current identity, so a damaged replacement is never swapped for it.
+Photos promoted by an earlier build were not given a replacement: the opening scan runs once more (`PROXY_LAYOUT`
+2) and rebuilds the file from an online original. A photo whose original is already offline keeps reading the
+file, which may hold the embedded preview's pixels, until the original is reconnected and a rebuild runs. For an unusable preview,
 reconnect the original and choose **Build Smart Previews**. When the original is offline,
 the opening scan leaves the file in place and finishes so it need not scan the whole library on each open.
 

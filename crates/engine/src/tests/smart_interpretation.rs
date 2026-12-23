@@ -636,15 +636,20 @@ fn relink_replaces_a_pre_facts_proxy_before_promoting_to_sensor() {
     std::fs::rename(&x.file, &moved).unwrap();
     let params = json!({"id": x.id.0, "path": moved.to_string_lossy()});
 
-    // A sensor read that fails refuses the relink: nothing is committed, so the old file is never adopted.
+    // A sensor read that fails still relinks the photo, but it stays preview-only (with its old stamp),
+    // so the old file is never adopted.
+    let before = x.photo();
     let loader = x.s.media.file_loader.replace(Arc::new(|_, _, _| Err("sensor read interrupted".into())));
-    let refused = x.s.execute("photo.relink", &params).unwrap_err();
-    assert!(refused.to_string().contains("sensor read interrupted"), "{refused}");
-    assert!(x.photo().preview_only.is_some());
-    assert_eq!(x.photo().source, lightcraft_catalog::Source::File { path: x.file.to_string_lossy().into() });
+    let held = x.s.execute("photo.relink", &params).unwrap();
+    assert!(held["warnings"][0].as_str().unwrap().contains("sensor read interrupted"), "{held}");
+    let relinked = x.photo();
+    assert_eq!(relinked.source, lightcraft_catalog::Source::File { path: moved.to_string_lossy().into() });
+    assert_eq!((&relinked.preview_only, &relinked.preview_checked), (&before.preview_only, &before.preview_checked));
+    assert!(!crate::smart::sharded_file_path(&dir, &before).exists());
     x.s.media.file_loader = loader;
 
-    x.s.execute("photo.relink", &params).unwrap();
+    let done = x.s.execute("photo.relink", &params).unwrap();
+    assert!(done.get("warnings").is_none(), "{done}");
     let promoted = x.photo();
     assert!(promoted.develops_raw());
     assert!(crate::smart::sharded_file_path(&dir, &promoted).exists(), "a verified sensor proxy replaces the ambiguous file");
@@ -652,6 +657,58 @@ fn relink_replaces_a_pre_facts_proxy_before_promoting_to_sensor() {
     let source = x.offline_source().unwrap();
     assert!(source.from_proxy && source.info.unwrap().raw, "the stored sensor facts, not the catalog's, describe the pixels");
     assert_eq!(std::fs::read(&legacy).unwrap(), bytes);
+}
+
+#[test]
+fn the_opening_scan_runs_again_for_folders_checked_at_the_previous_layout() {
+    for online in [true, false] {
+        let mut x = Lib::new(&format!("layout-rescan-{online}"), true);
+        let dir = x.smart_dir();
+        let legacy = old_path(&dir, &x.photo(), true);
+        let bytes = write_pre_facts_proxy(&legacy, Some(2));
+        crate::smart::mark_look_checked(&dir).unwrap();
+        std::fs::write(dir.join("source-version"), format!("{} 1\n", crate::smart::SOURCE_VERSION)).unwrap();
+        assert!(crate::smart::look_checked(&dir) && !crate::smart::source_checked(&dir));
+        if !online {
+            std::fs::remove_file(&x.file).unwrap();
+        }
+
+        crate::cmd::previews::refresh_stale_smart_previews(&mut x.s).unwrap().join().unwrap();
+        let current = crate::smart::sharded_file_path(&dir, &x.photo());
+        assert_eq!(current.exists(), online, "an online original is read to replace the facts-less file; an offline one keeps it");
+        if online {
+            assert!(crate::smart::load(&current).unwrap().info.unwrap().raw);
+        } else {
+            assert!(x.offline_source().unwrap().from_proxy);
+        }
+        assert_eq!(std::fs::read(&legacy).unwrap(), bytes);
+        assert!(crate::smart::source_checked(&dir));
+        assert!(crate::cmd::previews::refresh_stale_smart_previews(&mut x.s).is_none(), "once per layout");
+    }
+}
+
+#[test]
+fn relink_does_not_wait_for_a_disconnected_smart_previews_folder() {
+    let mut x = Lib::new("relink-folder-away", false);
+    let dir = x.smart_dir();
+    let moved = x.dir.join("moved.dng");
+    std::fs::rename(&x.file, &moved).unwrap();
+    let params = json!({"id": x.id.0, "path": moved.to_string_lossy()});
+    let before = x.photo();
+    let disconnected = x.dir.join("disconnected");
+    x.s.smart_previews_dir = Some(dir.clone());
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::rename(&dir, &disconnected).unwrap();
+
+    let held = x.s.execute("photo.relink", &params).unwrap();
+    assert!(held["warnings"][0].as_str().unwrap().contains("Reconnect the Smart Previews folder"), "{held}");
+    let relinked = x.photo();
+    assert_eq!(relinked.source, lightcraft_catalog::Source::File { path: moved.to_string_lossy().into() });
+    assert_eq!((&relinked.preview_only, &relinked.preview_checked), (&before.preview_only, &before.preview_checked));
+
+    std::fs::rename(&disconnected, &dir).unwrap();
+    x.s.execute("library.recheckPreviewOnly", &json!({"ids": [x.id.0], "all": true})).unwrap();
+    assert!(x.photo().develops_raw(), "a later recheck promotes it once the folder is back");
 }
 
 /// Facts and framing stay valid; only decoding the JPEG fails.

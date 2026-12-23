@@ -226,6 +226,60 @@ pub(crate) fn redo_relink(cat: &Catalog, op: Op) -> Op {
     Op::Batch { ops }
 }
 
+/// Whether a family member already at the destination takes the probed file's facts. Find Missing
+/// verifies a stored recipe against the photo's content hash. When neither file has a recipe, the
+/// copy's pending source reads are left alone.
+fn takes_destination_facts(member: &Photo, info: &ProbeInfo) -> bool {
+    info.meta.fuji_recipe_known && (info.meta.fuji_recipe.is_some() || member.meta.fuji_recipe.is_some())
+}
+
+/// Photos this relink would turn from preview-only into sensor decoding whose old Smart Preview
+/// without decoder facts could not be replaced, with why. An unreachable Smart Previews folder or a
+/// failed decode must not stop the relink itself: those photos keep their preview-only state, and a
+/// later Recheck or Reload promotes them. The file probed is read from `abs`, where the catalog
+/// does not yet record the photo.
+#[cfg(not(target_arch = "wasm32"))]
+fn held_back(s: &mut Session, id: PhotoId, abs: &str, info: &ProbeInfo) -> HashMap<PhotoId, String> {
+    let mut held = HashMap::new();
+    if info.preview_only.is_some() {
+        return held;
+    }
+    let Some(root) = s.catalog.photo(id).map(|ph| ph.copy_of.unwrap_or(id)) else { return held };
+    let promoted: Vec<PhotoId> = s
+        .catalog
+        .photos()
+        .filter(|ph| ph.preview_only.is_some() && (ph.id == id || (at_destination(ph, root, abs) && takes_destination_facts(ph, info))))
+        .map(|ph| ph.id)
+        .collect();
+    for photo in promoted {
+        if let Some(upgrade) = super::previews::promotion_upgrade(s, photo, false, Some(abs))
+            && let Err(reason) = upgrade(info)
+        {
+            held.insert(photo, reason);
+        }
+    }
+    held
+}
+
+/// The probed facts as `photo` takes them: one held back stays preview-only.
+fn facts_for(info: ProbeInfo, photo: &Photo, held: &HashMap<PhotoId, String>) -> ProbeInfo {
+    if held.contains_key(&photo.id) { ProbeInfo { preview_only: photo.preview_only.clone(), ..info } } else { info }
+}
+
+/// A photo held back keeps the stamp its preview-only state already had, so it is checked again.
+fn keep_stamp(op: Op, photo: &Photo, held: &HashMap<PhotoId, String>) -> Op {
+    if !held.contains_key(&photo.id) {
+        return op;
+    }
+    match op {
+        Op::SetContent { id, width, height, file_size, content_hash, preview_only, .. } => {
+            Op::SetContent { id, width, height, file_size, content_hash, preview_only, preview_checked: photo.preview_checked.clone() }
+        }
+        Op::Batch { ops } => Op::Batch { ops: ops.into_iter().map(|op| keep_stamp(op, photo, held)).collect() },
+        other => other,
+    }
+}
+
 fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "photo.relink";
     let id = super::photo_id(p, C)?.or(s.active()).ok_or_else(|| bad(C, "no photo (give `id`)"))?;
@@ -234,34 +288,35 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     if !abs.is_file() {
         return Err(bad(C, format!("{path}: no such file")));
     }
-    let ph =
-        s.catalog.photo(id).filter(|p| matches!(p.source, Source::File { .. })).ok_or_else(|| bad(C, "only photos from files can be relinked"))?;
+    let only_files = || bad(C, "only photos from files can be relinked");
+    s.catalog.photo(id).filter(|p| matches!(p.source, Source::File { .. })).ok_or_else(only_files)?;
     let abs = abs.to_string_lossy().to_string();
     // the file may differ from the one imported (another export, a raw that decodes now or not):
     // its size, dimensions and preview-only state follow it, and so does its film recipe
     let mut ops = vec![relink_op(id, &abs)];
     let probed =
         s.media.file_probe.as_ref().and_then(|_| crate::import::probe_paths(s, std::slice::from_ref(&abs)).pop()).and_then(std::result::Result::ok);
+    // An old Smart Preview without decoder facts could hold the embedded preview's pixels, which a
+    // promotion would let the sensor identity adopt: a verified sensor proxy replaces it first, from
+    // the file just probed. A photo whose proxy cannot be replaced is relinked but not promoted.
+    #[cfg(not(target_arch = "wasm32"))]
+    let held = probed.as_ref().map(|info| held_back(s, id, &abs, info)).unwrap_or_default();
+    #[cfg(target_arch = "wasm32")]
+    let held: HashMap<PhotoId, String> = HashMap::new();
+    let ph = s.catalog.photo(id).ok_or_else(only_files)?;
     // Relink moves only the selected photo. Its recipe also belongs to family members already at the destination.
     let root = ph.copy_of.unwrap_or(id);
     let mut stale_misses = Vec::new();
-    // Photos this relink turns from preview-only into sensor decoding (see the Smart Preview check below).
-    let mut promoted = Vec::new();
     for member in s.catalog.photos().filter(|member| member.id != id && at_destination(member, root, &abs)) {
-        // Find Missing verifies a stored recipe against the photo's content hash.
-        // When neither file has a recipe, leave the copy's pending source reads alone.
         if let Some(info) = &probed
-            && info.meta.fuji_recipe_known
-            && (info.meta.fuji_recipe.is_some() || member.meta.fuji_recipe.is_some())
+            && takes_destination_facts(member, info)
         {
-            if info.preview_only.is_none() && member.preview_only.is_some() {
-                promoted.push(member.id);
-            }
+            let info = &facts_for(info.clone(), member, &held);
             let lens = convert::lens_ops(member.id, member, info);
             if convert::file_changed(member, info) || !lens.is_empty() {
                 stale_misses.push(member.id);
             }
-            ops.extend(convert::content_op(member.id, member, info));
+            ops.extend(convert::content_op(member.id, member, info).map(|op| keep_stamp(op, member, &held)));
             ops.extend(convert::reload_wb_op(member, info, &member.meta.camera, true));
             ops.extend(lens);
         }
@@ -271,14 +326,8 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let mut confirmed = false;
-    let mut promotion = None;
     if let Some(info) = probed {
-        if info.preview_only.is_none() && ph.preview_only.is_some() {
-            promoted.push(id);
-        }
-        if !promoted.is_empty() {
-            promotion = Some(info.clone());
-        }
+        let info = facts_for(info, ph, &held);
         confirmed = info.content_hash.is_some() && !convert::file_changed(ph, &info);
         let known_type = !info.format.is_empty();
         if known_type && let Some(Op::Relink { format, kind, .. }) = ops.first_mut() {
@@ -286,7 +335,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
             *kind = (ph.kind != info.kind).then_some(info.kind);
         }
         let format = if known_type { &info.format } else { &ph.format };
-        ops.extend(convert::content_facts_op(id, ph, format, &info));
+        ops.extend(convert::content_facts_op(id, ph, format, &info).map(|op| keep_stamp(op, ph, &held)));
         // the same bytes at a new place keep the person's corrected names (only empty fields are filled);
         // a replacement is another file, and its facts win
         let same_content = confirmed;
@@ -325,26 +374,20 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         stale_misses.extend(convert::file_family(&s.catalog, id));
     }
     ops.extend(convert::clear_lens_misses(&s.catalog, stale_misses));
-    // An old Smart Preview without decoder facts could hold the embedded preview's pixels, which the
-    // promotion would let the sensor identity adopt: a verified sensor proxy replaces it first, from
-    // the file just probed. A failed replacement refuses the relink, as nothing was committed yet.
-    #[cfg(not(target_arch = "wasm32"))]
-    if let Some(info) = promotion {
-        for photo in promoted {
-            if let Some(upgrade) = super::previews::promotion_upgrade(s, photo, false, Some(&abs)) {
-                upgrade(&info).map_err(|reason| bad(C, reason))?;
-            }
-        }
-    }
-    #[cfg(target_arch = "wasm32")]
-    let _ = (promotion, promoted);
     let op = match <[Op; 1]>::try_from(ops) {
         Ok([op]) => op,
         Err(ops) => Op::Batch { ops },
     };
     s.commit(RELINK_LABEL, op)?;
     s.media.forget(id);
-    Ok(json!({"id": id.0, "path": abs}))
+    let mut result = json!({"id": id.0, "path": abs});
+    if !held.is_empty() {
+        let mut warnings: Vec<_> = held.into_values().collect();
+        warnings.sort();
+        warnings.dedup();
+        result["warnings"] = json!(warnings);
+    }
+    Ok(result)
 }
 
 /// The stored content hash of a photo, without the `:dupN` suffix duplicates get.
@@ -1164,7 +1207,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Locate Photo",
             [],
             None,
-            "{id?, path} — point a photo at its file's new location; the file's kind and type, white balance and lens profile follow it, and camera and lens names too when it is another file (undo never moves files, and restores the earlier facts)",
+            "{id?, path} — point a photo at its file's new location; the file's kind and type, white balance and lens profile follow it, and camera and lens names too when it is another file (undo never moves files, and restores the earlier facts). A preview-only raw that decodes now is promoted once its old Smart Preview without decoder facts, if any, is replaced by a verified sensor one; when that fails the photo is relinked but stays preview-only (recheck it later) → {id, path, warnings?: [why]}",
             always,
             relink
         ),

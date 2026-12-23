@@ -1016,7 +1016,10 @@ const LOOK_PENDING: &str = "look-scan-pending";
 const SOURCE_MARKER: &str = "source-version";
 /// Folder scan only. New ORF names require another pass even when each
 /// individual proxy still carries the latest source encoding.
-const PROXY_LAYOUT: u64 = 1;
+///
+/// 2: a facts-less content-only proxy is read for a sensor RAW only while no proxy of its current
+/// identity exists, so the scan runs once more and rebuilds those with an online original.
+const PROXY_LAYOUT: u64 = 2;
 
 /// The versions the marker `name` in `dir` records, in order: none when it is missing or unreadable, and the list
 /// stops at the first word that is not a number.
