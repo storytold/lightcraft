@@ -1194,6 +1194,8 @@ mod tests {
             collection_content: Vec::new(),
             warnings: vec!["warning".into()],
             skipped: Vec::new(),
+            keywords_read: true,
+            captions_read: true,
         }
         .inspection(false);
         assert_eq!(report["photos"], 0);
