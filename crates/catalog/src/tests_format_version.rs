@@ -1260,6 +1260,12 @@ impl Store for Refusing {
         }
         self.files.write_atomic(name, data)
     }
+    fn write_new_with(&mut self, name: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>) -> std::io::Result<u64> {
+        if (self.refuse)(name) {
+            return Err(std::io::Error::other("disk full"));
+        }
+        self.files.write_new_with(name, fill)
+    }
     fn append(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
         self.files.append(name, data)
     }
@@ -1526,29 +1532,78 @@ fn a_damaged_older_library_keeps_its_snapshot() {
     assert_eq!(snapshot_version(&m), u64::from(VERSION));
 }
 
-/// Given an older library whose log is damaged, when the upgrade is written but the damaged log
-/// can't be replaced, then the library is refused (working in it would add changes after the
-/// damage, where the next open would not read them), with the snapshot it was kept; and it
-/// opens, repaired, once the log can be written.
-#[test]
-fn a_damaged_older_library_is_not_worked_in_with_its_damaged_log_in_place() {
+const EARLIER_COPIES: [&str; 3] = ["catalog.snap.v6-4", "catalog.log.damaged-4", "catalog.log.damaged-4-2"];
+
+fn damaged_v6_with_earlier_copies() -> (MemStore, Vec<u8>, Vec<u8>) {
     let (m, snap, log) = v6_library();
     let mut lines: Vec<String> = String::from_utf8(log).unwrap().lines().map(str::to_string).collect();
     lines[1] = lines[1].replacen("\"crc\":", "\"crc\":1", 1);
-    m.set(LOG, format!("{}\n", lines.join("\n")).into_bytes());
+    let damaged = format!("{}\n", lines.join("\n")).into_bytes();
+    m.set(LOG, damaged.clone());
+    for name in EARLIER_COPIES {
+        m.set(name, b"earlier copy".to_vec());
+    }
+    (m, snap, damaged)
+}
+
+/// Given an older library whose log is damaged, when the upgrade is written but the damaged log
+/// can't be replaced, then the library is refused (working in it would add changes after the
+/// damage, where the next open would not read them). The refusal names the two files kept for
+/// this upgrade even when their suffixes differ. It opens, repaired, once the log can be written.
+/// The pairing stays on disk after a clean reopen, when there is no upgrade or damage report.
+#[test]
+fn a_damaged_older_library_is_not_worked_in_with_its_damaged_log_in_place() {
+    let (m, snap, damaged) = damaged_v6_with_earlier_copies();
+    let kept_snap = "catalog.snap.v6-4-2";
+    let kept_log = "catalog.log.damaged-4-3";
+    let pair = format!("{kept_snap}.with-{kept_log}.txt");
+    let names = format!("{kept_snap}\n{kept_log}\n");
     let store = Refusing { files: m.clone(), refuse: |name| name == LOG };
     let e = Journal::open(Box::new(store)).err().expect("refused");
-    assert!(matches!(&e, CatalogError::Io(why) if why.contains("damaged log")), "{e}");
-    assert_eq!(m.get("catalog.snap.v6-4"), Some(snap), "its way back stays");
+    assert!(matches!(&e, CatalogError::Io(why) if why.contains("damaged log") && why.contains(kept_snap) && why.contains(kept_log)), "{e}");
+    assert_eq!(snapshot_version(&m), u64::from(VERSION));
+    assert_eq!((m.get(kept_snap), m.get(kept_log)), (Some(snap.clone()), Some(damaged.clone())), "its way back stays");
+    assert_eq!(m.get(&pair).as_deref(), Some(names.as_bytes()));
 
     let (_, c, r) = Journal::open(Box::new(m.clone())).unwrap();
     assert_eq!(c.photos().count(), 3);
     assert!(r.damaged.is_some() && m.get(LOG).unwrap().is_empty(), "{r:?}");
+
+    let (_, _, r) = Journal::open(Box::new(m.clone())).unwrap();
+    assert!(r.damaged.is_none() && r.upgraded_from.is_none() && r.kept.is_empty(), "{r:?}");
+    assert_eq!(m.get(&pair).as_deref(), Some(names.as_bytes()));
+    assert_eq!((m.get(kept_snap), m.get(kept_log)), (Some(snap), Some(damaged)), "its way back stays");
+    for name in EARLIER_COPIES {
+        assert_eq!(m.get(name).as_deref(), Some(b"earlier copy".as_slice()), "{name}");
+    }
+}
+
+/// An upgrade that fails before replacing the active snapshot leaves its pairing usable.
+#[test]
+fn a_damaged_upgrade_reuses_its_pairing_after_the_snapshot_write_fails() {
+    let (m, snap, damaged) = damaged_v6_with_earlier_copies();
+    let kept_snap = "catalog.snap.v6-4-2";
+    let kept_log = "catalog.log.damaged-4-3";
+    let pair = format!("{kept_snap}.with-{kept_log}.txt");
+    let names = format!("{kept_snap}\n{kept_log}\n");
+    let store = Refusing { files: m.clone(), refuse: |name| name == SNAPSHOT };
+    assert!(Journal::open(Box::new(store)).is_err());
+    assert_eq!((m.get(SNAPSHOT), m.get(LOG)), (Some(snap.clone()), Some(damaged.clone())));
+    assert_eq!((m.get(kept_snap), m.get(kept_log)), (Some(snap), Some(damaged)));
+    assert_eq!(m.get(&pair).as_deref(), Some(names.as_bytes()));
+
+    let store = Refusing { files: m.clone(), refuse: |name| name.ends_with(".txt") };
+    let (_, _, r) = Journal::open(Box::new(store)).unwrap();
+    assert_eq!(r.upgraded_from, Some(6));
+    assert_eq!(r.kept, [kept_snap]);
+    assert_eq!(r.damaged.as_deref(), Some(kept_log));
+    assert_eq!(m.get(&pair).as_deref(), Some(names.as_bytes()));
 }
 
 /// Given an older library whose upgrade fails in a way that leaves it unknown whether it was
 /// written (the snapshot can't be read afterwards), then the files it was are kept: the way
-/// back is given up only when the library is known to be as it was.
+/// back is given up only when the library is known to be as it was. When recovering a damaged
+/// log, the refusal names the kept files even when their suffixes differ.
 #[test]
 fn an_upgrade_that_cannot_be_checked_keeps_its_copies() {
     /// Fails the write of the snapshot, and every read of it after that.
@@ -1570,6 +1625,9 @@ fn an_upgrade_that_cannot_be_checked_keeps_its_copies() {
             }
             self.files.write_atomic(name, data)
         }
+        fn write_new_with(&mut self, name: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>) -> std::io::Result<u64> {
+            self.files.write_new_with(name, fill)
+        }
         fn append(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
             self.files.append(name, data)
         }
@@ -1587,6 +1645,18 @@ fn an_upgrade_that_cannot_be_checked_keeps_its_copies() {
     let e = Journal::open(Box::new(Blind { files: m.clone(), failed: false })).err().expect("refused");
     assert!(matches!(&e, CatalogError::Io(why) if why.contains("can't be told")), "{e}");
     assert_eq!((m.get("catalog.snap.v6-8"), m.get("catalog.log.v6-8")), (Some(snap), Some(log)));
+
+    let (m, snap, damaged) = damaged_v6_with_earlier_copies();
+    let kept_snap = "catalog.snap.v6-4-2";
+    let kept_log = "catalog.log.damaged-4-3";
+    let e = Journal::open(Box::new(Blind { files: m.clone(), failed: false })).err().expect("refused");
+    let CatalogError::Io(why) = e else { panic!("{e}") };
+    assert!(why.contains("could not verify whether the upgrade"), "{why}");
+    assert!(why.contains(&format!("\"{kept_snap}\"")) && why.contains(&format!("\"{kept_log}\"")), "{why}");
+    assert_eq!((m.get(kept_snap), m.get(kept_log)), (Some(snap), Some(damaged)));
+    for name in EARLIER_COPIES {
+        assert_eq!(m.get(name).as_deref(), Some(b"earlier copy".as_slice()), "{name}");
+    }
 }
 
 /// Given an older library that was not upgraded at open (its files can't be kept), when a later
