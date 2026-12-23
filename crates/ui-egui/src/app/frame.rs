@@ -37,6 +37,10 @@ impl LightcraftApp {
             // worker fills: a sleeping NAS or a dropped share never stalls a frame
             let repaint = ctx.clone();
             self.session.media.availability.run_in_background(std::sync::Arc::new(move || repaint.request_repaint()));
+            // …which gives way to the file work of an import, a scan, a Synchronize Folder and the Local view's
+            // listings: one share, one stream of reads. The task guards decide, so a task that ends, fails or
+            // panics lets go; a listing hung on a dead mount holds the sweep back until it returns.
+            self.session.media.availability.sweep_yields_to(crate::clock::sweep_gives_way(self.session.activity.clone(), ctx));
             let repaint = ctx.clone();
             self.session.media.smart_availability.run_in_background(std::sync::Arc::new(move || repaint.request_repaint()));
             self.styled = true;
@@ -286,6 +290,12 @@ impl LightcraftApp {
             ctx.request_repaint_after(lightcraft_engine::devices::MAX_AGE);
         } else {
             self.ui.known_cards = None;
+        }
+        // the sidebar starts the checks of the library's files; another library opened drops them, sidebar or not
+        self.caches.drop_other_library_check(self.session.library_generation(), &self.session.media.availability);
+        // (a check that has started gathers its files to the end, sidebar or not)
+        if self.caches.step_file_list(&self.session.catalog, &self.session.media.availability) {
+            ctx.request_repaint();
         }
         self.session.persist_if_dirty();
         self.expire_gestures();
