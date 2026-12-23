@@ -825,6 +825,7 @@ fn scrolling_the_panel_under_a_still_pointer_leaves_a_dragged_hue_alone() {
     let press = widget(&h, "wheelHue:midtones").unwrap().center();
     start_wheel_drag(&mut h, press);
     let before = wheel_value(&h, "midtones");
+    let grab_centre = widget(&h, "wheel:midtones").unwrap().center();
     let top = widget(&h, "wheel:midtones").unwrap().top();
     pointer_event(
         &mut h,
@@ -841,6 +842,17 @@ fn scrolling_the_panel_under_a_still_pointer_leaves_a_dragged_hue_alone() {
     }
     assert!(widget(&h, "wheel:midtones").unwrap().top() < top, "the panel must scroll for this test");
     assert_eq!(wheel_value(&h, "midtones"), before);
+    // the drag is still alive: moving the pointer turns the hue by the angle it travels about the
+    // centre the wheel had at the grab, not the scrolled one
+    let to = press + egui::vec2(-30.0, 0.0);
+    pointer_event(&mut h, egui::Event::PointerMoved(to));
+    h.step();
+    let angle = |p: egui::Pos2| (grab_centre.y - p.y).atan2(p.x - grab_centre.x).to_degrees();
+    let expected = 90.0 + f64::from(angle(to) - angle(press));
+    let (hue, sat) = wheel_value(&h, "midtones");
+    assert!((hue - expected).abs() <= 0.5, "{hue} vs {expected}");
+    assert_ne!(hue, before.0);
+    assert_eq!(sat, 45.0);
 }
 
 #[test]
