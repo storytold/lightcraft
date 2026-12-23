@@ -1120,31 +1120,34 @@ impl Journal {
                 // and its way back stays. Its log's records are in the snapshot and are passed
                 // over when it is read. Not so a damaged log, which would be appended to after
                 // its damage: the next open has to deal with it first.
-                Some(Some(VERSION)) => match how {
-                    Upgrade::May => log::warn!("catalog: upgraded to format v{VERSION}, but: {e}"),
-                    Upgrade::Repair { damaged_log } => {
+                Some(Some(VERSION)) => {
+                    if let Upgrade::Repair { damaged_log } = how {
                         return Err(CatalogError::Io(format!(
                             "the library was upgraded from format v{from}, but its damaged log is still in place: {e}. {}",
                             recovery_files(damaged_log)
                         )));
                     }
-                },
+                    log::warn!("catalog: upgraded to format v{VERSION}, but: {e}");
+                }
                 // what is on disk can't be read to say: the way back stays
                 None => {
-                    return Err(match how {
-                        Upgrade::May => refused("it can't be told whether its upgrade was written", e.to_string()),
-                        Upgrade::Repair { damaged_log } => CatalogError::Io(format!(
+                    return Err(if let Upgrade::Repair { damaged_log } = how {
+                        CatalogError::Io(format!(
                             "LightCraft could not verify whether the upgrade from format v{from} was written: {e}. {}",
                             recovery_files(damaged_log)
-                        )),
+                        ))
+                    } else {
+                        refused("it can't be told whether its upgrade was written", e.to_string())
                     });
                 }
                 // The old files are intact. Keep the copies named in a repair's pairing record.
                 Some(_) => {
+                    if !matches!(how, Upgrade::Repair { .. }) {
+                        self.forget_kept(&kept.created);
+                    }
                     if how != Upgrade::May {
                         return Err(refused("can't be upgraded", e.to_string()));
                     }
-                    self.forget_kept(&kept.created);
                     log::warn!("catalog: can't write the format v{VERSION} snapshot: {e}");
                     return Ok(None);
                 }
