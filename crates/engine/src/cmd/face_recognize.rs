@@ -885,7 +885,11 @@ mod imp {
         // the one kept when the run for this state failed
         let older = ordering || s.faces.arrange.is_outdated();
         let named: std::collections::HashSet<&str> = if older {
-            s.catalog.photos().filter(|ph| ph.in_library()).flat_map(|ph| ph.meta.regions.iter().filter_map(|r| r.name.as_deref())).collect()
+            s.catalog
+                .photos()
+                .filter(|ph| ph.in_library())
+                .flat_map(|ph| ph.meta.regions.iter().filter(|r| r.kind == RegionKind::Face).filter_map(|r| r.name.as_deref()))
+                .collect()
         } else {
             Default::default()
         };
