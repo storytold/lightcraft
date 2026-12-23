@@ -389,6 +389,9 @@ pub struct UiState {
     /// a later save succeeds).
     #[serde(skip)]
     pub unsaved_seen: bool,
+    /// The text of the last import's summary toast: "Library saved" waits while it is on screen.
+    #[serde(skip)]
+    pub import_summary: Option<String>,
     /// Help ▸ Debug ▸ Frame Rate (`view.frameRate`): the frame-rate display
     /// (`crate::frame_rate`). A debugging aid, never saved; `LIGHTCRAFT_FPS=1` starts with it on.
     #[serde(skip)]
@@ -1083,6 +1086,7 @@ impl Default for UiState {
             language: crate::i18n::default_language(),
             follow_system_language: true,
             unsaved_seen: false,
+            import_summary: None,
             frame_rate: std::env::var("LIGHTCRAFT_FPS").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes")),
             crop_pan: egui::Vec2::ZERO,
             crop_pan_norm: [0.0; 2],

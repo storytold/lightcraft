@@ -3336,6 +3336,7 @@ fn toast_import_news(app: &mut LightcraftApp, ctx: &egui::Context, news: &Import
     if let Some(notice) = &notice {
         msg += &format!(" · {notice}");
     }
+    app.ui.import_summary = Some(msg.clone());
     if news.problems.is_empty() && notice.is_none() {
         app.toast(ctx, msg);
     } else {

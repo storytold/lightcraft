@@ -98,8 +98,8 @@ fn unreadable_settings_are_not_overwritten() {
     assert_eq!(files.files.get("prefs.json").unwrap(), prefs);
 }
 
-/// Issue #6072: when saving the mask effects of an import fails, the presets that were already added are still
-/// listed, and the failure is one more failed row.
+/// Issue #6072: when saving the mask effects of an import fails, the presets that were already added and the effects
+/// that were applied are still listed, and the failure is one more failed row.
 #[test]
 fn a_failed_mask_effect_save_keeps_the_imported_preset_rows() {
     let files = Unreadable::default();
@@ -119,6 +119,8 @@ fn a_failed_mask_effect_save_keeps_the_imported_preset_rows() {
     assert!(s.presets.iter().any(|p| p.name == "Mine"), "the preset is in the library");
     let failed = r["failed"].as_array().unwrap();
     assert!(failed.iter().any(|f| f[1].as_str().is_some_and(|e| e.contains("prefs"))), "{r}");
+    assert_eq!(r["effects"].as_array().map(Vec::len), Some(1), "{r}");
+    assert!(s.mask_effects.iter().any(|e| e.name == "Soft Glow"), "the effect is in the session");
     let _ = std::fs::remove_dir_all(&d);
 }
 

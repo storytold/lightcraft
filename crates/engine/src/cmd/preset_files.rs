@@ -111,14 +111,11 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     }
     failed.extend(effect_failed.into_iter().map(|(f, e)| json!([f, e])));
     // the presets are in the library by now: a failed save of the mask effects is one more failed row,
-    // not an error that hides what was imported
-    let (effects, dividers) = match mef::add_found(s, effects, group.as_deref(), dry) {
-        Ok(added) => added,
-        Err(e) => {
-            failed.push(json!(["mask effects", e.to_string()]));
-            (Vec::new(), Vec::new())
-        }
-    };
+    // next to the rows of what was applied, not an error that hides what was imported
+    let (effects, dividers, saved) = mef::add_found(s, effects, group.as_deref(), dry);
+    if let Err(e) = saved {
+        failed.push(json!(["mask effects", e.to_string()]));
+    }
     Ok(json!({
         "imported": imported,
         "skipped": skipped,
