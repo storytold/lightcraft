@@ -217,14 +217,14 @@ pub fn default_workspace() -> Workspace {
 
 /// Where a panel without a usable recorded place opens: its own column at its dock's window
 /// edge, or Presets and the scopes on the photo side of Tools while Tools is in the end dock. A scope
-/// whose fellow is in a dock column goes under it there.
+/// whose fellow is in a dock column of nothing but scopes goes under it there.
 fn home(layout: &Layout<Panel>, panel: Panel) -> Location<Panel> {
     let column = ColumnLocation::new(Some(panel.home_side()), Some(panel.home_width()), false, None);
     let docked_at =
         |other: Panel| layout.location(&other).ok().and_then(|location| location.group).and_then(|group| group.column).and_then(|c| c.side);
     let other = panel.scope().and_then(|own| Scope::ALL.into_iter().find(|&s| s != own)).map(Panel::of_scope);
     let by_tools = (panel == Panel::Presets || panel.scope().is_some()) && docked_at(Panel::Tools) == Some(DockEdge::End);
-    let (beside, placement) = match other.filter(|&other| docked_at(other).is_some()) {
+    let (beside, placement) = match other.filter(|&other| in_scope_column(layout, other)) {
         Some(other) => (Some(other), DockPlacement::group(true, None)),
         None if by_tools => (Some(Panel::Tools), DockPlacement::column(true)),
         None => (None, DockPlacement::tab(None)),
@@ -387,17 +387,17 @@ fn under_photo(layout: &Layout<Panel>, panel: Panel) -> bool {
     false
 }
 
-/// Whether `panel` is in a dock column, in a group of nothing but scopes.
+/// Whether `panel` is in a dock column that holds nothing but scopes.
 fn in_scope_column(layout: &Layout<Panel>, panel: Panel) -> bool {
     let mut nodes: Vec<_> = layout.root.iter().collect();
     while let Some(node) = nodes.pop() {
         match node {
             Node::Split { first, second, .. } => nodes.extend([&**first, &**second]),
             Node::Dock { columns, .. }
-                if columns
-                    .iter()
-                    .flat_map(|c| c.groups.iter())
-                    .any(|g| g.panels.contains(&panel) && g.panels.iter().all(|p| p.scope().is_some())) =>
+                if columns.iter().any(|column| {
+                    let panels = || column.groups.iter().flat_map(|group| group.panels.iter());
+                    panels().any(|&p| p == panel) && panels().all(|p| p.scope().is_some())
+                }) =>
             {
                 return true;
             }
@@ -1027,10 +1027,25 @@ fn fitted(workspace: &Workspace, room: f32, front: Option<Panel>) -> Workspace {
     }
 }
 
-/// Where [`show`] keeps the tab chosen in a group of merged columns ([`fitted`]): the one the user clicked, or the
-/// one a command revealed.
-fn front_key() -> egui::Id {
-    egui::Id::unique("lightcraft-dock-front")
+/// `workspace` as the dock draws it in `room` ([`fitted`]), and the tab to keep in front from now on when a panel a
+/// command `revealed` changes it: one the saved layout shows and `front` would leave behind another tab of merged
+/// columns. In a layout that already shows it, or once the panel is closed again, nothing is kept, so a reveal in a
+/// wide window does not choose the tab of a narrow one later.
+fn laid_out(workspace: &Workspace, room: f32, front: Option<Panel>, revealed: Option<Panel>) -> (Workspace, Option<Panel>) {
+    let fit = fitted(workspace, room, front);
+    match revealed {
+        Some(panel) if exposed_in(workspace, panel) && !exposed_in(&fit, panel) => (fitted(workspace, room, Some(panel)), Some(panel)),
+        _ => (fit, None),
+    }
+}
+
+/// Whether `panel` shows in the layout the dock would draw now: the saved one, or in a window too narrow for it, its
+/// merged columns ([`fitted`]) at the last pass's width. Before any pass, the saved layout's answer.
+pub(crate) fn drawn_exposed(app: &crate::LightcraftApp, panel: Panel) -> bool {
+    app.ui.docking.as_ref().is_none_or(|workspace| match app.dock_room {
+        Some(room) if !fits_at_minimum(workspace, room) => exposed_in(&laid_out(workspace, room, app.dock_front, app.dock_revealed).0, panel),
+        _ => exposed_in(workspace, panel),
+    })
 }
 
 /// `workspace` as the dock shows it: the kept `Arc` while it is equal.
@@ -1183,19 +1198,18 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
     app.ui.docking = Some(workspace.clone());
     // A window too narrow for the docks' widths and the photo's minimum shows the docks narrower, each giving way in
     // proportion to what it has above its minimum, as the side panels did; the saved widths stay.
-    let front = ui.data(|d| d.get_temp::<Option<Panel>>(front_key())).flatten();
-    let mut fit = fitted(&workspace, ui.available_width(), front);
-    // a panel a command revealed comes to the front of the group this pass merged it into: one the saved layout
-    // shows and this pass would draw behind another tab. In a layout that already shows it, or once the panel is
-    // closed again, nothing is kept, so a reveal in a wide window does not choose the tab of a narrow one later
-    // (a screenshot's own draw leaves it for the window's)
+    let room = ui.available_width();
+    // a panel a command revealed comes to the front of the group this pass merged it into (a screenshot's own draw
+    // leaves it for the window's)
     let revealed = if app.drawing_offscreen { app.dock_revealed } else { app.dock_revealed.take() };
-    if let Some(panel) = revealed
-        && exposed_in(&workspace, panel)
-        && !exposed_in(&fit, panel)
-    {
-        ui.data_mut(|d| d.insert_temp(front_key(), Some(panel)));
-        fit = fitted(&workspace, ui.available_width(), Some(panel));
+    let (fit, kept) = laid_out(&workspace, room, app.dock_front, revealed);
+    // what [`drawn_exposed`] reads; the logic before this pass measured with the last pass's, so it runs again when
+    // they change
+    let before = (app.dock_room.map(f32::to_bits), app.dock_front);
+    app.dock_room = Some(room);
+    app.dock_front = kept.or(app.dock_front);
+    if !app.drawing_offscreen && before != (Some(room.to_bits()), app.dock_front) {
+        ui.ctx().request_repaint();
     }
     let shown = shown_workspace(&fit);
     let specs = specs();
@@ -1226,8 +1240,9 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
     if !stale_press
         && let Some(panel) =
             output.actions.iter().rev().find_map(|action| if let Action::Activate { panel, .. } = action { Some(*panel) } else { None })
+        && app.dock_front.replace(panel) != Some(panel)
     {
-        ui.data_mut(|d| d.insert_temp(front_key(), Some(panel)));
+        ui.ctx().request_repaint();
     }
     if let Some(invalid) = &output.error {
         log::warn!("the panel layout was not drawn: {}", invalid.error);

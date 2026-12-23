@@ -123,13 +123,15 @@ pub(crate) fn strip_front(app: &LightcraftApp) -> Option<Scope> {
 
 /// The scopes that are on and showing in dock panels.
 pub(crate) fn docked_exposed(app: &LightcraftApp) -> Vec<Scope> {
-    let Some(workspace) = app.ui.docking.as_ref() else { return Vec::new() };
-    app.ui.scopes.on().iter().copied().filter(|&scope| crate::docking::exposed_in(workspace, Panel::of_scope(scope))).collect()
+    if app.ui.docking.is_none() {
+        return Vec::new();
+    }
+    app.ui.scopes.on().iter().copied().filter(|&scope| crate::docking::drawn_exposed(app, Panel::of_scope(scope))).collect()
 }
 
 /// The strip's front while the Tools panel shows Edit, where it is drawn.
 fn strip_drawn(app: &LightcraftApp) -> Option<Scope> {
-    strip_front(app).filter(|_| app.ui.right == RightPanel::Edit && crate::docking::exposed(app, Panel::Tools))
+    strip_front(app).filter(|_| app.ui.right == RightPanel::Edit && crate::docking::drawn_exposed(app, Panel::Tools))
 }
 
 /// The scopes drawn now, the ones to measure.

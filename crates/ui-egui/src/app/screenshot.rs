@@ -300,9 +300,12 @@ impl LightcraftApp {
         let viewport = raw.viewports.entry(egui::ViewportId::ROOT).or_default();
         viewport.minimized = minimized;
         viewport.occluded = occluded;
+        // what this draw says about its dock is its own, not the window's
+        let dock = (self.dock_room, self.dock_front);
         self.drawing_offscreen = true;
         view.run(raw, |ui| self.draw_window(ui));
         self.drawing_offscreen = false;
+        (self.dock_room, self.dock_front) = dock;
         let img = capture.then(|| {
             view.paint_with_textures(|primitives| {
                 let ids = primitives

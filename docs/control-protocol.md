@@ -764,7 +764,7 @@ Panel IDs: `library`, `tools`, `presets`, `vectorscope`, `waveform`. The protect
 A scope is drawn under the histogram until it is moved to a dock panel of its own.
 `view.scopePlace {"scope": "vectorscope" | "waveform", "place": "histogram" | "column" | "below" | "floating"}`
 moves it (turning it on if it was off) and returns `{scope, place, on, front}`. `column` gives it a
-column beside the photo (under the other scope if that one has a column), `below` puts it under the
+column beside the photo (under the other scope if that one is in a column of only scopes), `below` puts it under the
 photo view (beside the other scope if that one is there) and `floating` a window inside the app
 window; only `floating` also takes `rect: [x, y, width, height]`. Bad parameters, and a locked
 workspace, are errors that change nothing. Closing a scope's panel turns the scope off and keeps the

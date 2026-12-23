@@ -4,6 +4,7 @@
 
 use std::time::Duration;
 
+use craft::behavior::dock::DockEdge;
 use serde_json::{Value, json};
 
 use crate::docking::Panel;
@@ -264,4 +265,41 @@ fn the_settings_menu_moves_a_scope_from_the_keyboard_and_says_so() {
     let panel = rect(&h, "panel:vectorscope");
     let focus = focused(&h).expect("the focus is not dropped");
     assert!(h.app.widget_hits.iter().any(|(_, hit)| hit.id == focus && panel.intersects(hit.interact_rect)), "the focus followed the scope");
+}
+
+#[test]
+fn a_scope_sharing_a_column_with_tools_is_not_in_a_column_of_its_own() {
+    let mut h = edit_panel();
+    place(&mut h, "vectorscope", "column");
+    place(&mut h, "waveform", "column");
+    done(&mut h, "ui.dock", json!({"operation": "move", "panel": "waveform", "target": "tools", "zone": "below"}));
+    assert_eq!(done(&mut h, "view.waveform", json!({"show": true}))["place"], "docked");
+    // the other scope gets a column of its own, not one under its fellow beside Tools
+    assert_eq!(place(&mut h, "vectorscope", "column")["place"], "column");
+    let columns = crate::docking::columns(h.app.ui.docking.as_ref().expect("a workspace"), DockEdge::End);
+    let holds = |groups: &[Vec<Panel>], panel: Panel| groups.iter().any(|group| group.contains(&panel));
+    assert!(columns.iter().any(|(_, groups)| holds(groups, Panel::Vectorscope) && !holds(groups, Panel::Tools)), "{columns:?}");
+}
+
+#[test]
+fn a_narrow_window_measures_and_controls_only_the_scope_it_shows() {
+    let mut h = edit_panel();
+    done(&mut h, "view.vectorscope", json!({"show": true}));
+    place(&mut h, "waveform", "column");
+    let saved = h.app.ui.docking.clone();
+    // too narrow for Tools, the scope's column and the photo at their least widths
+    let r = h.request("ui.resize", json!({"width": 800.0, "height": 1000.0}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    settled(&mut h);
+    let column = |h: &Headless, panel| crate::docking::column_rect(&h.view.ctx, panel);
+    assert!(column(&h, Panel::Tools).is_some() && column(&h, Panel::Waveform).is_none(), "the columns are merged");
+    assert!(widget(&h, "panel:right_panel").is_some() && widget(&h, "panel:waveform").is_none(), "Tools is in front");
+    assert_eq!(h.app.ui.docking, saved, "the saved layout is not changed");
+    assert!(!h.app.renderer.measure_scopes.contains(&Scope::Waveform), "a scope behind a tab is not measured");
+    assert_eq!(done(&mut h, "view.waveform", json!({"show": true}))["front"], false);
+    done(&mut h, "view.scopeFront", json!({"scope": "waveform"}));
+    assert_eq!(done(&mut h, "view.waveform", json!({"show": true}))["front"], true);
+    measures_an_edit(&mut h, Scope::Waveform, 30);
+    done(&mut h, "view.waveform", json!({"show": true, "selectArea": true}));
+    assert!(rect(&h, "panel:waveform").intersects(rect(&h, "button:scopeSelectArea")), "the controls are in the scope that shows");
 }

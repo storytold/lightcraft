@@ -2309,8 +2309,8 @@ impl Renderer {
                 Err(e) => log::warn!("scopes: can't start a thread ({e}); measuring here"),
             }
         }
-        #[cfg(target_arch = "wasm32")]
-        let _ = ctx;
+        // no worker will wake the UI: ask for the frame that shows this and measures the next scope
+        ctx.request_repaint();
         let outcome = measure();
         self.keep_scope_outcome(key, outcome);
         true
