@@ -29,6 +29,8 @@ pub enum ErrorKind {
     Cancelled,
     /// The feature needs this model, which is not installed (or still downloading).
     ModelMissing(AiModel),
+    /// An earlier AI mask paste still owns at least one of the requested destinations.
+    AiPasteOverlap,
     Other,
 }
 
@@ -45,6 +47,7 @@ impl EngineError {
             Self::LightroomCatalog { .. } => ErrorKind::LightroomCatalog,
             Self::Cancelled(_) => ErrorKind::Cancelled,
             Self::ModelMissing { model, .. } => ErrorKind::ModelMissing(*model),
+            Self::AiPasteOverlap => ErrorKind::AiPasteOverlap,
             Self::Other(_) => ErrorKind::Other,
         }
     }

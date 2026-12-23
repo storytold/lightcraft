@@ -13,9 +13,12 @@ fn new_smart_rules_instance() -> u64 {
 }
 
 impl Dialog {
-    pub(crate) fn paste_settings(selection: &[lightcraft_develop::SettingsGroup], retry: Option<&lightcraft_engine::Session>) -> Self {
+    pub(crate) fn paste_settings(
+        selection: &[lightcraft_develop::SettingsGroup],
+        retry: Option<(&lightcraft_engine::Session, lightcraft_engine::ErrorKind)>,
+    ) -> Self {
         let groups = selection.iter().filter_map(|g| serde_json::to_value(g).ok()?.as_str().map(str::to_string)).collect();
-        Self::PasteSettings { groups, retry_key: retry.map(Self::paste_inputs) }
+        Self::PasteSettings { groups, retry: retry.map(|(session, reason)| (Self::paste_inputs(session), reason)) }
     }
 
     // The dialog is cloned every frame. Hash the inputs only when offering or confirming
@@ -25,7 +28,7 @@ impl Dialog {
     }
 
     pub(crate) fn stale_paste_retry(&self, session: &lightcraft_engine::Session) -> bool {
-        matches!(self, Self::PasteSettings { retry_key: Some(key), .. } if *key != Self::paste_inputs(session))
+        matches!(self, Self::PasteSettings { retry: Some((key, _)), .. } if *key != Self::paste_inputs(session))
     }
 
     pub(crate) fn waits_for_path_copy(&self) -> bool {
@@ -335,9 +338,9 @@ pub enum Dialog {
     /// Paste Selected Settings: which of the copied groups to paste.
     PasteSettings {
         groups: Vec<String>,
-        /// Only a retry of a refused paste is bound to the original clipboard and targets.
+        /// A retry keeps the original input key and the reason the full paste was refused.
         #[serde(skip)]
-        retry_key: Option<u64>,
+        retry: Option<(u64, lightcraft_engine::ErrorKind)>,
     },
     /// `resize` is used unless `full_size`; `limit_kb` 0 = no limit; `dir` empty = default export folder.
     Export {

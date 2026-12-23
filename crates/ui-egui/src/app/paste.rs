@@ -7,7 +7,7 @@ impl LightcraftApp {
     pub(super) fn paste_feedback(&mut self, id: &str, params: &Value, result: &Result<Value, CommandError>) {
         if let Err(e) = result
             && lightcraft_engine::segment::Segmenter::AVAILABLE
-            && e.kind == ErrorKind::ModelMissing(AiModel::Sam3)
+            && matches!(e.kind, ErrorKind::ModelMissing(AiModel::Sam3) | ErrorKind::AiPasteOverlap)
             && matches!(self.ui.dialog, None | Some(state::Dialog::PasteSettings { .. }))
         {
             // Quick Copy can bring in AI masks the saved checklist left out. Offer that
@@ -20,14 +20,18 @@ impl LightcraftApp {
                 && !saved.is_empty()
                 && !saved.contains(&SettingsGroup::Masks)
             {
-                self.ui.dialog = Some(state::Dialog::paste_settings(saved, Some(&self.session)));
-                self.toast_error_now(i18n::tr(
-                    "Nothing pasted. AI masks need SAM 3. Review your saved selection or select Masking and paste again to set up SAM 3.",
-                ));
+                self.ui.dialog = Some(state::Dialog::paste_settings(saved, Some((&self.session, e.kind))));
+                self.toast_error_now(if e.kind == ErrorKind::AiPasteOverlap {
+                    i18n::tr("Nothing pasted. A selected photo already has an AI mask paste in progress. Review your saved selection or wait for it to finish.")
+                } else {
+                    i18n::tr("Nothing pasted. AI masks need SAM 3. Review your saved selection or select Masking and paste again to set up SAM 3.")
+                });
                 return;
             }
-            self.ui.dialog = None;
-            self.offer_sam_download(None);
+            if e.kind == ErrorKind::ModelMissing(AiModel::Sam3) {
+                self.ui.dialog = None;
+                self.offer_sam_download(None);
+            }
         }
         let (text, seconds) = match result {
             Err(e) => (e.message.clone(), 6.0),
@@ -104,7 +108,7 @@ mod tests {
         for open_paste_dialog in [false, true] {
             let mut app = app();
             if open_paste_dialog {
-                app.ui.dialog = Some(state::Dialog::PasteSettings { groups: vec!["masks".into()], retry_key: None });
+                app.ui.dialog = Some(state::Dialog::PasteSettings { groups: vec!["masks".into()], retry: None });
             }
             let missing = CommandError { message: "The SAM 3 model is not installed".into(), kind: ErrorKind::ModelMissing(AiModel::Sam3) };
             app.paste_feedback("develop.paste", &json!({}), &Err(missing));

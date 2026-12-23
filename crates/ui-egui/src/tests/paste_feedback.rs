@@ -142,6 +142,44 @@ fn quick_copy_without_sam_offers_the_saved_selection_before_applying_anything() 
 }
 
 #[test]
+fn overlapping_ai_paste_offers_a_confirmed_retry_without_masking() {
+    if !lightcraft_engine::segment::Segmenter::AVAILABLE {
+        return;
+    }
+    let (mut f, dir) = quick_copy_without_sam();
+    // Empty files created here pass the installation check. No worker result is polled
+    // between commands, so the first paste remains pending regardless of worker timing.
+    for file in ["model.safetensors", "vocab.json", "merges.txt"] {
+        std::fs::write(dir.path().join(file), []).unwrap();
+    }
+    let app = &mut f.h.app;
+    app.session.segmenter.set_run_on(lightcraft_engine::segment::RunOn::Cpu).unwrap();
+    app.session.segmenter.background = true;
+    let first = app.run("develop.paste", json!({"ids": [f.ids[0]]})).unwrap();
+    assert_eq!(first["pending"], true);
+    // Explicit targets and groups must never be replaced by the saved selection.
+    for params in [json!({"ids": [f.ids[0]]}), json!({"groups": ["masks"]})] {
+        assert!(app.run("develop.paste", params).is_err());
+        assert!(app.ui.dialog.is_none());
+    }
+    assert!(app.run("develop.paste", json!({})).is_err());
+    assert_eq!(app.session.commits(), f.commits);
+    assert!(matches!(&app.ui.dialog, Some(Dialog::PasteSettings {
+        groups, retry: Some((_, lightcraft_engine::ErrorKind::AiPasteOverlap))
+    }) if groups == &["light"]));
+    let dialog = app.ui.dialog.take().unwrap();
+    crate::dialogs::confirm_dialog(app, &dialog).unwrap();
+    assert_eq!(app.session.commits(), f.commits + 1);
+    for (id, before) in f.ids.into_iter().zip(&f.before) {
+        let after = app.session.develop_of(id).unwrap();
+        assert_eq!(after.light.exposure, 0.7);
+        assert_eq!(after.masks, before.masks);
+    }
+    assert_eq!(app.session.activity.list().len(), 1);
+    assert!(!app.session.segmenter.download_status().running);
+}
+
+#[test]
 fn paste_retry_refuses_a_different_selection_even_when_the_count_is_unchanged() {
     if !lightcraft_engine::segment::Segmenter::AVAILABLE {
         return;

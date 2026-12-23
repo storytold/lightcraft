@@ -127,10 +127,7 @@ impl Session {
             return Err(crate::EngineError::Other(TOO_MANY.into()));
         }
         if pending().any(|p| Arc::ptr_eq(&p.library, &self.library_identity) && p.targets.iter().any(|t| ids.contains(&t.id))) {
-            return Err(crate::EngineError::Other(
-                "A destination photo already has a pending AI mask paste. No new paste was queued; wait or cancel its paste in Activity first."
-                    .into(),
-            ));
+            return Err(crate::EngineError::AiPasteOverlap);
         }
         if !self.segmenter.background && pending().next().is_some() {
             return Err(crate::EngineError::Other("Wait or cancel the pending AI mask pastes in Activity before a waiting-mode paste.".into()));

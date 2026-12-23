@@ -2113,7 +2113,12 @@ fn new_album_name_field(ui: &mut egui::Ui, value: &mut String) -> bool {
 
 /// The body of the PasteSettings dialog.
 fn paste_settings_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
-    let Dialog::PasteSettings { groups, .. } = dlg else { return };
+    let Dialog::PasteSettings { groups, retry } = dlg else { return };
+    if matches!(retry, Some((_, lightcraft_engine::ErrorKind::AiPasteOverlap))) {
+        ui.add(egui::Label::new(crate::i18n::tr(
+            "Pasting without Masking now can discard the entire pending AI mask paste, including changes to other photos. To keep it, cancel this dialog and wait for it to finish.",
+        )).selectable(false));
+    }
     let n = app.session.selected().len();
     // (not selectable: a selectable label senses clicks, and the framework's measuring run lays it out once more at
     // another place in the same pass, which egui reports as the same widget id used twice)
