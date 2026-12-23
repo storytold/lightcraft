@@ -184,14 +184,49 @@ impl PreviewCache {
     /// the cache was cleared or retired since the job was made (nothing is kept; see [`Self::generation`] to
     /// tell), or when the disk cache could not write the file (the image is kept in memory all the same).
     pub fn put_at(&self, generation: u64, key: Hash128, img: Arc<Rgba8>) -> bool {
+        // (the folder scans a write may need before it, outside the generation guard)
+        if let Some(d) = &self.disk {
+            d.know_size();
+        }
         let current = self.generation.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         if *current != Some(generation) {
             return false;
         }
-        let written = self.disk.as_ref().is_none_or(|d| d.put(key, &img));
+        let written = self.disk.as_ref().map(|d| d.write(key, &img));
         let c = cost(&img);
         self.mem.lock().unwrap_or_else(|e| e.into_inner()).insert(key, img, c);
-        written
+        drop(current);
+        match (&self.disk, written) {
+            (Some(d), Some(Some(true))) => self.prune_disk(d, generation, key),
+            (_, Some(None)) => false,
+            _ => true,
+        }
+    }
+
+    /// Write `img` to disk for a job of `generation`. The folder scans a write may need (counting the cache's size the
+    /// first time, pruning it when it is over its budget) are done outside the generation guard, so that a clear or a
+    /// retire from the interface thread doesn't wait for them; the write itself is done under it, so that it is all
+    /// before a clear, or not done.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn put_on_disk(&self, d: &DiskCache, generation: u64, key: Hash128, img: &Rgba8) {
+        d.know_size();
+        let current = self.generation.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *current != Some(generation) {
+            return;
+        }
+        let over = d.write(key, img) == Some(true);
+        drop(current);
+        if over {
+            self.prune_disk(d, generation, key);
+        }
+    }
+
+    /// [`DiskCache::prune`] after a write of `generation` took the cache over its budget, outside the generation guard:
+    /// given up once the cache is cleared or retired. Returns whether the picture under `key` is still kept.
+    fn prune_disk(&self, d: &DiskCache, generation: u64, key: Hash128) -> bool {
+        d.prune_until(&|| *self.generation.read().unwrap_or_else(std::sync::PoisonError::into_inner) != Some(generation));
+        // (a picture bigger than the room pruning leaves goes too: it was not kept)
+        d.holds(key)
     }
 
     /// Like [`Self::put`], but the disk write (a JPEG encode) happens on a background thread, so
@@ -297,13 +332,10 @@ impl PreviewCache {
             for job in rx {
                 match job {
                     Job::Write(job) => {
-                        if let Some(me) = cache.upgrade() {
-                            let current = me.generation.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-                            if *current == Some(job.generation)
-                                && let Some(d) = &me.disk
-                            {
-                                d.put(job.key, &job.img);
-                            }
+                        if let Some(me) = cache.upgrade()
+                            && let Some(d) = &me.disk
+                        {
+                            me.put_on_disk(d, job.generation, job.key, &job.img);
                         }
                         queued.fetch_sub(job.cost, Ordering::Relaxed);
                     }

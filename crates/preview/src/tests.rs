@@ -1471,6 +1471,113 @@ fn a_clear_never_writes_through_a_link_under_its_marks_name() {
     let _ = std::fs::remove_dir_all(outside.parent().unwrap());
 }
 
+/// Issue #4689 (review of #4919): a clear begun while the deleting of the one before has looked at that clear's mark
+/// and is about to remove it keeps its own mark: the deleting removes only its own, so the new clear is still in force
+/// for the next open of the folder.
+#[test]
+fn a_clear_begun_as_the_one_before_removes_its_mark_keeps_its_own() {
+    let dir = temp_dir("clear-mark-handover");
+    let d = Arc::new(DiskCache::new(&dir, 1 << 30));
+    assert!(d.put(hash_bytes(b"one picture"), &gradient(16, 16, 1)));
+    assert!(d.begin_clear());
+    let second: Arc<std::sync::Mutex<Option<std::thread::JoinHandle<bool>>>> = Arc::default();
+    let (d2, s2) = (d.clone(), second.clone());
+    *d.hook.lock().unwrap() = Some((
+        "mark looked at",
+        Box::new(move |_: &DiskCache| {
+            // (the second clear, from another thread, given time to put its mark there if it can)
+            let h = std::thread::spawn(move || d2.begin_clear());
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            *s2.lock().unwrap() = Some(h);
+        }),
+    ));
+    let swept = d.finish_clear(&|| false, &|_, _| {}).unwrap();
+    assert!(d.hook.lock().unwrap().is_none(), "the second clear came as the mark was looked at");
+    assert_eq!((swept.unread, swept.failed), (0, 0), "{swept:?}");
+    let h = second.lock().unwrap().take().unwrap();
+    assert!(h.join().unwrap(), "the second clear began");
+    assert!(d.clearing(), "the second clear is in force");
+    assert!(dir.join(".lightcraft-clearing").is_file(), "the second clear's mark was removed");
+    assert!(DiskCache::new(&dir, 1 << 30).clearing(), "the second clear is in force for the next open");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #4689 (review of #4919): a clear (from the interface thread) does not wait for the folder scans a disk
+/// write may need: counting the cache's size at the first write, pruning it when a write takes it over its budget.
+/// Both for a write made at once and one left to the writer thread.
+#[test]
+fn a_clear_does_not_wait_for_a_writes_scan_of_the_cache() {
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+    for (n, (why, deferred)) in [("count", false), ("count", true), ("prune", false), ("prune", true)].into_iter().enumerate() {
+        let dir = temp_dir(&format!("clear-during-scan-{n}"));
+        // (a file there already, of a size the cache doesn't know yet; a budget a second write is over, for the prune)
+        std::fs::create_dir_all(&dir).unwrap();
+        let before = DiskCache::new(&dir, 1 << 30);
+        assert!(before.put(hash_bytes(b"of before"), &gradient(64, 64, 1)));
+        let budget = if why == "count" { 1 << 30 } else { before.size() + 1 };
+        let cache = Arc::new(PreviewCache::with_disk(1 << 20, &dir, budget));
+        let d = cache.disk().unwrap();
+        if why == "prune" {
+            d.size();
+            assert!(d.known_size().is_some_and(|s| s < budget));
+        } else {
+            assert!(d.known_size().is_none());
+        }
+        let (result, cleared) = channel();
+        let c2 = cache.clone();
+        *d.hook.lock().unwrap() = Some((
+            "scan",
+            Box::new(move |_: &DiskCache| {
+                let (tx, rx) = channel();
+                std::thread::spawn(move || {
+                    c2.begin_clear();
+                    let _ = tx.send(());
+                });
+                let _ = result.send(rx.recv_timeout(Duration::from_secs(2)).is_ok());
+            }),
+        ));
+        let (key, img) = (hash_bytes(b"made now"), Arc::new(gradient(64, 64, 2)));
+        if deferred {
+            cache.put_deferred(key, img);
+            assert!(cache.flush(Duration::from_secs(10)));
+        } else {
+            cache.put(key, img);
+        }
+        let label = format!("{why}, {}", if deferred { "deferred" } else { "at once" });
+        assert!(
+            cleared.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|_| panic!("{label}: the write scanned")),
+            "{label}: the clear waited for the scan"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Issue #4689 (review of #4919): a removal of unused pictures takes what it removed off the size it was counted in:
+/// when a clear and a write come before the pass ends, the size of the files written since stays.
+#[test]
+fn a_sweep_that_ends_after_a_clear_and_a_write_keeps_their_size() {
+    let dir = temp_dir("sweep-then-clear");
+    let d = DiskCache::new(&dir, 1 << 30);
+    assert!(d.put(hash_bytes(b"of before"), &gradient(64, 64, 1)));
+    assert!(d.known_size().is_some_and(|s| s > 0));
+    let after = std::cell::Cell::new(None);
+    let progress = |done: usize, of: usize| {
+        if done == of && after.get().is_none() {
+            assert!(d.begin_clear());
+            assert!(d.put(hash_bytes(b"made since"), &gradient(64, 64, 2)));
+            after.set(d.known_size());
+        }
+    };
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+    let swept = d.sweep(&|_| false, later, &|| false, &progress).unwrap();
+    assert_eq!(swept.files, 1, "the picture of before was removed");
+    let after = after.get().expect("the clear and the write came at the end of the pass");
+    assert!(after > 0);
+    assert_eq!(d.known_size(), Some(after), "the size of what was written since stays");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Issue #4689 (review of #4919): a count that ends after a clear (or a write) doesn't put back the size it listed
 /// before: the clear's size of 0 stands.
 #[test]
