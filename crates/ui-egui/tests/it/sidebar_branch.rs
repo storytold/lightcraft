@@ -14,7 +14,7 @@ fn start(session: Session) -> Headless {
     let mut h = Headless::new(LightcraftApp::new(session, Services { png: None, ..Default::default() }), [1400.0, 1400.0], 1.0);
     let r = h.request("ui.set", json!({"view": "photoGrid", "leftPanel": true}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(Duration::from_secs(120));
+    h.settle_with_file_checks(Duration::from_secs(120));
     h
 }
 
@@ -647,7 +647,7 @@ fn folder_branch_automation_refuses_what_it_cannot_do() {
     );
     let r = h.request("ui.set", json!({"view": "photoGrid", "leftPanel": true}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(Duration::from_secs(120));
+    h.settle_with_file_checks(Duration::from_secs(120));
     h.app.run("local.addRoot", json!({"path": base_s})).unwrap();
     frames(&mut h);
 
@@ -851,7 +851,7 @@ fn focused_leaf_keyword_refuses_instead_of_acting_on_selected_folder() {
         T,
     );
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(Duration::from_secs(120));
+    h.settle_with_file_checks(Duration::from_secs(120));
 
     click(&mut h, "source:libfolder:/2025", false);
     assert_eq!(h.app.session.source, lightcraft_engine::LibrarySource::LibraryFolder);
@@ -928,7 +928,7 @@ fn branch_commands_do_not_fall_back_to_selected_folder_while_sidebar_has_focus()
         T,
     );
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(Duration::from_secs(120));
+    h.settle_with_file_checks(Duration::from_secs(120));
 
     click(&mut h, "source:libfolder:/2025", false);
     let r = h.request("engine.execute", json!({"command": "folder.expandAll"}), T);
