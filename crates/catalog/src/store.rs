@@ -370,18 +370,18 @@ pub(crate) fn check_held_file(path: &Path, file: &std::fs::File, replaced: &'sta
 fn check_same_windows_file(held: &std::fs::File, other: &std::fs::File, replaced: &'static str) -> io::Result<()> {
     use winapi_util::file::information;
 
-    let (held, other) = (information(held)?, information(other)?);
     let nonregular = u64::from(FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT);
-    if (held.file_attributes() | other.file_attributes()) & nonregular != 0 {
+    if (information(held)?.file_attributes() | information(other)?.file_attributes()) & nonregular != 0 {
         return Err(io::Error::other(replaced));
     }
-    if held.file_index() == 0 || other.file_index() == 0 {
+    // The full ID where the volume gives one: on ReFS two files can share the 64-bit file index.
+    let (Some(held), Some(other)) = (crate::safe_file::open_file_id(held), crate::safe_file::open_file_id(other)) else {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "This storage does not provide the file identity needed for catalog recovery. Copy the whole library to a local NTFS drive, keep the original, and open the copy.",
         ));
-    }
-    if (held.volume_serial_number(), held.file_index()) != (other.volume_serial_number(), other.file_index()) {
+    };
+    if held != other {
         return Err(io::Error::other(replaced));
     }
     Ok(())
