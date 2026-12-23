@@ -843,6 +843,7 @@ fn merge_refuses_when_a_file_cannot_be_read() {
     let o = merge(&frames);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert!(listing().len() > before.len());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Windows PowerShell 5.1 writes a UTF-8 BOM; `--script` (file and stdin) must accept it.
