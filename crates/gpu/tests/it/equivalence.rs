@@ -2374,49 +2374,6 @@ fn fixed_lens_blur_focus_matches_in_full_render_and_cached_zoom() {
     }
 }
 
-/// A click with a brush narrower than a pixel paints the pixel it lands in on the GPU as on the CPU
-/// (#5400), down to a radius just under half a pixel's diagonal, which rounds to the threshold
-/// itself in f32: a click on a pixel corner then lies as far from four pixel centres as its radius.
-#[test]
-fn a_sub_pixel_click_paints_the_same_pixel_on_the_gpu() {
-    if !gpu() {
-        return;
-    }
-    let (w, h) = (64, 48);
-    let src = Arc::new(Rgb32f::from_fn(w, h, |_, _| [0.18; 3]));
-    let info = SourceInfo::default();
-    let req = RenderRequest::exact(w, h);
-    let plain = render(&src, &info, &DevelopSettings::default(), &req).image;
-    // radii in output pixels: the smallest dab, and one between FRAC_1_SQRT_2 and its f32 rounding
-    let edge = (std::f64::consts::FRAC_1_SQRT_2 + f64::from(std::f32::consts::FRAC_1_SQRT_2)) / 2.0;
-    // a pixel corner, and a point whose position rounds to the photo's right and bottom edges in f32
-    let clicks = [Point::new(0.5, 0.5), Point::new(1.0 - 1e-9, 1.0 - 1e-9)];
-    for (r, at) in [0.5, edge].into_iter().flat_map(|r| clicks.map(|at| (r, at))) {
-        for feather in [0.0, 100.0] {
-            let stroke = BrushStroke { points: vec![at], size: r / w as f64, feather, ..Default::default() };
-            let s = DevelopSettings {
-                masks: vec![Mask {
-                    components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: MaskShape::Brush { strokes: vec![stroke] } }],
-                    adjust: lightcraft_develop::LocalAdjustments { exposure: 2.0, ..Default::default() },
-                    ..Default::default()
-                }],
-                ..Default::default()
-            };
-            let cpu = render(&src, &info, &s, &req).image;
-            let gpu = lightcraft_gpu::try_render(&src, &info, &s, &req, None).expect("GPU render without fallback").image;
-            let painted = cpu.data.iter().zip(&plain.data).filter(|(a, b)| a.iter().zip(b.iter()).any(|(a, b)| a.abs_diff(*b) > MAX_LSB)).count();
-            assert!(painted > 0, "radius {r} px, Feather {feather}, click {at:?}: the CPU painted nothing");
-            for (i, (a, b)) in cpu.data.iter().zip(&gpu.data).enumerate() {
-                assert!(
-                    a.iter().zip(b.iter()).all(|(a, b)| a.abs_diff(*b) <= MAX_LSB),
-                    "radius {r} px, Feather {feather}, click {at:?}, pixel {:?}: {a:?} vs {b:?}",
-                    (i % w, i / w)
-                );
-            }
-        }
-    }
-}
-
 #[test]
 fn lens_blur_export_spreads_light_and_boosts_bokeh() {
     if !gpu() {

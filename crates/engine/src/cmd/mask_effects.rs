@@ -39,8 +39,8 @@ pub const FIELDS: &[&str] = &[
 ];
 
 /// The masking and Lens Blur brushes' smallest and largest radius, as fractions of the photo's long
-/// edge (#5400): the smallest is about 4 px across on a 61 MP photo.
-pub const BRUSH_SIZE: (f64, f64) = (0.0002, 0.25);
+/// edge (#5400): the smallest is about 10 px across on a 61 MP photo.
+pub const BRUSH_SIZE: (f64, f64) = (0.0005, 0.25);
 
 /// Brush settings an effect can carry (Lightroom keeps these per brush, not in presets).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]

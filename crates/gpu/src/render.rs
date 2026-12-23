@@ -1729,37 +1729,26 @@ fn prepare(cx: &mut Cx<'_>, lin: &Buf, plan: &Plan<'_>, req: &RenderRequest, pla
 /// Most brush dabs the mask kernel evaluates per pixel (more: the CPU rasterizes the brush).
 const MAX_DABS: usize = 4096;
 
-/// The `shape` kernel's brush data for `dabs`: stroke records (14 words: dab offset, dab count,
+/// The `shape` kernel's brush data for `dabs`: stroke records (13 words: dab offset, dab count,
 /// r, hard, flow, density, erase, bbox x0 y0 x1 y1, auto, the edge feathered by stroke (process
-/// V16, [`lightcraft_pipeline::masks::stroke_feather`]), whether a dab paints the pixel it lands in
-/// alone ([`lightcraft_pipeline::masks::small_dab_pixel`], decided here: `r` rounded to f32 can
-/// cross the threshold)) then each dab's centre and the flow it adds (3 words; the stroke's flow
-/// before process V15, [`lightcraft_pipeline::masks::BrushDabs::dab`]). A small dab's centre is that
-/// of the pixel it paints in the output of `size` pixels, so the kernel can't round it to another.
-fn brush_aux(dabs: &[&lightcraft_pipeline::masks::BrushDabs], size: (usize, usize), erase: bool) -> Vec<f32> {
+/// V16, [`lightcraft_pipeline::masks::stroke_feather`])) then each dab's centre and the flow it
+/// adds (3 words; the stroke's flow before process V15, [`lightcraft_pipeline::masks::BrushDabs::dab`]).
+fn brush_aux(dabs: &[&lightcraft_pipeline::masks::BrushDabs], erase: bool) -> Vec<f32> {
     let mut aux = Vec::new();
-    let mut off = 14 * dabs.len();
+    let mut off = 13 * dabs.len();
     for d in dabs {
-        // (a dab narrower than a pixel paints the pixel it lands in, whose centre may lie outside
-        // its radius: the box reaches at least half a pixel's diagonal, clear of f32 rounding)
-        let small = d.r < lightcraft_pipeline::masks::SMALL_DAB;
-        let pad = d.r.max(lightcraft_pipeline::masks::SMALL_DAB);
         let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
         for q in &d.dabs {
-            (x0, y0, x1, y1) = (x0.min(q.x - pad), y0.min(q.y - pad), x1.max(q.x + pad), y1.max(q.y + pad));
+            (x0, y0, x1, y1) = (x0.min(q.x - d.r), y0.min(q.y - d.r), x1.max(q.x + d.r), y1.max(q.y + d.r));
         }
         aux.extend([off as f32, d.dabs.len() as f32, d.r as f32, d.hard as f32, d.flow, d.density, (erase && d.erase) as u8 as f32]);
         aux.extend([x0, y0, x1, y1].map(|v| v as f32));
         aux.push(d.auto as u8 as f32);
         aux.push(d.feather_by_stroke as u8 as f32);
-        aux.push(small as u8 as f32);
         off += 3 * d.dabs.len();
     }
     for d in dabs {
-        aux.extend(d.dabs.iter().enumerate().flat_map(|(i, q)| {
-            let (x, y) = lightcraft_pipeline::masks::small_dab_pixel(*q, d.r, size).map_or((q.x, q.y), |(x, y)| (x + 0.5, y + 0.5));
-            [x as f32, y as f32, d.dab(i).2]
-        }));
+        aux.extend(d.dabs.iter().enumerate().flat_map(|(i, q)| [q.x as f32, q.y as f32, d.dab(i).2]));
     }
     aux
 }
@@ -1890,7 +1879,7 @@ fn masks(cx: &mut Cx<'_>, lin: &Buf, prep: &Prep, plan: &Plan<'_>, host: &mut Ho
                             q[2] = 4;
                             q[3] = 0;
                             q.push(1);
-                            let aux = cx.gpu.upload(&brush_aux(&[d], (w, h), false));
+                            let aux = cx.gpu.upload(&brush_aux(&[d], false));
                             cx.run("shape", &q, &[Some(lin), Some(&prep.log_l), Some(&aux), Some(&stroke), Some(&brush)], groups2(w, h, [16, 16]));
                             let refined = d.auto.then(|| {
                                 let (sigma, eps) = lightcraft_pipeline::masks::auto_refine(d.r);
@@ -1911,7 +1900,7 @@ fn masks(cx: &mut Cx<'_>, lin: &Buf, prep: &Prep, plan: &Plan<'_>, host: &mut Ho
                         None
                     } else {
                         p.push(dabs.len() as u32);
-                        aux = brush_aux(&dabs.iter().collect::<Vec<_>>(), (w, h), true);
+                        aux = brush_aux(&dabs.iter().collect::<Vec<_>>(), true);
                         Some(4)
                     }
                 }

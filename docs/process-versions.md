@@ -64,15 +64,6 @@ only what was added, and with the mask's Invert it gave the whole photo. Such ma
 first component, on every process. It landed in place as a bug fix: intersecting with nothing is not
 a look anyone chose.
 
-**A brush dab narrower than a pixel** (a radius below half a pixel's diagonal, about 0.71 px, at the
-size the mask renders) paints the pixel it lands in, as if it lay over that pixel's centre
-(`masks::small_dab_pixel`, #5400). Dabs are drawn on the pixels whose centres they cover, so one
-that small could fall between four centres and paint nothing: whether a click painted depended on
-where it landed, and a thin stroke broke up into dots on small previews. CPU, GPU and the live
-stroke share the rule, on every process. Dabs of 0.71 px and wider render exactly as before;
-narrower ones can differ at any output size, full size included. The saved strokes themselves don't
-change. It landed in place as a bug fix: a click that paints nothing is not a look anyone chose.
-
 **Lettering under Highlights and Shadows** (V8) no longer grows blocks of the wrong tone. V2's base
 is the edge-aware filter of a separable median alone. Dark lettering on a bright panel (a bus
 number, a sign) has strokes and gaps about as wide as the median's radius, so each row and column
@@ -151,7 +142,6 @@ extra field and retain their existing cached renders. No cache-version bump is n
 
 | Date | Change | Summary |
 |---|---|---|
-| 2026-12-20 | minor | A brush dab narrower than a pixel paints the pixel it lands in, on every process (#5400) |
 | 2026-12-20 | minor | V26 bounds Bradford white balance at extreme tint (#5615). V25 renders as V24 in this build. |
 | 2026-12-18 | minor | V24: Paint vignette is a flat paint of its own (#905). V1 to V23 render Paint like Color. |
 | 2026-12-16 | minor | V23: an imported camera profile's own tone curve applies per channel in linear ProPhoto, as Adobe applies it (#5147); V1 to V22 keep it on luminance |

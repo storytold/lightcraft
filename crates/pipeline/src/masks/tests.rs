@@ -522,30 +522,6 @@ fn a_click_paints_its_flow() {
     assert!(travel_flow(0.25, -5.0, 1.0) == 0.0, "no distance adds nothing");
 }
 
-/// A brush one pixel wide paints however its click falls on the pixel grid (#5400): a dab on a
-/// pixel's corner, away from every pixel centre, paints about as much as one on a pixel centre, and
-/// so does one so close to the right or bottom edge that its position rounds to the edge in f32.
-#[test]
-fn a_one_pixel_click_paints_wherever_it_lands() {
-    let (w, h) = (64, 64);
-    let f = frame(w, h);
-    // the total paint of one click at (`x`, `y`) output pixels with a brush 1 px wide (radius 0.5 px)
-    let paint = |x: f64, y: f64, feather: f64| -> f32 {
-        let s = BrushStroke { points: vec![Point::new(x / w as f64, y / h as f64)], size: 0.5 / w as f64, feather, ..Default::default() };
-        let a = shape_alpha(&MaskShape::Brush { strokes: vec![s] }, &f, w, h, &Rgb32f::new(w, h), &Plane::new(w, h), 0.0, None);
-        a.data.iter().sum()
-    };
-    for feather in [0.0, 100.0] {
-        let centre = paint(32.5, 32.5, feather);
-        let edge = 64.0 - 1e-7;
-        for (what, x, y) in [("a pixel corner", 32.0, 32.0), ("the right edge", edge, 32.5), ("the bottom edge", 32.5, edge)] {
-            let v = paint(x, y, feather);
-            assert!(v > 0.0, "Feather {feather}: a click on {what} paints nothing (centre paints {centre})");
-            assert!(v > 0.5 * centre && v < 2.0 * centre, "Feather {feather}: {what} {v} vs centre {centre}");
-        }
-    }
-}
-
 /// Flow builds up by passes: going back over an area in the same stroke adds coverage.
 #[test]
 fn a_second_pass_builds_up_with_low_flow() {
