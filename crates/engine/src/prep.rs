@@ -173,14 +173,17 @@ pub struct NeighbourPlan {
 impl NeighbourPlan {
     pub fn new(costs: &[NeighbourCost], mut room: u64) -> Self {
         let mut plan = Self::default();
-        for (i, cost) in costs.iter().enumerate().filter(|(_, cost)| cost.quick) {
-            let quick = cost.embedded.unwrap_or(if cost.renders { cost.small } else { 0 });
-            if quick <= room {
-                room -= quick;
-                plan.quick.push((i, cost.embedded.is_none()));
-            }
-        }
+        // Nearest first, each neighbour's stand-in and then its decode: a decode costs far more than
+        // a stand-in, so funding every stand-in first would leave no room for the nearest decode
+        // at common photo sizes, however much memory is free.
         for (i, cost) in costs.iter().enumerate() {
+            if cost.quick {
+                let quick = cost.embedded.unwrap_or(if cost.renders { cost.small } else { 0 });
+                if quick <= room {
+                    room -= quick;
+                    plan.quick.push((i, cost.embedded.is_none()));
+                }
+            }
             if cost.decode <= room {
                 room -= cost.decode;
                 plan.decode.push(i);
@@ -1639,6 +1642,21 @@ mod tests {
         assert!(plan.decode.is_empty());
         let healthy = NeighbourPlan::new(&costs, costs.iter().map(|c| c.decode.saturating_mul(4)).sum());
         assert_eq!(healthy.decode, [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn the_nearest_decode_is_funded_before_the_stand_ins_of_farther_photos() {
+        let mut photo = Photo::new(PhotoId(1), Source::File { path: "a.nef".into() }, "a.nef", "NEF", 6000, 4000, "");
+        photo.kind = MediaKind::Raw;
+        photo.file_size = 25 << 20;
+        let cost = NeighbourCost::of(&photo, true, Some(1536));
+        let costs = [cost, cost, cost];
+        // room for one decode and a stand-in, but not for three stand-ins and then a decode
+        let room = cost.decode() + cost.embedded.unwrap();
+        assert!(room < 3 * cost.embedded.unwrap() + cost.decode());
+        let plan = NeighbourPlan::new(&costs, room);
+        assert_eq!(plan.decode, [0], "the nearest photo is decoded");
+        assert_eq!(plan.quick.first().map(|&(i, _)| i), Some(0), "and keeps its stand-in");
     }
 
     #[test]
