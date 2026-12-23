@@ -619,7 +619,10 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     if let Err(error) = u.fold_legacy_scope_key(p) {
                         return err(error);
                     }
-                    if let Err(error) = crate::docking::set_widths(&mut u, p).and_then(|()| crate::docking::set_visibility(&mut u, p)) {
+                    if let Err(error) = crate::docking::check_lock(&app.ui, &u)
+                        .and_then(|()| crate::docking::set_widths(&mut u, p))
+                        .and_then(|()| crate::docking::set_visibility(&mut u, p))
+                    {
                         return err(error);
                     }
                     if let Some(sidebar) = sidebar {

@@ -673,6 +673,9 @@ impl LightcraftApp {
         self.ui.mask_hover_prev = self.ui.mask_hover.take();
         self.end_stale_mask_preview();
         if self.ui.fullscreen {
+            // no map (nor the Info panel's) or filmstrip is drawn here, so `map.state` reports none
+            self.map_drawn = Default::default();
+            self.mini_map = None;
             // Capture pointer, scroll/wheel, pinch and touch activity before panels::detail::show
             // can consume and zero `smooth_scroll_delta` during gesture navigation (#5532).
             let pointer_active = Self::fullscreen_pointer_active(&ctx);

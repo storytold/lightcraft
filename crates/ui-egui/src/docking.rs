@@ -580,6 +580,17 @@ fn sync(workspace: &mut Workspace, ui: &crate::UiState) -> Result<(), String> {
     Ok(())
 }
 
+/// Refuses a `ui.set` that brings another layout into a locked workspace and leaves it locked: a whole layout does not
+/// move, float or close what a command may not. A damaged layout can still be replaced.
+pub(crate) fn check_lock(now: &crate::UiState, next: &crate::UiState) -> Result<(), String> {
+    match (&now.docking, &next.docking) {
+        (Some(now), Some(next)) if now.locked && next.locked && now.layout() != next.layout() && validate(now).is_ok() => {
+            Err("Unlock the workspace to change its layout".into())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Puts the panel visibility `state` asks for into its layout at once, so that the reply to a `ui.set` with `params`
 /// says what came of it. A locked layout keeps its panels: closing one the request names is refused, and one it does
 /// not name shows as the layout has it.

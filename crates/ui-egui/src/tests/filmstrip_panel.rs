@@ -459,6 +459,54 @@ fn ui_set_says_when_a_locked_arrangement_keeps_a_panel() {
     assert!(!h.app.ui.filmstrip && widget(&h, "filmstrip").is_none());
 }
 
+/// A whole layout sent with `ui.set` does not get past the lock either: one that closes, moves or floats a panel is
+/// refused with nothing applied, unless the request unlocks the workspace (CodeRabbit on #6560).
+#[test]
+fn ui_set_takes_no_other_layout_into_a_locked_workspace() {
+    let start = || {
+        let mut h = loupe();
+        set(&mut h, json!({"presets": true}));
+        run(&mut h, "ui.dock", json!({"operation": "move", "panel": "filmstrip", "target": "library", "zone": "below"}));
+        h
+    };
+    let layout = |h: &Headless| serde_json::to_value(&h.app.ui).unwrap()["docking"]["layout"].clone();
+    for (change, flag) in [
+        (json!({"operation": "close", "panel": "library"}), json!({"leftPanel": false})),
+        (json!({"operation": "close", "panel": "tools"}), json!({"right": "none"})),
+        (json!({"operation": "close", "panel": "presets"}), json!({"presets": false})),
+        (json!({"operation": "close", "panel": "filmstrip"}), json!({"filmstrip": false})),
+        (json!({"operation": "move", "panel": "tools", "target": "presets", "zone": "center"}), json!({})),
+        (json!({"operation": "float", "panel": "presets", "rect": [300.0, 200.0, 320.0, 400.0]}), json!({})),
+    ] {
+        let mut changed = start();
+        run(&mut changed, "ui.dock", change.clone());
+        let mut request = flag;
+        request["docking"] = serde_json::to_value(&changed.app.ui).unwrap()["docking"].clone();
+        request["docking"]["locked"] = json!(true);
+        request["histogram"] = json!(false);
+        let mut h = start();
+        set(&mut h, json!({"docking": {"locked": true}, "histogram": true}));
+        let before = layout(&h);
+        assert!(h.app.run("ui.dock", change.clone()).is_err(), "{change}: refused as a command");
+        let r = h.request("ui.set", request.clone(), T);
+        assert_eq!((&r["ok"], &r["error"]), (&json!(false), &json!("Unlock the workspace to change its layout")), "{change}: {r}");
+        h.settle(SETTLE);
+        assert!(layout(&h) == before && h.app.ui.histogram, "{change}: nothing of the request is applied");
+        // the same request, unlocking it
+        request["docking"]["locked"] = json!(false);
+        set(&mut h, request);
+        assert!(layout(&h) == layout(&changed) && !h.app.ui.histogram, "{change}");
+    }
+    // what a lock allows still works: its own layout sent back, a width, and opening a closed panel
+    let mut h = start();
+    set(&mut h, json!({"presets": false}));
+    set(&mut h, json!({"docking": {"locked": true}}));
+    let same = serde_json::to_value(&h.app.ui).unwrap()["docking"].clone();
+    set(&mut h, json!({"docking": same}));
+    set(&mut h, json!({"leftWidth": 300.0, "presets": true}));
+    assert!(h.app.ui.presets && h.app.ui.docking.as_ref().is_some_and(|w| w.locked && w.layout().contains(&Panel::Presets)));
+}
+
 /// A locked layout sent back as it was saved brings its panels: closing them was not asked for.
 #[test]
 fn ui_set_takes_a_locked_layout_whose_panels_are_closed_now() {
@@ -518,4 +566,20 @@ fn map_state_says_where_the_strip_is() {
     set(&mut h, json!({"filmstrip": false}));
     let s = h.app.run("map.state", json!({})).unwrap();
     assert!(s["filmstrip"] == false && s["filmstripRect"].is_null(), "{s}");
+}
+
+/// Full screen shows the photo alone: `map.state` no longer reports the map and the strip drawn before it.
+#[test]
+fn map_state_reports_no_map_or_strip_in_full_screen() {
+    let mut h = loupe();
+    set(&mut h, json!({"view": "map"}));
+    let drawn = |h: &mut Headless| {
+        let s = h.app.run("map.state", json!({})).unwrap();
+        (s["shown"] == true, !s["canvas"].is_null(), s["filmstrip"] == true, !s["filmstripRect"].is_null())
+    };
+    assert_eq!(drawn(&mut h), (true, true, true, true));
+    set(&mut h, json!({"fullscreen": true}));
+    assert_eq!(drawn(&mut h), (false, false, false, false));
+    set(&mut h, json!({"fullscreen": false}));
+    assert_eq!(drawn(&mut h), (true, true, true, true));
 }
