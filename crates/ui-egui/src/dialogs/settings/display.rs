@@ -323,8 +323,8 @@ pub(super) fn duration_slider(
 // ---------------------------------------------------------------------------- Display profile
 
 /// `app.displayProfile {path?: string | null}`: show previews through this monitor ICC profile
-/// (`""` or `null`: none, the profile of the screen showing the window where the host knows it
-/// (macOS), else the display is treated as sRGB) and keep it as the setting; no `path`: report
+/// (`""` or `null`: none, the profile of the screen showing the window where the host knows it,
+/// else the display is treated as sRGB) and keep it as the setting; no `path`: report
 /// only. A file that can't be used is an error and changes nothing. Returns the profile in use:
 /// `{path, description, kind (matrix|lut), primaries {red, green, blue: [x, y]}}`, with
 /// `path: null, screen: true` for the screen's profile.
@@ -343,9 +343,7 @@ pub fn display_profile(app: &mut LightcraftApp, p: &Value) -> Result<Value, Stri
         app.display_error = None;
         app.screen_profile = None;
         app.screen_profile_read = None;
-        if app.ui.settings.display_profile.is_empty() {
-            app.apply_screen_profile();
-        }
+        app.apply_screen_profile();
     }
     Ok(match app.renderer.display() {
         Some(d) if d.path == crate::SCREEN_PROFILE => {
