@@ -5996,7 +5996,7 @@ fn previews_follow_the_screen_profile_while_none_is_chosen() {
     let screen = Arc::new(Mutex::new(Some(write_named(NamedSpace::DisplayP3))));
     let mut h = demo([1000.0, 700.0]);
     let read = screen.clone();
-    h.app.services.screen_profile = Some(Box::new(move || read.lock().unwrap().clone()));
+    h.app.services.screen_profile = Some(crate::ScreenProfile::Poll(Box::new(move || read.lock().unwrap().clone().map(Arc::new))));
     let t = Duration::from_secs(10);
     h.step();
     assert_eq!(h.app.renderer.display_id(), Some(id(NamedSpace::DisplayP3)), "the screen's profile");
@@ -6026,6 +6026,64 @@ fn previews_follow_the_screen_profile_while_none_is_chosen() {
     *screen.lock().unwrap() = None;
     assert!(h.step_until(SETTLE, |h| h.app.renderer.display_id().is_none()));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pushed_screen_profiles_follow_the_display_setting() {
+    use lightcraft_codecs::{NamedSpace, icc::write_named};
+    use std::{cell::RefCell, rc::Rc, sync::Arc};
+
+    let dir = std::env::temp_dir().join(format!("lightcraft-screen-profile-watch-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let chosen = dir.join("prophoto.icc");
+    std::fs::write(&chosen, write_named(NamedSpace::ProPhoto)).unwrap();
+    let chosen = chosen.to_string_lossy().into_owned();
+    let profile: Rc<RefCell<Option<Arc<Vec<u8>>>>> = Rc::new(RefCell::new(None));
+    let modes: Rc<RefCell<Vec<bool>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut h = demo([1000.0, 700.0]);
+    h.app.ui.settings.display_profile = chosen.clone();
+    h.app.services.screen_profile = Some(crate::ScreenProfile::Watch(Box::new({
+        let (profile, modes) = (Rc::clone(&profile), Rc::clone(&modes));
+        move |automatic| {
+            let mut modes = modes.borrow_mut();
+            if modes.last() != Some(&automatic) {
+                modes.push(automatic);
+            }
+            if !automatic {
+                profile.borrow_mut().take();
+            }
+            RefCell::borrow(&profile).clone()
+        }
+    })));
+    h.step();
+    assert_eq!(*RefCell::borrow(&modes), [false], "an explicit profile from preferences never enables the watcher");
+    let explicit = h.app.renderer.display_id().unwrap();
+
+    h.app.ui.settings.display_profile.clear();
+    h.step();
+    assert_eq!(*RefCell::borrow(&modes), [false, true]);
+    assert!(h.app.renderer.display_id().is_none(), "sRGB while the watcher starts");
+    *profile.borrow_mut() = Some(Arc::new(write_named(NamedSpace::DisplayP3)));
+    h.step();
+    let automatic = h.app.renderer.display_id().unwrap();
+    assert_ne!(automatic, explicit);
+
+    let reply = h.app.run("app.displayProfile", json!({"path": null})).unwrap();
+    assert_eq!(reply["screen"], true, "choosing automatic again retains the live snapshot");
+    assert_eq!(h.app.renderer.display_id(), Some(automatic));
+    h.app.run("app.displayProfile", json!({"path": chosen})).unwrap();
+    assert_eq!(*RefCell::borrow(&modes), [false, true, false], "the command pauses the watcher immediately");
+    assert_eq!(h.app.renderer.display_id(), Some(explicit));
+    h.app.run("app.displayProfile", json!({"path": null})).unwrap();
+    assert_eq!(*RefCell::borrow(&modes), [false, true, false, true]);
+    assert!(h.app.renderer.display_id().is_none(), "re-enabling discards the earlier profile");
+    *profile.borrow_mut() = Some(Arc::new(write_named(NamedSpace::DisplayP3)));
+    h.step();
+    assert_eq!(h.app.renderer.display_id(), Some(automatic));
+    *profile.borrow_mut() = None;
+    h.step();
+    assert!(h.app.renderer.display_id().is_none(), "profile removal returns to sRGB");
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Settings (⌘,): tabs switch, app settings change the UI state, library settings go through

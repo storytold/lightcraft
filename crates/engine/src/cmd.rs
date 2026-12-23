@@ -48,11 +48,13 @@ mod preset_groups;
 pub mod previews;
 mod print;
 mod query;
+pub use query::gpu_status;
 pub mod recheck;
 pub mod reload;
 pub mod similar;
 mod slideshow;
 mod sync;
+mod trash;
 mod xmp;
 
 use serde::Serialize;
@@ -212,6 +214,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(lens_choice::specs());
         v.extend(sync::specs());
         v.extend(map::specs());
+        v.extend(trash::specs());
         v.extend(metadata::specs());
         v.extend(geocode::specs());
         v.extend(filters::specs());

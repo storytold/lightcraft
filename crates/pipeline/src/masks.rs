@@ -153,7 +153,9 @@ fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
 // u64: the byte counts do not fit a 32-bit usize for large frames
 const MAX_ALPHA_BYTES: u64 = 2 << 30;
 
-fn cap_for(w: usize, h: usize) -> usize {
+/// How many masks a full-size `w` × `h` picture has room for: [`max_masks`] of a photo of that size, until an output
+/// larger than the photo tightens it.
+pub fn cap_for(w: usize, h: usize) -> usize {
     let plane = (w as u64).saturating_mul(h as u64).saturating_mul(4).max(1);
     usize::try_from(MAX_ALPHA_BYTES / plane).unwrap_or(usize::MAX).max(1)
 }
@@ -175,9 +177,19 @@ pub fn evaluated<'a>(masks: &'a [Mask], frame: &Frame, w: usize, h: usize) -> im
     evaluated_up_to(masks, max_masks(frame, w, h))
 }
 
-/// Select the same prefix during window planning, before the window's frame exists.
-pub(crate) fn evaluated_up_to(masks: &[Mask], limit: usize) -> impl Iterator<Item = &Mask> {
-    masks.iter().filter(|m| m.visible && !m.components.is_empty()).take(limit)
+/// Select the same prefix without a frame: during window planning, before the window's frame exists, and to report
+/// which masks a photo's renders apply (`limit`: [`cap_for`] its size).
+pub fn evaluated_up_to(masks: &[Mask], limit: usize) -> impl Iterator<Item = &Mask> {
+    renderable(masks).take(limit)
+}
+
+/// The masks [`evaluated_up_to`] leaves out only because `limit` others come before them (never a hidden or empty one).
+pub fn past_limit(masks: &[Mask], limit: usize) -> impl Iterator<Item = &Mask> {
+    renderable(masks).skip(limit)
+}
+
+fn renderable(masks: &[Mask]) -> impl Iterator<Item = &Mask> {
+    masks.iter().filter(|m| m.visible && !m.components.is_empty())
 }
 
 /// The visible masks with components, evaluated in order (`mattes`: the source's, see [`Mattes`]).
