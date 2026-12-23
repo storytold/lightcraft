@@ -693,7 +693,7 @@ pub struct UiState {
     /// each click or description, so the pass runs once the clicking stops (monotonic app time).
     #[serde(skip)]
     pub detail_due: Option<(f64, u32)>,
-    /// A mask component being renamed inline: (mask id, component index, name).
+    /// A mask component being renamed inline: (mask id, component index, name). Not saved; `ui.set` keeps it.
     #[serde(skip)]
     pub renaming_component: Option<(u32, usize, String)>,
     /// Close the window on the next frame (File → Quit).
