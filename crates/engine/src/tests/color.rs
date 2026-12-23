@@ -136,21 +136,46 @@ fn targeted_adjustment_leaves_a_point_already_past_its_neighbour_where_it_is() {
     assert!((active_dev(&s).curve.master[1].y - (0.9 - 60.0 / 255.0)).abs() < 1e-9);
 }
 
-/// `develop.merge` stores points in the order given: the neighbours are the next ones along the curve all the same.
-#[test]
-fn targeted_adjustment_finds_the_neighbours_of_unsorted_points() {
+/// The master curve after a targeted drag of `delta` levels, from the points `pts` makes of the sampled input.
+/// They are stored as given, as `develop.merge` does.
+fn drag_stored_points(pts: impl Fn(f64) -> Vec<(f64, f64)>, delta: f64) -> (f64, Vec<lightcraft_geom::Point>) {
     let mut s = demo();
     s.execute("develop.targeted", &json!({"target": "curve", "channel": "master", "x": 0.4, "y": 0.62, "delta": 0})).unwrap();
     let x0 = active_dev(&s).curve.master.iter().find(|q| q.x > 0.01 && q.x < 0.99).map(|q| q.x).unwrap();
     s.execute("develop.reset", &json!({})).unwrap();
     let id = s.active().unwrap();
     let mut d = active_dev(&s);
-    d.curve.master = [(0.0, 0.0), (1.0, 1.0), (x0, 0.5), ((x0 + 1.0) / 2.0, 0.6)].map(|(x, y)| lightcraft_geom::Point::new(x, y)).to_vec();
-    s.set_develop(id, d, "Unsorted").unwrap();
-    s.execute("develop.targeted", &json!({"target": "curve", "channel": "master", "x": 0.4, "y": 0.62, "delta": -25.5})).unwrap();
-    let m = active_dev(&s).curve.master;
+    d.curve.master = pts(x0).into_iter().map(|(x, y)| lightcraft_geom::Point::new(x, y)).collect();
+    s.set_develop(id, d, "Stored points").unwrap();
+    s.execute("develop.targeted", &json!({"target": "curve", "channel": "master", "x": 0.4, "y": 0.62, "delta": delta})).unwrap();
+    (x0, active_dev(&s).curve.master)
+}
+
+/// The neighbours are the next points along the curve, whatever order they are stored in.
+#[test]
+fn targeted_adjustment_finds_the_neighbours_of_unsorted_points() {
+    let (x0, m) = drag_stored_points(|x| vec![(0.0, 0.0), (1.0, 1.0), (x, 0.5), ((x + 1.0) / 2.0, 0.6)], -25.5);
     let p = m.iter().find(|q| (q.x - x0).abs() < 1e-6).unwrap();
     assert!((p.y - 0.4).abs() < 1e-9, "{m:?}");
+}
+
+/// A point stored twice is one point of the curve: its copy is not a neighbour that holds it.
+#[test]
+fn targeted_adjustment_moves_a_point_stored_twice() {
+    for delta in [25.5, -25.5] {
+        let (x0, m) = drag_stored_points(|x| vec![(0.0, 0.0), (x, 0.5), (x, 0.5), (1.0, 1.0)], delta);
+        assert_eq!(m.len(), 3, "{m:?}");
+        assert!((m[1].x - x0).abs() < 1e-6 && (m[1].y - (0.5 + delta / 255.0)).abs() < 1e-9, "{m:?}");
+    }
+}
+
+/// The point at the sample moves, not a darker one that is also within reach.
+#[test]
+fn targeted_adjustment_moves_the_closest_point() {
+    let (x0, m) = drag_stored_points(|x| vec![(0.0, 0.0), (x, 0.5), (x - 0.02, 0.2), (1.0, 1.0)], 25.5);
+    assert_eq!(m.len(), 4, "{m:?}");
+    assert!((m[1].x - (x0 - 0.02)).abs() < 1e-6 && (m[1].y - 0.2).abs() < 1e-9, "the darker point stays: {m:?}");
+    assert!((m[2].x - x0).abs() < 1e-6 && (m[2].y - 0.6).abs() < 1e-9, "{m:?}");
 }
 
 #[test]

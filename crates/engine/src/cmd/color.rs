@@ -142,14 +142,19 @@ fn targeted(s: &mut Session, p: &Value) -> Result<Value> {
                     _ => (&mut d.curve.master, y_of(e)),
                 };
                 let v = v as f64;
-                if pts.is_empty() {
+                // The points as the curve draws them (`MonotoneCurve::new`): in order, one at each x, and the identity
+                // when fewer than two are left. Stored ones may be in any order and may repeat.
+                pts.retain(|q| q.x.is_finite() && q.y.is_finite());
+                pts.sort_by(|a, b| a.x.total_cmp(&b.x));
+                pts.dedup_by(|a, b| (a.x - b.x).abs() < 1e-9);
+                if pts.len() < 2 {
                     *pts = vec![Point::new(0.0, 0.0), Point::new(1.0, 1.0)];
                 }
-                // (stored points may be in any order; the curve sorts its own copy, and neighbours are found by position)
-                pts.sort_by(|a, b| a.x.total_cmp(&b.x));
                 let curve = MonotoneCurve::new(&pts.iter().map(|q| (q.x, q.y)).collect::<Vec<_>>());
                 let dy = delta / 255.0;
-                let (i, was) = match pts.iter().position(|q| (q.x - v).abs() < 0.03) {
+                // the closest point within reach of the sample
+                let near = (0..pts.len()).min_by(|&a, &b| (pts[a].x - v).abs().total_cmp(&(pts[b].x - v).abs()));
+                let (i, was) = match near.filter(|&i| (pts[i].x - v).abs() < 0.03) {
                     Some(i) => (i, pts[i].y),
                     None => {
                         let i = pts.iter().position(|q| q.x > v).unwrap_or(pts.len());
