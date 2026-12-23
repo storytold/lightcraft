@@ -26,7 +26,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
-use lightcraft_catalog::{Aspects, Catalog, CatalogError, Op, PhotoId, Source, file_name_index_key, folder_index_key, photo_folder_index_key};
+use lightcraft_catalog::{
+    Aspects, Catalog, CatalogError, LibraryLock, Op, OpenedFolder, PhotoId, Source, file_name_index_key, folder_index_key, photo_folder_index_key,
+};
 use serde_json::{Value, json};
 
 use crate::activity::TaskHandle;
@@ -46,7 +48,7 @@ const WHAT: &str = "move files to the Trash";
 /// Refuses competing file commands until the moves are committed or put back.
 struct TrashLease {
     /// Keep a successor from opening the library until the last move or put-back finishes.
-    _library_lock: Option<Arc<lightcraft_catalog::LibraryLock>>,
+    library_lock: Option<Arc<LibraryLock>>,
     active_library: Weak<()>,
     busy: Arc<AtomicBool>,
     recovery: Arc<Mutex<Vec<TrashRecovery>>>,
@@ -61,7 +63,7 @@ impl TrashLease {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| bad(c, "files are already being moved to the Trash: wait for that to finish"))?;
         Ok(Self {
-            _library_lock: s.library.as_ref().and_then(|library| library.lock.clone()),
+            library_lock: s.library.as_ref().and_then(|library| library.lock.clone()),
             active_library: Arc::downgrade(&s.trash_library),
             busy: Arc::clone(&s.trash_busy),
             recovery: Arc::clone(&s.pending_trash_restores),
@@ -151,8 +153,9 @@ pub struct ResolvedTrashPlan {
 }
 
 impl ResolvedTrashPlan {
-    /// Move originals and their sidecars to the Trash, stopping on cancellation or a library change. A disk
-    /// without a Trash is reported for a later, explicitly approved synchronous retry.
+    /// Cancellation or a library change stops subsequent moves. A move already in progress
+    /// can finish, so join the worker before editing the same files through another catalog.
+    /// A disk without a Trash is reported for a later, explicitly approved synchronous retry.
     pub fn work_real(self, cancel: &AtomicBool, row: Option<&TaskHandle>) -> TrashWork {
         let Self { plan, survey, paths } = self;
         plan.work_from_paths(|| paths.iter().map(|(id, path)| (*id, path.as_str())), survey, &HashSet::new(), cancel, row, &RealFs)
@@ -1394,7 +1397,12 @@ struct Moved {
 
 impl Moved {
     fn recovery(&self) -> TrashRecovery {
-        TrashRecovery { bin: Arc::clone(&self.bin), library: Arc::clone(&self.library), pending: Vec::new() }
+        TrashRecovery {
+            bin: Arc::clone(&self.bin),
+            library: Arc::clone(&self.library),
+            folder: self.lease.library_lock.as_deref().and_then(LibraryLock::folder).cloned(),
+            pending: Vec::new(),
+        }
     }
 
     fn put_back(&mut self, s: Option<&Session>) -> Option<String> {
@@ -1593,9 +1601,12 @@ pub struct TrashFinish {
 
 /// Files with a known Trash location that could not be put back. Keep this
 /// handle across retries. It carries the original Bin and uses no undo or redo history.
+/// If the system gives no location for an original, restore it and its sidecars manually
+/// from the Trash. The engine cannot verify which file belongs with those sidecars.
 pub struct TrashRecovery {
     bin: Arc<dyn Bin>,
     library: Arc<()>,
+    folder: Option<OpenedFolder>,
     pending: Vec<RecoveryGroup>,
 }
 
@@ -1655,11 +1666,28 @@ impl TrashRecovery {
             })
             .filter(|g| g.pending() > 0)
             .collect();
-        Self { bin: Arc::clone(&s.trash), library: Arc::clone(&s.library_identity), pending }
+        let folder = s.library.as_ref().and_then(|l| l.lock.as_deref()).and_then(LibraryLock::folder).cloned();
+        Self { bin: Arc::clone(&s.trash), library: Arc::clone(&s.library_identity), folder, pending }
     }
 
     pub fn pending(&self) -> usize {
         self.pending.iter().map(RecoveryGroup::pending).sum()
+    }
+
+    /// After a library switch, a successor session may now own the original catalog.
+    /// Hold its lock only for the retry, so idle recovery handles never block reopening.
+    fn lock_for_retry(&self, s: &Session) -> Result<Option<LibraryLock>> {
+        let Some(folder) = &self.folder else { return Ok(None) };
+        let current = s.library.as_ref().and_then(|l| l.lock.as_deref());
+        if current.is_some_and(|lock| lock.dir() == folder.path() && lock.folder().is_some_and(|f| folder.same_folder(f))) {
+            return Ok(None);
+        }
+        folder.check().map_err(|e| EngineError::Other(e.to_string()))?;
+        let lock = crate::library::lock_in(folder.path(), folder)?;
+        if !lock.held() {
+            return Err(EngineError::Other("could not lock the original library to restore files from the Trash".into()));
+        }
+        Ok(Some(lock))
     }
 
     /// Retry only outstanding put-backs and report any that still fail. While a Trash job is
@@ -1668,6 +1696,13 @@ impl TrashRecovery {
         if let Err(error) = s.refuse_while_trashing("library.retryTrashRestores") {
             return Some(error.to_string());
         }
+        if self.pending.is_empty() {
+            return None;
+        }
+        let _lock = match self.lock_for_retry(s) {
+            Ok(lock) => lock,
+            Err(error) => return Some(error.to_string()),
+        };
         let pending = std::mem::take(&mut self.pending);
         self.restore(Some(s), pending, RestoreMode::Retry).note
     }
@@ -1683,10 +1718,15 @@ impl TrashRecovery {
     fn compensate_for_history(&self, s: &mut Session, mut groups: Vec<Taken>) -> Option<String> {
         let mut undone = Undone::default();
         let mut back = Vec::new();
+        let mut deferred_sidecars = 0;
         for group in &mut groups {
             undone.put_for_history(&mut group.original, self.bin.as_ref(), &group.aliases, &mut back);
-            for sidecar in &mut group.sidecars {
-                undone.put_for_history(sidecar, self.bin.as_ref(), &[], &mut back);
+            if matches!(group.original.now, Whereabouts::InPlace { .. }) {
+                for sidecar in &mut group.sidecars {
+                    undone.put_for_history(sidecar, self.bin.as_ref(), &[], &mut back);
+                }
+            } else {
+                deferred_sidecars += group.sidecars.len();
             }
         }
         s.files_found(&back);
@@ -1695,7 +1735,11 @@ impl TrashRecovery {
         {
             entry.trash = Some(TrashStep::PutBack(groups));
         }
-        undone.note()
+        let note = undone.note()?;
+        if deferred_sidecars == 0 {
+            return Some(note);
+        }
+        Some(format!("{note}; {} left in the Trash with their originals until Undo", files(deferred_sidecars)))
     }
 
     fn restore(&mut self, s: Option<&Session>, groups: impl IntoIterator<Item = RecoveryGroup>, mode: RestoreMode) -> RestoredTrash {

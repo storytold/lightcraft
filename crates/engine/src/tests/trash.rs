@@ -1045,6 +1045,33 @@ fn a_work_dropped_without_finish_puts_its_files_back_and_frees_the_lease() {
 }
 
 #[test]
+fn a_retry_after_switching_libraries_waits_for_the_original_library_lock() {
+    let dir = Scratch::new("retry-library-lock");
+    let library = dir.0.join("first");
+    let path = dir.file("a.jpg", "original");
+    let mut s = session(&dir).with_fs();
+    s.open_library(&library, false).unwrap();
+    let id = PhotoId(add(&mut s, &path));
+    let cancel = AtomicBool::new(false);
+    let plan = TrashPlan::new(&s, &[id], "photo.trashFiles").unwrap();
+    let survey = plan.survey(&cancel, None);
+    let work = plan.resolve(&s, survey).unwrap().work_real(&cancel, None);
+    s.open_library(dir.0.join("second"), false).unwrap();
+    std::fs::write(&path, "replacement").unwrap();
+    let mut recovery = work.finish(&mut s, "photo.trashFiles").recovery;
+    std::fs::remove_file(&path).unwrap();
+
+    let mut successor = session(&dir).with_fs();
+    successor.open_library(&library, false).unwrap();
+    assert!(recovery.retry(&s).is_some());
+    assert_eq!(recovery.pending(), 1);
+    assert!(!exists(&path));
+    drop(successor);
+    assert!(recovery.retry(&s).is_none());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "original");
+}
+
+#[test]
 fn abandoned_trash_work_keeps_blocked_restores_for_retry() {
     let dir = Scratch::new("abandoned");
     let (path, sidecar) = (dir.file("a.jpg", "A"), dir.file("a.xmp", "XMP"));
@@ -2282,6 +2309,7 @@ fn trash_handoffs_require_the_original_library_even_with_matching_records() {
     assert_eq!(id.0, add(&mut other, &path));
     let cancel = AtomicBool::new(false);
 
+    source.media.availability.run_in_background(Arc::new(|| {}));
     let plan = TrashPlan::new(&source, &[id], C).unwrap();
     let survey = plan.survey(&cancel, None);
     assert!(plan.work(&other, survey, &HashSet::new(), &cancel, None).is_err());
@@ -2289,7 +2317,6 @@ fn trash_handoffs_require_the_original_library_even_with_matching_records() {
 
     let plan = TrashPlan::new(&source, &[id], C).unwrap();
     let survey = plan.survey(&cancel, None);
-    source.media.availability.run_in_background(Arc::new(|| {}));
     let work = plan.work(&source, survey, &HashSet::new(), &cancel, None).unwrap();
     other.media.availability.run_in_background(Arc::new(|| {}));
     assert!(source.media.availability.sweep(vec![path.clone()]));
@@ -2491,8 +2518,11 @@ fn partial_trash_commit_replays_only_the_files_of_photos_that_left() {
         assert_eq!(finished.recovery.pending(), 0, "the undo entry owns the outstanding put-back");
         assert!(!has(&s, ia.0) && !has(&s, first.0));
         assert!(has(&s, ib.0) && has(&s, second.0));
-        assert!(exists(&b) && exists(&shared) && exists(&sidecar));
+        assert!(exists(&b) && exists(&shared));
+        assert_eq!(exists(&sidecar), !blocked);
         if blocked {
+            assert!(error.to_string().contains("1 file left in the Trash"), "{error}");
+            assert!(in_bin(&dir).iter().any(|name| name.ends_with("-a.xmp")));
             assert_eq!(std::fs::read_to_string(&a).unwrap(), "IN THE WAY");
             std::fs::remove_file(&a).unwrap();
         }
@@ -2500,6 +2530,7 @@ fn partial_trash_commit_replays_only_the_files_of_photos_that_left() {
         s.execute("edit.undo", &json!({})).unwrap();
         assert!(has(&s, ia.0) && has(&s, first.0));
         assert_eq!(std::fs::read_to_string(&a).unwrap(), "A");
+        assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), "XMP");
         assert!(in_bin(&dir).is_empty());
         s.execute("edit.redo", &json!({})).unwrap();
         assert!(!has(&s, ia.0) && !has(&s, first.0));
