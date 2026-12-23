@@ -239,12 +239,19 @@ pub fn specs() -> Vec<CommandSpec> {
             "Filter",
             [],
             None,
-            "partial Filter: {text?: search (keyword:Travel includes a keyword and all descendants, -keyword:Travel excludes them, kw: and -kw: are shorter forms, quote names with spaces), rating?, ratingOp?: atLeast|exactly|atMost, flag?: pick|reject|none|null, flags?: [pick|reject|none] (any of them; [] = no constraint), label?, labels?: [red|yellow|green|blue|purple] (any of them; [] = no constraint), unlabeled?: bool (the photos without a label, one more choice of `labels`), kind?: image|raw|video|null (replaces a previous JPEG choice), jpegOnly?: bool (true alone replaces the previous kind, incompatible with raw or video), merged?: hdr|panorama|hdrPanorama|any, edited?, virtualCopy?: bool (true: only virtual copies, false: only originals), date?, libraryFolder?: a path from library.folders, keyword?, person?, camera?, filmStock?, filmCamera?, filmLens? (case-insensitive substrings of the film notes), missing?: gps|keywords|title|caption|camera|lens|creator|copyright|rating|flag|label|null}",
+            "partial Filter: {text?: search (keyword:Travel includes a keyword and all descendants, -keyword:Travel excludes them, kw: and -kw: are shorter forms, quote names with spaces), rating?, ratingOp?: atLeast|exactly|atMost, flag?: pick|reject|none|null, flags?: [pick|reject|none] (any of them; [] = no constraint), label?, labels?: [red|yellow|green|blue|purple] (any of them; [] = no constraint), unlabeled?: bool (the photos without a label, one more choice of `labels`), kind?: image|raw|video|null (replaces a previous JPEG choice), jpegOnly?: bool (true alone replaces the previous kind, incompatible with raw, video or merged; true alone also clears a previous merged choice), merged?: hdr|panorama|hdrPanorama|any (replaces a previous JPEG choice), edited?, virtualCopy?: bool (true: only virtual copies, false: only originals), date?, libraryFolder?: a path from library.folders, keyword?, person?, camera?, filmStock?, filmCamera?, filmLens? (case-insensitive substrings of the film notes), missing?: gps|keywords|title|caption|camera|lens|creator|copyright|rating|flag|label|null}",
             always,
             |s, p| {
                 let mut f = crate::cmd::filters::command_filter("library.filter", p, Some(&s.filter))?;
                 // The kind picker and automation share one choice. Leave both
                 // fields alone when updating unrelated filters such as rating.
+                // The same picker also owns the merged choice (HDR, Panoramas): JPEG and a merged
+                // result exclude each other, so the one set by this call replaces the other.
+                let sets_jpeg = p.get("jpegOnly").is_some();
+                let sets_merged = p.get("merged").is_some_and(|m| !m.is_null());
+                if sets_jpeg && sets_merged && f.jpeg_only {
+                    return Err(bad("library.filter", "JPEG photos cannot be merged HDR or panorama results"));
+                }
                 match (p.get("kind"), p.get("jpegOnly")) {
                     (Some(_), None) => f.jpeg_only = false,
                     (None, Some(_)) if f.jpeg_only => f.kind = None,
@@ -252,6 +259,11 @@ pub fn specs() -> Vec<CommandSpec> {
                         return Err(bad("library.filter", "JPEG photos cannot be raw files or videos"));
                     }
                     _ => {}
+                }
+                if sets_merged && !sets_jpeg {
+                    f.jpeg_only = false;
+                } else if sets_jpeg && f.jpeg_only {
+                    f.merged = None;
                 }
                 // a blank folder is no folder: no hidden "filters active" state
                 f.library_folder = f.library_folder.filter(|d| !d.trim().is_empty());

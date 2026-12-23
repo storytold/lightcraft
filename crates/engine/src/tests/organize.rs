@@ -237,6 +237,32 @@ fn replacing_rules_keeps_both_types_of_a_jpeg_view_until_one_is_cleared() {
 }
 
 #[test]
+fn jpeg_and_merged_choices_replace_each_other_in_either_order() {
+    let mut s = Session::new();
+    s.execute("library.filter", &json!({"jpegOnly":true,"rating":2})).unwrap();
+    s.execute("library.filter", &json!({"merged":"hdr"})).unwrap();
+    assert!(!s.filter.jpeg_only, "picking a merged result replaces JPEG");
+    assert_eq!(s.filter.merged.as_deref(), Some("hdr"));
+    assert_eq!(s.filter.rating, 2);
+    s.execute("library.filter", &json!({"jpegOnly":true})).unwrap();
+    assert!(s.filter.jpeg_only);
+    assert_eq!(s.filter.merged, None, "picking JPEG replaces a merged result");
+    s.execute("library.filter", &json!({"rating":3})).unwrap();
+    assert!(s.filter.jpeg_only, "unrelated edits keep JPEG");
+    s.execute("library.filter", &json!({"merged":null})).unwrap();
+    assert!(s.filter.jpeg_only, "clearing the absent merged choice keeps JPEG");
+    s.execute("library.filter", &json!({"merged":"panorama"})).unwrap();
+    s.execute("library.filter", &json!({"merged":null,"jpegOnly":true})).unwrap();
+    assert!(s.filter.jpeg_only && s.filter.merged.is_none());
+    let before = s.filter.clone();
+    assert!(s.execute("library.filter", &json!({"jpegOnly":true,"merged":"hdr"})).is_err());
+    assert_eq!(s.filter, before, "a refused call changes nothing");
+    s.execute("library.filter", &json!({"jpegOnly":false,"merged":"hdr"})).unwrap();
+    assert!(!s.filter.jpeg_only);
+    assert_eq!(s.filter.merged.as_deref(), Some("hdr"));
+}
+
+#[test]
 fn a_jpeg_filter_on_photos_has_one_removable_type_chip() {
     let mut s = Session::new();
     s.execute("library.filter", &json!({"kind":"image","jpegOnly":true,"rating":3})).unwrap();
