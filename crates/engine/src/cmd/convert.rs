@@ -820,12 +820,18 @@ pub(crate) fn adopt_orientation(meta: &mut lightcraft_catalog::Meta, ph: &lightc
     true
 }
 
-/// Drop a stored film recipe. The photo now points at a file that was not confirmed to be the same
-/// bytes, and there is no probe of it. The Info panel may read that file. Nothing when the photo
-/// had no recipe and had not been checked.
-pub(crate) fn forget_fuji_recipe_op(ph: &lightcraft_catalog::Photo) -> Option<Op> {
+/// Drop what is stored of the photo's file ([`forget_file_facts`]). The photo now points at a file that was not
+/// confirmed to be the same bytes, and there is no probe of it. Nothing when there was nothing to drop.
+pub(crate) fn forget_file_facts_op(ph: &lightcraft_catalog::Photo) -> Option<Op> {
     let mut meta = ph.meta.clone();
-    forget_fuji_recipe(&mut meta).then(|| Op::SetMeta { id: ph.id, meta: Box::new(meta) })
+    forget_file_facts(&mut meta).then(|| Op::SetMeta { id: ph.id, meta: Box::new(meta) })
+}
+
+/// Drop a stored film recipe (the Info panel may read the file for it) and the file's orientation (a sidecar save with
+/// face boxes to write reads it) from `meta`; returns whether it changed.
+pub(crate) fn forget_file_facts(meta: &mut lightcraft_catalog::Meta) -> bool {
+    let turned = meta.file_orientation.take().is_some();
+    forget_fuji_recipe(meta) || turned
 }
 
 /// Drop a stored film recipe from `meta`; returns whether it changed.

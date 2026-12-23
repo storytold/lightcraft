@@ -329,6 +329,7 @@ pub(crate) fn start_from_file(s: &Session, p: &mut Photo, file: FileFacts, now: 
     let sc = crate::sidecar::SidecarData { orientation, ..sc };
     let before = p.develop.profile.clone();
     let merged = crate::sidecar::merge_into(p, &sc, &s.lut_profiles, now);
+    p.meta.regions_in_sidecar = sc.regions.is_some();
     *kept = crate::presets::still_kept(*kept, &before, &p.develop.profile, merged.kept_own_profile);
     Some(sc)
 }

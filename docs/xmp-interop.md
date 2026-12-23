@@ -185,12 +185,14 @@ write them, from sidecars and from XMP embedded in the file. Named faces become 
   into XMP sidecars" on, each naming, renaming, resizing or removal of a box, and their undo) writes the photo's
   regions as `mwg-rs:Regions`. Only what was done in LightCraft since it last read or wrote the sidecar changes there:
   a region another application added stays, and so does a name or box it changed on a region not edited here; a region
-  removed, renamed or moved in LightCraft is in the file too. (The regions the photo had before the first such edit are
+  removed, renamed or moved in LightCraft is in the file too. A region another application removed from the file
+  after LightCraft read or wrote it there is not put back, unless it was edited in LightCraft since; one the file was
+  never given is written. (The regions the photo had before the first such edit are
   kept in the catalog until a save writes them; photos edited in a version that didn't keep them never lose a region of
   the file's to a save.) When the sidecar's regions already say what the photo's do, its list is left exactly as it is.
   When it is written again, each region of the file's keeps the fields LightCraft doesn't write (`mwg-rs:Extensions`
   with Apple's `FaceID` and `AngleInfoRoll`, say), also after it was renamed or moved here.
-  The library learns of regions added elsewhere when the sidecar is read (Read Metadata from File, Synchronize Folder).
+  The library learns of regions added or removed elsewhere when the sidecar is read (Read Metadata from File, Synchronize Folder).
   Detection alone (Detect Faces, the background scan) does
   not rewrite a sidecar: the detector's unnamed boxes are LightCraft's bookkeeping and are left out until someone
   names them, and reading the sidecar back keeps them. `mwg-rs:AppliedToDimensions` is the upright size, and the

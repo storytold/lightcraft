@@ -375,6 +375,7 @@ fn same_for_sync(a: &Arc<Photo>, b: &Arc<Photo>) -> bool {
         meta.regions.retain(|r| !crate::cmd::face_detect::detector_made(r));
         // (bookkeeping a save clears)
         meta.regions_before_edit = None;
+        meta.regions_in_sidecar = false;
         meta
     };
     (&a.source, a.deleted, a.local, a.copy_of, &a.content_hash, a.file_size, a.rating, a.flag, a.label, &a.captured, &a.edited, &a.develop)

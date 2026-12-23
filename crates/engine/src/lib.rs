@@ -240,9 +240,9 @@ impl CheckedDngRedo {
                         Op::SetMeta { id: target, meta } if *target == *id => Some(meta),
                         _ => None,
                     }) {
-                        cmd::convert::forget_fuji_recipe(meta);
+                        cmd::convert::forget_file_facts(meta);
                     } else if let Some(photo) = session.catalog.photo(*id) {
-                        ops.extend(cmd::convert::forget_fuji_recipe_op(photo));
+                        ops.extend(cmd::convert::forget_file_facts_op(photo));
                     }
                 }
                 proof.after = *stamp;
@@ -1370,7 +1370,9 @@ impl Session {
     fn track_regions(&self, op: &Op, before: &mut Vec<Arc<lightcraft_catalog::Photo>>) {
         if let Op::SetMeta { id, meta } = op
             && let Some(photo) = self.catalog.photo(*id)
-            && (photo.meta.regions != meta.regions || photo.meta.regions_before_edit != meta.regions_before_edit)
+            && (photo.meta.regions != meta.regions
+                || photo.meta.regions_before_edit != meta.regions_before_edit
+                || photo.meta.regions_in_sidecar != meta.regions_in_sidecar)
         {
             before.push(photo.clone());
         }

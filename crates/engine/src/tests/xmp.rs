@@ -4484,6 +4484,75 @@ fn a_save_keeps_the_faces_another_application_added() {
     let _ = std::fs::remove_dir_all(sidecar.parent().unwrap());
 }
 
+/// A face another application removed after LightCraft read or wrote it there is not put back by a save, unless it was
+/// edited here since. One the file was never given (named here before sidecars had faces) is still written.
+#[test]
+fn a_face_removed_in_another_application_is_not_put_back() {
+    let (mut s, id, sidecar) = photo_written_automatically("faces-removed-elsewhere");
+    let index = |s: &Session, name: &str| s.catalog.photo(id).unwrap().meta.regions.iter().position(|r| r.name.as_deref() == Some(name)).unwrap();
+    write_faces_elsewhere(&sidecar, &[("Ann", 0.1), ("Bob", 0.5)]);
+    s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    write_faces_elsewhere(&sidecar, &[("Ann", 0.1)]);
+    let ann = index(&s, "Ann");
+    s.execute("faces.setName", &json!({"id": id.0, "index": ann, "name": "Zoe"})).unwrap();
+    assert_eq!(names_in(&sidecar), (vec!["Zoe".to_string()], vec!["Zoe".to_string()]), "Bob was removed there, and not touched here");
+    s.execute("photo.rate", &json!({"ids": [id.0], "rating": 2})).unwrap();
+    assert_eq!(names_in(&sidecar).0, ["Zoe"], "nor by the save after that one");
+    let bob = index(&s, "Bob");
+    s.execute("faces.setName", &json!({"id": id.0, "index": bob, "name": "Bobby"})).unwrap();
+    assert_eq!(names_in(&sidecar).0, ["Bobby", "Zoe"], "renamed here since: the edit is written");
+
+    write_faces_elsewhere(&sidecar, &[]);
+    s.execute("photo.rate", &json!({"ids": [id.0], "rating": 4})).unwrap();
+    assert_eq!(names_in(&sidecar), (vec![], vec![]), "every face removed there");
+    let zoe = index(&s, "Zoe");
+    s.execute("faces.setName", &json!({"id": id.0, "index": zoe, "name": "Zed"})).unwrap();
+    assert_eq!(names_in(&sidecar).0, ["Zed"], "only the one edited here comes back");
+    let _ = std::fs::remove_dir_all(sidecar.parent().unwrap());
+
+    // faces a library had before its version kept what the file was given
+    let (mut s, id, sidecar) = photo_written_automatically("faces-never-written");
+    write_faces_elsewhere(&sidecar, &[("Ann", 0.1)]);
+    let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+    let rect = lightcraft_meta::Rect { x0: 0.5, y0: 0.1, x1: 0.7, y1: 0.3 };
+    meta.regions = vec![lightcraft_meta::Region { rect, kind: lightcraft_meta::RegionKind::Face, name: Some("Bob".into()), description: None }];
+    s.catalog.apply(lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    s.execute("photo.rate", &json!({"ids": [id.0], "rating": 3})).unwrap();
+    assert_eq!(names_in(&sidecar).0, ["Ann", "Bob"]);
+    let _ = std::fs::remove_dir_all(sidecar.parent().unwrap());
+}
+
+/// Reading a sidecar settles what was removed here, also when the file says what the library already does: a face
+/// another application adds after that is its work, not the one removed before.
+#[test]
+fn a_removal_the_file_already_had_is_not_remembered_after_a_read() {
+    let (mut s, id, sidecar) = photo_written_automatically("faces-read-the-same");
+    write_faces_elsewhere(&sidecar, &[("Ann", 0.1), ("Bob", 0.5)]);
+    s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": false})).unwrap();
+    let bob = s.catalog.photo(id).unwrap().meta.regions.iter().position(|r| r.name.as_deref() == Some("Bob")).unwrap();
+    s.execute("photo.removeRegion", &json!({"id": id.0, "index": bob})).unwrap();
+    // a sidecar that says nothing of faces settles nothing
+    let both = std::fs::read(&sidecar).unwrap();
+    std::fs::write(&sidecar, r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="2"/></rdf:RDF></x:xmpmeta>"#).unwrap();
+    s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    std::fs::write(&sidecar, both).unwrap();
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(names_in(&sidecar).0, ["Ann"], "Bob was removed here");
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(names_in(&sidecar).0, ["Ann", "Bob"], "the removal undone");
+    s.execute("photo.removeRegion", &json!({"id": id.0, "index": bob})).unwrap();
+    write_faces_elsewhere(&sidecar, &[("Ann", 0.1)]);
+    s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    write_faces_elsewhere(&sidecar, &[("Ann", 0.1), ("Bob", 0.5)]);
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(names_in(&sidecar).0, ["Ann", "Bob"], "added there after the read");
+    let _ = std::fs::remove_dir_all(sidecar.parent().unwrap());
+}
+
 /// What was removed here before a save is still known after the library is closed and opened.
 #[test]
 fn a_face_removed_before_a_restart_goes_from_the_file_after_it() {
@@ -4554,5 +4623,25 @@ fn faces_are_written_for_the_file_reload_finds() {
     s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
     let x = std::fs::read_to_string(src.join("t.xmp")).unwrap();
     assert!(x.contains("<stArea:x>0.200000<") && x.contains("<stArea:y>0.400000<") && x.contains("Bea"), "on the upright photo: {x}");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// A photo relinked to a file that can't be probed, and its copy there, don't keep the turn of the file they had.
+#[test]
+fn a_file_relinked_without_a_probe_gives_no_orientation() {
+    let src = temp_dir("faces-relink");
+    let file = src.join("t.jpg");
+    write_turned_jpeg(&file, None);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = s.catalog.photos().next().unwrap().id;
+    let r = s.execute("photo.virtualCopy", &json!({"id": id.0})).unwrap();
+    let copy = PhotoId(r["ids"][0].as_u64().unwrap());
+    let kept = |s: &Session| [id, copy].map(|id| s.catalog.photo(id).unwrap().meta.file_orientation);
+    assert_eq!(kept(&s), [Some(lightcraft_meta::Orientation::Rotate90); 2]);
+    write_oriented_jpeg(&file, lightcraft_meta::Orientation::Rotate270, None);
+    s.media.file_probe = None;
+    s.execute("photo.relink", &json!({"id": id.0, "path": file.to_string_lossy()})).unwrap();
+    assert_eq!(kept(&s), [None; 2], "a save reads it from the file that is there now");
     let _ = std::fs::remove_dir_all(&src);
 }

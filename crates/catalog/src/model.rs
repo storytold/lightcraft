@@ -253,6 +253,12 @@ pub struct Meta {
     /// the file's regions it can't account for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub regions_before_edit: Option<Vec<lightcraft_meta::Region>>,
+    /// Whether the regions the photo had when its sidecar was last read or written were in the sidecar's list then. One
+    /// of them that is missing from it now was removed by another application, and a save doesn't put it back. Kept by
+    /// the engine, as `regions_before_edit` is. Left out of the catalog JSON when false: a region the file lacks may
+    /// then be one it was never given (a library from before sidecars had regions), and a save writes it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub regions_in_sidecar: bool,
     /// In-camera Fujifilm film settings, learned when the file was imported or reloaded.
     /// Not written to XMP. Left out of the catalog JSON when the file had none, so older
     /// catalogs read unchanged.
