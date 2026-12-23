@@ -55,9 +55,17 @@ pub type OpenAllWithFn = Box<dyn FnMut(&[String], &str) -> Result<(), String>>;
 #[cfg(target_os = "linux")]
 pub type OpenModelFolderFn = std::sync::Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
-/// The ICC profile of the screen showing the window, as the system colour-manages it (`None`:
-/// not known).
-pub type ScreenProfileFn = Box<dyn FnMut() -> Option<Vec<u8>>>;
+/// The ICC profile used in automatic mode.
+pub enum ScreenProfile {
+    /// Read the profile on the UI thread at a limited rate.
+    Poll(Box<dyn FnMut() -> Option<std::sync::Arc<Vec<u8>>>>),
+    /// Enable or pause the host watcher. The host requests a repaint on changes.
+    Watch(ScreenProfileWatch),
+}
+
+/// Returns the latest profile while enabled. `None` means to use sRGB.
+/// Disabling discards the snapshot so re-enabling starts with a fresh read.
+pub type ScreenProfileWatch = Box<dyn FnMut(bool) -> Option<std::sync::Arc<Vec<u8>>>>;
 
 /// Told when the work that should keep the machine awake changes: `Some(reason)` while a job the person started runs
 /// (the reason names it), `None` once nothing needs it. Answers whether the host now does what was asked. Called on a
@@ -103,7 +111,7 @@ pub struct Services {
     /// The profile of the screen showing the window, used while none is chosen in Settings ▸
     /// Display: macOS's screen profile (its windows aren't colour-managed: issue #787), colord's on
     /// Linux, and on Windows the monitor's (none while Windows colour-manages the desktop itself).
-    pub screen_profile: Option<ScreenProfileFn>,
+    pub screen_profile: Option<ScreenProfile>,
     /// The system's Reduce Motion setting (macOS), followed while Settings ▸ Interface ▸ Reduce motion
     /// has not been changed by the user; read at most once a second, on frames the app draws (an idle
     /// window notices on its next input), as people switch it while the app runs.

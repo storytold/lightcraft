@@ -92,6 +92,8 @@ fn a_rejected_model_file_says_why_in_settings() {
     h.settle(SETTLE);
     let r = h.request("ui.clickWidget", json!({"id": "denoise:installFile"}), t);
     assert_eq!(r["ok"], true, "{r}");
+    // the file is checked on a worker thread
+    assert!(h.step_until(SETTLE, |h| h.app.tasks.is_empty()));
     h.step();
     h.step();
     assert_eq!(h.app.ui.dialog, Some(Dialog::Settings { tab: "denoise".into() }));
@@ -103,6 +105,81 @@ fn a_rejected_model_file_says_why_in_settings() {
         "{painted:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The file picked with Install from file… is checked off the UI thread (#6457): frames go on meanwhile and say so, a
+/// second pick waits, and the terms open when the check ends, but only while Settings ▸ AI Denoise is still open.
+#[test]
+fn a_picked_model_file_is_checked_without_holding_the_window() {
+    use crate::state::Dialog;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mut h = demo([1400.0, 900.0]);
+    let t = Duration::from_secs(10);
+    let dir = tempfile::tempdir().unwrap();
+    h.app.session.set_denoise_models_dir(Some(dir.path().join("denoise-models")));
+    // without the runtime the button is disabled (the workspace build turns it on through the desktop app)
+    if h.app.session.execute("denoise.models.list", &json!({})).unwrap()["runtime"] != true {
+        return;
+    }
+    let onnx = dir.path().join("mine.onnx");
+    std::fs::write(&onnx, b"weights").unwrap();
+    let manifest = json!({
+        "id": "mine", "name": "Mine", "version": "1", "domain": "bayerToRgb", "tile": 512, "overlap": 64, "gain": {"kind": "none"},
+        "sha256": lightcraft_denoise::hash::sha256_file(&onnx).unwrap(),
+    });
+    std::fs::write(dir.path().join("denoise-model.json"), manifest.to_string()).unwrap();
+    let picks = Arc::new(AtomicUsize::new(0));
+    let (counted, picked) = (picks.clone(), onnx.to_string_lossy().into_owned());
+    h.app.services.pick_denoise_model = Some(Box::new(move |_| {
+        counted.fetch_add(1, Ordering::Relaxed);
+        vec![picked.clone()]
+    }));
+    let settings = Some(Dialog::Settings { tab: "denoise".into() });
+    let click = |h: &mut Headless| {
+        let r = h.request("ui.clickWidget", json!({"id": "denoise:installFile"}), t);
+        assert_eq!(r["ok"], true, "{r}");
+    };
+
+    h.app.ui.dialog = settings.clone();
+    h.settle(SETTLE);
+    let (release, hold) = std::sync::mpsc::channel();
+    h.app.caches.denoise.hold_check = Some(hold);
+    click(&mut h);
+    h.step();
+    assert_eq!(h.app.ui.dialog, settings, "the check has not ended");
+    assert!(h.painted_text().iter().any(|s| s == "Checking…"), "{:?}", h.painted_text());
+    click(&mut h);
+    assert_eq!(picks.load(Ordering::Relaxed), 1, "no second pick while a file is checked");
+    release.send(()).unwrap();
+    assert!(h.step_until(SETTLE, |h| h.app.tasks.is_empty()));
+    assert!(matches!(&h.app.ui.dialog, Some(Dialog::DenoiseModel { info, .. }) if info["model"]["id"] == "mine"), "{:?}", h.app.ui.dialog);
+
+    // Settings left for another dialog during the check: that one stays
+    h.app.ui.dialog = settings.clone();
+    h.settle(SETTLE);
+    let (release, hold) = std::sync::mpsc::channel();
+    h.app.caches.denoise.hold_check = Some(hold);
+    click(&mut h);
+    assert_eq!(picks.load(Ordering::Relaxed), 2);
+    h.app.ui.dialog = Some(Dialog::About);
+    release.send(()).unwrap();
+    assert!(h.step_until(SETTLE, |h| h.app.tasks.is_empty()));
+    assert_eq!(h.app.ui.dialog, Some(Dialog::About));
+    assert!(h.app.ui.toast.is_some(), "how the check ended is said");
+
+    // another library opened during a check that refuses the file: a toast says so there too
+    std::fs::write(&onnx, b"other weights").unwrap();
+    h.app.ui.dialog = settings.clone();
+    h.settle(SETTLE);
+    let (release, hold) = std::sync::mpsc::channel();
+    h.app.caches.denoise.hold_check = Some(hold);
+    click(&mut h);
+    h.app.session.open_library(dir.path().join("Other"), false).unwrap();
+    h.app.ui.toast = None;
+    release.send(()).unwrap();
+    assert!(h.step_until(SETTLE, |h| h.app.tasks.is_empty()));
+    assert_eq!(h.app.ui.dialog, settings);
+    assert!(h.app.ui.toast.is_some(), "the refusal is said in the library open now");
 }
 
 use super::*;
@@ -5919,7 +5996,7 @@ fn previews_follow_the_screen_profile_while_none_is_chosen() {
     let screen = Arc::new(Mutex::new(Some(write_named(NamedSpace::DisplayP3))));
     let mut h = demo([1000.0, 700.0]);
     let read = screen.clone();
-    h.app.services.screen_profile = Some(Box::new(move || read.lock().unwrap().clone()));
+    h.app.services.screen_profile = Some(crate::ScreenProfile::Poll(Box::new(move || read.lock().unwrap().clone().map(Arc::new))));
     let t = Duration::from_secs(10);
     h.step();
     assert_eq!(h.app.renderer.display_id(), Some(id(NamedSpace::DisplayP3)), "the screen's profile");
@@ -5949,6 +6026,64 @@ fn previews_follow_the_screen_profile_while_none_is_chosen() {
     *screen.lock().unwrap() = None;
     assert!(h.step_until(SETTLE, |h| h.app.renderer.display_id().is_none()));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pushed_screen_profiles_follow_the_display_setting() {
+    use lightcraft_codecs::{NamedSpace, icc::write_named};
+    use std::{cell::RefCell, rc::Rc, sync::Arc};
+
+    let dir = std::env::temp_dir().join(format!("lightcraft-screen-profile-watch-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let chosen = dir.join("prophoto.icc");
+    std::fs::write(&chosen, write_named(NamedSpace::ProPhoto)).unwrap();
+    let chosen = chosen.to_string_lossy().into_owned();
+    let profile: Rc<RefCell<Option<Arc<Vec<u8>>>>> = Rc::new(RefCell::new(None));
+    let modes: Rc<RefCell<Vec<bool>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut h = demo([1000.0, 700.0]);
+    h.app.ui.settings.display_profile = chosen.clone();
+    h.app.services.screen_profile = Some(crate::ScreenProfile::Watch(Box::new({
+        let (profile, modes) = (Rc::clone(&profile), Rc::clone(&modes));
+        move |automatic| {
+            let mut modes = modes.borrow_mut();
+            if modes.last() != Some(&automatic) {
+                modes.push(automatic);
+            }
+            if !automatic {
+                profile.borrow_mut().take();
+            }
+            RefCell::borrow(&profile).clone()
+        }
+    })));
+    h.step();
+    assert_eq!(*RefCell::borrow(&modes), [false], "an explicit profile from preferences never enables the watcher");
+    let explicit = h.app.renderer.display_id().unwrap();
+
+    h.app.ui.settings.display_profile.clear();
+    h.step();
+    assert_eq!(*RefCell::borrow(&modes), [false, true]);
+    assert!(h.app.renderer.display_id().is_none(), "sRGB while the watcher starts");
+    *profile.borrow_mut() = Some(Arc::new(write_named(NamedSpace::DisplayP3)));
+    h.step();
+    let automatic = h.app.renderer.display_id().unwrap();
+    assert_ne!(automatic, explicit);
+
+    let reply = h.app.run("app.displayProfile", json!({"path": null})).unwrap();
+    assert_eq!(reply["screen"], true, "choosing automatic again retains the live snapshot");
+    assert_eq!(h.app.renderer.display_id(), Some(automatic));
+    h.app.run("app.displayProfile", json!({"path": chosen})).unwrap();
+    assert_eq!(*RefCell::borrow(&modes), [false, true, false], "the command pauses the watcher immediately");
+    assert_eq!(h.app.renderer.display_id(), Some(explicit));
+    h.app.run("app.displayProfile", json!({"path": null})).unwrap();
+    assert_eq!(*RefCell::borrow(&modes), [false, true, false, true]);
+    assert!(h.app.renderer.display_id().is_none(), "re-enabling discards the earlier profile");
+    *profile.borrow_mut() = Some(Arc::new(write_named(NamedSpace::DisplayP3)));
+    h.step();
+    assert_eq!(h.app.renderer.display_id(), Some(automatic));
+    *profile.borrow_mut() = None;
+    h.step();
+    assert!(h.app.renderer.display_id().is_none(), "profile removal returns to sRGB");
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Settings (⌘,): tabs switch, app settings change the UI state, library settings go through
