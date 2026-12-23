@@ -46,6 +46,9 @@
   are separate operations. If catalog removal unexpectedly fails after erasure, the error identifies
   the erased originals. `library.lastFailedTrashCommit` lists their IDs, paths and whether each record
   was removed. Neither Undo nor the system Trash can recover permanently erased files.
+- If files were erased and the library then can't be saved, the result still comes back, with the reason in
+  `notSaved`, in place of an error without it (issue #6624). `lightcraft-cli run`, `lightcraft-cli snapshot` and
+  the MCP `command_batch` tool still count that as a failure.
 - A home Trash that is a symbolic link you own is used where it leads, if that folder is yours and private
   (or inside a private folder of yours). It takes only files on the disk it leads to; a file on another
   disk, including the disk the link itself is on, uses that disk's own Trash. `files/`, `info/` and a

@@ -332,7 +332,8 @@ nothing is lost once the disk is writable again — unless the app quits first. 
 is `{ops, error}` (else `null`), `library.info` reports `unsavedOps` / `unsavedError`, and the top bar's cloud icon
 shows a warning (widget `indicator:unsaved`). The one exception to `ok: false` is Edit In
 (`photo.editExternal`, `photo.editInExternal`, `photo.editInPhotoCraft`): the copies it made are files the caller
-must learn of, so it replies `ok: true` with them and the save's error as `notSaved` in the result.
+must learn of, so it replies `ok: true` with them and the save's error as `notSaved` in the result. So do
+`photo.trashFiles` and `library.emptyRecentlyDeleted` when they erased files for good: the report of them comes back.
 `lightcraft-cli run`, `lightcraft-cli snapshot` and the MCP `command_batch` tool still count that step as failed.
 Queries and commands that change nothing still succeed. A failed
 compaction (snapshot) is not a failed command — the log is kept whole — and only shows in `library.info` →
@@ -667,7 +668,7 @@ one pixel.
   the tiles of a new mask open with `ui.clickWidget` on `button:maskNewToggle`, and the overlay settings with
   `ui.clickWidget` on `button:maskOverlayOptions`). Replies are printed to stdout. A failed request
   (`"ok": false`) does not stop the script — the remaining lines and the final screenshot still
-  run — but the exit status is non-zero when any request failed (an Edit In result with `notSaved` counts
+  run — but the exit status is non-zero when any request failed (an Edit In or erased-files result with `notSaved` counts
   as failed), as with `run --keep-going`, so
   CI and nightly runs can judge a snapshot by its exit status. A `ui.screenshot` without
   `path` writes `-o` (then `OUT-2.png`, `OUT-3.png`, …); `ui.settle {timeoutMs?}` waits until no
