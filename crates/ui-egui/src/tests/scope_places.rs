@@ -343,3 +343,61 @@ fn a_narrow_window_measures_and_controls_only_the_scope_it_shows() {
     done(&mut h, "view.waveform", json!({"show": true, "selectArea": true}));
     assert!(rect(&h, "panel:waveform").intersects(rect(&h, "button:scopeSelectArea")), "the controls are in the scope that shows");
 }
+
+#[test]
+fn revealing_a_collapsed_scope_keeps_pending_panel_visibility() {
+    let mut h = edit_panel();
+    place(&mut h, "waveform", "column");
+    done(&mut h, "ui.dock", json!({"action": craft::behavior::dock::Action::set_iconic(Panel::Waveform, true)}));
+    assert!(!crate::docking::drawn_exposed(&h.app, Panel::Waveform));
+
+    // Queue the two commands without a draw to sync the Library in between.
+    let library = !h.app.ui.left_panel;
+    h.app.run("view.leftPanel", json!({})).unwrap();
+    h.app.run("view.scopeFront", json!({"scope": "waveform"})).unwrap();
+    assert_eq!(docked(&h, Panel::Library), library);
+    assert!(crate::docking::drawn_exposed(&h.app, Panel::Waveform));
+}
+
+#[test]
+fn opening_or_activating_a_scope_selects_its_tab_in_a_narrow_window() {
+    let mut h = edit_panel();
+    place(&mut h, "waveform", "column");
+    let saved = h.app.ui.docking.clone();
+    let r = h.request("ui.resize", json!({"width": 800.0, "height": 1000.0}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    settled(&mut h);
+    let refusal = h.app.run("view.waveform", json!({"show": true, "selectArea": true})).unwrap_err();
+    assert!(refusal.contains("view.scopeFront"), "{refusal}");
+
+    for operation in ["open", "activate"] {
+        done(&mut h, "ui.dock", json!({"operation": operation, "panel": "waveform"}));
+        assert!(h.app.renderer.measure_scopes.contains(&Scope::Waveform));
+        done(&mut h, "ui.dock", json!({"operation": "activate", "panel": "tools"}));
+        assert!(!h.app.renderer.measure_scopes.contains(&Scope::Waveform));
+    }
+    assert_eq!(h.app.ui.docking, saved);
+}
+
+#[test]
+fn an_open_flyout_measures_and_shows_controls_for_a_strip_or_docked_scope() {
+    for panel in [Panel::Tools, Panel::Waveform] {
+        let mut h = edit_panel();
+        if panel == Panel::Tools {
+            done(&mut h, "view.waveform", json!({"show": true}));
+        } else {
+            place(&mut h, "waveform", "column");
+        }
+        done(&mut h, "ui.dock", json!({"action": craft::behavior::dock::Action::set_iconic(panel, true)}));
+        assert!(!h.app.renderer.measure_scopes.contains(&Scope::Waveform));
+        h.app.dock_flyout = Some(panel);
+        settled(&mut h);
+        assert!(widget(&h, "button:scopeSelectArea").is_some());
+        measures_an_edit(&mut h, Scope::Waveform, 30);
+        let _ = h.app.headless_screenshot(&h.view.ctx, false);
+        assert_eq!(h.app.dock_flyout, Some(panel));
+        h.app.dock_flyout = None;
+        settled(&mut h);
+        assert!(!h.app.renderer.measure_scopes.contains(&Scope::Waveform));
+    }
+}
