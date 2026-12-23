@@ -135,7 +135,7 @@ jobs:
           dir="$RUNNER_TEMP/wintests"
           cargo xtask ci --build-tests "$dir" --target "$WINDOWS_TARGET" "${pkgs[@]}"
           # xtask itself, which runs the shards on Windows
-          cargo build -p xtask --target "$WINDOWS_TARGET"
+          cargo build -p xtask --target "$WINDOWS_TARGET" --locked
           cp "target/$WINDOWS_TARGET/debug/xtask.exe" "$dir/xtask.exe"
           ls -lh "$dir" "$dir/bin"
 

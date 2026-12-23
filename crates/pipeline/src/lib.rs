@@ -239,6 +239,9 @@ pub struct RenderRequest {
     pub space: OutputSpace,
     /// Sample format: 8-bit only, or also a 16-bit / linear float [`Rendered::deep`] (exports).
     pub depth: OutputDepth,
+    /// Omit the 8-bit companion and histogram for a U16 or F32Linear render used only for encoding.
+    /// U8 and F32Hdr still produce their usual image and histogram.
+    pub omit_deep_preview: bool,
     /// Soft proofing (a proof against an output-device profile renders on the CPU; see [`Proof`]).
     pub proof: Option<Proof>,
     /// Render only this window of the output that `max_w × max_h` describes (a zoomed view):
@@ -320,6 +323,7 @@ impl RenderRequest {
             overlay: Overlay::None,
             space: OutputSpace::Srgb,
             depth: OutputDepth::U8,
+            omit_deep_preview: false,
             proof: None,
             window: None,
             display: None,
@@ -330,6 +334,11 @@ impl RenderRequest {
     /// Render to a final size calculated from the original photo, even from a rounded proxy.
     pub fn exact(width: usize, height: usize) -> Self {
         Self { exact_size: true, ..Self::fit(width, height) }
+    }
+
+    /// Whether this request needs only the deep samples.
+    pub fn deep_only(&self) -> bool {
+        self.omit_deep_preview && matches!(self.depth, OutputDepth::U16 | OutputDepth::F32Linear)
     }
 
     /// The output size for `frame`. An exact box stands against a proxy that only rounds the photo's
@@ -344,10 +353,26 @@ impl RenderRequest {
 
 pub struct Rendered {
     /// The result, 8-bit (for deep renders: `deep` reduced to 8 bits, display-encoded).
+    /// A [`RenderRequest::deep_only`] render has no companion (`0 × 0`, no pixels).
     pub image: Rgba8,
+    /// A [`RenderRequest::deep_only`] render has no histogram (empty channels and zero total).
     pub histogram: Histogram,
     /// The high-bit-depth result when [`RenderRequest::depth`] asks for one.
     pub deep: Option<DeepImage>,
+}
+
+impl Rendered {
+    /// Assemble finished deep samples and, when requested, their 8-bit companion and histogram.
+    pub fn from_deep(deep: DeepImage, req: &RenderRequest) -> Self {
+        let (image, histogram) = if req.deep_only() {
+            (Rgba8::new(0, 0), Histogram { r: Vec::new(), g: Vec::new(), b: Vec::new(), luma: Vec::new(), total: 0, hdr: None, hdr_union: None })
+        } else {
+            let image = deep.to_rgba8();
+            let histogram = Histogram::of_srgb8(&image);
+            (image, histogram)
+        };
+        Self { image, histogram, deep: Some(deep) }
+    }
 }
 
 /// Everything the per-pixel stage needs, precomputed at output resolution.
@@ -1104,10 +1129,9 @@ fn render_impl(
             Some(k) => deep.crop(k.x, k.y, k.w, k.h),
             None => deep,
         };
-        let image = deep.to_rgba8();
-        let histogram = Histogram::of_srgb8(&image);
+        let rendered = Rendered::from_deep(deep, req);
         lap("finish (deep)", &mut t);
-        return Rendered { image, histogram, deep: Some(deep) };
+        return rendered;
     }
     let image = finish::finish(&prep, &plan, info, req);
     lap("finish", &mut t);

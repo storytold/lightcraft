@@ -110,6 +110,8 @@ pub enum Icon {
     GradeMidtones,
     /// Colour grading, highlights wheel: an open circle with rays.
     GradeHighlights,
+    /// Colour grading, global wheel (all tones at once): three dots inside one ring.
+    GradeGlobal,
     /// Appearance Mode ▸ Auto (follow the system): a monitor on its stand.
     Monitor,
     /// Second display: a monitor on its stand with a vector-drawn numeral 2.
@@ -400,6 +402,12 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
                 let a = (i as f32 * 45.0).to_radians();
                 pen.line(&[(10.0 + 6.0 * a.cos(), 10.0 + 6.0 * a.sin()), (10.0 + 8.0 * a.cos(), 10.0 + 8.0 * a.sin())]);
             }
+        }
+        GradeGlobal => {
+            pen.circle(10.0, 10.0, 7.0);
+            pen.dot(10.0, 7.0, 1.6);
+            pen.dot(7.2, 12.0, 1.6);
+            pen.dot(12.8, 12.0, 1.6);
         }
         EyeOff => {
             pen.arc(10.0, 16.0, 9.0, 212.0, 328.0);

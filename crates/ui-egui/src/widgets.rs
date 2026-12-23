@@ -519,7 +519,7 @@ pub(crate) fn announce_disclosure(resp: &egui::Response, enabled: bool, expanded
 }
 
 /// Radius of the dot after the title of a section that holds changes.
-const EDITED_DOT_RADIUS: f32 = 3.0;
+pub(crate) const EDITED_DOT_RADIUS: f32 = 3.0;
 
 /// Collapsible section header ("› Light"). Returns the header's output (a click toggles) and, when its eye was
 /// clicked, the new state of the section's switch. `edited`: the section holds changes, shown as a dot after the title

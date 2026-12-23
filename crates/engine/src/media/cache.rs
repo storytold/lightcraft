@@ -59,6 +59,7 @@ impl Default for MediaCache {
             previews: Vec::new(),
             unmeasurable_scans: HashMap::new(),
             full: Vec::new(),
+            wb_held: None,
             full_capacity: 1,
             on_screen: None,
             preview_capacity: 0,
@@ -156,6 +157,17 @@ impl MediaCache {
         self.previews.clear();
         self.unmeasurable_scans.clear();
         self.full.clear();
+        self.wb_held = None;
+    }
+
+    /// Release decoded pixels for photos other than the ones in use and the on-screen photo.
+    /// Rendered previews, cache limits and job-owned sources stay available.
+    pub fn release_cold_sources(&mut self, keep: impl Fn(PhotoId) -> bool) {
+        let on_screen = self.on_screen;
+        let keep = |id| Some(id) == on_screen || keep(id);
+        self.thumbs.retain(|&id| keep(id));
+        self.previews.retain(|e| keep(e.0));
+        self.full.retain(|e| keep(e.0));
     }
 
     /// How many full-resolution originals to keep at once (at least one). Compare and Reference
@@ -373,6 +385,26 @@ impl MediaCache {
         self.previews.retain(|e| e.0 != id);
         self.unmeasurable_scans.remove(&id);
         self.full.retain(|e| e.0 != id);
+        if self.wb_held.as_ref().is_some_and(|h| h.0 == id) {
+            self.wb_held = None;
+        }
+    }
+
+    /// Hold `src`, loaded for photo `id` as `key` says, for the White Balance Selector alone (it replaces the one held).
+    pub(crate) fn hold_wb_source(&mut self, id: PhotoId, key: crate::wb_sample::WbSourceKey, src: DecodedSource) {
+        self.wb_held = Some((id, key, src));
+    }
+
+    /// The source held by [`Self::hold_wb_source`] for photo `p`, when it was decoded for `key` (the photo's decode
+    /// now) and, for a smart preview's pixels, while the original is offline (as [`Self::standing_source`] asks). A
+    /// source held for `p` that no longer fits is released.
+    pub(crate) fn held_wb_source(&mut self, p: &Photo, key: &crate::wb_sample::WbSourceKey) -> Option<DecodedSource> {
+        let h = self.wb_held.as_ref().filter(|h| h.0 == p.id)?;
+        if h.1 != *key || (h.2.from_proxy && !self.original_offline(p)) {
+            self.wb_held = None;
+            return None;
+        }
+        self.wb_held.as_ref().map(|h| h.2.clone())
     }
 
     /// (decoded thumbnail sources, bytes).
@@ -392,7 +424,9 @@ impl MediaCache {
     /// Decoded sources held: (thumbnail level, preview level, full size).
     pub fn usage(&self) -> (crate::memory::Usage, crate::memory::Usage, crate::memory::Usage) {
         use crate::memory::Usage;
-        let previews = Usage::new(self.previews.len(), self.previews.iter().map(|e| e.1.bytes()).sum());
+        // The selector's held source is preview-sized pixels too (see `wb_held`); counted, never evicted by the budget.
+        let held = self.wb_held.iter().map(|h| h.2.bytes());
+        let previews = Usage::new(self.previews.len() + held.len(), self.previews.iter().map(|e| e.1.bytes()).chain(held).sum());
         let full = Usage::new(self.full.len(), self.full.iter().map(|e| e.1.bytes()).sum());
         (Usage::new(self.thumbs.len(), self.thumbs.cost()), previews, full)
     }
@@ -404,6 +438,29 @@ impl MediaCache {
             Some(spec) if s.denoise_amount() > 0.0 => Hasher128::new().str(&spec.key).finish().0 as u64 | 1,
             _ => 0,
         }
+    }
+
+    /// The decoded source of photo `p` in memory at `level` that stands in for it as it is now (see
+    /// [`Self::source_ref`]).
+    pub(super) fn standing_source(&mut self, p: &Photo, level: SourceLevel) -> Option<DecodedSource> {
+        let outliers = p.develop.removes_hot_pixels();
+        let lens = chosen_lens(p);
+        let wanted = self.camera_profile_of(p);
+        self.get_source(p.id, level)
+            .filter(|a| a.fits_outliers(outliers) && a.fits_lens(lens.as_deref()) && self.cached_source_stands_in(a, p, wanted.as_ref()))
+    }
+
+    /// Where the White Balance Selector reads photo `p` from, at preview level: the preview source in
+    /// memory, else one fitted from a full-size source in memory (not with a denoised picture, which it
+    /// would lose), else as [`Self::source_ref`] loads it.
+    pub(super) fn wb_source_ref(&mut self, p: &Photo) -> SourceRef {
+        if self.standing_source(p, SourceLevel::Preview).is_none()
+            && self.denoise.spec(p.id).is_none()
+            && let Some(full) = self.standing_source(p, SourceLevel::Full)
+        {
+            return SourceRef::Fit { from: Box::new(full), max_edge: SourceLevel::Preview.max_edge() };
+        }
+        self.source_ref(p, SourceLevel::Preview)
     }
 
     /// How to load photo `p` at `level`: from the cache when its source is there, else from its file (with its denoised
