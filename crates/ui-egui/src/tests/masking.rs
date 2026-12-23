@@ -3413,11 +3413,11 @@ fn a_fast_brush_stroke_shows_without_gaps_before_the_button_is_released() {
     let held = h.paint();
     let [r0, g0, b0] = h.app.ui.mask_overlay_color.map(|v| v as f32);
     let op = h.app.ui.mask_overlay_opacity / 100.0;
-    // along the centreline between the samples (away from the cursor ring at the last one), the
-    // overlay colour at full coverage over the photo
+    // along the centreline between the samples (away from the cursor ring and its halo at the last
+    // one), the overlay colour at full coverage over the photo
     let mut gaps = vec![];
     for i in 1..=74 {
-        let x = a.0 + (c.0 - a.0) * i as f32 / 80.0;
+        let x = a.0 + (c.0 - a.0) * i as f32 / 81.0;
         let p = px(&photo, x, a.1);
         let want = [p[0] + (r0 - p[0]) * op, p[1] + (g0 - p[1]) * op, p[2] + (b0 - p[2]) * op];
         let got = px(&held, x, a.1);
@@ -3500,7 +3500,7 @@ fn stroke_centreline(h: &Headless, y: f32) -> Vec<[f32; 3]> {
     let ppp = h.pixels_per_point;
     (1..=74)
         .map(|i| {
-            let x = 0.17 + (0.85 - 0.17) * i as f32 / 80.0;
+            let x = 0.17 + (0.85 - 0.17) * i as f32 / 81.0;
             let (sx, sy) = (((img.left() + x * img.width()) * ppp) as usize, ((img.top() + y * img.height()) * ppp) as usize);
             let c = im.pixels[sy * im.size[0] + sx];
             [c.r() as f32, c.g() as f32, c.b() as f32]
