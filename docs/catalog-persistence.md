@@ -97,15 +97,18 @@ copies of the files beside the library, byte for byte:
   back after a failed write to determine whether the upgrade was written. In both cases the error names the kept
   damaged log and its matching snapshot if one was kept. Appending to the damaged log would put new changes after
   the damage, where the next open would miss them.
-- Windows needs reliable file identities and hard-link support to create recovery files. When retrying with a matching
-  damaged log already kept, LightCraft needs write access to flush that copy. It leaves the bytes unchanged. Before
-  retrying, check the file's permissions if access is denied, and close any program blocking access to it.
+- Windows needs reliable file identities to create recovery files. On volumes without hard links (FAT32, exFAT), the
+  app creates the kept file under its final name exclusively and copies the bytes into it, then syncs it and reads it
+  back. When retrying with a matching damaged log already kept, LightCraft needs write access to flush that copy. It
+  leaves the bytes unchanged. Before retrying, check the file's permissions if access is denied, and close any program
+  blocking access to it.
 - If the desktop app can't safely keep recovery files on the current volume, close LightCraft and copy the entire
   library folder to a local NTFS drive on Windows. On Linux, Android and Apple platforms, use storage with reliable
-  file identities and support for hard links or exclusive rename. All other desktop platforms require reliable file
-  identities and hard-link support. Keep the original library and retry by opening the copy.
+  file identities. All other desktop platforms require reliable file identities. Keep the original library and retry
+  by opening the copy. A kept file is never replaced, and a name left by an interrupted write is never reused.
 - When keeping a damaged log, the desktop app uses a hidden `.lightcraft-<pid>-<counter>.tmp` staging file. An exclusive
-  rename consumes it. Where the app uses a hard link, the staging name remains a second name for the kept log. A failed
+  rename consumes it. Where the app uses a hard link or the exclusive create described above, the staging name remains
+  a second file holding the same bytes. A failed
   or interrupted attempt can also leave a staging file, which may be incomplete. LightCraft leaves these names alone
   because an entry at a staging name may have been replaced. With LightCraft closed and the original or reported
   recovery files secured, move any leftover staging files aside without editing them.

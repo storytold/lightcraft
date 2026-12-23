@@ -327,10 +327,12 @@ pub(crate) fn write_new_with(
     if read != n || read_back.checksum.finalize() != checksum {
         return Err(io::Error::other("the written file reads back different (failing drive or connection?)"));
     }
-    publish_catalog_recovery(folder, &tmp, &file, path, || {})?;
+    // After a rename or a hard link the name holds the staged file itself; after the in-place
+    // fallback it holds a file of its own, which is checked through the handle that created it.
+    let created = publish_catalog_recovery(folder, &tmp, &file, path, || {})?;
     after_publish(&tmp);
     folder.check()?;
-    crate::store::check_held_file(path, &file, "the published catalog recovery file was replaced")?;
+    crate::store::check_held_file(path, created.as_ref().unwrap_or(&file), "the published catalog recovery file was replaced")?;
     Ok(n)
 }
 
@@ -339,19 +341,75 @@ fn check_recovery_stage(folder: &crate::OpenedFolder, tmp: &Path, file: &File) -
     crate::store::check_held_file(tmp, file, "the recovery staging file was replaced")
 }
 
-fn publish_catalog_recovery(folder: &crate::OpenedFolder, tmp: &Path, file: &File, path: &Path, before_publish: impl FnOnce()) -> io::Result<()> {
+/// Give the staged file `file` (at `tmp`) the name `path` without replacing an entry: a no-replace
+/// rename, else a hard link, else (FAT/exFAT and other volumes with neither) an exclusive create of
+/// `path` that the staged bytes are copied into ([`publish_catalog_recovery_in_place`]). Returns
+/// the handle of the file created in place, or `None` when `path` names the staged file itself.
+fn publish_catalog_recovery(
+    folder: &crate::OpenedFolder,
+    tmp: &Path,
+    file: &File,
+    path: &Path,
+    before_publish: impl FnOnce(),
+) -> io::Result<Option<File>> {
     check_recovery_stage(folder, tmp, file)?;
     before_publish();
     match rename_recovery_no_replace(tmp, path) {
+        Ok(()) => Ok(None),
         Err(e) if e.kind() == io::ErrorKind::Unsupported => {
             check_recovery_stage(folder, tmp, file)?;
             match fs::hard_link(tmp, path) {
-                Err(link_error) if recovery_hard_link_unsupported(&link_error) => Err(e),
-                result => result,
+                Ok(()) => Ok(None),
+                Err(link_error) if recovery_hard_link_unsupported(&link_error) => {
+                    check_recovery_stage(folder, tmp, file)?;
+                    publish_catalog_recovery_in_place(folder, file, path).map(Some)
+                }
+                Err(link_error) => Err(link_error),
             }
         }
-        result => result,
+        Err(e) => Err(e),
     }
+}
+
+/// Create `path` exclusively (`AlreadyExists` when it is taken; nothing is replaced), copy the
+/// complete staged file `staged` into it, sync it and read it back. A crash part-way leaves a file
+/// shorter than the kept bytes, which a reader takes for another copy and skips, never for this
+/// one. A failure removes the partly written file through the handle that created it, never by a
+/// name that may have been reused. Returns that handle so the caller can check the name against it.
+fn publish_catalog_recovery_in_place(folder: &crate::OpenedFolder, staged: &File, path: &Path) -> io::Result<File> {
+    use std::io::{Read, Seek};
+
+    folder.check()?;
+    let mut out = OpenOptions::new().read(true).write(true).create_new(true).open(path)?;
+    let copied = (|| {
+        let mut source = staged;
+        source.rewind()?;
+        let (n, checksum) = {
+            let mut written = ChecksumWriter::new(io::BufWriter::new(&mut out));
+            let n = io::copy(&mut source, &mut written)?;
+            written.flush()?;
+            (n, written.checksum.finalize())
+        };
+        if n != staged.metadata()?.len() {
+            return Err(io::Error::other("the staged catalog recovery file changed while it was copied"));
+        }
+        sync_file(&out)?;
+        out.rewind()?;
+        let mut read_back = ChecksumWriter::new(io::sink());
+        let read = io::copy(&mut (&out).take(n.saturating_add(1)), &mut read_back)?;
+        if read != n || read_back.checksum.finalize() != checksum {
+            return Err(io::Error::other("the written file reads back different (failing drive or connection?)"));
+        }
+        Ok(())
+    })();
+    if let Err(e) = copied {
+        return match discard_by_handle(path, &out) {
+            Ok(()) => Err(e),
+            Err(d) => Err(io::Error::other(format!("{e}; could not remove the partly written {} ({d})", path.display()))),
+        };
+    }
+    sync_dir(parent_of(path));
+    Ok(out)
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
@@ -1240,6 +1298,28 @@ mod tests {
         fs::remove_file(&dest).unwrap();
         publish_catalog_recovery(&folder, &tmp, &file, &dest, || {}).unwrap();
         assert!(!tmp.exists());
+        assert_eq!(fs::read(&dest).unwrap(), b"damaged log");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn in_place_catalog_publication_copies_the_staged_bytes_and_never_replaces() {
+        let dir = temp("catalog-in-place");
+        let folder = crate::OpenedFolder::at(&dir).unwrap();
+        let dest = dir.join("catalog.log.damaged");
+        let (tmp, mut staged) = create_temp(&dest, false).unwrap();
+        staged.write_all(b"damaged log").unwrap();
+
+        let created = publish_catalog_recovery_in_place(&folder, &staged, &dest).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"damaged log");
+        crate::store::check_held_file(&dest, &created, "replaced").unwrap();
+        // the staged file is untouched and is not the published one
+        assert_eq!(fs::read(&tmp).unwrap(), b"damaged log");
+        assert!(crate::store::check_held_file(&dest, &staged, "replaced").is_err());
+
+        // a taken name is refused and keeps its bytes
+        let error = publish_catalog_recovery_in_place(&folder, &staged, &dest).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(&dest).unwrap(), b"damaged log");
         fs::remove_dir_all(dir).unwrap();
     }
