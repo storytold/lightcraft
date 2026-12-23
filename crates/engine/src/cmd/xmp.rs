@@ -1,6 +1,5 @@
 //! XMP sidecar commands: save/read metadata to/from files, sidecar preferences.
 
-use lightcraft_catalog::Op;
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, cmd, has_selection};
@@ -51,7 +50,7 @@ fn read(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     if !ops.is_empty() {
-        s.commit_keeping_wb("Read Metadata from File", Op::Batch { ops })?;
+        s.commit_sidecar_read("Read Metadata from File", ops)?;
         // Don't auto-write the sidecars just read: that would add our `lc:settings` to one that had
         // only another app's `crs:` settings, and later reads prefer `lc:settings`, so that app's
         // next edits would be ignored (issue #934). The next edit, or Save Metadata, writes them.
@@ -109,7 +108,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Save Metadata to File",
                 ["Photo", "Metadata"],
                 Some("Cmd+S"),
-                "{ids?} — writes each photo's XMP sidecar (metadata + develop settings) next to the original, merged into an existing one (other apps' data kept; an unreadable one is backed up first) → {written: [path], merged: [path], backups: [{path, backup}], failed, facesNotWritten: [{id, path, error}] (written without the photo's face regions and names, its file's orientation unreadable; the sidecar's are kept)}",
+                "{ids?} — writes each photo's XMP sidecar (metadata + develop settings) next to the original, merged into an existing one (other apps' data kept; an unreadable one is backed up first) → {written: [path], merged: [path], backups: [{path, backup}], failed, facesNotWritten: [{id, path, error}] (written without the photo's face regions and names, for the reason given; the sidecar's are kept)}",
                 has_selection,
                 save
             )

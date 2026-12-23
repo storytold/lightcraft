@@ -245,6 +245,14 @@ pub struct Meta {
     /// so older catalogs read unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_orientation: Option<lightcraft_meta::Orientation>,
+    /// The regions a sidecar would have been written with before the first edit of them here that the photo's sidecar
+    /// doesn't have yet. A save tells by it which of the file's regions were changed or removed here, and which
+    /// another application added (`lightcraft_engine::sidecar`). `None` when none were edited here since the sidecar
+    /// was last read or written. Kept by the engine (`Session::settle_regions`), not by an edit, and not undone with one.
+    /// Left out of the catalog JSON when there is none; a build that doesn't know it drops it, and a save then keeps
+    /// the file's regions it can't account for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regions_before_edit: Option<Vec<lightcraft_meta::Region>>,
     /// In-camera Fujifilm film settings, learned when the file was imported or reloaded.
     /// Not written to XMP. Left out of the catalog JSON when the file had none, so older
     /// catalogs read unchanged.

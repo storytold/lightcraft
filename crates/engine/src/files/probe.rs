@@ -58,6 +58,7 @@ pub(super) fn meta_of(m: &lightcraft_meta::Metadata) -> (Meta, Option<String>) {
         focus: m.focus.clone(),
         // (the import keeps `ProbeInfo::upright_by`)
         file_orientation: None,
+        regions_before_edit: None,
         // The probe already parsed the MakerNote; Info must not reopen the file.
         fuji_recipe: m.fuji_recipe.clone(),
         fuji_recipe_known: true,

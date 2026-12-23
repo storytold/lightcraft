@@ -31,5 +31,16 @@ fn photos_whose_metadata_cannot_be_saved_are_counted_with_the_first_reason() {
     let saved = app.run("photo.saveMetadataToFile", json!({"ids": [3]})).unwrap();
     assert_eq!(saved["failed"], json!([]), "{saved}");
     assert!(app.ui.metadata_failed_toast.is_none(), "{:?}", app.ui.metadata_failed_toast);
+
+    // a photo saved without its faces is told too (its file isn't an image, so which way up it is stored can't be read)
+    let mut meta = app.session.catalog.photo(PhotoId(3)).unwrap().meta.clone();
+    let rect = lightcraft_meta::Rect { x0: 0.1, y0: 0.1, x1: 0.3, y1: 0.3 };
+    meta.regions = vec![lightcraft_meta::Region { rect, kind: lightcraft_meta::RegionKind::Face, name: Some("Ann".into()), description: None }];
+    app.session.catalog.apply(Op::SetMeta { id: PhotoId(3), meta: Box::new(meta) }).unwrap();
+    let saved = app.run("photo.saveMetadataToFile", json!({"ids": [3]})).unwrap();
+    assert_eq!((saved["failed"].as_array().map(Vec::len), saved["written"].as_array().map(Vec::len)), (Some(0), Some(1)), "{saved}");
+    let reason = saved["facesNotWritten"][0]["error"].as_str().unwrap();
+    let toast = crate::panels::shown_toast(&app.ui, app.tick_now()).map(|t| t.0).unwrap_or_default();
+    assert!(toast.contains("faces of 1 photo") && toast.contains(reason), "{toast:?} / {saved}");
     let _ = std::fs::remove_dir_all(&dir);
 }

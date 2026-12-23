@@ -114,6 +114,9 @@ pub struct SyncInput {
     luts: Arc<[crate::cmd::lut_profiles::LutProfile]>,
     /// [`Session::detector_region_edits`] of the folder's photos when the scan began.
     detector_edits: HashMap<PhotoId, u64>,
+    /// The photos with an automatic sidecar write waiting ([`Session::unsaved_sidecars`]): the library is ahead of their
+    /// sidecars, so those aren't offered as news.
+    waiting: std::collections::BTreeSet<PhotoId>,
 }
 
 /// What changed in a folder since it came into the library.
@@ -234,7 +237,18 @@ impl SyncInput {
         let labels = scan.library();
         let detector_edits = ids.iter().filter_map(|id| s.detector_region_edits.get(id).map(|n| (*id, *n))).collect();
         let luts = s.lut_profiles.clone().into();
-        Ok(SyncInput { folder: path.to_string(), scan, ids, naming: s.xmp.naming, region_frame: s.xmp.region_frame, labels, luts, detector_edits })
+        let waiting = s.unsaved_sidecars.clone();
+        Ok(SyncInput {
+            folder: path.to_string(),
+            scan,
+            ids,
+            naming: s.xmp.naming,
+            region_frame: s.xmp.region_frame,
+            labels,
+            luts,
+            detector_edits,
+            waiting,
+        })
     }
 }
 
@@ -250,7 +264,7 @@ pub fn scan_with(input: SyncInput, progress: &SyncProgress) -> FolderChanges {
 
 /// Like [`scan_with`], with an explicit choice of checks for known photos.
 pub fn scan_with_mode(input: SyncInput, progress: &SyncProgress, mode: SyncMode) -> FolderChanges {
-    let SyncInput { folder, scan, ids, naming, region_frame, labels, luts, detector_edits } = input;
+    let SyncInput { folder, scan, ids, naming, region_frame, labels, luts, detector_edits, waiting } = input;
     let seen: Vec<Arc<Photo>> = ids.iter().filter_map(|id| labels.photo(*id)).map(Arc::clone).collect();
     if !cfg!(target_arch = "wasm32") && !Path::new(&folder).is_dir() {
         progress.listed.store(true, std::sync::atomic::Ordering::Release);
@@ -268,7 +282,7 @@ pub fn scan_with_mode(input: SyncInput, progress: &SyncProgress, mode: SyncMode)
     // (how many photos there are to check is known before the walk; while the walk runs, the
     // folders and files it listed tell how far it is)
     progress.to_check.store(photos.len(), std::sync::atomic::Ordering::Relaxed);
-    let mut listing = Listing { mode, ..Default::default() };
+    let mut listing = Listing { mode, waiting, ..Default::default() };
     let known = (mode == SyncMode::Fast).then(|| seen.iter().filter_map(|p| p.library_file().map(Path::new)).collect());
     let (files, _) = crate::import::expand_noting(
         std::slice::from_ref(&folder),
@@ -359,6 +373,8 @@ fn same_for_sync(a: &Arc<Photo>, b: &Arc<Photo>) -> bool {
     let meta = |p: &Photo| {
         let mut meta = p.meta.clone();
         meta.regions.retain(|r| !crate::cmd::face_detect::detector_made(r));
+        // (bookkeeping a save clears)
+        meta.regions_before_edit = None;
         meta
     };
     (&a.source, a.deleted, a.local, a.copy_of, &a.content_hash, a.file_size, a.rating, a.flag, a.label, &a.captured, &a.edited, &a.develop)
@@ -462,6 +478,8 @@ enum Check {
 pub(crate) struct Listing {
     mode: SyncMode,
     folders: HashMap<PathBuf, Listed>,
+    /// [`SyncInput::waiting`].
+    waiting: std::collections::BTreeSet<PhotoId>,
     /// How often the disk was asked after all (for the tests, and the log).
     pub(crate) asked: std::sync::atomic::AtomicUsize,
 }
@@ -600,7 +618,7 @@ fn check_photo(p: &Photo, naming: SidecarLookup, library: Library<'_>, listing: 
     let file = Path::new(path);
     if !listing.or_ask(listing.exists(file), || file.exists()) {
         Check::Missing
-    } else if p.copy_of.is_some() {
+    } else if p.copy_of.is_some() || listing.waiting.contains(&p.id) {
         Check::Nothing
     } else if listing.mode == SyncMode::Fast {
         // Unlike the original, a sidecar absent from an incomplete listing
@@ -1004,7 +1022,7 @@ impl SyncCommit {
                 }
                 let n = ops.len();
                 if n > 0 {
-                    match s.commit_keeping_wb("Read Metadata from File", Op::Batch { ops }) {
+                    match s.commit_sidecar_read("Read Metadata from File", ops) {
                         Ok(()) => {
                             for id in noted {
                                 s.note_kept_own_profile(id);

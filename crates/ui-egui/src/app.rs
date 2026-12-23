@@ -1500,19 +1500,29 @@ pub(crate) fn detect_summary(v: &Value) -> String {
 }
 
 /// The error toast of a Read Metadata from File or Save Metadata to File (`id`) whose result names photos it couldn't
-/// read or write (`None` when it did them all): how many, and the first one's reason. It shows on its own line
+/// read or write, or whose faces it left out of the file (`None` when it did them all): how many, and the first one's reason. It shows on its own line
 /// ([`crate::state::UiState::metadata_failed_toast`]), so a mixed result keeps the profile notice
 /// [`LightcraftApp::toast_kept_notices`] gave for the same read beside it.
 pub(crate) fn metadata_file_failures(id: &str, v: &Value) -> Option<String> {
-    let failed = v["failed"].as_array()?;
-    let reason = failed.first()?["error"].as_str().unwrap_or_default();
-    let n = failed.len();
-    let s = i18n::plural_s(n);
-    Some(if id == "photo.saveMetadataToFile" {
-        i18n::tr_format!("Couldn't save metadata for {n} photo{}: {reason}", s, n = n, reason = reason)
-    } else {
-        i18n::tr_format!("Couldn't read metadata for {n} photo{}: {reason}", s, n = n, reason = reason)
-    })
+    let listed = |key: &str| {
+        let photos = v[key].as_array()?;
+        Some((photos.len(), photos.first()?["error"].as_str().unwrap_or_default()))
+    };
+    let failed = listed("failed").map(|(n, reason)| {
+        let s = i18n::plural_s(n);
+        if id == "photo.saveMetadataToFile" {
+            i18n::tr_format!("Couldn't save metadata for {n} photo{}: {reason}", s, n = n, reason = reason)
+        } else {
+            i18n::tr_format!("Couldn't read metadata for {n} photo{}: {reason}", s, n = n, reason = reason)
+        }
+    });
+    // (saved, but for their faces)
+    let faces = listed("facesNotWritten")
+        .map(|(n, reason)| i18n::tr_format!("Couldn't save the faces of {n} photo{}: {reason}", i18n::plural_s(n), n = n, reason = reason));
+    match (failed, faces) {
+        (Some(failed), Some(faces)) => Some(format!("{failed} {faces}")),
+        (failed, faces) => failed.or(faces),
+    }
 }
 
 /// What to say when a SAM 3 download ended while its dialog was closed: the text, and whether it is

@@ -464,20 +464,9 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profi
         // the detector's unnamed boxes are never written to the file (`file_regions`): reading it keeps them
         let detected: Vec<lightcraft_meta::Region> =
             m.regions.iter().filter(|r| r.name.as_deref().is_none_or(|n| n.trim().is_empty()) && is_detected(r)).cloned().collect();
-        m.regions = r.clone();
-        // (the photo's size is the upright one)
-        if let Some(o) = sc.orientation {
-            let stored = if o.swaps_axes() { (p.height, p.width) } else { (p.width, p.height) };
-            let frame = if sc.stored_regions { lightcraft_meta::RegionFrame::Stored } else { lightcraft_meta::RegionFrame::Detect };
-            lightcraft_meta::upright_regions(&mut m.regions, frame, sc.regions_drawn_on, o, Some(stored));
-        }
-        // …except one on a face the file has a box for (named in another library, say): the file's box stands for it.
-        // "On" is intersection over union ≥ 0.5: their common area is at least half of the area either covers
-        let overlaps = |a: &lightcraft_meta::Rect, b: &lightcraft_meta::Rect| {
-            let common = a.intersect(b).area();
-            let all = a.area() + b.area() - common;
-            all > 0.0 && common / all >= 0.5
-        };
+        m.regions = upright(r.clone(), sc, (p.width, p.height));
+        // …except one on a face the file has a box for (named in another library, say): the file's box stands for it
+        let overlaps = |a: &lightcraft_meta::Rect, b: &lightcraft_meta::Rect| overlap(a, b) >= SAME_PLACE;
         let kept: Vec<lightcraft_meta::Region> = detected
             .into_iter()
             .filter(|d| !m.regions.iter().any(|f| f.kind == lightcraft_meta::RegionKind::Face && overlaps(&d.rect, &f.rect)))
@@ -489,6 +478,27 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profi
     // beside that sidecar's profile reference keeps the reference while the photo still has it ([`ProfileAtSave`])
     p.sidecar_read_profile = (!matches!(sc.develop, Some(DevelopPatch::Full(_)))).then(|| p.develop.profile.id.clone());
     merged
+}
+
+/// `regions`, read from the packet `sc` of a photo of upright size `width` × `height`, on the upright photo.
+fn upright(mut regions: Vec<lightcraft_meta::Region>, sc: &SidecarData, (width, height): (u32, u32)) -> Vec<lightcraft_meta::Region> {
+    if let Some(o) = sc.orientation {
+        let stored = if o.swaps_axes() { (height, width) } else { (width, height) };
+        let frame = if sc.stored_regions { lightcraft_meta::RegionFrame::Stored } else { lightcraft_meta::RegionFrame::Detect };
+        lightcraft_meta::upright_regions(&mut regions, frame, sc.regions_drawn_on, o, Some(stored));
+    }
+    regions
+}
+
+/// Two boxes are on the same face when their [`overlap`] is at least this: what they share is at least half of what
+/// either covers.
+const SAME_PLACE: f64 = 0.5;
+
+/// The intersection over union of two boxes, 0 to 1.
+fn overlap(a: &lightcraft_meta::Rect, b: &lightcraft_meta::Rect) -> f64 {
+    let common = a.intersect(b).area();
+    let all = a.area() + b.area() - common;
+    if all > 0.0 { common / all } else { 0.0 }
 }
 
 /// The develop half of [`merge_into`].
@@ -1206,6 +1216,84 @@ pub(crate) fn with_writing_orientation<'a>(p: &'a Photo, original: &str) -> Opti
     Some(std::borrow::Cow::Owned(q))
 }
 
+/// A region's name, lower-cased, `None` for one without.
+fn name_key(r: &lightcraft_meta::Region) -> Option<String> {
+    r.name.as_deref().map(|n| n.trim().to_lowercase()).filter(|n| !n.is_empty())
+}
+
+/// For each region of `file`, the one of `known` that is the same face (or pet…): of its kind and on the same place
+/// ([`SAME_PLACE`]), else, among those left over, of its kind and with its name (a box moved). Each is used once.
+fn paired(file: &[lightcraft_meta::Region], known: &[lightcraft_meta::Region]) -> Vec<Option<usize>> {
+    let mut free = vec![true; known.len()];
+    let mut pairs = vec![None; file.len()];
+    for by_place in [true, false] {
+        for (f, pair) in file.iter().zip(&mut pairs).filter(|(_, pair)| pair.is_none()) {
+            let candidates = known.iter().enumerate().filter(|(j, k)| k.kind == f.kind && free.get(*j) == Some(&true));
+            *pair = if by_place {
+                candidates
+                    .map(|(j, k)| (j, overlap(&f.rect, &k.rect)))
+                    .filter(|(_, o)| *o >= SAME_PLACE)
+                    .max_by(|a, b| a.1.total_cmp(&b.1))
+                    .map(|(j, _)| j)
+            } else {
+                let name = name_key(f);
+                candidates.filter(|(_, k)| name.is_some() && name_key(k) == name).map(|(j, _)| j).next()
+            };
+            if let Some(slot) = pair.and_then(|j| free.get_mut(j)) {
+                *slot = false;
+            }
+        }
+    }
+    pairs
+}
+
+/// The regions a save writes for `p` over a sidecar that has `file` (on the upright photo): the photo's, with what
+/// another application did to the file's list since LightCraft last read or wrote it. What was done here is told by
+/// the regions the photo had before ([`lightcraft_catalog::Meta::regions_before_edit`]):
+/// - a region only the file has was added there, and is kept, unless the photo had it before: then it was removed here;
+/// - one that differs is the file's when it wasn't edited here, and the photo's when it was. A name is never given up
+///   for a missing one, except one that was cleared here.
+fn regions_to_write(p: &Photo, file: &[lightcraft_meta::Region]) -> Vec<lightcraft_meta::Region> {
+    let own: Vec<lightcraft_meta::Region> = file_regions(p).into_iter().cloned().collect();
+    let before = p.meta.regions_before_edit.as_deref();
+    let was = paired(file, before.unwrap_or_default());
+    let mut out = own.clone();
+    for ((f, now), was) in file.iter().zip(paired(file, &own)).zip(was) {
+        let was = was.and_then(|j| before.and_then(|b| b.get(j)));
+        let Some((ours, slot)) = now.and_then(|j| own.get(j).zip(out.get_mut(j))) else {
+            if was.is_none() {
+                out.push(f.clone());
+            }
+            continue;
+        };
+        let edited = before.is_some_and(|b| !b.contains(ours));
+        if edited {
+            if name_key(ours).is_none() && was.is_none_or(|w| name_key(w).is_none()) {
+                slot.name.clone_from(&f.name);
+            }
+        } else if name_key(f).is_some() || name_key(ours).is_none() {
+            *slot = f.clone();
+        }
+    }
+    out
+}
+
+/// Whether `a` and `b` are the same regions as a sidecar carries them (its boxes have six decimals), in any order.
+fn same_regions(a: &[lightcraft_meta::Region], b: &[lightcraft_meta::Region]) -> bool {
+    let near = |x: f64, y: f64| (x - y).abs() < 1e-5;
+    let same = |a: &lightcraft_meta::Region, b: &lightcraft_meta::Region| {
+        let (r, s) = (a.rect, b.rect);
+        let name = |r: &lightcraft_meta::Region| r.name.as_deref().and_then(written_name);
+        name(a) == name(b) && near(r.x0, s.x0) && near(r.y0, s.y0) && near(r.x1, s.x1) && near(r.y1, s.y1)
+    };
+    a.len() == b.len() && a.iter().zip(paired(a, b)).all(|(r, j)| j.and_then(|j| b.get(j)).is_some_and(|s| same(r, s)))
+}
+
+/// Why a save left the sidecar's faces as they were ([`SidecarSaved::faces_left`]).
+const ORIENTATION_UNREAD: &str =
+    "the file's orientation can't be read, so its face regions and names were not written; the sidecar's are left as they are";
+const LIST_KEPT: &str = "the sidecar's face regions can't be combined with the photo's, so the photo's face regions and names were not written; the sidecar's are left as they are";
+
 /// [`Fresh`] for a save of `p`'s sidecar next to its file at `original` ([`with_writing_orientation`]).
 fn packets_for_save(p: &Photo, cat: &lightcraft_catalog::Catalog, original: &str) -> Fresh {
     match with_writing_orientation(p, original) {
@@ -1375,19 +1463,21 @@ fn people_block(names: &[String]) -> String {
 /// - `Iptc4xmpExt:PersonInImage`: the names on the photo's faces, plus the names in the file's list that are not the
 ///   name of a face region in the file (typed in another application). A name that belonged to one of the file's
 ///   faces goes with it, so clearing a face's name clears it from the list too.
-/// - `mwg-rs:Regions`: when the photo has no regions to write but the file has regions LightCraft can read, they were
-///   removed here (every region in the file is read into the catalog), and an empty list says so: a missing list says
+/// - `mwg-rs:Regions`: when the packet has no regions but the file has regions LightCraft can read, they were removed
+///   here (the save has put those another application added in the packet: [`regions_to_write`]), and an empty list says so: a missing list says
 ///   nothing to a reader, so another library that read them would keep them. The detector's unnamed boxes are never
 ///   written, so a photo left with only those counts as cleared too; reading the file back keeps them ([`merge_into`]).
 ///   A file with no list keeps none, one with an empty list keeps it, and one with a list LightCraft reads nothing
 ///   from keeps it as it is ([`OWNED_IF_STATED`]). Entries of the file's list that LightCraft can't read (boxes in
 ///   pixels with no size, say) are kept whenever the list is written ([`unreadable_regions`]); if they can't be singled
 ///   out, the file's list is left as it is.
-fn fit_to_old(old: &str, fresh: Fresh) -> String {
+///
+/// Returned with whether the file's region list was left as it is although the packet had one of its own to say.
+fn fit_to_old(old: &str, fresh: Fresh) -> (String, bool) {
     let old = old.strip_prefix('\u{feff}').unwrap_or(old);
     // (a file that isn't XMP can't be merged either: `sidecar_contents` handles it)
     let Ok(data) = lightcraft_meta::parse_xmp(old) else {
-        return fresh.packet;
+        return (fresh.packet, fresh.keep_faces);
     };
     // the file's list as it is: kept whole when the file's region list is (below), so the two still name the same people
     let listed: Vec<String> = data
@@ -1397,7 +1487,7 @@ fn fit_to_old(old: &str, fresh: Fresh) -> String {
         .unwrap_or_default();
     // the photo's faces can't be written: the file's stay as they are, and the names with them
     if fresh.keep_faces {
-        return into_description(fresh.packet, &people_block(&listed));
+        return (into_description(fresh.packet, &people_block(&listed)), true);
     }
     // its regions; if they can't be read, every name in its list is kept as typed in elsewhere
     let regions = parse_sidecar(old, crate::crs::Target::Rendered).ok().and_then(|sc| sc.regions);
@@ -1492,9 +1582,9 @@ fn fit_to_old(old: &str, fresh: Fresh) -> String {
     let opts = roxmltree::ParsingOptions { allow_dtd: false, nodes_limit: 1 << 20, ..Default::default() };
     if roxmltree::Document::parse_with_options(&fitted, opts).is_err() || lightcraft_meta::parse_xmp(&fitted).is_err() {
         log::warn!("a face region list couldn't be written with the file's own entries; the file's list was left as it is");
-        return into_description(cut(fresh, REGIONS_OPEN, REGIONS_CLOSE), &people_block(&listed));
+        return (into_description(cut(fresh, REGIONS_OPEN, REGIONS_CLOSE), &people_block(&listed)), true);
     }
-    fitted
+    (fitted, keep_old)
 }
 
 /// A list's `AppliedToDimensions` as numbers, `None` when either isn't one.
@@ -1603,6 +1693,21 @@ fn unreadable_regions(old: &str, data: &lightcraft_meta::XmpData, readable: usiz
     Some(carried)
 }
 
+/// The attribute names in a start tag (`xmlns` ones too, which the XML reader doesn't list as attributes), whatever
+/// whitespace stands around their `=`. What is inside a value is not looked at.
+fn attribute_names(start_tag: &str) -> Vec<&str> {
+    let mut names = Vec::new();
+    let mut rest = start_tag;
+    while let Some(at) = rest.find(['"', '\'']) {
+        let (head, tail) = rest.split_at(at);
+        names.extend(head.trim_end().strip_suffix('=').and_then(|h| h.split_whitespace().next_back()));
+        let mut quoted = tail.chars();
+        let Some(quote) = quoted.next() else { break };
+        rest = quoted.as_str().split_once(quote).map_or("", |(_, after)| after);
+    }
+    names
+}
+
 /// The text of the element `node` of `doc`, with the namespaces its names use (and it doesn't declare itself) declared
 /// on it, so it can stand in another packet. `None` if its text can't be taken out.
 fn with_namespaces(doc: &str, node: &roxmltree::Node) -> Option<String> {
@@ -1629,10 +1734,11 @@ fn with_namespaces(doc: &str, node: &roxmltree::Node) -> Option<String> {
             }
         }
     }
+    let own = attribute_names(start_tag);
     let mut decls = String::new();
     for (prefix, uri) in used.iter().filter(|(p, _)| p.as_str() != "xml" && p.as_str() != "xmlns") {
         let attr = if prefix.is_empty() { "xmlns".to_string() } else { format!("xmlns:{prefix}") };
-        if start_tag.contains(&format!(" {attr}=")) || start_tag.contains(&format!("\n{attr}=")) || start_tag.contains(&format!("\t{attr}=")) {
+        if own.contains(&attr.as_str()) {
             continue;
         }
         decls.push_str(&format!(" {attr}=\"{}\"", uri.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;")));
@@ -1838,22 +1944,21 @@ pub struct SidecarSaved {
     pub merged: bool,
     /// An existing sidecar that couldn't be read as XMP was copied here before being replaced.
     pub backup: Option<PathBuf>,
-    /// The photo's face regions and names weren't written, because its file's orientation can't be read (a photo
-    /// catalogued before it was kept: [`with_writing_orientation`]); the sidecar's are left as they are.
-    pub faces_left: bool,
+    /// Why the photo's face regions and names weren't written, and the sidecar's are left as they are: its file's
+    /// orientation can't be read (a photo catalogued before it was kept: [`with_writing_orientation`]), or the
+    /// sidecar's list can't be written again without losing entries LightCraft can't read ([`fit_to_old`]).
+    pub faces_left: Option<&'static str>,
 }
 
 impl SidecarSaved {
     /// The `facesNotWritten` entry of a save command's result for photo `id`, when its faces weren't written.
     pub(crate) fn faces_not_written(&self, id: PhotoId) -> Option<Value> {
-        self.faces_left.then(|| {
-            serde_json::json!({"id": id.0, "path": self.path.display().to_string(), "error": "the file's orientation can't be read, so its face regions and names were not written; the sidecar's are left as they are"})
-        })
+        self.faces_left.map(|why| serde_json::json!({"id": id.0, "path": self.path.display().to_string(), "error": why}))
     }
 }
 
 /// The new contents for the sidecar at `path`: `fresh` merged into the existing file, if any.
-/// Returns (contents, merged, backup).
+/// Returns (contents, merged, backup, whether the file's face regions were left as they are: [`fit_to_old`]).
 ///
 /// `profile`: what the save knows of the photo's profile, which decides whether the existing profile reference is
 /// replaced ([`ProfileAtSave`]).
@@ -1864,16 +1969,16 @@ fn sidecar_contents(
     gps_owned: bool,
     captured_owned: bool,
     profile: &ProfileAtSave,
-) -> std::io::Result<(String, bool, Option<PathBuf>)> {
+) -> std::io::Result<(String, bool, Option<PathBuf>, bool)> {
     let fresh: Fresh = fresh.into();
     let bytes = match crate::read_file::read_regular(path, SIDECAR_READ_MAX) {
         Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((fresh.packet, false, None)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((fresh.packet, false, None, fresh.keep_faces)),
         // can't see what is there: never overwrite it blindly
         Err(e) => return Err(e),
     };
     if bytes.iter().all(u8::is_ascii_whitespace) {
-        return Ok((fresh.packet, false, None));
+        return Ok((fresh.packet, false, None, fresh.keep_faces));
     }
     let mut owned = owned_properties(&fresh.packet, gps_owned, captured_owned);
     let text = std::str::from_utf8(&bytes);
@@ -1882,27 +1987,30 @@ fn sidecar_contents(
     }
     let rules = lightcraft_meta::MergeRules { owned: &owned, owned_if_present: OWNED_IF_STATED };
     let why = match text {
-        Ok(old) => match lightcraft_meta::merge_xmp(old, &fit_to_old(old, fresh.clone()), rules) {
-            Ok(merged) => return Ok((merged, true, None)),
-            // a readable sidecar whose merge fails (e.g. the merged packet exceeds the XMP limits), or one
-            // that is valid but over the parser's complexity limits: fail the save and keep the file
-            // as it is, rather than replace metadata that could be read
-            // (text with no `rdf:RDF` element parses as empty metadata but holds nothing to keep: it is replaced
-            // after a backup, as any sidecar that is not XMP)
-            Err(why)
-                if why == lightcraft_meta::XmpError::TooComplex
-                    || (lightcraft_meta::parse_xmp(old.strip_prefix('\u{feff}').unwrap_or(old)).is_ok()
-                        && !matches!(&why, lightcraft_meta::XmpError::Xml(m) if m.contains("no rdf:RDF element"))) =>
-            {
-                return Err(std::io::Error::other(format!("the sidecar is readable but could not be merged ({why}); it was left unchanged")));
+        Ok(old) => {
+            let (fitted, kept) = fit_to_old(old, fresh.clone());
+            match lightcraft_meta::merge_xmp(old, &fitted, rules) {
+                Ok(merged) => return Ok((merged, true, None, kept)),
+                // a readable sidecar whose merge fails (e.g. the merged packet exceeds the XMP limits), or one
+                // that is valid but over the parser's complexity limits: fail the save and keep the file
+                // as it is, rather than replace metadata that could be read
+                // (text with no `rdf:RDF` element parses as empty metadata but holds nothing to keep: it is replaced
+                // after a backup, as any sidecar that is not XMP)
+                Err(why)
+                    if why == lightcraft_meta::XmpError::TooComplex
+                        || (lightcraft_meta::parse_xmp(old.strip_prefix('\u{feff}').unwrap_or(old)).is_ok()
+                            && !matches!(&why, lightcraft_meta::XmpError::Xml(m) if m.contains("no rdf:RDF element"))) =>
+                {
+                    return Err(std::io::Error::other(format!("the sidecar is readable but could not be merged ({why}); it was left unchanged")));
+                }
+                Err(why) => why.to_string(),
             }
-            Err(why) => why.to_string(),
-        },
+        }
         Err(why) => why.to_string(),
     };
     let b = backup(path, stamp)?;
     log::warn!("{}: not readable as XMP ({why}); kept a copy as {} before replacing it", path.display(), b.display());
-    Ok((fresh.packet, false, Some(b)))
+    Ok((fresh.packet, false, Some(b), fresh.keep_faces))
 }
 
 /// Key of the stem sidecar a file maps to: case-insensitive, and in a Windows path ([`windows_style`]) `\` and `/`
@@ -2475,16 +2583,110 @@ impl Session {
         let profile =
             ProfileAtSave { known: self.profile_reference_known(&p.develop), at_read: p.sidecar_read_profile.as_deref(), luts: &self.lut_profiles };
         let look = crate::profile_refs::sidecar_look(&p.develop, &self.lut_profiles);
-        let fresh = packets_for_save(p, &self.catalog, file_path(p).unwrap_or_default()).with_look(look.as_ref());
-        let faces_left = fresh.keep_faces;
-        let (data, merged, backup) = sidecar_contents(&path, fresh, &(self.clock)(), gps_owned, captured_owned, &profile).map_err(err)?;
-        write_atomic(&path, data.as_bytes()).map_err(err)?;
+        let original = file_path(p).unwrap_or_default();
+        let old = crate::read_file::read_regular(&path, SIDECAR_READ_MAX).ok();
+        let in_file = old.as_deref().and_then(|b| std::str::from_utf8(b).ok()).and_then(|t| self.regions_in(t, p, original));
+        // what the photo has to say of its regions: any it has, or that it has none any more
+        let to_say = !file_regions(p).is_empty() || p.meta.regions_before_edit.is_some();
+        let (fresh, settled) = match in_file {
+            Some((regions, listed)) if !regions.is_empty() => {
+                let mut q = (**p).clone();
+                q.meta.regions = regions_to_write(p, &regions);
+                // the file says it all already: its list stays as it is, with whatever else its entries hold
+                if same_regions(&q.meta.regions, &regions) && face_names(&q).iter().all(|n| listed.contains(n)) {
+                    (Fresh { packet: packet_without_regions(p, &self.catalog), upright: None, keep_faces: true }, true)
+                } else {
+                    (packets_for_save(&q, &self.catalog, original), false)
+                }
+            }
+            _ => (packets_for_save(p, &self.catalog, original), !to_say),
+        };
+        let unread = fresh.keep_faces;
+        let fresh = fresh.with_look(look.as_ref());
+        let (data, merged, backup, kept) = sidecar_contents(&path, fresh, &(self.clock)(), gps_owned, captured_owned, &profile).map_err(err)?;
+        let faces_left = (kept && !settled).then_some(if unread { ORIENTATION_UNREAD } else { LIST_KEPT });
+        let edits_written = faces_left.is_none() && p.meta.regions_before_edit.is_some();
+        // (a waiting write is tried again every few seconds: one with nothing new leaves the file alone)
+        if old.as_deref() != Some(data.as_bytes()) {
+            write_atomic(&path, data.as_bytes()).map_err(err)?;
+        }
+        if edits_written {
+            self.forget_region_edits(&[id]);
+        }
         self.note_sidecar_write(&path, data.as_bytes());
         // our develop settings now stand beside the reference: from here on they say which profile it stood beside
         if read && let Err(e) = self.apply_system(Op::SetSidecarReadProfile { id, profile: None }) {
             log::warn!("{}: the profile read with its sidecar stays recorded: {e}", path.display());
         }
         Ok(SidecarSaved { path, merged, backup, faces_left })
+    }
+
+    /// The regions in the sidecar text `xmp` of photo `p` at `original`, on the upright photo as a read would take them,
+    /// and the names in its `Iptc4xmpExt:PersonInImage`; `None` when it has no list LightCraft can read.
+    fn regions_in(&self, xmp: &str, p: &Photo, original: &str) -> Option<(Vec<lightcraft_meta::Region>, Vec<String>)> {
+        let xmp = xmp.strip_prefix('\u{feff}').unwrap_or(xmp);
+        let sc = parse_sidecar_with(xmp, crate::crs::Target::Rendered, self.xmp.region_frame).ok()?;
+        let sc = sc.with_orientation_known(p.meta.file_orientation, original);
+        let regions = upright(sc.regions.clone()?, &sc, (p.width, p.height));
+        let data = lightcraft_meta::parse_xmp(xmp).ok()?;
+        let people = data.values.get("Iptc4xmpExt:PersonInImage");
+        Some((regions, people.map(|v| v.items().iter().filter_map(|i| i.text()).map(|t| t.trim().to_string()).collect()).unwrap_or_default()))
+    }
+
+    /// After an op that set photos' metadata (an edit, an undo, a redo): keep what each photo's regions were before
+    /// the first edit its sidecar doesn't have yet ([`lightcraft_catalog::Meta::regions_before_edit`]). The op itself
+    /// never decides it: an undo brings back a photo's metadata from before a save, and the file has changed since.
+    pub(crate) fn settle_regions(&mut self) {
+        let mut ops = Vec::new();
+        for was in std::mem::take(&mut self.regions_to_settle) {
+            let Some(now) = self.catalog.photo(was.id) else { continue };
+            let edited = file_regions(&was) != file_regions(now);
+            let before = match &was.meta.regions_before_edit {
+                None if edited => Some(file_regions(&was).into_iter().cloned().collect()),
+                kept => kept.clone(),
+            };
+            if now.meta.regions_before_edit != before {
+                let meta = lightcraft_catalog::Meta { regions_before_edit: before, ..now.meta.clone() };
+                ops.push(Op::SetMeta { id: was.id, meta: Box::new(meta) });
+            }
+        }
+        self.apply_region_bookkeeping(ops);
+    }
+
+    /// The sidecars of `ids` say what the library does of their regions: written, or just read.
+    fn forget_region_edits(&mut self, ids: &[PhotoId]) {
+        let edited = ids.iter().filter_map(|id| self.catalog.photo(*id)).filter(|p| p.meta.regions_before_edit.is_some());
+        let ops = edited
+            .map(|p| Op::SetMeta { id: p.id, meta: Box::new(lightcraft_catalog::Meta { regions_before_edit: None, ..p.meta.clone() }) })
+            .collect();
+        self.apply_region_bookkeeping(ops);
+    }
+
+    /// Bookkeeping, as [`Session::auto_version`]: saved with the library, not an undo step.
+    fn apply_region_bookkeeping(&mut self, ops: Vec<Op>) {
+        if ops.is_empty() {
+            return;
+        }
+        let op = Op::Batch { ops };
+        match self.catalog.apply(op.clone()) {
+            Ok(_) => self.pending_log.push(op),
+            Err(e) => log::warn!("the photos' earlier face regions weren't kept: {e}"),
+        }
+    }
+
+    /// Commit `ops`, reads of photos' sidecars ([`Session::sidecar_op`]), as one undo step. A photo whose regions came
+    /// from its sidecar has none edited here any more.
+    pub(crate) fn commit_sidecar_read(&mut self, label: &str, ops: Vec<Op>) -> Result<()> {
+        let mut ids = Vec::new();
+        ops.iter().for_each(|o| op_photos(o, &mut ids));
+        ids.sort_unstable();
+        ids.dedup();
+        let before: Vec<Arc<Photo>> = ids.iter().filter_map(|id| self.catalog.photo(*id)).cloned().collect();
+        self.commit_keeping_wb(label, Op::Batch { ops })?;
+        let read: Vec<PhotoId> =
+            before.iter().filter(|p| self.catalog.photo(p.id).is_some_and(|now| now.meta.regions != p.meta.regions)).map(|p| p.id).collect();
+        self.forget_region_edits(&read);
+        Ok(())
     }
 
     /// Whether a sidecar save of settings `d` knows what to say of the profile reference (`crs:Look`) beside them: their
@@ -2637,10 +2839,10 @@ impl Session {
         for id in ids {
             if self.catalog.photo(id).is_some_and(|p| file_path(p).is_some() && p.copy_of.is_none()) {
                 match self.save_sidecar_with(id, &owners) {
-                    Ok(r) if !r.faces_left => {
+                    Ok(r) if r.faces_left.is_none() => {
                         self.unsaved_sidecars.remove(&id);
                     }
-                    // the rest was written; the faces wait for the file's orientation, as a write that failed does
+                    // the rest was written; the faces wait until they can be, as a write that failed does
                     Ok(_) => {
                         self.unsaved_sidecars.insert(id);
                     }
@@ -2690,7 +2892,7 @@ impl Session {
         let mut written = 0;
         for id in ready {
             match self.save_sidecar_with(id, &owners) {
-                Ok(r) if !r.faces_left => {
+                Ok(r) if r.faces_left.is_none() => {
                     self.unsaved_sidecars.remove(&id);
                     written += 1;
                 }
@@ -3141,7 +3343,7 @@ mod tests {
         let path = dir.join("a.xmp");
         std::fs::write(&path, "not xml at all").unwrap();
         let fresh = lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata { rating: Some(3), ..Default::default() }, &[("settings", "{}")]);
-        let (data, merged, backup) = super::sidecar_contents(
+        let (data, merged, backup, _) = super::sidecar_contents(
             &path,
             fresh.clone(),
             "t",
@@ -3214,6 +3416,7 @@ mod tests {
     /// The contents of the sidecar at `path` after a save of `fresh` over it.
     fn contents_over(path: &Path, fresh: impl Into<Fresh>) -> std::io::Result<(String, bool, Option<PathBuf>)> {
         sidecar_contents(path, fresh, "now", false, false, &ProfileAtSave { known: true, at_read: None, luts: &[] })
+            .map(|(x, merged, backup, _)| (x, merged, backup))
     }
 
     fn photo() -> Photo {
@@ -3826,8 +4029,14 @@ mod tests {
         // binding `p` again for itself
         let path = scratch("rebound-prefix");
         let old = sidecar_with(&[(0.5, 0.5, 0.2, 0.2, Some("Ann")), (5.0, 5.0, 0.1, 0.1, Some("Off"))], &[])
-            .replace("<mwg-rs:Name>Off</mwg-rs:Name>", "<mwg-rs:Name>Off</mwg-rs:Name><p:a>outer</p:a><p:b xmlns:p=\"urn:inner\">inner</p:b>")
+            .replace(
+                "<mwg-rs:Name>Off</mwg-rs:Name>",
+                "<mwg-rs:Name>Off</mwg-rs:Name><p:a>outer</p:a><p:b xmlns:p=\"urn:inner\">inner</p:b><q:c>own</q:c>",
+            )
             .replace("photomechanic:ColorClass", "xmlns:p=\"urn:outer\" photomechanic:ColorClass");
+        // and one in `q`, which the entry itself binds, with spaces round the `=`
+        let (before, entry) = old.split_at(old.rfind("<rdf:li").unwrap());
+        let old = format!("{before}{}", entry.replacen("<rdf:li", "<rdf:li xmlns:q = 'urn:q'", 1));
         std::fs::write(&path, &old).unwrap();
         let mut p = photo();
         p.meta.regions = vec![region(0.1, 0.1, 0.2, 0.2, lightcraft_meta::RegionKind::Face, Some("New"), None)];
@@ -3835,7 +4044,7 @@ mod tests {
         assert_eq!(entry_names(&x), ["New", "Off"], "{x}");
         let doc = roxmltree::Document::parse(&x).unwrap();
         let ns = |text: &str| doc.descendants().find(|n| n.is_element() && n.text() == Some(text)).and_then(|n| n.tag_name().namespace());
-        assert_eq!((ns("outer"), ns("inner")), (Some("urn:outer"), Some("urn:inner")), "{x}");
+        assert_eq!((ns("outer"), ns("inner"), ns("own")), (Some("urn:outer"), Some("urn:inner"), Some("urn:q")), "{x}");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

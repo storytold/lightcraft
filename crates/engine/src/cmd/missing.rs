@@ -261,7 +261,8 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
             ops.extend(lens);
         }
         let mut meta = member.meta.clone();
-        if relink_recipe(&s.catalog, member, &mut meta, probed.as_ref()) {
+        let turned = probed.as_ref().is_some_and(|info| convert::adopt_orientation(&mut meta, member, info));
+        if relink_recipe(&s.catalog, member, &mut meta, probed.as_ref()) || turned {
             ops.push(Op::SetMeta { id: member.id, meta: Box::new(meta) });
         }
     }
@@ -291,7 +292,8 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
             meta.lens_make = lens_make.to_string();
         }
         let recipe_changed = relink_recipe(&s.catalog, ph, &mut meta, Some(&info));
-        if facts_meta_changed || recipe_changed {
+        let turned = convert::adopt_orientation(&mut meta, ph, &info);
+        if facts_meta_changed || recipe_changed || turned {
             ops.push(Op::SetMeta { id, meta: Box::new(meta) });
         }
         let same_path = matches!(&ph.source, Source::File { path } if *path == abs);

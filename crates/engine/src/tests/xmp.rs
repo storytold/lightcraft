@@ -119,7 +119,6 @@ fn save_delete_library_reimport_restores_edits() {
     let plain = s.catalog.photos().find(|p| p.file_name == "plain.png").unwrap();
     assert!(plain.develop.is_unedited() && plain.rating == 0);
     let _ = std::fs::remove_dir_all(&src);
-    let _ = std::fs::remove_dir_all(&lib);
 }
 
 #[test]
@@ -163,7 +162,6 @@ fn auto_write_and_naming_preference() {
     let v = s.execute("library.toggleAutoWriteXmp", &json!({})).unwrap();
     assert_eq!(v["autoWrite"], false);
     let _ = std::fs::remove_dir_all(&src);
-    let _ = std::fs::remove_dir_all(&lib);
 }
 
 #[test]
@@ -191,7 +189,6 @@ fn auto_write_during_a_drag_defers_only_the_photo_being_previewed() {
     assert!(rated("drag.xmp"));
     drop(s);
     let _ = std::fs::remove_dir_all(&src);
-    let _ = std::fs::remove_dir_all(&lib);
 }
 
 #[test]
@@ -223,7 +220,6 @@ fn auto_write_keeps_a_committed_rating_when_a_drag_is_cancelled_or_returns_to_it
         assert!(matches!(written.develop, Some(crate::sidecar::DevelopPatch::Full(d)) if d.light.exposure == 0.0));
         drop(s);
         let _ = std::fs::remove_dir_all(&src);
-        let _ = std::fs::remove_dir_all(&lib);
     }
 }
 
@@ -481,7 +477,6 @@ fn an_undone_capture_time_leaves_the_sidecar_after_a_reopen() {
     assert!(!xmp.contains("1987-06-05"), "the undone time left the sidecar: {xmp}");
     drop(s);
     let _ = std::fs::remove_dir_all(&src);
-    let _ = std::fs::remove_dir_all(&lib);
 }
 
 /// Issue #934, the round trip the write-back broke: after a read with auto-write on, another app
@@ -3045,7 +3040,6 @@ fn map_geotag_writes_gps_to_the_sidecar_and_removing_or_undoing_takes_it_out() {
     assert!(s.catalog.photo(id).unwrap().meta.gps.is_none());
     assert!(gps_in(&sidecar).is_none(), "an undone geotag leaves no GPS in the sidecar");
     let _ = std::fs::remove_dir_all(&src);
-    let _ = std::fs::remove_dir_all(&lib);
 }
 
 /// A position cleared with automatic writing off still leaves the sidecar when it is saved after
@@ -3086,7 +3080,6 @@ fn a_cleared_position_leaves_the_sidecar_after_a_reopen() {
     assert!(s.take_library_warnings().is_empty());
     drop(s);
     let _ = std::fs::remove_dir_all(&src);
-    let _ = std::fs::remove_dir_all(&lib);
 }
 
 /// A photo whose position LightCraft never touched keeps another app's sidecar GPS when its
@@ -3273,7 +3266,6 @@ fn sidecar_capture_time_fills_in_when_the_file_has_none() {
     s.execute("photo.readMetadataFromFile", &json!({})).unwrap();
     assert_eq!(s.catalog.photo(id).unwrap().captured.as_deref(), Some("2026-01-14T05:58:48"));
     let _ = std::fs::remove_dir_all(&src);
-    let _ = std::fs::remove_dir_all(&lib);
 }
 
 /// Copyright status, rights usage terms and copyright info URL: edited with `photo.setMeta` (one
@@ -3352,7 +3344,6 @@ fn copyright_status_usage_terms_and_url_round_trip() {
     );
     assert_eq!(meta(&s, id(&s, "b.png")).copyright_status, CopyrightStatus::PublicDomain);
     let _ = std::fs::remove_dir_all(&src);
-    let _ = std::fs::remove_dir_all(&lib);
 }
 
 /// A sidecar another raw developer wrote: develop settings in attributes and elements, a
@@ -3479,7 +3470,6 @@ fn saving_merges_into_another_apps_sidecar() {
     assert_eq!(std::fs::read(&backup).unwrap(), b"<not xmp");
     assert_eq!(std::fs::read(&second).unwrap(), b"<still not xmp");
     let _ = std::fs::remove_dir_all(&src);
-    let _ = std::fs::remove_dir_all(&lib);
 }
 
 /// Issue #92: two catalogued files with one stem (`IMG_1.jpg` + `IMG_1.png`) don't share a
@@ -3513,7 +3503,6 @@ fn files_sharing_a_stem_get_their_own_sidecars() {
     s.execute("photo.readMetadataFromFile", &json!({"ids": [j.0, p.0]})).unwrap();
     assert_eq!((s.catalog.photo(j).unwrap().rating, s.catalog.photo(p).unwrap().rating), (2, 5));
     let _ = std::fs::remove_dir_all(&src);
-    let _ = std::fs::remove_dir_all(&lib);
 }
 
 /// A file that shares its stem with another catalogued file never reads the stem sidecar the
@@ -3546,7 +3535,6 @@ fn a_non_owner_does_not_read_its_siblings_stem_sidecar() {
         assert_eq!(s.sidecar_lookup(p).find(&png_file.to_string_lossy()), None, "{naming:?}");
     }
     let _ = std::fs::remove_dir_all(&src);
-    let _ = std::fs::remove_dir_all(&lib);
 }
 
 /// Lossy DNG export: demosaiced JPEG tiles at the resize long edge, smaller than lossless, colour tags kept.
@@ -3803,8 +3791,16 @@ fn a_save_leaves_the_sidecars_faces_when_the_orientation_cant_be_told() {
     s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
     s.execute("faces.setName", &json!({"id": id.0, "index": 0, "name": "Cy"})).unwrap();
     assert_eq!(s.unsaved_sidecars(), 1, "the faces wait");
+    // the sidecar is older than the library's edit, whatever its date: Synchronize Folder doesn't offer it
+    let sidecar = src.join("t.xmp");
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+    std::fs::File::options().write(true).open(&sidecar).unwrap().set_modified(later).unwrap();
+    let scanned = crate::sync::scan(&mut s, &src.to_string_lossy(), false).unwrap();
+    assert!(scanned.metadata.is_empty(), "the waiting photo isn't offered its old faces");
+    let written = std::fs::metadata(&sidecar).unwrap().modified().unwrap();
     let r = s.execute("library.retrySidecars", &json!({})).unwrap();
     assert_eq!(r["waiting"], 1, "still unreadable: {r}");
+    assert_eq!(std::fs::metadata(&sidecar).unwrap().modified().unwrap(), written, "a retry with nothing new to write leaves the file alone");
     write_turned_jpeg(&src.join("t.jpg"), None);
     let r = s.execute("library.retrySidecars", &json!({})).unwrap();
     assert_eq!(r["waiting"], 0, "{r}");
@@ -4319,7 +4315,6 @@ fn film_fields_are_set_on_several_photos_and_copied() {
     s.execute("photo.pasteMetadata", &json!({"ids": [ids[1].0], "fields": ["filmStock"]})).unwrap();
     assert_eq!(film(&s, ids[1]), ("Portra 400".into(), "Pentax K1000".into(), String::new()), "only the field asked for is pasted");
     let _ = std::fs::remove_dir_all(&src);
-    let _ = std::fs::remove_dir_all(&lib);
 }
 
 /// The film fields go to the sidecar as `lc:` properties, come back on a fresh import, and clearing one removes it
@@ -4353,5 +4348,149 @@ fn film_fields_round_trip_through_the_sidecar() {
     let text = std::fs::read_to_string(src.join("a.xmp")).unwrap();
     assert!(!text.contains("filmStock") && text.contains("lc:filmCamera") && text.contains("other:Secret"), "{text}");
     let _ = std::fs::remove_dir_all(&src);
-    let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// The sidecar of another application at `path`, with these faces (name, left edge; each 0.2 wide and high, at the top).
+fn write_faces_elsewhere(path: &Path, faces: &[(&str, f64)]) {
+    let list: String = faces
+        .iter()
+        .map(|(name, x)| {
+            format!(
+                r#"<rdf:li rdf:parseType="Resource"><mwg-rs:Area rdf:parseType="Resource"><stArea:x>{}</stArea:x><stArea:y>0.2</stArea:y><stArea:w>0.2</stArea:w><stArea:h>0.2</stArea:h><stArea:unit>normalized</stArea:unit></mwg-rs:Area><mwg-rs:Type>Face</mwg-rs:Type><mwg-rs:Name>{name}</mwg-rs:Name><mwg-rs:Rotation>0.00000</mwg-rs:Rotation><other:id xmlns:other="urn:other">{name}-1</other:id></rdf:li>"#,
+                x + 0.1
+            )
+        })
+        .collect();
+    let people: String = faces.iter().map(|(name, _)| format!("<rdf:li>{name}</rdf:li>")).collect();
+    let xmp = format!(
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:mwg-rs="http://www.metadataworkinggroup.com/schemas/regions/" xmlns:stArea="http://ns.adobe.com/xmp/sType/Area#" xmlns:Iptc4xmpExt="http://iptc.org/std/Iptc4xmpExt/2008-02-29/"><mwg-rs:Regions rdf:parseType="Resource"><mwg-rs:RegionList><rdf:Bag>{list}</rdf:Bag></mwg-rs:RegionList></mwg-rs:Regions><Iptc4xmpExt:PersonInImage><rdf:Bag>{people}</rdf:Bag></Iptc4xmpExt:PersonInImage></rdf:Description></rdf:RDF></x:xmpmeta>"#
+    );
+    std::fs::write(path, xmp).unwrap();
+}
+
+/// The names in a sidecar: of its regions, and of its `PersonInImage`; both sorted.
+fn names_in(path: &Path) -> (Vec<String>, Vec<String>) {
+    let x = std::fs::read_to_string(path).unwrap();
+    let mut faces: Vec<String> = crate::sidecar::parse_sidecar(&x, crate::crs::Target::Rendered)
+        .unwrap()
+        .regions
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|r| r.name)
+        .collect();
+    let data = lightcraft_meta::parse_xmp(&x).unwrap();
+    let mut people: Vec<String> = data
+        .values
+        .get("Iptc4xmpExt:PersonInImage")
+        .map(|v| v.items().iter().filter_map(|i| i.text().map(str::to_string)).collect())
+        .unwrap_or_default();
+    faces.sort();
+    people.sort();
+    (faces, people)
+}
+
+/// A photo in a new library with automatic writing on, and where its sidecar goes.
+fn photo_written_automatically(name: &str) -> (Session, PhotoId, std::path::PathBuf) {
+    let src = temp_dir(name);
+    write_png(&src.join("a.png"), 4);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    let id = s.catalog.photos().next().unwrap().id;
+    (s, id, src.join("a.xmp"))
+}
+
+/// Faces another application puts in the sidecar after LightCraft last read it are its work: a save keeps them, and
+/// only a face that was removed, renamed or moved here changes in the file.
+#[test]
+fn a_save_keeps_the_faces_another_application_added() {
+    let (mut s, id, sidecar) = photo_written_automatically("faces-elsewhere");
+    write_faces_elsewhere(&sidecar, &[("Ann", 0.1), ("Bob", 0.5)]);
+    s.execute("photo.rate", &json!({"ids": [id.0], "rating": 3})).unwrap();
+    let both = (vec!["Ann".to_string(), "Bob".to_string()], vec!["Ann".to_string(), "Bob".to_string()]);
+    assert_eq!(names_in(&sidecar), both, "a rating changes no face");
+    let x = std::fs::read_to_string(&sidecar).unwrap();
+    assert!(x.contains("Ann-1") && x.contains("Rating"), "nor what else the entries hold: {x}");
+
+    // read, one removed here while another application adds one and renames one
+    s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    write_faces_elsewhere(&sidecar, &[("Anne", 0.1), ("Bob", 0.5), ("Cy", 0.75)]);
+    let bob = s.catalog.photo(id).unwrap().meta.regions.iter().position(|r| r.name.as_deref() == Some("Bob")).unwrap();
+    s.execute("photo.removeRegion", &json!({"id": id.0, "index": bob})).unwrap();
+    let left = (vec!["Anne".to_string(), "Cy".to_string()], vec!["Anne".to_string(), "Cy".to_string()]);
+    assert_eq!(names_in(&sidecar), left, "only Bob was removed here");
+
+    // the library doesn't know Cy, and still never takes that for a removal
+    s.execute("faces.setName", &json!({"id": id.0, "index": 0, "name": "Dee"})).unwrap();
+    assert_eq!(names_in(&sidecar).0, ["Cy", "Dee"], "Ann was renamed here");
+    s.undo_step().unwrap();
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(names_in(&sidecar).0, ["Ann", "Cy"], "the renaming undone");
+
+    // everything in the file read, then removed here: the list is cleared
+    s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    for _ in 0..2 {
+        s.execute("photo.removeRegion", &json!({"id": id.0, "index": 0})).unwrap();
+    }
+    assert_eq!(names_in(&sidecar), (vec![], vec![]));
+    let _ = std::fs::remove_dir_all(sidecar.parent().unwrap());
+}
+
+/// What was removed here before a save is still known after the library is closed and opened.
+#[test]
+fn a_face_removed_before_a_restart_goes_from_the_file_after_it() {
+    let (mut s, id, sidecar) = photo_written_automatically("faces-restart");
+    write_faces_elsewhere(&sidecar, &[("Ann", 0.1), ("Bob", 0.5)]);
+    s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": false})).unwrap();
+    s.execute("photo.removeRegion", &json!({"id": id.0, "index": 0})).unwrap();
+    let ops = std::mem::take(&mut s.pending_log);
+    let mut opened = Session::new().with_fs();
+    for op in ops {
+        opened.catalog.apply(op).unwrap();
+    }
+    opened.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(names_in(&sidecar).0, ["Bob"], "Ann was removed here");
+    let _ = std::fs::remove_dir_all(sidecar.parent().unwrap());
+}
+
+/// A sidecar's list that can't take the photo's faces without losing entries LightCraft can't read is left as it is,
+/// and the save says so.
+#[test]
+fn a_save_that_leaves_the_files_list_as_it_is_says_so() {
+    let (mut s, id, sidecar) = photo_written_automatically("faces-list-kept");
+    let pixels = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:mwg-rs="http://www.metadataworkinggroup.com/schemas/regions/" xmlns:stDim="http://ns.adobe.com/xap/1.0/sType/Dimensions#" xmlns:stArea="http://ns.adobe.com/xmp/sType/Area#"><mwg-rs:Regions rdf:parseType="Resource"><mwg-rs:AppliedToDimensions rdf:parseType="Resource"><stDim:w>4000</stDim:w><stDim:h>3000</stDim:h><stDim:unit>pixel</stDim:unit></mwg-rs:AppliedToDimensions><mwg-rs:RegionList><rdf:Bag><rdf:li rdf:parseType="Resource"><mwg-rs:Area rdf:parseType="Resource"><stArea:x>9000</stArea:x><stArea:y>300</stArea:y><stArea:w>200</stArea:w><stArea:h>200</stArea:h><stArea:unit>pixel</stArea:unit></mwg-rs:Area><mwg-rs:Type>Face</mwg-rs:Type><mwg-rs:Name>Off</mwg-rs:Name></rdf:li></rdf:Bag></mwg-rs:RegionList></mwg-rs:Regions></rdf:Description></rdf:RDF></x:xmpmeta>"#;
+    std::fs::write(&sidecar, pixels).unwrap();
+    s.execute("photo.rate", &json!({"ids": [id.0], "rating": 3})).unwrap();
+    assert_eq!(s.unsaved_sidecars(), 0, "a photo without faces has none to leave out");
+    let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+    let rect = lightcraft_meta::Rect { x0: 0.1, y0: 0.2, x1: 0.3, y1: 0.6 };
+    meta.regions = vec![lightcraft_meta::Region { rect, kind: lightcraft_meta::RegionKind::Face, name: Some("Ann".into()), description: None }];
+    s.commit("Face", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    let r = s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!((r["written"].as_array().map(Vec::len), r["facesNotWritten"].as_array().map(Vec::len)), (Some(1), Some(1)), "{r}");
+    let x = std::fs::read_to_string(&sidecar).unwrap();
+    assert!(x.contains("Off") && !x.contains("Ann"), "{x}");
+    let _ = std::fs::remove_dir_all(sidecar.parent().unwrap());
+}
+
+/// Reload from Disk finds another file at the photo's path, stored another way up: the faces are written for that one.
+#[test]
+fn faces_are_written_for_the_file_reload_finds() {
+    let src = temp_dir("faces-reload");
+    let file = src.join("t.jpg");
+    write_turned_jpeg(&file, None);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = s.catalog.photos().next().unwrap().id;
+    let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+    let rect = lightcraft_meta::Rect { x0: 0.1, y0: 0.2, x1: 0.3, y1: 0.6 };
+    meta.regions = vec![lightcraft_meta::Region { rect, kind: lightcraft_meta::RegionKind::Face, name: Some("Ann".into()), description: None }];
+    s.commit("Face", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    write_oriented_jpeg(&file, lightcraft_meta::Orientation::Rotate270, None);
+    s.execute("photo.reload", &json!({"ids": [id.0]})).unwrap();
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    let x = std::fs::read_to_string(src.join("t.xmp")).unwrap();
+    assert!(x.contains("<mwg-rs:Rotation>1.57080<"), "the turn of the file that is there now: {x}");
+    let _ = std::fs::remove_dir_all(&src);
 }
