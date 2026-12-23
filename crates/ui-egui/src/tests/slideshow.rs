@@ -555,7 +555,7 @@ fn pan_and_zoom_moves_the_composed_strip_of_an_extreme_crop() {
         let tex = h.app.renderer.textures.get(&slot).unwrap();
         assert_eq!(tex.size, [1000, 700]);
         // where the photo is in the composed slide: every pixel that is not the red backdrop
-        let px = tex.pixels.as_ref().expect("the slide's pixels");
+        let px = tex.cpu_image().expect("the slide's pixels");
         let [w, rows] = px.size;
         let (mut x0, mut y0, mut x1, mut y1) = (w, rows, 0, 0);
         for y in 0..rows {

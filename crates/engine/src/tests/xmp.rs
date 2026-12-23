@@ -2770,6 +2770,39 @@ fn external_edit_again_after_the_copy_was_trashed_keeps_the_file_the_restored_co
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Issue #6158: the trashed copy's record names its file by another spelling of the path. The render lands on that file,
+/// import restores the copy without relinking it, and the render must not be removed as an orphan.
+#[test]
+fn external_edit_again_keeps_the_render_a_restored_copy_names_by_another_spelling() {
+    for (name, detour) in [("dot", "."), ("dotdot", "sub/..")] {
+        let dir = temp_dir(&format!("extedit-spelling-{name}"));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let src = dir.join("beach.png");
+        write_png(&src, 9);
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+        let orig = s.active().unwrap();
+        let first = s.execute("photo.editExternal", &json!({})).unwrap();
+        let first_path = first["path"].as_str().unwrap().to_string();
+        // the copy's record is dropped (its file stays) and the file is imported again under another spelling
+        s.execute("photo.deletePermanently", &json!({"ids": [first["id"].as_u64().unwrap()]})).unwrap();
+        let respelled = dir.join(detour).join(Path::new(&first_path).file_name().unwrap()).to_string_lossy().to_string();
+        let imported = s.execute("library.import", &json!({"paths": [respelled]})).unwrap();
+        let copy = lightcraft_catalog::PhotoId(imported["imported"][0].as_u64().expect("the copy is imported again"));
+        let source = lightcraft_catalog::Source::File { path: respelled };
+        assert_eq!(s.catalog.photo(copy).unwrap().source, source, "import keeps the spelling it was given");
+        s.execute("photo.delete", &json!({"ids": [copy.0]})).unwrap();
+        std::fs::remove_file(&first_path).unwrap();
+        s.execute("library.select", &json!({"ids": [orig.0]})).unwrap();
+        let again = s.execute("photo.editExternal", &json!({})).expect("Edit In works after the copy was trashed");
+        assert_eq!(again["id"].as_u64(), Some(copy.0), "{name}: the trashed copy is restored: {again}");
+        let photo = s.catalog.photo(copy).unwrap();
+        assert!(!photo.deleted && photo.source == source, "{name}: restored under the path it had: {again}");
+        assert!(Path::new(again["path"].as_str().unwrap()).is_file(), "{name}: the copy handed to the editor has its file: {again}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// Review of #3628: the unchanged copy is still in the original's stack, but under it and collapsed. As for a new copy,
 /// the copy is put on top and the stack opened, so the editor's file shows in the grid.
 #[test]
@@ -2880,6 +2913,40 @@ fn external_edit_copies_every_selected_photo() {
     s.execute("develop.set", &json!({"ids": [originals[1]], "control": "light.exposure", "value": 0.5})).unwrap();
     let one = s.execute("photo.editExternal", &json!({"ids": [originals[1]]})).unwrap();
     assert_eq!(one["copies"].as_array().map(Vec::len), Some(1));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #6116: a photo that failed after another got its copy returned only the error, and that copy stayed in the
+/// library unselected and unopened. The copies made are the result, with the photos that got none; a failure before
+/// any copy is still the error, and ends it.
+#[test]
+fn external_edit_reports_the_copies_made_before_a_failure() {
+    let dir = temp_dir("extedit-partial");
+    let src = dir.join("beach.png");
+    write_png(&src, 9);
+    let mut s = Session::with_demo().with_fs();
+    let demos: Vec<u64> =
+        s.catalog.photos().filter(|p| matches!(p.source, lightcraft_catalog::Source::Demo { .. })).map(|p| p.id.0).take(2).collect();
+    assert_eq!(demos.len(), 2);
+    let imported = s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let file = imported["imported"][0].as_u64().expect("the file photo is imported");
+    let edit_files = || std::fs::read_dir(&dir).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().contains("-Edit")).count();
+    let photos = s.catalog.len();
+    // no `dir`: a demo photo has no folder for its copy
+    assert!(s.execute("photo.editExternal", &json!({"ids": [demos[0], file]})).is_err(), "no copy was made: the error");
+    assert_eq!((s.catalog.len(), edit_files()), (photos, 0), "the photo after the failure got no copy");
+    // (a photo named twice is not also one without a copy)
+    let r = s.execute("photo.editExternal", &json!({"ids": [file, demos[0], file, demos[1]]})).expect("one copy was made");
+    let copies = r["copies"].as_array().unwrap();
+    assert_eq!(copies.len(), 1, "{r}");
+    assert_eq!(copies[0]["original"].as_u64(), Some(file), "{r}");
+    assert!(Path::new(copies[0]["path"].as_str().unwrap()).is_file(), "{r}");
+    let copy = PhotoId(copies[0]["id"].as_u64().unwrap());
+    assert_eq!((s.active(), s.selection.ids.as_slice()), (Some(copy), &[copy][..]), "the copy made is selected");
+    let not_made = r["notMade"].as_array().expect("the photos without a copy are named");
+    assert_eq!(not_made.iter().map(|n| n["id"].as_u64()).collect::<Vec<_>>(), [Some(demos[0]), Some(demos[1])], "{r}");
+    assert!(not_made[0]["error"].as_str().is_some_and(|e| !e.is_empty()), "the one that failed says why: {r}");
+    assert!(not_made[1].get("error").is_none(), "the one after it was not tried: {r}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

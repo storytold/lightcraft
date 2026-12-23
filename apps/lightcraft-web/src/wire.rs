@@ -243,6 +243,7 @@ impl WireJob {
             // (previews are sRGB; the scopes' render is in the space they measure in. Exports run in-process)
             space: self.space,
             depth: lightcraft_engine::pipeline::OutputDepth::U8,
+            omit_deep_preview: false,
             proof: None,
             window: self.window.map(|[x, y, w, h]| lightcraft_engine::pipeline::PixelWindow { x, y, w, h }),
             display: None,

@@ -703,7 +703,7 @@ fn snapshot_defaults_to_cpu_without_gpu_environment_overrides() {
     assert_eq!((decoded.width, decoded.height), (480, 320));
 }
 
-/// Issue #136: `app.gpu {enabled: true, wait: false}` (what the UI sends on its first frame) answers
+/// Issue #136: `app.gpu {enabled: true, wait: false}` answers
 /// at once while the device is still being created: enabled, and nothing known yet (`null`), instead
 /// of waiting for the driver. It starts creating the device (off the calling thread), so this test
 /// touches the GPU driver and skips when the environment turns the GPU off.
@@ -806,6 +806,29 @@ fn run_cli(args: &[&str], stdin: Option<&str>) -> (bool, Vec<Value>, String) {
     let o = child.wait_with_output().unwrap();
     let lines = String::from_utf8_lossy(&o.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     (o.status.success(), lines, String::from_utf8_lossy(&o.stderr).to_string())
+}
+
+/// Edit In answers with its copies and `notSaved` when the library can't be saved (#6116): the copies are printed,
+/// and the run stops there and exits non-zero, as for any other command's failed save. A stand-in for the app answers.
+#[test]
+fn run_fails_on_copies_that_could_not_be_saved() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut out = stream.unwrap();
+            for line in BufReader::new(out.try_clone().unwrap()).lines().map_while(Result::ok) {
+                let request: Value = serde_json::from_str(&line).unwrap();
+                let reply = json!({"id": request["id"], "ok": true, "result": {"copies": [{"id": 1}], "notSaved": "disk full"}});
+                writeln!(out, "{reply}").unwrap();
+            }
+        }
+    });
+    let connect = format!("--connect={addr}");
+    let (ok, lines, err) = run_cli(&[&connect, "photo.editExternal", "library.info"], None);
+    assert!(!ok, "{lines:?}");
+    assert_eq!(lines.len(), 1, "stopped: {lines:?} {err}");
+    assert_eq!(lines[0]["result"]["copies"][0]["id"], 1, "{lines:?}");
 }
 
 /// Windows PowerShell 5.1 writes a UTF-8 BOM; `--script` (file and stdin) must accept it.

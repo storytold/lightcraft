@@ -776,23 +776,67 @@ fn op_variants_are_versioned() {
             Op::SetAlbumPhotoOrder { .. } => 26,
         }
     }
-    /// v28: `DevelopSettings.infrared`; v27: `Photo.dng_origin`.
+    /// v29: `DevelopSettings.infrared`.
+    /// v28: `Meta.fuji_recipe`, `Meta.fuji_recipe_known` and `Meta.fuji_recipe_recheck`.
+    /// v27: `Photo.dng_origin`.
     /// v26: `Album.photo_order`; v25: `Meta.film_stock`, `film_camera` and `film_lens`.
     /// v24: the `Negative` toning controls; v23: `Photo.sidecar_read_profile`; v22: `HistoryStep.start`;
     /// v21 adds `Filter.missing` to saved smart albums;
     /// v20: `EmbeddedVignette.k` attenuation; v19: `Negative.measure_border`;
     /// v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
     /// Earlier fields include the lens lookup stamp (v16), denoiser choice (v15), rank (v14) and Lens Blur (v13).
-    const NEWEST_FIELDS: u32 = 28;
+    const NEWEST_FIELDS: u32 = 29;
     let newest = since(&Op::SetDngOrigin { id: PhotoId(1), origin: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
+}
+
+/// A v27 reader silently drops recipe metadata. Require the new snapshot before writing it, including known absence.
+#[test]
+fn fuji_recipes_wait_for_the_snapshot_upgrade_and_replay() {
+    let (base, _, _) = legacy_parts();
+    let id = base.photos().next().unwrap().id;
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(27, &base, ""));
+    let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, mut catalog, report) = Journal::open(Box::new(blocked)).unwrap();
+    assert!(report.upgraded_from.is_none());
+    let mut meta = catalog.photo(id).unwrap().meta.clone();
+    assert!(!meta.fuji_recipe_known && meta.fuji_recipe.is_none());
+    meta.film_stock = "Portra 400".into();
+    journal.append(&[Op::SetMeta { id, meta: Box::new(meta.clone()) }]).unwrap();
+
+    let recipe = lightcraft_meta::FujiRecipe {
+        rows: vec![lightcraft_meta::FujiRow { tag: 0x1401, label: "Film simulation".into(), value: "Classic Chrome".into() }],
+    };
+    meta.fuji_recipe = Some(recipe);
+    let update = Op::SetMeta { id, meta: Box::new(meta.clone()) };
+    let added_id = catalog.alloc_photo_id();
+    let mut added = Photo::new(added_id, Source::File { path: "/p/new.jpg".into() }, "new.jpg", "JPEG", 4, 3, "2026-01-01");
+    added.meta.fuji_recipe_known = true;
+    let import = Op::Batch { ops: vec![Op::AddPhoto { photo: Box::new(added) }] };
+    let before = files.get(LOG);
+    for op in [&update, &import] {
+        assert!(journal.append(std::slice::from_ref(op)).is_err());
+    }
+    assert_eq!(files.get(LOG), before);
+    drop(journal);
+
+    let (mut journal, _, report) = Journal::open(Box::new(files.clone())).unwrap();
+    assert_eq!((report.upgraded_from, report.replayed), (Some(27), 1));
+    journal.append(&[update, import]).unwrap();
+    drop(journal);
+    let (_, reopened, report) = Journal::open(Box::new(files)).unwrap();
+    assert_eq!((report.upgraded_from, report.replayed), (None, 2));
+    assert_eq!(reopened.photo(id).unwrap().meta, meta);
+    let absent = &reopened.photo(added_id).unwrap().meta;
+    assert!(absent.fuji_recipe_known && absent.fuji_recipe.is_none());
 }
 
 #[test]
 fn infrared_edits_wait_for_a_durable_upgrade() {
     let (base, log, _) = legacy_parts();
     let files = MemStore::new();
-    files.set(SNAPSHOT, snap_at(27, &base, ""));
+    files.set(SNAPSHOT, snap_at(28, &base, ""));
     files.set(LOG, log.into_bytes());
     let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
     let (mut journal, mut catalog, report) = Journal::open(Box::new(blocked)).unwrap();
@@ -800,6 +844,8 @@ fn infrared_edits_wait_for_a_durable_upgrade() {
 
     let photo = catalog.photos().next().unwrap();
     let id = photo.id;
+    let mut meta = photo.meta.clone();
+    meta.fuji_recipe_known = true;
     let settings = Arc::new(DevelopSettings { infrared: true, ..(*photo.develop).clone() });
     let op = Op::Batch { ops: vec![Op::SetDevelop { id, settings, label: "Infrared".into(), edited: None }] };
     let before = files.get(LOG);
@@ -809,10 +855,14 @@ fn infrared_edits_wait_for_a_durable_upgrade() {
     let compatible = Op::SetRating { id, rating: 5 };
     catalog.apply(compatible.clone()).unwrap();
     journal.append(&[compatible]).unwrap();
+    let mut recipe = [Op::SetMeta { id, meta: Box::new(meta.clone()) }];
+    journal.omit_deferred_recipes(&mut recipe);
+    journal.append(&recipe).unwrap();
     drop(journal);
 
     let (mut journal, mut catalog, report) = Journal::open(Box::new(files.clone())).unwrap();
-    assert_eq!(report.upgraded_from, Some(27));
+    assert_eq!(report.upgraded_from, Some(28));
+    assert_eq!(snapshot_version(&files), u64::from(VERSION));
     catalog.apply(op.clone()).unwrap();
     journal.append(&[op]).unwrap();
     drop(journal);
@@ -820,6 +870,7 @@ fn infrared_edits_wait_for_a_durable_upgrade() {
     let photo = reopened.photo(id).unwrap();
     assert!(photo.develop.infrared);
     assert_eq!(photo.rating, 5);
+    assert_eq!(photo.meta, meta);
 }
 
 #[test]
@@ -832,20 +883,24 @@ fn older_catalogs_already_carrying_infrared_require_an_upgrade() {
     let mut edited = base.clone();
     edited.apply(op.clone()).unwrap();
 
-    for (snapshot, log) in [(snap_at(27, &base, ""), format!("{}\n", encode_record(3, &op)).into_bytes()), (snap_at(27, &edited, ""), vec![])] {
-        let files = MemStore::new();
-        files.set(SNAPSHOT, snapshot.clone());
-        files.set(LOG, log.clone());
-        let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
-        let error = Journal::open(Box::new(blocked)).err().expect("infrared settings require the upgrade");
-        assert!(matches!(error, CatalogError::Io(message) if message.contains("can't be upgraded")));
-        assert_eq!((files.get(SNAPSHOT), files.get(LOG)), (Some(snapshot), Some(log)));
+    for version in [27, 28] {
+        for (snapshot, log) in
+            [(snap_at(version, &base, ""), format!("{}\n", encode_record(3, &op)).into_bytes()), (snap_at(version, &edited, ""), vec![])]
+        {
+            let files = MemStore::new();
+            files.set(SNAPSHOT, snapshot.clone());
+            files.set(LOG, log.clone());
+            let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+            let error = Journal::open(Box::new(blocked)).err().expect("infrared settings require the upgrade");
+            assert!(matches!(error, CatalogError::Io(message) if message.contains("can't be upgraded")));
+            assert_eq!((files.get(SNAPSHOT), files.get(LOG)), (Some(snapshot), Some(log)));
 
-        let (_, catalog, report) = Journal::open(Box::new(files.clone())).unwrap();
-        assert_eq!(report.upgraded_from, Some(27));
-        assert!(catalog.photo(id).unwrap().history.last().unwrap().settings.infrared);
-        let (_, reopened, _) = Journal::open(Box::new(files)).unwrap();
-        assert!(reopened.photo(id).unwrap().history.last().unwrap().settings.infrared);
+            let (_, catalog, report) = Journal::open(Box::new(files.clone())).unwrap();
+            assert_eq!(report.upgraded_from, Some(version));
+            assert!(catalog.photo(id).unwrap().history.last().unwrap().settings.infrared);
+            let (_, reopened, _) = Journal::open(Box::new(files)).unwrap();
+            assert!(reopened.photo(id).unwrap().history.last().unwrap().settings.infrared);
+        }
     }
 }
 

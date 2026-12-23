@@ -14,7 +14,7 @@
 //! rendered thumbnail arrives (a cached thumbnail found by the quick job becomes the
 //! [`Slot::Thumb`] texture directly).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use lightcraft_catalog::PhotoId;
 use lightcraft_engine::Session;
@@ -248,6 +248,29 @@ pub(crate) fn geometry_look(settings: &lightcraft_develop::DevelopSettings) -> u
     geometry.hash64()
 }
 
+/// Pixels retained for software painting. Opaque thumbnails can omit their constant alpha channel.
+pub enum RetainedPixels {
+    Rgb(Box<[[u8; 3]]>),
+    Shared(Arc<egui::ColorImage>),
+}
+
+impl RetainedPixels {
+    fn new(slot: Slot, color: &Arc<egui::ColorImage>, host_mirrors_textures: bool) -> Self {
+        if !host_mirrors_textures && matches!(slot, Slot::Thumb(_) | Slot::ThumbQuick(_)) && color.pixels.iter().all(egui::Color32::is_opaque) {
+            Self::Rgb(color.pixels.iter().map(|p| [p.r(), p.g(), p.b()]).collect())
+        } else {
+            Self::Shared(color.clone())
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Rgb(pixels) => std::mem::size_of_val(pixels.as_ref()),
+            Self::Shared(color) => std::mem::size_of_val(color.pixels.as_slice()),
+        }
+    }
+}
+
 pub struct Tex {
     /// Frame geometry and crop mode captured when these pixels were requested.
     pub look: Option<(u64, bool)>,
@@ -264,7 +287,7 @@ pub struct Tex {
     /// One unchanged texel lets a sampler change avoid uploading the whole image.
     pub first_pixel: Option<egui::Color32>,
     /// CPU copy of the pixels (only with [`Renderer::keep_pixels`]; for headless screenshots).
-    pub pixels: Option<std::sync::Arc<egui::ColorImage>>,
+    pub pixels: Option<RetainedPixels>,
     /// Showing a render that stayed on the GPU ([`ScreenTextures`]): drawn by this id instead of `tex`.
     pub native: Option<egui::TextureId>,
     /// A composed slide's photo: the size of the render the slide was laid out with
@@ -289,6 +312,17 @@ impl Tex {
         self.native.unwrap_or_else(|| egui::TextureHandle::id(&self.tex))
     }
 
+    /// Restore the pixel image for software painting.
+    pub fn cpu_image(&self) -> Option<Arc<egui::ColorImage>> {
+        match self.pixels.as_ref()? {
+            RetainedPixels::Rgb(pixels) => {
+                let pixels = pixels.iter().map(|&[r, g, b]| egui::Color32::from_rgb(r, g, b)).collect();
+                Some(Arc::new(egui::ColorImage::new(self.size, pixels)))
+            }
+            RetainedPixels::Shared(color) => Some(color.clone()),
+        }
+    }
+
     /// What the texture takes: four bytes a pixel, as [`Renderer::memory`] counts it.
     fn bytes(&self) -> usize {
         self.size[0].saturating_mul(self.size[1]).saturating_mul(4)
@@ -311,9 +345,8 @@ pub trait ScreenTextures {
     ) -> Option<egui::TextureId>;
     /// Release `id` (and the texture it shows).
     fn free(&mut self, id: egui::TextureId);
-    /// The pixels `frame` holds, read back from the GPU: only for a headless screenshot of a view
-    /// that shows it ([`Renderer::cpu_textures`]). `None` when they can't be read (the view is
-    /// then left out of the picture).
+    /// The pixels `frame` holds, read back from the GPU for a headless screenshot. `None` when
+    /// they can't be read (the view is then left out of the picture).
     fn read(&self, frame: &lightcraft_engine::media::ScreenFrame) -> Option<egui::ColorImage> {
         let _ = frame;
         None
@@ -661,6 +694,8 @@ pub struct Renderer {
     /// Keep a CPU copy of every texture so the UI can be rasterized headlessly (set when the app
     /// is driven by the control channel).
     pub keep_pixels: bool,
+    /// A software host keeps the full upload in its texture store. Share that allocation.
+    pub(crate) host_mirrors_textures: bool,
     /// Per-view intermediate results (loupe and "before"), so slider drags redo only what changed.
     stages: HashMap<Slot, Arc<StageCache>>,
     /// Slot → key of the last quick job requested for it (each is tried once).
@@ -728,7 +763,7 @@ pub struct Renderer {
     /// The texture id each view slot shows GPU-resident renders under (one per slot, reused).
     natives: HashMap<Slot, egui::TextureId>,
     /// The GPU-resident render each of those shows, kept with [`Self::keep_pixels`]: a headless
-    /// screenshot reads it back ([`Self::cpu_textures`]) instead of finding no pixels (a white
+    /// screenshot reads it back ([`Self::cpu_textures_for`]) instead of finding no pixels (a white
     /// photo, review of PR #1065).
     native_frames: HashMap<Slot, lightcraft_engine::media::ScreenFrame>,
     /// The GPU-resident render each view slot shows and the sampling it was shown with, so a zoom
@@ -868,6 +903,7 @@ impl Renderer {
             thumbs_made: 0,
             thumbs_counted: Default::default(),
             keep_pixels: false,
+            host_mirrors_textures: false,
             stages: HashMap::new(),
             quick_tried: HashMap::new(),
             online_only_retried_at: 0,
@@ -2339,6 +2375,8 @@ impl Renderer {
         self.native_sampling.insert(slot, (frame.clone(), options));
         if self.keep_pixels {
             self.native_frames.insert(slot, frame.clone());
+        } else {
+            self.native_frames.remove(&slot);
         }
         let (size, histogram) = ([frame.width, frame.height], rendered.histogram.clone());
         match self.textures.get_mut(&slot) {
@@ -2532,7 +2570,7 @@ impl Renderer {
             }
             let img = &rendered.image;
             let color = color.unwrap_or_else(|| Arc::new(color_image(img)));
-            let pixels = self.keep_pixels.then(|| color.clone());
+            let pixels = self.keep_pixels.then(|| RetainedPixels::new(slot, &color, self.host_mirrors_textures));
             let name = format!("{slot:?}");
             let options = self.texture_options(slot, full_res);
             let first_pixel = color.pixels.first().copied();
@@ -2651,29 +2689,39 @@ impl Renderer {
         let cpu: usize = self.stages.values().map(|s| s.bytes()).sum();
         let gpu: usize = self.stages.values().map(|s| lightcraft_engine::gpu::stage_bytes(s)).sum();
         let tex = self.textures.values().map(Tex::bytes).fold(0, usize::saturating_add);
-        let copies: usize = self.textures.values().filter_map(|t| t.pixels.as_ref()).map(|p| p.pixels.len() * 4).sum();
+        let copies = self.textures.values().filter_map(|t| t.pixels.as_ref()).map(RetainedPixels::bytes).fold(0, usize::saturating_add);
         serde_json::json!({
             "stageCaches": {"count": self.stages.len(), "cpuBytes": cpu, "gpuBytes": gpu, "budgetBytes": self.stage_budget(), "trimmed": self.stages_trimmed, "sharedSourceBytes": lightcraft_engine::gpu::shared_source_bytes()},
             "textures": {"count": self.textures.len(), "bytes": tex, "cpuCopyBytes": copies},
         })
     }
 
-    /// CPU copies of the current textures by id (see [`Self::keep_pixels`]); a view drawn straight
-    /// from the GPU is read back from it (only here: drawing it never does).
+    /// CPU copies of all current textures by id (see [`Self::keep_pixels`]), including readbacks
+    /// of GPU-resident views.
     pub fn cpu_textures(&self) -> HashMap<egui::TextureId, crate::softpaint::CpuTexture> {
+        self.collect_cpu_textures(|_| true)
+    }
+
+    /// Restore only the textures a screenshot's meshes use.
+    pub(crate) fn cpu_textures_for(&self, ids: &HashSet<egui::TextureId>) -> HashMap<egui::TextureId, crate::softpaint::CpuTexture> {
+        self.collect_cpu_textures(|id| ids.contains(&id))
+    }
+
+    fn collect_cpu_textures(&self, include: impl Fn(egui::TextureId) -> bool) -> HashMap<egui::TextureId, crate::softpaint::CpuTexture> {
         self.textures
             .iter()
             .filter_map(|(slot, t)| {
-                let pixels = match (&t.pixels, t.native, self.native_frames.get(slot), self.screen.as_ref()) {
-                    (Some(p), ..) => p.clone(),
-                    (None, Some(_), Some(frame), Some(screen)) => Arc::new(screen.read(frame)?),
-                    _ => return None,
-                };
+                let id = t.id();
+                if !include(id) {
+                    return None;
+                }
+                let pixels = t.cpu_image().or_else(|| {
+                    t.native?;
+                    let frame = self.native_frames.get(slot)?;
+                    Some(Arc::new(self.screen.as_ref()?.read(frame)?))
+                })?;
                 let options = self.texture_options(*slot, t.full_res);
-                Some((
-                    t.id(),
-                    crate::softpaint::CpuTexture { image: pixels, magnification: options.magnification, minification: options.minification },
-                ))
+                Some((id, crate::softpaint::CpuTexture { image: pixels, magnification: options.magnification, minification: options.minification }))
             })
             .collect()
     }
@@ -2820,6 +2868,25 @@ impl Renderer {
         self.thumbs_asked.clear();
     }
 
+    /// Photos with recent thumbnail requests in either window or thumbnail work in flight.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn thumbnail_photos_in_use(&self) -> impl Iterator<Item = PhotoId> + '_ {
+        let pending = self.pending.keys().filter_map(|slot| match *slot {
+            Slot::Thumb(id) | Slot::ThumbQuick(id) => Some(id),
+            _ => None,
+        });
+        self.thumbs_asked.iter().chain(&self.thumbs_asked_last).chain(&self.second_grid).copied().chain(pending)
+    }
+
+    /// Drop unused grid and filmstrip textures and allow evicted stand-ins to be requested again.
+    /// This leaves the render queues alone.
+    pub(crate) fn release_unused_thumbnail_textures(&mut self, keep: impl Fn(&PhotoId) -> bool) {
+        self.textures.retain(|s, _| !matches!(s, Slot::Thumb(id) | Slot::ThumbQuick(id) if !keep(id)));
+        // Keep the note for a known failure so returning to the photo doesn't retry it.
+        let failed = &self.failed;
+        self.quick_tried.retain(|s, k| !matches!(s, Slot::ThumbQuick(id) if !keep(id)) || failed.get(s).map(|f| f.0) == Some(*k));
+    }
+
     /// [`Self::evict_thumbs`] with the bytes the thumbnails may hold given (the tests ask for 0:
     /// every picture nothing shows goes).
     pub(crate) fn evict_thumbs_within(&mut self, keep: &std::collections::HashSet<PhotoId>, max_bytes: usize) {
@@ -2854,11 +2921,7 @@ impl Renderer {
             self.decided(|| abandoned_line(s, request.as_ref(), "scrolled out of view before it started"));
         }
         if self.thumb_bytes() > max_bytes {
-            self.textures.retain(|s, _| !matches!(s, Slot::Thumb(id) | Slot::ThumbQuick(id) if !shown(id)));
-            // (a failure still remembered keeps its note: `request_quick` decides from the note
-            // alone, so the unreadable file would be decoded again when its photo comes back)
-            let failed = &self.failed;
-            self.quick_tried.retain(|s, k| !matches!(s, Slot::ThumbQuick(id) if !shown(id)) || failed.get(s).map(|f| f.0) == Some(*k));
+            self.release_unused_thumbnail_textures(shown);
         }
         // A failure is remembered so that the grid, which asks every frame, doesn't send the same
         // unreadable file back to the decoder: the cells on screen keep theirs. A stand-in is asked
@@ -3254,12 +3317,12 @@ mod stage_budget_tests {
     #[test]
     fn a_view_switching_to_a_gpu_texture_drops_its_pixel_image() {
         let ctx = egui::Context::default();
-        let image = egui::ColorImage::new([64, 48], vec![egui::Color32::GRAY; 64 * 48]);
+        let image = Arc::new(egui::ColorImage::filled([64, 48], egui::Color32::GRAY));
         let mut t = Tex {
             look: None,
             key: 1,
             photo: PhotoId(1),
-            tex: ctx.load_texture("main", image, Default::default()),
+            tex: ctx.load_texture("main", image.clone(), Default::default()),
             native: None,
             size: [64, 48],
             histogram: None,
@@ -3267,7 +3330,7 @@ mod stage_budget_tests {
             quick: None,
             full_res: false,
             first_pixel: None,
-            pixels: Some(std::sync::Arc::new(egui::ColorImage::new([1, 1], vec![egui::Color32::BLACK]))),
+            pixels: Some(RetainedPixels::Shared(image)),
             slide_photo: None,
         };
         t.show_native(egui::TextureId::User(7));

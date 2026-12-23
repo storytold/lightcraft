@@ -73,6 +73,43 @@ pub use sliders::{apply_slider_out, sub_title};
 pub(crate) use sliders::{control, control_override, end_hidden_drag, reload_preview_only};
 use sliders::{hdr_row, header_buttons, profile_menu, quick_develop, reset_tip, section};
 
+/// The White Balance Selector's options, under its row while it is armed (`tool.wbOptions`).
+fn wb_options(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    use crate::dialogs::settings::{check, choices};
+
+    let t = Tokens::get(ui.ctx());
+    egui::Frame::NONE.inner_margin(panel_row(ui)).show(ui, |ui| {
+        let mut change = None;
+        let mut loupe = app.ui.settings.wb_loupe;
+        if check(ui, "wbLoupe", &mut loupe, "Show loupe") {
+            change = Some(json!({"loupe": loupe}));
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(crate::i18n::tr("Sample size")).font(Tokens::role(ui, TypeRole::Body)).color(t.text_dim));
+            let mut size = app.ui.settings.wb_sample_size();
+            let mut sizes: Vec<(usize, String)> =
+                [(5, "5 × 5"), (11, "11 × 11"), (25, "25 × 25"), (51, "51 × 51"), (101, "101 × 101")].map(|(n, l)| (n, l.to_owned())).into();
+            // A size set through `tool.wbOptions` that is not one of these is added last, so the one in use shows as chosen.
+            if !sizes.iter().any(|(n, _)| *n == size) {
+                sizes.push((size, format!("{size} × {size}")));
+            }
+            let sizes: Vec<(usize, &str)> = sizes.iter().map(|(n, l)| (*n, l.as_str())).collect();
+            if choices(ui, "wbSampleSize", &sizes, &mut size) {
+                change = Some(json!({"size": size}));
+            }
+        });
+        let mut close = app.ui.settings.wb_close_after_pick;
+        if check(ui, "wbCloseAfterPick", &mut close, "Close after a pick") {
+            change = Some(json!({"autoDismiss": close}));
+        }
+        if let Some(params) = change
+            && let Err(e) = app.run("tool.wbOptions", params)
+        {
+            app.toast_error(ui.ctx(), e);
+        }
+    });
+}
+
 /// A profile checkbox proposes a change to the displayed photo's setting.
 fn profile_checkbox(ui: &mut egui::Ui, owner: PhotoId, key: &str, label: &str, tooltip: &str, current: bool) -> Option<bool> {
     use craft::behavior::Proposal;
@@ -474,6 +511,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                 });
             });
         });
+        if app.ui.tool == "wbPicker" {
+            wb_options(app, ui);
+        }
         color_controls::values(app, ui, d, raw);
         let strength = |app: &mut LightcraftApp, ui: &mut egui::Ui| {
             color_controls::adjustment(app, ui, d, "color.vibrance");

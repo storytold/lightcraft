@@ -11,14 +11,15 @@ pub(crate) fn draw_focus_point(p: &egui::Painter, img: Rect, photo: &lightcraft_
     let b = Rect::from_two_pos(at(r.x0, r.y0), at(r.x1, r.y1));
     let b = Rect::from_center_size(b.center(), b.size().max(vec2(14.0, 14.0)));
     let arm = (b.width().min(b.height()) * 0.3).max(5.0);
-    let green = Color32::from_rgb(90, 230, 110);
+    let t = Tokens::get(p.ctx());
+    let green = t.photo_include;
     for (c, dx, dy) in [(b.left_top(), 1.0, 1.0), (b.right_top(), -1.0, 1.0), (b.left_bottom(), 1.0, -1.0), (b.right_bottom(), -1.0, -1.0)] {
         let pts = vec![c + vec2(dx * arm, 0.0), c, c + vec2(0.0, dy * arm)];
-        p.add(egui::Shape::line(pts.clone(), Stroke::new(4.0, Color32::from_black_alpha(170))));
+        p.add(egui::Shape::line(pts.clone(), Stroke::new(4.0, t.shade(170))));
         p.add(egui::Shape::line(pts, Stroke::new(2.0, green)));
     }
     let c = b.center();
-    p.circle_filled(c, 2.5, Color32::from_black_alpha(170));
+    p.circle_filled(c, 2.5, t.shade(170));
     p.circle_filled(c, 1.5, green);
     register_geometry(p.ctx(), key, b);
 }
@@ -66,8 +67,8 @@ pub(super) fn info_overlay(app: &LightcraftApp, p: &egui::Painter, canvas: Rect,
         let g = p.layout_no_wrap(l.clone(), info_overlay_font(p.ctx(), i), Color32::PLACEHOLDER);
         let at = pos2(canvas.left() + 14.0, y);
         // a soft shadow keeps the text readable on bright photos
-        p.galley(at + vec2(1.0, 1.0), g.clone(), Color32::from_black_alpha(200));
-        p.galley(at, g.clone(), Color32::WHITE);
+        p.galley(at + vec2(1.0, 1.0), g.clone(), t.shade(200));
+        p.galley(at, g.clone(), t.photo_mark);
         y += g.size().y + INFO_OVERLAY_GAP;
     }
     y = overlay_badges(p, &t, pos2(canvas.left() + 14.0, y), photo);
@@ -145,15 +146,15 @@ fn overlay_badges(p: &egui::Painter, t: &Tokens, at: Pos2, photo: &lightcraft_ca
     use crate::icons::{Icon, paint};
     use lightcraft_catalog::Flag;
     let flag = match photo.flag {
-        Flag::Pick => Some((Icon::FlagPickFilled, Color32::WHITE)),
-        Flag::Reject => Some((Icon::FlagReject, t.reject)),
+        Flag::Pick => Some((Icon::FlagPickFilled, t.photo_mark)),
+        Flag::Reject => Some((Icon::FlagReject, t.photo_reject)),
         Flag::None => None,
     };
     if !has_overlay_badges(photo) {
         return at.y;
     }
     let stars = photo.rating.min(5);
-    let mut icons: Vec<(Icon, Color32)> = vec![(Icon::StarFilled, Color32::WHITE); stars as usize];
+    let mut icons: Vec<(Icon, Color32)> = vec![(Icon::StarFilled, t.photo_mark); stars as usize];
     icons.extend(flag);
     let side = 12.0;
     let mut x = at.x;
@@ -163,7 +164,7 @@ fn overlay_badges(p: &egui::Painter, t: &Tokens, at: Pos2, photo: &lightcraft_ca
             x += 5.0;
         }
         let r = Rect::from_min_size(pos2(x, at.y + 1.0), vec2(side, side));
-        paint(p, r.translate(vec2(1.0, 1.0)), icon, Color32::from_black_alpha(200));
+        paint(p, r.translate(vec2(1.0, 1.0)), icon, t.shade(200));
         paint(p, r, icon, color);
         x += side + 2.0;
     }
@@ -191,9 +192,10 @@ pub(super) fn filter_pill(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Re
         return;
     }
     let p = ui.painter_at(canvas);
+    let t = Tokens::get(ui.ctx());
     let label =
         chips.iter().map(|c| crate::panels::chips::display_label(c, &app.session.filter, &app.session.catalog)).collect::<Vec<_>>().join("  ·  ");
-    let g = p.layout_no_wrap(crate::i18n::tr_format!("Filtered: {label}", label = label), Tokens::role(ui, TypeRole::Label), Color32::from_gray(225));
+    let g = p.layout_no_wrap(crate::i18n::tr_format!("Filtered: {label}", label = label), Tokens::role(ui, TypeRole::Label), t.photo_text);
     let inset = FILTER_PILL_INSET;
     let w = (g.size().x + 40.0).min((canvas.width() - 2.0 * inset).max(60.0));
     let r = Rect::from_min_size(canvas.min + vec2(inset, inset), vec2(w, FILTER_PILL_HEIGHT));
@@ -206,11 +208,11 @@ pub(super) fn filter_pill(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Re
     if super::host::live(ui) {
         crate::widgets::register_response("loupe:filters", r, &resp);
     }
-    p.rect_filled(r, 10.0, Color32::from_black_alpha(if resp.hovered() { 225 } else { 185 }));
+    p.rect_filled(r, 10.0, t.shade(if resp.hovered() { 225 } else { 185 }));
     let text_clip = Rect::from_min_max(r.min, pos2(r.right() - 24.0, r.max.y));
-    p.with_clip_rect(text_clip).galley(pos2(r.left() + 10.0, r.center().y - g.size().y / 2.0), g, Color32::from_gray(225));
+    p.with_clip_rect(text_clip).galley(pos2(r.left() + 10.0, r.center().y - g.size().y / 2.0), g, t.photo_text);
     let (c, m) = (pos2(r.right() - 13.0, r.center().y), 3.0);
-    let cross = Stroke::new(1.3, if resp.hovered() { Color32::WHITE } else { Color32::from_gray(190) });
+    let cross = Stroke::new(1.3, if resp.hovered() { t.photo_mark } else { t.photo_text_dim });
     p.line_segment([c - vec2(m, m), c + vec2(m, m)], cross);
     p.line_segment([c - vec2(m, -m), c + vec2(m, -m)], cross);
     if resp.clicked() {
@@ -222,13 +224,14 @@ pub(super) fn filter_pill(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Re
 /// embedded JPEG (widget `loupe:cameraPreview`), with what that means on hover.
 pub(super) fn camera_preview_badge(ui: &mut egui::Ui, canvas: Rect, over: Rect) {
     let p = ui.painter_at(canvas);
+    let t = Tokens::get(ui.ctx());
     let text = crate::i18n::tr("Camera preview");
-    let g = p.layout_no_wrap(text.to_string(), Tokens::role(ui, TypeRole::Label), Color32::from_gray(225));
+    let g = p.layout_no_wrap(text.to_string(), Tokens::role(ui, TypeRole::Label), t.photo_text);
     let size = vec2(g.size().x + 16.0, 18.0);
     let over = if over.is_positive() { over } else { canvas };
     let r = Rect::from_min_size(pos2(over.right() - size.x - 8.0, over.top() + 8.0), size);
-    p.rect_filled(r, 9.0, Color32::from_black_alpha(165));
-    p.galley(pos2(r.left() + 8.0, r.center().y - g.size().y / 2.0), g, Color32::from_gray(225));
+    p.rect_filled(r, 9.0, t.shade(165));
+    p.galley(pos2(r.left() + 8.0, r.center().y - g.size().y / 2.0), g, t.photo_text);
     register(ui, "loupe:cameraPreview", r);
     let tip = crate::i18n::tr("The camera's own JPEG, shown until LightCraft has rendered the raw. Judge colour and tone on the rendered photo.");
     super::host::target(ui, "camera-preview-badge", r, super::host::Target::new(format!("{text}: {tip}")).hover_only().tooltip(tip));
@@ -240,12 +243,12 @@ pub(super) fn preview_only_pill(ui: &mut egui::Ui, canvas: Rect, reason: &str) {
     let t = Tokens::get(ui.ctx());
     let p = ui.painter_at(canvas);
     let text = crate::i18n::tr_format!("Preview only — editing the camera's embedded JPEG ({})", crate::widgets::preview_only_variant(reason));
-    let g = p.layout_no_wrap(text, Tokens::role(ui, TypeRole::Label), Color32::WHITE);
+    let g = p.layout_no_wrap(text, Tokens::role(ui, TypeRole::Label), t.photo_mark);
     let size = vec2(g.size().x + 40.0, 26.0);
     let r = Rect::from_min_size(pos2(canvas.center().x - size.x / 2.0, canvas.top() + 12.0), size);
-    p.rect_filled(r, 13.0, Color32::from_black_alpha(185));
-    crate::icons::paint(&p, Rect::from_center_size(pos2(r.left() + 16.0, r.center().y), vec2(15.0, 15.0)), crate::icons::Icon::Info, t.caution);
-    p.galley(pos2(r.left() + 29.0, r.center().y - g.size().y / 2.0), g, Color32::WHITE);
+    p.rect_filled(r, 13.0, t.shade(185));
+    crate::icons::paint(&p, Rect::from_center_size(pos2(r.left() + 16.0, r.center().y), vec2(15.0, 15.0)), crate::icons::Icon::Info, t.photo_caution);
+    p.galley(pos2(r.left() + 29.0, r.center().y - g.size().y / 2.0), g, t.photo_mark);
     register(ui, "notice:previewOnly:loupe", r);
     super::host::target(
         ui,
@@ -352,18 +355,23 @@ pub(crate) fn rendering_overdue_for(
 pub(crate) fn loupe_pill(ui: &egui::Ui, canvas: Rect, over: Rect, navigator: Option<Rect>, id: &str, text: &str, caution: bool) -> Rect {
     let t = Tokens::get(ui.ctx());
     let p = ui.painter_at(canvas);
-    let g = p.layout_no_wrap(text.to_string(), Tokens::role(ui, TypeRole::Label), Color32::from_gray(225));
+    let g = p.layout_no_wrap(text.to_string(), Tokens::role(ui, TypeRole::Label), t.photo_text);
     let inset = if caution { 29.0 } else { 10.0 };
     let size = vec2(g.size().x + inset + 10.0, 20.0);
     let mut r = Rect::from_center_size(pos2(over.center().x, over.bottom() - 12.0 - size.y / 2.0), size);
     if let Some(nav) = navigator.filter(|n| n.expand(8.0).intersects(r)) {
         r = Rect::from_min_size(pos2(nav.right() - size.x, nav.top() - 8.0 - size.y), size);
     }
-    p.rect_filled(r, 10.0, Color32::from_black_alpha(185));
+    p.rect_filled(r, 10.0, t.shade(185));
     if caution {
-        crate::icons::paint(&p, Rect::from_center_size(pos2(r.left() + 16.0, r.center().y), vec2(13.0, 13.0)), crate::icons::Icon::Info, t.caution);
+        crate::icons::paint(
+            &p,
+            Rect::from_center_size(pos2(r.left() + 16.0, r.center().y), vec2(13.0, 13.0)),
+            crate::icons::Icon::Info,
+            t.photo_caution,
+        );
     }
-    p.galley(pos2(r.left() + inset, r.center().y - g.size().y / 2.0), g, Color32::from_gray(225));
+    p.galley(pos2(r.left() + inset, r.center().y - g.size().y / 2.0), g, t.photo_text);
     register(ui, id, r);
     r
 }

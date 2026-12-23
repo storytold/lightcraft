@@ -107,6 +107,7 @@ pub mod trash;
 pub mod trash_job;
 mod view;
 pub mod walk;
+pub mod wb_sample;
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
@@ -235,6 +236,16 @@ impl CheckedDngRedo {
         let updated = Arc::make_mut(proofs);
         for (id, stamp, _, hash) in &self.checked {
             if let Some(proof) = updated.get_mut(id) {
+                if proof.hash != *hash {
+                    if let Some(meta) = ops.iter_mut().find_map(|op| match op {
+                        Op::SetMeta { id: target, meta } if *target == *id => Some(meta),
+                        _ => None,
+                    }) {
+                        cmd::convert::forget_fuji_recipe(meta);
+                    } else if let Some(photo) = session.catalog.photo(*id) {
+                        ops.extend(cmd::convert::forget_fuji_recipe_op(photo));
+                    }
+                }
                 proof.after = *stamp;
                 proof.hash.clone_from(hash);
             }
@@ -586,12 +597,19 @@ pub struct Session {
     pub(crate) pending_sidecar_repairs: Vec<rename::SidecarMove>,
     /// File restores that no longer have a matching undo or redo step.
     pending_trash_restores: Vec<trash_job::TrashRecovery>,
+    /// Irreversible outcomes of the most recent rejected Trash commit in this session.
+    last_failed_trash_commit: Vec<Value>,
+    /// Reports and original-file evidence for files awaiting erase consent in this library.
+    trash_retry_survey: Option<trash_job::TrashRetryReports>,
     pub interaction: Option<Interaction>,
     /// The number the last begun interaction was given ([`Interaction::serial`]).
     interaction_serial: u64,
     /// Set by a command whose change must not rewrite the photo's XMP sidecar even with auto-write on
     /// (a catalog-only edit of data the sidecar writer does not emit); consumed when the command ends.
     pub(crate) skip_auto_write: bool,
+    /// Set by a command that has made files a caller must learn of even when the catalog can't be saved: the save's
+    /// error is then `notSaved` in its result, in place of [`EngineError::NotSaved`]; consumed when the command ends.
+    pub(crate) not_saved_in_result: bool,
     /// The folder metadata save or read waiting for `folder.metadataPump` ([`cmd::folder_metadata`]); dropped when another library opens.
     pub(crate) folder_metadata: Option<cmd::folder_metadata::FolderMetadataJob>,
     /// The photos whose Auto white balance a command left as it was because their pixels didn't load
@@ -884,9 +902,12 @@ impl Session {
             redo: Vec::new(),
             pending_sidecar_repairs: Vec::new(),
             pending_trash_restores: Vec::new(),
+            last_failed_trash_commit: Vec::new(),
+            trash_retry_survey: None,
             interaction: None,
             interaction_serial: 0,
             skip_auto_write: false,
+            not_saved_in_result: false,
             folder_metadata: None,
             auto_wb_kept: Vec::new(),
             auto_wb_memo: Vec::new(),
@@ -1106,7 +1127,8 @@ impl Session {
 
     /// Run `f` as command `id` with what [`Session::execute`] does around every command: the
     /// panic guard, auto versions, XMP sidecar auto-write and the durable save (a failed save is
-    /// `NotSaved`). Not journaled. The app's import task commits its batches this way.
+    /// `NotSaved`, or `notSaved` in the result of a command that asks for that: `not_saved_in_result`).
+    /// Not journaled. The app's import task commits its batches this way.
     pub fn execute_fn(&mut self, id: &str, f: impl FnOnce(&mut Session) -> Result<Value>) -> Result<Value> {
         self.run_command(id, None, f)
     }
@@ -1190,19 +1212,26 @@ impl Session {
             // whatever the command changed, and however it ended: the view points at what is there
             self.reconcile_view();
         }
+        let in_result = self.depth == 0 && std::mem::take(&mut self.not_saved_in_result);
         if self.depth == 0 && self.library.is_some() {
             // Make the command durable before reporting success (natively: handed to the catalog
             // log's own thread, which syncs it right after and holds it until it can). When the command's own records
-            // can't be appended, it fails with `NotSaved`: the change stays applied in memory and
-            // queued, and the next save (any later command, or the frame loop) retries it. Other
-            // persistence trouble (a failed compaction, an older queued change still unwritten by
+            // can't be appended, it fails with `NotSaved`, except that a command which set `not_saved_in_result`
+            // and answers with an object succeeds with the save's error as `notSaved` in its result. Either way the
+            // change stays applied in memory and queued, and the next save (any later command, or the frame loop)
+            // retries it. Other persistence trouble (a failed compaction, an older queued change still unwritten by
             // a command that changed nothing) doesn't fail the command; `library.info` reports it.
             let produced = self.pending_log.len() > log_start;
             if let Err(e @ EngineError::NotSaved(_)) = self.persist()
                 && produced
-                && r.is_ok()
+                && let Ok(v) = &mut r
             {
-                return Err(e);
+                match v {
+                    Value::Object(o) if in_result => {
+                        o.insert("notSaved".into(), Value::from(e.to_string()));
+                    }
+                    _ => return Err(e),
+                }
             }
         }
         r
@@ -1775,7 +1804,10 @@ impl Session {
         if groups.is_empty() {
             return;
         }
-        let recovery = trash_job::TrashRecovery::from_history(self, groups);
+        self.keep_trash_recovery(trash_job::TrashRecovery::from_history(self, groups));
+    }
+
+    fn keep_trash_recovery(&mut self, recovery: trash_job::TrashRecovery) {
         if recovery.pending() > 0 {
             self.pending_trash_restores.push(recovery);
         }
@@ -1956,6 +1988,11 @@ impl Session {
         })
     }
 
+    /// Whether the next Redo restores paths from Relink or Find Missing without a new probe.
+    pub fn redo_is_relink(&self) -> bool {
+        self.redo.last().is_some_and(|entry| matches!(entry.label.as_str(), cmd::missing::RELINK_LABEL | cmd::missing::FIND_LABEL))
+    }
+
     pub fn redo_step(&mut self) -> Result<String> {
         self.redo_step_with(&rename::RealFs)
     }
@@ -1998,6 +2035,11 @@ impl Session {
 
     fn redo_checked_step(&mut self, fs: &dyn rename::MoveFs) -> Result<String> {
         let mut e = self.redo.pop().ok_or_else(|| EngineError::Other("nothing to redo".into()))?;
+        match e.label.as_str() {
+            cmd::missing::RELINK_LABEL => e.op = cmd::missing::redo_relink(&self.catalog, e.op),
+            cmd::missing::FIND_LABEL => cmd::missing::redo_find(&self.catalog, &mut e.op),
+            _ => {}
+        }
         let album_order = self.album_removal_order(&e.op);
         // Finish the drag with its original Auto Sync selection. A new edit
         // clears redo, so hold this entry out of the stack until it commits.
@@ -2225,6 +2267,22 @@ impl Session {
 
     pub fn develop_of(&self, id: PhotoId) -> Option<Arc<DevelopSettings>> {
         self.catalog.photo(id).map(|p| p.develop.clone())
+    }
+
+    /// The most masks whose adjustments a photo's full-size export applies, and its previews with it (`None`: its size is
+    /// unknown). The adjustments of a mask past it are left out ([`Self::masks_past_limit`]); Lens Blur can still keep
+    /// what it selects in focus. An export enlarged past the photo's size can apply fewer; a demo photo, drawn afresh at
+    /// each size, can show more in a preview than its export has.
+    pub fn max_masks(&self, id: PhotoId) -> Option<usize> {
+        let p = self.catalog.photo(id).filter(|p| p.width > 0 && p.height > 0)?;
+        Some(lightcraft_pipeline::masks::cap_for(p.width as usize, p.height as usize))
+    }
+
+    /// The photo's masks whose adjustments its renders leave out because [`Self::max_masks`] others come before them, in
+    /// order. A hidden mask, or one without components, is never one.
+    pub fn masks_past_limit(&self, id: PhotoId) -> Vec<u32> {
+        let (Some(p), Some(max)) = (self.catalog.photo(id), self.max_masks(id)) else { return Vec::new() };
+        lightcraft_pipeline::masks::past_limit(&p.develop.masks, max).map(|m| m.id).collect()
     }
 
     /// Change a photo's develop settings. During an interaction the change is previewed without an

@@ -2,6 +2,86 @@
 
 ## Unreleased
 
+### Move Files to Trash from automation
+- `photo.trashFiles` removes the selected photos or the photos named in `ids` from the library and moves
+  their files and unshared XMP sidecars to the system Trash. This runs immediately, without a confirmation.
+  To do the same for all photos in Recently Deleted, use `library.emptyRecentlyDeleted {"files": "trash"}`.
+  Empty Recently Deleted still keeps files on disk by default.
+- If a file needs to move and its disk has no Trash, the photo and file stay in place and the result lists
+  the photo ID in `noTrash`. A file shared with a photo that stays in the library stays on disk, so the
+  selected photo's record can be removed without appearing in `noTrash`. Passing `"noTrash": "delete"`
+  explicitly allows permanent erasure on those disks. Undo can restore the library records and recover
+  files still available in the Trash. It cannot recover erased files. Where the system cannot tell in
+  advance that a disk has no Trash (as on Linux), the first `"noTrash": "delete"` call erases nothing: it
+  returns the photo in `noTrash` with a `retryOf`, and erasing needs a second call with that report.
+- To retry `photo.trashFiles`, pass the approved photo IDs in `ids` together with the report's
+  `retryOf` value and `"noTrash": "delete"`. The report does not select the photos for you.
+- For Empty Recently Deleted, pass `retryOf` with `"files": "trash"` and `"noTrash": "delete"` to
+  target only reported photos still in the bin. Without `retryOf`, the entire current bin is targeted.
+- If a file was replaced or relinked between attempts, check `changedOriginals` in the result. Verify
+  each listed photo's current file and get fresh approval before retrying. After restarting LightCraft,
+  request a new `noTrash` list before allowing permanent deletion.
+- `sidecarsLeft` reports XMP sidecars left behind for originals that moved or were erased. Sidecars stay
+  on disk after permanent erasure, when another photo needs them, or when the sidecar move fails.
+  If an original's move fails, its sidecars stay with it.
+- If Undo cannot put a file back, run Redo, clear the obstruction at the original path, then run Undo
+  again. If a new edit discarded Redo, or a failed command left a restore pending outside history,
+  clear the obstruction and run `library.retryTrashRestores` in the same session. A pending XMP
+  sidecar stays in the Trash until the retry can verify the original at its old path.
+- Restore requests do not survive a restart. After an interruption, check the system Trash for missing
+  originals and sidecars and put them back manually before repeating cleanup.
+- Keep other programs from changing files during permanent deletion. The identity check and removal
+  are separate operations. If catalog removal unexpectedly fails after erasure, the error identifies
+  the erased originals. `library.lastFailedTrashCommit` lists their IDs, paths and whether each record
+  was removed. Neither Undo nor the system Trash can recover permanently erased files.
+- A home Trash that is a symbolic link you own is used where it leads, if that folder is yours and private
+  (or inside a private folder of yours). It takes only files on the disk it leads to; a file on another
+  disk, including the disk the link itself is on, uses that disk's own Trash. `files/`, `info/` and a
+  disk's own Trash must not be links.
+- An external disk can use its own Trash even when the home Trash cannot be created. Moving files to
+  the Trash is unavailable on Windows and in the browser.
+
+### Fewer file checks for the Missing Photos count
+- With My Photos open, LightCraft checks library files in the background and updates the count as files
+  disappear or return. It checks new and moved files as they change. Rating a photo, adding a keyword or
+  changing an album no longer triggers another scan of the whole library.
+- Full checks start when you open a library and resume five minutes after the previous round ends.
+  They pause during imports, import review scans, folder synchronization and Local folder listings.
+  Switching libraries stops the previous library’s check.
+
+### See what the White Balance Selector is about to pick
+- While the selector is armed, a loupe beside the pointer (or the keyboard cursor) magnifies the pixels it would
+  sample and shows their red, green and blue in percent with the current white balance applied, so a neutral spot
+  reads equal numbers. Exposure and tone are not included. Options under the White Balance row hide the loupe, set
+  the sample size, and keep the selector open after a pick until you press Escape or its button. Agents:
+  `develop.wbSample`, `develop.wbPick {size}` and `tool.wbOptions` (issue #6528).
+
+### A Global wheel in Color Grading
+- Color Grading has a fifth tab, **Global**, for the wheel that tints all tones at once, with its Hue, Saturation and
+  Luminance. Its tint already showed on photos imported with one, but the panel had no way to see or change it. A dot on
+  the tab marks a photo whose Global saturation or luminance is not zero, and an eye-off mark on it shows while the
+  Global eye hides that wheel for viewing, so the tab says so from 3-Way too (issue #6521).
+
+### Edit In opens the copies it made when a later photo fails
+- When Edit In ran on several photos and one of them could not get its copy (a full disk, a file that is gone), the
+  copies already made stayed in the library but nothing opened and only the error showed. Now those copies are
+  selected and open in the editor, and the message says how many photos got no copy and why. Edit In stops at the
+  first photo that fails. Agents: `photo.editExternal` then succeeds with `notMade: [{id, error?}]` beside `copies`
+  (the photo that failed, with its `error`, and those not tried after it); it is still an error when no copy was made.
+  When the library can't be saved after the copies were made, `notSaved` gives the reason beside them, in place of an
+  error without them (issue #6116). `lightcraft-cli run`, `lightcraft-cli snapshot` and the MCP `command_batch`
+  tool still count that as a failure. When saving works again, the message keeps saying which photos got no copy.
+
+### Preview a Color Mixer band's range
+- Hold **Alt** (**Option** on a Mac) while dragging a **Hue**, **Saturation** or **Luminance** slider to see the
+  selected colours against grey. The preview and histogram leave out that band's edits until you release Alt.
+  The preview estimates the range from the rendered photo, so strong colour edits or desaturation can change
+  which colours appear highlighted. B&W mix sliders have no range preview (issue #3397).
+
+### A clearer selection in the filmstrip
+- A selected thumbnail in the filmstrip now has a ring set a little apart from the picture, in place of the grey
+  cell behind it. The active photo's ring is the heavier one. The grid, Compare and Survey are unchanged.
+
 ### Raws can start from the camera's sharpening and noise reduction
 - Nikon Z cameras record their Picture Control's sharpening (and, on the Z 8, Z 9 and Z f, its clarity and mid-range
   sharpening) and their noise reduction in every NEF. Turn on Settings → Import → **Use the sharpening and noise

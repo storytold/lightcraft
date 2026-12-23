@@ -448,6 +448,7 @@ pub fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
 /// Band colours for the 8 colour-mixer bands (swatches and tracks).
 pub const BAND_COLORS: [&str; 8] = ["#aa0000", "#bb6600", "#aaaa00", "#009900", "#00aaaa", "#0044cc", "#7722aa", "#aa0077"];
 
+// data: a track shows the colours its slider produces, the same in every theme
 fn track_stops(track: &Track) -> Option<Vec<Color32>> {
     Some(match track {
         Track::Plain | Track::Centered => return None,
@@ -518,7 +519,7 @@ pub(crate) fn announce_disclosure(resp: &egui::Response, enabled: bool, expanded
 }
 
 /// Radius of the dot after the title of a section that holds changes.
-const EDITED_DOT_RADIUS: f32 = 3.0;
+pub(crate) const EDITED_DOT_RADIUS: f32 = 3.0;
 
 /// Collapsible section header ("› Light"). Returns the header's output (a click toggles) and, when its eye was
 /// clicked, the new state of the section's switch. `edited`: the section holds changes, shown as a dot after the title

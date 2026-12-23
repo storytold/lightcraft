@@ -347,7 +347,7 @@ should come before the full file-local fit for these models is open until one is
 
 ## Smart previews and the look version
 
-**Before downgrading**, check that you can reconnect your originals. Smart Preview names now include the RAW interpretation for all RAW formats, including DNG and ORF. An older build that looks up previews by file content alone may miss them. Catalog format 28 protects the infrared setting from older writers. For builds that support only format 27 or earlier, [restore the pre-upgrade catalog](catalog-persistence.md#going-back-to-an-older-version) first. Reconnect originals and run Build Smart Previews in the older build before going offline.
+**Before downgrading**, check that you can reconnect your originals. Smart Preview names now include the RAW interpretation for all RAW formats, including DNG and ORF. An older build that looks up previews by file content alone may miss them. Catalog format 29 protects the infrared setting from older writers. For builds that support only format 28 or earlier, [restore the pre-upgrade catalog](catalog-persistence.md#going-back-to-an-older-version) first. Reconnect originals and run Build Smart Previews in the older build before going offline.
 
 **After upgrading**, cached renders, grid thumbnails and loupe previews of RAW photos other than ORF that open from their embedded JPEG are keyed by that interpretation too, so the ones cached before the upgrade no longer match and are drawn again once. This is the same one-time cache loss as a render cache version bump. Photos developed from their sensor data keep their cache hits. If such a photo's original is offline and it has no Smart Preview, its grid thumbnail and loupe preview cannot be redrawn until the original is reconnected.
 

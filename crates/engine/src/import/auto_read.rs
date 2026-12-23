@@ -138,6 +138,34 @@ impl AutoRead {
     }
 }
 
+/// The threads the reads run on, with the parallel work inside each decode, so that none of it queues on rayon's global
+/// pool, which serves the interactive work (the loupe, exports) and has no priorities. Three quarters of the machine: half
+/// made an import a third longer or more; and at least two threads: with one, a two-core machine took twice as long.
+/// `None` where the threads can't start: the reads then run on the global pool.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn read_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+        rayon::ThreadPoolBuilder::new().num_threads((cores * 3 / 4).max(2)).thread_name(|i| format!("lc-import-auto-{i}")).build().ok()
+    })
+    .as_ref()
+}
+
+/// The browser build has no threads of its own to start.
+#[cfg(target_arch = "wasm32")]
+fn read_pool() -> Option<&'static rayon::ThreadPool> {
+    None
+}
+
+/// Run `work` (the decodes of a batch) on the reads' own pool, so its parallel parts stay there.
+pub(super) fn on_read_pool<R: Send>(work: impl FnOnce() -> R + Send) -> R {
+    match read_pool() {
+        Some(pool) => pool.install(work),
+        None => work(),
+    }
+}
+
 /// Which new photos the import reads, and how: taken from the session when the job is made.
 #[derive(Clone)]
 pub(super) struct AutoReader {
@@ -342,11 +370,13 @@ impl AutoReader {
                 asked.push((i, from, self.ask_look(r)));
             }
         }
+        if asked.is_empty() {
+            return false;
+        }
         // (a read is started only when no Cancel came before it; `None`: it was not). Each is measured as soon as it is
         // decoded (unless a negative may come first), so the thumbnails alive at once are those being decoded.
-        let loaded: Vec<Option<Result<AutoRead, String>>> = asked
-            .par_iter()
-            .map(|(_, from, look)| {
+        let loaded: Vec<Option<Result<AutoRead, String>>> = on_read_pool(|| {
+            let read_one = |(_, from, look): &(usize, SourceRef, Option<SourceRef>)| {
                 (!cancel.load(Relaxed)).then(|| {
                     let mut read = AutoRead::new(from.load_source()?, false);
                     if let Some(look) = look {
@@ -354,8 +384,9 @@ impl AutoReader {
                     }
                     Ok(read)
                 })
-            })
-            .collect();
+            };
+            asked.par_iter().map(read_one).collect()
+        });
         let mut cut = false;
         for ((i, from, _), read) in asked.into_iter().zip(loaded) {
             let Some(slot) = items.get_mut(i) else { continue };

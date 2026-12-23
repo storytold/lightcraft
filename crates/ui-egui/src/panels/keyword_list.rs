@@ -9,7 +9,7 @@ use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::access::SetPosition;
 use craft::ui::runtime::focus::focused_rec;
 use craft::ui::text::TextField;
-use egui::{Align2, Color32, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
+use egui::{Align2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use lightcraft_catalog::keywords::{KeywordInfo, KeywordNode, same};
 use lightcraft_catalog::{Catalog, PhotoId};
 use serde_json::json;
@@ -362,7 +362,7 @@ pub fn drag_feedback(app: &mut LightcraftApp, ctx: &egui::Context) {
         |ui| {
             // Drag ghost: the same fixed pill shape as every drag ghost, not a layout gap.
             egui::Frame::NONE.fill(t.accent).corner_radius(10.0).inner_margin(egui::Margin::symmetric(9, 3)).show(ui, |ui| {
-                ui.label(egui::RichText::new(name).color(Color32::WHITE).font(Tokens::role(ui, TypeRole::BodyStrong)));
+                ui.label(egui::RichText::new(name).color(t.on_accent).font(Tokens::role(ui, TypeRole::BodyStrong)));
             });
         },
     );

@@ -37,6 +37,13 @@ pub use headless::{Headless, encode_image, expand_paths, expand_startup_paths, w
 pub use server::{PROTOCOL_VERSION, Server};
 pub use tools::{COMMAND_TOOL_PREFIX, ToolResult, call_tool, command_tool_name, helper_tools, tool_definitions};
 
+/// Whether a command's result is Edit In's copies with `notSaved`: the library couldn't be saved. The command
+/// answers with the copies instead of an error, so a runner of several commands counts the step as failed, as it
+/// does a failed save of any other command.
+pub fn copies_not_saved(result: &serde_json::Value) -> bool {
+    result["copies"].is_array() && result["notSaved"].is_string()
+}
+
 /// Default control-channel address of the desktop app (`lightcraft --control 7980`).
 pub const DEFAULT_ADDR: &str = "127.0.0.1:7980";
 

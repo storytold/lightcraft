@@ -82,7 +82,7 @@ one-way step, the upgrade first keeps the files the library was, byte for byte, 
   version may have added changes while the library stayed in its old format: they are in the log it opened with, and
   an older version may refuse them.) Until then, changes
   go on being appended to the library as it is, so that they can be saved at all where there is no room for a copy of
-  its files. Changes carrying enabled infrared settings require a format 28 snapshot first. If an older snapshot or
+  its files. Changes carrying enabled infrared settings require a format 29 snapshot first. If an older snapshot or
   a replayed log record already contains enabled infrared settings, the library requires a successful upgrade to
   open. (If the session ends without that snapshot, the next open keeps the log as it is then, which holds
   those changes, and tells so; the files kept earlier stay beside it.)

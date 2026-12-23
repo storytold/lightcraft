@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::auto_read::{AutoRead, AutoReader};
+use super::auto_read::{AutoRead, AutoReader, on_read_pool};
 use super::job::{PreparedItem, ReadyFile};
 use super::{ImportDefaults, Photo, PhotoId, Source};
 use crate::media::{FileLoader, SourceRef};
@@ -246,13 +246,16 @@ impl ScanReader {
                 asked.push(Ask { i, scan, look_scan, auto, d: p.develop, look: p.import_look, before_recipe });
             }
         }
-        // (a few files at once: each is a preview-size image until it is measured)
-        let batch = rayon::current_num_threads().clamp(1, 4);
+        if asked.is_empty() {
+            return false;
+        }
+        // (a few files at once: each is a preview-size image until it is measured; no more than the pool has
+        // threads, or a batch would wait for a second round)
+        let batch = on_read_pool(rayon::current_num_threads).clamp(1, 4);
         let mut cut = false;
         for chunk in asked.chunks(batch) {
-            let read: Vec<Option<(Option<ScanRead>, Option<AutoRead>)>> = chunk
-                .par_iter()
-                .map(|a| {
+            let read: Vec<Option<(Option<ScanRead>, Option<AutoRead>)>> = on_read_pool(|| {
+                let read_one = |a: &Ask| {
                     if cancel.load(Relaxed) {
                         return None;
                     }
@@ -295,8 +298,9 @@ impl ScanReader {
                         }
                     });
                     Some((scan, auto_read))
-                })
-                .collect();
+                };
+                chunk.par_iter().map(read_one).collect()
+            });
             for (a, read) in chunk.iter().zip(read) {
                 let Some(slot) = items.get_mut(a.i) else { continue };
                 match read {
