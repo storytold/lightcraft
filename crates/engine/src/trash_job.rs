@@ -1652,6 +1652,12 @@ impl TrashRecovery {
         self.restore(Some(s), pending, RestoreMode::Retry).note
     }
 
+    /// Put the files back original first: a sidecar comes back only after its original did, so a
+    /// file that took the original's place never gets the old sidecar. What cannot come back stays pending.
+    fn put_back_together(&mut self, s: &Session, taken: impl IntoIterator<Item = Taken>) -> Option<String> {
+        self.restore(Some(s), taken.into_iter().map(RecoveryGroup::from_taken), RestoreMode::Together).note
+    }
+
     fn compensate(&mut self, s: &Session, taken: impl IntoIterator<Item = Taken>) -> Option<String> {
         self.restore(Some(s), taken.into_iter().map(RecoveryGroup::from_taken), RestoreMode::Compensate).note
     }
@@ -1804,7 +1810,7 @@ impl TrashWork {
         let groups = std::mem::take(&mut moved.groups);
         if !Arc::ptr_eq(&moved.library, &s.library_identity) {
             let why = "the library changed before the Trash operation could finish";
-            let note = recovery.compensate(s, groups.into_iter().map(|(_, taken)| taken));
+            let note = recovery.put_back_together(s, groups.into_iter().map(|(_, taken)| taken));
             return Err(bad(c, note.map_or_else(|| why.to_string(), |note| format!("{why}; {note}"))));
         }
         // Invalidate only paths that went. A successful put-back repopulates the cache.
@@ -1847,7 +1853,7 @@ impl TrashWork {
                     }
                     None => {
                         lost += taken.files().filter(|t| t.now == Whereabouts::Erased).count();
-                        if let Some(note) = recovery.compensate(s, [taken]) {
+                        if let Some(note) = recovery.put_back_together(s, [taken]) {
                             first_unresolved.get_or_insert(failed.len());
                             why = format!("{why}: {note}");
                         }

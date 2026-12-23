@@ -716,6 +716,28 @@ fn a_cancelled_job_keeps_the_photos_it_did_not_reach() {
 }
 
 #[test]
+fn a_job_finished_in_another_library_keeps_a_sidecar_away_from_a_file_that_took_its_original_s_place() {
+    let dir = Scratch::new("other-library-replaced");
+    let (a, sidecar) = (dir.file("a.jpg", "A"), dir.file("a.xmp", "<xmp/>"));
+    let mut s = session(&dir);
+    let ia = add(&mut s, &a);
+    let never = AtomicBool::new(false);
+    let plan = TrashPlan::new(&s, &[PhotoId(ia)], "photo.trashFiles").unwrap();
+    let survey = plan.survey(&never, None);
+    let work = plan.resolve(&s, survey).unwrap().work_real(&never, None);
+    std::fs::write(&a, "another file").unwrap();
+    s.library_identity = Arc::new(());
+    let mut finish = work.finish(&mut s, "photo.trashFiles");
+    assert!(finish.result.is_err());
+    assert!(!exists(&sidecar), "the sidecar is not put beside a file that is not its original");
+    assert_eq!(finish.recovery.pending(), 2, "both wait in the Trash");
+    std::fs::remove_file(&a).unwrap();
+    assert_eq!(finish.recovery.retry(&s), None);
+    assert!(exists(&a) && exists(&sidecar) && in_bin(&dir).is_empty());
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "A");
+}
+
+#[test]
 fn a_job_finished_in_another_library_puts_the_files_back() {
     let dir = Scratch::new("other-library");
     let paths: Vec<String> = (1..=2).map(|i| dir.file(&format!("p{i}.jpg"), "x")).collect();
@@ -2235,9 +2257,13 @@ fn compensation_retries_only_files_it_could_not_put_back() {
         let error = finished.result.unwrap_err().to_string();
         assert!(error.contains("could not be put back"), "{error}");
         assert!(!error.contains("nothing was changed"), "{error}");
-        assert_eq!(finished.recovery.pending(), 1);
-        assert!(has(&s, id.0) && exists(&sidecar));
+        // a photo changed meanwhile: the sidecar waits in the Trash for its original, which cannot
+        // come back yet; a refused commit puts the sidecar back whatever became of the original
+        let (pending, sidecar_back) = if refuse_commit { (1, true) } else { (2, false) };
+        assert_eq!(finished.recovery.pending(), pending);
+        assert!(has(&s, id.0) && exists(&sidecar) == sidecar_back);
         assert!(finished.recovery.retry(&s).is_some());
+        assert_eq!(exists(&sidecar), sidecar_back);
         assert_eq!(std::fs::read_to_string(&photo).unwrap(), "IN THE WAY");
 
         std::fs::remove_file(&photo).unwrap();
