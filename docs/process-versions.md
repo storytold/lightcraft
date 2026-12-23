@@ -69,9 +69,9 @@ size the mask renders) paints the pixel it lands in, as if it lay over that pixe
 (`masks::small_dab_pixel`, #5400). Dabs are drawn on the pixels whose centres they cover, so one
 that small could fall between four centres and paint nothing: whether a click painted depended on
 where it landed, and a thin stroke broke up into dots on small previews. CPU, GPU and the live
-stroke share the rule, on every process. Dabs of 0.71 px and wider render exactly as before, so
-strokes at their saved sizes are unchanged in full-size renders. It landed in place as a bug fix: a
-click that paints nothing is not a look anyone chose.
+stroke share the rule, on every process. Dabs of 0.71 px and wider render exactly as before;
+narrower ones can differ at any output size, full size included. The saved strokes themselves don't
+change. It landed in place as a bug fix: a click that paints nothing is not a look anyone chose.
 
 **Lettering under Highlights and Shadows** (V8) no longer grows blocks of the wrong tone. V2's base
 is the edge-aware filter of a separable median alone. Dark lettering on a bright panel (a bus
