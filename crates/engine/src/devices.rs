@@ -219,6 +219,162 @@ pub fn dcim_in(root: &std::path::Path) -> Option<std::path::PathBuf> {
     std::fs::read_dir(root).ok()?.flatten().map(|e| e.path()).find(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("DCIM")) && p.is_dir())
 }
 
+/// How long an alias lookup waits for uncached mount parents to resolve when a scanned path has a
+/// `DCIM` ancestor that did not match any configured mount parent lexically. Fast local symlinks
+/// resolve in under a millisecond; a stalled network mount parent times out without hanging the
+/// import review.
+#[cfg(not(target_arch = "wasm32"))]
+const PARENT_ALIAS_TIMEOUT: Duration = Duration::from_millis(100);
+
+type ParentResolver = dyn Fn(&std::path::Path) -> Option<std::path::PathBuf> + Send + Sync;
+
+#[derive(Default)]
+struct AliasEntry {
+    resolved: Option<Option<std::path::PathBuf>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    checked: Option<std::time::Instant>,
+    refreshing: bool,
+}
+
+/// Cached, non-blocking resolver for mount-parent aliases (e.g. `/var` → `/private/var` or a
+/// symlinked folder in `LIGHTCRAFT_DEVICE_ROOTS`). Each parent refreshes independently off the
+/// calling thread so one stalled mount never blocks another parent or a local import review.
+pub struct ParentAliasCache {
+    resolver: Box<ParentResolver>,
+    #[cfg(not(target_arch = "wasm32"))]
+    max_age: Duration,
+    #[cfg(not(target_arch = "wasm32"))]
+    wait: Duration,
+    entries: Mutex<std::collections::HashMap<std::path::PathBuf, AliasEntry>>,
+}
+
+impl ParentAliasCache {
+    /// Create a cache backed by `resolver`, caching entries for `max_age` and waiting at most
+    /// `wait` for uncached parents to resolve.
+    pub fn new(
+        resolver: impl Fn(&std::path::Path) -> Option<std::path::PathBuf> + Send + Sync + 'static,
+        max_age: Duration,
+        wait: Duration,
+    ) -> Arc<Self> {
+        #[cfg(target_arch = "wasm32")]
+        let _ = (max_age, wait);
+        Arc::new(ParentAliasCache {
+            resolver: Box::new(resolver),
+            #[cfg(not(target_arch = "wasm32"))]
+            max_age,
+            #[cfg(not(target_arch = "wasm32"))]
+            wait,
+            entries: Mutex::default(),
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn spawn_refresh(self: &Arc<Self>, parent: std::path::PathBuf, notify: Option<std::sync::mpsc::Sender<Option<std::path::PathBuf>>>) -> bool {
+        let me = self.clone();
+        let key = parent.clone();
+        let spawned = std::thread::Builder::new().name("lightcraft-device-parent".into()).spawn(move || {
+            let resolved = (me.resolver)(&parent);
+            {
+                let mut map = me.entries.lock().unwrap_or_else(|e| e.into_inner());
+                let entry = map.entry(parent).or_default();
+                entry.resolved = Some(resolved.clone());
+                entry.checked = Some(std::time::Instant::now());
+                entry.refreshing = false;
+            }
+            if let Some(tx) = notify {
+                let _ = tx.send(resolved);
+            }
+        });
+        if spawned.is_err() {
+            let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = map.get_mut(&key) {
+                entry.refreshing = false;
+            }
+            return false;
+        }
+        true
+    }
+
+    /// Whether any parent in `parents` resolves (canonically) to one of `targets`.
+    ///
+    /// Cached answers are checked immediately; uncached parents resolve concurrently off-thread
+    /// up to `self.wait` so a fast alias matches at once while a stalled parent cannot hang the
+    /// caller. A parent already refreshing in the background is never spawned again or waited on.
+    pub fn resolve_matching(self: &Arc<Self>, parents: &[std::path::PathBuf], targets: &[std::path::PathBuf]) -> bool {
+        if parents.is_empty() || targets.is_empty() {
+            return false;
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            parents.iter().any(|p| (self.resolver)(p).is_some_and(|c| targets.iter().any(|t| path_eq(t, &c))))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (tx, rx) = std::sync::mpsc::channel::<Option<std::path::PathBuf>>();
+            let mut pending = 0usize;
+            for parent in parents {
+                if parent.as_os_str().is_empty() {
+                    continue;
+                }
+                let (cached, need_spawn, notify_waiter) = {
+                    let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+                    let entry = map.entry(parent.clone()).or_default();
+                    let cached = entry.resolved.clone();
+                    let stale = entry.checked.is_none_or(|t| t.elapsed() >= self.max_age);
+                    if !entry.refreshing && (cached.is_none() || stale) {
+                        entry.refreshing = true;
+                        (cached.clone(), true, cached.is_none())
+                    } else {
+                        (cached, false, false)
+                    }
+                };
+                if let Some(Some(canon)) = cached
+                    && targets.iter().any(|t| path_eq(t, &canon))
+                {
+                    if need_spawn {
+                        self.spawn_refresh(parent.clone(), None);
+                    }
+                    return true;
+                }
+                if need_spawn {
+                    if notify_waiter {
+                        if self.spawn_refresh(parent.clone(), Some(tx.clone())) {
+                            pending += 1;
+                        }
+                    } else {
+                        self.spawn_refresh(parent.clone(), None);
+                    }
+                }
+            }
+            drop(tx);
+            if pending == 0 {
+                return false;
+            }
+            let deadline = std::time::Instant::now() + self.wait;
+            for _ in 0..pending {
+                let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                    break;
+                };
+                match rx.recv_timeout(rem) {
+                    Ok(Some(canon)) if targets.iter().any(|t| path_eq(t, &canon)) => return true,
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+            false
+        }
+    }
+}
+
+fn global_parent_aliases() -> &'static Arc<ParentAliasCache> {
+    static ALIASES: std::sync::OnceLock<Arc<ParentAliasCache>> = std::sync::OnceLock::new();
+    #[cfg(not(target_arch = "wasm32"))]
+    let wait = PARENT_ALIAS_TIMEOUT;
+    #[cfg(target_arch = "wasm32")]
+    let wait = Duration::ZERO;
+    ALIASES.get_or_init(|| ParentAliasCache::new(|p| std::fs::canonicalize(p).ok(), MAX_AGE, wait))
+}
+
 /// Collapse `.` and `..` components without touching the filesystem so lexical comparisons don't
 /// mistake `/media/SD/../local/a.jpg` for a file inside `/media/SD`.
 fn normalize_lexical(path: &std::path::Path) -> std::path::PathBuf {
@@ -240,6 +396,43 @@ fn normalize_lexical(path: &std::path::Path) -> std::path::PathBuf {
     out
 }
 
+/// Compare two path components, handling Windows case-insensitivity and verbatim `\\?\X:` drive
+/// prefixes returned by `std::fs::canonicalize`.
+fn same_component(a: std::path::Component<'_>, b: std::path::Component<'_>) -> bool {
+    use std::path::{Component, Prefix};
+    if cfg!(windows) {
+        match (a, b) {
+            (Component::Prefix(pa), Component::Prefix(pb)) => match (pa.kind(), pb.kind()) {
+                (Prefix::Disk(da) | Prefix::VerbatimDisk(da), Prefix::Disk(db) | Prefix::VerbatimDisk(db)) => da.eq_ignore_ascii_case(&db),
+                _ => pa.as_os_str().to_string_lossy().eq_ignore_ascii_case(&pb.as_os_str().to_string_lossy()),
+            },
+            _ => a.as_os_str().to_string_lossy().eq_ignore_ascii_case(&b.as_os_str().to_string_lossy()),
+        }
+    } else {
+        a == b
+    }
+}
+
+/// Whether `a` and `b` denote the same path by components.
+fn path_eq(a: &std::path::Path, b: &std::path::Path) -> bool {
+    if a.as_os_str().is_empty() || b.as_os_str().is_empty() {
+        return false;
+    }
+    if cfg!(windows) {
+        let mut pa = a.components();
+        let mut pb = b.components();
+        loop {
+            match (pa.next(), pb.next()) {
+                (None, None) => return true,
+                (Some(ca), Some(cb)) if same_component(ca, cb) => {}
+                _ => return false,
+            }
+        }
+    } else {
+        a == b
+    }
+}
+
 /// Whether `path` is equal to or inside `root` by path components (case-insensitive on Windows).
 fn path_within(path: &std::path::Path, root: &std::path::Path) -> bool {
     if root.as_os_str().is_empty() || path.as_os_str().is_empty() {
@@ -249,7 +442,7 @@ fn path_within(path: &std::path::Path, root: &std::path::Path) -> bool {
         let mut p = path.components();
         for rc in root.components() {
             let Some(pc) = p.next() else { return false };
-            if !pc.as_os_str().to_string_lossy().eq_ignore_ascii_case(&rc.as_os_str().to_string_lossy()) {
+            if !same_component(pc, rc) {
                 return false;
             }
         }
@@ -343,6 +536,97 @@ where
 }
 
 /// Whether any path in `paths` lies on a mounted camera or memory card (a volume with a `DCIM`
+/// folder) under `parents`, or on Windows drives `D:`–`Z:` when `check_windows_drives` is set,
+/// resolving mount-parent aliases through `aliases`.
+///
+/// Inspects each source path's own ancestors for a `DCIM` folder first so ordinary local paths
+/// never touch any configured mount parent. When a `DCIM` ancestor exists, lexical matches and
+/// parents that are already prefixes of the input path are checked before consulting `aliases`
+/// (which resolves remaining parents off-thread with a bounded wait).
+pub fn any_path_on_mounted_device_with<I, P>(
+    paths: I,
+    parents: &[std::path::PathBuf],
+    check_windows_drives: bool,
+    aliases: &Arc<ParentAliasCache>,
+) -> bool
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<std::path::Path>,
+{
+    let mut paths = paths.into_iter().peekable();
+    if paths.peek().is_none() {
+        return false;
+    }
+    let lex_parents: Vec<(std::path::PathBuf, std::path::PathBuf)> =
+        parents.iter().filter(|p| !p.as_os_str().is_empty()).map(|p| (p.clone(), normalize_lexical(p))).collect();
+    let mut parent_cache: std::collections::HashMap<std::path::PathBuf, Option<std::path::PathBuf>> = std::collections::HashMap::new();
+    let mut dcim_cache: std::collections::HashMap<std::path::PathBuf, bool> = std::collections::HashMap::new();
+    let mut drive_cache: std::collections::HashMap<std::path::PathBuf, bool> = std::collections::HashMap::new();
+    let mut deferred_targets: Vec<std::path::PathBuf> = Vec::new();
+    for item in paths {
+        let path = item.as_ref();
+        if path.as_os_str().is_empty() {
+            continue;
+        }
+        let lex = normalize_lexical(path);
+        let resolved = canonicalize_cached(path, &mut parent_cache).unwrap_or_else(|| lex.clone());
+        if check_windows_drives
+            && let Some(drive) = windows_card_drive(&resolved)
+            && *drive_cache.entry(drive.clone()).or_insert_with(|| dcim_in(&drive).is_some())
+        {
+            return true;
+        }
+        if lex_parents.is_empty() {
+            continue;
+        }
+        // Only ancestors of the source path itself can be a card volume containing it. If none
+        // holds a `DCIM` folder, this path cannot live on a camera/card regardless of what mount
+        // parents (or stalled mounts) are configured.
+        let start = if resolved.is_file() { resolved.parent() } else { Some(resolved.as_path()) };
+        let mut vol_parents: Vec<std::path::PathBuf> = Vec::new();
+        if let Some(dir) = start {
+            for ancestor in dir.ancestors() {
+                let Some(parent) = ancestor.parent() else { break };
+                if parent.as_os_str().is_empty() {
+                    break;
+                }
+                let has_dcim = *dcim_cache.entry(ancestor.to_path_buf()).or_insert_with(|| !ancestor.is_symlink() && dcim_in(ancestor).is_some());
+                if has_dcim {
+                    let parent_buf = parent.to_path_buf();
+                    if !vol_parents.contains(&parent_buf) {
+                        vol_parents.push(parent_buf);
+                    }
+                }
+            }
+        }
+        if vol_parents.is_empty() {
+            continue;
+        }
+        // Fast lexical check against configured parents (zero I/O on parents).
+        if lex_parents.iter().any(|(_, lp)| vol_parents.iter().any(|vp| path_eq(vp, lp))) {
+            return true;
+        }
+        // If the uncanonicalized input path already lay under a configured parent (e.g. a mount
+        // alias like `/var/folders/...`), resolve only that related parent without touching others.
+        let related: Vec<std::path::PathBuf> =
+            lex_parents.iter().filter(|(_, lp)| child_under(&lex, lp).is_some()).map(|(raw, _)| raw.clone()).collect();
+        if !related.is_empty() && aliases.resolve_matching(&related, &vol_parents) {
+            return true;
+        }
+        for vp in vol_parents {
+            if !deferred_targets.iter().any(|t| path_eq(t, &vp)) {
+                deferred_targets.push(vp);
+            }
+        }
+    }
+    if deferred_targets.is_empty() {
+        return false;
+    }
+    let raw_parents: Vec<std::path::PathBuf> = lex_parents.into_iter().map(|(raw, _)| raw).collect();
+    aliases.resolve_matching(&raw_parents, &deferred_targets)
+}
+
+/// Whether any path in `paths` lies on a mounted camera or memory card (a volume with a `DCIM`
 /// folder) under `parents`, or on Windows drives `D:`–`Z:` when `check_windows_drives` is set.
 ///
 /// Unlike [`devices_now`], this only probes the specific volume(s) referenced by `paths`, never
@@ -352,56 +636,12 @@ where
     I: IntoIterator<Item = P>,
     P: AsRef<std::path::Path>,
 {
-    let mut paths = paths.into_iter().peekable();
-    if paths.peek().is_none() {
-        return false;
-    }
-    let mut norm_parents: Vec<std::path::PathBuf> = Vec::new();
-    for p in parents {
-        if p.as_os_str().is_empty() {
-            continue;
-        }
-        let lex = normalize_lexical(p);
-        if !norm_parents.contains(&lex) {
-            norm_parents.push(lex);
-        }
-        if let Ok(canon) = std::fs::canonicalize(p)
-            && !norm_parents.contains(&canon)
-        {
-            norm_parents.push(canon);
-        }
-    }
-    let mut parent_cache: std::collections::HashMap<std::path::PathBuf, Option<std::path::PathBuf>> = std::collections::HashMap::new();
-    let mut checked_roots: std::collections::HashMap<std::path::PathBuf, bool> = std::collections::HashMap::new();
-    let mut is_card_root = |root: std::path::PathBuf, skip_symlink: bool| -> bool {
-        *checked_roots.entry(root.clone()).or_insert_with(|| {
-            if skip_symlink && root.is_symlink() {
-                return false;
-            }
-            dcim_in(&root).is_some()
-        })
-    };
-    for item in paths {
-        let path = item.as_ref();
-        if path.as_os_str().is_empty() {
-            continue;
-        }
-        let resolved = canonicalize_cached(path, &mut parent_cache).unwrap_or_else(|| normalize_lexical(path));
-        for parent in &norm_parents {
-            if let Some(root) = child_under(&resolved, parent)
-                && is_card_root(root, true)
-            {
-                return true;
-            }
-        }
-        if check_windows_drives
-            && let Some(drive) = windows_card_drive(&resolved)
-            && is_card_root(drive, false)
-        {
-            return true;
-        }
-    }
-    false
+    #[cfg(not(target_arch = "wasm32"))]
+    let wait = PARENT_ALIAS_TIMEOUT;
+    #[cfg(target_arch = "wasm32")]
+    let wait = Duration::ZERO;
+    let aliases = ParentAliasCache::new(|p| std::fs::canonicalize(p).ok(), MAX_AGE, wait);
+    any_path_on_mounted_device_with(paths, parents, check_windows_drives, &aliases)
 }
 
 /// Whether any path in `paths` lies on a mounted camera or memory card on this host, probing only
@@ -412,7 +652,7 @@ where
     P: AsRef<std::path::Path>,
 {
     let check_windows = cfg!(windows) && std::env::var_os("LIGHTCRAFT_DEVICE_ROOTS").is_none();
-    any_path_on_mounted_device_in(paths, &mount_parents(), check_windows)
+    any_path_on_mounted_device_with(paths, &mount_parents(), check_windows, global_parent_aliases())
 }
 
 #[cfg(test)]
