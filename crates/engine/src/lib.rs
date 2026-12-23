@@ -1824,16 +1824,15 @@ impl Session {
     }
 
     /// Retry those copies from the Trash without replaying catalog history.
-    /// Returns a message if some files still could not be put back.
-    pub fn retry_trash_restores(&mut self) -> Option<String> {
-        if let Err(error) = self.refuse_while_trashing("library.retryTrashRestores") {
-            return Some(error.to_string());
-        }
+    /// Returns a message if some files still could not be put back. Refused, as an error of its
+    /// own, while Move Files to Trash is at work ([`Session::refuse_while_trashing`]).
+    pub fn retry_trash_restores(&mut self) -> Result<Option<String>> {
+        self.refuse_while_trashing("library.retryTrashRestores")?;
         let mut recovery = std::mem::take(&mut *self.trash_restores());
         let notes: Vec<_> = recovery.iter_mut().filter_map(|batch| batch.retry(self)).collect();
         recovery.retain(|batch| batch.pending() > 0);
         self.trash_restores().extend(recovery);
-        (!notes.is_empty()).then(|| notes.join("; "))
+        Ok((!notes.is_empty()).then(|| notes.join("; ")))
     }
 
     /// Put `redo`, set aside by [`Session::before_step`], in front of what the redo history holds now.

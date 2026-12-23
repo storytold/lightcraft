@@ -45,6 +45,9 @@ const WHAT: &str = "move files to the Trash";
 struct TrashLease {
     busy: Arc<AtomicBool>,
     recovery: Arc<Mutex<Vec<TrashRecovery>>>,
+    /// The session's file availability (the clone shares its cache): what a work that is dropped
+    /// puts back is published to it without a session at hand.
+    availability: crate::availability::Availability,
 }
 
 impl TrashLease {
@@ -52,7 +55,7 @@ impl TrashLease {
         s.trash_busy
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| bad(c, "files are already being moved to the Trash: wait for that to finish"))?;
-        Ok(Self { busy: Arc::clone(&s.trash_busy), recovery: Arc::clone(&s.pending_trash_restores) })
+        Ok(Self { busy: Arc::clone(&s.trash_busy), recovery: Arc::clone(&s.pending_trash_restores), availability: s.media.availability.clone() })
     }
 }
 
@@ -158,6 +161,8 @@ pub struct Survey {
     library: Arc<()>,
     folders: HashMap<PathBuf, Surveyed>,
     candidates: HashMap<PhotoId, EraseCandidate>,
+    /// The ids in `candidates`, in plan order.
+    order: Vec<PhotoId>,
 }
 
 struct Surveyed {
@@ -278,7 +283,12 @@ impl Survey {
 
     /// Recheck previously reported evidence even if the path has since been relinked.
     pub(crate) fn reuse_erase_candidates(&mut self, previous: &TrashRetryReports, ids: &[PhotoId]) {
-        self.candidates.extend(ids.iter().filter_map(|id| Some((*id, previous.candidates.get(id)?.evidence.clone()))));
+        for id in ids {
+            let Some(reported) = previous.candidates.get(id) else { continue };
+            if self.candidates.insert(*id, reported.evidence.clone()).is_none() {
+                self.order.push(*id);
+            }
+        }
     }
 
     pub(crate) fn remember_for_retry(self, s: &mut Session, report: &str, result: &mut Value) {
@@ -309,9 +319,9 @@ impl Survey {
     }
 
     /// The photos whose files can be offered for explicit erase consent: those whose file is
-    /// there and that no photo that stays uses at the same path.
+    /// there and that no photo that stays uses at the same path, in plan order.
     pub fn no_trash_ids(&self) -> impl Iterator<Item = PhotoId> + '_ {
-        self.candidates.keys().copied()
+        self.order.iter().copied()
     }
 }
 
@@ -412,7 +422,7 @@ impl TrashPlan {
                 r.progress(done, total);
             }
         }
-        let candidates = self
+        let candidates: Vec<(PhotoId, EraseCandidate)> = self
             .named
             .iter()
             .filter_map(|p| {
@@ -428,7 +438,8 @@ impl TrashPlan {
                 Some((p.id, EraseCandidate { path: p.file.clone(), disk: Some(Arc::clone(disk)), identity }))
             })
             .collect();
-        Survey { library: Arc::clone(&self.library), folders, candidates }
+        let order = candidates.iter().map(|(id, _)| *id).collect();
+        Survey { library: Arc::clone(&self.library), folders, candidates: candidates.into_iter().collect(), order }
     }
 
     /// Find the current owners in the recorded and real folders, including offline sidecar owners.
@@ -630,6 +641,7 @@ impl TrashPlan {
             sidecars_left: sidecars.left.values().map(Vec::len).sum::<usize>() + sidecars.broke_off,
             no_trash: w.no_trash,
             changed_originals: w.changed_originals,
+            retry_order: named.iter().map(|p| p.id).filter(|id| w.retry_candidates.contains_key(id)).collect(),
             retry_candidates: w.retry_candidates,
             failed: w.failed,
             stopped: w.stopped,
@@ -1376,7 +1388,12 @@ impl Moved {
     fn put_back(&mut self, s: Option<&Session>) -> Option<String> {
         let mut recovery = self.recovery();
         let groups = std::mem::take(&mut self.groups).into_iter().map(|(_, taken)| RecoveryGroup::from_taken(taken));
-        let note = recovery.restore(s, groups, RestoreMode::Together).note;
+        let restored = recovery.restore(s, groups, RestoreMode::Together);
+        // without a session the files that came back are published to the cache the lease holds
+        for path in restored.back.iter().filter(|p| p.is_file()).filter_map(|p| p.to_str()) {
+            self.lease.availability.found(path);
+        }
+        let note = restored.note;
         if recovery.pending() > 0 {
             self.lease.recovery.lock().unwrap_or_else(PoisonError::into_inner).push(recovery);
         }
@@ -1409,6 +1426,8 @@ pub struct TrashWork {
     no_trash: Vec<u64>,
     changed_originals: Vec<u64>,
     retry_candidates: HashMap<PhotoId, EraseCandidate>,
+    /// The ids in `retry_candidates`, in plan order.
+    retry_order: Vec<PhotoId>,
     failed: Vec<Value>,
     stopped: usize,
     browsed: usize,
@@ -1596,6 +1615,8 @@ struct RestoredTrash {
     originals: usize,
     sidecars: usize,
     note: Option<String>,
+    /// The files put back, when no session was there to be told (`restore` called without one).
+    back: Vec<PathBuf>,
 }
 
 impl TrashRecovery {
@@ -1661,7 +1682,10 @@ impl TrashRecovery {
         let mut back = Vec::new();
         let mut blocked = 0;
         let mut first_blocked = None;
+        let mut left_in_trash = 0;
         for mut group in groups {
+            // whether the original was put back by this call (its mark is then not asked again)
+            let mut put_now = false;
             if group.original_pending
                 && let Place::Out(original) = &group.original
             {
@@ -1673,13 +1697,22 @@ impl TrashRecovery {
                     result.originals += 1;
                 } else {
                     let restored = undone.put(original, self.bin.as_ref(), &group.aliases, &mut back);
-                    result.originals += usize::from(matches!(restored, Place::Back(_)));
+                    put_now = matches!(restored, Place::Back(_));
+                    result.originals += usize::from(put_now);
                     group.original_pending = matches!(&restored, Place::Out(file) if file.has_known_location());
                     group.original = restored;
                 }
             }
+            // an original with no known place in the Trash, or erased, can never be verified at
+            // its destination: no retry could release its sidecars
+            let original_lost = matches!(&group.original, Place::Out(Trashed { now: Whereabouts::InTrash | Whereabouts::Erased, .. }));
+            let original_back = put_now || group.original.verified_at_destination();
             group.sidecars.retain(|sidecar| {
-                if mode != RestoreMode::Compensate && !group.original.verified_at_destination() {
+                if mode != RestoreMode::Compensate && !original_back {
+                    if original_lost {
+                        left_in_trash += 1;
+                        return false;
+                    }
                     blocked += 1;
                     first_blocked.get_or_insert_with(|| group.original.path().to_path_buf());
                     return true;
@@ -1696,9 +1729,12 @@ impl TrashRecovery {
                 self.pending.push(group);
             }
         }
-        if let Some(s) = s.filter(|s| Arc::ptr_eq(&self.library, &s.library_identity)) {
-            s.files_found(&back);
+        match s {
+            Some(s) if Arc::ptr_eq(&self.library, &s.library_identity) => s.files_found(&back),
+            Some(_) => {}
+            None => result.back = back,
         }
+        undone.left_in_trash(left_in_trash);
         let blocked_note = first_blocked.map(|path| {
             format!(
                 "{} could not be put back from the Trash because the original at {} is missing, changed or unverifiable",
@@ -1734,7 +1770,8 @@ impl TrashWork {
     pub(crate) fn finish_with_commit(mut self, s: &mut Session, c: &str, commit: impl FnOnce(&mut Session, &str, Op) -> Result<()>) -> TrashFinish {
         let mut recovery = self.moved.recovery();
         let candidates = std::mem::take(&mut self.retry_candidates);
-        let retry_survey = Survey { library: Arc::clone(&self.moved.library), folders: HashMap::new(), candidates };
+        let order = std::mem::take(&mut self.retry_order);
+        let retry_survey = Survey { library: Arc::clone(&self.moved.library), folders: HashMap::new(), candidates, order };
         let result = self.finish_with_recovery(s, c, &mut recovery, commit);
         TrashFinish { result, recovery, retry_survey }
     }

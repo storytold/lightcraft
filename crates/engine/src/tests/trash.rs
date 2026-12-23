@@ -680,6 +680,25 @@ fn photos_on_a_disk_without_a_trash_are_not_touched_before_the_question() {
 }
 
 #[test]
+fn photos_on_a_disk_without_a_trash_are_listed_in_plan_order() {
+    const C: &str = "photo.trashFiles";
+    let dir = Scratch::new("plan-order");
+    let paths: Vec<String> = (0..12).map(|i| dir.file(&format!("nas/p{i}.jpg"), "x")).collect();
+    let mut s = session(&dir);
+    let mut ids: Vec<PhotoId> = paths.iter().map(|p| PhotoId(add(&mut s, p))).collect();
+    // (an order that is neither the photos' numbers nor a path's)
+    ids.reverse();
+    ids.rotate_left(5);
+    let never = AtomicBool::new(false);
+    let plan = TrashPlan::new(&s, &ids, C).unwrap();
+    let survey = plan.survey(&never, None);
+    assert_eq!(survey.no_trash_ids().collect::<Vec<_>>(), ids);
+    // the survey that remembers the files the run did not erase keeps the order too
+    let finish = plan.work(&s, survey, &HashSet::new(), &never, None).unwrap().finish(&mut s, C);
+    assert_eq!(finish.retry_survey.no_trash_ids().collect::<Vec<_>>(), ids);
+}
+
+#[test]
 fn a_cancelled_job_keeps_the_photos_it_did_not_reach() {
     let dir = Scratch::new("cancelled");
     let paths: Vec<String> = (1..=3).map(|i| dir.file(&format!("p{i}.jpg"), "x")).collect();
@@ -882,6 +901,9 @@ fn commands_that_move_files_or_undo_wait_for_a_trash_job() {
         ("photo.moveToFolder", json!({"folder": bin_dir, "ids": [ib]})),
         ("photo.convertToDng", json!({"ids": [ib]})),
         ("photo.relink", json!({"id": ib, "path": a})),
+        // (the commands that relink what they find are refused the same way)
+        ("library.findMissing", json!({"found": []})),
+        ("library.findMissingOnOtherDrives", json!({"paths": [], "hash": false})),
         // (a copy made while a run works would share a file that run is about to erase)
         ("photo.virtualCopy", json!({"ids": [ib]})),
         // (a new file named for the photo may be written where a file of the run was)
@@ -891,6 +913,8 @@ fn commands_that_move_files_or_undo_wait_for_a_trash_job() {
     for (command, params) in &commands {
         let e = s.execute(command, params).unwrap_err().to_string();
         assert!(e.contains("being moved to the Trash"), "{command}: {e}");
+        // (a refusal, not a retry that failed)
+        assert!(!e.contains("still pending"), "{command}: {e}");
     }
     assert!(exists(&a) && exists(&b));
     drop(plan);
@@ -941,6 +965,36 @@ fn abandoned_trash_work_keeps_blocked_restores_for_retry() {
     assert_eq!(s.pending_trash_restores(), 0);
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "A");
     assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), "XMP");
+}
+
+/// A Trash that does not say where it put the original (the sidecars it does say).
+struct OriginalWithoutPlace(FolderBin);
+
+impl Bin for OriginalWithoutPlace {
+    fn trash(&self, path: &Path) -> Result<Option<PathBuf>, BinError> {
+        let at = self.0.trash(path)?;
+        Ok(at.filter(|_| path.extension().is_some_and(|x| x == "xmp")))
+    }
+}
+
+#[test]
+fn a_dropped_work_whose_original_has_no_known_place_leaves_no_pending_sidecar() {
+    let dir = Scratch::new("no-place");
+    let (a, sidecar) = (dir.file("a.jpg", "A"), dir.file("a.xmp", "<xmp/>"));
+    let mut s = Session::new();
+    s.trash = Arc::new(OriginalWithoutPlace(FolderBin { dir: dir.0.join("bin"), ..FolderBin::default() }));
+    let ia = add(&mut s, &a);
+    let plan = TrashPlan::new(&s, &[PhotoId(ia)], "photo.trashFiles").unwrap();
+    let never = AtomicBool::new(false);
+    let survey = plan.survey(&never, None);
+    let work = plan.resolve(&s, survey).unwrap().work_real(&never, None);
+    assert!(!exists(&a) && !exists(&sidecar));
+    drop(work);
+    // nothing a retry could release: both stay in the Trash for the person to put back from there
+    assert_eq!(s.pending_trash_restores(), 0);
+    assert_eq!(in_bin(&dir).len(), 2);
+    assert!(s.execute("library.retryTrashRestores", &json!({})).is_ok());
+    assert!(TrashPlan::new(&s, &[PhotoId(ia)], "photo.trashFiles").is_ok(), "the lease is free again");
 }
 
 #[test]
@@ -1111,7 +1165,7 @@ fn partial_trash_undo_and_redo_keep_known_locations_for_file_recovery() {
         assert_eq!(in_bin(&dir), in_trash);
         assert_eq!(exists(&sidecar), redo);
 
-        let error = s.retry_trash_restores().unwrap();
+        let error = s.retry_trash_restores().unwrap().unwrap();
         assert_eq!(s.pending_trash_restores(), if redo { 1 } else { 2 });
         assert_eq!(in_bin(&dir), in_trash);
         assert_eq!(exists(&sidecar), redo);
@@ -1120,7 +1174,7 @@ fn partial_trash_undo_and_redo_keep_known_locations_for_file_recovery() {
         }
         assert_eq!(std::fs::read_to_string(&photo).unwrap(), "IN THE WAY");
         std::fs::remove_file(&photo).unwrap();
-        assert!(s.retry_trash_restores().is_none());
+        assert!(s.retry_trash_restores().unwrap().is_none());
         assert_eq!(s.pending_trash_restores(), 0);
         assert_eq!(std::fs::read_to_string(&photo).unwrap(), "A");
         assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), "XMP");
@@ -1570,6 +1624,27 @@ fn an_undo_that_puts_a_file_back_says_so_to_the_availability_cache() {
     std::fs::remove_file(&a).unwrap();
     let before = s.media.availability.gone_generation();
     s.execute("edit.undo", &json!({})).unwrap();
+    assert!(exists(&a));
+    assert!(!s.media.availability.is_gone(&a), "the file is there now, whatever the sweep said");
+    assert_ne!(s.media.availability.gone_generation(), before, "what the grid shows is redrawn");
+}
+
+#[test]
+fn a_dropped_work_says_to_the_availability_cache_that_its_files_are_back() {
+    let dir = Scratch::new("avail-dropped");
+    let a = dir.file("a.jpg", "A");
+    let mut s = session(&dir);
+    s.media.availability.run_in_background(Arc::new(|| {}));
+    let id = PhotoId(add(&mut s, &a));
+    let never = AtomicBool::new(false);
+    let plan = TrashPlan::new(&s, &[id], "photo.trashFiles").unwrap();
+    let survey = plan.survey(&never, None);
+    let work = plan.resolve(&s, survey).unwrap().work_real(&never, None);
+    // the sweep finds the file gone while the work holds it
+    assert!(s.media.availability.sweep(vec![a.clone()]));
+    wait_for("the sweep", || s.media.availability.is_gone(&a));
+    let before = s.media.availability.gone_generation();
+    drop(work);
     assert!(exists(&a));
     assert!(!s.media.availability.is_gone(&a), "the file is there now, whatever the sweep said");
     assert_ne!(s.media.availability.gone_generation(), before, "what the grid shows is redrawn");
@@ -2599,6 +2674,8 @@ fn photos_on_a_disk_without_a_trash_whose_files_would_not_be_erased_leave_withou
     let plan = TrashPlan::new(&s, &ids, C).unwrap();
     let survey = plan.survey(&AtomicBool::new(false), None);
     assert_eq!(survey.no_trash_ids().collect::<Vec<_>>(), [PhotoId(ithere)]);
+    // (the plan holds the lease until it is dropped)
+    drop(plan);
     // and so is the answer of the work, which never offers a file without consent to the Trash
     let r = job(&mut s, &[ithere, igone, ikept], &[], &RealFs).unwrap();
     assert_eq!(r["noTrash"], json!([ithere]), "{r}");
