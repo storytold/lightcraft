@@ -494,7 +494,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let counts = lightcraft_catalog::tally::AlbumTally::of(&s.catalog);
             Ok(Value::Array(all.iter().filter(|a| a.parent.is_none()).map(|a| album_json(a, &all, counts.counts(), &s.catalog, 0)).collect()))
         }),
-        cmd!(read "photo.inspect", "Inspect Photo", [], None, "{id?} → the photo, its albums, history and stack; `develop.profile.missing: true` as in develop.get", always, |s, p| {
+        cmd!(read "photo.inspect", "Inspect Photo", [], None, "{id?} → the photo, its albums, history and stack; `appliedMasks`: the ids of the masks whose adjustments its renders apply (also one whose selection is not made yet), and `maxMasks`: the most there can be at its size (null while its size is unknown, and then `appliedMasks` lists every visible mask with components and says nothing about the limit); a visible mask with components that is not in `appliedMasks` is past that and its adjustments are left out, though Lens Blur can still use it as its `focus_mask` (an export enlarged past the photo's own size can apply fewer, and the preview of a built-in demo photo, drawn afresh at its size, can apply a mask that is not in `appliedMasks`); `develop.profile.missing: true` as in develop.get", always, |s, p| {
             let id = photo_arg(s, p, "photo.inspect")?;
             let ph = s.catalog.photo(id).ok_or_else(|| bad("photo.inspect", "no such photo"))?;
             let mut v = serde_json::to_value(ph.as_ref()).unwrap_or_default();
@@ -509,7 +509,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "collapsed": st.collapsed,
                 });
             }
-            Ok(v)
+            Ok(super::masks::with_mask_limit(s, id, v))
         }),
         cmd!(read "develop.get", "Get Develop Settings", [], None, "{id?} → the photo's develop settings; `process` is the rendering process they are interpreted by (see develop.updateProcess); `profile.missing: true` when the profile it names can't be rendered with (deleted, or its file missing or damaged): the photo renders without it", always, |s, p| {
             let id = photo_arg(s, p, "develop.get")?;

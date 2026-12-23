@@ -42,6 +42,7 @@ pub mod lightroom_import;
 pub mod links;
 pub mod loupe_timing;
 pub mod menus;
+pub mod missing_count;
 mod missing_sweep;
 pub mod motion;
 pub mod panels;
@@ -185,6 +186,10 @@ pub struct LightcraftApp {
     pub text_focus: bool,
     /// The host is [`headless::Headless`] (it answers viewport screenshot commands itself).
     pub headless_host: bool,
+    /// The last confirmed desktop visibility was hidden and its cold caches were released. A
+    /// window known to be restored (not minimized, even where occlusion is never reported) rearms it.
+    #[cfg(not(target_arch = "wasm32"))]
+    reclaimed_while_hidden: bool,
     /// Warnings to show one at a time, each under its own heading (damaged settings files, an
     /// upgraded library…, issues #103 and #5658).
     pub notices: Vec<panels::notices::Notice>,
@@ -283,10 +288,6 @@ pub struct LightcraftApp {
     /// Test-only: how many times background preparation was advanced (once per logic pass).
     #[cfg(test)]
     pub(crate) prep_ticks: u32,
-    /// Test-only: a delay for the sidebar's Missing Photos count worker (a slow disk). Kept here,
-    /// not in `ui`, because `ui.set` rebuilds `ui` and would drop it.
-    #[cfg(test)]
-    pub(crate) missing_count_test_delay: Option<std::time::Duration>,
     /// Offscreen context for headless screenshots of the windowed app.
     shadow: Option<headless::HeadlessView>,
     /// The frame being laid out is the offscreen one of a headless screenshot: it has no pointer of
@@ -380,6 +381,8 @@ pub struct LightcraftApp {
     /// The photo and engine interaction a running crop gesture began (see
     /// `panels::detail::crop::drop_foreign_crop_gesture`).
     pub(crate) crop_owner: Option<panels::detail::CropOwner>,
+    /// The White Balance Selector's loupe: whose point it shows, and the load it waits for.
+    pub(crate) wb_loupe: panels::detail::WbLoupeState,
     /// Space is held over a tool on the photo: the view's hand has the pointer ([`space_hand`]).
     pub space_hand: Option<space_hand::SpaceHand>,
     /// The brush stroke being painted, as drawn on the photo until it's committed (issue #517).
@@ -763,6 +766,19 @@ pub struct Caches {
     completions: Option<(u64, std::sync::Arc<panels::keywording::Offers>)>,
     counts: Option<(u64, LibraryCounts)>,
     date_groups: Option<(u64, std::sync::Arc<Vec<lightcraft_catalog::DateGroup>>)>,
+    /// When every library photo's file was last handed to the background checks for the Missing
+    /// Photos count: (library, catalog revision, egui time); and whether files came in that no
+    /// check was asked for ([`Caches::missing_count`]).
+    files_swept: Option<(u64, u64, f64)>,
+    files_unchecked: bool,
+    /// The photos being gathered for a check of every file, a step each frame.
+    files_gathering: Option<caches::FileList>,
+    /// Whether the list of every file is being made from them for the checks.
+    files_listing: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Whether the checks took the list of the check last started ([`Caches::check_failed`]).
+    files_taken: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The Missing Photos count.
+    pub missing: missing_count::MissingCount,
     timeline: Option<panels::filterbar::timeline::Timeline>,
     /// The visible timeline needs another pass to finish its count.
     timeline_pending: bool,

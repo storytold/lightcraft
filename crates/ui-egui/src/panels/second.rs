@@ -40,6 +40,20 @@ fn target(app: &LightcraftApp) -> Option<PhotoId> {
     .filter(|&id| app.session.catalog.photo(id).is_some())
 }
 
+/// The photos the open second window renders full-size now: its Loupe's target (locked, pointed
+/// at, or active), its Compare pair, or its Survey tiles. Nothing when the window is closed.
+pub(crate) fn photos_in_use(app: &mut LightcraftApp) -> Vec<PhotoId> {
+    if !app.ui.second_window {
+        return Vec::new();
+    }
+    match app.ui.second_view {
+        SecondView::Loupe => target(app).into_iter().collect(),
+        SecondView::Compare => views::pair(app).map_or_else(Vec::new, |(a, b)| vec![a, b]),
+        SecondView::Survey => super::compare::survey_photos(app),
+        SecondView::Grid => Vec::new(),
+    }
+}
+
 const MODES: [(&str, &str); 3] = [("Normal", "normal"), ("Live", "live"), ("Locked", "locked")];
 
 fn choice(mode: SecondFollow) -> usize {

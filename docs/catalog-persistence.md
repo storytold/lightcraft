@@ -56,9 +56,14 @@ still takes as long as the snapshot is large (1.5 s on a worker thread at 100,00
 
 ## Going back to an older version
 
-Opening a library saved in an older catalog format with a newer LightCraft rewrites it in that version's format, and
-versions that don't know that format then refuse it (safely: they say so and change nothing). So that this is not a
-one-way step, the upgrade first keeps the files the library was, byte for byte, beside it:
+**Before upgrading**, close LightCraft and back up the library, including `prefs.json` if present.
+That file holds filter presets separately from the catalog. A reader before format 29 can silently drop a
+JPEG-only condition. A reader before format 21 can drop a missing-metadata condition. Saving preferences
+in that version can erase the condition even if you later restore the newer catalog.
+
+Opening an older library upgrades its catalog. Older versions then refuse to open it and leave it untouched.
+The automatic upgrade copies cover the catalog snapshot and log only. Before upgrading, LightCraft keeps these
+copies of the files beside the library, byte for byte:
 
 - `catalog.snap.v<format>-<seq>` and `catalog.log.v<format>-<seq>`, where `<format>` is the format they are in and
   `<seq>` the number of the last change the library held when it was upgraded (or, where the upgrade was left for a
@@ -94,7 +99,12 @@ one-way step, the upgrade first keeps the files the library was, byte for byte, 
   a library (and `library.info` lists it under `settingsWarnings`). Delete them once the older version is no longer
   wanted. The browser build keeps none (it always runs the newest version).
 
-**To go back**, with LightCraft closed: move `catalog.snap` and `catalog.log` away, then rename each kept file that exists
+**To go back**, close LightCraft. Move the current `catalog.snap`, `catalog.log` and `prefs.json`, where present,
+to a separate folder together. Restore `prefs.json` from the backup made before upgrading. If you have no
+such copy, leave it absent. The older version will start with default library preferences and no saved filter
+presets. Keep the newer preferences out of the older library.
+
+Rename each kept catalog file that exists
 to `catalog.snap` and `catalog.log` (a library that had no log, or only a log, kept only the one file: rename only that
 one, and leave the other name unused). Where the log was damaged, the kept log is `catalog.log.damaged-<seq>`: it takes
 the place of `catalog.log` like any kept log (the older version reads it up to the damage and handles it as it did
@@ -102,15 +112,12 @@ before), beside the kept snapshot when there is one. The older version opens the
 from a later snapshot: as it was when it was opened, so the changes made between that and the upgrade are not carried
 back either); changes made since, in the newer version, are in the files that were moved away.
 
-The settings of the library (`prefs.json` beside the catalog: metadata presets, the preset applied on import) are not kept
-that way, and an older version skips a preset field it doesn't know without saying so. A preset saved with an ISO country
-code (kept since catalog format 29) sets its other fields there, but not the code, also on the photos an import applies it
-to. Before going back, choose another preset for import (or none), or expect to set those codes again in the newer version:
-opening the library there does not apply the preset to photos already imported.
+**To return to the newer version**, close LightCraft and set aside all three current files again in a different
+folder. Put back the newer snapshot, log and preferences together, leaving any missing file absent. Changes
+made in the older version stay in its separate copy.
 
-`prefs.json` also says for which photos LightCraft set or cleared the position (or edited the capture time), so that their
-sidecars follow the library. That list stays as the newer version left it, while the restored catalog has the older
-positions: a sidecar saved in the older version would put those over the newer ones, or remove them. Before going back,
+Sidecars written since the upgrade can be newer than the restored library, and a sidecar saved in the older
+version would put older positions over the newer ones, or remove them. Before going back,
 turn off writing XMP sidecars automatically, and note, while the newer version still has the library open, which
 positions you removed and which capture times you corrected since the upgrade, with those times; in the older version, read the metadata of the photos you placed since from
 their files before you save it or turn automatic writing on again. (A position that was never saved to a sidecar is only
