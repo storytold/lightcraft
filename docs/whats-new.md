@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### The Keyword List follows a keyword renamed in the sidebar
+- Renaming a keyword from the left panel's Keywords section (right-click → **Rename Keyword…**) left the Keyword
+  List in the right panel on the old name: the renamed level folded shut, nothing was picked any more, **−** went
+  grey and **+** no longer offered to put the new keyword inside the picked one. Now the pick and the open levels
+  move with the keyword, as they do when it is renamed in the Keyword List itself.
+
+### Saved locations count library photos only
+- For agents and scripts, a saved location's `photos` count and the ids from `map.location.photos` and
+  `map.folder.photos` (without `inView`) no longer include photos that were only browsed in Local and never added to
+  the library. A location folder's `photos` count follows. `inView` still counts the photos in view, so it can be the
+  larger of the two while a Local folder is shown. The Saved Locations panel is unchanged.
+
 ### Move Files to Trash from automation
 - `photo.trashFiles` removes the selected photos or the photos named in `ids` from the library and moves
   their files and unshared XMP sidecars to the system Trash. This runs immediately, without a confirmation.
@@ -61,6 +73,11 @@
   Luminance. Its tint already showed on photos imported with one, but the panel had no way to see or change it. A dot on
   the tab marks a photo whose Global saturation or luminance is not zero, and an eye-off mark on it shows while the
   Global eye hides that wheel for viewing, so the tab says so from 3-Way too (issue #6521).
+
+### `lightcraft-cli merge` stops when a file can't be read
+- `lightcraft-cli merge hdr`, `panorama` and `hdr-panorama` now stop with an error that names each file that could
+  not be read, and write nothing. Before, they merged the files that were left and reported success, so a bracket
+  or panorama could be missing a frame without a word. `hdr-batch` is unchanged.
 
 ### Edit In opens the copies it made when a later photo fails
 - When Edit In ran on several photos and one of them could not get its copy (a full disk, a file that is gone), the

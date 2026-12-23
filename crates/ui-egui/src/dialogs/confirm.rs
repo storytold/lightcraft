@@ -123,7 +123,13 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
             r
         }
         Dialog::Rename { template, start } => app.run("photo.rename", json!({"template": template, "start": start})),
-        Dialog::RenameKeyword { from, to } => app.run("keyword.rename", json!({"from": from, "to": to})),
+        Dialog::RenameKeyword { from, to } => {
+            let r = app.run("keyword.rename", json!({"from": from, "to": to}));
+            if r.is_ok() {
+                crate::panels::keyword_list::follow(app, from, to.trim());
+            }
+            r
+        }
         Dialog::RenamePerson { from, to, merge } => app.run("faces.renamePerson", json!({"from": from, "to": to.trim(), "merge": merge})),
         Dialog::KeywordTag {
             editing,
