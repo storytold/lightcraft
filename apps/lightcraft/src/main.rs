@@ -807,8 +807,10 @@ fn main() -> eframe::Result {
                 // so is one opened from the default location, which follows the desktop's Pictures
                 // folder and can name another one next time (issue #6044): now, or when the
                 // writer saves the settings once its catalog is on disk. Not on Nightly, whose
-                // library is the one in its profile, wherever the profile is
-                if problem.is_none() && lightcraft_engine::config::profile_root().is_none() {
+                // library is the one in its profile, wherever the profile is, and not in portable
+                // mode, whose settings go to other computers, each with a Pictures folder of its own
+                use lightcraft_engine::config::{profile_root, settings_are_portable};
+                if problem.is_none() && profile_root().is_none() && !settings_are_portable() {
                     writer.default_library = app.session.library.as_ref().map(|l| (launch.clone(), l.dir.clone()));
                     writer.remember_default(&mut app);
                 }

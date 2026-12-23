@@ -8,6 +8,12 @@
   pixels don't have those edits yet. Files marked as already having them are left alone
   (`library.xmpPreferences` `jpegDevelop`, issue #2993).
 
+### Saved locations count library photos only
+- For agents and scripts, a saved location's `photos` count and the ids from `map.location.photos` and
+  `map.folder.photos` (without `inView`) no longer include photos that were only browsed in Local and never added to
+  the library. A location folder's `photos` count follows. `inView` still counts the photos in view, so it can be the
+  larger of the two while a Local folder is shown. The Saved Locations panel is unchanged.
+
 ### Move Files to Trash from automation
 - `photo.trashFiles` removes the selected photos or the photos named in `ids` from the library and moves
   their files and unshared XMP sidecars to the system Trash. This runs immediately, without a confirmation.
