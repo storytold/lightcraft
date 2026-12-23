@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Recent Keywords keep their numbers after a restart
+- Adding a keyword with Alt+1…9 (⌥1…9 on macOS) from Recent Keywords left it under the same number until LightCraft
+  was closed, but the saved list had it moved to number 1. Quitting soon after and starting again could find the
+  keywords under different numbers than before. Now Recent Keywords come back in the order they were left in.
+
 ### Sync and Paste switch HDR off
 - Sync Settings, Copy and Paste, and Paste Settings from Previous with the **Light** group now switch HDR off on
   a photo when the photo the settings come from has HDR off. Before, the target took the Light sliders but stayed
