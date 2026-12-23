@@ -469,8 +469,8 @@ fn ui_set_refusal(app: &LightcraftApp, u: &crate::UiState) -> Option<String> {
     None
 }
 
-/// Engine commands that look at every photo's file or the other drives run on a worker thread and are answered when
-/// done, not by holding this thread: `None` when `id` is not one of them (or is asked in a way that runs inline).
+/// Engine commands that look at every photo's file or the other drives, or wait for the GPU device (`app.gpu`), run on
+/// a worker thread and are answered when done, not by holding this thread: `None` when `id` is not one of them (or is asked in a way that runs inline).
 fn on_worker(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, params: &Value, req: &ControlRequest) -> Option<Outcome> {
     if id == "library.missing" {
         // looks at every photo's file: on a worker thread, answered when it is done
@@ -499,6 +499,25 @@ fn on_worker(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, params: &Va
         let started = crate::lightroom_import::ask(app, id, params, req.reply.clone());
         ctx.request_repaint();
         return Some(started);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if id == "app.gpu" && params.get("wait").and_then(Value::as_bool) != Some(false) {
+        // a device that is not there yet is waited for (up to 15 s) off this thread: the request is
+        // answered when the wait ends, not by holding the window
+        if let Some(on) = params.get("enabled").and_then(Value::as_bool) {
+            lightcraft_engine::gpu::set_enabled(on);
+        }
+        if lightcraft_engine::gpu::enabled() && !lightcraft_engine::gpu::ready() {
+            lightcraft_engine::gpu::warm_up();
+            let reply = req.reply.clone();
+            let spawned = std::thread::Builder::new().name("lc-gpu-status".into()).spawn(move || {
+                // (a caller that gave up has no one to send to)
+                let _ = reply.send(success(lightcraft_engine::cmd::gpu_status(true)));
+            });
+            if spawned.is_ok() {
+                return Some(Outcome::Later);
+            }
+        }
     }
     if id == "library.findSimilar" {
         // reads every photo: on a worker thread, answered when it is done
@@ -648,6 +667,9 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                         return err(e);
                     }
                     u.toast = app.ui.toast.clone();
+                    // a failing save and the toast that tells of it with something else carry on across a ui.set
+                    u.unsaved_seen = app.ui.unsaved_seen;
+                    u.toast_once_saved = app.ui.toast_once_saved.clone();
                     u.kept_wb_toast = app.ui.kept_wb_toast.clone();
                     u.keep_second_compare(&app.ui);
                     u.metadata_failed_toast = app.ui.metadata_failed_toast.clone();
@@ -1319,6 +1341,20 @@ fn ui_set_preserves_lens_lookup_runtime_state() {
     for key in req.params.as_object().unwrap().keys().filter(|key| key.starts_with("lens")) {
         assert!(reply["result"].get(key).is_none(), "serialized runtime field {key}");
     }
+}
+
+#[test]
+fn ui_set_preserves_the_save_toast_state() {
+    let ctx = egui::Context::default();
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
+    app.ui.unsaved_seen = true;
+    app.ui.toast_once_saved = Some(("both".to_string(), "the rest".to_string()));
+
+    let (req, _) = ControlRequest::new("ui.set", json!({ "leftPanel": true }));
+    let Outcome::Done(reply) = handle(&mut app, &ctx, &req) else { panic!("expected a reply") };
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert!(app.ui.unsaved_seen);
+    assert_eq!(app.ui.toast_once_saved, Some(("both".to_string(), "the rest".to_string())));
 }
 
 #[cfg(test)]

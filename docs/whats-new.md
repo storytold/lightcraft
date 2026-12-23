@@ -9,6 +9,29 @@
   over every size but a `resize` object, `longEdge: 0` (full size) included, with no error. The rest of the preset still
   applies.
 
+### See what the White Balance Selector is about to pick
+- While the selector is armed, a loupe beside the pointer (or the keyboard cursor) magnifies the pixels it would
+  sample and shows their red, green and blue in percent with the current white balance applied, so a neutral spot
+  reads equal numbers. Exposure and tone are not included. Options under the White Balance row hide the loupe, set
+  the sample size, and keep the selector open after a pick until you press Escape or its button. Agents:
+  `develop.wbSample`, `develop.wbPick {size}` and `tool.wbOptions` (issue #6528).
+
+### A Global wheel in Color Grading
+- Color Grading has a fifth tab, **Global**, for the wheel that tints all tones at once, with its Hue, Saturation and
+  Luminance. Its tint already showed on photos imported with one, but the panel had no way to see or change it. A dot on
+  the tab marks a photo whose Global saturation or luminance is not zero, and an eye-off mark on it shows while the
+  Global eye hides that wheel for viewing, so the tab says so from 3-Way too (issue #6521).
+
+### Edit In opens the copies it made when a later photo fails
+- When Edit In ran on several photos and one of them could not get its copy (a full disk, a file that is gone), the
+  copies already made stayed in the library but nothing opened and only the error showed. Now those copies are
+  selected and open in the editor, and the message says how many photos got no copy and why. Edit In stops at the
+  first photo that fails. Agents: `photo.editExternal` then succeeds with `notMade: [{id, error?}]` beside `copies`
+  (the photo that failed, with its `error`, and those not tried after it); it is still an error when no copy was made.
+  When the library can't be saved after the copies were made, `notSaved` gives the reason beside them, in place of an
+  error without them (issue #6116). `lightcraft-cli run`, `lightcraft-cli snapshot` and the MCP `command_batch`
+  tool still count that as a failure. When saving works again, the message keeps saying which photos got no copy.
+
 ### Preview a Color Mixer band's range
 - Hold **Alt** (**Option** on a Mac) while dragging a **Hue**, **Saturation** or **Luminance** slider to see the
   selected colours against grey. The preview and histogram leave out that band's edits until you release Alt.

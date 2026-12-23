@@ -2871,6 +2871,40 @@ fn external_edit_copies_every_selected_photo() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Issue #6116: a photo that failed after another got its copy returned only the error, and that copy stayed in the
+/// library unselected and unopened. The copies made are the result, with the photos that got none; a failure before
+/// any copy is still the error, and ends it.
+#[test]
+fn external_edit_reports_the_copies_made_before_a_failure() {
+    let dir = temp_dir("extedit-partial");
+    let src = dir.join("beach.png");
+    write_png(&src, 9);
+    let mut s = Session::with_demo().with_fs();
+    let demos: Vec<u64> =
+        s.catalog.photos().filter(|p| matches!(p.source, lightcraft_catalog::Source::Demo { .. })).map(|p| p.id.0).take(2).collect();
+    assert_eq!(demos.len(), 2);
+    let imported = s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let file = imported["imported"][0].as_u64().expect("the file photo is imported");
+    let edit_files = || std::fs::read_dir(&dir).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().contains("-Edit")).count();
+    let photos = s.catalog.len();
+    // no `dir`: a demo photo has no folder for its copy
+    assert!(s.execute("photo.editExternal", &json!({"ids": [demos[0], file]})).is_err(), "no copy was made: the error");
+    assert_eq!((s.catalog.len(), edit_files()), (photos, 0), "the photo after the failure got no copy");
+    // (a photo named twice is not also one without a copy)
+    let r = s.execute("photo.editExternal", &json!({"ids": [file, demos[0], file, demos[1]]})).expect("one copy was made");
+    let copies = r["copies"].as_array().unwrap();
+    assert_eq!(copies.len(), 1, "{r}");
+    assert_eq!(copies[0]["original"].as_u64(), Some(file), "{r}");
+    assert!(Path::new(copies[0]["path"].as_str().unwrap()).is_file(), "{r}");
+    let copy = PhotoId(copies[0]["id"].as_u64().unwrap());
+    assert_eq!((s.active(), s.selection.ids.as_slice()), (Some(copy), &[copy][..]), "the copy made is selected");
+    let not_made = r["notMade"].as_array().expect("the photos without a copy are named");
+    assert_eq!(not_made.iter().map(|n| n["id"].as_u64()).collect::<Vec<_>>(), [Some(demos[0]), Some(demos[1])], "{r}");
+    assert!(not_made[0]["error"].as_str().is_some_and(|e| !e.is_empty()), "the one that failed says why: {r}");
+    assert!(not_made[1].get("error").is_none(), "the one after it was not tried: {r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Edit in PhotoCraft (engine half): a flat 16-bit PSD `-Edit` copy, which PhotoCraft saves back
 /// to in place (it writes a TIFF only through Save As); its saved pixels come back on Reload.
 #[test]

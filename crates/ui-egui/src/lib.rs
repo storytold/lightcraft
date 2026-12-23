@@ -32,6 +32,7 @@ pub mod export_task;
 mod find_similar;
 mod focus_scan;
 mod frame_rate;
+mod fuji_recipe;
 pub mod headless;
 pub mod i18n;
 pub mod icons;
@@ -113,7 +114,7 @@ pub use clock::{monotonic_ms, now_ms};
 pub use services::OpenModelFolderFn;
 pub use services::{
     CheckEditorFn, HostAction, KeepAwakeFn, OpenAllWithFn, OpenUrlFn, OpenWithFn, PickFiles, PickFolder, PngEncode, RevealFn, RevealManyFn, Revealed,
-    SaveFile, ScreenProfileFn, Services, SharedWrite, SystemReduceMotionFn, SystemThemeFn, WriteFn,
+    SaveFile, ScreenProfile, ScreenProfileWatch, Services, SharedWrite, SystemReduceMotionFn, SystemThemeFn, WriteFn,
 };
 use state::{GestureFrame, InjectedPress};
 
@@ -184,6 +185,10 @@ pub struct LightcraftApp {
     pub text_focus: bool,
     /// The host is [`headless::Headless`] (it answers viewport screenshot commands itself).
     pub headless_host: bool,
+    /// The last confirmed desktop visibility was hidden and its cold caches were released. A
+    /// window known to be restored (not minimized, even where occlusion is never reported) rearms it.
+    #[cfg(not(target_arch = "wasm32"))]
+    reclaimed_while_hidden: bool,
     /// Warnings to show one at a time, each under its own heading (damaged settings files, an
     /// upgraded library…, issues #103 and #5658).
     pub notices: Vec<panels::notices::Notice>,
@@ -379,6 +384,8 @@ pub struct LightcraftApp {
     /// The photo and engine interaction a running crop gesture began (see
     /// `panels::detail::crop::drop_foreign_crop_gesture`).
     pub(crate) crop_owner: Option<panels::detail::CropOwner>,
+    /// The White Balance Selector's loupe: whose point it shows, and the load it waits for.
+    pub(crate) wb_loupe: panels::detail::WbLoupeState,
     /// Space is held over a tool on the photo: the view's hand has the pointer ([`space_hand`]).
     pub space_hand: Option<space_hand::SpaceHand>,
     /// The brush stroke being painted, as drawn on the photo until it's committed (issue #517).
@@ -464,6 +471,8 @@ pub struct LightcraftApp {
     pub export_queue: std::collections::VecDeque<export_task::Queued>,
     /// Background file-system work of other commands (Find Missing Photos, auto import…).
     pub tasks: tasks::Tasks,
+    /// Recipes read off the UI thread for photos imported before they were stored.
+    pub(crate) recipes: fuji_recipe::Recipes,
     pub(crate) lens_lookup: Option<lens_db::Lookup>,
     /// The files of the last finished background export (`ui.inspect` → `export.last`).
     pub last_export_result: Option<Value>,
@@ -474,7 +483,7 @@ pub struct LightcraftApp {
     pub hover_preview: Option<HoverPreview>,
     /// The window is in full screen (as last reported by the host, or as last requested).
     pub window_is_fullscreen: bool,
-    /// The GPU preference last applied (`app.gpu`), to apply Settings changes once.
+    /// The GPU preference last applied, to apply Settings changes once.
     gpu_applied: Option<bool>,
     /// Say once, when the GPU device has been tried, that no graphics processor was found
     /// ([`panels::notices::gpu_notice`]). The desktop app sets it; headless sessions and tests don't.
@@ -497,7 +506,7 @@ pub struct LightcraftApp {
     pub display_error: Option<String>,
     /// The screen profile in use while no display profile is chosen (`services.screen_profile`),
     /// and when it was last read (egui time, s).
-    pub(crate) screen_profile: Option<Vec<u8>>,
+    pub(crate) screen_profile: Option<std::sync::Arc<Vec<u8>>>,
     pub(crate) screen_profile_read: Option<f64>,
     /// What the host last took as keeping the machine awake (`services.keep_awake`): the reason, or `None` for idle.
     pub(crate) awake_told: Option<String>,
@@ -723,6 +732,7 @@ pub fn split_presets(dropped: Vec<String>) -> (Vec<String>, Vec<String>) {
 /// Results recomputed only when the catalog (or their inputs) change.
 #[derive(Default)]
 pub struct Caches {
+    album_sidebar: panels::left::AlbumSidebar,
     crop_suggestions: Option<crop_suggestions::State>,
     keyword_tree: Option<(u64, std::sync::Arc<Vec<lightcraft_catalog::KeywordNode>>)>,
     /// The Bursts panel's bursts, by the view's generation.
@@ -765,6 +775,8 @@ pub struct Caches {
     filter_values: Option<(u64, std::sync::Arc<FilterValues>)>,
     /// The albums' counts as the sidebar shows them, with the tally that follows edits.
     album_counts: Option<AlbumCounts>,
+    /// Whether any smart album depends on the clock, by library generation and catalog revision.
+    album_counts_clocked: Option<(u64, u64, bool)>,
     /// A count of every photo running off the UI thread; the counts above are shown until it is done.
     album_recount: Option<AlbumRecount>,
     /// The library, catalog revision and minute a count of every photo failed at: not tried again until one changes.

@@ -1,8 +1,8 @@
 //! CPU ↔ GPU equivalence: the same settings rendered by the CPU pipeline (the reference) and by
-//! `lightcraft_gpu::render`, compared in 8-bit sRGB.
+//! `lightcraft_gpu::render`, compared in 8-bit sRGB or at the requested export depth.
 //!
-//! Bounds (documented in `docs/gpu-pipeline.md`): mean |Δ| < 0.5 LSB and max |Δ| ≤ 3 LSB per
-//! channel for every case. Skips (passes with a note) when no GPU adapter exists;
+//! The 8-bit bounds in `docs/gpu-pipeline.md` are mean |Δ| < 0.5 LSB and max |Δ| ≤ 3 LSB per
+//! channel. Skips (passes with a note) when no GPU adapter exists;
 //! `LIGHTCRAFT_GPU_ALLOW_SOFTWARE=1` runs them on a software adapter (lavapipe, WARP) instead.
 
 use std::sync::Arc;
@@ -1334,9 +1334,9 @@ fn light_v3_operators_match() {
     s.hdr.enabled = true;
     s.hdr.max_ev = 2.0;
     check("V4 HDR preview", &src, &info, &s, &req);
-    // Other high-bit-depth exports use the CPU; the GPU kernel writes 8 bits or the float HDR render.
-    let deep_req = RenderRequest { depth: lightcraft_pipeline::OutputDepth::U16, ..req };
-    assert_eq!(lightcraft_gpu::try_render(&src, &info, &s, &deep_req, None).err(), Some(lightcraft_gpu::Fallback::NotTried));
+    // Visualize HDR combines separate HDR and SDR renders on the CPU.
+    let overlay = RenderRequest { overlay: lightcraft_pipeline::Overlay::HdrRange, ..req };
+    assert_eq!(lightcraft_gpu::try_render(&src, &info, &s, &overlay, None).err(), Some(lightcraft_gpu::Fallback::NotTried));
     s.hdr.enabled = false;
     let cache = StageCache::default();
     for k in 0..3 {
@@ -1974,6 +1974,97 @@ fn colour_table_profiles_match() {
             s.light.exposure = 1.5;
             let over = !id.ends_with("-clip");
             check_hdr(&format!("{id} {amount} HDR"), &src, &info, &s, &req, over);
+        }
+    }
+}
+
+#[test]
+fn deep_sdr_gradients_match_at_export_depth() {
+    use lightcraft_gpu::{Fault, inject_fault, try_render};
+    use lightcraft_pipeline::{DeepSamples, OutputDepth, OutputSpace, PixelWindow};
+
+    if !gpu() {
+        return;
+    }
+    let (w, h) = (769, 129);
+    let src = Arc::new(Rgb32f::from_fn(w, h, |x, y| {
+        let t = x as f32 / (w - 1) as f32;
+        match y {
+            0..40 => [0.0; 3],
+            40..64 => [0.000_02 + 0.000_8 * t; 3],
+            64..96 => [0.05 + 0.75 * t; 3],
+            96..112 => [0.7 + t; 3],
+            _ => [0.05, 1.0, 0.05].map(|v| v * (0.1 + 0.7 * t)),
+        }
+    }));
+    let info = SourceInfo::default();
+    let mut s = DevelopSettings::default();
+    s.hdr.enabled = true;
+    s.hdr.sdr_brightness = 20.0;
+    let crop = PixelWindow { x: 7, y: 5, w: 753, h: 119 };
+    // 250 KiB fits 27 rows of RGB. Each band has an odd sample count, including one
+    // entirely black band and the partial last band.
+    let cases = [
+        (OutputSpace::Srgb, None, None),
+        (OutputSpace::Srgb, None, Some(250 << 10)),
+        (OutputSpace::ProPhoto, Some(crop), None),
+        (OutputSpace::Rec2020, None, None),
+    ];
+    for (space, window, limit) in cases {
+        let (out_w, out_h) = window.map_or((w, h), |win| (win.w, win.h));
+        for depth in [OutputDepth::U16, OutputDepth::F32Linear] {
+            let case = format!("{depth:?} in {space:?}, window {window:?}, limit {limit:?}");
+            let req = RenderRequest { depth, space, window, ..RenderRequest::fit(w, h) };
+            let cpu = render(&src, &info, &s, &req);
+            if let Some(limit) = limit {
+                inject_fault(Fault::Limit(limit));
+            }
+            let gpu = try_render(&src, &info, &s, &req, None).unwrap_or_else(|err| panic!("{case}: {err:?}"));
+            let (cd, gd) = (cpu.deep.expect("CPU deep samples"), gpu.deep.expect("GPU deep samples"));
+            assert_eq!((gd.width, gd.height, gd.space), (out_w, out_h, space), "{case}");
+            assert_eq!((cd.width, cd.height, cd.space), (gd.width, gd.height, gd.space), "{case}");
+            assert_eq!(gpu.image, gd.to_rgba8(), "{case}");
+            assert_eq!(gpu.histogram, lightcraft_raster::Histogram::of_srgb8(&gpu.image), "{case}");
+
+            if let Some(limit) = limit {
+                inject_fault(Fault::Limit(limit));
+            }
+            let deep_only = RenderRequest { omit_deep_preview: true, ..req };
+            let export = try_render(&src, &info, &s, &deep_only, None).unwrap_or_else(|err| panic!("{case}: {err:?}"));
+            assert_eq!(export.deep.as_ref(), Some(&gd), "{case}");
+            assert_eq!((export.image.width, export.image.height), (0, 0), "{case}");
+            assert!(export.image.is_empty(), "{case}");
+            assert_eq!(export.histogram.total, 0, "{case}");
+
+            let len = out_w * out_h * 3;
+            match (depth, cd.samples, gd.samples) {
+                (OutputDepth::U16, DeepSamples::U16(c), DeepSamples::U16(g)) => {
+                    assert_eq!((c.len(), g.len()), (len, len), "{case}");
+                    assert!(g[..3 * out_w].iter().all(|&v| v == 0), "{case}: black row");
+                    let mut max = 0;
+                    let mut sum = 0u64;
+                    for (a, b) in c.iter().zip(&g) {
+                        let d = a.abs_diff(*b);
+                        max = max.max(d);
+                        sum += u64::from(d);
+                    }
+                    let mean = sum as f64 / len as f64;
+                    assert!(mean < 1.0 && max <= 8, "{case}: mean {mean:.3}, max {max} U16 steps");
+                    let start = (80 - window.map_or(0, |win| win.y)) * out_w * 3;
+                    let ramp = g[start..start + out_w * 3].as_chunks::<3>().0;
+                    assert!(ramp.windows(2).filter(|p| p[0][0] != p[1][0]).count() > 255, "{case}: midtone ramp lost precision");
+                }
+                (OutputDepth::F32Linear, DeepSamples::F32(c), DeepSamples::F32(g)) => {
+                    assert_eq!((c.len(), g.len()), (len, len), "{case}");
+                    assert!(g[..3 * out_w].iter().all(|&v| v == 0.0), "{case}: black row");
+                    for (i, (&a, &b)) in c.iter().zip(&g).enumerate() {
+                        assert!((0.0..=1.0).contains(&b), "{case}: sample {i} is {b}");
+                        // Keep a small absolute allowance in deep shadows where an SDR-scale bound would hide clipping.
+                        assert!((a - b).abs() <= 2e-6 + 2e-4 * a.abs(), "{case}: sample {i}, CPU {a}, GPU {b}");
+                    }
+                }
+                _ => panic!("{case}: wrong sample format"),
+            }
         }
     }
 }

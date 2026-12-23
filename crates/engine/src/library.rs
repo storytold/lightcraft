@@ -25,7 +25,8 @@
 //! batch in flight (what arrived during one sync). A write that thread
 //! can't make is held and retried, counts as unsaved ([`Session::unsaved`]) and makes a snapshot
 //! due. When that write fails the command returns
-//! [`EngineError::NotSaved`]: its change stays applied in memory and queued, and every later save
+//! [`EngineError::NotSaved`] (`photo.editExternal`, whose copies the caller must learn of, answers with
+//! them and the error as `notSaved` instead): its change stays applied in memory and queued, and every later save
 //! retries the queue ([`Session::unsaved`] reports it meanwhile), so nothing is lost once the
 //! disk is writable again. The log is compacted into a snapshot when it
 //! grows (see [`lightcraft_catalog::SnapshotPolicy`]; written by a worker thread on native, see
@@ -1516,6 +1517,7 @@ impl Session {
     fn persist_changes(&mut self) -> Result<()> {
         let Some(lib) = self.library.as_mut() else { return Ok(()) };
         if !self.pending_log.is_empty() {
+            lib.journal.omit_deferred_recipes(&mut self.pending_log);
             let upgrade = lib.journal.needs_snapshot_for(&self.pending_log);
             if upgrade && lib.snapshot_retry_at.is_some_and(|t| web_time::Instant::now() < t) {
                 // the last snapshot failed a moment ago: the ops stay queued, the retry waits

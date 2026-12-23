@@ -298,6 +298,148 @@ fn the_asks_age_with_the_frames_drawn_not_with_the_ticks_of_a_hidden_window() {
     assert!(!h.app.renderer.thumbs_asked_last.contains(&PhotoId(99)), "and a second lets them go");
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_hidden_desktop_reclaims_cold_caches_once_until_confirmed_visible() {
+    use crate::state::ViewMode;
+    use lightcraft_engine::media::SourceLevel;
+
+    let (mut app, ctx) = unreadable_library(7);
+    let (active, compare, last, recent, second, pending, cold) = (PhotoId(1), PhotoId(2), PhotoId(3), PhotoId(4), PhotoId(5), PhotoId(6), PhotoId(7));
+    app.session.execute("library.select", &serde_json::json!({"ids": [active.0]})).unwrap();
+    app.ui.view = ViewMode::Compare;
+    app.ui.compare = Some((active.0, compare.0));
+
+    let cache = |app: &mut crate::LightcraftApp, id: PhotoId| {
+        app.session.media.insert(id, SourceLevel::Thumb, Arc::new(lightcraft_raster::Rgb32f::new(8, 8)));
+        app.renderer.textures.insert(Slot::Thumb(id), tex(&ctx, id.0, [8, 8]));
+    };
+    let held =
+        |app: &crate::LightcraftApp, id| (app.session.media.has_source(id, SourceLevel::Thumb), app.renderer.textures.contains_key(&Slot::Thumb(id)));
+    let tick = |app: &mut crate::LightcraftApp, minimized, occluded| {
+        let mut raw = egui::RawInput::default();
+        let viewport = raw.viewports.entry(egui::ViewportId::ROOT).or_default();
+        viewport.minimized = minimized;
+        viewport.occluded = occluded;
+        let _ = ctx.run_logic(&raw, |ctx| app.logic(ctx));
+    };
+    let unknown = |app: &mut crate::LightcraftApp| tick(app, None, None);
+    let minimized = |app: &mut crate::LightcraftApp| tick(app, Some(true), None);
+
+    for id in [active, compare, last, recent, second, pending, cold] {
+        cache(&mut app, id);
+    }
+    let quick = Slot::ThumbQuick(cold);
+    app.renderer.textures.insert(quick, tex(&ctx, cold.0, [8, 8]));
+    app.renderer.quick_tried.insert(quick, cold.0);
+    app.renderer.textures.insert(Slot::Compare(0), tex(&ctx, active.0, [8, 8]));
+    let slot = Slot::Thumb(pending);
+    let job = app.session.thumb_job(pending, 384).unwrap();
+    app.renderer.request(slot, job, 10);
+    let request = app.renderer.requests[&slot].id;
+    app.renderer.thumb_asked(last);
+    app.renderer.frame_drawn();
+    app.renderer.thumb_asked(recent);
+    app.renderer.second_grid.insert(second);
+
+    unknown(&mut app);
+    assert_eq!(held(&app, cold), (true, true));
+    minimized(&mut app);
+    assert_eq!(held(&app, cold), (false, false));
+    assert!(!app.renderer.textures.contains_key(&quick));
+    assert!(!app.renderer.quick_asked(quick), "the stand-in can be requested again");
+    assert!(app.renderer.textures.contains_key(&Slot::Compare(0)));
+    for id in [active, compare, last, recent, second, pending] {
+        assert_eq!(held(&app, id), (true, true), "photo {id:?} is in use");
+    }
+    assert!(app.renderer.is_queued(slot));
+    assert_eq!(app.renderer.requests[&slot].id, request);
+
+    cache(&mut app, cold);
+    minimized(&mut app);
+    unknown(&mut app);
+    minimized(&mut app);
+    assert_eq!(held(&app, cold), (true, true), "unknown visibility did not rearm reclamation");
+
+    tick(&mut app, Some(false), Some(false));
+    assert_eq!(held(&app, cold), (true, true));
+
+    // Windows never reports occlusion: a restore reads `(Some(false), None)` and must rearm.
+    minimized(&mut app);
+    assert_eq!(held(&app, cold), (false, false));
+    cache(&mut app, cold);
+    tick(&mut app, Some(false), None);
+    minimized(&mut app);
+    assert_eq!(held(&app, cold), (false, false), "a restore without occlusion rearmed reclamation");
+    cache(&mut app, cold);
+    tick(&mut app, Some(false), Some(false));
+
+    app.ui.second_window = true;
+    app.ui.second_view = crate::state::SecondView::Compare;
+    app.session.selection.ids = vec![active, cold];
+    app.ui.second_compare = Some((active, cold));
+    minimized(&mut app);
+    assert_eq!(held(&app, cold), (true, true), "the second window's compare pair is in use");
+    tick(&mut app, Some(false), Some(false));
+    // A stored pair the next draw would replace (its second photo is no longer selected) does not
+    // protect its photos; the pair the draw would choose is kept.
+    cache(&mut app, cold);
+    app.ui.second_compare = Some((active, last));
+    minimized(&mut app);
+    assert_eq!(held(&app, cold), (true, true), "the pair the next draw shows is in use");
+    assert_eq!(app.ui.second_compare, Some((active, cold)));
+    tick(&mut app, Some(false), Some(false));
+    app.ui.second_compare = None;
+    app.session.selection.ids = vec![active];
+
+    // A Loupe locked on, or pointing at, a photo other than the active one keeps that photo.
+    app.ui.second_view = crate::state::SecondView::Loupe;
+    app.ui.second_follow = crate::state::SecondFollow::Locked(cold);
+    minimized(&mut app);
+    assert_eq!(held(&app, cold), (true, true), "the second window's locked photo is in use");
+    tick(&mut app, Some(false), Some(false));
+    app.ui.second_follow = crate::state::SecondFollow::Live;
+    app.ui.second_hover = Some(cold);
+    minimized(&mut app);
+    assert_eq!(held(&app, cold), (true, true), "the second window's pointed-at photo is in use");
+    tick(&mut app, Some(false), Some(false));
+    app.ui.second_follow = crate::state::SecondFollow::Normal;
+    app.ui.second_hover = None;
+    app.ui.second_window = false;
+
+    // The main Survey's tiles are in use, not only its active photo.
+    app.ui.view = ViewMode::Survey;
+    app.session.selection.ids = vec![active, cold];
+    minimized(&mut app);
+    assert_eq!(held(&app, cold), (true, true), "a Survey tile is in use");
+    tick(&mut app, Some(false), Some(false));
+    app.session.selection.ids = vec![active];
+
+    app.ui.view = ViewMode::Reference;
+    app.ui.reference = Some(cold.0);
+    tick(&mut app, None, Some(true));
+    assert_eq!(held(&app, cold), (true, true), "the reference photo is in use");
+    assert_eq!(held(&app, compare), (false, false), "occlusion reclaims the now cold compare photo");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn headless_logic_keeps_caches_even_with_hidden_viewport_input() {
+    use lightcraft_engine::media::SourceLevel;
+
+    let (mut app, ctx) = unreadable_library(2);
+    app.session.execute("library.select", &serde_json::json!({"ids": [1]})).unwrap();
+    let id = PhotoId(2);
+    app.headless_host = true;
+    app.session.media.insert(id, SourceLevel::Thumb, Arc::new(lightcraft_raster::Rgb32f::new(8, 8)));
+    app.renderer.textures.insert(Slot::Thumb(id), tex(&ctx, id.0, [8, 8]));
+    let mut raw = egui::RawInput::default();
+    raw.viewports.entry(egui::ViewportId::ROOT).or_default().minimized = Some(true);
+    let _ = ctx.run_logic(&raw, |ctx| app.logic(ctx));
+    assert!(app.session.media.has_source(id, SourceLevel::Thumb));
+    assert!(app.renderer.textures.contains_key(&Slot::Thumb(id)));
+}
+
 // Given the second window on the active photo, it notes the photo for the trim: until the render
 // made for the window arrives, its picture is the photo's thumbnail, which the grid's trim takes
 // when the photo is off screen and the thumbnails are over their share.

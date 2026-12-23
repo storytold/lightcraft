@@ -25,7 +25,7 @@ mod style_tests;
 pub(crate) use albums::drag_auto_scroll;
 pub(crate) use albums::forget_hover;
 pub(crate) use albums::top_level_drop_target;
-pub(crate) use albums::{SIDEBAR_ALBUMS, albums_rows};
+pub(crate) use albums::{AlbumSidebar, SIDEBAR_ALBUMS, albums_rows};
 pub use albums::{album_drag_feedback, auto_scroll_speed};
 pub(crate) use dates::browse_all_photos;
 use dates::date_rows;
@@ -170,7 +170,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             for s in shown {
                 let at = match s {
                     SidebarSection::Albums => {
-                        let rows = app.session.catalog.albums().filter(|a| a.parent.is_none()).count();
+                        let rows = albums::root_count(app);
                         section(app, ui, s, rows, |app, ui| albums_rows(app, ui, reveal, SIDEBAR_ALBUMS))
                     }
                     SidebarSection::Local => {

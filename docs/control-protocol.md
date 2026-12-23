@@ -173,6 +173,13 @@ filmstrip is visible.
 | `engine.execute {command: "dialog.slideshowExport"}` / `app.slideshowExport` | `{format?}` / `{format, size?, quality?, fps?, container?, fullScreen?, path?}` | View ▸ Slideshow ▸ Export Slideshow…: opens the dialog; `app.slideshowExport` asks for the path with a save dialog when none is given, then starts `slideshow.export` |
 | `app.quit` | — | Close the app |
 
+The White Balance Selector: `develop.wbPick {x, y, size?}` picks at normalized coordinates, `size` being the side
+of the sampled square in pixels of a 2560 px source (odd, 5..101, default 25; scaled to smaller sources, never
+below 5). The read-only `develop.wbSample {x, y, size?}` replies `{size, rgb}`: the side read in the source's
+pixels and the mean R, G, B in percent of those pixels with the current white balance, without exposure or tone.
+`tool.wbOptions {loupe?, size?, autoDismiss?}` sets the loupe, the sample size and whether a pick in the app
+closes the selector, and replies with all three.
+
 White balance (`develop.set` with `wb.temp` / `wb.tint`, `develop.wb`, `develop.wbPick`) is in Kelvin and tint on
 raws with colour matrices — in the file (DNG) or measured for the camera model (`lightcraft_raw::spectral`; issue
 #730) — and on raws whose white-balance presets give the scale (`lightcraft_raw::kelvin_presets`), where As Shot
@@ -300,7 +307,11 @@ it replies. If that write fails (disk full, volume gone, permissions), the comma
 undoable) and stays queued: the next command, and the app's frame loop every couple of seconds, retry the write, so
 nothing is lost once the disk is writable again — unless the app quits first. Meanwhile `ui.inspect` → `unsaved`
 is `{ops, error}` (else `null`), `library.info` reports `unsavedOps` / `unsavedError`, and the top bar's cloud icon
-shows a warning (widget `indicator:unsaved`). Queries and commands that change nothing still succeed. A failed
+shows a warning (widget `indicator:unsaved`). The one exception to `ok: false` is Edit In
+(`photo.editExternal`, `photo.editInExternal`, `photo.editInPhotoCraft`): the copies it made are files the caller
+must learn of, so it replies `ok: true` with them and the save's error as `notSaved` in the result.
+`lightcraft-cli run`, `lightcraft-cli snapshot` and the MCP `command_batch` tool still count that step as failed.
+Queries and commands that change nothing still succeed. A failed
 compaction (snapshot) is not a failed command — the log is kept whole — and only shows in `library.info` →
 `lastError`.
 
@@ -517,6 +528,18 @@ Replies use `{id, ok, result}` or `{id, ok: false, error}`. In the photo snapsho
 (6500 = as shot) elsewhere, as described above. Re-read values after edits to reflect the stored result.
 Local mask adjustments are in the photo snapshot's `develop.masks`; use the mask commands from the
 registry (e.g. `mask.adjust`) for those, rather than treating global control values as mask values.
+A photo's renders apply the adjustments of only its first `maxMasks` visible masks that have components: fewer
+the larger the photo, about 22 at 24 MP and 5 at 100 MP. `photo.inspect` and the mask edits that reply with
+`activeMask` return `maxMasks` (`null` while the photo's size is unknown) and `appliedMasks`, the ids of those
+masks, in order. The adjustments of a visible mask with components that is missing from `appliedMasks` are left
+out of the preview and the export; hide, delete or combine others to make room. Lens Blur can still use such a
+mask as its `focus_mask`. Hidden masks and masks without components are not listed either, but take no room.
+`appliedMasks` does not say that a selection is ready: an Object mask with no clicks yet is listed and selects
+nothing. While `maxMasks` is `null`, `appliedMasks` lists every visible mask with components and says nothing about
+the limit: a render still caps by the size of the decoded source, so it can leave out some of them. An export
+enlarged past the photo's own size can apply fewer. `maxMasks` is the limit at the photo's own size, which is
+the export's: a built-in demo photo is drawn afresh at each size, so a preview of one drawn smaller can apply a mask
+that `appliedMasks` omits, though its export does not.
 
 Feedback uses polling: the channel sends replies to requests, with no unsolicited change events.
 Compare successive `photo.inspect` snapshots for photo-id or develop-setting changes, including GUI
@@ -621,7 +644,8 @@ one pixel.
   the tiles of a new mask open with `ui.clickWidget` on `button:maskNewToggle`, and the overlay settings with
   `ui.clickWidget` on `button:maskOverlayOptions`). Replies are printed to stdout. A failed request
   (`"ok": false`) does not stop the script — the remaining lines and the final screenshot still
-  run — but the exit status is non-zero when any request failed, as with `run --keep-going`, so
+  run — but the exit status is non-zero when any request failed (an Edit In result with `notSaved` counts
+  as failed), as with `run --keep-going`, so
   CI and nightly runs can judge a snapshot by its exit status. A `ui.screenshot` without
   `path` writes `-o` (then `OUT-2.png`, `OUT-3.png`, …); `ui.settle {timeoutMs?}` waits until no
   renders are in flight. Each request runs frames until it is answered and its injected input

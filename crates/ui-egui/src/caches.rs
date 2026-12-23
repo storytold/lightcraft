@@ -866,7 +866,14 @@ impl Caches {
         now: &str,
         ctx: &egui::Context,
     ) -> std::sync::Arc<std::collections::HashMap<lightcraft_catalog::AlbumId, usize>> {
-        let relative = cat.albums().any(|a| a.smart.as_ref().is_some_and(|f| f.depends_on_now()));
+        let relative = match self.album_counts_clocked {
+            Some((generation, revision, relative)) if generation == library && revision == cat.revision => relative,
+            _ => {
+                let relative = cat.albums().any(|a| a.smart.as_ref().is_some_and(|f| f.depends_on_now()));
+                self.album_counts_clocked = Some((library, cat.revision, relative));
+                relative
+            }
+        };
         let minute = if relative { now.get(..16).unwrap_or(now) } else { "" };
         self.collect_album_recount(library);
         // (album ids start again in every library: another one's counts would be shown on this one's albums)
@@ -1244,10 +1251,13 @@ mod cache_tests {
         assert_eq!(c.rules_view(&cat, 0, &rules, super::Editing::default(), now, &ctx).1, super::Count { n: Some(1), updating: true });
         assert_eq!(c.rules_count.jobs, jobs, "resting");
         let t0 = std::time::Instant::now();
-        while c.rules_count.jobs == jobs {
+        loop {
             assert!(t0.elapsed() < std::time::Duration::from_secs(30), "the rest ends");
             std::thread::sleep(std::time::Duration::from_millis(5));
             assert_eq!(c.rules_view(&cat, 0, &rules, super::Editing::default(), now, &ctx).1, super::Count { n: Some(1), updating: true });
+            if c.rules_count.jobs != jobs {
+                break;
+            }
         }
         assert_eq!(c.rules_count.jobs, jobs + 1, "rested, counting");
         assert_eq!(rules_counted(&mut c, &cat, &rules, now).1.n, Some(2));
@@ -1497,6 +1507,27 @@ mod cache_tests {
         counted(&mut c, &cat, "2026-09-30T12:00:00");
         counted(&mut c, &cat, "2027-01-01T00:00:00");
         assert_eq!(c.album_count_scans, 1);
+    }
+
+    #[test]
+    fn album_counts_follow_the_clock_after_switching_libraries_at_the_same_revision() {
+        let mut first = Catalog::default();
+        let mut second = Catalog::default();
+        for cat in [&mut first, &mut second] {
+            cat.apply(photo(1, "2026-09-30T11:59:30", 5)).unwrap();
+        }
+        first.apply(smart(10, serde_json::json!({"rules": [{"field": "rating", "op": "gte", "value": 3}]}))).unwrap();
+        second
+            .apply(smart(10, serde_json::json!({"rules": [{"field": "captureDate", "op": "inLast", "value": {"n": 1, "unit": "hours"}}]})))
+            .unwrap();
+        assert_eq!(first.revision, second.revision);
+
+        let mut c = super::Caches::default();
+        let now = "2026-09-30T12:00:00";
+        assert_eq!(counted_in(&mut c, &first, 1, now)[&AlbumId(10)], 1);
+        assert_eq!(counted_in(&mut c, &second, 2, now)[&AlbumId(10)], 1);
+        assert_eq!(counted_in(&mut c, &second, 2, "2026-09-30T13:00:10")[&AlbumId(10)], 0);
+        lightcraft_catalog::rules::set_now(None);
     }
 
     /// Counting every photo again (an album's rules changed, an edit to many photos) takes seconds in a large
