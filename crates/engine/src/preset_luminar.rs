@@ -182,6 +182,25 @@ fn curve_points(param: &Plist) -> Option<Vec<(f64, f64)>> {
     ok.then_some(pts)
 }
 
+/// The curve `pts` (sorted by x) at a layer's `opacity`: its points fade toward the identity. A curve that stops short
+/// of a corner holds flat beyond its end, and that part fades too, so it is no longer flat: it gets a point of its own
+/// at the corner. A point close to the end on either side keeps the bend there from reaching into the rest of the curve.
+fn faded(pts: &[(f64, f64)], opacity: f64) -> Vec<(f64, f64)> {
+    let mut xs: Vec<f64> = pts.iter().map(|p| p.0).collect();
+    if let (true, [first, second, ..], [.., before, last]) = (opacity < 1.0, pts, pts) {
+        let near = |room: f64| (room / 2.0).min(1.0 / 256.0);
+        if first.0 > 0.0 {
+            xs.extend([0.0, first.0 - near(first.0), first.0 + near(second.0 - first.0)]);
+        }
+        if last.0 < 1.0 {
+            xs.extend([last.0 - near(last.0 - before.0), last.0 + near(1.0 - last.0), 1.0]);
+        }
+        xs.sort_by(f64::total_cmp);
+    }
+    let curve = lightcraft_color::spline::MonotoneCurve::new(pts);
+    xs.into_iter().map(|x| (x, x + (curve.eval(x) - x) * opacity)).collect()
+}
+
 /// `MIPLSmartContrastEffect` → `SmartContrast`.
 fn short(effect: &str) -> &str {
     let e = effect.strip_prefix("MIPL").unwrap_or(effect);
@@ -237,8 +256,7 @@ impl Acc {
                         if let (Some(crs), Some(pts)) = (crs, curve_points(pv))
                             && !self.curves.contains_key(crs)
                         {
-                            // a curve at partial opacity: the points fade toward the identity
-                            self.curves.insert(crs.to_string(), pts.into_iter().map(|(x, y)| (x, x + (y - x) * opacity)).collect());
+                            self.curves.insert(crs.to_string(), faded(&pts, opacity));
                             continue;
                         }
                         if pv.get("OptionalData").is_some() {
@@ -495,6 +513,28 @@ mod tests {
         assert_eq!(i.unmapped, ["AIStructure.Boost", "OrtonFilter.Amount", "Contrast.Contrast", "Screened: blend mode Screen"]);
         assert!(s["light"]["contrast"] == json!(12.0), "the screen-blended layer isn't folded in");
         lightcraft_develop::DevelopSettings::default().merged(s).expect("valid develop settings");
+    }
+
+    #[test]
+    fn a_layers_opacity_fades_the_whole_curve() {
+        // a curve on a layer at `amount`, as the preset holds it
+        let curve = |pts: &[(f64, f64)], amount: f64| {
+            let data: String = pts.iter().map(|(x, y)| format!("<real>{x}</real><real>{y}</real>")).collect();
+            let rgb = format!("<key>RGB</key><dict><key>OptionalData</key><array><real>0.5</real>{data}</array></dict>");
+            let lmp = look(&layer("CurveLayer", amount, "Normal", &[("MIPLCurveEffect", rgb)], ""), "");
+            let i = read_presets("Curve.lmp", lmp.as_bytes(), None).unwrap().remove(0);
+            let held = i.preset.settings["curve"]["master"].as_array().unwrap().clone();
+            let held: Vec<_> = held.iter().map(|p| (p["x"].as_f64().unwrap(), p["y"].as_f64().unwrap())).collect();
+            lightcraft_color::spline::MonotoneCurve::new(&held)
+        };
+        // ends moved in from the corners, on one side or both, and a curve from corner to corner
+        for pts in [&[(0.2, 0.2), (0.8, 0.8)][..], &[(0.1, 0.0), (0.5, 0.6), (0.9, 1.0)], &[(0.0, 0.1), (0.7, 0.9)], &[(0.0, 0.1), (1.0, 0.9)]] {
+            let (full, half) = (curve(pts, 1.0), curve(pts, 0.5));
+            for x in (0..=100).map(|i| f64::from(i) / 100.0) {
+                let (want, got) = ((x + full.eval(x)) / 2.0, half.eval(x));
+                assert!((want - got).abs() < 0.005, "{pts:?} at {x}: {got}, not halfway to the full curve ({want})");
+            }
+        }
     }
 
     #[test]

@@ -27,6 +27,11 @@
   downloading behind the photo: they are dropped a moment after the photo opens. A download already under way
   may still finish. The dropped tiles load again when the map is back on screen.
 
+### An imported look's curve fades with its layer all the way to the ends
+- A Luminar look (`.lmp`) with a tone curve on a layer below 100 % opacity, whose ends were moved in from the corners,
+  was imported with its darkest and brightest parts at full strength. Now they fade with the rest of the curve. Looks
+  imported before keep the old curve; import them again to get the new one (issue #6645).
+
 ### A Location changed in another app is read from the sidecar
 - **Read Metadata from File**, import and folder synchronisation now take a photo's **Location** from the sidecar's
   standard property (`Iptc4xmpCore:Location`). Before, when another app had changed it, LightCraft kept the value it
