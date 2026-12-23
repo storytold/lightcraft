@@ -8,19 +8,21 @@ use super::sliders::control;
 use super::{
     Align2, Color32, DevelopSettings, Icon, LightcraftApp, Mesh, PhotoId, Pos2, Rect, Sense, Stroke, Tokens, Vertex, json, paint, pos2, vec2,
 };
+use crate::widgets::EDITED_DOT_RADIUS;
 
 // ------------------------------------------------------------------------------ colour grading
 
 /// The colour grading tabs: key, tooltip, icon.
-const GRADING_TABS: [(&str, &str, Icon); 4] = [
+const GRADING_TABS: [(&str, &str, Icon); 5] = [
     ("3way", "3-Way", Icon::GradeAll),
     ("shadows", "Shadows", Icon::GradeShadows),
     ("midtones", "Midtones", Icon::GradeMidtones),
     ("highlights", "Highlights", Icon::GradeHighlights),
+    ("global", "Global", Icon::GradeGlobal),
 ];
 
 /// The wheels, in the order of `UiState::grading_hidden`.
-const GRADING_WHEELS: [(&str, &str); 3] = [("shadows", "Shadows"), ("midtones", "Midtones"), ("highlights", "Highlights")];
+const GRADING_WHEELS: [(&str, &str); 4] = [("shadows", "Shadows"), ("midtones", "Midtones"), ("highlights", "Highlights"), ("global", "Global")];
 
 fn eye_measuring(ui: &egui::Ui) -> bool {
     ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx())
@@ -95,9 +97,19 @@ pub(super) fn grading(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSet
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap.inline;
             for (key, tip, icon) in GRADING_TABS {
-                if crate::widgets::icon_button(ui, &format!("grading-{key}"), icon, vec2(28.0, 28.0), key == mode, true, crate::i18n::tr(tip))
-                    .clicked()
-                {
+                let global = key == "global";
+                // Global is not a tonal range: it stands a little apart
+                if global {
+                    ui.add_space(gap.item);
+                }
+                let shown =
+                    crate::widgets::icon_button(ui, &format!("grading-{key}"), icon, vec2(28.0, 28.0), key == mode, true, crate::i18n::tr(tip));
+                if global {
+                    let edited = d.grading.global.sat != 0.0 || d.grading.global.lum != 0.0;
+                    let hidden = app.ui.grading_hidden_for(photo).get(3).copied().unwrap_or(false);
+                    global_tab_marks(ui, &shown, edited, hidden);
+                }
+                if shown.clicked() {
                     app.ui.grading_mode = key.to_string();
                 }
             }
@@ -128,8 +140,45 @@ pub(super) fn grading(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSet
             control(app, ui, d, &format!("grading.{mode}.{part}"), true);
         }
     }
-    for c in ["grading.blending", "grading.balance"] {
-        control(app, ui, d, c, true);
+    // Blending and Balance shape the tonal ranges; neither changes the global wheel
+    if mode != "global" {
+        for c in ["grading.blending", "grading.balance"] {
+            control(app, ui, d, c, true);
+        }
+    }
+}
+
+/// What the Global tab shows about its wheel, so it is noticed from the other tabs (3-Way mounts no
+/// Global eye). `edited`: a dot in the tab's top corner while the wheel has saturation or luminance,
+/// so a tint that came with an import is seen. `hidden`: an eye-off mark in its bottom corner while
+/// the eye hides the wheel's effect for viewing, as the preview then leaves that effect out.
+fn global_tab_marks(ui: &egui::Ui, tab: &egui::Response, edited: bool, hidden: bool) {
+    // colour alone says nothing to a screen reader: the tab itself carries the words
+    let mut words = Vec::new();
+    if edited {
+        words.push(crate::i18n::tr("Changed").to_string());
+    }
+    if hidden {
+        words.push(crate::i18n::tr("Hidden").to_string());
+    }
+    if !words.is_empty() {
+        let description = words.join(". ");
+        tab.ctx.accesskit_node_builder(tab.id, |node| node.set_description(description));
+    }
+    if edited {
+        let r = EDITED_DOT_RADIUS;
+        let dot = Rect::from_center_size(tab.rect.right_top() + vec2(-r, r), vec2(2.0 * r, 2.0 * r));
+        ui.painter().circle_filled(dot.center(), r, Tokens::get(ui.ctx()).focus);
+        if !eye_measuring(ui) {
+            crate::widgets::register(ui, "gradingEdited:global", dot);
+        }
+    }
+    if hidden {
+        let mark = Rect::from_center_size(tab.rect.right_bottom() + vec2(-6.0, -6.0), vec2(12.0, 12.0));
+        paint(ui.painter(), mark, Icon::EyeOff, Tokens::get(ui.ctx()).text_dim);
+        if !eye_measuring(ui) {
+            crate::widgets::register(ui, "gradingHidden:global", mark);
+        }
     }
 }
 
@@ -144,6 +193,7 @@ fn grading_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings
     let wh = match key {
         "shadows" => d.grading.shadows,
         "midtones" => d.grading.midtones,
+        "global" => d.grading.global,
         _ => d.grading.highlights,
     };
     let hidden = app.ui.grading_hidden_for(photo).get(i).copied().unwrap_or(false);
@@ -160,7 +210,7 @@ fn grading_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings
             ui,
             ("wheel", key),
             r,
-            crate::panels::detail::host::Target::new(format!("{} {key}", crate::i18n::tr("Color wheel")))
+            crate::panels::detail::host::Target::new(format!("{} {}", crate::i18n::tr("Color wheel"), crate::i18n::tr(label)))
                 .tooltip(crate::i18n::tr(
                     "Drag to set hue and saturation. Hold Shift to keep the hue, Cmd/Ctrl to keep the saturation, Alt/Option to fine-adjust. Double-click to reset.",
                 ))
@@ -176,7 +226,7 @@ fn grading_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings
     }
     paint_wheel(ui.painter(), c, rad);
     if hidden {
-        ui.painter().circle_filled(c, rad, Color32::from_black_alpha(150));
+        ui.painter().circle_filled(c, rad, t.shade(150));
     }
     // the large single wheel: dashed rings at 25 / 50 / 75 % saturation to judge strength by eye
     if !readout {
@@ -184,7 +234,7 @@ fn grading_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings
             let ring_rad = rad * f;
             let n = (ring_rad * std::f32::consts::TAU / 2.0).max(8.0) as usize;
             let ring: Vec<Pos2> = (0..=n).map(|k| c + egui::Vec2::angled(k as f32 / n as f32 * std::f32::consts::TAU) * ring_rad).collect();
-            ui.painter().extend(egui::Shape::dashed_line(&ring, Stroke::new(0.8, Color32::from_white_alpha(45)), 4.0, 3.5));
+            ui.painter().extend(egui::Shape::dashed_line(&ring, Stroke::new(0.8, t.mark(45)), 4.0, 3.5));
         }
     }
     let a = (wh.hue as f32).to_radians();
@@ -217,7 +267,7 @@ fn grading_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings
     };
     // while a constraint is held: the guide for the one move left (the whole spoke for the hue,
     // the circle for the saturation)
-    let guide = Stroke::new(1.5, Color32::from_white_alpha(170));
+    let guide = Stroke::new(1.5, t.mark(170));
     match grab.and_then(|g| g.lock()) {
         Some(WheelLock::Hue(h)) => {
             let a = h.to_radians();
@@ -229,9 +279,9 @@ fn grading_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings
         None => {}
     }
     // the neutral centre (issue #559), under the point
-    ui.painter().circle_filled(c, 2.0, Color32::WHITE);
-    ui.painter().circle_filled(dot, 5.0, if hidden { Color32::from_gray(150) } else { Color32::WHITE });
-    ui.painter().circle_stroke(dot, 5.0, Stroke::new(1.0, Color32::BLACK));
+    ui.painter().circle_filled(c, 2.0, t.photo_mark);
+    ui.painter().circle_filled(dot, 5.0, if hidden { t.photo_text_dim } else { t.photo_mark });
+    ui.painter().circle_stroke(dot, 5.0, Stroke::new(1.0, t.photo_shade));
     ui.painter().text(pos2(c.x, c.y + rad + 12.0), Align2::CENTER_CENTER, crate::i18n::tr(label), Tokens::role(ui, TypeRole::Label), t.text_label);
     if wheel_input && resp.drag_started() {
         let _ = app.run("develop.beginInteraction", json!({"label": crate::i18n::tr_format!("{label} Grading", label = label)}));
@@ -462,7 +512,7 @@ pub(crate) fn wheel_pick(v: egui::Vec2, rad: f32, lock: Option<WheelLock>) -> (f
 
 fn paint_wheel(p: &egui::Painter, c: Pos2, rad: f32) {
     p.add(wheel_mesh(c, rad));
-    p.circle_stroke(c, rad, Stroke::new(1.0, Color32::from_gray(40)));
+    p.circle_stroke(c, rad, Stroke::new(1.0, crate::theme::WHEEL_RIM));
 }
 
 /// The picture of a grading wheel: a hue disc whose rim is fully saturated display sRGB at full
@@ -478,6 +528,7 @@ pub(crate) fn wheel_mesh(c: Pos2, rad: f32) -> Mesh {
     let colour = |hue_deg: f32, t: f32| {
         let rgb = lightcraft_color::perceptual::hsv_to_rgb(hue_deg, t, CENTRE_V + (1.0 - CENTRE_V) * t);
         let u = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
+        // data: the wheel shows these hues
         Color32::from_rgb(u(rgb[0]), u(rgb[1]), u(rgb[2]))
     };
     let mut mesh = Mesh::default();

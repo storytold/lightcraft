@@ -92,6 +92,27 @@ fn an_updated_profile_is_not_already_imported() {
     assert!(told[0].contains("Updated 1 profile"), "{told:?}");
 }
 
+/// A profile the later half brings twice (a zip handed to both halves holding it twice) is one row, and a later version
+/// of it in the same batch replaces that row in place; rows without an id are each kept, in order.
+#[test]
+fn a_profile_twice_in_one_later_batch_is_one_row() {
+    let mut rows = vec![json!({"id": "lut:a"}), json!({"note": "no id"})];
+    super::merge_profile_rows(
+        &mut rows,
+        &[
+            json!({"id": "lut:c"}),
+            json!({"note": "no id either"}),
+            json!({"id": "lut:c", "existing": true}),
+            json!({"id": "lut:c", "existing": true, "updated": true, "cameraModel": "Test Cam X2"}),
+            json!({"id": "lut:a", "existing": true}),
+        ],
+    );
+    assert_eq!(
+        rows,
+        [json!({"id": "lut:a"}), json!({"note": "no id"}), json!({"id": "lut:c", "cameraModel": "Test Cam X2"}), json!({"note": "no id either"})]
+    );
+}
+
 /// One row per profile across both halves of Import Presets: a later version from the preset half (`updated`) is the
 /// one said, as imported when the profile half imported it new; an unchanged duplicate is said once; a profile only the
 /// preset half brings is added. Before, every profile the profile half had announced was dropped from the preset

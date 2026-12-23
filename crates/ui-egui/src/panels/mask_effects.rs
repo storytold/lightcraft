@@ -230,7 +230,8 @@ fn menu_rows(effects: &[MaskEffect], query: &str) -> Vec<(String, String, String
 /// The Effect menu above the mask's sliders.
 pub fn effect_row(app: &mut LightcraftApp, ui: &mut egui::Ui, mask: &Mask) {
     let t = Tokens::get(ui.ctx());
-    egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 2, bottom: 4 }).show(ui, |ui| {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    egui::Frame::NONE.inner_margin(crate::widgets::panel_margin(gap.tight, gap.row)).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.add(
                 egui::Label::new(egui::RichText::new(crate::i18n::tr("Effect")).font(Tokens::role(ui, TypeRole::Label)).color(t.text_label))
@@ -272,6 +273,7 @@ fn menu_keys(field: &crate::text_field::TextFieldResponse, ui: &egui::Ui, rows: 
 
 /// The menu's body; whether a choice was made and the menu is to close.
 fn menu(app: &mut LightcraftApp, ui: &mut egui::Ui, mask: &Mask, current: Option<&str>) -> bool {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let t = Tokens::get(ui.ctx());
     ui.set_min_width(260.0);
     ui.set_max_width(320.0);
@@ -315,7 +317,7 @@ fn menu(app: &mut LightcraftApp, ui: &mut egui::Ui, mask: &Mask, current: Option
             if section != Some(group.as_str()) {
                 section = Some(group.as_str());
                 if !group.is_empty() {
-                    ui.add_space(4.0);
+                    ui.add_space(gap.row);
                     let heading = if group == "★ Favorites" { crate::i18n::tr("★ Favorites").to_string() } else { group.clone() };
                     ui.label(egui::RichText::new(heading).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.text_dim));
                 }
@@ -765,6 +767,7 @@ pub fn manage_body(
     new_group: &mut String,
 ) {
     let t = Tokens::get(ui.ctx());
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     ui.set_min_width(500.0);
     // effects that went away (deleted, renamed) leave the selection
     selected.retain(|n| app.session.mask_effects.iter().any(|e| &e.name == n));
@@ -783,7 +786,9 @@ pub fn manage_body(
     let q = search.trim().to_lowercase();
     let effects = app.session.mask_effects.clone();
     let mut toggle_star: Option<(String, bool)> = None;
-    let mut commit_rename: Option<(String, String)> = None;
+    // a rename the edit ended with: the name it gives, and the save the field declared (none when
+    // the name is empty or unchanged)
+    let mut commit_rename: Option<(String, Option<crate::text_field::Save>)> = None;
     egui::ScrollArea::vertical().id_salt("manageEffects").max_height(380.0).auto_shrink([false, true]).show(ui, |ui| {
         for (group, ix) in fx::menu_order(&effects) {
             let list: Vec<&MaskEffect> = ix
@@ -794,7 +799,7 @@ pub fn manage_body(
             if list.is_empty() {
                 continue;
             }
-            ui.add_space(4.0);
+            ui.add_space(gap.row);
             let heading = if group.is_empty() { crate::i18n::tr("Ungrouped").to_string() } else { group.clone() };
             let caption = format!("{heading}  ({})", list.len());
             let galley = ui.painter().layout_no_wrap(caption.clone(), Tokens::role(ui, TypeRole::BodyStrong), t.text_label);
@@ -813,14 +818,23 @@ pub fn manage_body(
                         toggle_star = Some((e.name.clone(), !e.favorite));
                     }
                     if let Some((old, text)) = rename.as_mut().filter(|(old, _)| *old == e.name) {
-                        let r = crate::text_field::TextField::singleline("field:effectRename", text).width(220.0).select_on_focus(true).show(ui);
+                        // (saved if the dialog goes away mid-edit too; the commit below does the rest)
+                        let r = crate::text_field::TextField::singleline("field:effectRename", text)
+                            .width(220.0)
+                            .select_on_focus(true)
+                            .saves_with(|typed| {
+                                let to = typed.trim();
+                                (!to.is_empty() && to != old.as_str())
+                                    .then(|| crate::text_field::Save::new("mask.renameEffect", json!({"name": old, "to": to})))
+                            })
+                            .show(ui);
                         if !r.editing && r.ending.is_none() {
                             crate::text_field::focus_id(ui.ctx(), r.response.id);
                         }
                         if r.cancelled() {
                             *rename = None;
                         } else if r.committed() {
-                            commit_rename = Some((old.clone(), text.trim().to_string()));
+                            commit_rename = Some((text.trim().to_string(), r.save));
                         }
                         return;
                     }
@@ -867,10 +881,10 @@ pub fn manage_body(
     if let Some((name, on)) = toggle_star {
         let _ = app.run("mask.favoriteEffect", json!({"name": name, "favorite": on}));
     }
-    if let Some((old, to)) = commit_rename {
+    if let Some((to, save)) = commit_rename {
         *rename = None;
-        if !to.is_empty() && to != old {
-            match app.run("mask.renameEffect", json!({"name": old, "to": to})) {
+        if let Some(save) = save {
+            match app.run(save.command, save.params) {
                 Ok(_) => *selected = vec![to],
                 Err(e) => app.toast_error(ui.ctx(), e),
             }

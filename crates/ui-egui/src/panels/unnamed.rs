@@ -304,11 +304,19 @@ pub fn section_header(app: &mut LightcraftApp, ui: &mut egui::Ui, list: &Unnamed
     } else {
         "Click faces to select them, Shift-click for a range, then type a name.".to_string()
     };
-    let line = p.text(pos2(at.x, at.y + 24.0), Align2::LEFT_CENTER, &sub, Tokens::role(ui, TypeRole::Body), t.text_dim);
+    let select_all = (!list.faces.is_empty() && !waiting).then(|| Rect::from_min_size(pos2(right - 130.0, at.y + 12.0), vec2(130.0, 22.0)));
+    let font = Tokens::role(ui, TypeRole::Body);
+    let status_right = select_all.map_or(right, |r| r.left() - craft::ui::runtime::env::Env::of(ui).tokens.space.gap.inline).max(at.x);
+    let status = super::people::fit(p, &sub, font.clone(), status_right - at.x);
+    let clip = Rect::from_min_max(pos2(at.x, p.clip_rect().top()), pos2(status_right, p.clip_rect().bottom()));
+    let line = p.with_clip_rect(clip).text(pos2(at.x, at.y + 24.0), Align2::LEFT_CENTER, &status, font, t.text_dim);
     if real {
         // the line is painted: this puts what it says in the accessibility tree
-        ui.interact(line, ui.scope_id().with("unnamed-status"), egui::Sense::hover())
-            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &sub));
+        let response = ui.interact(line.intersect(clip), ui.scope_id().with("unnamed-status"), egui::Sense::hover());
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &sub));
+        if status != sub {
+            response.on_hover_text(&sub);
+        }
     }
     if !list.ready && list.faces.is_empty() {
         let r = Rect::from_min_size(pos2(at.x, at.y + 38.0), vec2(120.0, 22.0));
@@ -319,8 +327,7 @@ pub fn section_header(app: &mut LightcraftApp, ui: &mut egui::Ui, list: &Unnamed
         if real && b.clicked() {
             let _ = app.run("app.settings", json!({"tab": "faces"}));
         }
-    } else if !list.faces.is_empty() && !waiting {
-        let r = Rect::from_min_size(pos2(right - 130.0, at.y + 12.0), vec2(130.0, 22.0));
+    } else if let Some(r) = select_all {
         let all = app.ui.unnamed_selected.len() == list.faces.len();
         let b = Button::new(crate::i18n::tr(if all { "Select none" } else { "Select all" }))
             .id_salt("unnamed:selectAll")
@@ -376,26 +383,20 @@ pub fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, list: &Unnamed, i: usize
         p.image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
     }
     if selected {
-        p.rect_filled(r, 3.0, Color32::from_rgba_unmultiplied(70, 130, 255, 55));
-        p.rect_stroke(r, 3.0, Stroke::new(2.0, Color32::from_rgb(110, 160, 255)), StrokeKind::Inside);
+        p.rect_filled(r, 3.0, t.photo_accent_fill.gamma_multiply_u8(55));
+        p.rect_stroke(r, 3.0, Stroke::new(2.0, t.photo_accent), StrokeKind::Inside);
         // a check at the top left
         let c = pos2(r.left() + 13.0, r.top() + 13.0);
-        p.circle_filled(c, 9.0, Color32::from_rgb(70, 130, 255));
-        p.line_segment([pos2(c.x - 4.0, c.y), pos2(c.x - 1.0, c.y + 3.5)], Stroke::new(1.8, Color32::WHITE));
-        p.line_segment([pos2(c.x - 1.0, c.y + 3.5), pos2(c.x + 4.5, c.y - 3.5)], Stroke::new(1.8, Color32::WHITE));
+        p.circle_filled(c, 9.0, t.photo_accent_fill);
+        p.line_segment([pos2(c.x - 4.0, c.y), pos2(c.x - 1.0, c.y + 3.5)], Stroke::new(1.8, t.photo_mark));
+        p.line_segment([pos2(c.x - 1.0, c.y + 3.5), pos2(c.x + 4.5, c.y - 3.5)], Stroke::new(1.8, t.photo_mark));
     } else if hovered {
-        p.rect_stroke(r, 3.0, Stroke::new(1.0, Color32::WHITE), StrokeKind::Inside);
+        p.rect_stroke(r, 3.0, Stroke::new(1.0, t.photo_mark), StrokeKind::Inside);
     }
     if let Some(name) = &f.suggestion {
-        p.rect_filled(strip, 0.0, Color32::from_black_alpha(165));
+        p.rect_filled(strip, 0.0, t.shade(165));
         let label = super::people::fit(p, name, Tokens::role(ui, TypeRole::Caption), r.width() - 18.0);
-        p.text(
-            pos2(r.left() + 5.0, strip.center().y),
-            Align2::LEFT_CENTER,
-            format!("{label}?"),
-            Tokens::role(ui, TypeRole::Caption),
-            Color32::from_gray(225),
-        );
+        p.text(pos2(r.left() + 5.0, strip.center().y), Align2::LEFT_CENTER, format!("{label}?"), Tokens::role(ui, TypeRole::Caption), t.photo_text);
     }
     if let (Some(a), Some(who)) = (&accept, &f.suggestion)
         && a.clicked()

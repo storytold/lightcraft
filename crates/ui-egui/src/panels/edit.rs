@@ -69,8 +69,45 @@ use lens_blur::lens_blur;
 use mixer::mixer;
 pub(crate) use mixer::{MIXER_ADJUST, MIXER_GROUPS, MIXER_TABS, drop_hidden_mixer_tool};
 pub use sliders::{apply_slider_out, sub_title};
-pub(crate) use sliders::{control, control_override, reload_preview_only};
+pub(crate) use sliders::{control, control_override, end_hidden_drag, reload_preview_only};
 use sliders::{hdr_row, header_buttons, profile_menu, quick_develop, reset_tip, section};
+
+/// The White Balance Selector's options, under its row while it is armed (`tool.wbOptions`).
+fn wb_options(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    use crate::dialogs::settings::{check, choices};
+
+    let t = Tokens::get(ui.ctx());
+    egui::Frame::NONE.inner_margin(panel_row(ui)).show(ui, |ui| {
+        let mut change = None;
+        let mut loupe = app.ui.settings.wb_loupe;
+        if check(ui, "wbLoupe", &mut loupe, "Show loupe") {
+            change = Some(json!({"loupe": loupe}));
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(crate::i18n::tr("Sample size")).font(Tokens::role(ui, TypeRole::Body)).color(t.text_dim));
+            let mut size = app.ui.settings.wb_sample_size();
+            let mut sizes: Vec<(usize, String)> =
+                [(5, "5 × 5"), (11, "11 × 11"), (25, "25 × 25"), (51, "51 × 51"), (101, "101 × 101")].map(|(n, l)| (n, l.to_owned())).into();
+            // A size set through `tool.wbOptions` that is not one of these is added last, so the one in use shows as chosen.
+            if !sizes.iter().any(|(n, _)| *n == size) {
+                sizes.push((size, format!("{size} × {size}")));
+            }
+            let sizes: Vec<(usize, &str)> = sizes.iter().map(|(n, l)| (*n, l.as_str())).collect();
+            if choices(ui, "wbSampleSize", &sizes, &mut size) {
+                change = Some(json!({"size": size}));
+            }
+        });
+        let mut close = app.ui.settings.wb_close_after_pick;
+        if check(ui, "wbCloseAfterPick", &mut close, "Close after a pick") {
+            change = Some(json!({"autoDismiss": close}));
+        }
+        if let Some(params) = change
+            && let Err(e) = app.run("tool.wbOptions", params)
+        {
+            app.toast_error(ui.ctx(), e);
+        }
+    });
+}
 
 /// The source-info gate and existing merge command stay at the original photo's row.
 /// A binding proposes only this pass's bool; no UI copy of the develop value is kept.
@@ -122,7 +159,7 @@ fn optics_checkboxes(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, d:
         // Only a successfully enabled target may enter the existing deferred lookup path.
         if ok && lp {
             let without = crate::lens_db::to_look_up(&app.session, id);
-            app.ui.lens_lookup_ids.extend(without);
+            app.ui.lens_lookup_queue(app.session.library_generation()).extend(without);
         }
     }
     lp
@@ -343,14 +380,13 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     egui::Frame::NONE.inner_margin(panel_margin(gap.section, gap.section)).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(crate::i18n::tr("Profile")).font(Tokens::role(ui, TypeRole::Body)).color(t.text_dim));
-            let name = app.session.profile_info(&d.profile.id).map(|(name, _)| name).unwrap_or("Color");
             // a long name is cut short before Browse Profiles: a wider row would widen the whole panel's
             // content, and the sliders below would run past its edge
             let max = ui.available_width() - 28.0 - ui.spacing().item_spacing.x;
             let r = crate::widgets::dropdown_within(
                 ui,
                 "profile",
-                crate::i18n::profile_label(&d.profile.id, name),
+                super::profiles::applied_profile_label(app, &d.profile.id),
                 Tokens::role(ui, TypeRole::Body),
                 t.text_label,
                 max,
@@ -385,10 +421,12 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         });
     });
     let local_tone = app.session.source_info(id).local_tone.is_some();
-    if d.profile.id != "lc.color" {
+    if super::profiles::shows_profile_amount(app, &d.profile.id) {
         control(app, ui, &d, "profile.amount", true);
         // the check box below belongs to the same group
         ui.add_space(if local_tone { gap.row } else { gap.section });
+    } else {
+        end_hidden_drag(app, "profile.amount");
     }
     // a raw carrying its own local tone mapping (Apple ProRAW's gain table map): off renders it as
     // Lightroom Classic does, on as the camera does
@@ -458,6 +496,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                 });
             });
         });
+        if app.ui.tool == "wbPicker" {
+            wb_options(app, ui);
+        }
         color_controls::values(app, ui, d, raw);
         let strength = |app: &mut LightcraftApp, ui: &mut egui::Ui| {
             color_controls::adjustment(app, ui, d, "color.vibrance");

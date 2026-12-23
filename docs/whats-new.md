@@ -2,6 +2,181 @@
 
 ## Unreleased
 
+### Drag over the photo to pick a range of colours
+- With a Color Range mask's eyedropper, drag a rectangle over the photo to pick the colours under it, up to eight at
+  a time. A click still picks one colour, ⇧ adds to the samples (a ⇧-drag leaves out colours already picked), and Esc
+  gives up a rectangle while you drag. Picking from the photo now goes up to 64 samples (before, five). Agents: `mask.sampleColor` takes
+  `x2` and `y2`, the opposite corner of the rectangle (issue #6532).
+
+### The Keyword List follows a keyword renamed in the sidebar
+- Renaming a keyword from the left panel's Keywords section (right-click → **Rename Keyword…**) left the Keyword
+  List in the right panel on the old name: the renamed level folded shut, nothing was picked any more, **−** went
+  grey and **+** no longer offered to put the new keyword inside the picked one. Now the pick and the open levels
+  move with the keyword, as they do when it is renamed in the Keyword List itself.
+
+### Saved locations count library photos only
+- For agents and scripts, a saved location's `photos` count and the ids from `map.location.photos` and
+  `map.folder.photos` (without `inView`) no longer include photos that were only browsed in Local and never added to
+  the library. A location folder's `photos` count follows. `inView` still counts the photos in view, so it can be the
+  larger of the two while a Local folder is shown. The Saved Locations panel is unchanged.
+
+### Move Files to Trash from automation
+- `photo.trashFiles` removes the selected photos or the photos named in `ids` from the library and moves
+  their files and unshared XMP sidecars to the system Trash. This runs immediately, without a confirmation.
+  To do the same for all photos in Recently Deleted, use `library.emptyRecentlyDeleted {"files": "trash"}`.
+  Empty Recently Deleted still keeps files on disk by default.
+- If a file needs to move and its disk has no Trash, the photo and file stay in place and the result lists
+  the photo ID in `noTrash`. A file shared with a photo that stays in the library stays on disk, so the
+  selected photo's record can be removed without appearing in `noTrash`. Passing `"noTrash": "delete"`
+  explicitly allows permanent erasure on those disks. Undo can restore the library records and recover
+  files still available in the Trash. It cannot recover erased files. Where the system cannot tell in
+  advance that a disk has no Trash (as on Linux), the first `"noTrash": "delete"` call erases nothing: it
+  returns the photo in `noTrash` with a `retryOf`, and erasing needs a second call with that report.
+- To retry `photo.trashFiles`, pass the approved photo IDs in `ids` together with the report's
+  `retryOf` value and `"noTrash": "delete"`. The report does not select the photos for you.
+- For Empty Recently Deleted, pass `retryOf` with `"files": "trash"` and `"noTrash": "delete"` to
+  target only reported photos still in the bin. Without `retryOf`, the entire current bin is targeted.
+- If a file was replaced or relinked between attempts, check `changedOriginals` in the result. Verify
+  each listed photo's current file and get fresh approval before retrying. After restarting LightCraft,
+  request a new `noTrash` list before allowing permanent deletion.
+- `sidecarsLeft` reports XMP sidecars left behind for originals that moved or were erased. Sidecars stay
+  on disk after permanent erasure, when another photo needs them, or when the sidecar move fails.
+  If an original's move fails, its sidecars stay with it.
+- If Undo cannot put a file back, run Redo, clear the obstruction at the original path, then run Undo
+  again. If a new edit discarded Redo, or a failed command left a restore pending outside history,
+  clear the obstruction and run `library.retryTrashRestores` in the same session. A pending XMP
+  sidecar stays in the Trash until the retry can verify the original at its old path.
+- Restore requests do not survive a restart. After an interruption, check the system Trash for missing
+  originals and sidecars and put them back manually before repeating cleanup.
+- Keep other programs from changing files during permanent deletion. The identity check and removal
+  are separate operations. If catalog removal unexpectedly fails after erasure, the error identifies
+  the erased originals. `library.lastFailedTrashCommit` lists their IDs, paths and whether each record
+  was removed. Neither Undo nor the system Trash can recover permanently erased files.
+- A home Trash that is a symbolic link you own is used where it leads, if that folder is yours and private
+  (or inside a private folder of yours). It takes only files on the disk it leads to; a file on another
+  disk, including the disk the link itself is on, uses that disk's own Trash. `files/`, `info/` and a
+  disk's own Trash must not be links.
+- An external disk can use its own Trash even when the home Trash cannot be created. Moving files to
+  the Trash is unavailable on Windows and in the browser.
+
+### Fewer file checks for the Missing Photos count
+- With My Photos open, LightCraft checks library files in the background and updates the count as files
+  disappear or return. It checks new and moved files as they change. Rating a photo, adding a keyword or
+  changing an album no longer triggers another scan of the whole library.
+- Full checks start when you open a library and resume five minutes after the previous round ends.
+  They pause during imports, import review scans, folder synchronization and Local folder listings.
+  Switching libraries stops the previous library’s check.
+
+### See what the White Balance Selector is about to pick
+- While the selector is armed, a loupe beside the pointer (or the keyboard cursor) magnifies the pixels it would
+  sample and shows their red, green and blue in percent with the current white balance applied, so a neutral spot
+  reads equal numbers. Exposure and tone are not included. Options under the White Balance row hide the loupe, set
+  the sample size, and keep the selector open after a pick until you press Escape or its button. Agents:
+  `develop.wbSample`, `develop.wbPick {size}` and `tool.wbOptions` (issue #6528).
+
+### A Global wheel in Color Grading
+- Color Grading has a fifth tab, **Global**, for the wheel that tints all tones at once, with its Hue, Saturation and
+  Luminance. Its tint already showed on photos imported with one, but the panel had no way to see or change it. A dot on
+  the tab marks a photo whose Global saturation or luminance is not zero, and an eye-off mark on it shows while the
+  Global eye hides that wheel for viewing, so the tab says so from 3-Way too (issue #6521).
+
+### `lightcraft-cli merge` stops when a file can't be read
+- `lightcraft-cli merge hdr`, `panorama` and `hdr-panorama` now stop with an error that names each file that could
+  not be read, and write nothing. Before, they merged the files that were left and reported success, so a bracket
+  or panorama could be missing a frame without a word. `hdr-batch` is unchanged.
+
+### Edit In opens the copies it made when a later photo fails
+- When Edit In ran on several photos and one of them could not get its copy (a full disk, a file that is gone), the
+  copies already made stayed in the library but nothing opened and only the error showed. Now those copies are
+  selected and open in the editor, and the message says how many photos got no copy and why. Edit In stops at the
+  first photo that fails. Agents: `photo.editExternal` then succeeds with `notMade: [{id, error?}]` beside `copies`
+  (the photo that failed, with its `error`, and those not tried after it); it is still an error when no copy was made.
+  When the library can't be saved after the copies were made, `notSaved` gives the reason beside them, in place of an
+  error without them (issue #6116). `lightcraft-cli run`, `lightcraft-cli snapshot` and the MCP `command_batch`
+  tool still count that as a failure. When saving works again, the message keeps saying which photos got no copy.
+
+### Preview a Color Mixer band's range
+- Hold **Alt** (**Option** on a Mac) while dragging a **Hue**, **Saturation** or **Luminance** slider to see the
+  selected colours against grey. The preview and histogram leave out that band's edits until you release Alt.
+  The preview estimates the range from the rendered photo, so strong colour edits or desaturation can change
+  which colours appear highlighted. B&W mix sliders have no range preview (issue #3397).
+
+### A clearer selection in the filmstrip
+- A selected thumbnail in the filmstrip now has a ring set a little apart from the picture, in place of the grey
+  cell behind it. The active photo's ring is the heavier one. The grid, Compare and Survey are unchanged.
+
+### Raws can start from the camera's sharpening and noise reduction
+- Nikon Z cameras record their Picture Control's sharpening (and, on the Z 8, Z 9 and Z f, its clarity and mid-range
+  sharpening) and their noise reduction in every NEF. Turn on Settings → Import → **Use the sharpening and noise
+  reduction the camera recorded** and new raws start from the values their file records instead of LightCraft's
+  generic ones. A raw that records none, or is shown only from its embedded preview, keeps the usual defaults, and so
+  does any single value a file doesn't record. A default preset still goes on top, and Reset returns to that import
+  look (the camera's values with the default preset over them). Off by default; photos already in the library don't
+  change. Agents: `library.preferences {"import": {"cameraDetail": true}}` (issue #6397).
+
+### Language: Sync with System
+- Settings ▸ General ▸ Language has a new first choice, Sync with System. Choosing it switches to the system's
+  preferred language right away (the browser's in the web build) and keeps following it each time LightCraft starts.
+  Before, a language chosen once was kept for good and nothing went back. A new installation starts with it chosen,
+  and choosing any language turns it off.
+
+### The desktop app starts in the system's language
+- On macOS, Windows and Linux, a library with no saved settings now opens in the first of the system's preferred
+  languages that LightCraft has a catalog for (Russian for `ru-SK`, German for `de-AT`), as the web build follows the
+  browser's languages. Before, it opened in English unless `LIGHTCRAFT_LANGUAGE` was set. A language chosen in
+  Settings ▸ General ▸ Language is kept as before.
+
+### Rating, flag and colour label changes confirm what happened
+- Rating, flag and colour label changes show the same bottom toast from shortcuts, menus and buttons. This includes
+  `Shift+X`, `Shift+Z`, `Shift+U`, grid `Shift+P` and `[` / `]`. When Shift or Auto Advance moves on, the toast reports
+  what was applied to the photo you just worked on. A refused shortcut shows no toast and leaves the photo unchanged.
+- For a batch, the toast counts distinct photos the command acted on, including any that already had the value
+  ("Rated ★★★ · 12 photos"). A bracket or backtick step that leaves mixed values says "Rating changed · 12 photos"
+  or "Flag changed · 12 photos".
+
+### Undo after the first Custom Order move
+- Dragging photos in an album while another sort is on switches the view to Custom Order. Undoing that move now also
+  brings back the sort that was shown before it, so the album looks as it did before the drag; redo switches to Custom
+  Order again. A sort chosen after the move stays (issue #6373).
+
+### Lightroom catalog imports clear stale edits
+
+- When the import applies an edited photo's catalog develop settings, omitted sliders, masks and crop return to
+  their defaults. This clears stale values from cached XMP, file sidecars and existing records. If the catalog
+  supplies an invalid or deferred crop, the import keeps the crop it already has and applies the remaining
+  settings. Cached XMP still supplies metadata and heal and clone spots. For edited photos without readable
+  develop settings, the import continues to use the cached XMP when available.
+
+### Leaving a text field saves your edit
+- Edits to Info, Copyright, Creator, the Auto Import album, slideshow text and template names, and effect preset
+  names now save even when you hide the field, switch libraries, close the window or quit. Press Esc to cancel.
+- If an edit can't be saved, LightCraft stops the close, quit or library switch and shows the error. Correct the
+  text to save it, or repeat the action without changing the text to discard it.
+
+### Develop compressed Olympus and OM System ORFs
+- Supported lossless ORFs now open with their sensor data. To update a photo previously marked **Preview only**,
+  connect the original and open its library or revisit its folder in Local. LightCraft keeps your edits and history
+  and updates existing Smart Previews. See [ORF support and recovery](orf-compression.md).
+
+### The grid's thumbnails follow the memory budget, and unreadable files stop filling the log
+- The thumbnails the grid and the filmstrip kept off screen were capped at 600 pictures whatever Settings ▸ Performance ▸
+  Memory for caches said: a small budget still gave them up to about 400 MB, and a large one never used its room. Those
+  off screen are now kept up to a quarter of the budget (the ones on screen stay, over it if need be), so a smaller
+  budget keeps fewer pictures off screen and a larger one more.
+- A folder whose files can't be read (a drive that went to sleep, a card of damaged files) wrote a warning, with the
+  file's path, for every photo the grid asked about, and kept a note of each one for as long as the app ran. The log
+  now has the first 20 such warnings and then one a second, saying how many it left out (in a line of its own once
+  the failures stop); `LIGHTCRAFT_LOG=debug` still lists every one. The notes, which keep the grid from asking for
+  the same file every frame, are kept for the photos on screen, and for 1,024 others at most.
+- `ui.inspect` reports the grid's thumbnails and the budget past which the ones off screen are dropped, and
+  `library.memory` the photo records of the catalog, which the memory budget doesn't limit (`docs/control-protocol.md`,
+  `docs/gpu-pipeline.md`).
+
+### Loading thumbnails look different from unreadable ones
+- A grid cell or filmstrip tile whose thumbnail hasn't arrived yet now shows three small dots on its gray placeholder.
+  One whose file can't be read still shows its warning icon. The dots stand still (so a Reduce motion setting has
+  nothing to stop), and they are left off tiles too small to hold them. A video's placeholder stays plain.
+
 ### Custom Order in albums
 - Put an album's photos in the order of your story: View → Sort → Custom Order (or the sort menu in the bottom
   bar), then drag photos in the grid; a line shows where they land. Dragging while another sort is on switches to
@@ -11,6 +186,14 @@
   `album.setPhotoOrder`, `album.moveEarlier`, `album.moveLater`, `library.sort {"key": "custom"}`. Duplicate Album
   (`album.duplicate`) keeps the order, so the copy can be arranged independently. Libraries saved with it can't
   be opened by older versions (catalog format 26).
+
+### Catalog format 27 remembers which raw a DNG came from
+- LightCraft now saves a content hash for both the original raw and the converted DNG. This lets Import recognise
+  the raw after you reopen the library and lets Restore check that the DNG still matches.
+- **Older versions cannot open a library upgraded to format 27**, even if you never convert a photo. On desktop,
+  LightCraft backs up the old catalog files in the library folder before upgrading. If it has to defer the upgrade,
+  compatible changes can still be saved. Saving a DNG’s origin requires a successful upgrade first.
+  See [how to go back to an older version](catalog-persistence.md#going-back-to-an-older-version).
 
 ### A key for Constrain Crop
 - In Help ▸ Keyboard Shortcuts, enable **Show commands without a shortcut** to assign a key to Constrain Crop.
@@ -105,6 +288,12 @@
   “Archive”. Edit → Undo moves it back. When library photos went with the folder, it adds “Photos: 12”. The Folders
   tree and Local show the same message, which replaces “Moved; 12 photo(s) relinked” in both. The new message is
   English until its translations are added.
+
+### Explicit export paths honor the conflict policy
+- An export to a single `path` now uses the same `unique`, `skip` or `overwrite` policy as a destination folder,
+  including a preset's saved policy. Unique keeps existing files and chooses a numbered name in the requested
+  folder. An Original export's image and XMP keep the same basename. Read `files[].path` for the chosen destination.
+  An explicit path naming a catalogued original, its sidecar or a folder is refused under every policy.
 
 ### Save or read the metadata of a whole folder from a script
 - `folder.saveMetadata {path}` and `folder.readMetadata {path}` (CLI and MCP) do what Save Metadata to File and Read
@@ -976,6 +1165,11 @@
   curve already reaches white at the sensor's white renders as before. This is rendering
   process 5: new photos (and Reset) get it, photos you already edited keep their look until you choose Photo ▸ Update
   to Current Process. See [process versions](process-versions.md).
+
+### On macOS, a long job keeps the Mac awake
+- While an export, import, preview build, merge or other job you started is running, the Mac no longer goes to sleep
+  on its own and macOS no longer slows the app down when its window is hidden or minimized. Both end as soon as the
+  last job finishes or is canceled.
 
 ### A synchronize canceled at the very end says it finished
 - Canceling Synchronize Folder when it had already handed over its last piece of work still showed "Stopped · Imported N",

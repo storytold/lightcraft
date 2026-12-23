@@ -262,6 +262,11 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         preview_checked: String,
     },
+    /// The verified raw and DNG hashes paired by a conversion or legacy Restore.
+    SetDngOrigin {
+        id: PhotoId,
+        origin: Option<Box<(String, String)>>,
+    },
     /// The lens data a photo's file carries (what Reload finds when it was read after import).
     SetEmbeddedLens {
         id: PhotoId,
@@ -352,7 +357,7 @@ pub struct Catalog {
     /// ([`journal`]): never held in the live catalog — [`Catalog::repair`] resolves the
     /// references and clears the table when a snapshot is read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    grids: Vec<String>,
+    grids: Vec<Arc<str>>,
     /// Increments on every applied op, and when a batch fails and part of it stays ([`CatalogError::PartlyApplied`]): the
     /// catalog changed, so what is keyed by the revision is out of date.
     #[serde(skip)]
@@ -482,7 +487,7 @@ type ResolvedGrids = std::collections::HashMap<*const DevelopSettings, (Arc<Deve
 /// holders stays shared: [`Arc::make_mut`] would copy it for each. A value with references is
 /// resolved once (`done`): every holder that held it takes the same result, which is handed to
 /// [`shared::settings`], so holders that are equal once resolved share one value too.
-fn resolve_grids(settings: &mut Arc<DevelopSettings>, grids: &[String], dangling: usize, done: &mut ResolvedGrids) -> usize {
+fn resolve_grids(settings: &mut Arc<DevelopSettings>, grids: &[Arc<str>], dangling: usize, done: &mut ResolvedGrids) -> usize {
     let mut referenced = false;
     settings.visit_seg_masks(&mut |m| referenced |= m.grid.is_some());
     if !referenced {
@@ -580,6 +585,13 @@ impl Catalog {
     }
     pub fn photos(&self) -> impl Iterator<Item = &Arc<Photo>> {
         self.photos.values()
+    }
+    /// The photos after `after` (all of them for `None`), in id order: what a walk over the library in steps
+    /// picks up where it stopped, without a pass over the ones it has been through.
+    pub fn photos_after(&self, after: Option<PhotoId>) -> impl Iterator<Item = &Arc<Photo>> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let start = after.map_or(Unbounded, Excluded);
+        self.photos.range((start, Unbounded)).map(|(_, p)| p)
     }
     pub fn len(&self) -> usize {
         self.photos.len()
@@ -1071,7 +1083,7 @@ impl Catalog {
             Op::Relink { kind: Some(_), .. } => self.changes.now = Aspects::ALL,
             Op::SetFile { .. } | Op::Relink { .. } => self.changes.now = Aspects::FILE,
             Op::SetAnalysis { .. } => self.changes.now = Aspects::ANALYSIS,
-            Op::SetLensChecked { .. } | Op::SetSidecarReadProfile { .. } => self.changes.now = Aspects::NONE,
+            Op::SetLensChecked { .. } | Op::SetDngOrigin { .. } | Op::SetSidecarReadProfile { .. } => self.changes.now = Aspects::NONE,
             Op::SetDevelop { .. } | Op::SetVersions { .. } | Op::SetHistory { .. } | Op::PushHistory { .. } | Op::SetHistoryCursor { .. } => {
                 self.changes.now = Aspects::DEVELOP
             }
@@ -1390,6 +1402,10 @@ impl Catalog {
                 let p = self.photo_mut(id)?;
                 Op::SetEmbeddedLens { id, lens: std::mem::replace(&mut p.embedded_lens, lens) }
             }
+            Op::SetDngOrigin { id, origin } => {
+                let p = self.photo_mut(id)?;
+                Op::SetDngOrigin { id, origin: std::mem::replace(&mut p.dng_origin, origin) }
+            }
             Op::SetLensChecked { id, checked } => {
                 let p = self.photo_mut(id)?;
                 Op::SetLensChecked { id, checked: std::mem::replace(&mut p.lens_checked, checked) }
@@ -1514,6 +1530,23 @@ impl Catalog {
         ops.extend(self.remove_from_stacks_ops(&[id]));
         ops.push(Op::RemovePhoto { id });
         Op::Batch { ops }
+    }
+
+    /// Check memberships before an irreversible file operation. Any subset of the
+    /// selection may leave, so validating only the batch where every file went
+    /// would miss an invalid folder whose last member failed to move.
+    pub fn check_removal_memberships(&self, selected: &std::collections::HashSet<PhotoId>) -> Result<()> {
+        for album in self.albums.values() {
+            if (album.folder || album.smart.is_some()) && album.photos.iter().any(|id| selected.contains(id)) {
+                return Err(CatalogError::Invalid(format!("album {} cannot hold explicit photo membership", album.id.0)));
+            }
+        }
+        for stack in self.stacks.values() {
+            if stack.photos.iter().any(|id| selected.contains(id)) {
+                self.validate_stack(stack.id, &stack.photos)?;
+            }
+        }
+        Ok(())
     }
 
     /// [`Self::delete_permanently_ops`] for several photos at once. One op list built against the
@@ -1729,6 +1762,7 @@ fn changes_what_albums_test(op: &Op) -> bool {
         | Op::SetContent { .. }
         | Op::SetEmbeddedLens { .. }
         | Op::SetLensChecked { .. }
+        | Op::SetDngOrigin { .. }
         | Op::SetSidecarReadProfile { .. }
         | Op::SetAsShotWb { .. }
         | Op::SetSourceWb { .. }

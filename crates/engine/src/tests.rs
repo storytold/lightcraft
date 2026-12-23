@@ -22,7 +22,7 @@ mod cube_profiles;
 mod custom_order;
 mod dcp;
 mod dcp_corpus;
-mod denoise;
+pub(crate) mod denoise;
 mod export;
 mod face_models;
 #[cfg(not(target_arch = "wasm32"))]
@@ -30,12 +30,14 @@ pub(super) mod face_recognize;
 #[cfg(not(target_arch = "wasm32"))]
 mod face_tiles;
 mod filesystem_history;
+mod film_defects;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod focus_scan;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod folder_metadata;
 mod folders;
 mod forget_local;
+mod fuji;
 mod history_cursor;
 mod hold_view;
 mod ids_params;
@@ -54,11 +56,14 @@ mod look_profiles;
 mod map;
 mod mask_effects;
 mod mask_geometry;
+mod mask_limit;
 mod merge;
 mod move_to_share;
 mod negative;
 #[cfg(unix)]
 mod opened_folder;
+#[cfg(not(target_arch = "wasm32"))]
+mod orf_adoption;
 mod organize;
 mod persist;
 mod prefs;
@@ -78,14 +83,18 @@ mod slide;
 mod slideshow_export;
 #[cfg(not(target_arch = "wasm32"))]
 mod slow_drive;
+#[cfg(not(target_arch = "wasm32"))]
+mod smart_interpretation;
 mod spots;
 mod sync;
 mod task_queue;
 mod tracklog;
+mod trash;
 mod vectorscope;
 mod view_follow;
 mod view_reconcile;
 mod waveform;
+mod wb_selector;
 pub(super) mod xmp;
 
 pub(crate) struct TestDir(std::path::PathBuf);
@@ -455,6 +464,23 @@ fn photo_commands_accept_named_ids_without_a_selection() {
     s.selection = Selection::default();
     s.execute("photo.restore", &json!({"ids": [restored.0]})).unwrap();
     assert!(!s.catalog.photo(restored).unwrap().deleted);
+}
+
+#[test]
+fn editing_info_of_named_photos_needs_no_selection() {
+    let mut s = demo();
+    let first = s.visible_cloned()[0];
+    // (what Select by leaves when nothing matches)
+    s.selection = Selection::default();
+    s.execute("photo.setMeta", &json!({"ids": [first], "caption": "Evening"})).unwrap();
+    assert_eq!(s.catalog.photo(first).unwrap().meta.caption, "Evening");
+    // photos that are gone change nothing and leave no empty undo step
+    let undo = s.undo.len();
+    assert_eq!(s.execute("photo.setMeta", &json!({"ids": [999_999], "caption": "Gone"})).unwrap()["changed"], 0);
+    assert_eq!(s.undo.len(), undo);
+    // without photos named it still acts on the selection, and there is none
+    assert!(s.execute("photo.setMeta", &json!({"caption": "Nowhere"})).is_err());
+    assert!(s.execute("photo.setMeta", &json!({"ids": [], "caption": "Nowhere"})).is_err());
 }
 
 #[test]
@@ -1388,6 +1414,24 @@ fn memory_report_counts_decoded_sources_and_renders() {
     let m = s.memory_report();
     assert_eq!(m.thumb_sources.count, 1);
     assert!(m.rendered.count >= 1, "the thumbnail render is cached");
+}
+
+/// The catalog is the library itself, not a cache: the memory budget doesn't hold it, however big
+/// the library, so the report says what the records take beside the caches, not in their sum.
+#[test]
+fn memory_report_counts_the_catalog_beside_the_caches() {
+    let mut s = demo();
+    let photos = s.catalog.len();
+    assert!(photos > 0);
+    let m = s.memory_report();
+    assert_eq!(m.catalog.count, photos);
+    // at least each record's fixed part (the strings and lists a photo owns come on top)
+    assert!(m.catalog.bytes >= photos * std::mem::size_of::<lightcraft_catalog::Photo>(), "{:?}", m.catalog);
+    // outside the caches' sum
+    assert_eq!(m.engine_bytes, m.thumb_sources.bytes + m.preview_sources.bytes + m.full_source.bytes + m.rendered.bytes);
+    let r = s.execute("library.memory", &json!({})).unwrap();
+    assert_eq!(r["catalog"]["count"], photos);
+    assert_eq!(r["catalog"]["bytes"], m.catalog.bytes);
 }
 
 #[test]
@@ -2515,7 +2559,7 @@ fn preview_build_at_the_test_gate_completes_without_cancel() {
 }
 
 /// Colour range: a click samples the colour under it, so the mask selects that colour (white
-/// in the mask view) and not a different one; ⇧ adds samples, up to five.
+/// in the mask view) and not a different one; ⇧ adds samples, up to the list's limit.
 #[test]
 fn color_range_sampling_selects_the_clicked_colour() {
     use lightcraft_pipeline::{MaskView, Overlay};
@@ -2541,16 +2585,60 @@ fn color_range_sampling_selects_the_clicked_colour() {
     let img = mask(&mut s);
     let (centre, corner) = (at(&img, 0.5, 0.5), at(&img, 0.03, 0.03));
     assert!(centre > 200 && corner < centre / 2, "the sampled colour is selected: centre {centre}, corner {corner}");
-    // ⇧-click adds, at most five
-    for _ in 0..6 {
+    // ⇧-click adds, until the list is full
+    let max = lightcraft_develop::MAX_COLOR_RANGE_SAMPLES;
+    for _ in 1..max {
         s.execute("mask.sampleColor", &json!({"x": 0.03, "y": 0.03, "add": true})).unwrap();
     }
-    let n = s.execute("mask.sampleColor", &json!({"x": 0.5, "y": 0.52, "add": true})).unwrap()["samples"].as_array().unwrap().len();
-    assert_eq!(n, 5);
+    let samples = |s: &Session| s.develop_of(id).unwrap().masks[0].components[0].shape.clone();
+    let full = samples(&s);
+    assert!(matches!(&full, lightcraft_develop::MaskShape::ColorRange { samples, .. } if samples.len() == max));
+    assert!(s.execute("mask.sampleColor", &json!({"x": 0.5, "y": 0.52, "add": true})).is_err(), "the list is full");
+    assert!(s.execute("mask.sampleColor", &json!({"x": 0.4, "y": 0.4, "x2": 0.6, "y2": 0.6, "add": true})).is_err(), "the list is full");
+    assert_eq!(samples(&s), full);
     assert!(at(&mask(&mut s), 0.03, 0.03) > 200, "the added colour is selected too");
     // a plain click starts over
     assert_eq!(s.execute("mask.sampleColor", &json!({"x": 0.5, "y": 0.5})).unwrap()["samples"].as_array().unwrap().len(), 1);
     assert!(s.execute("mask.sampleColor", &json!({"x": 1.5, "y": 0.5})).is_err());
+}
+
+/// Colour range: an area samples the colours under it, replacing the samples or (⇧) adding what
+/// they don't cover yet, in one undo step.
+#[test]
+fn color_range_sampling_an_area() {
+    let mut s = demo();
+    let id = s.catalog.photos().find(|p| p.meta.keywords.iter().any(|k| k == "flower")).unwrap().id;
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    s.execute("mask.add", &json!({"kind": "colorRange"})).unwrap();
+    let count = |r: &Value| r["samples"].as_array().unwrap().len();
+    let r = s.execute("mask.sampleColor", &json!({"x": 0.3, "y": 0.3, "x2": 0.7, "y2": 0.7})).unwrap();
+    assert!(count(&r) >= 1 && r["added"] == count(&r), "{r}");
+    // (areas of one pixel: the centre, then the differently coloured corner)
+    let r = s.execute("mask.sampleColor", &json!({"x": 0.5, "y": 0.5, "x2": 0.5, "y2": 0.5})).unwrap();
+    assert_eq!(count(&r), 1, "an area replaces the samples: {r}");
+    let centre = r["samples"][0].clone();
+    let corner = json!({"x": 0.03, "y": 0.03, "x2": 0.03, "y2": 0.03, "add": true});
+    let r = s.execute("mask.sampleColor", &corner).unwrap();
+    assert!(count(&r) == 2 && r["added"] == 1 && r["samples"][0] == centre, "{r}");
+    let r = s.execute("mask.sampleColor", &corner).unwrap();
+    assert!(count(&r) == 2 && r["added"] == 0, "already sampled: {r}");
+    // one undo takes back the last area that added something, not the one that didn't
+    s.execute("edit.undo", &json!({})).unwrap();
+    let d = s.develop_of(id).unwrap();
+    assert!(matches!(&d.masks[0].components[0].shape, lightcraft_develop::MaskShape::ColorRange { samples, .. } if samples.len() == 1));
+    assert!(s.execute("mask.sampleColor", &json!({"x": 0.3, "y": 0.3, "x2": 0.7})).is_err(), "x2 without y2");
+    assert!(s.execute("mask.sampleColor", &json!({"x": 1.2, "y": 0.3, "x2": 1.6, "y2": 0.7})).is_err(), "off the photo");
+    // an area that fills the last slots says that colours were left out
+    let whole = json!({"x": 0.0, "y": 0.0, "x2": 1.0, "y2": 1.0});
+    let r = s.execute("mask.sampleColor", &whole).unwrap();
+    assert!(count(&r) >= 3 && r["full"] == false, "room enough: {r}");
+    let far: Vec<[f64; 3]> = vec![[0.9, 0.5, 0.5]; lightcraft_develop::MAX_COLOR_RANGE_SAMPLES - 2];
+    let shape = json!({"kind": "colorRange", "samples": far, "refine": 50.0});
+    s.execute("mask.update", &json!({"shape": shape})).unwrap();
+    let mut add = whole.clone();
+    add["add"] = json!(true);
+    let r = s.execute("mask.sampleColor", &add).unwrap();
+    assert!(r["added"] == 2 && r["full"] == true, "the list is full and colours were left out: {r}");
 }
 
 #[test]
@@ -2945,6 +3033,43 @@ fn face_job_follows_rotate_right() {
     // the rotated photo is h × w pixels
     let (pw, ph) = ((r.x1 - r.x0) * h, (r.y1 - r.y0) * w);
     assert!((pw - ph).abs() < 1e-6 * w.max(h), "square in rotated pixels: {pw} × {ph}");
+}
+
+/// Rotate Right turns the photo clockwise as it is shown, mirrored or not: the flips come after the
+/// turn, so a quarter turn carries a left-to-right mirror over to top-to-bottom. Before, the flag
+/// stayed where it was and a photo mirrored once turned the other way.
+#[test]
+fn rotate_turns_a_mirrored_photo_the_way_it_is_asked() {
+    use lightcraft_geom::Orientation;
+    let mut s = demo();
+    let id = s.active().unwrap();
+    let flips = |s: &Session| {
+        let d = s.develop_of(id).unwrap();
+        (d.orientation, d.crop.flip_h, d.crop.flip_v)
+    };
+    let start = flips(&s).0;
+    s.execute("photo.flipHorizontal", &json!({})).unwrap();
+    s.execute("photo.rotateRight", &json!({})).unwrap();
+    assert_eq!(flips(&s), (start.rotated(true), false, true));
+    // where a point of the stored photo is shown: turned clockwise, then mirrored top to bottom, is
+    // the mirrored photo turned clockwise
+    let shown = |o: Orientation, (h, v): (bool, bool), (x, y): (f64, f64)| {
+        let (x, y) = o.map(x, y, 1.0, 1.0);
+        (if h { 1.0 - x } else { x }, if v { 1.0 - y } else { y })
+    };
+    let p = (0.2, 0.3);
+    let mirrored = shown(start, (true, false), p);
+    let turned = Orientation::Normal.rotated(true).map(mirrored.0, mirrored.1, 1.0, 1.0);
+    let (o, h, v) = flips(&s);
+    let now = shown(o, (h, v), p);
+    assert!((now.0 - turned.0).abs() < 1e-12 && (now.1 - turned.1).abs() < 1e-12, "{now:?} vs {turned:?}");
+    // and back
+    s.execute("photo.rotateLeft", &json!({})).unwrap();
+    assert_eq!(flips(&s), (start, true, false));
+    // both flips are half a turn, which a quarter turn leaves alone
+    s.execute("photo.flipVertical", &json!({})).unwrap();
+    s.execute("photo.rotateRight", &json!({})).unwrap();
+    assert_eq!(flips(&s), (start.rotated(true), true, true));
 }
 
 /// Selecting an id that is not in the library is an error, and the selection stays as it was
@@ -3629,4 +3754,31 @@ fn upright_says_why_it_found_nothing_to_correct() {
     assert!(noted > 0, "the demo's natural scenes have no verticals to correct");
     let r = s.execute("geometry.upright", &json!({"mode": "off"})).unwrap();
     assert!(r["note"].is_null());
+}
+
+/// A reset of what is already at its default, and a section switched to how it already is, record nothing: an empty
+/// step would make Undo seem to do nothing, and would clear Redo.
+#[test]
+fn resets_and_switches_that_change_nothing_add_no_undo_step() {
+    let mut s = demo();
+    let id = s.active().unwrap();
+    s.execute("develop.set", &json!({"values": {"effects.clarity": 20.0}})).unwrap();
+    s.execute("develop.set", &json!({"values": {"light.exposure": 1.0}})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let (undo, redo) = (s.undo.len(), s.redo.len());
+    assert_eq!(redo, 1);
+    let history = s.catalog.photo(id).unwrap().history.len();
+    for (c, p) in [
+        ("develop.resetControl", json!({"control": "light.exposure"})),
+        ("develop.resetSection", json!({"section": "light"})),
+        ("develop.sectionEnabled", json!({"section": "effects", "enabled": true})),
+    ] {
+        s.execute(c, &p).unwrap();
+        assert_eq!((s.undo.len(), s.redo.len()), (undo, redo), "{c}");
+        assert_eq!(s.catalog.photo(id).unwrap().history.len(), history, "{c}");
+    }
+    // one that does change the photo is still a step
+    s.execute("develop.resetControl", &json!({"control": "effects.clarity"})).unwrap();
+    s.execute("develop.sectionEnabled", &json!({"section": "effects", "enabled": false})).unwrap();
+    assert_eq!(s.undo.len(), undo + 2);
 }

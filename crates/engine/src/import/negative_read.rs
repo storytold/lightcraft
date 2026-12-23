@@ -10,7 +10,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use super::auto_read::{AutoRead, AutoReader};
+use super::auto_read::{AutoRead, AutoReader, on_read_pool};
 use super::job::{PreparedItem, ReadyFile};
 use super::{ImportDefaults, Photo, PhotoId, Source};
 use crate::media::{FileLoader, SourceRef};
@@ -159,7 +159,7 @@ impl ScanReader {
         p.proraw_local_tone = info.proraw_local_tone;
         p.set_preview_only(info.preview_only.clone());
         p.meta = info.meta.clone();
-        super::defaults::apply_default_look(&self.defaults, &self.presets, &self.luts, &mut p);
+        super::defaults::apply_default_look(&self.defaults, &self.presets, &self.luts, info.camera_detail.as_ref(), &mut p);
         if let Some(sc) = &r.sidecar {
             let develop = crate::sidecar::SidecarData { develop: sc.develop.clone(), ..Default::default() };
             crate::sidecar::merge_into(&mut p, &develop, &self.luts, &self.now);
@@ -235,13 +235,16 @@ impl ScanReader {
                 asked.push(Ask { i, scan, auto, d: p.develop.clone(), others });
             }
         }
-        // (a few files at once: each is a preview-size image until it is measured)
-        let batch = rayon::current_num_threads().clamp(1, 4);
+        if asked.is_empty() {
+            return false;
+        }
+        // (a few files at once: each is a preview-size image until it is measured; no more than the pool has
+        // threads, or a batch would wait for a second round)
+        let batch = on_read_pool(rayon::current_num_threads).clamp(1, 4);
         let mut cut = false;
         for chunk in asked.chunks(batch) {
-            let read: Vec<Option<(Option<ScanRead>, Option<AutoRead>)>> = chunk
-                .par_iter()
-                .map(|a| {
+            let read: Vec<Option<(Option<ScanRead>, Option<AutoRead>)>> = on_read_pool(|| {
+                let read_one = |a: &Ask| {
                     if cancel.load(Relaxed) {
                         return None;
                     }
@@ -275,8 +278,9 @@ impl ScanReader {
                         }
                     });
                     Some((scan, auto_read))
-                })
-                .collect();
+                };
+                chunk.par_iter().map(read_one).collect()
+            });
             for (a, read) in chunk.iter().zip(read) {
                 let Some(slot) = items.get_mut(a.i) else { continue };
                 match read {

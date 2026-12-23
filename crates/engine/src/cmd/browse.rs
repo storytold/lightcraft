@@ -35,6 +35,15 @@ fn browse(s: &mut Session, p: &Value) -> Result<Value> {
     let listing = crate::import::browse_report(&input, &dir.to_string_lossy(), subfolders);
     s.import_probes = input.take_probes();
     let listing = listing.map_err(|e| bad(C, format!("{path}: {e}")))?;
+    let mut deferred = Vec::new();
+    if let Some(probe) = super::recheck::file_probe(s) {
+        let stale = super::recheck::browsed_orfs(s, &listing.files);
+        if !stale.is_empty() {
+            let checked = super::recheck::probe_job(s, probe, stale)();
+            super::recheck::apply(s, checked.results)?;
+            deferred = checked.deferred;
+        }
+    }
     // looking at a folder never brings its deleted photos back (importing the files does)
     let opts = ImportOptions { mode: ImportMode::Add, local: true, on_deleted: crate::import::OnDeleted::Skip, ..Default::default() };
     let report = import_with(s, &listing.files, &opts)?;
@@ -45,7 +54,7 @@ fn browse(s: &mut Session, p: &Value) -> Result<Value> {
     s.source = LibrarySource::Folder;
     s.keep_active_in_view();
     let shown = s.visible().len();
-    Ok(json!({
+    let mut result = json!({
         "path": dir_s,
         "subfolders": subfolders,
         "photos": shown,
@@ -54,7 +63,11 @@ fn browse(s: &mut Session, p: &Value) -> Result<Value> {
         "forgotten": forgotten,
         "scanLimited": listing.truncated,
         "skipped": {"unreadable": listing.unreadable, "inaccessible": listing.inaccessible},
-    }))
+    });
+    if !deferred.is_empty() {
+        result["deferred"] = json!(deferred);
+    }
+    Ok(result)
 }
 
 impl Session {
@@ -309,7 +322,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Browse Folder",
             [],
             None,
-            "{path, subfolders?: bool} — show a folder's photos without adding them to the library (they're read in place; edits go to XMP sidecars). Incomplete listings keep existing Local records → {path, subfolders, photos, new, failed, forgotten, scanLimited, skipped: {unreadable (folders), inaccessible (links whose targets could not be read, excluding missing targets)}}",
+            "{path, subfolders?: bool} — show a folder's photos without adding them to the library (they're read in place; edits go to XMP sidecars). Incomplete listings keep existing Local records → {path, subfolders, photos, new, failed, forgotten, deferred?: [[id, reason]], scanLimited, skipped: {unreadable (folders), inaccessible (links whose targets could not be read, excluding missing targets)}}",
             always,
             browse
         ),

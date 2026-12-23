@@ -12,6 +12,7 @@ use craft::host::target::{Caps, ShellInfo};
 
 mod completion;
 mod control;
+mod cull_toast;
 mod frame;
 mod input;
 mod paste;
@@ -66,15 +67,9 @@ impl LightcraftApp {
     /// A host must not report successful startup with an unsensed SDK shell or About dialog.
     /// Set `native_menu` to the host's choice before the first installation on this context.
     pub fn try_install_framework(&self, ctx: &egui::Context) -> Result<(), String> {
-        let shell = ShellInfo::default();
-        // Match the desktop launcher's XWayland preference. On native Wayland the runtime
-        // must know to avoid misaligned bitmap cursors under display scaling.
-        #[cfg(all(unix, not(target_os = "macos")))]
-        let shell = if std::env::var_os("DISPLAY").is_some() && std::env::var_os("LIGHTCRAFT_WAYLAND").is_none() {
-            shell
-        } else {
-            shell.backend(craft::host::target::Backend::from_env())
-        };
+        // On native Wayland the runtime must know to avoid misaligned bitmap cursors under
+        // display scaling.
+        let shell = ShellInfo::default().backend(self.window_backend);
         install_runtime_for_host(ctx, shell, self.native_menu)?;
         // (before LightCraft's own fonts reach the context in its first pass)
         theme::tell_framework_fonts(ctx);
@@ -98,10 +93,13 @@ impl LightcraftApp {
             integrated_titlebar: false,
             window_movable: None,
             native_menu: false,
+            window_backend: Default::default(),
             native_shortcuts: Default::default(),
             recording_shortcut: None,
             text_focus: false,
             headless_host: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            reclaimed_while_hidden: false,
             notices: vec![],
             updates_rt: Default::default(),
             auto_import_retries: Default::default(),
@@ -109,6 +107,10 @@ impl LightcraftApp {
             notice_input: Default::default(),
             smart_rules_refocus: Default::default(),
             quit_confirmed: false,
+            egui_ctx: None,
+            dock_revealed: None,
+            edit_saves_refused: (0, Vec::new()),
+            text_save_escape: false,
             control_rx: None,
             #[cfg(not(target_arch = "wasm32"))]
             agents: Default::default(),
@@ -141,8 +143,6 @@ impl LightcraftApp {
             library_passes: vec![],
             #[cfg(test)]
             prep_ticks: 0,
-            #[cfg(test)]
-            missing_count_test_delay: None,
             shadow: None,
             drawing_offscreen: false,
             fullscreen_cursor: Default::default(),
@@ -183,6 +183,7 @@ impl LightcraftApp {
             next_widget_hits: vec![],
             gesture: None,
             crop_owner: None,
+            wb_loupe: Default::default(),
             space_hand: None,
             brush_live: None,
             loupe_shown: None,
@@ -221,6 +222,7 @@ impl LightcraftApp {
             export: None,
             export_queue: Default::default(),
             tasks: Default::default(),
+            recipes: Default::default(),
             lens_lookup: None,
             last_export_result: None,
             slideshow_export_reported: true,
@@ -236,6 +238,8 @@ impl LightcraftApp {
             display_error: None,
             screen_profile: None,
             screen_profile_read: None,
+            awake_told: None,
+            awake_failed: None,
             system_reduce_motion: None,
             system_reduce_motion_read: None,
             library_problem: None,
@@ -357,7 +361,16 @@ impl LightcraftApp {
         self.selection_changes();
         self.check_face_editor();
         let mask = self.session.active_mask;
+        let (photo, left_out) = self.masks_left_out();
+        let toast_before = self.ui.toast.clone();
         let r = self.run_command(id, params);
+        // (the commands that add or show a mask: Lens Blur's Find Subject adds one too)
+        if ["mask.", "tool.", "lensBlur."].iter().any(|family| id.starts_with(family)) {
+            let (now, past) = self.masks_left_out();
+            if now == photo && past > left_out {
+                self.mask_limit_notice(toast_before.as_ref());
+            }
+        }
         self.check_face_editor();
         // A fixed perspective shortcut can leave Guided while its drawing tool is still open.
         if self.ui.tool == "guidedUpright"
@@ -374,6 +387,7 @@ impl LightcraftApp {
         // the panel a command left on show is noted now, not at the next frame, success or not: the next command
         // of the same frame (a script, queued shortcuts) sees it (Close Panel, B, Done = the column stays hidden)
         self.ui.note_right();
+        self.ui.note_grid();
         self.selection_changes();
         // A script can move to another photo and back before a single frame is drawn.
         self.ui.scope_region = self.ui.scope_region.for_session(&self.session);
@@ -511,9 +525,116 @@ impl LightcraftApp {
         } else {
             params
         };
+        // The redo is not done yet, and the answer says so (`pending`). A control request is answered instead with the
+        // redo's own result or refusal when the check ends (`control::handle`).
+        #[cfg(not(target_arch = "wasm32"))]
+        if id == "edit.redo"
+            && let Some(started) = self.start_dng_redo(&params)
+        {
+            started?;
+            return Ok(serde_json::json!({"pending": true, "checkingDng": true}));
+        }
+        // the photos a rating, flag or label command acts on, read before it moves the selection on
+        let cull_targets = cull_toast::targets(self, id, &params);
+        let relinked = if id == "photo.relink" {
+            params
+                .get("id")
+                .and_then(Value::as_u64)
+                .map(lightcraft_catalog::PhotoId)
+                .or(self.session.active())
+                .and_then(|id| self.session.catalog.photo(id).cloned())
+        } else {
+            None
+        };
+        let redo_relink = id == "edit.redo" && self.session.redo_is_relink();
         let r = self.session.execute(id, &params).map_err(CommandError::from);
+        let not_saved = r.as_ref().is_err_and(|e| e.kind == ErrorKind::NotSaved);
+        if r.is_ok() || not_saved {
+            let library = self.session.library_generation();
+            if redo_relink {
+                self.recipes.forget_library(library);
+            }
+            if let Some(photo) = relinked {
+                // A relink can replace bytes at a path shared by copies with other spellings or hashes.
+                // Invalidate the old path and every family path without probing the disk again.
+                let root = photo.copy_of.unwrap_or(photo.id);
+                let paths = std::iter::once(&photo)
+                    .chain(self.session.catalog.photos().filter(|p| p.copy_of.unwrap_or(p.id) == root))
+                    .filter_map(|p| match &p.source {
+                        lightcraft_catalog::Source::File { path } => Some(path.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                self.recipes.forget_paths(library, &paths);
+            }
+            if matches!(id, "library.findMissing" | "library.findMissingOnOtherDrives") {
+                let found = r
+                    .as_ref()
+                    .ok()
+                    .or((id == "library.findMissing").then_some(&params))
+                    .and_then(|value| value.get("found"))
+                    .and_then(Value::as_array);
+                if let Some(found) = found {
+                    let paths = found.iter().flat_map(|hit| ["from", "to"].map(|field| hit.get(field).and_then(Value::as_str))).flatten().collect();
+                    self.recipes.forget_paths(library, &paths);
+                } else if not_saved {
+                    // A direct search applied the relinks in memory but lost the updated paths with the result.
+                    self.recipes.forget_library(library);
+                }
+            }
+        }
         self.after_command(id, &params, &r);
+        if r.is_ok()
+            && let Some(targets) = cull_targets
+            && let Some((text, color)) = cull_toast::feedback(self, id, &params, &targets)
+        {
+            self.ui.toast = Some((text, self.tick_now() + TOAST_SECONDS, color));
+        }
         r
+    }
+
+    /// Redo of a Convert to DNG step whose DNG must be read again first: the read runs on a worker thread, then the
+    /// redo is applied. A control request waiting in [`crate::tasks::Tasks::reply_later`] gets the redo's result or
+    /// refusal then. A refusal nobody hears (the window's own Redo, or a control caller that stopped waiting) is
+    /// toasted, another library opened during the check included. `None` when the redo needs no check, so the engine
+    /// runs it in place.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start_dng_redo(&mut self, params: &Value) -> Option<Result<(), CommandError>> {
+        let check = self.session.dng_redo_job()?;
+        let reply = self.tasks.reply_later.take();
+        let generation = self.session.library_generation();
+        let params = params.clone();
+        // (a panic in the check is answered to the control request with its message: it would wait for the reply in vain)
+        let guarded = move || lightcraft_engine::guard::catch("Checking converted DNG", check);
+        let started = crate::tasks::spawn(self, "Checking converted DNG", Some("dngRedo"), guarded, move |app, ctx, result| {
+            // `false`: no one hears the answer (no control request, or its caller stopped waiting)
+            let heard = |answer| reply.is_some_and(|reply| reply.send(answer).is_ok());
+            if app.session.library_generation() != generation {
+                // (nothing was redone; the redo step belonged to the library before)
+                if !heard(crate::control::failure("edit.redo: another library was opened before the DNG check ended")) {
+                    app.toast_error(
+                        ctx,
+                        crate::i18n::tr("Another library was opened while the converted DNG was being checked. Nothing was redone."),
+                    );
+                }
+                return;
+            }
+            let r = result
+                .map_err(CommandError::from)
+                .and_then(|checked| checked.and_then(|verified| verified.finish(&mut app.session)).map_err(CommandError::from));
+            app.after_command("edit.redo", &params, &r);
+            match r {
+                Ok(v) => {
+                    heard(crate::control::success(v));
+                }
+                Err(e) => {
+                    if !heard(crate::control::failure(&e.message)) {
+                        app.toast_error(ctx, crate::i18n::tr(&e.message));
+                    }
+                }
+            }
+        });
+        Some(started.map_err(CommandError::from))
     }
 
     /// After `id` succeeded with `params`: a `crop.aspect` that chose a ratio updates the one picked in the menu ([`Self::set_picked_aspect`]).
@@ -579,6 +700,18 @@ impl LightcraftApp {
             // These commands finish synchronously, so their completion would otherwise
             // be invisible once the activity stack is gone. Never show success on error.
             let completed = match id {
+                "photo.convertToDng" => r.as_ref().ok().and_then(|v| v["warnings"].as_array()).map(|warnings| {
+                    let names = warnings
+                        .iter()
+                        .filter_map(|w| self.session.catalog.photo(lightcraft_catalog::PhotoId(w[0].as_u64()?)))
+                        .map(|p| p.file_name.as_str())
+                        .collect::<Vec<_>>();
+                    format!(
+                        "{} {}",
+                        i18n::tr("DNG converted but Smart Preview could not be copied. Run Build Smart Previews before going offline."),
+                        names.join(", ")
+                    )
+                }),
                 "library.compact" => Some(format!("✓ {}", i18n::tr("Optimize Library"))),
                 "library.clearPreviews" => Some(format!("✓ {}", i18n::tr("Discard Preview Cache"))),
                 "develop.autoSync" => Some(format!("{}: {}", i18n::tr("Auto Sync"), i18n::tr(if self.session.auto_sync { "On" } else { "Off" }))),
@@ -600,20 +733,6 @@ impl LightcraftApp {
             self.ui.toast = Some((message, until, None));
         }
         self.toast_measurements(id, r);
-        if r.is_ok() && matches!(id, "photo.label" | "photo.clearLabel") {
-            // Clear Color Label takes no colour: whatever `label` it is given, the photo's label is cleared
-            let label = params.get("label").and_then(Value::as_str).and_then(lightcraft_catalog::ColorLabel::parse).filter(|_| id == "photo.label");
-            let text = match label {
-                Some(label) => {
-                    let name =
-                        self.session.catalog.custom_label_name(label).map(str::to_owned).unwrap_or_else(|| i18n::tr(&format!("{label:?}")).into());
-                    i18n::tr_format!("{name} Label", name = name)
-                }
-                None => i18n::tr("Color label cleared").into(),
-            };
-            let now = self.tick_now();
-            self.ui.toast = Some((text, now + TOAST_SECONDS, label));
-        }
         match r {
             Err(e) => {
                 log::warn!("{id}: {e}");
@@ -624,10 +743,10 @@ impl LightcraftApp {
                 }
             }
             Ok(v) if id == "faces.detect" => self.ui.status = detect_summary(v),
-            // (a read with no failures clears an earlier read's: it would otherwise stay beside the new result)
-            Ok(v) if id == "photo.readMetadataFromFile" => {
+            // (a read or save with no failures clears an earlier one's: it would otherwise stay beside the new result)
+            Ok(v) if ["photo.readMetadataFromFile", "photo.saveMetadataToFile"].contains(&id) => {
                 let until = self.tick_now() + ERROR_TOAST_SECONDS;
-                self.ui.metadata_failed_toast = metadata_read_failures(v).map(|message| (message, until));
+                self.ui.metadata_failed_toast = metadata_file_failures(id, v).map(|message| (message, until));
             }
             Ok(v) if id == "faces.renamePerson" => {
                 let to = v["to"].as_str().unwrap_or("").to_string();
@@ -781,34 +900,54 @@ impl LightcraftApp {
         self.preview_build_status(ctx);
     }
 
-    /// Announce the end of a Build Previews run, and of those a build waiting in line replaced before it was announced
-    /// (in one toast, oldest first). A build is announced once: its `reported` flag says so, not where it lives.
+    /// Refresh thumbnails and report the results of newly finished preview builds, oldest first.
     fn preview_build_status(&mut self, ctx: &egui::Context) {
         use std::sync::atomic::Ordering;
         let mut ended = self.session.take_unreported_builds();
-        match self.session.preview_build.clone() {
-            Some(b) if b.finished.load(Ordering::Relaxed) => ended.push(b),
-            Some(_) => {
-                // The activity stack shows the run while it works; poll for the end.
+        if let Some(b) = &self.session.preview_build {
+            if b.finished.load(Ordering::Acquire) {
+                if !b.reported.load(Ordering::Relaxed) {
+                    ended.push(b.clone());
+                }
+            } else if !b.deferred_for_visibility() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(250));
             }
-            None => {}
         }
-        let msgs: Vec<String> = ended.iter().filter(|b| !b.reported.swap(true, Ordering::Relaxed)).map(|b| Self::build_message(b)).collect();
+        ended.retain(|b| !b.reported.swap(true, Ordering::Relaxed));
+        if ended.is_empty() {
+            return;
+        }
+        // A thumbnail saved before the build stopped can replace a cell's cloud icon.
+        self.renderer.retry_online_only(None);
+        let msgs: Vec<_> = ended.iter().filter_map(|b| Self::build_message(b)).collect();
         if !msgs.is_empty() {
-            // (what the build kept may be the thumbnail of a cell that showed the cloud)
-            self.renderer.retry_online_only(None);
             self.toast(ctx, msgs.join("; "));
         }
     }
 
-    /// How a finished Build Previews run ended, as the toast words it.
-    fn build_message(b: &lightcraft_engine::cmd::previews::PreviewBuild) -> String {
+    /// Interrupted automatic builds only report failures. Explicit builds also report progress when stopped.
+    fn build_message(b: &lightcraft_engine::cmd::previews::PreviewBuild) -> Option<String> {
         use std::sync::atomic::Ordering;
-        let (done, failed) = (b.done.load(Ordering::Relaxed), b.failed.load(Ordering::Relaxed));
-        let plural = if done == 1 { "" } else { "s" };
-        let mut msg = match (b.error(), b.what) {
-            (Some(e), what) => format!("{}: {e}", if what.is_empty() { "previews" } else { what }),
+        let done = b.done.load(Ordering::Relaxed);
+        let failed = b.failed.load(Ordering::Relaxed);
+        let error = b.error();
+        let cancelled = b.cancel.load(Ordering::Relaxed);
+        if b.automatic && done < b.total && (cancelled || b.deferred_for_visibility()) && error.is_none() {
+            return (failed > 0).then(|| {
+                let plural = crate::i18n::plural_s(failed);
+                crate::i18n::tr_format!("Couldn't render previews for {failed} photo{plural}", failed = failed, plural = plural)
+            });
+        }
+        let plural = crate::i18n::plural_s(done);
+        let mut msg = match (error, b.what) {
+            (Some(e), what) => {
+                let what = crate::i18n::tr(if what.is_empty() { "previews" } else { what });
+                crate::i18n::tr_format!("{what}: {e}", what = what, e = e)
+            }
+            (None, what) if cancelled && done < b.total => {
+                let what = crate::i18n::tr(if what.is_empty() { "previews" } else { what });
+                crate::i18n::tr_format!("Stopped ({what}): {done} photo{plural} processed", what = what, done = done, plural = plural)
+            }
             (None, "") => crate::i18n::tr_format!("Previews ready for {done} photo{plural}", done = done, plural = plural),
             (None, what) => {
                 crate::i18n::tr_format!("Done ({what}): {done} photo{plural}", done = done, plural = plural, what = crate::i18n::tr(what))
@@ -817,7 +956,7 @@ impl LightcraftApp {
         if failed > 0 {
             msg.push_str(&crate::i18n::tr_format!(" · {failed} couldn't be rendered", failed = failed));
         }
-        msg
+        Some(msg)
     }
 
     /// Announce when saving the library starts failing (changes then live only in memory and are
@@ -841,7 +980,12 @@ impl LightcraftApp {
             }
             (None, true) => {
                 self.ui.unsaved_seen = false;
-                self.toast(ctx, crate::i18n::tr("Library saved"));
+                let now = self.tick_now();
+                // a toast still up that tells of more than the save keeps the rest, until the same time
+                match (self.ui.toast.as_mut(), self.ui.toast_once_saved.take()) {
+                    (Some((text, until, _)), Some((shown, rest))) if *text == shown && *until > now => *text = rest,
+                    _ => self.toast(ctx, crate::i18n::tr("Library saved")),
+                }
             }
             (Some(_), true) => ctx.request_repaint_after(std::time::Duration::from_secs(2)), // retry
             (None, false) => {}
@@ -850,6 +994,32 @@ impl LightcraftApp {
 
     pub fn toast(&mut self, ctx: &egui::Context, text: impl Into<String>) {
         self.toast_for(ctx, text, TOAST_SECONDS);
+    }
+
+    /// The active photo and how many of its masks are past its limit ([`lightcraft_engine::Session::masks_past_limit`]).
+    fn masks_left_out(&self) -> (Option<lightcraft_catalog::PhotoId>, usize) {
+        let photo = self.session.active();
+        (photo, photo.map_or(0, |id| self.session.masks_past_limit(id).len()))
+    }
+
+    /// Says that a mask just added, copied or shown is past the active photo's limit: adjusting it will change nothing.
+    /// `before` is the toast from before the work that added the mask. A toast on screen stays, with this sentence
+    /// after it: one different from `before` was set by that same work (an error, the once-a-session advice on basic
+    /// detection), and an unchanged one that has not expired is an earlier refusal (a refused paste to submit again)
+    /// that the add did not replace. Only an expired one is replaced.
+    fn mask_limit_notice(&mut self, before: Option<&(String, f64, Option<lightcraft_catalog::ColorLabel>)>) {
+        if let Some(max) = self.session.active().and_then(|id| self.session.max_masks(id)) {
+            let now_secs = self.tick_now();
+            let until = now_secs + LEGACY_SKY_NOTICE_SECONDS;
+            let text = crate::panels::masking::mask_limit_text(max);
+            self.ui.toast = match self.ui.toast.take() {
+                Some(now) if before != Some(&now) || now.1 >= now_secs => {
+                    let joined = if now.0.contains(&text) { now.0 } else { format!("{} {text}", now.0) };
+                    Some((joined, now.1.max(until), now.2))
+                }
+                _ => Some((text, until, None)),
+            };
+        }
     }
 
     /// Says once per session when a mask selection fell back to legacy detection.
@@ -956,30 +1126,42 @@ impl LightcraftApp {
         self.session.prep.set_light(!focused || panels::faces::background_pace(self, ctx, self.tick_now()) != "normal");
     }
 
+    pub(crate) fn defer_previews(&self, ctx: &egui::Context) -> bool {
+        !cfg!(target_arch = "wasm32") && !self.headless_host && ctx.input(|i| i.viewport().visible() == Some(false))
+    }
+
     /// Preparing photos in the background ([`lightcraft_engine::prep`]): the whole view's previews
     /// once the user is culling in the loupe, built from the photo on screen in the direction of travel.
-    /// Advanced on every logic pass, the hidden ones too (a minimised window keeps preparing).
+    /// An interrupted build can also resume in the grid once the view settles.
+    /// Advanced on visible logic passes. A hidden desktop viewport defers speculative work.
     pub(crate) fn background_prep(&mut self, ctx: &egui::Context) {
+        // the background build makes previews at Build Standard-Sized Previews' size (#3947)
+        self.session.prep.edge = self.ui.settings.standard_build_edge(self.session.loupe_edge) as usize;
+        // (only an automatic size is rounded up: a chosen limit is built as it is)
+        self.session.prep.round_up = self.ui.settings.preview_limit == 0;
+        let mode = panels::detail::prep_mode(self);
+        // Quit Anyway can still leave the unsaved-changes prompt open. Resume only if quitting is cancelled.
+        if self.defer_previews(ctx) || self.ui.quit || self.quit_confirmed || matches!(self.quit_prompt, Some(crate::QuitPrompt::Unsaved(_))) {
+            self.session.defer_prep(mode);
+            return;
+        }
         #[cfg(test)]
         {
             self.prep_ticks += 1;
         }
-        let mode = panels::detail::prep_mode(self);
         let loupe = self.ui.fullscreen || self.ui.view == state::ViewMode::Detail;
         let at = if loupe { self.session.active() } else { None };
         let backward = self.look_ahead.backward();
-        // the background build makes previews at Build Standard-Sized Previews' size (#3947)
-        self.session.prep.edge = self.ui.settings.standard_build_edge(self.session.loupe_edge) as usize;
         self.pace_previews(ctx);
         self.session.prep_tick(mode, at, backward);
-        if self.session.preview_build.as_ref().is_some_and(|b| b.running()) {
+        if self.session.preview_build.as_ref().is_some_and(|b| b.running() && !b.deferred_for_visibility()) {
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
         }
         // the build's photos are planned a slice a frame: the next frame goes on with them
         if self.session.prep_planning() {
             ctx.request_repaint();
         }
-        // a build that couldn't start tries again at its time, also when nothing else draws a frame
+        // Wake an idle grid when the view settles or a failed start is due for retry.
         if let Some(wait) = self.session.prep_retry_in() {
             ctx.request_repaint_after(wait);
         }
@@ -1006,8 +1188,12 @@ impl LightcraftApp {
             // mask has no settings: `panels::detail::overlay_mask`)
             self.ui.detail_due = Some((now + 0.3, mask));
         }
+        let toast_before = self.ui.toast.clone();
         if let Some(e) = polled.messages.into_iter().last() {
             self.ai_error(ctx, e, None);
+        }
+        if polled.past_limit {
+            self.mask_limit_notice(toast_before.as_ref());
         }
     }
 
@@ -1089,6 +1275,7 @@ impl LightcraftApp {
     /// up on, so it is waited for past `timeout`, up to [`WARM_UP_EXIT_WAIT`]. `false`: a deadline
     /// passed first (the host exits anyway). The app renders nothing afterwards.
     pub fn shutdown(&mut self, timeout: std::time::Duration) -> bool {
+        self.release_keep_awake();
         lightcraft_engine::gpu::begin_shutdown();
         #[cfg(not(target_arch = "wasm32"))]
         let t0 = std::time::Instant::now();
@@ -1111,8 +1298,12 @@ impl LightcraftApp {
     /// `i.time`, events, keys or dropped files.
     pub fn logic(&mut self, ctx: &egui::Context) {
         self.drain_ui_completions(ctx);
+        self.ui.note_grid();
         self.sync_prep_settings();
         i18n::set_language(self.ui.language);
+        if self.egui_ctx.is_none() {
+            self.egui_ctx = Some(ctx.clone());
+        }
         // The fork's AccessKit root language and bidi runs follow the locale; presentation only.
         // Compare against the cached string: `Context::language()` allocates on every call, and
         // this runs on every UI pass and every hidden logic tick.
@@ -1205,6 +1396,7 @@ impl LightcraftApp {
             return;
         }
         let escape_requested = std::mem::take(&mut self.drop_cancel_requested);
+        self.end_color_area(ctx, escape_requested);
         if !self.ui.drag_active() {
             return;
         }
@@ -1226,6 +1418,25 @@ impl LightcraftApp {
         self.ui.dragging_keyword = None;
     }
 
+    /// The Colour Range eyedropper's rectangle: Esc during the drag gives up only the rectangle
+    /// and is taken, so the tool stays armed, and a tool put down takes it along. The release is
+    /// left to [`panels::detail`], which samples it.
+    fn end_color_area(&mut self, ctx: &egui::Context, escape_requested: bool) {
+        let dragging = matches!(self.gesture, Some(panels::detail::Gesture::ColorArea { .. }));
+        let (esc, down, released) = ctx.input(|i| (i.key_pressed(egui::Key::Escape), i.pointer.any_down(), i.pointer.any_released()));
+        let esc = dragging && (escape_requested || esc);
+        if esc {
+            widgets::take_escape(ctx);
+        }
+        // (nor does a rectangle outlive its button where the photo isn't drawn to end it)
+        if esc || self.ui.tool != "colorRange" || (!down && !released) {
+            if dragging {
+                self.gesture = None;
+            }
+            panels::detail::forget_color_area_press(ctx);
+        }
+    }
+
     /// Lay out the whole window: input/setup for the known UI phase, then presentation, then the
     /// frame bookkeeping. A hidden `run_logic` never reaches this.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
@@ -1236,6 +1447,7 @@ impl LightcraftApp {
             ctx.request_repaint();
             return;
         }
+        let escape = std::mem::take(&mut self.text_save_escape) || ctx.input(|i| i.key_pressed(egui::Key::Escape));
         self.sync_theme(&ctx);
         crate::shortcuts::hold_alt_digits(self, &ctx);
         self.ui_pass(&ctx);
@@ -1243,11 +1455,15 @@ impl LightcraftApp {
         crate::shortcuts::finish_deferred(self, &ctx);
         // Capture for the next input pass using the sidebar visibility and focus just drawn.
         crate::shortcuts::hold_folder_branch_shortcuts(self, &ctx);
+        if escape {
+            // Keep edits still drawn, such as a field whose own menu used Escape.
+            drop(crate::text_field::take_left_behind(&ctx, ctx.viewport_id(), ctx.cumulative_pass_nr()));
+        }
         self.capture_ui_completion(&ctx);
     }
 }
 
-/// The app's first frame starts the GPU device warm-up (`app.gpu`), on a thread that loads the
+/// Photo work or an explicit GPU request can start warming up the GPU on a thread that loads the
 /// driver. A process that ends while it does crashes inside the driver (issue #620; in CI, tests
 /// killed by SIGSEGV after they had passed). The window ends through [`LightcraftApp::shutdown`],
 /// which decides that itself; any other end (a test returning, a headless run) passes through here
@@ -1302,15 +1518,20 @@ pub(crate) fn detect_summary(v: &Value) -> String {
     }
 }
 
-/// The error toast of a Read Metadata from File whose result names photos it couldn't read (`None` when it read them
-/// all): how many it couldn't read, and the first one's reason. It shows on its own line
+/// The error toast of a Read Metadata from File or Save Metadata to File (`id`) whose result names photos it couldn't
+/// read or write (`None` when it did them all): how many, and the first one's reason. It shows on its own line
 /// ([`crate::state::UiState::metadata_failed_toast`]), so a mixed result keeps the profile notice
 /// [`LightcraftApp::toast_kept_notices`] gave for the same read beside it.
-pub(crate) fn metadata_read_failures(v: &Value) -> Option<String> {
+pub(crate) fn metadata_file_failures(id: &str, v: &Value) -> Option<String> {
     let failed = v["failed"].as_array()?;
     let reason = failed.first()?["error"].as_str().unwrap_or_default();
     let n = failed.len();
-    Some(i18n::tr_format!("Couldn't read metadata for {n} photo{}: {reason}", i18n::plural_s(n), n = n, reason = reason))
+    let s = i18n::plural_s(n);
+    Some(if id == "photo.saveMetadataToFile" {
+        i18n::tr_format!("Couldn't save metadata for {n} photo{}: {reason}", s, n = n, reason = reason)
+    } else {
+        i18n::tr_format!("Couldn't read metadata for {n} photo{}: {reason}", s, n = n, reason = reason)
+    })
 }
 
 /// What to say when a SAM 3 download ended while its dialog was closed: the text, and whether it is

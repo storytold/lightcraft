@@ -73,17 +73,21 @@ fn toggle(app: &mut LightcraftApp, ui: &mut egui::Ui, id: &str, value: bool, lab
 
 /// A one-line text field (`field:{id}`), saved when the edit ends.
 fn text(app: &mut LightcraftApp, ui: &mut egui::Ui, id: &str, value: &str, hint: &str, wrap: &dyn Fn(&str) -> Value) {
-    let mem = egui::Id::unique(("slideshow-overlay-field", id));
+    let mem = egui::Id::unique(("slideshow-overlay-field", id, app.session.library_generation()));
     let mut s: String = ui.data(|d| d.get_temp(mem)).unwrap_or_else(|| value.to_string());
     let widget = format!("field:{id}");
-    let r = TextField::singleline(&widget, &mut s).hint(crate::i18n::tr(hint)).width(ui.available_width().clamp(80.0, 260.0)).show(ui);
+    let r = TextField::singleline(&widget, &mut s)
+        .hint(crate::i18n::tr(hint))
+        .width(ui.available_width().clamp(80.0, 260.0))
+        .saves_with(|typed| (typed != value).then(|| crate::text_field::Save::new("slideshow.overlays", wrap(typed))))
+        .show(ui);
     if r.editing {
         ui.data_mut(|d| d.insert_temp(mem, s.clone()));
     } else {
         ui.data_mut(|d| d.remove::<String>(mem));
     }
-    if r.committed() && s != value {
-        set(app, wrap(&s));
+    if let Some(save) = r.save {
+        set(app, save.params);
     }
 }
 
@@ -92,7 +96,8 @@ fn anchor_grid(ui: &mut egui::Ui, id: &str, value: &mut Anchor) -> bool {
     const GLYPHS: [&str; 9] = ["↖", "↑", "↗", "←", "•", "→", "↙", "↓", "↘"];
     let mut changed = false;
     ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
+        let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+        ui.spacing_mut().item_spacing = egui::vec2(gap.tight, gap.tight);
         for r in 0..3 {
             ui.horizontal(|ui| {
                 for c in 0..3 {
@@ -204,7 +209,8 @@ pub fn sections(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     }
 
     // rating stars
-    ui.add_space(4.0);
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    ui.add_space(gap.row);
     let r = s.rating_stars.clone();
     let stars = |v: Value| json!({ "ratingStars": v });
     if toggle(app, ui, "slideshowStars", r.enabled, "Rating stars", &|v| stars(json!({"enabled": v}))) {
@@ -227,7 +233,7 @@ pub fn sections(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     );
 
     // watermark
-    ui.add_space(4.0);
+    ui.add_space(gap.row);
     let w = s.watermark.clone();
     let wm = |v: Value| json!({ "watermark": v });
     if toggle(app, ui, "slideshowWatermark", s.show_watermark, "Watermark", &|v| json!({"showWatermark": v})) {
@@ -313,10 +319,18 @@ fn text_row_button(ui: &mut egui::Ui, owner: egui::Id, name: &str, label: &str, 
     real && ui.is_enabled() && enabled && clicked
 }
 
-fn text_row_field(app: &mut LightcraftApp, ui: &mut egui::Ui, owner: egui::Id, name: &str, value: &str, wrap: &dyn Fn(Value) -> Value) {
+fn text_row_field(
+    app: &mut LightcraftApp,
+    ui: &mut egui::Ui,
+    owner: egui::Id,
+    name: &str,
+    texts: &[lightcraft_engine::slide_overlay::TextOverlay],
+    index: usize,
+) {
     use craft::ui::contract::{Bind, Props as _, Show as _};
     let real = real_pass(ui);
-    let committed = {
+    let value = &texts[index].text;
+    let save = {
         let draft_key = owner.with("sdk-draft");
         let mut draft: String = ui.data(|d| d.get_temp(draft_key)).unwrap_or_else(|| value.to_owned());
         let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width().clamp(80.0, 260.0), 24.0), egui::Sense::hover());
@@ -326,24 +340,30 @@ fn text_row_field(app: &mut LightcraftApp, ui: &mut egui::Ui, owner: egui::Id, n
             .limit(None) // Preserve engine-side character truncation at commit, not while typing.
             .submits()
             .show_at(ui, rect);
+        let committed = out.events.committed();
+        let ended = out.escaped || out.events.ended().is_some();
+        let save = crate::text_field::sdk_save(ui, owner.with("text"), committed.unwrap_or(&draft), ended, committed.is_some(), |typed| {
+            (typed != value).then(|| crate::text_field::Save {
+                command: "slideshow.overlays",
+                params: text_change(index, texts.len(), json!({"text": typed})),
+                overlay_texts: Some(texts.to_vec()),
+            })
+        });
         if real {
             crate::widgets::register_response(format!("field:{name}"), out.response.rect, &out.response);
             if out.escaped {
                 crate::widgets::take_escape(ui.ctx());
             }
-            if out.events.ended().is_some() || !ui.is_enabled() {
+            if ended || !ui.is_enabled() {
                 ui.data_mut(|d| d.remove::<String>(draft_key));
             } else {
                 ui.data_mut(|d| d.insert_temp(draft_key, draft));
             }
         }
-        out.events.committed().cloned()
+        save
     };
-    if real
-        && ui.is_enabled()
-        && let Some(value_after) = committed.filter(|after| after != value)
-    {
-        set(app, wrap(json!({"text": value_after})));
+    if let Some(save) = save {
+        set(app, save.params);
     }
 }
 
@@ -465,7 +485,8 @@ fn text_overlays(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) -> bool
     let mut rows = ui.data(|d| d.get_temp::<TextRows>(state_key)).unwrap_or_default();
     let texts = app.session.slide_overlays.texts.clone();
     rows.prepare(app.session.library_generation(), &texts);
-    ui.add_space(6.0);
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    ui.add_space(gap.stack);
     ui.label(RichText::new(crate::i18n::tr("Text overlays")).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.text));
     let n = texts.len();
     for (i, o) in texts.iter().enumerate() {
@@ -474,13 +495,18 @@ fn text_overlays(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) -> bool
         let wrap = |v: Value| text_change(i, n, v);
         let removed = ui
             .push_id(owner, |ui| {
-                ui.add_space(2.0);
+                ui.add_space(gap.tight);
                 let mut remove = false;
                 row(ui, t, &format!("{} {}", crate::i18n::tr("Text"), i + 1), |ui| {
-                    text_row_field(app, ui, owner, &name, &o.text, &wrap);
+                    text_row_field(app, ui, owner, &name, &texts, i);
                     remove = text_row_button(ui, owner.with("remove"), &format!("{name}Remove"), "Remove", None, true);
                 });
                 if remove {
+                    // Save against the current list before removal shifts the command indices.
+                    if let Err(e) = app.save_unfinished_edits(ui.ctx()) {
+                        app.toast_error(ui.ctx(), e);
+                        return false;
+                    }
                     let before = app.session.slide_overlays.texts.len();
                     set(app, json!({"removeText": i}));
                     return app.session.slide_overlays.texts.len() != before;
@@ -529,6 +555,9 @@ fn text_overlays(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) -> bool
             })
             .inner;
         if removed {
+            for owner in &rows.ids {
+                ui.data_mut(|d| d.remove::<String>(owner.with("sdk-draft")));
+            }
             rows.ids.remove(i);
             rows.observed = app.session.slide_overlays.texts.clone();
             ui.data_mut(|d| d.insert_temp(state_key, rows));

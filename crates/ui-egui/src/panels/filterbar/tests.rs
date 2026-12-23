@@ -134,6 +134,46 @@ fn filter_kind_real_input_apply_cancel_no_match_and_clear_exact_identities() {
 }
 
 #[test]
+fn a_kind_command_replaces_the_jpeg_choice_in_both_directions() {
+    let mut h = fixture(1400.0);
+    ask(&mut h, "engine.execute", json!({"command":"library.filter","params":{"rating":3,"jpegOnly":true}}));
+    assert_eq!(visible(&mut h), vec![101]);
+    ask(&mut h, "engine.execute", json!({"command":"library.filter","params":{"kind":"raw"}}));
+    assert_eq!(visible(&mut h), vec![102]);
+    assert!(!h.app.session.filter.jpeg_only);
+    ask(&mut h, "engine.execute", json!({"command":"library.filter","params":{"jpegOnly":true}}));
+    assert_eq!(visible(&mut h), vec![101]);
+    ask(&mut h, "engine.execute", json!({"command":"library.filter","params":{"kind":"video"}}));
+    assert_eq!(h.app.session.filter.kind, Some(MediaKind::Video));
+    assert!(!h.app.session.filter.jpeg_only);
+    let before = h.app.session.filter.clone();
+    assert!(h.app.session.execute("library.filter", &json!({"kind":"raw","jpegOnly":true})).is_err());
+    assert_eq!(h.app.session.filter, before);
+    ask(&mut h, "engine.execute", json!({"command":"library.filter","params":{"jpegOnly":true}}));
+    ask(&mut h, "engine.execute", json!({"command":"library.filter","params":{"kind":null}}));
+    let mut photos = visible(&mut h);
+    photos.sort_unstable();
+    assert_eq!(photos, vec![101, 102], "clearing the kind kept the rating");
+}
+
+#[test]
+fn jpeg_picker_replaces_raw_and_clears_without_dropping_the_rating() {
+    let mut h = fixture(1400.0);
+    ask(&mut h, "engine.execute", json!({"command":"library.filter","params":{"rating":3,"kind":"raw"}}));
+    assert_eq!(visible(&mut h), vec![102]);
+    pick(&mut h, "JPEG");
+    assert_eq!(visible(&mut h), vec![101]);
+    let album = h.app.session.execute("album.createSmart", &json!({"name":"JPEG selects"})).unwrap();
+    pick(&mut h, "All types");
+    let mut both = visible(&mut h);
+    both.sort_unstable();
+    assert_eq!(both, vec![101, 102]);
+    ask(&mut h, "engine.execute", json!({"command":"library.clearFilter"}));
+    ask(&mut h, "engine.execute", json!({"command":"library.source","params":{"kind":"album","id":album["id"]}}));
+    assert_eq!(visible(&mut h), vec![101]);
+}
+
+#[test]
 fn filter_kind_pointer_choice_and_clear_keep_grid_shortcuts() {
     let mut h = fixture(1900.0);
     let all = visible(&mut h);

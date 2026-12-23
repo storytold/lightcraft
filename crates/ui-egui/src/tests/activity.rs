@@ -880,6 +880,157 @@ fn immediate_library_commands_and_auto_sync_show_completion() {
     assert!(h.app.ui.toast.is_none());
 }
 
+/// What `services.keep_awake` was told, in order.
+type Told = std::rc::Rc<std::cell::RefCell<Vec<Option<String>>>>;
+
+fn demo_keeping_awake() -> (Headless, Told) {
+    let (h, told, _) = demo_with_a_host_that_can_fail();
+    (h, told)
+}
+
+/// [`demo_keeping_awake`] with a switch: while it is set, the host answers that it could not take a hold.
+fn demo_with_a_host_that_can_fail() -> (Headless, Told, std::rc::Rc<std::cell::Cell<bool>>) {
+    let told = Told::default();
+    let sink = told.clone();
+    let fails = std::rc::Rc::new(std::cell::Cell::new(false));
+    let failing = fails.clone();
+    let keep_awake: crate::KeepAwakeFn = Box::new(move |reason| {
+        sink.borrow_mut().push(reason.map(str::to_owned));
+        reason.is_none() || !failing.get()
+    });
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, keep_awake: Some(keep_awake), ..Default::default() });
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    h.settle(T);
+    told.borrow_mut().clear();
+    (h, told, fails)
+}
+
+#[test]
+fn a_hold_the_host_could_not_take_is_asked_for_again_until_it_is() {
+    let (mut h, told, fails) = demo_with_a_host_that_can_fail();
+    let asked = Some("Exporting".to_string());
+    fails.set(true);
+    let g = h.app.session.activity.start("export", "Exporting", Cancel::Yes);
+    h.step();
+    h.step();
+    assert_eq!(*told.borrow(), std::slice::from_ref(&asked), "not asked again on the very next frame");
+
+    // a second of frames later: asked again, but far less often than once a frame
+    for _ in 0..90 {
+        h.step();
+    }
+    let tries = told.borrow().len();
+    assert!((2..10).contains(&tries), "{tries} tries");
+
+    fails.set(false);
+    for _ in 0..90 {
+        h.step();
+    }
+    let taken = told.borrow().len();
+    assert_eq!(taken, tries + 1, "asked until it is taken, then no more");
+
+    drop(g);
+    h.step();
+    assert_eq!(told.borrow().len(), taken + 1);
+    assert_eq!(told.borrow().last(), Some(&None));
+}
+
+#[test]
+fn a_job_that_ends_before_its_hold_is_taken_leaves_nothing_to_release() {
+    let (mut h, told, fails) = demo_with_a_host_that_can_fail();
+    fails.set(true);
+    let g = h.app.session.activity.start("export", "Exporting", Cancel::Yes);
+    h.step();
+    drop(g);
+    for _ in 0..90 {
+        h.step();
+    }
+    assert_eq!(*told.borrow(), [Some("Exporting".to_string())]);
+}
+
+#[test]
+fn a_new_reason_the_host_could_not_take_still_releases_the_old_hold() {
+    let (mut h, told, fails) = demo_with_a_host_that_can_fail();
+    let a = h.app.session.activity.start("export", "Exporting", Cancel::Yes);
+    h.step();
+    fails.set(true);
+    let b = h.app.session.activity.start("import", "Importing", Cancel::Yes);
+    h.step();
+    drop(a);
+    drop(b);
+    h.step();
+    let expected = ["Exporting", "Exporting + 1 more"].map(|r| Some(r.to_string()));
+    assert_eq!(told.borrow()[..2], expected);
+    assert_eq!(told.borrow()[2..], [None], "the hold the host still has is let go");
+}
+
+#[test]
+fn a_running_job_is_told_to_the_host_once_and_its_end_too() {
+    let (mut h, told) = demo_keeping_awake();
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(told.borrow().is_empty(), "nothing runs: the host hears nothing");
+
+    let g = h.app.session.activity.start("export", "Exporting", Cancel::Yes);
+    for _ in 0..4 {
+        h.step();
+    }
+    assert_eq!(*told.borrow(), [Some("Exporting".to_string())], "told once, not on every frame");
+
+    drop(g);
+    for _ in 0..4 {
+        h.step();
+    }
+    assert_eq!(*told.borrow(), [Some("Exporting".to_string()), None]);
+}
+
+#[test]
+fn a_cancelled_job_is_released_before_it_stops() {
+    let (mut h, told) = demo_keeping_awake();
+    let g = h.app.session.activity.start("export", "Exporting", Cancel::Yes);
+    h.step();
+    h.app.session.activity.cancel(g.id()).unwrap();
+    h.step();
+    assert_eq!(*told.borrow(), [Some("Exporting".to_string()), None]);
+}
+
+#[test]
+fn a_window_with_no_host_service_ignores_jobs() {
+    let mut h = demo();
+    let _g = h.app.session.activity.start("export", "Exporting", Cancel::Yes);
+    h.step();
+    assert_eq!(h.app.awake_told, None);
+}
+
+#[test]
+fn a_stopped_preview_build_reports_progress_and_failures() {
+    use lightcraft_engine::cmd::previews::PreviewBuild;
+    use std::sync::{Arc, atomic::Ordering};
+
+    let mut h = activity_only();
+    let ctx = h.view.ctx.clone();
+    for (what, background, failed) in [("", false, 1), ("smart previews", false, 1), ("", true, 0)] {
+        let mut build = PreviewBuild::default();
+        build.total = 7;
+        build.what = what;
+        build.background = background;
+        build.done.store(3, Ordering::Relaxed);
+        build.failed.store(failed, Ordering::Relaxed);
+        let build = Arc::new(build);
+        h.app.session.preview_build = Some(build.clone());
+
+        h.app.session.execute("library.cancelPreviews", &json!({})).unwrap();
+        build.finished.store(true, Ordering::Release);
+        h.app.tick_preview_builds(&ctx);
+
+        let toast = h.app.ui.toast.take().expect("a stopped explicit build reports its progress").0;
+        let label = if what.is_empty() { "previews" } else { what };
+        assert!(toast.starts_with(&format!("Stopped ({label}): 3 photos processed")), "{toast}");
+        assert_eq!(toast.contains("1 couldn't be rendered"), failed > 0);
+    }
+}
+
 /// Given a preview build running and another waiting in line behind it, then the stack shows the running build only,
 /// and the waiting one starts by itself, in a frame, when the build ahead of it ends.
 #[test]
