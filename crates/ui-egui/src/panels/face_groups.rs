@@ -2,12 +2,17 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use craft::theme::TypeRole;
+use craft::ui::buttons::Button;
+use craft::ui::choice::Checkbox;
+use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
+use craft::ui::popover::Popover;
 use egui::{Align2, Color32, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use serde_json::{Value, json};
 
 use crate::LightcraftApp;
 use crate::theme::Tokens;
-use crate::widgets::register;
+use crate::widgets::register_response;
 
 type FaceKey = (u64, usize);
 
@@ -20,6 +25,8 @@ pub struct View {
     drag: Option<DragSelection>,
     name: String,
     person_search: String,
+    /// The list of existing people is open.
+    picking: bool,
     last_name: Option<String>,
     error: Option<String>,
     strict: bool,
@@ -53,6 +60,20 @@ impl View {
     fn fresh(&self) -> Self {
         Self { strict: self.strict, last_name: self.last_name.clone(), ..Default::default() }
     }
+}
+
+/// A push button registered as `id`; true when it ran in a real pass (never while the framework is only measuring).
+pub(super) fn button(ui: &mut egui::Ui, id: &str, label: impl Into<String>, enabled: bool, tooltip: &str) -> bool {
+    let mut button = Button::new(label.into()).id_salt(("face-button", id)).enabled(enabled);
+    if !tooltip.is_empty() {
+        button = button.tooltip(tooltip.to_owned());
+    }
+    let shown = button.show(ui);
+    let real = super::detail::host::live(ui);
+    if real {
+        register_response(id, shown.response.rect, &shown.response);
+    }
+    real && enabled && shown.clicked()
 }
 
 /// Extract the catalog photo/region key used by selection state.
@@ -134,16 +155,19 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let mut back = false;
     let mut refresh = false;
     ui.horizontal_wrapped(|ui| {
-        let b = ui.button(format!("‹ {}", crate::i18n::tr("People")));
-        register(ui, "faceGroups:back", b.rect);
-        back = b.clicked();
+        back = button(ui, "faceGroups:back", format!("‹ {}", crate::i18n::tr("People")), true, "");
         ui.heading(crate::i18n::tr("Unnamed groups"));
-        let b = ui.button(crate::i18n::tr("Refresh groups"));
-        register(ui, "faceGroups:refresh", b.rect);
-        refresh = b.clicked();
-        let b = ui.checkbox(&mut view.strict, crate::i18n::tr("Fewer mistakes"));
-        register(ui, "faceGroups:strict", b.rect);
-        refresh |= b.on_hover_text(crate::i18n::tr("Use a tighter threshold and keep unnamed groups close to their first face")).changed();
+        refresh = button(ui, "faceGroups:refresh", crate::i18n::tr("Refresh groups"), true, "");
+        let was = view.strict;
+        let shown = Checkbox::new(Bind::bound(&mut view.strict))
+            .id_salt("faceGroups:strict")
+            .label(crate::i18n::tr("Fewer mistakes").to_owned())
+            .tooltip(crate::i18n::tr("Use a tighter threshold and keep unnamed groups close to their first face").to_owned())
+            .show(ui);
+        if super::detail::host::live(ui) {
+            register_response("faceGroups:strict", shown.response.rect, &shown.response);
+        }
+        refresh |= view.strict != was;
     });
     if back {
         return;
@@ -169,7 +193,7 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     }
     if let Some(error) = &view.error {
         ui.label(error);
-        if view.response.is_none() && ui.button(crate::i18n::tr("Open face settings")).clicked() {
+        if view.response.is_none() && button(ui, "faceGroups:settings", crate::i18n::tr("Open face settings"), true, "") {
             let _ = app.run("app.settings", json!({"tab": "faces"}));
         }
     }
@@ -184,13 +208,9 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         let empty = Vec::new();
         let groups = response["groups"].as_array().unwrap_or(&empty);
         ui.horizontal_wrapped(|ui| {
-            if view.group.is_some() {
-                let b = ui.button(format!("‹ {}", crate::i18n::tr("All groups")));
-                register(ui, "faceGroups:all", b.rect);
-                if b.clicked() {
-                    view.group = None;
-                    view.anchor = None;
-                }
+            if view.group.is_some() && button(ui, "faceGroups:all", format!("‹ {}", crate::i18n::tr("All groups")), true, "") {
+                view.group = None;
+                view.anchor = None;
             }
             let unindexed = response["unindexed"].as_u64().unwrap_or(0);
             ui.label(crate::i18n::tr_format!(
@@ -251,9 +271,7 @@ fn assignment_bar(app: &mut LightcraftApp, ui: &mut egui::Ui, groups: &[Value], 
     ui.horizontal_wrapped(|ui| {
         ui.strong(crate::i18n::tr_format!("{count} faces selected", count = view.selected.len()));
         let all = !items.is_empty() && items.iter().flat_map(|item| keys(item, cards)).all(|k| view.selected.contains(&k));
-        let b = ui.button(crate::i18n::tr(if all { "Deselect All" } else { "Select all" }));
-        register(ui, "faceGroups:selectAll", b.rect);
-        if b.clicked() {
+        if button(ui, "faceGroups:selectAll", crate::i18n::tr(if all { "Deselect All" } else { "Select all" }), true, "") {
             for face in items.iter().flat_map(|item| keys(item, cards)) {
                 if all {
                     view.selected.remove(&face);
@@ -262,47 +280,49 @@ fn assignment_bar(app: &mut LightcraftApp, ui: &mut egui::Ui, groups: &[Value], 
                 }
             }
         }
-        let b = ui.add_enabled(!view.selected.is_empty(), egui::Button::new(crate::i18n::tr("Clear selection")));
-        register(ui, "faceGroups:clear", b.rect);
-        if b.clicked() {
+        if button(ui, "faceGroups:clear", crate::i18n::tr("Clear selection"), !view.selected.is_empty(), "") {
             view.selected.clear();
             view.anchor = None;
         }
     });
     let n = view.selected.len();
     ui.horizontal_wrapped(|ui| {
-        ui.add_enabled_ui(n > 0 && !people.is_empty(), |ui| {
-            let combo = crate::widgets::combo_box("face-groups-person")
-                .width(240.0)
-                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                .selected_text(crate::i18n::tr("Assign to existing person…"))
-                .show_ui(ui, |ui| {
-                    crate::text_field::TextField::singleline("field:groupPersonSearch", &mut view.person_search)
-                        .hint(crate::i18n::tr("Find a person…"))
-                        .width(240.0)
-                        .show(ui);
-                    let search = view.person_search.trim().to_lowercase();
-                    egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-                        for name in people.iter().filter(|name| name.to_lowercase().contains(&search)) {
-                            let b = ui.button(name);
-                            register(ui, format!("faceGroups:person:{name}"), b.rect);
-                            if b.clicked() {
-                                assign = Some(name.clone());
-                                ui.close();
-                            }
-                        }
-                    });
-                });
-            register(ui, "faceGroups:existing", combo.response.rect);
+        let can_pick = n > 0 && !people.is_empty();
+        view.picking &= can_pick;
+        let title = crate::i18n::tr("Assign to existing person…");
+        let opener = Button::new(title)
+            .id_salt("face-groups-person")
+            .trailing_icon(craft::ui::controls::disclosure::DisclosureGlyph::dropdown())
+            .enabled(can_pick)
+            .show(ui);
+        let real = super::detail::host::live(ui);
+        if real {
+            register_response("faceGroups:existing", opener.response.rect, &opener.response);
+        }
+        if real && opener.clicked() {
+            view.picking = !view.picking;
+        }
+        let mut open = view.picking;
+        let search = &mut view.person_search;
+        Popover::new(title, Bind::bound(&mut open)).id_salt("face-groups-person-list").opened_by(&opener.response).show(ui, |ui, _| {
+            crate::text_field::TextField::singleline("field:groupPersonSearch", search).hint(crate::i18n::tr("Find a person…")).width(240.0).show(ui);
+            let wanted = search.trim().to_lowercase();
+            egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                for name in people.iter().filter(|name| name.to_lowercase().contains(&wanted)) {
+                    if button(ui, &format!("faceGroups:person:{name}"), name.clone(), true, "") {
+                        assign = Some(name.clone());
+                    }
+                }
+            });
         });
+        view.picking = open && assign.is_none();
         let field = crate::text_field::TextField::singleline("field:groupName", &mut view.name)
             .hint(crate::i18n::tr("Or enter a new name…"))
             .width(220.0)
             .show(ui);
         let chosen = view.name.trim();
-        let b = ui.add_enabled(n > 0 && !chosen.is_empty(), egui::Button::new(crate::i18n::tr_format!("Assign {n} faces", n = n)));
-        register(ui, "faceGroups:name", b.rect);
-        if b.clicked() || (n > 0 && !chosen.is_empty() && field.ending == Some(crate::text_field::Ending::Return)) {
+        let named = button(ui, "faceGroups:name", crate::i18n::tr_format!("Assign {n} faces", n = n), n > 0 && !chosen.is_empty(), "");
+        if named || (n > 0 && !chosen.is_empty() && field.ending == Some(crate::text_field::Ending::Return)) {
             assign = Some(people.iter().find(|p| p.to_lowercase() == chosen.to_lowercase()).cloned().unwrap_or_else(|| chosen.to_string()));
         }
     });
@@ -328,9 +348,8 @@ fn assignment_bar(app: &mut LightcraftApp, ui: &mut egui::Ui, groups: &[Value], 
         ui.horizontal_wrapped(|ui| {
             ui.label(crate::i18n::tr("Quick assign:"));
             for name in quick {
-                let b = ui.add_enabled(n > 0, egui::Button::new(&name));
-                register(ui, format!("faceGroups:assign:{name}"), b.rect);
-                if b.on_hover_text(crate::i18n::tr_format!("Assign all {n} selected faces to {name}", n = n, name = name)).clicked() {
+                let tip = crate::i18n::tr_format!("Assign all {n} selected faces to {name}", n = n, name = name);
+                if button(ui, &format!("faceGroups:assign:{name}"), name.clone(), n > 0, &tip) {
                     assign = Some(name);
                 }
             }
@@ -346,7 +365,7 @@ fn paint_face(app: &mut LightcraftApp, ui: &egui::Ui, face: &Value, r: Rect) {
     if let Some(job) = app.session.face_job(lightcraft_catalog::PhotoId(photo), rect, (r.width() * ui.ctx().pixels_per_point()).ceil() as usize)
         && let Some(tex) = app.renderer.variant(job)
     {
-        ui.painter().image(tex.tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        ui.painter().image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
     }
 }
 
@@ -372,7 +391,6 @@ fn grid(app: &mut LightcraftApp, ui: &mut egui::Ui, items: &[Value], cards: bool
                         let Some(item) = items.get(i) else { break };
                         let (r, _) = ui.allocate_exact_size(vec2(edge, row_h - 8.0), Sense::hover());
                         let image = Rect::from_min_size(r.min, vec2(edge, edge));
-                        let resp = ui.interact(image, ui.scope_id().with(("face-group-tile", cards, view.group, i)), Sense::click());
                         tiles.push((image, i));
                         ui.painter().rect_filled(image, 3.0, t.canvas);
                         if cards {
@@ -410,47 +428,50 @@ fn grid(app: &mut LightcraftApp, ui: &mut egui::Ui, items: &[Value], cards: bool
                         } else {
                             crate::i18n::tr("Not selected").into()
                         };
+                        let name = item["suggestion"].as_str().unwrap_or_else(|| crate::i18n::tr("Unnamed"));
+                        let target = super::detail::host::Target::new(format!("{name} {label}")).selected(selected > 0);
+                        let resp = super::detail::host::target(ui, ("face-group-tile", cards, view.group, i), image, target);
+                        let real = super::detail::host::live(ui);
+                        if real {
+                            register_response(format!("faceGroups:{}:{i}", if cards { "group" } else { "face" }), image, &resp);
+                        }
                         if selected > 0 {
-                            ui.painter().rect_stroke(image, 3.0, Stroke::new(2.0, Color32::from_rgb(110, 160, 255)), StrokeKind::Inside);
+                            ui.painter().rect_stroke(image, 3.0, Stroke::new(2.0, t.photo_accent), StrokeKind::Inside);
                             let mark = Rect::from_min_size(image.min + vec2(5.0, 5.0), vec2(22.0, 22.0));
-                            ui.painter().rect_filled(mark, 3.0, Color32::from_rgb(50, 100, 200));
+                            ui.painter().rect_filled(mark, 3.0, t.photo_accent_fill);
                             ui.painter().text(
                                 mark.center(),
                                 Align2::CENTER_CENTER,
                                 if selected == count { "✓" } else { "−" },
                                 t.font(16.0),
-                                Color32::WHITE,
+                                t.photo_mark,
                             );
                         }
                         if let Some(name) = item["suggestion"].as_str().filter(|_| cards) {
                             let strip = Rect::from_min_max(pos2(image.left(), image.bottom() - 22.0), image.right_bottom());
-                            ui.painter().rect_filled(strip, 0.0, Color32::from_black_alpha(190));
-                            let name = super::people::fit(ui.painter(), name, t.font(12.0), edge - 8.0);
-                            ui.painter().text(strip.center(), Align2::CENTER_CENTER, name, t.font(12.0), Color32::WHITE);
+                            ui.painter().rect_filled(strip, 0.0, t.shade(190));
+                            let name = super::people::fit(ui.painter(), name, Tokens::role(ui, TypeRole::Caption), edge - 8.0);
+                            ui.painter().text(strip.center(), Align2::CENTER_CENTER, name, Tokens::role(ui, TypeRole::Caption), t.photo_mark);
                         }
-                        ui.painter().text(pos2(r.left(), image.bottom() + 12.0), Align2::LEFT_CENTER, &label, t.font(12.0), t.text);
-                        register(ui, format!("faceGroups:{}:{i}", if cards { "group" } else { "face" }), image);
-                        crate::widgets::announce_selected(
-                            &resp,
-                            format!("{} {label}", item["suggestion"].as_str().unwrap_or_else(|| crate::i18n::tr("Unnamed"))),
-                            selected > 0,
+                        ui.painter().text(
+                            pos2(r.left(), image.bottom() + 12.0),
+                            Align2::LEFT_CENTER,
+                            &label,
+                            Tokens::role(ui, TypeRole::Caption),
+                            t.text,
                         );
                         let mut open = false;
                         if cards {
-                            let b = ui
-                                .push_id(("face-group-review", i), |ui| {
-                                    ui.put(
-                                        Rect::from_min_size(pos2(r.left(), image.bottom() + 26.0), vec2(edge, 22.0)),
-                                        egui::Button::new(crate::i18n::tr("Review")),
-                                    )
-                                })
-                                .inner;
-                            register(ui, format!("faceGroups:review:{i}"), b.rect);
-                            open = b.clicked() || resp.double_clicked();
+                            let at = Rect::from_min_size(pos2(r.left(), image.bottom() + 26.0), vec2(edge, 22.0));
+                            let b = Button::new(crate::i18n::tr("Review")).id_salt(("face-group-review", i)).show_at(ui, at);
+                            if real {
+                                register_response(format!("faceGroups:review:{i}"), at, &b.response);
+                            }
+                            open = real && (b.clicked() || resp.double_clicked());
                         }
                         if open {
                             open_group = Some(i);
-                        } else if resp.clicked() {
+                        } else if real && resp.clicked() {
                             select(view, items, cards, i, ui.input(|i| i.modifiers.shift));
                         }
                     }
@@ -495,8 +516,8 @@ fn grid(app: &mut LightcraftApp, ui: &mut egui::Ui, items: &[Value], cards: bool
             }
         }
         let painter = ui.painter().with_clip_rect(scroll.inner_rect);
-        painter.rect_filled(selection, 0.0, Color32::from_rgba_unmultiplied(70, 130, 255, 35));
-        painter.rect_stroke(selection, 0.0, Stroke::new(1.0, Color32::from_rgb(110, 160, 255)), StrokeKind::Inside);
+        painter.rect_filled(selection, 0.0, t.photo_accent.gamma_multiply_u8(35));
+        painter.rect_stroke(selection, 0.0, Stroke::new(1.0, t.photo_accent), StrokeKind::Inside);
         if gesture.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
             view.drag = None;
         }

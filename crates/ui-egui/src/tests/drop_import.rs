@@ -270,7 +270,10 @@ fn a_drop_while_a_dialog_is_open_leaves_the_dialog_and_imports_nothing() {
 fn a_drop_and_its_hover_card_wait_behind_a_notice_prompt() {
     let dir = Scratch::new("prompt");
     let mut h = app(&dir);
-    h.app.notices.push("The settings file could not be read and was reset.".into());
+    h.app.notices.push(crate::panels::notices::Notice::new(
+        crate::panels::notices::SETTINGS_FILE_PROBLEM,
+        "The settings file could not be read and was reset.",
+    ));
     h.step();
     h.step();
     assert!(h.app.widgets.iter().any(|(w, _)| w == "button:noticeOk"), "the notice is laid out");
@@ -568,6 +571,32 @@ fn a_queued_drop_waits_for_a_dialog_opened_before_the_launch_list_closes() {
     assert!(h.app.dropped_files.is_empty(), "the deferred drop was consumed only when safe");
 }
 
+/// A drop delivered on the very first frame is queued by `raw_input_hook` before the same frame's
+/// `logic` assigns the startup dialog. The dialog did not exist when the drop arrived, so the
+/// drop must not take the "close the open dialog" refusal on the first UI pass that can see it:
+/// it waits behind the startup dialog and is imported once the tour closes.
+#[test]
+fn a_drop_delivered_on_the_first_frame_waits_behind_the_startup_dialog() {
+    let dir = Scratch::new("startup-drop");
+    write_png(&dir.path("trip/a.png"), 1);
+    let mut session = lightcraft_engine::Session::new().with_fs();
+    session.open_library(dir.path("library"), false).unwrap();
+    let mut h = Headless::new(LightcraftApp::new(session, services()), [1300.0, 900.0], 1.0);
+    // a window host on its first launch, with the drop riding the first frame's raw input
+    h.app.headless_host = false;
+    h.app.drop_pending = vec![dir.path("trip/a.png")];
+    h.step();
+    assert!(matches!(h.app.ui.dialog, Some(Dialog::Welcome { page: 0 })), "{:?}", h.app.ui.dialog);
+    assert_eq!(h.app.dropped_files.len(), 1, "the first-frame drop is queued");
+    h.step();
+    assert!(matches!(h.app.ui.dialog, Some(Dialog::Welcome { .. })), "the tour stays: {:?}", h.app.ui.dialog);
+    assert_eq!(h.app.dropped_files.len(), 1, "the first-frame drop waits behind the startup dialog instead of being refused");
+    assert!(h.app.import.is_none(), "nothing starts behind the dialog");
+    h.app.ui.dialog = None;
+    assert!(h.step_until(SETTLE, |h| matches!(h.app.ui.dialog, Some(Dialog::Import { .. }))), "the drop opens its review once the tour is closed");
+    assert!(h.app.dropped_files.is_empty(), "the queued drop was consumed only when safe");
+}
+
 /// A drop queued behind the launch list may be released while a Synchronize Folder runs. It
 /// waits for that run to finish instead of taking `import::start_paths`'s "A folder is being
 /// synchronized" refusal and being lost. A drop made while no barrier was up still gets that
@@ -629,6 +658,23 @@ fn a_queued_drop_waits_for_a_running_lightroom_import_instead_of_being_refused()
         h.app.dropped_files,
         photos(&h)
     );
+}
+
+/// The review's OK is refused while a Lightroom catalog import owns the catalog, as a drop is: nothing is imported
+/// beside it (CodeRabbit on #2971).
+#[test]
+fn an_import_review_is_not_confirmed_while_a_lightroom_import_runs() {
+    let dir = Scratch::new("review-lightroom");
+    let mut h = app_with_library(&dir);
+    h.app.ui.settings.import_dropped_directly = false;
+    drop_files(&mut h, &[dir.path("trip/a.png")], false);
+    assert!(h.step_until(SETTLE, |h| matches!(h.app.ui.dialog, Some(Dialog::Import { .. }))), "the review opens");
+    let task = crate::lightroom_import::stall_import(&mut h.app);
+    let reply = h.request("ui.dialog.confirm", json!({}), T);
+    assert_ne!(reply["ok"], true, "{reply}");
+    assert!(h.app.import.is_none(), "no import started");
+    assert_eq!(photos(&h), 0);
+    drop(task);
 }
 
 /// Cancelling Open Another…'s asynchronous picker keeps the launch list up; the queued photo is
@@ -1155,6 +1201,141 @@ fn auto_import_notes_a_watched_folder_it_cannot_read() {
     assert!(h.step_until(T, |h| photos(h) == 1), "and the photo arrives");
 }
 
+#[test]
+fn import_example_keeps_the_missing_capture_date_after_another_scan() {
+    let dir = Scratch::new("example-date");
+    let mut h = app(&dir);
+    let candidates = lightcraft_engine::import::scan(&mut h.app.session, &[dir.path("trip/a.png")]);
+    let mut opts = crate::import::ImportDialog::new(candidates);
+    opts.copy = true;
+    opts.destination = dir.path("Output");
+    opts.organize = "yearMonth".into();
+    opts.missing_date = lightcraft_engine::import::MissingDate::Unknown;
+    let example = crate::import::example_destination(&h.app, &opts).unwrap();
+    assert!(example.contains("Unknown Date"), "{example}");
+    h.app.run("library.importPreview", json!({"paths":[dir.path("trip/b.png")]})).unwrap();
+    assert_eq!(crate::import::example_destination(&h.app, &opts), Some(example));
+}
+
+#[test]
+fn import_example_for_a_trashed_undated_file_matches_the_fresh_copy() {
+    let dir = Scratch::new("example-trash");
+    let mut h = app(&dir);
+    let file = dir.path("trip/a.png");
+    let added = h.app.run("library.import", json!({"paths":[file]})).unwrap();
+    h.app.run("photo.delete", json!({"ids":added["imported"]})).unwrap();
+    let candidates = lightcraft_engine::import::scan(&mut h.app.session, std::slice::from_ref(&file));
+    let mut opts = crate::import::ImportDialog::new(candidates);
+    opts.set_trashed(vec![true]);
+    opts.set_on_deleted("fresh");
+    opts.copy = true;
+    opts.destination = dir.path("Output");
+    opts.organize = "yearMonth".into();
+    opts.missing_date = lightcraft_engine::import::MissingDate::Unknown;
+    let example = crate::import::example_destination(&h.app, &opts).unwrap();
+    h.app.run("library.importPreview", json!({"paths":[dir.path("trip/b.png")]})).unwrap();
+    let report = h
+        .app
+        .run(
+            "library.import",
+            json!({
+                "paths":[file], "destination":opts.destination, "mode":"copy", "organize":opts.organize,
+                "missingDate":"unknown", "onDeleted":opts.on_deleted
+            }),
+        )
+        .unwrap();
+    assert!(std::path::Path::new(&example).is_file(), "{example} was promised but not created: {report}");
+}
+
+#[test]
+fn auto_import_shows_a_placement_failure_and_retries_after_repair() {
+    let dir = Scratch::new("auto-layout-task");
+    let mut h = app(&dir);
+    let lib = dir.0.join("Library");
+    h.app.session.open_library(&lib, false).unwrap();
+    let blocked = lib.join("Originals/Unknown Date");
+    std::fs::create_dir_all(lib.join("Originals")).unwrap();
+    std::fs::write(&blocked, "not a folder").unwrap();
+    h.app.session.import_defaults.auto_copy = true;
+    h.app.session.import_defaults.auto_missing_date = lightcraft_engine::import::MissingDate::Unknown;
+    second_auto_import_listing(&mut h, &dir);
+    apply_auto_import_listing(&mut h);
+    assert!(h.step_until(T, |h| h.app.import.is_none()));
+    let toast = h.app.ui.toast.as_ref().map(|t| t.0.as_str()).unwrap_or_default();
+    assert!(toast.contains("Auto Import") && toast.contains("failed"), "{toast}");
+    assert_eq!(photos(&h), 0);
+    std::fs::remove_file(&blocked).unwrap();
+    assert!(h.step_until(SETTLE, |h| photos(h) == 1));
+    assert!(blocked.join("w.png").is_file());
+    h.app.session.import_defaults.auto_folder = None;
+    h.app.session.close_library().unwrap();
+}
+
+#[test]
+fn auto_import_delays_and_failure_notices_do_not_follow_a_library_switch() {
+    let dir = Scratch::new("auto-layout-switch");
+    let mut h = app(&dir);
+    let blocked = |h: &mut Headless, name: &str| {
+        let lib = dir.0.join(name);
+        h.app.session.open_library(&lib, false).unwrap();
+        std::fs::create_dir_all(lib.join("Originals")).unwrap();
+        std::fs::write(lib.join("Originals/Unknown Date"), "not a folder").unwrap();
+        h.app.session.import_defaults.auto_copy = true;
+        h.app.session.import_defaults.auto_missing_date = lightcraft_engine::import::MissingDate::Unknown;
+        second_auto_import_listing(h, &dir);
+        apply_auto_import_listing(h);
+        assert!(h.app.import.is_some(), "a new library gets its own attempt");
+        assert!(h.step_until(T, |h| h.app.import.is_none()));
+        let warning = h.app.ui.toast.take().expect("a new library gets its own warning").0;
+        assert!(warning.contains("Auto Import") && warning.contains("Unknown Date"), "{warning}");
+    };
+    blocked(&mut h, "First");
+    assert!(h.step_until(T, |h| h.app.tasks.is_running("Auto Import")));
+    apply_auto_import_listing(&mut h);
+    assert!(h.step_until(T, |h| h.app.import.is_none()));
+    assert!(h.app.ui.toast.is_none());
+    h.app.session.import_defaults.auto_folder = None;
+    h.app.session.close_library().unwrap();
+    blocked(&mut h, "Second");
+    h.app.session.import_defaults.auto_folder = None;
+    h.app.session.close_library().unwrap();
+}
+
+#[test]
+fn auto_import_backs_off_one_persistent_failure_without_delaying_new_arrivals() {
+    let dir = Scratch::new("auto-layout-backoff");
+    let mut h = app(&dir);
+    let lib = dir.0.join("Library");
+    h.app.session.open_library(&lib, false).unwrap();
+    let blocked = lib.join("Originals/Unknown Date");
+    std::fs::create_dir_all(lib.join("Originals")).unwrap();
+    std::fs::write(&blocked, "not a folder").unwrap();
+    h.app.session.import_defaults.auto_copy = true;
+    h.app.session.import_defaults.auto_missing_date = lightcraft_engine::import::MissingDate::Unknown;
+    second_auto_import_listing(&mut h, &dir);
+    apply_auto_import_listing(&mut h);
+    assert!(h.step_until(T, |h| h.app.import.is_none()));
+    assert!(h.app.ui.toast.take().is_some());
+    let next = |h: &mut Headless| {
+        assert!(h.step_until(T, |h| h.app.tasks.is_running("Auto Import")));
+        apply_auto_import_listing(h);
+    };
+    next(&mut h);
+    assert!(h.app.import.is_some(), "first retry");
+    assert!(h.step_until(T, |h| h.app.import.is_none()));
+    assert!(h.app.ui.toast.is_none(), "no repeated alert for the same failure");
+    std::fs::remove_file(&blocked).unwrap();
+    write_png(&dir.path("watch/new.png"), 6);
+    next(&mut h);
+    assert!(h.app.import.is_none(), "the repeatedly failing arrival waits");
+    next(&mut h);
+    assert!(h.step_until(T, |h| h.app.import.is_none()));
+    assert!(blocked.join("new.png").is_file());
+    assert!(!blocked.join("w.png").exists());
+    h.app.session.import_defaults.auto_folder = None;
+    h.app.session.close_library().unwrap();
+}
+
 /// Auto Import's second listing of `watch/w.png` on its worker thread (the first notes the file's size; the
 /// second, size unchanged, imports it).
 fn second_auto_import_listing(h: &mut Headless, dir: &Scratch) {
@@ -1169,7 +1350,7 @@ fn second_auto_import_listing(h: &mut Headless, dir: &Scratch) {
 /// Apply Auto Import's listing now, before another frame can change what runs.
 fn apply_auto_import_listing(h: &mut Headless) {
     let ctx = h.view.ctx.clone();
-    assert!(crate::tasks::wait_for(&mut h.app, &ctx, "Auto Import", T), "the listing ends");
+    assert!(crate::tasks::wait_for(&mut h.app, &ctx, "Auto Import", crate::headless::test_wait(T)), "the listing ends");
 }
 
 /// An import that starts while Auto Import lists its watched folder: the new photo isn't marked as
@@ -1198,7 +1379,16 @@ fn auto_import_waits_for_a_browse_that_starts_during_its_listing() {
     assert!(h.app.import.is_none(), "no Auto Import for the browse to replace");
     // the browse finds one photo of its own and imports it
     let found = ImportCandidate { path: dir.path("trip/a.png"), ..Default::default() };
-    tx.send(crate::import::ScanEnd::Done(ScanOutput { candidates: vec![found], probes: Default::default() })).unwrap();
+    tx.send(crate::import::ScanEnd::Done(ScanOutput {
+        candidates: vec![found],
+        probes: Default::default(),
+        truncated: false,
+        unreadable: 0,
+        inaccessible: 0,
+        unsupported: 0,
+        listed: Default::default(),
+    }))
+    .unwrap();
     drop(tx);
     assert!(h.step_until(T, |h| h.app.import.is_some()), "the browse starts its import");
     assert!(h.step_until(T, |h| h.app.import.is_none()), "and it ends");
