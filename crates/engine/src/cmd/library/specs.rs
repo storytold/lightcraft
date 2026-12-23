@@ -895,7 +895,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Remove Face Box",
             [],
             None,
-            "{id?, index} — remove one face / pet region (by its position in the photo's regions) from the photo in the catalog; undoable. The XMP sidecar is never rewritten for this, even with auto-write on, so reading the metadata from the file brings the region back",
+            "{id?, index} — remove one face / pet region (by its position in the photo's regions) from the photo; undoable. With auto-write on, the sidecar of each changed original is rewritten (its `mwg-rs:Regions` and `Iptc4xmpExt:PersonInImage`)",
             always,
             |s, p| {
                 let id =
@@ -911,7 +911,6 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 let gone = meta.regions.remove(index);
                 s.commit("Remove Face Box", Op::SetMeta { id, meta: Box::new(meta) })?;
-                s.skip_auto_write = true;
                 Ok(json!({"removed": gone.name}))
             }
         ),
@@ -920,7 +919,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Resize Face Box",
             [],
             None,
-            "{id?, index, rect: {x0, y0, x1, y1}} — set one face / pet region's box in the catalog (normalized in the upright frame, clamped to the photo). Each dimension must be at least 0.5 % unless already smaller, in which case it can stay the same or grow. Undoable. Like photo.removeRegion it never rewrites the XMP sidecar",
+            "{id?, index, rect: {x0, y0, x1, y1}} — set one face / pet region's box (normalized in the upright frame, clamped to the photo). Each dimension must be at least 0.5 % unless already smaller, in which case it can stay the same or grow. Undoable. With auto-write on, the sidecar of each changed original is rewritten (its `mwg-rs:Regions` and `Iptc4xmpExt:PersonInImage`)",
             always,
             |s, p| {
                 const C: &str = "photo.setRegion";
@@ -951,7 +950,6 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 region.rect = lightcraft_geom::Rect { x0, y0, x1, y1 };
                 s.commit("Resize Face Box", Op::SetMeta { id, meta: Box::new(meta) })?;
-                s.skip_auto_write = true;
                 Ok(json!({"rect": {"x0": x0, "y0": y0, "x1": x1, "y1": y1}}))
             }
         ),

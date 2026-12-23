@@ -3,7 +3,8 @@
 //! The detector sees the uncropped photo with the user's orientation and otherwise default develop settings.
 //! Detected boxes and landmarks are returned in normalized coordinates on the EXIF-oriented photo, the same frame
 //! face regions from XMP use. Unless `apply` is false, the boxes become unnamed face regions in one undoable step.
-//! Earlier detections are replaced and regions from XMP or ones you drew or named are preserved. The edit is catalog-only.
+//! Earlier detections are replaced and regions from XMP or ones you drew or named are preserved. Unnamed
+//! detected boxes are LightCraft's bookkeeping and are never written to a sidecar.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -331,7 +332,7 @@ fn detect(s: &mut Session, p: &Value) -> Result<Value> {
     let applied = !ops.is_empty();
     if applied {
         s.commit("Detect Faces", Op::Batch { ops })?;
-        // regions are not written to XMP, so a sidecar must not be rewritten for this
+        // unnamed detected boxes are not written to XMP, so a sidecar must not be rewritten for this
         s.skip_auto_write = true;
     }
     Ok(json!({"detector": LABEL, "applied": applied, "photos": results, "ms": started.elapsed().as_secs_f64() * 1000.0}))

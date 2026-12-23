@@ -309,7 +309,9 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
             s.prepare_dng_save()?;
             prepared = true;
         }
-        let packet = s.sidecar_packet_of(&ph);
+        // face boxes go in by the raw's orientation, read from it for a photo catalogued before it was kept; none go in
+        // when it can't be told
+        let packet = s.sidecar_packet_for(&ph, path);
         // A record of any photo in the library, a deleted one too (restoring it must not leave two photos on one
         // file), or a deleted record of only having browsed it in Local (restoring that one would do the same),
         // other than this photo and its virtual copies, that is on the DNG.
@@ -495,7 +497,11 @@ fn relink_converted_source(
         });
         ops.extend(content_facts_op(copy.id, copy, &info.format, info));
         ops.extend(reload_wb_op(copy, info, &info.meta.camera, false));
-        ops.extend(fuji_recipe_op(copy, &info.meta));
+        let mut meta = copy.meta.clone();
+        let recipe = adopt_fuji_recipe(&mut meta, &info.meta, true);
+        if adopt_orientation(&mut meta, copy, info) || recipe {
+            ops.push(Op::SetMeta { id: copy.id, meta: Box::new(meta) });
+        }
         let lens = converted_lens(copy, info);
         if lens.as_ref() != copy.embedded_lens.as_deref() {
             ops.push(Op::SetEmbeddedLens { id: copy.id, lens: lens.map(Box::new) });
@@ -805,6 +811,7 @@ fn fill_missing_meta_for(
     }
     if refresh_recipe {
         adopt_fuji_recipe(&mut m, src, generated_dng);
+        adopt_orientation(&mut m, ph, info);
     }
     let mut ops = Vec::new();
     if m != before {
@@ -816,19 +823,31 @@ fn fill_missing_meta_for(
     ops
 }
 
-/// `SetMeta` that stores the probe's film recipe on `ph`, or nothing when the photo already has it.
-/// The DNG a conversion just wrote has no MakerNote: it never replaces the raw's recipe with an absence.
-fn fuji_recipe_op(ph: &lightcraft_catalog::Photo, fresh: &lightcraft_catalog::Meta) -> Option<Op> {
-    let mut meta = ph.meta.clone();
-    adopt_fuji_recipe(&mut meta, fresh, true).then(|| Op::SetMeta { id: ph.id, meta: Box::new(meta) })
+/// Keep the orientation of the file `ph` now has (`info`, a fresh probe) when it is another file than the one
+/// catalogued: its face boxes are written in the frame that file is stored in (`Meta::file_orientation`). Returns
+/// whether `meta` changed.
+pub(crate) fn adopt_orientation(meta: &mut lightcraft_catalog::Meta, ph: &lightcraft_catalog::Photo, info: &crate::media::ProbeInfo) -> bool {
+    // (the same bytes read by another version of a decoder are stored the same way up)
+    let same_bytes = info.content_hash.is_some() && info.content_hash.as_deref() == super::missing::stored_hash(ph);
+    if same_bytes || !file_changed(ph, info) || meta.file_orientation == info.upright_by {
+        return false;
+    }
+    meta.file_orientation = info.upright_by;
+    true
 }
 
-/// Drop a stored film recipe. The photo now points at a file that was not confirmed to be the same
-/// bytes, and there is no probe of it. The Info panel may read that file. Nothing when the photo
-/// had no recipe and had not been checked.
-pub(crate) fn forget_fuji_recipe_op(ph: &lightcraft_catalog::Photo) -> Option<Op> {
+/// Drop what is stored of the photo's file ([`forget_file_facts`]). The photo now points at a file that was not
+/// confirmed to be the same bytes, and there is no probe of it. Nothing when there was nothing to drop.
+pub(crate) fn forget_file_facts_op(ph: &lightcraft_catalog::Photo) -> Option<Op> {
     let mut meta = ph.meta.clone();
-    forget_fuji_recipe(&mut meta).then(|| Op::SetMeta { id: ph.id, meta: Box::new(meta) })
+    forget_file_facts(&mut meta).then(|| Op::SetMeta { id: ph.id, meta: Box::new(meta) })
+}
+
+/// Drop a stored film recipe (the Info panel may read the file for it) and the file's orientation (a sidecar save with
+/// face boxes to write reads it) from `meta`; returns whether it changed.
+pub(crate) fn forget_file_facts(meta: &mut lightcraft_catalog::Meta) -> bool {
+    let turned = meta.file_orientation.take().is_some();
+    forget_fuji_recipe(meta) || turned
 }
 
 /// Drop a stored film recipe from `meta`; returns whether it changed.
@@ -990,7 +1009,8 @@ pub(crate) fn reload_ops(
             let mut meta = c.meta.clone();
             let shutter = repair_legacy_shutter(&mut meta, &info.meta);
             let recipe = adopt_fuji_recipe(&mut meta, &info.meta, generated);
-            (shutter || recipe).then(|| Op::SetMeta { id: c.id, meta: Box::new(meta) }).into_iter().collect()
+            let turned = adopt_orientation(&mut meta, c, info);
+            (shutter || recipe || turned).then(|| Op::SetMeta { id: c.id, meta: Box::new(meta) }).into_iter().collect()
         };
         let camera = metadata
             .iter()

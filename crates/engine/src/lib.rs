@@ -241,9 +241,9 @@ impl CheckedDngRedo {
                         Op::SetMeta { id: target, meta } if *target == *id => Some(meta),
                         _ => None,
                     }) {
-                        cmd::convert::forget_fuji_recipe(meta);
+                        cmd::convert::forget_file_facts(meta);
                     } else if let Some(photo) = session.catalog.photo(*id) {
-                        ops.extend(cmd::convert::forget_fuji_recipe_op(photo));
+                        ops.extend(cmd::convert::forget_file_facts_op(photo));
                     }
                 }
                 proof.after = *stamp;
@@ -632,9 +632,12 @@ pub struct Session {
     pub(crate) auto_wb_memo_denoise: u64,
     /// The order of Reload from Disk runs, so an older one finishing late is dropped ([`cmd::reload`]).
     pub(crate) reload_tickets: cmd::reload::Tickets,
-    /// Photos whose automatic XMP sidecar write failed (their folder offline, read-only or full), written again by
-    /// [`Session::retry_unsaved_sidecars`] once their file is reachable.
+    /// Photos whose automatic XMP sidecar write failed (their folder offline, read-only or full), or left out their
+    /// face regions ([`sidecar::SidecarSaved::faces_left`]), written again by [`Session::retry_unsaved_sidecars`] once
+    /// their file is reachable.
     pub(crate) unsaved_sidecars: std::collections::BTreeSet<PhotoId>,
+    /// Photos as they were before the op just applied set their metadata, for [`Session::settle_regions`].
+    regions_to_settle: Vec<Arc<lightcraft_catalog::Photo>>,
     /// AI denoise: the model in use, the photos that have their picture and the work in progress.
     pub(crate) denoise: denoise::State,
     /// AI Defringe: the installed model, the corrections in memory and the one being made.
@@ -917,6 +920,7 @@ impl Session {
             auto_wb_memo_denoise: 0,
             reload_tickets: Default::default(),
             unsaved_sidecars: Default::default(),
+            regions_to_settle: Default::default(),
             denoise: Default::default(),
             aidefringe: Default::default(),
             face_models_dir: None,
@@ -1333,6 +1337,7 @@ impl Session {
         self.follow_edit_in_interaction(if failure.is_some() { &inv } else { &fwd });
         let album_selection = if failure.is_none() { self.follow_album_change(album_order, None) } else { None };
         self.pending_log.push(fwd);
+        self.settle_regions();
         self.undo.push(UndoEntry {
             label: label.to_string(),
             op: inv,
@@ -1385,6 +1390,18 @@ impl Session {
         }
     }
 
+    /// Keep the photo as it is before `op` changes its regions, for [`Session::settle_regions`].
+    fn track_regions(&self, op: &Op, before: &mut Vec<Arc<lightcraft_catalog::Photo>>) {
+        if let Op::SetMeta { id, meta } = op
+            && let Some(photo) = self.catalog.photo(*id)
+            && (photo.meta.regions != meta.regions
+                || photo.meta.regions_before_edit != meta.regions_before_edit
+                || photo.meta.regions_in_sidecar != meta.regions_in_sidecar)
+        {
+            before.push(photo.clone());
+        }
+    }
+
     /// Apply `op` with `apply` (the catalog's way in for a new edit or for bringing back what
     /// was), then forget what the session cached of the photos it replaced.
     fn apply_through(
@@ -1411,9 +1428,11 @@ impl Session {
         let mut requeue_faces = false;
         // whether a photo's detector-made regions are replaced by different ones (they are not compared again after the apply)
         let mut detector_regions_changed = Vec::new();
+        let mut before_regions = Vec::new();
         let mut pending = vec![&op];
         while let Some(op) = pending.pop() {
             self.track_cleanup_ownership(op, &mut ownership);
+            self.track_regions(op, &mut before_regions);
             // A rename keeps the content hash but invalidates a queued decoder's path.
             #[cfg(not(target_arch = "wasm32"))]
             if let Op::SetFile { id, .. } | Op::Relink { id, .. } | Op::SetDeleted { id, .. } | Op::SetLocal { id, .. } | Op::RemovePhoto { id } = op
@@ -1532,6 +1551,7 @@ impl Session {
         if requeue_faces {
             self.faces.requeue_reserve();
         }
+        self.regions_to_settle.append(&mut before_regions);
         for id in detector_regions_changed {
             *self.detector_region_edits.entry(id).or_default() += 1;
         }
@@ -1623,6 +1643,7 @@ impl Session {
         // A batch only partly taken back changed the catalog all the same.
         self.remember_committed_develop(changed);
         self.pending_log.push(fwd);
+        self.settle_regions();
         applied.map(|_| ())
     }
 
@@ -1865,6 +1886,7 @@ impl Session {
             Some(at) => self.pending_log.truncate(at),
             None => self.pending_log.push(e.op),
         }
+        self.settle_regions();
         // The step is gone, so what it displaced comes back (popping it made room for the oldest step).
         if let Some(oldest) = before.oldest {
             self.undo.insert(0, oldest);
@@ -1932,6 +1954,7 @@ impl Session {
         self.reconcile_view();
         self.forget_stale_subject_requests();
         self.pending_log.push(e.op);
+        self.settle_regions();
         self.redo.push(UndoEntry {
             label: e.label.clone(),
             op: redo,
@@ -2061,6 +2084,7 @@ impl Session {
         self.reconcile_view();
         self.forget_stale_subject_requests();
         self.pending_log.push(e.op);
+        self.settle_regions();
         self.undo.push(UndoEntry {
             label: e.label.clone(),
             op: undo,

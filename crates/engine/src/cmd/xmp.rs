@@ -1,6 +1,5 @@
 //! XMP sidecar commands: save/read metadata to/from files, sidecar preferences.
 
-use lightcraft_catalog::Op;
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, cmd, has_selection};
@@ -12,6 +11,7 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     let mut merged = Vec::new();
     let mut backups = Vec::new();
     let mut failed = Vec::new();
+    let mut faces_not_written = Vec::new();
     let ids = s.targets(p)?;
     let owners = crate::sidecar::StemOwners::among(&s.catalog, &ids);
     for id in ids {
@@ -21,6 +21,7 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
                 if r.merged {
                     merged.push(path.clone());
                 }
+                faces_not_written.extend(r.faces_not_written(id));
                 if let Some(b) = r.backup {
                     backups.push(json!({"path": path, "backup": b.display().to_string()}));
                 }
@@ -29,7 +30,7 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
             Err(e) => failed.push(json!({"id": id.0, "error": e.to_string()})),
         }
     }
-    Ok(json!({"written": written, "merged": merged, "backups": backups, "failed": failed}))
+    Ok(json!({"written": written, "merged": merged, "backups": backups, "failed": failed, "facesNotWritten": faces_not_written}))
 }
 
 fn read(s: &mut Session, p: &Value) -> Result<Value> {
@@ -49,7 +50,7 @@ fn read(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     if !ops.is_empty() {
-        s.commit_keeping_wb("Read Metadata from File", Op::Batch { ops })?;
+        s.commit_sidecar_read("Read Metadata from File", ops)?;
         // Don't auto-write the sidecars just read: that would add our `lc:settings` to one that had
         // only another app's `crs:` settings, and later reads prefer `lc:settings`, so that app's
         // next edits would be ignored (issue #934). The next edit, or Save Metadata, writes them.
@@ -107,7 +108,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Save Metadata to File",
                 ["Photo", "Metadata"],
                 Some("Cmd+S"),
-                "{ids?} — writes each photo's XMP sidecar (metadata + develop settings) next to the original, merged into an existing one (other apps' data kept; an unreadable one is backed up first) → {written: [path], merged: [path], backups: [{path, backup}], failed}",
+                "{ids?} — writes each photo's XMP sidecar (metadata + develop settings) next to the original, merged into an existing one (other apps' data kept; an unreadable one is backed up first) → {written: [path], merged: [path], backups: [{path, backup}], failed, facesNotWritten: [{id, path, error}] (written without the photo's face regions and names, for the reason given; the sidecar's are kept)}",
                 has_selection,
                 save
             )

@@ -487,6 +487,11 @@ pub struct ProbeInfo {
     /// The file's Exif orientation, when it states one: how its stored pixels turn upright (`width` and `height` are
     /// the upright size).
     pub orientation: Option<lightcraft_geom::Orientation>,
+    /// The orientation `width` × `height` were turned upright by, the one the photo is shown by: a raw decoder's, or
+    /// an image header's Exif (an orientation only XMP states turns neither the pixels nor the size). `None` when the
+    /// size came from something else (a raw described from its embedded preview). The catalog keeps it
+    /// (`Meta::file_orientation`): face boxes are written and read back by it.
+    pub upright_by: Option<lightcraft_geom::Orientation>,
     /// The part of [`ProbeInfo::orientation`] the photo is shown by: the file's Exif orientation (a raw's decoder),
     /// without one only the file's XMP states. Face boxes read as drawn on the stored photo
     /// ([`lightcraft_meta::RegionFrame::Stored`]) turn by this alone.

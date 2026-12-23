@@ -228,7 +228,8 @@ pub struct Meta {
     pub film_lens: String,
     pub keywords: Vec<String>,
     /// Face/pet/focus regions read from XMP (MWG-RS), on the upright (EXIF-oriented) photo.
-    /// Removing or resizing one edits the catalog only; LightCraft never writes regions to XMP.
+    /// Written to the photo's sidecar when one is saved (`lightcraft_engine::sidecar`), the detector's unnamed boxes
+    /// excepted.
     /// Left out of the catalog JSON when empty (most photos), so older catalogs read unchanged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub regions: Vec<lightcraft_meta::Region>,
@@ -237,6 +238,27 @@ pub struct Meta {
     /// written to XMP. Left out of the catalog JSON when unknown, so older catalogs read unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus: Option<lightcraft_meta::FocusPoint>,
+    /// The photo file's own orientation, as the import read it (`ProbeInfo::upright_by`, the one that made `width` ×
+    /// `height` upright and the photo is shown by): how its stored pixels turn upright. A sidecar save writes face regions in the stored frame by
+    /// it (`lightcraft_engine::sidecar`) without reading the file. `None` for a file that states none, and for a photo
+    /// catalogued before it was kept until Read Metadata from File reads it. Left out of the catalog JSON when unknown,
+    /// so older catalogs read unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_orientation: Option<lightcraft_meta::Orientation>,
+    /// The regions a sidecar would have been written with before the first edit of them here that the photo's sidecar
+    /// doesn't have yet. A save tells by it which of the file's regions were changed or removed here, and which
+    /// another application added (`lightcraft_engine::sidecar`). `None` when none were edited here since the sidecar
+    /// was last read or written. Kept by the engine (`Session::settle_regions`), not by an edit, and not undone with one.
+    /// Left out of the catalog JSON when there is none; a build that doesn't know it drops it, and a save then keeps
+    /// the file's regions it can't account for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regions_before_edit: Option<Vec<lightcraft_meta::Region>>,
+    /// Whether the regions the photo had when its sidecar was last read or written were in the sidecar's list then. One
+    /// of them that is missing from it now was removed by another application, and a save doesn't put it back. Kept by
+    /// the engine, as `regions_before_edit` is. Left out of the catalog JSON when false: a region the file lacks may
+    /// then be one it was never given (a library from before sidecars had regions), and a save writes it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub regions_in_sidecar: bool,
     /// In-camera Fujifilm film settings, learned when the file was imported or reloaded.
     /// Not written to XMP. Left out of the catalog JSON when the file had none, so older
     /// catalogs read unchanged.

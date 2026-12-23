@@ -114,6 +114,9 @@ pub struct SyncInput {
     luts: Arc<[crate::cmd::lut_profiles::LutProfile]>,
     /// [`Session::detector_region_edits`] of the folder's photos when the scan began.
     detector_edits: HashMap<PhotoId, u64>,
+    /// The photos with an automatic sidecar write waiting ([`Session::unsaved_sidecars`]): the library is ahead of their
+    /// sidecars, so those aren't offered as news.
+    waiting: std::collections::BTreeSet<PhotoId>,
 }
 
 /// What changed in a folder since it came into the library.
@@ -234,7 +237,18 @@ impl SyncInput {
         let labels = scan.library();
         let detector_edits = ids.iter().filter_map(|id| s.detector_region_edits.get(id).map(|n| (*id, *n))).collect();
         let luts = s.lut_profiles.clone().into();
-        Ok(SyncInput { folder: path.to_string(), scan, ids, naming: s.xmp.naming, region_frame: s.xmp.region_frame, labels, luts, detector_edits })
+        let waiting = s.unsaved_sidecars.clone();
+        Ok(SyncInput {
+            folder: path.to_string(),
+            scan,
+            ids,
+            naming: s.xmp.naming,
+            region_frame: s.xmp.region_frame,
+            labels,
+            luts,
+            detector_edits,
+            waiting,
+        })
     }
 }
 
@@ -250,7 +264,7 @@ pub fn scan_with(input: SyncInput, progress: &SyncProgress) -> FolderChanges {
 
 /// Like [`scan_with`], with an explicit choice of checks for known photos.
 pub fn scan_with_mode(input: SyncInput, progress: &SyncProgress, mode: SyncMode) -> FolderChanges {
-    let SyncInput { folder, scan, ids, naming, region_frame, labels, luts, detector_edits } = input;
+    let SyncInput { folder, scan, ids, naming, region_frame, labels, luts, detector_edits, waiting } = input;
     let seen: Vec<Arc<Photo>> = ids.iter().filter_map(|id| labels.photo(*id)).map(Arc::clone).collect();
     if !cfg!(target_arch = "wasm32") && !Path::new(&folder).is_dir() {
         progress.listed.store(true, std::sync::atomic::Ordering::Release);
@@ -268,7 +282,7 @@ pub fn scan_with_mode(input: SyncInput, progress: &SyncProgress, mode: SyncMode)
     // (how many photos there are to check is known before the walk; while the walk runs, the
     // folders and files it listed tell how far it is)
     progress.to_check.store(photos.len(), std::sync::atomic::Ordering::Relaxed);
-    let mut listing = Listing { mode, ..Default::default() };
+    let mut listing = Listing { mode, waiting, ..Default::default() };
     let known = (mode == SyncMode::Fast).then(|| seen.iter().filter_map(|p| p.library_file().map(Path::new)).collect());
     let (files, _) = crate::import::expand_noting(
         std::slice::from_ref(&folder),
@@ -359,6 +373,9 @@ fn same_for_sync(a: &Arc<Photo>, b: &Arc<Photo>) -> bool {
     let meta = |p: &Photo| {
         let mut meta = p.meta.clone();
         meta.regions.retain(|r| !crate::cmd::face_detect::detector_made(r));
+        // (bookkeeping a save clears)
+        meta.regions_before_edit = None;
+        meta.regions_in_sidecar = false;
         meta
     };
     (&a.source, a.deleted, a.local, a.copy_of, &a.content_hash, a.file_size, a.rating, a.flag, a.label, &a.captured, &a.edited, &a.develop)
@@ -462,6 +479,8 @@ enum Check {
 pub(crate) struct Listing {
     mode: SyncMode,
     folders: HashMap<PathBuf, Listed>,
+    /// [`SyncInput::waiting`].
+    waiting: std::collections::BTreeSet<PhotoId>,
     /// How often the disk was asked after all (for the tests, and the log).
     pub(crate) asked: std::sync::atomic::AtomicUsize,
 }
@@ -600,7 +619,7 @@ fn check_photo(p: &Photo, naming: SidecarLookup, library: Library<'_>, listing: 
     let file = Path::new(path);
     if !listing.or_ask(listing.exists(file), || file.exists()) {
         Check::Missing
-    } else if p.copy_of.is_some() {
+    } else if p.copy_of.is_some() || listing.waiting.contains(&p.id) {
         Check::Nothing
     } else if listing.mode == SyncMode::Fast {
         // Unlike the original, a sidecar absent from an incomplete listing
@@ -732,7 +751,7 @@ fn sidecar_has_news((labels, luts): Library<'_>, p: &Photo, naming: SidecarLooku
     }
     let Ok(text) = std::fs::read_to_string(&file) else { return false };
     let Ok(sc) = crate::sidecar::parse_sidecar_with(&text, crate::crs::Target::for_photo(p), naming.region_frame) else { return false };
-    let sc = sc.with_file_orientation(path).resolve_label(labels);
+    let sc = sc.with_orientation_known(p.meta.file_orientation, path).resolve_label(labels);
     let mut q = p.clone();
     // (read as Read Metadata from File reads it: the same profiles, the same camera rule; else a sidecar the read
     // changes nothing from would be news at every synchronize)
@@ -769,8 +788,8 @@ pub struct SyncWork {
     import: Option<(crate::import::ImportJob, Vec<String>)>,
     moved: Vec<FolderMoved>,
     missing: Vec<FolderPhoto>,
-    /// (photo, its file, how its sidecar is named)
-    sidecars: Vec<(PhotoId, String, SidecarLookup, crate::crs::Target)>,
+    /// (photo, its file, how its sidecar is named, the orientation the catalog keeps for the file)
+    sidecars: Vec<(PhotoId, String, SidecarLookup, crate::crs::Target, Option<lightcraft_geom::Orientation>)>,
 }
 
 /// The catalog half of a synchronize (see [`SyncJob`]).
@@ -827,7 +846,7 @@ impl SyncJob {
                 .zip(namings)
                 .filter_map(|(m, naming)| {
                     let p = s.catalog.photo(PhotoId(m.id))?;
-                    Some((p.id, m.path, naming, crate::crs::Target::for_photo(p)))
+                    Some((p.id, m.path, naming, crate::crs::Target::for_photo(p), p.meta.file_orientation))
                 })
                 .collect()
         } else {
@@ -904,11 +923,11 @@ impl SyncWork {
             return;
         }
         let mut read = Vec::with_capacity(sidecars.len());
-        for (id, path, naming, target) in sidecars {
+        for (id, path, naming, target, known) in sidecars {
             if cancel.load(Relaxed) {
                 break;
             }
-            read.push((id, path.clone(), read_sidecar(&path, naming, target)));
+            read.push((id, path.clone(), read_sidecar(&path, naming, target, known)));
             step(1);
         }
         if !read.is_empty() {
@@ -918,7 +937,12 @@ impl SyncWork {
 }
 
 /// Read and parse photo file `path`'s XMP sidecar file.
-fn read_sidecar(path: &str, naming: SidecarLookup, target: crate::crs::Target) -> std::result::Result<crate::sidecar::SidecarData, String> {
+fn read_sidecar(
+    path: &str,
+    naming: SidecarLookup,
+    target: crate::crs::Target,
+    known: Option<lightcraft_geom::Orientation>,
+) -> std::result::Result<crate::sidecar::SidecarData, String> {
     let file = naming.find(path).ok_or_else(|| "no XMP sidecar".to_string())?;
     let len = std::fs::metadata(&file).map_err(|e| format!("{}: {e}", file.display()))?.len();
     if len > MAX_SIDECAR_BYTES {
@@ -926,7 +950,7 @@ fn read_sidecar(path: &str, naming: SidecarLookup, target: crate::crs::Target) -
     }
     let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
     crate::sidecar::parse_sidecar_with(&text, target, naming.region_frame)
-        .map(|sc| sc.with_file_orientation(path))
+        .map(|sc| sc.with_orientation_known(known, path))
         .map_err(|e| format!("{}: {e}", file.display()))
 }
 
@@ -999,7 +1023,7 @@ impl SyncCommit {
                 }
                 let n = ops.len();
                 if n > 0 {
-                    match s.commit_keeping_wb("Read Metadata from File", Op::Batch { ops }) {
+                    match s.commit_sidecar_read("Read Metadata from File", ops) {
                         Ok(()) => {
                             for id in noted {
                                 s.note_kept_own_profile(id);

@@ -202,6 +202,9 @@ pub struct SidecarData {
     /// ([`XmpPrefs::region_frame`]): then they turn with the orientation whether or not a size is stated.
     pub stored_regions: bool,
     pub orientation: Option<lightcraft_meta::Orientation>,
+    /// The photo file's own orientation, read from the file for a photo whose catalog doesn't know it yet (one
+    /// catalogued before it was kept; see [`Session::read_sidecar_op`]): [`merge_into`] keeps it.
+    pub file_orientation: Option<lightcraft_meta::Orientation>,
     /// Capture time (ISO 8601) from `exif:DateTimeOriginal`, `photoshop:DateCreated` or
     /// `xmp:CreateDate` (first found). Used only when the file itself has no capture time.
     pub captured: Option<String>,
@@ -454,20 +457,48 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profi
     if let Some(k) = &sc.keywords {
         m.keywords = k.clone();
     }
+    if sc.file_orientation.is_some() {
+        m.file_orientation = sc.file_orientation;
+    }
     if let Some(r) = &sc.regions {
-        m.regions = r.clone();
-        // (the photo's size is the upright one)
-        if let Some(o) = sc.orientation {
-            let stored = if o.swaps_axes() { (p.height, p.width) } else { (p.width, p.height) };
-            let frame = if sc.stored_regions { lightcraft_meta::RegionFrame::Stored } else { lightcraft_meta::RegionFrame::Detect };
-            lightcraft_meta::upright_regions(&mut m.regions, frame, sc.regions_drawn_on, o, Some(stored));
-        }
+        // the detector's unnamed boxes are never written to the file (`file_regions`): reading it keeps them
+        let detected: Vec<lightcraft_meta::Region> =
+            m.regions.iter().filter(|r| r.name.as_deref().is_none_or(|n| n.trim().is_empty()) && is_detected(r)).cloned().collect();
+        m.regions = upright(r.clone(), sc, (p.width, p.height));
+        // …except one on a face the file has a box for (named in another library, say): the file's box stands for it
+        let overlaps = |a: &lightcraft_meta::Rect, b: &lightcraft_meta::Rect| overlap(a, b) >= SAME_PLACE;
+        let kept: Vec<lightcraft_meta::Region> = detected
+            .into_iter()
+            .filter(|d| !m.regions.iter().any(|f| f.kind == lightcraft_meta::RegionKind::Face && overlaps(&d.rect, &f.rect)))
+            .collect();
+        m.regions.extend(kept);
     }
     let merged = merge_develop(p, sc, luts, now);
     // the profile the photo has once another app's sidecar (no develop settings of ours) is read: its first save
     // beside that sidecar's profile reference keeps the reference while the photo still has it ([`ProfileAtSave`])
     p.sidecar_read_profile = (!matches!(sc.develop, Some(DevelopPatch::Full(_)))).then(|| p.develop.profile.id.clone());
     merged
+}
+
+/// `regions`, read from the packet `sc` of a photo of upright size `width` × `height`, on the upright photo.
+fn upright(mut regions: Vec<lightcraft_meta::Region>, sc: &SidecarData, (width, height): (u32, u32)) -> Vec<lightcraft_meta::Region> {
+    if let Some(o) = sc.orientation {
+        let stored = if o.swaps_axes() { (height, width) } else { (width, height) };
+        let frame = if sc.stored_regions { lightcraft_meta::RegionFrame::Stored } else { lightcraft_meta::RegionFrame::Detect };
+        lightcraft_meta::upright_regions(&mut regions, frame, sc.regions_drawn_on, o, Some(stored));
+    }
+    regions
+}
+
+/// Two boxes are on the same face when their [`overlap`] is at least this: what they share is at least half of what
+/// either covers.
+const SAME_PLACE: f64 = 0.5;
+
+/// The intersection over union of two boxes, 0 to 1.
+fn overlap(a: &lightcraft_meta::Rect, b: &lightcraft_meta::Rect) -> f64 {
+    let common = a.intersect(b).area();
+    let all = a.area() + b.area() - common;
+    if all > 0.0 { common / all } else { 0.0 }
 }
 
 /// The develop half of [`merge_into`].
@@ -699,18 +730,50 @@ impl SidecarData {
     /// Take the orientation of the photo file at `original` (LightCraft shows the photo turned by it, and the packet
     /// may not repeat it) when the regions need it: they were drawn on a stated size ([`SidecarData::regions_drawn_on`])
     /// or are read as drawn on the photo as stored ([`SidecarData::stored_regions`]). Only then is the file read
-    /// ([`file_orientation`]).
+    /// ([`file_orientation_in`]).
     pub fn with_file_orientation(self, original: &str) -> Self {
+        self.with_orientation_known(None, original)
+    }
+
+    /// [`SidecarData::with_file_orientation`], taking the orientation the catalog keeps for the photo
+    /// (`Meta::file_orientation`, the import's) when it says how the photo was turned, so the file isn't read for it.
+    pub fn with_orientation_known(self, known: Option<lightcraft_meta::Orientation>, original: &str) -> Self {
         if self.regions_drawn_on.is_none() && !self.stored_regions {
             return self;
         }
+        if known.is_some_and(|o| o != lightcraft_meta::Orientation::Normal) {
+            return SidecarData { orientation: known, ..self };
+        }
         // Read as drawn on the photo as stored, the boxes turn only by an orientation the photo is shown by: the
         // file's Exif (a raw's decoder), not one only an XMP packet states, and normal when it states none.
+        let stated = file_orientation_in(original, false);
         if self.stored_regions {
-            return SidecarData { orientation: file_orientation_in(original, false), ..self };
+            return SidecarData { orientation: stated, ..self };
         }
-        SidecarData { orientation: file_orientation(original).or(self.orientation), ..self }
+        // (as the import: what its size was turned by, else what its metadata states)
+        let kept = || known.or_else(|| upright_orientation(original, crate::read_file::MAX_MEDIA_BYTES).kept).or_else(|| file_orientation(original));
+        SidecarData { orientation: regions_orientation(None, stated, kept).or(self.orientation), ..self }
     }
+}
+
+/// The orientation face boxes drawn on a stated size are read by, the same on import, by Read Metadata from File and by
+/// Synchronize Folder: the one the photo's size was made upright by (`upright_by`) when that is a turn, else the one the
+/// file's Exif states (a HEIF's header says "normal" whatever its Exif says, its decoder having turned the pixels), else
+/// `other`.
+pub(crate) fn regions_orientation(
+    upright_by: Option<lightcraft_meta::Orientation>,
+    stated: Option<lightcraft_meta::Orientation>,
+    other: impl FnOnce() -> Option<lightcraft_meta::Orientation>,
+) -> Option<lightcraft_meta::Orientation> {
+    upright_by.filter(|o| *o != lightcraft_meta::Orientation::Normal).or(stated).or_else(other)
+}
+
+/// The orientations of the photo file at `path` by the import's rules ([`crate::files::orientations_of_file`]): a raw
+/// is read whole, up to `max` bytes (none past that, and then none are known); another image only where its
+/// orientation is. Nothing but its orientation is worked out.
+/// For a photo whose [`lightcraft_catalog::Meta::file_orientation`] isn't known.
+fn upright_orientation(path: &str, max: u64) -> crate::files::Orientations {
+    crate::files::orientations_of_file(path, max)
 }
 
 /// The orientation the photo file at `path` states, matching what the import stores on [`crate::media::ProbeInfo`]:
@@ -737,9 +800,7 @@ fn file_orientation_in(path: &str, xmp: bool) -> Option<lightcraft_meta::Orienta
             head
         } else {
             file.rewind().ok()?;
-            let mut all = Vec::new();
-            file.read_to_end(&mut all).ok()?;
-            all
+            crate::read_file::read_open(file, crate::read_file::MAX_MEDIA_BYTES).ok()?
         };
         return match lightcraft_raw::probe_info(&bytes) {
             Ok(raw) => Some(raw.orientation),
@@ -992,6 +1053,16 @@ const ORIENTATION_SPAN: u64 = 1 << 20;
 /// The sidecar packet for a photo; the colour label is written by its name in `cat` (custom
 /// label names included, as other editors do).
 pub fn sidecar_packet(p: &Photo, cat: &lightcraft_catalog::Catalog) -> String {
+    // the regions go into the photo's own sidecar only: an export's packet describes the picture as exported, which a
+    // crop or a resize leaves the boxes no longer fit
+    // the file's own orientation, as the catalog keeps it, decides how the boxes are written (`with_regions`); this never
+    // reads the photo file (for a raw that would be the whole file). A save reads it only for a photo catalogued before
+    // the orientation was kept ([`with_writing_orientation`])
+    with_regions(packet_without_regions(p, cat), p, p.meta.file_orientation)
+}
+
+/// [`sidecar_packet`] without the photo's face regions and names.
+fn packet_without_regions(p: &Photo, cat: &lightcraft_catalog::Catalog) -> String {
     sidecar_packet_with(p, cat, false, None, crate::export::MetadataPolicy::All)
 }
 
@@ -1066,6 +1137,726 @@ pub fn sidecar_packet_with(
     lightcraft_meta::write_xmp_lc(&meta, &lc)
 }
 
+/// The regions a sidecar carries: every region of the photo except the unnamed faces LightCraft's own detector
+/// found (its bookkeeping, marked `Detected by …`), which are not worth a file write until someone names them.
+fn file_regions(p: &Photo) -> Vec<&lightcraft_meta::Region> {
+    let named = |r: &lightcraft_meta::Region| r.name.as_deref().is_some_and(|n| !n.trim().is_empty());
+    p.meta.regions.iter().filter(|r| (named(r) || !is_detected(r)) && writable_rect(r.rect).is_some()).collect()
+}
+
+/// One of the detector's boxes (`Detected by …`; see [`crate::cmd::face_detect::MARK`]).
+fn is_detected(r: &lightcraft_meta::Region) -> bool {
+    r.description.as_deref().is_some_and(|d| d.starts_with(crate::cmd::face_detect::MARK))
+}
+
+/// A box as it is written: each coordinate clipped to the photo (an infinite one becomes its edge), kept only if it
+/// still has an area as written. One with none left (empty, entirely off the photo, narrower than the six decimals
+/// it is written with, a coordinate that isn't a number) is never written, nor is its name, and a photo with only such
+/// boxes has none to write.
+fn writable_rect(r: lightcraft_meta::Rect) -> Option<(f64, f64, f64, f64)> {
+    let (x0, y0) = (r.x0.clamp(0.0, 1.0), r.y0.clamp(0.0, 1.0));
+    let (x1, y1) = (r.x1.clamp(0.0, 1.0), r.y1.clamp(0.0, 1.0));
+    // (`clamp` keeps NaN, which fails these comparisons)
+    (x1 - x0 >= SMALLEST_WRITTEN && y1 - y0 >= SMALLEST_WRITTEN).then_some((x0, y0, x1, y1))
+}
+
+/// The smallest width or height a box is written with: `stArea:w`/`h` have six decimals, and a smaller size would be
+/// written as 0, which a reader drops.
+const SMALLEST_WRITTEN: f64 = 1e-6;
+
+/// The packets a save of a photo's sidecar chooses from ([`fit_to_old`]).
+#[derive(Clone)]
+struct Fresh {
+    /// The photo's packet ([`sidecar_packet`]).
+    packet: String,
+    /// The same with its face boxes on the upright photo, when `packet` has them in the frame the file is stored in
+    /// with no rotation (Exif 5, 7): only the list's `AppliedToDimensions` tells that frame, so a save that has to
+    /// leave the size out, or keeps an entry whose `mwg-rs:Rotation` makes readers ignore the size, writes this one.
+    upright: Option<String>,
+    /// `packet` leaves the photo's face boxes and names out because the frame to write them in can't be told: the
+    /// file's region list and `Iptc4xmpExt:PersonInImage` stay as they are.
+    keep_faces: bool,
+    /// What the file's entries hold besides what LightCraft writes ([`other_fields`]), for each region of `packet`, in
+    /// order (nothing for one the file doesn't have).
+    others: Vec<String>,
+}
+
+impl Fresh {
+    /// Each packet with `look` as its profile reference ([`with_look`]).
+    fn with_look(self, look: Option<&Value>) -> Self {
+        Fresh { packet: with_look(self.packet, look), upright: self.upright.map(|u| with_look(u, look)), ..self }
+    }
+}
+
+impl From<String> for Fresh {
+    fn from(packet: String) -> Self {
+        Fresh { packet, upright: None, keep_faces: false, others: Vec::new() }
+    }
+}
+
+/// [`Fresh`] for a save of `p`'s sidecar.
+fn sidecar_packets(p: &Photo, cat: &lightcraft_catalog::Catalog) -> Fresh {
+    let upright = unrotated_stored_frame(p, p.meta.file_orientation)
+        .then(|| with_regions(packet_without_regions(p, cat), p, None))
+        .filter(|_| !file_regions(p).is_empty());
+    Fresh { packet: sidecar_packet(p, cat), upright, keep_faces: false, others: Vec::new() }
+}
+
+/// `p` with the orientation its face boxes are written by ([`with_regions`]): the catalog's
+/// ([`lightcraft_catalog::Meta::file_orientation`]), else, for a photo catalogued before it was kept that has boxes to
+/// write, its file's at `original`, as Read Metadata from File reads them back (the import's rule: a raw is read whole,
+/// within the media limit; another image only where its orientation is). `None` when it has boxes to write and the
+/// orientation can't be told: an upright box would land elsewhere in an application that places boxes on the photo as
+/// stored, so none is written.
+pub(crate) fn with_writing_orientation<'a>(p: &'a Photo, original: &str) -> Option<std::borrow::Cow<'a, Photo>> {
+    if p.meta.file_orientation.is_some() || file_regions(p).is_empty() {
+        return Some(std::borrow::Cow::Borrowed(p));
+    }
+    let probe = upright_orientation(original, crate::read_file::MAX_MEDIA_BYTES);
+    let o = probe.kept.or(probe.read_by)?;
+    let mut q = p.clone();
+    q.meta.file_orientation = Some(o);
+    Some(std::borrow::Cow::Owned(q))
+}
+
+/// A region's name, lower-cased, `None` for one without.
+fn name_key(r: &lightcraft_meta::Region) -> Option<String> {
+    r.name.as_deref().map(|n| n.trim().to_lowercase()).filter(|n| !n.is_empty())
+}
+
+/// For each region of `file`, the one of `known` that is the same face (or pet…): of its kind and on the same place
+/// ([`SAME_PLACE`]), else, among those left over, of its kind and with its name (a box moved). Each is used once.
+fn paired(file: &[lightcraft_meta::Region], known: &[lightcraft_meta::Region]) -> Vec<Option<usize>> {
+    let mut free = vec![true; known.len()];
+    let mut pairs = vec![None; file.len()];
+    for by_place in [true, false] {
+        for (f, pair) in file.iter().zip(&mut pairs).filter(|(_, pair)| pair.is_none()) {
+            let candidates = known.iter().enumerate().filter(|(j, k)| k.kind == f.kind && free.get(*j) == Some(&true));
+            *pair = if by_place {
+                candidates
+                    .map(|(j, k)| (j, overlap(&f.rect, &k.rect)))
+                    .filter(|(_, o)| *o >= SAME_PLACE)
+                    .max_by(|a, b| a.1.total_cmp(&b.1))
+                    .map(|(j, _)| j)
+            } else {
+                let name = name_key(f);
+                candidates.filter(|(_, k)| name.is_some() && name_key(k) == name).map(|(j, _)| j).next()
+            };
+            if let Some(slot) = pair.and_then(|j| free.get_mut(j)) {
+                *slot = false;
+            }
+        }
+    }
+    pairs
+}
+
+/// The regions a save writes for `p` over a sidecar that has `file` (on the upright photo): the photo's, with what
+/// another application did to the file's list since LightCraft last read or wrote it. What was done here is told by
+/// the regions the photo had before ([`lightcraft_catalog::Meta::regions_before_edit`]):
+/// - a region only the file has was added there, and is kept, unless the photo had it before: then it was removed here;
+/// - one only the photo has was removed there, and stays out, when the file is known to have had it
+///   ([`lightcraft_catalog::Meta::regions_in_sidecar`]) and it wasn't edited here since;
+/// - one that differs is the file's when it wasn't edited here, and the photo's when it was. A name is never given up
+///   for a missing one, except one that was cleared here.
+fn regions_to_write(p: &Photo, file: &[lightcraft_meta::Region]) -> Vec<lightcraft_meta::Region> {
+    let own: Vec<lightcraft_meta::Region> = file_regions(p).into_iter().cloned().collect();
+    let before = p.meta.regions_before_edit.as_deref();
+    let edited = |r: &lightcraft_meta::Region| before.is_some_and(|b| !b.contains(r));
+    let was = paired(file, before.unwrap_or_default());
+    let now = paired(file, &own);
+    let mut out = own.clone();
+    let mut added = Vec::new();
+    for ((f, now), was) in file.iter().zip(&now).zip(was) {
+        let was = was.and_then(|j| before.and_then(|b| b.get(j)));
+        let Some((ours, slot)) = now.and_then(|j| own.get(j).zip(out.get_mut(j))) else {
+            if was.is_none() {
+                added.push(f.clone());
+            }
+            continue;
+        };
+        if edited(ours) {
+            if name_key(ours).is_none() && was.is_none_or(|w| name_key(w).is_none()) {
+                slot.name.clone_from(&f.name);
+            }
+        } else if name_key(f).is_some() || name_key(ours).is_none() {
+            *slot = f.clone();
+        }
+    }
+    let removed_there = |i: usize, r: &lightcraft_meta::Region| p.meta.regions_in_sidecar && !now.contains(&Some(i)) && !edited(r);
+    let kept = out.into_iter().zip(&own).enumerate().filter(|(i, (_, ours))| !removed_there(*i, ours)).map(|(_, (r, _))| r);
+    kept.chain(added).collect()
+}
+
+/// The photos whose regions `op` ([`Session::sidecar_op`]) took from a sidecar, or that had none to settle.
+fn regions_read(op: &Op, ids: &mut Vec<PhotoId>) {
+    match op {
+        Op::Batch { ops } => ops.iter().for_each(|op| regions_read(op, ids)),
+        Op::SetMeta { id, meta } if meta.regions_in_sidecar && meta.regions_before_edit.is_none() => ids.push(*id),
+        _ => {}
+    }
+}
+
+/// What a sidecar says of regions, read for a save over it ([`Session::regions_in`]).
+struct InFile {
+    /// Its regions, on the upright photo as a read would take them.
+    regions: Vec<lightcraft_meta::Region>,
+    /// [`other_fields`] of each.
+    others: Option<Vec<String>>,
+    /// The names in its `Iptc4xmpExt:PersonInImage`.
+    people: Vec<String>,
+}
+
+/// Whether `a` and `b` are the same regions as a sidecar carries them (its boxes have six decimals), in any order.
+fn same_regions(a: &[lightcraft_meta::Region], b: &[lightcraft_meta::Region]) -> bool {
+    let near = |x: f64, y: f64| (x - y).abs() < 1e-5;
+    let same = |a: &lightcraft_meta::Region, b: &lightcraft_meta::Region| {
+        let (r, s) = (a.rect, b.rect);
+        let name = |r: &lightcraft_meta::Region| r.name.as_deref().and_then(written_name);
+        name(a) == name(b) && near(r.x0, s.x0) && near(r.y0, s.y0) && near(r.x1, s.x1) && near(r.y1, s.y1)
+    };
+    a.len() == b.len() && a.iter().zip(paired(a, b)).all(|(r, j)| j.and_then(|j| b.get(j)).is_some_and(|s| same(r, s)))
+}
+
+/// Why a save left the sidecar's faces as they were ([`SidecarSaved::faces_left`]).
+const ORIENTATION_UNREAD: &str =
+    "the file's orientation can't be read, so its face regions and names were not written; the sidecar's are left as they are";
+const LIST_KEPT: &str = "the sidecar's face regions can't be combined with the photo's, so the photo's face regions and names were not written; the sidecar's are left as they are";
+
+/// [`Fresh`] for a save of `p`'s sidecar next to its file at `original` ([`with_writing_orientation`]).
+fn packets_for_save(p: &Photo, cat: &lightcraft_catalog::Catalog, original: &str) -> Fresh {
+    match with_writing_orientation(p, original) {
+        Some(q) => sidecar_packets(&q, cat),
+        None => {
+            log::warn!("{original}: its orientation can't be read, so its face regions were not written; the sidecar's are left as they are");
+            Fresh { packet: packet_without_regions(p, cat), upright: None, keep_faces: true, others: Vec::new() }
+        }
+    }
+}
+
+/// Whether `p`'s boxes are written in the frame its file is stored in with no rotation: a quarter turn and a mirror
+/// (Exif 5, 7) on a photo that isn't square, which the reader tells from an upright packet by the list's size only.
+fn unrotated_stored_frame(p: &Photo, orientation: Option<lightcraft_meta::Orientation>) -> bool {
+    matches!(orientation, Some(lightcraft_meta::Orientation::Transpose | lightcraft_meta::Orientation::Transverse))
+        && p.width > 0
+        && p.height > 0
+        && p.width != p.height
+}
+
+/// The people named on the photo's faces that are written ([`file_regions`]), as written ([`written_name`]), each
+/// once (case-insensitive), in region order.
+fn face_names(p: &Photo) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for r in file_regions(p).into_iter().filter(|r| r.kind == lightcraft_meta::RegionKind::Face) {
+        let Some(n) = r.name.as_deref().and_then(written_name) else { continue };
+        if !names.iter().any(|m| m.to_lowercase() == n.to_lowercase()) {
+            names.push(n);
+        }
+    }
+    names
+}
+
+/// A region's name as the sidecar carries it: without the characters XML 1.0 can't ([`xml_char`]), trimmed; `None`
+/// when nothing is left.
+fn written_name(n: &str) -> Option<String> {
+    let n: String = n.chars().filter(|c| xml_char(*c)).collect();
+    let n = n.trim();
+    (!n.is_empty()).then(|| n.to_string())
+}
+
+/// Whether XML 1.0 can carry `c` in an element's content.
+fn xml_char(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\r') || !((c as u32) < 0x20 || c == '\u{fffe}' || c == '\u{ffff}')
+}
+
+/// Text for an XML element's content; the characters XML 1.0 can't carry are dropped ([`xml_char`]).
+fn xml_text(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    for c in s.chars().filter(|c| xml_char(*c)) {
+        match c {
+            '&' => o.push_str("&amp;"),
+            '<' => o.push_str("&lt;"),
+            '>' => o.push_str("&gt;"),
+            c => o.push(c),
+        }
+    }
+    o
+}
+
+/// `packet` with the photo's regions (`mwg-rs:Regions`, MWG Region Guidelines 2.0) and the names on its faces
+/// (`Iptc4xmpExt:PersonInImage`) added to its description. Nothing is added for a photo without regions.
+///
+/// `AppliedToDimensions` is the photo's upright size (its `width` × `height`). The boxes are written the way
+/// Lightroom Classic writes them, which [`lightcraft_meta::parse_xmp`] turns back upright: for a file whose Exif
+/// orientation is 3, 6 or 8 (`orientation`), in the frame of the photo as stored, with that turn as `mwg-rs:Rotation`
+/// (π, −π/2, +π/2), as the MWG guidelines place regions on the stored image. A photo turned a quarter and mirrored
+/// (5, 7) and not square is written in the stored frame too, with the stored size as `AppliedToDimensions` and no
+/// rotation (MWG has no way to say "mirrored"): the reader tells it from an upright packet by that size and turns
+/// it back with the file's orientation (#2674). One mirrored without a turn (2, 4), or a square one, looks the
+/// same either way, so it is written on the upright photo, as the reader takes it; MWG readers that apply the
+/// mirror place those boxes mirrored. Boxes on the upright photo are written with a rotation of 0, so they are read as
+/// upright under either [`lightcraft_meta::RegionFrame`].
+fn with_regions(packet: String, p: &Photo, orientation: Option<lightcraft_meta::Orientation>) -> String {
+    let regions = file_regions(p);
+    if regions.is_empty() {
+        return packet;
+    }
+    let mut x = String::from("   <mwg-rs:Regions rdf:parseType=\"Resource\">\n");
+    // a photo turned a quarter and mirrored (Exif 5, 7) and not square: in the frame of the photo as stored, with the
+    // stored size, which the reader tells from the upright size and turns back (#2674)
+    let mirrored_turn = unrotated_stored_frame(p, orientation);
+    let (dw, dh) = if mirrored_turn { (p.height, p.width) } else { (p.width, p.height) };
+    if dw > 0 && dh > 0 {
+        x.push_str(&format!(
+            "    <mwg-rs:AppliedToDimensions rdf:parseType=\"Resource\">\n     <stDim:w>{dw}</stDim:w>\n     <stDim:h>{dh}</stDim:h>\n     <stDim:unit>pixel</stDim:unit>\n    </mwg-rs:AppliedToDimensions>\n"
+        ));
+    }
+    x.push_str("    <mwg-rs:RegionList>\n     <rdf:Bag>\n");
+    for r in &regions {
+        let Some((x0, y0, x1, y1)) = writable_rect(r.rect) else {
+            continue;
+        };
+        x.push_str("      <rdf:li rdf:parseType=\"Resource\">\n");
+        // stArea:x/y are the box's centre (MWG Region Guidelines §Area); (ux, uy, uw, uh) on the upright photo
+        let (ux, uy, uw, uh) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0, x1 - x0, y1 - y0);
+        let (cx, cy, w, h, rotation) = match orientation {
+            Some(lightcraft_meta::Orientation::Rotate90) => (uy, 1.0 - ux, uh, uw, Some("-1.57080")),
+            Some(lightcraft_meta::Orientation::Rotate270) => (1.0 - uy, ux, uh, uw, Some("1.57080")),
+            Some(lightcraft_meta::Orientation::Rotate180) => (1.0 - ux, 1.0 - uy, uw, uh, Some("3.14159")),
+            // the stored frame is the upright one mirrored across a diagonal: 5 across the main one, 7 the other
+            Some(lightcraft_meta::Orientation::Transpose) if mirrored_turn => (uy, ux, uh, uw, None),
+            Some(lightcraft_meta::Orientation::Transverse) if mirrored_turn => (1.0 - uy, 1.0 - ux, uh, uw, None),
+            // on the upright photo, and said to be: with no rotation stated, a library that reads such boxes as drawn on
+            // the photo as stored ([`XmpPrefs::region_frame`]) would turn or mirror them
+            _ => (ux, uy, uw, uh, Some("0.00000")),
+        };
+        x.push_str(&format!(
+            "       <mwg-rs:Area rdf:parseType=\"Resource\">\n        <stArea:x>{cx:.6}</stArea:x>\n        <stArea:y>{cy:.6}</stArea:y>\n        <stArea:w>{w:.6}</stArea:w>\n        <stArea:h>{h:.6}</stArea:h>\n        <stArea:unit>normalized</stArea:unit>\n       </mwg-rs:Area>\n"
+        ));
+        if let Some(r) = rotation {
+            x.push_str(&format!("       <mwg-rs:Rotation>{r}</mwg-rs:Rotation>\n"));
+        }
+        let kind = match &r.kind {
+            lightcraft_meta::RegionKind::Face => "Face",
+            lightcraft_meta::RegionKind::Pet => "Pet",
+            lightcraft_meta::RegionKind::Focus => "Focus",
+            lightcraft_meta::RegionKind::BarCode => "BarCode",
+            lightcraft_meta::RegionKind::Other(t) => t.as_str(),
+        };
+        if !kind.trim().is_empty() {
+            x.push_str(&format!("       <mwg-rs:Type>{}</mwg-rs:Type>\n", xml_text(kind)));
+        }
+        if let Some(n) = r.name.as_deref().and_then(written_name) {
+            x.push_str(&format!("       <mwg-rs:Name>{}</mwg-rs:Name>\n", xml_text(&n)));
+        }
+        if let Some(d) = r.description.as_deref().filter(|d| !d.trim().is_empty() && !d.starts_with(crate::cmd::face_detect::MARK)) {
+            x.push_str(&format!("       <mwg-rs:Description>{}</mwg-rs:Description>\n", xml_text(d)));
+        }
+        x.push_str(REGION_ENTRY_CLOSE);
+    }
+    x.push_str("     </rdf:Bag>\n    </mwg-rs:RegionList>\n   </mwg-rs:Regions>\n");
+    x.push_str(&people_block(&face_names(p)));
+    into_description(packet, &x)
+}
+
+/// `xml` added to the packet's one description, just before it closes.
+fn into_description(packet: String, xml: &str) -> String {
+    match packet.rfind("  </rdf:Description>") {
+        Some(at) => match (packet.get(..at), packet.get(at..)) {
+            (Some(before), Some(after)) => format!("{before}{xml}{after}"),
+            _ => packet,
+        },
+        None => packet,
+    }
+}
+
+const PEOPLE_OPEN: &str = "   <Iptc4xmpExt:PersonInImage>\n";
+const PEOPLE_CLOSE: &str = "   </Iptc4xmpExt:PersonInImage>\n";
+
+/// `Iptc4xmpExt:PersonInImage` listing `names`, or nothing for none.
+fn people_block(names: &[String]) -> String {
+    if names.is_empty() {
+        return String::new();
+    }
+    let mut x = format!("{PEOPLE_OPEN}    <rdf:Bag>\n");
+    for n in names {
+        x.push_str(&format!("     <rdf:li>{}</rdf:li>\n", xml_text(n)));
+    }
+    x.push_str("    </rdf:Bag>\n");
+    x.push_str(PEOPLE_CLOSE);
+    x
+}
+
+/// `fresh` (packets from [`sidecar_packets`]) fitted to the sidecar it replaces, `old`, for the two properties whose
+/// right value depends on what the file already says:
+/// - `Iptc4xmpExt:PersonInImage`: the names on the photo's faces, plus the names in the file's list that are not the
+///   name of a face region in the file (typed in another application). A name that belonged to one of the file's
+///   faces goes with it, so clearing a face's name clears it from the list too.
+/// - `mwg-rs:Regions`: when the packet has no regions but the file has regions LightCraft can read, they were removed
+///   here (the save has put those another application added in the packet: [`regions_to_write`]), and an empty list says so: a missing list says
+///   nothing to a reader, so another library that read them would keep them. The detector's unnamed boxes are never
+///   written, so a photo left with only those counts as cleared too; reading the file back keeps them ([`merge_into`]).
+///   A file with no list keeps none, one with an empty list keeps it, and one with a list LightCraft reads nothing
+///   from keeps it as it is ([`OWNED_IF_STATED`]). Entries of the file's list that LightCraft can't read (boxes in
+///   pixels with no size, say) are kept whenever the list is written ([`unreadable_regions`]); if they can't be singled
+///   out, the file's list is left as it is.
+///
+/// Returned with whether the file's region list was left as it is although the packet had one of its own to say.
+fn fit_to_old(old: &str, fresh: Fresh) -> (String, bool) {
+    let old = old.strip_prefix('\u{feff}').unwrap_or(old);
+    // (a file that isn't XMP can't be merged either: `sidecar_contents` handles it)
+    let Ok(data) = lightcraft_meta::parse_xmp(old) else {
+        return (fresh.packet, fresh.keep_faces);
+    };
+    // the file's list as it is: kept whole when the file's region list is (below), so the two still name the same people
+    let listed: Vec<String> = data
+        .values
+        .get("Iptc4xmpExt:PersonInImage")
+        .map(|v| v.items().iter().filter_map(|i| i.text()).map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect())
+        .unwrap_or_default();
+    // the photo's faces can't be written: the file's stay as they are, and the names with them
+    if fresh.keep_faces {
+        return (into_description(fresh.packet, &people_block(&listed)), true);
+    }
+    // its regions; if they can't be read, every name in its list is kept as typed in elsewhere
+    let regions = parse_sidecar(old, crate::crs::Target::Rendered).ok().and_then(|sc| sc.regions);
+    let readable = regions.as_ref().map_or(0, Vec::len);
+    let carried = unreadable_regions(old, &data, readable);
+    // the list's size goes when kept pixel boxes had none (below), and says nothing when a kept entry has a rotation:
+    // boxes only that size tells the frame of go upright
+    let others = fresh.others;
+    let fresh = match fresh.upright {
+        Some(upright) if carried.as_ref().is_some_and(Carried::size_untold) => upright,
+        _ => fresh.packet,
+    };
+    let fresh = with_other_fields(&fresh, &others);
+    let lower = |s: &str| s.trim().to_lowercase();
+    // only faces' names: a pet called Rex says nothing about a person called Rex typed in elsewhere
+    let face_names: Vec<String> =
+        regions.iter().flatten().filter(|r| r.kind == lightcraft_meta::RegionKind::Face).filter_map(|r| r.name.as_deref()).map(lower).collect();
+    let typed: Vec<String> = listed.iter().filter(|t| !face_names.contains(&lower(t))).cloned().collect();
+    // entries LightCraft can't read that it can't single out: the file's region list stays as it is, written or cleared
+    let mut keep_old = carried.is_none();
+
+    // the packet's own list, taken out
+    let mut names: Vec<String> = lightcraft_meta::parse_xmp(&fresh)
+        .ok()
+        .and_then(|d| d.values.get("Iptc4xmpExt:PersonInImage").map(|v| v.items().iter().filter_map(|i| i.text().map(str::to_string)).collect()))
+        .unwrap_or_default();
+    let mut fresh = match (fresh.find(PEOPLE_OPEN), fresh.find(PEOPLE_CLOSE)) {
+        (Some(a), Some(b)) if b > a => match (fresh.get(..a), fresh.get(b.saturating_add(PEOPLE_CLOSE.len())..)) {
+            (Some(before), Some(after)) => format!("{before}{after}"),
+            _ => fresh,
+        },
+        _ => fresh,
+    };
+    for t in typed {
+        if !names.iter().any(|n| lower(n) == lower(&t)) {
+            names.push(t);
+        }
+    }
+    if fresh.contains(REGIONS_OPEN) {
+        // boxes in pixels are placed by the list's size: under another size they would mean other places (one off the
+        // photo could land on it), so the file's list stays as it is
+        let resized = carried.as_ref().is_some_and(|c| c.pixels && c.dims.is_some() && c.dims.as_ref().and_then(dims_of) != stated_dims(&fresh));
+        match carried {
+            Some(_) if resized => {
+                log::warn!("a face region list with boxes in pixels of another size was left as it is; its own regions were not written to it");
+                fresh = cut(fresh, REGIONS_OPEN, REGIONS_CLOSE);
+                keep_old = true;
+            }
+            // the file's entries LightCraft can't read go on after the photo's own, as they were
+            Some(c) => {
+                if !c.items.is_empty() {
+                    let items: String = c.items.iter().map(|i| format!("      {i}\n")).collect();
+                    fresh = fresh.replacen(REGION_LIST_CLOSE, &format!("{items}{REGION_LIST_CLOSE}"), 1);
+                }
+                // boxes in pixels that had no size to go by keep having none, rather than taking the photo's
+                if c.pixels_without_size {
+                    fresh = cut(fresh, DIMS_OPEN, DIMS_CLOSE);
+                }
+            }
+            // entries it can't read that it can't single out either: rather than lose them, the file's list stays
+            None => {
+                log::warn!("a face region list LightCraft can't fully read was left as it is; its own regions were not written to it");
+                fresh = cut(fresh, REGIONS_OPEN, REGIONS_CLOSE);
+            }
+        }
+    } else {
+        // the photo has none left to write and the file held regions LightCraft read: say so, keeping the entries it
+        // can't read. A file stating an empty list is given it again, so the save leaves it where it was rather than
+        // moving it about. A list LightCraft read nothing from is neither: it stays as it is.
+        let empty_list = data.values.get("mwg-rs:Regions").and_then(|v| v.field("mwg-rs:RegionList")).is_some_and(|l| l.items().is_empty());
+        // A list of entries it can't read only is given again too, as it was, for the same reason.
+        if (empty_list || readable > 0 || carried.as_ref().is_some_and(|c| !c.items.is_empty()))
+            && let Some(c) = carried
+        {
+            let dims = match (&c.dims, c.items.is_empty()) {
+                (Some((w, h)), false) => format!(
+                    "    <mwg-rs:AppliedToDimensions rdf:parseType=\"Resource\">\n     <stDim:w>{}</stDim:w>\n     <stDim:h>{}</stDim:h>\n     <stDim:unit>pixel</stDim:unit>\n    </mwg-rs:AppliedToDimensions>\n",
+                    xml_text(w),
+                    xml_text(h)
+                ),
+                _ => String::new(),
+            };
+            let list = if c.items.is_empty() {
+                "     <rdf:Bag/>\n".to_string()
+            } else {
+                let items: String = c.items.iter().map(|i| format!("      {i}\n")).collect();
+                format!("     <rdf:Bag>\n{items}     </rdf:Bag>\n")
+            };
+            fresh = into_description(fresh, &format!("{REGIONS_OPEN}{dims}    <mwg-rs:RegionList>\n{list}    </mwg-rs:RegionList>\n{REGIONS_CLOSE}"));
+        }
+    }
+    let fitted = into_description(fresh.clone(), &people_block(if keep_old { &listed } else { &names }));
+    // the file's own entries went in as text: never write a packet that doesn't parse as namespaced XML
+    let opts = roxmltree::ParsingOptions { allow_dtd: false, nodes_limit: 1 << 20, ..Default::default() };
+    if roxmltree::Document::parse_with_options(&fitted, opts).is_err() || lightcraft_meta::parse_xmp(&fitted).is_err() {
+        log::warn!("a face region list couldn't be written with the file's own entries; the file's list was left as it is");
+        return (into_description(cut(fresh, REGIONS_OPEN, REGIONS_CLOSE), &people_block(&listed)), true);
+    }
+    (fitted, keep_old)
+}
+
+/// A list's `AppliedToDimensions` as numbers, `None` when either isn't one.
+fn dims_of((w, h): &(String, String)) -> Option<(f64, f64)> {
+    Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
+}
+
+/// The `AppliedToDimensions` of the region list in `packet`, as numbers.
+fn stated_dims(packet: &str) -> Option<(f64, f64)> {
+    let data = lightcraft_meta::parse_xmp(packet).ok()?;
+    let d = data.values.get("mwg-rs:Regions")?.field("mwg-rs:AppliedToDimensions")?;
+    dims_of(&(d.field("stDim:w")?.text()?.to_string(), d.field("stDim:h")?.text()?.to_string()))
+}
+
+const REGIONS_OPEN: &str = "   <mwg-rs:Regions rdf:parseType=\"Resource\">\n";
+const REGIONS_CLOSE: &str = "   </mwg-rs:Regions>\n";
+const REGION_ENTRY_CLOSE: &str = "      </rdf:li>\n";
+const REGION_LIST_CLOSE: &str = "     </rdf:Bag>\n    </mwg-rs:RegionList>\n";
+const DIMS_OPEN: &str = "    <mwg-rs:AppliedToDimensions";
+const DIMS_CLOSE: &str = "    </mwg-rs:AppliedToDimensions>\n";
+const MWG_RS: &str = "http://www.metadataworkinggroup.com/schemas/regions/";
+const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+
+/// `text` without its first `open … close` (both included), or `text` itself without one.
+fn cut(text: String, open: &str, close: &str) -> String {
+    let Some(a) = text.find(open) else { return text };
+    let Some(b) = text.get(a..).and_then(|t| t.find(close)).map(|b| a + b + close.len()) else { return text };
+    match (text.get(..a), text.get(b..)) {
+        (Some(before), Some(after)) => format!("{before}{after}"),
+        _ => text,
+    }
+}
+
+/// The entries of a sidecar's region list that LightCraft can't read into the catalog (boxes in pixels with no size
+/// to go by, off the photo, without an area…), to be kept when the list is written again.
+struct Carried {
+    /// Each entry's own text from the file, with the namespaces it uses declared on it.
+    items: Vec<String>,
+    /// The list's `AppliedToDimensions` (width, height), as written.
+    dims: Option<(String, String)>,
+    /// One of them is in pixels.
+    pixels: bool,
+    /// One of them is in pixels and the list has no size.
+    pixels_without_size: bool,
+    /// One of them has a `mwg-rs:Rotation`: a reader then takes the whole list as marked by rotation, not by its size
+    /// ([`lightcraft_meta::XmpData::regions_drawn_on`]), even though it can't read that entry.
+    rotation: bool,
+}
+
+impl Carried {
+    /// The list, written with these entries, can't tell its frame by its size: boxes only that size tells the frame of
+    /// (Exif 5, 7) must go upright.
+    fn size_untold(&self) -> bool {
+        self.pixels_without_size || self.rotation
+    }
+}
+
+/// [`Carried`] for the sidecar `old` (parsed as `data`, `readable` regions of it read), or `None` when its list has
+/// entries LightCraft can't read but they can't be singled out (a list in an unusual form).
+fn unreadable_regions(old: &str, data: &lightcraft_meta::XmpData, readable: usize) -> Option<Carried> {
+    let regions = data.values.get("mwg-rs:Regions");
+    let n = regions.and_then(|r| r.field("mwg-rs:RegionList")).map_or(0, |l| l.items().len());
+    let dims = regions
+        .and_then(|r| r.field("mwg-rs:AppliedToDimensions"))
+        .and_then(|d| Some((d.field("stDim:w")?.text()?.to_string(), d.field("stDim:h")?.text()?.to_string())));
+    let mut carried = Carried { items: Vec::new(), dims, pixels: false, pixels_without_size: false, rotation: false };
+    if n <= readable {
+        return Some(carried);
+    }
+    let doc = region_document(old)?;
+    let mut any_pixels = false;
+    for li in region_entries(&doc)? {
+        let item = with_namespaces(old, &li)?;
+        let alone = entry_alone(&item, carried.dims.as_ref());
+        if readable_alone(&alone) {
+            continue;
+        }
+        let parsed = lightcraft_meta::parse_xmp(&alone).ok();
+        let entry =
+            parsed.as_ref().and_then(|d| d.values.get("mwg-rs:Regions")).and_then(|r| r.field("mwg-rs:RegionList")).and_then(|l| l.items().first());
+        any_pixels |= entry
+            .and_then(|i| i.field("mwg-rs:Area"))
+            .and_then(|a| a.field("stArea:unit"))
+            .and_then(|u| u.text())
+            .is_some_and(|u| u.eq_ignore_ascii_case("pixel"));
+        // the test `regions_drawn_on` makes of every entry, this one included
+        carried.rotation |= entry.is_some_and(|i| i.field("mwg-rs:Rotation").is_some());
+        carried.items.push(item);
+    }
+    // every entry accounted for: those read, and those kept as they are
+    if carried.items.len() != n - readable {
+        return None;
+    }
+    carried.pixels = any_pixels;
+    carried.pixels_without_size = any_pixels && carried.dims.is_none();
+    Some(carried)
+}
+
+/// A sidecar's text as an XML document, for a look at its region list. (It was parsed whole already, within the
+/// reader's limits; this is a second look at the same text.)
+fn region_document(old: &str) -> Option<roxmltree::Document<'_>> {
+    let opts = roxmltree::ParsingOptions { allow_dtd: false, nodes_limit: 1 << 20, ..Default::default() };
+    roxmltree::Document::parse_with_options(old, opts).ok()
+}
+
+/// Whether `n` is the element `name` of namespace `ns`.
+fn is_element(n: &roxmltree::Node, ns: &str, name: &str) -> bool {
+    n.is_element() && n.tag_name().namespace() == Some(ns) && n.tag_name().name() == name
+}
+
+/// The entries of the region list in `doc`.
+fn region_entries<'a, 'i>(doc: &'a roxmltree::Document<'i>) -> Option<Vec<roxmltree::Node<'a, 'i>>> {
+    let list = doc.descendants().find(|n| is_element(n, MWG_RS, "RegionList"))?;
+    let container = list.children().find(roxmltree::Node::is_element)?;
+    Some(container.children().filter(|n| is_element(n, RDF, "li")).collect())
+}
+
+/// A packet with nothing but the list entry `item` (its text, [`with_namespaces`]), in a list of size `dims`.
+fn entry_alone(item: &str, dims: Option<&(String, String)>) -> String {
+    let dims = dims.map_or(String::new(), |(w, h)| {
+        format!("<mwg-rs:AppliedToDimensions rdf:parseType=\"Resource\"><stDim:w>{}</stDim:w><stDim:h>{}</stDim:h><stDim:unit>pixel</stDim:unit></mwg-rs:AppliedToDimensions>", xml_text(w), xml_text(h))
+    });
+    format!(
+        "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"{RDF}\"><rdf:Description rdf:about=\"\" xmlns:mwg-rs=\"{MWG_RS}\" xmlns:stArea=\"http://ns.adobe.com/xmp/sType/Area#\" xmlns:stDim=\"http://ns.adobe.com/xap/1.0/sType/Dimensions#\"><mwg-rs:Regions rdf:parseType=\"Resource\">{dims}<mwg-rs:RegionList><rdf:Bag>{item}</rdf:Bag></mwg-rs:RegionList></mwg-rs:Regions></rdf:Description></rdf:RDF></x:xmpmeta>"
+    )
+}
+
+/// Whether LightCraft reads a region from the packet `alone` ([`entry_alone`]).
+fn readable_alone(alone: &str) -> bool {
+    parse_sidecar(alone, crate::crs::Target::Rendered).ok().and_then(|sc| sc.regions).is_some_and(|r| !r.is_empty())
+}
+
+/// What the entries LightCraft reads in the region list of the sidecar `old` hold besides the fields it writes itself
+/// (`mwg-rs:Extensions` with another application's face id, say), as elements to put in the entry when it is written
+/// again: one text for each of the `readable` regions, in order. `None` when they can't be singled out.
+fn other_fields(old: &str, data: &lightcraft_meta::XmpData, readable: usize) -> Option<Vec<String>> {
+    let regions = data.values.get("mwg-rs:Regions");
+    let dims = regions
+        .and_then(|r| r.field("mwg-rs:AppliedToDimensions"))
+        .and_then(|d| Some((d.field("stDim:w")?.text()?.to_string(), d.field("stDim:h")?.text()?.to_string())));
+    let doc = region_document(old)?;
+    let entries = region_entries(&doc)?;
+    let all = entries.len() == readable;
+    let mut others = Vec::new();
+    for li in entries {
+        if all || readable_alone(&entry_alone(&with_namespaces(old, &li)?, dims.as_ref())) {
+            others.push(entry_other_fields(old, &li)?);
+        }
+    }
+    (others.len() == readable).then_some(others)
+}
+
+/// [`other_fields`] of one entry, whose fields are elements or attributes of it, or of a `rdf:Description` in it.
+fn entry_other_fields(old: &str, li: &roxmltree::Node) -> Option<String> {
+    let ours = |ns: Option<&str>, name: &str| {
+        ns == Some(MWG_RS) && ["Area", "Type", "Name", "Description", "Rotation"].contains(&name)
+            || ns.is_none_or(|ns| ns == RDF || ns == "http://www.w3.org/XML/1998/namespace")
+    };
+    let mut fields = String::new();
+    let inner = li.children().find(|n| is_element(n, RDF, "Description"));
+    for holder in std::iter::once(*li).chain(inner) {
+        for a in holder.attributes().filter(|a| !ours(a.namespace(), a.name())) {
+            let (ns, name) = (a.namespace()?, a.name());
+            let uri = ns.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;");
+            // (as a property element, which says the same: the entry it goes into has none of its fields as attributes)
+            fields.push_str(&format!("       <f:{name} xmlns:f=\"{uri}\">{}</f:{name}>\n", xml_text(a.value())));
+        }
+        for e in holder.children().filter(|e| e.is_element() && !ours(e.tag_name().namespace(), e.tag_name().name())) {
+            fields.push_str(&format!("       {}\n", with_namespaces(old, &e)?));
+        }
+    }
+    Some(fields)
+}
+
+/// `packet` (from [`with_regions`]) with `others` put in its regions' entries, in order.
+fn with_other_fields(packet: &str, others: &[String]) -> String {
+    let mut out = String::with_capacity(packet.len());
+    let mut others = others.iter();
+    for (i, part) in packet.split(REGION_ENTRY_CLOSE).enumerate() {
+        if i > 0 {
+            out.push_str(others.next().map_or("", String::as_str));
+            out.push_str(REGION_ENTRY_CLOSE);
+        }
+        out.push_str(part);
+    }
+    out
+}
+
+/// The attribute names in a start tag (`xmlns` ones too, which the XML reader doesn't list as attributes), whatever
+/// whitespace stands around their `=`. What is inside a value is not looked at.
+fn attribute_names(start_tag: &str) -> Vec<&str> {
+    let mut names = Vec::new();
+    let mut rest = start_tag;
+    while let Some(at) = rest.find(['"', '\'']) {
+        let (head, tail) = rest.split_at(at);
+        names.extend(head.trim_end().strip_suffix('=').and_then(|h| h.split_whitespace().next_back()));
+        let mut quoted = tail.chars();
+        let Some(quote) = quoted.next() else { break };
+        rest = quoted.as_str().split_once(quote).map_or("", |(_, after)| after);
+    }
+    names
+}
+
+/// The text of the element `node` of `doc`, with the namespaces its names use (and it doesn't declare itself) declared
+/// on it, so it can stand in another packet. `None` if its text can't be taken out.
+fn with_namespaces(doc: &str, node: &roxmltree::Node) -> Option<String> {
+    let text = doc.get(node.range())?;
+    let qname_of = |at: usize| doc.get(at..).map(|t| t.split(|c: char| c.is_whitespace() || c == '/' || c == '>').next().unwrap_or(""));
+    // the element's start tag, where its own declarations are
+    let tag_end = node.children().next().map_or(node.range().end, |c| c.range().start).min(node.range().end);
+    let start_tag = doc.get(node.range().start..tag_end)?;
+    let own_qname = qname_of(node.range().start + 1)?;
+    // each prefix used in it, bound as it is where the element starts: one that an element inside binds again keeps
+    // that binding in its own start tag, and one bound only inside needs nothing here
+    let mut used: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    let mut note = |prefix: &str| {
+        if let Some(uri) = node.lookup_namespace_uri((!prefix.is_empty()).then_some(prefix)) {
+            used.insert(prefix.to_string(), uri.to_string());
+        }
+    };
+    for e in node.descendants().filter(roxmltree::Node::is_element) {
+        let q = qname_of(e.range().start + 1)?;
+        note(q.split_once(':').map_or("", |(p, _)| p));
+        for a in e.attributes() {
+            if let Some((prefix, _)) = doc.get(a.range_qname())?.split_once(':') {
+                note(prefix);
+            }
+        }
+    }
+    let own = attribute_names(start_tag);
+    let mut decls = String::new();
+    for (prefix, uri) in used.iter().filter(|(p, _)| p.as_str() != "xml" && p.as_str() != "xmlns") {
+        let attr = if prefix.is_empty() { "xmlns".to_string() } else { format!("xmlns:{prefix}") };
+        if own.contains(&attr.as_str()) {
+            continue;
+        }
+        decls.push_str(&format!(" {attr}=\"{}\"", uri.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;")));
+    }
+    let rest = text.get(1 + own_qname.len()..)?;
+    Some(format!("<{own_qname}{decls}{rest}"))
+}
+
 /// `packet` (a fresh sidecar packet from [`sidecar_packet_with`]) with `look` (a
 /// [`crate::profile_refs::sidecar_look`] value) as its `crs:Look`: the profile's name, group, UUID
 /// and amount, in the photo's description, where the other app and [`crate::profile_refs::look_ref`]
@@ -1120,13 +1911,20 @@ pub const OWNED: &[&str] = &[
     "xmpRights:Marked",
     "xmpRights:UsageTerms",
     "xmpRights:WebStatement",
+    // the names on the photo's faces, with any another application listed kept (see `fit_to_old`)
+    "Iptc4xmpExt:PersonInImage",
     "lc:*",
 ];
 
 /// Properties replaced only when LightCraft has a value (capture time; GPS, which a sidecar
 /// without one leaves as the file has it): otherwise the sidecar's own value stays. Anything else LightCraft
 /// writes (`xmp:CreatorTool`) goes only into new sidecars.
-pub const OWNED_IF_STATED: &[&str] = &["exif:DateTimeOriginal", "photoshop:DateCreated", "exif:GPSLatitude", "exif:GPSLongitude"];
+///
+/// `mwg-rs:Regions` is one of them. A packet states it when the photo has regions to write ([`with_regions`]), and
+/// states an empty list when the photo's last readable region in the file was removed ([`fit_to_old`]); otherwise
+/// the file's list stays as it is: one that never had a list gets none, an empty one stays empty, and a list
+/// LightCraft could read nothing from (boxes in pixels with no size, say) is not thrown away by a save.
+pub const OWNED_IF_STATED: &[&str] = &["exif:DateTimeOriginal", "photoshop:DateCreated", "exif:GPSLatitude", "exif:GPSLongitude", "mwg-rs:Regions"];
 
 /// The other app's properties that stand beside LightCraft's develop settings, added to [`OWNED`] whenever the
 /// packet written carries those settings (`lc:settings`, itself owned and replaced on every save): the profile
@@ -1256,58 +2054,68 @@ pub struct SidecarSaved {
     pub merged: bool,
     /// An existing sidecar that couldn't be read as XMP was copied here before being replaced.
     pub backup: Option<PathBuf>,
+    /// Why the photo's face regions and names weren't written, and the sidecar's are left as they are: its file's
+    /// orientation can't be read (a photo catalogued before it was kept: [`with_writing_orientation`]), or the
+    /// sidecar's list can't be written again without losing entries LightCraft can't read ([`fit_to_old`]).
+    pub faces_left: Option<&'static str>,
 }
 
-/// The new contents for the sidecar at `path`: `fresh` merged into the existing file, if any.
-/// Returns (contents, merged, backup).
+impl SidecarSaved {
+    /// The `facesNotWritten` entry of a save command's result for photo `id`, when its faces weren't written.
+    pub(crate) fn faces_not_written(&self, id: PhotoId) -> Option<Value> {
+        self.faces_left.map(|why| serde_json::json!({"id": id.0, "path": self.path.display().to_string(), "error": why}))
+    }
+}
+
+/// The new contents for the sidecar at `path`: `fresh` merged into what is there (`existing`), if anything.
+/// Returns (contents, merged, backup, whether the file's face regions were left as they are: [`fit_to_old`]).
 ///
 /// `profile`: what the save knows of the photo's profile, which decides whether the existing profile reference is
 /// replaced ([`ProfileAtSave`]).
 fn sidecar_contents(
     path: &Path,
-    fresh: String,
+    existing: Option<&[u8]>,
+    fresh: impl Into<Fresh>,
     stamp: &str,
     gps_owned: bool,
     captured_owned: bool,
     profile: &ProfileAtSave,
-) -> std::io::Result<(String, bool, Option<PathBuf>)> {
-    let bytes = match crate::read_file::read_regular(path, SIDECAR_READ_MAX) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((fresh, false, None)),
-        // can't see what is there: never overwrite it blindly
-        Err(e) => return Err(e),
+) -> std::io::Result<(String, bool, Option<PathBuf>, bool)> {
+    let fresh: Fresh = fresh.into();
+    let Some(bytes) = existing.filter(|b| !b.iter().all(u8::is_ascii_whitespace)) else {
+        return Ok((fresh.packet, false, None, fresh.keep_faces));
     };
-    if bytes.iter().all(u8::is_ascii_whitespace) {
-        return Ok((fresh, false, None));
-    }
-    let mut owned = owned_properties(&fresh, gps_owned, captured_owned);
-    let text = std::str::from_utf8(&bytes);
-    if !profile.known || text.is_ok_and(|old| !look_reference_replaced(old, &fresh, profile)) {
+    let mut owned = owned_properties(&fresh.packet, gps_owned, captured_owned);
+    let text = std::str::from_utf8(bytes);
+    if !profile.known || text.is_ok_and(|old| !look_reference_replaced(old, &fresh.packet, profile)) {
         owned.retain(|p| !DEVELOP_OWNED.contains(p));
     }
     let rules = lightcraft_meta::MergeRules { owned: &owned, owned_if_present: OWNED_IF_STATED };
     let why = match text {
-        Ok(old) => match lightcraft_meta::merge_xmp(old, &fresh, rules) {
-            Ok(merged) => return Ok((merged, true, None)),
-            // a readable sidecar whose merge fails (e.g. the merged packet exceeds the XMP limits), or one
-            // that is valid but over the parser's complexity limits: fail the save and keep the file
-            // as it is, rather than replace metadata that could be read
-            // (text with no `rdf:RDF` element parses as empty metadata but holds nothing to keep: it is replaced
-            // after a backup, as any sidecar that is not XMP)
-            Err(why)
-                if why == lightcraft_meta::XmpError::TooComplex
-                    || (lightcraft_meta::parse_xmp(old.strip_prefix('\u{feff}').unwrap_or(old)).is_ok()
-                        && !matches!(&why, lightcraft_meta::XmpError::Xml(m) if m.contains("no rdf:RDF element"))) =>
-            {
-                return Err(std::io::Error::other(format!("the sidecar is readable but could not be merged ({why}); it was left unchanged")));
+        Ok(old) => {
+            let (fitted, kept) = fit_to_old(old, fresh.clone());
+            match lightcraft_meta::merge_xmp(old, &fitted, rules) {
+                Ok(merged) => return Ok((merged, true, None, kept)),
+                // a readable sidecar whose merge fails (e.g. the merged packet exceeds the XMP limits), or one
+                // that is valid but over the parser's complexity limits: fail the save and keep the file
+                // as it is, rather than replace metadata that could be read
+                // (text with no `rdf:RDF` element parses as empty metadata but holds nothing to keep: it is replaced
+                // after a backup, as any sidecar that is not XMP)
+                Err(why)
+                    if why == lightcraft_meta::XmpError::TooComplex
+                        || (lightcraft_meta::parse_xmp(old.strip_prefix('\u{feff}').unwrap_or(old)).is_ok()
+                            && !matches!(&why, lightcraft_meta::XmpError::Xml(m) if m.contains("no rdf:RDF element"))) =>
+                {
+                    return Err(std::io::Error::other(format!("the sidecar is readable but could not be merged ({why}); it was left unchanged")));
+                }
+                Err(why) => why.to_string(),
             }
-            Err(why) => why.to_string(),
-        },
+        }
         Err(why) => why.to_string(),
     };
     let b = backup(path, stamp)?;
     log::warn!("{}: not readable as XMP ({why}); kept a copy as {} before replacing it", path.display(), b.display());
-    Ok((fresh, false, Some(b)))
+    Ok((fresh.packet, false, Some(b), fresh.keep_faces))
 }
 
 /// Key of the stem sidecar a file maps to: case-insensitive, and in a Windows path ([`windows_style`]) `\` and `/`
@@ -1380,6 +2188,16 @@ fn file_path(p: &Photo) -> Option<&str> {
 /// JPEG's is read from its header alone. `Ok(None)` when the files hold none; a file that can't be opened or read, or
 /// a sidecar that isn't UTF-8 text, is an error naming it, not "no XMP".
 pub fn read_packet(original: &str, kind: MediaKind, lookup: SidecarLookup) -> std::result::Result<Option<(String, PathBuf)>, String> {
+    read_packet_with(original, kind, lookup, None)
+}
+
+/// [`read_packet`], with a raw's bytes when they were read already (`raw`).
+fn read_packet_with(
+    original: &str,
+    kind: MediaKind,
+    lookup: SidecarLookup,
+    raw: Option<&[u8]>,
+) -> std::result::Result<Option<(String, PathBuf)>, String> {
     let failed = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
     if let Some(sc) = lookup.find(original) {
         // A discovered sidecar keeps precedence even when reading it fails.
@@ -1391,6 +2209,9 @@ pub fn read_packet(original: &str, kind: MediaKind, lookup: SidecarLookup) -> st
     }
     let in_original = |xmp: Option<String>| xmp.map(|x| (x, PathBuf::from(original)));
     if kind == MediaKind::Raw {
+        if let Some(bytes) = raw {
+            return Ok(in_original(crate::files::embedded_packet(bytes)));
+        }
         let bytes = crate::read_file::read_regular(original, crate::read_file::MAX_MEDIA_BYTES).map_err(|e| failed(Path::new(original), e))?;
         return Ok(in_original(crate::files::embedded_packet(&bytes)));
     }
@@ -1866,15 +2687,130 @@ impl Session {
         let read = p.sidecar_read_profile.is_some();
         let profile =
             ProfileAtSave { known: self.profile_reference_known(&p.develop), at_read: p.sidecar_read_profile.as_deref(), luts: &self.lut_profiles };
-        let (data, merged, backup) =
-            sidecar_contents(&path, self.sidecar_packet_of(p), &(self.clock)(), gps_owned, captured_owned, &profile).map_err(err)?;
-        write_atomic(&path, data.as_bytes()).map_err(err)?;
+        let look = crate::profile_refs::sidecar_look(&p.develop, &self.lut_profiles);
+        let original = file_path(p).unwrap_or_default();
+        // read once: the faces to write and the merge go by the same contents
+        let old = match crate::read_file::read_regular(&path, SIDECAR_READ_MAX) {
+            Ok(b) => Some(b),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            // can't see what is there: never overwrite it blindly
+            Err(e) => return Err(err(e)),
+        };
+        let in_file = old.as_deref().and_then(|b| std::str::from_utf8(b).ok()).and_then(|t| self.regions_in(t, p, original));
+        // what the photo has to say of its regions: any it has, or that it has none any more
+        let to_say = !file_regions(p).is_empty() || p.meta.regions_before_edit.is_some();
+        let mut list_unreadable = false;
+        let (fresh, settled) = match in_file {
+            Some(InFile { regions, others, people }) => {
+                let mut q = (**p).clone();
+                q.meta.regions = regions_to_write(p, &regions);
+                // the file says it all already: its list stays as it is, with whatever else its entries hold
+                if same_regions(&q.meta.regions, &regions) && face_names(&q).iter().all(|n| people.contains(n)) {
+                    (Fresh { packet: packet_without_regions(p, &self.catalog), upright: None, keep_faces: true, others: Vec::new() }, true)
+                } else if let Some(others) = others {
+                    let written: Vec<lightcraft_meta::Region> = file_regions(&q).into_iter().cloned().collect();
+                    let others = paired(&written, &regions).into_iter().map(|j| j.and_then(|j| others.get(j)).cloned().unwrap_or_default()).collect();
+                    (Fresh { others, ..packets_for_save(&q, &self.catalog, original) }, false)
+                } else {
+                    // what else its entries hold would be lost: the list stays
+                    list_unreadable = true;
+                    (Fresh { packet: packet_without_regions(p, &self.catalog), upright: None, keep_faces: true, others: Vec::new() }, false)
+                }
+            }
+            None => (packets_for_save(p, &self.catalog, original), !to_say),
+        };
+        let unread = fresh.keep_faces && !list_unreadable;
+        let fresh = fresh.with_look(look.as_ref());
+        let (data, merged, backup, kept) =
+            sidecar_contents(&path, old.as_deref(), fresh, &(self.clock)(), gps_owned, captured_owned, &profile).map_err(err)?;
+        let faces_left = (kept && !settled).then_some(if unread { ORIENTATION_UNREAD } else { LIST_KEPT });
+        let in_sidecar = faces_left.is_none() && to_say;
+        // (a waiting write is tried again every few seconds: one with nothing new leaves the file alone)
+        if old.as_deref() != Some(data.as_bytes()) {
+            write_atomic(&path, data.as_bytes()).map_err(err)?;
+        }
+        if in_sidecar {
+            self.note_regions_in_sidecar(&[id]);
+        }
         self.note_sidecar_write(&path, data.as_bytes());
         // our develop settings now stand beside the reference: from here on they say which profile it stood beside
         if read && let Err(e) = self.apply_system(Op::SetSidecarReadProfile { id, profile: None }) {
             log::warn!("{}: the profile read with its sidecar stays recorded: {e}", path.display());
         }
-        Ok(SidecarSaved { path, merged, backup })
+        Ok(SidecarSaved { path, merged, backup, faces_left })
+    }
+
+    /// What the sidecar text `xmp` of photo `p` at `original` says of regions; `None` when it has no list LightCraft can
+    /// read.
+    fn regions_in(&self, xmp: &str, p: &Photo, original: &str) -> Option<InFile> {
+        let xmp = xmp.strip_prefix('\u{feff}').unwrap_or(xmp);
+        let sc = parse_sidecar_with(xmp, crate::crs::Target::Rendered, self.xmp.region_frame).ok()?;
+        let sc = sc.with_orientation_known(p.meta.file_orientation, original);
+        let regions = upright(sc.regions.clone()?, &sc, (p.width, p.height));
+        let data = lightcraft_meta::parse_xmp(xmp).ok()?;
+        let people = data.values.get("Iptc4xmpExt:PersonInImage");
+        let people = people.map(|v| v.items().iter().filter_map(|i| i.text()).map(|t| t.trim().to_string()).collect()).unwrap_or_default();
+        let others = if regions.is_empty() { Some(Vec::new()) } else { other_fields(xmp, &data, regions.len()) };
+        Some(InFile { others, regions, people })
+    }
+
+    /// After an op that set photos' metadata (an edit, an undo, a redo): keep what each photo's regions were before
+    /// the first edit its sidecar doesn't have yet ([`lightcraft_catalog::Meta::regions_before_edit`]). The op itself
+    /// never decides it: an undo brings back a photo's metadata from before a save, and the file has changed since.
+    pub(crate) fn settle_regions(&mut self) {
+        let mut ops = Vec::new();
+        for was in std::mem::take(&mut self.regions_to_settle) {
+            let Some(now) = self.catalog.photo(was.id) else { continue };
+            let edited = file_regions(&was) != file_regions(now);
+            let before = match &was.meta.regions_before_edit {
+                None if edited => Some(file_regions(&was).into_iter().cloned().collect()),
+                kept => kept.clone(),
+            };
+            let regions_in_sidecar = was.meta.regions_in_sidecar;
+            if now.meta.regions_before_edit != before || now.meta.regions_in_sidecar != regions_in_sidecar {
+                let meta = lightcraft_catalog::Meta { regions_before_edit: before, regions_in_sidecar, ..now.meta.clone() };
+                ops.push(Op::SetMeta { id: was.id, meta: Box::new(meta) });
+            }
+        }
+        self.apply_region_bookkeeping(ops);
+    }
+
+    /// The sidecars of `ids` have the photos' regions: written, or just read. None was edited here since.
+    fn note_regions_in_sidecar(&mut self, ids: &[PhotoId]) {
+        let ops = ids.iter().filter_map(|id| self.catalog.photo(*id)).filter_map(|p| {
+            let meta = lightcraft_catalog::Meta { regions_before_edit: None, regions_in_sidecar: true, ..p.meta.clone() };
+            (meta != p.meta).then(|| Op::SetMeta { id: p.id, meta: Box::new(meta) })
+        });
+        self.apply_region_bookkeeping(ops.collect());
+    }
+
+    /// Photo `id` gets another file, whose sidecar may never have had the photo's regions.
+    pub(crate) fn forget_regions_in_sidecar(&mut self, id: PhotoId) {
+        let Some(p) = self.catalog.photo(id).filter(|p| p.meta.regions_in_sidecar) else { return };
+        let meta = lightcraft_catalog::Meta { regions_in_sidecar: false, ..p.meta.clone() };
+        self.apply_region_bookkeeping(vec![Op::SetMeta { id, meta: Box::new(meta) }]);
+    }
+
+    /// Bookkeeping, as [`Session::auto_version`]: saved with the library, not an undo step.
+    fn apply_region_bookkeeping(&mut self, ops: Vec<Op>) {
+        if ops.is_empty() {
+            return;
+        }
+        let op = Op::Batch { ops };
+        match self.catalog.apply(op.clone()) {
+            Ok(_) => self.pending_log.push(op),
+            Err(e) => log::warn!("the photos' earlier face regions weren't kept: {e}"),
+        }
+    }
+
+    /// Commit `ops`, reads of photos' sidecars ([`Session::sidecar_op`]), as one undo step. A photo whose sidecar has a
+    /// region list, whether or not it changed the photo's, has none edited here any more.
+    pub(crate) fn commit_sidecar_read(&mut self, label: &str, ops: Vec<Op>) -> Result<()> {
+        let mut read = Vec::new();
+        ops.iter().for_each(|op| regions_read(op, &mut read));
+        self.commit_keeping_wb(label, Op::Batch { ops })?;
+        self.note_regions_in_sidecar(&read);
+        Ok(())
     }
 
     /// Whether a sidecar save of settings `d` knows what to say of the profile reference (`crs:Look`) beside them: their
@@ -1891,6 +2827,13 @@ impl Session {
     /// from an XMP file.
     pub fn sidecar_packet_of(&self, p: &Photo) -> String {
         with_look(sidecar_packet(p, &self.catalog), crate::profile_refs::sidecar_look(&p.develop, &self.lut_profiles).as_ref())
+    }
+
+    /// [`Session::sidecar_packet_of`] for photo `p`'s file at `original`, its face boxes written by the file's orientation
+    /// ([`with_writing_orientation`]), and left out when that can't be told.
+    pub(crate) fn sidecar_packet_for(&self, p: &Photo, original: &str) -> String {
+        let look = crate::profile_refs::sidecar_look(&p.develop, &self.lut_profiles);
+        packets_for_save(p, &self.catalog, original).with_look(look.as_ref()).packet
     }
 
     /// The op that applies a photo's sidecar (or embedded XMP) to the catalog, if there is one.
@@ -1912,7 +2855,26 @@ impl Session {
     ) -> Result<Option<(Op, PathBuf, Vec<crate::import::ImportWarning>)>> {
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
         let Some(orig) = file_path(p) else { return Ok(None) };
-        let Some((packet, from)) = read_packet(orig, p.kind, lookup).map_err(EngineError::Other)? else { return Ok(None) };
+        // A photo catalogued before the file's orientation was kept gets it here, so its face boxes are written in the
+        // frame the file is stored in from then on. Only a photo with boxes to write needs it: the file isn't read for
+        // one without. It is probed by the import's rule, within the media limit.
+        let unknown = p.meta.file_orientation.is_none();
+        // a raw with no sidecar is read whole for its embedded XMP anyway: the orientation comes from the same bytes
+        let raw_bytes = (unknown && p.kind == MediaKind::Raw && lookup.find(orig).is_none())
+            .then(|| crate::read_file::read_regular(orig, crate::read_file::MAX_MEDIA_BYTES))
+            .transpose()
+            .map_err(|e| EngineError::Other(format!("{orig}: {e}")))?;
+        let kept = || match &raw_bytes {
+            Some(bytes) => crate::files::orientations(bytes).kept,
+            None => upright_orientation(orig, crate::read_file::MAX_MEDIA_BYTES).kept,
+        };
+        let Some((packet, from)) = read_packet_with(orig, p.kind, lookup, raw_bytes.as_deref()).map_err(EngineError::Other)? else {
+            // no packet at all: the orientation alone is news for a photo with boxes to write (not an op of
+            // [`Session::sidecar_op`], which records that a sidecar was read)
+            let Some(o) = (unknown && !file_regions(p).is_empty()).then(kept).flatten() else { return Ok(None) };
+            let meta = lightcraft_catalog::Meta { file_orientation: Some(o), ..p.meta.clone() };
+            return Ok(Some((Op::Batch { ops: vec![Op::SetMeta { id, meta: Box::new(meta) }] }, PathBuf::from(orig), Vec::new())));
+        };
         let mut sc = parse_sidecar_with(&packet, crate::crs::Target::for_photo(p), self.xmp.region_frame)
             .map_err(|e| EngineError::Other(format!("{}: {e}", from.display())))?;
         // A rendered file's own packet describes adjustments already baked into its pixels: as import does, only a raw
@@ -1921,7 +2883,11 @@ impl Session {
             sc.develop = None;
             sc.warnings.clear();
         }
-        let sc = sc.with_file_orientation(orig);
+        // the photo has boxes to write once this is read: its own, or the packet's
+        let boxes = !file_regions(p).is_empty() || sc.regions.as_ref().is_some_and(|r| !r.is_empty());
+        let backfill = (unknown && boxes).then(kept).flatten();
+        // the boxes are read by the orientation the import reads them by; only the one it keeps is stored
+        let sc = SidecarData { file_orientation: backfill, ..sc.with_orientation_known(p.meta.file_orientation.or(backfill), orig) };
         let mut warnings = sc.warnings.clone();
         for warning in &mut warnings {
             warning.path = orig.to_string();
@@ -1939,6 +2905,10 @@ impl Session {
         let merged = merge_into(&mut q, &sc, &self.lut_profiles, &(self.clock)());
         if merged.kept_own_profile {
             self.note_kept_own_profile(id);
+        }
+        if sc.regions.is_some() {
+            q.meta.regions_before_edit = None;
+            q.meta.regions_in_sidecar = true;
         }
         let mut ops = vec![
             Op::SetRating { id, rating: q.rating },
@@ -1997,8 +2967,12 @@ impl Session {
         for id in ids {
             if self.catalog.photo(id).is_some_and(|p| file_path(p).is_some() && p.copy_of.is_none()) {
                 match self.save_sidecar_with(id, &owners) {
-                    Ok(_) => {
+                    Ok(r) if r.faces_left.is_none() => {
                         self.unsaved_sidecars.remove(&id);
+                    }
+                    // the rest was written; the faces wait until they can be, as a write that failed does
+                    Ok(_) => {
+                        self.unsaved_sidecars.insert(id);
                     }
                     Err(e) => {
                         // kept for a retry once the file is reachable: a network share that dropped out mustn't leave
@@ -2046,10 +3020,11 @@ impl Session {
         let mut written = 0;
         for id in ready {
             match self.save_sidecar_with(id, &owners) {
-                Ok(_) => {
+                Ok(r) if r.faces_left.is_none() => {
                     self.unsaved_sidecars.remove(&id);
                     written += 1;
                 }
+                Ok(_) => {}
                 Err(e) => log::debug!("retry XMP: {e}"),
             }
         }
@@ -2479,8 +3454,16 @@ mod tests {
         std::fs::write(&path, &old).unwrap();
         let fresh = lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata { rating: Some(3), ..Default::default() }, &[("settings", "{}")]);
         assert!(
-            super::sidecar_contents(&path, fresh, "t", false, false, &super::ProfileAtSave { known: true, at_read: Some("lc.color"), luts: &[] })
-                .is_err()
+            super::sidecar_contents(
+                &path,
+                Some(old.as_bytes()),
+                fresh,
+                "t",
+                false,
+                false,
+                &super::ProfileAtSave { known: true, at_read: Some("lc.color"), luts: &[] }
+            )
+            .is_err()
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no backup was made");
@@ -2496,8 +3479,9 @@ mod tests {
         let path = dir.join("a.xmp");
         std::fs::write(&path, "not xml at all").unwrap();
         let fresh = lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata { rating: Some(3), ..Default::default() }, &[("settings", "{}")]);
-        let (data, merged, backup) = super::sidecar_contents(
+        let (data, merged, backup, _) = super::sidecar_contents(
             &path,
+            Some(b"not xml at all"),
             fresh.clone(),
             "t",
             false,
@@ -2525,8 +3509,16 @@ mod tests {
         std::fs::write(&path, &old).unwrap();
         let fresh = lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata { rating: Some(3), ..Default::default() }, &[("settings", "{}")]);
         assert!(
-            super::sidecar_contents(&path, fresh, "t", false, false, &super::ProfileAtSave { known: true, at_read: Some("lc.color"), luts: &[] })
-                .is_err()
+            super::sidecar_contents(
+                &path,
+                Some(old.as_bytes()),
+                fresh,
+                "t",
+                false,
+                false,
+                &super::ProfileAtSave { known: true, at_read: Some("lc.color"), luts: &[] }
+            )
+            .is_err()
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no backup was made");
@@ -2566,6 +3558,13 @@ mod tests {
     use super::*;
     use lightcraft_catalog::Meta;
 
+    /// The contents of the sidecar at `path` after a save of `fresh` over it.
+    fn contents_over(path: &Path, fresh: impl Into<Fresh>) -> std::io::Result<(String, bool, Option<PathBuf>)> {
+        let existing = std::fs::read(path).ok();
+        sidecar_contents(path, existing.as_deref(), fresh, "now", false, false, &ProfileAtSave { known: true, at_read: None, luts: &[] })
+            .map(|(x, merged, backup, _)| (x, merged, backup))
+    }
+
     fn photo() -> Photo {
         let mut p = Photo::new(PhotoId(7), Source::File { path: "/x/IMG_1.jpg".into() }, "IMG_1.jpg", "JPEG", 40, 30, "2026-01-01T00:00:00");
         p.rating = 4;
@@ -2595,6 +3594,866 @@ mod tests {
     fn naming() {
         assert_eq!(sidecar_path("/a/b/IMG_1.CR3", SidecarNaming::Stem), PathBuf::from("/a/b/IMG_1.xmp"));
         assert_eq!(sidecar_path("/a/b/IMG_1.CR3", SidecarNaming::Full), PathBuf::from("/a/b/IMG_1.CR3.xmp"));
+    }
+
+    fn region(
+        x0: f64,
+        y0: f64,
+        x1: f64,
+        y1: f64,
+        kind: lightcraft_meta::RegionKind,
+        name: Option<&str>,
+        description: Option<&str>,
+    ) -> lightcraft_meta::Region {
+        lightcraft_meta::Region {
+            rect: lightcraft_meta::Rect { x0, y0, x1, y1 },
+            kind,
+            name: name.map(str::to_string),
+            description: description.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn named_faces_are_written_and_read_back() {
+        use lightcraft_meta::RegionKind::{Face, Pet};
+        let mut p = photo();
+        let detected = format!("{}YuNet 2023mar", crate::cmd::face_detect::MARK);
+        p.meta.regions = vec![
+            region(0.1, 0.2, 0.3, 0.5, Face, Some("Mimì & <Rodolfo>"), None),
+            // a face the detector found and someone named: written, without the detector's note
+            region(0.5, 0.1, 0.6, 0.3, Face, Some("Anna Netrebko, soprano"), Some(&detected)),
+            // the detector's unnamed box: LightCraft's bookkeeping, not written
+            region(0.7, 0.7, 0.8, 0.9, Face, None, Some(&detected)),
+            region(0.2, 0.6, 0.4, 0.9, Pet, Some("Rex"), Some("the dog")),
+            // another application's unnamed face: kept
+            region(0.0, 0.0, 0.1, 0.1, Face, None, None),
+        ];
+        let x = sidecar_packet(&p, &lightcraft_catalog::Catalog::new());
+        assert!(x.contains("<stDim:w>40</stDim:w>") && x.contains("<stDim:h>30</stDim:h>"), "{x}");
+        assert!(!x.contains("Detected by"), "{x}");
+        let sc = parse_sidecar(&x, crate::crs::Target::Rendered).unwrap();
+        let mut want = p.meta.regions.clone();
+        want.remove(2);
+        want[1].description = None;
+        let got = sc.regions.clone().expect("regions read back");
+        assert_eq!(got.len(), want.len());
+        for (g, w) in got.iter().zip(&want) {
+            assert_eq!((&g.kind, &g.name, &g.description), (&w.kind, &w.name, &w.description));
+            for (a, b) in [(g.rect.x0, w.rect.x0), (g.rect.y0, w.rect.y0), (g.rect.x1, w.rect.x1), (g.rect.y1, w.rect.y1)] {
+                assert!((a - b).abs() < 1e-5, "{g:?} vs {w:?}");
+            }
+        }
+        let d = lightcraft_meta::parse_xmp(&x).unwrap();
+        let people: Vec<&str> =
+            d.values.get("Iptc4xmpExt:PersonInImage").map(|v| v.items().iter().filter_map(|i| i.text()).collect()).unwrap_or_default();
+        assert_eq!(people, ["Mimì & <Rodolfo>", "Anna Netrebko, soprano"]);
+    }
+
+    #[test]
+    fn upright_boxes_on_a_turned_photo_come_back_as_written() {
+        // a portrait shot stored landscape (Exif orientation 6): the catalog's size and boxes are upright
+        let mut p = Photo::new(PhotoId(3), Source::File { path: "/x/IMG_3.jpg".into() }, "IMG_3.jpg", "JPEG", 30, 40, "2026-01-01T00:00:00");
+        p.meta.regions = vec![region(0.1, 0.2, 0.3, 0.4, lightcraft_meta::RegionKind::Face, Some("Ann"), None)];
+        let x = sidecar_packet(&p, &lightcraft_catalog::Catalog::new());
+        let sc = parse_sidecar(&x, crate::crs::Target::Rendered).unwrap();
+        let sc = SidecarData { orientation: Some(lightcraft_meta::Orientation::from_exif(6)), ..sc };
+        let mut q = Photo::new(PhotoId(3), p.source.clone(), "IMG_3.jpg", "JPEG", 30, 40, "2026-01-01T00:00:00");
+        merge_into(&mut q, &sc, &[], "now");
+        let r = q.meta.regions[0].rect;
+        assert!((r.x0 - 0.1).abs() < 1e-5 && (r.y0 - 0.2).abs() < 1e-5 && (r.x1 - 0.3).abs() < 1e-5 && (r.y1 - 0.4).abs() < 1e-5, "{r:?}");
+    }
+
+    /// The boxes LightCraft writes come back where they were whichever way the library reads boxes that don't say how the
+    /// photo was turned (`regionFrame`), for every orientation and shape of photo.
+    #[test]
+    fn written_boxes_come_back_in_place_under_either_region_frame() {
+        use lightcraft_meta::{Orientation, RegionFrame};
+        for (w, h) in [(30, 40), (40, 40)] {
+            for o in (1..=8).map(Orientation::from_exif) {
+                let mut p = photo();
+                (p.width, p.height) = (w, h);
+                p.meta.regions = vec![region(0.1, 0.2, 0.3, 0.45, lightcraft_meta::RegionKind::Face, Some("Ann"), None)];
+                p.meta.file_orientation = Some(o);
+                let fresh = sidecar_packets(&p, &lightcraft_catalog::Catalog::new());
+                for x in [Some(fresh.packet), fresh.upright].into_iter().flatten() {
+                    for frame in [RegionFrame::Detect, RegionFrame::Stored] {
+                        let sc = parse_sidecar_with(&x, crate::crs::Target::Rendered, frame).unwrap();
+                        let mut q = photo();
+                        (q.width, q.height) = (w, h);
+                        merge_into(&mut q, &SidecarData { orientation: Some(o), ..sc }, &[], "now");
+                        let r = q.meta.regions[0].rect;
+                        let off = [r.x0 - 0.1, r.y0 - 0.2, r.x1 - 0.3, r.y1 - 0.45].into_iter().fold(0.0, |m: f64, d| m.max(d.abs()));
+                        assert!(off < 1e-5, "{w}x{h} {o:?} {frame:?}: {r:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn saving_fits_regions_and_names_to_the_sidecar_it_replaces() {
+        use lightcraft_meta::RegionKind::Face;
+        // Lightroom-style regions, a face name also in PersonInImage, a name typed in elsewhere, and another app's field
+        let old = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+          <rdf:Description rdf:about="" xmlns:mwg-rs="http://www.metadataworkinggroup.com/schemas/regions/"
+            xmlns:stArea="http://ns.adobe.com/xmp/sType/Area#" xmlns:Iptc4xmpExt="http://iptc.org/std/Iptc4xmpExt/2008-02-29/"
+            xmlns:photomechanic="http://ns.camerabits.com/photomechanic/1.0/" photomechanic:ColorClass="1">
+           <mwg-rs:Regions rdf:parseType="Resource"><mwg-rs:RegionList><rdf:Bag><rdf:li rdf:parseType="Resource">
+            <mwg-rs:Area stArea:x="0.5" stArea:y="0.5" stArea:w="0.2" stArea:h="0.2" stArea:unit="normalized"/>
+            <mwg-rs:Type>Face</mwg-rs:Type><mwg-rs:Name>Old Name</mwg-rs:Name></rdf:li></rdf:Bag></mwg-rs:RegionList></mwg-rs:Regions>
+           <Iptc4xmpExt:PersonInImage><rdf:Bag><rdf:li>Old Name</rdf:li><rdf:li>Typed In Elsewhere</rdf:li></rdf:Bag></Iptc4xmpExt:PersonInImage>
+          </rdf:Description></rdf:RDF></x:xmpmeta>"#;
+        let dir = std::env::temp_dir().join(format!("lc-fit-regions-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.xmp");
+        std::fs::write(&path, old).unwrap();
+        // what a save of `p` leaves in the file: (regions stated?, face names, PersonInImage)
+        let save = |p: &Photo| -> (bool, Vec<String>, Vec<String>) {
+            let (x, merged, _) = contents_over(&path, sidecar_packet(p, &lightcraft_catalog::Catalog::new())).unwrap();
+            assert!(merged);
+            assert!(x.contains("photomechanic:ColorClass=\"1\""), "{x}");
+            std::fs::write(&path, &x).unwrap();
+            let d = lightcraft_meta::parse_xmp(&x).unwrap();
+            let sc = parse_sidecar(&x, crate::crs::Target::Rendered).unwrap();
+            let people = d
+                .values
+                .get("Iptc4xmpExt:PersonInImage")
+                .map(|v| v.items().iter().filter_map(|i| i.text().map(str::to_string)).collect())
+                .unwrap_or_default();
+            (sc.regions.is_some(), sc.regions.unwrap_or_default().into_iter().filter_map(|r| r.name).collect(), people)
+        };
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+
+        // renamed here: the regions follow, the old face's name leaves the list, the typed-in name stays
+        let mut p = photo();
+        p.meta.regions = vec![region(0.4, 0.4, 0.6, 0.6, Face, Some("New Name"), None)];
+        assert_eq!(save(&p), (true, s(&["New Name"]), s(&["New Name", "Typed In Elsewhere"])));
+        // the name cleared: it leaves the list too, the box stays
+        p.meta.regions[0].name = None;
+        assert_eq!(save(&p), (true, s(&[]), s(&["Typed In Elsewhere"])));
+        // named again, then the box removed: the file says the photo has no regions now
+        p.meta.regions[0].name = Some("Jane".into());
+        assert_eq!(save(&p), (true, s(&["Jane"]), s(&["Jane", "Typed In Elsewhere"])));
+        p.meta.regions.clear();
+        assert_eq!(save(&p), (true, s(&[]), s(&["Typed In Elsewhere"])));
+        // saving again changes nothing
+        let before = std::fs::read_to_string(&path).unwrap();
+        save(&p);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_sidecar_that_never_had_regions_gets_none() {
+        let dir = std::env::temp_dir().join(format!("lc-no-regions-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.xmp");
+        let mut p = photo();
+        std::fs::write(&path, sidecar_packet(&p, &lightcraft_catalog::Catalog::new())).unwrap();
+        // only the detector's unnamed box: catalog-only
+        let detected = format!("{}YuNet 2023mar", crate::cmd::face_detect::MARK);
+        p.meta.regions = vec![region(0.1, 0.1, 0.2, 0.2, lightcraft_meta::RegionKind::Face, None, Some(&detected))];
+        let (x, _, _) = contents_over(&path, sidecar_packet(&p, &lightcraft_catalog::Catalog::new())).unwrap();
+        assert!(!x.contains("mwg-rs:Regions") && !x.contains("PersonInImage"), "{x}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn boxes_on_a_turned_file_are_written_as_lightroom_writes_them() {
+        use lightcraft_meta::Orientation::{FlipH, FlipV, Normal, Rotate90, Rotate180, Rotate270, Transpose, Transverse};
+        // a 40 × 30 photo (upright)
+        let mut p = photo();
+        let upright = region(0.1, 0.2, 0.3, 0.6, lightcraft_meta::RegionKind::Face, Some("Ann"), None);
+        p.meta.regions = vec![upright.clone()];
+        for (o, rotation, area, size) in [
+            (Rotate90, Some("-1.57080"), [0.4, 0.8, 0.4, 0.2], (40, 30)),
+            (Rotate270, Some("1.57080"), [0.6, 0.2, 0.4, 0.2], (40, 30)),
+            (Rotate180, Some("3.14159"), [0.8, 0.6, 0.2, 0.4], (40, 30)),
+            (Normal, Some("0.00000"), [0.2, 0.4, 0.2, 0.4], (40, 30)),
+            // mirrored without a turn: upright (MWG can't tell it apart)
+            (FlipH, Some("0.00000"), [0.2, 0.4, 0.2, 0.4], (40, 30)),
+            (FlipV, Some("0.00000"), [0.2, 0.4, 0.2, 0.4], (40, 30)),
+            // mirrored and turned: the stored frame, with the stored size
+            (Transpose, None, [0.4, 0.2, 0.4, 0.2], (30, 40)),
+            (Transverse, None, [0.6, 0.8, 0.4, 0.2], (30, 40)),
+        ] {
+            let x = with_regions(packet_without_regions(&p, &lightcraft_catalog::Catalog::new()), &p, Some(o));
+            assert_eq!(x.contains("<mwg-rs:Rotation>"), rotation.is_some(), "{o:?}: {x}");
+            if let Some(r) = rotation {
+                assert!(x.contains(&format!("<mwg-rs:Rotation>{r}</mwg-rs:Rotation>")), "{o:?}: {x}");
+            }
+            for (tag, v) in ["x", "y", "w", "h"].iter().zip(area) {
+                assert!(x.contains(&format!("<stArea:{tag}>{v:.6}</stArea:{tag}>")), "{o:?} {tag}: {x}");
+            }
+            assert!(x.contains(&format!("<stDim:w>{}</stDim:w>", size.0)) && x.contains(&format!("<stDim:h>{}</stDim:h>", size.1)), "{o:?}: {x}");
+            // read back as LightCraft reads a sidecar (the file's orientation known): the same box, upright
+            let sc = parse_sidecar(&x, crate::crs::Target::Rendered).unwrap().with_orientation_known(Some(o), "/no/such/file");
+            let mut q = photo();
+            merge_into(&mut q, &sc, &[], "now");
+            let got = q.meta.regions[0].rect;
+            let want = upright.rect;
+            assert!(
+                [(got.x0, want.x0), (got.y0, want.y0), (got.x1, want.x1), (got.y1, want.y1)].iter().all(|(a, b)| (a - b).abs() < 1e-5),
+                "{o:?}: {got:?}"
+            );
+        }
+        // a square photo mirrored and turned looks the same either way: upright, as the reader takes it
+        let mut sq = photo();
+        (sq.width, sq.height) = (30, 30);
+        sq.meta.regions = vec![upright.clone()];
+        let x = with_regions(packet_without_regions(&sq, &lightcraft_catalog::Catalog::new()), &sq, Some(Transpose));
+        assert!(x.contains("<stArea:x>0.200000</stArea:x>") && x.contains("<stArea:y>0.400000</stArea:y>"), "{x}");
+    }
+
+    /// A sidecar with Lightroom-style regions (in the order given, upright) and `people` as PersonInImage.
+    fn sidecar_with(regions: &[(f64, f64, f64, f64, Option<&str>)], people: &[&str]) -> String {
+        let mut items = String::new();
+        for (cx, cy, w, h, name) in regions {
+            items.push_str(&format!(
+                "<rdf:li rdf:parseType=\"Resource\"><mwg-rs:Area stArea:x=\"{cx}\" stArea:y=\"{cy}\" stArea:w=\"{w}\" stArea:h=\"{h}\" stArea:unit=\"normalized\"/><mwg-rs:Type>Face</mwg-rs:Type>{}</rdf:li>",
+                name.map(|n| format!("<mwg-rs:Name>{n}</mwg-rs:Name>")).unwrap_or_default()
+            ));
+        }
+        let people: String = people.iter().map(|n| format!("<rdf:li>{n}</rdf:li>")).collect();
+        let people = if people.is_empty() {
+            String::new()
+        } else {
+            format!("<Iptc4xmpExt:PersonInImage><rdf:Bag>{people}</rdf:Bag></Iptc4xmpExt:PersonInImage>")
+        };
+        format!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+          <rdf:Description rdf:about="" xmlns:mwg-rs="http://www.metadataworkinggroup.com/schemas/regions/"
+            xmlns:stArea="http://ns.adobe.com/xmp/sType/Area#" xmlns:Iptc4xmpExt="http://iptc.org/std/Iptc4xmpExt/2008-02-29/"
+            xmlns:photomechanic="http://ns.camerabits.com/photomechanic/1.0/" photomechanic:ColorClass="1">
+           <mwg-rs:Regions rdf:parseType="Resource"><mwg-rs:RegionList><rdf:Bag>{items}</rdf:Bag></mwg-rs:RegionList></mwg-rs:Regions>
+           {people}
+          </rdf:Description></rdf:RDF></x:xmpmeta>"#
+        )
+    }
+
+    /// A scratch sidecar path, unique to the test.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("lc-regions-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("a.xmp")
+    }
+
+    /// Save `p` over `path` as the app does; the new contents.
+    fn save_over(path: &Path, p: &Photo) -> String {
+        let (x, _, _) = contents_over(path, sidecar_packets(p, &lightcraft_catalog::Catalog::new())).unwrap();
+        std::fs::write(path, &x).unwrap();
+        x
+    }
+
+    #[test]
+    fn a_cleared_photo_states_an_empty_list_only_when_its_file_had_regions() {
+        let detected = format!("{}YuNet 2023mar", crate::cmd::face_detect::MARK);
+        let det = || region(0.6, 0.6, 0.7, 0.7, lightcraft_meta::RegionKind::Face, None, Some(&detected));
+        let stated = |x: &str| parse_sidecar(x, crate::crs::Target::Rendered).unwrap().regions;
+
+        // the file had a readable face; the photo has none left, or only the detector's boxes: an empty list
+        for left in [vec![], vec![det()]] {
+            let path = scratch("cleared");
+            std::fs::write(&path, sidecar_with(&[(0.5, 0.5, 0.2, 0.2, Some("Ann"))], &[])).unwrap();
+            let mut p = photo();
+            p.meta.regions = left.clone();
+            let x = save_over(&path, &p);
+            assert_eq!(stated(&x), Some(vec![]), "{left:?}: {x}");
+            assert!(x.contains("photomechanic:ColorClass=\"1\""));
+            // saving again leaves it as it is
+            assert_eq!(save_over(&path, &p), x);
+        }
+        // a file with no list: none, with or without the detector's boxes
+        for left in [vec![], vec![det()]] {
+            let path = scratch("never");
+            let mut p = photo();
+            std::fs::write(&path, sidecar_packet(&p, &lightcraft_catalog::Catalog::new())).unwrap();
+            p.meta.regions = left;
+            let x = save_over(&path, &p);
+            assert!(!x.contains("mwg-rs:Regions"), "{x}");
+        }
+        // a file stating an empty list keeps it
+        let path = scratch("empty");
+        std::fs::write(&path, sidecar_with(&[], &[])).unwrap();
+        let x = save_over(&path, &photo());
+        assert_eq!(stated(&x), Some(vec![]), "{x}");
+        // a list LightCraft reads nothing from (pixel areas with no size): a save leaves it alone
+        let path = scratch("unreadable");
+        let old = sidecar_with(&[(0.5, 0.5, 0.2, 0.2, Some("Ann"))], &[]).replace("stArea:unit=\"normalized\"", "stArea:unit=\"pixel\"");
+        std::fs::write(&path, &old).unwrap();
+        assert_eq!(stated(&old), Some(vec![]), "the reader can't use pixel areas without a size");
+        let x = save_over(&path, &photo());
+        assert!(x.contains("stArea:unit=\"pixel\"") && x.contains("<mwg-rs:Name>Ann</mwg-rs:Name>"), "kept: {x}");
+        // a catalog box is clipped to the photo; one with no area left (a coordinate that isn't a number, empty,
+        // entirely off the photo, or infinite on the same side) counts as none, while one an infinite edge clips to
+        // the photo's edge is written
+        for bad in [
+            region(f64::NAN, 0.1, 0.2, 0.2, lightcraft_meta::RegionKind::Face, Some("Nan"), None),
+            region(0.3, 0.3, 0.3, 0.5, lightcraft_meta::RegionKind::Face, Some("Flat"), None),
+            region(1.2, 1.2, 1.5, 1.5, lightcraft_meta::RegionKind::Face, Some("Off"), None),
+            region(f64::NEG_INFINITY, 0.1, f64::INFINITY, 0.2, lightcraft_meta::RegionKind::Face, Some("Inf"), None),
+            region(f64::INFINITY, 0.1, f64::INFINITY, 0.2, lightcraft_meta::RegionKind::Face, Some("BothInf"), None),
+        ] {
+            let path = scratch("bad");
+            let mut p = photo();
+            std::fs::write(&path, sidecar_packet(&p, &lightcraft_catalog::Catalog::new())).unwrap();
+            p.meta.regions = vec![bad.clone()];
+            let x = save_over(&path, &p);
+            // (−∞..+∞ clips to the photo's width and is written: x 0..1, y as given)
+            if bad.name.as_deref() == Some("Inf") {
+                let r = stated(&x).unwrap_or_default();
+                assert_eq!(r.len(), 1, "{x}");
+                let g = r[0].rect;
+                assert!([(g.x0, 0.0), (g.y0, 0.1), (g.x1, 1.0), (g.y1, 0.2)].iter().all(|(a, b)| (a - b).abs() < 1e-5), "{g:?}");
+            } else {
+                assert!(!x.contains("mwg-rs:Regions"), "{bad:?}: {x}");
+            }
+        }
+    }
+
+    /// An entry LightCraft can't read: a box in pixels in a list with no size, named "Pixel Box", with a field of a
+    /// namespace of its own declared on the description (as another app would write it).
+    const PIXEL_ENTRY: &str = r#"<rdf:li rdf:parseType="Resource"><mwg-rs:Area stArea:x="120" stArea:y="80" stArea:w="40" stArea:h="40" stArea:unit="pixel"/><mwg-rs:Type>Face</mwg-rs:Type><mwg-rs:Name>Pixel Box</mwg-rs:Name><other:note>kept as is &amp; untouched</other:note></rdf:li>"#;
+
+    /// [`sidecar_with`] plus [`PIXEL_ENTRY`] at the end of its list.
+    fn sidecar_with_pixel_entry(regions: &[(f64, f64, f64, f64, Option<&str>)]) -> String {
+        sidecar_with(regions, &[])
+            .replace("</rdf:Bag></mwg-rs:RegionList>", &format!("{PIXEL_ENTRY}</rdf:Bag></mwg-rs:RegionList>"))
+            .replace("photomechanic:ColorClass", "xmlns:other=\"http://example.com/other/\" photomechanic:ColorClass")
+    }
+
+    /// The region entries a sidecar has, readable or not, by name.
+    fn entry_names(x: &str) -> Vec<String> {
+        let d = lightcraft_meta::parse_xmp(x).unwrap();
+        d.values
+            .get("mwg-rs:Regions")
+            .and_then(|r| r.field("mwg-rs:RegionList"))
+            .map(|l| l.items().iter().map(|i| i.field("mwg-rs:Name").and_then(|n| n.text()).unwrap_or("").to_string()).collect())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn entries_lightcraft_cant_read_are_kept_when_the_list_is_written() {
+        use lightcraft_meta::RegionKind::Face;
+        let detected = format!("{}YuNet 2023mar", crate::cmd::face_detect::MARK);
+        let path = scratch("pixel-entry");
+        std::fs::write(&path, sidecar_with_pixel_entry(&[(0.5, 0.5, 0.2, 0.2, Some("Ann"))])).unwrap();
+        // as imported: Ann (the pixel box can't be read), and a face the detector found
+        let mut p = photo();
+        merge_into(&mut p, &parse_sidecar(&std::fs::read_to_string(&path).unwrap(), crate::crs::Target::Rendered).unwrap(), &[], "now");
+        assert_eq!(p.meta.regions.len(), 1);
+        p.meta.regions.push(region(0.05, 0.05, 0.15, 0.15, Face, None, Some(&detected)));
+
+        // naming the detected face writes the list: Ann, the new face, and the pixel box as it was
+        p.meta.regions[1].name = Some("Bob".into());
+        let x = save_over(&path, &p);
+        assert_eq!(entry_names(&x), ["Ann", "Bob", "Pixel Box"], "{x}");
+        assert!(x.contains("stArea:x=\"120\"") && x.contains("stArea:unit=\"pixel\"") && x.contains("kept as is &amp; untouched"), "{x}");
+        // its boxes in pixels had no size to go by and still have none (the photo's would give them one)
+        assert!(!x.contains("AppliedToDimensions"), "{x}");
+        // still readable: the catalog's two, nothing else
+        let read: Vec<Option<String>> =
+            parse_sidecar(&x, crate::crs::Target::Rendered).unwrap().regions.unwrap().into_iter().map(|r| r.name).collect();
+        assert_eq!(read, [Some("Ann".to_string()), Some("Bob".to_string())]);
+        // a second save changes nothing
+        assert_eq!(save_over(&path, &p), x);
+
+        // removing Ann, then Bob: the pixel box stays through both
+        p.meta.regions.remove(0);
+        assert_eq!(entry_names(&save_over(&path, &p)), ["Bob", "Pixel Box"]);
+        p.meta.regions.clear();
+        let x = save_over(&path, &p);
+        assert_eq!(entry_names(&x), ["Pixel Box"], "{x}");
+        assert!(x.contains("kept as is &amp; untouched"), "{x}");
+        assert_eq!(parse_sidecar(&x, crate::crs::Target::Rendered).unwrap().regions, Some(vec![]));
+        assert_eq!(save_over(&path, &p), x, "stable");
+        // and a face named again joins it
+        p.meta.regions.push(region(0.3, 0.3, 0.4, 0.4, Face, Some("Cy"), None));
+        assert_eq!(entry_names(&save_over(&path, &p)), ["Cy", "Pixel Box"]);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn boxes_go_upright_when_a_kept_pixel_entry_takes_the_lists_size_away() {
+        use lightcraft_meta::Orientation::{Rotate90, Transpose, Transverse};
+        let upright = lightcraft_meta::Rect { x0: 0.1, y0: 0.2, x1: 0.3, y1: 0.6 };
+        let read_back = |x: &str, o| {
+            let sc = parse_sidecar(x, crate::crs::Target::Rendered).unwrap().with_orientation_known(Some(o), "/no/such/file");
+            let mut q = photo();
+            merge_into(&mut q, &sc, &[], "now");
+            q.meta.regions.iter().find(|r| r.name.as_deref() == Some("Ann")).map(|r| r.rect).unwrap()
+        };
+        let near = |g: lightcraft_meta::Rect| [(g.x0, 0.1), (g.y0, 0.2), (g.x1, 0.3), (g.y1, 0.6)].iter().all(|(a, b)| (a - b).abs() < 1e-5);
+        for o in [Transpose, Transverse, Rotate90] {
+            let mut p = photo();
+            p.meta.file_orientation = Some(o);
+            p.meta.regions =
+                vec![lightcraft_meta::Region { rect: upright, kind: lightcraft_meta::RegionKind::Face, name: Some("Ann".into()), description: None }];
+
+            // a sidecar with a pixel box and no size: the list keeps having no size, so the boxes can't be in a frame
+            // only the size tells (5, 7) and go upright; a rotation still says Lightroom's frame (6)
+            let path = scratch("upright-fallback");
+            std::fs::write(&path, sidecar_with_pixel_entry(&[])).unwrap();
+            let x = save_over(&path, &p);
+            assert!(!x.contains("AppliedToDimensions") && x.contains("stArea:unit=\"pixel\""), "{o:?}: {x}");
+            assert!(near(read_back(&x, o)), "{o:?}: {:?} {x}", read_back(&x, o));
+            assert_eq!(x.contains("<mwg-rs:Rotation>-1.57080<"), o == Rotate90, "{o:?}");
+            assert_eq!(save_over(&path, &p), x, "{o:?}: stable");
+
+            // with no pixel box to keep, the list has its size and 5, 7 are in the stored frame
+            let path = scratch("stored-frame");
+            std::fs::write(&path, sidecar_with(&[], &[])).unwrap();
+            let x = save_over(&path, &p);
+            assert!(x.contains("AppliedToDimensions"), "{o:?}: {x}");
+            if o != Rotate90 {
+                assert!(x.contains("<stDim:w>30</stDim:w>"), "{o:?}: stored size: {x}");
+            }
+            assert!(near(read_back(&x, o)), "{o:?}: {:?}", read_back(&x, o));
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
+    }
+
+    /// Review of #4512: a kept entry LightCraft can't read but that has a `mwg-rs:Rotation` makes readers take the
+    /// whole list as marked by rotation, its size ignored. Boxes on an Exif 5 or 7 photo, which only that size would
+    /// put in the stored frame, are written upright then.
+    #[test]
+    fn boxes_go_upright_when_a_kept_entry_has_a_rotation() {
+        use lightcraft_meta::Orientation::{Transpose, Transverse};
+        let upright = lightcraft_meta::Rect { x0: 0.1, y0: 0.2, x1: 0.3, y1: 0.6 };
+        let ann = |x: &str, o| {
+            let sc = parse_sidecar(x, crate::crs::Target::Rendered).unwrap().with_orientation_known(Some(o), "/no/such/file");
+            let mut q = photo();
+            merge_into(&mut q, &sc, &[], "now");
+            q.meta.regions.iter().find(|r| r.name.as_deref() == Some("Ann")).map(|r| r.rect).unwrap()
+        };
+        let near = |g: lightcraft_meta::Rect| [(g.x0, 0.1), (g.y0, 0.2), (g.x1, 0.3), (g.y1, 0.6)].iter().all(|(a, b)| (a - b).abs() < 1e-5);
+        // a zero-width box (unreadable, so kept as it is), with or without a rotation of 0
+        let with_entry = |rotation: bool| {
+            let x = sidecar_with(&[(0.5, 0.5, 0.0, 0.2, None)], &[]);
+            let end = "<mwg-rs:Type>Face</mwg-rs:Type></rdf:li>";
+            if rotation { x.replacen(end, "<mwg-rs:Type>Face</mwg-rs:Type><mwg-rs:Rotation>0</mwg-rs:Rotation></rdf:li>", 1) } else { x }
+        };
+        for o in [Transpose, Transverse] {
+            let mut p = photo();
+            p.meta.file_orientation = Some(o);
+            p.meta.regions =
+                vec![lightcraft_meta::Region { rect: upright, kind: lightcraft_meta::RegionKind::Face, name: Some("Ann".into()), description: None }];
+
+            let path = scratch("kept-rotation");
+            std::fs::write(&path, with_entry(true)).unwrap();
+            let x = save_over(&path, &p);
+            assert!(x.contains("stArea:w=\"0\"") && x.contains("<mwg-rs:Rotation>0</mwg-rs:Rotation>"), "{o:?}: kept: {x}");
+            assert_eq!(parse_sidecar(&x, crate::crs::Target::Rendered).unwrap().regions_drawn_on, None, "{o:?}: readers ignore the size");
+            assert!(near(ann(&x, o)), "{o:?}: {:?} {x}", ann(&x, o));
+            assert_eq!(save_over(&path, &p), x, "{o:?}: stable");
+
+            // without the rotation the list's size tells the stored frame, which the boxes are written in
+            let path = scratch("kept-no-rotation");
+            std::fs::write(&path, with_entry(false)).unwrap();
+            let x = save_over(&path, &p);
+            assert!(x.contains("stArea:w=\"0\"") && x.contains("<stDim:w>30</stDim:w>"), "{o:?}: stored frame: {x}");
+            assert!(near(ann(&x, o)), "{o:?}: {:?}", ann(&x, o));
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
+    }
+
+    #[test]
+    fn a_kept_entry_keeps_its_size_when_the_list_had_one() {
+        // an entry off the photo in a list with a size: unreadable, kept, and the list keeps its size when cleared
+        let path = scratch("off-photo");
+        let old = sidecar_with(&[(0.5, 0.5, 0.2, 0.2, Some("Ann")), (5.0, 5.0, 0.1, 0.1, Some("Off"))], &[]).replace(
+            "<mwg-rs:RegionList>",
+            "<mwg-rs:AppliedToDimensions stDim:w=\"300\" stDim:h=\"200\" stDim:unit=\"pixel\" xmlns:stDim=\"http://ns.adobe.com/xap/1.0/sType/Dimensions#\"/><mwg-rs:RegionList>",
+        );
+        std::fs::write(&path, &old).unwrap();
+        let mut p = photo();
+        merge_into(&mut p, &parse_sidecar(&old, crate::crs::Target::Rendered).unwrap(), &[], "now");
+        assert_eq!(p.meta.regions.len(), 1, "Off can't be read");
+        p.meta.regions.clear();
+        let x = save_over(&path, &p);
+        assert_eq!(entry_names(&x), ["Off"], "{x}");
+        assert!(x.contains("<stDim:w>300</stDim:w>") && x.contains("<stDim:h>200</stDim:h>"), "{x}");
+        assert_eq!(save_over(&path, &p), x, "stable");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_list_whose_unreadable_entries_cant_be_singled_out_is_left_as_it_is() {
+        // LightCraft's reader takes a sidecar roxmltree won't parse (one with a DTD): the unreadable entry can't be
+        // singled out, so rather than lose it the save leaves the file's list as it is
+        let path = scratch("odd-list");
+        let old = sidecar_with_pixel_entry(&[(0.5, 0.5, 0.2, 0.2, Some("Ann"))]).replace(
+            "</rdf:Description>",
+            "<Iptc4xmpExt:PersonInImage><rdf:Bag><rdf:li>Ann</rdf:li></rdf:Bag></Iptc4xmpExt:PersonInImage></rdf:Description>",
+        );
+        let odd = format!("<!DOCTYPE x:xmpmeta []>\n{old}");
+        assert!(lightcraft_meta::parse_xmp(&odd).is_ok(), "LightCraft's reader takes it");
+        assert!(unreadable_regions(&odd, &lightcraft_meta::parse_xmp(&odd).unwrap(), 1).is_none(), "roxmltree doesn't");
+        let mut p = photo();
+        // Ann renamed, or her box removed: either way the list and the names the file has stay together
+        for regions in [vec![region(0.4, 0.4, 0.6, 0.6, lightcraft_meta::RegionKind::Face, Some("New"), None)], vec![]] {
+            std::fs::write(&path, &odd).unwrap();
+            p.meta.regions = regions;
+            let (x, _, _) = contents_over(&path, sidecar_packet(&p, &lightcraft_catalog::Catalog::new())).unwrap();
+            assert_eq!(entry_names(&x), ["Ann", "Pixel Box"], "the file's list is left: {x}");
+            assert_eq!(people_in(&x), ["Ann"], "and the names that go with it: {x}");
+        }
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// The `Iptc4xmpExt:PersonInImage` names a packet lists.
+    fn people_in(x: &str) -> Vec<String> {
+        let d = lightcraft_meta::parse_xmp(x).unwrap();
+        d.values.get("Iptc4xmpExt:PersonInImage").map(|v| v.items().iter().filter_map(|i| i.text().map(str::to_string)).collect()).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_box_too_small_to_write_takes_its_name_with_it() {
+        use lightcraft_meta::RegionKind::Face;
+        let mut p = photo();
+        // narrower than the six decimals a box is written with: it would be written as 0 wide, and dropped on reading
+        p.meta.regions = vec![region(0.25, 0.2, 0.2500004, 0.4, Face, Some("Tiny"), None), region(0.5, 0.5, 0.6, 0.6, Face, Some("Ann"), None)];
+        let x = sidecar_packet(&p, &lightcraft_catalog::Catalog::new());
+        assert_eq!((entry_names(&x), people_in(&x)), (vec!["Ann".to_string()], vec!["Ann".to_string()]), "{x}");
+    }
+
+    #[test]
+    fn names_are_listed_once_as_written() {
+        use lightcraft_meta::RegionKind::Face;
+        let mut p = photo();
+        // a control character XML can't carry is dropped: "a\u{1}b" is written "ab", and a name of nothing else isn't one
+        p.meta.regions = vec![
+            region(0.1, 0.1, 0.2, 0.2, Face, Some("a\u{1}b"), None),
+            region(0.3, 0.3, 0.4, 0.4, Face, Some("ab"), None),
+            region(0.5, 0.5, 0.6, 0.6, Face, Some("\u{2}"), None),
+        ];
+        let x = sidecar_packet(&p, &lightcraft_catalog::Catalog::new());
+        assert_eq!(people_in(&x), ["ab"], "{x}");
+        assert_eq!(entry_names(&x), ["ab", "ab", ""], "{x}");
+    }
+
+    #[test]
+    fn a_person_typed_in_elsewhere_stays_when_a_pet_has_the_same_name() {
+        let path = scratch("pet-name");
+        let old =
+            sidecar_with(&[(0.5, 0.5, 0.2, 0.2, Some("Rex"))], &["Rex"]).replace("<mwg-rs:Type>Face</mwg-rs:Type>", "<mwg-rs:Type>Pet</mwg-rs:Type>");
+        std::fs::write(&path, &old).unwrap();
+        let mut p = photo();
+        merge_into(&mut p, &parse_sidecar(&old, crate::crs::Target::Rendered).unwrap(), &[], "now");
+        assert_eq!(p.meta.regions[0].kind, lightcraft_meta::RegionKind::Pet);
+        assert_eq!(people_in(&save_over(&path, &p)), ["Rex"]);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn boxes_in_pixels_of_another_size_keep_the_files_list() {
+        // a box in pixels off a 300 × 200 photo: unreadable, and on the photo if the list took a 600 × 400 size
+        let path = scratch("pixels-resized");
+        let off = r#"<rdf:li rdf:parseType="Resource"><mwg-rs:Area stArea:x="450" stArea:y="80" stArea:w="40" stArea:h="40" stArea:unit="pixel"/><mwg-rs:Type>Face</mwg-rs:Type><mwg-rs:Name>Off</mwg-rs:Name></rdf:li>"#;
+        let old = sidecar_with(&[(0.5, 0.5, 0.2, 0.2, Some("Ann"))], &["Ann"])
+            .replace("</rdf:Bag></mwg-rs:RegionList>", &format!("{off}</rdf:Bag></mwg-rs:RegionList>"))
+            .replace(
+                "<mwg-rs:RegionList>",
+                "<mwg-rs:AppliedToDimensions stDim:w=\"300\" stDim:h=\"200\" stDim:unit=\"pixel\" xmlns:stDim=\"http://ns.adobe.com/xap/1.0/sType/Dimensions#\"/><mwg-rs:RegionList>",
+            );
+        std::fs::write(&path, &old).unwrap();
+        let mut p = photo();
+        (p.width, p.height) = (600, 400);
+        p.meta.regions = vec![region(0.1, 0.1, 0.2, 0.2, lightcraft_meta::RegionKind::Face, Some("New"), None)];
+        let x = save_over(&path, &p);
+        assert_eq!((entry_names(&x), people_in(&x)), (vec!["Ann".to_string(), "Off".to_string()], vec!["Ann".to_string()]), "{x}");
+        let read: Vec<String> =
+            parse_sidecar(&x, crate::crs::Target::Rendered).unwrap().regions.unwrap_or_default().into_iter().filter_map(|r| r.name).collect();
+        assert_eq!(read, ["Ann"], "Off stays off the photo");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_kept_entry_keeps_the_namespaces_its_fields_had() {
+        // an entry off the photo (kept as written) with a field in `p` as the description binds it, then a field
+        // binding `p` again for itself
+        let path = scratch("rebound-prefix");
+        let old = sidecar_with(&[(0.5, 0.5, 0.2, 0.2, Some("Ann")), (5.0, 5.0, 0.1, 0.1, Some("Off"))], &[])
+            .replace(
+                "<mwg-rs:Name>Off</mwg-rs:Name>",
+                "<mwg-rs:Name>Off</mwg-rs:Name><p:a>outer</p:a><p:b xmlns:p=\"urn:inner\">inner</p:b><q:c>own</q:c>",
+            )
+            .replace("photomechanic:ColorClass", "xmlns:p=\"urn:outer\" photomechanic:ColorClass");
+        // and one in `q`, which the entry itself binds, with spaces round the `=`
+        let (before, entry) = old.split_at(old.rfind("<rdf:li").unwrap());
+        let old = format!("{before}{}", entry.replacen("<rdf:li", "<rdf:li xmlns:q = 'urn:q'", 1));
+        std::fs::write(&path, &old).unwrap();
+        let mut p = photo();
+        p.meta.regions = vec![region(0.1, 0.1, 0.2, 0.2, lightcraft_meta::RegionKind::Face, Some("New"), None)];
+        let x = save_over(&path, &p);
+        assert_eq!(entry_names(&x), ["New", "Off"], "{x}");
+        let doc = roxmltree::Document::parse(&x).unwrap();
+        let ns = |text: &str| doc.descendants().find(|n| n.is_element() && n.text() == Some(text)).and_then(|n| n.tag_name().namespace());
+        assert_eq!((ns("outer"), ns("inner"), ns("own")), (Some("urn:outer"), Some("urn:inner"), Some("urn:q")), "{x}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn reading_back_keeps_the_detectors_boxes_but_not_on_a_face_the_file_has() {
+        let detected = format!("{}YuNet 2023mar", crate::cmd::face_detect::MARK);
+        let mut p = photo();
+        p.meta.regions = vec![
+            // the same face as the file's Ann (named in another library)
+            region(0.41, 0.41, 0.6, 0.6, lightcraft_meta::RegionKind::Face, None, Some(&detected)),
+            // a face the file doesn't have
+            region(0.05, 0.05, 0.15, 0.15, lightcraft_meta::RegionKind::Face, None, Some(&detected)),
+            // a box another app drew, gone from the file now
+            region(0.7, 0.7, 0.9, 0.9, lightcraft_meta::RegionKind::Face, None, None),
+        ];
+        let sc = parse_sidecar(&sidecar_with(&[(0.5, 0.5, 0.2, 0.2, Some("Ann"))], &[]), crate::crs::Target::Rendered).unwrap();
+        merge_into(&mut p, &sc, &[], "now");
+        let got: Vec<(Option<&str>, f64)> = p.meta.regions.iter().map(|r| (r.name.as_deref(), r.rect.x0)).collect();
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(got[0].0, Some("Ann"));
+        assert!((got[1].1 - 0.05).abs() < 1e-9, "{got:?}");
+    }
+
+    /// A random box: one in ten is odd. It hangs off an edge (written clipped), or has no area left after clipping
+    /// (a coordinate that isn't a number, empty, entirely off the photo: not written).
+    fn box_at(next: &mut impl FnMut(usize) -> usize) -> lightcraft_meta::Rect {
+        if next(10) == 0 {
+            match next(4) {
+                0 => lightcraft_meta::Rect { x0: f64::NAN, y0: 0.1, x1: 0.2, y1: 0.3 },
+                1 => lightcraft_meta::Rect { x0: 0.5, y0: 0.5, x1: 0.5, y1: 0.9 },
+                2 => lightcraft_meta::Rect { x0: 1.1, y0: 1.1, x1: 1.4, y1: 1.4 },
+                _ => lightcraft_meta::Rect { x0: -0.2, y0: 0.9, x1: 0.1, y1: 1.3 },
+            }
+        } else {
+            let (x, y) = (next(80) as f64 / 100.0, next(80) as f64 / 100.0);
+            lightcraft_meta::Rect { x0: x, y0: y, x1: x + 0.02 + next(18) as f64 / 100.0, y1: y + 0.02 + next(18) as f64 / 100.0 }
+        }
+    }
+
+    #[test]
+    fn a_detector_box_gives_way_at_an_intersection_over_union_of_one_half() {
+        let detected = format!("{}YuNet 2023mar", crate::cmd::face_detect::MARK);
+        // the file's face: 0.2 × 0.2 at (0.4, 0.4)
+        let sc = parse_sidecar(&sidecar_with(&[(0.5, 0.5, 0.2, 0.2, Some("Ann"))], &[]), crate::crs::Target::Rendered).unwrap();
+        // the same size, moved right: 60 % of each box in common is IoU 0.12·0.2 / (2·0.04 − 0.024) ≈ 0.43 (kept);
+        // 70 % is 0.14·0.2 / (0.08 − 0.028) ≈ 0.54 (dropped)
+        for (shift, kept) in [(0.08, true), (0.06, false), (0.0, false), (0.2, true)] {
+            let mut p = photo();
+            p.meta.regions = vec![region(0.4 + shift, 0.4, 0.6 + shift, 0.6, lightcraft_meta::RegionKind::Face, None, Some(&detected))];
+            merge_into(&mut p, &sc, &[], "now");
+            assert_eq!(p.meta.regions.len(), if kept { 2 } else { 1 }, "shift {shift}: {:?}", p.meta.regions);
+        }
+    }
+
+    /// Hundreds of random edits, each saved over the last sidecar: the file always says exactly what the catalog
+    /// would write, reading it back gives the catalog's boxes, the names typed elsewhere survive, and a second save
+    /// changes nothing. Bad boxes, odd names and clears included.
+    #[test]
+    fn random_edits_keep_the_sidecar_and_the_catalog_in_step() {
+        use lightcraft_meta::RegionKind::{Face, Pet};
+        let detected = format!("{}YuNet 2023mar", crate::cmd::face_detect::MARK);
+        let names = [
+            "Ann",
+            "ann",
+            "Mimì",
+            "A & B <c> \"d\" 'e'",
+            "  Padded  ",
+            "",
+            "   ",
+            "x,y]z|{w}",
+            "Ünïcödé 名前",
+            "a\u{1}b",
+            "Rodolfo [tenor]",
+            "Very Long Name Very Long Name Very Long Name Very Long Name Very Long Name Very Long Name",
+        ];
+        // eight runs by default; LC_REGION_FUZZ_RUNS=n for more
+        let runs: u64 = std::env::var("LC_REGION_FUZZ_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
+        for run in 0..runs {
+            let mut seed: u64 = 0x5eed_1234_abcd ^ run.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut next = move |n: usize| -> usize {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((seed >> 33) as usize) % n.max(1)
+            };
+            let path = scratch(&format!("random-{run}"));
+            // start from a sidecar another app wrote: a named face and a name typed in elsewhere
+            let start = sidecar_with(&[(0.5, 0.5, 0.2, 0.2, Some("Lightroom Face"))], &["Typed Elsewhere", "Lightroom Face"])
+                .replace("</rdf:Bag></mwg-rs:RegionList>", &format!("{PIXEL_ENTRY}</rdf:Bag></mwg-rs:RegionList>"))
+                .replace("photomechanic:ColorClass", "xmlns:other=\"http://example.com/other/\" photomechanic:ColorClass");
+            std::fs::write(&path, start).unwrap();
+            let mut p = photo();
+            merge_into(&mut p, &parse_sidecar(&std::fs::read_to_string(&path).unwrap(), crate::crs::Target::Rendered).unwrap(), &[], "now");
+            let clean = |n: &str| n.chars().filter(|c| !c.is_control()).collect::<String>().trim().to_string();
+            let mut had_regions = true;
+            for step in 0..400 {
+                let n = p.meta.regions.len();
+                match next(8) {
+                    0 => {
+                        let rect = box_at(&mut next);
+                        let kind = if next(8) == 0 { Pet } else { Face };
+                        p.meta.regions.push(lightcraft_meta::Region { rect, kind, name: Some(names[next(names.len())].into()), description: None });
+                    }
+                    1 => {
+                        let rect = box_at(&mut next);
+                        p.meta.regions.push(lightcraft_meta::Region { rect, kind: Face, name: None, description: Some(detected.clone()) });
+                    }
+                    2 if n > 0 => p.meta.regions[next(n)].name = Some(names[next(names.len())].into()),
+                    3 if n > 0 => p.meta.regions[next(n)].name = None,
+                    4 if n > 0 => {
+                        p.meta.regions.remove(next(n));
+                    }
+                    5 if n > 0 => {
+                        let from = p.meta.regions[next(n)].name.clone();
+                        let to = names[next(names.len())];
+                        for r in &mut p.meta.regions {
+                            if r.name == from {
+                                r.name = Some(to.into());
+                            }
+                        }
+                    }
+                    6 => p.meta.regions.clear(),
+                    _ => p.rating = next(6) as u8, // a save that changes no region
+                }
+
+                let x = save_over(&path, &p);
+                let sc = parse_sidecar(&x, crate::crs::Target::Rendered).unwrap();
+                let want: Vec<&lightcraft_meta::Region> = file_regions(&p);
+                // the file's list is exactly what the catalog writes (or an empty one once it had regions)
+                match &sc.regions {
+                    Some(got) => {
+                        assert_eq!(got.len(), want.len(), "run {run} step {step}: {x}");
+                        for (g, w) in got.iter().zip(&want) {
+                            let wr = w.rect.intersect(&lightcraft_meta::Rect::UNIT);
+                            assert!(
+                                [(g.rect.x0, wr.x0), (g.rect.y0, wr.y0), (g.rect.x1, wr.x1), (g.rect.y1, wr.y1)]
+                                    .iter()
+                                    .all(|(a, b)| (a - b).abs() < 1e-5),
+                                "run {run} step {step}: {g:?} vs {w:?}"
+                            );
+                            let wn = w.name.as_deref().map(clean).filter(|n| !n.is_empty());
+                            assert_eq!(g.name.as_deref().map(str::trim), wn.as_deref(), "run {run} step {step}");
+                            assert_eq!(g.kind, w.kind, "run {run} step {step}");
+                        }
+                    }
+                    None => assert!(want.is_empty() && !had_regions, "run {run} step {step}: list missing: {x}"),
+                }
+                had_regions |= sc.regions.as_ref().is_some_and(|r| !r.is_empty());
+                // the entry LightCraft can't read is there, last, every time
+                assert_eq!(entry_names(&x).last().map(String::as_str), Some("Pixel Box"), "run {run} step {step}: {x}");
+                assert_eq!(entry_names(&x).len(), want.len() + 1, "run {run} step {step}");
+                assert!(x.contains("kept as is &amp; untouched"), "run {run} step {step}");
+                // the names on the faces, each once, then the one typed elsewhere
+                let d = lightcraft_meta::parse_xmp(&x).unwrap();
+                let people: Vec<String> = d
+                    .values
+                    .get("Iptc4xmpExt:PersonInImage")
+                    .map(|v| v.items().iter().filter_map(|i| i.text().map(str::to_string)).collect())
+                    .unwrap_or_default();
+                let mut expect: Vec<String> = Vec::new();
+                for r in file_regions(&p).into_iter().filter(|r| r.kind == Face) {
+                    let n = clean(r.name.as_deref().unwrap_or(""));
+                    if !n.is_empty() && !expect.iter().any(|e| e.to_lowercase() == n.to_lowercase()) {
+                        expect.push(n);
+                    }
+                }
+                if !expect.iter().any(|e| e.to_lowercase() == "typed elsewhere") {
+                    expect.push("Typed Elsewhere".into());
+                }
+                let people: Vec<String> = people.iter().map(|n| clean(n)).collect();
+                assert_eq!(people, expect, "run {run} step {step}: {x}");
+                // reading the file back gives the catalog's boxes: the written ones, then the detector's not on a written face
+                let mut q = p.clone();
+                merge_into(&mut q, &sc, &[], "now");
+                let written = want.len();
+                assert!(q.meta.regions.len() >= written, "run {run} step {step}");
+                for d in &q.meta.regions[written..] {
+                    assert!(is_detected(d) && d.name.as_deref().is_none_or(|n| n.trim().is_empty()), "run {run} step {step}: {d:?}");
+                }
+                // and a second save changes nothing
+                assert_eq!(save_over(&path, &p), x, "run {run} step {step}: not stable");
+            }
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
+    }
+
+    #[test]
+    fn a_save_takes_the_orientation_from_the_catalog_and_never_reads_the_file() {
+        let mut p = photo();
+        p.meta.regions = vec![region(0.1, 0.2, 0.3, 0.6, lightcraft_meta::RegionKind::Face, Some("Ann"), None)];
+        // no file at the photo's path: the catalog's orientation is enough
+        p.meta.file_orientation = Some(lightcraft_meta::Orientation::Rotate90);
+        assert!(sidecar_packet(&p, &lightcraft_catalog::Catalog::new()).contains("<mwg-rs:Rotation>-1.57080</mwg-rs:Rotation>"));
+        // a turned file the catalog knows nothing about: not read, the boxes are written upright
+        let dir = std::env::temp_dir().join(format!("lc-no-read-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("t.jpg");
+        let img = lightcraft_raster::Rgba8::from_fn(32, 24, |_, _| [1, 2, 3, 255]);
+        let exif = lightcraft_meta::write_exif(&lightcraft_meta::Metadata {
+            orientation: Some(lightcraft_meta::Orientation::Rotate90),
+            ..Default::default()
+        });
+        let bytes = lightcraft_codecs::encode_jpeg(
+            &lightcraft_codecs::EncodeImage::rgba8(&img),
+            90,
+            Default::default(),
+            &lightcraft_codecs::EncodeMeta { exif: Some(&exif), ..Default::default() },
+        )
+        .unwrap();
+        std::fs::write(&file, bytes).unwrap();
+        assert_eq!(upright_orientation(&file.to_string_lossy(), u64::MAX).kept, Some(lightcraft_meta::Orientation::Rotate90));
+        p.source = Source::File { path: file.to_string_lossy().into() };
+        p.meta.file_orientation = None;
+        assert!(!sidecar_packet(&p, &lightcraft_catalog::Catalog::new()).contains("<mwg-rs:Rotation>-1.57080<"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_image_that_fails_to_read_is_unreadable_not_a_missing_packet() {
+        // an image that opens but can't be read: unreadable, so no orientation-only update reports it read
+        let dir = std::env::temp_dir().join(format!("lc-jpeg-unreadable-{}", std::process::id()));
+        let fake = dir.join("a.jpg");
+        std::fs::create_dir_all(&fake).unwrap();
+        let lookup = SidecarLookup { naming: SidecarNaming::Stem, owns_stem: true, region_frame: Default::default() };
+        assert!(read_packet(&fake.to_string_lossy(), MediaKind::Image, lookup).is_err(), "a directory opened as a JPEG");
+        // a clean scan without a packet stays a missing packet
+        let plain = dir.join("b.jpg");
+        std::fs::write(&plain, [0xff, 0xd8, 0xff, 0xd9]).unwrap();
+        let lookup = SidecarLookup { naming: SidecarNaming::Stem, owns_stem: true, region_frame: Default::default() };
+        assert_eq!(read_packet(&plain.to_string_lossy(), MediaKind::Image, lookup), Ok(None));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_orientation_backfill_reads_no_more_than_its_limit() {
+        let dir = std::env::temp_dir().join(format!("lc-upright-limit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("t.jpg");
+        let img = lightcraft_raster::Rgba8::from_fn(32, 24, |_, _| [1, 2, 3, 255]);
+        let exif = lightcraft_meta::write_exif(&lightcraft_meta::Metadata {
+            orientation: Some(lightcraft_meta::Orientation::Rotate90),
+            ..Default::default()
+        });
+        let bytes = lightcraft_codecs::encode_jpeg(
+            &lightcraft_codecs::EncodeImage::rgba8(&img),
+            90,
+            Default::default(),
+            &lightcraft_codecs::EncodeMeta { exif: Some(&exif), ..Default::default() },
+        )
+        .unwrap();
+        std::fs::write(&file, &bytes).unwrap();
+        let path = file.to_string_lossy();
+        let turned = Some(lightcraft_meta::Orientation::Rotate90);
+        assert_eq!(upright_orientation(&path, crate::read_file::MAX_MEDIA_BYTES), crate::files::Orientations { kept: turned, read_by: turned });
+        // a file past the limit isn't read (nor held in memory) at all
+        assert_eq!(upright_orientation(&path, bytes.len() as u64 - 1), crate::files::Orientations::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exports_carry_no_regions() {
+        let mut p = photo();
+        p.meta.regions = vec![region(0.1, 0.2, 0.3, 0.5, lightcraft_meta::RegionKind::Face, Some("Ann"), None)];
+        let x = sidecar_packet_with(&p, &lightcraft_catalog::Catalog::new(), false, None, crate::export::MetadataPolicy::All);
+        assert!(!x.contains("mwg-rs:Regions>") && !x.contains("PersonInImage>"), "{x}");
     }
 
     #[test]

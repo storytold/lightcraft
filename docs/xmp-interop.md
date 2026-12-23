@@ -117,6 +117,8 @@ the only copy of those edits outside that application's catalog. Saving never dr
   from what the sidecar said.
 - The **capture time** (`exif:DateTimeOriginal`, `photoshop:DateCreated`) and **GPS** (`exif:GPSLatitude`,
   `exif:GPSLongitude`) are replaced only when LightCraft has a value; otherwise the file's stay.
+- **Face regions and the names on them** (`mwg-rs:Regions`, `Iptc4xmpExt:PersonInImage`) are combined with the file's,
+  so that what another application added stays: see *Face regions (MWG)* below.
 - **Everything else is kept byte for byte**: other namespaces (`crs:`, `xmpMM:`, the rest of `lr:`, unknown
   ones), `xmp:CreatorTool`, comments, the packet wrapper and padding. LightCraft's properties go into one
   `rdf:Description` of their own; owned properties written by another application (in attribute or element form) are
@@ -180,8 +182,54 @@ write them, from sidecars and from XMP embedded in the file. Named faces become 
 (LR-LIB-PEOPLE in [`parity-checklist.md`](parity-checklist.md)), and every region is drawn as a box in the loupe except focus
 regions: an iPhone writes one over the face it focused on, and it is no face to name or move.
 
-- **Read only.** LightCraft never writes `mwg-rs:Regions`; saving a sidecar keeps another application's regions byte
-  for byte. Removing or resizing a box in the loupe changes the library only.
+- **Written to the photo's sidecar.** Saving a sidecar (Save Metadata to File, or, with "Automatically write changes
+  into XMP sidecars" on, each naming, renaming, resizing or removal of a box, and their undo) writes the photo's
+  regions as `mwg-rs:Regions`. Only what was done in LightCraft since it last read or wrote the sidecar changes there:
+  a region another application added stays, and so does a name or box it changed on a region not edited here; a region
+  removed, renamed or moved in LightCraft is in the file too. A region another application removed from the file
+  after LightCraft read or wrote it there is not put back, unless it was edited in LightCraft since; one the file was
+  never given is written. (The regions the photo had before the first such edit are
+  kept in the catalog until a save writes them; photos edited in a version that didn't keep them never lose a region of
+  the file's to a save.) When the sidecar's regions already say what the photo's do, its list is left exactly as it is.
+  When it is written again, each region of the file's keeps the fields LightCraft doesn't write (`mwg-rs:Extensions`
+  with Apple's `FaceID` and `AngleInfoRoll`, say), also after it was renamed or moved here.
+  The library learns of regions added or removed elsewhere when the sidecar is read (Read Metadata from File, Synchronize Folder).
+  Detection alone (Detect Faces, the background scan) does
+  not rewrite a sidecar: the detector's unnamed boxes are LightCraft's bookkeeping and are left out until someone
+  names them, and reading the sidecar back keeps them. `mwg-rs:AppliedToDimensions` is the upright size, and the
+  boxes are written as Lightroom Classic writes them: for a file whose Exif orientation is 3, 6 or 8, in the frame of
+  the photo as stored (where the MWG guidelines place regions) with that turn as `mwg-rs:Rotation`. A photo turned a
+  quarter and mirrored (5, 7) that isn't square is written in the stored frame too, with the stored size as
+  `AppliedToDimensions` and no rotation; LightCraft tells it from an upright packet by that size, as below. When
+  the list can't have a size (it keeps pixel boxes that had none, see below), or its size says nothing (it keeps an
+  entry with a `mwg-rs:Rotation`, which makes readers take the whole list as marked by rotation), those boxes are
+  written upright. A photo
+  mirrored without a turn (2, 4) or a square one looks the same either way, so its boxes are written upright, as
+  LightCraft reads them; MWG readers that apply the mirror place those mirrored. Orientation 1 is written upright. Boxes written
+  upright carry a `mwg-rs:Rotation` of 0, so they are read as upright under either `regionFrame` setting (below). The file's orientation is the one
+  the import read, kept in the catalog: a save doesn't read the photo file for it, and neither does reading a sidecar
+  back (Read Metadata from File, Synchronize Folder) when the catalog knows it. For a photo catalogued before LightCraft
+  kept it, a save with face boxes to write reads it from the file, by the import's rule (a raw is read whole, within
+  the media size limit; another image only where its orientation is), and Read Metadata from File keeps it so later
+  saves don't read it again. When it can't be read, the save leaves the sidecar's region list and
+  `Iptc4xmpExt:PersonInImage` as they are, and writes everything else; Save Metadata to File says so and lists the photo
+  under `facesNotWritten`, and with automatic writing on the photo waits with the sidecar writes that failed, to be
+  written again once its faces can be (Synchronize Folder doesn't offer its sidecar until then). The same goes for a
+  sidecar whose list can't be written again without losing entries LightCraft can't read (below). When every region of
+  the sidecar was removed in LightCraft, an empty list
+  is written, so another library reading the file drops them too. Otherwise the sidecar's own list stays: a sidecar
+  that never had one gets none, an empty one stays empty, and a list LightCraft reads nothing from (pixel areas with
+  no size, say) is not thrown away by a save. Entries of the sidecar's list that LightCraft can't read are kept, as
+  they were, after the photo's own whenever the list is written (with their namespaces declared on them, and with no
+  `AppliedToDimensions` given to pixel boxes that had none); if they can't be singled out (a sidecar with a DTD, say),
+  the sidecar's list is left as it is. A catalog box is clipped to the photo before it is written (an infinite edge
+  becomes the photo's edge); one with no area left after clipping (empty, entirely off the photo, or with a
+  coordinate that isn't a number) is skipped, and a photo with only such boxes counts as having none.
+- **Names in `Iptc4xmpExt:PersonInImage`.** The names on the photo's faces are listed there too. Names in the
+  sidecar's list that are not the name of one of its face regions (typed in another application) are kept; a name
+  that belonged to a face goes when the face is renamed, cleared or removed. LightCraft doesn't read this list.
+- Exports carry no regions: a crop or resize would leave the boxes off. The exception is an Original export, a byte for
+  byte copy of the file: regions embedded in it stay in the copy (the sidecar written beside it has none).
 - **Areas**: `stArea:x`/`y` are the box's centre, `w`/`h` its size, normalized to the photo (`stArea:unit="pixel"`
   areas are divided by `mwg-rs:AppliedToDimensions`, and dropped without it). Boxes are clipped to the photo; one
   that misses it entirely, or has a non-finite, zero or negative size, is skipped (the rest of the list is kept).
@@ -207,9 +255,15 @@ regions: an iPhone writes one over the face it focused on, and it is no face to 
   `mwg-rs:Rotation` (Lightroom's), none of the packet's boxes is turned by this rule under either setting. It applies
   when a photo is imported (a Lightroom catalog import too) or its metadata is read from the file
   (`photo.readMetadataFromFile`, Read Metadata from File, and a sync of a folder), and each of these takes the same
-  orientation; photos already in the library are not changed until then, and nothing is ever written.
+  orientation; photos already in the library are not changed until then, and the setting never writes a file.
 - **Re-reading**: a sidecar that has `mwg-rs:Regions` — even with an empty list — replaces the photo's regions, so
-  regions removed in another application go away here too. The size the replaced regions were drawn on goes with them, so a replacement that states none is not turned by the earlier packet's. A sidecar without `mwg-rs:Regions` (an application that
+  regions removed in another application go away here too. The detector's unnamed boxes, which are never written,
+  are kept, except one on a face the sidecar has a face box for: one whose intersection with it is at least half of
+  their union (intersection over union ≥ 0.5). Two boxes of the same size overlapping by 60 % of each have an
+  intersection over union of about 0.43, so the detector's box is kept. The size the
+  replaced regions were drawn on goes with them, so a replacement that states none is not turned by the earlier
+  packet's. A sidecar without `mwg-rs:Regions` (an
+  application that
   doesn't do regions) leaves the photo's regions as they are.
 
 ## Reading `crs:` develop fields

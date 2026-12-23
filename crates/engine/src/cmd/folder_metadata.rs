@@ -139,6 +139,8 @@ pub struct FolderMetadataJob {
     reads: Vec<Read>,
     warnings: Vec<crate::import::ImportWarning>,
     failed: Vec<Value>,
+    /// Photos saved without their faces ([`crate::sidecar::SidecarSaved::faces_left`]).
+    faces_not_written: Vec<Value>,
 }
 
 impl FolderMetadataJob {
@@ -194,6 +196,7 @@ impl FolderMetadataJob {
             reads: Vec::new(),
             warnings: Vec::new(),
             failed: Vec::new(),
+            faces_not_written: Vec::new(),
         })
     }
 
@@ -257,6 +260,7 @@ impl FolderMetadataJob {
                         if r.merged {
                             self.merged.push(path.clone());
                         }
+                        self.faces_not_written.extend(r.faces_not_written(id));
                         if let Some(b) = r.backup {
                             self.backups.push(json!({"path": path, "backup": b.display().to_string()}));
                         }
@@ -295,12 +299,14 @@ impl FolderMetadataJob {
 
     /// Ends the job: a read commits what it read as one undo step, except for a photo that was
     /// edited, deleted or moved since its file was read (it goes to `failed`). The result is
-    /// `{total, done, cancelled, written, merged, backups, failed}` for a save and
+    /// `{total, done, cancelled, written, merged, backups, failed, facesNotWritten}` for a save and
     /// `{total, done, cancelled, read, failed, warnings?}` for a read.
     pub fn finish(mut self, s: &mut Session) -> Result<Value> {
         let (total, done, cancelled) = (self.items.len(), self.next, self.cancelled);
         let mut result = match self.direction {
-            Direction::Save => json!({"written": self.written, "merged": self.merged, "backups": self.backups, "failed": self.failed}),
+            Direction::Save => {
+                json!({"written": self.written, "merged": self.merged, "backups": self.backups, "failed": self.failed, "facesNotWritten": self.faces_not_written})
+            }
             Direction::Read => {
                 let mut ops = Vec::new();
                 let mut read = Vec::new();
@@ -318,7 +324,7 @@ impl FolderMetadataJob {
                     }
                 }
                 if !ops.is_empty() {
-                    s.commit_keeping_wb("Read Metadata from Files", Op::Batch { ops })?;
+                    s.commit_sidecar_read("Read Metadata from Files", ops)?;
                     // the photos of this read that kept their own profile are said by the command that commits it
                     for id in kept {
                         s.note_kept_own_profile(id);
@@ -398,7 +404,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Save Metadata to Files",
             [],
             None,
-            "{path, background?: false} — as photo.saveMetadataToFile for every library photo imported from the folder or a folder inside it (not Local-only browse records, Recently Deleted or virtual copies), with a row in the activity stack (`saveMetadata`); a photo whose file can't be written lands in `failed` and the rest go on. Plain, it does every photo before it returns → {total, done, cancelled, written: [path], merged: [path], backups: [{path, backup}], failed: [{id, error}]}. With `background: true` it only plans the work → {started, total}; each `folder.metadataPump` call (the caller repeats it; the app doesn't yet) then does it a few milliseconds at a time, and the row's × or `activity.cancel` stops it (the sidecars already written stay); a job nobody pumps for a minute is ended by the next folder command",
+            "{path, background?: false} — as photo.saveMetadataToFile for every library photo imported from the folder or a folder inside it (not Local-only browse records, Recently Deleted or virtual copies), with a row in the activity stack (`saveMetadata`); a photo whose file can't be written lands in `failed` and the rest go on. Plain, it does every photo before it returns → {total, done, cancelled, written: [path], merged: [path], backups: [{path, backup}], failed: [{id, error}], facesNotWritten: [{id, path, error}] (as photo.saveMetadataToFile)}. With `background: true` it only plans the work → {started, total}; each `folder.metadataPump` call (the caller repeats it; the app doesn't yet) then does it a few milliseconds at a time, and the row's × or `activity.cancel` stops it (the sidecars already written stay); a job nobody pumps for a minute is ended by the next folder command",
             always,
             |s, p| run(s, p, Direction::Save)
         ),

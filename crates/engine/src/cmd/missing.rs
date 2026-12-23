@@ -261,11 +261,16 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
             ops.extend(lens);
         }
         let mut meta = member.meta.clone();
-        if relink_recipe(&s.catalog, member, &mut meta, probed.as_ref()) {
+        let turned = match &probed {
+            Some(info) => convert::adopt_orientation(&mut meta, member, info),
+            None => meta.file_orientation.take().is_some(),
+        };
+        if relink_recipe(&s.catalog, member, &mut meta, probed.as_ref()) || turned {
             ops.push(Op::SetMeta { id: member.id, meta: Box::new(meta) });
         }
     }
     let mut confirmed = false;
+    let mut same_file = false;
     if let Some(info) = probed {
         confirmed = info.content_hash.is_some() && !convert::file_changed(ph, &info);
         let known_type = !info.format.is_empty();
@@ -278,6 +283,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         // the same bytes at a new place keep the person's corrected names (only empty fields are filled);
         // a replacement is another file, and its facts win
         let same_content = confirmed;
+        same_file = same_content;
         let camera = source_name(&info.meta.camera, &ph.meta.camera, same_content);
         let make = source_name(&info.meta.make, &ph.meta.make, same_content);
         let lens = source_name(&info.meta.lens, &ph.meta.lens, same_content);
@@ -291,7 +297,8 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
             meta.lens_make = lens_make.to_string();
         }
         let recipe_changed = relink_recipe(&s.catalog, ph, &mut meta, Some(&info));
-        if facts_meta_changed || recipe_changed {
+        let turned = convert::adopt_orientation(&mut meta, ph, &info);
+        if facts_meta_changed || recipe_changed || turned {
             ops.push(Op::SetMeta { id, meta: Box::new(meta) });
         }
         let same_path = matches!(&ph.source, Source::File { path } if *path == abs);
@@ -305,7 +312,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
             ops.push(Op::SetEmbeddedLens { id, lens: info.embedded_lens.map(Box::new) });
         }
     } else {
-        ops.extend(convert::forget_fuji_recipe_op(ph));
+        ops.extend(convert::forget_file_facts_op(ph));
     }
     // Only a verified match keeps the remembered lens miss for the original and its copies.
     // Pending database replacements still need a read at the new path.
@@ -317,6 +324,10 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         Ok([op]) => op,
         Err(ops) => Op::Batch { ops },
     };
+    if !same_file {
+        // (another file has a sidecar of its own; first, as the commit may write it)
+        s.forget_regions_in_sidecar(id);
+    }
     s.commit(RELINK_LABEL, op)?;
     s.media.forget(id);
     Ok(json!({"id": id.0, "path": abs}))
@@ -1094,7 +1105,7 @@ fn commit_find(s: &mut Session, plan: FindPlan, verify_recipes: bool) -> Result<
                 && let Some(ph) = s.catalog.photo(f.id)
                 && !convert::converted_dng(&s.catalog, ph)
             {
-                ops.extend(crate::cmd::convert::forget_fuji_recipe_op(ph));
+                ops.extend(crate::cmd::convert::forget_file_facts_op(ph));
             }
         }
         // a file found by name and size alone is not known to be the one a lens lookup remembered finding nothing
