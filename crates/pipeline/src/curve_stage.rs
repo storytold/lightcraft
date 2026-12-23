@@ -347,6 +347,18 @@ mod tests {
         DevelopSettings { process: Process::V18.version(), ..Default::default() }
     }
 
+    /// On the diagonal, but from (0.2, 0.2) to (0.8, 0.8): held flat past both ends, as the curve is drawn.
+    #[test]
+    fn a_straight_point_curve_with_its_ends_moved_in_is_applied() {
+        let mut s = v18();
+        s.curve.master = vec![Point { x: 0.2, y: 0.2 }, Point { x: 0.8, y: 0.8 }];
+        let stage = CurveStage::new(&s).expect("ends moved in change the picture");
+        assert!((linear_to_srgb(stage.apply([0.0; 3])[1]) - 0.2).abs() < 0.01, "black is lifted to 0.2");
+        assert!((linear_to_srgb(stage.apply([1.0; 3])[1]) - 0.8).abs() < 0.01, "white is held at 0.8");
+        s.curve.master = vec![Point { x: 0.0, y: 0.0 }, Point { x: 1.0, y: 1.0 }];
+        assert!(CurveStage::new(&s).is_none(), "from corner to corner is linear");
+    }
+
     /// V18 settings with only Whites at `v`.
     fn with_whites(v: f64) -> DevelopSettings {
         let mut s = v18();

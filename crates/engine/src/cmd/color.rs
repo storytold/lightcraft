@@ -142,18 +142,35 @@ fn targeted(s: &mut Session, p: &Value) -> Result<Value> {
                     _ => (&mut d.curve.master, y_of(e)),
                 };
                 let v = v as f64;
-                if pts.is_empty() {
+                // The points as the curve draws them (`MonotoneCurve::new`): in order, one at each x, and the identity
+                // when fewer than two are left. Stored ones may be in any order and may repeat.
+                pts.retain(|q| q.x.is_finite() && q.y.is_finite());
+                pts.sort_by(|a, b| a.x.total_cmp(&b.x));
+                pts.dedup_by(|a, b| (a.x - b.x).abs() < 1e-9);
+                if pts.len() < 2 {
                     *pts = vec![Point::new(0.0, 0.0), Point::new(1.0, 1.0)];
                 }
                 let curve = MonotoneCurve::new(&pts.iter().map(|q| (q.x, q.y)).collect::<Vec<_>>());
                 let dy = delta / 255.0;
-                match pts.iter().position(|q| (q.x - v).abs() < 0.03) {
-                    Some(i) => pts[i].y = (pts[i].y + dy).clamp(0.0, 1.0),
+                // the closest point within reach of the sample
+                let near = (0..pts.len()).min_by(|&a, &b| (pts[a].x - v).abs().total_cmp(&(pts[b].x - v).abs()));
+                let (i, was) = match near.filter(|&i| (pts[i].x - v).abs() < 0.03) {
+                    Some(i) => (i, pts[i].y),
                     None => {
                         let i = pts.iter().position(|q| q.x > v).unwrap_or(pts.len());
-                        pts.insert(i, Point::new(v, (curve.eval(v) + dy).clamp(0.0, 1.0)));
+                        let was = curve.eval(v);
+                        pts.insert(i, Point::new(v, was));
+                        (i, was)
                     }
-                }
+                };
+                // An inner point stops at its neighbours' outputs: going past one would reverse the tones between
+                // them. A point already past one (a wave drawn on purpose) is not pulled back, the drag only can't
+                // take it further. The ends move freely (a curve may be inverted).
+                let (lo, hi) = match (i.checked_sub(1).and_then(|j| pts.get(j)), pts.get(i + 1)) {
+                    (Some(a), Some(b)) => (a.y.min(b.y).min(was), a.y.max(b.y).max(was)),
+                    _ => (0.0, 1.0),
+                };
+                pts[i].y = (was + dy).clamp(lo, hi).clamp(0.0, 1.0);
                 changed.insert(format!("curve.{channel}"), json!(pts.iter().map(|q| [q.x, q.y]).collect::<Vec<_>>()));
             }
         }

@@ -798,7 +798,7 @@ pub(crate) fn profiling() -> bool {
 }
 
 /// A finished render on the window's device, ready to draw: an `Rgba8Unorm` texture (the 8-bit
-/// output, sRGB-curve encoded, as egui's own textures) that never went through host memory.
+/// output, encoded for the window's display) that never went through host memory.
 #[derive(Clone, Debug)]
 pub struct DisplayFrame {
     pub texture: wgpu::Texture,
@@ -813,6 +813,45 @@ pub enum Output {
     Display { frame: DisplayFrame, histogram: Histogram },
 }
 
+/// Presentation transforms for a matrix/TRC display's quantized RGBA8 proxy.
+pub struct DisplayCorrection<'a> {
+    /// Must match the render request's display space.
+    pub id: u64,
+    /// Proxy linear RGB to linear sRGB, row-major with the offset in the fourth column.
+    pub matrix: [[f32; 4]; 3],
+    /// 256 byte-to-linear entries followed by 4096 encode entries spaced by fourth root.
+    pub srgb_tables: &'a [f32],
+    /// Proxy RGB byte to device RGB byte, separately per channel. Absent for sRGB curves.
+    pub curves: Option<&'a [[u8; 256]; 3]>,
+}
+
+pub(crate) enum Presentation<'a> {
+    Pixels,
+    Unprofiled,
+    Profiled(DisplayCorrection<'a>),
+}
+
+impl Presentation<'_> {
+    /// A direct frame can have a profile correction or use the default encoding.
+    fn for_texture(&self, gpu: &Gpu, plan: &Plan<'_>, req: &RenderRequest) -> Option<Option<&DisplayCorrection<'_>>> {
+        let correction = match self {
+            Self::Pixels => return None,
+            Self::Unprofiled => None,
+            Self::Profiled(d) => {
+                if req.quality != lightcraft_pipeline::Quality::Draft
+                    || req.display.is_none_or(|space| space.id != d.id)
+                    || d.srgb_tables.len() != 256 + 4096
+                    || (d.srgb_tables.len() * 4) as u64 > gpu.limit()
+                {
+                    return None;
+                }
+                Some(d)
+            }
+        };
+        can_display(gpu, plan, req).then_some(correction)
+    }
+}
+
 /// Whether a render of this plan can end in a texture instead of a readback: the device is the
 /// window's, nothing is drawn over the image on the CPU (overlays) or cut from it (a window that
 /// spots grew), and the texture fits the device.
@@ -825,7 +864,7 @@ fn can_display(gpu: &Gpu, plan: &Plan<'_>, req: &RenderRequest) -> bool {
 /// [`can_display`]. `None` (or a result the caller discards) when the render failed: the reason is
 /// recorded with [`crate::ctx::fail`].
 #[allow(clippy::too_many_arguments)]
-pub fn render(
+pub(crate) fn render(
     gpu: &Gpu,
     src: &Arc<Rgb32f>,
     info: &SourceInfo,
@@ -833,7 +872,7 @@ pub fn render(
     req: &RenderRequest,
     stages: Option<&GpuStages>,
     fault: Option<crate::Fault>,
-    display: bool,
+    display: Presentation<'_>,
 ) -> Option<Output> {
     let _in_flight = InFlight::new(&RENDERS);
     let mut t = profiling().then(std::time::Instant::now);
@@ -1006,8 +1045,8 @@ pub fn render(
         lap("finish + readback (deep)", &mut t, &mut cx);
         return rendered.map(Output::Image).map(verified);
     }
-    if display && can_display(gpu, &plan, req) {
-        return to_texture(&mut cx, &out, w, h).map(|(frame, histogram)| Output::Display { frame, histogram }).map(verified);
+    if let Some(correction) = display.for_texture(gpu, &plan, req) {
+        return to_texture(&mut cx, &out, w, h, correction).map(|(frame, histogram)| Output::Display { frame, histogram }).map(verified);
     }
     // the alpha a mask overlay shows: copied out before the readback below submits
     let overlay_mask = req.overlay.mask(s).map(|m| {
@@ -1152,9 +1191,14 @@ fn written(unwritten: usize, n: usize, band: Option<Band>) -> Option<()> {
 }
 
 fn nonblank(histogram: &Histogram, n: usize) -> Option<()> {
+    let blank = [&histogram.r, &histogram.g, &histogram.b].iter().all(|c| c.first() == Some(&histogram.total));
+    check_blank(blank, n)
+}
+
+fn check_blank(blank: bool, n: usize) -> Option<()> {
     // An entirely black result (upstream work that did not run would give that too): redo it on
     // the CPU, which costs time only for the rare photo that really is black.
-    if n >= 4096 && [&histogram.r, &histogram.g, &histogram.b].iter().all(|c| c.first() == Some(&histogram.total)) {
+    if n >= 4096 && blank {
         fail(FailKind::Blank, "the GPU result is entirely black; rendering it on the CPU to be sure".into());
         return None;
     }
@@ -1418,24 +1462,38 @@ fn deep_output(samples: DeepSamples, plan: &Plan<'_>, req: &RenderRequest) -> Op
 /// The finished output `out` (`w × h` packed RGBA8) as a texture on the device, with its
 /// histogram; the same checks as a readback (every pixel written, not entirely black), done on
 /// the device: only the histogram and a pixel count come back.
-fn to_texture(cx: &mut Cx<'_>, out: &Buf, w: usize, h: usize) -> Option<(DisplayFrame, Histogram)> {
+fn to_texture(cx: &mut Cx<'_>, out: &Buf, w: usize, h: usize, correction: Option<&DisplayCorrection<'_>>) -> Option<(DisplayFrame, Histogram)> {
     let n = w * h;
     let unwritten = cx.zeroed(1);
     cx.run("unwritten", &[n as u32], &[Some(out), None, Some(&unwritten)], groups1(n));
-    // Append the full-resolution count after the sampled histogram so both share one readback.
-    let bins = cx.zeroed(HISTOGRAM_WORDS + 1);
-    count_histogram(cx, out, w, (0, 0, w, h), &bins);
+    // The full-resolution count and (with a profile) a proxy nonblack flag share the histogram readback.
+    let read_words = HISTOGRAM_WORDS + 1 + usize::from(correction.is_some());
+    let bins = cx.zeroed(read_words);
+    count_histogram(cx, out, w, (0, 0, w, h), &bins, correction);
     cx.copy_into(&unwritten, &bins, HISTOGRAM_WORDS);
-    let words: Vec<u32> = cx.read(&bins, HISTOGRAM_WORDS + 1);
+    let words: Vec<u32> = cx.read(&bins, read_words);
     let &left = words.get(HISTOGRAM_WORDS)?;
     written(left as usize, n, None)?;
     let histogram = decode_histogram(&words);
-    nonblank(&histogram, n)?;
+    if correction.is_some() {
+        check_blank(*words.get(HISTOGRAM_WORDS + 1)? == 0, n)?;
+    } else {
+        nonblank(&histogram, n)?;
+    }
     // texture copies take rows of a multiple of 256 bytes: pad them unless they already are
     let stride = w.next_multiple_of(64);
-    let padded = (stride != w).then(|| {
+    let curves = correction.and_then(|d| d.curves);
+    let padded = (stride != w || curves.is_some()).then(|| {
         let b = cx.gpu.buffer(stride * h);
-        cx.run("pad_rows", &[w as u32, h as u32, stride as u32], &[Some(out), Some(&b), None], groups2(w, h, [16, 16]));
+        let p = [w as u32, h as u32, stride as u32];
+        let groups = groups2(w, h, [16, 16]);
+        if let Some(curves) = curves {
+            let packed: [u32; 256] = std::array::from_fn(|i| u32::from_le_bytes([curves[0][i], curves[1][i], curves[2][i], 0]));
+            let table = cx.gpu.upload(&packed);
+            cx.run("correct_rows", &p, &[Some(out), Some(&b), Some(&table)], groups);
+        } else {
+            cx.run("pad_rows", &p, &[Some(out), Some(&b), None], groups);
+        }
         b
     });
     let texture = cx.gpu.device.create_texture(&wgpu::TextureDescriptor {
@@ -1646,17 +1704,35 @@ const HISTOGRAM_WORDS: usize = 4 * Histogram::BINS + 1;
 
 fn histogram(cx: &mut Cx<'_>, out: &Buf, w: usize, region: (usize, usize, usize, usize)) -> Histogram {
     let bins = cx.zeroed(HISTOGRAM_WORDS);
-    count_histogram(cx, out, w, region, &bins);
+    count_histogram(cx, out, w, region, &bins, None);
     decode_histogram(&cx.read(&bins, HISTOGRAM_WORDS))
 }
 
 /// Count the packed RGBA8 region on the same sampling grid as `Histogram::of_srgb8`.
-fn count_histogram(cx: &mut Cx<'_>, out: &Buf, w: usize, region: (usize, usize, usize, usize), bins: &Buf) {
+fn count_histogram(
+    cx: &mut Cx<'_>,
+    out: &Buf,
+    w: usize,
+    region: (usize, usize, usize, usize),
+    bins: &Buf,
+    correction: Option<&DisplayCorrection<'_>>,
+) {
     let (x0, y0, rw, rh) = region;
     let step = (((rw * rh) as f64 / 1_000_000.0).sqrt().ceil() as usize).max(1);
     let (nx, ny) = (rw.div_ceil(step), rh.div_ceil(step));
     let p = [w, x0, y0, nx, ny, step].map(|v| v as u32);
-    cx.run("histogram", &p, &[Some(out), Some(bins)], groups2(nx, ny, [16, 16]));
+    let groups = groups2(nx, ny, [16, 16]);
+    if let Some(d) = correction {
+        let table = cx.gpu.upload(d.srgb_tables);
+        let mut params = [0; 18];
+        params[..6].copy_from_slice(&p);
+        for (word, value) in params[6..].iter_mut().zip(d.matrix.into_iter().flatten()) {
+            *word = value.to_bits();
+        }
+        cx.run("profile_histogram", &params, &[Some(out), Some(bins), Some(&table)], groups);
+    } else {
+        cx.run("histogram", &p, &[Some(out), Some(bins)], groups);
+    }
 }
 
 fn decode_histogram(v: &[u32]) -> Histogram {
@@ -2589,6 +2665,45 @@ mod tests {
     }
 
     #[test]
+    fn profile_texture_corrects_each_channel_and_bins_srgb_from_the_proxy() {
+        use lightcraft_color::transfer::{linear_to_srgb, srgb_to_linear};
+
+        let _serial = crate::DEVICE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(gpu) = crate::device() else {
+            let why = crate::unavailable_reason().unwrap_or_default();
+            assert!(!why.contains("kernels failed to build"), "{why}");
+            return lightcraft_testkit::skip!(Gpu, "no GPU adapter");
+        };
+        let _scope = crate::ctx::RenderScope::new(gpu);
+        let matrix = lightcraft_color::DISPLAY_P3.to_space(&lightcraft_color::SRGB).to_f32();
+        let curves: [[u8; 256]; 3] =
+            std::array::from_fn(|c| std::array::from_fn(|i| (srgb_to_linear(i as f32 / 255.0).powf(1.0 / [1.2, 2.2, 3.0][c]) * 255.0).round() as u8));
+        let table: Vec<_> =
+            (0..256).map(|i| srgb_to_linear(i as f32 / 255.0)).chain((0..4096).map(|i| linear_to_srgb((i as f32 / 4095.0).powi(4)))).collect();
+        let correction = DisplayCorrection { id: 1, matrix: matrix.map(|[r, g, b]| [r, g, b, 0.0]), srgb_tables: &table, curves: Some(&curves) };
+        let swatches = [[0, 0, 0, 255], [255, 255, 255, 255], [100, 100, 100, 255], [17, 4, 2, 255], [0, 255, 0, 255], [72, 185, 106, 255]];
+        for w in [9, 64] {
+            let proxy = Rgba8::from_fn(w, 7, |x, y| swatches[(x + y) % swatches.len()]);
+            let expected_srgb = Rgba8::from_fn(w, 7, |x, y| {
+                let [r, g, b, a] = proxy.get(x, y);
+                let [r, g, b] = [r, g, b].map(|v| srgb_to_linear(f32::from(v) / 255.0));
+                let [r, g, b] = matrix.map(|[mr, mg, mb]| (linear_to_srgb((mr * r + mg * g + mb * b).clamp(0.0, 1.0)) * 255.0).round() as u8);
+                [r, g, b, a]
+            });
+            let expected_texture = Rgba8::from_fn(w, 7, |x, y| {
+                let [r, g, b, a] = proxy.get(x, y);
+                [curves[0][usize::from(r)], curves[1][usize::from(g)], curves[2][usize::from(b)], a]
+            });
+            let out = gpu.upload(&proxy.data);
+            let (frame, h) = to_texture(&mut Cx::new(gpu), &out, w, 7, Some(&correction)).expect("a small profiled frame");
+            let actual = crate::read_texture(&gpu.device, &gpu.queue, &frame.texture, frame.width, frame.height).unwrap();
+            assert_eq!(actual.data, expected_texture.data);
+            assert_eq!(h, Histogram::of_srgb8(&expected_srgb));
+            assert_ne!(h, Histogram::of_srgb8(&expected_texture));
+        }
+    }
+
+    #[test]
     fn display_rejects_an_unwritten_pixel_outside_the_histogram_grid() {
         let _serial = crate::DEVICE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(gpu) = crate::device() else { return lightcraft_testkit::skip!(Gpu, "no GPU adapter") };
@@ -2598,7 +2713,7 @@ mod tests {
         // A frame over one megapixel is sampled every other row and column, skipping (1, 1).
         pixels[w + 1] = 0;
         let out = gpu.upload(&pixels);
-        assert!(to_texture(&mut Cx::new(gpu), &out, w, h).is_none());
+        assert!(to_texture(&mut Cx::new(gpu), &out, w, h, None).is_none());
         assert_eq!(crate::ctx::take_failure().map(|f| f.kind), Some(FailKind::Incomplete));
     }
 
