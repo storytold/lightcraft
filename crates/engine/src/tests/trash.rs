@@ -716,6 +716,28 @@ fn a_cancelled_job_keeps_the_photos_it_did_not_reach() {
 }
 
 #[test]
+fn abandoned_trash_work_holds_the_library_lock_until_put_back() {
+    let dir = Scratch::new("trash-lock");
+    let library = dir.0.join("library");
+    let path = dir.file("photo.jpg", "A");
+    let mut s = session(&dir).with_fs();
+    s.open_library(&library, false).unwrap();
+    let id = PhotoId(add(&mut s, &path));
+    let cancel = AtomicBool::new(false);
+    let plan = TrashPlan::new(&s, &[id], "photo.trashFiles").unwrap();
+    let survey = plan.survey(&cancel, None);
+    let work = plan.resolve(&s, survey).unwrap().work_real(&cancel, None);
+    drop(s);
+
+    let mut next = Session::new().with_fs();
+    assert!(!exists(&path));
+    assert!(matches!(next.open_library(&library, false), Err(crate::EngineError::LibraryInUse(_))));
+    drop(work);
+    next.open_library(&library, false).unwrap();
+    assert!(exists(&path));
+}
+
+#[test]
 fn a_job_finished_in_another_library_keeps_a_sidecar_away_from_a_file_that_took_its_original_s_place() {
     let dir = Scratch::new("other-library-replaced");
     let (a, sidecar) = (dir.file("a.jpg", "A"), dir.file("a.xmp", "<xmp/>"));
@@ -732,7 +754,16 @@ fn a_job_finished_in_another_library_keeps_a_sidecar_away_from_a_file_that_took_
     assert!(!exists(&sidecar), "the sidecar is not put beside a file that is not its original");
     assert_eq!(finish.recovery.pending(), 2, "both wait in the Trash");
     std::fs::remove_file(&a).unwrap();
+
+    let next = TrashPlan::new(&s, &[PhotoId(ia)], "photo.trashFiles").unwrap();
+    let error = finish.recovery.retry(&s).unwrap();
+    assert!(error.contains("library.retryTrashRestores") && error.contains("files are being moved to the Trash"), "{error}");
+    assert_eq!(finish.recovery.pending(), 2);
+    assert!(!exists(&a) && !exists(&sidecar));
+    drop(next);
+
     assert_eq!(finish.recovery.retry(&s), None);
+    assert_eq!(finish.recovery.pending(), 0);
     assert!(exists(&a) && exists(&sidecar) && in_bin(&dir).is_empty());
     assert_eq!(std::fs::read_to_string(&a).unwrap(), "A");
 }
@@ -2212,10 +2243,12 @@ fn trash_handoffs_require_the_original_library_even_with_matching_records() {
 
     let plan = TrashPlan::new(&source, &[id], C).unwrap();
     let survey = plan.survey(&cancel, None);
+    source.media.availability.run_in_background(Arc::new(|| {}));
     let work = plan.work(&source, survey, &HashSet::new(), &cancel, None).unwrap();
     other.media.availability.run_in_background(Arc::new(|| {}));
+    assert!(source.media.availability.sweep(vec![path.clone()]));
     assert!(other.media.availability.sweep(vec![path.clone()]));
-    wait_for("the other library's sweep", || other.media.availability.is_gone(&path));
+    wait_for("both libraries' sweeps", || source.media.availability.is_gone(&path) && other.media.availability.is_gone(&path));
     let history = other.undo.len();
     let finished = work.finish(&mut other, C);
 
@@ -2224,6 +2257,7 @@ fn trash_handoffs_require_the_original_library_even_with_matching_records() {
     assert!(exists(&path) && in_bin(&dir).is_empty());
     assert!(has(&source, id.0) && has(&other, id.0));
     assert_eq!(other.undo.len(), history);
+    assert!(!source.media.availability.is_gone(&path));
     assert!(other.media.availability.is_gone(&path));
 }
 

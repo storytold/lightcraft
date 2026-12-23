@@ -1023,6 +1023,7 @@ pub fn hash_param(p: &Value, default: bool) -> std::result::Result<bool, String>
 /// `library.findMissingOnOtherDrives {hash?, paths?}`: [`plan_other_drives`] over [`drive_roots`], relinked in one undo step.
 fn find_missing_on_other_drives(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "library.findMissingOnOtherDrives";
+    s.refuse_while_trashing(C)?;
     let verify_hash = hash_param(p, true).map_err(|e| bad(C, e))?;
     let only = only_paths(p).map_err(|e| bad(C, e))?;
     let plan = plan_other_drives(&find_candidates(s), &drive_roots(), verify_hash, only.as_ref());
@@ -1117,6 +1118,7 @@ fn commit_find(s: &mut Session, plan: FindPlan, verify_recipes: bool, c: &str) -
 /// thread returned, as `{found, missing, ambiguous}`), only the relinking is done.
 fn find_missing(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "library.findMissing";
+    s.refuse_while_trashing(C)?;
     if p.get("found").is_some_and(Value::is_array) {
         // An explicit list without a stamp is supported. A damaged worker
         // stamp must never silently downgrade to such a list.

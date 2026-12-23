@@ -15,6 +15,8 @@
 //! permanent erasure must serialize ownership-changing edits with work through finish. Erasure
 //! uses the canonical path from the survey or prior attempt and rechecks the disk and entry identity.
 //!
+//! Background callers must collect work and handle pending restores before dropping the
+//! session. An abandoned job tries to restore its files, but its retry queue is in memory.
 //! The synchronous commands run these steps on the session's thread.
 
 use std::cmp::Reverse;
@@ -43,6 +45,8 @@ const WHAT: &str = "move files to the Trash";
 
 /// Refuses competing file commands until the moves are committed or put back.
 struct TrashLease {
+    /// Keep a successor from opening the library until the last move or put-back finishes.
+    _library_lock: Option<Arc<lightcraft_catalog::LibraryLock>>,
     busy: Arc<AtomicBool>,
     recovery: Arc<Mutex<Vec<TrashRecovery>>>,
     /// The session's file availability (the clone shares its cache): what a work that is dropped
@@ -55,7 +59,12 @@ impl TrashLease {
         s.trash_busy
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| bad(c, "files are already being moved to the Trash: wait for that to finish"))?;
-        Ok(Self { busy: Arc::clone(&s.trash_busy), recovery: Arc::clone(&s.pending_trash_restores), availability: s.media.availability.clone() })
+        Ok(Self {
+            _library_lock: s.library.as_ref().and_then(|library| library.lock.clone()),
+            busy: Arc::clone(&s.trash_busy),
+            recovery: Arc::clone(&s.pending_trash_restores),
+            availability: s.media.availability.clone(),
+        })
     }
 }
 
@@ -1387,17 +1396,22 @@ impl Moved {
 
     fn put_back(&mut self, s: Option<&Session>) -> Option<String> {
         let mut recovery = self.recovery();
-        let groups = std::mem::take(&mut self.groups).into_iter().map(|(_, taken)| RecoveryGroup::from_taken(taken));
-        let restored = recovery.restore(s, groups, RestoreMode::Together);
-        // without a session the files that came back are published to the cache the lease holds
-        for path in restored.back.iter().filter(|p| p.is_file()).filter_map(|p| p.to_str()) {
-            self.lease.availability.found(path);
-        }
-        let note = restored.note;
+        let note = self.restore_all(s, &mut recovery);
         if recovery.pending() > 0 {
             self.lease.recovery.lock().unwrap_or_else(PoisonError::into_inner).push(recovery);
         }
         note
+    }
+
+    fn restore_all(&mut self, s: Option<&Session>, recovery: &mut TrashRecovery) -> Option<String> {
+        let groups = std::mem::take(&mut self.groups).into_iter().map(|(_, taken)| RecoveryGroup::from_taken(taken));
+        let original = s.filter(|s| Arc::ptr_eq(&self.library, &s.library_identity));
+        let restored = recovery.restore(original, groups, RestoreMode::Together);
+        // After a switch or drop, only the lease can reach the original cache.
+        for path in restored.back.iter().filter(|p| p.is_file()).filter_map(|p| p.to_str()) {
+            self.lease.availability.found(path);
+        }
+        restored.note
     }
 }
 
@@ -1645,9 +1659,12 @@ impl TrashRecovery {
         self.pending.iter().map(RecoveryGroup::pending).sum()
     }
 
-    /// Retry only outstanding put-backs and report any that still fail. Availability is
-    /// refreshed only if `s` is the session for which the files were moved.
+    /// Retry only outstanding put-backs and report any that still fail. While a Trash job is
+    /// active in `s`, leave all restores pending. Refresh availability only for the original library.
     pub fn retry(&mut self, s: &Session) -> Option<String> {
+        if let Err(error) = s.refuse_while_trashing("library.retryTrashRestores") {
+            return Some(error.to_string());
+        }
         let pending = std::mem::take(&mut self.pending);
         self.restore(Some(s), pending, RestoreMode::Retry).note
     }
@@ -1807,12 +1824,12 @@ impl TrashWork {
             mut moved,
             ..
         } = self;
-        let groups = std::mem::take(&mut moved.groups);
         if !Arc::ptr_eq(&moved.library, &s.library_identity) {
             let why = "the library changed before the Trash operation could finish";
-            let note = recovery.put_back_together(s, groups.into_iter().map(|(_, taken)| taken));
+            let note = moved.restore_all(None, recovery);
             return Err(bad(c, note.map_or_else(|| why.to_string(), |note| format!("{why}; {note}"))));
         }
+        let groups = std::mem::take(&mut moved.groups);
         // Invalidate only paths that went. A successful put-back repopulates the cache.
         for (_, group) in &groups {
             for path in std::iter::once(&group.original.from).chain(&group.aliases).filter_map(|p| p.to_str()) {
