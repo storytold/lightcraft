@@ -20,7 +20,9 @@ pub const ENV: &str = "LIGHTCRAFT_SAM3_REMOTE";
 /// The secret both ends share. Without it they stay on loopback. Not `LIGHTCRAFT_SAM3_TOKEN`: that
 /// is the bearer token of a gated download mirror.
 pub const TOKEN_ENV: &str = "LIGHTCRAFT_SAM3_WORKER_TOKEN";
-/// Shortest [`TOKEN_ENV`] the worker takes: it is all that guards the port.
+/// Shortest [`TOKEN_ENV`] the worker takes: it is all that guards the port. The length check does
+/// not make a weak token safe: the handshake lets a peer test guesses offline, so the token must be
+/// random (for example `openssl rand -hex 32`), not chosen by hand.
 const TOKEN_MIN: usize = 16;
 /// How long a new connection has to prove the token, so that a silent one doesn't hold the
 /// worker, which serves one client at a time.
@@ -98,10 +100,34 @@ fn write_frame(writer: &mut impl Write, data: &[u8]) -> io::Result<()> {
     writer.write_all(data)
 }
 
+/// An earlier system lookup that outlived its caller's wait, with the endpoint it resolves.
+type Lookup = (String, std::sync::mpsc::Receiver<Result<Vec<SocketAddr>, String>>);
+
+/// Look at an earlier lookup left in `slot`. `Err` when it is still running. `Ok(Some)` hands over
+/// the addresses it found for this same `endpoint`, after the caller stopped waiting. Otherwise
+/// (another endpoint, a failed lookup) the slot is cleared and `Ok(None)` says to look up afresh.
+fn take_finished_lookup(slot: &mut Option<Lookup>, endpoint: &str) -> Result<Option<Vec<SocketAddr>>, String> {
+    use std::sync::mpsc::TryRecvError;
+    let Some((previous, receiver)) = slot.as_ref() else {
+        return Ok(None);
+    };
+    let same = previous == endpoint;
+    match receiver.try_recv() {
+        Err(TryRecvError::Empty) => Err("SAM hostname resolution still in progress".into()),
+        Ok(Ok(addresses)) if same => {
+            *slot = None;
+            Ok(Some(addresses))
+        }
+        _ => {
+            *slot = None;
+            Ok(None)
+        }
+    }
+}
+
 /// Bound the caller's DNS wait and allow at most one outstanding system lookup.
 fn resolve(endpoint: &str) -> Result<Vec<SocketAddr>, String> {
     use std::sync::{Mutex, TryLockError, mpsc};
-    type Lookup = mpsc::Receiver<Result<Vec<SocketAddr>, String>>;
     static LOOKUP: Mutex<Option<Lookup>> = Mutex::new(None);
     if let Ok(address) = endpoint.parse::<SocketAddr>() {
         return Ok(vec![address]);
@@ -111,11 +137,8 @@ fn resolve(endpoint: &str) -> Result<Vec<SocketAddr>, String> {
         Err(TryLockError::Poisoned(error)) => error.into_inner(),
         Err(TryLockError::WouldBlock) => return Err("SAM hostname resolution already in progress".into()),
     };
-    if let Some(previous) = lookup.as_ref() {
-        match previous.try_recv() {
-            Err(mpsc::TryRecvError::Empty) => return Err("SAM hostname resolution still in progress".into()),
-            _ => *lookup = None,
-        }
+    if let Some(addresses) = take_finished_lookup(&mut lookup, endpoint)? {
+        return Ok(addresses);
     }
     let target = endpoint.to_owned();
     let (sender, receiver) = mpsc::sync_channel(1);
@@ -129,8 +152,8 @@ fn resolve(endpoint: &str) -> Result<Vec<SocketAddr>, String> {
             let _ = sender.send(result);
         })
         .map_err(|e| e.to_string())?;
-    *lookup = Some(receiver);
-    let result = wait_for_lookup(lookup.as_ref().ok_or("SAM resolver unavailable")?, Duration::from_secs(5));
+    *lookup = Some((endpoint.to_owned(), receiver));
+    let result = wait_for_lookup(&lookup.as_ref().ok_or("SAM resolver unavailable")?.1, Duration::from_secs(5));
     match result {
         Ok(result) => {
             *lookup = None;
@@ -192,6 +215,10 @@ impl Write for Deadline<'_> {
 pub struct Client {
     stream: TcpStream,
     pub key: Option<u64>,
+    /// Whether this connection was opened with a token, so the worker has already vouched for it.
+    token: bool,
+    /// Whether the worker has answered a request on this connection.
+    served: bool,
 }
 
 impl Client {
@@ -200,9 +227,13 @@ impl Client {
         Self::connect_with(endpoint, token().as_deref())
     }
 
-    /// Validate configuration before resolving a hostname or opening a socket.
+    /// Validate configuration before resolving a hostname or opening a socket. Without a token only
+    /// a loopback address or `localhost` is looked at, so no other name is sent to DNS.
     fn connect_with(endpoint: &str, token: Option<&str>) -> Result<Self, String> {
         validate_token(token)?;
+        if token.is_none() && !is_local_endpoint(endpoint) {
+            return Err(needs_token_error());
+        }
         let addresses = resolve(endpoint)?;
         Self::connect_addresses(endpoint, &addresses, token)
     }
@@ -215,13 +246,15 @@ impl Client {
     /// Share one deadline across TCP attempts and authentication, even with many DNS results.
     fn connect_until(endpoint: &str, addresses: &[SocketAddr], token: Option<&str>, expires: Instant) -> Result<Self, String> {
         if token.is_none() && addresses.iter().any(|a| !a.ip().is_loopback()) {
-            return Err(format!("SAM endpoint off this machine needs {TOKEN_ENV}; or use an SSH tunnel for remote access"));
+            return Err(needs_token_error());
         }
         let mut last = format!("SAM endpoint {endpoint} has no address");
+        // A failed handshake says more than a refused connection to a later address.
+        let mut refused: Option<String> = None;
         for address in addresses {
             let remaining = expires.checked_duration_since(Instant::now()).filter(|budget| !budget.is_zero());
             let Some(remaining) = remaining else {
-                return Err(format!("SAM connection deadline expired: {last}"));
+                return Err(format!("SAM connection deadline expired: {}", refused.as_ref().unwrap_or(&last)));
             };
             match TcpStream::connect_timeout(address, remaining.min(Duration::from_secs(5))) {
                 Ok(mut stream) => {
@@ -231,20 +264,20 @@ impl Client {
                         handshake.expires = handshake.expires.min(expires);
                         if let Err(error) = say_hello(&mut handshake, token) {
                             if Instant::now() >= expires {
-                                return Err("SAM connection deadline expired during handshake".into());
+                                return Err(format!("SAM connection deadline expired during handshake: {error}"));
                             }
-                            last = error;
+                            refused = Some(error);
                             continue;
                         }
                     }
                     stream.set_write_timeout(Some(Duration::from_secs(30))).map_err(|e| e.to_string())?;
                     stream.set_read_timeout(Some(TIMEOUT)).map_err(|e| e.to_string())?;
-                    return Ok(Self { stream, key: None });
+                    return Ok(Self { stream, key: None, token: token.is_some(), served: false });
                 }
                 Err(e) => last = e.to_string(),
             }
         }
-        Err(last)
+        Err(refused.unwrap_or(last))
     }
 
     pub fn request(&mut self, request: &Request, rgb: &[u8]) -> Result<Option<Vec<f32>>, String> {
@@ -253,9 +286,13 @@ impl Client {
             return Err("SAM RGB buffer size does not match dimensions".into());
         }
         let bytes = serde_json::to_vec(request).map_err(|e| e.to_string())?;
-        write_frame(&mut self.stream, &bytes).map_err(|e| e.to_string())?;
-        write_frame(&mut self.stream, rgb).map_err(|e| e.to_string())?;
-        let response = read_frame(&mut self.stream, RESPONSE_LIMIT).map_err(|e| e.to_string())?;
+        // A worker that wants a token closes on a client's first request without one.
+        let first_without_token = !self.token && !self.served;
+        let transport = |e: io::Error| request_io_error(e, first_without_token);
+        write_frame(&mut self.stream, &bytes).map_err(transport)?;
+        write_frame(&mut self.stream, rgb).map_err(transport)?;
+        let response = read_frame(&mut self.stream, RESPONSE_LIMIT).map_err(transport)?;
+        self.served = true;
         let result: Result<Option<Vec<f32>>, String> = serde_json::from_slice(&response).map_err(|e| e.to_string())?;
         let logits = result?;
         if logits.as_ref().is_some_and(|v| v.len() != MASK_SIDE * MASK_SIDE || v.iter().any(|n| !n.is_finite())) {
@@ -310,10 +347,36 @@ struct Proof {
     proof: String,
 }
 
+/// Why a client without a token may not go off this machine.
+fn needs_token_error() -> String {
+    format!("SAM endpoint off this machine needs {TOKEN_ENV}; or use an SSH tunnel for remote access")
+}
+
+/// Whether a client without a token may look at this endpoint: a loopback address, or `localhost`.
+/// Any other name is refused before it is sent to DNS; `connect_until` still checks what it resolves to.
+fn is_local_endpoint(endpoint: &str) -> bool {
+    match endpoint.parse::<SocketAddr>() {
+        Ok(address) => address.ip().is_loopback(),
+        Err(_) => endpoint.rsplit_once(':').is_some_and(|(host, _)| host.trim_end_matches('.').eq_ignore_ascii_case("localhost")),
+    }
+}
+
+/// A request's transport error. When the first request on a connection without a token meets an
+/// early close, a worker that wants a token is the likely cause, so say how to align it.
+fn request_io_error(error: io::Error, first_without_token: bool) -> String {
+    let early_close = matches!(
+        error.kind(),
+        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted | io::ErrorKind::BrokenPipe
+    );
+    if first_without_token && early_close { format!("{error}; the worker closed the connection, {}", token_hint()) } else { error.to_string() }
+}
+
 /// Socket timeouts indicate a spent time budget, not a failed token proof.
 fn handshake_io_error(error: io::Error) -> String {
     match error.kind() {
-        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => "SAM handshake timed out: time budget exhausted".into(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => {
+            "SAM handshake timed out: time budget exhausted; the worker may be serving another client, and takes a new one only when that session ends".into()
+        }
         io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted | io::ErrorKind::BrokenPipe => {
             format!("SAM handshake connection closed early: {error}; {}", token_hint())
         }
@@ -566,6 +629,87 @@ mod tests {
     fn a_client_without_a_token_stays_on_loopback() {
         let error = Client::connect_with("192.0.2.1:8793", None).err().unwrap();
         assert!(error.contains(TOKEN_ENV), "{error}");
+    }
+
+    #[test]
+    fn a_client_without_a_token_refuses_other_names_before_dns() {
+        for endpoint in ["sam3-worker:8793", "example.invalid:8793", "[2001:db8::1]:8793"] {
+            let error = Client::connect_with(endpoint, None).err().unwrap();
+            assert!(error.contains(TOKEN_ENV), "{error}");
+        }
+        assert!(is_local_endpoint("localhost:8793"));
+        assert!(is_local_endpoint("LOCALHOST.:8793"));
+        assert!(is_local_endpoint("[::1]:8793"));
+        assert!(!is_local_endpoint("localhost.example.com:8793"));
+    }
+
+    #[test]
+    fn the_first_request_without_a_token_hints_at_the_token() {
+        let early = || io::Error::from(io::ErrorKind::UnexpectedEof);
+        assert!(request_io_error(early(), true).contains(TOKEN_ENV));
+        assert!(!request_io_error(early(), false).contains(TOKEN_ENV));
+        assert!(!request_io_error(io::Error::from(io::ErrorKind::PermissionDenied), true).contains(TOKEN_ENV));
+    }
+
+    #[test]
+    fn a_worker_that_wants_a_token_explains_it_to_a_client_without_one() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || check_hello(&mut listener.accept().unwrap().0, TOKEN));
+        let mut client = Client::connect_with(&address.to_string(), None).unwrap();
+        let request = Request { width: 0, height: 0, temporary: false, operation: Operation::Prepare };
+        let error = client.request(&request, &[]).unwrap_err();
+        assert!(error.contains(TOKEN_ENV), "{error}");
+        assert!(handle.join().unwrap().is_err());
+    }
+
+    #[test]
+    fn a_handshake_failure_outranks_a_later_refused_connection() {
+        let (wrong, rejected) = worker("fedcba9876543210");
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let error = Client::connect_addresses("test", &[wrong, closed], Some(TOKEN)).err().unwrap();
+        assert!(error.contains("doesn't know the token"), "{error}");
+        assert!(rejected.join().unwrap().is_err());
+    }
+
+    #[test]
+    fn a_handshake_that_fails_at_the_deadline_keeps_its_reason() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let mut stream = listener.accept().unwrap().0;
+            let _ = read_frame(&mut stream, CONTROL_LIMIT);
+            // stay silent past the client's budget
+            thread::sleep(Duration::from_millis(800));
+        });
+        let expires = Instant::now() + Duration::from_millis(300);
+        let error = Client::connect_until("test", &[address], Some(TOKEN), expires).err().unwrap();
+        assert!(error.contains("during handshake:"), "{error}");
+        assert!(error.contains("SAM handshake"), "{error}");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_finished_lookup_is_used_for_the_same_endpoint_only() {
+        let address: SocketAddr = "127.0.0.1:8793".parse().unwrap();
+        let finished = |result| {
+            let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+            sender.send(result).unwrap();
+            Some(("sam3-worker:8793".to_owned(), receiver))
+        };
+        let mut slot = finished(Ok(vec![address]));
+        assert_eq!(take_finished_lookup(&mut slot, "sam3-worker:8793"), Ok(Some(vec![address])));
+        assert!(slot.is_none());
+        let mut slot = finished(Ok(vec![address]));
+        assert_eq!(take_finished_lookup(&mut slot, "other:8793"), Ok(None));
+        assert!(slot.is_none());
+        let mut slot = finished(Err("no such host".into()));
+        assert_eq!(take_finished_lookup(&mut slot, "sam3-worker:8793"), Ok(None));
+        assert!(slot.is_none());
+        let (_sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let mut slot = Some(("sam3-worker:8793".to_owned(), receiver));
+        assert!(take_finished_lookup(&mut slot, "sam3-worker:8793").is_err());
+        assert!(slot.is_some());
     }
 
     #[test]

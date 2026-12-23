@@ -174,11 +174,16 @@ process listening on the port while the tunnel is down receives the rendered mod
 this only on machines whose local users you trust.
 
 To reach the worker without a tunnel, inside a private network or a cluster, give both ends the
-same secret of at least 16 characters in `LIGHTCRAFT_SAM3_WORKER_TOKEN`:
+same secret of at least 16 characters in `LIGHTCRAFT_SAM3_WORKER_TOKEN`. The secret must be random,
+not a phrase you chose: the handshake lets anyone who can reach the port, or watch one
+connection, test guesses against it offline with no limit on attempts, so the length check does
+not make a hand-made token safe. Make one with `openssl rand -hex 32` and give the same value to
+both ends:
 
 ```sh
-LIGHTCRAFT_SAM3_WORKER_TOKEN=… lightcraft-sam3-worker /models/sam3 0.0.0.0:8793
-LIGHTCRAFT_SAM3_WORKER_TOKEN=… LIGHTCRAFT_SAM3_REMOTE=sam3-worker:8793 lightcraft
+openssl rand -hex 32    # prints a token; use it below in place of <token>
+LIGHTCRAFT_SAM3_WORKER_TOKEN=<token> lightcraft-sam3-worker /models/sam3 0.0.0.0:8793
+LIGHTCRAFT_SAM3_WORKER_TOKEN=<token> LIGHTCRAFT_SAM3_REMOTE=sam3-worker:8793 lightcraft
 ```
 
 **This connection is not encrypted, on a private network too.** Without a tunnel the rendered
@@ -195,7 +200,10 @@ deadline, including partial reads and writes. TCP connection attempts and handsh
 resolved addresses share a fifteen-second budget after lookup.
 
 `LIGHTCRAFT_SAM3_REMOTE` then takes a host name or an address. A worker off loopback refuses to
-start without the token, and a client refuses to send anything off this machine without it. On
+start without the token, and a client refuses to send anything off this machine without it: without
+a token the client takes only a loopback address or `localhost`, and refuses any other host name at
+once, without looking it up. A client without the token that reaches a worker that has one is
+closed on, and reports that the token is missing. On
 every connection both ends prove they know the token, with an HMAC over fresh nonces, before any
 pixels move; the token itself never crosses the network. That check happens once, when the
 connection opens: the requests and masks after it are neither encrypted nor authenticated, so an
@@ -205,7 +213,10 @@ active intermediaries and untrusted peers; otherwise use an encrypted, integrity
 such as SSH or a VPN. A private address alone does not provide that protection.
 
 The worker handles one connection at a time, including authentication. A silent peer can occupy
-it for ten seconds, and repeated connections can deny service. Restrict access to trusted clients
+it for ten seconds, and repeated connections can deny service. While one client holds a session
+(the editor keeps its connection open between masks until it has been idle for ten minutes), new
+clients with the token fail their handshake after ten seconds, and the error says the worker may
+be serving another client. Restrict access to trusted clients
 with network access controls. Concurrent handshake admission is outside this transport's current
 scope; the token is not denial-of-service protection.
 
