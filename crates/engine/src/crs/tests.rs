@@ -436,6 +436,8 @@ fn a_straight_curve_is_kept_when_its_ends_are_moved_in() {
         curve(&Props::from([("crs:ToneCurvePV2012".into(), items)]), "crs:ToneCurvePV2012").unwrap()
     };
     assert_eq!(read("0, 0", "255, 255"), json!([]), "corner to corner is no curve");
+    assert_eq!(read("255, 255", "0, 0"), json!([]), "in either order");
+    assert_eq!(read("255, 255", "255, 255"), json!([]), "points the spline merges draw the identity");
     assert_eq!(read("51, 51", "204, 204"), json!([{"x": 0.2, "y": 0.2}, {"x": 0.8, "y": 0.8}]));
 }
 

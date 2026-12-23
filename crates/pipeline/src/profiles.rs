@@ -47,8 +47,10 @@ fn look_section(c: &controls::ControlSpec) -> bool {
 }
 
 /// Whether point curve `c` changes nothing: the renderer's own test ([`ToneCurve::point_curve_is_identity`]), so a
-/// curve the render treats as the identity (any number of points on the diagonal) is one here too, both for the look's
-/// curves and for the photo's own, which a look's curve replaces only when it is the identity.
+/// curve the render treats as the identity is one here too, both for the look's curves and for the photo's own, which
+/// a look's curve replaces only when it is the identity. That is a curve with fewer than two distinct x values (as the
+/// spline counts them), or points on the diagonal that reach both corners; a straight curve with its ends moved in
+/// holds flat past them and is not.
 fn identity(c: &[Point]) -> bool {
     ToneCurve::point_curve_is_identity(c)
 }
@@ -203,7 +205,8 @@ impl Look {
 /// side of an end keeps the corner there as sharp as at full strength.
 fn scaled(c: &[Point], k: f64) -> Vec<Point> {
     let (lo, hi) = c.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| (lo.min(p.x), hi.max(p.x)));
-    if k < 1.0 && lo < hi && c.iter().all(|p| (p.x - p.y).abs() < 1e-9) {
+    // (a curve the spline draws as the identity, the same distinct-point rule, has no ends to hold: `!identity`)
+    if k < 1.0 && c.iter().all(|p| (p.x - p.y).abs() < 1e-9) && !identity(c) {
         let gap = ((hi - lo) / 4.0).min(0.01);
         let at = |x: f64| Point::new(x, x + (x.clamp(lo, hi) - x) * k);
         let mut xs = Vec::new();
@@ -311,6 +314,21 @@ mod tests {
         assert!(curve.eval(0.0).abs() < 1e-9 && (curve.eval(1.0) - 0.9).abs() < 1e-9);
     }
 
+    /// Two diagonal points the spline merges (within 1e-9) draw the identity at Amount 100, so the look has no curve
+    /// and Amount 50 has no hold that Amount 100 lacks.
+    #[test]
+    fn a_looks_curve_of_merged_points_is_the_identity_at_every_amount() {
+        let c = [Point::new(0.5, 0.5), Point::new(0.5 + 5e-10, 0.5 + 5e-10)];
+        let mut l = DevelopSettings::default();
+        l.curve.master = c.to_vec();
+        assert_eq!(Look::new(&l, true).curves[0], None);
+        let black = |k: f64| {
+            let pts = scaled(&c, k).iter().map(|p| (p.x, p.y)).collect::<Vec<_>>();
+            lightcraft_color::spline::MonotoneCurve::new(&pts).eval(0.0)
+        };
+        assert!((black(0.5) - black(1.0)).abs() < 1e-9, "{} at 50, {} at 100", black(0.5), black(1.0));
+    }
+
     #[test]
     fn a_registered_look_adds_to_the_sliders_at_the_amount() {
         let mut l = DevelopSettings::default();
@@ -339,6 +357,9 @@ mod tests {
         s.profile.amount = 100.0;
         s.curve.master = vec![Point::new(0.0, 0.0), Point::new(0.5, 0.5), Point::new(1.0, 1.0)];
         assert_eq!(effective(&s, &with).curve.master.first().map(|p| p.y), Some(0.1), "the look's curve applies");
+        // two points the spline merges draw the identity too: the look's curve applies
+        s.curve.master = vec![Point::new(0.5, 0.5), Point::new(0.5, 0.5)];
+        assert_eq!(effective(&s, &with).curve.master.first().map(|p| p.y), Some(0.1), "merged points are no curve");
         s.curve.master.clear();
         // and a look whose curve is three points on the diagonal has no curve of its own
         let mut flat = l.clone();
