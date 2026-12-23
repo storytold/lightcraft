@@ -123,7 +123,7 @@ pub struct MergeState {
     pub zoom: Option<(f32, f32)>,
     /// The last finished merge (`{id, path, …}`).
     pub last_result: Option<Value>,
-    /// Photos the dialog merges (the selection when it opened).
+    /// Photos the dialog merges (the selection when it opened, a photo and its virtual copies as one).
     pub ids: Vec<PhotoId>,
     /// HDR for Each Bracket Set: the sets still to merge after the running one.
     pub batch: std::collections::VecDeque<Vec<PhotoId>>,
@@ -196,7 +196,8 @@ fn set_ids(app: &mut LightcraftApp, ids: Vec<PhotoId>) {
 
 /// Open the merge dialog for the selection, with the options of the last merge of this kind.
 pub fn open(app: &mut LightcraftApp, command: &str) -> Result<Value, String> {
-    let ids = app.session.selected();
+    // a photo and its virtual copy are one file: counted, shown and merged as one photo
+    let ids = app.session.catalog.one_per_file(&app.session.selected());
     if ids.len() < 2 {
         return Err("select at least 2 photos to merge".into());
     }
@@ -233,7 +234,8 @@ pub fn start_final(app: &mut LightcraftApp, opts: &MergeDialog) -> Result<Value,
 /// Merge the selection without the dialog, with the options last used for `command` (the
 /// defaults the first time).
 pub fn start_last(app: &mut LightcraftApp, command: &str) -> Result<Value, String> {
-    let ids = app.session.selected();
+    // a photo and its virtual copy are one file: counted, shown and merged as one photo
+    let ids = app.session.catalog.one_per_file(&app.session.selected());
     if ids.len() < 2 {
         return Err("select at least 2 photos to merge".into());
     }

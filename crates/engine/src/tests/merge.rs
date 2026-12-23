@@ -443,6 +443,37 @@ fn a_photo_named_twice_is_merged_once() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A virtual copy is its photo's file again, not another photo: with its photo it is one frame (the photo's, wherever
+/// the copy is named), the two alone are too few to merge, and they are no bracket set for `merge.hdrBatch`.
+#[test]
+fn a_virtual_copy_is_merged_as_its_photo() {
+    let dir = temp_dir("virtual-copy");
+    let mut paths = Vec::new();
+    for (i, b) in lightcraft_merge::synth::bracket_dngs(96, 64, &[-1.0, 1.0]).unwrap().into_iter().enumerate() {
+        let p = dir.join(format!("IMG_{i}.dng"));
+        std::fs::write(&p, b).unwrap();
+        paths.push(p.to_string_lossy().to_string());
+    }
+    let mut s = Session::new().with_fs();
+    let ids = import(&mut s, paths);
+    let (a, b) = (ids[0], ids[1]);
+    let c = s.execute("photo.virtualCopy", &json!({"ids": [a]})).unwrap()["ids"][0].as_u64().unwrap();
+    let (kind, finish) = crate::merge::parse("merge.hdr", &json!({})).unwrap();
+    for (given, why) in [([a, c, b], "the copy after its photo"), ([c, b, a], "the copy first")] {
+        let job = s.plan_merge(kind.clone(), finish.clone(), &given.map(lightcraft_catalog::PhotoId), true).unwrap();
+        let sources: Vec<u64> = job.sources.iter().map(|(p, _)| p.0).collect();
+        assert_eq!(sources, vec![a, b], "{why}");
+    }
+    for cmd in ["merge.hdr", "merge.panorama"] {
+        let e = s.execute(cmd, &json!({"ids": [a, c], "preview": true})).unwrap_err();
+        assert!(e.to_string().contains("at least 2"), "{cmd}: {e}");
+    }
+    let e = s.execute("merge.hdrBatch", &json!({"ids": [a, c]})).unwrap_err().to_string();
+    assert!(e.contains("no bracket sets"), "{e}");
+    assert_eq!(s.catalog.photos().count(), 3, "nothing was merged");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A cancelled merge stops reading photos: a preview dropped by a slider drag must not decode every photo first.
 #[test]
 fn a_cancelled_merge_reads_no_photos() {

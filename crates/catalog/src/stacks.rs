@@ -10,7 +10,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::query::cmp_name;
-use crate::{Catalog, CatalogError, Op, PhotoId, Result, Stack, StackId};
+use crate::{Catalog, CatalogError, Op, PhotoId, Result, Source, Stack, StackId};
 
 impl Catalog {
     pub fn stack(&self, id: StackId) -> Option<&Stack> {
@@ -253,10 +253,41 @@ impl Catalog {
 }
 
 impl Catalog {
+    /// `ids` with one photo per file, in order: a photo and its virtual copies share a file, which is one frame to a
+    /// merge however often it is named. Where a photo and a copy of it are both given, the photo is the one kept.
+    pub fn one_per_file(&self, ids: &[PhotoId]) -> Vec<PhotoId> {
+        let mut at: HashMap<&str, usize> = HashMap::new();
+        let mut kept: Vec<PhotoId> = Vec::new();
+        for id in ids {
+            let photo = self.photos.get(id);
+            let Some(Source::File { path }) = photo.map(|p| &p.source) else {
+                kept.push(*id);
+                continue;
+            };
+            let copy = |id: PhotoId| self.photos.get(&id).is_some_and(|p| p.copy_of.is_some());
+            match at.get(path.as_str()).copied() {
+                Some(i) => {
+                    if let Some(first) = kept.get_mut(i)
+                        && copy(*first)
+                        && !copy(*id)
+                    {
+                        *first = *id;
+                    }
+                }
+                None => {
+                    at.insert(path.as_str(), kept.len());
+                    kept.push(*id);
+                }
+            }
+        }
+        kept
+    }
+
     /// The bracket sets among `ids`, an HDR merge each: every stack one of them is in (its photos, less earlier merge
     /// results), then the unstacked ones in capture order, a set running while each starts within about a second of the
     /// previous one's end (its shutter time; capture times are whole seconds). A run is a set when its exposures span at
     /// least ½ EV: a burst at one exposure is no bracket. Photos without a capture time or shutter speed are left out.
+    /// A virtual copy is no frame of its own ([`Catalog::one_per_file`]).
     pub fn bracket_sets(&self, ids: &[PhotoId]) -> Vec<Vec<PhotoId>> {
         let merged = |p: &crate::Photo| crate::query::merged_kind(&p.file_name).is_some();
         let mut sets: Vec<Vec<PhotoId>> = Vec::new();
@@ -265,9 +296,13 @@ impl Catalog {
         for id in ids {
             match self.stack_of(*id) {
                 Some(s) if stacks.insert(s.id) => {
-                    let set: Vec<PhotoId> = s.photos.iter().copied().filter(|p| self.photos.get(p).is_some_and(|p| !merged(p))).collect();
+                    let frames: Vec<PhotoId> = s.photos.iter().copied().filter(|p| self.photos.get(p).is_some_and(|p| !merged(p))).collect();
+                    let set = self.one_per_file(&frames);
                     if set.len() >= 2 {
                         sets.push(set);
+                    } else if frames.len() >= 2 {
+                        // a photo stacked only with its virtual copies is as good as unstacked
+                        loose.extend(set);
                     }
                 }
                 Some(_) => {}
@@ -275,7 +310,8 @@ impl Catalog {
             }
         }
         // (capture second, file name, id, shutter seconds, EV)
-        let mut timed: Vec<(i64, &str, PhotoId, f64, f64)> = loose
+        let mut timed: Vec<(i64, &str, PhotoId, f64, f64)> = self
+            .one_per_file(&loose)
             .iter()
             .filter_map(|id| self.photos.get(id))
             .filter(|p| !p.deleted && !merged(p))
@@ -473,6 +509,43 @@ mod tests {
         let op = c.stack_with_ops(ids[3], &[ids[0], ids[1], ids[2]]).unwrap();
         c.apply(op).unwrap();
         assert_eq!(c.bracket_sets(&[ids[3], ids[0]]), vec![vec![ids[0], ids[1], ids[2]]]);
+    }
+
+    /// A virtual copy shares its photo's file, so it is no second frame: a photo stacked with its copy is not a bracket
+    /// set of the two, and it still joins the bracket it was shot in.
+    #[test]
+    fn a_virtual_copy_is_no_bracket_frame() {
+        let mut c = Catalog::new();
+        let mut ids = Vec::new();
+        for (i, iso) in [640, 200, 2000].into_iter().enumerate() {
+            let id = c.alloc_photo_id();
+            let mut p = Photo::new(id, Source::File { path: format!("/p/A{i}.ARW") }, &format!("A{i}.ARW"), "ARW", 60, 40, "2026-01-01T00:00:00");
+            p.captured = Some("2026-08-01T09:20:36".into());
+            p.meta.shutter = "1/125".into();
+            p.meta.iso = Some(iso);
+            p.meta.aperture = Some(5.6);
+            c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+            ids.push(id);
+        }
+        let copy = c.alloc_photo_id();
+        let mut p = (**c.photos.get(&ids[1]).unwrap()).clone();
+        p.id = copy;
+        p.copy_of = Some(ids[1]);
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        // the copy named before its photo: the photo is the one kept, in the copy's place
+        assert_eq!(c.one_per_file(&[ids[0], copy, ids[2], ids[1]]), vec![ids[0], ids[1], ids[2]]);
+        assert_eq!(c.one_per_file(&[copy, ids[2]]), vec![copy, ids[2]], "a copy alone stands for its file");
+        let stack = c.alloc_stack_id();
+        c.apply(Op::AddStack { stack: Stack { id: stack, photos: vec![ids[1], copy], collapsed: false } }).unwrap();
+        assert_eq!(c.bracket_sets(&[ids[1], copy]), Vec::<Vec<PhotoId>>::new());
+        assert_eq!(c.bracket_sets(&[ids[0], ids[1], copy, ids[2]]), vec![ids.clone()]);
+        // unstacked again, the copy is still the same file
+        c.apply(Op::RemoveStack { id: stack }).unwrap();
+        assert_eq!(c.bracket_sets(&[ids[0], ids[1], copy, ids[2]]), vec![ids.clone()]);
+        // in a real bracket stack it is left out of the set
+        let op = c.group_ops(ids[0], &[copy, ids[1], ids[2]], false).unwrap();
+        c.apply(op).unwrap();
+        assert_eq!(c.bracket_sets(&[ids[0]]), vec![ids]);
     }
 
     #[test]
