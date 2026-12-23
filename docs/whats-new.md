@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Import → Move no longer leaves a pair's shared sidecar behind
+- Moving a raw and its JPEG (or any two photos of one name) that share an `IMG_1.xmp` sidecar now removes the
+  sidecar from the source once both photos have moved. Before, it could stay behind on the card, reported as kept
+  beside a photo that was already gone. It still stays when one of the two is not moved, and when its copy at the
+  destination is no longer the same. A large import in the app moves its files in groups: a pair that falls into
+  two groups still leaves its sidecar, reported as kept.
+
 ### Preview a Color Mixer band's range
 - Hold **Alt** (**Option** on a Mac) while dragging a **Hue**, **Saturation** or **Luminance** slider to see the
   selected colours against grey. The preview and histogram leave out that band's edits until you release Alt.

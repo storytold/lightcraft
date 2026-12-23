@@ -448,9 +448,9 @@ pub(crate) fn remove_written(files: &[Written]) {
 }
 
 /// Remove a placed photo's source (its catalog record is committed and saved): only when the
-/// destination is still there with the same bytes. Then its sidecars, unless another photo still
-/// uses a shared one. `Err` = the source was kept (why); `Ok` lists sidecars kept (path, why).
-pub(crate) fn finish(p: &Placed) -> Result<Vec<(String, String)>, String> {
+/// destination is still there with the same bytes. `Err` = the source was kept (why). Its sidecars
+/// go afterwards ([`finish_sidecars`]).
+pub(crate) fn finish(p: &Placed) -> Result<(), String> {
     // compare the bytes now: either file may have changed since the copy was verified
     let same = match (fs::metadata(&p.src), fs::metadata(&p.dst)) {
         (Ok(s), Ok(d)) => s.is_file() && d.is_file() && same_bytes(&p.src, &p.dst).unwrap_or(false),
@@ -463,6 +463,14 @@ pub(crate) fn finish(p: &Placed) -> Result<Vec<(String, String)>, String> {
         return Err("could not remove the original (injected): it stays where it was".into());
     }
     fs::remove_file(&p.src).map_err(|e| format!("could not remove the original ({e}): it stays where it was"))?;
+    Ok(())
+}
+
+/// Remove the source sidecars of a photo whose own source [`finish`] removed: each only when its
+/// copy is still there with the same bytes, and a shared one only when no photo is left beside it.
+/// Called once every photo of the import is finished, so a pair that both moved doesn't keep its
+/// sidecar for each other. Lists the sidecars kept (path, why).
+pub(crate) fn finish_sidecars(p: &Placed) -> Vec<(String, String)> {
     let mut kept = Vec::new();
     for sc in &p.sidecars {
         let path = sc.src.to_string_lossy().to_string();
@@ -480,7 +488,7 @@ pub(crate) fn finish(p: &Placed) -> Result<Vec<(String, String)>, String> {
             kept.push((path, format!("could not remove the sidecar ({e})")));
         }
     }
-    Ok(kept)
+    kept
 }
 
 /// A photo (by extension) still beside a stem-named sidecar, sharing its stem.
