@@ -2011,7 +2011,7 @@ fn render_bottom_toolbar(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rec
             if let Some(id) = chosen
                 && let Err(e) = app.run("map.tileSource", json!({"id": id}))
             {
-                app.ui.toast = Some((e, app.tick_now() + 6.0, None));
+                app.ui.toast = Some((e, app.tick_now() + 6.0, None, None));
             }
         }
         if shown("tracklog") {

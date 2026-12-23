@@ -1304,7 +1304,6 @@ fn command_impl(app: &mut crate::LightcraftApp, reset: bool, params: &Value, ren
     Ok(json!({"docking": app.ui.docking}))
 }
 
-
 /// The panels' names, limits and rights in the interface language: the spec model the dock reads,
 /// kept in a `Tracked` so the dock reads it again only when the language changes.
 #[derive(Clone, Debug, PartialEq, PlainData)]
@@ -1624,7 +1623,8 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
     let t = crate::theme::Tokens::get(ui.ctx());
     let mut workspace = current(app);
     if let Err(error) = validate(&workspace) {
-        app.ui.toast = Some((crate::i18n::tr_format!("Panel layout could not be restored: {error}", error = error), app.tick_now() + 8.0, None, None));
+        app.ui.toast =
+            Some((crate::i18n::tr_format!("Panel layout could not be restored: {error}", error = error), app.tick_now() + 8.0, None, None));
         workspace = from_ui(app);
     }
     if let Err(error) = sync(&mut workspace, app) {

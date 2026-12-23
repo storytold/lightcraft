@@ -547,7 +547,7 @@ impl LightcraftApp {
         // warning that a photo's pixels couldn't be read shows apart from it, on its own line)
         if let Some(text) = r.and_then(|v| kept_own_profile_text(kept_own_profile_count(v))) {
             let until = self.tick_now() + TOAST_SECONDS;
-            self.ui.toast = Some((text, until, None));
+            self.ui.toast = Some((text, until, None, None));
         }
         // photos whose Auto white balance stayed as it was, their pixels not loading: said, not only logged (shown
         // apart from the toast, so the same command's kept-profile notice stays with it)
@@ -570,7 +570,7 @@ impl LightcraftApp {
         {
             let text = if id == "album.moveLater" { "Already last in the album" } else { "Already first in the album" };
             let until = self.tick_now() + TOAST_SECONDS;
-            self.ui.toast = Some((i18n::tr(text).into(), until, None));
+            self.ui.toast = Some((i18n::tr(text).into(), until, None, None));
         }
     }
 
@@ -595,7 +595,7 @@ impl LightcraftApp {
                 None => message,
             };
             let until = self.tick_now() + 6.0;
-            self.ui.toast = Some((message, until, None));
+            self.ui.toast = Some((message, until, None, None));
         }
         if id == "develop.negativeRoll"
             && let Some(v) = r.as_ref().ok()
@@ -613,7 +613,7 @@ impl LightcraftApp {
                 )
             };
             let until = self.tick_now() + 6.0;
-            self.ui.toast = Some((message, until, None));
+            self.ui.toast = Some((message, until, None, None));
         }
     }
 
@@ -862,7 +862,7 @@ impl LightcraftApp {
         {
             let message = i18n::tr_format!("The scan could not be measured, so the film preset's levels are used: {why}", why = why);
             let until = self.tick_now() + 6.0;
-            self.ui.toast = Some((message, until, None));
+            self.ui.toast = Some((message, until, None, None));
         }
         self.toast_measurements(id, r);
 
@@ -1186,7 +1186,7 @@ impl LightcraftApp {
         self.ui.legacy_sky_noticed = true;
         // long enough to read: a sentence with something to do, unlike a one-word confirmation
         let until = self.tick_now() + LEGACY_SKY_NOTICE_SECONDS;
-        self.ui.toast = Some((i18n::tr("Sky used basic detection. Install the SAM 3 model for better results.").to_string(), until, None));
+        self.ui.toast = Some((i18n::tr("Sky used basic detection. Install the SAM 3 model for better results.").to_string(), until, None, None));
     }
 
     /// As [`Self::legacy_sky_notice`], for Subject and Background (once per session).
@@ -1197,7 +1197,7 @@ impl LightcraftApp {
         }
         self.ui.legacy_subject_noticed = true;
         let until = self.tick_now() + LEGACY_SKY_NOTICE_SECONDS;
-        self.ui.toast = Some((i18n::tr("Subject used basic detection. Install the SAM 3 model for better results.").to_string(), until, None));
+        self.ui.toast = Some((i18n::tr("Subject used basic detection. Install the SAM 3 model for better results.").to_string(), until, None, None));
     }
 
     /// Auto straighten (the crop panel's Auto, a double-click with the Straighten tool), saying so
@@ -1213,7 +1213,6 @@ impl LightcraftApp {
     }
 
     /// A toast that stays `secs` seconds (messages that say where to look or what to do next).
-    pub fn toast_for(&mut self, _ctx: &egui::Context, text: impl Into<String>, secs: f64) {
     pub fn toast_for(&mut self, _ctx: &egui::Context, text: impl Into<String>, secs: f64) {
         let until = self.tick_now() + secs;
         self.ui.toast = Some((text.into(), until, None, None));
@@ -1415,7 +1414,6 @@ impl LightcraftApp {
     }
 
     /// A toast for an error the user has to read and act on (stays [`ERROR_TOAST_SECONDS`]).
-    pub fn toast_error(&mut self, _ctx: &egui::Context, text: impl Into<String>) {
     pub fn toast_error(&mut self, _ctx: &egui::Context, text: impl Into<String>) {
         self.toast_error_now(text);
     }

@@ -118,7 +118,6 @@ pub struct WarningGroup {
     pub details: Vec<String>,
 }
 
-
 impl NameEdit {
     /// Once the slot changes, even Undo or an identical replacement cannot
     /// prove it holds the face whose name the user began typing.

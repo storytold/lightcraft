@@ -117,8 +117,8 @@ fn recheck_reports_a_deferred_orf_preview_upgrade() {
     let ctx = egui::Context::default();
     crate::recheck::tick(&mut app);
     assert!(crate::tasks::wait(&mut app, &ctx, Duration::from_secs(10)));
-    assert!(app.ui.toast.as_ref().is_some_and(|(t, _, _)| t.contains("Smart Previews")), "{:?}", app.ui.toast);
-    assert!(app.ui.toast.as_ref().is_some_and(|(t, _, _)| t.contains("1 raw can now be developed")), "{:?}", app.ui.toast);
+    assert!(app.ui.toast.as_ref().is_some_and(|(t, _, _, _)| t.contains("Smart Previews")), "{:?}", app.ui.toast);
+    assert!(app.ui.toast.as_ref().is_some_and(|(t, _, _, _)| t.contains("1 raw can now be developed")), "{:?}", app.ui.toast);
     assert!(app.session.catalog.photo(id).unwrap().preview_only_stale());
     assert_eq!(std::fs::read(path).unwrap(), proxy);
 }
@@ -189,7 +189,7 @@ fn review_grouped_reload_reports_a_cleared_preview_only_copy() {
         if relink {
             assert!(app.ui.toast.is_none(), "Reload must not claim a recovery performed by Relink: {:?}", app.ui.toast);
         } else {
-            assert!(app.ui.toast.as_ref().is_some_and(|(t, _, _)| t == "This raw is now developed from its raw data"), "{:?}", app.ui.toast);
+            assert!(app.ui.toast.as_ref().is_some_and(|(t, _, _, _)| t == "This raw is now developed from its raw data"), "{:?}", app.ui.toast);
         }
     }
 }
@@ -231,7 +231,7 @@ fn a_negative_reload_notice_requires_an_accepted_probe_even_when_unchanged() {
         });
         assert_eq!(app.session.catalog.photo(id).unwrap(), &before);
         assert_eq!(app.session.undo.len(), undo, "none of these Reloads changes the catalog");
-        let notice = app.ui.toast.as_ref().map(|(text, _, _)| text.as_str());
+        let notice = app.ui.toast.as_ref().map(|(text, _, _, _)| text.as_str());
         match case {
             "unreadable" => {
                 assert!(notice.is_some_and(|text| text.starts_with("Could not read this photo.") && text.contains("preview.dng")), "{notice:?}");
@@ -432,7 +432,7 @@ fn a_cancelled_reload_reports_only_what_it_did() {
 
 /// Show the current toast for a frame and count the polite live nodes in the tree that carry its text.
 fn live_toast_nodes(app: &mut LightcraftApp, ctx: &egui::Context) -> usize {
-    let text = app.ui.toast.as_ref().map(|(text, _, _)| text.clone()).expect("a toast is showing");
+    let text = app.ui.toast.as_ref().map(|(text, _, _, _)| text.clone()).expect("a toast is showing");
     app.canvas_rect = Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0)));
     let mut frame = ctx.run_pass(Default::default(), |ctx| crate::panels::toast(app, ctx));
     let tree = frame.platform_output.accesskit_update.take().expect("AccessKit is on");
@@ -455,7 +455,7 @@ fn reload_reports_the_photos_it_could_not_read() {
     let frame = ctx.run_pass(Default::default(), |ctx| {
         assert!(crate::tasks::wait(&mut app, ctx, Duration::from_secs(10)));
     });
-    let notice = app.ui.toast.as_ref().map(|(text, _, _)| text.as_str());
+    let notice = app.ui.toast.as_ref().map(|(text, _, _, _)| text.as_str());
     assert!(notice.is_some_and(|text| text.starts_with("Could not read 2 photos.") && text.contains("one.dng")), "{notice:?}");
     assert_eq!(live_toast_nodes(&mut app, &ctx), 1, "one live node announces the failure");
     frame.drop_without_applying_deltas();
@@ -477,7 +477,7 @@ fn returning_from_the_external_editor_reports_a_file_it_could_not_read() {
         app.ui.was_focused = false;
         let input = egui::RawInput { focused: true, ..Default::default() };
         ctx.run_pass(input, |ctx| app.check_external_editor(ctx)).drop_without_applying_deltas();
-        app.ui.toast.as_ref().map(|(text, _, _)| text.clone())
+        app.ui.toast.as_ref().map(|(text, _, _, _)| text.clone())
     };
     let reported = |notice: &Option<String>| notice.as_ref().is_some_and(|text| text.starts_with("Could not read this photo."));
     let notice = return_to_app();

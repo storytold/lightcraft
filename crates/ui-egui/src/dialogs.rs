@@ -647,7 +647,7 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
                 .partition(|event| matches!(event, egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Ime(_) | egui::Event::Paste(_)));
             input.events = rest;
             keys
-=======        })
+        })
     } else {
         Vec::new()
     };

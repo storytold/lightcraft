@@ -4245,7 +4245,7 @@ fn the_sky_button_shows_the_legacy_notice_long_enough_to_read() {
     h.app.ui.toast = None;
     click(&mut h, "maskNew:sky");
     h.step();
-    let (text, until, _) = h.app.ui.toast.clone().expect("the click left a notice");
+    let (text, until, _, _) = h.app.ui.toast.clone().expect("the click left a notice");
     assert!(text.contains("SAM 3"), "{text}");
     assert!(until - h.app.tick_now() > 4.0, "{}", until - h.app.tick_now());
 }

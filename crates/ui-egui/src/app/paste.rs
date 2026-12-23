@@ -27,7 +27,7 @@ impl LightcraftApp {
             Ok(v) if v.get("changed").and_then(Value::as_u64).is_some_and(|n| n > 0) => (i18n::tr("Settings pasted").to_string(), TOAST_SECONDS),
             Ok(_) => return,
         };
-        self.ui.toast = Some((text, self.tick_now() + seconds, None));
+        self.ui.toast = Some((text, self.tick_now() + seconds, None, None));
     }
 }
 
@@ -119,7 +119,7 @@ mod tests {
     fn refusals_show_the_actionable_error() {
         let mut app = app();
         app.paste_feedback(&Err(CommandError::from("Finish or cancel the edit and try again.")));
-        let (text, until, _) = app.ui.toast.as_ref().unwrap();
+        let (text, until, _, _) = app.ui.toast.as_ref().unwrap();
         assert_eq!(text, "Finish or cancel the edit and try again.");
         assert!(*until > app.tick_now() + 5.0, "errors stay readable for six seconds");
     }

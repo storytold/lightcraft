@@ -217,30 +217,6 @@ fn adjustments_outrank_bookkeeping_when_the_cap_bites() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Render-affecting warnings stay inside the cap even when bookkeeping came first (#4338
-/// review): six early metadata groups must not crowd a late lost adjustment into the
-/// "+N more" line.
-#[test]
-fn adjustments_outrank_bookkeeping_when_the_cap_bites() {
-    let (_, dir, text) = import_with(
-        "late",
-        &[
-            "crs:AutoToneDigest=\"a\"",
-            "crs:AutoToneDigestNoSat=\"b\"",
-            "crs:InputDigestVersion=\"1\"",
-            "crs:LocalInputDigestVersion=\"1\"",
-            "crs:AutoToneDigest=\"a\" crs:AutoToneDigestNoSat=\"b\"",
-            "crs:AutoToneDigestNoSat=\"b\" crs:InputDigestVersion=\"1\"",
-            "crs:Highlight2012=\"1\"",
-        ],
-    );
-    assert!(text.contains("Import warnings (7):"), "{text}");
-    assert!(text.contains("were not imported"), "the late lost adjustment is inside the six shown lines: {text}");
-    assert!(text.contains("was skipped"), "bookkeeping keeps its own lines: {text}");
-    assert!(text.contains("+1 more"), "one group is behind the cap: {text}");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 /// The same camera profile on several photos is one counted line naming the profile (#3050).
 #[test]
 fn one_profile_groups_into_one_counted_line() {
@@ -298,8 +274,6 @@ fn a_press_on_a_warning_toast_opens_its_report() {
     assert_eq!(toast(&h), "", "closing the report clears the toast");
     let _ = std::fs::remove_dir_all(&dir);
 }
-
-
 
 /// A single photo's warning is capped like the counted lines: many fields still fit the
 /// toast (#3050).
@@ -425,6 +399,7 @@ fn the_toast_closes_from_the_keyboard_and_is_named() {
     assert!(node.label().is_some_and(|l| l.starts_with(crate::i18n::tr("Close"))), "{:?}", node.label());
     key(&mut h, "enter");
     assert_eq!(toast(&h), "", "Return on the ✕ dismissed the toast");
+}
 
 /// A warning that arrives while the report is open keeps its details when the report closes:
 /// closing clears only the toast the report emptied, never one that still holds warnings (#4434).
@@ -460,7 +435,9 @@ fn closing_the_report_keeps_a_warning_that_arrived_while_it_was_open() {
     assert!(h.app.ui.dialog.is_none(), "the report closed");
     assert_eq!(toast(&h), "Import warnings (1):", "closing the report keeps the warning that arrived while it was open");
     let _ = std::fs::remove_dir_all(&dir);
-}/// A plain toast without details still disappears on a press (#3050).
+}
+
+/// A plain toast without details still disappears on a press (#3050).
 #[test]
 fn a_press_on_a_plain_toast_dismisses_it() {
     let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
@@ -476,7 +453,8 @@ fn a_press_on_a_plain_toast_dismisses_it() {
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
     assert_eq!(toast(&h), "", "the press dismissed the plain toast");
-    assert!(h.app.ui.dialog.is_none(), "a plain toast opens no dialog");}
+    assert!(h.app.ui.dialog.is_none(), "a plain toast opens no dialog");
+}
 
 /// Bookkeeping that cannot change the render keeps its own message with its path and never
 /// claims an adjustment was dropped (#3050).
@@ -501,19 +479,6 @@ fn adjustments_and_metadata_get_separate_lines() {
     assert!(text.contains("XMP adjustments were not imported for 2 photos: Look."), "{text}");
     assert!(text.contains("Non-rendering XMP metadata was skipped for 2 photos: AutoToneDigest."), "{text}");
     assert!(!text.contains("img0.png") && !text.contains("img1.png"), "counted lines carry no paths: {text}");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// A single photo's warning is capped like the counted lines: many fields still fit the
-/// toast (#3050).
-#[test]
-fn a_single_photo_warning_is_capped_too() {
-    let attrs = (1..=10).map(|i| format!("crs:G{i:02}=\"{i}\"")).collect::<Vec<_>>().join(" ");
-    let (h, dir, text) = import_with("cap-one", std::slice::from_ref(&attrs));
-    assert_eq!(h.app.session.catalog.len(), 1, "the photo imported");
-    assert!(text.contains("Import warnings (1):"), "{text}");
-    assert!(text.contains("G08") && text.contains("+2 more"), "eight fields and a count: {text}");
-    assert!(!text.contains("G09") && !text.contains("G10"), "the overflow is not listed: {text}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

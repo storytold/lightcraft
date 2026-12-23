@@ -711,27 +711,6 @@ pub(crate) fn warning_group_key(w: &ImportWarning) -> String {
     }
 }
 
-/// Warnings that say the same thing about different photos, one entry per distinct message in
-/// first-seen order: the warning to render and how many photos it covers. A profile groups by
-/// name, Upright by what its line says, unmapped fields by the field set; a group of one keeps its photo's
-/// path in [`xmp_warning_text`].
-fn grouped_warnings(warnings: &[ImportWarning]) -> Vec<(&ImportWarning, usize)> {
-    let mut by_key: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    let mut groups: Vec<(&ImportWarning, usize)> = Vec::new();
-    for w in warnings {
-        let key = warning_group_key(w);
-        match by_key.get(&key) {
-            Some(&i) => groups[i].1 = groups[i].1.saturating_add(1),
-            None => {
-                by_key.insert(key, groups.len());
-                groups.push((w, 1));
-            }
-        }
-    }
-    groups
-}
-
-
 /// The warnings grouped by [`warning_group_key`]: each group's key in first-seen order and its
 /// members in arrival order. The toast counts groups; the details dialog lists members (#3050).
 pub(crate) fn group_warnings(warnings: &[ImportWarning]) -> (Vec<String>, std::collections::HashMap<String, Vec<&ImportWarning>>) {
@@ -822,10 +801,18 @@ pub(crate) fn warning_line(w: &ImportWarning, n: usize) -> String {
             }
         }
         ImportWarningCode::UnmappedXmp => {
-            crate::i18n::tr_format!("XMP adjustments were not imported for {n} photos: {fields}.", n = n, fields = field_list(&w.fields, MAX_WARNING_FIELDS),)
+            crate::i18n::tr_format!(
+                "XMP adjustments were not imported for {n} photos: {fields}.",
+                n = n,
+                fields = field_list(&w.fields, MAX_WARNING_FIELDS),
+            )
         }
         ImportWarningCode::SkippedXmpMetadata => {
-            crate::i18n::tr_format!("Non-rendering XMP metadata was skipped for {n} photos: {fields}.", n = n, fields = field_list(&w.fields, MAX_WARNING_FIELDS),)
+            crate::i18n::tr_format!(
+                "Non-rendering XMP metadata was skipped for {n} photos: {fields}.",
+                n = n,
+                fields = field_list(&w.fields, MAX_WARNING_FIELDS),
+            )
         }
     }
 }
