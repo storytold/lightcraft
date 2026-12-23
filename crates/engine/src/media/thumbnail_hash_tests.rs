@@ -30,16 +30,20 @@ fn camera_previews_are_kept_for_a_revisit_and_full_size_ones_are_not() {
         assert_eq!(r.quick, Some(QuickSource::Embedded));
     }
     assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1, "read once, then from memory");
-    let full = s.embedded_full_job(PhotoId(1), 8192).unwrap();
+    let full = s.embedded_full_job(PhotoId(1), 8192, None).unwrap();
     assert!(full.embedded_cache.is_none() && full.cached.is_empty() && full.small.is_none());
     assert_eq!(full.embedded.as_ref().map(|e| e.2), Some(8192));
     assert_ne!(full.key, s.quick_view_job(PhotoId(1), 48, true).unwrap().key);
     assert_eq!(full.run().quick, Some(QuickSource::Embedded));
-    assert!(s.embedded_full_job(PhotoId(2), 8192).is_none(), "not a raw");
+    // issue #5629: asked to match LightCraft's render, with none kept, the camera's own look stays off screen
+    let matched = s.embedded_full_job(PhotoId(1), 8192, Some(true)).unwrap();
+    assert_ne!(matched.key, s.embedded_full_job(PhotoId(1), 8192, None).unwrap().key, "a matched JPEG replaces the camera's");
+    assert!(matched.run().rendered.is_err(), "nothing to match it to");
+    assert!(s.embedded_full_job(PhotoId(2), 8192, None).is_none(), "not a raw");
     let mut edited = (*s.catalog.photo(PhotoId(1)).unwrap().develop).clone();
     edited.light.exposure = 1.0;
     s.catalog.apply(Op::SetDevelop { id: PhotoId(1), settings: Arc::new(edited), label: "edit".into(), edited: None }).unwrap();
-    assert!(s.embedded_full_job(PhotoId(1), 8192).is_none(), "an edit is shown rendered");
+    assert!(s.embedded_full_job(PhotoId(1), 8192, None).is_none(), "an edit is shown rendered");
 }
 
 #[test]
@@ -56,7 +60,7 @@ fn an_inactive_denoiser_choice_keeps_the_embedded_raw_preview() {
     let id = raw.id;
     s.catalog.apply(Op::AddPhoto { photo: Box::new(raw.clone()) }).unwrap();
     assert!(s.embedded_thumb_is_final(&raw));
-    assert_eq!(s.embedded_full_job(id, 8192).unwrap().run().quick, Some(QuickSource::Embedded));
+    assert_eq!(s.embedded_full_job(id, 8192, None).unwrap().run().quick, Some(QuickSource::Embedded));
 
     let mut preset = picked.clone();
     preset.light.exposure = 0.5;
@@ -67,7 +71,7 @@ fn an_inactive_denoiser_choice_keeps_the_embedded_raw_preview() {
 
     picked.enhance.denoise = 60.0;
     s.catalog.apply(Op::SetDevelop { id, settings: Arc::new(picked), label: "AI Denoise".into(), edited: None }).unwrap();
-    assert!(s.embedded_full_job(id, 8192).is_none(), "active denoising requires a render");
+    assert!(s.embedded_full_job(id, 8192, None).is_none(), "active denoising requires a render");
 }
 
 /// Issue #4255: a raw imported before Remove Hot Pixels existed has the box off, and one imported since
@@ -90,7 +94,7 @@ fn remove_hot_pixels_on_or_off_keeps_the_camera_thumbnail() {
         let p = s.catalog.photo(PhotoId(1)).unwrap();
         assert!(crate::import::has_import_look(p), "{what}");
         assert!(s.embedded_thumb_is_final(p), "{what}");
-        assert!(s.embedded_full_job(PhotoId(1), 8192).is_some(), "{what}: the loupe's camera JPEG");
+        assert!(s.embedded_full_job(PhotoId(1), 8192, None).is_some(), "{what}: the loupe's camera JPEG");
         let mut edited = settings;
         edited.light.exposure = 1.0;
         s.catalog.apply(Op::SetDevelop { id: PhotoId(1), settings: Arc::new(edited), label: "edit".into(), edited: None }).unwrap();
@@ -112,7 +116,7 @@ fn a_virtual_copy_has_its_own_stand_in_keys() {
     }
     let quick = |s: &mut crate::Session, id: u64| s.quick_view_job(PhotoId(id), 48, true).unwrap().key;
     assert_ne!(quick(&mut s, 1), quick(&mut s, 2));
-    let full = |s: &mut crate::Session, id: u64| s.embedded_full_job(PhotoId(id), 8192).unwrap().key;
+    let full = |s: &mut crate::Session, id: u64| s.embedded_full_job(PhotoId(id), 8192, None).unwrap().key;
     assert_ne!(full(&mut s, 1), full(&mut s, 2));
 }
 
@@ -289,6 +293,76 @@ fn source_from_before_a_lens_profile_change_is_not_accepted() {
     s.accept(&new);
     assert_ne!(s.media.source_usage().0, 0);
 }
+/// A lens profile chosen by hand changes what the selector's source is decoded with, so a load made before the
+/// choice is not the one the loupe waits for.
+#[test]
+fn the_selector_source_key_follows_a_chosen_lens_profile() {
+    let mut s = session();
+    let before = s.wb_source_key(PhotoId(1)).unwrap();
+    let lens = lightcraft_develop::EmbeddedLens { source: lightcraft_develop::LensSource::Chosen, ..Default::default() };
+    s.catalog.apply(Op::SetEmbeddedLens { id: PhotoId(1), lens: Some(Box::new(lens)) }).unwrap();
+    assert!(s.wb_source_key(PhotoId(1)).unwrap() != before, "a chosen lens starts a new load");
+}
+
+/// A selector load without the denoised picture the photo has on record is not a source renders stand on, but the
+/// loupe still reads its pixels (it did load); another photo's or a forgotten source is not read.
+#[test]
+fn the_selector_reads_a_loaded_source_the_preview_cache_refuses() {
+    let id = PhotoId(1);
+    let mut s = session();
+    s.media.denoise.set(id, source::DenoiseSpec { product: "none.lcdn".into(), key: "k".into(), make: None });
+    let key = s.wb_source_key(id).unwrap();
+    let src = source::DecodedSource::new(Arc::new(Rgb32f::new(64, 64)), Some(SourceInfo::default()));
+    s.wb_finish_load(crate::wb_sample::WbLoaded { id, key, result: Ok(src) }).unwrap();
+    assert!(s.media.standing_source(s.catalog.photo(id).unwrap(), SourceLevel::Preview).is_none(), "no render stands on it");
+    assert!(s.wb_source_cached(id).is_some(), "the loupe reads what loaded");
+    s.media.forget(id);
+    assert!(s.wb_source_cached(id).is_none());
+}
+
+/// When the preview-level source cannot be loaded, a thumbnail-level one in memory stands in for the pick, the sample
+/// and (once its load failed) the loupe; with none in memory the load's error stands.
+#[test]
+fn a_pick_falls_back_to_a_thumbnail_in_memory_when_the_preview_cannot_be_loaded() {
+    let id = PhotoId(1);
+    let mut s = session();
+    s.media.file_loader =
+        Some(Arc::new(
+            |_, edge, _: crate::media::RawDecode<'_>| {
+                if edge > 600 { Err("the original is gone".to_string()) } else { Ok((Rgb32f::new(8, 8), SourceInfo::default())) }
+            },
+        ));
+    assert!(s.wb_source_now(id, true).is_err(), "nothing in memory: the load's error");
+    let thumb = s.source_now(id, SourceLevel::Thumb).unwrap();
+    let (read, _) = s.wb_source_now(id, true).unwrap();
+    assert!(Arc::ptr_eq(&read, &thumb), "the pick reads the thumbnail");
+    assert!(!s.media.has_source(id, SourceLevel::Preview), "and keeps it nowhere else");
+    assert!(s.wb_source_cached(id).is_none(), "the loupe tries the load first");
+    let job = s.wb_load_job(id).unwrap();
+    assert!(s.wb_finish_load(job.load()).is_err(), "the load's own error");
+    let (shown, _) = s.wb_source_cached(id).unwrap();
+    assert!(Arc::ptr_eq(&shown, &thumb), "the loupe reads what the pick reads");
+}
+
+/// A pick and a sample read the pixels the loupe shows from the held source (not another load), the held source is
+/// counted in the memory report, and it goes when the photo's decode changes.
+#[test]
+fn a_pick_reads_the_held_source_and_a_changed_decode_releases_it() {
+    let id = PhotoId(1);
+    let mut s = session();
+    s.media.denoise.set(id, source::DenoiseSpec { product: "none.lcdn".into(), key: "k".into(), make: None });
+    let key = s.wb_source_key(id).unwrap();
+    let image = Arc::new(Rgb32f::new(64, 64));
+    let src = source::DecodedSource::new(image.clone(), Some(SourceInfo::default()));
+    s.wb_finish_load(crate::wb_sample::WbLoaded { id, key, result: Ok(src) }).unwrap();
+    assert!(s.media.usage().1.bytes > 0, "the held source is counted");
+    let (read, _) = s.wb_source_now(id, true).unwrap();
+    assert!(Arc::ptr_eq(&read, &image), "the pick reads the held pixels");
+    s.media.denoise.set(id, source::DenoiseSpec { product: "none.lcdn".into(), key: "other".into(), make: None });
+    assert!(s.wb_source_cached(id).is_none(), "another decode");
+    assert_eq!(s.media.usage().1.bytes, 0, "released");
+}
+
 /// The loupe's hover preview (a preset or profile under the pointer) is cached by its key, so a database lens
 /// profile looked up again gives it a new key and the hover renders afresh instead of showing the old correction.
 #[test]
@@ -302,7 +376,9 @@ fn a_hover_preview_key_follows_the_lens_profile() {
     assert_ne!(before, after);
     // one database profile looked up again as another (a newer database): the key follows the profile's contents,
     // not only whether there is one
-    let vignette = lightcraft_develop::EmbeddedVignette { k: [-0.3, 0.0, 0.0, 0.0, 0.0], radius: 1.0, ..Default::default() };
+    let gain = [-0.3, 0.0, 0.0, 0.0, 0.0];
+    let vignette = lightcraft_develop::EmbeddedVignette { k: gain.into(), radius: 1.0, ..Default::default() };
+    assert_eq!(format!("{:?}", vignette.k), format!("{gain:?}"), "unchanged gain profiles keep their pre-upgrade lens key");
     let other = lightcraft_develop::EmbeddedLens { source: lightcraft_develop::LensSource::Database, vignette: Some(vignette), ..Default::default() };
     s.catalog.apply(Op::SetEmbeddedLens { id: PhotoId(1), lens: Some(Box::new(other)) }).unwrap();
     let again = s.preview_job(PhotoId(1), 640, 480, true, &settings).unwrap().key;
@@ -332,6 +408,7 @@ fn a_render_that_panics_fails_instead_of_never_answering() {
         minimum_embedded_edge: None,
         small: None,
         cache_only: None,
+        tone_reference: None,
     };
     let r = quick.run();
     assert_eq!((r.request_id, r.key), (7, 9));
@@ -435,6 +512,7 @@ fn a_camera_jpeg_decoded_across_a_cache_clear_is_not_kept() {
             minimum_embedded_edge: None,
             small: None,
             cache_only: None,
+            tone_reference: None,
         };
         // the user discards the cache while the job is on its way
         cache.clear();
@@ -452,10 +530,38 @@ fn a_camera_jpeg_decoded_across_a_cache_clear_is_not_kept() {
             minimum_embedded_edge: None,
             small: None,
             cache_only: None,
+            tone_reference: None,
         };
         assert!(quick.run().rendered.is_ok());
         assert!(cache.get_memory(key).is_some(), "on disk {on_disk}: kept when made after the clear");
     }
+}
+
+/// A raw imported on the relative white balance scale (6500 / 0 meaning as shot) before its camera was edited in
+/// Kelvin still looks as the camera rendered it, whether or not its as-shot white has been read since: the numbers
+/// As Shot stores don't change how it renders. Its thumbnail is the camera's JPEG, not a decode of the whole raw.
+#[test]
+fn as_shot_on_the_old_relative_scale_keeps_the_camera_thumbnail() {
+    let mut s = crate::Session::new();
+    s.media.preview_loader =
+        Some(Arc::new(|_: &str, edge: usize| Some(Rgba8 { width: edge.min(64), height: 2, data: vec![[9, 8, 7, 255]; edge.min(64) * 2] })));
+    let mut raw = Photo::new(PhotoId(1), Source::File { path: "IMG_1370.CR3".into() }, "IMG_1370.CR3", "CR3", 6000, 4000, "2026-10-01");
+    raw.kind = MediaKind::Raw;
+    raw.meta.camera = "Canon Canon EOS R8".into();
+    assert!(!raw.relative_wb(), "the R8 is edited in Kelvin");
+    assert_eq!(raw.camera_defaults().wb.scale, lightcraft_develop::WbScale::Kelvin, "its defaults are on the Kelvin scale");
+    raw.develop = Arc::new(lightcraft_develop::DevelopSettings::for_raw(6500.0, 0.0));
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(raw) }).unwrap();
+    for as_shot in [None, Some((3109.0, 2.0))] {
+        s.catalog.apply(Op::SetAsShotWb { id: PhotoId(1), wb: as_shot }).unwrap();
+        let p = s.catalog.photo(PhotoId(1)).unwrap();
+        assert!(crate::import::has_import_look(p), "as-shot white {as_shot:?}");
+        assert!(s.embedded_thumb_is_final(p), "as-shot white {as_shot:?}");
+    }
+    let mut custom = (*s.catalog.photo(PhotoId(1)).unwrap().develop).clone();
+    custom.wb.mode = lightcraft_develop::WbMode::Custom;
+    s.catalog.apply(Op::SetDevelop { id: PhotoId(1), settings: Arc::new(custom), label: "wb".into(), edited: None }).unwrap();
+    assert!(!s.embedded_thumb_is_final(s.catalog.photo(PhotoId(1)).unwrap()), "a white balance of one's own is rendered");
 }
 
 /// A grid thumbnail never reads an online-only original: reading it makes the cloud client download the file, and a

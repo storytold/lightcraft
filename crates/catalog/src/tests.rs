@@ -12,6 +12,66 @@ fn photo(c: &mut Catalog, name: &str, date: &str) -> PhotoId {
     id
 }
 
+#[test]
+fn capture_histogram_skips_bad_dates_and_keeps_leap_days_in_the_cameras_month() {
+    let mut c = Catalog::new();
+    let last = photo(&mut c, "last.jpg", "2023-12-31T23:59:59");
+    let first = photo(&mut c, "first.jpg", "2024-01-01T00:00:00");
+    let leap = photo(&mut c, "leap.jpg", "2024-02-29T23:59:59-05:00");
+    let morning = photo(&mut c, "morning.jpg", "2024-02-29T00:00:00.250");
+    let invalid = photo(&mut c, "invalid.jpg", "2023-02-29T12:00:00");
+    let short = photo(&mut c, "short.jpg", "2024-02-日");
+    let bad_time = photo(&mut c, "bad-time.jpg", "2024-01-01T33:00:00");
+    let unknown = c.alloc_photo_id();
+    let p = Photo::new(unknown, Source::Demo { scene: 1 }, "unknown.jpg", "JPEG", 80, 60, "2024-03-01T00:00:00");
+    c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let ids = [leap, last, first, unknown, invalid, morning, short, bad_time];
+    let years = c.date_histogram(&ids, GroupBy::Year);
+    assert_eq!(years.undated, 4);
+    assert_eq!(years.counts["2023"], 1);
+    assert_eq!(years.counts["2024"], 3);
+    let mut months = c.date_histogram(&ids[..3], GroupBy::Month);
+    months.extend(&c, &ids[3..]);
+    assert_eq!(months.counts["2024-02"], 2);
+    assert_eq!(months.counts.len(), 3);
+    assert_eq!(c.date_histogram(&[morning, leap], GroupBy::Day).counts["2024-02-29"], 2);
+}
+
+#[test]
+fn capture_histogram_distinguishes_the_first_iso_year_from_an_unknown_date() {
+    let mut c = Catalog::new();
+    let leap = photo(&mut c, "leap.jpg", "0000-02-29T23:59:59-05:00");
+    let unknown = photo(&mut c, "unknown.jpg", "0000-00-00T00:00:00");
+    for by in [GroupBy::Year, GroupBy::Month, GroupBy::Day] {
+        let group = c.date_group(leap, SortKey::CaptureDate, by);
+        assert!(!group.is_empty());
+        let histogram = c.date_histogram(&[unknown, leap], by);
+        assert_eq!(histogram.counts.get(&group), Some(&1));
+        assert_eq!(histogram.undated, 1);
+    }
+}
+
+#[test]
+fn capture_histogram_counts_every_time_shape_the_catalog_stores_and_refuses_signed_years() {
+    let mut c = Catalog::new();
+    let stored = [
+        "2024-02-29T12:00",
+        "2024-02-29 12:00:00",
+        "2024-02-29T12:00:00+0200",
+        "2024-02-29T12:00+02:00",
+        "2024-02-29T12:00:00+02",
+        "2024-02-29t12:00:00Z",
+        "2024-02-29T12:00:00z",
+    ]
+    .map(|date| photo(&mut c, "stored.jpg", date));
+    let signed = photo(&mut c, "signed.jpg", "+024-02-29T12:00:00");
+    let ids = [&stored[..], &[signed]].concat();
+    let days = c.date_histogram(&ids, GroupBy::Day);
+    assert_eq!(days.counts["2024-02-29"], stored.len());
+    assert_eq!(days.counts.len(), 1);
+    assert_eq!(days.undated, 1);
+}
+
 /// ORF probes record both supported and preview-only outcomes, without changing other formats.
 #[test]
 fn orf_support_checks_keep_a_stamp_even_when_sensor_data_decodes() {
@@ -19,11 +79,14 @@ fn orf_support_checks_keep_a_stamp_even_when_sensor_data_decodes() {
     p.kind = MediaKind::Raw;
     assert!(p.preview_only_stale(), "legacy supported ORF needs the withdrawal recheck");
     p.set_preview_only(None);
-    assert_eq!(p.preview_checked, APP_VERSION);
+    let checked = p.preview_checked.clone();
+    assert_ne!(checked, APP_VERSION, "the shared decoder must invalidate legacy app-only stamps");
     assert!(!p.preview_only_stale());
     assert!(p.develops_raw(), "supported uncompressed ORF remains sensor-decodable");
+    p.preview_checked = APP_VERSION.into();
+    assert!(p.preview_only_stale(), "even a supported ORF needs checking after a same-version decoder change");
     p.set_preview_only(Some("Olympus compressed ORF".into()));
-    assert_eq!(p.preview_checked, APP_VERSION);
+    assert_eq!(p.preview_checked, checked, "both outcomes record the same decoder identity");
     assert!(!p.preview_only_stale());
     assert!(!p.develops_raw());
     p.format = "DNG".into();
@@ -89,7 +152,18 @@ fn albums_and_folders() {
     let a = photo(&mut c, "a.jpg", "2026-04-01");
     let f = c.alloc_album_id();
     c.apply(Op::AddAlbum {
-        album: Album { id: f, name: "Trips".into(), parent: None, folder: true, photos: vec![], cover: None, smart: None, quick: false, order: None },
+        album: Album {
+            id: f,
+            name: "Trips".into(),
+            parent: None,
+            folder: true,
+            photos: vec![],
+            cover: None,
+            smart: None,
+            quick: false,
+            order: None,
+            photo_order: vec![],
+        },
     })
     .unwrap();
     let al = c.alloc_album_id();
@@ -104,6 +178,7 @@ fn albums_and_folders() {
             smart: None,
             quick: false,
             order: None,
+            photo_order: vec![],
         },
     })
     .unwrap();
@@ -116,6 +191,24 @@ fn albums_and_folders() {
     assert!(c.photo(a).is_none() && c.album(al).unwrap().photos.is_empty());
     c.apply(inv).unwrap();
     assert!(c.photo(a).is_some() && c.album(al).unwrap().photos == vec![a]);
+}
+
+#[test]
+fn sorting_by_flag_groups_picks_and_rejects_and_follows_an_updated_flag() {
+    let mut c = Catalog::new();
+    let date = "2026-03-05T12:00:00";
+    let plain = photo(&mut c, "IMG_3.jpg", date);
+    let reject = photo(&mut c, "IMG_5.jpg", date);
+    let pick = photo(&mut c, "IMG_2.jpg", date);
+    let later = photo(&mut c, "IMG_10.jpg", date);
+    c.apply(Op::SetFlag { id: reject, flag: Flag::Reject }).unwrap();
+    c.apply(Op::SetFlag { id: pick, flag: Flag::Pick }).unwrap();
+    let mut sort = Sort { key: SortKey::Flag, ascending: false, ..Default::default() };
+    assert_eq!(c.query(&Filter::default(), &sort), [pick, later, plain, reject]);
+    sort.ascending = true;
+    assert_eq!(c.query(&Filter::default(), &sort), [reject, plain, later, pick]);
+    c.apply(Op::SetFlag { id: later, flag: Flag::Pick }).unwrap();
+    assert_eq!(c.query(&Filter::default(), &sort), [reject, plain, pick, later]);
 }
 
 #[test]
@@ -154,6 +247,59 @@ fn filter_search_sort() {
     assert_eq!(c.keywords(), vec![("ocean".to_string(), 1), ("summer".to_string(), 1)]);
 }
 
+#[test]
+fn missing_metadata_matches_blank_fields_and_tracks_each_value_independently() {
+    let c = Catalog::new();
+    let mut empty = Photo::new(PhotoId(1), Source::Demo { scene: 1 }, "photo", "JPEG", 64, 48, "2026-01-01T10:00:00");
+    empty.meta.gps = Some((91.0, 0.0));
+    empty.meta.keywords = vec![" ".into(), "\t".into()];
+    for text in [
+        &mut empty.meta.camera,
+        &mut empty.meta.lens,
+        &mut empty.meta.title,
+        &mut empty.meta.caption,
+        &mut empty.meta.creator,
+        &mut empty.meta.copyright,
+    ] {
+        *text = " \n\t ".into();
+    }
+    for &(key, _) in rules::MISSING_FIELDS {
+        let mut filled = empty.clone();
+        match key {
+            "gps" => filled.meta.gps = Some((0.0, 0.0)),
+            "keywords" => filled.meta.keywords.push("Bird".into()),
+            "title" => filled.meta.title = "In flight".into(),
+            "caption" => filled.meta.caption = "A bird in flight".into(),
+            "camera" => filled.meta.camera = "Compact".into(),
+            "lens" => filled.meta.lens = "Prime".into(),
+            "creator" => filled.meta.creator = "Artist".into(),
+            "copyright" => filled.meta.copyright = "Studio".into(),
+            "rating" => filled.rating = 1,
+            "flag" => filled.flag = Flag::Reject,
+            "label" => filled.label = Some(ColorLabel::Blue),
+            _ => panic!("missing test value for {key}"),
+        }
+        let filter = Filter { missing: Some(key.into()), ..Default::default() };
+        let rule = |op: &str| Rule::Field { field: "missing".into(), op: op.into(), value: key.into() };
+        for (photo, missing) in [(&empty, true), (&filled, false)] {
+            assert_eq!(filter.matches(photo, &c), missing, "{key}");
+            assert_eq!(rule("is").matches(photo, &c), missing, "{key}");
+            assert_eq!(rule("isNot").matches(photo, &c), !missing, "{key}");
+        }
+    }
+}
+
+/// A stored filter (a preset, an album, a log record) with a `missing` value this build doesn't
+/// know still loads, and matches no photo: one value must not make the whole file unreadable.
+#[test]
+fn a_stored_filter_with_an_unknown_missing_value_loads_and_matches_nothing() {
+    let filter: Filter = serde_json::from_value(serde_json::json!({"missing": "altText"})).unwrap();
+    let photo = Photo::new(PhotoId(1), Source::Demo { scene: 1 }, "photo", "JPEG", 64, 48, "2026-01-01T10:00:00");
+    assert!(!filter.matches(&photo, &Catalog::new()));
+    assert_eq!(rules::missing_key(" Caption "), Some("caption"));
+    assert_eq!(rules::missing_key("altText"), None);
+}
+
 /// A search word with a colon whose left part is not a known field ("10:30", "Re:") is plain
 /// text, not a fielded token that matches nothing.
 /// `flags` (#2588) matches any of its flags; a filter saved before it, with the single `flag`, reads
@@ -179,6 +325,32 @@ fn filter_flags_any_of_and_the_old_single_flag() {
     let round: Filter =
         serde_json::from_value(serde_json::to_value(Filter { flags: vec![Flag::Pick, Flag::None], ..Default::default() }).unwrap()).unwrap();
     assert_eq!(round.flags, vec![Flag::Pick, Flag::None]);
+}
+
+#[test]
+fn excluded_keywords_match_a_whole_branch_including_the_parent() {
+    let mut c = Catalog::new();
+    let mut add = |name, tags: &[&str]| {
+        let id = photo(&mut c, name, "2026-01-01T10:00:00");
+        let mut m = c.photo(id).unwrap().meta.clone();
+        m.keywords = tags.iter().map(|k| k.to_string()).collect();
+        c.apply(Op::SetMeta { id, meta: Box::new(m) }).unwrap();
+        id
+    };
+    let parent = add("a.jpg", &["Fête 2026"]);
+    let child = add("b.jpg", &["Film", "Fête 2026|May|Dinner"]);
+    let sibling = add("c.jpg", &["Film", "Fête 2026 extra"]);
+    let bare = add("d.jpg", &[]);
+    let q = |text: &str| {
+        let mut ids = c.query(&Filter { text: text.into(), ..Default::default() }, &Sort::default());
+        ids.sort();
+        ids
+    };
+    assert_eq!(q("keyword:\"Fête 2026\""), [parent, child]);
+    assert_eq!(q("-keyword:\"FÊTE 2026\""), [sibling, bare]);
+    assert_eq!(q("kw:film -kw:\"fête 2026|May\""), [sibling]);
+    assert_eq!(q("-kw:film -keyword:\"Fête 2026\""), [bare]);
+    assert!(q("-keyword:").is_empty() && q("-kw:\" \"").is_empty(), "an incomplete exclusion must not select the whole library");
 }
 
 #[test]
@@ -537,6 +709,23 @@ fn people_from_named_face_regions() {
         "the person filter is ignored"
     );
     assert_eq!(names(Filter { rating: 5, ..Default::default() }), vec![], "nobody in the filtered photos");
+
+    // the library's people only: a file only browsed in a folder, or a deleted photo, holds no one (a person's page
+    // and Rename Person look at the library)
+    let mut file = |path: &str, name: &str| {
+        let id = c.alloc_photo_id();
+        let mut p = Photo::new(id, Source::File { path: path.into() }, path, "JPEG", 6000, 4000, "2026-09-30T10:00:00");
+        p.meta.regions = vec![region(Some(name), RegionKind::Face)];
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        id
+    };
+    file("/shoot/g.jpg", "Ann");
+    let browsed = file("/shoot/h.jpg", "Bea");
+    c.apply(Op::SetLocal { id: browsed, local: true }).unwrap();
+    c.apply(Op::SetDeleted { id: e, deleted: true }).unwrap();
+    let names = |f: Filter| c.people_in(&f).into_iter().map(|p| p.name).collect::<Vec<_>>();
+    assert_eq!(names(Filter { folder: Some("/shoot".into()), ..Default::default() }), vec!["Ann".to_string()], "a browsed file");
+    assert!(names(Filter { deleted: true, ..Default::default() }).is_empty(), "a deleted photo");
 }
 
 /// Most photos have no regions: the field is left out of the catalog JSON then, and a catalog written
@@ -579,6 +768,29 @@ fn focus_point_is_not_serialized_when_unknown_and_round_trips() {
     assert!(json.contains("\"focus\"") && !json.contains("tracking"), "{json}");
     let back: Meta = serde_json::from_str(&json).unwrap();
     assert_eq!(back, with);
+}
+
+/// A film recipe is camera data, like the focus point: older catalogs have neither field, a photo
+/// with no recipe does not grow a null in the JSON, and a recipe that was stored comes back whole.
+#[test]
+fn fuji_recipe_is_not_serialized_when_unknown_and_round_trips() {
+    let old: Meta = serde_json::from_value(serde_json::json!({"camera": "X"})).unwrap();
+    assert!(!old.fuji_recipe_known && old.fuji_recipe.is_none());
+    let m = Meta { camera: "FUJIFILM X-T5".into(), ..Default::default() };
+    let v = serde_json::to_value(&m).unwrap();
+    assert!(v.get("fuji_recipe").is_none() && v.get("fuji_recipe_known").is_none(), "{v}");
+    let mut with = m.clone();
+    with.fuji_recipe_known = true;
+    with.fuji_recipe = Some(lightcraft_meta::FujiRecipe {
+        rows: vec![lightcraft_meta::FujiRow { tag: 0x1401, label: "Film simulation".into(), value: "Classic Chrome".into() }],
+    });
+    let json = serde_json::to_string(&with).unwrap();
+    assert!(json.contains("fuji_recipe_known") && json.contains("Classic Chrome"), "{json}");
+    let back: Meta = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, with);
+    let absent = Meta { fuji_recipe_known: true, ..m };
+    let back: Meta = serde_json::from_str(&serde_json::to_string(&absent).unwrap()).unwrap();
+    assert!(back.fuji_recipe_known && back.fuji_recipe.is_none(), "known absence must survive reopening");
 }
 
 // ---- random sort: Given a seed, the order is a stable, reproducible shuffle of the matching photos
@@ -951,6 +1163,258 @@ fn cmp_name_ignores_case_without_allocating() {
     assert_eq!(cmp_name("a", "ab"), Less);
 }
 
+/// What `cmp_name` was before it compared ASCII names byte by byte: every character of both names lower-cased by the
+/// Unicode tables, then compared in name order (numbers by value). The reference the fast path must agree with on
+/// every name.
+fn cmp_name_folded(a: &str, b: &str) -> std::cmp::Ordering {
+    crate::query::cmp_natural(a.chars().flat_map(char::to_lowercase), b.chars().flat_map(char::to_lowercase))
+}
+
+/// Characters that tell the fast path from the tables: ASCII letters, digits and punctuation; letters whose cases share
+/// a leading byte (Ä ä, É é); one that lower-cases to two characters (İ), to ASCII (the Kelvin sign) or to another
+/// letter that has its own upper case (ẞ → ß, the Angstrom sign); a titlecase digraph; the three sigmas; a wide
+/// character, one of four bytes, and NUL.
+const NAME_CHARS: &[char] = &[
+    'a', 'A', 'b', 'k', 'K', 'i', 'I', 'z', '0', '9', '_', '.', ' ', 'Ä', 'ä', 'É', 'é', 'ß', 'ẞ', 'İ', 'ı', '\u{212A}', '\u{212B}', 'å', 'ǅ', 'ǆ',
+    'Σ', 'σ', 'ς', '日', '😀', '\0',
+];
+
+/// Every pair of names of up to two characters, from [`NAME_CHARS`]: the fast path orders them as the tables do.
+#[test]
+fn cmp_name_orders_every_short_name_as_lower_cased_characters_do() {
+    let mut names = vec![String::new()];
+    for &c in NAME_CHARS {
+        names.push(c.to_string());
+        names.extend(NAME_CHARS.iter().map(|d| format!("{c}{d}")));
+    }
+    for a in &names {
+        for b in &names {
+            assert_eq!(crate::query::cmp_name(a, b), cmp_name_folded(a, b), "{a:?} against {b:?}");
+        }
+    }
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(4000))]
+    /// Two spellings of one run of [`NAME_CHARS`] (each character in its lower or upper case) with an ending of their own
+    /// each, so that the names tie for a while and differ after: at the end, at an ASCII letter, or at a character the
+    /// tables must fold.
+    #[test]
+    fn cmp_name_orders_names_as_lower_cased_characters_do(
+        base in proptest::collection::vec(proptest::sample::select(NAME_CHARS), 0..8),
+        flips in proptest::collection::vec(proptest::bool::ANY, 16),
+        tail_a in proptest::collection::vec(proptest::sample::select(NAME_CHARS), 0..3),
+        tail_b in proptest::collection::vec(proptest::sample::select(NAME_CHARS), 0..3),
+    ) {
+        let spell = |flips: &[bool], tail: &[char]| {
+            let mut s = String::new();
+            for (c, upper) in base.iter().zip(flips) {
+                if *upper { s.extend(c.to_uppercase()) } else { s.push(*c) }
+            }
+            s.extend(tail);
+            s
+        };
+        let (a, b) = (spell(&flips[..8], &tail_a), spell(&flips[8..], &tail_b));
+        proptest::prop_assert_eq!(crate::query::cmp_name(&a, &b), cmp_name_folded(&a, &b), "{:?} against {:?}", a, b);
+    }
+}
+
+/// How many of the comparisons `f` makes were handed to the Unicode tables.
+fn folded_by(f: impl FnOnce()) -> usize {
+    let count = || crate::query::CASE_FOLDED.with(std::cell::Cell::get);
+    let before = count();
+    f();
+    count() - before
+}
+
+/// A big library's sort compares file names at most of its comparisons (a burst, an import batch tie on their
+/// dates), and there the names are ASCII: walking `char::to_lowercase` for each of them is what such a sort spent most
+/// of its time on. ASCII names must not reach the tables; a name with another letter still does, from that letter on.
+#[test]
+fn ascii_names_are_compared_without_the_unicode_tables() {
+    use crate::query::cmp_name;
+    for (a, b) in [
+        ("IMG_0001.CR3", "img_0002.cr3"),
+        ("IMG_0001.CR3", "IMG_0001.cr3"),
+        ("IMG_0001", "IMG_00010"),
+        ("DSC_9.ARW", "DSC_10.ARW"),
+        ("", ""),
+        ("", "a"),
+    ] {
+        assert_eq!(folded_by(|| _ = cmp_name(a, b)), 0, "{a:?} against {b:?}");
+    }
+    for (a, b) in [("Ärger.jpg", "ärger.jpg"), ("IMG_Ä.jpg", "img_ä.jpg"), ("IMG_1", "IMG_É"), ("IMG_Ä", "IMG_A")] {
+        assert_eq!(folded_by(|| _ = cmp_name(a, b)), 1, "{a:?} against {b:?}");
+    }
+}
+
+/// The sort itself: photos of one second and one import batch (names in any case, ids against the names) are put in
+/// file name order, for the date and import date keys and the name key, up and down, with no name folded.
+#[test]
+fn sorting_a_batch_of_ascii_names_folds_none() {
+    let mut c = Catalog::new();
+    let names: Vec<String> = (0..60).map(|n| format!("{}{:04}.{}", ["IMG_", "img_", "DSC_"][n % 3], 97 * n % 60, ["CR3", "cr3"][n % 2])).collect();
+    let mut by_name = Vec::new();
+    for (n, name) in names.iter().enumerate() {
+        let id = PhotoId(1000 - n as u64);
+        let mut p = Photo::new(id, Source::Demo { scene: 1 }, name, "RAW", 6000, 4000, "2026-09-30T10:00:00");
+        p.captured = Some("2026-10-01T12:00:00".into());
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        by_name.push((name.to_lowercase(), id));
+    }
+    by_name.sort();
+    let by_name: Vec<PhotoId> = by_name.into_iter().map(|(_, id)| id).collect();
+    for key in [SortKey::CaptureDate, SortKey::ImportDate, SortKey::FileName] {
+        for ascending in [true, false] {
+            let sort = Sort { key, ascending, ..Default::default() };
+            let mut got = Vec::new();
+            assert_eq!(folded_by(|| got = c.query(&Filter::default(), &sort)), 0, "{key:?} {ascending}");
+            let mut want = by_name.clone();
+            if !ascending {
+                want.reverse();
+            }
+            assert_eq!(got, want, "{key:?} {ascending}");
+        }
+    }
+}
+
+/// The `FileName` branch of `query_keeping` (cached lower-case keys) gives the order `Sort::order`
+/// gives, ascending and descending, with duplicate names so the id tie-break decides. Ids are
+/// scrambled against insertion order so an order that leaned on insertion order would show.
+#[test]
+fn file_name_sort_through_query_keeping_matches_sort_order() {
+    use std::collections::HashSet;
+
+    let names = [
+        "IMG_0001.dng",
+        "img_0001.DNG",
+        "IMG_0001.dng",
+        "img_0002.dng",
+        "Ärger.jpg",
+        "ärger.jpg",
+        "Ärger.jpg",
+        "Zoë.png",
+        "İstanbul.jpg",
+        "istanbul.jpg",
+        "ΣΑΣ.jpg",
+        "σας.jpg",
+        "σασ.jpg",
+        "ς.jpg",
+        "",
+        "a b",
+        "a_b",
+        "a_b",
+        "日本.jpg",
+        "日本.jpg",
+    ];
+    let mut c = Catalog::new();
+    for (i, &name) in names.iter().enumerate() {
+        // 7 and 31 are coprime: unique ids 1..=31, in an order unrelated to the names
+        let id = PhotoId(((i * 7) % 31) as u64 + 1);
+        let p = Photo::new(id, Source::Demo { scene: 1 }, name, "JPEG", 10, 10, "2026-10-10T09:00:00");
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+
+    let mut expected_asc = Vec::new();
+    for ascending in [true, false] {
+        let sort = Sort { key: SortKey::FileName, ascending, ..Default::default() };
+        let mut photos: Vec<&Photo> = c.photos().map(|p| p.as_ref()).collect();
+        photos.sort_by(|a, b| sort.order(a, b));
+        let expected: Vec<PhotoId> = photos.into_iter().map(|p| p.id).collect();
+
+        let actual = c.query_keeping(&Filter::default(), &sort, &HashSet::new(), &Filter::default());
+        assert_eq!(actual, expected, "ascending = {ascending}");
+        assert_eq!(actual, c.query(&Filter::default(), &sort), "query is query_keeping with nothing kept");
+
+        if ascending {
+            expected_asc = expected;
+        } else {
+            expected_asc.reverse();
+            assert_eq!(actual, expected_asc, "descending is the exact reverse, ids included");
+        }
+    }
+}
+
+/// Sorted by file name, numbered files follow their numbers, not their characters: `example2` comes
+/// before `example10` (#4881), in both directions.
+#[test]
+fn file_name_sort_orders_numbers_by_value() {
+    let mut c = Catalog::new();
+    let names = ["example10.jpg", "example2.jpg", "Example1.jpg", "example100.jpg", "example9.jpg"];
+    for (n, name) in names.iter().enumerate() {
+        let p = Photo::new(PhotoId(n as u64 + 1), Source::Demo { scene: 1 }, name, "JPG", 10, 10, "2026-10-10T09:00:00");
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    let sorted = |ascending| -> Vec<String> {
+        let ids = c.query(&Filter::default(), &Sort { key: SortKey::FileName, ascending, ..Default::default() });
+        ids.iter().map(|id| c.photo(*id).unwrap().file_name.clone()).collect()
+    };
+    let up = sorted(true);
+    assert_eq!(up, ["Example1.jpg", "example2.jpg", "example9.jpg", "example10.jpg", "example100.jpg"]);
+    assert_eq!(sorted(false), up.iter().rev().cloned().collect::<Vec<_>>());
+}
+
+/// The edges of comparing numbers inside names: leading zeros, runs too long for any integer,
+/// numbers in several places, and digits against letters.
+#[test]
+fn cmp_name_compares_digit_runs_as_numbers() {
+    use crate::query::cmp_name;
+    use std::cmp::Ordering::*;
+    // a padded camera counter keeps its order, also against an unpadded one
+    assert_eq!(cmp_name("DSC_0009", "DSC_0010"), Less);
+    assert_eq!(cmp_name("IMG_9", "IMG_0010"), Less);
+    // the same number padded differently: never Equal, the shorter padding first
+    assert_eq!(cmp_name("a1", "a01"), Less);
+    assert_eq!(cmp_name("a01", "a1"), Greater);
+    // a later difference outweighs padding seen earlier
+    assert_eq!(cmp_name("a01b", "a1c"), Less);
+    // longer than u64 or u128, compared digit by digit
+    assert_eq!(cmp_name("x99999999999999999999999999999999999999999", "x100000000000000000000000000000000000000000"), Less);
+    // each number in a name counts on its own
+    assert_eq!(cmp_name("day2-shot10", "day2-shot9"), Greater);
+    assert_eq!(cmp_name("day10-shot1", "day2-shot9"), Greater);
+    // a name that stops where another goes on comes first
+    assert_eq!(cmp_name("photo", "photo2"), Less);
+    assert_eq!(cmp_name("photo2", "photo2a"), Less);
+}
+
+proptest::proptest! {
+    /// `cmp_name` is a total order (the standard sort may panic on one that isn't): reversing the
+    /// arguments reverses the answer, and it is transitive, on names mixing case, padding and digits.
+    #[test]
+    fn cmp_name_is_a_total_order(a in "[aB0-9_.]{0,8}", b in "[aB0-9_.]{0,8}", c in "[aB0-9_.]{0,8}") {
+        use crate::query::{cmp_name, NameKey};
+        proptest::prop_assert_eq!(cmp_name(&a, &b), cmp_name(&b, &a).reverse());
+        proptest::prop_assert_eq!(NameKey::new(&a).cmp(&NameKey::new(&b)), cmp_name(&a, &b));
+        if cmp_name(&a, &b).is_le() && cmp_name(&b, &c).is_le() {
+            proptest::prop_assert!(cmp_name(&a, &c).is_le(), "{a} <= {b} <= {c}");
+        }
+    }
+}
+
+#[test]
+fn synonym_search_observes_phrases_and_keeps_unrelated_fields_and_tags_separate() {
+    let mut c = Catalog::new();
+    let id = photo(&mut c, "One.jpg", "2026-01-29");
+    let other = photo(&mut c, "Two.jpg", "2026-01-29");
+    for (id, tag) in [(id, "Street|A7"), (other, "More|A7")] {
+        let mut meta = c.photo(id).unwrap().meta.clone();
+        meta.keywords = vec![tag.into()];
+        c.apply(Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    }
+    let info = keywords::KeywordInfo { synonyms: vec!["Zebra Crossing".into(), "Île".into()], ..Default::default() };
+    c.apply(Op::SetKeyword { path: "Street|a7".into(), info: Some(info) }).unwrap();
+    let filter = |text: &str| Filter { text: text.into(), ..Default::default() };
+    for query in ["zEb", "île Zebra", "keyword:Zebra Crossing", r#"kw:"Zebra crossing""#, r#""Zebra Crossing" file:one"#] {
+        let f = filter(query);
+        assert_eq!(c.query(&f, &Sort::default()), [id], "{query}");
+        assert!(f.matches(c.photo(id).unwrap(), &c));
+    }
+    for query in ["camera:zebra", "file:zebra", r#"kw:"Zebra""#, r#""Crossing Île""#] {
+        assert!(c.query(&filter(query), &Sort::default()).is_empty(), "{query}");
+    }
+}
+
 /// Search Photos finds named people in free text, and a quoted value keeps a name of several words
 /// together: `person:"Jane Doe"` (issue #1449). Malformed quotes narrow the result or change nothing.
 #[test]
@@ -1041,7 +1505,7 @@ fn photos_changed_since_names_the_photos_whose_read_aspects_changed() {
     assert_eq!(c.touched_since(start), Some(vec![a, b]), "touched_since says every photo that was touched");
     // a photo that comes in, moves or goes
     let new = add(&mut c, "c.jpg");
-    c.apply(Op::Relink { id: a, file_name: "m.jpg".into(), source: Source::File { path: "/p/m.jpg".into() }, format: None }).unwrap();
+    c.apply(Op::Relink { id: a, file_name: "m.jpg".into(), source: Source::File { path: "/p/m.jpg".into() }, format: None, kind: None }).unwrap();
     c.apply(Op::RemovePhoto { id: b }).unwrap();
     assert_eq!(c.photos_changed_since(start, files), Some(vec![a, b, new]), "each once, in id order");
     // an op that changes no photo of its own is remembered, and is not in the answer (touched_since gives up on it)
@@ -1134,6 +1598,43 @@ fn history_handles_loaded_revisions_failed_batches_and_retention() {
     }
     assert_eq!(c.touched_since(long_ago), None);
     assert_eq!(c.touched_since(c.revision - 10), Some(vec![a]));
+}
+
+/// Metadata set without touching the keywords (a face region found by the scan, a title) keeps the
+/// keyword index and says only META; a change to the keywords, or its undo, forgets the index and says KEYWORDS
+/// (#5465).
+#[test]
+fn metadata_that_leaves_the_keywords_keeps_the_keyword_index() {
+    let mut c = Catalog::default();
+    let a = photo(&mut c, "a.jpg", "2026-01-01T10:00:00");
+    let tagged = Meta { keywords: vec!["travel|Rome".into()], ..Default::default() };
+    c.apply(Op::SetMeta { id: a, meta: Box::new(tagged.clone()) }).unwrap();
+    c.keyword_index();
+
+    let mut faced = tagged.clone();
+    faced.regions.push(lightcraft_meta::Region {
+        rect: lightcraft_meta::Rect { x0: 0.1, y0: 0.1, x1: 0.2, y1: 0.2 },
+        kind: lightcraft_meta::RegionKind::Face,
+        name: None,
+        description: None,
+    });
+    faced.title = "Forum".into();
+    let before = c.revision;
+    c.apply(Op::SetMeta { id: a, meta: Box::new(faced.clone()) }).unwrap();
+    assert!(c.aspects_since(before).is_some_and(|x| x.any_of(Aspects::META) && !x.any_of(Aspects::KEYWORDS)));
+    assert!(c.index.keywords_built(), "the keyword index is kept");
+
+    let before = c.revision;
+    let renamed = Meta { keywords: vec!["travel|Roma".into()], ..faced };
+    let undo = c.apply(Op::SetMeta { id: a, meta: Box::new(renamed) }).unwrap();
+    assert!(c.aspects_since(before).is_some_and(|x| x.any_of(Aspects::META) && x.any_of(Aspects::KEYWORDS)));
+    assert!(!c.index.keywords_built(), "the keyword index is forgotten");
+    assert!(c.keyword_index().photos_of("travel|roma").contains(&a), "the index is built anew");
+    let before = c.revision;
+    c.apply(undo).unwrap();
+    assert!(c.aspects_since(before).is_some_and(|x| x.any_of(Aspects::KEYWORDS)), "the undo changes them back");
+    assert!(!c.index.keywords_built());
+    assert!(c.keyword_index().photos_of("travel|rome").contains(&a));
 }
 
 /// An op that fails leaves nothing behind in what the catalog remembers of its ops: no photo it never changed (one
@@ -1328,6 +1829,53 @@ fn boxed_embedded_lens_serializes_like_the_bare_lens() {
     assert!(serde_json::to_value(&p).unwrap().get("embedded_lens").is_none(), "no lens, no field");
 }
 
+/// A Lightroom made in another language names its default colour labels in that language and keeps
+/// those names in its catalog and sidecars (`Rot`, `Rouge`, `Roja`, `Rossa`), so they stand for the
+/// colours too; a custom name still comes first, and a name no table has stays no label.
+#[test]
+fn lightroom_default_label_names_in_other_languages_stand_for_their_colours() {
+    let mut c = Catalog::new();
+    for (name, label) in [
+        ("Rot", ColorLabel::Red),
+        ("Jaune", ColorLabel::Yellow),
+        ("Grün", ColorLabel::Green),
+        ("Azul", ColorLabel::Blue),
+        ("Púrpura", ColorLabel::Purple),
+        ("Rossa", ColorLabel::Red),
+        ("gialla", ColorLabel::Yellow),
+        ("VIOLET", ColorLabel::Purple),
+    ] {
+        assert_eq!(c.label_from_name(name), Some(label), "{name}");
+    }
+    assert_eq!(c.label_from_name("Orange"), None);
+    c.apply(Op::SetLabelName { label: ColorLabel::Blue, name: Some("Rot".into()) }).unwrap();
+    assert_eq!(c.label_from_name("Rot"), Some(ColorLabel::Blue), "a custom name comes first");
+}
+
+/// A rule the check accepts with a Lightroom label name (`label is Rot`) picks the photos with that
+/// colour, and `isNot` leaves them out, as with the English name.
+#[test]
+fn a_label_rule_with_a_lightroom_name_matches_its_colour() {
+    let mut c = Catalog::new();
+    let mut add = |label: Option<ColorLabel>| {
+        let id = c.alloc_photo_id();
+        let mut p = Photo::new(id, Source::Demo { scene: 1 }, "p.jpg", "JPEG", 6000, 4000, "2026-09-30T10:00:00");
+        p.label = label;
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        id
+    };
+    let red = add(Some(ColorLabel::Red));
+    let blue = add(Some(ColorLabel::Blue));
+    let none = add(None);
+    let matched = |c: &Catalog, op: &str| {
+        let rules: RuleSet = serde_json::from_value(serde_json::json!({"rules": [{"field": "label", "op": op, "value": "Rot"}]})).unwrap();
+        assert!(rules.check(c).is_empty(), "{:?}", rules.check(c));
+        c.photos().filter(|p| rules.matches(p, c)).map(|p| p.id).collect::<Vec<_>>()
+    };
+    assert_eq!(matched(&c, "is"), vec![red]);
+    assert_eq!(matched(&c, "isNot"), vec![blue, none]);
+}
+
 /// `contains_lowered` answers as lower-casing the haystack and searching for a lower-cased needle does, for ASCII and other text.
 #[test]
 fn contains_lowered_matches_lowercase_contains() {
@@ -1356,4 +1904,24 @@ fn contains_lowered_matches_lowercase_contains() {
     assert!(!contains_lowered("Canon", "canonx"));
     assert!(contains_lowered("abc", ""));
     assert!(contains_lowered("\u{212A}ODAK", "kodak"));
+}
+
+#[test]
+fn photos_after_walks_the_library_in_id_order_from_where_it_stopped() {
+    let mut c = Catalog::default();
+    let ids: Vec<PhotoId> = (0..5)
+        .map(|i| {
+            let id = c.alloc_photo_id();
+            c.apply(Op::AddPhoto {
+                photo: Box::new(Photo::new(id, Source::File { path: format!("/p/{i}.jpg") }, "n.jpg", "JPEG", 60, 40, "2026-01-01T10:00:00")),
+            })
+            .unwrap();
+            id
+        })
+        .collect();
+    let of = |after: Option<PhotoId>| c.photos_after(after).map(|p| p.id).collect::<Vec<_>>();
+    assert_eq!(of(None), ids);
+    assert_eq!(of(Some(ids[1])), ids[2..].to_vec(), "after the photo, not from it");
+    assert_eq!(of(Some(ids[4])), vec![]);
+    assert_eq!(of(Some(PhotoId(99))), vec![]);
 }
