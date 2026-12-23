@@ -65,7 +65,8 @@
 //! written: it goes on as it is, and its log gets this build's ops until a snapshot upgrades it,
 //! except that a snapshot must upgrade it before appending what its readers cannot replay:
 //! source facts before v18, measured lens shading before v20, missing-metadata smart album
-//! filters before v21, film fields (film notes, film rules and film search tokens) before v25 and DNG origins before v27.)
+//! filters before v21, film fields (film notes, film rules and film search tokens) before v25,
+//! DNG origins before v27, Fujifilm recipes before v28 and JPEG-only filters before v29.)
 //!
 //! | Version | Written by | Adds |
 //! |---|---|---|
@@ -97,6 +98,8 @@
 //! | 25 | film stock, film camera and film lens (#5897) | `Meta.film_stock`, `Meta.film_camera`, `Meta.film_lens` |
 //! | 26 | Custom Order of an album's photos | `Op::SetAlbumPhotoOrder`, `Album.photo_order` |
 //! | 27 | raw duplicate detection after conversion | `Photo.dng_origin`, `Op::SetDngOrigin` |
+//! | 28 | Fujifilm film recipe kept on the photo | `Meta.fuji_recipe`, `Meta.fuji_recipe_known`, `Meta.fuji_recipe_recheck` |
+//! | 29 | JPEG-only smart albums and filter presets | `Filter.jpeg_only` |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -116,9 +119,10 @@
 //!   restored from an older backup can reach the same format and change as a set kept before):
 //!   other bytes make both names end `-2` (then `-3`, … up to 100 sets, then the upgrade is
 //!   refused), the same bytes are the copy already. Put back under
-//!   their own names, they are the library as the older build left it (what a later snapshot
+//!   their own names, they are the catalog as the older build left it. The copies do not include
+//!   preferences such as filter presets (see `docs/catalog-persistence.md`). What a later snapshot
 //!   keeps is the library as it was at open: a torn tail already cut, and what a session of this
-//!   build appended while it stayed in its old format, which an older build may refuse). They stay unless the
+//!   build appended while it stayed in its old format, which an older build may refuse. They stay unless the
 //!   library on disk is known to be in its old format still: an upgrade at open that did not
 //!   happen leaves none of the copies it wrote (one that was there before stays), and one that was written keeps its copy whatever fails after it.
 //!   Nothing removes them afterwards: they are the user's to delete. (Not where the store says
@@ -156,8 +160,7 @@ const SOURCE_FACTS_FORMAT_VERSION: u32 = 18;
 /// The format that records and replays measured lens shading (`VignettePolynomial::Attenuation`); an older reader
 /// refuses the whole library on one.
 const ATTENUATION_FORMAT_VERSION: u32 = 20;
-/// The format that records and replays smart album filters on missing metadata (`Filter.missing`); an older reader
-/// silently drops the constraint.
+/// The first format that preserves missing metadata filters, including nested rules.
 const MISSING_FORMAT_VERSION: u32 = 21;
 /// The format that marks History's Import step (`HistoryStep.start`).
 const START_STEP_FORMAT_VERSION: u32 = 22;
@@ -168,9 +171,13 @@ const FILM_FORMAT_VERSION: u32 = 25;
 const ALBUM_ORDER_FORMAT_VERSION: u32 = 26;
 /// The format that journals the original raw hash with its converted DNG.
 const DNG_ORIGIN_FORMAT_VERSION: u32 = 27;
+/// The format that journals Fujifilm recipes and records when a photo has been checked for one.
+const FUJI_RECIPE_FORMAT_VERSION: u32 = 28;
+/// The first format that preserves the JPEG-only filter.
+const JPEG_FILTER_FORMAT_VERSION: u32 = 29;
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 27;
+pub const VERSION: u32 = 29;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 ///
@@ -788,6 +795,10 @@ fn has_film_notes(meta: &crate::Meta) -> bool {
     !(meta.film_stock.is_empty() && meta.film_camera.is_empty() && meta.film_lens.is_empty())
 }
 
+fn has_fuji_recipe_metadata(meta: &crate::Meta) -> bool {
+    meta.fuji_recipe_known || meta.fuji_recipe_recheck || meta.fuji_recipe.is_some()
+}
+
 /// Whether a smart album's filter tests a film field which a format-21 build ignores (it would match more photos).
 fn names_film_field(filter: &crate::Filter) -> bool {
     fn in_set(set: &crate::RuleSet) -> bool {
@@ -991,9 +1002,8 @@ impl Journal {
             }
         } else if let (Some(from), None) = (older, &report.damaged) {
             // The library may go on as it is when it can't be upgraded now (the next open tries
-            // again). Only ops older readers cannot replay (source facts before v18, lens shading
-            // before v20, missing-metadata filters before v21, film fields before v25 and DNG origins before v27) must wait for an upgrade
-            // ([`Journal::needs_snapshot_for`]): refusing every append would
+            // again). Only ops requiring a newer snapshot (see `Journal::needs_snapshot_for`)
+            // must wait for an upgrade: refusing every append would
             // leave a library whose files can't be copied (little room left) unable to save anything.
             // What is appended is this build's ops; the files kept when a later snapshot upgrades it are
             // the library as it is here (`behind_at`), which an older build reads.
@@ -1189,11 +1199,13 @@ impl Journal {
         std::mem::take(&mut self.kept_written)
     }
 
-    /// A preset can outlive a session in the same way as an album. Older
-    /// readers of the library would silently ignore a missing-field filter or a film filter.
+    /// Presets and smart albums must wait for a snapshot if an older
+    /// reader would silently drop a condition on the saved filter.
     pub fn needs_snapshot_for_filter(&self, filter: &crate::Filter) -> bool {
         self.behind.is_some_and(|version| {
-            (version < MISSING_FORMAT_VERSION && filter.tests_missing_metadata()) || (version < FILM_FORMAT_VERSION && names_film_field(filter))
+            (version < MISSING_FORMAT_VERSION && filter.tests_missing_metadata())
+                || (version < FILM_FORMAT_VERSION && names_film_field(filter))
+                || (version < JPEG_FILTER_FORMAT_VERSION && filter.jpeg_only)
         })
     }
 
@@ -1202,11 +1214,47 @@ impl Journal {
         self.behind.is_some_and(|version| version < DNG_ORIGIN_FORMAT_VERSION)
     }
 
+    /// Strip the rebuildable recipe cache from pending log entries while the upgrade is
+    /// deferred. The live catalog keeps it for the next snapshot. Older logs can still
+    /// save the import and the user's edits, and reopening can read the original again.
+    pub fn omit_deferred_recipes(&mut self, ops: &mut [Op]) {
+        if self.behind.is_none_or(|version| version >= FUJI_RECIPE_FORMAT_VERSION) {
+            return;
+        }
+        let mut pending: Vec<_> = ops.iter_mut().collect();
+        while let Some(op) = pending.pop() {
+            let meta = match op {
+                Op::AddPhoto { photo } => &mut photo.meta,
+                Op::SetMeta { meta, .. } => meta.as_mut(),
+                Op::Batch { ops } => {
+                    pending.extend(ops);
+                    continue;
+                }
+                _ => continue,
+            };
+            if !has_fuji_recipe_metadata(meta) {
+                continue;
+            }
+            // A SetMeta in the tail replaces the entire snapshot value. Resolve an
+            // in-flight upgrade before choosing which format to write for this edit.
+            if self.snapshot_running() {
+                if let Err(e) = self.wait() {
+                    log::warn!("catalog: finishing the deferred upgrade before an edit: {e}");
+                }
+                if self.behind.is_none() {
+                    return;
+                }
+            }
+            meta.fuji_recipe = None;
+            meta.fuji_recipe_known = false;
+            meta.fuji_recipe_recheck = false;
+        }
+    }
+
     /// Whether `ops` hold what a reader of the library's older format cannot replay, so a snapshot
-    /// must upgrade it first: source facts before v18, measured lens shading before v20, smart album
-    /// filters on missing metadata before v21, film notes and film rules before v25 and DNG origins before v27. Always false when
-    /// the library is in this build's format. Other format changes need not block writes when an
-    /// upgrade is deferred.
+    /// must upgrade it first. Check each change against its own minimum version. Always
+    /// false when the library is in this build's format. Other format changes need not block
+    /// writes when an upgrade is deferred.
     pub fn needs_snapshot_for(&self, ops: &[Op]) -> bool {
         let Some(behind) = self.behind else { return false };
         let facts = behind < SOURCE_FACTS_FORMAT_VERSION;
@@ -1214,6 +1262,7 @@ impl Journal {
         let origin = self.needs_snapshot_for_dng_origin();
 
         let film = behind < FILM_FORMAT_VERSION;
+        let recipe = behind < FUJI_RECIPE_FORMAT_VERSION;
         let mut pending: Vec<_> = ops.iter().collect();
         while let Some(op) = pending.pop() {
             match op {
@@ -1223,11 +1272,10 @@ impl Journal {
                 Op::AddPhoto { photo } if (facts && photo.source_relative_wb.is_some()) || (film && has_film_notes(&photo.meta)) => return true,
                 Op::SetEmbeddedLens { lens: Some(lens), .. } if shading && has_attenuation(lens) => return true,
                 Op::AddPhoto { photo } if shading && photo.embedded_lens.as_deref().is_some_and(has_attenuation) => return true,
-                Op::SetMeta { meta, .. } if film && has_film_notes(meta) => return true,
-                Op::SetAlbumRules { rules, .. } if (film && names_film_field(rules)) || self.needs_snapshot_for_filter(rules) => return true,
-                Op::AddAlbum { album }
-                    if album.smart.as_deref().is_some_and(|f| (film && names_film_field(f)) || self.needs_snapshot_for_filter(f)) =>
-                {
+                Op::AddPhoto { photo } if recipe && has_fuji_recipe_metadata(&photo.meta) => return true,
+                Op::SetMeta { meta, .. } if (film && has_film_notes(meta)) || (recipe && has_fuji_recipe_metadata(meta)) => return true,
+                Op::SetAlbumRules { rules, .. } if self.needs_snapshot_for_filter(rules) => return true,
+                Op::AddAlbum { album } if album.smart.as_deref().is_some_and(|f| self.needs_snapshot_for_filter(f)) => {
                     return true;
                 }
                 Op::Batch { ops } => pending.extend(ops),
@@ -1244,7 +1292,7 @@ impl Journal {
         }
         if self.needs_snapshot_for(ops) {
             return Err(CatalogError::Io(format!(
-                "save a format v{VERSION} snapshot before journaling source facts, lens shading, missing-metadata filters, film fields or DNG origins"
+                "save a format v{VERSION} snapshot before journaling source facts, lens shading, newer filter conditions, film fields, DNG origins or Fujifilm recipes"
             )));
         }
         let t0 = web_time::Instant::now();

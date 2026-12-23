@@ -239,6 +239,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("tool.wbPicker", "White Balance Selector", Some("W"), "Window>Tools"),
     // the Channel Mixer's eyedropper (its button is in the section itself)
     ("tool.mixerPicker", "Channel Mixer Neutral", None, "Window>Tools"),
+    ("tool.wbOptions", "White Balance Selector Options", None, ""),
     ("tool.negBase", "Film Base Selector", None, ""),
     ("tool.negGray", "Gray Point Selector", None, ""),
     ("tool.none", "No Tool", None, ""),

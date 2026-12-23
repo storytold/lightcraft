@@ -300,6 +300,19 @@ fn a_stored_filter_with_an_unknown_missing_value_loads_and_matches_nothing() {
     assert_eq!(rules::missing_key("altText"), None);
 }
 
+#[test]
+fn jpeg_filter_uses_photo_format_and_does_not_match_raw_or_jpeg_xl() {
+    let c = Catalog::new();
+    let f = Filter { jpeg_only: true, ..Default::default() };
+    let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 1 }, "photo.jpg", "PNG", 64, 48, "2026-01-02T03:04:05");
+    for (format, expected) in [("PNG", false), ("JPEG XL", false), ("jPg", true), ("JPEG", true)] {
+        p.format = format.into();
+        assert_eq!(f.matches(&p, &c), expected, "{format}");
+    }
+    p.kind = MediaKind::Raw;
+    assert!(!f.matches(&p, &c));
+}
+
 /// A search word with a colon whose left part is not a known field ("10:30", "Re:") is plain
 /// text, not a fielded token that matches nothing.
 /// `flags` (#2588) matches any of its flags; a filter saved before it, with the single `flag`, reads
@@ -768,6 +781,29 @@ fn focus_point_is_not_serialized_when_unknown_and_round_trips() {
     assert!(json.contains("\"focus\"") && !json.contains("tracking"), "{json}");
     let back: Meta = serde_json::from_str(&json).unwrap();
     assert_eq!(back, with);
+}
+
+/// A film recipe is camera data, like the focus point: older catalogs have neither field, a photo
+/// with no recipe does not grow a null in the JSON, and a recipe that was stored comes back whole.
+#[test]
+fn fuji_recipe_is_not_serialized_when_unknown_and_round_trips() {
+    let old: Meta = serde_json::from_value(serde_json::json!({"camera": "X"})).unwrap();
+    assert!(!old.fuji_recipe_known && old.fuji_recipe.is_none());
+    let m = Meta { camera: "FUJIFILM X-T5".into(), ..Default::default() };
+    let v = serde_json::to_value(&m).unwrap();
+    assert!(v.get("fuji_recipe").is_none() && v.get("fuji_recipe_known").is_none(), "{v}");
+    let mut with = m.clone();
+    with.fuji_recipe_known = true;
+    with.fuji_recipe = Some(lightcraft_meta::FujiRecipe {
+        rows: vec![lightcraft_meta::FujiRow { tag: 0x1401, label: "Film simulation".into(), value: "Classic Chrome".into() }],
+    });
+    let json = serde_json::to_string(&with).unwrap();
+    assert!(json.contains("fuji_recipe_known") && json.contains("Classic Chrome"), "{json}");
+    let back: Meta = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, with);
+    let absent = Meta { fuji_recipe_known: true, ..m };
+    let back: Meta = serde_json::from_str(&serde_json::to_string(&absent).unwrap()).unwrap();
+    assert!(back.fuji_recipe_known && back.fuji_recipe.is_none(), "known absence must survive reopening");
 }
 
 // ---- random sort: Given a seed, the order is a stable, reproducible shuffle of the matching photos
@@ -1881,4 +1917,24 @@ fn contains_lowered_matches_lowercase_contains() {
     assert!(!contains_lowered("Canon", "canonx"));
     assert!(contains_lowered("abc", ""));
     assert!(contains_lowered("\u{212A}ODAK", "kodak"));
+}
+
+#[test]
+fn photos_after_walks_the_library_in_id_order_from_where_it_stopped() {
+    let mut c = Catalog::default();
+    let ids: Vec<PhotoId> = (0..5)
+        .map(|i| {
+            let id = c.alloc_photo_id();
+            c.apply(Op::AddPhoto {
+                photo: Box::new(Photo::new(id, Source::File { path: format!("/p/{i}.jpg") }, "n.jpg", "JPEG", 60, 40, "2026-01-01T10:00:00")),
+            })
+            .unwrap();
+            id
+        })
+        .collect();
+    let of = |after: Option<PhotoId>| c.photos_after(after).map(|p| p.id).collect::<Vec<_>>();
+    assert_eq!(of(None), ids);
+    assert_eq!(of(Some(ids[1])), ids[2..].to_vec(), "after the photo, not from it");
+    assert_eq!(of(Some(ids[4])), vec![]);
+    assert_eq!(of(Some(PhotoId(99))), vec![]);
 }

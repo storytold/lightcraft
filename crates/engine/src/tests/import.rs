@@ -991,7 +991,167 @@ fn find_missing_matches_renamed_files_by_content() {
     );
     assert_eq!(r["missing"], 1);
     assert_eq!(r["ambiguous"][0]["candidates"].as_array().map(Vec::len), Some(2), "{r}");
+    assert!(found.iter().all(|f| f["verified"] == true), "a content match is the same file: {r}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A renamed file with the same bytes keeps its film recipe. A same-name file whose bytes differ
+/// does not: that match is only a guess, and the Info panel must not show the previous recipe.
+#[test]
+fn find_missing_keeps_a_recipe_only_when_the_bytes_match() {
+    let dir = temp_dir("fuji-missing");
+    let old = dir.join("old");
+    let moved = dir.join("moved");
+    write_png(&old.join("same.png"), 1);
+    write_png(&old.join("guess.png"), 2);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [old.to_string_lossy()]})).unwrap();
+    let recipe = lightcraft_meta::FujiRecipe {
+        rows: vec![lightcraft_meta::FujiRow { tag: 0x1401, label: "Film simulation".into(), value: "Classic Chrome".into() }],
+    };
+    for name in ["same.png", "guess.png"] {
+        let id = s.catalog.photos().find(|p| p.file_name == name).unwrap().id;
+        let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+        meta.fuji_recipe = Some(recipe.clone());
+        meta.fuji_recipe_known = true;
+        s.catalog.apply(lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    }
+    std::fs::create_dir_all(&moved).unwrap();
+    std::fs::rename(old.join("same.png"), moved.join("renamed.png")).unwrap();
+    let mut other = std::fs::read(old.join("guess.png")).unwrap();
+    let n = other.len();
+    other[n - 20] ^= 0xff;
+    std::fs::write(moved.join("guess.png"), &other).unwrap();
+    std::fs::remove_file(old.join("guess.png")).unwrap();
+
+    let r = s.execute("library.findMissing", &json!({"folder": moved.to_string_lossy()})).unwrap();
+    let same = s.catalog.photos().find(|p| p.file_name == "renamed.png").unwrap();
+    assert_eq!(same.meta.fuji_recipe.as_ref().map(|r| r.rows[0].value.as_str()), Some("Classic Chrome"));
+    assert!(same.meta.fuji_recipe_known);
+    let guess = s.catalog.photos().find(|p| p.file_name == "guess.png").unwrap();
+    assert!(guess.meta.fuji_recipe.is_none() && !guess.meta.fuji_recipe_known, "a guessed file is read again");
+    let guessed = r["found"].as_array().unwrap().iter().find(|f| f["to"].as_str().unwrap().ends_with("guess.png")).unwrap();
+    assert_eq!(guessed["verified"], false, "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn find_missing_redo_invalidates_every_relinked_recipe() {
+    use lightcraft_catalog::{Op, Photo, Source};
+
+    let dir = super::TestDir::new("fuji-find-missing-redo");
+    let mut s = Session::new();
+    let recipe = lightcraft_meta::FujiRecipe {
+        rows: vec![lightcraft_meta::FujiRow { tag: 0x1401, label: "Film simulation".into(), value: "Classic Chrome".into() }],
+    };
+    let photos = [("recipe.jpg", Some(recipe)), ("no-recipe.jpg", None)].map(|(name, recipe)| {
+        let dest = dir.join(name);
+        let bytes = name.as_bytes();
+        std::fs::write(&dest, bytes).unwrap();
+        let source = Source::File { path: dir.join("old").join(name).to_string_lossy().into_owned() };
+        let mut photo = Photo::new(s.catalog.alloc_photo_id(), source, name, "JPEG", 48, 32, CLOCK);
+        photo.file_size = bytes.len() as u64;
+        photo.content_hash = Some(lightcraft_preview::hash_bytes(bytes).to_string());
+        photo.meta.camera = "FUJIFILM X-T5".into();
+        photo.meta.title = name.into();
+        photo.meta.fuji_recipe = recipe;
+        photo.meta.fuji_recipe_known = true;
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(photo.clone()) }).unwrap();
+        (photo, dest)
+    });
+
+    let result = s.execute("library.findMissing", &json!({"folder": dir.to_string_lossy()})).unwrap();
+    let found = result["found"].as_array().unwrap();
+    assert_eq!(found.len(), photos.len(), "{result}");
+    assert!(found.iter().all(|hit| hit["verified"] == true), "{result}");
+    for (original, dest) in &photos {
+        let photo = s.catalog.photo(original.id).unwrap();
+        assert_eq!(photo.library_file(), dest.to_str());
+        assert_eq!(photo.meta, original.meta);
+    }
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    for (original, dest) in &photos {
+        assert_eq!(s.catalog.photo(original.id).unwrap().source, original.source);
+        std::fs::write(dest, b"replacement bytes").unwrap();
+    }
+    s.execute("edit.redo", &json!({})).unwrap();
+    for (original, dest) in &photos {
+        let photo = s.catalog.photo(original.id).unwrap();
+        assert_eq!(photo.library_file(), dest.to_str());
+        assert!(photo.meta.fuji_recipe.is_none() && !photo.meta.fuji_recipe_known, "{}", original.file_name);
+        assert_eq!(photo.meta.title, original.meta.title);
+    }
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    for (original, _) in &photos {
+        let photo = s.catalog.photo(original.id).unwrap();
+        assert_eq!(photo.source, original.source);
+        assert_eq!(photo.meta, original.meta);
+    }
+}
+
+/// Submitted plans are only hints: invalidate recipes without blocking the UI on file reads.
+#[test]
+fn find_missing_submitted_plans_invalidate_recipes_without_io() {
+    use crate::cmd::missing::{find_candidates, plan_find_missing};
+
+    for case in ["changed", "missing", "no-hash", "same"] {
+        let dir = temp_dir(&format!("fuji-plan-{case}"));
+        let old = dir.join("old.png");
+        let moved = dir.join("moved");
+        write_png(&old, 1);
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [old.to_string_lossy()]})).unwrap();
+        let id = s.catalog.photos().next().unwrap().id;
+        let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+        meta.fuji_recipe = Some(lightcraft_meta::FujiRecipe {
+            rows: vec![lightcraft_meta::FujiRow { tag: 0x1401, label: "Film simulation".into(), value: "Classic Chrome".into() }],
+        });
+        meta.fuji_recipe_known = true;
+        s.catalog.apply(lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta.clone()) }).unwrap();
+        std::fs::create_dir_all(&moved).unwrap();
+        let dest = moved.join("new.png");
+        std::fs::rename(&old, &dest).unwrap();
+        let plan = plan_find_missing(&find_candidates(&s), &moved.to_string_lossy()).unwrap().to_json();
+        assert_eq!(plan["found"][0]["verified"], true);
+        if case == "no-hash" {
+            let ph = s.catalog.photo(id).unwrap();
+            let op = lightcraft_catalog::Op::SetContent {
+                id,
+                width: ph.width,
+                height: ph.height,
+                file_size: ph.file_size,
+                content_hash: None,
+                preview_only: ph.preview_only.clone(),
+                preview_checked: ph.preview_checked.clone(),
+            };
+            s.catalog.apply(op).unwrap();
+            let revision = s.catalog.revision;
+            let result = s.execute("library.findMissing", &plan).unwrap();
+            assert_eq!(result["found"], json!([]), "the catalog lost the hash the worker verified: {result}");
+            assert_eq!(result["missing"], 1, "{result}");
+            assert_eq!(s.catalog.revision, revision, "a skipped plan makes no edit");
+            let photo = s.catalog.photo(id).unwrap();
+            assert_eq!(photo.meta.fuji_recipe, meta.fuji_recipe);
+            assert!(photo.meta.fuji_recipe_known);
+            let _ = std::fs::remove_dir_all(&dir);
+            continue;
+        }
+        match case {
+            "changed" => std::fs::write(&dest, b"replacement bytes").unwrap(),
+            "missing" => std::fs::remove_file(&dest).unwrap(),
+            _ => {}
+        }
+        let result = s.execute("library.findMissing", &plan).unwrap();
+        let photo = s.catalog.photo(id).unwrap();
+        assert!(photo.meta.fuji_recipe.is_none(), "{case}");
+        assert!(!photo.meta.fuji_recipe_known, "{case}");
+        assert_eq!(result["found"][0]["verified"], true, "the planning hint is not current proof: {case}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.catalog.photo(id).unwrap().meta.fuji_recipe, meta.fuji_recipe);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// A renamed file whose size is unknown (0) but whose content hash is known is still found by
@@ -7720,6 +7880,50 @@ fn the_import_commit_reads_no_pixels_for_an_auto_white_balance() {
     commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
     let wb = s.catalog.photos().next().unwrap().develop.wb;
     assert_eq!((wb.mode, wb.temp, wb.tint), (lightcraft_develop::WbMode::Auto, 3000.0, 40.0));
+    let _ = std::fs::remove_dir_all(src);
+}
+
+/// The reads an import makes for a preset on Auto, whether or not it converts a negative too, and the parallel work inside
+/// each decode, run on a pool of their own that leaves part of the machine to the interactive work of the global pool.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_auto_reads_of_an_import_stay_on_their_bounded_pool() {
+    use rayon::prelude::*;
+    use std::{
+        collections::HashSet,
+        sync::{Arc, Mutex},
+        thread::{ThreadId, current},
+    };
+    let src = temp_dir("auto-wb-pool");
+    let paths: Vec<String> = (0..4u8)
+        .map(|i| {
+            let path = src.join(format!("{i}.png"));
+            write_png(&path, 40 + i * 40);
+            path.to_string_lossy().into_owned()
+        })
+        .collect();
+    let pool = crate::import::auto_read_pool().expect("the pool starts");
+    let own: HashSet<ThreadId> = pool.broadcast(|_| current().id()).into_iter().collect();
+    let auto = auto_foreign_preset();
+    let converting = converting_preset("user.0.auto-converting", json!({"wb": auto.settings["wb"]}));
+    for preset in [auto, converting] {
+        let name = preset.name.clone();
+        let mut s = Session::new().with_fs();
+        let decode = s.media.file_loader.clone().unwrap();
+        let ran_on = Arc::new(Mutex::new(HashSet::<ThreadId>::new()));
+        let seen = ran_on.clone();
+        s.media.file_loader = Some(Arc::new(move |path, edge, with| {
+            let nested: Vec<ThreadId> = (0..256).into_par_iter().map(|_| current().id()).collect();
+            seen.lock().unwrap().extend(nested.into_iter().chain([current().id()]));
+            decode(path, edge, with)
+        }));
+        let opts = crate::import::ImportOptions { preset: Some(preset), ..Default::default() };
+        crate::import::ImportJob::new(&mut s, opts).unwrap().prepare(&paths, &std::sync::atomic::AtomicBool::new(false));
+        let ran_on = ran_on.lock().unwrap();
+        assert!(!ran_on.is_empty() && ran_on.is_subset(&own), "{name}: a read ran outside the import's pool");
+    }
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    assert!(cores <= 2 || own.len() < cores, "the pool leaves no core free");
     let _ = std::fs::remove_dir_all(src);
 }
 

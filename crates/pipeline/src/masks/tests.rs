@@ -817,6 +817,32 @@ fn evaluate_caps_visible_masks_at_max_masks() {
     assert_eq!(ids, vec![1, 2, 3]);
 }
 
+/// The render's mask evaluation through the alpha cache keeps to the same budget as [`evaluate`]:
+/// it evaluates, and the cache then holds, only the first [`max_masks`] masks.
+#[test]
+fn evaluate_cached_caps_visible_masks_at_max_masks() {
+    let win = Frame::new(13_000, 13_000, &Default::default(), true).window(13_000, 13_000, crate::PixelWindow { x: 0, y: 0, w: 4, h: 4 });
+    let shape = MaskShape::Linear { start: Point::new(0.0, 0.0), end: Point::new(1.0, 0.0) };
+    let masks: Vec<Mask> = (1..=20u32)
+        .map(|id| Mask {
+            id,
+            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: shape.clone() }],
+            ..Default::default()
+        })
+        .collect();
+    let (img, log_l) = (Rgb32f::new(4, 4), Plane::new(4, 4));
+    let want: Vec<u32> = evaluate(&masks, &win, 4, 4, &img, &log_l, 0.0, None).iter().map(|e| e.id).collect();
+    assert!(want.len() < masks.len(), "the budget must cut this list");
+    let mut cache = AlphaCache::default();
+    let keys = AlphaKeys { geo: 1, image: 2 };
+    // a cold cache, then a warm one
+    for _ in 0..2 {
+        let out = evaluate_cached(&masks, &win, (&img, &log_l), 0.0, None, keys, &mut cache);
+        assert_eq!(out.iter().map(|e| e.id).collect::<Vec<_>>(), want);
+        assert_eq!(cache.len(), want.len());
+    }
+}
+
 #[test]
 fn intersect_first_component_selects_its_shape() {
     let f = frame(100, 100);
@@ -1017,4 +1043,83 @@ fn a_saved_process_keeps_its_brush_look() {
         }
         assert_ne!(by_stroke.data, per_radius.data, "V16 feathers the stroke (Flow {flow}, Feather {feather})");
     }
+}
+
+/// The alpha cache's key changes with everything an alpha is evaluated from (a stale key would
+/// put a stale mask on screen), and not with the mask's other sliders.
+#[test]
+fn alpha_keys_change_with_every_input_of_the_alpha() {
+    let keys = AlphaKeys { geo: 1, image: 2 };
+    let comp = |shape| MaskComponent { name: None, op: MaskOp::Add, invert: false, shape };
+    let one = |shape| Mask { components: vec![comp(shape)], ..Default::default() };
+    let radial = one(MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 0.3, ry: 0.2, angle: 0.0, feather: 50.0, invert: false });
+    let lum = one(MaskShape::LuminanceRange { lo: 0.3, hi: 0.7, lo_feather: 0.1, hi_feather: 0.1 });
+    let key = |m: &Mask| alpha_key(m, keys, 0.0);
+    // a stored segmentation of the same size with other logits
+    let object = |v: f32| {
+        let seg = Some(SegMask::from_logits(4, &[v; 16]));
+        one(MaskShape::Object { hint: vec![Point::new(0.5, 0.5)], exclude: vec![], seg, detail: vec![], edge: 0.0 })
+    };
+    assert_ne!(key(&object(4.0)), key(&object(-4.0)));
+    // a stored segmentation follows the photo's edges (#3272): it reads the image, not the exposure
+    let seg = Some(SegMask::from_logits(4, &[4.0; 16]));
+    let prompt = one(MaskShape::Prompt { text: "sky".into(), seg, detail: vec![], edge: 0.0 });
+    for m in [&object(4.0), &prompt] {
+        assert_ne!(alpha_key(m, AlphaKeys { image: 4, ..keys }, 0.0), key(m), "{:?}", m.components[0].shape);
+        assert_eq!(alpha_key(m, keys, 1.0), key(m));
+    }
+    let empty = one(MaskShape::Prompt { text: "sky".into(), seg: None, detail: vec![], edge: 0.0 });
+    assert_eq!(alpha_key(&empty, AlphaKeys { image: 4, ..keys }, 0.0), key(&empty), "nothing computed yet reads nothing");
+    let edits: [fn(&mut Mask); 8] = [
+        |m| m.refine = 10.0,
+        // (#3550: under a warp, the same coordinates on the photo and on the corrected frame differ)
+        |m| m.on_photo = !m.on_photo,
+        |m| m.invert = true,
+        |m| m.adjust.amount = 50.0,
+        |m| m.components[0].invert = true,
+        |m| m.components[0].op = MaskOp::Intersect,
+        |m| {
+            if let MaskShape::Radial { feather, .. } = &mut m.components[0].shape {
+                *feather = 50.5;
+            }
+        },
+        |m| {
+            let shape = MaskShape::Linear { start: Point::new(0.0, 0.0), end: Point::new(0.0, 1.0) };
+            m.components.push(MaskComponent { name: None, op: MaskOp::Subtract, invert: false, shape });
+        },
+    ];
+    for (i, edit) in edits.iter().enumerate() {
+        let mut m = radial.clone();
+        edit(&mut m);
+        assert_ne!(key(&m), key(&radial), "edit {i}");
+    }
+    let mut m = radial.clone();
+    (m.id, m.name, m.adjust.exposure, m.adjust.clarity) = (9, "Renamed".into(), 1.0, 30.0);
+    // (a component's name: `evaluate_one` never reads it)
+    m.components[0].name = Some("Renamed component".into());
+    assert_eq!(key(&m), key(&radial));
+    // the frame for every mask; the image and the exposure for the masks that read them
+    let (other_geo, other_image) = (AlphaKeys { geo: 3, ..keys }, AlphaKeys { image: 4, ..keys });
+    let refined = Mask { refine: 40.0, ..radial.clone() };
+    for m in [&radial, &lum, &refined] {
+        assert_ne!(alpha_key(m, other_geo, 0.0), key(m));
+    }
+    assert_eq!((alpha_key(&radial, other_image, 0.0), alpha_key(&radial, keys, 1.0)), (key(&radial), key(&radial)));
+    assert_ne!(alpha_key(&lum, other_image, 0.0), key(&lum));
+    assert_ne!(alpha_key(&lum, keys, 1.0), key(&lum));
+    assert_ne!(alpha_key(&refined, other_image, 0.0), key(&refined));
+    assert_eq!(alpha_key(&refined, keys, 1.0), key(&refined));
+}
+
+/// Alphas are only handed back to a render with the segmentation mattes they were evaluated
+/// with (another photo's mattes, or none, start empty).
+#[test]
+fn alpha_cache_is_tied_to_the_mattes() {
+    let (a, b) = (Arc::new(Mattes::default()), Arc::new(Mattes::default()));
+    let mut c = AlphaCache::<Plane>::default();
+    c.keep(Some(&a), vec![(1, Arc::new(Plane::new(2, 2)))]);
+    assert!(c.clone().take(Some(&b)).is_empty());
+    assert!(c.clone().take(None).is_empty());
+    assert_eq!(c.take(Some(&a)).len(), 1);
+    assert!(c.is_empty());
 }

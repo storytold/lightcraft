@@ -5913,6 +5913,7 @@ dependencies = [
  "craft-tiff",
  "craft-zip",
  "crc32fast",
+ "dirs",
  "fs4",
  "harfrust 0.13.3",
  "jiff",

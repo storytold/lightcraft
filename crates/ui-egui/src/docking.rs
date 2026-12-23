@@ -503,7 +503,7 @@ pub(crate) fn reveal_command(app: &mut crate::LightcraftApp, id: &str) -> Result
         || id == "view.colorMixer"
         || id == "photo.convertNegative"
         || id.starts_with("section.")
-        || id.starts_with("tool.") && id != "tool.none")
+        || id.starts_with("tool.") && id != "tool.none" && id != "tool.wbOptions")
         && app.ui.right != crate::state::RightPanel::None
     {
         Some(Panel::Tools)
@@ -516,6 +516,11 @@ pub(crate) fn reveal_command(app: &mut crate::LightcraftApp, id: &str) -> Result
         reveal(&mut workspace, panel)?;
         cancel_replaced_gesture(app, Some(&workspace));
         app.ui.docking = Some(workspace);
+        app.dock_revealed = Some(panel);
+        // wherever the command ran, a pass follows that brings the panel to the front ([`show`])
+        if let Some(ctx) = &app.egui_ctx {
+            ctx.request_repaint();
+        }
     }
     Ok(())
 }
@@ -729,8 +734,8 @@ fn merged_innermost(workspace: &Workspace, front: Option<Panel>) -> Option<Works
 /// `workspace` as it is shown in `room`, which the saved layout is left as: its dock columns narrowed to leave the
 /// photo [`crate::state::MIN_PHOTO_WIDTH`] ([`narrowed`]); and, where even their minimum widths do not fit, the
 /// photo-side column of a dock with several merged into the one outside it as tabs ([`merged_innermost`]) until they
-/// do, so the photo narrows to its minimum instead of the docks drawing over it. `front` is the tab the user last
-/// chose in a merged group.
+/// do, so the photo narrows to its minimum instead of the docks drawing over it. `front` is the tab last chosen in a
+/// merged group.
 fn fitted(workspace: &Workspace, room: f32, front: Option<Panel>) -> Workspace {
     let mut base = workspace.clone();
     loop {
@@ -745,7 +750,8 @@ fn fitted(workspace: &Workspace, room: f32, front: Option<Panel>) -> Workspace {
     }
 }
 
-/// Where [`show`] keeps the tab the user chose in a group of merged columns ([`fitted`]).
+/// Where [`show`] keeps the tab chosen in a group of merged columns ([`fitted`]): the one the user clicked, or the
+/// one a command revealed.
 fn front_key() -> egui::Id {
     egui::Id::unique("lightcraft-dock-front")
 }
@@ -894,7 +900,20 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
     // A window too narrow for the docks' widths and the photo's minimum shows the docks narrower, each giving way in
     // proportion to what it has above its minimum, as the side panels did; the saved widths stay.
     let front = ui.data(|d| d.get_temp::<Option<Panel>>(front_key())).flatten();
-    let shown = shown_workspace(&fitted(&workspace, ui.available_width(), front));
+    let mut fit = fitted(&workspace, ui.available_width(), front);
+    // a panel a command revealed comes to the front of the group this pass merged it into: one the saved layout
+    // shows and this pass would draw behind another tab. In a layout that already shows it, or once the panel is
+    // closed again, nothing is kept, so a reveal in a wide window does not choose the tab of a narrow one later
+    // (a screenshot's own draw leaves it for the window's)
+    let revealed = if app.drawing_offscreen { app.dock_revealed } else { app.dock_revealed.take() };
+    if let Some(panel) = revealed
+        && exposed_in(&workspace, panel)
+        && !exposed_in(&fit, panel)
+    {
+        ui.data_mut(|d| d.insert_temp(front_key(), Some(panel)));
+        fit = fitted(&workspace, ui.available_width(), Some(panel));
+    }
+    let shown = shown_workspace(&fit);
     let specs = specs();
     // the Info panel's map is this frame's only (`map.state` reports none once it is gone)
     app.mini_map = None;

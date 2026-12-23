@@ -148,7 +148,8 @@ and Space, and the app's other shortcuts still work.
   `tests/point_pick_keys.rs`): while the White Balance selector, the Channel Mixer's Neutral pick, Point Color's
   sampler or Convert Negative's Film Base or Gray Point selector is armed, one cursor ("White Balance selector point", "x 50%, y 50%")
   starts at the center of the photo; Tab reaches it, the arrows move it, and Return picks there
-  through the code a click uses. Esc puts the picker away as before. After a pick or Esc, the focus
+  through the code a click uses. Esc puts the picker away as before. With Close after a pick off, the
+  White Balance selector stays armed and its cursor keeps its place and focus. After a pick that ends the picker, or Esc, the focus
   goes back to the button that armed the picker (once Return or Space is released). A pick that fails
   shows its error as a toast. The cursor is on the After view in a Before / After layout. The
   Film Base and Gray Point selectors act only with the Convert Negative panel open. The Color
