@@ -138,11 +138,14 @@ impl NeighbourMemory {
 
 /// The speculative share leaves the foreground its own decode allowance. When live headroom
 /// is known, reserve at least that much first and leave half the remainder to other activity.
+/// Where no live sample exists (every platform but Linux) it is three sixteenths of the budget:
+/// below the quarter that known headroom allows, yet at the default 1.5 GiB budget (288 MiB)
+/// enough for one decode of a 24 MP raw.
 pub fn neighbour_room(budget: u64, available: Option<u64>, foreground: u64) -> u64 {
     let share = budget / 4;
     match available {
         Some(bytes) => share.min(bytes.saturating_sub(share.max(foreground)) / 2),
-        None => budget / 8,
+        None => budget / 16 * 3,
     }
 }
 
@@ -469,6 +472,13 @@ mod tests {
         assert_eq!(neighbour_room(budget, Some(budget / 8), 0), 0);
         assert!(neighbour_room(budget, Some(budget), budget - fallback) < neighbour_room(budget, Some(budget), 0));
         assert!(neighbour_room(budget / 2, Some(budget * 4), 0) < recovered);
+    }
+
+    #[test]
+    fn without_a_live_sample_the_room_holds_a_decode_of_a_common_raw() {
+        let room = neighbour_room(1536 << 20, None, 0);
+        // a 24 MP raw's float plane: 12 bytes a pixel
+        assert!(room >= 24_000_000 * 12, "{room} bytes of room");
     }
 
     /// Inside a container or a systemd scope with `MemoryMax`, the budget is sized from the limit,

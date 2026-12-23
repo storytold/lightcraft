@@ -175,8 +175,20 @@ impl NeighbourPlan {
         let mut plan = Self::default();
         // Nearest first, each neighbour's stand-in and then its decode: a decode costs far more than
         // a stand-in, so funding every stand-in first would leave no room for the nearest decode
-        // at common photo sizes, however much memory is free.
+        // at common photo sizes, however much memory is free. A stand-in with no embedded preview
+        // (an edited raw) develops a small picture of the same original the decode reads, so a
+        // neighbour that gets both is charged for the larger of the two, not their sum: otherwise
+        // its own stand-in would use up the room its decode needs.
         for (i, cost) in costs.iter().enumerate() {
+            if cost.quick && cost.renders && cost.embedded.is_none() {
+                let both = cost.decode.max(cost.small);
+                if both <= room {
+                    room -= both;
+                    plan.quick.push((i, true));
+                    plan.decode.push(i);
+                    continue;
+                }
+            }
             if cost.quick {
                 let quick = cost.embedded.unwrap_or(if cost.renders { cost.small } else { 0 });
                 if quick <= room {
@@ -1639,7 +1651,8 @@ mod tests {
         let costs = [large_file, raw, jpeg, jpeg];
         let plan = NeighbourPlan::new(&costs, jpeg.small + raw.embedded.unwrap());
         assert_eq!(plan.quick, [(1, false), (2, true)], "the expensive neighbour is skipped and cheap work shares the remaining room");
-        assert!(plan.decode.is_empty());
+        // (only the plain JPEG, whose stand-in develops the same picture its decode reads, is decoded)
+        assert_eq!(plan.decode, [2]);
         let healthy = NeighbourPlan::new(&costs, costs.iter().map(|c| c.decode.saturating_mul(4)).sum());
         assert_eq!(healthy.decode, [0, 1, 2, 3]);
     }
@@ -1657,6 +1670,18 @@ mod tests {
         let plan = NeighbourPlan::new(&costs, room);
         assert_eq!(plan.decode, [0], "the nearest photo is decoded");
         assert_eq!(plan.quick.first().map(|&(i, _)| i), Some(0), "and keeps its stand-in");
+    }
+
+    #[test]
+    fn an_edited_raws_stand_in_does_not_use_up_the_room_of_its_own_decode() {
+        let mut photo = Photo::new(PhotoId(1), Source::File { path: "a.nef".into() }, "a.nef", "NEF", 6000, 4000, "");
+        photo.kind = MediaKind::Raw;
+        photo.file_size = 25 << 20;
+        // an edited photo has no final embedded preview: its stand-in develops a small picture
+        let cost = NeighbourCost::of(&photo, false, Some(1536));
+        let plan = NeighbourPlan::new(&[cost, cost, cost], cost.decode() + cost.decode() / 4);
+        assert_eq!(plan.decode, [0], "the nearest photo is decoded");
+        assert_eq!(plan.quick, [(0, true)], "with its stand-in, which the decode already covers");
     }
 
     #[test]
