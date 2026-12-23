@@ -216,10 +216,20 @@ fn ordinary_tiffs_are_not_shells() {
     srw.set(t::CFA_REPEAT_PATTERN_DIM, Value::Short(vec![2, 2]));
     srw.set(t::CFA_PATTERN_EP, Value::Byte(vec![1, 0, 2, 1]));
     assert_eq!(probe(&padded(&[srw])), Some(RawFormat::Srw));
-    let mut srw = rgb_ifd(400, 300);
-    srw.set(t::MAKE, Value::Ascii("SAMSUNG".into()));
-    srw.set(t::COMPRESSION, Value::Short(vec![32772]));
-    assert_eq!(probe(&padded(&[srw])), Some(RawFormat::Srw));
+    let mut packbits = rgb_ifd(400, 300);
+    packbits.set(t::MAKE, Value::Ascii("SAMSUNG".into()));
+    packbits.set(t::COMPRESSION, Value::Short(vec![32773]));
+    // another directory marked as sensor data
+    for compression in [99, 32767, 32769, 32772, 34713, 65535] {
+        let marked = rgb_ifd(400, 300).with(t::COMPRESSION, Value::Short(vec![compression]));
+        assert_eq!(probe(&padded(&[packbits.clone(), marked])), Some(RawFormat::Srw), "compression {compression}");
+    }
+    let marked = rgb_ifd(400, 300).with(0x7010, Value::Short(vec![0; 4]));
+    let whole = padded(&[packbits, marked]);
+    assert_eq!(probe(&whole), Some(RawFormat::Srw));
+    // the file's first part, which ends before that directory
+    let second = craft_tiff::Tiff::parse(&whole).unwrap().ifds[1].offset as usize;
+    assert_eq!(probe(&whole[..second]), Some(RawFormat::Srw), "cut short");
     // camera-authored or exported TIFFs preserving camera Make tags remain ordinary images
     for make in ["SONY", "NIKON CORPORATION", "PENTAX", "RICOH", "SAMSUNG"] {
         let mut cam = rgb_ifd(400, 300);

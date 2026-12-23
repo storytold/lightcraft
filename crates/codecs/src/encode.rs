@@ -194,43 +194,53 @@ pub enum TiffCompression {
 
 /// The EXIF block `exif` without the ASCII fields that hold anything else, such as a caption with an accent in UTF-8:
 /// TIFF 6.0 allows 7-bit codes only, and strict readers refuse the field. The XMP packet carries these texts.
+///
+/// The texts of a well-formed block are distinct bytes of it, so no more than its length is read in all: a hostile
+/// one can point many fields at the same bytes, and the fields past that are left out unread. A block that is not
+/// classic TIFF (BigTIFF) is returned as it is.
 fn ascii_texts_only(exif: &[u8]) -> Vec<u8> {
     const ASCII: u16 = 2;
     let mut b = craft_metadata::strip_exif_header(exif).to_vec();
-    let Some((order, _)) = craft_tiff::Tiff::sniff(&b) else { return b };
+    let Some((order, false)) = craft_tiff::Tiff::sniff(&b) else { return b };
     let long = |b: &[u8], at: usize| order.read_u32(b, at).and_then(|v| usize::try_from(v).ok());
+    let mut unread = b.len();
     let mut dirs: Vec<usize> = long(&b, 4).into_iter().collect();
     let mut next = 0;
     while let Some(&dir) = dirs.get(next) {
         next += 1;
-        let Some(mut count) = order.read_u16(&b, dir).map(usize::from) else { continue };
-        // the entries and the offset of the next directory, which follows them
-        if dir.checked_add(2 + 12 * count + 4).is_none_or(|end| end > b.len()) {
+        // the count, the entries, and the offset of the next directory, which follows them
+        let Some(count) = order.read_u16(&b, dir).map(usize::from) else { continue };
+        let (first, end) = (dir + 2, dir + 2 + 12 * count);
+        if end + 4 > b.len() {
             continue;
         }
-        let mut i = 0;
-        while i < count {
-            let at = dir + 2 + 12 * i;
-            let (tag, len) = (order.read_u16(&b, at), long(&b, at + 4).unwrap_or(0));
-            let value = if len <= 4 { Some(at + 8) } else { long(&b, at + 8) };
-            let text = value.and_then(|v| b.get(v..v.checked_add(len)?));
-            if order.read_u16(&b, at + 2) == Some(ASCII) && text.is_some_and(|t| !t.is_ascii()) {
-                b.copy_within(at + 12..dir + 2 + 12 * count + 4, at);
-                count -= 1;
-                let mut n = Vec::new();
-                order.put_u16(&mut n, count as u16);
-                b[dir..dir + 2].copy_from_slice(&n);
-                continue;
+        let mut table = Vec::with_capacity(12 * count + 4);
+        for at in (first..end).step_by(12) {
+            if order.read_u16(&b, at + 2) == Some(ASCII) {
+                let len = long(&b, at + 4).unwrap_or(0);
+                let value = if len <= 4 { Some(at + 8) } else { long(&b, at + 8) };
+                if let Some(text) = value.and_then(|v| b.get(v..v.checked_add(len)?)) {
+                    let within = unread.checked_sub(len);
+                    unread = within.unwrap_or(unread);
+                    if within.is_none() || !text.is_ascii() {
+                        continue;
+                    }
+                }
             }
             // the Exif and GPS directories, once each
             if dirs.len() < 3
-                && matches!(tag, Some(craft_tiff::tags::EXIF_IFD | craft_tiff::tags::GPS_IFD))
+                && matches!(order.read_u16(&b, at), Some(craft_tiff::tags::EXIF_IFD | craft_tiff::tags::GPS_IFD))
                 && let Some(d) = long(&b, at + 8).filter(|d| !dirs.contains(d))
             {
                 dirs.push(d);
             }
-            i += 1;
+            table.extend_from_slice(&b[at..at + 12]);
         }
+        let mut kept = Vec::with_capacity(2);
+        order.put_u16(&mut kept, (table.len() / 12) as u16);
+        b[dir..first].copy_from_slice(&kept);
+        table.extend_from_slice(&b[end..end + 4]);
+        b[first..first + table.len()].copy_from_slice(&table);
     }
     b
 }
@@ -594,6 +604,31 @@ mod hlg_tests {
             assert_eq!(text(ifd0, 315).as_deref(), Some("A. Person"));
             assert_eq!(dir.u32(0x8827), Some(400));
         }
+    }
+
+    /// Fields that share their bytes, as only a hostile block's do, are read up to the block's length and no further.
+    /// BigTIFF, which an EXIF block never is, is left alone.
+    #[test]
+    fn exif_texts_are_read_no_further_than_the_block_is_long() {
+        let count = u16::MAX;
+        let texts = 8 + 2 + 12 * usize::from(count) + 4;
+        let len = 1 << 20;
+        let mut b = b"II*\0\x08\0\0\0".to_vec();
+        b.extend(count.to_le_bytes());
+        for _ in 0..count {
+            b.extend([0x0E, 0x01, 2, 0]);
+            b.extend((len as u32).to_le_bytes());
+            b.extend((texts as u32).to_le_bytes());
+        }
+        b.extend([0; 4]);
+        b.resize(texts + len, b'a');
+        let kept = ascii_texts_only(&b);
+        assert_eq!(usize::from(u16::from_le_bytes([kept[8], kept[9]])), b.len() / len);
+        assert_eq!(kept.len(), b.len());
+
+        let mut big = b"II+\0\x08\0\0\0\x10\0\0\0\0\0\0\0".to_vec();
+        big.extend([1, 0, 0x0E, 0x01, 2, 0, 2, 0, 0, 0, 0xC3, 0xA9, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(ascii_texts_only(&big), big);
     }
 
     #[test]
