@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Sync and Paste switch HDR off
+- Sync Settings, Copy and Paste, and Paste Settings from Previous with the **Light** group now switch HDR off on
+  a photo when the photo the settings come from has HDR off. Before, the target took the Light sliders but stayed
+  an HDR edit, though Auto Sync already switched it off. Presets are unchanged: one made from a photo without HDR
+  leaves HDR as it is.
+
 ### A Global wheel in Color Grading
 - Color Grading has a fifth tab, **Global**, for the wheel that tints all tones at once, with its Hue, Saturation and
   Luminance. Its tint already showed on photos imported with one, but the panel had no way to see or change it. A dot on
