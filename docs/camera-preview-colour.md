@@ -365,7 +365,9 @@ previews made before version 3 of the Smart Preview format, LightCraft uses the 
 decoder facts only for non-ORF RAW photos recorded as sensor-derived. Such a file cannot show whether it holds
 sensor pixels or the embedded preview's, so when Reload from Disk, Recheck Preview-Only Raws or Relink promotes a
 preview-only photo with such a file to sensor decoding, a verified sensor Smart Preview is built from the original first. The
-promotion waits (and the photo stays as it is) if that build fails. For an unusable preview,
+promotion waits (and the photo stays as it is) if that build fails, or if the Smart Previews folder was
+changed meanwhile. Such a file is read only while the photo has no Smart Preview of its current identity, so a
+damaged replacement is never swapped for it. For an unusable preview,
 reconnect the original and choose **Build Smart Previews**. When the original is offline,
 the opening scan leaves the file in place and finishes so it need not scan the whole library on each open.
 

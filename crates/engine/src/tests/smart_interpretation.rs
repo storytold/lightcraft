@@ -654,6 +654,72 @@ fn relink_replaces_a_pre_facts_proxy_before_promoting_to_sensor() {
     assert_eq!(std::fs::read(&legacy).unwrap(), bytes);
 }
 
+/// Facts and framing stay valid; only decoding the JPEG fails.
+fn undecodable(path: &Path) {
+    let mut bytes = std::fs::read(path).unwrap();
+    let (_, end, head) = header(&bytes);
+    let tail = bytes.len() - head["tail"].as_u64().unwrap() as usize;
+    bytes[end + 3..tail - 2].fill(0);
+    std::fs::write(path, &bytes).unwrap();
+}
+
+#[test]
+fn promotion_replaces_an_undecodable_sensor_proxy_beside_a_pre_facts_proxy() {
+    let mut x = Lib::new("promote-undecodable", false);
+    let dir = x.smart_dir();
+    let legacy = old_path(&dir, &x.photo(), true);
+    let bytes = write_pre_facts_proxy(&legacy, Some(2));
+    let mut sensor = (*x.photo()).clone();
+    sensor.preview_only = None;
+    let current = crate::smart::sharded_file_path(&dir, &sensor);
+    write_proxy(&current, Some(&SourceInfo { raw: true, ..Default::default() }), false);
+    undecodable(&current);
+    assert!(crate::smart::load(&current).is_err());
+
+    x.s.execute("library.recheckPreviewOnly", &json!({"ids": [x.id.0], "all": true})).unwrap();
+    assert!(x.photo().develops_raw());
+    assert!(crate::smart::load(&current).unwrap().info.unwrap().raw, "the damaged sensor proxy is rebuilt before the promotion");
+    assert_eq!(std::fs::read(&legacy).unwrap(), bytes);
+}
+
+#[test]
+fn a_promoted_photo_never_falls_back_to_the_ambiguous_file_when_its_replacement_is_damaged() {
+    let mut x = Lib::new("promote-durable", false);
+    let dir = x.smart_dir();
+    let legacy = old_path(&dir, &x.photo(), true);
+    let bytes = write_pre_facts_proxy(&legacy, Some(2));
+    x.s.execute("library.recheckPreviewOnly", &json!({"ids": [x.id.0], "all": true})).unwrap();
+    let current = crate::smart::sharded_file_path(&dir, &x.photo());
+    assert!(crate::smart::load(&current).is_ok());
+    std::fs::remove_file(&x.file).unwrap();
+    assert!(x.offline_source().unwrap().info.unwrap().raw);
+
+    undecodable(&current);
+    assert!(x.offline_source().is_err(), "preview pixels must not be read as sensor data");
+    assert!(!x.status());
+    assert_eq!(std::fs::read(&legacy).unwrap(), bytes);
+}
+
+#[test]
+fn a_folder_change_fences_off_a_promotion_that_was_already_prepared() {
+    let mut x = Lib::new("promote-folder-change", false);
+    let dir = x.smart_dir();
+    let legacy = old_path(&dir, &x.photo(), true);
+    write_pre_facts_proxy(&legacy, Some(2));
+    let probe = crate::cmd::recheck::file_probe(&x.s).unwrap();
+    let listed = crate::cmd::recheck::stale(&mut x.s, true);
+    let job = crate::cmd::recheck::probe_job(&mut x.s, probe, listed);
+
+    let elsewhere = x.dir.join("elsewhere");
+    x.s.execute("library.smartPreviewsLocation", &json!({"path": elsewhere.to_string_lossy(), "existing": "discard"})).unwrap();
+    let checked = job();
+    assert_eq!(checked.deferred.len(), 1, "{:?}", checked.deferred);
+    let mut sensor = (*x.photo()).clone();
+    sensor.preview_only = None;
+    assert!(!crate::smart::sharded_file_path(&dir, &sensor).exists(), "nothing is written into the retired folder");
+    assert!(!crate::smart::sharded_file_path(&elsewhere, &sensor).exists());
+}
+
 #[test]
 fn promotion_builds_nothing_without_a_pre_facts_proxy() {
     for command in ["library.recheckPreviewOnly", "photo.reload"] {

@@ -57,9 +57,22 @@ pub struct PreviewPath {
     previous: Option<PathBuf>,
     raw: Option<bool>,
     orf: bool,
-    /// Whether a content-only proxy without decoder facts may stand in for this raw's catalog
-    /// interpretation. Off while a promotion to sensor decoding replaces such a proxy.
-    trust_pre_facts: bool,
+    pre_facts: PreFacts,
+}
+
+/// When a content-only proxy without decoder facts may stand in for a non-ORF sensor RAW's
+/// catalog interpretation. Such a file may hold the embedded preview's pixels, which only a photo
+/// that was always developed from its sensor data can safely read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreFacts {
+    /// Only while no proxy of the photo's current identity exists. A promotion from preview-only
+    /// replaces the old file with one, so a damaged replacement never sends the photo back to the
+    /// ambiguous pixels.
+    Alone,
+    /// Whether such a file would be read beside a current proxy: a promotion looks for it this way.
+    Always,
+    /// Never: the promotion's own replacement reads only proxies that state their interpretation.
+    Never,
 }
 
 impl PreviewPath {
@@ -70,14 +83,22 @@ impl PreviewPath {
             shard(dir, &format!("{:032x}.lcsp", h.0))
         });
         let orf = p.format.eq_ignore_ascii_case("ORF");
-        Self { dir: dir.to_path_buf(), current: sharded_file_path(dir, p), previous, raw, orf, trust_pre_facts: true }
+        Self { dir: dir.to_path_buf(), current: sharded_file_path(dir, p), previous, raw, orf, pre_facts: PreFacts::Alone }
     }
 
     /// A promotion from preview-only to sensor decoding cannot tell which pixels an old facts-less
     /// proxy holds: this identity then reads only proxies that state their interpretation.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn without_pre_facts_proxies(mut self) -> Self {
-        self.trust_pre_facts = false;
+        self.pre_facts = PreFacts::Never;
+        self
+    }
+
+    /// The identity as a promotion finds what an offline load could read before it replaces anything:
+    /// an old facts-less proxy counts even beside a damaged proxy of the current identity.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn with_pre_facts_beside_current(mut self) -> Self {
+        self.pre_facts = PreFacts::Always;
         self
     }
 
@@ -87,9 +108,34 @@ impl PreviewPath {
     }
 
     /// Raw facts do not identify an old ORF writer; only this decoder's sensor identity is trusted.
+    /// A facts-less content-only proxy is used only while no file of the current identity exists
+    /// ([`PreFacts::Alone`]), which this checks on disk: call it from a worker.
     pub(crate) fn load_candidates(&self) -> impl Iterator<Item = (PathBuf, Compatibility)> + '_ {
-        self.paths(!self.legacy_sensor_orf()).into_iter().map(|path| {
-            let compatibility = if self.is_legacy(&path) { self.legacy_compatibility(self.raw) } else { Compatibility::strict(self.raw) };
+        self.load_candidates_with(|| {
+            let name = self.current.file_name().map(|name| self.dir.join(name));
+            std::iter::once(&self.current).chain(name.as_ref()).any(|path| path.exists())
+        })
+    }
+
+    /// [`Self::load_candidates`] for status that must not touch the file system. It assumes no
+    /// current file exists; the loading worker applies the real rule.
+    pub(crate) fn load_candidates_unchecked(&self) -> impl Iterator<Item = (PathBuf, Compatibility)> + '_ {
+        self.load_candidates_with(|| false)
+    }
+
+    fn load_candidates_with<'a>(&'a self, current_exists: impl FnOnce() -> bool + 'a) -> impl Iterator<Item = (PathBuf, Compatibility)> + 'a {
+        let current_exists = std::cell::LazyCell::new(current_exists);
+        self.paths(!self.legacy_sensor_orf()).into_iter().map(move |path| {
+            let compatibility = if self.is_legacy(&path) {
+                let trusted = match self.pre_facts {
+                    PreFacts::Alone => !*current_exists,
+                    PreFacts::Always => true,
+                    PreFacts::Never => false,
+                };
+                self.legacy_compatibility(self.raw, trusted)
+            } else {
+                Compatibility::strict(self.raw)
+            };
             (path, compatibility)
         })
     }
@@ -102,8 +148,8 @@ impl PreviewPath {
         self.raw == Some(true) && self.orf
     }
 
-    fn legacy_compatibility(&self, raw: Option<bool>) -> Compatibility {
-        if raw == Some(true) && !self.orf && self.trust_pre_facts { Compatibility::LegacySensorRaw } else { Compatibility::strict(raw) }
+    fn legacy_compatibility(&self, raw: Option<bool>, trusted: bool) -> Compatibility {
+        if raw == Some(true) && !self.orf && trusted { Compatibility::LegacySensorRaw } else { Compatibility::strict(raw) }
     }
 
     fn paths(&self, legacy: bool) -> Vec<PathBuf> {
@@ -128,7 +174,10 @@ impl PreviewPath {
     /// without usable facts are still candidates for repair or explicit discard.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn belongs_to_other_interpretation(&self, path: &Path) -> bool {
-        self.is_legacy(path) && self.raw.is_some_and(|raw| compatible_facts(path, self.legacy_compatibility(Some(!raw))) == Some(true))
+        self.is_legacy(path)
+            && self
+                .raw
+                .is_some_and(|raw| compatible_facts(path, self.legacy_compatibility(Some(!raw), self.pre_facts != PreFacts::Never)) == Some(true))
     }
 
     /// Retention and repair need to find any remaining file, even when its pixels cannot be used.

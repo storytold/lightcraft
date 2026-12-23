@@ -115,7 +115,7 @@ impl Availability {
 
     pub fn exists(&self, dir: &Path, photo: &Photo) -> bool {
         super::PreviewPath::new(dir, photo)
-            .load_candidates()
+            .load_candidates_unchecked()
             .any(|(path, compatibility)| self.cache_for(compatibility).exists(&path.to_string_lossy()) == Some(true))
     }
 
@@ -131,7 +131,7 @@ impl Availability {
     #[cfg(test)]
     pub(crate) fn checked_missing(&self, dir: &Path, photo: &Photo) -> bool {
         super::PreviewPath::new(dir, photo)
-            .load_candidates()
+            .load_candidates_unchecked()
             .all(|(path, compatibility)| self.cache_for(compatibility).is_gone(&path.to_string_lossy()))
     }
 }

@@ -1326,6 +1326,8 @@ pub(super) fn promotion_upgrade(
         None => s.media.origin_ref_of(&photo, max_edge),
     };
     let availability = s.media.smart_availability.clone();
+    let folder = s.media.smart_folder_epoch.clone();
+    let seen = folder.load(Ordering::SeqCst);
     Some(move |info: &crate::media::ProbeInfo| {
         if info.preview_only.is_some() || info.format.eq_ignore_ascii_case("ORF") != orf || info.kind != lightcraft_catalog::MediaKind::Raw {
             return Ok(());
@@ -1342,15 +1344,17 @@ pub(super) fn promotion_upgrade(
         // The ORF's usable preview proxy is migrated. For another RAW, whatever the sensor identity
         // would read offline today is checked; an old facts-less file is then rebuilt, not trusted.
         let before: &lightcraft_catalog::Photo = if orf { &photo } else { &sensor };
-        let previous = crate::smart::PreviewPath::new(&dir, before);
+        let previous = crate::smart::PreviewPath::new(&dir, before).with_pre_facts_beside_current();
         let path = crate::smart::PreviewPath::new(&dir, &sensor).without_pre_facts_proxies();
-        // A sensor proxy that states its interpretation is already usable offline. Refreshing a
-        // stale one is Build's business, not a reason to refuse a promotion.
-        if !orf && path.has_candidate() {
+        // A sensor proxy that states its interpretation and decodes is already usable offline.
+        // Refreshing a stale one is Build's business, not a reason to refuse a promotion.
+        if !orf && path.load().is_ok() {
             return Ok(());
         }
+        // The folder can change while this worker decodes; the check runs under the write lock.
+        let unchanged = || folder.load(Ordering::SeqCst) == seen;
         let job = SmartJob { refresh_only: false, id, path, source: Some(source), ages: Ages::of(&sensor), availability };
-        let counts = smart_jobs(&dir, None, vec![job], None, Some((&previous, info)));
+        let counts = smart_jobs(&dir, None, vec![job], None, Some((&previous, info, &unchanged)));
         counts.failed.into_iter().next().map_or(Ok(()), |(_, reason)| Err(reason))
     })
 }
@@ -1361,7 +1365,7 @@ fn smart_jobs(
     discard: Option<&std::sync::Mutex<DiscardRetention>>,
     jobs: Vec<SmartJob>,
     state: Option<(&PreviewBuild, &TaskGuard)>,
-    upgrade: Option<(&crate::smart::PreviewPath, &crate::media::ProbeInfo)>,
+    upgrade: Option<(&crate::smart::PreviewPath, &crate::media::ProbeInfo, &dyn Fn() -> bool)>,
 ) -> SmartCounts {
     let mut n = SmartCounts::default();
     for SmartJob { id, path, source, ages, availability, refresh_only } in jobs {
@@ -1369,9 +1373,16 @@ fn smart_jobs(
             break;
         }
         let _one = SMART_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A folder change migrates under this lock: a write into the folder it retired would be left behind.
+        if let Some((.., unchanged)) = upgrade
+            && !unchanged()
+        {
+            n.fail(id, "The Smart Previews folder changed; recheck the photo.".into(), state);
+            continue;
+        }
         let candidates = path.candidates();
         // Only migrate a usable old preview. A discard may have run since the probe.
-        if let Some((old, _)) = upgrade
+        if let Some((old, ..)) = upgrade
             && old.load().is_err()
         {
             if old.load_candidates().any(|(path, _)| crate::read_file::open_regular(&path).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)) {
@@ -1455,7 +1466,7 @@ fn smart_jobs(
                 // and synced (issue #134): built so the photo can be edited while its original
                 // is offline, when it is the only copy — the sync is small next to the decode
                 let original = source.ok_or_else(|| "original unavailable; reconnect it and use Build Smart Previews".to_string()).and_then(|s| {
-                    let Some((_, info)) = upgrade else { return s.load_source() };
+                    let Some((_, info, _)) = upgrade else { return s.load_source() };
                     let (crate::media::SourceRef::File { path, .. }, Some(hash)) = (&s, info.content_hash.as_deref()) else {
                         return Err("cannot verify the probed original; recheck the photo".into());
                     };
@@ -1768,7 +1779,14 @@ fn smart_location(s: &mut Session, p: &Value) -> Result<Value> {
     let Some(existing) = existing else {
         return Err(bad(C, format!("{held} smart preview(s) are in {}: pass existing = move, leave or discard", current.display())));
     };
-    let (moved, failed) = crate::smart::migrate(&current, &new_dir, existing);
+    // Writers take this lock for each proxy and check that the folder is unchanged under it, so none
+    // can write into the folder retired here after the files have been moved or removed.
+    let (moved, failed) = {
+        let _one = SMART_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let handled = crate::smart::migrate(&current, &new_dir, existing);
+        s.media.smart_folder_epoch.fetch_add(1, Ordering::SeqCst);
+        handled
+    };
     s.smart_previews_dir = custom;
     s.media.smart_dir = Some(new_dir);
     s.save_prefs()?;
