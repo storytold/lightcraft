@@ -2800,6 +2800,69 @@ fn cubes_with_the_same_table_imported_one_by_one_keep_their_own_profiles() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Two files with distinct titles and the same table, imported one by one into the default Imported group and neither
+/// renamed, are two profiles with a copy each, and each file imported again is its own one.
+#[test]
+fn cubes_with_the_same_table_and_distinct_titles_imported_separately_stay_two_profiles() {
+    let dir = temp_dir("cubeseparate");
+    let lib = dir.join("lib");
+    let files = ["Warm", "Sunny"].map(|title| {
+        let f = dir.join(format!("{title}.cube"));
+        std::fs::write(&f, format!("TITLE \"{title}\"\n{SAME_TABLE}")).unwrap();
+        f
+    });
+    let import = |s: &mut Session, i: usize| s.execute("profile.import", &json!({"paths": [files[i].to_string_lossy()]})).unwrap();
+    let copies = || {
+        std::fs::read_dir(lib.join("Profiles"))
+            .unwrap()
+            .filter(|e| e.as_ref().is_ok_and(|e| e.path().extension().is_some_and(|x| x == "cube")))
+            .count()
+    };
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let warm = import(&mut s, 0);
+    let sunny = import(&mut s, 1);
+    assert_ne!(sunny["imported"][0]["existing"], true, "{sunny}");
+    let ids = [&warm, &sunny].map(|r| r["imported"][0]["id"].as_str().unwrap().to_string());
+    assert_ne!(ids[0], ids[1], "another title is another profile");
+    assert_eq!(s.profile_info(&ids[0]), Some(("Warm", "Imported")));
+    assert_eq!(s.profile_info(&ids[1]), Some(("Sunny", "Imported")));
+    assert_eq!((s.lut_profiles.len(), copies()), (2, 2), "{:?}", s.lut_profiles);
+    for i in [1, 0] {
+        let again = import(&mut s, i);
+        assert_eq!(again["imported"][0]["id"], ids[i].as_str(), "{again}");
+        assert_eq!(again["imported"][0]["existing"], true, "{again}");
+    }
+    assert_eq!((s.lut_profiles.len(), copies()), (2, 2), "{:?}", s.lut_profiles);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Of two files with distinct titles and the same table in the Imported group, the one renamed since, imported again, is
+/// the profile there is, with the name the user gave it, and the other file stays its own profile.
+#[test]
+fn renamed_cube_imported_again_beside_a_twin_is_the_profile_there_is() {
+    let dir = temp_dir("cuberenamedtwin");
+    let lib = dir.join("lib");
+    let files = ["Warm", "Sunny"].map(|title| {
+        let f = dir.join(format!("{title}.cube"));
+        std::fs::write(&f, format!("TITLE \"{title}\"\n{SAME_TABLE}")).unwrap();
+        f
+    });
+    let import = |s: &mut Session, i: usize| s.execute("profile.import", &json!({"paths": [files[i].to_string_lossy()]})).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let ids = [0, 1].map(|i| import(&mut s, i)["imported"][0]["id"].as_str().unwrap().to_string());
+    s.execute("profile.renameImported", &json!({"id": ids[0], "name": "Mine"})).unwrap();
+    let again = import(&mut s, 0);
+    assert_eq!(again["imported"][0]["id"], ids[0].as_str(), "the profile there is: {again}");
+    assert_eq!(again["imported"][0]["existing"], true, "{again}");
+    assert_eq!(s.profile_info(&ids[0]), Some(("Mine", "Imported")), "the name the user gave it stays");
+    let twin = import(&mut s, 1);
+    assert_eq!(twin["imported"][0]["id"], ids[1].as_str(), "{twin}");
+    assert_eq!(s.lut_profiles.len(), 2, "{:?}", s.lut_profiles);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Two packs' LUTs with the same table, one moved to the other's group and the other renamed: importing both again finds
 /// each file its own profile, in either order.
 #[test]
