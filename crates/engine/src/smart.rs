@@ -305,7 +305,9 @@ fn compatible_facts(path: &Path, compatibility: Compatibility) -> Option<bool> {
         Some(t) => t.as_u64()?,
     };
     if tail == 0 {
-        return Some(compatibility.accepts(&header, None));
+        // A catalog fallback stands in for facts only on a complete file: a cut-off legacy
+        // proxy is damage, not pixels worth keeping for Undo.
+        return Some(compatibility.accepts(&header, None) && (compatibility != Compatibility::LegacySensorRaw || is_valid(path)));
     }
     let start = file_len.checked_sub(tail)?;
     if tail < 4 || start <= (MAGIC.len() + nl + 3) as u64 {

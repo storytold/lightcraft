@@ -583,6 +583,22 @@ fn discard_leaves_a_legacy_sensor_for_offline_undo() {
 }
 
 #[test]
+fn discard_removes_a_cut_off_pre_facts_proxy_instead_of_keeping_it_for_undo() {
+    for cut in [false, true] {
+        let mut x = Lib::new(&format!("discard-cut-{cut}"), false);
+        let path = old_path(&x.smart_dir(), &x.photo(), true);
+        let mut bytes = write_pre_facts_proxy(&path, Some(2));
+        if cut {
+            bytes.truncate(bytes.len() - 8);
+            std::fs::write(&path, &bytes).unwrap();
+        }
+        std::fs::remove_file(&x.file).unwrap();
+        x.s.execute("library.smartPreviews", &json!({"id": x.id.0, "discard": true})).unwrap();
+        assert_eq!(path.exists(), !cut, "a complete legacy proxy stays for Undo; a cut-off one is damage");
+    }
+}
+
+#[test]
 fn identical_relative_white_balance_does_not_share_rendered_previews() {
     let mut x = Lib::new("render-key", true);
     let mut p = (*x.photo()).clone();
