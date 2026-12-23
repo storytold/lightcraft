@@ -7,6 +7,12 @@
   already there, now adds it as a copy ending in " (2)", " (3)"… like any other. Before, the import was refused
   with "too many templates named …". The copy's name is shortened to at most 64 characters, number included.
 
+### Rotated JPEG XL photos get the right size
+- A JPEG XL photo stored turned a quarter (a portrait saved sideways, say) was catalogued with its width and height
+  swapped, though it showed upright: the size read as landscape and a smart album on aspect ratio filed it on the
+  wrong side. New imports get the upright size. A photo imported before keeps the old size until its file
+  is read again (Reload from Disk).
+
 ### Drag over the photo to pick a range of colours
 - With a Color Range mask's eyedropper, drag a rectangle over the photo to pick the colours under it, up to eight at
   a time. A click still picks one colour, ⇧ adds to the samples (a ⇧-drag leaves out colours already picked), and Esc
