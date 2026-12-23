@@ -1740,6 +1740,70 @@ fn edit_in_reports_an_editor_that_wont_open_without_failing() {
     h.settle(SETTLE);
 }
 
+/// Issue #6116: one photo got its copy and the next failed. The copy made is opened, and the toast is an error that
+/// says why a photo got none, instead of nothing opening.
+#[test]
+fn edit_in_opens_the_copies_made_and_says_which_photos_got_none() {
+    let dir = std::env::temp_dir().join(format!("lc-ui-ext-partial-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let img = lightcraft_raster::Rgba8 { width: 32, height: 24, data: vec![[90, 120, 150, 255]; 32 * 24] };
+    let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+    std::fs::write(dir.join("a.png"), png).unwrap();
+    let opened: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let o = opened.clone();
+    let services = Services {
+        png: None,
+        open_with: Some(Box::new(move |path: &str, _: &str| {
+            o.lock().unwrap().push(path.to_string());
+            Ok(())
+        })),
+        ..Default::default()
+    };
+    let store = super::unsaved::Flaky::default();
+    let mut session = lightcraft_engine::Session::new().with_fs();
+    let stores = lightcraft_engine::library::LibraryStores {
+        dir: "flaky".into(),
+        catalog: Box::new(store.clone()),
+        files: Box::new(lightcraft_catalog::MemStore::new()),
+        on_disk: false,
+    };
+    session.open_library_in(stores, true).unwrap();
+    let app = LightcraftApp::new(session, services);
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    h.app.ui.settings.external_editor = "PhotoCraft".into();
+    let demo = h.app.session.catalog.photos().next().expect("a demo photo").id.0;
+    exec(&mut h, "library.import", json!({"paths": [dir.join("a.png").to_string_lossy()]}));
+    let file = h.app.session.catalog.photos().find(|p| p.file_name == "a.png").expect("imported").id.0;
+    // no `dir`: the demo photo has no folder for its copy
+    let r = exec(&mut h, "photo.editInExternal", json!({"ids": [file, demo]}));
+    let why = r["notMade"][0]["error"].as_str().expect("the photo without a copy says why").to_string();
+    let calls = opened.lock().unwrap().clone();
+    assert!(calls.len() == 1 && std::path::Path::new(&calls[0]).exists(), "the copy made is opened: {calls:?}");
+    let (text, until, _) = h.app.ui.toast.clone().expect("a toast");
+    assert!(text.contains(&why), "{text}");
+    assert!(until - h.app.tick_now() > crate::TOAST_SECONDS, "an error toast: it stays to be read ({})", until - h.app.tick_now());
+
+    // the library can't be saved either: the new copy is still opened, and the toast says both
+    store.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    let r = exec(&mut h, "photo.editInExternal", json!({"ids": [file, demo], "bitDepth": 8}));
+    let calls = opened.lock().unwrap().clone();
+    assert!(calls.len() == 2 && calls[1] != calls[0] && std::path::Path::new(&calls[1]).exists(), "{calls:?}");
+    let (why, unsaved) = (r["notMade"][0]["error"].as_str().unwrap(), r["notSaved"].as_str().expect("the save's error"));
+    let (text, until, _) = h.app.ui.toast.clone().expect("a toast");
+    assert!(text.contains(why) && text.contains(unsaved), "{text}");
+    // saving works again: the save's part goes, and why photos got no copy stays as long as it would have
+    store.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+    exec(&mut h, "library.info", json!({}));
+    h.step();
+    h.step();
+    let (after, still, _) = h.app.ui.toast.clone().expect("a toast");
+    assert!(after.contains(why) && !after.contains(unsaved), "{after}");
+    assert_eq!(still, until, "{after}");
+    let _ = std::fs::remove_dir_all(&dir);
+    h.settle(SETTLE);
+}
+
 /// Edit in PhotoCraft: a PSD copy (what PhotoCraft saves back to), handed to "PhotoCraft" for
 /// the host to find; when the host can't find it, no copy is made.
 #[test]

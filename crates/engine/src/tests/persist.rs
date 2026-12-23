@@ -1,5 +1,6 @@
 //! A failed save is an error, not a silent success: a command whose journal append fails returns
 //! [`EngineError::NotSaved`], its change stays applied and queued, and the next save writes it.
+//! (Edit In says so in its result instead, as `notSaved` beside the copies it made.)
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -124,6 +125,37 @@ fn failed_append_fails_the_command_and_is_retried() {
     assert_eq!(s2.catalog.to_snapshot(), expect);
     let p = s2.catalog.photo(id).unwrap();
     assert_eq!((p.rating, p.flag), (4, Flag::Pick));
+}
+
+/// Edit In on a full disk: one photo got its copy, the next failed, and then the catalog could not be saved either
+/// (#6116). The copy made and the photo without one are still told, with the save's error; the change stays queued.
+#[test]
+fn an_edit_copy_is_told_even_when_the_catalog_cannot_be_saved() {
+    let dir = super::TestDir::new("edit-copy-unsaved");
+    let src = dir.join("a.png");
+    super::import_move::write_png(&src, 7);
+    let store = Flaky::default();
+    let mut s = open(&store, true).with_fs();
+    let demo = s.catalog.photos().next().unwrap().id.0;
+    let imported = s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let file = imported["imported"][0].as_u64().unwrap();
+    store.set_failing(true);
+
+    // (a demo photo has no folder for its copy)
+    let r = s.execute("photo.editExternal", &json!({"ids": [file, demo]})).expect("the copy is told");
+    assert!(std::path::Path::new(r["copies"][0]["path"].as_str().unwrap()).is_file(), "{r}");
+    assert_eq!(r["notMade"][0]["id"], demo, "{r}");
+    assert!(r["notSaved"].as_str().is_some_and(|e| e.contains("disk full")), "{r}");
+    assert!(s.unsaved().is_some(), "queued");
+    let copy = lightcraft_catalog::PhotoId(r["id"].as_u64().unwrap());
+    // the next command's failed save is its error as ever
+    assert!(matches!(s.execute("photo.rate", &json!({"rating": 4})), Err(EngineError::NotSaved(_))));
+
+    store.set_failing(false);
+    s.execute("library.info", &json!({})).unwrap();
+    assert_eq!(s.unsaved(), None);
+    drop(s); // no close: like a crash
+    assert!(open(&store, true).catalog.photo(copy).is_some());
 }
 
 #[test]

@@ -1473,7 +1473,7 @@ fn hidden_grading_keeps_the_completed_textures_geometry_identity() {
     settings.crop.geometry.rect = lightcraft_geom::Rect::new(0.1, 0.2, 0.8, 0.7);
     app.session.catalog.apply(Op::SetDevelop { id: PhotoId(1), settings: Arc::new(settings.clone()), label: "grade".into(), edited: None }).unwrap();
     let expected = geometry_look(&settings);
-    let job = app.session.loupe_job(PhotoId(1), 8, 8, true).unwrap().with_hidden_grading([true, false, false]);
+    let job = app.session.loupe_job(PhotoId(1), 8, 8, true).unwrap().with_hidden_grading([true, false, false, false]);
     assert_ne!(job.settings.hash64(), settings.hash64(), "the view really hides a nonzero wheel");
     app.renderer.request(Slot::Main, job, 100);
     let (slot, job) = take_job(&work);

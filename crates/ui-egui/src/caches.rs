@@ -8,6 +8,27 @@ pub struct LibraryCounts {
     pub deleted: usize,
 }
 
+/// How often every library photo's file is checked for the Missing Photos count (each one once,
+/// after whatever the panels ask: a library on a share is not checked over and over).
+pub(crate) const SWEEP_SECONDS: f64 = 300.0;
+
+/// How long after a check of every file that could not be started (no thread for it) it is tried
+/// again: not on every frame, and without waiting for the next round.
+const RETRY_SECONDS: f64 = 10.0;
+
+/// The most photos a frame gathers for a check of every file.
+const FILE_LIST_STEP: usize = 1_024;
+
+/// The photos gathered so far for a check of every file ([`Caches::check_files`]): taken in steps,
+/// so no frame looks at every photo or copies the catalog.
+pub(crate) struct FileList {
+    /// The sweep they are for ([`lightcraft_engine::availability::Availability::restart_sweeps`]).
+    epoch: u64,
+    /// Where the walk over the library stopped.
+    after: Option<lightcraft_catalog::PhotoId>,
+    photos: Vec<std::sync::Arc<lightcraft_catalog::Photo>>,
+}
+
 /// The albums' counts as the sidebar shows them ([`Caches::album_counts`]).
 pub(crate) struct AlbumCounts {
     /// The library they are of ([`lightcraft_engine::Session::library_generation`]).
@@ -446,6 +467,28 @@ pub(crate) fn still_right(cat: &lightcraft_catalog::Catalog, revision: u64, read
     revision == cat.revision || cat.aspects_since(revision).is_some_and(|changed| !changed.any_of(reads))
 }
 
+/// Runs `list` on a thread of its own (named for the library's files) with `flag` set for as long as it runs. The flag
+/// is cleared however the thread ends, a panic included, and when no thread could be started.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn run_listing(flag: &std::sync::Arc<std::sync::atomic::AtomicBool>, list: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+    struct Done(std::sync::Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for Done {
+        fn drop(&mut self) {
+            self.0.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+    flag.store(true, std::sync::atomic::Ordering::Release);
+    let done = Done(flag.clone());
+    // (a thread that did not start drops the closure, and with it the guard)
+    std::thread::Builder::new()
+        .name("lc-library-files".into())
+        .spawn(move || {
+            let _done = done;
+            list();
+        })
+        .map(drop)
+}
+
 /// What the tallies below read of a photo, besides whether it is in the library.
 const READS_FILE: lightcraft_catalog::Aspects = lightcraft_catalog::Aspects::PRESENCE.with(lightcraft_catalog::Aspects::FILE);
 
@@ -656,6 +699,114 @@ impl Caches {
         }
         self.counts = Some((cat.revision, c));
         c
+    }
+    /// Missing Photos' count: the library photos whose file the background checks found gone
+    /// (see [`crate::missing_count::MissingCount`]). The files of photos that came in or moved are asked
+    /// about at once; every file is handed to the checks when the sidebar first shows the library and
+    /// every [`SWEEP_SECONDS`] (see [`Caches::check_files`]), and again when changes to the library
+    /// couldn't be followed photo by photo; never once per edit.
+    pub fn missing_count(&mut self, cat: &lightcraft_catalog::Catalog, library: u64, files: &lightcraft_engine::availability::Availability) -> usize {
+        let (n, lost) = self.missing.update(cat, library, files);
+        // photos changed while nobody followed them: a check of every file covers them, unless
+        // the last one started after them
+        self.files_unchecked |= lost && self.files_swept.is_none_or(|(of, revision, _)| of != library || revision < cat.revision);
+        n
+    }
+    /// Whether the Missing Photos count is walking over the photos in steps (the panel asks for the next frame).
+    pub fn missing_walking(&self) -> bool {
+        self.missing.walking()
+    }
+    /// Drop the check of a library that is no longer the open one: what is left of its sweep is not
+    /// what to check now, and a list of its files being made must not start a sweep (the new
+    /// library's check is due at once). The app calls this on every frame, so it happens with the
+    /// sidebar hidden too.
+    pub(crate) fn drop_other_library_check(&mut self, library: u64, files: &lightcraft_engine::availability::Availability) {
+        if self.files_swept.is_some_and(|(of, _, _)| of != library) {
+            files.restart_sweeps();
+            self.files_gathering = None;
+            self.files_listing = std::sync::Arc::default();
+            self.files_swept = None;
+        }
+    }
+    /// Hand every library photo's file to the background checks (one at a time, after what is
+    /// asked) when the library is new here, files came in that no check was asked for,
+    /// [`SWEEP_SECONDS`] passed since the last check ended, or [`RETRY_SECONDS`] since one that
+    /// could not be started ([`Caches::check_failed`]); `now` is egui's time. The sidebar calls
+    /// this, so checks start only while it is drawn. The photos are gathered a step at a time (the
+    /// first here, the rest by [`Caches::step_file_list`]) and the list of their files is made on
+    /// a worker thread. Returns whether a check is going on: the caller keeps asking for frames
+    /// then, because the time the last one ended is the time of the last frame that saw it going on.
+    pub fn check_files(
+        &mut self,
+        cat: &lightcraft_catalog::Catalog,
+        library: u64,
+        files: &lightcraft_engine::availability::Availability,
+        now: f64,
+    ) -> bool {
+        self.drop_other_library_check(library, files);
+        let checking = files.sweeping() > 0 || self.listing_files();
+        if checking {
+            // (the next one is due a while after this one ends, however long it takes)
+            if let Some((_, _, at)) = self.files_swept.as_mut() {
+                *at = now;
+            }
+        }
+        let wait = if self.check_failed() { RETRY_SECONDS } else { SWEEP_SECONDS };
+        let due = self.files_unchecked || self.files_swept.is_none_or(|(_, _, at)| now - at >= wait);
+        if !due || !files.is_background() || checking {
+            return checking;
+        }
+        self.files_swept = Some((library, cat.revision, now));
+        self.files_unchecked = false;
+        self.files_taken = std::sync::Arc::default();
+        self.files_gathering = Some(FileList { epoch: files.restart_sweeps(), after: None, photos: Vec::new() });
+        self.step_file_list(cat, files);
+        true
+    }
+    /// Gather the next step of photos for a check of every file, and hand the list of their files
+    /// to the checks once all are gathered. The app calls this on every frame, so a check that has
+    /// started goes on with the sidebar hidden too. Returns whether photos are left to gather (the
+    /// caller asks for the next frame).
+    pub(crate) fn step_file_list(&mut self, cat: &lightcraft_catalog::Catalog, files: &lightcraft_engine::availability::Availability) -> bool {
+        let Some(mut list) = self.files_gathering.take() else { return false };
+        let before = list.photos.len();
+        list.photos.extend(cat.photos_after(list.after).take(FILE_LIST_STEP).cloned());
+        if list.photos.len() - before == FILE_LIST_STEP {
+            list.after = list.photos.last().map(|p| p.id);
+            self.files_gathering = Some(list);
+            return true;
+        }
+        let (FileList { epoch, photos, .. }, files) = (list, files.clone());
+        let taken = self.files_taken.clone();
+        let sweep = move || {
+            if files.sweep_in(epoch, photos.iter().filter_map(|p| p.library_file().map(str::to_string)).collect()) {
+                taken.store(true, std::sync::atomic::Ordering::Release);
+            }
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Err(e) = run_listing(&self.files_listing, sweep) {
+            // the list was not taken, so the check is due again soon
+            log::warn!("missing photos: no thread to list the library's files: {e}");
+        }
+        // (no threads there; the checks never run in the background, so none is started here)
+        #[cfg(target_arch = "wasm32")]
+        sweep();
+        false
+    }
+    /// Whether the check of every file last started never reached the checks (no thread to list
+    /// the files or to check them): it is due again, and nothing of it is done.
+    pub(crate) fn check_failed(&self) -> bool {
+        // (the list first: its thread says the list was taken before it says it is done)
+        self.files_swept.is_some() && !self.listing_files() && !self.files_taken.load(std::sync::atomic::Ordering::Acquire)
+    }
+    /// Whether photos are still being gathered for a check of every file.
+    pub(crate) fn gathering_files(&self) -> bool {
+        self.files_gathering.is_some()
+    }
+    /// Whether the list of every file is being made for the checks: its photos gathered, or their
+    /// files listed.
+    pub(crate) fn listing_files(&self) -> bool {
+        self.gathering_files() || self.files_listing.load(std::sync::atomic::Ordering::Acquire)
     }
     /// Everyone named on a face in the library (for completing a name as it is typed).
     pub fn person_names(&mut self, cat: &lightcraft_catalog::Catalog) -> std::sync::Arc<Vec<String>> {

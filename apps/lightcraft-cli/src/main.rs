@@ -85,7 +85,8 @@ USAGE:
         --script FILE|-   JSON-lines control-protocol requests (docs/control-protocol.md), one
                           per line: {\"method\": \"ui.set\", \"params\": {\"view\": \"detail\"}}.
                           Replies go to stdout. `ui.screenshot` without a path writes -o (then
-                          OUT-2.png, OUT-3.png…); `ui.settle {timeoutMs?}` waits for renders.
+                          OUT-2.png, OUT-3.png…); `ui.settle {timeoutMs?}` waits for renders and
+                          the background checks of the library's files.
                           A failed request (\"ok\": false) does not stop the script, but the exit
                           status is non-zero when any request failed.
         -o, --output OUT  PNG path (a final screenshot is written here if the script took none)
@@ -738,7 +739,13 @@ fn run(args: &[String]) -> Result<(), String> {
     for s in &steps {
         let t = std::time::Instant::now();
         let line = match run_step(backend.as_mut(), s) {
-            Ok(r) => json!({"command": s.id, "ok": true, "result": r, "ms": (t.elapsed().as_secs_f64() * 1e4).round() / 10.0}),
+            Ok(r) => {
+                // the copies are told, and the run still fails: the library isn't saved
+                if lightcraft_mcp::copies_not_saved(&r) {
+                    failed += 1;
+                }
+                json!({"command": s.id, "ok": true, "result": r, "ms": (t.elapsed().as_secs_f64() * 1e4).round() / 10.0})
+            }
             Err(e) => {
                 failed += 1;
                 json!({"command": s.id, "ok": false, "error": e})
@@ -1038,7 +1045,7 @@ fn snapshot(args: &[String]) -> Result<(), String> {
                 }
                 Some("ui.settle") => {
                     let ms = params.get("timeoutMs").and_then(Value::as_u64).unwrap_or(20_000);
-                    json!({"ok": true, "result": {"settled": h.settle(Duration::from_millis(ms))}})
+                    json!({"ok": true, "result": {"settled": h.settle_with_file_checks(Duration::from_millis(ms))}})
                 }
                 Some(method @ "ui.screenshot") => {
                     if params.get("path").and_then(Value::as_str).is_none() {
@@ -1064,7 +1071,7 @@ fn snapshot(args: &[String]) -> Result<(), String> {
                 }
                 Some(method) => h.request(method, params, timeout),
             };
-            if reply["ok"] != true {
+            if reply["ok"] != true || lightcraft_mcp::copies_not_saved(&reply["result"]) {
                 failed += 1;
             }
             if let Some(o) = reply.as_object_mut() {
