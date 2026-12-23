@@ -531,8 +531,11 @@ fn slideshow_control_bar_icons_and_focus_read_in_every_theme() {
         let end_glyph = glyph_stroke_in(&frames.shapes, end_rect, "slideshowEnd");
 
         // Pass 2: pointer hover on slideshowNext.
-        frames.frame(vec![Event::PointerMoved(next_rect.center())], &mut draw);
-        frames.frame(vec![Event::PointerMoved(next_rect.center())], &mut draw);
+        // Each frame advances the clock by 0.02 s and the SDK animates hover over 80 ms, so six
+        // frames (120 ms) let the plate settle before it is read.
+        for _ in 0..6 {
+            frames.frame(vec![Event::PointerMoved(next_rect.center())], &mut draw);
+        }
         let mut hover_rects = vec![];
         for clipped in &frames.shapes {
             rect_shapes(&clipped.shape, &mut hover_rects);
