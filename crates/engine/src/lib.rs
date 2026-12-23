@@ -208,10 +208,21 @@ impl Supplied {
     }
 
     /// What `preset` supplies at `amount` (1.0 = 100 %, [`lightcraft_develop::Preset::apply_on`]): its masks join the
-    /// photo's own, which stay the photo's, and its spots and red eyes replace the photo's from half amount up.
+    /// photo's own, which stay the photo's, and its spots, red eyes and Lens Blur shape, area and strokes (choices and
+    /// lists, which a preset applies whole) replace the photo's from half amount up. Below it the photo keeps its own
+    /// (or the import state's), which turn with it.
     pub(crate) fn of_preset(preset: &lightcraft_develop::Preset, amount: f64) -> Self {
         let named = Self::of_partial(&preset.settings);
-        Self { masks: false, spots: named.spots && amount >= 0.5, red_eye: named.red_eye && amount >= 0.5, ..named }
+        let applies = amount >= 0.5;
+        Self {
+            masks: false,
+            spots: named.spots && applies,
+            red_eye: named.red_eye && applies,
+            area: named.area && applies,
+            shape: named.shape && applies,
+            focus_strokes: named.focus_strokes && applies,
+            blur_strokes: named.blur_strokes && applies,
+        }
     }
 }
 

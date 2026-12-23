@@ -682,6 +682,30 @@ fn a_preset_that_turns_the_photo_turns_the_corrections_the_photo_keeps() {
     assert!((spot.x - 0.3).abs() < 1e-9 && (spot.y - 0.8).abs() < 1e-9, "{spot:?}");
 }
 
+/// A preset's spots, red eyes and Lens Blur shape, area and strokes replace the photo's from half amount up, its masks
+/// never do.
+#[test]
+fn a_preset_supplies_what_replaces_the_photos_own_from_half_amount_up() {
+    let preset = lightcraft_develop::Preset {
+        id: "user.all".into(),
+        name: "All".into(),
+        group: "User".into(),
+        settings: json!({"masks": [], "spots": [], "red_eye": [], "lens_blur": {"area": null, "shape": "wide", "focus_strokes": [], "blur_strokes": []}}),
+        favorite: false,
+        builtin: false,
+    };
+    let flags = |amount: f64| {
+        let s = crate::Supplied::of_preset(&preset, amount);
+        [s.masks, s.spots, s.red_eye, s.area, s.shape, s.focus_strokes, s.blur_strokes]
+    };
+    for amount in [0.0, 0.3, 0.49, f64::NAN] {
+        assert_eq!(flags(amount), [false; 7], "{amount}");
+    }
+    for amount in [0.5, 1.0, 1.5] {
+        assert_eq!(flags(amount), [false, true, true, true, true, true, true], "{amount}");
+    }
+}
+
 /// Auto Sync sends the active photo's masks as they were before they turned with it: one edit that
 /// turns the photo and adds a mask leaves the synced photos with the same masks.
 #[test]
