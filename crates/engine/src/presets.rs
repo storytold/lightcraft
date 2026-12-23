@@ -397,12 +397,15 @@ impl Session {
         // The fingerprint of the profile file a preset resolved to is kept beside the key, not in it:
         // - a preset without one repeats any with its key (a stored preset keeps its own when its profile is deleted)
         // - a preset with one repeats only a preset with the same one, as no other finds that file
-        // - presets that apply a profile count as having none: the key has the profile's id
+        // - a preset that applies the profile its fingerprint is of counts as having none: the key has the profile's id.
+        //   One that applies another profile keeps it: that profile only fills in until its own file is imported
         type Key = (String, String, serde_json::Value);
         let key_of = |p: &Preset| -> (Key, Option<u128>) {
             let mut settings = canonical_numbers(&p.settings);
             let look = settings.pointer_mut("/profile/look");
-            let fingerprint = look.as_deref().and_then(crate::profile_refs::kept_fingerprint).filter(|_| p.settings.pointer("/profile/id").is_none());
+            let profile = p.settings.pointer("/profile/id").and_then(serde_json::Value::as_str);
+            let applies = |file: u128| self.lut_profiles.iter().any(|l| l.digest == Some(file) && Some(l.id.as_str()) == profile);
+            let fingerprint = look.as_deref().and_then(crate::profile_refs::kept_fingerprint).filter(|f| !applies(*f));
             if let Some(look) = look.and_then(serde_json::Value::as_object_mut) {
                 look.remove(crate::profile_refs::FINGERPRINT);
                 look.remove(crate::profile_refs::PROVISIONAL);

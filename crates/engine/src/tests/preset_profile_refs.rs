@@ -356,7 +356,8 @@ fn a_profile_files_fingerprint_is_the_same_after_a_restart_and_in_another_librar
 }
 
 /// Presets that differ only in the file their profile was found by are all kept when they are imported before their
-/// profiles, also after one that doesn't know its file: each finds its own profile once that is imported.
+/// profiles, also after one that doesn't know its file, and also while another profile of that name fills in for all
+/// of them: each finds its own profile once that is imported.
 #[test]
 fn presets_that_know_different_files_are_kept_beside_one_that_knows_none() {
     let src = TestDir::new("refs-unknown-src");
@@ -372,19 +373,26 @@ fn presets_that_know_different_files_are_kept_beside_one_that_knows_none() {
         out
     };
     let (one, two) = (exported("one", 0.5), exported("two", 0.9));
-    let mut s = Session::with_demo();
-    for path in [&preset, &one, &two, &preset, &one] {
-        s.execute("preset.import", &json!({"paths": [path]})).unwrap();
-    }
-    let profiles = |s: &Session| -> Vec<Option<Value>> {
-        s.presets.iter().filter(|p| p.name == "Portra preset").map(|p| p.settings["profile"].get("id").cloned()).collect()
-    };
-    assert_eq!(profiles(&s), [None, None, None], "each once, no profile imported yet");
+    let namesake = folder(&write(&src, "Pack C", "Portra.cube", &cube(0.7)));
     write(&src, "Film", "One.cube", &cube(0.5));
     let film = folder(&write(&src, "Film", "Two.cube", &cube(0.9)));
-    s.execute("profile.import", &json!({"paths": [film]})).unwrap();
-    let ids = [None, Some(json!(id_of(&s, "One", "Film"))), Some(json!(id_of(&s, "Two", "Film")))];
-    assert_eq!(profiles(&s), ids, "each its own file");
+    for filled_in in [false, true] {
+        let mut s = Session::with_demo();
+        let stand_in = filled_in.then(|| {
+            s.execute("profile.import", &json!({"paths": [&namesake]})).unwrap();
+            json!(id_of(&s, "Portra", "Pack C"))
+        });
+        for path in [&preset, &one, &two, &preset, &one] {
+            s.execute("preset.import", &json!({"paths": [path]})).unwrap();
+        }
+        let profiles = |s: &Session| -> Vec<Option<Value>> {
+            s.presets.iter().filter(|p| p.name == "Portra preset").map(|p| p.settings["profile"].get("id").cloned()).collect()
+        };
+        assert_eq!(profiles(&s), vec![stand_in.clone(); 3], "each once, its own profile not imported yet");
+        s.execute("profile.import", &json!({"paths": [&film]})).unwrap();
+        let ids = [stand_in, Some(json!(id_of(&s, "One", "Film"))), Some(json!(id_of(&s, "Two", "Film")))];
+        assert_eq!(profiles(&s), ids, "each its own file");
+    }
 }
 
 /// A library opened after another one lists its own presets: those of the library left don't stay with it, nor take
