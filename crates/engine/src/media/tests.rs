@@ -31,6 +31,23 @@ fn releasing_cold_sources_keeps_the_pinned_and_in_use_photos() {
     assert_eq!(media.budget(), budget);
 }
 
+/// Decoded raws hold the colours of the camera profile they were developed with: once the profiles are others, none is
+/// reused (issue #6670).
+#[test]
+fn new_camera_profiles_leave_no_source_decoded_with_the_old_ones() {
+    let mut media = MediaCache::default();
+    let photo = PhotoId(1);
+    let levels = [SourceLevel::Thumb, SourceLevel::Preview, SourceLevel::Full];
+    for level in levels {
+        media.insert(photo, level, Arc::new(Rgb32f::new(8, 8)));
+    }
+    let now = crate::camera_profiles::profiles_key();
+    media.follow_profiles(now);
+    assert!(levels.iter().all(|level| media.has_source(photo, *level)), "the same profiles");
+    media.follow_profiles(!now);
+    assert!(!levels.iter().any(|level| media.has_source(photo, *level)), "other profiles");
+}
+
 /// A loupe job with a display fit returns its image shrunk to the drawn size, aspect kept;
 /// a draft, and a render no larger than the drawn size, are left as rendered.
 #[test]

@@ -27,6 +27,11 @@
   downloading behind the photo: they are dropped a moment after the photo opens. A download already under way
   may still finish. The dropped tiles load again when the map is back on screen.
 
+### A new camera profile shows on photos you have open
+- When `lightcraft-cli calibrate` wrote a new profile for a camera while the app was running, raws already open kept
+  their old colours, and editing one could keep the old colours for good, even after a restart. Now they are read
+  again with the new profile (issue #6670).
+
 ### A Location changed in another app is read from the sidecar
 - **Read Metadata from File**, import and folder synchronisation now take a photo's **Location** from the sidecar's
   standard property (`Iptc4xmpCore:Location`). Before, when another app had changed it, LightCraft kept the value it

@@ -291,7 +291,12 @@ fn key_lock() -> &'static Mutex<Option<KeyState>> {
 /// after. The profiles folder is scanned at most once per [`RESCAN_EVERY`], so a grid of thumbnails
 /// does not rescan it per photo. A lens reload changes only the lens part of the key.
 pub fn cache_key() -> u64 {
-    cache_key_with_lens(cache_key_at(dir().as_deref(), Instant::now()), crate::lens_profiles::cache_key())
+    cache_key_with_lens(profiles_key(), crate::lens_profiles::cache_key())
+}
+
+/// The camera profiles' part of [`cache_key`]: the raws decoded in memory were developed with them too.
+pub(crate) fn profiles_key() -> u64 {
+    cache_key_at(dir().as_deref(), Instant::now())
 }
 
 /// [`cache_key`] for `directory` as of `now`.

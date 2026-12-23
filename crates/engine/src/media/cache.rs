@@ -60,6 +60,7 @@ impl Default for MediaCache {
             unmeasurable_scans: HashMap::new(),
             full: Vec::new(),
             wb_held: None,
+            profiles_key: None,
             full_capacity: 1,
             on_screen: None,
             preview_capacity: 0,
@@ -160,6 +161,14 @@ impl MediaCache {
         self.wb_held = None;
     }
 
+    /// Forget the decoded sources when they were developed with other camera profiles than the ones `key` stands for: a
+    /// render from one would be cached as made with the new profiles.
+    pub(super) fn follow_profiles(&mut self, key: u64) {
+        if self.profiles_key.replace(key).is_some_and(|before| before != key) {
+            self.clear_sources();
+        }
+    }
+
     /// Release decoded pixels for photos other than the ones in use and the on-screen photo.
     /// Rendered previews, cache limits and job-owned sources stay available.
     pub fn release_cold_sources(&mut self, keep: impl Fn(PhotoId) -> bool) {
@@ -252,6 +261,7 @@ impl MediaCache {
     }
 
     pub(super) fn get_source(&mut self, id: PhotoId, level: SourceLevel) -> Option<DecodedSource> {
+        self.follow_profiles(crate::camera_profiles::profiles_key());
         match level {
             SourceLevel::Thumb => self.thumbs.get(&id).cloned(),
             SourceLevel::Preview => self.previews.iter_mut().find(|e| e.0 == id).map(|e| {
@@ -344,6 +354,7 @@ impl MediaCache {
     }
 
     pub(crate) fn insert_source(&mut self, id: PhotoId, level: SourceLevel, img: DecodedSource) {
+        self.follow_profiles(crate::camera_profiles::profiles_key());
         let tick = lightcraft_preview::next_tick();
         match level {
             SourceLevel::Thumb => {
