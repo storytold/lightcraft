@@ -41,7 +41,7 @@ millimeters of film (see Resolution).
 Sizes (the detector's scales, the widest hair, the largest speck, the longest hair, the widest edge)
 are stated for a 6400 dpi scan (250 pixels per millimeter of film) and scaled by the scan's pixels
 per millimeter, so a camera scan or a 2400 dpi flatbed gets the same physical thresholds. The scale is
-the TIFF's resolution tag (XResolution with its unit) when the file has one of 1000 dpi or more (a camera scan
+the TIFF's resolution tag (XResolution with its unit) when the file has one between 1000 and 25600 dpi (a camera scan
 often carries a print resolution, such as 240 or 300 dpi, which says nothing about the film). Otherwise it is the scan's
 long edge over 36 mm, the length of a 35 mm frame: a scan of a medium format frame, or a crop of a
 frame, needs `pxPerMm` on the command. A scan finer than a pixel at the smallest scale is clamped to
