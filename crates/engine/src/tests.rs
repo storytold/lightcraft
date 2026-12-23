@@ -2990,6 +2990,43 @@ fn face_job_follows_rotate_right() {
     assert!((pw - ph).abs() < 1e-6 * w.max(h), "square in rotated pixels: {pw} × {ph}");
 }
 
+/// Rotate Right turns the photo clockwise as it is shown, mirrored or not: the flips come after the
+/// turn, so a quarter turn carries a left-to-right mirror over to top-to-bottom. Before, the flag
+/// stayed where it was and a photo mirrored once turned the other way.
+#[test]
+fn rotate_turns_a_mirrored_photo_the_way_it_is_asked() {
+    use lightcraft_geom::Orientation;
+    let mut s = demo();
+    let id = s.active().unwrap();
+    let flips = |s: &Session| {
+        let d = s.develop_of(id).unwrap();
+        (d.orientation, d.crop.flip_h, d.crop.flip_v)
+    };
+    let start = flips(&s).0;
+    s.execute("photo.flipHorizontal", &json!({})).unwrap();
+    s.execute("photo.rotateRight", &json!({})).unwrap();
+    assert_eq!(flips(&s), (start.rotated(true), false, true));
+    // where a point of the stored photo is shown: turned clockwise, then mirrored top to bottom, is
+    // the mirrored photo turned clockwise
+    let shown = |o: Orientation, (h, v): (bool, bool), (x, y): (f64, f64)| {
+        let (x, y) = o.map(x, y, 1.0, 1.0);
+        (if h { 1.0 - x } else { x }, if v { 1.0 - y } else { y })
+    };
+    let p = (0.2, 0.3);
+    let mirrored = shown(start, (true, false), p);
+    let turned = Orientation::Normal.rotated(true).map(mirrored.0, mirrored.1, 1.0, 1.0);
+    let (o, h, v) = flips(&s);
+    let now = shown(o, (h, v), p);
+    assert!((now.0 - turned.0).abs() < 1e-12 && (now.1 - turned.1).abs() < 1e-12, "{now:?} vs {turned:?}");
+    // and back
+    s.execute("photo.rotateLeft", &json!({})).unwrap();
+    assert_eq!(flips(&s), (start, true, false));
+    // both flips are half a turn, which a quarter turn leaves alone
+    s.execute("photo.flipVertical", &json!({})).unwrap();
+    s.execute("photo.rotateRight", &json!({})).unwrap();
+    assert_eq!(flips(&s), (start.rotated(true), true, true));
+}
+
 /// Selecting an id that is not in the library is an error, and the selection stays as it was
 /// (#182: `select_photos {"ids": [9999]}` answered `selected: 1` and the session lost its photo).
 #[test]
