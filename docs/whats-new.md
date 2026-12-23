@@ -25,6 +25,11 @@
   grey and **+** no longer offered to put the new keyword inside the picked one. Now the pick and the open levels
   move with the keyword, as they do when it is renamed in the Keyword List itself.
 
+### Name boxes find people by any part of their name
+- Naming a face now offers every named person whose name contains what you type, so "jane" finds "Doe, Jane" too.
+  Names that start with it still come first. This works in the unnamed faces' name box and in the one under a face
+  in Detail.
+
 ### Saved locations count library photos only
 - For agents and scripts, a saved location's `photos` count and the ids from `map.location.photos` and
   `map.folder.photos` (without `inView`) no longer include photos that were only browsed in Local and never added to
