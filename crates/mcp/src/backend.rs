@@ -162,12 +162,13 @@ fn is_idle_close(reply: &Value) -> bool {
 }
 
 /// Older windows ignore unknown command options. Use a distinct method so
-/// that even a reconnect to an older app fails before it can read any files.
+/// that even a reconnect to an older app fails before it can change the catalog.
 pub(crate) fn desktop_method<'a>(method: &'a str, request: &Value) -> &'a str {
     if matches!(method, "engine.execute" | "ui.menu.invoke" | "command") {
         let id = request["command"].as_str().or_else(|| request["id"].as_str());
         let options = &request["params"];
         match id {
+            Some("library.emptyRecentlyDeleted") if options["files"] == "trash" => return "engine.executeWithTrash",
             Some("library.importLightroom" | "file.importLightroom") if options.get("fileTypes").is_some() => return "engine.executeWithFileTypes",
             Some("library.inspectLightroom") if options.get("typesOnly").is_some() => return "engine.executeWithFileTypes",
             _ => {}
@@ -240,7 +241,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
-    fn older_windows_cannot_accidentally_run_an_unrestricted_catalog_import() {
+    fn older_windows_refuse_commands_with_unsupported_file_options() {
         let _serial = crate::serial_sockets_and_children();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut remote = Remote::connect(&listener.local_addr().unwrap().to_string()).unwrap();
@@ -264,6 +265,7 @@ mod tests {
             ran
         });
         for (method, command, options) in [
+            ("engine.execute", "library.emptyRecentlyDeleted", json!({"files":"trash"})),
             ("engine.execute", "library.importLightroom", json!({"path":"filtered", "fileTypes":["arw"]})),
             ("ui.menu.invoke", "file.importLightroom", json!({"path":"filtered", "fileTypes":["psd"]})),
             ("command", "library.inspectLightroom", json!({"path":"count", "typesOnly":true})),

@@ -119,6 +119,7 @@ filmstrip is visible.
 | Method | Params | Result |
 |---|---|---|
 | `engine.execute` (alias `ui.menu.invoke`) | `{command, params?}` | Run any engine or UI command (see `engine.commands`). `develop.beginInteraction` returns `{interaction: number}` (the interaction's serial). Interaction-scoped commands (`develop.set`, `crop.*` drags, `develop.endInteraction`, `develop.cancelInteraction`, and any other command run during an interaction) accept an optional `interaction` integer; when supplied, the engine rejects the request without applying it or ending the live interaction if that serial was replaced (`interaction <n> was replaced by interaction <m>`) or has already ended (`interaction <n> has ended`). Omitting `interaction` keeps the unscoped behaviour. A serial that was never issued is rejected as `unknown interaction <n>`. The check is made by the engine for the commands it runs; the desktop app handles some commands itself (UI commands, and `develop.auto`) without it, so `interaction` has no effect there. |
+| `engine.executeWithTrash` | `{command, params}` | Use for `library.emptyRecentlyDeleted` with `files: "trash"` so older desktops reject the request before removing records. |
 | `engine.executeWithFileTypes` | `{command, params}` | Same as `engine.execute`, only for `library.importLightroom` / `file.importLightroom` with `fileTypes` or `library.inspectLightroom` with `typesOnly`; an older app refuses the method instead of ignoring the option |
 | `engine.commands` | — | Engine + UI commands: id, label, menu, shortcut, params doc, enabled. Engine entries also include `read_only`. UI-only entries omit it; treat missing as an edit. `read_only: true` means the command itself makes no edit, but a call can still advance queued work, such as retrying an earlier save. Internal caches may refresh. |
 | `ui.menu.list` | — | Menu entries (flat: id, label, menu path, shortcut, enabled) |
@@ -298,6 +299,28 @@ Mask does: nothing is made until a drag on the photo draws it (from the press to
 selecting another mask puts it down). A `draw` that is not `true` or `false`, and an `op` without `{"draw": true}`,
 are refused. Esc puts the picked gradient down. `mask.add` and `mask.addComponent` with a `kind` of `linear` or
 `radial` place one without a drag.
+
+### Retrying a Trash request
+
+Both commands immediately move eligible files. If the result lists IDs in `noTrash`, keep the
+accompanying `retryOf` string with that list. After approval, pass both `"noTrash": "delete"` and
+the returned `retryOf` string.
+
+- `photo.trashFiles` uses `ids` first, then `id`, then the current selection (or the active photo
+  if the selection is empty). This order applies with or without `retryOf`. The report limits
+  which targets are allowed. It does not select them. Pass the approved IDs explicitly in `ids`.
+- For `library.emptyRecentlyDeleted`, use `engine.executeWithTrash` with `"files": "trash"`.
+  With `retryOf`, the command targets only reported photos still in Recently Deleted. Without
+  `retryOf`, it targets the entire current bin, including photos added since the report.
+
+A new report for any of the same IDs expires the earlier report. Never drop `retryOf` to bypass
+a stale report error. Review the current originals and obtain new approval if the report expires
+or `changedOriginals` lists a photo.
+
+File moves happen before the catalog journal is durable. After a timeout or interruption, check
+the catalog and the original paths before repeating a request. A new session cannot resume the old
+session's restore queue. Use the system Trash to put back missing originals and XMP sidecars while
+they are still available. Permanent erasure cannot be undone.
 
 ### When the library can't be saved
 
@@ -648,7 +671,8 @@ one pixel.
   as failed), as with `run --keep-going`, so
   CI and nightly runs can judge a snapshot by its exit status. A `ui.screenshot` without
   `path` writes `-o` (then `OUT-2.png`, `OUT-3.png`, …); `ui.settle {timeoutMs?}` waits until no
-  renders are in flight. Each request runs frames until it is answered and its injected input
+  renders are in flight and the background checks of the library's files (the Missing Photos row they add moves
+  the rows below it) are done, within `timeoutMs`; `settled` is false when they are not. Each request runs frames until it is answered and its injected input
   (clicks, keys, drags) has played out. Widget ids for `ui.clickWidget` come from `ui.widgets`
   (e.g. `dropdown:upright`, then `upright:auto` from its menu). A 1600×1000 demo snapshot takes ~1–2 s (debug build).
 
