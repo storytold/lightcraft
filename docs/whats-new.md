@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### The Info panel's burst note is translated
+- After Assisted Culling, the note that a photo is the best of its burst, or in one, now shows in your language
+  where a translation exists. Before, it stayed in English in every language.
+
 ### Saved locations count library photos only
 - For agents and scripts, a saved location's `photos` count and the ids from `map.location.photos` and
   `map.folder.photos` (without `inView`) no longer include photos that were only browsed in Local and never added to
