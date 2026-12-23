@@ -900,16 +900,19 @@ pub mod xdg {
         };
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&bin)?;
         check(&bin, uid, Need::Ours)?;
+        // (what is done about it is always the Trash folder's own mode, whichever folder above it
+        // failed the walk: a private Trash ends the walk at once)
+        let put_right = || format!("make the Trash private with `chmod 700 {0}` (or remove it, if it holds nothing you need)", bin.display());
         for dir in bin.ancestors() {
             let meta = std::fs::symlink_metadata(dir)?;
             if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o022 != 0 {
-                return Err(unsafe_dir(dir, "does not protect the home Trash; make the Trash private"));
+                return Err(unsafe_dir(dir, &format!("does not protect the home Trash {0}: {1}", bin.display(), put_right())));
             }
             if meta.mode() & 0o077 == 0 {
                 return Ok(bin);
             }
         }
-        Err(unsafe_dir(&bin, "must be private"))
+        Err(unsafe_dir(&bin, &format!("is not inside a private folder: {}", put_right())))
     }
 
     /// One folder of a disk's own Trash: made with mode 700 when missing (the parent first, one
@@ -1598,6 +1601,10 @@ mod tests {
         std::fs::create_dir_all(&places.home_trash).unwrap();
         std::fs::set_permissions(&places.home_trash, std::fs::Permissions::from_mode(0o777)).unwrap();
         assert!(matches!(trash(&photo, &places), Err(BinError::Failed(_))));
+        // (a Trash left at 0775 by another tool: the answer names the Trash folder and the way to fix it)
+        std::fs::set_permissions(&places.home_trash, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let Err(BinError::Failed(why)) = trash(&photo, &places) else { panic!("a shared home Trash must be refused") };
+        assert!(why.contains(&format!("chmod 700 {}", places.home_trash.display())), "{why}");
         std::fs::set_permissions(&places.home_trash, std::fs::Permissions::from_mode(0o700)).unwrap();
         symlink(dir.0.join("photos"), places.home_trash.join("files")).unwrap();
         assert!(matches!(trash(&photo, &places), Err(BinError::Failed(_))));
