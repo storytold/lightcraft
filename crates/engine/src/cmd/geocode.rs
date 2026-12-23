@@ -377,13 +377,15 @@ fn fill(meta: &mut lightcraft_catalog::Meta, place: &lightcraft_geocode::Place, 
     // which could name another country
     let is = |name: &str| meta.country.trim().to_lowercase() == name.to_lowercase();
     let code_fits = overwrite || meta.country.trim().is_empty() || is(&place.country) || is(&place.iso);
+    // (a supplied dataset may hold anything in its country column: only two letters are a code)
+    let iso = lightcraft_catalog::Meta::country_code_of(&place.iso).unwrap_or_default();
     let none = String::new();
     for (field, value) in [
         (&mut meta.location, &place.sublocation),
         (&mut meta.city, &place.city),
         (&mut meta.state, &place.state),
         (&mut meta.country, &place.country),
-        (&mut meta.country_code, if code_fits { &place.iso } else { &none }),
+        (&mut meta.country_code, if code_fits { &iso } else { &none }),
     ] {
         if !value.is_empty() && (overwrite || field.trim().is_empty()) {
             *field = value.clone();
@@ -503,14 +505,20 @@ fn apply_place(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // (control characters out, then trimmed, then capped: leading spaces do not use up the cap)
     let part = |k: &str| {
-        let cleaned: String = given[k].as_str().unwrap_or_default().chars().filter(|c| !c.is_control()).collect();
-        cleaned.trim().chars().take(MAX_FIELD).collect::<String>().trim().to_string()
+        let text = match given.get(k) {
+            None | Some(Value::Null) => "",
+            Some(Value::String(t)) => t.as_str(),
+            // (read as empty, `overwrite` would clear the field the photo has)
+            Some(_) => return Err(bad(C, format!("`{k}` is text"))),
+        };
+        let cleaned: String = text.chars().filter(|c| !c.is_control()).collect();
+        Ok(cleaned.trim().chars().take(MAX_FIELD).collect::<String>().trim().to_string())
     };
     let place = lightcraft_geocode::Place {
-        sublocation: part("location"),
-        city: part("city"),
-        state: part("state"),
-        country: part("country"),
+        sublocation: part("location")?,
+        city: part("city")?,
+        state: part("state")?,
+        country: part("country")?,
         // absent: no code; "" clears nothing here (a place without a code); anything but text is refused
         iso: match given.get("countryCode").or_else(|| given.get("iso")) {
             None => String::new(),
@@ -1223,6 +1231,18 @@ mod tests {
 
     /// The yes to a replacement replaces the whole address: a City the place found doesn't have is not left beside its
     /// position, and it is asked about first. A town leaves a Location inside it.
+    #[test]
+    fn a_place_field_that_is_not_text_or_a_code_that_is_not_two_letters_is_not_written() {
+        let mut meta = lightcraft_catalog::Meta::default();
+        let place = lightcraft_geocode::Place { city: "Lyon".into(), iso: "FRA".into(), ..Default::default() };
+        super::fill(&mut meta, &place, true);
+        assert_eq!((meta.city.as_str(), meta.country_code.as_str()), ("Lyon", ""));
+        let mut s = Session::with_demo();
+        let place = json!({"city": 5, "country": "France"});
+        let err = s.execute("map.applyPlace", &json!({"ids": [1], "place": place, "overwrite": true})).unwrap_err();
+        assert!(err.to_string().contains("`city` is text"), "{err}");
+    }
+
     #[test]
     fn apply_place_leaves_no_part_of_another_address() {
         let mut s = Session::with_demo();
