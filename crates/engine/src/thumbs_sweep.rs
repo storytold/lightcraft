@@ -94,7 +94,7 @@ impl ContentIndex {
 /// retired cache is noticed: on a network drive each removal is a round trip).
 const REMOVE_TURN: usize = 64;
 
-/// Remove the first [`REMOVE_TURN`] of `keys` from `disk` now, and the rest in turns after the writes queued
+/// Remove the last [`REMOVE_TURN`] of `keys` from `disk` now, and the rest in turns after the writes queued
 /// meanwhile: the writer thread also saves new thumbnails, and deleting a large folder is many thousands of
 /// removals (each a round trip on a network drive), which must not keep those waiting. `removed` files went in the
 /// turns before, of `photos` photos.
@@ -103,14 +103,15 @@ fn remove_in_turns(disk: &lightcraft_preview::DiskCache, cache: Weak<PreviewCach
     if cache.upgrade().is_none_or(|c| c.generation() == u64::MAX) {
         return;
     }
-    let rest = keys.split_off(keys.len().min(REMOVE_TURN));
-    let removed = removed + disk.remove(&keys);
-    if rest.is_empty() {
+    // (the turn's keys are taken off the end: the rest stays where it is, not copied for each turn)
+    let turn = keys.split_off(keys.len().saturating_sub(REMOVE_TURN));
+    let removed = removed + disk.remove(&turn);
+    if keys.is_empty() {
         log::debug!("thumbnail cache: {removed} files of {photos} photos that left the library removed");
         return;
     }
     if let Some(c) = cache.upgrade() {
-        c.after_writes(Box::new(move |disk| remove_in_turns(disk, cache, rest, removed, photos)));
+        c.after_writes(Box::new(move |disk| remove_in_turns(disk, cache, keys, removed, photos)));
     }
 }
 
@@ -153,6 +154,9 @@ impl Session {
         }
         let photos = gone.iter().map(|(p, _)| p.id).collect::<HashSet<_>>().len();
         let cache = self.media.rendered.clone();
+        // (before the removal is queued: a render of one of them under way now writes before the removal looks, or
+        // not at all)
+        cache.leave(gone.iter().map(|(p, _)| p.id.0));
         let weak = Arc::downgrade(&cache);
         cache.after_writes(Box::new(move |disk| {
             let mut kept = Vec::new();

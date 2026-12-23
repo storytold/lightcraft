@@ -114,6 +114,33 @@ fn a_virtual_copy_made_after_a_removal_keeps_its_pictures_when_its_original_leav
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A render under way as its photo leaves the library doesn't bring back the pictures the removal took away: Build
+/// Previews makes its photos' jobs as it starts, and one may render after its photo has gone. A photo brought back
+/// by an undo has its renders kept again.
+#[test]
+fn a_render_under_way_as_its_photo_leaves_does_not_bring_its_pictures_back() {
+    let (mut s, root, ids) = library("in-flight", 2);
+    build(&mut s, &[ids[0]]);
+    let thumbs = s.library.as_ref().unwrap().thumbs_dir();
+    let before = pictures(&thumbs).len();
+    // (made before the removal and run after it, as a build under way does)
+    let jobs = crate::cmd::previews::jobs_for(&mut s, ids[1], Some(1024));
+    assert!(!jobs.is_empty());
+    s.execute("photo.deletePermanently", &json!({"ids": [ids[1].0]})).unwrap();
+    assert!(s.media.rendered.flush(Duration::from_secs(30)), "the removal is done on the cache's writer thread");
+    assert!(!crate::cmd::previews::run_photo(jobs), "not built: its photo has gone");
+    assert!(s.media.rendered.flush(Duration::from_secs(30)));
+    assert_eq!(pictures(&thumbs).len(), before, "nothing of the photo that left was written");
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.catalog.photo(ids[1]).is_some(), "back in the library");
+    assert!(crate::cmd::previews::run_photo(crate::cmd::previews::jobs_for(&mut s, ids[1], Some(1024))), "built again");
+    assert!(s.media.rendered.flush(Duration::from_secs(30)));
+    assert!(pictures(&thumbs).len() > before, "and its pictures kept");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// The sweep leaves what was used lately, whatever it shows, and once that has not been used for a while removes
 /// the earlier looks of an edited photo, never a picture of what a photo looks like now.
 #[test]

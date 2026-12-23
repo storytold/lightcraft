@@ -100,7 +100,7 @@ impl QuickJob {
                     // written for the generation the job was made in: a cache cleared meanwhile stays clear
                     if let (Some(image), Some((cache, k, generation))) = (&image, &self.embedded_cache) {
                         if self.embedded_on_disk {
-                            cache.put_deferred_at(*generation, *k, Arc::new(image.clone()));
+                            cache.put_deferred_for(*generation, self.photo.0, *k, Arc::new(image.clone()));
                         } else {
                             cache.put_memory_at(*generation, *k, Arc::new(image.clone()));
                         }

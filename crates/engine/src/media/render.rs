@@ -326,7 +326,7 @@ impl RenderJob {
         // (the sensor data is never read for it), else rendered from `source` below
         if let Some(image) = self.preview_cut.as_ref().and_then(|c| c.cut()) {
             if let Some((cache, key)) = &self.cache {
-                cache.put_at(self.cache_generation, *key, Arc::new(image.clone()));
+                cache.put_for(self.cache_generation, self.photo.0, *key, Arc::new(image.clone()));
             }
             let histogram = Histogram::of_srgb8(&image);
             return RenderResult {
@@ -445,14 +445,15 @@ impl RenderJob {
                     }
                     _ => None,
                 };
+                // (for the photo the job was made for: none once it has left the library, issue #4690)
                 if let Some((cache, key)) = &self.cache {
-                    cache.put_at(self.cache_generation, *key, Arc::new(rendered.image.clone()));
+                    cache.put_for(self.cache_generation, self.photo.0, *key, Arc::new(rendered.image.clone()));
                 }
                 if let Some((cache, key)) = &self.view_cache
                     && self.request.quality == Quality::Full
                     && (display.is_none() || srgb.is_some())
                 {
-                    cache.put_deferred_at(self.cache_generation, *key, Arc::new(srgb.unwrap_or_else(|| rendered.image.clone())));
+                    cache.put_deferred_for(self.cache_generation, self.photo.0, *key, Arc::new(srgb.unwrap_or_else(|| rendered.image.clone())));
                 }
                 // the display fit, after the caches have the full render
                 if let Some((fw, fh)) = self.display_fit

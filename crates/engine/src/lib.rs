@@ -770,6 +770,7 @@ impl Session {
         let mut invalidated = Vec::new();
         // photos whose file was replaced: the faces made from the old pixels go too (issue #1524)
         let mut replaced = Vec::new();
+        let mut added = Vec::new();
         let mut pending = vec![&op];
         while let Some(op) = pending.pop() {
             match op {
@@ -778,7 +779,10 @@ impl Session {
                     replaced.push(*id);
                 }
                 Op::SetFile { id, .. } | Op::Relink { id, .. } | Op::RemovePhoto { id } => invalidated.push(*id),
-                Op::AddPhoto { photo } => invalidated.push(photo.id),
+                Op::AddPhoto { photo } => {
+                    invalidated.push(photo.id);
+                    added.push(photo.id);
+                }
                 Op::Batch { ops } => pending.extend(ops),
                 _ => {}
             }
@@ -792,6 +796,10 @@ impl Session {
         }
         for id in invalidated {
             self.media.forget(id);
+        }
+        // (one that left and is back, an undo: its renders are kept again)
+        for id in added {
+            self.media.rendered.come_back(id.0);
         }
         if let Some(leaving) = leaving {
             self.drop_cached_files(leaving);
