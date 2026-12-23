@@ -682,28 +682,63 @@ fn a_preset_that_turns_the_photo_turns_the_corrections_the_photo_keeps() {
     assert!((spot.x - 0.3).abs() < 1e-9 && (spot.y - 0.8).abs() < 1e-9, "{spot:?}");
 }
 
-/// A preset's spots, red eyes and Lens Blur area replace the photo's from half amount up, its masks never do; its Lens
-/// Blur shape and strokes come with its orientation at every amount (below half, from the import state).
+/// A preset's spots and red eyes replace the photo's from half amount up, its masks never do; its Lens Blur shape and
+/// strokes come with its orientation at every amount (below half, from the import state). So does its Lens Blur area,
+/// except below half amount when it brings an area and the import state has none: the photo's own stays then.
 #[test]
 fn a_preset_supplies_what_replaces_the_photos_own_from_half_amount_up() {
-    let preset = lightcraft_develop::Preset {
+    let preset = |area: serde_json::Value| lightcraft_develop::Preset {
         id: "user.all".into(),
         name: "All".into(),
         group: "User".into(),
-        settings: json!({"masks": [], "spots": [], "red_eye": [], "lens_blur": {"area": null, "shape": "wide", "focus_strokes": [], "blur_strokes": []}}),
+        settings: json!({"masks": [], "spots": [], "red_eye": [], "lens_blur": {"area": area, "shape": "wide", "focus_strokes": [], "blur_strokes": []}}),
         favorite: false,
         builtin: false,
     };
-    let flags = |amount: f64| {
-        let s = crate::Supplied::of_preset(&preset, amount);
+    let (clears, brings) = (preset(json!(null)), preset(json!({"center": {"x": 0.5, "y": 0.5}, "rx": 0.3, "ry": 0.1})));
+    let flags = |p: &lightcraft_develop::Preset, amount: f64, import_has_area: bool| {
+        let s = crate::Supplied::of_preset(p, amount, || import_has_area);
         [s.masks, s.spots, s.red_eye, s.area, s.shape, s.focus_strokes, s.blur_strokes]
     };
     for amount in [0.0, 0.3, 0.49, f64::NAN] {
-        assert_eq!(flags(amount), [false, false, false, false, true, true, true], "{amount}");
+        assert_eq!(flags(&clears, amount, false), [false, false, false, true, true, true, true], "{amount}");
+        assert_eq!(flags(&brings, amount, true), [false, false, false, true, true, true, true], "{amount}");
+        assert_eq!(flags(&brings, amount, false), [false, false, false, false, true, true, true], "{amount}");
     }
     for amount in [0.5, 1.0, 1.5] {
-        assert_eq!(flags(amount), [false, true, true, true, true, true, true], "{amount}");
+        for import_has_area in [false, true] {
+            for p in [&clears, &brings] {
+                assert_eq!(flags(p, amount, import_has_area), [false, true, true, true, true, true, true], "{amount}");
+            }
+        }
     }
+}
+
+/// Below half amount a preset that names the orientation and clears the Lens Blur area takes both from the photo's
+/// import state: an area the photo has again after a turn is not turned a second time.
+#[test]
+fn a_preset_below_half_amount_takes_the_import_states_lens_blur_area_as_it_is() {
+    let (mut s, a, _) = two_photos_with_lens_blur();
+    let turned = serde_json::to_value(lightcraft_geom::Orientation::Normal.rotated(true)).unwrap();
+    let mut photo = (**s.catalog.photo(a).unwrap()).clone();
+    let mut import = (*photo.develop).clone();
+    import.orientation = lightcraft_geom::Orientation::Normal;
+    photo.develop = std::sync::Arc::new(DevelopSettings { orientation: lightcraft_geom::Orientation::Normal.rotated(true), ..import.clone() });
+    photo.import_look = Some(std::sync::Arc::new(import.clone()));
+    s.catalog.apply(lightcraft_catalog::Op::RemovePhoto { id: a }).unwrap();
+    s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    s.presets.push(lightcraft_develop::Preset {
+        id: "user.clear-area".into(),
+        name: "Clear area".into(),
+        group: "User".into(),
+        settings: json!({"orientation": turned, "lens_blur": {"area": null}}),
+        favorite: false,
+        builtin: false,
+    });
+    s.execute("preset.apply", &json!({"id": "user.clear-area", "ids": [a.0], "amount": 30})).unwrap();
+    let d = s.develop_of(a).unwrap();
+    assert_eq!(d.orientation, import.orientation);
+    assert_eq!(d.lens_blur.area, import.lens_blur.area);
 }
 
 /// Below half amount a preset that names the orientation and the Lens Blur shape takes both from the photo's import

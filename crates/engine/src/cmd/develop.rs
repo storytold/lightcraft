@@ -1882,7 +1882,8 @@ pub fn specs() -> Vec<CommandSpec> {
                         numbers.push(id);
                     }
                     // (a photo the camera rule leaves as it was, its own profile kept, gets no History entry)
-                    let supplied = crate::Supplied::of_preset(&preset, amount);
+                    let import_has_area = || s.catalog.photo(id).is_some_and(|p| p.import_look.as_ref().is_some_and(|l| l.lens_blur.area.is_some()));
+                    let supplied = crate::Supplied::of_preset(&preset, amount, import_has_area);
                     match s.develop_op_carried(id, next, &format!("Preset: {}", preset.name), supplied, kept_own) {
                         Some(op) => ops.push(op),
                         None => kept_noop = true,

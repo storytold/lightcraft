@@ -210,12 +210,16 @@ impl Supplied {
     /// What `preset` supplies at `amount` (1.0 = 100 %, [`lightcraft_develop::Preset::apply_on`]): its masks join the
     /// photo's own, which stay the photo's, and its spots and red eyes replace the photo's from half amount up. A
     /// Lens Blur shape and strokes the preset names come with its orientation, whole, from the preset from half amount
-    /// up and from the photo's import state below it, so they are supplied at every amount. The Lens Blur area blends
-    /// numbers below half amount, so like the spots it is supplied from half amount up only.
-    pub(crate) fn of_preset(preset: &lightcraft_develop::Preset, amount: f64) -> Self {
+    /// up and from the photo's import state below it, so they are supplied at every amount. So is a Lens Blur area
+    /// below half amount when the preset clears it (the import state's is taken whole) or the import state has one
+    /// (`import_has_area`, a custom area in the photo's import look: the numbers blend from it); when the import state
+    /// has none, a preset's area is not applied below half amount and the photo's own stays, to turn with it.
+    pub(crate) fn of_preset(preset: &lightcraft_develop::Preset, amount: f64, import_has_area: impl FnOnce() -> bool) -> Self {
         let named = Self::of_partial(&preset.settings);
         let applies = amount >= 0.5;
-        Self { masks: false, spots: named.spots && applies, red_eye: named.red_eye && applies, area: named.area && applies, ..named }
+        let clears_area = preset.settings.pointer("/lens_blur/area").is_some_and(Value::is_null);
+        let area = named.area && (applies || clears_area || import_has_area());
+        Self { masks: false, spots: named.spots && applies, red_eye: named.red_eye && applies, area, ..named }
     }
 }
 
