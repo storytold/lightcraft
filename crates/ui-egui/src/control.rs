@@ -890,6 +890,7 @@ pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String
         return Err(NO_EXPORT_FOLDER.into());
     }
     let to = Destination { dir: dir.clone(), exact };
+    to.validate_count(ids.len())?;
     let background = p.get("background").and_then(Value::as_bool).unwrap_or(false) && app.services.write_shared.is_some();
     // Add to Apple Photos: refused here, before anything is written, when it can't be done. An export that
     // waits behind a running one reserves Photos when it starts (the running one may hold it; issue #2965), and
@@ -912,7 +913,8 @@ pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String
             None => app.session.after_export(&opts)?,
         };
         let w = app.services.write.as_mut().ok_or("no writer")?;
-        let files = export_batch(&mut app.session, &ids, &opts, &to, &mut |path, bytes| w(path, bytes), lightcraft_engine::export::Disk::native())?;
+        let disk = lightcraft_engine::export::Disk { publish_new: app.services.publish_new, ..lightcraft_engine::export::Disk::native() };
+        let files = export_batch(&mut app.session, &ids, &opts, &to, &mut |path, bytes| w(path, bytes), disk)?;
         let mut out = json!({"files": files});
         // Photos may take minutes (and waits for the permission prompt): in the desktop app on a
         // worker, never on this (UI) thread; the app announces the outcome and
