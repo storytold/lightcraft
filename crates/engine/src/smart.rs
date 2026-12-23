@@ -312,10 +312,24 @@ const ENC_FIELD: &str = "enc";
 /// record the field at all (a version 1 proxy is stored at JPEG quality 92, which this build
 /// raises to [`JPEG_QUALITY`]); version 3 is the first to store the decoder facts in the tail;
 /// version 4 adds Apple ProRAW's profile curve for Lightroom's tone chain (process V17); version 5
-/// adds the source colour facts needed for measured camera looks. A stale proxy whose original is
-/// offline is kept as it is (see [`is_stale`]).
+/// adds the source colour facts needed for measured camera looks, which only a camera with measured looks has
+/// (see [`ENCODE_VERSION_MEASURED`]). A stale proxy whose original is offline is kept as it is (see [`is_stale`]).
 /// Crate-visible so the look-marker test pins the marker format to it instead of to a literal.
 pub(crate) const ENCODE_VERSION: u64 = 5;
+
+/// The first [`ENCODE_VERSION`] whose proxy of a photo shot on a camera with measured looks is up to date: version 5 is
+/// the first to store the colour facts those looks render from. A photo of another camera gets nothing new from
+/// version 5, so its version 4 proxy stays current and is not rebuilt for it.
+const ENCODE_VERSION_MEASURED: u64 = 5;
+
+/// The first [`ENCODE_VERSION`] whose proxy is up to date for every other photo (the last bump that changed the
+/// pixels or facts every photo has).
+const ENCODE_VERSION_PLAIN: u64 = 4;
+
+/// The oldest encoding version that is up to date for a photo, by whether its camera has measured looks.
+const fn required_encode_version(measured: bool) -> u64 {
+    if measured { ENCODE_VERSION_MEASURED } else { ENCODE_VERSION_PLAIN }
+}
 
 /// The version of how a raw's preview-size source is decoded from its sensor data, apart from the camera-look fit
 /// (`camera_preview::LOOK_VERSION`). A smart preview keeps that source, so a raw's proxy written by an older one is
@@ -841,14 +855,15 @@ fn complete_header(path: &Path) -> Option<serde_json::Value> {
 
 /// Whether the complete proxy at `path` is out of date for a photo and must be rebuilt: written by
 /// an older encoding of its own pixels ([`ENCODE_VERSION`], i.e. a lower JPEG quality) — this
-/// reaches every proxy — or, when the photo takes the per-file camera look (`look`,
+/// reaches every proxy, except that the latest bump only reaches a photo whose camera has measured looks
+/// (`measured`, [`crate::camera_looks::for_photo`]; see [`ENCODE_VERSION_MEASURED`]) — or, when the photo takes the per-file camera look (`look`,
 /// [`lightcraft_catalog::Photo::fitted_look`]), by an older camera-look fit than this build's (so
 /// its stored curve, and the colour baked into its pixels, are out of date; the fit only reaches
 /// those raws, so a JPEG's or DNG's proxy is never stale for it), or a different loaded lens
 /// database used to align that fit. A proxy from a newer build is
 /// left alone (rebuilding it here would only undo that build's work), as is one that can't be
 /// read: those are [`is_valid`]'s business.
-pub fn is_stale_for(path: &Path, look: bool) -> bool {
+pub fn is_stale_for(path: &Path, look: bool, measured: bool) -> bool {
     use std::io::Read;
     if !is_valid(path) {
         return false;
@@ -862,24 +877,25 @@ pub fn is_stale_for(path: &Path, look: bool) -> bool {
     let Some(nl) = rest.iter().position(|b| *b == b'\n') else { return false };
     rest.get(..nl)
         .and_then(|h| serde_json::from_slice::<serde_json::Value>(h).ok())
-        .is_some_and(|h| header_is_stale(&h, look, crate::lens_profiles::cache_key()))
+        .is_some_and(|h| header_is_stale(&h, look, measured, crate::lens_profiles::cache_key()))
 }
 
 /// Compare only identities from the same fit/encoding generation. Newer proxies remain usable,
 /// including offline: staleness is a rebuild hint, never a decoding requirement.
-fn header_is_stale(head: &serde_json::Value, look: bool, lens_key: u64) -> bool {
+fn header_is_stale(head: &serde_json::Value, look: bool, measured: bool, lens_key: u64) -> bool {
     let enc = header_encode_version(head);
     let fit = header_look_version(head);
     let current_fit = u64::from(crate::camera_preview::LOOK_VERSION);
-    enc < ENCODE_VERSION
+    enc < required_encode_version(measured)
         || (look
             && (fit < current_fit
-                || (fit == current_fit && enc == ENCODE_VERSION && head.get(LENS_FIELD).and_then(serde_json::Value::as_u64) != Some(lens_key))))
+                || (fit == current_fit && enc <= ENCODE_VERSION && head.get(LENS_FIELD).and_then(serde_json::Value::as_u64) != Some(lens_key))))
 }
 
-/// [`is_stale_for`] for a photo that takes the per-file camera look: both conditions apply.
+/// [`is_stale_for`] for a photo that takes the per-file camera look and whose camera has measured looks: every
+/// condition applies.
 pub fn is_stale(path: &Path) -> bool {
-    is_stale_for(path, true)
+    is_stale_for(path, true, true)
 }
 
 /// The `(LOOK_VERSION, SOURCE_VERSION)` the complete proxy at `path` was written by (a missing or malformed one: 0), or

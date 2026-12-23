@@ -385,7 +385,8 @@ settings are not part of the looks (each is the camera's default). A smart previ
 encoding version 5 also the matrix and table it was made with, so while the original is offline a look is shown and
 exported from it approximately. A smart preview from an older version has neither: the photo is shown with its starting
 look, the Edit and Profiles panels say so (`profiles.menu` as `notice`), and an export fails until the original is back or
-another profile is chosen. Convert to DNG skips a photo with a look, which would lose it. A colour or luminance range mask
+another profile is chosen. Only the previews of raws from a camera with measured looks are rebuilt for version 5; the
+previews of every other photo stay as they are. Convert to DNG skips a photo with a look, which would lose it. A colour or luminance range mask
 selects on the look's decode, whose saturated colours differ a little from the plain one's. A photo with an AI-denoised picture is decoded plainly,
 and so is every photo in the web build, which has no separate decode for looks: their looks undo the table
 approximately. So does a look previewed on a photo without one, in the loupe while it is hovered and in the profile
