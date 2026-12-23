@@ -63,6 +63,14 @@ impl Session {
             // the size params are read in a fixed order, not "the call's first": a preset's `resize`
             // or `longEdge` left in place would win over the call's `percent`
             if own.iter().any(|(k, v)| size(k) && !v.is_null()) {
+                // `dontEnlarge` isn't part of the size: the preset's stays, also one inside its `resize`,
+                // unless the call's `resize` has its own (one beside `resize` would win over it)
+                let flag = |v: Option<&Value>| v.and_then(|v| v.get("dontEnlarge")).and_then(Value::as_bool);
+                if flag(own.get("resize")).is_some() {
+                    o.remove("dontEnlarge");
+                } else if let Some(nested) = flag(o.get("resize")) {
+                    o.entry("dontEnlarge").or_insert(json!(nested));
+                }
                 o.retain(|k, _| !size(k) && k != "fit");
             }
             for (k, v) in own.iter().filter(|(k, _)| *k != "preset") {

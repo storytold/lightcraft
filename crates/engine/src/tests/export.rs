@@ -208,6 +208,20 @@ fn a_size_in_the_call_replaces_the_presets_size() {
     assert!(!smaller.dont_enlarge, "the preset's dontEnlarge stays");
     assert_eq!(size(&s, json!({"preset": "Big", "longEdge": 0})), None, "0 = full size");
     assert_eq!(size(&s, json!({"preset": "Big", "longEdge": null})), Some(saved));
+    // also when the preset has it only inside its `resize`; the call's own flag wins, inside its `resize` or beside it
+    let nested = json!({"resize": {"mode": "longEdge", "value": 4000, "dontEnlarge": false}});
+    s.execute("export.savePreset", &json!({"name": "Nested", "params": nested})).unwrap();
+    for preset in ["Big", "Nested"] {
+        let keeps_small = |own: serde_json::Value| {
+            let mut p = own;
+            p["preset"] = json!(preset);
+            size(&s, p).unwrap().dont_enlarge
+        };
+        assert!(!keeps_small(json!({"longEdge": 3000})), "{preset}");
+        assert!(!keeps_small(json!({"resize": {"mode": "longEdge", "value": 3000}})), "{preset}");
+        assert!(keeps_small(json!({"resize": {"mode": "longEdge", "value": 3000, "dontEnlarge": true}})), "{preset}");
+        assert!(keeps_small(json!({"longEdge": 3000, "dontEnlarge": true})), "{preset}");
+    }
     // and a preset's `width` gives way to the call's `longEdge`
     s.execute("export.savePreset", &json!({"name": "Wide", "params": {"width": 64}})).unwrap();
     assert_eq!(size(&s, json!({"preset": "Wide", "longEdge": 800})).map(|r| r.mode), Some(ResizeMode::LongEdge));
