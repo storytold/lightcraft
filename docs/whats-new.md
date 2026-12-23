@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Scripts: deleting another mask's last component keeps the selected mask
+- `mask.component` with `action: "delete"` on the only component of a mask that is not the selected one deletes
+  that mask and leaves the selection alone. Before, the selection jumped to the last mask, so a following command
+  without an `id` edited the wrong one. The Masking panel was not affected.
+
 ### Fewer file checks for the Missing Photos count
 - With My Photos open, LightCraft checks library files in the background and updates the count as files
   disappear or return. It checks new and moved files as they change. Rating a photo, adding a keyword or
