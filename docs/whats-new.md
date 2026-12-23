@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Exports keep the exposure compensation
+- A photo exported as JPEG, TIFF, PNG, WebP, AVIF, JPEG XL, PSD or a DNG of the rendered photo with Metadata set to
+  **All** now carries the exposure compensation the camera recorded, beside the shutter time, aperture and ISO.
+  Before, it was left out, so other apps showed the export with none. **No camera**, **Copyright** and **None**
+  leave it out as they do the other capture settings. Original and raw-data DNG exports are unchanged.
+
 ### Preview a Color Mixer band's range
 - Hold **Alt** (**Option** on a Mac) while dragging a **Hue**, **Saturation** or **Luminance** slider to see the
   selected colours against grey. The preview and histogram leave out that band's edits until you release Alt.
