@@ -45,6 +45,8 @@ pub struct Walked {
     /// offline): the walk skipped them and carried on. Only a refused listing counts, not an
     /// entry inside a listed folder that couldn't be examined.
     pub unreadable: usize,
+    /// Entries of a listed folder that couldn't be read or told a file from a folder: the walk left them out.
+    pub entry_errors: usize,
     /// Links whose target's metadata could not be read (an error other than `NotFound`). They stay in
     /// [`Walked::files`] when `keep` accepts them, so what follows reports them.
     pub inaccessible: usize,
@@ -378,6 +380,7 @@ fn walk(
         let mut complete = true;
         for e in rd {
             let Ok(e) = e else {
+                out.entry_errors = out.entry_errors.saturating_add(1);
                 complete = false;
                 continue;
             };
@@ -419,7 +422,10 @@ fn walk(
             if is_hidden {
                 continue;
             }
-            let Ok(ft) = ft else { continue };
+            let Ok(ft) = ft else {
+                out.entry_errors = out.entry_errors.saturating_add(1);
+                continue;
+            };
             let dir = if ft.is_symlink() {
                 if library.as_ref().is_some_and(|l| l.keeps_file_out(&p)) {
                     continue;

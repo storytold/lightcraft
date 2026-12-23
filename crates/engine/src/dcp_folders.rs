@@ -471,10 +471,11 @@ pub fn scan(roots: &[PathBuf], previous: &Index) -> Index {
         let inside = |p: &Path| !is_link(p) || !leads_outside(root, p);
         let is_dcp = |f: &Path| f.extension().is_some_and(|x| x.eq_ignore_ascii_case("dcp"));
         let walked = crate::walk::files_in_entering(root, None, crate::walk::Limits::default(), |f| is_dcp(f) && inside(f), inside);
-        let mut r = Root { path: shown, found: true, files: walked.files.len(), profiles: 0, failed: walked.unreadable, truncated: walked.truncated };
-        index.failed_count += walked.unreadable;
-        if walked.unreadable > 0 && index.failed.len() < MAX_FAILURES {
-            let error = format!("{} folders in it could not be read", walked.unreadable);
+        let missed = walked.unreadable.saturating_add(walked.entry_errors);
+        let mut r = Root { path: shown, found: true, files: walked.files.len(), profiles: 0, failed: missed, truncated: walked.truncated };
+        index.failed_count += missed;
+        if missed > 0 && index.failed.len() < MAX_FAILURES {
+            let error = format!("{missed} folders or entries in it could not be read");
             index.failed.push(Failure { path: r.path.clone(), error });
         }
         for f in walked.files {
