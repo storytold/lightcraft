@@ -6,7 +6,7 @@ use super::prefs::display_profile_dir;
 use super::win_screen_profile;
 use super::{Launch, LibraryProblem, Services, Session, appearance, editors};
 #[cfg(target_os = "macos")]
-use super::{reduce_motion, screen_profile};
+use super::{keep_awake, reduce_motion, screen_profile};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use lightcraft_ui_egui::ScreenProfile;
 
@@ -259,6 +259,7 @@ pub(crate) fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::
                 .map(|p| p.to_string_lossy().to_string())
         })),
         // atomic (temp file + sync + rename): a failed write never leaves a truncated file
+        publish_new: lightcraft_engine::export::Disk::native().publish_new,
         write_shared: Some(std::sync::Arc::new(lightcraft_engine::export::write_file)),
         write: Some(Box::new(lightcraft_engine::export::write_file)),
         write_new: Some(Box::new(lightcraft_engine::export::write_file_new)),
