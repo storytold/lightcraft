@@ -133,8 +133,9 @@ kernels (`wgsl/bm3d_*.wgsl`) keep their working arrays at module scope (`var<pri
 generated per array, `bm3d_transform.wgsl`) and accumulate in `array<f32, 4>` instead. A GPU test that only records a
 skip when the device cannot build the kernels hides this, so read the skip note (`cargo test … -- --nocapture`).
 
-**Off the startup path.** The compute device is created on a background thread once the window is
-up (`gpu::warm_up` from the first frame's settings), and never while GPU rendering is off: with
+**Off the startup path.** The compute device is created on a background thread (`gpu::warm_up`),
+started when the library has photos, launch files are opened, a render needs it or `app.gpu` asks for
+it; an empty window starts none. It is never created while GPU rendering is off: with
 Settings ▸ Performance ▸ *Use the GPU for rendering* unchecked (applied before the window opens),
 `LIGHTCRAFT_GPU=0` or `LIGHTCRAFT_GPU_BACKEND=off`, no GPU driver is loaded for rendering at all.
 
@@ -177,8 +178,20 @@ harmless: rendering is then on the CPU until the box is checked again. The senti
 device and every kernel build; a crash while the window's renderer starts is avoided by the backend defaults above
 or worked around with `LIGHTCRAFT_GPU_BACKEND`.
 
-**The window's renderer and its fallback (Windows).** Before the window opens, each renderer is probed in
-order: DX12, Vulkan, GL, then eframe's OpenGL renderer (glow). A probe creates a device and builds egui's
+**The window's renderer and its fallback (Windows).** The default probe order is DX12, GL (if
+compiled in), then eframe's OpenGL renderer (glow). Vulkan requires an explicit request.
+
+LightCraft runs DX12 probes one at a time. Each probe gets 30 seconds for instance creation and
+adapter selection (#6489). On timeout, renders can continue on the CPU and the window tries the
+next renderer. The process skips subsequent DX12 lookups. The deadline cannot cancel a call
+inside the driver and does not cover device creation or shader compilation. For the compute devices
+(render, denoise, faces, SAM 3) the lookup runs under the init marker on the worker itself, so after a
+timeout the marker stays until the driver returns and the worker has dropped any late result: if the
+process ends first, the next launch finds it and starts with GPU rendering off instead of stalling
+again. The window probe has its own marker. `lightcraft-cli` closes the GPU gate when its command
+ends and waits up to 2 s for such a worker (like the desktop app's quit), then exits anyway.
+
+After selecting an adapter, the window probe creates a device and builds egui's
 pipeline inside wgpu error scopes, so a driver that cannot compile egui's shaders ("The parameter is
 incorrect. (0x80070057)" in `egui_pipeline`) is logged and skipped instead of killing the app; no pop-up
 unless that renderer was forced (#1624). The renderer
@@ -259,12 +272,23 @@ walks the drive.
   `aux` buffer, trilinear like `Lut3d::apply`, after grain), masks with Refine Edges (the cross
   guided filter of Auto Mask, blended by √refine before the mask's invert and amount) and soft
   proofs into a colour space (proof-space gamut mapping and both gamut warnings, into an output
-  space or a display). The float HDR render (`OutputDepth::F32Hdr`) takes the GPU path too: the
-  `finish` kernel keeps values up to the edit's peak, encodes with the exact sRGB curve and writes
-  three linear floats per pixel into `out` (within 1 step of 8 on the sRGB curve of the CPU's float
-  render, 0.02 on average: `hdr_float_render_matches`). These render on the CPU: 16-bit and linear float exports,
-  Visualize HDR (it draws the float render over the 8-bit one), and soft proofs to an output device's
-  profile (a printer or paper profile).
+  space or a display).
+- High-bit-depth exports use the exact sRGB curve before curves and grain. For 16-bit SDR
+  (`U16`), the finish kernel applies the output space's transfer curve and rounds to the nearest
+  16-bit value without dithering. Linear float (`F32Linear`) stays in 0–1. HDR float (`F32Hdr`)
+  keeps values up to the edit's peak. The encoders receive the same sample types as on the CPU.
+  A 16-bit SDR or linear float file export skips the 8-bit preview and histogram on both paths.
+  Its dimensions come from the deep image. Preview requests and HDR checks still get the 8-bit image.
+  For batches of these SDR exports, one photo can render while earlier photos encode. The batch
+  holds each photo's memory reservation through encoding and admits at most one extra render.
+  Source decoding, denoising and AI Defringe stay in parallel across the batch's lanes: a photo takes
+  the single render slot only for the develop step, after its source is loaded.
+  A batch takes this path only when the GPU will attempt every photo; one with a device-profile
+  soft proof keeps the whole-photo lanes, so its CPU renders still run side by side.
+  If the GPU stops in the middle of a staged batch, the remaining photos no longer wait for the
+  render slot: they render on the CPU side by side, still within the memory gate and the encoders.
+- Visualize HDR (it draws the float render over the 8-bit one) and soft proofs to an output device's
+  profile (a printer or paper profile) render on the CPU.
 - Anything the GPU path cannot do returns `None` and the CPU renders instead: no adapter (CI
   machines, software-only adapters), `LIGHTCRAFT_GPU=0` or `LIGHTCRAFT_GPU_BACKEND=off` (whole
   process; see [Backends](#backends-environment-variables-and-troubleshooting-issue-136)), the `app.gpu {enabled}`
@@ -318,6 +342,13 @@ walks the drive.
 - Stage cache: `GpuStages` mirrors `StageCache` (same keys: source identity + `geo`, `lin_key`,
   per-plane radii) and lives in it as an extension, so the UI needs no change. The uploaded source is
   kept per view. A tone / colour / exposure drag re-runs one dispatch of `finish` plus the readback.
+  Both renderers keep one alpha plane per evaluated mask in each stage entry. The cache key
+  covers the components, Refine Edges, Invert, Amount, coordinate frame (`on_photo`) and
+  geometry. Masks that depend on image content also use `lin_key`. Luminance range, colour
+  range and Sky include global exposure. The cache tracks source mattes by weak reference.
+  Changing a mask’s exposure reuses its alpha. Changing Amount recomputes it. A new zoom
+  window changes geometry and needs its own planes. Both caches count retained alpha planes
+  in their memory budgets.
 - One command encoder per render; the only mid-render readback is the airlight samples (dehaze, when
   the dark channel is recomputed). Dropped buffers are recycled (exact size, ≤ 2 GB pool) once the
   thread that dropped them has submitted — allocating and zero-filling fresh 100–300 MB buffers
@@ -355,7 +386,7 @@ cannot vouch for:
 - **Limits.** The device is created with the adapter's limits; every buffer is checked against
   `min(max_storage_buffer_binding_size, max_buffer_size)` when it is created. If RGB f32 or the packed mask
   and chroma planes exceed that limit (24 MP RGB needs 275 MiB on a 128 MiB adapter), ordinary
-  8-bit and float HDR renders without a view's stage cache (exports) prepare the full frame on the CPU. This keeps neighbourhood
+  exports at any depth prepare the full frame on the CPU. This keeps neighbourhood
   filters and global values such as dehaze airlight consistent. The GPU finishes one band of
   rows at a time, using local buffer indices and full-frame coordinates for vignette, grain
   and dither. The same input buffers are refilled after each checked readback. Mask and
@@ -368,17 +399,21 @@ cannot vouch for:
   Host memory still scales with the full frame. Oversized diagnostic overlays, a row that cannot fit, or an oversized auxiliary
   table still trigger CPU fallback. Dispatches stay under 65535 workgroups per dimension
   (`groups1` folds 1-D kernels onto two axes).
-- **Sanity checks on the result.** The output buffer is cleared before the per-pixel stage, which
-  writes alpha 255 everywhere: any pixel without it means work did not run, and the GPU is not used
-  again (`incomplete image`). An entirely black result (n ≥ 4096 pixels) is re-rendered on the CPU
-  for that render only — a really black photo costs one extra CPU render, nothing else; there are
-  no false positives because the CPU result is what is returned.
+- **Sanity checks on the result.** The output buffer is cleared before the per-pixel stage.
+  Each 8-bit pixel gets alpha 255. For deeper output, each RGB channel gets a marker in the
+  high bit of its own 32-bit word, so even a zero sample can be distinguished from a missing
+  write. For U16, a second kernel checks those markers and packs two samples into each word
+  before readback. Each group records how many of its 512 pixels were complete in a separate
+  word after the payload. A group that never ran leaves a zero count, even on an all-black frame.
+  A missing marker or incomplete group stops GPU use (`incomplete image`). For 8-bit and HDR output, an
+  entirely black preview (n ≥ 4096 pixels) triggers a CPU retry. For 16-bit and linear float SDR
+  exports, a fully written black image is valid. Deep shadows can also round to black in the preview.
 
 | failure | this render | later renders |
 |---|---|---|
 | buffer over the device limit | CPU | GPU |
 | out of device memory | CPU (buffer pool emptied) | GPU |
-| entirely black result | CPU | GPU |
+| entirely black 8-bit or HDR preview | CPU | GPU |
 | validation / internal error, device lost, readback failure or timeout, incomplete image, panic | CPU | CPU (whole process) |
 
 **Diagnosing.** `ui.inspect` → `perf.gpu` (adapter in use), `perf.gpuReason` (why renders don't use
@@ -416,6 +451,10 @@ fresh ones. `windows_match` runs the settings cases again as a window of a 3000 
 from outside the window: the vignette geometry arrives as the `VIG_VIEW` parameter, the airlight and
 noise-reduction size come from the whole frame, and a window that spots or Auto Mask strokes grew is
 cut back after the readback. The tests skip (pass with a note) when no adapter exists.
+`deep_sdr_gradients_match_at_export_depth` also compares the native samples of 16-bit (`U16`) and
+linear float (`F32Linear`) exports at export depth, in sRGB, ProPhoto and Rec. 2020, with a crop and
+with forced bands. The bounds are **mean |Δ| < 1 and max |Δ| ≤ 8 steps of 16 bits** for `U16`, and
+**|Δ| ≤ 2·10⁻⁶ + 2·10⁻⁴·|CPU value|** for each `F32Linear` sample.
 
 **AMD Radeon 8060S (RADV STRIX_HALO, Vulkan 1.4, Mesa 26.2.4, Linux 7.2), 2026-10-12**, the first
 non-Apple GPU verified: all 16 tests pass, 135 compared cases. 124 differ by max 1 LSB, 10 are
@@ -498,7 +537,7 @@ passes on a 24 MP plane.
 
 GPU timings include the readback of the 8-bit result and the histogram. Device creation + kernel
 compilation: ~0.4 s once per process — the desktop app starts it on a background thread at launch
-(`lightcraft_gpu::warm_up`), so the first loupe render doesn't wait for it; other processes create
+(`lightcraft_gpu::warm_up`, started when photos, launch files or an explicit GPU request first need it; an empty window starts none), so the first loupe render doesn't wait for it; other processes create
 the device on their first GPU render. `lightcraft_gpu::ready()` asks without blocking.
 
 On Windows / DX12 the kernels cost more: FXC compiles each pipeline single-threaded inside
@@ -511,8 +550,10 @@ and build time.
 
 ## Drawing renders straight from the GPU
 The desktop app creates the window's wgpu device with the adapter's limits and hands it to the GPU
-renderer (`lightcraft_gpu::adopt_window_device`, on a background thread at startup: the kernels
-build there; the crash sentinel covers it), so rendering and drawing share one device. A slider
+renderer (the app offers it at window creation with `lightcraft_gpu::offer_window_device`; the
+`gpu::warm_up` thread takes it up with `lightcraft_gpu::adopt_window_device` when photos, launch files,
+a render or an explicit GPU request first need the GPU: the kernels build there; the crash sentinel
+covers it), so rendering and drawing share one device. A slider
 drag's drafts of the views (Detail, Before, the zoomed window, hover, Compare, the second window)
 are then marked `RenderJob::on_screen`: the render ends in an `Rgba8Unorm` texture
 (`lightcraft_gpu::render_display` → `Output::Display`) that egui-wgpu draws as a native texture

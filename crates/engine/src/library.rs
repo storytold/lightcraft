@@ -25,7 +25,8 @@
 //! batch in flight (what arrived during one sync). A write that thread
 //! can't make is held and retried, counts as unsaved ([`Session::unsaved`]) and makes a snapshot
 //! due. When that write fails the command returns
-//! [`EngineError::NotSaved`]: its change stays applied in memory and queued, and every later save
+//! [`EngineError::NotSaved`] (`photo.editExternal`, whose copies the caller must learn of, answers with
+//! them and the error as `notSaved` instead): its change stays applied in memory and queued, and every later save
 //! retries the queue ([`Session::unsaved`] reports it meanwhile), so nothing is lost once the
 //! disk is writable again. The log is compacted into a snapshot when it
 //! grows (see [`lightcraft_catalog::SnapshotPolicy`]; written by a worker thread on native, see
@@ -123,8 +124,11 @@ pub fn library_state(dir: &Path) -> std::io::Result<bool> {
     Ok(false)
 }
 
-/// The default library location: `$LIGHTCRAFT_LIBRARY` if set, else `~/Pictures/LightCraft Library`
-/// (`%USERPROFILE%\Pictures\LightCraft Library` on Windows).
+/// The default library location: `$LIGHTCRAFT_LIBRARY` if set, else `LightCraft Library` in the
+/// user's Pictures folder ([`pictures_folder`]). A library already in `~/Pictures/LightCraft Library`
+/// stays the default, so one made before LightCraft followed a renamed or translated Pictures folder
+/// keeps opening (issue #6044). That is checked on disk: a launch asks for it only when nothing
+/// else names the library.
 pub fn default_dir() -> Option<PathBuf> {
     // A Nightly profile opens its own library: an inherited LIGHTCRAFT_LIBRARY could otherwise point
     // Nightly's catalog at Stable's library (the launch-profile validator refuses that variable too).
@@ -134,8 +138,117 @@ pub fn default_dir() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("LIGHTCRAFT_LIBRARY").filter(|p| !p.is_empty()) {
         return Some(PathBuf::from(p));
     }
-    let home = if cfg!(windows) { std::env::var_os("USERPROFILE") } else { std::env::var_os("HOME") }?;
-    Some(PathBuf::from(home).join("Pictures").join(DEFAULT_NAME))
+    let home = pictures_home();
+    let pictures = pictures_folder_in(home.as_deref(), desktop_pictures())?;
+    Some(default_dir_in(home.as_deref(), &pictures))
+}
+
+/// The user's Pictures folder: the one the desktop names (`XDG_PICTURES_DIR` in `user-dirs.dirs`
+/// on Linux and the BSDs, which a desktop in another language sets to its own name, such as
+/// `~/Afbeeldingen`; the Pictures known folder on Windows, which can be moved), else `Pictures` in
+/// the home folder (always on macOS, where the Finder only translates the name it shows). `None`
+/// only when there is neither.
+pub fn pictures_folder() -> Option<PathBuf> {
+    pictures_folder_in(pictures_home().as_deref(), desktop_pictures())
+}
+
+/// The Pictures folder the desktop names, if it names one.
+fn desktop_pictures() -> Option<PathBuf> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let named = dirs::picture_dir();
+    #[cfg(target_arch = "wasm32")]
+    let named = None;
+    named
+}
+
+/// The home folder the Pictures folder is found in: [`home_folder`], and on Windows `HOME` when
+/// `USERPROFILE` isn't set (as the default export folder always allowed). Only an absolute one: a
+/// relative one would be taken against the working folder.
+fn pictures_home() -> Option<PathBuf> {
+    pictures_home_from(cfg!(windows), |name| std::env::var_os(name))
+}
+
+fn pictures_home_from(windows: bool, var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let fallback = || windows.then(|| var("HOME")).flatten().filter(|h| !h.is_empty()).map(PathBuf::from);
+    home_folder_from(windows, &var).or_else(fallback).filter(|h| h.is_absolute())
+}
+
+/// [`pictures_folder`] for `home` and the folder the desktop named (`desktop`).
+fn pictures_folder_in(home: Option<&Path>, desktop: Option<PathBuf>) -> Option<PathBuf> {
+    // a relative answer would be taken against the working folder: `~/Pictures` instead
+    desktop.filter(|p| p.is_absolute()).or_else(|| home.map(|h| h.join("Pictures")))
+}
+
+/// Where the default library was made before it followed the desktop's Pictures folder.
+fn legacy_default_dir(home: &Path) -> PathBuf {
+    home.join("Pictures").join(DEFAULT_NAME)
+}
+
+/// [`default_dir`] for `home` and its Pictures folder: the library in `~/Pictures` while there is
+/// one (or it can't be told whether there is: the old default is kept rather than a new, empty
+/// library made beside it), else the one in `pictures`.
+fn default_dir_in(home: Option<&Path>, pictures: &Path) -> PathBuf {
+    if let Some(legacy) = home.map(legacy_default_dir)
+        && library_state(&legacy).unwrap_or(true)
+    {
+        return legacy;
+    }
+    pictures.join(DEFAULT_NAME)
+}
+
+#[cfg(test)]
+mod default_dir_tests {
+    use super::{DEFAULT_NAME, default_dir_in, pictures_folder_in, pictures_home_from};
+    use std::ffi::OsString;
+    use std::path::{Path, PathBuf};
+
+    fn temp_home(label: &str) -> PathBuf {
+        let home = std::env::temp_dir().join(format!("lightcraft-default-dir-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        home
+    }
+
+    #[test]
+    fn a_translated_pictures_folder_gets_the_new_library() {
+        let home = temp_home("translated");
+        let pictures = pictures_folder_in(Some(&home), Some(home.join("Afbeeldingen"))).unwrap();
+        assert_eq!(pictures, home.join("Afbeeldingen"));
+        let dir = default_dir_in(Some(&home), &pictures);
+        assert!(dir.starts_with(home.join("Afbeeldingen")), "{}", dir.display());
+        assert!(!dir.starts_with(home.join("Pictures")), "{}", dir.display());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_library_already_in_home_pictures_keeps_opening() {
+        let home = temp_home("legacy");
+        let legacy = home.join("Pictures").join(DEFAULT_NAME);
+        std::fs::create_dir_all(&legacy).unwrap();
+        // an empty folder there is not a library: the desktop's Pictures folder gets it
+        assert!(default_dir_in(Some(&home), &home.join("Afbeeldingen")).starts_with(home.join("Afbeeldingen")));
+        std::fs::write(legacy.join(lightcraft_catalog::journal::SNAPSHOT), b"").unwrap();
+        assert_eq!(default_dir_in(Some(&home), &home.join("Afbeeldingen")), legacy);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Windows without `USERPROFILE` still finds a Pictures folder (the default export folder
+    /// read `HOME` there before #6044), and the desktop's own folder needs no home at all.
+    #[test]
+    fn the_pictures_folder_is_found_without_userprofile() {
+        let home = if cfg!(windows) { "C:\\Users\\example" } else { "/home/example" };
+        let only_home = |name: &str| (name == "HOME").then(|| OsString::from(home));
+        let found = pictures_home_from(true, only_home);
+        assert_eq!(found.as_deref(), Some(Path::new(home)));
+        assert!(pictures_folder_in(found.as_deref(), None).is_some_and(|p| p.starts_with(home)));
+        // the other platforms read HOME already; an empty or relative one is no home
+        assert_eq!(pictures_home_from(true, |_| Some(OsString::new())), None);
+        assert_eq!(pictures_home_from(false, |_| Some(OsString::from("relative"))), None);
+        // the desktop's absolute folder is used with no home
+        let desktop = Path::new(home).join("Afbeeldingen");
+        assert_eq!(pictures_folder_in(None, Some(desktop.clone())), Some(desktop));
+        assert_eq!(pictures_folder_in(None, None), None);
+    }
 }
 
 /// The user's home folder (`%USERPROFILE%` on Windows, `$HOME` elsewhere); `None` when the host has
@@ -1317,6 +1430,8 @@ impl Session {
             crate::cmd::previews::refresh_stale_smart_previews(self);
         }
         self.library_identity = std::sync::Arc::new(());
+        self.trash_retry_survey = None;
+        self.last_failed_trash_commit.clear();
         // a library open is a new session for the low-disk alert: look at the drive now
         self.disk_alert.reset();
         self.check_disk_space(true);
@@ -1404,6 +1519,7 @@ impl Session {
     fn persist_changes(&mut self) -> Result<()> {
         let Some(lib) = self.library.as_mut() else { return Ok(()) };
         if !self.pending_log.is_empty() {
+            lib.journal.omit_deferred_recipes(&mut self.pending_log);
             let upgrade = lib.journal.needs_snapshot_for(&self.pending_log);
             if upgrade && lib.snapshot_retry_at.is_some_and(|t| web_time::Instant::now() < t) {
                 // the last snapshot failed a moment ago: the ops stay queued, the retry waits
@@ -1589,6 +1705,8 @@ impl Session {
             self.finish_prep_handoff();
             self.release_preview_budget(true);
             self.library_identity = std::sync::Arc::new(());
+            self.trash_retry_survey = None;
+            self.last_failed_trash_commit.clear();
         }
         Ok(())
     }
