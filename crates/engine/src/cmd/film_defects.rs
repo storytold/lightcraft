@@ -19,6 +19,9 @@ use super::{CommandSpec, bad, bool_or, cmd, f64_or, has_active};
 use crate::media::{SourceLevel, SourceRef};
 use crate::{PhotoId, Result, Session};
 
+/// Why a photo whose original is offline is not searched.
+pub const SMART_PREVIEW_ONLY: &str = "only a smart preview is available, and it is too small to search for film defects: reconnect the original";
+
 /// Most spots one run adds.
 pub const MAX_SPOTS: usize = 400;
 
@@ -242,7 +245,7 @@ pub(crate) fn run_capped(
 ) -> std::result::Result<Detected, String> {
     let loaded = plan.source.load_source()?;
     if loaded.from_proxy {
-        return Err("only a smart preview is available, and it is too small to search for film defects: reconnect the original".into());
+        return Err(SMART_PREVIEW_ONLY.into());
     }
     let img = &loaded.image;
     let info = loaded.info_or(plan.info.clone());
@@ -508,7 +511,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Find Film Defects",
         [],
         None,
-        "{sensitivity?: 0..100 (35; 75 with an area), add?: bool (true), pxPerMm?: pixels per millimeter of film (the TIFF's resolution tag, else the long edge over 36 mm), area?: {x0, y0, x1, y1} (normalized, as spots; search only there) or \"crop\" (the photo's crop, with its straighten angle; the whole scan when there is no crop)} — find dust, hairs and scratches on a film scan (marks that are dark in every channel, read at the scan's full size before the negative is converted) and add a heal spot on each, a dot for a speck and a stroke for a hair or scratch (one undo step, at most 400 spots; findings inside an existing spot are left out, and a stroke that leaves the area is cut at its edge; refused while the photo is being adjusted in an interaction) → {spots: [{x, y, size, kind, points?}], added, skipped: {weak, shape, edge, colored, glow, soft, line, parallel, duplicate, noSource}, capped, truncated} (the counts are of findings, and a long one takes several spots; truncated: the scan has more marks than one run reads, so search an area for the rest)",
+        "{sensitivity?: 0..100 (35; 75 with an area), add?: bool (true), pxPerMm?: pixels per millimeter of film (the TIFF's resolution tag, else the long edge over 36 mm), area?: {x0, y0, x1, y1} (normalized, as spots; search only there) or \"crop\" (the photo's crop, with its straighten angle; the whole scan when there is no crop)} — find dust, hairs and scratches on a film scan (marks that are dark in every channel, read at the scan's full size before the negative is converted) and add a heal spot on each, a dot for a speck and a stroke for a hair or scratch (one undo step, at most 400 spots; findings inside an existing spot are left out, and a stroke that leaves the area is cut at its edge; refused while the photo is being adjusted in an interaction) → {spots: [{x, y, size, kind, points?}], added, skipped: {weak, shape, edge, colored, glow, soft, line, parallel, duplicate, noSource}, capped, truncated} (the counts are of findings, and a long one takes several spots; truncated: the scan has more marks than one run reads, so search an area for the rest). The app searches in the background and answers {pending: true}: activity.list shows the search, ui.inspect's status how it ended; wait: true runs it in place and returns the report",
         has_active,
         |s, p| {
             let c = "spot.findFilmDefects";

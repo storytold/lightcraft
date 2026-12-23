@@ -10,7 +10,7 @@ use std::sync::{
 
 pub(crate) const LABEL: &str = "Finding film defects";
 const ID: &str = "spot.findFilmDefects";
-const RUNNING: &str = "Find Film Defects is already running";
+pub(crate) const RUNNING: &str = "Find Film Defects is already running";
 /// Why the browser build does not search in the background: it has no worker for it, so the search would hold the
 /// page until it ends, with no progress and no way to stop it.
 pub(crate) const UNSUPPORTED_IN_BROWSER: &str = "Find Film Defects needs the desktop app.";
@@ -49,7 +49,7 @@ fn start(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     }
     check_interaction(app, p)?;
     let plan = engine::plan(&mut app.session, p, ID).map_err(|e| e.to_string())?;
-    let file = photo_file(app, &plan);
+    let read = read_from(app, &plan);
     let cancel = Arc::new(AtomicBool::new(false));
     let flag = cancel.clone();
     let stopped = cancel.clone();
@@ -65,15 +65,29 @@ fn start(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
         move |app, ctx, (plan, found)| {
             // a stop that came after the worker finished still stops the apply
             let found = if stopped.load(Ordering::Relaxed) { Err("cancelled".to_string()) } else { found };
-            let message = match found.and_then(|found| apply(app, &plan, &file, found)) {
-                Ok(outcome) => outcome.message(),
-                Err(e) if e == "cancelled" => crate::i18n::tr("Find Film Defects stopped").to_string(),
-                Err(e) => e,
-            };
-            app.toast(ctx, message);
+            finish(app, ctx, found.and_then(|found| apply(app, &plan, &read, found)));
         },
     )?;
     Ok(json!({"pending": true}))
+}
+
+/// Tells how a search ended, in a toast and in the status text (`ui.inspect` reads that: the command itself answered only
+/// `pending`). What went wrong or is left to heal stays long enough to read.
+fn finish(app: &mut LightcraftApp, ctx: &egui::Context, result: Result<Outcome, String>) {
+    let (message, brief) = match result {
+        Ok(outcome) => (outcome.message(), outcome.complete()),
+        Err(e) if e == "cancelled" => (crate::i18n::tr("Find Film Defects stopped").to_string(), true),
+        Err(e) => {
+            log::warn!("{ID}: {e}");
+            (if e == engine::SMART_PREVIEW_ONLY { crate::i18n::tr(engine::SMART_PREVIEW_ONLY).to_string() } else { e }, false)
+        }
+    };
+    app.ui.status = message.clone();
+    if brief {
+        app.toast(ctx, message);
+    } else {
+        app.toast_error(ctx, message);
+    }
 }
 
 /// What a finished search did: the spots it added, and what it found and did not heal (counts of film defects).
@@ -86,6 +100,11 @@ struct Outcome {
 }
 
 impl Outcome {
+    /// Nothing that was found is left to heal.
+    fn complete(&self) -> bool {
+        self.unsourced == 0 && self.capped == 0 && !self.truncated
+    }
+
     /// Everything the user has to know: the spots added, or why none was, and what is left to heal.
     fn message(&self) -> String {
         let s = |n: usize| if n == 1 { "" } else { "s" };
@@ -110,20 +129,39 @@ impl Outcome {
     }
 }
 
-/// Where a photo's file is, its size and its content hash: Reload from Disk updates the last two when
-/// the file was replaced.
-type PhotoFile = (lightcraft_catalog::Source, u64, Option<String>);
-
-fn photo_file(app: &LightcraftApp, plan: &engine::Plan) -> Option<PhotoFile> {
-    app.session.catalog.photo(plan.id).map(|p| (p.source.clone(), p.file_size, p.content_hash.clone()))
+/// What the search read of a photo besides its settings.
+#[derive(Clone, Debug, PartialEq)]
+struct Read {
+    /// Where the file is, its size and its content hash: Reload from Disk updates the last two when the file was replaced.
+    file: (lightcraft_catalog::Source, u64, Option<String>),
+    /// The lens profile the catalog holds, which places the spots: choosing another one, or a new lens database, changes it
+    /// and not the settings. (The file's own correction is not in it: it changes only with the file, and the catalog can
+    /// note it at any time.)
+    lens: u64,
+    /// The imported camera profile the scan is decoded with.
+    camera_profile: Option<String>,
+    deleted: bool,
 }
 
-/// Writes the spots unless the library, the photo's settings or the photo's file changed meanwhile.
-/// Other photos' edits do not matter.
-fn apply(app: &mut LightcraftApp, plan: &engine::Plan, file: &Option<PhotoFile>, found: engine::Detected) -> Result<Outcome, String> {
+fn read_from(app: &LightcraftApp, plan: &engine::Plan) -> Option<Read> {
+    app.session.catalog.photo(plan.id).map(|p| Read {
+        file: (p.source.clone(), p.file_size, p.content_hash.clone()),
+        lens: lightcraft_engine::media::lens_key(p),
+        camera_profile: app.session.media.camera_profile_of(p).map(|(tag, _)| tag),
+        deleted: p.deleted,
+    })
+}
+
+/// Writes the spots unless the library, the photo's settings or anything else the search read of it ([`Read`]) changed
+/// meanwhile. Other photos' edits do not matter.
+fn apply(app: &mut LightcraftApp, plan: &engine::Plan, read: &Option<Read>, found: engine::Detected) -> Result<Outcome, String> {
     let moved = app.session.develop_of(plan.id).is_none_or(|now| now != plan.settings);
-    if app.session.library_generation() != plan.library || photo_file(app, plan) != *file || moved {
+    if app.session.library_generation() != plan.library || read_from(app, plan) != *read || moved {
         return Err(crate::i18n::tr("Find Film Defects was not applied because the photo changed; try again").to_string());
+    }
+    // (the engine refuses this too, in words for a caller that gave it parameters)
+    if !found.spots.is_empty() && app.session.interaction.as_ref().is_some_and(|i| i.photo == plan.id) {
+        return Err(crate::i18n::tr("Find Film Defects was not applied because the photo is being adjusted; try again").to_string());
     }
     let (covered, unsourced, capped, truncated) = (found.duplicates, found.unsourced, found.capped, found.truncated);
     let added = std::cell::Cell::new(0);
@@ -224,7 +262,7 @@ mod tests {
         let mut app = app();
         let a = app.session.active().unwrap();
         let b = app.session.catalog.photos().map(|p| p.id).find(|id| *id != a).unwrap();
-        app.run(ID, json!({})).unwrap();
+        app.run(ID, json!({"area": {"x0": 0.45, "y0": 0.45, "x1": 0.55, "y1": 0.55}})).unwrap();
         let mut d = (*app.session.develop_of(b).unwrap_or_default()).clone();
         d.light.exposure += 0.5;
         app.session.set_develop(b, d, "Edit").unwrap();
@@ -270,22 +308,94 @@ mod tests {
         }
     }
 
-    /// A search whose findings all have spots already says so.
-    #[test]
-    fn a_search_that_finds_only_covered_defects_says_so() {
-        let mut app = app();
-        let plan = engine::plan(&mut app.session, &json!({}), ID).unwrap();
-        let file = photo_file(&app, &plan);
-        let found = |duplicates| engine::Detected {
-            spots: Vec::new(),
-            findings: 0,
+    /// What a search gives that found `spots` dots to heal and `duplicates` covered ones.
+    fn detected(spots: usize, duplicates: usize) -> engine::Detected {
+        let at = |x: f64, y: f64| lightcraft_geom::Point::new(x, y);
+        let spot = |i: usize| engine::Planned { points: vec![at(0.2 + 0.1 * i as f64, 0.5)], size: 0.005, source: at(0.03, 0.0) };
+        engine::Detected {
+            spots: (0..spots).map(spot).collect(),
+            findings: spots,
             skipped: Default::default(),
             capped: 0,
             duplicates,
             unsourced: 0,
             truncated: false,
+        }
+    }
+
+    /// The spots of a search are added as one undo step, also when another photo was edited meanwhile.
+    #[test]
+    fn the_spots_are_added_as_one_undo_step() {
+        let mut app = app();
+        let id = app.session.active().unwrap();
+        let other = app.session.catalog.photos().map(|p| p.id).find(|p| *p != id).unwrap();
+        let plan = engine::plan(&mut app.session, &json!({}), ID).unwrap();
+        let read = read_from(&app, &plan);
+        let mut d = (*app.session.develop_of(other).unwrap()).clone();
+        d.light.exposure += 0.5;
+        app.session.set_develop(other, d, "Edit").unwrap();
+        let undo = app.session.undo.len();
+        assert_eq!(apply(&mut app, &plan, &read, detected(3, 0)).unwrap().added, 3);
+        assert_eq!((app.session.develop_of(id).unwrap().spots.len(), app.session.undo.len()), (3, undo + 1));
+        app.session.execute("edit.undo", &json!({})).unwrap();
+        assert!(app.session.develop_of(id).unwrap().spots.is_empty());
+    }
+
+    /// Everything the search read of the photo besides its settings is checked before the spots are added. The lens profile
+    /// places them: another one chosen while corrections are on refuses the result. The file's own correction, which the
+    /// catalog can note at any time, does not.
+    #[test]
+    fn a_result_for_another_lens_or_a_deleted_photo_is_refused() {
+        use lightcraft_catalog::Op;
+        use lightcraft_develop::{EmbeddedLens, LensSource};
+        let lens = |source, distortion: f32| {
+            let mut l = EmbeddedLens { source, ..Default::default() };
+            l.distortion[0] = distortion;
+            Some(Box::new(l))
         };
-        let [none, covered] = [0, 3].map(|n| apply(&mut app, &plan, &file, found(n)).unwrap().message());
+        let refused = |before: Option<Box<EmbeddedLens>>, change: &dyn Fn(lightcraft_catalog::PhotoId) -> Op| {
+            let mut app = app();
+            let id = app.session.active().unwrap();
+            let mut d = (*app.session.develop_of(id).unwrap()).clone();
+            d.optics.lens_profile = true;
+            app.session.set_develop(id, d, "Lens corrections").unwrap();
+            app.session.catalog.apply(Op::SetEmbeddedLens { id, lens: before }).unwrap();
+            let plan = engine::plan(&mut app.session, &json!({}), ID).unwrap();
+            let read = read_from(&app, &plan);
+            app.session.catalog.apply(change(id)).unwrap();
+            let r = apply(&mut app, &plan, &read, detected(2, 0));
+            assert_eq!(app.session.develop_of(id).unwrap().spots.is_empty(), r.is_err());
+            r.is_err()
+        };
+        let chosen = |v: f32| lens(LensSource::Chosen, v);
+        assert!(refused(chosen(0.01), &|id| Op::SetEmbeddedLens { id, lens: chosen(0.05) }), "another profile chosen");
+        assert!(refused(None, &|id| Op::SetEmbeddedLens { id, lens: lens(LensSource::Database, 0.05) }), "the database's profile looked up");
+        assert!(!refused(None, &|id| Op::SetEmbeddedLens { id, lens: lens(LensSource::File, 0.05) }), "the file's own correction noted");
+        assert!(refused(None, &|id| Op::SetDeleted { id, deleted: true }), "deleted");
+    }
+
+    /// While the photo is being adjusted the spots are not added, and the message is for the user, not for a caller.
+    #[test]
+    fn a_result_during_an_adjustment_is_refused_in_plain_words() {
+        let mut app = app();
+        let plan = engine::plan(&mut app.session, &json!({}), ID).unwrap();
+        let read = read_from(&app, &plan);
+        app.session.execute("develop.beginInteraction", &json!({"label": "Exposure"})).unwrap();
+        let e = apply(&mut app, &plan, &read, detected(1, 0)).err().unwrap();
+        assert!(!e.contains("parameters") && !e.contains(ID), "{e}");
+        // (automation reads the same words)
+        let ctx = egui::Context::default();
+        finish(&mut app, &ctx, Err(e.clone()));
+        assert_eq!((app.ui.status.as_str(), app.ui.toast.as_ref().map(|t| t.0.as_str())), (e.as_str(), Some(e.as_str())));
+    }
+
+    /// A search whose findings all have spots already says so.
+    #[test]
+    fn a_search_that_finds_only_covered_defects_says_so() {
+        let mut app = app();
+        let plan = engine::plan(&mut app.session, &json!({}), ID).unwrap();
+        let read = read_from(&app, &plan);
+        let [none, covered] = [0, 3].map(|n| apply(&mut app, &plan, &read, detected(0, n)).unwrap().message());
         assert_eq!(none, crate::i18n::tr("No film defects found"));
         assert_ne!(covered, none);
     }
@@ -307,8 +417,8 @@ mod tests {
     #[test]
     fn wait_true_runs_in_place() {
         let mut app = app();
-        let reply = app.run(ID, json!({"wait": true, "add": false})).unwrap();
-        assert!(reply.get("pending").is_none() && reply["added"] == 0, "{reply}");
+        let reply = app.run(ID, json!({"wait": true, "area": {"x0": 0.45, "y0": 0.45, "x1": 0.55, "y1": 0.55}})).unwrap();
+        assert!(reply.get("pending").is_none() && reply["added"].is_u64() && reply["spots"].is_array(), "{reply}");
         assert!(!app.tasks.is_running(LABEL));
     }
 }

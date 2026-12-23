@@ -54,9 +54,11 @@ and searched on a worker, with a row in the activity stack ("Finding film defect
 count) and nothing changes while it runs. When it ends the spots are added as one undo step. A toast states
 how many, how many defects had no clean place to heal from, how many the limit of a run left out, and whether
 the scan has more marks than one run reads. With none of these it says that existing spots already cover all
-that was found, or that nothing was found. When the photo changed meanwhile it says so and nothing is added. A
+that was found, or that nothing was found. When the photo changed meanwhile (its settings, its lens or camera profile, its
+file, or it was deleted) it says so and nothing is added. A
 file replaced on disk during the search is only noticed once it is reloaded: undo the spots and search again.
-`wait: true` on the command runs it in place, which is refused while a search runs.
+The command answers `{pending: true}`: `activity.list` shows the search while it runs, and `status` of `ui.inspect` has the
+toast's words when it ends. `wait: true` runs it in place and returns the report, which is refused while a search runs.
 
 The browser build has no worker to search on. There the button is disabled with a note, and the command returns an
 error unless `wait: true` or `add: false` asks for a run in place.

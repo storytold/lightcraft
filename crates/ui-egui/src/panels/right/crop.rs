@@ -983,18 +983,25 @@ fn film_defects(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, interac
             }
             ui.add_space(4.0);
             let running = app.tasks.is_running(crate::film_defects::LABEL);
-            let button = ui.add_enabled_ui(!running, |ui| {
-                text_button(ui, "findFilmDefects", crate::i18n::tr("Find Film Defects"), false)
-                    .on_hover_text(crate::i18n::tr("Heal the dust, hairs and scratches that are dark on a film scan, before conversion"))
-                    .clicked()
-            });
-            if button.inner && interactive {
+            let button = ui
+                .add_enabled_ui(!running, |ui| {
+                    text_button(ui, "findFilmDefects", crate::i18n::tr("Find Film Defects"), false)
+                        .on_hover_text(crate::i18n::tr("Heal the dust, hairs and scratches that are dark on a film scan, before conversion"))
+                        .on_disabled_hover_text(crate::i18n::tr(crate::film_defects::RUNNING))
+                })
+                .inner;
+            // (a disabled button loses the keyboard focus: it gets it back when the search ends, unless it went elsewhere)
+            if !running && std::mem::take(&mut app.ui.film_defects_refocus) && ui.memory(|m| m.focused().is_none()) {
+                button.request_focus();
+            }
+            if button.clicked() && interactive {
+                app.ui.film_defects_refocus = button.has_focus();
                 let mut params = json!({"sensitivity": f64::from(app.ui.film_defect_sensitivity)});
                 if app.ui.film_defect_crop {
                     params["area"] = json!("crop");
                 }
                 if let Err(e) = app.run("spot.findFilmDefects", params) {
-                    app.toast(ui.ctx(), e);
+                    app.toast_error(ui.ctx(), e);
                 }
             }
         });
