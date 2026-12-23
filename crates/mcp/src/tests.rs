@@ -1174,3 +1174,28 @@ fn render_preview_returns_structured_size() {
     assert!(w > 0 && h > 0 && w.max(h) <= 64, "{sc}");
     assert!(r["result"]["content"].as_array().unwrap().iter().any(|c| c["type"] == "image"));
 }
+
+/// Edit In answers with its copies and `notSaved` when the library can't be saved (#6116): a batch keeps the copies
+/// in the step's result, counts the step as failed and stops there, as for any other command's failed save.
+#[test]
+fn a_batch_stops_at_copies_that_could_not_be_saved() {
+    struct Unsaved;
+    impl Backend for Unsaved {
+        fn call(&mut self, _: &str, _: Value) -> Result<Value, String> {
+            Ok(json!({"copies": [{"id": 1}], "notSaved": "disk full"}))
+        }
+        fn has_ui(&self) -> bool {
+            false
+        }
+        fn describe(&self) -> String {
+            "unsaved".into()
+        }
+    }
+    let steps = json!([{"id": "photo.editExternal"}, {"id": "photo.editExternal"}]);
+    let r = call_tool(&mut Unsaved, "command_batch", &json!({"steps": steps}));
+    assert!(r.is_error);
+    let v = r.structured.expect("counts");
+    assert_eq!(v["failed"], 1, "{v}");
+    assert_eq!(v["results"].as_array().map(Vec::len), Some(1), "stopped: {v}");
+    assert_eq!(v["results"][0]["result"]["copies"][0]["id"], 1, "{v}");
+}

@@ -808,7 +808,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Find Subject",
             [],
             None,
-            "{} — selects the photo's subject with an Object mask (SAM 3) clicked where the camera focused, when the file records it, else at the likeliest subject; Lens Blur is switched on and keeps that mask in focus → {mask, point: [x,y], from: \"camera\"|\"photo\", pending?}",
+            "{} — selects the photo's subject with an Object mask (SAM 3) clicked where the camera focused, when the file records it, else at the likeliest subject; Lens Blur is switched on and keeps that mask in focus → {mask, point: [x,y], from: \"camera\"|\"photo\", pending?, activeMask, appliedMasks, maxMasks} (the last three as mask.add)",
             has_active,
             |s, _| {
                 const C: &str = "lensBlur.findSubject";
