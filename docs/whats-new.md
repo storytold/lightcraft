@@ -8,6 +8,14 @@
   an HDR edit, though Auto Sync already switched it off. Presets are unchanged: one made from a photo without HDR
   leaves HDR as it is.
 
+### Fewer file checks for the Missing Photos count
+- With My Photos open, LightCraft checks library files in the background and updates the count as files
+  disappear or return. It checks new and moved files as they change. Rating a photo, adding a keyword or
+  changing an album no longer triggers another scan of the whole library.
+- Full checks start when you open a library and resume five minutes after the previous round ends.
+  They pause during imports, import review scans, folder synchronization and Local folder listings.
+  Switching libraries stops the previous library’s check.
+
 ### See what the White Balance Selector is about to pick
 - While the selector is armed, a loupe beside the pointer (or the keyboard cursor) magnifies the pixels it would
   sample and shows their red, green and blue in percent with the current white balance applied, so a neutral spot
