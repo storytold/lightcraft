@@ -292,9 +292,10 @@ fn docked_edit_sliders_replay_while_the_grid_scrolls() {
     let point = widget(&h, "grid:scroll").center();
     assert!(!panel.contains(point));
     let before = grid_y(&h);
-    h.events.push(egui::Event::PointerMoved(point));
-    h.step();
+    h.request("ui.move", json!({"x": point.x, "y": point.y}), T);
     notch(&mut h, -1.0);
+    // The grid reports its offset when it next draws the scrolled viewport.
+    h.step();
     h.step();
     assert!(grid_y(&h) > before, "the grid did not scroll");
     assert_eq!(slider_builds(), settled, "scrolling the grid rebuilt Edit sliders");
