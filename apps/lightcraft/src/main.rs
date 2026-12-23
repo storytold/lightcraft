@@ -791,13 +791,7 @@ fn main() -> eframe::Result {
                     ),
                     ..Default::default()
                 };
-                // Finish a legacy zoom migration before the first frame if saving is allowed.
-                // A failed or deferred rewrite remains pending for the normal save checks.
-                if writer.migration.is_some()
-                    && let Err(e) = writer.save_ui(&app.ui, problem.as_ref().is_some_and(LibraryProblem::saves_nothing))
-                {
-                    app.notices.push(Notice::new(notices::SETTINGS_NOT_SAVED, e));
-                }
+                writer.finish_migration(&mut app, problem.as_ref().is_some_and(LibraryProblem::saves_nothing));
                 // a library opened from its catalog file is the one in use from now on, as Open Library makes it
                 // (after the snapshot above, so the writer saves it)
                 if opened_by_argument

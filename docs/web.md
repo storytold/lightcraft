@@ -97,6 +97,11 @@ are the same in every version, so serve them with `Cache-Control: no-cache` (not
     the background within a frame or two, each file replaced atomically, in modification order
     (`apps/lightcraft-web/src/files.rs`). View state and UI prefs are saved every second when they
     change (a tab can close without notice).
+    If LightCraft cannot read `ui.json`, it asks whether to start fresh. Accepting saves the
+    original bytes as `ui-recovery-<content hash>.json` in the same browser library folder
+    before replacing `ui.json`. This recovery copy stays in browser storage and isn't included
+    in exported library backups. Cancel keeps the original file and disables interface settings
+    saves for this session. Reload to try again.
   - `originals/<content hash>`: the bytes of every imported photo. The catalog refers to them as
     `web/<hash>/<file name>`; the main thread keeps recently used originals in memory (768 MiB eviction budget)
     and loads the rest on demand (the active photo is prefetched).

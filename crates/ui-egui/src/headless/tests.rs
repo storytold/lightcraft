@@ -6682,7 +6682,9 @@ fn trackpad_navigation_works_in_tools_compare_reference_and_before_after() {
     assert_ne!(h.app.ui.pan, pan, "Compare pan");
 
     h.request("ui.set", json!({"zoom": "fit", "pan": [0.5, 0.5]}), t);
-    h.request("engine.execute", json!({"command": "view.reference"}), t);
+    let reply = h.request("engine.execute", json!({"command": "view.reference"}), t);
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(h.app.ui.view, crate::state::ViewMode::Reference);
     h.request("ui.move", json!({"x": canvas.left() + canvas.width() * 0.25, "y": canvas.center().y}), t);
     h.request("ui.zoom", json!({"factor": 4}), t);
     assert!(matches!(h.app.ui.zoom, Zoom::Percent(_)), "Reference pinch");

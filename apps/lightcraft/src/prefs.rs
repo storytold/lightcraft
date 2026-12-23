@@ -190,7 +190,49 @@ pub(crate) struct PrefsWriter {
 impl PrefsWriter {
     pub(crate) fn save(&mut self, app: &mut LightcraftApp) -> Result<(), String> {
         self.remember_default(app);
-        self.save_ui(&app.ui, app.library_problem.as_ref().is_some_and(LibraryProblem::saves_nothing))
+        let pending = self.migration.is_some();
+        self.save_ui(&app.ui, app.library_problem.as_ref().is_some_and(LibraryProblem::saves_nothing))?;
+        if pending && self.migration.is_none() {
+            app.notices.push(lightcraft_ui_egui::panels::notices::Notice::new(
+                "Settings saved",
+                lightcraft_ui_egui::i18n::tr("The zoom settings update is complete. Older versions can read your library location again."),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Do not silently allow rollback while an early Last Used file is still on disk.
+    pub(crate) fn finish_migration(&mut self, app: &mut LightcraftApp, temporary: bool) {
+        use lightcraft_ui_egui::panels::notices::{Notice, SETTINGS_NOT_SAVED};
+        if self.migration.is_none() {
+            return;
+        }
+        if self.path.is_none() || self.keep_file || temporary {
+            app.notices.push(Notice::new(SETTINGS_NOT_SAVED, lightcraft_ui_egui::i18n::tr(
+                "Saving is disabled. Reopen with saving enabled before switching to an older version, or open the library explicitly with --library.",
+            )));
+            return;
+        }
+        if let Err(e) = self.save_ui(&app.ui, false) {
+            self.report_failure(app, e);
+        }
+    }
+
+    fn report_failure(&mut self, app: &mut LightcraftApp, error: String) {
+        use lightcraft_ui_egui::panels::notices::{Notice, SETTINGS_NOT_SAVED};
+        if !self.failing {
+            log::warn!("{error}");
+            let guidance = if self.migration.is_some() {
+                lightcraft_ui_egui::i18n::tr(
+                    "LightCraft keeps trying. Wait for the settings update to finish before switching to an older version, or open the library explicitly with --library.",
+                )
+            } else {
+                lightcraft_ui_egui::i18n::tr("LightCraft keeps trying.")
+            };
+            app.notices.push(Notice::new(SETTINGS_NOT_SAVED, format!("{error}. {guidance}")));
+        }
+        self.failing = true;
+        self.library = app.ui.settings.library_path.clone();
     }
 
     /// A library opened from the default location becomes the one last opened (issue #6044) once
@@ -299,18 +341,7 @@ impl PrefsWriter {
         self.checked = now;
         match self.save(app) {
             Ok(()) => self.failing = false,
-            Err(e) => {
-                if !self.failing {
-                    log::warn!("{e}");
-                    app.notices.push(lightcraft_ui_egui::panels::notices::Notice::new(
-                        lightcraft_ui_egui::panels::notices::SETTINGS_NOT_SAVED,
-                        format!("{e}. LightCraft keeps trying."),
-                    ));
-                }
-                self.failing = true;
-                // don't retry every frame
-                self.library = app.ui.settings.library_path.clone();
-            }
+            Err(e) => self.report_failure(app, e),
         }
     }
 }

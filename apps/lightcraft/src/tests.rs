@@ -608,6 +608,40 @@ fn legacy_ui_json_shows_whats_new_not_the_first_run_tour() {
 }
 
 #[test]
+fn click_zoom_migration_reports_one_failure_and_retries_before_rollback() {
+    let d = dir("click-zoom-retry");
+    let path = d.join("ui.json");
+    std::fs::write(&path, br#"{"clickZoom":"lastUsed","settings":{"libraryPath":"my-library"}}"#).unwrap();
+    let (ui, _, _, migration) = load_prefs_at(&path, true);
+    let mut app = LightcraftApp::new(Session::with_demo(), Services::default());
+    app.ui = ui.unwrap();
+    let mut writer = PrefsWriter { migration, written: serde_json::to_vec_pretty(&app.ui).unwrap(), ..Default::default() };
+    writer.finish_migration(&mut app, false);
+    assert!(!app.notices.is_empty());
+    assert!(writer.migration.is_some());
+    app.notices.clear();
+    writer.path = Some(path.clone());
+    let blocked = path.with_extension("json.tmp");
+    std::fs::create_dir(&blocked).unwrap();
+    writer.finish_migration(&mut app, false);
+    assert!(writer.failing);
+    writer.finish_migration(&mut app, false);
+    assert_eq!(app.notices.len(), 1);
+    assert!(writer.migration.is_some());
+    std::fs::remove_dir(&blocked).unwrap();
+    app.notices.clear();
+    writer.save(&mut app).unwrap();
+    assert!(writer.migration.is_none());
+    assert_eq!(app.notices.len(), 1);
+    writer.save(&mut app).unwrap();
+    assert_eq!(app.notices.len(), 1);
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(saved["clickZoom"].is_number());
+    assert_eq!(saved["settings"]["libraryPath"], "my-library");
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
 fn legacy_click_zoom_rewrites_an_unchanged_snapshot_only_when_writable() {
     let d = dir("click-zoom-migration");
     let path = d.join("ui.json");

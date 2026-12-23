@@ -2,19 +2,19 @@ use lightcraft_ui_egui::UiState;
 
 use crate::files::Files;
 
-/// Only a missing file or a successful decode permits autosaving, including after a backup restore.
+/// Unreadable settings stay protected unless the user chooses to keep a copy and start fresh.
 pub(super) struct UiPrefs {
     written: Option<Vec<u8>>,
 }
 
 impl UiPrefs {
-    pub(super) fn load(files: &Files, ui: &mut UiState, read_failed: bool) -> Self {
+    pub(super) fn load(files: &Files, ui: &mut UiState, frozen: bool, confirm_recovery: impl FnOnce() -> bool) -> Self {
         let Some(bytes) = files.get("ui.json") else { return Self { written: Some(Vec::new()) } };
         match decode(&bytes) {
             Ok((saved, migration)) => {
                 *ui = saved;
                 // Backup reads the mirror directly, even before the first autosave.
-                if !read_failed && let Some(updated) = migration {
+                if !frozen && let Some(updated) = migration {
                     files.write("ui.json", &updated);
                     return Self { written: Some(updated) };
                 }
@@ -22,6 +22,13 @@ impl UiPrefs {
             }
             Err(e) => {
                 log::warn!("Cannot load ui.json, preserving stored preferences: {e}");
+                if !frozen && confirm_recovery() {
+                    // Flush stops at the first failure and retries in order. Never replace
+                    // ui.json until the exact original bytes are safe in the library folder.
+                    let copy = format!("ui-recovery-{}.json", crate::store::content_hash(&bytes));
+                    files.write(&copy, &bytes);
+                    return Self { written: Some(bytes) };
+                }
                 Self { written: None }
             }
         }
@@ -69,9 +76,9 @@ mod tests {
         let mut ui = UiState::default();
         let files = Files::default();
         files.preload("ui.json", br#"{"clickZoom":"lastUsed","filmstrip":false}"#.to_vec());
-        UiPrefs::load(&files, &mut ui, true);
+        UiPrefs::load(&files, &mut ui, true, || false);
         assert!(!files.is_dirty());
-        let mut prefs = UiPrefs::load(&files, &mut ui, false);
+        let mut prefs = UiPrefs::load(&files, &mut ui, false, || false);
         let backup = files.get("ui.json").unwrap_or_default();
         let restored: OlderPrefs = serde_json::from_slice(&backup)?;
         assert_eq!(restored.click_zoom, UiState::default().click_zoom);
@@ -88,18 +95,43 @@ mod tests {
     }
 
     #[test]
+    fn click_zoom_recovery_preserves_original_before_replacement_even_on_retry() {
+        let files = Files::default();
+        let original = br#"{"clickZoom":"unknown"}"#;
+        files.preload("ui.json", original.to_vec());
+        let mut ui = UiState::default();
+        let blocked = UiPrefs::load(&files, &mut ui, true, || true);
+        assert!(blocked.unreadable());
+        assert!(!files.is_dirty());
+
+        let mut prefs = UiPrefs::load(&files, &mut ui, false, || true);
+        ui.filmstrip = false;
+        files.write("ui.json", prefs.changed(&ui).unwrap_or_default());
+        let ops = files.take_dirty();
+        assert_eq!(ops.len(), 2);
+        assert_ne!(ops[0].name(), "ui.json");
+        assert_eq!(files.get(ops[0].name()).as_deref(), Some(original.as_slice()));
+        assert_eq!(ops[1].name(), "ui.json");
+        files.failed(&ops);
+        assert_eq!(files.take_dirty(), ops);
+        let mut reopened = UiState::default();
+        assert!(!UiPrefs::load(&files, &mut reopened, false, || false).unreadable());
+        assert!(!reopened.filmstrip);
+    }
+
+    #[test]
     fn click_zoom_unreadable_preferences_survive_autosave() {
         for bytes in [b"{".as_slice(), br#"{"clickZoom":"unknown"}"#, b""] {
             let mut ui = UiState::default();
             let files = Files::default();
             files.preload("ui.json", bytes.to_vec());
-            let mut prefs = UiPrefs::load(&files, &mut ui, false);
+            let mut prefs = UiPrefs::load(&files, &mut ui, false, || false);
             assert!(prefs.unreadable());
             ui.filmstrip = !ui.filmstrip;
             assert!(prefs.changed(&ui).is_none());
         }
         let ui = &mut UiState::default();
-        let mut fresh = UiPrefs::load(&Files::default(), ui, false);
+        let mut fresh = UiPrefs::load(&Files::default(), ui, false, || false);
         assert!(fresh.changed(ui).is_some());
         assert!(fresh.changed(ui).is_none());
     }

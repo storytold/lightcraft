@@ -585,7 +585,6 @@ impl WebApp {
         };
         let mut problem = None;
         // a library that couldn't be read is not opened: it would show incomplete, then save over the stored copy
-        let read_failed = load_error.is_some();
         let opened = match load_error {
             Some(e) => Err(format!("{e}. Nothing was changed in storage")),
             None => session.open_library_in(stores, true).cloned().map_err(|e| e.to_string()),
@@ -626,11 +625,15 @@ impl WebApp {
         // previews are large (≤ 2560 px, f32): keep few in a 32-bit address space
         session.media.preview_capacity = 3;
         // nothing is saved while the stored library couldn't be read
-        let frozen = Rc::new(Cell::new(read_failed));
+        let frozen = Rc::new(Cell::new(problem.as_ref().is_some_and(|p| p.saves_nothing())));
         let services = services(originals.clone(), backend.clone(), files.clone(), frozen.clone(), cc.egui_ctx.clone(), bridge.clone());
         let mut app = LightcraftApp::new(session, services).with_chinese_font(chinese_font);
         app.try_install_framework(&cc.egui_ctx)?;
-        let ui_prefs = crate::ui_prefs::UiPrefs::load(&files, &mut app.ui, read_failed);
+        let ui_prefs = crate::ui_prefs::UiPrefs::load(&files, &mut app.ui, frozen.get(), || {
+            safety::confirm(lightcraft_ui_egui::i18n::tr(
+                "LightCraft could not read your interface settings. Keep a recovery copy in browser storage and start saving new settings? Cancel to leave the file untouched and use defaults for this session.",
+            ))
+        });
         if ui_prefs.unreadable() {
             notice(lightcraft_ui_egui::i18n::tr("Could not load interface settings. Using defaults without overwriting your saved settings."));
         }
