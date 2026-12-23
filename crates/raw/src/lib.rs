@@ -192,6 +192,8 @@ pub struct ColorData {
     pub forward_matrix: [Option<Mat3>; 2],
     /// `CameraCalibration1/2`.
     pub camera_calibration: [Option<Mat3>; 2],
+    /// `AnalogBalance`: gains already applied to the samples, including the baked-in, green-normalised white balance
+    /// of downsized lossless Sony ILCE-7M4 and ILCE-7RM5 ARWs. Those files have unit `wb_multipliers`.
     pub analog_balance: Option<[f64; 3]>,
     pub as_shot_neutral: Option<[f64; 3]>,
     pub as_shot_white_xy: Option<Xy>,
@@ -213,13 +215,8 @@ pub struct ColorData {
     /// matrices a Kelvin scale ([`kelvin_presets`]). Not a DNG tag: nothing else reads it.
     #[serde(default)]
     pub kelvin_presets: Option<kelvin_presets::KelvinPresets>,
-    /// The as-shot multipliers (green = 1) the samples were already balanced with: Sony's downsized lossless (M / S)
-    /// ARWs store white-balanced linear YCbCr, so their `wb_multipliers` are unit and render as delivered. A white
-    /// balance scale reads As Shot from these instead. Not a DNG tag.
-    ///
-    /// Preparatory (issue #4078): nothing sets this for a decoded file yet. The RAW converter (`convert::color`)
-    /// passes `None` until LightCraft's `craft-raw` pin includes craft-libs#1413 and a follow-up maps its value, so
-    /// real M / S files still read As Shot from their unit multipliers.
+    /// Optional recorded as-shot multipliers for already balanced samples in the application data model. The RAW
+    /// converter represents supported Sony downsized lossless ARWs using [`Self::analog_balance`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub balanced_with: Option<[f32; 3]>,
 }
