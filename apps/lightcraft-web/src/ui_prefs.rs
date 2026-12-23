@@ -68,12 +68,12 @@ pub(super) fn for_backup(bytes: Vec<u8>) -> Vec<u8> {
 
 fn decode(bytes: &[u8]) -> serde_json::Result<(UiState, Option<Vec<u8>>)> {
     let mut saved: serde_json::Value = serde_json::from_slice(bytes)?;
-    let mut migration = None;
-    if let Some(fields) = saved.as_object_mut() {
-        migration = lightcraft_ui_egui::startup::migrate_click_zoom(fields);
-        lightcraft_ui_egui::docking::drop_outdated(fields);
-        lightcraft_ui_egui::startup::migrate_legacy_seen_version(fields);
-    }
+    let Some(fields) = saved.as_object_mut() else {
+        return Err(serde::de::Error::custom("settings must be an object"));
+    };
+    let migration = lightcraft_ui_egui::startup::migrate_click_zoom(fields);
+    lightcraft_ui_egui::docking::drop_outdated(fields);
+    lightcraft_ui_egui::startup::migrate_legacy_seen_version(fields);
     Ok((serde_json::from_value(saved)?, migration))
 }
 
@@ -163,7 +163,7 @@ mod tests {
 
     #[test]
     fn click_zoom_unreadable_preferences_survive_autosave() {
-        for bytes in [b"{".as_slice(), br#"{"clickZoom":"unknown"}"#, b""] {
+        for bytes in [b"{".as_slice(), br#"{"clickZoom":"unknown"}"#, b"", b"[]"] {
             let mut ui = UiState::default();
             let files = Files::default();
             files.preload("ui.json", bytes.to_vec());
