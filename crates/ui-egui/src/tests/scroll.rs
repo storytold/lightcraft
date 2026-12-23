@@ -325,8 +325,8 @@ fn tools_flyout_fills_the_dock_until_given_a_height() {
     let r = h.request("ui.click", json!({"x": (bounds.x0 + bounds.x1) / 2.0, "y": (bounds.y0 + bounds.y1) / 2.0}), T);
     assert_eq!(r["ok"], true, "{r}");
 
-    let grow_window = |h: &mut Headless| {
-        h.size.y += 300.0;
+    let resize_window = |h: &mut Headless, height_delta: f32| {
+        h.size.y += height_delta;
         h.step();
         h.step();
     };
@@ -338,9 +338,13 @@ fn tools_flyout_fills_the_dock_until_given_a_height() {
     };
     assert_fills_dock(&h);
     let initial = tools_height(&h);
-    grow_window(&mut h);
+    resize_window(&mut h, 300.0);
     assert_fills_dock(&h);
-    assert!(tools_height(&h) > initial, "the open flyout grows with the window");
+    let grown = tools_height(&h);
+    assert!(grown > initial, "the open flyout grows with the window");
+    resize_window(&mut h, -300.0);
+    assert_fills_dock(&h);
+    assert!(tools_height(&h) < grown, "the open flyout shrinks with the window");
 
     let requested = 360.0;
     h.app.run("ui.dock", json!({"action": Action::resize_flyout_height(Panel::Tools, Some(requested))})).unwrap();
@@ -348,8 +352,10 @@ fn tools_flyout_fills_the_dock_until_given_a_height() {
     h.step();
     let resized = tools_height(&h);
     assert!((requested - resized).abs() < 64.0, "flyout body {resized} should use the requested height except for its chrome");
-    grow_window(&mut h);
+    resize_window(&mut h, 300.0);
     assert!((tools_height(&h) - resized).abs() < 1.0, "the flyout keeps its explicit height when the window grows");
+    resize_window(&mut h, -300.0);
+    assert!((tools_height(&h) - resized).abs() < 1.0, "the flyout keeps its explicit height when the window shrinks");
 }
 
 /// A mouse wheel notch scrolls the grid a third of its height, as in Lightroom (two rows of six), not the
