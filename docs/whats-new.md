@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### `lightcraft-cli merge` stops when a file can't be read
+- `lightcraft-cli merge hdr`, `panorama` and `hdr-panorama` now stop with an error that names each file that could
+  not be read, and write nothing. Before, they merged the files that were left and reported success, so a bracket
+  or panorama could be missing a frame without a word. `hdr-batch` is unchanged.
+
 ### Preview a Color Mixer band's range
 - Hold **Alt** (**Option** on a Mac) while dragging a **Hue**, **Saturation** or **Luminance** slider to see the
   selected colours against grey. The preview and histogram leave out that band's edits until you release Alt.
