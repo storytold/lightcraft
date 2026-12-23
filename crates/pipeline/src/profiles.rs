@@ -201,35 +201,38 @@ impl Look {
 /// A look's point curve `c` at `k` (the Amount as a fraction, 0–2): each point moved that far from the diagonal.
 ///
 /// A curve that stops short of a corner also holds flat past its first and last point (the spline keeps their `y`
-/// for every `x` beyond), and that part has an effect of its own. Below full strength it is scaled too, from the
-/// diagonal toward the hold: points at the corner (`x` = 0 or 1) and just outside the end carry the hold's `y` before
-/// the move, so it follows `k` instead of staying whole at any Amount above 0. A point just inside each such end,
-/// on the full-strength curve, keeps the corner there as sharp as at full strength. A curve the spline draws as the
-/// identity has nothing to hold.
+/// for every `x` beyond), and that part has an effect of its own. Below full strength that curve is scaled as a whole,
+/// from the diagonal toward the full-strength curve (`x + (y - x) * k` at each `x`): it is sampled from the corner
+/// (`x` = 0 or 1) to its end and across every interval between its points, at most 1/1024 apart. Moving only its
+/// points, with the hold's `y` added at the corners, would change the slopes the spline takes at them, and the curve
+/// between its points with it, so that the Amount would not run on into 100. A curve the spline draws as the identity
+/// has nothing to hold.
 fn scaled(c: &[Point], k: f64) -> Vec<Point> {
-    let mut pts: Vec<Point> = c.to_vec();
     if k < 1.0 && !identity(c) {
         // the points the spline keeps: finite, sorted by x, those within 1e-9 of the one before merged
         let mut p: Vec<Point> = c.iter().copied().filter(|p| p.x.is_finite() && p.y.is_finite()).collect();
         p.sort_by(|a, b| a.x.total_cmp(&b.x));
         p.dedup_by(|a, b| (a.x - b.x).abs() < 1e-9);
-        let spline = lightcraft_color::spline::MonotoneCurve::new(&p.iter().map(|q| (q.x, q.y)).collect::<Vec<_>>());
-        let n = p.len();
-        let (lo, hi) = (p[0], p[n - 1]);
-        if lo.x > 1e-9 {
-            let out = 0.01_f64.min(lo.x / 2.0);
-            let inner = ((p[1].x - lo.x) / 4.0).min(0.01);
-            pts.extend([Point::new(0.0, lo.y), Point::new(lo.x - out, lo.y)]);
-            pts.push(Point::new(lo.x + inner, spline.eval(lo.x + inner)));
-        }
-        if hi.x < 1.0 - 1e-9 {
-            let out = 0.01_f64.min((1.0 - hi.x) / 2.0);
-            let inner = ((hi.x - p[n - 2].x) / 4.0).min(0.01);
-            pts.extend([Point::new(1.0, hi.y), Point::new(hi.x + out, hi.y)]);
-            pts.push(Point::new(hi.x - inner, spline.eval(hi.x - inner)));
+        let (lo, hi) = (p[0].x, p[p.len() - 1].x);
+        let (hold_lo, hold_hi) = (lo > 1e-9, hi < 1.0 - 1e-9);
+        if hold_lo || hold_hi {
+            let spline = lightcraft_color::spline::MonotoneCurve::new(&p.iter().map(|q| (q.x, q.y)).collect::<Vec<_>>());
+            let mut xs = Vec::new();
+            if hold_lo {
+                xs.extend([0.0, lo - 0.01_f64.min(lo / 2.0)]);
+            }
+            for w in p.windows(2) {
+                let n = ((w[1].x - w[0].x) * 1024.0).ceil().max(1.0) as usize;
+                xs.extend((0..n).map(|i| w[0].x + (w[1].x - w[0].x) * i as f64 / n as f64));
+            }
+            xs.push(hi);
+            if hold_hi {
+                xs.extend([hi + 0.01_f64.min((1.0 - hi) / 2.0), 1.0]);
+            }
+            return xs.into_iter().map(|x| Point::new(x, (x + (spline.eval(x) - x) * k).clamp(0.0, 1.0))).collect();
         }
     }
-    pts.iter().map(|p| Point::new(p.x, (p.x + (p.y - p.x) * k).clamp(0.0, 1.0))).collect()
+    c.iter().map(|p| Point::new(p.x, (p.x + (p.y - p.x) * k).clamp(0.0, 1.0))).collect()
 }
 
 /// The settings the pipeline actually renders: user settings plus the profile's look (an imported
@@ -340,6 +343,31 @@ mod tests {
         for k in [0.01, 0.5, 0.99, 1.0] {
             assert!((eval(&ends, k, 0.0) - 0.3 * k).abs() < 0.003, "Amount {k}: black {}", eval(&ends, k, 0.0));
             assert!((eval(&ends, k, 1.0) - (1.0 + (0.7 - 1.0) * k)).abs() < 0.003, "Amount {k}: white {}", eval(&ends, k, 1.0));
+        }
+    }
+
+    /// The Amount runs on into 100: a nonlinear curve with its ends moved in is, just below full strength, the curve
+    /// at full strength, between its points as well as past its ends.
+    #[test]
+    fn a_looks_curve_with_moved_ends_is_continuous_into_full_strength() {
+        let eval = |c: &[Point], k: f64, x: f64| {
+            let pts = scaled(c, k).iter().map(|p| (p.x, p.y)).collect::<Vec<_>>();
+            lightcraft_color::spline::MonotoneCurve::new(&pts).eval(x)
+        };
+        let curves = [
+            vec![Point::new(0.2, 0.1), Point::new(0.3, 0.8), Point::new(0.8, 0.9)],
+            vec![Point::new(0.1, 0.0), Point::new(0.5, 0.3), Point::new(0.9, 1.0)],
+        ];
+        for c in &curves {
+            for k in [0.999, 1.0 - 1e-12] {
+                for i in 0..=1000 {
+                    let x = f64::from(i) / 1000.0;
+                    let (a, b) = (eval(c, k, x), eval(c, 1.0, x));
+                    assert!((a - b).abs() < 0.01, "Amount {k}, at {x}: {a} for {b}");
+                }
+                // between its points, away from the corner at an end
+                assert!((eval(&curves[0], k, 0.2402) - eval(&curves[0], 1.0, 0.2402)).abs() < 0.002);
+            }
         }
     }
 
