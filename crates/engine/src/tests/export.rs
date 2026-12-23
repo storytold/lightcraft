@@ -695,7 +695,9 @@ fn export_never_overwrites_an_original() {
     std::fs::create_dir_all(dir.join("sub")).unwrap();
     for exact in [src.to_string_lossy().to_string(), dir.join("sub/../IMG_1.jpg").to_string_lossy().to_string()] {
         let to = Destination { dir: String::new(), exact: Some(exact) };
-        assert!(disk_batch(&mut s, id, &o, &to).unwrap_err().contains("never writes over an original"));
+        for conflict in [Conflict::Unique, Conflict::Skip, Conflict::Overwrite] {
+            assert!(disk_batch(&mut s, id, &ExportOptions { conflict, ..o.clone() }, &to).unwrap_err().contains("never writes over an original"));
+        }
     }
     // the "Original" format re-writing the file onto itself (and its sidecar)
     let orig = ExportOptions { format: ExportFormat::Original, ..o.clone() };
@@ -715,6 +717,347 @@ fn export_never_overwrites_an_original() {
     assert_ne!(std::fs::read(&earlier).unwrap(), b"an earlier export", "an ordinary file is overwritten");
     assert_eq!(std::fs::read(&src).unwrap(), original);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #2965: an export that waited its turn is checked against the library as it is when it starts. A
+/// file catalogued at its destination while it waited is an original by then, and is not written over.
+#[test]
+fn a_waiting_export_checks_the_originals_catalogued_while_it_waited() {
+    use crate::export::{Conflict, Destination, prepare_export, run_batch};
+    let (mut s, id, dir, _src, _) = library_with_jpeg("export-waited");
+    let later = dir.join("LATER.jpg");
+    let img = lightcraft_raster::Rgba8::from_fn(16, 16, |x, _| [(x * 9) as u8, 40, 200, 255]);
+    let theirs = crate::export::encode_image(&img, &ExportOptions::default()).unwrap();
+    std::fs::write(&later, &theirs).unwrap();
+    let o = ExportOptions { conflict: Conflict::Overwrite, ..Default::default() };
+    let to = Destination { dir: String::new(), exact: Some(later.to_string_lossy().to_string()) };
+    // prepared while LATER.jpg is still an ordinary file…
+    let mut waiting = prepare_export(&mut s, id, &o, 1).unwrap();
+    // …which is imported while the export waits
+    s.execute("library.import", &json!({"paths": [later.to_string_lossy()]})).unwrap();
+    crate::export::refresh_guards(std::slice::from_mut(&mut waiting), s.original_guard());
+    let mut write = |path: &str, bytes: &[u8]| crate::export::write_file(path, bytes);
+    let files = run_batch(vec![waiting], &o, &to, &mut write, crate::export::Disk::native(), false, &mut |_, _| true).unwrap();
+    assert!(files[0]["error"].as_str().is_some_and(|e| e.contains("original")), "{files:?}");
+    assert_eq!(std::fs::read(&later).unwrap(), theirs, "the photo catalogued while the export waited is untouched");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #2965: a waiting export keeps the protection of the library it was asked for in when
+/// another library is open by the time it starts. Its own photo's original stays untouched.
+#[test]
+fn a_waiting_export_keeps_its_library_s_originals_across_a_library_switch() {
+    use crate::export::{Conflict, Destination, prepare_export, run_batch};
+    let (mut s, id, dir, src, original) = library_with_jpeg("export-waited-switch");
+    let o = ExportOptions { conflict: Conflict::Overwrite, ..Default::default() };
+    // asked to write over its own original: refused at the start
+    let to = Destination { dir: String::new(), exact: Some(src.to_string_lossy().to_string()) };
+    let mut waiting = prepare_export(&mut s, id, &o, 1).unwrap();
+    // while it waits, another library is opened: nothing of the first one is in it
+    let (other, _, other_dir, _, _) = library_with_jpeg("export-waited-switch-other");
+    crate::export::refresh_guards(std::slice::from_mut(&mut waiting), other.original_guard());
+    let mut write = |path: &str, bytes: &[u8]| crate::export::write_file(path, bytes);
+    let files = run_batch(vec![waiting], &o, &to, &mut write, crate::export::Disk::native(), false, &mut |_, _| true).unwrap();
+    assert!(files[0]["error"].as_str().is_some_and(|e| e.contains("original")), "{files:?}");
+    assert_eq!(std::fs::read(&src).unwrap(), original, "the original of the library it was asked in is untouched");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&other_dir);
+}
+
+/// The exact target's identity can change while collisions are probed. Check it again before
+/// writing the group, without losing the early refusal before Unique or Skip chooses a name.
+#[test]
+fn explicit_export_rechecks_the_original_guard_after_collision_probes() {
+    use crate::export::{Conflict, Destination, Disk, export_batch};
+    for sidecar in [false, true] {
+        let (mut s, id, dir, src, original) = library_with_jpeg("export-exact-recheck");
+        let out = dir.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let target = out.join("IMG_1.jpg");
+        let protected = if sidecar { src.with_extension("xmp") } else { src.clone() };
+        let changed = if sidecar { target.with_extension("xmp") } else { target.clone() };
+        if sidecar {
+            std::fs::write(&protected, b"original sidecar").unwrap();
+        }
+        if let Err(error) = std::fs::hard_link(&protected, &changed) {
+            let _ = std::fs::remove_dir_all(&dir);
+            lightcraft_testkit::skip!(System, "no hard links in {}: {error}", dir.display());
+            return;
+        }
+        std::fs::remove_file(&changed).unwrap();
+        let to = Destination { dir: String::new(), exact: Some(target.to_string_lossy().into()) };
+        let opts = ExportOptions { format: ExportFormat::Original, conflict: Conflict::Overwrite, ..Default::default() };
+        let probed = std::cell::Cell::new(false);
+        let exists = |path: &str| {
+            if std::path::Path::new(path) == changed && !probed.replace(true) {
+                std::fs::hard_link(&protected, &changed).unwrap();
+            }
+            std::path::Path::new(path).exists()
+        };
+        let mut written = Vec::new();
+        let mut write = |path: &str, _: &[u8]| {
+            written.push(path.to_string());
+            Ok(())
+        };
+        let error = export_batch(&mut s, &[id], &opts, &to, &mut write, Disk::with_exists(&exists)).unwrap_err();
+        assert!(probed.get(), "the target changed after its early validation");
+        assert!(error.contains("never writes over an original"), "{error}");
+        assert!(written.is_empty(), "the image and sidecar are both refused");
+        assert_eq!(std::fs::read(&src).unwrap(), original);
+        if sidecar {
+            assert!(!target.exists());
+            assert_eq!(std::fs::read(protected).unwrap(), b"original sidecar");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn an_explicit_export_path_cannot_fall_back_to_batch_names() {
+    use crate::export::{Destination, Disk, export_batch};
+    let (mut s, id, dir, _, _) = library_with_jpeg("export-exact-multiple");
+    let to = Destination { dir: String::new(), exact: Some("chosen.jpg".into()) };
+    let mut write = |_: &str, _: &[u8]| panic!("an ambiguous destination must not write");
+    let err = export_batch(&mut s, &[id, id], &ExportOptions::default(), &to, &mut write, Disk::with_exists(&|_| false)).unwrap_err();
+    assert!(err.contains("exactly one photo"), "{err}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #1405: explicit paths must honor the same conflict policy as folder exports.
+#[test]
+fn explicit_export_paths_preserve_existing_files_and_rename_or_skip() {
+    use crate::export::{Conflict, Destination};
+    let (mut s, id, dir, src, original) = library_with_jpeg("export-exact-conflict");
+    let target = dir.join("chosen.name.jpg");
+    let next = dir.join("chosen.name-2.jpg");
+    std::fs::write(&target, b"precious existing file").unwrap();
+    std::fs::write(&next, b"previous numbered export").unwrap();
+    let to = Destination { dir: dir.join("unused").to_string_lossy().into(), exact: Some(target.to_string_lossy().into()) };
+    let opts = ExportOptions::default();
+    let skipped = disk_batch(&mut s, id, &ExportOptions { conflict: Conflict::Skip, ..opts.clone() }, &to).unwrap();
+    assert_eq!(skipped[0]["skipped"], target.to_string_lossy().as_ref());
+    assert_eq!(std::fs::read(&target).unwrap(), b"precious existing file");
+    let unique = disk_batch(&mut s, id, &opts, &to).unwrap();
+    assert_eq!(std::path::Path::new(unique[0]["path"].as_str().unwrap()), dir.join("chosen.name-3.jpg"));
+    assert!(lightcraft_codecs::decode(&std::fs::read(dir.join("chosen.name-3.jpg")).unwrap(), Default::default()).is_ok());
+    assert_eq!(std::fs::read(&target).unwrap(), b"precious existing file");
+    assert_eq!(std::fs::read(&next).unwrap(), b"previous numbered export");
+    disk_batch(&mut s, id, &ExportOptions { conflict: Conflict::Overwrite, ..opts }, &to).unwrap();
+    assert!(lightcraft_codecs::decode(&std::fs::read(&target).unwrap(), Default::default()).is_ok());
+    assert_eq!(std::fs::read(&src).unwrap(), original);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn explicit_export_paths_keep_sidecars_with_the_selected_basename() {
+    use crate::export::{Conflict, Destination};
+    let (mut s, id, dir, _, original) = library_with_jpeg("export-exact-sidecar");
+    let target = dir.join("chosen.jpg");
+    let sidecar = dir.join("chosen.xmp");
+    std::fs::write(&sidecar, b"precious sidecar").unwrap();
+    let to = Destination { dir: String::new(), exact: Some(target.to_string_lossy().into()) };
+    let opts = ExportOptions { format: ExportFormat::Original, ..Default::default() };
+    let skipped = disk_batch(&mut s, id, &ExportOptions { conflict: Conflict::Skip, ..opts.clone() }, &to).unwrap();
+    assert_eq!(skipped[0]["skipped"], target.to_string_lossy().as_ref());
+    assert!(!target.exists());
+    let unique = disk_batch(&mut s, id, &opts, &to).unwrap();
+    assert_eq!(std::path::Path::new(unique[0]["path"].as_str().unwrap()), dir.join("chosen-2.jpg"));
+    assert_eq!(std::path::Path::new(unique[0]["sidecars"][0].as_str().unwrap()), dir.join("chosen-2.xmp"));
+    assert_eq!(std::fs::read(dir.join("chosen-2.jpg")).unwrap(), original);
+    assert!(std::fs::read_to_string(dir.join("chosen-2.xmp")).unwrap().contains("xmpmeta"));
+    assert_eq!(std::fs::read(&sidecar).unwrap(), b"precious sidecar");
+    disk_batch(&mut s, id, &ExportOptions { conflict: Conflict::Overwrite, ..opts }, &to).unwrap();
+    assert_eq!(std::fs::read(&target).unwrap(), original);
+    assert!(std::fs::read_to_string(&sidecar).unwrap().contains("xmpmeta"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn native_export_treats_a_trailing_backslash_as_part_of_the_filename() {
+    use crate::export::Destination;
+    let (mut s, id, dir, _, original) = library_with_jpeg("export-exact-backslash");
+    let target = dir.join("chosen.v1\\");
+    std::fs::write(&target, b"existing file").unwrap();
+    let to = Destination { dir: String::new(), exact: Some(target.to_string_lossy().into()) };
+    let opts = ExportOptions { format: ExportFormat::Original, ..Default::default() };
+    let files = disk_batch(&mut s, id, &opts, &to).unwrap();
+    let numbered = dir.join("chosen-2.v1\\");
+    let sidecar = numbered.with_extension("xmp");
+    assert_eq!(files[0]["path"], numbered.to_string_lossy().as_ref());
+    assert_eq!(files[0]["sidecars"][0], sidecar.to_string_lossy().as_ref());
+    assert_eq!(std::fs::read(numbered).unwrap(), original);
+    assert!(sidecar.is_file());
+    assert_eq!(std::fs::read(target).unwrap(), b"existing file");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn explicit_export_paths_preserve_windows_and_relative_basename_groups() {
+    use crate::export::{Conflict, Destination, DestinationMode, Disk, export_batch};
+    let (mut s, id, dir, _, _) = library_with_jpeg("export-exact-paths");
+    for (target, next, expected) in [
+        (r"C:\album.v1\chosen.name.jpg", r"C:\album.v1\chosen.name-2.jpg", r"C:\album.v1\chosen.name-3.jpg"),
+        ("album.v1/chosen.name.jpg", "album.v1/chosen.name-2.jpg", "album.v1/chosen.name-3.jpg"),
+        ("chosen.name.jpg", "chosen.name-2.jpg", "chosen.name-3.jpg"),
+    ] {
+        let sidecar = std::path::Path::new(target).with_extension("xmp").to_string_lossy().into_owned();
+        let expected_sidecar = std::path::Path::new(expected).with_extension("xmp").to_string_lossy().into_owned();
+        // An explicit path takes precedence over both destinationMode and subfolder.
+        let to = Destination { dir: "unused".into(), exact: Some(target.into()) };
+        let opts = ExportOptions {
+            format: ExportFormat::Original,
+            destination_mode: DestinationMode::SameAsOriginal,
+            subfolder: "ignored".into(),
+            ..Default::default()
+        };
+        for conflict in [Conflict::Skip, Conflict::Unique, Conflict::Overwrite] {
+            let mut written = Vec::new();
+            let mut write = |p: &str, _: &[u8]| {
+                written.push(p.to_string());
+                Ok(())
+            };
+            let files = export_batch(
+                &mut s,
+                &[id],
+                &ExportOptions { conflict, ..opts.clone() },
+                &to,
+                &mut write,
+                Disk::with_exists(&|p| p == sidecar || p == next),
+            )
+            .unwrap();
+            match conflict {
+                Conflict::Skip => {
+                    assert_eq!(files[0]["skipped"], target);
+                    assert!(written.is_empty());
+                }
+                Conflict::Unique => {
+                    assert_eq!(files[0]["path"], expected);
+                    assert_eq!(written, [expected.to_string(), expected_sidecar.clone()]);
+                }
+                Conflict::Overwrite => {
+                    assert_eq!(files[0]["path"], target);
+                    assert_eq!(written, [target.to_string(), sidecar.clone()]);
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn explicit_original_export_refuses_the_same_name_for_image_and_sidecar() {
+    use crate::export::{Conflict, Destination};
+    let (mut s, id, dir, _, _) = library_with_jpeg("export-exact-same-name");
+    let target = dir.join("chosen.xmp");
+    let to = Destination { dir: String::new(), exact: Some(target.to_string_lossy().into()) };
+    for conflict in [Conflict::Unique, Conflict::Skip, Conflict::Overwrite] {
+        let opts = ExportOptions { format: ExportFormat::Original, conflict, ..Default::default() };
+        let err = disk_batch(&mut s, id, &opts, &to).unwrap_err();
+        assert!(err.contains("different file names"), "{err}");
+        assert!(!target.exists());
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Review of #1405: an explicit path naming a folder is refused, not renamed to `out-2` beside it.
+#[test]
+fn explicit_export_path_to_a_folder_is_refused_under_every_policy() {
+    use crate::export::{Conflict, Destination};
+    let (mut s, id, dir, _, _) = library_with_jpeg("export-exact-folder");
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let spellings = [
+        out.to_string_lossy().into_owned(),
+        format!("{}/", out.display()),
+        format!("{}/", dir.join("new").display()),
+        #[cfg(windows)]
+        format!("{}\\", dir.join("new").display()),
+    ];
+    for exact in spellings {
+        for conflict in [Conflict::Unique, Conflict::Skip, Conflict::Overwrite] {
+            let to = Destination { dir: String::new(), exact: Some(exact.clone()) };
+            let err = disk_batch(&mut s, id, &ExportOptions { conflict, ..Default::default() }, &to).unwrap_err();
+            assert!(err.contains("is a folder"), "{exact} {conflict:?}: {err}");
+        }
+    }
+    assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0, "nothing written inside it");
+    assert!(!dir.join("out-2").exists() && !dir.join("new").exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn explicit_original_export_treats_protected_sidecars_as_collisions() {
+    use crate::export::{Conflict, Destination};
+    let (mut s, id, dir, src, original) = library_with_jpeg("export-exact-original-sidecar");
+    let target = dir.join("IMG_1.jpeg");
+    let sidecar = src.with_extension("xmp");
+    let to = Destination { dir: String::new(), exact: Some(target.to_string_lossy().into()) };
+    let opts = ExportOptions { format: ExportFormat::Original, ..Default::default() };
+    for existing in [false, true] {
+        let check_protected = || {
+            assert!(!target.exists());
+            if existing {
+                assert_eq!(std::fs::read(&sidecar).unwrap(), b"the original's sidecar");
+            } else {
+                assert!(!sidecar.exists());
+            }
+        };
+        if existing {
+            std::fs::write(&sidecar, b"the original's sidecar").unwrap();
+        }
+        let skipped = disk_batch(&mut s, id, &ExportOptions { conflict: Conflict::Skip, ..opts.clone() }, &to).unwrap();
+        assert_eq!(skipped[0]["skipped"], target.to_string_lossy().as_ref());
+        check_protected();
+        let err = disk_batch(&mut s, id, &ExportOptions { conflict: Conflict::Overwrite, ..opts.clone() }, &to).unwrap_err();
+        assert!(err.contains("XMP sidecar of IMG_1.jpg"), "{err}");
+        check_protected();
+        let unique = disk_batch(&mut s, id, &opts, &to).unwrap();
+        let numbered = dir.join("IMG_1-2.jpeg");
+        let numbered_sidecar = numbered.with_extension("xmp");
+        assert_eq!(unique[0]["path"], numbered.to_string_lossy().as_ref());
+        assert_eq!(unique[0]["sidecars"][0], numbered_sidecar.to_string_lossy().as_ref());
+        assert_eq!(std::fs::read(&numbered).unwrap(), original);
+        assert!(std::fs::read_to_string(&numbered_sidecar).unwrap().contains("xmpmeta"));
+        check_protected();
+        std::fs::remove_file(numbered).unwrap();
+        std::fs::remove_file(numbered_sidecar).unwrap();
+    }
+    assert_eq!(std::fs::read(src).unwrap(), original);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn explicit_original_export_treats_dangling_links_as_taken_names() {
+    use crate::export::{Conflict, Destination};
+    let (mut s, id, dir, _, original) = library_with_jpeg("export-exact-dangling-link");
+    let missing = dir.join("missing");
+    let opts = ExportOptions { format: ExportFormat::Original, ..Default::default() };
+    for (stem, extension) in [("image-link", "jpg"), ("sidecar-link", "xmp")] {
+        let target = dir.join(format!("{stem}.jpg"));
+        let link = target.with_extension(extension);
+        std::os::unix::fs::symlink(&missing, &link).unwrap();
+        let other_extension = if extension == "jpg" { "xmp" } else { "jpg" };
+        let other = target.with_extension(other_extension);
+        let to = Destination { dir: String::new(), exact: Some(target.to_string_lossy().into()) };
+        let skipped = disk_batch(&mut s, id, &ExportOptions { conflict: Conflict::Skip, ..opts.clone() }, &to).unwrap();
+        assert_eq!(skipped[0]["skipped"], target.to_string_lossy().as_ref());
+        assert_eq!(std::fs::read_link(&link).unwrap(), missing);
+        assert!(!other.exists());
+
+        let unique = disk_batch(&mut s, id, &opts, &to).unwrap();
+        let numbered = dir.join(format!("{stem}-2.jpg"));
+        let numbered_sidecar = numbered.with_extension("xmp");
+        assert_eq!(unique[0]["path"], numbered.to_string_lossy().as_ref());
+        assert_eq!(unique[0]["sidecars"][0], numbered_sidecar.to_string_lossy().as_ref());
+        assert_eq!(std::fs::read(numbered).unwrap(), original);
+        assert!(numbered_sidecar.is_file());
+        assert_eq!(std::fs::read_link(link).unwrap(), missing);
+        assert!(!other.exists());
+        assert!(!missing.exists());
+    }
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Issue #93: the XMP sidecar of an "Original" export ignored the conflict policy.
@@ -745,6 +1088,38 @@ fn export_sidecars_follow_the_conflict_policy() {
     // Overwrite: replaced, as asked
     disk_batch(&mut s, id, &ExportOptions { conflict: Conflict::Overwrite, ..o }, &to).unwrap();
     assert!(std::fs::read_to_string(&theirs).unwrap().contains("xmpmeta"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An Original export's sidecar carries the film fields under the export's metadata policy, as a rendered export does:
+/// All writes the three, All except camera the stock only, Copyright and None none.
+#[test]
+fn an_original_exports_sidecar_follows_the_metadata_policy_for_film_fields() {
+    use crate::export::{Destination, MetadataPolicy};
+    let (mut s, id, dir, _src, _) = library_with_jpeg("export-film-policy");
+    let params = json!({"ids": [id.0], "filmStock": "Portra 400", "filmCamera": "Pentax K1000", "filmLens": "SMC 50mm f/2"});
+    s.execute("photo.setMeta", &params).unwrap();
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let to = Destination { dir: out.to_string_lossy().to_string(), exact: None };
+    for (policy, want) in [
+        (MetadataPolicy::All, [true, true, true]),
+        (MetadataPolicy::AllExceptCamera, [true, false, false]),
+        (MetadataPolicy::Copyright, [false, false, false]),
+        (MetadataPolicy::None, [false, false, false]),
+    ] {
+        let o = ExportOptions {
+            format: ExportFormat::Original,
+            naming: "{name}".into(),
+            metadata: policy,
+            conflict: crate::export::Conflict::Overwrite,
+            ..Default::default()
+        };
+        disk_batch(&mut s, id, &o, &to).unwrap();
+        let xmp = std::fs::read_to_string(out.join("IMG_1.xmp")).unwrap();
+        let has = ["lc:filmStock", "lc:filmCamera", "lc:filmLens"].map(|name| xmp.contains(name));
+        assert_eq!(has, want, "{policy:?}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1977,6 +2352,29 @@ fn a_user_preset_naming_a_built_in_is_renamed_when_the_library_opens() {
     let b = s.export_params(&json!({"preset": "Web / Portfolio"})).unwrap();
     assert_eq!((b["format"].as_str(), b["longEdge"].as_u64()), (Some("jpeg"), Some(2048)), "{b}");
     let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// The mark left by a dropped entry is said on every open, not only the one that dropped it, until
+/// the list is kept (`map.locations.confirm`; exports: `keeping_the_saved_locations_list_lets_exports_keep_locations_again`).
+#[test]
+fn the_incomplete_mark_is_said_on_every_open_until_the_list_is_kept() {
+    let dir = temp_dir("export-locations-said-on-open");
+    let file = br#"{"version": 1, "locations": [{"id": 1, "name": "", "lat": 48.85, "lon": 2.35, "radius": 500, "private": true}]}"#;
+    std::fs::write(dir.join("locations.json"), file).unwrap();
+    let said = |s: &mut Session| {
+        s.open_library(&dir, true).unwrap();
+        s.take_library_warnings().iter().any(|w| w.contains("Keep This List"))
+    };
+    // (assigned, not shadowed: the earlier session lets go of the library's lock first)
+    let mut s = Session::new().with_fs();
+    assert!(said(&mut s));
+    s = Session::new().with_fs();
+    assert!(said(&mut s), "the mark is said again after reopening");
+    s.execute("map.locations.confirm", &json!({})).unwrap();
+    s = Session::new().with_fs();
+    assert!(!said(&mut s));
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// With no album showing, a template that is only `{album}` sends files to the export folder; one with other parts

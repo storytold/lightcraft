@@ -176,7 +176,7 @@ fn gpu_status_never_moves_the_performance_controls() {
     assert_eq!(r["ok"], true, "{r}");
     let mut seen = vec![];
     for gpu in [true, false, true] {
-        // the setting is applied process-wide at the next frame (`app.gpu`), as other tests do
+        // the setting is applied process-wide at the next frame, as other tests do
         h.app.ui.settings.gpu = gpu;
         h.step();
         h.step();
@@ -231,5 +231,27 @@ fn performance_tab_shows_where_ai_masks_run() {
         assert_eq!(fallback == CPU_CHOSEN, want == RunOn::Cpu, "{fallback}");
         // (its text says why it runs on the CPU now, so only its width changes)
         assert_eq!(rect(&h, "settings:aiMasksDevice").min, device.min, "the device line stays put");
+    }
+}
+
+// Regression for #6039: About reopens after OK, and its backdrop stops intercepting clicks after close.
+#[test]
+fn about_opens_again_after_ok_closed_it() {
+    let mut h = demo([1400.0, 900.0]);
+    let r = h.request("ui.set", json!({"view": "photoGrid"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    for _ in 0..2 {
+        open(&mut h, "app.about");
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, h.size);
+        assert!(screen.contains_rect(rect(&h, "button:dialogOk")), "About's OK is on screen");
+        let r = h.request("ui.clickWidget", json!({"id": "button:dialogOk"}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(T);
+        assert!(h.app.ui.dialog.is_none(), "OK closed About");
+
+        let photo = h.app.session.visible_cloned().into_iter().find(|&id| Some(id) != h.app.session.active()).expect("another grid photo");
+        let r = h.request("ui.clickWidget", json!({"id": format!("thumb:{}", photo.0)}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(h.app.session.active(), Some(photo), "grid clicks work after OK");
     }
 }

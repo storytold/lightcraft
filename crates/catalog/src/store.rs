@@ -110,6 +110,13 @@ pub trait Store: Send {
     fn unwritten(&self) -> Option<(usize, String)> {
         None
     }
+    /// Whether an append writes only the new bytes (a file, a network share). A store whose append rewrites the
+    /// whole file (the browser's: IndexedDB keeps a file as one value, OPFS copies the file it extends) says
+    /// `false`: a long log costs it the log's length on every save, so the journal compacts by length alone
+    /// ([`crate::SnapshotPolicy::whole_file_appends`]).
+    fn appends_in_place(&self) -> bool {
+        true
+    }
     /// Is there a folder called `name` among the files? The journal refuses a library laid out
     /// with a folder this version doesn't read (#3962) rather than load part of it and overwrite
     /// the rest, so the answer decides whether [`crate::Journal::open`] may write. The rules:
@@ -384,16 +391,17 @@ fn check_same_windows_file(held: &std::fs::File, other: &std::fs::File, replaced
 const MAX_READ: u64 = 8 << 30;
 
 impl Store for FsStore {
+    /// Never through a link at the name, nor from a FIFO or a device (issue #2552): a `prefs.json`
+    /// linked to a private file would be read as damaged and copied into the library.
     fn read(&mut self, name: &str) -> io::Result<Option<Vec<u8>>> {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(w) = self.log_for(name) {
             // what was handed over, written or still held
             return w.read();
         }
-        let bytes = match crate::safe_file::read_regular(self.path(name), MAX_READ) {
-            Ok(b) => Some(b),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e),
+        let bytes = match crate::safe_file::open_regular(&self.path(name), std::fs::OpenOptions::new().read(true))? {
+            Some(f) => Some(crate::safe_file::read_capped(f, MAX_READ)?),
+            None => None,
         };
         if name == crate::journal::LOG && self.known_log_len.is_none() {
             self.known_log_len = Some(bytes.as_ref().map_or(0, |b| b.len() as u64));
@@ -512,9 +520,10 @@ impl Store for FsStore {
             if self.log.is_none() && self.sync_log.is_none() && !crate::fault::on_caller(&self.dir) {
                 self.folder.check()?;
                 check_regular_directory_entry(&self.path(name))?;
-                if !self.path(name).exists() {
-                    // created here, so the open's errors are this append's and its entry is durable
-                    std::fs::OpenOptions::new().create(true).append(true).open(self.path(name))?;
+                // made here when missing, so the open's errors are this append's and its entry is durable; never
+                // through a link at the name (#2552)
+                let (_, created) = crate::safe_file::open_or_create_regular(&self.path(name), std::fs::OpenOptions::new().append(true))?;
+                if created {
                     self.sync_dir();
                 }
                 let expected = if name == crate::journal::LOG { self.known_log_len } else { None };
@@ -529,18 +538,18 @@ impl Store for FsStore {
         // A note-bearing copy can pass the folder check while an old handle still names the
         // moved-away folder. As the log thread does, reopen the current path for every batch.
         check_regular_directory_entry(&self.path(name))?;
-        let existed = self.path(name).exists();
         // Windows append-only handles cannot truncate their own failed write. For LOG,
         // match the native writer's writable handle and seek to the checked length.
         let mut options = std::fs::OpenOptions::new();
-        options.create(true).truncate(false);
+        options.truncate(false);
         if name == crate::journal::LOG {
             options.write(true);
         } else {
             options.append(true);
         }
-        let mut f = options.open(self.path(name))?;
-        if !existed {
+        // never through a link at the name, made when missing (#2552)
+        let (mut f, created) = crate::safe_file::open_or_create_regular(&self.path(name), &options)?;
+        if created {
             self.sync_dir();
         }
         if name == crate::journal::LOG {
@@ -580,12 +589,10 @@ impl Store for FsStore {
         {
             rollback_torn(&mut log.torn, log.good)?;
         }
-        check_regular_directory_entry(&self.path(name))?;
-        let f = match std::fs::OpenOptions::new().write(true).open(self.path(name)) {
-            Ok(f) => f,
+        // a link at the name is refused, not cut: a log linked elsewhere would empty that file (issue #2552)
+        let Some(f) = crate::safe_file::open_regular(&self.path(name), std::fs::OpenOptions::new().write(true))? else {
             // nothing to cut (an append that failed before creating the file)
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e),
+            return Ok(());
         };
         if name == crate::journal::LOG
             && let Some(good) = self.sync_log.as_ref().map(|log| log.good).or(self.known_log_len)
@@ -749,6 +756,7 @@ impl Store for MemStore {
 // (its one test plants a symlink, so the module is Unix-only: elsewhere `use super::*` would be unused)
 #[cfg(all(test, unix))]
 mod tests_staging {
+    #[cfg(unix)]
     use super::*;
 
     /// A link planted at a staging name (`<name>.tmp`) is removed, never followed: the file it points to keeps its
@@ -792,6 +800,42 @@ mod tests_staging {
         std::fs::write(dir.join("catalog.log"), b"abc").unwrap();
         store.truncate("catalog.log", 1).unwrap();
         assert_eq!(std::fs::read(dir.join("catalog.log")).unwrap(), b"a");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+// Issue #2552 on every system with file links, Windows included (review of #2637)
+#[cfg(all(test, any(unix, windows)))]
+mod tests_links {
+    use super::*;
+
+    /// A link planted at a catalog name is refused, never read through: the library is refused with a message
+    /// naming it instead of having its log's target read and cut back, and a store read through one fails
+    /// (issue #2552).
+    #[test]
+    fn links_at_catalog_names_are_never_read_through() {
+        use crate::journal::{Journal, LOG};
+        use crate::safe_file::plant_link;
+        let symlink = |target: &std::path::Path, link: std::path::PathBuf| plant_link(target, &link);
+        let dir = std::env::temp_dir().join(format!("lc-store-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = FsStore::open(&dir).unwrap();
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"keep").unwrap();
+        // not a record: the journal would cut the log back to its last good record, here 0 bytes
+        if let Err(e) = symlink(&victim, dir.join(LOG)) {
+            lightcraft_testkit::skip!(System, "can't make a file link here: {e}");
+            drop(store);
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let opened = Journal::open(Box::new(FsStore::open(&dir).unwrap()));
+        let Err(e) = opened else { panic!("a library with a linked {LOG} was opened") };
+        assert!(e.to_string().contains("is a link or not a regular file"), "{e}");
+
+        // (append and cut back were refused before: append_and_truncate_refuse_a_link_at_the_name)
+        symlink(&victim, dir.join("x.log")).unwrap();
+        assert!(store.read("x.log").is_err(), "read through the link");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

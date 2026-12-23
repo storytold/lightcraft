@@ -1,10 +1,12 @@
-//! Memory accounting: what each cache holds (`library.memory`, and `ui.inspect` → `memory` with the
-//! frontend's own caches added).
+//! Memory accounting: what each cache holds, and what the catalog's records take beside them
+//! (`library.memory`, and `ui.inspect` → `memory` with the frontend's own caches added).
 //!
 //! The numbers are the caches' own bookkeeping (pixels held), not the process's resident size: the
 //! allocator keeps freed pages for reuse and the GPU driver maps device buffers, so `ps`/`time -l`
 //! report more. A binary built with a heap profiler installs [`set_heap_stats`] (e.g.
 //! `lightcraft-cli` with `--features dhat-heap`) to add live/peak heap bytes.
+
+pub mod pressure;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
@@ -18,28 +20,41 @@ use serde::Serialize;
 /// - a quarter for the working memory of decodes in flight ([`work_gate`]);
 /// - an eighth for the GPU renderer's pool of recycled buffers (trimmed when the app is idle).
 ///
-/// The rest is headroom for what isn't cached (renders in progress, textures, the UI). An export
-/// batch may, in addition, hold up to twice the budget in photos rendering side by side
-/// ([`export_gate`]): transient memory, given back when the batch ends. Default:
-/// a quarter of the machine's RAM, at most 1.5 GiB (`LIGHTCRAFT_MEMORY_MB` overrides it).
+/// The rest is headroom for what isn't cached (renders in progress, the UI's other memory). The
+/// UI's own caches take shares of the budget on top of those, which may add up to more than the
+/// budget: a quarter for the idle per-view stage caches and a quarter for the grid's thumbnail
+/// textures (`ui.inspect` → `memory` reports both). The catalog is no cache: the budget doesn't
+/// limit it, and [`MemoryReport::catalog`] reports it beside them. An export batch may, in
+/// addition, hold up to twice the budget in photos rendering side by side ([`export_gate`]):
+/// transient memory, given back when the batch ends. Default: a quarter of the machine's RAM
+/// ([`total_ram`]: a container's or cgroup's memory limit when smaller), at most 1.5 GiB
+/// (`LIGHTCRAFT_MEMORY_MB` overrides it).
 pub fn default_budget() -> usize {
     if let Some(mb) = std::env::var("LIGHTCRAFT_MEMORY_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|m| *m >= 64) {
         return mb << 20;
     }
+    budget_for(total_ram())
+}
+
+/// The automatic budget for `total` bytes the process may use: a quarter of it, at most 1.5 GiB
+/// (1.5 GiB when unknown). No floor: under a small cgroup limit (128 MiB) a floor above the quarter
+/// would let the caches alone outgrow the limit, and the kernel kills the process.
+fn budget_for(total: Option<usize>) -> usize {
     let cap = 3usize << 29; // 1.5 GiB
-    match total_ram() {
-        Some(ram) => (ram / 4).clamp(256 << 20, cap),
+    match total {
+        // at least a byte: 0 means "not computed yet" to [`budget`]
+        Some(ram) => (ram / 4).clamp(1, cap),
         None => cap,
     }
 }
 
-/// Physical memory (bytes), when the platform tells us without native calls.
+/// Memory the process may use (bytes), when the platform tells us without native calls: physical
+/// RAM, held on Linux to the memory limit of the process's cgroup (a container, a Flatpak, a
+/// systemd scope with `MemoryMax`, a CI runner) when that is smaller.
 pub(crate) fn total_ram() -> Option<usize> {
     #[cfg(target_os = "linux")]
     {
-        let s = std::fs::read_to_string("/proc/meminfo").ok()?;
-        let kb: usize = s.lines().find(|l| l.starts_with("MemTotal:"))?.split_whitespace().nth(1)?.parse().ok()?;
-        Some(kb * 1024)
+        lightcraft_sysmem::effective_total().map(|b| usize::try_from(b).unwrap_or(usize::MAX))
     }
     #[cfg(target_os = "macos")]
     {
@@ -57,6 +72,91 @@ pub(crate) fn total_ram() -> Option<usize> {
     }
 }
 
+/// Memory the system can give now without swapping (bytes), when the platform tells us without native calls: free and
+/// reclaimable memory on Linux, held to the room left under the process's cgroup limit when that is smaller; the
+/// installed memory elsewhere ([`total_ram`]; macOS compresses and purges memory, so "free" says little there). `None`
+/// when it is not known: the caller then applies its own fallback bound.
+pub(crate) fn available_ram() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        lightcraft_sysmem::available()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        total_ram().map(|b| b as u64)
+    }
+}
+
+/// A demand-driven sample for loupe look-ahead. Procfs and cgroup reads run off the UI thread.
+#[derive(Debug, Default)]
+pub struct NeighbourMemory {
+    #[cfg(target_os = "linux")]
+    next: Option<web_time::Instant>,
+    #[cfg(target_os = "linux")]
+    sample: Option<std::sync::mpsc::Receiver<Option<u64>>>,
+    available: Option<u64>,
+}
+
+impl NeighbourMemory {
+    /// At most one read every two seconds. The caller can wake for a pending sample or while
+    /// speculative work is limited by pressure, even if the open photo hasn't changed.
+    pub fn poll(&mut self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(rx) = &self.sample {
+                match rx.try_recv() {
+                    Ok(available) => self.available = available,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => return true,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+                }
+                self.sample = None;
+            }
+            let now = web_time::Instant::now();
+            if self.next.is_none_or(|next| now >= next) {
+                self.next = Some(now + std::time::Duration::from_secs(2));
+                let (tx, rx) = std::sync::mpsc::channel();
+                if std::thread::Builder::new()
+                    .name("look-ahead-memory".into())
+                    .spawn(move || {
+                        let _ = tx.send(lightcraft_sysmem::available());
+                    })
+                    .is_ok()
+                {
+                    self.sample = Some(rx);
+                }
+            }
+            self.sample.is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    pub fn available(&self) -> Option<u64> {
+        self.available
+    }
+}
+
+/// The most the neighbours' preparation can hold when headroom is known to be ample: three
+/// eighths of the budget, 576 MiB at the default 1.5 GiB, enough for one decode of a 45 MP raw.
+pub fn neighbour_share(budget: u64) -> u64 {
+    budget / 8 * 3
+}
+
+/// The speculative share leaves the foreground its own decode allowance. When live headroom
+/// is known, reserve at least a quarter of the budget (or the foreground's own, if more) first and
+/// leave half the remainder to other activity, up to [`neighbour_share`]. Where no live sample
+/// exists (every platform but Linux) it is three sixteenths of the budget: below the share that
+/// known headroom allows, yet at the default 1.5 GiB budget (288 MiB) enough for one decode of a
+/// 24 MP raw.
+pub fn neighbour_room(budget: u64, available: Option<u64>, foreground: u64) -> u64 {
+    match available {
+        Some(bytes) => neighbour_share(budget).min(bytes.saturating_sub((budget / 4).max(foreground)) / 2),
+        None => budget / 16 * 3,
+    }
+}
+
 static BUDGET: AtomicUsize = AtomicUsize::new(0);
 
 /// The current budget (bytes).
@@ -70,6 +170,13 @@ pub fn budget() -> usize {
         }
         b => b,
     }
+}
+
+/// Back to the automatic budget ([`default_budget`], which may be under the 64 MiB an explicit
+/// budget needs: a quarter of a small cgroup limit). Returns it.
+pub fn reset_budget() -> usize {
+    BUDGET.store(0, Ordering::Relaxed);
+    budget()
 }
 
 /// Change the budget (bytes, at least 64 MiB) for the process: the decode gate and the GPU pool
@@ -141,6 +248,29 @@ impl WorkGate {
         }
         g.0 = g.0.saturating_add(bytes as u128);
         Permit { gate: self, bytes }
+    }
+
+    /// [`WorkGate::acquire`] that gives up, returning `None`, once `cancel` is set while waiting.
+    pub fn acquire_unless(&self, bytes: usize, cancel: &std::sync::atomic::AtomicBool) -> Option<Permit<'_>> {
+        self.acquire_until(bytes, || cancel.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// [`WorkGate::acquire`] that gives up, returning `None`, once `give_up` says so: it is asked
+    /// before each wait (at least every 50 ms, so a change of what it looks at is seen while
+    /// waiting) and once more before the bytes are taken.
+    pub fn acquire_until(&self, bytes: usize, give_up: impl Fn() -> bool) -> Option<Permit<'_>> {
+        let mut g = self.lock();
+        while g.0 > 0 && g.0.saturating_add(bytes as u128) > g.1 as u128 {
+            if give_up() {
+                return None;
+            }
+            g = self.cv.wait_timeout(g, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        if give_up() {
+            return None;
+        }
+        g.0 = g.0.saturating_add(bytes as u128);
+        Some(Permit { gate: self, bytes })
     }
 
     /// Hold `bytes` without waiting (interactive work): counted, so background work waits for it.
@@ -233,7 +363,7 @@ pub struct GpuUsage {
     pub retired: u64,
 }
 
-/// What the engine's caches hold.
+/// What the engine's caches hold, and what the catalog's records take beside them.
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MemoryReport {
@@ -254,6 +384,10 @@ pub struct MemoryReport {
     /// Working memory of decodes / probes in flight and its limit ([`work_gate`]).
     pub work_bytes: usize,
     pub work_limit: usize,
+    /// The photos the catalog holds, and the least their records take, beside the caches: not in
+    /// `engine_bytes`, and no share of the budget limits it. The strings and lists a record owns
+    /// come on top of the fixed part counted here ([`catalog_usage`]).
+    pub catalog: Usage,
     /// Live/peak heap when the binary counts allocations.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub heap: Option<HeapUsage>,
@@ -294,6 +428,14 @@ pub fn gpu_usage() -> GpuUsage {
     GpuUsage { allocated: g.allocated, pooled: g.pooled, retired: g.retired }
 }
 
+/// What the catalog's `photos` records take at least: each one's fixed part, the [`lightcraft_catalog::Photo`]
+/// and the counts of the `Arc` it lives in. Counting the strings and lists they own would walk the
+/// whole catalog, which takes seconds in a library of a million photos.
+pub fn catalog_usage(photos: usize) -> Usage {
+    const RECORD: usize = std::mem::size_of::<lightcraft_catalog::Photo>() + 2 * std::mem::size_of::<usize>();
+    Usage::new(photos, photos.saturating_mul(RECORD))
+}
+
 impl crate::Session {
     /// What the engine's caches hold now.
     pub fn memory_report(&self) -> MemoryReport {
@@ -311,6 +453,7 @@ impl crate::Session {
             cache_budget: self.media.budget(),
             work_bytes: work_gate().usage().0,
             work_limit: work_gate().usage().1,
+            catalog: catalog_usage(self.catalog.len()),
             heap: heap_stats(),
         }
     }
@@ -320,5 +463,87 @@ impl crate::Session {
         let b = set_budget(bytes);
         self.media.set_budget(cache_share(b));
         b
+    }
+
+    /// [`reset_budget`] for the process, and this session's cache share with it.
+    pub fn reset_memory_budget(&mut self) -> usize {
+        let b = reset_budget();
+        self.media.set_budget(cache_share(b));
+        b
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn neighbour_room_respects_the_budget_and_reserves_foreground_headroom() {
+        let budget = 512 << 20;
+        let fallback = neighbour_room(budget, None, 0);
+        let recovered = neighbour_room(budget, Some(budget * 4), 0);
+        assert!(fallback < recovered && recovered < budget);
+        assert_eq!(neighbour_room(budget, Some(budget / 8), 0), 0);
+        assert!(neighbour_room(budget, Some(budget), budget - fallback) < neighbour_room(budget, Some(budget), 0));
+        assert!(neighbour_room(budget / 2, Some(budget * 4), 0) < recovered);
+    }
+
+    #[test]
+    fn without_a_live_sample_the_room_holds_a_decode_of_a_common_raw() {
+        let room = neighbour_room(1536 << 20, None, 0);
+        // a 24 MP raw's float plane: 12 bytes a pixel
+        assert!(room >= 24_000_000 * 12, "{room} bytes of room");
+    }
+
+    #[test]
+    fn with_ample_headroom_the_room_holds_a_decode_of_a_45_mp_raw() {
+        let budget = 1536 << 20;
+        assert!(neighbour_room(budget, Some(budget * 4), 0) >= 45_000_000 * 12);
+        assert!(neighbour_room(budget, Some(budget * 4), 0) <= neighbour_share(budget));
+        // the foreground's own allowance is still reserved first
+        assert_eq!(neighbour_room(budget, Some(budget / 4 + budget / 8), 0), budget / 16);
+    }
+
+    /// Inside a container or a systemd scope with `MemoryMax`, the budget is sized from the limit,
+    /// not the machine's RAM (#3072).
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn total_ram_honours_the_cgroup_limit() {
+        let ram = total_ram().unwrap();
+        let info = std::fs::read_to_string("/proc/meminfo").unwrap();
+        let physical = lightcraft_sysmem::limits::meminfo_bytes(&info, "MemTotal").unwrap();
+        assert!(ram as u64 <= physical);
+        let Some(limit) = lightcraft_sysmem::limits::cgroup_memory().limit else {
+            lightcraft_testkit::skip!(System, "no cgroup memory limit on this process (run it under `systemd-run --user --scope -p MemoryMax=2G`)");
+            return;
+        };
+        assert!(ram as u64 <= limit, "total_ram {ram} above the cgroup limit {limit}");
+    }
+
+    /// The budget stays a quarter of a small limit, not raised to a floor above it (#3072).
+    #[test]
+    fn the_budget_is_a_quarter_of_the_total_at_most_1_5_gib() {
+        const MIB: usize = 1 << 20;
+        assert_eq!(budget_for(Some(128 * MIB)), 32 * MIB, "a 128 MiB cgroup limit");
+        assert_eq!(budget_for(Some(512 * MIB)), 128 * MIB);
+        // 4 GiB and up don't fit a 32-bit usize (wasm32)
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(budget_for(Some(4096 * MIB)), 1024 * MIB);
+            assert_eq!(budget_for(Some(64 * 1024 * MIB)), 1536 * MIB, "capped");
+        }
+        assert_eq!(budget_for(None), 1536 * MIB, "unknown");
+        assert_eq!(budget_for(Some(0)), 1, "never the 0 that means not computed");
+    }
+
+    /// Automatic (`app.memoryBudget {mb: 0}`) goes back to the default budget, which under a cgroup
+    /// limit below 256 MiB is less than the 64 MB an explicit budget needs (#3072).
+    #[test]
+    fn mb_0_goes_back_to_the_automatic_budget() {
+        let mut s = crate::Session::new();
+        let r = s.execute("app.memoryBudget", &serde_json::json!({"mb": 0}));
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(budget(), default_budget());
+        assert!(s.execute("app.memoryBudget", &serde_json::json!({"mb": 32})).is_err(), "an explicit budget is still at least 64 MB");
     }
 }

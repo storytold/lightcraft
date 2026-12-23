@@ -12,6 +12,10 @@ const MODE: &str = "dropdown:maskOverlayMode";
 const TRACK: &str = "slider:ui.maskOverlayOpacity";
 const FIELD: &str = "sliderField:ui.maskOverlayOpacity";
 const PINS: &str = "check:maskPins";
+const CUSTOM: &str = "maskOverlayColor:custom";
+const HEX: &str = "field:maskOverlayCustomHex";
+/// The button of the overlay row that opens the options these tests drive.
+const OPTIONS: &str = "button:maskOverlayOptions";
 
 #[derive(Clone, Copy, Debug)]
 enum Probe {
@@ -79,8 +83,30 @@ impl Fixture {
             f.frame(vec![]);
         }
         assert_eq!(f.snapshot(), before, "passive installed parent preserves photo/develop/history and view preferences");
+        f.show_options();
         assert!(f.rects.contains_key(MODE) && f.rects.contains_key(PINS));
         f
+    }
+    /// Opens the overlay options as a user does, with their button in the overlay row (nothing when they are open).
+    fn show_options(&mut self) {
+        if !self.rects.contains_key(MODE) {
+            self.click(OPTIONS);
+            for _ in 0..3 {
+                self.frame(vec![]);
+            }
+        }
+    }
+    /// Lets a popover that opened or changed finish showing.
+    fn settle(&mut self) {
+        for _ in 0..3 {
+            self.frame(vec![]);
+        }
+    }
+    /// Lets a popover that closed finish fading out: until then it is painted, but takes no click.
+    fn fade_out(&mut self) {
+        for _ in 0..40 {
+            self.frame(vec![]);
+        }
     }
     fn frame(&mut self, mut events: Vec<Event>) {
         assert!(self.app.session.library.is_none() && self.app.session.library_folder.is_none());
@@ -175,10 +201,11 @@ impl Fixture {
         self.click(MODE);
     }
     fn choice(&mut self, view: MaskView) {
-        let layer = self.hits.get(MODE).unwrap().layer_id;
+        // (neither the mode's own face nor the overlay row's button, which names the mode too)
+        let faces = [MODE, OPTIONS].map(|id| self.hits.get(id).unwrap().layer_id);
         let caption = super::menu_label(view.label());
         let rows: Vec<_> =
-            self.texts.iter().filter(|(s, r)| s == caption && self.ctx.layer_id_at(r.center()).is_some_and(|at| at != layer)).collect();
+            self.texts.iter().filter(|(s, r)| s == caption && self.ctx.layer_id_at(r.center()).is_some_and(|at| !faces.contains(&at))).collect();
         assert_eq!(rows.len(), 1, "one actual popup row {caption:?}: {:?}", self.texts);
         self.click_at(rows[0].1.center());
     }
@@ -199,7 +226,7 @@ impl Fixture {
     }
     fn neighbors(&self) -> Value {
         let mut ui = serde_json::to_value(&self.app.ui).unwrap();
-        for key in ["maskOverlay", "maskOverlayMode", "maskOverlayColor", "maskOverlayOpacity", "maskPins"] {
+        for key in ["maskOverlay", "maskOverlayMode", "maskOverlayColor", "maskOverlayCustomColor", "maskOverlayOpacity", "maskPins"] {
             ui.as_object_mut().unwrap().remove(key);
         }
         ui
@@ -440,6 +467,9 @@ fn overlay_parent_disabled_measurement_and_sizing_cannot_edit_or_replay() {
         f.probe = Probe::Real;
         f.frame(vec![]);
         assert_eq!(f.snapshot(), before, "speculative input must not replay after normal rendering resumes");
+        // (a popover that was not drawn for real comes back closed)
+        f.fade_out();
+        f.show_options();
         // A deliberate fresh action, not a state setter, still works after the inert passes.
         f.click(PINS);
         let mut expected = before["prefs"].clone();
@@ -448,4 +478,72 @@ fn overlay_parent_disabled_measurement_and_sizing_cannot_edit_or_replay() {
         assert_eq!(f.domain(), before["domain"]);
         assert_eq!(f.neighbors(), before["neighbors"]);
     }
+}
+#[test]
+fn overlay_parent_custom_swatch_picks_and_keeps_the_users_own_colour() {
+    let mut f = Fixture::new();
+    // Setup: a preset in use and no colour of the user's own yet.
+    let red = super::OVERLAY_COLORS[0];
+    f.app.ui.mask_overlay_color = red;
+    f.app.ui.mask_overlay_custom_color = None;
+    f.settle();
+    let domain = f.domain();
+    let neighbors = f.neighbors();
+    f.click(CUSTOM);
+    f.settle();
+    assert_eq!(f.app.ui.mask_overlay_color, red, "opening the editor picks nothing");
+    f.click(HEX);
+    f.key_mod(Key::A, Modifiers { ctrl: true, command: true, ..Default::default() });
+    f.frame(vec![Event::Text("#123456".to_owned())]);
+    f.key(Key::Enter);
+    f.settle();
+    let own = [0x12, 0x34, 0x56];
+    assert_eq!(f.app.ui.mask_overlay_color, own);
+    assert!(f.rects.contains_key(MODE), "a press inside the editor keeps the options open");
+    f.click(&swatch(red));
+    f.fade_out();
+    assert_eq!(f.app.ui.mask_overlay_color, red);
+    assert!(f.rects.contains_key(CUSTOM));
+    f.click(CUSTOM);
+    f.settle();
+    assert_eq!(f.app.ui.mask_overlay_color, own, "the custom swatch restores the user's colour");
+    f.unchanged_except_prefs(&domain, &neighbors);
+}
+#[test]
+fn overlay_parent_escape_closes_only_the_custom_colour_editor() {
+    let mut f = Fixture::new();
+    f.tab_to(CUSTOM);
+    f.key(Key::Enter);
+    f.settle();
+    assert!(f.rects.contains_key(HEX));
+    f.key(Key::Escape);
+    f.fade_out();
+    assert!(!f.rects.contains_key(HEX));
+    assert!(f.rects.contains_key(MODE), "the options stay open");
+}
+#[test]
+fn custom_overlay_colour_survives_a_preset_and_saved_settings() {
+    let red = super::OVERLAY_COLORS[0];
+    let own = [11, 22, 33];
+    let mut ui = crate::state::UiState::default();
+    ui.set_overlay_color(own);
+    ui.set_overlay_color(red);
+    let back: crate::state::UiState = serde_json::from_value(serde_json::to_value(&ui).unwrap()).unwrap();
+    assert_eq!((back.mask_overlay_color, back.overlay_custom_color()), (red, Some(own)));
+    // settings saved before the custom colour was kept hold only the colour in use
+    let mut old: crate::state::UiState = serde_json::from_value(json!({"maskOverlayColor": own})).unwrap();
+    old.set_overlay_color(red);
+    assert_eq!(old.overlay_custom_color(), Some(own));
+}
+#[test]
+fn overlay_colour_cycle_visits_the_custom_colour_after_the_presets() {
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Default::default());
+    let own = [11, 22, 33];
+    let all = super::OVERLAY_COLORS;
+    app.run("view.maskOverlayColor", json!({"color": own})).unwrap();
+    app.run("view.maskOverlayColor", json!({"color": all[all.len() - 1]})).unwrap();
+    app.run("view.maskOverlayColor", json!({})).unwrap();
+    assert_eq!(app.ui.mask_overlay_color, own);
+    app.run("view.maskOverlayColor", json!({})).unwrap();
+    assert_eq!(app.ui.mask_overlay_color, all[0]);
 }

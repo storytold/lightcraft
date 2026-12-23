@@ -6,13 +6,64 @@ its command returns; natively the log's own thread writes and fsyncs it right af
 drive (a write that fails is held and retried, and switching the library or quitting waits for it). `library.compact` does
 wait: it writes and syncs its snapshot before it returns, and the first snapshot after a deferred upgrade copies the files
 it keeps on the caller's thread. Now and then the log is
-compacted into a new snapshot. This page covers what happens to a library's files when a newer version opens it.
+compacted into a new snapshot. This page covers when the log is compacted, what it costs, and what happens to a library's files when a newer version opens it.
+
+## When the log is compacted
+
+A snapshot rewrites the whole catalog, so its cost grows with the library. `SnapshotPolicy`:
+
+| When | Rule |
+|---|---|
+| While working | The log is long (2000 records or 16 MB) **and** has grown to a quarter of the snapshot's size; or it has reached 256 MB. |
+| On quit, snapshot up to 64 MB | Whatever log there is. |
+| On quit, larger snapshot | Only when the log is long (2000 records or 16 MB). |
+
+Before, the log was compacted every 2000 records or 16 MB, and on every quit. For a small library nothing changes. For
+a large one, saving follows what changed and not the library's size, and after a quit the log is still never longer
+than 2000 records or 16 MB, so what a damaged record in it can cost is what it was. A session that ends without a quit
+(a crash, a power cut) leaves the log as long as it had grown, up to the larger of 2000 records (16 MB) and a quarter of the snapshot, and at
+most 256 MB; a damaged record in it costs the records after it, which are kept as `catalog.log.damaged-<seq>`. The one
+exception is a compaction that fails (a full disk, a share that can't be reached): the next attempt waits for another
+2000 records, so the log can pass the 256 MB while writes keep failing.
+
+Writing a few times the final snapshot during an import holds up to a snapshot of 1 GB (four times the 256 MB cap).
+Beyond it the cap is what makes a log due, and the snapshot is rewritten once per 256 MB of log.
+
+In the browser (`Store::appends_in_place` is `false`) an append is not an append: IndexedDB reads the file's value and puts
+it back whole, and OPFS copies the file it extends, so every save costs the log's length. There the log is compacted by
+its length alone, as before (2000 records or 16 MB), whatever the snapshot's size.
+
+## Measurements
+
+`cargo run --release -p lightcraft-catalog --example persist_bench -- <scratch dir> <photos…>`, on an Apple M1 Max
+(internal SSD), 2026-10-23, with the machine busy. "Before" is the same benchmark with the old rule (`SnapshotPolicy`
+set to compact every 2000 records or 16 MB, and on every quit). The library is 90 % Local browse records of raws on
+their import defaults and 10 % library photos with one edit and one history step; a record is 3.7 kB.
+
+### Importing (one change per photo, compacting whenever it is due)
+
+| Photos | Compactions before | Snapshots written before | Time before | Compactions after | Snapshots written after | Time after |
+|---|---|---|---|---|---|---|
+| 10,000 | 5 | 0.11 GB | 1.7 s | 5 | 0.11 GB | 1.9 s |
+| 100,000 | 50 | 9.4 GB | 38.1 s | 15 | 2.1 GB | 16.7 s |
+
+Before, the snapshots written grow with the square of the library (25 times the final snapshot at 100,000 photos);
+after, they stay at about 6 times the final snapshot. Appending one change took 4.5 to 5.0 ms (median, with its fsync)
+in every run, and the time the caller was blocked by a background compaction stayed at 10 to 25 ms.
+
+**What this does not change.** The whole catalog is still held in memory and still written as one file; a compaction
+still takes as long as the snapshot is large (1.5 s on a worker thread at 100,000 photos).
 
 ## Going back to an older version
 
-Opening a library saved in an older catalog format with a newer LightCraft rewrites it in that version's format, and
-versions that don't know that format then refuse it (safely: they say so and change nothing). So that this is not a
-one-way step, the upgrade first keeps the files the library was, byte for byte, beside it:
+**Before upgrading**, close LightCraft and back up the library, including `prefs.json` if present.
+That file holds filter presets separately from the catalog. A reader before format 29 can silently drop a
+JPEG-only condition. A reader before format 21 can drop a missing-metadata condition. Saving preferences
+in that version can erase the condition even if you later restore the newer catalog.
+
+Opening an older library upgrades its catalog. Older versions then refuse to open it and leave it untouched.
+The automatic upgrade copies cover the catalog snapshot and log only. Before upgrading, LightCraft keeps these
+copies of the files beside the library, byte for byte:
 
 - `catalog.snap.v<format>-<seq>` and `catalog.log.v<format>-<seq>`, where `<format>` is the format they are in and
   `<seq>` the number of the last change the library held when it was upgraded (or, where the upgrade was left for a
@@ -71,14 +122,20 @@ also survives a failed attempt, so it does not prove an upgrade finished. If sev
 cannot identify the one you need, keep them all and do not guess from their suffixes.
 
 1. With LightCraft closed, make an independent copy of the whole library folder, with no hard links to the original.
-   Leave the original folder untouched. It holds your later changes and all retained copies.
-2. In the copy, move any current `catalog.snap` and `catalog.log` aside. Move all copied `catalog.log.damaged-*`
+   Leave the original folder untouched. It holds your later changes, current preferences and all retained copies.
+2. In the copy, move any current `catalog.snap`, `catalog.log` and `prefs.json` aside together. Move all copied `catalog.log.damaged-*`
    files to a new folder outside both libraries. An older build may overwrite `catalog.log.damaged-<seq>` when
    it repairs a log.
 3. Copy the exact kept snapshot and log from the original folder into the library copy as `catalog.snap` and
    `catalog.log`. If the library had only one file before the upgrade, restore it and leave the other name unused.
-4. Open the copy with the older build. The catalog reflects the state at upgrade time or, for a deferred upgrade,
+4. Restore `prefs.json` in the library copy from the backup made before upgrading. If you have no such backup,
+   leave it absent. The older build will start with default library preferences and no saved filter presets.
+5. Open the copy with the older build. The catalog reflects the state at upgrade time or, for a deferred upgrade,
    when the session began. The older build replays a damaged log only up to the damage.
+
+**To return to the newer version**, close the older build and open the original library in the newer build.
+The newer snapshot, log and preferences are already together in the original folder. Changes made in the older
+version stay in its separate copy.
 
 ## Damaged logs in the browser
 
