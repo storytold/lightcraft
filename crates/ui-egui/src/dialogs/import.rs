@@ -335,8 +335,11 @@ impl ImportDialog {
             .map(|(_, (c, _))| c.path.clone())
             .collect()
     }
-    fn needs_event(&self) -> bool {
+    /// Whether the templates ask for an event name. A library that isn't on disk turns a copy or
+    /// move into an add, which ignores the templates (`ImportMode::for_library`).
+    fn needs_event(&self, app: &LightcraftApp) -> bool {
         self.copy
+            && app.session.library.as_ref().is_none_or(|l| l.on_disk)
             && (lightcraft_engine::import::uses_event(&self.rename)
                 || self.organize == "custom" && lightcraft_engine::import::folder_substitutes_event(&self.folder_template, ""))
     }

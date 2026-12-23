@@ -2255,7 +2255,7 @@ fn auto_import_folders_keep_the_layout_and_separate_files_without_a_capture_date
     s.open_library(&lib, false).unwrap();
     s.execute("library.autoImport", &json!({"folder":watch, "copy":true, "organize":"yearMonth", "missingDate":"unknown"})).unwrap();
     // A bad template must not turn copying off or replace the previous layout.
-    for template in ["../{date}", "{event}"] {
+    for template in ["../{date}", "{event}", "{unfinished/{event}"] {
         assert!(s.execute("library.autoImport", &json!({"copy":false, "organize":template})).is_err());
     }
     s.close_library().unwrap();
