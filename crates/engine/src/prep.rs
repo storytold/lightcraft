@@ -170,54 +170,103 @@ pub struct NeighbourPlan {
     pub thumbnail_fallback: Vec<usize>,
 }
 
+/// How many of the look-ahead's decodes run at once: the loupe keeps the pool's other workers free
+/// for the photo the user goes to.
+pub const DECODES_AT_ONCE: usize = 2;
+/// How many of its stand-ins and thumbnail reads are charged as running at once. They load through
+/// the same decode gate as the decodes, which lets only a few run together.
+const LIGHT_AT_ONCE: usize = 2;
+
+/// The memory the jobs of one kind of work hold at the busiest moment: the `limit` costliest of
+/// them running together. The rest wait for those to finish.
+struct Concurrent {
+    limit: usize,
+    costs: Vec<u64>,
+}
+
+impl Concurrent {
+    fn new(limit: usize) -> Self {
+        Self { limit, costs: Vec::new() }
+    }
+
+    fn peak_of(&self, costs: &[u64]) -> u64 {
+        let mut sorted = costs.to_vec();
+        sorted.sort_unstable_by(|a, b| b.cmp(a));
+        sorted.into_iter().take(self.limit).fold(0, u64::saturating_add)
+    }
+
+    fn peak(&self) -> u64 {
+        self.peak_of(&self.costs)
+    }
+
+    /// The peak with one more job of `cost`.
+    fn peak_with(&self, cost: u64) -> u64 {
+        let mut costs = self.costs.clone();
+        costs.push(cost);
+        self.peak_of(&costs)
+    }
+
+    /// The peak with the job at `at` costing `cost` instead.
+    fn peak_replacing(&self, at: usize, cost: u64) -> u64 {
+        let mut costs = self.costs.clone();
+        costs[at] = cost;
+        self.peak_of(&costs)
+    }
+}
+
 impl NeighbourPlan {
-    pub fn new(costs: &[NeighbourCost], mut room: u64) -> Self {
+    /// Plan what fits in `room`, charging the work that can run at the same time, not the sum of
+    /// everything queued: the decodes run [`DECODES_AT_ONCE`] at a time, and the cheaper
+    /// stand-ins and thumbnails a couple at a time, one after the other as workers free up. Both
+    /// kinds load through the one decode gate, so they overlap only as far as it admits them: the
+    /// room has to hold the busier of the two, not both. Otherwise the nearest decode of a common
+    /// photo would leave nothing for any other neighbour's stand-in or thumbnail, however much memory is
+    /// free. (A job that doesn't fit by itself is never planned, so a tight room still plans less.)
+    pub fn new(costs: &[NeighbourCost], room: u64) -> Self {
         let mut plan = Self::default();
-        // Nearest first, each neighbour's stand-in and then its decode: a decode costs far more than
-        // a stand-in, so funding every stand-in first would leave no room for the nearest decode
-        // at common photo sizes, however much memory is free. A neighbour that gets both is charged
-        // for the larger of the two, not their sum, whether its stand-in reads the embedded preview
-        // or develops a small picture of the original: otherwise its own stand-in would use up the
-        // room its decode needs (a decode of a 24 MP raw leaves nothing for a 77 MiB stand-in
-        // in the room of a platform without a live memory sample). The stand-in's charge is still
-        // what [`NeighbourCost::quick`] reports for the in-flight accounting.
+        let mut decodes = Concurrent::new(DECODES_AT_ONCE);
+        let mut light = Concurrent::new(LIGHT_AT_ONCE);
+        // (the place of each stand-in's entry in `light`, parallel to `plan.quick`)
+        let mut quick_at = Vec::new();
+        let fits = |decodes: u64, light: u64| decodes.max(light) <= room;
+        // Nearest first, each neighbour's stand-in and then its decode.
         for (i, cost) in costs.iter().enumerate() {
             let quick = cost.embedded.unwrap_or(if cost.renders { cost.small } else { 0 });
-            let both = if cost.quick { cost.decode.max(quick) } else { cost.decode };
-            if both <= room {
-                room -= both;
+            let light_peak = if cost.quick { light.peak_with(quick) } else { light.peak() };
+            if fits(decodes.peak_with(cost.decode), light_peak) {
+                decodes.costs.push(cost.decode);
+                plan.decode.push(i);
                 if cost.quick {
+                    quick_at.push(light.costs.len());
+                    light.costs.push(quick);
                     plan.quick.push((i, cost.embedded.is_none()));
                 }
-                plan.decode.push(i);
-                continue;
-            }
-            // (`both` is the larger of the two, so at most one of them fits alone)
-            if cost.quick && quick <= room {
-                room -= quick;
+            } else if cost.quick && fits(decodes.peak(), light_peak) {
+                quick_at.push(light.costs.len());
+                light.costs.push(quick);
                 plan.quick.push((i, cost.embedded.is_none()));
-            } else if cost.decode <= room {
-                room -= cost.decode;
+            } else if cost.quick && fits(decodes.peak_with(cost.decode), light.peak()) {
+                decodes.costs.push(cost.decode);
                 plan.decode.push(i);
             }
         }
-        for (i, fallback) in &mut plan.quick {
+        for (n, (i, fallback)) in plan.quick.iter_mut().enumerate() {
             let cost = &costs[*i];
             if let Some(embedded) = cost.embedded.filter(|_| cost.renders) {
-                let extra = cost.small.saturating_sub(embedded);
-                if extra <= room {
-                    room -= extra;
+                let held = embedded.max(cost.small);
+                if fits(decodes.peak(), light.peak_replacing(quick_at[n], held)) {
+                    light.costs[quick_at[n]] = held;
                     *fallback = true;
                 }
             }
             // The thumbnail is a separate request; it can fall back to developing pixels when the
             // embedded preview can't be read, so that is set aside too where it fits.
-            if cost.thumbnail <= room {
-                room -= cost.thumbnail;
+            if fits(decodes.peak(), light.peak_with(cost.thumbnail)) {
+                let at = light.costs.len();
+                light.costs.push(cost.thumbnail);
                 plan.thumbnails.push(*i);
-                let extra = cost.small.saturating_sub(cost.thumbnail);
-                if extra <= room {
-                    room -= extra;
+                if fits(decodes.peak(), light.peak_replacing(at, cost.thumbnail_held(true))) {
+                    light.costs[at] = cost.thumbnail_held(true);
                     plan.thumbnail_fallback.push(*i);
                 }
             }
@@ -1695,6 +1744,26 @@ mod tests {
         assert_eq!(plan.quick.first().map(|&(i, _)| i), Some(0));
         // under pressure there is still no room for it
         assert!(NeighbourPlan::new(&[big], crate::memory::neighbour_room(budget, Some(budget / 2), 0)).decode.is_empty());
+    }
+
+    #[test]
+    fn culling_keeps_its_stand_ins_and_thumbnails_beside_the_nearest_decode() {
+        let mut photo = Photo::new(PhotoId(1), Source::File { path: "a.nef".into() }, "a.nef", "NEF", 6000, 4000, "");
+        photo.kind = MediaKind::Raw;
+        photo.file_size = 25 << 20;
+        let cost = NeighbourCost::of(&photo, true, Some(2560));
+        // five ahead and one behind, in the room of a platform without a live memory sample
+        let room = crate::memory::neighbour_room(1536 << 20, None, 0);
+        let plan = NeighbourPlan::new(&[cost; 6], room);
+        assert_eq!(plan.decode, [0], "the decodes still run two at a time, and the second doesn't fit");
+        assert_eq!(plan.quick.iter().map(|&(i, _)| i).collect::<Vec<_>>(), [0, 1, 2, 3, 4, 5], "every stand-in, the one behind too");
+        assert!(plan.thumbnails.len() > 1, "and thumbnails, not just the nearest");
+        // the work that can run together still has to fit: with no room for one job, nothing is planned
+        let tight = NeighbourPlan::new(&[cost; 6], cost.embedded.unwrap() - 1);
+        assert_eq!(tight, NeighbourPlan::default());
+        // room for exactly one stand-in: a second would run beside it, so it doesn't fit
+        let exact = NeighbourPlan::new(&[cost; 3], cost.embedded.unwrap());
+        assert_eq!(exact.quick.len(), 1);
     }
 
     #[test]
