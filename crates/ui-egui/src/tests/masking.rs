@@ -3385,6 +3385,73 @@ fn color_range_drag_maps_through_crop_and_zoom() {
     assert_close(&color_samples(&h), &dragged);
 }
 
+/// Puts each press-and-release, from `a` to `b` on screen, into one batch of input, as a slow frame
+/// does. The framework hands one frame the release of one and the press of the next.
+fn flicks_in_one_batch(h: &mut Headless, flicks: &[(egui::Pos2, egui::Pos2)]) {
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    for &(a, b) in flicks {
+        h.events.extend([egui::Event::PointerMoved(a), button(a, true), egui::Event::PointerMoved(b), button(b, false)]);
+    }
+    h.settle(SETTLE);
+}
+
+#[test]
+fn color_range_presses_sharing_a_slow_frame_sample_their_own_places() {
+    let mut h = color_range_armed();
+    let image = h.app.image_rect.unwrap();
+    let at = |x: f32, y: f32| image.lerp_inside(egui::vec2(x, y));
+    let area = |x: f64, y: f64, x2: f64, y2: f64| json!({"x": x, "y": y, "x2": x2, "y2": y2});
+    // two flicks: each samples its own rectangle
+    let undo = h.app.session.undo.len();
+    flicks_in_one_batch(&mut h, &[(at(0.05, 0.05), at(0.3, 0.3)), (at(0.55, 0.55), at(0.8, 0.8))]);
+    assert_eq!(h.app.session.undo.len(), undo + 2, "each flick samples");
+    let got = color_samples(&h);
+    exec(&mut h, "mask.sampleColor", area(0.55, 0.55, 0.8, 0.8));
+    assert_close(&got, &color_samples(&h));
+    // two clicks: the first samples where it was, not where the second went down
+    let undo = h.app.session.undo.len();
+    flicks_in_one_batch(&mut h, &[(at(0.2, 0.2), at(0.2, 0.2)), (at(0.7, 0.7), at(0.7, 0.7))]);
+    assert_eq!(h.app.session.undo.len(), undo + 2, "each click samples");
+    exec(&mut h, "edit.undo", json!({}));
+    let first = color_samples(&h);
+    exec(&mut h, "mask.sampleColor", json!({"x": 0.2, "y": 0.2}));
+    assert_eq!(first, color_samples(&h));
+}
+
+#[test]
+fn a_color_range_flick_from_the_navigator_samples_nothing() {
+    let mut h = color_range_armed();
+    exec(&mut h, "view.zoom100", json!({}));
+    let nav = h.app.widgets.iter().rev().find(|(w, _)| *w == "canvas:navigator").map(|(_, r)| *r).expect("navigator shown when zoomed");
+    let from = nav.left_top() - egui::vec2(250.0, 250.0);
+    let flick = (from, from + egui::vec2(150.0, 150.0));
+    flicks_in_one_batch(&mut h, &[flick]);
+    let alone = color_samples(&h);
+    exec(&mut h, "edit.undo", json!({}));
+    let undo = h.app.session.undo.len();
+    // the frame that lets go of the flick on the photo also holds the press on the navigator
+    flicks_in_one_batch(&mut h, &[flick, (nav.center(), from)]);
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one sample is taken");
+    assert_eq!(color_samples(&h), alone, "and it is the rectangle flicked on the photo");
+}
+
+#[test]
+fn a_color_range_drag_does_not_move_to_a_mask_selected_after_its_press() {
+    let mut h = color_range_armed();
+    let first = develop(&h).masks[0].id;
+    exec(&mut h, "mask.add", json!({"kind": "colorRange"}));
+    let second = develop(&h).masks[1].id;
+    exec(&mut h, "mask.select", json!({"id": first}));
+    h.app.ui.tool = "colorRange".into();
+    h.settle(SETTLE);
+    let undo = h.app.session.undo.len();
+    pointer(&mut h, json!([{"kind": "down", "x": 0.2, "y": 0.3}]));
+    exec(&mut h, "mask.select", json!({"id": second}));
+    h.app.ui.tool = "colorRange".into();
+    pointer(&mut h, json!([{"kind": "drag", "x": 0.6, "y": 0.7}, {"kind": "up", "x": 0.6, "y": 0.7}]));
+    assert_eq!(h.app.session.undo.len(), undo, "nothing is sampled");
+}
+
 #[test]
 fn a_selected_develop_slider_accepts_wheel_nudges() {
     let mut h = detail("panel.edit");

@@ -1147,7 +1147,7 @@ pub fn color_range_sample(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, 
         if cx < 0 || cy < 0 || cx >= plan.w as i64 || cy >= plan.h as i64 {
             return None;
         }
-        Some(select_lab_3x3(img, plan.w, plan.h, cx as usize, cy as usize, gain))
+        Some(select_lab_3x3(img, 0..plan.w, 0..plan.h, cx as usize, cy as usize, gain))
     })
 }
 
@@ -1214,7 +1214,8 @@ pub fn color_range_sample_area(
         let mut points = Vec::with_capacity(nx.min(AREA_GRID) * ny.min(AREA_GRID));
         for j in 0..ny.min(AREA_GRID) {
             for i in 0..nx.min(AREA_GRID) {
-                let lab = select_lab_3x3(img, plan.w, plan.h, at(x0, nx, i), at(y0, ny, j), gain);
+                // (nothing outside the rectangle is averaged in)
+                let lab = select_lab_3x3(img, x0..x0 + nx, y0..y0 + ny, at(x0, nx, i), at(y0, ny, j), gain);
                 if lab.iter().all(|v| v.is_finite()) {
                     points.push(lab);
                 }
@@ -1250,13 +1251,14 @@ fn with_select_image<R>(
     f(&plan, &img, gain)
 }
 
-/// The mean selection-space OkLab of the 3 × 3 pixels around (`cx`, `cy`), a pixel of the image.
-fn select_lab_3x3(img: &Rgb32f, w: usize, h: usize, cx: usize, cy: usize, gain: f32) -> [f64; 3] {
+/// The mean selection-space OkLab of the 3 × 3 pixels around (`cx`, `cy`), those of them within the
+/// columns `xs` and rows `ys` of the image, which hold that pixel.
+fn select_lab_3x3(img: &Rgb32f, xs: std::ops::Range<usize>, ys: std::ops::Range<usize>, cx: usize, cy: usize, gain: f32) -> [f64; 3] {
     let mut acc = [0f64; 3];
     let mut n = 0.0;
-    for y in cy.saturating_sub(1)..=(cy + 1).min(h.saturating_sub(1)) {
-        for x in cx.saturating_sub(1)..=(cx + 1).min(w.saturating_sub(1)) {
-            let c = img.data[y * w + x].map(|v| v * gain);
+    for y in cy.saturating_sub(1).max(ys.start)..(cy + 2).min(ys.end) {
+        for x in cx.saturating_sub(1).max(xs.start)..(cx + 2).min(xs.end) {
+            let c = img.data[y * img.width + x].map(|v| v * gain);
             let lab = lightcraft_color::perceptual::oklab_from_2020(masks::tonemap_for_select(c));
             for k in 0..3 {
                 acc[k] += lab[k] as f64;
@@ -1268,9 +1270,11 @@ fn select_lab_3x3(img: &Rgb32f, w: usize, h: usize, cx: usize, cy: usize, gain: 
 }
 
 /// Up to `max` colours standing for `points`: first those `near` selects fully at its Refine are
-/// dropped, then the largest group within reach of one point is taken, its mean kept, until none
-/// are left or the groups get too small to matter. Ties go to the first point, so the result is
-/// deterministic.
+/// dropped, then the largest group within reach of one point is taken and one colour is kept for
+/// it: its mean, or that point where the mean would not select it fully or `near` already selects
+/// the mean. The points the kept colour selects fully are done with and the rest are grouped again,
+/// until none are left or the groups get too small to matter. Ties go to the first point, so the
+/// result is deterministic.
 fn representative_colors(mut points: Vec<[f64; 3]>, near: Covered<'_>, max: usize) -> AreaColors {
     let dist = |a: &[f64; 3], b: &[f64; 3]| masks::color_range_distance(a.map(|v| v as f32), b.map(|v| v as f32));
     // what a sample selects fully at the mask's Refine: a colour beyond it is not covered
@@ -1302,24 +1306,22 @@ fn representative_colors(mut points: Vec<[f64; 3]>, near: Covered<'_>, max: usiz
         }
         let mut sum = [0f64; 3];
         let mut n = 0.0;
-        points.retain(|q| {
-            let group = within(q, &centre);
-            if group {
-                for k in 0..3 {
-                    sum[k] += q[k];
-                }
-                n += 1.0;
+        for q in points.iter().filter(|q| within(q, &centre)) {
+            for k in 0..3 {
+                sum[k] += q[k];
             }
-            !group
-        });
-        if n == 0.0 {
-            break;
+            n += 1.0;
         }
-        // (a group's mean can land within what a sample covers, though no member does)
+        // (the group holds `centre` itself, so `n` is at least 1)
         let mean = sum.map(|v| v / n);
-        if !near.colors.iter().any(|s| dist(&mean, s) <= covered) {
-            found.colors.push(mean);
-        }
+        // a group's mean can select none of its members fully, or be a colour `near` already selects
+        // while no member is: the point they gathered round stands for them then
+        let stands = dist(&centre, &mean) <= covered && !near.colors.iter().any(|s| dist(&mean, s) <= covered);
+        let kept = if stands { mean } else { centre };
+        // members the kept colour does not select fully stay, for a group of their own
+        // (`centre` always goes, so this ends)
+        points.retain(|q| dist(q, &kept) > covered);
+        found.colors.push(kept);
     }
     found
 }

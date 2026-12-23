@@ -929,16 +929,19 @@ fn radial_body_contains(shape: &MaskShape, at: Point, map: &CanvasMap) -> bool {
     x * x + y * y <= 1.0
 }
 
-/// Memory key: the photo, selected mask and place (normalized by the map of the pane it began in) of a
-/// press the Colour Range eyedropper's pane took, kept for the frame of its release, where egui no
-/// longer has it.
+/// A press the Colour Range eyedropper's pane took: the photo and selected mask it was made on, and its
+/// place (normalized by the map of the pane it began in).
+type AreaPress = (PhotoId, Option<u32>, Point);
+
+/// Memory key: the [`AreaPress`] still held, kept for the frame of its release, where egui no longer
+/// has it.
 fn color_area_press() -> egui::Id {
     egui::Id::unique("lc-color-area-press")
 }
 
 /// Forget that press: the release that comes samples no rectangle.
 pub(crate) fn forget_color_area_press(ctx: &egui::Context) {
-    ctx.data_mut(|d| d.remove::<(PhotoId, Option<u32>, Point)>(color_area_press()));
+    ctx.data_mut(|d| d.remove::<AreaPress>(color_area_press()));
 }
 
 /// Colour Range eyedropper: a click samples the colour under it for the selected mask's
@@ -955,40 +958,32 @@ pub(super) fn color_range_pick(app: &mut LightcraftApp, ui: &egui::Ui, resp: &eg
         app.gesture = None;
         forget_color_area_press(ui.ctx());
     }
-    // (a press on a popup over the photo, or off the pane, forgets an older one)
+    // The framework gives a frame at most one press, as its last pointer event: a release in this frame
+    // is an earlier press's, so it is paired before this frame's press is kept.
+    let released = released_at(ui);
+    let ended: Option<AreaPress> = released.and_then(|_| ui.data(|d| d.get_temp(color_area_press())));
+    if released.is_some() {
+        forget_color_area_press(ui.ctx());
+    }
+    // (a press on a popup or another control over the photo, or off the pane, forgets an older one)
     if ui.input(|i| i.pointer.primary_pressed()) {
-        // (a press and release in one frame leave no `press_origin`, and the response no longer holds the button:
-        // read the press from the events, and take the pane that owns that point as the one pressed)
-        let released_now = released_at(ui).is_some();
+        // egui's response drops the button on a frame that also holds a release, so ask its hit test
+        // who has this point (the navigator shares the loupe's layer)
         let at = ui
-            .input(|i| {
-                i.events.iter().rev().find_map(|e| match e {
-                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => Some(*pos),
-                    _ => None,
-                })
-            })
-            .or_else(|| ui.input(|i| i.pointer.press_origin()))
-            .filter(|q| {
-                clip.contains(*q)
-                    && (resp.is_pointer_button_down_on()
-                        || (released_now && resp.rect.contains(*q) && ui.ctx().layer_id_at(*q) == Some(resp.layer_id)))
-            });
+            .input(|i| i.pointer.press_origin())
+            .filter(|q| clip.contains(*q) && ui.ctx().widgets_at(ui.ctx().viewport_id(), *q).is_some_and(|(_, _, drag)| drag == Some(resp.id)));
         let mask = app.session.active_mask;
         ui.data_mut(|d| match at {
             Some(q) => {
                 d.insert_temp(color_area_press(), (photo, mask, map.norm(q)));
             }
-            None => d.remove::<(PhotoId, Option<u32>, Point)>(color_area_press()),
+            None => d.remove::<AreaPress>(color_area_press()),
         });
-    }
-    let press: Option<(PhotoId, Option<u32>, Point)> = ui.data(|d| d.get_temp(color_area_press()));
-    let released = released_at(ui);
-    if released.is_some() {
-        forget_color_area_press(ui.ctx());
     }
     let add = ui.input(|i| i.modifiers.shift);
     if resp.clicked() {
-        if let Some(q) = resp.interact_pointer_pos() {
+        // (where it was let go: the pointer may be on the next press by now)
+        if let Some(q) = released.or_else(|| resp.interact_pointer_pos()) {
             let n = map.norm(q);
             if let Err(e) = app.run("mask.sampleColor", json!({"x": n.x, "y": n.y, "add": add})) {
                 app.toast(ui.ctx(), e);
@@ -997,11 +992,13 @@ pub(super) fn color_range_pick(app: &mut LightcraftApp, ui: &egui::Ui, resp: &eg
         return;
     }
     if resp.drag_started_by(egui::PointerButton::Primary)
-        && let Some(q) = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos())
-        && press_in_clip(clip, Some(q))
+        && let Some((of, on, a)) = ui.data(|d| d.get_temp::<AreaPress>(color_area_press()))
+        && of == photo
+        && on == app.session.active_mask
     {
-        // from where the button went down (a drag is recognized only after some movement)
-        app.gesture = Some(Gesture::ColorArea { photo, mask: app.session.active_mask, a: map.norm(q) });
+        // from where the button went down (a drag is recognized only after some movement), and only
+        // on the mask it went down on
+        app.gesture = Some(Gesture::ColorArea { photo, mask: on, a });
     }
     if let Some(Gesture::ColorArea { a, .. }) = app.gesture {
         if let Some(q) = released {
@@ -1015,7 +1012,7 @@ pub(super) fn color_range_pick(app: &mut LightcraftApp, ui: &egui::Ui, resp: &eg
             p.rect_stroke(area, 0.0, Stroke::new(1.5, t.photo_mark), StrokeKind::Middle);
         }
     } else if let Some(q) = released
-        && let Some((of, on, a)) = press
+        && let Some((of, on, a)) = ended
         && of == photo
         && on == app.session.active_mask
     {

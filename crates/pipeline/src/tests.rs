@@ -1817,6 +1817,40 @@ fn color_range_area_sampling_reads_coverage_at_the_masks_refine() {
 }
 
 #[test]
+fn color_range_area_sampling_averages_nothing_outside_the_rectangle() {
+    use crate::{Covered, color_range_sample, color_range_sample_area};
+    use lightcraft_geom::Point;
+    // two flat colours side by side, and a narrow rectangle in the left one, against the edge
+    let src = Rgb32f::from_fn(640, 64, |x, _| if x < 320 { [0.3, 0.05, 0.05] } else { [0.05, 0.1, 0.35] });
+    let info = SourceInfo::default();
+    let s = DevelopSettings::default();
+    let req = RenderRequest::fit(640, 64);
+    let left = color_range_sample(&src, &info, &s, &req, Point::new(0.2, 0.5)).unwrap();
+    let corners = [Point::new(316.5 / 640.0, 0.1), Point::new(319.5 / 640.0, 0.9)];
+    let found = color_range_sample_area(&src, &info, &s, &req, corners, Covered { colors: &[], refine: 50.0 }, 8).unwrap();
+    let close = |a: &[f64; 3]| crate::masks::color_range_distance(a.map(|v| v as f32), left.map(|v| v as f32)) < 0.001;
+    assert!(!found.colors.is_empty() && found.colors.iter().all(close), "{found:?}");
+}
+
+#[test]
+fn color_range_area_colours_select_what_they_stand_for() {
+    use crate::{Covered, representative_colors};
+    // shades 0.01 apart: one group, but further from its mean than Refine 0 selects (0.0075)
+    let shade = |a: f64| [0.6, a, 0.0];
+    let selects = |colors: &[[f64; 3]], p: &[f64; 3]| {
+        colors
+            .iter()
+            .any(|c| crate::masks::color_range_distance(c.map(|v| v as f32), p.map(|v| v as f32)) <= crate::masks::color_range_tolerance(0.0) * 0.5)
+    };
+    for (shades, near) in [(vec![-0.01, 0.0, 0.01], vec![]), (vec![-0.01, 0.01], vec![shade(0.0)])] {
+        let points: Vec<[f64; 3]> = shades.iter().flat_map(|a| [shade(*a); 20]).collect();
+        let found = representative_colors(points.clone(), Covered { colors: &near, refine: 0.0 }, 8);
+        let all: Vec<[f64; 3]> = near.iter().chain(&found.colors).copied().collect();
+        assert!(points.iter().all(|p| selects(&all, p)), "{shades:?}: {found:?}");
+    }
+}
+
+#[test]
 fn color_range_area_sampling_says_what_it_left_out() {
     use crate::{Covered, color_range_sample_area};
     use lightcraft_geom::Point;
