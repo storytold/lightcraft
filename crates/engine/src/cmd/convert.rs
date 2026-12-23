@@ -520,10 +520,13 @@ pub fn specs() -> Vec<CommandSpec> {
 /// Edit in an external editor, the engine half: render the photo with its edits as a 16-bit
 /// TIFF (or PSD, or 8-bit) next to the original (`<name>-Edit.tif`, never overwriting), add it to
 /// the library and stack it on top of the original. The host opens the file in the editor.
+/// A photo that fails after another got its copy is reported in the result's `notMade`, not as an error.
 fn edit_external(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "photo.editExternal";
     let mut ids = s.targets(p)?;
-    ids.dedup();
+    // one copy a photo, however often `ids` names it: never both copied and in `notMade`
+    let mut named = std::collections::HashSet::new();
+    ids.retain(|id| named.insert(*id));
     if ids.is_empty() {
         return Err(bad(C, "no active photo"));
     }
@@ -555,16 +558,34 @@ fn edit_external(s: &mut Session, p: &Value) -> Result<Value> {
         ..Default::default()
     };
     let mut copies = Vec::new();
-    for id in ids {
-        copies.push(edit_copy(s, p, id, &opts)?);
+    // the first failure ends it (a full disk should not render 50 times). The copies made before it are in the library,
+    // so they are the result, with the photos that got none (#6116)
+    let mut not_made = Vec::new();
+    let mut ids = ids.into_iter();
+    for id in ids.by_ref() {
+        match edit_copy(s, p, id, &opts) {
+            Ok(copy) => copies.push(copy),
+            Err(e) if copies.is_empty() => return Err(e),
+            Err(e) => {
+                not_made.push(json!({"id": id.0, "error": e.to_string()}));
+                break;
+            }
+        }
     }
+    not_made.extend(ids.map(|id| json!({"id": id.0})));
     let new: Vec<lightcraft_catalog::PhotoId> = copies.iter().filter_map(|c| c["id"].as_u64()).map(lightcraft_catalog::PhotoId).collect();
     s.selection = crate::Selection { active: new.first().copied(), ids: new };
     let first = copies.first().cloned().unwrap_or(Value::Null);
-    Ok(stacked_result(
+    let mut result = stacked_result(
         json!({"path": first["path"], "id": first["id"], "original": first["original"], "copies": copies}),
         copies.iter().all(|c| c["stacked"] == true),
-    ))
+    );
+    if !not_made.is_empty() {
+        result["notMade"] = Value::Array(not_made);
+    }
+    // a full disk can fail a render and then the catalog save: the copies on disk are still told
+    s.not_saved_in_result = true;
+    Ok(result)
 }
 
 /// Most photos one Edit In renders (each becomes a full-size file on disk and a library photo).
@@ -582,17 +603,12 @@ fn edit_copy(s: &mut Session, p: &Value, id: lightcraft_catalog::PhotoId, opts: 
             None => return Err(bad(C, "a generated demo photo has no folder: give `dir`")),
         },
     };
-    let mut written = Vec::new();
-    let mut write = |path: &str, bytes: &[u8]| -> std::result::Result<(), String> {
-        // durable: the TIFF becomes a library photo the external editor then changes
-        crate::export::write_file_durable(path, bytes)?;
-        written.push(path.to_string());
-        Ok(())
-    };
+    // The edit copy becomes a library photo. Publish it durably even under Unique.
+    let disk = crate::export::Disk { publish_new: Some(lightcraft_catalog::safe_file::write_new_group_durable), ..crate::export::Disk::native() };
+    let mut write = crate::export::write_file_durable;
     let to = crate::export::Destination { dir: dir.clone(), exact: None };
-    crate::export::export_batch(s, &[id], opts, &to, &mut write, crate::export::Disk::native()).map_err(|e| bad(C, e))?;
-    let ext = format!(".{}", opts.format.extension());
-    let out = written.into_iter().find(|w| w.ends_with(&ext)).ok_or_else(|| bad(C, "nothing was written"))?;
+    let files = crate::export::export_batch(s, &[id], opts, &to, &mut write, disk).map_err(|e| bad(C, e))?;
+    let out = files.first().and_then(|entry| entry["path"].as_str()).ok_or_else(|| bad(C, "nothing was written"))?.to_string();
     let r = s.execute("library.import", &json!({"paths": [out]}))?;
     let Some(new) = r["imported"].get(0).and_then(Value::as_u64) else {
         // the render is the same bytes as a copy the library already has (the last one was never changed): that copy
@@ -1146,7 +1162,7 @@ pub fn edit_specs() -> Vec<CommandSpec> {
             "Edit Copy for External Editor",
             [],
             None,
-            "{ids?, colorSpace?: adobeRgb (default) | proPhoto | displayP3 | srgb, format?: tiff (default) | psd, bitDepth?: 16 (default) | 8, dir?} — render each selected photo (or `ids`, at most 50) with its edits as `<name>-Edit.tif` (or `.psd`, flat, which PhotoCraft saves back to in place) next to it, add each stacked on its original and select the copies → {path, id, original (the first copy), stacked, warning?, copies: [{path, id, original, stacked, warning?}]}; `stacked` is false, with a `warning`, when a copy was added but could not be stacked with its original (the top-level `stacked` is true only when every copy is stacked) (the app then opens them in the external editor)",
+            "{ids?, colorSpace?: adobeRgb (default) | proPhoto | displayP3 | srgb, format?: tiff (default) | psd, bitDepth?: 16 (default) | 8, dir?} — render each selected photo (or `ids`, at most 50) with its edits as `<name>-Edit.tif` (or `.psd`, flat, which PhotoCraft saves back to in place) next to it, add each stacked on its original and select the copies → {path, id, original (the first copy), stacked, warning?, copies: [{path, id, original, stacked, warning?}], notMade?: [{id, error?}], notSaved?}; `stacked` is false, with a `warning`, when a copy was added but could not be stacked with its original (the top-level `stacked` is true only when every copy is stacked); the first photo that fails ends it: with no copy made that is the error, otherwise the result is of the copies made, and `notMade` names in order the photo that failed (with its `error`) and those not tried after it; `notSaved` is the error when the catalog could not be saved (the copies stay in the library and the save is retried) (the app then opens the copies in the external editor)",
             has_active,
             edit_external
         ),

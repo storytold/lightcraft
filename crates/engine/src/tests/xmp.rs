@@ -2671,6 +2671,37 @@ fn external_edit_copy_is_stacked() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Edit In on a destination that supplies no file ID (some Windows volumes), with hard links or without: the copy is
+/// still written (it used to be, as a temp file renamed into place), and a second one gets another name rather than
+/// replacing the first.
+#[test]
+fn external_edit_copy_is_written_where_files_have_no_id() {
+    use lightcraft_catalog::safe_file::{without_file_ids, without_hard_links};
+    for links in [true, false] {
+        let dir = temp_dir(if links { "extedit-no-id" } else { "extedit-no-id-nolinks" });
+        let src = dir.join("beach.png");
+        write_png(&src, 9);
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+        s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.0})).unwrap();
+        let _no_ids = without_file_ids();
+        let _no_links = (!links).then(without_hard_links);
+        let first = s.execute("photo.editExternal", &json!({})).unwrap_or_else(|e| panic!("links {links}: {e:?}"));
+        let first_path = first["path"].as_str().unwrap().to_string();
+        assert!(first_path.ends_with("beach-Edit.tif"), "{first_path}");
+        let first_bytes = std::fs::read(&first_path).unwrap();
+        assert!(lightcraft_codecs::decode(&first_bytes, Default::default()).is_ok(), "links {links}");
+        s.execute("develop.set", &json!({"control": "light.exposure", "value": -1.0})).unwrap();
+        let second = s.execute("photo.editExternal", &json!({})).unwrap_or_else(|e| panic!("links {links}: {e:?}"));
+        assert_ne!(second["path"].as_str().unwrap(), first_path, "links {links}: the first copy was replaced");
+        assert_eq!(std::fs::read(&first_path).unwrap(), first_bytes, "links {links}");
+        let left: Vec<_> =
+            std::fs::read_dir(&dir).unwrap().flatten().map(|f| f.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with('.')).collect();
+        assert!(left.is_empty(), "links {links}: temp files left: {left:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// Issue #3617: a second Edit In on a photo whose first copy is unchanged renders the same bytes. Import skips
 /// them as a duplicate; the command used to fail with "invalid parameters" and leave the new file behind.
 #[test]
@@ -2868,6 +2899,40 @@ fn external_edit_copies_every_selected_photo() {
     s.execute("develop.set", &json!({"ids": [originals[1]], "control": "light.exposure", "value": 0.5})).unwrap();
     let one = s.execute("photo.editExternal", &json!({"ids": [originals[1]]})).unwrap();
     assert_eq!(one["copies"].as_array().map(Vec::len), Some(1));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #6116: a photo that failed after another got its copy returned only the error, and that copy stayed in the
+/// library unselected and unopened. The copies made are the result, with the photos that got none; a failure before
+/// any copy is still the error, and ends it.
+#[test]
+fn external_edit_reports_the_copies_made_before_a_failure() {
+    let dir = temp_dir("extedit-partial");
+    let src = dir.join("beach.png");
+    write_png(&src, 9);
+    let mut s = Session::with_demo().with_fs();
+    let demos: Vec<u64> =
+        s.catalog.photos().filter(|p| matches!(p.source, lightcraft_catalog::Source::Demo { .. })).map(|p| p.id.0).take(2).collect();
+    assert_eq!(demos.len(), 2);
+    let imported = s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let file = imported["imported"][0].as_u64().expect("the file photo is imported");
+    let edit_files = || std::fs::read_dir(&dir).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().contains("-Edit")).count();
+    let photos = s.catalog.len();
+    // no `dir`: a demo photo has no folder for its copy
+    assert!(s.execute("photo.editExternal", &json!({"ids": [demos[0], file]})).is_err(), "no copy was made: the error");
+    assert_eq!((s.catalog.len(), edit_files()), (photos, 0), "the photo after the failure got no copy");
+    // (a photo named twice is not also one without a copy)
+    let r = s.execute("photo.editExternal", &json!({"ids": [file, demos[0], file, demos[1]]})).expect("one copy was made");
+    let copies = r["copies"].as_array().unwrap();
+    assert_eq!(copies.len(), 1, "{r}");
+    assert_eq!(copies[0]["original"].as_u64(), Some(file), "{r}");
+    assert!(Path::new(copies[0]["path"].as_str().unwrap()).is_file(), "{r}");
+    let copy = PhotoId(copies[0]["id"].as_u64().unwrap());
+    assert_eq!((s.active(), s.selection.ids.as_slice()), (Some(copy), &[copy][..]), "the copy made is selected");
+    let not_made = r["notMade"].as_array().expect("the photos without a copy are named");
+    assert_eq!(not_made.iter().map(|n| n["id"].as_u64()).collect::<Vec<_>>(), [Some(demos[0]), Some(demos[1])], "{r}");
+    assert!(not_made[0]["error"].as_str().is_some_and(|e| !e.is_empty()), "the one that failed says why: {r}");
+    assert!(not_made[1].get("error").is_none(), "the one after it was not tried: {r}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
