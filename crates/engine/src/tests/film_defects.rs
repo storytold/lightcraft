@@ -218,6 +218,9 @@ fn a_tiffs_resolution_tag_sets_the_scale() {
     let cm = read(tiff(true, 3, 2520, 1)).unwrap();
     assert!((cm - 252.0).abs() < 0.5, "{cm}");
     assert_eq!(read(tiff(true, 2, 72, 1)), None, "a screen resolution is not a scan's");
+    for print in [240, 300, 600] {
+        assert_eq!(read(tiff(true, 2, print, 1)), None, "{print} dpi is a print's resolution, not a scan's");
+    }
     assert_eq!(read(tiff(true, 2, 6400, 0)), None, "a zero denominator states nothing, as a missing tag");
     assert_eq!(read(b"not a tiff at all".to_vec()), None);
     // a BigTIFF: 8-byte counts and offsets, and the rational in the entry itself
@@ -517,6 +520,25 @@ fn findings_under_existing_spots_do_not_use_up_the_cap() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The strongest findings of a run can all lack a source, however many they are: a weaker one that has one still gets the
+/// spot, so a run that adds nothing left nothing to heal.
+#[test]
+fn findings_without_a_source_do_not_use_up_the_cap() {
+    // (at half the reference resolution, whose widest scale does not join the row into one mark)
+    // a row in a crop 32 pixels high: the sources have to lie along it, where each of the six in the middle meets another
+    // speck; the two at each end are weaker and have room outward
+    let specks: Vec<(f32, f32, f32)> = (0..10).map(|i| (150.0 + 28.0 * i as f32, 240.0, if (2..8).contains(&i) { 1.0 } else { 0.6 })).collect();
+    let (mut s, id, dir) = session_with("cap-sources", scan_depths(&specks, false));
+    let mut d = (*s.develop_of(id).unwrap()).clone();
+    d.crop.geometry.rect = lightcraft_geom::Rect::new(0.0, 224.0 / H as f64, 1.0, 256.0 / H as f64);
+    s.set_develop(id, d, "crop").unwrap();
+    let plan = super::super::cmd::film_defects::plan(&mut s, &json!({"pxPerMm": 125}), "spot.findFilmDefects").unwrap();
+    let found = super::super::cmd::film_defects::run_capped(&plan, &std::sync::atomic::AtomicBool::new(false), &|_, _| {}, 1).unwrap();
+    assert!(found.unsourced > 4, "{} of {} without a source, {:?}", found.unsourced, found.findings, found.skipped);
+    assert_eq!(found.spots.len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A scratch that crosses the edge of the area is healed only inside it.
 #[test]
 fn a_stroke_is_clipped_to_the_area() {
@@ -667,5 +689,88 @@ fn find_film_defects_is_refused_during_an_interaction() {
     assert!(s.execute("spot.findFilmDefects", &json!({"pxPerMm": 250, "add": false})).is_ok());
     s.end_interaction().unwrap();
     assert!(s.execute("spot.findFilmDefects", &json!({"pxPerMm": 250})).unwrap()["added"].as_u64().unwrap() >= 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// With a warp that compresses the picture along an axis, a spot reaches further on the scan: a source near the edge does
+/// not read the empty canvas past it.
+#[test]
+fn a_source_stays_on_the_scan_under_a_warp() {
+    use lightcraft_pipeline::{geometry::Frame, spots};
+    let along = |i: usize| 40.0 + 60.0 * i as f32;
+    let sides = (0..7).flat_map(|i| [(25.0 + 5.0 * i as f32, along(i)), (W as f32 - 25.0 - 5.0 * i as f32, along(i))]);
+    let ends = (2..9).flat_map(|i| [(along(i), 20.0 + 4.0 * i as f32), (along(i), H as f32 - 20.0 - 4.0 * i as f32)]);
+    let specks: Vec<(f32, f32)> = sides.chain(ends).collect();
+    let (mut s, id, dir) = session_with("warp-edge", scan_of(&specks, false));
+    for aspect in [100.0, -100.0] {
+        let mut d = (*s.develop_of(id).unwrap()).clone();
+        d.geometry.aspect = aspect;
+        d.spots.clear();
+        s.set_develop(id, d, "aspect").unwrap();
+        s.execute("spot.findFilmDefects", &json!({"pxPerMm": 250})).unwrap();
+        let d = s.develop_of(id).unwrap();
+        assert!(d.spots.len() > 5, "{aspect}: {} spots", d.spots.len());
+        let frame = Frame::new(W, H, &d, false);
+        let warp = frame.warp.as_ref().expect("aspect warps");
+        for l in d.spots.iter().filter_map(|spot| spots::layout(spot, &frame, W, H, frame.px_per_long(W))) {
+            let ((x, y), (dx, dy)) = (l.pts[0], l.offset.unwrap());
+            for a in (0..32).map(|k| k as f32 / 32.0 * std::f32::consts::TAU) {
+                let p = lightcraft_geom::Point::new(f64::from(x + dx + l.r * a.cos()), f64::from(y + dy + l.r * a.sin()));
+                let q = warp.to_source(p, 1);
+                let on = q.x >= -0.5 && q.y >= -0.5 && q.x <= W as f64 + 0.5 && q.y <= H as f64 + 0.5;
+                assert!(on, "{aspect}: the source of ({x}, {y}) reads ({}, {})", q.x, q.y);
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A source is read as it was before every spot, so one on a place healed by hand would bring the mark back: another place
+/// goes first.
+#[test]
+fn a_source_avoids_what_an_existing_spot_heals() {
+    let (mut s, id, dir) = session_with("healed-source", scan_of(&[(320.0, 240.0)], false));
+    let mut source = || {
+        let plan = super::super::cmd::film_defects::plan(&mut s, &json!({"pxPerMm": 250}), "spot.findFilmDefects").unwrap();
+        let found = super::super::cmd::film_defects::run(&plan, &std::sync::atomic::AtomicBool::new(false), &|_, _| {}).unwrap();
+        assert_eq!(found.spots.len(), 1);
+        let sp = &found.spots[0];
+        let at = ((sp.points[0].x + sp.source.x) * W as f64, (sp.points[0].y + sp.source.y) * H as f64);
+        // a spot over that place, for the next run
+        let mut d = (*s.develop_of(id).unwrap()).clone();
+        d.spots.push(lightcraft_develop::Spot { size: 0.005, ..spot_at(at.0 as f32, at.1 as f32) });
+        s.set_develop(id, d, "spot").unwrap();
+        (at, sp.size * W as f64)
+    };
+    let (first, _) = source();
+    let (second, radius) = source();
+    let apart = (first.0 - second.0).hypot(first.1 - second.1);
+    assert!(apart >= radius + 0.005 * W as f64, "{first:?} {second:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A small area does not cut a long line of the scene into something as short as a scratch.
+#[test]
+fn a_wire_that_crosses_a_small_area_is_left_alone() {
+    let (mut s, _id, dir) = session_with("wire", scan_of(&[], true));
+    // (at this resolution the line is longer than 2 mm, in a direction scratches do not run)
+    let mut run =
+        |area: serde_json::Value| s.execute("spot.findFilmDefects", &json!({"pxPerMm": 100, "sensitivity": 75, "add": false, "area": area})).unwrap();
+    let small = json!({"x0": 0.47, "y0": 0.46, "x1": 0.55, "y1": 0.54});
+    for r in [run(json!(null)), run(small)] {
+        assert!(r["skipped"]["line"].as_u64().unwrap() > 0 && r["spots"].as_array().unwrap().is_empty(), "{r}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A search that is stopped answers so and adds nothing.
+#[test]
+fn a_stopped_search_reports_it() {
+    let (mut s, _id, dir) = session("stopped");
+    let plan = super::super::cmd::film_defects::plan(&mut s, &json!({"pxPerMm": 250}), "spot.findFilmDefects").unwrap();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let at_the_last_tile = |done: usize, total: usize| stop.store(done == total, std::sync::atomic::Ordering::Relaxed);
+    let r = super::super::cmd::film_defects::run(&plan, &stop, &at_the_last_tile);
+    assert_eq!(r.err().as_deref(), Some("cancelled"));
     let _ = std::fs::remove_dir_all(&dir);
 }
