@@ -1273,7 +1273,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Smart Album",
             [],
             None,
-            "{id, rules?: partial Filter merged onto the current rules (null clears an optional field), replace?: bool (keeps saved album, libraryFolder, missing and jpegOnly unless specified, plus kind on a JPEG-only view), fromView?: bool (use the current view), name?: also rename it (blank keeps the name) — one undo step, both or neither. Clear the JPEG restriction with jpegOnly: false and the media kind with kind: null.",
+            "{id, rules?: partial Filter merged onto the current rules (null clears an optional field), replace?: bool (keeps saved album, libraryFolder, missing and jpegOnly unless specified, plus kind on a JPEG-only view), fromView?: bool (use the current view), name?: also rename it (blank keeps the name) — one undo step, both or neither}. Clear the JPEG restriction with jpegOnly: false and the media kind with kind: null.",
             always,
             |s, p| {
                 let id = album_param(p, "id", "album.setRules")?;

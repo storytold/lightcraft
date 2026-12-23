@@ -62,7 +62,8 @@ JPEG-only condition. A reader before format 21 can drop a missing-metadata condi
 in that version can erase the condition even if you later restore the newer catalog.
 
 Opening an older library upgrades its catalog. Older versions then refuse to open it and leave it untouched.
-The automatic upgrade copies cover the catalog snapshot and log only.
+The automatic upgrade copies cover the catalog snapshot and log only. Before upgrading, LightCraft keeps these
+copies of the files beside the library, byte for byte:
 
 - `catalog.snap.v<format>-<seq>` and `catalog.log.v<format>-<seq>`, where `<format>` is the format they are in and
   `<seq>` the number of the last change the library held when it was upgraded (or, where the upgrade was left for a
