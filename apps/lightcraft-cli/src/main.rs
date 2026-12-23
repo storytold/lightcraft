@@ -545,6 +545,13 @@ fn merge(args: &[String]) -> Result<(), String> {
     let mut s = file_session();
     let paths = expand_paths(&files);
     let r = s.execute("library.import", &json!({"paths": paths})).map_err(|e| e.to_string())?;
+    // A merge of the frames that did import would be a different picture. A batch is left to go
+    // on with the files it could read.
+    if cmd != "merge.hdrBatch"
+        && let Some(failed) = r["failed"].as_array().filter(|failed| !failed.is_empty())
+    {
+        return Err(format!("merge: could not read {} file(s): {}; nothing was merged", failed.len(), json!(failed)));
+    }
     let mut ids: Vec<u64> = r["imported"].as_array().map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
     // keep the command line's order
     ids.sort_by_key(|id| {
