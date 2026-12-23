@@ -114,8 +114,12 @@ impl crate::Session {
         }
         let b = thumb_bucket(long_edge);
         let mut job = self.build_job(id, b, b, false, true, Some(b))?;
-        // (a thumbnail may develop a smaller copy of the raw image that the file keeps)
-        if let SourceRef::File { reduced, .. } = &mut job.source {
+        // (a thumbnail may develop a smaller copy of the raw image that the file keeps, unless its look needs the
+        // look's decode: such copies are in DNGs only, and looks are not)
+        let for_look = self.catalog.photo(id).is_some_and(|p| self.media.for_look(p));
+        if let SourceRef::File { reduced, .. } = &mut job.source
+            && !for_look
+        {
             reduced.clone_from(&self.media.reduced_loader);
         }
         Some(job)
@@ -142,7 +146,10 @@ impl crate::Session {
             }
             (source, salt)
         } else {
-            (self.media.source_ref(&q, level), self.media.denoise_salt(p.id, settings))
+            // (these settings are not the photo's own, so the source keeps the photo's own decode: a look decode for a
+            // hovered look or a Before side without one, or a plain one for a hovered profile or a Before side with
+            // a look, would replace the cached one and decode the raw again at the next ordinary render)
+            (self.media.source_ref_temporary(p, &q, level), self.media.denoise_salt(p.id, settings))
         }
     }
 
@@ -162,7 +169,8 @@ impl crate::Session {
         } else {
             source_edge_needed(&p, &settings, apply_crop, max_w.max(max_h))
         });
-        // the Before side develops with the Before settings' camera profile (or none), not the edit's
+        // the Before side develops with the Before settings' camera profile (or none), not the edit's, from the photo's
+        // own decode (a photo with a look has the look's decode, whatever its Before settings name)
         let (source, denoise_salt) = if before {
             self.snapshot_source(&p, &settings, level, false)
         } else {
@@ -248,6 +256,7 @@ impl crate::Session {
             original_keys,
             display: None,
             on_screen: false,
+            needs_look: false,
             slide: None,
             preview_cut: None,
             display_fit: None,
@@ -259,7 +268,10 @@ impl crate::Session {
     }
 
     /// A render of `id` with `settings` in place of its own, fitting `max_w × max_h` (the loupe's
-    /// temporary preview while hovering a preset or profile; nothing is committed or cached).
+    /// temporary preview while hovering a preset or profile; nothing is committed or cached). The
+    /// source is decoded for the photo's own profile, so a measured look previewed on a photo without
+    /// one undoes the profile's table approximately (`MediaCache::for_look`) rather than replacing
+    /// the photo's decode in memory.
     pub fn preview_job(&mut self, id: PhotoId, max_w: usize, max_h: usize, apply_crop: bool, settings: &DevelopSettings) -> Option<RenderJob> {
         let mut job = self.render_job(id, max_w, max_h, false, apply_crop)?;
         // the source as these settings develop it: another camera profile (or none) decodes anew
@@ -330,7 +342,8 @@ impl crate::Session {
     /// browsers): from the thumbnail-level source, long edge `edge` (≤ 512), cropped. The result
     /// is cached (memory + the library's disk cache) under the photo's content and the settings
     /// hash, so a variant renders once; `key` is derived from the same hash, so a frontend can
-    /// keep one texture per variant.
+    /// keep one texture per variant. Its source is decoded for the photo's own profile, as in
+    /// [`Self::preview_job`].
     pub fn variant_job(&mut self, id: PhotoId, settings: &DevelopSettings, edge: usize) -> Option<RenderJob> {
         let mut p = (**self.catalog.photo(id)?).clone();
         let edge = edge.clamp(16, SourceLevel::Thumb.max_edge());
@@ -368,6 +381,7 @@ impl crate::Session {
             original_keys,
             display: None,
             on_screen: false,
+            needs_look: false,
             slide: None,
             preview_cut: None,
             display_fit: None,
@@ -438,6 +452,7 @@ impl crate::Session {
             original_keys,
             display: None,
             on_screen: false,
+            needs_look: false,
             slide: None,
             preview_cut,
             display_fit: None,
@@ -1007,6 +1022,7 @@ impl crate::Session {
                 *denoise = Some(wanted);
             }
         }
+        job.needs_look = true;
         // …and with AI Defringe's correction, made when the job runs if it isn't yet
         let p = self.catalog.photo(id).ok_or("no such photo")?.clone();
         job.ai_defringe = self.aidefringe_for_render(&p, &job.settings, true)?;
@@ -1017,6 +1033,16 @@ impl crate::Session {
         job.key ^=
             (space as u64 + 1).wrapping_mul(0xa076_1d64_78bd_642f) ^ (depth as u64 + 1).wrapping_mul(0xe703_7ed1_a0b4_28db) ^ 0x9e37_79b9_7f4a_7c15;
         Ok(job)
+    }
+
+    /// Why photo `id` shows its starting look instead of the measured look its settings name: its original is offline
+    /// and its smart preview, the source decoded now, can't render one. `None` when the look renders, or before anything
+    /// is decoded.
+    pub fn missing_look(&self, id: PhotoId) -> Option<crate::camera_looks::MissingLook> {
+        let p = self.catalog.photo(id)?;
+        crate::camera_looks::find(&p.develop.profile.id)?;
+        let (info, from_proxy) = self.media.decoded_facts(id, source_info(p))?;
+        crate::camera_looks::missing(&p.develop, &info, from_proxy)
     }
 
     /// Prefer decoder facts to header-only metadata for pixel-statistics commands.

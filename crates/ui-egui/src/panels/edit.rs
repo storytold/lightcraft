@@ -386,11 +386,14 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             let r = crate::widgets::dropdown_within(
                 ui,
                 "profile",
-                super::profiles::applied_profile_label(app, &d.profile.id),
+                &super::profiles::applied_profile_label(app, &d.profile.id),
                 Tokens::role(ui, TypeRole::Body),
                 t.text_label,
                 max,
             );
+            if let Some(look) = lightcraft_engine::camera_looks::find(&d.profile.id) {
+                let _ = r.clone().on_hover_text(crate::i18n::tr(&look.description));
+            }
             // a speculative pass (egui sizing, an SDK measure) shows no menu: its rows would claim the real run's ids
             if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
                 use craft::ui::contract::ShowContainer as _;
@@ -420,6 +423,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             });
         });
     });
+    super::profiles::missing_look_notice(app, ui, id);
     let local_tone = app.session.source_info(id).local_tone.is_some();
     if super::profiles::shows_profile_amount(app, &d.profile.id) {
         control(app, ui, &d, "profile.amount", true);

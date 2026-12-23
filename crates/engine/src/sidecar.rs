@@ -484,7 +484,7 @@ fn merge_develop(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profil
         None => return Merged::default(),
     };
     // a profile made for another camera than the photo's stays off it
-    let kept_own_profile = crate::presets::fit_profile(luts, crate::presets::photo_camera(&p.meta), &p.develop.profile, &mut develop);
+    let kept_own_profile = crate::presets::fit_profile(luts, &*p, &p.develop.profile, &mut develop);
     if develop == *p.develop {
         return Merged { develop: false, kept_own_profile };
     }

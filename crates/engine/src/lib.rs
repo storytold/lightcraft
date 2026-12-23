@@ -23,6 +23,7 @@ pub mod aidefringe;
 pub mod apple_photos;
 pub mod availability;
 pub mod camera_detail;
+pub mod camera_looks;
 pub(crate) mod camera_preview;
 pub mod camera_profiles;
 pub mod cloud_files;
@@ -2306,7 +2307,7 @@ impl Session {
         let now = (self.clock)();
         // Auto Sync carries the edit as asked; each photo then fits its own crop (review of #1990)
         let requested = settings;
-        let settings = Arc::new(self.fit_constrained_crop(id, requested.clone()));
+        let settings = self.fit_constrained_crop(id, requested.clone());
         let crop_edited = self.develop_of(id).is_some_and(|d| d.crop.geometry != requested.crop.geometry);
         if self.interaction.as_ref().is_some_and(|i| i.photo == id) {
             // a preview shows the Auto white balance of the positive it draws (about 2 ms on a thumbnail, so on every step);
@@ -2321,7 +2322,12 @@ impl Session {
                 i.numbers_wb = numbers;
                 i.auto_unresolved = requested.wb.mode == lightcraft_develop::WbMode::Auto && !numbers;
             }
-            let mut shown = (*settings).clone();
+            let mut shown = settings;
+            if let Some(photo) = self.catalog.photo(id)
+                && presets::fit_profile(&self.lut_profiles, photo.as_ref(), &photo.develop.profile, &mut shown)
+            {
+                self.note_kept_own_profile(id);
+            }
             if auto_wb == AutoWb::Refresh {
                 // an edit that carries the shown white balance (a Custom fallback after a failed Auto) leaves the
                 // pending Auto request standing: this preview tries it again, and keeps the shown one if it fails
@@ -2362,7 +2368,7 @@ impl Session {
             return self.apply_silent(Op::SetDevelop { id, settings, label: label.into(), edited: Some(now) });
         }
         let own_auto = self.own_auto_wb(id, &requested, label);
-        let mut ops = vec![self.develop_op(id, (*settings).clone(), label).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?];
+        let mut ops = vec![self.develop_op(id, settings, label).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?];
         ops.extend(self.auto_sync_ops(id, &requested, label, &own_auto));
         let op = if ops.len() == 1 { ops.remove(0) } else { Op::Batch { ops } };
         match auto_wb {
@@ -2687,7 +2693,7 @@ impl Session {
     fn develop_op_with(&self, id: PhotoId, settings: DevelopSettings, label: &str, carried: Option<bool>, keep: LensBlurKeep) -> Option<Op> {
         let photo = self.catalog.photo(id)?;
         let mut settings = settings;
-        let fit_kept = presets::fit_profile(&self.lut_profiles, presets::photo_camera(&photo.meta), &photo.develop.profile, &mut settings);
+        let fit_kept = presets::fit_profile(&self.lut_profiles, photo.as_ref(), &photo.develop.profile, &mut settings);
         if fit_kept {
             self.note_kept_own_profile(id);
         }

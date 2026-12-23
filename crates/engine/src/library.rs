@@ -1326,6 +1326,7 @@ impl Session {
             restore_preset_groups(&mut self.presets, f.groups, f.favorite_groups);
             let known = |id: &String| {
                 crate::presets::profile(id).is_some()
+                    || crate::camera_looks::find(id).is_some()
                     || self.lut_profiles.iter().any(|p| &p.id == id)
                     || self.dcp_profiles.iter().any(|p| &p.id == id)
             };

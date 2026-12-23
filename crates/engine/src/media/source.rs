@@ -125,6 +125,9 @@ pub struct RawDecode<'a> {
     pub dcp: Option<&'a DcpProfile>,
     /// Replace a raw's single outlier photosites first ([`DevelopSettings`] `detail.nr_outliers`).
     pub outliers: bool,
+    /// Decode for a measured look ([`crate::files::load_vec_for_look`]): a camera with looks leaves its starting
+    /// colour's hue/saturation table to the look's finishing stage.
+    pub for_look: bool,
     /// The profile chosen by hand for the photo ([`lightcraft_develop::LensSource::Chosen`], issue #1049), which the
     /// render applies: the camera look is fitted with it, as with a profile the decode looks up itself, unless the file
     /// has its own correction (what its camera JPEG shows).
@@ -381,7 +384,12 @@ impl SourceRef {
             }
             SourceRef::Demo { scene, max_edge } => crate::demo::scene_pixels(scene, *max_edge)?,
             SourceRef::File { path, max_edge, loader, fallback, denoise, camera_profile, outliers, lens, reduced } => {
-                let with = RawDecode { dcp: camera_profile.as_ref().map(|(_, p)| p.as_ref()), outliers: *outliers, lens: lens.as_deref() };
+                let with = RawDecode {
+                    dcp: camera_profile.as_ref().map(|(_, p)| p.as_ref()),
+                    outliers: *outliers,
+                    lens: lens.as_deref(),
+                    ..RawDecode::default()
+                };
                 let made_lens = lens.as_deref().copied();
                 let made_with = camera_profile.as_ref().map(|(id, _)| id.clone());
                 let plain = || match (reduced, loader) {

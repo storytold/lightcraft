@@ -349,6 +349,7 @@ pub fn gpu_status(wait: bool) -> Value {
     })
 }
 
+/// The query commands.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(read "catalog.query", "Query Photos", [], None, "{filter?: Filter, sort?: Sort, offset?, limit?} — omit filter to list the current view; omit sort to use the current library.sort", always, |s, p| {
@@ -549,9 +550,12 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(read "presets.list", "List Presets", [], None, "{}", always, |s, _| {
             Ok(Value::Array(s.presets.iter().map(|p| json!({"id": p.id, "name": p.name, "group": p.group, "favorite": p.favorite, "builtin": p.builtin})).collect()))
         }),
-        cmd!(read "profiles.list", "List Profiles", [], None, "{} — every profile (built-in, then imported LUTs and XMP profiles marked `imported`; colorTable: supported | notSupported | missing | unreadable for an XMP profile with a colour table, tableError, curveAssumed, cameraModel, and all of it in words as note) with its group and favourite flag", always, |s, _| {
+        cmd!(read "profiles.list", "List Profiles", [], None, "{} — every profile (built-in, then measured camera looks with their camera model, then imported LUTs and XMP profiles marked `imported`; colorTable: supported | notSupported | missing | unreadable for an XMP profile with a colour table, tableError, curveAssumed, cameraModel, and all of it in words as note) with its group and favourite flag", always, |s, _| {
             let favorite = |id: &str| s.profile_favorites.iter().any(|f| f == id);
             let builtin = crate::presets::PROFILES.iter().map(|p| json!({"id": p.id, "name": p.name, "group": p.group, "favorite": favorite(p.id)}));
+            let looks = crate::camera_looks::all().iter().map(|l| {
+                json!({"id": l.id, "name": l.name, "group": l.group, "favorite": favorite(&l.id), "camera": l.model, "description": l.description})
+            });
             // imported LUT profiles too (#618), marked as in `profiles.menu`
             // (a profile read from XMP with a colour table says whether it is used: `colorTable`)
             let imported = s.lut_profiles.iter().map(|p| {
@@ -559,9 +563,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 p.report_fields_in(&mut v, &s.media.imported_profiles);
                 v
             });
-            Ok(Value::Array(builtin.chain(imported).collect()))
+            Ok(Value::Array(builtin.chain(looks).chain(imported).collect()))
         }),
-        cmd!(read "profiles.menu", "Profile Menu", [], None, "{} — favourites, recent (newest first) and groups", always, |s, _| Ok(s.profile_menu())),
+        cmd!(read "profiles.menu", "Profile Menu", [], None, "{} — favourites, recent (newest first) and groups; notice explains when the active photo needs its offline original to render its measured look", always, |s, _| Ok(s.profile_menu())),
         cmd!(read "history.list", "List History", [], None, "{id?} — returns {history: labels oldest first, cursor: index of the step the settings are at (later steps can be returned to), versions}", has_active, |s, p| {
             let id = photo_arg(s, p, "history.list")?;
             let ph = s.catalog.photo(id).ok_or_else(|| bad("history.list", "no such photo"))?;

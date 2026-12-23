@@ -148,7 +148,12 @@ pub(super) fn profile_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &Devel
         .filter_map(|p| app.session.imported_profile_report(&p.id).as_ref().and_then(crate::menus::profile_row_note).map(|n| (p.id.clone(), n)))
         .collect();
     let item = |app: &mut LightcraftApp, ui: &mut egui::Ui, key: &str, id: &str, name: &str, pick: &mut (Option<String>, Option<String>)| {
-        let row = MenuItem::new(crate::i18n::profile_label(id, name).to_string()).id_salt(("profile-row", key, id)).entry_checked(id == cur).show(ui);
+        let label =
+            if key == "group" { crate::i18n::profile_label(id, name).to_owned() } else { crate::i18n::profile_label_alone(id, name).into_owned() };
+        let row = MenuItem::new(label).id_salt(("profile-row", key, id)).entry_checked(id == cur).show(ui);
+        if let Some(look) = lightcraft_engine::camera_looks::find(id) {
+            let _ = row.response.clone().on_hover_text(crate::i18n::tr(&look.description));
+        }
         // what can't be used of an imported profile (its colour table, and why) or the camera it is for
         if let Some(note) = notes.iter().find(|(p, _)| p == id).map(|(_, n)| n.clone()) {
             let _ = row.response.clone().on_hover_text(note);
@@ -190,6 +195,22 @@ pub(super) fn profile_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &Devel
             crate::widgets::register_response(format!("profileMenu:groupMenu:{g}"), row.inner.response.rect, &row.inner.response);
         }
     }
+    let looks =
+        app.session.active().and_then(|id| app.session.catalog.photo(id)).map(|p| lightcraft_engine::camera_looks::for_photo(p)).unwrap_or_default();
+    if let Some(first) = looks.first() {
+        let g = first.group.as_str();
+        let row = ui.push_id(("profile-look-group", g), |ui| {
+            Menu::submenu_row(ui, crate::i18n::tr(g).to_owned(), |ui, _| {
+                for look in &looks {
+                    item(app, ui, "group", &look.id, &look.name, &mut pick);
+                }
+                publish_level(ui, 2);
+            })
+        });
+        if real {
+            crate::widgets::register_response(format!("profileMenu:lookGroupMenu:{g}"), row.inner.response.rect, &row.inner.response);
+        }
+    }
     // imported profile groups: LUT folders, then camera profiles
     // (those made for another camera than this photo's are left out)
     let imported = app.session.offered_profiles();
@@ -221,9 +242,9 @@ pub(super) fn profile_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &Devel
     if let Some((name, _)) = app.session.profile_info(cur) {
         let fav = app.session.profile_favorites.iter().any(|f| f == cur);
         let label = if fav {
-            crate::i18n::tr_format!("Remove “{}” from Favorites", crate::i18n::profile_label(cur, name))
+            crate::i18n::tr_format!("Remove “{}” from Favorites", crate::i18n::profile_label_alone(cur, name))
         } else {
-            crate::i18n::tr_format!("Add “{}” to Favorites", crate::i18n::profile_label(cur, name))
+            crate::i18n::tr_format!("Add “{}” to Favorites", crate::i18n::profile_label_alone(cur, name))
         };
         if crate::widgets::menu_row(ui, "profile-toggle-favorite", Some("profileMenu:toggleFavorite"), &label, None, false, true) {
             let _ = app.run("profile.favorite", json!({"id": cur}));
@@ -250,8 +271,10 @@ pub(super) fn profile_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &Devel
         let mut s = d.clone();
         s.profile.id = hovered_id.clone();
         s.profile.amount = 100.0;
-        app.hover_preview =
-            Some(crate::HoverPreview { label: crate::i18n::tr_format!("Profile: {}", crate::i18n::profile_label(hovered_id, name)), settings: s });
+        app.hover_preview = Some(crate::HoverPreview {
+            label: crate::i18n::tr_format!("Profile: {}", crate::i18n::profile_label_alone(hovered_id, name)),
+            settings: s,
+        });
     }
     if let Some(id) = pick.0 {
         let _ = app.run("develop.profile", json!({"id": id}));

@@ -37,6 +37,9 @@ pub struct RenderJob {
     /// Shown on screen at once and not kept: the result may stay on the GPU as a texture
     /// ([`Self::on_screen`]).
     pub on_screen: bool,
+    /// An export: it fails when its source can't render the measured look its settings name, rather than come out with
+    /// the starting look ([`crate::camera_looks::missing`]).
+    pub needs_look: bool,
     /// Compose the render into a slideshow slide ([`Self::with_slide`]).
     pub slide: Option<Arc<crate::slide::SlideCompose>>,
     /// A face tile that can be cut from the raw's embedded preview, tried before `source`
@@ -557,6 +560,23 @@ impl RenderJob {
                 }
                 let src = corrected.as_ref().unwrap_or(src);
                 let info = source.info_or(self.info);
+                let missing_look = crate::camera_looks::missing(&self.settings, &info, source.from_proxy);
+                if let Some(why) = missing_look.as_ref().filter(|_| self.needs_look) {
+                    return RenderResult {
+                        request_id: self.request_id,
+                        source_key: self.source_key,
+                        photo: self.photo,
+                        level: self.level,
+                        key: self.key,
+                        rendered: Err(why.to_string()),
+                        gpu_fallback: None,
+                        loaded: None,
+                        quick: None,
+                        display: None,
+                        frame: None,
+                        slide_photo: None,
+                    };
+                }
                 if let Some(input) = self.curve_input {
                     // (an over-budget brush mask fails here, as below, rather than sampling a mask missing its later strokes)
                     let rendered = lightcraft_pipeline::curve_input::render(src, &info, &self.settings, &self.request, self.stages.as_deref(), input);
@@ -688,7 +708,7 @@ impl RenderJob {
                 // A Smart Preview used after a failed original read can use different
                 // color facts. The job's keys were reserved for the original.
                 let proxy_fallback = source.from_proxy && matches!(self.source, SourceRef::File { .. });
-                let can_keep = !missing_denoise && !proxy_fallback;
+                let can_keep = !missing_denoise && !proxy_fallback && missing_look.is_none();
                 let saved = if let Some((cache, key)) = &self.cache
                     && can_keep
                 {
@@ -813,6 +833,7 @@ pub fn develop_reporting(
     (rendered, fallback)
 }
 
+/// Render `src` with `s`: on the GPU when it handles the render, else on the CPU (with the reason the GPU fell back).
 fn develop_image(
     src: &Arc<Rgb32f>,
     info: &SourceInfo,

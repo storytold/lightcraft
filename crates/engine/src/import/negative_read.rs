@@ -165,7 +165,7 @@ impl ScanReader {
             crate::sidecar::merge_into(&mut p, &develop, &self.luts, &self.now);
         }
         if let Some(preset) = &self.preset {
-            let fits = |id: &str| crate::presets::profile_fits(&self.luts, id, crate::presets::photo_camera(&p.meta));
+            let fits = |id: &str| crate::presets::profile_fits(&self.luts, id, &p);
             let (d, _) = crate::presets::apply_preset_to_photo(preset, &p.develop, None, 1.0, &crate::media::source_info(&p), &fits);
             p.develop = Arc::new(d);
         }

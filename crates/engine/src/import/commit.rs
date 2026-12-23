@@ -1075,7 +1075,7 @@ pub fn commit_batch(
                 // (read after the default preset) and the recipe's are the photo's own.
                 let mut preset_auto = PresetAutos::after_defaults(s, &p, sidecar_wb, sidecar_auto);
                 if let Some(preset) = &opts.preset {
-                    let fits = |id: &str| crate::presets::profile_fits(&s.lut_profiles, id, crate::presets::photo_camera(&p.meta));
+                    let fits = |id: &str| crate::presets::profile_fits(&s.lut_profiles, id, &p);
                     let (d, preset_kept) =
                         crate::presets::apply_preset_to_photo(preset, &p.develop, None, 1.0, &crate::media::source_info(&p), &fits);
                     kept_own_profile = crate::presets::still_kept(kept_own_profile, &p.develop.profile, &d.profile, preset_kept);

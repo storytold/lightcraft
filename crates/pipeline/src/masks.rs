@@ -890,7 +890,8 @@ fn bilinear(p: &Plane, x: f32, y: f32) -> f32 {
 
 /// A rough display mapping for colour picking (so samples taken on screen match).
 pub(crate) fn tonemap_for_select(c: [f32; 3]) -> [f32; 3] {
-    c.map(|v| v / (1.0 + v))
+    // (a channel can lie far below 0 in a source decoded for a look, which only the CPU renders: no pole at −1)
+    c.map(|v| v / (1.0 + v.max(0.0)))
 }
 
 /// Colour range: the OkLab distance (a, b at full weight, L at a quarter) at which a pixel leaves

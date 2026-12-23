@@ -1,12 +1,13 @@
 use std::cell::OnceCell;
 
-use super::hue_sat::{HueSat, fit_chroma, fit_chroma_excluding, fit_hue_sat, hue_saturation};
+use super::hue_sat::{fit_chroma, fit_chroma_excluding, fit_hue_sat, hue_saturation};
 use super::proxy::DARK_FLOOR;
 #[cfg(test)]
 use super::tone::highlights;
 use super::tone::{HighlightCheck, ToneFit, highlights_hold, keeps, keeps_highlights};
 use super::{CameraLook, CameraTone, HsvTable, Mat3, REC2020, Rgb32f, ToneMap, luminance_2020};
 use lightcraft_codecs::NamedSpace;
+use lightcraft_pipeline::hue_sat::HueSat;
 
 /// Fewest independent less-saturated midtones used to select a filtered fit.
 const MIN_TONE_HOLDOUTS: usize = 32;

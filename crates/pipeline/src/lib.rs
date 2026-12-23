@@ -47,6 +47,7 @@ pub mod grading_stage;
 #[rustfmt::skip]
 mod grading_stage_model;
 pub mod hs_range;
+pub mod hue_sat;
 pub mod imported;
 pub mod lens_blur;
 pub mod light_v3;
@@ -55,6 +56,7 @@ pub mod light_v3;
 pub mod light_v3_params;
 pub mod local;
 pub mod local_tone;
+pub mod looks;
 pub mod lut;
 pub mod mask_space;
 pub mod masks;
@@ -148,6 +150,9 @@ pub struct SourceInfo {
     /// with the scene shifted by this many stops, the camera's measured exposure offset
     /// ([`default_tone`]; 0 for a camera not measured). `None`: the profile has its own curve, or no profile.
     pub default_tone: Option<f32>,
+    /// How the decoded pixels relate to the camera's own colour, for a camera with measured looks
+    /// ([`looks::CameraRgb`]); `None`: the photo can't render one.
+    pub camera_rgb: Option<Arc<looks::CameraRgb>>,
     /// Segmentation mattes stored in the file (DNG semantic masks): AI masks use them.
     pub mattes: Option<Arc<masks::Mattes>>,
     /// The raw's own local tone mapping (DNG `ProfileGainTableMap`), rendered only when the
@@ -184,6 +189,7 @@ impl Default for SourceInfo {
             camera_tone: None,
             camera_tone_rgb: false,
             default_tone: None,
+            camera_rgb: None,
             mattes: None,
             local_tone: None,
             proraw: None,
@@ -918,10 +924,13 @@ pub fn lin_cpu(img: &mut Rgb32f, info: &SourceInfo, p: &Plan<'_>, black: Option<
     // (before the white balance: the gain's input is the as-shot development, as in the file)
     local_tone::apply(img, info, p);
     local::white_balance_for_nr(img, info, s, p.signed_nr);
-    optics::defringe(img, s, p.px_per_long / optics::DEFRINGE_REF_LONG);
+    let measured = looks::keeps_negatives(info);
+    optics::defringe_for_source(img, s, p.px_per_long / optics::DEFRINGE_REF_LONG, measured);
     // (a plan that keeps signed samples heals them signed at its measured noise at black; without a
     // measurement, as before V19)
-    let black = black.filter(|_| p.signed_nr);
+    // A measured look needs signed healing even without colour NR. With no noise
+    // estimate, LogSpace::signed uses its minimum scale.
+    let black = black.filter(|_| p.signed_nr).or(measured.then_some(0.0));
     spots::apply_signed(img, &s.spots, &p.frame, p.px_per_long, spots::HealMethod::of(s), black);
     redeye::apply(img, &p.eyes);
 }
@@ -1063,7 +1072,7 @@ fn prepare_cpu(
                 colour_noise = self::colour_noise(src_img, info, plan).map(|n| (plan.noise_key, n));
             }
             local::denoise(&mut img, s, detail_scale, colour_noise.as_ref().map(|c| &c.1));
-            if plan.signed_nr {
+            if plan.signed_nr && !looks::keeps_negatives(info) {
                 local::clamp_after_nr(&mut img);
             }
             lens_blur::apply_with(&mut img, s, frame, px_per_long, plan.mattes.as_deref(), plan.lens_subject.as_deref());
@@ -1176,7 +1185,9 @@ pub fn color_range_sample(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, 
         // Signed samples are clamped to black only after noise reduction, as the render does: clamped first, the
         // noise of a dark area no longer averages out and tints the picked colour (#5639).
         local::denoise(&mut img, &plan.settings, plan.detail_scale, colour_noise(src, info, &plan).as_ref());
-        local::clamp_after_nr(&mut img);
+        if !looks::keeps_negatives(info) {
+            local::clamp_after_nr(&mut img);
+        }
     }
     let o = plan.frame.norm_to_out(plan.w, plan.h).apply(p);
     let (cx, cy) = (o.x.floor() as i64, o.y.floor() as i64);

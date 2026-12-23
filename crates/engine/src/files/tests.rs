@@ -1474,6 +1474,28 @@ fn camera_look_in_lanes_matches_pixel_by_pixel() {
     }
 }
 
+/// A decode for a measured look keeps the channel a saturated colour has below 0, so the camera colour comes back out of
+/// the pixels. Clipping the channel would give another colour.
+#[test]
+fn a_decode_for_a_look_gives_back_saturated_camera_colours() {
+    let matrix = crate::camera_profiles::get("X-T4").expect("the bundled X-T4 profile").matrix();
+    let wb = [1.9, 1.0, 1.6];
+    let camera =
+        lightcraft_pipeline::looks::CameraRgb { model: "X-T4".into(), matrix: matrix.to_f32(), hue_sat: None, deferred: true, exposure: 1.0 };
+    let inverse = camera.inverse().unwrap();
+    let saturated = [[0.10f32, 0.35, 0.08], [0.50, 0.30, 0.05], [0.02, 0.30, 0.35]];
+    let mut kept = Rgb32f::from_fn(3, 1, |x, _| std::array::from_fn(|k| saturated[x][k] / wb[k]));
+    CameraColourModel { wb, matrix, gain: 1.0, tables: None, hue_sat: None }.apply(&mut kept);
+    let mut clipped = kept.clone();
+    clipped.map_in_place(|rgb| rgb.map(|v| v.max(0.0)));
+    let error = |img: &Rgb32f, x: usize| (0..3).map(|k| (inverse.camera_rgb(img.data[x])[k] - saturated[x][k]).abs()).fold(0.0f32, f32::max);
+    for x in 0..3 {
+        assert!(kept.data[x].iter().any(|v| *v < 0.0), "outside Rec.2020: {:?}", kept.data[x]);
+        assert!(error(&kept, x) < 1e-5, "{:?} comes back {:?}", saturated[x], inverse.camera_rgb(kept.data[x]));
+        assert!(clipped.data[x].iter().all(|v| *v >= 0.0) && error(&clipped, x) > 0.01, "clipped, it doesn't");
+    }
+}
+
 #[test]
 fn clipped_white_renders_neutral_through_the_colour_model() {
     use lightcraft_color::{LUMA_2020, Mat3};

@@ -66,6 +66,7 @@ impl Default for MediaCache {
             budget,
             file_loader: None,
             reduced_loader: None,
+            look_loader: None,
             file_probe: None,
             preview_loader: None,
             online_only: crate::cloud_files::path_is_placeholder,
@@ -284,6 +285,19 @@ impl MediaCache {
         }
     }
 
+    /// Whether the decoded source of photo `id` in memory is its smart preview, and what it says of itself (`header`:
+    /// the catalog's facts, for a proxy that has none); `None` with nothing decoded.
+    pub(super) fn decoded_facts(&self, id: PhotoId, header: SourceInfo) -> Option<(SourceInfo, bool)> {
+        let s = self
+            .full
+            .iter()
+            .find(|e| e.0 == id)
+            .map(|e| &e.1)
+            .or_else(|| self.previews.iter().find(|e| e.0 == id).map(|e| &e.1))
+            .or_else(|| self.thumbs.peek(&id))?;
+        Some((s.info_or(header), s.from_proxy))
+    }
+
     pub fn insert(&mut self, id: PhotoId, level: SourceLevel, img: Arc<Rgb32f>) {
         self.insert_source(id, level, DecodedSource::new(img, None));
     }
@@ -475,21 +489,41 @@ impl MediaCache {
         self.source_ref_with(p, level, false)
     }
 
-    /// [`Self::source_ref`] without the photo's imported camera profile (keeping its denoised picture): a smart
-    /// preview keeps the file's own colour, and a cached source developed with the profile doesn't stand in for it.
+    /// [`Self::source_ref`] without the photo's imported camera profile or its measured look's decode (keeping its
+    /// denoised picture): a smart preview keeps the file's own colour, and a cached source developed with the profile,
+    /// or decoded for the look, doesn't stand in for it.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn source_ref_without_profile(&mut self, p: &Photo, level: SourceLevel) -> SourceRef {
-        self.source_ref_for(p, level, true, None)
+        self.source_ref_for(p, level, true, None, false)
+    }
+
+    /// [`Self::source_ref`] for a temporary render of photo `p` with the settings of `q` (a copy of `p` that holds
+    /// them: a hovered preset or profile, a browser tile, the Before side). The source is developed with `q`'s camera profile, but
+    /// decoded the way `p` itself needs, so rendering it neither decodes the raw again nor replaces `p`'s cached
+    /// decode with one for another profile.
+    pub fn source_ref_temporary(&mut self, p: &Photo, q: &Photo, level: SourceLevel) -> SourceRef {
+        let wanted = self.camera_profile_of(q);
+        let for_look = self.for_look(p);
+        self.source_ref_for(q, level, true, wanted, for_look)
     }
 
     fn source_ref_with(&mut self, p: &Photo, level: SourceLevel, cached: bool) -> SourceRef {
         let wanted = self.camera_profile_of(p);
-        self.source_ref_for(p, level, cached, wanted)
+        let for_look = self.for_look(p);
+        self.source_ref_for(p, level, cached, wanted, for_look)
     }
 
-    /// [`Self::source_ref_with`] developed with camera profile `wanted` (none: the file's own colour).
-    fn source_ref_for(&mut self, p: &Photo, level: SourceLevel, cached: bool, wanted: Option<(String, Arc<DcpProfile>)>) -> SourceRef {
-        let mut r = self.source_ref_plain(p, level, cached, wanted);
+    /// [`Self::source_ref_with`] developed with camera profile `wanted` (none: the file's own colour), and decoded for
+    /// the photo's measured look when `for_look` ([`Self::for_look`]).
+    fn source_ref_for(
+        &mut self,
+        p: &Photo,
+        level: SourceLevel,
+        cached: bool,
+        wanted: Option<(String, Arc<DcpProfile>)>,
+        for_look: bool,
+    ) -> SourceRef {
+        let mut r = self.source_ref_plain(p, level, cached, wanted, for_look);
         if let (SourceRef::File { denoise, .. }, Some((spec, loader))) = (&mut r, self.denoise.get(p.id)) {
             *denoise = Some((spec.clone(), loader.clone()));
         }
@@ -501,16 +535,59 @@ impl MediaCache {
         matches!(&p.source, Source::File { path } if self.availability.is_offline(path))
     }
 
-    fn source_ref_plain(&mut self, p: &Photo, level: SourceLevel, cached: bool, wanted: Option<(String, Arc<DcpProfile>)>) -> SourceRef {
+    /// Whether photo `p` is decoded for a measured look: its profile is one, and there is a loader for it. A photo with a
+    /// denoised picture is not: its pair loader decodes plainly, and asking for the other decode would miss the cache on
+    /// every render (its look undoes the profile's table approximately instead).
+    pub(super) fn for_look(&self, p: &Photo) -> bool {
+        self.look_loader.is_some() && lightcraft_pipeline::looks::is_look_profile(&p.develop.profile.id) && self.denoise.get(p.id).is_none()
+    }
+
+    /// Whether the decoded source `s` of photo `p` was decoded the way the photo needs, for a measured look or not. A smart
+    /// preview is only ever decoded one way, and stands in for a look while the original is offline.
+    fn is_decoded_for(s: &DecodedSource, for_look: bool) -> bool {
+        s.from_proxy || s.info.as_ref().and_then(|i| i.camera_rgb.as_ref()).is_none_or(|c| c.deferred == for_look)
+    }
+
+    /// How to load photo `p` at `level` ([`Self::source_ref_for`] without the denoised picture), decoded for its measured
+    /// look when `for_look`.
+    fn source_ref_plain(
+        &mut self,
+        p: &Photo,
+        level: SourceLevel,
+        cached: bool,
+        wanted: Option<(String, Arc<DcpProfile>)>,
+        for_look: bool,
+    ) -> SourceRef {
+        let mut r = self.source_ref_decoded(p, level, cached, wanted, for_look);
+        // a photo whose profile is a measured look is decoded with its starting colour's matrix alone
+        if for_look && let SourceRef::File { loader, .. } = &mut r {
+            *loader = self.look_loader.clone().or(loader.take());
+        }
+        r
+    }
+
+    /// [`Self::source_ref_plain`] before the look decode is chosen: a decoded source from memory when it was decoded the
+    /// way the photo needs, else the original, its smart preview or the demo scene.
+    fn source_ref_decoded(
+        &mut self,
+        p: &Photo,
+        level: SourceLevel,
+        cached: bool,
+        wanted: Option<(String, Arc<DcpProfile>)>,
+        for_look: bool,
+    ) -> SourceRef {
         let outliers = p.develop.removes_hot_pixels();
         let lens = chosen_lens(p);
         // (a source developed with another camera profile, or none, doesn't stand in; a smart preview
         // has no camera profile, so a cached proxy source only stands in while the original is offline —
         // both profiles being none is not a match)
         if cached
-            && let Some(a) = self
-                .get_source(p.id, level)
-                .filter(|a| a.fits_outliers(outliers) && a.fits_lens(lens.as_deref()) && self.cached_source_stands_in(a, p, wanted.as_ref()))
+            && let Some(a) = self.get_source(p.id, level).filter(|a| {
+                a.fits_outliers(outliers)
+                    && a.fits_lens(lens.as_deref())
+                    && self.cached_source_stands_in(a, p, wanted.as_ref())
+                    && Self::is_decoded_for(a, for_look)
+            })
         {
             return SourceRef::Loaded(Box::new(a));
         }
@@ -520,8 +597,12 @@ impl MediaCache {
             && level == SourceLevel::Thumb
             && self.denoise.spec(p.id).is_none()
             && let Some(big) = [SourceLevel::Preview, SourceLevel::Full].into_iter().find_map(|level| {
-                self.get_source(p.id, level)
-                    .filter(|b| b.fits_outliers(outliers) && b.fits_lens(lens.as_deref()) && self.cached_source_stands_in(b, p, wanted.as_ref()))
+                self.get_source(p.id, level).filter(|b| {
+                    b.fits_outliers(outliers)
+                        && b.fits_lens(lens.as_deref())
+                        && self.cached_source_stands_in(b, p, wanted.as_ref())
+                        && Self::is_decoded_for(b, for_look)
+                })
             })
         {
             return SourceRef::Fit { from: Box::new(big), max_edge: level.max_edge() };
