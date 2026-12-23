@@ -236,6 +236,11 @@ impl SyncInput {
         let luts = s.lut_profiles.clone().into();
         Ok(SyncInput { folder: path.to_string(), scan, ids, naming: s.xmp.naming, region_frame: s.xmp.region_frame, labels, luts, detector_edits })
     }
+
+    /// The folder, as asked for.
+    pub fn folder(&self) -> &str {
+        &self.folder
+    }
 }
 
 /// Find what changed in the folder (see the module docs). Reads the disk, never the session.
@@ -660,17 +665,14 @@ fn check_photos(photos: &[(Arc<Photo>, SidecarLookup)], library: Library<'_>, li
 
 /// [`scan_with`] on the calling thread.
 pub fn scan(s: &mut Session, path: &str, disk: bool) -> Result<FolderChanges> {
-    scan_mode(s, path, disk, SyncMode::Full)
+    scan_with(SyncInput::new(s, path, disk)?, &SyncProgress::default()).there()
 }
 
-/// Compare a folder with the library using the requested checks.
-pub fn scan_mode(s: &mut Session, path: &str, disk: bool, mode: SyncMode) -> Result<FolderChanges> {
-    let input = SyncInput::new(s, path, disk)?;
-    let changes = scan_with_mode(input, &SyncProgress::default(), mode);
-    if changes.offline {
-        return Err(not_there(&changes.path));
+impl FolderChanges {
+    /// These changes, or an error when the folder was not there to be scanned.
+    pub fn there(self) -> Result<FolderChanges> {
+        if self.offline { Err(not_there(&self.path)) } else { Ok(self) }
     }
-    Ok(changes)
 }
 
 fn not_there(path: &str) -> EngineError {

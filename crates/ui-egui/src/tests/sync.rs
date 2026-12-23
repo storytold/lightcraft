@@ -20,7 +20,12 @@
 //! * While the folder is listed (minutes, on a network share), the scan's row says how many
 //!   folders and files it has listed, with a bar that moves on its own, not "0 of 64085"; then it
 //!   counts the files and photos checked.
+//! * An agent's `folder.scanChanges` or `folder.synchronize` doesn't hold up the window either: it is answered when
+//!   the work is done, and stopping its row answers it with an error (issue #6688).
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 use serde_json::json;
@@ -487,6 +492,75 @@ fn the_folders_scan_shows_a_row_and_its_cross_closes_the_dialog() {
     assert!(h.app.session.activity.list().is_empty());
     h.settle(SETTLE);
     assert!(h.app.ui.dialog.is_none(), "a stopped scan opens nothing later");
+}
+
+/// Ask the changed folder's app for `command`, with every read of a photo held: the answer to come, and the gate that
+/// lets the reads go on. A read on this thread, which draws the window, fails at once.
+fn ask_with_reads_held(h: &mut Headless, command: &str, params: serde_json::Value) -> (Receiver<serde_json::Value>, Arc<AtomicBool>) {
+    let gate = Arc::new(AtomicBool::new(false));
+    let (held, window) = (gate.clone(), std::thread::current().id());
+    h.app.session.media.file_probe = Some(Arc::new(move |_: &str| {
+        assert_ne!(std::thread::current().id(), window, "a file is read on the window's thread");
+        // (bounded, so a failing test can't hang)
+        let end = std::time::Instant::now() + Duration::from_secs(30);
+        while !held.load(Ordering::Relaxed) && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Ok(lightcraft_engine::media::ProbeInfo { format: "PNG".into(), ..Default::default() })
+    }));
+    let answer = h.send("engine.execute", json!({"command": command, "params": params})).unwrap();
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(answer.try_recv().is_err(), "{command}: answered when it is done, and the window goes on until then");
+    (answer, gate)
+}
+
+fn answered(h: &mut Headless, answer: &Receiver<serde_json::Value>) -> serde_json::Value {
+    let t0 = std::time::Instant::now();
+    loop {
+        h.step();
+        if let Ok(v) = answer.try_recv() {
+            return v;
+        }
+        assert!(t0.elapsed() < crate::headless::test_wait(T), "never answered");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn an_agents_scan_and_synchronize_leave_the_window_going() {
+    let dir = Scratch::new("agent-worker");
+    let mut h = changed_folder(&dir);
+    let (answer, gate) = ask_with_reads_held(&mut h, "folder.scanChanges", json!({"path": dir.path("trip")}));
+    gate.store(true, Ordering::Relaxed);
+    let r = answered(&mut h, &answer);
+    assert_eq!((r["result"]["new"].as_array().map(Vec::len), r["result"]["missing"].as_array().map(Vec::len)), (Some(1), Some(1)), "{r}");
+    // a change to the folder's photos since: the synchronize scans again before it acts
+    let a = h.app.session.catalog.photos().find(|p| p.file_name == "a.png").unwrap().id;
+    h.app.run("photo.rate", json!({"ids": [a.0], "rating": 3})).unwrap();
+    let steps = h.app.session.undo.len();
+    write_png(&dir.path("trip/d.png"), 4);
+    let (answer, gate) = ask_with_reads_held(&mut h, "folder.synchronize", json!({"path": dir.path("trip"), "removeMissing": true}));
+    gate.store(true, Ordering::Relaxed);
+    let r = answered(&mut h, &answer);
+    assert_eq!((&r["result"]["imported"], &r["result"]["removed"]), (&json!(2), &json!(1)), "{r}");
+    assert_eq!(in_library(&h), vec!["a.png", "c.png", "d.png"]);
+    assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step");
+}
+
+#[test]
+fn an_agents_synchronize_stopped_in_the_activity_stack_is_answered_with_an_error() {
+    let dir = Scratch::new("agent-stop");
+    let mut h = changed_folder(&dir);
+    let (answer, gate) = ask_with_reads_held(&mut h, "folder.synchronize", json!({"path": dir.path("trip"), "removeMissing": true}));
+    let rows = h.app.session.activity.list();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    h.app.session.activity.cancel(rows[0].id).unwrap();
+    gate.store(true, Ordering::Relaxed);
+    let r = answered(&mut h, &answer);
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(in_library(&h), vec!["a.png", "b.png"], "nothing was brought in or removed");
 }
 
 /// Right-click the Local row of `folder`; whether Synchronize Folder… is in its menu.
