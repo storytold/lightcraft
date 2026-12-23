@@ -98,7 +98,7 @@ impl Session {
         label: &str,
         keep: crate::LensBlurKeep,
         numbers: Vec<PhotoId>,
-        pid: &str,
+        preset: lightcraft_develop::Preset,
         selections: usize,
     ) -> Result<Value> {
         let ids: Vec<_> = batch.settings.iter().map(|(id, _)| *id).collect();
@@ -108,7 +108,7 @@ impl Session {
         pending.keep = keep;
         pending.kept_profiles = batch.kept_profiles;
         pending.numbers = numbers;
-        pending.preset = Some((pid.to_owned(), ids));
+        pending.preset = Some((preset, ids));
         self.start_recompute(pending)
     }
 
@@ -279,7 +279,7 @@ pub(super) struct Pending {
     queue: VecDeque<Selection>,
     flight: Option<Flight>,
     label: String,
-    preset: Option<(String, Vec<PhotoId>)>,
+    preset: Option<(lightcraft_develop::Preset, Vec<PhotoId>)>,
     /// Explicit preset numbers and destination Auto balances already used by the model.
     numbers: Vec<PhotoId>,
     /// Auto reads that fell back to the destination's prior white balance.
@@ -345,9 +345,13 @@ impl Pending {
                 }
             }
             // Move legacy click coordinates onto the photo after clearing any grids we would resample and discard.
-            if settings.masks.iter().any(|mask| !mask.on_photo) {
-                let drawn = settings.clone();
-                s.attach_masks(id, &drawn, &mut settings);
+            // Kept masks still belong to the old frame. develop_op_with attaches those at commit.
+            if settings.masks.iter().skip(start).any(|mask| !mask.on_photo)
+                && let Some(frame) = s.mask_frame(id, &settings)
+            {
+                for mask in settings.masks.iter_mut().skip(start) {
+                    lightcraft_pipeline::mask_space::attach(mask, &frame);
+                }
             }
             targets.push(Target { id, before: photo.develop.clone(), content: crate::media::content_key(photo), settings, model: None });
         }
@@ -631,7 +635,12 @@ impl Session {
                 Ok(value) => {
                     polled.auto_wb_kept = value.get("autoWbKept").and_then(Value::as_array).map_or(0, Vec::len);
                     if changed {
-                        polled.applied_preset = preset;
+                        // The recipe can change under the same id while the worker is running.
+                        polled.applied_preset = preset.and_then(|(submitted, photos)| {
+                            let mut current = self.presets.iter().find(|p| p.id == submitted.id)?.clone();
+                            current.clear_ai_selections();
+                            (current.name == submitted.name && current.settings == submitted.settings).then_some((submitted.id, photos))
+                        });
                     }
                 }
             }

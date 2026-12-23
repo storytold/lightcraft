@@ -105,6 +105,12 @@ An AI preset has no hover preview while its new selections are unknown. After a 
 apply, adjust the masks in Masking. The preset Amount slider is unavailable for that operation.
 Auto Sync and applying presets during import do not run this recomputation.
 
+If you set `LIGHTCRAFT_SAM3_REMOTE`, the [remote worker](#remote-metal-inference) receives
+a rendered preview of each destination that needs inference and the descriptions or clicks.
+This includes Sync with Masking and presets that add AI masks, even when applied by a
+connected client. Cancelling an edit cannot recall inputs already sent. Unset the variable
+before starting LightCraft to keep inference on the editing computer.
+
 ### Pasting settings with masks
 
 When **Masking** is included in copied settings, **Paste Edit Settings**, **Paste Selected
@@ -166,7 +172,8 @@ In the desktop app the panel can queue work and remain responsive. Connected CLI
 calls to `develop.sync` and `preset.apply` wait for their own batch to finish before the next
 step runs. Sync returns `{changed}` and Apply Preset returns its usual result, including any
 partial-result notices. Cancellation, inference failure or a failed catalog append returns
-an error. An edit that could not be saved stays in memory for retry.
+an error. An edit that could not be saved stays in memory for retry. The desktop server
+[tries to cancel unfinished batches at its reply deadline](control-protocol.md).
 
 Connected `develop.paste` and `develop.pastePrevious` still return
 `{pending: true, changed: 0, targets, queued, task}` when inference is pending. `queued`

@@ -229,6 +229,7 @@ impl LightcraftApp {
             last_export_result: None,
             slideshow_export_reported: true,
             hover_preview: None,
+            preset_amount: None,
             window_is_fullscreen: false,
             gpu_applied: None,
             gpu_notice: false,
@@ -609,6 +610,11 @@ impl LightcraftApp {
     pub(crate) fn after_command(&mut self, id: &str, params: &Value, r: &Result<Value, CommandError>) {
         if r.is_ok() {
             self.picked_aspect_after(id, params);
+            // Queuing the next preset does not advance the undo stack yet. Retire
+            // the slider immediately, including when a connected client applied it.
+            if id == "preset.apply" && r.as_ref().is_ok_and(|v| v.get("pending") == Some(&Value::Bool(true))) {
+                self.preset_amount = None;
+            }
         }
         if r.is_ok() && matches!(id, "crop.aspect" | "crop.rotateAspect") {
             self.ui.crop_default_aspect = if id == "crop.aspect" && params.get("aspect").and_then(Value::as_str) == Some("original") {

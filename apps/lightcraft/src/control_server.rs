@@ -135,7 +135,7 @@ fn close_gracefully(stream: &TcpStream) {
 /// and the reply says why; a request the app is running gets the whole `timeout`.
 fn await_reply(
     rrx: &Receiver<Value>,
-    state: &std::sync::atomic::AtomicU8,
+    state: &lightcraft_ui_egui::control::RequestState,
     frames: impl Fn() -> u64,
     wake: impl Fn(),
     no_frames: Duration,
@@ -154,14 +154,14 @@ fn await_reply(
         if now != last {
             (last, since) = (now, std::time::Instant::now());
         }
-        let taken = state.load(Ordering::SeqCst) == lightcraft_ui_egui::control::TAKEN;
+        let taken = state.taken();
         if !taken && since.elapsed() >= no_frames && ControlRequest::abandon(state) {
             return json!({"ok": false, "error": HIDDEN_WINDOW_ERROR});
         }
         if start.elapsed() >= timeout {
-            // not run yet: make sure it never is; already running: it may still finish
-            ControlRequest::abandon(state);
-            return json!({"ok": false, "error": "timeout"});
+            let timeout = state.timeout();
+            // The final reply may have arrived just as the task left Activity.
+            return rrx.try_recv().unwrap_or(timeout);
         }
         wake();
     }

@@ -2555,6 +2555,7 @@ fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_m
                 egui::Label::new(crate::i18n::tr("Apply the active photo’s settings to the other selected photos. Masking replaces their masks."))
                     .selectable(false),
             );
+            crate::panels::presets::remote_mask_notice(app, ui);
             group_checklist(ui, "syncGroup", groups);
         }
         Dialog::CopySettings { groups } => group_checklist(ui, "copyGroup", groups),

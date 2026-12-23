@@ -1035,7 +1035,7 @@ fn an_unsaved_preset_repaints_but_fails_its_waiter_and_gets_no_success_marker() 
     let id = s.active().unwrap();
     let before = s.develop_of(id).unwrap();
     let mut pending = completed_paste(&s, &[id]);
-    pending.preset = Some(("demo".into(), vec![id]));
+    pending.preset = Some((s.presets[0].clone(), vec![id]));
     let task = pending.task.id();
     s.segmenter.paste = Some(pending);
     let (tx, rx) = mpsc::channel();
@@ -1046,4 +1046,46 @@ fn an_unsaved_preset_repaints_but_fails_its_waiter_and_gets_no_success_marker() 
     assert_ne!(s.develop_of(id).unwrap(), before);
     s.undo_step().unwrap();
     assert_eq!(s.develop_of(id).unwrap(), before);
+}
+
+#[cfg(feature = "sam")]
+#[test]
+fn preset_transform_attaches_existing_and_incoming_masks_in_their_own_frames() {
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    let mut old = settings();
+    old.masks[0].components.drain(..2);
+    old.masks[0].on_photo = false;
+    s.catalog.apply(Op::SetDevelop { id, settings: Arc::new(old.clone()), label: "Legacy".into(), edited: None }).unwrap();
+    let mut next = old.clone();
+    next.geometry.vertical = 30.0;
+    next.geometry.rotate = 5.0;
+    let mut incoming = settings().masks.remove(0);
+    incoming.id += 1;
+    incoming.on_photo = false;
+    next.masks.push(incoming);
+    let mut expected = next.clone();
+    s.attach_masks(id, &next, &mut expected);
+    assert_ne!(expected.masks[0].components, old.masks[0].components);
+    let mut pending = Pending::build(&s, vec![(id, next)], "Preset", true).unwrap();
+    complete(&mut pending);
+    pending.finish(&mut s).unwrap();
+    let after = s.develop_of(id).unwrap();
+    assert_eq!(after.masks[0].components, old.masks[0].components);
+    assert_eq!(after.masks[1].components[2], expected.masks[1].components[2]);
+    assert!(after.masks.iter().all(|m| m.on_photo));
+}
+
+#[cfg(feature = "sam")]
+#[test]
+fn replacing_a_recipe_while_inference_runs_does_not_credit_the_replacement() {
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    let mut pending = completed_paste(&s, &[id]);
+    pending.preset = Some((s.presets[0].clone(), vec![id]));
+    s.segmenter.paste = Some(pending);
+    s.presets[0].settings = json!({"light": {"exposure": 2.25}});
+    let done = s.segment_poll();
+    assert!(done.changed);
+    assert!(done.applied_preset.is_none());
 }

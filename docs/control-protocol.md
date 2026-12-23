@@ -19,6 +19,15 @@ callbacks, so the app's loop is paused. Keep the window on screen while you driv
 headless snapshots or `lightcraft-cli mcp` without `--connect`. A request that has already started
 (a long command blocks frames) still gets the full 60 s.
 
+Connected `develop.sync` with Masking and `preset.apply` can start an AI mask batch.
+They wait for the batch to finish. If the 60 s deadline expires, the server cancels
+that request's batch, including one still being queued. A registered batch's timeout
+error includes its Activity `task` id. If cancellation was too late, the error says so.
+Check the destination settings before retrying or running dependent commands.
+With `LIGHTCRAFT_SAM3_REMOTE` set, these commands can send destination previews
+and prompts or clicks to the [configured worker](ai-masks.md#remote-metal-inference).
+Cancellation does not retract sent data.
+
 Connections close after five minutes without incoming bytes while the server is waiting for
 input, including in the middle of an unfinished request line. This allows pauses between
 automation commands while releasing abandoned connection slots. An idle read timeout gets one

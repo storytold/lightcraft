@@ -12,7 +12,9 @@ use craft::ui::display::Divider;
 use craft::ui::menu::{Menu, MenuItem};
 
 use egui::{Align2, Rect, Sense, pos2, vec2};
-use lightcraft_develop::{ControlSpec, Preset, Section, Track};
+#[cfg(test)]
+use lightcraft_develop::Preset;
+use lightcraft_develop::{ControlSpec, Section, Track};
 use lightcraft_engine::presets::PresetList;
 use serde_json::json;
 
@@ -27,12 +29,18 @@ mod sdk;
 #[path = "presets/preset_options_external_20261119.rs"]
 mod preset_options_external_20261119;
 
+pub(crate) fn remote_mask_notice(app: &LightcraftApp, ui: &mut egui::Ui) {
+    if app.session.segmenter.remote_endpoint().is_some() {
+        ui.label(crate::i18n::tr("AI masks send photo previews and descriptions or clicks to the configured remote worker."));
+    }
+}
+
 /// Long edge of preset thumbnails (px).
 const THUMB_EDGE: usize = 128;
 
 /// The preset amount slider may replace only the undo step it created.
 #[derive(Clone)]
-struct AppliedPreset {
+pub(crate) struct AppliedPreset {
     id: String,
     amount: f64,
     selected: Vec<lightcraft_catalog::PhotoId>,
@@ -243,10 +251,10 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             });
         }
         divider(ui);
+        remote_mask_notice(app, ui);
         // amount slider (applies to the last applied preset)
-        let amt_id = egui::Id::unique("preset-amount");
-        let last: Option<AppliedPreset> = ui.data(|d| d.get_temp(amt_id));
-        if let Some(last) = last.clone().filter(|last| last.is_current(&app.session)) {
+        if let Some(last) = app.preset_amount.as_ref().filter(|last| last.is_current(&app.session)) {
+            let last = last.clone();
             let spec = ControlSpec {
                 id: "presetAmount",
                 label: "Amount",
@@ -264,19 +272,21 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 && app.run("edit.undo", json!({})).is_ok()
             {
                 // Only replace the most recent preset; never undo intervening edits.
-                if app.run("preset.apply", json!({"id": &last.id, "amount": v})).is_ok() {
-                    AppliedByPhoto::remember(ui.ctx(), &app.session, &last.id);
-                    ui.data_mut(|d| d.insert_temp(amt_id, AppliedPreset::new(&app.session, last.id, v)));
+                if let Ok(result) = app.run("preset.apply", json!({"id": &last.id, "amount": v})) {
+                    if result.get("pending").is_none() {
+                        AppliedByPhoto::remember(ui.ctx(), &app.session, &last.id);
+                        app.preset_amount = Some(AppliedPreset::new(&app.session, last.id, v));
+                    }
                 } else {
                     let _ = app.run("edit.redo", json!({}));
-                    ui.data_mut(|d| d.remove::<AppliedPreset>(amt_id));
+                    app.preset_amount = None;
                 }
             }
             divider(ui);
-        } else if !measuring && last.is_some_and(|last| last.is_stale(&app.session)) {
+        } else if !measuring && app.preset_amount.as_ref().is_some_and(|last| last.is_stale(&app.session)) {
             // kept across a switch to another photo and back (the slider returns with it); gone once
             // a later edit, undo or redo owns the step
-            ui.data_mut(|d| d.remove::<AppliedPreset>(amt_id));
+            app.preset_amount = None;
         }
         let active = app.session.active();
         let marked = AppliedByPhoto::of(ui.ctx(), &app.session, active);
@@ -362,11 +372,11 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                         }
                         if let Some((id, settings)) = active.zip(look) {
                             let label = crate::i18n::tr_format!("Preset: {name}", name = name);
-                            app.hover_preview = Some(HoverPreview { label: label.clone(), settings });
-                            ui.data_mut(|d| d.insert_temp(last_hover_id, (id, pr.clone(), label)));
+                            app.hover_preview = Some(HoverPreview { label, settings });
+                            ui.data_mut(|d| d.insert_temp(last_hover_id, (id, pid.clone())));
                         } else {
                             // A row without a preview is not blank space between rows.
-                            ui.data_mut(|d| d.remove::<(lightcraft_catalog::PhotoId, Preset, String)>(last_hover_id));
+                            ui.data_mut(|d| d.remove::<(lightcraft_catalog::PhotoId, String)>(last_hover_id));
                         }
                     }
                     // the release that ends carrying a keyword or photos is their drop, not a pick of the preset under it
@@ -376,14 +386,12 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                         && craft::ui::contract::clicked(&resp)
                         && let Ok(result) = app.run("preset.apply", json!({"id": pid, "amount": 100}))
                     {
-                        if result.get("pending").is_some() {
-                            ui.data_mut(|d| d.remove::<AppliedPreset>(amt_id));
-                        } else {
+                        if result.get("pending").is_none() {
                             AppliedByPhoto::remember(ui.ctx(), &app.session, &pid);
-                            ui.data_mut(|d| d.insert_temp(amt_id, AppliedPreset::new(&app.session, pid.clone(), 100.0)));
+                            app.preset_amount = Some(AppliedPreset::new(&app.session, pid.clone(), 100.0));
                             app.toast(ui.ctx(), crate::i18n::tr_format!("Preset: {name}", name = name));
                         }
-                        ui.data_mut(|d| d.remove::<(lightcraft_catalog::PhotoId, Preset, String)>(last_hover_id));
+                        ui.data_mut(|d| d.remove::<(lightcraft_catalog::PhotoId, String)>(last_hover_id));
                     }
                     let (builtin, group) = (pr.builtin, pr.group.clone());
                     if !measuring {
@@ -450,17 +458,19 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         if !measuring && pointer_in_scroll {
             if app.hover_preview.is_none()
                 && let Some(id) = active
-                && let Some((saved_id, saved_preset, saved_label)) =
-                    ui.data(|d| d.get_temp::<(lightcraft_catalog::PhotoId, Preset, String)>(last_hover_id))
+                && let Some((saved_id, saved_preset)) =
+                    ui.data(|d| d.get_temp::<(lightcraft_catalog::PhotoId, String)>(last_hover_id))
                 && saved_id == id
-                // a preset deleted meanwhile (with its group, say) isn't previewed any more
-                && app.session.presets.iter().any(|p| p.id == saved_preset.id)
-                && let Some(s) = app.session.preset_applied(id, &saved_preset, 1.0)
+                // Resolve the current recipe in case the preset changed or disappeared.
+                && let Some(pr) = app.session.presets.iter().find(|p| p.id == saved_preset).cloned()
+                && let Some(settings) = app.session.preset_applied(id, &pr, 1.0)
             {
-                app.hover_preview = Some(HoverPreview { label: saved_label, settings: s });
+                let name = crate::i18n::builtin_label(&pr.name, pr.builtin);
+                let label = crate::i18n::tr_format!("Preset: {name}", name = name);
+                app.hover_preview = Some(HoverPreview { label, settings });
             }
         } else if !measuring {
-            ui.data_mut(|d| d.remove::<(lightcraft_catalog::PhotoId, Preset, String)>(last_hover_id));
+            ui.data_mut(|d| d.remove::<(lightcraft_catalog::PhotoId, String)>(last_hover_id));
         }
     });
 }
@@ -758,26 +768,37 @@ mod tests {
         if !lightcraft_engine::segment::Segmenter::AVAILABLE {
             return;
         }
-        let mut h = panel_harness(600.0);
-        let ai = first_row(&h);
-        add_describe(&mut h, &ai);
-        h.run_steps(3);
-        let other = h
-            .state()
-            .widgets
-            .iter()
-            .find(|(id, r)| id.starts_with("preset:") && id != &ai && r.top() > 60.0 && r.bottom() < 450.0)
-            .unwrap()
-            .0
-            .clone();
-        pointer(&mut h, &other, egui::PointerButton::Primary);
-        assert!(h.state().widgets.iter().any(|(id, _)| id == "slider:presetAmount"));
-        let commits = h.state().session.commits();
-        let _model = crate::tests::queue_ai_masks(&mut h.state_mut().session);
-        pointer(&mut h, &ai, egui::PointerButton::Primary);
-        assert!(h.state().session.segmenter.busy());
-        assert_eq!(h.state().session.commits(), commits);
-        assert!(!h.state().widgets.iter().any(|(id, _)| id == "slider:presetAmount"));
+        for connected in [false, true] {
+            let mut h = panel_harness(600.0);
+            let ai = first_row(&h);
+            add_describe(&mut h, &ai);
+            h.run_steps(3);
+            let other = h
+                .state()
+                .widgets
+                .iter()
+                .find(|(id, r)| id.starts_with("preset:") && id != &ai && r.top() > 60.0 && r.bottom() < 450.0)
+                .unwrap()
+                .0
+                .clone();
+            pointer(&mut h, &other, egui::PointerButton::Primary);
+            assert!(h.state().widgets.iter().any(|(id, _)| id == "slider:presetAmount"));
+            let commits = h.state().session.commits();
+            let _model = crate::tests::queue_ai_masks(&mut h.state_mut().session);
+            if connected {
+                use crate::control::{ControlRequest, Outcome, handle};
+                let (request, _reply) =
+                    ControlRequest::new("engine.execute", json!({"command":"preset.apply","params":{"id":ai.strip_prefix("preset:").unwrap()}}));
+                let ctx = h.ctx.clone();
+                assert!(matches!(handle(h.state_mut(), &ctx, &request), Outcome::Later));
+                h.run_steps(3);
+            } else {
+                pointer(&mut h, &ai, egui::PointerButton::Primary);
+            }
+            assert!(h.state().session.segmenter.busy());
+            assert_eq!(h.state().session.commits(), commits);
+            assert!(!h.state().widgets.iter().any(|(id, _)| id == "slider:presetAmount"));
+        }
     }
 
     #[test]
@@ -889,7 +910,7 @@ mod tests {
         h.run_steps(1);
         h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
         h.run_steps(3);
-        let applied: AppliedPreset = h.ctx.data(|data| data.get_temp(egui::Id::unique("preset-amount"))).unwrap();
+        let applied = h.state().preset_amount.as_ref().unwrap();
         assert!(applied.amount < 100.0, "the actual Amount control changed the amount");
         assert_eq!(h.state().session.undo.len(), 1, "one undo still removes the whole preset");
         h.state_mut().run("edit.undo", json!({})).unwrap();

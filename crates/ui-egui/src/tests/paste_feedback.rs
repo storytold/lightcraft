@@ -185,19 +185,31 @@ fn connected_sync_waits_for_the_batch_and_reports_cancellation() {
     if !lightcraft_engine::segment::Segmenter::AVAILABLE {
         return;
     }
-    let mut f = Fixture::new();
-    let app = &mut f.h.app;
-    let source = app.session.visible_cloned()[0];
-    app.run("library.select", json!({"ids":[source.0, f.ids[0].0], "active":source.0})).unwrap();
-    let _model = crate::tests::queue_ai_masks(&mut app.session);
-    let (request, reply) = ControlRequest::new("engine.execute", json!({"command":"develop.sync","params":{"groups":["masks"]}}));
-    assert!(matches!(handle(app, &egui::Context::default(), &request), Outcome::Later));
-    assert!(matches!(reply.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
-    let batch = app.session.activity.list().into_iter().find(|t| t.kind == "segment").unwrap();
-    app.session.activity.cancel(batch.id).unwrap();
-    app.session.segment_poll();
-    let response = reply.try_recv().unwrap();
-    assert_eq!(response["ok"], false);
-    assert!(response["error"].as_str().unwrap().contains("cancelled"));
-    f.unchanged();
+    for timeout in [None, Some("during setup"), Some("during inference")] {
+        let mut f = Fixture::new();
+        let app = &mut f.h.app;
+        let source = app.session.visible_cloned()[0];
+        app.run("library.select", json!({"ids":[source.0, f.ids[0].0], "active":source.0})).unwrap();
+        let _model = crate::tests::queue_ai_masks(&mut app.session);
+        let (request, reply) = ControlRequest::new("engine.execute", json!({"command":"develop.sync","params":{"groups":["masks"]}}));
+        assert!(request.take());
+        if timeout == Some("during setup") {
+            assert_eq!(request.state.timeout()["ok"], false);
+        }
+        assert!(matches!(handle(app, &egui::Context::default(), &request), Outcome::Later));
+        assert!(matches!(reply.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+        let batch = app.session.activity.list().into_iter().find(|t| t.kind == "segment").unwrap();
+        if timeout == Some("during inference") {
+            let response = request.state.timeout();
+            assert_eq!(response["task"], batch.id);
+            assert!(response["error"].as_str().unwrap().contains("cancelled"));
+        } else if timeout.is_none() {
+            app.session.activity.cancel(batch.id).unwrap();
+        }
+        app.session.segment_poll();
+        let response = reply.try_recv().unwrap();
+        assert_eq!(response["ok"], false);
+        assert!(response["error"].as_str().unwrap().contains("cancelled"));
+        f.unchanged();
+    }
 }

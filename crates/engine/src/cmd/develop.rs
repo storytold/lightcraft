@@ -1887,7 +1887,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 #[cfg(feature = "sam")]
                 if selections > 0 {
-                    let result = s.recompute_preset(batch, &label, keep, numbers, pid, selections)?;
+                    let result = s.recompute_preset(batch, &label, keep, numbers, preset, selections)?;
                     return if result.get("pending").is_some() { Ok(result) } else { ok() };
                 }
                 // The camera rule leaving every photo unchanged must not clear redo.

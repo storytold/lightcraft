@@ -87,7 +87,44 @@ pub struct ControlRequest {
     pub reply: Sender<ControlResponse>,
     /// Who has the request: [`PENDING`], [`TAKEN`] (the app runs it) or [`ABANDONED`] (the
     /// sender gave up on it, so the app must not run it late: issue #718).
-    pub state: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    pub state: std::sync::Arc<RequestState>,
+}
+
+/// Shared by the app and the control connection until the reply or its deadline.
+#[derive(Default)]
+pub struct RequestState {
+    phase: std::sync::atomic::AtomicU8,
+    // If the deadline wins the race with registration it sets None, so the app
+    // cancels before its next poll. Otherwise the connection can cancel directly.
+    batch: std::sync::OnceLock<Option<(lightcraft_engine::activity::Activity, u64)>>,
+}
+
+impl RequestState {
+    pub fn taken(&self) -> bool {
+        self.phase.load(std::sync::atomic::Ordering::SeqCst) == TAKEN
+    }
+
+    fn register_batch(&self, activity: &lightcraft_engine::activity::Activity, task: u64) {
+        if self.batch.set(Some((activity.clone(), task))).is_err() {
+            let _ = activity.cancel(task);
+        }
+    }
+
+    /// Cancel only the batch owned by this request. A commit already in progress
+    /// cannot be interrupted, so never promise the caller that a retry is safe.
+    pub fn timeout(&self) -> Value {
+        ControlRequest::abandon(self);
+        let Some((activity, task)) = self.batch.get_or_init(|| None) else {
+            return failure("timeout");
+        };
+        let mut response = if activity.cancel(*task).is_ok() {
+            failure(format!("AI mask task {task} timed out and was cancelled. No settings were changed."))
+        } else {
+            failure(format!("AI mask task {task} timed out and could not be cancelled. Check the photo settings before retrying."))
+        };
+        response["task"] = json!(task);
+        response
+    }
 }
 
 /// Queued, not yet run.
@@ -106,13 +143,14 @@ impl ControlRequest {
     /// Claim the request for running; false when its sender already gave up on it.
     pub fn take(&self) -> bool {
         use std::sync::atomic::Ordering;
-        self.state.compare_exchange(PENDING, TAKEN, Ordering::SeqCst, Ordering::SeqCst).is_ok() || self.state.load(Ordering::SeqCst) == TAKEN
+        self.state.phase.compare_exchange(PENDING, TAKEN, Ordering::SeqCst, Ordering::SeqCst).is_ok() || self.state.taken()
     }
 
     /// Give up on the request; false when the app has already started it (it will answer).
-    pub fn abandon(state: &std::sync::atomic::AtomicU8) -> bool {
+    pub fn abandon(state: &RequestState) -> bool {
         use std::sync::atomic::Ordering;
-        state.compare_exchange(PENDING, ABANDONED, Ordering::SeqCst, Ordering::SeqCst).is_ok() || state.load(Ordering::SeqCst) == ABANDONED
+        state.phase.compare_exchange(PENDING, ABANDONED, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+            || state.phase.load(Ordering::SeqCst) == ABANDONED
     }
 }
 
@@ -542,6 +580,7 @@ fn execute(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest) -
         && v.get("pending") == Some(&Value::Bool(true))
         && let Some(task) = v.get("task").and_then(Value::as_u64)
     {
+        req.state.register_batch(&app.session.activity, task);
         let reply = req.reply.clone();
         let waiting = app.session.segmenter.on_paste_finished(task, move |result| {
             let _ = reply.send(match result {
