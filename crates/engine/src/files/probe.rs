@@ -280,22 +280,18 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
         && !xmp.metadata.regions.is_empty()
     {
         let turn = xmp.regions_turn();
-        // a HEIC's header is upright whatever its Exif says: a half turn stated there was made in the pixels, and
-        // leaves the shape; a quarter turn there shows in the shape, so `o` stays
-        let shown_by = match lightcraft_meta::exif_orientation(bytes) {
-            None if o == Orientation::Normal => None,
-            Some(Orientation::Rotate180) if o == Orientation::Normal => Some(Orientation::Rotate180),
-            _ => Some(o),
+        // a HEIC's, AVIF's or JPEG XL's header is upright whatever its Exif says: a turn stated there was made in the
+        // pixels. So boxes drawn before a quarter turn are turned by it, from the size it was made on; a half turn
+        // leaves the shape, so the faces have to say it too
+        let size = (header.width, header.height);
+        let (shown_by, stored) = match lightcraft_meta::exif_orientation(bytes) {
+            Some(made) if o == Orientation::Normal && made.swaps_axes() => (Some(made), (size.1, size.0)),
+            Some(Orientation::Rotate180) if o == Orientation::Normal => (Some(Orientation::Rotate180), size),
+            None if o == Orientation::Normal => (None, size),
+            _ => (Some(o), size),
         };
         meta.regions = xmp.metadata.regions;
-        lightcraft_meta::place_regions(
-            &mut meta.regions,
-            lightcraft_meta::RegionFrame::Detect,
-            Some(drawn_on),
-            shown_by,
-            Some((header.width, header.height)),
-            turn,
-        );
+        lightcraft_meta::place_regions(&mut meta.regions, lightcraft_meta::RegionFrame::Detect, Some(drawn_on), shown_by, Some(stored), turn);
     }
     let format = match ext_upper(name).as_str() {
         "JPG" | "JPEG" => "JPEG".to_string(),

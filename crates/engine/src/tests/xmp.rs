@@ -3910,6 +3910,60 @@ fn faces_drawn_before_the_pixels_were_turned_follow_a_half_turn_or_mirror() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// wanikhawar on #4378: a format that turns the picture itself (a HEIC, or a JPEG XL as here, which every build reads)
+/// is read upright, and its Exif orientation only repeats the turn already made. That orientation says which way the boxes
+/// drawn on the sideways frame go, also when Apple gives no roll, and they are turned once. Boxes drawn on a
+/// frame of the shape shown stay. The same under both `regionFrame` settings.
+#[test]
+fn faces_on_a_photo_its_container_turns_go_the_way_its_exif_says() {
+    let src = temp_dir("regions-container-turned");
+    let picture = |w, h| lightcraft_raster::Rgba8::from_fn(w, h, |x, y| [(x * 7) as u8, (y * 9) as u8, 90, 255]);
+    let sideways = turned_face_packet(0).replace(r#" apple-fi:AngleInfoRoll="0""#, "");
+    let upright = sideways.replace(r#"stDim:h="24" stDim:w="32""#, r#"stDim:h="32" stDim:w="24""#);
+    assert!(!sideways.contains("AngleInfoRoll") && upright != sideways);
+    let cases = [
+        ("sideways", &sideways, (24, 32), 6, [0.525, 0.2, 0.675, 0.3]),
+        ("sideways", &sideways, (24, 32), 8, [0.325, 0.7, 0.475, 0.8]),
+        ("upright", &upright, (24, 32), 8, [0.2, 0.325, 0.3, 0.475]),
+        // the container didn't turn it: it's shown lying down, as the boxes were drawn
+        ("unturned", &sideways, (32, 24), 8, [0.2, 0.325, 0.3, 0.475]),
+    ];
+    for frame in ["detect", "stored"] {
+        for (name, xmp, (w, h), orientation, want) in cases {
+            let exif = {
+                use craft_tiff::{ByteOrder, IfdBuilder, TiffWriter, Value, tags as t};
+                let mut ifd0 = IfdBuilder::new();
+                ifd0.set(t::ORIENTATION, Value::Short(vec![orientation]));
+                TiffWriter::new(ByteOrder::Little, false).write(&[ifd0]).unwrap()
+            };
+            let meta = lightcraft_codecs::EncodeMeta { exif: Some(&exif), xmp: Some(xmp), ..Default::default() };
+            let bytes = lightcraft_codecs::encode_jxl(&lightcraft_codecs::EncodeImage::rgba8(&picture(w, h)), &Default::default(), &meta).unwrap();
+            let header = lightcraft_codecs::read_header(&bytes).unwrap();
+            assert_eq!((header.width, header.height, header.orientation), (w as u32, h as u32, 1), "read upright");
+            let file = src.join(format!("{frame}-{name}-{orientation}.jxl"));
+            std::fs::write(&file, &bytes).unwrap();
+            let mut s = Session::new().with_fs();
+            s.execute("library.xmpPreferences", &json!({"regionFrame": frame})).unwrap();
+            s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+            let id = only(&s);
+            let check = |regions: &[lightcraft_meta::Region], when: &str| {
+                let r = regions[0].rect;
+                let got = [r.x0, r.y0, r.x1, r.y1];
+                assert!(
+                    got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9),
+                    "{frame}, drawn {name}, Exif orientation {orientation}, {when}: {got:?}"
+                );
+            };
+            check(&crate::files::probe_bytes("photo.jxl", &bytes).unwrap().meta.regions, "probed");
+            check(&s.catalog.photo(id).unwrap().meta.regions, "imported");
+            let read = s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+            assert_eq!(read["failed"], json!([]), "{read}");
+            check(&s.catalog.photo(id).unwrap().meta.regions, "read again");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&src);
+}
+
 /// An iPhone photo shot with the phone upside down and saved upright (as iCloud's JPEG download is): the shape doesn't
 /// say so, but Apple's `AngleInfoRoll` near 180 on most faces does. The boxes are turned half round, once, when the
 /// file states no orientation or states that half turn; one that states Normal shows faces that are upside down in
