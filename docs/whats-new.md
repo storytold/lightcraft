@@ -3,7 +3,7 @@
 ## Unreleased
 
 ### Long-named slideshow templates import a second time
-- Importing a slideshow template whose name has 64 characters or more, when a template of that name is
+- Importing a slideshow template with a long name (about 60 characters or more), when a template of that name is
   already there, now adds it as a copy ending in " (2)", " (3)"… like any other. Before, the import was refused
   with "too many templates named …". The copy's name is shortened to at most 64 characters, number included.
 
