@@ -420,15 +420,14 @@ impl Filter {
         }
         if let Some(m) = &self.merged {
             // the filter bar's Type names
-            v.push(
-                match m.as_str() {
-                    "hdr" => "HDR",
-                    "panorama" => "panoramas",
-                    "hdrPanorama" => "HDR panoramas",
-                    _ => "merged",
-                }
-                .into(),
-            );
+            v.push(match m.as_str() {
+                "hdr" => "HDR".into(),
+                "panorama" => "panoramas".into(),
+                "hdrPanorama" => "HDR panoramas".into(),
+                "any" => "merged".into(),
+                // (no such type: it matches nothing)
+                other => format!("merged “{other}”"),
+            });
         }
         if let Some(e) = self.edited {
             v.push(if e { "edited".into() } else { "unedited".into() });
@@ -438,7 +437,8 @@ impl Filter {
         }
         if let Some(a) = self.album {
             // named as an Album rule names it
-            v.push(format!("album {}", crate::rules::album_name(&serde_json::json!(a.0), cat)));
+            let name = cat.and_then(|c| c.album(a)).map_or_else(|| format!("#{}", a.0), |a| format!("“{}”", a.name));
+            v.push(format!("album {name}"));
         }
         for (name, val) in [
             ("keyword", &self.keyword),

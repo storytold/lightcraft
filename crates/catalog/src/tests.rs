@@ -1043,6 +1043,8 @@ fn summaries_name_merged_album_and_recently_added() {
         assert_ne!(text, all, "{kind}");
     }
     assert!(Filter { merged: Some("hdr".into()), ..Default::default() }.describe().contains("HDR"));
+    // a type there isn't matches nothing: it doesn't read as `any`
+    assert!(Filter { merged: Some("other".into()), ..Default::default() }.describe().contains("other"));
     let album = Filter { album: Some(AlbumId(4)), ..Default::default() };
     assert!(album.describe_with(&c).contains("Road Trip"), "{}", album.describe_with(&c));
     // without a catalog, and for an album that is gone, its number
