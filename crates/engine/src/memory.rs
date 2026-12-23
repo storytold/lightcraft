@@ -180,15 +180,21 @@ impl WorkGate {
 
     /// [`WorkGate::acquire`] that gives up, returning `None`, once `cancel` is set while waiting.
     pub fn acquire_unless(&self, bytes: usize, cancel: &std::sync::atomic::AtomicBool) -> Option<Permit<'_>> {
-        use std::sync::atomic::Ordering;
+        self.acquire_until(bytes, || cancel.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// [`WorkGate::acquire`] that gives up, returning `None`, once `give_up` says so: it is asked
+    /// before each wait (at least every 50 ms, so a change of what it looks at is seen while
+    /// waiting) and once more before the bytes are taken.
+    pub fn acquire_until(&self, bytes: usize, give_up: impl Fn() -> bool) -> Option<Permit<'_>> {
         let mut g = self.lock();
         while g.0 > 0 && g.0.saturating_add(bytes as u128) > g.1 as u128 {
-            if cancel.load(Ordering::Relaxed) {
+            if give_up() {
                 return None;
             }
             g = self.cv.wait_timeout(g, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
         }
-        if cancel.load(Ordering::Relaxed) {
+        if give_up() {
             return None;
         }
         g.0 = g.0.saturating_add(bytes as u128);

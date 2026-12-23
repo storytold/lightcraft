@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Preview a Color Mixer band's range
+- Hold **Alt** (**Option** on a Mac) while dragging a **Hue**, **Saturation** or **Luminance** slider to see the
+  selected colours against grey. The preview and histogram leave out that band's edits until you release Alt.
+  The preview estimates the range from the rendered photo, so strong colour edits or desaturation can change
+  which colours appear highlighted. B&W mix sliders have no range preview (issue #3397).
+
 ### A clearer selection in the filmstrip
 - A selected thumbnail in the filmstrip now has a ring set a little apart from the picture, in place of the grey
   cell behind it. The active photo's ring is the heavier one. The grid, Compare and Survey are unchanged.
@@ -96,10 +102,10 @@
   compatible changes can still be saved. Saving a DNG’s origin requires a successful upgrade first.
   See [how to go back to an older version](catalog-persistence.md#going-back-to-an-older-version).
 
-### Photos keep an ISO country code (catalog format 28)
+### Photos keep an ISO country code (catalog format 29)
 - The Info panel has an ISO Country Code field under Country (two letters, for example FR). It is kept in the library
   only for now, not in XMP sidecars or exported files. Agents: `photo.setMeta {"countryCode": "FR"}`.
-- **Older versions cannot open a library upgraded to format 28**, even if no photo has a code: they would drop the
+- **Older versions cannot open a library upgraded to format 29**, even if no photo has a code: they would drop the
   codes without saying so. LightCraft keeps the old catalog files as for format 27.
   See [how to go back to an older version](catalog-persistence.md#going-back-to-an-older-version).
 

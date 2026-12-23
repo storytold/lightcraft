@@ -10,6 +10,17 @@ use lightcraft_ui_egui::{LightcraftApp, Services};
 
 #[test]
 fn shutdown_leaves_no_render_worker_running() {
+    // Start with an empty window while the process-wide photo GPU is still cold.
+    {
+        let services = Services { png: None, ..Default::default() };
+        let mut empty = Headless::new(LightcraftApp::new(lightcraft_engine::Session::new(), services), [1200.0, 760.0], 1.0);
+        empty.step();
+        if lightcraft_engine::gpu::enabled() {
+            assert!(lightcraft_engine::gpu::wait_warm_up(Duration::ZERO), "an empty first frame must not start GPU warm-up");
+            assert!(!lightcraft_engine::gpu::ready(), "the photo GPU must still be uninitialized");
+        }
+    }
+
     // what the host was told about jobs holding the machine awake
     let told = std::rc::Rc::new(std::cell::RefCell::new(Vec::<Option<String>>::new()));
     let sink = told.clone();
