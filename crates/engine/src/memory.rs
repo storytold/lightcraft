@@ -136,15 +136,21 @@ impl NeighbourMemory {
     }
 }
 
+/// The most the neighbours' preparation can hold when headroom is known to be ample: three
+/// eighths of the budget, 576 MiB at the default 1.5 GiB, enough for one decode of a 45 MP raw.
+pub fn neighbour_share(budget: u64) -> u64 {
+    budget / 8 * 3
+}
+
 /// The speculative share leaves the foreground its own decode allowance. When live headroom
-/// is known, reserve at least that much first and leave half the remainder to other activity.
-/// Where no live sample exists (every platform but Linux) it is three sixteenths of the budget:
-/// below the quarter that known headroom allows, yet at the default 1.5 GiB budget (288 MiB)
-/// enough for one decode of a 24 MP raw.
+/// is known, reserve at least a quarter of the budget (or the foreground's own, if more) first and
+/// leave half the remainder to other activity, up to [`neighbour_share`]. Where no live sample
+/// exists (every platform but Linux) it is three sixteenths of the budget: below the share that
+/// known headroom allows, yet at the default 1.5 GiB budget (288 MiB) enough for one decode of a
+/// 24 MP raw.
 pub fn neighbour_room(budget: u64, available: Option<u64>, foreground: u64) -> u64 {
-    let share = budget / 4;
     match available {
-        Some(bytes) => share.min(bytes.saturating_sub(share.max(foreground)) / 2),
+        Some(bytes) => neighbour_share(budget).min(bytes.saturating_sub((budget / 4).max(foreground)) / 2),
         None => budget / 16 * 3,
     }
 }
@@ -479,6 +485,15 @@ mod tests {
         let room = neighbour_room(1536 << 20, None, 0);
         // a 24 MP raw's float plane: 12 bytes a pixel
         assert!(room >= 24_000_000 * 12, "{room} bytes of room");
+    }
+
+    #[test]
+    fn with_ample_headroom_the_room_holds_a_decode_of_a_45_mp_raw() {
+        let budget = 1536 << 20;
+        assert!(neighbour_room(budget, Some(budget * 4), 0) >= 45_000_000 * 12);
+        assert!(neighbour_room(budget, Some(budget * 4), 0) <= neighbour_share(budget));
+        // the foreground's own allowance is still reserved first
+        assert_eq!(neighbour_room(budget, Some(budget / 4 + budget / 8), 0), budget / 16);
     }
 
     /// Inside a container or a systemd scope with `MemoryMax`, the budget is sized from the limit,

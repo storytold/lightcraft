@@ -263,7 +263,7 @@ pub(super) fn room(app: &mut LightcraftApp, ctx: &egui::Context, foreground: u64
     let room = neighbour_room(budget, app.look_ahead.memory.available(), foreground);
     if sampling {
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
-    } else if cfg!(target_os = "linux") && (room < budget / 4 || app.renderer.neighbours_pending()) {
+    } else if cfg!(target_os = "linux") && (room < lightcraft_engine::memory::neighbour_share(budget) || app.renderer.neighbours_pending()) {
         ctx.request_repaint_after(std::time::Duration::from_secs(2));
     }
     room

@@ -175,28 +175,28 @@ impl NeighbourPlan {
         let mut plan = Self::default();
         // Nearest first, each neighbour's stand-in and then its decode: a decode costs far more than
         // a stand-in, so funding every stand-in first would leave no room for the nearest decode
-        // at common photo sizes, however much memory is free. A stand-in with no embedded preview
-        // (an edited raw) develops a small picture of the same original the decode reads, so a
-        // neighbour that gets both is charged for the larger of the two, not their sum: otherwise
-        // its own stand-in would use up the room its decode needs.
+        // at common photo sizes, however much memory is free. A neighbour that gets both is charged
+        // for the larger of the two, not their sum, whether its stand-in reads the embedded preview
+        // or develops a small picture of the original: otherwise its own stand-in would use up the
+        // room its decode needs (a decode of a 24 MP raw leaves nothing for a 77 MiB stand-in
+        // in the room of a platform without a live memory sample). The stand-in's charge is still
+        // what [`NeighbourCost::quick`] reports for the in-flight accounting.
         for (i, cost) in costs.iter().enumerate() {
-            if cost.quick && cost.renders && cost.embedded.is_none() {
-                let both = cost.decode.max(cost.small);
-                if both <= room {
-                    room -= both;
-                    plan.quick.push((i, true));
-                    plan.decode.push(i);
-                    continue;
-                }
-            }
-            if cost.quick {
-                let quick = cost.embedded.unwrap_or(if cost.renders { cost.small } else { 0 });
-                if quick <= room {
-                    room -= quick;
+            let quick = cost.embedded.unwrap_or(if cost.renders { cost.small } else { 0 });
+            let both = if cost.quick { cost.decode.max(quick) } else { cost.decode };
+            if both <= room {
+                room -= both;
+                if cost.quick {
                     plan.quick.push((i, cost.embedded.is_none()));
                 }
+                plan.decode.push(i);
+                continue;
             }
-            if cost.decode <= room {
+            // (`both` is the larger of the two, so at most one of them fits alone)
+            if cost.quick && quick <= room {
+                room -= quick;
+                plan.quick.push((i, cost.embedded.is_none()));
+            } else if cost.decode <= room {
                 room -= cost.decode;
                 plan.decode.push(i);
             }
@@ -1670,6 +1670,31 @@ mod tests {
         let plan = NeighbourPlan::new(&costs, room);
         assert_eq!(plan.decode, [0], "the nearest photo is decoded");
         assert_eq!(plan.quick.first().map(|&(i, _)| i), Some(0), "and keeps its stand-in");
+    }
+
+    #[test]
+    fn an_unedited_raw_gets_its_decode_in_the_room_the_app_computes() {
+        let raw = |width, height, file_mib: u64| {
+            let mut photo = Photo::new(PhotoId(1), Source::File { path: "a.nef".into() }, "a.nef", "NEF", width, height, "");
+            photo.kind = MediaKind::Raw;
+            photo.file_size = file_mib << 20;
+            // the camera JPEG is the final preview of an unedited raw
+            NeighbourCost::of(&photo, true, Some(1536))
+        };
+        let budget = 1536 << 20;
+        // no live sample (macOS, Windows): a 24 MP raw keeps its stand-in and gets decoded
+        let cost = raw(6000, 4000, 25);
+        let plan = NeighbourPlan::new(&[cost, cost], crate::memory::neighbour_room(budget, None, 0));
+        assert_eq!(plan.decode, [0], "the stand-in of the nearest photo leaves its decode the room");
+        assert_eq!(plan.quick.first().map(|&(i, _)| i), Some(0));
+        // ample live headroom: a 45 MP raw is decoded ahead too
+        let big = raw(8256, 5504, 60);
+        assert!(big.decode() > budget / 4);
+        let plan = NeighbourPlan::new(&[big, big], crate::memory::neighbour_room(budget, Some(budget * 4), 0));
+        assert_eq!(plan.decode, [0]);
+        assert_eq!(plan.quick.first().map(|&(i, _)| i), Some(0));
+        // under pressure there is still no room for it
+        assert!(NeighbourPlan::new(&[big], crate::memory::neighbour_room(budget, Some(budget / 2), 0)).decode.is_empty());
     }
 
     #[test]
