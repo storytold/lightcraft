@@ -3,8 +3,9 @@
 ## Unreleased
 
 ### Full screen stops loading map tiles
-- Opening the full-screen preview or a slideshow over a map no longer leaves the map's remaining tiles
-  downloading behind the photo. They load again when the map is back on screen.
+- Opening the full-screen preview or a slideshow over a map no longer leaves the map's queued tiles
+  downloading behind the photo: they are dropped a moment after the photo opens. A download already under way
+  may still finish. The dropped tiles load again when the map is back on screen.
 
 ### Drag over the photo to pick a range of colours
 - With a Color Range mask's eyedropper, drag a rectangle over the photo to pick the colours under it, up to eight at
