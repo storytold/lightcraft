@@ -672,6 +672,7 @@ RISC-V (riscv64): `lightcraft-<ver>-linux-riscv64.tar.gz`, a tarball only (glibc
 
 On a Wayland desktop LightCraft runs through XWayland when it is available, because only X11 gives
 windows file drag-and-drop; set `LIGHTCRAFT_WAYLAND=1` to use native Wayland (sharper fractional scaling, no drop).
+LightCraft also uses native Wayland when the X server can't be reached.
 
 ### FreeBSD
 

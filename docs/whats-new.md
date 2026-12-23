@@ -8,6 +8,12 @@
   exported metadata. Copies already in the library are unchanged: remove the keywords there if a copy has them.
 - If the catalog's keywords or captions could not be read at all, a new copy still takes them from its original.
 
+### Drag over the photo to pick a range of colours
+- With a Color Range mask's eyedropper, drag a rectangle over the photo to pick the colours under it, up to eight at
+  a time. A click still picks one colour, ⇧ adds to the samples (a ⇧-drag leaves out colours already picked), and Esc
+  gives up a rectangle while you drag. Picking from the photo now goes up to 64 samples (before, five). Agents: `mask.sampleColor` takes
+  `x2` and `y2`, the opposite corner of the rectangle (issue #6532).
+
 ### The Keyword List follows a keyword renamed in the sidebar
 - Renaming a keyword from the left panel's Keywords section (right-click → **Rename Keyword…**) left the Keyword
   List in the right panel on the old name: the renamed level folded shut, nothing was picked any more, **−** went
