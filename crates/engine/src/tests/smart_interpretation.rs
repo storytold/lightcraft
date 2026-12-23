@@ -102,11 +102,96 @@ fn header(bytes: &[u8]) -> (usize, usize, Value) {
     (start, end, serde_json::from_slice(&bytes[start..end]).unwrap())
 }
 
+fn write_pre_facts_proxy(path: &Path, version: Option<u64>) -> Vec<u8> {
+    let mut bytes = crate::smart::encode(&Rgb32f::filled(48, 32, [0.2, 0.4, 0.6]), None).unwrap();
+    let (start, end, _) = header(&bytes);
+    let mut h = json!({"w": 48, "h": 32, "scale": 1.0});
+    if let Some(version) = version {
+        h["enc"] = json!(version);
+    }
+    bytes.splice(start..end, h.to_string().bytes());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, &bytes).unwrap();
+    bytes
+}
+
 fn wait_build(s: &Session) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while s.preview_build.as_ref().is_some_and(|state| state.running()) {
         assert!(Instant::now() < deadline, "the proxy build finished");
         std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn pre_facts_sensor_proxy_stays_usable_offline() {
+    for (version, flat) in [(None, true), (Some(2), false)] {
+        let mut x = Lib::new(&format!("legacy-sensor-{version:?}"), true);
+        let photo = x.photo();
+        let dir = x.smart_dir();
+        let legacy = old_path(&dir, &photo, flat);
+        let bytes = write_pre_facts_proxy(&legacy, version);
+        std::fs::remove_file(&x.file).unwrap();
+
+        let status = x.s.execute("photo.smartPreview", &json!({"id": x.id.0})).unwrap();
+        assert_eq!(status, json!({"smartPreview": true, "originalOnline": false}));
+        let source = x.offline_source().unwrap();
+        assert!(source.from_proxy && source.info.is_none());
+        assert!(source.info_or(crate::media::source_info(&photo)).raw);
+
+        let (wake, receive) = mpsc::channel();
+        x.s.media.smart_availability.run_in_background(Arc::new(move || {
+            let _ = wake.send(());
+        }));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !x.s.media.smart_availability.exists(&dir, &photo) {
+            let remaining = deadline.checked_duration_since(Instant::now()).expect("the worker validates the legacy proxy");
+            receive.recv_timeout(remaining).unwrap();
+        }
+        assert!(x.offline_source().unwrap().from_proxy);
+        let build = x.build();
+        assert_eq!(build["staleKept"], 1, "{build}");
+        crate::cmd::previews::refresh_stale_smart_previews(&mut x.s).unwrap().join().unwrap();
+        assert!(x.status());
+        assert_eq!(std::fs::read(&legacy).unwrap(), bytes);
+        assert!(!crate::smart::sharded_file_path(&dir, &photo).exists());
+    }
+}
+
+#[test]
+fn pre_facts_exception_requires_legacy_sensor_identity_and_a_clean_header() {
+    for case in ["current-key", "preview-only", "orf", "v3", "bad-version", "zero-tail", "bad-tail", "preview-facts"] {
+        let mut x = Lib::new(case, case != "preview-only");
+        if case == "orf" {
+            let photo = x.photo();
+            x.s.catalog
+                .apply(Op::Relink { id: x.id, file_name: "offline.orf".into(), source: photo.source.clone(), format: Some("oRf".into()), kind: None })
+                .unwrap();
+        }
+        let photo = x.photo();
+        let dir = x.smart_dir();
+        let path = if case == "current-key" { crate::smart::sharded_file_path(&dir, &photo) } else { old_path(&dir, &photo, true) };
+        let mut bytes = write_proxy(&path, (case == "preview-facts").then_some(&SourceInfo::default()), false);
+        let (start, end, mut h) = header(&bytes);
+        h["enc"] = match case {
+            "bad-version" => json!("2"),
+            "v3" => json!(3),
+            _ => json!(2),
+        };
+        match case {
+            "zero-tail" => h["tail"] = json!(0),
+            "bad-tail" => h["tail"] = json!(null),
+            _ => {}
+        }
+        bytes.splice(start..end, h.to_string().bytes());
+        std::fs::write(&path, &bytes).unwrap();
+        std::fs::remove_file(&x.file).unwrap();
+
+        let preview = crate::smart::PreviewPath::new(&dir, &photo);
+        assert!(!preview.has_candidate(), "{case}");
+        assert!(!x.s.media.smart_availability.exists(&dir, &photo), "{case}");
+        assert!(!x.status(), "{case}");
+        assert!(x.offline_source().is_err(), "{case}");
     }
 }
 
@@ -474,15 +559,27 @@ fn malformed_declared_facts_cannot_pass_status_build_or_loading() {
 
 #[test]
 fn discard_leaves_a_legacy_sensor_for_offline_undo() {
-    let mut x = Lib::new("discard-undo", true);
-    let path = old_path(&x.smart_dir(), &x.photo(), true);
-    let bytes = write_proxy(&path, Some(&SourceInfo { raw: true, ..Default::default() }), false);
-    std::fs::remove_file(&x.file).unwrap();
-    x.set_preview(true, true);
-    x.s.execute("library.smartPreviews", &json!({"id": x.id.0, "discard": true})).unwrap();
-    x.s.execute("edit.undo", &json!({})).unwrap();
-    assert_eq!(std::fs::read(path).unwrap(), bytes);
-    assert!(x.offline_source().unwrap().info.unwrap().raw);
+    for pre_facts in [false, true] {
+        let mut x = Lib::new(&format!("discard-undo-{pre_facts}"), true);
+        let path = old_path(&x.smart_dir(), &x.photo(), true);
+        let bytes = if pre_facts {
+            write_pre_facts_proxy(&path, Some(2))
+        } else {
+            write_proxy(&path, Some(&SourceInfo { raw: true, ..Default::default() }), false)
+        };
+        std::fs::remove_file(&x.file).unwrap();
+        x.set_preview(true, true);
+        x.s.execute("library.smartPreviews", &json!({"id": x.id.0, "discard": true})).unwrap();
+        x.s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+        let source = x.offline_source().unwrap();
+        assert!(source.from_proxy);
+        if pre_facts {
+            assert!(source.info.is_none());
+        } else {
+            assert!(source.info.unwrap().raw);
+        }
+    }
 }
 
 #[test]

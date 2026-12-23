@@ -360,8 +360,10 @@ A proxy older than the constant is brought up to date by the existing Build Smar
 - the two never write the same proxy at once: each proxy is checked and written under one lock.
 
 Older RAW Smart Previews may have a content-only name. LightCraft can still use them when their stored decoder
-facts agree with the catalog, except that a sensor ORF also needs the current decoder identity. Without those facts, it cannot tell sensor data from the embedded JPEG. For an
-unusable preview, reconnect the original and choose **Build Smart Previews**. When the original is offline,
+facts agree with the catalog, except that a sensor ORF also needs the current decoder identity. For content-only
+previews made before version 3 of the Smart Preview format, LightCraft uses the catalog in place of missing
+decoder facts only for non-ORF RAW photos recorded as sensor-derived. For an unusable preview,
+reconnect the original and choose **Build Smart Previews**. When the original is offline,
 the opening scan leaves the file in place and finishes so it need not scan the whole library on each open.
 
 A raw's proxy also holds the source its decode made, which the fit does not decide: previews of sensors too small to

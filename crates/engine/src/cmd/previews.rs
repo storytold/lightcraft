@@ -1349,8 +1349,7 @@ fn smart_jobs(
         if let Some((old, _)) = upgrade
             && old.load().is_err()
         {
-            if old.load_candidates().iter().any(|path| crate::read_file::open_regular(path).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound))
-            {
+            if old.load_candidates().any(|(path, _)| crate::read_file::open_regular(&path).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)) {
                 n.fail(id, "Could not check the old Smart Preview. Reconnect its folder and try again.".into(), state);
             }
             continue;
@@ -1390,13 +1389,15 @@ fn smart_jobs(
                 n.fail(id, errors.join("\n"), state);
             }
         } else {
-            let reusable = path.load_candidates().into_iter().find(|candidate| availability.validated(candidate, path.expected_raw()));
+            let reusable = path.load_candidates().find(|(candidate, compatibility)| availability.validated(candidate, *compatibility));
             let valid = reusable.is_some();
-            let existing = reusable.unwrap_or_else(|| path.resolve());
+            let existing = if let Some((existing, compatibility)) = reusable {
+                availability.confirm(&existing, compatibility);
+                existing
+            } else {
+                path.resolve()
+            };
             let expected_raw = path.expected_raw();
-            if valid {
-                availability.confirm(&existing, expected_raw);
-            }
             // A valid file kept for the other interpretation (Undo) is not damage here.
             let damaged = existing.exists() && !path.belongs_to_other_interpretation(&existing);
             let path = path.write_path();

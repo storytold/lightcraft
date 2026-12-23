@@ -56,8 +56,7 @@ pub struct PreviewPath {
     current: PathBuf,
     previous: Option<PathBuf>,
     raw: Option<bool>,
-    // A content-only sensor ORF cannot identify which withdrawn decoder wrote its pixels.
-    legacy_sensor_orf: bool,
+    orf: bool,
 }
 
 impl PreviewPath {
@@ -67,8 +66,8 @@ impl PreviewPath {
             let h = lightcraft_preview::Hasher128::new().str(&crate::media::content_key(p)).finish();
             shard(dir, &format!("{:032x}.lcsp", h.0))
         });
-        let legacy_sensor_orf = raw == Some(true) && p.format.eq_ignore_ascii_case("ORF");
-        Self { dir: dir.to_path_buf(), current: sharded_file_path(dir, p), previous, raw, legacy_sensor_orf }
+        let orf = p.format.eq_ignore_ascii_case("ORF");
+        Self { dir: dir.to_path_buf(), current: sharded_file_path(dir, p), previous, raw, orf }
     }
 
     /// Current and content-only legacy identities, including files retained only for recovery.
@@ -77,8 +76,23 @@ impl PreviewPath {
     }
 
     /// Raw facts do not identify an old ORF writer; only this decoder's sensor identity is trusted.
-    pub(crate) fn load_candidates(&self) -> Vec<PathBuf> {
-        self.paths(!self.legacy_sensor_orf)
+    pub(crate) fn load_candidates(&self) -> impl Iterator<Item = (PathBuf, Compatibility)> + '_ {
+        self.paths(!self.legacy_sensor_orf()).into_iter().map(|path| {
+            let compatibility = if self.is_legacy(&path) { self.legacy_compatibility(self.raw) } else { Compatibility::strict(self.raw) };
+            (path, compatibility)
+        })
+    }
+
+    fn is_legacy(&self, path: &Path) -> bool {
+        self.previous.as_ref().is_some_and(|old| old.file_name() == path.file_name())
+    }
+
+    fn legacy_sensor_orf(&self) -> bool {
+        self.raw == Some(true) && self.orf
+    }
+
+    fn legacy_compatibility(&self, raw: Option<bool>) -> Compatibility {
+        if raw == Some(true) && !self.orf { Compatibility::LegacySensorRaw } else { Compatibility::strict(raw) }
     }
 
     fn paths(&self, legacy: bool) -> Vec<PathBuf> {
@@ -94,6 +108,7 @@ impl PreviewPath {
         &self.current
     }
 
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(crate) fn expected_raw(&self) -> Option<bool> {
         self.raw
     }
@@ -102,8 +117,7 @@ impl PreviewPath {
     /// without usable facts are still candidates for repair or explicit discard.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn belongs_to_other_interpretation(&self, path: &Path) -> bool {
-        self.previous.as_ref().is_some_and(|old| old.file_name() == path.file_name())
-            && self.raw.is_some_and(|raw| compatible_facts(path, Some(!raw)) == Some(true))
+        self.is_legacy(path) && self.raw.is_some_and(|raw| compatible_facts(path, self.legacy_compatibility(Some(!raw))) == Some(true))
     }
 
     /// Retention and repair need to find any remaining file, even when its pixels cannot be used.
@@ -120,7 +134,7 @@ impl PreviewPath {
     /// A headless job can choose the proxy route without retaining pixels for the whole queue.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn has_candidate(&self) -> bool {
-        self.load_candidates().iter().any(|path| compatible_header(path, self.raw))
+        self.load_candidates().any(|(path, compatibility)| compatible_header(&path, compatibility))
     }
 
     /// Existing but incompatible/damaged proxies must not make the opening refresh look complete.
@@ -128,11 +142,11 @@ impl PreviewPath {
     pub(crate) fn needs_refresh(&self, is_stale: impl FnOnce(&Path) -> bool) -> bool {
         // An opening scan checks framing, interpretation and versions. Full JPEG validation
         // belongs to the worker about to reuse or render the pixels.
-        let mut found = self.legacy_sensor_orf && self.candidates().iter().any(|path| path.exists());
-        for path in self.load_candidates() {
+        let mut found = self.legacy_sensor_orf() && self.candidates().iter().any(|path| path.exists());
+        for (path, compatibility) in self.load_candidates() {
             if path.exists() {
                 found = true;
-                if compatible_header(&path, self.raw) {
+                if compatible_header(&path, compatibility) {
                     return is_stale(&path);
                 }
             }
@@ -148,7 +162,11 @@ impl PreviewPath {
         if self.raw != to.raw || to.load().is_ok() {
             return Ok(false);
         }
-        let Ok((from, _)) = self.load_with_path() else { return Ok(false) };
+        let Ok((from, source)) = self.load_with_path() else { return Ok(false) };
+        // A pre-facts sensor proxy is usable only at its content-only identity.
+        if self.raw.is_some() && source.info.is_none() {
+            return Ok(false);
+        }
         let target = to.write_path();
         if let Some(dir) = target.parent()
             && !dir.is_dir()
@@ -170,8 +188,8 @@ impl PreviewPath {
     /// Framing alone cannot establish that the JPEG decodes or the facts match its consumer.
     pub(crate) fn load_with_path(&self) -> Result<(PathBuf, crate::media::DecodedSource), String> {
         let mut error = None;
-        for path in self.load_candidates() {
-            match load_compatible(&path, self.raw) {
+        for (path, compatibility) in self.load_candidates() {
+            match load_compatible(&path, compatibility) {
                 Ok(source) => return Ok((path, source)),
                 Err(e) if error.is_none() && !matches!(path.try_exists(), Ok(false)) => {
                     error = Some(format!("{}: {e}", path.display()));
@@ -184,17 +202,42 @@ impl PreviewPath {
     }
 }
 
-fn load_compatible(path: &Path, expected: Option<bool>) -> Result<crate::media::DecodedSource, String> {
-    // Unknown legacy raw facts cannot prove either interpretation. Rendered images keep their old fallback.
-    if !compatible_header(path, expected) {
+/// The facts needed to reuse pixels at a particular proxy identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Compatibility {
+    Rendered,
+    PreviewRaw,
+    SensorRaw,
+    LegacySensorRaw,
+}
+
+impl Compatibility {
+    fn strict(raw: Option<bool>) -> Self {
+        match raw {
+            None => Self::Rendered,
+            Some(false) => Self::PreviewRaw,
+            Some(true) => Self::SensorRaw,
+        }
+    }
+
+    fn accepts(self, head: &serde_json::Value, raw: Option<bool>) -> bool {
+        match (self, raw) {
+            (Self::Rendered, _) | (Self::PreviewRaw, Some(false)) | (Self::SensorRaw | Self::LegacySensorRaw, Some(true)) => true,
+            // Only content-key sensor proxies can fall back to the catalog's RAW facts.
+            (Self::LegacySensorRaw, None) => {
+                head.get("tail").is_none() && head.get(ENC_FIELD).is_none_or(|enc| enc.as_u64().is_some_and(|v| v < FACTS_ENCODE_VERSION))
+            }
+            _ => false,
+        }
+    }
+}
+
+fn load_compatible(path: &Path, compatibility: Compatibility) -> Result<crate::media::DecodedSource, String> {
+    if !compatible_header(path, compatibility) {
         return Err("missing or incompatible smart preview".into());
     }
-    let source = load(path)?;
-    // Recheck the facts read with the pixels; the file may have changed since the cheap prefilter.
-    if expected.is_some_and(|raw| source.info.as_ref().is_none_or(|info| info.raw != raw)) {
-        return Err("smart preview has no compatible source facts".into());
-    }
-    Ok(source)
+    // Recheck compatibility with the actual bytes; the file may have changed since the prefilter.
+    load_proxy(path, compatibility)
 }
 
 /// Locate any existing proxy for retention/repair, in either layout or identity.
@@ -241,11 +284,11 @@ const FACTS_MAX: usize = 512 * 1024 * 1024;
 const FILE_MAX: usize = 1024 * 1024 * 1024;
 
 /// Check framing and declared facts without decoding JPEG pixels or copying matte planes.
-fn compatible_header(path: &Path, expected: Option<bool>) -> bool {
-    is_valid(path) && compatible_facts(path, expected) == Some(true)
+fn compatible_header(path: &Path, compatibility: Compatibility) -> bool {
+    is_valid(path) && compatible_facts(path, compatibility) == Some(true)
 }
 
-fn compatible_facts(path: &Path, expected: Option<bool>) -> Option<bool> {
+fn compatible_facts(path: &Path, compatibility: Compatibility) -> Option<bool> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = crate::read_file::open_regular(path).ok()?;
     let file_len = f.metadata().ok()?.len();
@@ -262,7 +305,7 @@ fn compatible_facts(path: &Path, expected: Option<bool>) -> Option<bool> {
         Some(t) => t.as_u64()?,
     };
     if tail == 0 {
-        return Some(expected.is_none());
+        return Some(compatibility.accepts(&header, None));
     }
     let start = file_len.checked_sub(tail)?;
     if tail < 4 || start <= (MAGIC.len() + nl + 3) as u64 {
@@ -280,7 +323,7 @@ fn compatible_facts(path: &Path, expected: Option<bool>) -> Option<bool> {
     // Use the same required fields and types as the loader. Stream only the JSON,
     // leaving the JPEG and matte planes on disk.
     let facts: SmartFacts = serde_json::from_reader(std::io::BufReader::new(f.take(n))).ok()?;
-    Some(expected.is_none_or(|raw| raw == facts.raw) && matte_bytes(&facts.mattes)? == tail - 4 - n)
+    Some(compatibility.accepts(&header, Some(facts.raw)) && matte_bytes(&facts.mattes)? == tail - 4 - n)
 }
 
 /// The header field that records which version of the camera-look fit (`camera_preview::LOOK_VERSION`)
@@ -304,6 +347,9 @@ const JPEG_QUALITY: u8 = 97;
 /// (the source mapping above and [`JPEG_QUALITY`]). Not to be confused with [`LOOK_FIELD`], which
 /// tracks the camera-look fit that is baked into those pixels.
 const ENC_FIELD: &str = "enc";
+
+/// The first encode version to write decoder facts.
+const FACTS_ENCODE_VERSION: u64 = 3;
 
 /// The value of [`ENC_FIELD`] this build writes. Bump it whenever [`encode`]'s mapping, JPEG
 /// settings or stored facts change, so proxies an older build wrote are rebuilt: a missing field
@@ -579,6 +625,10 @@ pub(crate) fn encode_with_lens_key(img: &Rgb32f, info: Option<&SourceInfo>, lens
 /// Decode a smart preview back into a source image, its stored camera tone curve and the stored
 /// decoder facts. Older proxies without a tail remain supported; a declared malformed tail fails.
 pub fn decode(bytes: &[u8]) -> Result<(Rgb32f, Option<CameraTone>, Option<SourceInfo>), String> {
+    decode_proxy(bytes, Compatibility::Rendered)
+}
+
+fn decode_proxy(bytes: &[u8], compatibility: Compatibility) -> Result<(Rgb32f, Option<CameraTone>, Option<SourceInfo>), String> {
     if bytes.len() > FILE_MAX {
         return Err("smart preview exceeds the file-size budget".into());
     }
@@ -597,6 +647,9 @@ pub fn decode(bytes: &[u8]) -> Result<(Rgb32f, Option<CameraTone>, Option<Source
         return Err("bad smart preview".into());
     }
     let facts = if tail == 0 { None } else { Some(stored_facts(&head, bytes).ok_or("bad smart preview facts")?) };
+    if !compatibility.accepts(&head, facts.as_ref().map(|(facts, _)| facts.raw)) {
+        return Err("smart preview has no compatible source facts".into());
+    }
     let opts = lightcraft_codecs::DecodeOptions { max_pixels: MAX_PROXY_PIXELS, ..Default::default() };
     let d = lightcraft_codecs::decode(bytes.get(start..end).ok_or("bad smart preview")?, opts).map_err(|e| e.to_string())?;
     // the decoder undoes the sRGB encoding; the values are the source's own primaries
@@ -991,6 +1044,10 @@ pub fn mark_source_checked(dir: &Path) -> Result<(), String> {
 
 /// Load a size-bounded proxy. Bound the actual read too, since a file can grow after metadata.
 pub fn load(path: &Path) -> Result<crate::media::DecodedSource, String> {
+    load_proxy(path, Compatibility::Rendered)
+}
+
+fn load_proxy(path: &Path, compatibility: Compatibility) -> Result<crate::media::DecodedSource, String> {
     use std::io::Read;
     let file = crate::read_file::open_regular(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let len = file.metadata().map_err(|e| e.to_string())?.len();
@@ -1004,7 +1061,7 @@ pub fn load(path: &Path) -> Result<crate::media::DecodedSource, String> {
     if b.len() as u64 != len {
         return Err("smart preview changed while reading".into());
     }
-    decode(&b).map(|(image, camera_tone, info)| crate::media::DecodedSource {
+    decode_proxy(&b, compatibility).map(|(image, camera_tone, info)| crate::media::DecodedSource {
         image: Arc::new(image),
         info,
         camera_tone,
