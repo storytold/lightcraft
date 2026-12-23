@@ -6,7 +6,7 @@ use super::prefs::display_profile_dir;
 use super::win_screen_profile;
 use super::{Launch, LibraryProblem, Services, Session, appearance, editors};
 #[cfg(target_os = "macos")]
-use super::{reduce_motion, screen_profile};
+use super::{keep_awake, reduce_motion, screen_profile};
 
 /// The platform services; `cc` is the window the file dialogs belong to (its `egui_ctx` repaints
 /// when a dialog closes), and `log_file` is for Help ▸ Open Log Folder.

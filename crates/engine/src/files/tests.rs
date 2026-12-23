@@ -352,6 +352,21 @@ fn a_merged_dng_shows_the_white_balance_its_source_shows() {
     }
 }
 
+/// Sony M/S YCbCr ARWs carry `AnalogBalance` (`0x7313 / 0x7039`) and unapplied `wb_multipliers` (`0x7039`);
+/// without colour matrices in the file or presets, As Shot must not interpret `0x7039` alone through the sRGB
+/// fallback (which reads warm-shot files at >40000 K), and instead multiplies by `AnalogBalance`.
+#[test]
+fn sony_ycbcr_without_matrices_uses_full_sensor_wb_for_as_shot() {
+    use lightcraft_raw::{ColorData, RawFormat};
+    let meta = lightcraft_meta::Metadata { make: Some("SONY".into()), model: Some("DSC-RX1RM3".into()), ..Default::default() };
+    let color = ColorData { analog_balance: Some([1.338867, 1.0, 3.698242]), ..Default::default() };
+    let wb = [1.7126185f32, 1.0, 0.4980195];
+    let scale = WbScaleOf::new(RawFormat::Arw, &color, Some(wb), &meta);
+    let own = lightcraft_raw::color::as_shot_white_of(&color, Some(wb));
+    let (temp, _) = scale.as_shot(own);
+    assert!((4000.0..8000.0).contains(&temp), "expected daylight-range fallback, got {temp} K");
+}
+
 /// A RAF whose preview pointer is in its header, then a large raw tail the reader must not need.
 fn raf_with_embedded_jpeg(jpeg: &[u8], tail: usize) -> Vec<u8> {
     let head = 160;

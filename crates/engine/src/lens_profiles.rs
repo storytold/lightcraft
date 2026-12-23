@@ -202,7 +202,10 @@ pub(crate) fn profile_for<'a>(db: &'a LensDb, camera: &str, lens_make: &str, len
                 .or_else(|| db.find_built_in_lens(&name, cam?))
                 .or_else(|| db.find_lens(Some(lens_make), lens, cam))?
         }
-        (_, spec) => db.find_lens(Some(lens_make), lens, cam).or_else(|| db.find_built_in_lens(&lightcraft_lensdb::spec_name(spec?), cam?))?,
+        (_, spec) => db
+            .find_lens(Some(lens_make), lens, cam)
+            .or_else(|| cam.filter(|c| c.mount.starts_with(char::is_lowercase)).and_then(|c| db.find_built_in_lens("", c)))
+            .or_else(|| db.find_built_in_lens(&lightcraft_lensdb::spec_name(spec?), cam?))?,
     };
     Some(p)
 }
@@ -300,7 +303,9 @@ pub fn lookup(db: &LensDb, m: &lightcraft_meta::Metadata, w: f64, h: f64, orient
     let focal = m.focal_length.filter(|f| f.is_finite() && *f > 0.0)?;
     let camera = db.find_camera(m.make.as_deref().unwrap_or_default(), m.model.as_deref().unwrap_or_default());
     let lens = match m.lens_model.as_deref() {
-        Some(model) => db.find_lens(m.lens_make.as_deref(), model, camera)?,
+        Some(model) => db
+            .find_lens(m.lens_make.as_deref(), model, camera)
+            .or_else(|| camera.filter(|c| c.mount.starts_with(char::is_lowercase)).and_then(|c| db.find_built_in_lens("", c)))?,
         // Nikon DSLRs record only the lens specification ("24-70mm f/2.8"); a profile must be named exactly that
         // (a user's alias), since the specification fits other makers' lenses too. A compact's lens can't be changed,
         // so its camera's own mount narrows the choice to that lens's profiles (an RX100 II ARW).

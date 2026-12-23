@@ -27,6 +27,7 @@ fn swapping_profile(name: &str) -> DcpProfile {
         name: name.into(),
         camera_model: "LightCraft Test Camera".into(),
         color: ColorData { illuminant: [21, 0], color_matrix: [Some(xyz_to_cam), None], ..Default::default() },
+        default_black_render: 0,
     }
 }
 
