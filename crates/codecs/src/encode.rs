@@ -192,14 +192,58 @@ pub enum TiffCompression {
     PackBits,
 }
 
+/// The EXIF block `exif` without the ASCII fields that hold anything else, such as a caption with an accent in UTF-8:
+/// TIFF 6.0 allows 7-bit codes only, and strict readers refuse the field. The XMP packet carries these texts.
+fn ascii_texts_only(exif: &[u8]) -> Vec<u8> {
+    const ASCII: u16 = 2;
+    let mut b = craft_metadata::strip_exif_header(exif).to_vec();
+    let Some((order, _)) = craft_tiff::Tiff::sniff(&b) else { return b };
+    let long = |b: &[u8], at: usize| order.read_u32(b, at).and_then(|v| usize::try_from(v).ok());
+    let mut dirs: Vec<usize> = long(&b, 4).into_iter().collect();
+    let mut next = 0;
+    while let Some(&dir) = dirs.get(next) {
+        next += 1;
+        let Some(mut count) = order.read_u16(&b, dir).map(usize::from) else { continue };
+        // the entries and the offset of the next directory, which follows them
+        if dir.checked_add(2 + 12 * count + 4).is_none_or(|end| end > b.len()) {
+            continue;
+        }
+        let mut i = 0;
+        while i < count {
+            let at = dir + 2 + 12 * i;
+            let (tag, len) = (order.read_u16(&b, at), long(&b, at + 4).unwrap_or(0));
+            let value = if len <= 4 { Some(at + 8) } else { long(&b, at + 8) };
+            let text = value.and_then(|v| b.get(v..v.checked_add(len)?));
+            if order.read_u16(&b, at + 2) == Some(ASCII) && text.is_some_and(|t| !t.is_ascii()) {
+                b.copy_within(at + 12..dir + 2 + 12 * count + 4, at);
+                count -= 1;
+                let mut n = Vec::new();
+                order.put_u16(&mut n, count as u16);
+                b[dir..dir + 2].copy_from_slice(&n);
+                continue;
+            }
+            // the Exif and GPS directories, once each
+            if dirs.len() < 3
+                && matches!(tag, Some(craft_tiff::tags::EXIF_IFD | craft_tiff::tags::GPS_IFD))
+                && let Some(d) = long(&b, at + 8).filter(|d| !dirs.contains(d))
+            {
+                dirs.push(d);
+            }
+            i += 1;
+        }
+    }
+    b
+}
+
 /// Encode TIFF: 8/16-bit integer or 32-bit float, gray/RGB with optional (unassociated) alpha.
 /// ICC, EXIF and XMP are embedded: the EXIF block's Exif and GPS directories become the file's own (IFD0
-/// points to them), with its descriptive IFD0 tags (make, model, artist, copyright, ...).
+/// points to them), with its descriptive IFD0 tags (make, model, artist, copyright, ...). A text that is not plain
+/// ASCII is only in the XMP ([`ascii_texts_only`]).
 pub fn encode_tiff(img: &EncodeImage, compression: TiffCompression, meta: &EncodeMeta) -> Result<Vec<u8>> {
     img.validate()?;
     let mut ic_img = shared_image(img, None)?;
     ic_img.icc = meta.icc.map(|b| b.to_vec());
-    ic_img.meta.exif = meta.exif.map(|b| b.to_vec());
+    ic_img.meta.exif = meta.exif.map(ascii_texts_only);
     ic_img.meta.xmp = meta.xmp.map(|x| x.to_string());
     ic_img.meta.dpi = meta.ppi.filter(|p| *p > 0).map(|p| (p as f32, p as f32));
     let tiff_compression = match compression {
@@ -519,6 +563,37 @@ mod hlg_tests {
         assert_eq!(tiff.bytes(&find(&ifd0, MAKE)).unwrap(), b"Testmaker\0");
         let (dir, _) = tiff.ifd(tiff.uint(&find(&ifd0, EXIF_IFD)).unwrap() as usize).unwrap();
         assert_eq!(tiff.bytes(&find(&dir, LENS_MODEL)).unwrap(), b"Test 50mm\0");
+    }
+
+    /// TIFF's ASCII fields hold 7-bit text only: one with an accent is left out, in either directory and whether the
+    /// value is inline or not, and the fields around it stay.
+    #[test]
+    fn tiff_export_leaves_out_exif_texts_that_are_not_ascii() {
+        let exif = craft_metadata::write_exif(&craft_metadata::Metadata {
+            caption: Some("é".into()),
+            make: Some("Testmaker".into()),
+            copyright: Some("© 2026 A. Person".into()),
+            artist: Some("A. Person".into()),
+            lens_model: Some("Objectif 50 mm à bague".into()),
+            iso: Some(400),
+            ..Default::default()
+        });
+        let pixels = [10u8, 120, 230].repeat(4);
+        let img = EncodeImage::new(2, 2, 3, Samples::U8(&pixels));
+        for exif in [exif.clone(), [b"Exif\0\0", exif.as_slice()].concat()] {
+            let meta = EncodeMeta { exif: Some(&exif), ..Default::default() };
+            let file = encode_tiff(&img, TiffCompression::None, &meta).unwrap();
+            let tiff = craft_tiff::Tiff::parse(&file).unwrap();
+            let ifd0 = &tiff.ifds[0];
+            let dir = ifd0.exif.as_deref().unwrap();
+            let text = |ifd: &craft_tiff::Ifd, tag| ifd.value(tag).and_then(|v| v.as_str());
+            assert_eq!(text(ifd0, 270), None, "ImageDescription");
+            assert_eq!(text(ifd0, 33432), None, "Copyright");
+            assert_eq!(text(dir, 0xA434), None, "LensModel");
+            assert_eq!(text(ifd0, 271).as_deref(), Some("Testmaker"));
+            assert_eq!(text(ifd0, 315).as_deref(), Some("A. Person"));
+            assert_eq!(dir.u32(0x8827), Some(400));
+        }
     }
 
     #[test]

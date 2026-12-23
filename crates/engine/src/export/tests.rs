@@ -141,6 +141,26 @@ fn opaque_eight_bit_exports_are_rgb() {
     }
 }
 
+/// A TIFF export of a Samsung photo comes back as an ordinary image at every compression (PackBits has the number of a
+/// Samsung raw coding), with the caption and copyright its ASCII fields can't hold.
+#[test]
+fn a_tiff_export_of_a_samsung_photo_is_not_a_raw() {
+    let img = test_image();
+    let metadata =
+        Metadata {
+            make: Some("SAMSUNG".into()), caption: Some("é".into()), copyright: Some("© Test".into()), iso: Some(400), ..Default::default()
+        };
+    for compression in [TiffCompression::None, TiffCompression::Lzw, TiffCompression::Deflate, TiffCompression::PackBits] {
+        let options = ExportOptions { format: ExportFormat::Tiff, tiff_compression: compression, ..Default::default() };
+        let bytes = encode_with_metadata(&img, &options, Some(&metadata)).unwrap();
+        let info = crate::files::probe_bytes("a.tif", &bytes).unwrap();
+        assert_eq!((info.kind, info.width, info.height), (lightcraft_catalog::MediaKind::Image, 96, 64), "{compression:?}");
+        assert_eq!(lightcraft_codecs::decode(&bytes, Default::default()).unwrap().to_srgb8().data, img.data, "{compression:?}");
+        let back = lightcraft_meta::extract(&bytes);
+        assert_eq!((&back.make, &back.caption, &back.copyright), (&metadata.make, &metadata.caption, &metadata.copyright), "{compression:?}");
+    }
+}
+
 #[test]
 fn eight_bit_exports_preserve_real_alpha() {
     let mut img = test_image();

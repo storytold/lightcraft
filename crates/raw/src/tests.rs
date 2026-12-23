@@ -202,7 +202,7 @@ fn ordinary_tiffs_are_not_shells() {
     // no dimensions at all
     assert_eq!(probe(&padded(&[IfdBuilder::new().with(t::MAKE, Value::Ascii("X".into()))])), None);
     // raw evidence without a CFA photometric: Pentax's Exif `CFAPattern` (uncompressed / PackBits PEFs) and
-    // Samsung's private compressions (here 32773, PackBits elsewhere: NX1, NX500)
+    // Samsung's private compressions (here 32773, PackBits elsewhere: NX1, NX500, whose raw IFD has the CFA tags)
     let mut pef = rgb_ifd(400, 300);
     pef.set(t::MAKE, Value::Ascii("PENTAX Corporation".into()));
     let mut exif = exif_size(400, 300);
@@ -212,6 +212,13 @@ fn ordinary_tiffs_are_not_shells() {
     let mut srw = rgb_ifd(400, 300);
     srw.set(t::MAKE, Value::Ascii("SAMSUNG".into()));
     srw.set(t::COMPRESSION, Value::Short(vec![32773]));
+    assert_eq!(probe(&padded(&[srw.clone()])), None, "a PackBits TIFF of a Samsung photo");
+    srw.set(t::CFA_REPEAT_PATTERN_DIM, Value::Short(vec![2, 2]));
+    srw.set(t::CFA_PATTERN_EP, Value::Byte(vec![1, 0, 2, 1]));
+    assert_eq!(probe(&padded(&[srw])), Some(RawFormat::Srw));
+    let mut srw = rgb_ifd(400, 300);
+    srw.set(t::MAKE, Value::Ascii("SAMSUNG".into()));
+    srw.set(t::COMPRESSION, Value::Short(vec![32772]));
     assert_eq!(probe(&padded(&[srw])), Some(RawFormat::Srw));
     // camera-authored or exported TIFFs preserving camera Make tags remain ordinary images
     for make in ["SONY", "NIKON CORPORATION", "PENTAX", "RICOH", "SAMSUNG"] {
