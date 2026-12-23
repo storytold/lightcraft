@@ -305,18 +305,28 @@ impl RollMeasure {
         }
         let m = to_srgb().to_f32();
         let o = &self.options;
-        // The film measurement reads at most `max_samples` pixels on a regular grid: convert only a
-        // grid of that size (every `step`th pixel of every `step`th row), not the whole scan.
+        // The film measurement reads at most `max_samples` pixels on a regular grid: each sample is
+        // the mean of a `step × step` block of the scan (in linear light, before the conversion and
+        // its clamp), so grain in a dense channel averages out instead of setting its white point
+        // (#6577). A scan under `max_samples` has `step` 1: its own pixels.
         let (w, h) = (src.width, src.height);
         let step = (((w as f64 * h as f64) / o.max_samples.max(1) as f64).sqrt().ceil() as usize).max(1);
         let (sw, sh) = (w.div_ceil(step), h.div_ceil(step));
         let px: Vec<[f32; 3]> = (0..sh)
             .into_par_iter()
             .flat_map_iter(|y| {
-                let row = &src.data[(y * step * w).min(src.data.len())..];
-                (0..sw).map(move |x| match row.get(x * step) {
-                    Some(v) => m.map(|r| unit(r[0] * v[0] + r[1] * v[1] + r[2] * v[2])),
-                    None => [0.0; 3],
+                let rows = y * step..((y + 1) * step).min(h);
+                (0..sw).map(move |x| {
+                    let cols = x * step..((x + 1) * step).min(w);
+                    let (mut sum, mut n) = ([0.0f64; 3], 0usize);
+                    for v in rows.clone().filter_map(|r| src.data.get(r * w + cols.start..r * w + cols.end)).flatten() {
+                        if v.iter().all(|c| c.is_finite()) {
+                            (0..3).for_each(|c| sum[c] += f64::from(v[c]));
+                            n += 1;
+                        }
+                    }
+                    let v = sum.map(|s| (s / n.max(1) as f64) as f32);
+                    m.map(|r| unit(r[0] * v[0] + r[1] * v[1] + r[2] * v[2]))
                 })
             })
             .collect();
@@ -704,6 +714,58 @@ mod tests {
         let m = measure(&img, 0.12, true).unwrap();
         for c in [m.base, m.black, m.white, m.balance].into_iter().flatten() {
             assert!(c.is_finite());
+        }
+    }
+
+    /// A scan larger than the measurement reads is measured in blocks: grain in a dense channel moves the white point
+    /// by the noise of a block's mean, not by the tail of single pixels' noise, so it moves less than when every pixel
+    /// is read. Here the blue channel of the sky passes 0.0008 and grain adds up to ±0.0005 to each pixel; before, one
+    /// pixel of each block was read and the white point moved as much as with every pixel (#6577).
+    #[test]
+    fn grain_in_a_dense_channel_moves_the_white_point_less_measured_in_blocks() {
+        let (w, h) = (480, 320);
+        let (base, sky) = ([0.31f32, 0.083, 0.020], [0.020f32, 0.0019, 0.0008]);
+        let negative = |noise: f32| {
+            let back = to_rec2020().to_f32();
+            let mut seed = 0x6577u32;
+            let mut draw = move || {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                seed as f32 / u32::MAX as f32 - 0.5
+            };
+            let mut img = Rgb32f::new(w, h);
+            for y in 0..h {
+                for x in 0..w {
+                    // a log ramp from the base to the sky over two thirds of the width, then flat sky
+                    let t = (x as f32 / (w as f32 * 2.0 / 3.0)).min(1.0);
+                    let srgb = [0, 1, 2].map(|c| (base[c].ln() + t * (sky[c].ln() - base[c].ln())).exp() + noise * (draw() + draw()));
+                    img.data[y * w + x] = back.map(|r| r[0] * srgb[0] + r[1] * srgb[1] + r[2] * srgb[2]);
+                }
+            }
+            img
+        };
+        let white = |img: &Rgb32f, max_samples: usize| {
+            let mut roll = RollMeasure::new(true);
+            roll.options.max_samples = max_samples;
+            roll.add(img, 0.08).unwrap();
+            roll.finish().unwrap().white
+        };
+        let (clean, grainy) = (negative(0.0), negative(0.0005));
+        // grain's move of the white point, in density, with every pixel read and with 10 000 samples (4 × 4 blocks of
+        // this scan, as a 16 MP scan is of the default)
+        let moved = |max_samples: usize| {
+            let (a, b) = (white(&clean, max_samples), white(&grainy, max_samples));
+            [0, 1, 2].map(|c| (a[c] / b[c]).log10().abs())
+        };
+        let (pixels, blocks) = (moved(w * h), moved(10_000));
+        for c in 1..3 {
+            assert!(
+                blocks[c] < 0.5 * pixels[c],
+                "channel {c}: grain moved the white point by {:.3} density in blocks and {:.3} reading every pixel",
+                blocks[c],
+                pixels[c]
+            );
         }
     }
 
