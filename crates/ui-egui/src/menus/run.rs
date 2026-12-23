@@ -2816,7 +2816,7 @@ fn photo_locate_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, Str
             // one dialog per command: a request for another photo (or library) would be dropped, and its answer
             // would relink the photo the open dialog is for
             if crate::pick::pending_for_another_photo(app, "photo.locate", id.0) {
-                return Err("The file dialog for another photo is still open: close it first".into());
+                return Err(crate::i18n::tr("The file dialog for another photo is still open: close it first").to_string());
             }
             let req = PickRequest::file(crate::i18n::tr("Locate Missing File…"), crate::i18n::tr("Photos"), lightcraft_engine::import::EXTENSIONS);
             // a dialog answered later relinks the photo it was opened for, whichever is active by then
