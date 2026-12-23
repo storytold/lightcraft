@@ -34,7 +34,7 @@ pub(crate) fn asked_in_another_library(app: &LightcraftApp, dlg: &Dialog) -> boo
 }
 
 /// The same for a one-line prompt whose command records its library ([`records_library`]).
-pub(super) fn prompted_in_another_library(app: &LightcraftApp, dlg: &Dialog) -> bool {
+pub(crate) fn prompted_in_another_library(app: &LightcraftApp, dlg: &Dialog) -> bool {
     let Dialog::TextPrompt { command, params, .. } = dlg else { return false };
     records_library(command) && params.get("library").is_some_and(|l| l.as_u64() != Some(app.session.library_generation()))
 }

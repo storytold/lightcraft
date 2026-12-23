@@ -18,7 +18,7 @@ mod sam_model;
 mod save_effect;
 
 pub use confirm::confirm_dialog;
-pub(crate) use confirm::{album_entries, asked_in_another_library};
+pub(crate) use confirm::{album_entries, asked_in_another_library, prompted_in_another_library};
 pub use cull::{MAX_BURST_GAP, clamp_cull_burst, cull_params, fmt_gap, parse_gap};
 use export::group_checklist;
 pub(crate) use export::preset_lzw_note;
@@ -1092,7 +1092,8 @@ fn sam_ok_label(dlg: &Dialog, sam: &SamState) -> &'static str {
 }
 
 /// Whether the confirm button works: installing waits for the licence to be accepted (and Synchronize waits for the
-/// scan), a rename waits for its conflicts to be settled, smart-album rules that can't mean anything wait to be fixed.
+/// scan), a rename waits for its conflicts to be settled, smart-album rules that can't mean anything wait to be fixed
+/// (unless they were asked in another library: Save then says why nothing is done).
 fn can_confirm(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> bool {
     let rename_blocked = match dlg {
         Dialog::RenamePerson { from, to, merge } => {
@@ -1105,8 +1106,10 @@ fn can_confirm(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> bool {
         dlg,
         Dialog::DenoiseModel { accepted: false, .. } | Dialog::FaceModel { accepted: false, .. } | Dialog::SynchronizeFolder { counts: None, .. }
     );
-    let bad_rules = matches!(dlg, Dialog::SmartRules { id, rules, .. }
-        if no_match_album(app, *id).is_none() && !rules.check_for(&app.session.catalog, id.map(lightcraft_catalog::AlbumId)).is_empty());
+    // (rules asked in another library are not judged against this one's albums: Save then reaches the refusal that says why)
+    let bad_rules = !asked_in_another_library(app, dlg)
+        && matches!(dlg, Dialog::SmartRules { id, rules, .. }
+            if no_match_album(app, *id).is_none() && !rules.check_for(&app.session.catalog, id.map(lightcraft_catalog::AlbumId)).is_empty());
     !dlg.waits_for_path_copy() && !rename_blocked && (informational || (!waiting && !bad_rules))
 }
 
@@ -1127,7 +1130,7 @@ fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> 
     match confirm_dialog(app, dlg) {
         // an album dialog or a Rename Group (or profile rename / move) prompt asked in another library says so and
         // closes: nothing typed there makes it go through
-        Err(e) if asked_in_another_library(app, dlg) || confirm::prompted_in_another_library(app, dlg) => {
+        Err(e) if asked_in_another_library(app, dlg) || prompted_in_another_library(app, dlg) => {
             app.toast_error(ctx, e);
             closed = true;
         }

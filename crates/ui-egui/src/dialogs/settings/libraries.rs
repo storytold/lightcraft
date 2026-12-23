@@ -106,6 +106,7 @@ fn switch_library(app: &mut LightcraftApp, path: &str) -> Result<Value, String> 
             crate::state::Dialog::NewAlbum { ids: Some(_), .. }
                 | crate::state::Dialog::NewAlbum { parent: Some(_), .. }
                 | crate::state::Dialog::NewSmartAlbum { parent: Some(_), .. }
+                | crate::state::Dialog::SmartRules { id: None, parent: Some(_), .. }
         )
     ) {
         app.ui.dialog = None;

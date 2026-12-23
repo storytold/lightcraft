@@ -435,8 +435,9 @@ fn command_request(req: &ControlRequest) -> Result<(&str, Value), &'static str> 
 /// one-line prompts stay open on an error, as with their buttons.
 fn dialog_stays_open<T>(app: &LightcraftApp, d: &crate::state::Dialog, r: &Result<T, String>) -> bool {
     (r.is_err()
-        // (a smart album dialog asked in another library closes: nothing makes it go through)
+        // (an album dialog or a prompt asked in another library closes: nothing makes it go through)
         && !crate::dialogs::asked_in_another_library(app, d)
+        && !crate::dialogs::prompted_in_another_library(app, d)
         && (d.waits_for_path_copy()
             || matches!(
                 d,
@@ -706,9 +707,11 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
         "ui.dialog.confirm" => match app.ui.dialog.take() {
             Some(d) => {
                 let r = crate::panels::dialogs::confirm_dialog(app, &d);
-                // a refused one-line prompt says why on screen, as with its button; a folder made says where
+                // a refused one-line prompt says why on screen, as with its button, and so does an album dialog asked
+                // in another library (it closes); a folder made says where
                 match (&r, &d) {
                     (Err(e), crate::state::Dialog::TextPrompt { .. }) => app.toast_error(ctx, e.clone()),
+                    (Err(e), _) if crate::dialogs::asked_in_another_library(app, &d) => app.toast_error(ctx, e.clone()),
                     (Ok(made), crate::state::Dialog::TextPrompt { .. }) => crate::dialogs::toast_created_folder(app, ctx, &d, made),
                     _ => {}
                 }

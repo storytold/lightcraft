@@ -90,7 +90,7 @@ fn a_smart_album_saved_after_another_library_opened_changes_nothing() {
 fn a_new_album_in_a_folder_closes_when_another_library_opens() {
     let dir = std::env::temp_dir().join(format!("lc-ui-album-parent-switch-{}", std::process::id()));
     let mut h = library_in(&dir);
-    for command in ["dialog.newAlbum", "dialog.newFolder", "dialog.newSmartAlbum"] {
+    for command in ["dialog.newAlbum", "dialog.newFolder", "dialog.newSmartAlbum", "dialog.smartAlbum"] {
         let folder = run(&mut h, "album.create", json!({"name": "Travel", "folder": true}))["id"].as_u64().unwrap();
         run(&mut h, command, json!({"name": "Inside", "parent": folder}));
         assert!(h.app.ui.dialog.is_some(), "{command}");
