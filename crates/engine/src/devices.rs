@@ -1129,4 +1129,150 @@ mod tests {
         gate.1.notify_all();
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn subsequent_callers_share_inflight_alias_lookup_without_duplicating() {
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let started = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let alias = std::path::PathBuf::from("/alias/mounts");
+        let target = std::path::PathBuf::from("/real/mounts");
+        let (g, s, c, t_out) = (gate.clone(), started.clone(), calls.clone(), target.clone());
+        let cache = ParentAliasCache::new(
+            move |_| {
+                c.fetch_add(1, Ordering::SeqCst);
+                {
+                    let mut st = s.0.lock().unwrap();
+                    *st = true;
+                    s.1.notify_all();
+                }
+                let mut rel = g.0.lock().unwrap();
+                while !*rel {
+                    rel = g.1.wait(rel).unwrap();
+                }
+                Some(t_out.clone())
+            },
+            Duration::from_secs(60),
+            Duration::from_secs(5),
+        );
+
+        // Caller 1 times out while the single lookup is still in flight.
+        let hit1 = !cache
+            .inner
+            .collect_matching_within(std::slice::from_ref(&alias), true, Duration::from_millis(15), |v| {
+                v.as_ref().is_some_and(|p| path_eq(p, &target))
+            })
+            .is_empty();
+        assert!(!hit1, "caller 1 should time out before the lookup finishes");
+        {
+            let mut st = started.0.lock().unwrap();
+            while !*st {
+                st = started.1.wait(st).unwrap();
+            }
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Caller 2 joins the already-running lookup (no duplicate spawn) and gets its result.
+        let cache2 = cache.clone();
+        let alias2 = alias.clone();
+        let target2 = target.clone();
+        let handle = std::thread::spawn(move || cache2.resolve_matching(&[alias2], &[target2]));
+        assert!(
+            until(|| {
+                let map = cache.inner.entries.lock().unwrap();
+                map.get(&alias).is_some_and(|e| !e.waiters.is_empty())
+            }),
+            "caller 2 registered on the in-flight entry"
+        );
+        {
+            *gate.0.lock().unwrap() = true;
+            gate.1.notify_all();
+        }
+        assert!(handle.join().unwrap(), "caller 2 must receive the matching alias once the in-flight lookup finishes");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "no duplicate lookup spawned");
+    }
+
+    #[test]
+    fn expired_alias_match_is_revalidated_before_returning_true() {
+        let alias = std::path::PathBuf::from("/alias/mounts");
+        let target_a = std::path::PathBuf::from("/real/a");
+        let target_b = std::path::PathBuf::from("/real/b");
+        let current = Arc::new(Mutex::new(target_a.clone()));
+        let cur = current.clone();
+        let cache = ParentAliasCache::new(move |_| Some(cur.lock().unwrap().clone()), Duration::from_millis(20), Duration::from_secs(2));
+
+        assert!(cache.resolve_matching(std::slice::from_ref(&alias), std::slice::from_ref(&target_a)));
+        // Retarget the alias and let the cache entry expire.
+        *current.lock().unwrap() = target_b.clone();
+        std::thread::sleep(Duration::from_millis(35));
+
+        assert!(!cache.resolve_matching(std::slice::from_ref(&alias), std::slice::from_ref(&target_a)), "expired match must be revalidated");
+        assert!(cache.resolve_matching(std::slice::from_ref(&alias), std::slice::from_ref(&target_b)), "revalidated entry matches new target");
+    }
+
+    #[test]
+    fn ancestor_dcim_symlink_is_not_followed_and_stalled_ancestor_probe_is_bounded() {
+        let base = std::env::temp_dir().join(format!("lc-device-dcim-bound-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let local_file = home.join("Pictures/a.png");
+        let external_dir = base.join("external_net_target");
+        let real_mounts = base.join("real_mounts");
+        let card_file = real_mounts.join("EOS_DIGITAL/DCIM/100CANON/IMG_0001.jpg");
+        for f in [&local_file, &card_file] {
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, b"x").unwrap();
+        }
+        std::fs::create_dir_all(&external_dir).unwrap();
+
+        #[cfg(unix)]
+        {
+            // A symlink named `DCIM` inside a local ancestor must not be treated as a card's DCIM.
+            std::os::unix::fs::symlink(&external_dir, home.join("DCIM")).unwrap();
+            assert!(!has_real_dcim(&home), "DCIM symlink must not be followed");
+            assert!(has_real_dcim(&real_mounts.join("EOS_DIGITAL")), "real DCIM directory is recognized");
+        }
+
+        #[cfg(unix)]
+        let alias_parent = {
+            let p = base.join("alias_mounts");
+            std::os::unix::fs::symlink(&real_mounts, &p).unwrap();
+            p
+        };
+        #[cfg(not(unix))]
+        let alias_parent = real_mounts.clone();
+
+        // Inject a blocking ancestor DCIM probe on `home` (simulating a direct stalled mount at
+        // `home/DCIM`) and verify local detection finishes within its bound while a readable card
+        // under an alias still matches.
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let blocked_home = std::fs::canonicalize(&home).unwrap();
+        let g = gate.clone();
+        let dcim_probes = BoundedProbeCache::new(
+            move |p| {
+                if p == blocked_home {
+                    let mut rel = g.0.lock().unwrap();
+                    while !*rel {
+                        rel = g.1.wait(rel).unwrap();
+                    }
+                    return false;
+                }
+                !p.is_symlink() && has_real_dcim(p)
+            },
+            "test-dcim-probe",
+            Duration::from_secs(60),
+            Duration::from_millis(40),
+        );
+        let aliases = ParentAliasCache::new(|p| std::fs::canonicalize(p).ok(), Duration::from_secs(60), Duration::from_millis(200));
+        let parents = vec![alias_parent];
+
+        let t = std::time::Instant::now();
+        assert!(!any_path_on_mounted_device_with_probes([&local_file], &parents, false, &aliases, &dcim_probes));
+        assert!(t.elapsed() < Duration::from_secs(2), "stalled ancestor DCIM probe must be bounded");
+        assert!(any_path_on_mounted_device_with_probes([&card_file], &parents, false, &aliases, &dcim_probes));
+
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
