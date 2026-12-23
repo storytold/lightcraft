@@ -7,24 +7,33 @@ impl LightcraftApp {
     pub(super) fn paste_feedback(&mut self, id: &str, params: &Value, result: &Result<Value, CommandError>) {
         if let Err(e) = result
             && lightcraft_engine::segment::Segmenter::AVAILABLE
-            && matches!(e.kind, ErrorKind::ModelMissing(AiModel::Sam3) | ErrorKind::AiPasteOverlap)
+            && matches!(
+                e.kind,
+                ErrorKind::ModelMissing(AiModel::Sam3) | ErrorKind::AiPasteOverlap | ErrorKind::AiPasteLimit | ErrorKind::RemoteAiPaste
+            )
             && matches!(self.ui.dialog, None | Some(state::Dialog::PasteSettings { .. }))
         {
-            // Quick Copy can bring in AI masks the saved checklist left out. Offer that
-            // checklist for confirmation only when it would use the same source and targets.
+            // Only a plain paste can safely reopen on the current selection. Explicit
+            // groups and targets must never be replaced with the saved checklist.
             let saved = &self.session.chosen_copy_groups;
             if id == "develop.paste"
                 && self.ui.dialog.is_none()
                 && (params.is_null() || params.as_object().is_some_and(serde_json::Map::is_empty))
                 && self.session.copy_groups == SettingsGroup::ALL
-                && !saved.is_empty()
-                && !saved.contains(&SettingsGroup::Masks)
+                && (e.kind == ErrorKind::RemoteAiPaste || (!saved.is_empty() && !saved.contains(&SettingsGroup::Masks)))
             {
-                self.ui.dialog = Some(state::Dialog::paste_settings(saved, Some((&self.session, e.kind))));
-                self.toast_error_now(if e.kind == ErrorKind::AiPasteOverlap {
-                    i18n::tr("Nothing pasted. A selected photo already has an AI mask paste in progress. Review your saved selection or wait for it to finish.")
+                let groups = if e.kind == ErrorKind::RemoteAiPaste {
+                    // Copy All still offers every other group. Sending mask inputs is opt-in.
+                    SettingsGroup::ALL.into_iter().filter(|g| *g != SettingsGroup::Masks).collect()
                 } else {
-                    i18n::tr("Nothing pasted. AI masks need SAM 3. Review your saved selection or select Masking and paste again to set up SAM 3.")
+                    saved.clone()
+                };
+                self.ui.dialog = Some(state::Dialog::paste_settings(&groups, Some(&self.session)));
+                self.toast_error_now(match e.kind {
+                    ErrorKind::AiPasteOverlap => i18n::tr("Nothing pasted. A selected photo already has an AI mask paste in progress. Review your saved selection or wait for it to finish."),
+                    ErrorKind::AiPasteLimit => i18n::tr("Nothing pasted. AI mask paste limit reached. Review your saved selection or try fewer photos."),
+                    ErrorKind::RemoteAiPaste => i18n::tr("Nothing pasted. Review the settings before using remote SAM 3. Masking is off."),
+                    _ => i18n::tr("Nothing pasted. AI masks need SAM 3. Review your saved selection or select Masking and paste again to set up SAM 3."),
                 });
                 return;
             }
@@ -58,6 +67,22 @@ mod tests {
 
     fn app() -> LightcraftApp {
         LightcraftApp::new(crate::Session::new(), crate::Services::default())
+    }
+
+    #[test]
+    fn ai_paste_limit_offers_the_saved_groups_only_for_plain_paste() {
+        if !lightcraft_engine::segment::Segmenter::AVAILABLE {
+            return;
+        }
+        let mut app = LightcraftApp::new(crate::Session::with_demo(), crate::Services::default());
+        app.run("develop.copy", json!({"groups": ["light"]})).unwrap();
+        app.run("develop.copy", json!({"groups": "all"})).unwrap();
+        let refusal = Err(CommandError { kind: ErrorKind::AiPasteLimit, message: "Queue full".into() });
+        app.paste_feedback("develop.paste", &json!({"groups": ["masks"]}), &refusal);
+        assert!(app.ui.dialog.is_none());
+        app.paste_feedback("develop.paste", &json!({}), &refusal);
+        assert!(matches!(&app.ui.dialog, Some(state::Dialog::PasteSettings { groups, .. }) if groups == &["light"]));
+        assert!(!app.session.segmenter.download_status().running);
     }
 
     #[test]

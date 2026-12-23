@@ -1730,6 +1730,16 @@ pub fn specs() -> Vec<CommandSpec> {
                     clip = lightcraft_develop::extract_groups(&full, &only);
                 }
                 let ids = s.targets(p)?;
+                // A plain Paste after Copy All can now include masks the last checklist excluded.
+                // Confirming the checklist supplies explicit groups and never asks twice.
+                if s.copy_groups == SettingsGroup::ALL
+                    && p.as_object().is_some_and(serde_json::Map::is_empty)
+                    && !ids.is_empty()
+                    && s.segmenter.remote_endpoint().is_some()
+                    && s.prepare_ai_paste(&ids, &mut clip)? > 0
+                {
+                    return Err(crate::EngineError::RemoteAiPaste);
+                }
                 s.paste_settings(&ids, None, clip, "Paste Settings")
             }
         ),

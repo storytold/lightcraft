@@ -36,6 +36,22 @@ fn prepare_paste_partial(partial: &mut Value) -> Result<usize> {
 }
 
 impl Session {
+    /// Validate the AI work and strip cached shapes before rendering or submitting any jobs.
+    pub(crate) fn prepare_ai_paste(&mut self, ids: &[PhotoId], partial: &mut Value) -> Result<usize> {
+        // A build without the AI model (the web build, the CLI and MCP) cannot recompute selections: its paste keeps
+        // the copied shapes, which render without the model, and applies everything immediately.
+        let copied_ai = if super::Segmenter::AVAILABLE { prepare_paste_partial(partial)? } else { 0 };
+        // Bound inference work before expanding the settings to every target.
+        if copied_ai.saturating_mul(ids.len()) > MAX_SELECTIONS {
+            return Err(crate::EngineError::AiPasteLimit(TOO_MANY));
+        }
+        #[cfg(feature = "sam")]
+        if copied_ai > 0 {
+            self.check_paste_queue(ids, copied_ai)?;
+        }
+        Ok(copied_ai)
+    }
+
     /// Paste `partial` onto `ids`. `source` is the profile of the photo the settings come from, when known
     /// ([`Session::carried_onto`]). The reply is `{changed}` with the photos a conversion could not be measured on
     /// (`notMeasured`).
@@ -43,17 +59,7 @@ impl Session {
         if ids.is_empty() {
             return Ok(json!({"changed": 0}));
         }
-        // A build without the AI model (the web build, the CLI and MCP) cannot recompute selections: its paste keeps
-        // the copied shapes, which render without the model, and applies everything immediately.
-        let copied_ai = if super::Segmenter::AVAILABLE { prepare_paste_partial(&mut partial)? } else { 0 };
-        // Bound inference work before expanding the settings to every target.
-        if copied_ai.saturating_mul(ids.len()) > MAX_SELECTIONS {
-            return Err(crate::EngineError::Other(TOO_MANY.into()));
-        }
-        #[cfg(feature = "sam")]
-        if copied_ai > 0 {
-            self.check_paste_queue(ids, copied_ai)?;
-        }
+        let copied_ai = self.prepare_ai_paste(ids, &mut partial)?;
         let paste = crate::cmd::paste_items(self, ids, source, &partial);
         let keep = crate::LensBlurKeep::of_partial(&partial);
         // Settings that did not include Masking must not recompute or discard existing masks.
@@ -138,12 +144,12 @@ impl Session {
         self.drop_stale_pastes();
         let pending = || self.segmenter.paste.iter().chain(&self.segmenter.paste_queue);
         if pending().count() >= MAX_PASTES {
-            return Err(crate::EngineError::Other("At most 64 AI mask pastes can be pending. Wait or cancel a paste in Activity first.".into()));
+            return Err(crate::EngineError::AiPasteLimit("At most 64 AI mask pastes can be pending. Wait or cancel a paste in Activity first."));
         }
         // Bound all captured settings and inference work, not just each individual click.
         let selections = pending().fold(copied_ai.saturating_mul(ids.len()) as u64, |n, p| n.saturating_add(p.total));
         if selections > MAX_SELECTIONS as u64 {
-            return Err(crate::EngineError::Other(TOO_MANY.into()));
+            return Err(crate::EngineError::AiPasteLimit(TOO_MANY));
         }
         if self.overlapping_ai_pastes(ids).next().is_some() {
             return Err(crate::EngineError::AiPasteOverlap);

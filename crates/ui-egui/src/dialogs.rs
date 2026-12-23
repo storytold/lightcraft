@@ -2114,7 +2114,12 @@ fn new_album_name_field(ui: &mut egui::Ui, value: &mut String) -> bool {
 /// The body of the PasteSettings dialog.
 fn paste_settings_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
     let Dialog::PasteSettings { groups, retry } = dlg else { return };
-    if matches!(retry, Some((_, lightcraft_engine::ErrorKind::AiPasteOverlap))) {
+    if app.session.segmenter.remote_endpoint().is_some() && app.session.copy_groups.contains(&SettingsGroup::Masks) {
+        ui.add(egui::Label::new(crate::i18n::tr(
+            "With Masking selected, Object and Describe masks may send rendered destination photos, descriptions and click positions to the configured remote SAM 3 worker. Leave Masking off to keep these inputs local.",
+        )).selectable(false));
+    }
+    if retry.as_ref().is_some_and(|r| r.overlap) {
         ui.add(egui::Label::new(crate::i18n::tr(
             "Pasting without Masking now can discard the entire pending AI mask paste, including changes to other photos. To keep it, cancel this dialog and wait for it to finish.",
         )).selectable(false));

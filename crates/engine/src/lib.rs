@@ -154,6 +154,12 @@ pub enum EngineError {
     #[error("A destination photo already has a pending AI mask paste. No new paste was queued; wait or cancel its paste in Activity first.")]
     AiPasteOverlap,
     #[error("{0}")]
+    AiPasteLimit(&'static str),
+    #[error(
+        "Nothing pasted. Remote SAM 3 may receive rendered destination photos and mask prompts. Choose groups explicitly to include or exclude Masking."
+    )]
+    RemoteAiPaste,
+    #[error("{0}")]
     Other(String),
 }
 

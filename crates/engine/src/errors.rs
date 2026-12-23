@@ -31,6 +31,10 @@ pub enum ErrorKind {
     ModelMissing(AiModel),
     /// An earlier AI mask paste still owns at least one of the requested destinations.
     AiPasteOverlap,
+    /// The batch or the queue exceeds the AI mask paste limits.
+    AiPasteLimit,
+    /// A full clipboard paste needs an explicit choice before using remote SAM.
+    RemoteAiPaste,
     Other,
 }
 
@@ -48,6 +52,8 @@ impl EngineError {
             Self::Cancelled(_) => ErrorKind::Cancelled,
             Self::ModelMissing { model, .. } => ErrorKind::ModelMissing(*model),
             Self::AiPasteOverlap => ErrorKind::AiPasteOverlap,
+            Self::AiPasteLimit(_) => ErrorKind::AiPasteLimit,
+            Self::RemoteAiPaste => ErrorKind::RemoteAiPaste,
             Self::Other(_) => ErrorKind::Other,
         }
     }

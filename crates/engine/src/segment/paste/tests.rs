@@ -149,6 +149,7 @@ fn paste_bounds_inference_work_before_cloning_the_clipboard_for_all_targets() {
     let partial = s.clipboard.clone().unwrap();
     let ids = vec![target; MAX_SELECTIONS];
     let err = s.paste_settings(&ids, None, partial, "Paste Settings").unwrap_err();
+    assert_eq!(err.kind(), crate::ErrorKind::AiPasteLimit);
     assert!(err.to_string().contains("fewer photos"), "{err}");
     assert_eq!(s.develop_of(target).unwrap(), before);
     assert!(s.activity.list().is_empty());
@@ -667,6 +668,7 @@ fn paste_queue_bounds_all_requests_before_cloning_more_settings() {
     s.segmenter.paste = Some(active);
     let err = s.execute("develop.paste", &json!({"ids": [second.0]})).unwrap_err();
     assert!(err.to_string().contains("10,000"), "{err}");
+    assert_eq!(err.kind(), crate::ErrorKind::AiPasteLimit);
     assert_eq!(s.activity.list().len(), 1);
     s.segmenter.paste = None;
     for _ in 0..MAX_PASTES {
@@ -674,6 +676,7 @@ fn paste_queue_bounds_all_requests_before_cloning_more_settings() {
     }
     let err = s.execute("develop.paste", &json!({"ids": [second.0]})).unwrap_err();
     assert!(err.to_string().contains("64"), "{err}");
+    assert_eq!(err.kind(), crate::ErrorKind::AiPasteLimit);
     let commits = s.commits();
     let empty = s.execute("develop.pastePrevious", &json!({"ids": [source.0], "groups": ["masks"]})).unwrap();
     assert_eq!(empty, json!({"changed": 0, "from": source.0}));

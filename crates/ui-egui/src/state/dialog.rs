@@ -6,6 +6,13 @@ pub fn default_preset_groups() -> Vec<String> {
     lightcraft_develop::SettingsGroup::default_copy().iter().filter_map(|g| serde_json::to_value(g).ok()?.as_str().map(str::to_string)).collect()
 }
 
+/// Inputs and warnings for a confirmation after a refused direct paste.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PasteRetry {
+    key: u64,
+    pub(crate) overlap: bool,
+}
+
 /// A number no other smart album dialog has had in this run ([`Dialog::SmartRules`]'s `instance`).
 fn new_smart_rules_instance() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -13,25 +20,23 @@ fn new_smart_rules_instance() -> u64 {
 }
 
 impl Dialog {
-    pub(crate) fn paste_settings(
-        selection: &[lightcraft_develop::SettingsGroup],
-        retry: Option<(&lightcraft_engine::Session, lightcraft_engine::ErrorKind)>,
-    ) -> Self {
+    pub(crate) fn paste_settings(selection: &[lightcraft_develop::SettingsGroup], retry: Option<&lightcraft_engine::Session>) -> Self {
         let groups = selection.iter().filter_map(|g| serde_json::to_value(g).ok()?.as_str().map(str::to_string)).collect();
-        Self::PasteSettings { groups, retry: retry.map(|(session, reason)| (Self::paste_inputs(session), reason)) }
+        Self::PasteSettings { groups, retry: retry.map(Self::paste_inputs) }
     }
 
     // The dialog is cloned every frame. Hash the inputs only when offering or confirming
     // a retry, without copying potentially large mask data into the dialog.
-    fn paste_inputs(s: &lightcraft_engine::Session) -> u64 {
+    fn paste_inputs(s: &lightcraft_engine::Session) -> PasteRetry {
         let targets = s.selected();
         // The confirmation only covers the batches at risk when the dialog opened.
         let overlaps: Vec<_> = s.overlapping_ai_pastes(&targets).collect();
-        crate::key_of((s.library_generation(), targets, &s.clipboard, &s.copy_groups, overlaps))
+        let key = crate::key_of((s.library_generation(), targets, &s.clipboard, &s.copy_groups, &overlaps, s.segmenter.remote_endpoint()));
+        PasteRetry { key, overlap: !overlaps.is_empty() }
     }
 
     pub(crate) fn stale_paste_retry(&self, session: &lightcraft_engine::Session) -> bool {
-        matches!(self, Self::PasteSettings { retry: Some((key, _)), .. } if *key != Self::paste_inputs(session))
+        matches!(self, Self::PasteSettings { retry: Some(original), .. } if *original != Self::paste_inputs(session))
     }
 
     pub(crate) fn waits_for_path_copy(&self) -> bool {
@@ -341,9 +346,8 @@ pub enum Dialog {
     /// Paste Selected Settings: which of the copied groups to paste.
     PasteSettings {
         groups: Vec<String>,
-        /// A retry keeps the original input key and the reason the full paste was refused.
         #[serde(skip)]
-        retry: Option<(u64, lightcraft_engine::ErrorKind)>,
+        retry: Option<PasteRetry>,
     },
     /// `resize` is used unless `full_size`; `limit_kb` 0 = no limit; `dir` empty = default export folder.
     Export {

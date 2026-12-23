@@ -19,7 +19,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new() -> Self {
+    fn with_ai_source() -> (Session, [PhotoId; 2]) {
         let mut s = Session::with_demo();
         let ids = s.visible_cloned();
         let source = ids[0];
@@ -39,6 +39,11 @@ impl Fixture {
             ..Default::default()
         });
         s.set_develop(source, d, "Source").unwrap();
+        (s, targets)
+    }
+
+    fn new() -> Self {
+        let (mut s, targets) = Self::with_ai_source();
         s.execute("develop.copy", &json!({"groups": ["light", "masks"]})).unwrap();
         s.execute("library.select", &json!({"ids": [targets[0].0, targets[1].0], "active": targets[0].0})).unwrap();
         // No weights and no download: refusal must never install the cached source shape.
@@ -108,6 +113,55 @@ fn quick_copy_without_sam() -> (Fixture, tempfile::TempDir) {
 }
 
 #[test]
+fn remote_ai_paste_requires_a_choice_before_queueing() {
+    if !lightcraft_engine::segment::Segmenter::AVAILABLE {
+        return;
+    }
+    // Isolate the process-wide SAM setting. An invalid address cannot contact a worker.
+    const REMOTE: &str = "LIGHTCRAFT_SAM3_REMOTE";
+    if std::env::var(REMOTE).as_deref() != Ok("invalid-test-address") {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::paste_feedback::remote_ai_paste_requires_a_choice_before_queueing"])
+            .env(REMOTE, "invalid-test-address")
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && out.contains("1 passed"), "{out}\n{}", String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+    let (mut s, targets) = Fixture::with_ai_source();
+    s.segmenter.background = true;
+    s.execute("develop.copy", &json!({"groups": ["light"]})).unwrap();
+    s.execute("develop.copy", &json!({"groups": "all"})).unwrap();
+    s.execute("library.select", &json!({"ids": targets})).unwrap();
+    let mut app = LightcraftApp::new(s, Services::default());
+    let commits = app.session.commits();
+    assert!(app.run("develop.paste", json!({})).is_err());
+    assert!(app.session.activity.list().is_empty());
+    assert_eq!(app.session.commits(), commits);
+    let dialog = app.ui.dialog.take().unwrap();
+    assert!(matches!(&dialog, Dialog::PasteSettings { groups, .. } if !groups.iter().any(|g| g == "masks")));
+    crate::dialogs::confirm_dialog(&mut app, &dialog).unwrap();
+    assert!(app.session.activity.list().is_empty());
+    for id in targets {
+        let after = app.session.develop_of(id).unwrap();
+        assert_eq!(after.light.exposure, 0.7);
+        assert!(after.masks.is_empty());
+    }
+    // Explicitly selecting Masking may submit the job without a second prompt.
+    assert!(app.run("develop.paste", json!({})).is_err());
+    let mut review = app.ui.dialog.take().unwrap();
+    if let Dialog::PasteSettings { groups, .. } = &mut review {
+        groups.push("masks".into());
+    }
+    assert_eq!(crate::dialogs::confirm_dialog(&mut app, &review).unwrap()["pending"], true);
+    // Copying a photo without AI masks must still allow direct paste.
+    app.run("develop.copy", json!({"groups": "all"})).unwrap();
+    app.run("develop.paste", json!({})).unwrap();
+    assert!(app.ui.dialog.is_none());
+}
+
+#[test]
 fn quick_copy_without_sam_offers_the_saved_selection_before_applying_anything() {
     let (mut f, _dir) = quick_copy_without_sam();
     let result = f.h.app.run("develop.paste", json!({}));
@@ -168,11 +222,10 @@ fn overlapping_ai_paste_offers_a_confirmed_retry_without_masking() {
         assert!(app.run("develop.paste", params).is_err());
         assert!(app.ui.dialog.is_none());
     }
-    assert!(app.run("develop.paste", json!({})).is_err());
+    let refusal = app.run_typed("develop.paste", json!({})).unwrap_err();
+    assert_eq!(refusal.kind, lightcraft_engine::ErrorKind::AiPasteOverlap);
     assert_eq!(app.session.commits(), f.commits);
-    assert!(matches!(&app.ui.dialog, Some(Dialog::PasteSettings {
-        groups, retry: Some((_, lightcraft_engine::ErrorKind::AiPasteOverlap))
-    }) if groups == &["light"]));
+    assert!(matches!(&app.ui.dialog, Some(Dialog::PasteSettings { groups, retry: Some(r) }) if groups == &["light"] && r.overlap));
     let dialog = app.ui.dialog.take().unwrap();
     crate::dialogs::confirm_dialog(app, &dialog).unwrap();
     assert_eq!(app.session.commits(), f.commits + 1);
