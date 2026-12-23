@@ -629,13 +629,32 @@ impl WebApp {
         let services = services(originals.clone(), backend.clone(), files.clone(), frozen.clone(), cc.egui_ctx.clone(), bridge.clone());
         let mut app = LightcraftApp::new(session, services).with_chinese_font(chinese_font);
         app.try_install_framework(&cc.egui_ctx)?;
-        let ui_prefs = crate::ui_prefs::UiPrefs::load(&files, &mut app.ui, frozen.get(), || {
-            safety::confirm(lightcraft_ui_egui::i18n::tr(
-                "LightCraft could not read your interface settings. Keep a recovery copy in browser storage and start saving new settings? Cancel to leave the file untouched and use defaults for this session.",
-            ))
-        });
+        let mut ui_prefs = crate::ui_prefs::UiPrefs::load(&files, &mut app.ui, frozen.get());
         if ui_prefs.unreadable() {
-            notice(lightcraft_ui_egui::i18n::tr("Could not load interface settings. Using defaults without overwriting your saved settings."));
+            use lightcraft_ui_egui::i18n::tr;
+            if !frozen.get()
+                && let Some(b) = backend.clone()
+                && safety::confirm(tr(
+                    "LightCraft could not read your interface settings. Keep a recovery copy in browser storage and start saving new settings? Cancel to leave the file untouched and use defaults for this session.",
+                ))
+            {
+                // Keep this optional write out of the catalog flush and its retry queue.
+                ui_prefs.begin_recovery(|name, bytes, committed| {
+                    let key = library_key(&lib_dir, &name);
+                    wasm_bindgen_futures::spawn_local(async move {
+                        match b.write(&key, &bytes).await {
+                            Ok(()) => committed.set(true),
+                            Err(e) => {
+                                log::warn!("Saving interface recovery copy failed: {e}");
+                                notice(tr("Could not save a recovery copy. Your original interface settings are untouched. Reload to try again."));
+                            }
+                        }
+                        request_repaint();
+                    });
+                });
+            } else {
+                notice(tr("Could not load interface settings. Using defaults without overwriting your saved settings."));
+            }
         }
         app.ui = app.ui.sanitized();
         app.library_problem = problem;

@@ -1,51 +1,68 @@
+use std::cell::Cell;
+use std::rc::Rc;
+
 use lightcraft_ui_egui::UiState;
 
 use crate::files::Files;
 
-/// Unreadable settings stay protected unless the user chooses to keep a copy and start fresh.
-pub(super) struct UiPrefs {
-    written: Option<Vec<u8>>,
+/// Unreadable settings stay protected until a separate recovery write has committed.
+pub(super) enum UiPrefs {
+    Writable(Vec<u8>),
+    Protected(Vec<u8>),
+    Recovering(Rc<Cell<bool>>),
 }
 
 impl UiPrefs {
-    pub(super) fn load(files: &Files, ui: &mut UiState, frozen: bool, confirm_recovery: impl FnOnce() -> bool) -> Self {
-        let Some(bytes) = files.get("ui.json") else { return Self { written: Some(Vec::new()) } };
+    pub(super) fn load(files: &Files, ui: &mut UiState, frozen: bool) -> Self {
+        let Some(bytes) = files.get("ui.json") else { return Self::Writable(Vec::new()) };
         match decode(&bytes) {
             Ok((saved, migration)) => {
                 *ui = saved;
-                // Backup reads the mirror directly, even before the first autosave.
                 if !frozen && let Some(updated) = migration {
                     files.write("ui.json", &updated);
-                    return Self { written: Some(updated) };
+                    return Self::Writable(updated);
                 }
-                Self { written: Some(bytes) }
+                Self::Writable(bytes)
             }
             Err(e) => {
                 log::warn!("Cannot load ui.json, preserving stored preferences: {e}");
-                if !frozen && confirm_recovery() {
-                    // Flush stops at the first failure and retries in order. Never replace
-                    // ui.json until the exact original bytes are safe in the library folder.
-                    let copy = format!("ui-recovery-{}.json", crate::store::content_hash(&bytes));
-                    files.write(&copy, &bytes);
-                    return Self { written: Some(bytes) };
-                }
-                Self { written: None }
+                Self::Protected(bytes)
             }
         }
     }
 
     pub(super) fn unreadable(&self) -> bool {
-        self.written.is_none()
+        matches!(self, Self::Protected(_))
+    }
+
+    /// Hand the original bytes to a separate write. Only a confirmed commit unlocks autosave.
+    pub(super) fn begin_recovery(&mut self, write: impl FnOnce(String, Vec<u8>, Rc<Cell<bool>>)) {
+        let Self::Protected(bytes) = self else { return };
+        let name = format!("ui-recovery-{}.json", crate::store::content_hash(bytes));
+        let committed = Rc::new(Cell::new(false));
+        write(name, std::mem::take(bytes), committed.clone());
+        *self = Self::Recovering(committed);
     }
 
     pub(super) fn changed(&mut self, ui: &UiState) -> Option<&[u8]> {
-        let written = self.written.as_mut()?;
+        if matches!(self, Self::Recovering(done) if done.get()) {
+            *self = Self::Writable(Vec::new());
+        }
+        let Self::Writable(written) = self else { return None };
         let bytes = serde_json::to_vec_pretty(ui).ok()?;
         if bytes == *written {
             return None;
         }
         *written = bytes;
         Some(written)
+    }
+}
+
+/// A frozen library may still have the legacy string. Only convert a fully readable copy.
+pub(super) fn for_backup(bytes: Vec<u8>) -> Vec<u8> {
+    match decode(&bytes) {
+        Ok((_, Some(updated))) => updated,
+        _ => bytes,
     }
 }
 
@@ -65,6 +82,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn click_zoom_backup_keeps_nonlegacy_and_unreadable_bytes_verbatim() {
+        for bytes in [br#"{ "clickZoom": 200 }"#.as_slice(), br#"{"clickZoom":"lastUsed","filmstrip":"bad"}"#, b"{"] {
+            assert_eq!(for_backup(bytes.to_vec()), bytes);
+        }
+    }
+
+    #[test]
     fn click_zoom_rollback_keeps_other_preferences() -> Result<(), serde_json::Error> {
         #[derive(serde::Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -76,9 +100,9 @@ mod tests {
         let mut ui = UiState::default();
         let files = Files::default();
         files.preload("ui.json", br#"{"clickZoom":"lastUsed","filmstrip":false}"#.to_vec());
-        UiPrefs::load(&files, &mut ui, true, || false);
+        UiPrefs::load(&files, &mut ui, true);
         assert!(!files.is_dirty());
-        let mut prefs = UiPrefs::load(&files, &mut ui, false, || false);
+        let mut prefs = UiPrefs::load(&files, &mut ui, false);
         let backup = files.get("ui.json").unwrap_or_default();
         let restored: OlderPrefs = serde_json::from_slice(&backup)?;
         assert_eq!(restored.click_zoom, UiState::default().click_zoom);
@@ -100,22 +124,40 @@ mod tests {
         let original = br#"{"clickZoom":"unknown"}"#;
         files.preload("ui.json", original.to_vec());
         let mut ui = UiState::default();
-        let blocked = UiPrefs::load(&files, &mut ui, true, || true);
+        let blocked = UiPrefs::load(&files, &mut ui, true);
         assert!(blocked.unreadable());
         assert!(!files.is_dirty());
 
-        let mut prefs = UiPrefs::load(&files, &mut ui, false, || true);
+        let mut prefs = UiPrefs::load(&files, &mut ui, false);
+        // A failed backend write never confirms the copy.
+        prefs.begin_recovery(|name, bytes, _| {
+            assert_ne!(name, "ui.json");
+            assert_eq!(bytes.as_slice(), original);
+        });
         ui.filmstrip = false;
+        assert!(prefs.changed(&ui).is_none());
+        assert!(!files.is_dirty());
+        files.write("catalog.log", b"edits");
+        files.write("view.json", b"{}");
+        let ops = files.take_dirty();
+        assert_eq!(ops.iter().map(|op| op.name()).collect::<Vec<_>>(), ["catalog.log", "view.json"]);
+        assert_eq!(files.get("ui.json").as_deref(), Some(original.as_slice()));
+        assert!(prefs.changed(&ui).is_none());
+
+        let mut prefs = UiPrefs::load(&files, &mut ui, false);
+        prefs.begin_recovery(|name, bytes, committed| {
+            assert_ne!(name, "ui.json");
+            assert_eq!(bytes.as_slice(), original);
+            committed.set(true);
+        });
         files.write("ui.json", prefs.changed(&ui).unwrap_or_default());
         let ops = files.take_dirty();
-        assert_eq!(ops.len(), 2);
-        assert_ne!(ops[0].name(), "ui.json");
-        assert_eq!(files.get(ops[0].name()).as_deref(), Some(original.as_slice()));
-        assert_eq!(ops[1].name(), "ui.json");
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].name(), "ui.json");
         files.failed(&ops);
         assert_eq!(files.take_dirty(), ops);
         let mut reopened = UiState::default();
-        assert!(!UiPrefs::load(&files, &mut reopened, false, || false).unreadable());
+        assert!(!UiPrefs::load(&files, &mut reopened, false).unreadable());
         assert!(!reopened.filmstrip);
     }
 
@@ -125,13 +167,13 @@ mod tests {
             let mut ui = UiState::default();
             let files = Files::default();
             files.preload("ui.json", bytes.to_vec());
-            let mut prefs = UiPrefs::load(&files, &mut ui, false, || false);
+            let mut prefs = UiPrefs::load(&files, &mut ui, false);
             assert!(prefs.unreadable());
             ui.filmstrip = !ui.filmstrip;
             assert!(prefs.changed(&ui).is_none());
         }
         let ui = &mut UiState::default();
-        let mut fresh = UiPrefs::load(&Files::default(), ui, false, || false);
+        let mut fresh = UiPrefs::load(&Files::default(), ui, false);
         assert!(fresh.changed(ui).is_some());
         assert!(fresh.changed(ui).is_none());
     }

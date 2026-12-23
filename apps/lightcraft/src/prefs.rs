@@ -103,12 +103,12 @@ pub(crate) fn load_prefs_at(path: &std::path::Path, set_aside_damaged: bool) -> 
     };
     match decode_saved_ui(&bytes) {
         Ok((ui, false, migration)) => (Some(ui.sanitized()), None, false, migration),
-        Ok((ui, true, _)) => {
+        Ok((ui, true, migration)) => {
             let msg = format!(
                 "The saved panel layout in {} couldn't be restored. Other settings were loaded; the original file is preserved and settings won't be saved this session.",
                 path.display()
             );
-            (Some(ui.sanitized()), Some(msg), true, None)
+            (Some(ui.sanitized()), Some(msg), true, migration)
         }
         Err(e) if !set_aside_damaged => {
             let msg = format!("The app settings ({}) are damaged ({e}). Defaults are used; nothing is saved in this session.", path.display());

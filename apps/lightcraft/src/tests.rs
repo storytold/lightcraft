@@ -730,6 +730,29 @@ fn docking_survives_native_settings_file_reload() {
 }
 
 #[test]
+fn click_zoom_rollback_warning_survives_docking_recovery() {
+    let d = dir("click-zoom-docking");
+    let path = d.join("ui.json");
+    // Keep the current docking version so the loader attempts to recover the invalid layout.
+    let mut saved = serde_json::to_value(UiState::default()).unwrap();
+    saved["clickZoom"] = serde_json::json!("lastUsed");
+    saved["docking"] = serde_json::json!(false);
+    let bytes = serde_json::to_vec(&saved).unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+    let (ui, warning, keep_file, migration) = load_prefs_at(&path, true);
+    assert!(warning.is_some() && keep_file);
+    let mut app = LightcraftApp::new(Session::with_demo(), Services::default());
+    app.ui = ui.unwrap();
+    let mut writer = PrefsWriter { path: Some(path.clone()), keep_file, migration, ..Default::default() };
+    let before = app.notices.len();
+    writer.finish_migration(&mut app, false);
+    assert_eq!(app.notices.len(), before + 1);
+    writer.save(&mut app).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
 fn future_docking_preserves_library_settings_and_the_original_preferences_file() {
     let d = dir("future-docking");
     let path = d.join("ui.json");
