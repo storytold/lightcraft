@@ -389,9 +389,6 @@ pub struct UiState {
     /// a later save succeeds).
     #[serde(skip)]
     pub unsaved_seen: bool,
-    /// The text of the last import's summary toast: "Library saved" waits while it is on screen.
-    #[serde(skip)]
-    pub import_summary: Option<String>,
     /// A toast that tells of the failing save and of something else, and what of it still holds once the library is
     /// saved: that replaces it then, in place of "Library saved".
     #[serde(skip)]
@@ -1090,7 +1087,6 @@ impl Default for UiState {
             language: crate::i18n::default_language(),
             follow_system_language: true,
             unsaved_seen: false,
-            import_summary: None,
             toast_once_saved: None,
             frame_rate: std::env::var("LIGHTCRAFT_FPS").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes")),
             crop_pan: egui::Vec2::ZERO,

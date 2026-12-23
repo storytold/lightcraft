@@ -187,7 +187,8 @@ impl Store for FailingPrefs {
     }
 }
 
-/// #6072: a save that recovers before the next frame doesn't replace the import's summary with "Library saved".
+/// #6072: a save that recovers before the next frame takes the save's error off the import's summary, and doesn't
+/// replace what was imported with "Library saved".
 #[test]
 fn a_recovered_save_keeps_the_import_summary_on_screen() {
     let dir = temp_dir("effect-recovered");
@@ -208,15 +209,15 @@ fn a_recovered_save_keeps_the_import_summary_on_screen() {
     let paths = [preset.to_string_lossy().to_string(), effect.to_string_lossy().to_string()];
     h.app.run("file.importPresets", json!({"paths": paths})).unwrap();
     assert!(h.app.ui.unsaved_seen, "the import's toast said the save failed");
+    let (text, until, _) = h.app.ui.toast.clone().expect("a toast");
+    assert!(text.contains("Imported 1 preset") && text.contains("mask effects: ") && text.contains("will retry"), "{text}");
     h.app.session.execute("library.info", &json!({})).unwrap();
     assert!(h.app.session.unsaved().is_none(), "the retry landed before a frame was drawn");
     h.step();
-    let t = toast(&h);
-    assert!(t.contains("Imported 1 preset") && t.contains("mask effects: "), "{t}");
-    // once the summary is gone, the recovery is said
-    h.app.ui.toast = None;
-    h.step();
-    assert_eq!(toast(&h), "Library saved");
+    let (after, still, _) = h.app.ui.toast.clone().expect("a toast");
+    assert!(after.contains("Imported 1 preset") && !after.contains("mask effects: ") && !after.contains("will retry"), "{after}");
+    assert_eq!(still, until, "{after}");
+    assert!(!h.app.ui.unsaved_seen, "a later failure is announced again");
     drop(h);
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -974,14 +974,8 @@ impl LightcraftApp {
         }
         match (self.session.unsaved().is_some(), self.ui.unsaved_seen) {
             (false, true) => {
-                // an import's summary still on screen keeps the toast: this follows once it has expired (#6072)
-                let now = self.tick_now();
-                let left = self.ui.toast.as_ref().filter(|t| self.ui.import_summary.as_ref() == Some(&t.0)).map_or(0.0, |t| t.1 - now);
-                if left > 0.0 {
-                    ctx.request_repaint_after(std::time::Duration::from_secs_f64(left));
-                    return;
-                }
                 self.ui.unsaved_seen = false;
+                let now = self.tick_now();
                 // a toast still up that tells of more than the save keeps the rest, until the same time
                 match (self.ui.toast.as_mut(), self.ui.toast_once_saved.take()) {
                     (Some((text, until, _)), Some((shown, rest))) if *text == shown && *until > now => *text = rest,

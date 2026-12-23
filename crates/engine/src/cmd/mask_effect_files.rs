@@ -403,7 +403,7 @@ pub fn assign_groups(found: Vec<Found>, group: Option<&str>) -> (Vec<Found>, Vec
 }
 
 /// Add the found effects (grouped; same-named ones replaced; effects left from an earlier import
-/// of a divider dropped) and save → the report rows `(imported, dividers)`.
+/// of a divider dropped) and save → the report rows and how the save went `(imported, dividers, saved)`.
 pub fn add_found(s: &mut Session, found: Vec<Found>, group: Option<&str>, dry: bool) -> (Vec<Value>, Vec<Value>, Result<()>) {
     let (effects, dividers) = assign_groups(found, group);
     let rows: Vec<Value> =
