@@ -563,9 +563,13 @@ atomic count), not entirely black (the device histogram). Rows are re-laid at a 
 for the texture copy when the width needs it.
 
 For a matrix/TRC monitor profile, the draft already uses the monitor's primaries with the sRGB
-transfer curve. The GPU converts histogram samples back to sRGB and applies the profile's per-channel
-tables to the pixels for the texture. Only the histogram and unwritten-pixel count come back to the
-CPU. The frame carries the profile ID so the UI can discard it if the monitor profile changes.
+transfer curve, and the engine calls `lightcraft_gpu::render_profiled_display` instead of
+`render_display`. The GPU converts histogram samples back to sRGB and applies the profile's per-channel
+tables to the pixels for the texture. Rows are always re-laid (`correct_rows`) when the profile has
+curve tables, even at a width that is already a multiple of 64. The not-black check uses a flag that
+`profile_hist.wgsl` sets from the 8-bit proxy pixels, not the device histogram. Only the histogram, the
+unwritten-pixel count and that proxy flag come back to the CPU, in one read-back. The frame carries the
+profile ID so the UI can discard it if the monitor profile changes.
 
 Renders that need pixels keep the readback: the settled full-quality render after a drag (the cached
 view preview, overlays, screenshots), thumbnails, exports, overlays (Visualize Spots, mask
