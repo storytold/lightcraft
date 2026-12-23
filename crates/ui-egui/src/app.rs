@@ -866,7 +866,6 @@ impl LightcraftApp {
         }
         self.toast_measurements(id, r);
 
-=======
         match r {
             Err(e) => {
                 log::warn!("{id}: {e}");
@@ -1118,7 +1117,7 @@ impl LightcraftApp {
                 let now = self.tick_now();
                 // a toast still up that tells of more than the save keeps the rest, until the same time
                 match (self.ui.toast.as_mut(), self.ui.toast_once_saved.take()) {
-                    (Some((text, until, _)), Some((shown, rest))) if *text == shown && *until > now => *text = rest,
+                    (Some((text, until, _, _)), Some((shown, rest))) if *text == shown && *until > now => *text = rest,
                     _ => self.toast(ctx, crate::i18n::tr("Library saved")),
                 }
             }
@@ -1147,7 +1146,10 @@ impl LightcraftApp {
     /// after it: one different from `before` was set by that same work (an error, the once-a-session advice on basic
     /// detection), and an unchanged one that has not expired is an earlier refusal (a refused paste to submit again)
     /// that the add did not replace. Only an expired one is replaced.
-    fn mask_limit_notice(&mut self, before: Option<&(String, f64, Option<lightcraft_catalog::ColorLabel>)>) {
+    fn mask_limit_notice(
+        &mut self,
+        before: Option<&(String, f64, Option<lightcraft_catalog::ColorLabel>, Option<Vec<lightcraft_engine::import::ImportWarning>>)>,
+    ) {
         if let Some(max) = self.session.active().and_then(|id| self.session.max_masks(id)) {
             let now_secs = self.tick_now();
             let until = now_secs + LEGACY_SKY_NOTICE_SECONDS;
@@ -1155,9 +1157,9 @@ impl LightcraftApp {
             self.ui.toast = match self.ui.toast.take() {
                 Some(now) if before != Some(&now) || now.1 >= now_secs => {
                     let joined = if now.0.contains(&text) { now.0 } else { format!("{} {text}", now.0) };
-                    Some((joined, now.1.max(until), now.2))
+                    Some((joined, now.1.max(until), now.2, now.3))
                 }
-                _ => Some((text, until, None)),
+                _ => Some((text, until, None, None)),
             };
         }
     }

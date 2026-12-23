@@ -293,7 +293,7 @@ fn tool_hint(app: &mut LightcraftApp, ctx: &egui::Context, hint: &str) {
     let notice = photo.and_then(|id| app.session.max_masks(id)).map(mask_limit_text);
     let now = app.tick_now();
     let showing =
-        past && app.ui.toast.as_ref().is_some_and(|(text, until, _)| now <= *until && notice.as_ref().is_some_and(|n| text.contains(n.as_str())));
+        past && app.ui.toast.as_ref().is_some_and(|(text, until, _, _)| now <= *until && notice.as_ref().is_some_and(|n| text.contains(n.as_str())));
     if !showing {
         app.toast(ctx, hint);
     }
