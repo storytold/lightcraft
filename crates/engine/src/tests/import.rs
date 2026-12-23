@@ -4566,15 +4566,24 @@ fn a_proxy_with_an_older_encoding_is_refreshed_without_the_camera_look() {
     assert_eq!((r["built"].as_u64(), r["refreshed"].as_u64()), (Some(1), Some(0)), "{r}");
     assert_eq!(smart_header(&file)["enc"], json!(crate::smart::ENCODE_VERSION));
 
-    // an existing proxy from the previous encoding, its original online: the migration must reach
+    // the latest encoding only adds facts for a camera with measured looks, which a DNG never has: its proxy from the
+    // encoding before that is still current and is kept
+    edit_smart_header(&file, |h| h["enc"] = json!(crate::smart::ENCODE_VERSION_PLAIN));
+    let kept_bytes = std::fs::read(&file).unwrap();
+    assert!(!crate::smart::is_stale_for(&file, false, false), "the previous encoding is current for a photo without measured looks");
+    let r = s.execute("library.smartPreviews", &json!({})).unwrap();
+    assert_eq!((r["built"].as_u64(), r["refreshed"].as_u64()), (Some(1), Some(0)), "{r}");
+    assert_eq!(std::fs::read(&file).unwrap(), kept_bytes, "the proxy was kept");
+
+    // an existing proxy from an encoding older than every photo needs, its original online: the migration must reach
     // it through a normal rebuild even though the photo never takes the camera look
-    edit_smart_header(&file, |h| h["enc"] = json!(crate::smart::ENCODE_VERSION - 1));
+    edit_smart_header(&file, |h| h["enc"] = json!(crate::smart::ENCODE_VERSION_PLAIN - 1));
     let stale_bytes = std::fs::read(&file).unwrap();
-    assert!(crate::smart::is_stale(&file), "the older encoding is stale even without the camera look");
+    assert!(crate::smart::is_stale_for(&file, false, false), "the older encoding is stale even without the camera look");
     let r = s.execute("library.smartPreviews", &json!({})).unwrap();
     assert_eq!((r["built"].as_u64(), r["refreshed"].as_u64(), r["staleKept"].as_u64()), (Some(1), Some(1), Some(0)), "{r}");
     assert_eq!(smart_header(&file)["enc"], json!(crate::smart::ENCODE_VERSION), "migrated to the current encoding");
-    assert!(!crate::smart::is_stale(&file));
+    assert!(!crate::smart::is_stale_for(&file, false, false));
     assert_ne!(std::fs::read(&file).unwrap(), stale_bytes, "the proxy was rebuilt");
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&lib);

@@ -324,7 +324,7 @@ const ENCODE_VERSION_MEASURED: u64 = 5;
 
 /// The first [`ENCODE_VERSION`] whose proxy is up to date for every other photo (the last bump that changed the
 /// pixels or facts every photo has).
-const ENCODE_VERSION_PLAIN: u64 = 4;
+pub(crate) const ENCODE_VERSION_PLAIN: u64 = 4;
 
 /// The oldest encoding version that is up to date for a photo, by whether its camera has measured looks.
 const fn required_encode_version(measured: bool) -> u64 {
