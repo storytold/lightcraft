@@ -166,17 +166,34 @@ pub(super) fn embedded_thumb_key(k: Hash128) -> Hash128 {
     Hasher128::new().str("embedded-thumb").u64((k.0 >> 64) as u64).u64(k.0 as u64).finish()
 }
 
-/// ORF sensor decoding now comes from the shared implementation. Exclude older renders even
-/// before catalog rechecking finishes, and distinguish sensor from preview-only pixels after
-/// Reload. Other formats keep their existing keys. This is deliberately not
-/// part of `content_key`: source-file and denoise identities stay stable across decoder changes.
+/// Whether these settings request an infrared camera look from the photo's raw decoder. An imported camera profile
+/// replaces the fitted look, so the setting stays stored but is not in use while one is chosen.
+pub(crate) fn uses_infrared(p: &Photo, settings: &super::DevelopSettings) -> bool {
+    p.fitted_look() && settings.infrared && !crate::cmd::dcp_profiles::is_dcp_id(&settings.profile.id)
+}
+
 pub(crate) fn decoder_key(p: &Photo) -> u64 {
-    if !p.format.eq_ignore_ascii_case("ORF") {
+    decoder_key_for(p, &p.develop)
+}
+
+/// Distinguish ORF interpretations and infrared fits while preserving the stock decoder keys.
+/// This is separate from file content and from products made directly from the mosaic.
+pub(super) fn decoder_key_for(p: &Photo, settings: &super::DevelopSettings) -> u64 {
+    let orf = p.format.eq_ignore_ascii_case("ORF");
+    let infrared = uses_infrared(p, settings);
+    if !orf && !infrared {
         return 0;
     }
     // Spread the status bit: this salt is XORed with frontend dimensions, so adjacent
     // integers could cancel a small resize occurring at the same time as a recheck.
-    let h = Hasher128::new().str(lightcraft_raw::ORF_DECODER_VERSION).u64(u64::from(p.preview_only.is_some())).finish();
+    let mut key = Hasher128::new();
+    if orf {
+        key.str(lightcraft_raw::ORF_DECODER_VERSION).u64(u64::from(p.preview_only.is_some()));
+    }
+    if infrared {
+        key.str("infrared");
+    }
+    let h = key.finish();
     ((h.0 as u64) ^ ((h.0 >> 64) as u64)) | 1
 }
 
@@ -184,10 +201,10 @@ pub(crate) fn decoder_key(p: &Photo) -> u64 {
 /// ([`lens_key`]; the decode fits the starting colour through it). A job's source is kept only when this still
 /// matches when the job finishes ([`super::Session::accept`]), so a decode started before a profile change never
 /// returns to the cache after `cmd::lens_refresh` has dropped the photo's sources.
-pub fn source_identity(p: &Photo) -> Hash128 {
+pub(super) fn source_identity(p: &Photo, settings: &super::DevelopSettings) -> Hash128 {
     let mut k = Hasher128::new();
     k.str(&content_key(p));
-    let decoder = decoder_key(p);
+    let decoder = decoder_key_for(p, settings);
     if decoder != 0 {
         k.str("decoder").u64(decoder);
     }
