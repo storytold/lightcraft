@@ -599,6 +599,46 @@ fn discard_removes_a_cut_off_pre_facts_proxy_instead_of_keeping_it_for_undo() {
 }
 
 #[test]
+fn promotion_replaces_a_pre_facts_proxy_before_its_pixels_can_be_read_as_sensor() {
+    for (n, command) in ["library.recheckPreviewOnly", "photo.reload"].into_iter().enumerate() {
+        let mut x = Lib::new(&format!("promote-pre-facts-{n}"), false);
+        let dir = x.smart_dir();
+        let legacy = old_path(&dir, &x.photo(), true);
+        let bytes = write_pre_facts_proxy(&legacy, Some(2));
+        let params = json!({"ids": [x.id.0], "all": true});
+
+        // A sensor read that fails leaves the photo preview-only, so the old file is never adopted.
+        let loader = x.s.media.file_loader.replace(Arc::new(|_, _, _| Err("sensor read interrupted".into())));
+        let refused = x.s.execute(command, &params).unwrap();
+        assert!(refused.to_string().contains("sensor read interrupted"), "{refused}");
+        assert!(x.photo().preview_only.is_some());
+        x.s.media.file_loader = loader;
+
+        x.s.execute(command, &params).unwrap();
+        let promoted = x.photo();
+        assert!(promoted.develops_raw());
+        assert!(crate::smart::sharded_file_path(&dir, &promoted).exists(), "a verified sensor proxy replaces the ambiguous file");
+        std::fs::remove_file(&x.file).unwrap();
+        assert!(x.status());
+        let source = x.offline_source().unwrap();
+        assert!(source.from_proxy && source.info.unwrap().raw, "the stored sensor facts, not the catalog's, describe the pixels");
+        assert_eq!(std::fs::read(&legacy).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn promotion_builds_nothing_without_a_pre_facts_proxy() {
+    for command in ["library.recheckPreviewOnly", "photo.reload"] {
+        let mut x = Lib::new(&format!("promote-nothing-{command}"), false);
+        let dir = x.smart_dir();
+        x.s.execute(command, &json!({"ids": [x.id.0], "all": true})).unwrap();
+        let promoted = x.photo();
+        assert!(promoted.develops_raw());
+        assert!(!crate::smart::sharded_file_path(&dir, &promoted).exists());
+    }
+}
+
+#[test]
 fn identical_relative_white_balance_does_not_share_rendered_previews() {
     let mut x = Lib::new("render-key", true);
     let mut p = (*x.photo()).clone();

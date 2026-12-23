@@ -57,6 +57,9 @@ pub struct PreviewPath {
     previous: Option<PathBuf>,
     raw: Option<bool>,
     orf: bool,
+    /// Whether a content-only proxy without decoder facts may stand in for this raw's catalog
+    /// interpretation. Off while a promotion to sensor decoding replaces such a proxy.
+    trust_pre_facts: bool,
 }
 
 impl PreviewPath {
@@ -67,7 +70,15 @@ impl PreviewPath {
             shard(dir, &format!("{:032x}.lcsp", h.0))
         });
         let orf = p.format.eq_ignore_ascii_case("ORF");
-        Self { dir: dir.to_path_buf(), current: sharded_file_path(dir, p), previous, raw, orf }
+        Self { dir: dir.to_path_buf(), current: sharded_file_path(dir, p), previous, raw, orf, trust_pre_facts: true }
+    }
+
+    /// A promotion from preview-only to sensor decoding cannot tell which pixels an old facts-less
+    /// proxy holds: this identity then reads only proxies that state their interpretation.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn without_pre_facts_proxies(mut self) -> Self {
+        self.trust_pre_facts = false;
+        self
     }
 
     /// Current and content-only legacy identities, including files retained only for recovery.
@@ -92,7 +103,7 @@ impl PreviewPath {
     }
 
     fn legacy_compatibility(&self, raw: Option<bool>) -> Compatibility {
-        if raw == Some(true) && !self.orf { Compatibility::LegacySensorRaw } else { Compatibility::strict(raw) }
+        if raw == Some(true) && !self.orf && self.trust_pre_facts { Compatibility::LegacySensorRaw } else { Compatibility::strict(raw) }
     }
 
     fn paths(&self, legacy: bool) -> Vec<PathBuf> {

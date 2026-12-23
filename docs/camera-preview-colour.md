@@ -362,7 +362,10 @@ A proxy older than the constant is brought up to date by the existing Build Smar
 Older RAW Smart Previews may have a content-only name. LightCraft can still use them when their stored decoder
 facts agree with the catalog, except that a sensor ORF also needs the current decoder identity. For content-only
 previews made before version 3 of the Smart Preview format, LightCraft uses the catalog in place of missing
-decoder facts only for non-ORF RAW photos recorded as sensor-derived. For an unusable preview,
+decoder facts only for non-ORF RAW photos recorded as sensor-derived. Such a file cannot show whether it holds
+sensor pixels or the embedded preview's, so when Reload from Disk or Recheck Preview-Only Raws promotes a
+preview-only photo with such a file to sensor decoding, a verified sensor Smart Preview is built from the original first. The
+promotion waits (and the photo stays as it is) if that build fails. For an unusable preview,
 reconnect the original and choose **Build Smart Previews**. When the original is offline,
 the opening scan leaves the file in place and finishes so it need not scan the whole library on each open.
 

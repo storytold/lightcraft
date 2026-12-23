@@ -1294,23 +1294,30 @@ fn smart_run(
     Ok(smart_jobs(dir, discard, jobs, state, None))
 }
 
-/// A recheck must keep an existing offline edit usable as it switches from JPEG to sensor
-/// pixels. Capture only file references here. All file checks and decoding run on the worker.
+/// A promotion from preview-only to sensor decoding must not leave an offline edit on pixels of
+/// the wrong interpretation. An ORF keeps its offline edit usable by a replacement sensor proxy
+/// (`with_orf`; a Reload leaves ORFs as they are). For another RAW, a content-only proxy without
+/// decoder facts could hold the embedded preview's pixels, which the catalog's new sensor
+/// interpretation would otherwise adopt: a verified sensor proxy replaces it first. A failed
+/// replacement defers the promotion. Capture only file references here. All file checks and
+/// decoding run on the worker.
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn orf_upgrade(
+pub(super) fn promotion_upgrade(
     s: &mut Session,
     id: lightcraft_catalog::PhotoId,
+    with_orf: bool,
 ) -> Option<impl FnOnce(&crate::media::ProbeInfo) -> std::result::Result<(), String> + Send + use<>> {
     let dir = s.media.smart_dir.clone()?;
     let custom = s.smart_previews_dir.is_some();
     let photo = s.catalog.photo(id)?.clone();
-    if photo.preview_only.is_none() || !photo.format.eq_ignore_ascii_case("ORF") {
+    let orf = photo.format.eq_ignore_ascii_case("ORF");
+    if photo.preview_only.is_none() || (orf && !with_orf) {
         return None;
     }
     let source = s.media.origin_ref_of(&photo, crate::media::SourceLevel::Preview.max_edge());
     let availability = s.media.smart_availability.clone();
     Some(move |info: &crate::media::ProbeInfo| {
-        if info.preview_only.is_some() || !info.format.eq_ignore_ascii_case("ORF") || info.kind != lightcraft_catalog::MediaKind::Raw {
+        if info.preview_only.is_some() || info.format.eq_ignore_ascii_case("ORF") != orf || info.kind != lightcraft_catalog::MediaKind::Raw {
             return Ok(());
         }
         // A missing custom folder can be a disconnected drive, not proof
@@ -1318,12 +1325,15 @@ pub(super) fn orf_upgrade(
         if custom && std::fs::read_dir(&dir).is_err() {
             return Err("Reconnect the Smart Previews folder and recheck the photo.".into());
         }
-        let previous = crate::smart::PreviewPath::new(&dir, &photo);
         let mut sensor = (*photo).clone();
         sensor.preview_only = None;
         sensor.content_hash.clone_from(&info.content_hash);
         sensor.file_size = info.file_size;
-        let path = crate::smart::PreviewPath::new(&dir, &sensor);
+        // The ORF's usable preview proxy is migrated. For another RAW, whatever the sensor identity
+        // would read offline today is checked; an old facts-less file is then rebuilt, not trusted.
+        let before: &lightcraft_catalog::Photo = if orf { &photo } else { &sensor };
+        let previous = crate::smart::PreviewPath::new(&dir, before);
+        let path = crate::smart::PreviewPath::new(&dir, &sensor).without_pre_facts_proxies();
         let job = SmartJob { refresh_only: false, id, path, source: Some(source), ages: Ages::of(&sensor), availability };
         let counts = smart_jobs(&dir, None, vec![job], None, Some((&previous, info)));
         counts.failed.into_iter().next().map_or(Ok(()), |(_, reason)| Err(reason))

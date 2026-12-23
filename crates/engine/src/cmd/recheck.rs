@@ -87,7 +87,8 @@ pub struct Checked {
 /// Prepare the recheck worker without touching the file system, including for unavailable preview drives.
 pub fn probe_job(s: &mut Session, fp: FileProbe, stale: Vec<Stale>) -> impl FnOnce() -> Checked + Send + use<> {
     #[cfg(not(target_arch = "wasm32"))]
-    let upgrades: Vec<_> = stale.iter().enumerate().filter_map(|(i, item)| super::previews::orf_upgrade(s, item.id).map(|job| (i, job))).collect();
+    let upgrades: Vec<_> =
+        stale.iter().enumerate().filter_map(|(i, item)| super::previews::promotion_upgrade(s, item.id, true).map(|job| (i, job))).collect();
     #[cfg(target_arch = "wasm32")]
     let _ = s;
     move || {

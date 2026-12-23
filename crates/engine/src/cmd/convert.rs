@@ -1089,7 +1089,9 @@ fn reload(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(r::Reloaded::default().to_json());
     }
     let probe = r::file_probe(s).ok_or_else(|| bad("photo.reload", "this session has no file access"))?;
-    let results = r::probe(Some(&probe), &items, &std::sync::atomic::AtomicBool::new(false), &|_| {});
+    let upgrade = r::upgrade_job(s, &items);
+    let mut results = r::probe(Some(&probe), &items, &std::sync::atomic::AtomicBool::new(false), &|_| {});
+    upgrade(&mut results);
     Ok(r::apply(s, items, results)?.to_json())
 }
 
