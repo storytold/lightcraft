@@ -2102,7 +2102,8 @@ impl StartState {
 /// The photo a catalogue row of library photo `stored` starts from: what an earlier row of this import staged for it
 /// (`planned`), else the stored photo. A later row with an edit of its own (settings or a packet) is the whole edit, as
 /// it would be alone, so its develop state (and what it kept, `kept`) starts from the stored photo's, not on top of the
-/// earlier row's settings, crop or spots; its metadata still composes with the earlier row's (#6298).
+/// earlier row's settings, crop or spots; its metadata still composes with the earlier row's (#6298). A packet with
+/// no develop values (only a caption, say) is no edit of its own.
 fn library_row_start(
     planned: &HashMap<PhotoId, Photo>,
     stored: &Photo,
@@ -2112,7 +2113,9 @@ fn library_row_start(
 ) -> Photo {
     let Some(staged) = planned.get(&stored.id) else { return stored.clone() };
     let mut p = staged.clone();
-    if !src.untouched && !(src.settings.is_empty() && src.xmp.is_empty()) {
+    let packet_edit =
+        || !src.xmp.is_empty() && crate::sidecar::parse_sidecar(&src.xmp, crate::crs::Target::for_photo(stored)).is_ok_and(|sc| sc.develop.is_some());
+    if !src.untouched && (!src.settings.is_empty() || packet_edit()) {
         StartState::of(stored, files.kept_own_profile_photos.contains(&stored.id.0)).restore(&mut p, kept);
     }
     p

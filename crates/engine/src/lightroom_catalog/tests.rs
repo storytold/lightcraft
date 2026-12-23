@@ -3984,6 +3984,37 @@ fn a_later_edited_catalog_row_replaces_the_earlier_rows_settings() {
     assert_eq!(keywords, vec!["first-row-keyword".to_string()], "the first row's keywords stay");
 }
 
+/// A later row of the same library photo whose packet carries only metadata (a caption, no develop values) is no edit
+/// of its own: the photo keeps the earlier row's settings, and gets the later row's caption.
+#[test]
+fn a_later_catalog_row_with_only_metadata_in_its_packet_keeps_the_earlier_rows_settings() {
+    let mut s = crate::Session::new();
+    let id = library_photo(&mut s, "/missing/test.ARW", |p| {
+        p.format = "ARW".into();
+        p.kind = lightcraft_catalog::MediaKind::Raw;
+    });
+    let mut data = sample();
+    data.photos.retain(|p| number(&p.image, "masterImage") == 0);
+    data.members.retain(|m| number(m, "image") != 2);
+    data.photos[0].settings = String::new();
+    data.photos[0].caption = String::new();
+    data.photos[0].xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="-0.75"/>
+</rdf:RDF></x:xmpmeta>"#
+        .into();
+    let mut twin = data.photos[0].clone();
+    (twin.source_id, twin.uuid) = (9011, "a-twin-with-a-caption".into());
+    twin.xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:description><rdf:Alt><rdf:li xml:lang="x-default">a caption from the packet</rdf:li></rdf:Alt></dc:description></rdf:Description>
+</rdf:RDF></x:xmpmeta>"#
+        .into();
+    data.photos.push(twin);
+    let r = apply(&mut s, data, true).unwrap();
+    let p = s.catalog.photo(id).unwrap_or_else(|| panic!("{r}"));
+    assert!(p.develop.light.exposure < 0.0, "the first row's exposure stays: {}", p.develop.light.exposure);
+    assert_eq!(p.meta.caption, "a caption from the packet", "the second row's caption is read");
+}
+
 /// Every before/after comparison of a repeated catalogue row is with the photo as the earlier row staged it. Here the
 /// first row carries a partial packet from the other app (only an exposure value), which records the profile at that
 /// read; the second row of the same file carries our own full sidecar packet, which reads none. Before, the second
