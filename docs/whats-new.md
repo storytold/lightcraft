@@ -5,6 +5,7 @@
 ### Misspelled print colour settings are refused
 - `print.set` and imported print templates now refuse an unknown name inside `job.color`, such as `sixteenbit` for
   `sixteenBit`, as they already did in every other section. Before, it was ignored and the command reported success.
+  Names inside `job.color.profile` are still not checked.
 
 ### The Keyword List follows a keyword renamed in the sidebar
 - Renaming a keyword from the left panel's Keywords section (right-click → **Rename Keyword…**) left the Keyword
