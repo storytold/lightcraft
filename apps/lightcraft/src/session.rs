@@ -259,6 +259,7 @@ pub(crate) fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::
                 .map(|p| p.to_string_lossy().to_string())
         })),
         // atomic (temp file + sync + rename): a failed write never leaves a truncated file
+        publish_new: lightcraft_engine::export::Disk::native().publish_new,
         write_shared: Some(std::sync::Arc::new(lightcraft_engine::export::write_file)),
         write: Some(Box::new(lightcraft_engine::export::write_file)),
         write_new: Some(Box::new(lightcraft_engine::export::write_file_new)),

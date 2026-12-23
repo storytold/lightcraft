@@ -256,18 +256,22 @@ pub(crate) fn mired_to_kelvin(r: f64) -> f64 {
 fn curve(props: &Props, k: &str) -> Option<Value> {
     let items = props.get(k)?;
     let mut pts = Vec::new();
+    let mut points = Vec::new();
     for it in items {
         let (x, y) = it.split_once(',')?;
         // (`parse` reads "NaN" and "inf" too: a curve with such a point is not a curve)
         let (x, y) = (parse_num(x)?, parse_num(y)?);
-        pts.push(json!({"x": (x / 255.0).clamp(0.0, 1.0), "y": (y / 255.0).clamp(0.0, 1.0)}));
+        let (x, y) = ((x / 255.0).clamp(0.0, 1.0), (y / 255.0).clamp(0.0, 1.0));
+        pts.push(json!({"x": x, "y": y}));
+        points.push(lightcraft_geom::Point::new(x, y));
     }
     if pts.len() < 2 {
         return None;
     }
     note(k);
-    // A straight 0,0 → 255,255 line is the identity: store it as "no curve".
-    let identity = pts.len() == 2 && items.iter().all(|it| it.split(',').map(|v| v.trim()).collect::<Vec<_>>().windows(2).all(|w| w[0] == w[1]));
+    // A curve the render takes as the identity is stored as "no curve": a straight 0,0 → 255,255 line, in either
+    // order. One that stops short of a corner holds flat past its ends, so it is a curve.
+    let identity = lightcraft_develop::ToneCurve::point_curve_is_identity(&points);
     Some(if identity { json!([]) } else { Value::Array(pts) })
 }
 
