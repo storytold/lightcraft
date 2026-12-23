@@ -682,8 +682,8 @@ fn a_preset_that_turns_the_photo_turns_the_corrections_the_photo_keeps() {
     assert!((spot.x - 0.3).abs() < 1e-9 && (spot.y - 0.8).abs() < 1e-9, "{spot:?}");
 }
 
-/// A preset's spots, red eyes and Lens Blur shape, area and strokes replace the photo's from half amount up, its masks
-/// never do.
+/// A preset's spots, red eyes and Lens Blur area replace the photo's from half amount up, its masks never do; its Lens
+/// Blur shape and strokes come with its orientation at every amount (below half, from the import state).
 #[test]
 fn a_preset_supplies_what_replaces_the_photos_own_from_half_amount_up() {
     let preset = lightcraft_develop::Preset {
@@ -699,11 +699,38 @@ fn a_preset_supplies_what_replaces_the_photos_own_from_half_amount_up() {
         [s.masks, s.spots, s.red_eye, s.area, s.shape, s.focus_strokes, s.blur_strokes]
     };
     for amount in [0.0, 0.3, 0.49, f64::NAN] {
-        assert_eq!(flags(amount), [false; 7], "{amount}");
+        assert_eq!(flags(amount), [false, false, false, false, true, true, true], "{amount}");
     }
     for amount in [0.5, 1.0, 1.5] {
         assert_eq!(flags(amount), [false, true, true, true, true, true, true], "{amount}");
     }
+}
+
+/// Below half amount a preset that names the orientation and the Lens Blur shape takes both from the photo's import
+/// state: a Wide shape the photo has again after a turn is not turned a second time.
+#[test]
+fn a_preset_below_half_amount_takes_the_import_states_lens_blur_shape_as_it_is() {
+    use lightcraft_develop::FocusShape;
+    let (mut s, a, _) = a_turned_photo_and_one_with_the_same_corrections();
+    let turned = (*s.develop_of(a).unwrap()).clone();
+    let mut import = DevelopSettings { orientation: turned.orientation.rotated(false), ..Default::default() };
+    import.lens_blur.shape = FocusShape::Wide;
+    let mut photo = (**s.catalog.photo(a).unwrap()).clone();
+    photo.develop = std::sync::Arc::new(DevelopSettings { orientation: turned.orientation, ..import.clone() });
+    photo.import_look = Some(std::sync::Arc::new(import.clone()));
+    s.catalog.apply(lightcraft_catalog::Op::RemovePhoto { id: a }).unwrap();
+    s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    s.presets.push(lightcraft_develop::Preset {
+        id: "user.shape".into(),
+        name: "Shape".into(),
+        group: "User".into(),
+        settings: json!({"orientation": turned.orientation, "lens_blur": {"shape": "tall"}}),
+        favorite: false,
+        builtin: false,
+    });
+    s.execute("preset.apply", &json!({"id": "user.shape", "ids": [a.0], "amount": 30})).unwrap();
+    let d = s.develop_of(a).unwrap();
+    assert_eq!((d.orientation, d.lens_blur.shape), (import.orientation, FocusShape::Wide));
 }
 
 /// Auto Sync sends the active photo's masks as they were before they turned with it: one edit that
