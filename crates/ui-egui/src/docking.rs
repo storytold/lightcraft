@@ -105,15 +105,39 @@ pub fn encode_prefs(ui: &crate::UiState) -> serde_json::Result<Vec<u8>> {
         return serde_json::to_vec_pretty(ui);
     }
 
-    let mut fallback = docked(crate::state::LEFT_WIDTH.clamp(ui.left_width), crate::state::RIGHT_WIDTH.clamp(ui.right_width));
-    let close = [Panel::Library, Panel::Tools, Panel::Presets].into_iter().filter(|panel| !workspace.layout().contains(panel)).map(Action::close);
-    apply_all(&mut fallback, close.collect()).map_err(<serde_json::Error as serde::ser::Error>::custom)?;
-    fallback.locked = workspace.locked;
+    let fallback = Workspace {
+        model: DockModel::from_parts(
+            layout_without_scopes(workspace.layout())?,
+            locations_without_scopes(workspace.hidden()),
+            locations_without_scopes(workspace.floated()),
+        ),
+        saved: workspace.saved.as_ref().map(layout_without_scopes).transpose()?,
+        locked: workspace.locked,
+    };
 
     let mut settings = serde_json::to_value(ui)?;
     settings["docking"] = serde_json::to_value(fallback)?;
     settings["scopedDocking"] = scoped;
     serde_json::to_vec_pretty(&settings)
+}
+
+fn layout_without_scopes(layout: &Layout<Panel>) -> serde_json::Result<Layout<Panel>> {
+    let actions = Scope::ALL.into_iter().map(Panel::of_scope).filter(|panel| layout.contains(panel)).map(Action::close);
+    let mut fallback = layout.clone();
+    fallback.apply_all(actions, permissions).map_err(<serde_json::Error as serde::ser::Error>::custom)?;
+    Ok(fallback)
+}
+
+fn locations_without_scopes(locations: &[(Panel, Location<Panel>)]) -> Vec<(Panel, Location<Panel>)> {
+    locations
+        .iter()
+        .filter(|(panel, location)| {
+            panel.scope().is_none()
+                && location.anchor.iter().chain(&location.sibling).chain(&location.closed_with).all(|panel| panel.scope().is_none())
+                && !matches!(location.placement, DockPlacement::Tab { before: Some(panel), .. } if panel.scope().is_some())
+        })
+        .cloned()
+        .collect()
 }
 
 // Scan the workspace's wire representation so references in recorded locations count too.
@@ -494,14 +518,18 @@ fn default_float(app: &crate::LightcraftApp, layout: &Layout<Panel>, fellow: Pan
 }
 
 /// Resolve the hidden fellow's old location before replacing the record it depends on.
-fn preserve_scope_place(workspace: &mut Workspace, panel: Panel, fellow: Panel, destination: ScopePlace) -> Result<(), String> {
-    let Some(index) = workspace.hidden().iter().position(|(hidden, location)| *hidden == fellow && location.anchor == Some(panel)) else {
+fn preserve_scope_place(workspace: &mut Workspace, panel: Panel, destination: Option<ScopePlace>) -> Result<(), String> {
+    let Some(index) =
+        workspace.hidden().iter().position(|(hidden, location)| *hidden != panel && hidden.scope().is_some() && location.anchor == Some(panel))
+    else {
         return Ok(());
     };
+    let fellow = workspace.hidden()[index].0;
     let mut trial = workspace.clone();
+    // Only the requested action is subject to the workspace lock.
+    trial.locked = false;
     set_visible(&mut trial, fellow, true)?;
-    let place = scope_place_in(trial.layout(), fellow);
-    if place == destination && matches!(place, ScopePlace::Below | ScopePlace::Column) {
+    if destination.is_some_and(|place| matches!(place, ScopePlace::Below | ScopePlace::Column) && scope_place_in(trial.layout(), fellow) == place) {
         return Ok(());
     }
     // Reopening a whole group can also restore the moving panel. Capture the fellow on its own.
@@ -529,7 +557,7 @@ pub(crate) fn place_scope(app: &mut crate::LightcraftApp, scope: Scope, place: S
     if workspace.layout().contains(&panel) {
         apply(&mut workspace, Action::close(panel))?;
     }
-    preserve_scope_place(&mut workspace, panel, fellow, place)?;
+    preserve_scope_place(&mut workspace, panel, Some(place))?;
     workspace.model.forget_hidden(|hidden| *hidden == panel);
     let location = match place {
         ScopePlace::Histogram => None,
@@ -722,6 +750,25 @@ impl DockOperation {
     }
 }
 
+/// Moves a single scope without taking a hidden scope's reopening location with it.
+fn apply_dock_action(workspace: &mut Workspace, action: Action<Panel>) -> Result<(), String> {
+    let panel = match &action {
+        Action::Move { panel, .. } | Action::MovePanel { panel, .. } | Action::Float { panel, .. } | Action::Restore { panel, .. }
+            if panel.scope().is_some() =>
+        {
+            *panel
+        }
+        _ => return apply(workspace, action),
+    };
+    let mut next = workspace.clone();
+    preserve_scope_place(&mut next, panel, None)?;
+    apply(&mut next, action)?;
+    if next.layout() != workspace.layout() {
+        *workspace = next;
+    }
+    Ok(())
+}
+
 /// Applies one `ui.dock` command, returning the panel it selected for the window to show.
 fn run(workspace: &mut Workspace, params: &Value) -> Result<Option<Panel>, String> {
     validate(workspace)?;
@@ -752,9 +799,14 @@ fn run(workspace: &mut Workspace, params: &Value) -> Result<Option<Panel>, Strin
             .filter(|panel| panel.scope().is_some() && !workspace.layout().contains(panel));
             if let Some(panel) = closed {
                 let mut next = workspace.clone();
+                let hidden_fellow = workspace.hidden().iter().find(|(hidden, _)| *hidden != panel && hidden.scope().is_some());
                 set_visible(&mut next, panel, true)?;
+                // A closed group can reopen together. Only the requested scope is being moved.
+                if let Some(&(fellow, _)) = hidden_fellow {
+                    set_visible(&mut next, fellow, false)?;
+                }
                 let action = operation.action(next.layout())?;
-                apply(&mut next, action)?;
+                apply_dock_action(&mut next, action)?;
                 *workspace = next;
                 return Ok(None);
             }
@@ -765,7 +817,7 @@ fn run(workspace: &mut Workspace, params: &Value) -> Result<Option<Panel>, Strin
         Action::Activate { panel, .. } | Action::Reveal { panel, .. } | Action::Open { panel, .. } | Action::OpenAt { panel, .. } => Some(*panel),
         _ => None,
     };
-    apply(workspace, action)?;
+    apply_dock_action(workspace, action)?;
     Ok(selected)
 }
 
@@ -1744,12 +1796,21 @@ mod tests {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct LegacyPrefs {
-            docking: craft::behavior::dock::Workspace<LegacyPanel>,
+            docking: LegacyWorkspace,
             thumb_size: f32,
+        }
+        #[derive(Deserialize)]
+        struct LegacyWorkspace {
+            #[serde(flatten)]
+            model: craft::behavior::dock::Workspace<LegacyPanel>,
+            saved: Option<Layout<LegacyPanel>>,
+            locked: bool,
         }
 
         let mut ordinary = default_workspace();
         set_visible(&mut ordinary, Panel::Presets, false).unwrap();
+        let library_rect = rect4([24.0, 56.0, 430.0, 510.0]);
+        apply(&mut ordinary, Action::float(Panel::Library, library_rect)).unwrap();
         let mut ui = crate::UiState { docking: Some(ordinary.clone()), thumb_size: 210.0, presets: false, ..Default::default() };
         assert_eq!(encode_prefs(&ui).unwrap(), serde_json::to_vec_pretty(&ui).unwrap());
 
@@ -1765,19 +1826,29 @@ mod tests {
         let mut anchored = ordinary;
         anchored.replace_hidden(vec![(Panel::Presets, Location::new(Some(Panel::Vectorscope), DockPlacement::column(true)))]);
 
-        for mut workspace in [docked, floating, hidden, saved, anchored] {
+        for (mut workspace, keeps_hidden) in [(docked, true), (floating, true), (hidden, true), (saved, true), (anchored, false)] {
             workspace.locked = true;
             validate(&workspace).unwrap();
             ui.docking = Some(workspace.clone());
             let bytes = encode_prefs(&ui).unwrap();
             let legacy: LegacyPrefs = serde_json::from_slice(&bytes).unwrap();
-            legacy.docking.validate().unwrap();
-            assert!(legacy.docking.layout().contains(&LegacyPanel::Canvas));
-            assert!(!legacy.docking.layout().contains(&LegacyPanel::Presets));
+            let model = &legacy.docking.model;
+            model.validate().unwrap();
+            assert!(model.layout().contains(&LegacyPanel::Canvas));
+            assert!(!model.layout().contains(&LegacyPanel::Presets));
+            assert_eq!(model.hidden().iter().any(|(panel, _)| *panel == LegacyPanel::Presets), keeps_hidden);
+            let library = model.layout().floating.iter().find(|window| window.contains(&LegacyPanel::Library)).unwrap();
+            assert_eq!(library.rect, library_rect);
+            assert!(model.floated().iter().any(|(panel, _)| *panel == LegacyPanel::Library));
+            assert_eq!(legacy.docking.saved.is_some(), workspace.saved.is_some());
+            if let Some(saved) = &legacy.docking.saved {
+                saved.validate().unwrap();
+                assert!(saved.floating.iter().any(|window| window.contains(&LegacyPanel::Library) && window.rect == library_rect));
+            }
+            assert!(legacy.docking.locked);
             assert_eq!(legacy.thumb_size, ui.thumb_size);
 
             let mut prefs: Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(prefs["docking"]["locked"], json!(true));
             assert_eq!(prefs["scopedDocking"], serde_json::to_value(&workspace).unwrap());
 
             assert!(!drop_outdated(prefs.as_object_mut().unwrap()));

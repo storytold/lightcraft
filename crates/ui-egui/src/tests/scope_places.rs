@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use craft::behavior::dock::DockEdge;
+use craft::behavior::dock::{Action, DockEdge, DockPlacement};
 use serde_json::{Value, json};
 
 use crate::docking::Panel;
@@ -152,6 +152,36 @@ fn a_closed_scope_keeps_its_place_when_its_anchor_moves() {
         assert!(!docked(&h, Panel::Waveform), "moving its anchor leaves the scope closed");
         let reopened = done(&mut h, "view.waveform", json!({"show": true}));
         assert_eq!(reopened["place"], original, "the reopened scope's place");
+        assert!(docked(&h, Panel::Waveform));
+    }
+}
+
+#[test]
+fn dock_commands_keep_a_hidden_scope_in_its_column_when_its_fellow_moves() {
+    let rect = [200, 150, 340, 280];
+    let float = json!({"operation": "float", "panel": "vectorscope", "rect": rect});
+    let move_to_tools = json!({"operation": "move", "panel": "vectorscope", "target": "tools", "zone": "below"});
+    let raw_float = Action::float(Panel::Vectorscope, egui::Rect::from_min_size(egui::pos2(200.0, 150.0), egui::vec2(340.0, 280.0)));
+    let raw_move = Action::move_beside(Panel::Vectorscope, Panel::Tools, DockPlacement::group(true, None));
+    for (params, destination, closed) in [
+        (float.clone(), "floating", false),
+        (float, "floating", true),
+        (move_to_tools.clone(), "docked", false),
+        (move_to_tools, "docked", true),
+        (json!({"action": raw_float}), "floating", false),
+        (json!({"action": raw_move}), "docked", false),
+    ] {
+        let mut h = edit_panel();
+        place(&mut h, "vectorscope", "column");
+        place(&mut h, "waveform", "column");
+        if closed {
+            done(&mut h, "ui.dock", json!({"operation": "close", "panel": "vectorscope"}));
+        }
+        done(&mut h, "ui.dock", json!({"operation": "close", "panel": "waveform"}));
+        done(&mut h, "ui.dock", params.clone());
+        assert!(!docked(&h, Panel::Waveform), "{params} reopened the waveform");
+        assert_eq!(done(&mut h, "view.vectorscope", json!({"show": true}))["place"], destination, "{params}");
+        assert_eq!(done(&mut h, "view.waveform", json!({"show": true}))["place"], "column", "{params}");
         assert!(docked(&h, Panel::Waveform));
     }
 }
