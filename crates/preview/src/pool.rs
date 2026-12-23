@@ -222,10 +222,11 @@ impl<S: Copy + Eq + Hash + Send + 'static, R: Send + 'static> JobPool<S, R> {
         }
     }
 
-    /// Queue `job` for `slot`, replacing a queued (not yet running) job for the same slot.
-    pub fn submit(&mut self, slot: S, key: u64, priority: u32, job: Job<R>) {
+    /// Queue `job` for `slot`, replacing a queued (not yet running) job for the same slot. Returns
+    /// whether it replaced one: a job for the slot that is not replaced has started (or ended).
+    pub fn submit(&mut self, slot: S, key: u64, priority: u32, job: Job<R>) -> bool {
         if self.stopped {
-            return; // nothing runs it any more
+            return false; // nothing runs it any more
         }
         self.start();
         self.seq += 1;
@@ -247,7 +248,9 @@ impl<S: Copy + Eq + Hash + Send + 'static, R: Send + 'static> JobPool<S, R> {
         if ready {
             cv.notify_one();
         }
+        let did = replaced.is_some();
         drop(replaced);
+        did
     }
 
     /// Change queued jobs' priorities: `f(slot, priority)` returns the new priority, or `None` to
