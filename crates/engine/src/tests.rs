@@ -93,6 +93,7 @@ mod vectorscope;
 mod view_follow;
 mod view_reconcile;
 mod waveform;
+mod wb_selector;
 pub(super) mod xmp;
 
 pub(crate) struct TestDir(std::path::PathBuf);
