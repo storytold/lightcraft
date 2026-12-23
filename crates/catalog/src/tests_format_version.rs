@@ -651,6 +651,55 @@ fn a_bokeh_shape_is_protected_while_the_library_is_in_its_old_format() {
     assert_eq!(reopened.photo(id).unwrap().develop.lens_blur.bokeh, Bokeh::CatEye);
 }
 
+#[test]
+fn a_bokeh_shape_beside_older_protected_fields_is_refused_by_format_27() {
+    use lightcraft_develop::Bokeh;
+    let files = MemStore::new();
+    let (base, old_log, _) = legacy_parts();
+    // below every format that has a journal tag, so each check matches
+    let old_snap = format!("{{\"format\":\"lightcraft-catalog\",\"version\":14,\"seq\":2,\"catalog\":{}}}\n", base.to_snapshot());
+    files.set(SNAPSHOT, old_snap.into_bytes());
+    files.set(LOG, old_log.into_bytes());
+    let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, mut catalog, _) = Journal::open(Box::new(store)).unwrap();
+    let id = catalog.photos().next().unwrap().id;
+    let mut settings = DevelopSettings::default();
+    settings.lens_blur.bokeh = Bokeh::Ring;
+    let shaped = Arc::new(settings.clone());
+    settings.enhance.denoise_model = Some(DenoiseModelPin { id: "custom".into(), version: "2".into(), sha256: None });
+    let pinned = Arc::new(settings);
+    let step = |settings, start| Op::PushHistory { id, step: HistoryStep { label: IMPORT_STEP.into(), settings, start } };
+    let album = Album { photo_order: vec![id], photos: vec![id], ..Album::new(catalog.alloc_album_id(), "Ordered") };
+    let set = |settings| Op::SetDevelop { id, settings, label: "Bokeh".into(), edited: None };
+    let ops = [
+        Op::Batch { ops: vec![set(shaped.clone()), step(shaped.clone(), true)] },
+        Op::Batch { ops: vec![set(shaped), Op::AddAlbum { album }] },
+        set(pinned),
+    ];
+    for op in &ops {
+        catalog.apply(op.clone()).unwrap();
+    }
+    journal.append(&ops).unwrap();
+    let log = String::from_utf8(files.get(LOG).unwrap()).unwrap();
+    // what a format-27 build knows: a plain op, or one of the older tags around one
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "op", rename_all = "camelCase")]
+    enum Format27 {
+        PinnedDenoise { change: Op },
+        StartStep { change: Op },
+        PinnedAlbumOrder { change: Op },
+    }
+    let lines: Vec<&str> = log.lines().collect();
+    for (line, op) in lines[lines.len() - ops.len()..].iter().zip(&ops) {
+        assert_eq!(journal::decode_record(line).map(|(_, op)| op), Some(op.clone()));
+        let body = line.split_once(",\"op\":").unwrap().1.strip_suffix('}').unwrap();
+        assert!(serde_json::from_str::<Op>(body).is_err(), "{body}");
+        let format27 = serde_json::from_str(body)
+            .map(|(Format27::PinnedDenoise { change } | Format27::StartStep { change } | Format27::PinnedAlbumOrder { change })| change);
+        assert!(format27.is_err(), "a format-27 build refuses it: {body}");
+    }
+}
+
 /// Both automatic and hand-picked profiles used five gain coefficients before v20. A library whose upgrade
 /// is deferred must not journal measured attenuation, which an older reader would refuse the whole library for;
 /// it is journaled once a snapshot has upgraded the library.

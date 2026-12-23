@@ -133,7 +133,8 @@
 //!   album with a Custom Order (`Op::AddAlbum`, alone or in a batch) uses a tag that every build
 //!   before format 26 refuses. Develop settings with a Lens Blur bokeh shape other than Circle (in a
 //!   photo, its versions, history or import look, alone or in a batch) use a tag that every build before
-//!   format 28 refuses. Otherwise they would accept the op and silently drop the new field.
+//!   format 28 refuses. Otherwise they would accept the op and silently drop the new field. An op that
+//!   holds more than one of these takes the tag of the newest format among them.
 //! - **A newer format is refused, untouched**: a snapshot whose `version` is above [`VERSION`],
 //!   or a log record whose CRC matches (so it is exactly what was written) but whose op doesn't
 //!   parse, fails [`Journal::open`] with [`CatalogError::Newer`] before any file is modified — it
@@ -1279,14 +1280,16 @@ impl Journal {
         let mut seq = self.seq;
         for op in ops {
             seq = seq.checked_add(1).ok_or_else(|| CatalogError::Corrupt(format!("{LOG}: op counter overflow")))?;
-            let line = if self.behind.is_some_and(|version| version < ALBUM_ORDER_FORMAT_VERSION) && has_album_order(op) {
+            // newest format first: an op can hold several of these, and its one tag must be refused by every build
+            // that would drop any of them
+            let line = if self.behind.is_some_and(|version| version < BOKEH_FORMAT_VERSION) && has_bokeh_shape(op) {
+                record(seq, serde_json::to_string(&ProtectedOp::BokehShape { change: op }).unwrap_or_default())
+            } else if self.behind.is_some_and(|version| version < ALBUM_ORDER_FORMAT_VERSION) && has_album_order(op) {
                 record(seq, serde_json::to_string(&ProtectedOp::PinnedAlbumOrder { change: op }).unwrap_or_default())
             } else if self.behind.is_some_and(|version| version < START_STEP_FORMAT_VERSION) && has_start_step(op) {
                 record(seq, serde_json::to_string(&ProtectedOp::StartStep { change: op }).unwrap_or_default())
             } else if self.behind.is_some_and(|version| version < DENOISER_FORMAT_VERSION) && has_denoiser_pin(op) {
                 record(seq, serde_json::to_string(&ProtectedOp::PinnedDenoise { change: op }).unwrap_or_default())
-            } else if self.behind.is_some_and(|version| version < BOKEH_FORMAT_VERSION) && has_bokeh_shape(op) {
-                record(seq, serde_json::to_string(&ProtectedOp::BokehShape { change: op }).unwrap_or_default())
             } else {
                 encode_record(seq, op)
             };
