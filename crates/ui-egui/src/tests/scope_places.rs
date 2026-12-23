@@ -368,7 +368,10 @@ fn opening_or_activating_a_scope_selects_its_tab_in_a_narrow_window() {
     assert_eq!(r["ok"], true, "{r}");
     settled(&mut h);
     let refusal = h.app.run("view.waveform", json!({"show": true, "selectArea": true})).unwrap_err();
-    assert!(refusal.contains("view.scopeFront"), "{refusal}");
+    assert!(refusal.contains("view.scopeFront") && refusal.contains("not showing"), "{refusal}");
+    // a setting alone leaves the other scope off, while the Waveform's panel is still behind a tab
+    let refusal = h.app.run("view.vectorscope", json!({"selectArea": true, "zoom": 2})).unwrap_err();
+    assert!(refusal.contains("view.scopeFront") && refusal.contains("not showing"), "{refusal}");
 
     for operation in ["open", "activate"] {
         done(&mut h, "ui.dock", json!({"operation": operation, "panel": "waveform"}));

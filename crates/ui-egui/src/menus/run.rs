@@ -271,8 +271,11 @@ fn scope_selectable(app: &LightcraftApp, command: &str, p: &Value, scope: crate:
     let in_strip = edit
         && crate::state::Scope::ALL.iter().any(|&s| !crate::panels::scopes::placed(app, s) && if s == scope { show } else { app.ui.scopes.is_on(s) });
     if !in_dock && !in_strip {
-        if show && app.ui.docked_scope_shown(scope) {
-            return Err(format!("{command}: use `view.scopeFront` to show the scope before selecting an area"));
+        // a scope that is on (or stays on) in a dock panel that sits behind another tab, so it has nowhere to show the controls
+        if crate::state::Scope::ALL.iter().any(|&s| (s != scope || show) && app.ui.docked_scope_shown(s)) {
+            return Err(format!(
+                "{command}: the scope's panel is not showing, so `selectArea` has nowhere to go; bring it to the front with `view.scopeFront` first"
+            ));
         }
         if !edit {
             return Err(format!("{command}: `selectArea` needs the Edit panel open"));
