@@ -54,6 +54,15 @@ fn install_runtime_for_host(ctx: &egui::Context, mut shell: ShellInfo, native_me
     }
 }
 
+/// The remembered level before the current pinch or wheel movement, even if it was unset.
+#[derive(Clone, Copy)]
+pub(super) struct DetailZoomGesture {
+    photo: lightcraft_catalog::PhotoId,
+    before: Option<f32>,
+    touch_start: Option<f64>,
+    until: f64,
+}
+
 impl LightcraftApp {
     fn detail_loupe(&self) -> bool {
         (self.ui.fullscreen || self.ui.view == state::ViewMode::Detail) && self.ui.slideshow.is_none()
@@ -61,6 +70,7 @@ impl LightcraftApp {
 
     /// Apply a zoom from a magnification control or gesture.
     pub(crate) fn set_manual_zoom(&mut self, zoom: Zoom) {
+        self.detail_zoom_gesture = None;
         if self.detail_loupe()
             && let Zoom::Percent(percent) = zoom
         {
@@ -69,8 +79,34 @@ impl LightcraftApp {
         self.ui.zoom = zoom;
     }
 
+    /// Each percentage is usable immediately if the user stops here. Only reaching Fit
+    /// discards the intermediate levels of this gesture. Pan-only updates leave it alone.
+    pub(crate) fn navigate_image(&mut self, ctx: &egui::Context, factor: f32, params: Value) {
+        let previous = self.detail_zoom_gesture;
+        let last = self.last_detail_zoom;
+        if self.run("view.navigate", params).is_err() || factor == 1.0 || !self.detail_loupe() {
+            return;
+        }
+        let Some(photo) = self.session.active() else { return };
+        let (now, touch_start) = ctx.input(|i| (i.time, i.multi_touch().map(|t| t.start_time)));
+        // Native trackpads and wheels supply deltas without a touch ID. Group zoom-out
+        // updates until the loupe settles. A zoom-in starts a new level even on a quick reversal.
+        if touch_start.is_none() && factor > 1.0 {
+            return;
+        }
+        let before = previous
+            .filter(|g| g.photo == photo && g.touch_start == touch_start && (touch_start.is_some() || now < g.until))
+            .map_or(last, |g| g.before);
+        if self.ui.zoom == Zoom::Fit {
+            self.last_detail_zoom = before;
+        } else {
+            self.detail_zoom_gesture = Some(DetailZoomGesture { photo, before, touch_start, until: now + crate::region::HOLD_SECS });
+        }
+    }
+
     /// Toggle from the logical zoom state, even while the previous transition is animating.
     pub(crate) fn toggle_zoom(&mut self) {
+        self.detail_zoom_gesture = None;
         self.ui.zoom = if self.ui.zoom == Zoom::Fit {
             let recent = if self.detail_loupe() { self.last_detail_zoom } else { None };
             Zoom::Percent(self.ui.click_zoom_mode().target(recent))
@@ -118,6 +154,7 @@ impl LightcraftApp {
             session,
             ui: UiState::default(),
             last_detail_zoom: None,
+            detail_zoom_gesture: None,
             services,
             renderer: render::Renderer::default(),
             perf: Perf::default(),

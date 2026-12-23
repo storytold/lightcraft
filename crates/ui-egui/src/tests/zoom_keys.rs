@@ -113,6 +113,8 @@ fn last_used_click_restores_manual_percentages_even_when_the_photo_fits() {
     let mut h = edit_view();
     h.view.ctx.enable_accesskit();
     choose_zoom_row(&mut h, "dropdown:clickZoom", "Last Used");
+    assert!(h.app.run("view.clickZoom", json!({"ratio": 2.001})).is_err());
+    assert_eq!(h.request("ui.set", json!({"clickZoom": 0}), T)["ok"], false);
     assert_eq!(h.app.run("view.clickZoom", json!({})).unwrap()["ratio"], "lastUsed");
     click_photo(&mut h);
     assert_eq!(h.app.ui.zoom, Zoom::Percent(100.0));
@@ -151,6 +153,62 @@ fn last_used_click_restores_manual_percentages_even_when_the_photo_fits() {
 }
 
 #[test]
+fn last_used_keeps_a_zoom_out_that_stops_above_fit() {
+    let mut h = edit_view();
+    h.app.run("view.clickZoom", json!({"ratio": "lastUsed"})).unwrap();
+    h.app.run("view.zoom100", json!({})).unwrap();
+    h.request("ui.hoverWidget", json!({"id": "canvas:image"}), T);
+    for factor in [0.8, 0.75] {
+        h.request("ui.zoom", json!({"factor": factor}), T);
+    }
+    let stopped = h.app.ui.zoom;
+    assert!(matches!(stopped, Zoom::Percent(p) if p < 80.0));
+    // Let this pinch finish before the next one goes in the same direction.
+    h.time += 1.0;
+    h.request("ui.zoom", json!({"factor": 0.000001}), T);
+    assert_eq!(h.app.ui.zoom, Zoom::Fit);
+    click_photo(&mut h);
+    assert_eq!(h.app.ui.zoom, stopped);
+}
+
+#[test]
+fn last_used_tracks_finger_lifts_even_when_a_touch_pinch_pauses() {
+    use egui::TouchPhase::{End, Move, Start};
+
+    let mut h = edit_view();
+    h.app.run("view.clickZoom", json!({"ratio": "lastUsed"})).unwrap();
+    h.app.run("view.zoom100", json!({})).unwrap();
+    h.request("ui.hoverWidget", json!({"id": "canvas:image"}), T);
+    let center = h.app.canvas_rect.unwrap().center();
+    let touch = |h: &mut Headless, phase, radius: f32| {
+        for (id, x) in [(1, -radius), (2, radius)] {
+            h.events.push(egui::Event::Touch {
+                device_id: egui::TouchDeviceId(1),
+                id: egui::TouchId(id),
+                phase,
+                pos: center + egui::vec2(x, 0.0),
+                force: None,
+            });
+        }
+        h.step();
+    };
+    touch(&mut h, Start, 100.0);
+    touch(&mut h, Move, 70.0);
+    touch(&mut h, End, 70.0);
+    let stopped = h.app.ui.zoom;
+    assert!(matches!(stopped, Zoom::Percent(p) if p < 100.0));
+    touch(&mut h, Start, 100.0);
+    touch(&mut h, Move, 50.0);
+    assert_ne!(h.app.ui.zoom, stopped);
+    h.time += 1.0;
+    touch(&mut h, Move, 5.0);
+    touch(&mut h, End, 5.0);
+    assert_eq!(h.app.ui.zoom, Zoom::Fit);
+    press(&mut h, "z", false, false);
+    assert_eq!(h.app.ui.zoom, stopped);
+}
+
+#[test]
 fn last_used_restores_the_pinch_level_after_pinching_back_to_fit() {
     let mut h = edit_view();
     h.app.run("view.navigate", json!({"zoom": {"percent": 50.0}})).unwrap();
@@ -159,7 +217,12 @@ fn last_used_restores_the_pinch_level_after_pinching_back_to_fit() {
     h.request("ui.zoom", json!({"factor": 1.3375}), T);
     let pinched = h.app.ui.zoom;
     assert!(matches!(pinched, Zoom::Percent(p) if p > 66.0 && p < 67.0), "{pinched:?}");
-    h.request("ui.zoom", json!({"factor": 0.000001}), T);
+    // One pinch back to Fit passes through roughly 50% and 35% on separate frames.
+    for (factor, expected) in [(0.75, 50.0), (0.7, 35.0)] {
+        h.request("ui.zoom", json!({"factor": factor}), T);
+        assert!(matches!(h.app.ui.zoom, Zoom::Percent(p) if (p - expected).abs() < 1.0), "{:?}", h.app.ui.zoom);
+    }
+    h.request("ui.zoom", json!({"factor": 0.2}), T);
     assert_eq!(h.app.ui.zoom, Zoom::Fit);
 
     // A fixed click and the frames that animate it must leave the manual percentage available.

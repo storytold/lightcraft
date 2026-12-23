@@ -454,7 +454,10 @@ fn dialog_stays_open<T>(app: &LightcraftApp, d: &crate::state::Dialog, r: &Resul
 }
 
 /// Why `ui.set` refuses the UI state `u` it was asked for, if it does.
-fn ui_set_refusal(app: &LightcraftApp, u: &crate::UiState) -> Option<String> {
+fn ui_set_refusal(app: &LightcraftApp, u: &crate::UiState, patch: &Value) -> Option<String> {
+    if patch.get("clickZoom").is_some() && !crate::state::CLICK_ZOOMS.contains(&u.click_zoom) {
+        return Some(format!("ui.set: clickZoom must be one of {:?}", crate::state::CLICK_ZOOMS));
+    }
     if !u.lab_channels.contains(&true) {
         return Some("ui.set: keep at least one Lab channel visible".to_string());
     }
@@ -619,13 +622,6 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
             };
             let mut v = serde_json::to_value(&app.ui).unwrap_or_default();
             lightcraft_develop::presets::deep_merge(&mut v, p);
-            // Older clients select a fixed ratio by sending only the numeric percentage.
-            if p.get("clickZoom").is_some()
-                && p.get("clickZoomLastUsed").is_none()
-                && let Some(fields) = v.as_object_mut()
-            {
-                fields.remove("clickZoomLastUsed");
-            }
             // a language named here is a choice: it ends the sync with the system's, unless the same request turns it on
             if p.get("language").is_some()
                 && p.get("followSystemLanguage").is_none()
@@ -635,8 +631,12 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
             }
             match serde_json::from_value::<crate::UiState>(v) {
                 Ok(mut u) => {
+                    // Older clients select a fixed ratio by sending only the numeric percentage.
+                    if p.get("clickZoom").is_some() && p.get("clickZoomLastUsed").is_none() {
+                        u.click_zoom_last_used = false;
+                    }
                     u.resolve_language();
-                    if let Some(refused) = ui_set_refusal(app, &u) {
+                    if let Some(refused) = ui_set_refusal(app, &u, p) {
                         return err(refused);
                     }
                     if let Err(error) = u.fold_legacy_scope_key(p) {

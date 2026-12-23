@@ -1231,7 +1231,7 @@ fn ui_commands_4(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
             Ok(Value::Null)
         }
         "view.zoomFit" => {
-            app.ui.zoom = Zoom::Fit;
+            app.set_manual_zoom(Zoom::Fit);
             Ok(Value::Null)
         }
         "view.zoom100" => {
@@ -1265,7 +1265,7 @@ fn ui_commands_5(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             if let Some(ratio) = p.get("ratio") {
                 if ratio.as_str() == Some("lastUsed") {
                     app.ui.click_zoom_last_used = true;
-                } else if let Some(pct) = ratio.as_f64().map(|r| (r * 100.0).round() as u32).filter(|pct| crate::state::CLICK_ZOOMS.contains(pct)) {
+                } else if let Some(pct) = crate::state::CLICK_ZOOMS.into_iter().find(|&pct| ratio.as_f64() == Some(f64::from(pct) / 100.0)) {
                     app.ui.click_zoom = pct;
                     app.ui.click_zoom_last_used = false;
                 } else {
