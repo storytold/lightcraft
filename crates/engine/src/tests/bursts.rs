@@ -291,5 +291,37 @@ fn a_virtual_copy_is_no_look_alike_of_its_photo() {
         assert!(all.iter().all(|id| an(&s, *id).group == an(&s, copy).group), "one burst: {r}");
         assert_eq!(all.iter().filter(|id| an(&s, **id).best).count(), 1, "{r}");
     }
+    // with one look-alike beside the photo and one beside its copy an hour later, they are still one burst
+    for (id, time) in [(photo, "10:00:00"), (shots[1].1, "10:00:01"), (copy, "11:00:00"), (shots[2].1, "11:00:01")] {
+        s.commit("t", Op::SetCaptured { id, captured: Some(format!("2026-05-01T{time}")) }).unwrap();
+    }
+    let r = s.execute("photo.analyze", &json!({"ids": all.iter().map(|p| p.0).collect::<Vec<_>>()})).unwrap();
+    assert_eq!(r["groups"], 1, "{r}");
+    assert!(all.iter().all(|id| an(&s, *id).group.is_some()), "{r}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The copy of another photo, its capture time edited to between two look-alikes, does not part them.
+#[test]
+fn a_virtual_copy_between_look_alikes_does_not_part_them() {
+    let (dir, other) = (burst_files("parted", 0), burst_files("parting", 1));
+    let mut s = Session::new().with_fs();
+    let paths = [dir.join("1_sharp.png"), dir.join("2_soft.png"), other.join("1_sharp.png")];
+    let mut ids = Vec::new();
+    for (path, time) in paths.iter().zip(["10:00:00", "10:00:02", "09:00:00"]) {
+        s.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
+        let id = s.catalog.photos().map(|p| p.id).find(|id| !ids.contains(id)).unwrap();
+        s.commit("t", Op::SetCaptured { id, captured: Some(format!("2026-05-01T{time}")) }).unwrap();
+        ids.push(id);
+    }
+    let made = s.execute("photo.virtualCopy", &json!({"ids": [ids[2].0]})).unwrap();
+    let copy = PhotoId(made["ids"][0].as_u64().unwrap());
+    s.commit("t", Op::SetCaptured { id: copy, captured: Some("2026-05-01T10:00:01".into()) }).unwrap();
+    let r = s.execute("photo.analyze", &json!({"ids": [ids[0].0, ids[1].0, ids[2].0, copy.0]})).unwrap();
+    assert_eq!(r["groups"], 1, "{r}");
+    assert!(an(&s, ids[0]).group.is_some() && an(&s, ids[0]).group == an(&s, ids[1]).group, "{r}");
+    assert_eq!((an(&s, ids[2]).group, an(&s, copy).group), (None, None), "{r}");
+    for dir in [dir, other] {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -25,32 +25,39 @@ fn secs(iso: &str) -> Option<i64> {
 type Row = (PhotoId, Option<i64>, f32, f32, [f32; 64]);
 
 /// The burst of each of `rows` (in capture order): neighbours among `auto` that look alike and are at most `gap`
-/// seconds apart, numbered from `next`. A photo and its virtual copies are one `shot`, not look-alikes: they make no
-/// burst by themselves, and one that finds none at its own capture time (which can be edited) joins another's.
+/// seconds apart, numbered from `next`. A photo and its virtual copies are one `shot`, which is in one burst: they are
+/// no look-alikes of each other, bursts that share a shot are one, and a copy (whose capture time can be edited) never
+/// parts two photos that would be neighbours without it.
 fn group_bursts(rows: &[Row], auto: &[usize], shot: impl Fn(usize) -> PhotoId, mut next: u32, gap: f64, same: f32) -> Vec<Option<u32>> {
+    let alike = |a: &Row, b: &Row| {
+        matches!((a.1, b.1), (Some(x), Some(y)) if (y.saturating_sub(x)).unsigned_abs() as f64 <= gap)
+            && lightcraft_pipeline::cull::similarity(&a.4, &b.4) >= same
+    };
+    let here: std::collections::HashSet<PhotoId> = auto.iter().map(|i| rows[*i].0).collect();
+    let photos: Vec<usize> = auto.iter().copied().filter(|i| rows[*i].0 == shot(*i) || !here.contains(&shot(*i))).collect();
+    // each shot in a burst, and another shot of it that leads to the one standing for the burst (which leads to itself)
+    let mut leads: std::collections::HashMap<PhotoId, PhotoId> = Default::default();
+    let end = |leads: &std::collections::HashMap<PhotoId, PhotoId>, mut shot: PhotoId| {
+        while let Some(to) = leads.get(&shot).filter(|to| **to != shot) {
+            shot = *to;
+        }
+        shot
+    };
+    for w in photos.windows(2).chain(auto.windows(2)) {
+        let (a, b) = (shot(w[0]), shot(w[1]));
+        if a != b && alike(&rows[w[0]], &rows[w[1]]) {
+            let (a, b) = (end(&leads, a), end(&leads, b));
+            leads.insert(a, a);
+            leads.insert(b, a);
+        }
+    }
+    let mut numbers: std::collections::HashMap<PhotoId, u32> = Default::default();
     let mut group_of: Vec<Option<u32>> = vec![None; rows.len()];
-    for w in auto.windows(2) {
-        let (i, j) = (w[0], w[1]);
-        let (a, b) = (&rows[i], &rows[j]);
-        let close = matches!((a.1, b.1), (Some(x), Some(y)) if (y.saturating_sub(x)).unsigned_abs() as f64 <= gap);
-        if close && shot(i) == shot(j) {
-            group_of[j] = group_of[i];
-        } else if close && lightcraft_pipeline::cull::similarity(&a.4, &b.4) >= same {
-            let g = *group_of[i].get_or_insert_with(|| {
-                next += 1;
-                next - 1
-            });
-            group_of[j] = Some(g);
-        }
-    }
-    let mut burst_of: std::collections::HashMap<PhotoId, u32> = Default::default();
-    for i in auto {
-        if let Some(g) = group_of[*i] {
-            burst_of.entry(shot(*i)).or_insert(g);
-        }
-    }
-    for i in auto {
-        group_of[*i] = group_of[*i].or_else(|| burst_of.get(&shot(*i)).copied());
+    for i in auto.iter().filter(|i| leads.contains_key(&shot(**i))) {
+        group_of[*i] = Some(*numbers.entry(end(&leads, shot(*i))).or_insert_with(|| {
+            next += 1;
+            next - 1
+        }));
     }
     group_of
 }
