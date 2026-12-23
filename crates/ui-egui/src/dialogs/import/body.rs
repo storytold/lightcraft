@@ -770,7 +770,8 @@ fn candidate_cell(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDial
         let [tw, th] = tex.size;
         let s = ((img.width() - 8.0) / tw as f32).min((img.height() - 8.0) / th as f32);
         let fit = Rect::from_center_size(img.center(), vec2(tw as f32 * s, th as f32 * s));
-        let tint = if ok { Color32::WHITE } else { Color32::from_gray(110) };
+        // an image tint, not a theme colour: it greys a file that can't be imported
+        let tint = if ok { Color32::WHITE } else { crate::theme::UNAVAILABLE_TINT };
         p.image(tex.id(), fit, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), tint);
     }
     if on {
@@ -778,10 +779,10 @@ fn candidate_cell(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDial
     }
     // checkbox
     let cb = Rect::from_min_size(img.min + vec2(6.0, 6.0), vec2(16.0, 16.0));
-    p.rect(cb, 3.0, if on { t.accent } else { Color32::from_black_alpha(150) }, Stroke::new(1.0, Color32::from_gray(200)), StrokeKind::Inside);
+    p.rect(cb, 3.0, if on { t.accent } else { t.shade(150) }, Stroke::new(1.0, t.photo_text), StrokeKind::Inside);
     if on {
-        p.line_segment([cb.left_center() + vec2(3.5, 0.5), cb.center_bottom() + vec2(-1.0, -4.0)], Stroke::new(2.0, Color32::WHITE));
-        p.line_segment([cb.center_bottom() + vec2(-1.0, -4.0), cb.right_top() + vec2(-3.5, 4.0)], Stroke::new(2.0, Color32::WHITE));
+        p.line_segment([cb.left_center() + vec2(3.5, 0.5), cb.center_bottom() + vec2(-1.0, -4.0)], Stroke::new(2.0, t.on_accent));
+        p.line_segment([cb.center_bottom() + vec2(-1.0, -4.0), cb.right_top() + vec2(-3.5, 4.0)], Stroke::new(2.0, t.on_accent));
     }
     let in_trash = c.existing.is_some_and(|id| app.session.catalog.photo(lightcraft_catalog::PhotoId(id)).is_some_and(|p| p.deleted));
     let badge = match (&c.duplicate, &c.error) {
@@ -799,13 +800,13 @@ fn candidate_cell(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDial
         _ => None,
     };
     if let Some(b) = badge {
-        let mut label = egui::text::LayoutJob::simple_singleline(crate::i18n::tr(b).to_string(), Tokens::role(ui, TypeRole::Caption), Color32::WHITE);
+        let mut label = egui::text::LayoutJob::simple_singleline(crate::i18n::tr(b).to_string(), Tokens::role(ui, TypeRole::Caption), t.photo_mark);
         label.wrap.max_width = (img.width() - 16.0).max(1.0);
         label.wrap.max_rows = 1;
         let g = p.layout_job(label);
         let br = badge_rect(img, cb, g.size());
-        p.rect_filled(br, 3.0, Color32::from_rgba_unmultiplied(170, 60, 50, 220));
-        p.galley(br.min + vec2(4.0, 2.0), g, Color32::WHITE);
+        p.rect_filled(br, 3.0, t.photo_error.gamma_multiply_u8(220));
+        p.galley(br.min + vec2(4.0, 2.0), g, t.photo_mark);
     }
     let color = if ok { t.text_label } else { t.text_dim };
     let mut name = egui::text::LayoutJob::simple_singleline(c.name.clone(), Tokens::role(ui, TypeRole::Caption), color);

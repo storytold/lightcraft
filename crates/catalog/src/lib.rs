@@ -586,6 +586,13 @@ impl Catalog {
     pub fn photos(&self) -> impl Iterator<Item = &Arc<Photo>> {
         self.photos.values()
     }
+    /// The photos after `after` (all of them for `None`), in id order: what a walk over the library in steps
+    /// picks up where it stopped, without a pass over the ones it has been through.
+    pub fn photos_after(&self, after: Option<PhotoId>) -> impl Iterator<Item = &Arc<Photo>> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let start = after.map_or(Unbounded, Excluded);
+        self.photos.range((start, Unbounded)).map(|(_, p)| p)
+    }
     pub fn len(&self) -> usize {
         self.photos.len()
     }
@@ -1523,6 +1530,23 @@ impl Catalog {
         ops.extend(self.remove_from_stacks_ops(&[id]));
         ops.push(Op::RemovePhoto { id });
         Op::Batch { ops }
+    }
+
+    /// Check memberships before an irreversible file operation. Any subset of the
+    /// selection may leave, so validating only the batch where every file went
+    /// would miss an invalid folder whose last member failed to move.
+    pub fn check_removal_memberships(&self, selected: &std::collections::HashSet<PhotoId>) -> Result<()> {
+        for album in self.albums.values() {
+            if (album.folder || album.smart.is_some()) && album.photos.iter().any(|id| selected.contains(id)) {
+                return Err(CatalogError::Invalid(format!("album {} cannot hold explicit photo membership", album.id.0)));
+            }
+        }
+        for stack in self.stacks.values() {
+            if stack.photos.iter().any(|id| selected.contains(id)) {
+                self.validate_stack(stack.id, &stack.photos)?;
+            }
+        }
+        Ok(())
     }
 
     /// [`Self::delete_permanently_ops`] for several photos at once. One op list built against the

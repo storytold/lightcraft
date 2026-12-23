@@ -119,6 +119,7 @@ filmstrip is visible.
 | Method | Params | Result |
 |---|---|---|
 | `engine.execute` (alias `ui.menu.invoke`) | `{command, params?}` | Run any engine or UI command (see `engine.commands`). `develop.beginInteraction` returns `{interaction: number}` (the interaction's serial). Interaction-scoped commands (`develop.set`, `crop.*` drags, `develop.endInteraction`, `develop.cancelInteraction`, and any other command run during an interaction) accept an optional `interaction` integer; when supplied, the engine rejects the request without applying it or ending the live interaction if that serial was replaced (`interaction <n> was replaced by interaction <m>`) or has already ended (`interaction <n> has ended`). Omitting `interaction` keeps the unscoped behaviour. A serial that was never issued is rejected as `unknown interaction <n>`. The check is made by the engine for the commands it runs; the desktop app handles some commands itself (UI commands, and `develop.auto`) without it, so `interaction` has no effect there. |
+| `engine.executeWithTrash` | `{command, params}` | Use for `library.emptyRecentlyDeleted` with `files: "trash"` so older desktops reject the request before removing records. |
 | `engine.executeWithFileTypes` | `{command, params}` | Same as `engine.execute`, only for `library.importLightroom` / `file.importLightroom` with `fileTypes` or `library.inspectLightroom` with `typesOnly`; an older app refuses the method instead of ignoring the option |
 | `engine.commands` | — | Engine + UI commands: id, label, menu, shortcut, params doc, enabled. Engine entries also include `read_only`. UI-only entries omit it; treat missing as an edit. `read_only: true` means the command itself makes no edit, but a call can still advance queued work, such as retrying an earlier save. Internal caches may refresh. |
 | `ui.menu.list` | — | Menu entries (flat: id, label, menu path, shortcut, enabled) |
@@ -172,6 +173,13 @@ filmstrip is visible.
 | `engine.execute {command: "slideshow.exportStatus"}` | — | The last slideshow export: `{taskId, format, path, running, done, total, cancelled, result?, error?}`; `result` has `pages` (PDF), `files` (JPEG) or `frames`, `samples`, `keyFrames`, `seconds`, `fps`, `container`, `codec: "av1"`, `audio: false` (video), and `skipped` / `warnings` for photos that could not be rendered |
 | `engine.execute {command: "dialog.slideshowExport"}` / `app.slideshowExport` | `{format?}` / `{format, size?, quality?, fps?, container?, fullScreen?, path?}` | View ▸ Slideshow ▸ Export Slideshow…: opens the dialog; `app.slideshowExport` asks for the path with a save dialog when none is given, then starts `slideshow.export` |
 | `app.quit` | — | Close the app |
+
+The White Balance Selector: `develop.wbPick {x, y, size?}` picks at normalized coordinates, `size` being the side
+of the sampled square in pixels of a 2560 px source (odd, 5..101, default 25; scaled to smaller sources, never
+below 5). The read-only `develop.wbSample {x, y, size?}` replies `{size, rgb}`: the side read in the source's
+pixels and the mean R, G, B in percent of those pixels with the current white balance, without exposure or tone.
+`tool.wbOptions {loupe?, size?, autoDismiss?}` sets the loupe, the sample size and whether a pick in the app
+closes the selector, and replies with all three.
 
 White balance (`develop.set` with `wb.temp` / `wb.tint`, `develop.wb`, `develop.wbPick`) is in Kelvin and tint on
 raws with colour matrices — in the file (DNG) or measured for the camera model (`lightcraft_raw::spectral`; issue
@@ -292,6 +300,28 @@ selecting another mask puts it down). A `draw` that is not `true` or `false`, an
 are refused. Esc puts the picked gradient down. `mask.add` and `mask.addComponent` with a `kind` of `linear` or
 `radial` place one without a drag.
 
+### Retrying a Trash request
+
+Both commands immediately move eligible files. If the result lists IDs in `noTrash`, keep the
+accompanying `retryOf` string with that list. After approval, pass both `"noTrash": "delete"` and
+the returned `retryOf` string.
+
+- `photo.trashFiles` uses `ids` first, then `id`, then the current selection (or the active photo
+  if the selection is empty). This order applies with or without `retryOf`. The report limits
+  which targets are allowed. It does not select them. Pass the approved IDs explicitly in `ids`.
+- For `library.emptyRecentlyDeleted`, use `engine.executeWithTrash` with `"files": "trash"`.
+  With `retryOf`, the command targets only reported photos still in Recently Deleted. Without
+  `retryOf`, it targets the entire current bin, including photos added since the report.
+
+A new report for any of the same IDs expires the earlier report. Never drop `retryOf` to bypass
+a stale report error. Review the current originals and obtain new approval if the report expires
+or `changedOriginals` lists a photo.
+
+File moves happen before the catalog journal is durable. After a timeout or interruption, check
+the catalog and the original paths before repeating a request. A new session cannot resume the old
+session's restore queue. Use the system Trash to put back missing originals and XMP sidecars while
+they are still available. Permanent erasure cannot be undone.
+
 ### When the library can't be saved
 
 With a persistent library, every command that changes something is written to the catalog journal (fsynced) before
@@ -300,7 +330,11 @@ it replies. If that write fails (disk full, volume gone, permissions), the comma
 undoable) and stays queued: the next command, and the app's frame loop every couple of seconds, retry the write, so
 nothing is lost once the disk is writable again — unless the app quits first. Meanwhile `ui.inspect` → `unsaved`
 is `{ops, error}` (else `null`), `library.info` reports `unsavedOps` / `unsavedError`, and the top bar's cloud icon
-shows a warning (widget `indicator:unsaved`). Queries and commands that change nothing still succeed. A failed
+shows a warning (widget `indicator:unsaved`). The one exception to `ok: false` is Edit In
+(`photo.editExternal`, `photo.editInExternal`, `photo.editInPhotoCraft`): the copies it made are files the caller
+must learn of, so it replies `ok: true` with them and the save's error as `notSaved` in the result.
+`lightcraft-cli run`, `lightcraft-cli snapshot` and the MCP `command_batch` tool still count that step as failed.
+Queries and commands that change nothing still succeed. A failed
 compaction (snapshot) is not a failed command — the log is kept whole — and only shows in `library.info` →
 `lastError`.
 
@@ -517,6 +551,18 @@ Replies use `{id, ok, result}` or `{id, ok: false, error}`. In the photo snapsho
 (6500 = as shot) elsewhere, as described above. Re-read values after edits to reflect the stored result.
 Local mask adjustments are in the photo snapshot's `develop.masks`; use the mask commands from the
 registry (e.g. `mask.adjust`) for those, rather than treating global control values as mask values.
+A photo's renders apply the adjustments of only its first `maxMasks` visible masks that have components: fewer
+the larger the photo, about 22 at 24 MP and 5 at 100 MP. `photo.inspect` and the mask edits that reply with
+`activeMask` return `maxMasks` (`null` while the photo's size is unknown) and `appliedMasks`, the ids of those
+masks, in order. The adjustments of a visible mask with components that is missing from `appliedMasks` are left
+out of the preview and the export; hide, delete or combine others to make room. Lens Blur can still use such a
+mask as its `focus_mask`. Hidden masks and masks without components are not listed either, but take no room.
+`appliedMasks` does not say that a selection is ready: an Object mask with no clicks yet is listed and selects
+nothing. While `maxMasks` is `null`, `appliedMasks` lists every visible mask with components and says nothing about
+the limit: a render still caps by the size of the decoded source, so it can leave out some of them. An export
+enlarged past the photo's own size can apply fewer. `maxMasks` is the limit at the photo's own size, which is
+the export's: a built-in demo photo is drawn afresh at each size, so a preview of one drawn smaller can apply a mask
+that `appliedMasks` omits, though its export does not.
 
 Feedback uses polling: the channel sends replies to requests, with no unsolicited change events.
 Compare successive `photo.inspect` snapshots for photo-id or develop-setting changes, including GUI
@@ -585,6 +631,12 @@ scissor clipping as egui's GPU backends, so the image matches the window (minus 
 - **In the running app:** `{"method": "ui.screenshot", "params": {"path": "a.png", "headless": true}}`.
   The UI is drawn into an offscreen context from the app's logic tick, which keeps running when the
   window is occluded or the display sleeps/locks. Windowed screenshots fall back to this after 2 s.
+  With `--control` or the desktop agent link's `AI-MCP` flag, the renderer keeps CPU pixels from
+  the first upload so a later capture can show photos that have not changed. In `ui.inspect`,
+  `memory.textures.cpuCopyBytes` counts these retained pixels. Opaque thumbnails use three bytes
+  per pixel. Transparent thumbnails and other CPU uploads share the original four-byte pixels.
+  A capture expands only the thumbnails its meshes use and reads GPU-resident views on demand.
+  The counter excludes temporary capture buffers and GPU storage.
 - **Without any app window:** `lightcraft-cli snapshot` runs a whole app session headlessly.
   Photo development also defaults to the CPU, so the initial frames do not discover a GPU adapter
   or load a graphics driver. `LIGHTCRAFT_GPU=1` does not opt snapshots back into GPU rendering.
@@ -615,10 +667,12 @@ one pixel.
   the tiles of a new mask open with `ui.clickWidget` on `button:maskNewToggle`, and the overlay settings with
   `ui.clickWidget` on `button:maskOverlayOptions`). Replies are printed to stdout. A failed request
   (`"ok": false`) does not stop the script — the remaining lines and the final screenshot still
-  run — but the exit status is non-zero when any request failed, as with `run --keep-going`, so
+  run — but the exit status is non-zero when any request failed (an Edit In result with `notSaved` counts
+  as failed), as with `run --keep-going`, so
   CI and nightly runs can judge a snapshot by its exit status. A `ui.screenshot` without
   `path` writes `-o` (then `OUT-2.png`, `OUT-3.png`, …); `ui.settle {timeoutMs?}` waits until no
-  renders are in flight. Each request runs frames until it is answered and its injected input
+  renders are in flight and the background checks of the library's files (the Missing Photos row they add moves
+  the rows below it) are done, within `timeoutMs`; `settled` is false when they are not. Each request runs frames until it is answered and its injected input
   (clicks, keys, drags) has played out. Widget ids for `ui.clickWidget` come from `ui.widgets`
   (e.g. `dropdown:upright`, then `upright:auto` from its menu). A 1600×1000 demo snapshot takes ~1–2 s (debug build).
 

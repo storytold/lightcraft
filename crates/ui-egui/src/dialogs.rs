@@ -564,7 +564,7 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
     // lit: the window buttons the OS draws over it do not dim. It is an area below the dialog's layer.
     if real {
         egui::Area::new(egui::Id::unique("dialog-dim")).order(egui::Order::Middle).fixed_pos(screen.min).interactable(false).show(&ctx, |ui| {
-            ui.painter().rect_filled(below_title_bar(screen, title_bar), 0.0, egui::Color32::from_black_alpha(crate::theme::SCRIM_ALPHA));
+            ui.painter().rect_filled(below_title_bar(screen, title_bar), 0.0, crate::theme::Tokens::get(ui.ctx()).shade(crate::theme::SCRIM_ALPHA));
         });
     }
     // What the body leaves the confirm this pass: the footer's state follows the draft the body just wrote.
@@ -1560,6 +1560,10 @@ fn kept_path_buttons(
 /// The body of the SystemInfo dialog.
 fn system_info_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
     let Dialog::SystemInfo { rows } = dlg else { return };
+    // a GPU row taken while the device was starting says how it ended, once it has
+    crate::bug_report::watch_gpu(ui.ctx(), rows);
+    let shown = crate::bug_report::rows_now(rows);
+    let rows = &*shown;
     egui::Grid::new("sysinfo").num_columns(2).spacing([16.0, 4.0]).striped(true).show(ui, |ui| {
         for (k, v) in rows.iter() {
             ui.label(egui::RichText::new(crate::i18n::tr(k)).color(t.text_dim));

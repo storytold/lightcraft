@@ -8,7 +8,7 @@
 //! running over the photo's edge (see [`bar_layout`], [`copy_tag_layout`], [`stack_layout`] and
 //! [`preview_pill_place`], pure functions of the room on offer).
 
-use egui::{Align2, Color32, Painter, Rect, Sense, Stroke, pos2, vec2};
+use egui::{Align2, Painter, Rect, Sense, Stroke, pos2, vec2};
 use lightcraft_catalog::{Flag, Photo, PhotoId, StackId};
 
 use crate::{
@@ -496,7 +496,7 @@ pub(crate) fn overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, th: &Thumb) ->
     let rect = th.rect;
     // (a rejected photo is dimmed under its marks, not over them)
     if photo.flag == Flag::Reject {
-        p.rect_filled(rect, 0.0, Color32::from_black_alpha(110));
+        p.rect_filled(rect, 0.0, t.shade(110));
     }
     if let Some(error) = &th.failure {
         failure_mark(app, ui, th, &t, error);
@@ -608,9 +608,9 @@ fn offline_mark(ui: &mut egui::Ui, th: &Thumb, t: &Tokens, smart: bool, copy: Op
     let side = m.badge;
     let br = offline_mark_rect(th.rect, &m, copy, stack)?;
     let p = clipped(ui, th);
-    p.rect_filled(br, side / 2.0, Color32::from_black_alpha(165));
+    p.rect_filled(br, side / 2.0, t.shade(165));
     let icon = side * 0.62;
-    paint(&p, Rect::from_center_size(br.center(), vec2(icon, icon)), Icon::Warning, t.caution);
+    paint(&p, Rect::from_center_size(br.center(), vec2(icon, icon)), Icon::Warning, t.photo_caution);
     let id = th.photo.id;
     register(ui, th.surface.widget(Mark::Offline, id), br);
     let tip = format!("{}\n{}", offline_headline(smart), crate::i18n::tr("Right-click → Locate Missing File… to find it again."));
@@ -639,7 +639,7 @@ fn marks_row(ctx: &egui::Context, p: &Painter, t: &Tokens, m: &Metrics, th: &Thu
     let layout = bar_layout(rect.width(), marks, m, !th.surround);
     let bar = marks_extent(rect, marks, th.hot, only_label, !th.surround, m)?;
     if !only_label && (th.hot || m.band) {
-        p.rect_filled(bar, 0.0, Color32::from_black_alpha(120));
+        p.rect_filled(bar, 0.0, t.shade(120));
     }
     let y = bar.center().y;
     let mut x = bar.left() + m.pad;
@@ -661,7 +661,7 @@ fn marks_row(ctx: &egui::Context, p: &Painter, t: &Tokens, m: &Metrics, th: &Thu
         let at = Rect::from_min_size(pos2(x + m.flag - m.flag_icon, y - m.flag_icon / 2.0), vec2(m.flag_icon, m.flag_icon));
         match photo.flag {
             Flag::Pick => paint(p, at, Icon::FlagPickFilled, t.pick),
-            Flag::Reject => paint(p, at, Icon::FlagReject, t.reject),
+            Flag::Reject => paint(p, at, Icon::FlagReject, t.photo_reject),
             Flag::None => {}
         }
         mark("flag", at);
@@ -670,7 +670,7 @@ fn marks_row(ctx: &egui::Context, p: &Painter, t: &Tokens, m: &Metrics, th: &Thu
     if layout.label
         && let Some(l) = photo.label
     {
-        p.circle(pos2(right - m.label / 2.0, y), m.dot, crate::theme::label_color(l), Stroke::new(1.0, Color32::from_black_alpha(120)));
+        p.circle(pos2(right - m.label / 2.0, y), m.dot, crate::theme::label_color(l), Stroke::new(1.0, t.shade(120)));
         mark("label", Rect::from_center_size(pos2(right - m.label / 2.0, y), vec2(m.label, m.label)));
         right -= m.label;
     }
@@ -693,8 +693,8 @@ fn stack_badge(app: &mut LightcraftApp, ui: &mut egui::Ui, th: &Thumb, t: &Token
     let (n, collapsed) = (st.photos.len(), st.collapsed);
     let id = th.photo.id;
     let p = clipped(ui, th);
-    let count = p.layout_no_wrap(n.to_string(), t.semibold(m.font), Color32::WHITE);
-    let full = if collapsed { count.clone() } else { p.layout_no_wrap(format!("{}/{n}", pos + 1), t.semibold(m.font), Color32::WHITE) };
+    let count = p.layout_no_wrap(n.to_string(), t.semibold(m.font), t.photo_mark);
+    let full = if collapsed { count.clone() } else { p.layout_no_wrap(format!("{}/{n}", pos + 1), t.semibold(m.font), t.photo_mark) };
     let (shape, w) = stack_layout(th.rect.width() - 2.0 * m.inset, full.size().x, count.size().x, &m);
     let br = Rect::from_min_size(th.rect.min + vec2(m.inset, m.inset), vec2(w, m.badge));
     let hit = br.intersect(th.rect);
@@ -702,7 +702,7 @@ fn stack_badge(app: &mut LightcraftApp, ui: &mut egui::Ui, th: &Thumb, t: &Token
     // a button to assistive technology, named as its tooltip (the click is handled by the caller)
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, stack_tip(collapsed)));
     register(ui, th.surface.widget(Mark::Stack, id), hit);
-    let fill = if resp.hovered() { Color32::from_black_alpha(220) } else { Color32::from_black_alpha(165) };
+    let fill = if resp.hovered() { t.shade(220) } else { t.shade(165) };
     p.rect_filled(br, m.badge / 2.0, fill);
     if pos == 0 && !collapsed {
         p.rect_stroke(br, m.badge / 2.0, Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
@@ -711,11 +711,11 @@ fn stack_badge(app: &mut LightcraftApp, ui: &mut egui::Ui, th: &Thumb, t: &Token
     match shape {
         StackShape::Full => {
             let icon = m.badge - 6.0;
-            paint(&p, Rect::from_min_size(br.min + vec2(m.badge * 0.3, 3.0), vec2(icon, icon)), Icon::Stack, Color32::WHITE);
-            p.galley(pos2(br.min.x + m.stack_extra - 6.0, br.center().y - text.size().y / 2.0), text, Color32::WHITE);
+            paint(&p, Rect::from_min_size(br.min + vec2(m.badge * 0.3, 3.0), vec2(icon, icon)), Icon::Stack, t.photo_mark);
+            p.galley(pos2(br.min.x + m.stack_extra - 6.0, br.center().y - text.size().y / 2.0), text, t.photo_mark);
         }
         StackShape::NoIcon | StackShape::CountOnly => {
-            p.galley(br.center() - text.size() / 2.0, text, Color32::WHITE);
+            p.galley(br.center() - text.size() / 2.0, text, t.photo_mark);
         }
     }
     // a double-click (Lightroom's way) toggles once: its second click would undo the first
@@ -731,7 +731,7 @@ fn copy_tag(ui: &mut egui::Ui, th: &Thumb, t: &Tokens, name: &str, stack_w: Opti
     // a corner badge, as the stack badge: the surface's own size, however big the marks row is drawn
     let m = th.surface.metrics();
     let p = clipped(ui, th);
-    let g = p.layout_no_wrap(name.to_string(), t.semibold(m.micro + 1.0), Color32::WHITE);
+    let g = p.layout_no_wrap(name.to_string(), t.semibold(m.micro + 1.0), t.photo_mark);
     let mode = copy_tag_layout(th.rect.width(), stack_w, g.size().x, &m);
     let w = match mode {
         CopyTag::Full => g.size().x + m.copy_extra,
@@ -739,12 +739,12 @@ fn copy_tag(ui: &mut egui::Ui, th: &Thumb, t: &Tokens, name: &str, stack_w: Opti
         CopyTag::Hidden => return None,
     };
     let br = Rect::from_min_size(pos2(th.rect.right() - m.inset - w, th.rect.top() + m.inset), vec2(w, m.badge));
-    p.rect_filled(br, m.badge / 2.0, Color32::from_black_alpha(165));
+    p.rect_filled(br, m.badge / 2.0, t.shade(165));
     let icon = m.badge * 0.55;
     let at = if mode == CopyTag::Full { pos2(br.left() + m.badge * 0.65, br.center().y) } else { br.center() };
-    paint(&p, Rect::from_center_size(at, vec2(icon, icon)), Icon::VirtualCopy, Color32::WHITE);
+    paint(&p, Rect::from_center_size(at, vec2(icon, icon)), Icon::VirtualCopy, t.photo_mark);
     if mode == CopyTag::Full {
-        p.galley(pos2(br.left() + m.copy_extra - 4.0, br.center().y - g.size().y / 2.0), g, Color32::WHITE);
+        p.galley(pos2(br.left() + m.copy_extra - 4.0, br.center().y - g.size().y / 2.0), g, t.photo_mark);
     }
     let id = th.photo.id;
     register(ui, th.surface.widget(Mark::Copy, id), br);
@@ -760,15 +760,15 @@ fn copy_tag(ui: &mut egui::Ui, th: &Thumb, t: &Tokens, name: &str, stack_w: Opti
 fn preview_pill(ui: &mut egui::Ui, th: &Thumb, t: &Tokens, why: &str, stack: Option<Rect>, hard: &[Rect], soft: &[Rect]) {
     let m = th.metrics();
     let p = clipped(ui, th);
-    let g = p.layout_no_wrap(crate::i18n::tr("Preview").into(), t.semibold(m.micro), Color32::WHITE);
+    let g = p.layout_no_wrap(crate::i18n::tr("Preview").into(), t.semibold(m.micro), t.photo_mark);
     let place = preview_pill_place(th.rect, g.size().x, stack, hard, soft, &m);
     let (br, full, h) = (place.rect, place.full, place.rect.height());
-    p.rect_filled(br, h / 2.0, Color32::from_black_alpha(170));
+    p.rect_filled(br, h / 2.0, t.shade(170));
     let icon = h - 4.0;
     let centre = if full { pos2(br.left() + h * 0.55, br.center().y) } else { br.center() };
-    paint(&p, Rect::from_center_size(centre, vec2(icon, icon)), Icon::Info, t.caution);
+    paint(&p, Rect::from_center_size(centre, vec2(icon, icon)), Icon::Info, t.photo_caution);
     if full {
-        p.galley(pos2(br.left() + h * 0.55 + icon / 2.0 + 2.0, br.center().y - g.size().y / 2.0), g, Color32::WHITE);
+        p.galley(pos2(br.left() + h * 0.55 + icon / 2.0 + 2.0, br.center().y - g.size().y / 2.0), g, t.photo_mark);
     }
     let id = th.photo.id;
     register(ui, th.surface.widget(Mark::Preview, id), br);
