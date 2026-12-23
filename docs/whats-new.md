@@ -5,7 +5,7 @@
 ### Ctrl+Shift+H no longer starts an HDR merge (Windows and Linux)
 - Ctrl+Shift+H ran two commands: it showed or hid the Histogram, and with two or more photos selected it also
   started an HDR merge with the last settings. It is now the Histogram's key only, and HDR with Last Settings is
-  on Ctrl+Alt+H. macOS keeps its keys.
+  on Ctrl+Alt+H. The macOS app keeps its keys; the web app uses the new one on every system.
 - On Windows and Linux, giving a command a Ctrl key that a merge command has now takes the key from the merge
   command, as it does for every other command.
 
