@@ -8,6 +8,11 @@
   exported metadata. Copies already in the library are unchanged: remove the keywords there if a copy has them.
 - If the catalog's keywords or captions could not be read at all, a new copy still takes them from its original.
 
+### A Location changed in another app is read from the sidecar
+- **Read Metadata from File**, import and folder synchronisation now take a photo's **Location** from the sidecar's
+  standard property (`Iptc4xmpCore:Location`). Before, when another app had changed it, LightCraft kept the value it
+  had saved itself, and the next save wrote that old value back over the other app's.
+
 ### Rotated JPEG XL photos get the right size
 - A JPEG XL photo stored turned a quarter (a portrait saved sideways, say) was catalogued with its width and height
   swapped, though it showed upright: the size read as landscape and a smart album on aspect ratio filed it on the
@@ -31,6 +36,11 @@
   `map.folder.photos` (without `inView`) no longer include photos that were only browsed in Local and never added to
   the library. A location folder's `photos` count follows. `inView` still counts the photos in view, so it can be the
   larger of the two while a Local folder is shown. The Saved Locations panel is unchanged.
+
+### Delete All Masks in the Masks panel
+- Right-click a mask in the Masks panel and choose **Delete All Masks** (right under Delete Mask) to remove every mask
+  of the photo at once, for example after trying several AI masks. It is one undo step, so Undo brings all of them
+  back (issue #2466).
 
 ### Move Files to Trash from automation
 - `photo.trashFiles` removes the selected photos or the photos named in `ids` from the library and moves
