@@ -980,6 +980,7 @@ pub fn commit_batch(
                     purge.push(*old);
                 }
                 report.imported.push(id.0);
+                report.promoted.insert(id.0);
             }
             PreparedItem::UnverifiedDngPath { id, path, hash } => unverified_dng_paths.push((id, path, hash)),
             PreparedItem::Duplicate { path, existing, reason, hash, restore, file } => {
