@@ -6,7 +6,7 @@
 //!   profiles (matrix/TRC exactly, LUT/CMYK via the `moxcms` CMS), 16-bit and float precision are
 //!   preserved. EXIF/XMP/ICC blobs are passed through untouched; orientation is reported, never applied.
 //! - [`to_working`] converts a decode result to linear Rec.2020 D65 (the pipeline working space).
-//! - [`read_header`] reads a file's stored dimensions and orientation from its headers, without
+//! - [`read_header`] reads a file's dimensions and orientation from its headers, without
 //!   decoding pixels (import probes).
 //! - [`decode_thumbnail`] is the fast path for grid thumbnails (EXIF thumbnail or DCT-scaled decode).
 //! - [`encode`] writes JPEG, PNG, TIFF, lossless WebP and, on native targets, AVIF (feature `avif`) and
@@ -202,10 +202,11 @@ pub struct Header {
     pub orientation: u16,
 }
 
-/// Read the stored dimensions and orientation of any format [`decode`] supports, agreeing with
-/// what a decode reports, without decoding pixels: JPEG, PNG, TIFF, WebP, PSD and HEIF are read
-/// from their headers (markers, chunks, IFD, resources, boxes). GIF, BMP and JPEG XL fall back to
-/// a small decode.
+/// Read the dimensions and orientation of any format [`decode`] supports, agreeing with
+/// what a decode reports (the size is the one `orientation` applies to; a JPEG XL file stored
+/// turned gives its upright size and orientation 1), without decoding pixels: JPEG, PNG, TIFF,
+/// WebP, PSD and HEIF are read from their headers (markers, chunks, IFD, resources, boxes). GIF,
+/// BMP and JPEG XL fall back to a small decode.
 ///
 /// The header readers also refuse what a decode would refuse before reaching the pixels (an
 /// unsupported layout, compression or frame type) and files whose image data is cut short
