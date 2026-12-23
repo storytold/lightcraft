@@ -1,5 +1,5 @@
 use super::files::{
-    BrowsedFile, Expansion, Seen, browsed_files_changed, expand_report, expand_report_knowing, is_supported, probe_all, reusable_probes,
+    BrowsedFile, Expansion, Seen, browsed_files_changed, expand_report, expand_report_knowing, is_dng, is_supported, probe_all, reusable_probes,
 };
 use super::types::ImportCandidate;
 use super::{HashMap, ListedFolders, Path, PathBuf, Photo, PhotoId, ProbeInfo, Session, Source};
@@ -76,6 +76,28 @@ pub(super) fn library_hashes<'a>(
         }
     }
     by_hash
+}
+
+/// The library's photos with the content of one of the files `incoming` (hash → [`is_dng`]), or converted from a raw with it,
+/// whose file was changed on disk since it was imported: that content is not in their file any more, so a file that has
+/// it is no duplicate of them (issue #6093). The photos in Recently Deleted are left out, as in the import
+/// ([`super::ImportJob`]).
+fn changed_library_files(
+    library: &lightcraft_catalog::Catalog,
+    incoming: &HashMap<&str, bool>,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> std::collections::HashSet<PhotoId> {
+    let (ids, files): (Vec<PhotoId>, Vec<(&str, u64)>) = library
+        .photos()
+        .filter(|p| !p.local && !p.deleted)
+        .filter_map(|p| {
+            let path = p.library_file()?;
+            let content = p.content_hash.as_deref().and_then(|h| incoming.get(h)).is_some_and(|dng| *dng || !is_dng(path));
+            let raw = p.imported_raw_hash().is_some_and(|h| incoming.contains_key(h));
+            (content || raw).then_some((p.id, (path, p.file_size)))
+        })
+        .unzip();
+    ids.into_iter().zip(browsed_files_changed(&files, cancel)).filter(|(_, verdict)| *verdict == BrowsedFile::Changed).map(|(id, _)| id).collect()
 }
 
 /// Progress and cancellation of a running [`scan_with`].
@@ -421,14 +443,18 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
     crate::memory::release();
     let mut probes: HashMap<String, Result<ProbeInfo, String>> = todo.into_iter().zip(probed).collect();
     // (who in the library has a content that was probed: asked once the probes are in)
-    let probed_hashes = probes
-        .values()
-        .filter_map(|r| r.as_ref().ok())
-        .filter_map(|info| info.content_hash.as_deref())
+    let probed_hashes: HashMap<&str, bool> = probes
+        .iter()
+        .filter_map(|(f, r)| Some((r.as_ref().ok()?.content_hash.as_deref()?, is_dng(f))))
         // (and the browsed files the library has by path: they are offered unless it has the content too)
-        .chain(by_path.values().filter(|(_, c, _)| c.local).filter_map(|(_, _, h)| h.as_deref()));
+        .chain(by_path.iter().filter(|(_, (_, c, _))| c.local).filter_map(|(f, (_, _, h))| Some((h.as_deref()?, is_dng(f.to_str()?)))))
+        .collect();
+    let changed = changed_library_files(&input.library, &probed_hashes, &progress.cancel);
     let mut seen_hash: HashMap<String, Option<u64>> =
-        library_hashes(input.library.photos().filter(|p| !p.local), probed_hashes).into_iter().map(|(h, id)| (h, Some(id.0))).collect();
+        library_hashes(input.library.photos().filter(|p| !p.local && !changed.contains(&p.id)), probed_hashes.into_keys())
+            .into_iter()
+            .map(|(h, id)| (h, Some(id.0)))
+            .collect();
     let mut out = Vec::with_capacity(files.len());
     let mut kept = HashMap::new();
     // (a content's browsed first copy: its path, until the first file of its own with that content stands in for it)

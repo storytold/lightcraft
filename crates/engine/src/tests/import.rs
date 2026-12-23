@@ -5,7 +5,7 @@ use std::{
     sync::atomic::AtomicUsize,
 };
 
-use lightcraft_catalog::PhotoId;
+use lightcraft_catalog::{Op, PhotoId};
 use serde_json::{Value, json};
 
 use crate::Session;
@@ -523,6 +523,196 @@ fn local_twin_promotion_counts_across_background_import_batches() {
     assert_eq!(report.duplicates.len(), 2);
     assert!(report.duplicates.iter().all(|d| d.existing == Some(id)));
     assert_eq!(s.catalog.photos().filter(|p| p.in_library()).count(), 1);
+    let _ = std::fs::remove_dir_all(src);
+}
+
+/// Another application saved over a library photo's file: its original, still on the card, is not taken for a duplicate
+/// of what the file holds now (#6093), in the review and in the import, whether the import adds, copies or was browsed first.
+#[test]
+fn an_original_is_imported_again_when_the_library_photos_file_was_changed() {
+    for (mode, reviewed, browsed) in
+        [("add", false, false), ("add", true, false), ("copy", false, false), ("copy", true, false), ("add", false, true)]
+    {
+        let src = temp_dir("changed-original");
+        let lib = temp_dir("changed-original-lib");
+        let (card, again) = (src.join("card/a.png"), src.join("card/a-copy.png"));
+        write_png(&card, 75);
+        let mut s = Session::new().with_fs();
+        s.open_library(&lib, false).unwrap();
+        let r = s.execute("library.import", &json!({"paths": [card], "mode": "copy"})).unwrap();
+        let first = lightcraft_catalog::PhotoId(r["imported"][0].as_u64().unwrap());
+        let kept = PathBuf::from(s.catalog.photo(first).unwrap().library_file().unwrap());
+        let unchanged = s.execute("library.importPreview", &json!({"paths": [card]})).unwrap();
+        assert_eq!(unchanged["candidates"][0]["duplicate"], "content", "{unchanged}");
+
+        write_png_sized(&kept, 9, 64, 40);
+        let saved = std::fs::read(&kept).unwrap();
+        // (two files with the original's content: one photo comes of them)
+        std::fs::copy(&card, &again).unwrap();
+        if browsed {
+            s.execute("library.import", &json!({"paths": [card], "local": true})).unwrap();
+        }
+        if reviewed {
+            let scan = s.execute("library.importPreview", &json!({"paths": [card, again]})).unwrap();
+            assert!(scan["candidates"][0]["duplicate"].is_null(), "{mode}: the library's file no longer has these bytes: {scan}");
+            assert_eq!(scan["candidates"][1]["duplicate"], "content", "{mode}: {scan}");
+        }
+        let r = s.execute("library.import", &json!({"paths": [card, again], "mode": mode})).unwrap();
+        assert_eq!((ids(&r, "imported"), ids(&r, "duplicates")), (1, 1), "{mode} {browsed}: {r}");
+        assert_eq!(r["duplicates"][0]["existing"], r["imported"][0], "{mode} {browsed}: {r}");
+        let new = s.catalog.photo(lightcraft_catalog::PhotoId(r["imported"][0].as_u64().unwrap())).unwrap();
+        assert_eq!(std::fs::read(new.library_file().unwrap()).unwrap(), std::fs::read(&card).unwrap(), "{mode}: the original is in the library");
+        assert_eq!(std::fs::read(&kept).unwrap(), saved, "{mode}: the changed file is left alone");
+
+        // the photo that has the content now is the one later imports match
+        let later = src.join("later.png");
+        std::fs::copy(&card, &later).unwrap();
+        let r2 = s.execute("library.import", &json!({"paths": [later]})).unwrap();
+        assert_eq!(ids(&r2, "imported"), 0, "{mode} {browsed}: {r2}");
+        assert_eq!(r2["duplicates"][0]["existing"], r["imported"][0], "{mode} {browsed}: {r2}");
+        let _ = std::fs::remove_dir_all(src);
+        let _ = std::fs::remove_dir_all(lib);
+    }
+}
+
+/// The same for a raw the library has as a converted DNG: once the DNG was changed, the raw is imported again, converted or
+/// not, even though its conversion gives the very DNG the library recorded. So is one converted outside the import.
+#[test]
+fn a_raw_is_imported_again_when_its_converted_dng_was_changed() {
+    use crate::import::{ImportMode, ImportOptions, Organize, import_with};
+    for (from_raw, convert_again) in [(true, false), (true, true), (false, true)] {
+        let dir = super::TestDir::new(&format!("changed-dng-{from_raw}-{convert_again}"));
+        let raw = dir.join("sensor.nef");
+        std::fs::write(&raw, crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+        let paths = [raw.to_string_lossy().to_string()];
+        let convert = ImportOptions {
+            mode: ImportMode::Copy,
+            destination: Some(dir.join("copies").to_string_lossy().into()),
+            organize: Organize::Flat,
+            convert_dng: true,
+            ..Default::default()
+        };
+        let mut s = Session::new().with_fs();
+        let first = if from_raw {
+            import_with(&mut s, &paths, &convert).unwrap()
+        } else {
+            let (dng, _, _) = crate::cmd::convert::write_dng_with(None, &paths[0], None).unwrap();
+            import_with(&mut s, std::slice::from_ref(&dng), &Default::default()).unwrap()
+        };
+        let first = PhotoId(first.imported[0]);
+        let dng = PathBuf::from(s.catalog.photo(first).unwrap().library_file().unwrap());
+        let again = import_with(&mut s, &paths, &convert).unwrap();
+        assert_eq!(again.duplicates[0].existing, Some(first.0), "unchanged, it is the raw's photo: {again:?}");
+
+        let original = std::fs::read(&dng).unwrap();
+        std::fs::write(&dng, [original.as_slice(), b"changed"].concat()).unwrap();
+        if from_raw {
+            let scan = s.execute("library.importPreview", &json!({"paths": paths})).unwrap();
+            assert!(scan["candidates"][0]["duplicate"].is_null(), "{scan}");
+        }
+        let opts = if convert_again { convert } else { Default::default() };
+        let r = import_with(&mut s, &paths, &opts).unwrap();
+        assert!(r.failed.is_empty() && r.duplicates.is_empty() && r.imported.len() == 1, "{from_raw} {convert_again}: {r:?}");
+        let new = s.catalog.photo(PhotoId(r.imported[0])).unwrap().library_file().unwrap().to_owned();
+        let expected = if convert_again { original } else { std::fs::read(&raw).unwrap() };
+        assert_eq!(std::fs::read(new).unwrap(), expected);
+        assert!(std::fs::read(&dng).unwrap().ends_with(b"changed"), "the changed file is left alone");
+    }
+}
+
+/// An older version recorded the raw's hash and size for the DNG it converted it to: the size of that photo's file never
+/// was the recorded one, so its raw stays a duplicate.
+#[test]
+fn a_raw_converted_by_an_older_version_stays_a_duplicate() {
+    use crate::import::{ImportMode, ImportOptions, Organize, import_with};
+    let dir = super::TestDir::new("older-converted-dng");
+    let raw = dir.join("sensor.nef");
+    let bytes = crate::tests_xmp::synthetic_dng_with(None, Default::default());
+    std::fs::write(&raw, &bytes).unwrap();
+    let paths = [raw.to_string_lossy().to_string()];
+    let convert = ImportOptions {
+        mode: ImportMode::Copy,
+        destination: Some(dir.join("copies").to_string_lossy().into()),
+        organize: Organize::Flat,
+        convert_dng: true,
+        ..Default::default()
+    };
+    let mut s = Session::new().with_fs();
+    let id = PhotoId(import_with(&mut s, &paths, &convert).unwrap().imported[0]);
+    let photo = s.catalog.photo(id).unwrap();
+    let (width, height) = (photo.width, photo.height);
+    assert_ne!(std::fs::metadata(photo.library_file().unwrap()).unwrap().len(), bytes.len() as u64);
+    let content_hash = Some(lightcraft_preview::hash_bytes(&bytes).to_string());
+    let file_size = bytes.len() as u64;
+    s.catalog.apply(Op::SetContent { id, width, height, file_size, content_hash, preview_only: None, preview_checked: String::new() }).unwrap();
+    s.catalog.apply(Op::SetDngOrigin { id, origin: None }).unwrap();
+
+    let scan = s.execute("library.importPreview", &json!({"paths": paths})).unwrap();
+    assert_eq!(scan["candidates"][0]["existing"], id.0, "{scan}");
+    for opts in [convert, Default::default()] {
+        let r = import_with(&mut s, &paths, &opts).unwrap();
+        assert!(r.imported.is_empty() && r.duplicates.len() == 1, "{r:?}");
+        assert_eq!(r.duplicates[0].existing, Some(id.0));
+    }
+}
+
+/// Which photo a duplicate is said to match, when one of those with its content was changed: in a later batch of the import
+/// that brought the original back, that new photo; when another photo still has it, that one.
+#[test]
+fn a_duplicate_names_a_photo_that_still_has_its_content() {
+    use crate::import::{ImportJob, ImportOptions, commit_prepared};
+    let src = temp_dir("changed-names");
+    let [kept, card, copy, other] = ["kept.png", "card.png", "copy.png", "other.png"].map(|name| src.join(name));
+    write_png(&kept, 75);
+    for to in [&card, &copy, &other] {
+        std::fs::copy(&kept, to).unwrap();
+    }
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let mut s = Session::new().with_fs();
+    let r = s.execute("library.import", &json!({"paths": [kept]})).unwrap();
+    let first = PhotoId(r["imported"][0].as_u64().unwrap());
+    let mut twin = s.catalog.photo(first).unwrap().as_ref().clone();
+    write_png_sized(&kept, 9, 64, 40);
+
+    let mut job = ImportJob::new(&mut s, ImportOptions::default()).unwrap();
+    let mut batch = |s: &mut Session, path: &Path| {
+        let prepared = job.prepare(&[path.to_string_lossy().to_string()], &cancel);
+        commit_prepared(s, &job.opts, job.now(), prepared).unwrap()
+    };
+    let new = batch(&mut s, &card).imported[0];
+    let later = batch(&mut s, &copy);
+    assert_eq!(later.duplicates[0].existing, Some(new), "not the changed photo {}: {later:?}", first.0);
+
+    // a second library with the changed photo listed after one that is unchanged
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [other]})).unwrap();
+    let unchanged = s.catalog.photos().next().unwrap().id;
+    twin.id = s.catalog.alloc_photo_id();
+    let changed = twin.id;
+    s.apply_system(lightcraft_catalog::Op::AddPhoto { photo: Box::new(twin) }).unwrap();
+    assert!(changed > unchanged);
+    let scan = s.execute("library.importPreview", &json!({"paths": [copy]})).unwrap();
+    assert_eq!(scan["candidates"][0]["existing"], unchanged.0, "{scan}");
+    let r = s.execute("library.import", &json!({"paths": [copy]})).unwrap();
+    assert_eq!(r["duplicates"][0]["existing"], unchanged.0, "{r}");
+    let _ = std::fs::remove_dir_all(src);
+}
+
+/// A photo whose file can't be looked at (its drive is away) still counts as having the content it was imported with.
+#[test]
+fn a_photo_whose_file_is_away_still_has_its_duplicates() {
+    let src = temp_dir("away-original");
+    let (a, b) = (src.join("a.png"), src.join("b.png"));
+    write_png(&a, 75);
+    std::fs::copy(&a, &b).unwrap();
+    let mut s = Session::new().with_fs();
+    let r = s.execute("library.import", &json!({"paths": [a]})).unwrap();
+    std::fs::remove_file(&a).unwrap();
+    let scan = s.execute("library.importPreview", &json!({"paths": [b]})).unwrap();
+    assert_eq!(scan["candidates"][0]["duplicate"], "content", "{scan}");
+    let r2 = s.execute("library.import", &json!({"paths": [b]})).unwrap();
+    assert_eq!(ids(&r2, "imported"), 0, "{r2}");
+    assert_eq!(r2["duplicates"][0]["existing"], r["imported"][0], "{r2}");
     let _ = std::fs::remove_dir_all(src);
 }
 

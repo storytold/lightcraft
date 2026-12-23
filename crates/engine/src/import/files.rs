@@ -515,7 +515,8 @@ pub(super) enum BrowsedFile {
 
 /// Look at the file of each of `files` (path, the size its browsed record has), several at once ([`stat_all`]: one
 /// at a time, each is a round trip to a network share, and thousands of browsed photos waited minutes for them).
-/// The answers come in the order of `files`; a record with no size is not asked about.
+/// The answers come in the order of `files`; a record with no size is not asked about. The library's photos an import
+/// matches by content are looked at the same way (issue #6093).
 pub(super) fn browsed_files_changed(files: &[(&str, u64)], cancel: &std::sync::atomic::AtomicBool) -> Vec<BrowsedFile> {
     // (the web's files are not std::fs files)
     if cfg!(target_arch = "wasm32") {
@@ -536,6 +537,13 @@ pub(super) fn browsed_files_changed(files: &[(&str, u64)], cancel: &std::sync::a
             }
         })
         .collect()
+}
+
+/// Whether the file at `path` is a DNG, by its name. A library photo that is one and matches the content of a file that
+/// isn't was converted from it by an older version, which recorded the raw's hash and size for the DNG: that its file
+/// has another size says nothing about a change.
+pub(super) fn is_dng(path: &str) -> bool {
+    Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("dng"))
 }
 
 /// Copy `src` into `dir` as `name` (default: its own name), made unique with -1, -2…; returns the

@@ -702,13 +702,20 @@ fn promote_photo(s: &Session, id: PhotoId, fresh: Option<&ProbeInfo>, ops: &mut 
 }
 
 /// Record hashes a transfer can match, using the new content for browsed files that will be promoted.
-fn prepared_hashes(s: &Session, opts: &ImportOptions, items: &[PreparedItem]) -> HashMap<String, PhotoId> {
+fn prepared_hashes(
+    s: &Session,
+    opts: &ImportOptions,
+    items: &[PreparedItem],
+    changed: &std::collections::HashSet<PhotoId>,
+) -> HashMap<String, PhotoId> {
     let converted = items.iter().filter_map(|it| match it {
         PreparedItem::Ready(r) if r.generated_dng && !opts.local => r.info.content_hash.as_deref(),
         _ => None,
     });
-    let mut hashes =
-        super::scan::library_hashes(s.catalog.photos().filter(|p| !(p.local || p.deleted && opts.on_deleted == OnDeleted::Fresh)), converted);
+    let mut hashes = super::scan::library_hashes(
+        s.catalog.photos().filter(|p| !(p.local || p.deleted && opts.on_deleted == OnDeleted::Fresh || changed.contains(&p.id))),
+        converted,
+    );
     // A same-source virtual copy also has the DNG hash. Match the deleted master,
     // just as preparation did when it found the incoming raw's alias.
     if opts.on_deleted == OnDeleted::Restore {
@@ -803,9 +810,9 @@ fn restore_by_origin(s: &Session, ready: ReadyFile, id: PhotoId, cleanup: &mut V
     PreparedItem::Duplicate { path: ready.path, existing: Some(id), reason: "content", hash: Some(raw), restore: RestoreTarget::Keep, file: None }
 }
 
-fn existing_hashes(s: &Session) -> HashMap<String, PhotoId> {
+fn existing_hashes(s: &Session, changed: &std::collections::HashSet<PhotoId>) -> HashMap<String, PhotoId> {
     let mut index = HashMap::new();
-    for photo in s.catalog.photos().filter(|p| !p.local) {
+    for photo in s.catalog.photos().filter(|p| !p.local && !changed.contains(&p.id)) {
         if let Some(hash) = &photo.content_hash {
             index.entry(hash.clone()).or_insert(photo.id);
         }
@@ -950,7 +957,7 @@ pub fn commit_batch(
     // Current converted outputs, then this batch's additions and input aliases. Keep only the
     // hashes this batch asks about, even for a library of millions of photos.
     let mut batch = TransferBatch {
-        owners: prepared_hashes(s, opts, &prepared.items),
+        owners: prepared_hashes(s, opts, &prepared.items, &prepared.changed_files),
         restored: Default::default(),
         cleanup: Vec::new(),
         checks: &prepared.restore_checks,
@@ -986,7 +993,7 @@ pub fn commit_batch(
                 let existing = existing.or_else(|| {
                     let h = hash.as_ref()?;
                     batch.owners.get(h).copied().or_else(|| {
-                        let index = existing_by_hash.get_or_insert_with(|| existing_hashes(s));
+                        let index = existing_by_hash.get_or_insert_with(|| existing_hashes(s, &prepared.changed_files));
                         index.get(h).copied()
                     })
                 });
