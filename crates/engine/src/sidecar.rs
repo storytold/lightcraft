@@ -1277,7 +1277,8 @@ fn xml_text(s: &str) -> String {
 /// rotation (MWG has no way to say "mirrored"): the reader tells it from an upright packet by that size and turns
 /// it back with the file's orientation (#2674). One mirrored without a turn (2, 4), or a square one, looks the
 /// same either way, so it is written on the upright photo, as the reader takes it; MWG readers that apply the
-/// mirror place those boxes mirrored.
+/// mirror place those boxes mirrored. Boxes on the upright photo are written with a rotation of 0, so they are read as
+/// upright under either [`lightcraft_meta::RegionFrame`].
 fn with_regions(packet: String, p: &Photo, orientation: Option<lightcraft_meta::Orientation>) -> String {
     let regions = file_regions(p);
     if regions.is_empty() {
@@ -1308,7 +1309,9 @@ fn with_regions(packet: String, p: &Photo, orientation: Option<lightcraft_meta::
             // the stored frame is the upright one mirrored across a diagonal: 5 across the main one, 7 the other
             Some(lightcraft_meta::Orientation::Transpose) if mirrored_turn => (uy, ux, uh, uw, None),
             Some(lightcraft_meta::Orientation::Transverse) if mirrored_turn => (1.0 - uy, 1.0 - ux, uh, uw, None),
-            _ => (ux, uy, uw, uh, None),
+            // on the upright photo, and said to be: with no rotation stated, a library that reads such boxes as drawn on
+            // the photo as stored ([`XmpPrefs::region_frame`]) would turn or mirror them
+            _ => (ux, uy, uw, uh, Some("0.00000")),
         };
         x.push_str(&format!(
             "       <mwg-rs:Area rdf:parseType=\"Resource\">\n        <stArea:x>{cx:.6}</stArea:x>\n        <stArea:y>{cy:.6}</stArea:y>\n        <stArea:w>{w:.6}</stArea:w>\n        <stArea:h>{h:.6}</stArea:h>\n        <stArea:unit>normalized</stArea:unit>\n       </mwg-rs:Area>\n"
@@ -3302,6 +3305,33 @@ mod tests {
         assert!((r.x0 - 0.1).abs() < 1e-5 && (r.y0 - 0.2).abs() < 1e-5 && (r.x1 - 0.3).abs() < 1e-5 && (r.y1 - 0.4).abs() < 1e-5, "{r:?}");
     }
 
+    /// The boxes LightCraft writes come back where they were whichever way the library reads boxes that don't say how the
+    /// photo was turned (`regionFrame`), for every orientation and shape of photo.
+    #[test]
+    fn written_boxes_come_back_in_place_under_either_region_frame() {
+        use lightcraft_meta::{Orientation, RegionFrame};
+        for (w, h) in [(30, 40), (40, 40)] {
+            for o in (1..=8).map(Orientation::from_exif) {
+                let mut p = photo();
+                (p.width, p.height) = (w, h);
+                p.meta.regions = vec![region(0.1, 0.2, 0.3, 0.45, lightcraft_meta::RegionKind::Face, Some("Ann"), None)];
+                p.meta.file_orientation = Some(o);
+                let fresh = sidecar_packets(&p, &lightcraft_catalog::Catalog::new());
+                for x in [Some(fresh.packet), fresh.upright].into_iter().flatten() {
+                    for frame in [RegionFrame::Detect, RegionFrame::Stored] {
+                        let sc = parse_sidecar_with(&x, crate::crs::Target::Rendered, frame).unwrap();
+                        let mut q = photo();
+                        (q.width, q.height) = (w, h);
+                        merge_into(&mut q, &SidecarData { orientation: Some(o), ..sc }, &[], "now");
+                        let r = q.meta.regions[0].rect;
+                        let off = [r.x0 - 0.1, r.y0 - 0.2, r.x1 - 0.3, r.y1 - 0.45].into_iter().fold(0.0, |m: f64, d| m.max(d.abs()));
+                        assert!(off < 1e-5, "{w}x{h} {o:?} {frame:?}: {r:?}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn saving_fits_regions_and_names_to_the_sidecar_it_replaces() {
         use lightcraft_meta::RegionKind::Face;
@@ -3381,10 +3411,10 @@ mod tests {
             (Rotate90, Some("-1.57080"), [0.4, 0.8, 0.4, 0.2], (40, 30)),
             (Rotate270, Some("1.57080"), [0.6, 0.2, 0.4, 0.2], (40, 30)),
             (Rotate180, Some("3.14159"), [0.8, 0.6, 0.2, 0.4], (40, 30)),
-            (Normal, None, [0.2, 0.4, 0.2, 0.4], (40, 30)),
+            (Normal, Some("0.00000"), [0.2, 0.4, 0.2, 0.4], (40, 30)),
             // mirrored without a turn: upright (MWG can't tell it apart)
-            (FlipH, None, [0.2, 0.4, 0.2, 0.4], (40, 30)),
-            (FlipV, None, [0.2, 0.4, 0.2, 0.4], (40, 30)),
+            (FlipH, Some("0.00000"), [0.2, 0.4, 0.2, 0.4], (40, 30)),
+            (FlipV, Some("0.00000"), [0.2, 0.4, 0.2, 0.4], (40, 30)),
             // mirrored and turned: the stored frame, with the stored size
             (Transpose, None, [0.4, 0.2, 0.4, 0.2], (30, 40)),
             (Transverse, None, [0.6, 0.8, 0.4, 0.2], (30, 40)),
@@ -3610,7 +3640,7 @@ mod tests {
             let x = save_over(&path, &p);
             assert!(!x.contains("AppliedToDimensions") && x.contains("stArea:unit=\"pixel\""), "{o:?}: {x}");
             assert!(near(read_back(&x, o)), "{o:?}: {:?} {x}", read_back(&x, o));
-            assert_eq!(x.contains("mwg-rs:Rotation"), o == Rotate90, "{o:?}");
+            assert_eq!(x.contains("<mwg-rs:Rotation>-1.57080<"), o == Rotate90, "{o:?}");
             assert_eq!(save_over(&path, &p), x, "{o:?}: stable");
 
             // with no pixel box to keep, the list has its size and 5, 7 are in the stored frame
@@ -4008,7 +4038,7 @@ mod tests {
         assert_eq!(upright_orientation(&file.to_string_lossy(), u64::MAX).kept, Some(lightcraft_meta::Orientation::Rotate90));
         p.source = Source::File { path: file.to_string_lossy().into() };
         p.meta.file_orientation = None;
-        assert!(!sidecar_packet(&p, &lightcraft_catalog::Catalog::new()).contains("mwg-rs:Rotation"));
+        assert!(!sidecar_packet(&p, &lightcraft_catalog::Catalog::new()).contains("<mwg-rs:Rotation>-1.57080<"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

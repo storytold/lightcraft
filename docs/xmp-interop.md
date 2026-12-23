@@ -192,7 +192,8 @@ write them, from sidecars and from XMP embedded in the file. Named faces become 
   entry with a `mwg-rs:Rotation`, which makes readers take the whole list as marked by rotation), those boxes are
   written upright. A photo
   mirrored without a turn (2, 4) or a square one looks the same either way, so its boxes are written upright, as
-  LightCraft reads them; MWG readers that apply the mirror place those mirrored. Orientation 1 is written upright. The file's orientation is the one
+  LightCraft reads them; MWG readers that apply the mirror place those mirrored. Orientation 1 is written upright. Boxes written
+  upright carry a `mwg-rs:Rotation` of 0, so they are read as upright under either `regionFrame` setting (below). The file's orientation is the one
   the import read, kept in the catalog: a save doesn't read the photo file for it, and neither does reading a sidecar
   back (Read Metadata from File, Synchronize Folder) when the catalog knows it. For a photo catalogued before LightCraft
   kept it, a save with face boxes to write reads it from the file, by the import's rule (a raw is read whole, within

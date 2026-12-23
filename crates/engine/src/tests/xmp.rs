@@ -3871,7 +3871,10 @@ fn an_orientation_only_xmp_states_turns_neither_the_size_nor_the_boxes() {
     s.commit("Name", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
     s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
     let x = std::fs::read_to_string(src.join("x.xmp")).unwrap();
-    assert!(!x.contains("mwg-rs:Rotation") && x.contains("<stArea:x>0.200000</stArea:x>") && x.contains("<stDim:w>32</stDim:w>"), "as shown: {x}");
+    assert!(
+        x.contains("<mwg-rs:Rotation>0.00000<") && x.contains("<stArea:x>0.200000</stArea:x>") && x.contains("<stDim:w>32</stDim:w>"),
+        "as shown: {x}"
+    );
 
     // as catalogued before the orientation was kept: Read Metadata from File probes it the way the import does
     let mut meta = s.catalog.photo(id).unwrap().meta.clone();
