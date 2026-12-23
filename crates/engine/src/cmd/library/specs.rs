@@ -1155,7 +1155,14 @@ pub fn specs() -> Vec<CommandSpec> {
                             m.keywords.retain(|x| !removed.contains(&clean(x).to_lowercase()));
                         }
                         // (a position given is written to the sidecar even when the library already holds it)
-                        ops.push(if country_code.is_some() && gps.is_none() { Op::set_meta(ph, m) } else { Op::SetMeta { id, meta: Box::new(m) } });
+                        if country_code.is_some() && gps.is_none() {
+                            // the code it already has: no empty undo step, which would clear the redo history
+                            if m != ph.meta {
+                                ops.push(Op::set_meta(ph, m));
+                            }
+                        } else {
+                            ops.push(Op::SetMeta { id, meta: Box::new(m) });
+                        }
                     }
                     let n = ops.len();
                     if n == 0 {
