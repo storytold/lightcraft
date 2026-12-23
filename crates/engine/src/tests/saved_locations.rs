@@ -3,7 +3,7 @@
 //! set aside, never a panic), and private locations stripping the location from exports of the
 //! photos inside them, and only those.
 
-use lightcraft_catalog::PhotoId;
+use lightcraft_catalog::{Op, PhotoId};
 use serde_json::{Value, json};
 
 use crate::export::{ExportOptions, export_photo};
@@ -69,6 +69,26 @@ fn locations_count_the_photos_inside_them_across_the_antimeridian_and_a_pole() {
     assert!(s.catalog.photo(p[0]).unwrap().meta.gps.is_some());
     // not undo steps: Edit ▸ Undo is still about the photos
     assert_eq!(s.undo.last().map(|u| u.label.as_str()), Some("Set GPS Coordinates"));
+}
+
+#[test]
+fn photos_only_browsed_in_local_are_not_counted_as_library_photos() {
+    let mut s = Session::with_demo();
+    let p = ids(&s, 2);
+    place(&mut s, p[0], 48.8584, 2.2945);
+    place(&mut s, p[1], 48.8606, 2.2900);
+    let paris = add(&mut s, json!({"name": "Paris", "lat": 48.8584, "lon": 2.2945, "radius": 1000}));
+    let trips = folder(&mut s, json!({"name": "Trips"}));
+    s.execute("map.location.update", &json!({"id": paris["id"], "folder": trips["id"]})).unwrap();
+    let folder_ids = |s: &mut Session| s.execute("map.folder.photos", &json!({"id": trips["id"]})).unwrap()["ids"].clone();
+    let before = (listed(&mut s)[0]["photos"].as_u64().unwrap(), folders(&mut s)[0]["photos"].as_u64().unwrap());
+    assert!(ids_in(&mut s, &paris["id"]).contains(&p[1].0) && folder_ids(&mut s).as_array().unwrap().contains(&json!(p[1].0)));
+    // the second photo is now one seen while browsing a folder, not a library photo
+    s.execute_fn("test.local", |s| s.apply_system(Op::SetLocal { id: p[1], local: true }).map(|()| Value::Null)).unwrap();
+    let after = (listed(&mut s)[0]["photos"].as_u64().unwrap(), folders(&mut s)[0]["photos"].as_u64().unwrap());
+    assert!(after.0 < before.0 && after.1 < before.1, "{before:?} -> {after:?}");
+    assert_eq!(ids_in(&mut s, &paris["id"]), [p[0].0]);
+    assert_eq!(folder_ids(&mut s), json!([p[0].0]));
 }
 
 #[test]

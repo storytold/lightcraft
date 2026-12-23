@@ -8,6 +8,51 @@
   every Z, and numbers in a name count by value (Trip 2 before Trip 10), as Folders already does. `keyword.list`
   returns the same order.
 
+### Saved locations count library photos only
+- For agents and scripts, a saved location's `photos` count and the ids from `map.location.photos` and
+  `map.folder.photos` (without `inView`) no longer include photos that were only browsed in Local and never added to
+  the library. A location folder's `photos` count follows. `inView` still counts the photos in view, so it can be the
+  larger of the two while a Local folder is shown. The Saved Locations panel is unchanged.
+
+### Move Files to Trash from automation
+- `photo.trashFiles` removes the selected photos or the photos named in `ids` from the library and moves
+  their files and unshared XMP sidecars to the system Trash. This runs immediately, without a confirmation.
+  To do the same for all photos in Recently Deleted, use `library.emptyRecentlyDeleted {"files": "trash"}`.
+  Empty Recently Deleted still keeps files on disk by default.
+- If a file needs to move and its disk has no Trash, the photo and file stay in place and the result lists
+  the photo ID in `noTrash`. A file shared with a photo that stays in the library stays on disk, so the
+  selected photo's record can be removed without appearing in `noTrash`. Passing `"noTrash": "delete"`
+  explicitly allows permanent erasure on those disks. Undo can restore the library records and recover
+  files still available in the Trash. It cannot recover erased files. Where the system cannot tell in
+  advance that a disk has no Trash (as on Linux), the first `"noTrash": "delete"` call erases nothing: it
+  returns the photo in `noTrash` with a `retryOf`, and erasing needs a second call with that report.
+- To retry `photo.trashFiles`, pass the approved photo IDs in `ids` together with the report's
+  `retryOf` value and `"noTrash": "delete"`. The report does not select the photos for you.
+- For Empty Recently Deleted, pass `retryOf` with `"files": "trash"` and `"noTrash": "delete"` to
+  target only reported photos still in the bin. Without `retryOf`, the entire current bin is targeted.
+- If a file was replaced or relinked between attempts, check `changedOriginals` in the result. Verify
+  each listed photo's current file and get fresh approval before retrying. After restarting LightCraft,
+  request a new `noTrash` list before allowing permanent deletion.
+- `sidecarsLeft` reports XMP sidecars left behind for originals that moved or were erased. Sidecars stay
+  on disk after permanent erasure, when another photo needs them, or when the sidecar move fails.
+  If an original's move fails, its sidecars stay with it.
+- If Undo cannot put a file back, run Redo, clear the obstruction at the original path, then run Undo
+  again. If a new edit discarded Redo, or a failed command left a restore pending outside history,
+  clear the obstruction and run `library.retryTrashRestores` in the same session. A pending XMP
+  sidecar stays in the Trash until the retry can verify the original at its old path.
+- Restore requests do not survive a restart. After an interruption, check the system Trash for missing
+  originals and sidecars and put them back manually before repeating cleanup.
+- Keep other programs from changing files during permanent deletion. The identity check and removal
+  are separate operations. If catalog removal unexpectedly fails after erasure, the error identifies
+  the erased originals. `library.lastFailedTrashCommit` lists their IDs, paths and whether each record
+  was removed. Neither Undo nor the system Trash can recover permanently erased files.
+- A home Trash that is a symbolic link you own is used where it leads, if that folder is yours and private
+  (or inside a private folder of yours). It takes only files on the disk it leads to; a file on another
+  disk, including the disk the link itself is on, uses that disk's own Trash. `files/`, `info/` and a
+  disk's own Trash must not be links.
+- An external disk can use its own Trash even when the home Trash cannot be created. Moving files to
+  the Trash is unavailable on Windows and in the browser.
+
 ### Fewer file checks for the Missing Photos count
 - With My Photos open, LightCraft checks library files in the background and updates the count as files
   disappear or return. It checks new and moved files as they change. Rating a photo, adding a keyword or
