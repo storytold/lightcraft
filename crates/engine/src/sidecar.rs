@@ -254,6 +254,7 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
         scan_lens_make: lc("scanLensMake"),
         // LightCraft writes both with one value: where they differ another app changed the standard property
         // (keeping the `lc:` one it doesn't know), so that one wins; `lc:location` is for a sidecar with only it
+        // or with a blank standard one (the parser reads that as missing)
         location: m.sublocation.clone().or_else(|| lc("location")),
         city: m.city.clone(),
         state: m.state.clone(),
