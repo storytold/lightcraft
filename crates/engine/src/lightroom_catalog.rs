@@ -1024,8 +1024,10 @@ fn mapped_settings(
     if invalid_switch && let Some(fields) = partial.as_object_mut() {
         fields.remove("crop");
     }
-    catalog_crop(&mut partial, orientation, stored_aspect);
-    catalog_masks(&mut partial, in_photo_frame(orientation, user));
+    // the crop is in the photo's turned frame like the masks, whether the row is edited or untouched
+    let frame = in_photo_frame(orientation, user);
+    catalog_crop(&mut partial, frame, stored_aspect);
+    catalog_masks(&mut partial, frame);
     if deferred > 0 {
         unknown.push("Deferred Lightroom adjustments (-999999)".into());
     }
@@ -1119,12 +1121,11 @@ fn kept_before_row(existing_id: Option<PhotoId>, kept: &HashMap<PhotoId, bool>, 
 
 /// Lightroom doesn't count a crop as a develop adjustment, so an untouched photo still takes the crop of
 /// its mapped catalog settings (`partial`), and only that: it is edited when the crop changes its frame.
-/// The catalog's crop is in the frame Lightroom shows, so it turns with the photo's own Rotate Left / Right.
+/// The mapped crop is already in the photo's own frame, its Rotate Left / Right included ([`mapped_settings`]).
 fn untouched_crop(p: &mut Photo, partial: &Value, now: &str) {
     let Some(crop) = partial.get("crop") else { return };
-    let mut cropped = lightcraft_develop::apply_partial(&p.develop, &json!({ "crop": crop }), 1.0);
+    let cropped = lightcraft_develop::apply_partial(&p.develop, &json!({ "crop": crop }), 1.0);
     if cropped.crop != p.develop.crop {
-        cropped.crop.geometry.rect = p.develop.orientation.map_norm_rect(cropped.crop.geometry.rect);
         p.develop = Arc::new(cropped);
         p.edited = Some(now.to_string());
     }
@@ -1185,7 +1186,7 @@ fn catalog_crop(partial: &mut Value, orientation: Orientation, stored_aspect: f6
 
 /// The catalog's orientation (the stored image to the photo as Lightroom shows it), then the
 /// photo's own Rotate Left / Right and Flip in LightCraft (`user`), which an update of a photo
-/// already in the library keeps: the frame LightCraft draws masks in.
+/// already in the library keeps: the frame LightCraft draws the crop and masks in.
 fn in_photo_frame(catalog: Orientation, user: Orientation) -> Orientation {
     let (flip, turns) = user.to_parts();
     let o = if flip { catalog.flipped_h() } else { catalog };
