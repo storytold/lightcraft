@@ -61,7 +61,12 @@ fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
     let regrouped: std::collections::HashSet<PhotoId> = auto.iter().map(|i| rows[*i].0).collect();
     let mut next = s.catalog.photos().filter(|p| !regrouped.contains(&p.id)).filter_map(|p| p.analysis.and_then(|a| a.group)).max().unwrap_or(0) + 1;
     let mut group_of: Vec<Option<u32>> = vec![None; rows.len()];
-    for w in auto.windows(2) {
+    // A photo and its virtual copies are one shot, not look-alikes: the first of them stands for the
+    // rest, which then join its burst.
+    let shot = |i: usize| s.catalog.photo(rows[i].0).and_then(|p| p.copy_of).unwrap_or(rows[i].0);
+    let mut first_of: std::collections::HashMap<PhotoId, usize> = Default::default();
+    let shots: Vec<usize> = auto.iter().copied().filter(|i| *first_of.entry(shot(*i)).or_insert(*i) == *i).collect();
+    for w in shots.windows(2) {
         let (i, j) = (w[0], w[1]);
         let (a, b) = (&rows[i], &rows[j]);
         let close = matches!((a.1, b.1), (Some(x), Some(y)) if (y.saturating_sub(x)).unsigned_abs() as f64 <= gap);
@@ -73,6 +78,8 @@ fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
             group_of[j] = Some(g);
         }
     }
+    let group_of: Vec<Option<u32>> =
+        (0..rows.len()).map(|i| first_of.get(&shot(i)).filter(|_| kept[i].is_none()).and_then(|first| group_of[*first])).collect();
     let mut best: std::collections::HashMap<u32, (usize, f32)> = Default::default();
     for (i, g) in group_of.iter().enumerate() {
         if let Some(g) = g {

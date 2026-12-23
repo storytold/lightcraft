@@ -260,3 +260,30 @@ fn culling_again_keeps_bursts_arranged_by_hand() {
     let _ = std::fs::remove_dir_all(&one);
     let _ = std::fs::remove_dir_all(&two);
 }
+
+/// A photo and its virtual copy are the same shot: no burst by themselves, and in the same burst when
+/// there are real look-alikes.
+#[test]
+fn a_virtual_copy_is_no_look_alike_of_its_photo() {
+    let dir = burst_files("virtual-copy", 0);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [dir.to_string_lossy()]})).unwrap();
+    let mut shots: Vec<(String, PhotoId)> = s.catalog.photos().map(|p| (p.file_name.clone(), p.id)).collect();
+    shots.sort();
+    for (i, (_, id)) in shots.iter().enumerate() {
+        s.commit("t", Op::SetCaptured { id: *id, captured: Some(format!("2026-05-01T10:00:0{i}")) }).unwrap();
+    }
+    let photo = shots[0].1;
+    let made = s.execute("photo.virtualCopy", &json!({"ids": [photo.0]})).unwrap();
+    let copy = PhotoId(made["ids"][0].as_u64().unwrap());
+    let r = s.execute("photo.analyze", &json!({"ids": [photo.0, copy.0], "pickBest": true})).unwrap();
+    assert_eq!((&r["groups"], &r["picked"]), (&json!(0), &json!(0)), "{r}");
+    assert_eq!((an(&s, photo).group, an(&s, copy).group), (None, None));
+    let all: Vec<PhotoId> = shots.iter().map(|p| p.1).chain([copy]).collect();
+    let r = s.execute("photo.analyze", &json!({"ids": all.iter().map(|p| p.0).collect::<Vec<_>>()})).unwrap();
+    assert_eq!(r["groups"], 1, "{r}");
+    assert!(an(&s, copy).group.is_some());
+    assert!(all.iter().all(|id| an(&s, *id).group == an(&s, copy).group), "one burst: {r}");
+    assert_eq!(all.iter().filter(|id| an(&s, **id).best).count(), 1, "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

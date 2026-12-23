@@ -25,6 +25,11 @@
   grey and **+** no longer offered to put the new keyword inside the picked one. Now the pick and the open levels
   move with the keyword, as they do when it is renamed in the Keyword List itself.
 
+### Assisted Culling counts a photo and its virtual copy as one shot
+- A photo and its virtual copy were grouped as a burst of two look-alike shots, and one of them could be picked as
+  the best. By themselves they are no burst now. When there are real look-alike shots, the copy joins the burst its
+  photo is in.
+
 ### Saved locations count library photos only
 - For agents and scripts, a saved location's `photos` count and the ids from `map.location.photos` and
   `map.folder.photos` (without `inView`) no longer include photos that were only browsed in Local and never added to
