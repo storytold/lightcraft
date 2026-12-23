@@ -547,8 +547,8 @@ fn shrunk(r: &lightcraft_merge::PanoResult, areas: &[(f64, f64)]) -> f64 {
 
 /// A panorama stitched from frames the plan made smaller must still reach its floor (megapixels,
 /// [`panorama_floor`] of `floor`'s `max_megapixels`, [`floor_options`], and its own size at its
-/// photos' resolution, which for a panorama under 40 MP is held to its size over how much smaller
-/// its frames are, [`below_floor`]): the plan keeps enough of their pixels for the rest
+/// photos' resolution; a floor that is its own size or the 40 MP least is held to what its frames
+/// give, [`below_floor`]): the plan keeps enough of their pixels for the rest
 /// ([`plan_memory`]), but their overlap is known only once they are stitched, and a stitch makes
 /// no more pixels than its frames give. Refused when it doesn't (never on a guessed memory), naming the panorama's size as the
 /// `maxMegapixels` that would have kept it, when one would ([`pano_remedy`]).
@@ -567,16 +567,18 @@ fn reaches_floor(r: &lightcraft_merge::PanoResult, floor: &PanoOptions, areas: &
 
 /// Whether a panorama of `canvas` megapixels, stitched from frames `shrink` times smaller than its
 /// photos, falls under its `floor` (the stitch's own rounding aside). A floor that is the
-/// panorama's own size (`canvas × shrink`, [`panorama_floor`]: under 40 MP) is held to what the
-/// frames give, its size over `shrink`, which is the canvas: the plan made the frames smaller, and
-/// the same photos decoded at full size would have made that panorama. Never when its photos
-/// weren't made smaller.
+/// panorama's own size (`canvas × shrink`, [`panorama_floor`]: under 40 MP) or the 40 MP least
+/// ([`MIN_PANORAMA_MEGAPIXELS`], when the own size is that or more) is held to what the frames
+/// give, which is the canvas: the plan made the frames smaller, and the same photos decoded at
+/// full size would have made that panorama. Only a smaller size asked for (`maxMegapixels`)
+/// under the own size is kept as the floor. Never when its photos weren't made smaller.
 pub(crate) fn below_floor(canvas: f64, shrink: f64, floor: f64) -> bool {
     if shrink <= 1.0 {
         return false;
     }
     // (the own size reaches the floor through a division and a product: a rounding apart)
-    let floor = if floor >= canvas * shrink * (1.0 - 1e-9) { canvas } else { floor };
+    let least = floor >= MIN_PANORAMA_MEGAPIXELS * (1.0 - 1e-9);
+    let floor = if least || floor >= canvas * shrink * (1.0 - 1e-9) { canvas } else { floor };
     canvas < floor * 0.98
 }
 

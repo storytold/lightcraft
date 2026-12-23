@@ -1136,8 +1136,10 @@ fn frames_made_smaller_keep_enough_pixels_for_the_floor() {
     let large = plan_memory(&panorama(), &photos, 5e9).unwrap().expect("made smaller, not refused");
     assert!(3.0 * photos[0].decoded(Some(large)) < 80e6, "{large}");
     assert!(holds(&panorama(), &photos, 5e9, Some(large + 1), None).is_err(), "as large as fits");
-    // after the stitch: 30 MP from frames four times smaller than the photos is under 40 MP
-    assert!(below_floor(30.0, 4.0, 40.0));
+    // after the stitch: the 40 MP least is held to what the frames give, as the same photos at full
+    // size would have made it: 22.5 MP of an own 45 MP from frames twice as small (three 10,000 px
+    // squares) is not refused, nor 30 MP from frames four times smaller
+    assert!(!below_floor(22.5, 2.0, 40.0) && !below_floor(30.0, 4.0, 40.0));
     assert!(!below_floor(40.0, 4.0, 40.0) && !below_floor(45.0, 4.0, 40.0));
     assert!(!below_floor(30.0, 1.0, 40.0), "not made smaller: its own size");
     // a panorama whose own size (canvas × shrink) is its floor is held to the canvas: not refused

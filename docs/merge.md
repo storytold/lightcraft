@@ -199,8 +199,9 @@ RGB space.
   it keep at least twice the floor's pixels (a panorama is taken to keep half its frames' pixels, their overlap aside;
   for an HDR panorama, in whichever bracket makes the fewest), and a panorama of smaller frames that still comes out
   under its floor (the overlap is known only after the stitch) is refused then, when the memory is known (a floor that
-  is the panorama's own size, under 40 MP, is held to that size over how much smaller its frames are, so such a
-  panorama isn't refused for the pixels they lack); on a
+  is the panorama's own size, under 40 MP, or the 40 MP least, is held to what its frames give, so such a
+  panorama isn't refused for the pixels they lack; only a smaller `maxMegapixels` asked for, under the own size,
+  is kept as its floor); on a
   guessed memory it is kept, below its floor. They are decoded as large as fits and still leaves the panorama as large
   as memory allows (frames above about 1/25 of the memory in pixels leave less room for projecting it): the result
   says `limit: "memory"` (or `"asked"`, when a smaller `maxMegapixels` holds it below what memory allows), and
