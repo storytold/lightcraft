@@ -1393,3 +1393,16 @@ fn off_macos_the_window_full_screen_row_keeps_its_label_key_and_check_mark() {
     a.window_is_fullscreen = true;
     assert_eq!(window_full_screen_row(&a), ("Enter Full Screen".into(), Some("Cmd+Shift+F".into()), Some(true)));
 }
+
+/// The Before/After submenu ticks the layout that is on, and only that one.
+#[test]
+fn the_before_after_layout_in_use_is_ticked() {
+    let ids = ["view.beforeAfter", "view.beforeAfterTopBottom", "view.beforeAfterSplit", "view.beforeAfterSplitTopBottom"];
+    let mut a = app();
+    for on in ids {
+        run_item(&mut a, on, Value::Null).unwrap();
+        for id in ids {
+            assert_eq!(checked(&a, id), Some(id == on), "{id} with {on} on");
+        }
+    }
+}
