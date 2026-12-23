@@ -275,6 +275,32 @@ fn notch(h: &mut Headless, dy: f32) {
     h.step();
 }
 
+/// A tall Edit panel used to rebuild every slider in the dock's measuring pass, even when only the grid moved.
+#[test]
+fn docked_edit_sliders_replay_while_the_grid_scrolls() {
+    use crate::widgets::slider_builds;
+
+    let initial = slider_builds();
+    let mut h = demo("photoGrid");
+    h.app.ui.open_sections = ["light", "color", "effects", "detail", "optics", "lensBlur", "calibration"].map(String::from).to_vec();
+    let result = h.request("ui.set", json!({"right": "edit"}), T);
+    assert_eq!(result["ok"], true, "{result}");
+    assert!(h.settle(SETTLE));
+    let settled = slider_builds();
+    assert!(settled > initial, "Edit built no sliders");
+    let panel = widget(&h, "panel:right_panel");
+    let point = widget(&h, "grid:scroll").center();
+    assert!(!panel.contains(point));
+    let before = grid_y(&h);
+    h.events.push(egui::Event::PointerMoved(point));
+    h.step();
+    notch(&mut h, -1.0);
+    h.step();
+    assert!(grid_y(&h) > before, "the grid did not scroll");
+    assert_eq!(slider_builds(), settled, "scrolling the grid rebuilt Edit sliders");
+    assert!(panel.contains_rect(widget(&h, "slider:light.exposure")));
+}
+
 /// A mouse wheel notch scrolls the grid a third of its height, as in Lightroom (two rows of six), not the
 /// `theme::WHEEL_LINE_POINTS` a side panel scrolls: at big thumbnails that was a quarter of a row. Exactly
 /// a third, not whole rows, so the photos don't land where the last ones were, and at once, without a

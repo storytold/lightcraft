@@ -619,7 +619,12 @@ impl PanelSpecs<Panel> for Specs {
         // LightCraft's panels frame and pad their own content, as they did before the dock: the dock shows their
         // bodies edge to edge, without its panel padding (only a document's group does that; LightCraft has no OS
         // windows for the kind to change). A framework gap: no body-padding option of its own.
-        if *panel == Panel::Canvas { spec.canvas() } else { spec.window_kind(WindowKind::Document) }
+        match panel {
+            Panel::Canvas => spec.canvas(),
+            // Tools lays out its own body. A dock measurement pass would rebuild its memoized sliders.
+            Panel::Tools => spec.window_kind(WindowKind::Document).host_body(),
+            _ => spec.window_kind(WindowKind::Document),
+        }
     }
 
     fn permissions(&self, panel: &Panel) -> Permissions {
