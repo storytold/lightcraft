@@ -107,6 +107,189 @@ fn release(h: &mut Headless, at: Pos2) {
     h.settle(SETTLE);
 }
 
+fn preview_count(h: &Headless) -> u64 {
+    h.view
+        .accesskit
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .find_map(|(_, node)| {
+            let text = node.label().or(node.value())?;
+            if !text.contains("match ·") {
+                return None;
+            }
+            text.split_whitespace().next()?.parse::<u64>().ok()
+        })
+        .expect("visible matching photo count")
+}
+
+fn jpeg_and_raw() -> lightcraft_engine::Session {
+    use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
+    let mut s = lightcraft_engine::Session::new();
+    for (id, format, kind) in [(1, "JPEG", MediaKind::Image), (2, "RAW", MediaKind::Raw)] {
+        let mut photo = Photo::new(PhotoId(id), Source::Demo { scene: 0 }, format, format, 64, 64, "2026-01-01T00:00:00");
+        photo.kind = kind;
+        photo.rating = 5;
+        s.commit("fixture", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    }
+    s
+}
+
+#[test]
+fn editing_a_jpeg_view_of_a_raw_album_does_not_widen_the_empty_intersection() {
+    let mut s = jpeg_and_raw();
+    let raw = s.execute("album.createSmart", &json!({"name":"Raw","rules":{"kind":"raw"}})).unwrap();
+    s.execute("library.source", &json!({"kind":"album","id":raw["id"]})).unwrap();
+    s.execute("library.filter", &json!({"jpegOnly":true})).unwrap();
+    let saved = s.execute("album.createSmart", &json!({"name":"JPEG in Raw"})).unwrap();
+    assert_eq!(saved["count"], 0);
+    let mut h = Headless::new(LightcraftApp::new(s, Services { png: None, ..Default::default() }), [1200.0, 1000.0], 1.0);
+    h.view.ctx.enable_accesskit();
+    for clear_kind in [false, true] {
+        h.app.run("dialog.smartAlbum", json!({"id":saved["id"]})).unwrap();
+        set_rules(&mut h, vec![rule(5)]);
+        assert_eq!(preview_count(&h), 0);
+        if clear_kind {
+            let toggle = widget(&h, "field:smartKind").center();
+            pointer(&mut h, toggle, Some(true));
+            h.step();
+            release(&mut h, toggle);
+            assert_eq!(preview_count(&h), 1, "clearing Raw admits the JPEG only");
+        }
+        let expected = preview_count(&h);
+        let dlg = h.app.ui.dialog.take().unwrap();
+        assert_eq!(crate::dialogs::confirm_dialog(&mut h.app, &dlg).unwrap()["count"], expected);
+    }
+}
+
+#[test]
+fn clearing_a_smart_album_condition_cannot_erase_another_clients_replacement() {
+    use lightcraft_catalog::AlbumId;
+    for (field, initial, replacement) in [
+        ("field:smartMissing", json!({"missing":"caption"}), json!({"missing":"gps"})),
+        ("field:smartKind", json!({"kind":"raw"}), json!({"kind":"video"})),
+    ] {
+        let mut s = jpeg_and_raw();
+        s.execute("photo.setMeta", &json!({"ids":[1],"caption":"Sunset"})).unwrap();
+        let id = s.execute("album.createSmart", &json!({"name":"Proofs","rules":initial})).unwrap()["id"].as_u64().unwrap();
+        let mut h = Headless::new(LightcraftApp::new(s, Services { png: None, ..Default::default() }), [1200.0, 1000.0], 1.0);
+        h.view.ctx.enable_accesskit();
+        h.app.run("dialog.smartAlbum", json!({"id":id})).unwrap();
+        set_rules(&mut h, vec![rule(5)]);
+        assert_eq!(preview_count(&h), 1);
+        let toggle = widget(&h, field).center();
+        pointer(&mut h, toggle, Some(true));
+        h.step();
+        release(&mut h, toggle);
+        assert_eq!(preview_count(&h), 2);
+
+        h.app.session.execute("album.setRules", &json!({"id":id, "rules":replacement})).unwrap();
+        let updated = h.app.session.catalog.album(AlbumId(id)).unwrap().clone();
+        let draft = h.app.ui.dialog.clone().unwrap();
+        let warning = crate::dialogs::confirm_dialog(&mut h.app, &draft).unwrap_err();
+        h.settle(SETTLE);
+        assert!(
+            h.view
+                .accesskit
+                .as_ref()
+                .unwrap()
+                .nodes
+                .iter()
+                .any(|(_, node)| { node.live() == Some(egui::accesskit::Live::Polite) && node.label().or(node.value()) == Some(warning.as_str()) }),
+            "the editor announces the conflict"
+        );
+        let response = h.request("ui.dialog.confirm", json!({}), T);
+        assert_eq!(response["ok"], false, "{response}");
+        assert!(h.app.ui.dialog.is_some());
+        assert_eq!(h.app.session.catalog.album(AlbumId(id)), Some(&updated));
+
+        // Reopening and deliberately clearing the replacement is still possible.
+        h.app.run("dialog.smartAlbum", json!({"id":id})).unwrap();
+        h.settle(SETTLE);
+        let toggle = widget(&h, field).center();
+        pointer(&mut h, toggle, Some(true));
+        h.step();
+        release(&mut h, toggle);
+        // A change elsewhere in the catalog is not a competing edit to these rules.
+        h.app.session.execute("photo.rate", &json!({"ids":[1],"rating":4})).unwrap();
+        let draft = h.app.ui.dialog.take().unwrap();
+        assert_eq!(crate::dialogs::confirm_dialog(&mut h.app, &draft).unwrap()["count"], 2);
+    }
+}
+
+#[test]
+fn clearing_only_jpeg_keeps_raw_on_the_next_edit() {
+    let mut s = jpeg_and_raw();
+    let album = s.execute("album.createSmart", &json!({"name":"Both","rules":{"kind":"raw","jpegOnly":true}})).unwrap();
+    let mut h = Headless::new(LightcraftApp::new(s, Services { png: None, ..Default::default() }), [1200.0, 1000.0], 1.0);
+    h.view.ctx.enable_accesskit();
+    for (field, before, after) in [(Some("field:smartJpeg"), 0, 1), (None, 1, 1), (Some("field:smartKind"), 1, 2)] {
+        h.app.run("dialog.smartAlbum", json!({"id":album["id"]})).unwrap();
+        set_rules(&mut h, vec![rule(5)]);
+        assert_eq!(preview_count(&h), before);
+        if let Some(field) = field {
+            let toggle = widget(&h, field).center();
+            pointer(&mut h, toggle, Some(true));
+            h.step();
+            release(&mut h, toggle);
+        }
+        assert_eq!(preview_count(&h), after);
+        let dlg = h.app.ui.dialog.take().unwrap();
+        assert_eq!(crate::dialogs::confirm_dialog(&mut h.app, &dlg).unwrap()["count"], after);
+    }
+}
+
+#[test]
+fn smart_album_preview_and_confirmation_keep_the_saved_jpeg_filter_until_removed() {
+    use lightcraft_catalog::AlbumId;
+    let mut s = jpeg_and_raw();
+    s.execute("library.filter", &json!({"jpegOnly":true})).unwrap();
+    let id = s.execute("album.createSmart", &json!({"name":"JPEG only"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("library.clearFilter", &json!({})).unwrap();
+    let mut h = Headless::new(LightcraftApp::new(s, Services { png: None, ..Default::default() }), [1200.0, 1000.0], 1.0);
+    h.view.ctx.enable_accesskit();
+    for remove in [false, true] {
+        h.app.run("dialog.smartAlbum", json!({"id":id})).unwrap();
+        set_rules(&mut h, vec![rule(5)]);
+        assert_eq!(preview_count(&h), 1, "only the JPEG matches both constraints");
+        if remove {
+            let checkbox = |h: &Headless| {
+                let host = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).expect("AccessKit is on");
+                let tree = host.update();
+                let (id, node) = tree
+                    .nodes
+                    .iter()
+                    .find(|(_, n)| n.role() == egui::accesskit::Role::CheckBox && n.label() == Some("JPEG photos only"))
+                    .expect("named JPEG checkbox");
+                (tree.focus == *id, node.toggled())
+            };
+            for _ in 0..12 {
+                if checkbox(&h).0 {
+                    break;
+                }
+                key(&mut h, "Tab");
+            }
+            assert_eq!(checkbox(&h), (true, Some(egui::accesskit::Toggled::True)));
+            key(&mut h, "Space");
+            assert_eq!(checkbox(&h).1, Some(egui::accesskit::Toggled::False));
+            assert_eq!(preview_count(&h), 2);
+            key(&mut h, "Space");
+            assert_eq!(preview_count(&h), 1);
+            let toggle = widget(&h, "field:smartJpeg").center();
+            pointer(&mut h, toggle, Some(true));
+            h.step();
+            release(&mut h, toggle);
+            assert_eq!(preview_count(&h), 2, "the RAW photo now matches too");
+        }
+        let expected = preview_count(&h);
+        let dlg = h.app.ui.dialog.take().unwrap();
+        assert_eq!(crate::dialogs::confirm_dialog(&mut h.app, &dlg).unwrap()["count"], expected);
+    }
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.catalog.album_count(AlbumId(id)), 1);
+}
+
 #[test]
 fn smart_album_preview_includes_the_saved_missing_condition_until_removed() {
     let mut s = lightcraft_engine::Session::with_demo();
@@ -118,34 +301,18 @@ fn smart_album_preview_includes_the_saved_missing_condition_until_removed() {
     let id = s.execute("album.createSmart", &json!({"name":"Uncaptioned","rules":{"missing":"caption"}})).unwrap()["id"].as_u64().unwrap();
     let mut h = Headless::new(LightcraftApp::new(s, Services { png: None, ..Default::default() }), [1200.0, 1000.0], 1.0);
     h.view.ctx.enable_accesskit();
-    let count = |h: &Headless| {
-        h.view
-            .accesskit
-            .as_ref()
-            .unwrap()
-            .nodes
-            .iter()
-            .find_map(|(_, node)| {
-                let text = node.label().or(node.value())?;
-                if !text.contains("match ·") {
-                    return None;
-                }
-                text.split_whitespace().next()?.parse::<u64>().ok()
-            })
-            .expect("visible matching photo count")
-    };
     for remove in [false, true] {
         h.app.run("dialog.smartAlbum", json!({"id":id})).unwrap();
         set_rules(&mut h, vec![rule(5)]);
-        assert_eq!(count(&h), 1, "only one five-star photo has a blank caption");
+        assert_eq!(preview_count(&h), 1, "only one five-star photo has a blank caption");
         if remove {
             let toggle = widget(&h, "field:smartMissing").center();
             pointer(&mut h, toggle, Some(true));
             h.step();
             release(&mut h, toggle);
-            assert_eq!(count(&h), 2);
+            assert_eq!(preview_count(&h), 2);
         }
-        let expected = count(&h);
+        let expected = preview_count(&h);
         let dlg = h.app.ui.dialog.take().unwrap();
         assert_eq!(crate::dialogs::confirm_dialog(&mut h.app, &dlg).unwrap()["count"], expected);
     }

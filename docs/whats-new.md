@@ -7,6 +7,12 @@
   under the histogram. A scope in its own panel grows with the panel and stays up with any tool open. Its place is
   remembered. For agents and scripts, the new `view.scopePlace` command does the same.
 
+### The Keyword List follows a keyword renamed in the sidebar
+- Renaming a keyword from the left panel's Keywords section (right-click → **Rename Keyword…**) left the Keyword
+  List in the right panel on the old name: the renamed level folded shut, nothing was picked any more, **−** went
+  grey and **+** no longer offered to put the new keyword inside the picked one. Now the pick and the open levels
+  move with the keyword, as they do when it is renamed in the Keyword List itself.
+
 ### Saved locations count library photos only
 - For agents and scripts, a saved location's `photos` count and the ids from `map.location.photos` and
   `map.folder.photos` (without `inView`) no longer include photos that were only browsed in Local and never added to
@@ -72,6 +78,11 @@
   Luminance. Its tint already showed on photos imported with one, but the panel had no way to see or change it. A dot on
   the tab marks a photo whose Global saturation or luminance is not zero, and an eye-off mark on it shows while the
   Global eye hides that wheel for viewing, so the tab says so from 3-Way too (issue #6521).
+
+### `lightcraft-cli merge` stops when a file can't be read
+- `lightcraft-cli merge hdr`, `panorama` and `hdr-panorama` now stop with an error that names each file that could
+  not be read, and write nothing. Before, they merged the files that were left and reported success, so a bracket
+  or panorama could be missing a frame without a word. `hdr-batch` is unchanged.
 
 ### Edit In opens the copies it made when a later photo fails
 - When Edit In ran on several photos and one of them could not get its copy (a full disk, a file that is gone), the
@@ -276,6 +287,12 @@
   “Archive”. Edit → Undo moves it back. When library photos went with the folder, it adds “Photos: 12”. The Folders
   tree and Local show the same message, which replaces “Moved; 12 photo(s) relinked” in both. The new message is
   English until its translations are added.
+
+### Explicit export paths honor the conflict policy
+- An export to a single `path` now uses the same `unique`, `skip` or `overwrite` policy as a destination folder,
+  including a preset's saved policy. Unique keeps existing files and chooses a numbered name in the requested
+  folder. An Original export's image and XMP keep the same basename. Read `files[].path` for the chosen destination.
+  An explicit path naming a catalogued original, its sidecar or a folder is refused under every policy.
 
 ### Save or read the metadata of a whole folder from a script
 - `folder.saveMetadata {path}` and `folder.readMetadata {path}` (CLI and MCP) do what Save Metadata to File and Read

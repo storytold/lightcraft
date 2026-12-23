@@ -10,7 +10,7 @@ mod settings;
 mod view;
 
 pub(crate) use dialog::RegionTarget;
-pub use dialog::{Dialog, NameEdit, SyncCounts, default_preset_groups};
+pub use dialog::{ClearedAlbumFilters, Dialog, NameEdit, SyncCounts, default_preset_groups};
 pub use map::{MapUi, RECENT_TRACKS};
 pub use settings::{
     AppSettings, AppearanceMode, DarkTheme, EditFile, EditFormat, EditSpace, GridBadges, HOT_PIXEL_LIMIT_DEFAULT, HOT_PIXEL_LIMITS, KeywordChips,
