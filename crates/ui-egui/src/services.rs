@@ -137,6 +137,8 @@ pub struct Services {
     /// Browser clipboard access can be denied. The host reports the outcome and offers a file via `write`.
     pub copy_file_paths: Option<CopyFilePaths>,
     pub write: Option<WriteFn>,
+    /// Native no-replace group writer. Browser downloads and virtual writers leave this unset.
+    pub publish_new: Option<lightcraft_engine::export::PublishNew>,
     /// Create-new writer (never replaces an existing path), for screenshots of destinations that
     /// did not exist when the request was admitted. Required for such captures: falling back to
     /// [`Self::write`] would reopen the admission-to-write race.

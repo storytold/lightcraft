@@ -1435,15 +1435,18 @@ fn ui_commands_5(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
 fn ui_commands_6(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Value) -> Option<Result<Value, String>> {
     let r: Result<Value, String> = match id {
         "view.maskOverlayColor" => {
-            // no params: the next of the panel's swatch colours
+            // no params: the next of the panel's swatch colours, the custom one after the presets
             if p.get("color").is_none() && p.get("opacity").is_none() {
-                let all = crate::panels::masking::OVERLAY_COLORS;
-                let i = all.iter().position(|c| *c == app.ui.mask_overlay_color).map_or(0, |i| (i + 1) % all.len());
-                app.ui.mask_overlay_color = all[i];
+                let mut all = crate::panels::masking::OVERLAY_COLORS.to_vec();
+                all.extend(app.ui.overlay_custom_color());
+                let i = all.iter().position(|c| *c == app.ui.mask_overlay_color).map_or(0, |i| i + 1);
+                if let Some(next) = all.get(i).or_else(|| all.first()) {
+                    app.ui.set_overlay_color(*next);
+                }
             }
             if let Some(c) = p.get("color") {
                 match parse_rgb(c) {
-                    Some(rgb) => app.ui.mask_overlay_color = rgb,
+                    Some(rgb) => app.ui.set_overlay_color(rgb),
                     None => return Some(Err("view.maskOverlayColor: `color` is \"#rrggbb\" or [r, g, b]".into())),
                 }
             }
@@ -2680,7 +2683,7 @@ fn dialog_smart_album_command(app: &mut LightcraftApp, _id: &str, p: &Value) -> 
         .and_then(Value::as_u64)
         .and_then(|id| app.session.catalog.album(lightcraft_catalog::AlbumId(id)).filter(|a| a.is_smart()).cloned());
     app.ui.dialog = Some(match album {
-        Some(a) => Dialog::smart_rules(
+        Some(a) => Dialog::smart_rules_from(
             Some(a.id.0),
             a.name.clone(),
             // older rules read as they always matched (RuleSet::upgrade)
@@ -2693,6 +2696,7 @@ fn dialog_smart_album_command(app: &mut LightcraftApp, _id: &str, p: &Value) -> 
                 })
                 .unwrap_or_default(),
             None,
+            Some((app.session.library_generation(), a)),
         ),
         None => Dialog::smart_rules(
             None,
