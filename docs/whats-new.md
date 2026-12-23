@@ -8,6 +8,10 @@
   grey and **+** no longer offered to put the new keyword inside the picked one. Now the pick and the open levels
   move with the keyword, as they do when it is renamed in the Keyword List itself.
 
+### The Optics eye switches Defringe in the preview
+- With Defringe as the only Optics correction in use, switching the Optics section off or on with its eye left the
+  preview as it was until another edit. The preview now follows at once. Exports were already right.
+
 ### Saved locations count library photos only
 - For agents and scripts, a saved location's `photos` count and the ids from `map.location.photos` and
   `map.folder.photos` (without `inView`) no longer include photos that were only browsed in Local and never added to
