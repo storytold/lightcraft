@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### A headless render refuses a photo id that isn't one
+- `lightcraft-cli run … ui.render` without the desktop app rendered the active photo, and reported success, when its
+  `id` was not a whole number (`id=7.5`, `id=IMG_7`, or `"id": "7"` in a script). It is now an error, as it already
+  was in the desktop app. Leaving `id` out still renders the active photo.
+
 ### Move Files to Trash from automation
 - `photo.trashFiles` removes the selected photos or the photos named in `ids` from the library and moves
   their files and unshared XMP sidecars to the system Trash. This runs immediately, without a confirmation.
