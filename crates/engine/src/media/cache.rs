@@ -566,19 +566,20 @@ impl MediaCache {
     }
 
     /// [`Self::camera_profile_salt`] of the profile in `settings`, for the key of a render of `p` with them: with the
-    /// camera's exposure offset in the high half when the render is on the default base curve and the offset is newer
-    /// than the curve ([`lightcraft_pipeline::default_tone::added_ev`]). So a new offset redraws the photos it changes
-    /// and leaves every other stored render valid.
+    /// camera's exposure offset in the high half when the render is on the default base curve (a raw, from process V18,
+    /// through a profile without a tone curve: `lightcraft_pipeline::default_tone::for_source`) and the offset is newer
+    /// than the curve ([`lightcraft_pipeline::default_tone::added_ev_key`]). So a new offset redraws the photos it
+    /// changes, and those whose camera isn't recorded, and leaves every other stored render valid.
     pub fn render_profile_salt(&self, p: &Photo, settings: &DevelopSettings) -> u128 {
         let id = &settings.profile.id;
         let salt = self.camera_profile_salt(p, id);
-        let on_default_curve = settings.process.process() >= lightcraft_develop::Process::V18
+        let on_default_curve = p.develops_raw()
+            && settings.process.process() >= lightcraft_develop::Process::V18
             && self.camera_profiles.get(id).is_some_and(|d| d.profile.color.profile.tone_curve.is_none());
         if !on_default_curve {
             return salt;
         }
-        let ev = lightcraft_pipeline::default_tone::added_ev(crate::presets::photo_camera(&p.meta));
-        salt | u128::from(ev.to_bits()) << 64
+        salt | u128::from(lightcraft_pipeline::default_tone::added_ev_key(crate::presets::photo_camera(&p.meta))) << 64
     }
 
     /// Whether `a` was decoded as settings of photo `p` that have the profile setting `profile_id` need: with the camera

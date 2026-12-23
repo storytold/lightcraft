@@ -65,7 +65,8 @@ Other cameras get 0. Without the offset the S9 renders 1.1 lighter in lightness 
 An offset is a fact about the camera, read when the file is loaded, as a bundled camera profile is. Adding one
 therefore changes how that camera's photos render from V18 on without a new process: photos already edited through
 such a profile change by the offset. An offset added since V18 shipped is part of the cache key of the
-renders it changes (`MediaCache::render_profile_salt`), so their stored previews are redrawn and all others stay.
+renders it changes (`MediaCache::render_profile_salt`), so their stored previews are redrawn and all others stay. The
+render reads the camera from the file, so raws whose camera the catalog doesn't know are redrawn too.
 
 ## How it was measured
 

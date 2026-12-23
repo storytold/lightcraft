@@ -37,14 +37,15 @@ pub fn camera_ev(make: &str, model: &str) -> f32 {
     CAMERA_EV.iter().find(|(m, n, _)| make.trim().eq_ignore_ascii_case(m) && model.trim().eq_ignore_ascii_case(n)).map_or(0.0, |c| c.2)
 }
 
-/// The offset of a camera as the catalog has it (maker and model in one text) if it was added after the curve shipped,
-/// for the cache keys of renders on the curve. 0 for the offsets the curve shipped with, as renders stored since then
-/// have them, for a camera not measured, and for one that isn't recorded.
-pub fn added_ev(camera: PhotoCamera<'_>) -> f32 {
-    if camera.camera.trim().is_empty() {
-        return 0.0;
-    }
-    CAMERA_EV.iter().skip(SHIPPED_EV).find(|(make, model, _)| camera_matches(&format!("{make} {model}"), camera)).map_or(0.0, |c| c.2)
+/// What the offsets added after the curve shipped put in the cache key of a render on it, by the photo's camera as the
+/// catalog has it. 0 when none can apply: the camera isn't measured, or its offset shipped with the curve, so renders
+/// stored since then have it. The render takes the camera from the file ([`camera_ev`]), and the catalog may know less:
+/// a camera without its maker is matched by its model, and one that isn't recorded may be any of them, so its key has
+/// them all and no render from before an offset passes for a current one.
+pub fn added_ev_key(camera: PhotoCamera<'_>) -> u64 {
+    let may_be = |make: &str, model: &str| camera_matches(model, camera) || camera_matches(&format!("{make} {model}"), camera);
+    let added = CAMERA_EV.iter().skip(SHIPPED_EV).filter(|(make, model, _)| may_be(make, model));
+    added.fold(0, |key, (_, _, ev)| key.rotate_left(13) ^ u64::from(ev.to_bits()))
 }
 
 /// The default curve of `info` under `s`: from process V18, for a raw whose profile has no tone curve.

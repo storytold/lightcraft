@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use lightcraft_catalog::PhotoId;
+use lightcraft_catalog::{MediaKind, Photo, PhotoId};
 use lightcraft_raw::dcp::{DcpProfile, write_dcp};
 use lightcraft_raw::{ColorData, Mat3};
 use serde_json::json;
@@ -935,22 +935,38 @@ fn an_exposure_offset_keys_only_its_cameras_renders_without_a_profile_curve() {
         s.media.camera_profiles.insert(id.into(), crate::media::LoadedCameraProfile { profile: std::sync::Arc::new(profile), fingerprint: 7 });
     }
     let mut p = s.catalog.photos().next().unwrap().clone();
-    let mut salt = |make: &str, camera: &str, id: &str, process: Process| {
+    {
         let photo = std::sync::Arc::make_mut(&mut p);
+        (photo.kind, photo.preview_only) = (MediaKind::Raw, None);
+    }
+    let mut rendered = p.clone();
+    std::sync::Arc::make_mut(&mut rendered).kind = MediaKind::Image;
+    let mut embedded = p.clone();
+    std::sync::Arc::make_mut(&mut embedded).preview_only = Some("not decoded yet".into());
+    let salt_of = |p: &mut std::sync::Arc<Photo>, make: &str, camera: &str, id: &str, process: Process| {
+        let photo = std::sync::Arc::make_mut(p);
         (photo.meta.make, photo.meta.camera) = (make.into(), camera.into());
         let mut settings = DevelopSettings { process: process.version(), ..Default::default() };
         settings.profile.id = id.into();
-        s.media.render_profile_salt(&p, &settings)
+        s.media.render_profile_salt(p, &settings)
     };
+    let mut salt = |make: &str, camera: &str, id: &str, process: Process| salt_of(&mut p, make, camera, id, process);
     let latest = Process::LATEST;
     let other = salt("SONY", "SONY ILCE-7M4", "dcp:plain", latest);
     assert_eq!(other, 7, "a camera without an offset keeps its key");
     assert_ne!(salt("SONY", "SONY ILCE-7CR", "dcp:plain", latest), other);
-    // (a photo added before the catalog kept the maker)
+    // (a photo added before the catalog kept the maker, and one that has the model alone)
     assert_ne!(salt("", "SONY ILCE-7CR", "dcp:plain", Process::V18), other);
+    assert_ne!(salt("", "ILCE-7CR", "dcp:plain", latest), other);
+    // the render reads the camera from the file, so one the catalog doesn't know may have the offset
+    assert_ne!(salt("", "", "dcp:plain", latest), other, "a camera that isn't recorded");
+    assert_eq!(salt("", "", "dcp:plain", Process::V17), other);
+    assert_eq!(salt("", "", "dcp:curved", latest), other);
     assert_eq!(salt("SONY", "SONY ILCE-7CR", "dcp:plain", Process::V17), other, "no default curve before V18");
     assert_eq!(salt("SONY", "SONY ILCE-7CR", "dcp:curved", latest), other, "a profile with its own curve has no offset");
     assert_eq!(salt("Panasonic", "Panasonic DC-S9", "dcp:plain", latest), other, "stored renders have this offset already");
-    assert_eq!(salt("", "", "dcp:plain", latest), other, "a camera that isn't recorded");
     assert_eq!(salt("SONY", "SONY ILCE-7CR", "", latest), 0);
+    for not_raw in [&mut rendered, &mut embedded] {
+        assert_eq!(salt_of(not_raw, "SONY", "SONY ILCE-7CR", "dcp:plain", latest), other, "only a developed raw is on the default curve");
+    }
 }
