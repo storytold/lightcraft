@@ -914,7 +914,7 @@ fn biz_ud_vertical_watermarks_place_punctuation_at_the_top_right() {
     // BIZ UDMincho has no Unicode presentation-form characters: the old fallback drew 、。.
     assert_eq!(font.glyph_id('︑').0, 0);
     assert_eq!(font.glyph_id('︒').0, 0);
-    let data = harfrust::ShaperData::new(&harfrust::FontRef::new(entry.bytes).unwrap());
+    let data = harfrust::Font::new(entry.bytes, 0).unwrap();
     for ch in ['、', '。'] {
         let glyph = watermark_cell_glyphs(&font, &data, &ch.to_string(), true, 100.0, 0.0, 0.0).unwrap().remove(0);
         assert_ne!(glyph.id, font.glyph_id(ch), "the font's vertical alternate for {ch}");
@@ -987,7 +987,7 @@ fn vertical_watermarks_keep_combining_marks_in_one_cell() {
 fn upright_watermark_cell_retains_multiple_glyphs() {
     use ab_glyph::{Font, ScaleFont};
     let font = ab_glyph::FontRef::try_from_slice(WATERMARK_FONT).unwrap();
-    let data = harfrust::ShaperData::new(&harfrust::FontRef::new(WATERMARK_FONT).unwrap());
+    let data = harfrust::Font::new(WATERMARK_FONT, 0).unwrap();
     // There is no precomposed A with a combining long solidus overlay.
     let glyphs = watermark_cell_glyphs(&font, &data, "A\u{338}", false, 30.0, 0.0, 0.0).unwrap();
     assert_eq!(glyphs.len(), 2, "retain the base and the separately positioned combining glyph");
