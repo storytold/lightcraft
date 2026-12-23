@@ -774,7 +774,7 @@ arrangement it was dragged to). `ui.dock` `move` and `float` open a scope that i
 
 A scope can be on while another tab covers it. Use `view.scopeFront {"scope": "waveform"}` (or
 `"vectorscope"`) to bring it forward before requesting `selectArea`. For a docked scope this also
-expands a collapsed column. A scope visible in an open icon flyout updates as you edit the photo.
+expands a collapsed column (`ui.dock` `open` and `activate` of a scope do too; for any other panel they leave a collapsed column as it is). A scope visible in an open icon flyout updates as you edit the photo.
 
 `ui.dock` accepts `operation` and `panel`. Operations are `open`, `close`, `activate`, `float` (with finite positive `rect: [x, y, width, height]`), or `move` (with `target` and `zone: center|tab|left|right|top|bottom|above|below`; `Center`, `Left`, `Right`, `Top` and `Bottom` also parse, while `tab`, `above` and `below` are lowercase only). Center and tab group with the target; side zones split beside it; above and below put the panel in a new group above or below the target's group. `ui.dock.reset` restores the default arrangement. Invalid moves return an error without changing the layout. Both commands return `{"docking": workspace}`.
 

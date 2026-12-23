@@ -399,6 +399,27 @@ fn revealing_a_collapsed_scope_keeps_pending_panel_visibility() {
 }
 
 #[test]
+fn only_a_scope_expands_a_column_collapsed_to_icons() {
+    let mut h = edit_panel();
+    place(&mut h, "waveform", "column");
+    for panel in [Panel::Tools, Panel::Waveform] {
+        done(&mut h, "ui.dock", json!({"action": craft::behavior::dock::Action::set_iconic(panel, true)}));
+        assert!(!crate::docking::exposed(&h.app, panel));
+    }
+    // a command on the tools, and the dock's own open and activate, leave the user's collapse as it is
+    h.app.run("view.rightPanel", json!({})).unwrap();
+    assert!(!crate::docking::exposed(&h.app, Panel::Tools));
+    for operation in ["open", "activate"] {
+        done(&mut h, "ui.dock", json!({"operation": operation, "panel": "tools"}));
+        assert!(!crate::docking::exposed(&h.app, Panel::Tools), "{operation}");
+    }
+    // a scope asked for by name comes out
+    done(&mut h, "view.scopeFront", json!({"scope": "waveform"}));
+    assert!(crate::docking::exposed(&h.app, Panel::Waveform));
+    assert!(!crate::docking::exposed(&h.app, Panel::Tools));
+}
+
+#[test]
 fn opening_or_activating_a_scope_selects_its_tab_in_a_narrow_window() {
     let mut h = edit_panel();
     place(&mut h, "waveform", "column");

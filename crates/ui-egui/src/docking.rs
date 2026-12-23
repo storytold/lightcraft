@@ -407,10 +407,21 @@ fn open_at(workspace: &mut Workspace, panel: Panel, location: Location<Panel>) -
     Ok(())
 }
 
-/// Membership is passive state; an explicit command also exposes the panel's body.
+/// Membership is passive state; an explicit command also exposes the panel's body. A scope's panel also expands the
+/// column it is in when that is collapsed to icons ([`Action::reveal`]), as `view.scopeFront` says; any other panel
+/// keeps its column as the user left it.
 fn reveal(workspace: &mut Workspace, panel: Panel) -> Result<(), String> {
     set_visible(workspace, panel, true)?;
-    apply(workspace, Action::reveal(panel))
+    if panel.scope().is_some() {
+        return apply(workspace, Action::reveal(panel));
+    }
+    apply(workspace, Action::activate(panel))?;
+    if workspace.layout().panel_state(&panel) != PanelState::Front {
+        // A minimized window or group opens again; where nothing is minimized the action is
+        // refused and the layout stays as it is.
+        let _ = apply(workspace, Action::set_minimized(panel, false));
+    }
+    Ok(())
 }
 
 pub fn exposed_in(workspace: &Workspace, panel: Panel) -> bool {
@@ -770,7 +781,7 @@ impl DockOperation {
                 if !layout.contains(&panel) {
                     return Err(error(DockError::MissingPanel));
                 }
-                Action::reveal(panel)
+                if panel.scope().is_some() { Action::reveal(panel) } else { Action::activate(panel) }
             }
             Self::Close { panel } => Action::close(panel),
             Self::Float { panel, rect } => Action::float(panel, rect4(rect)),
@@ -838,10 +849,12 @@ fn run(workspace: &mut Workspace, params: &Value) -> Result<Option<Panel>, Strin
         UiDock::Operation(DockOperation::Activate { panel }) if panel.scope().is_none() && !workspace.layout().contains(&panel) => {
             let mut next = workspace.clone();
             next.model.set_visible(panel, true, None, next.locked, permissions).map_err(error)?;
-            apply(&mut next, Action::reveal(panel))?;
+            apply(&mut next, Action::activate(panel))?;
             *workspace = next;
             return Ok(Some(panel));
         }
+        // Opening any other panel shows it at its place and brings it forward, its column as it is.
+        UiDock::Operation(DockOperation::Open { panel }) if panel.scope().is_none() => return reveal(workspace, panel).map(|()| Some(panel)),
         // A closed scope reopens at its recorded place or in its home column.
         UiDock::Operation(DockOperation::Open { panel } | DockOperation::Activate { panel }) if !workspace.layout().contains(&panel) => {
             return reveal(workspace, panel).map(|()| Some(panel));
