@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Keywords with accented names are listed where you look for them
+- The Keyword List, the sidebar's Keywords and an exported keyword list now order names as people read them: a
+  keyword starting with an accented letter is beside its plain letter (Brno, Čechy, Dálnice) instead of after
+  every Z, and numbers in a name count by value (Trip 2 before Trip 10), as Folders already does. `keyword.list`
+  returns the same order.
+
 ### Fewer file checks for the Missing Photos count
 - With My Photos open, LightCraft checks library files in the background and updates the count as files
   disappear or return. It checks new and moved files as they change. Rating a photo, adding a keyword or
