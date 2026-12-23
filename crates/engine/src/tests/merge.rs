@@ -501,11 +501,11 @@ fn hdr_panorama(bracket: usize) -> crate::merge::MergeKind {
 /// bytes a pixel and its file): with that much they are decoded at full size, as before, whatever
 /// their floor (the stitch checks it). With 2.0 GB they are decoded smaller, as large as their
 /// decode fits: the 40 MP floor of their summed pixels, the plan's estimate, fits at no size (its
-/// stitch needs 2.72 GB), and the stitch decides (here it refuses them, whether or not they
-/// overlap). With 400 MB not even one photo decodes: refused with the memory it needs and has.
+/// stitch needs 2.72 GB), and the stitch decides (here it refuses them for the memory its canvas
+/// needs, whether or not they overlap). With 400 MB not even one photo decodes: refused with the memory it needs and has.
 #[test]
 fn a_panorama_is_planned_before_its_photos_are_decoded() {
-    use crate::merge::{MIN_PLANNED_EDGE, below_floor, check_decoded, holds, plan_memory};
+    use crate::merge::{MIN_PLANNED_EDGE, check_decoded, holds, plan_memory};
     let photos = photos_24mp(5);
     for room in [1e12, 2.9e9, 2.4e9, 2.1e9] {
         assert_eq!(plan_memory(&panorama(), &photos, room), Ok(None), "{room}: full size, as before");
@@ -513,15 +513,11 @@ fn a_panorama_is_planned_before_its_photos_are_decoded() {
     let large = plan_memory(&panorama(), &photos, 2.0e9).unwrap().expect("made smaller, not refused");
     assert_eq!(holds(&panorama(), &photos, 2.0e9, Some(large), None), Ok(()));
     assert!(holds(&panorama(), &photos, 2.0e9, Some(large + 1), None).is_err(), "as large as the decode fits");
-    // the stitch: their own size as the canvas (no overlap) doesn't fit its 40 MP floor, and a
-    // smaller canvas (overlap) is its own floor, which the smaller frames are held to as far as
-    // they are smaller (a canvas of 25 MP of the photos is 25 / shrink of the frames)
+    // the stitch: their own size as the canvas (no overlap) doesn't fit its 40 MP floor
     let frame = photos[0].decoded(Some(large));
     let areas = vec![(24e6, frame); 5];
     let pano = lightcraft_merge::PanoOptions::default();
     assert!(check_decoded(&pano, 5.0 * frame, 5.0 * frame / 1e6, &areas, known(2.0e9), false).is_err());
-    let shrink = 24e6 / frame;
-    assert!(!below_floor(25.0 / shrink, shrink, 25.0));
     let e = plan_memory(&panorama(), &photos, 0.4e9).unwrap_err();
     assert!(e.starts_with(&format!("not enough memory for this panorama: even with its photos made {MIN_PLANNED_EDGE} px on the long side,")), "{e}");
     // the last decode (6000 × 4000 × 48 bytes and its file) beside four 1024 × 683 frames
@@ -542,10 +538,10 @@ fn a_panorama_is_planned_before_its_photos_are_decoded() {
 /// full size (26.7 or 32 MP of tiles beside their 120 MP), though not the 40 MP floor of their sum.
 /// Their decode fits at full size, so they are decoded at it, and the stitch decides as it did
 /// before merges were planned: frames made smaller, as frames that kept the sum's floor would be
-/// (with 2.6 GB that floor would fit beside smaller frames), would make a canvas under its own size.
+/// (with 2.6 GB that floor would fit beside smaller frames), would make a smaller canvas.
 #[test]
 fn photos_that_decode_at_full_size_are_not_made_smaller_for_their_estimated_floor() {
-    use crate::merge::{below_floor, check_decoded, plan_memory};
+    use crate::merge::{check_decoded, plan_memory};
     let photos = photos_24mp(5);
     let pano = lightcraft_merge::PanoOptions::default();
     for room in [2.4e9, 2.6e9] {
@@ -553,10 +549,6 @@ fn photos_that_decode_at_full_size_are_not_made_smaller_for_their_estimated_floo
         assert!(check_decoded(&pano, 120e6, 120.0, &[], known(room), false).is_err(), "{room}: the floor of their sum doesn't fit");
         assert_eq!(check_decoded(&pano, 120e6, 25.0, &[], known(room), false), Ok(()), "{room}: their canvas's does");
     }
-    assert!(!below_floor(25.0, 1.0, 25.0), "at full size the canvas is its own floor");
-    // frames keeping 80 MP for the sum's 40 MP floor: the canvas is its own size over how much
-    // smaller they are, which is all they give (and what the plan can't know before the stitch)
-    assert!(!below_floor(25.0 * 80.0 / 120.0, 1.5, 25.0));
 }
 
 /// A panorama whose estimated floor fits at no edge and whose decode doesn't fit at full size is
@@ -1124,11 +1116,11 @@ fn native_megapixels_come_only_from_real_sizes() {
 /// 6 GB three 100 MP photos are decoded smaller, to at least 80 MP of frames (the floor's pixels
 /// over the half a panorama is taken to keep of its frames). With 5 GB they would fit only as
 /// ~12 MP of frames (one photo's decode alone holds ~4.9 GB), under that: their floor is known
-/// only once their overlap is, so they are decoded as large as fits, and after the stitch a
-/// panorama of smaller frames still under its floor is refused.
+/// only once their overlap is, so they are decoded as large as fits, and a panorama of smaller
+/// frames is not refused after the stitch for coming out under its floor.
 #[test]
 fn frames_made_smaller_keep_enough_pixels_for_the_floor() {
-    use crate::merge::{PhotoSize, below_floor, holds, plan_memory};
+    use crate::merge::{PhotoSize, holds, plan_memory};
     let photos = vec![PhotoSize::new(10_000, 10_000, 100_000_000).unwrap(); 3];
     assert_eq!(plan_memory(&panorama(), &photos, 8e9), Ok(None));
     let edge = plan_memory(&panorama(), &photos, 6e9).unwrap().expect("made smaller");
@@ -1136,18 +1128,4 @@ fn frames_made_smaller_keep_enough_pixels_for_the_floor() {
     let large = plan_memory(&panorama(), &photos, 5e9).unwrap().expect("made smaller, not refused");
     assert!(3.0 * photos[0].decoded(Some(large)) < 80e6, "{large}");
     assert!(holds(&panorama(), &photos, 5e9, Some(large + 1), None).is_err(), "as large as fits");
-    // after the stitch: the 40 MP least is held to what the frames give, as the same photos at full
-    // size would have made it: 22.5 MP of an own 45 MP from frames twice as small (three 10,000 px
-    // squares) is not refused, nor 30 MP from frames four times smaller
-    assert!(!below_floor(22.5, 2.0, 40.0) && !below_floor(30.0, 4.0, 40.0));
-    assert!(!below_floor(40.0, 4.0, 40.0) && !below_floor(45.0, 4.0, 40.0));
-    assert!(!below_floor(30.0, 1.0, 40.0), "not made smaller: its own size");
-    // a panorama whose own size (canvas × shrink) is its floor is held to the canvas: not refused
-    // for the pixels its smaller frames lack (35 MP of three 100 MP photos from 100 MP of frames)
-    assert!(!below_floor(2.39, 1.2, 2.868) && !below_floor(2.9, 1.01, 2.929));
-    assert!(!below_floor(100.0 / 3.0, 3.0, 100.0), "a floor over its own size is its own size");
-    // a floor under its own size is kept: 2.0 MP asked of photos that make 2.868 MP
-    assert!(below_floor(1.9, 1.2, 2.0) && !below_floor(1.97, 1.2, 2.0));
-    // the 12 MP panorama of five 24 MP photos, frames 3% smaller: not refused
-    assert!(!below_floor(12.0 / 1.03, 1.03, 12.0));
 }

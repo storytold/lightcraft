@@ -197,12 +197,11 @@ RGB space.
   which overlap makes larger than the panorama's own size; when that estimate fits at no size, as large as their
   decode and merges fit. The estimate decides how small the frames are made, never a refusal. Frames made smaller for
   it keep at least twice the floor's pixels (a panorama is taken to keep half its frames' pixels, their overlap aside;
-  for an HDR panorama, in whichever bracket makes the fewest), and a panorama of smaller frames that still comes out
-  under its floor (the overlap is known only after the stitch) is refused then, when the memory is known (a floor that
-  is the panorama's own size, under 40 MP, or the 40 MP least, is held to what its frames give, so such a
-  panorama isn't refused for the pixels they lack; only a smaller `maxMegapixels` asked for, under the own size,
-  is kept as its floor); on a
-  guessed memory it is kept, below its floor. They are decoded as large as fits and still leaves the panorama as large
+  for an HDR panorama, in whichever bracket makes the fewest). Their overlap is known only after the stitch, and a
+  panorama of smaller frames is never refused then for coming out under its floor: it is as large as its frames give,
+  which is smaller than the same photos at full size would have made by as much as the frames are smaller (the
+  stitch still refuses a canvas whose floor doesn't fit in memory beside its frames). They are decoded as large as
+  fits and still leaves the panorama as large
   as memory allows (frames above about 1/25 of the memory in pixels leave less room for projecting it): the result
   says `limit: "memory"` (or `"asked"`, when a smaller `maxMegapixels` holds it below what memory allows), and
   `nativeMegapixels` is still the photos' own resolution. On a guessed memory a panorama the stitch would refuse is

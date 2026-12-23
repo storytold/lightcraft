@@ -354,7 +354,6 @@ impl MergeJob {
                 let fit = fit_decoded(pano, frame_px, &scale, memory, self.preview.is_some())?;
                 let check = |mp| check_decoded(pano, frame_px, mp, &scale, memory, self.preview.is_some());
                 let r = lightcraft_merge::stitch_with(frames, &fit, &p, &check).map_err(err)?;
-                reaches_floor(&r, &floor_options(pano, self.preview.is_some()), &scale, memory)?;
                 let info = pano_info(&r, &self.sources, 1, pano, &fit, &scale);
                 (
                     r.image,
@@ -407,7 +406,6 @@ impl MergeJob {
                 let fit = fit_decoded(pano, frame_px, &scale, memory, self.preview.is_some())?;
                 let check = |mp| check_decoded(pano, frame_px, mp, &scale, memory, self.preview.is_some());
                 let r = lightcraft_merge::stitch_with(merged, &fit, &p, &check).map_err(err)?;
-                reaches_floor(&r, &floor_options(pano, self.preview.is_some()), &scale, memory)?;
                 let mut info = pano_info(&r, &self.sources, b, pano, &fit, &scale);
                 info["bracket"] = json!(b);
                 info["responseCurve"] = json!(response_curve);
@@ -543,43 +541,6 @@ fn pano_source_info(
 fn shrunk(r: &lightcraft_merge::PanoResult, areas: &[(f64, f64)]) -> f64 {
     let (photos, frames) = r.used.iter().filter_map(|&i| areas.get(i)).fold((0.0, 0.0), |(p, f), &(a, b)| (p + a, f + b));
     if frames > 0.0 { (photos / frames).max(1.0) } else { 1.0 }
-}
-
-/// A panorama stitched from frames the plan made smaller must still reach its floor (megapixels,
-/// [`panorama_floor`] of `floor`'s `max_megapixels`, [`floor_options`], and its own size at its
-/// photos' resolution; a floor that is its own size or the 40 MP least is held to what its frames
-/// give, [`below_floor`]): the plan keeps enough of their pixels for the rest
-/// ([`plan_memory`]), but their overlap is known only once they are stitched, and a stitch makes
-/// no more pixels than its frames give. Refused when it doesn't (never on a guessed memory), naming the panorama's size as the
-/// `maxMegapixels` that would have kept it, when one would ([`pano_remedy`]).
-fn reaches_floor(r: &lightcraft_merge::PanoResult, floor: &PanoOptions, areas: &[(f64, f64)], memory: Memory) -> std::result::Result<(), String> {
-    let (canvas, shrink) = (r.native_megapixels, shrunk(r, areas));
-    let floor = panorama_floor(floor.max_megapixels, canvas * shrink * 1e6);
-    if !memory.known || !below_floor(canvas, shrink, floor) {
-        return Ok(());
-    }
-    Err(format!(
-        "not enough memory for this panorama: its photos had to be decoded smaller to fit the merge's memory budget, and the panorama of them has {canvas:.1} MP, under the {} MP it is made at the least; {}",
-        round_megapixels(floor),
-        pano_remedy(floor, canvas)
-    ))
-}
-
-/// Whether a panorama of `canvas` megapixels, stitched from frames `shrink` times smaller than its
-/// photos, falls under its `floor` (the stitch's own rounding aside). A floor that is the
-/// panorama's own size (`canvas × shrink`, [`panorama_floor`]: under 40 MP) or the 40 MP least
-/// ([`MIN_PANORAMA_MEGAPIXELS`], when the own size is that or more) is held to what the frames
-/// give, which is the canvas: the plan made the frames smaller, and the same photos decoded at
-/// full size would have made that panorama. Only a smaller size asked for (`maxMegapixels`)
-/// under the own size is kept as the floor. Never when its photos weren't made smaller.
-pub(crate) fn below_floor(canvas: f64, shrink: f64, floor: f64) -> bool {
-    if shrink <= 1.0 {
-        return false;
-    }
-    // (the own size reaches the floor through a division and a product: a rounding apart)
-    let least = floor >= MIN_PANORAMA_MEGAPIXELS * (1.0 - 1e-9);
-    let floor = if least || floor >= canvas * shrink * (1.0 - 1e-9) { canvas } else { floor };
-    canvas < floor * 0.98
 }
 
 /// Why a panorama of `megapixels` came out smaller than its photos' resolution (`native`), if it
@@ -729,7 +690,6 @@ pub(crate) fn check_decoded(
         return Ok(());
     }
     // scaled by all the frames: `stitch_with` gives only the canvas's size, not the frames it used
-    // (`reaches_floor` checks those after the stitch)
     let own_mp = canvas_mp * (photo_pixels(frame_px, areas) / frame_px.max(1.0)).max(1.0);
     check_floor(&floor_options(pano, preview), frame_px, memory.bytes, own_mp)
 }
