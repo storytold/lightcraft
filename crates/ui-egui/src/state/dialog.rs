@@ -13,9 +13,19 @@ fn new_smart_rules_instance() -> u64 {
 }
 
 impl Dialog {
-    pub(crate) fn paste_settings(selection: &[lightcraft_develop::SettingsGroup]) -> Self {
+    pub(crate) fn paste_settings(selection: &[lightcraft_develop::SettingsGroup], retry: Option<&lightcraft_engine::Session>) -> Self {
         let groups = selection.iter().filter_map(|g| serde_json::to_value(g).ok()?.as_str().map(str::to_string)).collect();
-        Self::PasteSettings { groups }
+        Self::PasteSettings { groups, retry_key: retry.map(Self::paste_inputs) }
+    }
+
+    // The dialog is cloned every frame. Hash the inputs only when offering or confirming
+    // a retry, without copying potentially large mask data into the dialog.
+    fn paste_inputs(s: &lightcraft_engine::Session) -> u64 {
+        crate::key_of((s.library_generation(), s.selected(), &s.clipboard, &s.copy_groups))
+    }
+
+    pub(crate) fn stale_paste_retry(&self, session: &lightcraft_engine::Session) -> bool {
+        matches!(self, Self::PasteSettings { retry_key: Some(key), .. } if *key != Self::paste_inputs(session))
     }
 
     pub(crate) fn waits_for_path_copy(&self) -> bool {
@@ -325,6 +335,9 @@ pub enum Dialog {
     /// Paste Selected Settings: which of the copied groups to paste.
     PasteSettings {
         groups: Vec<String>,
+        /// Only a retry of a refused paste is bound to the original clipboard and targets.
+        #[serde(skip)]
+        retry_key: Option<u64>,
     },
     /// `resize` is used unless `full_size`; `limit_kb` 0 = no limit; `dir` empty = default export folder.
     Export {

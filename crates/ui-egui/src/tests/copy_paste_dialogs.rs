@@ -75,7 +75,7 @@ fn quick_copy_transfers_masks_without_changing_the_copy_dialog_choice() {
     assert_eq!(h.app.session.develop_of(PhotoId(ids[1])).unwrap(), before);
 
     key(&mut h, json!({"key":"V","cmd":true,"shift":true}));
-    assert!(matches!(&h.app.ui.dialog, Some(Dialog::PasteSettings { groups }) if groups.iter().any(|g| g == "masks")));
+    assert!(matches!(&h.app.ui.dialog, Some(Dialog::PasteSettings { groups, .. }) if groups.iter().any(|g| g == "masks")));
     for id in ["pasteGroup:none", "pasteGroup:masks", "button:dialogOk"] {
         let r = h.request("ui.clickWidget", json!({"id":id}), T);
         assert_eq!(r["ok"], true, "{id}: {r}");

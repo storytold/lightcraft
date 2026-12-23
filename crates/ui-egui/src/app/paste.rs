@@ -20,7 +20,7 @@ impl LightcraftApp {
                 && !saved.is_empty()
                 && !saved.contains(&SettingsGroup::Masks)
             {
-                self.ui.dialog = Some(state::Dialog::paste_settings(saved));
+                self.ui.dialog = Some(state::Dialog::paste_settings(saved, Some(&self.session)));
                 self.toast_error_now(i18n::tr(
                     "Nothing pasted. AI masks need SAM 3. Review your saved selection or select Masking and paste again to set up SAM 3.",
                 ));
@@ -104,7 +104,7 @@ mod tests {
         for open_paste_dialog in [false, true] {
             let mut app = app();
             if open_paste_dialog {
-                app.ui.dialog = Some(state::Dialog::PasteSettings { groups: vec!["masks".into()] });
+                app.ui.dialog = Some(state::Dialog::PasteSettings { groups: vec!["masks".into()], retry_key: None });
             }
             let missing = CommandError { message: "The SAM 3 model is not installed".into(), kind: ErrorKind::ModelMissing(AiModel::Sam3) };
             app.paste_feedback("develop.paste", &json!({}), &Err(missing));

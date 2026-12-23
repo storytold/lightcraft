@@ -95,8 +95,7 @@ fn both_paste_commands_report_immediate_errors() {
     }
 }
 
-#[test]
-fn quick_copy_without_sam_offers_the_saved_selection_before_applying_anything() {
+fn quick_copy_without_sam() -> (Fixture, tempfile::TempDir) {
     let mut f = Fixture::new();
     let source = f.h.app.session.previous_active.unwrap();
     let dir = tempfile::tempdir().unwrap();
@@ -105,6 +104,12 @@ fn quick_copy_without_sam_offers_the_saved_selection_before_applying_anything() 
     f.h.app.run("develop.copy", json!({"groups": ["light"]})).unwrap();
     f.h.app.run("develop.copy", json!({"groups": "all"})).unwrap();
     f.h.app.run("library.select", json!({"ids": f.ids})).unwrap();
+    (f, dir)
+}
+
+#[test]
+fn quick_copy_without_sam_offers_the_saved_selection_before_applying_anything() {
+    let (mut f, _dir) = quick_copy_without_sam();
     let result = f.h.app.run("develop.paste", json!({}));
     if !lightcraft_engine::segment::Segmenter::AVAILABLE {
         // Builds without inference keep the copied mask shape.
@@ -114,7 +119,7 @@ fn quick_copy_without_sam_offers_the_saved_selection_before_applying_anything() 
     }
     assert!(result.is_err());
     f.unchanged();
-    assert!(matches!(&f.h.app.ui.dialog, Some(Dialog::PasteSettings { groups }) if groups == &["light"]));
+    assert!(matches!(&f.h.app.ui.dialog, Some(Dialog::PasteSettings { groups, .. }) if groups == &["light"]));
     assert!(f.h.app.ui.toast.as_ref().unwrap().0.contains("SAM 3"));
     request(&mut f.h, "ui.dialog.confirm", json!({}));
     for (id, before) in f.ids.into_iter().zip(&f.before) {
@@ -137,6 +142,41 @@ fn quick_copy_without_sam_offers_the_saved_selection_before_applying_anything() 
 }
 
 #[test]
+fn paste_retry_refuses_a_different_selection_even_when_the_count_is_unchanged() {
+    if !lightcraft_engine::segment::Segmenter::AVAILABLE {
+        return;
+    }
+    let (mut f, _dir) = quick_copy_without_sam();
+    assert!(f.h.app.run("develop.paste", json!({})).is_err());
+    let other = f.h.app.session.visible_cloned()[3];
+    let before = f.h.app.session.develop_of(other).unwrap();
+    request(&mut f.h, "engine.execute", json!({"command": "library.select", "params": {"ids": [f.ids[0], other]}}));
+    let r = f.h.request("ui.dialog.confirm", json!({}), WAIT);
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(f.h.app.ui.toast.as_ref().unwrap().0, r["error"]);
+    assert!(f.h.app.ui.dialog.is_none());
+    assert_eq!(f.h.app.session.develop_of(other).unwrap(), before);
+    f.unchanged();
+}
+
+#[test]
+fn paste_retry_refuses_replaced_clipboard_with_the_same_groups() {
+    if !lightcraft_engine::segment::Segmenter::AVAILABLE {
+        return;
+    }
+    let (mut f, _dir) = quick_copy_without_sam();
+    assert!(f.h.app.run("develop.paste", json!({})).is_err());
+    assert!(f.h.settle(WAIT));
+    // Copy the active destination without moving the selection.
+    request(&mut f.h, "engine.execute", json!({"command": "develop.copy", "params": {"groups": "all"}}));
+    let copy_notice = f.h.app.ui.toast.as_ref().map(|t| t.0.clone());
+    request(&mut f.h, "ui.clickWidget", json!({"id": "button:dialogOk"}));
+    f.unchanged();
+    assert!(f.h.app.ui.dialog.is_none());
+    assert_ne!(Some(&f.h.app.ui.toast.as_ref().unwrap().0), copy_notice.as_ref());
+}
+
+#[test]
 fn selected_settings_refusal_keeps_choices_and_allows_retry_without_masks() {
     let mut f = Fixture::new();
     open_dialog(&mut f.h);
@@ -144,7 +184,7 @@ fn selected_settings_refusal_keeps_choices_and_allows_retry_without_masks() {
     request(&mut f.h, "ui.clickWidget", json!({"id": "button:dialogOk"}));
     f.unchanged();
     f.visible_error();
-    assert!(matches!(&f.h.app.ui.dialog, Some(Dialog::PasteSettings { groups }) if groups == &["masks"]));
+    assert!(matches!(&f.h.app.ui.dialog, Some(Dialog::PasteSettings { groups, .. }) if groups == &["masks"]));
     // The user can correct the existing choices without opening a new dialog or copying again.
     request(&mut f.h, "ui.clickWidget", json!({"id": "pasteGroup:masks"}));
     request(&mut f.h, "ui.clickWidget", json!({"id": "pasteGroup:light"}));
@@ -169,7 +209,7 @@ fn control_confirmation_keeps_refused_paste_choices_too() {
     assert_eq!(r["ok"], false, "{r}");
     f.unchanged();
     f.visible_error();
-    assert!(matches!(&f.h.app.ui.dialog, Some(Dialog::PasteSettings { groups }) if groups == &["light", "masks"]));
+    assert!(matches!(&f.h.app.ui.dialog, Some(Dialog::PasteSettings { groups, .. }) if groups == &["light", "masks"]));
 }
 
 #[test]

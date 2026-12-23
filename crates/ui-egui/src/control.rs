@@ -435,6 +435,7 @@ fn command_request(req: &ControlRequest) -> Result<(&str, Value), &'static str> 
 /// one-line prompts stay open on an error, as with their buttons.
 fn dialog_stays_open<T>(app: &LightcraftApp, d: &crate::state::Dialog, r: &Result<T, String>) -> bool {
     (r.is_err()
+        && !d.stale_paste_retry(&app.session)
         && (d.waits_for_path_copy()
             || matches!(
                 d,

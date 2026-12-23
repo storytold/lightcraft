@@ -263,7 +263,14 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
         Dialog::SlideshowExport { settings } => app.run("app.slideshowExport", json!(settings)),
         Dialog::Print => app.run("app.print", json!({})),
         Dialog::CopySettings { groups } => app.run("develop.copy", json!({"groups": groups})),
-        Dialog::PasteSettings { groups } => app.run("develop.paste", json!({"groups": groups})),
+        Dialog::PasteSettings { groups, .. } => {
+            if dlg.stale_paste_retry(&app.session) {
+                let message = crate::i18n::tr("The selected photos or copied settings changed. Nothing was pasted. Start the paste again.");
+                app.toast_error_now(message);
+                return Err(message.to_string());
+            }
+            app.run("develop.paste", json!({"groups": groups}))
+        }
         Dialog::Export { opts, full_size, resize, limit_kb, dir, photos, .. } => {
             let mut p = export_dialog_params(opts, *full_size, resize, *limit_kb);
             if let Some((library, photos)) = photos {

@@ -105,7 +105,7 @@ impl Checklist {
     }
     fn groups(&self) -> Vec<String> {
         match self.app.ui.dialog.as_ref().unwrap() {
-            Dialog::CopySettings { groups } | Dialog::PasteSettings { groups } | Dialog::CreatePreset { groups, .. } => groups.clone(),
+            Dialog::CopySettings { groups } | Dialog::PasteSettings { groups, .. } | Dialog::CreatePreset { groups, .. } => groups.clone(),
             other => panic!("wrong installed caller: {other:?}"),
         }
     }

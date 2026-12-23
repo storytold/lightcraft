@@ -1152,12 +1152,13 @@ fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> 
         {
             app.toast(ctx, e)
         }
-        // the SAM 3 dialog stays open to show the download (or why it can't start); a refused paste stays open too,
-        // with its chosen groups for a retry (the command already shows its refusal)
+        // Keep the SAM 3 status or the chosen paste groups visible on error. A retry with
+        // changed inputs has to start over, since changing groups can't fix it.
         Err(e) if matches!(dlg, Dialog::SamModel { .. } | Dialog::PasteSettings { .. }) => {
             if let Dialog::SamModel { error, .. } = dlg {
                 *error = Some(e);
             }
+            closed = dlg.stale_paste_retry(&app.session);
         }
         // a Rename Group (or profile rename / move) prompt asked in another library closes: no other name makes it go through
         Err(e)
@@ -2112,7 +2113,7 @@ fn new_album_name_field(ui: &mut egui::Ui, value: &mut String) -> bool {
 
 /// The body of the PasteSettings dialog.
 fn paste_settings_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
-    let Dialog::PasteSettings { groups } = dlg else { return };
+    let Dialog::PasteSettings { groups, .. } = dlg else { return };
     let n = app.session.selected().len();
     // (not selectable: a selectable label senses clicks, and the framework's measuring run lays it out once more at
     // another place in the same pass, which egui reports as the same widget id used twice)
