@@ -57,7 +57,7 @@ still takes as long as the snapshot is large (1.5 s on a worker thread at 100,00
 ## Going back to an older version
 
 **Before upgrading**, close LightCraft and back up the library, including `prefs.json` if present.
-That file holds filter presets separately from the catalog. A reader before format 28 can silently drop a
+That file holds filter presets separately from the catalog. A reader before format 29 can silently drop a
 JPEG-only condition. A reader before format 21 can drop a missing-metadata condition. Saving preferences
 in that version can erase the condition even if you later restore the newer catalog.
 
@@ -88,7 +88,7 @@ The automatic upgrade copies cover the catalog snapshot and log only.
   go on being appended to the library as it is, so that they can be saved at all where there is no room for a copy of
   its files. (If the session ends without that snapshot, the next open keeps the log as it is then, which holds
   those changes, and tells so; the files kept earlier stay beside it.)
-- Changing the excluded subfolders for Synchronize Folder requires catalog format 29. If the upgrade
+- Changing the excluded subfolders for Synchronize Folder requires catalog format 30. If the upgrade
   snapshot cannot be written, the exclusion list stays unchanged. You can still save edits the older
   format supports, such as ratings. Retry the exclusion change once the snapshot can be saved.
 - A library whose log was damaged is upgraded like any other. What it was is then its snapshot, kept under the name

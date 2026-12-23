@@ -47,6 +47,8 @@ mod scan;
 mod types;
 mod watch;
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use auto_read::read_pool as auto_read_pool;
 pub use watch::WatchBatch;
 pub(crate) use watch::WatchedCopies;
 
