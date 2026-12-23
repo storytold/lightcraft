@@ -167,34 +167,36 @@ fn restore_verifies_both_sony_dng_generations_and_rejects_changed_colour() {
     use crate::camera_preview::with_starting_colour;
     use lightcraft_raw::{ColorData, RawData, RawFormat, decode, spectral, write_dng};
 
-    let camera = spectral::find(Some("Sony"), "ILCE-7M4").unwrap();
     let analog_balance = [2.25, 1.0, 1.625];
     let mut raw = decode(&crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
     raw.format = RawFormat::Arw;
-    raw.metadata.make = Some(camera.make.into());
-    raw.metadata.model = Some(camera.model.into());
+    raw.metadata.make = Some("Sony".into());
     raw.cfa = None;
     raw.cpp = 3;
     raw.data = RawData::U16(vec![1024; raw.width * raw.height * 3]);
     raw.wb_multipliers = Some([1.0; 3]);
     raw.color = ColorData { as_shot_neutral: Some([1.0; 3]), analog_balance: Some(analog_balance), ..Default::default() };
 
-    let mut legacy = raw.clone();
-    legacy.color.analog_balance = None;
-    let [old, current] = [legacy, raw.clone()].map(|mut source| {
-        with_starting_colour(&mut source, &[]);
-        assert_eq!(source.color.color_matrix, camera.color_matrix.map(Some));
-        write_dng(&source, &Default::default()).unwrap()
-    });
-    assert_eq!(decode(&current).unwrap().color.analog_balance, Some(analog_balance));
-    let matches = |bytes: &[u8]| {
-        let reference = super::restore_reference(raw.clone(), Vec::new(), bytes).unwrap();
-        crate::cmd::convert::same_dng_image(&reference, &decode(bytes).unwrap())
-    };
-    assert!(matches(&old));
-    assert!(matches(&current));
-    let mut changed = decode(&old).unwrap();
-    assert_eq!(changed.color.analog_balance, None);
-    changed.color.baseline_exposure += 1.0;
-    assert!(!matches(&write_dng(&changed, &Default::default()).unwrap()));
+    for model in ["ILCE-7M4", "ILCE-7RM5", "ILCE-7CM2"] {
+        raw.metadata.model = Some(model.into());
+        let camera = spectral::find(raw.metadata.make.as_deref(), model).unwrap();
+        let mut legacy = raw.clone();
+        legacy.color.analog_balance = None;
+        let [old, current] = [legacy, raw.clone()].map(|mut source| {
+            with_starting_colour(&mut source, &[]);
+            assert_eq!(source.color.color_matrix, camera.color_matrix.map(Some));
+            write_dng(&source, &Default::default()).unwrap()
+        });
+        assert_eq!(decode(&current).unwrap().color.analog_balance, Some(analog_balance));
+        let matches = |bytes: &[u8]| {
+            let reference = super::restore_reference(raw.clone(), Vec::new(), bytes).unwrap();
+            crate::cmd::convert::same_dng_image(&reference, &decode(bytes).unwrap())
+        };
+        assert!(matches(&old), "{model}: legacy DNG");
+        assert!(matches(&current), "{model}: current DNG");
+        let mut changed = decode(&old).unwrap();
+        assert_eq!(changed.color.analog_balance, None);
+        changed.color.baseline_exposure += 1.0;
+        assert!(!matches(&write_dng(&changed, &Default::default()).unwrap()), "{model}: changed colour");
+    }
 }

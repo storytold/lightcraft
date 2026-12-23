@@ -8,7 +8,7 @@
 //!   ([`crate::wb_estimate`]); their header probe decodes the samples for it, as before;
 //! - Nikon bodies whose files record no white-balance presets get LightCraft's built-in ones
 //!   ([`crate::kelvin_builtin`]);
-//! - downsized lossless Sony ILCE-7M4 and ILCE-7RM5 ARWs carry their baked-in white balance as `AnalogBalance`.
+//! - downsized lossless Sony ILCE-7M4, ILCE-7RM5 and ILCE-7CM2 ARWs carry their baked-in white balance as `AnalogBalance`.
 
 use craft_tiff::{Tiff, tags as t};
 use lightcraft_color::Xy;
@@ -137,13 +137,15 @@ pub(crate) fn color(c: craft_raw::ColorData) -> ColorData {
     }
 }
 
+/// Whether the format, samples per pixel, Exif model and unit white balance identify a supported
+/// downsized lossless Sony ARW with white balance already applied to its RGB samples.
+pub fn is_supported_downsized_sony_arw(format: RawFormat, cpp: usize, model: Option<&str>, wb: Option<[f32; 3]>) -> bool {
+    format == RawFormat::Arw && cpp == 3 && matches!(model, Some("ILCE-7M4" | "ILCE-7RM5" | "ILCE-7CM2")) && wb == Some([1.0; 3])
+}
+
 /// Account for the gains baked into a downsized lossless ARW's linear RGB samples (#4078).
-/// Use the Exif model that selects the measured matrices and identifies the source during DNG restore.
 fn image_color(mut c: craft_raw::ColorData, format: RawFormat, cpp: usize, model: Option<&str>, wb: Option<[f32; 3]>) -> ColorData {
-    if format == RawFormat::Arw
-        && cpp == 3
-        && matches!(model, Some("ILCE-7M4" | "ILCE-7RM5"))
-        && wb == Some([1.0; 3])
+    if is_supported_downsized_sony_arw(format, cpp, model, wb)
         && c.analog_balance.is_none()
         && let Some([r, g, b]) = c.balanced_with.filter(|m| m.iter().all(|v| v.is_finite() && *v > 0.0)).map(|m| m.map(f64::from))
     {
@@ -260,7 +262,7 @@ mod tests {
     fn downsized_sony_arws_read_their_baked_balance_at_as_shot() {
         use lightcraft_color::cct::xy_to_temp_tint;
 
-        for model in ["ILCE-7M4", "ILCE-7RM5"] {
+        for model in ["ILCE-7M4", "ILCE-7RM5", "ILCE-7CM2"] {
             let camera = crate::spectral::find(Some("SONY"), model).unwrap();
             let recorded = craft_raw::ColorData { balanced_with: Some([4.5, 2.0, 3.25]), ..Default::default() };
             let unit = Some([1.0; 3]);

@@ -864,12 +864,9 @@ fn probe_legacy_dng(path: &str, input: &str, hash: &str) -> Option<ProbeInfo> {
 }
 
 fn restore_reference(mut source: lightcraft_raw::RawImage, bytes: Vec<u8>, dng: &[u8]) -> Option<lightcraft_raw::RawImage> {
-    // Copy as DNG before #4078 fitted these already balanced samples without AnalogBalance.
+    // Older Copy as DNG fitted these already balanced samples without AnalogBalance.
     // The saved header only selects the converter. All tags and samples must still match its output.
-    if source.format == lightcraft_raw::RawFormat::Arw
-        && source.cpp == 3
-        && source.wb_multipliers == Some([1.0; 3])
-        && matches!(source.metadata.model.as_deref(), Some("ILCE-7M4" | "ILCE-7RM5"))
+    if lightcraft_raw::is_supported_downsized_sony_arw(source.format, source.cpp, source.metadata.model.as_deref(), source.wb_multipliers)
         && source.color.analog_balance.is_some()
         && lightcraft_raw::probe_info(dng).ok()?.color.analog_balance.is_none()
     {

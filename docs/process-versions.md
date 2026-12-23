@@ -81,7 +81,7 @@ Limits:
 - Changes to how a file is decoded or which camera colour it gets change the source, not how settings
   are interpreted; the process doesn't reach that stage today.
 
-**Sony A7 IV and A7R V lossless M/S ARWs** (#4078) now use the white balance the camera applied to the
+**Sony A7 IV, A7R V and A7C II lossless M/S ARWs** (#4078) now use the white balance the camera applied to the
 samples as the starting point for Kelvin edits. The decoder previously reported a white outside the
 slider range. This source correction applies to every process. Saved Custom Kelvin targets keep their
 temperature and tint, so edits made to compensate for the old colour cast can look different on reopening.
