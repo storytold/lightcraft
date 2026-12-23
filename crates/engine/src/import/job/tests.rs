@@ -161,3 +161,29 @@ fn import_preview_retains_the_camera_jpeg_if_the_render_fails_or_is_absent() {
         assert_eq!(reads.load(Ordering::SeqCst), usize::from(!no_render));
     }
 }
+
+#[test]
+fn restore_verifies_both_sony_dng_generations_and_rejects_changed_colour() {
+    use lightcraft_raw::{RawData, RawFormat, decode, write_dng};
+
+    let mut raw = decode(&crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+    raw.format = RawFormat::Arw;
+    raw.metadata.model = Some("ILCE-7M4".into());
+    raw.cfa = None;
+    raw.cpp = 3;
+    raw.data = RawData::U16(vec![1024; raw.width * raw.height * 3]);
+    raw.wb_multipliers = Some([1.0; 3]);
+    raw.color.as_shot_neutral = Some([1.0; 3]);
+    let old = write_dng(&raw, &Default::default()).unwrap();
+    raw.color.analog_balance = Some([2.25, 1.0, 1.625]);
+    let current = write_dng(&raw, &Default::default()).unwrap();
+    let matches = |bytes: &[u8]| {
+        let reference = super::restore_reference(raw.clone(), Vec::new(), bytes).unwrap();
+        crate::cmd::convert::same_dng_image(&reference, &decode(bytes).unwrap())
+    };
+    assert!(matches(&old));
+    assert!(matches(&current));
+    let mut changed = decode(&old).unwrap();
+    changed.color.baseline_exposure += 1.0;
+    assert!(!matches(&write_dng(&changed, &Default::default()).unwrap()));
+}

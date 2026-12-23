@@ -852,20 +852,34 @@ fn probe_legacy_dng(path: &str, input: &str, hash: &str) -> Option<ProbeInfo> {
     if lightcraft_preview::hash_bytes(&bytes).to_string() != hash {
         return None;
     }
-    let mut source = lightcraft_raw::decode(&bytes).ok()?;
+    let source = lightcraft_raw::decode(&bytes).ok()?;
+    let dng_bytes = read_regular(path, MAX_MEDIA_BYTES).ok()?;
+    let reference = restore_reference(source, bytes, &dng_bytes)?;
+    let dng = lightcraft_raw::decode(&dng_bytes).ok()?;
+    if dng.format != lightcraft_raw::RawFormat::Dng || !crate::cmd::convert::same_dng_image(&reference, &dng) {
+        return None;
+    }
+    drop((reference, dng));
+    crate::files::probe_bytes(path, &dng_bytes).ok()
+}
+
+fn restore_reference(mut source: lightcraft_raw::RawImage, bytes: Vec<u8>, dng: &[u8]) -> Option<lightcraft_raw::RawImage> {
+    // Copy as DNG before #4078 fitted these already balanced samples without AnalogBalance.
+    // The saved header only selects the converter. All tags and samples must still match its output.
+    if source.format == lightcraft_raw::RawFormat::Arw
+        && source.cpp == 3
+        && source.wb_multipliers == Some([1.0; 3])
+        && matches!(source.metadata.model.as_deref(), Some("ILCE-7M4" | "ILCE-7RM5"))
+        && source.color.analog_balance.is_some()
+        && lightcraft_raw::probe_info(dng).ok()?.color.analog_balance.is_none()
+    {
+        source.color.analog_balance = None;
+    }
     crate::camera_preview::with_starting_colour(&mut source, &bytes);
     drop(bytes);
     let reference = lightcraft_raw::write_dng(&source, &Default::default()).ok()?;
     drop(source);
-    let source = lightcraft_raw::decode(&reference).ok()?;
-    drop(reference);
-    let bytes = read_regular(path, MAX_MEDIA_BYTES).ok()?;
-    let dng = lightcraft_raw::decode(&bytes).ok()?;
-    if dng.format != lightcraft_raw::RawFormat::Dng || !crate::cmd::convert::same_dng_image(&source, &dng) {
-        return None;
-    }
-    drop((source, dng));
-    crate::files::probe_bytes(path, &bytes).ok()
+    lightcraft_raw::decode(&reference).ok()
 }
 
 fn import_sidecar(
