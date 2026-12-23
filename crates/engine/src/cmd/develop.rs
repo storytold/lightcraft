@@ -26,6 +26,16 @@ fn active(s: &Session, c: &str) -> Result<PhotoId> {
     s.active().ok_or_else(|| bad(c, "no active photo"))
 }
 
+fn check_infrared(s: &Session, id: PhotoId, profile: &str, command: &str) -> Result<()> {
+    if !s.catalog.photo(id).is_some_and(|p| p.fitted_look()) {
+        return Err(bad(command, "Infrared camera look requires a RAW photo whose colour is fitted from its embedded preview"));
+    }
+    if super::dcp_profiles::is_dcp_id(profile) {
+        return Err(bad(command, "An imported camera profile replaces the fitted camera look. Choose a built-in profile first."));
+    }
+    Ok(())
+}
+
 /// Modify the active photo's settings with `f` and commit (or preview during an interaction).
 pub(super) fn edit(s: &mut Session, c: &str, label: &str, f: impl FnOnce(&mut DevelopSettings) -> Result<()>) -> Result<Value> {
     edit_naming_wb(s, c, label, false, f)
@@ -56,6 +66,30 @@ fn edit_naming_wb_as(
     let id = active(s, c)?;
     let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
     f(&mut d)?;
+    store_edit(s, id, d, label, names_wb, resolved)
+}
+
+/// [`edit_naming_wb_as`] for a reset or a switch: when the photo is already as asked, nothing is recorded. An empty
+/// step would make Undo seem to do nothing, and would clear Redo. During a drag it stays one more preview.
+fn edit_if_changed(
+    s: &mut Session,
+    c: &str,
+    label: &str,
+    names_wb: bool,
+    resolved: bool,
+    f: impl FnOnce(&mut DevelopSettings) -> Result<()>,
+) -> Result<Value> {
+    let id = active(s, c)?;
+    let now = s.develop_of(id).unwrap_or_default();
+    let mut d = (*now).clone();
+    f(&mut d)?;
+    if d == *now && s.interaction.as_ref().is_none_or(|i| i.photo != id) {
+        return ok();
+    }
+    store_edit(s, id, d, label, names_wb, resolved)
+}
+
+fn store_edit(s: &mut Session, id: PhotoId, d: DevelopSettings, label: &str, names_wb: bool, resolved: bool) -> Result<Value> {
     s.names_wb = names_wb;
     if resolved {
         s.set_develop_with_wb_numbers(id, d, label)?;
@@ -632,6 +666,9 @@ pub fn specs() -> Vec<CommandSpec> {
             let info = s.source_info(id);
             let before = s.develop_of(id).unwrap_or_default();
             let mut d = merge_settings_for_photo(&before, &partial, &info).map_err(|e| bad("develop.merge", e.to_string()))?;
+            if partial.get("infrared").is_some() && d.infrared {
+                check_infrared(s, id, &d.profile.id, "develop.merge")?;
+            }
             // (a changed balance choice without a measurement of its own measures the scan again)
             super::negative::measure_for_choice(s, id, &before, &mut d, &partial, "develop.merge")?;
             // (a white balance the merge names is asked for, also during a drag: see `edit_naming_wb`)
@@ -724,7 +761,7 @@ pub fn specs() -> Vec<CommandSpec> {
             has_active,
             |s, p| {
                 let sec = section_param(p, "develop.resetSection")?;
-                edit_naming_wb(s, "develop.resetSection", &format!("Reset {}", sec.label()), sec == Section::Color, |d| {
+                edit_if_changed(s, "develop.resetSection", &format!("Reset {}", sec.label()), sec == Section::Color, false, |d| {
                     d.reset_section(sec);
                     Ok(())
                 })
@@ -737,7 +774,7 @@ pub fn specs() -> Vec<CommandSpec> {
             // (a white balance control reset on a photo on Auto sets its number and keeps the mode: the numbers are stored as
             // they are, not worked out on the photo again)
             let wb = c.starts_with("wb.");
-            edit_naming_wb_as(s, "develop.resetControl", spec.label, wb, wb, |d| {
+            edit_if_changed(s, "develop.resetControl", spec.label, wb, wb, |d| {
                 let before = d.crop.geometry;
                 controls::set(d, &c, spec.default);
                 refit_crop_angle(c == CROP_ANGLE, before, d, dims);
@@ -872,8 +909,10 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("develop.sectionEnabled", "Toggle Section", [], None, "{section: string, enabled: bool, interaction?: number}", has_active, |s, p| {
             let sec = str_param(p, "section").ok_or_else(|| bad("develop.sectionEnabled", "missing section"))?.to_string();
             let on = bool_or(p, "enabled", true);
-            edit(s, "develop.sectionEnabled", "Toggle Section", |d| {
-                d.set_section_enabled(&sec, on);
+            edit_if_changed(s, "develop.sectionEnabled", "Toggle Section", false, false, |d| {
+                if d.section_enabled(&sec) != on {
+                    d.set_section_enabled(&sec, on);
+                }
                 Ok(())
             })
         }),
@@ -1181,6 +1220,30 @@ pub fn specs() -> Vec<CommandSpec> {
                 edit(s, "develop.treatment", "Treatment", |d| {
                     let bw = p.get("bw").and_then(Value::as_bool).unwrap_or(d.treatment != Treatment::Bw);
                     d.treatment = if bw { Treatment::Bw } else { Treatment::Color };
+                    Ok(())
+                })
+            }
+        ),
+        cmd!(
+            "develop.infrared",
+            "Infrared camera look",
+            [],
+            None,
+            "{enabled: bool} — let the active RAW's embedded preview guide infrared colour, even when it mixes channels or tints grey. Requires a fitted camera look. A poor fit can still be rejected. Does not Auto Sync.",
+            has_active,
+            |s, p| {
+                let command = "develop.infrared";
+                let id = active(s, command)?;
+                let enabled = p.get("enabled").and_then(Value::as_bool).ok_or_else(|| bad(command, "expected a boolean enabled"))?;
+                let current = s.develop_of(id).ok_or_else(|| bad(command, "no photo"))?;
+                if enabled {
+                    check_infrared(s, id, &current.profile.id, command)?;
+                }
+                if current.infrared == enabled {
+                    return ok();
+                }
+                edit(s, command, "Infrared camera look", |d| {
+                    d.infrared = enabled;
                     Ok(())
                 })
             }

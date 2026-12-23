@@ -11,7 +11,7 @@ use super::right::header;
 use crate::LightcraftApp;
 use crate::icons::{Icon, paint};
 use crate::theme::Tokens;
-use crate::widgets::{divider, icon_button, one_line, register, text_button, text_button_quiet};
+use crate::widgets::{HitArea, divider, icon_button, one_line, register, text_button, text_button_quiet};
 
 #[path = "mask_controls.rs"]
 pub(in crate::panels) mod controls;
@@ -294,10 +294,10 @@ fn create_mask(app: &mut LightcraftApp, ctx: &egui::Context, kind: &str, by_key:
     }
     match kind {
         "colorRange" => {
-            // an empty colour range; clicking the photo samples it
+            // An empty colour range; click or drag on the photo to sample it.
             let _ = app.run("mask.add", json!({"kind": "colorRange"}));
             app.ui.tool = "colorRange".into();
-            tool_hint(app, ctx, crate::i18n::tr("Click the photo to pick a colour · ⇧-click adds more"));
+            tool_hint(app, ctx, crate::i18n::tr("Click or drag over the photo to pick colours · ⇧ adds more"));
         }
         "object" => start_object(app, ctx, "new"),
         "prompt" => start_describe(app, "new"),
@@ -1061,6 +1061,10 @@ fn mask_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, id: u32, name: &str, vi
     if menu_run(ui, id, "delete", "Delete Mask", true) {
         delete_mask(app, Some(id));
     }
+    // (the same edit path as Delete Mask: one Undo step brings every mask back)
+    if menu_run(ui, id, "deleteAll", "Delete All Masks", true) {
+        delete_all_masks(app);
+    }
 }
 
 /// Overlay colours offered as swatches (the colour of the selected one is used for the tint).
@@ -1117,6 +1121,7 @@ fn overlay_options(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                     let _ = app.run("view.maskOverlayColor", json!({"color": c}));
                 }
             }
+            custom_swatch(app, ui, real);
         });
     }
     let spec = ControlSpec {
@@ -1240,6 +1245,54 @@ fn overlay_options(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if app.ui.mask_pins {
         // The existing shared tool overlay preference remains owned by the crop/tool lane.
         super::right::tool_overlay_options(app, ui);
+    }
+}
+
+/// The swatch after the presets: the user's own overlay colour, with the editor that picks it. Until one
+/// is picked it is a plus that only opens the editor.
+fn custom_swatch(app: &mut LightcraftApp, ui: &mut egui::Ui, real: bool) {
+    use crate::dialogs::settings::controls as editor;
+    use craft::ui::choice::Swatch;
+
+    let t = Tokens::get(ui.ctx());
+    let owner = editor::owner("maskOverlayColor");
+    // one id with and without a colour, so the open editor and the focus survive the first pick
+    let id = ui.scope_id().with("maskOverlayColorCustom");
+    let (_, rect) = ui.allocate_space(vec2(18.0, 18.0));
+    let custom = app.ui.overlay_custom_color();
+    let mut words = crate::i18n::tr("Custom overlay color").to_owned();
+    let (response, clicked) = if let Some(c) = custom {
+        words = format!("{words} #{:02x}{:02x}{:02x}", c[0], c[1], c[2]);
+        let [r, g, b] = editor::draft(ui, owner).unwrap_or(c);
+        let color = craft::theme::Srgba::rgb(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0);
+        let out = Swatch::new(words.clone(), color).id(id).selected(app.ui.mask_overlay_color == c).enabled(real).show_at(ui, rect);
+        (out.response.clone().on_hover_text(words.clone()), out.clicked)
+    } else {
+        let out = HitArea::new(words.clone(), id).enabled(real).show_at(ui, rect);
+        // while the editor's slider is dragged on the first pick, the face follows the draft colour
+        let draft = editor::draft(ui, owner);
+        // data: the colour being picked
+        let face = draft.map_or(if out.hovered() { t.hover } else { t.button }, |[r, g, b]| egui::Color32::from_rgb(r, g, b));
+        ui.painter().rect_filled(rect, 4.0, face);
+        ui.painter().rect_stroke(rect, 4.0, Stroke::new(1.0, t.swatch_border), egui::StrokeKind::Inside);
+        if draft.is_none() {
+            paint(ui.painter(), rect.shrink(2.0), Icon::Plus, if ui.is_enabled() { t.text_label } else { t.text_disabled });
+        }
+        out.face_under_ring();
+        let clicked = out.clicked();
+        (out.on_hover_text(words.clone()).response, clicked)
+    };
+    if !real {
+        return;
+    }
+    crate::widgets::register_response("maskOverlayColor:custom", rect, &response);
+    let clicked = clicked && ui.is_enabled();
+    if clicked && let Some(c) = custom {
+        let _ = app.run("view.maskOverlayColor", json!({"color": c}));
+    }
+    let value = custom.unwrap_or(app.ui.mask_overlay_color);
+    if let Some(rgb) = editor::colour_editor(ui, owner, "maskOverlayCustom", words, value, &response, clicked) {
+        let _ = app.run("view.maskOverlayColor", json!({"color": rgb}));
     }
 }
 
@@ -1552,7 +1605,7 @@ fn range_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, comp: usize, shape
                 let picking = app.ui.tool == "colorRange";
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let id = format!("colorPick{comp}");
-                    let hint = crate::i18n::tr("Click the photo to pick a colour; ⇧-click adds more (up to 5)");
+                    let hint = crate::i18n::tr("Click or drag over the photo to pick colours; ⇧ adds more (up to 64)");
                     // the button's name is "Pick"; the hover text says how to pick
                     let pick = crate::widgets::icon_button_filled(ui, &id, Icon::Picker, vec2(36.0, 26.0), picking, true, "Pick").on_hover_text(hint);
                     if !measuring(ui) {
@@ -2220,6 +2273,17 @@ pub(crate) fn delete_mask(app: &mut LightcraftApp, id: Option<u32>) {
     }
 }
 
+/// Deletes every mask of the active photo in one undo step. Clears the per-mask visibility set by
+/// the `O` keyboard shortcut (Mask Overlay) so reused IDs get the default overlay visibility.
+pub(crate) fn delete_all_masks(app: &mut LightcraftApp) {
+    let photo = app.session.active();
+    if app.run("mask.deleteAll", json!({})).is_ok()
+        && let Some(photo) = photo
+    {
+        app.ui.mask_overlay_hidden.retain(|(p, _)| *p != photo);
+    }
+}
+
 /// Forgets that O hid the overlay of a mask that no longer exists (undone, stepped back in the history, replaced by
 /// pasted settings): its id goes to the next new mask, which must not start hidden.
 pub(crate) fn forget_missing_overlays(app: &mut LightcraftApp) {
@@ -2298,6 +2362,10 @@ mod tests {
 #[cfg(test)]
 #[path = "mask_component_actions_flow_tests.rs"]
 mod mask_component_actions_flow_tests;
+
+#[cfg(test)]
+#[path = "mask_delete_all_flow_tests.rs"]
+mod mask_delete_all_flow_tests;
 
 #[cfg(test)]
 #[path = "mask_local_consumer_flow_tests.rs"]
