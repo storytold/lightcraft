@@ -525,7 +525,8 @@ pub fn export_effects(s: &mut Session, p: &Value) -> Result<Value> {
     s.check_write_target(&target).map_err(|e| bad(C, e))?;
     let text = serde_json::to_string_pretty(&json!({"format": FILE_FORMAT, "version": 2, "effects": chosen}))
         .map_err(|e| crate::EngineError::Other(e.to_string()))?;
-    crate::export::write_file_durable(&target, text.as_bytes()).map_err(crate::EngineError::Other)?;
+    let check = |t: &std::path::Path, _: &std::path::Path| s.check_write_target(&t.to_string_lossy());
+    crate::export::write_file_guarded(&target, text.as_bytes(), true, &check).map_err(crate::EngineError::Other)?;
     Ok(json!({"path": path.display().to_string(), "count": chosen.len()}))
 }
 

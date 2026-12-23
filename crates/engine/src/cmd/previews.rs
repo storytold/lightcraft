@@ -1376,7 +1376,8 @@ fn smart_jobs(
                     continue;
                 }
                 // Keep the retention guard through the unlink, including on cancellation.
-                match std::fs::remove_file(path) {
+                // removed inside the shard as a folder, never through a shard that is a link to another folder
+                match lightcraft_catalog::safe_file::remove_file_in_shard(dir, path) {
                     Ok(()) => {
                         n.removed += 1;
                         drop(guard);
@@ -1460,12 +1461,18 @@ fn smart_jobs(
                     })
                     .and_then(|b| {
                         let parent = path.parent().ok_or_else(|| format!("{}: no parent folder", path.display()))?;
+                        let name = path.file_name().ok_or_else(|| format!("{}: not a file path", path.display()))?;
                         // Only create the leaf shard: do not recreate a missing external drive.
-                        if !parent.is_dir() {
+                        if std::fs::symlink_metadata(parent).is_err() {
                             std::fs::create_dir(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
                         }
+                        // The shard is held open and the file written inside it: a shard that is (or becomes) a link
+                        // to another folder never redirects the proxy out of the preview folder.
+                        let shard =
+                            lightcraft_catalog::safe_file::PinnedFolder::open_shard(dir, parent).map_err(|e| format!("{}: {e}", parent.display()))?;
                         crate::smart::invalidate_look_check_for_write(dir, lens_key)?;
-                        lightcraft_catalog::safe_file::write_atomic(path, &b).map_err(|e| format!("{}: {e}", path.display()))
+                        lightcraft_catalog::safe_file::write_atomic(&shard.entry(name), &b)
+                            .map_err(|e| format!("{}: {}", path.display(), shard.explain(e.to_string())))
                     });
                 match r {
                     Ok(()) => {

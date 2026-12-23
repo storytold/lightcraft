@@ -150,14 +150,17 @@ impl PreviewPath {
         }
         let Ok((from, _)) = self.load_with_path() else { return Ok(false) };
         let target = to.write_path();
-        if let Some(dir) = target.parent()
-            && !dir.is_dir()
-        {
+        let name = target.file_name().ok_or_else(|| std::io::Error::other("not a file path"))?;
+        let dir = target.parent().ok_or_else(|| std::io::Error::other("no parent folder"))?;
+        if std::fs::symlink_metadata(dir).is_err() {
             std::fs::create_dir(dir)?;
         }
-        if std::fs::hard_link(&from, target).is_err() {
+        // made inside the shard held open, which can't be a link to another folder
+        let shard = lightcraft_catalog::safe_file::PinnedFolder::open_shard(&to.dir, dir)?;
+        let target = shard.entry(name);
+        if std::fs::hard_link(&from, &target).is_err() {
             let bytes = lightcraft_catalog::safe_file::read_regular(&from, FILE_MAX as u64)?;
-            lightcraft_catalog::safe_file::write_new(target, &bytes)?;
+            lightcraft_catalog::safe_file::write_new(&target, &bytes)?;
         }
         Ok(true)
     }
@@ -730,21 +733,25 @@ pub fn migrate(from: &Path, to: &Path, what: Existing) -> (usize, Vec<String>) {
             .filter(|stem| stem.len() == 32 && stem.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
             .map_or_else(|| to.join(name), |stem| to.join(&stem[..2]).join(name));
         let r = match what {
-            Existing::Discard => std::fs::remove_file(&src),
+            Existing::Discard => lightcraft_catalog::safe_file::remove_file_in_shard(from, &src),
             _ => {
                 let parent = dst.parent().unwrap_or(to);
                 // Create only the shard, never missing parent directories on an unplugged drive.
-                let prepare = if parent.is_dir() { Ok(()) } else { std::fs::create_dir(parent) };
-                prepare.and_then(|()| {
-                    if is_valid(&dst) {
+                let prepare = if std::fs::symlink_metadata(parent).is_ok() { Ok(()) } else { std::fs::create_dir(parent) };
+                // The shard at the new place is held open and every file is made inside it: a shard that is (or
+                // becomes) a link can't redirect a proxy out of the folder. The source's shard is opened the same way
+                // for each removal.
+                prepare.and_then(|()| lightcraft_catalog::safe_file::PinnedFolder::open_shard(to, parent)).and_then(|shard| {
+                    let to = shard.entry(name);
+                    if is_valid(&to) {
                         // named by content: the complete copy already there is the same preview
-                        std::fs::remove_file(&src)
+                        lightcraft_catalog::safe_file::remove_file_in_shard(from, &src)
                     } else {
                         // across drives: copied atomically (never a partial proxy at the new place)
-                        std::fs::rename(&src, &dst).or_else(|_| {
+                        std::fs::rename(&src, &to).or_else(|_| {
                             std::fs::read(&src)
-                                .and_then(|b| lightcraft_catalog::safe_file::write_atomic(&dst, &b))
-                                .and_then(|()| std::fs::remove_file(&src))
+                                .and_then(|b| lightcraft_catalog::safe_file::write_atomic(&to, &b))
+                                .and_then(|()| lightcraft_catalog::safe_file::remove_file_in_shard(from, &src))
                         })
                     }
                 })

@@ -706,7 +706,7 @@ impl Drop for TempPng {
 
 /// Read a PNG the backend wrote, optionally downscale / re-encode as JPEG, and wrap it as image
 /// content (+ a text block with the metadata).
-fn image_result(file: &std::path::Path, max: Option<u32>, format: &str, save_to: Option<&str>, meta: Value) -> ToolResult {
+fn image_result(b: &mut dyn Backend, file: &std::path::Path, max: Option<u32>, format: &str, save_to: Option<&str>, meta: Value) -> ToolResult {
     let bytes = match std::fs::read(file) {
         Ok(b) => b,
         Err(e) => return ToolResult::error(format!("cannot read rendered image {}: {e}", file.display())),
@@ -732,10 +732,16 @@ fn image_result(file: &std::path::Path, max: Option<u32>, format: &str, save_to:
     } else {
         (bytes, w, h)
     };
-    if let Some(p) = save_to
-        && let Err(e) = lightcraft_engine::export::write_file(p, &bytes)
-    {
-        return ToolResult::error(e);
+    // The target was checked before the render, which can take long: it is checked again, inside the folder the file is
+    // then written to, so a parent folder replaced by a link meanwhile can't redirect the save onto an original.
+    if let Some(p) = save_to {
+        let b = std::cell::RefCell::new(&mut *b);
+        let check = |_: &std::path::Path, resolved: &std::path::Path| {
+            exec(&mut **b.borrow_mut(), "export.checkTarget", json!({"path": resolved.to_string_lossy()})).map(|_| ())
+        };
+        if let Err(e) = lightcraft_engine::export::write_file_guarded(p, &bytes, false, &check) {
+            return ToolResult::error(e);
+        }
     }
     let mime = if jpeg { "image/jpeg" } else { "image/png" };
     let mut info = meta;
@@ -793,7 +799,7 @@ fn render_photo(b: &mut dyn Backend, args: &Value) -> ToolResult {
     };
     let mut meta = meta;
     meta["id"] = json!(id);
-    image_result(&tmp.file, None, args.get("format").and_then(Value::as_str).unwrap_or("png"), save_to.as_deref(), meta)
+    image_result(b, &tmp.file, None, args.get("format").and_then(Value::as_str).unwrap_or("png"), save_to.as_deref(), meta)
 }
 
 fn screenshot(b: &mut dyn Backend, args: &Value) -> ToolResult {
@@ -808,6 +814,7 @@ fn screenshot(b: &mut dyn Backend, args: &Value) -> ToolResult {
     let path = tmp.file.to_string_lossy().to_string();
     match b.call("ui.screenshot", json!({"path": path})) {
         Ok(meta) => image_result(
+            b,
             &tmp.file,
             Some(args.get("maxSize").and_then(Value::as_u64).unwrap_or(1600).clamp(64, 8192) as u32),
             args.get("format").and_then(Value::as_str).unwrap_or("png"),

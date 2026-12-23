@@ -17,6 +17,30 @@ pub fn write_file_durable(path: &str, bytes: &[u8]) -> Result<(), String> {
     write_with(path, bytes, true)
 }
 
+/// [`write_file`] (or [`write_file_durable`]) for a target that must pass `check` first, with the check and the write
+/// resolving the target's folder once: the folder is created if needed and held open, `check` is asked about the
+/// target inside that folder (`check(path to operate on, resolved path)`; the first for an in-process check, the
+/// second for one asked of another process), and the file is written inside the same folder. A parent folder
+/// replaced by a link after `check` can no longer redirect the write (Linux; elsewhere the window is the time between
+/// resolving the folder and the write, not the time between an earlier check and the write).
+pub fn write_file_guarded(
+    path: &str,
+    bytes: &[u8],
+    durable: bool,
+    check: &dyn Fn(&std::path::Path, &std::path::Path) -> Result<(), String>,
+) -> Result<(), String> {
+    use lightcraft_catalog::safe_file::{PinnedFolder, write_atomic, write_atomic_nosync};
+    let p = std::path::Path::new(path);
+    let Some(name) = p.file_name() else { return Err(format!("{path}: not a file path")) };
+    let dir = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let pin = PinnedFolder::open(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let target = pin.entry(name);
+    check(&target, &pin.resolved(name)).map_err(|e| pin.explain(e))?;
+    if durable { write_atomic(&target, bytes) } else { write_atomic_nosync(&target, bytes) }
+        .map_err(|e| format!("{path}: {}", pin.explain(e.to_string())))
+}
+
 /// Write `path` only when nothing exists there: the destination is prepared as a complete temp
 /// file and published with create-new semantics, so a file that appears after a caller's check is
 /// never replaced. Screenshots of an initially absent path use this instead of the overwriting

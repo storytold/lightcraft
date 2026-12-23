@@ -389,6 +389,8 @@ fn export_presets(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let target = path.to_string_lossy();
     s.check_write_target(&target).map_err(|e| bad(C, e))?;
-    crate::export::write_file_durable(&target, to_file(&chosen).as_bytes()).map_err(crate::EngineError::Other)?;
+    // checked again inside the folder the file is written to: a parent replaced by a link in between can't redirect it
+    let check = |t: &std::path::Path, _: &std::path::Path| s.check_write_target(&t.to_string_lossy());
+    crate::export::write_file_guarded(&target, to_file(&chosen).as_bytes(), true, &check).map_err(crate::EngineError::Other)?;
     Ok(json!({"path": path.display().to_string(), "count": chosen.len()}))
 }

@@ -202,8 +202,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 let path = p.get("path").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).ok_or_else(|| bad("export.contactSheet", "missing path"))?;
                 s.check_write_target(path).map_err(|e| bad("export.contactSheet", e))?;
                 let doc = crate::contact_sheet::prepare(s, p).and_then(|work| work.run(&mut |_, _| true)).map_err(|e| bad("export.contactSheet", e))?;
-                s.check_write_target(path).map_err(|e| bad("export.contactSheet", e))?;
-                crate::export::write_file(path, &doc.bytes).map_err(|e| bad("export.contactSheet", e))?;
+                let check = |t: &std::path::Path, _: &std::path::Path| s.check_write_target(&t.to_string_lossy());
+                crate::export::write_file_guarded(path, &doc.bytes, false, &check).map_err(|e| bad("export.contactSheet", e))?;
                 Ok(json!({"path": path, "pages": doc.pages, "photos": doc.photos, "bytes": doc.bytes.len()}))
             }
         ),

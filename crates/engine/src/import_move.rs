@@ -453,30 +453,32 @@ pub(crate) fn remove_written(files: &[Written]) {
 pub(crate) fn finish(p: &Placed) -> Result<Vec<(String, String)>, String> {
     // compare the bytes now: either file may have changed since the copy was verified
     let same = match (fs::metadata(&p.src), fs::metadata(&p.dst)) {
-        (Ok(s), Ok(d)) => s.is_file() && d.is_file() && same_bytes(&p.src, &p.dst).unwrap_or(false),
-        _ => false,
+        (Ok(s), Ok(d)) if s.is_file() && d.is_file() => same_bytes_keeping(&p.src, &p.dst).ok().flatten(),
+        _ => None,
     };
-    if !same {
+    let Some(src_file) = same else {
         return Err(format!("{} is missing or changed: the original is kept", p.dst.display()));
-    }
+    };
     if injected(Fault::FailRemove) {
         return Err("could not remove the original (injected): it stays where it was".into());
     }
-    fs::remove_file(&p.src).map_err(|e| format!("could not remove the original ({e}): it stays where it was"))?;
+    // the file compared is the file removed: a folder swapped since can't redirect the removal
+    lightcraft_catalog::safe_file::remove_file_if_same(&p.src, &src_file)
+        .map_err(|e| format!("could not remove the original ({e}): it stays where it was"))?;
     let mut kept = Vec::new();
     for sc in &p.sidecars {
         let path = sc.src.to_string_lossy().to_string();
-        if !same_bytes(&sc.src, &sc.dst).unwrap_or(false) {
+        let Some(sc_file) = same_bytes_keeping(&sc.src, &sc.dst).ok().flatten() else {
             kept.push((path, format!("{} is missing or changed: the sidecar is kept", sc.dst.display())));
             continue;
-        }
+        };
         if sc.stem
             && let Some(other) = sibling_photo(&sc.src)
         {
             kept.push((path, format!("also the sidecar of {other}: kept beside it")));
             continue;
         }
-        if let Err(e) = fs::remove_file(&sc.src) {
+        if let Err(e) = lightcraft_catalog::safe_file::remove_file_if_same(&sc.src, &sc_file) {
             kept.push((path, format!("could not remove the sidecar ({e})")));
         }
     }
@@ -491,6 +493,30 @@ pub(crate) fn sibling_photo(sidecar: &Path) -> Option<String> {
         let ok = f.file_stem().is_some_and(|s| s.to_string_lossy() == stem) && crate::import::is_supported(&f);
         ok.then(|| f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())
     })
+}
+
+/// `Err` when a folder of `dir` below `root` is a link that leads out of `root`: the import organizes into folders
+/// beneath the chosen destination, and a lower-trust writer who planted a link at one of their names (`2026-05-01` ->
+/// somewhere else) must not make the import create and fill folders elsewhere. A link that stays inside `root`, and
+/// folders that aren't there yet, are fine. (The check is made just before the transfer; a link planted in the
+/// moments after it is not caught.)
+pub(crate) fn dir_stays_inside(root: &Path, dir: &Path) -> Result<(), String> {
+    let Ok(rel) = dir.strip_prefix(root) else { return Ok(()) };
+    let Ok(real_root) = fs::canonicalize(root) else { return Ok(()) };
+    let mut at = root.to_path_buf();
+    for part in rel.components() {
+        at.push(part);
+        match fs::symlink_metadata(&at) {
+            Ok(m) if m.file_type().is_symlink() => {
+                if !fs::canonicalize(&at).is_ok_and(|real| real.starts_with(&real_root)) {
+                    return Err(format!("{} is a link that leads out of {}: nothing is imported through it", at.display(), root.display()));
+                }
+            }
+            Ok(_) => {}
+            Err(_) => break, // not there yet: made as a real folder
+        }
+    }
+    Ok(())
 }
 
 /// `dst` = `src` without touching `src`: a hard link, else a verified copy. Never overwrites
@@ -636,6 +662,17 @@ fn open_input(path: &Path) -> io::Result<(File, u64)> {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
     }
     Ok((file, meta.len()))
+}
+
+/// [`same_bytes`] that hands back the opened `a` when `a` and `b` are the same, so the caller can remove exactly that
+/// file ([`lightcraft_catalog::safe_file::remove_file_if_same`]) and not whatever the path names by then.
+pub(crate) fn same_bytes_keeping(a: &Path, b: &Path) -> io::Result<Option<File>> {
+    let (mut fa, len_a) = open_input(a)?;
+    let (mut fb, len_b) = open_input(b)?;
+    if len_a != len_b {
+        return Ok(None);
+    }
+    Ok(same_open_bytes(&mut fa, &mut fb, None)?.then_some(fa))
 }
 
 /// Do two files hold the same bytes? Compare lengths on the opened handles, then 1 MiB chunks.

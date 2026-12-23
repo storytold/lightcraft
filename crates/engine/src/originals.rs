@@ -169,6 +169,12 @@ impl OriginalGuard {
 
     fn check_target(&self, target: &Path, hard_links: bool) -> Result<(), String> {
         if std::fs::symlink_metadata(target).is_err() {
+            // `missing/../IMG_1.jpg` names an existing file once the writer creates `missing`: a `..` that cannot be
+            // resolved now cannot be checked, so a destination that is not there yet is refused with one (the guard
+            // is what exports and renders ask, not only `check_write_target`)
+            if target.components().any(|c| c == std::path::Component::ParentDir) && std::fs::canonicalize(folder_of(target)).is_err() {
+                return Err(format!("{}: the folder part has `..` components that cannot be resolved; use a path without them", target.display()));
+            }
             return self.check_new(target); // nothing there to replace
         }
         let mut names: Vec<String> = target.file_name().map(|n| n.to_string_lossy().to_lowercase()).into_iter().collect();
@@ -410,6 +416,7 @@ mod tests {
         assert!(g.check(&d.join("IMG_1.xmp")).unwrap_err().contains("sidecar"));
         assert!(g.check(&d.join("other.jpg")).is_ok(), "an ordinary existing file");
         assert!(g.check(&d.join("new.jpg")).is_ok(), "a free name");
+        assert!(g.check(&d.join("missing/../IMG_1.jpg")).is_err(), "a `..` that only resolves once the writer makes `missing`");
         let _ = std::fs::remove_dir_all(&d);
     }
 
