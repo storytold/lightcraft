@@ -381,35 +381,37 @@ pub(crate) fn file_name_prefix(name: &str) -> Result<String, String> {
     Ok(n.to_string())
 }
 
-/// A file written as `<path>.part` and renamed over `path` when complete; dropped before that,
-/// the part file is removed. Print's JPEG files are written the same way.
+/// A file written under a staging name (`<path>.part`) and renamed over `path` when complete;
+/// dropped before that, the staged file is removed. Print's JPEG files are written the same way.
 pub(crate) struct PartFile {
     pub(crate) part: PathBuf,
     pub(crate) target: PathBuf,
     done: bool,
 }
 
+/// The staging names [`PartFile::new`] tries for one file.
+const STAGING_NAMES: u32 = 1000;
+
 impl PartFile {
-    /// `guard` keeps the staging name from removing an original: a catalogued photo whose file is
-    /// the entry already named `<path>.part`, by that name or through a symlink the catalogue
-    /// holds, refuses the export. Removing a hard link or a planted symlink there leaves the
-    /// photo's own file in place.
-    pub(crate) fn new(target: &Path, guard: &OriginalGuard) -> Result<(PartFile, std::fs::File), String> {
+    /// Makes the staging file, always a new one. Whatever is already at `<path>.part` (a file
+    /// another program is writing, what an interrupted export left, a photo, a link) is never
+    /// opened or removed: the first free name of `<path>.2.part`, `<path>.3.part`… is used then.
+    pub(crate) fn new(target: &Path) -> Result<(PartFile, std::fs::File), String> {
         if let Some(dir) = target.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
-        let mut name = target.file_name().ok_or_else(|| format!("{}: not a file name", target.display()))?.to_os_string();
-        name.push(".part");
-        let part = target.with_file_name(name);
-        // an entry already under the staging name (a leftover, or a link planted to point the
-        // encoder's bytes at another file) is removed, never opened and written through; removing
-        // a link leaves what it points to, but a file there is checked first, as the target is
-        if std::fs::symlink_metadata(&part).is_ok_and(|m| !m.file_type().is_symlink()) {
-            guard.check(&part)?;
+        let file_name = target.file_name().ok_or_else(|| format!("{}: not a file name", target.display()))?;
+        for n in 1..=STAGING_NAMES {
+            let mut name = file_name.to_os_string();
+            name.push(if n == 1 { ".part".to_owned() } else { format!(".{n}.part") });
+            let part = target.with_file_name(name);
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&part) {
+                Ok(f) => return Ok((PartFile { part, target: target.to_path_buf(), done: false }, f)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(format!("{}: {e}", part.display())),
+            }
         }
-        let _ = std::fs::remove_file(&part);
-        let f = std::fs::OpenOptions::new().write(true).create_new(true).open(&part).map_err(|e| format!("{}: {e}", part.display()))?;
-        Ok((PartFile { part, target: target.to_path_buf(), done: false }, f))
+        Err(format!("{}: too many unfinished exports (`.part` files) are beside it; move or delete them", target.display()))
     }
 
     pub(crate) fn commit(self, guard: &OriginalGuard) -> Result<(), String> {
@@ -434,7 +436,7 @@ impl Drop for PartFile {
 }
 
 /// Folders a JPEG export (print's or a slideshow's) is writing into, in this process. Two exports
-/// writing one folder at once would take each other's `.part` and `.prev` files (#4676 review),
+/// writing one folder at once would take each other's `.prev` files (#4676 review),
 /// so the second is refused until the first has named its files or put the folder back.
 static WRITING: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
@@ -634,7 +636,7 @@ impl Prepared {
 
     fn run_pdf(mut self, progress: Progress, cancel: &AtomicBool) -> Result<Outcome, String> {
         let target = PathBuf::from(&self.request.path);
-        let (part, file) = PartFile::new(&target, &self.guard)?;
+        let (part, file) = PartFile::new(&target)?;
         let mut pdf = crate::pdf::Pdf::new(BufWriter::new(file))?;
         let (w, h) = (self.width, self.height);
         let total = self.slides.len() as u64;
@@ -723,7 +725,7 @@ impl Prepared {
             let jpg = self.jpeg(&img)?;
             let target = dir.join(format!("{prefix}-{:0digits$}.jpg", parts.len() + 1));
             self.guard.check(&target)?;
-            let (part, mut f) = PartFile::new(&target, &self.guard)?;
+            let (part, mut f) = PartFile::new(&target)?;
             f.write_all(&jpg).map_err(|e| format!("{}: {e}", part.part.display()))?;
             f.sync_all().map_err(|e| format!("{}: {e}", part.part.display()))?;
             bytes = bytes.saturating_add(jpg.len());
@@ -753,7 +755,7 @@ impl Prepared {
         let mut enc = Av1Encoder::new(&VideoConfig { width: w as u32, height: h as u32, fps, quality: st.quality, speed: st.speed })
             .map_err(|e| e.to_string())?;
         let target = PathBuf::from(&self.request.path);
-        let (part, file) = PartFile::new(&target, &self.guard)?;
+        let (part, file) = PartFile::new(&target)?;
         let mut mux = VideoWriter::new(BufWriter::new(file), container, w as u32, h as u32, fps).map_err(|e| e.to_string())?;
         let total = self.total();
         let mut warnings = std::mem::take(&mut self.warnings);

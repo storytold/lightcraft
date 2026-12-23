@@ -363,6 +363,18 @@ fn late_video_cancellation_preserves_the_destination() {
     }
 }
 
+/// An export never writes to or removes a file already at its staging name (#4676 review).
+#[test]
+fn an_export_leaves_what_is_at_its_staging_name() {
+    let dir = Scratch::new("staging-name");
+    let (mut s, ids) = session(1);
+    std::fs::write(dir.path("s.pdf.part"), b"another export").unwrap();
+    export(&mut s, json!({"format": "pdf", "path": dir.path("s.pdf"), "size": 64, "ids": ids}));
+    assert!(std::fs::read(dir.path("s.pdf")).unwrap().starts_with(b"%PDF-"));
+    assert_eq!(std::fs::read(dir.path("s.pdf.part")).unwrap(), b"another export");
+    assert_eq!(dir.files("").len(), 2);
+}
+
 #[test]
 fn a_photo_that_cannot_render_is_skipped_with_a_warning() {
     let dir = Scratch::new("skip");

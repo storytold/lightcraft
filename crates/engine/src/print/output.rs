@@ -111,8 +111,8 @@ pub struct WrittenJpegs {
 /// Writes `pages` as JPEG files `<name>-001.jpg`, `<name>-002.jpg`… in `folder` (#4675), each in
 /// the job's colour target at its JPEG quality, with the profile and resolution embedded.
 ///
-/// Every file is written as `<file>.part` first, and once all are written they take their names
-/// together ([`commit_all`]); `cancelled` is checked until then. A file already at a page's name
+/// Every file is written under a new `.part` name first ([`PartFile::new`]), and once all are
+/// written they take their names together ([`commit_all`]); `cancelled` is checked until then. A file already at a page's name
 /// waits at `<file>.prev` meanwhile. A failure, or `cancelled`, removes this print's files and
 /// moves each replaced file back. If one of those steps fails as well, the error names each page's
 /// file name it couldn't put back as it was (it then holds this print's file, or nothing) and the
@@ -147,7 +147,7 @@ pub fn write_jpegs(
         let jpg = color.jpeg(page, job.jpeg_quality)?;
         let target = folder.join(format!("{name}-{:0digits$}.jpg", i + 1));
         guard.check(&target)?;
-        let (part, mut f) = PartFile::new(&target, guard)?;
+        let (part, mut f) = PartFile::new(&target)?;
         f.write_all(&jpg).map_err(|e| format!("{}: {e}", part.part.display()))?;
         f.sync_all().map_err(|e| format!("{}: {e}", part.part.display()))?;
         bytes = bytes.saturating_add(jpg.len());
@@ -312,7 +312,7 @@ mod tests {
             names
                 .iter()
                 .map(|n| {
-                    let (part, mut f) = PartFile::new(&dir.join(n), &guard).unwrap();
+                    let (part, mut f) = PartFile::new(&dir.join(n)).unwrap();
                     f.write_all(b"new").unwrap();
                     part
                 })
@@ -448,44 +448,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The staging name `<file>.part` keeps main's rule (#3673): a leftover there, or a link
-    /// planted there, is removed and a new file made, and what a link points to is left alone. A
-    /// catalogued photo whose file is that entry refuses the print instead (#4675).
+    /// A print never opens or removes what is already at its staging name, whether the print
+    /// finishes or is cancelled: a file of another program, a catalogued photo, or a link (#4676
+    /// review).
     #[test]
-    fn a_staging_name_never_removes_an_original() {
+    fn a_print_leaves_what_is_at_its_staging_name() {
         let dir = std::env::temp_dir().join(format!("lc-print-jpeg-part-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let pages = [raster(40, 50, [255, 255, 255])];
-        let job = PrintJob::default();
-        // a leftover from an earlier print is replaced
-        std::fs::write(dir.join("Proofs-001.jpg.part"), b"leftover").unwrap();
-        let files = write_jpegs(&pages, &job, &dir, "Proofs", &OriginalGuard::default(), &|| false).unwrap().files;
-        assert!(std::fs::read(&files[0]).unwrap().starts_with(&[0xFF, 0xD8]));
-        assert!(!dir.join("Proofs-001.jpg.part").exists());
-        // the file of a catalogued photo is never removed: the print is refused
-        std::fs::write(dir.join("Proofs-001.jpg.part"), b"a photo").unwrap();
+        let (first, second) = (dir.join("Proofs-001.jpg.part"), dir.join("Proofs-001.jpg.2.part"));
+        std::fs::write(&first, b"another export").unwrap();
+        std::fs::write(&second, b"a photo").unwrap();
         let mut guard = OriginalGuard::default();
-        guard.add(&dir.join("Proofs-001.jpg.part"), "Proofs-001.jpg.part");
-        let err = write_jpegs(&pages, &job, &dir, "Proofs", &guard, &|| false).unwrap_err();
-        assert!(err.contains("never writes over an original"), "{err}");
-        assert_eq!(std::fs::read(dir.join("Proofs-001.jpg.part")).unwrap(), b"a photo");
+        guard.add(&second, "Proofs-001.jpg.2.part");
+        let names = || {
+            let mut names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            names.sort();
+            names
+        };
+        let before = names();
+        // cancelled once its page is staged
+        let asked = std::cell::Cell::new(0);
+        let cancel = || asked.replace(asked.get() + 1) > 0;
+        assert!(write_jpegs(&pages, &PrintJob::default(), &dir, "Proofs", &guard, &cancel).is_err());
+        assert_eq!(names(), before, "only the print's own staged file is removed");
+        let files = write_jpegs(&pages, &PrintJob::default(), &dir, "Proofs", &guard, &|| false).unwrap().files;
+        assert!(std::fs::read(&files[0]).unwrap().starts_with(&[0xFF, 0xD8]));
+        assert_eq!(names().len(), before.len() + 1);
+        assert_eq!(std::fs::read(&first).unwrap(), b"another export");
+        assert_eq!(std::fs::read(&second).unwrap(), b"a photo");
         #[cfg(unix)]
         {
-            // nor when the catalogue reaches it through a link with another name
-            std::os::unix::fs::symlink(dir.join("Proofs-001.jpg.part"), dir.join("IMG_1.jpg")).unwrap();
-            let mut guard = OriginalGuard::default();
-            guard.add(&dir.join("IMG_1.jpg"), "IMG_1.jpg");
-            let err = write_jpegs(&pages, &job, &dir, "Proofs", &guard, &|| false).unwrap_err();
-            assert!(err.contains("never writes over an original"), "{err}");
-            assert_eq!(std::fs::read(dir.join("Proofs-001.jpg.part")).unwrap(), b"a photo");
-            // a link planted at the staging name is removed; the photo it points to is untouched
-            std::fs::remove_file(dir.join("IMG_1.jpg")).unwrap();
-            std::fs::rename(dir.join("Proofs-001.jpg.part"), dir.join("IMG_1.jpg")).unwrap();
-            std::os::unix::fs::symlink(dir.join("IMG_1.jpg"), dir.join("Proofs-001.jpg.part")).unwrap();
-            write_jpegs(&pages, &job, &dir, "Proofs", &guard, &|| false).unwrap();
-            assert_eq!(std::fs::read(dir.join("IMG_1.jpg")).unwrap(), b"a photo");
-            assert!(std::fs::symlink_metadata(dir.join("Proofs-001.jpg.part")).is_err());
+            // a link planted there is not written through
+            std::fs::remove_file(&first).unwrap();
+            std::os::unix::fs::symlink(&second, &first).unwrap();
+            write_jpegs(&pages, &PrintJob::default(), &dir, "Proofs", &guard, &|| false).unwrap();
+            assert_eq!(std::fs::read(&second).unwrap(), b"a photo");
+            assert!(std::fs::symlink_metadata(&first).unwrap().file_type().is_symlink());
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
