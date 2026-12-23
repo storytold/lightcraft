@@ -194,7 +194,8 @@ pub fn decode_jpeg_srgb8_fit(bytes: &[u8], max_w: u32, max_h: u32) -> Result<Opt
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Header {
     pub format: Format,
-    /// Full-resolution stored dimensions, orientation **not** applied ([`Decoded::source_width`]).
+    /// Full-resolution dimensions with `orientation` **not** applied ([`Decoded::source_width`]). A JPEG XL file
+    /// stored turned gives its upright size: its decoder turns it, and `orientation` is 1.
     pub width: u32,
     pub height: u32,
     /// EXIF/TIFF orientation 1..=8, 1 when absent ([`Decoded::orientation`]).
