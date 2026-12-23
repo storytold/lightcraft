@@ -628,7 +628,7 @@ fn cache_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, list: &
         t,
         &tr_format!(
             "{} · {}. Stored in the library's “denoise” folder. When the limit is reached, the oldest unused ones are deleted first.",
-            count(files, "denoised photo", "denoised photos"),
+            count(files, "cached file", "cached files"),
             mb(Some(bytes))
         ),
     );
