@@ -106,11 +106,24 @@ pub(crate) struct GpuState {
     pub why: Option<String>,
 }
 
+impl GpuState {
+    fn with_device_failure(mut self, broken: Option<&str>) -> Self {
+        if !self.checking
+            && self.device.is_some()
+            && let Some(why) = broken
+        {
+            self.device = None;
+            self.why = Some(format!("stopped after a GPU failure: {why}"));
+        }
+        self
+    }
+}
+
 /// Each model's [`GpuState`], by what it does ("detection", "recognition").
 static GPU_STATE: Mutex<Vec<(&'static str, GpuState)>> = Mutex::new(Vec::new());
 
-pub(crate) fn gpu_state(what: &str) -> Option<GpuState> {
-    GPU_STATE.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|(w, _)| *w == what).map(|(_, st)| st.clone())
+fn gpu_state(what: &str, broken: Option<&str>) -> Option<GpuState> {
+    GPU_STATE.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|(w, _)| *w == what).map(|(_, st)| st.clone().with_device_failure(broken))
 }
 
 fn set_gpu_state(what: &'static str, st: GpuState) {
@@ -205,10 +218,14 @@ fn gpu(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// What `faces.gpu` and `faces.models.list` say about the GPU.
 pub(crate) fn gpu_json(s: &Session) -> Value {
+    #[cfg(not(target_arch = "wasm32"))]
+    let broken = lightcraft_gpu::faces::broken_reason();
+    #[cfg(target_arch = "wasm32")]
+    let broken: Option<String> = None;
     json!({
         "cpuOnly": cpu_only(s),
-        "detection": gpu_state("detection"),
-        "recognition": gpu_state("recognition"),
+        "detection": gpu_state("detection", broken.as_deref()),
+        "recognition": gpu_state("recognition", broken.as_deref()),
     })
 }
 
@@ -352,6 +369,21 @@ mod tests {
     }
     fn region(x0: f64, y0: f64, x1: f64, y1: f64) -> Region {
         Region { rect: Rect::new(x0, y0, x1, y1), kind: RegionKind::Face, name: Some("Ann".into()), description: None }
+    }
+
+    #[test]
+    fn a_face_device_failure_replaces_only_active_gpu_status() {
+        let lost = Some("device lost");
+        let active = GpuState { device: Some("GPU".into()), ..GpuState::default() };
+        assert_eq!(active.clone().with_device_failure(None).device.as_deref(), Some("GPU"));
+        let failed = active.with_device_failure(lost);
+        assert!(failed.device.is_none());
+        assert!(failed.why.as_deref().is_some_and(|why| why.contains("device lost")));
+
+        let cpu = GpuState { why: Some("CPU chosen".into()), ..GpuState::default() }.with_device_failure(lost);
+        assert_eq!(cpu.why.as_deref(), Some("CPU chosen"));
+        let checking = GpuState { checking: true, ..GpuState::default() }.with_device_failure(lost);
+        assert!(checking.checking && checking.why.is_none());
     }
 
     #[test]

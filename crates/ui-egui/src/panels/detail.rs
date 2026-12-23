@@ -29,6 +29,7 @@ mod masks;
 mod point_pick;
 pub(crate) use masks::{gradient_press, gradient_tool, gradient_wait_release};
 mod retouch;
+mod wb_loupe;
 mod window;
 
 pub(crate) use brush::settle_wheel_edit;
@@ -67,6 +68,7 @@ pub(crate) use look_ahead::{Prepare, look_ahead, thumbs_around};
 use masks::{RegionContext, RegionEdit, color_range_pick, mask_overlay, region_overlay};
 pub(crate) use retouch::spot_brush;
 use retouch::{eye_overlay, remove_overlay};
+pub(crate) use wb_loupe::State as WbLoupeState;
 use window::{WindowCtx, WindowRequest, WindowView, draw_window, request_window};
 pub(crate) use window::{WindowScope, overlay_supports_window};
 
@@ -1151,7 +1153,7 @@ fn tool_interaction(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Res
                 (true, Some(before), Some(q)) if before.contains(q) => (CanvasMap::new(tv.frame, v.before_img), v.before_img, *before),
                 _ => (CanvasMap::new(tv.frame, v.img_rect), v.img_rect, v.main_area),
             };
-            let keys_view = (CanvasMap::new(tv.frame, v.img_rect), v.img_rect.intersect(v.main_area));
+            let keys_view = (CanvasMap::new(tv.frame, v.img_rect), v.img_rect.intersect(v.main_area), v.main_area);
             general_interaction(app, ui, resp, &map, &PhotoPlacement { img, canvas: pane, native: tv.native, aspect: tv.aspect }, &keys_view)
         }
     }
@@ -1919,9 +1921,12 @@ fn general_interaction(
     resp: &egui::Response,
     map: &CanvasMap,
     placement: &PhotoPlacement,
-    keys_view: &(CanvasMap, Rect),
+    keys_view: &(CanvasMap, Rect, Rect),
 ) {
     let PhotoPlacement { img, canvas, native, aspect } = *placement;
+    if app.ui.tool != "wbPicker" {
+        app.wb_loupe = Default::default();
+    }
     // (the Film Base and Gray Point selectors belong to the Convert Negative panel's Advanced rows:
     // anywhere else a click would switch the shown photo's conversion on)
     if matches!(app.ui.tool.as_str(), "negBase" | "negGray") && (app.ui.right != RightPanel::Negative || !super::negative::selectors_available(app)) {
@@ -1934,12 +1939,15 @@ fn general_interaction(
     if point_pick::is_picker(&app.ui.tool) {
         // the keyboard cursor is on the After view, whatever view the pointer hovers; a click picks
         // in the view clicked
-        let (keys_map, keys_visible) = keys_view;
+        let (keys_map, keys_visible, _) = keys_view;
         point_pick::cursor(app, ui, keys_map, *keys_visible);
         if resp.clicked()
             && let Some(q) = resp.interact_pointer_pos()
         {
             point_pick::pick_at(app, ui, map, q);
+        }
+        if app.ui.tool == "wbPicker" {
+            wb_loupe::show(app, ui, resp, map, placement, keys_view);
         }
         return;
     }

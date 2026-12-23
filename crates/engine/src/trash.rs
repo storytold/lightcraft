@@ -56,9 +56,7 @@ pub trait Bin: Send + Sync {
     /// tells (then [`Bin::put_back`] can undo it); `Ok(None)`: in the Trash, somewhere.
     fn trash(&self, path: &Path) -> Result<Option<PathBuf>, BinError>;
 
-    /// Move a trashed file from `at` back to `to`, never replacing what is at `to` now. (Where
-    /// neither the kernel's no-replace rename nor a hard link works, a plain rename after a check
-    /// is used, and a file that appears at `to` in between can be replaced.)
+    /// Move a trashed file from `at` back to `to`, never replacing what is at `to` now.
     fn put_back(&self, at: &Path, to: &Path) -> std::io::Result<()> {
         move_back(at, to)
     }
@@ -141,32 +139,26 @@ fn move_back(at: &Path, to: &Path) -> std::io::Result<()> {
     moved
 }
 
-/// Renames `a` to `b`, failing (never replacing) when something is at `b`. On Linux and Apple
-/// systems the kernel does this in one step (`renameat2` with `RENAME_NOREPLACE`, `renameatx_np`
-/// with `RENAME_EXCL`), so nothing that appears at `b` in the meantime is replaced. Where the kernel
-/// or the file system refuses the flag (`EINVAL`, `ENOSYS`, `ENOTSUP`), or the two are on different
-/// disks (`EXDEV`), it is [`crate::rename::MoveFs::rename_no_replace`]: a hard link, which fails on
-/// anything at `b`, and only where links can't be made a plain rename after a check, which a file
-/// appearing at `b` between the two can still be replaced by.
-#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+/// Reserve the destination atomically, including on filesystems without exclusive rename.
+/// If neither operation is available, leave the file where it is for a later retry.
 fn rename_no_replace(a: &Path, b: &Path) -> std::io::Result<()> {
-    use rustix::io::Errno;
-    match rustix::fs::renameat_with(rustix::fs::CWD, a, rustix::fs::CWD, b, rustix::fs::RenameFlags::NOREPLACE) {
-        Ok(()) => Ok(()),
-        Err(e) if [Errno::INVAL, Errno::NOSYS, Errno::NOTSUP, Errno::XDEV].contains(&e) => {
-            use crate::rename::MoveFs;
-            crate::rename::RealFs.rename_no_replace(a, b)
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    {
+        use rustix::io::Errno;
+        match rustix::fs::renameat_with(rustix::fs::CWD, a, rustix::fs::CWD, b, rustix::fs::RenameFlags::NOREPLACE) {
+            Ok(()) => return Ok(()),
+            Err(e) if [Errno::INVAL, Errno::NOSYS, Errno::NOTSUP, Errno::OPNOTSUPP].contains(&e) => {}
+            Err(e) => return Err(e.into()),
         }
-        Err(e) => Err(e.into()),
     }
+    link_no_replace(a, b)
 }
 
-/// [`crate::rename::MoveFs::rename_no_replace`] where the kernel has no no-replace rename: a hard
-/// link, and where links can't be made a plain rename after a check.
-#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
-fn rename_no_replace(a: &Path, b: &Path) -> std::io::Result<()> {
-    use crate::rename::MoveFs;
-    crate::rename::RealFs.rename_no_replace(a, b)
+fn link_no_replace(a: &Path, b: &Path) -> std::io::Result<()> {
+    std::fs::hard_link(a, b)?;
+    std::fs::remove_file(a).inspect_err(|_| {
+        let _ = std::fs::remove_file(b);
+    })
 }
 
 /// A folder is not moved to the Trash, only a file (a link goes as the link): a folder found
@@ -201,6 +193,10 @@ impl Trashed {
             }
         };
         Ok(Self { from: from.to_path_buf(), now })
+    }
+
+    pub(crate) fn has_known_location(&self) -> bool {
+        matches!(self.now, Whereabouts::At { .. })
     }
 }
 
@@ -272,6 +268,8 @@ pub struct FileMark {
     modified: Option<std::time::SystemTime>,
     #[cfg(unix)]
     inode: u64,
+    #[cfg(windows)]
+    entry_id: Option<(u64, u64)>,
 }
 
 impl FileMark {
@@ -285,13 +283,37 @@ impl FileMark {
             modified: m.modified().ok(),
             #[cfg(unix)]
             inode: m.ino(),
+            #[cfg(windows)]
+            entry_id: Self::entry_id(path),
         })
+    }
+
+    #[cfg(windows)]
+    fn entry_id(path: &Path) -> Option<(u64, u64)> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        // FILE_FLAG_OPEN_REPARSE_POINT identifies a link itself.
+        let handle = std::fs::OpenOptions::new().access_mode(0).custom_flags(0x0020_0000).open(path).ok()?;
+        let info = winapi_util::file::information(&handle).ok()?;
+        let inode = info.file_index();
+        (inode != 0).then_some((info.volume_serial_number(), inode))
     }
 
     /// Whether the file at `path` is known to be another one than the one `was` marked: both
     /// can be read, and they differ.
     fn swapped(was: &Option<FileMark>, path: &Path) -> bool {
-        matches!((was, FileMark::of(path)), (Some(was), Some(now)) if *was != now)
+        matches!((was, Self::of(path)), (Some(was), Some(now)) if *was != now)
+    }
+
+    /// A sidecar retry requires a positive match against a mark captured before the retry.
+    fn verifies(&self, path: &Path) -> bool {
+        #[cfg(unix)]
+        let has_id = self.inode != 0;
+        #[cfg(windows)]
+        let has_id = self.entry_id.is_some();
+        #[cfg(not(any(unix, windows)))]
+        let has_id = false;
+        has_id && self.modified.is_some() && Self::of(path).as_ref() == Some(self)
     }
 }
 
@@ -336,6 +358,24 @@ pub(crate) enum Place {
     Back(Restored),
     /// Still out (in the Trash, or erased): the next undo tries it again.
     Out(Trashed),
+}
+
+impl Place {
+    pub(crate) fn path(&self) -> &Path {
+        match self {
+            Self::Back(file) => &file.from,
+            Self::Out(file) => &file.from,
+        }
+    }
+
+    pub(crate) fn verified_at_destination(&self) -> bool {
+        let mark = match self {
+            Self::Back(file) => &file.mark,
+            Self::Out(Trashed { now: Whereabouts::At { mark, .. } | Whereabouts::InPlace { mark }, .. }) => mark,
+            Self::Out(_) => return false,
+        };
+        mark.as_ref().is_some_and(|mark| mark.verifies(self.path()))
+    }
 }
 
 /// A photo's file after an undo, and its sidecars: they stay together, so that a redo can tell
@@ -839,14 +879,40 @@ pub mod xdg {
         Ok(())
     }
 
-    /// The folders of the home Trash, with mode 700 for each one made now (they hold the original
-    /// paths; the specification sets no mode for the home Trash, GLib and KDE make it 0700, and a
-    /// missing parent such as `~/.local/share` is made 0700 too, as the XDG base directory
-    /// specification asks); one that was there is never changed. Through links as before: the home
-    /// Trash may be one.
-    fn private_dirs(dir: &Path) -> std::io::Result<()> {
+    /// The home Trash folder to use, made when missing. Keep existing modes. A shared mode is safe
+    /// only inside a private directory of ours. The home Trash itself may be a link that we own
+    /// (to keep the Trash on a bigger disk, say): the folder it leads to is then the Trash, and
+    /// must be ours and private, or inside a private folder of ours, like any other. A link of
+    /// someone else's, or one that leads nowhere, is refused. (`files/` and `info/` in it, and
+    /// a disk's own Trash, are never links.) The home Trash counts as being on the disk it leads
+    /// to, so it takes only files of that disk: a file on the disk the link is on, when that is
+    /// another one, goes to its own disk's Trash (a file is never moved across disks).
+    fn home_dirs(bin: &Path, uid: u32) -> std::io::Result<PathBuf> {
         use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
+        let bin = match std::fs::symlink_metadata(bin) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                if meta.uid() != uid {
+                    return Err(unsafe_dir(bin, "is a symbolic link that belongs to someone else, so it isn't used as the Trash"));
+                }
+                bin.canonicalize().map_err(|e| unsafe_dir(bin, &format!("is a symbolic link to a folder that can't be reached: {e}")))?
+            }
+            _ => bin.to_path_buf(),
+        };
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&bin)?;
+        check(&bin, uid, Need::Ours)?;
+        // (what is done about it is always the Trash folder's own mode, whichever folder above it
+        // failed the walk: a private Trash ends the walk at once)
+        let put_right = || format!("make the Trash private with `chmod 700 {0}` (or remove it, if it holds nothing you need)", bin.display());
+        for dir in bin.ancestors() {
+            let meta = std::fs::symlink_metadata(dir)?;
+            if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o022 != 0 {
+                return Err(unsafe_dir(dir, &format!("does not protect the home Trash {0}: {1}", bin.display(), put_right())));
+            }
+            if meta.mode() & 0o077 == 0 {
+                return Ok(bin);
+            }
+        }
+        Err(unsafe_dir(&bin, &format!("is not inside a private folder: {}", put_right())))
     }
 
     /// One folder of a disk's own Trash: made with mode 700 when missing (the parent first, one
@@ -1045,12 +1111,16 @@ pub mod xdg {
             }
             (top.join(format!(".Trash-{}", places.uid)), Some(top))
         };
-        let (files, info) = (bin.join("files"), bin.join("info"));
+        let (mut files, mut info) = (bin.join("files"), bin.join("info"));
         if home {
             // (a home Trash that can't be made is a failure, never "no Trash": the disk the home
-            // folder is on has one, it only needs putting right)
-            private_dirs(&places.home_trash).map_err(|e| failed("the Trash can't be made", e))?;
-            private_dirs(&files).and_then(|()| private_dirs(&info)).map_err(|e| failed("the Trash can't be written to", e))?;
+            // folder is on has one, it only needs putting right; one that is a link of ours is
+            // used where it leads)
+            let bin = home_dirs(&bin, places.uid).map_err(|e| failed("the Trash can't be written to", e))?;
+            (files, info) = (bin.join("files"), bin.join("info"));
+            make(&files, places.uid, Need::Ours)
+                .and_then(|()| make(&info, places.uid, Need::Ours))
+                .map_err(|e| failed("the Trash can't be written to", e))?;
         } else {
             // (a disk's own Trash is on a disk others may write to: only a private one of ours)
             make(&bin, places.uid, Need::Private)
@@ -1282,6 +1352,7 @@ mod tests {
         let (a, b) = (dir.0.join("photos/a.jpg"), dir.0.join("photos/b.jpg"));
         std::fs::write(&a, "a").unwrap();
         std::fs::write(&b, "b").unwrap();
+        assert_eq!(super::link_no_replace(&a, &b).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
         let e = super::rename_no_replace(&a, &b).unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists, "{e}");
         assert_eq!((std::fs::read_to_string(&a).unwrap(), std::fs::read_to_string(&b).unwrap()), ("a".into(), "b".into()));
@@ -1292,9 +1363,11 @@ mod tests {
 
     /// A new scratch folder (never one that was there) with a `photos` folder in it.
     fn scratch(tag: &str) -> (Scratch, Places) {
+        use std::os::unix::fs::PermissionsExt;
         let dir = Scratch::claim(tag);
+        std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::create_dir(dir.0.join("photos")).unwrap();
-        let places = Places { home_trash: dir.0.join("data/Trash"), uid: 1000, now: "2026-10-11T12:00:00".into() };
+        let places = Places { home_trash: dir.0.join("data/Trash"), uid: rustix::process::geteuid().as_raw(), now: "2026-10-11T12:00:00".into() };
         (dir, places)
     }
 
@@ -1517,6 +1590,50 @@ mod tests {
         for d in [places.home_trash.clone(), places.home_trash.join("files"), places.home_trash.join("info")] {
             assert_eq!(mode(&d), 0o755, "{}", d.display());
         }
+    }
+
+    #[test]
+    fn an_exposed_or_redirected_home_trash_leaves_the_photo_in_place() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let (dir, places) = scratch("home-exposed");
+        let photo = dir.0.join("photos/a.jpg");
+        std::fs::write(&photo, "x").unwrap();
+        std::fs::create_dir_all(&places.home_trash).unwrap();
+        std::fs::set_permissions(&places.home_trash, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(matches!(trash(&photo, &places), Err(BinError::Failed(_))));
+        // (a Trash left at 0775 by another tool: the answer names the Trash folder and the way to fix it)
+        std::fs::set_permissions(&places.home_trash, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let Err(BinError::Failed(why)) = trash(&photo, &places) else { panic!("a shared home Trash must be refused") };
+        assert!(why.contains(&format!("chmod 700 {}", places.home_trash.display())), "{why}");
+        std::fs::set_permissions(&places.home_trash, std::fs::Permissions::from_mode(0o700)).unwrap();
+        symlink(dir.0.join("photos"), places.home_trash.join("files")).unwrap();
+        assert!(matches!(trash(&photo, &places), Err(BinError::Failed(_))));
+        assert!(photo.exists());
+    }
+
+    /// A home Trash that is a link of ours is used where it leads; a link that leads nowhere is a
+    /// failure and nothing moves. The folders inside it are never links.
+    #[test]
+    fn a_home_trash_that_is_a_link_of_ours_is_used_where_it_leads() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let (dir, places) = scratch("home-linked");
+        let photo = dir.0.join("photos/a.jpg");
+        std::fs::write(&photo, "x").unwrap();
+        std::fs::create_dir_all(dir.0.join("data")).unwrap();
+        let elsewhere = dir.0.join("bigger");
+        // (a link that leads nowhere yet)
+        symlink(&elsewhere, &places.home_trash).unwrap();
+        let e = trash(&photo, &places);
+        assert!(matches!(e, Err(BinError::Failed(_))), "{e:?}");
+        assert!(photo.exists());
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // (where the link leads is found with its own links resolved, as a temp folder may be under one)
+        let real = elsewhere.canonicalize().unwrap();
+        let at = trash(&photo, &places).unwrap();
+        assert_eq!(at, real.join("files/a.jpg"));
+        assert!(!photo.exists() && real.join("info/a.jpg.trashinfo").exists());
+        assert!(std::fs::symlink_metadata(&places.home_trash).unwrap().file_type().is_symlink());
     }
 
     /// A home Trash that can't be written to is a failure to put right, never "no Trash": the

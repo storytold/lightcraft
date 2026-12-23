@@ -62,6 +62,8 @@ lightcraft-fetch = { workspace = true }
 jiff = { workspace = true }
 # free space of the drive holding the preview cache (the low-disk alert; pure Rust: rustix / windows-sys)
 fs4 = { workspace = true }
+# the Pictures folder the default library goes in (`library::pictures_folder`)
+dirs = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 winapi-util = { workspace = true }
