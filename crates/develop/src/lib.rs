@@ -379,6 +379,7 @@ impl DevelopSettings {
                     || a.blur_strokes != b.blur_strokes
                     || a.shape != b.shape
                     || a.area != b.area
+                    || a.bokeh != b.bokeh
             }
             _ => false,
         }
@@ -887,6 +888,13 @@ mod tests {
         straight.curve.master =
             vec![lightcraft_geom::Point::new(0.0, 0.0), lightcraft_geom::Point::new(0.5, 0.5), lightcraft_geom::Point::new(1.0, 1.0)];
         assert!(marked(&straight).is_empty());
+
+        // a bokeh shape alone is a Lens Blur edit, and going back to Circle clears it
+        let mut ringed = base.clone();
+        ringed.lens_blur.bokeh = Bokeh::Ring;
+        assert_eq!(marked(&ringed), ["lensBlur"]);
+        ringed.lens_blur.bokeh = Bokeh::Circle;
+        assert!(marked(&ringed).is_empty());
 
         // a switch left explicitly off at amount 0 renders as the unset one
         let mut switched = base.clone();
