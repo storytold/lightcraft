@@ -3005,6 +3005,12 @@ impl Renderer {
         self.collect_cpu_textures(|id| ids.contains(&id))
     }
 
+    /// Whether `ids` names a GPU-resident view that `pixels` has no copy of (its read-back
+    /// failed): a screenshot painted from `pixels` would lack that photo.
+    pub(crate) fn lacks_gpu_pixels(&self, ids: &HashSet<egui::TextureId>, pixels: &HashMap<egui::TextureId, crate::softpaint::CpuTexture>) -> bool {
+        self.textures.values().any(|t| t.native.is_some() && ids.contains(&t.id()) && !pixels.contains_key(&t.id()))
+    }
+
     fn collect_cpu_textures(&self, include: impl Fn(egui::TextureId) -> bool) -> HashMap<egui::TextureId, crate::softpaint::CpuTexture> {
         self.textures
             .iter()
