@@ -7,6 +7,7 @@ use std::time::Duration;
 use egui::Rect;
 use serde_json::{Value, json};
 
+use super::docking_acceptance::access_rect;
 use super::filmstrip_height::{dividers, drag};
 use super::map_filmstrip::rect;
 use crate::docking::Panel;
@@ -433,6 +434,104 @@ fn a_strip_a_narrow_window_moved_under_the_photo_resizes_there_and_goes_back() {
     resize(&mut h, 1500.0);
     let back = strip(&h);
     assert!((back.left() - beside.left()).abs() < 1.0 && (back.width() - beside.width()).abs() < 1.0, "{beside:?} → {back:?}");
+}
+
+/// Where the tab of the Presets panel is drawn.
+fn presets_tab(h: &mut Headless) -> Rect {
+    h.view.ctx.enable_accesskit();
+    (0..3).for_each(|_| h.step());
+    access_rect(h, egui::accesskit::Role::Tab, "Presets")
+}
+
+/// A window too narrow for the strip saved left of the photo, which it shows under it, and a floating Presets panel.
+fn narrow_with_floating_presets() -> Headless {
+    let mut h = loupe();
+    dock(&mut h, "left");
+    run(&mut h, "ui.dock", json!({"operation": "open", "panel": "presets"}));
+    run(&mut h, "ui.dock", json!({"operation": "float", "panel": "presets", "rect": [330.0, 80.0, 260.0, 300.0]}));
+    resize(&mut h, 900.0);
+    assert!(strip(&h).top() >= photo(&h).bottom(), "the strip is under the photo: {:?}", strip(&h));
+    h
+}
+
+fn drop_presets(h: &mut Headless, to: egui::Pos2) {
+    let from = presets_tab(h).center();
+    drag(h, from, to - from);
+}
+
+/// A panel dropped on the strip a narrow window moved under the photo lands at the strip the user sees, and the strip
+/// stays there in a wide window too.
+#[test]
+fn a_panel_dropped_on_a_strip_moved_under_the_photo_lands_where_it_is_shown() {
+    for side in ["top", "bottom", "left", "right", "center"] {
+        let mut h = narrow_with_floating_presets();
+        let shown = strip(&h);
+        // clear of the outermost edges, which dock at the side of the whole area
+        let to = match side {
+            "top" => shown.center_top() + egui::vec2(0.0, 8.0),
+            "bottom" => shown.center_bottom() - egui::vec2(0.0, 32.0),
+            "left" => shown.left_center() + egui::vec2(48.0, 0.0),
+            "right" => shown.right_center() - egui::vec2(48.0, 0.0),
+            _ => shown.center(),
+        };
+        drop_presets(&mut h, to);
+        let (tab, photo_now) = (presets_tab(&mut h), photo(&h));
+        assert!(tab.top() >= photo_now.bottom(), "{side}: under the photo {photo_now:?}: {tab:?}");
+        let there = match (side, widget(&h, "filmstrip")) {
+            ("top", Some(strip)) => tab.bottom() <= strip.top(),
+            ("bottom", Some(strip)) => strip.top() >= photo_now.bottom() && tab.top() >= strip.bottom(),
+            ("left", Some(strip)) => tab.right() <= strip.left(),
+            ("right", Some(strip)) => tab.left() >= strip.right(),
+            // one group, the dropped panel in front
+            (side, strip) => side == "center" && strip.is_none(),
+        };
+        assert!(there, "{side}: {tab:?} at {:?}", widget(&h, "filmstrip"));
+        resize(&mut h, 1500.0);
+        let (tab, photo_wide) = (presets_tab(&mut h), photo(&h));
+        assert!(tab.top() >= photo_wide.bottom(), "{side}: also in a wide window: {tab:?} {photo_wide:?}");
+        assert!(widget(&h, "filmstrip").is_none_or(|strip| strip.top() >= photo_wide.bottom()), "{side}: with the strip");
+    }
+}
+
+/// A window of two panels dropped on it lands there as one panel does.
+#[test]
+fn a_window_dropped_on_a_strip_moved_under_the_photo_lands_where_it_is_shown() {
+    let mut h = narrow_with_floating_presets();
+    run(&mut h, "ui.dock", json!({"operation": "move", "panel": "library", "target": "presets", "zone": "center"}));
+    // without the Library's column the strip fits beside the photo down to a narrower window
+    resize(&mut h, 640.0);
+    let window = h.app.ui.docking.as_ref().unwrap().layout().floating[0].rect;
+    let shown = strip(&h);
+    assert!(shown.top() >= photo(&h).bottom(), "the strip is still under the photo: {shown:?}");
+    // by the title row above the tabs, which moves the whole window
+    let from = egui::pos2(window.center().x, window.top() + 8.0);
+    drag(&mut h, from, shown.center_top() + egui::vec2(0.0, 8.0) - from);
+    assert!(h.app.ui.docking.as_ref().unwrap().layout().floating.is_empty(), "the window is docked");
+    let (tab, strip, photo) = (presets_tab(&mut h), strip(&h), photo(&h));
+    assert!(tab.top() >= photo.bottom() && tab.bottom() <= strip.top(), "between {photo:?} and {strip:?}: {tab:?}");
+}
+
+/// A panel dropped elsewhere leaves a strip moved under the photo its place beside it: beside the photo, or on the
+/// outermost edge under the strip.
+#[test]
+fn a_panel_dropped_elsewhere_leaves_a_moved_strip_its_place() {
+    for edge in ["left", "bottom"] {
+        let mut h = narrow_with_floating_presets();
+        if edge == "bottom" {
+            // the dock names its first panel as the target of an edge: without the Library that is the strip
+            run(&mut h, "ui.dock", json!({"operation": "close", "panel": "library"}));
+            resize(&mut h, 640.0);
+        }
+        let (shown, canvas) = (strip(&h), photo(&h));
+        assert!(shown.top() >= canvas.bottom(), "{edge}: the strip is under the photo: {shown:?}");
+        let to = if edge == "left" { egui::pos2(canvas.left() + 8.0, canvas.center().y) } else { shown.center_bottom() - egui::vec2(0.0, 8.0) };
+        drop_presets(&mut h, to);
+        let (tab, canvas) = (presets_tab(&mut h), photo(&h));
+        let there = if edge == "left" { tab.right() <= canvas.left() } else { tab.top() >= strip(&h).bottom() };
+        assert!(there, "{edge}: {tab:?} at {canvas:?}");
+        resize(&mut h, 1500.0);
+        assert!(strip(&h).right() <= photo(&h).left(), "{edge}: back beside the photo: {:?} {:?}", strip(&h), photo(&h));
+    }
 }
 
 /// The strip joins a panel above the photo as a tab: the group keeps its height, and the strip its own.

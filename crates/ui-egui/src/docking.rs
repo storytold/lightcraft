@@ -4,7 +4,7 @@
 
 use craft::behavior::dock::{
     Action, Column, ColumnLocation, DockEdge, DockError, DockPlacement, DockSide, Floating, Group, GroupLocation, Layout, Location, Node, PanelPlace,
-    PanelState, Permissions, SplitSize, node_at, tree_panels,
+    PanelState, Permissions, SplitSize, Target, node_at, tree_panels,
 };
 use craft::behavior::{Axis, CancelReason};
 use craft::host::target::WindowKind;
@@ -559,6 +559,20 @@ fn strip_below(workspace: &Workspace, height: f32) -> Option<(Workspace, Option<
     resize_strip(&mut shown, height, height).ok()?;
     let split = shown.layout().place(&Panel::Filmstrip)?.tree_path()?.split_last()?.1.to_vec();
     Some((shown, gone, split))
+}
+
+/// Whether `action` puts something at the filmstrip. Not at the edge of the whole area, where the anchor is only any
+/// docked panel.
+fn lands_on_strip(action: &Action<Panel>) -> bool {
+    matches!(
+        action,
+        Action::Move { anchor: Panel::Filmstrip, placement, .. }
+        | Action::MovePanel { to: Target::At { anchor: Panel::Filmstrip, placement, .. }, .. }
+        | Action::MoveGroup { to: Target::At { anchor: Panel::Filmstrip, placement, .. }, .. }
+        | Action::MoveColumn { to: Target::At { anchor: Panel::Filmstrip, placement, .. }, .. }
+        | Action::MoveWindow { to: Target::At { anchor: Panel::Filmstrip, placement, .. }, .. }
+            if !matches!(placement, DockPlacement::Edge(_))
+    )
 }
 
 fn sync(workspace: &mut Workspace, ui: &crate::UiState) -> Result<(), String> {
@@ -1199,14 +1213,27 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
             Action::ResizeSplit { path, size, .. } => Action::resize_split(saved_path(path, gone.as_ref()), size),
             action => action,
         };
-        if let Err(error) = serde_json::to_value(action)
-            .map_err(|error| error.to_string())
-            .and_then(|action| command_impl(app, false, &json!({"action": action}), true))
-        {
-            app.ui.toast = Some((crate::i18n::tr_format!("Panel move was not applied: {error}", error = error), app.tick_now() + 8.0, None));
-        }
+        apply_drawn(app, action, below.is_some());
     }
     remember_rendered(ui.ctx(), app);
+}
+
+/// Applies an action of the area's to the saved layout, or says why not. A drop on the strip a narrow window put under
+/// the photo (`strip_moved`) is aimed at the strip the user sees, so it stays there.
+fn apply_drawn(app: &mut crate::LightcraftApp, action: Action<Panel>, strip_moved: bool) {
+    let saved = current(app);
+    if strip_moved
+        && lands_on_strip(&action)
+        && let Some((under, ..)) = strip_below(&saved, app.ui.film_height)
+    {
+        app.ui.docking = Some(under);
+    }
+    if let Err(error) =
+        serde_json::to_value(action).map_err(|error| error.to_string()).and_then(|action| command_impl(app, false, &json!({"action": action}), true))
+    {
+        app.ui.docking = Some(saved);
+        app.ui.toast = Some((crate::i18n::tr_format!("Panel move was not applied: {error}", error = error), app.tick_now() + 8.0, None));
+    }
 }
 
 /// Where [`show`] keeps the workspace as its pass left it, its own actions applied.

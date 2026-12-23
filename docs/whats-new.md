@@ -9,7 +9,8 @@
   #2342 and #2343).
 - Drag its edge for a bigger strip with bigger thumbnails and easier-to-read stars. LightCraft remembers its height
   and its width separately (issue #4110). In a window too narrow for a strip beside the photo it moves below the
-  photo, and goes back when there is room.
+  photo. In a column of its own next to Library or Tools it becomes a tab there instead, as other panels do. It goes
+  back when there is room, unless you dock another panel at it under the photo: then it stays there.
 - It starts below the photo as before, now under the bottom bar instead of above it, and your other panels stay where
   you put them. Window ▸ Filmstrip and `/` hide it and bring it back to its place, and Reset Panel Layout puts it
   below the photo again.
