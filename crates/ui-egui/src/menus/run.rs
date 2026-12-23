@@ -2003,9 +2003,7 @@ fn ui_commands_9(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
             Ok(Value::Null)
         }
         "dialog.pasteSettings" => {
-            let groups =
-                app.session.copy_groups.iter().filter_map(|g| serde_json::to_value(g).ok().and_then(|v| v.as_str().map(str::to_string))).collect();
-            app.ui.dialog = Some(Dialog::PasteSettings { groups });
+            app.ui.dialog = Some(Dialog::paste_settings(&app.session.copy_groups));
             Ok(Value::Null)
         }
         "view.focusSearch" => {

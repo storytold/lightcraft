@@ -708,7 +708,7 @@ impl LightcraftApp {
             Ok(_) => {}
         }
         if matches!(id, "develop.paste" | "develop.pastePrevious") {
-            self.paste_feedback(r);
+            self.paste_feedback(id, params, r);
         }
     }
 

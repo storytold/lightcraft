@@ -13,6 +13,11 @@ fn new_smart_rules_instance() -> u64 {
 }
 
 impl Dialog {
+    pub(crate) fn paste_settings(selection: &[lightcraft_develop::SettingsGroup]) -> Self {
+        let groups = selection.iter().filter_map(|g| serde_json::to_value(g).ok()?.as_str().map(str::to_string)).collect();
+        Self::PasteSettings { groups }
+    }
+
     pub(crate) fn waits_for_path_copy(&self) -> bool {
         matches!(self, Dialog::EmptyRecentlyDeleted { copy_result: Some(_), .. })
     }

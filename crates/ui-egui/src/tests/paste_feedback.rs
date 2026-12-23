@@ -96,6 +96,47 @@ fn both_paste_commands_report_immediate_errors() {
 }
 
 #[test]
+fn quick_copy_without_sam_offers_the_saved_selection_before_applying_anything() {
+    let mut f = Fixture::new();
+    let source = f.h.app.session.previous_active.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    f.h.app.session.segmenter.dir = Some(dir.path().to_owned());
+    f.h.app.run("library.select", json!({"ids": [source.0]})).unwrap();
+    f.h.app.run("develop.copy", json!({"groups": ["light"]})).unwrap();
+    f.h.app.run("develop.copy", json!({"groups": "all"})).unwrap();
+    f.h.app.run("library.select", json!({"ids": f.ids})).unwrap();
+    let result = f.h.app.run("develop.paste", json!({}));
+    if !lightcraft_engine::segment::Segmenter::AVAILABLE {
+        // Builds without inference keep the copied mask shape.
+        assert_eq!(result.unwrap()["changed"], f.ids.len());
+        assert!(f.h.app.ui.dialog.is_none());
+        return;
+    }
+    assert!(result.is_err());
+    f.unchanged();
+    assert!(matches!(&f.h.app.ui.dialog, Some(Dialog::PasteSettings { groups }) if groups == &["light"]));
+    assert!(f.h.app.ui.toast.as_ref().unwrap().0.contains("SAM 3"));
+    request(&mut f.h, "ui.dialog.confirm", json!({}));
+    for (id, before) in f.ids.into_iter().zip(&f.before) {
+        let after = f.h.app.session.develop_of(id).unwrap();
+        assert_eq!(after.light.exposure, 0.7);
+        assert_eq!(after.masks, before.masks);
+    }
+    assert_eq!(f.h.app.session.commits(), f.commits + 1);
+    f.h.app.session.undo_step().unwrap();
+    for (id, before) in f.ids.into_iter().zip(&f.before) {
+        assert_eq!(&f.h.app.session.develop_of(id).unwrap(), before);
+    }
+    // Neither an explicit target nor a request for masks should turn into a paste onto the selection.
+    for params in [json!({"id": f.ids[0]}), json!({"groups": ["masks"]})] {
+        assert!(f.h.app.run("develop.paste", params).is_err());
+        assert!(matches!(f.h.app.ui.dialog, Some(Dialog::SamModel { .. })));
+        request(&mut f.h, "ui.dialog.cancel", json!({}));
+    }
+    assert!(!f.h.app.session.segmenter.download_status().running);
+}
+
+#[test]
 fn selected_settings_refusal_keeps_choices_and_allows_retry_without_masks() {
     let mut f = Fixture::new();
     open_dialog(&mut f.h);

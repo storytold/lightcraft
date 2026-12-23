@@ -1,17 +1,31 @@
 //! Shared feedback for every paste entry point, including commands invoked without a UI context.
 
 use super::{AiModel, CommandError, ErrorKind, LightcraftApp, TOAST_SECONDS, Value, i18n, kept_own_profile_count, state};
+use lightcraft_develop::SettingsGroup;
 
 impl LightcraftApp {
-    pub(super) fn paste_feedback(&mut self, result: &Result<Value, CommandError>) {
-        // A missing SAM 3 model is answered with the download offer, as for every other AI mask entry
-        // point. It takes the place of Paste Selected Settings, which has nothing to retry before the
-        // model is installed; the toast still says why the paste was refused.
+    pub(super) fn paste_feedback(&mut self, id: &str, params: &Value, result: &Result<Value, CommandError>) {
         if let Err(e) = result
             && lightcraft_engine::segment::Segmenter::AVAILABLE
             && e.kind == ErrorKind::ModelMissing(AiModel::Sam3)
             && matches!(self.ui.dialog, None | Some(state::Dialog::PasteSettings { .. }))
         {
+            // Quick Copy can bring in AI masks the saved checklist left out. Offer that
+            // checklist for confirmation only when it would use the same source and targets.
+            let saved = &self.session.chosen_copy_groups;
+            if id == "develop.paste"
+                && self.ui.dialog.is_none()
+                && (params.is_null() || params.as_object().is_some_and(serde_json::Map::is_empty))
+                && self.session.copy_groups == SettingsGroup::ALL
+                && !saved.is_empty()
+                && !saved.contains(&SettingsGroup::Masks)
+            {
+                self.ui.dialog = Some(state::Dialog::paste_settings(saved));
+                self.toast_error_now(i18n::tr(
+                    "Nothing pasted. AI masks need SAM 3. Review your saved selection or select Masking and paste again to set up SAM 3.",
+                ));
+                return;
+            }
             self.ui.dialog = None;
             self.offer_sam_download(None);
         }
@@ -46,7 +60,7 @@ mod tests {
     fn pending_batches_never_announce_completion() {
         for changed in [0, 2] {
             let mut app = app();
-            app.paste_feedback(&Ok(json!({"pending": true, "changed": changed, "targets": 2})));
+            app.paste_feedback("develop.paste", &json!({}), &Ok(json!({"pending": true, "changed": changed, "targets": 2})));
             assert!(app.ui.toast.is_none(), "progress belongs in Activity, not a success toast");
         }
     }
@@ -74,14 +88,14 @@ mod tests {
     #[test]
     fn empty_pastes_do_not_announce_changes() {
         let mut app = app();
-        app.paste_feedback(&Ok(json!({"changed": 0})));
+        app.paste_feedback("develop.paste", &json!({}), &Ok(json!({"changed": 0})));
         assert!(app.ui.toast.is_none());
     }
 
     #[test]
     fn completed_batches_announce_success() {
         let mut app = app();
-        app.paste_feedback(&Ok(json!({"changed": 2})));
+        app.paste_feedback("develop.paste", &json!({}), &Ok(json!({"changed": 2})));
         assert_eq!(app.ui.toast.as_ref().map(|t| t.0.as_str()), Some("Settings pasted"));
     }
 
@@ -93,7 +107,7 @@ mod tests {
                 app.ui.dialog = Some(state::Dialog::PasteSettings { groups: vec!["masks".into()] });
             }
             let missing = CommandError { message: "The SAM 3 model is not installed".into(), kind: ErrorKind::ModelMissing(AiModel::Sam3) };
-            app.paste_feedback(&Err(missing));
+            app.paste_feedback("develop.paste", &json!({}), &Err(missing));
             assert_eq!(app.ui.toast.as_ref().map(|t| t.0.as_str()), Some("The SAM 3 model is not installed"));
             if lightcraft_engine::segment::Segmenter::AVAILABLE {
                 assert_eq!(app.ui.dialog, Some(state::Dialog::SamModel { then: None, error: None }));
@@ -106,7 +120,7 @@ mod tests {
     #[test]
     fn refusals_show_the_actionable_error() {
         let mut app = app();
-        app.paste_feedback(&Err(CommandError::from("Finish or cancel the edit and try again.")));
+        app.paste_feedback("develop.paste", &json!({}), &Err(CommandError::from("Finish or cancel the edit and try again.")));
         let (text, until, _) = app.ui.toast.as_ref().unwrap();
         assert_eq!(text, "Finish or cancel the edit and try again.");
         assert!(*until > app.tick_now() + 5.0, "errors stay readable for six seconds");

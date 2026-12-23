@@ -358,7 +358,7 @@ differences and missing bindings are in [ui-parity.md](ui-parity.md#shortcuts).
 
 | Id | Feature | Tier | Status | Evidence | Missing / notes |
 |---|---|---|---|---|---|
-| LR-SYNC-COPY | Copy edit settings | P0 | ✅ | `cmd:develop.copy` | ⌘C or Ctrl+C copies all edit groups once (`{"groups":"all"}`), including masks and crop. The bottom bar, plain Copy through either control method and Paste from Previous reuse the saved checklist. |
+| LR-SYNC-COPY | Copy edit settings | P0 | ✅ | `cmd:develop.copy` | ⌘C or Ctrl+C copies all edit groups once (`{"groups":"all"}`), including masks and crop. The bottom bar, plain Copy through either control method and Paste from Previous reuse the saved checklist. If a direct paste needs a missing SAM 3 model, a nonempty saved selection without Masking is offered for confirmation. |
 | LR-SYNC-CHOOSE | Choose settings to copy | P0 | ✅ | `cmd:dialog.copySettings` | groups are coarser than per-slider |
 | LR-SYNC-PASTE | Paste to selection | P0 | ✅ | `cmd:develop.paste`, `cmd:dialog.pasteSettings` | choose copied groups at paste time; included Object/Describe masks recomputed per destination with SAM 3, asynchronously in the app; successive clicks queue captured targets/settings in order, with independent Activity cancellation and one undo step per click; cancellation removes the operation on the next poll without waiting for a worker reply; failures/cancel leave that whole paste unapplied |
 | LR-SYNC-SYNCBTN | Sync active → selected | P1 | ✅ | `cmd:develop.sync` | |
@@ -832,6 +832,7 @@ GPU equivalence covers V18, V26 and V28 in SDR and HDR.
 | Date | Change | Summary |
 |---|---|---|
 | 2026-10-27 | minor | LR-BEHAV-BG-TASKS: on macOS a running job the person started (export, import, preview build, merge, Synchronize Folder…) keeps the Mac from idle sleep and the app out of App Nap until the last one ends or is cancelled; status unchanged (✅) |
+| 2026-12-23 10:06:54 +01:00 | patch | LR-SYNC-COPY. After a refused full paste, review the saved settings without Masking before applying them. Status and counts unchanged. |
 | 2026-12-22 13:07:08 +01:00 | minor | LR-SYNC-COPY, MENU-EDIT-COPYPASTE. Quick copy includes all edit groups and keeps the checklist selection for the next selective copy. Status and counts unchanged. |
 | 2026-12-21 | patch | LR-BEHAV-TEXTFIELD saves pending edits when fields disappear, on close and before switching libraries (#3156). Status unchanged. |
 | 2026-12-20 | patch | LR-EDIT-COLOR-TINT and LRC-DEV-PROCESS keep low-temperature tint adjustments smooth from V26 (#5615). Status and counts unchanged. |
