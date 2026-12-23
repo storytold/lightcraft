@@ -872,4 +872,79 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn unrelated_stalled_parent_does_not_block_local_or_aliased_device_checks() {
+        let base = std::env::temp_dir().join(format!("lc-device-stalled-parent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let real_mounts = base.join("real_mounts");
+        let card_file = real_mounts.join("EOS_DIGITAL/DCIM/100CANON/IMG_0001.jpg");
+        let local_file = base.join("local/LOCAL_0001.jpg");
+        let local_dcim_file = base.join("local_backup/OldCard/DCIM/OLD_0001.jpg");
+        let stalled_parent = base.join("stalled_nas");
+        for f in [&card_file, &local_file, &local_dcim_file] {
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, b"x").unwrap();
+        }
+        std::fs::create_dir_all(&stalled_parent).unwrap();
+
+        #[cfg(unix)]
+        let alias_parent = {
+            let p = base.join("alias_mounts");
+            std::os::unix::fs::symlink(&real_mounts, &p).unwrap();
+            p
+        };
+        #[cfg(not(unix))]
+        let alias_parent = real_mounts.clone();
+
+        // A gate that keeps any lookup of `stalled_parent` blocked until released at the end.
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let stalled_calls = Arc::new(AtomicUsize::new(0));
+        let stalled_target = stalled_parent.clone();
+        let (g, c) = (gate.clone(), stalled_calls.clone());
+        let aliases = ParentAliasCache::new(
+            move |p| {
+                if p == stalled_target {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    let mut released = g.0.lock().unwrap();
+                    while !*released {
+                        released = g.1.wait(released).unwrap();
+                    }
+                    return None;
+                }
+                std::fs::canonicalize(p).ok()
+            },
+            Duration::from_secs(60),
+            Duration::from_millis(50),
+        );
+        // Put the stalled parent FIRST to ensure it cannot block subsequent parents or local paths.
+        let parents = vec![stalled_parent, alias_parent.clone()];
+
+        // 1. Ordinary local photo: never touches any mount parent at all.
+        let t = std::time::Instant::now();
+        assert!(!any_path_on_mounted_device_with([&local_file], &parents, false, &aliases));
+        assert_eq!(stalled_calls.load(Ordering::SeqCst), 0, "local file must not touch unrelated parents");
+        assert!(t.elapsed() < Duration::from_secs(2));
+
+        // 2. Card accessed via the alias spelling itself: resolves only the matching parent.
+        let via_alias = alias_parent.join("EOS_DIGITAL/DCIM/100CANON/IMG_0001.jpg");
+        assert!(any_path_on_mounted_device_with([&via_alias], &parents, false, &aliases));
+        assert_eq!(stalled_calls.load(Ordering::SeqCst), 0, "alias-prefixed path must not touch stalled parent");
+
+        // 3. Card accessed via its canonical path while the mount parent is an alias and a stalled
+        //    parent precedes it: matches through the alias without waiting for the stalled parent.
+        let t = std::time::Instant::now();
+        assert!(any_path_on_mounted_device_with([&card_file], &parents, false, &aliases));
+        assert!(t.elapsed() < Duration::from_secs(2));
+
+        // 4. Local folder that happens to contain a DCIM subfolder: bounded wait, never hangs.
+        let t = std::time::Instant::now();
+        assert!(!any_path_on_mounted_device_with([&local_dcim_file], &parents, false, &aliases));
+        assert!(t.elapsed() < Duration::from_secs(2));
+
+        // Release the stalled worker so the test exits cleanly without lingering threads.
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
