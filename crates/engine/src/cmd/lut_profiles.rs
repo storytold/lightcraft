@@ -948,6 +948,81 @@ pub fn specs() -> Vec<CommandSpec> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
+    use serde_json::{Value, json};
+
+    use crate::Session;
+
+    /// The table both files of [`twins`] have: they differ in their title only.
+    const SAME_TABLE: &str = "LUT_3D_SIZE 2\n0 0 0\n0.8 0 0\n0 1 0\n0.8 1 0\n0 0 1\n0.8 0 1\n0 1 1\n0.8 1 1\n";
+
+    /// A library opened in a new folder, and two `.cube` files beside it titled Warm and Sunny with the same table.
+    fn twins(tag: &str) -> (PathBuf, Session, [PathBuf; 2]) {
+        let dir = std::env::temp_dir().join(format!("lc-lutprofiles-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = ["Warm", "Sunny"].map(|title| {
+            let f = dir.join(format!("{title}.cube"));
+            std::fs::write(&f, format!("TITLE \"{title}\"\n{SAME_TABLE}")).unwrap();
+            f
+        });
+        let mut s = Session::new().with_fs();
+        s.open_library(dir.join("lib"), false).unwrap();
+        (dir, s, files)
+    }
+
+    fn import(s: &mut Session, file: &std::path::Path) -> Value {
+        s.execute("profile.import", &json!({"paths": [file.to_string_lossy()]})).unwrap()
+    }
+
+    /// Two files with distinct titles and the same table, imported one by one into the default Imported group and neither
+    /// renamed, are two profiles with a copy each, and each file imported again is its own one.
+    #[test]
+    fn cubes_with_the_same_table_and_distinct_titles_imported_separately_stay_two_profiles() {
+        let (dir, mut s, files) = twins("separate");
+        let copies = || {
+            std::fs::read_dir(dir.join("lib").join("Profiles"))
+                .unwrap()
+                .filter(|e| e.as_ref().is_ok_and(|e| e.path().extension().is_some_and(|x| x == "cube")))
+                .count()
+        };
+        let warm = import(&mut s, &files[0]);
+        let sunny = import(&mut s, &files[1]);
+        assert_ne!(sunny["imported"][0]["existing"], true, "{sunny}");
+        let ids = [&warm, &sunny].map(|r| r["imported"][0]["id"].as_str().unwrap().to_string());
+        assert_ne!(ids[0], ids[1], "another title is another profile");
+        assert_eq!(s.profile_info(&ids[0]), Some(("Warm", "Imported")));
+        assert_eq!(s.profile_info(&ids[1]), Some(("Sunny", "Imported")));
+        assert_eq!((s.lut_profiles.len(), copies()), (2, 2), "{:?}", s.lut_profiles);
+        for i in [1, 0] {
+            let again = import(&mut s, &files[i]);
+            assert_eq!(again["imported"][0]["id"], ids[i].as_str(), "{again}");
+            assert_eq!(again["imported"][0]["existing"], true, "{again}");
+        }
+        assert_eq!((s.lut_profiles.len(), copies()), (2, 2), "{:?}", s.lut_profiles);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Of two files with distinct titles and the same table in the Imported group, the one renamed since, imported again,
+    /// is the profile there is, with the name the user gave it, and the other file stays its own profile.
+    #[test]
+    fn renamed_cube_imported_again_beside_a_twin_is_the_profile_there_is() {
+        let (dir, mut s, files) = twins("renamedtwin");
+        let ids = files.clone().map(|f| import(&mut s, &f)["imported"][0]["id"].as_str().unwrap().to_string());
+        s.execute("profile.renameImported", &json!({"id": ids[0], "name": "Mine"})).unwrap();
+        let again = import(&mut s, &files[0]);
+        assert_eq!(again["imported"][0]["id"], ids[0].as_str(), "the profile there is: {again}");
+        assert_eq!(again["imported"][0]["existing"], true, "{again}");
+        assert_eq!(s.profile_info(&ids[0]), Some(("Mine", "Imported")), "the name the user gave it stays");
+        let twin = import(&mut s, &files[1]);
+        assert_eq!(twin["imported"][0]["id"], ids[1].as_str(), "{twin}");
+        assert_eq!(s.lut_profiles.len(), 2, "{:?}", s.lut_profiles);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Windows takes these stems for devices, also before an extension-like tail: a copy never gets one, and the name
     /// it gets instead is no other id's.
     #[test]
