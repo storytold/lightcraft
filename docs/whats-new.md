@@ -9,6 +9,12 @@
   such a view read "all photos" above a count of only some. Which photos match is unchanged. In languages other
   than English the **Matches:** line and the tooltip still leave out the album and the import date.
 
+### A Global wheel in Color Grading
+- Color Grading has a fifth tab, **Global**, for the wheel that tints all tones at once, with its Hue, Saturation and
+  Luminance. Its tint already showed on photos imported with one, but the panel had no way to see or change it. A dot on
+  the tab marks a photo whose Global saturation or luminance is not zero, and an eye-off mark on it shows while the
+  Global eye hides that wheel for viewing, so the tab says so from 3-Way too (issue #6521).
+
 ### Edit In opens the copies it made when a later photo fails
 - When Edit In ran on several photos and one of them could not get its copy (a full disk, a file that is gone), the
   copies already made stayed in the library but nothing opened and only the error showed. Now those copies are

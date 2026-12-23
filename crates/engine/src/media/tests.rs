@@ -239,15 +239,36 @@ fn hidden_grading_wheels_render_neutral_without_touching_the_photo() {
     let id = s.active().unwrap();
     s.execute("develop.set", &serde_json::json!({"values": {"grading.shadows.sat": 60, "grading.highlights.sat": 40}})).unwrap();
     let job = s.loupe_job(id, 64, 64, true).unwrap();
-    let same = job.clone().with_hidden_grading([false; 3]);
+    let same = job.clone().with_hidden_grading([false; 4]);
     assert_eq!(same.key, job.key, "nothing hidden: the job is unchanged");
     assert!(same.view_cache.is_some());
-    let hidden = job.clone().with_hidden_grading([true, false, false]);
+    let hidden = job.clone().with_hidden_grading([true, false, false, false]);
     assert_eq!(hidden.settings.grading.shadows.sat, 0.0);
     assert_eq!(hidden.settings.grading.highlights.sat, 40.0);
     assert_ne!(hidden.key, job.key, "a hidden wheel gets its own result key");
     assert!(hidden.view_cache.is_none() && hidden.cache.is_none(), "never cached as the photo's preview");
     assert_eq!(s.catalog.photo(id).unwrap().develop.grading.shadows.sat, 60.0, "the edit is untouched");
+
+    s.execute("develop.set", &serde_json::json!({"values": {"grading.global.sat": 30}})).unwrap();
+    let job = s.loupe_job(id, 64, 64, true).unwrap();
+    let global = job.clone().with_hidden_grading([false, false, false, true]);
+    let mut expected = (*job.settings).clone();
+    expected.grading.global = Default::default();
+    assert_eq!(*global.settings, expected, "only the global wheel is neutral");
+    assert_ne!(global.key, job.key);
+    assert_ne!(global.key, job.clone().with_hidden_grading([true, false, false, false]).key, "each wheel has its own key");
+
+    let tonal = job.clone().with_hidden_grading([true, false, true, false]);
+    let all = job.clone().with_hidden_grading([true, false, true, true]);
+    let mut expected = (*job.settings).clone();
+    expected.grading.shadows = Default::default();
+    expected.grading.highlights = Default::default();
+    expected.grading.global = Default::default();
+    assert_eq!(*all.settings, expected, "the global wheel hides together with tonal wheels");
+    assert_eq!(all.settings.grading.midtones, job.settings.grading.midtones);
+    assert_ne!(all.key, tonal.key, "the global wheel adds its own bit to the key");
+    assert_ne!(all.key, global.key);
+    assert!(all.view_cache.is_none() && all.cache.is_none());
 }
 
 #[test]

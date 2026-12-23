@@ -8,19 +8,21 @@ use super::sliders::control;
 use super::{
     Align2, Color32, DevelopSettings, Icon, LightcraftApp, Mesh, PhotoId, Pos2, Rect, Sense, Stroke, Tokens, Vertex, json, paint, pos2, vec2,
 };
+use crate::widgets::EDITED_DOT_RADIUS;
 
 // ------------------------------------------------------------------------------ colour grading
 
 /// The colour grading tabs: key, tooltip, icon.
-const GRADING_TABS: [(&str, &str, Icon); 4] = [
+const GRADING_TABS: [(&str, &str, Icon); 5] = [
     ("3way", "3-Way", Icon::GradeAll),
     ("shadows", "Shadows", Icon::GradeShadows),
     ("midtones", "Midtones", Icon::GradeMidtones),
     ("highlights", "Highlights", Icon::GradeHighlights),
+    ("global", "Global", Icon::GradeGlobal),
 ];
 
 /// The wheels, in the order of `UiState::grading_hidden`.
-const GRADING_WHEELS: [(&str, &str); 3] = [("shadows", "Shadows"), ("midtones", "Midtones"), ("highlights", "Highlights")];
+const GRADING_WHEELS: [(&str, &str); 4] = [("shadows", "Shadows"), ("midtones", "Midtones"), ("highlights", "Highlights"), ("global", "Global")];
 
 fn eye_measuring(ui: &egui::Ui) -> bool {
     ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx())
@@ -95,9 +97,19 @@ pub(super) fn grading(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSet
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap.inline;
             for (key, tip, icon) in GRADING_TABS {
-                if crate::widgets::icon_button(ui, &format!("grading-{key}"), icon, vec2(28.0, 28.0), key == mode, true, crate::i18n::tr(tip))
-                    .clicked()
-                {
+                let global = key == "global";
+                // Global is not a tonal range: it stands a little apart
+                if global {
+                    ui.add_space(gap.item);
+                }
+                let shown =
+                    crate::widgets::icon_button(ui, &format!("grading-{key}"), icon, vec2(28.0, 28.0), key == mode, true, crate::i18n::tr(tip));
+                if global {
+                    let edited = d.grading.global.sat != 0.0 || d.grading.global.lum != 0.0;
+                    let hidden = app.ui.grading_hidden_for(photo).get(3).copied().unwrap_or(false);
+                    global_tab_marks(ui, &shown, edited, hidden);
+                }
+                if shown.clicked() {
                     app.ui.grading_mode = key.to_string();
                 }
             }
@@ -128,8 +140,45 @@ pub(super) fn grading(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSet
             control(app, ui, d, &format!("grading.{mode}.{part}"), true);
         }
     }
-    for c in ["grading.blending", "grading.balance"] {
-        control(app, ui, d, c, true);
+    // Blending and Balance shape the tonal ranges; neither changes the global wheel
+    if mode != "global" {
+        for c in ["grading.blending", "grading.balance"] {
+            control(app, ui, d, c, true);
+        }
+    }
+}
+
+/// What the Global tab shows about its wheel, so it is noticed from the other tabs (3-Way mounts no
+/// Global eye). `edited`: a dot in the tab's top corner while the wheel has saturation or luminance,
+/// so a tint that came with an import is seen. `hidden`: an eye-off mark in its bottom corner while
+/// the eye hides the wheel's effect for viewing, as the preview then leaves that effect out.
+fn global_tab_marks(ui: &egui::Ui, tab: &egui::Response, edited: bool, hidden: bool) {
+    // colour alone says nothing to a screen reader: the tab itself carries the words
+    let mut words = Vec::new();
+    if edited {
+        words.push(crate::i18n::tr("Changed").to_string());
+    }
+    if hidden {
+        words.push(crate::i18n::tr("Hidden").to_string());
+    }
+    if !words.is_empty() {
+        let description = words.join(". ");
+        tab.ctx.accesskit_node_builder(tab.id, |node| node.set_description(description));
+    }
+    if edited {
+        let r = EDITED_DOT_RADIUS;
+        let dot = Rect::from_center_size(tab.rect.right_top() + vec2(-r, r), vec2(2.0 * r, 2.0 * r));
+        ui.painter().circle_filled(dot.center(), r, Tokens::get(ui.ctx()).focus);
+        if !eye_measuring(ui) {
+            crate::widgets::register(ui, "gradingEdited:global", dot);
+        }
+    }
+    if hidden {
+        let mark = Rect::from_center_size(tab.rect.right_bottom() + vec2(-6.0, -6.0), vec2(12.0, 12.0));
+        paint(ui.painter(), mark, Icon::EyeOff, Tokens::get(ui.ctx()).text_dim);
+        if !eye_measuring(ui) {
+            crate::widgets::register(ui, "gradingHidden:global", mark);
+        }
     }
 }
 
@@ -144,6 +193,7 @@ fn grading_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings
     let wh = match key {
         "shadows" => d.grading.shadows,
         "midtones" => d.grading.midtones,
+        "global" => d.grading.global,
         _ => d.grading.highlights,
     };
     let hidden = app.ui.grading_hidden_for(photo).get(i).copied().unwrap_or(false);
@@ -160,7 +210,7 @@ fn grading_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings
             ui,
             ("wheel", key),
             r,
-            crate::panels::detail::host::Target::new(format!("{} {key}", crate::i18n::tr("Color wheel")))
+            crate::panels::detail::host::Target::new(format!("{} {}", crate::i18n::tr("Color wheel"), crate::i18n::tr(label)))
                 .tooltip(crate::i18n::tr(
                     "Drag to set hue and saturation. Hold Shift to keep the hue, Cmd/Ctrl to keep the saturation, Alt/Option to fine-adjust. Double-click to reset.",
                 ))
