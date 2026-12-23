@@ -239,10 +239,32 @@ pub fn specs() -> Vec<CommandSpec> {
             "Filter",
             [],
             None,
-            "partial Filter: {text?: search (keyword:Travel includes a keyword and all descendants, -keyword:Travel excludes them, kw: and -kw: are shorter forms, quote names with spaces), rating?, ratingOp?: atLeast|exactly|atMost, flag?: pick|reject|none|null, flags?: [pick|reject|none] (any of them; [] = no constraint), label?, labels?: [red|yellow|green|blue|purple] (any of them; [] = no constraint), unlabeled?: bool (the photos without a label, one more choice of `labels`), kind?, merged?: hdr|panorama|hdrPanorama|any, edited?, virtualCopy?: bool (true: only virtual copies, false: only originals), date?, libraryFolder?: a path from library.folders, keyword?, person?, camera?, filmStock?, filmCamera?, filmLens? (case-insensitive substrings of the film notes), missing?: gps|keywords|title|caption|camera|lens|creator|copyright|rating|flag|label|null}",
+            "partial Filter: {text?: search (keyword:Travel includes a keyword and all descendants, -keyword:Travel excludes them, kw: and -kw: are shorter forms, quote names with spaces), rating?, ratingOp?: atLeast|exactly|atMost, flag?: pick|reject|none|null, flags?: [pick|reject|none] (any of them; [] = no constraint), label?, labels?: [red|yellow|green|blue|purple] (any of them; [] = no constraint), unlabeled?: bool (the photos without a label, one more choice of `labels`), kind?: image|raw|video|null (replaces a previous JPEG choice), jpegOnly?: bool (true alone replaces the previous kind, incompatible with raw, video or merged; true alone also clears a previous merged choice), merged?: hdr|panorama|hdrPanorama|any (replaces a previous JPEG choice), edited?, virtualCopy?: bool (true: only virtual copies, false: only originals), date?, libraryFolder?: a path from library.folders, keyword?, person?, camera?, filmStock?, filmCamera?, filmLens? (case-insensitive substrings of the film notes), missing?: gps|keywords|title|caption|camera|lens|creator|copyright|rating|flag|label|null}",
             always,
             |s, p| {
                 let mut f = crate::cmd::filters::command_filter("library.filter", p, Some(&s.filter))?;
+                // The kind picker and automation share one choice. Leave both
+                // fields alone when updating unrelated filters such as rating.
+                // The same picker also owns the merged choice (HDR, Panoramas): JPEG and a merged
+                // result exclude each other, so the one set by this call replaces the other.
+                let sets_jpeg = p.get("jpegOnly").is_some();
+                let sets_merged = p.get("merged").is_some_and(|m| !m.is_null());
+                if sets_jpeg && sets_merged && f.jpeg_only {
+                    return Err(bad("library.filter", "JPEG photos cannot be merged HDR or panorama results"));
+                }
+                match (p.get("kind"), p.get("jpegOnly")) {
+                    (Some(_), None) => f.jpeg_only = false,
+                    (None, Some(_)) if f.jpeg_only => f.kind = None,
+                    (Some(_), Some(_)) if f.jpeg_only && f.kind.is_some_and(|k| k != lightcraft_catalog::MediaKind::Image) => {
+                        return Err(bad("library.filter", "JPEG photos cannot be raw files or videos"));
+                    }
+                    _ => {}
+                }
+                if sets_merged && !sets_jpeg {
+                    f.jpeg_only = false;
+                } else if sets_jpeg && f.jpeg_only {
+                    f.merged = None;
+                }
                 // a blank folder is no folder: no hidden "filters active" state
                 f.library_folder = f.library_folder.filter(|d| !d.trim().is_empty());
                 if f.library_folder.is_some() && s.source == LibrarySource::LibraryFolder {
@@ -1241,7 +1263,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "New Smart Album…",
             [],
             None,
-            "{name, rules?: partial Filter (rating, ratingOp, flag, flags, label, labels, unlabeled, kind, edited, virtualCopy?: bool (true: only virtual copies, false: only originals), keyword, camera, lens, filmStock, filmCamera, filmLens (film notes; text also takes film:, filmcamera: and filmlens: tokens), dateFrom, dateTo, date, text, album, missing?: gps|keywords|title|caption|camera|lens|creator|copyright|rating|flag|label (only photos without a value for it), ruleSet: {match: all|any|none, rules: [{field, op, value} | {group: ruleSet}]} — see album.ruleFields), parent?: folderId} — without `rules`, saves the current view (source + filter)",
+            "{name, rules?: partial Filter (rating, ratingOp, flag, flags, label, labels, unlabeled, kind, jpegOnly, edited, virtualCopy?: bool (true: only virtual copies, false: only originals), keyword, camera, lens, filmStock, filmCamera, filmLens (film notes; text also takes film:, filmcamera: and filmlens: tokens), dateFrom, dateTo, date, text, album, missing?: gps|keywords|title|caption|camera|lens|creator|copyright|rating|flag|label (only photos without a value for it), ruleSet: {match: all|any|none, rules: [{field, op, value} | {group: ruleSet}]} — see album.ruleFields), parent?: folderId} — without `rules`, saves the current view (source + filter)",
             always,
             |s, p| {
                 let name = str_param(p, "name").unwrap_or("Smart Album").trim().to_string();
@@ -1290,7 +1312,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Smart Album",
             [],
             None,
-            "{id, rules?: partial Filter merged onto the current rules (null clears a field), replace?: bool, fromView?: bool (use the current view), name?: also rename it (blank keeps the name) — one undo step, both or neither}",
+            "{id, rules?: partial Filter merged onto the current rules (null clears an optional field), replace?: bool (keeps saved album, libraryFolder, missing and jpegOnly unless specified, plus kind on a JPEG-only view), fromView?: bool (use the current view), name?: also rename it (blank keeps the name) — one undo step, both or neither}. Clear the JPEG restriction with jpegOnly: false and the media kind with kind: null.",
             always,
             |s, p| {
                 let id = album_param(p, "id", "album.setRules")?;
@@ -1314,27 +1336,18 @@ pub fn specs() -> Vec<CommandSpec> {
                     }
                     view
                 } else {
-                    let replace = bool_or(p, "replace", false);
-                    let (folder, album, missing) = (cur.library_folder.clone(), cur.album, cur.missing.clone());
-                    let base = if replace { Default::default() } else { cur };
-                    let mut r = merge_rules(&base, p.get("rules").unwrap_or(&Value::Null), "album.setRules", &s.catalog, Some(id))?;
-                    // the rules dialog has no folder field: replacing its rules keeps the folder
-                    // unless the call says (`libraryFolder: null`) to drop it
-                    if replace && p.get("rules").and_then(|r| r.get("libraryFolder")).is_none() {
-                        r.library_folder = folder;
-                    }
-                    // nor one for the album or folder of albums a saved view is limited to
-                    // (`album: null` drops it). One that is gone is let go of: this is where
-                    // the mark on such an album sends the person
-                    if replace && p.get("rules").and_then(|r| r.get("album")).is_none() {
-                        r.album = album.filter(|a| s.catalog.album(*a).is_some());
-                    }
-                    // Keep a saved missing field unless the editor explicitly
-                    // removes it with `missing: null`.
-                    if replace && p.get("rules").and_then(|r| r.get("missing")).is_none() {
-                        r.missing = missing;
-                    }
-                    r
+                    let base = if bool_or(p, "replace", false) {
+                        let mut scope = cur.album_rule_scope(&s.catalog);
+                        // Legacy callers replace a plain media filter by omitting kind.
+                        // A JPEG intersection keeps its other half when clearing just JPEG.
+                        if !cur.jpeg_only {
+                            scope.kind = None;
+                        }
+                        scope
+                    } else {
+                        cur
+                    };
+                    merge_rules(&base, p.get("rules").unwrap_or(&Value::Null), "album.setRules", &s.catalog, Some(id))?
                 };
                 s.prepare_filter_save(&rules)?;
                 let set = Op::SetAlbumRules { id, rules: Box::new(rules) };
