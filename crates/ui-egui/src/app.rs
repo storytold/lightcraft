@@ -67,15 +67,9 @@ impl LightcraftApp {
     /// A host must not report successful startup with an unsensed SDK shell or About dialog.
     /// Set `native_menu` to the host's choice before the first installation on this context.
     pub fn try_install_framework(&self, ctx: &egui::Context) -> Result<(), String> {
-        let shell = ShellInfo::default();
-        // Match the desktop launcher's XWayland preference. On native Wayland the runtime
-        // must know to avoid misaligned bitmap cursors under display scaling.
-        #[cfg(all(unix, not(target_os = "macos")))]
-        let shell = if std::env::var_os("DISPLAY").is_some() && std::env::var_os("LIGHTCRAFT_WAYLAND").is_none() {
-            shell
-        } else {
-            shell.backend(craft::host::target::Backend::from_env())
-        };
+        // On native Wayland the runtime must know to avoid misaligned bitmap cursors under
+        // display scaling.
+        let shell = ShellInfo::default().backend(self.window_backend);
         install_runtime_for_host(ctx, shell, self.native_menu)?;
         // (before LightCraft's own fonts reach the context in its first pass)
         theme::tell_framework_fonts(ctx);
@@ -99,6 +93,7 @@ impl LightcraftApp {
             integrated_titlebar: false,
             window_movable: None,
             native_menu: false,
+            window_backend: Default::default(),
             native_shortcuts: Default::default(),
             recording_shortcut: None,
             text_focus: false,
@@ -1401,6 +1396,7 @@ impl LightcraftApp {
             return;
         }
         let escape_requested = std::mem::take(&mut self.drop_cancel_requested);
+        self.end_color_area(ctx, escape_requested);
         if !self.ui.drag_active() {
             return;
         }
@@ -1420,6 +1416,25 @@ impl LightcraftApp {
         self.ui.dragging_photos = None;
         self.ui.dragging_section = None;
         self.ui.dragging_keyword = None;
+    }
+
+    /// The Colour Range eyedropper's rectangle: Esc during the drag gives up only the rectangle
+    /// and is taken, so the tool stays armed, and a tool put down takes it along. The release is
+    /// left to [`panels::detail`], which samples it.
+    fn end_color_area(&mut self, ctx: &egui::Context, escape_requested: bool) {
+        let dragging = matches!(self.gesture, Some(panels::detail::Gesture::ColorArea { .. }));
+        let (esc, down, released) = ctx.input(|i| (i.key_pressed(egui::Key::Escape), i.pointer.any_down(), i.pointer.any_released()));
+        let esc = dragging && (escape_requested || esc);
+        if esc {
+            widgets::take_escape(ctx);
+        }
+        // (nor does a rectangle outlive its button where the photo isn't drawn to end it)
+        if esc || self.ui.tool != "colorRange" || (!down && !released) {
+            if dragging {
+                self.gesture = None;
+            }
+            panels::detail::forget_color_area_press(ctx);
+        }
     }
 
     /// Lay out the whole window: input/setup for the known UI phase, then presentation, then the

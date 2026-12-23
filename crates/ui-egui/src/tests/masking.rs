@@ -668,6 +668,46 @@ fn mask_overlay_color_refuses_anything_but_six_hex_digits() {
 }
 
 #[test]
+fn ui_set_refuses_a_custom_overlay_colour_the_colour_in_use_would_replace() {
+    let mut h = detail("panel.masking");
+    exec(&mut h, "view.maskOverlayColor", json!({"color": "#2870f0"}));
+    let r = h.request("ui.set", json!({"maskOverlayCustomColor": [10, 20, 30]}), T);
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(h.app.ui.overlay_custom_color(), Some([0x28, 0x70, 0xf0]));
+    // the colour in use as the custom one, or a preset in use, is kept
+    let r = h.request("ui.set", json!({"maskOverlayCustomColor": [0x28, 0x70, 0xf0]}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    exec(&mut h, "view.maskOverlayColor", json!({"color": "#e61e28"}));
+    let r = h.request("ui.set", json!({"maskOverlayCustomColor": [10, 20, 30]}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(h.app.ui.overlay_custom_color(), Some([10, 20, 30]));
+}
+
+#[test]
+fn ui_set_of_the_overlay_colour_alone_keeps_the_custom_colour_a_preset_pick_would() {
+    let mut h = detail("panel.masking");
+    // a stored custom colour, a preset in use
+    exec(&mut h, "view.maskOverlayColor", json!({"color": "#0a141e"}));
+    exec(&mut h, "view.maskOverlayColor", json!({"color": "#e61e28"}));
+    // a colour alone replaces the custom one, as the command does, and a preset pick then keeps it
+    let r = h.request("ui.set", json!({"maskOverlayColor": [1, 2, 3]}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(h.app.ui.overlay_custom_color(), Some([1, 2, 3]));
+    assert_eq!(h.app.ui.mask_overlay_custom_color, Some([1, 2, 3]), "the reply and the saved settings agree");
+    exec(&mut h, "view.maskOverlayColor", json!({"color": "#e61e28"}));
+    assert_eq!(h.app.ui.overlay_custom_color(), Some([1, 2, 3]));
+    // a preset alone, from a colour in use that was never stored, keeps that colour
+    h.app.ui.mask_overlay_color = [4, 5, 6];
+    h.app.ui.mask_overlay_custom_color = None;
+    let r = h.request("ui.set", json!({"maskOverlayColor": [230, 30, 40]}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(h.app.ui.overlay_custom_color(), Some([4, 5, 6]));
+    // a stored colour sent back with the preset in use is accepted
+    let r = h.request("ui.set", json!({"maskOverlayColor": [230, 30, 40], "maskOverlayCustomColor": [4, 5, 6]}), T);
+    assert_eq!(r["ok"], true, "{r}");
+}
+
+#[test]
 fn mask_overlay_keys_and_pins() {
     use lightcraft_pipeline::{MaskView, Overlay};
     let mut h = detail("panel.masking");
@@ -3358,6 +3398,162 @@ fn color_range_pick_button_samples_the_photo() {
     click(&mut h, "button:colorPick0");
     assert!(h.app.ui.tool.is_empty());
     h.settle(SETTLE);
+}
+
+/// A photo with an empty colour range and the eyedropper armed.
+fn color_range_armed() -> Headless {
+    let mut h = detail("panel.masking");
+    exec(&mut h, "mask.add", json!({"kind": "colorRange"}));
+    h.app.ui.tool = "colorRange".into();
+    h.settle(SETTLE);
+    h
+}
+
+/// Drags the eyedropper from `a` to `b` (fractions of the photo on screen).
+fn drag_area(h: &mut Headless, a: (f64, f64), b: (f64, f64), shift: bool) {
+    let events = json!([{"kind": "down", "x": a.0, "y": a.1}, {"kind": "drag", "x": b.0, "y": b.1}, {"kind": "up", "x": b.0, "y": b.1}]);
+    let r = h.request("ui.pointer", json!({"shift": shift, "events": events}), INPUT);
+    assert_eq!(r["ok"], true, "{r}");
+}
+
+#[test]
+fn color_range_drag_samples_the_area_under_it() {
+    let mut h = color_range_armed();
+    let area = json!({"x": 0.21, "y": 0.31, "x2": 0.63, "y2": 0.73});
+    drag_area(&mut h, (0.21, 0.31), (0.63, 0.73), false);
+    let dragged = color_samples(&h);
+    exec(&mut h, "mask.sampleColor", area.clone());
+    assert_close(&color_samples(&h), &dragged);
+
+    // ⇧ keeps the earlier samples
+    let first = json!({"x": 0.05, "y": 0.05});
+    exec(&mut h, "mask.sampleColor", first.clone());
+    let earlier = color_samples(&h);
+    let mut add = area;
+    add["add"] = json!(true);
+    exec(&mut h, "mask.sampleColor", add);
+    let expected = color_samples(&h);
+    exec(&mut h, "mask.sampleColor", first);
+    drag_area(&mut h, (0.21, 0.31), (0.63, 0.73), true);
+    let got = color_samples(&h);
+    assert_close(&got, &expected);
+    assert_eq!(got[0], earlier[0]);
+    assert!(got.as_array().unwrap().len() > 1, "{got}");
+}
+
+#[test]
+fn the_color_area_method_runs_only_an_area_sample() {
+    let mut h = color_range_armed();
+    let method = "engine.executeWithColorArea";
+    let area = json!({"command": "mask.sampleColor", "params": {"x": 0.21, "y": 0.31, "x2": 0.63, "y2": 0.73}});
+    let r = h.request(method, area, INPUT);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(r["result"]["added"].as_u64().unwrap() >= 1, "{r}");
+    let before = color_samples(&h);
+    for request in [json!({"command": "mask.sampleColor", "params": {"x": 0.2, "y": 0.3}}), json!({"command": "edit.undo", "params": {"x2": 0.5}})] {
+        let r = h.request(method, request, INPUT);
+        assert_eq!(r["ok"], false, "{r}");
+    }
+    assert_eq!(color_samples(&h), before, "a refused request changes nothing");
+}
+
+#[test]
+fn escape_gives_up_only_the_color_range_rectangle() {
+    let mut h = color_range_armed();
+    brush_at(&mut h, 0.05, 0.05);
+    let before = color_samples(&h);
+    let view = h.app.ui.view;
+    pointer(&mut h, json!([{"kind": "down", "x": 0.2, "y": 0.3}, {"kind": "drag", "x": 0.6, "y": 0.7}]));
+    let r = h.request("ui.key", json!({"key": "Escape"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    pointer(&mut h, json!([{"kind": "drag", "x": 0.7, "y": 0.8}, {"kind": "up", "x": 0.7, "y": 0.8}]));
+    assert_eq!(color_samples(&h), before, "a cancelled rectangle samples nothing");
+    assert_eq!(h.app.ui.tool, "colorRange", "the eyedropper stays armed");
+    assert_eq!(h.app.ui.view, view);
+    drag_area(&mut h, (0.2, 0.3), (0.6, 0.7), false);
+    assert_ne!(color_samples(&h), before, "the next drag samples");
+}
+
+#[test]
+fn color_range_drag_maps_through_crop_and_zoom() {
+    let mut h = color_range_armed();
+    exec(&mut h, "crop.set", json!({"rect": [0.2, 0.1, 0.9, 0.8]}));
+    h.app.ui.zoom = crate::state::Zoom::Percent(200.0);
+    h.app.ui.pan = (0.5, 0.5);
+    h.settle(SETTLE);
+    drag_area(&mut h, (0.47, 0.47), (0.53, 0.53), false);
+    let dragged = color_samples(&h);
+    let c = develop(&h).crop.geometry.rect;
+    let (x, y) = (|f: f64| c.x0 + f * (c.x1 - c.x0), |f: f64| c.y0 + f * (c.y1 - c.y0));
+    exec(&mut h, "mask.sampleColor", json!({"x": x(0.47), "y": y(0.47), "x2": x(0.53), "y2": y(0.53)}));
+    assert_close(&color_samples(&h), &dragged);
+}
+
+/// Puts each press-and-release, from `a` to `b` on screen, into one batch of input, as a slow frame
+/// does. The framework hands one frame the release of one and the press of the next.
+fn flicks_in_one_batch(h: &mut Headless, flicks: &[(egui::Pos2, egui::Pos2)]) {
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    for &(a, b) in flicks {
+        h.events.extend([egui::Event::PointerMoved(a), button(a, true), egui::Event::PointerMoved(b), button(b, false)]);
+    }
+    h.settle(SETTLE);
+}
+
+#[test]
+fn color_range_presses_sharing_a_slow_frame_sample_their_own_places() {
+    let mut h = color_range_armed();
+    let image = h.app.image_rect.unwrap();
+    let at = |x: f32, y: f32| image.lerp_inside(egui::vec2(x, y));
+    let area = |x: f64, y: f64, x2: f64, y2: f64| json!({"x": x, "y": y, "x2": x2, "y2": y2});
+    // two flicks: each samples its own rectangle
+    let undo = h.app.session.undo.len();
+    flicks_in_one_batch(&mut h, &[(at(0.05, 0.05), at(0.3, 0.3)), (at(0.55, 0.55), at(0.8, 0.8))]);
+    assert_eq!(h.app.session.undo.len(), undo + 2, "each flick samples");
+    let got = color_samples(&h);
+    exec(&mut h, "mask.sampleColor", area(0.55, 0.55, 0.8, 0.8));
+    assert_close(&got, &color_samples(&h));
+    // two clicks: the first samples where it was, not where the second went down
+    let undo = h.app.session.undo.len();
+    flicks_in_one_batch(&mut h, &[(at(0.2, 0.2), at(0.2, 0.2)), (at(0.7, 0.7), at(0.7, 0.7))]);
+    assert_eq!(h.app.session.undo.len(), undo + 2, "each click samples");
+    exec(&mut h, "edit.undo", json!({}));
+    let first = color_samples(&h);
+    exec(&mut h, "mask.sampleColor", json!({"x": 0.2, "y": 0.2}));
+    assert_eq!(first, color_samples(&h));
+}
+
+#[test]
+fn a_color_range_flick_from_the_navigator_samples_nothing() {
+    let mut h = color_range_armed();
+    exec(&mut h, "view.zoom100", json!({}));
+    let nav = h.app.widgets.iter().rev().find(|(w, _)| *w == "canvas:navigator").map(|(_, r)| *r).expect("navigator shown when zoomed");
+    let from = nav.left_top() - egui::vec2(250.0, 250.0);
+    let flick = (from, from + egui::vec2(150.0, 150.0));
+    flicks_in_one_batch(&mut h, &[flick]);
+    let alone = color_samples(&h);
+    exec(&mut h, "edit.undo", json!({}));
+    let undo = h.app.session.undo.len();
+    // the frame that lets go of the flick on the photo also holds the press on the navigator
+    flicks_in_one_batch(&mut h, &[flick, (nav.center(), from)]);
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one sample is taken");
+    assert_eq!(color_samples(&h), alone, "and it is the rectangle flicked on the photo");
+}
+
+#[test]
+fn a_color_range_drag_does_not_move_to_a_mask_selected_after_its_press() {
+    let mut h = color_range_armed();
+    let first = develop(&h).masks[0].id;
+    exec(&mut h, "mask.add", json!({"kind": "colorRange"}));
+    let second = develop(&h).masks[1].id;
+    exec(&mut h, "mask.select", json!({"id": first}));
+    h.app.ui.tool = "colorRange".into();
+    h.settle(SETTLE);
+    let undo = h.app.session.undo.len();
+    pointer(&mut h, json!([{"kind": "down", "x": 0.2, "y": 0.3}]));
+    exec(&mut h, "mask.select", json!({"id": second}));
+    h.app.ui.tool = "colorRange".into();
+    pointer(&mut h, json!([{"kind": "drag", "x": 0.6, "y": 0.7}, {"kind": "up", "x": 0.6, "y": 0.7}]));
+    assert_eq!(h.app.session.undo.len(), undo, "nothing is sampled");
 }
 
 #[test]
