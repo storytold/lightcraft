@@ -1,5 +1,5 @@
 //! Headless tests of the Color Grading flyout (issue #737): the 3-Way / Shadows / Midtones /
-//! Highlights tabs, the equal-size wheels, and each wheel's eye that hides its effect for viewing.
+//! Highlights / Global tabs, the equal-size wheels, and each wheel's eye that hides its effect for viewing.
 
 use std::time::Duration;
 
@@ -74,7 +74,7 @@ fn the_eye_hides_a_wheel_for_viewing_only_and_resets_on_another_photo() {
     h.step();
     h.step();
     click(&mut h, "wheelEye:midtones");
-    assert_eq!(h.app.ui.grading_hidden_for(id), [false, true, false]);
+    assert_eq!(h.app.ui.grading_hidden_for(id), [false, true, false, false]);
     // not an edit
     assert_eq!(h.app.session.catalog.photo(id).unwrap().develop.grading.midtones.sat, 50.0);
     // the eye stays on screen while the wheel is hidden, and shows it again
@@ -82,11 +82,125 @@ fn the_eye_hides_a_wheel_for_viewing_only_and_resets_on_another_photo() {
     h.step();
     assert!(widget(&h, "wheelEye:midtones").is_some());
     click(&mut h, "wheelEye:midtones");
-    assert_eq!(h.app.ui.grading_hidden_for(id), [false; 3]);
+    assert_eq!(h.app.ui.grading_hidden_for(id), [false; 4]);
     // hidden state belongs to one photo
     h.app.ui.set_grading_hidden(id, 0, true);
     let other = lightcraft_catalog::PhotoId(id.0 + 1);
-    assert_eq!(h.app.ui.grading_hidden_for(other), [false; 3]);
+    assert_eq!(h.app.ui.grading_hidden_for(other), [false; 4]);
+}
+
+#[test]
+fn the_global_tab_shows_one_bigger_wheel_without_blending_or_balance() {
+    let mut h = demo();
+    let small = widget(&h, "wheel:shadows").unwrap().width();
+    assert!(widget(&h, "wheel:global").is_none(), "3-Way has no global wheel");
+    click(&mut h, "icon:grading-global");
+    assert!(widget(&h, "wheel:global").unwrap().width() > small);
+    for key in ["shadows", "midtones", "highlights"] {
+        assert!(widget(&h, &format!("wheel:{key}")).is_none(), "{key}");
+    }
+    let slider = |c: &str| h.app.widgets.iter().any(|(w, _)| w.contains(c));
+    for c in ["grading.global.hue", "grading.global.sat", "grading.global.lum"] {
+        assert!(slider(c), "slider {c}");
+    }
+    assert!(!slider("grading.blending") && !slider("grading.balance"));
+}
+
+#[test]
+fn a_wheels_accessible_name_uses_its_translated_label_not_its_key() {
+    let mut h = demo();
+    h.view.ctx.enable_accesskit();
+    click(&mut h, "icon:grading-global");
+    h.step();
+    h.step();
+    let name = format!("{} {}", crate::i18n::tr("Color wheel"), crate::i18n::tr("Global"));
+    let labels: Vec<String> = h.view.accesskit.as_ref().unwrap().nodes.iter().filter_map(|(_, n)| n.label().map(str::to_owned)).collect();
+    assert!(labels.contains(&name), "{name:?} not among {labels:?}");
+    assert!(!labels.iter().any(|l| l.ends_with(" global")), "the lowercase key is not a name");
+}
+
+#[test]
+fn dragging_the_global_wheel_edits_only_it_in_one_undo_step_and_a_double_click_resets_it() {
+    let mut h = demo();
+    let id = h.app.session.active().unwrap();
+    click(&mut h, "icon:grading-global");
+    let grading = |h: &Headless| h.app.session.catalog.photo(id).unwrap().develop.grading;
+    let before = grading(&h);
+    let undo = h.app.session.undo.len();
+    let r = h.request("ui.dragWidget", json!({"id": "wheel:global", "dx": 20.0, "dy": -20.0, "steps": 12}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+    let after = grading(&h);
+    assert!(after.global.sat > 0.0 && after.global.hue != before.global.hue, "{:?}", after.global);
+    assert_eq!((after.shadows, after.midtones, after.highlights), (before.shadows, before.midtones, before.highlights));
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step per drag");
+    // not counted into the drag's press
+    for _ in 0..60 {
+        h.step();
+    }
+    let r = h.request("ui.clickWidget", json!({"id": "wheel:global", "count": 2, "fx": 0.7, "fy": 0.3}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+    assert_eq!((grading(&h).global.hue, grading(&h).global.sat), (0.0, 0.0));
+}
+
+#[test]
+fn a_global_tint_marks_the_global_tab_until_it_is_cleared() {
+    let mut h = demo();
+    assert!(widget(&h, "gradingEdited:global").is_none());
+    for control in ["grading.global.sat", "grading.global.lum"] {
+        for (value, marked) in [(20, true), (0, false)] {
+            h.app.session.execute("develop.set", &json!({"values": {control: value}})).unwrap();
+            h.step();
+            h.step();
+            assert_eq!(widget(&h, "gradingEdited:global").is_some(), marked, "{control} = {value}");
+        }
+    }
+}
+
+#[test]
+fn the_global_eye_hides_the_global_tint_for_viewing_only() {
+    let mut h = demo();
+    let id = h.app.session.active().unwrap();
+    h.app.session.execute("develop.set", &json!({"values": {"grading.global.sat": 50}})).unwrap();
+    click(&mut h, "icon:grading-global");
+    let r = h.request("ui.hoverWidget", json!({"id": "wheel:global"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+    click(&mut h, "wheelEye:global");
+    assert_eq!(h.app.ui.grading_hidden_for(id), [false, false, false, true]);
+    assert_eq!(h.app.session.catalog.photo(id).unwrap().develop.grading.global.sat, 50.0);
+}
+
+#[test]
+fn a_hidden_global_wheel_is_marked_on_its_tab_from_every_tab() {
+    let mut h = demo();
+    let id = h.app.session.active().unwrap();
+    click(&mut h, "icon:grading-global");
+    assert!(widget(&h, "gradingHidden:global").is_none());
+    let r = h.request("ui.hoverWidget", json!({"id": "wheel:global"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+    click(&mut h, "wheelEye:global");
+    assert_eq!(h.app.ui.grading_hidden_for(id), [false, false, false, true]);
+    assert!(widget(&h, "gradingHidden:global").is_some(), "marked in the Global tab");
+    // 3-Way mounts no Global eye: the tab says so
+    click(&mut h, "icon:grading-3way");
+    assert!(widget(&h, "wheelEye:global").is_none());
+    assert!(widget(&h, "gradingHidden:global").is_some(), "marked in 3-Way");
+    // the mark is for the hidden state, not for an edit
+    assert!(widget(&h, "gradingEdited:global").is_none());
+    click(&mut h, "icon:grading-shadows");
+    assert!(widget(&h, "gradingHidden:global").is_some(), "marked in a range tab");
+    // showing the wheel again clears it
+    h.app.ui.set_grading_hidden(id, 3, false);
+    h.step();
+    h.step();
+    assert!(widget(&h, "gradingHidden:global").is_none());
 }
 
 #[test]
@@ -199,6 +313,7 @@ fn wheel_value(h: &Headless, key: &str) -> (f64, f64) {
     let w = match key {
         "shadows" => g.shadows,
         "midtones" => g.midtones,
+        "global" => g.global,
         _ => g.highlights,
     };
     (w.hue, w.sat)
@@ -213,8 +328,14 @@ fn set_wheel(h: &mut Headless, key: &str, hue: f64, sat: f64) {
 /// Drag the midtones wheel from `from` (an offset from its centre) by `by`, holding `mods`
 /// (`shift`, `cmd`, `alt`); the puck's new hue and saturation, and how many undo steps it took.
 fn drag_wheel(h: &mut Headless, from: egui::Vec2, by: egui::Vec2, mods: &[&str]) -> ((f64, f64), usize) {
-    let w = widget(h, "wheel:midtones").unwrap().width();
-    let mut req = json!({"id": "wheel:midtones", "fx": 0.5 + from.x / w, "fy": 0.5 + from.y / w, "dx": by.x, "dy": by.y, "steps": 12});
+    drag_wheel_of(h, "midtones", from, by, mods)
+}
+
+/// [`drag_wheel`] on the wheel `key` (it must be on screen).
+fn drag_wheel_of(h: &mut Headless, key: &str, from: egui::Vec2, by: egui::Vec2, mods: &[&str]) -> ((f64, f64), usize) {
+    let id = format!("wheel:{key}");
+    let w = widget(h, &id).unwrap().width();
+    let mut req = json!({"id": id, "fx": 0.5 + from.x / w, "fy": 0.5 + from.y / w, "dx": by.x, "dy": by.y, "steps": 12});
     for m in mods {
         req[*m] = json!(true);
     }
@@ -223,7 +344,7 @@ fn drag_wheel(h: &mut Headless, from: egui::Vec2, by: egui::Vec2, mods: &[&str])
     assert_eq!(r["ok"], true, "{r}");
     h.step();
     h.step();
-    (wheel_value(h, "midtones"), h.app.session.undo.len() - undo)
+    (wheel_value(h, key), h.app.session.undo.len() - undo)
 }
 
 /// The distance a puck moved, in points.
@@ -340,6 +461,45 @@ fn alt_works_with_shift_and_cmd_constraints() {
     // 2 points round a circle 20 points from the centre: 0.1 rad ≈ 5.7°
     assert!((hue - 35.7).abs() <= 1.5, "{hue}");
     assert_eq!(undo, 1);
+}
+
+#[test]
+fn the_global_wheel_honours_shift_cmd_and_alt_like_the_others() {
+    let mut h = demo();
+    let id = h.app.session.active().unwrap();
+    click(&mut h, "icon:grading-global");
+    let rad = wheel_radius(&h, "global");
+    let others = |h: &Headless| {
+        let g = h.app.session.catalog.photo(id).unwrap().develop.grading;
+        (g.shadows, g.midtones, g.highlights)
+    };
+    let before = others(&h);
+    let from = puck(30.0, 50.0, rad);
+    let a = 30f32.to_radians();
+    let scale = rad / 40.0;
+    // Shift: the puck's hue stays, the saturation follows the part of the drag along the spoke
+    set_wheel(&mut h, "global", 30.0, 50.0);
+    let by = (egui::vec2(a.cos(), -a.sin()) * 10.0 + egui::vec2(-a.sin(), -a.cos()) * 15.0) * scale;
+    let ((hue, sat), undo) = drag_wheel_of(&mut h, "global", from, by, &["shift"]);
+    assert!((hue - 30.0).abs() <= 1.0, "hue stays: {hue}");
+    assert!((sat - 75.0).abs() <= 1.5, "saturation follows the radial part: {sat}");
+    assert_eq!(undo, 1, "one undo step per drag");
+    // Cmd: the saturation stays, the hue follows the pointer
+    set_wheel(&mut h, "global", 30.0, 50.0);
+    let to = puck(200.0, 90.0, rad);
+    let ((hue, sat), undo) = drag_wheel_of(&mut h, "global", from, to - from, &["cmd"]);
+    assert!((hue - 200.0).abs() <= 1.0, "{hue}");
+    assert_eq!(sat, 50.0, "the saturation is held");
+    assert_eq!(undo, 1);
+    // Alt: a tenth of the pointer's travel
+    set_wheel(&mut h, "global", 30.0, 50.0);
+    let by = egui::vec2(20.0, 0.0) * scale;
+    let ((hue, sat), undo) = drag_wheel_of(&mut h, "global", from, by, &["alt"]);
+    let moved = travelled(rad, (30.0, 50.0), (hue, sat));
+    assert!((moved - by.length() * 0.1).abs() <= 1.5 * scale, "Alt: a tenth of {} is moved, not {moved}", by.length());
+    assert_eq!(undo, 1);
+    // none of it touched the other wheels
+    assert_eq!(others(&h), before);
 }
 
 #[test]

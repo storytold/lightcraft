@@ -29,11 +29,7 @@ impl Display {
     /// Load the ICC profile at `path`.
     pub fn load(path: &str) -> Result<Display, String> {
         let path = path.trim();
-        let meta = std::fs::metadata(path).map_err(|e| format!("{path}: {e}"))?;
-        if meta.len() > MAX_PROFILE_BYTES as u64 {
-            return Err(format!("{path}: too large for an ICC profile"));
-        }
-        let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+        let bytes = crate::read_file::read_regular(path, MAX_PROFILE_BYTES as u64).map_err(|e| format!("{path}: {e} (an ICC profile)"))?;
         Display::from_bytes(path, &bytes)
     }
 
@@ -150,6 +146,61 @@ mod tests {
             assert_eq!(full.unwrap(), sampled.unwrap(), "{w}x{h}");
             assert_eq!(a, b);
         }
+    }
+
+    /// Alt-drag previews on a profiled display (issue #937): the histogram stays the photo's (not
+    /// the preview's), and the clipping view is tested and drawn in sRGB, so it stays black and white.
+    #[test]
+    fn diagnostic_views_keep_the_photos_histogram() {
+        use lightcraft_pipeline::Overlay;
+        let mut session = crate::Session::with_demo();
+        let id = session.visible_cloned()[0];
+        let d = std::sync::Arc::new(p3());
+        let mut run = |o| session.loupe_job(id, 320, 240, true).unwrap().with_display(Some(d.clone())).with_overlay(o).run().rendered.unwrap();
+        let plain = run(Overlay::None);
+        let clip = run(Overlay::ClipShadows);
+        let (a, b) = (plain.histogram.mean_luma(), clip.histogram.mean_luma());
+        assert!((a - b).abs() < 0.02, "the photo's histogram: {a} vs {b}");
+        let px = &clip.image.data;
+        // (the profile may round white to 254)
+        let binary = px.iter().filter(|p| p[..3].iter().all(|v| *v <= 2 || *v >= 253)).count();
+        assert!(binary as f64 > 0.99 * px.len() as f64, "{binary} of {}", px.len());
+    }
+
+    /// Alt-drag on a Color Mixer slider on a profiled display: the band's range is classified from sRGB
+    /// values (its weights follow the mixer's hue bands), so, like the clipping views, it is drawn in
+    /// sRGB and converted for the display, not classified from the display's own primaries.
+    #[test]
+    fn a_colour_mixer_range_is_drawn_in_srgb_then_converted_for_the_display() {
+        use lightcraft_pipeline::Overlay;
+        // between the Orange and Yellow bands, where the weights change quickly
+        // with hue, so reading the colour in the wrong primaries shows
+        let (w, h) = (24usize, 16usize);
+        let data = vec![[255, 168, 0, 255]; w * h];
+        let png =
+            lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&Rgba8 { width: w, height: h, data }), &Default::default()).unwrap();
+        let dir = std::env::temp_dir().join(format!("lc-mixer-display-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("amber.png");
+        std::fs::write(&path, png).unwrap();
+        let mut session = crate::Session::new().with_fs();
+        session.execute("library.import", &serde_json::json!({"paths": [path.to_string_lossy()]})).unwrap();
+        let id = session.visible_cloned()[0];
+        let d = std::sync::Arc::new(p3());
+        let overlay = Overlay::MixerBand { band: 1, sat: false };
+        let job = session.loupe_job(id, 24, 16, true).unwrap();
+        let plain = job.clone().run().rendered.unwrap();
+        let mut preview = job.with_overlay(overlay);
+        std::sync::Arc::make_mut(&mut preview.settings).mixer.orange.hue = 80.0;
+        let mut srgb = preview.clone().run().rendered.unwrap().image;
+        let shown = preview.with_display(Some(d.clone())).run().rendered.unwrap();
+        assert_eq!(shown.histogram, plain.histogram, "the histogram precedes both the band's edit and the grey overlay");
+        let at = srgb.data[w * 8 + 12];
+        assert!(at[2] > 40 && at[2] < 200, "the overlay ran: the amber is part in colour, part grey: {at:?}");
+        d.profile.from_srgb(&mut srgb).unwrap();
+        let (a, b) = (srgb.data[w * 8 + 12], shown.image.data[w * 8 + 12]);
+        assert!((0..3).all(|c| a[c].abs_diff(b[c]) <= 2), "classified in sRGB, then converted: {a:?} vs {b:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
