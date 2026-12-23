@@ -8,6 +8,12 @@
   exported metadata. Copies already in the library are unchanged: remove the keywords there if a copy has them.
 - If the catalog's keywords or captions could not be read at all, a new copy still takes them from its original.
 
+### Rotated JPEG XL photos get the right size
+- A JPEG XL photo stored turned a quarter (a portrait saved sideways, say) was catalogued with its width and height
+  swapped, though it showed upright: the size read as landscape and a smart album on aspect ratio filed it on the
+  wrong side. New imports get the upright size. A photo imported before keeps the old size until its file
+  is read again (Reload from Disk).
+
 ### Drag over the photo to pick a range of colours
 - With a Color Range mask's eyedropper, drag a rectangle over the photo to pick the colours under it, up to eight at
   a time. A click still picks one colour, ⇧ adds to the samples (a ⇧-drag leaves out colours already picked), and Esc
