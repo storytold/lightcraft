@@ -127,12 +127,19 @@ pub fn import_files(s: &mut Session, paths: &[String]) -> Result<(Vec<Value>, Ve
         // the same profile imported again: keep the one there is, also when it was renamed since (the camera and
         // the file's bytes tell, not the name the user can change; each copy of the camera's that is as long is read,
         // as what was loaded from it may be stale: its file missing when the library opened and restored since, or
-        // changed)
+        // changed. With no library on disk there is no copy, the file is the user's own and may hold another profile
+        // by now: what was loaded from it tells, and the file only when nothing was)
         let same_bytes = |file: &str| {
             std::fs::metadata(file).is_ok_and(|m| m.len() == bytes.len() as u64)
                 && lightcraft_raw::dcp::read_dcp(Path::new(file)).is_ok_and(|b| b == bytes)
         };
-        let same = s.dcp_profiles.iter().find(|p| p.camera_model == profile.camera_model && same_bytes(&p.file));
+        let same = s.dcp_profiles.iter().find(|p| {
+            p.camera_model == profile.camera_model
+                && match s.media.camera_profiles.get(&p.id) {
+                    Some(there) if dir.is_none() => there.fingerprint == loaded.fingerprint,
+                    _ => same_bytes(&p.file),
+                }
+        });
         if let Some(p) = same {
             imported.push(json!({"id": p.id, "name": p.name, "cameraModel": p.camera_model, "existing": true}));
             // what its copy holds now is what renders from now on (one not loaded, or loaded from other bytes)
