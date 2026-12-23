@@ -1300,10 +1300,11 @@ pub struct HiddenPanels {
 
 impl UiState {
     /// The custom overlay colour: the one in use when it is not a preset (settings saved before the custom
-    /// colour was kept), else the stored one.
+    /// colour was kept), else the stored one. A stored colour that is one of the presets (a hand-edited
+    /// `ui.json`, `ui.set`) is ignored, so the presets and the custom entry stay distinct.
     pub(crate) fn overlay_custom_color(&self) -> Option<[u8; 3]> {
         if crate::panels::masking::OVERLAY_COLORS.contains(&self.mask_overlay_color) {
-            self.mask_overlay_custom_color
+            self.mask_overlay_custom_color.filter(|c| !crate::panels::masking::OVERLAY_COLORS.contains(c))
         } else {
             Some(self.mask_overlay_color)
         }

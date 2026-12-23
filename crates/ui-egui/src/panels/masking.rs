@@ -1265,9 +1265,15 @@ fn custom_swatch(app: &mut LightcraftApp, ui: &mut egui::Ui, real: bool) {
         (out.response.clone().on_hover_text(words.clone()), out.clicked)
     } else {
         let out = HitArea::new(words.clone(), id).enabled(real).show_at(ui, rect);
-        ui.painter().rect_filled(rect, 4.0, if out.hovered() { t.hover } else { t.button });
+        // while the editor's slider is dragged on the first pick, the face follows the draft colour
+        let draft = editor::draft(ui, owner);
+        // data: the colour being picked
+        let face = draft.map_or(if out.hovered() { t.hover } else { t.button }, |[r, g, b]| egui::Color32::from_rgb(r, g, b));
+        ui.painter().rect_filled(rect, 4.0, face);
         ui.painter().rect_stroke(rect, 4.0, Stroke::new(1.0, t.swatch_border), egui::StrokeKind::Inside);
-        paint(ui.painter(), rect.shrink(2.0), Icon::Plus, if ui.is_enabled() { t.text_label } else { t.text_disabled });
+        if draft.is_none() {
+            paint(ui.painter(), rect.shrink(2.0), Icon::Plus, if ui.is_enabled() { t.text_label } else { t.text_disabled });
+        }
         out.face_under_ring();
         let clicked = out.clicked();
         (out.on_hover_text(words.clone()).response, clicked)
