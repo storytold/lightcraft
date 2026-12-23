@@ -70,8 +70,10 @@ pub fn validate_url(s: &str) -> std::result::Result<&str, &'static str> {
     if !hostport.starts_with('[') && !is_valid_reg_name(host) {
         return Err("must have a valid host");
     }
+    // An empty port means the scheme's default; a nonempty one must be digits that fit in u16.
     if let Some(p) = port
-        && !p.bytes().all(|b| b.is_ascii_digit())
+        && !p.is_empty()
+        && (!p.bytes().all(|b| b.is_ascii_digit()) || p.parse::<u16>().is_err())
     {
         return Err("must have a valid port");
     }
@@ -350,6 +352,8 @@ mod tests {
         assert_eq!(validate_url("  Http://example.com:8080/rights  "), Ok("Http://example.com:8080/rights"));
         assert_eq!(validate_url("http://[::1]:8080/rights"), Ok("http://[::1]:8080/rights"));
         assert_eq!(validate_url("https://[::1]:8080/rights"), Ok("https://[::1]:8080/rights"));
+        assert_eq!(validate_url("https://example.com:65535/rights"), Ok("https://example.com:65535/rights"));
+        assert_eq!(validate_url("https://[::1]:65535/rights"), Ok("https://[::1]:65535/rights"));
         assert_eq!(validate_url("https://[2001:db8::1]/rights"), Ok("https://[2001:db8::1]/rights"));
         assert_eq!(validate_url("https://ex%41mple.com/rights"), Ok("https://ex%41mple.com/rights"));
         assert_eq!(validate_url("https://sub%2d1%2eex%41mple.com/rights"), Ok("https://sub%2d1%2eex%41mple.com/rights"));
@@ -391,6 +395,9 @@ mod tests {
             "https://[::1",
             "https://[::1]extra",
             "https://example.com:abc",
+            "https://example.com:65536/rights",
+            "https://example.com:99999/rights",
+            "https://[::1]:65536/rights",
             "https://example.com/a b",
             "https://example.com/a\tb",
             "https://example.com/a\nb",
