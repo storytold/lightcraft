@@ -92,6 +92,13 @@
   compatible changes can still be saved. Saving a DNG’s origin requires a successful upgrade first.
   See [how to go back to an older version](catalog-persistence.md#going-back-to-an-older-version).
 
+### Catalog format 28 saves the Lens Blur bokeh shape
+- Lens Blur's out-of-focus highlights can take the shape Circle (as before), Bubble, 5-Blade, Ring or Cat Eye. The
+  shape is saved with the photo's settings, its history and its versions. Agents set it with `lensBlur.bokeh`.
+- **Older versions cannot open a library upgraded to format 28**, so they cannot drop a saved shape by saving the
+  library again. On desktop, LightCraft backs up the old catalog files in the library folder before upgrading.
+  See [how to go back to an older version](catalog-persistence.md#going-back-to-an-older-version).
+
 ### A key for Constrain Crop
 - In Help ▸ Keyboard Shortcuts, enable **Show commands without a shortcut** to assign a key to Constrain Crop.
   The key toggles the setting and announces its new state even with the Geometry panel closed. Scripts can run

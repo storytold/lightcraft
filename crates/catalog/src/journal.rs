@@ -97,6 +97,7 @@
 //! | 25 | film stock, film camera and film lens (#5897) | `Meta.film_stock`, `Meta.film_camera`, `Meta.film_lens` |
 //! | 26 | Custom Order of an album's photos | `Op::SetAlbumPhotoOrder`, `Album.photo_order` |
 //! | 27 | raw duplicate detection after conversion | `Photo.dng_origin`, `Op::SetDngOrigin` |
+//! | 28 | Lens Blur bokeh shapes | `LensBlur.bokeh` (develop settings, left out while Circle) |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -170,7 +171,7 @@ const ALBUM_ORDER_FORMAT_VERSION: u32 = 26;
 const DNG_ORIGIN_FORMAT_VERSION: u32 = 27;
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 27;
+pub const VERSION: u32 = 28;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 ///
