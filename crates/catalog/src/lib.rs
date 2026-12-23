@@ -1532,6 +1532,23 @@ impl Catalog {
         Op::Batch { ops }
     }
 
+    /// Check memberships before an irreversible file operation. Any subset of the
+    /// selection may leave, so validating only the batch where every file went
+    /// would miss an invalid folder whose last member failed to move.
+    pub fn check_removal_memberships(&self, selected: &std::collections::HashSet<PhotoId>) -> Result<()> {
+        for album in self.albums.values() {
+            if (album.folder || album.smart.is_some()) && album.photos.iter().any(|id| selected.contains(id)) {
+                return Err(CatalogError::Invalid(format!("album {} cannot hold explicit photo membership", album.id.0)));
+            }
+        }
+        for stack in self.stacks.values() {
+            if stack.photos.iter().any(|id| selected.contains(id)) {
+                self.validate_stack(stack.id, &stack.photos)?;
+            }
+        }
+        Ok(())
+    }
+
     /// [`Self::delete_permanently_ops`] for several photos at once. One op list built against the
     /// catalog as it is now: albums lose all of them in one write each, and stacks are shortened
     /// (or dissolved) once, however many of their photos go.
