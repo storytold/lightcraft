@@ -260,9 +260,7 @@ mod tests {
     /// 17 photos at 3.5 s play for 59.5 s, which is a minute, not "0:60".
     #[test]
     fn a_running_time_just_under_a_minute_rounds_to_the_next() {
-        assert_eq!(m_ss(59.5), m_ss(60.0));
-        assert_eq!(m_ss(119.6), m_ss(120.0));
-        assert_ne!(m_ss(59.4), m_ss(60.0));
+        assert_eq!([59.4, 59.5, 119.6].map(m_ss), ["0:59", "1:00", "2:00"]);
     }
 
     fn run_dialog(h: &mut crate::headless::Headless) -> Value {
