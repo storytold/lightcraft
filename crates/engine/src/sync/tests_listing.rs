@@ -166,17 +166,17 @@ fn a_check_from_the_listing_is_the_check_from_the_disk() {
     let nothing = Listing::default();
     for naming in [SidecarNaming::Stem, SidecarNaming::Full] {
         for p in &photos {
-            let from_disk = check_photo(p, owner(naming), &c, &nothing);
-            assert_eq!(check_photo(p, owner(naming), &c, &l), from_disk, "{:?} {naming:?}", p.file_name);
+            let from_disk = check_photo(p, owner(naming), (&c, &[]), &nothing);
+            assert_eq!(check_photo(p, owner(naming), (&c, &[]), &l), from_disk, "{:?} {naming:?}", p.file_name);
         }
     }
     let expected = [Check::Nothing, Check::News, Check::News, Check::News, Check::News, Check::News, Check::Missing, Check::Missing, Check::Missing];
-    assert_eq!(photos.iter().map(|p| check_photo(p, owner(SidecarNaming::Stem), &c, &l)).collect::<Vec<_>>(), expected);
+    assert_eq!(photos.iter().map(|p| check_photo(p, owner(SidecarNaming::Stem), (&c, &[]), &l)).collect::<Vec<_>>(), expected);
 
     // what the disk was asked about the same photos, with the listing and without: fewer questions with it
     let asked = |l: &Listing| {
         for p in &photos {
-            check_photo(p, owner(SidecarNaming::Stem), &c, l);
+            check_photo(p, owner(SidecarNaming::Stem), (&c, &[]), l);
         }
         l.asked.load(std::sync::atomic::Ordering::Relaxed)
     };
@@ -203,10 +203,24 @@ fn a_check_from_the_listing_is_the_check_from_the_disk() {
     let mut c2 = Catalog::new();
     for (name, expected) in [("deep.jpg", Check::News), ("gone.jpg", Check::Missing), ("gone.jpg.xmp", Check::Missing)] {
         let p = photo(&mut c2, &sub.join(name));
-        assert_eq!(check_photo(&p, owner(SidecarNaming::Stem), &c2, &only_plain), expected, "{name}");
+        assert_eq!(check_photo(&p, owner(SidecarNaming::Stem), (&c2, &[]), &only_plain), expected, "{name}");
     }
     assert_eq!(only_plain.asked.load(std::sync::atomic::Ordering::Relaxed), 0, "every answer came from the listing");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fast_sync_uses_listed_names_even_without_sizes_or_access_to_the_sidecar() {
+    let mut c = Catalog::new();
+    let mut known = photo(&mut c, Path::new("/trip/a.jpg"));
+    Arc::make_mut(&mut known).file_size = 100;
+    let missing = photo(&mut c, Path::new("/trip/b.jpg"));
+    let mut l = listing(&[("/trip", &[("a.jpg", File(None)), ("a.xmp", File(None))], true)]);
+    l.mode = SyncMode::Fast;
+    let naming = owner(SidecarNaming::Stem);
+    let checked = check_photos(&[(known, naming), (missing, naming)], (&c, &[]), &l, &SyncProgress::default());
+    assert_eq!(checked, [(Check::Sidecar, false), (Check::Missing, false)]);
+    assert_eq!(l.asked.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
 
 #[test]
@@ -224,6 +238,7 @@ fn recorded_sizes_survive_an_offline_folder_and_unknown_sizes_count_the_lookup()
         None,
         crate::walk::Limits::default(),
         Some(&mut |d, entries, complete, _| l.note(d, entries, complete, || false)),
+        None,
     );
     std::fs::remove_dir_all(&dir).unwrap();
     let recorded = contents.len() as u64;
