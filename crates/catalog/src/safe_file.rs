@@ -375,7 +375,7 @@ pub fn write_new_group(files: &[(&Path, &[u8])]) -> io::Result<()> {
             let (tmp, _, file) = write_temp(path, false, false, &mut |w| w.write_all(data))?;
             if !output_identified(&file) {
                 if files.len() == 1 {
-                    return publish_unidentified(&tmp, path, &file, &|| {});
+                    return publish_unidentified(&tmp, path, &file, data, &|| {});
                 }
                 return Err(discard_unidentified_output(&tmp, &file));
             }
@@ -469,38 +469,45 @@ fn output_identified(file: &File) -> bool {
     }
 }
 
-/// Publish the single complete temp file `tmp` (opened as `file`) as `path` on a destination that
-/// supplies no file ID to verify a name by. A single file has nothing to roll back, so no name is
-/// ever removed here: `path` is given only while free (a hard link, or else an exclusive create of
-/// a placeholder and a rename over it), and the temp file is discarded through its own handle.
-/// A taken name is `AlreadyExists` with nothing replaced. A rename that fails after the claim leaves
-/// the empty placeholder, which can't be told from a file another writer put there since, and
-/// says so in an error of kind `Other`. `before_claim` runs just before the claim (a test hook).
-fn publish_unidentified(tmp: &Path, path: &Path, file: &File, before_claim: &dyn Fn()) -> io::Result<()> {
+/// Publish the single complete temp file `tmp` (opened as `file`, holding `data`) as `path` on a
+/// destination that supplies no file ID to verify a name by. A single file has nothing to roll
+/// back. `path` is given only while free, and nothing is ever renamed over it: a hard link, or else
+/// ([`write_in_place`]) an exclusive create of `path` that `data` is then written into. A taken
+/// name is `AlreadyExists` with nothing replaced. The only entries removed are the temp file and a
+/// partly written `path`, each through the handle that made it. `before_claim` runs just before the
+/// exclusive create (a test hook).
+fn publish_unidentified(tmp: &Path, path: &Path, file: &File, data: &[u8], before_claim: &dyn Fn()) -> io::Result<()> {
     let result = match hard_link(tmp, path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
         // no hard links on this volume, or any other hard-link failure, as in `publish_new`
         Err(_) => {
             before_claim();
-            match OpenOptions::new().write(true).create_new(true).open(path) {
-                Err(e) => Err(e),
-                // closed before the rename, which can't replace a file still open on some volumes
-                Ok(placeholder) => {
-                    drop(placeholder);
-                    match fs::rename(tmp, path) {
-                        // the temp name is gone and `file` is the published file now
-                        Ok(()) => return Ok(()),
-                        Err(e) => Err(io::Error::other(format!("{e}; an empty placeholder may be left at {}", path.display()))),
-                    }
-                }
-            }
+            write_in_place(path, data)
         }
     };
-    // After a hard link or a failure the temp name still names the new file: discard that name by
-    // its handle (a failure leaves only a hidden temp file, as other writes here do).
+    // The temp name still names the new file: discard it by its handle (a failure leaves only a
+    // hidden temp file, as other writes here do).
     let _ = discard_by_handle(tmp, file);
     result
+}
+
+/// Create `path` exclusively (`AlreadyExists` when it is taken; nothing is replaced) and write
+/// `data` into it. Unlike a rename, the file shows under its name while it is written, and a process
+/// that dies part-way leaves it short. A write that fails removes the file through the handle that
+/// created it ([`discard_by_handle`]), never whatever may have the name by then.
+fn write_in_place(path: &Path, data: &[u8]) -> io::Result<()> {
+    let out = OpenOptions::new().read(true).write(true).create_new(true).open(path)?;
+    let written = (|| {
+        let mut w = Limited { inner: &out, n: 0, limit: FAIL_AFTER.with(Cell::get) };
+        w.write_all(data)?;
+        w.flush()
+    })();
+    let Err(e) = written else { return Ok(()) };
+    match discard_by_handle(path, &out) {
+        Ok(()) => Err(e),
+        Err(d) => Err(io::Error::other(format!("{e}; could not remove the partly written {} ({d})", path.display()))),
+    }
 }
 
 /// Remove the new file `file`, opened as `path`, never by a name that may have been reused since:
@@ -1025,6 +1032,24 @@ mod tests {
         publish_new_by_rename(&tmp, &dest, &|| {}).unwrap();
         assert_eq!(fs::read(&dest).unwrap(), b"new");
         assert!(!tmp.exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_write_in_place_never_replaces_and_removes_only_its_own_partial_file() {
+        let d = temp("in-place");
+        let dest = d.join("IMG_1.jpg");
+        fs::write(&dest, b"other writer").unwrap();
+        assert_eq!(write_in_place(&dest, b"new").unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&dest).unwrap(), b"other writer");
+        fs::remove_file(&dest).unwrap();
+        {
+            let _full = fail_writes_after(2);
+            write_in_place(&dest, b"new").unwrap_err();
+        }
+        assert!(!dest.exists(), "the partly written file is left");
+        write_in_place(&dest, b"new").unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"new");
         let _ = fs::remove_dir_all(&d);
     }
 
