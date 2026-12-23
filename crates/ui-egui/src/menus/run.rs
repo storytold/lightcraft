@@ -2813,6 +2813,11 @@ fn photo_locate_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, Str
     let path = match p.get("path").and_then(Value::as_str) {
         Some(x) => Some(x.to_string()),
         None => {
+            // one dialog per command: a request for another photo (or library) would be dropped, and its answer
+            // would relink the photo the open dialog is for
+            if crate::pick::pending_for_another_photo(app, "photo.locate", id.0) {
+                return Err("The file dialog for another photo is still open: close it first".into());
+            }
             let req = PickRequest::file(crate::i18n::tr("Locate Missing File…"), crate::i18n::tr("Photos"), lightcraft_engine::import::EXTENSIONS);
             // a dialog answered later relinks the photo it was opened for, whichever is active by then
             let mut asked = p.as_object().cloned().unwrap_or_default();

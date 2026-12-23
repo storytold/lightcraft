@@ -156,6 +156,13 @@ pub fn ask(
     }
 }
 
+/// Is a dialog for `command` up that was asked for another photo than `id`, or in another library than the open one?
+/// ([`ask`] opens only one dialog per command, so a request for that other photo would be lost.)
+pub fn pending_for_another_photo(app: &LightcraftApp, command: &str, id: u64) -> bool {
+    let library = app.session.library_generation();
+    app.pending_picks.iter().any(|p| p.command == command && (p.params.get("id").and_then(Value::as_u64) != Some(id) || p.library != library))
+}
+
 /// `params` with the dialog's answer under `key`: the whole list for a `paths` key, the first
 /// path otherwise.
 pub fn with_answer(params: &Value, key: &str, kind: PickKind, paths: &[String]) -> Value {
@@ -444,7 +451,12 @@ mod tests {
         // the dialog opens for the active photo B; A is clicked while it is up
         h.app.session.execute("library.select", &json!({"ids": [b]})).unwrap();
         assert_eq!(h.app.run("photo.locate", json!({})).unwrap(), Value::Null);
+        // the same photo again is the same dialog; another photo is refused while it is up, and opens no second one
+        assert_eq!(h.app.run("photo.locate", json!({"id": b})).unwrap(), Value::Null);
         h.app.session.execute("library.select", &json!({"ids": [a]})).unwrap();
+        assert!(h.app.run("photo.locate", json!({"id": a})).is_err(), "A is refused while B's dialog is open");
+        assert!(h.app.run("photo.locate", json!({})).is_err(), "so is the active photo, A by now");
+        assert_eq!(asked.lock().unwrap().len(), 1, "no second dialog");
         asked.lock().unwrap()[0].1.send(vec![picture_in(&dir.join("d"), 40)]).unwrap();
         h.settle(SETTLE);
         assert!(h.app.pending_picks.is_empty());
@@ -483,6 +495,8 @@ mod tests {
         h.app.session.execute("library.import", &json!({"paths": [picture_in(&dir.join("b"), 20)]})).unwrap();
         assert_eq!(h.app.session.active().map(|p| p.0), Some(id), "the same number names another photo now");
         let was = source(&h.app, id);
+        assert!(h.app.run("photo.locate", json!({})).is_err(), "a Locate in the new library is refused while the old one's dialog is up");
+        assert_eq!(asked.lock().unwrap().len(), 1, "no second dialog");
         asked.lock().unwrap()[0].1.send(vec![picture_in(&dir.join("c"), 30)]).unwrap();
         h.settle(SETTLE);
         assert!(h.app.pending_picks.is_empty());
