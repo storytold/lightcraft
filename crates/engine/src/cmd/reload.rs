@@ -72,7 +72,7 @@ impl Item {
             if info.content_hash.is_none() || photo.content_hash != info.content_hash {
                 return false;
             }
-            let metadata = crate::cmd::convert::fill_missing_meta(*id, photo, info);
+            let metadata = crate::cmd::convert::fill_missing_meta(*id, photo, info, false);
             if crate::cmd::convert::lookup_meta_changed(photo, &metadata) {
                 lookup.push(*id);
             }
