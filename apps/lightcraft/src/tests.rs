@@ -590,13 +590,13 @@ fn legacy_ui_json_shows_whats_new_not_the_first_run_tour() {
     );
     // a file that already records the running version is migrated nowhere
     std::fs::write(&path, format!(r#"{{"seenVersion":"{}"}}"#, env!("CARGO_PKG_VERSION"))).unwrap();
-    let (ui, warning, _, ..) = load_prefs_at(&path, true);
+    let (ui, warning, ..) = load_prefs_at(&path, true);
     assert!(warning.is_none());
     assert_eq!(ui.unwrap().seen_version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
     // an explicit `null` is this version's "not presented yet" (the launch chooser saves while
     // the tour still waits): it stays a first run, not a pre-feature file
     std::fs::write(&path, br#"{"language":"en","seenVersion":null}"#).unwrap();
-    let (ui, warning, _, ..) = load_prefs_at(&path, true);
+    let (ui, warning, ..) = load_prefs_at(&path, true);
     assert!(warning.is_none());
     let ui = ui.unwrap();
     assert_eq!(ui.seen_version, None);
@@ -674,7 +674,7 @@ fn last_used_click_zoom_survives_reload_with_a_fresh_manual_level() {
     // Older versions saved the fixed ratio in percent.
     std::fs::write(&path, br#"{"view":"detail","clickZoom":300}"#).unwrap();
     let open = || {
-        let (ui, warning, _, ..) = load_prefs_at(&path, false);
+        let (ui, warning, ..) = load_prefs_at(&path, false);
         assert!(warning.is_none(), "{warning:?}");
         let mut app = LightcraftApp::new(Session::with_demo(), Services::default());
         app.ui = ui.unwrap();
@@ -1448,7 +1448,7 @@ fn ui_json_is_written_atomically() {
     assert_eq!(std::fs::read(&path).unwrap(), b"{\"new\": true}");
     let ui = UiState::default();
     write_atomic(&path, &serde_json::to_vec_pretty(&ui).unwrap()).unwrap();
-    let (loaded, warning, _, ..) = load_prefs_at(&path, true);
+    let (loaded, warning, ..) = load_prefs_at(&path, true);
     assert!(loaded.is_some() && warning.is_none());
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -1488,7 +1488,7 @@ fn the_settings_keep_how_the_window_was() {
     let window = WindowPlace { size: [1300.0, 800.0], zoomed: true };
     app.ui.window = Some(window);
     writer.save(&mut app).unwrap();
-    let (restored, warning, _, ..) = load_prefs_at(&path, false);
+    let (restored, warning, ..) = load_prefs_at(&path, false);
     assert_eq!((restored.unwrap().window, warning), (Some(window), None));
 
     // a window that is no window: the file is read all the same, with its other settings
