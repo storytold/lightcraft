@@ -1103,3 +1103,36 @@ fn ui_set_keeps_copied_coordinates_and_map_approvals() {
     h.app.run("map.pasteCoordinates", json!({"ids": [untagged]})).unwrap();
     assert_eq!(gps(&h, untagged), Some(PLACES[0]), "the copied position stays");
 }
+
+#[test]
+fn a_release_over_a_floating_panel_changes_no_position() {
+    let (mut h, ids) = demo();
+    h.app.run("ui.dock", json!({"operation": "float", "panel": "library", "rect": [600, 500, 300, 200]})).unwrap();
+    view(&mut h, 48.857, 2.32, 14.0);
+    let s = state(&mut h);
+    let over = egui::pos2(750.0, 600.0);
+    assert!(canvas(&s).contains(over) && crate::docking::floating_window_at(&h.view.ctx, over), "the panel is over the map: {s}");
+    let before = gps(&h, ids[0]);
+    let steps = h.app.session.undo.len();
+
+    // a moved pin
+    drag(&mut h, xy(&pin_of(&s, ids[0])), over);
+    assert_eq!((gps(&h, ids[0]), h.app.session.undo.len()), (before, steps), "the pin");
+
+    // a photo carried from the filmstrip
+    let thumb = widget(&h, &format!("film:{}", ids[0])).expect("the thumbnail").center();
+    drag(&mut h, thumb, over);
+    assert_eq!((gps(&h, ids[0]), h.app.session.undo.len()), (before, steps), "the photo");
+
+    // a saved location's centre handle
+    let id = h.app.run("map.location.new", json!({"name": "Here"})).unwrap()["id"].as_u64().unwrap();
+    h.app.run("map.location.show", json!({"id": id})).unwrap();
+    frames(&mut h, 3);
+    let drawn = |h: &mut Headless| state(h)["locations"].as_array().and_then(|l| l.iter().find(|l| l["id"] == id)).cloned().unwrap();
+    let handle = xy(&drawn(&mut h));
+    assert!(!crate::docking::floating_window_at(&h.view.ctx, handle), "the handle is beside the panel: {handle:?}");
+    let saved = |h: &mut Headless| h.app.session.execute("map.locations", &json!({})).unwrap()["locations"].clone();
+    let before = saved(&mut h);
+    drag(&mut h, handle, over);
+    assert_eq!(saved(&mut h), before, "the location");
+}

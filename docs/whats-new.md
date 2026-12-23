@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### A release over a floating panel no longer changes the map underneath
+- In the Map view, letting go of a photo, a pin or a saved location's handle over a floating panel used the map
+  position hidden behind the panel, and a photo let go over a panel covering the Saved Locations list went to the
+  location behind it. Now nothing changes there, as over the map's toolbar.
+
 ### The Keyword List follows a keyword renamed in the sidebar
 - Renaming a keyword from the left panel's Keywords section (right-click → **Rename Keyword…**) left the Keyword
   List in the right panel on the old name: the renamed level folded shut, nothing was picked any more, **−** went
