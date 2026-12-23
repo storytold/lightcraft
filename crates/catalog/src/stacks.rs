@@ -310,8 +310,7 @@ impl Catalog {
             }
         }
         // (capture second, file name, id, shutter seconds, EV)
-        let mut timed: Vec<(i64, &str, PhotoId, f64, f64)> = self
-            .one_per_file(&loose)
+        let mut timed: Vec<(i64, &str, PhotoId, f64, f64)> = loose
             .iter()
             .filter_map(|id| self.photos.get(id))
             .filter(|p| !p.deleted && !merged(p))
@@ -334,8 +333,9 @@ impl Catalog {
         }
         for r in runs {
             let (lo, hi) = r.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| (lo.min(x.4), hi.max(x.4)));
-            if r.len() >= 2 && hi - lo >= 0.5 {
-                sets.push(r.iter().map(|x| x.2).collect());
+            let set = self.one_per_file(&r.iter().map(|x| x.2).collect::<Vec<_>>());
+            if set.len() >= 2 && hi - lo >= 0.5 {
+                sets.push(set);
             }
         }
         sets
@@ -537,8 +537,13 @@ mod tests {
         assert_eq!(c.one_per_file(&[copy, ids[2]]), vec![copy, ids[2]], "a copy alone stands for its file");
         // a photo in Recently Deleted gives way to its copy, which then stands in for it in the bracket
         c.apply(Op::SetDeleted { id: ids[1], deleted: true }).unwrap();
+        assert_eq!(c.one_per_file(&[ids[1], copy]), vec![copy]);
         assert_eq!(c.bracket_sets(&[ids[0], ids[1], copy, ids[2]]), vec![vec![ids[0], copy, ids[2]]]);
         c.apply(Op::SetDeleted { id: ids[1], deleted: false }).unwrap();
+        // so does one whose capture time was changed, taking it out of the bracket its copy is still in
+        let undo = c.apply(Op::SetCaptured { id: ids[1], captured: Some("2026-08-01T12:00:00".into()) }).unwrap();
+        assert_eq!(c.bracket_sets(&[ids[0], ids[1], copy, ids[2]]), vec![vec![ids[0], copy, ids[2]]]);
+        c.apply(undo).unwrap();
         let stack = c.alloc_stack_id();
         c.apply(Op::AddStack { stack: Stack { id: stack, photos: vec![ids[1], copy], collapsed: false } }).unwrap();
         assert_eq!(c.bracket_sets(&[ids[1], copy]), Vec::<Vec<PhotoId>>::new());
