@@ -188,6 +188,8 @@ write them, from sidecars and from XMP embedded in the file. Named faces become 
   removed, renamed or moved in LightCraft is in the file too. (The regions the photo had before the first such edit are
   kept in the catalog until a save writes them; photos edited in a version that didn't keep them never lose a region of
   the file's to a save.) When the sidecar's regions already say what the photo's do, its list is left exactly as it is.
+  When it is written again, each region of the file's keeps the fields LightCraft doesn't write (`mwg-rs:Extensions`
+  with Apple's `FaceID` and `AngleInfoRoll`, say), also after it was renamed or moved here.
   The library learns of regions added elsewhere when the sidecar is read (Read Metadata from File, Synchronize Folder).
   Detection alone (Detect Faces, the background scan) does
   not rewrite a sidecar: the detector's unnamed boxes are LightCraft's bookkeeping and are left out until someone

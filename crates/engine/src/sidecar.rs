@@ -1176,6 +1176,9 @@ struct Fresh {
     /// `packet` leaves the photo's face boxes and names out because the frame to write them in can't be told: the
     /// file's region list and `Iptc4xmpExt:PersonInImage` stay as they are.
     keep_faces: bool,
+    /// What the file's entries hold besides what LightCraft writes ([`other_fields`]), for each region of `packet`, in
+    /// order (nothing for one the file doesn't have).
+    others: Vec<String>,
 }
 
 impl Fresh {
@@ -1187,7 +1190,7 @@ impl Fresh {
 
 impl From<String> for Fresh {
     fn from(packet: String) -> Self {
-        Fresh { packet, upright: None, keep_faces: false }
+        Fresh { packet, upright: None, keep_faces: false, others: Vec::new() }
     }
 }
 
@@ -1196,7 +1199,7 @@ fn sidecar_packets(p: &Photo, cat: &lightcraft_catalog::Catalog) -> Fresh {
     let upright = unrotated_stored_frame(p, p.meta.file_orientation)
         .then(|| with_regions(packet_without_regions(p, cat), p, None))
         .filter(|_| !file_regions(p).is_empty());
-    Fresh { packet: sidecar_packet(p, cat), upright, keep_faces: false }
+    Fresh { packet: sidecar_packet(p, cat), upright, keep_faces: false, others: Vec::new() }
 }
 
 /// `p` with the orientation its face boxes are written by ([`with_regions`]): the catalog's
@@ -1278,6 +1281,16 @@ fn regions_to_write(p: &Photo, file: &[lightcraft_meta::Region]) -> Vec<lightcra
     out
 }
 
+/// What a sidecar says of regions, read for a save over it ([`Session::regions_in`]).
+struct InFile {
+    /// Its regions, on the upright photo as a read would take them.
+    regions: Vec<lightcraft_meta::Region>,
+    /// [`other_fields`] of each.
+    others: Option<Vec<String>>,
+    /// The names in its `Iptc4xmpExt:PersonInImage`.
+    people: Vec<String>,
+}
+
 /// Whether `a` and `b` are the same regions as a sidecar carries them (its boxes have six decimals), in any order.
 fn same_regions(a: &[lightcraft_meta::Region], b: &[lightcraft_meta::Region]) -> bool {
     let near = |x: f64, y: f64| (x - y).abs() < 1e-5;
@@ -1300,7 +1313,7 @@ fn packets_for_save(p: &Photo, cat: &lightcraft_catalog::Catalog, original: &str
         Some(q) => sidecar_packets(&q, cat),
         None => {
             log::warn!("{original}: its orientation can't be read, so its face regions were not written; the sidecar's are left as they are");
-            Fresh { packet: packet_without_regions(p, cat), upright: None, keep_faces: true }
+            Fresh { packet: packet_without_regions(p, cat), upright: None, keep_faces: true, others: Vec::new() }
         }
     }
 }
@@ -1423,7 +1436,7 @@ fn with_regions(packet: String, p: &Photo, orientation: Option<lightcraft_meta::
         if let Some(d) = r.description.as_deref().filter(|d| !d.trim().is_empty() && !d.starts_with(crate::cmd::face_detect::MARK)) {
             x.push_str(&format!("       <mwg-rs:Description>{}</mwg-rs:Description>\n", xml_text(d)));
         }
-        x.push_str("      </rdf:li>\n");
+        x.push_str(REGION_ENTRY_CLOSE);
     }
     x.push_str("     </rdf:Bag>\n    </mwg-rs:RegionList>\n   </mwg-rs:Regions>\n");
     x.push_str(&people_block(&face_names(p)));
@@ -1495,10 +1508,12 @@ fn fit_to_old(old: &str, fresh: Fresh) -> (String, bool) {
     let carried = unreadable_regions(old, &data, readable);
     // the list's size goes when kept pixel boxes had none (below), and says nothing when a kept entry has a rotation:
     // boxes only that size tells the frame of go upright
+    let others = fresh.others;
     let fresh = match fresh.upright {
         Some(upright) if carried.as_ref().is_some_and(Carried::size_untold) => upright,
         _ => fresh.packet,
     };
+    let fresh = with_other_fields(&fresh, &others);
     let lower = |s: &str| s.trim().to_lowercase();
     // only faces' names: a pet called Rex says nothing about a person called Rex typed in elsewhere
     let face_names: Vec<String> =
@@ -1601,6 +1616,7 @@ fn stated_dims(packet: &str) -> Option<(f64, f64)> {
 
 const REGIONS_OPEN: &str = "   <mwg-rs:Regions rdf:parseType=\"Resource\">\n";
 const REGIONS_CLOSE: &str = "   </mwg-rs:Regions>\n";
+const REGION_ENTRY_CLOSE: &str = "      </rdf:li>\n";
 const REGION_LIST_CLOSE: &str = "     </rdf:Bag>\n    </mwg-rs:RegionList>\n";
 const DIMS_OPEN: &str = "    <mwg-rs:AppliedToDimensions";
 const DIMS_CLOSE: &str = "    </mwg-rs:AppliedToDimensions>\n";
@@ -1653,23 +1669,12 @@ fn unreadable_regions(old: &str, data: &lightcraft_meta::XmpData, readable: usiz
     if n <= readable {
         return Some(carried);
     }
-    // (the file was parsed whole already, within the reader's limits; this is a second look at the same text)
-    let opts = roxmltree::ParsingOptions { allow_dtd: false, nodes_limit: 1 << 20, ..Default::default() };
-    let doc = roxmltree::Document::parse_with_options(old, opts).ok()?;
-    let is = |n: &roxmltree::Node, ns: &str, name: &str| n.is_element() && n.tag_name().namespace() == Some(ns) && n.tag_name().name() == name;
-    let list = doc.descendants().find(|n| is(n, MWG_RS, "RegionList"))?;
-    let container = list.children().find(roxmltree::Node::is_element)?;
+    let doc = region_document(old)?;
     let mut any_pixels = false;
-    for li in container.children().filter(|n| is(n, RDF, "li")) {
+    for li in region_entries(&doc)? {
         let item = with_namespaces(old, &li)?;
-        let dims = carried.dims.as_ref().map_or(String::new(), |(w, h)| {
-            format!("<mwg-rs:AppliedToDimensions rdf:parseType=\"Resource\"><stDim:w>{}</stDim:w><stDim:h>{}</stDim:h><stDim:unit>pixel</stDim:unit></mwg-rs:AppliedToDimensions>", xml_text(w), xml_text(h))
-        });
-        let alone = format!(
-            "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"{RDF}\"><rdf:Description rdf:about=\"\" xmlns:mwg-rs=\"{MWG_RS}\" xmlns:stArea=\"http://ns.adobe.com/xmp/sType/Area#\" xmlns:stDim=\"http://ns.adobe.com/xap/1.0/sType/Dimensions#\"><mwg-rs:Regions rdf:parseType=\"Resource\">{dims}<mwg-rs:RegionList><rdf:Bag>{item}</rdf:Bag></mwg-rs:RegionList></mwg-rs:Regions></rdf:Description></rdf:RDF></x:xmpmeta>"
-        );
-        let readable = parse_sidecar(&alone, crate::crs::Target::Rendered).ok().and_then(|sc| sc.regions).is_some_and(|r| !r.is_empty());
-        if readable {
+        let alone = entry_alone(&item, carried.dims.as_ref());
+        if readable_alone(&alone) {
             continue;
         }
         let parsed = lightcraft_meta::parse_xmp(&alone).ok();
@@ -1691,6 +1696,96 @@ fn unreadable_regions(old: &str, data: &lightcraft_meta::XmpData, readable: usiz
     carried.pixels = any_pixels;
     carried.pixels_without_size = any_pixels && carried.dims.is_none();
     Some(carried)
+}
+
+/// A sidecar's text as an XML document, for a look at its region list. (It was parsed whole already, within the
+/// reader's limits; this is a second look at the same text.)
+fn region_document(old: &str) -> Option<roxmltree::Document<'_>> {
+    let opts = roxmltree::ParsingOptions { allow_dtd: false, nodes_limit: 1 << 20, ..Default::default() };
+    roxmltree::Document::parse_with_options(old, opts).ok()
+}
+
+/// Whether `n` is the element `name` of namespace `ns`.
+fn is_element(n: &roxmltree::Node, ns: &str, name: &str) -> bool {
+    n.is_element() && n.tag_name().namespace() == Some(ns) && n.tag_name().name() == name
+}
+
+/// The entries of the region list in `doc`.
+fn region_entries<'a, 'i>(doc: &'a roxmltree::Document<'i>) -> Option<Vec<roxmltree::Node<'a, 'i>>> {
+    let list = doc.descendants().find(|n| is_element(n, MWG_RS, "RegionList"))?;
+    let container = list.children().find(roxmltree::Node::is_element)?;
+    Some(container.children().filter(|n| is_element(n, RDF, "li")).collect())
+}
+
+/// A packet with nothing but the list entry `item` (its text, [`with_namespaces`]), in a list of size `dims`.
+fn entry_alone(item: &str, dims: Option<&(String, String)>) -> String {
+    let dims = dims.map_or(String::new(), |(w, h)| {
+        format!("<mwg-rs:AppliedToDimensions rdf:parseType=\"Resource\"><stDim:w>{}</stDim:w><stDim:h>{}</stDim:h><stDim:unit>pixel</stDim:unit></mwg-rs:AppliedToDimensions>", xml_text(w), xml_text(h))
+    });
+    format!(
+        "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"{RDF}\"><rdf:Description rdf:about=\"\" xmlns:mwg-rs=\"{MWG_RS}\" xmlns:stArea=\"http://ns.adobe.com/xmp/sType/Area#\" xmlns:stDim=\"http://ns.adobe.com/xap/1.0/sType/Dimensions#\"><mwg-rs:Regions rdf:parseType=\"Resource\">{dims}<mwg-rs:RegionList><rdf:Bag>{item}</rdf:Bag></mwg-rs:RegionList></mwg-rs:Regions></rdf:Description></rdf:RDF></x:xmpmeta>"
+    )
+}
+
+/// Whether LightCraft reads a region from the packet `alone` ([`entry_alone`]).
+fn readable_alone(alone: &str) -> bool {
+    parse_sidecar(alone, crate::crs::Target::Rendered).ok().and_then(|sc| sc.regions).is_some_and(|r| !r.is_empty())
+}
+
+/// What the entries LightCraft reads in the region list of the sidecar `old` hold besides the fields it writes itself
+/// (`mwg-rs:Extensions` with another application's face id, say), as elements to put in the entry when it is written
+/// again: one text for each of the `readable` regions, in order. `None` when they can't be singled out.
+fn other_fields(old: &str, data: &lightcraft_meta::XmpData, readable: usize) -> Option<Vec<String>> {
+    let regions = data.values.get("mwg-rs:Regions");
+    let dims = regions
+        .and_then(|r| r.field("mwg-rs:AppliedToDimensions"))
+        .and_then(|d| Some((d.field("stDim:w")?.text()?.to_string(), d.field("stDim:h")?.text()?.to_string())));
+    let doc = region_document(old)?;
+    let entries = region_entries(&doc)?;
+    let all = entries.len() == readable;
+    let mut others = Vec::new();
+    for li in entries {
+        if all || readable_alone(&entry_alone(&with_namespaces(old, &li)?, dims.as_ref())) {
+            others.push(entry_other_fields(old, &li)?);
+        }
+    }
+    (others.len() == readable).then_some(others)
+}
+
+/// [`other_fields`] of one entry, whose fields are elements or attributes of it, or of a `rdf:Description` in it.
+fn entry_other_fields(old: &str, li: &roxmltree::Node) -> Option<String> {
+    let ours = |ns: Option<&str>, name: &str| {
+        ns == Some(MWG_RS) && ["Area", "Type", "Name", "Description", "Rotation"].contains(&name)
+            || ns.is_none_or(|ns| ns == RDF || ns == "http://www.w3.org/XML/1998/namespace")
+    };
+    let mut fields = String::new();
+    let inner = li.children().find(|n| is_element(n, RDF, "Description"));
+    for holder in std::iter::once(*li).chain(inner) {
+        for a in holder.attributes().filter(|a| !ours(a.namespace(), a.name())) {
+            let (ns, name) = (a.namespace()?, a.name());
+            let uri = ns.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;");
+            // (as a property element, which says the same: the entry it goes into has none of its fields as attributes)
+            fields.push_str(&format!("       <f:{name} xmlns:f=\"{uri}\">{}</f:{name}>\n", xml_text(a.value())));
+        }
+        for e in holder.children().filter(|e| e.is_element() && !ours(e.tag_name().namespace(), e.tag_name().name())) {
+            fields.push_str(&format!("       {}\n", with_namespaces(old, &e)?));
+        }
+    }
+    Some(fields)
+}
+
+/// `packet` (from [`with_regions`]) with `others` put in its regions' entries, in order.
+fn with_other_fields(packet: &str, others: &[String]) -> String {
+    let mut out = String::with_capacity(packet.len());
+    let mut others = others.iter();
+    for (i, part) in packet.split(REGION_ENTRY_CLOSE).enumerate() {
+        if i > 0 {
+            out.push_str(others.next().map_or("", String::as_str));
+            out.push_str(REGION_ENTRY_CLOSE);
+        }
+        out.push_str(part);
+    }
+    out
 }
 
 /// The attribute names in a start tag (`xmlns` ones too, which the XML reader doesn't list as attributes), whatever
@@ -2588,20 +2683,27 @@ impl Session {
         let in_file = old.as_deref().and_then(|b| std::str::from_utf8(b).ok()).and_then(|t| self.regions_in(t, p, original));
         // what the photo has to say of its regions: any it has, or that it has none any more
         let to_say = !file_regions(p).is_empty() || p.meta.regions_before_edit.is_some();
+        let mut list_unreadable = false;
         let (fresh, settled) = match in_file {
-            Some((regions, listed)) if !regions.is_empty() => {
+            Some(InFile { regions, others, people }) if !regions.is_empty() => {
                 let mut q = (**p).clone();
                 q.meta.regions = regions_to_write(p, &regions);
                 // the file says it all already: its list stays as it is, with whatever else its entries hold
-                if same_regions(&q.meta.regions, &regions) && face_names(&q).iter().all(|n| listed.contains(n)) {
-                    (Fresh { packet: packet_without_regions(p, &self.catalog), upright: None, keep_faces: true }, true)
+                if same_regions(&q.meta.regions, &regions) && face_names(&q).iter().all(|n| people.contains(n)) {
+                    (Fresh { packet: packet_without_regions(p, &self.catalog), upright: None, keep_faces: true, others: Vec::new() }, true)
+                } else if let Some(others) = others {
+                    let written: Vec<lightcraft_meta::Region> = file_regions(&q).into_iter().cloned().collect();
+                    let others = paired(&written, &regions).into_iter().map(|j| j.and_then(|j| others.get(j)).cloned().unwrap_or_default()).collect();
+                    (Fresh { others, ..packets_for_save(&q, &self.catalog, original) }, false)
                 } else {
-                    (packets_for_save(&q, &self.catalog, original), false)
+                    // what else its entries hold would be lost: the list stays
+                    list_unreadable = true;
+                    (Fresh { packet: packet_without_regions(p, &self.catalog), upright: None, keep_faces: true, others: Vec::new() }, false)
                 }
             }
             _ => (packets_for_save(p, &self.catalog, original), !to_say),
         };
-        let unread = fresh.keep_faces;
+        let unread = fresh.keep_faces && !list_unreadable;
         let fresh = fresh.with_look(look.as_ref());
         let (data, merged, backup, kept) = sidecar_contents(&path, fresh, &(self.clock)(), gps_owned, captured_owned, &profile).map_err(err)?;
         let faces_left = (kept && !settled).then_some(if unread { ORIENTATION_UNREAD } else { LIST_KEPT });
@@ -2621,16 +2723,17 @@ impl Session {
         Ok(SidecarSaved { path, merged, backup, faces_left })
     }
 
-    /// The regions in the sidecar text `xmp` of photo `p` at `original`, on the upright photo as a read would take them,
-    /// and the names in its `Iptc4xmpExt:PersonInImage`; `None` when it has no list LightCraft can read.
-    fn regions_in(&self, xmp: &str, p: &Photo, original: &str) -> Option<(Vec<lightcraft_meta::Region>, Vec<String>)> {
+    /// What the sidecar text `xmp` of photo `p` at `original` says of regions; `None` when it has no list LightCraft can
+    /// read.
+    fn regions_in(&self, xmp: &str, p: &Photo, original: &str) -> Option<InFile> {
         let xmp = xmp.strip_prefix('\u{feff}').unwrap_or(xmp);
         let sc = parse_sidecar_with(xmp, crate::crs::Target::Rendered, self.xmp.region_frame).ok()?;
         let sc = sc.with_orientation_known(p.meta.file_orientation, original);
         let regions = upright(sc.regions.clone()?, &sc, (p.width, p.height));
         let data = lightcraft_meta::parse_xmp(xmp).ok()?;
         let people = data.values.get("Iptc4xmpExt:PersonInImage");
-        Some((regions, people.map(|v| v.items().iter().filter_map(|i| i.text()).map(|t| t.trim().to_string()).collect()).unwrap_or_default()))
+        let people = people.map(|v| v.items().iter().filter_map(|i| i.text()).map(|t| t.trim().to_string()).collect()).unwrap_or_default();
+        Some(InFile { others: other_fields(xmp, &data, regions.len()), regions, people })
     }
 
     /// After an op that set photos' metadata (an edit, an undo, a redo): keep what each photo's regions were before

@@ -4389,6 +4389,53 @@ fn names_in(path: &Path) -> (Vec<String>, Vec<String>) {
     (faces, people)
 }
 
+/// Each face in a sidecar with the text of its `other:id`, wherever in its entry that is; sorted by name.
+fn others_in(path: &Path) -> Vec<(String, String)> {
+    let x = std::fs::read_to_string(path).unwrap();
+    let doc = roxmltree::Document::parse(&x).unwrap();
+    let text = |li: &roxmltree::Node, name: &str| {
+        li.descendants().find(|n| n.is_element() && n.tag_name().name() == name).and_then(|n| n.text().map(str::to_string)).unwrap_or_default()
+    };
+    let list = doc.descendants().find(|n| n.is_element() && n.tag_name().name() == "RegionList").unwrap();
+    let mut faces: Vec<_> =
+        list.descendants().filter(|n| n.is_element() && n.tag_name().name() == "li").map(|li| (text(&li, "Name"), text(&li, "id"))).collect();
+    faces.sort();
+    faces
+}
+
+/// What another application keeps on a face beside its box and name (Apple's `mwg-rs:Extensions`, or fields written as
+/// attributes) stays with that face through a rating, a rename and the removal of another face.
+#[test]
+fn a_face_keeps_the_fields_another_application_gave_it() {
+    let (mut s, id, sidecar) = photo_written_automatically("faces-other-fields");
+    let face = |name: &str, x: f64| {
+        format!(
+            r#"<rdf:li><rdf:Description mwg-rs:Name="{name}" mwg-rs:Type="Face" o:tag="{name} &amp; co"><mwg-rs:Area stArea:x="{x}" stArea:y="0.2" stArea:w="0.2" stArea:h="0.2" stArea:unit="normalized"/><mwg-rs:Extensions rdf:parseType="Resource"><o:id>{name}-1</o:id><o:roll>180</o:roll></mwg-rs:Extensions></rdf:Description></rdf:li>"#
+        )
+    };
+    let xmp = format!(
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:mwg-rs="http://www.metadataworkinggroup.com/schemas/regions/" xmlns:stArea="http://ns.adobe.com/xmp/sType/Area#" xmlns:o="urn:other"><mwg-rs:Regions rdf:parseType="Resource"><mwg-rs:RegionList><rdf:Bag>{}{}</rdf:Bag></mwg-rs:RegionList></mwg-rs:Regions></rdf:Description></rdf:RDF></x:xmpmeta>"#,
+        face("Ann", 0.2),
+        face("Bob", 0.6)
+    );
+    std::fs::write(&sidecar, xmp).unwrap();
+    s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+
+    s.execute("photo.rate", &json!({"ids": [id.0], "rating": 3})).unwrap();
+    assert_eq!(others_in(&sidecar), [pair("Ann", "Ann-1"), pair("Bob", "Bob-1")], "after a rating");
+    s.execute("faces.setName", &json!({"id": id.0, "index": 0, "name": "Zoe"})).unwrap();
+    assert_eq!(others_in(&sidecar), [pair("Bob", "Bob-1"), pair("Zoe", "Ann-1")], "after a rename");
+    s.execute("photo.removeRegion", &json!({"id": id.0, "index": 0})).unwrap();
+    assert_eq!(others_in(&sidecar), [pair("Bob", "Bob-1")], "after the other face was removed");
+    let x = std::fs::read_to_string(&sidecar).unwrap();
+    let doc = roxmltree::Document::parse(&x).unwrap();
+    let field =
+        |name: &str| doc.descendants().filter(|n| n.has_tag_name(("urn:other", name))).map(|n| n.text().unwrap_or_default()).collect::<Vec<_>>();
+    assert_eq!((field("tag"), field("roll")), (vec!["Bob & co"], vec!["180"]), "once each: {x}");
+    let _ = std::fs::remove_dir_all(sidecar.parent().unwrap());
+}
+
 /// A photo in a new library with automatic writing on, and where its sidecar goes.
 fn photo_written_automatically(name: &str) -> (Session, PhotoId, std::path::PathBuf) {
     let src = temp_dir(name);
@@ -4423,6 +4470,7 @@ fn a_save_keeps_the_faces_another_application_added() {
     // the library doesn't know Cy, and still never takes that for a removal
     s.execute("faces.setName", &json!({"id": id.0, "index": 0, "name": "Dee"})).unwrap();
     assert_eq!(names_in(&sidecar).0, ["Cy", "Dee"], "Ann was renamed here");
+    assert_eq!(others_in(&sidecar), [("Cy".to_string(), "Cy-1".to_string()), ("Dee".to_string(), "Anne-1".to_string())], "each kept its own fields");
     s.undo_step().unwrap();
     s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
     assert_eq!(names_in(&sidecar).0, ["Ann", "Cy"], "the renaming undone");
@@ -4471,6 +4519,8 @@ fn a_save_that_leaves_the_files_list_as_it_is_says_so() {
     assert_eq!((r["written"].as_array().map(Vec::len), r["facesNotWritten"].as_array().map(Vec::len)), (Some(1), Some(1)), "{r}");
     let x = std::fs::read_to_string(&sidecar).unwrap();
     assert!(x.contains("Off") && !x.contains("Ann"), "{x}");
+    s.execute("faces.setName", &json!({"id": id.0, "index": 0, "name": "Bea"})).unwrap();
+    assert_eq!(s.unsaved_sidecars(), 1, "written automatically, a rename waits");
     let _ = std::fs::remove_dir_all(sidecar.parent().unwrap());
 }
 
@@ -4492,5 +4542,17 @@ fn faces_are_written_for_the_file_reload_finds() {
     s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
     let x = std::fs::read_to_string(src.join("t.xmp")).unwrap();
     assert!(x.contains("<mwg-rs:Rotation>1.57080<"), "the turn of the file that is there now: {x}");
+    // the same picture with its pixels turned upright, which has no turn left
+    let img = lightcraft_raster::Rgba8::from_fn(24, 32, |x, y| [(x * 7) as u8, (y * 5) as u8, 90, 255]);
+    let exif =
+        lightcraft_meta::write_exif(&lightcraft_meta::Metadata { orientation: Some(lightcraft_meta::Orientation::Normal), ..Default::default() });
+    let meta = lightcraft_codecs::EncodeMeta { exif: Some(&exif), ..Default::default() };
+    let bytes = lightcraft_codecs::encode_jpeg(&lightcraft_codecs::EncodeImage::rgba8(&img), 90, Default::default(), &meta).unwrap();
+    std::fs::write(&file, bytes).unwrap();
+    s.execute("photo.reload", &json!({"ids": [id.0]})).unwrap();
+    s.execute("faces.setName", &json!({"id": id.0, "index": 0, "name": "Bea"})).unwrap();
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    let x = std::fs::read_to_string(src.join("t.xmp")).unwrap();
+    assert!(x.contains("<stArea:x>0.200000<") && x.contains("<stArea:y>0.400000<") && x.contains("Bea"), "on the upright photo: {x}");
     let _ = std::fs::remove_dir_all(&src);
 }
