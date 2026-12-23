@@ -20,7 +20,10 @@ fn id() -> Id {
     Id::unique("lightcraft_reduce_motion")
 }
 
-/// Record the setting for this frame and set egui's easing time to match (0 when reduced).
+/// Record the setting for this frame and apply it to every theme's egui style: the easing time
+/// (`animation_time`, 0 when reduced), the scroll-to animation (`scroll_animation`, none when
+/// reduced) and the rubber band of trackpad and touch scrolls (`spacing.scroll.kinetic.rubber_band`,
+/// off when reduced, so the scroll stops at a panel's edge).
 pub fn sync(ctx: &Context, reduced: bool) {
     if ctx.data(|d| d.get_temp::<bool>(id())) == Some(reduced) {
         return;

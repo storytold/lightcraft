@@ -4,7 +4,9 @@
 
 ### Reduce motion stops the scroll bounce
 - With **Settings ▸ Interface ▸ Reduce motion** on, a trackpad or touch scroll that reaches the edge of a list or
-  panel now stops there instead of pulling past it and springing back (issue #5737). With it off, scrolling bounces
+  panel now stops there instead of pulling past it and springing back (issue #5737). Only trackpad and touch scrolls
+  ever bounced; mouse wheels and scroll bars are not affected. A trackpad scroll that reaches the end of a list inside
+  a scrolling panel now carries on into the panel, as a mouse wheel does. With Reduce motion off, scrolling bounces
   as before.
 
 ### Preset groups of your own
