@@ -5377,8 +5377,8 @@ fn import_rendered_file_ignores_embedded_develop_settings() {
 }
 
 /// With `jpegDevelop` on, a JPEG's own `crs:` settings are applied on import and by Read Metadata from File alike
-/// (#2993), a tone curve included. Never settings marked as already applied, a packet with `lc:settings`, or another
-/// rendered format's. Off, the default, none are.
+/// (#2993), a tone curve included. Never settings marked as already applied, a packet with `lc:settings` (even ones
+/// that can't be read), or another rendered format's. Off, the default, none are.
 #[test]
 fn a_jpegs_embedded_edits_are_applied_only_when_the_library_asks() {
     use lightcraft_codecs::{ChromaSubsampling, EncodeImage, EncodeMeta, Samples, encode_jpeg, encode_png};
@@ -5394,8 +5394,15 @@ fn a_jpegs_embedded_edits_are_applied_only_when_the_library_asks() {
     let mut own = lightcraft_develop::DevelopSettings::default();
     own.light.exposure = 1.0;
     let own = format!("lc:settings='{}' crs:Exposure2012=\"+1.00\"", serde_json::to_string(&own).unwrap());
+    let unreadable = r#"lc:settings="{not json" crs:Exposure2012="+1.00""#;
     // (a pixel value each: files with the same content would be duplicates)
-    for (v, name, rest) in [(10u8, "edit.jpg", edit), (20, "applied.jpg", applied), (30, "own.jpg", own.as_str()), (40, "edit.png", edit)] {
+    for (v, name, rest) in [
+        (10u8, "edit.jpg", edit),
+        (20, "applied.jpg", applied),
+        (30, "own.jpg", own.as_str()),
+        (40, "edit.png", edit),
+        (50, "unreadable.jpg", unreadable),
+    ] {
         let (px, xmp) = ([v; 40 * 30 * 3], packet(rest));
         let (image, meta) = (EncodeImage::new(40, 30, 3, Samples::U8(&px)), EncodeMeta { xmp: Some(&xmp), ..Default::default() });
         let bytes = if name.ends_with(".png") {
@@ -5406,7 +5413,7 @@ fn a_jpegs_embedded_edits_are_applied_only_when_the_library_asks() {
         std::fs::write(src.join(name), bytes).unwrap();
     }
     let exposures = |s: &Session| {
-        ["edit.jpg", "applied.jpg", "own.jpg", "edit.png"].map(|n| {
+        ["edit.jpg", "applied.jpg", "own.jpg", "edit.png", "unreadable.jpg"].map(|n| {
             let p = s.catalog.photos().find(|p| p.file_name == n).unwrap();
             assert_eq!(p.rating, 3, "{n}: the rest of the packet is read either way");
             assert_eq!(
@@ -5421,20 +5428,20 @@ fn a_jpegs_embedded_edits_are_applied_only_when_the_library_asks() {
         let mut s = Session::new().with_fs();
         s.execute("library.xmpPreferences", &json!({"jpegDevelop": on})).unwrap();
         let r = s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
-        assert_eq!(ids(&r, "imported"), 4);
+        assert_eq!(ids(&r, "imported"), 5);
         s
     };
-    assert_eq!(exposures(&session(true)), [1.0, 0.0, 0.0, 0.0]);
+    assert_eq!(exposures(&session(true)), [1.0, 0.0, 0.0, 0.0, 0.0]);
 
     // imported with it off, then read from the files: off gives nothing, on gives what an import would have
     let mut s = session(false);
-    assert_eq!(exposures(&s), [0.0; 4]);
+    assert_eq!(exposures(&s), [0.0; 5]);
     let all: Vec<u64> = s.catalog.photos().map(|p| p.id.0).collect();
     s.execute("photo.readMetadataFromFile", &json!({"ids": all})).unwrap();
-    assert_eq!(exposures(&s), [0.0; 4]);
+    assert_eq!(exposures(&s), [0.0; 5]);
     s.execute("library.xmpPreferences", &json!({"jpegDevelop": true})).unwrap();
     s.execute("photo.readMetadataFromFile", &json!({"ids": all})).unwrap();
-    assert_eq!(exposures(&s), [1.0, 0.0, 0.0, 0.0]);
+    assert_eq!(exposures(&s), [1.0, 0.0, 0.0, 0.0, 0.0]);
 
     let _ = std::fs::remove_dir_all(&src);
 }

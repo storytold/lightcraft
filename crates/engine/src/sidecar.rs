@@ -211,6 +211,8 @@ pub struct SidecarData {
     /// `xmp:CreateDate` (first found). Used only when the file itself has no capture time.
     pub captured: Option<String>,
     pub develop: Option<DevelopPatch>,
+    /// The packet also has `lc:settings` that couldn't be read, so `develop` is its `crs:` settings instead.
+    pub unread_own_settings: bool,
     /// Actionable diagnostics for foreign develop settings that were not fully carried over.
     /// These are surfaced in the photo import report and never persisted in the catalog.
     pub warnings: Vec<crate::import::ImportWarning>,
@@ -223,11 +225,16 @@ impl SidecarData {
     /// For a packet embedded in the original itself: drops the develop settings its pixels already hold. A raw keeps
     /// them. A rendered file doesn't, except a JPEG when the library asks for them ([`XmpPrefs::jpeg_develop`]), and
     /// then only `crs:` settings: [`parse_sidecar_with`] reads none from a packet marked `crs:AlreadyApplied`. A JPEG
-    /// with `lc:settings` keeps nothing: no export writes them into one, so whether its pixels have them isn't known.
+    /// with `lc:settings`, readable or not, keeps nothing: no export writes them into one, so whether its pixels have
+    /// them isn't known.
     pub(crate) fn drop_rendered_develop(&mut self, kind: MediaKind, format: &str, jpeg_develop: bool) {
-        let asked_for = jpeg_develop && format.eq_ignore_ascii_case("JPEG") && matches!(self.develop, Some(DevelopPatch::Partial(_)));
+        let asked_for = jpeg_develop
+            && format.eq_ignore_ascii_case("JPEG")
+            && matches!(self.develop, Some(DevelopPatch::Partial(_)))
+            && !self.unread_own_settings;
         if kind != MediaKind::Raw && !asked_for {
             self.develop = None;
+            self.unread_own_settings = false;
             self.warnings.clear();
         }
     }
@@ -387,6 +394,7 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
                     fields: metadata.into_iter().map(str::to_string).collect(),
                 });
             }
+            out.unread_own_settings = d.lc_settings.is_some();
             Some(DevelopPatch::Partial(partial))
         }
         None => None,
