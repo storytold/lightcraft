@@ -1,4 +1,4 @@
-//! Left/Right navigate photos even with a slider focused. Up/Down stay with the slider unless the pointer
+//! Bound Left/Right navigate photos even with a slider focused. Up/Down stay with the slider unless the pointer
 //! rests on an enabled Edit value readout (`sliderValue:*`), where they nudge that value (Shift: five).
 //!
 //! This reads host input before the framework's key stage. The nudge itself is applied by the hovered row's own
@@ -218,8 +218,9 @@ pub(crate) fn guard(app: &LightcraftApp, ctx: &egui::Context) {
     }
 }
 
-/// The Left/Right presses [`prepare_keys`] took from the input, and whether a nudge is waiting in the same batch (the
-/// keys then run after the panels drew, so the nudge lands on the photo that is on screen).
+/// The Left/Right presses [`prepare_keys`] took from the input, and whether a slider edit came in the same batch (a
+/// nudge, a plain Up/Down press or a horizontal key left to a focused slider). The keys then run after the panels
+/// drew, so the edit lands on the photo that is on screen.
 pub(crate) fn take_horizontal(ctx: &egui::Context) -> (Vec<egui::Event>, bool) {
     let held = ctx.data_mut(|data| data.remove_temp::<HeldKeys>(held_key())).unwrap_or_default();
     (held.horizontal, held.after_edit)

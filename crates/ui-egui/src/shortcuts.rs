@@ -945,8 +945,8 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
     if keyboard_owned(app, ctx) || app.recording_shortcut.is_some() || app.ui.name_edit.is_some() {
         return;
     }
-    // The horizontal arrows held back from the sliders go to the shortcuts. With a nudge
-    // waiting they run after the panels drew, so the nudge lands on the photo that is on screen first.
+    // The horizontal arrows held back from the sliders go to the shortcuts. With a slider edit
+    // in the same batch they run after the panels drew, so the edit lands on the photo that is on screen first.
     if nudged {
         ctx.data_mut(|data| data.insert_temp(deferred_key(), Deferred(held)));
     } else {
@@ -986,7 +986,7 @@ fn deferred_key() -> egui::Id {
     egui::Id::unique("lc-deferred-hover-keys")
 }
 
-/// Runs the arrows [`handle`] held back for a value nudge, now that the panels drew and the nudge landed on the photo
+/// Runs the arrows [`handle`] held back for a slider edit, now that the panels drew and the edit landed on the photo
 /// on screen. A discarded pass gets another chance to draw the row. After the final pass,
 /// a nudge that no row took is dropped before the deferred arrows run.
 pub(crate) fn finish_deferred(app: &mut LightcraftApp, ctx: &egui::Context) {
