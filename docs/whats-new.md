@@ -4,8 +4,8 @@
 
 ### Put the filmstrip where you want it
 - The filmstrip is a panel now, like Library, Tools and Presets. Drag its tab to dock it above, below, left or right
-  of the photo, to float it, or to group it with another panel. It runs along the longer side of its panel: usually
-  downwards beside the photo and across above or below it. The mouse wheel and the arrow keys work both ways (issues
+  of the photo, to float it, or to group it with another panel. Beside the photo it runs downwards, above or below it
+  across, and floating or grouped along its longer side. The mouse wheel and the arrow keys work both ways (issues
   #2342 and #2343).
 - Drag its edge for a bigger strip with bigger thumbnails and easier-to-read stars. LightCraft remembers its height
   and its width separately (issue #4110). In a window too narrow for a strip beside the photo it moves below the

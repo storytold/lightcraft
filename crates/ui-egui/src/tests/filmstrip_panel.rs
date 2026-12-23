@@ -110,6 +110,43 @@ fn the_strip_docks_on_every_side_of_the_photo_and_runs_along_it() {
     }
 }
 
+/// With a place of its own at the photo, the side decides which way the strip runs, however big it is dragged; one that
+/// floats or shares a frame has no side and runs along its longer side (wanikhawar on #6560).
+#[test]
+fn the_side_of_the_photo_decides_which_way_the_strip_runs() {
+    fn runs_down(h: &mut Headless) -> bool {
+        let ids = h.app.session.visible_cloned();
+        let cells = [0, 1].map(|i| widget(h, &format!("film:{}", ids[i].0)).unwrap_or_else(|| panic!("cell {i} in {:?}", strip(h))));
+        (cells[1].top() - cells[0].bottom()).abs() < 1.0
+    }
+    let alone = json!({"view": "detail", "right": "none", "leftPanel": false});
+    // below and above the photo, higher than the window is wide
+    let mut h = with(alone.clone(), [600.0, 1500.0]);
+    for zone in ["bottom", "top"] {
+        dock(&mut h, zone);
+        set(&mut h, json!({"filmHeight": 700.0}));
+        assert!(strip(&h).height() > strip(&h).width() && !runs_down(&mut h), "{zone}: {:?}", strip(&h));
+    }
+    // beside it, wider than the window is high
+    let mut h = with(alone, [1600.0, 600.0]);
+    for zone in ["left", "right"] {
+        dock(&mut h, zone);
+        set(&mut h, json!({"filmWidth": 640.0}));
+        assert!(strip(&h).width() > strip(&h).height() && runs_down(&mut h), "{zone}: {:?}", strip(&h));
+    }
+    // floating, and as a tab of the panel above the photo: the longer side
+    let mut h = loupe();
+    for (rect, down) in [([300.0, 200.0, 600.0, 200.0], false), ([300.0, 200.0, 200.0, 600.0], true)] {
+        run(&mut h, "ui.dock", json!({"operation": "float", "panel": "filmstrip", "rect": rect}));
+        assert_eq!(runs_down(&mut h), down, "floating: {:?}", strip(&h));
+    }
+    for (zone, down) in [("top", false), ("right", true)] {
+        run(&mut h, "ui.dock", json!({"operation": "move", "panel": "tools", "target": "canvas", "zone": zone}));
+        run(&mut h, "ui.dock", json!({"operation": "move", "panel": "filmstrip", "target": "tools", "zone": "center"}));
+        assert_eq!(runs_down(&mut h), down, "tab {zone}: {:?}", strip(&h));
+    }
+}
+
 #[test]
 fn arrow_keys_step_photos_and_the_strip_follows_whichever_way_it_runs() {
     let mut h = loupe();

@@ -977,6 +977,8 @@ fn dock_config() -> DockConfig {
 struct Content<'a> {
     app: &'a mut crate::LightcraftApp,
     canvas: Option<egui::Ui>,
+    /// The axis the filmstrip's size is along in the layout drawn, where it has a place of its own ([`strip_size`]).
+    strip: Option<Axis>,
 }
 
 impl DockPanels<Panel> for Content<'_> {
@@ -999,7 +1001,12 @@ impl DockPanels<Panel> for Content<'_> {
                 crate::widgets::announce_region(ui, egui::accesskit::Role::Complementary, crate::i18n::tr(Panel::Presets.label()));
                 crate::panels::presets::show(app, ui);
             }
-            Panel::Filmstrip => crate::panels::detail::filmstrip(app, ui),
+            Panel::Filmstrip => {
+                // beside the photo it runs down, above or below it across; without a side, along its longer one
+                let size = ui.max_rect().size();
+                let upright = self.strip.map_or(size.y > size.x, |axis| axis == Axis::X);
+                crate::panels::detail::filmstrip(app, ui, upright);
+            }
         }
     }
 
@@ -1113,7 +1120,8 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
     // a track log read on a worker thread lands here
     crate::panels::map::tracks::poll(app, ui.ctx());
     let (output, canvas) = {
-        let mut content = Content { app: &mut *app, canvas: None };
+        let strip = strip_size(shown.layout()).map(|(axis, _)| axis);
+        let mut content = Content { app: &mut *app, canvas: None, strip };
         let area = if workspace.locked {
             DockArea::read_only(AREA, &shown, &*specs, &mut content, dock_config())
         } else {

@@ -85,15 +85,12 @@ const FILM_BODY: f32 = 98.0;
 
 /// Draw the filmstrip panel's body: selectable thumbnail cells with names and format when
 /// film names are on (else only under the pointer or with the keyboard focus), badges when film
-/// badges are on, and stack counts, following the active photo. It runs along the panel's longer side: sideways below
-/// or above the photo, downwards beside it, and the wheel scrolls it either way. The cells fill its shorter side.
-/// Clicks select: Command toggles and Shift extends
-/// the range; in Compare they adjust the pair's selection, and a plain click replaces the active
-/// side.
-pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+/// badges are on, and stack counts, following the active photo. It runs downwards when `upright`, else sideways, and
+/// the wheel scrolls it either way. The cells fill the panel across that. Clicks select: Command toggles and Shift
+/// extends the range; in Compare they adjust the pair's selection, and a plain click replaces the active side.
+pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, upright: bool) {
     let r = ui.max_rect();
     app.film_rect = Some(r);
-    let upright = r.height() > r.width();
     let t = Tokens::get(ui.ctx());
     ui.painter().rect_filled(r, 0.0, t.canvas);
     // the shared list, not a copy: a frame must not cost what the view holds (a library of millions)
