@@ -73,8 +73,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Decode options.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DecodeOptions {
-    /// Fit the result within this box (never upscales). JPEG uses DCT-domain scaling (1/2, 1/4,
-    /// 1/8) before a final linear-light resample; other formats decode fully then resample.
+    /// Fit the result within this box (never upscales). For small previews of 12-bit gray
+    /// and RGB JPEGs, use DCT scaling before the final linear-light resample.
     pub max_size: Option<(u32, u32)>,
     /// Refuse images with more pixels than this (default 1 Gpx).
     pub max_pixels: u64,

@@ -62,6 +62,35 @@ fn click(h: &mut Headless, id: &str) {
     }
 }
 
+/// Leaving an edited photo saves an automatic version. A failed append leaves
+/// the new selection in memory, so the rating target must still be on screen.
+#[test]
+fn compare_shows_the_new_active_photo_even_when_its_predecessor_could_not_be_saved() {
+    let store = Unplugged::default();
+    let mut s = lightcraft_engine::Session::new();
+    let stores = LibraryStores { dir: "unplugged".into(), catalog: Box::new(store.clone()), files: Box::new(MemStore::new()), on_disk: false };
+    s.open_library_in(stores, true).unwrap();
+    let ids = s.visible_cloned()[..4].to_vec();
+    let mut app = LightcraftApp::new(s, Services { png: None, ..Default::default() });
+    app.run("library.select", json!({"ids": &ids[..2], "active": ids[0]})).unwrap();
+    app.run("view.compare", json!({})).unwrap();
+    app.run("library.select", json!({"ids": ids, "active": ids[1]})).unwrap();
+    // Survey keeps every tile selected. Grid replaces the selection with the pair.
+    for (next, keep) in [(ids[2], true), (ids[3], false)] {
+        app.run("develop.set", json!({"control": "light.exposure", "value": 0.4})).unwrap();
+        store.fail.store(true, Ordering::SeqCst);
+        let err = app.run("compare.set", json!({"id": next, "keepSelection": keep})).unwrap_err();
+        assert!(err.contains("drive unplugged"), "{err}");
+        assert!(app.session.unsaved().is_some());
+        assert_eq!(app.session.active(), Some(next));
+        assert_eq!(app.ui.compare, Some((ids[0].0, next.0)));
+        assert_eq!(app.session.selection.ids, if keep { ids.clone() } else { vec![ids[0], next] });
+        store.fail.store(false, Ordering::SeqCst);
+        app.run("photo.rate", json!({"rating": 4, "ids": [next]})).unwrap();
+        assert!(app.session.unsaved().is_none());
+    }
+}
+
 #[test]
 fn quitting_with_unsaved_changes_asks_first() {
     let store = Unplugged::default();
@@ -156,13 +185,44 @@ fn damaged_settings_file_is_shown() {
     h.step();
     h.step();
     assert_eq!(h.app.notices.len(), 1);
-    assert!(h.app.notices[0].contains("presets.json is damaged"), "{:?}", h.app.notices);
+    assert!(h.app.notices[0].text.contains("presets.json is damaged"), "{:?}", h.app.notices);
     assert!(has(&h, "button:noticeOk"));
     assert!(files.files.lock().unwrap().keys().any(|k| k.starts_with("presets.json.corrupt-")));
     click(&mut h, "button:noticeOk");
     assert!(h.app.notices.is_empty(), "{:?}", h.app.notices);
     h.step();
     assert!(!has(&h, "button:noticeOk"));
+}
+
+#[test]
+fn retiring_an_unwritable_sidecar_queue_never_announces_a_successful_retry() {
+    let files = crate::tests_fixtures::SyntheticLibrary::new("switch-xmp");
+    let photo = &files.paths()[0];
+    let dir = photo.parent().unwrap();
+    let mut s = lightcraft_engine::Session::new().with_fs();
+    s.open_library(dir.join("first"), false).unwrap();
+    s.execute("library.import", &json!({"paths": [photo]})).unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    std::fs::create_dir(photo.with_extension("xmp")).unwrap();
+    s.execute("photo.rate", &json!({"rating": 4})).unwrap();
+    let app = LightcraftApp::new(s, Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    h.view.ctx.enable_accesskit();
+    h.step();
+    assert!(h.app.session.unsaved_sidecars() > 0);
+    h.app.ui.toast = None;
+    let opened = h.request("engine.execute", json!({"command": "app.openLibrary", "params": {"path": dir.join("second")}}), T);
+    assert_eq!(opened["ok"], true, "{opened}");
+    h.step();
+    h.step();
+    assert!(h.app.notices[0].text.contains("previous library"));
+    assert!(!h.app.ui.toast.as_ref().is_some_and(|t| t.0.contains("Wrote the XMP sidecars")), "{:?}", h.app.ui.toast);
+    let ok = crate::control::widget_hit(&h.app, "button:noticeOk").unwrap().id.accesskit_id();
+    let tree = h.view.accesskit.as_ref().expect("accessibility tree");
+    assert_eq!(tree.focus, ok);
+    assert_eq!(h.request("ui.key", json!({"key": "Enter"}), T)["ok"], true);
+    h.step();
+    assert!(h.app.notices.is_empty());
 }
 
 /// A change the catalog log's thread accepted but hadn't written yet (a drive that takes a moment,

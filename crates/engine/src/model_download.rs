@@ -18,10 +18,19 @@ use std::time::Duration;
 use crate::activity::{Activity, Cancel, TaskHandle, Unit};
 
 use lightcraft_denoise::known::Download;
+use lightcraft_denoise::manifest::DenoiserManifest;
 
 /// The folder inside the models folder where a downloaded file waits to be installed. Its name starts with a dot, so it
 /// can never be a model's own folder (ids start with a letter or digit).
 pub const STAGING: &str = ".downloads";
+
+/// The catalog entry whose terms were accepted for this transfer.
+#[derive(Debug, PartialEq)]
+pub(crate) struct ApprovedDownload {
+    pub spec: Download,
+    pub manifest: DenoiserManifest,
+    pub entry: Option<&'static str>,
+}
 
 /// Where a download stands.
 #[derive(Clone, Debug, PartialEq)]
@@ -31,10 +40,10 @@ pub enum State {
         bytes: u64,
         total: u64,
     },
-    /// Fetched and verified (its SHA-256 is `sha256`), waiting in the staging folder at `path` to be installed.
+    /// Fetched and verified against `approved`, waiting in the staging folder at `path` to be installed.
     Done {
         path: PathBuf,
-        sha256: String,
+        approved: Arc<ApprovedDownload>,
     },
     /// Installed and in use: nothing more to do but tell the user.
     Installing,
@@ -77,7 +86,8 @@ impl Downloads {
     /// Start fetching `spec` into `<models dir>/.downloads/`. Different models can download side by side; the same
     /// one is started once.
     /// The activity stack shows it (as `name`) until the thread ends; its ✕ stops it like [`Downloads::discard`].
-    pub fn start(&mut self, spec: Download, models_dir: &Path, activity: &Activity, name: &str) -> Result<(), String> {
+    pub fn start(&mut self, approved: ApprovedDownload, models_dir: &Path, activity: &Activity) -> Result<(), String> {
+        let spec = &approved.spec;
         if self.jobs.get(&spec.id).is_some_and(|j| matches!(j.get(), State::Running { .. })) {
             return Err("that model is already downloading".into());
         }
@@ -86,18 +96,20 @@ impl Downloads {
         let cancel = Arc::new(AtomicBool::new(false));
         let task = activity.start("download", "Downloading model", Cancel::Flag(cancel.clone()));
         task.set_unit(Unit::Bytes);
-        task.detail(name);
+        task.detail(&approved.manifest.name);
         task.progress(0, spec.size_bytes);
         let total = spec.size_bytes;
         let shared = Arc::new(Shared { state: Mutex::new(State::Running { bytes: 0, total }), cancel, task: Some(task.handle()) });
         let worker = shared.clone();
         let id = spec.id.clone();
+        let approved = Arc::new(approved);
         std::thread::Builder::new()
             .name("denoise-model-download".into())
             .spawn(move || {
                 // the row goes when the thread ends, however it ends
                 let _task = task;
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&spec, &spec.url, &staging, &worker)));
+                let mirror = approved.spec.url.clone();
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(approved, &mirror, &staging, &worker)));
                 if outcome.is_err() {
                     worker.set(State::Failed("the download stopped unexpectedly".into()));
                 }
@@ -136,13 +148,13 @@ impl Downloads {
         true
     }
 
-    /// Downloads that have arrived and been checked, ready to install: (model id, staged file, its SHA-256).
-    pub fn finished(&self) -> Vec<(String, PathBuf, String)> {
+    /// Downloads that have arrived and been checked, ready to install with their approved terms.
+    pub fn finished(&self) -> Vec<(String, PathBuf, Arc<ApprovedDownload>)> {
         let mut out: Vec<_> = self
             .jobs
             .iter()
             .filter_map(|(id, j)| match j.get() {
-                State::Done { path, sha256 } => Some((id.clone(), path, sha256)),
+                State::Done { path, approved } => Some((id.clone(), path, approved)),
                 _ => None,
             })
             .collect();
@@ -204,11 +216,12 @@ fn fetch(_: &Download, _: &str, _: &Path, _: &Shared) -> Result<(), String> {
 }
 
 /// The whole job: reuse a verified earlier copy, else fetch, check and stage. Always ends in a final [`State`].
-fn run(spec: &Download, mirror: &str, staging: &Path, shared: &Shared) {
+fn run(approved: Arc<ApprovedDownload>, mirror: &str, staging: &Path, shared: &Shared) {
+    let spec = &approved.spec;
     let target = staging.join(&spec.file_name);
     let part = staging.join(format!("{}.part", spec.file_name));
     match fetch(spec, mirror, staging, shared) {
-        Ok(()) => shared.set(State::Done { path: target, sha256: spec.sha256.to_string() }),
+        Ok(()) => shared.set(State::Done { path: target, approved }),
         #[cfg(not(target_arch = "wasm32"))]
         Err(lightcraft_fetch::DownloadError::Cancelled) => {
             let _ = std::fs::remove_file(&part);
@@ -226,13 +239,29 @@ fn run(spec: &Download, mirror: &str, staging: &Path, shared: &Shared) {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn approved_fixture(id: &str, bytes: &[u8]) -> ApprovedDownload {
+    let spec = Download {
+        id: id.into(),
+        url: format!("https://example.invalid/m/{id}.onnx"),
+        file_name: format!("{id}.onnx"),
+        size_bytes: bytes.len() as u64,
+        sha256: lightcraft_denoise::hash::sha256_hex(bytes),
+    };
+    let mut manifest = crate::tests::denoise::manifest(id);
+    manifest.name = "Test Model".into();
+    manifest.licence.name = "Approved test licence".into();
+    manifest.sha256 = Some(spec.sha256.clone());
+    manifest.size_bytes = Some(spec.size_bytes);
+    ApprovedDownload { spec, manifest, entry: None }
+}
+
 // Two stacked cfgs (not `all(test, …)`): clippy only recognises a plain `cfg(test)`
 // module as test code, so the `allow-*-in-tests` settings in clippy.toml apply to its helpers.
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests {
     use super::*;
-    use lightcraft_denoise::hash::sha256_hex;
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
 
@@ -241,16 +270,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
-    }
-
-    fn spec_for(bytes: &[u8]) -> Download {
-        Download {
-            id: "test-model".into(),
-            url: "https://example.invalid/m/test-model.onnx".into(),
-            file_name: "test-model.onnx".into(),
-            size_bytes: bytes.len() as u64,
-            sha256: sha256_hex(bytes),
-        }
     }
 
     /// A local server that answers every request with `status` and `body` (the whole file, no ranges).
@@ -312,11 +331,11 @@ mod tests {
         use crate::activity::{Activity, Unit};
         let dir = scratch("activity");
         let bytes: Vec<u8> = (0..400_000u32).map(|i| (i % 251) as u8).collect();
-        let mut spec = spec_for(&bytes);
-        spec.url = format!("{}/{}", serve_slowly(bytes), spec.file_name);
+        let mut approved = approved_fixture("test-model", &bytes);
+        approved.spec.url = format!("{}/{}", serve_slowly(bytes), approved.spec.file_name);
         let activity = Activity::default();
         let mut d = Downloads::default();
-        d.start(spec, &dir, &activity, "Test Model").unwrap();
+        d.start(approved, &dir, &activity).unwrap();
         let rows = activity.list();
         assert_eq!(rows.len(), 1);
         assert_eq!((rows[0].kind, rows[0].label.as_str(), rows[0].detail.as_str()), ("download", "Downloading model", "Test Model"));
@@ -333,17 +352,18 @@ mod tests {
     fn fetches_checks_and_stages_a_file() {
         let dir = scratch("ok");
         let bytes: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
-        let (staging, spec) = (dir.join(STAGING), spec_for(&bytes));
+        let (staging, approved) = (dir.join(STAGING), Arc::new(approved_fixture("test-model", &bytes)));
         std::fs::create_dir_all(&staging).unwrap();
         let mirror = serve("200 OK", bytes.clone());
-        let shared = Shared::new(spec.size_bytes);
-        run(&spec, &mirror, &staging, &shared);
-        let State::Done { path, sha256 } = shared.get() else { panic!("{:?}", shared.get()) };
-        assert_eq!((std::fs::read(&path).unwrap(), sha256), (bytes, spec.sha256.to_string()));
+        let shared = Shared::new(approved.spec.size_bytes);
+        run(approved.clone(), &mirror, &staging, &shared);
+        let State::Done { path, approved: finished } = shared.get() else { panic!("{:?}", shared.get()) };
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(finished, approved);
         assert!(!staging.join("test-model.onnx.part").exists());
         // asked again with the copy still staged: no fetch needed (nothing listens there)
-        let again = Shared::new(spec.size_bytes);
-        run(&spec, "http://127.0.0.1:1/m", &staging, &again);
+        let again = Shared::new(approved.spec.size_bytes);
+        run(approved, "http://127.0.0.1:1/m", &staging, &again);
         assert!(matches!(again.get(), State::Done { .. }), "{:?}", again.get());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -354,9 +374,9 @@ mod tests {
         let staging = dir.join(STAGING);
         std::fs::create_dir_all(&staging).unwrap();
         // the right size and the wrong content
-        let spec = spec_for(&[7u8; 5000]);
-        let shared = Shared::new(spec.size_bytes);
-        run(&spec, &serve("200 OK", vec![8u8; 5000]), &staging, &shared);
+        let approved = Arc::new(approved_fixture("test-model", &[7u8; 5000]));
+        let shared = Shared::new(approved.spec.size_bytes);
+        run(approved, &serve("200 OK", vec![8u8; 5000]), &staging, &shared);
         assert!(matches!(shared.get(), State::Failed(_)), "{:?}", shared.get());
         // nothing is left behind: not the file, not a partial one
         assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0);
@@ -368,10 +388,10 @@ mod tests {
         let dir = scratch("down");
         let staging = dir.join(STAGING);
         std::fs::create_dir_all(&staging).unwrap();
-        let spec = spec_for(b"abc");
+        let approved = Arc::new(approved_fixture("test-model", b"abc"));
         for mirror in ["http://127.0.0.1:1/m".to_string(), serve("404 Not Found", b"not found".to_vec())] {
             let shared = Shared::new(3);
-            run(&spec, &mirror, &staging, &shared);
+            run(approved.clone(), &mirror, &staging, &shared);
             let State::Failed(why) = shared.get() else { panic!("{:?}", shared.get()) };
             assert!(why.contains("internet connection"), "{why}");
         }
@@ -384,10 +404,10 @@ mod tests {
         let dir = scratch("cancel");
         let staging = dir.join(STAGING);
         std::fs::create_dir_all(&staging).unwrap();
-        let spec = spec_for(b"abc");
+        let approved = Arc::new(approved_fixture("test-model", b"abc"));
         let shared = Shared::new(3);
         shared.cancel.store(true, Ordering::Relaxed);
-        run(&spec, &serve("200 OK", b"abc".to_vec()), &staging, &shared);
+        run(approved, &serve("200 OK", b"abc".to_vec()), &staging, &shared);
         assert_eq!(shared.get(), State::Cancelled);
         assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&dir);
@@ -421,7 +441,8 @@ mod tests {
         std::fs::write(&file, b"x").unwrap();
         let mut d = Downloads::default();
         let shared = Arc::new(Shared::new(1));
-        shared.set(State::Done { path: file.clone(), sha256: String::new() });
+        let approved = Arc::new(approved_fixture("m", b"x"));
+        shared.set(State::Done { path: file.clone(), approved });
         d.jobs.insert("m".into(), shared);
         assert_eq!(d.snapshot().len(), 1);
         assert!(!d.running());

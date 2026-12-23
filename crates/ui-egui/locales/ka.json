@@ -701,6 +701,7 @@
   "Editing a smart album's name and rules is one step: both or neither, and one undo takes both back": "სმარტ-ალბომის სახელისა და წესების რედაქტირება ერთი ნაბიჯია: ან ორივე, ან არცერთი, და ერთი დაბრუნება ორივეს აბრუნებს",
   "Effect": "ეფექტი",
   "Effects": "ეფექტები",
+  "Move Files to Trash": "ფაილების ურნაში გადატანა",
   "Empty Recently Deleted": "ახლახან წაშლილის გასუფთავება",
   "Enable Lens Corrections": "ობიექტივის კორექციების ჩართვა",
   "Enable Painting": "ფუნჯის ჩართვა",
@@ -3788,12 +3789,13 @@
   "Stack — click to expand (S)": "დასტა — დააწკაპუნეთ გასაშლელად (S)",
   "Stack — click to collapse (S)": "დასტა — დააწკაპუნეთ ჩასაკეცად (S)",
   "Virtual copy": "ვირტუალური ასლი",
-  "Right-click ▸ Locate Missing File… to find it again.": "მარჯვენა დაწკაპუნება → დაკარგული ფაილის მოძებნა… ფაილის ხელახლა საპოვნელად.",
-  "Right-click ▸ Reload from Disk to try again.": "მარჯვენა დაწკაპუნება → დისკიდან ხელახლა ჩატვირთვა, ხელახლა საცდელად.",
+  "Right-click → Locate Missing File… to find it again.": "მარჯვენა დაწკაპუნება → დაკარგული ფაილის მოძებნა… ფაილის ხელახლა საპოვნელად.",
+  "Right-click → Reload from Disk to try again.": "მარჯვენა დაწკაპუნება → დისკიდან ხელახლა ჩატვირთვა, ხელახლა საცდელად.",
   "Album name (empty outside an album view)": "ალბომის სახელი (ცარიელია ალბომის ხედის გარეთ)",
   "Export date (YYYYMMDD)": "ექსპორტის თარიღი (YYYYMMDD)",
   "Export time (HHMM)": "ექსპორტის დრო (HHMM)",
   "Insert variable": "ცვლადის ჩასმა",
   "Insert…": "ჩასმა…",
-  "none  ({album}, {date}, {hour})": "არცერთი  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "არცერთი  ({album}, {date}, {hour})",
+  "Subject used basic detection. Install the SAM 3 model for better results.": "ობიექტი მარტივი ამოცნობით შეირჩა. უკეთესი შედეგისთვის დააინსტალირეთ SAM 3 მოდელი."
 }

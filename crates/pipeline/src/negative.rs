@@ -79,6 +79,18 @@ pub fn params(n: &Negative) -> (Params, Analysis) {
         p.fade = f(n.fade);
         p.glow = f(n.glow);
         p.range = f(n.range);
+        p.presat += f(n.separation) * SEPARATION_PER_STEP;
+        let add = |base: [f32; 3], hue: f64, amount: f64| {
+            let t = tint_offsets(f(hue), f(amount));
+            [base[0] + t[0], base[1] + t[1], base[2] + t[2]]
+        };
+        [p.highs_red, p.highs_green, p.highs_blue] = add([p.highs_red, p.highs_green, p.highs_blue], n.highlight_hue, n.highlight_amount);
+        [p.lows_red, p.lows_green, p.lows_blue] = add([p.lows_red, p.lows_green, p.lows_blue], n.shadow_hue, n.shadow_amount);
+        [p.mids_red, p.mids_green, p.mids_blue] = add([p.mids_red, p.mids_green, p.mids_blue], n.mid_hue, n.mid_amount);
+        p.highs_range = f(n.highlight_reach);
+        p.lows_range = f(n.shadow_reach);
+        p.soft_highs = f(n.highlight_rolloff);
+        p.soft_lows = f(n.shadow_rolloff);
     }
     let measured = n.measured.and_then(|m| {
         let m = measurement_of(&m);
@@ -86,12 +98,51 @@ pub fn params(n: &Negative) -> (Params, Analysis) {
     });
     let analysis = match measured {
         Some((a, balance)) => {
-            p.balance = balance;
+            // (a picked gray point states what is neutral: the scene-average balance, which acts
+            // on the mid-tones after the white balance, would tint it again. One that can't be made
+            // gray, on the film base for one, is ignored by the converter, and the balance stays)
+            p.balance = if gray_used(n, &a, &p) { [1.0; 3] } else { balance };
             a
         }
         None => Analysis::from_base(picked.unwrap_or_else(|| preset.base_linear()), p.film_gamma),
     };
     (p, analysis)
+}
+
+/// Film-model pre-saturation units one step of the Color Separation slider (-50..50) adds to the
+/// preset's own: the slider's range reaches 2 either way (4 in total) on the model's 1..5 scale. The
+/// model clamps the sum to 1..5, so a preset near one end stops changing there.
+pub const SEPARATION_PER_STEP: f32 = 0.04;
+
+/// The film model's red, green and blue balance offsets (each -50..50, positive is more of that
+/// channel) for a toning of `hue` degrees (0 red, 120 green, 240 blue) and `amount` (0..100).
+/// The offsets are the hue's pure colour minus its channel mean, scaled so that full amount moves
+/// the dominant channel by up to 50: they sum to zero, so toning shifts colour and leaves brightness
+/// alone. Amount 0 returns zeros. The offsets are added to the preset's toning and the film model
+/// clamps each channel of the sum to -50..50, so on a strongly toned preset the sum can lose part of
+/// them.
+pub fn tint_offsets(hue: f32, amount: f32) -> [f32; 3] {
+    let h = if hue.is_finite() { hue.rem_euclid(360.0) / 60.0 } else { 0.0 };
+    // the pure colour of the hue: a piecewise-linear hexagon ramp per channel
+    let ch = |shift: f32| (((h + shift).rem_euclid(6.0) - 3.0).abs() - 1.0).clamp(0.0, 1.0);
+    let c = [ch(0.0), ch(4.0), ch(2.0)];
+    let mean = (c[0] + c[1] + c[2]) / 3.0;
+    let k = if amount.is_finite() { amount.clamp(0.0, 100.0) / 100.0 * 50.0 * 1.5 } else { 0.0 };
+    c.map(|v| (v - mean) * k)
+}
+
+/// Whether the converter uses the picked gray point of `n` (Advanced) to make that colour gray: it
+/// can't for a sample that levels to black in a channel.
+fn gray_used(n: &Negative, a: &Analysis, p: &Params) -> bool {
+    n.advanced && n.gray.is_some_and(|g| Converter::new(a, p, Encoding::Linear, Some(f32x3(g))).neutral_used())
+}
+
+/// Whether the picked gray point of `n` replaces the measured balance: it is used (Advanced, and it
+/// can be made gray).
+pub fn gray_overrides_balance(n: &Negative) -> bool {
+    let n = &n.sanitized();
+    let (p, a) = params(n);
+    gray_used(n, &a, &p)
 }
 
 fn measurement_of(m: &NegativeMeasurement) -> Measurement {
@@ -162,6 +213,23 @@ pub fn apply_in(img: &mut Rgb32f, s: &DevelopSettings, frame: Option<&Frame>) {
     });
 }
 
+/// The conversion of one source pixel (linear Rec.2020) to the positive the pipeline sees, for a
+/// few samples (a picker): the identity while the settings convert no negative.
+pub fn pixel_converter(s: &DevelopSettings) -> impl Fn([f32; 3]) -> [f32; 3] + use<> {
+    let on = enabled(s).then(|| {
+        let c = converter(&s.negative);
+        let mut tables = Box::new(Tables::blank());
+        c.tables(&mut tables);
+        (c, tables)
+    });
+    let (into, back) = (to_srgb().to_f32(), to_rec2020().to_f32());
+    move |px| {
+        let Some((c, tables)) = &on else { return px };
+        let mul = |m: &[[f32; 3]; 3], v: [f32; 3]| m.map(|r| r[0] * v[0] + r[1] * v[1] + r[2] * v[2]);
+        mul(&back, c.convert_with(tables, mul(&into, px).map(unit)))
+    }
+}
+
 /// `src` as the rest of the pipeline sees it: converted to a positive when the settings convert a
 /// negative. For the automatic adjustments (Auto, auto white balance and its selector, the B&W
 /// mix), which measure the source directly.
@@ -174,41 +242,93 @@ pub fn positive<'a>(src: &'a Rgb32f, s: &DevelopSettings) -> std::borrow::Cow<'a
     std::borrow::Cow::Owned(img)
 }
 
-/// The linear sRGB colour of a source pixel (linear Rec.2020), as the panel's picker stores it.
+/// The linear sRGB colour of one source pixel (linear Rec.2020), clamped to 0..1 as [`apply`] reads it. The
+/// picker stores [`scan_colour_mean`] of a neighbourhood, built from this.
 pub fn scan_colour(rec2020: [f32; 3]) -> [f64; 3] {
     to_srgb().apply(rec2020.map(f64::from)).map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 })
 }
 
-/// Measures `src` (linear Rec.2020, the whole scan) as a negative, leaving `border` (a fraction of
-/// each edge) out.
+/// The picker's colour for a neighbourhood of source pixels (linear Rec.2020): each pixel is taken
+/// to linear sRGB and clamped to 0..1 as [`apply`] does before it converts, then the colours are
+/// averaged. Clamping the average instead would store a colour no rendered pixel has.
+pub fn scan_colour_mean(pixels: &[[f32; 3]]) -> [f64; 3] {
+    let mut acc = [0.0f64; 3];
+    for px in pixels {
+        let c = scan_colour(*px);
+        for i in 0..3 {
+            acc[i] += c[i];
+        }
+    }
+    acc.map(|v| v / pixels.len().max(1) as f64)
+}
+
+/// The scan's pixels as the measurement and the picker read them: linear sRGB, 0..1 (the space a
+/// stored film base is in), for [`lightcraft_film::find_frame`].
+pub fn scan_values(src: &Rgb32f) -> Vec<[f32; 3]> {
+    let m = to_srgb().to_f32();
+    src.data.iter().map(|v| m.map(|r| unit(r[0] * v[0] + r[1] * v[1] + r[2] * v[2]))).collect()
+}
+
+/// Measures `src` (linear Rec.2020: the area to measure, which the caller has cut from the scan, as the oriented
+/// scan cropped to the photo's crop) as a negative, leaving `border` (a fraction of
+/// each edge) out. `neutral` brings each channel's median to the common one (a grey scene
+/// average); off, the scene keeps its own colour ([`Negative::measure_neutral`]).
 ///
 /// `border` is 0 to 0.45 (the film model's limit); anything else, including not a number, is an
 /// error.
-pub fn measure(src: &Rgb32f, border: f64) -> Result<NegativeMeasurement, String> {
-    use rayon::prelude::*;
-    if !border.is_finite() || !(0.0..=0.45).contains(&border) {
-        return Err(format!("the border must be between 0 and 0.45 of each edge, not {border}"));
+pub fn measure(src: &Rgb32f, border: f64, neutral: bool) -> Result<NegativeMeasurement, String> {
+    let mut roll = RollMeasure::new(neutral);
+    roll.add(src, border)?;
+    roll.finish()
+}
+
+/// The measurement of a roll: the frames' samples pooled into one ([`lightcraft_film::Pool`]), added one
+/// frame at a time, so the pool keeps their histogram and not the scans. The engine reads up to `read_batch()`
+/// scans at once and adds them in turn.
+pub struct RollMeasure {
+    pool: lightcraft_film::Pool,
+    options: lightcraft_film::MeasureOptions,
+}
+
+impl RollMeasure {
+    /// `neutral` is [`Negative::measure_neutral`] for the one measurement.
+    pub fn new(neutral: bool) -> Self {
+        Self { pool: lightcraft_film::Pool::new(), options: lightcraft_film::MeasureOptions { neutral, ..Default::default() } }
     }
-    let m = to_srgb().to_f32();
-    let o = lightcraft_film::MeasureOptions { border: border as f32, ..Default::default() };
-    // The film measurement reads at most `max_samples` pixels on a regular grid: convert only a
-    // grid of that size (every `step`th pixel of every `step`th row), not the whole scan.
-    let (w, h) = (src.width, src.height);
-    let step = (((w as f64 * h as f64) / o.max_samples.max(1) as f64).sqrt().ceil() as usize).max(1);
-    let (sw, sh) = (w.div_ceil(step), h.div_ceil(step));
-    let px: Vec<[f32; 3]> = (0..sh)
-        .into_par_iter()
-        .flat_map_iter(|y| {
-            let row = &src.data[(y * step * w).min(src.data.len())..];
-            (0..sw).map(move |x| match row.get(x * step) {
-                Some(v) => m.map(|r| unit(r[0] * v[0] + r[1] * v[1] + r[2] * v[2])),
-                None => [0.0; 3],
+
+    /// Adds the samples of `src` (as [`measure`] reads it) inside `border` of each of its edges: 0 to 0.45, else
+    /// an error.
+    pub fn add(&mut self, src: &Rgb32f, border: f64) -> Result<(), String> {
+        use rayon::prelude::*;
+        if !border.is_finite() || !(0.0..=0.45).contains(&border) {
+            return Err(format!("the border must be between 0 and 0.45 of each edge, not {border}"));
+        }
+        let m = to_srgb().to_f32();
+        let o = &self.options;
+        // The film measurement reads at most `max_samples` pixels on a regular grid: convert only a
+        // grid of that size (every `step`th pixel of every `step`th row), not the whole scan.
+        let (w, h) = (src.width, src.height);
+        let step = (((w as f64 * h as f64) / o.max_samples.max(1) as f64).sqrt().ceil() as usize).max(1);
+        let (sw, sh) = (w.div_ceil(step), h.div_ceil(step));
+        let px: Vec<[f32; 3]> = (0..sh)
+            .into_par_iter()
+            .flat_map_iter(|y| {
+                let row = &src.data[(y * step * w).min(src.data.len())..];
+                (0..sw).map(move |x| match row.get(x * step) {
+                    Some(v) => m.map(|r| unit(r[0] * v[0] + r[1] * v[1] + r[2] * v[2])),
+                    None => [0.0; 3],
+                })
             })
-        })
-        .collect();
-    let m = lightcraft_film::measure::measure(&px, sw, sh, &o)?;
-    let d = |v: [f32; 3]| v.map(f64::from);
-    Ok(NegativeMeasurement { base: d(m.base), black: d(m.black), white: d(m.white), balance: d(m.balance) })
+            .collect();
+        self.pool.add(&lightcraft_film::measure::Frame { pixels: &px, w: sw, h: sh, border: border as f32 }, o)
+    }
+
+    /// The one measurement of the frames added.
+    pub fn finish(&self) -> Result<NegativeMeasurement, String> {
+        let m = self.pool.finish(&self.options)?;
+        let d = |v: [f32; 3]| v.map(f64::from);
+        Ok(NegativeMeasurement { base: d(m.base), black: d(m.black), white: d(m.white), balance: d(m.balance) })
+    }
 }
 
 /// A scan pixel (linear Rec.2020) whose channels sit at `u` between the default conversion's
@@ -245,6 +365,114 @@ mod tests {
         img
     }
 
+    fn advanced() -> Negative {
+        Negative { enabled: true, advanced: true, ..Negative::default() }
+    }
+
+    /// The positive of the scan colour that `u` (0 dark .. 1 bright exposure) gives each channel.
+    fn positive_of(n: &Negative, u: [f32; 3]) -> [f32; 3] {
+        converter(n).convert(scan_of(u))
+    }
+
+    #[test]
+    fn a_tint_hue_raises_its_channel_over_the_others_and_zero_amount_changes_nothing() {
+        let red = tint_offsets(0.0, 100.0);
+        assert!(red[0] > 0.0 && red[0] > red[1] && red[0] > red[2], "{red:?}");
+        let blue = tint_offsets(240.0, 60.0);
+        assert!(blue[2] > blue[0] && blue[2] > blue[1], "{blue:?}");
+        let yellow = tint_offsets(60.0, 100.0);
+        assert!(yellow[0] > 0.0 && yellow[1] > 0.0 && yellow[2] < 0.0, "{yellow:?}");
+        assert!(tint_offsets(360.0, 100.0).iter().zip(red).all(|(a, b)| (a - b).abs() < 1e-4), "360 degrees is red again");
+        assert_eq!(tint_offsets(200.0, 0.0), [0.0; 3]);
+        for h in [0.0, 45.0, 130.0, 275.0, 359.0] {
+            let o = tint_offsets(h, 100.0);
+            assert!(o.iter().all(|v| v.abs() <= 50.0 + 1e-3) && o.iter().sum::<f32>().abs() < 1e-3, "{h}: {o:?}");
+        }
+        assert_eq!(tint_offsets(f32::NAN, f32::NAN), [0.0; 3]);
+    }
+
+    #[test]
+    fn the_new_controls_at_their_defaults_leave_the_film_parameters_as_the_preset_gives_them() {
+        let preset_only = preset_of(&Negative::default()).params(&lightcraft_film::Sliders::default());
+        assert_eq!(params(&advanced()).0, preset_only);
+        for name in ["Portra 400", "Ektar 100", "Monochrome"] {
+            let n = Negative { preset: name.into(), ..advanced() };
+            assert_eq!(params(&n).0, preset_of(&n).params(&lightcraft_film::Sliders::default()), "{name}");
+        }
+    }
+
+    #[test]
+    fn simple_ignores_the_new_controls() {
+        let n = Negative { highlight_amount: 80.0, shadow_rolloff: 90.0, separation: 40.0, mid_amount: 50.0, advanced: false, ..advanced() };
+        assert_eq!(params(&n).0, params(&Negative { advanced: false, ..advanced() }).0);
+    }
+
+    #[test]
+    fn a_warm_highlight_tint_warms_the_highlights_and_leaves_the_shadows_nearly_alone() {
+        let plain = advanced();
+        let warm = Negative { highlight_hue: 30.0, highlight_amount: 100.0, ..plain.clone() };
+        let (bright, dark) = ([0.95; 3], [0.05; 3]);
+        let tilt = |n: &Negative, u| {
+            let c = positive_of(n, u);
+            c[0] - c[2]
+        };
+        let (hi_gain, lo_gain) = (tilt(&warm, bright) - tilt(&plain, bright), tilt(&warm, dark) - tilt(&plain, dark));
+        assert!(hi_gain > 0.03, "highlights get redder than blue: {hi_gain}");
+        assert!(lo_gain.abs() < hi_gain / 4.0, "shadows stay: {lo_gain} against {hi_gain}");
+    }
+
+    #[test]
+    fn a_cool_shadow_tint_moves_the_shadows_and_reach_widens_it() {
+        let plain = advanced();
+        let blue = |reach| Negative { shadow_hue: 240.0, shadow_amount: 100.0, shadow_reach: reach, ..plain.clone() };
+        let gain = |n: &Negative, u: f32| {
+            let (a, b) = (positive_of(n, [u; 3]), positive_of(&plain, [u; 3]));
+            (a[2] - a[0]) - (b[2] - b[0])
+        };
+        assert!(gain(&blue(30.0), 0.05) > 0.02, "{}", gain(&blue(30.0), 0.05));
+        assert!(gain(&blue(100.0), 0.5) > gain(&blue(30.0), 0.5), "a wider reach tones the mid-tones more");
+    }
+
+    #[test]
+    fn a_mid_tone_tint_moves_the_mid_tones() {
+        let plain = advanced();
+        let green = Negative { mid_hue: 120.0, mid_amount: 100.0, ..plain.clone() };
+        let (a, b) = (positive_of(&green, [0.5; 3]), positive_of(&plain, [0.5; 3]));
+        assert!(a[1] - a[0].max(a[2]) > b[1] - b[0].max(b[2]) + 0.02, "{a:?} {b:?}");
+    }
+
+    #[test]
+    fn a_mid_tone_tint_colours_a_monochrome_conversion() {
+        let plain = Negative { preset: "Monochrome".into(), ..advanced() };
+        let at = |n: &Negative| positive_of(n, [0.5; 3]);
+        let grey = at(&plain);
+        assert!(grey[0] == grey[1] && grey[1] == grey[2], "{grey:?}");
+        let tinted = |hue: f64| at(&Negative { mid_hue: hue, mid_amount: 100.0, ..plain.clone() });
+        let (red, green, blue) = (tinted(0.0), tinted(120.0), tinted(240.0));
+        assert!(red[0] > red[1] && red[0] > red[2], "{red:?}");
+        assert!(green[1] > green[0] && green[1] > green[2], "{green:?}");
+        assert!(blue[2] > blue[0] && blue[2] > blue[1], "{blue:?}");
+    }
+
+    #[test]
+    fn roll_offs_flatten_the_curve_into_black_and_into_white() {
+        let plain = advanced();
+        let soft_lows = Negative { shadow_rolloff: 100.0, ..plain.clone() };
+        let soft_highs = Negative { highlight_rolloff: 100.0, ..plain.clone() };
+        let y = |n: &Negative, u: f32| positive_of(n, [u; 3])[1];
+        assert!(y(&soft_lows, 0.1) < y(&plain, 0.1) && y(&soft_lows, 0.6) == y(&plain, 0.6), "{} {}", y(&soft_lows, 0.1), y(&plain, 0.1));
+        assert!(y(&soft_highs, 0.9) > y(&plain, 0.9) && y(&soft_highs, 0.1) == y(&plain, 0.1), "{} {}", y(&soft_highs, 0.9), y(&plain, 0.9));
+    }
+
+    #[test]
+    fn more_separation_means_more_chroma() {
+        let chroma = |sep: f64| {
+            let c = positive_of(&Negative { separation: sep, ..advanced() }, [0.35, 0.5, 0.65]);
+            c.iter().cloned().fold(f32::MIN, f32::max) - c.iter().cloned().fold(f32::MAX, f32::min)
+        };
+        assert!(chroma(40.0) > chroma(0.0) && chroma(0.0) > chroma(-40.0), "{} {} {}", chroma(-40.0), chroma(0.0), chroma(40.0));
+    }
+
     #[test]
     fn off_leaves_the_image_alone() {
         let mut img = scan(60, 40);
@@ -257,7 +485,7 @@ mod tests {
     fn a_measured_negative_turns_positive_and_grey_stays_grey() {
         let (w, h) = (120, 80);
         let mut img = scan(w, h);
-        let measured = measure(&img, 0.12).unwrap();
+        let measured = measure(&img, 0.12, true).unwrap();
         let mut s = DevelopSettings::default();
         s.negative.enabled = true;
         s.negative.measured = Some(measured);
@@ -318,6 +546,53 @@ mod tests {
         assert_eq!(simple.data, none.data, "Simple ignores the gray point");
     }
 
+    /// With a measurement whose balance is not neutral, the picked gray still comes out gray.
+    #[test]
+    fn a_picked_gray_stays_gray_with_a_measured_balance() {
+        let (w, h) = (60, 40);
+        let at = w * h / 2 + w / 3;
+        let raw = scan(w, h);
+        let mut measured = measure(&raw, 0.12, true).unwrap();
+        measured.balance = [0.8, 1.0, 1.25];
+        let mut s = DevelopSettings {
+            negative: Negative {
+                enabled: true,
+                advanced: true,
+                measured: Some(measured),
+                gray: Some(scan_colour(raw.data[at])),
+                ..Negative::default()
+            },
+            ..DevelopSettings::default()
+        };
+        let spread = |c: [f32; 3]| c.iter().cloned().fold(f32::MIN, f32::max) - c.iter().cloned().fold(f32::MAX, f32::min);
+        let mut img = raw.clone();
+        apply(&mut img, &s);
+        assert!(spread(img.data[at]) < 0.02, "{:?}", img.data[at]);
+        // without the pick the balance is applied
+        s.negative.gray = None;
+        let mut balanced = raw.clone();
+        apply(&mut balanced, &s);
+        assert!(spread(balanced.data[at]) > 0.02, "{:?}", balanced.data[at]);
+    }
+
+    /// A gray point that can't be made gray (the film base levels to black) is ignored by the converter, so it
+    /// leaves the measured balance as it is.
+    #[test]
+    fn a_gray_point_that_cannot_neutralise_keeps_the_measured_balance() {
+        let raw = scan(60, 40);
+        let mut measured = measure(&raw, 0.12, true).unwrap();
+        measured.balance = [0.8, 1.0, 1.25];
+        let base = measured.base.map(f64::from);
+        let mut n = Negative { enabled: true, advanced: true, measured: Some(measured), gray: Some(base), ..Negative::default() };
+        assert!(!gray_overrides_balance(&n), "the base is black: nothing to make gray");
+        assert_eq!(params(&n).0.balance, f32x3([0.8, 1.0, 1.25].map(f64::from)));
+        n.gray = Some(scan_colour(raw.data[60 * 40 / 2 + 20]));
+        assert!(gray_overrides_balance(&n));
+        assert_eq!(params(&n).0.balance, [1.0; 3]);
+        n.advanced = false;
+        assert!(!gray_overrides_balance(&n), "Simple ignores the gray point");
+    }
+
     #[test]
     fn simple_ignores_the_advanced_choices_and_advanced_applies_them() {
         let raw = scan(60, 40);
@@ -334,6 +609,22 @@ mod tests {
         };
         assert_eq!(run(false).data, plain.data);
         assert_ne!(run(true).data, plain.data);
+    }
+
+    /// The Advanced flag alone changes nothing: with every Advanced-only choice at its default, Advanced converts as
+    /// Simple does (what lets a flag-only edit leave an Auto white balance alone).
+    #[test]
+    fn the_advanced_flag_alone_leaves_the_positive_alone() {
+        let raw = scan(60, 40);
+        for preset in lightcraft_film::PRESETS.iter() {
+            let run = |advanced: bool| {
+                let mut img = raw.clone();
+                let negative = Negative { enabled: true, advanced, preset: preset.name.into(), ..Negative::default() };
+                apply(&mut img, &DevelopSettings { negative, ..DevelopSettings::default() });
+                img
+            };
+            assert_eq!(run(true).data, run(false).data, "{}", preset.name);
+        }
     }
 
     #[test]
@@ -369,6 +660,32 @@ mod tests {
     }
 
     #[test]
+    fn the_picker_clamps_each_pixel_before_it_averages() {
+        // two sRGB samples either side of the clamp: 1.8 renders as 1.0 and -0.4 as 0.0
+        let back = to_rec2020().to_f32();
+        let px = |g: f32| back.map(|r| (r[0] + r[1] + r[2]) * g);
+        let mean = scan_colour_mean(&[px(1.8), px(-0.4)]);
+        for c in mean {
+            assert!((c - 0.5).abs() < 1e-5, "{mean:?}");
+        }
+        // clamping the average would give (1.8 - 0.4) / 2 = 0.7
+        assert!(scan_colour([0, 1, 2].map(|i| (px(1.8)[i] + px(-0.4)[i]) / 2.0)).iter().all(|c| (c - 0.7).abs() < 1e-5));
+    }
+
+    #[test]
+    fn a_pixel_converts_as_the_image_does() {
+        let raw = scan(30, 20);
+        let mut s = DevelopSettings::default();
+        let off = pixel_converter(&s);
+        assert_eq!(off(raw.data[40]), raw.data[40]);
+        s.negative.enabled = true;
+        let mut img = raw.clone();
+        apply(&mut img, &s);
+        let on = pixel_converter(&s);
+        assert_eq!(on(raw.data[40]), img.data[40]);
+    }
+
+    #[test]
     fn the_cpu_stage_runs_for_a_negative_only_when_it_is_on() {
         let info = crate::SourceInfo::default();
         let mut s = DevelopSettings::default();
@@ -381,10 +698,10 @@ mod tests {
     fn measure_rejects_a_border_that_is_not_one_and_ignores_bad_pixels() {
         let mut img = scan(60, 40);
         for b in [f64::NAN, -0.1, 0.5, f64::INFINITY] {
-            assert!(measure(&img, b).is_err(), "{b}");
+            assert!(measure(&img, b, true).is_err(), "{b}");
         }
         img.data[100] = [f32::NAN, f32::INFINITY, -5.0];
-        let m = measure(&img, 0.12).unwrap();
+        let m = measure(&img, 0.12, true).unwrap();
         for c in [m.base, m.black, m.white, m.balance].into_iter().flatten() {
             assert!(c.is_finite());
         }
@@ -418,9 +735,19 @@ mod tests {
             base: Some([f64::NAN, -1.0, 1e30]),
             gray: Some([f64::NAN, 0.0, 9.0]),
             measured: Some(NegativeMeasurement { base: [0.0; 3], black: [f64::NAN; 3], white: [1.0; 3], balance: [f64::INFINITY; 3] }),
+            measure_neutral: true,
+            measure_border: f64::NAN,
+            separation: f64::NAN,
+            highlight_hue: f64::INFINITY,
+            highlight_amount: 1e9,
+            highlight_reach: f64::NAN,
+            shadow_amount: -1e9,
+            mid_hue: f64::NAN,
+            highlight_rolloff: f64::INFINITY,
+            ..Negative::default()
         };
         apply(&mut img, &DevelopSettings { negative, ..DevelopSettings::default() });
         assert!(img.data.iter().flatten().all(|v| v.is_finite()), "{:?}", &img.data[..6]);
-        assert!(measure(&Rgb32f::new(0, 0), 0.08).is_err());
+        assert!(measure(&Rgb32f::new(0, 0), 0.08, true).is_err());
     }
 }

@@ -9,12 +9,12 @@
 
 use craft::behavior::{EditEvent, EditEvents, Mixed, NumberCodec, Proposal, Reader};
 use craft::ui::contract::{Bind, MemoProps, MemoView, Outbox, Props as _, Show as _, Sizing};
-use craft::ui::form::SliderField;
+use craft::ui::form::{FieldDecimals, SliderField};
 use craft::ui::runtime::env::{WheelScope, with_env};
 use craft::ui::runtime::keys::{ScalarKeyPolicy, ScalarKeyTrigger};
 use craft::ui::value_drag::{DragModifier, DragModifiers, SliderScale, TrackFace};
 use egui::{Rect, Ui};
-use lightcraft_develop::{ControlSpec, Track};
+use lightcraft_develop::{ControlSpec, KelvinScale, Track};
 
 /// What a slider did this pass, as one summary of the framework's edit stream.
 #[derive(Default, Debug, Clone, Copy)]
@@ -29,6 +29,14 @@ pub struct SliderOut {
     /// The gesture was abandoned (Escape during a drag, the row going away): what it changed goes back.
     pub cancelled: bool,
 }
+
+/// The crop angle: the one control whose value reads `+1.40°` (a sign, two decimals, the degree sign) and that is also
+/// registered as `cropAngleField`. Everything that makes its row look or behave differently is keyed on this id, which
+/// the row's memo key already holds (`spec_key`).
+const CROP_ANGLE: &str = "crop.angle";
+
+/// How far a scrub of the crop angle's value or caption moves it per point, in degrees.
+const ANGLE_SCRUB: f64 = 0.05;
 
 /// The instruction a slider's value gives on hover and to screen readers.
 pub(crate) const VALUE_HINT: &str = "Click to type a value, drag to change it";
@@ -76,6 +84,25 @@ pub(crate) fn slider_short(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled:
     let spoken = crate::i18n::tr(spec.label).to_owned();
     let row = Row { spec, value, enabled, label: Some(short), salt, record: None };
     let shown = field_named(ui, &row, Some(&spoken));
+    if !real(ui) {
+        return SliderOut::default();
+    }
+    summarize(&shown.events, value)
+}
+
+/// [`slider_salted`] with the Kelvin temperature's track on `kelvin` (Settings ▸ Interface ▸ Temp slider scale);
+/// every other control's track is linear whatever it is.
+pub(crate) fn slider_on(
+    ui: &mut Ui,
+    spec: &ControlSpec,
+    value: f64,
+    enabled: bool,
+    label: Option<&str>,
+    salt: egui::Id,
+    kelvin: KelvinScale,
+) -> SliderOut {
+    let row = Row { spec, value, enabled, label, salt, record: None };
+    let shown = field_on(ui, &row, None, kelvin);
     if !real(ui) {
         return SliderOut::default();
     }
@@ -153,6 +180,8 @@ struct RowProps<'a> {
     name: String,
     id: egui::Id,
     scrub_rate: f64,
+    #[memo_props(hash = "a plain enum of the Temp slider scale choices; its Hash tells the scales apart")]
+    kelvin: KelvinScale,
     events: Outbox<'a, EditEvents<f64>>,
 }
 
@@ -170,13 +199,24 @@ thread_local! {
 }
 
 fn field_named(ui: &mut Ui, row: &Row<'_>, spoken: Option<&str>) -> Shown {
+    field_on(ui, row, spoken, KelvinScale::default())
+}
+
+/// [`field_named`] with the Kelvin temperature's track on `kelvin`.
+pub(crate) fn field_on(ui: &mut Ui, row: &Row<'_>, spoken: Option<&str>, kelvin: KelvinScale) -> Shown {
     let spec = row.spec;
     let name = crate::i18n::tr(row.label.unwrap_or(spec.label)).to_owned();
     let id = ui.scope_id().with(("lc-slider", spec.id, row.salt));
-    // A scrub of the value moves it as far as the same drag on the thumb: the range over the track's value span
-    // (as the last pass laid it out; before that, the row's width less its margins and a thumb).
+    // A scrub of the value moves it as far as the same drag on the thumb where the press starts: the track's slope
+    // at the value over the track's value span (as the last pass laid it out; before that, the row's width less its
+    // margins and a thumb). The rate is held while a button is down, so it stays the same for the whole drag: one
+    // that followed the scrubbed value would feed back on itself on a track that is not linear.
     let span = ui.data(|data| data.get_temp::<f32>(id.with("span"))).unwrap_or(ui.available_width() - 46.0 - 14.0).max(1.0);
-    let scrub_rate = (spec.max - spec.min) / f64::from(span);
+    let held = ui.input(|input| input.pointer.any_down()).then(|| ui.data(|data| data.get_temp::<f64>(id.with("scrub-slope")))).flatten();
+    let slope = held.unwrap_or_else(|| track_slope(spec, row.value, kelvin));
+    ui.data_mut(|data| data.insert_temp(id.with("scrub-slope"), slope));
+    // the Straighten value scrubs 0.05° a point, as the angle field of the Crop panel always did
+    let scrub_rate = if spec.id == CROP_ANGLE { ANGLE_SCRUB } else { slope / f64::from(span) };
     let mut sent = Vec::new();
     let props = RowProps {
         spec: *spec,
@@ -186,6 +226,7 @@ fn field_named(ui: &mut Ui, row: &Row<'_>, spoken: Option<&str>) -> Shown {
         name: name.clone(),
         id,
         scrub_rate,
+        kelvin,
         events: Outbox::new(&mut sent),
     };
     // The record stays outside the view: a replay adds the settled row's parts to it, so every pass still names them.
@@ -252,7 +293,7 @@ fn show_row(props: &mut RowProps<'_>, ui: &mut Ui) {
     // Lightroom's keys: a nudge is about 1/200 of the range on the control's steps, Shift five, on the hovered or
     // the focused row; a wheel notch is a nudge too.
     let policy = ScalarKeyPolicy::new(nudge).model_step(spec.step).shift_factor(5.0).trigger(ScalarKeyTrigger::HoveredOrFocused);
-    let (id, enabled, value, scrub_rate) = (props.id, props.enabled, props.value, props.scrub_rate);
+    let (id, enabled, value, scrub_rate, kelvin) = (props.id, props.enabled, props.value, props.scrub_rate, props.kelvin);
     let name = props.name.clone();
     // A vertical wheel edits only a row a press selected; a sideways swipe edits the row under the pointer.
     let out = with_env(
@@ -264,9 +305,18 @@ fn show_row(props: &mut RowProps<'_>, ui: &mut Ui) {
         },
         |ui| {
             egui::Frame::NONE
-                .inner_margin(egui::Margin { left: 24, right: 22, top: 0, bottom: 0 })
+                .inner_margin(super::panel_margin(0.0, 0.0))
                 .show(ui, |ui| {
                     let face = (enabled && ui.is_enabled()).then(|| track_face(&spec.track)).flatten();
+                    let angle = spec.id == CROP_ANGLE;
+                    // the product's whole-value grammar: +12 is absolute, either decimal separator, K or %; an angle may
+                    // also carry its degree sign
+                    let mut codec = NumberCodec::new(Reader::new(), usize::from(spec.decimals))
+                        .parse_with(move |text| super::typed_value(&number_spec, if angle { text.trim().trim_end_matches('°') } else { text }));
+                    if angle {
+                        // a turned angle is written as the readout writes it: a sign, every decimal
+                        codec = codec.fixed().explicit_plus();
+                    }
                     let mut field = SliderField::new(name.clone(), Bind::given(value).reset(spec.default), spec.min..=spec.max)
                         .id(id)
                         .step(spec.step)
@@ -276,16 +326,16 @@ fn show_row(props: &mut RowProps<'_>, ui: &mut Ui) {
                         .scrub_step(scrub_rate)
                         // Shift drags a tenth as far, as Lightroom's sliders do
                         .pointer_modifiers(DragModifiers::new(Some(DragModifier::Shift), None))
-                        // the product's whole-value grammar: +12 is absolute, either decimal separator, K or %
-                        .number_codec(
-                            NumberCodec::new(Reader::new(), usize::from(spec.decimals))
-                                .parse_with(move |text| super::typed_value(&number_spec, text)),
-                        )
-                        .scale(if spec.id == "wb.temp" { SliderScale::custom(kelvin_position, kelvin_value_at) } else { SliderScale::Linear })
+                        .number_codec(codec)
+                        .scale(if spec.id == "wb.temp" { kelvin_scale(kelvin) } else { SliderScale::Linear })
                         .fill(false)
                         .tooltip(crate::i18n::tr(VALUE_HINT).to_owned())
                         .enabled(enabled)
                         .sizing(Sizing::FillWidth);
+                    if angle {
+                        // `+1.40°`: a sign on a turned angle, two decimals always, then the degree sign
+                        field = field.field_decimals(FieldDecimals::Fixed(2)).explicit_plus().unit("°".to_owned());
+                    }
                     if let Some(face) = face {
                         field = field.track_face(face);
                     }
@@ -397,7 +447,10 @@ fn publish(
     // the field has applied its commit or put its text back first, so nothing is lost.
     // (The framework's key stage takes the keys from egui's events; it still says which keys are down.)
     let keyed = key_went_down(ctx, "Enter", egui::Id::unique(("lc-slider-enter-down", spec.id)).with(row.salt))
-        | key_went_down(ctx, "Escape", egui::Id::unique(("lc-slider-escape-down", spec.id)).with(row.salt));
+        | key_went_down(ctx, "Escape", egui::Id::unique(("lc-slider-escape-down", spec.id)).with(row.salt))
+        // An Escape pressed and let go within one input batch (a quick tap, automation) is never among the keys down;
+        // the key stage still says the pass had an Escape that cancelled.
+        | craft::ui::runtime::keys::escape_mods(ctx).is_some();
     // On the opening release's pass the key arrives before the field has the focus: it gives the keyboard back on
     // the next pass, once the focus has landed.
     let pending_key = egui::Id::unique(("lc-slider-blur-pending", spec.id)).with(row.salt);
@@ -483,6 +536,10 @@ fn publish(
         }
         let hit = super::WidgetHit { enabled: if prefix == "sliderValue" { row.enabled && ui.is_enabled() } else { hit.enabled }, ..hit };
         super::register_hit(ctx, format!("{prefix}:{}", spec.id), target, hit);
+        // the Crop panel's angle was a field of its own, `cropAngleField`: the value part answers to that name too
+        if prefix == "sliderValue" && spec.id == CROP_ANGLE {
+            super::register_hit(ctx, "cropAngleField", target, hit);
+        }
         // `sliderField:` is the editor: it is there while a value is being typed, as the old field was
         if prefix == "sliderValue" && focus.is_some_and(|focus| focus.stop.text) && !giving_back {
             super::register_hit(ctx, format!("sliderField:{}", spec.id), target, hit);
@@ -530,13 +587,57 @@ fn hint(ui: &Ui, owner: egui::Id, area: Rect, text: Option<&str>) {
     craft::ui::contract::tooltip::at_pointer(ui, owner, tip.as_ref(), at, pressed);
 }
 
+/// How far the value moves over a whole track at the thumb's pace around `value`: the range on a linear track. On
+/// the Kelvin temperature it is the track's slope there (100 K per 1 % of the track in the even left half, more and
+/// more in the logarithmic right half), not the whole 2000–50000 K range, which made a scrub near daylight about
+/// five times coarser than the thumb.
+fn track_slope(spec: &ControlSpec, value: f64, kelvin: KelvinScale) -> f64 {
+    let at = spec.position_on(value, kelvin);
+    let (low, high) = ((at - 0.01).max(0.0), (at + 0.01).min(1.0));
+    (spec.value_at_on(high, kelvin) - spec.value_at_on(low, kelvin)) / (high - low)
+}
+
+/// The Kelvin temperature's track on `scale` ([`ControlSpec::position_on`]).
+fn kelvin_scale(scale: KelvinScale) -> SliderScale {
+    match scale {
+        KelvinScale::Lightroom => SliderScale::custom(kelvin_position, kelvin_value_at),
+        KelvinScale::Logarithmic => SliderScale::custom(kelvin_log_position, kelvin_log_value_at),
+        KelvinScale::Mired => SliderScale::custom(kelvin_mired_position, kelvin_mired_value_at),
+    }
+}
+
+/// The Kelvin temperature's position on `scale` (the framework's scale functions are plain `fn`s, one pair per scale).
+fn kelvin_position_on(value: f64, scale: KelvinScale) -> f64 {
+    lightcraft_develop::controls::find("wb.temp").map_or(0.0, |spec| spec.position_on(value, scale))
+}
+
+fn kelvin_value_at_on(position: f64, scale: KelvinScale) -> f64 {
+    lightcraft_develop::controls::find("wb.temp").map_or(6500.0, |spec| spec.value_at_on(position, scale))
+}
+
 /// Lightroom's Kelvin track: 2000–7000 K over the left half, logarithmic up to 50000 K ([`ControlSpec::position`]).
 fn kelvin_position(value: f64, _min: f64, _max: f64) -> f64 {
-    lightcraft_develop::controls::find("wb.temp").map_or(0.0, |spec| spec.position(value))
+    kelvin_position_on(value, KelvinScale::Lightroom)
 }
 
 fn kelvin_value_at(position: f64, _min: f64, _max: f64) -> f64 {
-    lightcraft_develop::controls::find("wb.temp").map_or(6500.0, |spec| spec.value_at(position))
+    kelvin_value_at_on(position, KelvinScale::Lightroom)
+}
+
+fn kelvin_log_position(value: f64, _min: f64, _max: f64) -> f64 {
+    kelvin_position_on(value, KelvinScale::Logarithmic)
+}
+
+fn kelvin_log_value_at(position: f64, _min: f64, _max: f64) -> f64 {
+    kelvin_value_at_on(position, KelvinScale::Logarithmic)
+}
+
+fn kelvin_mired_position(value: f64, _min: f64, _max: f64) -> f64 {
+    kelvin_position_on(value, KelvinScale::Mired)
+}
+
+fn kelvin_mired_value_at(position: f64, _min: f64, _max: f64) -> f64 {
+    kelvin_value_at_on(position, KelvinScale::Mired)
 }
 
 /// The colour ramp of a coloured track (temperature, tint, the mixer's bands, gradients), drawn in the real
