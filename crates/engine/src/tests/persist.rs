@@ -41,6 +41,9 @@ impl Flaky {
 }
 
 impl Store for Flaky {
+    fn background_writer(&self) -> Option<Box<dyn Store>> {
+        self.files.background_writer()
+    }
     fn read(&mut self, name: &str) -> std::io::Result<Option<Vec<u8>>> {
         self.files.read(name)
     }
@@ -209,7 +212,7 @@ fn a_missing_preset_cannot_be_read_without_its_condition_by_an_older_build() {
 
 #[test]
 fn jpeg_album_creation_waits_for_the_snapshot_upgrade() {
-    for version in [25, 27] {
+    for version in [25, 27, 28] {
         let store = Flaky { snapshots_only: true, ..Default::default() };
         let empty = lightcraft_catalog::Catalog::new().to_snapshot();
         let snapshot = format!("{{\"format\":\"lightcraft-catalog\",\"version\":{version},\"seq\":0,\"catalog\":{empty}}}\n");
@@ -304,6 +307,50 @@ fn deferred_dng_upgrade_does_not_block_a_rating() {
     assert!(!file.with_extension("dng").exists() && s.unsaved().is_none());
     s.execute("photo.rate", &json!({"ids":[id],"rating":4})).unwrap();
     assert_eq!(open(&store.crash_copy(), false).catalog.photo(id).unwrap().rating, 4);
+}
+
+#[test]
+fn deferred_recipe_upgrade_keeps_imports_and_edits_writable() {
+    use lightcraft_catalog::{Catalog, Op, Photo, Source};
+
+    let mut store = Flaky { snapshots_only: true, ..Default::default() };
+    store.files.background = true;
+    let snapshot = format!("{{\"format\":\"lightcraft-catalog\",\"version\":27,\"seq\":0,\"catalog\":{}}}\n", Catalog::new().to_snapshot());
+    store.files.set("catalog.snap", snapshot.into_bytes());
+    store.set_failing(true);
+    let mut s = open(&store, false);
+    let id = s.catalog.alloc_photo_id();
+    let mut photo = Photo::new(id, Source::File { path: "photo.jpg".into() }, "photo.jpg", "JPEG", 4, 3, "");
+    photo.meta.fuji_recipe_known = true;
+    s.commit("Import", Op::Batch { ops: vec![Op::AddPhoto { photo: Box::new(photo) }] }).unwrap();
+    s.persist().unwrap();
+    let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+    meta.title = "Keep this title".into();
+    meta.fuji_recipe = Some(lightcraft_meta::FujiRecipe {
+        rows: vec![lightcraft_meta::FujiRow { tag: 0x1401, label: "Film simulation".into(), value: "Eterna".into() }],
+    });
+    s.commit("Metadata", Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    s.persist().unwrap();
+    s.execute("photo.rate", &json!({"ids":[id],"rating":4})).unwrap();
+    assert!(s.catalog.photo(id).unwrap().meta.fuji_recipe.is_some());
+
+    let recovered = open(&store.crash_copy(), false);
+    let saved = recovered.catalog.photo(id).unwrap();
+    assert_eq!(saved.rating, 4);
+    assert_eq!(saved.meta.title, "Keep this title");
+    assert!(!saved.meta.fuji_recipe_known && saved.meta.fuji_recipe.is_none());
+
+    // An edit in the tail of the upgrading snapshot must not erase its recipe on replay.
+    store.set_failing(false);
+    let journal = s.library.as_mut().unwrap().journal_mut();
+    journal.snapshot_in_background(&s.catalog).unwrap();
+    assert!(journal.snapshot_running());
+    let mut edited = s.catalog.photo(id).unwrap().meta.clone();
+    edited.title = "During upgrade".into();
+    s.commit("Metadata", Op::SetMeta { id, meta: Box::new(edited.clone()) }).unwrap();
+    s.persist().unwrap();
+    s.library.as_mut().unwrap().journal_mut().wait().unwrap();
+    assert_eq!(open(&store.crash_copy(), false).catalog.photo(id).unwrap().meta, edited);
 }
 
 #[test]

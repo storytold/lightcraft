@@ -235,6 +235,16 @@ impl CheckedDngRedo {
         let updated = Arc::make_mut(proofs);
         for (id, stamp, _, hash) in &self.checked {
             if let Some(proof) = updated.get_mut(id) {
+                if proof.hash != *hash {
+                    if let Some(meta) = ops.iter_mut().find_map(|op| match op {
+                        Op::SetMeta { id: target, meta } if *target == *id => Some(meta),
+                        _ => None,
+                    }) {
+                        cmd::convert::forget_fuji_recipe(meta);
+                    } else if let Some(photo) = session.catalog.photo(*id) {
+                        ops.extend(cmd::convert::forget_fuji_recipe_op(photo));
+                    }
+                }
                 proof.after = *stamp;
                 proof.hash.clone_from(hash);
             }
@@ -1948,6 +1958,11 @@ impl Session {
         })
     }
 
+    /// Whether the next Redo restores paths from Relink or Find Missing without a new probe.
+    pub fn redo_is_relink(&self) -> bool {
+        self.redo.last().is_some_and(|entry| matches!(entry.label.as_str(), cmd::missing::RELINK_LABEL | cmd::missing::FIND_LABEL))
+    }
+
     pub fn redo_step(&mut self) -> Result<String> {
         self.redo_step_with(&rename::RealFs)
     }
@@ -1990,6 +2005,11 @@ impl Session {
 
     fn redo_checked_step(&mut self, fs: &dyn rename::MoveFs) -> Result<String> {
         let mut e = self.redo.pop().ok_or_else(|| EngineError::Other("nothing to redo".into()))?;
+        match e.label.as_str() {
+            cmd::missing::RELINK_LABEL => e.op = cmd::missing::redo_relink(&self.catalog, e.op),
+            cmd::missing::FIND_LABEL => cmd::missing::redo_find(&self.catalog, &mut e.op),
+            _ => {}
+        }
         let album_order = self.album_removal_order(&e.op);
         // Finish the drag with its original Auto Sync selection. A new edit
         // clears redo, so hold this entry out of the stack until it commits.

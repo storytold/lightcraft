@@ -220,6 +220,25 @@ fn hidden_grading_wheels_render_neutral_without_touching_the_photo() {
 }
 
 #[test]
+fn a_measurement_can_leave_out_the_edit_an_overlay_preview_leaves_out() {
+    use lightcraft_pipeline::Overlay;
+    let mut s = crate::Session::with_demo();
+    let id = s.active().unwrap();
+    s.execute("develop.set", &serde_json::json!({"values": {"mixer.orange.hue": 40, "mixer.blue.sat": 30}})).unwrap();
+    let job = s.render_job(id, 64, 64, false, true).unwrap();
+    // an overlay that leaves nothing out, or a band that does not exist, leaves the job as it is
+    assert_eq!(job.clone().without_overlay_edits(Overlay::None).key, job.key);
+    assert_eq!(job.clone().without_overlay_edits(Overlay::MixerBand { band: 8, sat: false }).key, job.key);
+    let orange = job.clone().without_overlay_edits(Overlay::MixerBand { band: 1, sat: false });
+    assert_eq!(orange.settings.mixer.orange, lightcraft_develop::Hsl::default(), "the dragged band's edit is left out");
+    assert_eq!(orange.settings.mixer.blue, job.settings.mixer.blue, "the others stay");
+    assert_ne!(orange.key, job.key, "its own result key");
+    assert!(orange.view_cache.is_none() && orange.cache.is_none(), "never cached as the photo's preview");
+    assert_eq!(orange.request.overlay, Overlay::None, "nothing is drawn");
+    assert_eq!(s.catalog.photo(id).unwrap().develop.mixer.orange.hue, 40.0, "the edit is untouched");
+}
+
+#[test]
 fn decoder_info_survives_render_jobs_cache_and_eviction() {
     let tone = lightcraft_pipeline::tone::CameraTone::new(std::array::from_fn(|i| {
         let x = 0.01 * (i + 1) as f32;

@@ -702,7 +702,7 @@ fn v18_and_v19_can_still_journal_source_facts_during_a_deferred_lens_upgrade() {
 /// next format as well so a newly added field cannot borrow its predecessor's stamp.
 #[test]
 fn deferred_upgrades_only_block_changes_the_snapshot_cannot_replay() {
-    for version in 19..=28 {
+    for version in 19..=29 {
         let (base, _, _) = legacy_parts();
         let id = base.photos().next().unwrap().id;
         let files = MemStore::new();
@@ -724,9 +724,13 @@ fn deferred_upgrades_only_block_changes_the_snapshot_cannot_replay() {
         let mut album = Album::new(catalog.alloc_album_id(), "Without a caption");
         album.smart = Some(Box::new(Filter { missing: Some("caption".into()), ..Default::default() }));
         check(Op::AddAlbum { album }, version >= 21);
+        // A catalog with recipe support can still be too old for a JPEG-only album.
+        let mut meta = catalog.photo(id).unwrap().meta.clone();
+        meta.fuji_recipe_known = true;
+        check(Op::SetMeta { id, meta: Box::new(meta) }, version >= 28);
         let mut jpeg = Album::new(catalog.alloc_album_id(), "JPEG");
         jpeg.smart = Some(Box::new(Filter { jpeg_only: true, ..Default::default() }));
-        check(Op::AddAlbum { album: jpeg }, version >= 28);
+        check(Op::AddAlbum { album: jpeg }, version >= 29);
 
         check(Op::SetRating { id, rating: 4 }, true);
     }
@@ -810,7 +814,8 @@ fn op_variants_are_versioned() {
             Op::SetAlbumPhotoOrder { .. } => 26,
         }
     }
-    /// v28: `Filter.jpeg_only`.
+    /// v29: `Filter.jpeg_only`.
+    /// v28: `Meta.fuji_recipe`, `Meta.fuji_recipe_known` and `Meta.fuji_recipe_recheck`.
     /// v27: `Photo.dng_origin`.
     /// v26: `Album.photo_order`; v25: `Meta.film_stock`, `film_camera` and `film_lens`.
     /// v24: the `Negative` toning controls; v23: `Photo.sidecar_read_profile`; v22: `HistoryStep.start`;
@@ -818,9 +823,51 @@ fn op_variants_are_versioned() {
     /// v20: `EmbeddedVignette.k` attenuation; v19: `Negative.measure_border`;
     /// v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
     /// Earlier fields include the lens lookup stamp (v16), denoiser choice (v15), rank (v14) and Lens Blur (v13).
-    const NEWEST_FIELDS: u32 = 28;
+    const NEWEST_FIELDS: u32 = 29;
     let newest = since(&Op::SetDngOrigin { id: PhotoId(1), origin: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
+}
+
+/// A v27 reader silently drops recipe metadata. Require the new snapshot before writing it, including known absence.
+#[test]
+fn fuji_recipes_wait_for_the_snapshot_upgrade_and_replay() {
+    let (base, _, _) = legacy_parts();
+    let id = base.photos().next().unwrap().id;
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(27, &base, ""));
+    let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, mut catalog, report) = Journal::open(Box::new(blocked)).unwrap();
+    assert!(report.upgraded_from.is_none());
+    let mut meta = catalog.photo(id).unwrap().meta.clone();
+    assert!(!meta.fuji_recipe_known && meta.fuji_recipe.is_none());
+    meta.film_stock = "Portra 400".into();
+    journal.append(&[Op::SetMeta { id, meta: Box::new(meta.clone()) }]).unwrap();
+
+    let recipe = lightcraft_meta::FujiRecipe {
+        rows: vec![lightcraft_meta::FujiRow { tag: 0x1401, label: "Film simulation".into(), value: "Classic Chrome".into() }],
+    };
+    meta.fuji_recipe = Some(recipe);
+    let update = Op::SetMeta { id, meta: Box::new(meta.clone()) };
+    let added_id = catalog.alloc_photo_id();
+    let mut added = Photo::new(added_id, Source::File { path: "/p/new.jpg".into() }, "new.jpg", "JPEG", 4, 3, "2026-01-01");
+    added.meta.fuji_recipe_known = true;
+    let import = Op::Batch { ops: vec![Op::AddPhoto { photo: Box::new(added) }] };
+    let before = files.get(LOG);
+    for op in [&update, &import] {
+        assert!(journal.append(std::slice::from_ref(op)).is_err());
+    }
+    assert_eq!(files.get(LOG), before);
+    drop(journal);
+
+    let (mut journal, _, report) = Journal::open(Box::new(files.clone())).unwrap();
+    assert_eq!((report.upgraded_from, report.replayed), (Some(27), 1));
+    journal.append(&[update, import]).unwrap();
+    drop(journal);
+    let (_, reopened, report) = Journal::open(Box::new(files)).unwrap();
+    assert_eq!((report.upgraded_from, report.replayed), (None, 2));
+    assert_eq!(reopened.photo(id).unwrap().meta, meta);
+    let absent = &reopened.photo(added_id).unwrap().meta;
+    assert!(absent.fuji_recipe_known && absent.fuji_recipe.is_none());
 }
 
 #[test]
@@ -1262,7 +1309,7 @@ fn a_library_on_disk_that_cannot_be_kept_leaves_nothing_lying_about() {
 #[test]
 fn jpeg_smart_albums_wait_for_a_current_snapshot() {
     let (base, _, _) = legacy_parts();
-    for version in [20, 25, 27] {
+    for version in [20, 25, 27, 28] {
         let files = MemStore::new();
         files.set(SNAPSHOT, snap_at(version, &base, ""));
         let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };

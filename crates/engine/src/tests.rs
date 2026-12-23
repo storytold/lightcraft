@@ -36,6 +36,7 @@ mod focus_scan;
 mod folder_metadata;
 mod folders;
 mod forget_local;
+mod fuji;
 mod history_cursor;
 mod hold_view;
 mod ids_params;

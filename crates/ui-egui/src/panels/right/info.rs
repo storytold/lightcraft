@@ -88,6 +88,7 @@ pub(super) fn info(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let margin = egui::Margin::symmetric(space.pad.roomy as i8, space.gap.stack as i8);
     egui::Frame::NONE.inner_margin(margin).show(ui, |ui| {
         camera_card(ui, &p, &body);
+        recipe_card(app, ui, &p, &body);
         ui.add_space(space.gap.item);
         if let Some(why) = &p.preview_only {
             if crate::widgets::preview_only_notice(ui, "info", why) {
@@ -721,6 +722,74 @@ fn meta_field(app: &mut LightcraftApp, ui: &mut egui::Ui, label: &str, key: &str
         let _ = app.run(save.command, save.params);
     }
     ui.add_space(Env::of(ui).tokens.space.gap.section);
+}
+
+/// In-camera Fujifilm film settings. A recipe stored at import is shown as it is. A photo from
+/// before that, which might be one, is read on a worker thread: the read is not part of drawing,
+/// and a Nikon or Canon raw is not opened at all.
+fn recipe_card(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: &Photo, body: &egui::FontId) {
+    let now = ui.input(|i| i.time);
+    let running = app.tasks.is_running(crate::fuji_recipe::TASK);
+    app.recipes.abandon_idle(running, now);
+    let generation = app.session.library_generation();
+    match app.recipes.plan(generation, photo, now) {
+        crate::fuji_recipe::Plan::Hidden => {}
+        // a read is in flight, or a failed one is waiting to be tried again
+        crate::fuji_recipe::Plan::Wait => ui.ctx().request_repaint_after(std::time::Duration::from_secs(1)),
+        crate::fuji_recipe::Plan::Show(view) => draw_recipe(ui, &view, body),
+        crate::fuji_recipe::Plan::Start(key) => begin_recipe_read(app, key, now),
+    }
+}
+
+fn begin_recipe_read(app: &mut LightcraftApp, key: crate::fuji_recipe::RecipeKey, now: f64) {
+    if !app.recipes.reserve(&key) {
+        return;
+    }
+    let path = key.path.clone();
+    let reader = app.session.media.file_bytes.clone();
+    let tracked = key.clone();
+    match crate::tasks::spawn(
+        app,
+        crate::fuji_recipe::TASK,
+        None,
+        move || crate::fuji_recipe::read_path(reader, &path),
+        move |app, ctx, result| {
+            let now = ctx.input(|i| i.time);
+            let library = app.session.library_generation();
+            if let Some(next) = app.recipes.finish(&tracked, result, library, now) {
+                begin_recipe_read(app, next, now);
+            }
+        },
+    ) {
+        Ok(()) => {}
+        Err(_) => app.recipes.fail_reserve(&key, now),
+    }
+}
+
+fn draw_recipe(ui: &mut egui::Ui, view: &crate::fuji_recipe::RecipeView, body: &egui::FontId) {
+    if view.lines.is_empty() {
+        return;
+    }
+    let t = Tokens::get(ui.ctx());
+    let space = &Env::of(ui).tokens.space;
+    ui.add_space(space.gap.item);
+    egui::Frame::NONE.fill(t.canvas).corner_radius(space.gap.inline).inner_margin(space.pad.regular).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(egui::RichText::new(crate::i18n::tr("Film recipe")).font(body.clone()).color(t.text_label));
+        ui.add_space(space.gap.row);
+        egui::Grid::new("info-fuji-recipe").num_columns(2).spacing([space.gap.inline, space.gap.row]).show(ui, |ui| {
+            for (label, value) in &view.lines {
+                ui.label(egui::RichText::new(crate::i18n::tr(label)).font(body.clone()).color(t.text_label));
+                ui.label(egui::RichText::new(crate::i18n::tr(value)).font(body.clone()).color(t.text));
+                ui.end_row();
+            }
+        });
+        ui.add_space(space.gap.item);
+        // the card is filled with the canvas colour: outlined, or the button reads as bare text in Paper
+        if crate::widgets::text_button_outlined(ui, "copyRecipe", crate::i18n::tr("Copy recipe"), false).clicked() {
+            ui.ctx().copy_text(view.text.clone());
+        }
+    });
 }
 
 #[cfg(test)]

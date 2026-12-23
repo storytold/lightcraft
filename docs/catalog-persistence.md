@@ -57,7 +57,7 @@ still takes as long as the snapshot is large (1.5 s on a worker thread at 100,00
 ## Going back to an older version
 
 **Before upgrading**, close LightCraft and back up the library, including `prefs.json` if present.
-That file holds filter presets separately from the catalog. A reader before format 28 can silently drop a
+That file holds filter presets separately from the catalog. A reader before format 29 can silently drop a
 JPEG-only condition. A reader before format 21 can drop a missing-metadata condition. Saving preferences
 in that version can erase the condition even if you later restore the newer catalog.
 
