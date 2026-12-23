@@ -635,7 +635,7 @@ mod tests {
         assert_eq!(warnings_note(&json!(["a.jpg.prev: kept"])), " · a.jpg.prev: kept");
         assert_eq!(warnings_note(&json!(["a", "b", "c"])), " · a (and 2 more)");
         let print = json!({"folder": "/out", "files": [], "pages": 2, "photos": 3, "bytes": 1, "warnings": ["a", "b"], "print": true});
-        assert_eq!(export_summary(&[print], None, 3, false), "Printed to JPEG files: 3 photos, 2 pages · a (and 1 more)");
+        assert_eq!(export_summary(&[print], None, 3, false, None), "Printed to JPEG files: 3 photos, 2 pages · a (and 1 more)");
     }
 
     /// `{album}` in the subfolder with no album shown: the Export dialog's background export, Export with Previous and
