@@ -190,8 +190,7 @@ RGB space.
 - Before any photo is decoded (only the header of a photo the catalog has no size for is read first) a merge is
   refused only when its decode and merges don't fit; the stitch, which knows the canvas, checks the panorama's floor.
   A panorama whose photos' decode and merges fit at full size is decoded at full size, whatever its floor: smaller
-  frames make a smaller canvas, and when overlap puts the canvas under 40 MP its floor is the canvas's own size, which
-  any smaller frames fall under, so at full size the stitch decides as it did before merges were planned. (Such a
+  frames make a smaller canvas, so at full size the stitch decides as it did before merges were planned. (Such a
   panorama isn't made from smaller frames to leave room for a larger one.) Photos whose decode and merges don't fit
   at full size are decoded smaller, never under 1024 px on the long side (the preview's frames), and while the stitch
   still reaches its floor as the plan estimates it, from the sum of the photos' own pixels (not the smaller frames'),
@@ -199,7 +198,9 @@ RGB space.
   decode and merges fit. The estimate decides how small the frames are made, never a refusal. Frames made smaller for
   it keep at least twice the floor's pixels (a panorama is taken to keep half its frames' pixels, their overlap aside;
   for an HDR panorama, in whichever bracket makes the fewest), and a panorama of smaller frames that still comes out
-  under its floor (the overlap is known only after the stitch) is refused then, when the memory is known; on a
+  under its floor (the overlap is known only after the stitch) is refused then, when the memory is known (a floor that
+  is the panorama's own size, under 40 MP, is held to that size over how much smaller its frames are, so such a
+  panorama isn't refused for the pixels they lack); on a
   guessed memory it is kept, below its floor. They are decoded as large as fits and still leaves the panorama as large
   as memory allows (frames above about 1/25 of the memory in pixels leave less room for projecting it): the result
   says `limit: "memory"` (or `"asked"`, when a smaller `maxMegapixels` holds it below what memory allows), and

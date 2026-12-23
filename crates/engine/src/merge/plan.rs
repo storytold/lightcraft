@@ -299,9 +299,9 @@ fn what(kind: &MergeKind, preview: bool) -> &'static str {
 /// merges, naming the memory needed and allowed.
 ///
 /// Photos that decode at full size aren't made smaller for a larger panorama: smaller frames make
-/// a smaller canvas, and when overlap puts the real canvas under 40 MP its floor is the canvas's own
-/// size, which any smaller frames fall under ([`super::reaches_floor`]); at full size the stitch
-/// decides as it did before merges were planned.
+/// a smaller canvas, and the stitch decides as it did before merges were planned. (A panorama of
+/// smaller frames whose own size is under 40 MP isn't refused for the pixels the frames lack:
+/// [`super::reaches_floor`] holds it to its size over how much smaller they are.)
 pub(crate) fn plan_memory(kind: &MergeKind, sizes: &[PhotoSize], room: f64) -> Result<Option<usize>, String> {
     let peak_fits = |edge: Option<usize>| need(kind, sizes, edge).0 <= room;
     if peak_fits(None) {
@@ -348,7 +348,8 @@ pub(crate) fn plan_memory(kind: &MergeKind, sizes: &[PhotoSize], room: f64) -> R
     };
     // when the estimated floor fits at no edge, the panorama can be made only when overlap makes
     // its canvas, and its floor, smaller, and that floor is then the canvas's own size, which
-    // smaller frames would fall under: the largest edge whose decode and merges fit
+    // the stitch holds smaller frames to as far as they shrank it: the largest edge whose decode
+    // and merges fit
     let keeps_floor = least < long && fits(least);
     let good = |edge: usize| if keeps_floor { fits(edge) && full(edge) } else { peak_fits(Some(edge)) };
     let (mut lo, mut hi) = (if keeps_floor { least } else { small }, long);
