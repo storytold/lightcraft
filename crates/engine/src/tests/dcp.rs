@@ -926,6 +926,7 @@ fn an_import_look_with_another_camera_profile_does_not_use_the_settings_read() {
 /// a new offset leaves every other stored preview valid (an online-only original can't redraw its own).
 #[test]
 fn an_exposure_offset_keys_only_its_cameras_renders_without_a_profile_curve() {
+    use lightcraft_develop::{DevelopSettings, Process};
     use lightcraft_raw::profile::ToneCurve;
     let mut s = Session::with_demo();
     let mut curved = swapping_profile("Curved");
@@ -934,16 +935,22 @@ fn an_exposure_offset_keys_only_its_cameras_renders_without_a_profile_curve() {
         s.media.camera_profiles.insert(id.into(), crate::media::LoadedCameraProfile { profile: std::sync::Arc::new(profile), fingerprint: 7 });
     }
     let mut p = s.catalog.photos().next().unwrap().clone();
-    let mut salt = |make: &str, camera: &str, id: &str| {
+    let mut salt = |make: &str, camera: &str, id: &str, process: Process| {
         let photo = std::sync::Arc::make_mut(&mut p);
         (photo.meta.make, photo.meta.camera) = (make.into(), camera.into());
-        s.media.camera_profile_salt(&p, id)
+        let mut settings = DevelopSettings { process: process.version(), ..Default::default() };
+        settings.profile.id = id.into();
+        s.media.render_profile_salt(&p, &settings)
     };
-    let other = salt("SONY", "SONY ILCE-7M4", "dcp:plain");
+    let latest = Process::LATEST;
+    let other = salt("SONY", "SONY ILCE-7M4", "dcp:plain", latest);
     assert_eq!(other, 7, "a camera without an offset keeps its key");
-    assert_ne!(salt("SONY", "SONY ILCE-7CR", "dcp:plain"), other);
+    assert_ne!(salt("SONY", "SONY ILCE-7CR", "dcp:plain", latest), other);
     // (a photo added before the catalog kept the maker)
-    assert_ne!(salt("", "SONY ILCE-7CR", "dcp:plain"), other);
-    assert_eq!(salt("SONY", "SONY ILCE-7CR", "dcp:curved"), other, "a profile with its own curve has no offset");
-    assert_eq!(salt("SONY", "SONY ILCE-7CR", ""), 0);
+    assert_ne!(salt("", "SONY ILCE-7CR", "dcp:plain", Process::V18), other);
+    assert_eq!(salt("SONY", "SONY ILCE-7CR", "dcp:plain", Process::V17), other, "no default curve before V18");
+    assert_eq!(salt("SONY", "SONY ILCE-7CR", "dcp:curved", latest), other, "a profile with its own curve has no offset");
+    assert_eq!(salt("Panasonic", "Panasonic DC-S9", "dcp:plain", latest), other, "stored renders have this offset already");
+    assert_eq!(salt("", "", "dcp:plain", latest), other, "a camera that isn't recorded");
+    assert_eq!(salt("SONY", "SONY ILCE-7CR", "", latest), 0);
 }

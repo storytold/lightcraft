@@ -20,7 +20,7 @@ use lightcraft_develop::{DevelopSettings, Process};
 /// of the curve that leaves the camera's unedited photos no brighter or darker on average than the reference renders
 /// they were measured against. Each offset's photos, days and before/after error are in `docs/default-tone.md`, "The
 /// exposure offset"; the measurements stay outside the repository and only the fitted offsets are kept, as for the
-/// other V18 stages.
+/// other V18 stages. New cameras go at the end ([`SHIPPED_EV`]).
 const CAMERA_EV: [(&str, &str, f32); 5] = [
     ("Panasonic", "DC-S9", -0.10),
     ("Panasonic", "DC-S5", -0.04),
@@ -29,15 +29,22 @@ const CAMERA_EV: [(&str, &str, f32); 5] = [
     ("Sony", "ILCE-7CR", 0.35),
 ];
 
+/// How many of [`CAMERA_EV`], from the first, shipped with process V18.
+const SHIPPED_EV: usize = 4;
+
 /// The measured exposure offset of a camera in stops, 0 for a camera not measured.
 pub fn camera_ev(make: &str, model: &str) -> f32 {
     CAMERA_EV.iter().find(|(m, n, _)| make.trim().eq_ignore_ascii_case(m) && model.trim().eq_ignore_ascii_case(n)).map_or(0.0, |c| c.2)
 }
 
-/// [`camera_ev`] by the camera as the catalog has it (maker and model in one text), for cache keys. A camera that isn't
-/// recorded may be any of them, so it gets an offset too.
-pub fn catalog_camera_ev(camera: PhotoCamera<'_>) -> f32 {
-    CAMERA_EV.iter().find(|(make, model, _)| camera_matches(&format!("{make} {model}"), camera)).map_or(0.0, |c| c.2)
+/// The offset of a camera as the catalog has it (maker and model in one text) if it was added after the curve shipped,
+/// for the cache keys of renders on the curve. 0 for the offsets the curve shipped with, as renders stored since then
+/// have them, for a camera not measured, and for one that isn't recorded.
+pub fn added_ev(camera: PhotoCamera<'_>) -> f32 {
+    if camera.camera.trim().is_empty() {
+        return 0.0;
+    }
+    CAMERA_EV.iter().skip(SHIPPED_EV).find(|(make, model, _)| camera_matches(&format!("{make} {model}"), camera)).map_or(0.0, |c| c.2)
 }
 
 /// The default curve of `info` under `s`: from process V18, for a raw whose profile has no tone curve.
