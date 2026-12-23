@@ -686,7 +686,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         }
                     };
                     // a fresh start renders with the current process (a section or slider reset doesn't change it)
-                    s.develop_op(id, DevelopSettings { process: ProcessVersion::LATEST, ..fresh }, "Reset")
+                    s.develop_op_supplied(id, DevelopSettings { process: ProcessVersion::LATEST, ..fresh }, "Reset", crate::Supplied::ALL)
                 })
                 .collect();
             // (an import look brings its own white balance, Auto numbers worked out on this photo: they are kept as they are)

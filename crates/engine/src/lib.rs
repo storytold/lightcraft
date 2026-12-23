@@ -2321,10 +2321,10 @@ impl Session {
             return self.apply_silent(Op::SetDevelop { id, settings, label: label.into(), edited: Some(now) });
         }
         let own_auto = self.own_auto_wb(id, &requested, label);
-        // settings that bring their own white balance are whole ones (a version restore)
+        // settings that bring their own white balance are whole ones (a version restore, Copy Before to After)
         let supplied = if auto_wb == AutoWb::Keep { Supplied::ALL } else { Supplied::default() };
         let mut ops = vec![self.develop_op_supplied(id, (*settings).clone(), label, supplied).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?];
-        ops.extend(self.auto_sync_ops(id, &requested, label, &own_auto));
+        ops.extend(self.auto_sync_ops(id, &requested, label, &own_auto, supplied));
         let op = if ops.len() == 1 { ops.remove(0) } else { Op::Batch { ops } };
         match auto_wb {
             AutoWb::Refresh => self.commit(label, op),
@@ -2551,7 +2551,9 @@ impl Session {
     /// White balance goes on each photo as the active photo's mode or value on the photo's own
     /// scale ([`sync_same`]): As Shot its own camera white, Auto its own (`own_auto`, worked out on
     /// its pixels), a Temp or Tint the same number, only the slider that moved.
-    fn auto_sync_ops(&self, id: PhotoId, new: &DevelopSettings, label: &str, own_auto: &HashMap<PhotoId, (f64, f64)>) -> Vec<Op> {
+    ///
+    /// `supplied` is what the edit supplied to the active photo ([`Session::develop_op_supplied`]).
+    fn auto_sync_ops(&self, id: PhotoId, new: &DevelopSettings, label: &str, own_auto: &HashMap<PhotoId, (f64, f64)>, supplied: Supplied) -> Vec<Op> {
         if !self.auto_sync_applies(id, label) {
             return Vec::new();
         }
@@ -2579,8 +2581,9 @@ impl Session {
                 }
                 let synced = self.fit_constrained_crop(x, synced);
                 // (the delta's masks are the active photo's before they turned with it: here too, the ones the photo
-                // already has turn)
-                let supplied = Supplied { masks: false, ..Supplied::of_partial(&delta) };
+                // already has turn, unless the edit supplied them all and none turned)
+                let named = Supplied::of_partial(&delta);
+                let supplied = Supplied { masks: named.masks && supplied.masks, ..named };
                 (synced != *d).then(|| self.develop_op_supplied(x, synced, label, supplied)).flatten()
             })
             .collect()
