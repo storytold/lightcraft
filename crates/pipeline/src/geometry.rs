@@ -21,6 +21,9 @@ pub struct Frame {
     /// Source (EXIF-oriented) dimensions in pixels.
     pub src_w: usize,
     pub src_h: usize,
+    /// Dimensions `(w, h)` (px) of the original uncropped photo when the source buffer is a
+    /// smaller preview copy ([`crate::SourceInfo::native_size`]); `None` when the source buffer is the original.
+    pub native_size: Option<(usize, usize)>,
     /// User orientation (Rotate Left/Right, Flip) on top of the source.
     pub orient: Orientation,
     /// Oriented dimensions.
@@ -37,9 +40,14 @@ pub struct Frame {
     /// `lightcraft_develop::Mask::on_photo`); otherwise they are normalized coordinates of this
     /// frame's transformed image, like spots and the crop.
     pub masks_on_photo: bool,
+    /// Brush Flow is coverage per brush radius travelled (process V15, [`crate::masks::flow_per_radius`]),
+    /// not per dab.
+    pub brush_flow_per_radius: bool,
     /// Filter of the area downscale ahead of the bilinear resample ([`Frame::sample`]); see
     /// [`crate::Downscale`].
     pub downscale: Filter,
+    /// A brush stroke's edge is feathered as one dab's is (process V16, [`crate::masks::stroke_feather`]).
+    pub brush_stroke_feather: bool,
 }
 
 /// Where a windowed [`Frame`]'s pixels sit in the full output: its offset and the full output's
@@ -75,6 +83,7 @@ impl Frame {
         let mut f = Frame {
             src_w,
             src_h,
+            native_size: None,
             orient,
             ow,
             oh,
@@ -85,7 +94,9 @@ impl Frame {
             warp: (!warp.is_identity()).then_some(warp),
             view: None,
             masks_on_photo: false,
+            brush_flow_per_radius: crate::masks::flow_per_radius(s),
             downscale: Filter::Mitchell,
+            brush_stroke_feather: crate::masks::stroke_feather(s),
         };
         if apply_crop {
             f.constrain_to_image(s.geometry.constrain_crop);
@@ -172,6 +183,16 @@ impl Frame {
         let w = self.warp.get_or_insert_with(|| Warp::identity(self.ow, self.oh));
         w.ca[0] += ca[0];
         w.ca[2] += ca[1];
+    }
+
+    /// Constrain a trial crop when the final pixels are not available to
+    /// measure lateral CA. The outermost possible red and blue samples
+    /// protect both edges, since the scale is applied about the image centre.
+    /// `smallest_edge` is the long edge of the smallest source level that
+    /// can supply the estimate. The crop stays in native coordinates.
+    pub fn constrain_for_unmeasured_ca(&mut self, with_persp: bool, smallest_edge: usize) {
+        self.add_lateral_ca([crate::optics::lateral_ca_bound(self.src_w, self.src_h, smallest_edge); 2]);
+        self.constrain_to_image(with_persp);
     }
 
     /// Map a point of the transformed image (normalized) to the lens-corrected, pre-perspective image (normalized).

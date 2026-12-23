@@ -7,14 +7,18 @@
 
 mod assets;
 mod bench;
+mod ci_affected;
 mod ci_lock;
+mod ci_prebuilt;
 mod ci_quick;
 mod ci_report;
 mod ico;
 mod layers;
 mod parity;
 mod roots;
+mod shard;
 mod stats;
+mod test;
 mod version;
 mod web;
 
@@ -63,6 +67,41 @@ commands:
                   break: clippy, the changed packages' tests, and heif / parity / wasm when they apply.
                   One ci runs at a time per machine; others wait (LIGHTCRAFT_CI_SLOTS=N for N at once,
                   LIGHTCRAFT_CI_LOCK=off to skip the lock)
+  ci --lint       the gate's lint leg: skips the workspace tests and doctests but keeps the feature-enabled
+                  HEIF tests (fmt, clippy, heif, parity, layers, assets, roots, wasm)
+  ci --shard K/N [-p PKG]...
+                  the gate's test shard K of N: the test modules xtask/shard-map.json gives shard K (shard N
+                  runs every module it doesn't list); shard 1 also runs the doctests, the GPU probe and the
+                  translation gaps report. Prints how many tests each binary lists (includes ignored tests).
+                  -p limits the shard to the named packages (shard 1's workspace-wide extras are then skipped)
+  ci --build-tests DIR --target TRIPLE -p PKG...
+                  build test targets for TRIPLE in a CI slot. Collects test and package executables in
+                  DIR/bin/ and their list in DIR/tests.json for `ci --shard --prebuilt`.
+                  DIR must have neither bin/ nor tests.json
+  ci --shard K/N --prebuilt DIR -p PKG... [--affected [--base REF]]
+                  the same shard, run from the test binaries in DIR (made by --build-tests) instead of building:
+                  no cargo build; the tests get NEXTEST_BIN_EXE_<name> for the binaries in DIR; -p is required and limits the shard to those packages of DIR. Outside
+                  cargo, set CARGO_MANIFEST_DIR to the xtask directory (xtask finds the workspace from it);
+                  .cargo/config.toml's [env] entries are given to the tests unless already set
+  ci --shard K/N --affected [--base REF] [-p PKG]...
+                  the same shard for a pull request: builds as above but runs only the tests of the packages
+                  the changes since the merge base with REF (default origin/main) can affect (the changed
+                  packages and everything that depends on them; with -p, only those of them in -p).
+                  A change to xtask/, a Cargo.toml, .github/workflows/, .cargo/ or the toolchain keeps the
+                  full shard; no affected package prints that nothing ran and succeeds
+  shard-map [--shards N] [--fresh] | --check
+                  time test module paths (RUST_TEST_THREADS=2; target/shard-times.json caches unchanged binaries;
+                  --fresh retimes everything), split oversized modules, and write xtask/shard-map.json,
+                  balanced over N shards (default: the map's count); --check: every test runs in some shard
+  test [-p PKG]... [--keep-going] [--doc] [-- ARGS]
+                  the workspace's tests (or PKG's) with ci's caps (build jobs by free RAM, at most 4 test
+                  threads, line-table debuginfo; a CARGO_BUILD_JOBS or RUST_TEST_THREADS you set wins)
+                  in ci's machine-wide slot, instead of `cargo test`:
+                  builds every test target once, then runs each test binary with ARGS (a filter,
+                  --exact, --skip, --nocapture); stops at the first failing binary unless --keep-going
+                  (alias --no-fail-fast), which runs them all and names each that failed; --doc runs the
+                  doctests after them. LIGHTCRAFT_NEXTEST=1 runs the tests under cargo nextest
+                  (--test-threads N and --nocapture become its options; ARGS are its filters)
   corpus [--download]
                   show where test corpora live; --download fetches PngSuite and CC0 raw samples (raw.pixls.us) into corpus/ and checks their sha256
   stats [--exact] count tests and lines per crate (--exact: ask the test harness via `-- --list`)
@@ -86,7 +125,10 @@ fn main() -> ExitCode {
         Some("parity") => parity::run(&root(), rest.contains(&"--write")),
         Some("wasm") => cmd_wasm(),
         Some("web") => web::run(&rest),
+        Some("ci") if rest.contains(&"--build-tests") => ci_prebuilt::cmd_build_tests(&root(), &rest),
         Some("ci") => cmd_ci(&rest),
+        Some("shard-map") => shard::cmd_shard_map(&rest),
+        Some("test") => test::run(&rest),
         Some("corpus") => cmd_corpus(rest.contains(&"--download")),
         Some("stats") => stats::run(&root(), rest.contains(&"--exact")),
         Some("raw-frame") => cmd_raw_frame(&rest),
@@ -139,36 +181,79 @@ fn workspace_root(runtime_manifest_dir: Option<PathBuf>, compile_time_manifest_d
 pub fn cargo() -> Command {
     let mut c = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
     c.current_dir(root());
-    // Full Windows debuginfo plus one linker per CPU can exhaust RAM before any
-    // tests run. Scope these overridable defaults to CI, including parity/WASM
-    // subprocesses, without changing ordinary developer builds or GPU coverage.
-    if std::env::args().nth(1).as_deref() == Some("ci") {
-        static JOBS: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
-        let (build, threads) = JOBS.get_or_init(|| {
-            let ram_mb = available_ram_mb().or_else(|| total_ram_gb().map(|gb| gb.saturating_mul(1024) / 2));
-            let jobs = ci_jobs(ram_mb, std::thread::available_parallelism().map_or(4, |n| n.get()));
-            // More test threads barely shorten CI (a few heavy tests dominate) but make the
-            // wall-clock frame-budget tests flaky on a loaded machine.
-            (jobs.to_string(), jobs.min(4).to_string())
-        });
-        for (key, value) in [
-            ("CARGO_PROFILE_DEV_DEBUG", "line-tables-only"),
-            ("CARGO_BUILD_JOBS", build.as_str()),
-            ("RUST_TEST_THREADS", threads.as_str()),
-            ("NEXTEST_TEST_THREADS", threads.as_str()),
-        ] {
-            if std::env::var_os(key).is_none() {
-                c.env(key, value);
-            }
-        }
-    }
+    apply_ci_caps(&mut c);
     c
+}
+
+/// Whether this run gives the cargo and test processes it starts CI's resource caps
+/// ([`apply_ci_caps`]). Off until a subcommand opts in with [`use_ci_caps`].
+static CI_CAPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Opt this run into CI's resource caps: the subcommands that build and run the test suite (`ci`,
+/// `test`) call it once they hold the CI slot, so every cargo and test binary they start, including
+/// parity and WASM subprocesses, gets them. Ordinary developer builds keep their own settings.
+///
+/// It takes the slot so it can't run before the slot is held: the first capped command takes the
+/// RAM snapshot behind [`ci_caps`], and a snapshot taken while another run still holds the slot
+/// counts that run's memory as used, shrinking this run's jobs and threads for its whole length.
+fn use_ci_caps(_slot: &Option<ci_lock::Held>) {
+    CI_CAPS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The environment defaults of a capped run, worked out once: line-table debuginfo, build jobs by
+/// available RAM ([`ci_jobs`]) and test threads at most 4.
+fn ci_caps() -> &'static [(&'static str, String); 4] {
+    static CAPS: std::sync::OnceLock<[(&'static str, String); 4]> = std::sync::OnceLock::new();
+    CAPS.get_or_init(|| {
+        let ram_mb = available_ram_mb().or_else(|| total_ram_gb().map(|gb| gb.saturating_mul(1024) / 2));
+        let jobs = ci_jobs(ram_mb, std::thread::available_parallelism().map_or(4, |n| n.get()));
+        // More test threads barely shorten CI (a few heavy tests dominate) but make the
+        // wall-clock frame-budget tests flaky on a loaded machine.
+        let threads = jobs.min(4).to_string();
+        [
+            ("CARGO_PROFILE_DEV_DEBUG", "line-tables-only".to_owned()),
+            ("CARGO_BUILD_JOBS", jobs.to_string()),
+            ("RUST_TEST_THREADS", threads.clone()),
+            ("NEXTEST_TEST_THREADS", threads),
+        ]
+    })
+}
+
+/// The caps `c` gets: each of `caps` the environment doesn't set itself (`is_set`), so an explicit
+/// setting always wins.
+fn caps_to_set<'a>(caps: &'a [(&'static str, String)], is_set: impl Fn(&str) -> bool) -> Vec<(&'static str, &'a str)> {
+    caps.iter().filter(|(key, _)| !is_set(key)).map(|(key, value)| (*key, value.as_str())).collect()
+}
+
+/// Give `c` CI's resource caps when this run opted in ([`use_ci_caps`]). Full Windows debuginfo
+/// plus one linker per CPU can exhaust RAM before any tests run, and one test thread per CPU
+/// can exhaust it while they run (#3057).
+fn apply_ci_caps(c: &mut Command) {
+    if CI_CAPS.load(std::sync::atomic::Ordering::Relaxed) {
+        c.envs(caps_to_set(ci_caps(), |key| std::env::var_os(key).is_some()));
+    }
 }
 
 pub fn run(mut cmd: Command, what: &str) -> Result<(), String> {
     eprintln!("$ {what}");
     let status = cmd.status().map_err(|e| format!("{what}: failed to spawn: {e}"))?;
     if status.success() { Ok(()) } else { Err(format!("{what}: exited with {status}")) }
+}
+
+fn file_sha256(path: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let mut hash = Sha256::new();
+    let mut buf = vec![0u8; 1 << 16];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| format!("read {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hash.update(buf.get(..n).unwrap_or(&[]));
+    }
+    Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 pub fn metadata() -> Result<serde_json::Value, String> {
