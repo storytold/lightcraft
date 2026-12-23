@@ -54,15 +54,25 @@ pub fn find_bindable(id: &str) -> Option<&'static Bindable> {
 }
 
 /// The shortcut `id` has now: the user's choice (`""` = none), else the declared one. An entry
-/// that doesn't parse (a hand-edited `ui.json`, a modifier-only key saved by an older build) is
-/// ignored. The declared shortcut yields to a saved entry that gives its key to another known
-/// command other than its contextual partner.
+/// that doesn't parse (a hand-edited `ui.json`, a modifier-only key saved by an older build) or
+/// that gives a [`RESERVED`] key to a command that doesn't declare it is ignored. The declared
+/// shortcut yields to a saved entry that gives its key to another known command other than its
+/// contextual partner.
 pub fn binding<'a>(keymap: &'a Keymap, id: &str, default: Option<&'a str>) -> Option<&'a str> {
     match keymap.get(id) {
         Some(sc) if sc.is_empty() => None,
-        Some(sc) if parse(sc).is_some() => Some(sc.as_str()),
+        Some(sc) if saved_key(sc, default).is_some() => Some(sc.as_str()),
         _ => default.filter(|sc| !assigned_elsewhere(keymap, id, sc)),
     }
+}
+
+/// The key of a saved entry `sc` for a command whose declared shortcut is `default`, or `None` when it
+/// doesn't parse or takes a [`RESERVED`] key (Quit's, Settings'), which only the command that
+/// declares it keeps.
+fn saved_key(sc: &str, default: Option<&str>) -> Option<(Modifiers, Key)> {
+    let key = parse(sc)?;
+    let reserved = RESERVED.iter().filter_map(|r| parse(r)).any(|r| same_key(r, key));
+    (!reserved || default.and_then(parse).is_some_and(|d| same_key(d, key))).then_some(key)
 }
 
 /// Whether the keymap gives the key `sc` to a known command other than `id` and its contextual
@@ -74,9 +84,9 @@ fn assigned_elsewhere(keymap: &Keymap, id: &str, sc: &str) -> bool {
 }
 
 /// The keys the keymap gives to known commands, with each command's id. Entries for commands this
-/// build doesn't know and entries that don't parse are ignored.
+/// build doesn't know, entries that don't parse and entries that take a reserved key are ignored.
 pub(crate) fn saved_keys(keymap: &Keymap) -> impl Iterator<Item = (&str, (Modifiers, Key))> {
-    keymap.iter().filter(|(id, _)| find_bindable(id).is_some()).filter_map(|(id, sc)| Some((id.as_str(), parse(sc)?)))
+    keymap.iter().filter_map(|(id, sc)| Some((id.as_str(), saved_key(sc, find_bindable(id)?.default)?)))
 }
 
 /// The effective shortcut of command `id` (`None` for unknown commands).

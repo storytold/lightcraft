@@ -798,6 +798,31 @@ fn control_spellings_of_the_reserved_keys_are_refused_where_control_is_cmd() {
     });
 }
 
+/// A keymap saved before the reserved keys were refused (or edited by hand) can hold Ctrl+Q or Ctrl+, for another
+/// command: where Control is Cmd it is ignored, so Quit and Settings keep their keys and the other command its own.
+/// Where Control is its own key it is no reserved key and stays.
+#[test]
+fn saved_entries_on_the_reserved_keys_are_ignored_where_control_is_cmd() {
+    on_os(false, || {
+        for (id, key, owner) in
+            [("view.survey", "Ctrl+Q", "app.quit"), ("view.survey", "Ctrl+,", "app.settings"), ("view.survey", "Cmd+Q", "app.quit")]
+        {
+            let keymap: Keymap = [(id.to_string(), key.to_string())].into();
+            assert_eq!(shortcut_of(&keymap, owner), find_bindable(owner).unwrap().default, "{key}");
+            assert_eq!(shortcut_of(&keymap, id), find_bindable(id).unwrap().default, "{key}");
+            assert!(saved_keys(&keymap).next().is_none(), "{key}");
+        }
+        // the owner's own entry for its key stays
+        let own: Keymap = [("app.quit".to_string(), "Ctrl+Q".to_string())].into();
+        assert_eq!(shortcut_of(&own, "app.quit"), Some("Ctrl+Q"));
+    });
+    on_os(true, || {
+        let keymap: Keymap = [("view.survey".to_string(), "Ctrl+Q".to_string())].into();
+        assert_eq!(shortcut_of(&keymap, "view.survey"), Some("Ctrl+Q"));
+        assert_eq!(shortcut_of(&keymap, "app.quit"), Some("Cmd+Q"));
+    });
+}
+
 /// No key fires two different actions (a UI command may shadow the engine command it wraps).
 #[test]
 fn no_conflicting_bindings() {
