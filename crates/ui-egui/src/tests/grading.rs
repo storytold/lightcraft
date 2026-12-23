@@ -536,6 +536,83 @@ fn wheel_rim_is_fully_saturated_and_the_centre_neutral() {
     assert!(hi - lo <= 40 && lo >= 100, "centre is not a neutral grey: {p:?}");
 }
 
+// ------------------------------------------------------------------ the hue handle (issue #6523)
+
+/// Drag the midtones hue handle from where it is to `turn` degrees further round the wheel,
+/// holding `mods`; the new hue and saturation, and how many undo steps it took.
+fn drag_hue_handle(h: &mut Headless, turn: f32, mods: &[&str]) -> ((f64, f64), usize) {
+    let c = widget(h, "wheel:midtones").unwrap().center();
+    let v = widget(h, "wheelHue:midtones").unwrap().center() - c;
+    let (sin, cos) = turn.to_radians().sin_cos();
+    // counter-clockwise on screen (y points down), as hue runs
+    let to = egui::vec2(v.x * cos + v.y * sin, v.y * cos - v.x * sin);
+    let mut req = json!({"id": "wheelHue:midtones", "dx": to.x - v.x, "dy": to.y - v.y, "steps": 12});
+    for m in mods {
+        req[*m] = json!(true);
+    }
+    let undo = h.app.session.undo.len();
+    let r = h.request("ui.dragWidget", req, T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+    (wheel_value(h, "midtones"), h.app.session.undo.len() - undo)
+}
+
+/// The signed shortest turn from hue `a` to hue `b`, in degrees.
+fn hue_turn(a: f64, b: f64) -> f64 {
+    (b - a + 180.0).rem_euclid(360.0) - 180.0
+}
+
+#[test]
+fn the_hue_handle_changes_the_hue_and_leaves_the_saturation_alone() {
+    let mut h = demo();
+    // the last two cross 0°/360°, one each way
+    for (hue, turn) in [(100.0, 60.0), (200.0, -60.0), (340.0, 50.0), (20.0, -50.0)] {
+        for sat in [0.0, 14.6, 100.0] {
+            set_wheel(&mut h, "midtones", hue, sat);
+            let ((new_hue, new_sat), undo) = drag_hue_handle(&mut h, turn, &[]);
+            let turned = hue_turn(hue, new_hue);
+            assert!(turned * f64::from(turn) > 0.0 && turned.abs() > f64::from(turn.abs()) / 2.0, "{hue} by {turn}: {new_hue}");
+            assert!((0.0..360.0).contains(&new_hue), "{new_hue}");
+            assert_eq!(new_sat, sat, "{hue} by {turn}");
+            assert_eq!(undo, 1, "one undo step per drag");
+        }
+    }
+}
+
+#[test]
+fn alt_drag_of_the_hue_handle_turns_about_a_tenth_as_far() {
+    let mut h = demo();
+    set_wheel(&mut h, "midtones", 100.0, 0.0);
+    let ((free, _), _) = drag_hue_handle(&mut h, 80.0, &[]);
+    set_wheel(&mut h, "midtones", 100.0, 0.0);
+    let ((fine, sat), undo) = drag_hue_handle(&mut h, 80.0, &["alt"]);
+    let (free, fine) = (hue_turn(100.0, free), hue_turn(100.0, fine));
+    assert!(fine > 0.0 && (fine * 10.0 - free).abs() < free * 0.2, "{fine} vs {free}");
+    assert_eq!((sat, undo), (0.0, 1));
+}
+
+#[test]
+fn the_hue_handle_leaves_the_eye_and_the_puck_usable() {
+    let mut h = demo();
+    let id = h.app.session.active().unwrap();
+    set_wheel(&mut h, "midtones", 225.0, 40.0);
+    let r = h.request("ui.hoverWidget", json!({"id": "wheel:midtones"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+    click(&mut h, "wheelEye:midtones");
+    assert_eq!(h.app.ui.grading_hidden_for(id), [false, true, false, false]);
+    assert_eq!(wheel_value(&h, "midtones"), (225.0, 40.0));
+    // a saturated puck under the handle's side of the wheel is still the wheel's to drag
+    set_wheel(&mut h, "midtones", 45.0, 100.0);
+    let rad = wheel_radius(&h, "midtones");
+    let from = puck(45.0, 100.0, rad);
+    let ((_, sat), undo) = drag_wheel(&mut h, from, -from * 0.5, &[]);
+    assert!(sat < 90.0, "dragged inward: {sat}");
+    assert_eq!(undo, 1);
+}
+
 // ------------------------------------------------------------------ the held pointer (issue #1899)
 
 fn pointer_event(h: &mut Headless, e: egui::Event) {
