@@ -24,7 +24,10 @@ impl Dialog {
     // The dialog is cloned every frame. Hash the inputs only when offering or confirming
     // a retry, without copying potentially large mask data into the dialog.
     fn paste_inputs(s: &lightcraft_engine::Session) -> u64 {
-        crate::key_of((s.library_generation(), s.selected(), &s.clipboard, &s.copy_groups))
+        let targets = s.selected();
+        // The confirmation only covers the batches at risk when the dialog opened.
+        let overlaps: Vec<_> = s.overlapping_ai_pastes(&targets).collect();
+        crate::key_of((s.library_generation(), targets, &s.clipboard, &s.copy_groups, overlaps))
     }
 
     pub(crate) fn stale_paste_retry(&self, session: &lightcraft_engine::Session) -> bool {

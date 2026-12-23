@@ -141,11 +141,7 @@ fn quick_copy_without_sam_offers_the_saved_selection_before_applying_anything() 
     assert!(!f.h.app.session.segmenter.download_status().running);
 }
 
-#[test]
-fn overlapping_ai_paste_offers_a_confirmed_retry_without_masking() {
-    if !lightcraft_engine::segment::Segmenter::AVAILABLE {
-        return;
-    }
+fn quick_copy_with_pending_paste() -> (Fixture, tempfile::TempDir, u64) {
     let (mut f, dir) = quick_copy_without_sam();
     // Empty files created here pass the installation check. No worker result is polled
     // between commands, so the first paste remains pending regardless of worker timing.
@@ -157,6 +153,16 @@ fn overlapping_ai_paste_offers_a_confirmed_retry_without_masking() {
     app.session.segmenter.background = true;
     let first = app.run("develop.paste", json!({"ids": [f.ids[0]]})).unwrap();
     assert_eq!(first["pending"], true);
+    (f, dir, first["task"].as_u64().unwrap())
+}
+
+#[test]
+fn overlapping_ai_paste_offers_a_confirmed_retry_without_masking() {
+    if !lightcraft_engine::segment::Segmenter::AVAILABLE {
+        return;
+    }
+    let (mut f, _dir, _) = quick_copy_with_pending_paste();
+    let app = &mut f.h.app;
     // Explicit targets and groups must never be replaced by the saved selection.
     for params in [json!({"ids": [f.ids[0]]}), json!({"groups": ["masks"]})] {
         assert!(app.run("develop.paste", params).is_err());
@@ -177,6 +183,47 @@ fn overlapping_ai_paste_offers_a_confirmed_retry_without_masking() {
     }
     assert_eq!(app.session.activity.list().len(), 1);
     assert!(!app.session.segmenter.download_status().running);
+}
+
+#[test]
+fn paste_retry_refuses_a_replacement_ai_batch_on_the_same_photo() {
+    if !lightcraft_engine::segment::Segmenter::AVAILABLE {
+        return;
+    }
+    let (mut f, _dir, first) = quick_copy_with_pending_paste();
+    let app = &mut f.h.app;
+    assert!(app.run("develop.paste", json!({})).is_err());
+    let other = app.session.visible_cloned()[3];
+    let before = app.session.develop_of(other).unwrap();
+    app.session.activity.cancel(first).unwrap();
+    app.session.segment_poll();
+    let replacement = app.session.execute("develop.pastePrevious", &json!({"ids": [f.ids[0], other], "groups": ["masks"]})).unwrap();
+    assert_eq!(replacement["pending"], true);
+    assert_eq!(replacement["targets"], 2);
+    let dialog = app.ui.dialog.take().unwrap();
+    assert!(crate::dialogs::confirm_dialog(app, &dialog).is_err());
+    assert_eq!(app.session.commits(), f.commits);
+    assert_eq!(app.session.develop_of(other).unwrap(), before);
+    for (id, before) in f.ids.into_iter().zip(&f.before) {
+        assert_eq!(&app.session.develop_of(id).unwrap(), before);
+    }
+    assert_eq!(app.session.activity.list()[0].id, replacement["task"]);
+}
+
+#[test]
+fn paste_retry_ignores_ai_work_queued_for_unrelated_photos() {
+    if !lightcraft_engine::segment::Segmenter::AVAILABLE {
+        return;
+    }
+    let (mut f, _dir, _) = quick_copy_with_pending_paste();
+    let app = &mut f.h.app;
+    assert!(app.run("develop.paste", json!({})).is_err());
+    let other = app.session.visible_cloned()[3];
+    let unrelated = app.session.execute("develop.pastePrevious", &json!({"ids": [other], "groups": ["masks"]})).unwrap();
+    assert_eq!(unrelated["queued"], true);
+    let dialog = app.ui.dialog.take().unwrap();
+    let result = crate::dialogs::confirm_dialog(app, &dialog).unwrap();
+    assert_eq!(result["changed"], f.ids.len());
 }
 
 #[test]

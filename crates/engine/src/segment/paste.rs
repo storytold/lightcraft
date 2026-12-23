@@ -113,6 +113,25 @@ impl Session {
         Err(crate::EngineError::Other("AI masks are not available in this build".into()))
     }
 
+    /// Activity IDs of running or queued AI mask pastes that an edit to these photos
+    /// could invalidate. A task keeps its ID when it moves to the front of the queue.
+    pub fn overlapping_ai_pastes(&self, ids: &[PhotoId]) -> impl Iterator<Item = u64> {
+        #[cfg(feature = "sam")]
+        {
+            self.segmenter
+                .paste
+                .iter()
+                .chain(&self.segmenter.paste_queue)
+                .filter(move |p| Arc::ptr_eq(&p.library, &self.library_identity) && p.targets.iter().any(|t| ids.contains(&t.id)))
+                .map(|p| p.task.id())
+        }
+        #[cfg(not(feature = "sam"))]
+        {
+            let _ = ids;
+            std::iter::empty()
+        }
+    }
+
     #[cfg(feature = "sam")]
     fn check_paste_queue(&mut self, ids: &[PhotoId], copied_ai: usize) -> Result<()> {
         // Pastes of a closed library will only be thrown away: they must not count against the limits.
@@ -126,7 +145,7 @@ impl Session {
         if selections > MAX_SELECTIONS as u64 {
             return Err(crate::EngineError::Other(TOO_MANY.into()));
         }
-        if pending().any(|p| Arc::ptr_eq(&p.library, &self.library_identity) && p.targets.iter().any(|t| ids.contains(&t.id))) {
+        if self.overlapping_ai_pastes(ids).next().is_some() {
             return Err(crate::EngineError::AiPasteOverlap);
         }
         if !self.segmenter.background && pending().next().is_some() {

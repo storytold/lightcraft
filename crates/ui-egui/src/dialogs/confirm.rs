@@ -265,7 +265,9 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
         Dialog::CopySettings { groups } => app.run("develop.copy", json!({"groups": groups})),
         Dialog::PasteSettings { groups, .. } => {
             if dlg.stale_paste_retry(&app.session) {
-                let message = crate::i18n::tr("The selected photos or copied settings changed. Nothing was pasted. Start the paste again.");
+                let message = crate::i18n::tr(
+                    "The selected photos, copied settings or pending AI mask pastes changed. Nothing was pasted. Start the paste again.",
+                );
                 app.toast_error_now(message);
                 return Err(message.to_string());
             }
