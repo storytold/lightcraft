@@ -1060,6 +1060,7 @@ pub fn detect_where(
         }
     }
     findings.sort_by(|a, b| b.strength.total_cmp(&a.strength));
+    drop_repeats(&mut findings);
     let families = drop_parallel_families(&mut findings, &mut skipped, cancel);
     let families = families.iter().flat_map(|f| f.points.iter().map(|q| (q.0, q.1, f.radius)));
     let refused = Discs::new(refused.into_iter().chain(families));
@@ -1132,6 +1133,13 @@ fn select(findings: Vec<Finding>, max: usize, cancel: &AtomicBool, accept: &dyn 
         }
     }
     (taken, others, capped)
+}
+
+/// Keeps the first of findings in the same place and of the same size: two candidates beside one mark can both settle on its
+/// darkest point.
+fn drop_repeats(findings: &mut Vec<Finding>) {
+    let mut seen: std::collections::HashSet<(u32, Vec<(u32, u32)>)> = Default::default();
+    findings.retain(|f| seen.insert((f.radius.to_bits(), f.points.iter().map(|p| (p.0.to_bits(), p.1.to_bits())).collect())));
 }
 
 /// Strokes with four or more neighbors of nearly the same direction close by (railings, lines of
@@ -1792,6 +1800,15 @@ mod tests {
             drop_parallel_families(&mut all, &mut skipped, &AtomicBool::new(false));
             assert_eq!((all.len(), skipped.parallel), (others + 1, 6), "{others} others");
         }
+    }
+
+    /// Two candidates that settle on one mark are one finding, the stronger; a mark beside it or of another size stays.
+    #[test]
+    fn a_mark_found_twice_is_one_finding() {
+        let speck = |x: f32, radius: f32, strength: f32| Finding { kind: Kind::Speck, points: vec![(x, 5.5)], radius, strength };
+        let mut all = vec![speck(9.5, 3.0, 4.0), speck(9.5, 3.0, 3.0), speck(10.5, 3.0, 2.0), speck(9.5, 6.0, 1.0)];
+        drop_repeats(&mut all);
+        assert_eq!(all.iter().map(|f| f.strength).collect::<Vec<_>>(), [4.0, 2.0, 1.0]);
     }
 
     /// The rails of a railing are no findings, but a heal source is judged against them as against any other refused mark.
