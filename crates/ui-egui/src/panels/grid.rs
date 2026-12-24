@@ -2022,22 +2022,33 @@ fn context_menu_locate_and_export(app: &mut LightcraftApp, ui: &mut egui::Ui, id
 }
 
 /// What Export with Preset says once `app.export` returns. A background export says it when it finishes; one that
-/// ran here (no background writer) says it now, with its `warning`, which this toast would otherwise replace, and
-/// the quality a size limit settled on. `limit_from` is the preset's quality when it sets a size limit.
+/// ran here (no background writer) says it now, with the photos that failed and its `warning`, which this toast would
+/// otherwise replace, and the quality a size limit settled on. `limit_from` is the preset's quality when it sets a size
+/// limit.
 pub(crate) fn preset_export_done(app: &mut LightcraftApp, ctx: &egui::Context, r: Result<Value, String>, limit_from: Option<u8>) {
     match r {
         Ok(r) if r.get("background").is_some() => {}
         Ok(r) => {
             let files = r["files"].as_array().map(Vec::as_slice).unwrap_or_default();
             let n = files.len();
-            let mut m = crate::i18n::tr_format!("Exported {n} photo{}", if n == 1 { "" } else { "s" }, n = n);
-            if let Some(note) = limit_from.and_then(|q| crate::export_task::limit_quality_note(files, q)) {
-                m += " · ";
-                m += &note;
-            }
-            if let Some(w) = r["warning"].as_str() {
+            let failed = files.iter().any(|f| f.get("error").is_some());
+            let mut m = if failed {
+                // counts what was written, skipped and failed, and has the size limit's note
+                crate::export_task::export_summary(files, None, n, false, limit_from)
+            } else {
+                let mut m = crate::i18n::tr_format!("Exported {n} photo{}", if n == 1 { "" } else { "s" }, n = n);
+                if let Some(note) = limit_from.and_then(|q| crate::export_task::limit_quality_note(files, q)) {
+                    m += " · ";
+                    m += &note;
+                }
+                m
+            };
+            let warning = r["warning"].as_str();
+            if let Some(w) = warning {
                 m += " · ";
                 m += crate::i18n::tr(w);
+            }
+            if failed || warning.is_some() {
                 app.toast_for(ctx, m, 15.0);
             } else {
                 app.toast(ctx, m);
