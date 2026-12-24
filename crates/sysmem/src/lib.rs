@@ -195,10 +195,11 @@ mod tests {
         assert_eq!(again[again.len() - 1], 7);
     }
 
-    /// The job query reads real limits (#3652): a child copy of this test joins three nested jobs in
-    /// turn, a per-process limit, a whole-job limit, then both, and must read back exactly what each
-    /// set (a nested job reports only its own). The limits are far above any machine's RAM, so they
-    /// constrain nothing; the child keeps this process out of any job it makes.
+    /// The job query reads real limits (#3652): a child copy of this test joins nested jobs in turn, a
+    /// per-process limit, a whole-job limit, then both, and must read back exactly what each set (a
+    /// nested job reports only its own). Those limits are far above any machine's RAM, so they
+    /// constrain nothing; a last job's limit, half the RAM (still gigabytes more than the child
+    /// uses), must then hold the total down. The child keeps this process out of any job it makes.
     #[test]
     #[cfg(all(windows, target_pointer_width = "64"))] // the limits don't fit a 32-bit `usize`
     #[allow(unsafe_code)]
@@ -255,6 +256,10 @@ mod tests {
         join(JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_JOB_MEMORY, PROCESS, JOB);
         assert_eq!(job_limit(), Some(JOB), "both: the smaller");
         assert_eq!(effective_total(), Some(physical.min(JOB)));
+        let below = (physical / 2) >> 20 << 20; // whole MiB
+        join(JOB_OBJECT_LIMIT_JOB_MEMORY, 0, below);
+        assert_eq!(job_limit(), Some(below), "a whole-job limit below the RAM");
+        assert_eq!(effective_total(), Some(below), "the total is held to a job limit below the RAM");
     }
 
     #[test]
