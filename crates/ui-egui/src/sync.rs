@@ -23,6 +23,8 @@ use crate::theme::Tokens;
 
 /// A running scan of the dialog's folder.
 pub struct SyncTask {
+    /// The library it scans for ([`lightcraft_engine::Session::library_generation`]).
+    library: u64,
     path: String,
     /// What the dialog calls the folder (its row's detail).
     name: String,
@@ -82,7 +84,8 @@ pub fn open(app: &mut LightcraftApp, path: &str, name: &str, disk: bool) -> Resu
     job();
     let guard = app.session.activity.start("sync", "Looking for changes", Cancel::Flag(progress.files.cancel.clone()));
     guard.detail(name);
-    app.sync = Some(SyncTask { path: path.to_string(), name: name.to_string(), progress, rx, guard });
+    let library = app.session.library_generation();
+    app.sync = Some(SyncTask { library, path: path.to_string(), name: name.to_string(), progress, rx, guard });
     let d = SyncChoice::default();
     app.ui.dialog = Some(Dialog::SynchronizeFolder {
         path: path.to_string(),
@@ -123,8 +126,8 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
         cancel(app);
         return;
     }
-    if task.guard.is_cancelled() {
-        // ✕ on its row: a scan stopped part-way has nothing to show
+    if task.guard.is_cancelled() || task.library != app.session.library_generation() {
+        // ✕ on its row: a scan stopped part-way has nothing to show, nor has one of a library that was closed
         cancel(app);
         app.ui.dialog = None;
         return;

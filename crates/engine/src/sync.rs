@@ -833,6 +833,8 @@ pub struct SyncCommit {
     own: usize,
     after_last: Option<(u64, usize)>,
     interleaved: bool,
+    /// The photos whose sidecars are read, as they were when the run was readied.
+    readied: HashMap<PhotoId, Arc<Photo>>,
     report: SyncReport,
 }
 
@@ -867,6 +869,7 @@ impl SyncJob {
             None
         };
         let now = import.as_ref().map_or_else(|| (s.clock)(), |(j, _)| j.now().to_string());
+        let mut readied = HashMap::new();
         let sidecars = if choice.read_metadata {
             let namings = s.sidecar_lookups(&metadata.iter().map(|m| PhotoId(m.id)).collect::<Vec<_>>());
             metadata
@@ -874,6 +877,7 @@ impl SyncJob {
                 .zip(namings)
                 .filter_map(|(m, naming)| {
                     let p = s.catalog.photo(PhotoId(m.id))?;
+                    readied.insert(p.id, Arc::clone(p));
                     Some((p.id, m.path, naming, crate::crs::Target::for_photo(p)))
                 })
                 .collect()
@@ -893,6 +897,7 @@ impl SyncJob {
             own: 0,
             after_last: None,
             interleaved: false,
+            readied,
             report: SyncReport::default(),
         };
         Ok((work, commit))
@@ -935,18 +940,14 @@ impl SyncWork {
             return;
         }
         // still where the scan found it, and still gone from where the photo says
-        let checked = moved.len();
-        let relink: Vec<FolderMoved> = moved.into_iter().filter(|m| Path::new(&m.to).is_file() && !Path::new(&m.from).exists()).collect();
-        step(checked);
+        let relink = looked_at(moved, cancel, step, |m| Path::new(&m.to).is_file() && !Path::new(&m.from).exists());
         if !relink.is_empty() && !send(SyncStep::Relink(relink)) {
             return;
         }
         if cancel.load(Relaxed) {
             return;
         }
-        let checked = missing.len();
-        let gone: Vec<FolderPhoto> = missing.into_iter().filter(|m| !Path::new(&m.path).exists()).collect();
-        step(checked);
+        let gone = looked_at(missing, cancel, step, |m| !Path::new(&m.path).exists());
         if !gone.is_empty() && !send(SyncStep::Remove(gone)) {
             return;
         }
@@ -962,6 +963,16 @@ impl SyncWork {
             send(SyncStep::Sidecars(read));
         }
     }
+}
+
+/// Those of `items` that `still` holds for. Each look asks the disk, so a cancel ends it before the next one; the rest are
+/// left out, and not counted by `step`.
+fn looked_at<T>(items: Vec<T>, cancel: &std::sync::atomic::AtomicBool, step: impl Fn(usize), still: impl Fn(&T) -> bool) -> Vec<T> {
+    let asked = |item: &T| {
+        step(1);
+        still(item)
+    };
+    items.into_iter().take_while(|_| !cancel.load(std::sync::atomic::Ordering::Relaxed)).filter(asked).collect()
 }
 
 /// Read and parse photo file `path`'s XMP sidecar file.
@@ -985,6 +996,16 @@ fn still_of(s: &Session, id: PhotoId, path: &str, failed: &mut Vec<(String, Stri
         failed.push((path.to_string(), "the photo was relinked or removed while the folder was synchronized: left as it is".into()));
     }
     same
+}
+
+/// Whether photo `id` was edited since it was `readied`: its sidecar would replace an edit it knows nothing of, so it is
+/// not taken, and `failed` says so.
+fn edited_since(s: &Session, id: PhotoId, path: &str, readied: &HashMap<PhotoId, Arc<Photo>>, failed: &mut Vec<(String, String)>) -> bool {
+    let edited = readied.get(&id).zip(s.catalog.photo(id)).is_some_and(|(then, now)| !same_for_sync(then, now));
+    if edited {
+        failed.push((path.to_string(), "the photo was edited while the folder was synchronized: its sidecar was not read".into()));
+    }
+    edited
 }
 
 impl SyncCommit {
@@ -1055,7 +1076,7 @@ impl SyncCommit {
                 let before = s.take_kept_own_profile();
                 let mut ops = Vec::new();
                 for (id, path, sc) in read {
-                    if !still_of(s, id, &path, &mut report.failed) {
+                    if !still_of(s, id, &path, &mut report.failed) || edited_since(s, id, &path, &self.readied, &mut report.failed) {
                         continue;
                     }
                     match sc.map_err(EngineError::Other).and_then(|sc| s.sidecar_op(id, sc)) {

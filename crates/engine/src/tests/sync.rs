@@ -1029,6 +1029,24 @@ fn a_photo_relinked_while_its_folder_is_synchronized_is_left_as_it_is() {
     assert_eq!((r.relinked, r.removed, r.read, r.failed.len()), (0, 0, 0, 3), "and the report names all three: {r:?}");
 }
 
+/// A sidecar read before the user's edit does not replace it.
+#[test]
+fn a_photo_edited_while_its_folder_is_synchronized_keeps_the_edit() {
+    let dir = Scratch::new("edited-mid");
+    let mut s = library(&dir);
+    write_sidecar(&dir.path("trip/a.png"), 5, Duration::ZERO);
+    let choice = crate::sync::SyncChoice { read_metadata: true, ..Default::default() };
+    let (steps, mut commit) = readied(&mut s, &dir, choice);
+    let a = s.catalog.photos().find(|p| p.file_name == "a.png").unwrap().id;
+    s.execute("photo.rate", &json!({"ids": [a.0], "rating": 2})).unwrap();
+    for step in steps {
+        commit.apply(&mut s, step);
+    }
+    let r = commit.finish(&mut s);
+    assert_eq!(s.catalog.photo(a).unwrap().rating, 2, "{r:?}");
+    assert_eq!((r.read, r.failed.len()), (0, 1), "and the report says so: {r:?}");
+}
+
 #[test]
 fn finishing_sync_does_not_relabel_a_replacement_at_the_same_undo_depth() {
     let dir = Scratch::new("sync-replaced");

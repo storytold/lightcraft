@@ -495,6 +495,16 @@ fn the_folders_scan_shows_a_row_and_its_cross_closes_the_dialog() {
     assert!(h.app.ui.dialog.is_none(), "a stopped scan opens nothing later");
 }
 
+#[test]
+fn the_dialog_shows_no_scan_of_a_library_that_was_closed() {
+    let dir = Scratch::new("scan-other-library");
+    let mut h = changed_folder(&dir);
+    crate::sync::open(&mut h.app, &dir.path("trip"), "trip", false).unwrap();
+    h.app.session.open_library(dir.0.join("Other"), false).unwrap();
+    assert!(h.step_until(T, |h| h.app.sync.is_none()));
+    assert!(h.app.ui.dialog.is_none(), "{:?}", h.app.ui.dialog);
+}
+
 /// Ask the changed folder's app for `command`, with every read of a photo held: the answer to come, and the gate that
 /// lets the reads go on. A read on this thread, which draws the window, fails at once.
 fn ask_with_reads_held(h: &mut Headless, command: &str, params: serde_json::Value) -> (Receiver<serde_json::Value>, Arc<AtomicBool>) {
