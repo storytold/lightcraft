@@ -706,6 +706,30 @@ mod tests {
         assert_eq!(written.lock().unwrap().len(), 1);
     }
 
+    /// Without a background writer (the web), a photo of an Export with Preset that fails is still named by what the
+    /// menu says afterwards, which replaces the export's own toast.
+    #[test]
+    fn a_foreground_preset_export_names_the_photo_that_failed() {
+        let mut tried = 0;
+        let services = crate::Services {
+            write: Some(Box::new(move |_: &str, _: &[u8]| {
+                tried += 1;
+                if tried == 2 { Err("the disk said no".into()) } else { Ok(()) }
+            })),
+            write_shared: None,
+            ..Default::default()
+        };
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+        let ctx = egui::Context::default();
+        let ids: Vec<u64> = app.session.visible_cloned().iter().take(3).map(|p| p.0).collect();
+        app.session.execute("export.savePreset", &json!({"name": "Small", "params": {"longEdge": 32, "format": "png"}})).unwrap();
+
+        let r = app.run("app.export", json!({"preset": "Small", "ids": ids, "dir": "/lc-test-out", "background": true})).unwrap();
+        crate::panels::grid::preset_export_done(&mut app, &ctx, Ok(r), None);
+        let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        assert!(toast.contains("2 of 3") && toast.contains("the disk said no"), "{toast}");
+    }
+
     /// Issue #3033: the toast says which quality a size limit settled on (the lowest of the batch)
     /// and, when it is low, what keeps more; nothing when the limit lowered nothing.
     #[test]
