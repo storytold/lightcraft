@@ -104,6 +104,9 @@ vector per face. A bad entry is reported in Settings ▸ Faces and skipped; the 
 (Add a model file…) is recognised by its hash and gets the terms you wrote. Models you cannot or do not want to list can
 still be added by file; non-commercial models are never offered by the built-in list.
 
+A download waits in the models folder under the file name its address ends in. Models that share that name are downloaded
+one at a time: while one is downloading or waiting to be installed, starting another is refused.
+
 The models folder is `<config>/models` (`%APPDATA%\LightCraft\models` on Windows, `~/Library/Application Support/LightCraft/models`
 on macOS, `~/.config/lightcraft/models` on Linux), or `$LIGHTCRAFT_FACE_MODELS`. The desktop app, the CLI and the MCP
 server share it.

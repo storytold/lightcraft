@@ -47,11 +47,13 @@ struct Shared {
     cancel: Arc<AtomicBool>,
     /// The download's row in the activity stack.
     task: Option<TaskHandle>,
+    /// The name of the staged file (empty for a job made without a transfer).
+    file: String,
 }
 
 impl Shared {
     fn new(total: u64) -> Self {
-        Shared { state: Mutex::new(State::Running { bytes: 0, total }), cancel: Arc::new(AtomicBool::new(false)), task: None }
+        Shared { state: Mutex::new(State::Running { bytes: 0, total }), cancel: Arc::new(AtomicBool::new(false)), task: None, file: String::new() }
     }
 
     fn set(&self, s: State) {
@@ -98,11 +100,19 @@ pub struct Downloads {
 
 impl Downloads {
     /// Start fetching `spec` into `<models dir>/.downloads/`. Different models can download side by side; the same
-    /// one is started once.
+    /// one is started once. Two whose staged files have the same name take turns: the second is refused while the
+    /// first is downloading or waits to be installed.
     /// The activity stack shows it (as `name`) until the thread ends; its ✕ stops it like [`Downloads::discard`].
     pub fn start(&mut self, spec: Download, models_dir: &Path, activity: &Activity, name: &str) -> Result<(), String> {
         if self.jobs.get(spec.id.as_str()).is_some_and(|j| matches!(j.get(), State::Running { .. })) {
             return Err("that model is already downloading".into());
+        }
+        // the catalog takes the file's name from the address, so two ids can share it; a job writes and deletes by path
+        // (case is ignored: such names are one file on Windows and macOS)
+        if self.jobs.iter().any(|(id, j)| {
+            *id != spec.id && j.file.eq_ignore_ascii_case(&spec.file_name) && matches!(j.get(), State::Running { .. } | State::Done { .. })
+        }) {
+            return Err("another model's download is using a file of the same name: try again when it has ended".into());
         }
         let staging = models_dir.join(STAGING);
         std::fs::create_dir_all(&staging).map_err(|e| format!("could not create the download folder: {e}"))?;
@@ -112,7 +122,8 @@ impl Downloads {
         task.detail(name);
         task.progress(0, spec.size_bytes);
         let total = spec.size_bytes;
-        let shared = Arc::new(Shared { state: Mutex::new(State::Running { bytes: 0, total }), cancel, task: Some(task.handle()) });
+        let file = spec.file_name.clone();
+        let shared = Arc::new(Shared { state: Mutex::new(State::Running { bytes: 0, total }), cancel, task: Some(task.handle()), file });
         let worker = shared.clone();
         let id = spec.id.clone();
         std::thread::Builder::new()
@@ -460,6 +471,31 @@ mod tests {
         run(&spec, "http://127.0.0.1:1/m", &dir, &shared);
         assert_eq!(shared.get(), State::Cancelled);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two catalog ids can name the same staged file: while one job can still use it, the other does not start.
+    #[test]
+    fn models_sharing_a_file_name_take_turns() {
+        let dir = scratch("same-name");
+        let staging = dir.join(STAGING);
+        std::fs::create_dir_all(&staging).unwrap();
+        let mut first = spec_for(b"abc");
+        first.url = "http://127.0.0.1:1/m/test-model.onnx".into();
+        let second = Download { id: "other-model".into(), file_name: "Test-Model.onnx".into(), ..first.clone() };
+        // already whole in the staging folder: the first job only checks it
+        std::fs::write(staging.join(&first.file_name), b"abc").unwrap();
+        let activity = Activity::default();
+        let mut d = Downloads::default();
+        d.start(first, &dir, &activity, "First").unwrap();
+        wait("the download never ended", || !d.running());
+        assert!(d.start(second.clone(), &dir, &activity, "Second").is_err(), "the first waits to be installed");
+        // cancelled, its thread still checking
+        d.jobs["test-model"].set(State::Running { bytes: 3, total: 3 });
+        assert!(d.discard("test-model"));
+        assert!(d.start(second.clone(), &dir, &activity, "Second").is_err(), "the first can still delete the file");
+        d.jobs["test-model"].set(State::Cancelled);
+        d.start(second, &dir, &activity, "Second").unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
