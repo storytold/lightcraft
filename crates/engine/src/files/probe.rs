@@ -275,22 +275,30 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
         std::mem::swap(&mut w, &mut h);
     }
     // regions another app drew on the photo as stored: `extract` could only tell by the size the metadata states, which
-    // can be missing or wrong; the header's is the size as stored, so the boxes as written are turned by it (#2674)
+    // can be missing or wrong; the header's is the size as stored, so the boxes as written are turned by it (#2674),
+    // and boxes drawn before the pixels themselves were turned (no quarter turn, opposite shape) are turned onto them.
+    // Always replaced: `extract` may have turned them by an Exif size the pixels don't have. No orientation at all is
+    // told from Normal: an iPhone photo saved upright drops it, and its boxes can be upside down.
     let mut meta = meta;
-    if o.swaps_axes()
-        && !meta.regions.is_empty()
+    if !meta.regions.is_empty()
         && let Some(xmp) = lightcraft_meta::embedded(bytes).xmp.and_then(|x| lightcraft_meta::parse_xmp(&x).ok())
         && let Some(drawn_on) = xmp.regions_drawn_on()
         && !xmp.metadata.regions.is_empty()
     {
+        let turn = xmp.regions_turn();
+        // a HEIC's, AVIF's or JPEG XL's header is upright whatever its Exif says: a turn stated there was made in the
+        // pixels. So boxes drawn before a quarter turn are turned by it, from the size it was made on; a half turn
+        // leaves the shape, so the faces have to say it too
+        let size = (header.width, header.height);
+        let (shown_by, stored) = match lightcraft_meta::exif_orientation(bytes) {
+            Some(made) if o == Orientation::Normal && made.swaps_axes() => (Some(made), (size.1, size.0)),
+            Some(Orientation::Rotate180) if o == Orientation::Normal => (Some(Orientation::Rotate180), size),
+            // (an XMP saying the photo is upright is as good as an Exif that does)
+            None if o == Orientation::Normal => (xmp.metadata.orientation.filter(|o| *o == Orientation::Normal), size),
+            _ => (Some(o), size),
+        };
         meta.regions = xmp.metadata.regions;
-        lightcraft_meta::upright_regions(
-            &mut meta.regions,
-            lightcraft_meta::RegionFrame::Detect,
-            Some(drawn_on),
-            o,
-            Some((header.width, header.height)),
-        );
+        lightcraft_meta::place_regions(&mut meta.regions, lightcraft_meta::RegionFrame::Detect, Some(drawn_on), shown_by, Some(stored), turn);
     }
     let format = match ext_upper(name).as_str() {
         "JPG" | "JPEG" => "JPEG".to_string(),

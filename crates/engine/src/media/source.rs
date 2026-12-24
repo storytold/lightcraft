@@ -543,8 +543,9 @@ impl ProbeInfo {
             return;
         }
         let stored = if orientation.swaps_axes() { (self.height, self.width) } else { (self.width, self.height) };
+        let turn = xmp.regions_turn();
         self.meta.regions = xmp.metadata.regions;
-        lightcraft_meta::upright_regions(&mut self.meta.regions, frame, drawn_on, orientation, Some(stored));
+        lightcraft_meta::place_regions(&mut self.meta.regions, frame, drawn_on, Some(orientation), Some(stored), turn);
     }
 }
 

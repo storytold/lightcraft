@@ -423,8 +423,12 @@ fn extract_embedded(e: Embedded, mut m: Metadata, xmp: Option<XmpData>, frame: R
         m.overlay_user_fields(&xmp.metadata);
         m.fill_missing(&xmp.metadata);
         // boxes another app drew on the photo as stored go where the upright photo has them (#2674)
-        if let (Some(drawn_on), Some(orientation)) = (xmp.region_frame_hint(), exif_orientation) {
-            upright_regions(&mut m.regions, frame, drawn_on, orientation, stored);
+        // and boxes drawn before the pixels themselves were turned (an iPhone photo saved upright, its faces left as
+        // shot) go onto them
+        if let Some(drawn_on) = xmp.region_frame_hint() {
+            // (an XMP that says the photo is upright, where the Exif says nothing, turns nothing: it only says so)
+            let stated = exif_orientation.or(xmp.metadata.orientation.filter(|o| *o == Orientation::Normal));
+            place_regions(&mut m.regions, frame, drawn_on, stated, stored, xmp.regions_turn());
         }
     }
     if let Some(exif) = e.exif.as_deref() {
@@ -467,6 +471,66 @@ pub fn upright_regions(
         }
     }
     turn
+}
+
+/// Put regions as written onto the photo as shown: those drawn on the photo as stored are turned upright
+/// ([`upright_regions`], as `frame` says), and with no quarter turn, those drawn on a frame of the other shape, before
+/// the pixels themselves were turned (an app that saved the photo upright and dropped the Exif orientation, keeping
+/// the boxes as drawn), are turned onto the pixels by `turn` ([`XmpData::regions_turn`]) and then shown by what is
+/// left of `orientation` (a half turn or a mirror). `stored` is the photo's size before `orientation` turns it.
+///
+/// The other shape alone doesn't say the pixels were turned: a photo stretched to it has its boxes where they were. So
+/// when the photo states an `orientation`, `turn` has to tell a quarter turn too. When it states none, the app that
+/// turned the pixels is taken to have dropped it, and with no quarter turn in `turn` the boxes go the usual way, by
+/// [`Orientation::Rotate90`].
+///
+/// A half turn leaves the shape as it was, so only `turn` can tell it: boxes whose faces are upside down
+/// ([`Orientation::Rotate180`]) are turned half round when `orientation` is the same half turn, or is `None` (the app
+/// that turned the pixels dropped it). A photo that states another orientation is shown as it says, its faces upside
+/// down in the picture itself. Returns whether the boxes were moved.
+pub fn place_regions(
+    regions: &mut [Region],
+    frame: RegionFrame,
+    drawn_on: Option<(f64, f64)>,
+    orientation: Option<Orientation>,
+    stored: Option<(u32, u32)>,
+    turn: Option<Orientation>,
+) -> bool {
+    let quarter = orientation.is_some_and(Orientation::swaps_axes);
+    let quarter_turn = turn.filter(|t| t.swaps_axes()).or(orientation.is_none().then_some(Orientation::Rotate90));
+    if !quarter
+        && let (Some(drawn_on), Some(stored), Some(quarter_turn)) = (drawn_on, stored, quarter_turn)
+        && regions_onto_turned_pixels(regions, drawn_on, stored, quarter_turn)
+    {
+        let shown = orientation.unwrap_or_default();
+        for r in regions.iter_mut() {
+            r.rect = shown.map_norm_rect(r.rect);
+        }
+        return true;
+    }
+    let half_turn = Orientation::Rotate180;
+    if turn == Some(half_turn) && drawn_on.is_some() && orientation.is_none_or(|o| o == half_turn) {
+        for r in regions.iter_mut() {
+            r.rect = half_turn.map_norm_rect(r.rect);
+        }
+        return !regions.is_empty();
+    }
+    orientation.is_some_and(|o| upright_regions(regions, frame, drawn_on, o, stored))
+}
+
+/// Turn regions drawn on a photo before its pixels were turned a quarter turn onto the pixels as they are now.
+/// `drawn_on` is `AppliedToDimensions`, `shown` the size of the pixels; when the two have opposite shapes the boxes
+/// are turned by `turn` ([`XmpData::regions_turn`]). Returns whether they were. Square sizes say nothing, and boxes on
+/// a frame of the photo's own shape are left as they are.
+pub fn regions_onto_turned_pixels(regions: &mut [Region], drawn_on: (f64, f64), shown: (u32, u32), turn: Orientation) -> bool {
+    let ((dw, dh), (sw, sh)) = (drawn_on, shown);
+    if regions.is_empty() || !turn.swaps_axes() || sw == sh || dw == dh || (dw > dh) == (sw > sh) {
+        return false;
+    }
+    for r in regions.iter_mut() {
+        r.rect = turn.map_norm_rect(r.rect);
+    }
+    true
 }
 
 /// A container-level error reported by [`try_extract`].

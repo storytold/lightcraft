@@ -3874,3 +3874,321 @@ fn film_fields_round_trip_through_the_sidecar() {
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&lib);
 }
+
+/// Review of #4378: a photo whose Exif states a size of the wrong shape (24 × 32, left from before an edit) while its
+/// pixels are 32 × 24, no orientation, and boxes drawn on 32 × 24: the pixels, not the stale Exif size, decide at import,
+/// so the boxes stay as written (and agree with Read Metadata from File).
+#[test]
+fn a_stale_exif_size_does_not_turn_faces_drawn_on_the_pixels_shape() {
+    let src = temp_dir("regions-stale-exif-size");
+    let file = src.join("p.jpg");
+    let exif = {
+        use craft_tiff::{ByteOrder, IfdBuilder, TiffWriter, Value, tags as t};
+        let mut sub = IfdBuilder::new();
+        sub.set(t::PIXEL_X_DIMENSION, Value::Long(vec![24]));
+        sub.set(t::PIXEL_Y_DIMENSION, Value::Long(vec![32]));
+        let mut ifd0 = IfdBuilder::new();
+        ifd0.set_child(t::EXIF_IFD, sub);
+        [b"Exif\0\0".as_slice(), &TiffWriter::new(ByteOrder::Little, false).write(&[ifd0]).unwrap()].concat()
+    };
+    let img = lightcraft_raster::Rgba8::from_fn(32, 24, |x, y| [(x * 7) as u8, (y * 9) as u8, 90, 255]);
+    let meta = lightcraft_codecs::EncodeMeta { exif: Some(&exif), xmp: Some(STORED_FRAME_REGIONS), ..Default::default() };
+    std::fs::write(&file, lightcraft_codecs::encode_jpeg(&lightcraft_codecs::EncodeImage::rgba8(&img), 90, Default::default(), &meta).unwrap())
+        .unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    let check = |s: &Session, when: &str| {
+        let p = s.catalog.photo(id).unwrap();
+        assert_eq!((p.width, p.height), (32, 24), "{when}");
+        assert_eq!(p.meta.regions.len(), 1, "{when}");
+        let r = p.meta.regions[0].rect;
+        let got = [r.x0, r.y0, r.x1, r.y1];
+        assert!(got.iter().zip([0.2, 0.325, 0.3, 0.475]).all(|(g, w)| (g - w).abs() < 1e-9), "{when}: turned by the stale Exif size: {got:?}");
+    };
+    check(&s, "imported");
+    let read = s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(read["failed"], json!([]), "{read}");
+    check(&s, "read again");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// The face region an iPhone writes ([`faces_drawn_before_the_pixels_were_turned_land_on_the_faces`]): drawn on the
+/// sideways 32 × 24 frame it shot, with Apple's `AngleInfoRoll` `roll`.
+fn turned_face_packet(roll: u32) -> String {
+    format!(
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+        <rdf:Description rdf:about="" xmlns:mwg-rs="http://www.metadataworkinggroup.com/schemas/regions/"
+            xmlns:stArea="http://ns.adobe.com/xmp/sType/Area#" xmlns:apple-fi="http://ns.apple.com/faceinfo/1.0/"
+            xmlns:stDim="http://ns.adobe.com/xap/1.0/sType/Dimensions#">
+         <mwg-rs:Regions rdf:parseType="Resource"><mwg-rs:RegionList><rdf:Seq><rdf:li><rdf:Description mwg-rs:Type="Face">
+          <mwg-rs:Area stArea:y="0.4" stArea:w="0.1" stArea:x="0.25" stArea:h="0.15" stArea:unit="normalized"/>
+          <mwg-rs:Extensions apple-fi:AngleInfoYaw="3" apple-fi:AngleInfoRoll="{roll}" apple-fi:ConfidenceLevel="703" apple-fi:FaceID="1"/>
+         </rdf:Description></rdf:li></rdf:Seq></mwg-rs:RegionList>
+         <mwg-rs:AppliedToDimensions stDim:h="24" stDim:w="32" stDim:unit="pixel"/></mwg-rs:Regions>
+        </rdf:Description></rdf:RDF></x:xmpmeta>"#
+    )
+}
+
+/// An iPhone photo saved upright: its pixels were turned (24 × 32 here) and its Exif orientation dropped, but its face
+/// regions are still those the camera drew on the sideways frame it shot (`AppliedToDimensions` 32 × 24), each with
+/// Apple's `AngleInfoRoll`. The boxes are turned onto the pixels: by Exif orientation 6 for a roll near 270 (the
+/// phone held the usual way), by 8 for one near 90. With and without an Exif that states the size.
+#[test]
+fn faces_drawn_before_the_pixels_were_turned_land_on_the_faces() {
+    let src = temp_dir("regions-turned-pixels");
+    let size_exif = {
+        use craft_tiff::{ByteOrder, IfdBuilder, TiffWriter, Value, tags as t};
+        let mut sub = IfdBuilder::new();
+        sub.set(t::PIXEL_X_DIMENSION, Value::Long(vec![24]));
+        sub.set(t::PIXEL_Y_DIMENSION, Value::Long(vec![32]));
+        let mut ifd0 = IfdBuilder::new();
+        ifd0.set_child(t::EXIF_IFD, sub);
+        [b"Exif\0\0".as_slice(), &TiffWriter::new(ByteOrder::Little, false).write(&[ifd0]).unwrap()].concat()
+    };
+    let img = lightcraft_raster::Rgba8::from_fn(24, 32, |x, y| [(x * 7) as u8, (y * 9) as u8, 90, 255]);
+    for (roll, want) in [(261, [0.525, 0.2, 0.675, 0.3]), (88, [0.325, 0.7, 0.475, 0.8])] {
+        for exif in [None, Some(size_exif.as_slice())] {
+            let file = src.join(format!("roll{roll}-{}.jpg", exif.is_some()));
+            let xmp = turned_face_packet(roll);
+            let meta = lightcraft_codecs::EncodeMeta { exif, xmp: Some(&xmp), ..Default::default() };
+            std::fs::write(
+                &file,
+                lightcraft_codecs::encode_jpeg(&lightcraft_codecs::EncodeImage::rgba8(&img), 90, Default::default(), &meta).unwrap(),
+            )
+            .unwrap();
+            let mut s = Session::new().with_fs();
+            s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+            let id = only(&s);
+            let check = |s: &Session, when: &str| {
+                let p = s.catalog.photo(id).unwrap();
+                assert_eq!((p.width, p.height), (24, 32), "{when}");
+                assert_eq!(p.meta.regions.len(), 1, "{when}");
+                let r = p.meta.regions[0].rect;
+                let got = [r.x0, r.y0, r.x1, r.y1];
+                assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9), "roll {roll}, Exif size {}, {when}: {got:?}", exif.is_some());
+            };
+            check(&s, "imported");
+            let read = s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+            assert_eq!(read["failed"], json!([]), "{read}");
+            check(&s, "read again");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// CodeRabbit on #4378: the iPhone photo of [`faces_drawn_before_the_pixels_were_turned_land_on_the_faces`] with an
+/// Exif that also turns it half round or mirrors it. Its boxes, put on the turned pixels, are shown by that orientation
+/// too: the same at import and when the file's metadata is read again.
+#[test]
+fn faces_drawn_before_the_pixels_were_turned_follow_a_half_turn_or_mirror() {
+    let src = temp_dir("regions-turned-pixels-shown");
+    let img = lightcraft_raster::Rgba8::from_fn(24, 32, |x, y| [(x * 7) as u8, (y * 9) as u8, 90, 255]);
+    let xmp = turned_face_packet(261);
+    // with no other orientation the box lands at [0.525, 0.2, 0.675, 0.3]
+    for (orientation, want) in [(3, [0.325, 0.7, 0.475, 0.8]), (2, [0.325, 0.2, 0.475, 0.3])] {
+        let exif = {
+            use craft_tiff::{ByteOrder, IfdBuilder, TiffWriter, Value, tags as t};
+            let mut sub = IfdBuilder::new();
+            sub.set(t::PIXEL_X_DIMENSION, Value::Long(vec![24]));
+            sub.set(t::PIXEL_Y_DIMENSION, Value::Long(vec![32]));
+            let mut ifd0 = IfdBuilder::new();
+            ifd0.set(t::ORIENTATION, Value::Short(vec![orientation]));
+            ifd0.set_child(t::EXIF_IFD, sub);
+            // (the encoder adds the `Exif  ` header)
+            TiffWriter::new(ByteOrder::Little, false).write(&[ifd0]).unwrap()
+        };
+        let file = src.join(format!("o{orientation}.jpg"));
+        let meta = lightcraft_codecs::EncodeMeta { exif: Some(&exif), xmp: Some(&xmp), ..Default::default() };
+        std::fs::write(&file, lightcraft_codecs::encode_jpeg(&lightcraft_codecs::EncodeImage::rgba8(&img), 90, Default::default(), &meta).unwrap())
+            .unwrap();
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+        let id = only(&s);
+        let check = |s: &Session, when: &str| {
+            let p = s.catalog.photo(id).unwrap();
+            assert_eq!(p.meta.regions.len(), 1, "{when}");
+            let r = p.meta.regions[0].rect;
+            let got = [r.x0, r.y0, r.x1, r.y1];
+            assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9), "Exif orientation {orientation}, {when}: {got:?}");
+        };
+        check(&s, "imported");
+        let read = s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+        assert_eq!(read["failed"], json!([]), "{read}");
+        check(&s, "read again");
+    }
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// wanikhawar on #4378: a format that turns the picture itself (a HEIC, or a JPEG XL as here, which every build reads)
+/// is read upright, and its Exif orientation only repeats the turn already made. That orientation says which way the boxes
+/// drawn on the sideways frame go, also when Apple gives no roll, and they are turned once. Boxes drawn on a
+/// frame of the shape shown stay. The same under both `regionFrame` settings.
+#[test]
+fn faces_on_a_photo_its_container_turns_go_the_way_its_exif_says() {
+    let src = temp_dir("regions-container-turned");
+    let picture = |w, h| lightcraft_raster::Rgba8::from_fn(w, h, |x, y| [(x * 7) as u8, (y * 9) as u8, 90, 255]);
+    let sideways = turned_face_packet(0).replace(r#" apple-fi:AngleInfoRoll="0""#, "");
+    let upright = sideways.replace(r#"stDim:h="24" stDim:w="32""#, r#"stDim:h="32" stDim:w="24""#);
+    assert!(!sideways.contains("AngleInfoRoll") && upright != sideways);
+    let cases = [
+        ("sideways", &sideways, (24, 32), 6, [0.525, 0.2, 0.675, 0.3]),
+        ("sideways", &sideways, (24, 32), 8, [0.325, 0.7, 0.475, 0.8]),
+        ("upright", &upright, (24, 32), 8, [0.2, 0.325, 0.3, 0.475]),
+        // the container didn't turn it: it's shown lying down, as the boxes were drawn
+        ("unturned", &sideways, (32, 24), 8, [0.2, 0.325, 0.3, 0.475]),
+    ];
+    for frame in ["detect", "stored"] {
+        for (name, xmp, (w, h), orientation, want) in cases {
+            let exif = {
+                use craft_tiff::{ByteOrder, IfdBuilder, TiffWriter, Value, tags as t};
+                let mut ifd0 = IfdBuilder::new();
+                ifd0.set(t::ORIENTATION, Value::Short(vec![orientation]));
+                TiffWriter::new(ByteOrder::Little, false).write(&[ifd0]).unwrap()
+            };
+            let meta = lightcraft_codecs::EncodeMeta { exif: Some(&exif), xmp: Some(xmp), ..Default::default() };
+            let bytes = lightcraft_codecs::encode_jxl(&lightcraft_codecs::EncodeImage::rgba8(&picture(w, h)), &Default::default(), &meta).unwrap();
+            let header = lightcraft_codecs::read_header(&bytes).unwrap();
+            assert_eq!((header.width, header.height, header.orientation), (w as u32, h as u32, 1), "read upright");
+            let file = src.join(format!("{frame}-{name}-{orientation}.jxl"));
+            std::fs::write(&file, &bytes).unwrap();
+            let mut s = Session::new().with_fs();
+            s.execute("library.xmpPreferences", &json!({"regionFrame": frame})).unwrap();
+            s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+            let id = only(&s);
+            let check = |regions: &[lightcraft_meta::Region], when: &str| {
+                let r = regions[0].rect;
+                let got = [r.x0, r.y0, r.x1, r.y1];
+                assert!(
+                    got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9),
+                    "{frame}, drawn {name}, Exif orientation {orientation}, {when}: {got:?}"
+                );
+            };
+            check(&crate::files::probe_bytes("photo.jxl", &bytes).unwrap().meta.regions, "probed");
+            check(&s.catalog.photo(id).unwrap().meta.regions, "imported");
+            let read = s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+            assert_eq!(read["failed"], json!([]), "{read}");
+            check(&s.catalog.photo(id).unwrap().meta.regions, "read again");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// wanikhawar on #4378: a photo stretched to the other shape, not turned, keeps the size its boxes were drawn on, and
+/// the boxes stay where they are when it states that it is upright (Exif orientation 1, or only its XMP does). Apple's roll
+/// near 270 says the pixels were turned after all, one near 0 that they weren't. A photo that states no orientation
+/// gives nothing to tell a stretch by: its boxes go the way of an iPhone photo saved upright, whose app dropped it.
+/// The same under both `regionFrame` settings.
+#[test]
+fn faces_on_an_upright_photo_stretched_to_the_other_shape_stay() {
+    let src = temp_dir("regions-stretched");
+    let img = lightcraft_raster::Rgba8::from_fn(24, 32, |x, y| [(x * 7) as u8, (y * 9) as u8, 90, 255]);
+    let (written, turned) = ([0.2, 0.325, 0.3, 0.475], [0.525, 0.2, 0.675, 0.3]);
+    let silent = turned_face_packet(0).replace(r#" apple-fi:AngleInfoRoll="0""#, "");
+    assert!(!silent.contains("AngleInfoRoll"));
+    let says_upright = silent.replace(r#"rdf:about="""#, r#"rdf:about="" xmlns:tiff="http://ns.adobe.com/tiff/1.0/" tiff:Orientation="1""#);
+    assert_ne!(says_upright, silent);
+    let cases = [
+        ("no-roll", &silent, Some(1), written),
+        ("roll-0", &turned_face_packet(0), Some(1), written),
+        ("roll-270", &turned_face_packet(261), Some(1), turned),
+        ("only-xmp-says", &says_upright, None, written),
+        ("unstated", &silent, None, turned),
+    ];
+    for frame in ["detect", "stored"] {
+        for (name, xmp, orientation, want) in cases {
+            let exif = orientation.map(|o| {
+                use craft_tiff::{ByteOrder, IfdBuilder, TiffWriter, Value, tags as t};
+                let mut ifd0 = IfdBuilder::new();
+                ifd0.set(t::ORIENTATION, Value::Short(vec![o]));
+                TiffWriter::new(ByteOrder::Little, false).write(&[ifd0]).unwrap()
+            });
+            let file = src.join(format!("{frame}-{name}.jpg"));
+            let meta = lightcraft_codecs::EncodeMeta { exif: exif.as_deref(), xmp: Some(xmp), ..Default::default() };
+            std::fs::write(
+                &file,
+                lightcraft_codecs::encode_jpeg(&lightcraft_codecs::EncodeImage::rgba8(&img), 90, Default::default(), &meta).unwrap(),
+            )
+            .unwrap();
+            let mut s = Session::new().with_fs();
+            s.execute("library.xmpPreferences", &json!({"regionFrame": frame})).unwrap();
+            s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+            let id = only(&s);
+            let check = |s: &Session, when: &str| {
+                let r = s.catalog.photo(id).unwrap().meta.regions[0].rect;
+                let got = [r.x0, r.y0, r.x1, r.y1];
+                assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9), "{frame}, {name}, {when}: {got:?}");
+            };
+            check(&s, "imported");
+            let read = s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+            assert_eq!(read["failed"], json!([]), "{read}");
+            check(&s, "read again");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// An iPhone photo shot with the phone upside down and saved upright (as iCloud's JPEG download is): the shape doesn't
+/// say so, but Apple's `AngleInfoRoll` near 180 on most faces does. The boxes are turned half round, once, when the
+/// file states no orientation or states that half turn; one that states Normal shows faces that are upside down in
+/// the picture, and one odd face doesn't turn the others, whether or not they say how they lean. Only faces count.
+/// The same under both `regionFrame` settings.
+#[test]
+fn faces_drawn_upside_down_on_a_photo_saved_upright_land_on_the_faces() {
+    let src = temp_dir("regions-half-turned-pixels");
+    let img = lightcraft_raster::Rgba8::from_fn(32, 24, |x, y| [(x * 7) as u8, (y * 9) as u8, 90, 255]);
+    let (written, turned) = ([0.2, 0.325, 0.3, 0.475], [0.7, 0.525, 0.8, 0.675]);
+    let entry = |packet: &str| {
+        let (a, b) = (packet.find("<rdf:li>").unwrap(), packet.find("</rdf:li>").unwrap() + "</rdf:li>".len());
+        packet[a..b].to_string()
+    };
+    let upright = entry(&turned_face_packet(4));
+    let odd = entry(&turned_face_packet(172));
+    let with = |packet: String, more: &[&str]| packet.replace("</rdf:Seq>", &format!("{}</rdf:Seq>", more.concat()));
+    let silent = upright.replace(r#" apple-fi:AngleInfoRoll="4""#, "");
+    assert_ne!(silent, upright);
+    let focus = |face: &str| face.replace(r#"mwg-rs:Type="Face""#, r#"mwg-rs:Type="Focus""#);
+    let cases = [
+        ("dropped", turned_face_packet(172), None, turned),
+        ("half-turn", turned_face_packet(189), Some(3), turned),
+        ("normal", turned_face_packet(172), Some(1), written),
+        ("upright", turned_face_packet(4), None, written),
+        ("one-odd", with(turned_face_packet(172), &[&upright, &upright]), None, written),
+        ("one-odd-others-silent", with(turned_face_packet(172), &[&silent, &silent]), None, written),
+        ("half-odd", with(turned_face_packet(172), &[&silent]), None, written),
+        ("most-odd", with(turned_face_packet(172), &[&odd, &silent]), None, turned),
+        ("odd-focus-areas", with(turned_face_packet(4), &[&focus(&odd), &focus(&odd)]), None, written),
+        ("upright-focus-areas", with(turned_face_packet(172), &[&focus(&upright), &focus(&silent)]), None, turned),
+    ];
+    for frame in ["detect", "stored"] {
+        for (name, xmp, orientation, want) in &cases {
+            let exif = orientation.map(|o| {
+                use craft_tiff::{ByteOrder, IfdBuilder, TiffWriter, Value, tags as t};
+                let mut ifd0 = IfdBuilder::new();
+                ifd0.set(t::ORIENTATION, Value::Short(vec![o]));
+                TiffWriter::new(ByteOrder::Little, false).write(&[ifd0]).unwrap()
+            });
+            let file = src.join(format!("{frame}-{name}.jpg"));
+            let meta = lightcraft_codecs::EncodeMeta { exif: exif.as_deref(), xmp: Some(xmp), ..Default::default() };
+            std::fs::write(
+                &file,
+                lightcraft_codecs::encode_jpeg(&lightcraft_codecs::EncodeImage::rgba8(&img), 90, Default::default(), &meta).unwrap(),
+            )
+            .unwrap();
+            let mut s = Session::new().with_fs();
+            s.execute("library.xmpPreferences", &json!({"regionFrame": frame})).unwrap();
+            s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+            let id = only(&s);
+            let check = |s: &Session, when: &str| {
+                let r = s.catalog.photo(id).unwrap().meta.regions[0].rect;
+                let got = [r.x0, r.y0, r.x1, r.y1];
+                assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9), "{frame}, {name}, {when}: {got:?}");
+            };
+            check(&s, "imported");
+            let read = s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+            assert_eq!(read["failed"], json!([]), "{read}");
+            check(&s, "read again");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&src);
+}
