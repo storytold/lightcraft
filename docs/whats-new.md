@@ -289,6 +289,12 @@
   photo's metadata, such as each photo the background face scan found faces in, or a new title. They are now made
   again only when a camera, lens, film note or keyword changed, or a photo came or went (part of issue #5537).
 
+### Slider drags with Lens Blur on do less work
+- Dragging Exposure no longer renders the blur again at every step, unless a mask sets the focus or has a blur of its
+  own (it may select by brightness). With the focus on the photo's subject, sliders that come after the blur, such as
+  Contrast, also no longer estimate the subject from the whole photo at every step. The picture is the same
+  (issue #5346).
+
 ### A clearer selection in the filmstrip
 - A selected thumbnail in the filmstrip now has a ring set a little apart from the picture, in place of the grey
   cell behind it. The active photo's ring is the heavier one. The grid, Compare and Survey are unchanged.
