@@ -991,7 +991,167 @@ fn find_missing_matches_renamed_files_by_content() {
     );
     assert_eq!(r["missing"], 1);
     assert_eq!(r["ambiguous"][0]["candidates"].as_array().map(Vec::len), Some(2), "{r}");
+    assert!(found.iter().all(|f| f["verified"] == true), "a content match is the same file: {r}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A renamed file with the same bytes keeps its film recipe. A same-name file whose bytes differ
+/// does not: that match is only a guess, and the Info panel must not show the previous recipe.
+#[test]
+fn find_missing_keeps_a_recipe_only_when_the_bytes_match() {
+    let dir = temp_dir("fuji-missing");
+    let old = dir.join("old");
+    let moved = dir.join("moved");
+    write_png(&old.join("same.png"), 1);
+    write_png(&old.join("guess.png"), 2);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [old.to_string_lossy()]})).unwrap();
+    let recipe = lightcraft_meta::FujiRecipe {
+        rows: vec![lightcraft_meta::FujiRow { tag: 0x1401, label: "Film simulation".into(), value: "Classic Chrome".into() }],
+    };
+    for name in ["same.png", "guess.png"] {
+        let id = s.catalog.photos().find(|p| p.file_name == name).unwrap().id;
+        let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+        meta.fuji_recipe = Some(recipe.clone());
+        meta.fuji_recipe_known = true;
+        s.catalog.apply(lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    }
+    std::fs::create_dir_all(&moved).unwrap();
+    std::fs::rename(old.join("same.png"), moved.join("renamed.png")).unwrap();
+    let mut other = std::fs::read(old.join("guess.png")).unwrap();
+    let n = other.len();
+    other[n - 20] ^= 0xff;
+    std::fs::write(moved.join("guess.png"), &other).unwrap();
+    std::fs::remove_file(old.join("guess.png")).unwrap();
+
+    let r = s.execute("library.findMissing", &json!({"folder": moved.to_string_lossy()})).unwrap();
+    let same = s.catalog.photos().find(|p| p.file_name == "renamed.png").unwrap();
+    assert_eq!(same.meta.fuji_recipe.as_ref().map(|r| r.rows[0].value.as_str()), Some("Classic Chrome"));
+    assert!(same.meta.fuji_recipe_known);
+    let guess = s.catalog.photos().find(|p| p.file_name == "guess.png").unwrap();
+    assert!(guess.meta.fuji_recipe.is_none() && !guess.meta.fuji_recipe_known, "a guessed file is read again");
+    let guessed = r["found"].as_array().unwrap().iter().find(|f| f["to"].as_str().unwrap().ends_with("guess.png")).unwrap();
+    assert_eq!(guessed["verified"], false, "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn find_missing_redo_invalidates_every_relinked_recipe() {
+    use lightcraft_catalog::{Op, Photo, Source};
+
+    let dir = super::TestDir::new("fuji-find-missing-redo");
+    let mut s = Session::new();
+    let recipe = lightcraft_meta::FujiRecipe {
+        rows: vec![lightcraft_meta::FujiRow { tag: 0x1401, label: "Film simulation".into(), value: "Classic Chrome".into() }],
+    };
+    let photos = [("recipe.jpg", Some(recipe)), ("no-recipe.jpg", None)].map(|(name, recipe)| {
+        let dest = dir.join(name);
+        let bytes = name.as_bytes();
+        std::fs::write(&dest, bytes).unwrap();
+        let source = Source::File { path: dir.join("old").join(name).to_string_lossy().into_owned() };
+        let mut photo = Photo::new(s.catalog.alloc_photo_id(), source, name, "JPEG", 48, 32, CLOCK);
+        photo.file_size = bytes.len() as u64;
+        photo.content_hash = Some(lightcraft_preview::hash_bytes(bytes).to_string());
+        photo.meta.camera = "FUJIFILM X-T5".into();
+        photo.meta.title = name.into();
+        photo.meta.fuji_recipe = recipe;
+        photo.meta.fuji_recipe_known = true;
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(photo.clone()) }).unwrap();
+        (photo, dest)
+    });
+
+    let result = s.execute("library.findMissing", &json!({"folder": dir.to_string_lossy()})).unwrap();
+    let found = result["found"].as_array().unwrap();
+    assert_eq!(found.len(), photos.len(), "{result}");
+    assert!(found.iter().all(|hit| hit["verified"] == true), "{result}");
+    for (original, dest) in &photos {
+        let photo = s.catalog.photo(original.id).unwrap();
+        assert_eq!(photo.library_file(), dest.to_str());
+        assert_eq!(photo.meta, original.meta);
+    }
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    for (original, dest) in &photos {
+        assert_eq!(s.catalog.photo(original.id).unwrap().source, original.source);
+        std::fs::write(dest, b"replacement bytes").unwrap();
+    }
+    s.execute("edit.redo", &json!({})).unwrap();
+    for (original, dest) in &photos {
+        let photo = s.catalog.photo(original.id).unwrap();
+        assert_eq!(photo.library_file(), dest.to_str());
+        assert!(photo.meta.fuji_recipe.is_none() && !photo.meta.fuji_recipe_known, "{}", original.file_name);
+        assert_eq!(photo.meta.title, original.meta.title);
+    }
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    for (original, _) in &photos {
+        let photo = s.catalog.photo(original.id).unwrap();
+        assert_eq!(photo.source, original.source);
+        assert_eq!(photo.meta, original.meta);
+    }
+}
+
+/// Submitted plans are only hints: invalidate recipes without blocking the UI on file reads.
+#[test]
+fn find_missing_submitted_plans_invalidate_recipes_without_io() {
+    use crate::cmd::missing::{find_candidates, plan_find_missing};
+
+    for case in ["changed", "missing", "no-hash", "same"] {
+        let dir = temp_dir(&format!("fuji-plan-{case}"));
+        let old = dir.join("old.png");
+        let moved = dir.join("moved");
+        write_png(&old, 1);
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [old.to_string_lossy()]})).unwrap();
+        let id = s.catalog.photos().next().unwrap().id;
+        let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+        meta.fuji_recipe = Some(lightcraft_meta::FujiRecipe {
+            rows: vec![lightcraft_meta::FujiRow { tag: 0x1401, label: "Film simulation".into(), value: "Classic Chrome".into() }],
+        });
+        meta.fuji_recipe_known = true;
+        s.catalog.apply(lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta.clone()) }).unwrap();
+        std::fs::create_dir_all(&moved).unwrap();
+        let dest = moved.join("new.png");
+        std::fs::rename(&old, &dest).unwrap();
+        let plan = plan_find_missing(&find_candidates(&s), &moved.to_string_lossy()).unwrap().to_json();
+        assert_eq!(plan["found"][0]["verified"], true);
+        if case == "no-hash" {
+            let ph = s.catalog.photo(id).unwrap();
+            let op = lightcraft_catalog::Op::SetContent {
+                id,
+                width: ph.width,
+                height: ph.height,
+                file_size: ph.file_size,
+                content_hash: None,
+                preview_only: ph.preview_only.clone(),
+                preview_checked: ph.preview_checked.clone(),
+            };
+            s.catalog.apply(op).unwrap();
+            let revision = s.catalog.revision;
+            let result = s.execute("library.findMissing", &plan).unwrap();
+            assert_eq!(result["found"], json!([]), "the catalog lost the hash the worker verified: {result}");
+            assert_eq!(result["missing"], 1, "{result}");
+            assert_eq!(s.catalog.revision, revision, "a skipped plan makes no edit");
+            let photo = s.catalog.photo(id).unwrap();
+            assert_eq!(photo.meta.fuji_recipe, meta.fuji_recipe);
+            assert!(photo.meta.fuji_recipe_known);
+            let _ = std::fs::remove_dir_all(&dir);
+            continue;
+        }
+        match case {
+            "changed" => std::fs::write(&dest, b"replacement bytes").unwrap(),
+            "missing" => std::fs::remove_file(&dest).unwrap(),
+            _ => {}
+        }
+        let result = s.execute("library.findMissing", &plan).unwrap();
+        let photo = s.catalog.photo(id).unwrap();
+        assert!(photo.meta.fuji_recipe.is_none(), "{case}");
+        assert!(!photo.meta.fuji_recipe_known, "{case}");
+        assert_eq!(result["found"][0]["verified"], true, "the planning hint is not current proof: {case}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.catalog.photo(id).unwrap().meta.fuji_recipe, meta.fuji_recipe);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// A renamed file whose size is unknown (0) but whose content hash is known is still found by
@@ -1323,6 +1483,215 @@ fn find_missing_does_not_take_a_look_alike_for_a_file_name_with_a_backslash() {
     assert!(matches!(&s.catalog.photo(id).unwrap().source, Source::File { path } if *path == gone), "not relinked to b.jpg: {r}");
     assert_eq!(r["ambiguous"][0]["candidates"].as_array().map(Vec::len), Some(2), "both reported: {r}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A PNG whose Exif records an exposure, a position and a capture time; `xmp` replaces the capture time.
+fn write_png_with_exposure(path: &Path, seed: u8, xmp: Option<&str>) {
+    let capture = lightcraft_meta::DateTime { year: 2019, month: 7, day: 4, hour: 6, minute: 30, ..Default::default() };
+    let exif = lightcraft_meta::write_exif(&lightcraft_meta::Metadata {
+        exposure_time: Some(1.0 / 250.0),
+        f_number: Some(2.8),
+        iso: Some(400),
+        focal_length: Some(35.0),
+        gps: Some(lightcraft_meta::Gps { latitude: 43.7904, longitude: -110.6818, altitude: None }),
+        capture_time: xmp.is_none().then_some(capture),
+        ..Default::default()
+    });
+    write_png_with_metadata(path, seed, Some(&exif), xmp);
+}
+
+/// The exposure a photo's record holds: shutter, aperture, ISO and focal length.
+fn exposure(p: &lightcraft_catalog::Photo) -> (&str, Option<f32>, Option<u32>, Option<f32>) {
+    (&p.meta.shutter, p.meta.aperture, p.meta.iso, p.meta.focal_mm)
+}
+
+/// A library with the one photo of a Lightroom catalog whose file was absent at the import, so never read; the
+/// catalog gives it the capture time `captured`, if any. With the folder to remove and the record.
+fn never_read_photo(tag: &str, captured: Option<&str>) -> (PathBuf, Session, std::sync::Arc<lightcraft_catalog::Photo>) {
+    use crate::lightroom_fixture as fixture;
+    let dir = fixture::dir(tag);
+    let mut tables = fixture::one_photo(&dir.join("originals"), "s = { Exposure2012 = 1.25 }");
+    if let Some(captured) = captured {
+        let images = tables.iter_mut().find(|t| t.name == "Adobe_images").unwrap();
+        images.columns = "id_local INTEGER PRIMARY KEY, id_global UNIQUE NOT NULL, fileFormat NOT NULL DEFAULT 'unset', fileHeight, fileWidth, masterImage INTEGER, pick NOT NULL DEFAULT 0, rating, rootFile INTEGER NOT NULL DEFAULT 0, captureTime";
+        images.rows[0].push(fixture::text(captured));
+    }
+    let catalog = dir.join("test.lrcat");
+    fixture::write(&catalog, &tables);
+    let mut s = Session::new().with_fs();
+    crate::lightroom_catalog::import(&mut s, &catalog, false).unwrap();
+    let photo = s.catalog.photos().next().unwrap().clone();
+    assert!(photo.content_hash.is_none(), "the record was never read");
+    assert_eq!(exposure(&photo), ("", None, None, None));
+    (dir, s, photo)
+}
+
+/// What a file import reads of `path`.
+fn read_at_import(path: &Path) -> std::sync::Arc<lightcraft_catalog::Photo> {
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
+    s.catalog.photos().next().unwrap().clone()
+}
+
+/// Issue #3965: a Lightroom catalog import leaves a photo whose file was absent as a record made from the catalog's
+/// row alone. Locating its file is the first read of it, so the exposure and the capture time are filled as a file
+/// import reads them.
+#[test]
+fn locating_a_never_read_photo_fills_its_exposure() {
+    let (dir, mut s, before) = never_read_photo("relink-never-read", None);
+    assert_eq!(before.captured, None);
+    let found = dir.join("found/test.png");
+    write_png_with_exposure(&found, 3, None);
+    s.execute("photo.relink", &json!({"id": before.id.0, "path": found.to_string_lossy()})).unwrap();
+    let read = read_at_import(&found);
+    assert!(matches!(exposure(&read), (shutter, Some(_), Some(_), Some(_)) if !shutter.is_empty()), "{:?}", read.meta);
+    assert!(read.captured.is_some());
+    let after = s.catalog.photo(before.id).unwrap();
+    assert_eq!(exposure(after), exposure(&read));
+    assert_eq!(after.meta.exposure_time, read.meta.exposure_time);
+    assert_eq!(after.captured, read.captured);
+    // one undo step: the old path, and the record as the catalog import left it
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(before.id).unwrap(), &before);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The fill takes nothing from the record: the capture time the catalog gave and a field set by hand stay, beside
+/// the fields the file fills.
+#[test]
+fn locating_a_never_read_photo_keeps_what_its_record_holds() {
+    let (dir, mut s, imported) = never_read_photo("relink-never-read-kept", Some("2001-02-03T04:05:06"));
+    assert!(imported.captured.is_some(), "the catalog's capture time was read");
+    let found = dir.join("found/test.png");
+    write_png_with_exposure(&found, 5, None);
+    let read = read_at_import(&found);
+    assert_ne!(read.captured, imported.captured);
+    let mut meta = imported.meta.clone();
+    meta.iso = read.meta.iso.map(|iso| iso * 2);
+    s.catalog.apply(lightcraft_catalog::Op::SetMeta { id: imported.id, meta: Box::new(meta.clone()) }).unwrap();
+    s.execute("photo.relink", &json!({"id": imported.id.0, "path": found.to_string_lossy()})).unwrap();
+    let after = s.catalog.photo(imported.id).unwrap();
+    assert_eq!(after.captured, imported.captured);
+    assert_eq!(after.meta.iso, meta.iso);
+    assert_eq!(after.meta.aperture, read.meta.aperture, "the empty fields are filled");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A position removed by hand does not come back from the file: only what nobody touched is filled.
+#[test]
+fn locating_a_never_read_photo_keeps_its_removed_position() {
+    let (dir, mut s, imported) = never_read_photo("relink-never-read-position", None);
+    let id = imported.id.0;
+    s.execute("photo.setGps", &json!({"ids": [id], "lat": 10.0, "lon": 20.0})).unwrap();
+    s.execute("photo.removeGps", &json!({"ids": [id]})).unwrap();
+    let found = dir.join("found/test.png");
+    write_png_with_exposure(&found, 7, None);
+    assert!(read_at_import(&found).meta.gps.is_some());
+    s.execute("photo.relink", &json!({"id": id, "path": found.to_string_lossy()})).unwrap();
+    let after = s.catalog.photo(imported.id).unwrap();
+    assert_eq!(after.meta.gps, None);
+    assert!(after.meta.aperture.is_some(), "the empty fields are filled");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// With automatic XMP writing on, the sidecar beside the located file is left alone, also by undo and redo: it was
+/// never read, so a write would take out what the catalog does not know.
+#[test]
+fn locating_a_never_read_photo_leaves_its_unread_sidecar() {
+    let (dir, mut s, imported) = never_read_photo("relink-never-read-sidecar", None);
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    let found = dir.join("found/test.png");
+    write_png_with_exposure(&found, 8, None);
+    let sidecar = found.with_extension("xmp");
+    let xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title><rdf:Alt><rdf:li xml:lang="x-default">Teton dawn</rdf:li></rdf:Alt></dc:title></rdf:Description></rdf:RDF></x:xmpmeta>"#;
+    std::fs::write(&sidecar, xmp).unwrap();
+    s.execute("photo.relink", &json!({"id": imported.id.0, "path": found.to_string_lossy()})).unwrap();
+    assert!(s.catalog.photo(imported.id).unwrap().meta.aperture.is_some(), "the empty fields are filled");
+    let unread = || std::fs::read_to_string(&sidecar).unwrap() == xmp;
+    assert!(unread(), "after the relink");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(unread(), "after undo");
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(s.catalog.photo(imported.id).unwrap().meta.aperture.is_some(), "filled again");
+    assert!(unread(), "after redo");
+    // located while an import was running, which then folds the steps made since into one, all but this one
+    s.execute("album.create", &json!({"name": "Meanwhile"})).unwrap();
+    s.merge_undo(2, "Add 1 Photo");
+    for command in ["edit.undo", "edit.undo", "edit.redo", "edit.redo"] {
+        s.execute(command, &json!({})).unwrap();
+        assert!(unread(), "after {command} beside another step");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// An import that ran while the photo was located still folds its own steps into one: one Undo takes them all
+/// back and leaves the photo located. A photo edited before it was located keeps that order.
+#[test]
+fn locating_a_never_read_photo_leaves_the_steps_around_it_one_step() {
+    for rated in [false, true] {
+        let (dir, mut s, imported) = never_read_photo(if rated { "relink-merge-rated" } else { "relink-merge" }, None);
+        let found = dir.join("found/test.png");
+        write_png_with_exposure(&found, 9, None);
+        let (undo0, albums) = (s.undo.len(), s.catalog.albums().count());
+        s.execute("album.create", &json!({"name": "Before"})).unwrap();
+        if rated {
+            s.execute("photo.rate", &json!({"ids": [imported.id.0], "rating": 4})).unwrap();
+        }
+        s.execute("photo.relink", &json!({"id": imported.id.0, "path": found.to_string_lossy()})).unwrap();
+        let located = s.catalog.photo(imported.id).unwrap().clone();
+        s.execute("album.create", &json!({"name": "After"})).unwrap();
+        s.merge_undo(s.undo.len() - undo0, "Add 1 Photo");
+        assert_eq!(s.undo.len(), undo0 + 2, "rated: {rated}");
+        // the folded step is on top, unless it holds the rating the relink came after
+        let (first, second) = if rated { ("Relink Photo", "Add 1 Photo") } else { ("Add 1 Photo", "Relink Photo") };
+        assert_eq!(s.undo.last().unwrap().label, first);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.catalog.albums().count(), if rated { albums + 2 } else { albums }, "rated: {rated}");
+        assert_eq!(s.undo.last().unwrap().label, second);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.catalog.albums().count(), albums);
+        assert_eq!(s.catalog.photo(imported.id).unwrap(), &imported);
+        s.execute("edit.redo", &json!({})).unwrap();
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.catalog.albums().count(), albums + 2);
+        assert_eq!(s.catalog.photo(imported.id).unwrap(), &located);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// A scan dated by its year alone: the catalog takes no such capture time, so the photo is located without one
+/// instead of the relink being refused.
+#[test]
+fn locating_a_never_read_photo_dated_by_a_year_alone_still_relinks() {
+    const XMP: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/" photoshop:DateCreated="1983"/></rdf:RDF></x:xmpmeta>"#;
+    let (dir, mut s, before) = never_read_photo("relink-never-read-year", None);
+    let found = dir.join("found/test.png");
+    write_png_with_exposure(&found, 6, Some(XMP));
+    s.execute("photo.relink", &json!({"id": before.id.0, "path": found.to_string_lossy()})).unwrap();
+    let after = s.catalog.photo(before.id).unwrap();
+    assert_ne!(after.source, before.source);
+    assert_eq!(after.captured, None);
+    assert!(after.meta.aperture.is_some(), "the rest of the file's details are filled");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Locating the moved file of a photo that was read at import fills nothing in: a field cleared by hand stays empty.
+#[test]
+fn locating_a_read_photo_keeps_a_cleared_field() {
+    let dir = super::TestDir::new("relink-read");
+    let (old, new) = (dir.join("old/a.png"), dir.join("moved/a.png"));
+    write_png_with_exposure(&old, 4, None);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [old.to_string_lossy()]})).unwrap();
+    let id = s.active().unwrap();
+    assert!(s.catalog.photo(id).unwrap().content_hash.is_some(), "the record was read");
+    assert!(s.catalog.photo(id).unwrap().meta.gps.is_some());
+    s.execute("photo.removeGps", &json!({"ids": [id.0]})).unwrap();
+    let before = s.catalog.photo(id).unwrap().meta.clone();
+    std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+    std::fs::rename(&old, &new).unwrap();
+    s.execute("photo.relink", &json!({"id": id.0, "path": new.to_string_lossy()})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().meta, before);
 }
 
 #[test]
@@ -7723,6 +8092,50 @@ fn the_import_commit_reads_no_pixels_for_an_auto_white_balance() {
     let _ = std::fs::remove_dir_all(src);
 }
 
+/// The reads an import makes for a preset on Auto, whether or not it converts a negative too, and the parallel work inside
+/// each decode, run on a pool of their own that leaves part of the machine to the interactive work of the global pool.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_auto_reads_of_an_import_stay_on_their_bounded_pool() {
+    use rayon::prelude::*;
+    use std::{
+        collections::HashSet,
+        sync::{Arc, Mutex},
+        thread::{ThreadId, current},
+    };
+    let src = temp_dir("auto-wb-pool");
+    let paths: Vec<String> = (0..4u8)
+        .map(|i| {
+            let path = src.join(format!("{i}.png"));
+            write_png(&path, 40 + i * 40);
+            path.to_string_lossy().into_owned()
+        })
+        .collect();
+    let pool = crate::import::auto_read_pool().expect("the pool starts");
+    let own: HashSet<ThreadId> = pool.broadcast(|_| current().id()).into_iter().collect();
+    let auto = auto_foreign_preset();
+    let converting = converting_preset("user.0.auto-converting", json!({"wb": auto.settings["wb"]}));
+    for preset in [auto, converting] {
+        let name = preset.name.clone();
+        let mut s = Session::new().with_fs();
+        let decode = s.media.file_loader.clone().unwrap();
+        let ran_on = Arc::new(Mutex::new(HashSet::<ThreadId>::new()));
+        let seen = ran_on.clone();
+        s.media.file_loader = Some(Arc::new(move |path, edge, with| {
+            let nested: Vec<ThreadId> = (0..256).into_par_iter().map(|_| current().id()).collect();
+            seen.lock().unwrap().extend(nested.into_iter().chain([current().id()]));
+            decode(path, edge, with)
+        }));
+        let opts = crate::import::ImportOptions { preset: Some(preset), ..Default::default() };
+        crate::import::ImportJob::new(&mut s, opts).unwrap().prepare(&paths, &std::sync::atomic::AtomicBool::new(false));
+        let ran_on = ran_on.lock().unwrap();
+        assert!(!ran_on.is_empty() && ran_on.is_subset(&own), "{name}: a read ran outside the import's pool");
+    }
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    assert!(cores <= 2 || own.len() < cores, "the pool leaves no core free");
+    let _ = std::fs::remove_dir_all(src);
+}
+
 fn auto_foreign_preset() -> lightcraft_develop::Preset {
     lightcraft_develop::Preset {
         id: "user.0.auto-foreign".into(),
@@ -8349,6 +8762,63 @@ fn the_import_look_of_a_converted_import_gets_the_auto_of_its_own_unconverted_po
     assert_ne!((look.wb.temp, look.wb.tint), (3000.0, 40.0), "not the preset's numbers");
     assert_ne!((look.wb.temp, look.wb.tint), (p.develop.wb.temp, p.develop.wb.tint), "not the converted positive's Auto");
     let _ = std::fs::remove_dir_all(src);
+}
+
+/// An infrared negative and its stock Before look each get the Auto of their own decode and conversion.
+#[test]
+fn an_infrared_negative_import_measures_auto_for_its_stock_before_look() {
+    use crate::import::ImportOptions;
+    use lightcraft_develop::DevelopSettings;
+    use std::sync::Arc;
+
+    let dir = super::TestDir::new("negative-import-infrared-before");
+    std::fs::write(dir.join("one.arw"), b"mock raw").unwrap();
+    let sidecar = DevelopSettings { infrared: true, ..Default::default() };
+    let settings = serde_json::to_string(&sidecar).unwrap();
+    let packet = lightcraft_meta::write_xmp_lc(&Default::default(), &[("settings", &settings)]);
+    std::fs::write(dir.join("one.xmp"), packet).unwrap();
+
+    let stock = lightcraft_raster::Rgb32f::from_fn(96, 64, |x, y| {
+        [0.1 + 0.3 * x as f32 / 96.0, 0.08 + 0.25 * y as f32 / 64.0, 0.05 + 0.2 * (x + y) as f32 / 160.0]
+    });
+    let infrared = lightcraft_raster::Rgb32f::from_fn(96, 64, |x, y| {
+        let [r, g, b] = stock.get(x, y);
+        [b, g, r]
+    });
+    let info = lightcraft_pipeline::SourceInfo { raw: true, relative_wb: true, ..Default::default() };
+    for before_converts in [false, true] {
+        let mut s = Session::new().with_fs();
+        s.media.file_probe = Some(Arc::new(|_| {
+            Ok(crate::media::ProbeInfo {
+                kind: lightcraft_catalog::MediaKind::Raw,
+                format: "ARW".into(),
+                width: 96,
+                height: 64,
+                ..Default::default()
+            })
+        }));
+        let (stock_read, infrared_read, info_read) = (stock.clone(), infrared.clone(), info.clone());
+        s.media.file_loader =
+            Some(Arc::new(move |_, _, with| Ok((if with.infrared { infrared_read.clone() } else { stock_read.clone() }, info_read.clone()))));
+        let mut default = auto_foreign_preset();
+        if before_converts {
+            default.settings["negative"] = json!({"enabled": true});
+        }
+        s.import_defaults.raw_preset = Some(default.id.clone());
+        s.presets.push(default);
+        let convert = converting_preset("user.2.auto-convert", json!({"wb": {"mode": "auto", "temp": 2500.0, "tint": -10.0, "scale": "kelvin"}}));
+        let p = import_with_opts(&mut s, &dir, "one.arw", ImportOptions { preset: Some(convert), ..Default::default() });
+        let look = p.import_look.as_ref().expect("the default preset's look");
+        assert!(p.develop.infrared && p.develop.negative.measured.is_some());
+        assert!(!look.infrared);
+        assert_eq!(look.negative.enabled, before_converts);
+        assert_eq!(look.negative.measured.is_some(), before_converts, "the look is measured on its own scan");
+        for (d, pixels) in [(&p.develop, &infrared), (look, &stock)] {
+            let mut expected = (**d).clone();
+            crate::work_out_auto_wb(pixels, &info, &mut expected);
+            assert_eq!(d.wb, expected.wb, "infrared: {}, converts: {}", d.infrared, d.negative.enabled);
+        }
+    }
 }
 
 /// A sidecar that selects Auto white balance without numbers (`crs:WhiteBalance="Auto"`) is given the photo's own Auto

@@ -2,6 +2,7 @@
 //! `finish` kernel reads (`F_*` constants, generated from [`FIELDS`]), plus its auxiliary tables.
 
 use lightcraft_develop::VignetteStyle;
+use lightcraft_pipeline::OutputDepth;
 use lightcraft_pipeline::colorops::POINT_WORDS;
 use lightcraft_pipeline::finish::{FinishParams, GrainModel, MASK_TERMS, srgb_lut};
 
@@ -10,9 +11,9 @@ use crate::ctx::{FailKind, fail};
 /// Entries per tone-curve table (`lightcraft_pipeline::finish` builds them at this size).
 pub const CURVE_N: u32 = 1024;
 
-/// Set on every word of a float render's output: the values are at least 0, so the sign bit is
-/// free, and it tells a written 0 from a word the kernel never reached.
+/// Set on every deep output word to distinguish a written zero from a missing sample.
 pub const DEEP_WRITTEN: u32 = 1 << 31;
+pub const DEEP_U16: u32 = 2;
 
 /// Field name and number of 32-bit words.
 const FIELDS: &[(&str, usize)] = &[
@@ -180,8 +181,8 @@ const FIELDS: &[(&str, usize)] = &[
     ("LR_SH", 1),
     ("LR_SH_ALPHA", 1),
     ("LR_SH_TAB", lightcraft_pipeline::proraw::LR_KNOTS),
-    // a float render (`finish_deep`): the exact sRGB curve, and three words per pixel in `out`, each
-    // a linear value with `DEEP_WRITTEN` set
+    // 0 = packed RGBA8; deep renders use the exact sRGB curve and three marked words per pixel.
+    // 1 = linear float bits, DEEP_U16 = display-encoded U16 samples.
     ("DEEP", 1),
 ];
 
@@ -312,11 +313,9 @@ fn proraw_fields(p: &mut Block, aux: &mut Vec<f32>, fp: &FinishParams) {
 /// mask terms | light operator tables | ProRAW tone tables | LUT profile) for `fp` with `masks` (their local adjustments' terms). The crystal
 /// grain's tables go after `aux` in the kernel's buffer ([`crate::render`] copies them there).
 ///
-/// `deep`: the kernel writes float samples, as the pipeline's `finish_deep` does.
-///
 /// A curve whose length is not [`CURVE_N`] fails the render ([`FailKind::Fatal`]) and returns an
 /// empty parameter block with a truncated aux table, which the caller discards (CPU fallback).
-pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Present, deep: bool, grid_groups: u32) -> (Vec<u32>, Vec<f32>) {
+pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Present, depth: OutputDepth, grid_groups: u32) -> (Vec<u32>, Vec<f32>) {
     let (tone, chroma): (&[f32], &[f32]) = match &fp.proraw {
         Some(map) => (map.lut(), &[1.0; lightcraft_pipeline::tone::CHROMA_N]),
         None => (fp.tone.lut(), fp.tone.chroma_lut()),
@@ -405,7 +404,14 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Pr
         p.fs("CHROMA_REF_M", bound.reference.as_flattened());
         p.fs("CHROMA_NEED", &bound.need);
     }
-    p.b("DEEP", deep);
+    p.u(
+        "DEEP",
+        match depth {
+            OutputDepth::U8 => 0,
+            OutputDepth::F32Linear | OutputDepth::F32Hdr => 1,
+            OutputDepth::U16 => DEEP_U16,
+        },
+    );
     p.u("GRID_GROUPS", grid_groups);
     p.u("W", fp.w as u32);
     p.u("H", fp.h as u32);
