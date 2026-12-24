@@ -3,7 +3,7 @@ use super::Tokens;
 /// Reserve the actual translated tag button width beside a template field.
 pub(crate) fn tag_field_width(ui: &egui::Ui) -> f32 {
     let t = Tokens::get(ui.ctx());
-    let galley = ui.painter().layout_no_wrap(crate::i18n::tr("Tags").to_string(), t.semibold(11.5), t.text);
+    let galley = ui.painter().layout_no_wrap(crate::i18n::tr("Tags").to_string(), crate::widgets::text_button_font(ui), t.text);
     (ui.available_width() - (galley.size().x + 18.0).max(37.0) - ui.spacing().item_spacing.x).max(80.0)
 }
 
@@ -25,7 +25,16 @@ pub(crate) fn tag_toggle(ui: &mut egui::Ui, key: &str) -> bool {
 /// there is no unknown tag: a warning that appears or goes as the template is typed must not resize the dialog and
 /// move the fields below it (or, in a centred dialog, the field above it) out from under the pointer.
 pub(crate) fn unknown_tags_warning(ui: &mut egui::Ui, template: &str) {
-    let unknown = lightcraft_engine::rename::unknown_tokens(template);
+    show_unknown_tags(ui, lightcraft_engine::rename::unknown_tokens(template));
+}
+
+pub(super) fn import_unknown_tags_warning(ui: &mut egui::Ui, template: &str) {
+    let mut unknown = lightcraft_engine::rename::unknown_tokens(template);
+    unknown.retain(|tag| !lightcraft_engine::import::import_tag(tag));
+    show_unknown_tags(ui, unknown);
+}
+
+fn show_unknown_tags(ui: &mut egui::Ui, unknown: Vec<String>) {
     let text = if unknown.is_empty() {
         String::new()
     } else {
@@ -88,9 +97,19 @@ pub(crate) fn template_field(ui: &mut egui::Ui, name: &str, label: &str, value: 
 /// meaning and an example, the `{date:…}` directives and how templates behave. Clicking a tag
 /// (`button:<key>Tag-<i>`) inserts it at the cursor of the field `edit_id`.
 pub(crate) fn tag_help(ui: &mut egui::Ui, key: &str, text: &mut String, edit_id: egui::Id) {
+    tag_help_with(ui, key, text, edit_id, None);
+}
+
+pub(super) fn tag_help_with(
+    ui: &mut egui::Ui,
+    key: &str,
+    text: &mut String,
+    edit_id: egui::Id,
+    extra: impl IntoIterator<Item = (&'static lightcraft_engine::rename::TokenHelp, String)>,
+) {
     use lightcraft_engine::rename::{DATE_DIRECTIVES, TEMPLATE_NOTES, TOKENS, token_example};
     let t = Tokens::get(ui.ctx());
-    egui::Frame::new().fill(t.inset).corner_radius(4.0).inner_margin(6.0).show(ui, |ui| {
+    egui::Frame::new().fill(t.inset).corner_radius(4.0).inner_margin(craft::ui::runtime::env::Env::of(ui).tokens.space.pad.control).show(ui, |ui| {
         ui.label(
             egui::RichText::new(crate::i18n::tr("Click a tag to insert it. Examples are for IMG_0042.CR3 taken 14 Jan 2026, 05:58:48."))
                 .color(t.text_dim)
@@ -98,7 +117,7 @@ pub(crate) fn tag_help(ui: &mut egui::Ui, key: &str, text: &mut String, edit_id:
         );
         egui::ScrollArea::vertical().id_salt((key, "tags")).max_height(170.0).show(ui, |ui| {
             egui::Grid::new((key, "tag-grid")).num_columns(3).spacing([10.0, 2.0]).show(ui, |ui| {
-                for (i, tok) in TOKENS.iter().enumerate() {
+                for (i, (tok, example)) in TOKENS.iter().map(|tok| (tok, token_example(tok.tag))).chain(extra).enumerate() {
                     use craft::ui::contract::{Props as _, Show as _};
                     let tip = if tok.aliases.is_empty() {
                         crate::i18n::tr("Insert at the cursor").to_string()
@@ -118,7 +137,7 @@ pub(crate) fn tag_help(ui: &mut egui::Ui, key: &str, text: &mut String, edit_id:
                         insert_at_cursor(ui.ctx(), edit_id, text, tok.tag);
                     }
                     ui.label(egui::RichText::new(crate::i18n::tr(tok.meaning)).color(t.text_label));
-                    ui.label(egui::RichText::new(token_example(tok.tag)).monospace().color(t.text_dim));
+                    ui.label(egui::RichText::new(example).monospace().color(t.text_dim));
                     ui.end_row();
                 }
             });

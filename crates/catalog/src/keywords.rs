@@ -336,6 +336,25 @@ pub struct KeywordNode {
 }
 
 impl Catalog {
+    /// Match the listed names of an assigned keyword or any of its parents.
+    /// Keep synonyms on the list, never copied into per-photo search text.
+    pub(crate) fn matches_synonym(&self, keywords: &[String], matches: impl Fn(&str) -> bool) -> bool {
+        if keywords.is_empty() {
+            return false;
+        }
+        let depth = self.synonym_depth();
+        depth > 0
+            && keywords.iter().any(|keyword| {
+                let path = keyword.to_lowercase();
+                upper_levels(&path)
+                    .chain(std::iter::once(path.as_str()))
+                    .take(depth)
+                    .filter_map(|level| self.keyword_list.get(level))
+                    .flat_map(|k| &k.info.synonyms)
+                    .any(|synonym| matches(synonym))
+            })
+    }
+
     /// The keyword tree: every keyword level with photo counts, sorted by name (case-insensitive).
     pub fn keyword_tree(&self) -> Vec<KeywordNode> {
         use std::collections::HashMap;

@@ -2,6 +2,7 @@ use super::appearance::appearance;
 use super::widgets::{check, choices, heading, hint, path_label, row};
 use super::{GridBadges, LightcraftApp, RichText, Tokens, Value, json};
 use crate::widgets::register;
+use craft::theme::TypeRole;
 
 // ---------------------------------------------------------------------------------- Interface
 
@@ -57,13 +58,13 @@ fn monitor_profile_sdk(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         }
     });
     if let Some(e) = &app.display_error {
-        ui.label(RichText::new(e).size(11.0).color(t.reject));
+        ui.label(RichText::new(e).font(Tokens::role(ui, TypeRole::Caption)).color(t.error));
     }
     if let Some(d) = &current {
         let info = d.describe();
         if !screen {
             row(ui, t, crate::i18n::tr("File"), |ui| {
-                path_label(ui, "settingsDisplayFile", &d.path, egui::FontId::proportional(11.0), t.text_dim, 0.0);
+                path_label(ui, "settingsDisplayFile", &d.path, Tokens::role(ui, TypeRole::Caption), t.text_dim, 0.0);
             });
         }
         row(ui, t, crate::i18n::tr("Type"), |ui| {
@@ -77,7 +78,7 @@ fn monitor_profile_sdk(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
             let p = &info["primaries"];
             let xy = |(k, l): (&str, &str)| format!("{l} {:.3}, {:.3}", p[k][0].as_f64().unwrap_or(0.0), p[k][1].as_f64().unwrap_or(0.0));
             let text = [("red", "R"), ("green", "G"), ("blue", "B")].map(xy).join("   ");
-            ui.label(RichText::new(text).size(11.0).color(t.text_dim));
+            ui.label(RichText::new(text).font(Tokens::role(ui, TypeRole::Caption)).color(t.text_dim));
         });
     }
     hint(
@@ -116,6 +117,7 @@ pub(super) fn interface_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Toke
     });
     heading(ui, t, "Filmstrip");
     check(ui, "settings.filmNames", &mut app.ui.settings.film_names, "Show file names");
+    hint(ui, t, "When off, a photo's name and format show while it is under the pointer or has the keyboard focus.");
     check(ui, "settings.filmBadges", &mut app.ui.settings.film_badges, "Show ratings, flags and edit badges");
     heading(ui, t, "Grid");
     row(ui, t, crate::i18n::tr("Ratings & flags"), |ui| {
@@ -145,6 +147,23 @@ pub(super) fn interface_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Toke
         choices(ui, "settingsInfo", &[(I::Off, "Off"), (I::Basic, "Info 1"), (I::Exposure, "Info 2")], &mut app.ui.info_overlay);
     });
     hint(ui, t, crate::i18n::tr("View → Loupe Overlay → View Options chooses the lines Info 1 and Info 2 show."));
+    heading(ui, t, "Develop");
+    row(ui, t, crate::i18n::tr("Temp slider scale"), |ui| {
+        use lightcraft_develop::KelvinScale as K;
+        choices(
+            ui,
+            "settingsTempScale",
+            &[(K::Lightroom, "Standard"), (K::Logarithmic, "Logarithmic"), (K::Mired, "Even in mireds")],
+            &mut app.ui.settings.temp_scale,
+        );
+    });
+    hint(
+        ui,
+        t,
+        crate::i18n::tr(
+            "How the Kelvin Temp slider of raw photos spreads 2000–50000 K: standard (linear to 7000 K in the middle, then logarithmic), logarithmic throughout, or even in mireds, where every step is the same colour shift. Only the slider changes, not the photo.",
+        ),
+    );
 }
 
 /// View ▸ Loupe Overlay ▸ View Options… (⌘J), Lightroom Classic's Loupe View tab: whether the info overlay shows and
@@ -304,8 +323,8 @@ pub(super) fn duration_slider(
 // ---------------------------------------------------------------------------- Display profile
 
 /// `app.displayProfile {path?: string | null}`: show previews through this monitor ICC profile
-/// (`""` or `null`: none, the profile of the screen showing the window where the host knows it
-/// (macOS), else the display is treated as sRGB) and keep it as the setting; no `path`: report
+/// (`""` or `null`: none, the profile of the screen showing the window where the host knows it,
+/// else the display is treated as sRGB) and keep it as the setting; no `path`: report
 /// only. A file that can't be used is an error and changes nothing. Returns the profile in use:
 /// `{path, description, kind (matrix|lut), primaries {red, green, blue: [x, y]}}`, with
 /// `path: null, screen: true` for the screen's profile.
@@ -324,9 +343,7 @@ pub fn display_profile(app: &mut LightcraftApp, p: &Value) -> Result<Value, Stri
         app.display_error = None;
         app.screen_profile = None;
         app.screen_profile_read = None;
-        if app.ui.settings.display_profile.is_empty() {
-            app.apply_screen_profile();
-        }
+        app.apply_screen_profile();
     }
     Ok(match app.renderer.display() {
         Some(d) if d.path == crate::SCREEN_PROFILE => {

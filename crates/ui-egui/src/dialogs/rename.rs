@@ -111,19 +111,25 @@ pub(crate) fn rename_preview(
 ) -> (Option<Vec<lightcraft_engine::rename::RenamePlan>>, usize) {
     use std::hash::{Hash, Hasher};
     type Rows = std::sync::Arc<std::sync::Mutex<Option<Vec<lightcraft_engine::rename::RenamePlan>>>>;
-    let ids = app.session.selected();
-    let photos = lightcraft_engine::rename::rename_photos(&app.session.catalog, &ids);
-    let total = photos.len();
+    // numbered in the grid's order, as `photo.rename` numbers the selection (put in that order only
+    // when the template, start number, selection, view or catalog changed: not once per frame)
+    let selected = app.session.selected();
+    let (view, _) = app.session.visible_shared();
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (template, start, app.session.catalog.revision, &ids).hash(&mut h);
+    (template, start, app.session.catalog.revision, view, &selected).hash(&mut h);
     let key = h.finish();
     let id = egui::Id::unique("rename-preview-rows");
     let read = |rows: &Rows| rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    let total_id = id.with("total");
     if let Some((k, rows)) = ctx.data(|d| d.get_temp::<(u64, Rows)>(id))
         && k == key
+        && let Some(total) = ctx.data(|d| d.get_temp::<usize>(total_id))
     {
         return (read(&rows), total);
     }
+    let ids = app.session.in_shown_order(selected);
+    let photos = lightcraft_engine::rename::rename_photos(&app.session.catalog, &ids);
+    let total = photos.len();
     let rows: Rows = Default::default();
     let first: Vec<_> = photos.into_iter().take(RENAME_PREVIEW_ROWS).collect();
     let (out, template, repaint) = (rows.clone(), template.to_string(), ctx.clone());
@@ -139,7 +145,10 @@ pub(crate) fn rename_preview(
     }
     #[cfg(target_arch = "wasm32")]
     work();
-    ctx.data_mut(|d| d.insert_temp(id, (key, rows.clone())));
+    ctx.data_mut(|d| {
+        d.insert_temp(id, (key, rows.clone()));
+        d.insert_temp(total_id, total);
+    });
     (read(&rows), total)
 }
 
@@ -193,13 +202,14 @@ pub(super) fn person_rename_plan(cat: &lightcraft_catalog::Catalog, from: &str, 
 
 /// The body of the Rename dialog.
 pub(super) fn rename_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let Dialog::Rename { template, start } = dlg else { return };
     let n = app.session.selected().len();
     ui.label(egui::RichText::new(crate::i18n::tr_format!("{n} photo{}", if n == 1 { "" } else { "s" }, n = n)).color(t.text_dim));
     // The template is the framework's text field; a tag from the Tags list goes in at its caret.
     let template_id = egui::Id::unique("rename-template");
     let tags_open = field(ui, "Template", |ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.spacing_mut().item_spacing.x = gap.inline;
         let mut open = false;
         super::frame::trailing_button_row(ui, |ui| {
             open = tags_toggle(ui);
@@ -212,8 +222,8 @@ pub(super) fn rename_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens
         crate::import::tag_help(ui, "renameTemplate", template, template_id);
     }
     crate::import::unknown_tags_warning(ui, template);
-    field(ui, "Presets", |ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
+    field(ui, crate::i18n::tr_ctx(crate::i18n::RENAME_DIALOG_CONTEXT, "Presets"), |ui| {
+        ui.spacing_mut().item_spacing.x = gap.inline;
         for (i, (label, tpl)) in
             [("Name", "{name}"), ("Date–Name", "{date}_{name}"), ("Title–Seq", "{title}-{seq:3}"), ("Custom–Seq", "Photo-{seq:3}")].iter().enumerate()
         {

@@ -87,7 +87,7 @@ fn edit(s: &mut Session, dice: &mut Dice, ids: &mut Vec<PhotoId>, album: u64) {
         1 => {
             let name = format!("REN_{n:04}.jpg");
             let source = Source::File { path: format!("/pics/{}/{name}", n % 3) };
-            let _ = s.commit("Locate", Op::Relink { id: one, file_name: name, source, format: None });
+            let _ = s.commit("Locate", Op::Relink { id: one, file_name: name, source, format: None, kind: None });
             return;
         }
         2 if n.is_multiple_of(4) => {
@@ -243,6 +243,19 @@ fn relative_clock_filter_expires_without_catalog_or_history_mutation() {
     assert_eq!(s.commits, commits, "clock expiry adds no undo step");
     assert_eq!(s.undo.len(), undo);
     assert_eq!(s.redo.len(), redo);
+}
+
+/// Asking whether one photo matches the view (Show in Folders asks before it opens a stack) reads the session's
+/// clock, not whatever time relative rules were last asked at on this thread.
+#[test]
+fn view_matches_asks_relative_rules_at_the_sessions_clock() {
+    let (mut s, now, ids) = relative_clock_session(&["2026-10-23T12:00:30"]);
+    s.execute("library.filter", &json!({"ruleSet": {"rules": [{"field": "captureDate", "op": "inLast", "value": 1}]}})).unwrap();
+    lightcraft_catalog::rules::set_now(Some("2030-01-01T00:00:00".into()));
+    assert!(s.view_matches(ids[0]), "captured within the day before the session's clock");
+    *now.lock().unwrap() = "2026-10-24T12:01:00".to_string();
+    lightcraft_catalog::rules::set_now(Some("2026-10-24T12:00:00".into()));
+    assert!(!s.view_matches(ids[0]), "a day and more before the session's clock");
 }
 
 #[test]

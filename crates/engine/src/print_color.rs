@@ -79,7 +79,7 @@ pub enum PrintMedia {
 
 /// The print job's colour settings, as saved with print templates.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct PrintColorSettings {
     pub profile: PrintProfile,
     pub intent: PrintIntent,

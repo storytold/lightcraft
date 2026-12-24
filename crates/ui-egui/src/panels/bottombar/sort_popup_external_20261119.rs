@@ -294,6 +294,7 @@ fn library_sort_choices_change_order_direction_and_group_without_photo_edits() {
     let undo = f.app.session.undo.len();
     for (id, label, params) in [
         ("sort:key:rating", "Rating", json!({"key":"rating"})),
+        ("sort:key:flag", "Flag", json!({"key":"flag"})),
         ("sort:descending", "Descending", json!({"ascending":false})),
         ("sort:group:month", "Month", json!({"group":"month"})),
         ("sort:key:random", "Random", json!({"key":"random"})),

@@ -45,6 +45,9 @@ pub struct Walked {
     /// offline): the walk skipped them and carried on. Only a refused listing counts, not an
     /// entry inside a listed folder that couldn't be examined.
     pub unreadable: usize,
+    /// Links whose target's metadata could not be read (an error other than `NotFound`). They stay in
+    /// [`Walked::files`] when `keep` accepts them, so what follows reports them.
+    pub inaccessible: usize,
     /// Files the walk reached that `keep` refused. Hidden entries and the skipped folder are left
     /// out silently and not counted.
     pub skipped: usize,
@@ -118,9 +121,10 @@ fn settled_time(dir: &Path) -> Option<std::time::SystemTime> {
 /// are left out, the walk stays out of what [`keeps_out`] says of the folder `library` (the open
 /// library's: its data folders, and the library reached under another name), and stops at
 /// `limits` (see [`Walked::truncated`]). Unreadable folders are skipped and counted
-/// ([`Walked::unreadable`]), as are the files `keep` refuses ([`Walked::skipped`]).
+/// ([`Walked::unreadable`]), as are inaccessible links ([`Walked::inaccessible`]) and the files
+/// `keep` refuses ([`Walked::skipped`]).
 pub fn files_in(root: &Path, library: Option<&Path>, limits: Limits, keep: impl FnMut(&Path) -> bool) -> Walked {
-    walk(root, library, limits, keep, |_| true, None)
+    walk(root, library, limits, keep, |_| true, None, None)
 }
 
 /// A library folder as a walk compares folders with it: as named and as resolved on disk.
@@ -145,7 +149,7 @@ fn spelled(path: &Path) -> PathBuf {
 
 /// Returns whether `a` and `b` have equal or case-equivalent names in the same canonical parent folder
 /// and identify the same entry without following its link target ([`same_entry`]).
-fn same_link(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_link(a: &Path, b: &Path) -> bool {
     let (Some(x), Some(y)) = (a.file_name(), b.file_name()) else { return false };
     let folder = |p: &Path| p.parent().and_then(|p| std::fs::canonicalize(p).ok());
     let Some(holder) = folder(a) else { return false };
@@ -298,20 +302,34 @@ pub fn files_in_entering(
     keep: impl FnMut(&Path) -> bool,
     enter: impl FnMut(&Path) -> bool,
 ) -> Walked {
-    walk(root, library, limits, keep, enter, None)
+    walk(root, library, limits, keep, enter, None, None)
 }
 
 /// [`files_in`], handing the listing of every folder it reads to `note`: who walks a folder to
 /// find its files has, with that, the answer to "is this name there" for everything in it, and
 /// need not ask the disk again (a round trip for each name on a network share).
 pub fn files_in_noting(root: &Path, library: Option<&Path>, limits: Limits, keep: impl FnMut(&Path) -> bool, note: NoteFolder) -> Walked {
-    walk(root, library, limits, keep, |_| true, Some((note, false)))
+    walk(root, library, limits, keep, |_| true, Some((note, false)), None)
+}
+
+/// Like [`files_in_noting`], but some regular files are needed only in the
+/// listing. Never put them into the import queue or ask for their attributes.
+/// Directories and links must still pass the normal traversal checks.
+pub(crate) fn files_in_noting_except(
+    root: &Path,
+    library: Option<&Path>,
+    limits: Limits,
+    keep: impl FnMut(&Path) -> bool,
+    note: NoteFolder,
+    list_only: &dyn Fn(&Path) -> bool,
+) -> Walked {
+    walk(root, library, limits, keep, |_| true, Some((note, false)), Some(list_only))
 }
 
 /// [`files_in_noting`], also reading each folder's modification time (before it is listed; a round
 /// trip on a network share) and handing it over when it is old enough to show a later change.
 pub fn files_in_noting_timed(root: &Path, library: Option<&Path>, limits: Limits, keep: impl FnMut(&Path) -> bool, note: NoteFolder) -> Walked {
-    walk(root, library, limits, keep, |_| true, Some((note, true)))
+    walk(root, library, limits, keep, |_| true, Some((note, true)), None)
 }
 
 fn walk(
@@ -321,6 +339,7 @@ fn walk(
     mut keep: impl FnMut(&Path) -> bool,
     mut enter: impl FnMut(&Path) -> bool,
     mut note: Option<(NoteFolder, bool)>,
+    list_only: Option<&dyn Fn(&Path) -> bool>,
 ) -> Walked {
     let mut out = Walked::default();
     // canonical folders reached through a link, so a link loop is walked at most once
@@ -371,6 +390,13 @@ fn walk(
             let p = e.path();
             // (a hidden entry's kind is only asked for when the listing is wanted; every other
             // entry's is asked once)
+            if let (Some(list_only), Some(listed)) = (list_only, listed.as_mut())
+                && list_only(&p)
+                && e.file_type().is_ok_and(|t| t.is_file())
+            {
+                listed.push((e.file_name(), EntryKind::File(None)));
+                continue;
+            }
             let mut size = None;
             let is_hidden = hidden_with_metadata(&p, || {
                 let metadata = e.metadata()?;
@@ -412,7 +438,13 @@ fn walk(
                         }
                         true
                     }
-                    _ => false,
+                    Ok(_) => false,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(_) => {
+                        out.inaccessible = out.inaccessible.saturating_add(1);
+                        complete = false;
+                        false
+                    }
                 }
             } else if ft.is_dir() {
                 if !enter(&p) {
@@ -591,6 +623,33 @@ mod tests {
         assert!(walked.truncated);
         assert_eq!(cut.first().map(|(dir, n, complete)| (dir.clone(), *n, *complete)), Some((root.clone(), 2, false)));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_target_error_marks_the_listing_incomplete() {
+        let root = tmp("symlink-target-error");
+        let dangling = root.join("dangling.jpg");
+        std::os::unix::fs::symlink("missing.jpg", &dangling).unwrap();
+        let scan = || {
+            let mut complete = None;
+            let walked = files_in_noting(&root, None, Limits::default(), |_| true, &mut |_, _, all, _| {
+                complete = Some(all);
+                true
+            });
+            (walked, complete)
+        };
+        let (walked, complete) = scan();
+        assert_eq!(complete, Some(true));
+        assert_eq!(walked.inaccessible, 0);
+        assert_eq!(walked.files.as_slice(), std::slice::from_ref(&dangling));
+
+        std::os::unix::fs::symlink("loop.jpg", root.join("loop.jpg")).unwrap();
+        let (walked, complete) = scan();
+        assert_eq!(complete, Some(false));
+        assert_eq!((walked.unreadable, walked.inaccessible), (0, 1));
+        assert_eq!(walked.files, [dangling, root.join("loop.jpg")], "the link stays a file, so what follows reports it");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

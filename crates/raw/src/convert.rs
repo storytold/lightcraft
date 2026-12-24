@@ -132,6 +132,8 @@ pub(crate) fn color(c: craft_raw::ColorData) -> ColorData {
         baseline_sharpness: c.baseline_sharpness,
         profile: c.profile,
         kelvin_presets: c.kelvin_presets.and_then(|k| kelvin_presets(&k)),
+        // not mapped yet: the pinned `craft-raw` predates craft-libs#1413, which provides it (issue #4078)
+        balanced_with: None,
     }
 }
 

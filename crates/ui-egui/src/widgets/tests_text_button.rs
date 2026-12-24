@@ -7,7 +7,7 @@ use crate::theme::Tokens;
 use craft::ui::contract::{Props as _, Show as _};
 
 use crate::headless::HeadlessView;
-use crate::widgets::{WidgetHit, take_registries, text_button, text_button_size};
+use crate::widgets::{WidgetHit, take_registries, text_button, text_button_quiet, text_button_size};
 use egui::{Event, Id, Key, Modifiers, PointerButton, Pos2, Rect, Ui, Vec2, vec2};
 
 struct Frames {
@@ -224,7 +224,7 @@ fn settings_choices_change_by_pointer_enter_and_space_with_a_visible_focus_ring(
             rect_shapes(&clipped.shape, &mut rects);
         }
         let t = Tokens::get(&frames.ctx);
-        let focus_visible = rects.iter().any(|r| r.stroke.width == 2.0 && r.stroke.color == t.accent);
+        let focus_visible = rects.iter().any(|r| r.stroke.width == 2.0 && r.stroke.color == t.focus);
         assert_eq!(focus_visible, activation.is_some(), "keyboard focus is visible; pointer focus does not add a ring");
     }
 }
@@ -332,6 +332,58 @@ fn selected_face_and_raw_user_label_are_preserved_in_each_app_theme() {
 }
 
 #[test]
+fn quiet_button_has_no_fill_until_hovered_keeps_its_focus_ring_and_a_selected_one_is_filled() {
+    let id = "button:quietProbe";
+    for kind in crate::theme::ThemeKind::ALL {
+        let draw_with = |active: bool| move |ui: &mut Ui| drop(text_button_quiet(ui, "quietProbe", "Reset", active));
+        let rects_of = |frames: &Frames| {
+            let mut rects = vec![];
+            for clipped in &frames.shapes {
+                rect_shapes(&clipped.shape, &mut rects);
+            }
+            rects
+        };
+        let fresh = || {
+            let frames = Frames::new();
+            crate::theme::apply_kind(&frames.ctx, kind);
+            frames
+        };
+
+        // At rest nothing is painted behind the label.
+        let mut frames = fresh();
+        frames.settle(draw_with(false));
+        let rect = frames.rect(id);
+        assert!(rects_of(&frames).iter().all(|r| r.rect != rect || r.fill.a() == 0), "idle quiet button has no fill: {kind:?}");
+
+        // Hovering fills it with the hover colour.
+        frames.frame(vec![Event::PointerMoved(rect.center())], draw_with(false));
+        // (the framework fades the hover in: let it finish)
+        (0..20).for_each(|_| frames.settle(draw_with(false)));
+        let t = Tokens::get(&frames.ctx);
+        assert!(rects_of(&frames).iter().any(|r| r.rect == rect && r.fill == t.hover), "hovered quiet button is filled: {kind:?}");
+
+        // Keyboard focus draws the ring, with the pointer elsewhere.
+        let mut frames = fresh();
+        frames.settle(draw_with(false));
+        let target = frames.hit(id);
+        frames.ctx.memory_mut(|m| m.request_focus(target.id));
+        frames.frame(vec![], draw_with(false));
+        frames.frame(key(Key::Space, false), draw_with(false));
+        frames.frame(vec![Event::PointerGone], draw_with(false));
+        frames.settle(draw_with(false));
+        let t = Tokens::get(&frames.ctx);
+        assert!(rects_of(&frames).iter().any(|r| r.stroke.width == 2.0 && r.stroke.color == t.focus), "focused quiet button has a ring: {kind:?}");
+
+        // A toggle that is on keeps its fill at rest.
+        let mut frames = fresh();
+        frames.settle(draw_with(true));
+        let rect = frames.rect(id);
+        let t = Tokens::get(&frames.ctx);
+        assert!(rects_of(&frames).iter().any(|r| r.rect == rect && r.fill == t.pressed), "selected quiet button is filled: {kind:?}");
+    }
+}
+
+#[test]
 fn real_settings_tab_bar_wraps_inside_a_phone_width_without_changing_button_widths() {
     let mut frames = Frames::new();
     frames.size = vec2(390.0, 700.0);
@@ -404,7 +456,7 @@ fn translated_actions_match_the_width_helper_but_user_label_set_names_stay_liter
         assert!((action.rect.width() - text_button_size(ui, "Reset")).abs() < 0.01);
         let user = text_button(ui, "labelSet-Reset", "Reset", true);
         let t = Tokens::get(ui.ctx());
-        let raw = ui.painter().layout_no_wrap("Reset".to_owned(), t.semibold(11.5), t.text);
+        let raw = ui.painter().layout_no_wrap("Reset".to_owned(), crate::widgets::text_button_font(ui), t.text);
         assert!((user.rect.width() - crate::widgets::text_button_width(raw.size().x)).abs() < 0.01);
     });
     assert!(frames.nodes.contains_key(&translated));
@@ -453,19 +505,18 @@ fn stock_sdk_button_and_dense_adapter_share_primary_and_keyboard_activation() {
 }
 
 #[test]
-fn actual_masking_plus_and_minus_popups_open_on_long_release_and_escape_dismisses_them() {
-    for (button, operation) in [("maskPlus", "add"), ("maskMinus", "subtract")] {
+fn actual_masking_add_and_subtract_popups_open_on_long_release_and_escape_dismisses_them() {
+    for (button, operation) in [("maskAddComp", "add"), ("maskSubComp", "subtract")] {
         let mut frames = Frames::new();
         frames.size = vec2(520.0, 1600.0);
         let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default());
         app.run("mask.add", serde_json::json!({"kind": "brush"})).unwrap();
         let photo = app.session.active().unwrap();
-        let mask = app.session.active_mask.unwrap();
-        // Draw the real Masking panel, including its real +/− caller and component_menu content;
+        // Draw the real Masking panel, including its real Add / Subtract caller and component_menu content;
         // no app logic/render worker or model is needed for this deterministic brush mask.
         let mut draw = |ui: &mut Ui| crate::panels::masking::show(&mut app, ui, photo);
         frames.settle(&mut draw);
-        let at = frames.rect(&format!("button:{button}:{mask}")).center();
+        let at = frames.rect(&format!("button:{button}")).center();
         frames.frame(vec![Event::PointerMoved(at)], &mut draw);
         frames.frame(vec![pointer(at, PointerButton::Primary, true)], &mut draw);
         frames.time += 2.0;

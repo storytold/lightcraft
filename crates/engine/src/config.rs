@@ -170,6 +170,17 @@ fn portable_dir() -> Option<PathBuf> {
     .clone()
 }
 
+/// Whether the settings are portable mode's, which go from computer to computer with the program: a folder
+/// of one computer (its Pictures folder) isn't for them to keep.
+pub fn settings_are_portable() -> bool {
+    settings_are_portable_from(profile_root(), |name| std::env::var_os(name), portable_dir)
+}
+
+/// By the order of [`config_dir_from`]: a Nightly profile and `$LIGHTCRAFT_CONFIG_DIR` come before portable mode.
+fn settings_are_portable_from(profile: Option<&Path>, env: impl Fn(&str) -> Option<OsString>, portable: impl FnOnce() -> Option<PathBuf>) -> bool {
+    profile.is_none() && env("LIGHTCRAFT_CONFIG_DIR").is_none() && portable().is_some()
+}
+
 /// `<exe_dir>/LightCraftData` when `exe_dir` holds a portable marker; `Err` says why a marked folder
 /// can't be used (the caller falls back to the platform folder).
 fn portable_dir_in(exe_dir: &Path) -> Result<Option<PathBuf>, String> {
@@ -321,6 +332,18 @@ mod config_tests {
             assert_eq!(actual, Some(data));
             let _ = std::fs::remove_dir_all(&exe);
         }
+    }
+
+    /// The settings count as portable only when they are kept beside the executable, not in a folder
+    /// `$LIGHTCRAFT_CONFIG_DIR` or a Nightly profile names, whatever marker is there.
+    #[test]
+    fn settings_are_portable_only_beside_the_executable() {
+        let beside = || Some(PathBuf::from("/media/stick/LightCraftData"));
+        let set = |name: &str| (name == "LIGHTCRAFT_CONFIG_DIR").then(|| OsString::from("/home/me/settings"));
+        assert!(settings_are_portable_from(None, |_| None, beside));
+        assert!(!settings_are_portable_from(None, |_| None, || None), "no marker");
+        assert!(!settings_are_portable_from(None, set, no_portable_probe));
+        assert!(!settings_are_portable_from(Some(Path::new("/home/me/nightly")), |_| None, no_portable_probe));
     }
 
     /// A marked folder that can't hold the data folder (here: a file is in its place) is reported, not used.

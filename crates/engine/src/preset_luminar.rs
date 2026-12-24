@@ -292,7 +292,13 @@ pub fn read_lmp(path: &str, bytes: &[u8], group: Option<String>) -> Result<Impor
     acc.layers(layers.array(), 1.0);
     let mut props = Props::new();
     for (k, (v, (lo, hi))) in &acc.sums {
-        props.insert(format!("crs:{k}"), vec![format!("{}", v.clamp(*lo, *hi))]);
+        let mut v = v.clamp(*lo, *hi);
+        if k == "IncrementalTemperature" {
+            // Luminar's relative Temperature keeps our mired-shift scale (0.8 mired per step around
+            // 6500 K); `crs:IncrementalTemperature` counts 100 K per step, so carry the Kelvin over.
+            v = (crate::crs::mired_to_kelvin(v) - 6500.0) / 100.0;
+        }
+        props.insert(format!("crs:{k}"), vec![format!("{v}")]);
     }
     for (k, pts) in &acc.curves {
         props.insert(format!("crs:{k}"), pts.iter().map(|(x, y)| format!("{}, {}", x * 255.0, y * 255.0)).collect());
@@ -481,13 +487,23 @@ mod tests {
         assert_eq!(s["mixer"]["green"]["lum"], json!(4.0));
         assert_eq!(s["vignette"]["amount"], json!(-20.0));
         assert_eq!(s["vignette"]["midpoint"], json!(40.0));
-        assert!(s["wb"]["temp"].as_f64().unwrap() > 6500.0, "a warm shift: {}", s["wb"]);
+        let temp = s["wb"]["temp"].as_f64().unwrap();
+        assert!((temp - 7050.0).abs() < 1.0, "Temperature +15 keeps the 0.8 mired per step shift: {}", s["wb"]);
         let c = s["curve"]["master"].as_array().unwrap();
         assert_eq!(c.len(), 3);
         assert!((c[0]["y"].as_f64().unwrap() - 0.1).abs() < 1e-9 && (c[2]["y"].as_f64().unwrap() - 0.9).abs() < 1e-9);
         assert_eq!(i.unmapped, ["AIStructure.Boost", "OrtonFilter.Amount", "Contrast.Contrast", "Screened: blend mode Screen"]);
         assert!(s["light"]["contrast"] == json!(12.0), "the screen-blended layer isn't folded in");
         lightcraft_develop::DevelopSettings::default().merged(s).expect("valid develop settings");
+    }
+
+    #[test]
+    fn relative_temperature_keeps_the_mired_scale() {
+        let lmp =
+            look(&layer("Wb", 1.0, "Normal", &[("MIPLWhiteBalanceEffect", param("Temperature", 20.0))], ""), "<key>Name</key><string>Warm</string>");
+        let i = read_presets("whatever.lmp", lmp.as_bytes(), None).unwrap().remove(0);
+        let temp = i.preset.settings["wb"]["temp"].as_f64().unwrap();
+        assert!((temp - 7254.0).abs() < 1.0, "+20 is 0.8 mired per step around 6500 K, not 100 K per step: {temp}");
     }
 
     #[test]

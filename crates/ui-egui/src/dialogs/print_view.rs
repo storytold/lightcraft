@@ -7,6 +7,7 @@
 //! and `drag:print*` ids for the control channel and the headless tests.
 use std::ops::RangeInclusive;
 
+use craft::theme::TypeRole;
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _};
 use craft::ui::pickers::Select;
@@ -94,9 +95,10 @@ fn patch(app: &mut LightcraftApp, ctx: &egui::Context, params: Value) {
 }
 
 fn heading(ui: &mut Ui, t: &Tokens, text: &str) {
-    ui.add_space(8.0);
-    ui.label(egui::RichText::new(crate::i18n::tr(text)).font(t.semibold(12.0)).color(t.text));
-    ui.add_space(2.0);
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    ui.add_space(gap.item);
+    ui.label(egui::RichText::new(crate::i18n::tr(text)).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.text));
+    ui.add_space(gap.tight);
 }
 
 fn row<R>(ui: &mut Ui, t: &Tokens, label: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
@@ -188,7 +190,7 @@ fn check(ui: &mut Ui, id: &str, label: &str, value: bool) -> Option<bool> {
 
 fn choice<V: PartialEq + Copy>(ui: &mut Ui, id: &str, options: &[(V, &str)], current: V) -> Option<V> {
     let mut out = None;
-    ui.spacing_mut().item_spacing.x = 3.0;
+    ui.spacing_mut().item_spacing.x = craft::ui::runtime::env::Env::of(ui).tokens.space.gap.inline;
     for (i, (v, l)) in options.iter().enumerate() {
         if text_button(ui, &format!("{id}-{i}"), l, current == *v).clicked() && current != *v {
             out = Some(*v);
@@ -374,7 +376,13 @@ fn templates_section(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens, pu: &mut 
         if !real {
             // (the face only, painted whole: a label here would be squeezed and cut to "User Tem…")
             let (rect, _) = ui.allocate_exact_size(vec2(160.0, 24.0), egui::Sense::hover());
-            ui.painter().text(rect.left_center() + vec2(8.0, 0.0), egui::Align2::LEFT_CENTER, folder_label(shown.as_deref()), t.font(12.0), t.text);
+            ui.painter().text(
+                rect.left_center() + vec2(8.0, 0.0),
+                egui::Align2::LEFT_CENTER,
+                folder_label(shown.as_deref()),
+                Tokens::role(ui, TypeRole::Body),
+                t.text,
+            );
             return;
         }
         // A folder pick closes its popup before Save can receive the next click. Take the picked value only after
@@ -535,8 +543,8 @@ fn folder_rows(
         if open { crate::icons::Icon::ChevronDown } else { crate::icons::Icon::ChevronRight },
         t.text_label,
     );
-    ui.painter().text(pos2(r.left() + 20.0, r.center().y), Align2::LEFT_CENTER, &label, t.semibold(12.0), t.text);
-    ui.painter().text(pos2(r.right() - 4.0, r.center().y), Align2::RIGHT_CENTER, count.to_string(), t.font(11.0), t.text_dim);
+    ui.painter().text(pos2(r.left() + 20.0, r.center().y), Align2::LEFT_CENTER, &label, Tokens::role(ui, TypeRole::BodyStrong), t.text);
+    ui.painter().text(pos2(r.right() - 4.0, r.center().y), Align2::RIGHT_CENTER, count.to_string(), Tokens::role(ui, TypeRole::Caption), t.text_dim);
     if resp.clicked() {
         if open {
             pu.closed_folders.push(key);
@@ -579,7 +587,7 @@ fn folder_rows(
     for (i, name) in &rows {
         let (i, name) = (*i, name.as_str());
         ui.horizontal(|ui| {
-            ui.add_space(20.0);
+            ui.add_space(craft::theme::Space::S20.px());
             let resp = ui.add(egui::Label::new(egui::RichText::new(name).color(t.text_label)).sense(Sense::click_and_drag()));
             register(ui, format!("printTemplate-{i}"), resp.rect);
             if resp.drag_started() {
@@ -635,8 +643,9 @@ fn template_drag_feedback(ctx: &egui::Context, t: &Tokens, pu: &mut PrintUi) {
     egui::Area::new(egui::Id::unique("drag-print-template")).order(egui::Order::Tooltip).interactable(false).fixed_pos(at + vec2(14.0, 10.0)).show(
         ctx,
         |ui| {
+            // Drag ghost: the same fixed pill shape as every drag ghost, not a layout gap.
             egui::Frame::NONE.fill(t.accent).corner_radius(10.0).inner_margin(egui::Margin::symmetric(9, 3)).show(ui, |ui| {
-                ui.label(egui::RichText::new(name).color(Color32::WHITE).font(t.semibold(12.0)));
+                ui.label(egui::RichText::new(name).color(t.on_accent).font(Tokens::role(ui, TypeRole::BodyStrong)));
             });
         },
     );
@@ -709,12 +718,13 @@ fn page_section(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens, st: &PrintSett
 }
 
 fn settings(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens, pu: &mut PrintUi, st: &PrintSettings, photos: usize) -> bool {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let ctx = ui.ctx().clone();
     let l = &st.layout;
     let unit = st.guides.units;
     // main's density: the SDK rows are a little taller than the old native ones, so a 5 pt gap pushed the last
     // margin row (Bottom) out of the column
-    ui.spacing_mut().item_spacing.y = 3.0;
+    ui.spacing_mut().item_spacing.y = gap.tight;
     ui.label(egui::RichText::new(crate::i18n::tr_format!("{n} photo{}", if photos == 1 { "" } else { "s" }, n = photos)).color(t.text_dim));
 
     let close = templates_section(app, ui, t, pu);
@@ -767,7 +777,7 @@ fn settings(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens, pu: &mut PrintUi, 
         Style::PicturePackage | Style::CustomPackage => {
             ui.label(egui::RichText::new(crate::i18n::tr("Add a cell")).color(t.text_label));
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+                ui.spacing_mut().item_spacing = vec2(gap.inline, gap.tight);
                 for (i, (w, h)) in CELL_SIZES.iter().enumerate() {
                     if text_button(ui, &format!("printAddCell-{i}"), &format!("{} × {}", trim(*w), trim(*h)), false).clicked() {
                         add_cell(app, &ctx, pu, *w, *h);
@@ -1025,7 +1035,13 @@ fn preview(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens, pu: &mut PrintUi, s
     let painter = ui.painter_at(area);
     painter.rect_filled(area, 4.0, t.canvas);
     let Ok((pw, ph)) = st.layout.page_size() else {
-        painter.text(area.center(), Align2::CENTER_CENTER, crate::i18n::tr("This page setup is not valid"), t.font(13.0), t.caution);
+        painter.text(
+            area.center(),
+            Align2::CENTER_CENTER,
+            crate::i18n::tr("This page setup is not valid"),
+            Tokens::role(ui, TypeRole::Body),
+            t.caution,
+        );
         return;
     };
     let g = &st.guides;
@@ -1035,10 +1051,11 @@ fn preview(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens, pu: &mut PrintUi, s
     let sheet = Sheet { page: Rect::from_center_size(inner.center(), vec2(pw as f32, ph as f32) * scale), scale };
     register(ui, "print:page", sheet.page);
 
-    painter.rect_filled(sheet.page.translate(vec2(2.0, 3.0)), 0.0, Color32::from_black_alpha(70));
+    painter.rect_filled(sheet.page.translate(vec2(2.0, 3.0)), 0.0, t.shade(70));
+    // data: the page, border, stroke and mark colours are the print's own settings
     let bg = st.page.background;
     painter.rect_filled(sheet.page, 0.0, Color32::from_rgb(bg[0], bg[1], bg[2]));
-    let guide = Stroke::new(1.0, Color32::from_rgb(90, 160, 240));
+    let guide = Stroke::new(1.0, t.page_guide);
     if g.show_rulers {
         rulers(&painter, t, &sheet, area, pw, ph, g.units);
     }
@@ -1050,7 +1067,7 @@ fn preview(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens, pu: &mut PrintUi, s
     if g.show_page_grid
         && let Some(a) = area_in
     {
-        let faint = Stroke::new(1.0, Color32::from_rgba_unmultiplied(120, 120, 120, 70));
+        let faint = Stroke::new(1.0, t.page_grid);
         let step = g.grid_size.max(0.05);
         let mut x = 0.0;
         while a.x + x <= a.right() + 1e-9 && x < 200.0 {
@@ -1084,7 +1101,7 @@ fn preview(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens, pu: &mut PrintUi, s
         for (i, (r, photo)) in cells.iter().enumerate() {
             let rect = sheet.rect(r);
             register(ui, format!("print:gridcell:{i}"), rect);
-            shown.extend(paint_cell(app, &painter, t, st, rect, *photo, &sheet, r));
+            shown.extend(paint_cell(app, ui, &painter, st, rect, *photo, &sheet, r));
         }
         page_options(&painter, st, &sheet, &shown, pu.page + 1);
     }
@@ -1137,7 +1154,7 @@ fn package_cells(
     for c in &cells {
         let photo = if st.layout.style == Style::CustomPackage { c.photo.map(PhotoId).or(first) } else { first };
         let rect = sheet.rect(&c.rect);
-        paint_cell(app, painter, t, st, rect, photo, sheet, &c.rect);
+        paint_cell(app, ui, painter, st, rect, photo, sheet, &c.rect);
         shown.push(rect);
         // A cell is host-painted; the framework senses it (click, drag, its accessible node), as the raw cell did, no Tab stop.
         if !crate::panels::detail::host::live(ui) {
@@ -1234,7 +1251,7 @@ fn inspector(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens, pu: &mut PrintUi,
     };
     let (id, r, unit) = (cell.id, cell.rect, st.guides.units);
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.spacing_mut().item_spacing.x = craft::ui::runtime::env::Env::of(ui).tokens.space.gap.inline;
         if let Some(v) = length(ui, "printCellX", r.x, unit, 0.0, 60.0) {
             run(app, &ctx, "print.cell.move", json!({"id": id, "x": v, "y": r.y}));
         }
@@ -1273,8 +1290,8 @@ fn inspector(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens, pu: &mut PrintUi,
 #[allow(clippy::too_many_arguments)]
 fn paint_cell(
     app: &mut LightcraftApp,
+    ui: &Ui,
     painter: &egui::Painter,
-    t: &Tokens,
     st: &PrintSettings,
     cell: Rect,
     photo: Option<PhotoId>,
@@ -1282,8 +1299,9 @@ fn paint_cell(
     inches: &layout::Rect,
 ) -> Option<Rect> {
     let im = &st.image;
+    let t = Tokens::get(ui.ctx());
     if st.guides.show_cells {
-        painter.rect_stroke(cell, 0.0, Stroke::new(1.0, Color32::from_rgba_unmultiplied(120, 150, 190, 150)), StrokeKind::Inside);
+        painter.rect_stroke(cell, 0.0, Stroke::new(1.0, t.page_cell), StrokeKind::Inside);
     }
     let border = if st.layout.style.is_package() && im.border_enabled {
         (im.border_width as f32 * sheet.scale).min(cell.width().min(cell.height()).max(2.0) / 2.0 - 1.0).max(0.0)
@@ -1311,16 +1329,8 @@ fn paint_cell(
         painter.rect_filled(frame.intersect(cell), 0.0, Color32::from_rgb(c[0], c[1], c[2]));
     }
     let clip = painter.with_clip_rect(avail.intersect(painter.clip_rect()));
-    let tex = photo.and_then(|id| {
-        // Use the library's thumbnail, asked for every frame as the grid does, so an edit made where
-        // no grid or filmstrip showed the photo still reaches the page. A thumbnail is kept at one
-        // size, so it is asked for at the size it already has: asking for another size here every
-        // frame made the preview and the grid behind the dialog re-render each other's thumbnail
-        // for as long as the dialog stayed open.
-        let px = app.renderer.thumb_bucket(id).unwrap_or_else(|| (shown.width().max(shown.height()) * 2.0).clamp(64.0, 1024.0) as usize);
-        crate::panels::grid::request_thumb(app, id, px, 10);
-        app.renderer.thumb(id).map(|tex| tex.id())
-    });
+    let px = (shown.width().max(shown.height()) * 2.0).clamp(64.0, 1024.0) as usize;
+    let tex = photo.and_then(|id| cell_thumbnail(app, id, px));
     match tex {
         Some(id) => {
             let mut mesh = egui::Mesh::with_texture(id);
@@ -1339,9 +1349,8 @@ fn paint_cell(
             clip.add(egui::Shape::mesh(mesh));
         }
         None => {
-            // the page is paper in every theme (its colour is the print's, not the theme's), so
-            // these stay fixed greys: a photo still to come, and an empty cell
-            clip.rect_filled(shown, 0.0, if photo.is_some() { Color32::from_gray(52) } else { Color32::from_gray(200) });
+            // a photo still to come, and an empty cell
+            clip.rect_filled(shown, 0.0, if photo.is_some() { t.page_photo } else { t.page_empty });
         }
     }
     if im.stroke_enabled && im.stroke_width_pt > 0.0 {
@@ -1351,12 +1360,21 @@ fn paint_cell(
     }
     if st.guides.show_dimensions {
         let text = format!("{} × {}", fmt_len(inches.w, st.guides.units), fmt_len(inches.h, st.guides.units));
-        let galley = painter.layout_no_wrap(text, t.font(10.0), Color32::WHITE);
+        let galley = painter.layout_no_wrap(text, Tokens::role(ui, TypeRole::Caption), t.photo_mark);
         let at = pos2(cell.center().x - galley.size().x / 2.0, cell.bottom() - galley.size().y - 3.0);
-        painter.rect_filled(Rect::from_min_size(at, galley.size()).expand(2.0), 2.0, Color32::from_black_alpha(160));
-        painter.galley(at, galley, Color32::WHITE);
+        painter.rect_filled(Rect::from_min_size(at, galley.size()).expand(2.0), 2.0, t.shade(160));
+        painter.galley(at, galley, t.photo_mark);
     }
     Some(visible)
+}
+
+/// Ask every frame so edits refresh the print preview. Reuse the existing size bucket so the
+/// print cell and the grid share one thumbnail. The request also protects the cell's thumbnail
+/// from the grid's trim, which runs before the dialog draws.
+pub(crate) fn cell_thumbnail(app: &mut LightcraftApp, id: PhotoId, px: usize) -> Option<egui::TextureId> {
+    let px = app.renderer.thumb_bucket(id).unwrap_or(px);
+    crate::panels::grid::request_thumb(app, id, px, 10);
+    app.renderer.thumb(id).map(|tex| tex.id())
 }
 
 /// The Page Options as the print draws them ([`compose`]): crop marks at the corners of each
@@ -1384,6 +1402,7 @@ fn page_options(painter: &egui::Painter, st: &PrintSettings, sheet: &Sheet, phot
         return;
     }
     let area = sheet.rect(&area);
+    // an exact size, not a role: page text is scaled to its printed size, so it is not UI text
     let font = egui::FontId::proportional((compose::PAGE_TEXT_PT as f32 / 72.0 * sheet.scale).max(4.0));
     let y = (area.bottom() + sheet.page.bottom()) / 2.0;
     if p.page_numbers {
@@ -1401,6 +1420,7 @@ fn dashed(painter: &egui::Painter, r: Rect, stroke: Stroke) {
 
 /// Rulers along the top and left of the preview, in `unit`, zero at the page's corner.
 fn rulers(painter: &egui::Painter, t: &Tokens, sheet: &Sheet, area: Rect, pw: f64, ph: f64, unit: Unit) {
+    // a drawn ruler: the numbers stay this exact size to fit between the ticks, not a type role
     let (major, minor) = match unit {
         Unit::Inches => (1.0, 0.25),
         Unit::Centimeters => (1.0, 0.5),

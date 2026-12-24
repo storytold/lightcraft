@@ -299,7 +299,9 @@ fn a_saved_esri_source_falls_back_with_a_notice_and_is_kept() {
     s.open_library(&lib, false).unwrap();
     assert_eq!(s.cache_mb, 321);
     assert_eq!(s.map.effective_source(), crate::map::TileSource::Osm);
-    let warnings = s.take_library_warnings();
+    let notices = s.take_library_notices();
+    assert!(notices.iter().filter(|w| w.text.contains("Esri")).all(|w| w.kind == crate::library::LibraryWarningKind::MapSource), "{notices:?}");
+    let warnings: Vec<String> = notices.into_iter().map(|w| w.text).collect();
     assert_eq!(warnings.iter().filter(|w| w.contains("OpenStreetMap") && w.contains("Esri")).count(), 1, "{warnings:?}");
     assert!(warnings.iter().any(|w| w.contains("location.arcgis.com")), "the notice says where to get a key: {warnings:?}");
     // saving other preferences keeps the Esri choice in the file

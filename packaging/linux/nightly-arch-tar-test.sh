@@ -58,14 +58,14 @@ mv "$bin/lightcraft-cli" "$bin/lightcraft-nightly-cli"
 # nightly rename cleanly, while the hicolor icon payload is swapped to the Nightly badge icon.
 app_id=ai.storyteller.lightcraft
 share="$work/extract/$base/share"
-test -f "$share/applications/$app_id.desktop"
-test ! -e "$share/applications/$app_id.nightly-v1.desktop"
-test -f "$share/metainfo/$app_id.metainfo.xml"
-test ! -e "$share/metainfo/$app_id.nightly-v1.metainfo.xml"
-test -f "$share/icons/hicolor/256x256/apps/$app_id.png"
+[[ -f "$share/applications/$app_id.desktop" ]]
+[[ ! -e "$share/applications/$app_id.nightly-v1.desktop" ]]
+[[ -f "$share/metainfo/$app_id.metainfo.xml" ]]
+[[ ! -e "$share/metainfo/$app_id.nightly-v1.metainfo.xml" ]]
+[[ -f "$share/icons/hicolor/256x256/apps/$app_id.png" ]]
 cmp "$HERE/../../assets/app-icon/lightcraft-nightly.png" "$share/icons/hicolor/256x256/apps/$app_id.png"
 
-test ! -e "$stage/bin/.lightcraft-nightly"
+[[ ! -e "$stage/bin/.lightcraft-nightly" ]]
 cmp "$stage/bin/lightcraft" "$bin/.lightcraft-nightly/lightcraft"
 cmp "$stage/bin/lightcraft-cli" "$bin/.lightcraft-nightly/lightcraft-cli"
 export HOME="$work/home with space"

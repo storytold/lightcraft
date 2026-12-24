@@ -114,7 +114,8 @@ fn esc_in_an_external_editing_box_leaves_settings_open_too() {
     steps(&mut h);
     let before = h.app.ui.settings.external_editor.clone();
     click(&mut h, "field:externalEditor");
-    h.request("ui.text", json!({"text": "Example Editor"}), T);
+    // typed by the user: what a client types here doesn't stay (#2551)
+    h.events.push(egui::Event::Text("Example Editor".into()));
     steps(&mut h);
     key(&mut h, "Escape");
     assert_eq!(h.app.ui.settings.external_editor, before, "Esc gives the text back");

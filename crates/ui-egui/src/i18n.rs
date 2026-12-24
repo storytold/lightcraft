@@ -193,23 +193,23 @@ thread_local! {
     static DEFAULT_LANGUAGE: std::cell::Cell<Option<Locale>> = const { std::cell::Cell::new(None) };
 }
 
-/// Install the language the "Auto" setting resolves to when nothing is stored. The browser host
-/// calls this once at startup with the browser's own languages ([`locale_from_tags`]); the
-/// desktop host doesn't: there Auto keeps following the environment. Must run before the UI state
-/// is first constructed.
+/// Install the language the "Auto" setting resolves to when nothing is stored. Each host calls
+/// this once at startup through [`locale_from_tags`]: the browser host with the browser's own
+/// languages, the desktop host with the operating system's preferred languages. Must run before
+/// the UI state is first constructed.
 pub fn set_default_language(language: Locale) {
     DEFAULT_LANGUAGE.with(|slot| slot.set(Some(language)));
 }
 
-/// The first of `tags` (BCP-47, most preferred first, as `navigator.languages` lists them) that
-/// names a shipped language; None when none does.
+/// The first of `tags` (BCP-47, most preferred first, as `navigator.languages` and the system's
+/// language list give them) that names a shipped language; None when none does.
 pub fn locale_from_tags(tags: &[String]) -> Option<Locale> {
     tags.iter().find_map(|tag| Locale::parse_tag(tag))
 }
 
 /// The UI language "Auto" resolves to: the environment's (`LIGHTCRAFT_LANGUAGE=zh-hans`, for
-/// headless runs), or the host-installed default ([`set_default_language`], the browser's languages
-/// on the web), else English.
+/// headless runs), or the host-installed default ([`set_default_language`]: the system's languages
+/// on the desktop, the browser's on the web), else English.
 pub fn default_language() -> Locale {
     std::env::var("LIGHTCRAFT_LANGUAGE")
         .ok()
@@ -339,9 +339,34 @@ pub fn tr(source: &str) -> &str {
     tr_in(language(), source)
 }
 
+/// Develop presets' own wording, for a language that words them differently from the other kinds
+/// of preset (export, filter, curve…) a message is shared with.
+pub const DEVELOP_PRESETS_CONTEXT: &str = "develop presets";
+/// The filter bar's filter presets, where "Presets" alone reads as the develop presets.
+pub const FILTER_BAR_CONTEXT: &str = "filter bar";
+/// The rename dialog's template presets, where "Presets" alone reads as the develop presets.
+pub const RENAME_DIALOG_CONTEXT: &str = "rename dialog";
+/// Every context a catalog may key an entry by ([`tr_ctx`]); the tests check each entry's message.
+#[cfg(test)]
+const CONTEXTS: [&str; 4] = [BOOL_CONTEXT, DEVELOP_PRESETS_CONTEXT, FILTER_BAR_CONTEXT, RENAME_DIALOG_CONTEXT];
+
 /// [`tr`] for a message whose translation depends on where it appears: a catalog entry keyed
 /// `"<context>|<source>"` wins, else the plain message. A language adds the contextual entry only
 /// where its shared translation reads wrongly there (Japanese はい / いいえ as a rule's value).
+pub fn tr_ctx<'a>(context: &str, source: &'a str) -> &'a str {
+    tr_ctx_in(language(), context, source)
+}
+
+/// A UI command's label from the command tables, in the context its command gives it: the File
+/// menu's "Export Presets…" exports develop presets, the curve panel's and the Effect menu's
+/// their own kind. Wherever a command's label is shown (menus, Keyboard Shortcuts).
+pub fn command_label<'a>(id: &str, label: &'a str) -> &'a str {
+    match id {
+        "file.exportPresets" => tr_ctx(DEVELOP_PRESETS_CONTEXT, label),
+        _ => tr(label),
+    }
+}
+
 fn tr_ctx_in<'a>(language: Locale, context: &str, source: &'a str) -> &'a str {
     match language.catalog().get(&format!("{context}|{source}")) {
         Some(translation) => translation.as_str(),
@@ -500,12 +525,14 @@ pub fn source_label(source: lightcraft_engine::LibrarySource, catalog: &lightcra
     if matches!(source, lightcraft_engine::LibrarySource::Album(id) if catalog.album(id).is_some()) { label } else { tr(&label).to_string() }
 }
 
-/// What the grid is titled for the session's source: [`source_label`], or a library folder's last
-/// two names (`photos/travel`; the folder's name is the user's and stays verbatim).
+/// What the grid is titled for the session's source: [`source_label`], or a library or browsed
+/// folder's last two names (`photos/travel`; the folder's name is the user's and stays verbatim).
 pub fn source_title(session: &lightcraft_engine::Session) -> String {
-    match (session.source, session.library_folder.as_deref()) {
-        (lightcraft_engine::LibrarySource::LibraryFolder, Some(path)) => lightcraft_catalog::folders::folder_label(path),
-        (source, _) => source_label(source, &session.catalog),
+    use lightcraft_engine::LibrarySource;
+    match (session.source, session.library_folder.as_deref(), session.browse.as_ref()) {
+        (LibrarySource::LibraryFolder, Some(path), _) => lightcraft_catalog::folders::folder_label(path),
+        (LibrarySource::Folder, _, Some(b)) if !b.path.is_empty() => lightcraft_catalog::folders::folder_label(&b.path),
+        (source, _, _) => source_label(source, &session.catalog),
     }
 }
 
@@ -524,7 +551,9 @@ pub fn album_loop_note(catalog: &lightcraft_catalog::Catalog, id: lightcraft_cat
 }
 
 /// A date group heading (`2026-09-20`, `2026-09`, `2026`) in the UI language: the grid's full
-/// form, or the date sidebar's `short` one ("Sunday, 20" / "September" / "2026"). English keeps the
+/// form, or the date sidebar's `short` one ("Sunday, 20" / "September" / "2026"; a fold of days
+/// such as `2026-09-01/2026-09-18` reads "September 2026, 1–18" in English, with the month in the
+/// language's own words elsewhere). English keeps the
 /// catalog's own wording; every other language formats it with its `*-formats.json` date
 /// patterns and weekday names. The grouping keys themselves never change.
 pub fn date_group_label(key: &str, short: bool) -> String {
@@ -541,6 +570,15 @@ pub fn date_group_label(key: &str, short: bool) -> String {
         } else {
             label
         };
+    }
+    // a fold of sparse days of one month (`2026-09-01/2026-09-18`): the month in this language, then the days
+    if key.len() == 21
+        && label != key
+        && let (Some(month), Some(from), Some(to)) =
+            (key.get(..7), key.get(8..10).and_then(|d| d.parse::<u32>().ok()), key.get(19..21).and_then(|d| d.parse::<u32>().ok()))
+    {
+        let month = date_group_label(month, short);
+        return tr_format!("{month}, {from}–{to}", month = month, from = from, to = to);
     }
     let Some(year) = key.get(..4).and_then(|y| y.parse::<u32>().ok()) else { return tr(&label).to_string() };
     if key.len() == 4 {

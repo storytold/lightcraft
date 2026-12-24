@@ -53,8 +53,10 @@ count, as Photos reports none until it is done.
   and holds it until it hands its files over (or is cancelled, fails or writes nothing). While an import is
   reserved or running, another (`export.addToPhotos`, or an export asking for Photos, refused before it writes
   anything) is refused with the number of the one in the way, so a retry never sends the same files twice and
-  an export is never turned away after writing its files. When LightCraft stops waiting (see the table below),
-  Photos may still be importing: look in Photos before trying again.
+  an export is never turned away after writing its files. A background export asked for while another export
+  runs or waits is not refused for that: it waits its turn and reserves the import when it starts, waiting
+  longer while another import holds Photos (its row says "waiting for Apple Photos"). When LightCraft stops
+  waiting (see the table below), Photos may still be importing: look in Photos before trying again.
 
 ### Which album
 

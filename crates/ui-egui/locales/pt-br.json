@@ -472,6 +472,7 @@
   "Editing": "Edição",
   "Effect": "Efeito",
   "Effects": "Efeitos",
+  "Move Files to Trash": "Mover arquivos para o Lixo",
   "Empty Recently Deleted": "Esvaziar Excluídos recentemente",
   "Enable Lens Corrections": "Ativar correções de lente",
   "Enable Painting": "Ativar pincel",
@@ -2370,12 +2371,13 @@
   "Stack — click to expand (S)": "Pilha — clique para expandir (S)",
   "Stack — click to collapse (S)": "Pilha — clique para recolher (S)",
   "Virtual copy": "Cópia virtual",
-  "Right-click ▸ Locate Missing File… to find it again.": "Clique com o botão direito → Localizar arquivo ausente… para encontrá-lo de novo.",
-  "Right-click ▸ Reload from Disk to try again.": "Clique com o botão direito → Recarregar do disco para tentar de novo.",
+  "Right-click → Locate Missing File… to find it again.": "Clique com o botão direito → Localizar arquivo ausente… para encontrá-lo de novo.",
+  "Right-click → Reload from Disk to try again.": "Clique com o botão direito → Recarregar do disco para tentar de novo.",
   "Album name (empty outside an album view)": "Nome do álbum (vazio fora de uma visualização de álbum)",
   "Export date (YYYYMMDD)": "Data de exportação (YYYYMMDD)",
   "Export time (HHMM)": "Hora de exportação (HHMM)",
   "Insert variable": "Inserir variável",
   "Insert…": "Inserir…",
-  "none  ({album}, {date}, {hour})": "nenhum  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "nenhum  ({album}, {date}, {hour})",
+  "Subject used basic detection. Install the SAM 3 model for better results.": "O assunto foi selecionado com detecção básica. Instale o modelo SAM 3 para obter resultados melhores."
 }

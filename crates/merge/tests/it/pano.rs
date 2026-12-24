@@ -211,6 +211,25 @@ fn spherical_panorama_recovers_geometry_without_seams() {
 }
 
 #[test]
+fn seams_meeting_the_canvas_edge_are_no_brighter_than_the_photos() {
+    let e = env();
+    let shots = [
+        Shot { yaw: -45.0, pitch: 1.0, roll: 0.8, gain: 1.0 },
+        Shot { yaw: -15.0, pitch: -1.0, roll: -0.5, gain: 1.0 },
+        Shot { yaw: 15.0, pitch: 0.5, roll: 1.0, gain: 1.3 },
+        Shot { yaw: 45.0, pitch: -1.0, roll: 0.0, gain: 1.0 },
+    ];
+    let frames: Vec<Frame> = shots.iter().map(|s| shoot(&e, &rot(s.yaw, s.pitch, s.roll), 600.0, 800, 600, s.gain)).collect();
+    let peak: Vec<f32> = frames.iter().map(|fr| fr.image.data.iter().flatten().copied().fold(0.0, f32::max)).collect();
+    let opts = PanoOptions { projection: Projection::Cylindrical, max_megapixels: 100.0, ..Default::default() };
+    let res = stitch(frames, &opts, &no_progress).unwrap();
+    let input = res.gains.iter().zip(&peak).map(|(g, p)| *g as f32 * p).fold(0.0, f32::max);
+    let output = res.image.data.iter().zip(&res.alpha.data).filter(|(_, a)| **a >= 1.0).flat_map(|(p, _)| *p).fold(0.0, f32::max);
+    // blending one photo's fine bands with another's fill of empty canvas overshoots (1.66× before the fix)
+    assert!(output <= 1.25 * input, "brightest output {output} vs brightest compensated input {input}");
+}
+
+#[test]
 fn auto_projection_and_finishing() {
     let shots = [
         Shot { yaw: -22.0, pitch: 0.5, roll: 0.3, gain: 1.0 },

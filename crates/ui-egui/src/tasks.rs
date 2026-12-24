@@ -24,6 +24,11 @@ pub struct Tasks {
     running: Vec<Task>,
     /// Repaints the window when a task finishes (set every frame).
     pub(crate) repaint: Option<egui::Context>,
+    /// The Smart Preview status queries in flight, as (library generation, photo id).
+    pub(crate) smart_status: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<(u64, lightcraft_catalog::PhotoId)>>>,
+    /// The control request whose command is being run, for a command that finishes in a task (a Redo of Convert to
+    /// DNG that reads the DNG again first): the task takes it and answers it when it ends.
+    pub(crate) reply_later: Option<std::sync::mpsc::Sender<serde_json::Value>>,
 }
 
 impl Tasks {
@@ -85,7 +90,7 @@ fn start<T: Send + 'static>(
         let t = work();
         let _ = tx.send(Box::new(move |app: &mut LightcraftApp, ctx: &egui::Context| done(app, ctx, t)));
         if let Some(c) = repaint {
-            c.request_repaint();
+            c.request_repaint_of(egui::ViewportId::ROOT);
         }
     };
     #[cfg(not(target_arch = "wasm32"))]
@@ -115,7 +120,7 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
         }
     }
     if !app.tasks.is_empty() {
-        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        ctx.request_repaint_after(crate::progress::BACKGROUND_REFRESH);
     }
 }
 

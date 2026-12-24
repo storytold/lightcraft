@@ -83,11 +83,28 @@ pub fn weights(src: usize, dst: usize, filter: Filter) -> Vec<(usize, Vec<f32>)>
 
 /// Pixel types that can be resampled (linear combination).
 pub trait Pixel: Copy + Default + Send + Sync {
+    /// Number of scalar `f32` channels exposed via [`Self::channel`] and [`Self::set_channel`].
+    ///
+    /// A type that overrides [`Self::is_finite`] must also set this to its channel count and
+    /// implement `channel` and `set_channel` to match: the box blur recovers from a non-finite
+    /// value by replaying channels `0..CHANNELS`, so with the default `0` nothing is replayed and
+    /// a non-finite lane keeps the fast pass's result.
+    const CHANNELS: usize = 0;
     fn zero() -> Self;
     fn madd(self, o: Self, w: f32) -> Self;
+    fn is_finite(self) -> bool {
+        true
+    }
+    #[inline]
+    fn channel(self, _c: usize) -> f32 {
+        0.0
+    }
+    #[inline]
+    fn set_channel(&mut self, _c: usize, _v: f32) {}
 }
 
 impl Pixel for f32 {
+    const CHANNELS: usize = 1;
     fn zero() -> Self {
         0.0
     }
@@ -95,9 +112,24 @@ impl Pixel for f32 {
     fn madd(self, o: Self, w: f32) -> Self {
         self + o * w
     }
+    #[inline]
+    fn is_finite(self) -> bool {
+        f32::is_finite(self)
+    }
+    #[inline]
+    fn channel(self, c: usize) -> f32 {
+        if c == 0 { self } else { 0.0 }
+    }
+    #[inline]
+    fn set_channel(&mut self, c: usize, v: f32) {
+        if c == 0 {
+            *self = v;
+        }
+    }
 }
 
 impl Pixel for [f32; 3] {
+    const CHANNELS: usize = 3;
     fn zero() -> Self {
         [0.0; 3]
     }
@@ -105,15 +137,44 @@ impl Pixel for [f32; 3] {
     fn madd(self, o: Self, w: f32) -> Self {
         [self[0] + o[0] * w, self[1] + o[1] * w, self[2] + o[2] * w]
     }
+    #[inline]
+    fn is_finite(self) -> bool {
+        self[0].is_finite() && self[1].is_finite() && self[2].is_finite()
+    }
+    #[inline]
+    fn channel(self, c: usize) -> f32 {
+        self.get(c).copied().unwrap_or(0.0)
+    }
+    #[inline]
+    fn set_channel(&mut self, c: usize, v: f32) {
+        if let Some(slot) = self.get_mut(c) {
+            *slot = v;
+        }
+    }
 }
 
 impl Pixel for [f32; 4] {
+    const CHANNELS: usize = 4;
     fn zero() -> Self {
         [0.0; 4]
     }
     #[inline]
     fn madd(self, o: Self, w: f32) -> Self {
         [self[0] + o[0] * w, self[1] + o[1] * w, self[2] + o[2] * w, self[3] + o[3] * w]
+    }
+    #[inline]
+    fn is_finite(self) -> bool {
+        self[0].is_finite() && self[1].is_finite() && self[2].is_finite() && self[3].is_finite()
+    }
+    #[inline]
+    fn channel(self, c: usize) -> f32 {
+        self.get(c).copied().unwrap_or(0.0)
+    }
+    #[inline]
+    fn set_channel(&mut self, c: usize, v: f32) {
+        if let Some(slot) = self.get_mut(c) {
+            *slot = v;
+        }
     }
 }
 
@@ -135,18 +196,47 @@ pub fn resize<T: Pixel>(img: &Image<T>, w: usize, h: usize, filter: Filter) -> I
 fn horizontal<T: Pixel>(img: &Image<T>, w: usize, filter: Filter) -> Image<T> {
     let wx = weights(img.width, w, filter);
     let mut tmp = Image::<T>::new(w, img.height);
-    par_rows(&mut tmp.data, w, |y, row| {
-        let src = img.row(y);
-        for (x, o) in row.iter_mut().enumerate() {
-            let (lo, ws) = &wx[x];
-            let mut acc = T::zero();
-            for (k, wt) in ws.iter().enumerate() {
-                acc = acc.madd(src[lo + k], *wt);
-            }
-            *o = acc;
+    par_rows(&mut tmp.data, w, |y, row| horizontal_row(img.row(y), row, &wx));
+    tmp
+}
+
+fn horizontal_row<T: Pixel>(src: &[T], row: &mut [T], wx: &[(usize, Vec<f32>)]) {
+    for (o, (lo, ws)) in row.iter_mut().zip(wx) {
+        let mut acc = T::zero();
+        for (k, wt) in ws.iter().enumerate() {
+            acc = acc.madd(src[lo + k], *wt);
+        }
+        *o = acc;
+    }
+}
+
+/// Like the horizontal-first path of [`resize`], but ask for each source
+/// row as it is needed. A decoder can linearize a row at a time instead of
+/// allocating the full floating-point image just to make a small preview.
+pub fn downsample_rows<T: Pixel>(
+    source: (usize, usize),
+    target: (usize, usize),
+    filter: Filter,
+    fill: impl Fn(usize, &mut [T]) + Sync + Send,
+) -> Image<T> {
+    let (width, height) = source;
+    if width == 0 || height == 0 {
+        return Image::new(0, 0);
+    }
+    let w = target.0.clamp(1, width);
+    let h = target.1.clamp(1, height);
+    let wx = weights(width, w, filter);
+    let mut tmp = Image::<T>::new(w, height);
+    // Amortize the scratch allocation across a few rows per worker.
+    const ROWS: usize = 16;
+    par_rows(&mut tmp.data, w.saturating_mul(ROWS), |batch, rows| {
+        let mut src = vec![T::zero(); width];
+        for (i, row) in rows.chunks_mut(w).enumerate() {
+            fill(batch * ROWS + i, &mut src);
+            horizontal_row(&src, row, &wx);
         }
     });
-    tmp
+    vertical(&tmp, h, filter)
 }
 
 /// Each column resampled to `h` tall.
@@ -169,10 +259,17 @@ fn vertical<T: Pixel>(img: &Image<T>, h: usize, filter: Filter) -> Image<T> {
 
 /// Fit within `max_w × max_h` preserving aspect (never upscales).
 pub fn fit<T: Pixel>(img: &Image<T>, max_w: usize, max_h: usize, filter: Filter) -> Image<T> {
-    let s = (max_w as f64 / img.width as f64).min(max_h as f64 / img.height as f64).min(1.0);
-    let w = ((img.width as f64 * s).round() as usize).max(1);
-    let h = ((img.height as f64 * s).round() as usize).max(1);
+    let (w, h) = fit_size(img.width, img.height, max_w, max_h);
     resize(img, w, h, filter)
+}
+
+/// Dimensions [`fit`] would produce, even when a decoder works at reduced
+/// resolution and rounds partial blocks up.
+pub fn fit_size(width: usize, height: usize, max_w: usize, max_h: usize) -> (usize, usize) {
+    let s = (max_w as f64 / width as f64).min(max_h as f64 / height as f64).min(1.0);
+    let w = ((width as f64 * s).round() as usize).max(1);
+    let h = ((height as f64 * s).round() as usize).max(1);
+    (w, h)
 }
 
 /// 2× box downsample (pyramid level).

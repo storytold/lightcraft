@@ -10,6 +10,7 @@ pub enum StartupView {
     /// Whatever was showing at quit.
     #[default]
     Last,
+    /// The grid last on show (Photo Grid or Square Grid).
     Grid,
     Detail,
 }
@@ -107,6 +108,8 @@ impl LightTheme {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AppSettings {
+    /// Last scan chosen in Synchronize Folder. Older settings use Full.
+    pub sync_mode: lightcraft_engine::sync::SyncMode,
     /// Library opened at launch when no `--library` is given (empty = the default location).
     pub library_path: String,
     /// Libraries opened recently, newest first (File ▸ Open Recent Library; at most
@@ -137,8 +140,19 @@ pub struct AppSettings {
     pub close_dialogs_outside: bool,
     /// Photos and folders dropped on the window import at once, without the import review.
     pub import_dropped_directly: bool,
+    /// The White Balance Selector's loupe (`tool.wbOptions`).
+    pub wb_loupe: bool,
+    /// The side of the selector's sample, in pixels of a 2560 px source; read it with
+    /// [`AppSettings::wb_sample_size`].
+    #[serde(deserialize_with = "lenient")]
+    pub wb_sample_size: usize,
+    /// A pick puts the White Balance Selector away.
+    pub wb_close_after_pick: bool,
     /// GPU rendering allowed (`app.gpu`).
     pub gpu: bool,
+    /// The first start on an older AMD graphics card on macOS has turned GPU rendering off once
+    /// (it has frozen such Macs, #5813, #5951); from then on the `gpu` choice is the user's.
+    pub older_amd_checked: bool,
     /// Use Windows DirectComposition to prevent VRR flicker; applies at next launch.
     pub compose_window: bool,
     /// Largest long edge (pixels) the user lets the loupe render at; 0 = Automatic (the size it is
@@ -163,20 +177,33 @@ pub struct AppSettings {
     /// values the selected photos share and marks each field where they differ (Selected Photos),
     /// false shows the active photo's values (Target Photo) (`view.infoSelectedPhotos`).
     pub info_selected_photos: bool,
-    /// Filmstrip: file names above the thumbnails.
+    /// Settings ▸ Missing photos: after a Lightroom catalog import, the originals it couldn't find are looked for at
+    /// the same path on the other drives (`file.findMissingOnOtherDrives`).
+    pub missing_other_drives_auto: bool,
+    /// Settings ▸ Missing photos: that search also compares a found file's whole content with the hash the library
+    /// knows (reads the whole file; off: the size and the capture time decide).
+    pub missing_other_drives_hash: bool,
+    /// Filmstrip: file names and formats. On shows them above every thumbnail; off (the default) shows them
+    /// only on the thumbnail under the pointer or with the keyboard focus.
     pub film_names: bool,
     /// Filmstrip: rating / flag / edited badges on the thumbnails.
     pub film_badges: bool,
     /// Grid: when to show the rating / flag / edited badges.
     pub grid_badges: GridBadges,
     /// View ▸ Loupe Overlay ▸ View Options… ▸ Show message when loading or rendering photos: the loupe says
-    /// "Rendering…" while the photo it shows is not the finished render.
+    /// "Rendering…" while the photo it shows is not the finished render: the pill over a stand-in or an earlier
+    /// render after half a second, the centred text over an empty canvas at once; off, both only after 3 s.
     pub loupe_messages: bool,
     /// Settings ▸ Performance ▸ Prepare photos in the background, app-wide (a library may keep its
     /// own in its `prefs.json`): handed to the session at launch and kept in step with it. Read
     /// leniently: a value this build doesn't know is the defaults, never the other settings lost.
     #[serde(deserialize_with = "lenient")]
     pub background_prep: lightcraft_engine::prep::PrepSettings,
+    /// The crop tool's saved aspect ratios and the built-in ones hidden (issue #1854), app-wide: handed to the session
+    /// at launch and kept in step with it, as `background_prep` is. Only what the commands would accept is kept; read
+    /// leniently, so a value that isn't a list of them never loses the other settings.
+    #[serde(deserialize_with = "lenient")]
+    pub crop_aspects: lightcraft_engine::cmd::crop_aspects::CropAspects,
     /// Shortcuts the user changed (Help ▸ Keyboard Shortcuts): command id → shortcut, `""` = none.
     pub keymap: crate::shortcuts::Keymap,
     /// Auto (follow the system), Dark or Light.
@@ -207,6 +234,11 @@ pub struct AppSettings {
     /// Photoshop moves the box over a still image (the tool's earlier behaviour). An unknown
     /// saved value keeps the Photoshop-style canvas.
     pub crop_interaction_style: String,
+    /// Convert Negative ▸ Film format: the format Crop to Frame is told ("auto", "35mm", "half", "pano",
+    /// "6x4.5", "6x6", "6x7", "6x8" or "6x9").
+    pub film_format: String,
+    /// Convert Negative ▸ Method: the detector Crop to Frame uses ("auto", "holder" or "picture").
+    pub frame_method: String,
     /// File ▸ Import Lightroom Catalog…: ask whether the catalog merges into the open library or
     /// gets a new one, or always merge (issue #2672; the window's "Don't ask again" picks that).
     #[serde(deserialize_with = "lenient")]
@@ -219,6 +251,10 @@ pub struct AppSettings {
     /// profiles changes it). A value this version doesn't read asks again.
     #[serde(deserialize_with = "lenient")]
     pub lens_database: lightcraft_engine::lensfun_download::Offer,
+    /// How the Kelvin Temp slider spreads 2000–50000 K along its track (Settings ▸ Interface ▸ Develop):
+    /// Lightroom's scale, logarithmic, or even in mireds. Only where the thumb sits; the stored Kelvin is the same.
+    #[serde(deserialize_with = "lenient")]
+    pub temp_scale: lightcraft_develop::KelvinScale,
 }
 
 /// Where File ▸ Import Lightroom Catalog… puts a catalog (Settings ▸ General ▸ Library). Saved as
@@ -233,9 +269,18 @@ pub enum LightroomImport {
     AlwaysMerge,
 }
 
+impl AppSettings {
+    /// The saved sample size, the default when it isn't one that can be read with.
+    pub fn wb_sample_size(&self) -> usize {
+        let size = self.wb_sample_size;
+        if lightcraft_engine::wb_sample::valid_size(size) { size } else { lightcraft_engine::wb_sample::SIZE_DEFAULT }
+    }
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         AppSettings {
+            sync_mode: Default::default(),
             library_path: String::new(),
             recent_libraries: Vec::new(),
             recent_opened: Default::default(),
@@ -246,7 +291,11 @@ impl Default for AppSettings {
             ask_before_move: true,
             close_dialogs_outside: false,
             import_dropped_directly: false,
+            wb_loupe: true,
+            wb_sample_size: lightcraft_engine::wb_sample::SIZE_DEFAULT,
+            wb_close_after_pick: true,
             gpu: true,
+            older_amd_checked: false,
             compose_window: false,
             preview_limit: 0,
             external_editor: String::new(),
@@ -256,11 +305,14 @@ impl Default for AppSettings {
             memory_mb: 0,
             hot_pixel_limit: HOT_PIXEL_LIMIT_DEFAULT,
             info_selected_photos: true,
-            film_names: true,
+            missing_other_drives_auto: true,
+            missing_other_drives_hash: true,
+            film_names: false,
             film_badges: true,
             grid_badges: GridBadges::Auto,
             loupe_messages: true,
             background_prep: Default::default(),
+            crop_aspects: Default::default(),
             keymap: Default::default(),
             appearance_mode: AppearanceMode::Dark,
             dark_theme: DarkTheme::Charcoal,
@@ -272,9 +324,12 @@ impl Default for AppSettings {
             zoom_to_focus: true,
             loupe_info: LoupeInfo::default(),
             crop_interaction_style: "photoshop".to_string(),
+            film_format: "auto".to_string(),
+            frame_method: "auto".to_string(),
             lightroom_import: LightroomImport::Ask,
             reduce_motion: None,
             lens_database: Default::default(),
+            temp_scale: Default::default(),
         }
     }
 }
@@ -429,9 +484,24 @@ impl AppSettings {
         wanted.min(native_long_edge.max(8)).min(WINDOW_FRAME_CEILING)
     }
 
-    /// The edge Build Standard-Sized Previews uses.
+    /// The edge standard previews have without a loupe: the chosen limit, else the standard size.
+    /// (Build Standard-Sized Previews uses [`Self::standard_build_edge`].)
     pub fn standard_preview_edge(&self) -> u32 {
         if self.preview_limit == 0 { STANDARD_PREVIEW_EDGE } else { self.preview_limit }
+    }
+
+    /// The long edge standard previews are built at, by Build Standard-Sized Previews and by the
+    /// background preparation alike: a chosen limit as is; on Automatic the standard size, or the
+    /// loupe's size on this screen (`loupe_edge`, 0: no loupe drawn yet) when that is bigger,
+    /// capped at 8192 px. The size is the same with or without a loupe drawn only up to 2560 px;
+    /// above that it follows the loupe. A build skips the previews an earlier one made at that
+    /// size (#3947).
+    pub fn standard_build_edge(&self, loupe_edge: usize) -> u32 {
+        if self.preview_limit != 0 {
+            return self.preview_limit;
+        }
+        let loupe = u32::try_from(loupe_edge.min(8192)).unwrap_or(8192);
+        STANDARD_PREVIEW_EDGE.max(loupe)
     }
 }
 
@@ -473,10 +543,21 @@ mod loupe_info_tests {
     /// defaults and keeps the rest of the settings.
     #[test]
     fn an_unknown_background_preparation_value_costs_nothing_else() {
-        let v = serde_json::json!({"filmNames": false, "backgroundPrep": {"culling": {"scope": "someday"}}});
+        let v = serde_json::json!({"filmNames": true, "backgroundPrep": {"culling": {"scope": "someday"}}});
         let read: AppSettings = serde_json::from_value(v).unwrap();
         assert_eq!(read.background_prep, lightcraft_engine::prep::PrepSettings::default());
-        assert!(!read.film_names);
+        assert!(read.film_names);
+    }
+
+    /// A crop aspect list that isn't one (a hand-edited ui.json) reads as none and keeps the rest of the settings.
+    #[test]
+    fn a_crop_aspect_list_that_isnt_one_costs_nothing_else() {
+        assert!(serde_json::to_value(AppSettings::default()).unwrap().get("cropAspects").is_some(), "the key it is saved under");
+        for bad in [serde_json::json!(5), serde_json::json!("4x5"), serde_json::json!([["A", 4, 5]])] {
+            let read: AppSettings = serde_json::from_value(serde_json::json!({"filmNames": false, "cropAspects": bad})).unwrap();
+            assert!(read.crop_aspects.custom.is_empty() && read.crop_aspects.hidden.is_empty());
+            assert!(!read.film_names, "the rest of the settings are still read");
+        }
     }
 
     /// The lines chosen in View Options are saved with the app's settings; a settings file from
@@ -500,9 +581,9 @@ mod loupe_info_tests {
         assert_eq!(lines.loupe_info.info2, settings.loupe_info.info2);
         assert_eq!(lines.loupe_info.briefly, InfoOverlay::Off);
         let newer: AppSettings =
-            serde_json::from_value(serde_json::json!({"filmNames": false, "loupeInfo": {"info1": ["rating", "fileName", "none"]}})).unwrap();
+            serde_json::from_value(serde_json::json!({"filmNames": true, "loupeInfo": {"info1": ["rating", "fileName", "none"]}})).unwrap();
         assert_eq!(newer.loupe_info, LoupeInfo::default());
-        assert!(!newer.film_names, "the rest of the settings are still read");
+        assert!(newer.film_names, "the rest of the settings are still read");
     }
 
     /// Show message when loading or rendering photos is on until it is turned off, and is saved
@@ -517,6 +598,29 @@ mod loupe_info_tests {
         assert_eq!(saved["loupeMessages"], false);
         let read: AppSettings = serde_json::from_value(saved).unwrap();
         assert!(!read.loupe_messages);
+    }
+
+    /// The Temp slider scale is saved with the app's settings under `tempScale`; a settings file from
+    /// before it existed gets Lightroom's scale, and a scale this build doesn't know reads as Lightroom's
+    /// and keeps the rest of the settings.
+    #[test]
+    fn the_temp_slider_scale_is_saved_with_the_settings() {
+        use lightcraft_develop::KelvinScale;
+        assert_eq!(AppSettings::default().temp_scale, KelvinScale::Lightroom);
+        for (scale, name) in [(KelvinScale::Lightroom, "lightroom"), (KelvinScale::Logarithmic, "logarithmic"), (KelvinScale::Mired, "mired")] {
+            let settings = AppSettings { temp_scale: scale, ..AppSettings::default() };
+            let saved = serde_json::to_value(&settings).unwrap();
+            assert_eq!(saved["tempScale"], name);
+            let read: AppSettings = serde_json::from_value(saved).unwrap();
+            assert_eq!(read.temp_scale, scale);
+        }
+        let old: AppSettings = serde_json::from_value(serde_json::json!({"filmNames": false})).unwrap();
+        assert_eq!(old.temp_scale, KelvinScale::Lightroom, "a settings file from before the choice existed");
+        for bad in [serde_json::json!("kelvin"), serde_json::json!(3), serde_json::Value::Null] {
+            let newer: AppSettings = serde_json::from_value(serde_json::json!({"filmNames": true, "tempScale": bad})).unwrap();
+            assert_eq!(newer.temp_scale, KelvinScale::Lightroom, "{bad}");
+            assert!(newer.film_names, "the rest of the settings are still read");
+        }
     }
 
     /// The update check at start is on until it is turned off, and is saved with the app's
