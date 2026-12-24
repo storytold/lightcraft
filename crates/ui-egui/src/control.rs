@@ -224,6 +224,7 @@ pub fn inspect(app: &LightcraftApp, ctx: &egui::Context) -> Value {
         "libraryProblem": app.library_problem.as_ref().map(crate::panels::library_problem::LibraryProblem::to_json),
         "scan": app.scan.as_ref().map(crate::import::ScanTask::status),
         "export": {"running": app.export.as_ref().map(crate::export_task::ExportTask::status), "queued": crate::export_task::waiting(app), "last": app.last_export_result},
+        "flickr": app.flickr.status(),
         "import": app.import.as_ref().map(crate::import::ImportTask::status),
         "tasks": app.tasks.labels(),
         // every long-running task in flight and every task waiting in line (`activity.list`); the stack draws the running ones
@@ -460,6 +461,7 @@ fn dialog_stays_open<T>(app: &LightcraftApp, d: &crate::state::Dialog, r: &Resul
                     | crate::state::Dialog::ReportBug { .. }
                     | crate::state::Dialog::TextPrompt { .. }
                     | crate::state::Dialog::PasteSettings { .. }
+                    | crate::state::Dialog::FlickrUpload { .. }
             )))
         || (r.is_ok() && crate::panels::dialogs::keeps_open(app, d))
         || (r.is_err() && crate::lightroom_destination::keeps_open_on_error(app, d))

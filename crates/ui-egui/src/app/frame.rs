@@ -171,6 +171,8 @@ impl LightcraftApp {
         tasks::poll(self, ctx);
         // Apply the previous lens lookup batch before scheduling the next one.
         crate::lens_db::tick(self);
+        // a finished Flickr upload is reported in full screen too (the window layout isn't drawn then)
+        crate::flickr::poll(self, ctx);
         updates_ui::tick(self, ctx);
         self.tick_preview_builds(ctx);
         self.save_status(ctx);

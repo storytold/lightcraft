@@ -64,6 +64,7 @@ jiff = { workspace = true }
 fs4 = { workspace = true }
 # the Pictures folder the default library goes in (`library::pictures_folder`)
 dirs = { workspace = true }
+lightcraft-flickr = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 winapi-util = { workspace = true }

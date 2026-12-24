@@ -24,6 +24,8 @@ mod face_models;
 mod face_recognize;
 pub mod film_defects;
 pub mod filters;
+#[cfg(not(target_arch = "wasm32"))]
+mod flickr;
 mod focus;
 pub mod folder_metadata;
 pub mod geocode;
@@ -228,6 +230,8 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(focus::specs());
         v.extend(folder_metadata::specs());
         v.extend(activity::specs());
+        #[cfg(not(target_arch = "wasm32"))]
+        v.extend(flickr::specs());
         v
     })
 }
