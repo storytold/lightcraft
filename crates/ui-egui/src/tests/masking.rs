@@ -3606,6 +3606,24 @@ fn a_paste_of_another_range_puts_the_color_range_eyedropper_down() {
     let polled = lightcraft_engine::segment::Polled { changed: true, ..Default::default() };
     h.app.apply_ai_mask_results(&egui::Context::default(), 0.0, polled);
     assert!(h.app.ui.tool.is_empty());
+    // or one that is the same, and another like it in place of the first
+    let mut h = second_color_range_armed(true);
+    let mut settings = (*h.app.session.develop_of(photo).unwrap()).clone();
+    settings.masks[0].components[0] = settings.masks[0].components[1].clone();
+    h.app.session.set_develop(photo, settings, "Paste Settings").unwrap();
+    let polled = lightcraft_engine::segment::Polled { changed: true, ..Default::default() };
+    h.app.apply_ai_mask_results(&egui::Context::default(), 0.0, polled);
+    assert!(h.app.ui.tool.is_empty(), "either of the two could be it");
+}
+
+/// Its samples would go to the mask's first Color Range.
+#[test]
+fn a_color_range_made_another_shape_puts_its_eyedropper_down() {
+    let mut h = second_color_range_armed(true);
+    let shape = json!({"kind": "luminanceRange", "lo": 0.2, "hi": 0.8, "lo_feather": 0.1, "hi_feather": 0.1});
+    exec(&mut h, "mask.update", json!({"component": 1, "shape": shape}));
+    assert_eq!(samples_by_component(&h).len(), 2);
+    assert!(h.app.ui.tool.is_empty());
 }
 
 /// Taking a paste back brings the other range again, which the button of the pasted one was not clicked for.

@@ -2333,8 +2333,8 @@ pub(crate) fn color_range_component(app: &LightcraftApp) -> Option<usize> {
 }
 
 /// After command `id` ran with `params` (`applied`: it did its work, saved or not): the armed Color Range eyedropper
-/// stays on its component when others come or go, whatever changed them (also an undo), is put down when its own is gone,
-/// and moves to a Color Range just added.
+/// stays on its component when others come or go, whatever changed them (also an undo), is put down when its own is gone
+/// or no longer a Color Range, and moves to a Color Range just added.
 pub(crate) fn color_range_target_after(app: &mut LightcraftApp, id: &str, params: &serde_json::Value, applied: bool) {
     if app.ui.tool != "colorRange" {
         return;
@@ -2357,12 +2357,12 @@ pub(crate) fn color_range_target_after(app: &mut LightcraftApp, id: &str, params
     let edited = if id == "mask.component" { params.get("component").and_then(serde_json::Value::as_u64) } else { None };
     let edited = edited.and_then(|k| usize::try_from(k).ok());
     let (old, new) = (components_of(&target.develop, target.mask), components_of(&now, target.mask));
-    // pasted or restored edits can bring another mask with this id: only a range that is the same, and the only such one
-    // when others came or went, is the one the eyedropper was armed for
+    let is_range = |k: &usize| new.get(*k).is_some_and(|c| matches!(c.shape, MaskShape::ColorRange { .. }));
+    // pasted or restored edits can bring another mask with this id: only a range that is the same, with none more like it
+    // than there were (and no other at all when components came or went), is the one the eyedropper was armed for
     let same = |components: &[lightcraft_develop::MaskComponent]| components.iter().filter(|c| old.get(target.component) == Some(*c)).count();
-    let still_it = |k: &usize| {
-        edits_masks_in_place(app, id) || (old.get(target.component) == new.get(*k) && (old.len() == new.len() || (same(old), same(new)) == (1, 1)))
-    };
+    let told_apart = same(old) == same(new) && (old.len() == new.len() || same(new) == 1);
+    let still_it = |k: &usize| is_range(k) && (edits_masks_in_place(app, id) || (told_apart && old.get(target.component) == new.get(*k)));
     match moved_to(old, new, target.component, edited).filter(still_it) {
         Some(component) => {
             (target.component, target.develop) = (component, now);
