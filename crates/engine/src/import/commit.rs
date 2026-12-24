@@ -384,19 +384,37 @@ struct RedundantCopy {
 pub struct ImportCleanup {
     copies: Vec<RedundantCopy>,
     checks: HashMap<PhotoId, RestoreCheck>,
+    /// What a Move placed for photos that were not added: duplicates, and a batch whose commit failed.
+    placed: Vec<crate::import_move::Placed>,
+}
+
+/// Drain the catalog changes made since the job was started: the photos they touched, and the paths they put in use.
+fn note_changes(
+    changes: &std::sync::mpsc::Receiver<(PhotoId, Option<String>)>,
+    changed: &mut std::collections::HashSet<PhotoId>,
+    unused: &mut std::collections::HashSet<PathBuf>,
+) {
+    for (photo, path) in changes.try_iter() {
+        changed.insert(photo);
+        if let Some(path) = path.and_then(|name| std::fs::canonicalize(name).ok()) {
+            unused.remove(&path);
+        }
+    }
 }
 
 impl ImportCleanup {
     /// Snapshot the catalog decision without touching the file system.
     pub fn job(self, s: &mut Session) -> Option<impl FnOnce() -> Vec<(String, String)> + Send + use<>> {
-        if self.copies.is_empty() {
+        if self.copies.is_empty() && self.placed.is_empty() {
             return None;
         }
         let current = std::sync::Arc::downgrade(&s.cleanup_identity);
         let (send, changes) = std::sync::mpsc::channel();
         s.cleanup_changes.push(send);
         // Local, deleted and virtual photos can all reference the output.
-        let mut candidates: std::collections::HashSet<_> = self.copies.iter().map(|copy| normalize_import_path(&copy.path)).collect();
+        let placed_at = |p: &crate::import_move::Placed| normalize_import_path(&p.dst.to_string_lossy());
+        let mut candidates: std::collections::HashSet<_> =
+            self.copies.iter().map(|copy| normalize_import_path(&copy.path)).chain(self.placed.iter().map(placed_at)).collect();
         let mut references = Vec::new();
         for photo in s.catalog.photos() {
             if let Source::File { path } = &photo.source {
@@ -417,11 +435,17 @@ impl ImportCleanup {
                 (copy, owner)
             })
             .collect();
+        let placed: Vec<_> = self.placed.into_iter().filter(|p| candidates.contains(&placed_at(p))).collect();
         Some(move || {
             let mut failed = Vec::new();
             // Resolve once on the worker. A Local record can refer to this
             // output through an alias of its containing directory.
-            let mut paths: std::collections::HashSet<_> = pending.iter().filter_map(|(copy, _)| std::fs::canonicalize(&copy.path).ok()).collect();
+            let mut paths: std::collections::HashSet<_> = pending
+                .iter()
+                .map(|(copy, _)| Path::new(&copy.path))
+                .chain(placed.iter().map(|p| p.dst.as_path()))
+                .filter_map(|path| std::fs::canonicalize(path).ok())
+                .collect();
             for name in references {
                 if paths.is_empty() {
                     break;
@@ -443,12 +467,7 @@ impl ImportCleanup {
                 let result = copy.remove(owner, check, &current, |id| {
                     // Drain while holding the final removal guard. Changes to other photos
                     // matter only when they introduced a path to one of these outputs.
-                    for (photo, path) in changes.try_iter() {
-                        changed.insert(photo);
-                        if let Some(path) = path.and_then(|name| std::fs::canonicalize(name).ok()) {
-                            paths.remove(&path);
-                        }
-                    }
+                    note_changes(&changes, &mut changed, &mut paths);
                     if changed.contains(&id) {
                         return Err("the retained photo changed; the duplicate output was kept".into());
                     }
@@ -456,6 +475,27 @@ impl ImportCleanup {
                 });
                 if let Err(error) = result {
                     failed.push((copy.path, error));
+                }
+            }
+            for p in placed {
+                // (a photo that is gone already may have left its sidecars: nothing in the library uses them)
+                let at = std::fs::canonicalize(&p.dst).ok();
+                let mut in_use = at.as_ref().is_some_and(|at| !paths.contains(at));
+                if in_use {
+                    continue;
+                }
+                let left = crate::import_move::rollback_claimed(&p, &mut |remove| {
+                    let Some(token) = current.upgrade() else { return false };
+                    let Ok(_claim) = token.lock() else { return false };
+                    note_changes(&changes, &mut changed, &mut paths);
+                    in_use |= at.as_ref().is_some_and(|at| !paths.contains(at));
+                    !in_use && remove()
+                });
+                if !in_use {
+                    failed.extend(left.into_iter().map(|path| {
+                        let reason = "the photo was not added, but this file or its original changed since, or its original is gone: it stays";
+                        (path.to_string_lossy().into_owned(), reason.to_string())
+                    }));
                 }
             }
             failed
@@ -502,8 +542,8 @@ fn ready_duplicate(
     added: &mut HashMap<String, PhotoId>,
     restored: &std::collections::HashSet<PhotoId>,
     checks: &HashMap<PhotoId, RestoreCheck>,
-    cleanup: &mut Vec<RedundantCopy>,
-    ready: ReadyFile,
+    cleanup: &mut ImportCleanup,
+    mut ready: ReadyFile,
 ) -> PreparedItem {
     let existing = ready.info.content_hash.as_ref().and_then(|h| added.get(h).copied());
     let Some(id) = existing else { return PreparedItem::Ready(Box::new(ready)) };
@@ -519,19 +559,22 @@ fn ready_duplicate(
     if relocate && same_path {
         return PreparedItem::Failed(ready.path, format!("the verified output at {} changed before Restore", ready.stored));
     }
+    let mut moved = false;
     if !relocate
         && !same_path
-        && let Some(placed) = &ready.placed
+        && let Some(placed) = ready.placed.take()
     {
-        let _ = crate::import_move::rollback(placed);
+        // (taken back by the cleanup: it reads the file and its original)
+        cleanup.placed.push(placed);
+        moved = true;
     }
     added.extend(ready.input_hash.iter().map(|h| (h.clone(), id)));
     let restore = if relocate {
         RestoreTarget::Relink(ready.copy)
     } else {
         // Add entries retain their original path, including aliases.
-        if ready.placed.is_none() && !same_path && !same_import_file(&ready.path, &ready.stored) {
-            cleanup.push(RedundantCopy {
+        if !moved && ready.placed.is_none() && !same_path && !same_import_file(&ready.path, &ready.stored) {
+            cleanup.copies.push(RedundantCopy {
                 path: ready.stored.clone(),
                 output: ready.copy,
                 hash: ready.info.content_hash.clone(),
@@ -848,7 +891,7 @@ fn apply_import_metadata(s: &Session, opts: &ImportOptions, p: &mut Photo) {
 struct TransferBatch<'a> {
     owners: HashMap<String, PhotoId>,
     restored: std::collections::HashSet<PhotoId>,
-    cleanup: Vec<RedundantCopy>,
+    cleanup: ImportCleanup,
     checks: &'a HashMap<PhotoId, RestoreCheck>,
     regenerate: &'a HashMap<String, PhotoId>,
 }
@@ -886,7 +929,7 @@ impl TransferBatch<'_> {
                 let item = if let Some(id) = origin
                     && (!r.generated_dng || r.info.content_hash.as_ref().and_then(|h| self.owners.get(h)) != Some(id))
                 {
-                    restore_by_origin(s, *r, *id, &mut self.cleanup, self.checks.get(id))
+                    restore_by_origin(s, *r, *id, &mut self.cleanup.copies, self.checks.get(id))
                 } else {
                     ready_duplicate(s, opts, &mut self.owners, &self.restored, self.checks, &mut self.cleanup, *r)
                 };
@@ -942,15 +985,23 @@ pub(super) fn reassign_twins(prepared: &mut Prepared, skipped: &std::collections
 /// taken back.
 pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepared: Prepared) -> crate::Result<ImportReport> {
     let mut cleanup = ImportCleanup::default();
-    let mut report = commit_batch(s, opts, now, prepared, &mut cleanup)?;
-    if let Some(job) = cleanup.job(s) {
-        report.failed.extend(job());
+    let committed = commit_batch(s, opts, now, prepared, &mut cleanup);
+    // (also after a failed commit: a Move's placed files are taken back)
+    let left = cleanup.job(s).map(|job| job()).unwrap_or_default();
+    match committed {
+        Ok(mut report) => {
+            report.failed.extend(left);
+            Ok(report)
+        }
+        Err(e) => {
+            left.iter().for_each(|(path, why)| log::warn!("import: kept {path}: {why}"));
+            Err(e)
+        }
     }
-    Ok(report)
 }
 
-/// Like [`commit_prepared`], leaving duplicate verification and removal to
-/// [`ImportCleanup::job`] after the last batch.
+/// Like [`commit_prepared`], leaving duplicate verification and removal, and taking back what a Move placed for photos
+/// that were not added, to [`ImportCleanup::job`] after the last batch (also when a commit failed).
 pub fn commit_batch(
     s: &mut Session,
     opts: &ImportOptions,
@@ -972,7 +1023,7 @@ pub fn commit_batch(
     let mut batch = TransferBatch {
         owners: prepared_hashes(s, opts, &prepared.items),
         restored: Default::default(),
-        cleanup: Vec::new(),
+        cleanup: ImportCleanup::default(),
         checks: &prepared.restore_checks,
         regenerate: &prepared.regenerate,
     };
@@ -1149,13 +1200,15 @@ pub fn commit_batch(
     if !ops.is_empty()
         && let Err(e) = s.commit(&format!("{verb} {n} Photo{}", if n == 1 { "" } else { "s" }), Op::Batch { ops })
     {
-        // nothing was catalogued: take the moves back (their sources were never touched)
-        placed.iter().for_each(|(p, _)| drop(crate::import_move::rollback(p)));
+        // nothing was catalogued: the cleanup takes the moves back (their sources were never touched)
+        cleanup.placed.extend(batch.cleanup.placed);
+        cleanup.placed.extend(placed.into_iter().map(|(p, _)| p));
         return Err(e);
     }
+    cleanup.placed.extend(batch.cleanup.placed);
     // A failed Restore must leave any verified duplicate available. Remove unused copies only
     // after the catalog publishes its choice, and only when their original identity still matches.
-    for copy in batch.cleanup {
+    for copy in batch.cleanup.copies {
         if let Some(check) = prepared.restore_checks.get(&copy.owner) {
             cleanup.checks.insert(copy.owner, check.clone());
         }

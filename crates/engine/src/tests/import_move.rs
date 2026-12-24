@@ -1094,6 +1094,110 @@ fn a_rollback_keeps_the_last_copy_of_a_photo() {
     }
 }
 
+/// Another program removes or replaces the original after it was compared with the file made from it, while the undo still
+/// has it open: that file may be the last one with the photo's bytes, so it stays and is told. This holds for a Move by
+/// link and by copy, its sidecar, and what a Copy wrote.
+#[test]
+fn an_undo_keeps_a_file_whose_original_went_away_while_they_were_compared() {
+    use crate::import_move::{COMPARED, Written, place, remove_written, rollback};
+    let remove = |original: &Path| std::fs::remove_file(original).unwrap();
+    let replace = |original: &Path| {
+        let tmp = original.with_extension("tmp");
+        std::fs::write(&tmp, b"another photo").unwrap();
+        std::fs::rename(&tmp, original).unwrap();
+    };
+    let changes: [(&str, Option<fn(&Path)>); 3] = [("untouched", None), ("removed", Some(remove)), ("replaced", Some(replace))];
+    for fault in [Fault::None, Fault::NoLink] {
+        for (what, change) in changes {
+            let dir = temp_dir(&format!("undo-race-{what}"));
+            let src = dir.join("in").join("a.png");
+            write_png(&src, 1);
+            std::fs::write(dir.join("in").join("a.png.xmp"), xmp(3)).unwrap();
+            inject(fault);
+            let placed = place(&src, &dir.join("out"), "a.png", true).unwrap();
+            inject(Fault::None);
+            let other = dir.join("in").join("b.png");
+            write_png(&other, 2);
+            let copied = dir.join("copied.png");
+            std::fs::copy(&other, &copied).unwrap();
+            let written = [Written::copy_of(&other, &copied, None).unwrap()];
+            let files = [placed.sidecars[0].dst.clone(), placed.dst.clone(), copied];
+            let before: Vec<Vec<u8>> = files.iter().map(|p| std::fs::read(p).unwrap()).collect();
+
+            COMPARED.set(change.map(|change| Box::new(change) as Box<dyn FnMut(&Path)>));
+            let mut left = rollback(&placed);
+            left.extend(remove_written(&written));
+            COMPARED.set(None);
+            if change.is_none() {
+                assert!(left.is_empty() && files.iter().all(|p| !p.exists()), "{fault:?}: {left:?}");
+            } else {
+                assert_eq!(left, files, "{fault:?} {what}");
+                for (path, bytes) in files.iter().zip(&before) {
+                    assert!(std::fs::read(path).is_ok_and(|b| b == *bytes), "{fault:?} {what}: {}", path.display());
+                }
+            }
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// What a Move placed for a photo that is not added, a duplicate or one of a batch whose commit failed, is read and taken back
+/// by the cleanup job, not by the commit, which runs on the UI thread. A file the library uses by then stays.
+#[test]
+fn the_cleanup_takes_back_what_a_move_placed_for_photos_not_added() {
+    use crate::import::{ImportCleanup, ImportJob, ImportMode, ImportOptions, Organize, commit_batch};
+    use lightcraft_catalog::{Op, Photo};
+    for case in ["duplicate", "failed commit", "in use"] {
+        let base = temp_dir(&format!("cleanup-{}", case.replace(' ', "-")));
+        let (card, dest) = (base.join("card"), base.join("out"));
+        let paths = ["one.png", "two.png"].map(|n| card.join(n));
+        paths.iter().for_each(|p| write_png(p, 40));
+        let mut s = Session::new().with_fs();
+        let opts = ImportOptions {
+            mode: ImportMode::Move,
+            destination: Some(dest.to_string_lossy().to_string()),
+            organize: Organize::Flat,
+            ..Default::default()
+        };
+        let mut cleanup = ImportCleanup::default();
+        inject(Fault::NoLink);
+        // (two jobs: neither knows the other's photo has the same content)
+        let batches = paths.each_ref().map(|p| {
+            let mut job = ImportJob::new(&mut s, opts.clone()).unwrap();
+            job.prepare(&[p.to_string_lossy().into_owned()], &std::sync::atomic::AtomicBool::new(false))
+        });
+        inject(Fault::None);
+        let [mut first, second] = batches;
+        let placed = dest.join("two.png");
+        let now = "2026-01-01T00:00:00";
+        if case == "failed commit" {
+            // (another cleanup holds the catalog: the commit is refused)
+            let identity = s.cleanup_identity.clone();
+            let _weak = std::sync::Arc::downgrade(&identity);
+            let (tx, _rx) = std::sync::mpsc::channel();
+            s.cleanup_changes.push(tx);
+            let _held = identity.lock().unwrap();
+            assert!(commit_batch(&mut s, &opts, now, second, &mut cleanup).is_err());
+        } else {
+            first.absorb(second);
+            let report = commit_batch(&mut s, &opts, now, first, &mut cleanup).unwrap();
+            assert_eq!((report.moved.len(), report.duplicates.len()), (1, 1), "{case}");
+        }
+        assert!(placed.is_file(), "{case}: the commit leaves the file to the cleanup");
+        let job = cleanup.job(&mut s).unwrap();
+        if case == "in use" {
+            let source = lightcraft_catalog::Source::File { path: placed.to_string_lossy().into() };
+            let p = Photo::new(s.catalog.alloc_photo_id(), source, "two.png", "PNG", 1, 1, "");
+            s.commit("Import", Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        }
+        let left = std::thread::spawn(job).join().unwrap();
+        assert!(left.is_empty(), "{case}: {left:?}");
+        assert_eq!(placed.exists(), case == "in use", "{case}");
+        assert!(paths[1].is_file(), "{case}: the original stays");
+        let _ = std::fs::remove_dir_all(base);
+    }
+}
+
 /// A Copy with a backup, cancelled after its original changed: both files may be the last ones with the photo's bytes, so they
 /// stay and are reported. The original may be gone, hold other bytes (also of the same length and time) or be a link to one
 /// of the copies. An original that was rewritten with the same bytes is no reason to keep them.

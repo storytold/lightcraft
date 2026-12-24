@@ -274,7 +274,7 @@ pub(crate) struct RestoreStamp {
 }
 
 impl RestoreStamp {
-    fn from_metadata(meta: std::fs::Metadata) -> Option<Self> {
+    pub(crate) fn from_metadata(meta: std::fs::Metadata) -> Option<Self> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         #[cfg(windows)]

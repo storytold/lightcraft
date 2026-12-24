@@ -411,42 +411,93 @@ fn same_backup(placed: &Path, copy: &Path) -> Result<(), String> {
 /// while its source still holds the same bytes, so nothing is lost with it: one that another process changed or replaced
 /// since, or whose source is gone, stays where it is. Returns the files that stay.
 pub(crate) fn rollback(p: &Placed) -> Vec<PathBuf> {
+    rollback_claimed(p, &mut |remove| remove())
+}
+
+/// [`rollback`] whose last checks and removal of each file run inside `claim`, which may refuse them (`false`: the file
+/// stays). The files are read before that.
+pub(crate) fn rollback_claimed(p: &Placed, claim: &mut dyn FnMut(&mut dyn FnMut() -> bool) -> bool) -> Vec<PathBuf> {
     let sidecars = p.sidecars.iter().filter(|s| s.created).map(|s| (&s.src, &s.dst, &s.made));
-    let files = sidecars.chain([(&p.src, &p.dst, &p.made)]);
-    files
-        .filter(|(src, dst, made)| {
-            !remove_ours(dst, made.as_ref(), || !leads_to(src, dst) && (same_file(src, dst) || same_bytes(src, dst).unwrap_or(false)))
-        })
-        .map(|f| f.1.clone())
-        .collect()
+    let mut left = Vec::new();
+    for (src, dst, made) in sidecars.chain([(&p.src, &p.dst, &p.made)]) {
+        let same = |original: &mut File| {
+            // (a hard link [`place`] made: one file, nothing to compare)
+            lightcraft_catalog::safe_file::names_handle(dst, original)
+                || open_input(dst).is_ok_and(|(mut copy, _)| same_open_bytes(original, &mut copy, None).unwrap_or(false))
+        };
+        if !remove_ours(dst, made.as_ref(), src, same, claim) {
+            left.push(dst.clone());
+        }
+    }
+    left
 }
 
-/// Whether two paths are names of one file (a hard link [`place`] made): removing one loses nothing.
-fn same_file(a: &Path, b: &Path) -> bool {
-    open_input(a).is_ok_and(|(f, _)| lightcraft_catalog::safe_file::names_handle(b, &f))
+/// The file another one was made from, held open while the two are compared. A program can remove or replace it meanwhile:
+/// the open file still gives the old bytes, so [`HeldOriginal::still_there`] looks at its path again.
+struct HeldOriginal<'a> {
+    path: &'a Path,
+    /// Where `path` leads (it may be a link).
+    real: PathBuf,
+    file: File,
+    stamp: crate::import::RestoreStamp,
 }
 
-/// Whether `original` is by now a link to `copy` (or can't be resolved): then it is no second copy of its bytes.
-fn leads_to(original: &Path, copy: &Path) -> bool {
-    match (fs::canonicalize(original), fs::canonicalize(copy)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => true,
+impl<'a> HeldOriginal<'a> {
+    /// `None`: it can't be read, or it is by now a link to `copy` and so no second copy of its bytes.
+    fn open(path: &'a Path, copy: &Path) -> Option<Self> {
+        let real = fs::canonicalize(path).ok()?;
+        if fs::canonicalize(copy).ok()? == real {
+            return None;
+        }
+        let (file, _) = open_input(&real).ok()?;
+        let stamp = crate::import::RestoreStamp::from_metadata(file.metadata().ok()?)?;
+        Some(HeldOriginal { path, real, file, stamp })
+    }
+
+    /// Whether the path still leads to the file that was opened, and nothing wrote to it since.
+    fn still_there(&self) -> bool {
+        fs::canonicalize(self.path).is_ok_and(|p| p == self.real)
+            && lightcraft_catalog::safe_file::names_handle(&self.real, &self.file)
+            && self.file.metadata().ok().and_then(crate::import::RestoreStamp::from_metadata) == Some(self.stamp)
     }
 }
 
-/// Remove the file at `path` when it is still `made` and `same_content` says so. `false`: it stays (a file that is gone
-/// already does not).
-fn remove_ours(path: &Path, made: Option<&FileId>, same_content: impl FnOnce() -> bool) -> bool {
+#[cfg(test)]
+thread_local! {
+    /// Called with the original's path once a file and its original were compared, before the file is removed (tests only).
+    pub(crate) static COMPARED: std::cell::RefCell<Option<Box<dyn FnMut(&Path)>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Remove the file at `path` when it is still `made`, and `same_content` finds in `original` (open, at its start) what makes
+/// it safe to. Both files are looked at again right before the removal, inside `claim`. `false`: it stays (a file that is
+/// gone already does not).
+fn remove_ours(
+    path: &Path,
+    made: Option<&FileId>,
+    original: &Path,
+    same_content: impl FnOnce(&mut File) -> bool,
+    claim: &mut dyn FnMut(&mut dyn FnMut() -> bool) -> bool,
+) -> bool {
     if fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
         return true;
     }
     let is_made = || made.is_some() && FileId::of(path).as_ref() == made;
-    // (looked at again after the content: reading a large file leaves time to replace it)
-    if !(is_made() && same_content() && is_made()) {
-        log::warn!("import: {} is not known to be the file the import put there: left in place", path.display());
-        return false;
+    let held = if is_made() { HeldOriginal::open(original, path) } else { None };
+    let held = held.and_then(|mut held| same_content(&mut held.file).then_some(held));
+    #[cfg(test)]
+    COMPARED.with_borrow_mut(|f| f.iter_mut().for_each(|f| f(original)));
+    // (looked at again after the content: reading a large file leaves time to replace either one)
+    let removed = held.is_some_and(|held| {
+        claim(&mut || {
+            is_made()
+                && held.still_there()
+                && fs::remove_file(path).inspect_err(|e| log::warn!("import: {} could not be removed: {e}", path.display())).is_ok()
+        })
+    });
+    if !removed {
+        log::warn!("import: {} is not known to be a spare copy the import made: left in place", path.display());
     }
-    fs::remove_file(path).inspect_err(|e| log::warn!("import: {} could not be removed: {e}", path.display())).is_ok()
+    removed
 }
 
 /// The file an import made another one from, with its content as the import read it.
@@ -455,13 +506,6 @@ pub(crate) struct Original {
     pub path: PathBuf,
     /// `None`: not known, so nothing made from it is removed.
     pub content: Option<lightcraft_preview::Hash128>,
-}
-
-impl Original {
-    /// Whether the original still holds what the import read, in a file other than `copy`.
-    fn intact_beside(&self, copy: &Path) -> bool {
-        !leads_to(&self.path, copy) && self.content.is_some_and(|c| hash_file(&self.path).is_ok_and(|h| h == c))
-    }
 }
 
 /// A file an import wrote at `path` (a Copy's photo, a backup copy), with its identity and content as written, and what it
@@ -494,8 +538,12 @@ impl Written {
 /// original still holds what the import read. A file another process changed or put there since is left where it is, and so
 /// is one whose original is gone or was replaced: it may be the last copy. Returns the files that stay.
 pub(crate) fn remove_written(files: &[Written]) -> Vec<PathBuf> {
-    let stays =
-        |w: &&Written| !remove_ours(&w.path, Some(&w.made), || hash_file(&w.path).is_ok_and(|h| h == w.content) && w.original.intact_beside(&w.path));
+    let stays = |w: &&Written| {
+        let same = |original: &mut File| {
+            hash_file(&w.path).is_ok_and(|h| h == w.content) && w.original.content.is_some_and(|c| hash_open_file(original).is_ok_and(|h| h == c))
+        };
+        !remove_ours(&w.path, Some(&w.made), &w.original.path, same, &mut |remove| remove())
+    };
     files.iter().filter(stays).map(|w| w.path.clone()).collect()
 }
 
