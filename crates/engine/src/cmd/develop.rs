@@ -71,6 +71,20 @@ fn groups_param(p: &Value, c: &str) -> Result<Option<Vec<SettingsGroup>>> {
     }
 }
 
+impl Session {
+    // Both Copy All and a complete checklist produce a full clipboard. Only a group
+    // list on the paste itself makes an explicit choice about remote processing.
+    fn implicit_full_paste(&self, params: &Value) -> bool {
+        params["groups"].is_null() && SettingsGroup::ALL.iter().all(|group| self.copy_groups.contains(group))
+    }
+
+    /// A retry from the checklist uses the selection and cannot preserve explicit
+    /// targets or the lifetime of a particular edit interaction.
+    pub fn can_retry_paste_on_selection(&self, params: &Value) -> bool {
+        self.implicit_full_paste(params) && !super::names_photos("develop.paste", params) && params["interaction"].is_null()
+    }
+}
+
 pub(crate) struct PasteItems {
     pub(crate) settings: Vec<(PhotoId, DevelopSettings)>,
     /// Photos that kept their own profile in this carry.
@@ -1718,7 +1732,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste Edit Settings",
             ["Edit"],
             Some("Cmd+V"),
-            "{ids?, groups?: [settingsGroup] (paste only these of the copied groups)} → {changed, notMeasured?: [{id, reason}], keptOwnProfile?: photos that kept their own profile and Amount, the carried one being made for another camera} (a Convert Negative pasted without Negative Measurement measures a target that has none on its own scan; one that can't be measured is listed); copied Object/Describe masks are recomputed on each destination (SAM 3 required); successive app pastes queue captured targets/settings and return {pending, changed: 0, targets, queued, task}",
+            "{ids?, groups?: [settingsGroup] (paste only these of the copied groups)} → {changed, notMeasured?: [{id, reason}], keptOwnProfile?: photos that kept their own profile and Amount, the carried one being made for another camera} (a Convert Negative pasted without Negative Measurement measures a target that has none on its own scan; one that can't be measured is listed); copied Object/Describe masks are recomputed on each destination (SAM 3 required); when all groups were copied, remote SAM 3 processing requires an explicit group list at paste time, even with named targets; successive app pastes queue captured targets/settings and return {pending, changed: 0, targets, queued, task}",
             has_clipboard,
             |s, p| {
                 let c = "develop.paste";
@@ -1730,13 +1744,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     clip = lightcraft_develop::extract_groups(&full, &only);
                 }
                 let ids = s.targets(p)?;
-                // A plain Paste after Copy All can now include masks the last checklist excluded.
-                // Confirming the checklist supplies explicit groups and never asks twice.
-                if s.copy_groups == SettingsGroup::ALL
-                    && p.as_object().is_some_and(serde_json::Map::is_empty)
-                    && !ids.is_empty()
-                    && s.segmenter.remote_endpoint().is_some()
-                    && s.prepare_ai_paste(&ids, &mut clip)? > 0
+                // Naming photos alone does not choose whether to send mask inputs.
+                if s.implicit_full_paste(p) && !ids.is_empty() && s.segmenter.remote_endpoint().is_some() && s.prepare_ai_paste(&ids, &mut clip)? > 0
                 {
                     return Err(crate::EngineError::RemoteAiPaste);
                 }

@@ -18,8 +18,7 @@ impl LightcraftApp {
             let saved = &self.session.chosen_copy_groups;
             if id == "develop.paste"
                 && self.ui.dialog.is_none()
-                && (params.is_null() || params.as_object().is_some_and(serde_json::Map::is_empty))
-                && self.session.copy_groups == SettingsGroup::ALL
+                && self.session.can_retry_paste_on_selection(params)
                 && (e.kind == ErrorKind::RemoteAiPaste || (!saved.is_empty() && !saved.contains(&SettingsGroup::Masks)))
             {
                 let groups = if e.kind == ErrorKind::RemoteAiPaste {
@@ -78,10 +77,14 @@ mod tests {
         app.run("develop.copy", json!({"groups": ["light"]})).unwrap();
         app.run("develop.copy", json!({"groups": "all"})).unwrap();
         let refusal = Err(CommandError { kind: ErrorKind::AiPasteLimit, message: "Queue full".into() });
-        app.paste_feedback("develop.paste", &json!({"groups": ["masks"]}), &refusal);
-        assert!(app.ui.dialog.is_none());
-        app.paste_feedback("develop.paste", &json!({}), &refusal);
-        assert!(matches!(&app.ui.dialog, Some(state::Dialog::PasteSettings { groups, .. }) if groups == &["light"]));
+        for params in [json!({"groups": ["masks"]}), json!({"ids": []}), json!({"interaction": 1})] {
+            app.paste_feedback("develop.paste", &params, &refusal);
+            assert!(app.ui.dialog.is_none());
+        }
+        for params in [json!({}), json!({"interaction": null}), json!({"groups": null, "id": null, "ids": null})] {
+            app.paste_feedback("develop.paste", &params, &refusal);
+            assert!(matches!(app.ui.dialog.take(), Some(state::Dialog::PasteSettings { groups, .. }) if groups == ["light"]));
+        }
         assert!(!app.session.segmenter.download_status().running);
     }
 

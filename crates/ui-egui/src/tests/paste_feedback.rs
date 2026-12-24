@@ -112,21 +112,28 @@ fn quick_copy_without_sam() -> (Fixture, tempfile::TempDir) {
     (f, dir)
 }
 
-#[test]
-fn remote_ai_paste_requires_a_choice_before_queueing() {
+fn in_remote_test(test: &str) -> bool {
     if !lightcraft_engine::segment::Segmenter::AVAILABLE {
-        return;
+        return false;
     }
     // Isolate the process-wide SAM setting. An invalid address cannot contact a worker.
     const REMOTE: &str = "LIGHTCRAFT_SAM3_REMOTE";
     if std::env::var(REMOTE).as_deref() != Ok("invalid-test-address") {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "tests::paste_feedback::remote_ai_paste_requires_a_choice_before_queueing"])
+            .args(["--exact", test])
             .env(REMOTE, "invalid-test-address")
             .output()
             .unwrap();
         let out = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success() && out.contains("1 passed"), "{out}\n{}", String::from_utf8_lossy(&output.stderr));
+        return false;
+    }
+    true
+}
+
+#[test]
+fn remote_ai_paste_requires_a_choice_before_queueing() {
+    if !in_remote_test("tests::paste_feedback::remote_ai_paste_requires_a_choice_before_queueing") {
         return;
     }
     let (mut s, targets) = Fixture::with_ai_source();
@@ -136,6 +143,20 @@ fn remote_ai_paste_requires_a_choice_before_queueing() {
     s.execute("library.select", &json!({"ids": targets})).unwrap();
     let mut app = LightcraftApp::new(s, Services::default());
     let commits = app.session.commits();
+    for params in [json!({"groups": null}), json!({"interaction": null}), json!({"id": null, "ids": null})] {
+        let err = app.run_typed("develop.paste", params).unwrap_err();
+        assert_eq!(err.kind, lightcraft_engine::ErrorKind::RemoteAiPaste);
+        assert!(matches!(app.ui.dialog.take(), Some(Dialog::PasteSettings { .. })));
+    }
+    // Naming photos does not choose Masking. A selection-wide dialog would retarget the request.
+    let empty = app.run("develop.paste", json!({"ids": [], "groups": null})).unwrap();
+    assert_eq!(empty["changed"], 0);
+    assert!(app.ui.dialog.is_none());
+    for params in [json!({"id": targets[0]}), json!({"ids": [targets[1]], "groups": null})] {
+        let err = app.run_typed("develop.paste", params).unwrap_err();
+        assert_eq!(err.kind, lightcraft_engine::ErrorKind::RemoteAiPaste);
+        assert!(app.ui.dialog.is_none());
+    }
     assert!(app.run("develop.paste", json!({})).is_err());
     assert!(app.session.activity.list().is_empty());
     assert_eq!(app.session.commits(), commits);
@@ -159,6 +180,33 @@ fn remote_ai_paste_requires_a_choice_before_queueing() {
     app.run("develop.copy", json!({"groups": "all"})).unwrap();
     app.run("develop.paste", json!({})).unwrap();
     assert!(app.ui.dialog.is_none());
+}
+
+#[test]
+fn remote_full_checklist_paste_is_independent_of_group_order() {
+    if !in_remote_test("tests::paste_feedback::remote_full_checklist_paste_is_independent_of_group_order") {
+        return;
+    }
+    use lightcraft_develop::SettingsGroup;
+    let mut groups = SettingsGroup::ALL.to_vec();
+    for reselect_masking in [false, true] {
+        if reselect_masking {
+            groups.retain(|g| *g != SettingsGroup::Masks);
+            groups.push(SettingsGroup::Masks);
+        }
+        let (mut s, targets) = Fixture::with_ai_source();
+        s.segmenter.background = true;
+        s.execute("develop.copy", &json!({"groups": groups})).unwrap();
+        s.execute("library.select", &json!({"ids": targets})).unwrap();
+        let mut app = LightcraftApp::new(s, Services::default());
+        let err = app.run_typed("develop.paste", json!({})).unwrap_err();
+        assert_eq!(err.kind, lightcraft_engine::ErrorKind::RemoteAiPaste);
+        assert!(app.session.activity.list().is_empty());
+        assert!(matches!(app.ui.dialog.take(), Some(Dialog::PasteSettings { groups, .. }) if !groups.iter().any(|g| g == "masks")));
+        let result = app.run("develop.paste", json!({"ids": [targets[0]], "groups": ["masks"]})).unwrap();
+        assert_eq!(result["pending"], true);
+        assert_eq!(result["targets"], 1);
+    }
 }
 
 #[test]
