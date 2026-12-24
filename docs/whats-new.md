@@ -32,6 +32,11 @@
   already there, now adds it as a copy ending in " (2)", " (3)"… like any other. Before, the import was refused
   with "too many templates named …". The copy's name is shortened to at most 64 characters, number included.
 
+### Export as DNG no longer drops the infrared look
+- Exporting the raw data of a photo with **Infrared camera look** on as a DNG wrote the camera's ordinary colours and
+  reported success. The export now says that a DNG can't hold the look, as **Convert to DNG** does. Exporting the
+  rendered photo, as a DNG or in another format, keeps it.
+
 ### Export Slideshow's running time rolls over to the next minute
 - The Export Slideshow dialog could show a running time of "0:60", for example for 17 photos at 3.5 seconds each.
   It now shows "1:00".
