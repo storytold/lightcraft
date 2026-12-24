@@ -300,6 +300,19 @@ fn a_stored_filter_with_an_unknown_missing_value_loads_and_matches_nothing() {
     assert_eq!(rules::missing_key("altText"), None);
 }
 
+#[test]
+fn jpeg_filter_uses_photo_format_and_does_not_match_raw_or_jpeg_xl() {
+    let c = Catalog::new();
+    let f = Filter { jpeg_only: true, ..Default::default() };
+    let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 1 }, "photo.jpg", "PNG", 64, 48, "2026-01-02T03:04:05");
+    for (format, expected) in [("PNG", false), ("JPEG XL", false), ("jPg", true), ("JPEG", true)] {
+        p.format = format.into();
+        assert_eq!(f.matches(&p, &c), expected, "{format}");
+    }
+    p.kind = MediaKind::Raw;
+    assert!(!f.matches(&p, &c));
+}
+
 /// A search word with a colon whose left part is not a known field ("10:30", "Re:") is plain
 /// text, not a fielded token that matches nothing.
 /// `flags` (#2588) matches any of its flags; a filter saved before it, with the single `flag`, reads
