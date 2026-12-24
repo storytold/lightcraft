@@ -410,10 +410,10 @@ pub(crate) fn dng_colour(tags: &ColorData, declared: &crate::files::DngWhite, t:
     let forward = bradford(D65, D50).mul(&REC2020.to_xyz()).mul(&m);
     let wb = t.wb.map(f64::from);
     let neutral = wb.map(|w| wb.iter().cloned().fold(f64::MAX, f64::min) / w);
-    let (illuminant, color_matrix) = match declared {
-        crate::files::DngWhite::Matrices(c) if lightcraft_raw::color::has_matrix(c) => (c.illuminant, c.color_matrix),
-        crate::files::DngWhite::Matrices(_) => ([21, 0], [Some(declaring(t.white_xy, neutral)?), None]),
-        crate::files::DngWhite::At(xy) => ([21, 0], [Some(declaring(*xy, neutral)?), None]),
+    let (illuminant, color_matrix, analog_balance) = match declared {
+        crate::files::DngWhite::Matrices(c) if lightcraft_raw::color::has_matrix(c) => (c.illuminant, c.color_matrix, c.analog_balance),
+        crate::files::DngWhite::Matrices(_) => ([21, 0], [Some(declaring(t.white_xy, neutral)?), None], None),
+        crate::files::DngWhite::At(xy) => ([21, 0], [Some(declaring(*xy, neutral)?), None], None),
     };
     if !color_matrix.iter().flatten().all(|m| m.0.iter().flatten().all(|v| v.is_finite())) {
         return None;
@@ -424,7 +424,7 @@ pub(crate) fn dng_colour(tags: &ColorData, declared: &crate::files::DngWhite, t:
         // a second colour matrix comes with a second forward matrix (DNG spec): the same one, fitted at one white
         forward_matrix: [Some(forward), color_matrix[1].map(|_| forward)],
         camera_calibration: [None, None],
-        analog_balance: None,
+        analog_balance,
         as_shot_neutral: Some(neutral),
         as_shot_white_xy: None,
         baseline_exposure: t.baseline_exposure + k.log2(),

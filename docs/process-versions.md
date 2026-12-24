@@ -81,6 +81,11 @@ Limits:
 - Changes to how a file is decoded or which camera colour it gets change the source, not how settings
   are interpreted; the process doesn't reach that stage today.
 
+**Sony A7 IV, A7R V and A7C II lossless M/S ARWs** (#4078) now use the white balance the camera applied to the
+samples as the starting point for Kelvin edits. The decoder previously reported a white outside the
+slider range. This source correction applies to every process. Saved Custom Kelvin targets keep their
+temperature and tint, so edits made to compensate for the old colour cast can look different on reopening.
+
 **Neutral display tone map** (JPEG, PNG and other display-referred sources with Contrast, Whites and
 Blacks at 0) is the identity up to white: the SDR shoulder no longer pulls 1.0 down to 0.9875 (8-bit
 255 to 254, issue #1945). It landed in place as a bug fix, since the tone map promised identity at
@@ -182,6 +187,7 @@ extra field and retain their existing cached renders. No cache-version bump is n
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-23 | minor | Document the corrected Sony M/S white balance reference for existing edits (#4078). |
 | 2026-12-20 | minor | V28 keeps camera chroma monotone per channel (#3865), first claimed as 20. V1 to V26 keep the earlier interpolation; 20 and 21 render as V19, 25 as V24, 27 (#5439) as V26; 29 is reserved by #5563. |
 | 2026-12-20 | minor | V26 bounds Bradford white balance at extreme tint (#5615). V25 renders as V24 in this build. |
 | 2026-12-18 | minor | V24: Paint vignette is a flat paint of its own (#905). V1 to V23 render Paint like Color. |
