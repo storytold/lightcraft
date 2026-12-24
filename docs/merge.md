@@ -155,7 +155,7 @@ RGB space.
   of that area besides: every raw) beside the
   frames already held (12 bytes a pixel each). Issue #3708: until then a merge was sized only after every photo was
   decoded, which could run out of memory first. A merge that fits runs as it always did; one with no size known at all
-  runs unplanned. When the computer's memory can't be read (Windows, for now) the merge's memory is a guess (that of 8
+  runs unplanned. When the computer's memory can't be read the merge's memory is a guess (that of 8
   GB of RAM): the plan follows it but refuses nothing on it, and what it would refuse runs as it did before, one
   photo at a time: a full merge at full size, a preview at its 1024 px frames. Just before each photo is decoded its header is read again and the plan checked with it
   (the catalog doesn't keep a raw's sensor size, and a file can have changed since it was imported): when the plan no
