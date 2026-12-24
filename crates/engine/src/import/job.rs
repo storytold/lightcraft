@@ -900,18 +900,21 @@ fn import_sidecar(
     let sidecar = if skip_sidecar {
         None
     } else {
-        let mut embedded = info
-            .xmp
-            .as_deref()
-            .and_then(|x| crate::sidecar::parse_sidecar_with_as_shot(x, target, frame, info.as_shot_physical).inspect_err(|e| log::warn!("import {path}: embedded XMP: {e}")).ok());
+        let mut embedded = info.xmp.as_deref().and_then(|x| {
+            crate::sidecar::parse_sidecar_with_as_shot(x, target, frame, info.as_shot_physical)
+                .inspect_err(|e| log::warn!("import {path}: embedded XMP: {e}"))
+                .ok()
+        });
         // Rendered files already have their embedded adjustments baked into the pixels.
         if !raw && let Some(sc) = &mut embedded {
             sc.develop = None;
             sc.warnings.clear();
         }
-        let external = found_sidecar
-            .and_then(|f| crate::sidecar::read_import_sidecar(&f))
-            .and_then(|x| crate::sidecar::parse_sidecar_with_as_shot(&x, target, frame, info.as_shot_physical).inspect_err(|e| log::warn!("import {path}: XMP: {e}")).ok());
+        let external = found_sidecar.and_then(|f| crate::sidecar::read_import_sidecar(&f)).and_then(|x| {
+            crate::sidecar::parse_sidecar_with_as_shot(&x, target, frame, info.as_shot_physical)
+                .inspect_err(|e| log::warn!("import {path}: XMP: {e}"))
+                .ok()
+        });
         match (embedded, external) {
             (Some(mut embedded), Some(external)) => {
                 embedded.override_with(external);
