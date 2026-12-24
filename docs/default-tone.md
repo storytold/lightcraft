@@ -40,8 +40,9 @@ without `ProfileToneCurve` is chosen, or when an eligible DNG's embedded edits s
 A DNG can also use this curve without an imported profile (#4197). When its embedded XMP carries tone or
 colour edits (global sliders, local corrections or a manual lens vignette), its JPEG preview may already
 show them. Fitting the starting look to that preview would count the edits again at import. A mask with
-no Amount or only neutral sliders does not count. Nor does what the import leaves out, which cannot count
-twice: a creative profile (`crs:Look`) or a local correction without a supported component. A DNG
+no Amount does not count, nor does one whose only set sliders are Sharpness, Noise, Moiré or Defringe
+(the global detail and defringe settings do not count either). Nor does what the import leaves out, which
+cannot count twice: a creative profile (`crs:Look`) or a local correction without a supported component. A DNG
 otherwise eligible for the fit, whose preview the fit would accept, uses the default curve from V18 and
 keeps its own colour model. A DNG with no usable preview, or with only a separate XMP sidecar, is
 unchanged. The exposure offset below is looked up by make and model for such a DNG too.

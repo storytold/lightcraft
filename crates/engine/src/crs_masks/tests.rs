@@ -369,7 +369,7 @@ fn spots_render() {
 }
 
 /// An edit that only the structured packet carries or a manual lens vignette counts as one a preview may show. A
-/// neutral packet, a mask that changes nothing and what the import leaves out do not.
+/// neutral packet, a mask that changes no tone or colour and what the import leaves out do not.
 #[test]
 fn preview_adjustments_include_local_corrections_looks_and_lens_vignetting() {
     let counts = |packet: &str| {
@@ -399,5 +399,8 @@ fn preview_adjustments_include_local_corrections_looks_and_lens_vignetting() {
     assert!(!gradient(r#"crs:CorrectionAmount="0" crs:LocalExposure2012="0.25""#), "no Amount");
     assert!(!gradient(r#"crs:CorrectionAmount="1" crs:LocalExposure2012="0" crs:LocalSaturation="0""#), "neutral sliders");
     assert!(!gradient(r#"crs:LocalToningHue="40" crs:LocalToningSaturation="0""#), "a hue without an overlay");
+    let detail = r#"crs:LocalSharpness="0.4" crs:LocalLuminanceNoise="0.3" crs:LocalMoire="0.2" crs:LocalDefringe="0.5""#;
+    assert!(!gradient(detail), "detail and defringe sliders only");
+    assert!(gradient(&format!(r#"{detail} crs:LocalShadows2012="0.2""#)), "a tone slider beside them");
     assert!(!counts(&correction(r#"crs:LocalExposure2012="0.25""#, "Mask/Unknown")), "a correction the import drops");
 }

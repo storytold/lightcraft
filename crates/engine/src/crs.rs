@@ -153,7 +153,7 @@ pub fn has_adjustments(props: &Props) -> bool {
 
 /// A preview can already show the tone and colour edits we import: global sliders and local
 /// corrections (masks). A rating, the HasSettings flag alone, a list of neutral sliders or a mask
-/// that changes nothing gives no reason to discard the camera's look. Neither does what the import
+/// that changes no tone or colour gives no reason to discard the camera's look. Neither does what the import
 /// leaves out, which can't be applied a second time: a creative profile (`crs:Look`) or a local
 /// correction without a supported component. `values` are the packet's structured properties,
 /// where the local corrections live.
@@ -183,11 +183,15 @@ pub(crate) fn has_preview_adjustments(props: &Props, values: &crate::crs_masks::
         || [&c.master, &c.red, &c.green, &c.blue].iter().any(|points| !points.is_empty())
 }
 
-/// Whether an imported mask changes the pixels it selects: it has an Amount, and a slider or the colour overlay set.
+/// Whether an imported mask changes the tone or colour of the pixels it selects: it has an Amount, and a tone or
+/// colour slider or the colour overlay set. Sharpness, noise, moiré and defringe don't count, just as the global
+/// detail and defringe settings don't.
 fn mask_adjusts(mask: &lightcraft_develop::Mask) -> bool {
+    use lightcraft_develop::LocalAdjustments;
     use lightcraft_pipeline::finish::{MASK_SUMS, mask_terms};
+    let tone_colour = LocalAdjustments { sharpness: 0.0, noise: 0.0, moire: 0.0, defringe: 0.0, ..mask.adjust };
     // the terms the render sums (the sliders), then the colour overlay's on/off flag
-    mask.adjust.amount > 0.0 && mask_terms(&mask.adjust).iter().take(MASK_SUMS + 1).any(|term| *term != 0.0)
+    mask.adjust.amount > 0.0 && mask_terms(&tone_colour).iter().take(MASK_SUMS + 1).any(|term| *term != 0.0)
 }
 
 /// An unmapped `crs:` field that cannot change how the photo renders: a digest of state
