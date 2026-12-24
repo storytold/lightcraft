@@ -20,9 +20,9 @@ todo = "warn"
 [dependencies]
 
 [target.'cfg(windows)'.dependencies]
-# GlobalMemoryStatusEx and QueryInformationJobObject (`windows` module)
-windows-sys = { workspace = true, features = ["Win32_System_SystemInformation", "Win32_System_JobObjects", "Win32_System_Threading"] }
+# GlobalMemoryStatusEx and QueryInformationJobObject (`win32` module); the version wincolor uses
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_SystemInformation", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 # CreateJobObjectW, for the test that puts a child test process in jobs with known limits
-windows-sys = { workspace = true, features = ["Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
