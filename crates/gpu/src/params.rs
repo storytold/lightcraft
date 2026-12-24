@@ -317,8 +317,21 @@ fn proraw_fields(p: &mut Block, aux: &mut Vec<f32>, fp: &FinishParams) {
     }
 }
 
+fn haze_fields(p: &mut Block, aux: &mut Vec<f32>, fp: &FinishParams, haze: Option<&HazeMap>) {
+    if let Some(map) = haze {
+        let (w, h) = map.size();
+        p.u("HAZE_W", w as u32);
+        p.u("HAZE_H", h as u32);
+        p.fs("HAZE_AIR", &map.air);
+        let ([r, g, b], luminance) = haze::veil_target(map, fp.gain, fp.expo_knee);
+        p.fs("HAZE_VEIL", &[r, g, b, luminance]);
+        p.u("HAZE_COMP_OFF", aux.len() as u32);
+        aux.extend_from_slice(&map.comp);
+    }
+}
+
 /// The `finish` kernel's parameter block and auxiliary table (tone LUT | chroma curve | sRGB LUT | curve LUTs |
-/// mask terms | light operator tables | ProRAW tone tables | LUT profile) for `fp` with `masks` (their local adjustments' terms). The crystal
+/// mask terms | light operator tables | ProRAW tone tables | LUT profile | haze compensation) for `fp` with `masks` (their local adjustments' terms). The crystal
 /// grain's tables go after `aux` in the kernel's buffer ([`crate::render`] copies them there).
 ///
 /// A curve whose length is not [`CURVE_N`] fails the render ([`FailKind::Fatal`]) and returns an
@@ -392,16 +405,7 @@ pub fn finish_block(
     if let Some((l, _)) = fp.lut() {
         aux.extend(l.data.iter().flatten());
     }
-    if let Some(map) = haze {
-        let (w, h) = map.size();
-        p.u("HAZE_W", w as u32);
-        p.u("HAZE_H", h as u32);
-        p.fs("HAZE_AIR", &map.air);
-        let ([r, g, b], luminance) = haze::veil_target(map, fp.gain, fp.expo_knee);
-        p.fs("HAZE_VEIL", &[r, g, b, luminance]);
-        p.u("HAZE_COMP_OFF", aux.len() as u32);
-        aux.extend_from_slice(&map.comp);
-    }
+    haze_fields(&mut p, &mut aux, fp, haze);
     // the crystal grain's tables follow `aux` on the GPU without being part of it: they stay
     // resident between renders ([`crate::Gpu::grain_tables`]) and the render copies them in
     let mut sat_off = [0u32; 2];

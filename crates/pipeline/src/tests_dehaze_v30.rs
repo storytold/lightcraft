@@ -130,7 +130,7 @@ fn hostile_pixels_do_not_poison_finite_neighbours() {
         let rendered = render(&src, &SourceInfo::default(), &settings(Process::V30, amount), &req);
         let Some(DeepImage { samples: DeepSamples::F32(samples), .. }) = rendered.deep else { panic!("expected float output") };
         assert_eq!(samples.len(), src.data.len() * 3);
-        for (i, p) in samples.chunks_exact(3).enumerate() {
+        for (i, p) in samples.as_chunks::<3>().0.iter().enumerate() {
             if src.data[i].iter().all(|v| v.is_finite()) {
                 assert!(p.iter().all(|v| v.is_finite()), "Dehaze {amount}, pixel {i}: {p:?}");
             }

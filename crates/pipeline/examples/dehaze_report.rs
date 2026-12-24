@@ -116,7 +116,7 @@ fn load_srgb(path: &Path, size: usize) -> Result<Rgb32f, Box<dyn Error>> {
     let img = craft_image_codecs::decode(&raw)?.convert(ChannelLayout::Rgb, SampleType::U8);
     let to_2020 = SRGB.to_space(&REC2020);
     let (width, height) = (img.width() as usize, img.height() as usize);
-    let data = img.into_data().chunks_exact(3).map(|c| to_2020.apply_f32([c[0], c[1], c[2]].map(decode_srgb8))).collect();
+    let data = img.data().as_chunks::<3>().0.iter().map(|c| to_2020.apply_f32(c.map(decode_srgb8))).collect();
     Ok(resample::fit(&Rgb32f { width, height, data }, size, size, resample::Filter::Box))
 }
 
