@@ -260,6 +260,13 @@
   lossless JPEG XL wrote a lossy one at the default effort and reported success. They now reach the export, as they
   already did through `command_run app.export`.
 
+### Locate Missing File… relinks the photo you chose it on
+- Right-clicking a missing photo in a selection and choosing Locate Missing File… now relinks that photo. Before,
+  the chosen file went to the active photo of the selection, which could be one that wasn't missing. It also stays
+  with that photo when another one is clicked while the file dialog is open, and does nothing, with a message, when
+  another library was opened in the meantime. Agents: `photo.locate {"id": 12}` names the photo; without `id` it is
+  the active one.
+
 ### A clearer selection in the filmstrip
 - A selected thumbnail in the filmstrip now has a ring set a little apart from the picture, in place of the grey
   cell behind it. The active photo's ring is the heavier one. The grid, Compare and Survey are unchanged.
