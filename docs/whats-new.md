@@ -129,6 +129,12 @@
 - With Defringe as the only Optics correction in use, switching the Optics section off or on with its eye left the
   preview as it was until another edit. The preview now follows at once. Exports were already right.
 
+### Keywords with accented names are listed where you look for them
+- The Keyword List, the sidebar's Keywords and an exported keyword list now order names as people read them: a
+  keyword starting with an accented letter is beside its plain letter (Brno, Čechy, Dálnice) instead of after
+  every Z, and numbers in a name count by value (Trip 2 before Trip 10), as Folders already does. `keyword.list`
+  returns the same order.
+
 ### Saved locations count library photos only
 - For agents and scripts, a saved location's `photos` count and the ids from `map.location.photos` and
   `map.folder.photos` (without `inView`) no longer include photos that were only browsed in Local and never added to
