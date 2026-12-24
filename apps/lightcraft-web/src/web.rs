@@ -424,6 +424,7 @@ async fn boot(opts: Options, bridge: Option<crate::host::Bridge>) -> Boot {
     let mut index = ThumbIndex::default();
     let mut lib_dir = DEFAULT_LIBRARY_DIR.to_string();
     let mut load_error = None;
+    let mut newest_backup = None;
     if let Some(b) = &backend {
         if opts.reset {
             // everything this site keeps in the browser, photos included: never without asking
@@ -462,6 +463,7 @@ async fn boot(opts: Options, bridge: Option<crate::host::Bridge>) -> Boot {
         if load_error.is_none() {
             // Reserve names of previously kept damaged logs, even when their bytes aren't read.
             let listed = b.list(&lib_dir).await;
+            newest_backup = listed.as_ref().ok().and_then(|names| ui_prefs::newest_backup_time(names));
             let read = |name: String, max_bytes| {
                 let key = library_key(&lib_dir, &name);
                 let b = &b;
@@ -560,7 +562,9 @@ async fn boot(opts: Options, bridge: Option<crate::host::Bridge>) -> Boot {
         &files,
         &opened,
         js_sys::Date::now() as u64,
+        newest_backup,
         async || flush(&files, recovery_backend?, &lib_dir, &flush_failed_at).await,
+        async |name, limit| recovery_backend?.read_with_limit(&library_key(&lib_dir, name), Some(limit)).await,
         async |name, bytes| recovery_backend?.create(&library_key(&lib_dir, name), bytes).await,
     )
     .await;
