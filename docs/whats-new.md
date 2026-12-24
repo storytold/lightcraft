@@ -84,8 +84,9 @@
 ### An agent's folder scan no longer freezes the window
 - For agents and scripts connected to the running app, `folder.scanChanges` and `folder.synchronize` read the folder in
   the background. Before, the window stopped responding until they were done. They show in the activity list, where ✕
-  stops them; a stopped one is answered with an error. A synchronize asked for while another one or an import
-  runs is refused (issue #6688).
+  stops them; a stopped one is answered with an error, and opening another library stops them too. A synchronize asked
+  for while another one or an import runs is refused, and so is an agent's import while a folder is being synchronized
+  (issue #6688).
 - A photo you relink or remove while its folder is being synchronized is left as it is, and one you edit keeps the edit
   instead of taking what its sidecar says.
 

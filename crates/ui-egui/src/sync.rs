@@ -3,7 +3,7 @@
 //! changed and what to do about it. Synchronize runs `folder.synchronize`, which acts on exactly
 //! the scan the dialog showed (see `lightcraft_engine::sync`). Both the scan and the run show a row in the activity
 //! stack (issue #345); its ✕ stops them like the dialog's Cancel. The same two commands from the control channel
-//! work that way too ([`ask`]) and are answered when they are done.
+//! work that way too ([`ask`]) and are answered when they are done. Opening another library stops each of them.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -342,7 +342,7 @@ fn can_run(app: &LightcraftApp) -> Result<(), String> {
         return Err(crate::i18n::tr("A folder is already being synchronized").to_string());
     }
     // (an import readies its files against the library as it was: both could add the same file)
-    if app.import.is_some() {
+    if app.import.is_some() || crate::lightroom_import::is_importing(app) {
         return Err(crate::i18n::tr("Wait for the import to finish").to_string());
     }
     Ok(())
@@ -369,6 +369,7 @@ fn start_run(app: &mut LightcraftApp, name: &str, changes: FolderChanges, choice
     let guard = app.session.activity.start("sync", "Synchronizing folder", Cancel::Flag(progress.files.cancel.clone()));
     guard.detail(name);
     app.sync_run = Some(SyncRun {
+        library: app.session.library_generation(),
         name: name.to_string(),
         progress,
         crashed,
@@ -377,7 +378,6 @@ fn start_run(app: &mut LightcraftApp, name: &str, changes: FolderChanges, choice
         stopping: false,
         not_saved: Vec::new(),
         guard,
-        kept_own_profile: 0,
         asked: None,
     });
     Ok(())
@@ -485,7 +485,14 @@ pub(crate) fn answer_when_done(app: &mut LightcraftApp, asked: Asked) {
 /// its scan goes on: without a limit, asking again and again would pile up scans of a slow disk.
 const MAX_SCANS: usize = 4;
 
-/// Scan on a worker thread under a row in the activity stack; `end` gets the changes, or why there are none.
+/// Whether a scan for a control channel's request is at work. Auto Import waits for it, as for the dialog's: an import
+/// started meanwhile would have the synchronize refused once the folder is scanned.
+pub(crate) fn scanning_for_request(app: &LightcraftApp) -> bool {
+    app.tasks.is_running(LOOKING)
+}
+
+/// Scan on a worker thread under a row in the activity stack; `end` gets the changes, or why there are none. Opening
+/// another library stops it.
 fn scan_for(
     app: &mut LightcraftApp,
     input: SyncInput,
@@ -498,7 +505,7 @@ fn scan_for(
     let library = app.session.library_generation();
     let progress = Arc::new(SyncProgress::default());
     let cancel = progress.files.cancel.clone();
-    let stopped = cancel.clone();
+    let (stopped, closed) = (cancel.clone(), cancel.clone());
     let (counted, name) = (progress.clone(), input.folder().to_string());
     let work = move |_| lightcraft_engine::guard::catch("sync", || scan_with_mode(input, &progress, mode));
     let done = move |app: &mut LightcraftApp, _: &egui::Context, scanned: Result<FolderChanges, String>| {
@@ -512,7 +519,11 @@ fn scan_for(
         end(app, scanned);
     };
     crate::tasks::spawn_tracked(app, LOOKING, "sync", cancel, work, done)?;
-    crate::tasks::follow(app, move |row| {
+    crate::tasks::follow(app, move |row, open| {
+        if open != library {
+            // (the answer still says why: the library is looked at before the flag)
+            closed.store(true, Ordering::Relaxed);
+        }
         let (done, total, detail) = scan_row(&counted, &name);
         row.progress(done, total);
         row.detail(&detail);
@@ -523,6 +534,8 @@ fn scan_for(
 /// A synchronize at work: the file-system half on a worker thread, its steps committed here
 /// between frames ([`poll_run`]).
 pub struct SyncRun {
+    /// The library it synchronizes ([`lightcraft_engine::Session::library_generation`]).
+    library: u64,
     name: String,
     progress: Arc<SyncProgress>,
     /// The work ended in a panic (logged).
@@ -537,8 +550,6 @@ pub struct SyncRun {
     stopping: bool,
     /// Its row in the activity stack (its ✕ is Cancel).
     guard: TaskGuard,
-    /// How many photos kept their own profile where a sidecar names one made for another camera.
-    kept_own_profile: usize,
     /// The control channel's request it answers at the end, in place of the toast that says it went well.
     asked: Option<Asked>,
 }
@@ -547,6 +558,10 @@ impl SyncRun {
     /// (done, of how many) — for a progress row.
     pub fn counts(&self) -> (usize, usize) {
         self.progress.counts()
+    }
+    /// Whether it synchronizes the library `library`; one that was closed gets nothing more from it.
+    pub(crate) fn is_of(&self, library: u64) -> bool {
+        self.library == library
     }
     /// Stop after the piece in progress.
     pub fn cancel(&mut self) {
@@ -572,6 +587,7 @@ pub(crate) fn stall_run(app: &mut LightcraftApp, name: &str) -> Box<dyn std::any
     let guard = app.session.activity.start("sync", "Synchronizing folder", Cancel::Flag(progress.files.cancel.clone()));
     guard.detail(name);
     app.sync_run = Some(SyncRun {
+        library: app.session.library_generation(),
         name: name.to_string(),
         progress,
         crashed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -580,7 +596,6 @@ pub(crate) fn stall_run(app: &mut LightcraftApp, name: &str) -> Box<dyn std::any
         stopping: false,
         not_saved: Vec::new(),
         guard,
-        kept_own_profile: 0,
         asked: None,
     });
     Box::new(tx)
@@ -600,6 +615,7 @@ pub(crate) fn ending_run(app: &mut LightcraftApp, name: &str, (done, total): (us
     guard.detail(name);
     let (_, commit) = SyncJob::start(&mut app.session, FolderChanges::default(), SyncChoice::default()).expect("nothing to ready");
     app.sync_run = Some(SyncRun {
+        library: app.session.library_generation(),
         name: name.to_string(),
         progress,
         crashed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -608,17 +624,16 @@ pub(crate) fn ending_run(app: &mut LightcraftApp, name: &str, (done, total): (us
         stopping: false,
         not_saved: Vec::new(),
         guard,
-        kept_own_profile: 0,
         asked: None,
     });
     tx
 }
 
 /// What the control channel's request is told of a run that is over: `r`, as an error unless all of it was done.
-fn run_answer(r: &SyncReport, kept_own_profile: usize, crashed: bool, stopped: bool, not_saved: &[String]) -> Value {
+fn run_answer(r: &SyncReport, crashed: bool, stopped: bool, not_saved: &[String]) -> Value {
     let mut done = commands::answer(r);
-    if kept_own_profile > 0 {
-        done["keptOwnProfile"] = json!(kept_own_profile);
+    if r.kept_own_profile > 0 {
+        done["keptOwnProfile"] = json!(r.kept_own_profile);
     }
     let ended =
         [(crashed, "stopped by an error (see the log)"), (r.library_changed, "another library was opened before the end"), (stopped, "stopped")];
@@ -638,6 +653,10 @@ pub fn poll_run(app: &mut LightcraftApp, ctx: &egui::Context) {
     if run.guard.is_cancelled() {
         run.stopping = true;
     }
+    // another library was opened: nothing more of the old one's folder is read (what is handed over is dropped)
+    if !run.is_of(app.session.library_generation()) {
+        run.cancel();
+    }
     let (done, total) = run.counts();
     run.guard.progress(done as u64, total as u64);
     let mut steps = Vec::new();
@@ -649,20 +668,24 @@ pub fn poll_run(app: &mut LightcraftApp, ctx: &egui::Context) {
         }
     };
     let Some(mut commit) = run.commit.take() else { return };
-    let (mut not_saved, mut kept) = (Vec::new(), 0);
+    let committed = !steps.is_empty();
+    let mut not_saved = Vec::new();
     for step in steps {
         // (a step that went in but couldn't be saved — a full disk — is said at the end)
-        match app.session.execute_fn("folder.synchronize", |s| {
+        if let Err(e) = app.session.execute_fn("folder.synchronize", |s| {
             commit.apply(s, step);
             Ok(Value::Null)
         }) {
-            Ok(v) => kept += crate::app::kept_own_profile_count(&v),
-            Err(e) => not_saved.push(e.to_string()),
+            not_saved.push(e.to_string());
         }
+    }
+    // a sidecar can take a mask away, whose id the next new mask gets: whether O hid its overlay goes with it, as
+    // after every command (`LightcraftApp::after_command`)
+    if committed && !app.ui.mask_overlay_hidden.is_empty() {
+        crate::panels::masking::forget_missing_overlays(app);
     }
     let Some(run) = app.sync_run.as_mut() else { return };
     run.not_saved.extend(not_saved);
-    run.kept_own_profile += kept;
     if !finished {
         run.commit = Some(commit);
         return;
@@ -673,7 +696,7 @@ pub fn poll_run(app: &mut LightcraftApp, ctx: &egui::Context) {
     let undone = counts.0 < counts.1;
     let (name, stopped, crashed, mut not_saved) =
         (run.name.clone(), run.stopping && undone, run.crashed.load(Ordering::Relaxed), std::mem::take(&mut run.not_saved));
-    let (asked, kept) = (run.asked.take(), run.kept_own_profile);
+    let asked = run.asked.take();
     app.sync_run = None;
     let mut report = None;
     if let Err(e) = app.session.execute_fn("folder.synchronize", |s| {
@@ -690,7 +713,7 @@ pub fn poll_run(app: &mut LightcraftApp, ctx: &egui::Context) {
         log::warn!("synchronize {name}: not saved: {e}");
     }
     if let Some(asked) = asked {
-        let answer = run_answer(&r, kept, crashed, stopped, &not_saved);
+        let answer = run_answer(&r, crashed, stopped, &not_saved);
         if answer["ok"] == true || r.imported + r.relinked + r.removed + r.read > 0 {
             app.session.record_call("folder.synchronize", asked.params);
         }

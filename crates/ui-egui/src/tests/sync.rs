@@ -790,6 +790,84 @@ fn an_agents_synchronize_says_how_many_photos_kept_their_own_profile() {
     assert_eq!((&r["result"]["read"], &r["result"]["keptOwnProfile"]), (&json!(1), &json!(1)), "{r}");
 }
 
+/// An import readies its files against the library as it was, and so does a synchronize: both at once would add the
+/// same file twice.
+#[test]
+fn an_agents_import_is_refused_while_its_synchronize_runs() {
+    let dir = Scratch::new("agent-import");
+    let mut h = changed_folder(&dir);
+    let r = h.request("engine.execute", json!({"command": "folder.scanChanges", "params": {"path": dir.path("trip")}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    // the file grew since the scan, so the run reads it again, and is held there
+    let mut file = std::fs::OpenOptions::new().append(true).open(dir.path("trip/c.png")).unwrap();
+    std::io::Write::write_all(&mut file, b"\0").unwrap();
+    let (answer, gate) = ask_with_reads_held(&mut h, "folder.synchronize", json!({"path": dir.path("trip")}));
+    for (command, params) in [("library.import", json!({"paths": [dir.path("trip/c.png")]})), ("library.autoImportScan", json!({}))] {
+        let r = h.request("engine.execute", json!({"command": command, "params": params}), T);
+        assert!(r["ok"] == false && r["error"].to_string().contains("synchronized"), "{command}: {r}");
+    }
+    gate.store(true, Ordering::Relaxed);
+    let r = answered(&mut h, &answer);
+    assert_eq!(r["result"]["imported"], 1, "{r}");
+    assert_eq!(in_library(&h), ["a.png", "b.png", "c.png"]);
+}
+
+#[test]
+fn an_agents_synchronize_that_takes_a_mask_away_forgets_its_hidden_overlay() {
+    use lightcraft_engine::sidecar::{DevelopPatch, SidecarData};
+    let dir = Scratch::new("agent-overlay");
+    let mut h = imported_folder(&dir, || {});
+    let photo = h.app.session.catalog.photos().find(|p| p.file_name == "a.png").unwrap().id;
+    h.app.session.execute("library.select", &json!({"ids": [photo.0]})).unwrap();
+    h.app.session.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    let with = h.app.session.catalog.photo(photo).unwrap().clone();
+    h.app.ui.mask_overlay_hidden.push((photo, with.develop.masks[0].id));
+    let read = SidecarData { develop: Some(DevelopPatch::Full(Default::default())), ..Default::default() };
+    let step = lightcraft_engine::sync::SyncStep::Sidecars(vec![(photo, with.library_file().unwrap().to_string(), Ok(read))]);
+    let r = answer_to_run(&mut h, |_| (), step);
+    assert_eq!(r["result"]["read"], 1, "{r}");
+    assert!(h.app.ui.mask_overlay_hidden.is_empty(), "the next new mask takes the id: it must not start hidden");
+}
+
+/// Nothing more is read of the folder of a library that was closed: the work stops then, not when it would have ended.
+#[test]
+fn opening_another_library_stops_an_agents_scan_and_synchronize() {
+    for command in ["folder.scanChanges", "folder.synchronize"] {
+        let dir = Scratch::new(&format!("agent-closed-{command}"));
+        let mut h = changed_folder(&dir);
+        let (answer, gate) = ask_with_reads_held(&mut h, command, json!({"path": dir.path("trip")}));
+        h.app.session.open_library(dir.0.join("Other"), false).unwrap();
+        h.step();
+        h.step();
+        let rows = h.app.session.activity.list();
+        assert!(!rows.is_empty() && rows.iter().all(|r| r.cancelling), "{command}: {rows:?}");
+        gate.store(true, Ordering::Relaxed);
+        let r = answered(&mut h, &answer);
+        assert!(r["ok"] == false && r["error"].to_string().contains("another library"), "{command}: {r}");
+    }
+}
+
+/// An import of the watched folder's new files would have the synchronize refused once its scan is over.
+#[test]
+fn auto_import_waits_for_an_agents_scan() {
+    let dir = Scratch::new("agent-auto");
+    let mut h = changed_folder(&dir);
+    write_png(&dir.path("watch/w.png"), 5);
+    let (answer, gate) = ask_with_reads_held(&mut h, "folder.synchronize", json!({"path": dir.path("trip")}));
+    h.app.session.import_defaults.auto_folder = Some(dir.path("watch"));
+    // a listing of the watched folder is overdue
+    h.app.ui.auto_import_at = f64::NEG_INFINITY;
+    for _ in 0..5 {
+        h.step();
+        assert!(!h.app.tasks.is_running("Auto Import") && h.app.import.is_none());
+    }
+    gate.store(true, Ordering::Relaxed);
+    let r = answered(&mut h, &answer);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(h.step_until(T, |h| in_library(h).contains(&"w.png".to_string())), "and imports once that is over");
+    h.app.session.import_defaults.auto_folder = None;
+}
+
 /// Right-click the Local row of `folder`; whether Synchronize Folder… is in its menu.
 fn local_menu_offers_synchronize(h: &mut Headless, folder: &str) -> bool {
     let row = format!("source:local:{folder}");

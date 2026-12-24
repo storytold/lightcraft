@@ -150,8 +150,8 @@ pub struct FolderChanges {
     /// The folder's photos as the scan saw them: the scan is current while they are the same
     /// records (any change to one replaces it in the catalog).
     ///
-    /// Detector-made regions are left out of that comparison, so background detection keeps the scan current; but a
-    /// change to them through an undo step (a user's resize or removal, Detect Faces, an undo or a redo) does not:
+    /// What the app fills in by itself is left out of that comparison ([`same_for_sync`]), so background work such as
+    /// detection keeps the scan current; but a change to detector-made regions through an undo step (a user's resize or removal, Detect Faces, an undo or a redo) does not:
     /// `detector_edits` is [`Session::detector_region_edits`] of the scanned photos when the scan began, and the
     /// scan is current only while they are still that (edits to other photos don't matter).
     #[serde(skip)]
@@ -172,7 +172,8 @@ pub struct FolderChanges {
 }
 
 /// Photos as they were when a synchronize was asked for, with their [`Session::detector_region_edits`]: one that is
-/// different by the time its sidecar would be taken was edited meanwhile.
+/// different by the time its sidecar would be taken was edited meanwhile, and one that is not among them joined the
+/// folder since: neither has its sidecar taken.
 #[derive(Clone, Debug, Default)]
 pub struct PhotosAsked(HashMap<PhotoId, (Arc<Photo>, u64)>);
 
@@ -229,6 +230,9 @@ pub struct SyncReport {
     pub failed: Vec<(String, String)>,
     /// Another library was opened before the end: what was left of the work was dropped.
     pub library_changed: bool,
+    /// Photos whose sidecar was read and that kept their own profile (the one it names is made for another camera).
+    /// Counted here too because a step that can't be saved returns an error instead of a command's result.
+    pub kept_own_profile: usize,
 }
 
 fn invalid(msg: impl Into<String>) -> EngineError {
@@ -391,20 +395,39 @@ pub fn scan_with_mode(input: SyncInput, progress: &SyncProgress, mode: SyncMode)
 }
 
 /// Whether a photo is the same as far as synchronizing goes: its file, its place in the library
-/// and what a sidecar is compared with. Detector-made regions (unnamed, marked as detector output)
-/// are ignored, so background detection does not make a scan stale. A change to them that went
-/// through the undo history is caught by [`Session::detector_region_edits`] instead, not here.
+/// and what a sidecar is compared with. What the app fills in by itself, without an undo step, is
+/// ignored, so background work neither makes a scan stale nor counts as an edit: detector-made
+/// regions (unnamed, marked as detector output), the focus point ([`crate::focus_scan`]) and what a
+/// lens lookup adds ([`crate::cmd::lens_refresh`]: a lens name where there was none, and Lens
+/// Corrections turned on with the first profile it finds; a user's develop edit also sets `edited`,
+/// which is compared). A change to detector regions that went through the undo history is caught by
+/// [`Session::detector_region_edits`] instead, not here.
 fn same_for_sync(a: &Arc<Photo>, b: &Arc<Photo>) -> bool {
     if Arc::ptr_eq(a, b) {
         return true;
     }
+    let unnamed_lens = a.meta.lens.trim().is_empty();
     let meta = |p: &Photo| {
         let mut meta = p.meta.clone();
         meta.regions.retain(|r| !crate::cmd::face_detect::detector_made(r));
+        meta.focus = None;
+        if unnamed_lens {
+            meta.lens.clear();
+        }
         meta
     };
-    (&a.source, a.deleted, a.local, a.copy_of, &a.content_hash, a.file_size, a.rating, a.flag, a.label, &a.captured, &a.edited, &a.develop)
-        == (&b.source, b.deleted, b.local, b.copy_of, &b.content_hash, b.file_size, b.rating, b.flag, b.label, &b.captured, &b.edited, &b.develop)
+    let found_profile = a.embedded_lens.is_none() && b.embedded_lens.is_some() && !a.develop.optics.lens_profile;
+    let same_develop = || {
+        a.develop == b.develop
+            || found_profile && {
+                let mut d = (*b.develop).clone();
+                d.optics.lens_profile = false;
+                d == *a.develop
+            }
+    };
+    (&a.source, a.deleted, a.local, a.copy_of, &a.content_hash, a.file_size, a.rating, a.flag, a.label, &a.captured, &a.edited)
+        == (&b.source, b.deleted, b.local, b.copy_of, &b.content_hash, b.file_size, b.rating, b.flag, b.label, &b.captured, &b.edited)
+        && same_develop()
         && meta(a) == meta(b)
 }
 
@@ -717,7 +740,7 @@ impl FolderChanges {
     }
 
     /// For a synchronize that had to scan more than once: its `photos` when the first scan began. An edit made since
-    /// then is kept.
+    /// then is kept, and a photo that joined the folder since keeps what it has.
     #[must_use]
     pub fn asked_with(self, photos: PhotosAsked) -> FolderChanges {
         FolderChanges { asked_with: Some(photos), ..self }
@@ -748,8 +771,8 @@ impl Session {
     /// The last scan ([`Session::folder_changes`]) if it is of folder `path` and still current:
     /// the folder holds the same photos, none of them changed, and the library's imported profiles
     /// (which the scan read the sidecars in) are the ones it had. What the person was shown is what
-    /// gets done. Used once. (Changes elsewhere in the library don't matter.) Regions the background
-    /// detector made don't count, but any change to them through an undo step (a user's resize or
+    /// gets done. Used once. (Changes elsewhere in the library don't matter.) What the app fills in by itself doesn't
+    /// count, regions the background detector made among it, but any change to those regions through an undo step (a user's resize or
     /// removal, a manual Detect Faces, an undo or a redo) does, also when it came while the scan ran.
     pub fn take_folder_changes(&mut self, path: &str) -> Option<FolderChanges> {
         let c = self.folder_changes.take()?;
@@ -887,7 +910,11 @@ impl SyncJob {
             None
         };
         let now = import.as_ref().map_or_else(|| (s.clock)(), |(j, _)| j.now().to_string());
+        // (given by a synchronize that had to scan again: a photo that is not in it joined the folder since the run
+        // began, and how it was then is not known, so an edit made to it since can't be told)
+        let since_first_scan = asked_with.is_some();
         let mut asked_with = asked_with.unwrap_or_default();
+        let mut report = SyncReport::default();
         let sidecars = if choice.read_metadata {
             let namings = s.sidecar_lookups(&metadata.iter().map(|m| PhotoId(m.id)).collect::<Vec<_>>());
             metadata
@@ -895,6 +922,10 @@ impl SyncJob {
                 .zip(namings)
                 .filter_map(|(m, naming)| {
                     let p = s.catalog.photo(PhotoId(m.id))?;
+                    if since_first_scan && !asked_with.0.contains_key(&p.id) {
+                        report.failed.push((m.path, "the photo joined the folder while it was synchronized: its sidecar was not read".into()));
+                        return None;
+                    }
                     asked_with.0.entry(p.id).or_insert_with(|| (Arc::clone(p), region_edits(s, p.id)));
                     Some((p.id, m.path, naming, crate::crs::Target::for_photo(p)))
                 })
@@ -908,16 +939,8 @@ impl SyncJob {
             missing: if choice.remove_missing { missing } else { Vec::new() },
             sidecars,
         };
-        let commit = SyncCommit {
-            opts,
-            now,
-            library: Arc::clone(&s.library_identity),
-            own: 0,
-            after_last: None,
-            interleaved: false,
-            asked_with,
-            report: SyncReport::default(),
-        };
+        let commit =
+            SyncCommit { opts, now, library: Arc::clone(&s.library_identity), own: 0, after_last: None, interleaved: false, asked_with, report };
         Ok((work, commit))
     }
 }
@@ -1077,13 +1100,8 @@ impl SyncCommit {
                 }
             }
             SyncStep::Remove(gone) => {
-                // (one removed meanwhile is where it was going)
-                let ids: Vec<PhotoId> = gone
-                    .iter()
-                    .filter(|m| s.catalog.photo(PhotoId(m.id)).is_some_and(|p| p.in_library()))
-                    .filter(|m| still_of(s, PhotoId(m.id), &m.path, &mut report.failed))
-                    .map(|m| PhotoId(m.id))
-                    .collect();
+                let ids: Vec<PhotoId> =
+                    gone.iter().filter(|m| still_of(s, PhotoId(m.id), &m.path, &mut report.failed)).map(|m| PhotoId(m.id)).collect();
                 let mut ops: Vec<Op> = ids.iter().map(|id| Op::SetDeleted { id: *id, deleted: true }).collect();
                 let n = ops.len();
                 if n > 0 {
@@ -1116,6 +1134,7 @@ impl SyncCommit {
                 if n > 0 {
                     match s.commit_keeping_wb("Read Metadata from File", Op::Batch { ops }) {
                         Ok(()) => {
+                            report.kept_own_profile += noted.len();
                             for id in noted {
                                 s.note_kept_own_profile(id);
                             }

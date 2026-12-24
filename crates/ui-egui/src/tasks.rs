@@ -11,8 +11,8 @@ use crate::LightcraftApp;
 /// Applies a task's result to the app (on the UI thread).
 type Finish = Box<dyn FnOnce(&mut LightcraftApp, &egui::Context) + Send>;
 
-/// Writes how far a task is into its row.
-type Follow = Box<dyn Fn(&lightcraft_engine::activity::TaskGuard) + Send>;
+/// Writes how far a task is into its row; told the library open now ([`lightcraft_engine::Session::library_generation`]).
+type Follow = Box<dyn Fn(&lightcraft_engine::activity::TaskGuard, u64) + Send>;
 
 struct Task {
     label: String,
@@ -87,8 +87,9 @@ pub fn spawn_tracked<T: Send + 'static>(
 }
 
 /// Every frame until the task just started is done, `each` brings its row up to date: for work that counts what it did
-/// itself, rather than through the handle [`spawn_tracked`] gives it.
-pub(crate) fn follow(app: &mut LightcraftApp, each: impl Fn(&lightcraft_engine::activity::TaskGuard) + Send + 'static) {
+/// itself, rather than through the handle [`spawn_tracked`] gives it. It is told the library open now, for work to
+/// stop once its own is closed.
+pub(crate) fn follow(app: &mut LightcraftApp, each: impl Fn(&lightcraft_engine::activity::TaskGuard, u64) + Send + 'static) {
     if let Some(task) = app.tasks.running.last_mut() {
         task.follow = Some(Box::new(each));
     }
@@ -132,7 +133,7 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
             Err(TryRecvError::Empty) => {
                 let task = &app.tasks.running[i];
                 if let (Some(follow), Some(guard)) = (&task.follow, &task.guard) {
-                    follow(guard);
+                    follow(guard, app.session.library_generation());
                     ctx.request_repaint_after(std::time::Duration::from_millis(100));
                 }
                 i += 1;

@@ -1,5 +1,6 @@
 //! Synchronize Folder commands (see [`crate::sync`]).
 
+use lightcraft_catalog::query::folder_key;
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, bool_or, cmd, str_param};
@@ -78,7 +79,15 @@ pub fn plan(s: &mut Session, p: &Value) -> Result<(Changes, SyncChoice)> {
     };
     let scanned = bool_or(p, "scanned", false);
     let requested = mode(p, C)?.or_else(|| (!scanned).then_some(SyncMode::Full));
-    let changes = match s.take_folder_changes(&path).filter(|c| requested.is_none_or(|m| m == c.mode)) {
+    // Only a kept scan this request can use is taken: another folder's, or one in another mode, stays for the
+    // `scanned: true` it was made for, also when this request is refused later.
+    let kept =
+        s.folder_changes.as_ref().filter(|c| folder_key(&c.path) == folder_key(&path) && requested.is_none_or(|m| m == c.mode)).map(|c| c.mode);
+    // (said before a scan is taken or made for nothing; [`crate::sync::SyncJob::start`] refuses it too)
+    if choice.read_metadata && requested.or(kept) == Some(SyncMode::Fast) {
+        return Err(bad(C, "Reading sidecar updates requires a Full scan"));
+    }
+    let changes = match kept.and_then(|_| s.take_folder_changes(&path)) {
         Some(c) => Changes::Known(c),
         // the person agreed to what a scan showed: never act on something else
         None if scanned => return Err(bad(C, format!("{path} or the scan mode changed since it was scanned: scan again"))),

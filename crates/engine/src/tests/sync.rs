@@ -1193,3 +1193,78 @@ fn removing_missing_photos_takes_them_out_of_their_stacks() {
     s.execute("edit.undo", &json!({})).unwrap();
     assert!(s.catalog.stack_of(b).is_some(), "one undo step puts b back in its stack");
 }
+
+/// The focus-point reader and a lens lookup store what they find while the folder is synchronized: not edits.
+#[test]
+fn what_the_app_fills_in_while_a_folder_is_synchronized_is_not_an_edit() {
+    let dir = Scratch::new("filled-mid");
+    let mut s = library(&dir);
+    write_sidecar(&dir.path("trip/a.png"), 5, Duration::ZERO);
+    let choice = crate::sync::SyncChoice { read_metadata: true, ..Default::default() };
+    let (steps, mut commit) = readied(&mut s, &dir, choice);
+    let p = s.catalog.photos().find(|p| p.file_name == "a.png").unwrap().clone();
+    let mut meta = p.meta.clone();
+    meta.focus = Some(lightcraft_meta::FocusPoint {
+        rect: lightcraft_geom::Rect { x0: 0.4, y0: 0.4, x1: 0.6, y1: 0.6 },
+        mode: None,
+        area: None,
+        tracking: None,
+    });
+    meta.lens = "Synthetic 35mm".into();
+    let mut develop = (*p.develop).clone();
+    develop.optics.lens_profile = true;
+    let ops = vec![
+        lightcraft_catalog::Op::SetMeta { id: p.id, meta: Box::new(meta) },
+        lightcraft_catalog::Op::SetEmbeddedLens { id: p.id, lens: Some(Box::default()) },
+        lightcraft_catalog::Op::SetDevelop {
+            id: p.id,
+            settings: std::sync::Arc::new(develop),
+            label: "Lens Corrections".into(),
+            edited: p.edited.clone(),
+        },
+    ];
+    s.execute_fn("test.bookkeeping", |s| s.apply_system(lightcraft_catalog::Op::Batch { ops }).map(|()| Value::Null)).unwrap();
+    for step in steps {
+        commit.apply(&mut s, step);
+    }
+    let r = commit.finish(&mut s);
+    assert_eq!((r.read, r.failed.len()), (1, 0), "{r:?}");
+    assert_eq!(s.catalog.photo(p.id).unwrap().rating, 5);
+}
+
+/// A synchronize that can't use the reviewed scan leaves it for the one that can, also when it is refused.
+#[test]
+fn a_synchronize_that_scans_for_itself_leaves_the_reviewed_scan() {
+    let dir = Scratch::new("reviewed-kept");
+    let mut s = library(&dir);
+    write_png(&dir.path("trip/c.png"), 3);
+    let path = dir.path("trip");
+    s.execute("folder.scanChanges", &json!({"path": path, "mode": "fast"})).unwrap();
+    write_png(&dir.path("trip/d.png"), 4);
+    // without `mode` it is a Full one, which scans for itself
+    s.execute("folder.synchronize", &json!({"path": path, "importNew": false})).unwrap();
+    // nor is it lost to one that asks of a Fast scan what it can't do
+    assert!(s.execute("folder.synchronize", &json!({"path": path, "scanned": true, "readMetadata": true})).is_err());
+    let r = s.execute("folder.synchronize", &json!({"path": path, "scanned": true})).unwrap();
+    assert_eq!(r["imported"], 1, "what the Fast scan showed: {r}");
+}
+
+/// A synchronize that scans a second time knows its photos as they were when the first scan began. One that joined the
+/// folder since may have been edited after it came, so its sidecar is not read.
+#[test]
+fn a_photo_that_joins_the_folder_while_it_is_synchronized_keeps_its_edits() {
+    let dir = Scratch::new("joined-mid");
+    let mut s = library(&dir);
+    let folder = dir.path("trip");
+    let asked = crate::sync::scan(&mut s, &folder, false).unwrap().photos();
+    write_png(&dir.path("trip/c.png"), 3);
+    s.execute("library.import", &json!({"paths": [dir.path("trip/c.png")]})).unwrap();
+    let c = s.catalog.photos().find(|p| p.file_name == "c.png").unwrap().id;
+    s.execute("photo.rate", &json!({"ids": [c.0], "rating": 2})).unwrap();
+    write_sidecar(&dir.path("trip/c.png"), 5, Duration::ZERO);
+    let changes = crate::sync::scan(&mut s, &folder, false).unwrap().asked_with(asked);
+    let choice = crate::sync::SyncChoice { read_metadata: true, ..Default::default() };
+    let r = crate::sync::synchronize(&mut s, changes, choice).unwrap();
+    assert_eq!(s.catalog.photo(c).unwrap().rating, 2, "{r:?}");
+    assert_eq!((r.read, r.failed.len()), (0, 1), "and the report says so: {r:?}");
+}

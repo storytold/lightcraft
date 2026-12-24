@@ -43,6 +43,7 @@ pub(crate) use body::{DIALOG_SIZE, THUMB_SIZE_DEFAULT, note_body_room, note_dial
 #[cfg(test)]
 use body::{RECIPE_CONTROLS, note_recipe_value};
 pub(crate) use scan::StoppingScans;
+pub(crate) use scan::busy_synchronizing;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use scan::cards_seen;
 #[cfg(test)]
