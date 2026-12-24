@@ -1044,6 +1044,35 @@ fn summaries_name_albums() {
     assert!(f.describe_with(&c).contains("album isn't “Excluded Photos”"));
 }
 
+/// A summary names the merge type, the album, the import date and a fixed list of photos: a smart
+/// album saved from a Type: HDR view, an album or Recently Added doesn't read "all photos".
+#[test]
+fn summaries_name_merged_album_and_recently_added() {
+    let mut c = Catalog::new();
+    c.apply(Op::AddAlbum { album: Album::new(AlbumId(4), "Road Trip") }).unwrap();
+    let all = Filter::default().describe();
+    for kind in ["hdr", "panorama", "hdrPanorama", "any"] {
+        let text = Filter { merged: Some(kind.into()), ..Default::default() }.describe();
+        assert_ne!(text, all, "{kind}");
+    }
+    assert!(Filter { merged: Some("hdr".into()), ..Default::default() }.describe().contains("HDR"));
+    // a type there isn't matches nothing: it doesn't read as `any`
+    assert!(Filter { merged: Some("other".into()), ..Default::default() }.describe().contains("other"));
+    let album = Filter { album: Some(AlbumId(4)), ..Default::default() };
+    assert!(album.describe_with(&c).contains("Road Trip"), "{}", album.describe_with(&c));
+    // without a catalog, and for an album that is gone, its number
+    assert!(album.describe().contains("#4"), "{}", album.describe());
+    assert!(Filter { album: Some(AlbumId(9)), ..Default::default() }.describe_with(&c).contains("#9"));
+    let recent = Filter { imported_from: Some("2026-03-14".into()), ..Default::default() };
+    assert!(recent.describe().contains("2026-03-14"), "{}", recent.describe());
+    // a fixed list of photos (Find Similar), or none of them
+    assert!(Filter { only: vec![PhotoId(1), PhotoId(2)], ..Default::default() }.describe().contains('2'));
+    assert_ne!(Filter { only_none: true, ..Default::default() }.describe(), all);
+    // next to the other conditions, not in place of them
+    let both = Filter { rating: 3, merged: Some("panorama".into()), ..Default::default() }.describe();
+    assert!(both.contains("rating") && both.to_lowercase().contains("panorama"), "{both}");
+}
+
 /// A chain of smart albums each testing the one before twice ("all of: album is X(k-1), album is
 /// X(k-1)") costs a pass per album, not 2^depth: each album's answer for a photo is worked out once
 /// per question. 25 albums deep stays instant.
