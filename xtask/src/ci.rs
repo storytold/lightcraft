@@ -176,13 +176,7 @@ fn step_status(result: &Result<(), String>, listed_tests: Option<usize>, runs_do
 /// (`workspace_extras`: it already runs the GPU probe the step needs), and with `--affected` only
 /// when `lightcraft-gpu` is affected (it or a crate it depends on changed). Otherwise `wanted`: every
 /// full `ci`, and `--quick` when [`ci_quick::Plan::gpu`] says so.
-fn runs_gpu_software(
-    lint: bool,
-    sharded: bool,
-    workspace_extras: bool,
-    affected: Option<&std::collections::BTreeSet<String>>,
-    wanted: bool,
-) -> bool {
+fn runs_gpu_software(lint: bool, sharded: bool, workspace_extras: bool, affected: Option<&std::collections::BTreeSet<String>>, wanted: bool) -> bool {
     if lint {
         false
     } else if sharded {
@@ -510,9 +504,12 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
 /// The `gpu-software` step: when the probe finds only a software adapter (lavapipe, WARP), run
 /// `lightcraft-gpu`'s tests on it with [`ci_report::ALLOW_SOFTWARE_ENV`], so the CPU ↔ GPU
 /// equivalence tests run on a machine without a GPU (the CI gate) instead of skipping. The opt-in
-/// is set on this one command: the other steps' tests check the CPU fallback without it. No
-/// `denoise` feature: the model runners refuse software adapters on their own. Fails if a GPU test
-/// still skips (but those of [`ci_report::SOFTWARE_ADAPTER_SKIPS`]), so a runner that loses the
+/// is set on these processes only: the other steps' tests check the CPU fallback without it. The
+/// test binaries are the workspace build's ([`test::build`], which the test step and the probe
+/// already made, so nothing recompiles), so `lightcraft-gpu` has the features the workspace turns
+/// on (`denoise`, `sam`): the model runners' tests are there and skip, as their devices refuse a
+/// software adapter whatever the opt-in ([`ci_report::SOFTWARE_ADAPTER_SKIP_MODULES`]). Fails if
+/// any other GPU test skips (but [`ci_report::SOFTWARE_ADAPTER_SKIPS`]), so a runner that loses the
 /// adapter can't pass silently. The skip log is created empty first and must still be there; the
 /// tests run with [`ci_report::SKIP_LOG_REQUIRED_ENV`], so a skip that can't be logged fails its
 /// test, and a line of the log that isn't a skip record fails the step. Nothing to run (a hardware
@@ -532,15 +529,30 @@ fn gpu_software(
     let log = ci_report::skip_log(root, "gpu-software");
     // an empty log now, so a missing one afterwards means the skips went elsewhere
     std::fs::write(&log, "").map_err(|e| format!("can't create the skip log {}: {e}", log.display()))?;
-    let (mut c, what) = tests(&with_test_targets(&["-p", ci_quick::GPU_PACKAGE]));
     let opt_in = ci_report::ALLOW_SOFTWARE_ENV;
-    c.env(opt_in, "1").env("LIGHTCRAFT_GPU_BACKEND", &backend).env(ci_report::SKIP_LOG_ENV, &log);
-    // a skip that can't be logged fails its test: the check below needs all of them
-    c.env(ci_report::SKIP_LOG_REQUIRED_ENV, "1");
+    let packages = test::packages(&metadata()?, &std::collections::BTreeSet::from([ci_quick::GPU_PACKAGE.to_owned()]))?;
+    let binaries =
+        test::build(&packages, Some(&format!("{opt_in}=1 LIGHTCRAFT_GPU_BACKEND={backend}: the test binaries of {}", ci_quick::GPU_PACKAGE)))?;
+    if binaries.is_empty() {
+        return Err(format!("no test binaries of {} in the workspace build", ci_quick::GPU_PACKAGE));
+    }
     eprintln!("only a software adapter: {adapter} ({backend})");
     let t = std::time::Instant::now();
-    let ran = run(c, &format!("{opt_in}=1 LIGHTCRAFT_GPU_BACKEND={backend} {what}"));
+    let outcome = test::run_all(&binaries, true, |binary| {
+        let mut c = test::binary_command(root, binary, Some(&log));
+        c.env(opt_in, "1").env("LIGHTCRAFT_GPU_BACKEND", &backend);
+        // a skip that can't be logged fails its test: the check below needs all of them
+        c.env(ci_report::SKIP_LOG_REQUIRED_ENV, "1");
+        eprintln!("$ {}", binary.label());
+        let status = c.status().map_err(|e| format!("failed to start: {e}"))?;
+        if status.success() { Ok(()) } else { Err(test::describe(status)) }
+    });
     let seconds = t.elapsed().as_secs_f64();
+    let ran = if outcome.failed.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("tests failed in {}", outcome.failed.iter().map(|(label, how)| format!("{label} ({how})")).collect::<Vec<_>>().join(", ")))
+    };
     let skips = std::fs::read_to_string(&log).map(|text| ci_report::unexpected_gpu_skips(&text)).map_err(|e| format!("{}: {e}", log.display()));
     let result = match (ran, &skips) {
         (Err(e), _) => Err(e),
@@ -550,7 +562,7 @@ fn gpu_software(
     };
     match &skips {
         Ok(left) if left.is_empty() => {
-            eprintln!("skip log: no GPU test skipped but the {} that can't run on a software adapter", ci_report::SOFTWARE_ADAPTER_SKIPS.len())
+            eprintln!("skip log: no unexpected GPU skip (only tests that can't run on a software adapter skipped)")
         }
         Ok(left) => eprintln!("skip log: {} unexpected GPU skip(s):\n  {}", left.len(), left.join("\n  ")),
         Err(e) => eprintln!("skip log: {e}"),

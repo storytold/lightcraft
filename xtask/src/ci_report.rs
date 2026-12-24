@@ -208,10 +208,45 @@ pub const SOFTWARE_ADAPTER_SKIPS: &[(&str, &str)] = &[
     ("ctx::tests::the_limits_override_caps_an_adopted_device", "the window's device is never a software adapter"),
     // crates/gpu/tests/display.rs
     ("display_renders_match_readback_renders", "the window's device is never a software adapter"),
+    // crates/gpu/src/faces.rs: the face kernels' device refuses a software adapter, with or without
+    // the opt-in (`faces::make_device`), and this test's skip doesn't say why
+    ("faces::tests::a_failed_mapped_upload_can_return_through_error_scopes", "the face kernels refuse a software adapter"),
 ];
 
+/// The end of the reason a model runner's device gives for refusing a software adapter
+/// (`make_device` in `crates/gpu/src/{nn,sam3}.rs`): "software adapter (llvmpipe …) skipped: the CPU
+/// is faster". Not the pipeline's refusal ("… the CPU pipeline is faster"), which the opt-in lifts.
+pub const RUNNER_REFUSES_SOFTWARE: &str = "skipped: the CPU is faster)";
+
+/// The modules (skip-log `test` name prefixes) whose GPU tests use a model runner's own device,
+/// which refuses a software adapter whatever the opt-in (the CPU runs them faster there), with the
+/// source file of that device. A GPU skip in one of them is expected only when its reason ends in
+/// [`RUNNER_REFUSES_SOFTWARE`]: any other (no adapter, a device that failed) still fails the step.
+/// They are in the workspace build through the `denoise` and `sam` features.
+pub const SOFTWARE_ADAPTER_SKIP_MODULES: &[(&str, &str)] = &[
+    // the denoise network and BM3D, which runs on its device
+    ("nn::tests::", "src/nn.rs"),
+    ("bm3d::tests::", "src/nn.rs"),
+    // the SAM 3 kernels; the integration tests skip for want of the model first, unless
+    // LIGHTCRAFT_SAM3_DIR names it
+    ("sam3::tests::", "src/sam3.rs"),
+    ("sam3::detr::tests::", "src/sam3.rs"),
+    ("sam3_backbone::", "src/sam3.rs"),
+    ("sam3_detr::", "src/sam3.rs"),
+    ("sam3_mask_decoder::", "src/sam3.rs"),
+    ("sam3_necks::", "src/sam3.rs"),
+];
+
+/// Whether a GPU skip of `test` for `reason` is one the `gpu-software` step expects: a listed test
+/// ([`SOFTWARE_ADAPTER_SKIPS`], by name, whatever the reason), or a model runner's test refusing the
+/// software adapter ([`SOFTWARE_ADAPTER_SKIP_MODULES`], by module and reason).
+fn expected_software_skip(test: &str, reason: &str) -> bool {
+    SOFTWARE_ADAPTER_SKIPS.iter().any(|(t, _)| *t == test)
+        || (reason.ends_with(RUNNER_REFUSES_SOFTWARE) && SOFTWARE_ADAPTER_SKIP_MODULES.iter().any(|(m, _)| test.starts_with(m)))
+}
+
 /// The GPU skips in the `gpu-software` step's skip log (`text`, one JSON object per line) other
-/// than [`SOFTWARE_ADAPTER_SKIPS`], as `test: reason`. Any is a failure: the test did not get the
+/// than those it expects ([`expected_software_skip`]), as `test: reason`. Any is a failure: the test did not get the
 /// adapter, so it checked nothing. So is a line that isn't a JSON object with string `need` and
 /// `test` fields (a torn or foreign write could hide a GPU skip), shown as its first characters.
 /// Skips of other needs (corpus, fonts, …) are left to the report.
@@ -221,7 +256,7 @@ pub fn unexpected_gpu_skips(text: &str) -> Vec<String> {
         let record = serde_json::from_str::<Value>(line).ok().filter(Value::is_object);
         let fields = record.as_ref().and_then(|v| Some((v["need"].as_str()?, v["test"].as_str()?, v["reason"].as_str().unwrap_or(""))));
         match fields {
-            Some(("gpu", test, reason)) if !SOFTWARE_ADAPTER_SKIPS.iter().any(|(t, _)| *t == test) => out.push(format!("{test}: {reason}")),
+            Some(("gpu", test, reason)) if !expected_software_skip(test, reason) => out.push(format!("{test}: {reason}")),
             Some(_) => {}
             None => out.push(format!("not a skip record: {}", shorten(line, 200))),
         }
@@ -743,6 +778,19 @@ mod tests {
         assert!(unexpected_gpu_skips("").is_empty(), "no log: nothing skipped");
         assert!(unexpected_gpu_skips(&format!("{lost}\n{memory}\n{corpus}\n\n")).is_empty());
 
+        // a model runner's test may skip when its device refuses the adapter, and only then
+        let refused = "no GPU runner here (software adapter (llvmpipe (LLVM 20.1.2, 256 bits)) skipped: the CPU is faster)";
+        assert!(unexpected_gpu_skips(&line("gpu", "bm3d::tests::a_runner_is_reusable_and_shared_between_threads", refused)).is_empty());
+        assert!(unexpected_gpu_skips(&line("gpu", "sam3::detr::tests::attention_matches", refused)).is_empty());
+        for (test, reason) in [
+            ("nn::tests::a_net_runs", "no GPU runner here (no GPU adapter)"),
+            ("nn::tests::a_net_runs", "no GPU runner here (software adapter (llvmpipe) skipped: the CPU pipeline is faster)"),
+            ("equivalence::camera_tone", refused),
+            ("nnx::tests::a_net_runs", refused),
+        ] {
+            assert_eq!(unexpected_gpu_skips(&line("gpu", test, reason)).len(), 1, "{test}: {reason}");
+        }
+
         let missed = line("gpu", "equivalence::camera_tone", "no GPU adapter");
         assert_eq!(unexpected_gpu_skips(&format!("{lost}\n{missed}\n")), ["equivalence::camera_tone: no GPU adapter"]);
         // the name decides, not the reason: a new test can't slip through with a familiar reason
@@ -771,33 +819,54 @@ mod tests {
         assert!(shown.ends_with('…') && shown.chars().count() == "not a skip record: ".len() + 201, "{shown}");
     }
 
-    /// Each listed test still exists and still skips for want of a GPU, so a renamed or removed
-    /// test doesn't leave a stale entry behind.
+    /// Each listed test still exists and still skips for want of a GPU, and each listed module still
+    /// has GPU skips and a device that refuses software adapters, so a renamed or removed test or
+    /// module, or a runner that starts taking software adapters, doesn't leave a stale entry behind.
     #[test]
     fn the_software_adapter_skips_name_real_gpu_tests() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("xtask is in the workspace");
         let gpu = root.join("crates/gpu");
-        // a unit test of ctx.rs by its module path, or an integration test (crates/gpu/tests/*.rs,
-        // its own binary) by its bare name
-        let integration: Vec<String> = std::fs::read_dir(gpu.join("tests"))
+        let read = |rel: &str| std::fs::read_to_string(gpu.join(rel)).unwrap_or_else(|e| panic!("crates/gpu/{rel}: {e}"));
+        // `ctx::tests::name`: a unit test in src/ctx.rs; `module::name`: one in tests/it/module.rs
+        // (the `it` binary); a bare name: a test file of its own, tests/name-of-file.rs
+        let top_level: Vec<String> = std::fs::read_dir(gpu.join("tests"))
             .unwrap()
             .map(|e| e.unwrap().path())
             .filter(|p| p.extension().is_some_and(|x| x == "rs"))
             .map(|p| std::fs::read_to_string(p).unwrap())
             .collect();
-        let ctx = std::fs::read_to_string(gpu.join("src/ctx.rs")).unwrap();
         for (test, why) in SOFTWARE_ADAPTER_SKIPS {
             assert!(!why.is_empty(), "{test}: say why");
             // (where the test's body ends: a method of `mod tests` is indented, a test file's fn isn't)
-            let (name, sources, end) = match test.strip_prefix("ctx::tests::") {
-                Some(name) => (name, std::slice::from_ref(&ctx), "\n    }\n"),
-                None => (*test, integration.as_slice(), "\n}\n"),
+            let (name, sources, end) = match test.rsplit_once("::") {
+                Some((module, name)) => match module.strip_suffix("::tests") {
+                    Some(module) => (name, vec![read(&format!("src/{}.rs", module.replace("::", "/")))], "\n    }\n"),
+                    None => (name, vec![read(&format!("tests/it/{module}.rs"))], "\n}\n"),
+                },
+                None => (*test, top_level.clone(), "\n}\n"),
             };
-            assert!(!name.contains("::"), "{test}: a ctx.rs test or a crates/gpu/tests/*.rs one");
             let mut found = sources.iter().filter_map(|src| src.split(&format!("fn {name}()")).nth(1));
             let body = found.next().unwrap_or_else(|| panic!("{test} is gone from lightcraft-gpu's tests"));
             let body = body.split(end).next().unwrap_or_default();
             assert!(body.contains("skip!(Gpu"), "{test} no longer skips for a GPU");
+        }
+        let refusal = RUNNER_REFUSES_SOFTWARE.trim_end_matches(')');
+        for (module, device) in SOFTWARE_ADAPTER_SKIP_MODULES {
+            // `a::b::tests::`: src/a/b/tests.rs or src/a/b.rs; `module::`: tests/it/module.rs
+            let path = module.trim_end_matches("::");
+            let tests = match path.strip_suffix("::tests") {
+                Some(path) => {
+                    let path = path.replace("::", "/");
+                    std::fs::read_to_string(gpu.join(format!("src/{path}/tests.rs"))).unwrap_or_else(|_| read(&format!("src/{path}.rs")))
+                }
+                None => read(&format!("tests/it/{path}.rs")),
+            };
+            assert!(tests.contains("skip!(Gpu"), "{module}: no GPU skip left there");
+            let device_src = read(device);
+            assert!(
+                device_src.contains("device_type == wgpu::DeviceType::Cpu") && device_src.contains(refusal),
+                "{module}: {device} no longer refuses a software adapter with \"{refusal}\""
+            );
         }
     }
 
