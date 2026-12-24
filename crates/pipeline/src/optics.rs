@@ -359,18 +359,12 @@ fn embedded_stage_real<T: Real>(st: &EmbeddedWarpStage, x: T, y: T, ch: usize, w
     (sx * m + cx, sy * m + cy)
 }
 
-/// DNG `FixVignetteRadial` gain at source position `p` (px).
+/// Embedded or database shading gain at source position `p` (px).
 pub fn embedded_vignette_gain(v: &EmbeddedVignette, p: Point, w: f64, h: f64) -> f64 {
     let (cx, cy) = (v.center.x * w, v.center.y * h);
     let m = (v.radius * w.max(h)).max(1e-9);
     let r2 = ((p.x - cx).powi(2) + (p.y - cy).powi(2)) / (m * m);
-    let mut g = 1.0;
-    let mut rp = r2;
-    for k in v.k {
-        g += k * rp;
-        rp *= r2;
-    }
-    g
+    v.gain_at_radius_squared(r2)
 }
 
 /// Re-express embedded lens data (relative to a `w × h` image) for the image after orientation `o`.
@@ -394,7 +388,7 @@ pub fn reorient_lens(lens: &EmbeddedLens, o: Orientation, w: f64, h: f64) -> Emb
         });
         EmbeddedWarp { planes, center: map_pt(wp.center), radius: wp.radius * long_ratio }
     });
-    let vignette = lens.vignette.map(|v| EmbeddedVignette { k: v.k, center: map_pt(v.center), radius: v.radius * long_ratio });
+    let vignette = lens.vignette.map(|v| EmbeddedVignette { center: map_pt(v.center), radius: v.radius * long_ratio, ..v });
     let stages = lens.stages.map(|st| {
         st.map(|st| {
             let c = Point::new(st.center.x * w, st.center.y * h);
@@ -450,9 +444,25 @@ pub(crate) fn fingerprint(img: &Rgb32f) -> u64 {
     h
 }
 
+const CA_MIN_EDGE: usize = 32;
+const CA_MIN_RADIUS: f64 = 0.2; // fraction of the half-diagonal
+const CA_MAX_SHIFT: i32 = 3; // pixels
+
+/// The fitted scale is a weighted mean of displacement / radius. The
+/// displacement search and edge selection bound it even after outlier removal.
+pub(crate) fn lateral_ca_bound(w: usize, h: usize, smallest_edge: usize) -> f64 {
+    if w < CA_MIN_EDGE || h < CA_MIN_EDGE {
+        return 0.0;
+    }
+    // The displacement is measured in pixels at the selected source level.
+    // Its diagonal is at least its long edge, even after aspect rounding.
+    let diagonal = if smallest_edge < w.max(h) { smallest_edge.max(CA_MIN_EDGE) as f64 } else { (w as f64).hypot(h as f64) };
+    f64::from(CA_MAX_SHIFT) / (CA_MIN_RADIUS * diagonal / 2.0)
+}
+
 fn estimate_lateral_ca_uncached(img: &Rgb32f) -> [f64; 2] {
     let (w, h) = (img.width, img.height);
-    if w < 32 || h < 32 {
+    if w < CA_MIN_EDGE || h < CA_MIN_EDGE {
         return [0.0; 2];
     }
     let plane = |c: usize| -> Plane { img.map(|p| p[c]) };
@@ -477,7 +487,7 @@ fn estimate_lateral_ca_uncached(img: &Rgb32f) -> [f64; 2] {
             }
             let (vx, vy) = (x as f64 - cx, y as f64 - cy);
             let rr = vx.hypot(vy);
-            if rr < 0.2 * hd {
+            if rr < CA_MIN_RADIUS * hd {
                 continue;
             }
             let cos = ((gx as f64 * vx + gy as f64 * vy) / (mag as f64 * rr)).abs();
@@ -499,7 +509,6 @@ fn estimate_lateral_ca_uncached(img: &Rgb32f) -> [f64; 2] {
     // sub-pixel displacement of R and B against G along the radial direction
     const HALF: i32 = 4; // profile half length (px)
     const SUB: i32 = 20; // samples per px
-    const MAXD: i32 = 3; // max displacement (px)
     let sample = |p: &Plane, x: f64, y: f64| -> f32 {
         let fx = x.clamp(0.0, (w - 1) as f64);
         let fy = y.clamp(0.0, (h - 1) as f64);
@@ -531,11 +540,11 @@ fn estimate_lateral_ca_uncached(img: &Rgb32f) -> [f64; 2] {
             continue;
         }
         for (k, ch) in [0usize, 2].into_iter().enumerate() {
-            let reach = HALF + MAXD;
+            let reach = HALF + CA_MAX_SHIFT;
             let fine: Vec<f32> =
                 (-reach * SUB..=reach * SUB).map(|i| sample(&planes[ch], px + ux * i as f64 / SUB as f64, py + uy * i as f64 / SUB as f64)).collect();
             let mut best = (f32::MAX, 0i32);
-            for d in -MAXD * SUB..=MAXD * SUB {
+            for d in -CA_MAX_SHIFT * SUB..=CA_MAX_SHIFT * SUB {
                 let mut prof: Vec<f32> = (-HALF..=HALF).map(|t| fine[((t + reach) * SUB + d) as usize]).collect();
                 if !znorm(&mut prof) {
                     continue;
@@ -547,7 +556,7 @@ fn estimate_lateral_ca_uncached(img: &Rgb32f) -> [f64; 2] {
             }
             // normalized SSD = 2n(1 − corr): require a good match
             let n = (2 * HALF + 1) as f32;
-            if best.0 < 0.3 * n && best.1.abs() < MAXD * SUB {
+            if best.0 < 0.3 * n && best.1.abs() < CA_MAX_SHIFT * SUB {
                 obs[k].push((rr, best.1 as f64 / SUB as f64, wt as f64));
             }
         }
@@ -654,8 +663,8 @@ pub fn defringe(img: &mut Rgb32f, s: &DevelopSettings, scale: f64) {
     // never wider than the picture
     let radius = radius.clamp(1, w.max(h).max(1));
     // perceptual lightness and its local range (dilated contrast)
-    let lab: Vec<[f32; 3]> = img.data.iter().map(|p| oklab_from_2020([p[0].max(0.0), p[1].max(0.0), p[2].max(0.0)])).collect();
-    let l = Plane { width: w, height: h, data: lab.iter().map(|p| p[0]).collect() };
+    let lab = img.map(|p| oklab_from_2020(p.map(|channel| channel.max(0.0))));
+    let l = lab.map(|p| p[0]);
     let (lo, hi) = (min_filter(&l, radius, false), min_filter(&l, radius, true));
     for_rows(&mut img.data, w, |y, row| {
         for (x, px) in row.iter_mut().enumerate() {
@@ -664,7 +673,7 @@ pub fn defringe(img: &mut Rgb32f, s: &DevelopSettings, scale: f64) {
             if edge <= 0.0 {
                 continue;
             }
-            let [ll, a, b] = lab[i];
+            let [ll, a, b] = lab.data[i];
             let c = a.hypot(b);
             let chroma_w = smoothstep(0.015, 0.05, c);
             if chroma_w <= 0.0 {
@@ -689,20 +698,12 @@ fn min_filter(p: &Plane, r: usize, max: bool) -> Plane {
     let mut tmp = Plane::new(w, h);
     for_rows(&mut tmp.data, w, |y, row| extreme_1d(&p.data[y * w..(y + 1) * w], r, max, row));
     // the vertical pass runs along the rows of the transposed plane
-    let mut t = vec![0f32; w * h];
-    for (i, v) in tmp.data.iter().enumerate() {
-        t[(i % w) * h + i / w] = *v;
-    }
-    // each buffer goes once the next is built, so no more than three planes are alive at once
+    let t = tmp.transpose();
     drop(tmp);
-    let mut tt = vec![0f32; w * h];
-    for_rows(&mut tt, h, |x, col| extreme_1d(&t[x * h..(x + 1) * h], r, max, col));
+    let mut tt = Plane::new(h, w);
+    for_rows(&mut tt.data, h, |x, col| extreme_1d(t.row(x), r, max, col));
     drop(t);
-    let mut out = Plane::new(w, h);
-    for (i, v) in tt.iter().enumerate() {
-        out.data[(i % h) * w + i / h] = *v;
-    }
-    out
+    tt.transpose()
 }
 
 /// `out[x]` = the min (or max) of `src[x - r ..= x + r]` clipped to the slice, by the van Herk /

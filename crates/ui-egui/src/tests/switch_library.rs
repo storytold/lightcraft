@@ -56,6 +56,22 @@ fn app_in(dir: &std::path::Path) -> LightcraftApp {
 }
 
 #[test]
+fn a_damaged_catalog_does_not_discard_preview_work_in_the_open_library() {
+    let dir = temp("switch-damaged");
+    let mut app = app_in(&dir);
+    let other = dir.join("other");
+    std::fs::create_dir(&other).unwrap();
+    std::fs::write(other.join("catalog.snap"), b"{").unwrap();
+    assert!(app.session.check_library(&other).is_ok(), "the damage only shows up at open");
+    let build = lightcraft_engine::activity::Request { command: "library.buildPreviews".into(), params: json!({"edge": 4096}) };
+    let (id, _) = app.session.activity.enqueue("previews", "Building previews", build).unwrap();
+    app.run("app.openLibrary", json!({"path": other})).unwrap_err();
+    assert!(app.session.activity.waiting().iter().any(|task| task.id == id));
+    drop(app);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn switching_libraries_dismisses_the_previous_lightroom_result() {
     let dir = temp("switch-lightroom-result");
     let mut app = app_in(&dir);
@@ -66,11 +82,11 @@ fn switching_libraries_dismisses_the_previous_lightroom_result() {
         first: Some(1),
     };
     app.ui.dialog = Some(result());
-    app.lightroom_result = Some(result());
+    app.lightroom_results.push(result());
     app.lightroom_last = Some(json!({"imported": 1}));
     app.run("app.newLibrary", json!({"path": dir.to_string_lossy(), "name": "Second"})).unwrap();
     assert!(app.ui.dialog.is_none(), "the old destination and photo ID must not act on the new library");
-    assert!(app.lightroom_result.is_none());
+    assert!(app.lightroom_results.is_empty());
     assert!(app.lightroom_last.is_none());
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -87,6 +103,20 @@ fn switching_libraries_restarts_the_brief_info_overlay() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Masks hidden with O are keyed by photo and mask ID, both local to a library: a mask in the new
+/// library with the same IDs is not hidden by them.
+#[test]
+fn switching_libraries_forgets_the_masks_hidden_with_o() {
+    let dir = temp("switch-hidden-masks");
+    let mut app = app_in(&dir);
+    app.ui.mask_overlay_hidden = vec![(lightcraft_catalog::PhotoId(1), 1)];
+    app.ui.mask_hover = Some((lightcraft_catalog::PhotoId(1), 1));
+    app.run("app.newLibrary", json!({"path": dir.to_string_lossy(), "name": "Second"})).unwrap();
+    assert!(app.ui.mask_overlay_hidden.is_empty());
+    assert_eq!(app.ui.mask_hover, None);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 fn recent_submenu(app: &LightcraftApp) -> Vec<crate::menubar::MenuNode> {
     use crate::menubar::MenuNode;
     let bar = crate::menubar::menu_bar(app);
@@ -95,6 +125,33 @@ fn recent_submenu(app: &LightcraftApp) -> Vec<crate::menubar::MenuNode> {
         Some(MenuNode::Submenu { children, .. }) => children.clone(),
         _ => panic!("no Open Recent Library submenu in {file:?}"),
     }
+}
+
+/// Issue #4000: Open Recent Library names each library, and only libraries that share a name get
+/// the folders that tell them apart, written as a path like the grid's folder titles. Remove from
+/// List names them the same way.
+#[test]
+fn open_recent_library_names_same_named_libraries_by_their_folders() {
+    use crate::menubar::MenuNode;
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), Services::default());
+    app.ui.settings.recent_libraries = vec!["/clients/2025/work".into(), "/photos/travel".into(), "/clients/2026/work".into()];
+    let items = recent_submenu(&app);
+    let labels = |nodes: &[MenuNode], id: &str| -> Vec<String> {
+        nodes
+            .iter()
+            .filter_map(|n| match n {
+                MenuNode::Item { id: i, label, .. } if i == id => Some(label.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let expected = ["2025/work", "travel", "2026/work"];
+    assert_eq!(labels(&items, "app.openLibrary"), expected);
+    let Some(MenuNode::Submenu { children, .. }) = items.iter().find(|n| matches!(n, MenuNode::Submenu { label, .. } if label == "Remove from List"))
+    else {
+        panic!("no Remove from List in {items:?}")
+    };
+    assert_eq!(labels(children, "app.recentLibraries"), expected);
 }
 
 /// Issue #902: File ▸ New Library… creates a named library and opens it; it shows in the window
@@ -271,6 +328,96 @@ fn library_names_must_work_as_folder_names_on_every_system() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Issue #2718: a library chosen in File ▸ Open Recent Library opens after the window has closed
+/// the menu and said which library is opening; it used to open in the frame of the click, leaving
+/// the menu on screen with no word of what was happening while a large library opened.
+#[test]
+fn open_recent_library_says_it_is_opening_before_it_opens() {
+    let dir = temp("open-recent-message");
+    let second = dir.join("second");
+    // (dropped: its lock on the library goes with it)
+    lightcraft_engine::Session::new().with_fs().open_library(&second, false).unwrap();
+    let mut app = app_in(&dir);
+    app.ui.settings.recent_libraries = vec![second.to_string_lossy().into_owned()];
+    let mut h = crate::headless::Headless::new(app, [1280.0, 800.0], 1.0);
+    h.settle(std::time::Duration::from_secs(10));
+    let t = std::time::Duration::from_secs(5);
+    for (method, id) in [("ui.clickWidget", "menu:File"), ("ui.hoverWidget", "menusub:Open Recent Library")] {
+        let r = h.request(method, json!({"id": id}), t);
+        assert_eq!(r["ok"], true, "{method} {id}: {r}");
+        h.settle(std::time::Duration::from_secs(10));
+    }
+    let find = |h: &crate::headless::Headless, id: &str| h.app.widgets.iter().filter(|(w, _)| w == id).map(|(_, r)| *r).collect::<Vec<_>>();
+    let submenu = find(&h, "menu-level:2")[0];
+    // the submenu lists the recent libraries in order (the open one too)
+    let nth = h.app.ui.settings.recent_libraries.iter().position(|r| std::path::Path::new(r) == second).expect("second is recent");
+    let mut items: Vec<_> = find(&h, "menuitem:app.openLibrary").into_iter().filter(|r| submenu.intersects(*r)).collect();
+    items.sort_by(|a, b| a.top().total_cmp(&b.top()));
+    let item = items[nth];
+    let at = item.center();
+    let click = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    for event in [egui::Event::PointerMoved(at), click(true), click(false)] {
+        h.events.push(event);
+        h.step();
+    }
+    // the frames after the click: the menu fades out while the message is up and the library not
+    // opened yet (the bound only stops a menu that never closes)
+    let open = |h: &crate::headless::Headless| h.app.session.library.as_ref().map(|l| l.dir.clone());
+    for _ in 0..120 {
+        h.step();
+        assert_eq!(open(&h), Some(dir.join("first")), "the old library stays open while the menu closes");
+        if find(&h, "menu-level:1").is_empty() && find(&h, "menu-level:2").is_empty() {
+            break;
+        }
+    }
+    let message = h.app.opening_library.as_ref().map(|p| p.message.clone());
+    assert_eq!(message.as_deref(), Some("Opening library “second”…"));
+    assert!(!find(&h, "libraryOpening").is_empty(), "the message is drawn");
+    assert!(find(&h, "menu-level:1").is_empty() && find(&h, "menu-level:2").is_empty(), "the menu is closed");
+    // a few frames later it opens
+    for _ in 0..10 {
+        h.step();
+        if h.app.opening_library.is_none() {
+            break;
+        }
+    }
+    assert_eq!(
+        open(&h).and_then(|d| d.canonicalize().ok()),
+        second.canonicalize().ok(),
+        "the new library is open: {:?}",
+        h.app.ui.toast.as_ref().map(|t| &t.0)
+    );
+    assert!(h.app.opening_library.is_none());
+    assert!(find(&h, "libraryOpening").is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #2718: a library chosen in the Open Library folder dialog waits for its message too.
+#[test]
+fn a_library_chosen_in_open_library_says_it_is_opening_before_it_opens() {
+    let dir = temp("open-picked-message");
+    let second = dir.join("second");
+    let mut app = app_in(&dir);
+    let answer: std::sync::Arc<std::sync::Mutex<Vec<std::sync::mpsc::Sender<Vec<String>>>>> = Default::default();
+    let a = answer.clone();
+    app.services.picker = Some(Box::new(move |_| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        a.lock().unwrap().push(tx);
+        Ok(rx)
+    }));
+    let mut h = crate::headless::Headless::new(app, [1200.0, 800.0], 1.0);
+    h.settle(std::time::Duration::from_secs(10));
+    assert_eq!(h.app.run("app.openLibrary", json!({})).unwrap(), serde_json::Value::Null);
+    answer.lock().unwrap()[0].send(vec![second.to_string_lossy().into_owned()]).unwrap();
+    let t = std::time::Duration::from_secs(5);
+    assert!(h.step_until(t, |h| h.app.opening_library.is_some()), "the answer waits");
+    assert_eq!(h.app.session.library.as_ref().map(|l| l.dir.clone()), Some(dir.join("first")), "not opened yet");
+    assert!(h.step_until(t, |h| h.app.opening_library.is_none()));
+    let open = h.app.session.library.as_ref().and_then(|l| l.dir.canonicalize().ok());
+    assert_eq!(open, second.canonicalize().ok(), "{:?}", h.app.ui.toast.as_ref().map(|t| &t.0));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The web build's page title names the active photo (a host embedding the page reads it to know
 /// which document a drop opened), with • while changes are not yet in storage (issue #2397).
 #[test]
@@ -288,4 +435,146 @@ fn page_title_names_the_active_photo_and_unsaved_changes() {
     assert!(empty.session.active().is_none());
     assert_eq!(empty.page_title(false), "LightCraft");
     assert_eq!(empty.page_title(true), "LightCraft •");
+}
+
+/// #2718: the opening message is a status screen readers announce, with the same words the window shows.
+#[test]
+fn the_opening_message_is_announced_to_screen_readers() {
+    let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default());
+    let message = crate::i18n::tr_format!("Opening library “{name}”…", name = "second");
+    app.opening_library = Some(crate::library_open::Pending {
+        params: json!({"path": "/nowhere/second"}),
+        message: message.clone(),
+        painted: 0,
+        last_frame: None,
+        opened: false,
+    });
+    let ctx = egui::Context::default();
+    crate::theme::install_fonts(&ctx);
+    ctx.enable_accesskit();
+    let mut status = None;
+    for _ in 0..2 {
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))), ..Default::default() };
+        let mut out = ctx.run_ui(raw, |ui| crate::library_open::show(&mut app, ui.ctx()));
+        out.textures_delta.clear();
+        if let Some(update) = out.platform_output.accesskit_update.take() {
+            status = update
+                .nodes
+                .iter()
+                .find(|(_, n)| n.role() == egui::accesskit::Role::Status)
+                .map(|(_, n)| (n.label().unwrap_or_default().to_string(), n.live()));
+        }
+    }
+    assert_eq!(status, Some((message, Some(egui::accesskit::Live::Polite))));
+}
+
+fn rating(h: &crate::headless::Headless, photo: lightcraft_catalog::PhotoId) -> u8 {
+    h.app.session.catalog.photo(photo).expect("the selected photo").rating
+}
+
+fn press(h: &mut crate::headless::Headless, key: egui::Key) {
+    for pressed in [true, false] {
+        h.events.push(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE });
+    }
+}
+
+/// #2718: while a library waits to open, its message owns the keyboard too. A rating key pressed
+/// then must not rate the photo of the library being left, nor, in the frame that opens the new
+/// library, act there; once the library is open the same key works again.
+#[test]
+fn shortcuts_wait_while_a_library_is_opening() {
+    let dir = temp("open-pending-keys");
+    let second = dir.join("second");
+    // the destination has a photo of its own, so "no key acted there" is not true merely because it is empty
+    let mut seed = lightcraft_engine::Session::new().with_fs();
+    seed.open_library(&second, true).unwrap();
+    seed.close_library().unwrap();
+    seed.open_library(&second, false).unwrap();
+    let second_photo = seed.visible_cloned()[0];
+    let second_rating = seed.catalog.photo(second_photo).expect("the destination's photo").rating;
+    seed.close_library().unwrap();
+    // (dropped: closing leaves its lock on the library until it goes, and the app must be able to open it)
+    drop(seed);
+    let mut session = lightcraft_engine::Session::new().with_fs();
+    // a library with photos to rate (as in the first test: created with them, reopened from disk)
+    session.open_library(dir.join("first"), true).unwrap();
+    session.close_library().unwrap();
+    session.open_library(dir.join("first"), false).unwrap();
+    let app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
+    let mut h = crate::headless::Headless::new(app, [1200.0, 760.0], 1.0);
+    let t = std::time::Duration::from_secs(20);
+    h.settle(t);
+    let photo = h.app.session.visible_cloned()[0];
+    let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [photo.0]}}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    let before = rating(&h, photo);
+    let r = crate::menus::menubar::run_item(&mut h.app, "app.openLibrary", json!({"path": second.to_string_lossy()}));
+    assert_eq!(r, Ok(serde_json::Value::Null), "the open waits");
+    let first_open = |h: &crate::headless::Headless| h.app.session.library.as_ref().is_some_and(|l| l.dir.ends_with("first"));
+    let mut frames = 0;
+    while first_open(&h) {
+        assert!(h.app.opening_library.is_some(), "the open is still waiting");
+        press(&mut h, egui::Key::Num5);
+        h.step();
+        frames += 1;
+        assert!(frames < 10, "the library never opened");
+    }
+    // the last of those keys came in the frame that opened the new library
+    assert!(!first_open(&h), "the new library is open: {:?}", h.app.ui.toast.as_ref().map(|t| &t.0));
+    assert!(h.app.opening_library.is_none());
+    let acted = h.app.session.catalog.photo(second_photo).expect("the destination's photo is there");
+    assert_eq!(acted.rating, second_rating, "no key acted on the new library");
+    h.app.run("app.openLibrary", json!({"path": dir.join("first").to_string_lossy()})).unwrap();
+    assert_eq!(rating(&h, photo), before, "no key acted on the old library");
+    // positive control: with nothing waiting, the same key rates the photo
+    let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [photo.0]}}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    press(&mut h, egui::Key::Num5);
+    h.step();
+    assert_ne!(rating(&h, photo), before, "the key rates once nothing is waiting");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #2718: `app.openLibrary` from the control channel opens its library before it answers. If that
+/// succeeds, an older open still waiting for its message must not replace it a frame later; if it
+/// fails, the waiting open still goes ahead.
+#[test]
+fn a_successful_command_open_wins_over_an_older_waiting_one() {
+    let dir = temp("open-pending-order");
+    let (a, b, locked) = (dir.join("a"), dir.join("b"), dir.join("locked"));
+    for lib in [&a, &b, &locked] {
+        lightcraft_engine::Session::new().with_fs().open_library(lib, false).unwrap();
+    }
+    let mut h = crate::headless::Headless::new(app_in(&dir), [1200.0, 760.0], 1.0);
+    let t = std::time::Duration::from_secs(20);
+    h.settle(t);
+    let open = |h: &crate::headless::Headless| h.app.session.library.as_ref().and_then(|l| l.dir.canonicalize().ok());
+    let wait_for = |h: &mut crate::headless::Headless, lib: &std::path::Path| {
+        crate::menus::menubar::run_item(&mut h.app, "app.openLibrary", json!({"path": lib.to_string_lossy()})).unwrap();
+        assert!(h.app.opening_library.is_some(), "the menu's open waits");
+    };
+
+    // a newer command that opens B wins over A, still waiting
+    wait_for(&mut h, &a);
+    let r = h.request("engine.execute", json!({"command": "app.openLibrary", "params": {"path": b.to_string_lossy()}}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(open(&h), b.canonicalize().ok());
+    for _ in 0..5 {
+        h.step();
+    }
+    assert_eq!(open(&h), b.canonicalize().ok(), "the older open did not replace B");
+    assert!(h.app.opening_library.is_none());
+
+    // a command that fails leaves A waiting, and A opens
+    wait_for(&mut h, &a);
+    let held = lightcraft_catalog::LibraryLock::acquire(&locked, "someone else").unwrap();
+    let r = h.request("engine.execute", json!({"command": "app.openLibrary", "params": {"path": locked.to_string_lossy()}}), t);
+    assert_ne!(r["ok"], true, "the locked library is refused: {r}");
+    assert!(h.app.opening_library.is_some(), "the refusal keeps the waiting open");
+    assert!(h.step_until(t, |h| h.app.opening_library.is_none()));
+    assert_eq!(open(&h), a.canonicalize().ok(), "{:?}", h.app.ui.toast.as_ref().map(|t| &t.0));
+    drop(held);
+    let _ = std::fs::remove_dir_all(&dir);
 }

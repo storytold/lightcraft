@@ -1,8 +1,10 @@
-use super::options::{Conflict, DestinationMode, ExportFormat, HdrCurve, MetadataPolicy, Resize, ResizeMode, SharpenAmount, SharpenFor};
+use super::options::{
+    Conflict, DestinationMode, ExportFormat, HdrCurve, MetadataPolicy, Resize, ResizeMode, RightsOverride, SharpenAmount, SharpenFor,
+};
 use super::place::clean_subfolder;
 use super::prepare::DngCompression;
 use super::watermark::{Anchor, Watermark};
-use super::{ExportOptions, JxlColour, JxlEffort, JxlOptions, OutputDepth, OutputSpace, TiffCompression};
+use super::{ExportOptions, JxlColour, JxlEffort, JxlOptions, OutputDepth, OutputSpace, PngCompression, TiffCompression};
 
 impl Default for ExportOptions {
     fn default() -> Self {
@@ -20,9 +22,12 @@ impl Default for ExportOptions {
             subfolder: String::new(),
             conflict: Conflict::Unique,
             tiff_compression: TiffCompression::Deflate,
+            png_compression: PngCompression::Fast,
             dng_compression: DngCompression::Lossless,
             metadata: MetadataPolicy::All,
             remove_location: false,
+            film_camera_as_exif: false,
+            rights: None,
             watermark: None,
             color_space: OutputSpace::Srgb,
             bit_depth: None,
@@ -64,9 +69,12 @@ pub const OPTION_PARAMS: &[&str] = &[
     "subfolder",
     "conflict",
     "tiffCompression",
+    "pngCompression",
     "dngCompression",
     "metadata",
     "removeLocation",
+    "filmCameraAsExif",
+    "rights",
     "watermark",
     "colorSpace",
     "bitDepth",
@@ -87,8 +95,25 @@ pub fn apple_photos_unsupported() -> Option<&'static str> {
 
 /// The keys of a `watermark` object ([`Watermark`], camelCase). `inset` sets `insetX` and `insetY`
 /// together (what versions before the two margins wrote); either of those, when given, wins.
-pub const WATERMARK_PARAMS: &[&str] =
-    &["text", "vertical", "size", "opacity", "anchor", "insetX", "insetY", "inset", "rotation", "color", "shadow", "image", "imageWidth"];
+pub const WATERMARK_PARAMS: &[&str] = &[
+    "text",
+    "photoTags",
+    "vertical",
+    "size",
+    "opacity",
+    "anchor",
+    "insetX",
+    "insetY",
+    "inset",
+    "rotation",
+    "color",
+    "shadow",
+    "image",
+    "imageWidth",
+];
+
+/// The keys of a `rights` object ([`RightsOverride`], camelCase).
+pub const RIGHTS_PARAMS: &[&str] = &["creator", "copyright", "copyrightStatus", "usageTerms", "copyrightUrl"];
 
 /// Text height as a fraction of the short edge: the range the renderer draws without clamping.
 pub const WATERMARK_SIZE_RANGE: (f32, f32) = (0.005, 0.5);
@@ -137,6 +162,11 @@ fn whole(v: &serde_json::Value) -> Option<i64> {
 fn watermark_from_json(v: &serde_json::Value) -> serde_json::Result<Watermark> {
     let mut v = v.clone();
     if let Some(o) = v.as_object_mut()
+        && o.get("photoTags").is_some_and(serde_json::Value::is_null)
+    {
+        o.remove("photoTags");
+    }
+    if let Some(o) = v.as_object_mut()
         && let Some(inset) = o.remove("inset")
     {
         o.entry("insetX").or_insert_with(|| inset.clone());
@@ -166,6 +196,9 @@ impl ExportOptions {
             o.retain(|k, _| OPTION_PARAMS.contains(&k.as_str()) || TARGET_PARAMS.contains(&k.as_str()));
             if let Some(w) = o.get_mut("watermark").and_then(serde_json::Value::as_object_mut) {
                 w.retain(|k, _| WATERMARK_PARAMS.contains(&k.as_str()));
+            }
+            if let Some(r) = o.get_mut("rights").and_then(serde_json::Value::as_object_mut) {
+                r.retain(|k, _| RIGHTS_PARAMS.contains(&k.as_str()));
             }
         }
         p
@@ -282,7 +315,7 @@ impl ExportOptions {
                     }
                     serde_json::from_value::<Resize>(v.clone()).map_err(|e| bad(format!("`{k}`: {e}")))?;
                 }
-                "dontEnlarge" | "removeLocation" | "background" | "hdr" | "jxlLossless" | "jxlProgressive" => {
+                "dontEnlarge" | "removeLocation" | "filmCameraAsExif" | "background" | "hdr" | "jxlLossless" | "jxlProgressive" => {
                     boolean(k, v)?;
                 }
                 "addToPhotos" => {
@@ -306,6 +339,7 @@ impl ExportOptions {
                 "conflict" => parses(k, v, |s| Conflict::parse(s).is_some(), &["unique", "overwrite", "skip"])?,
                 "destinationMode" => one_of(k, v, &["specificFolder", "sameAsOriginal"])?,
                 "tiffCompression" => one_of(k, v, &["none", "lzw", "zip", "deflate"])?,
+                "pngCompression" => one_of(k, v, &["none", "fast", "default", "best"])?,
                 "jxlEffort" => one_of(k, v, &["fast", "normal"])?,
                 "dngCompression" => {
                     serde_json::from_value::<DngCompression>(v.clone())
@@ -318,6 +352,7 @@ impl ExportOptions {
                     }
                 }
                 "watermark" => Self::validate_watermark(cmd, v)?,
+                "rights" => Self::validate_rights(cmd, v)?,
                 "id" => {
                     int(k, v, 0, i64::MAX)?;
                 }
@@ -328,6 +363,17 @@ impl ExportOptions {
                     }
                 }
                 _ => return Err(bad(unknown_key("parameter", k, &known))),
+            }
+        }
+        // A rendered file with metadata off can still show a creator or copyright in
+        // its watermark. Original and DNG exports always write an XMP packet.
+        if format.is_some_and(ExportFormat::is_rendered)
+            && obj.get("metadata").and_then(Value::as_str).and_then(MetadataPolicy::parse) == Some(MetadataPolicy::None)
+            && obj.get("rights").and_then(Value::as_object).is_some_and(|r| r.values().any(|v| !v.is_null()))
+        {
+            let opts = Self::from_json(p);
+            if opts.rights != opts.watermark_rights() {
+                return Err(bad("a field in `rights` has no effect with `metadata` none. Keep only creator or copyright used by a text watermark, or choose another metadata policy".into()));
             }
         }
         // issue #1952: a depth the format doesn't have would be written at the format's own depth
@@ -345,6 +391,38 @@ impl ExportOptions {
         Ok(())
     }
 
+    /// A `rights` value: an object of [`RIGHTS_PARAMS`] (issue #5067).
+    pub(crate) fn validate_rights(cmd: &str, v: &serde_json::Value) -> crate::Result<()> {
+        let bad = |msg: String| crate::cmd::bad(cmd, msg);
+        let Some(obj) = v.as_object() else {
+            return Err(bad("`rights` must be an object {creator?, copyright?, copyrightStatus?, usageTerms?, copyrightUrl?}".into()));
+        };
+        for (k, v) in obj {
+            // an unknown key is refused whatever its value, null included
+            if !RIGHTS_PARAMS.contains(&k.as_str()) {
+                return Err(bad(unknown_key("rights key", k, RIGHTS_PARAMS)));
+            }
+            if v.is_null() {
+                continue;
+            }
+            match k.as_str() {
+                "creator" | "copyright" | "usageTerms" | "copyrightUrl" => {
+                    let s = v.as_str().ok_or_else(|| bad(format!("`rights.{k}` must be a string")))?;
+                    if s.contains('\0') {
+                        return Err(bad(format!("`rights.{k}` can't contain a NUL character")));
+                    }
+                }
+                "copyrightStatus" => {
+                    if v.as_str().and_then(lightcraft_catalog::CopyrightStatus::parse).is_none() {
+                        return Err(bad("`rights.copyrightStatus` must be one of unknown|copyrighted|publicDomain".into()));
+                    }
+                }
+                _ => return Err(bad(unknown_key("rights key", k, RIGHTS_PARAMS))),
+            }
+        }
+        Ok(())
+    }
+
     /// A `watermark` value: text, or an object of [`WATERMARK_PARAMS`] (issue #183).
     pub(crate) fn validate_watermark(cmd: &str, v: &serde_json::Value) -> crate::Result<()> {
         use serde_json::Value;
@@ -354,7 +432,7 @@ impl ExportOptions {
             Value::Object(o) => o,
             _ => {
                 return Err(bad(
-                    "`watermark` must be text or an object {text, vertical, size, opacity, anchor, insetX, insetY, inset, rotation, color, shadow, image, imageWidth}".into(),
+                    "`watermark` must be text or an object {text, photoTags, vertical, size, opacity, anchor, insetX, insetY, inset, rotation, color, shadow, image, imageWidth}".into(),
                 ));
             }
         };
@@ -372,7 +450,7 @@ impl ExportOptions {
                 "text" | "image" => {
                     v.as_str().ok_or_else(|| bad(format!("`watermark.{k}` must be a string")))?;
                 }
-                "vertical" | "shadow" => {
+                "vertical" | "shadow" | "photoTags" => {
                     v.as_bool().ok_or_else(|| bad(format!("`watermark.{k}` must be true or false")))?;
                 }
                 "size" => frac(k, v, WATERMARK_SIZE_RANGE, "fraction of the short edge")?,
@@ -402,7 +480,7 @@ impl ExportOptions {
     }
 
     /// Read options from command params (`format`, `quality`, `limitKb`, `sharpen`, `sharpenAmount`,
-    /// `naming`, `metadata`, `removeLocation`, `watermark`, `colorSpace`, `bitDepth`, `ppi`,
+    /// `naming`, `metadata`, `removeLocation`, `filmCameraAsExif`, `rights`, `watermark`, `colorSpace`, `bitDepth`, `ppi`,
     /// `addToPhotos`, `photosAlbum`) and the
     /// size: one of `longEdge`, `shortEdge`, `width`, `height` (both = fit inside W × H),
     /// `megapixels`, `percent` (absent or 0 = full size), or a [`Resize`] object as `resize`; plus
@@ -430,7 +508,10 @@ impl ExportOptions {
             naming: s("naming").map_or(d.naming, str::to_string),
             start_number: u("startNumber").map_or(d.start_number, |v| v.min(999_999) as u32),
             destination_mode: s("destinationMode").and_then(DestinationMode::parse).unwrap_or(d.destination_mode),
-            subfolder: s("subfolder").map_or(d.subfolder, clean_subfolder),
+            subfolder: s("subfolder").map_or(d.subfolder, |s| {
+                // Keep arguments like :%Y in a template until the photo's tokens are expanded.
+                if s.contains('{') { s.to_string() } else { clean_subfolder(s) }
+            }),
             conflict: s("conflict").and_then(Conflict::parse).unwrap_or(d.conflict),
             tiff_compression: match s("tiffCompression").map(str::to_ascii_lowercase).as_deref() {
                 Some("none") => TiffCompression::None,
@@ -438,9 +519,32 @@ impl ExportOptions {
                 Some("zip" | "deflate") => TiffCompression::Deflate,
                 _ => d.tiff_compression,
             },
+            png_compression: match s("pngCompression").map(str::to_ascii_lowercase).as_deref() {
+                Some("none") => PngCompression::None,
+                Some("fast") => PngCompression::Fast,
+                Some("default") => PngCompression::Default,
+                Some("best") => PngCompression::Best,
+                _ => d.png_compression,
+            },
             dng_compression: enm(p, "dngCompression").unwrap_or(d.dng_compression),
             metadata: s("metadata").and_then(MetadataPolicy::parse).unwrap_or(d.metadata),
             remove_location: p.get("removeLocation").and_then(Value::as_bool).unwrap_or(d.remove_location),
+            film_camera_as_exif: p.get("filmCameraAsExif").and_then(Value::as_bool).unwrap_or(d.film_camera_as_exif),
+            rights: p
+                .get("rights")
+                .and_then(Value::as_object)
+                .map(|r| {
+                    let text = |k: &str| r.get(k).and_then(Value::as_str).map(str::to_string);
+                    RightsOverride {
+                        creator: text("creator"),
+                        copyright: text("copyright"),
+                        copyright_status: r.get("copyrightStatus").and_then(Value::as_str).and_then(lightcraft_catalog::CopyrightStatus::parse),
+                        usage_terms: text("usageTerms"),
+                        copyright_url: text("copyrightUrl"),
+                    }
+                })
+                .filter(|r| !r.is_empty())
+                .map(Box::new),
             watermark: match p.get("watermark") {
                 Some(Value::String(t)) => Some(Watermark { text: t.clone(), ..Default::default() }),
                 Some(v @ Value::Object(_)) => watermark_from_json(v).ok(),
@@ -506,6 +610,27 @@ impl ExportOptions {
             o.retain(|_, v| !v.is_null());
         }
         v
+    }
+
+    /// Preset overrides that can still be drawn when no metadata is embedded.
+    pub fn watermark_rights(&self) -> Option<Box<RightsOverride>> {
+        use std::cell::Cell;
+        let rights = self.rights.as_deref()?;
+        let wm = self.watermark.as_ref().filter(|w| w.uses_photo_tags())?;
+        // Use the renderer's token reader for spelling, case, and the boundaries of
+        // formatted dates. A caption containing braces is never read as another tag.
+        let creator = Cell::new(None);
+        let copyright = Cell::new(None);
+        craft_naming::expand_tokens_with(&wm.text, &craft_naming::NameInput::new(""), 1, 1, &|name, _, _| {
+            match name {
+                "creator" => creator.set(rights.creator.as_ref()),
+                "copyright" => copyright.set(rights.copyright.as_ref()),
+                _ => {}
+            }
+            Some(String::new())
+        });
+        let used = RightsOverride { creator: creator.get().cloned(), copyright: copyright.get().cloned(), ..Default::default() };
+        (!used.is_empty()).then(|| Box::new(used))
     }
 
     /// Whether `p` names an output size (any of the size params, even 0 = full size).
@@ -598,23 +723,193 @@ impl ExportOptions {
     /// extension is kept for [`ExportFormat::Original`]).
     pub fn file_name_for(&self, p: &lightcraft_catalog::Photo, seq: usize) -> String {
         let base = if self.naming.trim().is_empty() { "{name}" } else { self.naming.as_str() };
-        let n = seq + self.start_number.max(1) as usize - 1;
-        let name = crate::rename::expand_tokens(base, p, n, 3);
-        // the catalog's own file name is cleaned the same way: a name from a supplied catalog may hold separators
-        let clean = |s: &str| -> String { s.chars().map(|c| if matches!(c, '/' | '\\' | ':' | '\0') { '_' } else { c }).collect() };
-        let mut name = clean(&name);
+        let n = self.sequence_number(seq);
+        let name = crate::rename::expand_tokens(base, &self.with_creator_override(p), n, 3);
+        // the catalog's own file name is cleaned the same way: a name from a supplied catalog may hold separators.
+        // Windows refuses `* ? " < > |` and control characters in a name, and so do exFAT and SMB volumes elsewhere
+        let clean = |s: &str| -> String {
+            s.chars().map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() { '_' } else { c }).collect()
+        };
+        // a name that starts with a dot is a hidden file (a title `...and then`): the dots are dropped, as Rename
+        // Photos and import naming drop them
+        let mut name = clean(&name).trim_start_matches('.').to_string();
         let (stem, ext) = p.file_name.rsplit_once('.').unwrap_or((&p.file_name, ""));
         let ext = clean(ext);
         let ext = ext.as_str();
-        if name.trim().is_empty() {
-            // every token came out empty (no title, no capture time…): keep the original name
+        if name.trim().trim_matches('.').is_empty() {
+            // every token came out empty (no title, no capture time…) or only dots (a creator of
+            // `.`), which would write a hidden file: keep the original name
             name = clean(stem);
         }
-        if self.format == ExportFormat::Original {
+        let mut file = if self.format == ExportFormat::Original {
             let base = name.trim_end_matches('.');
             if ext.is_empty() { base.to_string() } else { format!("{base}.{ext}") }
         } else {
             format!("{name}.{}", self.format.extension())
+        };
+        // Windows takes a name for a device (`CON`, `aux`, `LPT¹`) whatever follows its first dot (`CON.notes.jpg`
+        // too), in every folder, and can't create the file: a `_` before that dot makes it a plain name
+        if crate::sync::asks_the_disk(&file) {
+            file.insert(file.find('.').unwrap_or(file.len()), '_');
+        }
+        file
+    }
+
+    pub(super) fn subfolder_for(&self, p: &lightcraft_catalog::Photo, seq: usize, album: Option<&str>, now: Option<chrono::NaiveDateTime>) -> String {
+        if !self.subfolder.contains('{') {
+            return clean_subfolder(&self.subfolder);
+        }
+
+        let input = crate::rename::name_input(&self.with_creator_override(p));
+        self.expand_subfolder_for(&input, seq, album, now)
+    }
+
+    pub(super) fn expand_subfolder_for(
+        &self,
+        input: &craft_naming::NameInput,
+        seq: usize,
+        album: Option<&str>,
+        now: Option<chrono::NaiveDateTime>,
+    ) -> String {
+        let seq = self.sequence_number(seq);
+        let now = now.or_else(super::place::local_now).unwrap_or_default();
+        let extra = |name: &str, arg: Option<&str>, _: &str| match (name, arg) {
+            ("album", None) => Some(album.map(super::clean_album_name).unwrap_or_default()),
+            ("date", None) => Some(now.format("%Y%m%d").to_string()),
+            ("hour", None) => Some(now.format("%H%M").to_string()),
+            _ => None,
+        };
+
+        // Charge the raw expansion to the shared budget even when a level is shortened.
+        let mut room = craft_naming::MAX_EXPANDED_BYTES;
+        let mut path = String::new();
+        let mut level = String::new();
+        let mut first_token = None;
+        for part in subfolder_parts(&self.subfolder) {
+            let value;
+            let text = match part {
+                FolderPart::Text(s) => s,
+                FolderPart::Token(tag) => {
+                    let expanded = craft_naming::expand_tokens_with(tag, input, seq, 1, &extra);
+                    if expanded == tag {
+                        tag
+                    } else {
+                        first_token.get_or_insert(level.len());
+                        value = crate::rename::replace_reserved(&expanded);
+                        &value
+                    }
+                }
+            };
+            let n = text.floor_char_boundary(room);
+            for (i, chunk) in text[..n].split('/').enumerate() {
+                if i != 0 {
+                    push_level(&mut path, &level, first_token);
+                    level.clear();
+                    first_token = None;
+                }
+                level.push_str(chunk);
+            }
+            room -= n;
+            if n < text.len() || room == 0 {
+                break;
+            }
+        }
+        push_level(&mut path, &level, first_token);
+        path
+    }
+
+    /// `p`, or a copy whose creator is the export's creator override (which `{creator}` expands to).
+    fn with_creator_override<'a>(&self, p: &'a lightcraft_catalog::Photo) -> std::borrow::Cow<'a, lightcraft_catalog::Photo> {
+        // a creator override feeds `{creator}` too; blank leaves it empty
+        match self.rights.as_ref().and_then(|r| r.creator.as_deref()) {
+            Some(c) => {
+                let mut q = p.clone();
+                q.meta.creator = crate::rename::replace_reserved(c.trim()).trim().to_string();
+                std::borrow::Cow::Owned(q)
+            }
+            None => std::borrow::Cow::Borrowed(p),
         }
     }
+
+    fn sequence_number(&self, seq: usize) -> usize {
+        seq + self.start_number.max(1) as usize - 1
+    }
+}
+
+// Only the template can supply a separator. Check the assembled name, since adjacent
+// tokens can spell a device name together or overflow a component even if neither does alone.
+fn push_level(path: &mut String, level: &str, first_token: Option<usize>) {
+    // A dot typed before a token (as in .archive-{date}) is intentional.
+    let metadata_prefix = first_token.is_some_and(|i| level[..i].trim().is_empty());
+    let clean = clean_subfolder(level);
+    let mut level = clean.as_str();
+    let room = craft_naming::MAX_EXPANDED_BYTES.saturating_sub(path.len() + usize::from(!path.is_empty()));
+    let limit = if first_token.is_some() { room.min(255) } else { room };
+    let trim = |c: char| c.is_whitespace() || c == '.';
+    if metadata_prefix {
+        level = level.trim_start_matches(trim);
+    }
+    level = level[..level.floor_char_boundary(limit)].trim_end();
+    let mut safe;
+    if first_token.is_some() {
+        level = level.trim_end_matches(trim);
+        if crate::sync::asks_the_disk(level) {
+            safe = level.to_owned();
+            safe.insert(level.find('.').unwrap_or(level.len()), '_');
+            // Keep the device suffix even at the very end of the overall budget.
+            if safe.len() > limit && !safe.contains('.') {
+                return;
+            }
+            level = safe[..safe.floor_char_boundary(limit)].trim_end_matches(trim);
+        }
+    }
+    if !matches!(level, "" | "." | "..") {
+        if !path.is_empty() {
+            path.push('/');
+        }
+        path.push_str(level);
+    }
+}
+
+pub(super) enum FolderPart<'a> {
+    Text(&'a str),
+    Token(&'a str),
+}
+
+// Leave token expansion to craft-naming. We only need the boundaries to distinguish
+// a slash in a date format from a slash typed between two folders.
+pub(super) fn subfolder_parts(mut rest: &str) -> impl Iterator<Item = FolderPart<'_>> {
+    // Several incomplete prefixes can share a closing brace. Look for it only once.
+    let mut closing = None;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let mut end = rest.find('{').unwrap_or(rest.len());
+        let mut token = false;
+        if end == 0 {
+            end = rest[1..].find(['{', '}']).map_or(rest.len(), |i| i + 1);
+            if rest[end..].starts_with('}') {
+                end += 1;
+                token = true;
+            } else if let Some((key, format)) = rest[1..end].split_once(':')
+                && key.trim().eq_ignore_ascii_case("date")
+                && end < rest.len()
+            {
+                // Opening braces in a date format are literal until the first closing brace.
+                // Recover a new level after an incomplete prefix such as {date:%Y/{title}.
+                let close = *closing.get_or_insert_with(|| rest.find('}').unwrap_or(rest.len()));
+                if close == rest.len() {
+                    end = rest.len();
+                } else if !format.ends_with('/') || rest[close + 1..].starts_with('}') {
+                    end = close + 1;
+                    token = true;
+                }
+            }
+        }
+        closing = closing.and_then(|i| i.checked_sub(end));
+        let (part, tail) = rest.split_at(end);
+        rest = tail;
+        Some(if token { FolderPart::Token(part) } else { FolderPart::Text(part) })
+    })
 }

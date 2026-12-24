@@ -1,8 +1,10 @@
-//! Culling views: **Compare** (the "select" and a "candidate" side by side, with synced zoom and
+//! Culling views: **Compare** (the "select" and a "candidate" side by side or stacked, with synced zoom and
 //! pan) and **Survey** (the selected photos tiled). Rating, flag and label keys act on the active
 //! photo only here, and with Auto Advance on they move to the next candidate / photo.
 
-use egui::{Align2, Color32, Rect, Sense, Stroke, pos2, vec2};
+use craft::ui::contract::{Props as _, Show as _};
+use craft::ui::menu::MenuItem;
+use egui::{Align2, Color32, Rect, Stroke, pos2, vec2};
 use lightcraft_catalog::{Flag, PhotoId};
 use serde_json::{Value, json};
 
@@ -12,8 +14,13 @@ use crate::render::Slot;
 use crate::state::{ViewMode, Zoom};
 use crate::theme::Tokens;
 use crate::widgets::register;
+use craft::theme::TypeRole;
 
 pub mod survey;
+
+#[cfg(test)]
+#[path = "compare_external155_tests.rs"]
+mod compare_external155_tests;
 
 /// Most photos a survey shows.
 pub const SURVEY_MAX: usize = 48;
@@ -37,13 +44,19 @@ pub fn compare_pair(app: &mut LightcraftApp) -> Option<(PhotoId, PhotoId)> {
             return Some((a, b));
         }
     }
-    let vis = app.session.visible_cloned();
+    let (sel, cand) = pair_for_selection(app)?;
+    app.ui.compare = Some((sel.0, cand.0));
+    Some((sel, cand))
+}
+
+/// A pair for a new comparison, without opening it in the main view.
+pub(super) fn pair_for_selection(app: &mut LightcraftApp) -> Option<(PhotoId, PhotoId)> {
+    let vis = app.session.visible_shared().1;
     let sel = app.session.active().or(vis.first().copied())?;
     let cand = app.session.selection.ids.iter().copied().find(|x| *x != sel).or_else(|| {
         let i = vis.iter().position(|x| *x == sel)?;
         vis.get(i + 1).or(i.checked_sub(1).and_then(|j| vis.get(j))).copied()
     })?;
-    app.ui.compare = Some((sel.0, cand.0));
     Some((sel, cand))
 }
 
@@ -53,13 +66,26 @@ pub fn enter_compare(app: &mut LightcraftApp) -> Result<Value, String> {
     let (a, b) = compare_pair(app).ok_or("Compare needs at least two photos")?;
     app.ui.view = ViewMode::Compare;
     // the candidate is active: rating/flag keys judge it against the select
-    select_pair(app, a, b, b);
+    select_pair(app, a, b, b, false)?;
     Ok(json!({"select": a.0, "candidate": b.0}))
 }
 
-fn select_pair(app: &mut LightcraftApp, a: PhotoId, b: PhotoId, active: PhotoId) {
-    app.ui.compare = Some((a.0, b.0));
-    let _ = app.session.execute("library.select", &json!({"ids": [a.0, b.0], "active": active.0}));
+fn select_pair(app: &mut LightcraftApp, a: PhotoId, b: PhotoId, active: PhotoId, keep_selection: bool) -> Result<(), String> {
+    let selection = if keep_selection {
+        // Survey and the second comparison are drawn from this selection. Add both
+        // sides, ending on the rating target, without replacing the other tiles.
+        let other = if active == a { b } else { a };
+        json!({"ids": [other, active], "mode": "add"})
+    } else {
+        json!({"ids": [a, b], "active": active})
+    };
+    let selected = app.session.execute("library.select", &selection);
+    // NotSaved leaves the new selection in memory. Keep the rating target
+    // visible even if saving an automatic version of the previous photo failed.
+    if matches!(selected, Ok(_) | Err(lightcraft_engine::EngineError::NotSaved(_))) {
+        app.ui.compare = Some((a.0, b.0));
+    }
+    selected.map(|_| ()).map_err(|e| e.to_string())
 }
 
 /// Move the candidate `d` photos through the view (skipping the select); it becomes active.
@@ -68,21 +94,21 @@ pub fn compare_step(app: &mut LightcraftApp, d: isize) -> Result<Value, String> 
     let vis: Vec<PhotoId> = app.session.visible_cloned().into_iter().filter(|x| *x != sel).collect();
     let Some(i) = vis.iter().position(|x| *x == cand).or(if vis.is_empty() { None } else { Some(0) }) else { return Ok(Value::Null) };
     let j = (i as isize + d).clamp(0, vis.len() as isize - 1) as usize;
-    select_pair(app, sel, vis[j], vis[j]);
+    select_pair(app, sel, vis[j], vis[j], false)?;
     Ok(json!({"candidate": vis[j].0}))
 }
 
 pub fn swap(app: &mut LightcraftApp) -> Result<Value, String> {
     let (a, b) = compare_pair(app).ok_or("nothing to compare")?;
     let active = app.session.active().unwrap_or(b);
-    select_pair(app, b, a, active);
+    select_pair(app, b, a, active, false)?;
     Ok(Value::Null)
 }
 
 /// Show photo `id` on one side of the pair: `side` "select" or "candidate", else the side that is
 /// active (the one the Edit panel and the rating keys act on). A photo already on the other side
 /// swaps the two. The photo becomes the active one, so what is edited is always on screen.
-pub fn set_photo(app: &mut LightcraftApp, id: PhotoId, side: Option<&str>) -> Result<Value, String> {
+pub fn set_photo(app: &mut LightcraftApp, id: PhotoId, side: Option<&str>, keep_selection: bool) -> Result<Value, String> {
     if app.session.catalog.photo(id).is_none_or(|p| p.deleted) {
         return Err(format!("no photo {}", id.0));
     }
@@ -99,7 +125,7 @@ pub fn set_photo(app: &mut LightcraftApp, id: PhotoId, side: Option<&str>) -> Re
         (true, false, false) => (id, cand),
         (false, false, false) => (sel, id),
     };
-    select_pair(app, a, b, id);
+    select_pair(app, a, b, id, keep_selection)?;
     Ok(json!({"select": a.0, "candidate": b.0}))
 }
 
@@ -134,23 +160,33 @@ pub fn make_select(app: &mut LightcraftApp) -> Result<Value, String> {
     let vis = app.session.visible_cloned();
     let i = vis.iter().position(|x| *x == b).unwrap_or(0);
     let next = vis.iter().skip(i + 1).chain(vis.iter().take(i).rev()).copied().find(|x| *x != b).ok_or("no next photo")?;
-    select_pair(app, b, next, next);
+    select_pair(app, b, next, next, false)?;
     Ok(json!({"select": b.0, "candidate": next.0}))
 }
 
 /// The photos a survey shows: the selection (in view order), or the active photo alone.
 pub fn survey_photos(app: &mut LightcraftApp) -> Vec<PhotoId> {
-    let vis = app.session.visible_cloned();
+    // Both windows can draw this selection every frame. Stop when the tiles
+    // are full instead of comparing every visible photo with every selection.
+    let vis = app.session.visible_shared().1;
     let sel = &app.session.selection;
-    let mut v: Vec<PhotoId> = vis.iter().copied().filter(|x| sel.contains(*x)).collect();
-    // selected photos hidden in the view (e.g. inside a collapsed stack) come last
-    let hidden: Vec<PhotoId> = sel.ids.iter().copied().filter(|x| !v.contains(x) && app.session.catalog.photo(*x).is_some()).collect();
-    v.extend(hidden);
-    if v.is_empty() {
-        v.extend(app.session.active());
+    let mut remaining: std::collections::HashSet<_> = sel.ids.iter().copied().collect();
+    let mut photos = Vec::new();
+    for &id in vis.iter() {
+        if photos.len() == SURVEY_MAX || remaining.is_empty() {
+            break;
+        }
+        if remaining.remove(&id) {
+            photos.push(id);
+        }
     }
-    v.truncate(SURVEY_MAX);
-    v
+    // Hidden photos (e.g. inside a collapsed stack) follow in selection order.
+    let slots = SURVEY_MAX - photos.len();
+    photos.extend(sel.ids.iter().copied().filter(|&id| remaining.contains(&id) && app.session.catalog.photo(id).is_some()).take(slots));
+    if photos.is_empty() {
+        photos.extend(app.session.active());
+    }
+    photos
 }
 
 /// Move the active photo `d` steps within the survey.
@@ -188,13 +224,12 @@ pub fn target_active(app: &LightcraftApp, params: &mut Value) {
 }
 
 fn area_and_filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui) -> Rect {
-    let t = Tokens::get(ui.ctx());
     let full = ui.max_rect();
-    let film_h = if app.ui.filmstrip { t.film_h } else { 0.0 };
+    let film_h = if app.ui.filmstrip { crate::state::film_height(app.ui.film_height, full.height()) } else { 0.0 };
     let canvas = Rect::from_min_max(full.min, pos2(full.right(), full.bottom() - film_h));
     app.canvas_rect = Some(canvas);
     if app.ui.filmstrip {
-        super::detail::filmstrip(app, ui, Rect::from_min_max(pos2(full.left(), canvas.bottom()), full.max));
+        super::detail::filmstrip(app, ui, Rect::from_min_max(pos2(full.left(), canvas.bottom()), full.max), full.height());
     }
     canvas
 }
@@ -209,10 +244,37 @@ fn request_tile_renders(app: &mut LightcraftApp, id: PhotoId, slot: Slot, want: 
 }
 
 /// Ask for the thumbnail a tile shows until its render is there.
-fn request_thumb(app: &mut LightcraftApp, id: PhotoId) {
+pub(crate) fn request_thumb(app: &mut LightcraftApp, id: PhotoId) {
+    app.renderer.thumb_asked(id);
+    let Some(photo) = app.session.catalog.photo(id).cloned() else { return };
+    let bucket = lightcraft_engine::media::thumb_bucket(256);
+    // (a thumbnail already failed at this size is not asked again: asking would replace the filmstrip's failure with the same one)
+    if app.renderer.thumb_failed_as_is(&photo, bucket) {
+        return;
+    }
+    // A thumbnail already shown, or one on its way at another size (the filmstrip's, 512 px on a 2x
+    // display), is a stand-in good enough for the tile until its render is there. Asking for 256 px
+    // regardless replaced the filmstrip's request, which asked again once the 256 px one arrived,
+    // so both sizes were rendered every frame.
+    let shown = app.renderer.thumb(id).is_some();
+    if app.renderer.thumb_current(&photo, bucket, 30) || app.renderer.thumb_pending_other_bucket(&photo, bucket, if shown { 0 } else { 30 }) {
+        return;
+    }
     if let Some(job) = app.session.thumb_job(id, 256) {
+        // recorded as the grid records its own, so a failure here is held for this size like the grid's
+        app.renderer.remember_thumb(&photo, bucket, job.key, false, 30);
         app.renderer.request(Slot::Thumb(id), job, 30);
     }
+}
+
+/// Survey always fits; interactive panes use the mode after this frame's zoom gesture.
+fn tile_texture_zoom(app: &mut LightcraftApp, slot: Slot, zoom: Zoom) -> Zoom {
+    let zoom = if matches!(app.ui.view, ViewMode::Compare | ViewMode::Reference) { app.ui.zoom } else { zoom };
+    app.renderer.set_texture_zoom(slot, zoom);
+    if let Slot::Compare(i) = slot {
+        app.renderer.set_texture_zoom(Slot::CompareRegion(i), zoom);
+    }
+    zoom
 }
 
 /// The photo's frame as shown: cropped, rotated and lens-corrected.
@@ -222,8 +284,32 @@ fn frame_of(photo: &lightcraft_catalog::Photo) -> lightcraft_pipeline::geometry:
         photo.height.max(1) as usize,
         &photo.develop,
         true,
-        photo.embedded_lens.as_ref(),
+        photo.embedded_lens.as_deref(),
     )
+}
+
+/// Pinch, scroll or drag a Compare or Reference pane's photo (`img`, in `area`). While that moves the view, and for
+/// [`crate::region::HOLD_SECS`] after, no new windows are asked for ([`request_window`]). Returns whether a pinch or
+/// scroll moved the photo in this frame; a drag shows in the next.
+fn navigate_tile(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, area: Rect, img: Rect, aspect: f32, native: [usize; 2]) -> bool {
+    let now = ui.input(|i| i.time);
+    let gesture = super::detail::navigate_gesture(app, ui, resp, area, img, native);
+    let mut moved = gesture;
+    if !gesture && resp.dragged() {
+        super::detail::pan_image(app, area, img, resp.drag_delta());
+        // Motion is what is drawn: the pan itself also changes by a rounding error under a button held still, and
+        // from past the photo's edge to the edge the photo is already drawn at.
+        let next = super::detail::fit_rect(area, aspect, app.ui.zoom, native, ui.ctx().pixels_per_point(), app.ui.pan);
+        moved = next.min.distance(img.min) > 0.01;
+    }
+    if moved {
+        app.compare_hold_until = now + crate::region::HOLD_SECS;
+    }
+    // Asked on every held frame: the motion's own frames repaint at once, which drops a later wake.
+    if app.compare_hold_until > now {
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(crate::region::HOLD_SECS));
+    }
+    gesture
 }
 
 /// Draw one photo fitted into `area` (rendered at its display size into `slot`), with its caption
@@ -236,11 +322,18 @@ fn photo_tile(
     area: Rect,
     label: &str,
     zoom: Zoom,
-) -> (Rect, Rect, egui::Response) {
+) -> (Rect, Rect, super::detail::host::HostOutput) {
     let t = Tokens::get(ui.ctx());
     let ppp = ui.ctx().pixels_per_point();
-    let resp = ui.interact(area, egui::Id::unique(("cull-tile", slot_index(slot), id.0)), Sense::click_and_drag());
-    crate::widgets::announce(&resp, app.session.catalog.photo(id).map(|p| p.file_name.clone()).unwrap_or_default());
+    // The pane is a control over a painted photo: it clicks (select, double-click zoom), drags (pan) and takes the
+    // menu. It is a Tab stop, as it was: a context menu opened from a target the keyboard cannot reach would not hand
+    // its Escape back to the menu.
+    let resp = super::detail::host::target(
+        ui,
+        ("cull-tile", slot_index(slot), id.0),
+        area,
+        super::detail::host::Target::new(app.session.catalog.photo(id).map(|p| p.file_name.clone()).unwrap_or_default()).drag(),
+    );
     let Some(photo) = app.session.catalog.photo(id).cloned() else { return (area, area, resp) };
     let caption_h = 26.0;
     let img_area = Rect::from_min_max(area.min, pos2(area.right(), area.bottom() - caption_h));
@@ -248,16 +341,10 @@ fn photo_tile(
     let aspect = frame.aspect() as f32;
     let native = super::detail::output_px(&frame);
     let mut img = super::detail::fit_rect(img_area, aspect, zoom, native, ppp, app.ui.pan);
-    if matches!(app.ui.view, ViewMode::Compare | ViewMode::Reference) {
-        if super::detail::navigate_gesture(app, ui, &resp, img_area, img, native) {
-            img = super::detail::fit_rect(img_area, aspect, app.ui.zoom, native, ppp, app.ui.pan);
-            // a pinch changes the zoom every frame: no new windows until it is quiet
-            app.compare_hold_until = ui.input(|i| i.time) + crate::region::HOLD_SECS;
-            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(crate::region::HOLD_SECS));
-        } else if resp.dragged() {
-            super::detail::pan_image(app, img_area, img, resp.drag_delta());
-        }
+    if matches!(app.ui.view, ViewMode::Compare | ViewMode::Reference) && navigate_tile(app, ui, &resp, img_area, img, aspect, native) {
+        img = super::detail::fit_rect(img_area, aspect, app.ui.zoom, native, ppp, app.ui.pan);
     }
+    let zoom = tile_texture_zoom(app, slot, zoom);
     let texture_side = super::detail::texture_side(ui.ctx());
     let want =
         (img.width().max(img.height()).min(img_area.width().max(img_area.height()) * 4.0) * ppp).min(2560.0_f32.min(texture_side as f32)) as usize;
@@ -315,8 +402,10 @@ fn photo_tile(
         p.rect_filled(img.intersect(img_area), 0.0, t.skeleton);
     }
     if photo.flag == Flag::Reject {
-        p.rect_filled(display, 0.0, Color32::from_black_alpha(110));
+        p.rect_filled(display, 0.0, t.shade(110));
     }
+    let grid = app.ui.view == ViewMode::Survey && app.ui.composition_grid;
+    super::detail::composition_grid(&p, &t, grid.then_some(display));
     if app.ui.settings.focus_point {
         super::detail::draw_focus_point(&p, display, &photo, &format!("compare:focusPoint:{}", id.0));
     }
@@ -339,11 +428,8 @@ fn photo_tile(
         let now = ui.input(|i| i.time);
         // (the wait belongs to the photo in the pane: one moved in starts its own)
         let rendering = ui.ctx().data_mut(|d| {
-            let (photo, wait) = d.get_temp_mut_or(egui::Id::unique(("compare-rendering", i)), (id, None));
-            if *photo != id {
-                (*photo, *wait) = (id, None);
-            }
-            super::detail::rendering_overdue(wait, keys, coming, now)
+            let state = d.get_temp_mut_or(egui::Id::unique(("compare-rendering", i)), (id, None));
+            super::detail::rendering_overdue_for(state, id, keys, coming, now, super::detail::RENDERING_AFTER_SECS)
         });
         let failed = (!rendering && mine(slot).is_none() && (!r.is_pending(slot) || r.retrying(slot))).then(|| r.failure_of(slot, id)).flatten();
         let over = display.intersect(img_area);
@@ -361,12 +447,13 @@ fn photo_tile(
     let pt = ui.painter();
     let mut x = cap.left() + 4.0;
     if !label.is_empty() {
-        let g = pt.layout_no_wrap(crate::i18n::tr(label).to_string(), t.semibold(12.0), if active { t.text } else { t.text_label });
+        let g =
+            pt.layout_no_wrap(crate::i18n::tr(label).to_string(), Tokens::role(ui, TypeRole::BodyStrong), if active { t.text } else { t.text_label });
         pt.galley(pos2(x, cap.center().y - g.size().y / 2.0), g.clone(), t.text);
         x += g.size().x + 10.0;
     }
     let name = photo.copy_name.as_ref().map(|c| format!("{} ({c})", photo.file_name)).unwrap_or(photo.file_name.clone());
-    let g = pt.layout_no_wrap(name, t.font(11.5), t.text_dim);
+    let g = pt.layout_no_wrap(name, Tokens::role(ui, TypeRole::Label), t.text_dim);
     let name_w = g.size().x;
     if x + name_w + 110.0 < cap.right() {
         pt.galley(pos2(x, cap.center().y - g.size().y / 2.0), g, t.text_dim);
@@ -429,7 +516,7 @@ struct TileView {
 /// texture can be drawn where it belongs. `None`: no window is wanted (or possible): the pane shows
 /// its whole-frame render alone, as before windows.
 ///
-/// While a pinch or scroll runs, and while the photo is being edited (a slider drag in Reference
+/// While a pinch, scroll or drag moves the view, and while the photo is being edited (a slider drag in Reference
 /// view), the window there is stays: a new one per frame would render the photo's own pixels each
 /// time. It is drawn magnified or with the old value until the gesture is quiet.
 fn request_window(app: &mut LightcraftApp, v: &TileView) -> Option<crate::region::RegionView> {
@@ -525,46 +612,114 @@ fn slot_index(s: Slot) -> u8 {
     }
 }
 
-pub fn show_compare(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+/// The photo whose rating, flag and color label the menu of photo `id` shows and sets: in Compare and Survey `id`
+/// itself (a tile or its filmstrip thumbnail) when it is selected, as the keys judge the active photo; elsewhere the
+/// active photo.
+pub fn menu_photo(app: &LightcraftApp, id: PhotoId) -> Option<PhotoId> {
+    if culling(app) && app.session.selection.contains(id) { Some(id) } else { app.session.active() }
+}
+
+/// Before a rating, flag or color label row of photo `id`'s menu runs in Compare or Survey, make `id` the active
+/// photo when it is selected, so the row judges the photo that was right-clicked and Auto Advance moves on from it.
+/// The selection stays and goes through `library.select`, as a click does (the active mask and spot of the old photo
+/// are dropped). Only a chosen row does this: opening the menu and closing it changes nothing.
+///
+/// Returns whether the row may run: `false` when `id` could not be made active (the refusal is shown), so the row never
+/// judges the photo that was active before. Only ids still in the library are kept: `library.select` refuses the whole
+/// call for one that is gone (a selection can still hold the photos of an import that was undone).
+pub fn activate_for_menu(app: &mut LightcraftApp, ctx: &egui::Context, id: PhotoId) -> bool {
+    if !culling(app) || app.session.active() == Some(id) || !app.session.selection.contains(id) {
+        return true;
+    }
+    let ids: Vec<u64> = app.session.selection.ids.iter().filter(|p| app.session.catalog.photo(**p).is_some()).map(|p| p.0).collect();
+    if let Err(e) = app.run("library.select", json!({"ids": ids, "active": id.0})) {
+        app.toast_error(ctx, e);
+        return false;
+    }
+    app.session.active() == Some(id)
+}
+
+/// Keep automation on the actual SDK response; measuring a popup must not publish hits or act.
+fn compare_action(ui: &mut egui::Ui, id: &'static str, label: &'static str) -> bool {
+    let shown = MenuItem::new(crate::i18n::tr(label).to_owned()).id_salt(id).enabled(ui.is_enabled()).show(ui);
+    if ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx()) {
+        return false;
+    }
+    crate::widgets::register_response(id, shown.response.rect, &shown.response);
+    // Running a row closes the SDK menu, by pointer or by key.
+    shown.ran
+}
+
+/// Compare, Survey or Reference, whichever the view is, and then the thumbnail trim the grid and the
+/// loupe make for themselves: scrolling the filmstrip through a large library would otherwise keep
+/// every thumbnail and every failure it passed until the view changed. What the view shows asked for
+/// its thumbnail in this frame (the filmstrip's cells through `grid::request_thumb`, the tiles
+/// through `request_tile_renders`), and the trim keeps that (see `Renderer::evict_thumbs`).
+pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    match app.ui.view {
+        ViewMode::Survey => show_survey(app, ui),
+        ViewMode::Reference => show_reference(app, ui),
+        _ => show_compare(app, ui),
+    }
+    app.renderer.evict_thumbs(&Default::default());
+}
+
+fn show_compare(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let canvas = area_and_filmstrip(app, ui);
     let Some((sel, cand)) = compare_pair(app) else {
         super::empty_message(ui, canvas, "Nothing to compare", "Select two photos, then choose View → Compare (Shift+C)");
         return;
     };
     let area = canvas.shrink(18.0);
-    let half = (area.width() - 16.0) / 2.0;
-    let panes = [
-        (sel, Rect::from_min_size(area.min, vec2(half, area.height())), "Select", 0u8),
-        (cand, Rect::from_min_size(pos2(area.right() - half, area.top()), vec2(half, area.height())), "Candidate", 1u8),
-    ];
+    let (first, second, divider) = if app.ui.compare_top_bottom {
+        let gap = vec2(0.0, 8.0);
+        (
+            Rect::from_min_max(area.min, area.right_center() - gap),
+            Rect::from_min_max(area.left_center() + gap, area.max),
+            [area.left_center(), area.right_center()],
+        )
+    } else {
+        let gap = vec2(8.0, 0.0);
+        (
+            Rect::from_min_max(area.min, area.center_bottom() - gap),
+            Rect::from_min_max(area.center_top() + gap, area.max),
+            [area.center_top(), area.center_bottom()],
+        )
+    };
+    let panes = [(sel, first, "Select", 0u8), (cand, second, "Candidate", 1u8)];
     let zoom = app.ui.zoom;
     for (id, r, label, i) in panes {
         let (img, _, resp) = photo_tile(app, ui, id, Slot::Compare(i), r, label, zoom);
         if i == 1 {
             app.image_rect = Some(img);
         }
-        if resp.clicked() {
-            select_pair(app, sel, cand, id);
+        if resp.clicked()
+            && let Err(error) = select_pair(app, sel, cand, id, false)
+        {
+            app.toast(ui.ctx(), error);
         }
         if resp.double_clicked() {
             app.ui.zoom = if app.ui.zoom == Zoom::Fit { Zoom::Percent(100.0) } else { Zoom::Fit };
         }
-        crate::widgets::context_menu(&resp, |ui| {
-            if ui.button(crate::i18n::tr("Swap")).clicked() {
+        super::detail::host::context_menu(ui, &resp, crate::i18n::tr("Compare"), |ui| {
+            if compare_action(ui, "compare:swap", "Swap") {
                 let _ = swap(app);
             }
-            if ui.button(crate::i18n::tr("Make Candidate the Select")).clicked() {
+            if compare_action(ui, "compare:makeSelect", "Make Candidate the Select") {
                 let _ = make_select(app);
             }
-            ui.separator();
+            let label = if app.ui.compare_top_bottom { "Compare Side by Side" } else { "Compare Top and Bottom" };
+            if compare_action(ui, "compare:topBottom", label) {
+                let _ = app.run("compare.topBottom", json!({}));
+            }
+            craft::ui::display::Divider::horizontal().show(ui);
             super::grid::context_menu(app, ui, id);
         });
     }
-    let mid = area.center().x;
-    ui.painter().line_segment([pos2(mid, area.top()), pos2(mid, area.bottom())], Stroke::new(1.0, Tokens::get(ui.ctx()).divider));
+    ui.painter().line_segment(divider, Stroke::new(1.0, Tokens::get(ui.ctx()).divider));
 }
 
-pub fn show_survey(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+fn show_survey(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     let canvas = area_and_filmstrip(app, ui);
     let photos = survey_photos(app);
@@ -606,15 +761,19 @@ pub fn show_survey(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         // the tile has lost its hover to the × (tied to `hovered()`, it vanished before a click landed)
         if resp.contains_pointer() && photos.len() > 1 {
             let xr = Rect::from_min_size(pos2(img.right() - 26.0, img.top() + 6.0), vec2(20.0, 20.0));
-            let xresp = ui.interact(xr, egui::Id::unique(("survey-x", id.0)), Sense::click()).on_hover_text(crate::i18n::tr("Remove from survey"));
-            crate::widgets::announce(&xresp, crate::i18n::tr("Remove from survey"));
-            ui.painter().circle_filled(xr.center(), 10.0, Color32::from_black_alpha(if xresp.hovered() { 230 } else { 160 }));
-            paint(ui.painter(), xr.shrink(4.0), Icon::Close, t.text);
+            let xresp = super::detail::host::target(
+                ui,
+                ("survey-x", id.0),
+                xr,
+                super::detail::host::Target::new(crate::i18n::tr("Remove from survey")).tooltip(crate::i18n::tr("Remove from survey")),
+            );
+            ui.painter().circle_filled(xr.center(), 10.0, t.shade(if xresp.hovered() { 230 } else { 160 }));
+            paint(ui.painter(), xr.shrink(4.0), Icon::Close, t.photo_text);
             if xresp.clicked() {
                 let _ = app.run("library.select", json!({"ids": [id.0], "mode": "toggle"}));
             }
         }
-        crate::widgets::context_menu(&resp, |ui| super::grid::context_menu(app, ui, *id));
+        super::detail::host::context_menu(ui, &resp, crate::i18n::tr("Photo"), |ui| super::grid::context_menu(app, ui, *id));
     }
     let n = photos.len();
     let msg = if app.session.selection.ids.len() > SURVEY_MAX {
@@ -623,17 +782,17 @@ pub fn show_survey(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         String::new()
     };
     if !msg.is_empty() {
-        ui.painter().text(pos2(canvas.right() - 16.0, canvas.top() + 10.0), Align2::RIGHT_TOP, msg, t.font(12.0), t.text_dim);
+        ui.painter().text(pos2(canvas.right() - 16.0, canvas.top() + 10.0), Align2::RIGHT_TOP, msg, Tokens::role(ui, TypeRole::Label), t.text_dim);
     }
 }
 
 /// Reference view: the reference photo (left, fixed) beside the active photo (right) — the one
 /// the Edit panel works on, so a look can be matched by eye.
-pub fn show_reference(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+fn show_reference(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let canvas = area_and_filmstrip(app, ui);
     let reference = app.ui.reference.map(PhotoId).filter(|r| live(app, *r));
     let (Some(r), Some(active)) = (reference, app.session.active()) else {
-        super::empty_message(ui, canvas, "No reference photo", "Right-click a photo ▸ Set as Reference Photo, then View → Reference View (Shift+R)");
+        super::empty_message(ui, canvas, "No reference photo", "Right-click a photo → Set as Reference Photo, then View → Reference View (Shift+R)");
         return;
     };
     let area = canvas.shrink(18.0);
@@ -644,8 +803,8 @@ pub fn show_reference(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let (_, _, lresp) = photo_tile(app, ui, r, Slot::Compare(0), left, "Reference", zoom);
     let (img, _, _) = photo_tile(app, ui, active, Slot::Compare(1), right, "Active", zoom);
     app.image_rect = Some(img);
-    crate::widgets::context_menu(&lresp, |ui| {
-        if ui.button(crate::i18n::tr("Clear Reference")).clicked() {
+    super::detail::host::context_menu(ui, &lresp, crate::i18n::tr("Reference"), |ui| {
+        if compare_action(ui, "compare:clearReference", "Clear Reference") {
             app.ui.reference = None;
             app.ui.view = ViewMode::Detail;
         }

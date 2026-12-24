@@ -3,11 +3,15 @@
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, bool_or, cmd, str_param};
-use crate::sync::{SyncChoice, scan, synchronize};
+use crate::sync::{SyncChoice, SyncMode, scan_mode, synchronize};
 use crate::{Result, Session};
 
 fn path(p: &Value, c: &str) -> Result<String> {
     str_param(p, "path").filter(|d| !d.trim().is_empty()).map(str::to_string).ok_or_else(|| bad(c, "missing `path`"))
+}
+
+fn mode(p: &Value, c: &str) -> Result<Option<SyncMode>> {
+    p.get("mode").map(|v| serde_json::from_value(v.clone()).map_err(|_| bad(c, "mode must be fast or full"))).transpose()
 }
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -17,12 +21,12 @@ pub fn specs() -> Vec<CommandSpec> {
             "Scan Folder for Changes",
             [],
             None,
-            "{path, disk?: bool (a whole disk or share, or a folder holding disks)} — compare a folder of the library (and the folders inside it) with the disk; changes nothing → {path, new: [{path, name, format, …}] files the library doesn't have, duplicates: files whose content it already has, unreadable: [{path, error}], missing: [{id, path}] photos whose file is gone, moved: [{id, from, to}] photos whose file is elsewhere in the folder (same content), metadata: [{id, path}] photos whose XMP sidecar was saved after they came in or were last edited here and says something the library doesn't}",
+            "{path, mode?: full (default, including size and sidecar checks) | fast (check known paths by name, still probe new files), disk?: bool (a whole disk or share, or a folder holding disks)} — compare a folder of the library (and the folders inside it) with the disk; changes nothing → {path, mode, sidecars: originals with a listed sidecar in fast mode (contents unchecked), new: [{path, name, format, …}] files the library doesn't have, duplicates: files whose content it already has, unreadable: [{path, error}], changed: [{id, path}] originals with a different byte length at the same path (photo.reload reads them again), missing: [{id, path}] photos whose file is gone, moved: [{id, from, to}] photos whose file is elsewhere in the folder (same content), metadata: [{id, path}] photos whose XMP sidecar was saved after they came in or were last edited here and says something the library doesn't}. Changed originals are reported by folder.scanChanges; use photo.reload to update them. Folder scans skip the library's managed folders.",
             always,
             |s, p| {
                 const C: &str = "folder.scanChanges";
                 let path = path(p, C)?;
-                let changes = scan(s, &path, bool_or(p, "disk", false)).map_err(|e| bad(C, e.to_string()))?;
+                let changes = scan_mode(s, &path, bool_or(p, "disk", false), mode(p, C)?.unwrap_or_default()).map_err(|e| bad(C, e.to_string()))?;
                 let v = serde_json::to_value(&changes).unwrap_or_default();
                 s.folder_changes = Some(changes);
                 Ok(v)
@@ -33,7 +37,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Synchronize Folder",
             [],
             None,
-            "{path, disk?: bool, scanned?: bool, importNew?: true, relinkMoved?: true, removeMissing?: false, readMetadata?: false} — bring a folder of the library up to date with the disk (see folder.scanChanges): import its new files in place, relink photos whose file was renamed or moved within it, move photos whose file is gone to Recently Deleted, read XMP sidecars saved by other apps (the sidecar wins); acts on the last folder.scanChanges of the folder while it is current (the folder's photos unchanged), else scans again — or, with `scanned: true`, refuses; one undo step, no file is touched → {imported, relinked, removed, read, failed: [[path, error]]}",
+            "{path, mode?: full | fast, disk?: bool, scanned?: bool, importNew?: true, relinkMoved?: true, removeMissing?: false, readMetadata?: false} — bring a folder of the library up to date with the disk (see folder.scanChanges): import its new files in place, relink photos whose file was renamed or moved within it, move photos whose file is gone to Recently Deleted, read XMP sidecars saved by other apps (the sidecar wins); readMetadata requires full mode. Uses the last folder.scanChanges of the folder in the requested mode (default full, or the reviewed mode with scanned: true) while it is current (the folder's photos unchanged), else scans again — or, with `scanned: true`, refuses; one undo step, no file is touched → {imported, relinked, removed, read, failed: [[path, error]]}. Changed originals are reported by folder.scanChanges; use photo.reload to update them. Folder scans skip the library's managed folders.",
             always,
             sync
         ),
@@ -50,11 +54,13 @@ fn sync(s: &mut Session, p: &Value) -> Result<Value> {
         remove_missing: bool_or(p, "removeMissing", d.remove_missing),
         read_metadata: bool_or(p, "readMetadata", d.read_metadata),
     };
-    let changes = match s.take_folder_changes(&path) {
+    let scanned = bool_or(p, "scanned", false);
+    let requested = mode(p, C)?.or_else(|| (!scanned).then_some(SyncMode::Full));
+    let changes = match s.take_folder_changes(&path).filter(|c| requested.is_none_or(|m| m == c.mode)) {
         Some(c) => c,
         // the person agreed to what a scan showed: never act on something else
-        None if bool_or(p, "scanned", false) => return Err(bad(C, format!("{path} changed since it was scanned: scan again"))),
-        None => scan(s, &path, bool_or(p, "disk", false)).map_err(|e| bad(C, e.to_string()))?,
+        None if scanned => return Err(bad(C, format!("{path} or the scan mode changed since it was scanned: scan again"))),
+        None => scan_mode(s, &path, bool_or(p, "disk", false), requested.unwrap_or_default()).map_err(|e| bad(C, e.to_string()))?,
     };
     let r = synchronize(s, changes, choice)?;
     Ok(json!({"imported": r.imported, "relinked": r.relinked, "removed": r.removed, "read": r.read, "failed": r.failed}))

@@ -26,6 +26,31 @@ fn window(s: &DevelopSettings, win: PixelWindow) -> Rgba8 {
     render(&scene(), &SourceInfo::default(), s, &req).image
 }
 
+#[test]
+fn deep_only_window_keeps_samples_and_omits_the_preview() {
+    let src = Rgb32f::from_fn(32, 24, |x, y| [x as f32 / 32.0, y as f32 / 24.0, 0.3]);
+    let info = SourceInfo::default();
+    let s = DevelopSettings::default();
+    let window = Some(PixelWindow { x: 3, y: 5, w: 19, h: 11 });
+    for depth in [OutputDepth::U16, OutputDepth::F32Linear, OutputDepth::F32Hdr, OutputDepth::U8] {
+        let req = RenderRequest { depth, window, ..RenderRequest::fit(32, 24) };
+        let preview = render(&src, &info, &s, &req);
+        let export = render(&src, &info, &s, &RenderRequest { omit_deep_preview: true, ..req });
+        assert_eq!(export.deep, preview.deep, "{depth:?}");
+        assert_eq!((preview.image.width, preview.image.height, preview.histogram.total), (19, 11, 19 * 11), "{depth:?}");
+        if matches!(depth, OutputDepth::U16 | OutputDepth::F32Linear) {
+            assert!(export.deep.is_some(), "{depth:?}");
+            assert_eq!((export.image.width, export.image.height), (0, 0), "{depth:?}");
+            assert!(export.image.is_empty(), "{depth:?}");
+            assert_eq!(export.histogram.total, 0, "{depth:?}");
+            assert!(export.histogram.luma.is_empty(), "{depth:?}");
+        } else {
+            assert_eq!(export.image, preview.image, "{depth:?}");
+            assert_eq!(export.histogram, preview.histogram, "{depth:?}");
+        }
+    }
+}
+
 /// Largest per-channel difference and mean absolute difference between `win` (rendered for
 /// `at`, kept `HALO` px in from its edges) and the same pixels of `full`.
 fn compare(full: &Rgba8, win: &Rgba8, at: PixelWindow) -> (u8, f64) {
@@ -131,6 +156,28 @@ fn spatial_adjustments_agree_inside_the_halo() {
         controls::set(&mut s, id, v);
         check(id, &s, MID, 6, 0.8);
     }
+}
+
+// Given process V18's Highlights (relative to the frame's tonal range), a window takes the range of the whole frame,
+// not of its own pixels: a window over the bright or the dark part renders as the full render does there
+#[test]
+fn highlights_take_the_frames_range_not_the_windows() {
+    let mut s = DevelopSettings::default();
+    assert!(s.process.process() >= lightcraft_develop::Process::V18);
+    controls::set(&mut s, "light.highlights", -100.0);
+    for (x, y) in [(0, 0), (W - 400, H - 300), (300, 180)] {
+        check("highlights", &s, PixelWindow { x, y, w: 400, h: 300 }, 6, 0.8);
+    }
+}
+
+// Given process V18's Highlights, a thumbnail and a large render measure the same frame range
+#[test]
+fn highlights_range_is_the_same_for_small_and_large_renders() {
+    let mut s = DevelopSettings::default();
+    controls::set(&mut s, "light.highlights", -60.0);
+    let range = |w: usize, h: usize| crate::plan(&scene(), &SourceInfo::default(), &s, &RenderRequest::fit(w, h)).hs_range.expect("range");
+    let (small, large) = (range(160, 120), range(W, H));
+    assert!((small.lo - large.lo).abs() < 1e-4 && (small.hi - large.hi).abs() < 1e-4, "{small:?} {large:?}");
 }
 
 // Given a huge virtual frame (48000 px: an 800 % zoom), only the window is rendered
@@ -376,6 +423,90 @@ fn a_spot_overlapping_the_window_edge_matches_the_whole_render() {
     check_whole("edge", &s, PixelWindow { x: 300, y: 200, w: 240, h: 240 }, 1, 0.1);
 }
 
+// Given a saved spot without a source at the photo's edge, a window reaching that edge shows what the whole render
+// does: such spots keep the source they always had (new sources are picked differently, near edges)
+#[test]
+fn an_auto_source_spot_at_the_edge_matches_the_whole_render() {
+    use lightcraft_develop::SpotMode;
+    for mode in [SpotMode::Remove, SpotMode::Heal] {
+        let s = with_spot(mode, (0.99, 0.5), None);
+        check_whole(&format!("{mode:?}"), &s, PixelWindow { x: 700, y: 200, w: 260, h: 240 }, 1, 0.1);
+    }
+}
+
+/// Given a spot whose reads span exactly the 8192 px a window may grow to, a window over it is grown
+/// to hold them, not refused and read at its own edge, on the processes before V14 and V14's whole
+/// pixels alike (a 2×2 window then read the dark half for the bright source: 89 instead of 243).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_spot_reading_exactly_the_span_limit_matches_the_whole_render() {
+    use lightcraft_develop::{Process, Spot, SpotMode};
+    use lightcraft_geom::Point;
+    let (w, h) = (10_000, 16);
+    let src = Rgb32f::from_fn(w, h, |x, _| if x < 5000 { [0.1; 3] } else { [0.9; 3] });
+    let req = RenderRequest::fit(w, h);
+    // the target box is [998, 1002), its source [9186, 9190): 8192 px between them
+    let spot = Spot {
+        mode: SpotMode::Clone,
+        points: vec![Point::new(0.1, 0.5)],
+        size: 0.0001,
+        feather: 0.0,
+        opacity: 100.0,
+        source_offset: Some(Point::new(0.8188, 0.0)),
+    };
+    let win = PixelWindow { x: 999, y: 7, w: 2, h: 2 };
+    for p in [Process::V1, Process::V8, Process::V13, Process::V14] {
+        let s = DevelopSettings { process: p.version(), spots: vec![spot.clone()], ..Default::default() };
+        let f = render(&src, &SourceInfo::default(), &s, &req).image;
+        let part = render(&src, &SourceInfo::default(), &s, &RenderRequest { window: Some(win), ..req }).image;
+        for (x, y) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            let (a, b) = (f.get(win.x + x, win.y + y), part.get(x, y));
+            assert_eq!(a, b, "{p:?} at ({x}, {y})");
+            assert!(a[0] > 200, "{p:?}: the bright source, {a:?}");
+        }
+    }
+}
+
+/// Saved V8, 9 (no process; it renders as V8), V10, 11 and 12 (no process; they render as V10) and V13 edits keep their Heal, Remove and Clone
+/// spots exactly as main rendered them before V14 (sources read between pixels, the averaged heal);
+/// V14 renders them differently. The pixels are those main rendered at the time, inside each spot.
+#[test]
+fn saved_spots_before_v14_render_as_they_did() {
+    use lightcraft_develop::{Process, ProcessVersion, Spot, SpotMode};
+    use lightcraft_geom::Point;
+    let src = lightcraft_scenes::demo_library()[0].render(480, 320);
+    let spot = |mode, at: (f64, f64), off: Option<(f64, f64)>| Spot {
+        mode,
+        points: vec![Point::new(at.0, at.1)],
+        size: 0.03,
+        feather: 40.0,
+        opacity: 100.0,
+        source_offset: off.map(|o| Point::new(o.0, o.1)),
+    };
+    // sources between pixels, and one chosen automatically
+    let spots = vec![
+        spot(SpotMode::Heal, (0.30, 0.40), Some((0.1307, 0.0213))),
+        spot(SpotMode::Remove, (0.62, 0.58), None),
+        spot(SpotMode::Clone, (0.45, 0.72), Some((-0.0771, -0.0334))),
+    ];
+    let at = [(144, 128), (150, 133), (298, 186), (291, 180), (216, 230), (222, 226)];
+    let main: [[u8; 3]; 6] = [[93, 98, 107], [196, 176, 167], [57, 51, 46], [62, 55, 46], [20, 31, 31], [20, 31, 31]];
+    let pixels = |p: ProcessVersion| -> Vec<[u8; 3]> {
+        let s = DevelopSettings { process: p, spots: spots.clone(), ..Default::default() };
+        let img = render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(480, 320)).image;
+        at.iter()
+            .map(|&(x, y)| {
+                let q = img.get(x, y);
+                [q[0], q[1], q[2]]
+            })
+            .collect()
+    };
+    for p in [Process::V8.version(), ProcessVersion(9), Process::V10.version(), ProcessVersion(11), ProcessVersion(12), Process::V13.version()] {
+        assert_eq!(pixels(p), main, "saved {p:?}");
+    }
+    assert_ne!(pixels(Process::V14.version()), main, "V14's heal");
+}
+
 // Given a spot with an automatic source, two windows over the same spot choose the same source
 #[test]
 fn an_automatic_spot_source_does_not_depend_on_the_window() {
@@ -546,11 +677,11 @@ fn check_overlay(name: &str, s: &DevelopSettings, overlay: crate::Overlay, win: 
     assert!(max <= max_ok && mean <= mean_ok, "{name}: max {max} (≤ {max_ok}), mean {mean:.3} (≤ {mean_ok})");
 }
 
-// Given a diagnostic overlay (Visualize Spots, a Point Color range, Visualize HDR), a window shows
-// the same pixels as the whole-frame render, so the loupe can draw them as a zoom window
+// A diagnostic overlay shows the same pixels in a loupe window as in the whole-frame render.
 #[test]
 fn diagnostic_overlays_in_a_window_match_the_full_render() {
     use crate::Overlay;
+    use lightcraft_develop::Process;
     let mut spots = DevelopSettings::default();
     spots.detail.sharpen_amount = 60.0;
     // a binary threshold: a pixel at the threshold may flip on a one-level difference underneath
@@ -561,6 +692,15 @@ fn diagnostic_overlays_in_a_window_match_the_full_render() {
     let mut pc = DevelopSettings::default();
     pc.point_colors.push(lightcraft_develop::PointColor { lum: 0.6, chroma: 0.08, hue: 60.0, hue_shift: 40.0, ..Default::default() });
     check_overlay("point colour range", &pc, Overlay::PointColorRange(0), MID, 1, 0.1);
+    for process in [Process::V17, Process::LATEST] {
+        let mut mixer = DevelopSettings { process: process.version(), ..Default::default() };
+        mixer.mixer.orange.hue = 40.0;
+        mixer.mixer.green.sat = 40.0;
+        for sat in [false, true] {
+            let name = format!("colour mixer band range ({process:?}, sat {sat})");
+            check_overlay(&name, &mixer, Overlay::MixerBand { band: 1, sat }, MID, 1, 0.1);
+        }
+    }
     let mut hdr = DevelopSettings::default();
     hdr.hdr.enabled = true;
     hdr.hdr.max_ev = 3.0;

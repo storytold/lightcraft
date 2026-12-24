@@ -16,6 +16,7 @@
 
 use lightcraft_catalog::{Op, Photo, Source};
 use serde_json::json;
+use std::path::Path;
 
 use crate::{LibrarySource, Session, filter_chips};
 
@@ -260,6 +261,27 @@ fn following_a_folder_reads_both_spellings_the_same_way() {
     s.filter.library_folder = Some("/elsewhere/b".into());
     crate::cmd::browse::follow_folder(&mut s, "/a/b", "/a/c");
     assert_eq!(s.filter.library_folder.as_deref(), Some("/elsewhere/b"), "other folders are left alone");
+}
+
+#[test]
+fn a_folder_criterion_of_the_filter_follows_the_folder_when_it_moves() {
+    // the standalone `folder` criterion, not the library folder: the photos moved with it must keep matching
+    let mut s = Session::new();
+    s.filter.folder = Some("/a/b/sub".into());
+    crate::cmd::browse::follow_folder(&mut s, "/a/b", "/a/c");
+    same_folder(s.filter.folder.as_deref(), "/a/c/sub", "the folder criterion follows its folder");
+    s.filter.folder = Some("/a/b".into());
+    crate::cmd::browse::follow_folder(&mut s, "/a/b", "/a/c");
+    same_folder(s.filter.folder.as_deref(), "/a/c", "the moved folder itself is followed too");
+    // other folders are left alone, a sibling sharing only a name prefix among them
+    for other in ["/elsewhere/b", "/a/bc/sub"] {
+        let mut s = Session::new();
+        s.filter.folder = Some(other.into());
+        s.filter.library_folder = Some("/elsewhere/lib".into());
+        crate::cmd::browse::follow_folder(&mut s, "/a/b", "/a/c");
+        assert_eq!(s.filter.folder.as_deref(), Some(other), "{other} is left alone");
+        assert_eq!(s.filter.library_folder.as_deref(), Some("/elsewhere/lib"), "a library folder outside the move is left alone");
+    }
 }
 
 #[test]
@@ -666,6 +688,49 @@ fn a_name_taken_in_the_destination_refuses_the_move_and_overwrites_nothing() {
     assert_eq!(file_of(&s, a), dir.path("in/a.jpg"));
 }
 
+/// #4415: a library-wide move that clashes on thousands of names says so in a few words. Each
+/// name is listed once, the first five of them with a count of the rest, and a name two of the
+/// photos would both take is told apart from one already in the folder.
+#[test]
+fn a_move_that_clashes_on_many_names_lists_a_few_once() {
+    let dir = Scratch::new("move-many-clashes");
+    let mut s = Session::new();
+    let mut ids = Vec::new();
+    // Eight names already in the destination, and one name in three source folders.
+    std::fs::create_dir_all(dir.0.join("out")).unwrap();
+    std::fs::create_dir_all(dir.0.join("in")).unwrap();
+    for i in 0..8 {
+        ids.push(add_file(&mut s, &dir.path(&format!("in/taken{i}.jpg")), "A").0);
+        std::fs::write(dir.path(&format!("out/taken{i}.jpg")), "OTHER").unwrap();
+    }
+    for f in ["x", "y", "z"] {
+        std::fs::create_dir_all(dir.0.join(f)).unwrap();
+        ids.push(add_file(&mut s, &dir.path(&format!("{f}/same.jpg")), "S").0);
+    }
+    let free = add_file(&mut s, &dir.path("in/free.jpg"), "F");
+    ids.push(free.0);
+    let e = s.execute("photo.moveToFolder", &json!({"ids": ids, "folder": dir.path("out")})).unwrap_err().to_string();
+    // Five names in the whole message (after CodeRabbit's review), the four others counted.
+    assert!(e.contains("taken0.jpg, taken1.jpg, taken2.jpg, taken3.jpg, taken4.jpg already in"), "{e}");
+    assert!(e.contains("; 4 more names clash: nothing was moved"), "{e}");
+    assert!(!e.contains("taken5.jpg") && !e.contains("same.jpg"), "{e}");
+    assert_eq!(file_of(&s, free), dir.path("in/free.jpg"), "all or nothing");
+    // Only photos that share a name: no "already in".
+    let e = s.execute("photo.moveToFolder", &json!({"ids": &ids[8..11], "folder": dir.path("out")})).unwrap_err().to_string();
+    assert!(e.contains("same.jpg would be moved there by more than one photo: nothing was moved"), "{e}");
+    assert!(!e.contains("already in"), "{e}");
+    // One name in two cases, once already in the folder and twice among the photos: listed once.
+    for (f, name) in [("p", "A.jpg"), ("q", "a.jpg"), ("r", "a.jpg")] {
+        std::fs::create_dir_all(dir.0.join(f)).unwrap();
+        let id = add_file(&mut s, &dir.path(&format!("{f}/{name}")), f);
+        ids.push(id.0);
+    }
+    std::fs::write(dir.path("out/A.jpg"), "OTHER").unwrap();
+    let e = s.execute("photo.moveToFolder", &json!({"ids": &ids[ids.len() - 3..], "folder": dir.path("out")})).unwrap_err().to_string();
+    assert_eq!(e.to_lowercase().matches("a.jpg").count(), 1, "{e}");
+    assert!(e.contains("A.jpg already in") && !e.contains("more than one photo"), "{e}");
+}
+
 #[test]
 fn moving_to_a_missing_folder_or_a_missing_original_is_refused() {
     let dir = Scratch::new("move-missing");
@@ -700,6 +765,287 @@ fn a_destination_without_write_permission_reports_an_error_and_keeps_everything(
         assert!(s.execute("folder.create", &json!({"parent": dir.path("ro"), "name": "x"})).is_err());
     }
     std::fs::set_permissions(dir.0.join("ro"), std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn a_date_folder_inside_the_library_can_be_renamed_but_the_librarys_own_folders_cannot() {
+    let dir = Scratch::new("in-library");
+    let lib = dir.0.join("lib");
+    let mut s = Session::new();
+    s.open_library(&lib, false).unwrap();
+    let day = lib.join("Originals").join("2026-10-16");
+    std::fs::create_dir_all(&day).unwrap();
+    let photo = day.join("a.jpg");
+    std::fs::write(&photo, b"jpeg").unwrap();
+    add(&mut s, &photo.to_string_lossy());
+    let paths = |s: &Session| -> Vec<String> {
+        s.catalog
+            .photos()
+            .filter_map(|p| match &p.source {
+                Source::File { path } => Some(path.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let day = day.to_string_lossy().to_string();
+    let r = s.execute("folder.rename", &json!({"path": day, "name": "Beach"})).unwrap();
+    assert_eq!(r["relinked"], 1, "the photo inside is relinked");
+    assert!(lib.join("Originals/Beach").is_dir(), "the imported date folder is renamed");
+    assert!(!Path::new(&day).exists());
+    let moved = lib.join("Originals").join("Beach").join("a.jpg");
+    assert_eq!(paths(&s), [moved.to_string_lossy().to_string()], "the catalog follows the photo");
+    assert!(moved.is_file());
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(Path::new(&day).is_dir(), "undo names it back");
+    assert_eq!(paths(&s), [photo.to_string_lossy().to_string()], "and points the photo back, in one step");
+    assert!(photo.is_file());
+    for own in ["Originals", "thumbs"] {
+        std::fs::create_dir_all(lib.join(own)).unwrap();
+        let path = lib.join(own).to_string_lossy().to_string();
+        assert!(s.execute("folder.rename", &json!({"path": path, "name": "x"})).is_err(), "{own} stays put");
+    }
+    assert!(s.execute("folder.rename", &json!({"path": lib.to_string_lossy(), "name": "x"})).is_err(), "and so does the library");
+    let alias = lib.join("Originals").join("..").join("Originals").to_string_lossy().to_string();
+    assert!(s.execute("folder.rename", &json!({"path": alias, "name": "x"})).is_err(), "even named through '..'");
+    assert!(lib.join("Originals").is_dir());
+}
+
+/// A date folder inside the library named through a link to the library would move on disk while its photos,
+/// stored under the library's own path, kept pointing at the old folder: it is refused and nothing moves.
+#[cfg(unix)]
+#[test]
+fn a_folder_inside_the_library_named_through_a_link_is_refused_and_its_photos_keep_their_paths() {
+    let dir = Scratch::new("in-library-link");
+    let lib = dir.0.join("lib");
+    let mut s = Session::new();
+    s.open_library(&lib, false).unwrap();
+    let day = lib.join("Originals").join("2026-10-16");
+    std::fs::create_dir_all(&day).unwrap();
+    let photo = day.join("a.jpg").to_string_lossy().to_string();
+    std::fs::write(&photo, b"jpeg").unwrap();
+    add(&mut s, &photo);
+    std::os::unix::fs::symlink(&lib, dir.0.join("lib-link")).unwrap();
+    let linked = dir.0.join("lib-link").join("Originals").join("2026-10-16").to_string_lossy().to_string();
+    assert!(s.execute("folder.rename", &json!({"path": linked, "name": "Beach"})).is_err(), "a linked spelling is refused");
+    assert!(day.is_dir() && !lib.join("Originals/Beach").exists(), "nothing moved on disk");
+    let paths: Vec<_> = s
+        .catalog
+        .photos()
+        .filter_map(|p| match &p.source {
+            Source::File { path } => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(paths.iter().all(|p| Path::new(p).exists()), "every photo still points at a file: {paths:?}");
+}
+
+/// A date folder inside the library named with only letter case changed is the library's own spelling:
+/// it can be renamed and its photos are relinked under the library's path. On a case-sensitive volume
+/// the flipped path is not a folder, so the command is not reached; the spelling check itself is
+/// covered by `a_path_that_differs_only_in_letter_case_is_the_librarys_spelling`.
+#[test]
+fn a_date_folder_named_with_different_letter_case_can_be_renamed() {
+    let dir = Scratch::new("in-library-case");
+    let lib = dir.0.join("lib");
+    let mut s = Session::new();
+    s.open_library(&lib, false).unwrap();
+    let day = lib.join("Originals").join("2026-10-16");
+    std::fs::create_dir_all(&day).unwrap();
+    let photo = day.join("a.jpg");
+    std::fs::write(&photo, b"jpeg").unwrap();
+    add(&mut s, &photo.to_string_lossy());
+    let flipped = dir.0.join("LIB").join("Originals").join("2026-10-16");
+    if !flipped.is_dir() {
+        // case-sensitive volume: this path is not the library folder, so the #3016 refusal does not arise
+        assert!(!Path::new(&flipped).starts_with(&lib) || flipped == day);
+        return;
+    }
+    let r = s.execute("folder.rename", &json!({"path": flipped.to_string_lossy(), "name": "Beach"})).unwrap();
+    assert_eq!(r["relinked"], 1, "the photo inside is relinked");
+    let moved = lib.join("Originals").join("Beach").join("a.jpg");
+    assert!(moved.is_file(), "renamed on disk under the library's own spelling");
+    let paths: Vec<_> = s
+        .catalog
+        .photos()
+        .filter_map(|p| match &p.source {
+            Source::File { path } => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(paths, [moved.to_string_lossy().to_string()], "the catalog uses the library's spelling, not the flipped case");
+    assert_eq!(r["path"], moved.parent().unwrap().to_string_lossy().as_ref(), "the returned path also uses the library's spelling");
+}
+
+/// A link whose name is only a case change of the library folder is still a link: refused, nothing moves.
+#[cfg(unix)]
+#[test]
+fn a_folder_named_through_a_link_that_differs_only_in_letter_case_is_still_refused() {
+    let dir = Scratch::new("in-library-case-link");
+    let lib = dir.0.join("lib");
+    let mut s = Session::new();
+    s.open_library(&lib, false).unwrap();
+    let day = lib.join("Originals").join("2026-10-16");
+    std::fs::create_dir_all(&day).unwrap();
+    let photo = day.join("a.jpg").to_string_lossy().to_string();
+    std::fs::write(&photo, b"jpeg").unwrap();
+    add(&mut s, &photo);
+    // on a case-insensitive volume this name is the library folder itself, so there is no separate link to refuse
+    if dir.0.join("LIB").exists() {
+        return;
+    }
+    std::os::unix::fs::symlink(&lib, dir.0.join("LIB")).unwrap();
+    let linked = dir.0.join("LIB").join("Originals").join("2026-10-16").to_string_lossy().to_string();
+    assert!(s.execute("folder.rename", &json!({"path": linked, "name": "Beach"})).is_err(), "a case-variant link is still refused");
+    assert!(day.is_dir() && !lib.join("Originals/Beach").exists(), "nothing moved on disk");
+    let paths: Vec<_> = s
+        .catalog
+        .photos()
+        .filter_map(|p| match &p.source {
+            Source::File { path } => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(paths.iter().all(|p| Path::new(p).exists()), "every photo still points at a file: {paths:?}");
+}
+
+/// On a case-sensitive volume, a destination named like the library with only letter case changed
+/// can be a different folder: a move into it must not be rewritten into the open library.
+#[test]
+fn a_destination_whose_name_differs_only_in_letter_case_is_left_alone_when_it_is_another_folder() {
+    let dir = Scratch::new("dest-other-case");
+    let lib = dir.0.join("lib");
+    let other = dir.0.join("LIB");
+    let mut s = Session::new();
+    s.open_library(&lib, false).unwrap();
+    if other.exists() {
+        // the volume treats lib and LIB as one folder: the distinct-directory case does not arise
+        return;
+    }
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::create_dir_all(dir.0.join("work/Trip")).unwrap();
+    let photo = dir.0.join("work/Trip/a.jpg");
+    std::fs::write(&photo, b"jpeg").unwrap();
+    add(&mut s, &photo.to_string_lossy());
+    s.execute("folder.move", &json!({"path": dir.path("work/Trip"), "into": other.to_string_lossy()})).unwrap();
+    assert!(other.join("Trip").is_dir(), "the folder moved into the destination as given");
+    assert!(!lib.join("Trip").exists(), "it was not rewritten into the open library");
+}
+
+/// Imports keep the path as given, so a photo may be stored under a flipped library prefix. Renaming
+/// the date folder still relinks it, and a browsed path that used that prefix follows too.
+#[test]
+fn a_photo_stored_under_a_differently_cased_library_path_is_relinked() {
+    let dir = Scratch::new("catalog-case");
+    let lib = dir.0.join("lib");
+    let mut s = Session::new();
+    s.open_library(&lib, false).unwrap();
+    let day = lib.join("Originals").join("2026-10-16");
+    std::fs::create_dir_all(&day).unwrap();
+    let photo = day.join("a.jpg");
+    std::fs::write(&photo, b"jpeg").unwrap();
+    let flipped_photo = dir.0.join("LIB").join("Originals").join("2026-10-16").join("a.jpg");
+    add(&mut s, &flipped_photo.to_string_lossy());
+    s.browse = Some(crate::Browse { path: dir.0.join("LIB").join("Originals").join("2026-10-16").to_string_lossy().to_string(), subfolders: false });
+    let r = s.execute("folder.rename", &json!({"path": day.to_string_lossy(), "name": "Beach"})).unwrap();
+    assert_eq!(r["relinked"], 1, "the photo stored under the flipped spelling is relinked");
+    let moved = lib.join("Originals").join("Beach").join("a.jpg");
+    let paths: Vec<_> = s
+        .catalog
+        .photos()
+        .filter_map(|p| match &p.source {
+            Source::File { path } => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(paths, [moved.to_string_lossy().to_string()], "the catalog path uses the library's spelling");
+    assert!(moved.is_file());
+    assert_eq!(
+        s.browse.as_ref().expect("browse follows").path,
+        moved.parent().unwrap().to_string_lossy().as_ref(),
+        "the browsed folder follows the resolved path"
+    );
+}
+
+/// A distinct folder whose name only differs in letter case, with a link below it into the library,
+/// must not be rewritten as the library's own path. Otherwise renaming it would move the real folder.
+#[cfg(unix)]
+#[test]
+fn a_folder_reached_through_a_link_below_a_case_distinct_prefix_is_still_refused() {
+    let dir = Scratch::new("link-below-case-prefix");
+    let lib = dir.0.join("lib");
+    let mut s = Session::new();
+    s.open_library(&lib, false).unwrap();
+    let day = lib.join("Originals").join("2026-10-16");
+    std::fs::create_dir_all(&day).unwrap();
+    let photo = day.join("a.jpg");
+    std::fs::write(&photo, b"jpeg").unwrap();
+    add(&mut s, &photo.to_string_lossy());
+    let other = dir.0.join("LIB");
+    if other.exists() {
+        // the volume treats lib and LIB as one folder: the distinct-directory case does not arise
+        return;
+    }
+    std::fs::create_dir_all(&other).unwrap();
+    std::os::unix::fs::symlink(lib.join("Originals"), other.join("Originals")).unwrap();
+    let linked = other.join("Originals").join("2026-10-16").to_string_lossy().to_string();
+    let err = s.execute("folder.rename", &json!({"path": linked, "name": "Beach"})).unwrap_err().to_string();
+    assert!(err.contains("give the folder's path inside the library"), "{err}");
+    assert!(day.is_dir() && !lib.join("Originals").join("Beach").exists(), "the library folder was not renamed");
+    let paths: Vec<_> = s
+        .catalog
+        .photos()
+        .filter_map(|p| match &p.source {
+            Source::File { path } => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(paths, [photo.to_string_lossy().to_string()], "the catalog path is unchanged");
+}
+
+/// On a case-sensitive volume, `trip` and `Trip` are different folders. Renaming one outside the
+/// library must not relink a photo in the other, or follow a browse of it.
+#[test]
+fn a_folder_that_differs_only_in_letter_case_is_left_alone_when_it_is_outside_the_library() {
+    let dir = Scratch::new("outside-case");
+    let lib = dir.0.join("lib");
+    let mut s = Session::new();
+    s.open_library(&lib, false).unwrap();
+    let trip = dir.0.join("work/trip");
+    let trip_cap = dir.0.join("work/Trip");
+    std::fs::create_dir_all(&trip).unwrap();
+    if trip_cap.exists() {
+        // the volume treats trip and Trip as one folder: the distinct-directory case does not arise
+        return;
+    }
+    std::fs::create_dir_all(&trip_cap).unwrap();
+    let photo = trip.join("a.jpg");
+    std::fs::write(&photo, b"jpeg").unwrap();
+    add(&mut s, &photo.to_string_lossy());
+    let other = trip_cap.join("b.jpg");
+    std::fs::write(&other, b"jpeg").unwrap();
+    add(&mut s, &other.to_string_lossy());
+    s.browse = Some(crate::Browse { path: trip.to_string_lossy().to_string(), subfolders: false });
+    s.execute("folder.rename", &json!({"path": trip_cap.to_string_lossy(), "name": "Beach"})).unwrap();
+    let mut paths: Vec<_> = s
+        .catalog
+        .photos()
+        .filter_map(|p| match &p.source {
+            Source::File { path } => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
+    paths.sort();
+    let moved = dir.0.join("work").join("Beach").join("b.jpg");
+    let mut expected = vec![photo.to_string_lossy().to_string(), moved.to_string_lossy().to_string()];
+    expected.sort();
+    assert_eq!(paths, expected, "the photo in trip stays; only the renamed folder is relinked");
+    assert!(photo.is_file());
+    assert!(moved.is_file());
+    assert_eq!(
+        s.browse.as_ref().expect("browse stays on trip").path,
+        trip.to_string_lossy().as_ref(),
+        "browsing trip is unchanged when a distinct Trip folder is renamed"
+    );
 }
 
 #[cfg(unix)]

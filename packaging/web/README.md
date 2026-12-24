@@ -105,5 +105,5 @@ an iframe `src`:
 |---|---|
 | `?workers=N` | Number of render workers (default: cores − 1, at most 4); `?workers=0` renders on the main thread |
 | `?store=idb` | Keep the library in IndexedDB instead of OPFS |
-| `?store=memory` | Keep nothing (a throwaway session) |
+| `?store=memory` | Throwaway library, including with `host=parent`; reloading loses photos and edits. See [browser storage and host messages](https://github.com/storytold/lightcraft/blob/main/docs/web.md). |
 | `?reset` | Delete the library stored in this browser (asks first) |

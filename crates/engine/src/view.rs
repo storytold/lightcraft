@@ -1,6 +1,6 @@
 //! Library view state: what the grid shows and what is selected.
 
-use lightcraft_catalog::{AlbumId, Catalog, Filter, PhotoId};
+use lightcraft_catalog::{AlbumId, Catalog, Filter, PhotoId, SortKey};
 use serde::{Deserialize, Serialize};
 
 /// The "My Photos" source in the left panel.
@@ -36,6 +36,16 @@ pub struct Browse {
 pub const RECENT_DAYS: i64 = 30;
 
 impl LibrarySource {
+    /// The date the grid's headings (and `library.groups`) go by in this source when the view is sorted by `sort`; `None` = no headings.
+    pub fn group_key(&self, sort: SortKey) -> Option<SortKey> {
+        match self {
+            LibrarySource::RecentlyDeleted => None,
+            // always listed by import, whatever the sort
+            LibrarySource::RecentlyAdded => Some(SortKey::ImportDate),
+            _ => Some(sort),
+        }
+    }
+
     pub fn to_filter(&self, f: &Filter, cat: &Catalog) -> Filter {
         let mut f = f.clone();
         match self {
@@ -124,8 +134,9 @@ impl Selection {
             return;
         };
         let (lo, hi) = (a.min(b), a.max(b));
+        let mut selected: std::collections::HashSet<_> = self.ids.iter().copied().collect();
         for x in &order[lo..=hi] {
-            if !self.ids.contains(x) {
+            if selected.insert(*x) {
                 self.ids.push(*x);
             }
         }
@@ -150,13 +161,15 @@ pub fn filter_chips(f: &Filter, cat: &Catalog) -> Vec<FilterChip> {
     if !f.text.trim().is_empty() {
         add(format!("Search: “{}”", f.text.trim()), json!({"text": ""}));
     }
-    if f.rating > 0 {
+    if f.rating_filters() {
         let op = match f.rating_op {
             RatingOp::AtLeast => "≥",
             RatingOp::Exactly => "=",
             RatingOp::AtMost => "≤",
         };
-        add(format!("Rating {op} {}★", f.rating), json!({"rating": 0}));
+        // "= 0" and "≤ 0" are the unrated photos; clearing the chip takes the operator back too
+        let label = if f.rating == 0 { "Unrated".to_string() } else { format!("Rating {op} {}★", f.rating) };
+        add(label, json!({"rating": 0, "ratingOp": "atLeast"}));
     }
     if let Some(shown) = f.flags_shown() {
         let name = |fl: &lightcraft_catalog::Flag| format!("{fl:?}").to_lowercase();
@@ -172,24 +185,35 @@ pub fn filter_chips(f: &Filter, cat: &Catalog) -> Vec<FilterChip> {
         add(format!("Flag: {names}"), json!({"flag": Null, "flags": []}));
     }
     if let Some(shown) = f.labels_shown() {
-        let or = |ls: &[lightcraft_catalog::ColorLabel]| ls.iter().map(|l| cat.label_name(*l)).collect::<Vec<_>>().join(" or ");
-        // empty: `label` and `labels` exclude each other, so name both constraints
-        let names = if shown.is_empty() {
+        // the colours, then "No label" when the photos without one pass too
+        let or = |ls: &[lightcraft_catalog::ColorLabel], none: bool| {
+            ls.iter().map(|l| cat.label_name(*l)).chain(none.then(|| "No label".to_string())).collect::<Vec<_>>().join(" or ")
+        };
+        // empty and no unlabeled photos: `label` and `labels` exclude each other, so name both constraints
+        let names = if shown.is_empty() && !f.unlabeled_shown() {
             // parenthesised when plural, so "Red and Yellow or Green" cannot read as "(Red and Yellow) or Green"
-            let plural = if f.labels.len() > 1 { format!("({})", or(&f.labels)) } else { or(&f.labels) };
+            let plural =
+                if f.labels.len() + usize::from(f.unlabeled) > 1 { format!("({})", or(&f.labels, f.unlabeled)) } else { or(&f.labels, f.unlabeled) };
             format!("{} and {plural}", f.label.map(|l| cat.label_name(l)).unwrap_or_default())
         } else {
-            or(&shown)
+            or(&shown, f.unlabeled_shown())
         };
-        add(format!("Label: {names}"), json!({"label": Null, "labels": []}));
+        add(format!("Label: {names}"), json!({"label": Null, "labels": [], "unlabeled": false}));
     }
-    if let Some(k) = f.kind {
+    // JPEG is already a subset of Photos. Clearing a separate Photos chip
+    // would reset the file type as well.
+    if let Some(k) = f.kind
+        && (!f.jpeg_only || k != MediaKind::Image)
+    {
         let n = match k {
             MediaKind::Image => "Photos",
             MediaKind::Raw => "Raw",
             MediaKind::Video => "Videos",
         };
         add(format!("Type: {n}"), json!({"kind": Null}));
+    }
+    if f.jpeg_only {
+        add("Type: JPEG".into(), json!({"jpegOnly": false}));
     }
     if let Some(m) = &f.merged {
         let n = match m.as_str() {
@@ -203,9 +227,23 @@ pub fn filter_chips(f: &Filter, cat: &Catalog) -> Vec<FilterChip> {
     if let Some(e) = f.edited {
         add(if e { "Edited".into() } else { "Unedited".into() }, json!({"edited": Null}));
     }
-    for (name, key, val) in
-        [("Camera", "camera", &f.camera), ("Lens", "lens", &f.lens), ("Keyword", "keyword", &f.keyword), ("Person", "person", &f.person)]
+    if let Some(c) = f.virtual_copy {
+        add(if c { "Virtual copies".into() } else { "Originals".into() }, json!({"virtualCopy": Null}));
+    }
+    if let Some(field) = &f.missing
+        && let Some(label) = lightcraft_catalog::rules::choice_label("missing", field)
     {
+        add(format!("Missing {label}"), json!({"missing": Null}));
+    }
+    for (name, key, val) in [
+        ("Camera", "camera", &f.camera),
+        ("Lens", "lens", &f.lens),
+        ("Film stock", "filmStock", &f.film_stock),
+        ("Film camera", "filmCamera", &f.film_camera),
+        ("Film lens", "filmLens", &f.film_lens),
+        ("Keyword", "keyword", &f.keyword),
+        ("Person", "person", &f.person),
+    ] {
         if let Some(x) = val {
             add(format!("{name}: {x}"), json!({key: Null}));
         }

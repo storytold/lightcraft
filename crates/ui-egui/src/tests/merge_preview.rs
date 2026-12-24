@@ -72,3 +72,38 @@ fn a_click_on_the_merge_preview_zooms_in_and_a_drag_pans() {
     assert_eq!(h.app.merge.zoom, None, "a second click fits the preview again");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A bracket of PNGs without exposure times is merged as it decodes, its camera's tone curve still in it: the dialog
+/// says so and why, as the merge's result does for automation (wanikhawar on #4854).
+#[test]
+fn the_merge_dialog_says_when_a_brackets_tone_curve_is_not_undone() {
+    let dir = std::env::temp_dir().join(format!("lc-merge-linear-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (w, h) = (96u32, 64u32);
+    let mut paths = Vec::new();
+    for (i, gain) in [0.5f32, 1.0, 2.0].iter().enumerate() {
+        let bytes: Vec<u8> =
+            (0..w * h).flat_map(|p| [((p % w) as f32 * 1.2 * gain).min(255.0) as u8, ((p / w) as f32 * 2.0 * gain).min(255.0) as u8, 90]).collect();
+        let png =
+            lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::new(w, h, 3, lightcraft_codecs::Samples::U8(&bytes)), &Default::default())
+                .unwrap();
+        let p = dir.join(format!("IMG_{i}.png"));
+        std::fs::write(&p, png).unwrap();
+        paths.push(p.to_string_lossy().to_string());
+    }
+    let mut session = lightcraft_engine::Session::new().with_fs();
+    let r = session.execute("library.import", &json!({"paths": paths})).unwrap();
+    let ids: Vec<u64> = r["imported"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
+    session.execute("library.select", &json!({"ids": ids})).unwrap();
+    let mut h = Headless::new(LightcraftApp::new(session, Services { png: None, ..Default::default() }), [1200.0, 800.0], 1.0);
+    h.settle(T);
+    crate::merge::open(&mut h.app, "merge.hdr").unwrap();
+    assert!(h.step_until(T, |h| h.app.merge.preview.is_some() && h.app.merge.preview_task.is_none()), "the preview rendered");
+    h.settle(T);
+    let info = h.app.merge.preview.as_ref().map(|p| p.3.clone()).unwrap_or_default();
+    assert_eq!(info["linearReason"], "noExposureTimes", "the merge says why: {info}");
+    let text = h.painted_text().join("\n");
+    assert!(text.contains("a photo has no exposure time"), "the dialog says so:\n{text}");
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -193,6 +193,9 @@ fn a_click_down_and_up_within_one_frame_is_not_a_tap() {
     for pressed in [true, false] {
         h.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
     }
+    // the framework runtime gives each pass at most one press, as its last pointer event (its
+    // one-press rule): the release that came with it reaches the next frame
+    h.step();
     h.step();
     let zoomed = Zoom::Percent(h.app.ui.click_zoom as f32);
     assert_eq!(h.app.ui.zoom, zoomed, "the click did not zoom");
@@ -260,4 +263,22 @@ fn space_held_over_the_crop_tool_pans_and_leaves_the_crop() {
     space(&mut h, "up");
     assert_eq!(develop(&h), before, "the drag moved the crop");
     assert_ne!(h.app.ui.pan, pan, "the drag did not pan");
+}
+
+#[test]
+fn space_held_with_a_convert_negative_selector_armed_lends_the_hand() {
+    for tool in ["negBase", "negGray"] {
+        // the selectors are armed from the Advanced Convert Negative panel, which puts them away otherwise
+        let mut h = detail(None);
+        h.app.run("develop.negative", json!({"advanced": true})).unwrap();
+        h.app.run("panel.negative", json!({})).unwrap();
+        h.step();
+        h.app.ui.tool = tool.into();
+        zoom_in(&mut h);
+        assert_eq!(h.app.ui.tool, tool, "the panel put the selector away");
+        space(&mut h, "down");
+        assert!(h.app.space_hand.is_some(), "{tool}: no hand");
+        assert_eq!(h.app.ui.zoom, Zoom::Percent(200.0), "{tool}: the press zoomed");
+        space(&mut h, "up");
+    }
 }

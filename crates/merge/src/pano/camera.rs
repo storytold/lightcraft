@@ -2,6 +2,9 @@
 //!
 //! After M. Brown & D. G. Lowe, "Automatic Panoramic Image Stitching using Invariant Features"
 //! (IJCV 2007):
+//! - with more than seven images, only the best candidate pairs (six partners per image, found
+//!   from matches among a few hundred spread-out features, plus consecutive images) are matched
+//!   in full; the rest are skipped;
 //! - pairwise feature matches verified with a RANSAC homography; a pair is accepted when the
 //!   inliers explain enough of the matches (`nᵢ > 8 + 0.3·n_f`);
 //! - the largest connected set of images is kept;
@@ -58,37 +61,190 @@ pub struct PairMatch {
     pub levels: Vec<u8>,
 }
 
-/// Match every pair of images. `feats[k]` are in work coordinates scaled by `scales[k]`.
-pub fn match_pairs(feats: &[Features], scales: &[f64]) -> Vec<PairMatch> {
+/// Why a pair did or did not pass registration verification. This is not a scene diagnosis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PairStatus {
+    InsufficientMatches,
+    NoModel,
+    Rejected,
+    Accepted,
+    /// Not compared in full because other photos ranked higher for both frames. `matches` counts
+    /// the matches among the `SHORTLIST_FEATURES` most spread features of each frame only.
+    NotShortlisted,
+}
+
+/// Verification measurements at the working resolution (long edge at most 1000 pixels).
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct PairDiagnostic {
+    pub i: usize,
+    pub j: usize,
+    pub matches: usize,
+    /// Unknown when RANSAC could not return a model with at least 12 inliers.
+    pub inliers: Option<usize>,
+    pub status: PairStatus,
+}
+
+/// Maximum pair records returned with a stitch. Full measurements are available in debug logs.
+pub const MAX_PAIR_DIAGNOSTICS: usize = 1024;
+
+/// Features per frame (the most widely spread ones) compared when ranking candidate pairs.
+const SHORTLIST_FEATURES: usize = 300;
+/// Best-scoring partners each frame keeps for full matching (Brown & Lowe's m = 6).
+const SHORTLIST_PARTNERS: usize = 6;
+
+/// The pairs to match in full, and the coarse scores that chose them.
+struct Selection {
+    /// Pairs `(i, j)` with `i < j` to compare in full, sorted.
+    compare: Vec<(usize, usize)>,
+    /// `(i, j, matches among the SHORTLIST_FEATURES most spread features)` for pairs with at least one
+    /// match, sorted by `(i, j)`; empty when every pair is compared.
+    scores: Vec<(usize, usize, usize)>,
+    /// Whether some pairs may have been left out.
+    shortlisted: bool,
+}
+
+/// Choose the pairs worth a full comparison. Up to `SHORTLIST_PARTNERS + 1` frames are all
+/// compared. Beyond that every pair is scored on a cheap, evenly spread subset of its features
+/// ([`features::spread_subset`]), each frame keeps its best
+/// partners, and consecutive frames are always kept because photos are usually shot in sequence.
+fn select_pairs(feats: &[Features]) -> Selection {
     let n = feats.len();
-    // the pairs are generated lazily: materialising all n(n−1)/2 up front is quadratic memory, including
-    // when every comparison comes up empty (no usable features)
-    let mut out: Vec<PairMatch> = (0..n)
-        .into_par_iter()
-        .flat_map_iter(|i| ((i + 1)..n).map(move |j| (i, j)))
-        .filter_map(|(i, j)| {
-            let m = features::match_features(&feats[i], &feats[j], 0.8);
-            if m.len() < 12 {
-                return None;
+    if n <= SHORTLIST_PARTNERS + 1 {
+        let compare = (0..n).flat_map(|i| ((i + 1)..n).map(move |j| (i, j))).collect();
+        return Selection { compare, scores: Vec::new(), shortlisted: false };
+    }
+    // (chosen by suppression radius rather than taken as a prefix: a frame with few candidate
+    // features keeps them strongest first, and its strongest could all sit in one corner)
+    let subsets: Vec<Features> = feats
+        .iter()
+        .map(|f| {
+            let n = f.points.len().min(f.desc.len());
+            let keep = features::spread_subset(f.points.get(..n).unwrap_or(&[]), SHORTLIST_FEATURES);
+            Features {
+                points: keep.iter().filter_map(|&i| f.points.get(i).copied()).collect(),
+                desc: keep.iter().filter_map(|&i| f.desc.get(i).copied()).collect(),
             }
-            let a: Vec<Point> = m.iter().map(|(p, _)| Point::new(feats[i].points[*p].x as f64, feats[i].points[*p].y as f64)).collect();
-            let b: Vec<Point> = m.iter().map(|(_, q)| Point::new(feats[j].points[*q].x as f64, feats[j].points[*q].y as f64)).collect();
-            let fit = ransac::ransac(Model::Homography, &a, &b, 3.0, 12, (i * 1000 + j) as u64)?;
-            // Brown & Lowe's probabilistic verification
-            if (fit.inliers.len() as f64) <= 8.0 + 0.3 * m.len() as f64 {
-                return None;
-            }
-            let (si, sj) = (scales[i], scales[j]);
-            let pts = fit.inliers.iter().map(|&k| (Point::new(a[k].x / si, a[k].y / si), Point::new(b[k].x / sj, b[k].y / sj))).collect();
-            let levels = fit.inliers.iter().map(|&k| feats[i].points[m[k].0].level.max(feats[j].points[m[k].1].level)).collect();
-            // conjugate to full resolution: H_full = S_j⁻¹ · H · S_i
-            let s_i = Homography([si, 0.0, 0.0, 0.0, si, 0.0, 0.0, 0.0, 1.0]);
-            let s_j_inv = Homography([1.0 / sj, 0.0, 0.0, 0.0, 1.0 / sj, 0.0, 0.0, 0.0, 1.0]);
-            Some(PairMatch { i, j, h: s_j_inv.mul(&fit.h).mul(&s_i), pts, levels })
         })
         .collect();
-    out.sort_by_key(|p| (p.i, p.j));
-    out
+    // generated lazily so frames with no features need no quadratic storage
+    let mut scores: Vec<(usize, usize, usize)> = input_pairs(n)
+        .filter_map(|(i, j)| {
+            let score = features::match_features(&subsets[i], &subsets[j], 0.8).len();
+            (score > 0).then_some((i, j, score))
+        })
+        .collect();
+    scores.sort_unstable_by_key(|&(i, j, _)| (i, j));
+    let mut partners: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
+    for &(i, j, score) in &scores {
+        partners[i].push((score, j));
+        partners[j].push((score, i));
+    }
+    let mut compare: Vec<(usize, usize)> = (1..n).map(|j| (j - 1, j)).collect();
+    for (i, list) in partners.iter_mut().enumerate() {
+        list.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        compare.extend(list.iter().take(SHORTLIST_PARTNERS).map(|&(_, k)| (i.min(k), i.max(k))));
+    }
+    compare.sort_unstable();
+    compare.dedup();
+    Selection { compare, scores, shortlisted: true }
+}
+
+/// Generate pairs lazily so comparing frames with no usable features needs no quadratic storage.
+fn input_pairs(n: usize) -> impl ParallelIterator<Item = (usize, usize)> {
+    (0..n).into_par_iter().flat_map_iter(move |i| ((i + 1)..n).map(move |j| (i, j)))
+}
+
+/// Match the likely overlapping pairs of images (every pair for up to seven images).
+/// `feats[k]` are in work coordinates scaled by `scales[k]`.
+pub fn match_pairs(feats: &[Features], scales: &[f64]) -> Vec<PairMatch> {
+    let selection = select_pairs(feats);
+    let mut pairs: Vec<_> = selection.compare.par_iter().filter_map(|&(i, j)| match_pair(feats, scales, i, j, |_, _, _| {})).collect();
+    pairs.sort_unstable_by_key(|p| (p.i, p.j));
+    pairs
+}
+
+/// Position of pair `(i, j)`, `i < j`, in input order among the `n(n-1)/2` pairs.
+fn input_index(n: usize, i: usize, j: usize) -> usize {
+    // The preceding rows have n-1, n-2, …, n-i pairs.
+    let preceding = i.saturating_mul(n - 1).saturating_sub(i * i.saturating_sub(1) / 2);
+    preceding.saturating_add(j - i - 1)
+}
+
+/// As [`match_pairs`], with a record for each of the first [`MAX_PAIR_DIAGNOSTICS`] pairs in input
+/// order. Pairs that were not compared in full are recorded as [`PairStatus::NotShortlisted`].
+/// Further outcomes appear only in the debug log.
+pub fn match_pairs_with_diagnostics(feats: &[Features], scales: &[f64]) -> (Vec<PairMatch>, Vec<PairDiagnostic>) {
+    let n = feats.len();
+    let selection = select_pairs(feats);
+    let (mut pairs, mut diagnostics) = selection
+        .compare
+        .par_iter()
+        .fold(
+            || (Vec::new(), Vec::new()),
+            |(mut pairs, mut diagnostics), &(i, j)| {
+                pairs.extend(match_pair(feats, scales, i, j, |matches, inliers, status| {
+                    log::debug!("panorama pair {i}-{j}: matches={matches}, inliers={inliers:?}, status={status:?}");
+                    // A row with i >= the cap cannot contribute because each preceding row has a pair.
+                    if i < MAX_PAIR_DIAGNOSTICS && input_index(n, i, j) < MAX_PAIR_DIAGNOSTICS {
+                        diagnostics.push(PairDiagnostic { i, j, matches, inliers, status });
+                    }
+                }));
+                (pairs, diagnostics)
+            },
+        )
+        .reduce(
+            || (Vec::new(), Vec::new()),
+            |(mut pairs, mut diagnostics), (right_pairs, right_diagnostics)| {
+                pairs.extend(right_pairs);
+                diagnostics.extend(right_diagnostics);
+                (pairs, diagnostics)
+            },
+        );
+    if selection.shortlisted {
+        for (i, j) in (0..n).flat_map(|i| ((i + 1)..n).map(move |j| (i, j))) {
+            if selection.compare.binary_search(&(i, j)).is_ok() {
+                continue;
+            }
+            let matches = selection.scores.binary_search_by_key(&(i, j), |&(a, b, _)| (a, b)).map_or(0, |k| selection.scores[k].2);
+            log::debug!("panorama pair {i}-{j}: matches={matches}, status={:?}", PairStatus::NotShortlisted);
+            if input_index(n, i, j) < MAX_PAIR_DIAGNOSTICS {
+                diagnostics.push(PairDiagnostic { i, j, matches, inliers: None, status: PairStatus::NotShortlisted });
+            }
+        }
+    }
+    pairs.sort_unstable_by_key(|p| (p.i, p.j));
+    diagnostics.sort_unstable_by_key(|d| (d.i, d.j));
+    (pairs, diagnostics)
+}
+
+fn match_pair(feats: &[Features], scales: &[f64], i: usize, j: usize, report: impl FnOnce(usize, Option<usize>, PairStatus)) -> Option<PairMatch> {
+    let m = features::match_features(&feats[i], &feats[j], 0.8);
+    if m.len() < 12 {
+        report(m.len(), None, PairStatus::InsufficientMatches);
+        return None;
+    }
+    let a: Vec<Point> = m.iter().map(|(p, _)| Point::new(feats[i].points[*p].x as f64, feats[i].points[*p].y as f64)).collect();
+    let b: Vec<Point> = m.iter().map(|(_, q)| Point::new(feats[j].points[*q].x as f64, feats[j].points[*q].y as f64)).collect();
+    let Some(fit) = ransac::ransac(Model::Homography, &a, &b, 3.0, 12, (i * 1000 + j) as u64) else {
+        report(m.len(), None, PairStatus::NoModel);
+        return None;
+    };
+    let inliers = fit.inliers.len();
+    // Brown & Lowe's probabilistic verification. Issue #1765 demonstrates false
+    // negatives here, but lowering only the slope also admits coherent wrong matches.
+    if (inliers as f64) <= 8.0 + 0.3 * m.len() as f64 {
+        report(m.len(), Some(inliers), PairStatus::Rejected);
+        return None;
+    }
+    report(m.len(), Some(inliers), PairStatus::Accepted);
+    let (si, sj) = (scales[i], scales[j]);
+    let pts = fit.inliers.iter().map(|&k| (Point::new(a[k].x / si, a[k].y / si), Point::new(b[k].x / sj, b[k].y / sj))).collect();
+    let levels = fit.inliers.iter().map(|&k| feats[i].points[m[k].0].level.max(feats[j].points[m[k].1].level)).collect();
+    // conjugate to full resolution: H_full = S_j⁻¹ · H · S_i
+    let s_i = Homography([si, 0.0, 0.0, 0.0, si, 0.0, 0.0, 0.0, 1.0]);
+    let s_j_inv = Homography([1.0 / sj, 0.0, 0.0, 0.0, 1.0 / sj, 0.0, 0.0, 0.0, 1.0]);
+    Some(PairMatch { i, j, h: s_j_inv.mul(&fit.h).mul(&s_i), pts, levels })
 }
 
 /// The largest connected component of the match graph (sorted image indices).
