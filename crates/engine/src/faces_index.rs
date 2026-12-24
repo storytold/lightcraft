@@ -1198,6 +1198,28 @@ mod tests {
     }
 
     #[test]
+    fn a_turned_photo_is_read_before_the_backlog_while_a_scan_is_under_way() {
+        use lightcraft_catalog::PhotoId;
+        let mut f = FacesState::default();
+        f.index.reset("m@abc", 3, None);
+        f.index.insert(2, &rect(0.1), vec![1.0, 0.0, 0.5]);
+        // the end of the queue is taken first; 4 is with the worker
+        f.queue = vec![PhotoId(1), PhotoId(2), PhotoId(3)];
+        f.in_flight.insert(PhotoId(4));
+        f.turned(&[2, 4].into_iter().collect());
+        assert!(f.index.get(2, &rect(0.1)).is_none(), "what was read at the old turn is dropped");
+        assert_eq!(
+            f.queue,
+            vec![PhotoId(1), PhotoId(3), PhotoId(2)],
+            "the turned photo is taken first, and once; the one with the worker waits for its result"
+        );
+        // with no scan under way the queue is made again from the catalog, not by this
+        let mut idle = FacesState::default();
+        idle.turned(&[2].into_iter().collect());
+        assert!(idle.queue.is_empty());
+    }
+
+    #[test]
     fn a_save_error_is_cleared_with_the_library() {
         let mut f = FacesState { last_save_error: Some("disk full".into()), ..FacesState::default() };
         f.library_changed();
@@ -1317,5 +1339,15 @@ impl FacesState {
         }
         self.index.forget_photos(photos);
         self.scan_failed.retain(|id| !photos.contains(id));
+        // A scan under way would only come back to these photos when it has done the whole backlog (the queue is made
+        // again only when it is empty), so they go to the end of the queue, which is taken first. A photo with the
+        // worker is queued when its result comes back and is found to be made for the old turn. With no scan under way
+        // the queue is left alone: the changed catalog revision makes it again.
+        if !self.queue.is_empty() || !self.in_flight.is_empty() {
+            self.queue.retain(|id| !photos.contains(&id.0));
+            let mut ids: Vec<_> = photos.iter().map(|&id| lightcraft_catalog::PhotoId(id)).filter(|id| !self.in_flight.contains(id)).collect();
+            ids.sort_unstable_by(|a, b| b.cmp(a));
+            self.queue.extend(ids);
+        }
     }
 }

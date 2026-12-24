@@ -8,8 +8,8 @@
   suggestions, and the background scan could miss its faces.
 - While recognition is on, turning a photo reads its faces again, in the background, for the recognition model in
   use. A photo that was already searched is not searched again: **Detect Faces** finds faces missed on the sideways
-  picture. Photos turned before this update, with recognition off, or in a session that has not run recognition (such as
-  a single `lightcraft-cli` command) keep their old result until they are turned again.
+  picture. Photos turned before this update, or in a session that has not run recognition (such as a single
+  `lightcraft-cli` command) keep their old result until they are turned again.
 
 ### The Keyword List follows a keyword renamed in the sidebar
 - Renaming a keyword from the left panel's Keywords section (right-click → **Rename Keyword…**) left the Keyword

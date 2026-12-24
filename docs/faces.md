@@ -292,9 +292,10 @@ Turning recognition on starts a scan of the whole library, once, in the backgrou
 - The scan follows **Rotate Left** and **Rotate Right**, as Detect Faces does: it reads the photo the way you turned it,
   and a photo you turn later has its faces read again. It is not searched again: boxes the scan made on the sideways
   picture stay, and faces it missed there stay missed, until you run Detect Faces on the photo. A turn only reaches the
-  results that are loaded: a photo turned while recognition is off, from a session that has not run it (a single
-  `lightcraft-cli` command) or while another recognition model is chosen keeps the old result for that model until it
-  is turned again.
+  results that are loaded: a photo turned from a session that has not run recognition (a single `lightcraft-cli`
+  command) or while another recognition model is chosen keeps the old result for that model until it is turned again.
+  Results stay loaded when recognition is switched off, so a photo turned then loses its old result and is read again
+  when recognition is switched back on.
 - **How hard it works follows what you are doing.** While there is work, an idle window updates progress about four
   times a second. If it is already drawing frames, the app calls `faces.pump` up to 20 times a second. A change of pace
   or the last worker finishing can bring the next update forward. Dragging, typing or scrolling starts no new work.

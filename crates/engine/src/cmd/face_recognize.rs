@@ -446,14 +446,22 @@ mod imp {
     }
 
     /// Take a finished photo into the index (ignored when it was made for another model or another library, or from
-    /// a file the photo no longer has: issue #1524, or at a turn it no longer has: the rotation queued it again).
+    /// a file the photo no longer has: issue #1524, or at a turn it no longer has: the photo is put on the queue again,
+    /// as the rotation could not do it while the photo was with the worker).
     /// Returns (embedded, failed).
     fn ingest(s: &mut Session, d: Done) -> (usize, usize) {
         if d.epoch != s.faces.epoch || d.tag != s.faces.index.tag {
             return (0, 0);
         }
-        let stale = |p: &Photo| crate::media::content_key(p) != d.content || p.develop.orientation != d.turn;
-        if s.catalog.photo(d.id).is_none_or(|p| !p.in_library() || stale(p)) {
+        let Some(p) = s.catalog.photo(d.id).filter(|p| p.in_library()) else { return (0, 0) };
+        if crate::media::content_key(p) != d.content {
+            return (0, 0);
+        }
+        if p.develop.orientation != d.turn {
+            // `prepare` takes the photo up again with the turn it has now (and passes it by when there is nothing to do)
+            if !s.faces.queue.contains(&d.id) {
+                s.faces.queue.push(d.id);
+            }
             return (0, 0);
         }
         if d.detect_wanted {
@@ -1090,6 +1098,25 @@ mod imp {
             ingest(&mut s, done);
             assert_eq!(s.catalog.photo(b).unwrap().meta.regions.len(), 1);
             assert!(s.faces.scanned.contains(b.0));
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        #[test]
+        fn a_result_made_for_an_old_turn_is_dropped_and_its_photo_queued_again() {
+            use lightcraft_geom::Orientation;
+            let (mut s, d) = loaded("oldturn");
+            let (a, b) = two_photos(&s);
+            let face = region(0.3, None).rect;
+            let stale = finished(&s, a, None, vec![(face, Some(unit(&[(0, 1.0)])), face)]);
+            // Rotate Right while the photo was with the worker, and a backlog is left
+            s.faces.queue = vec![b];
+            let mut settings = (*s.catalog.photo(a).unwrap().develop).clone();
+            settings.orientation = Orientation::Rotate90;
+            // (applied to the catalog alone: the session's rotation commands would queue the photo themselves)
+            s.catalog.apply(Op::SetDevelop { id: a, settings: Arc::new(settings), label: "Rotate Right".into(), edited: None }).unwrap();
+            assert_eq!(ingest(&mut s, stale), (0, 0));
+            assert!(!s.faces.index.contains(a.0, &face));
+            assert_eq!(s.faces.queue, vec![b, a], "taken first, before the backlog");
             let _ = std::fs::remove_dir_all(&d);
         }
 
