@@ -179,11 +179,15 @@ fn a_failing_accelerator_falls_back_to_the_cpu_mid_run() {
     let cpu = net.run(x.clone()).unwrap();
     // agrees on the probe (two convs), then fails on the second conv of the next run
     net.attach_checked(Arc::new(Fake { skew: 0.0, fail_after: 3.into() }), &x, 1e-4, false).unwrap();
-    let out = net.run(x).unwrap();
+    assert_eq!(net.dropped(), None);
+    let out = net.run(x.clone()).unwrap();
     assert!(net.accelerator().is_none());
+    assert_eq!(net.dropped().as_deref(), Some("device lost"), "the reason is kept");
     for (a, b) in out[0].1.data.iter().zip(&cpu[0].1.data) {
         assert!((a - b).abs() < 1e-4);
     }
+    net.attach_checked(Arc::new(Fake { skew: 0.0, fail_after: usize::MAX.into() }), &x, 1e-4, false).unwrap();
+    assert_eq!(net.dropped(), None, "and forgotten once a device is used again");
 }
 
 /// An accelerator that runs whole programs with plain loops (the definition of each step), counting its calls;
