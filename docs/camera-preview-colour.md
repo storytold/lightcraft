@@ -371,8 +371,11 @@ previews made before version 3 of the Smart Preview format, LightCraft uses the 
 decoder facts only for non-ORF RAW photos recorded as sensor-derived. Such a file cannot show whether it holds
 sensor pixels or the embedded preview's, so when Reload from Disk, Recheck Preview-Only Raws or Relink promotes a
 preview-only photo with such a file to sensor decoding, a verified sensor Smart Preview is built from the original first. The
-promotion waits (and the photo stays as it is) if that build fails, or if the Smart Previews folder was
-changed meanwhile. Relink still updates the photo's path and reports the reason as a warning. The catalog records
+promotion waits (the photo stays preview-only) if that build fails, or if the Smart Previews folder was
+changed meanwhile. Only the promotion waits: Reload from Disk, Recheck Preview-Only Raws and Relink still give the
+photo the file's other facts (size, content hash, dimensions, metadata and lens data, but no sensor white balance),
+and report the reason as a warning (Reload `warnings`, Recheck `deferred`, Relink `warnings`). Relink also updates the
+photo's path. The catalog records
 the promotion and requires decoder facts from then on, including after reopening the library or moving its Smart
 Previews. An older catalog may have recorded a photo as sensor-derived without recording its earlier interpretation.
 The opening scan runs again (`PROXY_LAYOUT` 2) and rebuilds these proxies from available originals. While the original

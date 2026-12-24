@@ -712,6 +712,36 @@ fn relink_does_not_wait_for_a_disconnected_smart_previews_folder() {
     assert!(x.photo().develops_raw(), "a later recheck promotes it once the folder is back");
 }
 
+#[test]
+fn a_held_back_promotion_still_takes_the_files_other_facts_on_reload_and_recheck() {
+    for (n, (command, key)) in [("photo.reload", "warnings"), ("library.recheckPreviewOnly", "deferred")].into_iter().enumerate() {
+        let mut x = Lib::new(&format!("held-facts-{n}"), false);
+        let dir = x.smart_dir();
+        let before = x.photo();
+        // The file changed on disk, and its Smart Previews folder is on a drive that is not there.
+        let mut file = std::fs::OpenOptions::new().append(true).open(&x.file).unwrap();
+        std::io::Write::write_all(&mut file, b"changed after import").unwrap();
+        drop(file);
+        x.s.smart_previews_dir = Some(dir.clone());
+        std::fs::create_dir_all(&dir).unwrap();
+        let disconnected = x.dir.join("disconnected");
+        std::fs::rename(&dir, &disconnected).unwrap();
+
+        let held = x.s.execute(command, &json!({"ids": [x.id.0], "all": true})).unwrap();
+        assert!(held["failed"].is_null(), "a held promotion is not an unreadable file: {held}");
+        assert!(held[key].to_string().contains("Reconnect the Smart Previews folder"), "{held}");
+        assert!(!held[key].to_string().contains("recheck"), "the reason does not name another command: {held}");
+        let after = x.photo();
+        assert!(after.file_size != before.file_size && after.content_hash != before.content_hash, "the file's new facts are applied");
+        assert_eq!((&after.preview_only, &after.preview_checked), (&before.preview_only, &before.preview_checked), "only the promotion waits");
+
+        std::fs::rename(&disconnected, &dir).unwrap();
+        let done = x.s.execute(command, &json!({"ids": [x.id.0], "all": true})).unwrap();
+        assert!(done[key].is_null(), "{done}");
+        assert!(x.photo().develops_raw(), "it is promoted once the folder is back");
+    }
+}
+
 /// Facts and framing stay valid; only decoding the JPEG fails.
 fn undecodable(path: &Path) {
     let mut bytes = std::fs::read(path).unwrap();

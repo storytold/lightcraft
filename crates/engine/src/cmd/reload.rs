@@ -29,7 +29,9 @@ pub struct Item {
     pub metadata_targets: Vec<PhotoId>,
     /// Same-file family members, including implicit fallback targets.
     pub(crate) source_targets: Vec<PhotoId>,
-    pub(crate) promotion_deferred: bool,
+    /// Photos whose promotion from preview-only to sensor decoding waits (their old Smart Preview could not be
+    /// replaced), with why. They take the file's other facts and stay preview-only.
+    pub(crate) held: std::collections::HashMap<PhotoId, String>,
     family: PhotoId,
     library: u64,
     /// The [`plan`] it came from, in the order reloads were started (see [`Tickets`]).
@@ -61,9 +63,8 @@ impl Item {
         self.metadata_targets
             .retain(|id| self.source_targets.contains(id) && s.reload_tickets.metadata_applied.get(id).is_none_or(|latest| *latest <= self.ticket));
         if self.source_is_current(&s.reload_tickets) {
-            crate::cmd::convert::reload_ops(&s.catalog, id, info, ops, changed, self.source_targets.iter().copied(), |id| {
-                self.metadata_targets.contains(&id)
-            });
+            let targets = self.source_targets.iter().map(|id| (*id, self.held.contains_key(id)));
+            crate::cmd::convert::reload_ops_held(&s.catalog, id, info, ops, changed, targets, |id| self.metadata_targets.contains(&id));
             return true;
         }
 
@@ -184,7 +185,7 @@ pub(crate) fn plan_ids(s: &mut Session, ids: Vec<PhotoId>) -> Vec<Item> {
                 path: path.clone(),
                 metadata_targets: vec![id],
                 source_targets: vec![id],
-                promotion_deferred: false,
+                held: Default::default(),
                 family,
                 library,
                 ticket,
@@ -251,10 +252,10 @@ pub fn probe(
 
 /// The worker step after [`probe`] for photos Reload may promote from preview-only to sensor decoding:
 /// an old Smart Preview without decoder facts could hold the embedded preview's pixels, so a verified
-/// sensor proxy replaces it first. A photo whose proxy cannot be replaced reads as a failed probe and
-/// stays as it is. Cancellation stops new replacements. A completed probe can still be applied
-/// when it requires no replacement. Prepared on the session's thread (it only
-/// captures file references), run on the worker.
+/// sensor proxy replaces it first. A photo whose proxy cannot be replaced is held back ([`Item::held`]): the
+/// probe still counts, and [`apply`] gives the photo the file's other facts but leaves it preview-only, with the
+/// reason as a warning. Cancellation stops new replacements, and a photo left without its replacement is held
+/// back the same way. Prepared on the session's thread (it only captures file references), run on the worker.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn upgrade_job(
     s: &mut Session,
@@ -262,13 +263,11 @@ pub fn upgrade_job(
 ) -> impl FnOnce(&mut [Item], &mut [std::result::Result<ProbeInfo, String>], &AtomicBool) + Send + use<> {
     let upgrades = file_upgrades(s, items, false);
     move |items, results, cancel| {
-        for (i, _, upgrade) in upgrades {
-            if let (Some(item), Some(result)) = (items.get_mut(i), results.get_mut(i))
-                && let Ok(info) = result
+        for (i, id, upgrade) in upgrades {
+            if let (Some(item), Some(Ok(info))) = (items.get_mut(i), results.get(i))
                 && let Err(reason) = upgrade(info, cancel)
             {
-                item.promotion_deferred = true;
-                *result = Err(reason);
+                item.held.insert(id, reason);
             }
         }
     }
@@ -312,13 +311,11 @@ pub(super) fn recheck_upgrades(
         let cancel = AtomicBool::new(false);
         let mut deferred = Vec::new();
         for (i, id, upgrade) in upgrades {
-            if let Some((item, result)) = results.get_mut(i)
-                && let Ok(info) = result
+            if let Some((item, Ok(info))) = results.get_mut(i).map(|(item, result)| (item, &*result))
                 && let Err(reason) = upgrade(info, &cancel)
             {
-                item.promotion_deferred = true;
                 deferred.push((id, reason.clone()));
-                *result = Err(reason);
+                item.held.insert(id, reason);
             }
         }
         deferred
@@ -332,6 +329,9 @@ pub struct Reloaded {
     /// Current targets whose probes succeeded, including photos whose facts were unchanged.
     pub checked: Vec<PhotoId>,
     pub failed: Vec<ReadFailure>,
+    /// Why a photo that took its file's facts stayed preview-only (its old Smart Preview could not be replaced
+    /// yet), one text per reason. The photo is not a failure: Reload or a recheck promotes it once that works.
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -342,11 +342,14 @@ pub struct ReadFailure {
 }
 
 impl Reloaded {
-    /// `{reloaded: [ids], failed?: [{id, path, error}]}`.
+    /// `{reloaded: [ids], failed?: [{id, path, error}], warnings?: [why]}`.
     pub fn to_json(&self) -> Value {
         let mut value = json!({"reloaded": self.reloaded});
         if !self.failed.is_empty() {
             value["failed"] = json!(self.failed);
+        }
+        if !self.warnings.is_empty() {
+            value["warnings"] = json!(self.warnings);
         }
         value
     }
@@ -379,17 +382,21 @@ pub fn apply(s: &mut Session, items: Vec<Item>, results: Vec<std::result::Result
                     ids.extend(item.source_targets.iter().copied().find(live));
                 }
                 out.failed.extend(ids.into_iter().map(|id| ReadFailure { id, path: item.path.clone(), error: error.clone() }));
-                if item.promotion_deferred {
-                    // The original was read successfully. Fence off older source reads, while
-                    // leaving metadata tickets alone because this result applies no metadata.
-                    item.metadata_targets.clear();
-                    accepted.push(item);
-                }
                 continue;
             }
         };
         if item.read_ops(s, id, &info, &mut ops, &mut out.reloaded) {
             out.checked.extend(item.source_targets.iter().copied());
+            // Only photos still preview-only wait: another step may have promoted one meanwhile.
+            let waiting = |id: &PhotoId| item.source_targets.contains(id) && s.catalog.photo(*id).is_some_and(|p| p.preview_only.is_some());
+            let mut why: Vec<String> = item.held.iter().filter(|(id, _)| waiting(id)).map(|(_, why)| why.clone()).collect();
+            why.sort();
+            why.dedup();
+            for why in why {
+                if !out.warnings.contains(&why) {
+                    out.warnings.push(why);
+                }
+            }
         } else {
             out.checked.extend(item.metadata_targets.iter().copied());
         }

@@ -1425,7 +1425,7 @@ pub(super) fn promotion_upgrade(
         }
         // A missing custom folder can be a disconnected drive, not evidence that no proxy exists.
         if custom && std::fs::read_dir(&dir).is_err() {
-            return Err("Reconnect the Smart Previews folder and recheck the photo.".into());
+            return Err("Reconnect the Smart Previews folder and try again.".into());
         }
         let mut sensor = (*photo).clone();
         sensor.kind = info.kind;
@@ -1460,13 +1460,15 @@ pub(super) fn promotion_upgrade(
             if cancel.load(Ordering::Relaxed) {
                 return Err("stopped before the Smart Preview was replaced".into());
             }
+            // Nothing is written into a retired folder, so do not decode for it.
+            folder.check()?;
             let Some(original) = original_only(source) else {
-                return Err("cannot verify the probed original; recheck the photo".into());
+                return Err("cannot verify the probed original; try again".into());
             };
             let crate::media::SourceRef::File { path: original_path, .. } = &original else {
-                return Err("cannot verify the probed original; recheck the photo".into());
+                return Err("cannot verify the probed original; try again".into());
             };
-            let hash = info.content_hash.as_deref().ok_or("cannot verify the probed original; recheck the photo")?;
+            let hash = info.content_hash.as_deref().ok_or("cannot verify the probed original; try again")?;
             let bytes = crate::import::with_verified_source(original_path, hash, || encode_smart(&path, original.load_source()?, lens_key))?;
             Some(bytes)
         } else {
@@ -1518,6 +1520,12 @@ fn smart_jobs(
     let mut n = SmartCounts::default();
     for job in jobs {
         if state.is_some_and(|(st, _)| st.cancel.load(Ordering::Relaxed)) {
+            break;
+        }
+        // A library switch or a folder change retires the folder this run was started for: nothing more can be
+        // written or removed in it, so the rest is one failure instead of a decode for every remaining photo.
+        if let Err(why) = folder.check() {
+            n.fail(job.id, why, state);
             break;
         }
         let id = job.id;
@@ -1633,6 +1641,8 @@ fn build_smart_once(
 ) -> std::result::Result<SmartLook, String> {
     let SmartJob { path, source, ages, availability, refresh_only, .. } = job;
     let (ages, refresh_only) = (*ages, *refresh_only);
+    // A retired folder gets nothing: do not decode an original only to throw the result away at the lock.
+    folder.check()?;
     let candidates = path.candidates();
     let before = proxy_identities(&candidates)?;
     // Refresh can repair an ambiguous legacy file while leaving its bytes available for Undo.
@@ -2678,6 +2688,38 @@ mod smart_provenance_tests {
         super::refresh_stale(&dir, vec![job(&dir, &second_photo, second_source, ages)], &super::FolderEpoch::default());
         assert!(!crate::smart::is_stale_for(&second, true));
         assert!(crate::smart::look_checked(&dir), "a stable scan makes the folder current again");
+    }
+
+    /// Once the folder is retired (a library switch or a location change), the photos still to do are not decoded.
+    #[test]
+    fn a_retired_folder_stops_the_build_before_it_decodes_the_next_original() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = temp("retired-folder").unwrap();
+        let image = lightcraft_raster::Rgb32f::new(32, 24);
+        let folder = super::FolderEpoch::default();
+        let (calls, retire) = (Arc::new(AtomicUsize::new(0)), folder.shared.clone());
+        let seen = calls.clone();
+        let mut session = crate::Session::new();
+        session.media.file_loader = Some(Arc::new(move |_, _, _| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            // the first decode is under way when the library is switched
+            retire.fetch_add(1, Ordering::SeqCst);
+            Ok((image.clone(), Default::default()))
+        }));
+        let ages = Ages { look: true, source: true };
+        let photos: Vec<_> = (1..=3).map(|n| rendered_photo(&dir, n, &format!("{n}.jpg"))).collect();
+        let jobs = photos
+            .iter()
+            .map(|photo| job(&dir, photo, session.media.origin_ref_of(photo, SourceLevel::Preview.max_edge()), ages))
+            .collect::<Vec<_>>();
+        let counts = super::smart_jobs(&dir, None, jobs, None, &folder);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "only the photo under way was decoded");
+        assert_eq!(counts.failed.len(), 2, "that one and one for all the rest: {:?}", counts.failed);
+        assert_eq!(counts.built, 0);
+        for photo in &photos {
+            assert!(!crate::smart::sharded_file_path(&dir, photo).exists());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A build and the opening scan both decode the same stale proxy outside the write lock. The one that commits

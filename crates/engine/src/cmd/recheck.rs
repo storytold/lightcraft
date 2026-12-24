@@ -131,13 +131,7 @@ pub fn apply(s: &mut Session, results: Vec<(Stale, std::result::Result<ProbeInfo
     let mut accepted = Vec::new();
     for (mut item, info) in results {
         let Some(id) = item.current_representative(s) else { continue };
-        let Ok(info) = info else {
-            if item.promotion_deferred && item.source_is_current(&s.reload_tickets) {
-                item.metadata_targets.clear();
-                accepted.push(item);
-            }
-            continue;
-        };
+        let Ok(info) = info else { continue };
         // source facts reach the whole family; metadata is filled only on library photos
         item.metadata_targets.retain(|id| s.catalog.photo(*id).is_some_and(|p| p.in_library()));
         let first = out.updated.len();
@@ -179,7 +173,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Recheck Preview-Only Raws",
         [],
         None,
-        "{all?: bool} — probe again library preview-only raws and ORFs whose support another app or decoder version checked (the app checks the library on open and Local ORFs on a folder visit; `all` rechecks every library preview-only raw and ORF and includes Local ORFs), and journal their refreshed source facts without creating an undo step; virtual-copy metadata (except legacy shutter text, which is repaired), develop settings, and history are kept; files that cannot be read are left for next time → {checked, updated: [ids], cleared: [ids] (develop from their raw data now), deferred?: [[id, reason]] (existing offline preview could not be upgraded)}",
+        "{all?: bool} — probe again library preview-only raws and ORFs whose support another app or decoder version checked (the app checks the library on open and Local ORFs on a folder visit; `all` rechecks every library preview-only raw and ORF and includes Local ORFs), and journal their refreshed source facts without creating an undo step; virtual-copy metadata (except legacy shutter text, which is repaired), develop settings, and history are kept; files that cannot be read are left for next time → {checked, updated: [ids], cleared: [ids] (develop from their raw data now), deferred?: [[id, reason]] (existing offline preview could not be upgraded: the photo takes the file's other facts and stays preview-only until a later recheck)}",
         always,
         recheck
     )]

@@ -262,20 +262,20 @@ fn held_back(s: &mut Session, id: PhotoId, abs: &str, info: &ProbeInfo) -> HashM
 }
 
 /// The probed facts as `photo` takes them: one held back stays preview-only.
-fn facts_for(info: ProbeInfo, photo: &Photo, held: &HashMap<PhotoId, String>) -> ProbeInfo {
-    if held.contains_key(&photo.id) { ProbeInfo { preview_only: photo.preview_only.clone(), ..info } } else { info }
+pub(crate) fn facts_for(info: ProbeInfo, photo: &Photo, held: bool) -> ProbeInfo {
+    if held { ProbeInfo { preview_only: photo.preview_only.clone(), ..info } } else { info }
 }
 
 /// A photo held back keeps the stamp its preview-only state already had, so it is checked again.
-fn keep_stamp(op: Op, photo: &Photo, held: &HashMap<PhotoId, String>) -> Op {
-    if !held.contains_key(&photo.id) {
+pub(crate) fn keep_stamp(op: Op, photo: &Photo, held: bool) -> Op {
+    if !held {
         return op;
     }
     match op {
         Op::SetContent { id, width, height, file_size, content_hash, preview_only, .. } => {
             Op::SetContent { id, width, height, file_size, content_hash, preview_only, preview_checked: photo.preview_checked.clone() }
         }
-        Op::Batch { ops } => Op::Batch { ops: ops.into_iter().map(|op| keep_stamp(op, photo, held)).collect() },
+        Op::Batch { ops } => Op::Batch { ops: ops.into_iter().map(|op| keep_stamp(op, photo, true)).collect() },
         other => other,
     }
 }
@@ -311,12 +311,13 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(info) = &probed
             && takes_destination_facts(member, info)
         {
-            let info = &facts_for(info.clone(), member, &held);
+            let member_held = held.contains_key(&member.id);
+            let info = &facts_for(info.clone(), member, member_held);
             let lens = convert::lens_ops(member.id, member, info);
             if convert::file_changed(member, info) || !lens.is_empty() {
                 stale_misses.push(member.id);
             }
-            ops.extend(convert::content_op(member.id, member, info).map(|op| keep_stamp(op, member, &held)));
+            ops.extend(convert::content_op(member.id, member, info).map(|op| keep_stamp(op, member, member_held)));
             ops.extend(convert::reload_wb_op(member, info, &member.meta.camera, true));
             ops.extend(lens);
         }
@@ -328,7 +329,8 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     let mut confirmed = false;
     let mut never_read = false;
     if let Some(info) = probed {
-        let info = facts_for(info, ph, &held);
+        let photo_held = held.contains_key(&id);
+        let info = facts_for(info, ph, photo_held);
         confirmed = info.content_hash.is_some() && !convert::file_changed(ph, &info);
         let known_type = !info.format.is_empty();
         if known_type && let Some(Op::Relink { format, kind, .. }) = ops.first_mut() {
@@ -336,7 +338,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
             *kind = (ph.kind != info.kind).then_some(info.kind);
         }
         let format = if known_type { &info.format } else { &ph.format };
-        ops.extend(convert::content_facts_op(id, ph, format, &info).map(|op| keep_stamp(op, ph, &held)));
+        ops.extend(convert::content_facts_op(id, ph, format, &info).map(|op| keep_stamp(op, ph, photo_held)));
         // the same bytes at a new place keep the person's corrected names (only empty fields are filled);
         // a replacement is another file, and its facts win
         let same_content = confirmed;
