@@ -1,7 +1,12 @@
 //! Browser storage, asynchronous: OPFS (Origin Private File System) when the page can write it
 //! from the main thread (`FileSystemFileHandle.createWritable`), else IndexedDB. Used from the
-//! window and from render workers alike. Keys are `/`-separated paths (OPFS directories; plain
-//! IndexedDB keys).
+//! window and from render workers alike. File keys are `/`-separated paths (OPFS directories or
+//! IndexedDB string keys).
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::panic::UnwindSafe;
+use std::rc::Rc;
 
 use js_sys::{Reflect, Uint8Array};
 use wasm_bindgen::prelude::*;
@@ -14,8 +19,14 @@ const IDB_STORE: &str = "files";
 
 #[derive(Clone)]
 pub enum Backend {
-    Opfs(FileSystemDirectoryHandle),
+    Opfs { root: FileSystemDirectoryHandle, pending_creates: Rc<RefCell<BTreeMap<String, PendingCreate>>> },
     Idb(IdbDatabase),
+}
+
+#[derive(Clone)]
+pub struct PendingCreate {
+    handle: FileSystemFileHandle,
+    empty_modified: Option<f64>,
 }
 
 fn err(e: JsValue) -> String {
@@ -63,42 +74,64 @@ fn opfs_writable() -> bool {
         .is_some_and(|f| f.is_function())
 }
 
-/// Resolve an IndexedDB request.
-async fn idb_req(req: &web_sys::IdbRequest) -> Result<JsValue, String> {
-    let r1 = req.clone();
-    let p = js_sys::Promise::new(&mut |resolve, reject| {
-        let r2 = r1.clone();
-        let ok = Closure::once_into_js(move || {
-            let _ = resolve.call1(&JsValue::NULL, &r2.result().unwrap_or(JsValue::UNDEFINED));
+/// Handle the result while the transaction is active, so the handler can queue another request.
+fn idb_request(
+    req: &web_sys::IdbRequest,
+    on_success: impl FnOnce(JsValue) -> Result<JsValue, JsValue> + Clone + UnwindSafe + 'static,
+) -> js_sys::Promise {
+    js_sys::Promise::new(&mut |resolve, reject| {
+        let result_req = req.clone();
+        let on_success = on_success.clone();
+        let reject_result = reject.clone();
+        let ok = Closure::once_into_js(move || match result_req.result().and_then(on_success) {
+            Ok(v) => {
+                let _ = resolve.call1(&JsValue::NULL, &v);
+            }
+            Err(e) => {
+                let _ = reject_result.call1(&JsValue::NULL, &e);
+            }
         });
         let fail = Closure::once_into_js(move |e: JsValue| {
             let _ = reject.call1(&JsValue::NULL, &e);
         });
-        r1.set_onsuccess(Some(ok.unchecked_ref()));
-        r1.set_onerror(Some(fail.unchecked_ref()));
-    });
-    JsFuture::from(p).await.map_err(err)
+        req.set_onsuccess(Some(ok.unchecked_ref()));
+        req.set_onerror(Some(fail.unchecked_ref()));
+    })
 }
 
-/// Wait for an IndexedDB transaction to commit.
-async fn idb_done(tx: &web_sys::IdbTransaction) -> Result<(), String> {
+async fn idb_req(req: &web_sys::IdbRequest) -> Result<JsValue, String> {
+    JsFuture::from(idb_request(req, Ok)).await.map_err(err)
+}
+
+/// Recovery lengths use array keys so they can never collide with file paths.
+fn idb_size_key(path: &str) -> js_sys::Array {
+    js_sys::Array::of1(&path.into())
+}
+
+/// Wait for the commit or abort. A request error may fire before the transaction has aborted.
+async fn idb_done(tx: &web_sys::IdbTransaction, queued: Result<web_sys::IdbRequest, JsValue>) -> Result<(), String> {
+    if let Err(e) = queued {
+        // A synchronous exception does not abort earlier requests in the transaction.
+        let _ = tx.abort();
+        return Err(err(e));
+    }
     let t1 = tx.clone();
     let p = js_sys::Promise::new(&mut |resolve, reject| {
         let ok = Closure::once_into_js(move || {
             let _ = resolve.call0(&JsValue::NULL);
         });
-        let rej = reject.clone();
-        let fail = Closure::once_into_js(move |e: JsValue| {
-            let _ = rej.call1(&JsValue::NULL, &e);
-        });
-        let abort = Closure::once_into_js(move |e: JsValue| {
-            let _ = reject.call1(&JsValue::NULL, &e);
+        let abort = Closure::once_into_js(move || {
+            let _ = reject.call0(&JsValue::NULL);
         });
         t1.set_oncomplete(Some(ok.unchecked_ref()));
-        t1.set_onerror(Some(fail.unchecked_ref()));
         t1.set_onabort(Some(abort.unchecked_ref()));
     });
-    JsFuture::from(p).await.map(|_| ()).map_err(err)
+    JsFuture::from(p).await.map(|_| ()).map_err(|_| {
+        Reflect::get(tx.as_ref(), &"error".into())
+            .ok()
+            .and_then(|e| dom_exception_name(&e))
+            .unwrap_or_else(|| "IndexedDB transaction aborted".to_string())
+    })
 }
 
 impl Backend {
@@ -109,7 +142,7 @@ impl Backend {
             && let Some(sm) = storage_manager()
         {
             match JsFuture::from(sm.get_directory()).await {
-                Ok(root) => return Ok(Backend::Opfs(root.unchecked_into())),
+                Ok(root) => return Ok(Backend::Opfs { root: root.unchecked_into(), pending_creates: Rc::default() }),
                 Err(e) => log::warn!("OPFS unavailable ({}); using IndexedDB", err(e)),
             }
         }
@@ -136,7 +169,7 @@ impl Backend {
     /// "opfs" or "idb" (workers open the same kind).
     pub fn kind(&self) -> &'static str {
         match self {
-            Backend::Opfs(_) => "opfs",
+            Backend::Opfs { .. } => "opfs",
             Backend::Idb(_) => "idb",
         }
     }
@@ -178,20 +211,46 @@ impl Backend {
 
     /// A whole file, or `None` if it doesn't exist.
     pub async fn read(&self, path: &str) -> Result<Option<Vec<u8>>, String> {
+        self.read_with_limit(path, None).await
+    }
+
+    /// With a byte limit, return `None` if the size is unknown or exceeds the limit.
+    pub async fn read_with_limit(&self, path: &str, max_bytes: Option<usize>) -> Result<Option<Vec<u8>>, String> {
         match self {
-            Backend::Opfs(root) => {
+            Backend::Opfs { root, .. } => {
                 let Some(h) = Self::opfs_file(root, path, false).await? else { return Ok(None) };
                 let file: web_sys::File = JsFuture::from(h.get_file()).await.map_err(err)?.unchecked_into();
+                if max_bytes.is_some_and(|limit| file.size() > limit as f64) {
+                    return Ok(None);
+                }
                 let buf = JsFuture::from(file.array_buffer()).await.map_err(err)?;
                 Ok(Some(Uint8Array::new(&buf).to_vec()))
             }
             Backend::Idb(db) => {
                 let (_tx, store) = Self::idb_store(db, false)?;
-                let v = idb_req(&store.get(&path.into()).map_err(err)?).await?;
+                let v = if let Some(limit) = max_bytes {
+                    let size = store.get(idb_size_key(path).as_ref()).map_err(err)?;
+                    let key = JsValue::from_str(path);
+                    let read = idb_request(&size, move |size| {
+                        if size.as_f64().is_some_and(|n| n.fract() == 0.0 && (0.0..=limit as f64).contains(&n)) {
+                            let req = store.get(&key)?;
+                            Ok(idb_request(&req, Ok).into())
+                        } else {
+                            Ok(JsValue::UNDEFINED)
+                        }
+                    });
+                    JsFuture::from(read).await.map_err(err)?
+                } else {
+                    idb_req(&store.get(&path.into()).map_err(err)?).await?
+                };
                 if v.is_undefined() || v.is_null() {
                     return Ok(None);
                 }
-                Ok(Some(Uint8Array::new(&v).to_vec()))
+                let bytes = Uint8Array::new(&v);
+                if max_bytes.is_some_and(|limit| bytes.length() as usize > limit) {
+                    return Ok(None);
+                }
+                Ok(Some(bytes.to_vec()))
             }
         }
     }
@@ -201,31 +260,107 @@ impl Backend {
         self.write_at(path, None, data).await
     }
 
+    /// Keep a recovery copy without replacing an entry that appeared after start-up.
+    /// The library flush serializes creates and keeps the failed operation queued under its path.
+    pub async fn create(&self, path: &str, data: &[u8]) -> Result<(), String> {
+        if !crate::safety::tab_lock_held() {
+            return Err(crate::files::RECOVERY_LOCK_REQUIRED.into());
+        }
+        match self {
+            Backend::Opfs { root, pending_creates } => Self::opfs_create(root, pending_creates, path, data).await,
+            Backend::Idb(db) => {
+                let (tx, store) = Self::idb_store(db, true)?;
+                let size = JsValue::from_f64(data.len() as f64);
+                let queued =
+                    store.add_with_key(&Uint8Array::from(data), &path.into()).and_then(|_| store.put_with_key(&size, idb_size_key(path).as_ref()));
+                idb_done(&tx, queued).await
+            }
+        }
+    }
+
+    async fn opfs_create(
+        root: &FileSystemDirectoryHandle,
+        pending: &RefCell<BTreeMap<String, PendingCreate>>,
+        path: &str,
+        data: &[u8],
+    ) -> Result<(), String> {
+        use crate::files::{OpfsCreateRetry, opfs_create_retry};
+
+        // The page lock covers the absence check and create, which OPFS can't do in one step.
+        let collision = || format!("{path} already exists");
+        let mut attempt = if let Some(current) = Self::opfs_file(root, path, false).await? {
+            let attempt = pending.borrow().get(path).cloned().ok_or_else(collision)?;
+            let same = JsFuture::from(attempt.handle.is_same_entry(&current)).await.map_err(err)?;
+            if same.as_bool() != Some(true) {
+                pending.borrow_mut().remove(path);
+                return Err(collision());
+            }
+
+            attempt
+        } else {
+            pending.borrow_mut().remove(path);
+            let handle = Self::opfs_file(root, path, true).await?.ok_or("can't create file")?;
+            // Keep the handle even if the first metadata read fails.
+            let attempt = PendingCreate { handle, empty_modified: None };
+            pending.borrow_mut().insert(path.to_string(), attempt.clone());
+            attempt
+        };
+
+        // isSameEntry can compare locators. Also check that the empty entry hasn't changed.
+        let file: web_sys::File = JsFuture::from(attempt.handle.get_file()).await.map_err(err)?.unchecked_into();
+        match opfs_create_retry(&mut attempt.empty_modified, file.last_modified(), file.size(), data, async || {
+            let buf = JsFuture::from(file.array_buffer()).await.map_err(err)?;
+            Ok(Uint8Array::new(&buf).to_vec())
+        })
+        .await?
+        {
+            OpfsCreateRetry::Write => {}
+            OpfsCreateRetry::Committed => {
+                pending.borrow_mut().remove(path);
+                return Ok(());
+            }
+            OpfsCreateRetry::Collision => {
+                pending.borrow_mut().remove(path);
+                return Err(collision());
+            }
+        }
+        // Retain the original empty timestamp if the stream write needs another retry.
+        let handle = attempt.handle.clone();
+        pending.borrow_mut().insert(path.to_string(), attempt);
+        Self::opfs_write(&handle, None, data).await?;
+        pending.borrow_mut().remove(path);
+        Ok(())
+    }
+
+    async fn opfs_write(handle: &FileSystemFileHandle, offset: Option<usize>, data: &[u8]) -> Result<(), String> {
+        let opts = web_sys::FileSystemCreateWritableOptions::new();
+        opts.set_keep_existing_data(offset.is_some());
+        let w: web_sys::FileSystemWritableFileStream =
+            JsFuture::from(handle.create_writable_with_options(&opts)).await.map_err(err)?.unchecked_into();
+        let res = async {
+            if let Some(off) = offset {
+                JsFuture::from(w.truncate_with_f64(off as f64).map_err(err)?).await.map_err(err)?;
+                JsFuture::from(w.seek_with_f64(off as f64).map_err(err)?).await.map_err(err)?;
+            }
+            JsFuture::from(w.write_with_js_u8_array(&Uint8Array::from(data)).map_err(err)?).await.map_err(err)?;
+            Ok::<(), String>(())
+        }
+        .await;
+        match res {
+            Ok(()) => JsFuture::from(w.close()).await.map(|_| ()).map_err(err),
+            Err(e) => {
+                let _ = JsFuture::from(w.abort()).await;
+                Err(e)
+            }
+        }
+    }
+
     /// Write `data` at `offset` keeping the bytes before it (`None`: replace the file). Atomic.
     pub async fn write_at(&self, path: &str, offset: Option<usize>, data: &[u8]) -> Result<(), String> {
         match self {
-            Backend::Opfs(root) => {
+            Backend::Opfs { root, .. } => {
                 let h = Self::opfs_file(root, path, true).await?.ok_or("can't create file")?;
-                let opts = web_sys::FileSystemCreateWritableOptions::new();
-                opts.set_keep_existing_data(offset.is_some());
-                let w: web_sys::FileSystemWritableFileStream =
-                    JsFuture::from(h.create_writable_with_options(&opts)).await.map_err(err)?.unchecked_into();
-                let res = async {
-                    if let Some(off) = offset {
-                        JsFuture::from(w.truncate_with_f64(off as f64).map_err(err)?).await.map_err(err)?;
-                        JsFuture::from(w.seek_with_f64(off as f64).map_err(err)?).await.map_err(err)?;
-                    }
-                    JsFuture::from(w.write_with_js_u8_array(&Uint8Array::from(data)).map_err(err)?).await.map_err(err)?;
-                    Ok::<(), String>(())
-                }
-                .await;
-                match res {
-                    Ok(()) => JsFuture::from(w.close()).await.map(|_| ()).map_err(err),
-                    Err(e) => {
-                        let _ = JsFuture::from(w.abort()).await;
-                        Err(e)
-                    }
-                }
+                Self::opfs_write(&h, offset, data).await
             }
             Backend::Idb(db) => {
                 let (tx, store) = Self::idb_store(db, true)?;
@@ -240,8 +375,8 @@ impl Backend {
                     }
                     None => Uint8Array::from(data),
                 };
-                store.put_with_key(&value, &path.into()).map_err(err)?;
-                idb_done(&tx).await
+                let queued = store.put_with_key(&value, &path.into()).and_then(|_| store.delete(idb_size_key(path).as_ref()));
+                idb_done(&tx, queued).await
             }
         }
     }
@@ -249,7 +384,7 @@ impl Backend {
     /// Is there a file at `path`?
     pub async fn exists(&self, path: &str) -> Result<bool, String> {
         match self {
-            Backend::Opfs(root) => Ok(Self::opfs_file(root, path, false).await?.is_some()),
+            Backend::Opfs { root, .. } => Ok(Self::opfs_file(root, path, false).await?.is_some()),
             Backend::Idb(db) => {
                 let (_tx, store) = Self::idb_store(db, false)?;
                 let n = idb_req(&store.count_with_key(&path.into()).map_err(err)?).await?;
@@ -260,7 +395,7 @@ impl Backend {
 
     pub async fn remove(&self, path: &str) -> Result<(), String> {
         match self {
-            Backend::Opfs(root) => {
+            Backend::Opfs { root, .. } => {
                 let Some((dir, name)) = Self::parent(root, path, false).await? else { return Ok(()) };
                 match JsFuture::from(dir.remove_entry(&name)).await {
                     Ok(_) => Ok(()),
@@ -270,8 +405,8 @@ impl Backend {
             }
             Backend::Idb(db) => {
                 let (tx, store) = Self::idb_store(db, true)?;
-                store.delete(&path.into()).map_err(err)?;
-                idb_done(&tx).await
+                let queued = store.delete(&path.into()).and_then(|_| store.delete(idb_size_key(path).as_ref()));
+                idb_done(&tx, queued).await
             }
         }
     }
@@ -283,7 +418,7 @@ impl Backend {
     /// never "absent" (#1507).
     pub async fn is_folder(&self, path: &str) -> Result<bool, String> {
         match self {
-            Backend::Opfs(root) => {
+            Backend::Opfs { root, .. } => {
                 let mut dir = root.clone();
                 for p in path.split('/').filter(|p| !p.is_empty()) {
                     let opts = FileSystemGetDirectoryOptions::new();
@@ -313,7 +448,7 @@ impl Backend {
     /// Names of the files directly inside `dir`.
     pub async fn list(&self, dir: &str) -> Result<Vec<String>, String> {
         match self {
-            Backend::Opfs(root) => {
+            Backend::Opfs { root, .. } => {
                 // `parent` of a child path is `dir` itself
                 let Some((handle, _)) = Self::parent(root, &format!("{dir}/-"), false).await? else { return Ok(Vec::new()) };
                 dir_keys(&handle).await
@@ -336,7 +471,7 @@ impl Backend {
     /// Delete everything (the "reset" escape hatch: `?reset` in the URL).
     pub async fn clear(&self) -> Result<(), String> {
         match self {
-            Backend::Opfs(root) => {
+            Backend::Opfs { root, .. } => {
                 for name in dir_keys(root).await? {
                     let opts = web_sys::FileSystemRemoveOptions::new();
                     opts.set_recursive(true);
@@ -346,8 +481,7 @@ impl Backend {
             }
             Backend::Idb(db) => {
                 let (tx, store) = Self::idb_store(db, true)?;
-                store.clear().map_err(err)?;
-                idb_done(&tx).await
+                idb_done(&tx, store.clear()).await
             }
         }
     }
