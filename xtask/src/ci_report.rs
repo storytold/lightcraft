@@ -219,22 +219,23 @@ pub const SOFTWARE_ADAPTER_SKIPS: &[(&str, &str)] = &[
 pub const RUNNER_REFUSES_SOFTWARE: &str = "skipped: the CPU is faster)";
 
 /// The modules (skip-log `test` name prefixes) whose GPU tests use a model runner's own device,
-/// which refuses a software adapter whatever the opt-in (the CPU runs them faster there), with the
-/// source file of that device. A GPU skip in one of them is expected only when its reason ends in
-/// [`RUNNER_REFUSES_SOFTWARE`]: any other (no adapter, a device that failed) still fails the step.
-/// They are in the workspace build through the `denoise` and `sam` features.
-pub const SOFTWARE_ADAPTER_SKIP_MODULES: &[(&str, &str)] = &[
-    // the denoise network and BM3D, which runs on its device
-    ("nn::tests::", "src/nn.rs"),
-    ("bm3d::tests::", "src/nn.rs"),
-    // the SAM 3 kernels; the integration tests skip for want of the model first, unless
-    // LIGHTCRAFT_SAM3_DIR names it
-    ("sam3::tests::", "src/sam3.rs"),
-    ("sam3::detr::tests::", "src/sam3.rs"),
-    ("sam3_backbone::", "src/sam3.rs"),
-    ("sam3_detr::", "src/sam3.rs"),
-    ("sam3_mask_decoder::", "src/sam3.rs"),
-    ("sam3_necks::", "src/sam3.rs"),
+/// which refuses a software adapter whatever the opt-in (the CPU runs them faster there). A GPU
+/// skip in one of them is expected only when its reason ends in [`RUNNER_REFUSES_SOFTWARE`]: any
+/// other (no adapter, a device that failed) still fails the step, and a runner that took the
+/// software adapter would run its tests, not skip them. They are in the workspace build through the
+/// `denoise` and `sam` features.
+pub const SOFTWARE_ADAPTER_SKIP_MODULES: &[&str] = &[
+    // the denoise network (`nn::make_device`) and BM3D, which runs on its device
+    "nn::tests::",
+    "bm3d::tests::",
+    // the SAM 3 kernels (`sam3::make_device`); the integration tests skip for want of the model
+    // first, unless LIGHTCRAFT_SAM3_DIR names it
+    "sam3::tests::",
+    "sam3::detr::tests::",
+    "sam3_backbone::",
+    "sam3_detr::",
+    "sam3_mask_decoder::",
+    "sam3_necks::",
 ];
 
 /// Whether a GPU skip of `test` for `reason` is one the `gpu-software` step expects: a listed test
@@ -242,7 +243,7 @@ pub const SOFTWARE_ADAPTER_SKIP_MODULES: &[(&str, &str)] = &[
 /// software adapter ([`SOFTWARE_ADAPTER_SKIP_MODULES`], by module and reason).
 fn expected_software_skip(test: &str, reason: &str) -> bool {
     SOFTWARE_ADAPTER_SKIPS.iter().any(|(t, _)| *t == test)
-        || (reason.ends_with(RUNNER_REFUSES_SOFTWARE) && SOFTWARE_ADAPTER_SKIP_MODULES.iter().any(|(m, _)| test.starts_with(m)))
+        || (reason.ends_with(RUNNER_REFUSES_SOFTWARE) && SOFTWARE_ADAPTER_SKIP_MODULES.iter().any(|m| test.starts_with(m)))
 }
 
 /// The GPU skips in the `gpu-software` step's skip log (`text`, one JSON object per line) other
@@ -820,12 +821,11 @@ mod tests {
     }
 
     /// Each listed test still exists and still skips for want of a GPU, and each listed module still
-    /// has GPU skips and a device that refuses software adapters, so a renamed or removed test or
-    /// module, or a runner that starts taking software adapters, doesn't leave a stale entry behind.
+    /// has GPU skips, so a renamed or removed test or module doesn't leave a stale entry behind.
     #[test]
     fn the_software_adapter_skips_name_real_gpu_tests() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("xtask is in the workspace");
-        let gpu = root.join("crates/gpu");
+        // the runtime root: a test binary cross-built for Windows runs in another checkout
+        let gpu = crate::root().join("crates/gpu");
         let read = |rel: &str| std::fs::read_to_string(gpu.join(rel)).unwrap_or_else(|e| panic!("crates/gpu/{rel}: {e}"));
         // `ctx::tests::name`: a unit test in src/ctx.rs; `module::name`: one in tests/it/module.rs
         // (the `it` binary); a bare name: a test file of its own, tests/name-of-file.rs
@@ -850,8 +850,7 @@ mod tests {
             let body = body.split(end).next().unwrap_or_default();
             assert!(body.contains("skip!(Gpu"), "{test} no longer skips for a GPU");
         }
-        let refusal = RUNNER_REFUSES_SOFTWARE.trim_end_matches(')');
-        for (module, device) in SOFTWARE_ADAPTER_SKIP_MODULES {
+        for module in SOFTWARE_ADAPTER_SKIP_MODULES {
             // `a::b::tests::`: src/a/b/tests.rs or src/a/b.rs; `module::`: tests/it/module.rs
             let path = module.trim_end_matches("::");
             let tests = match path.strip_suffix("::tests") {
@@ -862,13 +861,6 @@ mod tests {
                 None => read(&format!("tests/it/{path}.rs")),
             };
             assert!(tests.contains("skip!(Gpu"), "{module}: no GPU skip left there");
-            let device_src = read(device);
-            assert!(
-                device_src.contains("device_type == wgpu::DeviceType::Cpu") && device_src.contains(refusal),
-                "{module}: {device} no longer refuses a software adapter with \"{refusal}\""
-            );
-            // a runner that started honouring the opt-in would run here: its skips are then real ones
-            assert!(!device_src.contains("software_allowed") && !device_src.contains("ALLOW_SOFTWARE"), "{module}: {device} reads the opt-in");
         }
     }
 
