@@ -578,18 +578,60 @@ fn an_agents_synchronize_acts_on_its_scan() {
 }
 
 /// The window goes on while an agent's synchronize scans: a photo rated meanwhile doesn't make it fail, the folder is
-/// scanned again.
+/// scanned again. The rating stays, whatever the photo's sidecar says, and so does a scan another agent made for itself.
 #[test]
 fn an_agents_synchronize_scans_again_when_a_photo_changed_meanwhile() {
     let dir = Scratch::new("agent-again");
     let mut h = changed_folder(&dir);
-    let (answer, gate) = ask_with_reads_held(&mut h, "folder.synchronize", json!({"path": dir.path("trip")}));
+    h.app.run("library.xmpPreferences", json!({"autoWrite": false})).unwrap();
+    let xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="5"/></rdf:RDF></x:xmpmeta>"#;
+    std::fs::write(dir.path("trip/a.xmp"), xmp).unwrap();
+    let saved = std::time::SystemTime::now() + Duration::from_secs(60);
+    std::fs::File::options().write(true).open(dir.path("trip/a.xmp")).unwrap().set_modified(saved).unwrap();
+    let (answer, gate) = ask_with_reads_held(&mut h, "folder.synchronize", json!({"path": dir.path("trip"), "readMetadata": true}));
     let a = h.app.session.catalog.photos().find(|p| p.file_name == "a.png").unwrap().id;
     h.app.run("photo.rate", json!({"ids": [a.0], "rating": 3})).unwrap();
+    let read = |_: &str| Ok(lightcraft_engine::media::ProbeInfo { format: "PNG".into(), ..Default::default() });
+    h.app.session.media.file_probe = Some(Arc::new(read));
+    let r = h.request("engine.execute", json!({"command": "folder.scanChanges", "params": {"path": dir.path("trip")}}), T);
+    assert_eq!(r["result"]["metadata"].as_array().map(Vec::len), Some(1), "{r}");
+    write_png(&dir.path("trip/d.png"), 4);
     gate.store(true, Ordering::Relaxed);
     let r = answered(&mut h, &answer);
-    assert_eq!(r["result"]["imported"], 1, "{r}");
+    assert_eq!(r["result"]["imported"], 2, "by a scan of its own: {r}");
+    assert!(h.app.session.folder_changes.is_some(), "the other agent's is still there");
     assert_eq!(h.app.session.catalog.photo(a).unwrap().rating, 3);
+    assert_eq!((&r["result"]["read"], r["result"]["failed"].as_array().map(Vec::len)), (&json!(0), Some(1)), "{r}");
+}
+
+/// Callers that gave up leave their scans behind.
+#[test]
+fn an_agents_scans_do_not_pile_up() {
+    let dir = Scratch::new("agent-pile");
+    let mut h = changed_folder(&dir);
+    let params = json!({"path": dir.path("trip")});
+    let (first, gate) = ask_with_reads_held(&mut h, "folder.scanChanges", params.clone());
+    let ask = json!({"command": "folder.scanChanges", "params": params});
+    let mut asked = vec![first];
+    let refused = loop {
+        let answer = h.send("engine.execute", ask.clone()).unwrap();
+        for _ in 0..3 {
+            h.step();
+        }
+        match answer.try_recv() {
+            Ok(r) => break r,
+            Err(_) => asked.push(answer),
+        }
+        assert!(asked.len() < 50, "no end to them");
+    };
+    assert!(refused["error"].to_string().contains("being scanned already"), "{refused}");
+    gate.store(true, Ordering::Relaxed);
+    for answer in &asked {
+        answered(&mut h, answer);
+    }
+    let r = h.request("engine.execute", ask, T);
+    assert_eq!(r["ok"], true, "one can be asked for again: {r}");
 }
 
 #[test]

@@ -83,11 +83,18 @@ pub fn plan(s: &mut Session, p: &Value) -> Result<(Changes, SyncChoice)> {
         // the person agreed to what a scan showed: never act on something else
         None if scanned => return Err(bad(C, format!("{path} or the scan mode changed since it was scanned: scan again"))),
         None => {
-            let input = SyncInput::new(s, &path, bool_or(p, "disk", false)).map_err(|e| bad(C, e.to_string()))?;
-            Changes::Scan(input, requested.unwrap_or_default())
+            let (input, mode) = plan_own_scan(s, p)?;
+            Changes::Scan(input, mode)
         }
     };
     Ok((changes, choice))
+}
+
+/// What `folder.synchronize` with `p` scans when it acts on no scan made before.
+pub fn plan_own_scan(s: &mut Session, p: &Value) -> Result<(SyncInput, SyncMode)> {
+    const C: &str = "folder.synchronize";
+    let (path, mode) = (path(p, C)?, mode(p, C)?.unwrap_or_default());
+    Ok((SyncInput::new(s, &path, bool_or(p, "disk", false)).map_err(|e| bad(C, e.to_string()))?, mode))
 }
 
 /// The answer of `folder.synchronize`.

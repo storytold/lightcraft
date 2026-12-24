@@ -12,7 +12,7 @@ use std::sync::mpsc::Sender;
 use lightcraft_engine::activity::{Cancel, TaskGuard};
 use lightcraft_engine::cmd::sync as commands;
 use lightcraft_engine::sync::{
-    FolderChanges, SyncChoice, SyncCommit, SyncInput, SyncJob, SyncMode, SyncProgress, SyncReport, SyncStep, scan_with_mode,
+    FolderChanges, PhotosAsked, SyncChoice, SyncCommit, SyncInput, SyncJob, SyncMode, SyncProgress, SyncReport, SyncStep, scan_with_mode,
 };
 use serde_json::{Value, json};
 
@@ -20,6 +20,9 @@ use crate::LightcraftApp;
 use crate::control::{Outcome, failure, success};
 use crate::state::{Dialog, SyncCounts};
 use crate::theme::Tokens;
+
+/// What a scan's row is called.
+const LOOKING: &str = "Looking for changes";
 
 /// A running scan of the dialog's folder.
 pub struct SyncTask {
@@ -82,7 +85,7 @@ pub fn open(app: &mut LightcraftApp, path: &str, name: &str, disk: bool) -> Resu
     std::thread::spawn(job);
     #[cfg(target_arch = "wasm32")]
     job();
-    let guard = app.session.activity.start("sync", "Looking for changes", Cancel::Flag(progress.files.cancel.clone()));
+    let guard = app.session.activity.start("sync", LOOKING, Cancel::Flag(progress.files.cancel.clone()));
     guard.detail(name);
     let library = app.session.library_generation();
     app.sync = Some(SyncTask { library, path: path.to_string(), name: name.to_string(), progress, rx, guard });
@@ -411,36 +414,49 @@ fn ask_synchronize(app: &mut LightcraftApp, id: &'static str, p: &Value, reply: 
         // (checked; a replay of the journal would find it ended)
         o.remove("interaction");
     }
-    synchronize_for(app, id, Asked { params, reply }, true)
-}
-
-/// Do what was `asked`. The window goes on while the folder is scanned: if a photo of it changes meanwhile, what the
-/// scan found is out of date, and the folder is scanned once more (`again`).
-fn synchronize_for(app: &mut LightcraftApp, id: &'static str, asked: Asked, again: bool) -> Result<(), String> {
-    let (changes, choice) = commands::plan(&mut app.session, &asked.params).map_err(|e| e.to_string())?;
-    let (input, mode) = match changes {
+    let (changes, choice) = commands::plan(&mut app.session, &params).map_err(|e| e.to_string())?;
+    let asked = Asked { params, reply };
+    match changes {
         commands::Changes::Known(changes) => {
             let name = changes.path.clone();
             start_run(app, &name, changes, choice).map_err(|e| format!("{id}: {e}"))?;
             answer_when_done(app, asked);
-            return Ok(());
+            Ok(())
         }
-        commands::Changes::Scan(input, mode) => (input, mode),
-    };
+        commands::Changes::Scan(input, mode) => scan_and_run(app, id, asked, (input, mode), choice, None),
+    }
+}
+
+/// Do what was `asked` once the folder is scanned. The window goes on until then: if a photo of the folder changes
+/// meanwhile, what the scan found is out of date, and the folder is scanned once more. `before`: its photos when the
+/// first scan began, for the second one.
+fn scan_and_run(
+    app: &mut LightcraftApp,
+    id: &'static str,
+    asked: Asked,
+    (input, mode): (SyncInput, SyncMode),
+    choice: SyncChoice,
+    before: Option<PhotosAsked>,
+) -> Result<(), String> {
     scan_for(app, input, mode, move |app, scanned| {
         let reply = asked.reply.clone();
         let named = |e: String| format!("{id}: {e}");
         let started = scanned.and_then(|changes| changes.there().map_err(|e| e.to_string())).map_err(named).and_then(|changes| {
             let path = changes.path.clone();
             can_run(app).map_err(named)?;
+            let again = before.is_none();
+            let photos = before.unwrap_or_else(|| changes.photos());
             // (nobody was shown this scan: the last one someone was shown stays)
             match still_current(app, &path, changes) {
                 Some(changes) => {
-                    start_run(app, &path, changes, choice).map_err(named)?;
+                    start_run(app, &path, changes.asked_with(photos), choice).map_err(named)?;
                     answer_when_done(app, asked);
                     Ok(())
                 }
-                None if again => synchronize_for(app, id, asked, false),
+                None if again => {
+                    let own = commands::plan_own_scan(&mut app.session, &asked.params).map_err(|e| e.to_string())?;
+                    scan_and_run(app, id, asked, own, choice, Some(photos))
+                }
                 None => Err(named(format!("{path} changed each time it was scanned: try again"))),
             }
         });
@@ -465,6 +481,10 @@ pub(crate) fn answer_when_done(app: &mut LightcraftApp, asked: Asked) {
     }
 }
 
+/// How many scans the control channel's requests can have at work at once. A caller stops waiting after a minute, but
+/// its scan goes on: without a limit, asking again and again would pile up scans of a slow disk.
+const MAX_SCANS: usize = 4;
+
 /// Scan on a worker thread under a row in the activity stack; `end` gets the changes, or why there are none.
 fn scan_for(
     app: &mut LightcraftApp,
@@ -472,6 +492,9 @@ fn scan_for(
     mode: SyncMode,
     end: impl FnOnce(&mut LightcraftApp, Result<FolderChanges, String>) + Send + 'static,
 ) -> Result<(), String> {
+    if app.tasks.count(LOOKING) >= MAX_SCANS {
+        return Err(format!("{MAX_SCANS} folders are being scanned already: wait for one to end"));
+    }
     let library = app.session.library_generation();
     let progress = Arc::new(SyncProgress::default());
     let cancel = progress.files.cancel.clone();
@@ -488,7 +511,7 @@ fn scan_for(
         };
         end(app, scanned);
     };
-    crate::tasks::spawn_tracked(app, "Looking for changes", "sync", cancel, work, done)?;
+    crate::tasks::spawn_tracked(app, LOOKING, "sync", cancel, work, done)?;
     crate::tasks::follow(app, move |row| {
         let (done, total, detail) = scan_row(&counted, &name);
         row.progress(done, total);

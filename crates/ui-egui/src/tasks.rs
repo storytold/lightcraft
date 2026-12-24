@@ -41,6 +41,11 @@ impl Tasks {
         self.running.is_empty()
     }
 
+    /// How many tasks called `label` are running.
+    pub(crate) fn count(&self, label: &str) -> usize {
+        self.running.iter().filter(|t| t.label == label).count()
+    }
+
     /// What is running (`ui.inspect` → `tasks`).
     pub fn labels(&self) -> Vec<String> {
         self.running.iter().map(|t| t.label.clone()).collect()

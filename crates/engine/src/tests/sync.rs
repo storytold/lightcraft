@@ -953,7 +953,11 @@ fn a_batch_that_ran_to_its_end_is_counted_as_done() {
 /// Ready a synchronize of the trip folder and do its work, keeping the steps for the test to
 /// commit when it likes.
 fn readied(s: &mut Session, dir: &Scratch, choice: crate::sync::SyncChoice) -> (Vec<crate::sync::SyncStep>, crate::sync::SyncCommit) {
-    let changes = crate::sync::scan(s, &dir.path("trip"), false).unwrap();
+    readied_of(s, &dir.path("trip"), choice)
+}
+
+fn readied_of(s: &mut Session, folder: &str, choice: crate::sync::SyncChoice) -> (Vec<crate::sync::SyncStep>, crate::sync::SyncCommit) {
+    let changes = crate::sync::scan(s, folder, false).unwrap();
     let (work, commit) = crate::sync::SyncJob::start(s, changes, choice).unwrap();
     let mut steps = Vec::new();
     work.run(&crate::sync::SyncProgress::default(), |step| {
@@ -996,6 +1000,16 @@ fn a_late_scan_of_another_folder_leaves_the_newer_scan_kept() {
         s.keep_folder_changes(crate::sync::scan_with(input, &Default::default())).unwrap();
     }
     assert!(s.take_folder_changes(&dir.path("trip/day1")).is_some());
+}
+
+/// Also when the changes kept are another folder's by then.
+#[test]
+fn a_scan_that_ends_after_a_newer_one_of_its_folder_is_refused() {
+    let dir = Scratch::new("superseded-scan");
+    let mut s = library(&dir);
+    let [older, newer, other] = ["trip", "trip", "trip/day1"].map(|f| crate::sync::SyncInput::new(&mut s, &dir.path(f), false).unwrap());
+    let kept = [newer, other, older].map(|input| s.keep_folder_changes(crate::sync::scan_with(input, &Default::default())).is_ok());
+    assert_eq!(kept, [true, true, false]);
 }
 
 /// The work runs apart from its commits, so a photo can be relinked to another file in between: what the work found out
@@ -1045,6 +1059,35 @@ fn a_photo_edited_while_its_folder_is_synchronized_keeps_the_edit() {
     let r = commit.finish(&mut s);
     assert_eq!(s.catalog.photo(a).unwrap().rating, 2, "{r:?}");
     assert_eq!((r.read, r.failed.len()), (0, 1), "and the report says so: {r:?}");
+}
+
+/// The boxes face detection made are edits too once the user changed them.
+#[test]
+fn a_detected_box_removed_while_its_folder_is_synchronized_stays_removed() {
+    let dir = Scratch::new("box-mid");
+    let (mut s, id, folder) = detector_region_library(&dir);
+    let xmp = dir.path("portraits/a.xmp");
+    std::fs::write(&xmp, std::fs::read_to_string(&xmp).unwrap().replace("\"Ann\"", "\"Anna\"")).unwrap();
+    std::fs::File::options().write(true).open(&xmp).unwrap().set_modified(SystemTime::now() + Duration::from_secs(60)).unwrap();
+    let choice = crate::sync::SyncChoice { read_metadata: true, ..Default::default() };
+    let (steps, mut commit) = readied_of(&mut s, &folder, choice);
+    assert_eq!(steps.len(), 1, "the sidecar");
+    s.execute("photo.removeRegion", &json!({"id": id.0, "index": 1})).unwrap();
+    for step in steps {
+        commit.apply(&mut s, step);
+    }
+    let r = commit.finish(&mut s);
+    assert_eq!((s.catalog.photo(id).unwrap().meta.regions.len(), r.failed.len()), (1, 1), "{r:?}");
+}
+
+/// The library can also be closed after the last step.
+#[test]
+fn a_synchronize_that_ends_in_another_library_says_so() {
+    let dir = Scratch::new("switched-late");
+    let mut s = library(&dir);
+    let (_, commit) = readied(&mut s, &dir, Default::default());
+    s.library_identity = std::sync::Arc::new(());
+    assert!(commit.finish(&mut s).library_changed);
 }
 
 #[test]

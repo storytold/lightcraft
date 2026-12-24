@@ -166,14 +166,24 @@ pub struct FolderChanges {
     /// [`SyncInput`]'s number.
     #[serde(skip)]
     number: u64,
+    /// See [`FolderChanges::asked_with`].
+    #[serde(skip)]
+    asked_with: Option<PhotosAsked>,
 }
+
+/// Photos as they were when a synchronize was asked for, with their [`Session::detector_region_edits`]: one that is
+/// different by the time its sidecar would be taken was edited meanwhile.
+#[derive(Clone, Debug, Default)]
+pub struct PhotosAsked(HashMap<PhotoId, (Arc<Photo>, u64)>);
 
 /// The folder scans of a session. Several can run at once, and one can end after another that began later.
 #[derive(Default)]
 pub(crate) struct FolderScans {
     begun: u64,
-    /// The number and the folder of the last one kept ([`Session::keep_folder_changes`]).
-    kept: Option<(u64, String)>,
+    /// The number of the last one kept ([`Session::keep_folder_changes`]).
+    kept: u64,
+    /// The number of the newest one that ended, by folder.
+    ended: HashMap<String, u64>,
 }
 
 /// A photo of the folder and its file.
@@ -700,6 +710,18 @@ impl FolderChanges {
     pub fn there(self) -> Result<FolderChanges> {
         if self.offline { Err(not_there(&self.path)) } else { Ok(self) }
     }
+
+    /// The folder's photos as they were when the scan began.
+    pub fn photos(&self) -> PhotosAsked {
+        PhotosAsked(self.seen.iter().map(|p| (p.id, (Arc::clone(p), self.detector_edits.get(&p.id).copied().unwrap_or(0)))).collect())
+    }
+
+    /// For a synchronize that had to scan more than once: its `photos` when the first scan began. An edit made since
+    /// then is kept.
+    #[must_use]
+    pub fn asked_with(self, photos: PhotosAsked) -> FolderChanges {
+        FolderChanges { asked_with: Some(photos), ..self }
+    }
 }
 
 fn not_there(path: &str) -> EngineError {
@@ -711,16 +733,14 @@ impl Session {
     /// take its place: of the same folder it is out of date, which is an error; of another one it is only not kept.
     pub fn keep_folder_changes(&mut self, changes: FolderChanges) -> Result<()> {
         let folder = lightcraft_catalog::query::folder_key(&changes.path);
-        match &self.folder_scans.kept {
-            Some((kept, of)) if *kept > changes.number => {
-                if *of == folder {
-                    return Err(invalid(format!("{}: a newer scan of the folder ended before this one: scan again", changes.path)));
-                }
-            }
-            _ => {
-                self.folder_scans.kept = Some((changes.number, folder));
-                self.folder_changes = Some(changes);
-            }
+        let newest = self.folder_scans.ended.entry(folder).or_default();
+        if *newest > changes.number {
+            return Err(invalid(format!("{}: a newer scan of the folder ended before this one: scan again", changes.path)));
+        }
+        *newest = changes.number;
+        if changes.number >= self.folder_scans.kept {
+            self.folder_scans.kept = changes.number;
+            self.folder_changes = Some(changes);
         }
         Ok(())
     }
@@ -744,9 +764,7 @@ impl Session {
         // (the scan read the sidecars in the profiles the library had: an import or deletion since changes what is news)
         let unchanged = *c.luts == *self.lut_profiles
             && now == then
-            && c.seen
-                .iter()
-                .all(|p| c.detector_edits.get(&p.id).copied().unwrap_or(0) == self.detector_region_edits.get(&p.id).copied().unwrap_or(0))
+            && c.seen.iter().all(|p| c.detector_edits.get(&p.id).copied().unwrap_or(0) == region_edits(self, p.id))
             && c.seen.iter().all(|p| self.catalog.photo(p.id).is_some_and(|q| same_for_sync(p, q)));
         unchanged.then_some(c)
     }
@@ -833,8 +851,8 @@ pub struct SyncCommit {
     own: usize,
     after_last: Option<(u64, usize)>,
     interleaved: bool,
-    /// The photos whose sidecars are read, as they were when the run was readied.
-    readied: HashMap<PhotoId, Arc<Photo>>,
+    /// The photos whose sidecars are read, as they were when the synchronize was asked for.
+    asked_with: PhotosAsked,
     report: SyncReport,
 }
 
@@ -859,7 +877,7 @@ impl SyncJob {
         if changes.mode == SyncMode::Fast && choice.read_metadata {
             return Err(invalid("Reading sidecar updates requires a Full scan"));
         }
-        let FolderChanges { new, missing, metadata, moved, probes, .. } = changes;
+        let FolderChanges { new, missing, metadata, moved, probes, asked_with, .. } = changes;
         let opts = ImportOptions { mode: ImportMode::Add, ..Default::default() };
         let import = if choice.import_new && !new.is_empty() {
             s.import_probes = probes;
@@ -869,7 +887,7 @@ impl SyncJob {
             None
         };
         let now = import.as_ref().map_or_else(|| (s.clock)(), |(j, _)| j.now().to_string());
-        let mut readied = HashMap::new();
+        let mut asked_with = asked_with.unwrap_or_default();
         let sidecars = if choice.read_metadata {
             let namings = s.sidecar_lookups(&metadata.iter().map(|m| PhotoId(m.id)).collect::<Vec<_>>());
             metadata
@@ -877,7 +895,7 @@ impl SyncJob {
                 .zip(namings)
                 .filter_map(|(m, naming)| {
                     let p = s.catalog.photo(PhotoId(m.id))?;
-                    readied.insert(p.id, Arc::clone(p));
+                    asked_with.0.entry(p.id).or_insert_with(|| (Arc::clone(p), region_edits(s, p.id)));
                     Some((p.id, m.path, naming, crate::crs::Target::for_photo(p)))
                 })
                 .collect()
@@ -897,7 +915,7 @@ impl SyncJob {
             own: 0,
             after_last: None,
             interleaved: false,
-            readied,
+            asked_with,
             report: SyncReport::default(),
         };
         Ok((work, commit))
@@ -998,10 +1016,16 @@ fn still_of(s: &Session, id: PhotoId, path: &str, failed: &mut Vec<(String, Stri
     same
 }
 
-/// Whether photo `id` was edited since it was `readied`: its sidecar would replace an edit it knows nothing of, so it is
-/// not taken, and `failed` says so.
-fn edited_since(s: &Session, id: PhotoId, path: &str, readied: &HashMap<PhotoId, Arc<Photo>>, failed: &mut Vec<(String, String)>) -> bool {
-    let edited = readied.get(&id).zip(s.catalog.photo(id)).is_some_and(|(then, now)| !same_for_sync(then, now));
+/// How often the user changed photo `id`'s detected regions, which [`same_for_sync`] leaves out.
+fn region_edits(s: &Session, id: PhotoId) -> u64 {
+    s.detector_region_edits.get(&id).copied().unwrap_or(0)
+}
+
+/// Whether photo `id` was edited since the synchronize was asked for: its sidecar would replace an edit it knows nothing
+/// of, so it is not taken, and `failed` says so.
+fn edited_since(s: &Session, id: PhotoId, path: &str, asked: &PhotosAsked, failed: &mut Vec<(String, String)>) -> bool {
+    let then = asked.0.get(&id).zip(s.catalog.photo(id));
+    let edited = then.is_some_and(|((then, regions), now)| *regions != region_edits(s, id) || !same_for_sync(then, now));
     if edited {
         failed.push((path.to_string(), "the photo was edited while the folder was synchronized: its sidecar was not read".into()));
     }
@@ -1076,7 +1100,7 @@ impl SyncCommit {
                 let before = s.take_kept_own_profile();
                 let mut ops = Vec::new();
                 for (id, path, sc) in read {
-                    if !still_of(s, id, &path, &mut report.failed) || edited_since(s, id, &path, &self.readied, &mut report.failed) {
+                    if !still_of(s, id, &path, &mut report.failed) || edited_since(s, id, &path, &self.asked_with, &mut report.failed) {
                         continue;
                     }
                     match sc.map_err(EngineError::Other).and_then(|sc| s.sidecar_op(id, sc)) {
@@ -1108,7 +1132,10 @@ impl SyncCommit {
     pub fn finish(mut self, s: &mut Session) -> SyncReport {
         // a report line once, however many steps came after a library switch
         self.report.failed.dedup();
-        let ours = Arc::ptr_eq(&self.library, &s.library_identity) && !self.interleaved && self.after_last == Some((s.commits(), s.undo.len()));
+        let same_library = Arc::ptr_eq(&self.library, &s.library_identity);
+        // (also when no step came after the switch to say so)
+        self.report.library_changed |= !same_library;
+        let ours = same_library && !self.interleaved && self.after_last == Some((s.commits(), s.undo.len()));
         let steps = if ours { self.own.min(s.undo.len()) } else { 0 };
         s.merge_undo(steps, "Synchronize Folder");
         if let Some(last) = s.undo.last_mut().filter(|_| steps == 1) {
