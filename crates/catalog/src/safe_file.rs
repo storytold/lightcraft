@@ -107,6 +107,8 @@ thread_local! {
     static NO_FILE_IDS: Cell<bool> = const { Cell::new(false) };
     #[cfg(all(test, unix))]
     static NO_FULL_FLUSH: Cell<bool> = const { Cell::new(false) };
+    #[cfg(test)]
+    static REFUSE_REOPEN: Cell<bool> = const { Cell::new(false) };
     /// Plain `fsync` fallbacks on regular files (not folders: `sync_dir` uses `sync_file` too).
     #[cfg(all(test, unix))]
     static FILE_PLAIN_FSYNCS: Cell<u64> = const { Cell::new(0) };
@@ -620,7 +622,7 @@ pub fn write_new_group_durable(files: &[(&Path, &[u8])]) -> io::Result<()> {
 /// is synced already). An error is that sync failing: the temp file at `tmp` is discarded.
 #[cfg(windows)]
 fn finish_temp_writes(tmp: &Path, file: File, durable: bool) -> io::Result<File> {
-    let refused = match lightcraft_wincolor::reopen_read_only(&file) {
+    let refused = match reopen_read_only(&file) {
         Ok(read_only) => {
             drop(file);
             return Ok(read_only);
@@ -635,6 +637,30 @@ fn finish_temp_writes(tmp: &Path, file: File, durable: bool) -> io::Result<File>
         return Err(e);
     }
     Ok(file)
+}
+
+/// [`lightcraft_wincolor::reopen_read_only`]; in this crate's tests, refused under `REFUSE_REOPEN`.
+#[cfg(windows)]
+fn reopen_read_only(file: &File) -> io::Result<File> {
+    #[cfg(test)]
+    {
+        if REFUSE_REOPEN.with(Cell::get) {
+            return Err(io::Error::other("reopen refused (injected fault)"));
+        }
+    }
+    lightcraft_wincolor::reopen_read_only(file)
+}
+
+/// Whether the volume of the folder `dir` allows the read-only reopen [`write_new_group`] makes on
+/// Windows; where it is refused, each file is synced instead. For tests that count syncs.
+#[cfg(all(windows, any(test, feature = "fault-injection")))]
+#[doc(hidden)]
+pub fn reopens_read_only(dir: &Path) -> io::Result<bool> {
+    let (probe, file) = create_temp(&dir.join("probe"), false)?;
+    let allowed = lightcraft_wincolor::reopen_read_only(&file).is_ok();
+    drop(file);
+    fs::remove_file(probe)?;
+    Ok(allowed)
 }
 
 fn write_group(files: &[(&Path, &[u8])], durable: bool) -> io::Result<()> {
@@ -1550,12 +1576,9 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
-    /// Issue #6782: on Windows NTFS, hard-linking a non-durable export while its writable handle is
-    /// still open left the published directory entry reporting 0 bytes (`FindFirstFileW` /
-    /// `fs::read_dir` / File Explorer) until the file was opened directly.
-    #[test]
-    fn write_new_group_reports_full_length_in_directory_listing_without_sync() {
-        let dir = temp("group-dir-len");
+    /// Publishes a single file, then an image with its sidecar, into the empty folder `dir`, checks
+    /// the lengths the folder lists before any of them is opened, and returns the syncs made.
+    fn publish_groups_listed_at_full_length(dir: &Path) -> u64 {
         let single = dir.join("single.jpg");
         let image = dir.join("LC01347.jpg");
         let sidecar = dir.join("LC01347.xmp");
@@ -1567,8 +1590,8 @@ mod tests {
         write_new_group(&[(&single, &single_bytes)]).unwrap();
         write_new_group(&[(&sidecar, sidecar_bytes), (&image, &image_bytes)]).unwrap();
 
-        assert_eq!(syncs_on_this_thread(), before_syncs, "non-durable export must not sync");
-        let mut listed: Vec<(String, u64)> = fs::read_dir(&dir)
+        let syncs = syncs_on_this_thread() - before_syncs;
+        let mut listed: Vec<(String, u64)> = fs::read_dir(dir)
             .unwrap()
             .map(|entry| {
                 let entry = entry.unwrap();
@@ -1591,6 +1614,33 @@ mod tests {
         assert_eq!(fs::read(&single).unwrap(), single_bytes);
         assert_eq!(fs::read(&image).unwrap(), image_bytes);
         assert_eq!(fs::read(&sidecar).unwrap(), sidecar_bytes);
+        syncs
+    }
+
+    /// Issue #6782: on Windows NTFS, hard-linking a non-durable export while its writable handle is
+    /// still open left the published directory entry reporting 0 bytes (`FindFirstFileW` /
+    /// `fs::read_dir` / File Explorer) until the file was opened directly.
+    #[test]
+    fn write_new_group_reports_full_length_in_directory_listing_without_sync() {
+        let dir = temp("group-dir-len");
+        // a volume that refuses the read-only reopen has each of the three files synced instead
+        #[cfg(windows)]
+        let expected = if reopens_read_only(&dir).unwrap() { 0 } else { 3 };
+        #[cfg(not(windows))]
+        let expected = 0;
+        assert_eq!(publish_groups_listed_at_full_length(&dir), expected, "non-durable export must not sync");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Where Windows refuses the read-only reopen, each file is synced before it is published. Other
+    /// systems make no reopen, so nothing is synced there.
+    #[test]
+    fn a_refused_reopen_syncs_each_file_and_still_lists_its_full_length() {
+        let dir = temp("group-reopen-refused");
+        REFUSE_REOPEN.with(|c| c.set(true));
+        let syncs = publish_groups_listed_at_full_length(&dir);
+        REFUSE_REOPEN.with(|c| c.set(false));
+        assert_eq!(syncs, if cfg!(windows) { 3 } else { 0 }, "a refused reopen syncs each file before it is published");
         fs::remove_dir_all(dir).unwrap();
     }
 
