@@ -367,9 +367,39 @@ impl Catalog {
         sets
     }
 
-    /// The first bracket set in `run`, one frame per file. Without photos of one file this is all of `run`; with them, the
-    /// one that makes a set is looked for: the first may be too far from the other frames.
+    /// The first bracket set in `run`, one frame per file. Where photos of one file have different exposures and none of
+    /// the usual choices makes a bracket, each two photos far enough apart in exposure are tried as their files' frames.
     fn first_set<'a>(&self, run: &[Timed<'a>]) -> Option<Vec<Timed<'a>>> {
+        if let Some(set) = self.usual_set(run) {
+            return Some(set);
+        }
+        // the photos of a file, one of each time and exposure
+        let mut variants: HashMap<&str, Vec<Timed<'a>>> = HashMap::new();
+        for x in run {
+            if let Some(file) = self.file_of(x.2) {
+                let of_file = variants.entry(file).or_default();
+                if !of_file.iter().any(|y| (y.0, y.3, y.4) == (x.0, x.3, x.4)) {
+                    of_file.push(*x);
+                }
+            }
+        }
+        // (two photos that are the only exposures of their files have been tried)
+        let varied = |x: &Timed<'a>| self.file_of(x.2).and_then(|f| variants.get(f)).is_some_and(|of_file| of_file.iter().any(|y| y.4 != x.4));
+        let kept = |x: &Timed<'a>| self.file_of(x.2).is_none_or(|f| variants.get(f).is_some_and(|of_file| of_file.iter().any(|y| y.2 == x.2)));
+        let tried: Vec<Timed<'a>> = run.iter().copied().filter(kept).collect();
+        tried.iter().filter(|p| varied(p)).find_map(|p| {
+            tried.iter().filter(|q| (p.4 - q.4).abs() >= MIN_BRACKET_EV && self.file_of(p.2) != self.file_of(q.2)).find_map(|q| {
+                let fixed = [p.2, q.2];
+                let files = fixed.map(|id| self.file_of(id));
+                let others = |x: &Timed<'a>| fixed.contains(&x.2) || self.file_of(x.2).is_none() || !files.contains(&self.file_of(x.2));
+                self.usual_set(&run.iter().copied().filter(others).collect::<Vec<_>>())
+            })
+        })
+    }
+
+    /// The first bracket set in `run` with the photos of each file that reach furthest, or the first of them where those
+    /// do as well. Without photos of one file this is all of `run`.
+    fn usual_set<'a>(&self, run: &[Timed<'a>]) -> Option<Vec<Timed<'a>>> {
         let mut start = 0;
         // (a burst at one exposure has no set, however its copies are picked)
         while let Some(rest) = run.get(start..).filter(|rest| spans_exposures(rest)) {
@@ -431,6 +461,9 @@ impl Catalog {
 /// A photo in a capture run: capture second, file name, id, shutter seconds, EV.
 type Timed<'a> = (i64, &'a str, PhotoId, f64, f64);
 
+/// The exposures of a bracket are at least this far apart.
+const MIN_BRACKET_EV: f64 = 0.5;
+
 /// Whether `x` starts within about a second of the end of `last`.
 fn follows(last: &Timed<'_>, x: &Timed<'_>) -> bool {
     (x.0 - last.0) as f64 <= last.3.ceil() + 1.0
@@ -443,7 +476,7 @@ fn in_one_run(timed: &[Timed<'_>]) -> bool {
 /// Whether the exposures of `timed` are at least half a stop apart (so there are two at least).
 fn spans_exposures(timed: &[Timed<'_>]) -> bool {
     let (lo, hi) = timed.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| (lo.min(x.4), hi.max(x.4)));
-    hi - lo >= 0.5
+    hi - lo >= MIN_BRACKET_EV
 }
 
 /// Whether `timed` is a bracket: one run at exposures at least half a stop apart.
@@ -793,6 +826,13 @@ mod tests {
         let (x, y) = (frame(&mut c, "X", "10:00:00", 200, None), frame(&mut c, "Y", "10:00:00", 640, None));
         assert_eq!(c.bracket_sets(&[dark, bright, x]), vec![vec![bright, x]], "the later one");
         assert_eq!(c.bracket_sets(&[dark, bright, y]), vec![vec![dark, y]], "the first one");
+        let dark_again = frame(&mut c, "A", "10:00:00", 200, Some(a));
+        assert_eq!(c.bracket_sets(&[dark, bright, dark_again, x]), vec![vec![bright, x]], "the one in the middle");
+        // two files of which only the middle photos make the bracket
+        let b = frame(&mut c, "B", "09:00:00", 200, None);
+        let [first, middle, last] = [250, 160, 250].map(|iso| frame(&mut c, "B", "10:00:00", iso, Some(b)));
+        let a = [200, 250, 200].map(|iso| frame(&mut c, "A", "10:00:00", iso, Some(a)));
+        assert_eq!(c.bracket_sets(&[a[0], a[1], a[2], first, middle, last]), vec![vec![a[1], middle]]);
     }
 
     #[test]
