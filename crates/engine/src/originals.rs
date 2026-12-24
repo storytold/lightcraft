@@ -800,6 +800,11 @@ mod tests {
         // A different file of the same length created under the deleted name within NTFS's
         // tunneling window inherits the old creation time, but not the old file index.
         let pinned = s.pin_write_target(&shot.to_string_lossy()).expect("ordinary file");
+        assert!(
+            matches!(&pinned.state, WriteTargetState::Existing(identity) if identity.file_id == Some(old_id)),
+            "the pin records the file index: {:?}",
+            pinned.state
+        );
         let before = std::fs::metadata(&shot).unwrap().creation_time();
         std::fs::remove_file(&shot).unwrap();
         std::fs::write(&shot, b"new").unwrap();
@@ -810,8 +815,15 @@ mod tests {
             lightcraft_testkit::skip!(System, "the temp volume did not tunnel the creation time ({before} -> {after})");
             return;
         }
+        // Without a usable index on both files the refusal would only show that one side is
+        // missing, not that two different indexes are told apart.
+        let Ok(new_id) = lightcraft_catalog::safe_file::file_id(&shot) else {
+            let _ = std::fs::remove_dir_all(&d);
+            lightcraft_testkit::skip!(System, "the temp volume reports no file index for the new file");
+            return;
+        };
         // FAT can give the new file the old one's index; that case is not caught, by design.
-        if lightcraft_catalog::safe_file::file_id(&shot).ok() == Some(old_id) {
+        if new_id == old_id {
             let _ = std::fs::remove_dir_all(&d);
             lightcraft_testkit::skip!(System, "the temp volume reused the file index for the new file");
             return;
