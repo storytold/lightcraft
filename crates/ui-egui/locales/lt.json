@@ -2566,7 +2566,7 @@
   "Left": "Kairė",
   "left out of a new album made from the selection, out of Add to Album, and out of the target album (B), which does": "neįtraukiamos į naują albumą, sukurtą iš pasirinkimo, nepridedamos komanda „Pridėti prie albumo“ ir neperkeliamos į paskirties albumą (B). Jei tokių nuotraukų",
   "left out, so these photos come out a little smaller, closer to the camera's own JPEG. Crops and masks on photos": "neįtraukiama, todėl nuotraukos truputį mažesnės ir labiau atitinka paties fotoaparato JPEG. Anksčiau importuotų nuotraukų apkirpimai ir kaukės",
-  "Left: the standard (SDR) range up to SDR white. Right: the HDR range, one band per stop above SDR white (the orange line: the HDR headroom). With Visualize HDR range on, the bands take its colours.": "Kairėje – standartinis (SDR) diapazonas iki SDR baltos spalvos. Dešinėje – HDR diapazonas; kiekviena juosta žymi vieną ekspozicijos žingsnį virš SDR baltos spalvos (oranžinė linija rodo HDR šviesumo rezervą). Įjungus HDR diapazono vizualizavimą, juostoms priskiriamos jo spalvos.",
+  "Left: the standard (SDR) range up to SDR white. Right: the HDR range, one band per stop above SDR white (the orange line: the HDR headroom). With Visualize HDR range on, the bands take its colours.": "Kairėje – standartinis (SDR) diapazonas iki SDR baltos spalvos. Dešinėje – HDR diapazonas; kiekviena juosta žymi vieną ekspozicijos žingsnį virš SDR baltos spalvos (oranžinė linija rodo HDR šviesumo rezervą). Įjungus HDR diapazono rodymą, juostoms priskiriamos jo spalvos.",
   "Lens": "Objektyvas",
   "Lens Blur": "Objektyvo suliejimas",
   "Lens Blur Brush Stroke": "Objektyvo suliejimo potėpis",
@@ -5485,5 +5485,6 @@
   "Preparing photos in the background": "Nuotraukos ruošiamos fone",
   "Remove a filter above, or choose All Photos in the sidebar": "Pašalinkite aukščiau esantį filtrą arba šoninėje juostoje pasirinkite „Visos nuotraukos“.",
   "No people in these photos": "Šiose nuotraukose žmonių nėra",
-  "Choose All Photos in the sidebar to see everyone": "Norėdami matyti visus žmones, šoninėje juostoje pasirinkite „Visos nuotraukos“."
+  "Choose All Photos in the sidebar to see everyone": "Norėdami matyti visus žmones, šoninėje juostoje pasirinkite „Visos nuotraukos“.",
+  "Frame": "Rėmelis"
 }
