@@ -3,8 +3,9 @@
 //! **Write** ([`Session::save_sidecar`], `photo.saveMetadataToFile`, or automatically after every
 //! change when [`XmpPrefs::auto_write`] is on): rating, colour label, title, caption, copyright,
 //! creator, keywords, capture time and GPS in the standard namespaces, plus our complete develop
-//! settings (`lc:settings`, JSON), the pick/reject flag (`lc:flag`) and location (`lc:location`), and, as the
-//! metadata policy allows, the film notes (`lc:filmStock`, `lc:filmCamera` and `lc:filmLens`).
+//! settings (`lc:settings`, JSON), the pick/reject flag (`lc:flag`) and location
+//! (`Iptc4xmpCore:Location` and `lc:location`), and, as the metadata policy allows, the film notes
+//! (`lc:filmStock`, `lc:filmCamera` and `lc:filmLens`).
 //! A sidecar is written only beside an original that is an existing file at an absolute path;
 //! otherwise the save fails.
 //!
@@ -251,7 +252,10 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
         scan_lens: lc("scanLens"),
         scan_make: lc("scanMake"),
         scan_lens_make: lc("scanLensMake"),
-        location: lc("location").or_else(|| m.sublocation.clone()),
+        // LightCraft writes both with one value: where they differ another app changed the standard property
+        // (keeping the `lc:` one it doesn't know), so that one wins; `lc:location` is for a sidecar with only it
+        // or with a blank standard one (the parser reads that as missing)
+        location: m.sublocation.clone().or_else(|| lc("location")),
         city: m.city.clone(),
         state: m.state.clone(),
         country: m.country.clone(),
@@ -2613,6 +2617,17 @@ mod tests {
         assert_eq!(q.meta, p.meta);
         assert_eq!((q.rating, q.flag, q.label), (p.rating, p.flag, p.label));
         assert_eq!(q.edited.as_deref(), Some("now"));
+    }
+
+    #[test]
+    fn a_location_another_app_changed_is_the_one_read() {
+        // the other app rewrote the standard property and kept LightCraft's own, which it doesn't know
+        let theirs = lightcraft_meta::Metadata { sublocation: Some("Harbour".into()), ..Default::default() };
+        let edited = lightcraft_meta::write_xmp_lc(&theirs, &[("location", "Old Town")]);
+        assert_eq!(parse_sidecar(&edited, crate::crs::Target::Rendered).unwrap().location.as_deref(), Some("Harbour"));
+        // a sidecar with LightCraft's property alone still gives the location
+        let only_lc = lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata::default(), &[("location", "Old Town")]);
+        assert_eq!(parse_sidecar(&only_lc, crate::crs::Target::Rendered).unwrap().location.as_deref(), Some("Old Town"));
     }
 
     #[test]

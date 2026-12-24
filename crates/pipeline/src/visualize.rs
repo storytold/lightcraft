@@ -337,7 +337,8 @@ pub fn adjust_settings(o: Overlay, s: &mut Cow<'_, DevelopSettings>) {
 
 /// The plane a sharpening view draws ([`Overlay::reads_detail`]), from the render's log luminance
 /// `log_l` and its process-specific sharpening blur (`None` when the render didn't need it:
-/// blurred here with the same kernel and sigma). [`Overlay::SharpenDetail`]: the detail band (log luminance minus its blur, in EV);
+/// blurred here with the same kernel and sigma). [`Overlay::SharpenDetail`]: the detail band (log luminance minus its blur, in EV),
+/// held to the photo's Detail limit as pixel-scale sharpening holds it (#6496);
 /// [`Overlay::SharpenMask`]: the sharpening weight under the photo's Masking. Both renderers call
 /// this with their own planes.
 pub fn sharpen_plane(o: Overlay, s: &DevelopSettings, log_l: &Plane, band: Option<&Plane>, px_per_long: f64, native_long: f64) -> Option<Plane> {
@@ -359,6 +360,7 @@ pub fn sharpen_plane(o: Overlay, s: &DevelopSettings, log_l: &Plane, band: Optio
         }
     };
     let masking = (s.detail.sharpen_masking / 100.0).clamp(0.0, 1.0) as f32;
+    let limit = crate::finish::sharpen_limit(s.detail.sharpen_detail);
     let mask = o == Overlay::SharpenMask;
     let data = log_l
         .data
@@ -367,7 +369,8 @@ pub fn sharpen_plane(o: Overlay, s: &DevelopSettings, log_l: &Plane, band: Optio
         .map(|(l, b)| {
             let det = l - b;
             if !mask {
-                det
+                // (the legacy sharpening has no Detail limit)
+                if pixel { det / (1.0 + det.abs() / limit) } else { det }
             } else if pixel {
                 crate::finish::pixel_sharpen_mask_weight(masking, det)
             } else {
@@ -876,7 +879,8 @@ mod tests {
                 for ((&actual, &log), &base) in fresh.data.iter().zip(&l.data).zip(&blur.data) {
                     let det = log - base;
                     let expected = if o == Overlay::SharpenDetail {
-                        det
+                        // (held to the Detail limit by pixel-scale sharpening only)
+                        if pixel { det / (1.0 + det.abs() / crate::finish::sharpen_limit(s.detail.sharpen_detail)) } else { det }
                     } else if pixel {
                         crate::finish::pixel_sharpen_mask_weight(0.7, det)
                     } else {
@@ -891,6 +895,32 @@ mod tests {
         assert_ne!(bands[1], bands[2], "V3 previews use the pixel-scale band");
         s.detail.sharpen_radius = 1.0;
         assert_ne!(bands[2], sharpen_plane(Overlay::SharpenDetail, &s, &l, None, 80.0, 160.0).unwrap().data);
+    }
+
+    /// Alt-drag on Sharpening Detail: the detail view follows Detail as pixel-scale sharpening does, holding strong
+    /// edges back at a low Detail; the legacy sharpening has no Detail limit, so its view stays. Before, the view
+    /// never read Detail (#6496).
+    #[test]
+    fn the_sharpening_detail_view_follows_the_detail_slider() {
+        use lightcraft_develop::Process;
+        // a hard edge at x = 40
+        let src = Rgb32f::from_fn(80, 40, |x, _| if x < 40 { [0.1; 3] } else { [0.6; 3] });
+        let info = SourceInfo::default();
+        let edge = 20 * 80 + 40;
+        let shot =
+            |s: &DevelopSettings| render(&src, &info, s, &RenderRequest { overlay: Overlay::SharpenDetail, ..RenderRequest::fit(80, 40) }).image.data;
+        let mut s = DevelopSettings::default();
+        assert!(crate::local::pixel_sharpen(&s), "new photos use pixel-scale sharpening");
+        s.detail.sharpen_detail = 100.0;
+        let high = shot(&s);
+        s.detail.sharpen_detail = 0.0;
+        let low = shot(&s);
+        assert!(high[edge][0].abs_diff(128) > low[edge][0].abs_diff(128), "a low Detail holds the edge back: {:?} {:?}", high[edge], low[edge]);
+        s.process = Process::V1.version();
+        assert!(!crate::local::pixel_sharpen(&s));
+        let legacy_low = shot(&s);
+        s.detail.sharpen_detail = 100.0;
+        assert_eq!(shot(&s), legacy_low, "the legacy view doesn't follow Detail");
     }
 
     #[test]
@@ -912,7 +942,9 @@ mod tests {
         // the same without sharpening on (the render has no texture plane then)
         s.detail.sharpen_amount = 0.0;
         assert_eq!(shot(&s, Overlay::SharpenMask), m);
-        // detail: mid grey on the ramp, light / dark either side of the edge
+        // detail: mid grey on the ramp, light / dark either side of the edge (at Detail 100, which holds the edge back
+        // least)
+        s.detail.sharpen_detail = 100.0;
         let d = shot(&s, Overlay::SharpenDetail);
         assert!(d.data[flat][0].abs_diff(128) <= 3, "{:?}", d.data[flat]);
         assert!(d.data[edge][0] > 200 && d.data[edge - 1][0] < 60, "{:?} {:?}", d.data[edge], d.data[edge - 1]);

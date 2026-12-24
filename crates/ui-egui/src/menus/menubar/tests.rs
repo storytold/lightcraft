@@ -1189,6 +1189,18 @@ fn mask_overlay_menu_lists_modes_and_colors_with_the_current_one_checked() {
     let kids = mask_menu(&a);
     assert_eq!(checked_of(&kids, "view.maskOverlayMode"), vec![json!({"mode": MaskView::WhiteOnBlack.name()})]);
     assert_eq!(checked_of(&kids, "view.maskOverlayColor"), vec![json!({"color": "#28c846"})]);
+    // a colour of the user's own adds a Custom item, which stays when a preset is picked again
+    let custom = |kids: &[MenuNode]| {
+        kids.iter().find_map(|n| match n {
+            MenuNode::Item { label, params, checked, .. } if label == "Custom" => Some((params.clone(), *checked)),
+            _ => None,
+        })
+    };
+    assert_eq!(custom(&kids), None);
+    run_item(&mut a, "view.maskOverlayColor", json!({"color": "#123456"})).unwrap();
+    assert_eq!(custom(&mask_menu(&a)), Some((json!({"color": "#123456"}), Some(true))));
+    run_item(&mut a, "view.maskOverlayColor", json!({"color": "#28c846"})).unwrap();
+    assert_eq!(custom(&mask_menu(&a)), Some((json!({"color": "#123456"}), Some(false))));
 }
 
 /// Given the menu bar, Then an item that turns something on or off is named for the thing,
@@ -1380,4 +1392,17 @@ fn off_macos_the_window_full_screen_row_keeps_its_label_key_and_check_mark() {
     let mut a = app();
     a.window_is_fullscreen = true;
     assert_eq!(window_full_screen_row(&a), ("Enter Full Screen".into(), Some("Cmd+Shift+F".into()), Some(true)));
+}
+
+/// The Before/After submenu ticks the layout that is on, and only that one.
+#[test]
+fn the_before_after_layout_in_use_is_ticked() {
+    let ids = ["view.beforeAfter", "view.beforeAfterTopBottom", "view.beforeAfterSplit", "view.beforeAfterSplitTopBottom"];
+    let mut a = app();
+    for on in ids {
+        run_item(&mut a, on, Value::Null).unwrap();
+        for id in ids {
+            assert_eq!(checked(&a, id), Some(id == on), "{id} with {on} on");
+        }
+    }
 }

@@ -314,6 +314,7 @@ fn decoder_info_survives_render_jobs_cache_and_eviction() {
         denoise: None,
         camera_profile: None,
         outliers: false,
+        infrared: false,
         lens: None,
         reduced: None,
     };
@@ -412,6 +413,7 @@ fn old_relative_white_balance_on_a_kelvin_camera_keeps_its_look_and_learns_the_a
         denoise: None,
         camera_profile: None,
         outliers: false,
+        infrared: false,
         lens: None,
         reduced: None,
     };
@@ -471,6 +473,7 @@ fn fallback_job(dir: &std::path::Path) -> RenderJob {
         denoise: None,
         camera_profile: None,
         outliers: false,
+        infrared: false,
         lens: None,
         reduced: None,
     };
