@@ -735,6 +735,8 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     u.crop_pan_photo = app.ui.crop_pan_photo;
                     // the crop a Straighten drag began with: the drag's next step does not begin it again
                     u.crop_angle_from = app.ui.crop_angle_from;
+                    // a mask component's name being typed
+                    u.renaming_component = app.ui.renaming_component.take();
                     u.dragging_control = app.ui.dragging_control.take();
                     u.dragging_interaction = app.ui.dragging_interaction.take();
                     u.keep_picked_aspect(&app.ui);

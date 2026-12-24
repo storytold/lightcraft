@@ -65,7 +65,9 @@ fn measure<T>(
     let source = crate::bridge::to_craft_wb_source(info);
     let matrix = crate::colorops::scene_colour_matrix(&s);
     let wb = crate::local::wb_matrix_for(info, &s);
-    if matrix.is_none() && wb.is_none() {
+    // The shared B&W estimator applies Exposure twice, so a non-zero one is applied here instead.
+    let exposed_bw = kind == Measurement::Bw && s.light.exposure != 0.0;
+    if matrix.is_none() && wb.is_none() && !exposed_bw {
         return run(&crate::bridge::to_craft_rgb32f(src), &source, &settings);
     }
 
@@ -310,6 +312,17 @@ mod tests {
     }
 
     #[test]
+    fn bw_applies_exposure_once_without_a_colour_mix() {
+        let info = raw();
+        let src = Rgb32f::from_fn(32, 16, |x, _| if x < 16 { [0.05, 0.015, 0.006] } else { [0.006, 0.012, 0.045] });
+        let mut s = DevelopSettings::default();
+        s.light.exposure = 1.5;
+        let gain = 2f32.powf(1.5);
+        let exposed = src.map(|p| p.map(|v| v * gain));
+        assert_eq!(auto_bw_mix(&src, &info, &s), auto_bw_mix(&exposed, &info, &DevelopSettings::default()));
+    }
+
+    #[test]
     fn neutral_and_disabled_matrices_keep_the_shared_results_bit_for_bit() {
         let src = Rgb32f::from_fn(803, 31, |x, y| [x as f32 / 800.0, 0.01 * y as f32, 0.17]);
         let info = raw();
@@ -320,11 +333,15 @@ mod tests {
         let settings = crate::bridge::to_craft_settings(&s);
         let expected_mean = craft_develop::auto::scene_log_mean(&img, &source, &settings);
         let expected_tone = craft_develop::auto::auto_tone(&img, &source, &settings);
-        let expected_bw = craft_develop::auto::auto_bw_mix(&img, &source, &settings);
+        // B&W matches the shared estimator only at zero Exposure, which it would apply twice.
+        let flat = crate::bridge::to_craft_settings(&DevelopSettings::default());
+        let expected_bw = craft_develop::auto::auto_bw_mix(&img, &source, &flat);
         let check = |s: &DevelopSettings| {
             assert_eq!(scene_log_mean(&src, &info, s).map(f64::to_bits), expected_mean.map(f64::to_bits));
             assert_eq!(serde_json::to_vec(&auto_tone(&src, &info, s)).unwrap(), serde_json::to_vec(&expected_tone).unwrap());
-            assert_eq!(auto_bw_mix(&src, &info, s).map(f64::to_bits), expected_bw.map(f64::to_bits));
+            let mut unexposed = s.clone();
+            unexposed.light.exposure = 0.0;
+            assert_eq!(auto_bw_mix(&src, &info, &unexposed).map(f64::to_bits), expected_bw.map(f64::to_bits));
         };
         check(&s);
         s.channel_mixer.green.red = 50.0;
