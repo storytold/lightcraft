@@ -346,7 +346,7 @@ pub trait ScreenTextures {
     /// Release `id` (and the texture it shows).
     fn free(&mut self, id: egui::TextureId);
     /// The pixels `frame` holds, read back from the GPU for a headless screenshot. `None` when
-    /// they can't be read (the view is then left out of the picture).
+    /// they can't be read (a headless screenshot that draws the view then fails as incomplete).
     fn read(&self, frame: &lightcraft_engine::media::ScreenFrame) -> Option<egui::ColorImage> {
         let _ = frame;
         None
