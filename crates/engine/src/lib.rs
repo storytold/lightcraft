@@ -454,12 +454,11 @@ pub(crate) fn store_auto_wb((t, tint): (f64, f64), info: &lightcraft_pipeline::S
     d.wb.tint = tint.clamp(-150.0, 150.0);
 }
 
-/// Whether the Auto white balance in `d`, the settings an edit gives a photo that has `before`, has to be worked out on
-/// the photo's pixels: its numbers were not worked out on them. `d` is on Auto and either converts the photo's
-/// negative differently from `before`, or brings a white balance of its own (a preset, a paste or a sync carries the
-/// numbers of the photo it came from; Auto there means this photo's Auto).
+/// Whether `d` is on Auto and changes the infrared decode, the negative conversion, or the white balance from
+/// `before`. Auto needs numbers measured on the resulting pixels. A preset, paste or sync may bring another
+/// photo's numbers.
 fn needs_own_auto(before: &DevelopSettings, d: &DevelopSettings) -> bool {
-    d.wb.mode == lightcraft_develop::WbMode::Auto && (d.wb != before.wb || !cmd::converts_alike(before, d))
+    d.wb.mode == lightcraft_develop::WbMode::Auto && (d.wb != before.wb || d.infrared != before.infrared || !cmd::converts_alike(before, d))
 }
 
 /// `d` keeps the white balance the photo had before the edit, whatever its mode: what the edit brought for Auto
@@ -1135,6 +1134,8 @@ impl Session {
     }
 
     fn run_command(&mut self, id: &str, journal: Option<&Value>, f: impl FnOnce(&mut Session) -> Result<Value>) -> Result<Value> {
+        let sequence = |s: &Session| s.library.as_ref().map(|lib| lib.journal().seq());
+        let before = sequence(self);
         let log_start = self.pending_log.len();
         let was_active = self.active();
         if self.depth == 0 {
@@ -1203,6 +1204,9 @@ impl Session {
                 self.journal.drain(..1000);
             }
         }
+        // Preparing a newer filter can flush the old queue before the command adds its
+        // own operation. After a flush all remaining entries belong to this command.
+        let log_start = if sequence(self) == before { log_start } else { 0 };
         if self.depth == 0 {
             let skip = std::mem::take(&mut self.skip_auto_write);
             if r.is_ok() && !skip && self.xmp.auto_write && self.pending_log.len() > log_start {
@@ -1380,6 +1384,30 @@ impl Session {
         }
     }
 
+    /// Track which cached pixels and negative measurements an edit supersedes.
+    fn track_decode_change(
+        &self,
+        p: &lightcraft_catalog::Photo,
+        settings: &DevelopSettings,
+        invalidated: &mut Vec<(PhotoId, bool)>,
+        forget_measurements: &mut Vec<PhotoId>,
+    ) {
+        // A different fit also selects a different smart preview. Forgetting the source
+        // clears its failed measurements too.
+        if media::uses_infrared(p, &p.develop) != media::uses_infrared(p, settings) {
+            invalidated.push((p.id, true));
+            return;
+        }
+        // Only imported camera profiles affect decoding. Creative profiles apply afterwards.
+        let camera_salt = |id: &str| if cmd::dcp_profiles::is_dcp_id(id) { self.media.camera_profile_salt(p, id) } else { 0 };
+        let profile_changed = p.develop.profile.id != settings.profile.id && camera_salt(&p.develop.profile.id) != camera_salt(&settings.profile.id);
+        let raw_changed = p.develops_raw() && (profile_changed || p.develop.removes_hot_pixels() != settings.removes_hot_pixels());
+        // A batch can leave a failed measurement without a preview to check against the next decode.
+        if raw_changed || lightcraft_pipeline::negative::enabled(&p.develop) != lightcraft_pipeline::negative::enabled(settings) {
+            forget_measurements.push(p.id);
+        }
+    }
+
     /// Apply `op` with `apply` (the catalog's way in for a new edit or for bringing back what
     /// was), then forget what the session cached of the photos it replaced.
     fn apply_through(
@@ -1434,17 +1462,7 @@ impl Session {
                                 None => denoise_changed.push((*id, model_changed)),
                             }
                         }
-                        // A batch can leave a failed measurement without a preview to
-                        // check against the next raw decode. Invalidate it on a change
-                        // of decode inputs as well as a real change of conversion state.
-                        // (only an imported camera profile is a decode input: a creative profile is applied after decoding)
-                        let camera_salt = |id: &str| if cmd::dcp_profiles::is_dcp_id(id) { self.media.camera_profile_salt(p, id) } else { 0 };
-                        let profile_changed =
-                            p.develop.profile.id != settings.profile.id && camera_salt(&p.develop.profile.id) != camera_salt(&settings.profile.id);
-                        let raw_changed = p.develops_raw() && (profile_changed || p.develop.removes_hot_pixels() != settings.removes_hot_pixels());
-                        if raw_changed || lightcraft_pipeline::negative::enabled(&p.develop) != lightcraft_pipeline::negative::enabled(settings) {
-                            forget_measurements.push(*id);
-                        }
+                        self.track_decode_change(p, settings, &mut invalidated, &mut forget_measurements);
                     }
                 }
                 Op::Relink { id, kind, .. } => {
@@ -2284,8 +2302,12 @@ impl Session {
     }
 
     /// [`Session::set_develop`] for white balance numbers set on a photo already on Auto (a merge naming numbers and
-    /// no mode): they are stored as they are, and read back as Auto's. During a drag this is one more preview.
+    /// no mode). They are stored as they are while the infrared decode stays the same. During a drag this is one
+    /// more preview.
     pub(crate) fn set_develop_with_wb_numbers(&mut self, id: PhotoId, settings: DevelopSettings, label: &str) -> Result<()> {
+        if self.develop_of(id).is_some_and(|before| before.infrared != settings.infrared) {
+            return self.set_develop(id, settings, label);
+        }
         self.set_develop_with(id, settings, label, AutoWb::Numbers)
     }
 
@@ -2369,10 +2391,8 @@ impl Session {
         }
     }
 
-    /// An Auto white balance belongs to the pixels it was worked out on: when the change from
-    /// `before` to `d` converts photo `id` differently (a film negative's positive), or brings a white balance of
-    /// its own (a preset's, a paste's), work it out again on the photo's positive. Nothing is decoded for a photo not
-    /// on Auto, or one whose conversion and white balance the edit leaves alone ([`needs_own_auto`]).
+    /// Refresh Auto white balance on the photo's positive when the edit changes its infrared decode, negative
+    /// conversion, or white balance ([`needs_own_auto`]).
     /// The photo is read as `d` would have it (its camera profile too). When its pixels don't load, `d` gets the
     /// white balance `before` had, in any mode, along with the error.
     pub(crate) fn refresh_auto_wb(&mut self, id: PhotoId, before: &DevelopSettings, d: &mut DevelopSettings) -> Result<()> {
@@ -2510,7 +2530,8 @@ impl Session {
         new_json["lens_blur"] = serde_json::json!(new.lens_blur);
         let mut delta = json_delta(&old_json, &new_json)?;
         if let Some(o) = delta.as_object_mut() {
-            for k in ["spots", "red_eye", "version", "process"] {
+            // A selection can mix converted and ordinary cameras, even of the same model.
+            for k in ["spots", "red_eye", "version", "process", "infrared"] {
                 o.remove(k);
             }
             // Automatic assignment follows each photo's own choice. Explicit Detail copy/paste can carry it.
