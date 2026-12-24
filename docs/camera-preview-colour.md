@@ -62,16 +62,20 @@ dark pixels held out of both fits. Without any such pixels, the original curve k
 When a photo falls back to a partial look, with or without a camera profile, the engine also fits
 chroma for each candidate. If both complete looks pass the usual acceptance checks, the filtered
 one must match or reduce the squared error in gamma-encoded RGB on at least 32 less-saturated
-midtones held out of both tone and chroma training. Otherwise the original look is kept. When
+midtones held out of both tone and chroma training. When both are compared,
+`LIGHTCRAFT_PROFILE=1` reports the number of shared less-saturated RGB holdouts and their summed
+squared gamma-encoded RGB display error before and after, not an error for each saturation group.
+Otherwise the original look is kept. When
 only one of the two complete looks passes the checks, that look is used without this comparison:
 it is the only one clearly closer to the camera JPEG than the neutral fallback.
 When the full look is fitted, the original curve's complete look is tried instead when the
 filtered curve's look fails the final held-out gates, which include the saturated pairs.
 Colour fitting keeps its original samples. The selection uses the less-saturated midtones even
 when a strongly coloured object is the subject. That object can render darker than in the camera JPEG.
-When two distinct curves are compared, `LIGHTCRAFT_PROFILE=1` reports the number of eligible
-held-out pairs and the error for each saturation group. These measurements cover unclipped
-midtone colour pairs, so some saturated areas may have no eligible pairs.
+When two distinct tone curves are compared, `LIGHTCRAFT_PROFILE=1` reports the number of
+eligible held-out pairs and the mean absolute display error for each saturation group. These
+measurements cover unclipped midtone colour pairs, so some saturated areas may have no eligible
+pairs.
 
 ## Deep shadows and the camera toe
 
