@@ -2356,7 +2356,12 @@ pub(crate) fn color_range_target_after(app: &mut LightcraftApp, id: &str, params
     let now = app.session.develop_of(target.photo).unwrap_or_default();
     let edited = if id == "mask.component" { params.get("component").and_then(serde_json::Value::as_u64) } else { None };
     let edited = edited.and_then(|k| usize::try_from(k).ok());
-    match moved_to(components_of(&target.develop, target.mask), components_of(&now, target.mask), target.component, edited) {
+    let (old, new) = (components_of(&target.develop, target.mask), components_of(&now, target.mask));
+    // pasted or restored edits can bring another mask with this id, and what the background finished (no `id`) can be such
+    // a paste: only a range that is the same is the one the eyedropper was armed for
+    let other_edits = matches!(id, "" | "develop.paste" | "develop.pastePrevious" | "history.restore" | "version.restore");
+    let still_it = |k: &usize| !other_edits || old.get(target.component) == new.get(*k);
+    match moved_to(old, new, target.component, edited).filter(still_it) {
         Some(component) => {
             (target.component, target.develop) = (component, now);
             app.ui.color_range_target = Some(target);
@@ -2365,8 +2370,9 @@ pub(crate) fn color_range_target_after(app: &mut LightcraftApp, id: &str, params
     }
 }
 
-/// Where the component at `at` of `old` is in `new` (`None`: gone, or it could be either of two that are the same). `edited`: the one that `mask.component` duplicated or
-/// deleted, which tells it among components that are the same.
+/// Where the component at `at` of `old` is in `new` (`None`: gone, or it could be, or it could be either of two that are
+/// the same). `edited`: the one that `mask.component` duplicated or deleted, which tells it among components that are the
+/// same.
 fn moved_to<T: PartialEq>(old: &[T], new: &[T], at: usize, edited: Option<usize>) -> Option<usize> {
     use std::cmp::Ordering::{Equal, Less};
     if old.len() == new.len() {
@@ -2379,6 +2385,11 @@ fn moved_to<T: PartialEq>(old: &[T], new: &[T], at: usize, edited: Option<usize>
             (false, Equal) => None,
             _ => Some(at),
         };
+    }
+    // what is left can be the others alone
+    let mut others = old.iter().enumerate().filter(|(k, _)| *k != at);
+    if new.iter().all(|n| others.any(|(_, o)| o == n)) {
+        return None;
     }
     let same_before = old.iter().zip(new).take_while(|(a, b)| a == b).count();
     let same_after = old.iter().rev().zip(new.iter().rev()).take_while(|(a, b)| a == b).count();

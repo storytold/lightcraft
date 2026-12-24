@@ -3534,32 +3534,39 @@ fn the_color_range_eyedropper_follows_edits_that_were_not_saved_and_undos() {
     assert!(h.app.ui.tool.is_empty(), "with its mask gone the eyedropper is put down");
 }
 
+/// The eyedropper armed for the second of a mask's two Color Ranges, which has no samples (`sampled`: the first has).
+fn second_color_range_armed(sampled: bool) -> Headless {
+    let mut h = detail("panel.masking");
+    exec(&mut h, "mask.add", json!({"kind": "colorRange"}));
+    if sampled {
+        exec(&mut h, "mask.sampleColor", json!({"x": 0.05, "y": 0.05}));
+    }
+    exec(&mut h, "mask.addComponent", json!({"kind": "colorRange", "op": "add"}));
+    h.settle(SETTLE);
+    click(&mut h, "button:colorPick1");
+    h
+}
+
 /// It stays on its component when another one leaves or comes back with no command that names it, and is put down when
 /// it could be either of two.
 #[test]
 fn the_color_range_eyedropper_does_not_guess_its_component() {
-    let armed = |sampled: bool| {
-        let mut h = detail("panel.masking");
-        exec(&mut h, "mask.add", json!({"kind": "colorRange"}));
-        if sampled {
-            exec(&mut h, "mask.sampleColor", json!({"x": 0.05, "y": 0.05}));
-        }
-        exec(&mut h, "mask.addComponent", json!({"kind": "colorRange", "op": "add"}));
-        h.settle(SETTLE);
-        click(&mut h, "button:colorPick1");
-        h
-    };
     let target = |h: &Headless| crate::panels::masking::color_range_component(&h.app);
     for sampled in [true, false] {
-        let mut h = armed(sampled);
+        let mut h = second_color_range_armed(sampled);
         exec(&mut h, "mask.component", json!({"component": 0, "action": "delete"}));
         assert_eq!(target(&h), Some(0));
         exec(&mut h, "edit.undo", json!({}));
         assert_eq!(h.app.ui.tool == "colorRange", sampled, "two that are the same can't be told apart");
         assert!(!sampled || target(&h) == Some(1));
+        // the undo of its own addition
+        let mut h = second_color_range_armed(sampled);
+        exec(&mut h, "edit.undo", json!({}));
+        assert_eq!(samples_by_component(&h).len(), 1);
+        assert!(h.app.ui.tool.is_empty(), "the range that is left is the other one");
     }
     // a background selection that failed takes its component away
-    let mut h = armed(true);
+    let mut h = second_color_range_armed(true);
     let photo = h.app.session.active().unwrap();
     let mut settings = (*h.app.session.develop_of(photo).unwrap()).clone();
     settings.masks[0].components.remove(0);
@@ -3568,13 +3575,37 @@ fn the_color_range_eyedropper_does_not_guess_its_component() {
     h.app.apply_ai_mask_results(&egui::Context::default(), 0.0, polled);
     assert_eq!((target(&h), h.app.ui.tool.as_str()), (Some(0), "colorRange"));
     // another library, whose photo and mask have the same ids
-    let mut h = armed(true);
+    let mut h = second_color_range_armed(true);
     let of = |h: &Headless| (h.app.session.active(), h.app.session.active_mask);
     let before = of(&h);
     h.app.session = lightcraft_engine::Session::with_demo();
     h.app.session.execute("mask.add", &json!({"kind": "colorRange"})).unwrap();
     h.app.session.execute("mask.addComponent", &json!({"kind": "colorRange", "op": "add"})).unwrap();
     assert_eq!((of(&h), target(&h)), (before, Some(0)), "the first, as for any mask no button was clicked for");
+}
+
+/// Pasted edits can have a mask with the same id and as many components.
+#[test]
+fn a_paste_of_another_range_puts_the_color_range_eyedropper_down() {
+    let target = |h: &Headless| crate::panels::masking::color_range_component(&h.app);
+    let mut h = second_color_range_armed(true);
+    exec(&mut h, "develop.copy", json!({"groups": ["masks"]}));
+    exec(&mut h, "develop.paste", json!({}));
+    assert_eq!((target(&h), h.app.ui.tool.as_str()), (Some(1), "colorRange"), "the same mask");
+    exec(&mut h, "mask.sampleColor", json!({"component": 1, "x": 0.7, "y": 0.2}));
+    assert_eq!((target(&h), h.app.ui.tool.as_str()), (Some(1), "colorRange"));
+    exec(&mut h, "develop.paste", json!({}));
+    assert_eq!(samples_by_component(&h).len(), 2);
+    assert!(h.app.ui.tool.is_empty(), "a pasted range is not the one whose button was clicked");
+    // a paste that waited for a selection brings another range in its place
+    let mut h = second_color_range_armed(true);
+    let photo = h.app.session.active().unwrap();
+    let mut settings = (*h.app.session.develop_of(photo).unwrap()).clone();
+    settings.masks[0].components.swap(0, 1);
+    h.app.session.set_develop(photo, settings, "Paste Settings").unwrap();
+    let polled = lightcraft_engine::segment::Polled { changed: true, ..Default::default() };
+    h.app.apply_ai_mask_results(&egui::Context::default(), 0.0, polled);
+    assert!(h.app.ui.tool.is_empty());
 }
 
 #[test]
