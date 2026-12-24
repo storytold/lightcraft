@@ -609,11 +609,38 @@ pub fn write_new_group_durable(files: &[(&Path, &[u8])]) -> io::Result<()> {
     write_group(files, true)
 }
 
+/// On Windows NTFS, creating a hard link while an unsynced writable handle is still open copies a
+/// stale 0-byte length into the new link's directory entry (issue #6782). Reopening read-only by
+/// handle and closing the writable handle commits the length and timestamps before `hard_link`
+/// runs, without calling `FlushFileBuffers` or touching the path, while keeping an open handle for
+/// file-ID verification and handle-based discard. Returns `true` when the writable handle was
+/// closed; `false` tells the caller to refresh published links after handles are dropped.
+#[cfg(windows)]
+fn finish_temp_writes(file: File) -> (File, bool) {
+    match lightcraft_wincolor::reopen_read_only(&file) {
+        Ok(read_only) => {
+            drop(file);
+            (read_only, true)
+        }
+        Err(_) => (file, false),
+    }
+}
+
 fn write_group(files: &[(&Path, &[u8])], durable: bool) -> io::Result<()> {
     let mut staged = Vec::new();
+    #[cfg(windows)]
+    let mut refresh_links = Vec::new();
     let result = (|| {
         for &(path, data) in files {
             let (tmp, _, file) = write_temp(path, durable, false, &mut |w| w.write_all(data))?;
+            #[cfg(windows)]
+            let file = {
+                let (file, closed_writer) = finish_temp_writes(file);
+                if !closed_writer {
+                    refresh_links.push(path);
+                }
+                file
+            };
             if !output_identified(&file) {
                 if files.len() == 1 {
                     publish_unidentified(&tmp, path, &file, data, durable, &|| {})?;
@@ -648,6 +675,12 @@ fn write_group(files: &[(&Path, &[u8])], durable: bool) -> io::Result<()> {
     for (tmp, _, file) in staged {
         if names_handle(&tmp, &file) {
             let _ = fs::remove_file(tmp);
+        }
+    }
+    #[cfg(windows)]
+    if result.is_ok() {
+        for path in refresh_links {
+            let _ = open_regular(path, OpenOptions::new().read(true));
         }
     }
     result
@@ -1518,6 +1551,50 @@ mod tests {
         assert_eq!(fs::read(&got).unwrap(), b"fresh");
         assert_eq!(names(&d), vec!["a-2.dng", "a.dng"], "the temp file is gone");
         let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Issue #6782: on Windows NTFS, hard-linking a non-durable export while its writable handle is
+    /// still open left the published directory entry reporting 0 bytes (`FindFirstFileW` /
+    /// `fs::read_dir` / File Explorer) until the file was opened directly.
+    #[test]
+    fn write_new_group_reports_full_length_in_directory_listing_without_sync() {
+        let dir = temp("group-dir-len");
+        let single = dir.join("single.jpg");
+        let image = dir.join("LC01347.jpg");
+        let sidecar = dir.join("LC01347.xmp");
+        let single_bytes = vec![0x42u8; 40_960];
+        let image_bytes = vec![0xABu8; 65_536];
+        let sidecar_bytes = b"<x:xmpmeta/>".as_slice();
+        let before_syncs = syncs_on_this_thread();
+
+        write_new_group(&[(&single, &single_bytes)]).unwrap();
+        write_new_group(&[(&sidecar, sidecar_bytes), (&image, &image_bytes)]).unwrap();
+
+        assert_eq!(syncs_on_this_thread(), before_syncs, "non-durable export must not sync");
+        let mut listed: Vec<(String, u64)> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                // On Windows `DirEntry::metadata()` reads `WIN32_FIND_DATAW` from `FindFirstFileW`
+                // without opening the file, matching `dir`, `Get-ChildItem` and File Explorer.
+                let len = entry.metadata().unwrap().len();
+                (name, len)
+            })
+            .collect();
+        listed.sort();
+        assert_eq!(
+            listed,
+            vec![
+                ("LC01347.jpg".to_string(), image_bytes.len() as u64),
+                ("LC01347.xmp".to_string(), sidecar_bytes.len() as u64),
+                ("single.jpg".to_string(), single_bytes.len() as u64),
+            ],
+        );
+        assert_eq!(fs::read(&single).unwrap(), single_bytes);
+        assert_eq!(fs::read(&image).unwrap(), image_bytes);
+        assert_eq!(fs::read(&sidecar).unwrap(), sidecar_bytes);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// Review of #2637: the open itself is the system's no-follow open, so a link put at the name after it was looked
