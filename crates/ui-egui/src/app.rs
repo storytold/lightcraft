@@ -966,23 +966,27 @@ impl LightcraftApp {
     /// Announce when saving the library starts failing (changes then live only in memory and are
     /// retried) and when it works again; the top bar's cloud icon shows the state meanwhile.
     fn save_status(&mut self, ctx: &egui::Context) {
-        let unsaved = self.session.unsaved().map(|(n, e)| (n, e.to_string()));
-        match (unsaved, self.ui.unsaved_seen) {
-            (Some((n, e)), false) => {
-                self.ui.unsaved_seen = true;
-                let t = self.tick_now();
-                self.ui.toast = Some((
-                    crate::i18n::tr_format!(
-                        "{n} change{} saved in memory but not written to disk: {e} — LightCraft will retry",
-                        if n == 1 { "" } else { "s" },
-                        n = n,
-                        e = e
-                    ),
-                    t + 6.0,
-                    None,
-                ));
+        if let Some(notice) = self.take_unsaved_notice() {
+            let t = self.tick_now();
+            self.ui.toast = Some((notice, t + 6.0, None));
+            return;
+        }
+        // prefs.json is written but another save still fails: the toast drops the part about it and keeps the warning
+        if !self.session.prefs_unsaved()
+            && let Some((shown, rest)) = self.ui.toast_once_prefs_saved.take()
+            && let Some(warning) = self.unsaved_warning()
+        {
+            let now = self.tick_now();
+            if let Some((text, until, _)) = self.ui.toast.as_mut()
+                && *text == shown
+                && *until > now
+            {
+                *text = format!("{rest} · {warning}");
+                self.ui.toast_once_saved = Some((text.clone(), rest));
             }
-            (None, true) => {
+        }
+        match (self.session.unsaved().is_some(), self.ui.unsaved_seen) {
+            (false, true) => {
                 self.ui.unsaved_seen = false;
                 let now = self.tick_now();
                 // a toast still up that tells of more than the save keeps the rest, until the same time
@@ -991,9 +995,31 @@ impl LightcraftApp {
                     _ => self.toast(ctx, crate::i18n::tr("Library saved")),
                 }
             }
-            (Some(_), true) => ctx.request_repaint_after(std::time::Duration::from_secs(2)), // retry
-            (None, false) => {}
+            (true, true) => ctx.request_repaint_after(std::time::Duration::from_secs(2)), // retry
+            _ => {}
         }
+    }
+
+    /// The warning that saving the library started failing, once: an import toast carries it, or else
+    /// [`Self::save_status`] shows it, so one never replaces the other (#6072).
+    pub(crate) fn take_unsaved_notice(&mut self) -> Option<String> {
+        if self.ui.unsaved_seen {
+            return None;
+        }
+        let warning = self.unsaved_warning()?;
+        self.ui.unsaved_seen = true;
+        Some(warning)
+    }
+
+    /// What is not written to disk and why; `None` when everything is saved.
+    fn unsaved_warning(&self) -> Option<String> {
+        let (n, e) = self.session.unsaved()?;
+        Some(crate::i18n::tr_format!(
+            "{n} change{} saved in memory but not written to disk: {e} — LightCraft will retry",
+            if n == 1 { "" } else { "s" },
+            n = n,
+            e = e
+        ))
     }
 
     pub fn toast(&mut self, ctx: &egui::Context, text: impl Into<String>) {

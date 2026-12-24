@@ -403,14 +403,14 @@ pub fn assign_groups(found: Vec<Found>, group: Option<&str>) -> (Vec<Found>, Vec
 }
 
 /// Add the found effects (grouped; same-named ones replaced; effects left from an earlier import
-/// of a divider dropped) and save → the report rows `(imported, dividers)`.
-pub fn add_found(s: &mut Session, found: Vec<Found>, group: Option<&str>, dry: bool) -> Result<(Vec<Value>, Vec<Value>)> {
+/// of a divider dropped) and save → the report rows and how the save went `(imported, dividers, saved)`.
+pub fn add_found(s: &mut Session, found: Vec<Found>, group: Option<&str>, dry: bool) -> (Vec<Value>, Vec<Value>, Result<()>) {
     let (effects, dividers) = assign_groups(found, group);
     let rows: Vec<Value> =
         effects.iter().map(|f| json!({"name": f.effect.name, "group": f.effect.group, "file": f.file, "unmapped": f.unmapped})).collect();
     let div_rows: Vec<Value> = dividers.iter().map(|(f, g)| json!({"name": f.effect.name, "group": g, "file": f.file})).collect();
     if dry || (effects.is_empty() && dividers.is_empty()) {
-        return Ok((rows, div_rows));
+        return (rows, div_rows, Ok(()));
     }
     s.mask_effects.retain(|e| !(e.is_empty() && dividers.iter().any(|(d, _)| d.effect.name.eq_ignore_ascii_case(&e.name))));
     // as `upsert`, with the names indexed once: a file of many effects doesn't scan the list per effect
@@ -433,8 +433,9 @@ pub fn add_found(s: &mut Session, found: Vec<Found>, group: Option<&str>, dry: b
             }
         }
     }
-    s.save_prefs()?;
-    Ok((rows, div_rows))
+    // the rows stand whether or not the save lands: the effects are in the session and a later save writes them
+    let saved = s.save_prefs();
+    (rows, div_rows, saved)
 }
 
 /// The files under `paths` an effect import reads (folders walked, at most 8 levels), each with
@@ -498,7 +499,8 @@ pub fn import_effects(s: &mut Session, p: &Value) -> Result<Value> {
             Err(e) => failed.push((f, e)),
         }
     }
-    let (imported, dividers) = add_found(s, found, group, dry)?;
+    let (imported, dividers, saved) = add_found(s, found, group, dry);
+    saved?;
     Ok(json!({"imported": imported, "dividers": dividers, "failed": failed.into_iter().map(|(f, e)| json!([f, e])).collect::<Vec<_>>()}))
 }
 

@@ -404,6 +404,10 @@ pub struct UiState {
     /// saved: that replaces it then, in place of "Library saved".
     #[serde(skip)]
     pub toast_once_saved: Option<(String, String)>,
+    /// A toast that tells of a failed `prefs.json` save and of something else, and what of it still holds once that
+    /// file is written, while another save may still be failing.
+    #[serde(skip)]
+    pub toast_once_prefs_saved: Option<(String, String)>,
     /// Help ▸ Debug ▸ Frame Rate (`view.frameRate`): the frame-rate display
     /// (`crate::frame_rate`). A debugging aid, never saved; `LIGHTCRAFT_FPS=1` starts with it on.
     #[serde(skip)]
@@ -1102,6 +1106,7 @@ impl Default for UiState {
             follow_system_language: true,
             unsaved_seen: false,
             toast_once_saved: None,
+            toast_once_prefs_saved: None,
             frame_rate: std::env::var("LIGHTCRAFT_FPS").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes")),
             crop_pan: egui::Vec2::ZERO,
             crop_pan_norm: [0.0; 2],

@@ -869,6 +869,28 @@ fn run_fails_on_copies_that_could_not_be_saved() {
     assert_eq!(lines[0]["result"]["copies"][0]["id"], 1, "{lines:?}");
 }
 
+/// #6072: a preset import whose mask effects can't be saved prints its rows, and the run stops there and exits
+/// non-zero.
+#[test]
+fn run_fails_on_a_preset_import_that_could_not_be_saved() {
+    let dir = tmp("effect-not-saved");
+    let _ = std::fs::remove_dir_all(&dir);
+    let lib = dir.join("library");
+    // a folder in place of prefs.json: the library opens with the defaults and never writes its preferences
+    std::fs::create_dir_all(lib.join("prefs.json")).unwrap();
+    let effect = dir.join("b.lrtemplate");
+    let text = r#"s = { id = "00000000-0000-0000-0000-000000000001", internalName = "Soft Glow", title = "Soft Glow",
+        type = "LocalizedAdjustmentPreset", value = { exposure2012 = 0.125, } }"#;
+    std::fs::write(&effect, text).unwrap();
+    let step = json!({"command": "preset.import", "params": {"paths": [effect.to_str().unwrap()]}});
+    let script = format!("{step}\n{}\n", json!({"command": "library.info"}));
+    let (ok, lines, err) = run_cli(&["--library", lib.to_str().unwrap(), "--script", "-"], Some(&script));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!ok, "{lines:?}");
+    assert_eq!(lines.len(), 1, "stopped: {lines:?} {err}");
+    assert_eq!(lines[0]["result"]["effects"][0]["name"], "Soft Glow", "{lines:?}");
+}
+
 /// Windows PowerShell 5.1 writes a UTF-8 BOM; `--script` (file and stdin) must accept it.
 #[test]
 fn run_script_accepts_a_utf8_bom() {

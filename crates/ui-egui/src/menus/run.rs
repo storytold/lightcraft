@@ -3176,6 +3176,8 @@ struct ImportNews {
     parts: Vec<String>,
     /// `name: reason` for each file that couldn't be imported
     problems: Vec<String>,
+    /// The one of `problems` that is only a failed save of the mask effects: it no longer holds once `prefs.json` is written.
+    unsaved: Option<String>,
     /// The profile half's `not imported` rows (among `problems`): the preset half reading the same zip or folder
     /// reports them again, and they are said once.
     refused: Vec<String>,
@@ -3403,6 +3405,9 @@ fn import_preset_files(app: &mut LightcraftApp, preset_paths: &[&String], news: 
         // Lightroom local adjustment presets land in the Masking panel's Effect menu: part of the same toast
         if v["effects"].as_array().is_some_and(|e| !e.is_empty()) {
             news.parts.push(crate::panels::mask_effects::import_toast(v));
+        } else if let Some(n) = v["effectDividers"].as_array().map(Vec::len).filter(|n| *n > 0) {
+            // divider presets alone still change the Effect menu (an old empty effect of that name is dropped)
+            news.parts.push(crate::panels::mask_effects::dividers_toast(n));
         }
         // profiles read from XMP among the files (a zip handed to both halves has them reported by the profile half:
         // said once, unless a later file of this half changed one; a profile file imported again on its own is
@@ -3418,9 +3423,21 @@ fn import_preset_files(app: &mut LightcraftApp, preset_paths: &[&String], news: 
                 None => news.problems.push(refused),
             }
         }
+        let mut shown = v.clone();
+        // a failed save of the mask effects is a problem of the library's settings, not an unreadable input file (#6072)
+        if let Some(failed) = shown["failed"].as_array_mut() {
+            failed.retain(|f| {
+                let mask_effects = f.get(0).and_then(Value::as_str) == Some("mask effects");
+                if mask_effects {
+                    let problem = format!("mask effects: {}", f.get(1).and_then(Value::as_str).unwrap_or_default());
+                    news.unsaved = Some(problem.clone());
+                    news.problems.push(problem);
+                }
+                !mask_effects
+            });
+        }
         let profile_news = !news.parts.is_empty() || !news.problems.is_empty();
         // a zip goes to both halves: one the profile half already listed as a problem is not counted again (#6016)
-        let mut shown = v.clone();
         if let Some(failed) = shown["failed"].as_array_mut() {
             // (the profile half names a file by its stem, this half by its path)
             failed.retain(|f| {
@@ -3442,23 +3459,47 @@ fn import_preset_files(app: &mut LightcraftApp, preset_paths: &[&String], news: 
     r
 }
 
+/// What an import did, in one sentence: its parts, then the first of its problems.
+fn import_news_text(parts: &[String], problems: &[&str]) -> String {
+    let mut msg = parts.join(" · ");
+    if !problems.is_empty() {
+        let more = if problems.len() > 2 { "…" } else { "" };
+        let detail = format!("{}{more}", problems.iter().take(2).copied().collect::<Vec<_>>().join("; "));
+        if msg.is_empty() {
+            msg = crate::i18n::tr_format!("Import failed: {e}", e = detail);
+        } else {
+            msg += &crate::i18n::tr_format!(" · {} failed: {}", problems.len(), detail);
+        }
+    }
+    msg
+}
+
 /// Show what an import did: errors if any file failed, else the parts.
 fn toast_import_news(app: &mut LightcraftApp, ctx: &egui::Context, news: &ImportNews) {
-    let mut msg = news.parts.join(" · ");
-    if news.problems.is_empty() {
-        if !msg.is_empty() {
-            app.toast(ctx, msg);
-        }
+    // a retry may have written prefs.json before this is built: the failed save of the mask effects no longer holds
+    let prefs_pending = app.session.prefs_unsaved();
+    let problems: Vec<&str> = news.problems.iter().map(String::as_str).filter(|p| prefs_pending || news.unsaved.as_deref() != Some(*p)).collect();
+    let mut msg = import_news_text(&news.parts, &problems);
+    if msg.is_empty() {
         return;
     }
-    let more = if news.problems.len() > 2 { "…" } else { "" };
-    let detail = format!("{}{more}", news.problems.iter().take(2).cloned().collect::<Vec<_>>().join("; "));
-    if msg.is_empty() {
-        msg = crate::i18n::tr_format!("Import failed: {e}", e = detail);
-    } else {
-        msg += &crate::i18n::tr_format!(" · {} failed: {}", news.problems.len(), detail);
+    // the first failed save of the library is said here too, or its own notice would replace this toast (#6072)
+    let notice = app.take_unsaved_notice();
+    if let Some(notice) = &notice {
+        msg += &format!(" · {notice}");
     }
-    app.toast_error(ctx, msg);
+    // a save that recovers takes only its own part off the toast: what was imported stays to be read
+    if app.ui.unsaved_seen {
+        let lasting: Vec<&str> = problems.iter().copied().filter(|p| news.unsaved.as_deref() != Some(*p)).collect();
+        let rest = import_news_text(&news.parts, &lasting);
+        app.ui.toast_once_prefs_saved = (prefs_pending && news.unsaved.is_some() && !rest.is_empty()).then(|| (msg.clone(), rest.clone()));
+        app.ui.toast_once_saved = (!rest.is_empty()).then(|| (msg.clone(), rest));
+    }
+    if problems.is_empty() && notice.is_none() {
+        app.toast(ctx, msg);
+    } else {
+        app.toast_error(ctx, msg);
+    }
 }
 
 /// The `file.importPresets` command. Its dialog is titled after the menu item: File ▸ Import

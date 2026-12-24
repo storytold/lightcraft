@@ -1245,3 +1245,29 @@ fn a_batch_stops_at_copies_that_could_not_be_saved() {
     assert_eq!(v["results"].as_array().map(Vec::len), Some(1), "stopped: {v}");
     assert_eq!(v["results"][0]["result"]["copies"][0]["id"], 1, "{v}");
 }
+
+/// #6072: a preset import whose mask effects can't be saved keeps its rows, and a batch counts the step as failed and
+/// stops there.
+#[test]
+fn a_batch_stops_at_a_preset_import_that_could_not_be_saved() {
+    let dir = std::env::temp_dir().join(format!("lc-mcp-effect-save-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let lib = dir.join("lib");
+    // a folder in place of prefs.json: the library opens with the defaults and never writes its preferences
+    std::fs::create_dir_all(lib.join("prefs.json")).unwrap();
+    let effect = dir.join("b.lrtemplate");
+    let text = r#"s = { id = "00000000-0000-0000-0000-000000000001", internalName = "Soft Glow", title = "Soft Glow",
+        type = "LocalizedAdjustmentPreset", value = { exposure2012 = 0.125, } }"#;
+    std::fs::write(&effect, text).unwrap();
+    let mut h = Headless::default();
+    h.session.open_library(&lib, false).unwrap();
+    let steps = json!([{"id": "preset.import", "params": {"paths": [effect.to_string_lossy()]}}, {"id": "library.info"}]);
+    let r = call_tool(&mut h, "command_batch", &json!({"steps": steps}));
+    assert!(r.is_error);
+    let v = r.structured.expect("counts");
+    assert_eq!(v["failed"], 1, "{v}");
+    assert_eq!(v["results"].as_array().map(Vec::len), Some(1), "stopped: {v}");
+    assert_eq!(v["results"][0]["result"]["effects"][0]["name"], "Soft Glow", "{v}");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
