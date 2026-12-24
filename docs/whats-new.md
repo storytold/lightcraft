@@ -1,6 +1,6 @@
 # What's new in LightCraft
 
-## Unreleased
+## 0.24.0 (2026-12-24)
 
 ### Import → Move no longer leaves a pair's shared sidecar behind
 - Moving a raw and its JPEG (or any two photos of one name) that share an `IMG_1.xmp` sidecar now removes the
@@ -66,6 +66,15 @@
   downloading behind the photo: they are dropped a moment after the photo opens. A download already under way
   may still finish. The dropped tiles load again when the map is back on screen.
 
+### An imported look's curve fades with its layer all the way to the ends
+- A Luminar look (`.lmp`) with a tone curve on a layer below 100 % opacity, whose ends were moved in from the corners,
+  was imported with its darkest and brightest parts at full strength. Now they fade with the rest of the curve. Looks
+  imported before keep the old curve; import them again to get the new one (issue #6645).
+
+### The Info panel's burst note is translated
+- After Assisted Culling, the note that a photo is the best of its burst, or in one, now shows in your language
+  where a translation exists. Before, it stayed in English in every language.
+
 ### A Location changed in another app is read from the sidecar
 - **Read Metadata from File**, import and folder synchronisation now take a photo's **Location** from the sidecar's
   standard property (`Iptc4xmpCore:Location`). Before, when another app had changed it, LightCraft kept the value it
@@ -95,6 +104,11 @@
 - Closing LightCraft while a mask component's name was being edited reopened that name field on the next launch, on
   any photo with a matching mask. The unfinished rename is now dropped when the app closes.
 
+### Assisted Culling counts a photo and its virtual copy as one shot
+- A photo and its virtual copy were grouped as a burst of two look-alike shots, and one of them could be picked as
+  the best. By themselves they are no burst now. When there are real look-alike shots, the copy joins the burst its
+  photo is in.
+
 ### Move the Vectorscope and Waveform where you want them
 - Each scope's settings menu can move it to its own column, below the photo view or into a floating window, and back
   under the histogram. A scope in its own panel grows with the panel and stays up with any tool open. Its place is
@@ -107,6 +121,10 @@
   albums. A list you never ordered still shows its folders first; Sort Contents A–Z goes back to that.
   `album.reorder` takes a `before` of either kind.
 
+### Cancelling a model download works up to the end
+- A face recognition or noise reduction model whose download was cancelled while the finished file was being
+  checked was still installed and switched on. It is now thrown away, as at any other time.
+
 ### View > Before/After ticks the Top/Bottom layouts
 - Before/After Top/Bottom and Before/After Split Top/Bottom now have a check mark in the menu while they are on, as
   the other two layouts do.
@@ -114,6 +132,22 @@
 ### The Optics eye switches Defringe in the preview
 - With Defringe as the only Optics correction in use, switching the Optics section off or on with its eye left the
   preview as it was until another edit. The preview now follows at once. Exports were already right.
+
+### Keywords with accented names are listed where you look for them
+- The Keyword List, the sidebar's Keywords and an exported keyword list now order names as people read them: a
+  keyword starting with an accented letter is beside its plain letter (Brno, Čechy, Dálnice) instead of after
+  every Z, and numbers in a name count by value (Trip 2 before Trip 10), as Folders already does. `keyword.list`
+  returns the same order.
+
+### Scripts: deleting another mask's last component keeps the selected mask
+- `mask.component` with `action: "delete"` on the only component of a mask that is not the selected one deletes
+  that mask and leaves the selection alone. Before, the selection jumped to the last mask, so a following command
+  without an `id` edited the wrong one. The Masking panel was not affected.
+
+### A headless render refuses a photo id that isn't one
+- `lightcraft-cli run … ui.render` without the desktop app rendered the active photo, and reported success, when its
+  `id` was not a whole number (`id=7.5`, `id=IMG_7`, or `"id": "7"` in a script). It is now an error, as it already
+  was in the desktop app. Leaving `id` out still renders the active photo.
 
 ### Saved locations count library photos only
 - For agents and scripts, a saved location's `photos` count and the ids from `map.location.photos` and
@@ -158,6 +192,9 @@
   are separate operations. If catalog removal unexpectedly fails after erasure, the error identifies
   the erased originals. `library.lastFailedTrashCommit` lists their IDs, paths and whether each record
   was removed. Neither Undo nor the system Trash can recover permanently erased files.
+- If files were erased and the library then can't be saved, the result still comes back, with the reason in
+  `notSaved`, in place of an error without it (issue #6624). `lightcraft-cli run`, `lightcraft-cli snapshot` and
+  the MCP `command_batch` tool still count that as a failure.
 - A home Trash that is a symbolic link you own is used where it leads, if that folder is yours and private
   (or inside a private folder of yours). It takes only files on the disk it leads to; a file on another
   disk, including the disk the link itself is on, uses that disk's own Trash. `files/`, `info/` and a
