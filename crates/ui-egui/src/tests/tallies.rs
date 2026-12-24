@@ -30,12 +30,13 @@ fn app() -> LightcraftApp {
 fn shown(a: &mut LightcraftApp) -> String {
     let cat = &a.session.catalog;
     format!(
-        "{:?}\n{:?}\n{:?}\n{:?}\n{:?}",
+        "{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}",
         a.caches.folder_tree(cat),
         a.caches.keyword_tree(cat),
         a.caches.date_groups(cat),
         a.caches.person_names(cat),
-        a.caches.counts(cat)
+        a.caches.counts(cat),
+        a.caches.filter_values(cat)
     )
 }
 
@@ -43,12 +44,13 @@ fn shown(a: &mut LightcraftApp) -> String {
 fn fresh(a: &LightcraftApp) -> String {
     let cat = &a.session.catalog;
     format!(
-        "{:?}\n{:?}\n{:?}\n{:?}\n{:?}",
+        "{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}",
         cat.folder_tree(),
         cat.keyword_tree(),
         cat.date_groups(),
         cat.people().into_iter().map(|p| p.name).collect::<Vec<_>>(),
-        crate::Caches::default().counts(cat)
+        crate::Caches::default().counts(cat),
+        crate::Caches::default().filter_values(cat)
     )
 }
 
@@ -99,7 +101,7 @@ fn a_tally_kept_through_an_edit_is_the_tally_made_from_every_photo() {
                 continue;
             }
         }
-        let _ = match roll(11) {
+        let _ = match roll(12) {
             0 | 1 => a.session.execute("photo.rate", &json!({"rating": roll(6)})),
             2 => a.session.execute("photo.flag", &json!({"flag": flag})),
             3 | 4 => a.session.execute("photo.setMeta", &json!({"addKeywords": [keyword]})),
@@ -108,6 +110,10 @@ fn a_tally_kept_through_an_edit_is_the_tally_made_from_every_photo() {
             7 => a.session.execute("develop.set", &json!({"control": "light.exposure", "value": 0.1 * roll(9) as f64})),
             8 => a.session.execute("photo.delete", &json!({})),
             9 => a.session.execute("photo.label", &json!({"label": "red"})),
+            10 => {
+                let film = ["Portra", "Ektar", ""][roll(3)];
+                a.session.execute("photo.setMeta", &json!({"filmStock": film}))
+            }
             _ => a.session.undo_step().map(|_| serde_json::Value::Null),
         };
         // (not every frame asks for every tally: sometimes several edits pass between two looks)
@@ -115,6 +121,29 @@ fn a_tally_kept_through_an_edit_is_the_tally_made_from_every_photo() {
             assert_eq!(shown(&mut a), fresh(&a), "after edit {step}");
         }
     }
+}
+
+/// The filter bar's pick lists are asked for on every frame: metadata they don't show (a title, a face region the
+/// background scan found) keeps them, and what they do show makes them again (#5537).
+#[test]
+fn the_pick_lists_are_kept_through_metadata_they_do_not_show() {
+    let mut a = app();
+    let id = a.session.visible_cloned()[0];
+    a.session.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    let was = a.caches.filter_values(&a.session.catalog);
+    a.session.execute("photo.setMeta", &json!({"title": "Harbour"})).unwrap();
+    let titled = a.caches.filter_values(&a.session.catalog);
+    assert!(Arc::ptr_eq(&was, &titled), "a title");
+
+    a.session.execute("photo.setMeta", &json!({"filmStock": "Portra"})).unwrap();
+    assert_eq!(a.caches.filter_values(&a.session.catalog).film_stocks, ["Portra"]);
+    a.session.execute("photo.setMeta", &json!({"addKeywords": ["harbour"]})).unwrap();
+    assert!(a.caches.filter_values(&a.session.catalog).keywords.contains(&"harbour".to_string()));
+    let mut meta = a.session.catalog.photo(id).unwrap().meta.clone();
+    (meta.camera, meta.lens) = ("Box".into(), "Glass".into());
+    a.session.commit("Camera", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    let now = a.caches.filter_values(&a.session.catalog);
+    assert!(now.cameras.contains(&"Box".to_string()) && now.lenses.contains(&"Glass".to_string()));
 }
 
 #[test]
