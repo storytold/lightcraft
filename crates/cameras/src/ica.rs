@@ -769,6 +769,7 @@ mod tests {
         assert!(unlocked(&locked, second, &go).is_none(), "still waiting");
         assert!(matches!(unlocked(&locked, second, &stop), Some(Err(Error::Cancelled))));
         assert!(matches!(unlocked(&open, second, &go), Some(Ok(true))));
+        assert!(matches!(unlocked(&open, second, &stop), Some(Err(Error::Cancelled))), "cancel wins");
         assert!(matches!(unlocked(&gone, second, &go), Some(Ok(false))));
         assert!(matches!(unlocked(&locked, UNLOCK_WAIT, &go), Some(Ok(false))));
     }

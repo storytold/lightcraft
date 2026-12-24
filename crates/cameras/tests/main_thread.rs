@@ -1,6 +1,6 @@
-//! On the main thread (as in the CLI), with no event loop running: the camera calls spin the run
-//! loop themselves, so ImageCaptureCore's answers arrive. Runs without libtest's harness so that
-//! `main` really is the main thread.
+//! On the main thread (as in the CLI), with no event loop running: listing returns in time and an
+//! unknown camera id is a plain error (macOS). Runs without libtest's harness so that `main` really
+//! is the main thread.
 
 fn main() {
     #[cfg(target_os = "macos")]
