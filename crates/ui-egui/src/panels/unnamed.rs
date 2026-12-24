@@ -26,6 +26,9 @@ pub struct UnnamedFace {
     pub suggestion: Option<String>,
 }
 
+/// How many unnamed faces the view lists: the most `faces.unnamed` gives. Only the rows on screen are drawn.
+const LISTED: usize = 3000;
+
 /// What `faces.unnamed` said.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Unnamed {
@@ -153,7 +156,7 @@ pub fn faces(app: &mut LightcraftApp, now: f64) -> Arc<Unnamed> {
     {
         return list.clone();
     }
-    let v = app.session.execute("faces.unnamed", &json!({"scope": "view", "wait": false})).unwrap_or(Value::Null);
+    let v = app.session.execute("faces.unnamed", &json!({"scope": "view", "wait": false, "limit": LISTED})).unwrap_or(Value::Null);
     let list = Arc::new(parse(&v));
     // only while an order is on its way is there one to be shown at once
     asked.after_edit = asked.shown_at_once(app.caches.unnamed.as_ref().map(|(then, _)| then), list.ordering);
