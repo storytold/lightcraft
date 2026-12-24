@@ -273,6 +273,10 @@ pub struct Session {
     /// Tests: work the view out whole every time (what following has to equal).
     #[cfg(test)]
     never_follow: bool,
+    /// Tests: a clone goes with each removal of cached pictures until its last turn has run, or it stopped: a flush
+    /// can come back between two turns.
+    #[cfg(test)]
+    removals: Arc<()>,
     /// Identifies the current `visible` list: a new value (unique in the process) every time it
     /// is recomputed, so frontends can key their per-view caches on it instead of hashing the ids.
     visible_gen: u64,
@@ -508,6 +512,8 @@ impl Session {
             view_worked_out: 0,
             #[cfg(test)]
             never_follow: false,
+            #[cfg(test)]
+            removals: Arc::new(()),
             visible_gen: 0,
             total: None,
             undo: Vec::new(),
