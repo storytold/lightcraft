@@ -1450,7 +1450,11 @@ pub(super) fn promotion_upgrade(
         let usable = path.load().is_ok();
         let needs_replacement = !usable
             && (path.current_candidates().iter().any(|p| p.exists())
-                || if let Some(old) = &old { old.any_file_exists() } else { path.has_legacy_sensor_proxy()? });
+                || if let Some(old) = &old {
+                    old.any_file_exists()
+                } else {
+                    path.has_legacy_sensor_proxy().map_err(|e| format!("Cannot check the old Smart Preview: {e}"))?
+                });
         let (generation, lens_key) = (crate::lens_profiles::generation(), crate::lens_profiles::cache_key());
         let bytes = if needs_replacement {
             if cancel.load(Ordering::Relaxed) {
