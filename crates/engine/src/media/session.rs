@@ -833,6 +833,10 @@ impl crate::Session {
     fn cache_source<'r>(&mut self, r: &'r RenderResult) -> Option<&'r SourceInfo> {
         let src = r.loaded.as_ref()?;
         let p = self.catalog.photo(r.photo)?;
+        // (the profiles as the decode found them, not as they were when the job was made)
+        if !src.fits_profiles(crate::camera_profiles::profiles_key()) {
+            return None;
+        }
         if src.infrared != uses_infrared(p, &p.develop) || r.source_key.is_some_and(|key| super::quick::source_identity(p, &p.develop) != key) {
             return None;
         }
@@ -920,6 +924,7 @@ impl crate::Session {
             hot_limit: crate::files::hot_pixel_key(&p.develop),
             lens: super::cache::chosen_lens(p),
             camera_profile: self.media.camera_profile_of(p).map(|(tag, _)| tag),
+            profiles: profiles_on_screen(p),
             denoise: self.media.denoise.spec(id).map(|s| s.key.clone()),
         })
     }
@@ -1080,8 +1085,12 @@ impl crate::Session {
         let p = self.catalog.photo(id).ok_or("no such photo")?.clone();
         let mut r = self.media.source_ref(&p, level).load_source()?;
         // (the camera profiles changed during the read: it would not be kept, and the caller asks for its facts next)
-        if !r.fits_profiles(crate::camera_profiles::profiles_key()) {
+        let fits = |r: &super::source::DecodedSource| r.fits_profiles(crate::camera_profiles::profiles_key());
+        if !fits(&r) {
             r = self.media.source_ref(&p, level).load_source()?;
+            if !fits(&r) {
+                return Err("the camera profiles changed while the photo was read: try again".into());
+            }
         }
         let image = r.image.clone();
         if let Some(info) = &r.info {

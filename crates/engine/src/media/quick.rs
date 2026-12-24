@@ -197,9 +197,8 @@ pub(super) fn decoder_key_for(p: &Photo, settings: &super::DevelopSettings) -> u
     ((h.0 as u64) ^ ((h.0 >> 64) as u64)) | 1
 }
 
-/// Which decode of a photo a loaded source is: its file's content, decoder identity, the camera profiles there are
-/// (their colours are in a raw's decoded pixels) and database lens profile ([`lens_key`]; the decode fits the starting
-/// colour through it). A job's source is kept only when this still
+/// Which decode of a photo a loaded source is: its file's content, decoder identity and database lens profile
+/// ([`lens_key`]; the decode fits the starting colour through it). A job's source is kept only when this still
 /// matches when the job finishes ([`super::Session::accept`]), so a decode started before a profile change never
 /// returns to the cache after `cmd::lens_refresh` has dropped the photo's sources.
 pub(super) fn source_identity(p: &Photo, settings: &super::DevelopSettings) -> Hash128 {
@@ -215,9 +214,6 @@ pub(super) fn source_identity(p: &Photo, settings: &super::DevelopSettings) -> H
     let lens = lens_key(p);
     if lens != 0 {
         k.u64(lens);
-    }
-    if p.develops_raw() {
-        k.str("camera-profiles").u64(crate::camera_profiles::profiles_key());
     }
     k.finish()
 }

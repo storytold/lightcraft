@@ -496,30 +496,60 @@ mod tests {
         assert_eq!(source, kept_under, "both by the same profiles");
     }
 
-    /// Through the loads themselves: a new profile is saved while each of the first two reads the file.
+    /// Through the loads themselves: a new profile is saved while they read the file.
     fn a_profile_saved_during_a_read_is_not_mixed_in(
         session: &mut crate::Session,
         raw: lightcraft_catalog::PhotoId,
         profile: CameraProfile,
         directory: PathBuf,
     ) {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
         let level = crate::media::SourceLevel::Preview;
-        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let saves = std::sync::Arc::new(AtomicUsize::new(0));
+        let save_newer = move || {
+            let mut newer = profile.clone();
+            newer.samples += 1 + saves.fetch_add(1, SeqCst);
+            save(&newer, &directory).map(|_| ()).map_err(|e| e.to_string())
+        };
+        // how many of the next reads are caught by a new profile, and how many there were
+        let [caught, reads] = [(); 2].map(|_| std::sync::Arc::new(AtomicUsize::new(0)));
+        let (catch, read, save_too) = (caught.clone(), reads.clone(), save_newer.clone());
         session.media.file_loader = Some(std::sync::Arc::new(move |_, _, _| {
-            let read = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if read < 2 {
-                let mut newer = profile.clone();
-                newer.samples += 1 + read;
-                save(&newer, &directory).map_err(|e| e.to_string())?;
+            if catch.try_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok() {
+                save_too()?;
             }
-            let info = lightcraft_pipeline::SourceInfo { raw: true, as_shot_temp: 5000.0 + read as f64, ..Default::default() };
+            let as_shot_temp = 5000.0 + read.fetch_add(1, SeqCst) as f64;
+            let info = lightcraft_pipeline::SourceInfo { raw: true, as_shot_temp, ..Default::default() };
             Ok((lightcraft_raster::Rgb32f::new(8, 8), info))
         }));
+        let last_read = || 4999.0 + reads.load(SeqCst) as f64;
+
+        caught.store(1, SeqCst);
         assert!(session.sources_with(&[(raw, None)], level).iter().all(|(_, r)| r.is_ok()));
         assert!(session.media.get(raw, level).is_none(), "decoded with the profile before");
+        caught.store(1, SeqCst);
         assert!(session.source_now(raw, level).is_ok());
         assert!(session.media.get(raw, level).is_some(), "read once more, with the profile there is now");
-        assert_eq!(session.source_info(raw).as_shot_temp, 5002.0, "and its facts are of that read");
+        assert_eq!(session.source_info(raw).as_shot_temp, last_read(), "and its facts are of that read");
+
+        save_newer().unwrap();
+        caught.store(2, SeqCst);
+        assert!(session.source_now(raw, level).is_err(), "the second read was caught too");
+        assert_ne!(session.source_info(raw).as_shot_temp, last_read(), "nothing is taken from it");
+
+        // Auto White Balance works from the facts of the read it makes (nothing to measure here: as shot)
+        session.execute("library.select", &serde_json::json!({"ids": [raw.0]})).unwrap();
+        let auto = session.execute("develop.wb", &serde_json::json!({"mode": "auto"})).unwrap();
+        assert_eq!(auto["temp"], last_read());
+
+        // a profile saved before a job reads the file, and after it was made: the read is as good as any
+        save_newer().unwrap();
+        let job = session.loupe_job(raw, 64, 64, true).unwrap();
+        save_newer().unwrap();
+        let done = job.run();
+        assert!(done.loaded.is_some());
+        session.accept(&done);
+        assert!(session.media.get(raw, done.level).is_some());
     }
 
     #[test]
