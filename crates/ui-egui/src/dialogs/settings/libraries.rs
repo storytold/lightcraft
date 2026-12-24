@@ -67,18 +67,16 @@ pub fn open_library(app: &mut LightcraftApp, p: &Value) -> Result<Value, String>
     switch_library(app, &path)
 }
 
-/// Close the current library and open the one at `path`. If it can't be opened (locked by
-/// another program, unreadable, a file), the error is returned and the current library stays open:
-/// the target is checked before anything is closed, and if opening it still fails the previous
-/// library is opened again (both errors are reported if that fails too).
+/// Check the destination first. Even a catalog that passes the check can fail to load.
+/// Leave the open library and its preview work in place until the switch succeeds.
 fn switch_library(app: &mut LightcraftApp, path: &str) -> Result<Value, String> {
     let dir = app.session.check_library(std::path::Path::new(path)).map_err(|e| format!("{path}: {e}"))?;
     let path = dir.to_string_lossy().into_owned();
     // the library being left goes in the list too (also when it was opened at launch)
-    let previous_dir = app.session.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.clone());
-    let previous = previous_dir.as_ref().map(|d| d.to_string_lossy().into_owned());
-    app.session.close_library().map_err(|e| e.to_string())?;
-    let opened = app.session.open_library(&dir, false).map(|_| ()).map_err(|e| format!("{path}: {e}"));
+    let previous = app.session.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.to_string_lossy().into_owned());
+    // an edit under way in a box (the Info panel's, Settings') is for this library's photos: saved first
+    app.save_edits_before_library_closes()?;
+    app.session.switch_library(&dir).map_err(|e| format!("{path}: {e}"))?;
     app.lightroom_last = None;
     app.lightroom_results.clear();
     if matches!(app.ui.dialog.as_ref(), Some(crate::state::Dialog::LightroomResult { .. })) {
@@ -88,15 +86,7 @@ fn switch_library(app: &mut LightcraftApp, path: &str) -> Result<Value, String> 
     // photo ids are local to a catalog: a survey tile of the next library must not glide from a
     // cell of this one, nor keep its render slot
     app.survey_motion = Default::default();
-    if let Err(err) = opened {
-        let Some(prev) = previous_dir else { return Err(err) };
-        return match app.session.open_library(&prev, false) {
-            Ok(_) => Err(err),
-            Err(e) => Err(format!("{err}; reopening the previous library {} failed too: {e}", prev.display())),
-        };
-    }
-    // Photo IDs are local to a catalog: pins cannot follow them into another library (a refused
-    // or failed switch reopens the same catalog, so its pins stay).
+    // Photo IDs are local to a catalog: pins cannot follow them into another library.
     app.ui.reference = None;
     app.ui.compare = None;
     app.ui.brief_info = crate::state::BriefInfo::default();
@@ -253,6 +243,7 @@ pub fn new_library(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> 
         None => location,
     };
     check_library_folder(&dir)?;
+    app.save_edits_before_library_closes()?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: can't create the library folder: {e}", dir.display()))?;
     switch_library(app, &dir.to_string_lossy())
 }

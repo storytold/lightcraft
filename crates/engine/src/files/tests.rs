@@ -337,6 +337,8 @@ fn a_merged_dng_shows_the_white_balance_its_source_shows() {
     let with_presets = ColorData { kelvin_presets: presets, ..Default::default() };
     let cases = [
         (RawFormat::Arw, ColorData::default(), [2.5039f32, 1.0, 1.5078], meta("SONY", "ILCE-7M3")),
+        // Downsized lossless ARWs already carry the shot balance, so their remaining gains are unit.
+        (RawFormat::Arw, ColorData { analog_balance: Some([2.2, 1.0, 1.6]), ..Default::default() }, [1.0; 3], meta("SONY", "ILCE-7M4")),
         (RawFormat::Arw, with_presets, g(2500.0, 1668.0), meta("SONY", "ILCA-99M2")),
         (RawFormat::Arw, ColorData::default(), [2.2, 1.0, 1.6], meta("SONY", "DSC-R1")),
         (RawFormat::Rw2, ColorData::default(), [2.0, 1.0, 1.4], meta("Panasonic", "DC-G9")),
@@ -2368,6 +2370,31 @@ fn existing_photo_settings_are_not_rewritten() {
     assert!(!s.catalog.photo(old).unwrap().is_edited(), "still as imported");
     drop(s);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_probe_knows_a_dng_lightcraft_wrote_by_its_software_tag() {
+    let raw = lightcraft_raw::decode(&crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+    let ours = lightcraft_raw::write_dng(&raw, &Default::default()).unwrap();
+    assert!(super::probe_bytes("a.dng", &ours).unwrap().generated_dng);
+    // the same file, as another program's Software tag says it was written
+    let tag = lightcraft_raw::dngwrite::SOFTWARE.as_bytes();
+    let at = ours.windows(tag.len()).position(|w| w == tag).expect("the Software tag is stored as text");
+    let mut other = ours.clone();
+    other[at..at + 5].copy_from_slice(b"Other");
+    assert!(!super::probe_bytes("a.dng", &other).unwrap().generated_dng, "a DNG made by something else");
+}
+
+#[test]
+fn a_probe_keeps_the_fuji_recipe_it_already_parsed() {
+    let recipe =
+        lightcraft_meta::FujiRecipe { rows: vec![lightcraft_meta::FujiRow { tag: 0x1401, label: "Film simulation".into(), value: "Eterna".into() }] };
+    let found = lightcraft_meta::Metadata { fuji_recipe: Some(recipe), ..Default::default() };
+    let meta = super::meta_of(&found).0;
+    assert!(meta.fuji_recipe_known);
+    assert_eq!(meta.fuji_recipe.as_ref().map(|r| r.rows[0].value.as_str()), Some("Eterna"));
+    let empty = super::meta_of(&lightcraft_meta::Metadata::default()).0;
+    assert!(empty.fuji_recipe_known && empty.fuji_recipe.is_none(), "a file with no recipe is not read again later");
 }
 
 #[test]

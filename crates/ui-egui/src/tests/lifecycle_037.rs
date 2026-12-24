@@ -105,13 +105,21 @@ fn bundled_faces_include_monochrome_emoji() {
     }
     let ctx = egui::Context::default();
     ctx.set_fonts(definitions);
+    assert_emoji_glyphs(&ctx);
+    let served = egui::Context::default();
+    crate::theme::install_fonts_with_served(&served, None, &[], &[], None);
+    assert_emoji_glyphs(&served);
+}
+
+fn assert_emoji_glyphs(ctx: &egui::Context) {
     // `Fonts` needs a first pass for its pixels-per-point before `fonts_mut` may inspect glyphs.
-    frame(&ctx, raw(egui::vec2(240.0, 120.0)), |ui| {
+    frame(ctx, raw(egui::vec2(240.0, 120.0)), |ui| {
         // U+1F600 and U+1F44D are in the bundled font cmaps. The older bundled subset
         // does not contain U+1F642, so it cannot serve as a feature-wiring oracle.
-        ui.label("😀👍");
+        ui.label("😀👍🔒");
     });
     let font = egui::FontId::proportional(16.0);
+    assert!(ctx.fonts_mut(|f| f.has_glyph(&font, '🔒')), "private map lock must be paintable");
     assert!(ctx.fonts_mut(|f| f.has_glyph(&font, '\u{1F600}')), "😀 must be paintable from the bundled faces");
     assert!(ctx.fonts_mut(|f| f.has_glyph(&font, '\u{1F44D}')), "👍 must be paintable from the bundled faces");
 }
@@ -2426,6 +2434,55 @@ fn background_preparation_builds_at_the_standard_build_size() {
     let _ = ctx.run_logic(&hidden, |ctx| app.logic(ctx));
     assert_eq!(app.session.prep.edge, 1600, "a chosen limit");
 }
+
+/// #3947: the grid can resume interrupted work without a visit to the loupe.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_unfinished_background_build_is_taken_up_again_in_the_grid() {
+    let files = SyntheticLibrary::with_photos("prep-resume-grid", 3);
+    let mut app = files.on_disk_app();
+    app.ui.view = crate::state::ViewMode::PhotoGrid;
+    assert!(!app.ui.fullscreen && app.ui.view != crate::state::ViewMode::Detail, "the grid is showing");
+    let ctx = egui::Context::default();
+    let visible = viewport_raw(egui::vec2(800.0, 600.0), true);
+    app.session.execute("denoise.pump", &serde_json::json!({"pace": "pause"})).unwrap();
+    let _ = ctx.run_logic(&visible, |ctx| app.background_prep(ctx));
+    assert!(app.session.preview_build.is_none(), "nothing unfinished: the grid starts nothing");
+    let delays = Arc::new(Mutex::new(Vec::new()));
+    let seen = delays.clone();
+    ctx.set_repaint_observer(move |info| seen.lock().unwrap().push(info.delay));
+    app.session.prep.unfinished = true;
+    let _ = ctx.run_logic(&visible, |ctx| app.background_prep(ctx));
+    let wait = app.session.prep_retry_in().expect("waiting for the view to settle");
+    assert!(delays.lock().unwrap().iter().any(|delay| *delay >= wait / 2 && *delay <= wait * 2), "the idle grid requests a wake");
+
+    // Disabling preparation discards the old deadline. Resume immediately on re-enable.
+    let settings = app.session.prep_settings();
+    let mut disabled = settings;
+    disabled.library.previews = false;
+    disabled.culling.previews = false;
+    app.session.set_prep_settings(disabled, false).unwrap();
+    let _ = ctx.run_logic(&visible, |ctx| app.background_prep(ctx));
+    app.session.set_prep_settings(settings, false).unwrap();
+    app.session.prep.settle = Some(Duration::ZERO);
+    app.quit_prompt = Some(crate::QuitPrompt::Unsaved("Unsaved changes".into()));
+    let _ = ctx.run_logic(&visible, |ctx| app.background_prep(ctx));
+    assert!(app.session.preview_build.is_none(), "the grid waits for the quit decision");
+    app.quit_prompt = None;
+    let _ = ctx.run_logic(&visible, |ctx| app.background_prep(ctx));
+    let build = app.session.preview_build.clone().expect("the unfinished build is taken up again");
+    assert!(build.background);
+    assert_eq!(build.total, 3, "the photos in view");
+    // its workers stop before their library is removed under them
+    build.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while build.running() && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!build.running(), "a cancelled build stops");
+    drop(app);
+}
+
 /// CodeRabbit on #3077/#3080: a background build that couldn't start asks for a frame at its retry
 /// time, so the retry happens with no input and no other timed frame.
 #[cfg(not(target_arch = "wasm32"))]

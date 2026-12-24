@@ -72,6 +72,50 @@ struct RenderWork {
     locations_unknown: Option<&'static str>,
 }
 
+impl RenderWork {
+    /// Return the encoder with its rendered pixels so a batch can release its GPU slot.
+    /// `before_develop` runs after the source is loaded and right before the develop step
+    /// ([`crate::media::RenderJob::run_staged`]).
+    fn render(
+        self,
+        file_name: String,
+        before_develop: &mut dyn FnMut() -> Result<bool, String>,
+    ) -> Result<impl FnOnce() -> Result<Exported, String> + use<>, String> {
+        let RenderWork { mut job, hdr_job, meta, opts, locations_unknown } = self;
+        job.request.omit_deep_preview = hdr_job.is_none();
+        let deep_only = job.request.deep_only();
+        let result = job.run_staged(before_develop);
+        let r = result.rendered?;
+        let gpu_fallback = result.gpu_fallback;
+        let (width, height) = if deep_only {
+            let deep = r.deep.as_ref().ok_or("the export render has no high-bit-depth samples")?;
+            (deep.width, deep.height)
+        } else {
+            (r.image.width, r.image.height)
+        };
+        Ok(move || {
+            let (bytes, limit_quality) = match hdr_job {
+                Some(hj) => {
+                    let hr = hj.run().rendered?;
+                    let hdr = hr.deep.ok_or("the HDR render has no float samples")?;
+                    encode_gain_map_with_quality(&r.image, &hdr, &opts, meta.as_ref())?
+                }
+                None => encode_rendered_with_quality(&r, &opts, meta.as_ref())?,
+            };
+            Ok(Exported {
+                file_name,
+                bytes,
+                width,
+                height,
+                sidecars: Vec::new(),
+                gpu_fallback,
+                location_removed: locations_unknown.map(str::to_string),
+                limit_quality,
+            })
+        })
+    }
+}
+
 /// Why the location is removed while locations.json is blocked (it couldn't be read, or a copy of
 /// it couldn't be kept) and the list may be missing entries.
 const LOCATIONS_UNREADABLE: &str = "the location is removed because locations.json couldn't be read or kept safe when the library opened, so which saved locations are private isn't known; make the file readable and its folder writable, then reopen the library";
@@ -87,6 +131,8 @@ enum Work {
         read: Option<crate::merge::ByteReader>,
         packet: String,
         dng: Option<DngCompression>,
+        /// The photo uses the Infrared camera look, which a DNG of the raw data can't hold.
+        infrared: bool,
         /// Lossy DNG: JPEG quality and the long edge to scale to (`None`: full size).
         quality: u8,
         lossy_edge: Option<u32>,
@@ -321,6 +367,7 @@ fn prepare_guarded(
                 crate::profile_refs::sidecar_look(&p.develop, &session.lut_profiles).as_ref(),
             ),
             dng,
+            infrared: crate::media::uses_infrared(p, &p.develop),
             quality: o.quality,
             lossy_edge: o.resize.is_some().then(|| {
                 let (w, h) = output_size(p, o);
@@ -409,6 +456,23 @@ fn spot_snapshot_bytes(p: &lightcraft_catalog::Photo, s: &lightcraft_develop::De
 }
 
 impl PreparedExport {
+    /// A 16-bit or linear float render the GPU will attempt (not a device-profile soft proof, which
+    /// the CPU renders): the photos a batch can stage behind one render slot without serialising
+    /// CPU renders.
+    pub(super) fn is_deep_render(&self) -> bool {
+        matches!(&self.work, Work::Render(w) if matches!(w.job.request.depth, OutputDepth::U16 | OutputDepth::F32Linear)
+            && w.hdr_job.is_none()
+            && lightcraft_gpu::will_try(&w.job.request))
+    }
+
+    pub(super) fn render_for_batch(
+        self,
+        before_develop: &mut dyn FnMut() -> Result<bool, String>,
+    ) -> Result<impl FnOnce() -> Result<Exported, String> + use<>, String> {
+        let Work::Render(w) = self.work else { return Err("only a rendered export can be staged for encoding".into()) };
+        w.render(self.file_name, before_develop)
+    }
+
     /// The finished pixels for a desktop clipboard. No encoded file, sidecar or metadata
     /// leaves the renderer. Run on a worker under the same memory limit as a file export.
     /// `None` as soon as `cancel` is set, including while waiting for the memory limit. The render
@@ -459,31 +523,14 @@ impl PreparedExport {
     pub fn run(self) -> Result<Exported, String> {
         let file_name = self.file_name;
         match self.work {
-            Work::Render(w) => {
-                let RenderWork { job, hdr_job, meta, opts, locations_unknown } = *w;
-                let result = job.run();
-                let r = result.rendered?;
-                let gpu_fallback = result.gpu_fallback;
-                let (bytes, limit_quality) = match hdr_job {
-                    Some(hj) => {
-                        let hr = hj.run().rendered?;
-                        let hdr = hr.deep.ok_or("the HDR render has no float samples")?;
-                        encode_gain_map_with_quality(&r.image, &hdr, &opts, meta.as_ref())?
-                    }
-                    None => encode_rendered_with_quality(&r, &opts, meta.as_ref())?,
-                };
-                Ok(Exported {
-                    file_name,
-                    bytes,
-                    width: r.image.width,
-                    height: r.image.height,
-                    sidecars: Vec::new(),
-                    gpu_fallback,
-                    location_removed: locations_unknown.map(str::to_string),
-                    limit_quality,
-                })
-            }
-            Work::File { path, read, packet, dng, quality, lossy_edge, label, size, remove_location, locations_unknown } => {
+            Work::Render(w) => w.render(file_name, &mut || Ok(true))?(),
+            Work::File { path, read, packet, dng, infrared, quality, lossy_edge, label, size, remove_location, locations_unknown } => {
+                // (as Convert to DNG does; said here, so the rest of a batch is still exported)
+                if infrared && dng.is_some() {
+                    return Err(format!(
+                        "{label}: a DNG of the raw data can't hold the Infrared camera look; export the rendered photo instead, or turn off Infrared camera look first"
+                    ));
+                }
                 let bytes = match &read {
                     Some(r) => r(&path)?,
                     None => std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?,
@@ -574,15 +621,25 @@ pub enum DngCompression {
     Lossy,
 }
 
-/// The destination of a batch: a folder (with `ExportOptions::subfolder` and the conflict policy
-/// applied to each file together with its sidecars; with [`DestinationMode::SameAsOriginal`] each
-/// photo's own folder instead of `dir`), or one exact file path (single photo; an ordinary file
-/// already there is replaced). Either way a catalogued original (or its sidecar)
-/// is never written over: see [`crate::originals`].
+/// The destination of a batch: a folder (with `ExportOptions::subfolder`; with
+/// [`DestinationMode::SameAsOriginal`] each photo's own folder instead of `dir`), or one explicit
+/// file path (single photo). Both apply the conflict policy to the file and its sidecars;
+/// Unique may change the requested basename. A catalogued original or its sidecar is never
+/// written over: see [`crate::originals`].
 #[derive(Clone, Debug, Default)]
 pub struct Destination {
     pub dir: String,
     pub exact: Option<String>,
+}
+
+impl Destination {
+    /// An explicit path must never silently fall back to a generated name in another folder.
+    pub fn validate_count(&self, count: usize) -> Result<(), String> {
+        if self.exact.is_some() && count != 1 {
+            return Err("an export path requires exactly one photo (use dir for a batch)".into());
+        }
+        Ok(())
+    }
 }
 
 /// What happens after an export has written its files (Lightroom's Post-Processing): nothing, or

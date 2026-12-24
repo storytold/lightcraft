@@ -91,6 +91,87 @@ fn moving_in_another_sort_switches_to_custom() {
     assert_eq!(shown(&mut s), vec![o[1], o[2], o[3], o[4], o[0]]);
 }
 
+/// Undoing the move that switched the view to Custom Order shows the album as it was before it, in the
+/// sort it had; redoing it switches again (#6373).
+#[test]
+fn undoing_the_move_that_switched_to_custom_brings_the_sort_back() {
+    let mut s = Session::with_demo();
+    album(&mut s);
+    s.execute("library.sort", &json!({"key": "fileName", "ascending": false})).unwrap();
+    let sort = s.sort;
+    let before = shown(&mut s);
+    s.execute("album.orderPhotos", &json!({"ids": [before[0]]})).unwrap();
+    let moved = shown(&mut s);
+    assert_ne!(moved, before);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.sort, sort);
+    assert_eq!(shown(&mut s), before);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.sort.key, SortKey::Custom);
+    assert_eq!(shown(&mut s), moved);
+}
+
+/// A command that folds its steps into one (a Lightroom catalog import, which folds every step since it began)
+/// keeps the move that switched to Custom Order apart, so undoing them still brings the sort back.
+#[test]
+fn a_folded_group_keeps_the_sort_switch_apart() {
+    let mut s = Session::with_demo();
+    album(&mut s);
+    s.execute("library.sort", &json!({"key": "fileName", "ascending": true})).unwrap();
+    let sort = s.sort;
+    let steps = s.undo.len();
+    let o = shown(&mut s);
+    s.execute("album.orderPhotos", &json!({"ids": [o[0]]})).unwrap();
+    s.execute("photo.rate", &json!({"ids": [o[1]], "rating": 3})).unwrap();
+    s.merge_undo(s.undo.len() - steps, "Import");
+    while s.undo.len() > steps {
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+    assert_eq!(s.sort, sort);
+    assert_eq!(shown(&mut s), o);
+}
+
+/// A sort chosen after the move is the person's: undoing the move leaves it.
+#[test]
+fn undoing_the_move_keeps_a_sort_chosen_since() {
+    let mut s = Session::with_demo();
+    album(&mut s);
+    s.execute("library.sort", &json!({"key": "fileName", "ascending": true})).unwrap();
+    let o = shown(&mut s);
+    s.execute("album.orderPhotos", &json!({"ids": [o[0]]})).unwrap();
+    s.execute("library.sort", &json!({"key": "rating"})).unwrap();
+    let chosen = s.sort;
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.sort, chosen);
+}
+
+/// The sort is one value for the whole session: undoing or redoing a move made in album A leaves the sort
+/// alone while another source is shown.
+#[test]
+fn undoing_the_move_leaves_the_sort_when_another_source_is_shown() {
+    let mut s = Session::with_demo();
+    let (a, _) = album(&mut s);
+    // (made first: `album.create` is an undo step of its own, and the move must be the one undone below)
+    let b = s.execute("album.create", &json!({"name": "Other"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("library.sort", &json!({"key": "fileName", "ascending": false})).unwrap();
+    let o = shown(&mut s);
+    let saved_before = s.catalog.album_photo_order(AlbumId(a));
+    s.execute("album.orderPhotos", &json!({"ids": [o[0]]})).unwrap();
+    let saved_after = s.catalog.album_photo_order(AlbumId(a));
+    assert_ne!(saved_after, saved_before);
+    let custom = s.sort;
+    assert_eq!(custom.key, SortKey::Custom);
+    for source in [json!({"kind": "all"}), json!({"kind": "album", "id": b})] {
+        s.execute("library.source", &source).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.catalog.album_photo_order(AlbumId(a)), saved_before, "the undo took back the move");
+        assert_eq!(s.sort, custom, "undo in another source leaves the sort");
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.catalog.album_photo_order(AlbumId(a)), saved_after, "the redo brought the move back");
+        assert_eq!(s.sort, custom, "redo in another source leaves the sort");
+    }
+}
+
 #[test]
 fn set_photo_order_lists_the_rest_after_and_persists() {
     let dir = std::env::temp_dir().join(format!("lc-custom-order-{}", std::process::id()));

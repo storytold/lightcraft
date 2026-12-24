@@ -237,9 +237,28 @@ pub struct Meta {
     /// written to XMP. Left out of the catalog JSON when unknown, so older catalogs read unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus: Option<lightcraft_meta::FocusPoint>,
+    /// In-camera Fujifilm film settings, learned when the file was imported or reloaded.
+    /// Not written to XMP. Left out of the catalog JSON when the file had none, so older
+    /// catalogs read unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fuji_recipe: Option<lightcraft_meta::FujiRecipe>,
+    /// Import or reload has already looked for a film recipe, including looking and finding none.
+    /// Older catalogs leave this false, and the Info panel may then read the file off the UI thread.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fuji_recipe_known: bool,
+    /// After a path is restored without probing, the recorded camera may belong
+    /// to different bytes. Allow a bounded recipe read despite that camera.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fuji_recipe_recheck: bool,
 }
 
 impl Meta {
+    /// Whether `other` names the same camera and lens, and the same film notes.
+    pub(crate) fn same_gear(&self, other: &Meta) -> bool {
+        (&self.camera, &self.lens, &self.film_stock, &self.film_camera, &self.film_lens)
+            == (&other.camera, &other.lens, &other.film_stock, &other.film_camera, &other.film_lens)
+    }
+
     /// Shutter speed in seconds: the exact [`Meta::exposure_time`] while `shutter` still shows it,
     /// otherwise whatever `shutter` says (set by hand, or a catalog from before the exact time was kept).
     pub fn shutter_seconds(&self) -> Option<f64> {
@@ -463,7 +482,7 @@ pub struct Photo {
     /// The file's own orientation (EXIF, or a raw's own record such as a CRW's), as the import or
     /// browse that catalogued it read it; `width` × `height` already include it. `None` when the
     /// file wasn't read (an offline original, a raw shown from its preview) and in catalogs from
-    /// before format v28. A Lightroom catalog import compares it with the catalog's orientation,
+    /// before format v32. A Lightroom catalog import compares it with the catalog's orientation,
     /// which is the file's turned by any Rotate Left / Right made in Lightroom.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_orientation: Option<lightcraft_geom::Orientation>,
@@ -811,8 +830,9 @@ pub struct Album {
     /// The Quick Collection: a regular album that B adds to (one per library).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub quick: bool,
-    /// Its place among the albums of the same kind in its folder, once the user ordered them by
-    /// hand (see [`crate::Catalog::album_children`]); `None`: listed by name.
+    /// Its place among everything in its folder, folders and albums together, once the user
+    /// ordered them by hand (see [`crate::Catalog::album_children`]); `None`: listed after the
+    /// placed ones, folders first, by name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<u32>,
     /// Custom Order: the photos in the order the user set by hand ([`crate::SortKey::Custom`],

@@ -10,7 +10,7 @@ mod settings;
 mod view;
 
 pub(crate) use dialog::RegionTarget;
-pub use dialog::{Dialog, NameEdit, SyncCounts, default_preset_groups};
+pub use dialog::{ClearedAlbumFilters, Dialog, NameEdit, SyncCounts, default_preset_groups};
 pub use map::{MapUi, RECENT_TRACKS};
 pub use settings::{
     AppSettings, AppearanceMode, DarkTheme, EditFile, EditFormat, EditSpace, GridBadges, HOT_PIXEL_LIMIT_DEFAULT, HOT_PIXEL_LIMITS, KeywordChips,
@@ -53,10 +53,13 @@ pub enum Scope {
     Waveform,
 }
 
-/// Which scopes are on under the histogram, in the order they were turned on, and which of them is in front
-/// (drawn under the tab strip, and the only one measured). This is where scopes live, apart from how they
-/// draw ([`VectorscopeSettings`], [`WaveformSettings`]), so a later placement (a floating or docked scope)
-/// can be added here without a new save format. Never holds a scope twice, and `front` is always one of `on`
+impl Scope {
+    pub const ALL: [Self; 2] = [Self::Vectorscope, Self::Waveform];
+}
+
+/// Which scopes are on, in the order they were turned on, and which of them is in front of the tabs under the
+/// histogram. Where each scope is drawn, under the histogram or in a dock panel, is the dock workspace's to say
+/// ([`crate::docking`]), apart from how they draw ([`VectorscopeSettings`], [`WaveformSettings`]). Never holds a scope twice, and `front` is always one of `on`
 /// (also after a hand-edited settings file is read).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "RawScopeStack", rename_all = "camelCase")]
@@ -112,6 +115,14 @@ impl ScopeStack {
             self.on.push(scope);
         }
         self.front = Some(scope);
+    }
+
+    /// Turn `scope` on without changing which one is in front (a scope with a dock panel of its own).
+    pub fn turn_on(&mut self, scope: Scope) {
+        if !self.is_on(scope) {
+            self.on.push(scope);
+        }
+        self.front = self.front.or(Some(scope));
     }
 
     /// Turn `scope` off. When it was in front, the next one in order comes forward, else the previous one.
@@ -377,10 +388,22 @@ pub struct UiState {
     pub docking_version: u32,
     #[serde(default = "crate::i18n::default_language")]
     pub language: crate::i18n::Locale,
+    /// Settings ▸ General ▸ Language ▸ "Sync with System": `language` is the host's default
+    /// ([`crate::i18n::default_language`]) at each start, not the one saved. On for a fresh install
+    /// (its first language is the system's, not a choice), off for a file without it (the settings
+    /// of an older build hold a chosen language); written only while on, so a file of an explicit
+    /// choice reads unchanged by an older build, which also keeps the language saved beside it
+    /// when it reads a file with the flag on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub follow_system_language: bool,
     /// Saving the library is failing (announced with a toast; the top bar shows a warning until
     /// a later save succeeds).
     #[serde(skip)]
     pub unsaved_seen: bool,
+    /// A toast that tells of the failing save and of something else, and what of it still holds once the library is
+    /// saved: that replaces it then, in place of "Library saved".
+    #[serde(skip)]
+    pub toast_once_saved: Option<(String, String)>,
     /// Help ▸ Debug ▸ Frame Rate (`view.frameRate`): the frame-rate display
     /// (`crate::frame_rate`). A debugging aid, never saved; `LIGHTCRAFT_FPS=1` starts with it on.
     #[serde(skip)]
@@ -529,6 +552,8 @@ pub struct UiState {
     pub mask_overlay_hidden: Vec<(lightcraft_engine::catalog::PhotoId, u32)>,
     pub mask_overlay_mode: String,
     pub mask_overlay_color: [u8; 3],
+    /// The user's own overlay colour, offered beside the preset swatches; kept while a preset is in use.
+    pub mask_overlay_custom_color: Option<[u8; 3]>,
     pub mask_overlay_opacity: f32,
     pub mask_pins: bool,
     /// When the Remove tool's spot pins and the mask pins show (Shift+H cycles). Mask pins also
@@ -679,7 +704,8 @@ pub struct UiState {
     /// each click or description, so the pass runs once the clicking stops (monotonic app time).
     #[serde(skip)]
     pub detail_due: Option<(f64, u32)>,
-    /// A mask component being renamed inline: (mask id, component index, name).
+    /// A mask component being renamed inline: (mask id, component index, name). Not saved; `ui.set` keeps it.
+    #[serde(skip)]
     pub renaming_component: Option<(u32, usize, String)>,
     /// Close the window on the next frame (File → Quit).
     #[serde(skip)]
@@ -714,12 +740,12 @@ pub struct UiState {
     pub mixer_adjust: String,
     /// The HSL group shown: "hue" | "sat" | "lum" | "all". Remembered.
     pub mixer_group: String,
-    /// Selected colour grading tab: "3way" | "shadows" | "midtones" | "highlights".
+    /// Selected colour grading tab: "3way" | "shadows" | "midtones" | "highlights" | "global".
     pub grading_mode: String,
-    /// Colour grading wheels (shadows, midtones, highlights) hidden for viewing by their eye, and
+    /// Colour grading wheels (shadows, midtones, highlights, global) hidden for viewing by their eye, and
     /// the photo that applies to: not an edit, and forgotten on moving to another photo or quitting.
     #[serde(skip)]
-    pub grading_hidden: Option<(lightcraft_catalog::PhotoId, [bool; 3])>,
+    pub grading_hidden: Option<(lightcraft_catalog::PhotoId, [bool; 4])>,
     /// Active on-canvas tool: "", "brush", "linear", "radial", "wbPicker", "mixerPicker", "negBase", "negGray", "straighten", "remove",
     /// "lensBlurFocus" / "lensBlurBlur" (Lens Blur Brush Refinement, in the Edit panel).
     /// "draw:linear" / "draw:radial": picked, the next drag on the photo draws one ("draw:linear:subtract",
@@ -863,8 +889,9 @@ pub struct UiState {
     /// toast, each while it has not expired: a toast set meanwhile does not replace it or shorten it.
     #[serde(skip)]
     pub kept_wb_toast: Option<(String, f64)>,
-    /// The error a Read Metadata from File left for photos it couldn't read, with its expiry. Drawn (and announced) on
-    /// its own line under the toast, so the same read's kept-profile notice in the toast stays beside it.
+    /// The error a Read Metadata from File or Save Metadata to File left for photos it couldn't read or write, with its
+    /// expiry. Drawn (and announced) on its own line under the toast, so a read's kept-profile notice in the toast
+    /// stays beside it.
     #[serde(skip)]
     pub metadata_failed_toast: Option<(String, f64)>,
     /// The result of the last Find Missing Photos (it searches in the background).
@@ -1072,7 +1099,9 @@ impl Default for UiState {
             docking: None,
             docking_version: crate::docking::DOCKING_VERSION,
             language: crate::i18n::default_language(),
+            follow_system_language: true,
             unsaved_seen: false,
+            toast_once_saved: None,
             frame_rate: std::env::var("LIGHTCRAFT_FPS").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes")),
             crop_pan: egui::Vec2::ZERO,
             crop_pan_norm: [0.0; 2],
@@ -1130,6 +1159,7 @@ impl Default for UiState {
             mask_overlay_hidden: Vec::new(),
             mask_overlay_mode: "color".into(),
             mask_overlay_color: [230, 30, 40],
+            mask_overlay_custom_color: None,
             mask_overlay_opacity: 50.0,
             mask_pins: true,
             tool_overlay: ToolOverlay::Auto,
@@ -1278,12 +1308,57 @@ pub struct HiddenPanels {
     pub right: RightPanel,
     pub presets: bool,
     pub filmstrip: bool,
+    /// The scopes that were showing in dock panels.
+    pub vectorscope: bool,
+    pub waveform: bool,
 }
 
 impl UiState {
+    /// The custom overlay colour: the one in use when it is not a preset (settings saved before the custom
+    /// colour was kept), else the stored one. A stored colour that is one of the presets (a hand-edited
+    /// `ui.json`, `ui.set`) is ignored, so the presets and the custom entry stay distinct.
+    pub(crate) fn overlay_custom_color(&self) -> Option<[u8; 3]> {
+        if crate::panels::masking::OVERLAY_COLORS.contains(&self.mask_overlay_color) {
+            self.mask_overlay_custom_color.filter(|c| !crate::panels::masking::OVERLAY_COLORS.contains(c))
+        } else {
+            Some(self.mask_overlay_color)
+        }
+    }
+
+    /// Use `rgb` for the mask overlay, keeping the custom colour when `rgb` is a preset.
+    pub(crate) fn set_overlay_color(&mut self, rgb: [u8; 3]) {
+        self.mask_overlay_custom_color = self.overlay_custom_color();
+        if !crate::panels::masking::OVERLAY_COLORS.contains(&rgb) {
+            self.mask_overlay_custom_color = Some(rgb);
+        }
+        self.mask_overlay_color = rgb;
+    }
+
+    /// Settle the custom overlay colour of `self`, the state a `ui.set` merged over `before`, as
+    /// [`Self::set_overlay_color`] would have: the custom colour in use before is kept unless the request
+    /// gave one (`asked_custom`), and a colour in use that is not a preset is the custom colour.
+    pub(crate) fn settle_overlay_custom_color(&mut self, before: &UiState, asked_custom: bool) {
+        if !asked_custom {
+            self.mask_overlay_custom_color = before.overlay_custom_color();
+        }
+        if !crate::panels::masking::OVERLAY_COLORS.contains(&self.mask_overlay_color) {
+            self.mask_overlay_custom_color = Some(self.mask_overlay_color);
+        }
+    }
+
     /// The side panels, the Presets column and the filmstrip are all hidden.
+    /// Detached scopes also count as panels.
     pub fn no_panel_shown(&self) -> bool {
-        !self.left_panel && self.right == RightPanel::None && !self.presets && !self.filmstrip
+        !self.left_panel
+            && self.right == RightPanel::None
+            && !self.presets
+            && !self.filmstrip
+            && !Scope::ALL.iter().any(|&scope| self.docked_scope_shown(scope))
+    }
+
+    /// Whether `scope` has a dock panel in the layout.
+    pub fn docked_scope_shown(&self, scope: Scope) -> bool {
+        self.docking.as_ref().is_some_and(|workspace| workspace.layout().contains(&crate::docking::Panel::of_scope(scope)))
     }
 
     /// Hide All Panels is in effect: its snapshot is kept and nothing has been shown since. (Showing
@@ -1314,15 +1389,15 @@ impl UiState {
         self.dragging_photos.is_some() || self.dragging_album.is_some() || self.dragging_section.is_some() || self.dragging_keyword.is_some()
     }
 
-    /// Which colour grading wheels (shadows, midtones, highlights) are hidden for viewing `photo`.
-    pub fn grading_hidden_for(&self, photo: lightcraft_catalog::PhotoId) -> [bool; 3] {
+    /// Which colour grading wheels (shadows, midtones, highlights, global) are hidden for viewing `photo`.
+    pub fn grading_hidden_for(&self, photo: lightcraft_catalog::PhotoId) -> [bool; 4] {
         match self.grading_hidden {
             Some((p, h)) if p == photo => h,
-            _ => [false; 3],
+            _ => [false; 4],
         }
     }
 
-    /// Show or hide colour grading wheel `i` (0 shadows, 1 midtones, 2 highlights) on `photo`.
+    /// Show or hide colour grading wheel `i` (0 shadows, 1 midtones, 2 highlights, 3 global) on `photo`.
     pub fn set_grading_hidden(&mut self, photo: lightcraft_catalog::PhotoId, i: usize, hidden: bool) {
         let mut h = self.grading_hidden_for(photo);
         if let Some(slot) = h.get_mut(i) {
@@ -1394,6 +1469,12 @@ impl UiState {
             self.open_flyouts.push(id.to_string());
         }
     }
+    /// Syncing with the system's language: the language is the host's now ([`crate::i18n::default_language`]).
+    pub fn resolve_language(&mut self) {
+        if self.follow_system_language {
+            self.language = crate::i18n::default_language();
+        }
+    }
     /// Carry over from `now`, the state a `ui.set` replaces, the saved or built-in ratio picked by name in the aspect
     /// menu (runtime only): two ratios of one shape are told apart only by it. The one picked with the remembered
     /// ratio goes with that ratio, so it stays only while the call leaves the remembered ratio as it is.
@@ -1423,6 +1504,7 @@ impl UiState {
 
     /// Clamp values restored from disk.
     pub fn sanitized(mut self) -> Self {
+        self.resolve_language();
         if !self.lab_channels.contains(&true) {
             self.lab_channels = [true; 3];
         }
@@ -1593,6 +1675,14 @@ mod tests {
             assert!(!ui.show_clipping, "a saved showClipping must not turn the warnings on");
             assert_eq!(ui.histogram, histogram, "the other saved view settings still load");
         }
+    }
+
+    /// A rename left open when the app closes doesn't come back on the next launch.
+    #[test]
+    fn an_open_mask_component_rename_is_not_saved() {
+        let ui = UiState { renaming_component: Some((1, 0, "Sky".into())), ..Default::default() };
+        let saved = serde_json::to_value(&ui).unwrap();
+        assert_eq!(serde_json::from_value::<UiState>(saved).unwrap().renaming_component, None);
     }
 
     /// The control channel goes through the same serde as the settings file: `ui.inspect` shows

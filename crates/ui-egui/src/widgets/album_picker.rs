@@ -60,8 +60,9 @@ pub struct AlbumEntry {
 /// Greatest depth returned by the shared sidebar traversal (roots are depth zero).
 pub(crate) const MAX_ALBUM_DEPTH: usize = 64;
 
-/// Every album, smart album and folder of `cat` in the sidebar's order (folders first, the user's
-/// order, else by name), each folder followed by what it holds. `blocked` says why an album can't
+/// Every album, smart album and folder of `cat` in the sidebar's order (by place when ordered by
+/// hand, folders and albums mixed; otherwise folders first, by name), each folder followed by
+/// what it holds. `blocked` says why an album can't
 /// be picked, if so.
 pub fn entries_from(cat: &lightcraft_catalog::Catalog, blocked: impl Fn(&lightcraft_catalog::Album) -> Option<String>) -> Vec<AlbumEntry> {
     let kids = cat.album_children_by_parent();

@@ -92,6 +92,7 @@ type Drop = Option<(Target, Option<Rect>)>;
 
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     egui::ScrollArea::vertical().id_salt("bursts-scroll").auto_shrink([false, false]).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         super::left::drag_auto_scroll(app, ui);
@@ -106,7 +107,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         } else {
             "Drag a photo to its place: the first of a burst is its pick. Drag one into another burst, or a burst by its title onto another to merge them."
         };
-        egui::Frame::NONE.inner_margin(egui::Margin { left: INSET as i8, right: INSET as i8, top: 0, bottom: 10 }).show(ui, |ui| {
+        egui::Frame::NONE.inner_margin(egui::Margin { left: INSET as i8, right: INSET as i8, top: 0, bottom: gap.item as i8 }).show(ui, |ui| {
             ui.set_width(width - 2.0 * INSET);
             ui.label(egui::RichText::new(crate::i18n::tr(explain)).color(t.text_dim).font(Tokens::role(ui, TypeRole::Label)));
         });
@@ -122,7 +123,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         {
             drop_on(app, ui, &shown, &ids, tgt, mark);
         }
-        ui.add_space(12.0);
+        ui.add_space(gap.section);
     });
 }
 
@@ -213,7 +214,7 @@ fn burst_title(
 /// The drop places for a new burst and for none. Sets `target` when a drag is over one.
 fn drop_zones(ui: &mut egui::Ui, t: &Tokens, pointer: Option<egui::Pos2>, dragging: bool, target: &mut Drop) {
     let width = ui.available_width();
-    ui.add_space(8.0);
+    ui.add_space(craft::ui::runtime::env::Env::of(ui).tokens.space.gap.item);
     for (key, label, tgt) in [("burst:new", "New burst", Target::New), ("burst:none", "Not in a burst", Target::Nowhere)] {
         let (row, _) = ui.allocate_exact_size(vec2(width, 40.0), Sense::hover());
         let zone = row.shrink2(vec2(INSET, 4.0));
@@ -251,7 +252,7 @@ fn photo_cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect) 
         super::grid::request_thumb(app, id, px, 12);
     }
     let p = ui.painter();
-    p.rect_filled(r, 3.0, Color32::from_gray(30));
+    p.rect_filled(r, 3.0, t.skeleton);
     let shown = match app.renderer.thumb(id) {
         Some(tex) => {
             let fit = super::detail::fit_texture_rect(r, tex.size);
@@ -261,19 +262,19 @@ fn photo_cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect) 
         None => r,
     };
     if photo.flag == Flag::Reject {
-        p.rect_filled(shown, 0.0, Color32::from_black_alpha(110));
+        p.rect_filled(shown, 0.0, t.shade(110));
     }
     let state = app.session.selection.state_of(id);
     if state == lightcraft_engine::SelectionState::Active {
-        p.rect_stroke(shown, 0.0, Stroke::new(2.0, Color32::WHITE), StrokeKind::Outside);
+        p.rect_stroke(shown, 0.0, Stroke::new(2.0, t.ring_active), StrokeKind::Outside);
     } else if state != lightcraft_engine::SelectionState::NotSelected {
-        p.rect_stroke(shown, 0.0, Stroke::new(2.0, Color32::from_gray(170)), StrokeKind::Outside);
+        p.rect_stroke(shown, 0.0, Stroke::new(2.0, t.ring_selected), StrokeKind::Outside);
     }
     let badge = pick.then(|| {
-        let g = p.layout_no_wrap(crate::i18n::tr("Pick").into(), Tokens::role(ui, TypeRole::Caption), Color32::WHITE);
+        let g = p.layout_no_wrap(crate::i18n::tr("Pick").into(), Tokens::role(ui, TypeRole::Caption), t.on_accent);
         let badge = Rect::from_min_size(r.min + vec2(3.0, 3.0), vec2(g.size().x + 10.0, 14.0));
         p.rect_filled(badge, 7.0, t.accent);
-        p.galley(pos2(badge.left() + 5.0, badge.center().y - g.size().y / 2.0), g, Color32::WHITE);
+        p.galley(pos2(badge.left() + 5.0, badge.center().y - g.size().y / 2.0), g, t.on_accent);
         badge
     });
     if photo.flag == Flag::Pick {
