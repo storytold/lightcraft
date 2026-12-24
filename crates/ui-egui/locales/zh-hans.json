@@ -470,6 +470,7 @@
   "Editing": "编辑",
   "Effect": "效果",
   "Effects": "效果",
+  "Move Files to Trash": "将文件移到废纸篓",
   "Empty Recently Deleted": "清空“最近删除”",
   "Enable Lens Corrections": "启用镜头校正",
   "Enable Painting": "启用画笔",
@@ -2472,8 +2473,6 @@
   "Top bar": "顶部栏",
   "Tool strip": "工具栏",
   "Bottom bar": "底部栏",
-  "Reading camera": "正在读取相机",
-  "the camera stopped answering": "相机停止响应",
   "AI masks": "AI 蒙版",
   "Device": "设备",
   "Last photo": "上一张照片",
@@ -2538,5 +2537,6 @@
   "Export time (HHMM)": "导出时间 (HHMM)",
   "Insert variable": "插入变量",
   "Insert…": "插入…",
-  "none  ({album}, {date}, {hour})": "无  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "无  ({album}, {date}, {hour})",
+  "Subject used basic detection. Install the SAM 3 model for better results.": "主体使用基本检测选择。安装 SAM 3 模型以获得更好的效果。"
 }

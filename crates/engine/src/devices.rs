@@ -181,13 +181,18 @@ pub fn on_change(f: impl Fn() + Send + Sync + 'static) {
     global().on_change(f);
 }
 
+/// Looks at every drive from D: to Z: on Windows, so it runs with the "No Disk" dialog off
+/// ([`lightcraft_sysmem::quiet_drive_errors`]): an empty card reader, or a player charging over USB, is
+/// then just a drive without a `DCIM` folder, instead of a box that comes back with every rescan (#4936).
 fn scan() -> Vec<Device> {
-    let mut extra = Vec::new();
     let fixed = std::env::var_os("LIGHTCRAFT_DEVICE_ROOTS").is_some();
-    if cfg!(windows) && !fixed {
-        extra.extend((b'D'..=b'Z').map(|c| std::path::PathBuf::from(format!("{}:\\", c as char))));
-    }
-    let mut out = devices_in(&mount_parents(), extra);
+    let mut out = lightcraft_sysmem::quiet_drive_errors(|| {
+        let mut extra = Vec::new();
+        if cfg!(windows) && !fixed {
+            extra.extend((b'D'..=b'Z').map(|c| std::path::PathBuf::from(format!("{}:\\", c as char))));
+        }
+        devices_in(&mount_parents(), extra)
+    });
     // tests that fix the roots see only those; a camera the system can't read is simply not listed
     if !fixed {
         static LAST: Mutex<Vec<Device>> = Mutex::new(Vec::new());

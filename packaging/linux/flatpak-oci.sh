@@ -50,7 +50,14 @@ if [[ "$PUSH" = 1 ]]; then
 
   AUTH_ARGS=()
   if [[ -n "${GITHUB_TOKEN:-}" ]]; then
-    AUTH_ARGS=(--dest-creds "${GITHUB_ACTOR:-storytold}:$GITHUB_TOKEN")
+    # The credentials go through a private (0600) auth file, never argv: another local process could
+    # read the token from /proc/<pid>/cmdline or `ps` (CWE-214). The file is removed on exit.
+    AUTH_FILE="$(mktemp "${TMPDIR:-/tmp}/lightcraft-oci-auth.XXXXXX")"
+    trap 'rm -f "$AUTH_FILE"' EXIT
+    chmod 600 "$AUTH_FILE"
+    AUTH_B64="$(printf '%s:%s' "${GITHUB_ACTOR:-storytold}" "$GITHUB_TOKEN" | base64 | tr -d '\n')"
+    printf '{"auths":{"%s":{"auth":"%s"}}}\n' "${REGISTRY%%/*}" "$AUTH_B64" > "$AUTH_FILE"
+    AUTH_ARGS=(--dest-authfile "$AUTH_FILE")
   fi
 
   echo "==> Pushing to $REGISTRY:$TAG"

@@ -659,6 +659,7 @@
   "Edited or not": "S úpravami nebo bez nich",
   "Effect": "Efekt",
   "Effects": "Efekty",
+  "Move Files to Trash": "Přesunout soubory do koše",
   "Empty Recently Deleted": "Vyprázdnit nedávno odstraněné",
   "Enable Lens Corrections": "Zapnout korekce objektivu",
   "Enable Painting": "Zapnout nanášení",
@@ -2514,8 +2515,6 @@
   "Top bar": "Horní lišta",
   "Tool strip": "Pruh nástrojů",
   "Bottom bar": "Dolní lišta",
-  "Reading camera": "Načítání fotoaparátu",
-  "the camera stopped answering": "fotoaparát přestal odpovídat",
   "AI masks": "AI masky",
   "Device": "Zařízení",
   "Last photo": "Poslední fotka",
@@ -2581,5 +2580,6 @@
   "Export time (HHMM)": "Čas exportu (HHMM)",
   "Insert variable": "Vložit proměnnou",
   "Insert…": "Vložit…",
-  "none  ({album}, {date}, {hour})": "žádné  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "žádné  ({album}, {date}, {hour})",
+  "Subject used basic detection. Install the SAM 3 model for better results.": "Objekt bylo vybráno základní detekcí. Pro lepší výsledky nainstalujte model SAM 3."
 }

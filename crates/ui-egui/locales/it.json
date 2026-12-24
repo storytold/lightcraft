@@ -465,6 +465,7 @@
   "Editing": "Modifica",
   "Effect": "Effetto",
   "Effects": "Effetti",
+  "Move Files to Trash": "Sposta i file nel Cestino",
   "Empty Recently Deleted": "Svuota Eliminate di recente",
   "Enable Lens Corrections": "Attiva correzioni obiettivo",
   "Enable Painting": "Attiva pennello",
@@ -2629,8 +2630,6 @@
   "Top bar": "Barra superiore",
   "Tool strip": "Barra degli strumenti",
   "Bottom bar": "Barra inferiore",
-  "Reading camera": "Lettura della fotocamera",
-  "the camera stopped answering": "la fotocamera non risponde più",
   "AI masks": "Maschere IA",
   "Device": "Dispositivo",
   "Last photo": "Ultima foto",
@@ -2696,5 +2695,6 @@
   "Export time (HHMM)": "Ora di esportazione (HHMM)",
   "Insert variable": "Inserisci variabile",
   "Insert…": "Inserisci…",
-  "none  ({album}, {date}, {hour})": "nessuno  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "nessuno  ({album}, {date}, {hour})",
+  "Subject used basic detection. Install the SAM 3 model for better results.": "Il soggetto è stato selezionato con un rilevamento di base. Installa il modello SAM 3 per risultati migliori."
 }

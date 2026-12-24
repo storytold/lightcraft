@@ -53,6 +53,7 @@ const MAX_REDIRECTS: usize = 8;
 /// the mirrors file's (one base URL per line, `#` comments), then `defaults`; duplicates and
 /// unusable URLs dropped, at most 16. A mirror can be `http(s)://`, `file://<absolute path>` or an
 /// absolute folder path: files from a local folder are copied (then checked like a download).
+/// A plain `http://` mirror is used only for a loopback host or a file pinned to a SHA-256.
 pub fn mirrors(env: Option<&str>, file: Option<&Path>, defaults: &[&str]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut add = |s: &str| {
@@ -288,6 +289,12 @@ fn bearer<'a>(token: Option<&'a str>, url: &Url, origin: &str) -> Option<&'a str
     token.map(str::trim).filter(|t| !t.is_empty() && url.tls && url.host == origin)
 }
 
+/// Whether `url` may fetch `f`: HTTPS, a file pinned to a SHA-256, or a loopback test server.
+/// Plain HTTP without a hash could deliver altered bytes to an attacker on the path.
+fn allows_plain_http(f: &FileSpec<'_>, url: &Url) -> bool {
+    f.sha256.is_some() || url.tls || url.host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
 /// A mirror for messages (no query string: it may hold a token).
 fn short(m: &str) -> String {
     if local_path(m).is_some() {
@@ -334,6 +341,16 @@ fn new_part(part: &Path) -> std::io::Result<File> {
     OpenOptions::new().write(true).create_new(true).open(part)
 }
 
+/// The partial download opened for appending, refusing a link: the check before it and this open are two steps, and a link
+/// put there between them must not be appended through (#6006). Where there is no such open flag, the check stands alone.
+fn open_append(part: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    options.open(part)
+}
+
 fn part_path(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{name}.part"))
 }
@@ -364,6 +381,12 @@ fn fetch_file(f: &FileSpec<'_>, url: &str, dir: &Path, opts: &Options, cancel: &
         let origin = url.host.clone();
         let mut redirects = 0;
         let mut resp = loop {
+            if !allows_plain_http(f, &url) {
+                return Err(Fail::NextMirror(format!(
+                    "{}: plain http is refused for a file without a pinned SHA-256; use https or pin the file",
+                    url.display()
+                )));
+            }
             let mut headers = vec![];
             if have > 0 {
                 headers.push(("Range", format!("bytes={have}-")));
@@ -404,7 +427,7 @@ fn fetch_file(f: &FileSpec<'_>, url: &str, dir: &Path, opts: &Options, cancel: &
                 if !std::fs::symlink_metadata(&part).is_ok_and(|m| m.is_file()) {
                     return Err(Fail::Retry("the partial download changed; starting over".into()));
                 }
-                OpenOptions::new().append(true).open(&part).map_err(disk)?
+                open_append(&part).map_err(disk)?
             }
             416 => {
                 // the partial file doesn't fit what the server has: start over

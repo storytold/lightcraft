@@ -701,6 +701,7 @@
   "Editing a smart album's name and rules is one step: both or neither, and one undo takes both back": "სმარტ-ალბომის სახელისა და წესების რედაქტირება ერთი ნაბიჯია: ან ორივე, ან არცერთი, და ერთი დაბრუნება ორივეს აბრუნებს",
   "Effect": "ეფექტი",
   "Effects": "ეფექტები",
+  "Move Files to Trash": "ფაილების ურნაში გადატანა",
   "Empty Recently Deleted": "ახლახან წაშლილის გასუფთავება",
   "Enable Lens Corrections": "ობიექტივის კორექციების ჩართვა",
   "Enable Painting": "ფუნჯის ჩართვა",
@@ -3756,13 +3757,11 @@
   "Tool strip": "ხელსაწყოების ზოლი",
   "Bottom bar": "ქვედა ზოლი",
   "Prevent G-SYNC/FreeSync flicker (applies at next launch)": "G-SYNC/FreeSync-ის ციმციმის თავიდან აცილება (ამოქმედდება შემდეგი გაშვებისას)",
-  "Reading camera": "კამერის წაკითხვა",
-  "the camera stopped answering": "კამერამ პასუხი შეწყვიტა",
-  "Stopped at the scan limit: there may be more photos": "სკანირების ლიმიტზე გაჩერდა: შესაძლოა სხვა ფოტოებიც არის",
   "User Templates": "მომხმარებლის შაბლონები",
   "Delete Folder": "საქაღალდის წაშლა",
   "Folder name": "საქაღალდის სახელი",
   "Its templates move to User Templates.": "მისი შაბლონები გადავა „მომხმარებლის შაბლონებში“.",
+  "Stopped at the scan limit: there may be more photos": "სკანირების ლიმიტზე გაჩერდა: შესაძლოა სხვა ფოტოებიც არის",
   "Keywords and presets apply to new files only, not to photos already in Local": "საკვანძო სიტყვები და პრესეტები მხოლოდ ახალ ფაილებზე მოქმედებს და არა იმ ფოტოებზე, რომლებიც უკვე ლოკალშია",
   "This album is in a loop, so it shows nothing": "ეს ალბომი ციკლშია, ამიტომ არაფერს აჩვენებს",
   "It tests itself: change its rules (Edit Smart Album…)": "ის საკუთარ თავს ამოწმებს: შეცვალეთ მისი წესები (სმარტ-ალბომის რედაქტირება…)",
@@ -3797,5 +3796,6 @@
   "Export time (HHMM)": "ექსპორტის დრო (HHMM)",
   "Insert variable": "ცვლადის ჩასმა",
   "Insert…": "ჩასმა…",
-  "none  ({album}, {date}, {hour})": "არცერთი  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "არცერთი  ({album}, {date}, {hour})",
+  "Subject used basic detection. Install the SAM 3 model for better results.": "ობიექტი მარტივი ამოცნობით შეირჩა. უკეთესი შედეგისთვის დააინსტალირეთ SAM 3 მოდელი."
 }

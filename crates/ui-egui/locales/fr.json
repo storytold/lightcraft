@@ -464,6 +464,7 @@
   "Editing": "Retouche",
   "Effect": "Effet",
   "Effects": "Effets",
+  "Move Files to Trash": "Placer les fichiers dans la corbeille",
   "Empty Recently Deleted": "Vider Supprimées récemment",
   "Enable Lens Corrections": "Activer les corrections d'objectif",
   "Enable Painting": "Activer le pinceau",
@@ -3650,8 +3651,6 @@
   "Tool strip": "Barre d’outils",
   "Bottom bar": "Barre inférieure",
   "Prevent G-SYNC/FreeSync flicker (applies at next launch)": "Empêcher le scintillement G-SYNC/FreeSync (au prochain démarrage)",
-  "Reading camera": "Lecture de l’appareil photo",
-  "the camera stopped answering": "l’appareil photo ne répond plus",
   "AI masks": "Masques IA",
   "Device": "Appareil",
   "Last photo": "Dernière photo",
@@ -3716,5 +3715,6 @@
   "Export time (HHMM)": "Heure d'export (HHMM)",
   "Insert variable": "Insérer une variable",
   "Insert…": "Insérer…",
-  "none  ({album}, {date}, {hour})": "aucun  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "aucun  ({album}, {date}, {hour})",
+  "Subject used basic detection. Install the SAM 3 model for better results.": "Le sujet a été sélectionné par une détection simple. Installez le modèle SAM 3 pour de meilleurs résultats."
 }
