@@ -146,7 +146,7 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
          Your files are never changed: each photo's correction is cached data that is made again when needed.",
     );
     if status["dir"].is_null() {
-        hint(ui, t, "This build has nowhere to keep a defringe model, so it cannot use one. (The desktop app has.)");
+        hint(ui, t, "This version can't store a defringe model. Use the desktop app for that.");
         return;
     }
     let runtime = status["runtime"] == true;
