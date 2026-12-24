@@ -1078,7 +1078,11 @@ impl crate::Session {
     /// The source proxy for pixel-statistics commands (auto tone/WB), loading synchronously.
     pub fn source_now(&mut self, id: PhotoId, level: SourceLevel) -> Result<Arc<Rgb32f>, String> {
         let p = self.catalog.photo(id).ok_or("no such photo")?.clone();
-        let r = self.media.source_ref(&p, level).load_source()?;
+        let mut r = self.media.source_ref(&p, level).load_source()?;
+        // (the camera profiles changed during the read: it would not be kept, and the caller asks for its facts next)
+        if !r.fits_profiles(crate::camera_profiles::profiles_key()) {
+            r = self.media.source_ref(&p, level).load_source()?;
+        }
         let image = r.image.clone();
         if let Some(info) = &r.info {
             self.learn_as_shot_wb(id, info);
