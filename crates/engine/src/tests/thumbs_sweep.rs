@@ -136,7 +136,31 @@ fn a_render_under_way_as_its_photo_leaves_does_not_bring_its_pictures_back() {
     assert!(s.catalog.photo(ids[1]).is_some(), "back in the library");
     assert!(crate::cmd::previews::run_photo(crate::cmd::previews::jobs_for(&mut s, ids[1], Some(1024))), "built again");
     assert!(s.media.rendered.flush(Duration::from_secs(30)));
-    assert!(pictures(&thumbs).len() > before, "and its pictures kept");
+    let jobs = crate::cmd::previews::jobs_for(&mut s, ids[1], Some(1024));
+    assert!(crate::cmd::previews::already_built(&jobs), "and each of its pictures kept");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A photo brought back (an undo) before the removal of its pictures came to run keeps them: the removal waits for
+/// the writes queued before it, and may run a while after the photo left.
+#[test]
+fn a_photo_brought_back_before_its_removal_ran_keeps_its_pictures() {
+    use std::sync::mpsc::channel;
+    let (mut s, root, ids) = library("came-back", 2);
+    build(&mut s, &ids);
+    // (the cache's writer thread is busy until `go`: the removal waits behind it)
+    let (go, may_go) = channel::<()>();
+    s.media.rendered.after_writes(Box::new(move |_| {
+        let _ = may_go.recv_timeout(Duration::from_secs(30));
+    }));
+    s.execute("photo.deletePermanently", &json!({"ids": [ids[1].0]})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.catalog.photo(ids[1]).is_some(), "back in the library");
+    go.send(()).unwrap();
+    assert!(s.media.rendered.flush(Duration::from_secs(30)), "the removal has run");
+    let jobs = crate::cmd::previews::jobs_for(&mut s, ids[1], Some(1024));
+    assert!(crate::cmd::previews::already_built(&jobs), "each of its pictures kept");
     drop(s);
     let _ = std::fs::remove_dir_all(&root);
 }

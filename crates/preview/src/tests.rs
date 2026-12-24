@@ -1095,6 +1095,82 @@ fn a_sweep_keeps_a_picture_written_again_after_it_was_listed() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A picture read after the sweep listed its shard stays: the sweep asks the reads of this session again just before
+/// it removes a file, not a copy taken as it began.
+#[test]
+fn a_sweep_keeps_a_picture_read_after_it_was_listed() {
+    use std::time::{Duration, SystemTime};
+    let dir = temp_dir("sweep-read");
+    let d = DiskCache::new(&dir, 10 << 20);
+    let key = hash_bytes(b"read meanwhile");
+    assert!(d.put(key, &gradient(160, 100, 1)));
+    let hex = key.to_string();
+    let path = dir.join(&hex[..2]).join(format!("{hex}.{}", disk::EXT));
+    // nobody wants it and it counts as unused; while its shard is listed, it is shown (a read that leaves its date
+    // alone: it was not unused for long)
+    let read = std::cell::Cell::new(false);
+    let keep = |k: u128| {
+        if k == key.0 && !read.replace(true) {
+            assert!(d.get(key).is_some());
+        }
+        false
+    };
+    let swept = d.sweep(&keep, SystemTime::now() + Duration::from_secs(3600), &|| false, &|_, _| {}).unwrap();
+    assert!(read.get(), "the picture was listed");
+    assert_eq!(swept.files, 0, "{swept:?}");
+    assert!(path.is_file(), "the picture read stays");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A file the sweep could not remove is counted: the sweep did not do all of the cache, and the engine sweeps again
+/// at the next open instead of a week later.
+#[test]
+fn a_file_the_sweep_could_not_remove_is_counted() {
+    use std::time::{Duration, SystemTime};
+    let dir = temp_dir("sweep-failed");
+    let d = DiskCache::new(&dir, 10 << 20);
+    let key = hash_bytes(b"cannot go");
+    assert!(d.put(key, &gradient(160, 100, 1)));
+    let hex = key.to_string();
+    let path = dir.join(&hex[..2]).join(format!("{hex}.{}", disk::EXT));
+    std::fs::File::options().write(true).open(&path).unwrap().set_modified(SystemTime::now() - Duration::from_secs(60 * 24 * 3600)).unwrap();
+    // asked once at the listing and once just before the removal: then the name is made something a file removal
+    // fails on (a folder), as a file held open elsewhere or a drive that dropped out would
+    let asked = std::cell::Cell::new(0);
+    let keep = |k: u128| {
+        if k == key.0 && asked.replace(asked.get() + 1) == 1 {
+            std::fs::remove_file(&path).unwrap();
+            std::fs::create_dir(&path).unwrap();
+        }
+        false
+    };
+    let swept = d.sweep(&keep, SystemTime::now() - Duration::from_secs(3600), &|| false, &|_, _| {}).unwrap();
+    assert_eq!(asked.get(), 2, "looked at again before the removal");
+    assert_eq!((swept.files, swept.failed), (0, 1), "{swept:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A photo's removal leaves the files written after it was decided: they are somebody's again (a photo brought back
+/// by an undo, or another that shows the same).
+#[test]
+fn a_removal_leaves_a_picture_written_after_it_was_decided() {
+    use std::time::{Duration, SystemTime};
+    let dir = temp_dir("remove-before");
+    let d = DiskCache::new(&dir, 10 << 20);
+    let decided = SystemTime::now();
+    let (old, new) = (hash_bytes(b"from before"), hash_bytes(b"written since"));
+    for (key, at) in [(old, decided - Duration::from_secs(60)), (new, decided + Duration::from_secs(60))] {
+        assert!(d.put(key, &gradient(160, 100, 1)));
+        let hex = key.to_string();
+        let path = dir.join(&hex[..2]).join(format!("{hex}.{}", disk::EXT));
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(at).unwrap();
+    }
+    assert_eq!(d.remove(&[old, new], decided), 1);
+    assert!(d.get(old).is_none(), "the file from before goes");
+    assert!(d.get(new).is_some(), "the one written since stays");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A clear (or a retire, as another library opens) does not wait for work on the writer thread to finish: removing a
 /// folder's pictures on a network drive takes a while, and the clear comes from the interface thread.
 #[test]
