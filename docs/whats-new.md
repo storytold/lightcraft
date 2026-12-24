@@ -341,6 +341,9 @@
   Contrast, also no longer estimate the subject from the whole photo at every step. The picture is the same
   (issue #5346).
 
+### Folder renames, duplicates and preset folders check what is really on disk
+- Renaming a folder to a name that differs only in letter case no longer replaces a different folder on a case-sensitive volume. Duplicating a photo never writes through a link that appeared at the new name. Importing presets from a folder reads a folder reached through several links once.
+
 ### A clearer selection in the filmstrip
 - A selected thumbnail in the filmstrip now has a ring set a little apart from the picture, in place of the grey
   cell behind it. The active photo's ring is the heavier one. The grid, Compare and Survey are unchanged.
