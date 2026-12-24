@@ -32,12 +32,20 @@ struct Probe {
     result: Receiver<Option<LaunchArgs>>,
 }
 
-/// The app creator can be dropped before it sees the Apple events. Drain the retained inbox on
-/// the main thread and keep these paths in the Finder launch flow, including on subsequent retries.
-pub(super) fn collect_retry_paths(intake: &FileIntake, mut paths: Vec<String>) -> Vec<String> {
-    paths.extend(intake.take().into_iter().filter_map(open_paths).flatten());
+/// The app creator can be dropped before it sees the Apple events, and the window can stop before
+/// it takes them. Drain the retained inbox on the main thread: the paths stay in the Finder launch
+/// flow, including on subsequent retries, and the flag says a quit was asked for (don't relaunch).
+pub(super) fn collect_retry_paths(intake: &FileIntake, mut paths: Vec<String>) -> (Vec<String>, bool) {
+    let mut quit = false;
+    for request in intake.take() {
+        if matches!(request, Intake::Quit) {
+            quit = true;
+        } else if let Some(batch) = open_paths(request) {
+            paths.extend(batch);
+        }
+    }
     dedup(&mut paths, &[]);
-    paths
+    (paths, quit)
 }
 
 fn open_paths(request: Intake) -> Option<impl Iterator<Item = String>> {
@@ -222,10 +230,13 @@ mod tests {
         sender.open(vec![first.clone(), second.clone()]);
         drop(finder); // renderer failed before eframe called the app creator
 
-        let paths = collect_retry_paths(&retained, Vec::new());
+        let (paths, quit) = collect_retry_paths(&retained, Vec::new());
+        assert!(!quit);
         let (mut finder, sender) = Finder::new();
+        sender.quit();
         sender.open(vec![second.clone(), third.clone()]);
-        let paths = collect_retry_paths(&finder.intake, paths);
+        let (paths, quit) = collect_retry_paths(&finder.intake, paths);
+        assert!(quit, "a queued quit must stop the relaunch");
         assert_eq!(paths, [&second, &first, &third].map(|p| p.to_string_lossy().into_owned()));
         let (files, notices) = finder.launch(&egui::Context::default(), vec![first.to_string_lossy().into_owned()], Vec::new(), paths);
         assert_eq!(files, [&first, &second, &third].map(|p| p.to_string_lossy().into_owned()));
@@ -325,6 +336,20 @@ mod tests {
         assert!(!finder.has_files());
         assert!(h.app.waiting_import.files.is_empty() && h.app.import.is_none());
         assert!(h.app.may_close_after_saving_edits(&ctx));
+    }
+
+    #[test]
+    fn an_open_arriving_behind_the_unsaved_prompt_is_asked_about() {
+        let (mut finder, sender) = Finder::new();
+        let app = LightcraftApp::new(Session::new(), Services::default());
+        let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+        let ctx = h.view.ctx.clone();
+        h.app.quit_prompt = Some(QuitPrompt::Unsaved("Unsaved changes".into()));
+        sender.open(vec![std::env::temp_dir().join("lightcraft-finder-late.dng")]);
+        finder.update(&mut h.app, &ctx, false);
+        h.step();
+        assert!(matches!(h.app.quit_prompt, Some(QuitPrompt::Tasks(_))));
+        assert!(!h.quit_requested());
     }
 
     #[test]

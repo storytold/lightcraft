@@ -206,6 +206,8 @@ pub struct LightcraftApp {
     smart_rules_refocus: dialogs::rules_editor::rules_reorder::Refocus,
     /// Quit Anyway was chosen: the window may close with unsaved changes.
     pub quit_confirmed: bool,
+    /// The host held opens when [`Self::quit_prompt`] was raised, so the prompt covers them.
+    pub(crate) quit_warned_of_opens: bool,
     /// The window's egui context, as of the last frame: for work that runs outside a frame's draw
     /// but must reach the widgets' memory (saving a text edit under way before a library closes).
     egui_ctx: Option<egui::Context>,

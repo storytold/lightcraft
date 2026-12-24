@@ -69,6 +69,10 @@ impl Notice {
 /// Collect the library's warnings (each is shown once), the no-GPU notice once the GPU device has
 /// been tried, and the low-disk notice (once per session).
 pub fn logic(app: &mut LightcraftApp, ctx: &egui::Context) {
+    // an open that arrived after a quit prompt was raised: its Quit Anyway would drop it unasked
+    if app.quit_prompt.is_some() && app.host_import == HostImport::Pending && !app.quit_warned_of_opens {
+        may_close(app);
+    }
     let new = app.session.take_library_notices();
     app.notices.extend(new.into_iter().map(Notice::from_library));
     // a low-disk notice still queued from the library that was open before is not this one's
@@ -197,6 +201,8 @@ pub fn may_close(app: &mut LightcraftApp) -> bool {
     if app.quit_confirmed {
         return true;
     }
+    // whether a prompt raised here covers the host's opens ([`logic`] asks again if not)
+    app.quit_warned_of_opens = app.host_import == HostImport::Pending;
     // before the library is touched: a Cancel here keeps working with it
     let running = app.session.activity.running_cancellable();
     let mut names = running.iter().map(|t| crate::i18n::tr(&t.label)).collect::<Vec<_>>();

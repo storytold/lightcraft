@@ -23,6 +23,7 @@ use std::io::{Seek, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 /// Environment variable counting automatic relaunches after a failed start (bounds the chain).
 const RETRY_VAR: &str = "LIGHTCRAFT_WINDOW_RETRY";
@@ -523,6 +524,9 @@ pub(super) fn read_finder_retry_paths() -> serde_json::Result<Vec<String>> {
     }
 }
 
+/// How long a retry that did not take the Finder paths has to show that it exited.
+const EXIT_GRACE: Duration = Duration::from_secs(1);
+
 fn spawn_with_finder_paths(command: &mut Command, paths: &[String]) -> std::io::Result<Child> {
     if paths.is_empty() {
         return command.spawn();
@@ -533,9 +537,18 @@ fn spawn_with_finder_paths(command: &mut Command, paths: &[String]) -> std::io::
         serde_json::to_writer(&mut writer, paths)?;
         writer.flush()
     });
-    // Dropping the writer signals EOF, including after a failed write. The child can still start.
+    // Dropping the writer signals EOF, including after a failed write. A live child can still start.
     if let Err(e) = sent {
         log::error!("window: could not transfer Finder opens to the renderer retry: {e}");
+        // The pipe can break just before an exiting child can be reaped: give it a moment.
+        let until = Instant::now() + EXIT_GRACE;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return Err(std::io::Error::other(format!("the retry ended ({status}) before reading the Finder opens"))),
+                Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(10)),
+                Ok(None) | Err(_) => break,
+            }
+        }
     }
     Ok(child)
 }
@@ -841,6 +854,22 @@ mod tests {
         command.env(CHILD, "1");
         let mut child = spawn_with_finder_paths(&mut command, &paths).unwrap();
         assert!(child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn a_retry_that_exits_without_reading_the_finder_batch_is_a_failed_start() {
+        const CHILD: &str = "LIGHTCRAFT_TEST_FINDER_RETRY_EXITING_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            return;
+        }
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", "window_gpu::tests::a_retry_that_exits_without_reading_the_finder_batch_is_a_failed_start"])
+            .env(CHILD, "1")
+            .stdout(Stdio::null());
+        // far more than a pipe holds, so the write is still under way when the child exits
+        let paths = vec!["/photos/a.dng".repeat(100); 4096];
+        assert!(spawn_with_finder_paths(&mut command, &paths).is_err());
     }
 
     #[test]

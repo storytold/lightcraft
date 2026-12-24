@@ -107,6 +107,7 @@ impl LightcraftApp {
             notice_input: Default::default(),
             smart_rules_refocus: Default::default(),
             quit_confirmed: false,
+            quit_warned_of_opens: false,
             egui_ctx: None,
             dock_revealed: None,
             dock_room: None,

@@ -965,7 +965,21 @@ fn main() -> eframe::Result {
             }
             // the library open now, else the launch's choice
             let library = RESTART_LIBRARY.lock().map_or_else(|_| restart_library.clone(), |l| l.clone());
-            if window_lost.is_some() && !in_memory && !files_held && !too_soon && restart_after_gpu_lost(library.as_deref(), !recorded, finish) {
+            // nor over a Finder open or a quit request the window had not taken yet
+            #[cfg(target_os = "macos")]
+            let finder_waiting = {
+                let (paths, quit) = finder::collect_retry_paths(&finder_intake, retry_paths);
+                quit || !paths.is_empty()
+            };
+            #[cfg(not(target_os = "macos"))]
+            let finder_waiting = false;
+            if window_lost.is_some()
+                && !in_memory
+                && !files_held
+                && !finder_waiting
+                && !too_soon
+                && restart_after_gpu_lost(library.as_deref(), !recorded, finish)
+            {
                 return Ok(());
             }
             // (not "app creation error: …": the app had been created)
@@ -990,9 +1004,15 @@ fn main() -> eframe::Result {
         let finish = || nightly_session::finish_once(&session_state, notice_shown.load(std::sync::atomic::Ordering::Relaxed));
         let args: Vec<_> = std::env::args_os().skip(1).collect();
         #[cfg(target_os = "macos")]
-        let finder_paths = finder::collect_retry_paths(&finder_intake, retry_paths);
+        let (finder_paths, quit_requested) = finder::collect_retry_paths(&finder_intake, retry_paths);
         #[cfg(not(target_os = "macos"))]
-        let finder_paths = [];
+        let (finder_paths, quit_requested) = ([], false);
+        // asked to quit while the renderer was starting: no other renderer and no error box
+        if quit_requested {
+            log::error!("LightCraft could not open its window with {}: {e}; quitting as requested", window_renderer.name());
+            finish();
+            return Ok(());
+        }
         if window_gpu::relaunch_after_failure(&win_files, &args, &finder_paths, gpu_off_unsaved, finish) {
             log::error!("LightCraft could not open its window with {}: {e}; trying the next renderer", window_renderer.name());
             return Ok(());
