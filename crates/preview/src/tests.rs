@@ -1655,6 +1655,35 @@ fn a_read_across_a_whole_clear_never_gets_the_picture_of_before() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A picture written again after the sweep listed its shard is a new file, which stays: the sweep looks at each file
+/// again just before it removes it, and the cache's size goes on counting what is there.
+#[test]
+fn a_sweep_keeps_a_picture_written_again_after_it_was_listed() {
+    use std::time::{Duration, SystemTime};
+    let dir = temp_dir("sweep-rewritten");
+    let d = DiskCache::new(&dir, 10 << 20);
+    let key = hash_bytes(b"rewritten");
+    assert!(d.put(key, &gradient(160, 100, 1)));
+    let hex = key.to_string();
+    let path = dir.join(&hex[..2]).join(format!("{hex}.{}", disk::EXT));
+    let long_ago = SystemTime::now() - Duration::from_secs(60 * 24 * 3600);
+    std::fs::File::options().write(true).open(&path).unwrap().set_modified(long_ago).unwrap();
+    // nobody wants it; while its shard is listed, a render writes it again
+    let rewritten = std::cell::Cell::new(false);
+    let keep = |k: u128| {
+        if k == key.0 && !rewritten.replace(true) {
+            assert!(d.put(key, &gradient(160, 100, 2)));
+        }
+        false
+    };
+    let swept = d.sweep(&keep, SystemTime::now() - Duration::from_secs(3600), &|| false, &|_, _| {}).unwrap();
+    assert!(rewritten.get(), "the picture was listed");
+    assert_eq!(swept.files, 0, "{swept:?}");
+    assert!(d.get(key).is_some(), "the new picture stays");
+    assert_eq!(d.known_size(), Some(std::fs::metadata(&path).unwrap().len()), "and the size counts it");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A clear (or a retire, as another library opens) does not wait for work on the writer thread to finish: removing a
 /// folder's pictures on a network drive takes a while, and the clear comes from the interface thread.
 #[test]

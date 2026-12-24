@@ -17,6 +17,7 @@ pub mod hash;
 pub mod lru;
 pub mod pool;
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -37,6 +38,8 @@ const MAX_QUEUED_BYTES: usize = 128 << 20;
 #[cfg(not(target_arch = "wasm32"))]
 struct Write {
     generation: u64,
+    /// The photo the job was made for ([`PreviewCache::put_for`]), if it names one.
+    owner: Option<u64>,
     key: Hash128,
     img: Arc<Rgba8>,
     cost: usize,
@@ -62,6 +65,9 @@ pub struct PreviewCache {
     #[cfg(not(target_arch = "wasm32"))]
     writer: Mutex<Option<std::sync::mpsc::Sender<Job>>>,
     queued: Arc<AtomicUsize>,
+    /// The photos (by the number a job names, [`Self::put_for`]) that left the library since the cache was last
+    /// cleared ([`Self::leave`]): what a job made for one of them before it left writes is refused (issue #4690).
+    left: Mutex<HashSet<u64>>,
 }
 
 impl PreviewCache {
@@ -78,6 +84,7 @@ impl PreviewCache {
             #[cfg(not(target_arch = "wasm32"))]
             writer: Mutex::new(None),
             queued: Arc::new(AtomicUsize::new(0)),
+            left: Mutex::new(HashSet::new()),
         }
     }
 
@@ -184,15 +191,30 @@ impl PreviewCache {
     /// the cache was cleared or retired since the job was made (nothing is kept; see [`Self::generation`] to
     /// tell), or when the disk cache could not write the file (the image is kept in memory all the same).
     pub fn put_at(&self, generation: u64, key: Hash128, img: Arc<Rgba8>) -> bool {
+        self.put_owned(generation, None, key, img)
+    }
+
+    /// [`Self::put_at`] for a job made for the photo `owner`: refused (`false`, nothing kept) once that photo has
+    /// left the library ([`Self::leave`]), so a render that was under way then doesn't bring back the files its
+    /// leaving removed.
+    pub fn put_for(&self, generation: u64, owner: u64, key: Hash128, img: Arc<Rgba8>) -> bool {
+        self.put_owned(generation, Some(owner), key, img)
+    }
+
+    fn put_owned(&self, generation: u64, owner: Option<u64>, key: Hash128, img: Arc<Rgba8>) -> bool {
         // (the folder scans a write may need before it, outside the generation guard)
         if let Some(d) = &self.disk {
             d.know_size();
         }
         let current = self.generation.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *current != Some(generation) {
+        if *current != Some(generation) || self.has_left(owner) {
             return false;
         }
-        let written = self.disk.as_ref().map(|d| d.write(key, &img));
+        // (asked again as the file is written, under the lock the removal of a photo's files takes)
+        let written = self.disk.as_ref().map(|d| d.write(key, &img, &|| self.has_left(owner)));
+        if self.has_left(owner) {
+            return false;
+        }
         let c = cost(&img);
         self.mem.lock().unwrap_or_else(|e| e.into_inner()).insert(key, img, c);
         drop(current);
@@ -208,13 +230,14 @@ impl PreviewCache {
     /// retire from the interface thread doesn't wait for them; the write itself is done under it, so that it is all
     /// before a clear, or not done.
     #[cfg(not(target_arch = "wasm32"))]
-    fn put_on_disk(&self, d: &DiskCache, generation: u64, key: Hash128, img: &Rgba8) {
+    fn put_on_disk(&self, d: &DiskCache, generation: u64, owner: Option<u64>, key: Hash128, img: &Rgba8) {
         d.know_size();
         let current = self.generation.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         if *current != Some(generation) {
             return;
         }
-        let over = d.write(key, img) == Some(true);
+        // (refused once the photo the job was made for has left: `put_for`)
+        let over = d.write(key, img, &|| self.has_left(owner)) == Some(true);
         drop(current);
         if over {
             self.prune_disk(d, generation, key);
@@ -229,6 +252,34 @@ impl PreviewCache {
         d.holds(key)
     }
 
+    /// Note that the photos `owners` left the library: writes of the jobs made for them are refused from now on
+    /// ([`Self::put_for`], [`Self::put_deferred_for`]), until one comes back ([`Self::come_back`]) or the cache is
+    /// cleared. Their files are removed after this ([`Self::after_writes`]): a write let through before is on disk by
+    /// then, and goes too.
+    pub fn leave(&self, owners: impl IntoIterator<Item = u64>) {
+        self.left.lock().unwrap_or_else(|e| e.into_inner()).extend(owners);
+    }
+
+    /// Note that the photo `owner` is in the library again (an undo of its removal): its jobs write as before.
+    pub fn come_back(&self, owner: u64) {
+        let mut left = self.left.lock().unwrap_or_else(|e| e.into_inner());
+        if !left.is_empty() {
+            left.remove(&owner);
+        }
+    }
+
+    /// Whether the photo `owner` left the library ([`Self::leave`]) and its jobs' writes are refused.
+    pub fn photo_left(&self, owner: u64) -> bool {
+        self.has_left(Some(owner))
+    }
+
+    fn has_left(&self, owner: Option<u64>) -> bool {
+        owner.is_some_and(|o| {
+            let left = self.left.lock().unwrap_or_else(|e| e.into_inner());
+            !left.is_empty() && left.contains(&o)
+        })
+    }
+
     /// Like [`Self::put`], but the disk write (a JPEG encode) happens on a background thread, so
     /// the caller (a render about to hand its result to the screen) isn't held up.
     pub fn put_deferred(self: &Arc<Self>, key: Hash128, img: Arc<Rgba8>) {
@@ -236,8 +287,18 @@ impl PreviewCache {
     }
 
     pub fn put_deferred_at(self: &Arc<Self>, generation: u64, key: Hash128, img: Arc<Rgba8>) {
+        self.put_deferred_owned(generation, None, key, img);
+    }
+
+    /// [`Self::put_deferred_at`] for a job made for the photo `owner`: refused, also by the writer thread when its
+    /// turn comes, once that photo has left the library ([`Self::put_for`]).
+    pub fn put_deferred_for(self: &Arc<Self>, generation: u64, owner: u64, key: Hash128, img: Arc<Rgba8>) {
+        self.put_deferred_owned(generation, Some(owner), key, img);
+    }
+
+    fn put_deferred_owned(self: &Arc<Self>, generation: u64, owner: Option<u64>, key: Hash128, img: Arc<Rgba8>) {
         let current = self.generation.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *current != Some(generation) {
+        if *current != Some(generation) || self.has_left(owner) {
             return;
         }
         let c = cost(&img);
@@ -246,7 +307,7 @@ impl PreviewCache {
         let Some(d) = &self.disk else { return };
         #[cfg(target_arch = "wasm32")]
         {
-            d.put(key, &img);
+            d.put_unless(key, &img, &|| self.has_left(owner));
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -261,7 +322,7 @@ impl PreviewCache {
             }
             let Some(tx) = writer.as_ref() else { return };
             self.queued.fetch_add(c, Ordering::Relaxed);
-            if tx.send(Job::Write(Write { generation, key, img, cost: c })).is_err() {
+            if tx.send(Job::Write(Write { generation, owner, key, img, cost: c })).is_err() {
                 self.queued.fetch_sub(c, Ordering::Relaxed);
                 *writer = None;
             }
@@ -335,7 +396,7 @@ impl PreviewCache {
                         if let Some(me) = cache.upgrade()
                             && let Some(d) = &me.disk
                         {
-                            me.put_on_disk(d, job.generation, job.key, &job.img);
+                            me.put_on_disk(d, job.generation, job.owner, job.key, &job.img);
                         }
                         queued.fetch_sub(job.cost, Ordering::Relaxed);
                     }
@@ -367,6 +428,8 @@ impl PreviewCache {
         // (never reaches u64::MAX, which stands for "retired")
         *g = g.wrapping_add(1) % u64::MAX;
         self.mem.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        // (the jobs made before can't write any more: nothing to refuse)
+        self.left.lock().unwrap_or_else(|e| e.into_inner()).clear();
         if let Some(d) = &self.disk {
             d.clear();
         }
@@ -380,6 +443,8 @@ impl PreviewCache {
         let Some(g) = generation.as_mut() else { return false };
         *g = g.wrapping_add(1) % u64::MAX;
         self.mem.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        // (as in a clear: the jobs made before can't write any more, nothing to refuse)
+        self.left.lock().unwrap_or_else(|e| e.into_inner()).clear();
         // (under the guard, like a clear: a write in progress is done before the mark is made, so it is caught by it)
         self.disk.as_ref().is_some_and(DiskCache::begin_clear)
     }

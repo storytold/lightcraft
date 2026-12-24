@@ -315,17 +315,21 @@ fn run_photo_cancellable(jobs: Vec<RenderJob>, cancel: Option<&AtomicBool>, forc
         // forced: the thumbnail job's cache is only written to, after the render (a job reads its cache first;
         // CodeRabbit on #3577)
         let rewrite = if force { j.cache.take().map(|c| (c, j.cache_generation)) } else { None };
+        // (none once the photo has left the library: a build under way doesn't bring its files back, issue #4690)
+        let photo = j.photo.0;
         let r = j.run();
         if let (Some(((cache, key), generation)), Ok(img)) = (rewrite, r.rendered.as_ref())
-            && !cache.put_at(generation, key, Arc::new(img.image.clone()))
+            && !cache.put_for(generation, photo, key, Arc::new(img.image.clone()))
         {
             log::warn!("building previews: the grid thumbnail could not be kept");
             ok = false;
         }
         if let (Some(((cache, key), generation)), Ok(img)) = (keep, r.rendered.as_ref())
-            && !cache.put_at(generation, key, Arc::new(img.image.clone()))
+            && !cache.put_for(generation, photo, key, Arc::new(img.image.clone()))
         {
-            if cache.generation() == generation {
+            if cache.photo_left(photo) {
+                log::debug!("building previews: the photo left the library while it rendered");
+            } else if cache.generation() == generation {
                 log::warn!("building previews: the view preview could not be written to the cache folder");
             } else {
                 log::warn!("building previews: the preview cache was discarded while the photo rendered");

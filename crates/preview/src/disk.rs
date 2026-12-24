@@ -382,8 +382,15 @@ impl DiskCache {
     /// Write `img` under `key`. Returns whether the file was written (a full or unwritable cache folder,
     /// or one the gate keeps closed, gives `false`; the cache is unchanged then).
     pub fn put(&self, key: Hash128, img: &Rgba8) -> bool {
+        self.put_unless(key, img, &|| false)
+    }
+
+    /// [`Self::put`], unless `refused` says no, asked under the lock a removal ([`Self::remove`]) takes for each
+    /// file: what it refuses after something is marked is not written, and what it let through before is on disk
+    /// before a removal that comes after the mark looks (issue #4690: a render of a photo that left the library).
+    pub(crate) fn put_unless(&self, key: Hash128, img: &Rgba8, refused: &dyn Fn() -> bool) -> bool {
         self.know_size();
-        match self.write(key, img) {
+        match self.write(key, img, refused) {
             None => false,
             Some(false) => true,
             Some(true) => {
@@ -416,7 +423,7 @@ impl DiskCache {
     /// [`Self::put`]'s write, without the folder scans: `None`, not written; `Some(over)`: written, and whether the
     /// cache is now over its budget, for [`Self::prune`]. The size is kept up to date only when it is known
     /// ([`Self::know_size`]); while it isn't, the next count gives it.
-    pub(crate) fn write(&self, key: Hash128, img: &Rgba8) -> Option<bool> {
+    pub(crate) fn write(&self, key: Hash128, img: &Rgba8, refused: &dyn Fn() -> bool) -> Option<bool> {
         if !self.writable() {
             return None;
         }
@@ -437,6 +444,9 @@ impl DiskCache {
         // Serialize the file replacement and its size accounting. A repeated render of
         // the same key replaces its JPEG; it must not count as another cache entry.
         let mut total = self.total.lock().unwrap_or_else(|e| e.into_inner());
+        if refused() {
+            return None;
+        }
         // (a file a clear left to delete was not counted)
         let old_len = std::fs::metadata(&p).ok().filter(|m| !self.gone(m.modified().ok())).map_or(0, |m| m.len());
         let tmp = p.with_extension(format!("tmp{:?}", std::thread::current().id()).replace(['(', ')'], ""));
@@ -699,6 +709,29 @@ impl DiskCache {
         }
     }
 
+    /// Remove the file at `p` if it is still a file `still` picks, looked at again under the lock a write replaces
+    /// its file under, and take its bytes off the total under that lock too. A write that came since `p` was looked
+    /// at made it another file (newer, which `still` sees by its date) and stays; one that comes after waits, and
+    /// counts its new file in full. Returns the bytes removed; `None`: nothing was removed.
+    fn remove_if(&self, p: &Path, still: &dyn Fn(&std::fs::Metadata) -> bool) -> Option<u64> {
+        let mut total = self.total.lock().unwrap_or_else(|e| e.into_inner());
+        // a shard that is a symlink (or junction) leads outside the cache, also one made so since it was listed:
+        // nothing is removed through it
+        if !p.parent().is_some_and(is_real_dir) {
+            return None;
+        }
+        // (`symlink_metadata`: a link planted under the name is not the cache's file, and is left alone)
+        let m = std::fs::symlink_metadata(p).ok().filter(|m| m.is_file() && still(m))?;
+        std::fs::remove_file(p).ok()?;
+        // (a file a clear left to delete is not in the size any more: nothing to take off for it)
+        if !self.gone(m.modified().ok())
+            && let Some(total) = total.as_mut()
+        {
+            *total = total.saturating_sub(m.len());
+        }
+        Some(m.len())
+    }
+
     /// Whether everything in the folder is the cache's: its own marks, and shard folders that
     /// hold only its own files under the name they have now. What an operating system leaves in
     /// a folder that was looked at ([`DROPPINGS`]) does not count against it. (A folder with
@@ -779,30 +812,17 @@ impl DiskCache {
         if !self.writable() {
             return 0;
         }
-        let (mut files, mut bytes) = (0usize, 0u64);
+        let mut files = 0usize;
         for (done, key) in keys.iter().enumerate() {
             // (the gate may close midway: a share mounted over the library)
             if !self.may_go_on(done) {
                 break;
             }
-            let p = self.path(*key);
-            // a shard that is a symlink (or junction) leads outside the cache: nothing is removed through it
-            if !p.parent().is_some_and(is_real_dir) {
-                continue;
-            }
-            for p in [p, self.named(*key, OLD_EXT)] {
-                // (`symlink_metadata`: a link planted under the name is not the cache's file, and is left alone)
-                let Ok(m) = std::fs::symlink_metadata(&p) else { continue };
-                if m.is_file() && std::fs::remove_file(&p).is_ok() {
-                    files += 1;
-                    // (a file a clear left to delete is not in the size any more: nothing to take off for it)
-                    if !self.gone(m.modified().ok()) {
-                        bytes = bytes.saturating_add(m.len());
-                    }
-                }
+            // (each under the lock a write takes: one let through before is on disk now, and goes)
+            for p in [self.path(*key), self.named(*key, OLD_EXT)] {
+                files += usize::from(self.remove_if(&p, &|_| true).is_some());
             }
         }
-        self.forget(bytes);
         let mut read = self.read.lock().unwrap_or_else(|e| e.into_inner());
         for key in keys {
             read.remove(&key.0);
