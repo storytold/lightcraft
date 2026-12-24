@@ -996,6 +996,52 @@ pub(crate) fn own_auto_with(
     d.wb
 }
 
+/// A camera profile that changes between the import's reads and the commit (deleted, replaced, or added where the settings
+/// name one that was missing): the Auto read with the old one is of pixels the photo no longer develops from, so it is not
+/// stored, neither for a plain raw nor for a converted negative. A profile the settings don't name changes nothing.
+#[test]
+fn an_auto_read_with_a_camera_profile_that_changed_since_is_not_used() {
+    use crate::import::{ImportJob, ImportOptions, commit_prepared};
+    let dir = temp_dir("auto-stale-profile");
+    let numbers = |wb: &lightcraft_develop::WhiteBalance| (wb.temp, wb.tint);
+    let import = |negative: bool, missing_first: bool, change: &dyn Fn(&mut Session, &str)| {
+        let _ = std::fs::remove_dir_all(&dir);
+        let (mut s, raw, id) = library_with_profile_and_raw(&dir);
+        let mut preset = auto_preset("user.0.stale", 3000.0, 40.0, &id);
+        if negative {
+            preset.settings["negative"] = json!({"enabled": true});
+        }
+        let profile = s.media.camera_profiles.get(&id).map(|p| (p.profile.clone(), p.fingerprint)).unwrap();
+        if missing_first {
+            s.media.camera_profiles.remove(&id);
+        }
+        let mut job = ImportJob::new(&mut s, ImportOptions { preset: Some(preset), ..Default::default() }).unwrap();
+        let prepared = job.prepare(&[raw.to_string_lossy().into_owned()], &std::sync::atomic::AtomicBool::new(false));
+        if missing_first {
+            s.media.camera_profiles.insert(id.clone(), crate::media::LoadedCameraProfile { profile: profile.0, fingerprint: profile.1 });
+        }
+        change(&mut s, &id);
+        let report = commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
+        (numbers(&s.catalog.photos().next().unwrap().develop.wb), report.not_measured.len())
+    };
+    let replace = |s: &mut Session, id: &str| {
+        let profile = std::sync::Arc::new(swapping_profile("Other"));
+        s.media.camera_profiles.insert(id.into(), crate::media::LoadedCameraProfile { profile, fingerprint: 77 });
+    };
+    let presets = (3000.0, 40.0);
+    for negative in [false, true] {
+        let (own, unmeasured) = import(negative, false, &|_, _| {});
+        assert_ne!(own, presets, "negative {negative}: the photo's own Auto");
+        assert_eq!(unmeasured, 0);
+        assert_eq!(import(negative, false, &|s, _| replace(s, "dcp:unrelated")), (own, 0), "negative {negative}: another profile added");
+        let stale = (presets, usize::from(negative));
+        assert_eq!(import(negative, false, &|s, id| drop(s.media.camera_profiles.remove(id))), stale, "negative {negative}: deleted");
+        assert_eq!(import(negative, false, &replace), stale, "negative {negative}: replaced");
+        assert_eq!(import(negative, true, &|_, _| {}), stale, "negative {negative}: added since");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// The import look (a default preset's) may name another camera profile than the photo's settings do: it is measured
 /// on a read made with its own profile, not on the settings' read and not left on the preset's numbers.
 #[test]

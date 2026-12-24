@@ -474,6 +474,17 @@ pub(super) enum RestoreTarget {
     Relink(Option<CopyOutput>),
 }
 
+impl Prepared {
+    /// Add the files of a later batch to this one, to commit them together.
+    pub fn absorb(&mut self, other: Prepared) {
+        self.items.extend(other.items);
+        self.scanned += other.scanned;
+        self.cut_short |= other.cut_short;
+        self.skipped.unreadable += other.skipped.unreadable;
+        self.skipped.unsupported += other.skipped.unsupported;
+    }
+}
+
 #[derive(Debug)]
 pub(super) enum PreparedItem {
     /// A Local (browsed) record imported for real; with what its file is now when the file was replaced since it was
@@ -499,8 +510,8 @@ pub(super) enum PreparedItem {
     /// The file was readable but the destination could not accept it.
     TransferFailed(String, String),
     /// A file a Cancel stopped before its Auto white balance or scan was read: what the import wrote for it is removed,
-    /// and it is neither imported nor reported as a failure (the file is as good as it was).
-    Cancelled,
+    /// and it is neither imported nor reported as a failure (the file is as good as it was). Holds what of it stays on disk.
+    Cancelled(Vec<Kept>),
     Kept(Kept),
     Ready(Box<ReadyFile>),
 }
@@ -534,13 +545,36 @@ pub(super) struct ReadyFile {
 
 impl ReadyFile {
     /// Remove what this import put on disk for the file, each only while it is still the file this import wrote: a
-    /// Move's placed copy, a Copy's photo, the backup copies made.
-    pub(super) fn undo_disk(&self) {
-        if let Some(pl) = &self.placed {
-            crate::import_move::rollback(pl);
-        }
-        crate::import_move::remove_written(&self.written);
+    /// Move's placed copy, a Copy's photo, the backup copies made. When the file imported from is gone or holds something
+    /// else by now, what the import wrote may be all that is left of the photo: it stays. Returns the files that stay.
+    pub(super) fn undo_disk(&self) -> Vec<std::path::PathBuf> {
+        let mut left = self.placed.as_ref().map(crate::import_move::rollback).unwrap_or_default();
+        left.extend(crate::import_move::remove_written(&self.written));
+        left
     }
+}
+
+/// Take the ready file at `items[i]` out of a batch that a Cancel cut short: what the import wrote for it is removed, and so
+/// is the note right before it of what a Move does with the file. What can't be removed is reported. The other items keep
+/// their places.
+pub(super) fn cancel_file(items: &mut [PreparedItem], i: usize) -> Option<Box<ReadyFile>> {
+    let PreparedItem::Ready(r) = std::mem::replace(items.get_mut(i)?, PreparedItem::Cancelled(Vec::new())) else { return None };
+    let mut r = r;
+    let left = r.undo_disk().into_iter().map(|p| Kept {
+        path: p.to_string_lossy().to_string(),
+        reason: "the import was cancelled, but this file or its original changed since, or its original is gone or could not be read: it stays"
+            .into(),
+    });
+    let left: Vec<Kept> = left.chain(r.raw_left.take()).collect();
+    if let Some(slot) = items.get_mut(i) {
+        *slot = PreparedItem::Cancelled(left);
+    }
+    if let Some(note) = i.checked_sub(1).and_then(|j| items.get_mut(j))
+        && matches!(note, PreparedItem::Kept(k) if k.path == r.path)
+    {
+        *note = PreparedItem::Cancelled(Vec::new());
+    }
+    Some(r)
 }
 
 impl Prepared {
@@ -585,7 +619,7 @@ impl Prepared {
             if let PreparedItem::Ready(r) = it
                 && let Some(pl) = &r.placed
             {
-                crate::import_move::rollback(pl);
+                let _ = crate::import_move::rollback(pl);
             }
         }
     }
@@ -624,7 +658,7 @@ impl Prepared {
             let existing_hash = info.content_hash.iter().chain(&input_hash).find_map(|hash| hashes.get(hash).copied());
             if let Some(existing) = existing_path.or(existing_hash) {
                 if let Some(placed) = &placed {
-                    crate::import_move::rollback(placed);
+                    let _ = crate::import_move::rollback(placed);
                 }
                 items.push(PreparedItem::Duplicate {
                     path,
@@ -1640,21 +1674,29 @@ impl ImportJob {
     }
 
     /// Run the transfers `plan` collected (on several threads) and append its items to `out` in
-    /// file order. Transfers not started because `cancel` was set leave no item.
+    /// file order. Transfers not started because `cancel` was set leave no item, and neither they nor failed ones leave the
+    /// note of what a Move did with the file.
     fn run_plan(&mut self, plan: &mut Plan, out: &mut Prepared, cancel: &std::sync::atomic::AtomicBool) {
         plan.pending_hashes.clear();
         plan.pending_families.clear();
+        let mut paths = plan.transfers.iter().map(|t| t.path.clone()).collect::<Vec<_>>().into_iter();
         let mut done = run_transfers(std::mem::take(&mut plan.transfers), self.file_bytes.as_ref(), cancel, &self.done).into_iter();
         for slot in std::mem::take(&mut plan.slots) {
             let item = match slot {
                 Slot::Item(it) => it,
-                Slot::Transfer => match done.next().flatten() {
-                    Some(it) => it,
-                    None => {
+                Slot::Transfer => {
+                    let (path, result) = (paths.next(), done.next().flatten());
+                    if !matches!(result, Some(PreparedItem::Ready(_)))
+                        && matches!(out.items.last(), Some(PreparedItem::Kept(k)) if Some(&k.path) == path.as_ref())
+                    {
+                        out.items.pop();
+                    }
+                    let Some(it) = result else {
                         out.cut_short = true;
                         continue;
-                    }
-                },
+                    };
+                    it
+                }
             };
             if let PreparedItem::Ready(r) = &item {
                 for h in r.info.content_hash.iter().chain(&r.input_hash) {

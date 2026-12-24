@@ -1056,16 +1056,17 @@ pub fn specs() -> Vec<CommandSpec> {
                         })
                         .unwrap_or((info.as_shot_temp, info.as_shot_tint)),
                 };
-                t = f64_or(p, "temp", t);
-                tint = f64_or(p, "tint", tint);
+                // (clamped here, so the values returned are the ones stored)
+                t = f64_or(p, "temp", t).clamp(2000.0, 50000.0);
+                tint = f64_or(p, "tint", tint).clamp(-150.0, 150.0);
                 // The resolved temperature/tint is stored, so rendering never depends on the mode; the
                 // mode is kept for the UI's WB dropdown.
-                // (the values returned are the ones stored: Auto was worked out above, on the photo as it is now)
+                // (Auto was worked out above, on the photo as it is now: stored as it is, not worked out again)
                 edit_naming_wb_as(s, "develop.wb", "White Balance", true, mode == WbMode::Auto, |d| {
                     lightcraft_pipeline::local::normalize_wb(d, &info);
                     d.wb.mode = mode;
-                    d.wb.temp = t.clamp(2000.0, 50000.0);
-                    d.wb.tint = tint.clamp(-150.0, 150.0);
+                    d.wb.temp = t;
+                    d.wb.tint = tint;
                     Ok(())
                 })?;
                 Ok(json!({"temp": t, "tint": tint}))

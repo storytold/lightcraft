@@ -72,6 +72,30 @@ impl ScanRead {
         let reads = std::iter::once(self).chain(self.look.as_deref());
         reads.filter(|r| usable(r)).filter_map(|r| r.found.as_ref().ok().map(|m| (&r.inputs, *m))).collect()
     }
+
+    /// Give `d` the measurement a `usable` scan of this read made, when `d` converts a negative without one and has the
+    /// inputs that scan was measured with.
+    fn fill(&self, d: &mut DevelopSettings, usable: impl Fn(&ScanRead) -> bool) {
+        if !needs_measuring(d) {
+            return;
+        }
+        let inputs = ScanInputs::of(d);
+        if let Some((_, m)) = self.measurements(usable).into_iter().find(|(i, _)| **i == inputs) {
+            d.negative.measured = Some(m);
+        }
+    }
+
+    /// Whether the session still has the camera profile this scan was decoded with.
+    fn is_current(&self, s: &crate::Session) -> bool {
+        self.decoded_with == decoded_with(s, &self.inputs)
+    }
+
+    /// [`ScanRead::fill`] at the commit: a measurement made with a camera profile that the session no longer has is left
+    /// out. `false`: that of the settings' scan is.
+    pub(super) fn fill_current(&self, s: &crate::Session, d: &mut DevelopSettings) -> bool {
+        self.fill(d, |r| r.is_current(s));
+        self.is_current(s)
+    }
 }
 
 /// Shown for a photo whose final settings convert it while the worker predicted another conversion or none.
@@ -91,13 +115,13 @@ pub(super) fn store(s: &crate::Session, read: Option<ScanRead>, p: &mut Photo) -
         return None;
     }
     let read = match read {
-        Some(read) if read.inputs == ScanInputs::of(&p.develop) && read.decoded_with == decoded_with(s, &read.inputs) => read,
+        Some(read) if read.inputs == ScanInputs::of(&p.develop) && read.is_current(s) => read,
         // (no read: none was asked for, the worker predicted settings that don't convert)
         Some(_) | None => return Some(CHANGED.into()),
     };
     // (the look's own scan is stored even when the settings' failed: the look can be restored on its own)
     // (a measurement made with a camera profile that the session no longer has was made for other settings)
-    let found = read.measurements(|r| r.decoded_with == decoded_with(s, &r.inputs));
+    let found = read.measurements(|r| r.is_current(s));
     let put = |d: &mut Arc<DevelopSettings>| {
         if needs_measuring(d)
             && let Some((_, m)) = found.iter().find(|(inputs, _)| ScanInputs::of(d) == **inputs)
@@ -149,8 +173,9 @@ impl ScanReader {
     /// preset, the sidecar, the import's preset, then its recipe (what [`commit_prepared`](super::commit_prepared) does, in
     /// that order).
     ///
-    /// Also the settings of the History step the preset adds, when the recipe changes them after it.
-    fn predicted(&self, r: &ReadyFile) -> (Photo, Option<Arc<DevelopSettings>>) {
+    /// Also the settings each stage before the last one ended with: the commit works out their Auto white balance as well
+    /// ([`OwnAuto`](super::OwnAuto)).
+    fn predicted(&self, r: &ReadyFile) -> (Photo, Vec<Arc<DevelopSettings>>) {
         let info = &r.info;
         let name = std::path::Path::new(&r.stored).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| r.path.clone());
         let mut p = Photo::new(PhotoId(0), Source::File { path: r.stored.clone() }, &name, &info.format, info.width, info.height, &self.now);
@@ -165,20 +190,22 @@ impl ScanReader {
             let develop = crate::sidecar::SidecarData { develop: sc.develop.clone(), ..Default::default() };
             crate::sidecar::merge_into(&mut p, &develop, &self.luts, &self.now);
         }
+        let mut on_the_way = Vec::new();
         if let Some(preset) = &self.preset {
+            on_the_way.push(p.develop.clone());
             let fits = |id: &str| crate::presets::profile_fits(&self.luts, id, crate::presets::photo_camera(&p.meta));
             let (d, _) = crate::presets::apply_preset_to_photo(preset, &p.develop, None, 1.0, &crate::media::source_info(&p), &fits);
             p.develop = Arc::new(d);
         }
-        let before_recipe = (!self.recipe.is_empty()).then(|| p.develop.clone());
         if !self.recipe.is_empty() {
+            on_the_way.push(p.develop.clone());
             let mut d = (*p.develop).clone();
             for (id, v) in &self.recipe {
                 lightcraft_develop::controls::set(&mut d, id, *v);
             }
             p.develop = Arc::new(d);
         }
-        (p, before_recipe)
+        (p, on_the_way)
     }
 
     /// Measure the scan of every ready file in `items` whose settings will convert a negative without a measurement, a few
@@ -205,7 +232,8 @@ impl ScanReader {
             /// The settings the photo is predicted to end with.
             d: Arc<DevelopSettings>,
             look: Option<Arc<DevelopSettings>>,
-            before_recipe: Option<Arc<DevelopSettings>>,
+            /// The settings on the way to `d`: the commit may ask their Auto too.
+            on_the_way: Vec<Arc<DevelopSettings>>,
         }
         let mut asked: Vec<Ask> = Vec::new();
         for (i, it) in items.iter().enumerate() {
@@ -213,7 +241,7 @@ impl ScanReader {
             if !auto.may_convert(r) {
                 continue;
             }
-            let (p, before_recipe) = self.predicted(r);
+            let (p, on_the_way) = self.predicted(r);
             if p.is_video() {
                 continue;
             }
@@ -243,7 +271,7 @@ impl ScanReader {
                 .map(scan_of);
             let auto = auto.ask(r).map(|from| (from, auto.ask_look(r)));
             if scan.is_some() || auto.is_some() {
-                asked.push(Ask { i, scan, look_scan, auto, d: p.develop, look: p.import_look, before_recipe });
+                asked.push(Ask { i, scan, look_scan, auto, d: p.develop, look: p.import_look, on_the_way });
             }
         }
         if asked.is_empty() {
@@ -271,24 +299,18 @@ impl ScanReader {
                         Ok(src) => {
                             // (the settings the commit will hold, each with the measurement `store` gives it: one Auto per
                             // distinct conversion, and one result where they match)
-                            let found = scan.as_ref().map(|s| s.measurements(|_| true)).unwrap_or_default();
-                            let with_scan = |d: &DevelopSettings| {
-                                let mut d = d.clone();
-                                if needs_measuring(&d)
-                                    && let Some((_, m)) = found.iter().find(|(inputs, _)| ScanInputs::of(&d) == **inputs)
-                                {
-                                    d.negative.measured = Some(*m);
+                            let with_scan = |d: &Arc<DevelopSettings>| {
+                                let mut d = (**d).clone();
+                                if let Some(scan) = &scan {
+                                    scan.fill(&mut d, |_| true);
                                 }
                                 d
                             };
-                            let current = with_scan(&a.d);
-                            let before_recipe = a.before_recipe.as_deref().map(with_scan);
-                            let look = a.look.as_deref().map(with_scan);
-                            let shared_look = look.as_ref().filter(|_| look_from.is_none());
-                            let refs: Vec<_> = std::iter::once(&current).chain(before_recipe.as_ref()).chain(shared_look).collect();
+                            let all: Vec<DevelopSettings> = std::iter::once(&a.d).chain(&a.look).chain(&a.on_the_way).map(with_scan).collect();
+                            let refs: Vec<&DevelopSettings> = all.iter().collect();
                             let mut read = AutoRead::new_for(src, &refs);
-                            if let Some((from, d)) = look_from.as_ref().zip(look.as_ref()) {
-                                read.read_look(from, &[d]);
+                            if let Some((from, look)) = look_from.as_ref().zip(a.look.as_ref()) {
+                                read.read_look(from, &[&with_scan(look)]);
                             }
                             Some(read)
                         }
@@ -304,8 +326,11 @@ impl ScanReader {
             for (a, read) in chunk.iter().zip(read) {
                 let Some(slot) = items.get_mut(a.i) else { continue };
                 match read {
-                    Some((scan, auto_read)) => {
+                    Some((scan, mut auto_read)) => {
                         if let PreparedItem::Ready(r) = slot {
+                            if let Some(read) = &mut auto_read {
+                                auto.note_profiles(r, read);
+                            }
                             r.scan = scan;
                             r.auto_read = auto_read;
                         }
@@ -313,8 +338,7 @@ impl ScanReader {
                     None => {
                         cut = true;
                         let what = if a.scan.is_some() { "measured" } else { "read" };
-                        if let PreparedItem::Ready(r) = std::mem::replace(slot, PreparedItem::Cancelled) {
-                            r.undo_disk();
+                        if let Some(r) = super::job::cancel_file(items, a.i) {
                             log::info!("import: {} was not {what}: cancelled", r.stored);
                         }
                     }

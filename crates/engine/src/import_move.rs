@@ -47,29 +47,30 @@ pub(crate) struct PlacedSidecar {
     pub stem: bool,
 }
 
-/// Which file a path held when [`place`] made it: its inode on Unix, else its size and modification time. A file another
-/// process put at the same path afterwards has another one.
+/// Which file a path held when an import made it: its size and modification time, and on Unix its inode too. It tells most
+/// other files apart without a read, not all: a program can write as many bytes into the same file and set the time back.
+/// So nothing is removed on it alone: the content is compared too ([`rollback`], [`remove_written`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FileId {
     #[cfg(unix)]
     inode: (u64, u64),
-    #[cfg(not(unix))]
-    made: (u64, Option<std::time::SystemTime>),
+    size: u64,
+    modified: Option<std::time::SystemTime>,
 }
 
 impl FileId {
     /// The identity of the file at `path`, as it is now (`None`: it can't be read).
     pub(crate) fn of(path: &Path) -> Option<FileId> {
         let m = fs::symlink_metadata(path).ok()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            Some(FileId { inode: (m.dev(), m.ino()) })
-        }
-        #[cfg(not(unix))]
-        {
-            Some(FileId { made: (m.len(), m.modified().ok()) })
-        }
+        Some(FileId {
+            #[cfg(unix)]
+            inode: {
+                use std::os::unix::fs::MetadataExt;
+                (m.dev(), m.ino())
+            },
+            size: m.len(),
+            modified: m.modified().ok(),
+        })
     }
 }
 
@@ -406,48 +407,96 @@ fn same_backup(placed: &Path, copy: &Path) -> Result<(), String> {
     }
 }
 
-/// Undo a [`place`]: remove what it created at the destination (the sources were never touched). A file that is
-/// not the one placed (another process replaced it since) is left where it is.
-pub(crate) fn rollback(p: &Placed) {
-    let remove = |path: &Path, made: &Option<FileId>| {
-        if made.is_some() && FileId::of(path) == *made {
-            let _ = fs::remove_file(path);
-        } else {
-            log::warn!("import: {} is not the file placed there any more: left in place", path.display());
-        }
-    };
-    for sc in p.sidecars.iter().filter(|s| s.created) {
-        remove(&sc.dst, &sc.made);
-    }
-    remove(&p.dst, &p.made);
+/// Undo a [`place`]: remove what it created at the destination (the sources were never touched). A file is removed only
+/// while its source still holds the same bytes, so nothing is lost with it: one that another process changed or replaced
+/// since, or whose source is gone, stays where it is. Returns the files that stay.
+pub(crate) fn rollback(p: &Placed) -> Vec<PathBuf> {
+    let sidecars = p.sidecars.iter().filter(|s| s.created).map(|s| (&s.src, &s.dst, &s.made));
+    let files = sidecars.chain([(&p.src, &p.dst, &p.made)]);
+    files
+        .filter(|(src, dst, made)| {
+            !remove_ours(dst, made.as_ref(), || !leads_to(src, dst) && (same_file(src, dst) || same_bytes(src, dst).unwrap_or(false)))
+        })
+        .map(|f| f.1.clone())
+        .collect()
 }
 
-/// A file an import wrote at `path` (a Copy's photo, a backup copy), with its identity as written.
+/// Whether two paths are names of one file (a hard link [`place`] made): removing one loses nothing.
+fn same_file(a: &Path, b: &Path) -> bool {
+    open_input(a).is_ok_and(|(f, _)| lightcraft_catalog::safe_file::names_handle(b, &f))
+}
+
+/// Whether `original` is by now a link to `copy` (or can't be resolved): then it is no second copy of its bytes.
+fn leads_to(original: &Path, copy: &Path) -> bool {
+    match (fs::canonicalize(original), fs::canonicalize(copy)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => true,
+    }
+}
+
+/// Remove the file at `path` when it is still `made` and `same_content` says so. `false`: it stays (a file that is gone
+/// already does not).
+fn remove_ours(path: &Path, made: Option<&FileId>, same_content: impl FnOnce() -> bool) -> bool {
+    if fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+        return true;
+    }
+    let is_made = || made.is_some() && FileId::of(path).as_ref() == made;
+    // (looked at again after the content: reading a large file leaves time to replace it)
+    if !(is_made() && same_content() && is_made()) {
+        log::warn!("import: {} is not known to be the file the import put there: left in place", path.display());
+        return false;
+    }
+    fs::remove_file(path).inspect_err(|e| log::warn!("import: {} could not be removed: {e}", path.display())).is_ok()
+}
+
+/// The file an import made another one from, with its content as the import read it.
+#[derive(Clone, Debug)]
+pub(crate) struct Original {
+    pub path: PathBuf,
+    /// `None`: not known, so nothing made from it is removed.
+    pub content: Option<lightcraft_preview::Hash128>,
+}
+
+impl Original {
+    /// Whether the original still holds what the import read, in a file other than `copy`.
+    fn intact_beside(&self, copy: &Path) -> bool {
+        !leads_to(&self.path, copy) && self.content.is_some_and(|c| hash_file(&self.path).is_ok_and(|h| h == c))
+    }
+}
+
+/// A file an import wrote at `path` (a Copy's photo, a backup copy), with its identity and content as written, and what it
+/// was made from.
 #[derive(Clone, Debug)]
 pub(crate) struct Written {
     pub path: PathBuf,
     pub made: FileId,
+    pub content: lightcraft_preview::Hash128,
+    pub original: Original,
 }
 
 impl Written {
-    /// The file at `path`, as it is now, just written by the caller (`None`: it can't be read).
-    pub(crate) fn of(path: &Path) -> Option<Written> {
-        Some(Written { path: path.to_path_buf(), made: FileId::of(path)? })
+    /// The file at `path`, just written by the caller with the bytes of `original`, of the hash `content`; without one the
+    /// file is read (`None`: it can't be).
+    pub(crate) fn copy_of(original: &Path, path: &Path, content: Option<lightcraft_preview::Hash128>) -> Option<Written> {
+        let content = content.or_else(|| hash_file(path).ok());
+        Written::made_from(&Original { path: original.to_path_buf(), content }, path, content)
+    }
+
+    /// [`Written::copy_of`] for a file that may have other bytes than its original (a DNG made from a raw).
+    pub(crate) fn made_from(original: &Original, path: &Path, content: Option<lightcraft_preview::Hash128>) -> Option<Written> {
+        let made = FileId::of(path)?;
+        let content = content.or_else(|| hash_file(path).ok())?;
+        Some(Written { path: path.to_path_buf(), made, content, original: original.clone() })
     }
 }
 
-/// Undo what an import wrote with [`Written`]: remove each file that is still the one written. A file another process
-/// put there since is left where it is.
-pub(crate) fn remove_written(files: &[Written]) {
-    for w in files {
-        if FileId::of(&w.path).as_ref() == Some(&w.made) {
-            if let Err(e) = fs::remove_file(&w.path) {
-                log::warn!("import: {} could not be removed after the cancel: {e}", w.path.display());
-            }
-        } else {
-            log::warn!("import: {} is not the file written there any more: left in place", w.path.display());
-        }
-    }
+/// Undo what an import wrote with [`Written`]: remove each file that is still the one written, content included, while its
+/// original still holds what the import read. A file another process changed or put there since is left where it is, and so
+/// is one whose original is gone or was replaced: it may be the last copy. Returns the files that stay.
+pub(crate) fn remove_written(files: &[Written]) -> Vec<PathBuf> {
+    let stays =
+        |w: &&Written| !remove_ours(&w.path, Some(&w.made), || hash_file(&w.path).is_ok_and(|h| h == w.content) && w.original.intact_beside(&w.path));
+    files.iter().filter(stays).map(|w| w.path.clone()).collect()
 }
 
 /// Remove a placed photo's source (its catalog record is committed and saved): only when the
