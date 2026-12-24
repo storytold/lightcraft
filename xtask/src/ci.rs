@@ -255,7 +255,9 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
         return Err("ci: --lint and --shard go alone (not with each other, --quick or --hardware)".into());
     }
     if !packages.is_empty() && shard.is_some_and(|s| s.k == 1) {
-        eprintln!("note: -p limits the shard to the named packages, so shard 1's doctests, GPU probe and translation gaps report are skipped");
+        eprintln!(
+            "note: -p limits the shard to the named packages, so shard 1's doctests, GPU probe, gpu-software and translation gaps report are skipped"
+        );
     }
     if shard.is_some() && nextest_requested() {
         eprintln!(
@@ -522,6 +524,12 @@ fn gpu_software(
     gpu: &std::cell::RefCell<serde_json::Value>,
     run_record: &std::cell::RefCell<serde_json::Value>,
 ) -> Result<(), String> {
+    if gpu_switched_off() {
+        let why = "the GPU is switched off (LIGHTCRAFT_GPU=0 or LIGHTCRAFT_GPU_BACKEND=off)";
+        eprintln!("nothing to run: {why}");
+        *run_record.borrow_mut() = serde_json::json!({"status": "not run", "reason": why});
+        return Ok(());
+    }
     probe();
     let found = ci_report::software_only(&gpu.borrow());
     let Some((backend, adapter)) = found else {
@@ -583,6 +591,16 @@ fn gpu_software(
         "unexpected_skips": skips.unwrap_or_default(),
     });
     result
+}
+
+/// Whether the environment switches `lightcraft-gpu` off (`LIGHTCRAFT_GPU=0`,
+/// `LIGHTCRAFT_GPU_BACKEND=off`, with the values it reads as off): then every GPU test skips on
+/// purpose, and `gpu-software` must not report those skips as failures nor turn the GPU back on.
+fn gpu_switched_off() -> bool {
+    let gpu = std::env::var("LIGHTCRAFT_GPU").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"));
+    let backend = std::env::var("LIGHTCRAFT_GPU_BACKEND")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "none" | "cpu" | "0" | "false" | "no"));
+    gpu || backend
 }
 
 /// Run the ignored `gpu_probe` test of lightcraft-gpu: the pipeline's device (`None`) or one
