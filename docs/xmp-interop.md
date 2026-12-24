@@ -189,9 +189,10 @@ write them, from sidecars and from XMP embedded in the file. Named faces become 
   after LightCraft read or wrote it there is not put back, unless it was edited in LightCraft since; one the file was
   never given is written. (The regions the photo had before the first such edit are
   kept in the catalog until a save writes them; photos edited in a version that didn't keep them never lose a region of
-  the file's to a save.) When the sidecar's regions already say what the photo's do, its list is left exactly as it is.
-  When it is written again, each region of the file's keeps the fields LightCraft doesn't write (`mwg-rs:Extensions`
-  with Apple's `FaceID` and `AngleInfoRoll`, say), also after it was renamed or moved here.
+  the file's to a save. The boxes of those moved here since, before and after, are kept with them.) When the
+  sidecar's regions already say what the photo's do, its list is left exactly as it is. When it is written again, each region of the file's keeps the fields LightCraft doesn't write (`mwg-rs:Extensions`
+  with Apple's `FaceID` and `AngleInfoRoll`, say), also after it was renamed or moved here, however far and with or
+  without a name.
   The library learns of regions added or removed elsewhere when the sidecar is read (Read Metadata from File, Synchronize Folder).
   Detection alone (Detect Faces, the background scan) does
   not rewrite a sidecar: the detector's unnamed boxes are LightCraft's bookkeeping and are left out until someone
@@ -216,7 +217,9 @@ write them, from sidecars and from XMP embedded in the file. Named faces become 
   written again once its faces can be (Synchronize Folder doesn't offer its sidecar until then). The same goes for a
   sidecar whose list can't be written again without losing entries LightCraft can't read (below). When every region of
   the sidecar was removed in LightCraft, an empty list
-  is written, so another library reading the file drops them too. Otherwise the sidecar's own list stays: a sidecar
+  is written, so another library reading the file drops them too. The same goes for a photo whose regions came from its
+  own file (which LightCraft doesn't write to) and were all removed here: its sidecar says so, or another library would
+  read them from the file again. Otherwise the sidecar's own list stays: a sidecar
   that never had one gets none, an empty one stays empty, and a list LightCraft reads nothing from (pixel areas with
   no size, say) is not thrown away by a save. Entries of the sidecar's list that LightCraft can't read are kept, as
   they were, after the photo's own whenever the list is written (with their namespaces declared on them, and with no

@@ -259,6 +259,12 @@ pub struct Meta {
     /// then be one it was never given (a library from before sidecars had regions), and a save writes it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub regions_in_sidecar: bool,
+    /// The regions of `regions_before_edit` that were moved or resized here since: the box each had there, and the one
+    /// it has now. A save tells by it that a box is the file's region, moved away from where the file has it, and keeps
+    /// what else the file's entry holds with it. Kept by the engine, as `regions_before_edit` is, and left out of the
+    /// catalog JSON when none was moved.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub regions_moved: Vec<(lightcraft_meta::Rect, lightcraft_meta::Rect)>,
     /// In-camera Fujifilm film settings, learned when the file was imported or reloaded.
     /// Not written to XMP. Left out of the catalog JSON when the file had none, so older
     /// catalogs read unchanged.

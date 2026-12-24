@@ -1372,7 +1372,8 @@ impl Session {
             && let Some(photo) = self.catalog.photo(*id)
             && (photo.meta.regions != meta.regions
                 || photo.meta.regions_before_edit != meta.regions_before_edit
-                || photo.meta.regions_in_sidecar != meta.regions_in_sidecar)
+                || photo.meta.regions_in_sidecar != meta.regions_in_sidecar
+                || photo.meta.regions_moved != meta.regions_moved)
         {
             before.push(photo.clone());
         }

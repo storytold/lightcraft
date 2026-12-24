@@ -4436,6 +4436,136 @@ fn a_face_keeps_the_fields_another_application_gave_it() {
     let _ = std::fs::remove_dir_all(sidecar.parent().unwrap());
 }
 
+/// wanikhawar on #4973: a photo whose only face is in its own XMP, with no sidecar. The face removed here stays removed
+/// in another library that imports the photo with the sidecar saved, so the sidecar says there is none: also when the
+/// sidecar is another application's and has no region list, and when it is written anew after it was deleted. A photo
+/// that never had regions gets no list, not even after a face was named and that undone.
+#[test]
+fn the_last_embedded_face_removed_here_does_not_come_back_on_import() {
+    let has_list = |sidecar: &Path| std::fs::read_to_string(sidecar).unwrap().contains("mwg-rs:Regions");
+    let imported_anew = |src: &Path| {
+        let mut other = Session::new().with_fs();
+        other.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+        let id = only(&other);
+        other.catalog.photo(id).unwrap().meta.regions.len()
+    };
+    let rated = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="2"/></rdf:RDF></x:xmpmeta>"#;
+    for beside in [None, Some(rated)] {
+        let src = temp_dir("faces-embedded-removed");
+        let sidecar = src.join("t.xmp");
+        write_turned_jpeg(&src.join("t.jpg"), Some(STORED_FRAME_REGIONS));
+        if let Some(x) = beside {
+            std::fs::write(&sidecar, x).unwrap();
+        }
+        assert_eq!(imported_anew(&src), 1);
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+        let id = only(&s);
+        let save = |s: &mut Session| s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+        s.execute("photo.removeRegion", &json!({"id": id.0, "index": 0})).unwrap();
+        save(&mut s);
+        assert_eq!(imported_anew(&src), 0, "a sidecar was there: {}", beside.is_some());
+        std::fs::remove_file(&sidecar).unwrap();
+        save(&mut s);
+        assert_eq!(imported_anew(&src), 0, "the sidecar written anew");
+        s.undo_step().unwrap();
+        save(&mut s);
+        assert_eq!(imported_anew(&src), 1, "the removal undone");
+        let _ = std::fs::remove_dir_all(&src);
+    }
+
+    let (mut s, id, sidecar) = photo_written_automatically("faces-never");
+    s.execute("library.xmpPreferences", &json!({"autoWrite": false})).unwrap();
+    let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+    let rect = lightcraft_meta::Rect { x0: 0.5, y0: 0.1, x1: 0.7, y1: 0.3 };
+    meta.regions = vec![lightcraft_meta::Region { rect, kind: lightcraft_meta::RegionKind::Face, name: Some("Bob".into()), description: None }];
+    s.commit("Face", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    s.undo_step().unwrap();
+    for rating in [3, 4] {
+        s.execute("photo.rate", &json!({"ids": [id.0], "rating": rating})).unwrap();
+        s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+        assert!(!has_list(&sidecar), "never had regions");
+    }
+    let _ = std::fs::remove_dir_all(sidecar.parent().unwrap());
+}
+
+/// wanikhawar on #4973: faces without names, moved clear of where the file has them, keep what another application
+/// wrote in their entries, each its own: through more moves, one onto the place another left, undo, redo and a restart,
+/// and after a new import. One removed takes its own away.
+#[test]
+fn an_unnamed_face_moved_here_keeps_the_fields_another_application_gave_it() {
+    let (mut s, id, sidecar) = photo_written_automatically("faces-moved-fields");
+    s.execute("library.xmpPreferences", &json!({"autoWrite": false})).unwrap();
+    let face = |face_id: &str, x: f64| {
+        format!(
+            r#"<rdf:li><rdf:Description mwg-rs:Type="Face"><mwg-rs:Area stArea:x="{x}" stArea:y="0.1" stArea:w="0.1" stArea:h="0.1" stArea:unit="normalized"/><mwg-rs:Extensions rdf:parseType="Resource"><o:id>{face_id}</o:id></mwg-rs:Extensions></rdf:Description></rdf:li>"#
+        )
+    };
+    let file = format!(
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:mwg-rs="http://www.metadataworkinggroup.com/schemas/regions/" xmlns:stArea="http://ns.adobe.com/xmp/sType/Area#" xmlns:o="urn:other"><mwg-rs:Regions rdf:parseType="Resource"><mwg-rs:RegionList><rdf:Bag>{}{}</rdf:Bag></mwg-rs:RegionList></mwg-rs:Regions></rdf:Description></rdf:RDF></x:xmpmeta>"#,
+        face("one", 0.2),
+        face("two", 0.5)
+    );
+    std::fs::write(&sidecar, &file).unwrap();
+    s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    let to = |s: &mut Session, index: usize, x: f64, y: f64| {
+        let rect = json!({"x0": x - 0.05, "y0": y - 0.05, "x1": x + 0.05, "y1": y + 0.05});
+        s.execute("photo.setRegion", &json!({"id": id.0, "index": index, "rect": rect})).unwrap();
+    };
+    // the id in each entry, with the box's centre in hundredths
+    let ids = || -> Vec<(String, i64, i64)> {
+        let x = std::fs::read_to_string(&sidecar).unwrap();
+        let doc = roxmltree::Document::parse(&x).unwrap();
+        let entries = doc.descendants().filter(|n| n.tag_name().name() == "li" && n.descendants().any(|n| n.tag_name().name() == "Area"));
+        let mut ids: Vec<_> = entries
+            .map(|li| {
+                let text = |name: &str| li.descendants().find(|n| n.tag_name().name() == name).and_then(|n| n.text()).unwrap_or_default();
+                let at = |name: &str| (text(name).parse::<f64>().unwrap() * 100.0).round() as i64;
+                (text("id").to_string(), at("x"), at("y"))
+            })
+            .collect();
+        ids.sort();
+        ids
+    };
+    let save = |s: &mut Session| s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    let (one, two) = (|x, y| ("one".to_string(), x, y), |x, y| ("two".to_string(), x, y));
+
+    to(&mut s, 0, 0.2, 0.8);
+    save(&mut s);
+    assert_eq!(ids(), [one(20, 80), two(50, 10)], "moved once");
+    // away and further, and the other onto the place it left
+    to(&mut s, 0, 0.8, 0.8);
+    to(&mut s, 0, 0.8, 0.5);
+    to(&mut s, 1, 0.2, 0.8);
+    s.undo_step().unwrap();
+    s.redo_step().unwrap();
+    let ops = std::mem::take(&mut s.pending_log);
+    let mut opened = Session::new().with_fs();
+    for op in ops {
+        opened.catalog.apply(op).unwrap();
+    }
+    let unsaved = std::fs::read(&sidecar).unwrap();
+    save(&mut opened);
+    assert_eq!(ids(), [one(80, 50), two(20, 80)], "after a restart");
+    std::fs::write(&sidecar, unsaved).unwrap();
+    save(&mut s);
+    assert_eq!(ids(), [one(80, 50), two(20, 80)], "moved again, one where the other was");
+
+    let mut other = Session::new().with_fs();
+    other.execute("library.import", &json!({"paths": [sidecar.parent().unwrap().to_string_lossy()]})).unwrap();
+    let there = only(&other);
+    other.execute("photo.rate", &json!({"ids": [there.0], "rating": 3})).unwrap();
+    other.execute("photo.saveMetadataToFile", &json!({"ids": [there.0]})).unwrap();
+    assert_eq!(ids(), [one(80, 50), two(20, 80)], "imported and saved");
+
+    // moved and then removed: it goes from the file with its fields, and the other keeps its own
+    to(&mut s, 0, 0.5, 0.2);
+    s.execute("photo.removeRegion", &json!({"id": id.0, "index": 0})).unwrap();
+    save(&mut s);
+    assert_eq!(ids(), [two(20, 80)], "removed");
+    let _ = std::fs::remove_dir_all(sidecar.parent().unwrap());
+}
+
 /// A photo in a new library with automatic writing on, and where its sidecar goes.
 fn photo_written_automatically(name: &str) -> (Session, PhotoId, std::path::PathBuf) {
     let src = temp_dir(name);

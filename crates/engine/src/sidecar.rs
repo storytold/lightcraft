@@ -1140,8 +1140,13 @@ pub fn sidecar_packet_with(
 /// The regions a sidecar carries: every region of the photo except the unnamed faces LightCraft's own detector
 /// found (its bookkeeping, marked `Detected by …`), which are not worth a file write until someone names them.
 fn file_regions(p: &Photo) -> Vec<&lightcraft_meta::Region> {
-    let named = |r: &lightcraft_meta::Region| r.name.as_deref().is_some_and(|n| !n.trim().is_empty());
-    p.meta.regions.iter().filter(|r| (named(r) || !is_detected(r)) && writable_rect(r.rect).is_some()).collect()
+    p.meta.regions.iter().filter(|r| is_written(r)).collect()
+}
+
+/// Whether a sidecar carries `r` ([`file_regions`]).
+fn is_written(r: &lightcraft_meta::Region) -> bool {
+    let named = r.name.as_deref().is_some_and(|n| !n.trim().is_empty());
+    (named || !is_detected(r)) && writable_rect(r.rect).is_some()
 }
 
 /// One of the detector's boxes (`Detected by …`; see [`crate::cmd::face_detect::MARK`]).
@@ -1227,8 +1232,15 @@ fn name_key(r: &lightcraft_meta::Region) -> Option<String> {
 /// For each region of `file`, the one of `known` that is the same face (or pet…): of its kind and on the same place
 /// ([`SAME_PLACE`]), else, among those left over, of its kind and with its name (a box moved). Each is used once.
 fn paired(file: &[lightcraft_meta::Region], known: &[lightcraft_meta::Region]) -> Vec<Option<usize>> {
+    paired_beyond(vec![None; file.len()], file, known)
+}
+
+/// [`paired`], with the pairs in `pairs` (one for each region of `file`) known already.
+fn paired_beyond(mut pairs: Vec<Option<usize>>, file: &[lightcraft_meta::Region], known: &[lightcraft_meta::Region]) -> Vec<Option<usize>> {
     let mut free = vec![true; known.len()];
-    let mut pairs = vec![None; file.len()];
+    for pair in &mut pairs {
+        *pair = pair.filter(|j| free.get_mut(*j).is_some_and(std::mem::take));
+    }
     for by_place in [true, false] {
         for (f, pair) in file.iter().zip(&mut pairs).filter(|(_, pair)| pair.is_none()) {
             let candidates = known.iter().enumerate().filter(|(j, k)| k.kind == f.kind && free.get(*j) == Some(&true));
@@ -1258,22 +1270,32 @@ fn paired(file: &[lightcraft_meta::Region], known: &[lightcraft_meta::Region]) -
 ///   ([`lightcraft_catalog::Meta::regions_in_sidecar`]) and it wasn't edited here since;
 /// - one that differs is the file's when it wasn't edited here, and the photo's when it was. A name is never given up
 ///   for a missing one, except one that was cleared here.
-fn regions_to_write(p: &Photo, file: &[lightcraft_meta::Region]) -> Vec<lightcraft_meta::Region> {
+///
+/// A region moved here is the file's still, wherever it went ([`lightcraft_catalog::Meta::regions_moved`]). Each is
+/// returned with the index of the one in `file` it is, `None` for one the file doesn't have.
+fn regions_to_write(p: &Photo, file: &[lightcraft_meta::Region]) -> Vec<(lightcraft_meta::Region, Option<usize>)> {
     let own: Vec<lightcraft_meta::Region> = file_regions(p).into_iter().cloned().collect();
     let before = p.meta.regions_before_edit.as_deref();
-    let edited = |r: &lightcraft_meta::Region| before.is_some_and(|b| !b.contains(r));
+    // (one moved onto the place another left can be equal to that one as it was)
+    let moved_to = |r: &lightcraft_meta::Region| p.meta.regions_moved.iter().any(|(_, to)| *to == r.rect);
+    let edited = |r: &lightcraft_meta::Region| before.is_some_and(|b| !b.contains(r)) || moved_to(r);
     let was = paired(file, before.unwrap_or_default());
-    let now = paired(file, &own);
-    let mut out = own.clone();
+    let was: Vec<_> = was.into_iter().map(|j| j.and_then(|j| before.and_then(|b| b.get(j)))).collect();
+    let moved = |was: &lightcraft_meta::Region| {
+        let (_, to) = p.meta.regions_moved.iter().find(|(from, _)| *from == was.rect)?;
+        own.iter().position(|r| r.rect == *to && r.kind == was.kind)
+    };
+    let now = paired_beyond(was.iter().map(|w| w.and_then(moved)).collect(), file, &own);
+    let mut out: Vec<_> = own.iter().map(|r| (r.clone(), None)).collect();
     let mut added = Vec::new();
-    for ((f, now), was) in file.iter().zip(&now).zip(was) {
-        let was = was.and_then(|j| before.and_then(|b| b.get(j)));
-        let Some((ours, slot)) = now.and_then(|j| own.get(j).zip(out.get_mut(j))) else {
+    for (i, ((f, now), was)) in file.iter().zip(&now).zip(was).enumerate() {
+        let Some((ours, (slot, in_file))) = now.and_then(|j| own.get(j).zip(out.get_mut(j))) else {
             if was.is_none() {
-                added.push(f.clone());
+                added.push((f.clone(), Some(i)));
             }
             continue;
         };
+        *in_file = Some(i);
         if edited(ours) {
             if name_key(ours).is_none() && was.is_none_or(|w| name_key(w).is_none()) {
                 slot.name.clone_from(&f.name);
@@ -1304,6 +1326,28 @@ struct InFile {
     others: Option<Vec<String>>,
     /// The names in its `Iptc4xmpExt:PersonInImage`.
     people: Vec<String>,
+}
+
+/// The regions a photo has moved since [`lightcraft_catalog::Meta::regions_before_edit`] (`before`), once an op made it
+/// `now`: those it `was` keeping, and the one the op moved ([`lightcraft_catalog::Meta::regions_moved`]).
+fn moved_regions(was: &Photo, now: &Photo, before: Option<&[lightcraft_meta::Region]>) -> Vec<(lightcraft_meta::Rect, lightcraft_meta::Rect)> {
+    let mut moves = was.meta.regions_moved.clone();
+    let (a, b) = (&was.meta.regions, &now.meta.regions);
+    let mut changed = a.iter().zip(b).filter(|(a, b)| a != b);
+    // one region of the list with another box, the others as they were: a move, or its undo or redo
+    if a.len() == b.len()
+        && let (Some((from, to)), None) = (changed.next(), changed.next())
+        && from.kind == to.kind
+        && from.rect != to.rect
+    {
+        if let Some((_, at)) = moves.iter_mut().find(|(_, at)| *at == from.rect) {
+            *at = to.rect;
+        } else if before.is_some_and(|b| b.iter().any(|r| r.rect == from.rect)) && !moves.iter().any(|(old, _)| *old == from.rect) {
+            moves.push((from.rect, to.rect));
+        }
+        moves.retain(|(old, at)| old != at);
+    }
+    moves
 }
 
 /// Whether `a` and `b` are the same regions as a sidecar carries them (its boxes have six decimals), in any order.
@@ -1469,6 +1513,10 @@ fn into_description(packet: String, xml: &str) -> String {
     }
 }
 
+/// A region list that says the photo has none: a missing one says nothing, and a reader keeps the regions it knows.
+const NO_REGIONS: &str =
+    "   <mwg-rs:Regions rdf:parseType=\"Resource\">\n    <mwg-rs:RegionList>\n     <rdf:Bag/>\n    </mwg-rs:RegionList>\n   </mwg-rs:Regions>\n";
+
 const PEOPLE_OPEN: &str = "   <Iptc4xmpExt:PersonInImage>\n";
 const PEOPLE_CLOSE: &str = "   </Iptc4xmpExt:PersonInImage>\n";
 
@@ -1495,8 +1543,9 @@ fn people_block(names: &[String]) -> String {
 ///   here (the save has put those another application added in the packet: [`regions_to_write`]), and an empty list says so: a missing list says
 ///   nothing to a reader, so another library that read them would keep them. The detector's unnamed boxes are never
 ///   written, so a photo left with only those counts as cleared too; reading the file back keeps them ([`merge_into`]).
-///   A file with no list keeps none, one with an empty list keeps it, and one with a list LightCraft reads nothing
-///   from keeps it as it is ([`OWNED_IF_STATED`]). Entries of the file's list that LightCraft can't read (boxes in
+///   A file with no list keeps none, unless the packet says the photo's were removed ([`Session::save_sidecar`]); one
+///   with an empty list keeps it, and one with a list LightCraft reads nothing from keeps it as it is
+///   ([`OWNED_IF_STATED`]). Entries of the file's list that LightCraft can't read (boxes in
 ///   pixels with no size, say) are kept whenever the list is written ([`unreadable_regions`]); if they can't be singled
 ///   out, the file's list is left as it is.
 ///
@@ -2698,24 +2747,34 @@ impl Session {
         };
         let in_file = old.as_deref().and_then(|b| std::str::from_utf8(b).ok()).and_then(|t| self.regions_in(t, p, original));
         // what the photo has to say of its regions: any it has, or that it has none any more
-        let to_say = !file_regions(p).is_empty() || p.meta.regions_before_edit.is_some();
+        let none_left = file_regions(p).is_empty();
+        let to_say = !none_left || p.meta.regions_before_edit.is_some();
+        // regions it had, from the photo's own file (which a save leaves as it is) or a sidecar that is gone, removed here
+        let cleared = none_left && (p.meta.regions_in_sidecar || p.meta.regions_before_edit.as_ref().is_some_and(|b| !b.is_empty()));
+        let listed = !none_left || cleared || in_file.is_some();
         let mut list_unreadable = false;
         let (fresh, settled) = match in_file {
             Some(InFile { regions, others, people }) => {
                 let mut q = (**p).clone();
-                q.meta.regions = regions_to_write(p, &regions);
+                let to_write = regions_to_write(p, &regions);
+                q.meta.regions = to_write.iter().map(|(r, _)| r.clone()).collect();
                 // the file says it all already: its list stays as it is, with whatever else its entries hold
                 if same_regions(&q.meta.regions, &regions) && face_names(&q).iter().all(|n| people.contains(n)) {
                     (Fresh { packet: packet_without_regions(p, &self.catalog), upright: None, keep_faces: true, others: Vec::new() }, true)
                 } else if let Some(others) = others {
-                    let written: Vec<lightcraft_meta::Region> = file_regions(&q).into_iter().cloned().collect();
-                    let others = paired(&written, &regions).into_iter().map(|j| j.and_then(|j| others.get(j)).cloned().unwrap_or_default()).collect();
+                    let written = to_write.iter().filter(|(r, _)| is_written(r));
+                    let others = written.map(|(_, i)| i.and_then(|i| others.get(i)).cloned().unwrap_or_default()).collect();
                     (Fresh { others, ..packets_for_save(&q, &self.catalog, original) }, false)
                 } else {
                     // what else its entries hold would be lost: the list stays
                     list_unreadable = true;
                     (Fresh { packet: packet_without_regions(p, &self.catalog), upright: None, keep_faces: true, others: Vec::new() }, false)
                 }
+            }
+            // no list there to clear, so the packet has to say that the photo has none
+            None if cleared => {
+                let fresh = packets_for_save(p, &self.catalog, original);
+                (Fresh { packet: into_description(fresh.packet, NO_REGIONS), ..fresh }, false)
             }
             None => (packets_for_save(p, &self.catalog, original), !to_say),
         };
@@ -2730,7 +2789,7 @@ impl Session {
             write_atomic(&path, data.as_bytes()).map_err(err)?;
         }
         if in_sidecar {
-            self.note_regions_in_sidecar(&[id]);
+            self.note_regions_settled(&[id], listed);
         }
         self.note_sidecar_write(&path, data.as_bytes());
         // our develop settings now stand beside the reference: from here on they say which profile it stood beside
@@ -2767,18 +2826,21 @@ impl Session {
                 kept => kept.clone(),
             };
             let regions_in_sidecar = was.meta.regions_in_sidecar;
-            if now.meta.regions_before_edit != before || now.meta.regions_in_sidecar != regions_in_sidecar {
-                let meta = lightcraft_catalog::Meta { regions_before_edit: before, regions_in_sidecar, ..now.meta.clone() };
+            let regions_moved = moved_regions(&was, now, before.as_deref());
+            let meta = lightcraft_catalog::Meta { regions_before_edit: before, regions_in_sidecar, regions_moved, ..now.meta.clone() };
+            if now.meta != meta {
                 ops.push(Op::SetMeta { id: was.id, meta: Box::new(meta) });
             }
         }
         self.apply_region_bookkeeping(ops);
     }
 
-    /// The sidecars of `ids` have the photos' regions: written, or just read. None was edited here since.
-    fn note_regions_in_sidecar(&mut self, ids: &[PhotoId]) {
+    /// The sidecars of `ids` say what the photos' regions are: written, or just read. None was edited here since.
+    /// `listed`: they have a region list (a photo that never had regions gets none).
+    fn note_regions_settled(&mut self, ids: &[PhotoId], listed: bool) {
         let ops = ids.iter().filter_map(|id| self.catalog.photo(*id)).filter_map(|p| {
-            let meta = lightcraft_catalog::Meta { regions_before_edit: None, regions_in_sidecar: true, ..p.meta.clone() };
+            let meta =
+                lightcraft_catalog::Meta { regions_before_edit: None, regions_in_sidecar: listed, regions_moved: Vec::new(), ..p.meta.clone() };
             (meta != p.meta).then(|| Op::SetMeta { id: p.id, meta: Box::new(meta) })
         });
         self.apply_region_bookkeeping(ops.collect());
@@ -2809,7 +2871,7 @@ impl Session {
         let mut read = Vec::new();
         ops.iter().for_each(|op| regions_read(op, &mut read));
         self.commit_keeping_wb(label, Op::Batch { ops })?;
-        self.note_regions_in_sidecar(&read);
+        self.note_regions_settled(&read, true);
         Ok(())
     }
 
@@ -2909,6 +2971,7 @@ impl Session {
         if sc.regions.is_some() {
             q.meta.regions_before_edit = None;
             q.meta.regions_in_sidecar = true;
+            q.meta.regions_moved.clear();
         }
         let mut ops = vec![
             Op::SetRating { id, rating: q.rating },

@@ -60,6 +60,7 @@ pub(super) fn meta_of(m: &lightcraft_meta::Metadata) -> (Meta, Option<String>) {
         file_orientation: None,
         regions_before_edit: None,
         regions_in_sidecar: false,
+        regions_moved: Vec::new(),
         // The probe already parsed the MakerNote; Info must not reopen the file.
         fuji_recipe: m.fuji_recipe.clone(),
         fuji_recipe_known: true,

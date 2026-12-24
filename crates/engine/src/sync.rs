@@ -376,6 +376,7 @@ fn same_for_sync(a: &Arc<Photo>, b: &Arc<Photo>) -> bool {
         // (bookkeeping a save clears)
         meta.regions_before_edit = None;
         meta.regions_in_sidecar = false;
+        meta.regions_moved.clear();
         meta
     };
     (&a.source, a.deleted, a.local, a.copy_of, &a.content_hash, a.file_size, a.rating, a.flag, a.label, &a.captured, &a.edited, &a.develop)
