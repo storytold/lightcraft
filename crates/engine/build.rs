@@ -141,6 +141,9 @@ const REPORTED_DOC: &str =
 const NA_DOC: &str = "/// `crs:` fields that describe the packet rather than an adjustment (generated from\n/// registry.json).";
 const QUIET_DOC: &str = "/// Names the report leaves out whatever their value: panel switches and names that change\n/// nothing by themselves (generated from registry.json); the value-conditional fields are\n/// reported away from their default and live in the reported list instead.";
 
+#[path = "src/crs/registry_check.rs"]
+mod registry_check;
+
 /// Parse `src/crs/registry.json` and write the `crs::registry` constants to `OUT_DIR`. A bad row
 /// fails the build naming the field and the reason.
 fn generate_registry() -> Result<(), String> {
@@ -161,11 +164,10 @@ fn generate_registry() -> Result<(), String> {
         if !seen.insert(name) {
             return Err(at("duplicate name"));
         }
-        // the reference for "an Adobe field" is the shape every crs: property has: an ASCII
-        // identifier starting with a capital (a second catalog would just duplicate this file)
-        if !name.starts_with(|c: char| c.is_ascii_uppercase()) || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-            return Err(at(&format!("{name:?} is not an Adobe crs field name (an ASCII identifier starting with a capital)")));
-        }
+        // the reference for "an Adobe field" is the independent list of names LightCraft
+        // supports (registry_check.rs, shared with the crate's tests): a well-formed typo in a
+        // row fails here instead of dropping the real field from every generated list (#4488)
+        registry_check::check_name(name).map_err(|e| at(&e))?;
         let note = row.get("note").and_then(|n| n.as_str());
         let decisions = match row.get("decision") {
             Some(serde_json::Value::String(d)) => vec![d.as_str()],

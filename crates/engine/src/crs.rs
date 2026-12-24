@@ -627,6 +627,7 @@ pub fn preset_from_xmp(xmp: &str, fallback_name: &str) -> Option<Preset> {
 
 /// Adobe's `crs:` namespace and our import decision for every field of it.
 pub mod registry;
+pub(crate) mod registry_check;
 
 #[cfg(test)]
 mod tests;
