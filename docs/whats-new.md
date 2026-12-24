@@ -17,6 +17,12 @@
   such a view read "all photos" above a count of only some. Which photos match is unchanged. In languages other
   than English the **Matches:** line and the tooltip still leave out the album and the import date.
 
+### Edits embedded in original JPEGs can be applied on import
+- Settings ▸ Import has a new switch, Apply edits embedded in JPEG files, off by default. With it on, importing a JPEG
+  or using Read Metadata from File applies the develop settings another app saved inside the file, for originals whose
+  pixels don't have those edits yet. Files marked as already having them are left alone
+  (`library.xmpPreferences` `jpegDevelop`, issue #2993).
+
 ### Slideshow export says when it left photos out
 - When a photo can't be prepared for a slideshow export (for example its Denoise model is no longer installed), the
   message at the end now counts it as skipped, as it does for a photo whose file is missing. Before, the export

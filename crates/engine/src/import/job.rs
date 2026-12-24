@@ -60,6 +60,8 @@ pub struct ImportJob {
     pub(super) naming: crate::sidecar::SidecarNaming,
     /// How face regions that don't say how the photo was turned are read ([`crate::sidecar::XmpPrefs::region_frame`]).
     pub(super) region_frame: lightcraft_meta::RegionFrame,
+    /// Whether a JPEG's embedded `crs:` settings are applied ([`crate::sidecar::XmpPrefs::jpeg_develop`]).
+    jpeg_develop: bool,
     /// The `.xmp` names in the folders [`ImportJob::expand`] listed.
     pub(super) listed: ListedFolders,
     now: String,
@@ -884,9 +886,9 @@ fn import_sidecar(
     info: &mut ProbeInfo,
     found_sidecar: Option<std::path::PathBuf>,
     frame: lightcraft_meta::RegionFrame,
+    jpeg_develop: bool,
     skip_sidecar: bool,
 ) -> (Option<crate::sidecar::SidecarData>, bool) {
-    let raw = info.kind == MediaKind::Raw;
     let target = crate::crs::Target::for_file(info.kind, &info.format, info.preview_only.is_some(), &info.meta.camera);
     info.reframe_regions(frame);
     let sidecar = if skip_sidecar {
@@ -896,10 +898,8 @@ fn import_sidecar(
             .xmp
             .as_deref()
             .and_then(|x| crate::sidecar::parse_sidecar_with(x, target, frame).inspect_err(|e| log::warn!("import {path}: embedded XMP: {e}")).ok());
-        // Rendered files already have their embedded adjustments baked into the pixels.
-        if !raw && let Some(sc) = &mut embedded {
-            sc.develop = None;
-            sc.warnings.clear();
+        if let Some(sc) = &mut embedded {
+            sc.drop_rendered_develop(info.kind, &info.format, jpeg_develop);
         }
         let external = found_sidecar
             .and_then(|f| crate::sidecar::read_import_sidecar(&f))
@@ -973,6 +973,7 @@ impl ImportJob {
             cache: std::mem::take(&mut s.import_probes),
             naming: s.xmp.naming,
             region_frame: s.xmp.region_frame,
+            jpeg_develop: s.xmp.jpeg_develop,
             listed: ListedFolders::default(),
             now: (s.clock)(),
             total: Default::default(),
@@ -1334,7 +1335,7 @@ impl ImportJob {
             // the XMP sidecar (or a file's embedded XMP), read before copying: its capture time files
             // and names the copy when the file itself has none (a skipped duplicate needs only that time)
             let skip_sidecar = duplicate_of.is_some() && info.captured.is_some() && !opts.read_duplicates;
-            let (sidecar, has_capture) = import_sidecar(&path, &mut info, found_sidecar, self.region_frame, skip_sidecar);
+            let (sidecar, has_capture) = import_sidecar(&path, &mut info, found_sidecar, self.region_frame, self.jpeg_develop, skip_sidecar);
             if let Some((hash, existing)) = duplicate_of {
                 self.done.fetch_add(1, Relaxed);
                 plan.slots.push(Slot::Item(PreparedItem::Duplicate {
