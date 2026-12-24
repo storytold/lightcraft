@@ -665,3 +665,53 @@ fn a_locked_workspace_takes_no_scope_drag() {
     let_go(&mut h, to);
     assert_eq!(state(&h), before);
 }
+
+/// Both scopes as tabs of one floating window, the Vectorscope in front.
+fn window_of_both() -> Headless {
+    let mut h = edit_panel();
+    done(&mut h, "view.scopePlace", json!({"scope": "vectorscope", "place": "floating", "rect": [200, 150, 340, 280]}));
+    place(&mut h, "waveform", "floating");
+    let tab = craft::behavior::dock::DockPlacement::tab(None);
+    done(&mut h, "ui.dock", json!({"action": Action::move_beside(Panel::Waveform, Panel::Vectorscope, tab)}));
+    done(&mut h, "ui.dock", json!({"action": Action::<Panel>::activate(Panel::Vectorscope)}));
+    h
+}
+
+/// The point on the title row of the floating window that holds `panel`.
+fn title_row(h: &Headless, panel: Panel) -> egui::Pos2 {
+    let sizes = craft::ui::docking::DockSizes::of(&h.view.ctx);
+    let window = floating_rect(h, panel).expect("floating");
+    egui::pos2(window.center().x, window.top() + sizes.top_band + sizes.title_row / 2.0)
+}
+
+#[test]
+fn a_window_of_both_scopes_comes_back_with_the_one_in_front_still_in_front_and_one_toast() {
+    let mut h = window_of_both();
+    assert!(floating_rect(&h, Panel::Waveform) == floating_rect(&h, Panel::Vectorscope), "one window");
+    let from = title_row(&h, Panel::Vectorscope);
+    let to = strip_point(&h);
+    drag_to(&mut h, from, to);
+    let_go(&mut h, to);
+    assert!(!docked(&h, Panel::Vectorscope) && !docked(&h, Panel::Waveform), "{:?}", h.app.ui.docking);
+    assert_eq!(h.app.ui.scopes.front(), Some(Scope::Vectorscope), "the tab that was showing stays in front");
+    let toast = h.app.ui.toast.as_ref().map(|(text, ..)| text.clone()).unwrap_or_default();
+    assert!(toast.contains("Vectorscope") && toast.contains("Waveform"), "one toast for both: {toast}");
+}
+
+#[test]
+fn ctrl_or_cmd_at_the_release_keeps_a_floating_scope_floating_over_the_histogram() {
+    let mut h = edit_panel();
+    done(&mut h, "view.scopePlace", json!({"scope": "waveform", "place": "floating", "rect": [200, 150, 340, 280]}));
+    let from = title_row(&h, Panel::Waveform);
+    let to = strip_point(&h);
+    drag_to(&mut h, from, to);
+    pointer(
+        &mut h,
+        egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::COMMAND },
+    );
+    for _ in 0..3 {
+        h.step();
+    }
+    settled(&mut h);
+    assert!(floating_rect(&h, Panel::Waveform).is_some(), "still a window: {:?}", h.app.ui.docking);
+}

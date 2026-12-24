@@ -694,23 +694,32 @@ impl DockDrag<Panel> for ScopeDrag {
     }
 }
 
-/// The scopes a dock drag of `unit` moves, or `None` when it moves any other panel too.
+/// The scopes a dock drag of `unit` moves, or `None` when it moves any other panel too. The ones showing in their
+/// groups come last, so the one that was in front is also in front once they are back under the histogram (each move
+/// there brings its scope forward). `layout` is the one the dock drew, where the unit was named.
 pub(crate) fn dragged_scopes(layout: &Layout<Panel>, unit: &DragUnit<Panel>) -> Option<Vec<Scope>> {
-    let panels: Vec<Panel> = match unit {
-        DragUnit::Panel(panel) => vec![*panel],
+    let (panels, showing): (Vec<Panel>, Vec<Panel>) = match unit {
+        DragUnit::Panel(panel) => (vec![*panel], Vec::new()),
         DragUnit::Group(lead) => {
             let place = layout.place(lead)?;
             match (layout.group(&place), layout.node_of(&place)) {
-                (Some(group), _) => group.panels.clone(),
-                (None, Some(Node::Tabs { panels, .. })) => panels.clone(),
+                (Some(group), _) => (group.panels.clone(), group.active_panel().copied().into_iter().collect()),
+                (None, Some(Node::Tabs { panels, active, .. })) => (panels.clone(), panels.get(*active).copied().into_iter().collect()),
                 _ => return None,
             }
         }
-        DragUnit::Window(lead) => layout.floating.iter().find(|window| window.contains(lead))?.panels().copied().collect(),
-        DragUnit::Column(lead) => layout.column(&layout.place(lead)?)?.groups.iter().flat_map(|group| group.panels.iter().copied()).collect(),
+        DragUnit::Window(lead) => {
+            let window = layout.floating.iter().find(|window| window.contains(lead))?;
+            (window.panels().copied().collect(), window.groups().iter().filter_map(|group| group.active_panel().copied()).collect())
+        }
+        DragUnit::Column(lead) => {
+            let column = layout.column(&layout.place(lead)?)?;
+            (column.panels().copied().collect(), column.groups.iter().filter_map(|group| group.active_panel().copied()).collect())
+        }
         _ => return None,
     };
-    panels.into_iter().map(Panel::scope).collect::<Option<Vec<_>>>().filter(|scopes| !scopes.is_empty())
+    let (last, first): (Vec<Panel>, Vec<Panel>) = panels.into_iter().partition(|panel| showing.contains(panel));
+    first.into_iter().chain(last).map(Panel::scope).collect::<Option<Vec<_>>>().filter(|scopes| !scopes.is_empty())
 }
 
 /// Where a scope's tab may be let go over the dock area: a dock spot, else a floating window.
@@ -1392,16 +1401,17 @@ fn laid_out(workspace: &Workspace, room: f32, front: Option<Panel>, revealed: Op
 /// Whether `panel` shows in the layout the dock would draw now, including the open flyout and any columns
 /// merged at the last pass's width. Before any pass, the saved layout's answer.
 pub(crate) fn drawn_exposed(app: &crate::LightcraftApp, panel: Panel) -> bool {
-    app.ui.docking.as_ref().is_none_or(|workspace| {
-        let fitted;
-        let workspace = match app.dock_room {
-            Some(room) if !fits_at_minimum(workspace, room) => {
-                fitted = laid_out(workspace, room, app.dock_front, app.dock_revealed).0;
-                &fitted
-            }
-            _ => workspace,
-        };
-        exposed_in(workspace, panel) || (app.dock_flyout == Some(panel) && workspace.layout().opens_in_flyout(&panel))
+    drawn_workspace(app)
+        .is_none_or(|workspace| exposed_in(&workspace, panel) || (app.dock_flyout == Some(panel) && workspace.layout().opens_in_flyout(&panel)))
+}
+
+/// The workspace as the dock draws it: the saved one, or the narrower window's fitted copy with columns merged at the
+/// last pass's width ([`laid_out`]). `None` before there is a workspace.
+pub(crate) fn drawn_workspace(app: &crate::LightcraftApp) -> Option<std::borrow::Cow<'_, Workspace>> {
+    let workspace = app.ui.docking.as_ref()?;
+    Some(match app.dock_room {
+        Some(room) if !fits_at_minimum(workspace, room) => std::borrow::Cow::Owned(laid_out(workspace, room, app.dock_front, app.dock_revealed).0),
+        _ => std::borrow::Cow::Borrowed(workspace),
     })
 }
 

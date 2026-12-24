@@ -8,7 +8,8 @@
 //!
 //! Unless the workspace is locked, a scope's tab can be dragged off the strip to a dock spot or a floating window
 //! ([`crate::docking::ScopeDrag`]), and a scope's dock panel dragged back onto the strip or the histogram
-//! ([`take_panels`]). Both run `view.scopePlace`, and a cancelled drag changes nothing.
+//! ([`take_panels`]; Ctrl or Cmd at the release leaves it to the dock, which floats it). Both run `view.scopePlace`,
+//! and a cancelled drag changes nothing.
 //!
 //! Every scope measures one small render of the photo ([`Slot::Scopes`], kept as
 //! [`crate::render::ScopeFrame`]) in the colour space the user chose ([`crate::state::UiState::scope_space`],
@@ -310,17 +311,21 @@ pub(super) fn move_scope(app: &mut LightcraftApp, ui: &egui::Ui, scope: Scope, p
 /// Run `view.scopePlace` with `params`, which move `scope`, and say where it ended up. Keyboard focus follows it to its
 /// dock panel.
 pub(crate) fn run_place(app: &mut LightcraftApp, ctx: &egui::Context, scope: Scope, params: serde_json::Value) {
-    match app.run("view.scopePlace", params) {
-        Ok(result) => {
-            let place = result["place"].as_str().and_then(ScopePlace::parse).unwrap_or(ScopePlace::Histogram);
-            app.toast(ctx, moved_message(scope, place));
-            if place != ScopePlace::Histogram {
-                app.dock_focus = Some(Panel::of_scope(scope));
-                ctx.request_repaint();
-            }
-        }
+    match place_scope(app, ctx, scope, params) {
+        Ok(place) => app.toast(ctx, moved_message(scope, place)),
         Err(error) => app.toast(ctx, error),
     }
+}
+
+/// Run `view.scopePlace` with `params`, which move `scope`, without saying so: the place it ended up in.
+fn place_scope(app: &mut LightcraftApp, ctx: &egui::Context, scope: Scope, params: serde_json::Value) -> Result<ScopePlace, String> {
+    let result = app.run("view.scopePlace", params)?;
+    let place = result["place"].as_str().and_then(ScopePlace::parse).unwrap_or(ScopePlace::Histogram);
+    if place != ScopePlace::Histogram {
+        app.dock_focus = Some(Panel::of_scope(scope));
+        ctx.request_repaint();
+    }
+    Ok(place)
 }
 
 /// The strip and the histogram over it, as the place a scope's dock panel is dropped to come back.
@@ -370,14 +375,38 @@ pub(crate) fn take_panels(app: &mut LightcraftApp, ui: &egui::Ui, rect: Rect) {
     }
     let area = rect.intersect(ui.clip_rect());
     app.scope_strip = Some(area);
-    let Some(workspace) = app.ui.docking.as_ref().filter(|workspace| !workspace.locked) else { return };
-    let target = StripTarget { layout: workspace.layout(), area };
-    let zone = DropZone::new(ui.layer_id(), area);
-    let owner = egui::Id::unique("lc-scope-strip-drop");
-    let dropped =
-        drag::zone_target::<GroupDrag<Panel>, _>(ui, owner, zone, &target).or_else(|| drag::zone_target::<PanelDrag, _>(ui, owner, zone, &target));
+    // Ctrl or Cmd at the release means "do not dock": the dock's own target takes it, as it did before this one
+    if drag::drop_modifiers(ui.ctx()).cmd {
+        return;
+    }
+    if app.ui.docking.as_ref().is_none_or(|workspace| workspace.locked) {
+        return;
+    }
+    // the unit is named in the layout the dock drew, where a narrow window merges columns the saved one keeps apart
+    let dropped = {
+        let Some(drawn) = crate::docking::drawn_workspace(app) else { return };
+        let target = StripTarget { layout: drawn.layout(), area };
+        let zone = DropZone::new(ui.layer_id(), area);
+        let owner = egui::Id::unique("lc-scope-strip-drop");
+        drag::zone_target::<GroupDrag<Panel>, _>(ui, owner, zone, &target).or_else(|| drag::zone_target::<PanelDrag, _>(ui, owner, zone, &target))
+    };
+    let mut back = Vec::new();
+    let mut failed = None;
     for scope in dropped.into_iter().flatten() {
-        run_place(app, ui.ctx(), scope, serde_json::json!({"scope": scope, "place": ScopePlace::Histogram.name()}));
+        match place_scope(app, ui.ctx(), scope, serde_json::json!({"scope": scope, "place": ScopePlace::Histogram.name()})) {
+            Ok(_) => back.push(scope),
+            Err(error) => {
+                failed = Some(error);
+                break;
+            }
+        }
+    }
+    // one drop, one toast: the app keeps a single slot, so one per scope would leave only the last
+    match (failed, back.as_slice()) {
+        (Some(error), _) => app.toast(ui.ctx(), error),
+        (None, [scope]) => app.toast(ui.ctx(), moved_message(*scope, ScopePlace::Histogram)),
+        (None, [_, _, ..]) => app.toast(ui.ctx(), crate::i18n::tr("Vectorscope and Waveform back under the histogram")),
+        (None, []) => {}
     }
 }
 
