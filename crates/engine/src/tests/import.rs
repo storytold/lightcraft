@@ -2203,6 +2203,28 @@ fn auto_import_keeps_the_chosen_layout_inside_originals() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// An arrival that already is where a custom layout would file it, through a link out of Originals.
+#[cfg(unix)]
+#[test]
+fn auto_import_refuses_an_arrival_in_place_through_a_link_out_of_originals() {
+    let root = temp_dir("auto-layout-in-place");
+    let (lib, other) = (root.join("Library"), root.join("Other"));
+    let watch = other.join("2026");
+    write_png(&watch.join("arrival.png"), 3);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.autoImport", &json!({"folder":watch, "copy":true, "organize":"Trips/{date:%Y}"})).unwrap();
+    std::fs::create_dir_all(lib.join("Originals")).unwrap();
+    std::os::unix::fs::symlink(&other, lib.join("Originals/Trips")).unwrap();
+    s.execute("library.autoImportScan", &json!({})).unwrap();
+    let report = s.execute("library.autoImportScan", &json!({})).unwrap();
+    assert_eq!(ids(&report, "imported"), 0, "{report}");
+    assert_eq!(ids(&report, "failed"), 1, "{report}");
+    assert!(watch.join("arrival.png").is_file());
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
 #[test]
 fn auto_import_folders_keep_the_layout_and_separate_files_without_a_capture_date() {
     let root = temp_dir("auto-layout");

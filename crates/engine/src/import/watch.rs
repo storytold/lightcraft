@@ -132,7 +132,7 @@ pub(super) fn copy(
             && independent(file)
             && (file.parent().is_some_and(|parent| numeric_folders(root, parent))
                 || root.canonicalize().is_ok_and(|base| file.canonicalize().is_ok_and(|p| p.starts_with(base))))
-            && crate::import_move::compare_key(current) != crate::import_move::compare_key(file)
+            && !crate::import_move::same_file(current, file)
         {
             let expect = probe_hash.and_then(lightcraft_preview::Hash128::parse);
             let error = |e| format!("Cannot verify the previous Auto Import copy {}: {e}", file.display());
@@ -150,12 +150,13 @@ pub(super) fn copy(
             // let copy_into choose a free name for this arrival.
         }
     }
-    // (only now: an earlier placement comes before an arrival that is already in its own place)
-    if Path::new(source).file_name().is_some_and(|name| crate::import_move::is_at(Path::new(source), dir, name)) {
-        return Ok(source.to_string());
-    }
     if !calendar || !numeric_folders(root, dir) {
         crate::import_move::prepare_directory(root, dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    // (only now: an earlier placement comes before an arrival that is already in its own place, and a
+    // custom folder that is a link out of the root is refused for that arrival too)
+    if Path::new(source).file_name().is_some_and(|name| crate::import_move::is_at(Path::new(source), dir, name)) {
+        return Ok(source.to_string());
     }
     super::files::copy_into(dir, source, None, probe_hash).map(|(path, _)| path)
 }

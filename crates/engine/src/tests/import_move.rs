@@ -470,6 +470,61 @@ fn a_move_leaves_a_library_photos_file_named_by_another_spelling() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// A library photo can be a symbolic link with another name than the file it points to.
+#[cfg(unix)]
+#[test]
+fn a_move_leaves_the_target_of_a_library_photos_link() {
+    let base = temp_dir("link-target");
+    let dest = base.join("out");
+    let real = dest.join("inbox").join("real.png");
+    write_png(&real, 1);
+    let alias = dest.join("alias.png");
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+    let mut s = session();
+    s.execute("library.import", &json!({"paths": [alias.to_string_lossy()]})).unwrap();
+    write_png(&real, 5);
+    let r = import_move(&mut s, &[&real], &dest, json!({"organize": "flat"}));
+    assert_eq!(len(&r, "moved"), 0, "{r}");
+    assert!(r["kept"][0]["reason"].as_str().unwrap().contains("library photo"), "{r}");
+    assert!(real.is_file());
+    assert!(photo_paths(&s).contains(&alias.to_string_lossy().to_string()));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A file an earlier batch of the job added or moved there is the library's: a later batch doesn't
+/// move it, also when it is named by another spelling.
+#[test]
+fn a_move_leaves_a_file_an_earlier_batch_stored() {
+    use crate::import::{ImportJob, ImportMode, ImportOptions, Organize, commit_prepared};
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    for (tag, first) in [("batch-added", "out/Shot-1.png"), ("batch-moved", "card/x.png")] {
+        let base = temp_dir(tag);
+        let dest = base.join("out");
+        std::fs::create_dir_all(dest.join("sub")).unwrap();
+        let first = base.join(first);
+        write_png(&first, 1);
+        let mut s = session();
+        let opts = ImportOptions {
+            mode: ImportMode::Move,
+            destination: Some(dest.to_string_lossy().to_string()),
+            organize: Organize::Flat,
+            rename: Some("Shot-{seq}".into()),
+            ..Default::default()
+        };
+        let mut job = ImportJob::new(&mut s, opts).unwrap();
+        let prepared = job.prepare(&[first.to_string_lossy().to_string()], &cancel);
+        commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
+        let stored = dest.join("Shot-1.png");
+        write_png(&stored, 5);
+        let alias = dest.join("sub").join("..").join("Shot-1.png");
+        let prepared = job.prepare(&[alias.to_string_lossy().to_string()], &cancel);
+        let r = serde_json::to_value(commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap()).unwrap();
+        assert_eq!(len(&r, "moved"), 0, "{tag}: {r}");
+        assert!(stored.is_file(), "{tag}: {r}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
 /// A stem-named sidecar shared with a photo that isn't moved is copied along but stays beside
 /// that photo.
 #[test]

@@ -45,8 +45,12 @@ pub struct ImportJob {
     stem_rivals: Option<crate::sidecar::StemRivals>,
     /// path → (photo, a Local browse record?)
     pub(super) by_path: HashMap<String, (PhotoId, bool, Option<String>)>,
-    /// lower-cased file name → the library's paths of that name, for a Move ([`ImportJob::library_uses`])
+    /// lower-cased file name → the library's paths and those this import stored of that name, for a Move
+    /// ([`ImportJob::library_uses`])
     by_name: HashMap<String, Vec<String>>,
+    /// Where the library's symbolic links lead, as [`crate::import_move::compare_key`] gives it. Made by
+    /// [`ImportJob::index_links`] when first needed.
+    links: Option<std::collections::HashSet<PathBuf>>,
     /// path → the recorded size and format of a browsed (Local) file
     local_files: HashMap<String, (u64, String)>,
     /// content hash → the photo that has it (`None`: a file earlier in this import)
@@ -960,6 +964,7 @@ impl ImportJob {
             stem_rivals: None,
             by_path: HashMap::new(),
             by_name: HashMap::new(),
+            links: None,
             local_files: HashMap::new(),
             by_hash: HashMap::new(),
             restore_sources: HashMap::new(),
@@ -1178,11 +1183,55 @@ impl ImportJob {
         !self.copy_root.iter().chain(&self.lib_dir).any(|dir| crate::import_move::inside(Path::new(path), dir))
     }
 
+    /// Find where the library's symbolic links lead, once, for a Move of files it could be using: a link can
+    /// have another name than its target.
+    fn index_links(&mut self, files: &[String], cancel: &std::sync::atomic::AtomicBool) {
+        if self.mode != ImportMode::Move || self.links.is_some() || files.iter().all(|f| self.can_transfer(f)) {
+            return;
+        }
+        // (each folder is listed once, rather than a stat per photo: a network share is slow)
+        let folders: std::collections::HashSet<&Path> = self.by_name.values().flatten().filter_map(|p| Path::new(p).parent()).collect();
+        let mut links = std::collections::HashSet::new();
+        for folder in folders {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            let Ok(entries) = std::fs::read_dir(folder) else { continue };
+            for entry in entries.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_symlink())) {
+                let path = entry.path();
+                let named = name_key(&path.to_string_lossy()).and_then(|name| self.by_name.get(&name));
+                if named.is_some_and(|paths| paths.iter().any(|p| Path::new(p).parent() == Some(folder))) {
+                    links.insert(crate::import_move::compare_key(&path));
+                }
+            }
+        }
+        self.links = Some(links);
+    }
+
+    /// A file this import stored is the library's from now on, for [`ImportJob::library_uses`].
+    fn note_stored(&mut self, stored: &str) {
+        if self.mode != ImportMode::Move {
+            return;
+        }
+        if let Some(name) = name_key(stored) {
+            self.by_name.entry(name).or_default().push(stored.to_owned());
+        }
+        if let Some(links) = &mut self.links
+            && crate::import_move::is_symlink(Path::new(stored))
+        {
+            links.insert(crate::import_move::compare_key(Path::new(stored)));
+        }
+    }
+
     /// Whether a library photo names this file, by any spelling: moving it would break that photo.
     fn library_uses(&self, path: &str) -> bool {
-        let Some(paths) = name_key(path).and_then(|name| self.by_name.get(&name)) else { return false };
+        let named = name_key(path).and_then(|name| self.by_name.get(&name));
+        let links = self.links.as_ref().filter(|links| !links.is_empty());
+        if named.is_none() && links.is_none() {
+            return false;
+        }
         let key = crate::import_move::compare_key(Path::new(path));
-        paths.iter().any(|p| crate::import_move::compare_key(Path::new(p)) == key)
+        named.into_iter().flatten().any(|p| crate::import_move::compare_key(Path::new(p)) == key) || links.is_some_and(|links| links.contains(&key))
     }
 
     /// Why a file a Copy or Move would file as `dir`/`name` is added where it is instead.
@@ -1256,6 +1305,7 @@ impl ImportJob {
         let probed: Vec<Result<ProbeInfo, String>> =
             cached.into_iter().map(|c| c.map(Ok).unwrap_or_else(|| fresh.next().unwrap_or_else(|| Err("not probed".into())))).collect();
         crate::memory::release();
+        self.index_links(&todo, cancel);
         // Who owns the shared stem sidecar (`IMG_0001.xmp`) among the library's files and the ones
         // arriving with this import: a JPEG or a TIFF arriving beside its raw reads its own sidecar
         // and never the raw's packet (issue #1905), in this batch or a later one.
@@ -1684,6 +1734,7 @@ impl ImportJob {
                 for h in r.info.content_hash.iter().chain(&r.input_hash) {
                     self.by_hash.entry(h.clone()).or_insert(None);
                 }
+                self.note_stored(&r.stored);
             }
             out.items.push(item);
         }
