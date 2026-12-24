@@ -4,10 +4,13 @@ use super::{
     overlay_shown, pos2, register, vec2,
 };
 use crate::panels::masking::controls::Hit;
+use crate::state::RegionTarget;
+use craft::theme::TypeRole;
+use lightcraft_catalog::PhotoId;
 
 /// What the user did to a face box this frame.
 pub(super) enum RegionEdit {
-    /// The × was clicked.
+    /// The × was clicked or the focused box was deleted.
     Remove(usize),
     /// A handle drag ended: the region's new box (normalized, upright frame).
     Resize(usize, lightcraft_geom::Rect),
@@ -16,6 +19,9 @@ pub(super) enum RegionEdit {
     /// The name box's offer to set up face recognition was pressed.
     SetUp,
 }
+
+/// The side of a handle's square as drawn (its keyline outside it); the area that grabs it is wider.
+const HANDLE_SQUARE: f32 = 7.0;
 
 /// Handles of a box: (x, y) as fractions of its width and height, and the cursor they show.
 const REGION_HANDLES: [(f32, f32, egui::CursorIcon); 8] = [
@@ -29,13 +35,13 @@ const REGION_HANDLES: [(f32, f32, egui::CursorIcon); 8] = [
     (0.0, 0.5, egui::CursorIcon::ResizeHorizontal),
 ];
 
-/// Face/pet/focus regions read from XMP (MWG-RS), drawn as boxes over the photo. Hovering a box shows
+/// Face/pet regions read from XMP (MWG-RS), drawn as boxes over the photo ([`has_box`]). Hovering a box shows
 /// a × in its corner and eight resize handles, and dragging its body moves it (not under a tool that
 /// draws on the photo). A drag previews the new box live and is reported once,
 /// on release (one undo step); the × reports the region to remove. Both are catalog-only edits:
 /// LightCraft doesn't write regions to XMP. Regions are stored on the upright (EXIF-oriented) photo;
 /// `orient` is the user's Rotate / Flip on top of it, which the loupe's normalized frame includes.
-/// What the face/pet/focus regions of a photo are drawn from.
+/// What the face/pet regions of a photo are drawn from.
 pub(super) struct RegionContext<'a> {
     pub photo: &'a lightcraft_catalog::Photo,
     /// the user's Rotate / Flip on top of the upright photo
@@ -48,6 +54,114 @@ pub(super) struct RegionContext<'a> {
     pub movable: bool,
 }
 
+fn moved_box(shown: lightcraft_geom::Rect, dx: f64, dy: f64) -> lightcraft_geom::Rect {
+    let (w, h) = (shown.x1 - shown.x0, shown.y1 - shown.y0);
+    let x0 = (shown.x0 + dx).clamp(0.0, (1.0 - w).max(0.0));
+    let y0 = (shown.y0 + dy).clamp(0.0, (1.0 - h).max(0.0));
+    let x1 = if x0 == shown.x0 { shown.x1 } else { x0 + w };
+    let y1 = if y0 == shown.y0 { shown.y1 } else { y0 + h };
+    lightcraft_geom::Rect { x0, y0, x1, y1 }
+}
+
+/// Edit in the frame the user sees, then map back to the stored frame just as a drag does.
+/// Shift moves the bottom or right edge, keeping the opposite corner anchored.
+fn box_arrow(shown: lightcraft_geom::Rect, delta: (f64, f64), resize: bool) -> Option<lightcraft_geom::Rect> {
+    let (dx, dy) = delta;
+    let changed = if resize {
+        let x1 = (shown.x1 + dx).min(1.0);
+        let y1 = (shown.y1 + dy).min(1.0);
+        let too_small = |size: f64| size + 4.0 * f64::EPSILON < crate::canvas_keys::STEP;
+        if (x1 < shown.x1 && too_small(x1 - shown.x0)) || (y1 < shown.y1 && too_small(y1 - shown.y0)) {
+            return None;
+        }
+        lightcraft_geom::Rect { x1, y1, ..shown }
+    } else {
+        moved_box(shown, dx, dy)
+    };
+    (changed != shown).then_some(changed)
+}
+
+/// A face uses Shift to resize instead of moving faster. Apply the presses
+/// in order, even when Shift changes before the frame is drawn.
+fn face_arrows(ui: &egui::Ui, shown: lightcraft_geom::Rect) -> Option<lightcraft_geom::Rect> {
+    use crate::canvas_keys::STEP;
+    let mut next = shown;
+    ui.input_mut(|input| {
+        input.events.retain(|event| {
+            let egui::Event::Key { key, pressed: true, modifiers, .. } = event else { return true };
+            if !modifiers.is_none() && *modifiers != egui::Modifiers::SHIFT {
+                return true;
+            }
+            let delta = match key {
+                egui::Key::ArrowLeft => (-STEP, 0.0),
+                egui::Key::ArrowRight => (STEP, 0.0),
+                egui::Key::ArrowUp => (0.0, -STEP),
+                egui::Key::ArrowDown => (0.0, STEP),
+                _ => return true,
+            };
+            if let Some(changed) = box_arrow(next, delta, modifiers.shift) {
+                next = changed;
+            }
+            false
+        })
+    });
+    (next != shown).then_some(next)
+}
+
+/// Keep unedited edges bit for bit. Undoing a rotation can turn x into 1 - (1 - x),
+/// which otherwise changes the other axis even on a purely horizontal or vertical move.
+fn stored_box(
+    orient: lightcraft_geom::Orientation,
+    original: lightcraft_geom::Rect,
+    shown: lightcraft_geom::Rect,
+    edited: lightcraft_geom::Rect,
+) -> lightcraft_geom::Rect {
+    let before = orient.inverse().map_norm_rect(shown);
+    let after = orient.inverse().map_norm_rect(edited);
+    let edge = |old, a, b| if a == b { old } else { b };
+    lightcraft_geom::Rect {
+        x0: edge(original.x0, before.x0, after.x0),
+        y0: edge(original.y0, before.y0, after.y0),
+        x1: edge(original.x1, before.x1, after.x1),
+        y1: edge(original.y1, before.y1, after.y1),
+    }
+}
+
+/// A face box being dragged: the photo, the region's index and its box so far (normalized, upright frame). The photo
+/// is kept with it, so a drag left over from another photo never moves a box of this one.
+#[derive(Clone, Copy, Default)]
+struct Drag {
+    photo: u64,
+    index: usize,
+    rect: lightcraft_geom::Rect,
+}
+
+// Keep the target even when the pointer briefly returns to the start and
+// there is no live rectangle. Only a new press can choose a new region.
+fn owns_drag(ui: &egui::Ui, key: egui::Id, photo: &lightcraft_catalog::Photo, index: usize, started: bool) -> bool {
+    let target = key.with("target");
+    ui.data_mut(|d| {
+        if started {
+            d.insert_temp(target, RegionTarget::capture(photo, index));
+        }
+        let valid = d.get_temp::<Option<RegionTarget>>(target).flatten().is_some_and(|t| t.matches(photo, index));
+        if !valid {
+            d.remove_temp::<Option<RegionTarget>>(target);
+        }
+        valid
+    })
+}
+
+/// Discard a drag whose original region no longer occupies this slot.
+fn live_drag(ui: &egui::Ui, key: egui::Id, photo: &lightcraft_catalog::Photo) -> Option<(usize, lightcraft_geom::Rect)> {
+    let drag = ui.data(|d| d.get_temp::<Drag>(key))?;
+    if owns_drag(ui, key, photo, drag.index, false) && drag.photo == photo.id.0 {
+        return Some((drag.index, drag.rect));
+    }
+    ui.data_mut(|d| d.remove_temp::<Drag>(key));
+    None
+}
+
 /// Dragging the body of a box moves it. It is laid out before the handles and the × so they win an
 /// overlapping press. The press point and the box at press time are remembered, so the box follows the
 /// pointer from where it was grabbed. The move is reported on release, unless the box ends where it began.
@@ -56,12 +170,18 @@ fn region_body_drag(
     map: &CanvasMap,
     rect: Rect,
     (index, norm): (usize, lightcraft_geom::Rect),
-    orient: lightcraft_geom::Orientation,
+    regions: &RegionContext,
     drag_key: egui::Id,
 ) -> Option<RegionEdit> {
+    let RegionContext { photo, orient, .. } = *regions;
     let body_key = egui::Id::unique(("region-body", index));
     // the box's body: the pointer drags it (no keyboard stop), the framework owns the press
     let body_resp = Hit::new(&format!("regionBody:{index}"), crate::i18n::tr("Move region")).drag(true).pointer_only(true).show_at(ui, rect);
+    if !(body_resp.drag_started() || body_resp.dragged() || body_resp.drag_ended())
+        || !owns_drag(ui, drag_key, photo, index, body_resp.drag_started())
+    {
+        return None;
+    }
     if body_resp.drag_started() {
         let press = ui.input(|i| i.pointer.press_origin()).unwrap_or(body_resp.interact_pointer_pos().unwrap_or(rect.center()));
         let start = map.norm(press);
@@ -69,17 +189,15 @@ fn region_body_drag(
     }
     // (the release frame reports `dragged()` too, so the last position is taken before the stop)
     if body_resp.dragged() || body_resp.drag_ended() {
-        let pp = body_resp.interact_pointer_pos();
+        let pp = body_resp.drag_pos();
         let shown = ui.data(|d| d.get_temp::<(Point, lightcraft_geom::Rect)>(body_key));
         if let (Some(pp), Some((start, shown))) = (pp, shown) {
             let now = map.norm(pp);
-            let (w, h) = (shown.x1 - shown.x0, shown.y1 - shown.y0);
-            let (x0, y0) = ((shown.x0 + now.x - start.x).clamp(0.0, (1.0 - w).max(0.0)), (shown.y0 + now.y - start.y).clamp(0.0, (1.0 - h).max(0.0)));
-            let moved = lightcraft_geom::Rect { x0, y0, x1: x0 + w, y1: y0 + h };
+            let moved = moved_box(shown, now.x - start.x, now.y - start.y);
             if moved == shown {
-                ui.data_mut(|d| d.remove_temp::<(usize, lightcraft_geom::Rect)>(drag_key));
+                ui.data_mut(|d| d.remove_temp::<Drag>(drag_key));
             } else {
-                ui.data_mut(|d| d.insert_temp(drag_key, (index, orient.inverse().map_norm_rect(moved))));
+                ui.data_mut(|d| d.insert_temp(drag_key, Drag { photo: photo.id.0, index, rect: orient.inverse().map_norm_rect(moved) }));
             }
             ui.ctx().request_repaint();
         }
@@ -87,10 +205,426 @@ fn region_body_drag(
     if !body_resp.drag_ended() {
         return None;
     }
-    let edit = ui.data(|d| d.get_temp::<(usize, lightcraft_geom::Rect)>(drag_key)).map(|(i, new)| RegionEdit::Resize(i, new));
-    ui.data_mut(|d| d.remove_temp::<(usize, lightcraft_geom::Rect)>(drag_key));
+    let edit = ui.data(|d| d.get_temp::<Drag>(drag_key)).map(|d| RegionEdit::Resize(d.index, d.rect));
+    ui.data_mut(|d| d.remove_temp::<Drag>(drag_key));
     ui.data_mut(|d| d.remove_temp::<(Point, lightcraft_geom::Rect)>(body_key));
     edit
+}
+
+#[derive(Default)]
+struct FaceKeys {
+    focused: bool,
+    activate: bool,
+    edit: Option<RegionEdit>,
+}
+
+fn face_key(photo: u64, index: usize) -> String {
+    format!("face:{photo}:{index}")
+}
+
+fn face_overlay_id(photo: u64) -> egui::Id {
+    egui::Id::unique("face-overlay").with(photo)
+}
+
+// Keep the actual region, including any result of a command. A rejected
+// resize must not make the unchanged box look like a different face.
+pub(super) fn remember_face(ctx: &egui::Context, photo: &lightcraft_catalog::Photo, index: usize) {
+    let target = RegionTarget::capture(photo, index);
+    ctx.data_mut(|d| d.insert_temp(face_overlay_id(photo.id.0), target));
+}
+
+/// After removing a box its index may immediately name another face. Keep
+/// focus on the overlay until the user moves it, even with no boxes left.
+fn overlay_focus(ui: &mut egui::Ui, p: &egui::Painter, photo: u64, movable: bool) {
+    let id = face_overlay_id(photo);
+    if !ui.memory(|m| m.has_focus(id)) {
+        return;
+    }
+    if !movable {
+        ui.memory_mut(|m| m.surrender_focus(id));
+        return;
+    }
+    let rect = p.clip_rect().intersect(ui.clip_rect());
+    let response = ui.interact(rect, id, egui::Sense::focusable_noninteractive());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, crate::i18n::tr("Face boxes. Press Tab to move on.")));
+    p.rect_stroke(rect, 0.0, Stroke::new(2.0, Tokens::get(p.ctx()).focus), StrokeKind::Inside);
+    crate::canvas_keys::box_delete(ui, id);
+}
+
+/// Return from a name editor to its face. A click or Tab away already chose
+/// another destination for the focus.
+fn leave_face_name(ui: &egui::Ui, editor: &crate::state::NameEdit, movable: bool, same_face: bool) {
+    if editor.return_to_box && movable && !ui.input(|i| i.pointer.any_pressed() || i.key_pressed(egui::Key::Tab)) {
+        if same_face {
+            crate::canvas_keys::focus_box(ui.ctx(), crate::canvas_keys::id(&face_key(editor.photo, editor.index)));
+        } else {
+            crate::canvas_keys::focus_box_overlay(ui.ctx(), face_overlay_id(editor.photo));
+        }
+    }
+}
+
+/// A face has one Tab stop for moving, resizing, removing and editing its name.
+fn face_keys(
+    ui: &mut egui::Ui,
+    p: &egui::Painter,
+    regions: &RegionContext,
+    index: usize,
+    norm: lightcraft_geom::Rect,
+    rect: Rect,
+    label: &str,
+) -> FaceKeys {
+    use crate::canvas_keys;
+    let key = face_key(regions.photo.id.0, index);
+    let id = canvas_keys::id(&key);
+    let visible = rect.intersect(p.clip_rect());
+    if !regions.movable {
+        ui.memory_mut(|m| m.surrender_focus(id));
+        let name = crate::i18n::tr_format!("{label}, face box. Moving is unavailable with this tool.", label = label);
+        ui.interact(visible, id, egui::Sense::hover()).widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, false, name.clone()));
+        return FaceKeys::default();
+    }
+    let name =
+        crate::i18n::tr_format!("{label}, editable face box. Arrows move, Shift and arrows resize, Delete removes, Enter names.", label = label);
+    let value = crate::i18n::tr_format!(
+        "{position}, width {width}%, height {height}%",
+        position = canvas_keys::position_text(norm.x0, norm.y0),
+        width = ((norm.x1 - norm.x0) * 100.0).round(),
+        height = ((norm.y1 - norm.y0) * 100.0).round()
+    );
+    canvas_keys::show(ui, &key, &name, value, visible.center());
+    // Keep the flag through any discarded layout pass in the same frame.
+    // Inserting or removing a region can shift unrelated faces between slots.
+    let frame = ui.ctx().cumulative_frame_nr();
+    let count = regions.photo.meta.regions.len();
+    let changed = ui.data_mut(|d| {
+        let (last, size, announced) =
+            d.get_temp_mut_or_insert_with::<(lightcraft_geom::Rect, usize, Option<u64>)>(id.with("geometry"), || (norm, count, None));
+        if *last != norm && *size == count {
+            *announced = Some(frame);
+        }
+        *last = norm;
+        *size = count;
+        *announced == Some(frame)
+    });
+    if !ui.memory(|m| m.has_focus(id)) {
+        if changed {
+            ui.ctx().accesskit_node_builder(id, |node| node.set_live(egui::accesskit::Live::Polite));
+        }
+        return FaceKeys::default();
+    }
+    let activate = ui.input_mut(canvas_keys::activate);
+    let changed = face_arrows(ui, norm);
+    let edit = if canvas_keys::box_delete(ui, id) {
+        canvas_keys::focus_box_overlay(ui.ctx(), face_overlay_id(regions.photo.id.0));
+        Some(RegionEdit::Remove(index))
+    } else {
+        changed.and_then(|new| {
+            ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+            let original = regions.photo.meta.regions.get(index)?.rect;
+            Some(RegionEdit::Resize(index, stored_box(regions.orient, original, norm, new)))
+        })
+    };
+    FaceKeys { focused: true, activate, edit }
+}
+
+/// Where a box's × goes: in its top-right corner, clear of the handles, when the box has room for it there, else
+/// just outside its right edge (its left edge, when the right one is at the edge of the view), so a small box can
+/// still be removed without first making it larger. When neither side has room, it goes inside the box, left of the
+/// right-edge handles. Wherever that is, the × is then moved into view, so a box whose corner is scrolled out of view
+/// can still be removed, and stepped off any handle that move put it on.
+fn remove_button(rect: Rect, clip: Rect) -> Rect {
+    let size = vec2(16.0, 16.0);
+    let c = if rect.width() >= 66.0 && rect.height() >= 66.0 {
+        pos2(rect.right() - 17.0, rect.top() + 17.0)
+    } else if rect.right() + 24.0 <= clip.right() {
+        pos2(rect.right() + 16.0, rect.top() + 8.0)
+    } else if rect.left() - 24.0 >= clip.left() {
+        pos2(rect.left() - 16.0, rect.top() + 8.0)
+    } else {
+        pos2(rect.right() - 17.0, rect.top() + 8.0)
+    };
+    // (2 px from the view's edge; a view too small for it keeps it at its top left)
+    let inset = size / 2.0 + vec2(2.0, 2.0);
+    let (lo, hi) = (clip.min + inset, (clip.max - inset).max(clip.min + inset));
+    let c = c.clamp(lo, hi);
+    // kept in view, it can land on a handle of a box running past the view's edge: it then steps just past that
+    // handle, to the first side that keeps it in view and clear of every handle
+    let handles: Vec<Rect> = handle_rects(rect).collect();
+    let clear = |c: Pos2| !handles.iter().any(|h| h.intersects(Rect::from_center_size(c, size)));
+    if clear(c) {
+        return Rect::from_center_size(c, size);
+    }
+    let fits = |c: Pos2| c.x >= lo.x && c.x <= hi.x && c.y >= lo.y && c.y <= hi.y;
+    let stepped = handles.iter().filter(|h| h.intersects(Rect::from_center_size(c, size))).find_map(|h| {
+        [pos2(h.left() - inset.x, c.y), pos2(h.right() + inset.x, c.y), pos2(c.x, h.top() - inset.y), pos2(c.x, h.bottom() + inset.y)]
+            .into_iter()
+            .find(|&c| fits(c) && clear(c))
+    });
+    Rect::from_center_size(stepped.unwrap_or(c), size)
+}
+
+/// Where a box's resize handles are hit.
+fn handle_rects(rect: Rect) -> impl Iterator<Item = Rect> {
+    REGION_HANDLES
+        .iter()
+        .map(move |(fx, fy, _)| Rect::from_center_size(pos2(rect.left() + fx * rect.width(), rect.top() + fy * rect.height()), vec2(14.0, 14.0)))
+}
+
+/// Where a box's label of `size` goes: centred above the box, below it when there is no room above or another
+/// label is there, and else under the labels in the way (or over them, when under would leave the view), so no name
+/// covers another. When there is no free place in view, it goes in view over the others. With the label against the
+/// box, its caret's (tip, base) y.
+pub(super) fn place_label(rect: Rect, size: egui::Vec2, clip: Rect, placed: &[Rect], caret: f32) -> (Rect, Option<(f32, f32)>) {
+    let left = (rect.center().x - size.x / 2.0).clamp(clip.left(), (clip.right() - size.x).max(clip.left()));
+    let above = Rect::from_min_size(pos2(left, rect.top() - caret - size.y), size);
+    let below = Rect::from_min_size(pos2(left, rect.bottom() + caret), size);
+    // a box outside the view keeps its label above it, out of view too: it is not moved in, and takes no room
+    if !rect.intersects(clip) {
+        return (above, Some((rect.top() - 1.0, rect.top() - caret - 1.0)));
+    }
+    let free = |l: &Rect| !placed.iter().any(|o| o.intersects(*l));
+    let fits_above = above.top() >= clip.top();
+    if fits_above && free(&above) {
+        return (above, Some((rect.top() - 1.0, rect.top() - caret - 1.0)));
+    }
+    if free(&below) && below.bottom() <= clip.bottom() {
+        return (below, Some((rect.bottom() + 1.0, rect.bottom() + caret + 1.0)));
+    }
+    // (moved into view first, so the labels in its way are the ones where it will be)
+    let into_view = |l: Rect| l.translate(vec2(0.0, l.top().clamp(clip.top(), (clip.bottom() - size.y).max(clip.top())) - l.top()));
+    let start = into_view(if fits_above { above } else { below });
+    // step past the labels in the way, down (or up) until it is clear of them
+    let shift = |down: bool| {
+        let mut label = start;
+        for _ in 0..placed.len() {
+            let hit = placed.iter().filter(|o| o.intersects(label));
+            let by = if down {
+                hit.map(|o| o.bottom()).reduce(f32::max).map(|b| b + 2.0 - label.top())
+            } else {
+                hit.map(|o| o.top()).reduce(f32::min).map(|t| t - 2.0 - label.bottom())
+            };
+            match by {
+                Some(by) => label = label.translate(vec2(0.0, by)),
+                None => break,
+            }
+        }
+        label
+    };
+    let inside = |l: &Rect| l.top() >= clip.top() && l.bottom() <= clip.bottom();
+    let down = shift(true);
+    if inside(&down) && free(&down) {
+        return (down, None);
+    }
+    let up = shift(false);
+    if inside(&up) && free(&up) {
+        return (up, None);
+    }
+    // no free place in view: in view anyway, over the others
+    (into_view(down), None)
+}
+
+/// A box's label, laid out: what it says, where, and whether it is the invitation to name the face.
+#[derive(Clone)]
+struct Label {
+    text: String,
+    galley: std::sync::Arc<egui::Galley>,
+    color: Color32,
+    fill_alpha: u8,
+    invitation: bool,
+    rect: Rect,
+    caret: Option<(f32, f32)>,
+}
+
+/// The box whose controls show: the one being dragged, else the one the pointer is in (the smallest, when boxes
+/// overlap), else the one it is near. The box whose controls show keeps them while the pointer is on one, even where
+/// it is also near another. A box the pointer is in wins over one it is only near, so a small box beside or inside a
+/// big one doesn't take the big one's controls from a pointer on the big one. The one exception is a handle where it
+/// is drawn: a pointer on a handle's square (not the wider area that grabs it) gives that handle's box its controls,
+/// whichever box it lies in, so the outer half of a small box's handle can be reached from the big box around it, and
+/// a big box's corner that lies in a smaller box can be reached too (where squares overlap, the smaller box's wins).
+/// While a button is down the box keeps its controls wherever the pointer goes: a handle not drawn for a pass loses
+/// its press, and a quick pull leaves the box before the press has become a drag.
+fn hot_box(
+    ui: &egui::Ui,
+    photo: u64,
+    boxes: &[(lightcraft_geom::Rect, Rect)],
+    dragged: Option<usize>,
+    pointer: Option<Pos2>,
+    clip: Rect,
+) -> Option<usize> {
+    let key = egui::Id::unique("region-hot");
+    // (a box wholly out of view has no controls: its × would be pulled into view, where a click would remove a face
+    // the user cannot see)
+    let seen = |i: usize| boxes[i].1.intersects(clip);
+    // (the × and the strip between it and the box, so a × beside the box can be reached across the gap)
+    let on_controls = |i: usize, h: Pos2| {
+        let rect = boxes[i].1;
+        let button = remove_button(rect, clip).expand(2.0);
+        let (left, right) = if button.center().x > rect.right() {
+            (rect.right().min(button.left()), button.right())
+        } else if button.center().x < rect.left() {
+            (button.left(), rect.left().max(button.right()))
+        } else {
+            (button.left(), button.right())
+        };
+        Rect::from_min_max(pos2(left, button.top()), pos2(right, button.bottom())).contains(h) || handle_rects(rect).any(|r| r.contains(h))
+    };
+    // a handle's square as drawn, its keyline included
+    let on_square = |i: usize, h: Pos2| {
+        handle_rects(boxes[i].1).any(|r| Rect::from_center_size(r.center(), vec2(HANDLE_SQUARE + 2.0, HANDLE_SQUARE + 2.0)).contains(h))
+    };
+    let near = |i: usize, h: Pos2| boxes[i].1.expand(8.0).contains(h) || on_controls(i, h);
+    let smallest =
+        |of: &dyn Fn(usize) -> bool| (0..boxes.len()).filter(|&i| seen(i) && of(i)).min_by(|&a, &b| boxes[a].1.area().total_cmp(&boxes[b].1.area()));
+    // the box that had the controls last frame keeps them while the pointer is on its controls, but only the same box
+    // of the same photo: a list changed since, or another photo, may have another box at that index
+    let shown: Option<(u64, usize, lightcraft_geom::Rect)> = ui.data(|d| d.get_temp(key));
+    let shown = shown.filter(|&(p, i, norm)| p == photo && i < boxes.len() && boxes[i].0 == norm && seen(i)).map(|(_, i, _)| i);
+    let pressed = ui.input(|i| i.pointer.any_down());
+    let hot = dragged.or_else(|| shown.filter(|_| pressed)).or_else(|| {
+        let h = pointer?;
+        shown
+            .filter(|&i| on_controls(i, h))
+            .or_else(|| smallest(&|i| on_square(i, h)))
+            .or_else(|| smallest(&|i| boxes[i].1.contains(h)))
+            .or_else(|| smallest(&|i| near(i, h)))
+    });
+    ui.data_mut(|d| match hot {
+        Some(i) => {
+            d.insert_temp(key, (photo, i, boxes[i].0));
+        }
+        None => {
+            d.remove_temp::<(u64, usize, lightcraft_geom::Rect)>(key);
+        }
+    });
+    hot
+}
+
+/// Whether the "Add name" invitation `label` of the box `rect` shows with the pointer there: while it is on the box *or
+/// on the label* (and the gap between), so the label can be reached.
+fn invitation_shown(rect: Rect, label: Rect, pointer: Option<Pos2>) -> bool {
+    pointer.is_some_and(|h| rect.union(label).expand(3.0).contains(h))
+}
+
+/// Each box's label: its name, a guess or (on hover) the invitation to name it, placed in the regions' order (so
+/// they don't move with the pointer), each clear of those before it.
+fn layout_labels(
+    p: &egui::Painter,
+    regions: &RegionContext,
+    boxes: &[(lightcraft_geom::Rect, Rect)],
+    (dragging, pointer): (bool, Option<Pos2>),
+    clip: Rect,
+    (pad, caret): (egui::Vec2, f32),
+) -> Vec<Option<Label>> {
+    // the labels, placed in the regions' order (so they don't move with the pointer), each clear of those before it
+    // and of every box's × (so a click on a label or its ✓ never reaches another box's ×)
+    let mut placed: Vec<Rect> = boxes.iter().filter(|(_, b)| b.intersects(clip)).map(|(_, b)| remove_button(*b, clip).expand(2.0)).collect();
+    let t = Tokens::get(p.ctx());
+    let mut labels: Vec<Option<Label>> = regions
+        .photo
+        .meta
+        .regions
+        .iter()
+        .enumerate()
+        .map(|(index, r)| {
+            if !has_box(r) {
+                return None;
+            }
+            // what the label says: the name, a guess to confirm ("Jane Doe?"), or on hover an invitation to name the face
+            let is_face = r.kind == lightcraft_meta::RegionKind::Face;
+            let hint = regions.hints.and_then(|h| h.by_index.get(&index));
+            let (text, color, fill_alpha, invitation) = match (&r.name, hint.and_then(|h| h.suggestion.as_ref())) {
+                (Some(n), _) => (n.clone(), t.photo_text, 235, false),
+                (None, Some((n, _))) if is_face => (format!("{n}?"), t.photo_text_dim, 200, false),
+                (None, None) if is_face && !dragging => (crate::i18n::tr("Add name").to_string(), t.photo_text_dim, 190, true),
+                _ => return None,
+            };
+            let galley = p.layout_no_wrap(text.clone(), Tokens::role_ctx(p.ctx(), TypeRole::Body), color);
+            // an invitation comes and goes with the pointer: it is placed after the names, clear of them all, and
+            // never moves one
+            if invitation {
+                return Some(Label { text, galley, color, fill_alpha, invitation, rect: Rect::NOTHING, caret: None });
+            }
+            let (rect, caret) = place_label(boxes[index].1, galley.size() + pad * 2.0, clip, &placed, caret);
+            if boxes[index].1.intersects(clip) {
+                placed.push(rect);
+            }
+            Some(Label { text, galley, color, fill_alpha, invitation, rect, caret })
+        })
+        .collect();
+    // An invitation shows only on hover, so a hidden one takes no room: each is clear of the names, and of the
+    // invitations before it that show with it (the pointer on the box or on the label: [`invitation_shown`]).
+    for (index, label) in labels.iter_mut().enumerate() {
+        if let Some(l) = label.as_mut().filter(|l| l.invitation) {
+            (l.rect, l.caret) = place_label(boxes[index].1, l.galley.size() + pad * 2.0, clip, &placed, caret);
+            if boxes[index].1.intersects(clip) && invitation_shown(boxes[index].1, l.rect, pointer) {
+                placed.push(l.rect);
+            }
+        }
+    }
+    labels
+}
+
+/// Register Tab stops in region order. Hover affects painting only.
+fn register_face_keys(
+    ui: &mut egui::Ui,
+    p: &egui::Painter,
+    regions: &RegionContext,
+    boxes: &[(lightcraft_geom::Rect, Rect)],
+    labels: &[Option<Label>],
+) -> Option<(usize, FaceKeys)> {
+    let all = &regions.photo.meta.regions;
+    let mut focused = None;
+    for (index, r) in all.iter().enumerate() {
+        let (norm, rect) = boxes[index];
+        if r.kind != lightcraft_meta::RegionKind::Face || !rect.intersects(p.clip_rect()) {
+            continue;
+        }
+        let Some(label) = &labels[index] else { continue };
+        let keys = face_keys(ui, p, regions, index, norm, rect, &label.text);
+        if !keys.focused {
+            continue;
+        }
+        if matches!(keys.edit, Some(RegionEdit::Remove(_))) {
+            return Some((index, keys));
+        }
+        remember_face(ui.ctx(), regions.photo, index);
+        focused = Some((index, keys));
+    }
+    focused
+}
+
+/// A region can disappear or be replaced while its box or editor has focus.
+/// Check the old target before drawing controls for the new set.
+fn check_face_focus(
+    ui: &egui::Ui,
+    regions: &RegionContext,
+    editing: &mut Option<crate::state::NameEdit>,
+    boxes: &[(lightcraft_geom::Rect, Rect)],
+    clip: Rect,
+) {
+    let RegionContext { photo, movable, .. } = *regions;
+    let all = &photo.meta.regions;
+    let overlay = face_overlay_id(photo.id.0);
+    if let Some(last) = ui.data_mut(|d| d.remove_temp::<Option<RegionTarget>>(overlay).flatten())
+        && editing.is_none()
+        && ui.memory(|m| m.has_focus(crate::canvas_keys::id(&face_key(photo.id.0, last.index))))
+        && (!last.matches(photo, last.index) || boxes.get(last.index).is_none_or(|(_, r)| !r.intersects(clip)))
+    {
+        crate::canvas_keys::focus_box_overlay(ui.ctx(), overlay);
+    }
+    if let Some(editor) = editing.as_ref()
+        && all.get(editor.index).is_none_or(|r| r.kind != lightcraft_meta::RegionKind::Face)
+    {
+        leave_face_name(ui, editor, movable, false);
+        *editing = None;
+    }
+}
+
+/// Whether a region is drawn as a box: not where the camera focused, which an iPhone writes over the face it focused
+/// on. It isn't a face to name, move or remove, and its box would take the face's controls.
+fn has_box(r: &lightcraft_meta::Region) -> bool {
+    r.kind != lightcraft_meta::RegionKind::Focus
 }
 
 pub(super) fn region_overlay(
@@ -101,24 +635,57 @@ pub(super) fn region_overlay(
     editing: &mut Option<crate::state::NameEdit>,
 ) -> Option<RegionEdit> {
     let RegionContext { photo, orient, hints, people, setup, movable } = *regions;
-    let t = Tokens::get(p.ctx());
+    let t = Tokens::get(ui.ctx());
+    let all = &photo.meta.regions;
     let clip = p.clip_rect();
     let pointer = ui.input(|i| i.pointer.hover_pos());
     // the box being dragged: (region index, its box so far)
     let drag_key = egui::Id::unique("region-drag");
-    let live: Option<(usize, lightcraft_geom::Rect)> = ui.data(|d| d.get_temp(drag_key));
+    let live = live_drag(ui, drag_key, photo);
+    // each box as shown (normalized, and on screen)
+    let boxes: Vec<(lightcraft_geom::Rect, Rect)> = all
+        .iter()
+        .enumerate()
+        .map(|(index, r)| {
+            let norm = orient.map_norm_rect(live.filter(|(i, _)| *i == index).map_or(r.rect, |(_, n)| n));
+            // (kept in the list, so an index is the region's, but out of the view: nothing is drawn or hit there)
+            if !has_box(r) {
+                return (norm, Rect::NOTHING);
+            }
+            (norm, Rect::from_two_pos(map.screen(Point::new(norm.x0, norm.y0)), map.screen(Point::new(norm.x1, norm.y1))))
+        })
+        .collect();
+    check_face_focus(ui, regions, editing, &boxes, clip);
+    overlay_focus(ui, p, photo.id.0, movable);
+    // the box the pointer is on, or the one being dragged: it is drawn and laid out last, so its handles, × and
+    // label are on top of a box it overlaps
+    let hot = hot_box(ui, photo.id.0, &boxes, live.map(|(i, _)| i), pointer, clip);
+    let (pad, caret) = (vec2(14.0, 7.0), 5.0);
+    let labels = layout_labels(p, regions, &boxes, (live.is_some(), pointer), clip, (pad, caret));
     let mut edit = None;
-    for (index, r) in photo.meta.regions.iter().enumerate() {
+    let mut focus = None;
+    if live.is_none()
+        && editing.is_none()
+        && let Some((index, keys)) = register_face_keys(ui, p, regions, &boxes, &labels)
+    {
+        if matches!(keys.edit, Some(RegionEdit::Remove(_))) {
+            return keys.edit;
+        }
+        focus = Some((index, keys.activate));
+        edit = keys.edit;
+    }
+    for index in (0..all.len()).filter(|i| Some(*i) != hot && has_box(&all[*i])).chain(hot) {
+        let r = &all[index];
         let dragging = live.filter(|(i, _)| *i == index);
-        let norm = orient.map_norm_rect(dragging.map_or(r.rect, |(_, n)| n));
-        let rect = Rect::from_two_pos(map.screen(Point::new(norm.x0, norm.y0)), map.screen(Point::new(norm.x1, norm.y1)));
+        let (norm, rect) = boxes[index];
+        let on_top = hot == Some(index);
         // white with a black keyline just outside it, so the box shows on any background
-        p.rect_stroke(rect.expand(1.0), 0.0, Stroke::new(1.0, Color32::from_black_alpha(190)), StrokeKind::Outside);
-        p.rect_stroke(rect, 0.0, Stroke::new(1.0, Color32::WHITE), StrokeKind::Outside);
-        if movable && let Some(moved) = region_body_drag(ui, map, rect, (index, norm), orient, drag_key) {
+        p.rect_stroke(rect.expand(1.0), 0.0, Stroke::new(1.0, t.shade(190)), StrokeKind::Outside);
+        p.rect_stroke(rect, 0.0, Stroke::new(1.0, t.photo_mark), StrokeKind::Outside);
+        if movable && let Some(moved) = region_body_drag(ui, map, rect, (index, norm), regions, drag_key) {
             edit = Some(moved);
         }
-        if dragging.is_some() || (live.is_none() && pointer.is_some_and(|h| rect.expand(8.0).contains(h))) {
+        if dragging.is_some() || (live.is_none() && on_top) {
             for (h, (fx, fy, cursor)) in REGION_HANDLES.iter().enumerate() {
                 let c = pos2(rect.left() + fx * rect.width(), rect.top() + fy * rect.height());
                 let resp = Hit::new(&format!("regionHandle:{index}:{h}"), crate::i18n::tr("Resize region"))
@@ -128,11 +695,14 @@ pub(super) fn region_overlay(
                 if resp.hovered() || resp.dragged() {
                     ui.ctx().set_cursor_icon(*cursor);
                 }
-                let sq = Rect::from_center_size(c, vec2(7.0, 7.0));
-                p.rect_filled(sq, 0.0, if resp.hovered() || resp.dragged() { Color32::from_rgb(120, 190, 255) } else { Color32::WHITE });
-                p.rect_stroke(sq, 0.0, Stroke::new(1.0, Color32::from_black_alpha(220)), StrokeKind::Outside);
+                let sq = Rect::from_center_size(c, vec2(HANDLE_SQUARE, HANDLE_SQUARE));
+                p.rect_filled(sq, 0.0, if resp.hovered() || resp.dragged() { t.photo_accent } else { t.photo_mark });
+                p.rect_stroke(sq, 0.0, Stroke::new(1.0, t.shade(220)), StrokeKind::Outside);
+                if !(resp.drag_started() || resp.dragged() || resp.drag_ended()) || !owns_drag(ui, drag_key, photo, index, resp.drag_started()) {
+                    continue;
+                }
                 if resp.dragged()
-                    && let Some(pp) = resp.interact_pointer_pos()
+                    && let Some(pp) = resp.drag_pos()
                 {
                     // move the dragged edge(s) to the pointer, never closer than 12 px to the opposite one
                     let mut n = rect;
@@ -155,80 +725,87 @@ pub(super) fn region_overlay(
                     };
                     // back to the upright frame the region is stored in
                     let new = orient.inverse().map_norm_rect(shown);
-                    ui.data_mut(|d| d.insert_temp(drag_key, (index, new)));
+                    ui.data_mut(|d| d.insert_temp(drag_key, Drag { photo: photo.id.0, index, rect: new }));
                     ui.ctx().request_repaint();
                 }
                 if resp.drag_ended() {
-                    if let Some((i, new)) = ui.data(|d| d.get_temp::<(usize, lightcraft_geom::Rect)>(drag_key)) {
-                        edit = Some(RegionEdit::Resize(i, new));
+                    if let Some(d) = ui.data(|d| d.get_temp::<Drag>(drag_key)) {
+                        edit = Some(RegionEdit::Resize(d.index, d.rect));
                     }
-                    ui.data_mut(|d| d.remove_temp::<(usize, lightcraft_geom::Rect)>(drag_key));
+                    ui.data_mut(|d| d.remove_temp::<Drag>(drag_key));
                 }
             }
         }
-        if dragging.is_none() && live.is_none() && pointer.is_some_and(|h| rect.expand(3.0).contains(h)) {
-            let xr = Rect::from_center_size(pos2(rect.right() - 13.0, rect.top() + 13.0), vec2(16.0, 16.0));
+        if dragging.is_none() && live.is_none() && on_top {
+            let xr = remove_button(rect, clip);
             // the framework owns this button's press, focus and activation; the cross is painted over it
             let resp = Hit::new(&format!("regionRemove:{index}"), crate::i18n::tr("Remove region")).show_at(ui, xr);
-            let fill = Color32::from_black_alpha(if resp.hovered() { 235 } else { 190 });
+            let fill = t.shade(if resp.hovered() { 235 } else { 190 });
             p.rect_filled(xr, 2.0, fill);
-            p.rect_stroke(xr, 2.0, Stroke::new(1.0, Color32::from_white_alpha(120)), StrokeKind::Inside);
+            p.rect_stroke(xr, 2.0, Stroke::new(1.0, t.mark(120)), StrokeKind::Inside);
             let (c, m) = (xr.center(), 3.5);
-            let cross = Stroke::new(1.4, if resp.hovered() { Color32::WHITE } else { Color32::from_gray(210) });
+            let cross = Stroke::new(1.4, if resp.hovered() { t.photo_mark } else { t.photo_text });
             p.line_segment([c - vec2(m, m), c + vec2(m, m)], cross);
             p.line_segment([c - vec2(m, -m), c + vec2(m, -m)], cross);
             if resp.on_hover_text(crate::i18n::tr("Remove this face box (undo with Edit → Undo)")).clicked() {
                 edit = Some(RegionEdit::Remove(index));
             }
         }
-        // what the label says: the name, a guess to confirm ("Jane Doe?"), or on hover an invitation to name the face
+        let Some(Label { galley, color, fill_alpha, invitation, rect: label, caret: tip, .. }) = labels[index].clone() else { continue };
         let is_face = r.kind == lightcraft_meta::RegionKind::Face;
         let hint = hints.and_then(|h| h.by_index.get(&index));
-        let hovered = pointer.is_some_and(|h| rect.expand(3.0).contains(h));
         let editing_this = editing.as_ref().is_some_and(|e| e.photo == photo.id.0 && e.index == index);
-        let (text, text_color, fill_alpha, invitation) = match (&r.name, hint.and_then(|h| h.suggestion.as_ref())) {
-            (Some(n), _) => (n.clone(), Color32::from_gray(225), 235, false),
-            (None, Some((n, _))) if is_face => (format!("{n}?"), Color32::from_gray(185), 200, false),
-            (None, None) if is_face && live.is_none() => ("Add name".to_string(), Color32::from_gray(150), 190, true),
-            _ => continue,
-        };
-        // the name in a dark label with a caret, centred above the box (below it when there is no room)
-        let name = &text;
-        let g = p.layout_no_wrap(name.clone(), t.font(13.0), text_color);
-        let (pad, caret) = (vec2(14.0, 7.0), 5.0);
-        let size = g.size() + pad * 2.0;
-        let above = rect.top() - caret - size.y >= clip.top();
-        let (top, tip, base) = if above {
-            (rect.top() - caret - size.y, rect.top() - 1.0, rect.top() - caret - 1.0)
-        } else {
-            (rect.bottom() + caret, rect.bottom() + 1.0, rect.bottom() + caret + 1.0)
-        };
-        let left = (rect.center().x - size.x / 2.0).clamp(clip.left(), (clip.right() - size.x).max(clip.left()));
-        let label = Rect::from_min_size(pos2(left, top), size);
-        // the invitation shows while the pointer is on the box *or on the label* (and the gap between), so it can be reached
-        if invitation && !(hovered || editing_this || pointer.is_some_and(|h| rect.union(label).expand(3.0).contains(h))) {
+        let focused = focus.is_some_and(|(i, _)| i == index);
+        let activate = focus == Some((index, true));
+        if focused {
+            p.rect_stroke(rect, 0.0, Stroke::new(2.0, Tokens::get(p.ctx()).focus), StrokeKind::Inside);
+        }
+        if invitation && !(focused || editing_this || invitation_shown(rect, label, pointer)) {
             continue;
         }
-        let fill = Color32::from_rgba_unmultiplied(56, 56, 56, fill_alpha);
+        let fill = t.photo_plate.gamma_multiply_u8(fill_alpha);
         p.rect_filled(label, 3.0, fill);
-        p.rect_stroke(label, 3.0, Stroke::new(1.0, Color32::from_black_alpha(160)), StrokeKind::Inside);
-        let cx = rect.center().x.clamp(label.left() + caret + 4.0, label.right() - caret - 4.0);
-        p.add(egui::Shape::convex_polygon(vec![pos2(cx - caret, base), pos2(cx + caret, base), pos2(cx, tip)], fill, Stroke::NONE));
-        p.galley(label.min + pad, g, text_color);
-        if is_face && live.is_none() {
+        p.rect_stroke(label, 3.0, Stroke::new(1.0, t.shade(160)), StrokeKind::Inside);
+        if let Some((tip, base)) = tip {
+            let cx = rect.center().x.clamp(label.left() + caret + 4.0, label.right() - caret - 4.0);
+            p.add(egui::Shape::convex_polygon(vec![pos2(cx - caret, base), pos2(cx + caret, base), pos2(cx, tip)], fill, Stroke::NONE));
+        }
+        p.galley(label.min + pad, galley, color);
+        if is_face && live.is_none() && !editing_this {
             // a click on the label opens the name box, filled with the name or the guess
             let resp = Hit::new(&format!("regionLabel:{index}"), crate::i18n::tr("Click to name this face")).show_at(ui, label);
-            if resp.on_hover_text(crate::i18n::tr("Click to name this face")).clicked() {
+            if activate || resp.on_hover_text(crate::i18n::tr("Click to name this face")).clicked() {
                 let start = r.name.clone().or_else(|| hint.and_then(|h| h.suggestion.as_ref().map(|(n, _)| n.clone()))).unwrap_or_default();
-                *editing = Some(crate::state::NameEdit { photo: photo.id.0, index, text: start, fresh: true });
+                *editing = Some(crate::state::NameEdit {
+                    photo: photo.id.0,
+                    index,
+                    text: start,
+                    fresh: true,
+                    return_to_box: activate,
+                    original: RegionTarget::capture(photo, index),
+                });
             }
         }
         if editing_this && let Some(e) = editing.as_mut() {
-            let candidates = hint.map(|h| h.candidates.as_slice()).unwrap_or(&[]);
-            match crate::panels::faces::name_editor(ui.ctx(), pos2(label.left(), rect.bottom() + 8.0), e, candidates, people, setup) {
-                crate::panels::faces::Editor::Submit(name) => edit = Some(RegionEdit::Name(index, name)),
+            let same_face = e.check_target(Some(photo));
+            let candidates = hint.filter(|_| same_face).map(|h| h.candidates.as_slice()).unwrap_or(&[]);
+            match crate::panels::faces::name_editor(
+                ui.ctx(),
+                pos2(label.left(), label.bottom().max(rect.bottom()) + 8.0),
+                e,
+                candidates,
+                people,
+                setup,
+            ) {
+                crate::panels::faces::Editor::Submit(name) if same_face => {
+                    leave_face_name(ui, e, movable, rect.intersects(clip));
+                    edit = Some(RegionEdit::Name(index, name));
+                }
                 crate::panels::faces::Editor::Setup => edit = Some(RegionEdit::SetUp),
-                crate::panels::faces::Editor::Cancel => *editing = None,
+                crate::panels::faces::Editor::Cancel | crate::panels::faces::Editor::Submit(_) => {
+                    leave_face_name(ui, e, movable, same_face && rect.intersects(clip));
+                    *editing = None;
+                }
                 crate::panels::faces::Editor::Open => {}
             }
         }
@@ -365,18 +942,124 @@ fn radial_body_contains(shape: &MaskShape, at: Point, map: &CanvasMap) -> bool {
     x * x + y * y <= 1.0
 }
 
+/// A press the Colour Range eyedropper's pane took: the photo and selected mask it was made on, and its
+/// place (normalized by the map of the pane it began in).
+type AreaPress = (PhotoId, Option<u32>, Point);
+
+/// Memory key: the [`AreaPress`] still held, kept for the frame of its release, where egui no longer
+/// has it.
+fn color_area_press() -> egui::Id {
+    egui::Id::unique("lc-color-area-press")
+}
+
+/// Forget that press: the release that comes samples no rectangle.
+pub(crate) fn forget_color_area_press(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove::<AreaPress>(color_area_press()));
+}
+
 /// Colour Range eyedropper: a click samples the colour under it for the selected mask's
-/// colour range, at normalized frame coordinates (crop, rotation and zoom aware);
-/// ⇧-click adds a sample (up to 5).
-pub(super) fn color_range_pick(app: &mut LightcraftApp, ui: &egui::Ui, resp: &egui::Response, map: &CanvasMap) {
-    if resp.clicked()
-        && let Some(q) = resp.interact_pointer_pos()
+/// colour range, and a drag samples the colours of the rectangle it draws, at normalized frame
+/// coordinates (crop, rotation and zoom aware); ⇧ adds to the samples.
+///
+/// `clip` is the pane the photo shows in: a rectangle begins only there and stays inside it.
+pub(super) fn color_range_pick(app: &mut LightcraftApp, ui: &egui::Ui, resp: &egui::Response, map: &CanvasMap, clip: Rect) {
+    let Some(photo) = app.session.active() else { return };
+    // a rectangle from another photo or mask, or one whose release never came here, samples nothing
+    if let Some(Gesture::ColorArea { photo: of, mask, .. }) = app.gesture
+        && (of != photo || mask != app.session.active_mask || !(ui.input(|i| i.pointer.primary_down()) || resp.drag_stopped()))
     {
-        let n = map.norm(q);
-        let add = ui.input(|i| i.modifiers.shift);
-        if let Err(e) = app.run("mask.sampleColor", json!({"x": n.x, "y": n.y, "add": add})) {
-            app.toast(ui.ctx(), e);
+        app.gesture = None;
+        forget_color_area_press(ui.ctx());
+    }
+    // The framework gives a frame at most one press, as its last pointer event: a release in this frame
+    // is an earlier press's, so it is paired before this frame's press is kept.
+    let release = release_event(ui);
+    let released = release.map(|(pos, _)| pos);
+    let ended: Option<AreaPress> = released.and_then(|_| ui.data(|d| d.get_temp(color_area_press())));
+    if released.is_some() {
+        forget_color_area_press(ui.ctx());
+    }
+    // (a press on a popup or another control over the photo, or off the pane, forgets an older one)
+    if ui.input(|i| i.pointer.primary_pressed()) {
+        // egui's response drops the button on a frame that also holds a release, so ask its hit test
+        // who has this point (the navigator shares the loupe's layer)
+        let at = ui
+            .input(|i| i.pointer.press_origin())
+            .filter(|q| clip.contains(*q) && ui.ctx().widgets_at(ui.ctx().viewport_id(), *q).is_some_and(|(_, _, drag)| drag == Some(resp.id)));
+        let mask = app.session.active_mask;
+        ui.data_mut(|d| match at {
+            Some(q) => {
+                d.insert_temp(color_area_press(), (photo, mask, map.norm(q)));
+            }
+            None => d.remove::<AreaPress>(color_area_press()),
+        });
+    }
+    // ⇧ as it was held at the release, which may be gone from the frame's state by its end
+    let add = match release {
+        Some((_, m)) => m.shift,
+        None => ui.input(|i| i.modifiers.shift),
+    };
+    if resp.clicked() {
+        // (where it was let go: the pointer may be on the next press by now)
+        if let Some(q) = released.or_else(|| resp.interact_pointer_pos()) {
+            let n = map.norm(q);
+            if let Err(e) = app.run("mask.sampleColor", json!({"x": n.x, "y": n.y, "add": add})) {
+                app.toast(ui.ctx(), e);
+            }
         }
+        return;
+    }
+    if resp.drag_started_by(egui::PointerButton::Primary)
+        && let Some((of, on, a)) = ui.data(|d| d.get_temp::<AreaPress>(color_area_press()))
+        && of == photo
+        && on == app.session.active_mask
+    {
+        // from where the button went down (a drag is recognized only after some movement), and only
+        // on the mask it went down on
+        app.gesture = Some(Gesture::ColorArea { photo, mask: on, a });
+    }
+    if let Some(Gesture::ColorArea { a, .. }) = app.gesture {
+        if let Some(q) = released {
+            app.gesture = None;
+            sample_color_area(app, ui, map, map.screen(a), clip.clamp(q), add);
+        } else if let Some(q) = resp.interact_pointer_pos() {
+            let t = Tokens::get(ui.ctx());
+            let p = ui.painter_at(clip);
+            let area = Rect::from_two_pos(map.screen(a), clip.clamp(q));
+            p.rect_stroke(area, 0.0, Stroke::new(3.0, t.shade(140)), StrokeKind::Middle);
+            p.rect_stroke(area, 0.0, Stroke::new(1.5, t.photo_mark), StrokeKind::Middle);
+        }
+    } else if let Some(q) = released
+        && let Some((of, on, a)) = ended
+        && of == photo
+        && on == app.session.active_mask
+    {
+        // a fast flick moves and lets go without egui ever reporting a drag (on the mask it began on)
+        sample_color_area(app, ui, map, map.screen(a), clip.clamp(q), add);
+    }
+}
+
+/// Sample the colours of the rectangle between screen points `a` and `b`. One that never opened
+/// (a press held still) samples nothing.
+fn sample_color_area(app: &mut LightcraftApp, ui: &egui::Ui, map: &CanvasMap, a: Pos2, b: Pos2, add: bool) {
+    if a.distance(b) < 2.0 {
+        return;
+    }
+    let (a, b) = (map.norm(a), map.norm(b));
+    match app.run("mask.sampleColor", json!({"x": a.x, "y": a.y, "x2": b.x, "y2": b.y, "add": add})) {
+        Ok(v) if v["added"].as_u64() == Some(0) => {
+            let text = if v["leftOut"].as_bool() == Some(true) {
+                crate::i18n::tr("The new colours are too small here: click them or drag a tighter area")
+            } else {
+                crate::i18n::tr("These colours are already sampled")
+            };
+            app.toast(ui.ctx(), text);
+        }
+        Ok(v) if v["full"].as_bool() == Some(true) => {
+            app.toast(ui.ctx(), crate::i18n::tr("The colour range is now full (64 samples): some colours were left out"));
+        }
+        Ok(_) => {}
+        Err(e) => app.toast(ui.ctx(), e),
     }
 }
 
@@ -457,7 +1140,7 @@ pub(super) fn mask_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &eg
         if resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         }
-        color_range_pick(app, ui, resp, map);
+        color_range_pick(app, ui, resp, map, clip);
         return;
     }
     if app.ui.tool == "object" {
@@ -495,11 +1178,12 @@ fn component_outline(
     handles: &mut Vec<MaskHandle>,
 ) {
     let (mask, ci) = at;
+    let t = Tokens::get(ui.ctx());
     let stroke_a: u8 = if sel { 230 } else { 170 };
     match shape {
         MaskShape::Radial { center, rx, ry, angle, .. } => {
             for run in radial_outline(map, *center, *rx, *ry, *angle) {
-                p.add(egui::Shape::line(run, Stroke::new(1.5, Color32::from_white_alpha(stroke_a))));
+                p.add(egui::Shape::line(run, Stroke::new(1.5, t.mark(stroke_a))));
             }
 
             if sel {
@@ -509,7 +1193,7 @@ fn component_outline(
                     let n = ellipse_point(map, *center, *rx, *ry, *angle, a_deg.to_radians());
                     let q = on_pane(n);
                     if let Some(q) = q {
-                        p.circle_stroke(q, 5.0, Stroke::new(1.5, Color32::WHITE));
+                        p.circle_stroke(q, 5.0, Stroke::new(1.5, t.photo_mark));
                         register(ui, format!("maskHandle:{}:{ci}:{}", mask, i + 1), Rect::from_center_size(q, vec2(14.0, 14.0)));
                     }
                     handles.push(MaskHandle { mask, comp: ci, handle: i as u8 + 1, at: n, on_pane: q });
@@ -523,9 +1207,9 @@ fn component_outline(
                 let h1_q = on_pane(Point::new(center.x + (rx * co) * l.0, center.y + (rx * s) * l.1));
                 if let Some(rot_q) = rot_q {
                     if let Some(h1_q) = h1_q {
-                        p.line_segment([h1_q, rot_q], Stroke::new(1.0, Color32::from_white_alpha(200)));
+                        p.line_segment([h1_q, rot_q], Stroke::new(1.0, t.mark(200)));
                     }
-                    p.circle_stroke(rot_q, 4.0, Stroke::new(1.5, Color32::WHITE));
+                    p.circle_stroke(rot_q, 4.0, Stroke::new(1.5, t.photo_mark));
                     register(ui, format!("maskHandle:{}:{ci}:5", mask), Rect::from_center_size(rot_q, vec2(14.0, 14.0)));
                 }
                 handles.push(MaskHandle { mask, comp: ci, handle: 5, at: rot_n, on_pane: rot_q });
@@ -536,14 +1220,14 @@ fn component_outline(
             let (a1, a2): (u8, u8) = if sel { (230, 110) } else { (170, 80) };
             for (at, alpha) in [(*start, a1), (*end, a2)] {
                 for run in linear_guide(map, *start, *end, at) {
-                    p.add(egui::Shape::line(run, Stroke::new(1.0, Color32::from_white_alpha(alpha))));
+                    p.add(egui::Shape::line(run, Stroke::new(1.0, t.mark(alpha))));
                 }
             }
             if sel {
                 for (i, (n, q)) in [(*start, a), (*end, b)].into_iter().enumerate() {
                     let q = p.clip_rect().contains(q).then_some(q);
                     if let Some(q) = q {
-                        p.circle_stroke(q, 5.0, Stroke::new(1.5, Color32::WHITE));
+                        p.circle_stroke(q, 5.0, Stroke::new(1.5, t.photo_mark));
                         register(ui, format!("maskHandle:{}:{ci}:{i}", mask), Rect::from_center_size(q, vec2(14.0, 14.0)));
                     }
                     handles.push(MaskHandle { mask, comp: ci, handle: i as u8 + 1, at: n, on_pane: q });
@@ -704,6 +1388,7 @@ pub(super) fn runs(samples: impl IntoIterator<Item = Option<Pos2>>) -> Vec<Vec<P
 /// (clicks still on their way to the model included).
 fn object_marks(app: &LightcraftApp, p: &egui::Painter, map: &CanvasMap, d: &DevelopSettings, active: Option<u32>) {
     let pending = app.session.segmenter.pending_clicks().cloned();
+    let t = Tokens::get(p.ctx());
     for m in d.masks.iter().filter(|m| Some(m.id) == active) {
         let map = &map.for_mask(m.on_photo);
         for (k, c) in m.components.iter().enumerate() {
@@ -712,11 +1397,11 @@ fn object_marks(app: &LightcraftApp, p: &egui::Painter, map: &CanvasMap, d: &Dev
                     Some(q) => (&q.hint, &q.exclude),
                     None => (hint, exclude),
                 };
-                for (pts, col) in [(hint, Color32::from_rgb(40, 200, 90)), (exclude, Color32::from_rgb(230, 60, 60))] {
+                for (pts, col) in [(hint, t.photo_include), (exclude, t.photo_exclude)] {
                     for q in pts {
                         let q = map.screen(*q);
                         p.circle_filled(q, 5.0, col);
-                        p.circle_stroke(q, 5.0, Stroke::new(1.5, Color32::WHITE));
+                        p.circle_stroke(q, 5.0, Stroke::new(1.5, t.photo_mark));
                     }
                 }
             }
@@ -811,8 +1496,8 @@ fn brush_tool(
     let density = app.ui.brush_density.clamp(1.0, 100.0);
     // the stroke goes into the selected mask (or a new one): in its coordinates
     let map = &map.for_mask_id(d, active);
-    let long = (map.rect.width().max(map.rect.height())) as f64;
-    let r = (app.ui.brush_size as f64 * long) as f32;
+    // sized as the render sizes the stroke: on the uncropped photo's long edge
+    let r = app.ui.brush_size * map.per_long();
     if let Some(h) = resp.hover_pos() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::None);
         // (the whole canvas, not the After pane: the cursor must stay visible over the Before pane)
@@ -821,8 +1506,9 @@ fn brush_tool(
             canvas.set_invisible();
         }
         let p = &canvas;
-        p.circle_stroke(h, r, Stroke::new(1.0, Color32::WHITE));
-        p.circle_stroke(h, r * (1.0 - app.ui.brush_feather / 100.0).max(0.05), Stroke::new(1.0, Color32::from_white_alpha(120)));
+        let t = Tokens::get(ui.ctx());
+        p.circle_stroke(h, r, Stroke::new(1.0, t.photo_mark));
+        p.circle_stroke(h, r * (1.0 - app.ui.brush_feather / 100.0).max(0.05), Stroke::new(1.0, t.mark(120)));
     }
     if let Some(q) = resp.interact_pointer_pos()
         && (resp.drag_started() || resp.dragged() || resp.clicked())
@@ -1032,7 +1718,7 @@ fn grip_gestures(
             if Some(mask) != active {
                 let _ = app.run("mask.select", json!({"id": mask}));
             }
-            let _ = app.run("develop.beginInteraction", json!({"label": "Edit Mask"}));
+            let _ = app.run("develop.beginInteraction", json!({"label": crate::region::SHARP_DRAG}));
             // (read after it begins: an old mask is on the photo from then on, in its coordinates)
             if let Some(original_shape) = current_shape(app, mask, comp)
                 .or_else(|| d.masks.iter().find(|m| m.id == mask).and_then(|m| m.components.get(comp)).map(|c| c.shape.clone()))
@@ -1065,9 +1751,15 @@ fn grip_gestures(
 
 /// Where a primary release among this frame's events let go.
 fn released_at(ui: &egui::Ui) -> Option<egui::Pos2> {
+    release_event(ui).map(|(pos, _)| pos)
+}
+
+/// Where a primary release among this frame's events let go, and the modifiers held at that moment
+/// (the frame's own modifiers are those at its end, after a key lifted in the same frame).
+fn release_event(ui: &egui::Ui) -> Option<(egui::Pos2, egui::Modifiers)> {
     ui.input(|i| {
         i.events.iter().find_map(|e| match e {
-            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => Some(*pos),
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers } => Some((*pos, *modifiers)),
             _ => None,
         })
     })
@@ -1302,7 +1994,7 @@ fn mask_keys(app: &mut LightcraftApp, ui: &mut egui::Ui, map: &CanvasMap, d: &De
         if app.session.active_mask != Some(mid) {
             let _ = app.run("mask.select", json!({"id": mid}));
         }
-        let _ = app.run("develop.beginInteraction", json!({"label": "Edit Mask"}));
+        let _ = app.run("develop.beginInteraction", json!({"label": crate::region::SHARP_DRAG}));
         // (read after it begins: an old mask is on the photo from then on, in its coordinates)
         let (shape, now) = match (current_shape(app, mid, ci), current_on_photo(app, mid)) {
             (Some(s), Some(on)) => (s, map.for_mask(on)),
@@ -1351,8 +2043,9 @@ pub(super) fn pins_live(app: &LightcraftApp, resp: &egui::Response, map: &Canvas
 }
 
 pub(super) fn pin(p: &egui::Painter, c: Pos2, sel: bool) {
-    p.circle_filled(c, 6.0, if sel { Color32::from_rgb(1, 101, 221) } else { Color32::from_gray(200) });
-    p.circle_stroke(c, 6.0, Stroke::new(1.5, Color32::WHITE));
+    let t = Tokens::get(p.ctx());
+    p.circle_filled(c, 6.0, if sel { t.photo_accent_fill } else { t.photo_text_dim });
+    p.circle_stroke(c, 6.0, Stroke::new(1.5, t.photo_mark));
 }
 
 /// The pen pressure (0..1) reported this frame: the force of the latest touch or pen event that carries one (winit
@@ -1449,6 +2142,494 @@ mod pen_tests {
 #[cfg(test)]
 mod region_drag_tests {
     use super::*;
+
+    /// A 400 × 400 px loupe showing a 100 × 100 photo with these face boxes (so 0.01 is 4 px): its context, and a
+    /// frame runner.
+    fn loupe(faces: Vec<lightcraft_geom::Rect>) -> (egui::Context, impl FnMut(&[egui::Event]) -> Option<RegionEdit>) {
+        let face = |rect| lightcraft_meta::Region { rect, kind: lightcraft_meta::RegionKind::Face, name: Some("Jane".into()), description: None };
+        loupe_of(faces.into_iter().map(face).collect())
+    }
+
+    /// [`loupe`] with any regions.
+    fn loupe_of(regions: Vec<lightcraft_meta::Region>) -> (egui::Context, impl FnMut(&[egui::Event]) -> Option<RegionEdit>) {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        crate::theme::apply(&ctx);
+        crate::LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default()).install_framework(&ctx);
+        let canvas = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 400.0));
+        let frame = lightcraft_pipeline::geometry::Frame::new(100, 100, &DevelopSettings::default(), true);
+        let map = CanvasMap::new(&frame, canvas);
+        let mut photo = lightcraft_catalog::Photo::new(
+            lightcraft_catalog::PhotoId(1),
+            lightcraft_catalog::Source::Demo { scene: 0 },
+            "a.jpg",
+            "JPEG",
+            100,
+            100,
+            "2026-10-01T00:00:00",
+        );
+        photo.meta.regions = regions;
+        let mut editing = None;
+        let runner = ctx.clone();
+        let frame = move |events: &[egui::Event]| {
+            let mut edit = None;
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(canvas), events: events.to_vec(), ..Default::default() }, |ui| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+                    let p = ui.painter_at(canvas);
+                    let regions = RegionContext {
+                        photo: &photo,
+                        orient: lightcraft_geom::Orientation::Normal,
+                        hints: None,
+                        people: &[],
+                        setup: crate::panels::faces::Setup::Running,
+                        movable: true,
+                    };
+                    edit = region_overlay(ui, &p, &map, &regions, &mut editing);
+                });
+            });
+            output.textures_delta.clear();
+            edit
+        };
+        (runner, frame)
+    }
+
+    fn click(at: Pos2) -> [egui::Event; 2] {
+        let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        [press(true), press(false)]
+    }
+
+    /// An iPhone writes where it focused as a region of its own, a little smaller than the face it focused on: that one
+    /// has no box, so a drag over both moves the face.
+    #[test]
+    fn a_focus_region_leaves_the_face_under_it_its_controls() {
+        use lightcraft_meta::{Region, RegionKind};
+        let region = |kind, inset: f64| Region {
+            rect: lightcraft_geom::Rect { x0: 0.2 + inset, y0: 0.2 + inset, x1: 0.6 - inset, y1: 0.6 - inset },
+            kind,
+            name: None,
+            description: None,
+        };
+        let (_, mut frame) = loupe_of(vec![region(RegionKind::Face, 0.0), region(RegionKind::Focus, 0.02)]);
+        let at = pos2(160.0, 160.0);
+        frame(&[egui::Event::PointerMoved(at)]);
+        let [down, up] = click(at);
+        let mut edits = vec![frame(&[down])];
+        for step in [10.0, 20.0, 30.0] {
+            edits.push(frame(&[egui::Event::PointerMoved(at + vec2(step, step))]));
+        }
+        let egui::Event::PointerButton { button, pressed, modifiers, .. } = up else { return };
+        edits.push(frame(&[egui::Event::PointerButton { pos: at + vec2(30.0, 30.0), button, pressed, modifiers }]));
+        edits.push(frame(&[]));
+        let moved: Vec<usize> = edits.iter().filter_map(|e| if let Some(RegionEdit::Resize(i, _)) = e { Some(*i) } else { None }).collect();
+        assert_eq!(moved, [0], "the face moved, not the focus region");
+    }
+
+    /// A box's × stays clickable when a smaller box lies over it: reaching the × doesn't hand the controls to the
+    /// smaller box.
+    #[test]
+    fn a_face_box_keeps_its_remove_button_under_a_smaller_box() {
+        // a big box at 80..240 px (its × at about (223, 97)) and a small one over that corner at 208..240 x 80..104
+        let big = lightcraft_geom::Rect { x0: 0.2, y0: 0.2, x1: 0.6, y1: 0.6 };
+        let small = lightcraft_geom::Rect { x0: 0.52, y0: 0.2, x1: 0.6, y1: 0.26 };
+        let (_, mut frame) = loupe(vec![big, small]);
+        frame(&[egui::Event::PointerMoved(pos2(150.0, 180.0))]);
+        frame(&[]);
+        frame(&[egui::Event::PointerMoved(pos2(223.0, 97.0))]);
+        frame(&[]);
+        let [down, up] = click(pos2(223.0, 97.0));
+        let edits = [frame(&[down]), frame(&[up]), frame(&[])];
+        assert!(edits.iter().any(|e| matches!(e, Some(RegionEdit::Remove(0)))), "the big box's × removes it");
+    }
+
+    /// A box's × is in view wherever the box is: beside a small box with room on either side, inside the box when
+    /// there is none, and for a large box whose corner is out of view (zoomed in), at the edge of the view. Inside a
+    /// box it is clear of the handles.
+    #[test]
+    fn a_face_box_remove_button_stays_in_view() {
+        let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 400.0));
+        for b in [
+            Rect::from_min_max(pos2(100.0, 100.0), pos2(120.0, 120.0)),
+            Rect::from_min_max(pos2(370.0, 100.0), pos2(398.0, 120.0)),
+            Rect::from_min_max(pos2(0.0, 100.0), pos2(390.0, 120.0)),
+            Rect::from_min_max(pos2(100.0, 100.0), pos2(166.0, 166.0)),
+            Rect::from_min_max(pos2(200.0, -100.0), pos2(700.0, 300.0)),
+            Rect::from_min_max(pos2(-300.0, -300.0), pos2(700.0, 700.0)),
+            // its top edge near the view's bottom and its middle near the view's right: kept in view, the corner's ×
+            // would land on the top-middle handle
+            Rect::from_min_max(pos2(-100.0, 390.0), pos2(890.0, 1000.0)),
+            Rect::from_min_max(pos2(-100.0, -600.0), pos2(890.0, 8.0)),
+        ] {
+            let x = remove_button(b, clip);
+            assert!(clip.contains_rect(x), "{b:?}");
+            assert!(!handle_rects(b).any(|h| h.intersects(x)), "{b:?}: the × is clear of the handles");
+        }
+    }
+
+    /// The pointer on a big box keeps the big box's controls, even right beside a small box inside it; on the small
+    /// box, the small box has them.
+    #[test]
+    fn a_pointer_on_a_big_face_box_keeps_its_controls_beside_a_small_one() {
+        let ctx = egui::Context::default();
+        let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 400.0));
+        let norm = lightcraft_geom::Rect { x0: 0.0, y0: 0.0, x1: 0.1, y1: 0.1 };
+        let boxes =
+            [(norm, Rect::from_min_max(pos2(80.0, 80.0), pos2(240.0, 240.0))), (norm, Rect::from_min_max(pos2(150.0, 150.0), pos2(166.0, 166.0)))];
+        let mut hot = Vec::new();
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+            hot.push(hot_box(ui, 1, &boxes, None, Some(pos2(145.0, 158.0)), clip));
+            hot.push(hot_box(ui, 1, &boxes, None, Some(pos2(158.0, 158.0)), clip));
+        });
+        output.textures_delta.clear();
+        assert_eq!(hot, [Some(0), Some(1)]);
+    }
+
+    /// A box wholly out of view gets no controls, even with the pointer where its × would be pulled into view; a box
+    /// partly in view keeps them there.
+    #[test]
+    fn a_face_box_out_of_view_has_no_controls() {
+        let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 400.0));
+        let norm = lightcraft_geom::Rect { x0: 0.0, y0: 0.0, x1: 0.1, y1: 0.1 };
+        for (b, in_view) in [
+            (Rect::from_min_max(pos2(450.0, 100.0), pos2(520.0, 170.0)), false),
+            (Rect::from_min_max(pos2(100.0, -200.0), pos2(170.0, -130.0)), false),
+            (Rect::from_min_max(pos2(380.0, 100.0), pos2(450.0, 170.0)), true),
+        ] {
+            let x = remove_button(b, clip).center();
+            let ctx = egui::Context::default();
+            let mut hot = None;
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+                hot = hot_box(ui, 1, &[(norm, b)], None, Some(x), clip);
+            });
+            output.textures_delta.clear();
+            assert_eq!(hot.is_some(), in_view, "{b:?}, pointer on its × at {x:?}");
+        }
+    }
+
+    /// The box that had the controls keeps them while the pointer goes onto its handle inside a smaller box, but not
+    /// once another photo, or another box at its index, is shown.
+    #[test]
+    fn a_face_box_keeps_its_controls_only_while_it_is_the_same_box() {
+        let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 400.0));
+        let big = Rect::from_min_max(pos2(80.0, 80.0), pos2(240.0, 240.0));
+        // Inside the big box's top-middle handle hit area, just beyond its drawn square.
+        let handle = pos2(165.0, 80.0);
+        let small = Rect::from_min_max(pos2(145.0, 70.0), pos2(175.0, 90.0));
+        let at = |x0: f64| lightcraft_geom::Rect { x0, y0: 0.0, x1: x0 + 0.1, y1: 0.1 };
+        let first = [(at(0.2), big), (at(0.4), small)];
+        for (photo, moved, keeps) in [(1, false, true), (2, false, false), (1, true, false)] {
+            let next = if moved { [(at(0.3), big), (at(0.4), small)] } else { first };
+            let ctx = egui::Context::default();
+            let mut hot = Vec::new();
+            for (photo, boxes, pointer) in [(1, first, pos2(100.0, 200.0)), (photo, next, handle)] {
+                let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+                    hot.push(hot_box(ui, photo, &boxes, None, Some(pointer), clip));
+                });
+                output.textures_delta.clear();
+            }
+            assert_eq!(hot, [Some(0), Some(if keeps { 0 } else { 1 })], "photo {photo}, moved {moved}");
+        }
+    }
+
+    /// A small box inside a big one: coming from the big box, the pointer reaches the outer half of the small box's
+    /// corner handle, where the square is drawn, and the small box has the controls there.
+    #[test]
+    fn a_pointer_from_a_big_face_box_reaches_a_small_boxs_handle() {
+        let ctx = egui::Context::default();
+        let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 400.0));
+        let norm = lightcraft_geom::Rect { x0: 0.0, y0: 0.0, x1: 0.1, y1: 0.1 };
+        let (big, small) = (Rect::from_min_max(pos2(80.0, 80.0), pos2(240.0, 240.0)), Rect::from_min_max(pos2(150.0, 150.0), pos2(166.0, 166.0)));
+        let boxes = [(norm, big), (norm, small)];
+        // on the big box, then just outside the small box's top-left corner, on that corner's square
+        let outside_corner = small.min - vec2(HANDLE_SQUARE / 2.0 - 1.0, HANDLE_SQUARE / 2.0 - 1.0);
+        assert!(big.contains(outside_corner) && !small.contains(outside_corner));
+        let mut hot = Vec::new();
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+            hot.push(hot_box(ui, 1, &boxes, None, Some(pos2(120.0, 120.0)), clip));
+            hot.push(hot_box(ui, 1, &boxes, None, Some(outside_corner), clip));
+        });
+        output.textures_delta.clear();
+        assert_eq!(hot, [Some(0), Some(1)]);
+    }
+
+    /// A small box over a big box's corner: on the small box, the small box has the controls; on the big box's corner
+    /// square there, the big box has them, and off it again the small box.
+    #[test]
+    fn a_big_face_boxs_corner_inside_a_small_box_can_be_reached() {
+        let ctx = egui::Context::default();
+        let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 400.0));
+        let norm = lightcraft_geom::Rect { x0: 0.0, y0: 0.0, x1: 0.1, y1: 0.1 };
+        let (big, small) = (Rect::from_min_max(pos2(80.0, 80.0), pos2(240.0, 240.0)), Rect::from_min_max(pos2(220.0, 220.0), pos2(280.0, 280.0)));
+        let boxes = [(norm, big), (norm, small)];
+        let corner = big.max - vec2(1.0, 1.0);
+        assert!(small.contains(corner));
+        let mut hot = Vec::new();
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+            for at in [pos2(260.0, 260.0), corner, pos2(260.0, 260.0)] {
+                hot.push(hot_box(ui, 1, &boxes, None, Some(at), clip));
+            }
+        });
+        output.textures_delta.clear();
+        assert_eq!(hot, [Some(1), Some(0), Some(1)]);
+    }
+
+    /// A small box inside a bigger one keeps its controls while the pointer crosses the gap between it and its ×.
+    #[test]
+    fn a_small_face_box_keeps_its_controls_on_the_way_to_its_remove_button() {
+        let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 400.0));
+        let norm = lightcraft_geom::Rect { x0: 0.0, y0: 0.0, x1: 0.1, y1: 0.1 };
+        for size in [40.0_f32, 48.0, 56.0, 64.0] {
+            for step in [2.0_f32, 5.0] {
+                for small_first in [false, true] {
+                    let big = (norm, Rect::from_min_max(pos2(20.0, 20.0), pos2(380.0, 380.0)));
+                    let small = (norm, Rect::from_min_size(pos2(100.0, 100.0), vec2(size, size)));
+                    let (boxes, small_i) = if small_first { ([small, big], 0) } else { ([big, small], 1) };
+                    let x = remove_button(small.1, clip).center();
+                    let ctx = egui::Context::default();
+                    let mut at = small.1.center();
+                    let mut last = None;
+                    loop {
+                        let pointer = at;
+                        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+                            last = hot_box(ui, 1, &boxes, None, Some(pointer), clip);
+                        });
+                        output.textures_delta.clear();
+                        assert_eq!(last, Some(small_i), "size {size}, step {step}, pointer {pointer:?}");
+                        if at.distance(x) < 0.5 {
+                            break;
+                        }
+                        let d = x - at;
+                        at += if d.length() <= step { d } else { d.normalized() * step };
+                    }
+                }
+            }
+        }
+    }
+
+    /// The "Add name" invitation of a nameless face under the pointer sits against it, however many nameless faces
+    /// are beside it.
+    #[test]
+    fn a_hovered_face_invites_a_name_against_it_among_many() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        crate::theme::apply(&ctx);
+        let canvas = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 400.0));
+        // ten 24 px boxes side by side, 4 px apart: each invitation is wider than a box and its gap
+        let boxes: Vec<(lightcraft_geom::Rect, Rect)> = (0..10u8)
+            .map(|i| {
+                let s = Rect::from_min_size(pos2(20.0 + f32::from(i) * 28.0, 200.0), vec2(24.0, 24.0));
+                let n = |v: f32| f64::from(v) / 400.0;
+                (lightcraft_geom::Rect { x0: n(s.left()), y0: n(s.top()), x1: n(s.right()), y1: n(s.bottom()) }, s)
+            })
+            .collect();
+        let mut photo = lightcraft_catalog::Photo::new(
+            lightcraft_catalog::PhotoId(1),
+            lightcraft_catalog::Source::Demo { scene: 0 },
+            "a.jpg",
+            "JPEG",
+            100,
+            100,
+            "2026-10-01T00:00:00",
+        );
+        photo.meta.regions = boxes
+            .iter()
+            .map(|(rect, _)| lightcraft_meta::Region { rect: *rect, kind: lightcraft_meta::RegionKind::Face, name: None, description: None })
+            .collect();
+        let mut against = None;
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(canvas), ..Default::default() }, |ui| {
+            let regions = RegionContext {
+                photo: &photo,
+                orient: lightcraft_geom::Orientation::Normal,
+                hints: None,
+                people: &[],
+                setup: crate::panels::faces::Setup::Running,
+                movable: true,
+            };
+            let labels = layout_labels(&ui.painter_at(canvas), &regions, &boxes, (false, Some(boxes[8].1.center())), canvas, (vec2(14.0, 7.0), 5.0));
+            against = labels[8].as_ref().map(|l| l.invitation && l.caret.is_some());
+        });
+        output.textures_delta.clear();
+        assert_eq!(against, Some(true), "the hovered face's invitation has its caret on the face");
+    }
+
+    /// Invitations that show together don't overlap, also when the pointer is on one's label inside another's box.
+    #[test]
+    fn invitations_shown_together_stay_apart() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        crate::theme::apply(&ctx);
+        let canvas = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 400.0));
+        // the labels of these screen boxes, with the pointer where it is (nameless faces on a 100 × 100 photo)
+        let labels_of = |screen: &[Rect], pointer: Option<Pos2>| -> Vec<Rect> {
+            let boxes: Vec<(lightcraft_geom::Rect, Rect)> = screen
+                .iter()
+                .map(|s| {
+                    let n = |v: f32| f64::from(v) / 400.0;
+                    (lightcraft_geom::Rect { x0: n(s.left()), y0: n(s.top()), x1: n(s.right()), y1: n(s.bottom()) }, *s)
+                })
+                .collect();
+            let mut photo = lightcraft_catalog::Photo::new(
+                lightcraft_catalog::PhotoId(1),
+                lightcraft_catalog::Source::Demo { scene: 0 },
+                "a.jpg",
+                "JPEG",
+                100,
+                100,
+                "2026-10-01T00:00:00",
+            );
+            photo.meta.regions = boxes
+                .iter()
+                .map(|(rect, _)| lightcraft_meta::Region { rect: *rect, kind: lightcraft_meta::RegionKind::Face, name: None, description: None })
+                .collect();
+            let mut rects = Vec::new();
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(canvas), ..Default::default() }, |ui| {
+                let regions = RegionContext {
+                    photo: &photo,
+                    orient: lightcraft_geom::Orientation::Normal,
+                    hints: None,
+                    people: &[],
+                    setup: crate::panels::faces::Setup::Running,
+                    movable: true,
+                };
+                let labels = layout_labels(&ui.painter_at(canvas), &regions, &boxes, (false, pointer), canvas, (vec2(14.0, 7.0), 5.0));
+                rects = labels.iter().filter_map(|l| l.as_ref().map(|l| l.rect)).collect();
+            });
+            output.textures_delta.clear();
+            rects
+        };
+        // a small box A, and where its invitation goes
+        let a = Rect::from_min_max(pos2(100.0, 200.0), pos2(124.0, 224.0));
+        let label_a = labels_of(&[a], None)[0];
+        // a large box B that starts just above A's label's bottom edge, so the pointer on the foot of A's label is in
+        // B (and not near A), and whose own invitation, above it, would lie over A's label
+        let b = Rect::from_min_max(pos2(a.center().x - 50.0, label_a.bottom() - 6.0), pos2(a.center().x + 50.0, label_a.bottom() + 64.0));
+        let pointer = pos2(label_a.center().x, label_a.bottom() - 2.0);
+        assert!(b.contains(pointer) && !a.expand(3.0).contains(pointer), "the pointer is on A's label, in B and not near A");
+        let shown = labels_of(&[a, b], Some(pointer));
+        assert_eq!(shown[0], label_a, "A's invitation is where it was");
+        assert!(!shown[0].intersects(shown[1]), "{shown:?}");
+    }
+
+    /// The names of faces outside the view stay outside it, and take no room from the names in view, also when their
+    /// boxes overlap each other.
+    #[test]
+    fn names_of_faces_outside_the_view_are_not_pulled_into_it() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        crate::theme::apply(&ctx);
+        let canvas = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 400.0));
+        let labels_of = |screen: &[Rect]| -> Vec<Rect> {
+            let boxes: Vec<(lightcraft_geom::Rect, Rect)> = screen
+                .iter()
+                .map(|s| {
+                    let n = |v: f32| f64::from(v) / 400.0;
+                    (lightcraft_geom::Rect { x0: n(s.left()), y0: n(s.top()), x1: n(s.right()), y1: n(s.bottom()) }, *s)
+                })
+                .collect();
+            let mut photo = lightcraft_catalog::Photo::new(
+                lightcraft_catalog::PhotoId(1),
+                lightcraft_catalog::Source::Demo { scene: 0 },
+                "a.jpg",
+                "JPEG",
+                100,
+                100,
+                "2026-10-01T00:00:00",
+            );
+            photo.meta.regions = boxes
+                .iter()
+                .map(|(rect, _)| lightcraft_meta::Region {
+                    rect: *rect,
+                    kind: lightcraft_meta::RegionKind::Face,
+                    name: Some("Jane Doe".into()),
+                    description: None,
+                })
+                .collect();
+            let mut rects = Vec::new();
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(canvas), ..Default::default() }, |ui| {
+                let regions = RegionContext {
+                    photo: &photo,
+                    orient: lightcraft_geom::Orientation::Normal,
+                    hints: None,
+                    people: &[],
+                    setup: crate::panels::faces::Setup::Running,
+                    movable: true,
+                };
+                let labels = layout_labels(&ui.painter_at(canvas), &regions, &boxes, (false, None), canvas, (vec2(14.0, 7.0), 5.0));
+                rects = labels.iter().map(|l| l.as_ref().map_or(Rect::NOTHING, |l| l.rect)).collect();
+            });
+            output.textures_delta.clear();
+            rects
+        };
+        let seen = Rect::from_min_max(pos2(150.0, 300.0), pos2(190.0, 340.0));
+        let alone = labels_of(&[seen])[0];
+        let off = [
+            // two overlapping boxes straight below the view
+            Rect::from_min_max(pos2(150.0, 500.0), pos2(210.0, 560.0)),
+            Rect::from_min_max(pos2(170.0, 510.0), pos2(230.0, 570.0)),
+            // a row of them above and to the left, and another below and to the right
+            Rect::from_min_max(pos2(-300.0, -200.0), pos2(-250.0, -150.0)),
+            Rect::from_min_max(pos2(-280.0, -190.0), pos2(-230.0, -140.0)),
+            Rect::from_min_max(pos2(600.0, 500.0), pos2(650.0, 550.0)),
+            Rect::from_min_max(pos2(620.0, 510.0), pos2(670.0, 560.0)),
+        ];
+        let mut screen = off.to_vec();
+        screen.push(seen);
+        let labels = labels_of(&screen);
+        for (label, b) in labels.iter().zip(&screen).take(off.len()) {
+            assert!(!label.intersects(canvas), "the name of the face at {b:?} is out of view, at {label:?}");
+        }
+        assert_eq!(labels[off.len()], alone, "the names out of view take no room from the one in view");
+    }
+
+    /// A drag left over from another photo doesn't move a box of the one shown now, whether or not that photo has a
+    /// box at the drag's index.
+    #[test]
+    fn a_drag_from_another_photo_is_dropped() {
+        for index in [0, 5] {
+            let (ctx, mut frame) = loupe(vec![lightcraft_geom::Rect { x0: 0.2, y0: 0.2, x1: 0.4, y1: 0.4 }]);
+            frame(&[]);
+            // the overlay keeps its drag in the context's data; this one is from photo 2, and the loupe shows photo 1
+            let stale = Drag { photo: 2, index, rect: lightcraft_geom::Rect { x0: 0.1, y0: 0.1, x1: 0.2, y1: 0.2 } };
+            ctx.data_mut(|d| d.insert_temp(egui::Id::unique("region-drag"), stale));
+            frame(&[egui::Event::PointerMoved(pos2(120.0, 120.0))]);
+            frame(&[]);
+            assert!(ctx.data(|d| d.get_temp::<Drag>(egui::Id::unique("region-drag"))).is_none(), "the stale drag at {index} is dropped");
+        }
+    }
+
+    /// egui drops its own drag when another button comes up (a stray secondary click) or the pointer is reported gone
+    /// for a moment, with the primary button still held: a dragged corner and a dragged body both follow the pointer to
+    /// where the drag is let go all the same. So does one nothing interrupts, whose first move already leaves the box.
+    #[test]
+    fn a_face_box_drag_goes_on_when_egui_drops_its_own() {
+        let button = |pos, button, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE };
+        let (primary, secondary) = (egui::PointerButton::Primary, egui::PointerButton::Secondary);
+        let mut failed = Vec::new();
+        // the box is at 80..160 px on screen: its bottom-right corner, then its body
+        for start in [pos2(160.0, 160.0), pos2(120.0, 120.0)] {
+            let at = |by: f32| start + vec2(by, by);
+            let click = vec![button(at(20.0), secondary, true), button(at(20.0), secondary, false)];
+            for (what, interruption) in [("nothing", vec![]), ("secondary click", click), ("pointer gone", vec![egui::Event::PointerGone])] {
+                let (_, mut frame) = loupe(vec![lightcraft_geom::Rect { x0: 0.2, y0: 0.2, x1: 0.4, y1: 0.4 }]);
+                frame(&[egui::Event::PointerMoved(start)]);
+                frame(&[]);
+                frame(&[button(start, primary, true)]);
+                frame(&[egui::Event::PointerMoved(at(10.0))]);
+                frame(&[egui::Event::PointerMoved(at(20.0))]);
+                for event in interruption {
+                    frame(&[event]);
+                }
+                frame(&[egui::Event::PointerMoved(at(50.0))]);
+                frame(&[egui::Event::PointerMoved(at(80.0))]);
+                let edits = [frame(&[button(at(80.0), primary, false)]), frame(&[]), frame(&[])];
+                let moved = edits.into_iter().flatten().find_map(|e| if let RegionEdit::Resize(0, r) = e { Some(r) } else { None });
+                // 80 px on the 400 px photo
+                if !moved.is_some_and(|r| (r.x1 - 0.6).abs() < 0.02 && (r.y1 - 0.6).abs() < 0.02) {
+                    failed.push((what, start, moved));
+                }
+            }
+        }
+        assert!(failed.is_empty(), "{failed:?}");
+    }
 
     /// Dragging the body of a face box (not a handle) moves the whole box by the drag, keeps its
     /// size, and stays inside the photo; the move is reported once, on release.

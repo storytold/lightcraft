@@ -32,7 +32,7 @@
 //! (issue #1504).
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use lightcraft_raster::Rgba8;
@@ -83,6 +83,7 @@ pub struct DiskCache {
     pub hits: AtomicU64,
     pub misses: AtomicU64,
     pub writes: AtomicU64,
+    pruned: AtomicBool,
     /// The thumbnails read in this session: a full cache lets them go last ([`Self::prune`]).
     read: Mutex<std::collections::HashSet<u128>>,
     /// Asked before anything in the folder is written, renamed or removed (issue #3240).
@@ -94,20 +95,34 @@ pub struct DiskCache {
 /// entry past it, so what is written is always read back.
 const MAX_ENTRY_BYTES: u64 = 2 << 30;
 
+fn open_entry(path: &Path) -> std::io::Result<std::fs::File> {
+    // A FIFO can wait for a writer before we get a handle to check.
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    options.open(path)
+}
+
+struct Entry {
+    file: std::fs::File,
+    bytes: Vec<u8>,
+}
+
 /// The entry at `path`: the OPENED file must be a regular file within [`MAX_ENTRY_BYTES`] (a link planted in the cache
 /// to an endless source or a FIFO is not read to EOF).
-fn read_regular(path: &Path) -> std::io::Result<Vec<u8>> {
+fn read_regular(path: &Path) -> std::io::Result<Entry> {
     use std::io::Read;
-    let f = std::fs::File::open(path)?;
+    let f = open_entry(path)?;
     if !f.metadata()?.is_file() {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
     }
     let mut b = Vec::new();
-    f.take(MAX_ENTRY_BYTES + 1).read_to_end(&mut b)?;
+    (&f).take(MAX_ENTRY_BYTES + 1).read_to_end(&mut b)?;
     if b.len() as u64 > MAX_ENTRY_BYTES {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "cache entry too large"));
     }
-    Ok(b)
+    Ok(Entry { file: f, bytes: b })
 }
 
 impl DiskCache {
@@ -119,6 +134,7 @@ impl DiskCache {
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             writes: AtomicU64::new(0),
+            pruned: AtomicBool::new(false),
             read: Mutex::new(Default::default()),
             gate: OnceLock::new(),
         }
@@ -173,31 +189,31 @@ impl DiskCache {
 
     /// The file's bytes: under its name, or under the name it had before ([`OLD_EXT`]), which
     /// it then no longer has.
-    fn read(&self, key: Hash128) -> Option<(PathBuf, Vec<u8>)> {
+    fn read(&self, key: Hash128) -> Option<(PathBuf, Entry)> {
         let p = self.path(key);
         // a shard that is a symlink (or junction) leads outside the cache: nothing is read
         // through it, under either name
         if !p.parent().is_some_and(is_real_dir) {
             return None;
         }
-        if let Ok(bytes) = read_regular(&p) {
-            return Some((p, bytes));
+        if let Ok(entry) = read_regular(&p) {
+            return Some((p, entry));
         }
         let old = self.named(key, OLD_EXT);
-        let Ok(bytes) = read_regular(&old) else {
+        let Ok(entry) = read_regular(&old) else {
             // (taken over by the tidying between the two looks: it is under the new name now)
-            return read_regular(&p).ok().map(|bytes| (p, bytes));
+            return read_regular(&p).ok().map(|entry| (p, entry));
         };
         // (taken over; if that can't be done, or the gate keeps the folder closed, it is read where
         // it is, and tried again next time)
         match self.writable().then(|| std::fs::rename(&old, &p)) {
-            Some(Ok(())) => Some((p, bytes)),
-            _ => Some((old, bytes)),
+            Some(Ok(())) => Some((p, entry)),
+            _ => Some((old, entry)),
         }
     }
 
     pub fn get(&self, key: Hash128) -> Option<Rgba8> {
-        let Some((p, bytes)) = self.read(key) else {
+        let Some((p, Entry { file, bytes })) = self.read(key) else {
             self.misses.fetch_add(1, Ordering::Relaxed);
             return None;
         };
@@ -209,12 +225,17 @@ impl DiskCache {
                 // brought forward (for the sessions after).
                 self.read.lock().unwrap_or_else(|e| e.into_inner()).insert(key.0);
                 let now = std::time::SystemTime::now();
-                let unused = std::fs::metadata(&p).and_then(|m| m.modified()).ok().and_then(|at| now.duration_since(at).ok());
-                if unused.is_some_and(|d| d > STALE)
-                    && self.writable()
-                    && let Ok(f) = std::fs::File::options().write(true).open(&p)
-                {
-                    let _ = f.set_modified(now);
+                let unused = file.metadata().and_then(|m| m.modified()).ok().and_then(|at| now.duration_since(at).ok());
+                if unused.is_some_and(|d| d > STALE) && self.writable() {
+                    // On Unix use the handle we read. A new write open can wait for
+                    // a FIFO reader or touch a different file after a name swap.
+                    #[cfg(unix)]
+                    let _ = file.set_modified(now);
+                    // Windows needs write access to set file times.
+                    #[cfg(not(unix))]
+                    if let Ok(f) = std::fs::File::options().write(true).open(&p) {
+                        let _ = f.set_modified(now);
+                    }
                 }
                 Some(img)
             }
@@ -238,7 +259,7 @@ impl DiskCache {
         if !p.parent().is_some_and(is_real_dir) {
             return None;
         }
-        let mut f = std::fs::File::open(&p).or_else(|_| std::fs::File::open(self.named(key, OLD_EXT))).ok()?;
+        let mut f = open_entry(&p).or_else(|_| open_entry(&self.named(key, OLD_EXT))).ok()?;
         // an entry `get` would refuse (not a regular file, or past the byte cap) is not reported as kept
         let meta = f.metadata().ok()?;
         if !meta.is_file() || meta.len() > MAX_ENTRY_BYTES {
@@ -442,6 +463,11 @@ impl DiskCache {
         })
     }
 
+    /// Whether a prune removed entries since the cache owner last checked.
+    pub fn take_pruned(&self) -> bool {
+        self.pruned.swap(false, Ordering::AcqRel)
+    }
+
     /// Remove least recently used files until the cache is at most 80 % of its budget: by the
     /// date of each file, the ones read in this session last.
     pub fn prune(&self) {
@@ -467,6 +493,7 @@ impl DiskCache {
         }
         // (what is gone is no longer "read this session": the set holds only what is there)
         if !gone.is_empty() {
+            self.pruned.store(true, Ordering::Release);
             let mut read = self.read.lock().unwrap_or_else(|e| e.into_inner());
             for key in gone {
                 read.remove(&key);

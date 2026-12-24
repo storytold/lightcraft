@@ -9,6 +9,7 @@ use lightcraft_develop::{DevelopSettings, Spot};
 use lightcraft_geom::Point;
 use lightcraft_gpu::{Output, wgpu};
 use lightcraft_pipeline::{Overlay, PixelWindow, Quality, RenderRequest, SourceInfo, StageCache};
+use lightcraft_raster::Histogram;
 
 /// A device made the way eframe makes the window's (adapter limits, the window's backends).
 fn window_device() -> Option<(wgpu::Device, wgpu::Queue, wgpu::AdapterInfo)> {
@@ -51,8 +52,8 @@ fn display_renders_match_readback_renders() {
     s.effects.clarity = 20.0;
     s.detail.nr_luminance = 20.0;
     s.grain.amount = 20.0;
-    // widths that are and aren't a multiple of 64 texels (row padding), draft and full quality
-    for (w, h, quality) in [(640, 427, Quality::Full), (1000, 667, Quality::Draft), (1024, 683, Quality::Full)] {
+    // Row padding, draft and full quality, and histogram subsampling over one megapixel.
+    for (w, h, quality) in [(640, 427, Quality::Full), (1000, 667, Quality::Draft), (1280, 801, Quality::Full)] {
         let src = Arc::new(lightcraft_scenes::demo_library()[0].render(w, h));
         let req = RenderRequest { quality, ..RenderRequest::fit(w, h) };
         let stages = StageCache::default();
@@ -63,6 +64,7 @@ fn display_renders_match_readback_renders() {
                 let shown = lightcraft_gpu::read_texture(&device, &queue, &frame.texture, frame.width, frame.height).expect("readback");
                 assert!(shown.data == pixels.image.data, "{w}×{h}: the texture holds the readback's pixels");
                 assert_eq!(histogram, pixels.histogram);
+                assert_eq!(histogram, Histogram::of_srgb8(&shown), "{w}×{h}: CPU histogram");
             }
             Output::Image(_) => panic!("{w}×{h}: expected a texture"),
         }

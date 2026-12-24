@@ -100,10 +100,10 @@ impl Fixture {
     fn screen(&mut self, available: bool) {
         let count = self.screens.clone();
         self.app.services.screen_profile = available.then(|| {
-            Box::new(move || {
+            crate::ScreenProfile::Poll(Box::new(move || {
                 count.fetch_add(1, Ordering::SeqCst);
                 None
-            }) as crate::services::ScreenProfileFn
+            }))
         });
     }
     fn offer(&mut self, paths: &[&str]) {
@@ -124,7 +124,7 @@ impl Fixture {
     }
     fn state(&self) -> Value {
         let s = &self.app.session;
-        json!({"settings":self.app.ui.settings,"catalog":s.catalog,"selection":s.selection,"filter":s.filter,"undo":format!("{:?}",s.undo),"redo":format!("{:?}",s.redo),"commits":s.commits(),"journal":s.journal,"prefs":self.files.get("prefs.json"),"renderer":self.app.renderer.display().map(|d|d.describe()),"displayApplied":self.app.display_applied,"displayError":self.app.display_error,"screenProfile":self.app.screen_profile,"screenRead":self.app.screen_profile_read})
+        json!({"settings":self.app.ui.settings,"catalog":s.catalog,"selection":s.selection,"filter":s.filter,"undo":format!("{:?}",s.undo),"redo":format!("{:?}",s.redo),"commits":s.commits(),"journal":s.journal,"prefs":self.files.get("prefs.json"),"renderer":self.app.renderer.display().map(|d|d.describe()),"displayApplied":self.app.display_applied,"displayError":self.app.display_error,"screenProfile":self.app.screen_profile.as_deref(),"screenRead":self.app.screen_profile_read})
     }
     fn only_profile(&self, before: &Value, path: &str, calls: usize) {
         let mut expected = before.clone();
