@@ -3990,8 +3990,13 @@ fn a_later_edited_catalog_row_replaces_the_earlier_rows_settings() {
 /// (an Upright transform) is one.
 #[test]
 fn a_later_catalog_row_with_only_metadata_in_its_packet_keeps_the_earlier_rows_settings() {
-    for digest in ["", r#"xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:AutoToneDigest="0123456789ABCDEF""#] {
-        assert!(later_row_keeps_exposure(digest), "{digest:?}: the first row's exposure stays");
+    // (a slider left at Lightroom's deferred value names no setting either)
+    for extra in [
+        "",
+        r#"xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:AutoToneDigest="0123456789ABCDEF""#,
+        r#"xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Contrast2012="-999999""#,
+    ] {
+        assert!(later_row_keeps_exposure(extra), "{extra:?}: the first row's exposure stays");
     }
     // (a packet with only an Upright transform is an edit, though no setting maps it: the row is the whole edit, as
     // alone, and starts from the stored settings)

@@ -2114,17 +2114,27 @@ fn library_row_start(
     let Some(staged) = planned.get(&stored.id) else { return stored.clone() };
     let mut p = staged.clone();
     // (a packet of bookkeeping alone, such as a digest, maps to no setting and warns of nothing but skipped metadata;
-    // an adjustment no setting maps, an Upright transform say, warns of itself)
+    // an adjustment no setting maps, an Upright transform say, warns of itself; a slider left unset, Lightroom's
+    // deferred value, warns as unmapped but changes nothing)
     let packet_edit = || {
-        !src.xmp.is_empty()
-            && crate::sidecar::parse_sidecar(&src.xmp, crate::crs::Target::for_photo(stored)).is_ok_and(|sc| match &sc.develop {
-                Some(crate::sidecar::DevelopPatch::Full(_)) => true,
-                Some(crate::sidecar::DevelopPatch::Partial(v)) => {
-                    v.as_object().is_none_or(|o| !o.is_empty())
-                        || sc.warnings.iter().any(|w| w.code != crate::import::ImportWarningCode::SkippedXmpMetadata)
-                }
-                None => false,
-            })
+        if src.xmp.is_empty() {
+            return false;
+        }
+        let props = lightcraft_meta::parse_xmp(&src.xmp).map(|d| d.properties).unwrap_or_default();
+        let deferred =
+            |field: &String| props.get(&format!("crs:{field}")).is_some_and(|v| !v.is_empty() && v.iter().all(|s| crate::crs::is_deferred(s)));
+        crate::sidecar::parse_sidecar(&src.xmp, crate::crs::Target::for_photo(stored)).is_ok_and(|sc| match &sc.develop {
+            Some(crate::sidecar::DevelopPatch::Full(_)) => true,
+            Some(crate::sidecar::DevelopPatch::Partial(v)) => {
+                v.as_object().is_none_or(|o| !o.is_empty())
+                    || sc.warnings.iter().any(|w| match w.code {
+                        crate::import::ImportWarningCode::SkippedXmpMetadata => false,
+                        crate::import::ImportWarningCode::UnmappedXmp => !w.fields.iter().all(deferred),
+                        _ => true,
+                    })
+            }
+            None => false,
+        })
     };
     if !src.untouched && (!src.settings.is_empty() || packet_edit()) {
         StartState::of(stored, files.kept_own_profile_photos.contains(&stored.id.0)).restore(&mut p, kept);

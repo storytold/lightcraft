@@ -211,15 +211,25 @@ fn num(props: &Props, k: &str) -> Option<f64> {
 
 /// A CRS number, excluding Lightroom's deferred/unset sentinel before any mapping or clamping.
 pub(crate) fn parse_num(s: &str) -> Option<f64> {
+    raw_num(s).filter(|v| v.is_finite() && *v != DEFERRED)
+}
+
+/// Whether a CRS value is Lightroom's deferred/unset sentinel: a slider the packet names but leaves as it was.
+pub(crate) fn is_deferred(s: &str) -> bool {
+    raw_num(s) == Some(DEFERRED)
+}
+
+const DEFERRED: f64 = -999999.0;
+
+fn raw_num(s: &str) -> Option<f64> {
     let s = s.trim();
     let s = s.strip_prefix('+').unwrap_or(s);
-    let value = if let Some((n, d)) = s.split_once('/') {
+    if let Some((n, d)) = s.split_once('/') {
         let (n, d) = (n.trim().parse::<f64>().ok()?, d.trim().parse::<f64>().ok()?);
-        (d != 0.0).then_some(n / d)?
+        (d != 0.0).then_some(n / d)
     } else {
-        s.parse::<f64>().ok()?
-    };
-    (value.is_finite() && value != -999999.0).then_some(value)
+        s.parse::<f64>().ok()
+    }
 }
 
 fn boolean(props: &Props, k: &str) -> Option<bool> {
