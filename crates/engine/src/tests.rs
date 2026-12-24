@@ -1712,6 +1712,36 @@ fn before_is_the_import_state_and_can_be_set_copied_and_swapped() {
     assert_ne!(k1, k2);
 }
 
+/// Copy Before to After and Swap give the photo what the Before side shows: the before settings in
+/// the photo's current crop and rotation, also when the Before was chosen before the photo was cropped.
+#[test]
+fn copying_or_swapping_the_before_settings_keeps_the_crop_and_rotation() {
+    for (command, custom_before) in [("beforeAfter.copyBeforeToAfter", false), ("beforeAfter.swap", false), ("beforeAfter.copyBeforeToAfter", true)] {
+        let mut s = demo();
+        let import = s.catalog.photo(s.active().unwrap()).unwrap().import_defaults();
+        s.execute("develop.set", &json!({"values": {"light.exposure": 1.5}})).unwrap();
+        if custom_before {
+            s.execute("beforeAfter.setBefore", &json!({"source": "current"})).unwrap();
+        }
+        s.execute("crop.set", &json!({"rect": [0.1, 0.1, 0.9, 0.7]})).unwrap();
+        s.execute("photo.rotateRight", &json!({})).unwrap();
+        s.execute("develop.set", &json!({"values": {"light.exposure": -1.0}})).unwrap();
+        let edited = active_dev(&s);
+        assert_ne!((edited.crop, edited.orientation), (import.crop, import.orientation), "{command}: cropped and rotated");
+        s.execute(command, &json!({})).unwrap();
+        let after = active_dev(&s);
+        assert_eq!((after.crop, after.orientation), (edited.crop, edited.orientation), "{command}, custom before {custom_before}");
+        let before_exposure = if custom_before { 1.5 } else { import.light.exposure };
+        assert_eq!(after.light.exposure, before_exposure, "{command}: the before side's adjustments");
+        if command == "beforeAfter.swap" {
+            // (swapping back returns the edit, still in the same crop and rotation)
+            s.execute(command, &json!({})).unwrap();
+            let back = active_dev(&s);
+            assert_eq!((back.crop, back.orientation, back.light.exposure), (edited.crop, edited.orientation, -1.0));
+        }
+    }
+}
+
 /// A preset made or updated from a photo that is not a negative leaves a negative converted;
 /// Sync states the whole conversion, so it switches it off.
 #[test]
@@ -3000,6 +3030,45 @@ fn mask_components_invert_duplicate_rename_change_mode_and_delete() {
     }
     assert!(active_dev(&s).masks.is_empty());
     assert_eq!(s.active_mask, None);
+}
+
+/// Deleting the last component of another mask (by id) deletes that mask and keeps the selection;
+/// deleting the selected mask's last component moves the selection to a mask that is left.
+#[test]
+fn mask_component_delete_of_another_mask_keeps_the_selection() {
+    let mut s = demo();
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        s.execute("mask.add", &json!({"kind": "linear"})).unwrap();
+        ids.push(s.active_mask.unwrap());
+    }
+    let has = |s: &Session, id: u32| active_dev(s).masks.iter().any(|m| m.id == id);
+    s.execute("mask.select", &json!({"id": ids[0]})).unwrap();
+    let out = s.execute("mask.component", &json!({"id": ids[1], "component": 0, "action": "delete"})).unwrap();
+    assert!(!has(&s, ids[1]));
+    assert_eq!(s.active_mask, Some(ids[0]));
+    assert_eq!(out["activeMask"], json!(ids[0]));
+    s.execute("mask.component", &json!({"component": 0, "action": "delete"})).unwrap();
+    assert!(!has(&s, ids[0]));
+    assert_eq!(s.active_mask, Some(ids[2]));
+}
+
+/// Undoing "add mask" leaves the mask it took away selected; deleting another mask's last component then selects
+/// a mask that exists.
+#[test]
+fn mask_component_delete_replaces_a_selection_that_undo_took_away() {
+    let mut s = demo();
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        s.execute("mask.add", &json!({"kind": "linear"})).unwrap();
+        ids.push(s.active_mask.unwrap());
+    }
+    s.undo_step().unwrap();
+    let left = |s: &Session| active_dev(s).masks.iter().map(|m| m.id).collect::<Vec<_>>();
+    assert_eq!(left(&s), ids[..2]);
+    s.execute("mask.component", &json!({"id": ids[1], "component": 0, "action": "delete"})).unwrap();
+    assert_eq!(left(&s), ids[..1]);
+    assert_eq!(s.active_mask, Some(ids[0]));
 }
 
 #[test]

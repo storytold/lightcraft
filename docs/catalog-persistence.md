@@ -87,7 +87,7 @@ copies of the files beside the library, byte for byte:
   an older version may refuse them.) Until then, changes
   go on being appended to the library as it is, so that they can be saved at all where there is no room for a copy of
   its files. Changes carrying enabled infrared settings require a format 30 snapshot first. Changes carrying a
-  country code require a format 31 snapshot first; when that snapshot can't be written, setting a code (typed, pasted
+  country code require a format 32 snapshot first; when that snapshot can't be written, setting a code (typed, pasted
   or from a metadata preset, at import too) is refused, so that later changes still save. If an older snapshot or
   a replayed log record already contains enabled infrared settings, the library requires a successful upgrade to
   open. (If the session ends without that snapshot, the next open keeps the log as it is then, which holds

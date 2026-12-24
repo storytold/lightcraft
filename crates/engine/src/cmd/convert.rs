@@ -280,6 +280,7 @@ struct PlannedConversion {
 
 fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "photo.convertToDng";
+    s.refuse_while_trashing(C)?;
     let mut seen = std::collections::HashSet::new();
     let ids: Vec<_> = s.targets(p)?.into_iter().filter(|id| seen.insert(*id)).collect();
     let mut prepared = false;
@@ -545,6 +546,7 @@ pub fn specs() -> Vec<CommandSpec> {
 /// A photo that fails after another got its copy is reported in the result's `notMade`, not as an error.
 fn edit_external(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "photo.editExternal";
+    s.refuse_while_trashing(C)?;
     let mut ids = s.targets(p)?;
     // one copy a photo, however often `ids` names it: never both copied and in `notMade`
     let mut named = std::collections::HashSet::new();
@@ -732,12 +734,20 @@ pub(crate) fn content_facts_op(
     format: &str,
     info: &crate::media::ProbeInfo,
 ) -> Option<Op> {
-    let preview_checked = lightcraft_catalog::preview_stamp_for(format, &info.preview_only);
+    let preview_checked = if info.kind == MediaKind::Raw
+        && info.preview_only.is_none()
+        && !format.eq_ignore_ascii_case("ORF")
+        && (ph.preview_only.is_some() || ph.sensor_promoted)
+    {
+        lightcraft_catalog::SENSOR_PROMOTION_STAMP.to_owned()
+    } else {
+        lightcraft_catalog::preview_stamp_for(format, &info.preview_only)
+    };
     let same = info.content_hash == ph.content_hash
         && info.file_size == ph.file_size
         && (info.width, info.height) == (ph.width, ph.height)
         && info.preview_only == ph.preview_only
-        && preview_checked == ph.preview_checked;
+        && preview_checked == ph.content_stamp();
     (!same).then(|| Op::SetContent {
         id,
         width: info.width,
@@ -1002,11 +1012,27 @@ pub(crate) fn reload_ops(
     targets: impl IntoIterator<Item = lightcraft_catalog::PhotoId>,
     metadata_target: impl Fn(lightcraft_catalog::PhotoId) -> bool,
 ) {
+    reload_ops_held(cat, id, info, ops, changed, targets.into_iter().map(|id| (id, false)), metadata_target);
+}
+
+/// [`reload_ops`] where a target flagged `true` is held back: its promotion to sensor decoding waits, so it takes
+/// every fact of the file except that promotion. It keeps its preview-only state and the stamp that state had (so
+/// it is checked again), and gets no sensor white balance.
+pub(crate) fn reload_ops_held(
+    cat: &lightcraft_catalog::Catalog,
+    id: lightcraft_catalog::PhotoId,
+    info: &crate::media::ProbeInfo,
+    ops: &mut Vec<Op>,
+    changed: &mut Vec<lightcraft_catalog::PhotoId>,
+    targets: impl IntoIterator<Item = (lightcraft_catalog::PhotoId, bool)>,
+    metadata_target: impl Fn(lightcraft_catalog::PhotoId) -> bool,
+) {
     let Some(ph) = cat.photo(id) else { return };
     let mut lookup_changed = false;
     let mut clear_misses = Vec::new();
     // Only current same-file family members share a probe.
-    for c in targets.into_iter().filter_map(|id| cat.photo(id)).filter(|c| shares_reload_source(c, ph)) {
+    for (c, held) in targets.into_iter().filter_map(|(id, held)| Some((cat.photo(id)?, held))).filter(|(c, _)| shares_reload_source(c, ph)) {
+        let info = &super::missing::facts_for(info.clone(), c, held);
         let generated = shares_generated_dng(cat, c, info);
         let metadata = if metadata_target(c.id) {
             fill_missing_meta_for(c.id, c, info, true, generated)
@@ -1031,7 +1057,8 @@ pub(crate) fn reload_ops(
         lookup_changed |= file_changed(c, info) || !lens.is_empty() || lookup_meta_changed(c, &metadata);
         clear_misses.extend(clear_lens_miss(c));
         let before = ops.len();
-        ops.extend(content_op(c.id, c, info).into_iter().chain(metadata).chain(lens).chain(wb));
+        let content = content_op(c.id, c, info).map(|op| super::missing::keep_stamp(op, c, held)).filter(|op| !(held && restates(c, op)));
+        ops.extend(content.into_iter().chain(metadata).chain(lens).chain(wb));
         if ops.len() != before {
             changed.push(c.id);
         }
@@ -1041,6 +1068,16 @@ pub(crate) fn reload_ops(
     if lookup_changed {
         ops.extend(clear_misses);
     }
+}
+
+/// Whether `op` only sets the content facts `ph` already has (a held-back photo's stamp, kept as it was).
+fn restates(ph: &lightcraft_catalog::Photo, op: &Op) -> bool {
+    matches!(op, Op::SetContent { width, height, file_size, content_hash, preview_only, preview_checked, .. }
+        if (*width, *height) == (ph.width, ph.height)
+            && *file_size == ph.file_size
+            && *content_hash == ph.content_hash
+            && *preview_only == ph.preview_only
+            && preview_checked == ph.content_stamp())
 }
 
 /// Photo `id` and the photos of its virtual-copy family (its original when it is a copy, and that original's copies)
@@ -1105,12 +1142,15 @@ pub(crate) fn shares_reload_source(a: &lightcraft_catalog::Photo, b: &lightcraft
 /// ([`crate::cmd::reload`]) with the files read on a worker thread. → {reloaded: [ids], failed?: [{id, path, error}]}
 fn reload(s: &mut Session, p: &Value) -> Result<Value> {
     use crate::cmd::reload as r;
-    let items = r::plan(s, p)?;
+    let mut items = r::plan(s, p)?;
     if items.is_empty() {
         return Ok(r::Reloaded::default().to_json());
     }
     let probe = r::file_probe(s).ok_or_else(|| bad("photo.reload", "this session has no file access"))?;
-    let results = r::probe(Some(&probe), &items, &std::sync::atomic::AtomicBool::new(false), &|_| {});
+    let upgrade = r::upgrade_job(s, &items);
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let mut results = r::probe(Some(&probe), &items, &cancel, &|_| {});
+    upgrade(&mut items, &mut results, &cancel);
     Ok(r::apply(s, items, results)?.to_json())
 }
 
@@ -1118,6 +1158,7 @@ fn reload(s: &mut Session, p: &Value) -> Result<Value> {
 /// same settings, metadata, rating, flag, label and albums. → {ids}
 fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "photo.duplicate";
+    s.refuse_while_trashing(C)?;
     let mut made = Vec::new();
     for id in s.targets(p)? {
         let Some(ph) = s.catalog.photo(id).map(|p| (**p).clone()) else { continue };
@@ -1178,7 +1219,7 @@ pub fn edit_specs() -> Vec<CommandSpec> {
                 "Reload from Disk",
                 ["Photo"],
                 None,
-                "{ids?} — re-read photos whose files changed on disk (e.g. saved by an external editor), or raws shown from their embedded preview that can be decoded now; camera fields the catalog lacks are filled in, and so is the lens data the file carries (an untouched photo then gets its lens correction turned on as import would; an edited one keeps its settings); in the app the files are read in the background (activity row `reload`, cancellable), and the reply is {background: true, count} unless `wait: true`; a session without file access rejects file targets → {reloaded, failed?: [{id, path, error}]}",
+                "{ids?} — re-read photos whose files changed on disk (e.g. saved by an external editor), or raws shown from their embedded preview that can be decoded now; camera fields the catalog lacks are filled in, and so is the lens data the file carries (an untouched photo then gets its lens correction turned on as import would; an edited one keeps its settings); in the app the files are read in the background (activity row `reload`, cancellable), and the reply is {background: true, count} unless `wait: true`; a session without file access rejects file targets; a raw that decodes now is switched to its raw data once its old Smart Preview without decoder facts is replaced by a verified sensor one, and when that fails (a failed decode, a preview that can't be written) the photo still takes the file's other facts and stays preview-only; a chosen Smart Previews folder that can't be read does not hold it back, and a preview there without decoder facts is not used afterwards → {reloaded, failed?: [{id, path, error}], warnings?: [why]}",
                 has_selection,
                 reload
             )

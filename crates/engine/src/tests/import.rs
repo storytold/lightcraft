@@ -2064,6 +2064,67 @@ fn copy_with_a_folder_template() {
 }
 
 #[test]
+fn import_detects_an_event_after_an_unclosed_tag_in_the_parent_folder() {
+    let root = temp_dir("event-folder-levels");
+    let src = root.join("Card/a.png");
+    let dest = root.join("Archive");
+    write_png(&src, 7);
+    for template in ["{unfinished/{event}", "{unfinished\\{EVENT}"] {
+        let mut s = Session::new().with_fs();
+        let args = json!({"paths":[src], "mode":"copy", "destination":dest, "organize":template});
+        let err = s.execute("library.import", &args).unwrap_err();
+        assert!(err.to_string().contains("event"), "{err}");
+        assert!(!dest.exists(), "must not create a literal event folder");
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn an_old_import_template_can_keep_the_event_tag_as_text() {
+    let root = temp_dir("literal-event");
+    let file = root.join("Card/a.png");
+    let dest = root.join("Archive");
+    write_png(&file, 1);
+    let report = Session::new()
+        .with_fs()
+        .execute(
+            "library.import",
+            &json!({
+                "paths":[file], "mode":"copy", "destination":dest,
+                "organize":"{event}", "rename":"{event}-{name}", "event":"{event}"
+            }),
+        )
+        .unwrap();
+    assert!(dest.join("{event}/{event}-a.png").is_file(), "{report}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn import_event_is_not_required_when_the_library_adds_in_place() {
+    use lightcraft_catalog::MemStore;
+    let root = temp_dir("import-event-add");
+    let mut s = Session::new().with_fs();
+    let stores = crate::library::LibraryStores {
+        dir: root.join("Library"),
+        catalog: Box::new(MemStore::new()),
+        files: Box::new(MemStore::new()),
+        on_disk: false,
+    };
+    s.open_library_in(stores, false).unwrap();
+    for (mode, seed) in [("copy", 1), ("move", 2)] {
+        let src = root.join(format!("{mode}.png"));
+        write_png(&src, seed);
+        let args = json!({"paths":[src], "mode":mode, "organize":"{event}", "rename":"{event}-{name}"});
+        let report = s.execute("library.import", &args).unwrap();
+        assert_eq!(ids(&report, "imported"), 1, "{report}");
+        assert!(src.is_file());
+        assert!(s.catalog.photos().any(|photo| matches!(&photo.source,lightcraft_catalog::Source::File {path} if Path::new(path)==src)));
+    }
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn import_templates_read_each_cameras_serial_and_preserve_the_original_digits() {
     let root = temp_dir("camera-tags");
     let src = root.join("Card");
@@ -2095,6 +2156,35 @@ fn import_templates_read_each_cameras_serial_and_preserve_the_original_digits() 
     for serial in ["007A", "007B"] {
         let name = format!("{serial}_20250809123456_0031.png");
         assert!(dest.join("Studio/Optics/Concert").join(name).is_file(), "{report}");
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn import_expands_camera_tags_with_and_without_an_event() {
+    let root = temp_dir("event-camera-templates");
+    let src = root.join("Card/frame.png");
+    let meta = lightcraft_meta::Metadata {
+        make: Some("Studio".into()),
+        serial_number: Some("007A".into()),
+        lens_make: Some("Optics".into()),
+        ..Default::default()
+    };
+    let xmp = lightcraft_meta::write_xmp(&meta, None);
+    write_png_with_metadata(&src, 1, None, Some(&xmp));
+    for (organize, event, folder) in [("{event}/{camera_make}", "Concert", "Concert/Studio"), ("{camera_make}/{lens_make}", "", "Studio/Optics")] {
+        let dest = root.join("Photos");
+        let report = Session::new()
+            .with_fs()
+            .execute(
+                "library.import",
+                &json!({
+                    "paths":[src], "mode":"copy", "destination": dest, "organize":organize, "event":event,
+                    "rename":"{camera_serial_number}-{seq}", "renameStart":1234
+                }),
+            )
+            .unwrap();
+        assert!(dest.join(folder).join("007A-1234.png").is_file(), "{report}");
     }
     let _ = std::fs::remove_dir_all(root);
 }
@@ -2534,7 +2624,7 @@ fn auto_import_folders_keep_the_layout_and_separate_files_without_a_capture_date
     s.open_library(&lib, false).unwrap();
     s.execute("library.autoImport", &json!({"folder":watch, "copy":true, "organize":"yearMonth", "missingDate":"unknown"})).unwrap();
     // A bad template must not turn copying off or replace the previous layout.
-    for template in ["../{date}", "{event}"] {
+    for template in ["../{date}", "{event}", "{unfinished/{event}"] {
         assert!(s.execute("library.autoImport", &json!({"copy":false, "organize":template})).is_err());
     }
     s.close_library().unwrap();
@@ -3010,7 +3100,8 @@ fn a_truncated_profile_zip_is_reported_as_failed() {
 
 /// Importing a LUT that is already imported (same name, group and table) returns the profile
 /// there is, with no second entry or copy (#4901), also from a file without a TITLE line named
-/// like the title; a changed table under the same title is a new profile.
+/// like the title, and after the profile or its group was renamed; a changed table under the
+/// same title is a new profile.
 #[test]
 fn cube_imported_twice_is_one_profile() {
     let src = temp_dir("cubetwice");
@@ -3051,6 +3142,18 @@ fn cube_imported_twice_is_one_profile() {
     assert_eq!(r["imported"][0]["id"], id.as_str(), "the profile there is: {r}");
     assert_eq!(s.lut_profiles.len(), 1, "one entry: {:?}", s.lut_profiles);
     assert_eq!(copies(), 1, "one copy in Profiles/");
+    // renamed since, then its group renamed: still the profile there is, with the names the user gave it
+    let group = s.lut_profiles[0].group.clone();
+    s.execute("profile.renameImported", &json!({"id": id, "name": "My Twice"})).unwrap();
+    let renamed = import(&mut s);
+    assert_eq!(renamed["imported"][0]["id"], id.as_str(), "the profile there is: {renamed}");
+    assert_eq!(renamed["imported"][0]["existing"], true, "{renamed}");
+    s.execute("profile.renameImported", &json!({"id": id, "name": "Twice Test"})).unwrap();
+    s.execute("profile.renameGroup", &json!({"group": group, "name": "Mine"})).unwrap();
+    let regrouped = import(&mut s);
+    assert_eq!(regrouped["imported"][0]["id"], id.as_str(), "the profile there is: {regrouped}");
+    assert_eq!(s.profile_info(&id), Some(("Twice Test", "Mine")));
+    assert_eq!((s.lut_profiles.len(), copies()), (1, 1));
     // a different table under the same title and group is another profile
     std::fs::write(src.join("Twice Looks/look.cube"), cube(0.5)).unwrap();
     let changed = import(&mut s);
@@ -3072,6 +3175,161 @@ fn cube_imported_twice_is_one_profile() {
     drop(s);
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// The table of LUTs that differ in their title or folder only.
+const SAME_TABLE: &str = "LUT_3D_SIZE 2\n0 0 0\n0.8 0 0\n0 1 0\n0.8 1 0\n0 0 1\n0.8 0 1\n0 1 1\n0.8 1 1\n";
+
+/// A LUT renamed or moved since is found again by the name and group it came with, while a LUT of another pack that only
+/// shares the table (another name in another group) is a profile of its own, so that pack's presets find it.
+#[test]
+fn cube_of_another_pack_with_the_same_table_is_its_own_profile() {
+    let src = temp_dir("cubepacks");
+    for (pack, title) in [("Pack A", "Warm"), ("Pack B", "Sunny")] {
+        std::fs::create_dir_all(src.join(pack)).unwrap();
+        std::fs::write(src.join(pack).join("look.cube"), format!("TITLE \"{title}\"\n{SAME_TABLE}")).unwrap();
+    }
+    let import = |s: &mut Session, pack: &str| s.execute("profile.import", &json!({"paths": [src.join(pack).to_string_lossy()]})).unwrap();
+    // no library on disk: the catalogue's table counts
+    let mut s = Session::new();
+    let id = import(&mut s, "Pack A")["imported"][0]["id"].as_str().unwrap().to_string();
+    s.execute("profile.moveImported", &json!({"id": id, "group": "Mine"})).unwrap();
+    let moved = import(&mut s, "Pack A");
+    assert_eq!(moved["imported"][0]["id"], id.as_str(), "moved since: the profile there is: {moved}");
+    let other = import(&mut s, "Pack B");
+    assert_ne!(other["imported"][0]["existing"], true, "{other}");
+    assert_eq!(s.lut_profiles.len(), 2, "{:?}", s.lut_profiles);
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// Two LUTs of one pack with the same table, one renamed since: importing the pack again finds each its own profile,
+/// whichever of them was renamed.
+#[test]
+fn renamed_twin_of_a_pack_imported_again_keeps_both_profiles() {
+    let src = temp_dir("cubetwins");
+    for title in ["A", "B"] {
+        std::fs::write(src.join(format!("{title}.cube")), format!("TITLE \"{title}\"\n{SAME_TABLE}")).unwrap();
+    }
+    for renamed in [0, 1] {
+        let mut s = Session::new();
+        let import = |s: &mut Session| s.execute("profile.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+        let first = import(&mut s);
+        let ids: Vec<String> = first["imported"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap().to_string()).collect();
+        assert_eq!(ids.len(), 2, "{first}");
+        s.execute("profile.renameImported", &json!({"id": ids[renamed], "name": "C"})).unwrap();
+        let again = import(&mut s);
+        let found: std::collections::BTreeSet<&str> = again["imported"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap()).collect();
+        assert_eq!(found, ids.iter().map(String::as_str).collect(), "renamed {renamed}: {again}");
+        assert_eq!(s.lut_profiles.len(), 2, "{:?}", s.lut_profiles);
+    }
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// LUTs that share a table but not a title, imported one by one into the same group, are a profile each; one renamed since
+/// is still found by its own file, also after a restart, and never taken by the other's.
+#[test]
+fn cubes_with_the_same_table_imported_one_by_one_keep_their_own_profiles() {
+    let dir = temp_dir("cubesingle");
+    // (titles without a Latin letter leave nothing of themselves in the profile's id)
+    for (n, titles) in [["Warm", "Sunny"], ["暖色", "晴天"]].into_iter().enumerate() {
+        let lib = dir.join(format!("lib{n}"));
+        let files = [0, 1].map(|i| dir.join(format!("{n}-{i}.cube")));
+        for (file, title) in files.iter().zip(titles) {
+            std::fs::write(file, format!("TITLE \"{title}\"\n{SAME_TABLE}")).unwrap();
+        }
+        let import = |s: &mut Session, i: usize| {
+            let r = s.execute("profile.import", &json!({"paths": [files[i].to_string_lossy()]})).unwrap();
+            r["imported"][0]["id"].as_str().unwrap().to_string()
+        };
+        let mut s = Session::new().with_fs();
+        s.open_library(&lib, false).unwrap();
+        let first = import(&mut s, 0);
+        s.execute("profile.renameImported", &json!({"id": first, "name": "Mine"})).unwrap();
+        let second = import(&mut s, 1);
+        assert_ne!(second, first, "{titles:?}: another title is another profile");
+        assert_eq!(s.profile_info(&second), Some((titles[1], "Imported")));
+        s.close_library().unwrap();
+        drop(s);
+        let mut s = Session::new().with_fs();
+        s.open_library(&lib, false).unwrap();
+        assert_eq!([import(&mut s, 1), import(&mut s, 0)], [second, first.clone()], "{titles:?}");
+        assert_eq!(s.lut_profiles.len(), 2, "{:?}", s.lut_profiles);
+        assert_eq!(s.profile_info(&first), Some(("Mine", "Imported")), "the name the user gave it stays");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two packs' LUTs with the same table, one moved to the other's group and the other renamed: importing both again finds
+/// each file its own profile, in either order.
+#[test]
+fn moved_and_renamed_cubes_imported_again_find_their_own_profiles_in_either_order() {
+    let src = temp_dir("cubeswapped");
+    let packs = [("Pack One", "A"), ("Pack Two", "B")].map(|(pack, title)| {
+        std::fs::create_dir_all(src.join(pack)).unwrap();
+        std::fs::write(src.join(pack).join("look.cube"), format!("TITLE \"{title}\"\n{SAME_TABLE}")).unwrap();
+        src.join(pack).to_string_lossy().to_string()
+    });
+    let ids = |r: Value| -> Vec<String> { r["imported"].as_array().unwrap().iter().map(|i| i["id"].as_str().unwrap().to_string()).collect() };
+    for order in [[0, 1], [1, 0]] {
+        let mut s = Session::new();
+        let own = ids(s.execute("profile.import", &json!({"paths": packs})).unwrap());
+        s.execute("profile.renameImported", &json!({"id": own[1], "name": "C"})).unwrap();
+        s.execute("profile.moveImported", &json!({"id": own[0], "group": "Pack Two"})).unwrap();
+        let again = ids(s.execute("profile.import", &json!({"paths": order.map(|i| packs[i].clone())})).unwrap());
+        assert_eq!(again, order.map(|i| own[i].clone()), "order {order:?}");
+        assert_eq!(s.lut_profiles.len(), 2, "{:?}", s.lut_profiles);
+    }
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// A renamed LUT whose copy was missing when the library opened (nothing registered for it), restored since:
+/// importing it again is the profile there is, not a second one.
+#[test]
+fn renamed_cube_missing_at_open_and_restored_imported_again_is_the_profile_there_is() {
+    let dir = temp_dir("cuberestored");
+    let (lib, file) = (dir.join("lib"), dir.join("Warm.cube"));
+    std::fs::write(&file, "TITLE \"Warm\"\nLUT_3D_SIZE 2\n0 0 0\n0.8 0 0\n0 1 0\n0.8 1 0\n0 0 1\n0.8 0 1\n0 1 1\n0.8 1 1\n").unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let import = |s: &mut Session| s.execute("profile.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let id = import(&mut s)["imported"][0]["id"].as_str().unwrap().to_string();
+    s.execute("profile.renameImported", &json!({"id": id, "name": "Mine"})).unwrap();
+    let copy = std::path::PathBuf::from(&s.lut_profiles[0].file);
+    s.close_library().unwrap();
+    drop(s);
+    let aside = dir.join("aside.cube");
+    std::fs::rename(&copy, &aside).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    assert!(s.media.imported_profiles.lut(&id).is_none(), "missing at open: nothing registered");
+    std::fs::rename(&aside, &copy).unwrap();
+    let again = import(&mut s);
+    assert_eq!(again["imported"][0]["id"], id.as_str(), "the profile there is: {again}");
+    assert_eq!(s.lut_profiles.len(), 1, "{:?}", s.lut_profiles);
+    assert!(s.media.imported_profiles.lut(&id).is_some(), "renders again without reopening the library");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A LUT whose copy holds another table than the one loaded from it: importing that table's file finds the profile
+/// there is, which renders with it from then on.
+#[test]
+fn cube_whose_copy_changed_since_it_was_loaded_imported_again_renders_the_new_table() {
+    let dir = temp_dir("cubechanged");
+    let (lib, file) = (dir.join("lib"), dir.join("Warm.cube"));
+    std::fs::write(&file, format!("TITLE \"Warm\"\n{SAME_TABLE}")).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let import = |s: &mut Session| s.execute("profile.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let id = import(&mut s)["imported"][0]["id"].as_str().unwrap().to_string();
+    let changed = format!("TITLE \"Warm\"\n{}", SAME_TABLE.replace("0.8", "0.4"));
+    std::fs::write(&file, &changed).unwrap();
+    std::fs::write(&s.lut_profiles[0].file, &changed).unwrap();
+    let again = import(&mut s);
+    assert_eq!(again["imported"][0]["id"], id.as_str(), "the profile there is: {again}");
+    assert_eq!(s.lut_profiles.len(), 1, "{:?}", s.lut_profiles);
+    let table = lightcraft_pipeline::lut::Lut3d::parse_cube(&changed).unwrap().data;
+    assert_eq!(s.media.imported_profiles.lut(&id).unwrap().data, table, "renders with what its copy holds now");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Folder rename / move on disk: files and sidecars go along, the photos are relinked and
@@ -6807,7 +7065,14 @@ fn reload_refreshes_a_copy_created_during_the_probe() {
 fn imported_lut_profiles_change_group_and_groups_rename_and_delete() {
     use crate::cmd::lut_profiles::LutProfile;
     let mut s = Session::new();
-    let lut = |id: &str, group: &str| LutProfile { id: format!("lut:{id}"), name: id.into(), group: group.into(), file: String::new(), look: None };
+    let lut = |id: &str, group: &str| LutProfile {
+        id: format!("lut:{id}"),
+        name: id.into(),
+        group: group.into(),
+        file: String::new(),
+        look: None,
+        imported_as: None,
+    };
     s.lut_profiles = vec![lut("a", "Films"), lut("b", "Films"), lut("c", "Imported")];
     let group_of = |s: &Session, id: &str| s.lut_profiles.iter().find(|p| p.id == id).map(|p| p.group.clone());
 

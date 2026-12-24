@@ -373,6 +373,24 @@ fn without_a_chosen_model_recognition_says_so() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+#[test]
+fn an_unloaded_recogniser_runs_on_no_device() {
+    let d = temp("unloaded-recogniser");
+    let (mut s, id) = setup(&d, 64);
+    let loaded = |s: &mut Session| {
+        s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+        let on = s.execute("faces.gpu", &json!({})).unwrap()["recognition"].clone();
+        assert!(on["device"].is_null() && on["why"].is_string(), "on the CPU, and why: {on}");
+    };
+    loaded(&mut s);
+    s.execute("faces.models.select", &json!({"id": null})).unwrap();
+    assert_eq!(s.execute("faces.gpu", &json!({})).unwrap()["recognition"], Value::Null);
+    s.execute("faces.models.select", &json!({"id": id})).unwrap();
+    assert_eq!(s.execute("faces.gpu", &json!({})).unwrap()["recognition"], Value::Null, "chosen, but not loaded yet");
+    loaded(&mut s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A scan with jobs handed to the workers but no results collected yet.
 fn scan_in_progress(d: &std::path::Path) -> (Session, String) {
     let (mut s, _) = fresh_library(d, 64);
@@ -969,6 +987,29 @@ fn the_pump_goes_on_saying_how_the_order_of_the_unnamed_faces_is_doing_while_the
         assert!(std::time::Instant::now() < deadline, "the order never finished: {v}");
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn an_older_order_does_not_offer_a_name_only_a_pet_region_has() {
+    let d = temp("unnamed-pet");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    let (a, b) = two_photos(&s);
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann"))]);
+    set_regions(&mut s, b, vec![region(0.1, None)]);
+    s.faces.index.insert(a.0, &region(0.1, None).rect, unit64(&[(0, 1.0)]));
+    s.faces.index.insert(b.0, &region(0.1, None).rect, unit64(&[(0, 0.97), (2, 0.2)]));
+    let offered = |r: &Value| r["faces"][0]["suggestion"]["name"].as_str().map(str::to_string);
+    let before = s.execute("faces.unnamed", &json!({})).unwrap();
+    assert_eq!(offered(&before).as_deref(), Some("Ann"), "{before}");
+
+    s.faces.arrange.fail_next = true;
+    let mut pet = region(0.6, Some("Ann"));
+    pet.kind = RegionKind::Pet;
+    set_regions(&mut s, a, vec![region(0.1, Some("Anna")), pet]);
+    let failed = s.execute("faces.unnamed", &json!({})).unwrap();
+    assert_eq!(offered(&failed), None, "no face is named Ann any more: {failed}");
     let _ = std::fs::remove_dir_all(&d);
 }
 

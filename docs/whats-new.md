@@ -1,6 +1,30 @@
 # What's new in LightCraft
 
-## Unreleased
+## 0.24.0 (2026-12-24)
+
+### Album dialogs keep to the library they were opened in
+- Rename Album left open while another library opened (from the menu bar, or by an agent) renamed the album with the
+  same number in that library, and a new smart album was made there with rules that could name that library's albums.
+  Both now change nothing and say why, and a new album, folder or smart album from the filter asked for inside a folder
+  closes with the library it was asked in.
+
+### A preset's preview on the next photo
+- Resting the pointer on a preset or profile now previews it on every photo. After a preview on one photo, the same
+  preset on another photo with the same settings and size (the next shot of a series, a virtual copy) showed no
+  preview until another preset was hovered.
+
+### Panels scroll again when their column is collapsed to icons
+- Opening Tools, Presets or Library from the icon of a collapsed column now scrolls as it does when the column is
+  expanded. Before, the mouse wheel did nothing there, and dragging the scroll bar could leave the panel blank
+  (issue #6028, #5720).
+
+### Import → Move no longer leaves a pair's shared sidecar behind
+- Moving a raw and its JPEG (or any two photos of one name) that share an `IMG_1.xmp` sidecar now removes the
+  sidecar from the source once both photos have moved. Before, it could stay behind on the card, reported as kept
+  beside a photo that was already gone. It still stays when one of the two is not moved, and when its copy at the
+  destination or in the backup folder is no longer the same. A large import in the app moves its files in groups:
+  a pair that falls into two groups can still leave its sidecar on the card, and
+  the earlier group can report it as kept even when the later group removes it.
 
 ### A smart album's summary names its Type, album and import date
 - The **Matches:** line of New Smart Album, a smart album's tooltip in the sidebar and `rulesText` in `albums.list`
@@ -13,6 +37,14 @@
 - When a photo can't be prepared for a slideshow export (for example its Denoise model is no longer installed), the
   message at the end now counts it as skipped, as it does for a photo whose file is missing. Before, the export
   finished with fewer slides and said nothing.
+
+### An export goes on after a photo that fails
+- In the desktop app, `app.export` for several photos without `background: true` stopped at the first photo that
+  failed while it was exported (a missing original, for one) and didn't say which files it had written. It now
+  exports the rest and lists the failed photo with its error, as the desktop app's **Export** dialog and headless
+  exports do. In the web app every export of several photos, from the **Export** dialog and menus too, now goes on
+  as well. A photo that can't be prepared (a generated demo photo exported as Original, for one) still stops the
+  whole export before anything is written (issue #6736).
 
 ### Locate Missing File reads the exposure of a photo that was never read
 - A Lightroom catalog import keeps a photo whose file was not there as a record without shutter speed, aperture,
@@ -39,10 +71,19 @@
   an HDR edit, though Auto Sync already switched it off. Presets are unchanged: one made from a photo without HDR
   leaves HDR as it is.
 
+### Settings say when a face model stopped using the GPU
+- When a face model gave up the GPU while it ran, for example because the GPU ran out of memory, it went on with the
+  CPU, but **Settings** and `faces.gpu` still named the GPU. They now show the CPU and why.
+
 ### Long-named slideshow templates import a second time
 - Importing a slideshow template with a long name (about 60 characters or more), when a template of that name is
   already there, now adds it as a copy ending in " (2)", " (3)"… like any other. Before, the import was refused
   with "too many templates named …". The copy's name is shortened to at most 64 characters, number included.
+
+### Export as DNG no longer drops the infrared look
+- Exporting the raw data of a photo with **Infrared camera look** on as a DNG wrote the camera's ordinary colours and
+  reported success. The export now says that a DNG can't hold the look, as **Convert to DNG** does. Exporting the
+  rendered photo, as a DNG or in another format, keeps it.
 
 ### Export Slideshow's running time rolls over to the next minute
 - The Export Slideshow dialog could show a running time of "0:60", for example for 17 photos at 3.5 seconds each.
@@ -57,6 +98,22 @@
 - Opening the full-screen preview or a slideshow over a map no longer leaves the map's queued tiles
   downloading behind the photo: they are dropped a moment after the photo opens. A download already under way
   may still finish. The dropped tiles load again when the map is back on screen.
+
+### An imported look's curve fades with its layer all the way to the ends
+- A Luminar look (`.lmp`) with a tone curve on a layer below 100 % opacity, whose ends were moved in from the corners,
+  was imported with its darkest and brightest parts at full strength. Now they fade with the rest of the curve. Looks
+  imported before keep the old curve; import them again to get the new one (issue #6645).
+
+### The Info panel's burst note is translated
+- After Assisted Culling, the note that a photo is the best of its burst, or in one, now shows in your language
+  where a translation exists. Before, it stayed in English in every language.
+
+### Ctrl+Shift+H no longer starts an HDR merge (Windows and Linux)
+- Ctrl+Shift+H ran two commands: it showed or hid the Histogram, and with two or more photos selected it also
+  started an HDR merge with the last settings. It is now the Histogram's key only, and HDR with Last Settings is
+  on Ctrl+Alt+H. The macOS app keeps its keys; the web app uses the new one on every system.
+- On Windows and Linux, giving a command a Ctrl key that a merge command has now takes the key from the merge
+  command, as it does for every other command.
 
 ### A Location changed in another app is read from the sidecar
 - **Read Metadata from File**, import and folder synchronisation now take a photo's **Location** from the sidecar's
@@ -87,11 +144,27 @@
 - Closing LightCraft while a mask component's name was being edited reopened that name field on the next launch, on
   any photo with a matching mask. The unfinished rename is now dropped when the app closes.
 
+### Assisted Culling counts a photo and its virtual copy as one shot
+- A photo and its virtual copy were grouped as a burst of two look-alike shots, and one of them could be picked as
+  the best. By themselves they are no burst now. When there are real look-alike shots, the copy joins the burst its
+  photo is in.
+
 ### Move the Vectorscope and Waveform where you want them
 - Each scope's settings menu can move it to its own column, below the photo view or into a floating window, and back
   under the histogram. A scope in its own panel grows with the panel and stays up with any tool open. Its place is
-  remembered. For agents and scripts, the new `view.scopePlace` command does the same.
+  remembered. You can also drag a scope's tab out from under the histogram to where you want it, and drag its panel
+  back onto the histogram. For agents and scripts, the new `view.scopePlace` command does the same.
   If you save settings in an older version, the scopes return to the histogram when you upgrade again.
+
+### Albums above folders
+- In the Albums panel, folders and albums can now be dragged into any order, mixed together: drop an album on the
+  top edge of a folder to put it above it, or a folder on the top or bottom half of an album to put it among the
+  albums. A list you never ordered still shows its folders first; Sort Contents A–Z goes back to that.
+  `album.reorder` takes a `before` of either kind.
+
+### Cancelling a model download works up to the end
+- A face recognition or noise reduction model whose download was cancelled while the finished file was being
+  checked was still installed and switched on. It is now thrown away, as at any other time.
 
 ### View > Before/After ticks the Top/Bottom layouts
 - Before/After Top/Bottom and Before/After Split Top/Bottom now have a check mark in the menu while they are on, as
@@ -100,6 +173,27 @@
 ### The Optics eye switches Defringe in the preview
 - With Defringe as the only Optics correction in use, switching the Optics section off or on with its eye left the
   preview as it was until another edit. The preview now follows at once. Exports were already right.
+
+### Keywords with accented names are listed where you look for them
+- The Keyword List, the sidebar's Keywords and an exported keyword list now order names as people read them: a
+  keyword starting with an accented letter is beside its plain letter (Brno, Čechy, Dálnice) instead of after
+  every Z, and numbers in a name count by value (Trip 2 before Trip 10), as Folders already does. `keyword.list`
+  returns the same order.
+
+### Scripts: deleting another mask's last component keeps the selected mask
+- `mask.component` with `action: "delete"` on the only component of a mask that is not the selected one deletes
+  that mask and leaves the selection alone. Before, the selection jumped to the last mask, so a following command
+  without an `id` edited the wrong one. The Masking panel was not affected.
+
+### A headless render refuses a photo id that isn't one
+- `lightcraft-cli run … ui.render` without the desktop app rendered the active photo, and reported success, when its
+  `id` was not a whole number (`id=7.5`, `id=IMG_7`, or `"id": "7"` in a script). It is now an error, as it already
+  was in the desktop app. Leaving `id` out still renders the active photo.
+
+### Name boxes find people by any part of their name
+- Naming a face now also offers named people whose name contains what you type, so "jane" finds "Doe, Jane" too.
+  Names that start with it still come first. This works in the unnamed faces' name box and in the one under a face
+  in Detail.
 
 ### Saved locations count library photos only
 - For agents and scripts, a saved location's `photos` count and the ids from `map.location.photos` and
@@ -111,6 +205,17 @@
 - Right-click a mask in the Masks panel and choose **Delete All Masks** (right under Delete Mask) to remove every mask
   of the photo at once, for example after trying several AI masks. It is one undo step, so Undo brings all of them
   back (issue #2466).
+
+### Reduce motion stops the scroll bounce
+- With **Settings ▸ Interface ▸ Reduce motion** on, a trackpad or touch scroll that reaches the edge of a list or
+  panel now stops there instead of pulling past it and springing back (issue #5737). Only trackpad and touch scrolls
+  ever bounced; mouse wheels and scroll bars are not affected. A trackpad scroll that reaches the end of a list inside
+  a scrolling panel now carries on into the panel, as a mouse wheel does. With Reduce motion off, scrolling bounces
+  as before.
+
+### People: longer lists
+- Unnamed faces lists up to 3,000 faces, where it stopped at 600, and **More** on a person's page lists up to 1,000
+  look-alikes, where it stopped at 120.
 
 ### Move Files to Trash from automation
 - `photo.trashFiles` removes the selected photos or the photos named in `ids` from the library and moves
@@ -144,6 +249,9 @@
   are separate operations. If catalog removal unexpectedly fails after erasure, the error identifies
   the erased originals. `library.lastFailedTrashCommit` lists their IDs, paths and whether each record
   was removed. Neither Undo nor the system Trash can recover permanently erased files.
+- If files were erased and the library then can't be saved, the result still comes back, with the reason in
+  `notSaved`, in place of an error without it (issue #6624). `lightcraft-cli run`, `lightcraft-cli snapshot` and
+  the MCP `command_batch` tool still count that as a failure.
 - A home Trash that is a symbolic link you own is used where it leads, if that folder is yours and private
   (or inside a private folder of yours). It takes only files on the disk it leads to; a file on another
   disk, including the disk the link itself is on, uses that disk's own Trash. `files/`, `info/` and a
@@ -187,11 +295,46 @@
   error without them (issue #6116). `lightcraft-cli run`, `lightcraft-cli snapshot` and the MCP `command_batch`
   tool still count that as a failure. When saving works again, the message keeps saying which photos got no copy.
 
+### Read Metadata from File leaves virtual copies alone
+- Photo → Metadata → **Read Metadata from File** no longer replaces a virtual copy's rating, flag, label, metadata
+  and develop settings with what its original's XMP file says. A copy's settings live only in the library, so it is
+  not read, as it is not saved: the message counts the photos that couldn't be read and gives the reason, and the
+  originals in the same selection are read as before.
+
 ### Preview a Color Mixer band's range
 - Hold **Alt** (**Option** on a Mac) while dragging a **Hue**, **Saturation** or **Luminance** slider to see the
   selected colours against grey. The preview and histogram leave out that band's edits until you release Alt.
   The preview estimates the range from the rendered photo, so strong colour edits or desaturation can change
   which colours appear highlighted. B&W mix sliders have no range preview (issue #3397).
+
+### Agents: the export tool applies its JPEG XL options
+- The MCP `export` tool lists `jxlLossless`, `jxlEffort` and `jxlProgressive`, and ignored all three: asking for a
+  lossless JPEG XL wrote a lossy one at the default effort and reported success. They now reach the export, as they
+  already did through `command_run app.export`.
+
+### Locate Missing File… relinks the photo you chose it on
+- Right-clicking a missing photo in a selection and choosing Locate Missing File… now relinks that photo. Before,
+  the chosen file went to the active photo of the selection, which could be one that wasn't missing. It also stays
+  with that photo when another one is clicked while the file dialog is open, and does nothing, with a message, when
+  another library was opened in the meantime. Agents: `photo.locate {"id": 12}` names the photo; without `id` it is
+  the active one.
+
+### Copy Before's Settings to After keeps the crop and rotation
+- View ▸ Before/After ▸ **Copy Before's Settings to After** and **Swap Before and After Settings** now give the photo
+  what the Before side shows: the Before adjustments in the photo's current crop and rotation. Before, they also
+  put back the crop and rotation the Before settings were saved with, so a photo cropped or turned since then lost
+  its framing (for the default Before, the import state, it went back to uncropped and unrotated).
+
+### Less work for the filter bar while faces are found
+- The filter bar's camera, lens, keyword and film lists were made again from the whole library after any change to a
+  photo's metadata, such as each photo the background face scan found faces in, or a new title. They are now made
+  again only when a camera, lens, film note or keyword changed, or a photo came or went (part of issue #5537).
+
+### Slider drags with Lens Blur on do less work
+- Dragging Exposure no longer renders the blur again at every step, unless a mask sets the focus or has a blur of its
+  own (it may select by brightness). With the focus on the photo's subject, sliders that come after the blur, such as
+  Contrast, also no longer estimate the subject from the whole photo at every step. The picture is the same
+  (issue #5346).
 
 ### A clearer selection in the filmstrip
 - A selected thumbnail in the filmstrip now has a ring set a little apart from the picture, in place of the grey
@@ -287,10 +430,10 @@
   compatible changes can still be saved. Saving a DNG’s origin requires a successful upgrade first.
   See [how to go back to an older version](catalog-persistence.md#going-back-to-an-older-version).
 
-### Photos keep an ISO country code (catalog format 31)
+### Photos keep an ISO country code (catalog format 32)
 - The Info panel has an ISO Country Code field under Country (two letters, for example FR). It is kept in the library
   only for now, not in XMP sidecars or exported files. Agents: `photo.setMeta {"countryCode": "FR"}`.
-- **Older versions cannot open a library upgraded to format 31**, even if no photo has a code: they would drop the
+- **Older versions cannot open a library upgraded to format 32**, even if no photo has a code: they would drop the
   codes without saying so. LightCraft keeps the old catalog files as for format 27. If it has to defer the upgrade,
   setting a country code, or importing with a metadata preset that holds one, is refused until the upgrade succeeds.
   See [how to go back to an older version](catalog-persistence.md#going-back-to-an-older-version).
