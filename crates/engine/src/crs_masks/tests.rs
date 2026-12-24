@@ -396,7 +396,8 @@ fn preview_adjustments_include_local_corrections_looks_and_lens_vignetting() {
     let gradient = |fields: &str| counts(&correction(fields, "Mask/Gradient"));
     assert!(gradient(r#"crs:CorrectionAmount="1" crs:LocalExposure2012="0.25""#));
     assert!(gradient(r#"crs:LocalToningHue="40" crs:LocalToningSaturation="0.2""#), "a colour overlay");
-    assert!(!gradient(r#"crs:CorrectionAmount="0" crs:LocalExposure2012="0.25""#), "no Amount");
+    assert!(!gradient(r#"crs:CorrectionAmount="0" crs:LocalExposure2012="0.25""#), "zero Amount");
+    assert!(gradient(r#"crs:LocalExposure2012="0.25""#), "an omitted Amount defaults to 100%");
     assert!(!gradient(r#"crs:CorrectionAmount="1" crs:LocalExposure2012="0" crs:LocalSaturation="0""#), "neutral sliders");
     assert!(!gradient(r#"crs:LocalToningHue="40" crs:LocalToningSaturation="0""#), "a hue without an overlay");
     let detail = r#"crs:LocalSharpness="0.4" crs:LocalLuminanceNoise="0.3" crs:LocalMoire="0.2" crs:LocalDefringe="0.5""#;

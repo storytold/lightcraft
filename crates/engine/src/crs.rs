@@ -184,7 +184,8 @@ pub(crate) fn has_preview_adjustments(props: &Props, values: &crate::crs_masks::
 }
 
 /// Whether an imported mask changes the tone or colour of the pixels it selects: it has an Amount, and a tone or
-/// colour slider or the colour overlay set. Sharpness, noise, moiré and defringe don't count, just as the global
+/// colour slider or the colour overlay set. A correction that omits its Amount counts at 100%; a zero Amount
+/// doesn't count. Sharpness, noise, moiré and defringe don't count, just as the global
 /// detail and defringe settings don't.
 fn mask_adjusts(mask: &lightcraft_develop::Mask) -> bool {
     use lightcraft_develop::LocalAdjustments;
