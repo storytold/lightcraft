@@ -904,7 +904,8 @@ fn lifting_the_finger_after_a_rest_keeps_the_rested_amount() {
     let before = develop(&h).curve;
     let undo_before = h.app.session.undo.len();
     let r = curve_graph_rect(&mut h);
-    let mut hand = Hand::press(&mut h, on_curve(r, &before, 0.625));
+    let g = graph(&h);
+    let mut hand = Hand::press(&mut h, on_curve(r, &g, 0.625));
     hand.slide(30.0, 10).rest(12);
     let rested = develop(hand.h).curve.lights;
     assert!(rested < 60.0, "the drag pulled Lights down: {rested}");
@@ -947,8 +948,8 @@ fn a_rest_right_after_a_one_frame_pull_still_drops_the_jerk() {
     exec(&mut h, "develop.set", json!({"control": "curve.lights", "value": 60}));
     h.step();
     let r = curve_graph_rect(&mut h);
-    let c = develop(&h).curve;
-    let mut hand = Hand::press(&mut h, on_curve(r, &c, 0.625));
+    let g = graph(&h);
+    let mut hand = Hand::press(&mut h, on_curve(r, &g, 0.625));
     hand.slide(30.0, 1).rest(12);
     let rested = develop(hand.h).curve.lights;
     assert!(rested < 60.0, "the pull moved Lights: {rested}");
@@ -974,8 +975,8 @@ fn a_release_frame_that_goes_farther_than_a_jerk_keeps_the_last_value() {
     exec(&mut h, "develop.set", json!({"control": "curve.lights", "value": 60}));
     h.step();
     let r = curve_graph_rect(&mut h);
-    let c = develop(&h).curve;
-    let mut hand = Hand::press(&mut h, on_curve(r, &c, 0.625));
+    let g = graph(&h);
+    let mut hand = Hand::press(&mut h, on_curve(r, &g, 0.625));
     hand.slide(30.0, 10).rest(12).slide(-20.0, 4);
     let held = develop(hand.h).curve.lights;
     hand.lift_after(-crate::widgets::release_settle::JERK_DISTANCE);
@@ -1000,15 +1001,15 @@ fn a_drag_that_moves_up_to_the_release_ends_where_the_pointer_was() {
     exec(&mut h, "develop.set", json!({"control": "curve.lights", "value": 60}));
     h.step();
     let r = curve_graph_rect(&mut h);
-    let c = develop(&h).curve;
-    let mut hand = Hand::press(&mut h, on_curve(r, &c, 0.625));
+    let g = graph(&h);
+    let mut hand = Hand::press(&mut h, on_curve(r, &g, 0.625));
     // without a rest; then a rest followed by a pull too long to be a lifting finger
     hand.slide(40.0, 6);
     let moving = develop(hand.h).curve.lights;
     hand.lift();
     assert_eq!(develop(&h).curve.lights, moving, "a drag without a rest ends on its last frame");
-    let c = develop(&h).curve;
-    let mut hand = Hand::press(&mut h, on_curve(r, &c, 0.625));
+    let g = graph(&h);
+    let mut hand = Hand::press(&mut h, on_curve(r, &g, 0.625));
     let pull = crate::widgets::release_settle::JERK_DISTANCE + 40.0;
     assert!(pull < 0.5 * r[3], "the pull stays on the graph: {pull} of {}", r[3]);
     hand.slide(-10.0, 4).rest(12).slide(-pull, 6);
