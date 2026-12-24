@@ -3608,6 +3608,55 @@ fn a_paste_of_another_range_puts_the_color_range_eyedropper_down() {
     assert!(h.app.ui.tool.is_empty());
 }
 
+/// Taking a paste back brings the other range again, which the button of the pasted one was not clicked for.
+#[test]
+fn a_paste_taken_back_or_done_again_puts_the_color_range_eyedropper_down() {
+    let target = |h: &Headless| (crate::panels::masking::color_range_component(&h.app), h.app.ui.tool.clone());
+    let armed = (Some(1), "colorRange".to_owned());
+    for steps in [["edit.undo", "edit.redo"], ["history.previous", "history.next"]] {
+        let mut h = second_color_range_armed(true);
+        exec(&mut h, "develop.copy", json!({"groups": ["masks"]}));
+        exec(&mut h, "mask.sampleColor", json!({"component": 1, "x": 0.7, "y": 0.2}));
+        exec(&mut h, "develop.paste", json!({}));
+        for id in steps {
+            h.settle(SETTLE);
+            click(&mut h, "button:colorPick1");
+            assert_eq!(target(&h), armed);
+            exec(&mut h, id, json!({}));
+            assert_eq!(samples_by_component(&h).len(), 2);
+            assert!(h.app.ui.tool.is_empty(), "{id} of a paste");
+        }
+    }
+    // its own samples are still its own
+    let mut h = second_color_range_armed(true);
+    exec(&mut h, "mask.sampleColor", json!({"component": 1, "x": 0.7, "y": 0.2}));
+    for id in ["edit.undo", "edit.redo"] {
+        let before = samples_by_component(&h);
+        exec(&mut h, id, json!({}));
+        assert_ne!(samples_by_component(&h), before);
+        assert_eq!(target(&h), armed, "{id} of a sample");
+    }
+}
+
+#[test]
+fn a_paste_of_two_ranges_like_it_puts_the_color_range_eyedropper_down() {
+    let mut h = second_color_range_armed(true);
+    let photo = h.app.session.active().unwrap();
+    let mut settings = (*h.app.session.develop_of(photo).unwrap()).clone();
+    let components = &mut settings.masks[0].components;
+    components.extend([components[1].clone(), components[0].clone()]);
+    h.app.session.set_develop(photo, settings, "Edit").unwrap();
+    exec(&mut h, "develop.copy", json!({"groups": ["masks"]}));
+    exec(&mut h, "edit.undo", json!({}));
+    h.app.ui.tool.clear();
+    h.settle(SETTLE);
+    click(&mut h, "button:colorPick1");
+    assert_eq!(h.app.ui.tool, "colorRange");
+    exec(&mut h, "develop.paste", json!({}));
+    assert_eq!(samples_by_component(&h).len(), 4);
+    assert!(h.app.ui.tool.is_empty(), "either of the two could be it");
+}
+
 #[test]
 fn the_color_area_method_runs_only_an_area_sample() {
     let mut h = color_range_armed();

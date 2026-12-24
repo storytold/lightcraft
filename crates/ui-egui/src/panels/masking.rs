@@ -2357,10 +2357,12 @@ pub(crate) fn color_range_target_after(app: &mut LightcraftApp, id: &str, params
     let edited = if id == "mask.component" { params.get("component").and_then(serde_json::Value::as_u64) } else { None };
     let edited = edited.and_then(|k| usize::try_from(k).ok());
     let (old, new) = (components_of(&target.develop, target.mask), components_of(&now, target.mask));
-    // pasted or restored edits can bring another mask with this id, and what the background finished (no `id`) can be such
-    // a paste: only a range that is the same is the one the eyedropper was armed for
-    let other_edits = matches!(id, "" | "develop.paste" | "develop.pastePrevious" | "history.restore" | "version.restore");
-    let still_it = |k: &usize| !other_edits || old.get(target.component) == new.get(*k);
+    // pasted or restored edits can bring another mask with this id: only a range that is the same, and the only such one
+    // when others came or went, is the one the eyedropper was armed for
+    let same = |components: &[lightcraft_develop::MaskComponent]| components.iter().filter(|c| old.get(target.component) == Some(*c)).count();
+    let still_it = |k: &usize| {
+        edits_masks_in_place(app, id) || (old.get(target.component) == new.get(*k) && (old.len() == new.len() || (same(old), same(new)) == (1, 1)))
+    };
     match moved_to(old, new, target.component, edited).filter(still_it) {
         Some(component) => {
             (target.component, target.develop) = (component, now);
@@ -2368,6 +2370,29 @@ pub(crate) fn color_range_target_after(app: &mut LightcraftApp, id: &str, params
         }
         None => app.ui.tool.clear(),
     }
+}
+
+/// Command `id`, or the step it took back or did again, changes the masks that are there. Any other (a paste, a History
+/// step, a preset, or no `id`: what the background finished) can put others in their place under the same ids.
+fn edits_masks_in_place(app: &LightcraftApp, id: &str) -> bool {
+    let step = match id {
+        "edit.undo" => app.session.redo.last(),
+        "edit.redo" => app.session.undo.last(),
+        _ => return id.starts_with("mask.") || id == "develop.cancelInteraction",
+    };
+    // (the labels of the edits of a mask's components)
+    const IN_PLACE: [&str; 9] = [
+        "Edit Mask",
+        "Color Range",
+        "Refine",
+        "Invert Component",
+        "Duplicate Component",
+        "Delete Component",
+        "Rename Component",
+        "Change Component Mode",
+        "Object Mask",
+    ];
+    step.is_some_and(|s| IN_PLACE.contains(&s.label.as_str()))
 }
 
 /// Where the component at `at` of `old` is in `new` (`None`: gone, or it could be, or it could be either of two that are
