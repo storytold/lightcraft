@@ -7,7 +7,9 @@
 //! before it counts as written. What can always be made again from the originals — exports,
 //! renders, screenshots, merge previews — is written **atomically** only: a half-written file
 //! never replaces a good one, but there is no per-file sync (on a USB drive or a NAS that sync
-//! dominates a large export).
+//! dominates a large export). The exception is a new file published by [`write_new_group`] on
+//! Windows where the volume refuses the read-only reopen: it is synced, so that its directory
+//! entry lists the full size (issue #6782).
 //!
 //! - [`write_atomic`] replaces a file so that after a crash, a full disk or an unplugged drive
 //!   either the old or the complete new content is there — never a truncated mix. The content
@@ -613,34 +615,35 @@ pub fn write_new_group_durable(files: &[(&Path, &[u8])]) -> io::Result<()> {
 /// stale 0-byte length into the new link's directory entry (issue #6782). Reopening read-only by
 /// handle and closing the writable handle commits the length and timestamps before `hard_link`
 /// runs, without calling `FlushFileBuffers` or touching the path, while keeping an open handle for
-/// file-ID verification and handle-based discard. Returns `true` when the writable handle was
-/// closed; `false` tells the caller to refresh published links after handles are dropped.
+/// file-ID verification and handle-based discard. When the reopen is refused, the writable handle
+/// is kept and the file is synced before it is published, as a durable write is (a `durable` file
+/// is synced already). An error is that sync failing: the temp file at `tmp` is discarded.
 #[cfg(windows)]
-fn finish_temp_writes(file: File) -> (File, bool) {
-    match lightcraft_wincolor::reopen_read_only(&file) {
+fn finish_temp_writes(tmp: &Path, file: File, durable: bool) -> io::Result<File> {
+    let refused = match lightcraft_wincolor::reopen_read_only(&file) {
         Ok(read_only) => {
             drop(file);
-            (read_only, true)
+            return Ok(read_only);
         }
-        Err(_) => (file, false),
+        Err(e) => e,
+    };
+    log::warn!("{}: could not reopen it for reading only ({refused}); publishing it synced", tmp.display());
+    if !durable && let Err(e) = sync_file(&file) {
+        // By name, as after a failed sync in `write_temp`: a handle-based discard needs the
+        // reopen that was just refused.
+        let _ = fs::remove_file(tmp);
+        return Err(e);
     }
+    Ok(file)
 }
 
 fn write_group(files: &[(&Path, &[u8])], durable: bool) -> io::Result<()> {
     let mut staged = Vec::new();
-    #[cfg(windows)]
-    let mut refresh_links = Vec::new();
     let result = (|| {
         for &(path, data) in files {
             let (tmp, _, file) = write_temp(path, durable, false, &mut |w| w.write_all(data))?;
             #[cfg(windows)]
-            let file = {
-                let (file, closed_writer) = finish_temp_writes(file);
-                if !closed_writer {
-                    refresh_links.push(path);
-                }
-                file
-            };
+            let file = finish_temp_writes(&tmp, file, durable)?;
             if !output_identified(&file) {
                 if files.len() == 1 {
                     publish_unidentified(&tmp, path, &file, data, durable, &|| {})?;
@@ -675,12 +678,6 @@ fn write_group(files: &[(&Path, &[u8])], durable: bool) -> io::Result<()> {
     for (tmp, _, file) in staged {
         if names_handle(&tmp, &file) {
             let _ = fs::remove_file(tmp);
-        }
-    }
-    #[cfg(windows)]
-    if result.is_ok() {
-        for path in refresh_links {
-            let _ = open_regular(path, OpenOptions::new().read(true));
         }
     }
     result
