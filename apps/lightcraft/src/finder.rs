@@ -1,7 +1,6 @@
 //! Finder open-document and quit requests for the desktop host.
 
 use std::collections::HashSet;
-use std::ffi::OsString;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -16,7 +15,6 @@ use lightcraft_ui_egui::panels::{
 
 use super::launch::LaunchArgs;
 
-const RETRY_ARG: &str = "--lightcraft-retry-finder-paths=";
 const RECHECK: Duration = Duration::from_millis(250);
 
 pub(super) struct Finder {
@@ -34,27 +32,12 @@ struct Probe {
     result: Receiver<Option<LaunchArgs>>,
 }
 
-/// Take the Finder payload off the front of the retry command before parsing the original args.
-pub(super) fn take_retry_paths(args: &mut Vec<OsString>) -> Vec<String> {
-    let Some(payload) = args.first().and_then(|arg| arg.to_str()).and_then(|arg| arg.strip_prefix(RETRY_ARG)) else {
-        return Vec::new();
-    };
-    let Ok(paths) = serde_json::from_str(payload) else { return Vec::new() };
-    args.remove(0);
-    paths
-}
-
 /// The app creator can be dropped before it sees the Apple events. Drain the retained inbox on
 /// the main thread and keep these paths in the Finder launch flow, including on subsequent retries.
-pub(super) fn retry_args(intake: &FileIntake, mut args: Vec<OsString>) -> Vec<OsString> {
-    let mut paths = take_retry_paths(&mut args);
+pub(super) fn collect_retry_paths(intake: &FileIntake, mut paths: Vec<String>) -> Vec<String> {
     paths.extend(intake.take().into_iter().filter_map(open_paths).flatten());
-    if !paths.is_empty() {
-        dedup(&mut paths, &[]);
-        let payload = serde_json::Value::from(paths);
-        args.insert(0, format!("{RETRY_ARG}{payload}").into());
-    }
-    args
+    dedup(&mut paths, &[]);
+    paths
 }
 
 fn open_paths(request: Intake) -> Option<impl Iterator<Item = String>> {
@@ -229,23 +212,20 @@ mod tests {
     }
 
     #[test]
-    fn renderer_retry_retains_open_batches_and_original_arguments() {
+    fn successive_renderer_retries_keep_open_batches_for_launch() {
         let (finder, sender) = Finder::new();
         let retained = finder.intake.clone();
         let first = std::env::temp_dir().join("lightcraft-finder-retry-a.dng");
         let second = first.with_file_name("lightcraft-finder-retry-b.dng");
         let third = first.with_file_name("lightcraft-finder-retry-c.dng");
-        let cli = vec![OsString::from("--memory"), OsString::from("--"), first.clone().into_os_string()];
         sender.open(vec![second.clone()]);
         sender.open(vec![first.clone(), second.clone()]);
         drop(finder); // renderer failed before eframe called the app creator
 
-        let retry = retry_args(&retained, cli.clone());
+        let paths = collect_retry_paths(&retained, Vec::new());
         let (mut finder, sender) = Finder::new();
         sender.open(vec![second.clone(), third.clone()]);
-        let mut retry = retry_args(&finder.intake, retry);
-        let paths = take_retry_paths(&mut retry);
-        assert_eq!(retry, cli);
+        let paths = collect_retry_paths(&finder.intake, paths);
         assert_eq!(paths, [&second, &first, &third].map(|p| p.to_string_lossy().into_owned()));
         let (files, notices) = finder.launch(&egui::Context::default(), vec![first.to_string_lossy().into_owned()], Vec::new(), paths);
         assert_eq!(files, [&first, &second, &third].map(|p| p.to_string_lossy().into_owned()));

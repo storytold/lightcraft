@@ -520,13 +520,9 @@ fn app_command(args: &[String], nightly: bool) -> Result<AppCommand, String> {
 
 fn main() -> eframe::Result {
     let started_at = std::time::Instant::now();
-    let argv = std::env::args_os().skip(1).collect();
     #[cfg(target_os = "macos")]
-    let (argv, retry_paths) = {
-        let mut argv = argv;
-        let retry_paths = finder::take_retry_paths(&mut argv);
-        (argv, retry_paths)
-    };
+    let retry_paths = window_gpu::read_finder_retry_paths();
+    let argv = std::env::args_os().skip(1).collect();
     let Some(args) = prepare_launch(argv) else { return Ok(()) };
     // Windows: the update helper is a copy of this program started with `--finish-update`.
     #[cfg(windows)]
@@ -618,6 +614,19 @@ fn main() -> eframe::Result {
     if let Some(ui) = &prefs {
         lightcraft_ui_egui::i18n::set_language(ui.language);
     }
+    #[cfg(target_os = "macos")]
+    let (mut retry_paths, launch_notices) = {
+        let mut launch_notices = launch_notices;
+        let paths = retry_paths.unwrap_or_else(|e| {
+            log::error!("window: could not receive Finder opens from the previous launch: {e}");
+            launch_notices.push(notices::Notice::new(
+                notices::NOT_IMPORTED,
+                lightcraft_ui_egui::i18n::tr("LightCraft could not recover the files opened in Finder. Try opening them again."),
+            ));
+            Vec::new()
+        });
+        (paths, launch_notices)
+    };
     // --library, else LIGHTCRAFT_LIBRARY, else the list of recent libraries if Settings say Ask
     // me, else the library last opened from Settings, else the default location (looked for only
     // then: it can look in a folder on a share that doesn't answer)
@@ -705,6 +714,12 @@ fn main() -> eframe::Result {
             // Wayland matches the window to packaging/linux/ai.storyteller.lightcraft.desktop by this id
             .with_app_id(app_id()),
         wgpu_options,
+        #[cfg(target_os = "macos")]
+        event_loop_builder: Some(Box::new(|builder| {
+            use winit::platform::macos::EventLoopBuilderExtMacOS;
+            // AppKit's default Quit menu action must go through the viewport close checks.
+            builder.with_close_requested_on_terminate(true);
+        })),
         ..Default::default()
     };
     // the app's copy: `log_file` is still named in the message of a start that fails
@@ -739,6 +754,9 @@ fn main() -> eframe::Result {
     #[cfg(target_os = "macos")]
     let finder_intake = finder.intake.clone();
     let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // Keep the batch available for another retry until eframe calls the app creator.
+        #[cfg(target_os = "macos")]
+        let retry_paths = &mut retry_paths;
         eframe::run_native(
             lightcraft_ui_egui::channel::name(),
             options,
@@ -760,7 +778,7 @@ fn main() -> eframe::Result {
                     .filter(|_| window_device && lightcraft_engine::gpu::enabled())
                     .map(|rs| offer_window_device(rs, &cc.egui_ctx));
                 #[cfg(target_os = "macos")]
-                let (files, launch_notices) = finder.launch(&cc.egui_ctx, files, launch_notices, retry_paths);
+                let (files, launch_notices) = finder.launch(&cc.egui_ctx, files, launch_notices, std::mem::take(retry_paths));
                 let (mut session, mut problem) = open_session(in_memory, &launch, seed_demo && files.is_empty());
                 // AI masks: the SAM 3 checkpoint (facebook/sam3) in <config>/models/sam3, or LIGHTCRAFT_SAM3_DIR
                 // (never required: without it, AI masks offer to download it; see docs/ai-masks.md)
@@ -972,8 +990,10 @@ fn main() -> eframe::Result {
         let finish = || nightly_session::finish_once(&session_state, notice_shown.load(std::sync::atomic::Ordering::Relaxed));
         let args: Vec<_> = std::env::args_os().skip(1).collect();
         #[cfg(target_os = "macos")]
-        let args = finder::retry_args(&finder_intake, args);
-        if window_gpu::relaunch_after_failure(&win_files, &args, gpu_off_unsaved, finish) {
+        let finder_paths = finder::collect_retry_paths(&finder_intake, retry_paths);
+        #[cfg(not(target_os = "macos"))]
+        let finder_paths = [];
+        if window_gpu::relaunch_after_failure(&win_files, &args, &finder_paths, gpu_off_unsaved, finish) {
             log::error!("LightCraft could not open its window with {}: {e}; trying the next renderer", window_renderer.name());
             return Ok(());
         }
