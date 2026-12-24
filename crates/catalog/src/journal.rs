@@ -1686,30 +1686,45 @@ mod tests_resync {
 mod tests_format_table {
     use super::*;
 
+    /// The `*_FORMAT_VERSION` constants declared in `source`, as `(name, number)`. A declaration whose value is not
+    /// a plain number is returned as the error.
+    fn format_version_constants(source: &str) -> Result<Vec<(&str, u32)>, String> {
+        source
+            .lines()
+            .filter_map(|line| line.split_once("const "))
+            .filter(|(visibility, _)| visibility.is_empty() || visibility.starts_with("pub"))
+            .filter_map(|(_, declaration)| declaration.split_once(':'))
+            .filter(|(name, _)| name.ends_with("_FORMAT_VERSION"))
+            .map(|(name, rest)| {
+                let value = rest.split_once('=').and_then(|(_, value)| value.split_once(';'));
+                value.and_then(|(value, _)| value.trim().parse::<u32>().ok()).map(|number| (name, number)).ok_or_else(|| name.to_string())
+            })
+            .collect()
+    }
+
     /// Two branches that each add a format change bump `VERSION` the same way; a merge must not keep
     /// two changes on one number, or an older build opens the library and rejects the other's records.
     #[test]
     fn format_version_constants_are_distinct_and_end_at_version() {
-        let versions = [
-            DENOISER_FORMAT_VERSION,
-            SOURCE_FACTS_FORMAT_VERSION,
-            ATTENUATION_FORMAT_VERSION,
-            MISSING_FORMAT_VERSION,
-            START_STEP_FORMAT_VERSION,
-            FILM_FORMAT_VERSION,
-            ALBUM_ORDER_FORMAT_VERSION,
-            DNG_ORIGIN_FORMAT_VERSION,
-            FUJI_RECIPE_FORMAT_VERSION,
-        ];
-        let mut sorted = versions.to_vec();
-        sorted.sort_unstable();
-        sorted.dedup();
-        assert_eq!(sorted.len(), versions.len(), "two format changes share a number: {versions:?}");
-        assert_eq!(sorted.last().copied(), Some(VERSION), "the newest format change is not VERSION");
+        // Read from the source, so that a new constant cannot be left out of the check.
+        let constants = format_version_constants(include_str!("journal.rs"));
+        let mut numbers: Vec<u32> = constants.iter().flatten().map(|(_, number)| *number).collect();
+        numbers.sort_unstable();
+        numbers.dedup();
+        assert_eq!(constants.as_ref().map(Vec::len), Ok(numbers.len()), "two format changes share a number: {constants:?}");
+        assert_eq!(numbers.last().copied(), Some(VERSION), "the newest format change is not VERSION");
     }
 
-    /// The numbers of the *Format versions* table rows in `source`, with or without a leading pipe.
-    fn format_table_rows(source: &str) -> Vec<u32> {
+    #[test]
+    fn format_version_constants_are_read_with_any_visibility() {
+        let source = "const A_FORMAT_VERSION: u32 = 1;\npub(crate) const B_FORMAT_VERSION: u32 = 2; // note\npub const VERSION: u32 = 2;\n";
+        assert_eq!(format_version_constants(source), Ok(vec![("A_FORMAT_VERSION", 1), ("B_FORMAT_VERSION", 2)]));
+        assert_eq!(format_version_constants("const C_FORMAT_VERSION: u32 = VERSION;\n"), Err("C_FORMAT_VERSION".to_string()));
+    }
+
+    /// The numbers of the *Format versions* table rows in `source`, with or without a leading pipe. A first cell
+    /// that is neither a number nor one of the table's own labels is returned as the error.
+    fn format_table_rows(source: &str) -> Result<Vec<u32>, String> {
         source
             .lines()
             .skip_while(|line| line.trim_end() != "//! # Format versions")
@@ -1717,14 +1732,16 @@ mod tests_format_table {
             .skip(1)
             .take_while(|line| !line.trim_start().starts_with('#'))
             .filter_map(|line| line.trim_start().trim_start_matches('|').split_once('|'))
-            .filter_map(|(cell, _)| cell.trim().parse::<u32>().ok())
+            .map(|(cell, _)| cell.trim())
+            .filter(|cell| !matches!(*cell, "Version" | "(none)") && (cell.is_empty() || !cell.chars().all(|c| matches!(c, '-' | ':'))))
+            .map(|cell| cell.parse::<u32>().map_err(|_| cell.to_string()))
             .collect()
     }
 
     /// The numbered rows of the format table in the module docs strictly increase and end at `VERSION`.
     #[test]
     fn format_table_rows_strictly_increase_and_end_at_version() {
-        let rows = format_table_rows(include_str!("journal.rs"));
+        let rows = format_table_rows(include_str!("journal.rs")).unwrap();
         assert!(!rows.is_empty(), "no format table rows found");
         assert!(rows.windows(2).all(|pair| pair[0] < pair[1]), "format table rows do not strictly increase: {rows:?}");
         assert_eq!(rows.last().copied(), Some(VERSION), "the last format table row is not VERSION");
@@ -1733,12 +1750,18 @@ mod tests_format_table {
     #[test]
     fn format_table_row_without_a_leading_pipe_is_counted() {
         let source = "//! # Format versions\n//!\n//! | Version | Adds |\n//! |---|---|\n//! | 1 | one |\n//! 1 | another |\n";
-        assert_eq!(format_table_rows(source), [1, 1]);
+        assert_eq!(format_table_rows(source), Ok(vec![1, 1]));
     }
 
     #[test]
     fn format_table_rows_stop_at_the_next_heading() {
         let source = "//! # Format versions\n//!\n//! | 1 | one |\n//!\n//! # Later section\n//!\n//! | 7 | other |\n";
-        assert_eq!(format_table_rows(source), [1]);
+        assert_eq!(format_table_rows(source), Ok(vec![1]));
+    }
+
+    #[test]
+    fn format_table_row_with_an_unreadable_number_is_rejected() {
+        let source = "//! # Format versions\n//!\n//! | 1 | one |\n//! | **1** | another |\n";
+        assert_eq!(format_table_rows(source), Err("**1**".to_string()));
     }
 }
