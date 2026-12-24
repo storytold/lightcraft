@@ -9,6 +9,18 @@
   over every size but a `resize` object, `longEdge: 0` (full size) included, with no error. The rest of the preset still
   applies.
 
+### A smart album's summary names its Type, album and import date
+- The **Matches:** line of New Smart Album, a smart album's tooltip in the sidebar and `rulesText` in `albums.list`
+  now say when the rules are a **Type** of HDR, Panoramas or HDR Panoramas, an album, Recently Added's import
+  date, or a fixed set of photos (a Find Similar result). Before, these were left out, so a smart album saved from
+  such a view read "all photos" above a count of only some. Which photos match is unchanged. In languages other
+  than English the **Matches:** line and the tooltip still leave out the album and the import date.
+
+### Slideshow export says when it left photos out
+- When a photo can't be prepared for a slideshow export (for example its Denoise model is no longer installed), the
+  message at the end now counts it as skipped, as it does for a photo whose file is missing. Before, the export
+  finished with fewer slides and said nothing.
+
 ### Locate Missing File reads the exposure of a photo that was never read
 - A Lightroom catalog import keeps a photo whose file was not there as a record without shutter speed, aperture,
   ISO or focal length. Locate Missing File (`photo.relink`) now fills those empty details from the file it is pointed
@@ -75,6 +87,12 @@
   List in the right panel on the old name: the renamed level folded shut, nothing was picked any more, **−** went
   grey and **+** no longer offered to put the new keyword inside the picked one. Now the pick and the open levels
   move with the keyword, as they do when it is renamed in the Keyword List itself.
+- Merging a keyword from the same menu (right-click → **Merge into…**) does the same: the pick and the open levels
+  move to the keyword it was merged into.
+
+### A mask component rename left open does not come back
+- Closing LightCraft while a mask component's name was being edited reopened that name field on the next launch, on
+  any photo with a matching mask. The unfinished rename is now dropped when the app closes.
 
 ### Move the Vectorscope and Waveform where you want them
 - Each scope's settings menu can move it to its own column, below the photo view or into a floating window, and back
@@ -85,6 +103,10 @@
 ### View > Before/After ticks the Top/Bottom layouts
 - Before/After Top/Bottom and Before/After Split Top/Bottom now have a check mark in the menu while they are on, as
   the other two layouts do.
+
+### The Optics eye switches Defringe in the preview
+- With Defringe as the only Optics correction in use, switching the Optics section off or on with its eye left the
+  preview as it was until another edit. The preview now follows at once. Exports were already right.
 
 ### Saved locations count library photos only
 - For agents and scripts, a saved location's `photos` count and the ids from `map.location.photos` and
