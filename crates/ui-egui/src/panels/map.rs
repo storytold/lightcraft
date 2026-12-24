@@ -780,7 +780,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let search_area = search::area(canvas_rect, &map_ui, if map_ui.show_filter_bar { FILTER_BAR_H } else { 0.0 });
     let pointer = ui.input(|i| i.pointer.latest_pos());
     let over_search = pointer.is_some_and(|p| search_area.is_some_and(|r| r.contains(p)));
-    let covered = over_search || !crate::docking::drop_target(ui, canvas_rect, pointer);
+    let covered = over_search || !crate::docking::document_drop_target(ui, canvas_rect, pointer);
     let zone = if covered { Rect::NOTHING } else { drop_zone(canvas_rect, map_ui.show_filter_bar) };
     let vp = navigate(app, ui, &canvas_response, Viewport::new(center, zoom, w, h), (canvas_rect, zone, max_zoom), &mut map_ui);
     center = vp.center;

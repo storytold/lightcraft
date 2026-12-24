@@ -525,12 +525,27 @@ pub(crate) fn reveal_command(app: &mut crate::LightcraftApp, id: &str) -> Result
     Ok(())
 }
 
-/// Check the target's actual egui layer even while a different widget owns the drag.
+/// Check the target's actual egui layer even while a different widget owns the drag. A floating dock window covers the
+/// pointer unless it holds the whole target: a row inside a floating panel belongs to that window.
 pub(crate) fn drop_target(ui: &egui::Ui, rect: egui::Rect, pointer: Option<egui::Pos2>) -> bool {
+    visible_target(ui, rect, pointer, under_floating_window)
+}
+
+/// [`drop_target`] for a target of the document view, which never lies inside a floating dock window: any floating
+/// window under the pointer covers it, also one that is large enough to hold the whole target.
+pub(crate) fn document_drop_target(ui: &egui::Ui, rect: egui::Rect, pointer: Option<egui::Pos2>) -> bool {
+    visible_target(ui, rect, pointer, |ctx, _, pos| floating_window_at(ctx, pos))
+}
+
+fn visible_target(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    pointer: Option<egui::Pos2>,
+    covered: impl Fn(&egui::Context, egui::Rect, egui::Pos2) -> bool,
+) -> bool {
     pointer.is_some_and(|pos| {
-        rect.intersect(ui.clip_rect()).contains(pos)
-            && ui.ctx().layer_id_at(pos) == Some(ui.layer_id())
-            && !under_floating_window(ui.ctx(), rect.intersect(ui.clip_rect()), pos)
+        let visible = rect.intersect(ui.clip_rect());
+        visible.contains(pos) && ui.ctx().layer_id_at(pos) == Some(ui.layer_id()) && !covered(ui.ctx(), visible, pos)
     })
 }
 

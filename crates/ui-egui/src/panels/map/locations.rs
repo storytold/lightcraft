@@ -632,7 +632,7 @@ impl<'a> Tree<'a> {
             }
             // only where the row can be seen: one scrolled out of the list keeps its rect, under the
             // mini-map or the Albums section (nor one under a floating panel)
-            if self.carrying && crate::docking::drop_target(ui, resp.rect, ui.input(|i| i.pointer.latest_pos())) {
+            if self.carrying && crate::docking::document_drop_target(ui, resp.rect, ui.input(|i| i.pointer.latest_pos())) {
                 ui.painter().rect_stroke(resp.rect.expand(1.0), 3.0, Stroke::new(1.5, self.t.accent), egui::StrokeKind::Outside);
                 crate::panels::grid::drag_hint(ui.ctx(), crate::i18n::tr_format!("Place at “{name}”", name = l.name));
                 if ui.input(|i| i.pointer.primary_released()) {
