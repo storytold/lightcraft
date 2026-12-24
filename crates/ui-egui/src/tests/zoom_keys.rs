@@ -172,6 +172,25 @@ fn last_used_keeps_a_zoom_out_that_stops_above_fit() {
 }
 
 #[test]
+fn last_used_zoom_survives_a_paused_trackpad_pinch_without_touch_ids() {
+    let mut h = edit_view();
+    h.app.run("view.clickZoom", json!({"ratio": "lastUsed"})).unwrap();
+    h.app.run("view.navigate", json!({"zoom": {"percent": 67.0}})).unwrap();
+    h.request("ui.hoverWidget", json!({"id": "canvas:image"}), T);
+    let original = h.app.ui.zoom;
+    h.events.push(egui::Event::Zoom(0.75));
+    h.step();
+    assert!(matches!(h.app.ui.zoom, Zoom::Percent(p) if (p - 50.0).abs() < 1.0));
+    h.time += 0.3;
+    h.step();
+    h.events.push(egui::Event::Zoom(0.2));
+    h.step();
+    assert_eq!(h.app.ui.zoom, Zoom::Fit);
+    press(&mut h, "z", false, false);
+    assert_eq!(h.app.ui.zoom, original);
+}
+
+#[test]
 fn last_used_tracks_finger_lifts_even_when_a_touch_pinch_pauses() {
     use egui::TouchPhase::{End, Move, Start};
 

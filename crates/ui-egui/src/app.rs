@@ -54,12 +54,19 @@ fn install_runtime_for_host(ctx: &egui::Context, mut shell: ShellInfo, native_me
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum ZoomSource {
+    Touch(f64),
+    Pinch,
+    Wheel,
+}
+
 /// The remembered level before the current pinch or wheel movement, even if it was unset.
 #[derive(Clone, Copy)]
 pub(super) struct DetailZoomGesture {
     photo: lightcraft_catalog::PhotoId,
     before: Option<f32>,
-    touch_start: Option<f64>,
+    source: ZoomSource,
     until: f64,
 }
 
@@ -88,19 +95,35 @@ impl LightcraftApp {
             return;
         }
         let Some(photo) = self.session.active() else { return };
-        let (now, touch_start) = ctx.input(|i| (i.time, i.multi_touch().map(|t| t.start_time)));
-        // Native trackpads and wheels supply deltas without a touch ID. Group zoom-out
-        // updates until the loupe settles. A zoom-in starts a new level even on a quick reversal.
-        if touch_start.is_none() && factor > 1.0 {
+        let (now, source, wheel_start) = ctx.input(|i| {
+            let source = if let Some(touch) = i.multi_touch() {
+                ZoomSource::Touch(touch.start_time)
+            } else if i.raw.events.iter().any(|e| matches!(e, egui::Event::Zoom(_))) {
+                ZoomSource::Pinch
+            } else {
+                ZoomSource::Wheel
+            };
+            let wheel_start = i.raw.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { phase: egui::TouchPhase::Start, .. }));
+            (i.time, source, wheel_start)
+        });
+        // A zoom-in without a touch ID establishes a new level even on a quick reversal.
+        if !matches!(source, ZoomSource::Touch(_)) && factor > 1.0 {
             return;
         }
         let before = previous
-            .filter(|g| g.photo == photo && g.touch_start == touch_start && (touch_start.is_some() || now < g.until))
+            .filter(|g| g.photo == photo && g.source == source && now < g.until && !(source == ZoomSource::Wheel && wheel_start))
             .map_or(last, |g| g.before);
         if self.ui.zoom == Zoom::Fit {
             self.last_detail_zoom = before;
         } else {
-            self.detail_zoom_gesture = Some(DetailZoomGesture { photo, before, touch_start, until: now + crate::region::HOLD_SECS });
+            // Touch start times distinguish finger lifts. Native Zoom events carry only a
+            // factor, so allow a pause with fingers resting longer than a wheel burst.
+            let until = match source {
+                ZoomSource::Touch(_) => f64::INFINITY,
+                ZoomSource::Pinch => now + 0.75,
+                ZoomSource::Wheel => now + 0.25,
+            };
+            self.detail_zoom_gesture = Some(DetailZoomGesture { photo, before, source, until });
         }
     }
 
