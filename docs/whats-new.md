@@ -9,6 +9,16 @@
   over every size but a `resize` object, `longEdge: 0` (full size) included, with no error. The rest of the preset still
   applies.
 
+### Misspelled print colour settings are refused
+- `print.set` and imported print templates now refuse an unknown name inside `job.color`, such as `sixteenbit` for
+  `sixteenBit`, as they already did in every other section. Before, it was ignored and the command reported success.
+  Names inside `job.color.profile` are still not checked.
+
+### Full screen stops loading map tiles
+- Opening the full-screen preview or a slideshow over a map no longer leaves the map's queued tiles
+  downloading behind the photo: they are dropped a moment after the photo opens. A download already under way
+  may still finish. The dropped tiles load again when the map is back on screen.
+
 ### A Location changed in another app is read from the sidecar
 - **Read Metadata from File**, import and folder synchronisation now take a photo's **Location** from the sidecar's
   standard property (`Iptc4xmpCore:Location`). Before, when another app had changed it, LightCraft kept the value it
@@ -31,6 +41,10 @@
   List in the right panel on the old name: the renamed level folded shut, nothing was picked any more, **−** went
   grey and **+** no longer offered to put the new keyword inside the picked one. Now the pick and the open levels
   move with the keyword, as they do when it is renamed in the Keyword List itself.
+
+### View > Before/After ticks the Top/Bottom layouts
+- Before/After Top/Bottom and Before/After Split Top/Bottom now have a check mark in the menu while they are on, as
+  the other two layouts do.
 
 ### Saved locations count library photos only
 - For agents and scripts, a saved location's `photos` count and the ids from `map.location.photos` and
