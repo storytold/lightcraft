@@ -331,9 +331,10 @@ it replies. If that write fails (disk full, volume gone, permissions), the comma
 undoable) and stays queued: the next command, and the app's frame loop every couple of seconds, retry the write, so
 nothing is lost once the disk is writable again — unless the app quits first. Meanwhile `ui.inspect` → `unsaved`
 is `{ops, error}` (else `null`), `library.info` reports `unsavedOps` / `unsavedError`, and the top bar's cloud icon
-shows a warning (widget `indicator:unsaved`). The one exception to `ok: false` is Edit In
+shows a warning (widget `indicator:unsaved`). The exceptions to `ok: false` are Edit In
 (`photo.editExternal`, `photo.editInExternal`, `photo.editInPhotoCraft`): the copies it made are files the caller
-must learn of, so it replies `ok: true` with them and the save's error as `notSaved` in the result.
+must learn of, so it replies `ok: true` with them and the save's error as `notSaved` in the result. So do
+`photo.trashFiles` and `library.emptyRecentlyDeleted` when they erased files for good: the report of them comes back.
 `lightcraft-cli run`, `lightcraft-cli snapshot` and the MCP `command_batch` tool still count that step as failed.
 Queries and commands that change nothing still succeed. A failed
 compaction (snapshot) is not a failed command — the log is kept whole — and only shows in `library.info` →
@@ -668,7 +669,7 @@ one pixel.
   the tiles of a new mask open with `ui.clickWidget` on `button:maskNewToggle`, and the overlay settings with
   `ui.clickWidget` on `button:maskOverlayOptions`). Replies are printed to stdout. A failed request
   (`"ok": false`) does not stop the script — the remaining lines and the final screenshot still
-  run — but the exit status is non-zero when any request failed (an Edit In result with `notSaved` counts
+  run — but the exit status is non-zero when any request failed (an Edit In or erased-files result with `notSaved` counts
   as failed), as with `run --keep-going`, so
   CI and nightly runs can judge a snapshot by its exit status. A `ui.screenshot` without
   `path` writes `-o` (then `OUT-2.png`, `OUT-3.png`, …); `ui.settle {timeoutMs?}` waits until no
@@ -763,15 +764,22 @@ To lock an existing arrangement through the control channel, send
 Panel IDs: `library`, `tools`, `presets`, `vectorscope`, `waveform`. The protected center is `canvas`.
 
 A scope is drawn under the histogram until it is moved to a dock panel of its own.
-`view.scopePlace {"scope": "vectorscope" | "waveform", "place": "histogram" | "column" | "below" | "floating"}`
+`view.scopePlace {"scope": "vectorscope" | "waveform", "place": "histogram" | "column" | "below" | "floating" | "docked"}`
 moves it (turning it on if it was off) and returns `{scope, place, on, front}`. `column` gives it a
 column beside the photo (under the other scope if that one is in a column of only scopes), `below` puts it under the
 photo view (beside the other scope if that one is there) and `floating` a window inside the app
-window; only `floating` also takes `rect: [x, y, width, height]`. Bad parameters, and a locked
-workspace, are errors that change nothing. Closing a scope's panel turns the scope off and keeps the
-place, so turning it on again reopens it there; `place: "histogram"` and `ui.dock.reset` put it back
-under the histogram. `view.vectorscope` and `view.waveform` report `place` (`docked` for any other
-arrangement it was dragged to). `ui.dock` `move` and `float` open a scope that is not shown first.
+window; only `floating` also takes `rect: [x, y, width, height]`. `docked` puts it at `to`, which it
+needs and no other place takes: a dock target such as
+`{"At": {"anchor": "tools", "placement": {"Group": {"below": true}}}}` (any but a floating window).
+Bad parameters, and a locked workspace, are errors that change nothing. Closing a scope's panel turns
+the scope off and keeps the place, so turning it on again reopens it there; `place: "histogram"` and
+`ui.dock.reset` put it back under the histogram. `view.vectorscope` and `view.waveform` report `place`
+(`docked` for any other arrangement it was dragged to). `ui.dock` `move` and `float` open a scope that
+is not shown first.
+
+In the app, a scope's tab under the histogram can be dragged to a dock spot or a floating window, and its
+dock panel dragged back onto the histogram or the tabs; both run `view.scopePlace`. A locked workspace
+takes no such drag, and a cancelled one changes nothing.
 
 A scope can be on while another tab covers it. Use `view.scopeFront {"scope": "waveform"}` (or
 `"vectorscope"`) to bring it forward before requesting `selectArea`. For a docked scope this also

@@ -308,7 +308,7 @@ pub(super) fn info(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                 line.push_str(&crate::i18n::tr_format!(" · {:.0}% clipped", a.clipped * 100.0));
             }
             if a.group.is_some() {
-                line.push_str(if a.best { " · best of its burst" } else { " · in a burst" });
+                line.push_str(crate::i18n::tr(if a.best { " · best of its burst" } else { " · in a burst" }));
             }
             ui.add_space(space.gap.row);
             ui.label(egui::RichText::new(line).font(body.clone()).color(t.text_dim));

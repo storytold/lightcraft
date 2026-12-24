@@ -113,7 +113,8 @@ use tone::{FitContext, ToneFit, fit_tone, fit_tone_conditional, highlights};
 /// and keep the retry's holdouts out of chroma training.
 /// 38: a partial look of a model with measured spectral matrices and no camera profile takes their colour instead of
 /// the generic one, and keeps the generic partial look when that misses the gates.
-pub const LOOK_VERSION: u32 = 38;
+/// 39: fitted Sony A7 IV, A7R V and A7C II M/S looks account for the baked-in white balance (#4078).
+pub const LOOK_VERSION: u32 = 39;
 
 #[derive(Clone, Debug)]
 pub(crate) struct CameraLook {

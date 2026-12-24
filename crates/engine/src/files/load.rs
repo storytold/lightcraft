@@ -206,7 +206,7 @@ fn load_bytes_now(
         let tables = lightcraft_raw::profile::ProfileTables::new(&raw.color.profile, lightcraft_raw::color::illuminant_weight(&raw.color, xy));
         let colour = CameraColourModel {
             wb: t.wb,
-            matrix: camera_look.as_ref().map(|p| p.matrix.mul(&t.matrix)).unwrap_or(t.matrix),
+            matrix: t.matrix,
             gain: 2f32.powf(t.baseline_exposure as f32),
             tables: tables.as_ref(),
             hue_sat: hue_sat.as_ref(),
@@ -247,8 +247,8 @@ fn load_bytes_now(
             eprintln!("[profile] raw source {}×{} (max {max_edge}, ms after decode): {}", img.width, img.height, parts.join(", "));
         }
         let twin = twin.map(|picture| finish(picture, use_twin_mask).0);
-        // White balance re-evaluates the file's own colour model (when it has one and no file-local look matrix sits
-        // on top of it). A model's measured matrices never do: they only give the Kelvin scale its numbers, and the
+        // White balance re-evaluates the file's own colour model (when it has one and no file-local look sits
+        // on top of it, whose matrix an accepted fit has already folded into the camera transform). A model's measured matrices never do: they only give the Kelvin scale its numbers, and the
         // picture is adapted from the as-shot white as every fitted look is (so settings from before that scale
         // existed render exactly as they did, `lightcraft_pipeline::local::legacy_white`).
         let camera_color = (scale.own_matrix && !t.matrix_is_fallback && (camera_look.is_none() || raw.format == lightcraft_raw::RawFormat::Dng))
@@ -346,9 +346,8 @@ impl WbScaleOf {
         let model = meta.model.as_deref().filter(|_| fitted);
         let camera = model.and_then(|model| lightcraft_raw::spectral::find(meta.make.as_deref(), model));
         let presets = camera.is_none() && model.is_some_and(|model| lightcraft_raw::kelvin_presets::covers(meta.make.as_deref(), model));
-        // samples already balanced (Sony M / S ARWs) carry unit multipliers; As Shot is the white they were balanced to
-        // (issue #4078: the unit multipliers read through the camera's matrices as a very warm, green white).
-        // Preparatory: the RAW converter still sets `balanced_with` to `None`, so decoded files don't take this path yet
+        // For Sony M / S ARWs the converter folds the recorded balance into AnalogBalance.
+        // The unit multipliers then give the shot white through the adjusted matrices (#4078).
         let as_shot = usable_balance(color).or(wb_multipliers);
         let scale_white = match camera {
             Some(c) => lightcraft_raw::spectral::as_shot_white_through(c, color, as_shot),
