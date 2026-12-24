@@ -1486,6 +1486,47 @@ fn upright_and_guides_commands() {
 }
 
 #[test]
+fn changing_upright_mode_or_adding_guides_resets_tilt_in_one_undo_step() {
+    let mut s = demo();
+    let seed = |s: &mut Session| {
+        s.execute("crop.straighten", &json!({"angle": -4.5})).unwrap();
+        s.execute("develop.set", &json!({"values": {"geometry.vertical": 12.0, "geometry.horizontal": -8.0, "geometry.rotate": 6.0}})).unwrap();
+    };
+    let tilt = |s: &Session| {
+        let d = active_dev(s);
+        (d.crop.geometry.angle, d.geometry.vertical, d.geometry.horizontal, d.geometry.rotate)
+    };
+
+    // Changing Upright mode resets crop angle and V/H/R in one undo step.
+    seed(&mut s);
+    s.execute("geometry.upright", &json!({"mode": "level"})).unwrap();
+    assert_eq!(tilt(&s), (0.0, 0.0, 0.0, 0.0));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(tilt(&s), (-4.5, 12.0, -8.0, 6.0));
+    assert_eq!(active_dev(&s).geometry.upright, lightcraft_develop::Upright::Off);
+
+    // Re-running the mode already set keeps manual tilt adjustments.
+    s.execute("geometry.upright", &json!({"mode": "level"})).unwrap();
+    seed(&mut s);
+    s.execute("geometry.upright", &json!({"mode": "level"})).unwrap();
+    assert_eq!(tilt(&s), (-4.5, 12.0, -8.0, 6.0));
+
+    // Turning Upright Off keeps manual tilt adjustments.
+    s.execute("geometry.upright", &json!({"mode": "off"})).unwrap();
+    assert_eq!(tilt(&s), (-4.5, 12.0, -8.0, 6.0));
+
+    // Drawing guides resets crop angle and V/H/R in one undo step.
+    s.execute("geometry.guides", &json!({"guides": [[0.2, 0.3, 0.8, 0.3]], "add": true})).unwrap();
+    assert_eq!(tilt(&s), (0.0, 0.0, 0.0, 0.0));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(tilt(&s), (-4.5, 12.0, -8.0, 6.0));
+
+    // Clearing guides leaves manual tilt adjustments untouched.
+    s.execute("geometry.guides", &json!({"guides": []})).unwrap();
+    assert_eq!(tilt(&s), (-4.5, 12.0, -8.0, 6.0));
+}
+
+#[test]
 fn memory_report_counts_decoded_sources_and_renders() {
     let mut s = demo();
     let r = s.execute("library.memory", &json!({})).unwrap();

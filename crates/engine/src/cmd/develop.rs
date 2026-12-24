@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use lightcraft_catalog::{Op, PhotoId, Version};
 use lightcraft_develop::{DevelopSettings, Preset, ProcessVersion, Section, SettingsGroup, Treatment, Upright, WbMode, controls};
-use lightcraft_geom::{CropGeometry, CropHandle, MIN_CROP_FRACTION, Point, Rect, crop_box, crop_fit_angle, drag_crop};
+use lightcraft_geom::{CropGeometry, CropHandle, Homography, MIN_CROP_FRACTION, Point, Rect, crop_box, crop_fit_angle, drag_crop};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, bool_or, cmd, f64_or, f64_req, has_active, has_clipboard, has_selection, index_req, ok, opt_crop, str_param};
@@ -519,9 +519,60 @@ pub(super) fn subject_point(s: &mut Session, id: PhotoId, c: &str) -> Result<(Po
     Ok((Point::new(point.x.clamp(0.0, 1.0), point.y.clamp(0.0, 1.0)), from))
 }
 
+/// Clear the straighten angle and manual rotation/keystone sliders before a new perspective
+/// correction is applied, so the two don't add up on top of the same tilt (#6711).
+fn reset_for_perspective(d: &mut DevelopSettings, w: f64, h: f64) {
+    if d.crop.geometry.angle != 0.0 {
+        d.crop.geometry = d.crop.geometry.with_angle(0.0, w, h);
+    }
+    d.geometry.vertical = 0.0;
+    d.geometry.horizontal = 0.0;
+    d.geometry.rotate = 0.0;
+}
+
+/// Signed angle (degrees, clockwise +) that turns the vector mapped from `(dx, dy)` by `h` at the
+/// image centre back to horizontal (`!vertical`) or vertical (`vertical`), folded into `(-90, 90]`.
+fn axis_turn_after(h: &Homography, dx: f64, dy: f64, vertical: bool) -> Option<f64> {
+    const EPS: f64 = 1e-3;
+    let a = h.apply(Point::new(-dx * EPS, -dy * EPS));
+    let b = h.apply(Point::new(dx * EPS, dy * EPS));
+    let (vx, vy) = (b.x - a.x, b.y - a.y);
+    if ![a.x, a.y, b.x, b.y, vx, vy].iter().copied().all(f64::is_finite) || (vx == 0.0 && vy == 0.0) {
+        return None;
+    }
+    let deg = if vertical { vx.atan2(vy) } else { -vy.atan2(vx) }.to_degrees();
+    let folded = if deg > 90.0 {
+        deg - 180.0
+    } else if deg <= -90.0 {
+        deg + 180.0
+    } else {
+        deg
+    };
+    Some(folded)
+}
+
+/// Crop straighten angle left after perspective homography `h` has already turned the centre of
+/// the photo: checks a horizontal and a vertical line that `level_deg` would level and keeps
+/// whichever has less left to turn, so verticals just corrected aren't tilted (#6711).
+fn residual_straighten_angle(level_deg: f64, h: &Homography) -> f64 {
+    if *h == Homography::IDENTITY {
+        return level_deg;
+    }
+    let (s, c) = level_deg.to_radians().sin_cos();
+    // A line levelled by crop angle `level_deg` has direction (c, -s) if horizontal and (s, c)
+    // if vertical in the lens-corrected image, as CropGeometry::output_to_source rotates by `-angle`.
+    let horiz = axis_turn_after(h, c, -s, false);
+    let vert = axis_turn_after(h, s, c, true);
+    match (horiz, vert) {
+        (Some(a), Some(b)) if b.abs() < a.abs() => b,
+        (a, b) => a.or(b).unwrap_or(level_deg),
+    }
+}
+
 /// Parameterized edits and fixed-mode shortcuts share analysis, feedback and one undo record.
 fn correct_perspective(s: &mut Session, command: &str, mode: Upright) -> Result<Value> {
     let id = active(s, command)?;
+    let (w, h) = crop_dims(s, id);
     let d = s.develop_of(id).unwrap_or_default();
     let (transform, note, family, instead) = match mode {
         Upright::Off | Upright::Guided => (None, None, "", None),
@@ -535,6 +586,9 @@ fn correct_perspective(s: &mut Session, command: &str, mode: Upright) -> Result<
         }
     };
     edit(s, command, "Perspective Correction", |d| {
+        if mode != Upright::Off && d.geometry.upright != mode {
+            reset_for_perspective(d, w, h);
+        }
         d.geometry.upright = mode;
         d.geometry.upright_transform = transform;
         Ok(())
@@ -1561,10 +1615,16 @@ pub fn specs() -> Vec<CommandSpec> {
                 let Some(level) = lightcraft_pipeline::upright::level_degrees(&src, &info, &d) else {
                     return Ok(json!({"changed": false, "reason": "no dominant horizontal or vertical lines"}));
                 };
+                let (w, h) = crop_dims(s, id);
+                let persp = lightcraft_pipeline::geometry::perspective(&d, w, h);
                 // Same convention as the crop angle (verified: a horizon descending 6° to the right
-                // comes out level with angle = level ≈ −6°).
-                let angle = level.clamp(-45.0, 45.0);
-                s.execute("crop.straighten", &json!({"angle": (angle * 100.0).round() / 100.0}))?;
+                // comes out level with angle = level ≈ −6°). Subtract what the current perspective
+                // correction already turns at the centre so the two don't add up (#6711).
+                let angle = residual_straighten_angle(level, &persp).clamp(-45.0, 45.0);
+                let angle = if angle == 0.0 { 0.0 } else { angle };
+                let rounded = (angle * 100.0).round() / 100.0;
+                let rounded = if rounded == 0.0 { 0.0 } else { rounded };
+                s.execute("crop.straighten", &json!({"angle": rounded}))?;
                 Ok(json!({"changed": true, "angle": angle}))
             }
         ),
@@ -1701,6 +1761,8 @@ pub fn specs() -> Vec<CommandSpec> {
             "{guides: [[x0,y0,x1,y1], …] (≤ 4, normalized coords of the lens-corrected image), add?: bool (append one guide, dropping the oldest beyond 4)} — switches Perspective Correction to Guided",
             has_active,
             |s, p| {
+                let id = active(s, "geometry.guides")?;
+                let (w, h) = crop_dims(s, id);
                 let parse = |v: &Value| -> Option<(Point, Point)> {
                     let a: Vec<f64> = v.as_array()?.iter().filter_map(Value::as_f64).collect();
                     (a.len() == 4 && a.iter().all(|x| x.is_finite())).then(|| (Point::new(a[0], a[1]), Point::new(a[2], a[3])))
@@ -1709,6 +1771,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     p.get("guides").and_then(Value::as_array).map(|a| a.iter().filter_map(parse).collect()).unwrap_or_default();
                 let add = bool_or(p, "add", false);
                 edit(s, "geometry.guides", "Guided Perspective", |d| {
+                    if !guides.is_empty() {
+                        reset_for_perspective(d, w, h);
+                    }
                     if add {
                         d.geometry.guides.extend(guides);
                     } else {
@@ -2307,5 +2372,69 @@ mod recipe_tests {
         // a mix that isn't neutral was stored already
         let swap = recipe_partial(&recipe(&[("channelMixer.red.red", 0.0), ("channelMixer.red.blue", 100.0)])).expect("stored");
         assert_eq!(swap, json!({"channel_mixer": {"red": {"red": 0.0, "blue": 100.0}}}));
+    }
+}
+
+#[cfg(test)]
+mod straighten_perspective_tests {
+    use super::*;
+
+    fn rot_z(deg: f64) -> Homography {
+        let (s, c) = deg.to_radians().sin_cos();
+        Homography([c, -s, 0.0, s, c, 0.0, 0.0, 0.0, 1.0])
+    }
+
+    #[test]
+    fn identity_leaves_level_angle_unchanged() {
+        for level in [-4.5, 0.0, 3.0, 4.0] {
+            let got = residual_straighten_angle(level, &Homography::IDENTITY);
+            assert!((got - level).abs() < 1e-12, "level={level} got={got}");
+        }
+    }
+
+    #[test]
+    fn perspective_rotation_is_subtracted_for_horizons_and_plumb_lines() {
+        // Horizon tilted +4.5° (level = -4.5°), -3.0° (level = +3.0°), plumb tilted +4.0° (level = +4.0°).
+        for (level, persp_deg) in [(-4.5, -4.5), (3.0, 3.0), (4.0, 4.0)] {
+            let got = residual_straighten_angle(level, &rot_z(persp_deg));
+            assert!(got.abs() < 1e-6, "level={level} persp={persp_deg} got={got}");
+        }
+        // Extra manual Rotate ±6° leaves the opposite crop angle so both cancel.
+        for (level, persp_deg, want) in [(-4.5, 6.0, -10.5), (-4.5, -6.0, 1.5), (-4.5, -4.5 + 6.0, -6.0), (3.0, 3.0 - 6.0, 6.0)] {
+            let got = residual_straighten_angle(level, &rot_z(persp_deg));
+            assert!((got - want).abs() < 1e-6, "level={level} persp={persp_deg} got={got} want={want}");
+        }
+    }
+
+    #[test]
+    fn keeps_the_axis_with_less_turn_left() {
+        // Shear that leaves vertical lines vertical while tilting horizontals by ~2°:
+        // a photo already levelled vertically stays at 0° instead of tilting the verticals.
+        let shear = Homography([1.0, 0.0, 0.0, 0.035, 1.0, 0.0, 0.0, 0.0, 1.0]);
+        let got = residual_straighten_angle(0.0, &shear);
+        assert!(got.abs() < 1e-6, "expected vertical axis 0°, got {got}");
+    }
+
+    #[test]
+    fn degenerate_homography_falls_back_to_level() {
+        let zero = Homography([0.0; 9]);
+        assert_eq!(residual_straighten_angle(-4.5, &zero), -4.5);
+        let nan = Homography([f64::NAN; 9]);
+        assert_eq!(residual_straighten_angle(3.0, &nan), 3.0);
+    }
+
+    #[test]
+    fn reset_for_perspective_clears_angle_and_manual_tilt_sliders() {
+        let mut d = DevelopSettings::default();
+        d.crop.geometry = d.crop.geometry.with_angle(-4.5, 1500.0, 1000.0);
+        d.geometry.vertical = 15.0;
+        d.geometry.horizontal = -10.0;
+        d.geometry.rotate = 6.0;
+        d.geometry.scale = 110.0;
+        reset_for_perspective(&mut d, 1500.0, 1000.0);
+        assert_eq!(d.crop.geometry.angle, 0.0);
+        assert_eq!(d.crop.geometry.rect, Rect::UNIT);
+        assert_eq!((d.geometry.vertical, d.geometry.horizontal, d.geometry.rotate), (0.0, 0.0, 0.0));
+        assert_eq!(d.geometry.scale, 110.0, "unrelated geometry sliders stay");
     }
 }
