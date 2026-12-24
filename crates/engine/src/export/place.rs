@@ -389,8 +389,15 @@ impl<'a> Placer<'a> {
                         }
                     } else {
                         (self.write)(&file, &e.bytes)?;
-                        for (p, (_, bytes)) in files[1..].iter().zip(&e.sidecars) {
-                            (self.write)(p, bytes)?;
+                        let sidecars = files[1..].iter().zip(&e.sidecars).try_for_each(|(p, (_, bytes))| (self.write)(p, bytes));
+                        if let Err(err) = sidecars {
+                            // The image is there: its names stay this photo's, so a later photo of the batch
+                            // doesn't replace it.
+                            for f in &files {
+                                self.taken_folded.entry(fold_key(f)).or_default().push(f.clone());
+                            }
+                            self.taken.extend(files);
+                            return Err(err);
                         }
                         return Ok(Some(files));
                     }
