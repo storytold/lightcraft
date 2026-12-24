@@ -297,7 +297,7 @@ fn create_mask(app: &mut LightcraftApp, ctx: &egui::Context, kind: &str, by_key:
             // An empty colour range; click or drag on the photo to sample it.
             let _ = app.run("mask.add", json!({"kind": "colorRange"}));
             app.ui.tool = "colorRange".into();
-            app.ui.color_range_target = None;
+            aim_color_range(app, 0);
             tool_hint(app, ctx, crate::i18n::tr("Click or drag over the photo to pick colours · ⇧ adds more"));
         }
         "object" => start_object(app, ctx, "new"),
@@ -1619,7 +1619,7 @@ fn range_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, comp: usize, shape
                     }
                     if pick.clicked() {
                         app.ui.tool = if picking { String::new() } else { "colorRange".into() };
-                        app.ui.color_range_target = app.session.active().zip(app.session.active_mask).map(|(photo, mask)| (photo, mask, comp));
+                        aim_color_range(app, comp);
                     }
                 });
             });
@@ -2294,44 +2294,101 @@ pub(crate) fn forget_missing_overlays(app: &mut LightcraftApp) {
     app.ui.mask_overlay_hidden.retain(|(photo, id)| session.develop_of(*photo).is_some_and(|d| d.masks.iter().any(|m| m.id == *id)));
 }
 
+/// The Color Range that the "colorRange" eyedropper was armed for.
+#[derive(Clone, Debug)]
+pub struct ColorRangeTarget {
+    /// [`lightcraft_engine::Session::library_generation`]: photos and masks have the same ids in another library.
+    library: u64,
+    photo: PhotoId,
+    mask: u32,
+    component: usize,
+    /// The photo's edits, in which it is that component: an edit is told by its difference from them.
+    develop: std::sync::Arc<lightcraft_develop::DevelopSettings>,
+}
+
+/// The components of mask `id` (none: it is not there).
+fn components_of(develop: &lightcraft_develop::DevelopSettings, id: u32) -> &[lightcraft_develop::MaskComponent] {
+    develop.masks.iter().find(|m| m.id == id).map_or(&[], |m| &m.components)
+}
+
+/// The armed eyedropper samples into `component` of the selected mask.
+fn aim_color_range(app: &mut LightcraftApp, component: usize) {
+    let library = app.session.library_generation();
+    app.ui.color_range_target = app.session.active().zip(app.session.active_mask).and_then(|(photo, mask)| {
+        let develop = app.session.develop_of(photo)?;
+        Some(ColorRangeTarget { library, photo, mask, component, develop })
+    });
+}
+
 /// The component of the selected mask that the armed Color Range eyedropper samples into: the one whose Pick button
 /// armed it while that is still there, else the mask's first Color Range, as `mask.sampleColor` picks it.
 pub(crate) fn color_range_component(app: &LightcraftApp) -> Option<usize> {
     let (photo, mask) = (app.session.active()?, app.session.active_mask?);
     let develop = app.session.develop_of(photo)?;
-    let components = &develop.masks.iter().find(|m| m.id == mask)?.components;
+    let components = components_of(&develop, mask);
     let is_range = |k: &usize| components.get(*k).is_some_and(|c| matches!(c.shape, MaskShape::ColorRange { .. }));
-    let armed = app.ui.color_range_target.filter(|(p, m, _)| (*p, *m) == (photo, mask)).map(|(_, _, k)| k);
+    let here = (app.session.library_generation(), photo, mask);
+    let armed = app.ui.color_range_target.as_ref().filter(|t| (t.library, t.photo, t.mask) == here).map(|t| t.component);
     armed.filter(is_range).or_else(|| (0..components.len()).find(is_range))
 }
 
-/// After `id` succeeded with `params`: keeps the armed Color Range eyedropper on its component when a component before
-/// it is duplicated or deleted, puts it down when its own is deleted, and moves it to a Color Range just added.
-pub(crate) fn color_range_target_after(app: &mut LightcraftApp, id: &str, params: &serde_json::Value) {
-    if app.ui.tool != "colorRange" || !matches!(id, "mask.component" | "mask.addComponent") {
+/// After command `id` ran with `params` (`applied`: it did its work, saved or not): the armed Color Range eyedropper
+/// stays on its component when others come or go, whatever changed them (also an undo), is put down when its own is gone,
+/// and moves to a Color Range just added.
+pub(crate) fn color_range_target_after(app: &mut LightcraftApp, id: &str, params: &serde_json::Value, applied: bool) {
+    if app.ui.tool != "colorRange" {
         return;
     }
-    let text = |key: &str| params.get(key).and_then(serde_json::Value::as_str);
-    let mask = params.get("id").and_then(serde_json::Value::as_u64).and_then(|m| u32::try_from(m).ok()).or(app.session.active_mask);
-    let Some((photo, mask)) = app.session.active().zip(mask) else { return };
-    if id == "mask.addComponent" {
-        if text("kind") == Some("colorRange") {
-            let last =
-                app.session.develop_of(photo).and_then(|d| d.masks.iter().find(|m| m.id == mask).map(|m| m.components.len().saturating_sub(1)));
-            app.ui.color_range_target = last.map(|k| (photo, mask, k));
+    let selected = params.get("id").and_then(serde_json::Value::as_u64).is_none_or(|m| app.session.active_mask.map(u64::from) == Some(m));
+    let range = params.get("kind").and_then(serde_json::Value::as_str) == Some("colorRange");
+    if applied && id == "mask.addComponent" && range && selected {
+        let added = app.session.active().zip(app.session.active_mask).and_then(|(photo, mask)| {
+            let develop = app.session.develop_of(photo)?;
+            components_of(&develop, mask).len().checked_sub(1)
+        });
+        if let Some(added) = added {
+            aim_color_range(app, added);
         }
         return;
     }
-    let Some(edited) = params.get("component").and_then(serde_json::Value::as_u64).and_then(|k| usize::try_from(k).ok()) else { return };
-    let Some((p, m, at)) = app.ui.color_range_target.filter(|(p, m, _)| (*p, *m) == (photo, mask)) else { return };
-    match text("action") {
-        Some("duplicate") if edited < at => app.ui.color_range_target = Some((p, m, at + 1)),
-        Some("delete") if edited < at => app.ui.color_range_target = Some((p, m, at - 1)),
-        Some("delete") if edited == at => {
-            app.ui.tool.clear();
-            app.ui.color_range_target = None;
+    let library = app.session.library_generation();
+    let Some(mut target) = app.ui.color_range_target.take().filter(|t| t.library == library) else { return };
+    let now = app.session.develop_of(target.photo).unwrap_or_default();
+    let edited = if id == "mask.component" { params.get("component").and_then(serde_json::Value::as_u64) } else { None };
+    let edited = edited.and_then(|k| usize::try_from(k).ok());
+    match moved_to(components_of(&target.develop, target.mask), components_of(&now, target.mask), target.component, edited) {
+        Some(component) => {
+            (target.component, target.develop) = (component, now);
+            app.ui.color_range_target = Some(target);
         }
-        _ => {}
+        None => app.ui.tool.clear(),
+    }
+}
+
+/// Where the component at `at` of `old` is in `new` (`None`: gone). `edited`: the one that `mask.component` duplicated or
+/// deleted, which tells it among components that are the same.
+fn moved_to<T: PartialEq>(old: &[T], new: &[T], at: usize, edited: Option<usize>) -> Option<usize> {
+    use std::cmp::Ordering::{Equal, Less};
+    if old.len() == new.len() {
+        return Some(at);
+    }
+    if let Some(edited) = edited {
+        return match (new.len() > old.len(), edited.cmp(&at)) {
+            (true, Less) => Some(at + 1),
+            (false, Less) => at.checked_sub(1),
+            (false, Equal) => None,
+            _ => Some(at),
+        };
+    }
+    let same_before = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let same_after = old.iter().rev().zip(new.iter().rev()).take_while(|(a, b)| a == b).count();
+    let from_end = old.len().saturating_sub(at);
+    if at < same_before {
+        Some(at)
+    } else if from_end <= same_after {
+        new.len().checked_sub(from_end)
+    } else {
+        None
     }
 }
 

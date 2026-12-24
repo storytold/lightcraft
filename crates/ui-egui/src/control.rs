@@ -710,7 +710,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     u.masks_hidden = app.ui.masks_hidden.clone();
                     u.mask_create_open = app.ui.mask_create_open;
                     // (an eyedropper armed by this request samples the mask's first Color Range, not an earlier pick's)
-                    u.color_range_target = app.ui.color_range_target.filter(|_| app.ui.tool == "colorRange");
+                    u.color_range_target = app.ui.color_range_target.clone().filter(|_| app.ui.tool == "colorRange");
                     // the panel a tool panel took the place of, to put back when it closes, survives a ui.set
                     u.tool_return = app.ui.tool_return;
                     u.right_seen = app.ui.right_seen;

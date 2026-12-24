@@ -662,8 +662,9 @@ impl LightcraftApp {
     pub(crate) fn after_command(&mut self, id: &str, params: &Value, r: &Result<Value, CommandError>) {
         if r.is_ok() {
             self.picked_aspect_after(id, params);
-            crate::panels::masking::color_range_target_after(self, id, params);
         }
+        let applied = r.as_ref().map_or_else(|e| e.kind == ErrorKind::NotSaved, |_| true);
+        crate::panels::masking::color_range_target_after(self, id, params, applied);
         if r.is_ok() && matches!(id, "crop.aspect" | "crop.rotateAspect") {
             self.ui.crop_default_aspect = if id == "crop.aspect" && params.get("aspect").and_then(Value::as_str) == Some("original") {
                 Some(serde_json::json!("original"))
