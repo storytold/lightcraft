@@ -1118,6 +1118,8 @@ fn snapshot(args: &[String]) -> Result<(), String> {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
     }
+    // A Smart Preview worker can finish after the last scripted command or frame.
+    h.app.session.finish_headless_previews().map_err(|e| e.to_string())?;
     eprintln!("lightcraft-cli snapshot: done in {:.2} s ({} frames)", t0.elapsed().as_secs_f64(), h.frames());
     if failed > 0 { Err(format!("{failed} scripted request(s) failed")) } else { Ok(()) }
 }

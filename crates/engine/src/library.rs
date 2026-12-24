@@ -1146,6 +1146,13 @@ impl Session {
     /// folder they write to, when they write to one: the thumbnail cache asks it too.
     fn open_stores(&mut self, stores: LibraryStores, seed_demo: bool, lock: &mut Option<LibraryLock>, folder: Option<OpenedFolder>) -> Result<()> {
         let LibraryStores { dir, catalog, mut files, on_disk } = stores;
+        // Serialize the last save with publication, without waiting for an original to decode.
+        #[cfg(not(target_arch = "wasm32"))]
+        let whites = self.smart_whites.clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut retired = whites.publication();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.apply_smart_whites();
         self.save_before_switch()?;
         let (mut journal, mut catalog, report) = Journal::open_with_legacy_denoise(catalog, || {
             crate::denoise::capture_legacy_pin(self.denoise.models_dir.as_deref()).map_err(lightcraft_catalog::CatalogError::Io)
@@ -1183,6 +1190,8 @@ impl Session {
         // A finishing Smart Preview worker still holds the previous library's queue.
         #[cfg(not(target_arch = "wasm32"))]
         {
+            *retired = true;
+            drop(retired);
             self.smart_whites = Default::default();
         }
         self.media.smart_dir = on_disk.then(|| crate::smart::dir(&dir));
@@ -1523,6 +1532,8 @@ impl Session {
     }
 
     fn persist_changes(&mut self) -> Result<()> {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.apply_smart_whites();
         let Some(lib) = self.library.as_mut() else { return Ok(()) };
         if !self.pending_log.is_empty() {
             lib.journal.omit_deferred_recipes(&mut self.pending_log);
@@ -1697,6 +1708,19 @@ impl Session {
         self.open_library(dir, false)
     }
 
+    /// Finish a headless session without saving its view or changing desktop preferences.
+    /// Only completed Smart Preview writes contribute readings to the final catalog log.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn finish_headless_previews(&mut self) -> Result<()> {
+        let whites = self.smart_whites.clone();
+        let mut retired = whites.publication();
+        self.persist_changes()?;
+        self.flush_log()?;
+        *retired = true;
+        self.smart_whites = Default::default();
+        Ok(())
+    }
+
     /// Flush everything and compact the log into a snapshot (on quit). Ends an open interaction
     /// first. A large catalog with only a short log keeps the log instead (see
     /// [`Journal::wants_snapshot_on_close`]): everything is saved, and the next open replays it.
@@ -1706,7 +1730,16 @@ impl Session {
     /// thing that's broken). Fails if nothing could be saved (the ops then stay queued), or if
     /// prefs.json still can't be written.
     pub fn close_library(&mut self) -> Result<()> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let whites = self.smart_whites.clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut retired = whites.publication();
         self.closing_snapshot()?;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            *retired = true;
+            self.smart_whites = Default::default();
+        }
         if self.library.is_some() {
             self.finish_prep_handoff();
             self.release_preview_budget(true);
