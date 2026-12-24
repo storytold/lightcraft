@@ -64,18 +64,15 @@ unsupported = {name.lower() for name in declared} & {
 }
 assert not unsupported, f"Info.plist declares types LightCraft cannot open: {sorted(unsupported)}"
 
-# `CFBundleDocumentTypes` is what Finder's Open With reads. The DNG claim of issue #3595 is narrow
-# on purpose — the system-declared `com.adobe.raw-image`, as a Viewer with Alternate rank, so an
-# owner app that arrives keeps priority — and this keeps the claim that way.
+# Only DNG appears in Finder's Open With menu (#3595). No app-owned types (#1951).
+assert not plist.get("UTExportedTypeDeclarations"), "LightCraft must not export a document type"
 document_types = plist.get("CFBundleDocumentTypes", [])
-for entry in document_types:
-    name = entry.get("CFBundleTypeName", "")
-    assert entry.get("CFBundleTypeRole") == "Viewer", f"Info.plist document type {name!r} is not a Viewer"
-    assert entry.get("LSHandlerRank") == "Alternate", f"Info.plist document type {name!r} is not Alternate rank"
-    extra_claims = {"CFBundleTypeExtensions", "CFBundleTypeOSTypes"} & set(entry)
-    assert not extra_claims, f"Info.plist document type {name!r} claims {sorted(extra_claims)}"
-claimed = {claimed for entry in document_types for claimed in entry.get("LSItemContentTypes", [])}
-assert claimed == {"com.adobe.raw-image"}, \
-    f"Info.plist claims document types beyond the DNG claim of issue #3595: {sorted(claimed)}"
+assert len(document_types) == 1, f"Expected one DNG document type, got {document_types}"
+entry = document_types[0]
+assert entry.get("CFBundleTypeRole") == "Viewer", "LightCraft must be a DNG viewer"
+assert entry.get("LSHandlerRank") == "Alternate", "LightCraft must defer to the DNG owner"
+assert entry.get("LSItemContentTypes") == ["com.adobe.raw-image"], f"Unexpected DNG claim: {entry}"
+extra_claims = {"CFBundleTypeExtensions", "CFBundleTypeOSTypes", "CFBundleTypeMIMETypes"} & set(entry)
+assert not extra_claims, f"Unexpected document claims: {sorted(extra_claims)}"
 print("LightCraft macOS bundle types ok")
 PYEOF

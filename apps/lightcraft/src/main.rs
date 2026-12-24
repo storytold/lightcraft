@@ -36,6 +36,8 @@ mod colord;
 mod control_server;
 mod dialog_filter;
 mod editors;
+#[cfg(any(target_os = "macos", test))]
+mod finder;
 mod hdr_display;
 #[cfg(target_os = "macos")]
 mod keep_awake;
@@ -138,6 +140,8 @@ struct App(LightcraftApp, PrefsWriter, Option<HostWindow>, NightlyExit, #[cfg(ta
 struct HostWindow {
     ctx: egui::Context,
     textures: Option<WindowTextures>,
+    #[cfg(target_os = "macos")]
+    finder: finder::Finder,
 }
 
 /// What the exit path must finish: the Nightly session record (if this window owns it) and whether
@@ -249,20 +253,20 @@ impl eframe::App for App {
         egui::Color32::from_rgb(12, 12, 12).to_normalized_gamma_f32()
     }
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        note_for_restart(&self.0);
         remember_incomplete_image(MEMORY_SESSION.load(std::sync::atomic::Ordering::Relaxed), false);
         self.0.drain_ui_completions(ctx);
         #[cfg(target_os = "macos")]
-        if let Some(m) = self.4.as_mut()
-            && m.update(&mut self.0, ctx)
-            && self.0.may_close_after_saving_edits(ctx)
         {
-            // Quit from the menu bar: save exactly what closing the window saves (settings and
-            // library, after the unsaved-changes check; otherwise its prompt shows), then end the
-            // process instead of closing the viewport while AppKit is terminating (PR #444).
-            eframe::App::on_exit(self, None);
-            std::process::exit(0);
+            let menu_quit = self.4.as_mut().is_some_and(|menu| menu.update(&mut self.0, ctx));
+            let finder_quit = self.2.as_mut().is_some_and(|window| window.finder.update(&mut self.0, ctx));
+            if (menu_quit || finder_quit) && self.0.may_close_after_saving_edits(ctx) {
+                // AppKit may already be terminating. Save through the normal exit path
+                // before ending the process instead of closing the viewport (#444).
+                eframe::App::on_exit(self, None);
+                std::process::exit(0);
+            }
         }
+        note_for_restart(self);
         self.0.logic(ctx);
         // AppKit lays the traffic lights out for its own 28 pt title bar and resets that on resize,
         // full screen and appearance changes: keep them centred on our taller top bar, at the
@@ -724,6 +728,8 @@ fn main() -> eframe::Result {
             b.with_x11();
         }));
     }
+    #[cfg(target_os = "macos")]
+    let (mut finder, _finder_events) = finder::install();
     let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         eframe::run_native(
             lightcraft_ui_egui::channel::name(),
@@ -745,6 +751,8 @@ fn main() -> eframe::Result {
                     .as_ref()
                     .filter(|_| window_device && lightcraft_engine::gpu::enabled())
                     .map(|rs| offer_window_device(rs, &cc.egui_ctx));
+                #[cfg(target_os = "macos")]
+                let (files, launch_notices) = finder.launch(&cc.egui_ctx, files, launch_notices);
                 let (mut session, mut problem) = open_session(in_memory, &launch, seed_demo && files.is_empty());
                 // AI masks: the SAM 3 checkpoint (facebook/sam3) in <config>/models/sam3, or LIGHTCRAFT_SAM3_DIR
                 // (never required: without it, AI masks offer to download it; see docs/ai-masks.md)
@@ -879,7 +887,12 @@ fn main() -> eframe::Result {
                 Ok(Box::new(App(
                     app,
                     writer,
-                    Some(HostWindow { ctx: cc.egui_ctx.clone(), textures: window_textures }),
+                    Some(HostWindow {
+                        ctx: cc.egui_ctx.clone(),
+                        textures: window_textures,
+                        #[cfg(target_os = "macos")]
+                        finder,
+                    }),
                     NightlyExit { session: session_state_in_callback, notice_shown: notice_shown_in_callback },
                     #[cfg(target_os = "macos")]
                     menu,
@@ -961,7 +974,7 @@ fn main() -> eframe::Result {
 
 /// This is a `--memory` session: it writes nothing to the settings folder.
 static MEMORY_SESSION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// Launch files are held for the library chooser (`pending_import`), not yet imported.
+/// Launch or Finder files are still waiting to be imported.
 static LAUNCH_FILES_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The library a GPU-loss restart opens: the launch's choice until a library is open on disk,
@@ -971,8 +984,11 @@ static RESTART_LIBRARY: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync
 /// Keep [`LAUNCH_FILES_HELD`] and [`RESTART_LIBRARY`] current, for a restart after the window's
 /// GPU device is lost (it is decided after the app is gone). While the chooser or a library
 /// problem is up, the library stays as it was.
-fn note_for_restart(app: &LightcraftApp) {
+fn note_for_restart(host: &App) {
+    let app = &host.0;
     let held = app.library_problem.as_ref().is_some_and(|p| !p.pending_import.is_empty());
+    #[cfg(target_os = "macos")]
+    let held = held || !app.waiting_import.files.is_empty() || host.2.as_ref().is_some_and(|window| window.finder.has_files());
     LAUNCH_FILES_HELD.store(held, std::sync::atomic::Ordering::Relaxed);
     if app.library_problem.is_none() {
         let open = app.session.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.as_path());

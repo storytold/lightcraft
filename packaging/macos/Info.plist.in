@@ -72,13 +72,9 @@
   <key>NSHumanReadableCopyright</key>
   <string>Copyright © the LightCraft authors. MIT OR Apache-2.0.</string>
 
-  <!-- Document types: LightCraft declares no type of its own (the formats it opens are
-       declared by the system or by another app), and after the .pcraft lesson of issue #1951 the
-       claim stays narrow. But macOS will not offer a Finder Open With for a format until some
-       installed app lists it, and a machine without Lightroom has no app claiming DNG
-       (issue #3595): Finder then refuses the file before LightCraft sees it. So we claim exactly
-       the system-declared `com.adobe.raw-image`, as a Viewer with Alternate rank, so Launch
-       Services keeps preferring any owner app that arrives. -->
+  <!-- Offer LightCraft as an alternate DNG viewer (#3595). The desktop app handles
+       Finder's open-document events. Leave the type definition and all other formats
+       to their owners (#1951). -->
   <key>CFBundleDocumentTypes</key>
   <array>
     <dict>
