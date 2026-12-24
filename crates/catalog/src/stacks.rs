@@ -358,15 +358,19 @@ impl Catalog {
         sets
     }
 
-    /// The runs of `timed` ([`capture_runs`]) that are bracket sets, each with one frame per file.
+    /// The runs of `timed` ([`capture_runs`]) that are bracket sets. A file is one frame of one set: copies of a photo
+    /// can be timed into several runs, and the first that makes a set has it.
     fn capture_sets(&self, timed: Vec<Timed<'_>>) -> Vec<Vec<PhotoId>> {
         let mut sets = Vec::new();
+        let mut framed: HashSet<&str> = HashSet::new();
         for r in capture_runs(timed) {
             // one frame per file, then the runs again: a dropped copy may have bridged two of them
             let kept: HashSet<PhotoId> = self.one_per_file(&r.iter().map(|x| x.2).collect::<Vec<_>>()).into_iter().collect();
-            for r in capture_runs(r.into_iter().filter(|x| kept.contains(&x.2)).collect()) {
+            let new = |x: &Timed<'_>| kept.contains(&x.2) && self.file_of(x.2).is_none_or(|path| !framed.contains(path));
+            for r in capture_runs(r.into_iter().filter(new).collect()) {
                 let (lo, hi) = r.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| (lo.min(x.4), hi.max(x.4)));
                 if r.len() >= 2 && hi - lo >= 0.5 {
+                    framed.extend(r.iter().filter_map(|x| self.file_of(x.2)));
                     sets.push(r.iter().map(|x| x.2).collect());
                 }
             }
@@ -670,6 +674,31 @@ mod tests {
         let op = c.group_ops(ids[0], &[copy, ids[1], ids[2]], false).unwrap();
         c.apply(op).unwrap();
         assert_eq!(c.bracket_sets(&[ids[0]]), vec![ids]);
+    }
+
+    /// Two copies of a photo, each timed beside other photos: the first bracket has the file, and what is left of the
+    /// second one is a bracket only if it still spans enough exposure.
+    #[test]
+    fn copies_of_one_file_make_no_two_brackets() {
+        let mut c = Catalog::new();
+        let mut add = |file: &str, minute: u32, iso: u32, copy_of: Option<PhotoId>| {
+            let id = c.alloc_photo_id();
+            let mut p = Photo::new(id, Source::File { path: format!("/p/{file}") }, file, "ARW", 60, 40, "2026-01-01T00:00:00");
+            p.captured = Some(format!("2026-08-01T10:0{minute}:00"));
+            p.meta.shutter = "1/125".into();
+            p.meta.iso = Some(iso);
+            p.meta.aperture = Some(5.6);
+            p.copy_of = copy_of;
+            c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+            id
+        };
+        let a = add("A.ARW", 9, 640, None);
+        let (copy, b) = (add("A.ARW", 0, 640, Some(a)), add("B.ARW", 0, 200, None));
+        let (other, d) = (add("A.ARW", 1, 640, Some(a)), add("D.ARW", 1, 200, None));
+        let e = add("E.ARW", 1, 1600, None);
+        assert_eq!(c.bracket_sets(&[copy, b, other, d]), vec![vec![copy, b]]);
+        assert_eq!(c.bracket_sets(&[copy, b, other, d, e]), vec![vec![copy, b], vec![d, e]]);
+        assert_eq!(c.bracket_sets(&[other, d]), vec![vec![other, d]], "on its own it is a bracket");
     }
 
     #[test]
