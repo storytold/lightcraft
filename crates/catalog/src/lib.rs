@@ -401,6 +401,9 @@ impl Aspects {
     /// needs no more; what reads only keywords (the keyword tree and index) reads this one, and a title, a place
     /// or a face region set leaves it as it was.
     pub const KEYWORDS: Aspects = Aspects(1 << 10);
+    /// The camera, lens and film notes (the camera, lens, film stock, film camera and film lens fields of
+    /// [`Meta`]). An op that changes them says [`Aspects::META`] too, as for [`Aspects::KEYWORDS`].
+    pub const GEAR: Aspects = Aspects(1 << 11);
     /// Everything: the photo may count differently for any tally.
     pub const ALL: Aspects = Aspects(u16::MAX);
 
@@ -1076,8 +1079,15 @@ impl Catalog {
             Op::SetFlag { .. } => self.changes.now = Aspects::FLAG,
             Op::SetLabel { .. } => self.changes.now = Aspects::LABEL,
             Op::SetMeta { id, meta } => {
-                let same = self.photos.get(id).is_some_and(|p| p.meta.keywords == meta.keywords);
-                self.changes.now = if same { Aspects::META } else { Aspects::META.with(Aspects::KEYWORDS) }
+                let was = self.photos.get(id).map(|p| &p.meta);
+                let mut now = Aspects::META;
+                if was.is_none_or(|m| m.keywords != meta.keywords) {
+                    now = now.with(Aspects::KEYWORDS);
+                }
+                if was.is_none_or(|m| !m.same_gear(meta)) {
+                    now = now.with(Aspects::GEAR);
+                }
+                self.changes.now = now;
             }
             Op::SetCaptured { .. } => self.changes.now = Aspects::CAPTURED,
             Op::Relink { kind: Some(_), .. } => self.changes.now = Aspects::ALL,

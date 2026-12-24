@@ -253,6 +253,12 @@ pub struct Meta {
 }
 
 impl Meta {
+    /// Whether `other` names the same camera and lens, and the same film notes.
+    pub(crate) fn same_gear(&self, other: &Meta) -> bool {
+        (&self.camera, &self.lens, &self.film_stock, &self.film_camera, &self.film_lens)
+            == (&other.camera, &other.lens, &other.film_stock, &other.film_camera, &other.film_lens)
+    }
+
     /// Shutter speed in seconds: the exact [`Meta::exposure_time`] while `shutter` still shows it,
     /// otherwise whatever `shutter` says (set by hand, or a catalog from before the exact time was kept).
     pub fn shutter_seconds(&self) -> Option<f64> {
