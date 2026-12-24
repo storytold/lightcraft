@@ -47,6 +47,7 @@ pub mod geometry;
 pub mod grading_stage;
 #[rustfmt::skip]
 mod grading_stage_model;
+pub mod haze;
 pub mod hs_range;
 pub mod imported;
 pub mod lens_blur;
@@ -144,10 +145,9 @@ pub struct SourceInfo {
     /// then runs per channel in linear ProPhoto RGB, as Adobe applies a profile's curve (DNG SDK
     /// `RefBaselineRGBTone`), instead of on luminance (issue #5147, [`default_tone::rgb_tone`]).
     pub camera_tone_rgb: bool,
-    /// The raw is rendered through a camera profile without a tone curve of its own (a DCP without
-    /// `ProfileToneCurve`, such as Adobe Standard): from process V18 its base tone is the fitted default curve,
-    /// with the scene shifted by this many stops, the camera's measured exposure offset
-    /// ([`default_tone`]; 0 for a camera not measured). `None`: the profile has its own curve, or no profile.
+    /// From process V18 the raw uses the fitted default curve for a curve-less imported profile
+    /// or when a DNG's embedded edits make its preview unsuitable for a tone fit. The scene is shifted
+    /// by this many stops, the camera's measured exposure offset ([`default_tone`]; 0 for a camera not measured).
     pub default_tone: Option<f32>,
     /// Segmentation mattes stored in the file (DNG semantic masks): AI masks use them.
     pub mattes: Option<Arc<masks::Mattes>>,
@@ -300,7 +300,7 @@ pub fn check_brush_budget(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, 
     if !s.masks.iter().any(brush) {
         return Ok(());
     }
-    let p = plan(src, info, s, req);
+    let p = plan_with(src, info, s, req, false);
     for m in s.masks.iter().filter(|m| brush(m)) {
         for c in &m.components {
             if let lightcraft_develop::MaskShape::Brush { strokes } = &c.shape
@@ -392,6 +392,8 @@ pub struct Prepared {
     /// Log luminance blurred at the sharpen radius (the pixel-scale band sharpening boosts).
     pub sharpen_blur: Option<Arc<Plane>>,
     pub dark: Option<Arc<Plane>>,
+    /// The whole-frame haze map for V30 Dehaze ([`Plan::haze`]).
+    pub haze: Option<Arc<haze::HazeMap>>,
     /// Blurred chromaticity (`rgb / Y`) for local Moiré / Noise.
     pub chroma_blur: Option<Arc<Rgb32f>>,
     /// Airlight of `dark` (before exposure).
@@ -619,6 +621,8 @@ pub struct Plan<'a> {
     pub eyes: Vec<redeye::EyeK>,
     /// The whole frame's dehaze airlight, for a windowed render (which can't see the whole frame).
     pub fixed_air: Option<f32>,
+    /// V30 Dehaze's proxy of the whole output frame, shared across sizes and windows.
+    pub haze: Option<Arc<haze::HazeMap>>,
     /// Process V18 with Highlights: the whole frame's tonal range ([`hs_range`]), from a small render of it so that
     /// every render of the photo (a window, a preview, an export) shares it.
     pub hs_range: Option<hs_range::FrameRange>,
@@ -628,8 +632,6 @@ pub struct Plan<'a> {
     pub keep: Option<PixelWindow>,
     /// The source's segmentation mattes ([`SourceInfo::mattes`]).
     pub mattes: Option<Arc<masks::Mattes>>,
-    /// The whole photo's subject estimate a lens blur focuses on ([`lens_blur::subject_estimate`]).
-    pub lens_subject: Option<Arc<lens_blur::SubjectEstimate>>,
     /// The whole frame and its output size (a windowed render's [`Self::frame`] is part of it).
     pub full: (geometry::Frame, usize, usize),
     /// Tone sliders as Lightroom applies them on Apple ProRAW ([`proraw::active`]).
@@ -648,6 +650,11 @@ const CONTEXT_PROXY_EDGE: usize = 512;
 
 /// Resolve `s` against `src` for `req` (see [`Plan`]).
 pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &RenderRequest) -> Plan<'a> {
+    plan_with(src, info, s, req, true)
+}
+
+// Scene-linear taps and brush validation use the frame without measuring a haze map.
+fn plan_with<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &RenderRequest, dehaze: bool) -> Plan<'a> {
     let (resolved, profile_look_applied) = profiles::resolve(s, info);
     let mut settings: Cow<'a, DevelopSettings> = match resolved {
         Cow::Borrowed(b) => upright::resolve(src, info, b),
@@ -684,6 +691,7 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
         local::frame_range(src, info, s, &frame, pw.max(1), ph.max(1))
     });
     let hs_range = hs_range.flatten();
+    let haze = (dehaze && haze::wanted(s)).then(|| haze::for_frame(src, info, s, &frame));
     let full = (frame.clone(), full_w, full_h);
     let (frame, w, h) = match req.window {
         Some(win) => {
@@ -692,7 +700,7 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
                 let k = (edge as f64 / full_w.max(full_h) as f64).min(1.0);
                 (((full_w as f64 * k).round() as usize).max(1), ((full_h as f64 * k).round() as usize).max(1))
             };
-            if s.section_enabled("effects") && (s.effects.dehaze != 0.0 || s.masks.iter().any(|m| m.adjust.dehaze != 0.0)) {
+            if !haze::active(s) && s.section_enabled("effects") && (s.effects.dehaze != 0.0 || s.masks.iter().any(|m| m.adjust.dehaze != 0.0)) {
                 let (pw, ph) = proxy(AIRLIGHT_PROXY_EDGE);
                 fixed_air = Some(local::frame_airlight(src, info, s, &frame, pw, ph));
             }
@@ -740,8 +748,8 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
         // the process picks how spots heal (Update to Current Process, undo)
         (!s.spots.is_empty()).then(|| spots::HealMethod::of(s)),
         format!("{eyes:?}"),
-        // defringe runs in this stage
-        format!("{:?}", s.optics),
+        // defringe runs in this stage, and the Optics section's eye switches it off
+        (s.section_enabled("optics"), format!("{:?}", s.optics)),
         // and the local tone mapping
         local_tone::enabled(info, s),
         // and Convert Negative
@@ -758,7 +766,6 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
         // the process picks the colour filter (Update to Current Process, undo)
         local::joint_colour_nr(s),
     ));
-    let lens_subject = lens_blur::subject_estimate(src, s, info.mattes.as_deref()).map(Arc::new);
     let noise_key = hash_of((pre_nr_key, [d.nr_luminance, d.nr_detail, d.nr_contrast].map(f64::to_bits), detail_scale.to_bits()));
     let black_key = hash_of((pre_nr_key, detail_scale.to_bits()));
     Plan {
@@ -779,10 +786,10 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
         black_key,
         eyes,
         fixed_air,
+        haze,
         hs_range,
         keep,
         mattes: info.mattes.clone(),
-        lens_subject,
         full,
         lr_tone,
         frame_context,
@@ -821,10 +828,10 @@ pub fn colour_noise(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<nrc
                     h: t.h,
                     eyes: Vec::new(),
                     fixed_air: None,
+                    haze: None,
                     hs_range: None,
                     keep: None,
                     mattes: None,
-                    lens_subject: None,
                     full: p.full.clone(),
                     frame_context: None,
                     ..*p
@@ -873,9 +880,9 @@ pub fn black_noise(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<f32>
                 h: t.h,
                 eyes: Vec::new(),
                 fixed_air: None,
+                haze: None,
                 keep: None,
                 mattes: None,
-                lens_subject: None,
                 full: p.full.clone(),
                 frame_context: None,
                 ..*p
@@ -937,7 +944,7 @@ pub fn defringe_tap(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, req: &
     rendition.optics.defringe_purple_amount = 0.0;
     rendition.optics.defringe_green_amount = 0.0;
     rendition.optics.remove_ca = true;
-    let plan = plan(src, info, &rendition, req);
+    let plan = plan_with(src, info, &rendition, req, false);
     let mut img = plan.frame.sample(src, plan.w, plan.h);
     // `lin_cpu` up to the Defringe stage: retouching and red-eye come after it
     negative::apply_in(&mut img, &plan.settings, Some(&plan.frame));
@@ -1067,7 +1074,9 @@ fn prepare_cpu(
             if plan.signed_nr {
                 local::clamp_after_nr(&mut img);
             }
-            lens_blur::apply_with(&mut img, s, frame, px_per_long, plan.mattes.as_deref(), plan.lens_subject.as_deref());
+            // (made only here: a render that finds this stage cached, as in an exposure drag, doesn't read it)
+            let subject = lens_blur::subject_estimate(src_img, s, plan.mattes.as_deref());
+            lens_blur::apply_with(&mut img, s, frame, px_per_long, plan.mattes.as_deref(), subject.as_ref());
             Arc::new(img)
         }
     };
@@ -1263,7 +1272,7 @@ fn with_select_image<R>(
     // SDR preview of an HDR edit includes the SDR rendition's exposure offset.
     let effective = s.effective();
     let rendition = settings_for(&effective, req);
-    let plan = plan(src, info, &rendition, req);
+    let plan = plan_with(src, info, &rendition, req, false);
     let mut img = plan.frame.sample(src, plan.w, plan.h);
     lin_cpu(&mut img, info, &plan, black_noise(src, info, &plan));
     if plan.signed_nr {
@@ -1440,6 +1449,10 @@ fn plan_preserves_matching_box_size() {
 mod color_table_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_dehaze;
+#[cfg(test)]
+mod tests_dehaze_v30;
 #[cfg(test)]
 mod tests_geometry;
 #[cfg(test)]

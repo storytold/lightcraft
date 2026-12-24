@@ -324,7 +324,7 @@ fn apply_fill(s: &mut Session, p: &Value) -> Result<Value> {
     let changed = ops.len();
     let job_id = job.id;
     if changed > 0
-        && let Err(e) = s.commit("Fill locations in view", Op::Batch { ops })
+        && let Err(e) = s.prepare_coded_additions(&ops).and_then(|()| s.commit("Fill locations in view", Op::Batch { ops }))
     {
         s.place_names.last_fill = Some(json!({"job":job_id,"saved":false,"error":e.to_string()}));
         return Err(e);
@@ -543,12 +543,15 @@ fn fill(meta: &mut lightcraft_catalog::Meta, place: &lightcraft_geocode::Place, 
     let code_fits = overwrite || meta.country.trim().is_empty() || is(&place.country) || is(&place.iso);
     // (a supplied dataset may hold anything in its country column: only two letters are a code)
     let iso = lightcraft_catalog::Meta::country_code_of(&place.iso).unwrap_or_default();
+    // and the other way round: a code kept that names another country leaves an empty Country empty
+    let code = meta.country_code.trim();
+    let country_fits = overwrite || code.is_empty() || iso.is_empty() || code.eq_ignore_ascii_case(&iso);
     let none = String::new();
     for (field, value) in [
         (&mut meta.location, &place.sublocation),
         (&mut meta.city, &place.city),
         (&mut meta.state, &place.state),
-        (&mut meta.country, &place.country),
+        (&mut meta.country, if country_fits { &place.country } else { &none }),
         (&mut meta.country_code, if code_fits { &iso } else { &none }),
     ] {
         if !value.is_empty() && (overwrite || field.trim().is_empty()) {
@@ -614,6 +617,7 @@ fn reverse(s: &mut Session, p: &Value) -> Result<Value> {
     drop(task);
     let changed = ops.len();
     if !bool_or(p, "dryRun", false) && changed > 0 {
+        s.prepare_coded_additions(&ops)?;
         s.commit("Reverse Geocode", Op::Batch { ops })?;
     }
     Ok(json!({"looked": todo.len(), "found": found.len(), "changed": changed, "photos": found, "attribution": GEONAMES_ATTRIBUTION}))
@@ -916,6 +920,7 @@ fn apply_place(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if changed > 0 {
         ops.extend(unchanged);
+        s.prepare_coded_additions(&ops)?;
         s.commit("Apply Place", Op::Batch { ops })?;
     } else if !unchanged.is_empty() {
         // (logged for the automatic sidecar write, with no undo step that would undo nothing)
@@ -1619,6 +1624,36 @@ mod tests {
         s.execute("metadata.reverseGeocode", &json!({"ids": [1], "dataset": dir, "overwrite": true})).unwrap();
         let m = &s.catalog.photo(PhotoId(1)).unwrap().meta;
         assert_eq!((m.country.as_str(), m.country_code.as_str()), ("France", "FR"), "both are replaced on request");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The other way round: a code the photo keeps is never left beside another country's name.
+    #[test]
+    fn fill_location_adds_no_country_that_contradicts_the_code() {
+        let dir = dataset("country-contradicts");
+        let mut s = Session::new();
+        for (id, code) in [(1, "DE"), (2, "FR"), (3, "")] {
+            view_photo(&mut s, id, &format!("/photos/{id}.jpg"), Some((48.86, 2.34)));
+            s.commit("test", Op::SetCountryCode { id: PhotoId(id), code: code.into() }).unwrap();
+        }
+        s.source = crate::LibrarySource::Folder;
+        s.browse = Some(crate::Browse { path: "/photos".into(), subfolders: true });
+        s.execute("library.select", &json!({"ids": [1]})).unwrap();
+        let places = |s: &Session| {
+            [1, 2, 3].map(|id| {
+                let m = &s.catalog.photo(PhotoId(id)).unwrap().meta;
+                format!("{}/{}/{}", m.city, m.country, m.country_code)
+            })
+        };
+        let filled = ["Paris//DE", "Paris/France/FR", "Paris/France/FR"];
+        s.execute("metadata.reverseGeocode", &json!({"ids": [1, 2, 3], "dataset": dir})).unwrap();
+        assert_eq!(places(&s), filled);
+        s.undo_step().unwrap();
+        s.execute("metadata.fillLocations", &json!({"ids": [1, 2, 3], "dataset": dir})).unwrap();
+        s.execute("metadata.applyLocations", &json!({})).unwrap();
+        assert_eq!(places(&s), filled, "Fill view follows the same rule");
+        s.execute("metadata.reverseGeocode", &json!({"ids": [1], "dataset": dir, "overwrite": true})).unwrap();
+        assert_eq!(places(&s)[0], "Paris/France/FR", "both are replaced on request");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -346,7 +346,7 @@ pub trait ScreenTextures {
     /// Release `id` (and the texture it shows).
     fn free(&mut self, id: egui::TextureId);
     /// The pixels `frame` holds, read back from the GPU for a headless screenshot. `None` when
-    /// they can't be read (the view is then left out of the picture).
+    /// they can't be read (a headless screenshot that draws the view then fails as incomplete).
     fn read(&self, frame: &lightcraft_engine::media::ScreenFrame) -> Option<egui::ColorImage> {
         let _ = frame;
         None
@@ -638,6 +638,8 @@ pub struct Renderer {
     /// The session's imported profiles as the thumbnail records above were last checked against
     /// ([`Self::follow_profiles`]): a profile's content changed since makes its photos' records stale.
     profiles_seen: Option<lightcraft_pipeline::imported::ImportedProfiles>,
+    /// The same for the imported camera profiles: each one's fingerprint, by id.
+    cameras_seen: HashMap<String, u64>,
     /// Photos whose grid thumbnail is the camera's embedded preview itself (no render behind it).
     embedded_thumbs: HashMap<PhotoId, (std::sync::Weak<lightcraft_catalog::Photo>, usize, u64)>,
     pool: JobPool<Slot, Finished>,
@@ -893,6 +895,7 @@ impl Renderer {
             woken: None,
             thumb_inputs: HashMap::new(),
             profiles_seen: None,
+            cameras_seen: HashMap::new(),
             embedded_thumbs: HashMap::new(),
             offload: None,
             queue: Vec::new(),
@@ -1938,6 +1941,7 @@ impl Renderer {
         self.lab_measure_failed = None;
         self.curve_input_request = None;
         self.stages.clear();
+        lightcraft_pipeline::haze::clear_cache();
         self.quick_tried.clear();
         self.failed.clear();
         self.prefetched.clear();
@@ -2160,19 +2164,33 @@ impl Renderer {
     /// photo by its `Arc`, which a profile imported again with other content doesn't change, so the records of photos
     /// whose profile now renders otherwise are dropped and their thumbnails asked for again (under the new content's
     /// keys). A profile imported again unchanged keeps its fingerprint: its photos' records, and their thumbnails,
-    /// stay.
-    fn follow_profiles(&mut self, profiles: &lightcraft_pipeline::imported::ImportedProfiles) {
+    /// stay. The imported camera profiles are followed the same way: one loaded since (its file restored and imported
+    /// again) or loaded from other bytes renders its photos otherwise.
+    fn follow_profiles(
+        &mut self,
+        profiles: &lightcraft_pipeline::imported::ImportedProfiles,
+        cameras: &HashMap<String, lightcraft_engine::media::LoadedCameraProfile>,
+    ) {
+        let cameras_now = || cameras.iter().map(|(id, c)| (id.clone(), c.fingerprint)).collect::<HashMap<_, _>>();
         let Some(seen) = self.profiles_seen.as_ref() else {
             self.profiles_seen = Some(profiles.clone());
+            self.cameras_seen = cameras_now();
             return;
         };
-        if seen == profiles {
+        let seen_cameras = &self.cameras_seen;
+        let same_cameras = seen_cameras.len() == cameras.len() && cameras.iter().all(|(id, c)| seen_cameras.get(id) == Some(&c.fingerprint));
+        if seen == profiles && same_cameras {
             // (the same content: keep the newer snapshot, so the next look compares pointers)
             self.profiles_seen = Some(profiles.clone());
             return;
         }
+        let cameras = (!same_cameras).then(cameras_now);
         let changed = |photo: &lightcraft_catalog::Photo| {
-            let (id, camera) = (photo.develop.profile.id.as_str(), lightcraft_engine::presets::photo_camera(&photo.meta));
+            let id = photo.develop.profile.id.as_str();
+            if lightcraft_engine::cmd::dcp_profiles::is_dcp_id(id) {
+                return cameras.as_ref().is_some_and(|now| seen_cameras.get(id) != now.get(id));
+            }
+            let camera = lightcraft_engine::presets::photo_camera(&photo.meta);
             seen.fingerprint_for(id, camera) != profiles.fingerprint_for(id, camera)
         };
         self.thumb_inputs.retain(|_, (photo, ..)| photo.upgrade().is_none_or(|p| !changed(&p)));
@@ -2194,6 +2212,9 @@ impl Renderer {
             self.forget_quick_note(id);
         }
         self.profiles_seen = Some(profiles.clone());
+        if let Some(now) = cameras {
+            self.cameras_seen = now;
+        }
     }
 
     /// Drop the note that `id`'s stand-in was tried ([`Self::request_quick`] asks once for each job),
@@ -2372,7 +2393,7 @@ impl Renderer {
         }
         self.preview_generation = Some((Arc::downgrade(cache), generation));
         self.follow_catalog(&session.catalog, &session.media.availability);
-        self.follow_profiles(&session.media.imported_profiles);
+        self.follow_profiles(&session.media.imported_profiles, &session.media.camera_profiles);
         self.frame += 1;
         self.trim_stages();
         // before the results are collected: one that comes later wakes the window
@@ -2975,6 +2996,7 @@ impl Renderer {
                     self.stages_trimmed += 1;
                 }
             }
+            lightcraft_pipeline::haze::clear_cache();
             *next = IdleTrim::Done;
             None
         } else {
@@ -3013,7 +3035,7 @@ impl Renderer {
         let tex = self.textures.values().map(Tex::bytes).fold(0, usize::saturating_add);
         let copies = self.textures.values().filter_map(|t| t.pixels.as_ref()).map(RetainedPixels::bytes).fold(0, usize::saturating_add);
         serde_json::json!({
-            "stageCaches": {"count": self.stages.len(), "cpuBytes": cpu, "gpuBytes": gpu, "budgetBytes": self.stage_budget(), "trimmed": self.stages_trimmed, "sharedSourceBytes": lightcraft_engine::gpu::shared_source_bytes()},
+            "stageCaches": {"count": self.stages.len(), "cpuBytes": cpu, "gpuBytes": gpu, "budgetBytes": self.stage_budget(), "trimmed": self.stages_trimmed, "sharedSourceBytes": lightcraft_engine::gpu::shared_source_bytes(), "hazeMapBytes": lightcraft_pipeline::haze::cache_bytes()},
             "textures": {"count": self.textures.len(), "bytes": tex, "cpuCopyBytes": copies},
         })
     }
@@ -3027,6 +3049,12 @@ impl Renderer {
     /// Restore only the textures a screenshot's meshes use.
     pub(crate) fn cpu_textures_for(&self, ids: &HashSet<egui::TextureId>) -> HashMap<egui::TextureId, crate::softpaint::CpuTexture> {
         self.collect_cpu_textures(|id| ids.contains(&id))
+    }
+
+    /// Whether `ids` names a GPU-resident view that `pixels` has no copy of (its read-back
+    /// failed): a screenshot painted from `pixels` would lack that photo.
+    pub(crate) fn lacks_gpu_pixels(&self, ids: &HashSet<egui::TextureId>, pixels: &HashMap<egui::TextureId, crate::softpaint::CpuTexture>) -> bool {
+        self.textures.values().any(|t| t.native.is_some() && ids.contains(&t.id()) && !pixels.contains_key(&t.id()))
     }
 
     fn collect_cpu_textures(&self, include: impl Fn(egui::TextureId) -> bool) -> HashMap<egui::TextureId, crate::softpaint::CpuTexture> {

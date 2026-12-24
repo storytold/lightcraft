@@ -813,6 +813,18 @@ fn existing_hashes(s: &Session) -> HashMap<String, PhotoId> {
     index
 }
 
+/// Whether the metadata presets an import with `opts` applies (the import defaults', then its own) give a country
+/// code to every photo it adds.
+pub(super) fn presets_give_country_code(s: &Session, opts: &ImportOptions) -> bool {
+    let mut meta = lightcraft_catalog::Meta::default();
+    for name in s.import_defaults.metadata_preset.iter().chain(&opts.metadata_preset) {
+        if let Some(mp) = s.metadata_presets.iter().find(|m| m.name.eq_ignore_ascii_case(name)) {
+            crate::cmd::metadata::apply_to(&mut meta, &mp.fields);
+        }
+    }
+    !meta.country_code.is_empty()
+}
+
 fn apply_import_metadata(s: &Session, opts: &ImportOptions, p: &mut Photo) {
     if let Some(mp) = opts.metadata_preset.as_ref().and_then(|n| s.metadata_presets.iter().find(|m| m.name.eq_ignore_ascii_case(n))) {
         crate::cmd::metadata::apply_to(&mut p.meta, &mp.fields);
@@ -980,6 +992,7 @@ pub fn commit_batch(
                     purge.push(*old);
                 }
                 report.imported.push(id.0);
+                report.promoted.insert(id.0);
             }
             PreparedItem::UnverifiedDngPath { id, path, hash } => unverified_dng_paths.push((id, path, hash)),
             PreparedItem::Duplicate { path, existing, reason, hash, restore, file } => {
@@ -1126,6 +1139,8 @@ pub fn commit_batch(
     if !purge.is_empty() {
         ops.insert(0, s.catalog.delete_photos_permanently_ops(&purge));
     }
+    // before `log0`: the upgrade a country code needs saves the queue, which empties it
+    let upgraded = s.prepare_coded_additions(&ops);
     let log0 = s.pending_log.len();
     let (verb, n) = if report.imported.is_empty() && !report.restored.is_empty() {
         ("Restore", report.restored.len())
@@ -1133,7 +1148,7 @@ pub fn commit_batch(
         ("Add", report.imported.len().max(1))
     };
     if !ops.is_empty()
-        && let Err(e) = s.commit(&format!("{verb} {n} Photo{}", if n == 1 { "" } else { "s" }), Op::Batch { ops })
+        && let Err(e) = upgraded.and_then(|()| s.commit(&format!("{verb} {n} Photo{}", if n == 1 { "" } else { "s" }), Op::Batch { ops }))
     {
         // nothing was catalogued: take the moves back (their sources were never touched)
         placed.iter().for_each(|(p, _)| crate::import_move::rollback(p));
@@ -1287,6 +1302,8 @@ fn finish_moves(s: &mut Session, placed: Vec<(crate::import_move::Placed, Option
         }
         return;
     }
+    // sidecars go once every photo is finished: a pair sharing one would keep it for each other
+    let mut gone = Vec::new();
     for (p, backup) in placed {
         let from = p.src.to_string_lossy().to_string();
         // a card is never wiped while the photo has one copy only: the backup is looked at again now,
@@ -1302,16 +1319,19 @@ fn finish_moves(s: &mut Session, placed: Vec<(crate::import_move::Placed, Option
             continue;
         }
         match crate::import_move::finish(&p) {
-            Ok(kept) => {
+            Ok(()) => {
                 let sidecars = p.sidecars.iter().map(|sc| sc.dst.to_string_lossy().to_string()).collect();
                 report.moved.push(Moved { from, to: p.dst.to_string_lossy().to_string(), sidecars });
-                report.kept.extend(kept.into_iter().map(|(path, reason)| Kept { path, reason }));
+                gone.push((p, backup.and_then(Result::ok)));
             }
             Err(reason) => {
                 log::warn!("import: move {from}: {reason}");
                 report.kept.push(Kept { path: from, reason });
             }
         }
+    }
+    for (p, backup) in &gone {
+        report.kept.extend(crate::import_move::finish_sidecars(p, backup.as_deref()).into_iter().map(|(path, reason)| Kept { path, reason }));
     }
     if s.pending_log.len() < before && !auto.is_empty() {
         s.auto_write_sidecars(&auto);

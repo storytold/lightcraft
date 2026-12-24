@@ -979,7 +979,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Empty Recently Deleted",
             ["Photo"],
             None,
-            "{files?: keep|trash, noTrash?: keep|delete, retryOf?: string} → {deleted, filesKept, keptPaths} — removes every photo in Recently Deleted from the library by default. All files stay on disk unless files is \"trash\". keptPaths lists, sorted, the distinct recorded source paths no remaining photo uses, including unavailable paths. filesKept counts them. With files: \"trash\", use the same file handling and result as photo.trashFiles, with deleted equal to removed. A direct call with files: \"trash\" and noTrash: \"delete\" targets the whole bin; where the system cannot tell in advance that a disk has no Trash (as on Linux), that first call erases nothing and returns the photos in noTrash with a retryOf, and erasing needs a second call with that report. To retry a report, also pass its retryOf to target only its photos still in Recently Deleted. An empty Recently Deleted returns zero counts and an empty keptPaths list for a direct call.",
+            "{files?: keep|trash, noTrash?: keep|delete, retryOf?: string} → {deleted, filesKept, keptPaths, notSaved?} — removes every photo in Recently Deleted from the library by default. All files stay on disk unless files is \"trash\". keptPaths lists, sorted, the distinct recorded source paths no remaining photo uses, including unavailable paths. filesKept counts them. With files: \"trash\", use the same file handling and result as photo.trashFiles, with deleted equal to removed. A direct call with files: \"trash\" and noTrash: \"delete\" targets the whole bin; where the system cannot tell in advance that a disk has no Trash (as on Linux), that first call erases nothing and returns the photos in noTrash with a retryOf, and erasing needs a second call with that report. To retry a report, also pass its retryOf to target only its photos still in Recently Deleted. An empty Recently Deleted returns zero counts and an empty keptPaths list for a direct call.",
             always,
             |s, p| {
                 use crate::cmd::trash::{NoTrash, recently_deleted_retry_ids, trash_files};
@@ -1088,8 +1088,11 @@ pub fn specs() -> Vec<CommandSpec> {
                         .map(|k| lightcraft_catalog::keywords::clean(&k))
                         .filter_map(|k| s.catalog.check_keyword_name(&k).err().map(|e| (k, e.to_string())))
                         .collect();
+                    let code_only =
+                        country_code.is_some() && p.as_object().is_some_and(|o| o.keys().all(|k| matches!(k.as_str(), "ids" | "id" | "countryCode")));
                     let mut ops = Vec::new();
                     let mut owned = Vec::new();
+                    let mut gives_code = false;
                     for id in targets {
                         let Some(ph) = s.catalog.photo(id) else { continue };
                         let mut m = ph.meta.clone();
@@ -1154,12 +1157,14 @@ pub fn specs() -> Vec<CommandSpec> {
                         if !removed.is_empty() {
                             m.keywords.retain(|x| !removed.contains(&clean(x).to_lowercase()));
                         }
-                        // (a position given is written to the sidecar even when the library already holds it)
-                        if country_code.is_some() && gps.is_none() {
+                        if code_only && m == ph.meta {
                             // the code it already has: no empty undo step, which would clear the redo history
-                            if m != ph.meta {
-                                ops.push(Op::set_meta(ph, m));
-                            }
+                            continue;
+                        }
+                        gives_code |= !m.country_code.is_empty() && m.country_code != ph.meta.country_code;
+                        // (a position given is written to the sidecar even when the library already holds it)
+                        if gps.is_none() && country_code.as_ref().is_some_and(|cc| *cc != ph.meta.country_code) {
+                            ops.push(Op::set_meta(ph, m));
                         } else {
                             ops.push(Op::SetMeta { id, meta: Box::new(m) });
                         }
@@ -1167,6 +1172,10 @@ pub fn specs() -> Vec<CommandSpec> {
                     let n = ops.len();
                     if n == 0 {
                         return Ok(json!({"changed": 0}));
+                    }
+                    // refused while the library can't be upgraded to hold the code: queued, it would hold back every later save
+                    if gives_code {
+                        s.prepare_country_code_save()?;
                     }
                     s.commit("Edit Info", Op::Batch { ops })?;
                     // marked once the commit landed (a refused one marks nothing)
@@ -1178,7 +1187,9 @@ pub fn specs() -> Vec<CommandSpec> {
                         crate::cmd::keywords::note_recent(s, &added);
                     }
                     let mut out = json!({"changed": n});
-                    if let (Some(_), Some(note)) = (country_code, lightcraft_catalog::Meta::COUNTRY_CODE_LIBRARY_ONLY) {
+                    if country_code.is_some_and(|cc| !cc.is_empty())
+                        && let Some(note) = lightcraft_catalog::Meta::COUNTRY_CODE_LIBRARY_ONLY
+                    {
                         out["note"] = json!(format!("countryCode {note}: kept in the library, not saved in files yet"));
                     }
                     Ok(out)
@@ -1479,7 +1490,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Reorder Album",
             [],
             None,
-            "{id, parent?: folderId|null, before?: albumId|null} — places the album (or folder) in `parent` (default: where it is; null: the top level) before the sibling `before` of the same kind, or last of its kind; the folder is then ordered by hand. One undo step. → {changed}: how many edits it took (0: already there)",
+            "{id, parent?: folderId|null, before?: albumId|null} — places the album (or folder) in `parent` (default: where it is; null: the top level) before the sibling `before` (folders and albums mix: either can go before the other), or last; the folder is then ordered by hand. One undo step. → {changed}: how many edits it took (0: already there)",
             always,
             |s, p| {
                 let id = album_param(p, "id", "album.reorder")?;
@@ -1492,14 +1503,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 let mut order: Vec<AlbumId> = s.catalog.album_children(parent).into_iter().filter(|a| a.id != id).map(|a| a.id).collect();
                 let at = match before {
-                    Some(b) => {
-                        let at = order.iter().position(|x| *x == b).ok_or_else(|| bad("album.reorder", "`before` is not inside that folder"))?;
-                        if s.catalog.album(b).is_none_or(|x| x.folder != me.folder) {
-                            return Err(bad("album.reorder", "folders are placed among folders and albums among albums"));
-                        }
-                        at
-                    }
-                    None if me.folder => order.iter().take_while(|x| s.catalog.album(**x).is_some_and(|a| a.folder)).count(),
+                    Some(b) => order.iter().position(|x| *x == b).ok_or_else(|| bad("album.reorder", "`before` is not inside that folder"))?,
                     None => order.len(),
                 };
                 order.insert(at.min(order.len()), id);
@@ -1763,7 +1767,7 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             |s, p| {
                 if let crate::import::Organize::Template(t) = organization("library.autoImport", p)?
-                    && crate::import::uses_event(&t)
+                    && crate::import::folder_substitutes_event(&t, "")
                 {
                     return Err(bad("library.autoImport", "the {event} tag requires a manual import"));
                 }

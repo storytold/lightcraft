@@ -113,6 +113,7 @@ impl LightcraftApp {
             dock_front: None,
             dock_flyout: None,
             dock_focus: None,
+            scope_strip: None,
             edit_saves_refused: (0, Vec::new()),
             text_save_escape: false,
             control_rx: None,
@@ -149,6 +150,7 @@ impl LightcraftApp {
             prep_ticks: 0,
             shadow: None,
             drawing_offscreen: false,
+            shot_lacks_pixels: false,
             fullscreen_cursor: Default::default(),
             drop_cancel_requested: false,
             synthetic: vec![],
@@ -169,6 +171,8 @@ impl LightcraftApp {
             chinese_font: None,
             #[cfg(not(target_arch = "wasm32"))]
             os_font_candidates: std::sync::Arc::new(craft::ui::fonts::SystemCandidates),
+            #[cfg(target_arch = "wasm32")]
+            font_fetcher: None,
             fonts_ready: false,
             last_time: 0.0,
             canvas_rect: None,
@@ -260,6 +264,13 @@ impl LightcraftApp {
         if !bytes.is_empty() {
             self.chinese_font = Some(std::sync::Arc::new(egui::FontData::from_owned(bytes)));
         }
+        self
+    }
+
+    /// Supply the browser fetcher used on WASM to load served craft-fonts faces (`fonts/ui/`) on demand.
+    #[cfg(target_arch = "wasm32")]
+    pub fn with_font_fetcher(mut self, fetcher: std::sync::Arc<dyn craft::ui::fonts::FontFetcher>) -> Self {
+        self.font_fetcher = Some(fetcher);
         self
     }
 
@@ -1316,6 +1327,7 @@ impl LightcraftApp {
     /// hidden, from `Context::run_logic`. It may read the refreshed viewport fields only: never
     /// `i.time`, events, keys or dropped files.
     pub fn logic(&mut self, ctx: &egui::Context) {
+        crate::shortcuts::note_os(ctx);
         self.drain_ui_completions(ctx);
         self.ui.note_grid();
         self.sync_prep_settings();
@@ -1357,7 +1369,11 @@ impl LightcraftApp {
         } else {
             frame_rate::forget(ctx);
         }
-        panels::edit::wheel_pointer_frame_end(ctx);
+        // (the offscreen frame of a screenshot draws a copy of the window's memory: a wheel
+        // drag its pointer still holds is not its to end)
+        if !self.drawing_offscreen {
+            panels::edit::wheel_pointer_frame_end(self, ctx);
+        }
         panels::right::forget_stale_enter_keywords(self, ctx);
         ctx.output(|o| {
             for c in &o.commands {
