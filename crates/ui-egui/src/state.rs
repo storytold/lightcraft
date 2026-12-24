@@ -15,7 +15,7 @@ pub use map::{MapUi, RECENT_TRACKS};
 pub use settings::{
     AppSettings, AppearanceMode, DarkTheme, EditFile, EditFormat, EditSpace, GridBadges, HOT_PIXEL_LIMIT_DEFAULT, HOT_PIXEL_LIMITS, KeywordChips,
     LOUPE_EDGE_CEILING, LOUPE_EDGE_STEP, LaunchLibrary, LightTheme, LightroomImport, MIN_TEXTURE_SIDE, PHOTOCRAFT, PREVIEW_LIMITS, RECENT_LIBRARIES,
-    STANDARD_PREVIEW_EDGE, StartupView, WINDOW_FRAME_CEILING,
+    STANDARD_PREVIEW_EDGE, StartupView, TitleBarLogoMode, WINDOW_FRAME_CEILING,
 };
 pub use view::{
     BRIEF_INFO_SECS, BeforeAfter, BriefInfo, CLICK_ZOOMS, CropOverlay, FILM_HEIGHT_MAX, FILM_HEIGHT_MIN, FILM_HEIGHT_STEP, FOCUS_KEYWORDS_PASSES,
@@ -871,6 +871,7 @@ pub struct UiState {
     /// Navigator mini map in the loupe while zoomed in.
     pub navigator: bool,
     /// App preferences (Settings dialog).
+    #[serde(deserialize_with = "settings::deserialize_app_settings")]
     pub settings: AppSettings,
     /// Window full screen requested (⇧⌘F, ⌃⌘F on macOS); the host applies it (`None` = no change pending).
     #[serde(skip)]

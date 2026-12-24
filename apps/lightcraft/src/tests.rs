@@ -1633,3 +1633,60 @@ fn quit_warns_when_an_ordinary_render_outlasts_the_deadline() {
     assert!(out.status.success(), "{}\n{stderr}", String::from_utf8_lossy(&out.stdout));
     assert_eq!(stderr.matches("quit: background work was still running past the exit wait").count(), 1, "{stderr}");
 }
+
+#[test]
+fn custom_title_bar_logo_modes_persist_across_restart_and_sync_deterministically() {
+    use lightcraft_ui_egui::state::TitleBarLogoMode;
+
+    // Verify full ui.json save -> load round-trip preserves both custom modes.
+    for mode in [TitleBarLogoMode::AstronomicalRed, TitleBarLogoMode::Transparent] {
+        let d = dir(&format!("logo-mode-restart-{}", mode.id()));
+        let path = d.join("ui.json");
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default());
+        app.ui.settings.title_bar_logo_mode = mode;
+        let mut writer = PrefsWriter { path: Some(path.clone()), ..Default::default() };
+        writer.save(&mut app).unwrap();
+        let (restored, warning, keep) = load_prefs_at(&path, false);
+        assert!(warning.is_none() && !keep, "{warning:?}");
+        assert_eq!(restored.unwrap().settings.title_bar_logo_mode, mode);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    // Exercise sync_main_title_bar_logo directly across startup, steady-state refresh, and mode changes.
+    let ctx = egui::Context::default();
+    let scale_bits = ctx.native_pixels_per_point().unwrap_or_else(|| ctx.pixels_per_point()).to_bits();
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default());
+    app.ui.settings.title_bar_logo_mode = TitleBarLogoMode::FullColor;
+
+    let mut calls = 0usize;
+    sync_main_title_bar_logo(&mut app, &ctx, || {
+        calls += 1;
+        None
+    });
+    assert_eq!(calls, 1, "initial FullColor sync queries the native window");
+    app.applied_title_bar_logo = Some((TitleBarLogoMode::FullColor, scale_bits));
+    sync_main_title_bar_logo(&mut app, &ctx, || {
+        calls += 1;
+        None
+    });
+    assert_eq!(calls, 1, "steady-state FullColor does not re-query the native window");
+
+    // Custom modes apply on change and check refresh_native_window on subsequent frames so any
+    // lazy startup ICON_SMALL overwrite is recovered deterministically.
+    for mode in [TitleBarLogoMode::AstronomicalRed, TitleBarLogoMode::Transparent] {
+        app.ui.settings.title_bar_logo_mode = mode;
+        app.applied_title_bar_logo = None;
+        let before = calls;
+        sync_main_title_bar_logo(&mut app, &ctx, || {
+            calls += 1;
+            None
+        });
+        assert_eq!(calls, before + 1, "switching to {mode:?} applies immediately");
+        app.applied_title_bar_logo = Some((mode, scale_bits));
+        sync_main_title_bar_logo(&mut app, &ctx, || {
+            calls += 1;
+            None
+        });
+        assert_eq!(calls, before + 2, "custom mode {mode:?} invokes refresh check on subsequent frames");
+    }
+}

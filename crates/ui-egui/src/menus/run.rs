@@ -869,6 +869,31 @@ fn ui_commands_2(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             app.ui.settings.reduce_motion = if follow == Some(true) { None } else { Some(on.unwrap_or(!app.reduce_motion())) };
             Ok(json!({"on": app.reduce_motion(), "followsSystem": app.ui.settings.reduce_motion.is_none()}))
         }
+        "view.appLogo" => {
+            // {mode?} ("full_color" | "astronomical_red" | "transparent"; legacy "hidden" maps to
+            // "transparent") or legacy {on?: bool}; no params cycles through modes. Cross-platform.
+            use crate::state::TitleBarLogoMode;
+            let next = if let Some(raw_mode) = p.get("mode").filter(|v| !v.is_null()) {
+                let Some(s) = raw_mode.as_str() else {
+                    return Some(Err("view.appLogo: mode must be full_color, astronomical_red, or transparent".into()));
+                };
+                let Some(parsed) = TitleBarLogoMode::parse(s) else {
+                    return Some(Err(format!("view.appLogo: unknown mode {s:?} (expected full_color, astronomical_red, or transparent)")));
+                };
+                parsed
+            } else if p.get("on").is_some_and(|v| !v.is_null()) {
+                let on = match bool_param(id, p, "on") {
+                    Ok(Some(on)) => on,
+                    Ok(None) => return Some(Err("view.appLogo: on must be a boolean".into())),
+                    Err(e) => return Some(Err(e)),
+                };
+                if on { TitleBarLogoMode::FullColor } else { TitleBarLogoMode::Transparent }
+            } else {
+                app.ui.settings.title_bar_logo_mode.next()
+            };
+            app.ui.settings.title_bar_logo_mode = next;
+            Ok(json!({"mode": next.id()}))
+        }
         "view.faceBoxes" => {
             app.ui.face_boxes = p.get("show").and_then(Value::as_bool).unwrap_or(!app.ui.face_boxes);
             Ok(json!({"show": app.ui.face_boxes}))
