@@ -727,7 +727,9 @@ pub(crate) fn content_op(id: lightcraft_catalog::PhotoId, ph: &lightcraft_catalo
     }
 }
 
-/// Content facts after a caller's classification change, stamped for its effective format.
+/// Content facts after a caller's classification change, stamped for its effective format. With the first read of a
+/// file, the record of a sidecar read before it goes: a catalog import read its own copy of the packet while the file
+/// was absent, and nothing has read the sidecar beside the file.
 pub(crate) fn content_facts_op(
     id: lightcraft_catalog::PhotoId,
     ph: &lightcraft_catalog::Photo,
@@ -740,7 +742,7 @@ pub(crate) fn content_facts_op(
         && (info.width, info.height) == (ph.width, ph.height)
         && info.preview_only == ph.preview_only
         && preview_checked == ph.preview_checked;
-    (!same).then(|| Op::SetContent {
+    let content = Op::SetContent {
         id,
         width: info.width,
         height: info.height,
@@ -748,6 +750,11 @@ pub(crate) fn content_facts_op(
         content_hash: info.content_hash.clone(),
         preview_only: info.preview_only.clone(),
         preview_checked,
+    };
+    let first_read = super::missing::stored_hash(ph).is_none() && info.content_hash.is_some();
+    (!same).then(|| match &ph.sidecar_read_profile {
+        Some(_) if first_read => Op::Batch { ops: vec![content, Op::SetSidecarReadProfile { id, profile: None }] },
+        _ => content,
     })
 }
 
