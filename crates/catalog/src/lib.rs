@@ -258,7 +258,7 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         preview_only: Option<String>,
         /// The app version that decided `preview_only` (see [`Photo::preview_checked`]); also
-        /// retained for supported ORF files so their withdrawal recheck runs only once.
+        /// retained for supported ORFs and raws promoted from their embedded preview.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         preview_checked: String,
     },
@@ -1398,6 +1398,9 @@ impl Catalog {
             }
             Op::SetContent { id, width, height, file_size, content_hash, preview_only, preview_checked } => {
                 let p = self.photo_mut(id)?;
+                let previous_stamp = p.content_stamp().to_owned();
+                p.sensor_promoted = preview_checked == SENSOR_PROMOTION_STAMP;
+                p.preview_checked = if p.sensor_promoted { String::new() } else { preview_checked };
                 Op::SetContent {
                     id,
                     width: std::mem::replace(&mut p.width, width),
@@ -1405,7 +1408,7 @@ impl Catalog {
                     file_size: std::mem::replace(&mut p.file_size, file_size),
                     content_hash: std::mem::replace(&mut p.content_hash, content_hash),
                     preview_only: std::mem::replace(&mut p.preview_only, preview_only),
-                    preview_checked: std::mem::replace(&mut p.preview_checked, preview_checked),
+                    preview_checked: previous_stamp,
                 }
             }
             Op::SetEmbeddedLens { id, lens } => {

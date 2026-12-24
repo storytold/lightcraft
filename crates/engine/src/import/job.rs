@@ -764,7 +764,7 @@ fn check_file(path: String, hash: String) -> RestoreCheck {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn with_verified_source<T>(path: &str, hash: &str, read: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     let check = check_file(path.to_owned(), hash.to_owned());
-    let changed = || "original changed or became unavailable after probing; recheck the photo".to_string();
+    let changed = || "original changed or became unavailable after probing; try again".to_string();
     let stamp = check.stamp.filter(|_| check.content_matches == Some(true)).ok_or_else(changed)?;
     let value = read()?;
     if restore_stamp(path) != Some(stamp) {

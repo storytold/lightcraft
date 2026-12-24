@@ -87,26 +87,19 @@ pub struct Checked {
 /// Prepare the recheck worker without touching the file system, including for unavailable preview drives.
 pub fn probe_job(s: &mut Session, fp: FileProbe, stale: Vec<Stale>) -> impl FnOnce() -> Checked + Send + use<> {
     #[cfg(not(target_arch = "wasm32"))]
-    let upgrades: Vec<_> = stale.iter().enumerate().filter_map(|(i, item)| super::previews::orf_upgrade(s, item.id).map(|job| (i, job))).collect();
+    let upgrades = super::reload::recheck_upgrades(s, &stale);
     #[cfg(target_arch = "wasm32")]
     let _ = s;
     move || {
-        let checked = Checked { results: probe(&fp, stale), deferred: Vec::new() };
+        let results = probe(&fp, stale);
         #[cfg(not(target_arch = "wasm32"))]
-        let checked = {
-            let mut checked = checked;
-            for (i, upgrade) in upgrades {
-                if let Some((item, result)) = checked.results.get_mut(i)
-                    && let Ok(info) = result
-                    && let Err(reason) = upgrade(info)
-                {
-                    checked.deferred.push((item.id, reason.clone()));
-                    *result = Err(reason);
-                }
-            }
-            checked
-        };
-        checked
+        {
+            let mut results = results;
+            let deferred = upgrades(&mut results);
+            Checked { results, deferred }
+        }
+        #[cfg(target_arch = "wasm32")]
+        Checked { results, deferred: Vec::new() }
     }
 }
 
@@ -133,11 +126,12 @@ impl Rechecked {
 pub fn apply(s: &mut Session, results: Vec<(Stale, std::result::Result<ProbeInfo, String>)>) -> Result<Rechecked> {
     let mut ops = Vec::new();
     let mut out = Rechecked::default();
-    let mut results: Vec<_> = results.into_iter().filter_map(|(item, info)| info.ok().map(|info| (item, info))).collect();
+    let mut results = results;
     super::reload::include_same_file_copies(s, results.iter_mut().map(|(item, _)| item));
     let mut accepted = Vec::new();
     for (mut item, info) in results {
         let Some(id) = item.current_representative(s) else { continue };
+        let Ok(info) = info else { continue };
         // source facts reach the whole family; metadata is filled only on library photos
         item.metadata_targets.retain(|id| s.catalog.photo(*id).is_some_and(|p| p.in_library()));
         let first = out.updated.len();
@@ -179,7 +173,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Recheck Preview-Only Raws",
         [],
         None,
-        "{all?: bool} — probe again library preview-only raws and ORFs whose support another app or decoder version checked (the app checks the library on open and Local ORFs on a folder visit; `all` rechecks every library preview-only raw and ORF and includes Local ORFs), and journal their refreshed source facts without creating an undo step; virtual-copy metadata (except legacy shutter text, which is repaired), develop settings, and history are kept; files that cannot be read are left for next time → {checked, updated: [ids], cleared: [ids] (develop from their raw data now), deferred?: [[id, reason]] (existing offline preview could not be upgraded)}",
+        "{all?: bool} — probe again library preview-only raws and ORFs whose support another app or decoder version checked (the app checks the library on open and Local ORFs on a folder visit; `all` rechecks every library preview-only raw and ORF and includes Local ORFs), and journal their refreshed source facts without creating an undo step; virtual-copy metadata (except legacy shutter text, which is repaired), develop settings, and history are kept; files that cannot be read are left for next time → {checked, updated: [ids], cleared: [ids] (develop from their raw data now), deferred?: [[id, reason]] (existing offline preview could not be upgraded: the photo takes the file's other facts and stays preview-only until a later recheck)}",
         always,
         recheck
     )]
