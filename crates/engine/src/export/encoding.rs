@@ -431,6 +431,7 @@ pub fn export_metadata(photo: &lightcraft_catalog::Photo, catalog: &lightcraft_c
         out.f_number = m.aperture.map(f64::from);
         out.exposure_time = m.shutter_seconds();
         out.iso = m.iso;
+        out.exposure_bias = m.exposure_bias.map(f64::from);
         out.film.camera = text(&m.film_camera);
         out.film.lens = text(&m.film_lens);
         // a format without XMP would lose the scanner with the substitution (nothing records it), so its Exif stays the scanner's
