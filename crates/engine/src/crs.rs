@@ -151,6 +151,50 @@ pub fn has_adjustments(props: &Props) -> bool {
     props.keys().any(|k| k.starts_with("crs:") && !NON_ADJUSTMENT.contains(&k.split('/').next().unwrap_or(k)))
 }
 
+/// A preview can already show the tone and colour edits we import: global sliders and local
+/// corrections (masks). A rating, the HasSettings flag alone, a list of neutral sliders or a mask
+/// that changes no tone or colour gives no reason to discard the camera's look. Neither does what the import
+/// leaves out, which can't be applied a second time: a creative profile (`crs:Look`) or a local
+/// correction without a supported component. `values` are the packet's structured properties,
+/// where the local corrections live.
+pub(crate) fn has_preview_adjustments(props: &Props, values: &crate::crs_masks::Values) -> bool {
+    use lightcraft_develop::{DevelopSettings, Treatment, WbMode};
+    if !has_adjustments(props) {
+        return false;
+    }
+    // Use the importer's process-specific defaults and its handling of identity point curves.
+    let (partial, _) = to_partial_report(props, Some(values), Target::RawAbsolute, crate::crs_masks::DEFAULT_ASPECT);
+    let Ok(s) = DevelopSettings::from_json(&partial) else {
+        return false;
+    };
+    let c = &s.curve;
+    s.masks.iter().any(mask_adjusts)
+        || s.light != Default::default()
+        || s.color != Default::default()
+        || s.effects != Default::default()
+        || !s.calibration.is_neutral()
+        || !s.mixer.is_neutral()
+        || !s.grading.is_neutral()
+        || s.vignette.amount != 0.0
+        || s.optics.vignetting != 0.0
+        || s.treatment == Treatment::Bw
+        || s.wb.mode != WbMode::AsShot
+        || [c.shadows, c.darks, c.lights, c.highlights] != [0.0; 4]
+        || [&c.master, &c.red, &c.green, &c.blue].iter().any(|points| !points.is_empty())
+}
+
+/// Whether an imported mask changes the tone or colour of the pixels it selects: it has an Amount, and a tone or
+/// colour slider or the colour overlay set. A correction that omits its Amount counts at 100%; a zero Amount
+/// doesn't count. Sharpness, noise, moiré and defringe don't count, just as the global
+/// detail and defringe settings don't.
+fn mask_adjusts(mask: &lightcraft_develop::Mask) -> bool {
+    use lightcraft_develop::LocalAdjustments;
+    use lightcraft_pipeline::finish::{MASK_SUMS, mask_terms};
+    let tone_colour = LocalAdjustments { sharpness: 0.0, noise: 0.0, moire: 0.0, defringe: 0.0, ..mask.adjust };
+    // the terms the render sums (the sliders), then the colour overlay's on/off flag
+    mask.adjust.amount > 0.0 && mask_terms(&tone_colour).iter().take(MASK_SUMS + 1).any(|term| *term != 0.0)
+}
+
 /// An unmapped `crs:` field that cannot change how the photo renders: a digest of state
 /// LightCraft does not reuse rather than an adjustment (#3050). Lightroom writes several
 /// variants beside each other (`AutoToneDigestNoSat`, `InputDigestVersion`), so any field named

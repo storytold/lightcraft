@@ -71,6 +71,7 @@ impl Default for MediaCache {
             online_only: crate::cloud_files::path_is_placeholder,
             file_bytes: None,
             smart_dir: None,
+            smart_folder_epoch: Default::default(),
             availability: Default::default(),
             smart_availability: Default::default(),
             scenes: Vec::new(),

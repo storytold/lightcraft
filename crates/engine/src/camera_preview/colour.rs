@@ -54,17 +54,19 @@ pub(crate) fn starting_colour(
     lens: Option<&LensGeometry>,
     embedded: Option<&lightcraft_develop::EmbeddedLens>,
 ) -> (Xy, CameraTransform, Option<CameraLook>) {
-    starting_colour_for(raw, bytes, lens, embedded, false, FitPolicy::StandardPhoto)
+    let (xy, transform, look, _) = starting_colour_for(raw, bytes, lens, embedded, false, FitPolicy::StandardPhoto);
+    (xy, transform, look)
 }
 
-/// [`starting_colour`] for a photo whose camera JPEG may show an infrared rendering.
+/// [`starting_colour`] for a photo whose camera JPEG may show an infrared rendering, with a flag
+/// for a DNG tone fit skipped because the JPEG may show embedded develop edits.
 pub(crate) fn starting_colour_for_photo(
     raw: &mut RawImage,
     bytes: &[u8],
     lens: Option<&LensGeometry>,
     embedded: Option<&lightcraft_develop::EmbeddedLens>,
     infrared: bool,
-) -> (Xy, CameraTransform, Option<CameraLook>) {
+) -> (Xy, CameraTransform, Option<CameraLook>, bool) {
     let policy = if infrared { FitPolicy::InfraredPhoto } else { FitPolicy::StandardPhoto };
     starting_colour_for(raw, bytes, lens, embedded, false, policy)
 }
@@ -79,7 +81,8 @@ pub(crate) fn starting_colour_at_file_gain(
     lens: Option<&LensGeometry>,
     embedded: Option<&lightcraft_develop::EmbeddedLens>,
 ) -> (Xy, CameraTransform, Option<CameraLook>) {
-    starting_colour_for(raw, bytes, lens, embedded, true, FitPolicy::StandardPhoto)
+    let (xy, transform, look, _) = starting_colour_for(raw, bytes, lens, embedded, true, FitPolicy::StandardPhoto);
+    (xy, transform, look)
 }
 
 fn starting_colour_for(
@@ -89,7 +92,7 @@ fn starting_colour_for(
     embedded: Option<&lightcraft_develop::EmbeddedLens>,
     keep_baseline: bool,
     policy: FitPolicy,
-) -> (Xy, CameraTransform, Option<CameraLook>) {
+) -> (Xy, CameraTransform, Option<CameraLook>, bool) {
     starting_colour_for_with(raw, bytes, lens, embedded, keep_baseline, policy, fit_dng_tone)
 }
 
@@ -102,7 +105,7 @@ pub(super) fn starting_colour_for_with(
     keep_baseline: bool,
     policy: FitPolicy,
     fit_dng: impl FnOnce(&RawImage, &[u8], &CameraTransform, Option<&lightcraft_develop::EmbeddedLens>) -> Option<CameraLook>,
-) -> (Xy, CameraTransform, Option<CameraLook>) {
+) -> (Xy, CameraTransform, Option<CameraLook>, bool) {
     let (xy, t, look) = starting_colour_at(
         keep_baseline,
         raw,
@@ -118,9 +121,19 @@ pub(super) fn starting_colour_for_with(
     );
     if look.is_none() && dng_tone_eligible(raw, &t) {
         let look = fit_dng(raw, bytes, &t, embedded);
-        return (xy, t, look.map(smoothed_look));
+        // A preview too small or too different to fit teaches no look, so there is nothing to discard
+        // or to count twice. One that fits but may show the embedded edits is not used.
+        if look.is_some()
+            && lightcraft_meta::embedded(bytes)
+                .xmp
+                .and_then(|packet| lightcraft_meta::parse_xmp(&packet).ok())
+                .is_some_and(|xmp| crate::crs::has_preview_adjustments(&xmp.properties, &xmp.values))
+        {
+            return (xy, t, None, true);
+        }
+        return (xy, t, look.map(smoothed_look), false);
     }
-    (xy, t, look)
+    (xy, t, look, false)
 }
 
 /// Whether the profile's tone curve is absent or the identity (within 0.005 over the range).

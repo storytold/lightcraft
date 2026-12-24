@@ -737,7 +737,7 @@ pub fn name_editor(
             let typed = edit.text.trim().to_lowercase();
             let mut offered: Vec<(String, Option<f32>)> = candidates.iter().take(3).map(|(n, s)| (n.clone(), Some(*s))).collect();
             if !typed.is_empty() {
-                for p in people.iter().filter(|p| p.to_lowercase().starts_with(&typed)) {
+                for p in crate::panels::people::names_matching(people, &typed) {
                     if offered.len() >= 7 {
                         break;
                     }

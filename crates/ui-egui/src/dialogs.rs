@@ -17,8 +17,8 @@ mod rename;
 mod sam_model;
 mod save_effect;
 
-pub(crate) use confirm::album_entries;
 pub use confirm::confirm_dialog;
+pub(crate) use confirm::{album_entries, asked_in_another_library, prompted_in_another_library};
 pub use cull::{MAX_BURST_GAP, clamp_cull_burst, cull_params, fmt_gap, parse_gap};
 use export::group_checklist;
 pub(crate) use export::preset_lzw_note;
@@ -1094,7 +1094,8 @@ fn sam_ok_label(dlg: &Dialog, sam: &SamState) -> &'static str {
 }
 
 /// Whether the confirm button works: installing waits for the licence to be accepted (and Synchronize waits for the
-/// scan), a rename waits for its conflicts to be settled, smart-album rules that can't mean anything wait to be fixed.
+/// scan), a rename waits for its conflicts to be settled, smart-album rules that can't mean anything wait to be fixed
+/// (unless they were asked in another library: Save then says why nothing is done).
 fn can_confirm(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> bool {
     if smart_album_conflict(app, dlg).is_some() {
         return false;
@@ -1110,8 +1111,10 @@ fn can_confirm(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> bool {
         dlg,
         Dialog::DenoiseModel { accepted: false, .. } | Dialog::FaceModel { accepted: false, .. } | Dialog::SynchronizeFolder { counts: None, .. }
     );
-    let bad_rules = matches!(dlg, Dialog::SmartRules { id, rules, .. }
-        if no_match_album(app, *id).is_none() && !rules.check_for(&app.session.catalog, id.map(lightcraft_catalog::AlbumId)).is_empty());
+    // (rules asked in another library are not judged against this one's albums: Save then reaches the refusal that says why)
+    let bad_rules = !asked_in_another_library(app, dlg)
+        && matches!(dlg, Dialog::SmartRules { id, rules, .. }
+            if no_match_album(app, *id).is_none() && !rules.check_for(&app.session.catalog, id.map(lightcraft_catalog::AlbumId)).is_empty());
     !dlg.waits_for_path_copy() && !rename_blocked && (informational || (!waiting && !bad_rules))
 }
 
@@ -1130,6 +1133,12 @@ pub(crate) fn toast_created_folder(app: &mut LightcraftApp, ctx: &egui::Context,
 fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> bool {
     let mut closed = false;
     match confirm_open_dialog(app, dlg) {
+        // an album dialog or a Rename Group (or profile rename / move) prompt asked in another library says so and
+        // closes: nothing typed there makes it go through
+        Err(e) if asked_in_another_library(app, dlg) || prompted_in_another_library(app, dlg) => {
+            app.toast_error(ctx, e);
+            closed = true;
+        }
         // the import review stays open on an error (e.g. an unusable folder template), and so
         // does Export (e.g. no folder chosen) so the choices aren't lost, and Edit Capture Time
         // (a time that isn't a date, or a shift it refuses), and the lens database offer (a download that can't
@@ -1163,15 +1172,6 @@ fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> 
             if let Dialog::SamModel { error, .. } = dlg {
                 *error = Some(e);
             }
-        }
-        // a Rename Group (or profile rename / move) prompt asked in another library closes: no other name makes it go through
-        Err(e)
-            if matches!(&dlg, Dialog::TextPrompt { command, params, .. }
-                if confirm::records_library(command)
-                    && params.get("library").is_some_and(|l| l.as_u64() != Some(app.session.library_generation()))) =>
-        {
-            app.toast_error(ctx, e);
-            closed = true;
         }
         // a one-line prompt that is refused stays open with its text, so the name can be fixed
         Err(e) if matches!(dlg, Dialog::TextPrompt { .. }) => app.toast_error(ctx, e),

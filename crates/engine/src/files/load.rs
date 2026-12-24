@@ -167,7 +167,7 @@ fn load_bytes_now(
             None => scale,
         };
         // the source's segmentation mattes (DNG semantic masks), read while the starting colour is fitted
-        let ((xy, t, camera_look), mattes) = rayon::join(
+        let ((xy, t, camera_look, edited_dng_preview), mattes) = rayon::join(
             || {
                 with_dng_lens_ops(&mut raw, dng_lens_ops.as_ref(), fitted.as_ref(), list3, |raw, embedded| {
                     crate::camera_preview::starting_colour_for_photo(raw, &bytes, lens_geometry.as_ref(), embedded, with.infrared && dcp.is_none())
@@ -261,13 +261,16 @@ fn load_bytes_now(
         let camera_tone_rgb = dcp.is_some() && profile_curve.is_some();
         let camera_tone = camera_tone_of(dcp.is_some(), camera_look.as_ref().map(|p| p.tone), profile_curve, kept_tone);
         // Apple ProRAW's own profile curve renders in Lightroom's chain from process V17, whose
-        // Contrast adapts to the image as decoded (at its own exposure, before any edit)
-        let proraw =
-            (dcp.is_none() && camera_look.is_none()).then(|| proraw_tone(&raw, t.baseline_exposure as f32, &img.data)).flatten().map(Arc::new);
+        // Contrast adapts to the image as decoded (at its own exposure, before any edit).
+        // An eligible DNG with a skipped tone fit has no such curve.
+        let proraw = (dcp.is_none() && camera_look.is_none() && !edited_dng_preview)
+            .then(|| proraw_tone(&raw, t.baseline_exposure as f32, &img.data))
+            .flatten()
+            .map(Arc::new);
         let local_tone = local_tone(&raw);
-        // From process V18 a profile without a tone curve of its own (Adobe Standard) renders with the fitted
-        // default curve, shifted by the camera's measured exposure offset (`lightcraft_pipeline::default_tone`).
-        let default_tone = dcp.filter(|p| p.color.profile.tone_curve.is_none()).map(|_| {
+        // From process V18 a curve-less imported profile or an edited DNG that skipped the preview
+        // fit uses the default curve, shifted by the camera's measured exposure offset.
+        let default_tone = dcp.map_or(edited_dng_preview, |p| p.color.profile.tone_curve.is_none()).then(|| {
             let m = &raw.metadata;
             lightcraft_pipeline::default_tone::camera_ev(m.make.as_deref().unwrap_or(""), m.model.as_deref().unwrap_or(""))
         });

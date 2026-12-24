@@ -34,8 +34,28 @@ stronger Light sliders, issue #196) without changing a single photo someone has 
 | **V25** *(none)* | No process has this number: a saved 25 renders as V24, and Update to Current Process moves it to the latest. |
 | **V26** | V24 plus bounded Bradford white balance at extreme tint (issue #5615). The fallback limits the requested and as-shot whites toward their untinted whites before a cone response approaches zero, avoiding the near-black render and abrupt jump at low Temperature and high positive Tint. CPU and GPU use the same matrix from `local::wb_matrix_for`. Camera-space rebalancing still takes precedence when available. V1 to V24 keep their earlier white-balance matrices. |
 | **V27** *(none)* | Reserved by open pull request #5439. A photo saved with 27 renders as V26, and Update to Current Process moves it to the latest. |
-| **V28** (the latest) | V26 plus: the camera look's chroma is bounded along each colour ray, so no channel falls as scene brightness rises, after the gamut map into any destination containing sRGB (#3865). Details below. |
-| **V29** *(none)* | Reserved by open pull request #5563. A photo saved with 29 renders as V28, the latest in this build. |
+| **V28** | V26 plus: the camera look's chroma is bounded along each colour ray, so no channel falls as scene brightness rises, after the gamut map into any destination containing sRGB (#3865). Details below. |
+| **V29** *(none)* | Reserved by open pull request #5563. A photo saved with 29 renders as V28. |
+| **V30** (the latest) | V28 with a gentler Dehaze slider. Positive values protect shadows near bright edges. Negative values add haze without lifting pure black (#1237). |
+
+### V30 — Dehaze
+
+The renderer estimates the colour of the scattered light from the whole frame, excluding the brightest
+highlights. A flat or nearly flat bright area stays in the estimate when less than a tenth of the frame
+is darker than it. The renderer then looks for the darkest channel in each small patch and uses a guided
+filter to keep the estimate aligned with edges. Previews, zoom windows and exports sample this map in
+whole-frame coordinates.
+
+Positive Dehaze limits the light it subtracts by the colour of the pixel itself and restores part of the
+lost midtone brightness. Negative Dehaze blends toward the estimated light after exposure compression.
+The blend depends on the amount of haze and fades to zero in black shadows. Global and masked Dehaze
+add together before the slider response is applied.
+
+Photos saved through V28 keep the earlier blur and slider response until you choose **Update to Current
+Process** or reset the photo. With Dehaze at zero globally and in every mask, V30 renders like V28.
+
+This combines Andrew Frahn's [slider response and shadow protection](https://github.com/storytold/lightcraft/pull/1283)
+with Matthew James Sivak's [guided haze map, colour recovery and measurement tools](https://github.com/storytold/lightcraft/pull/1286).
 
 ### V28 — camera chroma along a colour ray
 
@@ -187,6 +207,7 @@ extra field and retain their existing cached renders. No cache-version bump is n
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-24 | minor | V30 revises positive and negative Dehaze (#1237). Process 29 still renders as V28. |
 | 2026-12-23 | minor | Document the corrected Sony M/S white balance reference for existing edits (#4078). |
 | 2026-12-20 | minor | V28 keeps camera chroma monotone per channel (#3865), first claimed as 20. V1 to V26 keep the earlier interpolation; 20 and 21 render as V19, 25 as V24, 27 (#5439) as V26; 29 is reserved by #5563. |
 | 2026-12-20 | minor | V26 bounds Bradford white balance at extreme tint (#5615). V25 renders as V24 in this build. |

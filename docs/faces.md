@@ -340,7 +340,7 @@ says "3000 of N" when there are more). With recognition running, faces that look
 alike are next to each other (put in order by looking at every pair, for up to the first 1,500 embedded faces), and a face
 the named ones recognise carries the name they suggest along its bottom edge; click that name to accept it for that face.
 To name a group: click faces to select them (Shift-click selects a range, **Select all** takes every one listed), type a
-name in the bar that appears (people already named complete as you type), press Enter: all of them are named at once, as
+name in the bar that appears (people already named whose name has what you type are offered), press Enter: all of them are named at once, as
 one undo step. Selecting names nothing.
 
 The faces are put in order on a thread of their own, so the window never waits for it. After an edit the last finished

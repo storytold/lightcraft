@@ -487,6 +487,21 @@ fn constants() -> String {
     use lightcraft_pipeline::masks::{AUTO_TOL_CHROMA, AUTO_TOL_EV};
     s += &format!("const AUTO_TOL_EV: f32 = {AUTO_TOL_EV:?};\nconst AUTO_TOL_CHROMA: f32 = {AUTO_TOL_CHROMA:?};\n");
     s += &format!("const SHADOW_TINT_K: f32 = {:?};\n", lightcraft_pipeline::colorops::SHADOW_TINT);
+    {
+        use lightcraft_pipeline::haze;
+        for (name, value) in [
+            ("HZ_G_MAX", haze::G_MAX),
+            ("HZ_OMEGA", haze::OMEGA),
+            ("HZ_T_FLOOR", haze::T_FLOOR),
+            ("HZ_SKY_K", haze::SKY_K),
+            ("HZ_CHROMA_KEEP", haze::CHROMA_KEEP),
+            ("HZ_VEIL", haze::VEIL),
+            ("HZ_VEIL_LIMIT", haze::VEIL_LIMIT),
+        ] {
+            s += &format!("const {name}: f32 = {value:?};\n");
+        }
+        s += &format!("const HZ_COMP_N: u32 = {}u;\n", haze::COMP_N);
+    }
     s += &format!("const GAMUT_WARN: f32 = {:?};\n", lightcraft_pipeline::finish::GAMUT_WARN);
     s += &format!("const NCAND: u32 = {}u;\n", lightcraft_pipeline::spots::candidates(1.0).len());
     use lightcraft_pipeline::output::{PROOF_DEST_WARNING, PROOF_DISPLAY_WARNING};

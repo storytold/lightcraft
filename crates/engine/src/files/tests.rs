@@ -1336,12 +1336,9 @@ fn dng_preview_corrections_leave_the_render_source_uncorrected() {
     assert_eq!(info.camera_tone, expected.camera_tone, "the file's own tone is preserved");
 }
 
-/// A camera JPEG made from the corrected scene teaches one tone to the DNG's existing fit.
-/// The source pixels stay uncorrected, including when the file is rotated.
-#[test]
-fn dng_lens_corrected_preview_teaches_one_tone_without_baking_in_the_lens() {
-    use lightcraft_color::{REC2020, SRGB, luminance_2020, transfer::linear_to_srgb};
-    use lightcraft_raw::{Opcode, Orientation};
+fn dng_fit_scene() -> lightcraft_raw::RawImage {
+    use lightcraft_color::REC2020;
+    use lightcraft_raw::Opcode;
     let (w, h) = (384usize, 256usize);
     let data = (0..w * h)
         .map(|i| {
@@ -1363,12 +1360,16 @@ fn dng_lens_corrected_preview_teaches_one_tone_without_baking_in_the_lens() {
         as_shot_neutral: Some([1.0; 3]),
         ..Default::default()
     };
-    let plain = lightcraft_raw::write_dng(&raw, &Default::default()).unwrap();
     raw.opcodes.list3 = vec![
         Opcode::FixVignetteRadial { k: [0.8, 0.0, 0.0, 0.0, 0.0], center: [0.5, 0.5] },
         Opcode::WarpRectilinear { planes: vec![[0.7, 0.2, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5] },
     ];
-    let t = lightcraft_raw::color::camera_transform(&raw, lightcraft_raw::color::as_shot_white_xy(&raw));
+    raw
+}
+
+fn dng_fit_jpeg(raw: &lightcraft_raw::RawImage) -> Vec<u8> {
+    use lightcraft_color::{REC2020, SRGB, luminance_2020, transfer::linear_to_srgb};
+    let t = lightcraft_raw::color::camera_transform(raw, lightcraft_raw::color::as_shot_white_xy(raw));
     let corrected = raw.develop(lightcraft_raw::Method::Bilinear).unwrap();
     let to_srgb = REC2020.to_space(&SRGB);
     let pixels: Vec<u8> = corrected
@@ -1381,27 +1382,44 @@ fn dng_lens_corrected_preview_teaches_one_tone_without_baking_in_the_lens() {
             to_srgb.apply_f32(p.map(|v| v * gain)).map(|v| (255.0 * linear_to_srgb(v).clamp(0.0, 1.0)).round() as u8)
         })
         .collect();
-    let image = lightcraft_codecs::EncodeImage::new(w as u32, h as u32, 3, lightcraft_codecs::Samples::U8(&pixels));
-    let jpeg = lightcraft_codecs::encode_jpeg(&image, 98, lightcraft_codecs::ChromaSubsampling::S444, &Default::default()).unwrap();
+    let image = lightcraft_codecs::EncodeImage::new(raw.width as u32, raw.height as u32, 3, lightcraft_codecs::Samples::U8(&pixels));
+    lightcraft_codecs::encode_jpeg(&image, 98, lightcraft_codecs::ChromaSubsampling::S444, &Default::default()).unwrap()
+}
+
+fn dng_with_preview(raw: &lightcraft_raw::RawImage, jpeg: &[u8], xmp: Option<String>) -> Vec<u8> {
+    let mut file = lightcraft_raw::write_dng(raw, &lightcraft_raw::DngWriteOptions { xmp, ..Default::default() }).unwrap();
+    // Append a preview IFD to the little-endian DNG written above.
+    let root = u32::from_le_bytes(file[4..8].try_into().unwrap()) as usize;
+    let count = u16::from_le_bytes(file[root..root + 2].try_into().unwrap()) as usize;
+    let next = root + 2 + 12 * count;
+    let start = file.len() as u32;
+    file[next..next + 4].copy_from_slice(&start.to_le_bytes());
+    let jpeg_at = start + 2 + 4 * 12 + 4;
+    file.extend(4u16.to_le_bytes());
+    for (tag, value) in [(256u16, raw.width as u32), (257, raw.height as u32), (0x201, jpeg_at), (0x202, jpeg.len() as u32)] {
+        file.extend(tag.to_le_bytes());
+        file.extend(4u16.to_le_bytes());
+        file.extend(1u32.to_le_bytes());
+        file.extend(value.to_le_bytes());
+    }
+    file.extend(0u32.to_le_bytes());
+    file.extend(jpeg);
+    file
+}
+
+/// A camera JPEG made from the corrected scene teaches one tone to the DNG's existing fit.
+/// The source pixels stay uncorrected, including when the file is rotated.
+#[test]
+fn dng_lens_corrected_preview_teaches_one_tone_without_baking_in_the_lens() {
+    use lightcraft_raw::Orientation;
+    let mut raw = dng_fit_scene();
+    let mut plain = raw.clone();
+    plain.opcodes.list3.clear();
+    let plain = lightcraft_raw::write_dng(&plain, &Default::default()).unwrap();
+    let jpeg = dng_fit_jpeg(&raw);
     for orientation in [Orientation::Normal, Orientation::Rotate90] {
         raw.orientation = orientation;
-        let mut file = lightcraft_raw::write_dng(&raw, &Default::default()).unwrap();
-        // Append a preview IFD to the little-endian DNG written above.
-        let root = u32::from_le_bytes(file[4..8].try_into().unwrap()) as usize;
-        let count = u16::from_le_bytes(file[root..root + 2].try_into().unwrap()) as usize;
-        let next = root + 2 + 12 * count;
-        let start = file.len() as u32;
-        file[next..next + 4].copy_from_slice(&start.to_le_bytes());
-        let jpeg_at = start + 2 + 4 * 12 + 4;
-        file.extend(4u16.to_le_bytes());
-        for (tag, value) in [(256u16, w as u32), (257, h as u32), (0x201, jpeg_at), (0x202, jpeg.len() as u32)] {
-            file.extend(tag.to_le_bytes());
-            file.extend(4u16.to_le_bytes());
-            file.extend(1u32.to_le_bytes());
-            file.extend(value.to_le_bytes());
-        }
-        file.extend(0u32.to_le_bytes());
-        file.extend(&jpeg);
+        let file = dng_with_preview(&raw, &jpeg, None);
         let (source, info) = load_bytes(&file, 96).unwrap();
         let tone = info.camera_tone.expect("one DNG look fitted to the lens-corrected preview");
         let target = 1.0 - (-3.0f32 * 0.18).exp();
@@ -1409,6 +1427,110 @@ fn dng_lens_corrected_preview_teaches_one_tone_without_baking_in_the_lens() {
         let expected = load_bytes(&plain, 96).unwrap().0.into_oriented(orientation);
         assert_eq!(source.data, expected.data, "the editable source is not lens-corrected");
     }
+}
+
+fn dng_packet(fields: &str) -> String {
+    format!(
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+            <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/"
+            xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" {fields}/></rdf:RDF></x:xmpmeta>"#
+    )
+}
+
+fn dng_edit() -> String {
+    dng_packet(r#"crs:HasSettings="True" crs:CameraProfile="Adobe Standard" crs:Exposure2012="+1.02" crs:Shadows2012="66" crs:Highlights2012="-73""#)
+}
+
+/// The same settings apply in both imports. Only embedded edits suggest the JPEG already shows them.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dng_preview_fit_distinguishes_embedded_edits_from_a_sidecar() {
+    let raw = dng_fit_scene();
+    let jpeg = dng_fit_jpeg(&raw);
+    let edited = dng_edit();
+    let unedited = dng_with_preview(&raw, &jpeg, None);
+    let file = dng_with_preview(&raw, &jpeg, Some(edited.clone()));
+    let dir = crate::tests_xmp::temp_dir("dng-fit-sidecar");
+    let path = dir.join("shot.dng");
+    std::fs::write(&path, unedited).unwrap();
+    std::fs::write(path.with_extension("xmp"), &edited).unwrap();
+    std::fs::write(dir.join("embedded.dng"), &file).unwrap();
+    let mut session = crate::Session::new().with_fs();
+    session.execute("library.import", &serde_json::json!({"paths": [dir]})).unwrap();
+    let photos: Vec<_> = session.catalog.photos().map(|photo| photo.id).collect();
+    assert_eq!(photos.len(), 2);
+    for id in photos {
+        let photo = session.catalog.photo(id).unwrap();
+        let sidecar = photo.file_name == "shot.dng";
+        let light = &photo.develop.light;
+        assert_eq!((light.exposure, light.shadows, light.highlights), (1.02, 66.0, -73.0));
+        let loaded = session.render_job(id, 96, 96, false, true).unwrap().run().loaded.unwrap();
+        let info = loaded.info.as_ref().unwrap();
+        assert_eq!(info.camera_tone.is_some(), sidecar, "only a sidecar leaves the camera JPEG usable");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Without a preview the fit has nothing to learn from, so embedded edits change nothing about the starting look.
+#[test]
+fn dng_embedded_develop_edits_without_a_preview_keep_the_plain_look() {
+    let raw = dng_fit_scene();
+    let file = lightcraft_raw::write_dng(&raw, &lightcraft_raw::DngWriteOptions { xmp: Some(dng_edit()), ..Default::default() }).unwrap();
+    let info = load_bytes(&file, 96).unwrap().1;
+    assert!(info.camera_tone.is_none());
+    assert!(info.default_tone.is_none(), "no preview could have shown the edits");
+}
+
+#[test]
+fn dng_embedded_develop_edits_prevent_preview_fitting() {
+    use lightcraft_develop::{DevelopSettings, Process};
+    use lightcraft_raw::{dcp::DcpProfile, profile::ToneCurve};
+    let mut raw = dng_fit_scene();
+    raw.metadata.make = Some("Panasonic".into());
+    raw.metadata.model = Some("DC-S9".into());
+    let dcp = DcpProfile { name: "Tone test".into(), camera_model: "DC-S9".into(), color: raw.color.clone() };
+    let jpeg = dng_fit_jpeg(&raw);
+    let edited = dng_edit();
+    let unedited = dng_with_preview(&raw, &jpeg, None);
+    let (plain, info) = load_bytes(&unedited, 96).unwrap();
+    let fit = info.camera_tone.expect("the same JPEG can teach a tone curve without develop edits");
+    assert!(info.default_tone.is_none());
+    assert!(super::load_bytes_with(&unedited, 96, Some(&dcp)).unwrap().1.camera_tone.is_some(), "the imported profile can keep the fit");
+    for fields in [
+        r#"xmp:Rating="4""#,
+        r#"crs:AlreadyApplied="True" crs:Exposure2012="1.02""#,
+        r#"crs:HasSettings="True" crs:ProcessVersion="11.0" crs:Exposure2012="0" crs:Shadows2012="0"
+            crs:Highlights2012="0" crs:WhiteBalance="As Shot" crs:Sharpness="40" crs:ColorGradeBlending="50""#,
+    ] {
+        let info = load_bytes(&dng_with_preview(&raw, &jpeg, Some(dng_packet(fields))), 96).unwrap().1;
+        assert_eq!(info.camera_tone, Some(fit));
+        assert!(info.default_tone.is_none());
+    }
+    let file = dng_with_preview(&raw, &jpeg, Some(edited.clone()));
+    let (source, info) = load_bytes(&file, 96).unwrap();
+    assert_eq!(source.data, plain.data);
+    assert!(info.camera_tone.is_none(), "neither tone nor chroma is fitted to the edited preview");
+    assert!(super::load_bytes_with(&file, 96, Some(&dcp)).unwrap().1.camera_tone.is_none(), "the kept-tone fit is skipped too");
+    let ev = lightcraft_pipeline::default_tone::camera_ev("Panasonic", "DC-S9");
+    assert_eq!(info.default_tone, Some(ev));
+    let at = |process: Process| DevelopSettings { process: process.version(), ..Default::default() };
+    let v18 = lightcraft_pipeline::finish::base_tone(&at(Process::V18), &info, 1.0);
+    assert!((v18.apply(0.18) - lightcraft_pipeline::default_tone::curve(ev).unwrap().apply(0.18)).abs() < 0.01);
+    assert!(lightcraft_pipeline::default_tone::for_source(&at(Process::V17), &info).is_none());
+
+    raw.color.profile.tone_curve = ToneCurve::from_tag(&[0.0, 0.0, 1.0, 1.0]);
+    let file = dng_with_preview(&raw, &jpeg, Some(edited.clone()));
+    assert_eq!(load_bytes(&file, 96).unwrap().1.default_tone, Some(ev), "an identity tone curve has no base contrast");
+    raw.color.profile.tone_curve = ToneCurve::from_tag(&[0.0, 0.0, 0.18, 0.4, 1.0, 1.0]);
+    let file = dng_with_preview(&raw, &jpeg, Some(edited));
+    let info = load_bytes(&file, 96).unwrap().1;
+    assert!(info.default_tone.is_none());
+    assert!((info.camera_tone.unwrap().apply(0.18) - 0.4).abs() < 0.01);
+    let mut dcp = dcp;
+    dcp.color.profile.tone_curve = ToneCurve::from_tag(&[0.0, 0.0, 0.18, 0.45, 1.0, 1.0]);
+    let info = super::load_bytes_with(&file, 96, Some(&dcp)).unwrap().1;
+    assert!(info.default_tone.is_none() && info.camera_tone_rgb);
+    assert!((info.camera_tone.unwrap().apply(0.18) - 0.45).abs() < 0.01);
 }
 
 /// A look fitted to a camera's JPEG, as `camera_preview` makes them: its rows don't sum to one, so the camera's

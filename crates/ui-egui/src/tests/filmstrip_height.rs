@@ -135,6 +135,8 @@ fn resizing_a_strip_scrolled_away_from_the_active_photo_keeps_its_middle() {
     let mut h = loupe();
     let ids = h.app.session.visible_cloned();
     let strip = widget(&h, "filmstrip");
+    let first = format!("film:{}", ids[0].0);
+    let first_cell_width = widget(&h, &first).width();
     let r = h.request("ui.move", json!({"x": strip.center().x, "y": strip.center().y}), T);
     assert_eq!(r["ok"], true, "{r}");
     for _ in 0..3 {
@@ -146,8 +148,8 @@ fn resizing_a_strip_scrolled_away_from_the_active_photo_keeps_its_middle() {
         let c = widget(h, "filmstrip").center();
         ids.iter().find(|id| h.app.widgets.iter().rev().find(|(w, _)| *w == format!("film:{}", id.0)).is_some_and(|(_, r)| r.x_range().contains(c.x)))
     };
-    let first = widget(&h, &format!("film:{}", ids[0].0));
-    assert!(!first.intersects(widget(&h, "filmstrip")), "scrolled away from the active (first) photo");
+    assert!(h.app.film_scroll.is_some_and(|scroll| scroll > 2.0 * first_cell_width), "scrolled beyond the first cell and its margin");
+    assert!(!h.app.widgets.iter().any(|(id, _)| *id == first), "the offscreen first cell has no widget");
     let was = middle(&h).copied().expect("a photo in the middle");
     drag_edge(&mut h, -100.0);
     assert_eq!(middle(&h).copied(), Some(was), "the same photo in the middle");

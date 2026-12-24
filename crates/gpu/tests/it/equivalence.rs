@@ -1288,6 +1288,85 @@ fn display_exposure_shoulder_matches() {
     }
 }
 
+#[test]
+fn v30_dehaze_matches_cpu() {
+    use lightcraft_gpu::{Fault, inject_fault};
+    use lightcraft_pipeline::PixelWindow;
+
+    if !gpu() {
+        return;
+    }
+    let src = Arc::new(lightcraft_scenes::hazy_valley(900, 600));
+    let info = SourceInfo::default();
+    let raw = SourceInfo { raw: true, ..Default::default() };
+    let whole = RenderRequest::fit(660, 440);
+    let mut s = DevelopSettings { process: Process::V30.version(), ..Default::default() };
+    s.light.exposure = 1.0;
+    for amount in [-100.0, -25.0, 25.0, 100.0] {
+        s.effects.dehaze = amount;
+        check(&format!("V30 exposed Dehaze {amount}"), &src, &info, &s, &whole);
+        check(&format!("V30 raw Dehaze {amount}"), &src, &raw, &s, &whole);
+    }
+
+    let mask = |dehaze| Mask {
+        components: vec![MaskComponent {
+            name: None,
+            op: MaskOp::Add,
+            invert: false,
+            shape: MaskShape::Linear { start: Point::new(0.5, 0.2), end: Point::new(0.5, 0.7) },
+        }],
+        adjust: lightcraft_develop::LocalAdjustments { dehaze, ..Default::default() },
+        ..Default::default()
+    };
+    s.effects.dehaze = 70.0;
+    s.masks = vec![mask(90.0)];
+    let window = PixelWindow { x: 390, y: 270, w: 740, h: 500 };
+    let req = RenderRequest { window: Some(window), ..RenderRequest::fit(1500, 1000) };
+    check("V30 global and local Dehaze past +100 in a window", &src, &info, &s, &req);
+    // The proxy fits in this binding limit and the window's RGB must be rendered in bands.
+    inject_fault(Fault::Limit(4 << 20));
+    check("V30 positive Dehaze in a banded window", &src, &info, &s, &req);
+
+    s.disabled_sections.push("effects".into());
+    s.masks = vec![mask(-80.0)];
+    inject_fault(Fault::Limit(4 << 20));
+    check("V30 negative mask-only Dehaze in a banded window", &src, &info, &s, &req);
+    let veiled = render(&src, &info, &s, &whole).image;
+    s.masks.clear();
+    assert!(veiled != render(&src, &info, &s, &whole).image, "the negative-only mask should change the render");
+}
+
+#[test]
+fn v30_dehaze_uploads_once_per_map() {
+    if !gpu() {
+        return;
+    }
+    let src = Arc::new(lightcraft_scenes::hazy_valley(240, 160));
+    let info = SourceInfo::default();
+    let req = RenderRequest::fit(240, 160);
+    let cache = StageCache::default();
+    let mut s = DevelopSettings { process: Process::V28.version(), ..Default::default() };
+    let render = |s: &DevelopSettings| lightcraft_gpu::render(&src, &info, s, &req, Some(&cache)).expect("GPU render");
+    s.effects.dehaze = 50.0;
+    render(&s);
+    s.process = Process::V30.version();
+    s.effects.dehaze = 0.0;
+    render(&s);
+    assert_eq!(lightcraft_gpu::haze_uploads(&cache), 0);
+
+    for (exposure, amount) in [(0.0, 50.0), (0.2, 80.0), (0.4, -70.0)] {
+        s.light.exposure = exposure;
+        s.effects.dehaze = amount;
+        render(&s);
+    }
+    assert_eq!(lightcraft_gpu::haze_uploads(&cache), 1, "tone and Dehaze changes reuse the proxy");
+
+    s.wb.mode = WbMode::Custom;
+    s.wb.temp = 4000.0;
+    render(&s);
+    assert_eq!(lightcraft_gpu::haze_uploads(&cache), 2, "white balance changes the proxy");
+}
+
 /// Calibrated Contrast and Blacks, legacy Whites, combined edits, windows and cache reuse.
 #[test]
 fn light_v3_operators_match() {

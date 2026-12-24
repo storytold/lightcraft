@@ -311,7 +311,7 @@ pub fn plane_sigmas(s: &DevelopSettings, px_per_long: f64, native_long: f64, q: 
         clarity: inner.clarity,
         texture: inner.texture,
         sharpen: inner.sharpen,
-        dark: inner.dark,
+        dark: if crate::haze::active(s) { None } else { inner.dark },
         chroma: inner.chroma,
     }
 }
@@ -403,7 +403,21 @@ pub(crate) fn prepare(img: Arc<Rgb32f>, plan: &Plan<'_>, q: Quality, planes: &mu
         }
         None => masks::evaluate(&s.masks, frame, img.width, img.height, &img, &log_l, ev, mattes.map(Arc::as_ref)),
     });
-    Prepared { img, log_l, base, clarity_blur, texture_blur, sharpen_blur, dark, chroma_blur, air, hs_range: None, masks, px_per_long }
+    Prepared {
+        img,
+        log_l,
+        base,
+        clarity_blur,
+        texture_blur,
+        sharpen_blur,
+        dark,
+        haze: plan.haze.clone(),
+        chroma_blur,
+        air,
+        hs_range: None,
+        masks,
+        px_per_long,
+    }
 }
 
 /// The airlight of the whole output frame, estimated on a small render of it (`proxy_w` px wide).

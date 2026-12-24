@@ -178,6 +178,19 @@ fn inline_name_typing_submits_trimmed_text_and_escape_cancels() {
 }
 
 #[test]
+fn a_person_stored_surname_first_is_offered_by_first_name() {
+    let mut frames = Frames::new();
+    let mut edit = NameEdit { fresh: true, text: "jane".into(), ..Default::default() };
+    let people = ["Doe, Jane".to_string(), "Roe, Ann".to_string()];
+    let mut outcome = Editor::Open;
+    frames.settle(|ui| outcome = name_editor(ui.ctx(), egui::pos2(20.0, 20.0), &mut edit, &[], &people, Setup::Running));
+    frames.click("faceName:pick:Doe, Jane", PointerButton::Primary, 0.0, |ui| {
+        outcome = name_editor(ui.ctx(), egui::pos2(20.0, 20.0), &mut edit, &[], &people, Setup::Running);
+    });
+    assert!(matches!(&outcome, Editor::Submit(name) if name == "Doe, Jane"));
+}
+
+#[test]
 fn inline_suggestion_and_setup_link_keep_their_distinct_actions() {
     let mut frames = Frames::new();
     let mut edit = NameEdit { fresh: true, ..Default::default() };

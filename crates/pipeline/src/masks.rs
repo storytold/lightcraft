@@ -1304,6 +1304,12 @@ pub fn guided_cross(guide: &Plane, p: &Plane, sigma: f32, eps: f32) -> Plane {
     q
 }
 
+/// The guided filter's linear coefficients, for evaluating the fit on a guide at another resolution.
+pub(crate) fn guided_cross_coeffs(guide: &Plane, p: &Plane, sigma: f32, eps: f32) -> (Plane, Plane) {
+    let g = guided_coeffs(guide, p, sigma, eps, false);
+    (g.a, g.b)
+}
+
 /// [`guided_cross`] in its subsampled form (He and Sun, "Fast Guided Filter", 2015, as
 /// [`crate::local::guided_fast`] is of the self-guided filter, at its step), in place and
 /// unclamped, for a `p` that is smooth at the window's scale (a mask enlarged from a model's grid):

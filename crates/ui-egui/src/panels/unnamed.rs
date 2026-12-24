@@ -257,7 +257,8 @@ pub fn naming_bar(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let typed = app.ui.unnamed_name.trim().to_lowercase();
     if !typed.is_empty() {
         let people = app.caches.person_names(&app.session.catalog);
-        let matching: Vec<&String> = people.iter().filter(|p| p.to_lowercase().starts_with(&typed) && p.to_lowercase() != typed).take(6).collect();
+        let matching: Vec<&String> =
+            super::people::names_matching(&people, &typed).into_iter().filter(|p| p.to_lowercase() != typed).take(6).collect();
         if !matching.is_empty() {
             ui.horizontal(|ui| {
                 ui.add_space(super::people::PAD - 4.0);

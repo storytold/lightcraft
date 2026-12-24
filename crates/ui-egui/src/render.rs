@@ -346,7 +346,7 @@ pub trait ScreenTextures {
     /// Release `id` (and the texture it shows).
     fn free(&mut self, id: egui::TextureId);
     /// The pixels `frame` holds, read back from the GPU for a headless screenshot. `None` when
-    /// they can't be read (the view is then left out of the picture).
+    /// they can't be read (a headless screenshot that draws the view then fails as incomplete).
     fn read(&self, frame: &lightcraft_engine::media::ScreenFrame) -> Option<egui::ColorImage> {
         let _ = frame;
         None
@@ -1941,6 +1941,7 @@ impl Renderer {
         self.lab_measure_failed = None;
         self.curve_input_request = None;
         self.stages.clear();
+        lightcraft_pipeline::haze::clear_cache();
         self.quick_tried.clear();
         self.failed.clear();
         self.prefetched.clear();
@@ -2995,6 +2996,7 @@ impl Renderer {
                     self.stages_trimmed += 1;
                 }
             }
+            lightcraft_pipeline::haze::clear_cache();
             *next = IdleTrim::Done;
             None
         } else {
@@ -3033,7 +3035,7 @@ impl Renderer {
         let tex = self.textures.values().map(Tex::bytes).fold(0, usize::saturating_add);
         let copies = self.textures.values().filter_map(|t| t.pixels.as_ref()).map(RetainedPixels::bytes).fold(0, usize::saturating_add);
         serde_json::json!({
-            "stageCaches": {"count": self.stages.len(), "cpuBytes": cpu, "gpuBytes": gpu, "budgetBytes": self.stage_budget(), "trimmed": self.stages_trimmed, "sharedSourceBytes": lightcraft_engine::gpu::shared_source_bytes()},
+            "stageCaches": {"count": self.stages.len(), "cpuBytes": cpu, "gpuBytes": gpu, "budgetBytes": self.stage_budget(), "trimmed": self.stages_trimmed, "sharedSourceBytes": lightcraft_engine::gpu::shared_source_bytes(), "hazeMapBytes": lightcraft_pipeline::haze::cache_bytes()},
             "textures": {"count": self.textures.len(), "bytes": tex, "cpuCopyBytes": copies},
         })
     }
@@ -3047,6 +3049,12 @@ impl Renderer {
     /// Restore only the textures a screenshot's meshes use.
     pub(crate) fn cpu_textures_for(&self, ids: &HashSet<egui::TextureId>) -> HashMap<egui::TextureId, crate::softpaint::CpuTexture> {
         self.collect_cpu_textures(|id| ids.contains(&id))
+    }
+
+    /// Whether `ids` names a GPU-resident view that `pixels` has no copy of (its read-back
+    /// failed): a screenshot painted from `pixels` would lack that photo.
+    pub(crate) fn lacks_gpu_pixels(&self, ids: &HashSet<egui::TextureId>, pixels: &HashMap<egui::TextureId, crate::softpaint::CpuTexture>) -> bool {
+        self.textures.values().any(|t| t.native.is_some() && ids.contains(&t.id()) && !pixels.contains_key(&t.id()))
     }
 
     fn collect_cpu_textures(&self, include: impl Fn(egui::TextureId) -> bool) -> HashMap<egui::TextureId, crate::softpaint::CpuTexture> {

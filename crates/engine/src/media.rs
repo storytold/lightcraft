@@ -108,6 +108,9 @@ pub struct MediaCache {
     pub file_bytes: Option<crate::merge::ByteReader>,
     /// The library's smart previews folder (originals offline: render from the proxy).
     pub smart_dir: Option<std::path::PathBuf>,
+    /// Changes when the Smart Previews folder or current library changes, so a worker that
+    /// captured the folder can tell, under the write lock, that its write would land in a retired one.
+    pub smart_folder_epoch: Arc<std::sync::atomic::AtomicU64>,
     /// Whether originals (and smart previews) are on disk: cached and checked off the UI thread
     /// in the app (see [`crate::availability`]).
     pub availability: crate::availability::Availability,
