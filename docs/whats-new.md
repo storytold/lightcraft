@@ -7,6 +7,11 @@
   preset on another photo with the same settings and size (the next shot of a series, a virtual copy) showed no
   preview until another preset was hovered.
 
+### Panels scroll again when their column is collapsed to icons
+- Opening Tools, Presets or Library from the icon of a collapsed column now scrolls as it does when the column is
+  expanded. Before, the mouse wheel did nothing there, and dragging the scroll bar could leave the panel blank
+  (issue #6028, #5720).
+
 ### Import → Move no longer leaves a pair's shared sidecar behind
 - Moving a raw and its JPEG (or any two photos of one name) that share an `IMG_1.xmp` sidecar now removes the
   sidecar from the source once both photos have moved. Before, it could stay behind on the card, reported as kept
@@ -56,6 +61,11 @@
 - Importing a slideshow template with a long name (about 60 characters or more), when a template of that name is
   already there, now adds it as a copy ending in " (2)", " (3)"… like any other. Before, the import was refused
   with "too many templates named …". The copy's name is shortened to at most 64 characters, number included.
+
+### Export as DNG no longer drops the infrared look
+- Exporting the raw data of a photo with **Infrared camera look** on as a DNG wrote the camera's ordinary colours and
+  reported success. The export now says that a DNG can't hold the look, as **Convert to DNG** does. Exporting the
+  rendered photo, as a DNG or in another format, keeps it.
 
 ### Export Slideshow's running time rolls over to the next minute
 - The Export Slideshow dialog could show a running time of "0:60", for example for 17 photos at 3.5 seconds each.
@@ -117,7 +127,8 @@
 ### Move the Vectorscope and Waveform where you want them
 - Each scope's settings menu can move it to its own column, below the photo view or into a floating window, and back
   under the histogram. A scope in its own panel grows with the panel and stays up with any tool open. Its place is
-  remembered. For agents and scripts, the new `view.scopePlace` command does the same.
+  remembered. You can also drag a scope's tab out from under the histogram to where you want it, and drag its panel
+  back onto the histogram. For agents and scripts, the new `view.scopePlace` command does the same.
   If you save settings in an older version, the scopes return to the histogram when you upgrade again.
 
 ### Albums above folders

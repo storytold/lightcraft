@@ -480,12 +480,14 @@ fn scope_in_front(app: &LightcraftApp, scope: crate::state::Scope) -> bool {
     }
 }
 
-/// `view.scopePlace {scope: "vectorscope" | "waveform", place: "histogram" | "column" | "below" | "floating",
-/// rect?: [x, y, width, height]}`: move a scope under the histogram or to a dock panel (a column of its own, under
-/// the photo view, or floating, at `rect` when given), turning it on. Bad parameters and a locked workspace are
-/// errors and change nothing.
+/// `view.scopePlace {scope: "vectorscope" | "waveform", place: "histogram" | "column" | "below" | "floating" |
+/// "docked", rect?: [x, y, width, height], to?: dock target}`: move a scope under the histogram or to a dock panel (a
+/// column of its own, under the photo view, floating, at `rect` when given, or docked at `to`, which only that place
+/// takes and needs; `{"At": {"anchor": "tools", "placement": {"Group": {"below": true}}}}`), turning it on. Bad
+/// parameters and a locked workspace are errors and change nothing.
 fn scope_place_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     use crate::docking::ScopePlace;
+    use craft::behavior::dock::Target;
     const COMMAND: &str = "view.scopePlace";
     let scope = p
         .get("scope")
@@ -495,7 +497,7 @@ fn scope_place_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, Stri
         .get("place")
         .and_then(Value::as_str)
         .and_then(ScopePlace::parse)
-        .ok_or_else(|| format!("{COMMAND}: `place` must be histogram, column, below or floating"))?;
+        .ok_or_else(|| format!("{COMMAND}: `place` must be histogram, column, below, floating or docked"))?;
     let rect = match p.get("rect") {
         None | Some(Value::Null) => None,
         Some(value) => {
@@ -509,7 +511,20 @@ fn scope_place_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, Stri
             Some(rect)
         }
     };
-    crate::docking::place_scope(app, scope, place, rect)?;
+    let to = match p.get("to") {
+        None | Some(Value::Null) => None,
+        // floating has a place and a rect of its own
+        Some(value) => Some(
+            serde_json::from_value::<Target<crate::docking::Panel>>(value.clone())
+                .ok()
+                .filter(|to| !matches!(to, Target::Float { .. }))
+                .ok_or_else(|| format!("{COMMAND}: `to` must be a dock target other than a floating window"))?,
+        ),
+    };
+    if to.is_some() != (place == ScopePlace::Docked) {
+        return Err(format!("{COMMAND}: `to` goes with the docked place, which needs it"));
+    }
+    crate::docking::place_scope(app, scope, place, rect, to)?;
     Ok(json!({
         "scope": scope,
         "place": crate::docking::scope_place(app, scope).name(),

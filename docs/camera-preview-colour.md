@@ -390,8 +390,8 @@ for this decode change (83 is reserved by open #3943).
 A merge (HDR, panorama, HDR panorama) writes a linear DNG of the sources' camera RGB, with the reference frame's colour
 tags. A raw without colour matrices of its own has none to give, so its merge used to render with no camera colour: an
 HDR merge of CR2s came out green and dark (issue #965). Each source now goes through `starting_colour` as when it is
-opened alone, and `starting_colour_tags` writes the result as DNG tags: one forward matrix (from the look's matrix on
-top of the camera transform) with `AsShotNeutral`, the look's brightness of white as baseline exposure, its
+opened alone, and `starting_colour_tags` writes the result as DNG tags: one forward matrix (from the camera transform,
+which already holds an accepted JPEG fit's matrix; a look's own matrix, when it has one, goes on top) with `AsShotNeutral`, the look's brightness of white as baseline exposure, its
 hue/saturation table as `ProfileHueSatMap` and its tone curve as `ProfileToneCurve`. Raws with their own matrices (DNG)
 keep their tags. Without a look the tags give the colour the raw falls back to (spectral matrices or the neutral
 fallback).
