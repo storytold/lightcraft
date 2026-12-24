@@ -101,6 +101,12 @@
   remembered. For agents and scripts, the new `view.scopePlace` command does the same.
   If you save settings in an older version, the scopes return to the histogram when you upgrade again.
 
+### Albums above folders
+- In the Albums panel, folders and albums can now be dragged into any order, mixed together: drop an album on the
+  top edge of a folder to put it above it, or a folder on the top or bottom half of an album to put it among the
+  albums. A list you never ordered still shows its folders first; Sort Contents A–Z goes back to that.
+  `album.reorder` takes a `before` of either kind.
+
 ### View > Before/After ticks the Top/Bottom layouts
 - Before/After Top/Bottom and Before/After Split Top/Bottom now have a check mark in the menu while they are on, as
   the other two layouts do.
