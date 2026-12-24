@@ -2362,7 +2362,10 @@ pub(crate) fn color_range_target_after(app: &mut LightcraftApp, id: &str, params
     // than there were (and no other at all when components came or went), is the one the eyedropper was armed for
     let same = |components: &[lightcraft_develop::MaskComponent]| components.iter().filter(|c| old.get(target.component) == Some(*c)).count();
     let told_apart = same(old) == same(new) && (old.len() == new.len() || same(new) == 1);
-    let still_it = |k: &usize| is_range(k) && (edits_masks_in_place(app, id) || (told_apart && old.get(target.component) == new.get(*k)));
+    // (an edit changes one component; an undo can also bring back one that the background has taken away since)
+    let one_edited = old.len() != new.len() || old.iter().zip(new).filter(|(a, b)| a != b).count() <= 1;
+    let in_place = one_edited && edits_masks_in_place(app, id);
+    let still_it = |k: &usize| is_range(k) && (in_place || (told_apart && old.get(target.component) == new.get(*k)));
     match moved_to(old, new, target.component, edited).filter(still_it) {
         Some(component) => {
             (target.component, target.develop) = (component, now);

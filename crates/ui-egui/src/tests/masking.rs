@@ -3656,6 +3656,31 @@ fn a_paste_taken_back_or_done_again_puts_the_color_range_eyedropper_down() {
     }
 }
 
+/// The undo of its addition also brings back a selection that failed since, so there are as many components as before.
+#[test]
+fn an_undo_past_a_failed_selection_puts_the_color_range_eyedropper_down() {
+    let mut h = second_color_range_armed(true);
+    exec(&mut h, "mask.sampleColor", json!({"component": 1, "x": 0.7, "y": 0.2}));
+    let photo = h.app.session.active().unwrap();
+    let mut settings = (*h.app.session.develop_of(photo).unwrap()).clone();
+    let mut subject = settings.masks[0].components[0].clone();
+    subject.shape = MaskShape::Subject;
+    settings.masks[0].components.insert(1, subject);
+    h.app.session.set_develop(photo, settings, "Edit").unwrap();
+    exec(&mut h, "mask.addComponent", json!({"kind": "colorRange", "op": "add"}));
+    // the selection fails: its component goes, with no undo step
+    let mut settings = (*h.app.session.develop_of(photo).unwrap()).clone();
+    settings.masks[0].components.remove(1);
+    h.app.session.set_develop(photo, settings, "Subject").unwrap();
+    h.app.session.undo.pop();
+    let polled = lightcraft_engine::segment::Polled { changed: true, ..Default::default() };
+    h.app.apply_ai_mask_results(&egui::Context::default(), 0.0, polled);
+    assert_eq!((crate::panels::masking::color_range_component(&h.app), h.app.ui.tool.as_str()), (Some(2), "colorRange"));
+    exec(&mut h, "edit.undo", json!({}));
+    assert_eq!(samples_by_component(&h).len(), 3);
+    assert!(h.app.ui.tool.is_empty(), "its range is gone");
+}
+
 #[test]
 fn a_paste_of_two_ranges_like_it_puts_the_color_range_eyedropper_down() {
     let mut h = second_color_range_armed(true);
