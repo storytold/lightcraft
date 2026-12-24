@@ -195,6 +195,20 @@ pub fn software_only(gpu: &Value) -> Option<(String, String)> {
     })
 }
 
+/// Why the `gpu-software` step has nothing to run when [`software_only`] finds no adapter, and
+/// whether that leaves the GPU tests unchecked (true: no adapter, or a probe that failed; false: a
+/// hardware adapter, whose GPU tests run in the test step).
+pub fn software_not_run(gpu: &Value) -> (&'static str, bool) {
+    let backends = gpu["backends"].as_array().map(Vec::as_slice).unwrap_or_default();
+    if gpu.get("error").is_some() || backends.iter().any(|b| b.get("error").is_some()) {
+        ("a GPU probe failed", true)
+    } else if !hardware_backends(gpu).is_empty() {
+        ("a hardware adapter runs the GPU tests", false)
+    } else {
+        ("no GPU adapter, not even a software one", true)
+    }
+}
+
 /// The GPU tests that skip on a software adapter even with the opt-in, by their skip-log `test`
 /// name (`lightcraft_testkit::skip!` records the test's thread name), and why. Every other GPU
 /// skip fails the `gpu-software` step: a test that can't run on lavapipe or WARP goes here, with
@@ -226,12 +240,11 @@ pub const RUNNER_REFUSES_SOFTWARE: &str = "skipped: the CPU is faster)";
 /// `denoise` and `sam` features.
 pub const SOFTWARE_ADAPTER_SKIP_MODULES: &[&str] = &[
     // the denoise network (`nn::make_device`) and BM3D, which runs on its device
-    "nn::tests::",
-    "bm3d::tests::",
-    // the SAM 3 kernels (`sam3::make_device`); the integration tests skip for want of the model
-    // first, unless LIGHTCRAFT_SAM3_DIR names it
-    "sam3::tests::",
-    "sam3::detr::tests::",
+    "nn::",
+    "bm3d::",
+    // the SAM 3 kernels (`sam3::make_device`), in sam3/ and its submodules (detr, neck, pixel, …);
+    // the integration tests skip for want of the model first, unless LIGHTCRAFT_SAM3_DIR names it
+    "sam3::",
     "sam3_backbone::",
     "sam3_detr::",
     "sam3_mask_decoder::",
@@ -467,10 +480,23 @@ fn adapters_lines(report: &Value) -> Vec<String> {
     out
 }
 
-/// "GPU tests on the software adapter …", when the `gpu-software` step ran them.
+/// "GPU tests on the software adapter …", when the `gpu-software` step ran them, or "GPU tests on a
+/// software adapter" when it had nothing to run.
 fn software_name(report: &Value) -> Option<String> {
     let sw = report.get("software").filter(|v| v.is_object())?;
-    Some(format!("GPU tests on the software adapter {} ({})", sw["adapter"].as_str().unwrap_or("?"), sw["backend"].as_str().unwrap_or("?")))
+    match sw["adapter"].as_str() {
+        Some(adapter) => Some(format!("GPU tests on the software adapter {adapter} ({})", sw["backend"].as_str().unwrap_or("?"))),
+        None => Some("GPU tests on a software adapter".to_owned()),
+    }
+}
+
+/// The status of the `gpu-software` step's run: "ok", "fail", or "not run (why)".
+fn software_status(sw: &Value) -> String {
+    let status = sw["status"].as_str().unwrap_or("?");
+    match sw["reason"].as_str() {
+        Some(why) => format!("{status} ({why})"),
+        None => status.to_owned(),
+    }
 }
 
 fn machine_line(report: &Value) -> String {
@@ -534,8 +560,8 @@ pub fn summary_text(report: &Value) -> String {
     }
     if let Some(name) = software_name(report) {
         let sw = &report["software"];
-        let time = sw["seconds"].as_f64().map(seconds).unwrap_or_default();
-        let _ = writeln!(s, "{name}: {} ({time})", sw["status"].as_str().unwrap_or("?"));
+        let time = sw["seconds"].as_f64().map(|t| format!(" ({})", seconds(t))).unwrap_or_default();
+        let _ = writeln!(s, "{name}: {}{time}", software_status(sw));
         for skip in sw["unexpected_skips"].as_array().into_iter().flatten().filter_map(Value::as_str) {
             let _ = writeln!(s, "  still skipped: {skip}");
         }
@@ -599,7 +625,7 @@ pub fn summary_md(report: &Value) -> String {
     if let Some(name) = software_name(report) {
         let sw = &report["software"];
         let time = sw["seconds"].as_f64().map(seconds).unwrap_or_default();
-        let _ = writeln!(s, "| {} | {} | {time} |", cell(&name), sw["status"].as_str().unwrap_or("?"));
+        let _ = writeln!(s, "| {} | {} | {time} |", cell(&name), cell(&software_status(sw)));
         for skip in sw["unexpected_skips"].as_array().into_iter().flatten().filter_map(Value::as_str) {
             let _ = writeln!(s, "| still skipped: {} | | |", cell(skip));
         }
@@ -766,6 +792,12 @@ mod tests {
         assert_eq!(software_only(&gpu(json!([]))), None);
         assert_eq!(software_only(&json!({"error": "gpu_probe exited with 101"})), None, "a failed probe never fails the run");
         assert_eq!(software_only(&Value::Null), None, "not probed");
+
+        // when nothing runs, only a hardware adapter leaves the GPU tests checked
+        assert!(!software_not_run(&hardware_too).1);
+        for unchecked in [gpu(json!([{"backend": "vulkan", "adapters": []}])), failed_then_cpu, json!({"error": "gpu_probe exited with 101"})] {
+            assert!(software_not_run(&unchecked).1, "{unchecked}");
+        }
     }
 
     #[test]
@@ -783,6 +815,7 @@ mod tests {
         let refused = "no GPU runner here (software adapter (llvmpipe (LLVM 20.1.2, 256 bits)) skipped: the CPU is faster)";
         assert!(unexpected_gpu_skips(&line("gpu", "bm3d::tests::a_runner_is_reusable_and_shared_between_threads", refused)).is_empty());
         assert!(unexpected_gpu_skips(&line("gpu", "sam3::detr::tests::attention_matches", refused)).is_empty());
+        assert!(unexpected_gpu_skips(&line("gpu", "sam3::neck::tests::a_fused_neck_matches", refused)).is_empty(), "a submodule of a listed one");
         for (test, reason) in [
             ("nn::tests::a_net_runs", "no GPU runner here (no GPU adapter)"),
             ("nn::tests::a_net_runs", "no GPU runner here (software adapter (llvmpipe) skipped: the CPU pipeline is faster)"),
@@ -851,16 +884,23 @@ mod tests {
             assert!(body.contains("skip!(Gpu"), "{test} no longer skips for a GPU");
         }
         for module in SOFTWARE_ADAPTER_SKIP_MODULES {
-            // `a::b::tests::`: src/a/b/tests.rs or src/a/b.rs; `module::`: tests/it/module.rs
-            let path = module.trim_end_matches("::");
-            let tests = match path.strip_suffix("::tests") {
-                Some(path) => {
-                    let path = path.replace("::", "/");
-                    std::fs::read_to_string(gpu.join(format!("src/{path}/tests.rs"))).unwrap_or_else(|_| read(&format!("src/{path}.rs")))
+            // `module::`: src/module.rs and src/module/**, or tests/it/module.rs
+            let name = module.strip_suffix("::").unwrap_or_else(|| panic!("{module}: a module prefix ends in ::"));
+            assert!(!name.contains("::"), "{module}: a top-level module of lightcraft-gpu or of its `it` tests");
+            let mut sources: Vec<std::path::PathBuf> =
+                [format!("src/{name}.rs"), format!("tests/it/{name}.rs")].iter().map(|rel| gpu.join(rel)).filter(|p| p.is_file()).collect();
+            let mut dirs = vec![gpu.join("src").join(name)];
+            while let Some(dir) = dirs.pop() {
+                for path in std::fs::read_dir(&dir).into_iter().flatten().map(|e| e.unwrap().path()) {
+                    if path.is_dir() {
+                        dirs.push(path);
+                    } else if path.extension().is_some_and(|x| x == "rs") {
+                        sources.push(path);
+                    }
                 }
-                None => read(&format!("tests/it/{path}.rs")),
-            };
-            assert!(tests.contains("skip!(Gpu"), "{module}: no GPU skip left there");
+            }
+            assert!(!sources.is_empty(), "{module} is gone from lightcraft-gpu");
+            assert!(sources.iter().any(|p| std::fs::read_to_string(p).unwrap().contains("skip!(Gpu")), "{module}: no GPU skip left there");
         }
     }
 
@@ -879,8 +919,12 @@ mod tests {
         let md = summary_md(&report);
         assert!(md.contains("| GPU tests on the software adapter llvmpipe (vulkan) | fail | 51.0 s |"), "{md}");
         assert!(md.contains("| still skipped: memory: no GPU adapter | | |"), "{md}");
+        // nothing to run is said, with why, not shown as a pass (rule 15)
+        report["software"] = json!({"status": "not run", "reason": "no GPU adapter, not even a software one"});
+        assert!(summary_text(&report).contains("not run (no GPU adapter, not even a software one)"), "{}", summary_text(&report));
+        assert!(summary_md(&report).contains("not run (no GPU adapter, not even a software one)"));
         report["software"] = Value::Null;
-        assert!(!summary_text(&report).contains("software adapter"), "nothing when it did not run");
+        assert!(!summary_text(&report).contains("software adapter"), "nothing when the step wasn't scheduled");
         assert!(!summary_md(&report).contains("software adapter"));
     }
 

@@ -513,7 +513,9 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
 /// adapter can't pass silently. The skip log is created empty first and must still be there; the
 /// tests run with [`ci_report::SKIP_LOG_REQUIRED_ENV`], so a skip that can't be logged fails its
 /// test, and a line of the log that isn't a skip record fails the step. Nothing to run (a hardware
-/// adapter, none, a failed probe, even of one backend) is not a failure.
+/// adapter, none, a failed probe, even of one backend) is not a failure, but the report and summary
+/// say why, and on GitHub Actions no adapter or a failed probe is a warning: the GPU tests then ran
+/// nowhere.
 fn gpu_software(
     root: &std::path::Path,
     probe: &dyn Fn(),
@@ -523,7 +525,13 @@ fn gpu_software(
     probe();
     let found = ci_report::software_only(&gpu.borrow());
     let Some((backend, adapter)) = found else {
-        eprintln!("no software-only GPU setup (a hardware adapter, none, or a probe failed): nothing to run");
+        let (why, unchecked) = ci_report::software_not_run(&gpu.borrow());
+        eprintln!("nothing to run: {why}");
+        if unchecked && std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true") {
+            // a runner image without its software adapter would otherwise pass with no GPU test run
+            eprintln!("::warning::gpu-software did not run: {why}, so no CPU ↔ GPU equivalence test ran");
+        }
+        *run_record.borrow_mut() = serde_json::json!({"status": "not run", "reason": why});
         return Ok(());
     };
     let log = ci_report::skip_log(root, "gpu-software");

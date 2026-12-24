@@ -501,10 +501,10 @@ A machine with a hardware GPU picks it over the software adapter, variable or no
 skips prints `skipped (gpu): …` and appends a line to the `LIGHTCRAFT_SKIP_LOG` file; with a software
 adapter the only ones left should be those `gpu-software` expects, above: among them the device-loss
 test (`no GPU device, or one that can't be lost on purpose here`) and the device-memory test (`no GPU
-device, or its memory never ran out`: on lavapipe its allocations never fail, seen 2026-10-31). Measured 2026-10-11 on lavapipe and WARP, and again 2026-10-30 on lavapipe (Mesa's
-llvmpipe on LLVM 20, 143 compared renders), every compared render stayed within **max 1 LSB, mean ≤
-0.0003 LSB**, as on the M4 Pro. The equivalence binary takes about 20 s on lavapipe and several
-minutes on WARP.
+device, or its memory never ran out`: on lavapipe its allocations never fail, seen 2026-10-31).
+Measured 2026-10-11 on lavapipe and WARP, and again 2026-10-30 on lavapipe (Mesa's llvmpipe on LLVM
+20, 143 compared renders), every compared render stayed within **max 1 LSB, mean ≤ 0.0003 LSB**, as on
+the M4 Pro. The equivalence binary takes about 20 s on lavapipe and several minutes on WARP.
 
 Remaining differences come from f32 vs f64 coordinate math, fast-math transcendental functions on
 Metal and summation order in the box filters — all far below one 8-bit step.
