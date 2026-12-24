@@ -7,6 +7,8 @@ use super::{Histogram, Slot};
 use crate::panels::detail::host;
 use crate::widgets::release_settle::ReleaseSettle;
 use craft::theme::TypeRole;
+use lightcraft_develop::ToneCurve;
+use std::sync::Arc;
 
 // ------------------------------------------------------------------------------ tone curve
 
@@ -104,17 +106,75 @@ fn drag_ends(ui: &egui::Ui, dragging: bool, stopped: bool) -> bool {
     dragging && (stopped || released)
 }
 
+/// What a graph drag keeps in temp data for [`settled_release`]: the history, and what it was
+/// taken on, so that it is not put back onto another photo or a curve changed from outside.
+#[derive(Clone)]
+struct DragSettle<V: Copy> {
+    history: ReleaseSettle<V>,
+    /// The `develop` interaction the drag began.
+    interaction: Option<u64>,
+    /// The active photo's curve as the drag's own last write left it.
+    left: ToneCurve,
+}
+
+// for `remove_temp`
+impl<V: Copy> Default for DragSettle<V> {
+    fn default() -> Self {
+        Self { history: ReleaseSettle::default(), interaction: None, left: ToneCurve::default() }
+    }
+}
+
+fn active_develop(app: &LightcraftApp) -> Option<Arc<DevelopSettings>> {
+    app.session.active().and_then(|id| app.session.develop_of(id))
+}
+
 /// Begin a graph drag's history for [`settled_release`] at the press, which egui's first dragged
 /// frame has usually left already (past the drag threshold).
-fn start_drag_settle<V: Copy + Send + Sync + 'static>(ui: &egui::Ui, id: egui::Id, press: Pos2) {
-    ui.data_mut(|d| d.insert_temp(id, ReleaseSettle::<V>::from_press([press.x, press.y])));
+fn start_drag_settle<V: Copy + Send + Sync + 'static>(app: &LightcraftApp, ui: &egui::Ui, id: egui::Id, press: Pos2) {
+    let settle = DragSettle {
+        history: ReleaseSettle::<V>::from_press([press.x, press.y]),
+        interaction: app.session.interaction_serial(),
+        left: active_develop(app).map(|d| d.curve.clone()).unwrap_or_default(),
+    };
+    ui.data_mut(|d| d.insert_temp(id, settle));
+}
+
+/// Drop a graph drag's history, for the rest of the drag, once its interaction has ended (another
+/// photo was picked) or the curve is no longer what the drag left. Run before the frame's own write.
+fn check_drag_settle<V: Copy + Send + Sync + 'static>(app: &LightcraftApp, ui: &egui::Ui, id: egui::Id) {
+    let interaction = app.session.interaction_serial();
+    let current = active_develop(app);
+    ui.data_mut(|d| {
+        if let Some(s) = d.remove_temp::<DragSettle<V>>(id)
+            && s.interaction == interaction
+            && current.is_some_and(|c| c.curve == s.left)
+        {
+            d.insert_temp(id, s);
+        }
+    });
+}
+
+/// Note the curve the drag's own write of this frame left, for [`check_drag_settle`].
+fn note_drag_write<V: Copy + Send + Sync + 'static>(app: &LightcraftApp, ui: &egui::Ui, id: egui::Id) {
+    let Some(current) = active_develop(app) else { return };
+    ui.data_mut(|d| {
+        if let Some(mut s) = d.remove_temp::<DragSettle<V>>(id) {
+            s.left = current.curve.clone();
+            d.insert_temp(id, s);
+        }
+    });
 }
 
 /// Keep one frame of a graph drag (the time, the pointer, the value it set) for [`settled_release`].
 fn record_drag_frame<V: Copy + Send + Sync + 'static>(ui: &egui::Ui, id: egui::Id, value: V) {
     let (t, pos) = ui.input(|i| (i.time, i.pointer.latest_pos()));
     if let Some(pos) = pos {
-        ui.data_mut(|d| d.get_temp_mut_or_default::<ReleaseSettle<V>>(id).push(t, [pos.x, pos.y], value));
+        ui.data_mut(|d| {
+            if let Some(mut s) = d.remove_temp::<DragSettle<V>>(id) {
+                s.history.push(t, [pos.x, pos.y], value);
+                d.insert_temp(id, s);
+            }
+        });
     }
 }
 
@@ -125,7 +185,7 @@ fn record_drag_frame<V: Copy + Send + Sync + 'static>(ui: &egui::Ui, id: egui::I
 fn settled_release<V: Copy + Send + Sync + 'static>(ui: &egui::Ui, id: egui::Id) -> Option<V> {
     // the release's own frame records nothing, so where it left the pointer is passed on
     let (t, at) = ui.input(|i| (i.time, i.pointer.latest_pos()));
-    ui.data_mut(|d| d.remove_temp::<ReleaseSettle<V>>(id)).and_then(|s| s.on_release(t, at.map(|p| [p.x, p.y])))
+    ui.data_mut(|d| d.remove_temp::<DragSettle<V>>(id)).and_then(|s| s.history.on_release(t, at.map(|p| [p.x, p.y])))
 }
 
 /// How close (screen points) to the curve a press counts as grabbing it.
@@ -160,6 +220,9 @@ fn param_drag(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, resp: &egui::
     // the press, not where the pointer is once the drag threshold has passed: a press slightly off
     // the line is still a grab, and the pointer has usually left that spot by the time it starts
     let press = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos());
+    if dragged.is_some() {
+        check_drag_settle::<f64>(app, ui, settle_id);
+    }
     if resp.drag_started()
         && let Some(q) = press
         && near_curve(q) <= PARAM_GRAB
@@ -171,7 +234,7 @@ fn param_drag(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, resp: &egui::
         let start_pos = to_screen(x, model.at(x));
         dragged = Some((region, x, initial_amount, start_pos.y));
         ui.data_mut(|dd| dd.insert_temp(cursor_id, start_pos));
-        start_drag_settle::<f64>(ui, settle_id, q);
+        start_drag_settle::<f64>(app, ui, settle_id, q);
     }
     if let Some((region, x, initial_amount, start_y)) = dragged
         && resp.dragged()
@@ -202,6 +265,7 @@ fn param_drag(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, resp: &egui::
     }
     if let Some((id, v)) = set {
         let _ = app.run("develop.set", json!({"control": id, "value": v}));
+        note_drag_write::<f64>(app, ui, settle_id);
     }
     if commit_interaction(app, ui, dragged.is_some(), dropped) {
         dragged = None;
@@ -427,6 +491,9 @@ pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
             t.text_dim,
         );
     }
+    if dragging.is_some() {
+        check_drag_settle::<Point>(app, ui, settle_id);
+    }
     let mut new_pts = None;
     if double_clicked
         && let Some(q) = resp.interact_pointer_pos()
@@ -451,7 +518,7 @@ pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
         // a press that grabs nothing and may add nothing starts no interaction (it would never be closed)
         if let Some((i, added)) = grabbed {
             let _ = app.run("develop.beginInteraction", json!({"label": "Tone Curve"}));
-            start_drag_settle::<Point>(ui, settle_id, q);
+            start_drag_settle::<Point>(app, ui, settle_id, q);
             dragging = Some(i);
             new_pts = added;
         }
@@ -489,6 +556,7 @@ pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
     if let Some(v) = new_pts {
         let arr: Vec<[f64; 2]> = v.iter().map(|p| [p.x, p.y]).collect();
         let _ = app.run("develop.curve", json!({"channel": ch, "points": arr}));
+        note_drag_write::<Point>(app, ui, settle_id);
     }
     // the drag is over when egui says so, or when the pointer comes up without it saying so (a
     // release outside the window would otherwise leave the interaction open, and every later edit a

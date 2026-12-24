@@ -993,6 +993,68 @@ fn a_release_frame_that_goes_farther_than_a_jerk_keeps_the_last_value() {
     assert_eq!(pts(&develop(&h).curve.master), held, "point curve: the point stays where it was last held");
 }
 
+/// Picking another photo while the click is held ends the drag's interaction: the release does not
+/// put the first photo's rested value onto the second.
+#[test]
+fn changing_the_photo_before_the_release_leaves_the_new_photo_alone() {
+    for channel in ["parametric", "master"] {
+        let mut h = curve_open(channel);
+        if channel == "parametric" {
+            exec(&mut h, "develop.set", json!({"control": "curve.lights", "value": 60}));
+        } else {
+            exec(&mut h, "develop.curve", json!({"channel": "master", "points": [[0.0, 0.0], [0.5, 0.5], [1.0, 1.0]]}));
+        }
+        h.step();
+        let first = h.app.session.active().expect("a photo");
+        let second = h.app.session.catalog.photos().map(|p| p.id).find(|&id| id != first).expect("a second photo");
+        let r = curve_graph_rect(&mut h);
+        let at = if channel == "parametric" { on_curve(r, &graph(&h), 0.625) } else { [r[0] + 0.5 * r[2], r[1] + 0.5 * r[3]] };
+        let mut hand = Hand::press(&mut h, at);
+        hand.slide(30.0, 10).rest(12).slide(-20.0, 3);
+        // no frame in between, so the release still comes within a jerk of the rest
+        hand.h.app.run("library.select", json!({"ids": [second.0], "active": second.0})).unwrap();
+        let before = develop(hand.h).curve;
+        hand.lift();
+        assert_eq!(h.app.session.active(), Some(second), "{channel}");
+        assert_eq!(develop(&h).curve, before, "{channel}: the release leaves the new photo's curve alone");
+    }
+}
+
+/// A curve changed from outside (an automation client) while the click is held is not overwritten
+/// with the rested point at the release, after the jerk or before the drag moves on.
+#[test]
+fn a_curve_changed_from_outside_during_the_hold_is_not_overwritten_at_the_release() {
+    let start = json!({"channel": "master", "points": [[0.0, 0.0], [0.5, 0.5], [1.0, 1.0]]});
+    let outside = json!({"channel": "master", "points": [[0.0, 0.0], [0.25, 0.3], [0.75, 0.8], [1.0, 1.0]]});
+
+    // changed after the jerk, just before the release
+    let mut h = curve_open("master");
+    exec(&mut h, "develop.curve", start.clone());
+    h.step();
+    let r = curve_graph_rect(&mut h);
+    let mut hand = Hand::press(&mut h, [r[0] + 0.5 * r[2], r[1] + 0.5 * r[3]]);
+    hand.slide(30.0, 10).rest(12).slide(-20.0, 3);
+    hand.h.app.run("develop.curve", outside.clone()).unwrap();
+    let set = pts(&develop(hand.h).curve.master);
+    assert_eq!(set.len(), 4, "the outside change took: {set:?}");
+    hand.lift();
+    assert_eq!(pts(&develop(&h).curve.master), set, "the list stays as it was set");
+
+    // changed during the rest, with the drag carrying on over it
+    let mut h = curve_open("master");
+    exec(&mut h, "develop.curve", start);
+    h.step();
+    let r = curve_graph_rect(&mut h);
+    let mut hand = Hand::press(&mut h, [r[0] + 0.5 * r[2], r[1] + 0.5 * r[3]]);
+    hand.slide(30.0, 10).rest(6);
+    hand.h.app.run("develop.curve", outside).unwrap();
+    hand.rest(6).slide(-20.0, 3);
+    let held = pts(&develop(hand.h).curve.master);
+    assert_eq!(held.len(), 4, "the drag carries on over the new list: {held:?}");
+    hand.lift();
+    assert_eq!(pts(&develop(&h).curve.master), held, "the release keeps what was last held");
+}
+
 /// A drag that keeps moving until the click ends is the hand's own motion: it ends where the pointer
 /// was, even when it rested on the way.
 #[test]
