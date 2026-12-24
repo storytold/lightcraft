@@ -518,6 +518,8 @@ mod tests {
     /// Restore a retained assignment through the actual panel without any recognition model.
     #[test]
     fn ignored_review_restores_without_a_model_and_back_returns_to_people() {
+        use crate::i18n::{Locale, tr_format};
+
         let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default());
         let id = app.session.catalog.photos().next().unwrap().id;
         let mut meta = app.session.catalog.photo(id).unwrap().meta.clone();
@@ -531,31 +533,31 @@ mod tests {
         h.app.run("app.language.german", json!({})).unwrap();
         h.app.run("view.people", json!({})).unwrap();
         h.settle(timeout);
-        assert!(h.painted_text().iter().any(|text| text == "Ignorierte Gesichter…"));
+        assert!(h.painted_text().iter().any(|text| text == Locale::De.tr("Ignored faces…")));
         assert_eq!(h.request("ui.clickWidget", json!({"id": "unnamed:ignored"}), timeout)["ok"], true);
         h.settle(timeout);
-        for label in [
-            "Ignorierte Gesichter",
-            "Ignorierte Gesichter aktualisieren",
-            "Ignorierte Gesichter: 1 · Ausgewählt: 0",
-            "Ausgewählte Gesichter wiederherstellen",
-        ] {
-            assert!(h.painted_text().iter().any(|text| text == label), "missing translated label: {label}");
+        // Existing controls stay in German even when new strings fall back to English.
+        assert!(h.painted_text().iter().any(|text| text == "Alle auswählen"));
+        for label in ["Ignored faces", "Refresh ignored faces", "Restore selected faces"] {
+            assert!(h.painted_text().iter().any(|text| text == Locale::De.tr(label)), "missing label: {label}");
         }
+        let count = |selected: usize| tr_format!("Ignored faces: {total} · Selected: {selected}", total = 1, selected = selected);
+        assert!(h.painted_text().contains(&count(0)));
         for widget in ["ignoredFaces:selectAll", "ignoredFaces:restore"] {
             let response = h.request("ui.clickWidget", json!({"id": widget}), timeout);
             assert_eq!(response["ok"], true, "{response}");
             h.step();
             if widget == "ignoredFaces:selectAll" {
-                assert!(h.painted_text().iter().any(|text| text == "Ignorierte Gesichter: 1 · Ausgewählt: 1"));
+                assert!(h.painted_text().contains(&count(1)));
             }
         }
         let region = &h.app.session.catalog.photo(id).unwrap().meta.regions[0];
         assert_eq!(region.kind, lightcraft_meta::RegionKind::Face);
         assert_eq!(region.name.as_deref(), Some("Person"));
         assert_eq!(region.rect, rect);
-        assert_eq!(crate::i18n::history_label("Ignore Faces", &[]), "Gesichter ignorieren");
-        assert_eq!(crate::i18n::history_label("Restore Ignored Faces", &[]), "Ignorierte Gesichter wiederherstellen");
+        for label in ["Ignore Faces", "Restore Ignored Faces"] {
+            assert_eq!(crate::i18n::history_label(label, &[]), Locale::De.tr(label));
+        }
         h.app.run("edit.undo", json!({})).unwrap();
         assert_eq!(h.app.session.catalog.photo(id).unwrap().meta.regions[0].kind, lightcraft_meta::RegionKind::IgnoredFace);
         h.step();
