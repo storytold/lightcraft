@@ -528,6 +528,32 @@ fn camera_tone_real_pointer_on_and_off_match_native_merge_and_complete_undo_redo
 }
 
 #[test]
+fn infrared_checkbox_follows_the_active_raw_and_toggles_from_the_keyboard() {
+    let mut f = Fixture::normal();
+    let key = "check:profile.infrared";
+    assert!(!f.has(key));
+    let id = f.photos[2];
+    let mut photo = Photo::new(id, Source::File { path: "plain.arw".into() }, "plain.arw", "ARW", 8, 8, "");
+    photo.kind = lightcraft_catalog::MediaKind::Raw;
+    f.app.session.catalog.apply(Op::RemovePhoto { id }).unwrap();
+    f.app.session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    f.select(&[2], 2);
+    f.tab_to(key);
+    f.key(Key::Space);
+    assert!(f.app.session.develop_of(id).unwrap().infrared);
+    let owner = f.hit(key).id.accesskit_id().0;
+    let node = f.access_nodes.iter().find(|node| node.id == owner).unwrap();
+    assert_eq!(node.role, "CheckBox");
+    assert_eq!(node.name.as_deref(), Some("Infrared camera look"));
+    assert_eq!(node.toggled, "Some(True)");
+    f.select(&[0], 0);
+    assert!(!f.has(key));
+    f.select(&[2], 2);
+    f.click(key);
+    assert!(!f.app.session.develop_of(id).unwrap().infrared);
+}
+
+#[test]
 fn camera_tone_natural_tab_space_enter_and_escape_preserve_exact_action_counts() {
     let mut f = Fixture::normal();
     let mut oracle = Fixture::oracle();

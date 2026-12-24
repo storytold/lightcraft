@@ -72,7 +72,7 @@ fn each_curve_sees_exactly_its_predecessors_including_profile_contributions() {
         let input = sample(&s, ch);
         // In this fixture, remove every operation after the desired boundary explicitly.
         // Expanding the profile first preserves its upstream tone/colour and preceding curves.
-        let mut previous = crate::profiles::effective(&s).into_owned();
+        let mut previous = crate::profiles::effective(&s, &SourceInfo::default()).into_owned();
         previous.profile.id = "lc.color".into();
         previous.curve = ch.predecessors(&previous.curve);
         let reference = crate::render(&source(), &SourceInfo::default(), &previous, &req);
@@ -93,13 +93,11 @@ fn grain_lut_and_proof_warning_colours_are_after_the_sample() {
     let mut changed = s.clone();
     changed.grain.amount = 100.0;
     changed.profile.id = "lut:curve-input-regression".into();
-    crate::lut::register(
-        &changed.profile.id,
-        crate::lut::Lut3d { size: 2, data: vec![[0.9, 0.1, 0.8]; 8], domain_min: [0.0; 3], domain_max: [1.0; 3], title: None },
-    );
-    let after = sample(&changed, CurveInput::Master);
-    let output = crate::render(&source(), &SourceInfo::default(), &changed, &RenderRequest::fit(128, 32));
-    crate::lut::unregister(&changed.profile.id);
+    let mut info = SourceInfo::default();
+    let lut = crate::lut::Lut3d { size: 2, data: vec![[0.9, 0.1, 0.8]; 8], domain_min: [0.0; 3], domain_max: [1.0; 3], title: None };
+    info.profiles.set(&changed.profile.id, crate::imported::Registration { lut: Some(lut), ..Default::default() });
+    let after = render(&source(), &info, &changed, &RenderRequest::fit(128, 32), None, CurveInput::Master).unwrap();
+    let output = crate::render(&source(), &info, &changed, &RenderRequest::fit(128, 32));
     assert_eq!(before.histogram, after.histogram);
     assert_ne!(output.image, after.image);
     let mut req = RenderRequest::fit(128, 32);
@@ -266,23 +264,25 @@ fn v18_key_leaves_out_the_tools_after_the_curve_stage() {
     }
 }
 
-/// Under V18 the colour mixer and Calibration's primaries run before the curve stage, so each changes both the sample
-/// and its key.
+/// Under V18 the colour mixer runs before the curve stage, and Calibration's primaries too (V18 to V28 as the matrix
+/// before the tone map, from V30 in the mixer stage), so each changes both the sample and its key.
 #[test]
 fn v18_key_keeps_the_mixer_before_the_curve_stage() {
     use lightcraft_develop::Process;
-    let base = DevelopSettings { process: Process::V18.version(), ..DevelopSettings::default() };
-    let mut mixed = base.clone();
-    mixed.mixer.orange.sat = 70.0;
-    mixed.mixer.blue.lum = -60.0;
-    let mut calibrated = base.clone();
-    calibrated.calibration.red_hue = 60.0;
-    calibrated.calibration.blue_sat = -80.0;
-    for ch in [CurveInput::Parametric, CurveInput::Master, CurveInput::Red] {
-        for (name, edited) in [("mixer", &mixed), ("calibration", &calibrated)] {
-            let same_key = ch.settings_key(&base) == ch.settings_key(edited);
-            let same_sample = sample(&base, ch).histogram == sample(edited, ch).histogram;
-            assert!(!same_key && !same_sample, "{ch:?} {name}: key {same_key}, sample {same_sample}");
+    for process in [Process::V18, Process::V30] {
+        let base = DevelopSettings { process: process.version(), ..DevelopSettings::default() };
+        let mut mixed = base.clone();
+        mixed.mixer.orange.sat = 70.0;
+        mixed.mixer.blue.lum = -60.0;
+        let mut calibrated = base.clone();
+        calibrated.calibration.red_hue = 60.0;
+        calibrated.calibration.blue_sat = -80.0;
+        for ch in [CurveInput::Parametric, CurveInput::Master, CurveInput::Red] {
+            for (name, edited) in [("mixer", &mixed), ("calibration", &calibrated)] {
+                let same_key = ch.settings_key(&base) == ch.settings_key(edited);
+                let same_sample = sample(&base, ch).histogram == sample(edited, ch).histogram;
+                assert!(!same_key && !same_sample, "{process:?} {ch:?} {name}: key {same_key}, sample {same_sample}");
+            }
         }
     }
 }

@@ -17,7 +17,7 @@ use wasm_bindgen::prelude::*;
 use crate::backend::Backend;
 use crate::backup::{ACTIVE_LIBRARY, DEFAULT_LIBRARY_DIR, valid_library_dir};
 use crate::bench::Bench;
-use crate::files::{Files, FlushOp, LIBRARY_FILES};
+use crate::files::{Files, FlushOp};
 use crate::host::{Incoming, Outgoing};
 use crate::safety::{self, notice};
 use crate::store::{Originals, content_hash, download_name, storage_key};
@@ -156,6 +156,19 @@ fn open_picker(originals: Originals, backend: Option<Backend>, ctx: egui::Contex
     input.click();
 }
 
+/// Start the write in the button gesture. Only the resolved promise confirms a clipboard change.
+fn copy_file_paths(paths: &[String], finished: Box<dyn FnOnce(bool)>) {
+    let clipboard = window().filter(|w| w.is_secure_context()).map(|w| w.navigator().clipboard());
+    let Some(clipboard) = clipboard.filter(|c| !c.is_null() && !c.is_undefined()) else {
+        finished(false);
+        return;
+    };
+    let write = clipboard.write_text(&paths.join("\n"));
+    wasm_bindgen_futures::spawn_local(async move {
+        finished(wasm_bindgen_futures::JsFuture::from(write).await.is_ok());
+    });
+}
+
 /// Offer `bytes` as a download named after `path`.
 fn download(path: &str, bytes: &[u8]) -> Result<(), String> {
     let e = |e: JsValue| format!("download failed: {e:?}");
@@ -252,6 +265,7 @@ fn services(
     };
     Services {
         local_places: None,
+        copy_file_paths: Some(Box::new(copy_file_paths)),
         picker: None,
         pick_display_profile: None,
         screen_profile: None,
@@ -325,6 +339,7 @@ fn services(
         // (and therefore screenshot paths) is not available on the web
         write_new: None,
         // downloads happen on the main thread: exports run in the foreground on the web
+        publish_new: None,
         write_shared: None,
         png: Some(Box::new(|img: &lightcraft_raster::Rgba8| {
             lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(img), &lightcraft_codecs::EncodeMeta::default()).unwrap_or_default()
@@ -342,6 +357,7 @@ fn services(
         pick_folder: None,
         // the browser reports prefers-color-scheme to egui
         system_theme: None,
+        keep_awake: None,
     }
 }
 
@@ -349,27 +365,24 @@ fn services(
 /// storage cleared) is recorded in `files` — the catalog then reports changes as unsaved instead
 /// of accepting them silently — and retried after [`SAVE_RETRY_MS`].
 async fn flush(files: Files, backend: Backend, dir: String, flushing: Rc<Cell<bool>>, failed_at: Rc<Cell<f64>>) {
-    'outer: loop {
-        let ops = files.take_dirty();
-        if ops.is_empty() {
+    let result = files
+        .flush_pending(async |op| match op {
+            FlushOp::Create { name, data } => backend.create(&library_key(&dir, name), data).await,
+            FlushOp::Write { name, data } => backend.write(&library_key(&dir, name), data).await,
+            FlushOp::Append { name, offset, data } => backend.write_at(&library_key(&dir, name), Some(*offset), data).await,
+        })
+        .await;
+    match result {
+        Ok(()) => {
             if files.error().is_some() {
                 log::info!("lightcraft: saving works again");
             }
             files.set_error(None);
-            break;
         }
-        for (i, op) in ops.iter().enumerate() {
-            let r = match op {
-                FlushOp::Write { name, data } => backend.write(&library_key(&dir, name), data).await,
-                FlushOp::Append { name, offset, data } => backend.write_at(&library_key(&dir, name), Some(*offset), data).await,
-            };
-            if let Err(e) = r {
-                log::error!("saving {} failed: {e}", op.name());
-                files.failed(&ops[i..]);
-                files.set_error(Some(e));
-                failed_at.set(lightcraft_ui_egui::monotonic_ms());
-                break 'outer;
-            }
+        Err(e) => {
+            log::error!("{e}");
+            files.set_error(Some(e));
+            failed_at.set(lightcraft_ui_egui::monotonic_ms());
         }
     }
     flushing.set(false);
@@ -406,7 +419,7 @@ async fn boot(opts: Options, bridge: Option<crate::host::Bridge>) -> Boot {
             }
         }
     };
-    let files = Files::default();
+    let files = if backend.is_some() { Files::for_browser_storage(safety::tab_lock_held()) } else { Files::default() };
     let mut index = ThumbIndex::default();
     let mut lib_dir = DEFAULT_LIBRARY_DIR.to_string();
     let mut load_error = None;
@@ -446,12 +459,15 @@ async fn boot(opts: Options, bridge: Option<crate::host::Bridge>) -> Boot {
         // start-up rather than risk overwriting the library (#1507). Not knowing which library
         // is in use, neither is read.
         if load_error.is_none() {
-            let mut reads = Vec::new();
-            for name in LIBRARY_FILES {
-                reads.push((name, b.read(&library_key(&lib_dir, name)).await));
-            }
+            // Reserve names of previously kept damaged logs, even when their bytes aren't read.
+            let listed = b.list(&lib_dir).await;
+            let read = |name: String, max_bytes| {
+                let key = library_key(&lib_dir, &name);
+                let b = &b;
+                async move { b.read_with_limit(&key, max_bytes).await }
+            };
             let segments = b.is_folder(&format!("{lib_dir}/segments")).await;
-            if let Err(e) = crate::files::preload_start_up(&files, reads, segments) {
+            if let Err(e) = crate::files::read_start_up(&files, listed, read, segments).await {
                 log::error!("{e}");
                 load_error = Some(e);
             }
@@ -805,7 +821,7 @@ impl WebApp {
         if now - self.last_save >= SAVE_EVERY_MS {
             self.last_save = now;
             self.app.session.save_view();
-            if let Ok(ui) = serde_json::to_vec_pretty(&self.app.ui)
+            if let Ok(ui) = lightcraft_ui_egui::docking::encode_prefs(&self.app.ui)
                 && ui != self.ui_written
             {
                 self.files.write("ui.json", &ui);

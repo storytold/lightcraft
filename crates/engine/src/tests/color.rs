@@ -100,6 +100,85 @@ fn pet_eye_catchlight_command() {
 }
 
 #[test]
+fn targeted_adjustment_never_drives_a_point_past_its_neighbour() {
+    let mut s = demo();
+    s.execute("develop.targeted", &json!({"target": "curve", "channel": "master", "x": 0.4, "y": 0.62, "delta": 0})).unwrap();
+    let x0 = active_dev(&s).curve.master.iter().find(|q| q.x > 0.01 && q.x < 0.99).map(|q| q.x).unwrap();
+    // a point a little lighter than the sample, too far to be the one moved
+    s.execute("develop.reset", &json!({})).unwrap();
+    let n = x0 + 0.04;
+    s.execute("develop.curve", &json!({"channel": "master", "points": [[0.0, 0.0], [n, n], [1.0, 1.0]]})).unwrap();
+    for _ in 0..8 {
+        s.execute("develop.targeted", &json!({"target": "curve", "channel": "master", "x": 0.4, "y": 0.62, "delta": 10})).unwrap();
+    }
+    let m = active_dev(&s).curve.master;
+    assert_eq!(m.len(), 4, "{m:?}");
+    for w in m.windows(2) {
+        assert!(w[1].y >= w[0].y - 1e-9, "the tones turn round: {m:?}");
+    }
+    assert!((m[1].y - n).abs() < 1e-9, "the drag takes the point up to its neighbour: {m:?}");
+}
+
+#[test]
+fn targeted_adjustment_leaves_a_point_already_past_its_neighbour_where_it_is() {
+    let mut s = demo();
+    s.execute("develop.targeted", &json!({"target": "curve", "channel": "master", "x": 0.4, "y": 0.62, "delta": 0})).unwrap();
+    let x0 = active_dev(&s).curve.master.iter().find(|q| q.x > 0.01 && q.x < 0.99).map(|q| q.x).unwrap();
+    // A wave drawn on purpose: the point at the sample sits above its lighter neighbour.
+    s.execute("develop.reset", &json!({})).unwrap();
+    let pts = [[0.0, 0.0], [x0, 0.9], [(x0 + 1.0) / 2.0, 0.4], [1.0, 1.0]];
+    s.execute("develop.curve", &json!({"channel": "master", "points": pts})).unwrap();
+    s.execute("develop.targeted", &json!({"target": "curve", "channel": "master", "x": 0.4, "y": 0.62, "delta": 1})).unwrap();
+    let m = active_dev(&s).curve.master;
+    // No further up, and not snapped down to its neighbour.
+    assert!((m[1].y - 0.9).abs() < 1e-9, "{m:?}");
+    s.execute("develop.targeted", &json!({"target": "curve", "channel": "master", "x": 0.4, "y": 0.62, "delta": -60})).unwrap();
+    assert!((active_dev(&s).curve.master[1].y - (0.9 - 60.0 / 255.0)).abs() < 1e-9);
+}
+
+/// The master curve after a targeted drag of `delta` levels, from the points `pts` makes of the sampled input.
+/// They are stored as given, as `develop.merge` does.
+fn drag_stored_points(pts: impl Fn(f64) -> Vec<(f64, f64)>, delta: f64) -> (f64, Vec<lightcraft_geom::Point>) {
+    let mut s = demo();
+    s.execute("develop.targeted", &json!({"target": "curve", "channel": "master", "x": 0.4, "y": 0.62, "delta": 0})).unwrap();
+    let x0 = active_dev(&s).curve.master.iter().find(|q| q.x > 0.01 && q.x < 0.99).map(|q| q.x).unwrap();
+    s.execute("develop.reset", &json!({})).unwrap();
+    let id = s.active().unwrap();
+    let mut d = active_dev(&s);
+    d.curve.master = pts(x0).into_iter().map(|(x, y)| lightcraft_geom::Point::new(x, y)).collect();
+    s.set_develop(id, d, "Stored points").unwrap();
+    s.execute("develop.targeted", &json!({"target": "curve", "channel": "master", "x": 0.4, "y": 0.62, "delta": delta})).unwrap();
+    (x0, active_dev(&s).curve.master)
+}
+
+/// The neighbours are the next points along the curve, whatever order they are stored in.
+#[test]
+fn targeted_adjustment_finds_the_neighbours_of_unsorted_points() {
+    let (x0, m) = drag_stored_points(|x| vec![(0.0, 0.0), (1.0, 1.0), (x, 0.5), ((x + 1.0) / 2.0, 0.6)], -25.5);
+    let p = m.iter().find(|q| (q.x - x0).abs() < 1e-6).unwrap();
+    assert!((p.y - 0.4).abs() < 1e-9, "{m:?}");
+}
+
+/// A point stored twice is one point of the curve: its copy is not a neighbour that holds it.
+#[test]
+fn targeted_adjustment_moves_a_point_stored_twice() {
+    for delta in [25.5, -25.5] {
+        let (x0, m) = drag_stored_points(|x| vec![(0.0, 0.0), (x, 0.5), (x, 0.5), (1.0, 1.0)], delta);
+        assert_eq!(m.len(), 3, "{m:?}");
+        assert!((m[1].x - x0).abs() < 1e-6 && (m[1].y - (0.5 + delta / 255.0)).abs() < 1e-9, "{m:?}");
+    }
+}
+
+/// The point at the sample moves, not a darker one that is also within reach.
+#[test]
+fn targeted_adjustment_moves_the_closest_point() {
+    let (x0, m) = drag_stored_points(|x| vec![(0.0, 0.0), (x, 0.5), (x - 0.02, 0.2), (1.0, 1.0)], 25.5);
+    assert_eq!(m.len(), 4, "{m:?}");
+    assert!((m[1].x - (x0 - 0.02)).abs() < 1e-6 && (m[1].y - 0.2).abs() < 1e-9, "the darker point stays: {m:?}");
+    assert!((m[2].x - x0).abs() < 1e-6 && (m[2].y - 0.6).abs() < 1e-9, "{m:?}");
+}
+
+#[test]
 fn targeted_adjustment_on_curve_and_mixer() {
     let mut s = demo();
     // the bright sky lies in the upper regions of the parametric curve
@@ -140,8 +219,8 @@ fn targeted_adjustment_on_curve_and_mixer() {
     assert!(!o.is_empty() && o.keys().all(|k| k.starts_with("bw.")), "{r}");
     // ... the band of the sky's own colour, not of the grey the profile renders
     assert_eq!(top_band(o), sky_band, "{r}");
-    // the B&W mix comes after the colour mixer: a mixer hue shift moves the colour the B&W mix sees there, so the
-    // same drag shares itself out over the bands differently
+    // a B&W photo ignores a colour mixer left over from colour mode: the B&W mix sees the same colours, so the same
+    // drag shares itself out over the bands the same way
     let neutral = o.clone();
     let zero: serde_json::Map<String, serde_json::Value> = neutral.keys().map(|k| (k.clone(), json!(0))).collect();
     s.execute("develop.set", &json!({ "values": zero })).unwrap();
@@ -151,7 +230,7 @@ fn targeted_adjustment_on_curve_and_mixer() {
     let r = s.execute("develop.targeted", &json!({"target": "lum", "x": 0.5, "y": 0.1, "delta": 10})).unwrap();
     let shifted = r.as_object().unwrap();
     assert!(shifted.keys().all(|k| k.starts_with("bw.")), "{r}");
-    assert_ne!(shifted, &neutral, "the mixer's hue shift is part of what the B&W mix sees");
+    assert_eq!(shifted, &neutral, "a leftover colour mixer does not change what the B&W mix sees");
 }
 
 /// Issue #730: on a raw whose camera has measured colour matrices the white-balance commands write Kelvin, mark
@@ -173,7 +252,7 @@ fn white_balance_commands_write_kelvin_on_raws_whose_camera_has_matrices() {
         id
     };
     let kelvin = add(&mut s, "a.arw", "SONY ILCE-7M3", (4986.0, -2.0));
-    let relative = add(&mut s, "b.arw", "SONY ILCE-7M2", (6500.0, 0.0));
+    let relative = add(&mut s, "b.arw", "SONY DSC-R1", (6500.0, 0.0));
     let dev = |s: &Session, id| (*s.develop_of(id).unwrap()).clone();
     assert_eq!((dev(&s, kelvin).wb.scale, dev(&s, relative).wb.scale), (WbScale::Kelvin, WbScale::Legacy));
 
@@ -262,9 +341,9 @@ fn one_field_wb_partial_merge_keeps_the_other_field_on_its_scale() {
     use lightcraft_catalog::{MediaKind, Op, Photo, Source};
     use lightcraft_develop::{DevelopSettings, WbMode, WbScale};
     let mut s = Session::new();
-    let add = |s: &mut Session, name: &str, camera: &str, as_shot: (f64, f64)| {
+    let add = |s: &mut Session, name: &str, format: &str, camera: &str, as_shot: (f64, f64)| {
         let id = s.catalog.alloc_photo_id();
-        let mut p = Photo::new(id, Source::File { path: format!("/photos/{name}") }, name, "ARW", 64, 64, "2026-01-01T00:00:00");
+        let mut p = Photo::new(id, Source::File { path: format!("/photos/{name}") }, name, format, 64, 64, "2026-01-01T00:00:00");
         p.kind = MediaKind::Raw;
         p.meta.camera = camera.into();
         p.as_shot_wb = Some(as_shot);
@@ -273,8 +352,8 @@ fn one_field_wb_partial_merge_keeps_the_other_field_on_its_scale() {
         id
     };
     let as_shot = (4986.0, -2.0);
-    let kelvin = add(&mut s, "a.arw", "SONY ILCE-7M3", as_shot);
-    let relative = add(&mut s, "b.arw", "SONY ILCE-200", (6500.0, 0.0));
+    let kelvin = add(&mut s, "a.arw", "ARW", "SONY ILCE-7M3", as_shot);
+    let relative = add(&mut s, "b.sr2", "SR2", "SONY DSC-R1", (6500.0, 0.0));
     let dev = |s: &Session, id| (*s.develop_of(id).unwrap()).clone();
     let l2k = |t, ti| lightcraft_pipeline::local::legacy_to_kelvin(t, ti, as_shot);
     let k2l = |t, ti| lightcraft_pipeline::local::kelvin_to_legacy(t, ti, as_shot).unwrap();
@@ -366,7 +445,8 @@ fn one_field_wb_partial_merge_keeps_the_other_field_on_its_scale() {
         wb: lightcraft_develop::WhiteBalance { mode: WbMode::Auto, temp: 5100.0, tint: 3.0, scale: WbScale::Kelvin },
         ..DevelopSettings::for_raw(as_shot.0, as_shot.1)
     };
-    s.set_develop(kelvin, auto_photo, "auto").unwrap();
+    // (stored as given: Auto numbers set this way are not worked out on the photo, which has no pixels here)
+    s.set_develop_keeping_wb(kelvin, auto_photo, "auto").unwrap();
     s.execute("develop.merge", &json!({"settings": {"wb": {"temp": 5800.0, "scale": "kelvin"}}})).unwrap();
     let d = dev(&s, kelvin);
     assert_eq!((d.wb.mode, d.wb.temp, d.wb.tint), (WbMode::Auto, 5800.0, 3.0), "{:?}", d.wb);
@@ -601,7 +681,11 @@ fn zero_amount_preset_keeps_as_shot_mode_and_settings() {
     let before = (*s.develop_of(id).unwrap()).clone();
     assert_eq!(before.wb.mode, WbMode::AsShot);
     for amount in [0.0, -1.0, f64::NAN] {
-        assert_eq!(crate::presets::apply_preset_to_photo(&preset, &before, None, amount, &s.source_info(id)), before, "preview at {amount}");
+        assert_eq!(
+            crate::presets::apply_preset_to_photo(&preset, &before, None, amount, &s.source_info(id), &|_| true).0,
+            before,
+            "preview at {amount}"
+        );
         assert_eq!(s.preset_applied(id, &preset, amount).unwrap(), before, "panel preview at {amount}");
     }
     s.execute("preset.apply", &json!({"id": preset.id, "amount": 0})).unwrap();
@@ -657,4 +741,139 @@ fn targeted_mixer_follows_the_v18_bands() {
     // bands give it about 0.7 of Orange's)
     let share = |band: &str| o.get(&format!("mixer.{band}.sat")).and_then(|v| v.as_f64()).unwrap_or(0.0).abs();
     assert!(share("red") < 0.5 * share("orange"), "{r}");
+}
+
+/// Turn the demo's purple sky green with RGB curves. From V18 the colour tools
+/// see green. Earlier processes apply the curves only after the colour tools.
+fn sky_session(process: lightcraft_develop::Process, green: bool) -> Session {
+    use lightcraft_geom::Point;
+    let mut s = demo();
+    let mut d = active_dev(&s);
+    d.process = process.version();
+    if green {
+        let flat = |level| vec![Point::new(0.0, level), Point::new(1.0, level)];
+        d.curve.red = flat(0.55);
+        d.curve.green = flat(0.75);
+        d.curve.blue = flat(0.5);
+    }
+    s.set_develop(s.active().unwrap(), d, "Green sky").unwrap();
+    s
+}
+
+#[test]
+fn point_color_picks_the_hue_after_v18_curves() {
+    use lightcraft_develop::Process;
+    let pick = |mut s: Session| {
+        s.execute("pointColor.pick", &json!({"x": 0.5, "y": 0.1})).unwrap();
+        active_dev(&s).point_colors[0].hue
+    };
+    let sky = pick(sky_session(Process::V17, false));
+    assert_eq!(pick(sky_session(Process::V17, true)), sky);
+    let hue = pick(sky_session(Process::V18, true));
+    assert!((120.0..165.0).contains(&hue), "expected green, got {hue} degrees (original {sky})");
+}
+
+/// The mixer drags by the hue its own stage sees. Up to V17 the curves act on the output, after the mixer; with the
+/// measured mixer stage V18's mixer comes before its curves, so under both it reads the sky as it is, not the
+/// curves' green (the V18 mixer used to follow the curves, before the mixer stage).
+#[test]
+fn targeted_mixer_uses_the_hue_after_v18_curves() {
+    use lightcraft_develop::Process;
+    let drag = |mut s: Session, target: &str| s.execute("develop.targeted", &json!({"target":target, "x":0.5, "y":0.1, "delta":10})).unwrap();
+    for process in [Process::V17, Process::V18] {
+        for target in ["hue", "sat", "lum"] {
+            assert_eq!(drag(sky_session(process, true), target), drag(sky_session(process, false), target), "{process:?} {target}");
+        }
+    }
+}
+
+fn masked_sky(hue: f64, saturation: f64, color_sat: f64, exposure: f64) -> Session {
+    use lightcraft_develop::{Mask, MaskComponent, MaskOp, MaskShape, Process};
+    let mut s = sky_session(Process::V18, false);
+    let mut d = active_dev(&s);
+    let mut mask = Mask::default();
+    mask.components.push(MaskComponent {
+        name: None,
+        op: MaskOp::Add,
+        invert: false,
+        shape: MaskShape::Radial { center: lightcraft_geom::Point::new(0.5, 0.1), rx: 0.25, ry: 0.25, angle: 0.0, feather: 0.0, invert: false },
+    });
+    mask.adjust.hue = hue;
+    mask.adjust.saturation = saturation;
+    mask.adjust.color_sat = color_sat;
+    mask.adjust.exposure = exposure;
+    d.masks.push(mask);
+    s.set_develop(s.active().unwrap(), d, "Masked sky").unwrap();
+    s
+}
+
+#[test]
+fn color_tools_sample_before_local_color_but_after_local_exposure() {
+    let sample = |mut s: Session| {
+        let pick = s.execute("pointColor.pick", &json!({"x":0.5,"y":0.1})).unwrap();
+        let drag = s.execute("develop.targeted", &json!({"target":"sat","x":0.5,"y":0.1,"delta":10})).unwrap();
+        (pick, drag)
+    };
+    let plain = sample(masked_sky(0., 0., 0., 0.));
+    for (h, s, t) in [(120., 0., 0.), (0., -80., 0.), (0., 0., 100.)] {
+        assert_eq!(sample(masked_sky(h, s, t, 0.)), plain);
+    }
+    assert_ne!(sample(masked_sky(0., 0., 0., -2.)).0["lum"], plain.0["lum"]);
+}
+
+#[test]
+fn point_color_samples_the_input_to_each_successive_point() {
+    let mut s = sky_session(lightcraft_develop::Process::V18, true);
+    let pick = |s: &mut Session| s.execute("pointColor.pick", &json!({"x":0.5,"y":0.1})).unwrap()["hue"].as_f64().unwrap();
+    let first = pick(&mut s);
+    let mut d = active_dev(&s);
+    d.point_colors[0].hue_shift = 60.;
+    s.set_develop(s.active().unwrap(), d, "Shift first point").unwrap();
+    let second = pick(&mut s);
+    assert!((second - first - 0.3_f64.to_degrees()).abs() < 0.1, "{first} -> {second}");
+}
+
+#[test]
+fn targeted_bw_includes_local_hue_but_excludes_the_later_overlay() {
+    let drag = |mut s: Session| {
+        s.execute("develop.profile", &json!({"id":"lc.bw.mono-rich"})).unwrap();
+        s.execute("develop.targeted", &json!({"target":"lum","x":0.5,"y":0.1,"delta":10})).unwrap()
+    };
+    let plain = drag(masked_sky(0., 0., 0., 0.));
+    let shifted = drag(masked_sky(120., 0., 0., 0.));
+    assert_ne!(plain, shifted);
+    assert_eq!(shifted, drag(masked_sky(120., 0., 100., 0.)));
+}
+
+#[test]
+fn future_process_samples_follow_the_resolved_render_order() {
+    for version in [19, 20, 21, u32::MAX] {
+        let mut s = sky_session(lightcraft_develop::Process::V18, true);
+        let mut d = active_dev(&s);
+        d.process = lightcraft_develop::ProcessVersion(version);
+        s.set_develop(s.active().unwrap(), d, "Process").unwrap();
+        let pick = s.execute("pointColor.pick", &json!({"x":0.5,"y":0.1})).unwrap();
+        assert!((120.0..165.0).contains(&pick["hue"].as_f64().unwrap()), "{version} {pick}");
+    }
+}
+
+#[test]
+fn point_color_preserves_out_of_srgb_curve_output() {
+    use lightcraft_color::perceptual::{lab_to_lch, oklab_from_2020};
+    use lightcraft_geom::Point;
+    let mut s = sky_session(lightcraft_develop::Process::V18, true);
+    let mut d = active_dev(&s);
+    let flat = |v| vec![Point::new(0., v), Point::new(1., v)];
+    d.curve.red = flat(0.1);
+    d.curve.green = flat(0.9);
+    d.curve.blue = flat(0.1);
+    // Constant channel curves give the same ProPhoto green throughout this patch.
+    let rgb = lightcraft_pipeline::curve_stage::CurveStage::new(&d).unwrap().apply([0.2; 3]);
+    let [l, c, h] = lab_to_lch(oklab_from_2020(rgb));
+    s.set_develop(s.active().unwrap(), d, "Wide green").unwrap();
+    s.execute("pointColor.pick", &json!({"x":0.5,"y":0.1})).unwrap();
+    let p = active_dev(&s).point_colors[0];
+    assert!((p.chroma - c as f64).abs() < 1e-4, "{} vs {c}", p.chroma);
+    assert!((p.lum - l as f64).abs() < 1e-4);
+    assert!((p.hue - h.to_degrees() as f64).abs() < 0.01);
 }
