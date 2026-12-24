@@ -206,7 +206,7 @@
   "Created folder “{name}” in “{parent}”": "Aplanke „{parent}“ sukurtas aplankas „{name}“",
   "Creates {} stacks from {} of {scope}": "Sukuria {} rietuvių iš {} ({scope})",
   "Creates {stacks} stack{} from {photos} of {scope}": "Sukuria {stacks} rietuvę{0:.0} iš {photos} nuotraukų ({scope})",
-  "Darker by {ev:.1} EV to fit the mix in range: raise Exposure if needed": "Vaizdas patamsėjo {ev:.1} EV, kad derinys tilptų į diapazoną: jei reikia, padidinkite ekspoziciją",
+  "Darker by {ev:.1} EV to fit the mix in range: raise Exposure if needed": "Vaizdas patamsėjo {ev:.1} EV. Jei reikia, padidinkite ekspoziciją.",
   "Decoder: {reason}": "Dekoderis: {reason}",
   "Delete “{current}”": "Naikinti „{current}“",
   "Delete \"{label}\"": "Naikinti „{label}“",
