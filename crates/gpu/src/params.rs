@@ -318,6 +318,22 @@ fn proraw_fields(p: &mut Block, aux: &mut Vec<f32>, fp: &FinishParams) {
 ///
 /// A curve whose length is not [`CURVE_N`] fails the render ([`FailKind::Fatal`]) and returns an
 /// empty parameter block with a truncated aux table, which the caller discards (CPU fallback).
+/// Process V18's mixer stage into `aux`: from V30 Calibration's matrix (9 values, row major), then the mixer's table
+/// after its 9 chroma and 3 lightness keys. Returns where each starts.
+fn mixer_stage_aux(aux: &mut Vec<f32>, fp: &FinishParams) -> (usize, usize) {
+    let cal_off = aux.len();
+    if let Some(m) = fp.mixer_stage.as_ref().and_then(|cs| cs.calibration.as_ref()) {
+        aux.extend(m.iter().flatten());
+    }
+    let off = aux.len();
+    if let Some((cs, t)) = fp.mixer_stage.as_ref().and_then(|cs| cs.table.as_deref().map(|t| (cs, t))) {
+        aux.extend(cs.chroma.iter().flatten());
+        aux.extend_from_slice(&cs.light);
+        aux.extend_from_slice(&t[..]);
+    }
+    (cal_off, off)
+}
+
 pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Present, depth: OutputDepth, grid_groups: u32) -> (Vec<u32>, Vec<f32>) {
     let (tone, chroma): (&[f32], &[f32]) = match &fp.proraw {
         Some(map) => (map.lut(), &[1.0; lightcraft_pipeline::tone::CHROMA_N]),
@@ -346,18 +362,7 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Pr
         }
         aux.extend_from_slice(&l.v);
     }
-    // process V18's mixer stage: calibration's matrix (9 values, row major), then the mixer's table after its 9 chroma
-    // and 3 lightness keys
-    let mstage_cal_off = aux.len();
-    if let Some(m) = fp.mixer_stage.as_ref().and_then(|cs| cs.calibration.as_ref()) {
-        aux.extend(m.iter().flatten());
-    }
-    let mstage_off = aux.len();
-    if let Some((cs, t)) = fp.mixer_stage.as_ref().and_then(|cs| cs.table.as_deref().map(|t| (cs, t))) {
-        aux.extend(cs.chroma.iter().flatten());
-        aux.extend_from_slice(&cs.light);
-        aux.extend_from_slice(&t[..]);
-    }
+    let (mstage_cal_off, mstage_off) = mixer_stage_aux(&mut aux, fp);
     // process V18's Colour Grading: the Luminance curve, then per wheel its tint, damping and profile
     let mgrade_off = aux.len();
     let mgrade = fp.ops.measured_grading.as_ref();

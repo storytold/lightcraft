@@ -265,7 +265,7 @@ mod tests {
             *p = crate::colorops::calibrate(*p, Some(&m), 0.0);
         }
         let plain = DevelopSettings::default();
-        assert_ne!(auto_bw_mix(&src, &info, &s), auto_bw_mix(&src, &info, &DevelopSettings { calibration: plain.calibration.clone(), ..s.clone() }));
+        assert_ne!(auto_bw_mix(&src, &info, &s), auto_bw_mix(&src, &info, &DevelopSettings { calibration: plain.calibration, ..s.clone() }));
         assert_eq!(scene_log_mean(&src, &info, &s), scene_log_mean(&reference, &info, &plain));
         assert_eq!(auto_bw_mix(&src, &info, &s), auto_bw_mix(&reference, &info, &plain));
     }
