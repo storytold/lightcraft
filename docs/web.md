@@ -145,9 +145,10 @@ are the same in every version, so serve them with `Cache-Control: no-cache` (not
     and tries to keep the original bytes in a new `ui.json.corrupt-<time>` file alongside it.
     The app warns in either case. UI autosave leaves the original alone for the session
     unless the recovery copy was saved. A missing or empty `ui.json` starts with default
-    settings and no warning. While the library is refused (a stored file couldn't be read, or
-    it has an unsupported `segments` folder), UI settings aren't saved at all and no recovery
-    copy is made. In an open library, catalog and view saves can continue.
+    settings and no warning. If the library fails to open (for example, because the catalog
+    uses a newer format), the app can still load readable UI settings but makes no recovery
+    copy and saves no changes. In an open library, catalog and view saves can continue
+    even when UI autosave is disabled.
   - A picked or dropped photo whose bytes can't be stored is not added (it would be gone after
     a reload); a notice says why.
   - One tab at a time: the page holds a Web Lock (`navigator.locks`, `lightcraft-library`); a

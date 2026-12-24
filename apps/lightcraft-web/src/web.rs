@@ -6,9 +6,9 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use lightcraft_engine::Session;
 use lightcraft_engine::catalog::Source;
 use lightcraft_engine::library::LibraryStores;
+use lightcraft_engine::{EngineError, Session};
 use lightcraft_ui_egui::{LightcraftApp, Services, WriteFn};
 use serde_json::json;
 use wasm_bindgen::JsCast;
@@ -402,9 +402,10 @@ struct Boot {
     lib_dir: String,
     /// The page framing LightCraft (`?host=parent`), when there is one.
     bridge: Option<crate::host::Bridge>,
-    /// Library files that exist but couldn't be read (#1507): the library isn't opened and
-    /// nothing is saved, so the stored copy stays as it was.
-    load_error: Option<String>,
+    session: Session,
+    originals: Originals,
+    /// A failed read or open leaves the stored library untouched.
+    open_error: Option<EngineError>,
     ui_prefs: LoadedPrefs,
 }
 
@@ -512,16 +513,6 @@ async fn boot(opts: Options, bridge: Option<crate::host::Bridge>) -> Boot {
             });
         }
     }
-    // Do not write a recovery copy in an unreadable library or an unsupported catalog layout.
-    let blocked = load_error.is_some() || files.has_folder("segments");
-    let ui_prefs = ui_prefs::load(&files, blocked, js_sys::Date::now() as u64, async |name, bytes| {
-        let b = backend.as_ref().ok_or("browser storage is unavailable")?;
-        if !safety::tab_lock_held() {
-            return Err("the browser's library lock is unavailable".into());
-        }
-        b.create(&library_key(&lib_dir, name), bytes).await
-    })
-    .await;
     log::info!(
         "lightcraft: storage {} opened in {:.0} ms ({} thumbnails indexed, {:.1} MB)",
         backend.as_ref().map_or("memory", |b| b.kind()),
@@ -529,7 +520,48 @@ async fn boot(opts: Options, bridge: Option<crate::host::Bridge>) -> Boot {
         index.len(),
         index.total() as f64 / 1e6
     );
-    Boot { opts, backend, files, index, lib_dir, bridge, load_error, ui_prefs }
+
+    let originals = Originals::default();
+    let t = perf_now();
+    let mut session = Session::new();
+    originals.install(&mut session);
+    let stores = LibraryStores {
+        dir: format!("browser:{}/{lib_dir}", backend.as_ref().map_or("memory", |b| b.kind())).into(),
+        catalog: Box::new(files.store()),
+        files: Box::new(files.store()),
+        on_disk: false,
+    };
+    // A read failure leaves an incomplete mirror (#1507). Even a complete mirror can
+    // contain a newer catalog, so wait for the open result before recovering UI settings.
+    let opened = match load_error {
+        Some(e) => Err(EngineError::Other(format!("{e}. Nothing was changed in storage"))),
+        None => session.open_library_in(stores, true).cloned(),
+    };
+    match &opened {
+        Ok(r) => log::info!(
+            "lightcraft: library {} in {:.0} ms ({} photos; snapshot seq {}, {} ops replayed)",
+            if r.created { "created" } else { "loaded" },
+            perf_now() - t,
+            session.catalog.len(),
+            r.snapshot_seq,
+            r.replayed
+        ),
+        Err(e) => {
+            // Keep the temporary session empty and show the failure in a library problem window (#100).
+            log::error!("opening the library failed: {e}");
+            session = Session::new();
+            originals.install(&mut session);
+        }
+    }
+    let ui_prefs = ui_prefs::load(&files, &opened, js_sys::Date::now() as u64, async |name, bytes| {
+        let b = backend.as_ref().ok_or("browser storage is unavailable")?;
+        if !safety::tab_lock_held() {
+            return Err("the browser's library lock is unavailable".into());
+        }
+        b.create(&library_key(&lib_dir, name), bytes).await
+    })
+    .await;
+    Boot { opts, backend, files, index, lib_dir, bridge, session, originals, open_error: opened.err(), ui_prefs }
 }
 
 struct WebApp {
@@ -541,7 +573,7 @@ struct WebApp {
     flushing: Rc<Cell<bool>>,
     /// When the last save to storage failed (ms; 0 = never).
     flush_failed_at: Rc<Cell<f64>>,
-    /// Saving stopped (a restored backup is about to replace this library: the page reloads).
+    /// Saving stopped after an open failure or while a restored backup replaces the library.
     frozen: Rc<Cell<bool>>,
     lib_dir: String,
     bench: Option<Bench>,
@@ -581,51 +613,17 @@ impl crate::drop_gate::QueuedDrops for WebApp {
 }
 
 impl WebApp {
-    /// Construct the web app from the boot options: install originals and open the library from
-    /// browser storage (a read failure starts an empty session and a blocking `LibraryProblem`),
-    /// load the stored UI state, start render workers and the optional benchmark.
+    /// Install the loaded session and preferences, then start render workers and the optional benchmark.
     fn new(cc: &eframe::CreationContext<'_>, boot: Boot, chinese_font: Vec<u8>) -> Result<Self, String> {
-        let Boot { opts, backend, files, index, lib_dir, bridge, load_error, ui_prefs } = boot;
-        let originals = Originals::default();
-        let t = perf_now();
-        let mut session = Session::new();
-        originals.install(&mut session);
-        let stores = LibraryStores {
-            dir: format!("browser:{}/{lib_dir}", backend.as_ref().map_or("memory", |b| b.kind())).into(),
-            catalog: Box::new(files.store()),
-            files: Box::new(files.store()),
-            on_disk: false,
-        };
-        let mut problem = None;
-        // a library that couldn't be read is not opened: it would show incomplete, then save over the stored copy
-        let read_failed = load_error.is_some();
-        let opened = match load_error {
-            Some(e) => Err(format!("{e}. Nothing was changed in storage")),
-            None => session.open_library_in(stores, true).cloned().map_err(|e| e.to_string()),
-        };
-        match opened {
-            Ok(r) => log::info!(
-                "lightcraft: library {} in {:.0} ms ({} photos; snapshot seq {}, {} ops replayed)",
-                if r.created { "created" } else { "loaded" },
-                perf_now() - t,
-                session.catalog.len(),
-                r.snapshot_seq,
-                r.replayed
-            ),
-            Err(e) => {
-                // never a silent demo session (issue #100): an empty one, and the window says why
-                log::error!("opening the library failed: {e}");
-                session = Session::new();
-                originals.install(&mut session);
-                problem = Some(lightcraft_ui_egui::panels::library_problem::LibraryProblem {
-                    can_retry: false,
-                    ..lightcraft_ui_egui::panels::library_problem::LibraryProblem::new(
-                        "the browser's storage for this page",
-                        format!("{e}. Reload the page to try again."),
-                    )
-                });
-            }
-        }
+        let Boot { opts, backend, files, index, lib_dir, bridge, mut session, originals, open_error, ui_prefs } = boot;
+        let frozen = Rc::new(Cell::new(open_error.is_some()));
+        let problem = open_error.map(|e| lightcraft_ui_egui::panels::library_problem::LibraryProblem {
+            can_retry: false,
+            ..lightcraft_ui_egui::panels::library_problem::LibraryProblem::new(
+                "the browser's storage for this page",
+                format!("{e}. Reload the page to try again."),
+            )
+        });
         // `?bench` never has storage (see `Options::from_url`): it measures the generated demo photos
         if opts.bench && backend.is_none() && session.catalog.len() == 0 {
             lightcraft_engine::demo::load(&mut session);
@@ -638,8 +636,6 @@ impl WebApp {
         }
         // previews are large (≤ 2560 px, f32): keep few in a 32-bit address space
         session.media.preview_capacity = 3;
-        // nothing is saved while the stored library couldn't be read
-        let frozen = Rc::new(Cell::new(read_failed));
         let services = services(originals.clone(), backend.clone(), files.clone(), frozen.clone(), cc.egui_ctx.clone(), bridge.clone());
         let mut app = LightcraftApp::new(session, services).with_chinese_font(chinese_font);
         app.try_install_framework(&cc.egui_ctx)?;

@@ -1,5 +1,6 @@
 //! Recovery and autosave of the browser's per-library UI preferences.
 
+use lightcraft_engine::catalog::LoadReport;
 use lightcraft_ui_egui::UiState;
 use lightcraft_ui_egui::docking::{decode_prefs, encode_prefs};
 use lightcraft_ui_egui::i18n::Locale;
@@ -58,8 +59,14 @@ impl PrefsWriter {
 }
 
 /// A corrupt file must have a durable, create-only recovery copy before autosave is enabled.
-/// A blocked library can still supply usable settings, but cannot make a recovery copy.
-pub(crate) async fn load(files: &Files, blocked: bool, time: u64, create: impl AsyncFnOnce(&str, &[u8]) -> Result<(), String>) -> LoadedPrefs {
+/// A failed library open still allows using readable settings, with all UI settings writes disabled.
+pub(crate) async fn load(
+    files: &Files,
+    opened: &lightcraft_engine::Result<LoadReport>,
+    time: u64,
+    create: impl AsyncFnOnce(&str, &[u8]) -> Result<(), String>,
+) -> LoadedPrefs {
+    let blocked = opened.is_err();
     // An empty file holds no settings to lose, so it starts like a missing one.
     let Some(bytes) = files.get(FILE).filter(|bytes| !bytes.is_empty()) else {
         return LoadedPrefs { ui: None, writer: PrefsWriter { written: (!blocked).then(Vec::new) }, warning: None };
@@ -87,6 +94,10 @@ pub(crate) async fn load(files: &Files, blocked: bool, time: u64, create: impl A
 mod tests {
     use super::{FILE, LoadedPrefs, UiState, Warning, load};
     use crate::files::Files;
+    use lightcraft_engine::catalog::journal::{SNAPSHOT, VERSION};
+    use lightcraft_engine::catalog::{Catalog, CatalogError, LoadReport};
+    use lightcraft_engine::library::LibraryStores;
+    use lightcraft_engine::{EngineError, Session};
     use lightcraft_ui_egui::docking::{DOCKING_VERSION, encode_prefs};
     use lightcraft_ui_egui::startup::LEGACY_SEEN_VERSION;
     use serde_json::json;
@@ -110,7 +121,7 @@ mod tests {
         let saved = json!({"dockingVersion": DOCKING_VERSION, "docking": "invalid", "thumbSize": 180.0}).to_string().into_bytes();
         let files = Files::default();
         files.preload(FILE, saved.clone());
-        let LoadedPrefs { ui, mut writer, warning } = ready(load(&files, false, 1, unexpected_backup));
+        let LoadedPrefs { ui, mut writer, warning } = ready(load(&files, &Ok(LoadReport::default()), 1, unexpected_backup));
         let mut ui = ui.unwrap();
         assert!(ui.docking.is_none());
         assert_eq!(ui.thumb_size, 180.0);
@@ -134,7 +145,7 @@ mod tests {
             let files = Files::default();
             files.preload(FILE, saved.to_vec());
             let mut copy = None;
-            let LoadedPrefs { ui, mut writer, warning } = ready(load(&files, false, 1, async |name, bytes| {
+            let LoadedPrefs { ui, mut writer, warning } = ready(load(&files, &Ok(LoadReport::default()), 1, async |name, bytes| {
                 assert_eq!(files.get(FILE).as_deref(), Some(saved));
                 assert!(!files.is_dirty());
                 copy = Some((name.to_owned(), bytes.to_vec()));
@@ -161,7 +172,8 @@ mod tests {
             let saved = b"invalid ui settings";
             files.preload(FILE, saved.to_vec());
             let mut attempted = false;
-            let LoadedPrefs { ui, mut writer, warning } = ready(load(&files, blocked, 1, async |_, _| {
+            let opened = if blocked { Err(EngineError::Other("library open failed".into())) } else { Ok(LoadReport::default()) };
+            let LoadedPrefs { ui, mut writer, warning } = ready(load(&files, &opened, 1, async |_, _| {
                 attempted = true;
                 Err("browser storage refused the write".to_owned())
             }));
@@ -176,22 +188,47 @@ mod tests {
     }
 
     #[test]
+    fn newer_catalog_refusal_blocks_ui_recovery_and_autosave() {
+        let snapshot = format!(r#"{{"format":"lightcraft-catalog","version":{},"seq":2,"catalog":{}}}"#, VERSION + 1, Catalog::new().to_snapshot());
+        let files = Files::default();
+        files.preload(SNAPSHOT, snapshot.into_bytes());
+        let mut session = Session::new();
+        let stores = LibraryStores { dir: "browser".into(), catalog: Box::new(files.store()), files: Box::new(files.store()), on_disk: false };
+        let opened = session.open_library_in(stores, true).cloned();
+        assert!(matches!(&opened, Err(EngineError::Catalog(CatalogError::Newer(_)))));
+
+        let valid = encode_prefs(&UiState::default()).unwrap();
+        for (saved, readable) in [(b"invalid ui settings".as_slice(), false), (valid.as_slice(), true)] {
+            files.preload(FILE, saved.to_vec());
+            let LoadedPrefs { ui, mut writer, .. } = ready(load(&files, &opened, 1, unexpected_backup));
+            assert_eq!(ui.is_some(), readable);
+
+            let mut ui = ui.unwrap_or_default();
+            ui.thumb_size += 10.0;
+            writer.save(&files, &ui);
+            assert_eq!(files.get(FILE).as_deref(), Some(saved));
+            assert!(!files.is_dirty());
+        }
+    }
+
+    #[test]
     fn missing_and_valid_settings_allow_normal_autosave() {
+        let opened = Ok(LoadReport::default());
         let files = Files::default();
         files.preload(FILE, Vec::new());
-        let LoadedPrefs { ui, writer: mut empty_writer, warning } = ready(load(&files, false, 1, unexpected_backup));
+        let LoadedPrefs { ui, writer: mut empty_writer, warning } = ready(load(&files, &opened, 1, unexpected_backup));
         assert!(ui.is_none() && warning.is_none(), "an empty file starts like a missing one");
         empty_writer.save(&files, &UiState::default());
         assert!(files.is_dirty());
         files.take_dirty();
         let files = Files::default();
-        let LoadedPrefs { ui, mut writer, warning } = ready(load(&files, false, 1, unexpected_backup));
+        let LoadedPrefs { ui, mut writer, warning } = ready(load(&files, &opened, 1, unexpected_backup));
         assert!(ui.is_none() && warning.is_none());
         writer.save(&files, &UiState::default());
         assert!(files.is_dirty());
         files.take_dirty();
 
-        let LoadedPrefs { ui, mut writer, warning } = ready(load(&files, false, 1, unexpected_backup));
+        let LoadedPrefs { ui, mut writer, warning } = ready(load(&files, &opened, 1, unexpected_backup));
         assert!(warning.is_none());
         let mut ui = ui.unwrap();
         assert!(ui.seen_version.is_none(), "an explicit null keeps first-run state");
