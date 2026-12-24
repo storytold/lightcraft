@@ -328,3 +328,34 @@ fn a_virtual_copy_between_look_alikes_does_not_part_them() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// A copy whose photo is not culled stands for the photo: it is compared with the photos beside it, though the copy
+/// of another photo lies between them.
+#[test]
+fn a_copy_of_a_photo_not_culled_still_joins_its_look_alikes() {
+    let (dir, other) = (burst_files("orphan", 0), burst_files("orphan-between", 1));
+    let mut s = Session::new().with_fs();
+    let paths = [dir.join("s0_1_sharp.png"), dir.join("s0_2_soft.png"), other.join("s1_1_sharp.png")];
+    let mut ids = Vec::new();
+    for (path, time) in paths.iter().zip(["08:00:00", "10:00:02", "09:00:00"]) {
+        s.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
+        let id = s.catalog.photos().map(|p| p.id).find(|id| !ids.contains(id)).unwrap();
+        s.commit("t", Op::SetCaptured { id, captured: Some(format!("2026-05-01T{time}")) }).unwrap();
+        ids.push(id);
+    }
+    let mut copies = Vec::new();
+    for (of, time) in [(ids[0], "10:00:00"), (ids[2], "10:00:01")] {
+        let made = s.execute("photo.virtualCopy", &json!({"ids": [of.0]})).unwrap();
+        let copy = PhotoId(made["ids"][0].as_u64().unwrap());
+        s.commit("t", Op::SetCaptured { id: copy, captured: Some(format!("2026-05-01T{time}")) }).unwrap();
+        copies.push(copy);
+    }
+    // the first photo is not culled: its copy is the look-alike of the second, with the other photo's copy between
+    let r = s.execute("photo.analyze", &json!({"ids": [ids[1].0, ids[2].0, copies[0].0, copies[1].0]})).unwrap();
+    assert_eq!(r["groups"], 1, "{r}");
+    assert!(an(&s, copies[0]).group.is_some() && an(&s, copies[0]).group == an(&s, ids[1]).group, "{r}");
+    assert_eq!((an(&s, ids[2]).group, an(&s, copies[1]).group), (None, None), "{r}");
+    for dir in [dir, other] {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

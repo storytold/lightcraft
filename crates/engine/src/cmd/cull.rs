@@ -27,13 +27,37 @@ type Row = (PhotoId, Option<i64>, f32, f32, [f32; 64]);
 /// The burst of each of `rows` (in capture order): neighbours among `auto` that look alike and are at most `gap`
 /// seconds apart, numbered from `next`. A photo and its virtual copies are one `shot`, which is in one burst: they are
 /// no look-alikes of each other, bursts that share a shot are one, and a copy (whose capture time can be edited) never
-/// parts two photos that would be neighbours without it.
+/// parts two photos that would be neighbours without it (a copy whose photo is not in `auto` stands for it instead).
 fn group_bursts(rows: &[Row], auto: &[usize], shot: impl Fn(usize) -> PhotoId, mut next: u32, gap: f64, same: f32) -> Vec<Option<u32>> {
     let alike = |a: &Row, b: &Row| {
         matches!((a.1, b.1), (Some(x), Some(y)) if (y.saturating_sub(x)).unsigned_abs() as f64 <= gap)
             && lightcraft_pipeline::cull::similarity(&a.4, &b.4) >= same
     };
     let photos: Vec<usize> = auto.iter().copied().filter(|i| rows[*i].0 == shot(*i)).collect();
+    // A copy of a photo that is not among `auto` stands for it: it is compared with the photo on each side of it, as if
+    // it were one (without parting those two).
+    let present: std::collections::HashSet<PhotoId> = photos.iter().map(|i| rows[*i].0).collect();
+    let mut standing: Vec<(usize, usize)> = Vec::new();
+    let mut before: Option<usize> = None;
+    for i in auto {
+        if rows[*i].0 == shot(*i) {
+            before = Some(*i);
+        } else if !present.contains(&shot(*i))
+            && let Some(b) = before
+        {
+            standing.push((b, *i));
+        }
+    }
+    let mut after: Option<usize> = None;
+    for i in auto.iter().rev() {
+        if rows[*i].0 == shot(*i) {
+            after = Some(*i);
+        } else if !present.contains(&shot(*i))
+            && let Some(a) = after
+        {
+            standing.push((*i, a));
+        }
+    }
     // each shot in a burst, and another shot of it that leads to the one standing for the burst (which leads to itself)
     let mut leads: std::collections::HashMap<PhotoId, PhotoId> = Default::default();
     // (the way there is halved each time, so a long burst takes no longer per shot)
@@ -45,9 +69,10 @@ fn group_bursts(rows: &[Row], auto: &[usize], shot: impl Fn(usize) -> PhotoId, m
         }
         shot
     };
-    for w in photos.windows(2).chain(auto.windows(2)) {
-        let (a, b) = (shot(w[0]), shot(w[1]));
-        if a != b && alike(&rows[w[0]], &rows[w[1]]) {
+    let pairs = photos.windows(2).chain(auto.windows(2)).map(|w| (w[0], w[1])).chain(standing);
+    for (i, j) in pairs {
+        let (a, b) = (shot(i), shot(j));
+        if a != b && alike(&rows[i], &rows[j]) {
             let (a, b) = (end(&mut leads, a), end(&mut leads, b));
             leads.insert(a, a);
             leads.insert(b, a);
