@@ -1062,8 +1062,9 @@ impl Session {
     }
 
     /// Reject a command that names an `interaction` serial when that interaction is not the live
-    /// one. Calls that omit `interaction` (or pass `null`) keep the legacy behaviour.
-    fn check_interaction_param(&self, cmd: &str, params: &Value) -> Result<()> {
+    /// one. Calls that omit `interaction` (or pass `null`) keep the legacy behaviour. [`Session::execute`] checks it; a
+    /// frontend that carries a command out itself, on a worker thread, asks first.
+    pub fn check_interaction_param(&self, cmd: &str, params: &Value) -> Result<()> {
         let Some(v) = params.get("interaction").filter(|v| !v.is_null()) else {
             return Ok(());
         };

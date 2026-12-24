@@ -365,6 +365,7 @@ fn start_run(app: &mut LightcraftApp, name: &str, changes: FolderChanges, choice
         stopping: false,
         not_saved: Vec::new(),
         guard,
+        kept_own_profile: 0,
         reply: None,
     });
     Ok(())
@@ -374,7 +375,11 @@ fn start_run(app: &mut LightcraftApp, name: &str, changes: FolderChanges, choice
 /// synchronize brings in is read, on worker threads, while the window goes on (issue #6688). `reply` gets the
 /// command's answer when it is done.
 pub(crate) fn ask(app: &mut LightcraftApp, id: &'static str, p: &Value, reply: Sender<Value>) -> Outcome {
-    let started = if id == "folder.synchronize" { ask_synchronize(app, id, p, reply) } else { ask_scan(app, id, p, reply) };
+    let started = match app.session.check_interaction_param(id, p) {
+        Err(e) => Err(e.to_string()),
+        Ok(()) if id == "folder.synchronize" => ask_synchronize(app, id, p, reply),
+        Ok(()) => ask_scan(app, id, p, reply),
+    };
     match started {
         Ok(()) => Outcome::Later,
         Err(e) => Outcome::Done(failure(e)),
@@ -385,6 +390,10 @@ fn ask_scan(app: &mut LightcraftApp, id: &'static str, p: &Value, reply: Sender<
     let (input, mode) = commands::plan_scan(&mut app.session, p).map_err(|e| e.to_string())?;
     scan_for(app, input, mode, move |app, scanned| {
         let kept = scanned.map_err(|e| format!("{id}: {e}")).and_then(|c| commands::keep(&mut app.session, c).map_err(|e| e.to_string()));
+        if kept.is_ok() {
+            // (it took the place of the dialog's: closing the dialog must not drop it)
+            app.sync_owns_changes = false;
+        }
         // (a caller that gave up has no one to send to; the scan is kept for its next request)
         let _ = reply.send(kept.map_or_else(failure, success));
     })
@@ -405,10 +414,12 @@ fn ask_synchronize(app: &mut LightcraftApp, id: &'static str, p: &Value, reply: 
     scan_for(app, input, mode, move |app, scanned| {
         let started = scanned.and_then(|changes| changes.there().map_err(|e| e.to_string())).and_then(|changes| {
             let path = changes.path.clone();
-            // (kept, so that a request refused here finds it when it is made again)
-            app.session.folder_changes = Some(changes);
             can_run(app)?;
-            let changes = app.session.take_folder_changes(&path).ok_or_else(|| format!("{path} changed while it was scanned: try again"))?;
+            // still current? (nobody was shown this scan: the last one someone was shown stays)
+            let shown = app.session.folder_changes.replace(changes);
+            let changes = app.session.take_folder_changes(&path);
+            app.session.folder_changes = shown;
+            let changes = changes.ok_or_else(|| format!("{path} changed while it was scanned: try again"))?;
             start_run(app, &path, changes, choice)
         });
         match started {
@@ -421,7 +432,7 @@ fn ask_synchronize(app: &mut LightcraftApp, id: &'static str, p: &Value, reply: 
 }
 
 /// The run just started answers `reply` when it is over.
-fn answer_when_done(app: &mut LightcraftApp, reply: Sender<Value>) {
+pub(crate) fn answer_when_done(app: &mut LightcraftApp, reply: Sender<Value>) {
     if let Some(run) = app.sync_run.as_mut() {
         run.reply = Some(reply);
     }
@@ -472,6 +483,8 @@ pub struct SyncRun {
     stopping: bool,
     /// Its row in the activity stack (its ✕ is Cancel).
     guard: TaskGuard,
+    /// How many photos kept their own profile where a sidecar names one made for another camera.
+    kept_own_profile: usize,
     /// The control channel's request it answers at the end, in place of the toast.
     reply: Option<Sender<Value>>,
 }
@@ -513,6 +526,7 @@ pub(crate) fn stall_run(app: &mut LightcraftApp, name: &str) -> Box<dyn std::any
         stopping: false,
         not_saved: Vec::new(),
         guard,
+        kept_own_profile: 0,
         reply: None,
     });
     Box::new(tx)
@@ -540,16 +554,21 @@ pub(crate) fn ending_run(app: &mut LightcraftApp, name: &str, (done, total): (us
         stopping: false,
         not_saved: Vec::new(),
         guard,
+        kept_own_profile: 0,
         reply: None,
     });
     tx
 }
 
 /// What the control channel's request is told of a run that is over: `r`, as an error unless all of it was done.
-fn run_answer(r: &SyncReport, crashed: bool, stopped: bool, not_saved: &[String]) -> Value {
-    let done = commands::answer(r);
+fn run_answer(r: &SyncReport, kept_own_profile: usize, crashed: bool, stopped: bool, not_saved: &[String]) -> Value {
+    let mut done = commands::answer(r);
+    if kept_own_profile > 0 {
+        done["keptOwnProfile"] = json!(kept_own_profile);
+    }
     let why = match not_saved.first() {
         _ if crashed => "stopped by an error (see the log)".to_string(),
+        _ if r.library_changed => "another library was opened before the end".to_string(),
         _ if stopped => "stopped".to_string(),
         Some(e) => format!("not saved: {e}"),
         None => return success(done),
@@ -576,18 +595,20 @@ pub fn poll_run(app: &mut LightcraftApp, ctx: &egui::Context) {
         }
     };
     let Some(mut commit) = run.commit.take() else { return };
-    let mut not_saved = Vec::new();
+    let (mut not_saved, mut kept) = (Vec::new(), 0);
     for step in steps {
         // (a step that went in but couldn't be saved — a full disk — is said at the end)
-        if let Err(e) = app.session.execute_fn("folder.synchronize", |s| {
+        match app.session.execute_fn("folder.synchronize", |s| {
             commit.apply(s, step);
             Ok(Value::Null)
         }) {
-            not_saved.push(e.to_string());
+            Ok(v) => kept += crate::app::kept_own_profile_count(&v),
+            Err(e) => not_saved.push(e.to_string()),
         }
     }
     let Some(run) = app.sync_run.as_mut() else { return };
     run.not_saved.extend(not_saved);
+    run.kept_own_profile += kept;
     if !finished {
         run.commit = Some(commit);
         return;
@@ -598,7 +619,7 @@ pub fn poll_run(app: &mut LightcraftApp, ctx: &egui::Context) {
     let undone = counts.0 < counts.1;
     let (name, stopped, crashed, mut not_saved) =
         (run.name.clone(), run.stopping && undone, run.crashed.load(Ordering::Relaxed), std::mem::take(&mut run.not_saved));
-    let reply = run.reply.take();
+    let (reply, kept) = (run.reply.take(), run.kept_own_profile);
     app.sync_run = None;
     let mut report = None;
     if let Err(e) = app.session.execute_fn("folder.synchronize", |s| {
@@ -615,7 +636,7 @@ pub fn poll_run(app: &mut LightcraftApp, ctx: &egui::Context) {
         log::warn!("synchronize {name}: not saved: {e}");
     }
     if let Some(reply) = reply {
-        let _ = reply.send(run_answer(&r, crashed, stopped, &not_saved));
+        let _ = reply.send(run_answer(&r, kept, crashed, stopped, &not_saved));
         return;
     }
     let mut parts: Vec<String> =

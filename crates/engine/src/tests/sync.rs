@@ -982,7 +982,38 @@ fn steps_for_a_library_that_was_closed_meanwhile_are_not_applied() {
     assert_eq!(holdings(&s), before, "nothing landed in the other library");
     assert_eq!(s.undo.len(), undo);
     assert_eq!((r.imported, r.removed), (0, 0), "{r:?}");
-    assert!(!r.failed.is_empty(), "and the report says why: {r:?}");
+    assert!(!r.failed.is_empty() && r.library_changed, "and the report says why: {r:?}");
+}
+
+/// The work runs apart from its commits, so a photo can be relinked to another file in between: what the work found out
+/// about the file the photo had then is not done to the one it has now.
+#[test]
+fn a_photo_relinked_while_its_folder_is_synchronized_is_left_as_it_is() {
+    let dir = Scratch::new("relinked-mid");
+    let mut s = library(&dir);
+    write_png(&dir.path("trip/c.png"), 3);
+    s.execute("library.import", &json!({"paths": [dir.path("trip/c.png")]})).unwrap();
+    // a has metadata to read, b is gone, c was moved
+    write_sidecar(&dir.path("trip/a.png"), 5, Duration::ZERO);
+    std::fs::remove_file(dir.path("trip/day1/b.png")).unwrap();
+    std::fs::rename(dir.path("trip/c.png"), dir.path("trip/day1/moved.png")).unwrap();
+    let choice = crate::sync::SyncChoice { import_new: true, relink_moved: true, remove_missing: true, read_metadata: true };
+    let (steps, mut commit) = readied(&mut s, &dir, choice);
+    assert_eq!(steps.len(), 3, "a move, a removal and a sidecar");
+    for (name, seed) in [("a.png", 1), ("b.png", 2), ("c.png", 3)] {
+        let id = s.catalog.photos().find(|p| p.file_name == name).unwrap().id;
+        let to = dir.path(&format!("elsewhere/{name}"));
+        write_png(&to, seed);
+        s.execute("photo.relink", &json!({"id": id.0, "path": to})).unwrap();
+    }
+    let files = |s: &Session| s.catalog.photos().map(|p| (p.library_file().map(str::to_string), p.rating)).collect::<Vec<_>>();
+    let before = files(&s);
+    for step in steps {
+        commit.apply(&mut s, step);
+    }
+    let r = commit.finish(&mut s);
+    assert_eq!(files(&s), before, "each photo keeps the file and the rating it has now: {r:?}");
+    assert_eq!((r.relinked, r.removed, r.read, r.failed.len()), (0, 0, 0, 3), "and the report names all three: {r:?}");
 }
 
 #[test]

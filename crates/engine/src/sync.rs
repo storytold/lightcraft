@@ -204,6 +204,8 @@ pub struct SyncReport {
     pub read: usize,
     /// (path or photo, why) for what couldn't be done.
     pub failed: Vec<(String, String)>,
+    /// Another library was opened before the end: what was left of the work was dropped.
+    pub library_changed: bool,
 }
 
 fn invalid(msg: impl Into<String>) -> EngineError {
@@ -795,10 +797,10 @@ pub struct SyncCommit {
 pub enum SyncStep {
     /// A batch of new files, readied for the catalog.
     Import(crate::import::Prepared),
-    /// Moved photos whose file is still at its new place (photo, new path).
-    Relink(Vec<(PhotoId, String)>),
+    /// Moved photos whose file is still at its new place.
+    Relink(Vec<FolderMoved>),
     /// Missing photos whose file is still gone.
-    Remove(Vec<PhotoId>),
+    Remove(Vec<FolderPhoto>),
     /// Sidecars read (photo, its file, what the sidecar says or why it couldn't be read).
     Sidecars(Vec<(PhotoId, String, std::result::Result<crate::sidecar::SidecarData, String>)>),
 }
@@ -891,8 +893,7 @@ impl SyncWork {
         }
         // still where the scan found it, and still gone from where the photo says
         let checked = moved.len();
-        let relink: Vec<(PhotoId, String)> =
-            moved.into_iter().filter(|m| Path::new(&m.to).is_file() && !Path::new(&m.from).exists()).map(|m| (PhotoId(m.id), m.to)).collect();
+        let relink: Vec<FolderMoved> = moved.into_iter().filter(|m| Path::new(&m.to).is_file() && !Path::new(&m.from).exists()).collect();
         step(checked);
         if !relink.is_empty() && !send(SyncStep::Relink(relink)) {
             return;
@@ -900,8 +901,9 @@ impl SyncWork {
         if cancel.load(Relaxed) {
             return;
         }
-        let gone: Vec<PhotoId> = missing.iter().filter(|m| !Path::new(&m.path).exists()).map(|m| PhotoId(m.id)).collect();
-        step(missing.len());
+        let checked = missing.len();
+        let gone: Vec<FolderPhoto> = missing.into_iter().filter(|m| !Path::new(&m.path).exists()).collect();
+        step(checked);
         if !gone.is_empty() && !send(SyncStep::Remove(gone)) {
             return;
         }
@@ -932,12 +934,23 @@ fn read_sidecar(path: &str, naming: SidecarLookup, target: crate::crs::Target) -
         .map_err(|e| format!("{}: {e}", file.display()))
 }
 
+/// Whether photo `id` is still the library's photo of file `path`, which the work read (or found gone). Anything can
+/// happen to it while the work runs: a photo relinked or removed meanwhile is left as it is, and `failed` says so.
+fn still_of(s: &Session, id: PhotoId, path: &str, failed: &mut Vec<(String, String)>) -> bool {
+    let same = s.catalog.photo(id).and_then(|p| p.library_file()) == Some(path);
+    if !same {
+        failed.push((path.to_string(), "the photo was relinked or removed while the folder was synchronized: left as it is".into()));
+    }
+    same
+}
+
 impl SyncCommit {
     /// Put a step into the catalog (no file is touched). A part that fails is reported in the
     /// end, and the rest is still done.
     pub fn apply(&mut self, s: &mut Session, step: SyncStep) {
         if !Arc::ptr_eq(&self.library, &s.library_identity) {
             self.report.failed.push((String::new(), "another library was opened: the rest of the synchronize was dropped".into()));
+            self.report.library_changed = true;
             return;
         }
         let commits = s.commits();
@@ -962,8 +975,11 @@ impl SyncCommit {
                 Err(e) => report.failed.push((String::new(), e.to_string())),
             },
             SyncStep::Relink(moved) => {
-                let ops: Vec<Op> =
-                    moved.iter().filter(|(id, _)| s.catalog.photo(*id).is_some()).map(|(id, to)| crate::cmd::missing::relink_op(*id, to)).collect();
+                let ops: Vec<Op> = moved
+                    .iter()
+                    .filter(|m| still_of(s, PhotoId(m.id), &m.from, &mut report.failed))
+                    .map(|m| crate::cmd::missing::relink_op(PhotoId(m.id), &m.to))
+                    .collect();
                 let n = ops.len();
                 if n > 0 {
                     match s.commit("Relink Moved Photos", Op::Batch { ops }) {
@@ -973,7 +989,13 @@ impl SyncCommit {
                 }
             }
             SyncStep::Remove(gone) => {
-                let ids: Vec<PhotoId> = gone.into_iter().filter(|id| s.catalog.photo(*id).is_some_and(|p| p.in_library())).collect();
+                // (one removed meanwhile is where it was going)
+                let ids: Vec<PhotoId> = gone
+                    .iter()
+                    .filter(|m| s.catalog.photo(PhotoId(m.id)).is_some_and(|p| p.in_library()))
+                    .filter(|m| still_of(s, PhotoId(m.id), &m.path, &mut report.failed))
+                    .map(|m| PhotoId(m.id))
+                    .collect();
                 let mut ops: Vec<Op> = ids.iter().map(|id| Op::SetDeleted { id: *id, deleted: true }).collect();
                 let n = ops.len();
                 if n > 0 {
@@ -990,6 +1012,9 @@ impl SyncCommit {
                 let before = s.take_kept_own_profile();
                 let mut ops = Vec::new();
                 for (id, path, sc) in read {
+                    if !still_of(s, id, &path, &mut report.failed) {
+                        continue;
+                    }
                     match sc.map_err(EngineError::Other).and_then(|sc| s.sidecar_op(id, sc)) {
                         Ok(op) => ops.push(op),
                         Err(e) => report.failed.push((path, e.to_string())),
