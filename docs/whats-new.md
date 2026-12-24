@@ -63,6 +63,10 @@
   an HDR edit, though Auto Sync already switched it off. Presets are unchanged: one made from a photo without HDR
   leaves HDR as it is.
 
+### Settings say when a face model stopped using the GPU
+- When a face model gave up the GPU while it ran, for example because the GPU ran out of memory, it went on with the
+  CPU, but **Settings** and `faces.gpu` still named the GPU. They now show the CPU and why.
+
 ### Long-named slideshow templates import a second time
 - Importing a slideshow template with a long name (about 60 characters or more), when a template of that name is
   already there, now adds it as a copy ending in " (2)", " (3)"… like any other. Before, the import was refused
