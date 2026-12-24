@@ -21,6 +21,8 @@
 
 use std::sync::atomic::AtomicBool;
 
+use chrono::{DateTime, NaiveDate};
+
 #[cfg(target_os = "macos")]
 mod ica;
 mod layout;
@@ -175,9 +177,12 @@ pub fn ole_date_to_iso(days: f64) -> Option<String> {
         return None;
     }
     let secs = (days * 86_400.0).round() as i64;
-    let (day, sec) = (secs.div_euclid(86_400) - 25_569, secs.rem_euclid(86_400));
-    let (y, m, d) = civil_from_days(day);
-    Some(format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}", sec / 3600, sec / 60 % 60, sec % 60))
+    iso(secs - 25_569 * 86_400)
+}
+
+/// Seconds since 1970-01-01 as `YYYY-MM-DDTHH:MM:SS`, on whatever clock they count.
+fn iso(secs: i64) -> Option<String> {
+    Some(DateTime::from_timestamp(secs, 0)?.format("%Y-%m-%dT%H:%M:%S").to_string())
 }
 
 /// Seconds since 1970-01-01 on a local clock as `YYYY-MM-DDTHH:MM:SS`. `None` before 1970 or
@@ -188,9 +193,7 @@ pub(crate) fn unix_to_iso(secs: i64) -> Option<String> {
     if !(0..84_371 * 86_400).contains(&secs) {
         return None;
     }
-    let (y, m, d) = civil_from_days(secs.div_euclid(86_400));
-    let sec = secs.rem_euclid(86_400);
-    Some(format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}", sec / 3600, sec / 60 % 60, sec % 60))
+    iso(secs)
 }
 
 /// A local `YYYY-MM-DDTHH:MM:SS` timestamp (anything after the seconds, such as a fraction or a zone,
@@ -211,35 +214,11 @@ pub fn local_seconds(iso: &str) -> Option<i64> {
     }
     let (y, m, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
     let (h, mi, s) = (num(11..13)?, num(14..16)?, num(17..19)?);
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || h > 23 || mi > 59 || s > 60 {
+    if h > 23 || mi > 59 || s > 60 {
         return None;
     }
-    Some(days_from_civil(y, m as u32, d as u32) * 86_400 + h * 3600 + mi * 60 + s)
-}
-
-/// (year, month, day) to days since 1970-01-01 (Howard Hinnant's `days_from_civil`).
-fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400);
-    let mp = i64::from((m + 9) % 12);
-    let doy = (153 * mp + 2) / 5 + i64::from(d) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
-/// Days since 1970-01-01 to (year, month, day) in the proleptic Gregorian calendar (Howard
-/// Hinnant's `civil_from_days`).
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (yoe + era * 400 + i64::from(m <= 2), m, d)
+    let date = NaiveDate::from_ymd_opt(i32::try_from(y).ok()?, u32::try_from(m).ok()?, u32::try_from(d).ok()?)?;
+    Some(date.and_hms_opt(0, 0, 0)?.and_utc().timestamp() + h * 3600 + mi * 60 + s)
 }
 
 #[cfg(test)]
@@ -265,14 +244,6 @@ mod tests {
     }
 
     #[test]
-    fn civil_dates_round_trip_known_days() {
-        assert_eq!(civil_from_days(0), (1970, 1, 1));
-        assert_eq!(civil_from_days(-1), (1969, 12, 31));
-        assert_eq!(civil_from_days(11_016), (2000, 2, 29));
-        assert_eq!(civil_from_days(20_735), (2026, 10, 9));
-    }
-
-    #[test]
     fn local_timestamps_parse_to_comparable_seconds() {
         let a = local_seconds("2026-10-11T09:17:08").unwrap();
         assert_eq!(local_seconds("2026-10-11T09:17:10"), Some(a + 2));
@@ -283,7 +254,7 @@ mod tests {
         assert_eq!(local_seconds("2024-03-01T00:00:00").unwrap() - local_seconds("2024-02-28T00:00:00").unwrap(), 2 * 86_400);
         // round trip with the OLE date conversion
         let iso = ole_date_to_iso(46306.0 + 33428.0 / 86400.0).unwrap();
-        assert_eq!(local_seconds(&iso), Some(days_from_civil(2026, 10, 11) * 86_400 + 33428));
+        assert_eq!(local_seconds(&iso), Some(20_737 * 86_400 + 33428));
     }
 
     #[test]
@@ -293,6 +264,7 @@ mod tests {
             "2026",
             "2026-10-11",
             "2026-13-01T00:00:00",
+            "2026-02-30T00:00:00",
             "2026-10-11T24:00:00",
             "2026-10-11T09:61:00",
             "x026-10-11T09:17:08",
