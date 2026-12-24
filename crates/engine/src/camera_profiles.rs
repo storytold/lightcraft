@@ -496,6 +496,33 @@ mod tests {
         assert_eq!(source, kept_under, "both by the same profiles");
     }
 
+    /// Through the loads themselves: a new profile is saved while each of the first two reads the file.
+    fn a_profile_saved_during_a_read_is_not_mixed_in(
+        session: &mut crate::Session,
+        raw: lightcraft_catalog::PhotoId,
+        profile: CameraProfile,
+        directory: PathBuf,
+    ) {
+        let level = crate::media::SourceLevel::Preview;
+        let (reads, newest) = (std::sync::atomic::AtomicUsize::new(0), profile);
+        session.media.file_loader = Some(std::sync::Arc::new(move |_, _, _| {
+            let read = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if read < 2 {
+                let mut newer = newest.clone();
+                newer.samples += 1 + usize::from(read == 1);
+                save(&newer, &directory).map_err(|e| e.to_string())?;
+            }
+            let info = lightcraft_pipeline::SourceInfo { raw: true, ..Default::default() };
+            Ok((lightcraft_raster::Rgb32f::new(8, 8), info))
+        }));
+        assert!(session.source_now(raw, level).is_ok());
+        assert!(session.media.get(raw, level).is_none(), "decoded with the profile before");
+        assert!(session.sources_with(&[(raw, None)], level).iter().all(|(_, r)| r.is_ok()));
+        assert!(session.media.get(raw, level).is_none(), "so are several photos read at once");
+        assert!(session.source_now(raw, level).is_ok());
+        assert!(session.media.get(raw, level).is_some(), "no profile changed during this one");
+    }
+
     #[test]
     fn public_cache_key_includes_the_configured_lens_database() {
         const CHILD: &str = "LIGHTCRAFT_TEST_CAMERA_CACHE_KEY_CHILD";
@@ -595,25 +622,7 @@ mod tests {
         assert_ne!(cache_key_for(Some(&directory)), profile_key, "the saved profile changes the camera profile fingerprint");
         assert_eq!(get(&profile.model).as_deref(), Some(&replacement), "a saved profile replaces the loaded one");
         assert_ne!(cache_key(), first, "a saved profile changes the camera render key");
-
-        // The same through the loads: a new profile is saved while each of the first two reads the file.
-        let (reads, newest) = (std::sync::atomic::AtomicUsize::new(0), replacement);
-        session.media.file_loader = Some(std::sync::Arc::new(move |_, _, _| {
-            let read = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if read < 2 {
-                let mut newer = newest.clone();
-                newer.samples += 1 + usize::from(read == 1);
-                save(&newer, &directory).map_err(|e| e.to_string())?;
-            }
-            let info = lightcraft_pipeline::SourceInfo { raw: true, ..Default::default() };
-            Ok((lightcraft_raster::Rgb32f::new(8, 8), info))
-        }));
-        assert!(session.source_now(raw, level).is_ok());
-        assert!(session.media.get(raw, level).is_none(), "decoded with the profile before");
-        assert!(session.sources_with(&[(raw, None)], level).iter().all(|(_, r)| r.is_ok()));
-        assert!(session.media.get(raw, level).is_none(), "so are several photos read at once");
-        assert!(session.source_now(raw, level).is_ok());
-        assert!(session.media.get(raw, level).is_some(), "no profile changed during this one");
+        a_profile_saved_during_a_read_is_not_mixed_in(&mut session, raw, replacement, directory);
     }
 
     #[test]
