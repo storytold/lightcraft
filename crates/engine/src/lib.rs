@@ -862,6 +862,8 @@ pub struct Session {
     pub slideshow_export: Option<std::sync::Arc<slideshow_export::ExportRun>>,
     /// The last (or running) Build Previews.
     pub preview_build: Option<std::sync::Arc<cmd::previews::PreviewBuild>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    smart_whites: cmd::previews::SmartWhites,
     /// Preparing photos in the background: settings (app-wide and this library's) and the build
     /// it runs ([`prep`]).
     pub prep: prep::PrepState,
@@ -1047,6 +1049,8 @@ impl Session {
             detector_region_edits: Default::default(),
             activity: Default::default(),
             preview_build: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            smart_whites: Default::default(),
             prep: Default::default(),
             loupe_edge: 0,
             unreported_builds: Vec::new(),
@@ -1172,6 +1176,8 @@ impl Session {
         if self.depth > 0 || self.starting_waiting {
             return;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.apply_smart_whites();
         self.starting_waiting = true;
         // (bounded: each turn takes one task out of a line that is at most this long)
         for _ in 0..activity::MAX_WAITING {

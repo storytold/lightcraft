@@ -663,7 +663,7 @@ fn read_batches<T: Send>(
                 }
                 let source = read.load()?;
                 let made = each(first + i, &source.image);
-                Ok((made, source.info.clone().filter(|_| read.learns)))
+                Ok((made, source.original_info().filter(|_| read.learns).cloned()))
             })
             .collect();
         if stopped() {

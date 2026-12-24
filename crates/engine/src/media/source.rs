@@ -230,6 +230,11 @@ impl DecodedSource {
         }
     }
 
+    /// Facts learned from the original file. A Smart Preview's stored facts interpret its pixels only.
+    pub(crate) fn original_info(&self) -> Option<&SourceInfo> {
+        self.info.as_ref().filter(|_| !self.from_proxy)
+    }
+
     /// Whether this source can stand for one decoded with the chosen profile `lens` ([`RawDecode::lens`]): a raw decode
     /// must match it; anything without a camera look fitted from the file (a rendered file, a smart preview, a demo
     /// scene) has nothing the profile would change.

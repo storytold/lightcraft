@@ -1180,6 +1180,11 @@ impl Session {
                 .or_else(|| old.settings_warnings[old.warnings_reported..].iter().find(|w| w.kind == LibraryWarningKind::SettingsNotSaved))
                 .cloned()
         });
+        // A finishing Smart Preview worker still holds the previous library's queue.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.smart_whites = Default::default();
+        }
         self.media.smart_dir = on_disk.then(|| crate::smart::dir(&dir));
         // Photo ids belong to one library; denoise work must not carry into the next.
         self.denoise.library_changed();
