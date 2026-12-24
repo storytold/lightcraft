@@ -49,14 +49,22 @@ does not know. `default_tone::camera_ev` holds the offsets:
 | Panasonic Lumix DC-S5 (RW2) | −0.04 | 6 photos from 6 days; with the offset 0.10 darker than Lightroom on average (0.44 lighter without) |
 | Panasonic Lumix DC-S5 II (DC-S5M2, RW2) | −0.03 | 6 photos from 6 days; 0.02 darker (0.32 lighter without) |
 | Panasonic Lumix DC-S5 IIX (DC-S5M2X, RW2) | −0.05 | 6 photos from 6 days; 0.06 darker (0.56 lighter without) |
+| Sony α7CR (ILCE-7CR, ARW) | +0.35 | 17 photos from 6 days: fitted on 6, one per day (0.06 darker), and checked on the 11 others (0.13 lighter); over all 17, 0.06 lighter (4.29 darker without) |
 
 Lightness differences are OkLab × 100, the mean over the central three quarters of each frame, unedited, against
 Camera Raw's render through the same camera's Adobe Standard profile. Adding a camera takes about 5 photos: render
 them unedited through Camera Raw and LightCraft, and pick the offset that leaves the mean lightness difference at 0
 (about 11.8 per stop).
 
-Other cameras get 0. Without the offset the S9 renders 1.1 lighter in lightness than Lightroom (OkLab × 100), so a
-camera not measured can be off by about that much.
+The α7CR was compared with Lightroom Classic 16.1 (process version 15.4) on one body with one 28-75 mm F2.8 lens, at
+ISO 100 to 6400. Lens corrections, sharpening and noise reduction were off in both programs.
+
+Other cameras get 0. Without the offset the S9 renders 1.1 lighter in lightness than Lightroom (OkLab × 100) and the
+α7CR 4.3 darker, so a camera not measured can be off by about that much, either way.
+
+An offset is a fact about the camera, read when the file is loaded, as a bundled camera profile is. Adding one
+therefore changes how that camera's photos render from V18 on without a new process: photos already edited through
+such a profile change by the offset. Raise `RENDER_CACHE_VERSION` with it, so stored previews are redrawn.
 
 ## How it was measured
 
@@ -90,8 +98,9 @@ With the measured grey steps instead of the fitted knots the series gives 0.69 a
 
 ## Limits
 
-- Four cameras' offsets are measured (the Lumix S9, S5, S5 II and S5 IIX). Other cameras render with the chart's
-  curve as it is, which on these four would be 0.3 to 1.2 lighter than Lightroom.
+- Five cameras' offsets are measured (the Lumix S9, S5, S5 II and S5 IIX, and the Sony α7CR). Other cameras render
+  with the chart's curve as it is, which would be 0.3 to 1.2 lighter than Lightroom on the four Lumix bodies and 4.3
+  darker on the α7CR.
 - The curve is fitted for Camera Raw's process version 2012 (`crs:ProcessVersion` 11.0), one chart, grey steps up to
   the DNG's white. Above white it rolls off as V5's camera curves do, not as measured.
 - Smart previews are built without the imported camera profile, so a photo whose original is offline renders
@@ -106,3 +115,4 @@ With the measured grey steps instead of the fitted knots the series gives 0.69 a
 | 2026-11-24 | minor | The base curve is 12 fitted knots instead of the measured grey steps |
 | 2026-12-03 | patch | Renumbered from V9 to V17, on top of V16: main retired 9 |
 | 2026-12-03 | patch | Renumbered from V17 to V18, on top of V17: main took 17 for Apple ProRAW (#4196) |
+| 2026-12-22 | patch | Exposure offset for the Sony α7CR (ILCE-7CR) |
