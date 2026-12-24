@@ -3570,7 +3570,7 @@ fn a_profile_reimported_with_other_content_refreshes_its_photos_thumbnails() {
     profiles.set("lut:thumb-refresh", look(20.0));
     profiles.set("lut:thumb-other", look(10.0));
     let mut r = Renderer::default();
-    r.follow_profiles(&profiles);
+    r.follow_profiles(&profiles, &HashMap::new());
     let remember = |r: &mut Renderer| {
         r.remember_thumb(&ph, 384, 77, false, 10);
         r.pending.insert(Slot::Thumb(PhotoId(1)), (77, 10));
@@ -3580,24 +3580,67 @@ fn a_profile_reimported_with_other_content_refreshes_its_photos_thumbnails() {
     // imported again unchanged (a new registration, the same content): still current
     let mut again = profiles.clone();
     again.set("lut:thumb-refresh", look(20.0));
-    r.follow_profiles(&again);
+    r.follow_profiles(&again, &HashMap::new());
     assert!(r.thumb_current(&ph, 384, 10), "an unchanged import keeps the thumbnail");
     // another profile's content changed: still current
     again.set("lut:thumb-other", look(-30.0));
-    r.follow_profiles(&again);
+    r.follow_profiles(&again, &HashMap::new());
     assert!(r.thumb_current(&ph, 384, 10), "another profile's change keeps it");
     // this photo's profile changed: asked for again
     again.set("lut:thumb-refresh", look(60.0));
-    r.follow_profiles(&again);
+    r.follow_profiles(&again, &HashMap::new());
     assert!(!r.thumb_current(&ph, 384, 10), "the photo's profile changed: its thumbnail is stale");
     // and once asked for again, it is current until the next change
     remember(&mut r);
-    r.follow_profiles(&again);
+    r.follow_profiles(&again, &HashMap::new());
     assert!(r.thumb_current(&ph, 384, 10));
     // deleted: stale too
     again.remove("lut:thumb-refresh");
-    r.follow_profiles(&again);
+    r.follow_profiles(&again, &HashMap::new());
     assert!(!r.thumb_current(&ph, 384, 10), "the photo's profile was deleted");
+}
+
+/// A camera profile whose file was missing when the library opened renders its photos without it; once its file is
+/// restored and imported again it is loaded, and the photos that use it render otherwise: their thumbnail records are
+/// stale. Loaded again from the same bytes, they stay; loaded from other bytes, they go too.
+#[test]
+fn a_camera_profile_loaded_since_refreshes_its_photos_thumbnails() {
+    use lightcraft_engine::media::{DcpProfile, LoadedCameraProfile};
+    let loaded = |fingerprint: u64| LoadedCameraProfile {
+        profile: Arc::new(DcpProfile { name: String::new(), camera_model: String::new(), color: Default::default() }),
+        fingerprint,
+    };
+    let mut catalog = Catalog::default();
+    let mut p = (*photo()).clone();
+    let mut d = lightcraft_develop::DevelopSettings::default();
+    d.profile.id = "dcp:thumb-restored".into();
+    p.develop = Arc::new(d);
+    catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let ph = catalog.photo(PhotoId(1)).unwrap().clone();
+    let profiles = lightcraft_pipeline::imported::ImportedProfiles::default();
+    let mut cameras = HashMap::new();
+    let mut r = Renderer::default();
+    r.follow_profiles(&profiles, &cameras);
+    let remember = |r: &mut Renderer| {
+        r.remember_thumb(&ph, 384, 77, false, 10);
+        r.pending.insert(Slot::Thumb(PhotoId(1)), (77, 10));
+    };
+    remember(&mut r);
+    // another camera profile loaded: still current
+    cameras.insert("dcp:thumb-other".to_string(), loaded(3));
+    r.follow_profiles(&profiles, &cameras);
+    assert!(r.thumb_current(&ph, 384, 10), "another camera profile's change keeps it");
+    // the photo's camera profile loaded (its file restored): asked for again
+    cameras.insert("dcp:thumb-restored".to_string(), loaded(5));
+    r.follow_profiles(&profiles, &cameras);
+    assert!(!r.thumb_current(&ph, 384, 10), "the photo's camera profile was loaded: its thumbnail is stale");
+    remember(&mut r);
+    cameras.insert("dcp:thumb-restored".to_string(), loaded(5));
+    r.follow_profiles(&profiles, &cameras);
+    assert!(r.thumb_current(&ph, 384, 10), "loaded again from the same bytes keeps the thumbnail");
+    cameras.insert("dcp:thumb-restored".to_string(), loaded(7));
+    r.follow_profiles(&profiles, &cameras);
+    assert!(!r.thumb_current(&ph, 384, 10), "loaded from other bytes: its thumbnail is stale");
 }
 
 /// A thumbnail that failed (a passing read error) under a profile's old content is asked for again once the profile is
@@ -3622,7 +3665,7 @@ fn a_profile_reimported_with_other_content_drops_its_photos_thumbnail_failures()
     let mut profiles = ImportedProfiles::default();
     profiles.set("lut:thumb-failed", look(20.0));
     let mut r = Renderer::default();
-    r.follow_profiles(&profiles);
+    r.follow_profiles(&profiles, &HashMap::new());
     r.remember_thumb(&ph, 256, 77, false, 10);
     r.note_thumb_failure(Slot::Thumb(PhotoId(1)), 77, "read error");
     r.failed.insert(Slot::Thumb(PhotoId(1)), (77, "read error".into(), r.catalog_rev, PhotoId(1)));
@@ -3631,10 +3674,10 @@ fn a_profile_reimported_with_other_content_drops_its_photos_thumbnail_failures()
     assert!(r.thumb_failed_as_is(&ph, 256));
     let mut again = profiles.clone();
     again.set("lut:thumb-failed", look(20.0));
-    r.follow_profiles(&again);
+    r.follow_profiles(&again, &HashMap::new());
     assert!(r.thumb_failed_as_is(&ph, 256), "an unchanged import keeps the failure");
     again.set("lut:thumb-failed", look(60.0));
-    r.follow_profiles(&again);
+    r.follow_profiles(&again, &HashMap::new());
     assert!(!r.thumb_failed_as_is(&ph, 256), "the photo's profile changed: its thumbnail is asked for again");
     assert!(!r.failed.contains_key(&Slot::Thumb(PhotoId(1))));
     assert!(!r.quick_asked(Slot::ThumbQuick(PhotoId(1))), "its stand-in can be asked for again");
@@ -3662,7 +3705,7 @@ fn a_profile_reimported_with_only_another_camera_refreshes_its_photos_thumbnails
     let mut profiles = ImportedProfiles::default();
     profiles.set("lut:thumb-recamera", made_for("Synthetic X2"));
     let mut r = Renderer::default();
-    r.follow_profiles(&profiles);
+    r.follow_profiles(&profiles, &HashMap::new());
     let remember = |r: &mut Renderer| {
         r.remember_thumb(&ph, 384, 77, false, 10);
         r.pending.insert(Slot::Thumb(PhotoId(1)), (77, 10));
@@ -3670,16 +3713,16 @@ fn a_profile_reimported_with_only_another_camera_refreshes_its_photos_thumbnails
     remember(&mut r);
     let mut again = profiles.clone();
     again.set("lut:thumb-recamera", made_for("Synthetic X2"));
-    r.follow_profiles(&again);
+    r.follow_profiles(&again, &HashMap::new());
     assert!(r.thumb_current(&ph, 384, 10), "an unchanged import keeps the thumbnail");
     // now made for this photo's camera: it renders with it from here on
     again.set("lut:thumb-recamera", made_for("Synthetic S1"));
-    r.follow_profiles(&again);
+    r.follow_profiles(&again, &HashMap::new());
     assert!(!r.thumb_current(&ph, 384, 10), "the profile now fits this photo: its thumbnail is stale");
     remember(&mut r);
     // and back to another camera: it renders without it again
     again.set("lut:thumb-recamera", made_for("Synthetic X2"));
-    r.follow_profiles(&again);
+    r.follow_profiles(&again, &HashMap::new());
     assert!(!r.thumb_current(&ph, 384, 10), "the profile no longer fits this photo");
 }
 
