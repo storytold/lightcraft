@@ -1797,6 +1797,28 @@ fn auto_sync_lock_keeps_a_carried_crop_that_already_has_its_shape() {
     }
 }
 
+/// A lock taken from a small photo's crop (`toggle` rounds it to hundredths of that photo's
+/// pixels) also leaves a larger photo's carried crop where it is.
+#[test]
+fn auto_sync_lock_keeps_a_carried_crop_on_a_photo_of_another_resolution() {
+    let mut s = demo();
+    let (_, big, _) = photos_by_shape(&mut s);
+    let small = lightcraft_catalog::PhotoId(s.catalog.photos().map(|p| p.id.0).max().unwrap() + 1);
+    let photo =
+        lightcraft_catalog::Photo::new(small, lightcraft_catalog::Source::File { path: "small.jpg".into() }, "small.jpg", "JPEG", 600, 400, "");
+    s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    s.execute("library.select", &json!({"ids": [small.0, big.0], "active": small.0})).unwrap();
+    s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    // 450 × 30.006 pixels here; the lock keeps 450 × 30.01
+    s.execute("crop.set", &json!({"rect": [0.1, 0.2, 0.85, 0.275015]})).unwrap();
+    let carried = s.develop_of(big).unwrap().crop.geometry;
+    s.execute("crop.aspect", &json!({"aspect": "toggle"})).unwrap();
+    let crop = s.develop_of(big).unwrap().crop;
+    assert!(crop.aspect.is_some());
+    assert_eq!(crop.aspect, active_dev(&s).crop.aspect);
+    assert_eq!(crop.geometry, carried);
+}
+
 #[test]
 fn auto_sync_toggle_centres_the_target_then_preserves_its_geometry_on_unlock() {
     let mut s = demo();

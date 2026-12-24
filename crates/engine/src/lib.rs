@@ -2659,9 +2659,10 @@ impl Session {
     /// before its crop is fitted) over to the other selected photos: only the settings that changed;
     /// never spot removal or red eye (they belong to one photo's pixels), nor the rendering process
     /// (Sync doesn't carry it either), nor history / snapshot restores. A changed crop geometry (the
-    /// rect and its angle go together, [`Session::auto_sync_delta`]) or aspect lock is refitted to
-    /// each photo's shape as Sync does ([`lightcraft_develop::Crop::refit`]); the flips, and a lock
-    /// the edit didn't change, stay each photo's own.
+    /// rect and its angle go together, [`Session::auto_sync_delta`]) is refitted to each photo's
+    /// shape as Sync does ([`lightcraft_develop::Crop::refit`]). A new lock alone is fitted to each
+    /// photo's crop at its own angle, unless the crop already has its shape; unlocking leaves the
+    /// crop as it is. The flips, and a lock the edit didn't change, stay each photo's own.
     /// Constrain Crop then fits each photo's own crop: the active photo's fitted crop is never
     /// copied over another's.
     ///
@@ -2707,11 +2708,18 @@ impl Session {
                     } else if let Some((aw, ah)) = fit.aspect {
                         // Only the lock travelled. A crop that already has its shape (locking a crop
                         // Auto Sync carried, as it is) stays where it is; any other is centred in the
-                        // target's own rotated frame.
+                        // target's own rotated frame. The shape is the active crop's own as well as the
+                        // lock's: `current` rounds the lock to hundredths of the active photo's pixels,
+                        // which a larger photo magnifies.
                         let ratio = aw as f64 / ah as f64;
                         let own = synced.crop.geometry.rect_px(to.0, to.1);
-                        let shaped = own.fit_aspect(ratio);
-                        if (own.width() - shaped.width()).abs() > 0.5 || (own.height() - shaped.height()).abs() > 0.5 {
+                        let locked_from = new.crop.geometry.rect_px(from.0, from.1).aspect();
+                        let fitted = own.fit_aspect(ratio);
+                        let shaped = !own.is_empty()
+                            && own.aspect().is_finite()
+                            && ((own.aspect() - locked_from).abs() <= 1e-9 * locked_from
+                                || ((own.width() - fitted.width()).abs() <= 0.5 && (own.height() - fitted.height()).abs() <= 0.5));
+                        if !shaped {
                             synced.crop.geometry = lightcraft_geom::crop_fit_angle(to.0, to.1, synced.crop.geometry.angle, Some(ratio));
                         }
                     }
