@@ -1,6 +1,6 @@
 //! Real SDK control input tests. They intentionally draw only the draft controls: no merge worker or I/O.
 use super::*;
-use crate::headless::HeadlessView;
+use crate::headless::{HeadlessView, typed_decimal};
 use egui::{Event, Key, Modifiers, PointerButton, Rect, Ui, vec2};
 
 struct Frames {
@@ -174,7 +174,7 @@ fn sdk155_merge_choices_use_roving_keyboard_and_write_only_their_parameter() {
 #[test]
 fn sdk155_merge_exact_integer_fields_clamp_snap_and_keep_bracket_auto_zero() {
     let mut h = Controls::new("merge.hdrPanorama");
-    h.edit("sliderField:merge.boundaryWarp", "37.4");
+    h.edit("sliderField:merge.boundaryWarp", &typed_decimal("37.4"));
     assert_eq!(h.opts.boundary_warp, 37.0);
     h.edit("sliderField:merge.boundaryWarp", "999");
     assert_eq!(h.opts.boundary_warp, 100.0);

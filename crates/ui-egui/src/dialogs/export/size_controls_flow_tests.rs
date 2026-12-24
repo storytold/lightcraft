@@ -1,6 +1,6 @@
 //! Actual installed Export Size input. No file IO, writers, export/preview workers or app logic loop.
 use crate::LightcraftApp;
-use crate::headless::HeadlessView;
+use crate::headless::{HeadlessView, typed_decimal};
 use crate::state::Dialog;
 use egui::{Event, Key, Modifiers, PointerButton, Rect};
 use lightcraft_engine::export::{ExportOptions, Resize, ResizeMode as R};
@@ -223,7 +223,7 @@ fn export_size_missing_mode_transitions_keep_defaults_precision_and_dimensions_h
     assert_eq!(r.params()["resize"], json!({"mode":"dimensions","value":1537.0,"height":919,"dontEnlarge":true}));
     r.choose(R::Megapixels);
     assert_eq!((r.size().1.value, r.size().1.height), (12.0, 919));
-    r.edit("sliderValue:export.sizeMp", "12.5");
+    r.edit("sliderValue:export.sizeMp", &typed_decimal("12.5"));
     assert_eq!(r.params()["resize"], json!({"mode":"megapixels","value":12.5,"height":919,"dontEnlarge":true}));
     r.choose(R::Percent);
     assert_eq!((r.size().1.value, r.size().1.height), (50.0, 919));

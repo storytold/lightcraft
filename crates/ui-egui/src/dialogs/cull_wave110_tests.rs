@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use crate::headless::Headless;
+use crate::headless::{Headless, typed_decimal};
 use crate::state::Dialog;
 use crate::{LightcraftApp, Services};
 
@@ -61,9 +61,9 @@ fn cull_controls_edit_the_real_draft_then_confirm_and_reopen() {
     click(&mut h, "check:cullPick");
     type_value(&mut h, "field:cullReject", "25");
     type_value(&mut h, "field:cullGap", "30 min");
-    type_value(&mut h, "field:cullSimilar", "0.9951");
+    type_value(&mut h, "field:cullSimilar", &typed_decimal("0.9951"));
     assert_eq!(draft(&h), (25.0, false, 1800.0, 0.995));
-    type_value(&mut h, "field:cullSimilar", "1.0");
+    type_value(&mut h, "field:cullSimilar", &typed_decimal("1.0"));
     assert_eq!(draft(&h), (25.0, false, 1800.0, 1.0));
     let r = h.request("ui.dialog.confirm", json!({}), T);
     assert_eq!(r["ok"], true, "{r}");
