@@ -37,6 +37,9 @@ jobs:
     # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
+      # Every push to main runs its CI at once: no commit is superseded, so each has a result
+      # (the nightly signer needs one for its exact commit).
+      main-ci-interval-minutes: 0
       # Same craft-fonts commit as release.yml.
       craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
       # The lint checks (fmt, clippy, heif, parity, layers, assets, roots, wasm) on their own leg, beside the tests.

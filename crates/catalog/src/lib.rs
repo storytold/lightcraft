@@ -401,6 +401,9 @@ impl Aspects {
     /// needs no more; what reads only keywords (the keyword tree and index) reads this one, and a title, a place
     /// or a face region set leaves it as it was.
     pub const KEYWORDS: Aspects = Aspects(1 << 10);
+    /// The camera, lens and film notes (the camera, lens, film stock, film camera and film lens fields of
+    /// [`Meta`]). An op that changes them says [`Aspects::META`] too, as for [`Aspects::KEYWORDS`].
+    pub const GEAR: Aspects = Aspects(1 << 11);
     /// Everything: the photo may count differently for any tally.
     pub const ALL: Aspects = Aspects(u16::MAX);
 
@@ -606,8 +609,8 @@ impl Catalog {
         self.albums.values()
     }
     /// The albums and folders directly inside `parent` (`None`: the top level), in the order the
-    /// sidebar lists them: folders first, then by their place if the user ordered them (those
-    /// without one after, by name), else by name.
+    /// sidebar lists them: by their place if the user ordered them, folders and albums mixed as
+    /// they were put; those without a place after, folders first, by name.
     pub fn album_children(&self, parent: Option<AlbumId>) -> Vec<&Album> {
         let mut kids: Vec<&Album> = self.albums.values().filter(|a| a.parent == parent).collect();
         kids.sort_by_cached_key(|a| album_order_key(a));
@@ -1076,8 +1079,15 @@ impl Catalog {
             Op::SetFlag { .. } => self.changes.now = Aspects::FLAG,
             Op::SetLabel { .. } => self.changes.now = Aspects::LABEL,
             Op::SetMeta { id, meta } => {
-                let same = self.photos.get(id).is_some_and(|p| p.meta.keywords == meta.keywords);
-                self.changes.now = if same { Aspects::META } else { Aspects::META.with(Aspects::KEYWORDS) }
+                let was = self.photos.get(id).map(|p| &p.meta);
+                let mut now = Aspects::META;
+                if was.is_none_or(|m| m.keywords != meta.keywords) {
+                    now = now.with(Aspects::KEYWORDS);
+                }
+                if was.is_none_or(|m| !m.same_gear(meta)) {
+                    now = now.with(Aspects::GEAR);
+                }
+                self.changes.now = now;
             }
             Op::SetCaptured { .. } => self.changes.now = Aspects::CAPTURED,
             Op::Relink { kind: Some(_), .. } => self.changes.now = Aspects::ALL,
@@ -1900,10 +1910,11 @@ impl AlbumGraph {
     }
 }
 
-/// How siblings are listed: folders first, then the ones with a place of their own by it, then by
-/// name; the id settles any tie.
-fn album_order_key(a: &Album) -> (bool, bool, u32, String, AlbumId) {
-    (!a.folder, a.order.is_none(), a.order.unwrap_or(0), a.name.to_lowercase(), a.id)
+/// How siblings are listed: the ones with a place of their own by it, whether folder or album (a
+/// folder can be put after albums by hand); then the others, folders first, by name. The id
+/// settles any tie.
+fn album_order_key(a: &Album) -> (bool, u32, bool, String, AlbumId) {
+    (a.order.is_none(), a.order.unwrap_or(0), !a.folder, a.name.to_lowercase(), a.id)
 }
 
 #[cfg(test)]
