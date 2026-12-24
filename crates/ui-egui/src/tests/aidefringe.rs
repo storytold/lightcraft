@@ -94,7 +94,7 @@ fn a_model_is_installed_from_settings_after_its_terms_are_shown() {
     let dir = temp("install");
     let mut h = defringe_open(&dir);
     let picked = model_file(&dir);
-    h.app.services.pick_denoise_model = Some(Box::new(move || vec![picked.clone()]));
+    h.app.services.pick_denoise_model = Some(Box::new(move |_| vec![picked.clone()]));
     h.app.ui.dialog = Some(Dialog::Settings { tab: "aidefringe".into() });
     h.step();
     h.step();

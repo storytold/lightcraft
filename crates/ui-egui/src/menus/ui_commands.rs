@@ -160,6 +160,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.waveform", "Waveform", None, "Window"),
     // {scope: vectorscope | waveform}: the scope in front of the tabs under the histogram (one that is on)
     ("view.scopeFront", "Bring Scope to Front", None, ""),
+    // {scope, place: histogram | column | below | floating, rect?}: where a scope is drawn
+    ("view.scopePlace", "Move Scope", None, ""),
     ("view.maskOverlay", "Mask Overlay", Some("O"), "View>Mask Overlay"),
     ("view.maskEffects", "Mask Adjustments", None, "View>Mask Overlay"),
     // Ctrl+Shift+O / Cmd+Shift+O: every mask's region at once, not just the selected one
@@ -239,6 +241,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("tool.wbPicker", "White Balance Selector", Some("W"), "Window>Tools"),
     // the Channel Mixer's eyedropper (its button is in the section itself)
     ("tool.mixerPicker", "Channel Mixer Neutral", None, "Window>Tools"),
+    ("tool.wbOptions", "White Balance Selector Options", None, ""),
     ("tool.negBase", "Film Base Selector", None, ""),
     ("tool.negGray", "Gray Point Selector", None, ""),
     ("tool.none", "No Tool", None, ""),
@@ -307,6 +310,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("file.findMissingOnOtherDrives", "Find Missing Photos on Other Drives", None, "File"),
     ("file.backupLibrary", "Back Up Library…", None, "File"),
     ("file.restoreLibrary", "Restore Library from Backup…", None, "File"),
+    // {id?, path?}: the active photo unless `id` names one; asks for the file unless `path` gives it
     ("photo.locate", "Locate Missing File…", None, ""),
     ("dialog.saveMetadataPreset", "Save Metadata Preset…", None, ""),
     // the keywords ⇧K adds or removes, typed with commas between them

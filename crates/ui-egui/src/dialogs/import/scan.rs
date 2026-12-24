@@ -353,6 +353,7 @@ pub fn poll_scan(app: &mut LightcraftApp, ctx: &egui::Context) {
         if let Some(b) = app.session.browse.clone() {
             let listed: Vec<String> = out.candidates.iter().map(|c| c.path.clone()).collect();
             app.session.note_browsed(&b.path, &listed);
+            crate::recheck::browsed(app, &listed);
             if !incomplete {
                 app.session.forget_gone_from(&b.path, b.subfolders, &listed);
             }

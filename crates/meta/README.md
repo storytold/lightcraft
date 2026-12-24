@@ -15,6 +15,9 @@ Photo metadata: EXIF, XMP (read + write), IPTC-IIM, and the containers that carr
 | `extract(&[u8]) -> Metadata` | Everything for a whole file. Precedence: EXIF → IPTC fills gaps → XMP overrides user fields (rating, label, title, caption, artist, copyright, keywords, GPS) and fills the rest. |
 | `try_extract(&[u8]) -> Result<Metadata, ExtractError>` | Like `extract`, but reports malformed PSD/PSB headers, image-resource sections, or embedded EXIF/XMP structure (including duplicate EXIF/XMP resources) so callers can fail closed when location absence cannot be established. Other formats remain best-effort. |
 | `embeds_location(&[u8]) -> bool` | Whether a file carries GPS anywhere it can be read from (export's "remove location" check): for HEIF every Exif and XMP item, whichever image it describes, with unreadable items and incomplete item catalogs counted as a location; otherwise what `extract` reads. |
+| `recipe_from_exif(&[u8])` | Fujifilm in-camera recipe from a TIFF-structured EXIF block, with or without the `Exif\0\0` prefix. |
+| `recipe_from_bytes(&[u8])` | Fujifilm in-camera recipe from a TIFF/DNG file, camera JPEG, or RAF. |
+| `read_recipe_file(&Path)` | Bounded header/EXIF read for a recipe, without reading RAF sensor data; returns an error for failed I/O. |
 
 `Metadata` carries camera (make, model, serial, software), lens (make, model, serial, specification), capture
 (date-time with UTC offset and milliseconds, exposure time, f-number, ISO incl. extended ISO, focal length and
@@ -45,7 +48,8 @@ if repeated use of a long namespace URI would exceed that budget.
 
 No panics on malformed input: proptests feed random bytes to every container walker and random text to the
 XMP parser; truncation tests cut a sample JPEG at every byte and exercise truncated PSD/PSB headers and
-image-resource records with hostile declared lengths.
+image-resource records with hostile declared lengths. The same sweep feeds truncated and hostile RAF, JPEG
+and TIFF bytes, including declared lengths past the buffer, to the Fujifilm recipe reader.
 PSD/PSB XMP resources require valid UTF-8; trailing NUL padding is trimmed after validation.
 The HEIF truncation and byte-damage tests cover bounded box and item walks; the reader walks `iloc` once.
 

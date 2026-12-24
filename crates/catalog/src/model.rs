@@ -237,9 +237,28 @@ pub struct Meta {
     /// written to XMP. Left out of the catalog JSON when unknown, so older catalogs read unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus: Option<lightcraft_meta::FocusPoint>,
+    /// In-camera Fujifilm film settings, learned when the file was imported or reloaded.
+    /// Not written to XMP. Left out of the catalog JSON when the file had none, so older
+    /// catalogs read unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fuji_recipe: Option<lightcraft_meta::FujiRecipe>,
+    /// Import or reload has already looked for a film recipe, including looking and finding none.
+    /// Older catalogs leave this false, and the Info panel may then read the file off the UI thread.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fuji_recipe_known: bool,
+    /// After a path is restored without probing, the recorded camera may belong
+    /// to different bytes. Allow a bounded recipe read despite that camera.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fuji_recipe_recheck: bool,
 }
 
 impl Meta {
+    /// Whether `other` names the same camera and lens, and the same film notes.
+    pub(crate) fn same_gear(&self, other: &Meta) -> bool {
+        (&self.camera, &self.lens, &self.film_stock, &self.film_camera, &self.film_lens)
+            == (&other.camera, &other.lens, &other.film_stock, &other.film_camera, &other.film_lens)
+    }
+
     /// Shutter speed in seconds: the exact [`Meta::exposure_time`] while `shutter` still shows it,
     /// otherwise whatever `shutter` says (set by hand, or a catalog from before the exact time was kept).
     pub fn shutter_seconds(&self) -> Option<f64> {
@@ -449,7 +468,8 @@ pub struct Photo {
     /// picture style baked in — so it is treated as a rendered (non-raw) source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview_only: Option<String>,
-    /// The app version (`CARGO_PKG_VERSION`) whose decoder checked [`Photo::preview_only`].
+    /// The app or decoder version that checked [`Photo::preview_only`]. ORFs use their decoder
+    /// identity so a support change within the same app version also invalidates the result.
     /// Also set for supported ORF files: compressed ORF support was withdrawn after #3775, so
     /// old sensor-decodable records need rechecking too. Empty for other supported formats and
     /// legacy records. A stale stamp is rechecked when the library opens (issue #662).
@@ -510,8 +530,7 @@ pub fn relative_wb_camera(format: &str, camera: &str) -> bool {
     relative_wb_format(format) && lightcraft_raw::spectral::find_camera(camera).is_none() && !lightcraft_raw::kelvin_presets::covers_camera(camera)
 }
 
-/// This build's version: what a photo's [`Photo::preview_checked`] stamp is compared with. Every
-/// workspace crate shares one version, so it is the app's.
+/// This build's app version: the support-check stamp for formats without a separate decoder identity.
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The [`Photo::preview_checked`] stamp for a `preview_only` decided by this build: its version
@@ -520,9 +539,14 @@ pub fn preview_stamp(preview_only: &Option<String>) -> String {
     if preview_only.is_some() { APP_VERSION.to_string() } else { String::new() }
 }
 
+fn preview_check_version(format: &str) -> &'static str {
+    if format.eq_ignore_ascii_case("orf") { lightcraft_raw::ORF_DECODER_VERSION } else { APP_VERSION }
+}
+
 /// A fresh probe's stamp using the format it actually found, including supported ORFs.
+/// ORFs follow the decoder identity so an upgrade within the same app version is rechecked.
 pub fn preview_stamp_for(format: &str, preview_only: &Option<String>) -> String {
-    if format.eq_ignore_ascii_case("orf") { APP_VERSION.to_string() } else { preview_stamp(preview_only) }
+    if format.eq_ignore_ascii_case("orf") { preview_check_version(format).to_string() } else { preview_stamp(preview_only) }
 }
 
 impl Photo {
@@ -599,15 +623,15 @@ impl Photo {
         self.preview_checked = self.preview_stamp(&preview_only);
         self.preview_only = preview_only;
     }
-    /// The stamp for a fresh probe. Supported ORFs keep it too, so the support-withdrawal
-    /// recheck runs once, without repeatedly probing uncompressed ORFs on every library open.
+    /// The stamp for a fresh probe. Supported ORFs keep it too, so a decoder change is checked
+    /// once, without repeatedly probing uncompressed ORFs on every library open.
     pub fn preview_stamp(&self, preview_only: &Option<String>) -> String {
         preview_stamp_for(&self.format, preview_only)
     }
-    /// A preview-only photo or ORF whose support was checked by another app version (or before
-    /// stamps existed), so this build should probe its file again (issues #662 and #3775).
+    /// A preview-only photo or ORF checked by another app or decoder version (or before stamps
+    /// existed), so this build should probe its file again (issues #662 and #3775).
     pub fn preview_only_stale(&self) -> bool {
-        (self.preview_only.is_some() || self.format.eq_ignore_ascii_case("orf")) && self.preview_checked != APP_VERSION
+        (self.preview_only.is_some() || self.format.eq_ignore_ascii_case("orf")) && self.preview_checked != preview_check_version(&self.format)
     }
     /// A raw file developed from its sensor data: not a rendered image, and not a raw shown from
     /// its embedded preview ([`Photo::preview_only`]).
@@ -798,8 +822,9 @@ pub struct Album {
     /// The Quick Collection: a regular album that B adds to (one per library).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub quick: bool,
-    /// Its place among the albums of the same kind in its folder, once the user ordered them by
-    /// hand (see [`crate::Catalog::album_children`]); `None`: listed by name.
+    /// Its place among everything in its folder, folders and albums together, once the user
+    /// ordered them by hand (see [`crate::Catalog::album_children`]); `None`: listed after the
+    /// placed ones, folders first, by name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<u32>,
     /// Custom Order: the photos in the order the user set by hand ([`crate::SortKey::Custom`],

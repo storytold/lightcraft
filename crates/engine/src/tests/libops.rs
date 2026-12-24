@@ -468,6 +468,35 @@ fn keyword_sets_and_recent_keywords() {
     assert_eq!(s.execute("keyword.sets", &json!({})).unwrap()["current"], "Recent Keywords");
 }
 
+/// ⌥N from Recent Keywords keeps the numbers after the library is reopened too: the list on disk
+/// is the one the keys showed, not the one the add reshuffled.
+#[test]
+fn recent_keywords_keep_their_numbers_across_a_reopen() {
+    use lightcraft_catalog::MemStore;
+
+    use crate::library::LibraryStores;
+    let (catalog, files) = (MemStore::new(), MemStore::new());
+    let open = || {
+        let mut s = Session::new();
+        let stores = LibraryStores { dir: "mem".into(), catalog: Box::new(catalog.clone()), files: Box::new(files.clone()), on_disk: false };
+        s.open_library_in(stores, true).unwrap();
+        s
+    };
+    let mut s = open();
+    let ids: Vec<u64> = s.catalog.photos().take(2).map(|p| p.id.0).collect();
+    for k in ["slot three", "slot two", "slot one"] {
+        s.execute("photo.setMeta", &json!({"ids": [ids[0]], "addKeywords": [k]})).unwrap();
+    }
+    let before = s.execute("keyword.sets", &json!({})).unwrap()["keywords"].clone();
+    // ⌥3 on a photo without it: added
+    let r = s.execute("keyword.toggleFromSet", &json!({"index": 3, "ids": [ids[1]]})).unwrap();
+    assert_eq!((r["keyword"].as_str(), r["added"].as_bool()), (Some("slot three"), Some(true)));
+    drop(s); // no close: like a quit right after
+    let sets = open().execute("keyword.sets", &json!({})).unwrap();
+    assert_eq!(sets["current"], "Recent Keywords");
+    assert_eq!(sets["keywords"], before, "the numbers stay put after a restart");
+}
+
 /// Auto-Tag from Tracklog: GPS positions from a GPX file by capture time — interpolated within a
 /// segment, the camera's zone from the photo or `offset`; photos with GPS kept unless `replace`;
 /// one undo step, replayed from the op log.

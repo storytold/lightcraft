@@ -843,7 +843,7 @@ pub(crate) fn hold_folder_branch_shortcuts(app: &LightcraftApp, ctx: &egui::Cont
 /// library waiting to open, text field, name edit or shortcut recording owns input, then fires saved command bindings,
 /// aliases and fixed photo keys, respecting native menu ownership and open popups.
 pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
-    // Left/Right the value-hover pass took from the input: taken now, so they are consumed even when this pass
+    // Left/Right the slider key pass took from the input: taken now, so they are consumed even when this pass
     // returns early. A stash of an earlier pass that never ran has lost its moment.
     let (held, nudged) = crate::panels::edit::take_horizontal(ctx);
     ctx.data_mut(|data| data.remove::<Deferred>(deferred_key()));
@@ -950,8 +950,8 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
     if keyboard_owned(app, ctx) || app.recording_shortcut.is_some() || app.ui.name_edit.is_some() {
         return;
     }
-    // The arrows the pointer over a value readout took from the sliders go back to the shortcuts. With a nudge
-    // waiting they run after the panels drew, so the nudge lands on the photo that is on screen first.
+    // The horizontal arrows held back from the sliders go to the shortcuts. With a slider edit
+    // in the same batch they run after the panels drew, so the edit lands on the photo that is on screen first.
     if nudged {
         ctx.data_mut(|data| data.insert_temp(deferred_key(), Deferred(held)));
     } else {
@@ -978,7 +978,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
     }
 }
 
-/// Left/Right presses the pointer over a Develop value readout took from the sliders, kept for after the panels drew
+/// Left/Right presses held until the panels have applied a slider edit from the same input batch
 /// (see [`finish_deferred`]).
 #[derive(Clone, Default)]
 struct Deferred(Vec<egui::Event>);
@@ -991,7 +991,7 @@ fn deferred_key() -> egui::Id {
     egui::Id::unique("lc-deferred-hover-keys")
 }
 
-/// Runs the arrows [`handle`] held back for a value nudge, now that the panels drew and the nudge landed on the photo
+/// Runs the arrows [`handle`] held back for a slider edit, now that the panels drew and the edit landed on the photo
 /// on screen. A discarded pass gets another chance to draw the row. After the final pass,
 /// a nudge that no row took is dropped before the deferred arrows run.
 pub(crate) fn finish_deferred(app: &mut LightcraftApp, ctx: &egui::Context) {
@@ -1087,7 +1087,8 @@ fn popup_open(app: &LightcraftApp, ctx: &egui::Context) -> bool {
     let popup_open = menu_open(ctx) || app.text_focus;
     // a drag in progress: Esc gives it up (`LightcraftApp::end_drags`) and does nothing else, even when no
     // button is down any more (a hidden pass can take the release before `end_drags` sees it)
-    popup_open || app.ui.drag_active()
+    // (the Colour Range eyedropper's rectangle too: Esc gives it up and leaves the tool armed)
+    popup_open || app.ui.drag_active() || matches!(app.gesture, Some(crate::panels::detail::Gesture::ColorArea { .. }))
 }
 
 /// Whether a popup (a menu, a date picker's calendar) is open: it closes on Esc itself
@@ -1248,7 +1249,9 @@ fn fixed_photo_keys(i: &egui::InputState, taken: &[(Modifiers, Key)], grid_navig
 }
 
 /// Rating/flag/label keys: in Compare/Survey they act on the active photo only; `advance` (Shift+key) or
-/// Auto Advance then moves on (next candidate in Compare, next photo elsewhere).
+/// Auto Advance then moves on (next candidate in Compare, next photo elsewhere). The toast is the command's own
+/// (`app::cull_toast`, shown by `run`), made before the advance, so it names the photo that changed; a refused key
+/// shows no toast and changes nothing.
 fn cull(app: &mut LightcraftApp, id: &str, mut params: serde_json::Value, advance: bool) {
     use crate::panels::compare;
     compare::target_active(app, &mut params);
@@ -1309,19 +1312,6 @@ fn fire_alias(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, params: se
     }
 }
 
-/// The toast naming a flag.
-fn flag_toast(app: &mut LightcraftApp, ctx: &egui::Context, flag: lightcraft_catalog::Flag) {
-    use lightcraft_catalog::Flag;
-    app.toast(
-        ctx,
-        crate::i18n::tr(match flag {
-            Flag::Pick => "Flagged as Pick",
-            Flag::Reject => "Flagged as Reject",
-            Flag::None => "Unflagged",
-        }),
-    );
-}
-
 /// Run one fired command.
 fn fire_command(app: &mut LightcraftApp, ctx: &egui::Context, f: &str, rotate_fires: bool) {
     // a slideshow: ←/→ step (a cut)
@@ -1329,7 +1319,7 @@ fn fire_command(app: &mut LightcraftApp, ctx: &egui::Context, f: &str, rotate_fi
         let _ = app.run(if f == "library.next" { "slideshow.next" } else { "slideshow.previous" }, json!({}));
         return;
     }
-    if fire_rating_key(app, ctx, f) || fire_grid_key(app, ctx, f) || fire_flag_key(app, ctx, f) {
+    if fire_rating_key(app, f) || fire_grid_key(app, ctx, f) || fire_flag_key(app, f) {
         return;
     }
     // in the full-screen preview (no panels) I cycles the info overlay instead
@@ -1364,30 +1354,35 @@ fn fire_command(app: &mut LightcraftApp, ctx: &egui::Context, f: &str, rotate_fi
         }
         return;
     }
-    // an export that can't start (e.g. no folder) says why instead of doing nothing
-    if let Err(e) = app.run(f, json!({}))
-        && says_refusal(f)
+    let result = match app.run(f, json!({})) {
+        Ok(result) => result,
+        Err(e) => {
+            if says_refusal(f) || matches!(f, "edit.undo" | "edit.redo") {
+                app.toast_error(ctx, e);
+            }
+            return;
+        }
+    };
+    let (action, label, reversed) = match f {
+        "edit.undo" => (crate::i18n::tr("Undo"), &result["undone"], app.session.redo.last()),
+        "edit.redo" => (crate::i18n::tr("Redo"), &result["redone"], app.session.undo.last()),
+        _ => return,
+    };
+    // The engine appends recovery details to the result, leaving the history label unchanged.
+    if let (Some(message), Some(entry)) = (label.as_str(), reversed)
+        && message != entry.label
     {
-        app.toast_error(ctx, e);
-    }
-    match f {
-        "edit.undo" => app.toast(ctx, crate::i18n::tr("Undo")),
-        "edit.redo" => app.toast(ctx, crate::i18n::tr("Redo")),
-        _ => {}
+        app.toast_error(ctx, message);
+    } else {
+        app.toast(ctx, action);
     }
 }
 
-/// Rating and colour label keys; whether `f` was one.
-fn fire_rating_key(app: &mut LightcraftApp, ctx: &egui::Context, f: &str) -> bool {
+/// Rating and colour label keys; whether `f` was one. Their toast is the command's own (`app::cull_toast`).
+fn fire_rating_key(app: &mut LightcraftApp, f: &str) -> bool {
     if let Some(rest) = f.strip_prefix("rate:") {
         let (n, adv) = rest.split_once(':').unwrap_or(("0", "0"));
         cull(app, "photo.rate", json!({"rating": n.parse::<u8>().unwrap_or(0)}), adv == "1");
-        let label = if n == "0" {
-            crate::i18n::tr("Rating cleared").to_string()
-        } else {
-            crate::i18n::tr_format!("Rated {}", "★".repeat(n.parse().unwrap_or(0)))
-        };
-        app.toast(ctx, label);
     } else if matches!(f, "photo.decreaseRating" | "photo.increaseRating" | "photo.clearLabel") {
         cull(app, f, json!({}), false);
     } else if let Some(l) = f.strip_prefix("label:") {
@@ -1459,25 +1454,14 @@ fn extend_selection(app: &mut LightcraftApp, step: i64) {
     }
 }
 
-/// The flag keys; whether `f` was one.
-fn fire_flag_key(app: &mut LightcraftApp, ctx: &egui::Context, f: &str) -> bool {
-    if matches!(f, "photo.cycleFlag" | "photo.increaseFlag" | "photo.decreaseFlag") {
-        // `, ⌘↑, ⌘↓: step the flag; the toast names the active photo's new state (read before Auto Advance moves on)
-        let active = app.session.active();
+/// The flag keys; whether `f` was one. Their toast is the command's own (`app::cull_toast`).
+fn fire_flag_key(app: &mut LightcraftApp, f: &str) -> bool {
+    if matches!(f, "photo.cycleFlag" | "photo.increaseFlag" | "photo.decreaseFlag")
+        || matches!(f, "photo.pick" | "photo.unflag")
+        // X swaps the aspect ratio while Crop is visible.
+        || (f == "photo.reject" && tool_panel(app) != crate::state::RightPanel::Crop)
+    {
         cull(app, f, json!({}), false);
-        if let Some(flag) = active.and_then(|id| app.session.catalog.photo(id)).map(|p| p.flag) {
-            flag_toast(app, ctx, flag);
-        }
-        true
-    } else if matches!(f, "photo.pick" | "photo.unflag") || (f == "photo.reject" && tool_panel(app) != crate::state::RightPanel::Crop) {
-        // P and U are the flag keys with Crop open too; X there swaps the crop aspect (`context_key_skipped`, #1866)
-        cull(app, f, json!({}), false);
-        let flag = match f {
-            "photo.pick" => lightcraft_catalog::Flag::Pick,
-            "photo.reject" => lightcraft_catalog::Flag::Reject,
-            _ => lightcraft_catalog::Flag::None,
-        };
-        flag_toast(app, ctx, flag);
         true
     } else {
         false
@@ -1699,3 +1683,7 @@ mod filter_bar_key_tests;
 #[cfg(test)]
 #[path = "shortcuts/tests_culling_keys.rs"]
 mod culling_key_tests;
+
+#[cfg(test)]
+#[path = "shortcuts/tests_cull_feedback.rs"]
+mod cull_feedback_tests;

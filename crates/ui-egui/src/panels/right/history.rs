@@ -10,6 +10,7 @@ pub(super) fn versions(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) 
     // These commands resolve the active photo; a stale, disabled or speculative panel must not edit another target.
     let interactive = ui.is_enabled() && !measuring && app.session.active() == Some(id);
     header(ui, "Versions");
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let t = Tokens::get(ui.ctx());
     padded(ui, |ui| {
         if !interactive {
@@ -18,7 +19,7 @@ pub(super) fn versions(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) 
         if text_button(ui, "versionCreate", crate::i18n::tr("Create Version"), false).clicked() {
             let _ = app.run("version.create", json!({}));
         }
-        ui.add_space(8.0);
+        ui.add_space(gap.item);
         // Named (made by you) and Auto (made by LightCraft) versions
         let tab_id = egui::Id::unique("versions-tab");
         let mut auto: bool = ui.data(|d| d.get_temp(tab_id)).unwrap_or(false);
@@ -31,7 +32,7 @@ pub(super) fn versions(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) 
             auto = i == 1;
             ui.data_mut(|d| d.insert_temp(tab_id, auto));
         }
-        ui.add_space(6.0);
+        ui.add_space(gap.stack);
         let shown: Vec<(usize, &lightcraft_catalog::Version)> = p.versions.iter().enumerate().filter(|(_, v)| v.auto == auto).collect();
         if shown.is_empty() {
             let msg = if auto { "No automatic versions." } else { "No versions yet. Create one to keep this look." };

@@ -300,15 +300,29 @@ impl LightcraftApp {
         let viewport = raw.viewports.entry(egui::ViewportId::ROOT).or_default();
         viewport.minimized = minimized;
         viewport.occluded = occluded;
+        // Preserve the live dock's fit and open flyout around the shadow draw.
+        let dock = (self.dock_room, self.dock_front, self.dock_flyout);
         self.drawing_offscreen = true;
         view.run(raw, |ui| self.draw_window(ui));
         self.drawing_offscreen = false;
+        (self.dock_room, self.dock_front, self.dock_flyout) = dock;
         let img = capture.then(|| {
-            let mut tex = self.renderer.cpu_textures();
-            if let (Some((t, ..)), Some(px)) = (&self.merge.preview, &self.merge.preview_pixels) {
-                tex.insert(t.id(), crate::softpaint::CpuTexture::linear(px.clone()));
-            }
-            view.paint(&tex)
+            view.paint_with_textures(|primitives| {
+                let ids = primitives
+                    .iter()
+                    .filter_map(|p| match &p.primitive {
+                        egui::epaint::Primitive::Mesh(mesh) => Some(mesh.texture_id),
+                        egui::epaint::Primitive::Callback(_) => None,
+                    })
+                    .collect();
+                let mut tex = self.renderer.cpu_textures_for(&ids);
+                if let (Some((t, ..)), Some(px)) = (&self.merge.preview, &self.merge.preview_pixels)
+                    && ids.contains(&t.id())
+                {
+                    tex.insert(t.id(), crate::softpaint::CpuTexture::linear(px.clone()));
+                }
+                tex
+            })
         });
         self.shadow = Some(view);
         img

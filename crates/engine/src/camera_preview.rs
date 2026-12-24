@@ -26,30 +26,28 @@ mod proxy;
 mod tone;
 
 #[cfg(test)]
-pub(crate) use colour::{PROFILE_PROXY, dng_colour, dng_tone_eligible};
+pub(crate) use colour::{PROFILE_PROXY, dng_colour, dng_tone_eligible, starting_colour};
 #[cfg(test)]
 use colour::{PROXY, starting_colour_at, starting_colour_with};
 pub(crate) use colour::{
-    correspondence_correction, file_local_look, starting_colour, starting_colour_at_file_gain, starting_colour_tags, with_starting_colour,
+    correspondence_correction, file_local_look, starting_colour_at_file_gain, starting_colour_for_photo, starting_colour_tags, with_starting_colour,
 };
 pub(crate) use hue_sat::HueSat;
 #[cfg(test)]
 use hue_sat::{MIN_LUMINANCE_KEPT, NO_LUMINANCE_KEPT, fit_hue_sat, hue_saturation, restore_weight};
 #[cfg(test)]
-pub(crate) use look_fit::fit_preview;
-#[cfg(test)]
 use look_fit::{
     FIT_PREVIEW_MAX_PIXELS, ProxyFrame, SENSOR_CLIP, at_most, camera_vignetting_amount, clips_more, correct_vignetting, fit_dng_tone, fit_look,
-    fit_look_with, fit_preview_with, measured_colour, sony_dro_off_tone, vignetting_gains, with_dro_off_tone, with_pooled_tone, with_profile_colour,
-    without_clipped,
+    fit_look_with, fit_preview, fit_preview_with, measured_colour, sony_dro_off_tone, vignetting_gains, with_dro_off_tone, with_pooled_tone,
+    with_profile_colour, without_clipped,
 };
 #[cfg(test)]
 use mono::{fit_dark_tone, fit_tone_only, monochrome, monochrome_look, to_prophoto};
 #[cfg(test)]
 use pairs::{
-    Attempt, Pairs, TONE_FITS, ToneExtras, collect_pairs, colour_pair, displayed, fit_attempt, fit_pairs, fit_pairs_ordered, fit_pairs_with,
-    fit_partial, fit_partial_on, fit_partial_with, fit_tone_choices, fit_tone_with_shadows, jpeg_clipped, luma, rank_correlation_ties,
-    search_ordered,
+    Attempt, FitPolicy, Pairs, TONE_FITS, ToneExtras, collect_pairs, colour_pair, displayed, fit_attempt, fit_pairs, fit_pairs_ordered,
+    fit_pairs_with, fit_partial, fit_partial_on, fit_partial_with, fit_tone_choices, fit_tone_with_shadows, jpeg_clipped, luma,
+    rank_correlation_ties, search_ordered,
 };
 #[cfg(test)]
 pub(crate) use proxy::LensGeometry;
@@ -60,7 +58,7 @@ use proxy::{
 };
 pub(crate) use proxy::{fit_profile, fit_profile_tone, lens_geometry, profile_samples};
 #[cfg(test)]
-use tone::{HighlightCheck, ToneFit, fit_tone, fit_tone_conditional, highlights};
+use tone::{FitContext, ToneFit, fit_tone, fit_tone_conditional, highlights};
 
 /// The version of the camera-look fit: how a raw's colour matrix, hue/saturation table and tone
 /// and chroma curves are chosen. Smart previews record it in their header (`look_version`), because
@@ -115,7 +113,8 @@ use tone::{HighlightCheck, ToneFit, fit_tone, fit_tone_conditional, highlights};
 /// and keep the retry's holdouts out of chroma training.
 /// 38: a partial look of a model with measured spectral matrices and no camera profile takes their colour instead of
 /// the generic one, and keeps the generic partial look when that misses the gates.
-pub const LOOK_VERSION: u32 = 38;
+/// 39: fitted Sony A7 IV, A7R V and A7C II M/S looks account for the baked-in white balance (#4078).
+pub const LOOK_VERSION: u32 = 39;
 
 #[derive(Clone, Debug)]
 pub(crate) struct CameraLook {

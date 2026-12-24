@@ -639,6 +639,7 @@ impl Prepared {
                         stated_orientation: info.stated_orientation,
                         sidecar,
                         proraw_local_tone: info.proraw_local_tone,
+                        camera_detail: info.camera_detail,
                     })),
                 });
             } else {
@@ -750,6 +751,20 @@ fn check_file(path: String, hash: String) -> RestoreCheck {
     }
 }
 
+/// Decode for a key derived from an earlier probe only while the file still matches.
+/// Keep the same read guard as Restore on Windows and check the stamp after the decoder returns.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn with_verified_source<T>(path: &str, hash: &str, read: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let check = check_file(path.to_owned(), hash.to_owned());
+    let changed = || "original changed or became unavailable after probing; recheck the photo".to_string();
+    let stamp = check.stamp.filter(|_| check.content_matches == Some(true)).ok_or_else(changed)?;
+    let value = read()?;
+    if restore_stamp(path) != Some(stamp) {
+        return Err(changed());
+    }
+    Ok(value)
+}
+
 type RestoreResult = (RestoreCheck, Option<RestoreCheck>);
 
 fn verify_restore(
@@ -837,20 +852,31 @@ fn probe_legacy_dng(path: &str, input: &str, hash: &str) -> Option<ProbeInfo> {
     if lightcraft_preview::hash_bytes(&bytes).to_string() != hash {
         return None;
     }
-    let mut source = lightcraft_raw::decode(&bytes).ok()?;
+    let source = lightcraft_raw::decode(&bytes).ok()?;
+    let dng_bytes = read_regular(path, MAX_MEDIA_BYTES).ok()?;
+    let reference = restore_reference(source, bytes, &dng_bytes)?;
+    let dng = lightcraft_raw::decode(&dng_bytes).ok()?;
+    if dng.format != lightcraft_raw::RawFormat::Dng || !crate::cmd::convert::same_dng_image(&reference, &dng) {
+        return None;
+    }
+    drop((reference, dng));
+    crate::files::probe_bytes(path, &dng_bytes).ok()
+}
+
+fn restore_reference(mut source: lightcraft_raw::RawImage, bytes: Vec<u8>, dng: &[u8]) -> Option<lightcraft_raw::RawImage> {
+    // Older Copy as DNG fitted these already balanced samples without AnalogBalance.
+    // The saved header only selects the converter. All tags and samples must still match its output.
+    if lightcraft_raw::is_supported_downsized_sony_arw(source.format, source.cpp, source.metadata.model.as_deref(), source.wb_multipliers)
+        && source.color.analog_balance.is_some()
+        && lightcraft_raw::dng_lacks_analog_balance(dng)
+    {
+        source.color.analog_balance = None;
+    }
     crate::camera_preview::with_starting_colour(&mut source, &bytes);
     drop(bytes);
     let reference = lightcraft_raw::write_dng(&source, &Default::default()).ok()?;
     drop(source);
-    let source = lightcraft_raw::decode(&reference).ok()?;
-    drop(reference);
-    let bytes = read_regular(path, MAX_MEDIA_BYTES).ok()?;
-    let dng = lightcraft_raw::decode(&bytes).ok()?;
-    if dng.format != lightcraft_raw::RawFormat::Dng || !crate::cmd::convert::same_dng_image(&source, &dng) {
-        return None;
-    }
-    drop((source, dng));
-    crate::files::probe_bytes(path, &bytes).ok()
+    lightcraft_raw::decode(&reference).ok()
 }
 
 fn import_sidecar(
@@ -1324,6 +1350,7 @@ impl ImportJob {
                         stated_orientation: info.stated_orientation,
                         sidecar,
                         proraw_local_tone: info.proraw_local_tone,
+                        camera_detail: info.camera_detail,
                     })),
                 }));
                 continue;

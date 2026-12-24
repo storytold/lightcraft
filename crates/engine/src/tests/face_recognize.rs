@@ -547,6 +547,8 @@ fn slower_pumps_keep_photos_in_reserve_without_raising_the_worker_limit() {
     s.execute("faces.enable", &json!({"enabled": false})).unwrap();
     assert!(s.faces.in_flight.is_empty() && !s.activity.any_of(&["faces"]));
     s.execute("faces.enable", &json!({"enabled": true})).unwrap();
+    // Earlier workers can still wake their Activity, so give the restart its own.
+    s.activity = crate::activity::Activity::default();
     let (wake, requests) = std::sync::mpsc::channel();
     s.activity.set_wake(move || {
         let _ = wake.send(());
@@ -967,6 +969,29 @@ fn the_pump_goes_on_saying_how_the_order_of_the_unnamed_faces_is_doing_while_the
         assert!(std::time::Instant::now() < deadline, "the order never finished: {v}");
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn an_older_order_does_not_offer_a_name_only_a_pet_region_has() {
+    let d = temp("unnamed-pet");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    let (a, b) = two_photos(&s);
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann"))]);
+    set_regions(&mut s, b, vec![region(0.1, None)]);
+    s.faces.index.insert(a.0, &region(0.1, None).rect, unit64(&[(0, 1.0)]));
+    s.faces.index.insert(b.0, &region(0.1, None).rect, unit64(&[(0, 0.97), (2, 0.2)]));
+    let offered = |r: &Value| r["faces"][0]["suggestion"]["name"].as_str().map(str::to_string);
+    let before = s.execute("faces.unnamed", &json!({})).unwrap();
+    assert_eq!(offered(&before).as_deref(), Some("Ann"), "{before}");
+
+    s.faces.arrange.fail_next = true;
+    let mut pet = region(0.6, Some("Ann"));
+    pet.kind = RegionKind::Pet;
+    set_regions(&mut s, a, vec![region(0.1, Some("Anna")), pet]);
+    let failed = s.execute("faces.unnamed", &json!({})).unwrap();
+    assert_eq!(offered(&failed), None, "no face is named Ann any more: {failed}");
     let _ = std::fs::remove_dir_all(&d);
 }
 

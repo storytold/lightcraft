@@ -324,6 +324,45 @@ fn chunked_bodies_and_unpinned_files() {
     let _ = std::fs::remove_dir_all(&dir2);
 }
 
+/// An unpinned file is never fetched over plain HTTP from outside loopback, and a redirect
+/// to one is refused before connecting; pinned files and loopback test servers keep working.
+#[test]
+fn unpinned_files_refuse_plain_http_outside_loopback() {
+    let unpinned = || FileSpec { name: "vocab.json", size: None, sha256: None, max: 1 << 20 };
+    let url = |s: &str| crate::http::Url::parse(s).unwrap();
+    assert!(allows_plain_http(&unpinned(), &url("https://mirror.example/vocab.json")));
+    assert!(allows_plain_http(&unpinned(), &url("http://127.0.0.1:8080/vocab.json")));
+    assert!(allows_plain_http(&unpinned(), &url("http://[::1]:8080/vocab.json")));
+    assert!(!allows_plain_http(&unpinned(), &url("http://mirror.example/vocab.json")));
+    assert!(allows_plain_http(&pinned(), &url("http://mirror.example/model.bin")));
+    let dir = tmp("unpinned-http");
+    let (r, _) = run(&[unpinned()], &["http://192.0.2.1/vocab.json".to_string()], &dir, &AtomicBool::new(false));
+    let e = r.unwrap_err().to_string();
+    assert!(e.contains("plain http") && e.contains("SHA-256"), "{e}");
+    assert!(!dir.join("vocab.json").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // a redirect from a loopback test server to another host over plain HTTP is refused too
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let worker = std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        let mut line = String::new();
+        while r.read_line(&mut line).unwrap_or(0) > 0 && !line.trim().is_empty() {
+            line.clear();
+        }
+        let _ = s.write_all(b"HTTP/1.1 302 Found\r\nLocation: http://192.0.2.1/vocab.json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    });
+    let dir2 = tmp("unpinned-redirect");
+    let (r, _) = run(&[unpinned()], &[format!("http://127.0.0.1:{port}/redirect")], &dir2, &AtomicBool::new(false));
+    worker.join().unwrap();
+    let e = r.unwrap_err().to_string();
+    assert!(e.contains("plain http") && e.contains("SHA-256"), "{e}");
+    assert!(!dir2.join("vocab.json").exists());
+    let _ = std::fs::remove_dir_all(&dir2);
+}
+
 #[test]
 fn a_server_sending_too_much_is_cut_off() {
     let srv = server();
