@@ -283,6 +283,13 @@ fn panorama_reports_omitted_source_photos() {
             assert_eq!(pairs[0]["status"], "insufficientMatches");
             assert_eq!(pairs[2]["status"], "accepted");
         }
+        if bracket == 2 {
+            // a virtual copy named before its photo moves no exposure to another position
+            let copy = s.execute("photo.virtualCopy", &json!({"ids": [ids[2]]})).unwrap()["ids"][0].clone();
+            let given: Vec<serde_json::Value> = std::iter::once(copy).chain(ids.iter().map(|id| json!(id))).collect();
+            let r = s.execute(cmd, &json!({"ids": given, "bracket": bracket, "align": false, "autoSettings": false, "preview": true})).unwrap();
+            assert_eq!((&r["pairs"][0]["a"], &r["used"]), (&json!(ids[..2]), &json!(ids[2..])), "{r}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -459,10 +466,10 @@ fn a_virtual_copy_is_merged_as_its_photo() {
     let (a, b) = (ids[0], ids[1]);
     let c = s.execute("photo.virtualCopy", &json!({"ids": [a]})).unwrap()["ids"][0].as_u64().unwrap();
     let (kind, finish) = crate::merge::parse("merge.hdr", &json!({})).unwrap();
-    for (given, why) in [([a, c, b], "the copy after its photo"), ([c, b, a], "the copy first")] {
+    for (given, left, why) in [([a, c, b], [a, b], "the copy after its photo"), ([c, b, a], [b, a], "the copy first")] {
         let job = s.plan_merge(kind.clone(), finish.clone(), &given.map(lightcraft_catalog::PhotoId), true).unwrap();
         let sources: Vec<u64> = job.sources.iter().map(|(p, _)| p.0).collect();
-        assert_eq!(sources, vec![a, b], "{why}");
+        assert_eq!(sources, left, "{why}");
     }
     for cmd in ["merge.hdr", "merge.panorama"] {
         let e = s.execute(cmd, &json!({"ids": [a, c], "preview": true})).unwrap_err();

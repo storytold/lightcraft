@@ -254,32 +254,22 @@ impl Catalog {
 
 impl Catalog {
     /// `ids` with one photo per file, in order: a photo and its virtual copies share a file, which is one frame to a
-    /// merge however often it is named. Where a photo and a copy of it are both given, the photo is the one kept,
-    /// unless it is in Recently Deleted and the copy is not.
+    /// merge however often it is named. Where a photo and a copy of it are both given, the photo is the one kept, in its
+    /// own place, unless it is in Recently Deleted and the copy is not.
     pub fn one_per_file(&self, ids: &[PhotoId]) -> Vec<PhotoId> {
-        let mut at: HashMap<&str, usize> = HashMap::new();
-        let mut kept: Vec<PhotoId> = Vec::new();
+        let rank = |id: PhotoId| self.photos.get(&id).map(|p| (p.deleted, p.copy_of.is_some()));
+        let mut best: HashMap<&str, PhotoId> = HashMap::new();
         for id in ids {
-            let Some(path) = self.file_of(*id) else {
-                kept.push(*id);
-                continue;
-            };
-            let rank = |id: PhotoId| self.photos.get(&id).map(|p| (p.deleted, p.copy_of.is_some()));
-            match at.get(path).copied() {
-                Some(i) => {
-                    if let Some(first) = kept.get_mut(i)
-                        && rank(*id) < rank(*first)
-                    {
-                        *first = *id;
-                    }
-                }
-                None => {
-                    at.insert(path, kept.len());
-                    kept.push(*id);
+            if let Some(path) = self.file_of(*id) {
+                let kept = best.entry(path).or_insert(*id);
+                if rank(*id) < rank(*kept) {
+                    *kept = *id;
                 }
             }
         }
-        kept
+        let mut seen = HashSet::new();
+        let kept = |id: &PhotoId| self.file_of(*id).is_none_or(|path| best.get(path) == Some(id));
+        ids.iter().copied().filter(|id| kept(id) && seen.insert(*id)).collect()
     }
 
     /// The bracket sets among `ids`, an HDR merge each: every stack one of them is in (its photos, less earlier merge
@@ -292,6 +282,7 @@ impl Catalog {
         let mut sets: Vec<Vec<PhotoId>> = Vec::new();
         let mut stacks = HashSet::new();
         let mut loose = Vec::new();
+        let asked: HashSet<PhotoId> = ids.iter().copied().collect();
         for id in ids {
             match self.stack_of(*id) {
                 Some(s) if stacks.insert(s.id) => {
@@ -300,8 +291,8 @@ impl Catalog {
                     if set.len() >= 2 {
                         sets.push(set);
                     } else if frames.len() >= 2 {
-                        // a photo stacked only with its virtual copies is as good as unstacked
-                        loose.extend(frames);
+                        // a photo stacked only with its virtual copies is as good as unstacked: those asked for count
+                        loose.extend(frames.iter().filter(|p| asked.contains(p)));
                     }
                 }
                 Some(_) => {}
@@ -358,24 +349,58 @@ impl Catalog {
         sets
     }
 
-    /// The runs of `timed` ([`capture_runs`]) that are bracket sets. A file is one frame of one set: copies of a photo
-    /// can be timed into several runs, and the first that makes a set has it.
+    /// The bracket sets among `timed`. A file is one frame of one set, however many photos of it there are: what one set
+    /// has is left out of the next.
     fn capture_sets(&self, timed: Vec<Timed<'_>>) -> Vec<Vec<PhotoId>> {
         let mut sets = Vec::new();
         let mut framed: HashSet<&str> = HashSet::new();
-        for r in capture_runs(timed) {
-            // one frame per file, then the runs again: a dropped copy may have bridged two of them
-            let kept: HashSet<PhotoId> = self.one_per_file(&r.iter().map(|x| x.2).collect::<Vec<_>>()).into_iter().collect();
-            let new = |x: &Timed<'_>| kept.contains(&x.2) && self.file_of(x.2).is_none_or(|path| !framed.contains(path));
-            for r in capture_runs(r.into_iter().filter(new).collect()) {
-                let (lo, hi) = r.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| (lo.min(x.4), hi.max(x.4)));
-                if r.len() >= 2 && hi - lo >= 0.5 {
-                    framed.extend(r.iter().filter_map(|x| self.file_of(x.2)));
-                    sets.push(r.iter().map(|x| x.2).collect());
-                }
+        for mut run in capture_runs(timed) {
+            loop {
+                run.retain(|x| self.file_of(x.2).is_none_or(|path| !framed.contains(path)));
+                let Some(set) = self.first_set(&run) else { break };
+                framed.extend(set.iter().filter_map(|x| self.file_of(x.2)));
+                run.retain(|x| set.iter().all(|y| y.2 != x.2));
+                sets.push(set.iter().map(|x| x.2).collect());
             }
         }
         sets
+    }
+
+    /// The first bracket set in `run`, one frame per file. Without photos of one file this is all of `run`; with them, the
+    /// one that makes a set is looked for: the first may be too far from the other frames.
+    fn first_set<'a>(&self, run: &[Timed<'a>]) -> Option<Vec<Timed<'a>>> {
+        let mut start = 0;
+        while start < run.len() {
+            let mut set: Vec<Timed<'a>> = Vec::new();
+            let mut files = HashSet::new();
+            let (mut twins, mut end) = (false, run.len());
+            for (i, x) in run.iter().enumerate().skip(start) {
+                let file = self.file_of(x.2);
+                if file.is_some_and(|f| !files.insert(f)) {
+                    twins = true;
+                    // the later one reaches further: it takes the place, unless the frames would then be apart
+                    let mut later: Vec<Timed<'a>> = set.iter().copied().filter(|y| self.file_of(y.2) != file).collect();
+                    later.push(*x);
+                    if in_one_run(&later) {
+                        set = later;
+                    }
+                } else if set.last().is_none_or(|l| follows(l, x)) {
+                    set.push(*x);
+                } else {
+                    end = i;
+                    break;
+                }
+            }
+            if is_bracket(&set) {
+                // a photo rather than its copy, and the first copy rather than a later one, where they do as well
+                let of_set: Vec<Timed<'a>> = run.iter().copied().filter(|x| self.file_of(x.2).is_some_and(|f| files.contains(f))).collect();
+                let best: HashSet<PhotoId> = self.one_per_file(&of_set.iter().map(|x| x.2).collect::<Vec<_>>()).into_iter().collect();
+                let best: Vec<Timed<'a>> = of_set.into_iter().filter(|x| best.contains(&x.2)).collect();
+                return Some(if best.len() == set.len() && is_bracket(&best) { best } else { set });
+            }
+            start = if twins { start + 1 } else { end };
+        }
+        None
     }
 
     fn is_copy(&self, id: PhotoId) -> bool {
@@ -399,12 +424,27 @@ impl Catalog {
 /// A photo in a capture run: capture second, file name, id, shutter seconds, EV.
 type Timed<'a> = (i64, &'a str, PhotoId, f64, f64);
 
+/// Whether `x` starts within about a second of the end of `last`.
+fn follows(last: &Timed<'_>, x: &Timed<'_>) -> bool {
+    (x.0 - last.0) as f64 <= last.3.ceil() + 1.0
+}
+
+fn in_one_run(timed: &[Timed<'_>]) -> bool {
+    timed.iter().zip(timed.iter().skip(1)).all(|(a, b)| follows(a, b))
+}
+
+/// Whether `timed` is a bracket: one run at exposures at least half a stop apart.
+fn is_bracket(timed: &[Timed<'_>]) -> bool {
+    let (lo, hi) = timed.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| (lo.min(x.4), hi.max(x.4)));
+    timed.len() >= 2 && hi - lo >= 0.5 && in_one_run(timed)
+}
+
 /// Photos in capture order as runs, each photo starting within about a second of the previous one's end.
 fn capture_runs(timed: Vec<Timed<'_>>) -> Vec<Vec<Timed<'_>>> {
     let mut runs: Vec<Vec<Timed<'_>>> = Vec::new();
     for x in timed {
         match runs.last_mut() {
-            Some(r) if r.last().is_some_and(|l| (x.0 - l.0) as f64 <= l.3.ceil() + 1.0) => r.push(x),
+            Some(r) if r.last().is_some_and(|l| follows(l, &x)) => r.push(x),
             _ => runs.push(vec![x]),
         }
     }
@@ -601,8 +641,8 @@ mod tests {
         p.id = copy;
         p.copy_of = Some(ids[1]);
         c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
-        // the copy named before its photo: the photo is the one kept, in the copy's place
-        assert_eq!(c.one_per_file(&[ids[0], copy, ids[2], ids[1]]), vec![ids[0], ids[1], ids[2]]);
+        // the copy named before its photo: the photo is the one kept, and the photos stay in the order they were in
+        assert_eq!(c.one_per_file(&[ids[0], copy, ids[2], ids[1]]), vec![ids[0], ids[2], ids[1]]);
         assert_eq!(c.one_per_file(&[copy, ids[2]]), vec![copy, ids[2]], "a copy alone stands for its file");
         // a photo in Recently Deleted gives way to its copy, which then stands in for it in the bracket
         c.apply(Op::SetDeleted { id: ids[1], deleted: true }).unwrap();
@@ -676,29 +716,60 @@ mod tests {
         assert_eq!(c.bracket_sets(&[ids[0]]), vec![ids]);
     }
 
+    /// A photo of `file` taken at `time`, at a sensitivity of `iso` and otherwise always the same exposure.
+    fn frame(c: &mut Catalog, file: &str, time: &str, iso: u32, copy_of: Option<PhotoId>) -> PhotoId {
+        let id = c.alloc_photo_id();
+        let mut p = Photo::new(id, Source::File { path: format!("/p/{file}") }, file, "ARW", 60, 40, "2026-01-01T00:00:00");
+        p.captured = Some(format!("2026-08-01T{time}"));
+        p.meta.shutter = "1/125".into();
+        p.meta.iso = Some(iso);
+        p.meta.aperture = Some(5.6);
+        p.copy_of = copy_of;
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        id
+    }
+
     /// Two copies of a photo, each timed beside other photos: the first bracket has the file, and what is left of the
     /// second one is a bracket only if it still spans enough exposure.
     #[test]
     fn copies_of_one_file_make_no_two_brackets() {
         let mut c = Catalog::new();
-        let mut add = |file: &str, minute: u32, iso: u32, copy_of: Option<PhotoId>| {
-            let id = c.alloc_photo_id();
-            let mut p = Photo::new(id, Source::File { path: format!("/p/{file}") }, file, "ARW", 60, 40, "2026-01-01T00:00:00");
-            p.captured = Some(format!("2026-08-01T10:0{minute}:00"));
-            p.meta.shutter = "1/125".into();
-            p.meta.iso = Some(iso);
-            p.meta.aperture = Some(5.6);
-            p.copy_of = copy_of;
-            c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
-            id
-        };
-        let a = add("A.ARW", 9, 640, None);
-        let (copy, b) = (add("A.ARW", 0, 640, Some(a)), add("B.ARW", 0, 200, None));
-        let (other, d) = (add("A.ARW", 1, 640, Some(a)), add("D.ARW", 1, 200, None));
-        let e = add("E.ARW", 1, 1600, None);
+        let a = frame(&mut c, "A", "10:09:00", 640, None);
+        let (copy, b) = (frame(&mut c, "A", "10:00:00", 640, Some(a)), frame(&mut c, "B", "10:00:00", 200, None));
+        let (other, d) = (frame(&mut c, "A", "10:01:00", 640, Some(a)), frame(&mut c, "D", "10:01:00", 200, None));
+        let e = frame(&mut c, "E", "10:01:00", 1600, None);
         assert_eq!(c.bracket_sets(&[copy, b, other, d]), vec![vec![copy, b]]);
         assert_eq!(c.bracket_sets(&[copy, b, other, d, e]), vec![vec![copy, b], vec![d, e]]);
         assert_eq!(c.bracket_sets(&[other, d]), vec![vec![other, d]], "on its own it is a bracket");
+    }
+
+    /// A photo stacked with its copy, each in time for another photo's bracket: the one asked for decides which it is.
+    #[test]
+    fn a_photo_asked_for_without_its_copy_brings_no_copy_into_a_bracket() {
+        let mut c = Catalog::new();
+        let a = frame(&mut c, "A", "10:00:00", 640, None);
+        let copy = frame(&mut c, "A", "10:01:00", 640, Some(a));
+        let (b, d) = (frame(&mut c, "B", "10:00:00", 200, None), frame(&mut c, "D", "10:01:00", 200, None));
+        let stack = c.alloc_stack_id();
+        c.apply(Op::AddStack { stack: Stack { id: stack, photos: vec![a, copy], collapsed: false } }).unwrap();
+        assert_eq!(c.bracket_sets(&[copy, b, d]), vec![vec![copy, d]]);
+        assert_eq!(c.bracket_sets(&[a, b, d]), vec![vec![a, b]]);
+    }
+
+    /// The first photo of a file can be too early for a bracket that a later one of it is in.
+    #[test]
+    fn an_earlier_copy_takes_no_later_one_out_of_its_bracket() {
+        let mut c = Catalog::new();
+        let early = frame(&mut c, "A", "10:00:00", 640, None);
+        let late = frame(&mut c, "A", "10:00:02", 640, Some(early));
+        let x = frame(&mut c, "X", "10:00:04", 160, None);
+        assert_eq!(c.bracket_sets(&[late, x]), vec![vec![late, x]]);
+        assert_eq!(c.bracket_sets(&[early, late, x]), vec![vec![late, x]]);
+        // also with the other frames a bracket without it, and with one between the two copies
+        let y = frame(&mut c, "Y", "10:00:05", 2500, None);
+        assert_eq!(c.bracket_sets(&[early, late, x, y]), vec![vec![late, x, y]]);
+        let between = frame(&mut c, "B", "10:00:01", 640, None);
+        assert_eq!(c.bracket_sets(&[early, between, late, x, y]), vec![vec![between, late, x, y]]);
     }
 
     #[test]
