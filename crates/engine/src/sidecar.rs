@@ -202,8 +202,8 @@ pub struct SidecarData {
     /// ([`XmpPrefs::region_frame`]): then they turn with the orientation whether or not a size is stated.
     pub stored_regions: bool,
     pub orientation: Option<lightcraft_meta::Orientation>,
-    /// Which way regions drawn before the photo's pixels were turned go onto them (a frame of the other shape and no
-    /// quarter turn): [`lightcraft_meta::XmpData::regions_turn`].
+    /// Which way regions drawn before the photo's pixels were turned go onto them, when they tell it:
+    /// [`lightcraft_meta::XmpData::regions_turn`].
     pub regions_turn: Option<lightcraft_meta::Orientation>,
     /// Capture time (ISO 8601) from `exif:DateTimeOriginal`, `photoshop:DateCreated` or
     /// `xmp:CreateDate` (first found). Used only when the file itself has no capture time.
@@ -270,7 +270,7 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
         // photo's are kept.
         regions: d.values.contains_key("mwg-rs:Regions").then(|| m.regions.clone()),
         regions_drawn_on: hint.flatten(),
-        regions_turn: hint.flatten().map(|_| d.regions_turn()),
+        regions_turn: hint.flatten().and_then(|_| d.regions_turn()),
         stored_regions,
         // (only what the regions need: a packet that says nothing else still says nothing)
         orientation: m.orientation.filter(|_| stored_regions || hint.flatten().is_some()),
@@ -466,8 +466,7 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profi
             let o = sc.orientation.unwrap_or_default();
             let stored = if o.swaps_axes() { (p.height, p.width) } else { (p.width, p.height) };
             let frame = if sc.stored_regions { lightcraft_meta::RegionFrame::Stored } else { lightcraft_meta::RegionFrame::Detect };
-            let turn = sc.regions_turn.unwrap_or(lightcraft_meta::Orientation::Rotate90);
-            lightcraft_meta::place_regions(&mut m.regions, frame, sc.regions_drawn_on, sc.orientation, Some(stored), turn);
+            lightcraft_meta::place_regions(&mut m.regions, frame, sc.regions_drawn_on, sc.orientation, Some(stored), sc.regions_turn);
         }
     }
     let merged = merge_develop(p, sc, luts, now);
@@ -715,7 +714,9 @@ impl SidecarData {
         // Read as drawn on the photo as stored, the boxes turn only by an orientation the photo is shown by: the
         // file's Exif (a raw's decoder), not one only an XMP packet states, and normal when it states none.
         if self.stored_regions {
-            return SidecarData { orientation: file_orientation_in(original, false), ..self };
+            // (an XMP saying the photo is upright turns nothing; it only keeps boxes from being taken for sideways ones)
+            let upright = self.orientation.filter(|o| *o == lightcraft_meta::Orientation::Normal);
+            return SidecarData { orientation: file_orientation_in(original, false).or(upright), ..self };
         }
         SidecarData { orientation: file_orientation(original).or(self.orientation), ..self }
     }

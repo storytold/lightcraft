@@ -319,7 +319,9 @@ pub(crate) fn start_from_file(s: &Session, p: &mut Photo, file: FileFacts, now: 
     // the photo is upright as the file's own orientation turns it, when the file states one
     // (after the check above: an orientation alone isn't a sidecar that said something)
     // (regions read as drawn on the photo as stored turn only by an orientation the photo is shown by)
-    let orientation = if sc.stored_regions { stated_orientation } else { orientation.or(sc.orientation) };
+    // (or by one saying it is upright, which turns nothing)
+    let any = orientation.or(sc.orientation);
+    let orientation = if sc.stored_regions { stated_orientation.or(any.filter(|o| *o == lightcraft_meta::Orientation::Normal)) } else { any };
     let sc = crate::sidecar::SidecarData { orientation, ..sc };
     let before = p.develop.profile.clone();
     let merged = crate::sidecar::merge_into(p, &sc, &s.lut_profiles, now);

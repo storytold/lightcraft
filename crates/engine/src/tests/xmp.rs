@@ -3964,6 +3964,60 @@ fn faces_on_a_photo_its_container_turns_go_the_way_its_exif_says() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// wanikhawar on #4378: a photo stretched to the other shape, not turned, keeps the size its boxes were drawn on, and
+/// the boxes stay where they are when it states that it is upright (Exif orientation 1, or only its XMP does). Apple's roll
+/// near 270 says the pixels were turned after all, one near 0 that they weren't. A photo that states no orientation
+/// gives nothing to tell a stretch by: its boxes go the way of an iPhone photo saved upright, whose app dropped it.
+/// The same under both `regionFrame` settings.
+#[test]
+fn faces_on_an_upright_photo_stretched_to_the_other_shape_stay() {
+    let src = temp_dir("regions-stretched");
+    let img = lightcraft_raster::Rgba8::from_fn(24, 32, |x, y| [(x * 7) as u8, (y * 9) as u8, 90, 255]);
+    let (written, turned) = ([0.2, 0.325, 0.3, 0.475], [0.525, 0.2, 0.675, 0.3]);
+    let silent = turned_face_packet(0).replace(r#" apple-fi:AngleInfoRoll="0""#, "");
+    assert!(!silent.contains("AngleInfoRoll"));
+    let says_upright = silent.replace(r#"rdf:about="""#, r#"rdf:about="" xmlns:tiff="http://ns.adobe.com/tiff/1.0/" tiff:Orientation="1""#);
+    assert_ne!(says_upright, silent);
+    let cases = [
+        ("no-roll", &silent, Some(1), written),
+        ("roll-0", &turned_face_packet(0), Some(1), written),
+        ("roll-270", &turned_face_packet(261), Some(1), turned),
+        ("only-xmp-says", &says_upright, None, written),
+        ("unstated", &silent, None, turned),
+    ];
+    for frame in ["detect", "stored"] {
+        for (name, xmp, orientation, want) in cases {
+            let exif = orientation.map(|o| {
+                use craft_tiff::{ByteOrder, IfdBuilder, TiffWriter, Value, tags as t};
+                let mut ifd0 = IfdBuilder::new();
+                ifd0.set(t::ORIENTATION, Value::Short(vec![o]));
+                TiffWriter::new(ByteOrder::Little, false).write(&[ifd0]).unwrap()
+            });
+            let file = src.join(format!("{frame}-{name}.jpg"));
+            let meta = lightcraft_codecs::EncodeMeta { exif: exif.as_deref(), xmp: Some(xmp), ..Default::default() };
+            std::fs::write(
+                &file,
+                lightcraft_codecs::encode_jpeg(&lightcraft_codecs::EncodeImage::rgba8(&img), 90, Default::default(), &meta).unwrap(),
+            )
+            .unwrap();
+            let mut s = Session::new().with_fs();
+            s.execute("library.xmpPreferences", &json!({"regionFrame": frame})).unwrap();
+            s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+            let id = only(&s);
+            let check = |s: &Session, when: &str| {
+                let r = s.catalog.photo(id).unwrap().meta.regions[0].rect;
+                let got = [r.x0, r.y0, r.x1, r.y1];
+                assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9), "{frame}, {name}, {when}: {got:?}");
+            };
+            check(&s, "imported");
+            let read = s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+            assert_eq!(read["failed"], json!([]), "{read}");
+            check(&s, "read again");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&src);
+}
+
 /// An iPhone photo shot with the phone upside down and saved upright (as iCloud's JPEG download is): the shape doesn't
 /// say so, but Apple's `AngleInfoRoll` near 180 on most faces does. The boxes are turned half round, once, when the
 /// file states no orientation or states that half turn; one that states Normal shows faces that are upside down in

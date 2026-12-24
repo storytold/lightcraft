@@ -287,7 +287,8 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
         let (shown_by, stored) = match lightcraft_meta::exif_orientation(bytes) {
             Some(made) if o == Orientation::Normal && made.swaps_axes() => (Some(made), (size.1, size.0)),
             Some(Orientation::Rotate180) if o == Orientation::Normal => (Some(Orientation::Rotate180), size),
-            None if o == Orientation::Normal => (None, size),
+            // (an XMP saying the photo is upright is as good as an Exif that does)
+            None if o == Orientation::Normal => (xmp.metadata.orientation.filter(|o| *o == Orientation::Normal), size),
             _ => (Some(o), size),
         };
         meta.regions = xmp.metadata.regions;

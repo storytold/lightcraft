@@ -63,8 +63,8 @@ impl XmpData {
     /// ([`crate::place_regions`]). Apple's face regions say how each face leans on the frame they were drawn on
     /// (`apple-fi:AngleInfoRoll`, degrees): about 180 on most of the faces, counting those that don't say, is a photo
     /// shot with the phone upside down (Exif orientation 3); else by the first region that says, about 270 is one shot
-    /// upright on a phone held the usual way (6), about 90 one held the other way (8). Without that, the usual way.
-    pub fn regions_turn(&self) -> crate::Orientation {
+    /// upright on a phone held the usual way (6), about 90 one held the other way (8). `None` when they tell no turn.
+    pub fn regions_turn(&self) -> Option<crate::Orientation> {
         let regions = self.values.get("mwg-rs:Regions").and_then(|r| r.field("mwg-rs:RegionList")).map_or(&[][..], XmpValue::items);
         // most of them, not one: a face can lie upside down, or be something Apple took for one
         let (mut faces, mut upside_down) = (0usize, 0usize);
@@ -73,11 +73,12 @@ impl XmpData {
             upside_down += usize::from(apple_roll(r).is_some_and(|roll| (135.0..225.0).contains(&roll)));
         }
         if upside_down * 2 > faces {
-            return crate::Orientation::Rotate180;
+            return Some(crate::Orientation::Rotate180);
         }
-        match regions.iter().find_map(apple_roll) {
-            Some(r) if (45.0..135.0).contains(&r) => crate::Orientation::Rotate270,
-            _ => crate::Orientation::Rotate90,
+        match regions.iter().find_map(apple_roll)? {
+            r if (45.0..135.0).contains(&r) => Some(crate::Orientation::Rotate270),
+            r if (225.0..315.0).contains(&r) => Some(crate::Orientation::Rotate90),
+            _ => None,
         }
     }
 }
