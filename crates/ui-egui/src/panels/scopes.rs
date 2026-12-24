@@ -6,6 +6,11 @@
 //! of the one in front. Only the plots that are drawn are measured, so a scope behind a tab costs nothing, and it
 //! keeps its last plot to show at once when it comes forward.
 //!
+//! Unless the workspace is locked, a scope's tab can be dragged off the strip to a dock spot or a floating window
+//! ([`crate::docking::ScopeDrag`]), and a scope's dock panel dragged back onto the strip or the histogram
+//! ([`take_panels`]; Ctrl or Cmd at the release leaves it to the dock, which floats it). Both run `view.scopePlace`,
+//! and a cancelled drag changes nothing.
+//!
 //! Every scope measures one small render of the photo ([`Slot::Scopes`], kept as
 //! [`crate::render::ScopeFrame`]) in the colour space the user chose ([`crate::state::UiState::scope_space`],
 //! sRGB unless set; each scope's settings menu), requested only while a scope is on. A measurement is
@@ -22,12 +27,16 @@
 //! through `marker`, which also applies the selected area (no marker outside it) and reads the colour with
 //! `color_at` itself.
 
+use craft::behavior::dock::Layout;
 use craft::theme::TypeRole;
+use craft::ui::contract::{DropMark, DropOperation, DropTarget, DropZone, ListDrag};
+use craft::ui::docking::{DragUnit, GroupDrag, PanelDrag, PanelKey};
+use craft::ui::runtime::drag;
 use egui::{Pos2, Rect};
 use lightcraft_catalog::PhotoId;
 
 use crate::LightcraftApp;
-use crate::docking::{Panel, ScopePlace};
+use crate::docking::{Panel, ScopeDrag, ScopePlace, dragged_scopes};
 use crate::render::{ScopeFrame, ScopeMeasurement, Slot};
 use crate::state::{BeforeAfter, RightPanel, Scope};
 use crate::theme::Tokens;
@@ -277,32 +286,127 @@ pub(super) fn place_rows(ui: &mut egui::Ui, scope: Scope, current: ScopePlace, l
     }
 }
 
-/// What a settings menu's move says once done.
+/// What a move says once done.
 fn moved_message(scope: Scope, place: ScopePlace) -> &'static str {
     use crate::i18n::tr;
     match (scope, place) {
         (Scope::Vectorscope, ScopePlace::Column) => tr("Vectorscope moved to its own column"),
         (Scope::Vectorscope, ScopePlace::Below) => tr("Vectorscope moved below the photo view"),
         (Scope::Vectorscope, ScopePlace::Floating) => tr("Vectorscope floating"),
-        (Scope::Vectorscope, _) => tr("Vectorscope back under the histogram"),
+        (Scope::Vectorscope, ScopePlace::Docked) => tr("Vectorscope moved to a dock panel"),
+        (Scope::Vectorscope, ScopePlace::Histogram) => tr("Vectorscope back under the histogram"),
         (Scope::Waveform, ScopePlace::Column) => tr("Waveform moved to its own column"),
         (Scope::Waveform, ScopePlace::Below) => tr("Waveform moved below the photo view"),
         (Scope::Waveform, ScopePlace::Floating) => tr("Waveform floating"),
-        (Scope::Waveform, _) => tr("Waveform back under the histogram"),
+        (Scope::Waveform, ScopePlace::Docked) => tr("Waveform moved to a dock panel"),
+        (Scope::Waveform, ScopePlace::Histogram) => tr("Waveform back under the histogram"),
     }
 }
 
-/// Move `scope` as its settings menu asked, and say so. Keyboard focus follows it to its dock panel.
+/// Move `scope` as its settings menu asked.
 pub(super) fn move_scope(app: &mut LightcraftApp, ui: &egui::Ui, scope: Scope, place: ScopePlace) {
-    match app.run("view.scopePlace", serde_json::json!({"scope": scope, "place": place.name()})) {
-        Ok(_) => {
-            app.toast(ui.ctx(), moved_message(scope, place));
-            if place != ScopePlace::Histogram {
-                app.dock_focus = Some(Panel::of_scope(scope));
-                ui.ctx().request_repaint();
+    run_place(app, ui.ctx(), scope, serde_json::json!({"scope": scope, "place": place.name()}));
+}
+
+/// Run `view.scopePlace` with `params`, which move `scope`, and say where it ended up. Keyboard focus follows it to its
+/// dock panel.
+pub(crate) fn run_place(app: &mut LightcraftApp, ctx: &egui::Context, scope: Scope, params: serde_json::Value) {
+    match place_scope(app, ctx, scope, params) {
+        Ok(place) => app.toast(ctx, moved_message(scope, place)),
+        Err(error) => app.toast(ctx, error),
+    }
+}
+
+/// Run `view.scopePlace` with `params`, which move `scope`, without saying so: the place it ended up in.
+fn place_scope(app: &mut LightcraftApp, ctx: &egui::Context, scope: Scope, params: serde_json::Value) -> Result<ScopePlace, String> {
+    let result = app.run("view.scopePlace", params)?;
+    let place = result["place"].as_str().and_then(ScopePlace::parse).unwrap_or(ScopePlace::Histogram);
+    if place != ScopePlace::Histogram {
+        app.dock_focus = Some(Panel::of_scope(scope));
+        ctx.request_repaint();
+    }
+    Ok(place)
+}
+
+/// The strip and the histogram over it, as the place a scope's dock panel is dropped to come back.
+struct StripTarget<'a> {
+    layout: &'a Layout<Panel>,
+    area: Rect,
+}
+
+impl StripTarget<'_> {
+    fn take(&self, unit: &DragUnit<Panel>, op: DropOperation) -> Option<Vec<Scope>> {
+        if !matches!(op, DropOperation::Move) {
+            return None;
+        }
+        dragged_scopes(self.layout, unit)
+    }
+}
+
+impl DropTarget<PanelDrag> for StripTarget<'_> {
+    type Drop = Vec<Scope>;
+
+    fn accept(&self, payload: &PanelDrag, _: Pos2, op: DropOperation) -> Option<Vec<Scope>> {
+        let panel = Scope::ALL.into_iter().map(Panel::of_scope).find(|panel| PanelKey::of(panel) == payload.panel)?;
+        self.take(&DragUnit::Panel(panel), op)
+    }
+
+    fn mark(&self, _: &Vec<Scope>) -> DropMark {
+        DropMark::region(self.area)
+    }
+}
+
+impl DropTarget<GroupDrag<Panel>> for StripTarget<'_> {
+    type Drop = Vec<Scope>;
+
+    fn accept(&self, payload: &GroupDrag<Panel>, _: Pos2, op: DropOperation) -> Option<Vec<Scope>> {
+        self.take(&payload.unit, op)
+    }
+
+    fn mark(&self, _: &Vec<Scope>) -> DropMark {
+        DropMark::region(self.area)
+    }
+}
+
+/// Takes the dock panels of scopes dropped on `rect`, the histogram and the strip under it.
+pub(crate) fn take_panels(app: &mut LightcraftApp, ui: &egui::Ui, rect: Rect) {
+    if !crate::panels::detail::host::live(ui) || app.drawing_offscreen || !rect.is_positive() {
+        return;
+    }
+    let area = rect.intersect(ui.clip_rect());
+    app.scope_strip = Some(area);
+    // Ctrl or Cmd at the release means "do not dock": the dock's own target takes it, as it did before this one
+    if drag::drop_modifiers(ui.ctx()).cmd {
+        return;
+    }
+    if app.ui.docking.as_ref().is_none_or(|workspace| workspace.locked) {
+        return;
+    }
+    // the unit is named in the layout the dock drew, where a narrow window merges columns the saved one keeps apart
+    let dropped = {
+        let Some(drawn) = crate::docking::drawn_workspace(app) else { return };
+        let target = StripTarget { layout: drawn.layout(), area };
+        let zone = DropZone::new(ui.layer_id(), area);
+        let owner = egui::Id::unique("lc-scope-strip-drop");
+        drag::zone_target::<GroupDrag<Panel>, _>(ui, owner, zone, &target).or_else(|| drag::zone_target::<PanelDrag, _>(ui, owner, zone, &target))
+    };
+    let mut back = Vec::new();
+    let mut failed = None;
+    for scope in dropped.into_iter().flatten() {
+        match place_scope(app, ui.ctx(), scope, serde_json::json!({"scope": scope, "place": ScopePlace::Histogram.name()})) {
+            Ok(_) => back.push(scope),
+            Err(error) => {
+                failed = Some(error);
+                break;
             }
         }
-        Err(error) => app.toast(ui.ctx(), error),
+    }
+    // one drop, one toast: the app keeps a single slot, so one per scope would leave only the last
+    match (failed, back.as_slice()) {
+        (Some(error), _) => app.toast(ui.ctx(), error),
+        (None, [scope]) => app.toast(ui.ctx(), moved_message(*scope, ScopePlace::Histogram)),
+        (None, [_, _, ..]) => app.toast(ui.ctx(), crate::i18n::tr("Vectorscope and Waveform back under the histogram")),
+        (None, []) => {}
     }
 }
 
@@ -321,16 +425,16 @@ fn tabs(app: &mut LightcraftApp, ui: &mut egui::Ui, front: Scope) {
     // where the card's title starts
     let t = crate::theme::Tokens::get(ui.ctx());
     let width = ui.available_width();
+    let locked = app.ui.docking.as_ref().is_some_and(|workspace| workspace.locked);
     let framed = egui::Frame::new()
         .fill(t.field)
         .inner_margin(egui::Margin { left: TABS_INSET, right: TABS_INSET, top: TABS_TOP, bottom: TABS_BOTTOM })
         .show(ui, |ui| {
             ui.set_width(width - f32::from(TABS_INSET) * 2.0);
-            TabStrip::new(crate::i18n::tr("Scopes").to_owned()).kind(TabKind::Text).shown(front).natural_height(true).show_items(
-                ui,
-                &source,
-                &mut |key, _| Tab::new(names.iter().find(|t| t.0 == *key).map_or_else(String::new, |t| t.1.clone())),
-            )
+            let tabs = TabStrip::new(crate::i18n::tr("Scopes").to_owned()).kind(TabKind::Text).shown(front).natural_height(true);
+            // a tab drags out to the dock, unless the workspace is locked
+            tabs.drag_payload(move |drag: &ListDrag<Scope>| (!locked).then_some(ScopeDrag(drag.grabbed)))
+                .show_items(ui, &source, &mut |key, _| Tab::new(names.iter().find(|t| t.0 == *key).map_or_else(String::new, |t| t.1.clone())))
         });
     let out = framed.inner;
     let card = framed.response.rect;

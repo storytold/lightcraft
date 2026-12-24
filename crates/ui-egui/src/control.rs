@@ -447,6 +447,9 @@ fn command_request(req: &ControlRequest) -> Result<(&str, Value), &'static str> 
 /// one-line prompts stay open on an error, as with their buttons.
 fn dialog_stays_open<T>(app: &LightcraftApp, d: &crate::state::Dialog, r: &Result<T, String>) -> bool {
     (r.is_err()
+        // (an album dialog or a prompt asked in another library closes: nothing makes it go through)
+        && !crate::dialogs::asked_in_another_library(app, d)
+        && !crate::dialogs::prompted_in_another_library(app, d)
         && (d.waits_for_path_copy()
             || matches!(
                 d,
@@ -761,9 +764,11 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
         "ui.dialog.confirm" => match app.ui.dialog.take() {
             Some(mut d) => {
                 let r = crate::dialogs::confirm_open_dialog(app, &mut d);
-                // a refused one-line prompt says why on screen, as with its button; a folder made says where
+                // a refused one-line prompt says why on screen, as with its button, and so does an album dialog asked
+                // in another library (it closes); a folder made says where
                 match (&r, &d) {
                     (Err(e), crate::state::Dialog::TextPrompt { .. }) => app.toast_error(ctx, e.clone()),
+                    (Err(e), _) if crate::dialogs::asked_in_another_library(app, &d) => app.toast_error(ctx, e.clone()),
                     (Ok(made), crate::state::Dialog::TextPrompt { .. }) => crate::dialogs::toast_created_folder(app, ctx, &d, made),
                     _ => {}
                 }
@@ -882,11 +887,29 @@ pub(crate) fn export_selection(app: &mut LightcraftApp) -> Vec<lightcraft_catalo
     ids
 }
 
+/// Export `ids` here and now, on this thread. As in the background and in a headless export, a photo of a batch that fails
+/// is an error in the results and the rest is still exported; a single photo's error, or that of a batch where every photo
+/// failed, is the export's (issue #6736).
+fn export_here(
+    app: &mut LightcraftApp,
+    ids: &[lightcraft_catalog::PhotoId],
+    opts: &lightcraft_engine::export::ExportOptions,
+    to: &lightcraft_engine::export::Destination,
+) -> Result<Vec<Value>, String> {
+    use lightcraft_engine::export::{Disk, all_failed, prepare_batch, run_batch};
+    let write = app.services.write.as_mut().ok_or("no writer")?;
+    let disk = Disk { publish_new: app.services.publish_new, ..Disk::native() };
+    let items = prepare_batch(&mut app.session, ids, opts)?;
+    let single = items.len() == 1;
+    let files = run_batch(items, opts, to, &mut |path, bytes| write(path, bytes), disk, single, &mut |_, _| true)?;
+    all_failed(&files).map_or(Ok(files), Err)
+}
+
 /// Export the selected photos (UI command `app.export`). Params: see
 /// [`lightcraft_engine::export::ExportOptions::from_json`], plus `dir` (output folder) or `path`
 /// (exact output file, single photo), `ids` (default: the selection, else the active photo).
 pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
-    use lightcraft_engine::export::{Destination, ExportOptions, export_batch};
+    use lightcraft_engine::export::{Destination, ExportOptions};
     let p = &app.session.export_params(p)?;
     // the format follows `path` (JPEG when it names none), and `bitDepth` is checked against it
     let opts = ExportOptions::from_params(p).map_err(|e| e.to_string())?;
@@ -944,9 +967,7 @@ pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String
             Some(after) => after,
             None => app.session.after_export(&opts)?,
         };
-        let w = app.services.write.as_mut().ok_or("no writer")?;
-        let disk = lightcraft_engine::export::Disk { publish_new: app.services.publish_new, ..lightcraft_engine::export::Disk::native() };
-        let files = export_batch(&mut app.session, &ids, &opts, &to, &mut |path, bytes| w(path, bytes), disk)?;
+        let files = export_here(app, &ids, &opts, &to)?;
         let mut out = json!({"files": files});
         // Photos may take minutes (and waits for the permission prompt): in the desktop app on a
         // worker, never on this (UI) thread; the app announces the outcome and
