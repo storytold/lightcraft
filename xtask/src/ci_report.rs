@@ -867,6 +867,8 @@ mod tests {
                 device_src.contains("device_type == wgpu::DeviceType::Cpu") && device_src.contains(refusal),
                 "{module}: {device} no longer refuses a software adapter with \"{refusal}\""
             );
+            // a runner that started honouring the opt-in would run here: its skips are then real ones
+            assert!(!device_src.contains("software_allowed") && !device_src.contains("ALLOW_SOFTWARE"), "{module}: {device} reads the opt-in");
         }
     }
 
