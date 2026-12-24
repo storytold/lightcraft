@@ -698,6 +698,44 @@ fn v18_and_v19_can_still_journal_source_facts_during_a_deferred_lens_upgrade() {
     }
 }
 
+/// A blocked snapshot upgrade must leave earlier features writable. Check the
+/// next format as well so a newly added field cannot borrow its predecessor's stamp.
+#[test]
+fn deferred_upgrades_only_block_changes_the_snapshot_cannot_replay() {
+    for version in 19..=29 {
+        let (base, _, _) = legacy_parts();
+        let id = base.photos().next().unwrap().id;
+        let files = MemStore::new();
+        files.set(SNAPSHOT, snap_at(version, &base, ""));
+        let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+        let (mut journal, mut catalog, _) = Journal::open(Box::new(store)).unwrap();
+        let mut check = |op, allowed| {
+            let batch = Op::Batch { ops: vec![op] };
+            let before = files.get(LOG);
+            assert_eq!(journal.append(&[batch]).is_ok(), allowed, "format {version}");
+            assert_eq!(files.get(LOG) != before, allowed, "format {version}");
+        };
+        let lens = serde_json::from_value(serde_json::json!({
+            "vignette": {"k": {"attenuation": [-0.8, -0.3, 0.05]}, "center": {"x":0.5,"y":0.5}, "radius":0.6},
+            "source": lightcraft_develop::LensSource::Chosen
+        }))
+        .unwrap();
+        check(Op::SetEmbeddedLens { id, lens: Some(lens) }, version >= 20);
+        let mut album = Album::new(catalog.alloc_album_id(), "Without a caption");
+        album.smart = Some(Box::new(Filter { missing: Some("caption".into()), ..Default::default() }));
+        check(Op::AddAlbum { album }, version >= 21);
+        // A catalog with recipe support can still be too old for a JPEG-only album.
+        let mut meta = catalog.photo(id).unwrap().meta.clone();
+        meta.fuji_recipe_known = true;
+        check(Op::SetMeta { id, meta: Box::new(meta) }, version >= 28);
+        let mut jpeg = Album::new(catalog.alloc_album_id(), "JPEG");
+        jpeg.smart = Some(Box::new(Filter { jpeg_only: true, ..Default::default() }));
+        check(Op::AddAlbum { album: jpeg }, version >= 29);
+
+        check(Op::SetRating { id, rating: 4 }, true);
+    }
+}
+
 /// A reader through v22 would lose the raw alias on Add or refuse to replay a legacy DNG repair.
 #[test]
 fn dng_origins_wait_for_the_snapshot_upgrade_and_replay_together() {
@@ -776,6 +814,8 @@ fn op_variants_are_versioned() {
             Op::SetAlbumPhotoOrder { .. } => 26,
         }
     }
+    /// v30: `DevelopSettings.infrared`.
+    /// v29: `Filter.jpeg_only`.
     /// v28: `Meta.fuji_recipe`, `Meta.fuji_recipe_known` and `Meta.fuji_recipe_recheck`.
     /// v27: `Photo.dng_origin`.
     /// v26: `Album.photo_order`; v25: `Meta.film_stock`, `film_camera` and `film_lens`.
@@ -784,7 +824,7 @@ fn op_variants_are_versioned() {
     /// v20: `EmbeddedVignette.k` attenuation; v19: `Negative.measure_border`;
     /// v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
     /// Earlier fields include the lens lookup stamp (v16), denoiser choice (v15), rank (v14) and Lens Blur (v13).
-    const NEWEST_FIELDS: u32 = 28;
+    const NEWEST_FIELDS: u32 = 30;
     let newest = since(&Op::SetDngOrigin { id: PhotoId(1), origin: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
@@ -829,6 +869,78 @@ fn fuji_recipes_wait_for_the_snapshot_upgrade_and_replay() {
     assert_eq!(reopened.photo(id).unwrap().meta, meta);
     let absent = &reopened.photo(added_id).unwrap().meta;
     assert!(absent.fuji_recipe_known && absent.fuji_recipe.is_none());
+}
+
+#[test]
+fn infrared_edits_wait_for_a_durable_upgrade() {
+    let (base, log, _) = legacy_parts();
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(28, &base, ""));
+    files.set(LOG, log.into_bytes());
+    let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, mut catalog, report) = Journal::open(Box::new(blocked)).unwrap();
+    assert_eq!(report.upgraded_from, None);
+
+    let photo = catalog.photos().next().unwrap();
+    let id = photo.id;
+    let mut meta = photo.meta.clone();
+    meta.fuji_recipe_known = true;
+    let settings = Arc::new(DevelopSettings { infrared: true, ..(*photo.develop).clone() });
+    let op = Op::Batch { ops: vec![Op::SetDevelop { id, settings, label: "Infrared".into(), edited: None }] };
+    let before = files.get(LOG);
+    assert!(journal.needs_snapshot_for(std::slice::from_ref(&op)));
+    assert!(journal.append(std::slice::from_ref(&op)).is_err());
+    assert_eq!(files.get(LOG), before);
+    let compatible = Op::SetRating { id, rating: 5 };
+    catalog.apply(compatible.clone()).unwrap();
+    journal.append(&[compatible]).unwrap();
+    let mut recipe = [Op::SetMeta { id, meta: Box::new(meta.clone()) }];
+    journal.omit_deferred_recipes(&mut recipe);
+    journal.append(&recipe).unwrap();
+    drop(journal);
+
+    let (mut journal, mut catalog, report) = Journal::open(Box::new(files.clone())).unwrap();
+    assert_eq!(report.upgraded_from, Some(28));
+    assert_eq!(snapshot_version(&files), u64::from(VERSION));
+    catalog.apply(op.clone()).unwrap();
+    journal.append(&[op]).unwrap();
+    drop(journal);
+    let (_, reopened, _) = Journal::open(Box::new(files)).unwrap();
+    let photo = reopened.photo(id).unwrap();
+    assert!(photo.develop.infrared);
+    assert_eq!(photo.rating, 5);
+    assert_eq!(photo.meta, meta);
+}
+
+#[test]
+fn older_catalogs_already_carrying_infrared_require_an_upgrade() {
+    let (base, _, _) = legacy_parts();
+    let id = base.photos().next().unwrap().id;
+    let settings = Arc::new(DevelopSettings { infrared: true, ..DevelopSettings::default() });
+    let step = HistoryStep { label: "Infrared".into(), settings, start: false };
+    let op = Op::Batch { ops: vec![Op::PushHistory { id, step }] };
+    let mut edited = base.clone();
+    edited.apply(op.clone()).unwrap();
+
+    for version in [27, 28, 29] {
+        for (snapshot, log) in
+            [(snap_at(version, &base, ""), format!("{}\n", encode_record(3, &op)).into_bytes()), (snap_at(version, &edited, ""), vec![])]
+        {
+            let files = MemStore::new();
+            files.set(SNAPSHOT, snapshot.clone());
+            files.set(LOG, log.clone());
+            let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+            let error = Journal::open(Box::new(blocked)).err().expect("infrared settings require the upgrade");
+            assert!(matches!(error, CatalogError::Io(message) if message.contains("can't be upgraded")));
+            assert_eq!((files.get(SNAPSHOT), files.get(LOG)), (Some(snapshot), Some(log)));
+
+            let (_, catalog, report) = Journal::open(Box::new(files.clone())).unwrap();
+            assert_eq!(report.upgraded_from, Some(version));
+            assert!(catalog.photo(id).unwrap().history.last().unwrap().settings.infrared);
+            let (_, reopened, _) = Journal::open(Box::new(files)).unwrap();
+            assert!(reopened.photo(id).unwrap().history.last().unwrap().settings.infrared);
+        }
+    }
 }
 
 #[test]
@@ -1266,6 +1378,35 @@ fn a_library_on_disk_that_cannot_be_kept_leaves_nothing_lying_about() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Older builds would show all image formats if the library failed to upgrade in place.
+#[test]
+fn jpeg_smart_albums_wait_for_a_current_snapshot() {
+    let (base, _, _) = legacy_parts();
+    for version in [20, 25, 27, 28] {
+        let files = MemStore::new();
+        files.set(SNAPSHOT, snap_at(version, &base, ""));
+        let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+        let (mut journal, mut c, _) = Journal::open(Box::new(store)).unwrap();
+        let mut album = Album::new(c.alloc_album_id(), "JPEG only");
+        let id = album.id;
+        let rules = Box::new(Filter { jpeg_only: true, ..Default::default() });
+        album.smart = Some(rules.clone());
+        let before = files.get(LOG);
+        let add = Op::AddAlbum { album };
+        assert!(journal.append(std::slice::from_ref(&add)).is_err(), "format {version}");
+        assert!(journal.append(&[Op::SetAlbumRules { id, rules }]).is_err());
+        assert_eq!(files.get(LOG), before);
+        drop(journal);
+
+        let (mut journal, _, upgrade) = Journal::open(Box::new(files.clone())).unwrap();
+        assert_eq!(upgrade.upgraded_from, Some(version));
+        journal.append(&[add]).unwrap();
+        drop(journal);
+        let (_, reopened, _) = Journal::open(Box::new(files)).unwrap();
+        assert!(reopened.album(id).unwrap().smart.as_ref().unwrap().jpeg_only);
+    }
+}
+
 /// A format 18 reader would accept these records but treat the smart album as unfiltered.
 #[test]
 fn missing_metadata_smart_albums_wait_for_a_current_snapshot() {
@@ -1298,29 +1439,41 @@ fn missing_metadata_smart_albums_wait_for_a_current_snapshot() {
 #[test]
 fn nested_missing_rules_wait_for_the_upgrade_but_older_rules_still_append() {
     let (base, log, _) = legacy_parts();
-    let files = MemStore::new();
-    files.set(SNAPSHOT, snap_at(18, &base, ""));
-    files.set(LOG, log.into_bytes());
-    let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
-    let (mut journal, mut c, _) = Journal::open(Box::new(store)).unwrap();
     let grouped = |field: &str, value: &str| -> Box<Filter> {
         serde_json::from_value(serde_json::json!({"ruleSet":{"rules":[
             {"group":{"match":"none","rules":[{"field":field, "op":"is", "value":value}]}}
         ]}}))
         .unwrap()
     };
-    let id = c.alloc_album_id();
-    let mut album = Album::new(id, "With caption");
+    for version in 18..=20 {
+        let files = MemStore::new();
+        files.set(SNAPSHOT, snap_at(version, &base, ""));
+        files.set(LOG, log.as_bytes().to_vec());
+        let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+        let (mut journal, mut c, _) = Journal::open(Box::new(store)).unwrap();
+        let id = c.alloc_album_id();
+        let mut album = Album::new(id, "With caption");
+        album.smart = Some(grouped("missing", "caption"));
+        let before = files.get(LOG);
+        assert!(journal.append(&[Op::AddAlbum { album: album.clone() }]).is_err(), "format {version}");
+        assert_eq!(files.get(LOG), before);
+        album.smart = Some(grouped("flag", "pick"));
+        journal.append(&[Op::AddAlbum { album }]).unwrap();
+        let before = files.get(LOG);
+        let edit = Op::SetAlbumRules { id, rules: grouped("missing", "caption") };
+        assert!(journal.append(&[Op::Batch { ops: vec![edit] }]).is_err(), "format {version}");
+        assert_eq!(files.get(LOG), before);
+    }
+
+    // A reader that understands missing metadata can still read these rules,
+    // even while the snapshot for JPEG-only filters is blocked.
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(21, &base, ""));
+    let store = Refusing { files, refuse: |name| name == SNAPSHOT };
+    let (mut journal, mut c, _) = Journal::open(Box::new(store)).unwrap();
+    let mut album = Album::new(c.alloc_album_id(), "With caption");
     album.smart = Some(grouped("missing", "caption"));
-    let before = files.get(LOG);
-    assert!(journal.append(&[Op::AddAlbum { album: album.clone() }]).is_err());
-    assert_eq!(files.get(LOG), before);
-    album.smart = Some(grouped("flag", "pick"));
     journal.append(&[Op::AddAlbum { album }]).unwrap();
-    let before = files.get(LOG);
-    let edit = Op::SetAlbumRules { id, rules: grouped("missing", "caption") };
-    assert!(journal.append(&[Op::Batch { ops: vec![edit] }]).is_err());
-    assert_eq!(files.get(LOG), before);
 }
 
 /// Given an older library whose upgrade can't be written, when it is opened, then it opens as it

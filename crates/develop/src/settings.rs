@@ -229,6 +229,9 @@ pub struct DevelopSettings {
     /// `hash64` (and every cached preview stays valid).
     #[serde(skip_serializing_if = "Negative::is_default")]
     pub negative: Negative,
+    /// Fit this RAW's colour to its infrared preview. This belongs to the photo, not a creative profile.
+    #[serde(skip_serializing_if = "is_false")]
+    pub infrared: bool,
     pub profile: Profile,
     pub treatment: Treatment,
     pub wb: WhiteBalance,
@@ -274,6 +277,7 @@ impl Default for DevelopSettings {
             version: SCHEMA_VERSION,
             process: ProcessVersion::LATEST,
             negative: Negative::default(),
+            infrared: false,
             profile: Profile::default(),
             treatment: Treatment::Color,
             wb: WhiteBalance::default(),
@@ -767,8 +771,19 @@ impl Default for ToneCurve {
 }
 
 impl ToneCurve {
+    /// Fewer than two distinct x values (counted as the spline counts them: finite points sorted by x,
+    /// those within 1e-9 of the one before merged, which it draws as the identity), or points on the
+    /// diagonal that reach both corners. Ends moved in along the diagonal are not: the curve holds flat
+    /// below the black point and above the white one.
     pub fn point_curve_is_identity(pts: &[Point]) -> bool {
-        pts.is_empty() || pts.iter().all(|p| (p.x - p.y).abs() < 1e-9)
+        let mut p: Vec<&Point> = pts.iter().filter(|p| p.x.is_finite() && p.y.is_finite()).collect();
+        p.sort_by(|a, b| a.x.total_cmp(&b.x));
+        p.dedup_by(|a, b| (a.x - b.x).abs() < 1e-9);
+        if p.len() < 2 {
+            return true;
+        }
+        let (lo, hi) = (p[0].x, p[p.len() - 1].x);
+        p.iter().all(|p| (p.x - p.y).abs() < 1e-9) && lo <= 1e-9 && hi >= 1.0 - 1e-9
     }
 }
 
