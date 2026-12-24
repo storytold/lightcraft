@@ -3822,6 +3822,7 @@ fn a_catalog_photo_keeping_its_own_profile_is_reported() {
         group: "Catalog Kept".into(),
         file: String::new(),
         look: Some(crate::cmd::lut_profiles::LookInfo { camera_model: "Synthetic S1".into(), ..Default::default() }),
+        imported_as: None,
     };
     let data_naming = |s: &crate::Session| {
         let mut data = sample();
@@ -4041,6 +4042,7 @@ fn an_untouched_catalog_photo_and_a_kept_own_profile() {
         group: "Untouched Kept".into(),
         file: String::new(),
         look: Some(crate::cmd::lut_profiles::LookInfo { camera_model: "Synthetic S1".into(), ..Default::default() }),
+        imported_as: None,
     };
     let library = || {
         let mut s = crate::Session::new();
@@ -4159,6 +4161,7 @@ fn an_untouched_later_row_of_a_staged_record_gives_it_the_rows_own_develop_state
         group: "Staged Kept".into(),
         file: String::new(),
         look: Some(crate::cmd::lut_profiles::LookInfo { camera_model: "Synthetic S1".into(), ..Default::default() }),
+        imported_as: None,
     };
     let session = |preset: bool| {
         let mut s = crate::Session::new();
@@ -4290,6 +4293,7 @@ fn an_edited_later_row_after_an_untouched_one_gives_the_record_the_rows_own_deve
         group: "Edited Later".into(),
         file: String::new(),
         look: Some(crate::cmd::lut_profiles::LookInfo { camera_model: "Synthetic S1".into(), ..Default::default() }),
+        imported_as: None,
     };
     let session = |preset: bool| {
         let mut s = crate::Session::new();
