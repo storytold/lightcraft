@@ -555,10 +555,24 @@ mod tests {
         assert_eq!(cache_key(), first, "restored semantic data restores the camera key");
         assert!(session.loupe_job(id, 64, 64, true).unwrap().cached_view().is_some(), "restoring the snapshot restores its view identity");
 
-        // A saved profile applies at once: the lookup returns it and the camera key changes.
+        // A saved profile applies at once: the lookup returns it, the camera key changes and so does what the photo is
+        // decoded as, and a raw decoded before is not used again (issue #6670).
+        let raw = lightcraft_pipeline::SourceInfo { raw: true, as_shot_temp: 4321.0, ..Default::default() };
+        let level = crate::media::SourceLevel::Preview;
+        let decoded = crate::media::DecodedSource::new(std::sync::Arc::new(lightcraft_raster::Rgb32f::new(8, 8)), Some(raw));
+        session.media.insert_source(id, level, decoded.clone());
+        let decoded_as = session.wb_source_key(id);
+        assert!(session.media.get(id, level).is_some());
+        let as_shot = session.source_info(id).as_shot_temp;
+        assert_eq!(as_shot, 4321.0);
         let mut replacement = profile.clone();
         replacement.samples *= 100;
         save(&replacement, &directory).unwrap();
+        assert_ne!(session.source_info(id).as_shot_temp, as_shot, "what the old decode said no longer counts");
+        assert!(session.media.get(id, level).is_none(), "the old decode is not used");
+        session.media.insert_source(id, level, decoded);
+        assert!(session.media.get(id, level).is_none(), "nor kept when it ends only now");
+        assert!(session.wb_source_key(id) != decoded_as);
         assert_ne!(cache_key_for(Some(&directory)), profile_key, "the saved profile changes the camera profile fingerprint");
         assert_eq!(get(&profile.model).as_deref(), Some(&replacement), "a saved profile replaces the loaded one");
         assert_ne!(cache_key(), first, "a saved profile changes the camera render key");
