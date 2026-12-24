@@ -9,7 +9,7 @@ use craft::behavior::dock::{
 use craft::behavior::{Axis, CancelReason};
 use craft::host::target::WindowKind;
 use craft::ui::contract::{Bind, BodyCx, PlainData, SizeLimits, Tracked};
-use craft::ui::docking::{DockConfig, DockPanels, GroupAt, PanelSpec, PanelSpecs};
+use craft::ui::docking::{DockConfig, DockPanels, GroupAt, IconicSizes, PanelSpec, PanelSpecs, WindowColumn};
 use craft::ui::patterns::dock::DockArea;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
@@ -562,18 +562,44 @@ pub(crate) fn floating_window_at(ctx: &egui::Context, pos: egui::Pos2) -> bool {
 /// Whether `test` holds for the frame of a floating dock window, as the last pass drew it.
 fn any_floating_frame(ctx: &egui::Context, test: impl Fn(egui::Rect) -> bool) -> bool {
     let (rendered, bounds) =
-        ctx.data(|data| (data.get_temp::<Option<Arc<Workspace>>>(rendered_key()), data.get_temp::<(egui::Rect, f32)>(float_bounds_key())));
+        ctx.data(|data| (data.get_temp::<Option<Arc<Workspace>>>(rendered_key()), data.get_temp::<(egui::Rect, f32, bool)>(float_bounds_key())));
     let Some(Some(rendered)) = rendered else { return false };
     rendered.layout().floating.iter().any(|window| {
-        let Some((bounds, chrome)) = bounds else { return test(window.rect) };
+        let Some((bounds, chrome, rtl)) = bounds else { return test(window.rect) };
         // DockArea uses the first panel's limits for the entire floating frame, before fitting it to the body.
         let Some(&anchor) = window.panels().next() else { return false };
         let limits = panel_limits(anchor).around(egui::vec2(0.0, chrome));
         let frame = egui::Rect::from_min_size(window.rect.min, limits.clamp(window.rect.size()));
+        let frame = held_frame(ctx, window, frame, (bounds, chrome, rtl)).unwrap_or(frame);
         let mut rect = craft::ui::contract::keep_inside(frame, bounds).intersect(bounds);
         rect.min.y = rect.min.y.min(window.rect.top());
         test(rect)
     })
+}
+
+/// Where DockArea draws a window whose column is collapsed to icons, or whose every group is minimized: the column
+/// fixes the height (and for icons the width), while the saved rect keeps the expanded size. `frame` is the rect
+/// within the panel limits, `(bounds, chrome, rtl)` what the last pass recorded. `None` for any other window.
+fn held_frame(
+    ctx: &egui::Context,
+    window: &craft::behavior::dock::Floating<Panel>,
+    frame: egui::Rect,
+    (bounds, chrome, rtl): (egui::Rect, f32, bool),
+) -> Option<egui::Rect> {
+    let column = &window.column;
+    if !column.iconic && !column.groups.iter().all(|group| group.minimized) {
+        return None;
+    }
+    let sizes = IconicSizes::of(ctx);
+    let spec_of = |panel: &Panel| Specs { language: String::new() }.spec(panel);
+    let edge = window.edge.unwrap_or_else(|| WindowColumn::nearer_edge(window.rect, bounds, rtl));
+    if column.iconic {
+        let size = egui::vec2(sizes.column.width(column, &spec_of), sizes.icons_height(column));
+        // a collapsed column's width is its own: it hangs from the saved rect
+        WindowColumn::collapsed(edge, size, sizes.column.iconic_bounds(column, &spec_of)).shown(window.rect, chrome, rtl)
+    } else {
+        WindowColumn::minimized(edge, sizes.column.minimized_height(column)?).shown(frame, chrome, rtl)
+    }
 }
 
 /// Whether a floating dock window the last pass drew covers `pos` over a target at `rect` outside that window. The
@@ -965,7 +991,8 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
     #[cfg(test)]
     ui.ctx().data_mut(|data| data.insert_temp(columns_key(), output.columns.clone()));
     if let Some(space) = &output.float_space {
-        ui.data_mut(|data| data.insert_temp(float_bounds_key(), (space.area, space.chrome)));
+        let rtl = craft::ui::runtime::env::Env::of(ui).direction.is_rtl();
+        ui.data_mut(|data| data.insert_temp(float_bounds_key(), (space.area, space.chrome, rtl)));
     }
     register_column_widths(ui.ctx(), &output.columns);
     if let Some(mut canvas) = canvas {

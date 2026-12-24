@@ -1137,6 +1137,46 @@ fn a_release_over_a_floating_panel_changes_no_position() {
     assert_eq!(saved(&mut h), before, "the location");
 }
 
+/// A minimized window shows its title row and strip only, while its saved rect keeps the expanded height: the map
+/// below the strip takes the release.
+#[test]
+fn a_minimized_floating_panel_covers_only_what_it_draws() {
+    let (mut h, ids) = demo();
+    h.app.run("ui.dock", json!({"operation": "float", "panel": "library", "rect": [600, 500, 300, 200]})).unwrap();
+    h.app.run("ui.dock", json!({"action": {"SetMinimized": {"panel": "library", "minimized": true}}})).unwrap();
+    view(&mut h, 48.857, 2.32, 14.0);
+    let s = state(&mut h);
+    let title = egui::pos2(750.0, 508.0);
+    let below = egui::pos2(750.0, 650.0);
+    assert!(canvas(&s).contains(title) && canvas(&s).contains(below), "both points are on the map: {s}");
+    assert!(crate::docking::floating_window_at(&h.view.ctx, title), "the title row covers the map");
+    assert!(!crate::docking::floating_window_at(&h.view.ctx, below), "nothing is drawn below the strip");
+    let before = gps(&h, ids[0]);
+    let steps = h.app.session.undo.len();
+    let thumb = widget(&h, &format!("film:{}", ids[0])).expect("the thumbnail").center();
+    drag(&mut h, thumb, title);
+    assert_eq!((gps(&h, ids[0]), h.app.session.undo.len()), (before, steps), "the title row takes nothing");
+    drag(&mut h, thumb, below);
+    assert_ne!(gps(&h, ids[0]), before, "the map below the strip takes the photo");
+}
+
+/// A window collapsed to icons shows a narrow column at its saved rect's edge, not the expanded rect.
+#[test]
+fn a_collapsed_floating_panel_covers_only_what_it_draws() {
+    let (mut h, ids) = demo();
+    h.app.run("ui.dock", json!({"operation": "float", "panel": "library", "rect": [600, 300, 300, 450]})).unwrap();
+    h.app.run("ui.dock", json!({"action": {"SetIconic": {"panel": "library", "iconic": true}}})).unwrap();
+    view(&mut h, 48.857, 2.32, 14.0);
+    let s = state(&mut h);
+    let below = egui::pos2(750.0, 650.0);
+    assert!(canvas(&s).contains(below), "the point is on the map: {s}");
+    assert!(!crate::docking::floating_window_at(&h.view.ctx, below), "nothing is drawn below the icons");
+    let before = gps(&h, ids[0]);
+    let thumb = widget(&h, &format!("film:{}", ids[0])).expect("the thumbnail").center();
+    drag(&mut h, thumb, below);
+    assert_ne!(gps(&h, ids[0]), before, "the map below the icons takes the photo");
+}
+
 #[test]
 fn a_floating_panel_covers_the_map_where_it_is_drawn() {
     let (mut h, ids) = demo();
