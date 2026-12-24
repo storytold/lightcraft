@@ -104,6 +104,16 @@
   downloading behind the photo: they are dropped a moment after the photo opens. A download already under way
   may still finish. The dropped tiles load again when the map is back on screen.
 
+### An agent's folder scan no longer freezes the window
+- For agents and scripts connected to the running app, `folder.scanChanges` and `folder.synchronize` read the folder in
+  the background. Before, the window stopped responding until they were done. They show in the activity list, where ✕
+  stops them; a stopped one is answered with an error, and opening another library stops them too. A synchronize asked
+  for while another one or an import runs is refused, and so is an agent's import while a folder is being synchronized
+  (issue #6688).
+- The new photos of a folder you browse in Local while a folder is being synchronized appear once that is done.
+- A photo you relink or remove while its folder is being synchronized is left as it is, and one you edit keeps the edit
+  instead of taking what its sidecar says.
+
 ### An imported look's curve fades with its layer all the way to the ends
 - A Luminar look (`.lmp`) with a tone curve on a layer below 100 % opacity, whose ends were moved in from the corners,
   was imported with its darkest and brightest parts at full strength. Now they fade with the rest of the curve. Looks

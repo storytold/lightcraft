@@ -215,7 +215,7 @@ impl LightcraftApp {
             waiting_import: Default::default(),
             review_listed: None,
             sync: None,
-            sync_owns_changes: false,
+            sync_changes: None,
             sync_run: None,
             lightroom: None,
             lightroom_last: None,

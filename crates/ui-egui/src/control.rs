@@ -554,6 +554,12 @@ fn on_worker(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, params: &Va
         ctx.request_repaint();
         return Some(started);
     }
+    if let Some(id) = ["folder.scanChanges", "folder.synchronize"].into_iter().find(|c| *c == id) {
+        // walks the folder and reads the files the library doesn't know: on a worker thread, answered when it is done
+        let started = crate::sync::ask(app, id, params, req.reply.clone());
+        ctx.request_repaint();
+        return Some(started);
+    }
     None
 }
 
@@ -564,6 +570,13 @@ fn execute(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest) -
         Ok(command) => command,
         Err(why) => return err(why),
     };
+    // these add files as they are asked, where the window's imports are refused where they start: an import and a
+    // synchronize at once could add the same file
+    if matches!(id, "library.import" | "library.autoImportScan")
+        && let Err(why) = crate::import::busy_synchronizing(app)
+    {
+        return err(why);
+    }
     if let Some(started) = on_worker(app, ctx, id, &params, req) {
         return started;
     }
