@@ -249,8 +249,8 @@ x1, y1}, mode?, area?, tracking?}`, normalized to the upright photo (absent when
 `view.focusPoint {on?}` shows it over the photo (no params toggles; replies `{on}`), and `view.zoomToFocus {on?}`
 (on by default) makes `view.zoomToggle` zoom in centred on it, replying `{focus: [x, y]}` (the `pan` it set).
 `view.reduceMotion {on?, follow?}` (follows macOS Reduce Motion until set; `{on}` sets it, `{follow: true}` goes back to the system (refused, changing nothing, where the host has no system setting to read, or its reader has not answered yet), no params toggles what is in effect, and `{follow: false}` is the same as no params; replies `{on, followsSystem}`) is Settings ▸ Interface ▸ Reduce motion: the
-click-zoom and `view.zoomToggle` land at once, egui's widget easing and every spinner (a busy button's too) stop, scrolling to a photo jumps instead of gliding, and every indeterminate progress bar's sweep
-stands still; fades (toasts, the slideshow) stay.
+click-zoom and `view.zoomToggle` land at once, egui's widget easing and every spinner (a busy button's too) stop, scrolling to a photo jumps instead of gliding, a trackpad or touch scroll stops at a panel's edge instead of bouncing, and
+every indeterminate progress bar's sweep stands still; fades (toasts, the slideshow) stay.
 `photo.readFocusPoints {ids?, wait?}` reads the point for photos imported before it was read, from a few KB of each
 file, on a background job (activity kind `focus`); `wait: true` returns the run's counts when done. The app calls
 `focus.pump {pace}` every frame to drive it.
@@ -764,15 +764,22 @@ To lock an existing arrangement through the control channel, send
 Panel IDs: `library`, `tools`, `presets`, `vectorscope`, `waveform`. The protected center is `canvas`.
 
 A scope is drawn under the histogram until it is moved to a dock panel of its own.
-`view.scopePlace {"scope": "vectorscope" | "waveform", "place": "histogram" | "column" | "below" | "floating"}`
+`view.scopePlace {"scope": "vectorscope" | "waveform", "place": "histogram" | "column" | "below" | "floating" | "docked"}`
 moves it (turning it on if it was off) and returns `{scope, place, on, front}`. `column` gives it a
 column beside the photo (under the other scope if that one is in a column of only scopes), `below` puts it under the
 photo view (beside the other scope if that one is there) and `floating` a window inside the app
-window; only `floating` also takes `rect: [x, y, width, height]`. Bad parameters, and a locked
-workspace, are errors that change nothing. Closing a scope's panel turns the scope off and keeps the
-place, so turning it on again reopens it there; `place: "histogram"` and `ui.dock.reset` put it back
-under the histogram. `view.vectorscope` and `view.waveform` report `place` (`docked` for any other
-arrangement it was dragged to). `ui.dock` `move` and `float` open a scope that is not shown first.
+window; only `floating` also takes `rect: [x, y, width, height]`. `docked` puts it at `to`, which it
+needs and no other place takes: a dock target such as
+`{"At": {"anchor": "tools", "placement": {"Group": {"below": true}}}}` (any but a floating window).
+Bad parameters, and a locked workspace, are errors that change nothing. Closing a scope's panel turns
+the scope off and keeps the place, so turning it on again reopens it there; `place: "histogram"` and
+`ui.dock.reset` put it back under the histogram. `view.vectorscope` and `view.waveform` report `place`
+(`docked` for any other arrangement it was dragged to). `ui.dock` `move` and `float` open a scope that
+is not shown first.
+
+In the app, a scope's tab under the histogram can be dragged to a dock spot or a floating window, and its
+dock panel dragged back onto the histogram or the tabs; both run `view.scopePlace`. A locked workspace
+takes no such drag, and a cancelled one changes nothing.
 
 A scope can be on while another tab covers it. Use `view.scopeFront {"scope": "waveform"}` (or
 `"vectorscope"`) to bring it forward before requesting `selectArea`. For a docked scope this also
