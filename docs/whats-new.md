@@ -10,6 +10,15 @@
 - HDR for Each Bracket Set (`merge.hdrBatch`) no longer takes a photo stacked with its virtual copy for a bracket
   set and merges it with itself. Such a photo joins the bracket it was shot in, as an unstacked photo does.
 
+### Export Slideshow's running time rolls over to the next minute
+- The Export Slideshow dialog could show a running time of "0:60", for example for 17 photos at 3.5 seconds each.
+  It now shows "1:00".
+
+### Misspelled print colour settings are refused
+- `print.set` and imported print templates now refuse an unknown name inside `job.color`, such as `sixteenbit` for
+  `sixteenBit`, as they already did in every other section. Before, it was ignored and the command reported success.
+  Names inside `job.color.profile` are still not checked.
+
 ### Full screen stops loading map tiles
 - Opening the full-screen preview or a slideshow over a map no longer leaves the map's queued tiles
   downloading behind the photo: they are dropped a moment after the photo opens. A download already under way
