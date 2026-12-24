@@ -144,10 +144,9 @@ pub struct SourceInfo {
     /// then runs per channel in linear ProPhoto RGB, as Adobe applies a profile's curve (DNG SDK
     /// `RefBaselineRGBTone`), instead of on luminance (issue #5147, [`default_tone::rgb_tone`]).
     pub camera_tone_rgb: bool,
-    /// The raw is rendered through a camera profile without a tone curve of its own (a DCP without
-    /// `ProfileToneCurve`, such as Adobe Standard): from process V18 its base tone is the fitted default curve,
-    /// with the scene shifted by this many stops, the camera's measured exposure offset
-    /// ([`default_tone`]; 0 for a camera not measured). `None`: the profile has its own curve, or no profile.
+    /// From process V18 the raw uses the fitted default curve for a curve-less imported profile
+    /// or when a DNG's embedded edits make its preview unsuitable for a tone fit. The scene is shifted
+    /// by this many stops, the camera's measured exposure offset ([`default_tone`]; 0 for a camera not measured).
     pub default_tone: Option<f32>,
     /// Segmentation mattes stored in the file (DNG semantic masks): AI masks use them.
     pub mattes: Option<Arc<masks::Mattes>>,

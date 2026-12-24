@@ -1096,7 +1096,7 @@ fn dng_tone_fit_keeps_fitted_chroma() {
     assert!(original.iter().any(|k| *k > 1.0), "fixture has a gain above unity: {original:?}");
     assert!(original.iter().any(|k| *k < 1.0), "fixture has a gain below unity: {original:?}");
     let fitted_for_dng = fitted.clone();
-    let (_, t, look) =
+    let (_, t, look, _) =
         super::colour::starting_colour_for_with(&mut raw, &[], None, None, false, FitPolicy::StandardPhoto, move |_, _, _, _| Some(fitted_for_dng));
     assert!(!t.matrix_is_fallback, "a DNG with its own matrices is not a fallback");
     let look = look.expect("the DNG branch returns the fitted look");

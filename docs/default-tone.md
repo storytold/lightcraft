@@ -26,7 +26,7 @@ photo's own tone instead: the file's DNG tone curve, or else the curve fitted to
 ## What V18 does
 
 For a raw whose profile has no tone curve (`SourceInfo::default_tone`, set by `files::load` when a camera profile
-without `ProfileToneCurve` is chosen):
+without `ProfileToneCurve` is chosen, or when an eligible DNG's embedded edits skip the preview fit):
 
 1. The base tone map's camera curve is the fitted default curve (`default_tone::curve`): a monotone curve through 12
    fitted knots, evenly spaced in stops from the chart's darkest grey step (0.002) to its white, sampled into 32
@@ -37,7 +37,16 @@ without `ProfileToneCurve` is chosen):
    follow as before ([curve-stage.md](curve-stage.md), [mixer-stage.md](mixer-stage.md),
    [grading-stage.md](grading-stage.md)).
 
-A raw without a camera profile, a profile with a tone curve of its own, and a rendered file are unchanged.
+A DNG can also use this curve without an imported profile (#4197). When its embedded XMP carries tone or
+colour edits (global sliders, local corrections or a manual lens vignette), its JPEG preview may already
+show them. Fitting the starting look to that preview would count the edits again at import. A mask with
+a zero Amount does not count (an omitted Amount defaults to 100% and counts), nor does one whose only
+set sliders are Sharpness, Noise, Moiré or Defringe (the global detail and defringe settings do not
+count either). Nor does what the import leaves out, which
+cannot count twice: a creative profile (`crs:Look`) or a local correction without a supported component. A DNG
+otherwise eligible for the fit, whose preview the fit would accept, uses the default curve from V18 and
+keeps its own colour model. A DNG with no usable preview, or with only a separate XMP sidecar, is
+unchanged. The exposure offset below is looked up by make and model for such a DNG too.
 
 **The exposure offset.** The chart is a DNG with a baseline exposure of 0. For a raw of another format (RW2, ARW, NEF
 and so on) Camera Raw uses an exposure offset of its own per camera, which the file does not carry and LightCraft
@@ -94,9 +103,8 @@ With the measured grey steps instead of the fitted knots the series gives 0.69 a
   curve as it is, which on these four would be 0.3 to 1.2 lighter than Lightroom.
 - The curve is fitted for Camera Raw's process version 2012 (`crs:ProcessVersion` 11.0), one chart, grey steps up to
   the DNG's white. Above white it rolls off as V5's camera curves do, not as measured.
-- Smart previews are built without the imported camera profile, so a photo whose original is offline renders
-  without the profile, and so without this curve, until the original is back (as before). Building smart previews
-  with the selected profile would lift this; it is a change of its own.
+- Smart previews omit imported camera profiles. A DNG that uses the default curve because of embedded edits
+  retains that choice offline. An older preview keeps its previous look until rebuilt from the original.
 
 ## Revision history
 
@@ -106,3 +114,4 @@ With the measured grey steps instead of the fitted knots the series gives 0.69 a
 | 2026-11-24 | minor | The base curve is 12 fitted knots instead of the measured grey steps |
 | 2026-12-03 | patch | Renumbered from V9 to V17, on top of V16: main retired 9 |
 | 2026-12-03 | patch | Renumbered from V17 to V18, on top of V17: main took 17 for Apple ProRAW (#4196) |
+| 2026-12-24 | patch | Use the default curve for DNGs whose embedded edits rule out preview fitting (#4197) |
