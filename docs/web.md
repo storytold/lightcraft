@@ -142,13 +142,15 @@ are the same in every version, so serve them with `Cache-Control: no-cache` (not
     thumbnails instead of deleting them as unindexed.
   - If only the panel layout in `ui.json` is damaged, the app restores the other UI settings
     and uses the default layout. If the whole file is unusable, it uses default UI settings
-    and tries to keep the original bytes in a new `ui.json.corrupt-<time>` file alongside it.
-    The app warns in either case. UI autosave leaves the original alone for the session
-    unless the recovery copy was saved. A missing or empty `ui.json` starts with default
-    settings and no warning. If the library fails to open (for example, because the catalog
-    uses a newer format), the app can still load readable UI settings but makes no recovery
-    copy and saves no changes. In an open library, catalog and view saves can continue
-    even when UI autosave is disabled.
+    and tries to keep the original bytes in a new `ui.json.corrupt-<time>` file alongside it
+    after saving any pending catalog repairs. The app warns in either case.
+    The recovery copy stays in browser storage. **Back Up Library…** leaves it out of the ZIP,
+    so clearing browser storage can erase the only copy.
+    UI autosave leaves the original alone for the session unless the recovery copy was saved.
+    A missing or empty `ui.json` starts with default settings and no warning.
+    If the library fails to open (for example, because the catalog uses a newer format),
+    the app can still load readable UI settings but makes no recovery copy and saves no changes.
+    In an open library, catalog and view saves can continue even when UI autosave is disabled.
   - A picked or dropped photo whose bytes can't be stored is not added (it would be gone after
     a reload); a notice says why.
   - One tab at a time: the page holds a Web Lock (`navigator.locks`, `lightcraft-library`); a

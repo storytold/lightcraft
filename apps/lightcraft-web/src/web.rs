@@ -365,15 +365,15 @@ fn services(
 /// Write dirty library files to storage, in order, until none are left. A failure (quota,
 /// storage cleared) is recorded in `files` — the catalog then reports changes as unsaved instead
 /// of accepting them silently — and retried after [`SAVE_RETRY_MS`].
-async fn flush(files: Files, backend: Backend, dir: String, flushing: Rc<Cell<bool>>, failed_at: Rc<Cell<f64>>) {
+async fn flush(files: &Files, backend: &Backend, dir: &str, failed_at: &Cell<f64>) -> Result<(), String> {
     let result = files
         .flush_pending(async |op| match op {
-            FlushOp::Create { name, data } => backend.create(&library_key(&dir, name), data).await,
-            FlushOp::Write { name, data } => backend.write(&library_key(&dir, name), data).await,
-            FlushOp::Append { name, offset, data } => backend.write_at(&library_key(&dir, name), Some(*offset), data).await,
+            FlushOp::Create { name, data } => backend.create(&library_key(dir, name), data).await,
+            FlushOp::Write { name, data } => backend.write(&library_key(dir, name), data).await,
+            FlushOp::Append { name, offset, data } => backend.write_at(&library_key(dir, name), Some(*offset), data).await,
         })
         .await;
-    match result {
+    match &result {
         Ok(()) => {
             if files.error().is_some() {
                 log::info!("lightcraft: saving works again");
@@ -382,14 +382,11 @@ async fn flush(files: Files, backend: Backend, dir: String, flushing: Rc<Cell<bo
         }
         Err(e) => {
             log::error!("{e}");
-            files.set_error(Some(e));
+            files.set_error(Some(e.clone()));
             failed_at.set(lightcraft_ui_egui::monotonic_ms());
         }
     }
-    flushing.set(false);
-    // the page title drops its unsaved • now, and the page framing LightCraft hears `dirty: false`,
-    // even when nothing else wakes the page
-    request_repaint();
+    result
 }
 
 /// Everything loaded before the UI starts.
@@ -406,6 +403,7 @@ struct Boot {
     originals: Originals,
     /// A failed read or open leaves the stored library untouched.
     open_error: Option<EngineError>,
+    flush_failed_at: Rc<Cell<f64>>,
     ui_prefs: LoadedPrefs,
 }
 
@@ -553,15 +551,20 @@ async fn boot(opts: Options, bridge: Option<crate::host::Bridge>) -> Boot {
             originals.install(&mut session);
         }
     }
-    let ui_prefs = ui_prefs::load(&files, &opened, js_sys::Date::now() as u64, async |name, bytes| {
-        let b = backend.as_ref().ok_or("browser storage is unavailable")?;
-        if !safety::tab_lock_held() {
-            return Err("the browser's library lock is unavailable".into());
-        }
-        b.create(&library_key(&lib_dir, name), bytes).await
-    })
+    let flush_failed_at = Rc::new(Cell::new(0.0));
+    let recovery_backend = backend
+        .as_ref()
+        .ok_or("browser storage is unavailable")
+        .and_then(|b| safety::tab_lock_held().then_some(b).ok_or("the browser's library lock is unavailable"));
+    let ui_prefs = ui_prefs::load(
+        &files,
+        &opened,
+        js_sys::Date::now() as u64,
+        async || flush(&files, recovery_backend?, &lib_dir, &flush_failed_at).await,
+        async |name, bytes| recovery_backend?.create(&library_key(&lib_dir, name), bytes).await,
+    )
     .await;
-    Boot { opts, backend, files, index, lib_dir, bridge, session, originals, open_error: opened.err(), ui_prefs }
+    Boot { opts, backend, files, index, lib_dir, bridge, session, originals, open_error: opened.err(), flush_failed_at, ui_prefs }
 }
 
 struct WebApp {
@@ -615,7 +618,7 @@ impl crate::drop_gate::QueuedDrops for WebApp {
 impl WebApp {
     /// Install the loaded session and preferences, then start render workers and the optional benchmark.
     fn new(cc: &eframe::CreationContext<'_>, boot: Boot, chinese_font: Vec<u8>) -> Result<Self, String> {
-        let Boot { opts, backend, files, index, lib_dir, bridge, mut session, originals, open_error, ui_prefs } = boot;
+        let Boot { opts, backend, files, index, lib_dir, bridge, mut session, originals, open_error, flush_failed_at, ui_prefs } = boot;
         let frozen = Rc::new(Cell::new(open_error.is_some()));
         let problem = open_error.map(|e| lightcraft_ui_egui::panels::library_problem::LibraryProblem {
             can_retry: false,
@@ -681,7 +684,7 @@ impl WebApp {
             backend,
             workers,
             flushing: Rc::new(Cell::new(false)),
-            flush_failed_at: Rc::new(Cell::new(0.0)),
+            flush_failed_at,
             frozen,
             lib_dir,
             bench: opts.bench.then(|| Bench::new(origin)),
@@ -835,7 +838,13 @@ impl WebApp {
         {
             self.flushing.set(true);
             let (files, dir, flushing, failed_at) = (self.files.clone(), self.lib_dir.clone(), self.flushing.clone(), self.flush_failed_at.clone());
-            wasm_bindgen_futures::spawn_local(flush(files, b.clone(), dir, flushing, failed_at));
+            let b = b.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                let _ = flush(&files, &b, &dir, &failed_at).await;
+                flushing.set(false);
+                // Refresh the page title and the host's dirty status after the save.
+                request_repaint();
+            });
         }
     }
 }

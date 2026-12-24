@@ -59,11 +59,13 @@ impl PrefsWriter {
 }
 
 /// A corrupt file must have a durable, create-only recovery copy before autosave is enabled.
+/// Flush the library's pending writes before spending storage on that copy.
 /// A failed library open still allows using readable settings, with all UI settings writes disabled.
 pub(crate) async fn load(
     files: &Files,
     opened: &lightcraft_engine::Result<LoadReport>,
     time: u64,
+    flush: impl AsyncFnOnce() -> Result<(), String>,
     create: impl AsyncFnOnce(&str, &[u8]) -> Result<(), String>,
 ) -> LoadedPrefs {
     let blocked = opened.is_err();
@@ -78,7 +80,11 @@ pub(crate) async fn load(
         Err(e) => {
             log::warn!("couldn't decode {FILE}: {e}");
             let name = format!("{FILE}.corrupt-{time}");
-            match create(&name, &bytes).await {
+            let backup = match flush().await {
+                Ok(()) => create(&name, &bytes).await,
+                Err(e) => Err(e),
+            };
+            match backup {
                 Ok(()) => (None, Some(Warning::BackedUp(name)), true),
                 Err(e) => {
                     log::warn!("couldn't save the UI settings recovery copy: {e}");
@@ -94,8 +100,8 @@ pub(crate) async fn load(
 mod tests {
     use super::{FILE, LoadedPrefs, UiState, Warning, load};
     use crate::files::Files;
-    use lightcraft_engine::catalog::journal::{SNAPSHOT, VERSION};
-    use lightcraft_engine::catalog::{Catalog, CatalogError, LoadReport};
+    use lightcraft_engine::catalog::journal::{LOG, SNAPSHOT, VERSION};
+    use lightcraft_engine::catalog::{Catalog, CatalogError, Journal, LoadReport, Op};
     use lightcraft_engine::library::LibraryStores;
     use lightcraft_engine::{EngineError, Session};
     use lightcraft_ui_egui::docking::{DOCKING_VERSION, encode_prefs};
@@ -116,12 +122,16 @@ mod tests {
         panic!("unexpected recovery copy");
     }
 
+    async fn unexpected_flush() -> Result<(), String> {
+        panic!("unexpected startup flush");
+    }
+
     #[test]
     fn damaged_docking_preserves_other_settings_and_blocks_only_ui_autosave() {
         let saved = json!({"dockingVersion": DOCKING_VERSION, "docking": "invalid", "thumbSize": 180.0}).to_string().into_bytes();
         let files = Files::default();
         files.preload(FILE, saved.clone());
-        let LoadedPrefs { ui, mut writer, warning } = ready(load(&files, &Ok(LoadReport::default()), 1, unexpected_backup));
+        let LoadedPrefs { ui, mut writer, warning } = ready(load(&files, &Ok(LoadReport::default()), 1, unexpected_flush, unexpected_backup));
         let mut ui = ui.unwrap();
         assert!(ui.docking.is_none());
         assert_eq!(ui.thumb_size, 180.0);
@@ -145,12 +155,18 @@ mod tests {
             let files = Files::default();
             files.preload(FILE, saved.to_vec());
             let mut copy = None;
-            let LoadedPrefs { ui, mut writer, warning } = ready(load(&files, &Ok(LoadReport::default()), 1, async |name, bytes| {
-                assert_eq!(files.get(FILE).as_deref(), Some(saved));
-                assert!(!files.is_dirty());
-                copy = Some((name.to_owned(), bytes.to_vec()));
-                Ok(())
-            }));
+            let LoadedPrefs { ui, mut writer, warning } = ready(load(
+                &files,
+                &Ok(LoadReport::default()),
+                1,
+                async || Ok(()),
+                async |name, bytes| {
+                    assert_eq!(files.get(FILE).as_deref(), Some(saved));
+                    assert!(!files.is_dirty());
+                    copy = Some((name.to_owned(), bytes.to_vec()));
+                    Ok(())
+                },
+            ));
             assert!(ui.is_none());
             let (name, bytes) = copy.unwrap();
             assert!(name.starts_with("ui.json.corrupt-"));
@@ -166,6 +182,66 @@ mod tests {
     }
 
     #[test]
+    fn catalog_recovery_has_priority_over_ui_recovery() {
+        let source = Files::default();
+        let (mut journal, _, _) = Journal::open(Box::new(source.store())).unwrap();
+        journal.append(&[Op::Batch { ops: vec![] }]).unwrap();
+        let bad_log = [b"invalid record\n".as_slice(), &source.get(LOG).unwrap()].concat();
+        let saved = b"invalid ui settings";
+
+        for catalog_fails in [false, true] {
+            let files = Files::for_browser_storage(true);
+            files.preload(SNAPSHOT, source.get(SNAPSHOT).unwrap());
+            files.preload(LOG, bad_log.clone());
+            files.preload(FILE, saved.to_vec());
+            let mut session = Session::new();
+            let stores = LibraryStores { dir: "browser".into(), catalog: Box::new(files.store()), files: Box::new(files.store()), on_disk: false };
+            let opened = session.open_library_in(stores, false).cloned();
+            let damaged = opened.as_ref().unwrap().damaged.as_deref().unwrap();
+            let mut applied = Vec::new();
+            let mut attempted = false;
+            let LoadedPrefs { mut writer, warning, .. } = ready(load(
+                &files,
+                &opened,
+                1,
+                async || {
+                    files
+                        .flush_pending(async |op| {
+                            if catalog_fails && op.name() == SNAPSHOT {
+                                return Err("catalog snapshot write failed".into());
+                            }
+                            applied.push(op.name().to_owned());
+                            Ok(())
+                        })
+                        .await
+                },
+                async |_, _| {
+                    attempted = true;
+                    assert!(!files.is_dirty(), "catalog repair must finish before the UI copy");
+                    Err("UI copy write failed".into())
+                },
+            ));
+            assert_eq!(attempted, !catalog_fails);
+            assert!(matches!(warning, Some(Warning::BackupFailed)));
+            writer.save(&files, &UiState::default());
+            assert_eq!(files.get(FILE).as_deref(), Some(saved.as_slice()));
+            assert_eq!(files.is_dirty(), catalog_fails);
+
+            if catalog_fails {
+                assert_eq!(applied, [damaged]);
+                ready(files.flush_pending(async |op| {
+                    applied.push(op.name().to_owned());
+                    Ok(())
+                }))
+                .unwrap();
+                writer.save(&files, &UiState::default());
+            }
+            assert_eq!(applied, [damaged, SNAPSHOT, LOG]);
+            assert!(!files.is_dirty());
+        }
+    }
+
+    #[test]
     fn failed_or_blocked_backup_keeps_the_corrupt_file() {
         for blocked in [false, true] {
             let files = Files::default();
@@ -173,10 +249,19 @@ mod tests {
             files.preload(FILE, saved.to_vec());
             let mut attempted = false;
             let opened = if blocked { Err(EngineError::Other("library open failed".into())) } else { Ok(LoadReport::default()) };
-            let LoadedPrefs { ui, mut writer, warning } = ready(load(&files, &opened, 1, async |_, _| {
-                attempted = true;
-                Err("browser storage refused the write".to_owned())
-            }));
+            let LoadedPrefs { ui, mut writer, warning } = ready(load(
+                &files,
+                &opened,
+                1,
+                async || {
+                    assert!(!blocked);
+                    Ok(())
+                },
+                async |_, _| {
+                    attempted = true;
+                    Err("browser storage refused the write".to_owned())
+                },
+            ));
             assert_eq!(attempted, !blocked);
             assert!(ui.is_none());
             assert!(matches!(warning, Some(Warning::BackupFailed)));
@@ -200,7 +285,7 @@ mod tests {
         let valid = encode_prefs(&UiState::default()).unwrap();
         for (saved, readable) in [(b"invalid ui settings".as_slice(), false), (valid.as_slice(), true)] {
             files.preload(FILE, saved.to_vec());
-            let LoadedPrefs { ui, mut writer, .. } = ready(load(&files, &opened, 1, unexpected_backup));
+            let LoadedPrefs { ui, mut writer, .. } = ready(load(&files, &opened, 1, unexpected_flush, unexpected_backup));
             assert_eq!(ui.is_some(), readable);
 
             let mut ui = ui.unwrap_or_default();
@@ -216,19 +301,19 @@ mod tests {
         let opened = Ok(LoadReport::default());
         let files = Files::default();
         files.preload(FILE, Vec::new());
-        let LoadedPrefs { ui, writer: mut empty_writer, warning } = ready(load(&files, &opened, 1, unexpected_backup));
+        let LoadedPrefs { ui, writer: mut empty_writer, warning } = ready(load(&files, &opened, 1, unexpected_flush, unexpected_backup));
         assert!(ui.is_none() && warning.is_none(), "an empty file starts like a missing one");
         empty_writer.save(&files, &UiState::default());
         assert!(files.is_dirty());
         files.take_dirty();
         let files = Files::default();
-        let LoadedPrefs { ui, mut writer, warning } = ready(load(&files, &opened, 1, unexpected_backup));
+        let LoadedPrefs { ui, mut writer, warning } = ready(load(&files, &opened, 1, unexpected_flush, unexpected_backup));
         assert!(ui.is_none() && warning.is_none());
         writer.save(&files, &UiState::default());
         assert!(files.is_dirty());
         files.take_dirty();
 
-        let LoadedPrefs { ui, mut writer, warning } = ready(load(&files, &opened, 1, unexpected_backup));
+        let LoadedPrefs { ui, mut writer, warning } = ready(load(&files, &opened, 1, unexpected_flush, unexpected_backup));
         assert!(warning.is_none());
         let mut ui = ui.unwrap();
         assert!(ui.seen_version.is_none(), "an explicit null keeps first-run state");
