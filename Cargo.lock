@@ -5884,6 +5884,7 @@ dependencies = [
  "chrono",
  "craft-control",
  "craft-docpath",
+ "craft-fonts-build",
  "craft-heif",
  "craft-jxl",
  "craft-mime",
@@ -6204,6 +6205,7 @@ name = "lightcraft-ui-egui"
 version = "0.24.0"
 dependencies = [
  "craft",
+ "craft-fonts-build",
  "craft-update",
  "egui",
  "egui_extras",
@@ -6240,6 +6242,7 @@ dependencies = [
 name = "lightcraft-web"
 version = "0.24.0"
 dependencies = [
+ "craft",
  "crc32fast",
  "eframe",
  "egui",
@@ -11020,6 +11023,7 @@ name = "xtask"
 version = "0.24.0"
 dependencies = [
  "brotli",
+ "craft-fonts-build",
  "flate2",
  "lightcraft-sysmem",
  "serde_json",

@@ -155,16 +155,16 @@ pub fn window_for_reads(
 pub fn key(s: &DevelopSettings, limit: usize) -> String {
     let mut k = String::new();
     if active(s) {
-        k = match focus_mask(s) {
-            Some(m) => format!("{:?}|{m:?}", s.lens_blur),
-            None => format!("{:?}", s.lens_blur),
-        };
+        k = format!("{:?}", s.lens_blur);
     }
-    for m in blurring_masks(s, limit) {
+    let mut masked = false;
+    for m in focus_mask(s).filter(|_| active(s)).into_iter().chain(blurring_masks(s, limit)) {
         k.push_str(&format!("|{m:?}"));
+        masked = true;
     }
-    // a mask's luminance / colour ranges select on the exposed image
-    if !k.is_empty() {
+    // a mask's luminance / colour ranges select on the exposed image; nothing else here reads the exposure, so
+    // without a mask an exposure drag keeps the blurred image (#5346)
+    if masked {
         k.push_str(&format!("|{}", s.light.exposure.to_bits()));
     }
     k
@@ -304,6 +304,8 @@ pub fn subject_estimate(src: &Rgb32f, s: &DevelopSettings, mattes: Option<&Matte
     }
     let frame = Frame::new(src.width, src.height, s, false);
     let (w, h) = frame.fit(ESTIMATE_EDGE, ESTIMATE_EDGE);
+    #[cfg(test)]
+    tests::ESTIMATES.with(|n| n.set(n.get() + 1));
     if w == 0 || h == 0 {
         return None;
     }
@@ -346,7 +348,7 @@ pub fn apply(img: &mut Rgb32f, s: &DevelopSettings, frame: &Frame, px_per_long: 
     apply_with(img, s, frame, px_per_long, mattes, None);
 }
 
-/// [`apply`] with the photo's [`SubjectEstimate`] (renders pass [`crate::Plan::lens_subject`]).
+/// [`apply`] with the photo's [`SubjectEstimate`] (renders pass [`subject_estimate`]'s).
 pub fn apply_with(
     img: &mut Rgb32f,
     s: &DevelopSettings,
@@ -383,7 +385,8 @@ pub fn multiple_passes(plan: &crate::Plan<'_>) -> bool {
 /// saliency shape without a matte, an Auto Mask stroke, Refine Edges, a coarse segmentation).
 /// A caller that blurs in place checks this before the first pass, so it never runs passes that a
 /// later one forces it to discard ([`for_each_blur`] would return `false`).
-pub fn needs_image(plan: &crate::Plan<'_>) -> bool {
+/// `subject` is the photo's [`subject_estimate`].
+pub fn needs_image(plan: &crate::Plan<'_>, subject: Option<&SubjectEstimate>) -> bool {
     let (s, frame, mattes) = (&*plan.settings, &plan.frame, plan.mattes.as_deref());
     let w = plan.w;
     if radius_px(s, plan.px_per_long) >= MIN_RADIUS {
@@ -391,7 +394,7 @@ pub fn needs_image(plan: &crate::Plan<'_>) -> bool {
         let focus = match (focus_mask(s), b.focus_area(s.crop_center())) {
             (Some(m), _) => masks::mask_needs_image(m, frame, w, mattes),
             (None, Some(_)) => false,
-            (None, None) => plan.lens_subject.is_none() && masks::shape_needs_image(&MaskShape::Subject, frame, w, mattes),
+            (None, None) => subject.is_none() && masks::shape_needs_image(&MaskShape::Subject, frame, w, mattes),
         };
         if focus || b.focus_strokes.iter().chain(&b.blur_strokes).any(|stroke| stroke.auto_mask) {
             return true;
@@ -407,14 +410,13 @@ pub fn needs_image(plan: &crate::Plan<'_>) -> bool {
 /// A radius below half a pixel emits no pass. Returns `false` if preparation needs the rendered
 /// image or the callback fails. Some passes may already have run, so the caller must discard
 /// their results and replay [`apply_with`] from the original image.
-pub fn for_each_blur(plan: &crate::Plan<'_>, mut pass: impl FnMut(&[f32], f32, f32, (usize, usize)) -> bool) -> bool {
-    let passes = BlurPasses {
-        s: &plan.settings,
-        frame: &plan.frame,
-        px_per_long: plan.px_per_long,
-        mattes: plan.mattes.as_deref(),
-        subject: plan.lens_subject.as_deref(),
-    };
+/// `subject` is the photo's [`subject_estimate`].
+pub fn for_each_blur(
+    plan: &crate::Plan<'_>,
+    subject: Option<&SubjectEstimate>,
+    mut pass: impl FnMut(&[f32], f32, f32, (usize, usize)) -> bool,
+) -> bool {
+    let passes = BlurPasses { s: &plan.settings, frame: &plan.frame, px_per_long: plan.px_per_long, mattes: plan.mattes.as_deref(), subject };
     passes.run(plan.w, plan.h, None, |_, coc, r, boost, origin| pass(coc, r, boost, origin))
 }
 
@@ -858,6 +860,11 @@ mod tests {
     use lightcraft_develop::{MaskComponent, MaskOp};
     use lightcraft_geom::Point;
 
+    thread_local! {
+        /// How many subject estimates this thread has made.
+        pub(super) static ESTIMATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
     /// Settings with the lens blur switched on at `amount`.
     fn on(amount: f64) -> DevelopSettings {
         let mut s = DevelopSettings::default();
@@ -917,6 +924,51 @@ mod tests {
 
         let (_, _, lw, lh) = level_grid(w, h, r, (w - 1, h - 1));
         assert!(lw.saturating_mul(lh) <= MAX_CELLS, "offset window: {lw} × {lh}");
+    }
+
+    /// Estimating the subject resamples the whole photo, so a drag of a slider that comes after the blur (its stage is
+    /// cached) must not do it again (#5346); a change to the blur does.
+    #[test]
+    fn a_render_whose_blurred_stage_is_cached_makes_no_subject_estimate() {
+        use crate::{RenderRequest, SourceInfo, StageCache, render, render_cached};
+        let src = std::sync::Arc::new(Rgb32f::from_fn(96, 64, |x, y| if (32..64).contains(&x) && y > 16 { [0.6; 3] } else { [0.1; 3] }));
+        let (info, req, cache) = (SourceInfo::default(), RenderRequest::fit(96, 64), StageCache::default());
+        let made = |s: &DevelopSettings| {
+            let before = ESTIMATES.with(std::cell::Cell::get);
+            let image = render_cached(&src, &info, s, &req, &cache).image;
+            let made = ESTIMATES.with(std::cell::Cell::get) - before;
+            assert_eq!(image, render(&src, &info, s, &req).image);
+            made
+        };
+        let mut s = on(60.0);
+        assert_eq!(made(&s), 1);
+        s.light.exposure = 1.0;
+        assert_eq!(made(&s), 0, "exposure comes after the blur");
+        s.lens_blur.amount = 30.0;
+        assert_eq!(made(&s), 1, "another blur");
+    }
+
+    /// The exposure moves what a luminance range selects, so a blur that follows one is rendered again.
+    #[test]
+    fn a_cached_blur_follows_the_exposure_its_mask_selects_on() {
+        use crate::{RenderRequest, SourceInfo, StageCache, render, render_cached};
+        let src = std::sync::Arc::new(Rgb32f::from_fn(96, 64, |x, y| if (x / 4 + y / 4) % 2 == 0 { [0.6; 3] } else { [0.3; 3] }));
+        let shape = MaskShape::LuminanceRange { lo: 0.5, hi: 1.0, lo_feather: 0.1, hi_feather: 0.1 };
+        let range = Mask { id: 7, components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }], ..Mask::default() };
+        let mut focused = on(60.0);
+        focused.lens_blur.focus_mask = Some(7);
+        focused.lens_blur.transition = 0.0;
+        focused.masks.push(range.clone());
+        let mut blurring = DevelopSettings::default();
+        blurring.masks.push(range);
+        blurring.masks[0].adjust.lens_blur = 60.0;
+        for (name, mut s) in [("focus mask", focused), ("blurring mask", blurring)] {
+            let (info, req, cache) = (SourceInfo::default(), RenderRequest::fit(96, 64), StageCache::default());
+            render_cached(&src, &info, &s, &req, &cache);
+            // the range takes in both tones before, neither after
+            s.light.exposure = -5.0;
+            assert!(render_cached(&src, &info, &s, &req, &cache).image == render(&src, &info, &s, &req).image, "{name}");
+        }
     }
 
     #[test]

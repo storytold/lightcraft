@@ -220,6 +220,8 @@ pub struct LightcraftApp {
     dock_flyout: Option<docking::Panel>,
     /// The panel the next dock pass puts keyboard focus in (one a panel's menu just moved).
     dock_focus: Option<docking::Panel>,
+    /// Where the histogram and the scopes under it drew this pass: a scope's tab let go there stays.
+    scope_strip: Option<egui::Rect>,
     /// The saves the engine refused the last time the text edits under way were saved before
     /// leaving (close, Quit, another library): the same text offered again is given up.
     /// With the pass the refusal was in: a box drawn earlier in that same pass records its save
@@ -357,6 +359,9 @@ pub struct LightcraftApp {
     /// installed system fonts, or a fixed list in tests so they never depend on the machine.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) os_font_candidates: std::sync::Arc<dyn craft::ui::fonts::FontCandidates>,
+    /// Browser fetcher for served craft-fonts faces (`fonts/ui/`) on WASM.
+    #[cfg(target_arch = "wasm32")]
+    font_fetcher: Option<std::sync::Arc<dyn craft::ui::fonts::FontFetcher>>,
     fonts_ready: bool,
     last_time: f64,
     /// Rect of the photo canvas and the displayed image (screen points) from the last frame.

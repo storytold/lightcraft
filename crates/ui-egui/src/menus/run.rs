@@ -480,12 +480,14 @@ fn scope_in_front(app: &LightcraftApp, scope: crate::state::Scope) -> bool {
     }
 }
 
-/// `view.scopePlace {scope: "vectorscope" | "waveform", place: "histogram" | "column" | "below" | "floating",
-/// rect?: [x, y, width, height]}`: move a scope under the histogram or to a dock panel (a column of its own, under
-/// the photo view, or floating, at `rect` when given), turning it on. Bad parameters and a locked workspace are
-/// errors and change nothing.
+/// `view.scopePlace {scope: "vectorscope" | "waveform", place: "histogram" | "column" | "below" | "floating" |
+/// "docked", rect?: [x, y, width, height], to?: dock target}`: move a scope under the histogram or to a dock panel (a
+/// column of its own, under the photo view, floating, at `rect` when given, or docked at `to`, which only that place
+/// takes and needs; `{"At": {"anchor": "tools", "placement": {"Group": {"below": true}}}}`), turning it on. Bad
+/// parameters and a locked workspace are errors and change nothing.
 fn scope_place_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     use crate::docking::ScopePlace;
+    use craft::behavior::dock::Target;
     const COMMAND: &str = "view.scopePlace";
     let scope = p
         .get("scope")
@@ -495,7 +497,7 @@ fn scope_place_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, Stri
         .get("place")
         .and_then(Value::as_str)
         .and_then(ScopePlace::parse)
-        .ok_or_else(|| format!("{COMMAND}: `place` must be histogram, column, below or floating"))?;
+        .ok_or_else(|| format!("{COMMAND}: `place` must be histogram, column, below, floating or docked"))?;
     let rect = match p.get("rect") {
         None | Some(Value::Null) => None,
         Some(value) => {
@@ -509,7 +511,20 @@ fn scope_place_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, Stri
             Some(rect)
         }
     };
-    crate::docking::place_scope(app, scope, place, rect)?;
+    let to = match p.get("to") {
+        None | Some(Value::Null) => None,
+        // floating has a place and a rect of its own
+        Some(value) => Some(
+            serde_json::from_value::<Target<crate::docking::Panel>>(value.clone())
+                .ok()
+                .filter(|to| !matches!(to, Target::Float { .. }))
+                .ok_or_else(|| format!("{COMMAND}: `to` must be a dock target other than a floating window"))?,
+        ),
+    };
+    if to.is_some() != (place == ScopePlace::Docked) {
+        return Err(format!("{COMMAND}: `to` goes with the docked place, which needs it"));
+    }
+    crate::docking::place_scope(app, scope, place, rect, to)?;
     Ok(json!({
         "scope": scope,
         "place": crate::docking::scope_place(app, scope).name(),
@@ -2936,14 +2951,29 @@ pub(crate) fn find_missing_for_control(app: &mut LightcraftApp, folder: String, 
     }
 }
 
-/// The `photo.locate` command.
+/// The `photo.locate` command: `{id?, path?}`, the active photo without `id`.
 fn photo_locate_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
-    let Some(id) = app.session.active() else { return Err("no photo selected".into()) };
+    // the photo whose menu was used may be another than the active one
+    let id = match p.get("id") {
+        None | Some(Value::Null) => app.session.active().ok_or("no photo selected")?,
+        Some(v) => lightcraft_catalog::PhotoId(v.as_u64().ok_or("photo.locate: `id` must be a photo id")?),
+    };
+    if app.session.catalog.photo(id).is_none() {
+        return Err(format!("photo.locate: no photo {}", id.0));
+    }
     let path = match p.get("path").and_then(Value::as_str) {
         Some(x) => Some(x.to_string()),
         None => {
+            // one dialog per command: a request for another photo (or library) would be dropped, and its answer
+            // would relink the photo the open dialog is for
+            if crate::pick::pending_for_another_photo(app, "photo.locate", id.0) {
+                return Err(crate::i18n::tr("The file dialog for another photo is still open: close it first").to_string());
+            }
             let req = PickRequest::file(crate::i18n::tr("Locate Missing File…"), crate::i18n::tr("Photos"), lightcraft_engine::import::EXTENSIONS);
-            match crate::pick::ask(app, "photo.locate", p, "path", req, |s| s.pick_files.as_mut().map(|f| f())) {
+            // a dialog answered later relinks the photo it was opened for, whichever is active by then
+            let mut asked = p.as_object().cloned().unwrap_or_default();
+            asked.insert("id".to_string(), json!(id.0));
+            match crate::pick::ask(app, "photo.locate", &Value::Object(asked), "path", req, |s| s.pick_files.as_mut().map(|f| f())) {
                 Picked::Now(v) => v.into_iter().next(),
                 Picked::Later | Picked::Unavailable | Picked::Failed(_) => None,
             }
