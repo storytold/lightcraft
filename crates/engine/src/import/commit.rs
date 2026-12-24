@@ -1287,6 +1287,8 @@ fn finish_moves(s: &mut Session, placed: Vec<(crate::import_move::Placed, Option
         }
         return;
     }
+    // sidecars go once every photo is finished: a pair sharing one would keep it for each other
+    let mut gone = Vec::new();
     for (p, backup) in placed {
         let from = p.src.to_string_lossy().to_string();
         // a card is never wiped while the photo has one copy only: the backup is looked at again now,
@@ -1302,16 +1304,19 @@ fn finish_moves(s: &mut Session, placed: Vec<(crate::import_move::Placed, Option
             continue;
         }
         match crate::import_move::finish(&p) {
-            Ok(kept) => {
+            Ok(()) => {
                 let sidecars = p.sidecars.iter().map(|sc| sc.dst.to_string_lossy().to_string()).collect();
                 report.moved.push(Moved { from, to: p.dst.to_string_lossy().to_string(), sidecars });
-                report.kept.extend(kept.into_iter().map(|(path, reason)| Kept { path, reason }));
+                gone.push((p, backup.and_then(Result::ok)));
             }
             Err(reason) => {
                 log::warn!("import: move {from}: {reason}");
                 report.kept.push(Kept { path: from, reason });
             }
         }
+    }
+    for (p, backup) in &gone {
+        report.kept.extend(crate::import_move::finish_sidecars(p, backup.as_deref()).into_iter().map(|(path, reason)| Kept { path, reason }));
     }
     if s.pending_log.len() < before && !auto.is_empty() {
         s.auto_write_sidecars(&auto);

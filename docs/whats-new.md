@@ -7,6 +7,14 @@
   expanded. Before, the mouse wheel did nothing there, and dragging the scroll bar could leave the panel blank
   (issue #6028, #5720).
 
+### Import → Move no longer leaves a pair's shared sidecar behind
+- Moving a raw and its JPEG (or any two photos of one name) that share an `IMG_1.xmp` sidecar now removes the
+  sidecar from the source once both photos have moved. Before, it could stay behind on the card, reported as kept
+  beside a photo that was already gone. It still stays when one of the two is not moved, and when its copy at the
+  destination or in the backup folder is no longer the same. A large import in the app moves its files in groups:
+  a pair that falls into two groups can still leave its sidecar on the card, and
+  the earlier group can report it as kept even when the later group removes it.
+
 ### A smart album's summary names its Type, album and import date
 - The **Matches:** line of New Smart Album, a smart album's tooltip in the sidebar and `rulesText` in `albums.list`
   now say when the rules are a **Type** of HDR, Panoramas or HDR Panoramas, an album, Recently Added's import
