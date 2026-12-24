@@ -2,6 +2,48 @@
 
 ## Unreleased
 
+### A smart album's summary names its Type, album and import date
+- The **Matches:** line of New Smart Album, a smart album's tooltip in the sidebar and `rulesText` in `albums.list`
+  now say when the rules are a **Type** of HDR, Panoramas or HDR Panoramas, an album, Recently Added's import
+  date, or a fixed set of photos (a Find Similar result). Before, these were left out, so a smart album saved from
+  such a view read "all photos" above a count of only some. Which photos match is unchanged. In languages other
+  than English the **Matches:** line and the tooltip still leave out the album and the import date.
+
+### Slideshow export says when it left photos out
+- When a photo can't be prepared for a slideshow export (for example its Denoise model is no longer installed), the
+  message at the end now counts it as skipped, as it does for a photo whose file is missing. Before, the export
+  finished with fewer slides and said nothing.
+
+### Locate Missing File reads the exposure of a photo that was never read
+- A Lightroom catalog import keeps a photo whose file was not there as a record without shutter speed, aperture,
+  ISO or focal length. Locate Missing File (`photo.relink`) now fills those empty details from the file it is pointed
+  at, and with them an empty map position, flash, exposure compensation, serial number, focus point and capture
+  time (so the photo can move in a date sort), as one undo step with the new location; before, they stayed empty
+  until Reload from Disk. What the catalog gave is kept, and a position you removed stays removed. A photo that was
+  read when it was imported is relinked as before, and Find Missing Photos does not read them yet (issue #3965).
+
+### Exports keep the exposure compensation
+- A photo exported as JPEG, TIFF, PNG, WebP, AVIF, JPEG XL, PSD or a DNG of the rendered photo with Metadata set to
+  **All** now carries the exposure compensation the camera recorded, beside the shutter time, aperture and ISO.
+  Before, it was left out, so other apps showed the export with none. **No camera**, **Copyright** and **None**
+  leave it out as they do the other capture settings. Original and raw-data DNG exports are unchanged.
+
+### Recent Keywords keep their numbers after a restart
+- Adding a keyword with Alt+1…9 (⌥1…9 on macOS) from Recent Keywords left it under the same number until LightCraft
+  was closed, but the saved list had it moved to number 1. Quitting soon after and starting again could find the
+  keywords under different numbers than before. Now Recent Keywords come back in the order they were left in.
+
+### Sync and Paste switch HDR off
+- Sync Settings, Copy and Paste, and Paste Settings from Previous with the **Light** group now switch HDR off on
+  a photo when the photo the settings come from has HDR off. Before, the target took the Light sliders but stayed
+  an HDR edit, though Auto Sync already switched it off. Presets are unchanged: one made from a photo without HDR
+  leaves HDR as it is.
+
+### Long-named slideshow templates import a second time
+- Importing a slideshow template with a long name (about 60 characters or more), when a template of that name is
+  already there, now adds it as a copy ending in " (2)", " (3)"… like any other. Before, the import was refused
+  with "too many templates named …". The copy's name is shortened to at most 64 characters, number included.
+
 ### Export Slideshow's running time rolls over to the next minute
 - The Export Slideshow dialog could show a running time of "0:60", for example for 17 photos at 3.5 seconds each.
   It now shows "1:00".
@@ -38,6 +80,12 @@
   List in the right panel on the old name: the renamed level folded shut, nothing was picked any more, **−** went
   grey and **+** no longer offered to put the new keyword inside the picked one. Now the pick and the open levels
   move with the keyword, as they do when it is renamed in the Keyword List itself.
+- Merging a keyword from the same menu (right-click → **Merge into…**) does the same: the pick and the open levels
+  move to the keyword it was merged into.
+
+### A mask component rename left open does not come back
+- Closing LightCraft while a mask component's name was being edited reopened that name field on the next launch, on
+  any photo with a matching mask. The unfinished rename is now dropped when the app closes.
 
 ### Move the Vectorscope and Waveform where you want them
 - Each scope's settings menu can move it to its own column, below the photo view or into a floating window, and back
@@ -48,6 +96,10 @@
 ### View > Before/After ticks the Top/Bottom layouts
 - Before/After Top/Bottom and Before/After Split Top/Bottom now have a check mark in the menu while they are on, as
   the other two layouts do.
+
+### The Optics eye switches Defringe in the preview
+- With Defringe as the only Optics correction in use, switching the Optics section off or on with its eye left the
+  preview as it was until another edit. The preview now follows at once. Exports were already right.
 
 ### Saved locations count library photos only
 - For agents and scripts, a saved location's `photos` count and the ids from `map.location.photos` and
@@ -239,7 +291,8 @@
 - The Info panel has an ISO Country Code field under Country (two letters, for example FR). It is kept in the library
   only for now, not in XMP sidecars or exported files. Agents: `photo.setMeta {"countryCode": "FR"}`.
 - **Older versions cannot open a library upgraded to format 31**, even if no photo has a code: they would drop the
-  codes without saying so. LightCraft keeps the old catalog files as for format 27.
+  codes without saying so. LightCraft keeps the old catalog files as for format 27. If it has to defer the upgrade,
+  setting a country code, or importing with a metadata preset that holds one, is refused until the upgrade succeeds.
   See [how to go back to an older version](catalog-persistence.md#going-back-to-an-older-version).
 
 ### A key for Constrain Crop

@@ -5322,3 +5322,14 @@ fn a_mask_the_photo_cannot_use_is_marked_in_the_list_and_said_when_added() {
     exec(&mut h, "mask.visible", json!({"id": first}));
     assert_eq!(marked(&mut h), (vec![], false));
 }
+
+/// `ui.set` rebuilds the UI state; a component name being typed isn't saved, and an unrelated setting leaves it open.
+#[test]
+fn ui_set_keeps_an_open_component_rename() {
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    h.app.ui.renaming_component = Some((1, 0, "Sk".into()));
+    let r = h.request("ui.set", json!({"filmstrip": false}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(h.app.ui.renaming_component, Some((1, 0, "Sk".into())));
+}

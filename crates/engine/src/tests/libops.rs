@@ -30,6 +30,28 @@ fn set_meta_says_a_country_code_stays_in_the_library() {
     assert!(coded["note"].as_str().is_some_and(|n| n.contains("countryCode") && n.contains("not saved in files")), "{coded}");
     let plain = s.execute("photo.setMeta", &json!({"ids": [id], "city": "Paris"})).unwrap();
     assert!(plain.get("note").is_none(), "{plain}");
+    // no code was kept: neither clearing one, nor pasting from a photo without one, says so
+    let cleared = s.execute("photo.setMeta", &json!({"ids": [id], "countryCode": ""})).unwrap();
+    assert!(cleared.get("note").is_none(), "{cleared}");
+    s.execute("library.select", &json!({"ids": [id]})).unwrap();
+    s.execute("photo.copyMetadata", &json!({})).unwrap();
+    let other = s.visible_cloned()[1].0;
+    let pasted = s.execute("photo.pasteMetadata", &json!({"ids": [other]})).unwrap();
+    assert_eq!(pasted["changed"], 1, "{pasted}");
+    assert!(pasted.get("note").is_none(), "{pasted}");
+}
+
+/// A paste onto a photo that already has everything copied still makes its keywords the recent ones.
+#[test]
+fn paste_metadata_a_photo_already_has_still_updates_recent_keywords() {
+    let mut s = Session::with_demo();
+    let id = s.visible_cloned()[0].0;
+    s.execute("photo.setMeta", &json!({"ids": [id], "keywords": ["harbour"]})).unwrap();
+    s.execute("library.select", &json!({"ids": [id]})).unwrap();
+    s.execute("photo.copyMetadata", &json!({})).unwrap();
+    s.recent_keywords.clear();
+    s.execute("photo.pasteMetadata", &json!({"ids": [id]})).unwrap();
+    assert!(s.recent_keywords.iter().any(|k| k == "harbour"), "{:?}", s.recent_keywords);
 }
 
 /// A country code that is not a string is refused before any photo changes, and one that is set shows in All Metadata.
@@ -508,6 +530,35 @@ fn keyword_sets_and_recent_keywords() {
     assert_eq!(s.keyword_set.as_deref(), Some("Wedding"));
     s.execute("keyword.deleteSet", &json!({"name": "Wedding"})).unwrap();
     assert_eq!(s.execute("keyword.sets", &json!({})).unwrap()["current"], "Recent Keywords");
+}
+
+/// ⌥N from Recent Keywords keeps the numbers after the library is reopened too: the list on disk
+/// is the one the keys showed, not the one the add reshuffled.
+#[test]
+fn recent_keywords_keep_their_numbers_across_a_reopen() {
+    use lightcraft_catalog::MemStore;
+
+    use crate::library::LibraryStores;
+    let (catalog, files) = (MemStore::new(), MemStore::new());
+    let open = || {
+        let mut s = Session::new();
+        let stores = LibraryStores { dir: "mem".into(), catalog: Box::new(catalog.clone()), files: Box::new(files.clone()), on_disk: false };
+        s.open_library_in(stores, true).unwrap();
+        s
+    };
+    let mut s = open();
+    let ids: Vec<u64> = s.catalog.photos().take(2).map(|p| p.id.0).collect();
+    for k in ["slot three", "slot two", "slot one"] {
+        s.execute("photo.setMeta", &json!({"ids": [ids[0]], "addKeywords": [k]})).unwrap();
+    }
+    let before = s.execute("keyword.sets", &json!({})).unwrap()["keywords"].clone();
+    // ⌥3 on a photo without it: added
+    let r = s.execute("keyword.toggleFromSet", &json!({"index": 3, "ids": [ids[1]]})).unwrap();
+    assert_eq!((r["keyword"].as_str(), r["added"].as_bool()), (Some("slot three"), Some(true)));
+    drop(s); // no close: like a quit right after
+    let sets = open().execute("keyword.sets", &json!({})).unwrap();
+    assert_eq!(sets["current"], "Recent Keywords");
+    assert_eq!(sets["keywords"], before, "the numbers stay put after a restart");
 }
 
 /// Auto-Tag from Tracklog: GPS positions from a GPX file by capture time — interpolated within a

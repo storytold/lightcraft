@@ -266,6 +266,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let mut confirmed = false;
+    let mut never_read = false;
     if let Some(info) = probed {
         confirmed = info.content_hash.is_some() && !convert::file_changed(ph, &info);
         let known_type = !info.format.is_empty();
@@ -291,8 +292,24 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
             meta.lens_make = lens_make.to_string();
         }
         let recipe_changed = relink_recipe(&s.catalog, ph, &mut meta, Some(&info));
-        if facts_meta_changed || recipe_changed {
+        // a record that was never read (a catalog import whose file was absent) has no content hash: this is
+        // the first read of its file, so its other empty fields (exposure, capture time) are filled as Reload does
+        never_read = stored_hash(ph).is_none() && ph.copy_of.is_none();
+        if never_read {
+            crate::cmd::convert::fill_empty_meta(&mut meta, &info.meta);
+            // a position set or removed by hand stays as it is: the file's does not come back
+            if s.gps_edited.contains(&id) {
+                meta.gps = ph.meta.gps;
+            }
+        }
+        if facts_meta_changed || recipe_changed || meta != ph.meta {
             ops.push(Op::SetMeta { id, meta: Box::new(meta) });
+        }
+        // a date the catalog does not take (a year alone, as on a scan) is left out: `SetCaptured` would refuse
+        // it and the relink with it
+        let captured = info.captured.as_deref().filter(|c| lightcraft_catalog::dates::iso_seconds(c).is_some());
+        if let Some(captured) = captured.filter(|_| never_read && ph.captured.is_none()) {
+            ops.push(Op::SetCaptured { id, captured: Some(captured.to_string()) });
         }
         let same_path = matches!(&ph.source, Source::File { path } if *path == abs);
         ops.extend(convert::reload_wb_op(ph, &info, camera, same_path));
@@ -317,7 +334,18 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         Ok([op]) => op,
         Err(ops) => Op::Batch { ops },
     };
-    s.commit(RELINK_LABEL, op)?;
+    let commits = s.commits();
+    let committed = s.commit(RELINK_LABEL, op);
+    // (a relink only partly applied has its undo step too, and fails: that step is marked all the same)
+    if never_read && s.commits() != commits {
+        // the sidecar beside the file was never read either: a write now, or by undo and redo, would drop what it
+        // says (its title)
+        s.skip_auto_write |= committed.is_ok();
+        if let Some(step) = s.undo.last_mut() {
+            step.leave_sidecars = true;
+        }
+    }
+    committed?;
     s.media.forget(id);
     Ok(json!({"id": id.0, "path": abs}))
 }
@@ -1139,7 +1167,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Locate Photo",
             [],
             None,
-            "{id?, path} — point a photo at its file's new location; the file's kind and type, white balance and lens profile follow it, and camera and lens names too when it is another file (undo never moves files, and restores the earlier facts)",
+            "{id?, path} — point a photo at its file's new location; the file's kind and type, white balance and lens profile follow it, and camera and lens names too when it is another file; a photo whose file was never read (a catalog import that did not find it) also gets its empty exposure, position and capture time from the file (undo never moves files, and restores the earlier facts)",
             always,
             relink
         ),

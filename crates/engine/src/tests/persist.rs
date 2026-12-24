@@ -341,6 +341,56 @@ fn deferred_dng_upgrade_does_not_block_a_rating() {
     assert_eq!(open(&store.crash_copy(), false).catalog.photo(id).unwrap().rating, 4);
 }
 
+/// A country code needs format 31. While that snapshot can't be written, whatever would give a photo a code is
+/// refused, so the queue never holds one and older-format edits keep saving.
+#[test]
+fn a_country_code_waits_for_the_upgrade_without_blocking_older_edits() {
+    use lightcraft_catalog::{Catalog, Op, Photo, Source};
+
+    let dir = super::TestDir::new("deferred-country-code");
+    let file = dir.join("new.orf");
+    std::fs::write(&file, crate::files::tests::sensor_orf()).unwrap();
+    let mut catalog = Catalog::new();
+    let id = catalog.alloc_photo_id();
+    let photo = Photo::new(id, Source::File { path: "old.png".into() }, "old.png", "PNG", 4, 3, "");
+    catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    let store = Flaky { snapshots_only: true, ..Default::default() };
+    let snapshot = format!(r#"{{"format":"lightcraft-catalog","version":30,"seq":0,"catalog":{}}}"#, catalog.to_snapshot());
+    store.files.set("catalog.snap", snapshot.into_bytes());
+    store.set_failing(true);
+    let mut s = open(&store, false).with_fs();
+    s.execute("metadata.savePreset", &json!({"name":"Place","fields":{"countryCode":"FR"}})).unwrap();
+    s.execute("library.select", &json!({"ids":[id.0]})).unwrap();
+    s.meta_clipboard = Some(json!({"countryCode":"FR"}));
+    let import = json!({"paths":[file.to_string_lossy()], "metadataPreset":"Place"});
+    for (command, params) in [
+        ("photo.setMeta", json!({"ids":[id.0], "countryCode":"FR", "title":"Refused"})),
+        ("photo.pasteMetadata", json!({})),
+        ("metadata.applyPreset", json!({"name":"Place"})),
+        ("library.import", import.clone()),
+    ] {
+        assert!(s.execute(command, &params).is_err(), "{command}");
+        assert_eq!(s.catalog.photos().count(), 1, "{command}");
+        let meta = &s.catalog.photo(id).unwrap().meta;
+        assert!(meta.country_code.is_empty() && meta.title.is_empty(), "{command}");
+        assert_eq!(s.unsaved(), None, "{command}");
+    }
+    // nothing here gives a photo a code, so the old format still takes it
+    s.execute("photo.setMeta", &json!({"ids":[id.0], "countryCode":"", "title":"Saved"})).unwrap();
+    s.execute("photo.rate", &json!({"ids":[id.0], "rating":4})).unwrap();
+    let saved = open(&store.crash_copy(), false);
+    let saved = saved.catalog.photo(id).unwrap();
+    assert_eq!((saved.meta.title.as_str(), saved.rating), ("Saved", 4));
+
+    store.set_failing(false);
+    s.execute("photo.setMeta", &json!({"ids":[id.0], "countryCode":"DE"})).unwrap();
+    s.execute("library.import", &import).unwrap();
+    let reopened = open(&store.crash_copy(), false);
+    let mut codes: Vec<&str> = reopened.catalog.photos().map(|p| p.meta.country_code.as_str()).collect();
+    codes.sort_unstable();
+    assert_eq!(codes, ["DE", "FR"]);
+}
+
 #[test]
 fn deferred_recipe_upgrade_keeps_imports_and_edits_writable() {
     use lightcraft_catalog::{Catalog, Op, Photo, Source};
@@ -1067,6 +1117,7 @@ fn an_undo_step_that_cannot_be_rolled_back_whole_is_journaled_and_can_be_taken_b
         trash: None,
         sort: None,
         preserve_faces: None,
+        leave_sidecars: false,
     });
     let (undo_len, redo_len) = (s.undo.len(), s.redo.len());
 
@@ -1137,6 +1188,7 @@ fn a_partly_applied_undo_step_keeps_its_retry_inverses() {
         trash: None,
         sort: None,
         preserve_faces: None,
+        leave_sidecars: false,
     });
     assert!(s.execute("edit.undo", &json!({})).is_err());
     let Some(Op::Batch { ops }) = s.redo.last().map(|r| r.op.clone()) else { panic!("the step that takes it back is a batch") };
