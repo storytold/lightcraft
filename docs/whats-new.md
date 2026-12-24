@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Full screen stops loading map tiles
+- Opening the full-screen preview or a slideshow over a map no longer leaves the map's queued tiles
+  downloading behind the photo: they are dropped a moment after the photo opens. A download already under way
+  may still finish. The dropped tiles load again when the map is back on screen.
+
 ### A Location changed in another app is read from the sidecar
 - **Read Metadata from File**, import and folder synchronisation now take a photo's **Location** from the sidecar's
   standard property (`Iptc4xmpCore:Location`). Before, when another app had changed it, LightCraft kept the value it
@@ -28,6 +33,10 @@
 ### Cancelling a model download works up to the end
 - A face recognition or noise reduction model whose download was cancelled while the finished file was being
   checked was still installed and switched on. It is now thrown away, as at any other time.
+
+### View > Before/After ticks the Top/Bottom layouts
+- Before/After Top/Bottom and Before/After Split Top/Bottom now have a check mark in the menu while they are on, as
+  the other two layouts do.
 
 ### Saved locations count library photos only
 - For agents and scripts, a saved location's `photos` count and the ids from `map.location.photos` and
