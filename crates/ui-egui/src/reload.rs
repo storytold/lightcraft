@@ -40,7 +40,7 @@ pub fn command(app: &mut LightcraftApp, p: &Value) -> Option<Result<Value, Strin
     if p.get("wait").and_then(Value::as_bool) == Some(true) {
         return None;
     }
-    let items = match reload::plan(&mut app.session, p) {
+    let mut items = match reload::plan(&mut app.session, p) {
         Ok(items) => items,
         // named as `Session::execute` names a shared parameter check's refusal
         Err(EngineError::BadParams { cmd, msg }) if cmd.is_empty() => {
@@ -58,10 +58,12 @@ pub fn command(app: &mut LightcraftApp, p: &Value) -> Option<Result<Value, Strin
     let cancel = Arc::new(AtomicBool::new(false));
     let flag = cancel.clone();
     let stopped = cancel.clone();
+    let upgrade = reload::upgrade_job(&mut app.session, &items);
     let work = move |task: lightcraft_engine::activity::TaskHandle| {
         let total = items.len() as u64;
         task.progress(0, total);
-        let results = reload::probe(Some(&probe), &items, &flag, &|done| task.progress(done as u64, total));
+        let mut results = reload::probe(Some(&probe), &items, &flag, &|done| task.progress(done as u64, total));
+        upgrade(&mut items, &mut results, &flag);
         (items, results)
     };
     let done = move |app: &mut LightcraftApp, ctx: &egui::Context, (items, results): (Vec<reload::Item>, _)| {
@@ -76,6 +78,7 @@ pub fn command(app: &mut LightcraftApp, p: &Value) -> Option<Result<Value, Strin
         let mut cleared = 0;
         let mut still_preview_only = false;
         let mut failed = None;
+        let mut held = None;
         // as the command: one undo step, the durable save and the automatic XMP sidecar write
         if let Err(e) = app.session.execute_fn("photo.reload", |s| {
             let out = reload::apply(s, items, results)?;
@@ -83,6 +86,7 @@ pub fn command(app: &mut LightcraftApp, p: &Value) -> Option<Result<Value, Strin
             still_preview_only =
                 out.checked.iter().any(|id| preview_only.contains(id) && s.catalog.photo(*id).is_some_and(|ph| ph.preview_only.is_some()));
             failed = out.failed.first().map(|failure| (out.failed.len(), failure.error.clone()));
+            held = out.warnings.first().cloned();
             Ok(out.to_json())
         }) {
             return report_error(app, ctx, e.to_string());
@@ -107,6 +111,11 @@ pub fn command(app: &mut LightcraftApp, p: &Value) -> Option<Result<Value, Strin
             && let Some((n, error)) = failed
         {
             report_read_failures(app, ctx, n, &error);
+        } else if !stopped.load(std::sync::atomic::Ordering::Relaxed)
+            && let Some(why) = held
+        {
+            // the files were read and applied; only the switch to raw decoding waits
+            app.toast(ctx, crate::i18n::tr_format!("Reloaded, but not yet developed from the raw data. {why}", why = why));
         }
     };
     if let Err(e) = crate::tasks::spawn_tracked(app, LABEL, "reload", cancel, work, done) {
