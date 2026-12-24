@@ -198,8 +198,8 @@ fn gpu(s: &mut Session, p: &Value) -> Result<Value> {
             for (what, net) in [("detection", detector.as_ref().map(|d| d.net())), ("recognition", embedder.as_ref().map(|e| e.net()))] {
                 if let Some(net) = net {
                     net.detach();
+                    set_gpu_state(what, GpuState { why: Some("the CPU is chosen in Settings".into()), ..GpuState::default() });
                 }
-                set_gpu_state(what, GpuState { why: Some("the CPU is chosen in Settings".into()), ..GpuState::default() });
             }
         } else {
             #[cfg(not(target_arch = "wasm32"))]
