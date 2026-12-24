@@ -188,9 +188,11 @@ const FUJI_RECIPE_FORMAT_VERSION: u32 = 28;
 const JPEG_FILTER_FORMAT_VERSION: u32 = 29;
 /// The format that preserves each photo's infrared camera look.
 const INFRARED_FORMAT_VERSION: u32 = 30;
+/// The format that preserves the masks' Grain, section eyes and Point Color.
+const MASK_EFFECTS_FORMAT_VERSION: u32 = 31;
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 31;
+pub const VERSION: u32 = MASK_EFFECTS_FORMAT_VERSION;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 ///
