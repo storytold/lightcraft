@@ -202,3 +202,24 @@ fn dehaze_masks_add_to_the_slider_and_leave_unselected_pixels_alone() {
     assert_ne!(crop(&part, 72), crop(&base, 72), "selected ridge");
     assert_eq!(crop(&part, 112), crop(&base, 112), "unselected foreground");
 }
+
+fn airlight_of(src: &Rgb32f) -> [f32; 3] {
+    let s = settings(Process::V30, 50.0);
+    let frame = crate::geometry::Frame::new(src.width, src.height, &s, false);
+    crate::haze::for_frame(src, &SourceInfo::default(), &s, &frame).air
+}
+
+// A clipped area wider than the skipped share ties at the brightest value. It must not set the airlight.
+#[test]
+fn clipped_highlights_wider_than_the_skipped_share_do_not_set_the_airlight() {
+    let (w, h) = (100, 100);
+    let src = Rgb32f::from_fn(w, h, |x, y| if y < 20 { [1.0; 3] } else { [0.2 + 0.1 * x as f32 / w as f32, 0.25, 0.3] });
+    let air = airlight_of(&src);
+    assert!(air.iter().all(|c| *c < 0.9), "airlight {air:?} follows the clipped area");
+}
+
+#[test]
+fn a_flat_image_keeps_all_its_pixels_for_the_airlight() {
+    let air = airlight_of(&Rgb32f::filled(40, 40, [0.36; 3]));
+    assert!(air.iter().all(|c| (*c - 0.6).abs() < 1e-3), "airlight {air:?}");
+}

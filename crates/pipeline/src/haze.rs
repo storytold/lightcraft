@@ -188,10 +188,13 @@ fn refined_dark(a: f32, b: f32, guide: f32) -> f32 {
 fn airlight(encoded: &Rgb32f, dark: &Plane) -> [f32; 3] {
     let ys: Vec<f32> = encoded.data.iter().copied().map(luminance_2020).collect();
     // Exclude the brightest pixels before ranking by dark channel. This keeps clipped
-    // highlights and the sun from defining the airlight colour.
+    // highlights and the sun from defining the airlight colour. The cut is a value, so every
+    // pixel tied with it goes too (a clipped area wider than the skipped share would otherwise
+    // stay whole). A flat image has nothing below the cut and keeps all its pixels.
     let brightest = ((ys.len() as f32 * AIR_SKIP_BRIGHT) as usize).min(ys.len() - 1);
     let limit = order_statistic(ys.clone(), ys.len() - 1 - brightest);
-    let eligible = || encoded.data.iter().zip(&dark.data).zip(&ys).filter(|&(_, y)| *y <= limit).map(|(p, _)| p);
+    let skip_ties = brightest > 0 && ys.iter().any(|y| *y < limit);
+    let eligible = || encoded.data.iter().zip(&dark.data).zip(&ys).filter(|&(_, y)| if skip_ties { *y < limit } else { *y <= limit }).map(|(p, _)| p);
     let candidates: Vec<f32> = eligible().map(|(_, d)| *d).collect();
     let rank = (candidates.len() as f32 * AIR_TOP).ceil() as usize;
     let index = candidates.len().saturating_sub(rank);
