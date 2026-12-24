@@ -413,10 +413,10 @@ fn duplicates_and_failures_keep_their_sources() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
-/// A taken name gets -1 (never overwritten), its sidecar follows the new name; a file already
-/// inside the destination is added where it is, not moved.
+/// A taken name gets -1 (never overwritten), its sidecar follows the new name; a file in a folder
+/// of the destination is filed like any other.
 #[test]
-fn collisions_are_numbered_and_files_in_the_destination_stay() {
+fn collisions_are_numbered_and_files_in_destination_folders_are_filed() {
     let base = temp_dir("coll");
     let (card, dest) = (base.join("card"), base.join("out"));
     write_png(&card.join("a.png"), 1);
@@ -427,11 +427,46 @@ fn collisions_are_numbered_and_files_in_the_destination_stay() {
     let mut s = session();
     let r = import_move(&mut s, &[&card, &dest.join("inbox")], &dest, json!({"organize": "flat"}));
     assert_eq!(len(&r, "imported"), 2, "{r}");
-    assert_eq!(len(&r, "moved"), 1, "{r}");
-    assert_eq!(len(&r, "kept"), 1, "{r}");
-    assert_eq!(files_under(&dest), ["a-1.png", "a-1.xmp", "a.png", "inbox/c.png"]);
+    assert_eq!(len(&r, "moved"), 2, "{r}");
+    assert_eq!(len(&r, "kept"), 0, "{r}");
+    assert_eq!(files_under(&dest), ["a-1.png", "a-1.xmp", "a.png", "c.png"]);
     assert_eq!(std::fs::read(dest.join("a.png")).unwrap(), theirs);
-    assert!(photo_paths(&s).contains(&dest.join("inbox").join("c.png").to_string_lossy().to_string()));
+    assert!(photo_paths(&s).contains(&dest.join("c.png").to_string_lossy().to_string()));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A file that is already where the move would put it is added there, under its own name.
+#[test]
+fn a_file_at_its_own_target_is_added_where_it_is() {
+    let base = temp_dir("own-target");
+    let dest = base.join("out");
+    write_png(&dest.join("c.png"), 3);
+    let mut s = session();
+    let r = import_move(&mut s, &[&dest.join("c.png")], &dest, json!({"organize": "flat"}));
+    assert_eq!((len(&r, "imported"), len(&r, "moved"), len(&r, "kept")), (1, 0, 1), "{r}");
+    assert_eq!(files_under(&dest), ["c.png"]);
+    assert_eq!(photo_paths(&s), [dest.join("c.png").to_string_lossy().to_string()]);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A library photo's file, replaced since it was imported (so no content match) and named by
+/// another spelling, is not moved out from under that photo.
+#[test]
+fn a_move_leaves_a_library_photos_file_named_by_another_spelling() {
+    let base = temp_dir("alias");
+    let dest = base.join("out");
+    let file = dest.join("trip").join("a.png");
+    write_png(&file, 1);
+    std::fs::create_dir_all(dest.join("inbox")).unwrap();
+    let mut s = session();
+    s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    write_png(&file, 5);
+    let alias = dest.join("inbox").join("..").join("trip").join("a.png");
+    let r = import_move(&mut s, &[&alias], &dest, json!({"organize": "flat"}));
+    assert_eq!(len(&r, "moved"), 0, "{r}");
+    assert!(r["kept"][0]["reason"].as_str().unwrap().contains("library photo"), "{r}");
+    assert!(file.is_file());
+    assert!(photo_paths(&s).contains(&file.to_string_lossy().to_string()));
     let _ = std::fs::remove_dir_all(&base);
 }
 

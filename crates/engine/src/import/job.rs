@@ -45,6 +45,8 @@ pub struct ImportJob {
     stem_rivals: Option<crate::sidecar::StemRivals>,
     /// path → (photo, a Local browse record?)
     pub(super) by_path: HashMap<String, (PhotoId, bool, Option<String>)>,
+    /// lower-cased file name → the library's paths of that name, for a Move ([`ImportJob::library_uses`])
+    by_name: HashMap<String, Vec<String>>,
     /// path → the recorded size and format of a browsed (Local) file
     local_files: HashMap<String, (u64, String)>,
     /// content hash → the photo that has it (`None`: a file earlier in this import)
@@ -697,6 +699,11 @@ pub fn backup_refusal(s: &Session, opts: &ImportOptions) -> Option<String> {
     backup_folder_error(mode, transfer, root.as_deref(), Path::new(backup))
 }
 
+/// The key of [`ImportJob::library_uses`]'s table: the file name, lower-cased.
+fn name_key(path: &str) -> Option<String> {
+    Path::new(path).file_name().map(|n| n.to_string_lossy().to_lowercase())
+}
+
 pub(super) fn normalize_import_path(path: &str) -> String {
     if cfg!(windows) { path.replace('\\', "/").to_lowercase() } else { path.to_owned() }
 }
@@ -952,6 +959,7 @@ impl ImportJob {
             library: Some((s.catalog.clone(), fresh)),
             stem_rivals: None,
             by_path: HashMap::new(),
+            by_name: HashMap::new(),
             local_files: HashMap::new(),
             by_hash: HashMap::new(),
             restore_sources: HashMap::new(),
@@ -1045,6 +1053,11 @@ impl ImportJob {
             }
             if let Source::File { path } = &p.source {
                 self.by_path.insert(path.clone(), (p.id, p.local, p.content_hash.clone()));
+                if self.mode == ImportMode::Move
+                    && let Some(name) = name_key(path)
+                {
+                    self.by_name.entry(name).or_default().push(path.clone());
+                }
                 if p.local {
                     self.local_files.insert(path.clone(), (p.file_size, p.format.clone()));
                 }
@@ -1165,6 +1178,56 @@ impl ImportJob {
         !self.copy_root.iter().chain(&self.lib_dir).any(|dir| crate::import_move::inside(Path::new(path), dir))
     }
 
+    /// Whether a library photo names this file, by any spelling: moving it would break that photo.
+    fn library_uses(&self, path: &str) -> bool {
+        let Some(paths) = name_key(path).and_then(|name| self.by_name.get(&name)) else { return false };
+        let key = crate::import_move::compare_key(Path::new(path));
+        paths.iter().any(|p| crate::import_move::compare_key(Path::new(p)) == key)
+    }
+
+    /// Why a file a Copy or Move would file as `dir`/`name` is added where it is instead.
+    fn stays(&self, path: &str, dir: &Path, name: &str) -> Option<&'static str> {
+        if self.mode == ImportMode::Move && self.library_uses(path) {
+            return Some("a library photo already uses this file: added where it is");
+        }
+        // copying or moving a file onto itself would only make a second name (Auto Import asks in
+        // `watch::copy`, after any earlier placement)
+        (self.opts.watch.is_none() && crate::import_move::is_at(Path::new(path), dir, name))
+            .then_some("already at the destination: added where it is")
+    }
+
+    /// The name the rename template gives `q`, if there is one.
+    fn renamed(&mut self, q: &Photo) -> Result<Option<String>, String> {
+        let Some(template) = self.opts.rename.as_deref().filter(|t| !t.trim().is_empty()) else { return Ok(None) };
+        let Some(seq) = self.seq else { return Err("rename sequence exhausted; choose a lower renameStart or leave rename blank".into()) };
+        self.seq = seq.checked_add(1);
+        Ok(Some(super::file_name(template, q, seq, &self.opts.event)))
+    }
+
+    fn transfer_how(&self, path: &str, name: Option<String>, own: String, owns_stem: bool) -> How {
+        if let Some(watch) = &self.opts.watch {
+            // The earlier copy can also have been added manually.
+            let previous = watch.previous(path).filter(|old| !matches!(self.by_path.get(&old.stored), Some((_, false, _))));
+            let calendar = matches!(self.opts.organize, super::Organize::ByDay | super::Organize::ByMonth | super::Organize::YearMonth);
+            How::Watched { previous, calendar }
+        } else if self.mode == ImportMode::Move && !crate::import_move::is_symlink(Path::new(path)) {
+            How::Place { name: name.unwrap_or(own), owns_stem }
+        } else {
+            How::Copy { name }
+        }
+    }
+
+    /// The item for a file at a deleted photo's path that no longer holds that photo's bytes.
+    fn changed_deleted_file(&self, path: &str, info: &ProbeInfo) -> Option<PreparedItem> {
+        let (id, _, _) = self.by_path.get(path).filter(|_| !self.opts.local)?;
+        let source = self.restore_sources.get(id).filter(|source| info.content_hash.as_deref() != Some(source.hash.as_str()))?;
+        Some(if source.format.eq_ignore_ascii_case("DNG") && info.format.eq_ignore_ascii_case("DNG") {
+            PreparedItem::UnverifiedDngPath { id: *id, path: path.to_owned(), hash: info.content_hash.clone() }
+        } else {
+            PreparedItem::Failed(path.to_owned(), "the file at this deleted photo's path has changed".into())
+        })
+    }
+
     /// [`ImportJob::prepare`] for files [`ImportJob::expand`] returned.
     pub fn prepare_files(&mut self, files: Vec<String>, cancel: &std::sync::atomic::AtomicBool) -> Prepared {
         use std::sync::atomic::Ordering::Relaxed;
@@ -1219,7 +1282,7 @@ impl ImportJob {
         // copies or moves — the slow part, reading and writing every byte and verifying it — are
         // collected and run on several threads (issue #367), then their outcomes take their places.
         let mut plan = Plan::default();
-        for (path, info) in todo.into_iter().zip(probed) {
+        'files: for (path, info) in todo.into_iter().zip(probed) {
             if cancel.load(Relaxed) {
                 out.cut_short = true;
                 break;
@@ -1235,17 +1298,8 @@ impl ImportJob {
             };
             // (this file's place in the lookups above: files that failed to probe have none)
             let found_sidecar = found.next().flatten();
-            if !opts.local
-                && let Some((id, _, _)) = self.by_path.get(&path)
-                && let Some(source) = self.restore_sources.get(id)
-                && info.content_hash.as_deref() != Some(&source.hash)
-            {
+            if let Some(item) = self.changed_deleted_file(&path, &info) {
                 self.done.fetch_add(1, Relaxed);
-                let item = if source.format.eq_ignore_ascii_case("DNG") && info.format.eq_ignore_ascii_case("DNG") {
-                    PreparedItem::UnverifiedDngPath { id: *id, path, hash: info.content_hash }
-                } else {
-                    PreparedItem::Failed(path, "the file at this deleted photo's path has changed".into())
-                };
                 plan.slots.push(Slot::Item(item));
                 continue;
             }
@@ -1342,9 +1396,8 @@ impl ImportJob {
                 }));
                 continue;
             }
-            let mut kept_in_place: Option<&'static str> = None;
             let stored = match (mode, &self.copy_root) {
-                (ImportMode::Copy | ImportMode::Move, Some(root)) => {
+                (ImportMode::Copy | ImportMode::Move, Some(root)) => 'transfer: {
                     // the templates see the photo as it will be catalogued (undated: the import time)
                     let own = Path::new(&path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                     let mut q = Photo::new(PhotoId(0), Source::File { path: path.clone() }, &own, &info.format, 0, 0, &self.now);
@@ -1354,81 +1407,57 @@ impl ImportJob {
                         // (the templates read no develop setting: `q`'s are dropped, so no profile list is needed)
                         crate::sidecar::merge_into(&mut q, sc, &[], &self.now);
                     }
-                    let name = if let Some(template) = opts.rename.as_deref().filter(|t| !t.trim().is_empty()) {
-                        let Some(seq) = self.seq else {
+                    let root = root.to_path_buf();
+                    let name = match self.renamed(&q) {
+                        Ok(name) => name,
+                        Err(e) => {
                             self.done.fetch_add(1, Relaxed);
-                            plan.slots.push(Slot::Item(PreparedItem::Failed(
-                                path,
-                                "rename sequence exhausted; choose a lower renameStart or leave rename blank".into(),
-                            )));
-                            continue;
-                        };
-                        self.seq = seq.checked_add(1);
-                        Some(super::file_name(template, &q, seq, &opts.event))
-                    } else {
-                        None
+                            plan.slots.push(Slot::Item(PreparedItem::Failed(path, e)));
+                            continue 'files;
+                        }
                     };
                     let folders = opts.organize.import_folders(&q, &opts.event, has_capture, opts.missing_date);
                     let dir = folders.iter().fold(root.to_path_buf(), |d, f| d.join(f));
-                    let root = root.to_path_buf();
                     let backup = self.backup_root.clone();
+                    // the name this file gets depends on what a pending transfer of a like-named file
+                    // into the same folder ends up with: that one goes first
                     let as_named = name.as_deref().unwrap_or(if own.is_empty() { "photo" } else { own.as_str() });
-                    // a file already at its own destination is added where it is: copying or moving it
-                    // onto itself would only make a second name. A photo in a folder under the library
-                    // (a library made in a folder of photos) that the chosen folders place elsewhere
-                    // is copied or moved like any other.
-                    if !own.is_empty() && crate::import_move::compare_key(Path::new(&path)) == crate::import_move::compare_key(&dir.join(as_named)) {
+                    if let Some(reason) = self.stays(&path, &dir, as_named) {
                         if mode == ImportMode::Move {
-                            kept_in_place = Some("already at the destination: added where it is");
+                            plan.slots.push(Slot::Item(PreparedItem::Kept(Kept { path: path.clone(), reason: reason.into() })));
                         }
-                        path.clone()
-                    } else {
-                        // the name this file gets depends on what a pending transfer of a like-named file
-                        // into the same folder ends up with: that one goes first
-                        let family = (dir.to_string_lossy().to_lowercase(), name_family(as_named));
-                        if plan.pending_families.contains(&family) {
-                            self.run_plan(&mut plan, &mut out, cancel);
-                            if cancel.load(Relaxed) {
-                                out.cut_short = true;
-                                break;
-                            }
-                        }
-                        let how = if let Some(watch) = &opts.watch {
-                            // The earlier copy can also have been added manually.
-                            let previous = watch.previous(&path).filter(|old| !matches!(self.by_path.get(&old.stored), Some((_, false, _))));
-                            let calendar = matches!(opts.organize, super::Organize::ByDay | super::Organize::ByMonth | super::Organize::YearMonth);
-                            How::Watched { previous, calendar }
-                        } else if mode == ImportMode::Move && !crate::import_move::is_symlink(Path::new(&path)) {
-                            How::Place { name: name.unwrap_or(own), owns_stem: stems.owns(&path) }
-                        } else {
-                            if mode == ImportMode::Move {
-                                let reason = "a symbolic link: the file it points to was copied, the link and its target stay";
-                                plan.slots.push(Slot::Item(PreparedItem::Kept(Kept { path: path.clone(), reason: reason.into() })));
-                            }
-                            How::Copy { name }
-                        };
-                        // Copy as DNG: the copied raw becomes a DNG (the copy is ours to replace)
-                        let dng =
-                            opts.convert_dng && mode == ImportMode::Copy && info.kind == MediaKind::Raw && !info.format.eq_ignore_ascii_case("DNG");
-                        plan.slots.push(Slot::Transfer);
-                        // (transfers of one folder and name family can take each other's names, so they never run together)
-                        plan.pending_families.insert(family);
-                        plan.pending_hashes.extend(info.content_hash.clone());
-                        plan.transfers.push(Transfer { path, info, sidecar, root, dir, how, dng, backup });
-                        continue;
+                        break 'transfer path.clone();
                     }
+                    let family = (dir.to_string_lossy().to_lowercase(), name_family(as_named));
+                    if plan.pending_families.contains(&family) {
+                        self.run_plan(&mut plan, &mut out, cancel);
+                        if cancel.load(Relaxed) {
+                            out.cut_short = true;
+                            break 'files;
+                        }
+                    }
+                    let how = self.transfer_how(&path, name, own, stems.owns(&path));
+                    if mode == ImportMode::Move && matches!(how, How::Copy { .. }) {
+                        let reason = "a symbolic link: the file it points to was copied, the link and its target stay";
+                        plan.slots.push(Slot::Item(PreparedItem::Kept(Kept { path: path.clone(), reason: reason.into() })));
+                    }
+                    // Copy as DNG: the copied raw becomes a DNG (the copy is ours to replace)
+                    let dng = opts.convert_dng && mode == ImportMode::Copy && info.kind == MediaKind::Raw && !info.format.eq_ignore_ascii_case("DNG");
+                    plan.slots.push(Slot::Transfer);
+                    // (transfers of one folder and name family can take each other's names, so they never run together)
+                    plan.pending_families.insert(family);
+                    plan.pending_hashes.extend(info.content_hash.clone());
+                    plan.transfers.push(Transfer { path, info, sidecar, root, dir, how, dng, backup });
+                    continue 'files;
                 }
                 _ => path.clone(),
             };
-            if let Some(reason) = kept_in_place {
-                plan.slots.push(Slot::Item(PreparedItem::Kept(Kept { path: path.clone(), reason: reason.into() })));
-            }
             if let Some(h) = &info.content_hash {
                 self.by_hash.insert(h.clone(), None);
             }
             self.done.fetch_add(1, Relaxed);
-            // (a file already at its destination is added where it is: nothing was copied to back up)
-            let backup = self.backup_root.as_ref().map(|_| Err("already at the destination: added where it is, so no backup copy was made".into()));
+            // (a file added where it is: nothing was copied to back up)
+            let backup = self.backup_root.as_ref().map(|_| Err("added where it is, so no backup copy was made".into()));
             plan.slots.push(Slot::Item(PreparedItem::Ready(Box::new(ReadyFile {
                 path,
                 stored,

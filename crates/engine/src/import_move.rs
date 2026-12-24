@@ -215,6 +215,11 @@ pub(crate) fn compare_key(path: &Path) -> PathBuf {
     if cfg!(windows) { PathBuf::from(r.to_string_lossy().to_lowercase()) } else { r }
 }
 
+/// Whether `path` already is `dir`/`name`, however either is spelled.
+pub(crate) fn is_at(path: &Path, dir: &Path, name: impl AsRef<Path>) -> bool {
+    compare_key(path) == compare_key(&dir.join(name))
+}
+
 /// A Windows `\\?\C:\…` or `\\?\UNC\server\…` path in its plain form (`C:\…`, `\\server\…`); any
 /// other path as it is.
 fn plain_prefix(path: PathBuf) -> PathBuf {

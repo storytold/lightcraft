@@ -1898,8 +1898,13 @@ fn a_failed_manual_copy_does_not_finish_a_watched_arrival() {
 }
 
 fn rejected_watched_copy(root: &Path) -> (Session, PhotoId) {
+    rejected_copy_from(root, &root.join("Watch"))
+}
+
+/// [`rejected_watched_copy`] with the watched folder at `watch`.
+fn rejected_copy_from(root: &Path, watch: &Path) -> (Session, PhotoId) {
     use lightcraft_catalog::{Op, Photo, Source};
-    let (lib, watch) = (root.join("Library"), root.join("Watch"));
+    let lib = root.join("Library");
     write_png(&watch.join("arrival.png"), 4);
     let mut s = Session::new().with_fs();
     s.open_library(&lib, false).unwrap();
@@ -1986,6 +1991,25 @@ fn auto_import_retries_the_original_placement_across_a_layout_change() {
     let originals = root.join("Library/Originals");
     assert_eq!(Path::new(path), originals.join("arrival.png"));
     assert_eq!(originals.read_dir().unwrap().count(), 1);
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn auto_import_retries_the_original_placement_when_the_arrival_becomes_its_own_target() {
+    use lightcraft_catalog::{Op, Source};
+    let root = temp_dir("auto-own-target-retry");
+    let originals = root.join("Library/Originals");
+    let watch = originals.join("Trips").join("2026");
+    let (mut s, id) = rejected_copy_from(&root, &watch);
+    s.catalog.apply(Op::RemovePhoto { id }).unwrap();
+    s.execute("library.autoImport", &json!({"organize":"Trips/{date:%Y}"})).unwrap();
+    let retry = s.execute("library.autoImportScan", &json!({})).unwrap();
+    assert_eq!(ids(&retry, "imported"), 1, "{retry}");
+    let Source::File { path } = &s.catalog.photo(id).unwrap().source else { panic!("expected a copy") };
+    assert_eq!(Path::new(path), originals.join("arrival.png"));
+    assert_eq!(watch.read_dir().unwrap().count(), 1);
+    assert_eq!(originals.read_dir().unwrap().count(), 2, "the earlier copy and Trips");
     s.close_library().unwrap();
     let _ = std::fs::remove_dir_all(root);
 }

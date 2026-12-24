@@ -150,6 +150,10 @@ pub(super) fn copy(
             // let copy_into choose a free name for this arrival.
         }
     }
+    // (only now: an earlier placement comes before an arrival that is already in its own place)
+    if Path::new(source).file_name().is_some_and(|name| crate::import_move::is_at(Path::new(source), dir, name)) {
+        return Ok(source.to_string());
+    }
     if !calendar || !numeric_folders(root, dir) {
         crate::import_move::prepare_directory(root, dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
