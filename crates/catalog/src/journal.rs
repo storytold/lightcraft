@@ -1688,7 +1688,7 @@ mod tests_format_table {
 
     /// The `*_FORMAT_VERSION` constants declared in `source`, as `(name, number)`. A declaration whose value is not
     /// a plain number is returned as the error.
-    fn format_version_constants(source: &str) -> Result<Vec<(&str, u32)>, String> {
+    fn format_version_constants(source: &str) -> std::result::Result<Vec<(&str, u32)>, String> {
         source
             .lines()
             .filter_map(|line| line.split_once("const "))
@@ -1724,7 +1724,7 @@ mod tests_format_table {
 
     /// The numbers of the *Format versions* table rows in `source`, with or without a leading pipe. A first cell
     /// that is neither a number nor one of the table's own labels is returned as the error.
-    fn format_table_rows(source: &str) -> Result<Vec<u32>, String> {
+    fn format_table_rows(source: &str) -> std::result::Result<Vec<u32>, String> {
         source
             .lines()
             .skip_while(|line| line.trim_end() != "//! # Format versions")
