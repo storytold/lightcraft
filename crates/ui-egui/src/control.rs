@@ -912,11 +912,29 @@ fn other_metadata(last: Option<&Value>, now: &lightcraft_engine::export::ExportO
     last.get(OTHER_METADATA).and_then(Value::as_str).and_then(MetadataPolicy::parse)
 }
 
+/// Export `ids` here and now, on this thread. As in the background and in a headless export, a photo of a batch that fails
+/// is an error in the results and the rest is still exported; a single photo's error, or that of a batch where every photo
+/// failed, is the export's (issue #6736).
+fn export_here(
+    app: &mut LightcraftApp,
+    ids: &[lightcraft_catalog::PhotoId],
+    opts: &lightcraft_engine::export::ExportOptions,
+    to: &lightcraft_engine::export::Destination,
+) -> Result<Vec<Value>, String> {
+    use lightcraft_engine::export::{Disk, all_failed, prepare_batch, run_batch};
+    let write = app.services.write.as_mut().ok_or("no writer")?;
+    let disk = Disk { publish_new: app.services.publish_new, ..Disk::native() };
+    let items = prepare_batch(&mut app.session, ids, opts)?;
+    let single = items.len() == 1;
+    let files = run_batch(items, opts, to, &mut |path, bytes| write(path, bytes), disk, single, &mut |_, _| true)?;
+    all_failed(&files).map_or(Ok(files), Err)
+}
+
 /// Export the selected photos (UI command `app.export`). Params: see
 /// [`lightcraft_engine::export::ExportOptions::from_json`], plus `dir` (output folder) or `path`
 /// (exact output file, single photo), `ids` (default: the selection, else the active photo).
 pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
-    use lightcraft_engine::export::{Destination, ExportOptions, export_batch};
+    use lightcraft_engine::export::{Destination, ExportOptions};
     let p = &app.session.export_params(p)?;
     // the format follows `path` (JPEG when it names none), and `bitDepth` is checked against it
     let opts = ExportOptions::from_params(p).map_err(|e| e.to_string())?;
@@ -975,9 +993,7 @@ pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String
             Some(after) => after,
             None => app.session.after_export(&opts)?,
         };
-        let w = app.services.write.as_mut().ok_or("no writer")?;
-        let disk = lightcraft_engine::export::Disk { publish_new: app.services.publish_new, ..lightcraft_engine::export::Disk::native() };
-        let files = export_batch(&mut app.session, &ids, &opts, &to, &mut |path, bytes| w(path, bytes), disk)?;
+        let files = export_here(app, &ids, &opts, &to)?;
         let mut out = json!({"files": files});
         // Photos may take minutes (and waits for the permission prompt): in the desktop app on a
         // worker, never on this (UI) thread; the app announces the outcome and

@@ -475,6 +475,9 @@ pub struct Photo {
     /// legacy records. A stale stamp is rechecked when the library opens (issue #662).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub preview_checked: String,
+    /// A former preview-only RAW must never adopt a proxy with unknown decoder facts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sensor_promoted: bool,
     /// A Local record: the fingerprint of its state when the browse catalogued it, to tell
     /// whether the user changed anything since (see [`crate::local`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -532,6 +535,9 @@ pub fn relative_wb_camera(format: &str, camera: &str) -> bool {
 
 /// This build's app version: the support-check stamp for formats without a separate decoder identity.
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// A non-ORF sensor RAW promoted from an embedded preview must require decoder facts in a proxy.
+pub const SENSOR_PROMOTION_STAMP: &str = "sensor-promoted";
 
 /// The [`Photo::preview_checked`] stamp for a `preview_only` decided by this build: its version
 /// when the photo is preview-only, empty otherwise.
@@ -615,8 +621,14 @@ impl Photo {
             analysis: None,
             preview_only: None,
             preview_checked: String::new(),
+            sensor_promoted: false,
             local_baseline: None,
         }
+    }
+    /// Encode provenance in SetContent's existing stamp slot for journal replay and Undo.
+    /// The support-check stamp on the photo remains empty for supported non-ORF files.
+    pub fn content_stamp(&self) -> &str {
+        if self.sensor_promoted { SENSOR_PROMOTION_STAMP } else { &self.preview_checked }
     }
     /// Sets [`Photo::preview_only`] as this build decided it, with its stamp.
     pub fn set_preview_only(&mut self, preview_only: Option<String>) {

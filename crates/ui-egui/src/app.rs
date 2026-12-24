@@ -150,6 +150,7 @@ impl LightcraftApp {
             prep_ticks: 0,
             shadow: None,
             drawing_offscreen: false,
+            shot_lacks_pixels: false,
             fullscreen_cursor: Default::default(),
             drop_cancel_requested: false,
             synthetic: vec![],

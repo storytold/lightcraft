@@ -2594,6 +2594,35 @@ fn export_toast_names_the_quality_a_size_limit_settled_on() {
     assert!(toast.contains("JPEG quality ") && toast.contains(" to fit the size limit"), "{toast}");
 }
 
+/// Issue #6736: an export that is not in the background ended at the first photo that failed, and its answer didn't
+/// say what it had written. It goes on now, as the Export dialog's does, and says on screen what is missing.
+#[test]
+fn an_export_in_the_foreground_goes_on_after_a_photo_that_fails() {
+    let mut h = demo([1200.0, 900.0]);
+    let t = Duration::from_secs(20);
+    let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(3).map(|p| p.0).collect();
+    let p = json!({"ids": ids, "dir": "/lc-test-out", "longEdge": 32});
+    let mut tried = 0;
+    h.app.services.write = Some(Box::new(move |_: &str, _: &[u8]| {
+        tried += 1;
+        if tried == 2 { Err("the disk said no".into()) } else { Ok(()) }
+    }));
+    let r = h.request("engine.execute", json!({"command": "app.export", "params": p}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    let files = r["result"]["files"].as_array().unwrap();
+    assert_eq!(files.iter().map(|f| f["path"].is_string()).collect::<Vec<_>>(), [true, false, true], "{r}");
+    assert!(files[1]["error"].as_str().is_some_and(|e| e.contains("the disk said no")), "{r}");
+    let toast = h.app.ui.toast.as_ref().map(|(m, ..)| m.clone()).unwrap_or_default();
+    assert!(toast.contains("the disk said no"), "{toast}");
+    // no photo written, or the only one failed: an error
+    h.app.services.write = Some(Box::new(|_: &str, _: &[u8]| Err("the disk said no".into())));
+    for ids in [&ids[..], &ids[..1]] {
+        let r = h.request("engine.execute", json!({"command": "app.export", "params": {"ids": ids, "dir": "/lc-test-out", "longEdge": 32}}), t);
+        assert_eq!(r["ok"], false, "{r}");
+        assert!(r["error"].as_str().unwrap().contains("the disk said no"), "{r}");
+    }
+}
+
 /// Review of #1966: a `path` whose extension names no format exports JPEG here, so its
 /// `bitDepth` is checked against JPEG's, not let through to an 8-bit file.
 #[test]
