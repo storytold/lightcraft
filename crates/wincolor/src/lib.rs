@@ -466,6 +466,7 @@ mod tests {
                 fs::read_dir(&dir).unwrap().map(|e| e.unwrap()).find(|e| e.file_name() == "published.jpg").unwrap().metadata().unwrap().len();
             assert_eq!(listed_len, payload.len() as u64, "directory listing must see full length immediately after hard-link publication");
         } else {
+            lightcraft_testkit::skip!(System, "no hard links in {}", dir.display());
             drop(reader);
         }
 
