@@ -392,8 +392,12 @@ pub fn parse(s: &str) -> Option<(Modifiers, Key)> {
 /// alias uses the same key. Without this the key stage takes the press for the pane move and the app never sees it.
 /// Its Quit key is always unbound: LightCraft's own Quit asks about unfinished work, and the framework's would close the
 /// window when the app takes the frame's output (`LightcraftApp::open_requested_links`).
+/// Its screen-mode cycle keys (`F` / `Shift+F`) are always unbound: `AppShell` stays in `Standard` mode
+/// (`app/shell.rs`) and LightCraft owns `F` / `Shift+F`, so leaving them bound sends a spurious OS full-screen
+/// transition that reverts on the next frame (#5725).
 pub(crate) fn framework_commands(keymap: &Keymap) -> craft::ui::runtime::commands::CommandInput {
     use craft::ui::runtime::commands::{CommandInput, CommandSet as _, NavCommand, QuitCommand};
+    use craft::ui::shell::ScreenModeCommands;
     let uses = |sc: &str| {
         let chord = parse(sc);
         chord.is_some()
@@ -404,7 +408,7 @@ pub(crate) fn framework_commands(keymap: &Keymap) -> craft::ui::runtime::command
         .into_iter()
         .filter(|(_, sc)| uses(sc))
         .map(|(command, _)| command.id())
-        .chain([QuitCommand::Quit.id()])
+        .chain([QuitCommand::Quit.id(), ScreenModeCommands::Cycle.id(), ScreenModeCommands::CycleBack.id()])
         .collect();
     // One `Arc` per unbound set: the runtime rebuilds its keymap only when the `Arc` changes.
     static LAST: std::sync::Mutex<Option<(Vec<&'static str>, std::sync::Arc<craft::keymap::Overrides>)>> = std::sync::Mutex::new(None);
