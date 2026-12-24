@@ -136,6 +136,12 @@ pub enum Op {
         id: PhotoId,
         meta: Box<Meta>,
     },
+    /// The country code alone ([`Op::set_meta`]). Its own kind while files do not carry the code: the change then says
+    /// by itself, undone and redone too, that no sidecar has to follow it.
+    SetCountryCode {
+        id: PhotoId,
+        code: String,
+    },
     SetDeleted {
         id: PhotoId,
         deleted: bool,
@@ -1089,6 +1095,7 @@ impl Catalog {
                 }
                 self.changes.now = now;
             }
+            Op::SetCountryCode { .. } => self.changes.now = Aspects::META,
             Op::SetCaptured { .. } => self.changes.now = Aspects::CAPTURED,
             Op::Relink { kind: Some(_), .. } => self.changes.now = Aspects::ALL,
             Op::SetFile { .. } | Op::Relink { .. } => self.changes.now = Aspects::FILE,
@@ -1165,6 +1172,12 @@ impl Catalog {
                 let old = std::mem::replace(&mut p.meta, *meta);
                 self.index.text_changed(id, self.photos.get(&id).map(|p| &**p));
                 Op::SetMeta { id, meta: Box::new(old) }
+            }
+            Op::SetCountryCode { id, code } => {
+                let p = self.photo_mut(id)?;
+                let old = std::mem::replace(&mut p.meta.country_code, code);
+                self.index.text_changed(id, self.photos.get(&id).map(|p| &**p));
+                Op::SetCountryCode { id, code: old }
             }
             Op::SetDeleted { id, deleted } => {
                 let p = self.photo_mut(id)?;
@@ -1783,6 +1796,7 @@ fn changes_what_albums_test(op: &Op) -> bool {
         | Op::SetFlag { .. }
         | Op::SetLabel { .. }
         | Op::SetMeta { .. }
+        | Op::SetCountryCode { .. }
         | Op::SetCaptured { .. }
         | Op::SetFile { .. }
         | Op::Relink { .. }

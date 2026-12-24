@@ -86,7 +86,9 @@ copies of the files beside the library, byte for byte:
   version may have added changes while the library stayed in its old format: they are in the log it opened with, and
   an older version may refuse them.) Until then, changes
   go on being appended to the library as it is, so that they can be saved at all where there is no room for a copy of
-  its files. Changes carrying enabled infrared settings require a format 30 snapshot first. If an older snapshot or
+  its files. Changes carrying enabled infrared settings require a format 30 snapshot first. Changes carrying a
+  country code require a format 32 snapshot first; when that snapshot can't be written, setting a code (typed, pasted
+  or from a metadata preset, at import too) is refused, so that later changes still save. If an older snapshot or
   a replayed log record already contains enabled infrared settings, the library requires a successful upgrade to
   open. (If the session ends without that snapshot, the next open keeps the log as it is then, which holds
   those changes, and tells so; the files kept earlier stay beside it.)
@@ -141,6 +143,15 @@ cannot identify the one you need, keep them all and do not guess from their suff
 **To return to the newer version**, close the older build and open the original library in the newer build.
 The newer snapshot, log and preferences are already together in the original folder. Changes made in the older
 version stay in its separate copy.
+
+Sidecars written since the upgrade can be newer than the library copy, and a sidecar saved in the older version
+would put older positions over the newer ones, or remove them. Before going back, turn off writing XMP sidecars
+automatically, and note, while the newer version still has the library open, which positions you removed and which
+capture times you corrected since the upgrade, with those times; in the older version, read the metadata of the photos
+you placed since from their files before you save it or turn automatic writing on again. (A position that was never
+saved to a sidecar is only in the original library.) Reading metadata does not take a position away, and does not
+replace a capture time the library already has: before saving or turning automatic writing on, remove again the
+positions you removed since, and set again the capture times you corrected since.
 
 ## Damaged logs in the browser
 

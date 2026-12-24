@@ -1,4 +1,4 @@
-use super::commit::{How, Plan, Slot, Transfer, commit_prepared, name_family, run_transfers, system_clock};
+use super::commit::{How, Plan, Slot, Transfer, commit_prepared, name_family, presets_give_country_code, run_transfers, system_clock};
 use super::files::{BrowsedFile, Seen, browsed_files_changed, expand_report_knowing, probe_all, reusable_probes, sidecars_of};
 use super::types::{FileFacts, ImportCandidate, ImportMode, ImportOptions, ImportReport, Kept, OnDeleted};
 use super::{HashMap, ListedFolders, MediaKind, Path, PathBuf, Photo, PhotoId, ProbeInfo, Session, Source};
@@ -931,8 +931,9 @@ fn import_sidecar(
 }
 
 impl ImportJob {
-    /// Snapshot what an import with `opts` needs from the session (no file-system calls). Takes
-    /// the probes a preceding scan left ([`Session::import_probes`]).
+    /// Snapshot what an import with `opts` needs from the session. Takes the probes a preceding scan left
+    /// ([`Session::import_probes`]). Reads no file to be imported; a copy or move whose metadata preset gives a
+    /// country code to a library in an older format upgrades that library first.
     pub fn new(s: &mut Session, opts: ImportOptions) -> crate::Result<Self> {
         // a recipe is checked before any file is read or placed, not when the photos are committed
         crate::cmd::check_recipe(&opts.recipe).map_err(|e| crate::cmd::bad("library.import", e))?;
@@ -954,6 +955,11 @@ impl ImportJob {
         let backup_root = opts.backup.as_deref().map(str::trim).filter(|b| !b.is_empty()).map(PathBuf::from);
         if let Some(e) = backup_refusal(s, &opts) {
             return Err(crate::cmd::bad("library.import", e));
+        }
+        // refused before any file is copied or moved when the library can't be upgraded to hold a preset's country
+        // code (an import that adds in place is checked when its photos are committed)
+        if matches!(mode, ImportMode::Copy | ImportMode::Move) && presets_give_country_code(s, &opts) {
+            s.prepare_country_code_save()?;
         }
         let fresh = opts.on_deleted == OnDeleted::Fresh;
         let auto_reader = super::auto_read::AutoReader::new(s, &opts);

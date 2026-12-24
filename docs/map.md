@@ -101,6 +101,8 @@ map). Widgets: `map:canvas`, `map:pin:<first photo id>`, `map:fit`, `map:lockMar
 
 ## Info panel map
 
+The ISO country code (two letters, upper case) is a field of its own, shown and edited under Country. It is kept in the library but not yet written to or read from XMP sidecars and exported files: the shared metadata reader and writer (craft-metadata in craft-libs) has no field for `Iptc4xmpCore:CountryCode` until storytold/craft-libs#10190 is merged and LightCraft's craft-libs rev is bumped. The field says so (its placeholder and tooltip), and `photo.setMeta` returns a `note` when it sets one.
+
 Under the location fields, the Info panel shows a small map of the active photo's place (with several photos
 selected, the active one's): the fields' width, 160 points tall, zoom 14 (or the tile source's deepest zoom),
 the photo's pin and the tile credit. Near a pole, where the map stops at ±85.05°, the pin stays on the map's edge.
