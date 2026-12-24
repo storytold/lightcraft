@@ -131,38 +131,29 @@ impl LightcraftApp {
                 self.fullscreen_preview_entered_window = false;
             }
             self.window_is_fullscreen = fs;
-            if fs && self.fullscreen_preview_entered_window {
-                self.fullscreen_preview_confirmed_window = true;
+            if fs {
+                if self.fullscreen_preview_entered_window {
+                    self.fullscreen_preview_confirmed_window = true;
+                }
+                if let Some(exit) = &mut self.preview_exit {
+                    exit.confirmed_window = true;
+                }
             }
         }
-        if let Some(deadline) = self.window_maximize_restore_deadline {
-            let remaining = deadline - self.tick_now();
-            if (fullscreen == Some(false) && maximized == Some(true)) || remaining <= 0.0 {
-                self.window_maximize_restore_deadline = None;
-            } else {
-                ctx.request_repaint_after(std::time::Duration::from_secs_f64(remaining));
-            }
-        }
-        if let Some((target, deadline)) = self.window_fullscreen_request_outstanding {
-            let remaining = deadline - self.tick_now();
-            if fullscreen == Some(target) || remaining <= 0.0 {
-                self.window_fullscreen_request_outstanding = None;
-            } else {
-                ctx.request_repaint_after(std::time::Duration::from_secs_f64(remaining));
-            }
-        }
+        let expired_enter_request = self.poll_fullscreen_ack(ctx, fullscreen);
         // A windowed report only ends the old fullscreen session once there is no native
         // enter request still awaiting acknowledgment.
-        if fullscreen == Some(false) && !self.window_fullscreen_request_outstanding.is_some_and(|(target, _)| target) {
+        let awaiting_enter = self.window_fullscreen_request_outstanding.is_some_and(|(target, _)| target);
+        if fullscreen == Some(false) && !awaiting_enter {
             // An expired entry request can still land. Only retire ownership after the
             // host has actually reported the fullscreen state that preview acquired.
             if self.ui.window_fullscreen != Some(true) && std::mem::take(&mut self.fullscreen_preview_confirmed_window) {
                 self.fullscreen_preview_entered_window = false;
             }
-            // An unconfirmed preview still owns its cleanup, including Windows placement.
-            // A failed manual entry has no such owner and must not affect a later preview.
-            if !self.fullscreen_preview_entered_window {
-                self.window_maximized_before_fullscreen = false;
+            // If the host already left a confirmed preview-owned fullscreen externally during
+            // Stage 1, no deferred native exit is needed.
+            if self.preview_exit.is_some_and(|exit| exit.confirmed_window) {
+                self.preview_exit = None;
             }
         }
         self.sync_window_fullscreen_transition(ctx);
@@ -175,6 +166,66 @@ impl LightcraftApp {
             if fullscreen == Some(false) {
                 self.ui.window_fullscreen = Some(true);
                 self.fullscreen_preview_entered_window = true;
+            }
+        }
+        if fullscreen == Some(false) && !awaiting_enter {
+            let preview_owns_cleanup = self.fullscreen_preview_entered_window || self.preview_exit.is_some();
+            if !preview_owns_cleanup && std::mem::take(&mut self.window_maximized_before_fullscreen) {
+                // On Windows, a failed manual two-step entry already sent `Maximized(false)`.
+                // Restore maximized state so the window is not left stranded unmaximized.
+                if expired_enter_request && ctx.os() == egui::os::OperatingSystem::Windows && maximized != Some(true) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+                }
+            }
+        }
+        if let Some(deadline) = self.window_maximize_restore_deadline {
+            let remaining = deadline - self.tick_now();
+            if fullscreen == Some(false) || remaining <= 0.0 {
+                self.window_maximize_restore_deadline = None;
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(remaining));
+            }
+        }
+    }
+
+    /// Track acknowledgment of an in-flight native full-screen request, returning `true` if a
+    /// `Fullscreen(true)` request just expired while the host still reported windowed.
+    fn poll_fullscreen_ack(&mut self, ctx: &egui::Context, fullscreen: Option<bool>) -> bool {
+        let Some((target, deadline)) = self.window_fullscreen_request_outstanding else {
+            return false;
+        };
+        let remaining = deadline - self.tick_now();
+        if fullscreen == Some(target) || remaining <= 0.0 {
+            let expired_enter = target && fullscreen == Some(false) && remaining <= 0.0;
+            self.window_fullscreen_request_outstanding = None;
+            expired_enter
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(remaining));
+            false
+        }
+    }
+
+    /// Advance a deferred two-stage preview exit after a non-discarded UI pass.
+    ///
+    /// Stage 1 marks that at least one workspace frame has been presented inside the still-
+    /// fullscreen window and requests a repaint; Stage 2 queues `Fullscreen(false)` so the
+    /// trailing flush dispatches it on the following frame.
+    pub(super) fn advance_preview_exit(&mut self, ctx: &egui::Context) {
+        let Some(exit) = &mut self.preview_exit else {
+            return;
+        };
+        if self.ui.fullscreen {
+            return;
+        }
+        if !exit.workspace_presented {
+            if !self.last_presented_fullscreen {
+                exit.workspace_presented = true;
+            }
+            ctx.request_repaint();
+        } else {
+            self.preview_exit = None;
+            if self.ui.window_fullscreen.is_none() {
+                self.ui.window_fullscreen = Some(false);
             }
         }
     }
@@ -196,9 +247,10 @@ impl LightcraftApp {
     }
 
     /// Whether `draw_window` and the loupe should present the full-screen preview layout on this
-    /// frame. While a queued `ViewportCommand::Fullscreen` has not yet landed on the host window,
-    /// this holds `hold_preview` (the layout drawn on the previous frame) so preview entry/exit
-    /// never flashes at the wrong window size and native-only toggles keep their current layout.
+    /// frame. While entering native full screen, this holds `hold_preview` (the workspace layout
+    /// drawn on the previous frame) so preview never flashes at the windowed size; exiting preview
+    /// leaves photo-only presentation immediately in Stage 1 before Stage 2 flushes
+    /// `Fullscreen(false)`.
     pub(crate) fn presenting_fullscreen(&self) -> bool {
         self.window_fullscreen_transition.map_or(self.ui.fullscreen, |t| t.hold_preview)
     }
@@ -249,12 +301,17 @@ impl LightcraftApp {
         let ack_timeout = std::time::Duration::from_secs(2);
         let mut restored_maximized = false;
         if on {
-            // An exit flushed earlier in this frame may already have queued maximize.
-            // Keep the original restore flag when a repeat enter sees the intermediate unmaximize.
-            if keep_apart && ((!self.window_is_fullscreen && host_max == Some(true)) || self.window_maximize_restore_deadline.is_some()) {
+            // An unacknowledged exit flushed earlier may already have queued `Maximized(true)`.
+            // Carry over the restore obligation only while that exit is still in flight; a new
+            // preview after a completed exit reads only the host's current maximized state.
+            if keep_apart
+                && ((!self.window_is_fullscreen && host_max == Some(true)) || (reverses_request && self.window_maximize_restore_deadline.is_some()))
+            {
                 self.window_maximize_restore_deadline = None;
                 self.window_maximized_before_fullscreen = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+            } else {
+                self.window_maximize_restore_deadline = None;
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
         } else {
@@ -280,7 +337,7 @@ impl LightcraftApp {
                 transition.stable_size = None;
                 transition.deadline = now + 0.15;
             }
-        } else if host_fs == Some(!on) || reverses_request {
+        } else if host_fs == Some(!on) || reverses_request || (restored_maximized && host_max != Some(true)) {
             self.window_fullscreen_transition = Some(crate::WindowFullscreenTransition {
                 target: on,
                 expect_maximized: restored_maximized,

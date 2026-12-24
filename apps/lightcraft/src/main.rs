@@ -309,17 +309,16 @@ impl eframe::App for App {
         }
         self.0.ui(ui);
         #[cfg(windows)]
-        if let Some(window) = self.2.as_mut() {
-            if self.0.window_fullscreen_transitioning() {
-                window.dwm_transitions_hold_frames = 3;
-            } else if window.dwm_transitions_hold_frames > 0 {
-                window.dwm_transitions_hold_frames -= 1;
-                ui.ctx().request_repaint();
-            }
-            let want = window.dwm_transitions_hold_frames > 0;
-            if want != window.dwm_transitions_disabled && set_windows_dwm_transitions_disabled(frame, want) {
-                window.dwm_transitions_disabled = want;
-            }
+        if let Some(window) = self.2.as_mut()
+            && sync_windows_dwm_transitions(
+                &mut window.dwm_transitions_disabled,
+                &mut window.dwm_transitions_hold_frames,
+                self.0.window_fullscreen_transitioning(),
+                ui.ctx().will_discard(),
+                |disabled| set_windows_dwm_transitions_disabled(frame, disabled),
+            )
+        {
+            ui.ctx().request_repaint();
         }
     }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -374,6 +373,31 @@ fn stop_background_work_at_exit(app: &mut LightcraftApp, render_wait: std::time:
     if !app.shutdown(render_wait) {
         log::warn!("quit: background work was still running past the exit wait ({render_wait:?}; longer for a GPU device start-up)");
     }
+}
+
+/// Keep Windows DWM animations suppressed while a native full-screen transition is in flight
+/// (including Stage 2 preview exit and maximize restoration) plus three trailing non-discarded
+/// frames, updating `disabled` only when the OS attribute call actually succeeds.
+#[cfg(any(windows, test))]
+fn sync_windows_dwm_transitions(
+    disabled: &mut bool,
+    hold_frames: &mut u8,
+    transitioning: bool,
+    will_discard: bool,
+    apply: impl FnOnce(bool) -> bool,
+) -> bool {
+    let mut needs_repaint = false;
+    if transitioning {
+        *hold_frames = 3;
+    } else if *hold_frames > 0 && !will_discard {
+        *hold_frames -= 1;
+        needs_repaint = true;
+    }
+    let want = *hold_frames > 0;
+    if want != *disabled && apply(want) {
+        *disabled = want;
+    }
+    needs_repaint
 }
 
 /// Disable or re-enable Windows DWM window animations on this frame's `HWND` while entering or
@@ -1080,5 +1104,61 @@ mod refusal_dialog_tests {
         assert!(!refusal_dialog(BuildFlavor::NightlyV1, true, true), "macOS has no run loop yet: the modal would hang");
         assert!(!refusal_dialog(BuildFlavor::NightlyV1, false, false), "a headless session has no box");
         assert!(!refusal_dialog(BuildFlavor::Stable, true, false), "only a nightly refusal explains itself in a box");
+    }
+}
+
+#[cfg(test)]
+mod dwm_transition_tests {
+    use super::sync_windows_dwm_transitions;
+
+    #[test]
+    fn dwm_suppression_arms_on_transition_and_tracks_restore_success() {
+        let mut disabled = false;
+        let mut hold = 0;
+        let mut calls = Vec::new();
+
+        // Stage 1 (not transitioning): stays disarmed.
+        assert!(!sync_windows_dwm_transitions(&mut disabled, &mut hold, false, false, |v| {
+            calls.push(v);
+            true
+        }));
+        assert!(!disabled && hold == 0 && calls.is_empty());
+
+        // Stage 2 (transitioning): arms suppression immediately.
+        assert!(!sync_windows_dwm_transitions(&mut disabled, &mut hold, true, false, |v| {
+            calls.push(v);
+            true
+        }));
+        assert!(disabled && hold == 3 && calls == vec![true]);
+
+        // Discarded pass after transition settles does not burn a hold frame.
+        assert!(!sync_windows_dwm_transitions(&mut disabled, &mut hold, false, true, |v| {
+            calls.push(v);
+            true
+        }));
+        assert!(disabled && hold == 3);
+
+        // Two non-discarded trailing frames keep suppression active and request repaints.
+        for expected in [2, 1] {
+            assert!(sync_windows_dwm_transitions(&mut disabled, &mut hold, false, false, |v| {
+                calls.push(v);
+                true
+            }));
+            assert!(disabled && hold == expected);
+        }
+
+        // Final trailing frame attempts re-enablement; failure keeps `disabled` true so it retries.
+        assert!(sync_windows_dwm_transitions(&mut disabled, &mut hold, false, false, |v| {
+            calls.push(v);
+            false
+        }));
+        assert!(disabled && hold == 0 && calls == vec![true, false]);
+
+        // Next frame retries re-enablement and clears `disabled` once the OS call succeeds.
+        assert!(!sync_windows_dwm_transitions(&mut disabled, &mut hold, false, false, |v| {
+            calls.push(v);
+            true
+        }));
+        assert!(!disabled && calls == vec![true, false, false]);
     }
 }

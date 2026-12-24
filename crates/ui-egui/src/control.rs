@@ -557,12 +557,16 @@ fn on_worker(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, params: &Va
 /// Replace the UI state while keeping native fullscreen requests and ending preview when needed.
 fn replace_ui_state(app: &mut LightcraftApp, mut state: crate::UiState) {
     let ends_full_screen = app.ui.fullscreen && !state.fullscreen;
+    let reenters_full_screen = !app.ui.fullscreen && state.fullscreen;
     state.window_fullscreen = app.ui.window_fullscreen;
     crate::docking::cancel_replaced_gesture(app, state.docking.as_ref());
     state.slideshow = app.ui.slideshow.take();
     app.ui = state;
     if ends_full_screen {
         crate::panels::slideshow::end(app);
+    } else if reenters_full_screen && let Some(exit) = app.preview_exit.take() {
+        app.fullscreen_preview_entered_window = true;
+        app.fullscreen_preview_confirmed_window = exit.confirmed_window;
     }
 }
 

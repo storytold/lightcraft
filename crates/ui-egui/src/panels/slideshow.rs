@@ -49,12 +49,20 @@ pub const CONTROLS_SECS: f64 = 2.5;
 /// Enter photo-only Full Screen Preview (`F`), requesting native window full screen when the
 /// window is not already full screen so the OS title bar is hidden (#3564).
 pub(crate) fn begin_full_screen_preview(app: &mut LightcraftApp) {
-    let was_fullscreen = app.effective_window_fullscreen();
-    app.fullscreen_preview_entered_window = !was_fullscreen;
-    app.fullscreen_preview_confirmed_window = false;
-    app.fullscreen_preview_check_host = was_fullscreen;
-    if !was_fullscreen {
-        app.ui.window_fullscreen = Some(true);
+    if let Some(exit) = app.preview_exit.take() {
+        // Stage 1 cancellation: native fullscreen is still active, so cancel the deferred Stage 2
+        // exit and return straight to photo-only preview without emitting native window commands.
+        app.fullscreen_preview_entered_window = true;
+        app.fullscreen_preview_confirmed_window = exit.confirmed_window;
+        app.fullscreen_preview_check_host = false;
+    } else {
+        let was_fullscreen = app.effective_window_fullscreen();
+        app.fullscreen_preview_entered_window = !was_fullscreen;
+        app.fullscreen_preview_confirmed_window = false;
+        app.fullscreen_preview_check_host = was_fullscreen;
+        if !was_fullscreen {
+            app.ui.window_fullscreen = Some(true);
+        }
     }
     app.ui.fullscreen = true;
     app.ui.zoom = crate::state::Zoom::Fit;
@@ -104,6 +112,10 @@ pub fn start(app: &mut LightcraftApp, p: &Value, now: f64) -> Result<Value, Stri
     }
     let (_, slides) = play.position();
     let out = json!({"slides": slides, "seed": seed, "settings": play.settings().to_json()});
+    if let Some(exit) = app.preview_exit.take() {
+        app.fullscreen_preview_entered_window = true;
+        app.fullscreen_preview_confirmed_window = exit.confirmed_window;
+    }
     app.ui.slideshow = Some(Box::new(Run { play, controls_until: 0.0, pointer: None, unrenderable: Vec::new() }));
     app.ui.fullscreen = true;
     app.ui.zoom = crate::state::Zoom::Fit;
@@ -112,22 +124,30 @@ pub fn start(app: &mut LightcraftApp, p: &Value, now: f64) -> Result<Value, Stri
     Ok(out)
 }
 
-/// End the photo presentation (slideshow or preview), release its slides, and restore any native
-/// window full-screen state that Full Screen Preview acquired.
+/// End the photo presentation (slideshow or preview), release its slides, and stage restoring any
+/// native window full-screen state that Full Screen Preview acquired.
 pub fn end(app: &mut LightcraftApp) {
     app.ui.slideshow = None;
     app.ui.fullscreen = false;
     app.renderer.release_slides(&[]);
     app.fullscreen_preview_check_host = false;
-    app.fullscreen_preview_confirmed_window = false;
+    if let Some(transition) = &mut app.window_fullscreen_transition {
+        // Stage 1 restores the workspace layout immediately; never hold photo-only preview on exit.
+        transition.hold_preview = false;
+    }
+    let confirmed = std::mem::take(&mut app.fullscreen_preview_confirmed_window);
     if std::mem::take(&mut app.fullscreen_preview_entered_window) {
         if app.ui.window_fullscreen == Some(true)
             && !app.window_is_fullscreen
             && !app.window_fullscreen_request_outstanding.is_some_and(|(target, _)| target)
         {
             app.ui.window_fullscreen = None;
+            app.preview_exit = None;
         } else {
-            app.ui.window_fullscreen = Some(false);
+            if app.ui.window_fullscreen == Some(true) {
+                app.ui.window_fullscreen = None;
+            }
+            app.preview_exit = Some(crate::PreviewExit { workspace_presented: false, confirmed_window: confirmed });
         }
     }
 }

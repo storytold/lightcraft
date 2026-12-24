@@ -242,6 +242,7 @@ impl LightcraftApp {
             window_maximized_before_fullscreen: false,
             window_maximize_restore_deadline: None,
             last_presented_fullscreen: false,
+            preview_exit: None,
             window_fullscreen_transition: None,
             gpu_applied: None,
             gpu_notice: false,
@@ -1482,8 +1483,11 @@ impl LightcraftApp {
         crate::shortcuts::finish_deferred(self, &ctx);
         // Capture for the next input pass using the sidebar visibility and focus just drawn.
         crate::shortcuts::hold_folder_branch_shortcuts(self, &ctx);
-        if !ctx.will_discard() && self.flush_window_fullscreen(&ctx) {
-            ctx.request_repaint();
+        if !ctx.will_discard() {
+            self.advance_preview_exit(&ctx);
+            if self.flush_window_fullscreen(&ctx) {
+                ctx.request_repaint();
+            }
         }
         if escape {
             // Keep edits still drawn, such as a field whose own menu used Escape.

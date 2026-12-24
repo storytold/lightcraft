@@ -172,6 +172,15 @@ pub(crate) struct WindowFullscreenTransition {
     pub(crate) deadline: f64,
 }
 
+/// Deferred native full-screen exit after leaving photo-only preview: Stage 1 restores the
+/// workspace layout inside the still-fullscreen window for at least one non-discarded frame, then
+/// Stage 2 flushes `ViewportCommand::Fullscreen(false)` (and Windows `Maximized(true)` if needed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PreviewExit {
+    pub(crate) workspace_presented: bool,
+    pub(crate) confirmed_window: bool,
+}
+
 pub struct LightcraftApp {
     /// Per-catalog-revision caches of library-wide results the panels show every frame
     /// (expensive on big libraries).
@@ -525,9 +534,12 @@ pub struct LightcraftApp {
     pub(crate) window_maximize_restore_deadline: Option<f64>,
     /// Last full-screen presentation state drawn by `draw_window` (`true`: photo-only preview).
     pub(crate) last_presented_fullscreen: bool,
+    /// Pending two-stage exit after leaving a preview that owns native full screen.
+    pub(crate) preview_exit: Option<PreviewExit>,
     /// In-flight native full-screen transition; while the host viewport still reports the old
-    /// window state or size, `draw_window` holds `hold_preview` so entering or leaving preview
-    /// does not flash at the wrong size and native-only toggles keep their current layout.
+    /// window state or size, `draw_window` holds `hold_preview` so entering preview does not
+    /// flash at the wrong size, Stage 2 exit keeps the workspace layout while guarding Windows
+    /// DWM animations, and native-only toggles keep their current layout.
     pub(crate) window_fullscreen_transition: Option<WindowFullscreenTransition>,
     /// The GPU preference last applied, to apply Settings changes once.
     gpu_applied: Option<bool>,
