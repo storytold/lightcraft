@@ -180,7 +180,7 @@ pub(crate) fn tiff_px_per_mm(path: &str) -> Option<f32> {
         3 => value * 2.54,
         _ => return None,
     };
-    (1000.0..=25600.0).contains(&per_inch).then(|| (per_inch / 25.4) as f32)
+    (1000.0..=25600.0).contains(&per_inch).then_some((per_inch / 25.4) as f32)
 }
 
 /// The inverse of the orientation `o`.
