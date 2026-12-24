@@ -310,6 +310,13 @@ the photo) is `view.loupeBackground {color?: "theme" | "black" | "darkGray" | "m
 (`#777777`), White is `#FFFFFF`. Full Screen Preview uses the same colour (black for Theme). No
 `color` reads the value; a value that is not one of these is refused and changes nothing. It replies
 `{color}`; the choice is kept with the app settings (`loupeBackground`).
+`view.appLogo {mode?}` (cross-platform; `mode` is `"full_color"`, `"astronomical_red"`, or
+`"transparent"`; legacy `"hidden"` and `{on?: false}` map to `"transparent"`, `{on?: true}` maps to
+`"full_color"`; no params cycles through the three modes) configures the application logo shown in
+window title bars where supported by the host operating system while keeping taskbar, dock, and
+application-switcher icons in full color (`settings.titleBarLogoMode` in `ui.set`, default
+`"full_color"`, also accepting legacy `settings.showAppLogo` and `settings.title_bar_logo_mode`),
+replying `{mode}`. Changes take effect immediately without restarting.
 Mask brushing uses the UI command `tool.brush` through `engine.execute`. With `{}` it activates
 painting on the current mask. `{"new": true}` creates a separate brush mask; `{"op": "add"}` or
 `{"op": "subtract"}` appends a brush component to the selected mask. Creating either starts in

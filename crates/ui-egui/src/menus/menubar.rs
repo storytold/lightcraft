@@ -848,6 +848,10 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
                     v.push(item("view.theme", json!({"theme": k.id()}), k.label(), None, true, Some(on)));
                 }
             }
+            v.push(MenuNode::Separator);
+            for mode in crate::state::TitleBarLogoMode::ALL {
+                v.push(item("view.appLogo", json!({"mode": mode.id()}), mode.label(), None, true, Some(s.title_bar_logo_mode == mode)));
+            }
             v
         }
         "Loupe Background" => loupe_background_items(app.ui.settings.loupe_background),
