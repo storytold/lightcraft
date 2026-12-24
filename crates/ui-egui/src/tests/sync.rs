@@ -688,7 +688,14 @@ fn an_agents_synchronize_says_how_many_photos_kept_their_own_profile() {
     let profile = dir.path("s1.xmp");
     std::fs::write(&profile, super::kept_profile::made_for("Synthetic S1")).unwrap();
     let r = h.app.session.execute("profile.import", &json!({"paths": [profile]})).unwrap();
-    let photo = h.app.session.catalog.photos().find(|p| p.file_name == "a.png").unwrap().clone();
+    // a photo of another camera than the profile's
+    let other = lightcraft_meta::Metadata { make: Some("Testmaker".into()), model: Some("Synthetic X2".into()), ..Default::default() };
+    let exif = lightcraft_meta::write_exif(&other);
+    let meta = lightcraft_codecs::EncodeMeta { exif: Some(&exif), ..Default::default() };
+    let img = lightcraft_raster::Rgba8 { width: 24, height: 16, data: vec![[90, 90, 90, 255]; 24 * 16] };
+    std::fs::write(dir.path("x2.png"), lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &meta).unwrap()).unwrap();
+    h.app.session.execute("library.import", &json!({"paths": [dir.path("x2.png")]})).unwrap();
+    let photo = h.app.session.catalog.photos().find(|p| p.file_name == "x2.png").unwrap().clone();
     let mut named = (*photo.develop).clone();
     named.profile.id = r["imported"][0]["id"].as_str().unwrap().to_string();
     let read = SidecarData { rating: Some(3), develop: Some(DevelopPatch::Full(Box::new(named))), ..Default::default() };
