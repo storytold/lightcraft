@@ -577,7 +577,7 @@ fn restore_legacy_dng(s: &Session, photo: &Photo, check: Option<&RestoreCheck>, 
 }
 
 fn repair_dng_facts(photo: &Photo, info: &ProbeInfo, raw_hash: &str, ops: &mut Vec<Op>) {
-    ops.extend(crate::cmd::convert::content_facts_op(photo.id, photo, &info.format, info));
+    ops.extend(crate::cmd::convert::content_facts_ops(photo.id, photo, &info.format, info));
     if photo.copy_of.is_none()
         && let Some(output) = &info.content_hash
     {
