@@ -22,7 +22,7 @@ fn completed_smart_preview_readings_survive_close_and_library_replacement_withou
     use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
     use std::sync::{Arc, Mutex};
 
-    for finish in ["replace", "close", "headless"] {
+    for finish in ["replace", "switch", "close", "headless"] {
         let root = crate::tests::TestDir::new("smart-white-handoff");
         let dir = root.join("library");
         let mut s = open(&dir, false);
@@ -52,17 +52,34 @@ fn completed_smart_preview_readings_survive_close_and_library_replacement_withou
             std::thread::yield_now();
         }
         assert_eq!(s.catalog.photo(id).unwrap().as_shot_wb, Some((6500.0, 0.0)));
-        match finish {
-            "replace" => {
-                s.open_library(root.join("other"), false).unwrap();
-            }
-            "close" => s.close_library().unwrap(),
-            _ => s.finish_headless_previews().unwrap(),
-        }
+        s.commit("Rate", Op::SetRating { id, rating: 3 }).unwrap();
+        let pending = s.pending_log.len();
+        assert!(pending > 0);
+        let other = root.join("other");
+        let finish_session = |s: &mut Session| match finish {
+            "replace" => s.open_library(&other, false).map(|_| ()),
+            "switch" => s.switch_library(&other).map(|_| ()),
+            "close" => s.close_library(),
+            _ => s.finish_headless_previews(),
+        };
+        let whites = s.smart_whites.clone();
+        let busy = whites.try_publication().unwrap();
+        let error = finish_session(&mut s).unwrap_err().to_string();
+        assert!(error.contains("Try again"), "{error}");
+        assert!(!*busy);
+        assert_eq!(s.pending_log.len(), pending);
+        assert_eq!(s.catalog.photo(id).unwrap().as_shot_wb, Some((6500.0, 0.0)));
+        assert!(!other.exists());
+
+        drop(busy);
+        finish_session(&mut s).unwrap();
+        assert!(*whites.try_publication().unwrap());
         drop(s);
         std::fs::remove_file(path).unwrap();
         let reopened = open(&dir, false);
-        assert_eq!(reopened.catalog.photo(id).unwrap().as_shot_wb, Some((5100.0, 3.0)));
+        let photo = reopened.catalog.photo(id).unwrap();
+        assert_eq!(photo.as_shot_wb, Some((5100.0, 3.0)));
+        assert_eq!(photo.rating, 3);
     }
 }
 

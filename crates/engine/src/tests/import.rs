@@ -3759,7 +3759,9 @@ fn smart_previews_folder_is_chosen_per_library() {
     assert_eq!(crate::smart::stats(&lib.join("Smart Previews")).0, 0);
     assert_eq!(s.execute("photo.smartPreview", &json!({})).unwrap()["smartPreview"], true);
 
-    // the setting is saved with the library
+    // The fixture is current. Reopening can test the setting without starting a refresh.
+    crate::smart::mark_look_checked(&to).unwrap();
+    crate::smart::mark_source_checked(&to).unwrap();
     drop(s); // one session per library (issue #99)
     let mut again = Session::new().with_fs();
     again.open_library(&lib, false).unwrap();

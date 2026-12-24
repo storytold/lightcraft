@@ -1099,6 +1099,9 @@ fn launch_build(
     Ok(state.json())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+mod recovery;
+
 /// Original readings from successful Smart Preview writes, applied on the session thread.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Default)]
@@ -1107,45 +1110,50 @@ pub(crate) struct SmartWhites(Arc<SmartWhiteQueue>);
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 struct SmartWhiteQueue {
+    recovery: Option<Arc<recovery::Recovery>>,
     retired: Mutex<bool>,
     updates: Mutex<Vec<SmartWhite>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl SmartWhites {
-    // Keep the proxy write and its catalog updates together across a library switch.
+    // Keep proxy writes and their catalog updates together across a library or folder change.
     // Frame drains only take the updates lock, so they never wait for disk I/O.
-    pub(crate) fn publication(&self) -> MutexGuard<'_, bool> {
+    fn publication(&self) -> MutexGuard<'_, bool> {
         self.0.retired.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn try_publication(&self) -> Result<MutexGuard<'_, bool>> {
+        match self.0.retired.try_lock() {
+            Ok(guard) => Ok(guard),
+            Err(std::sync::TryLockError::Poisoned(err)) => Ok(err.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                Err(crate::EngineError::Other("Smart Previews is updating its folder. Try again when it finishes.".into()))
+            }
+        }
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 struct SmartWhiteTarget {
     hash: String,
-    queue: SmartWhites,
     previous: Option<(f64, f64)>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl SmartWhiteTarget {
-    fn new(queue: &SmartWhites, media: &crate::media::MediaCache, photo: &lightcraft_catalog::Photo) -> Option<Self> {
+    fn new(media: &crate::media::MediaCache, photo: &lightcraft_catalog::Photo) -> Option<Self> {
         let hash = super::missing::stored_hash(photo)?;
-        can_learn_smart_white(media, photo).then(|| Self { hash: hash.to_owned(), queue: queue.clone(), previous: photo.as_shot_wb })
-    }
-
-    fn record(&self, id: lightcraft_catalog::PhotoId, path: &std::path::Path, read: (f64, f64)) {
-        if read.0.is_finite() && read.1.is_finite() && self.previous != Some(read) {
-            let update = SmartWhite { id, path: path.to_owned(), previous: self.previous, read };
-            self.queue.0.updates.lock().unwrap_or_else(PoisonError::into_inner).push(update);
-        }
+        can_learn_smart_white(media, photo).then(|| Self { hash: hash.to_owned(), previous: photo.as_shot_wb })
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[derive(serde::Serialize, serde::Deserialize)]
 struct SmartWhite {
     id: lightcraft_catalog::PhotoId,
-    path: std::path::PathBuf,
+    version: u32,
+    proxy: String,
     previous: Option<(f64, f64)>,
     read: (f64, f64),
 }
@@ -1160,16 +1168,27 @@ fn can_learn_smart_white(media: &crate::media::MediaCache, photo: &lightcraft_ca
 impl Session {
     pub(crate) fn apply_smart_whites(&mut self) {
         let updates = std::mem::take(&mut *self.smart_whites.0.updates.lock().unwrap_or_else(PoisonError::into_inner));
-        for SmartWhite { id, path, previous, read } in updates {
-            let (Some(dir), Some(photo)) = (&self.media.smart_dir, self.catalog.photo(id)) else { continue };
-            // The original, decode settings, camera profile or catalog reading may have changed during the build.
-            if photo.as_shot_wb != previous || !can_learn_smart_white(&self.media, photo) || crate::smart::sharded_file_path(dir, photo) != path {
-                continue;
-            }
-            if let Err(e) = self.apply_system(lightcraft_catalog::Op::SetAsShotWb { id, wb: Some(read) }) {
-                log::warn!("photo {}: as-shot white balance not recorded: {e}", id.0);
+        for update in updates {
+            if let Err(e) = self.apply_smart_white(update) {
+                log::warn!("as-shot white balance not recorded: {e}");
             }
         }
+    }
+
+    fn apply_smart_white(&mut self, update: SmartWhite) -> crate::Result<()> {
+        let SmartWhite { id, version, proxy, previous, read } = update;
+        let Some(photo) = self.catalog.photo(id) else { return Ok(()) };
+        // The original, decoder, profile or reading may have changed since verification.
+        if version != crate::smart::SOURCE_VERSION
+            || photo.as_shot_wb != previous
+            || !can_learn_smart_white(&self.media, photo)
+            || crate::smart::file_name(photo) != proxy
+            || !read.0.is_finite()
+            || !read.1.is_finite()
+        {
+            return Ok(());
+        }
+        self.apply_system(lightcraft_catalog::Op::SetAsShotWb { id, wb: Some(read) })
     }
 }
 
@@ -1297,6 +1316,9 @@ impl Ages {
 #[cfg(not(target_arch = "wasm32"))]
 static SMART_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+#[cfg(not(target_arch = "wasm32"))]
+const SMART_RETIRED: &str = "The Smart Previews folder changed or its library closed. Start the build again.";
+
 /// What Build / Discard Smart Previews did.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
@@ -1353,12 +1375,17 @@ fn original_only(source: crate::media::SourceRef) -> Option<crate::media::Source
 #[cfg(not(target_arch = "wasm32"))]
 fn smart_run(
     dir: &std::path::Path,
+    whites: &SmartWhites,
     custom: bool,
     discard: Option<&std::sync::Mutex<DiscardRetention>>,
     jobs: Vec<SmartJob>,
     state: Option<(&PreviewBuild, &TaskGuard)>,
 ) -> std::result::Result<SmartCounts, String> {
     if discard.is_none() {
+        let retired = whites.publication();
+        if *retired {
+            return Err(SMART_RETIRED.into());
+        }
         // a chosen folder on another drive must be there: never recreate it on this one
         if custom {
             crate::smart::check_writable(dir)?;
@@ -1366,7 +1393,7 @@ fn smart_run(
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
     }
-    Ok(smart_jobs(dir, discard, jobs, state, None))
+    Ok(smart_jobs(dir, whites, discard, jobs, state, None))
 }
 
 /// A recheck must keep an existing offline edit usable as it switches from JPEG to sensor
@@ -1384,6 +1411,7 @@ pub(super) fn orf_upgrade(
     }
     let mut source = s.media.origin_ref_of(&photo, crate::media::SourceLevel::Preview.max_edge());
     let availability = s.media.smart_availability.clone();
+    let whites = s.smart_whites.clone();
     Some(move |info: &crate::media::ProbeInfo| {
         if info.preview_only.is_some() || !info.format.eq_ignore_ascii_case("ORF") || info.kind != lightcraft_catalog::MediaKind::Raw {
             return Ok(());
@@ -1403,7 +1431,7 @@ pub(super) fn orf_upgrade(
         }
         let path = crate::smart::PreviewPath::new(&dir, &sensor);
         let job = SmartJob { white: None, refresh_only: false, id, path, source: Some(source), ages: Ages::of(&sensor), availability };
-        let counts = smart_jobs(&dir, None, vec![job], None, Some((&previous, info)));
+        let counts = smart_jobs(&dir, &whites, None, vec![job], None, Some((&previous, info)));
         counts.failed.into_iter().next().map_or(Ok(()), |(_, reason)| Err(reason))
     })
 }
@@ -1411,28 +1439,45 @@ pub(super) fn orf_upgrade(
 #[cfg(not(target_arch = "wasm32"))]
 fn write_smart_preview(
     dir: &std::path::Path,
+    whites: &SmartWhites,
     path: &std::path::Path,
     lens_key: u64,
     bytes: &[u8],
     read: Option<(f64, f64)>,
     targets: &[(lightcraft_catalog::PhotoId, SmartWhiteTarget)],
 ) -> std::result::Result<(), String> {
+    let retired = whites.publication();
+    if *retired {
+        return Err(SMART_RETIRED.into());
+    }
     let parent = path.parent().ok_or_else(|| format!("{}: no parent folder", path.display()))?;
     // Only create the leaf shard: do not recreate a missing external drive.
     if !parent.is_dir() {
         std::fs::create_dir(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
-    let retired = targets.first().map(|(_, target)| target.queue.publication());
-    if retired.as_deref() == Some(&true) {
-        return Err("library closed before writing the smart preview".to_string());
-    }
     crate::smart::invalidate_look_check_for_write(dir, lens_key)?;
-    lightcraft_catalog::safe_file::write_atomic(path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
-    if let Some(read) = read {
-        for (id, target) in targets {
-            target.record(*id, path, read);
-        }
+    let updates = match (read, path.file_name().and_then(|name| name.to_str())) {
+        (Some(read), Some(proxy)) if read.0.is_finite() && read.1.is_finite() => targets
+            .iter()
+            .filter(|(_, target)| target.previous != Some(read))
+            .map(|(id, target)| SmartWhite {
+                id: *id,
+                version: crate::smart::SOURCE_VERSION,
+                proxy: proxy.to_owned(),
+                previous: target.previous,
+                read,
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    // A verified original is authoritative even if interrupted before the proxy rename.
+    if !updates.is_empty()
+        && let Some(recovery) = &whites.0.recovery
+    {
+        recovery.remember(&updates).map_err(|e| format!("cannot save Smart Preview white balance: {e}"))?;
     }
+    lightcraft_catalog::safe_file::write_atomic(path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    whites.0.updates.lock().unwrap_or_else(PoisonError::into_inner).extend(updates);
     Ok(())
 }
 
@@ -1450,21 +1495,66 @@ fn smart_white_targets(jobs: &mut [SmartJob]) -> std::collections::HashMap<std::
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn discard_smart_preview(
+    whites: &SmartWhites,
+    retention: &Mutex<DiscardRetention>,
+    path: &crate::smart::PreviewPath,
+    availability: &crate::smart::Availability,
+    state: Option<(&PreviewBuild, &TaskGuard)>,
+    n: &mut SmartCounts,
+) -> Vec<String> {
+    let mut errors = Vec::new();
+    for candidate in path.candidates() {
+        if path.belongs_to_other_interpretation(&candidate) {
+            continue;
+        }
+        let path = &candidate;
+        let retired = whites.publication();
+        if *retired {
+            errors.push(SMART_RETIRED.into());
+            break;
+        }
+        let guard = retention.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.is_some_and(|(st, _)| st.cancel.load(Ordering::Relaxed)) {
+            break;
+        }
+        if guard.counts.contains_key(path) {
+            continue;
+        }
+        // Keep the retention guard through the unlink, including on cancellation.
+        match std::fs::remove_file(path) {
+            Ok(()) => {
+                n.removed += 1;
+                drop(guard);
+                availability.invalidate(std::slice::from_ref(path));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => errors.push(format!("{}: {e}", path.display())),
+        }
+    }
+    errors
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn smart_jobs(
     dir: &std::path::Path,
+    whites: &SmartWhites,
     discard: Option<&std::sync::Mutex<DiscardRetention>>,
     mut jobs: Vec<SmartJob>,
     state: Option<(&PreviewBuild, &TaskGuard)>,
     upgrade: Option<(&crate::smart::PreviewPath, &crate::media::ProbeInfo)>,
 ) -> SmartCounts {
-    let whites = smart_white_targets(&mut jobs);
+    let white_targets = smart_white_targets(&mut jobs);
     let mut n = SmartCounts::default();
     for SmartJob { id, path, source, ages, availability, refresh_only, .. } in jobs {
         if state.is_some_and(|(st, _)| st.cancel.load(Ordering::Relaxed)) {
             break;
         }
         let _one = SMART_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let candidates = path.candidates();
+        if *whites.publication() {
+            n.fail(id, SMART_RETIRED.into(), state);
+            break;
+        }
         // Only migrate a usable old preview. A discard may have run since the probe.
         if let Some((old, _)) = upgrade
             && old.load().is_err()
@@ -1476,36 +1566,13 @@ fn smart_jobs(
             continue;
         }
         // A discard can finish between the opening scan and this writer taking SMART_WRITE.
-        if refresh_only && !candidates.iter().any(|candidate| candidate.exists() && !path.belongs_to_other_interpretation(candidate)) {
+        if refresh_only && !path.candidates().iter().any(|candidate| candidate.exists() && !path.belongs_to_other_interpretation(candidate)) {
             continue;
         }
         // Read either the new shard or a pre-upgrade flat file, without making new work
         // depend on having the original online.
         if let Some(retention) = discard {
-            let mut errors = Vec::new();
-            for candidate in &candidates {
-                if path.belongs_to_other_interpretation(candidate) {
-                    continue;
-                }
-                let path = candidate;
-                let guard = retention.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                if state.is_some_and(|(st, _)| st.cancel.load(Ordering::Relaxed)) {
-                    break;
-                }
-                if guard.counts.contains_key(path) {
-                    continue;
-                }
-                // Keep the retention guard through the unlink, including on cancellation.
-                match std::fs::remove_file(path) {
-                    Ok(()) => {
-                        n.removed += 1;
-                        drop(guard);
-                        availability.invalidate(std::slice::from_ref(path));
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => errors.push(format!("{}: {e}", path.display())),
-                }
-            }
+            let errors = discard_smart_preview(whites, retention, &path, &availability, state, &mut n);
             if !errors.is_empty() {
                 n.fail(id, errors.join("\n"), state);
             }
@@ -1549,7 +1616,7 @@ fn smart_jobs(
                 // atomic: a failed write leaves no partial proxy that would pass for a built one;
                 // and synced (issue #134): built so the photo can be edited while its original
                 // is offline, when it is the only copy — the sync is small next to the decode
-                let targets = whites.get(path).map(Vec::as_slice).unwrap_or_default();
+                let targets = white_targets.get(path).map(Vec::as_slice).unwrap_or_default();
                 let hash = match upgrade {
                     Some((_, info)) => info.content_hash.as_deref(),
                     None => targets.first().map(|(_, target)| target.hash.as_str()),
@@ -1590,7 +1657,7 @@ fn smart_jobs(
                         let read = (hash.is_some() && info.raw && !info.relative_wb).then_some((info.as_shot_temp, info.as_shot_tint));
                         crate::smart::encode_with_lens_key(&src.image, Some(&info), lens_key).map(|bytes| (bytes, read))
                     })
-                    .and_then(|(b, read)| write_smart_preview(dir, path, lens_key, &b, read, targets));
+                    .and_then(|(b, read)| write_smart_preview(dir, whites, path, lens_key, &b, read, targets));
                 match r {
                     Ok(()) => {
                         availability.invalidate(std::slice::from_ref(&path.to_owned()));
@@ -1661,7 +1728,7 @@ fn smart(s: &mut Session, p: &Value) -> Result<Value> {
         // carry an imported profile or predate the lens database captured by smart_run.
         let source = (!discard).then(|| s.media.origin_ref_of(&ph, crate::media::SourceLevel::Preview.max_edge()));
         jobs.push(SmartJob {
-            white: if discard { None } else { SmartWhiteTarget::new(&s.smart_whites, &s.media, &ph) },
+            white: if discard { None } else { SmartWhiteTarget::new(&s.media, &ph) },
             refresh_only: false,
             id,
             path,
@@ -1671,13 +1738,14 @@ fn smart(s: &mut Session, p: &Value) -> Result<Value> {
         });
     }
     let custom = s.smart_previews_dir.is_some();
+    let whites = s.smart_whites.clone();
     let retention = discard.then(|| Arc::new(std::sync::Mutex::new(DiscardRetention::new(&dir, selected, &jobs, &s.catalog))));
     if background {
         let state = Arc::new(PreviewBuild { total: jobs.len(), what, discard_retention: retention.clone(), ..Default::default() });
         // (this build always has its row)
         let run = Running { task: Some(task_for(s, &state)), state: state.clone() };
         let work = move || {
-            if let Err(e) = smart_run(&dir, custom, retention.as_deref(), jobs, run.task.as_ref().map(|task| (&*run.state, task))) {
+            if let Err(e) = smart_run(&dir, &whites, custom, retention.as_deref(), jobs, run.task.as_ref().map(|task| (&*run.state, task))) {
                 log::warn!("{C}: {e}");
                 *run.state.error.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(e);
             }
@@ -1697,7 +1765,7 @@ fn smart(s: &mut Session, p: &Value) -> Result<Value> {
         s.fit_disk_cache();
         return Ok(state.json());
     }
-    let r = smart_run(&dir, custom, retention.as_deref(), jobs, None).map_err(|e| bad(C, e))?;
+    let r = smart_run(&dir, &whites, custom, retention.as_deref(), jobs, None).map_err(|e| bad(C, e))?;
     Ok(
         json!({"built": r.built, "repaired": r.repaired, "refreshed": r.refreshed, "staleKept": r.stale_kept, "newerKept": r.newer_kept, "removed": r.removed, "failed": r.failed}),
     )
@@ -1764,7 +1832,7 @@ pub(crate) fn refresh_stale_smart_previews(s: &mut Session) -> Option<std::threa
     let jobs: Vec<SmartJob> = photos
         .iter()
         .map(|p| SmartJob {
-            white: SmartWhiteTarget::new(&s.smart_whites, &s.media, p),
+            white: SmartWhiteTarget::new(&s.media, p),
             refresh_only: true,
             id: p.id,
             path: crate::smart::PreviewPath::new(&dir, p),
@@ -1774,11 +1842,12 @@ pub(crate) fn refresh_stale_smart_previews(s: &mut Session) -> Option<std::threa
         })
         .collect();
     let task = s.activity.smart_refresh();
+    let whites = s.smart_whites.clone();
     std::thread::Builder::new()
         .name("lc-smart-look".into())
         .spawn(move || {
             let _task = task;
-            refresh_stale(&dir, jobs);
+            refresh_stale(&dir, &whites, jobs);
         })
         .map_err(|e| log::warn!("smart previews: could not start the look refresh: {e}"))
         .ok()
@@ -1786,7 +1855,7 @@ pub(crate) fn refresh_stale_smart_previews(s: &mut Session) -> Option<std::threa
 
 /// The body of [`refresh_stale_smart_previews`]: rebuild the stale proxies among `jobs`.
 #[cfg(not(target_arch = "wasm32"))]
-fn refresh_stale(dir: &std::path::Path, jobs: Vec<SmartJob>) {
+fn refresh_stale(dir: &std::path::Path, whites: &SmartWhites, jobs: Vec<SmartJob>) {
     // Wait for any writer that decoded with the previous database before inspecting the files.
     let (generation, lens_key) = {
         let _one = SMART_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1796,7 +1865,7 @@ fn refresh_stale(dir: &std::path::Path, jobs: Vec<SmartJob>) {
         jobs.into_iter().filter(|job| job.path.needs_refresh(|path| !crate::smart::from_newer_build(path) && job.ages.stale(path))).collect();
     if !stale.is_empty() {
         // `custom`: the folder is there already, and must not be recreated if it went away since
-        match smart_run(dir, true, None, stale, None) {
+        match smart_run(dir, whites, true, None, stale, None) {
             Ok(n) if !n.failed.is_empty() => {
                 log::warn!("smart previews: look refresh needs attention: {:?}", n.failed);
                 return;
@@ -1814,7 +1883,8 @@ fn refresh_stale(dir: &std::path::Path, jobs: Vec<SmartJob>) {
         }
     }
     let _one = SMART_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if crate::lens_profiles::generation() != generation {
+    let retired = whites.publication();
+    if *retired || crate::lens_profiles::generation() != generation {
         return;
     }
     if let Err(e) = crate::smart::mark_look_checked_with_lens_key(dir, lens_key).and_then(|()| crate::smart::mark_source_checked(dir)) {
@@ -1864,6 +1934,8 @@ fn smart_location(s: &mut Session, p: &Value) -> Result<Value> {
     if new_dir == current {
         return Ok(location_json(s));
     }
+    let whites = s.smart_whites.clone();
+    let mut retired = whites.try_publication()?;
     // the new place must work before anything moves; there is no fallback to another drive
     crate::smart::check_writable(&new_dir).map_err(|e| bad(C, e))?;
     let (held, _) = crate::smart::stats(&current);
@@ -1875,9 +1947,13 @@ fn smart_location(s: &mut Session, p: &Value) -> Result<Value> {
     let Some(existing) = existing else {
         return Err(bad(C, format!("{held} smart preview(s) are in {}: pass existing = move, leave or discard", current.display())));
     };
+    s.apply_smart_whites();
     let (moved, failed) = crate::smart::migrate(&current, &new_dir, existing);
     s.smart_previews_dir = custom;
     s.media.smart_dir = Some(new_dir);
+    *retired = true;
+    s.smart_whites = s.smart_whites.fresh_queue();
+    drop(retired);
     s.save_prefs()?;
     let mut r = location_json(s);
     r["handled"] = json!(moved);
@@ -2205,6 +2281,89 @@ mod smart_provenance_tests {
     }
 
     #[test]
+    fn smart_folder_move_drains_readings_and_refuses_late_publication() {
+        let root = crate::tests::TestDir::new("smart-folder-publication");
+        let mut session = crate::Session::new();
+        session.open_library(root.join("library"), false).unwrap();
+        let dir = session.media.smart_dir.clone().unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        let photo = kelvin_raw(&root).unwrap();
+        let path = crate::smart::sharded_file_path(&dir, &photo);
+        let moved = root.join("moved");
+        let new_path = crate::smart::sharded_file_path(&moved, &photo);
+        let id = photo.id;
+        let previous = photo.as_shot_wb;
+        let read = Some((5100.0, 3.0));
+        let bytes =
+            crate::smart::encode(&lightcraft_raster::Rgb32f::new(32, 24), Some(&lightcraft_pipeline::SourceInfo { raw: true, ..Default::default() }))
+                .unwrap();
+        let old = session.smart_whites.clone();
+        let target = super::SmartWhiteTarget::new(&session.media, &photo).unwrap();
+        session.commit("Add", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        super::write_smart_preview(&dir, &old, &path, crate::lens_profiles::cache_key(), &bytes, read, &[(id, target)]).unwrap();
+
+        let params = serde_json::json!({"path": moved, "existing": "move"});
+        let busy = old.try_publication().unwrap();
+        let error = super::smart_location(&mut session, &params).unwrap_err().to_string();
+        assert!(error.contains("Try again"), "{error}");
+        assert!(!moved.exists());
+        assert_eq!(session.catalog.photo(id).unwrap().as_shot_wb, previous);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        drop(busy);
+
+        assert_eq!(session.execute("library.smartPreviewsLocation", &params).unwrap()["handled"], 1);
+        assert_eq!(session.catalog.photo(id).unwrap().as_shot_wb, read);
+        assert_eq!(std::fs::read(&new_path).unwrap(), bytes);
+        assert!(!path.exists());
+        let late = dir.join("ff/late.lcsp");
+        let error = super::write_smart_preview(&dir, &old, &late, 0, &bytes, None, &[]).unwrap_err();
+        assert_eq!(error, super::SMART_RETIRED);
+        assert!(!late.parent().unwrap().exists());
+        assert!(!*session.smart_whites.try_publication().unwrap());
+    }
+
+    #[test]
+    fn retired_refresh_leaves_both_markers_for_the_next_scan() {
+        let dir = crate::tests::TestDir::new("retired-smart-refresh");
+        let photo = rendered_photo(&dir, 1, "original.jpg");
+        let path = crate::smart::sharded_file_path(&dir, &photo);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let image = lightcraft_raster::Rgb32f::new(32, 24);
+        let bytes = crate::smart::encode(&image, None).unwrap();
+        let start = b"LCSP1\n".len();
+        let nl = start + bytes[start..].iter().position(|b| *b == b'\n').unwrap();
+        let mut header: serde_json::Value = serde_json::from_slice(&bytes[start..nl]).unwrap();
+        header["enc"] = serde_json::json!(0);
+        let mut stale = bytes[..start].to_vec();
+        stale.extend_from_slice(header.to_string().as_bytes());
+        stale.extend_from_slice(&bytes[nl..]);
+        std::fs::write(&path, &stale).unwrap();
+        assert!(crate::smart::is_stale_for(&path, false));
+
+        let mut session = crate::Session::new();
+        session.media.smart_dir = Some(dir.to_path_buf());
+        session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        let whites = session.smart_whites.clone();
+        let pixels = image.clone();
+        session.media.file_loader = Some(Arc::new(move |_, _, _| {
+            *whites.try_publication().map_err(|e| e.to_string())? = true;
+            Ok((pixels.clone(), Default::default()))
+        }));
+        super::refresh_stale_smart_previews(&mut session).unwrap().join().unwrap();
+        assert!(*session.smart_whites.try_publication().unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), stale);
+        assert!(!crate::smart::look_checked(&dir));
+        assert!(!crate::smart::source_checked(&dir));
+
+        session.smart_whites = Default::default();
+        session.media.file_loader = Some(Arc::new(move |_, _, _| Ok((image.clone(), Default::default()))));
+        super::refresh_stale_smart_previews(&mut session).unwrap().join().unwrap();
+        assert!(!crate::smart::is_stale_for(&path, false));
+        assert!(crate::smart::look_checked(&dir));
+        assert!(crate::smart::source_checked(&dir));
+    }
+
+    #[test]
     fn opening_refresh_cannot_recreate_a_discarded_proxy() {
         let dir = temp("discard-before-refresh").unwrap();
         let photo = rendered_photo(&dir, 1, "original.jpg");
@@ -2216,7 +2375,7 @@ mod smart_provenance_tests {
         std::fs::write(&path, b"incomplete").unwrap();
         assert!(queued.path.needs_refresh(|_| false));
         std::fs::remove_file(&path).unwrap();
-        let result = smart_run(&dir, true, None, vec![queued], None).unwrap();
+        let result = smart_run(&dir, &Default::default(), true, None, vec![queued], None).unwrap();
         assert_eq!(result.built, 0);
         assert!(result.failed.is_empty());
         assert!(!path.exists());
@@ -2263,7 +2422,7 @@ mod smart_provenance_tests {
         let source = session.media.source_ref(&photo, SourceLevel::Preview);
         assert!(matches!(&source, SourceRef::File { fallback: Some(p), .. } if p.candidates().contains(&legacy)));
         assert!(source.load_source().unwrap().from_proxy, "the renderer can still use the offline fallback");
-        let counts = smart_run(&dir, false, None, vec![job(&dir, &photo, source, Ages::of(&photo))], None).unwrap();
+        let counts = smart_run(&dir, &Default::default(), false, None, vec![job(&dir, &photo, source, Ages::of(&photo))], None).unwrap();
         assert_eq!((counts.built, counts.repaired, counts.refreshed, counts.stale_kept, counts.failed.len()), (1, 0, 0, 1, 0));
         assert_eq!(std::fs::read(&shard).unwrap(), b"broken", "a failed repair leaves its destination untouched");
         assert_eq!(std::fs::read(&legacy).unwrap(), old);
@@ -2271,7 +2430,7 @@ mod smart_provenance_tests {
 
         session.media.file_loader = Some(Arc::new(move |_, _, _| Ok((image.clone(), facts.clone()))));
         let source = session.media.source_ref(&photo, SourceLevel::Preview);
-        let counts = smart_run(&dir, false, None, vec![job(&dir, &photo, source, Ages::of(&photo))], None).unwrap();
+        let counts = smart_run(&dir, &Default::default(), false, None, vec![job(&dir, &photo, source, Ages::of(&photo))], None).unwrap();
         assert_eq!((counts.built, counts.repaired, counts.refreshed, counts.failed.len()), (1, 0, 1, 0));
         assert!(crate::smart::is_valid(&shard));
         assert!(!crate::smart::is_stale_for(&shard, true));
@@ -2302,12 +2461,12 @@ mod smart_provenance_tests {
         for (i, source) in sources.into_iter().enumerate() {
             let photo = rendered_photo(&dir, 2, &format!("missing-{i}.jpg"));
             let target = crate::smart::sharded_file_path(&dir, &photo);
-            let counts = smart_run(&dir, false, None, vec![job(&dir, &photo, source, ages)], None).unwrap();
+            let counts = smart_run(&dir, &Default::default(), false, None, vec![job(&dir, &photo, source, ages)], None).unwrap();
             assert_eq!((counts.built, counts.repaired, counts.failed.len()), (0, 0, 1));
             assert!(!target.exists());
         }
         let source = SourceRef::Smart { path: cached_path, decoded: None };
-        let counts = smart_run(&dir, false, None, vec![job(&dir, &cached, source, ages)], None).unwrap();
+        let counts = smart_run(&dir, &Default::default(), false, None, vec![job(&dir, &cached, source, ages)], None).unwrap();
         assert_eq!((counts.built, counts.repaired, counts.failed.len()), (1, 0, 0));
         assert_eq!(std::fs::read(&legacy).unwrap(), bytes);
         let _ = std::fs::remove_dir_all(&dir);
@@ -2625,7 +2784,7 @@ mod smart_provenance_tests {
                     Ok((pixels.clone(), Default::default()))
                 }));
                 let source = session.media.origin_ref_of(&photo, SourceLevel::Preview.max_edge());
-                let counts = smart_run(&dir, false, None, vec![job(&dir, &photo, source, ages)], None).unwrap();
+                let counts = smart_run(&dir, &Default::default(), false, None, vec![job(&dir, &photo, source, ages)], None).unwrap();
                 assert_ne!(crate::lens_profiles::cache_key(), before);
                 if let Some(bytes) = &existing {
                     assert_eq!(std::fs::read(&target).unwrap(), *bytes, "a reload never replaces the previous destination");
@@ -2644,7 +2803,7 @@ mod smart_provenance_tests {
                 crate::lens_profiles::reload();
                 std::fs::write(&target, &old).unwrap();
                 let source = session.media.origin_ref_of(&photo, SourceLevel::Preview.max_edge());
-                super::refresh_stale(&dir, vec![job(&dir, &photo, source, ages)]);
+                super::refresh_stale(&dir, &Default::default(), vec![job(&dir, &photo, source, ages)]);
                 assert_eq!(std::fs::read(&target).unwrap(), old);
                 assert!(!crate::smart::look_checked(&dir));
 
@@ -2652,7 +2811,7 @@ mod smart_provenance_tests {
                 let pixels = image.clone();
                 session.media.file_loader = Some(Arc::new(move |_, _, _| Ok((pixels.clone(), Default::default()))));
                 let source = session.media.origin_ref_of(&photo, SourceLevel::Preview.max_edge());
-                super::refresh_stale(&dir, vec![job(&dir, &photo, source, ages)]);
+                super::refresh_stale(&dir, &Default::default(), vec![job(&dir, &photo, source, ages)]);
                 assert!(!crate::smart::is_stale_for(&target, true));
                 assert!(crate::smart::look_checked(&dir));
                 // Reset the marker before the next race attempt.
@@ -2684,7 +2843,11 @@ mod smart_provenance_tests {
         let first_source = session.media.origin_ref_of(&first_photo, SourceLevel::Preview.max_edge());
         session.media.file_loader = Some(Arc::new(move |_, _, _| Ok((image.clone(), Default::default()))));
         let second_source = session.media.origin_ref_of(&second_photo, SourceLevel::Preview.max_edge());
-        super::refresh_stale(&dir, vec![job(&dir, &first_photo, first_source, ages), job(&dir, &second_photo, second_source.clone(), ages)]);
+        super::refresh_stale(
+            &dir,
+            &Default::default(),
+            vec![job(&dir, &first_photo, first_source, ages), job(&dir, &second_photo, second_source.clone(), ages)],
+        );
         assert_eq!(std::fs::read(&first).unwrap(), older, "a reload during decode preserves the first proxy");
         assert_ne!(crate::lens_profiles::cache_key(), key_a);
         assert!(!crate::smart::is_stale_for(&second, true), "the next original was decoded with the new database");
@@ -2694,7 +2857,7 @@ mod smart_provenance_tests {
         assert_eq!(crate::lens_profiles::cache_key(), key_a);
         assert!(crate::smart::is_stale_for(&second, true));
         assert!(!crate::smart::look_checked(&dir), "the aborted scan must invalidate A's old folder marker");
-        super::refresh_stale(&dir, vec![job(&dir, &second_photo, second_source, ages)]);
+        super::refresh_stale(&dir, &Default::default(), vec![job(&dir, &second_photo, second_source, ages)]);
         assert!(!crate::smart::is_stale_for(&second, true));
         assert!(crate::smart::look_checked(&dir), "a stable scan makes the folder current again");
     }
