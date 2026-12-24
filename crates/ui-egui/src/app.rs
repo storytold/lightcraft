@@ -1341,7 +1341,11 @@ impl LightcraftApp {
         } else {
             frame_rate::forget(ctx);
         }
-        panels::edit::wheel_pointer_frame_end(self, ctx);
+        // (the offscreen frame of a screenshot draws a copy of the window's memory: a wheel
+        // drag its pointer still holds is not its to end)
+        if !self.drawing_offscreen {
+            panels::edit::wheel_pointer_frame_end(self, ctx);
+        }
         panels::right::forget_stale_enter_keywords(self, ctx);
         ctx.output(|o| {
             for c in &o.commands {

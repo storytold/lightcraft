@@ -817,6 +817,27 @@ fn closing_grading_finishes_an_off_centre_hue_drag() {
     assert_eq!(h.app.session.undo.len(), undo + 1);
 }
 
+/// A headless screenshot draws the window offscreen, in a copy of its memory that carries the held
+/// drag but not the pass that drew the wheel: that frame must not end the drag the window's pointer holds.
+#[test]
+fn the_offscreen_frame_does_not_end_a_held_hue_drag() {
+    let mut h = demo();
+    set_wheel(&mut h, "midtones", 90.0, 45.0);
+    let press = widget(&h, "wheelHue:midtones").unwrap().center();
+    start_wheel_drag(&mut h, press);
+    assert!(h.app.session.interaction_serial().is_some());
+    // no wheel is drawn this pass, as in the offscreen copy where nothing holds the pointer down
+    h.app.ui.toggle_flyout("grading");
+    h.app.drawing_offscreen = true;
+    h.step();
+    h.step();
+    h.app.drawing_offscreen = false;
+    assert!(h.app.session.interaction_serial().is_some(), "the offscreen frame left the drag alone");
+    h.step();
+    h.step();
+    assert!(h.app.session.interaction_serial().is_none(), "the window's own frame lets go of it");
+}
+
 #[test]
 fn scrolling_the_panel_under_a_still_pointer_leaves_a_dragged_hue_alone() {
     // tall enough to show the wheel, short enough that the Edit panel has somewhere to scroll
