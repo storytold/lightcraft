@@ -4,12 +4,15 @@
 
 mod lens_blur;
 
+#[cfg(feature = "test-support")]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use lightcraft_develop::DevelopSettings;
 use lightcraft_geom::Orientation;
 use lightcraft_pipeline::finish::{FinishParams, FinishParamsInput, MASK_TERMS, mask_terms};
 use lightcraft_pipeline::geometry::SampleMode;
+use lightcraft_pipeline::haze::HazeMap;
 use lightcraft_pipeline::local::plane_at;
 use lightcraft_pipeline::masks::{self as cpu_masks, AlphaCache, AlphaKeys, BrushDabs, alpha_key};
 use lightcraft_pipeline::nrc_joint::JointNoise;
@@ -27,6 +30,10 @@ pub struct GpuStages {
     entries: Mutex<Vec<Entry>>,
     /// The uploaded source (a view renders one photo at several sizes).
     source: Mutex<Option<(Weak<Rgb32f>, Arc<Buf>)>>,
+    /// V30's whole-frame coefficients, identified by the CPU map that generated them.
+    haze: Mutex<Option<(Weak<HazeMap>, Arc<Buf>)>>,
+    #[cfg(feature = "test-support")]
+    haze_uploads: AtomicU64,
 }
 
 const CAPACITY: usize = 2;
@@ -88,6 +95,28 @@ impl GpuStages {
         }
     }
 
+    fn haze(&self, map: &Arc<HazeMap>, upload: impl FnOnce() -> Buf) -> Arc<Buf> {
+        let mut slot = self.haze.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((key, buffer)) = &*slot
+            && std::ptr::eq(key.as_ptr(), Arc::as_ptr(map))
+        {
+            return buffer.clone();
+        }
+        *slot = None;
+        let buffer = Arc::new(upload());
+        if !crate::ctx::failed() {
+            *slot = Some((Arc::downgrade(map), buffer.clone()));
+            #[cfg(feature = "test-support")]
+            self.haze_uploads.fetch_add(1, Ordering::Relaxed);
+        }
+        buffer
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn haze_uploads(&self) -> u64 {
+        self.haze_uploads.load(Ordering::Relaxed)
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Entry>> {
         let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         g.retain(|e| e.src.strong_count() > 0); // entries of a freed source can never hit
@@ -96,6 +125,10 @@ impl GpuStages {
             *s = None; // free the dead source's device upload
         }
         drop(s);
+        let mut haze = self.haze.lock().unwrap_or_else(|e| e.into_inner());
+        if haze.as_ref().is_some_and(|(map, _)| map.strong_count() == 0) {
+            *haze = None;
+        }
         g
     }
 
@@ -133,6 +166,9 @@ impl GpuStages {
         if let Some((_, b)) = &*self.source.lock().unwrap_or_else(|e| e.into_inner()) {
             add(b);
         }
+        if let Some((_, b)) = &*self.haze.lock().unwrap_or_else(|e| e.into_inner()) {
+            add(b);
+        }
         total
     }
 
@@ -140,6 +176,7 @@ impl GpuStages {
     pub fn clear(&self) {
         self.lock().clear();
         *self.source.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.haze.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     pub fn is_empty(&self) -> bool {
@@ -904,6 +941,12 @@ pub(crate) fn render(
         Some(crate::Fault::Limit(bytes)) => Some(crate::ctx::LimitOverride::new(bytes)),
         _ => None,
     };
+    if let Some(map) = &plan.haze
+        && !gpu.fits(2 * map.a.data.len())
+    {
+        fail(FailKind::Limit, format!("the Dehaze proxy exceeds the device's {} MiB storage-buffer limit", gpu.limit() >> 20));
+        return None;
+    }
     // The largest image binding is either RGB or all visible mask alphas
     // followed by the three optional chromaticity channels.
     let count = lightcraft_pipeline::masks::evaluated(&plan.settings.masks, &plan.frame, w, h).count();
@@ -1011,6 +1054,10 @@ pub(crate) fn render(
         chroma: masks.is_some() && prep.chroma.is_some(),
     };
     let mut finish = Finish::new(&mut cx, &plan, info, req, prep.air, &terms, &present)?;
+    let haze = plan.haze.as_ref().map(|map| {
+        let upload = || upload_haze(gpu, map);
+        stages.map_or_else(|| Arc::new(upload()), |cache| cache.haze(map, upload))
+    });
     // the finish kernel's `tex` binding: the texture plane, then the sharpening plane (one binding
     // for both keeps the kernel within the storage-buffer count every supported device has)
     let tex_buf: Option<Arc<Buf>> = match (&prep.texture, &prep.sharpen) {
@@ -1030,7 +1077,7 @@ pub(crate) fn render(
         base: &prep.base,
         clarity: prep.clarity.as_deref(),
         tex: tex_buf.as_deref(),
-        dark: prep.dark.as_deref(),
+        dark: haze.as_deref().or(prep.dark.as_deref()),
         masks: masks.as_ref(),
     };
     let out = finish.dispatch(&mut cx, &inputs, 0..h, fault)?;
@@ -1221,6 +1268,7 @@ struct FinishInputs<'a> {
     base: &'a Buf,
     clarity: Option<&'a Buf>,
     tex: Option<&'a Buf>,
+    /// Legacy dark plane or the V30 whole-frame haze map's interleaved coefficients.
     dark: Option<&'a Buf>,
     masks: Option<&'a Buf>,
 }
@@ -1254,7 +1302,7 @@ impl Finish {
         if let Some(d) = req.display.as_ref().filter(|_| !deep) {
             fp.for_display(d, req.proof);
         }
-        let (p, aux) = finish_block(&fp, terms, present, req.depth, cx.grid_groups);
+        let (p, aux) = finish_block(&fp, terms, present, req.depth, cx.grid_groups, plan.haze.as_deref());
         if crate::ctx::failed() {
             return None; // a malformed parameter block failed the render: the CPU fallback redoes it
         }
@@ -1310,6 +1358,11 @@ impl Finish {
     }
 }
 
+fn upload_haze(gpu: &Gpu, map: &HazeMap) -> Buf {
+    let coeffs: Vec<[f32; 2]> = map.a.data.iter().zip(&map.b.data).map(|(&a, &b)| [a, b]).collect();
+    gpu.upload(&coeffs)
+}
+
 /// Offsets are in f32 words. Each readback completes before these bindings are refilled.
 fn write_band(gpu: &Gpu, dst: &Buf, offset: usize, data: &[f32]) -> Option<()> {
     let bytes = bytemuck::cast_slice(data);
@@ -1354,6 +1407,10 @@ fn banded(
         chroma: !terms.is_empty() && planes.chroma.is_some(),
     };
     let mut finish = Finish::new(&mut cx, plan, info, req, 0., &terms, &present)?;
+    let haze = plan.haze.as_deref().map(|map| upload_haze(gpu, map));
+    if crate::ctx::failed() {
+        return None;
+    }
     #[cfg(test)]
     BAND_PREPARATIONS.set(BAND_PREPARATIONS.get() + 1);
     let p = lightcraft_pipeline::prepare_for_finish(src, info, plan, req);
@@ -1379,7 +1436,7 @@ fn banded(
         base: base.as_ref().unwrap_or(&log_l),
         clarity: clarity.as_ref(),
         tex: tex.as_ref(),
-        dark: dark.as_ref(),
+        dark: haze.as_ref().or(dark.as_ref()),
         masks: masks.as_ref(),
     };
     let mut samples = match req.depth {
