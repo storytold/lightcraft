@@ -156,6 +156,19 @@ fn open_picker(originals: Originals, backend: Option<Backend>, ctx: egui::Contex
     input.click();
 }
 
+/// Start the write in the button gesture. Only the resolved promise confirms a clipboard change.
+fn copy_file_paths(paths: &[String], finished: Box<dyn FnOnce(bool)>) {
+    let clipboard = window().filter(|w| w.is_secure_context()).map(|w| w.navigator().clipboard());
+    let Some(clipboard) = clipboard.filter(|c| !c.is_null() && !c.is_undefined()) else {
+        finished(false);
+        return;
+    };
+    let write = clipboard.write_text(&paths.join("\n"));
+    wasm_bindgen_futures::spawn_local(async move {
+        finished(wasm_bindgen_futures::JsFuture::from(write).await.is_ok());
+    });
+}
+
 /// Offer `bytes` as a download named after `path`.
 fn download(path: &str, bytes: &[u8]) -> Result<(), String> {
     let e = |e: JsValue| format!("download failed: {e:?}");
@@ -252,6 +265,7 @@ fn services(
     };
     Services {
         local_places: None,
+        copy_file_paths: Some(Box::new(copy_file_paths)),
         picker: None,
         pick_display_profile: None,
         screen_profile: None,
@@ -325,6 +339,7 @@ fn services(
         // (and therefore screenshot paths) is not available on the web
         write_new: None,
         // downloads happen on the main thread: exports run in the foreground on the web
+        publish_new: None,
         write_shared: None,
         png: Some(Box::new(|img: &lightcraft_raster::Rgba8| {
             lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(img), &lightcraft_codecs::EncodeMeta::default()).unwrap_or_default()
@@ -342,6 +357,7 @@ fn services(
         pick_folder: None,
         // the browser reports prefers-color-scheme to egui
         system_theme: None,
+        keep_awake: None,
     }
 }
 

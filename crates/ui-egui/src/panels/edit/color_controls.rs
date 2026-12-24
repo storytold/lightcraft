@@ -4,6 +4,7 @@
 
 use super::sliders::{REL_TEMP, REL_TINT, k_to_rel, rel_to_k};
 use craft::behavior::EditEvent;
+use craft::theme::TypeRole;
 use craft::ui::contract::overlay::Trigger;
 use craft::ui::contract::{Props as _, Show as _, ShowContainer as _};
 use craft::ui::menu::{Menu, MenuItem};
@@ -219,7 +220,7 @@ pub(super) fn preset(app: &mut LightcraftApp, ui: &mut egui::Ui, mode: WbMode) {
     // WB presets are actions, not live-preview values: use the SDK's existing value menu.
     // Its rows own real responses and its menu lifecycle handles keyboard focus on close.
     let t = crate::theme::Tokens::get(ui.ctx());
-    let opener = crate::widgets::dropdown(ui, "wbMode", crate::i18n::tr(mode.label()), t.font(14.0), t.text_label);
+    let opener = crate::widgets::dropdown(ui, "wbMode", crate::i18n::tr(mode.label()), crate::theme::Tokens::role(ui, TypeRole::Body), t.text_label);
     let mut picked = None;
     Menu::new(crate::i18n::tr("White Balance")).id_salt(("wbMode", app.session.active())).values().opened_by(&opener, Trigger::Click).show(
         ui,
@@ -258,10 +259,10 @@ pub(super) fn preset(app: &mut LightcraftApp, ui: &mut egui::Ui, mode: WbMode) {
 }
 
 /// A numeric value in the existing Color section, on its original displayed scale, on the shared develop slider
-/// row (the Kelvin temperature has Lightroom's track there).
+/// row (the Kelvin temperature has the track the Temp slider scale setting picks there).
 fn control(app: &mut LightcraftApp, ui: &mut egui::Ui, spec: &ControlSpec, value: f64, enabled: bool) {
     let row = crate::widgets::SliderRow { spec, value, enabled, label: None, salt: egui::Id::unique(app.session.active()), record: None };
-    let shown = crate::widgets::slider_field(ui, &row);
+    let shown = crate::widgets::slider_field_on(ui, &row, None, app.ui.settings.temp_scale);
     if let Some(track) = shown.track
         && let Some(index) = NUMERIC.iter().position(|id| *id == spec.id)
     {

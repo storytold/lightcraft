@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::albums::refuse_photos;
 use super::dates::browse_all_photos;
@@ -19,8 +19,16 @@ fn open_key(path: &str) -> egui::Id {
 }
 
 /// The rows of `nodes` and, for the open ones, of the keywords inside them; `paths` maps each
-/// row's key back to its keyword.
-fn flatten(ui: &egui::Ui, nodes: &[KeywordNode], depth: usize, rows: &mut Vec<SideRow>, paths: &mut HashMap<String, String>, above: Option<Said>) {
+/// row's key back to its keyword, and `branches` tracks which rows actually have children.
+fn flatten(
+    ui: &egui::Ui,
+    nodes: &[KeywordNode],
+    depth: usize,
+    rows: &mut Vec<SideRow>,
+    paths: &mut HashMap<String, String>,
+    branches: &mut HashSet<String>,
+    above: Option<Said>,
+) {
     for n in nodes {
         let id = row_id(&n.path);
         let has_children = !n.children.is_empty();
@@ -30,11 +38,12 @@ fn flatten(ui: &egui::Ui, nodes: &[KeywordNode], depth: usize, rows: &mut Vec<Si
         let mut row = SideRow::new(id.clone(), "pin", n.name.clone()).count(Some(n.count)).depth(depth).tip(tip);
         if has_children {
             row = row.group(open, format!("keywordToggle:{}", n.path));
+            branches.insert(id.clone());
         }
         paths.insert(id, n.path.clone());
         rows.push(row);
         if open && depth < MAX_DEPTH {
-            flatten(ui, &n.children, depth + 1, rows, paths, inside);
+            flatten(ui, &n.children, depth + 1, rows, paths, branches, inside);
         }
     }
 }
@@ -46,7 +55,8 @@ pub(super) fn keyword_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, nodes: &[
     let chosen = app.session.filter.keyword.clone();
     let mut rows = Vec::new();
     let mut paths = HashMap::new();
-    flatten(ui, nodes, 0, &mut rows, &mut paths, None);
+    let mut branches = HashSet::new();
+    flatten(ui, nodes, 0, &mut rows, &mut paths, &mut branches, None);
     // the chosen keyword's row, however its path is cased
     let selected = rows
         .iter()
@@ -54,6 +64,14 @@ pub(super) fn keyword_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, nodes: &[
         .map(|row| row.key.clone());
     let spec = SideSpec::new("keywords", crate::i18n::tr("Keywords"), app.ui.show_counts).selected(selected.as_deref());
     let out = side_list(ui, spec, rows);
+    if let Some(key) = out.focused_key.as_deref() {
+        let target = paths
+            .get(key)
+            .filter(|_| branches.contains(key))
+            .map(|path| super::FocusedFolder::Branch { kind: "keyword", key: path.clone(), open_id: open_key(path) })
+            .unwrap_or(super::FocusedFolder::SectionLeaf(super::SidebarSection::Keywords));
+        super::set_focused_folder(ui.ctx(), target);
+    }
     let mut request = None;
     for event in &out.events {
         match event {

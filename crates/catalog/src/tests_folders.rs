@@ -8,6 +8,7 @@
 //! * Every folder is a row of its own, the ones above the imported photos included.
 //! * Photos only browsed in Local, deleted photos and demo scenes are not "imported from" anywhere.
 //! * However a folder is spelled, it is one folder.
+//! * Folders are listed as people read names: an accented first letter beside its plain one.
 //! * Choosing a folder shows what was imported from it and from the folders inside it — exactly
 //!   as many photos as the row says.
 
@@ -418,4 +419,20 @@ fn the_quick_check_agrees_with_the_careful_one() {
             assert_eq!(photo_in_root(photo, &root), slow, "{p:?} in {r:?}");
         }
     }
+}
+
+/// #6157: a name starting with `Č`, `Š`, `Ú` or `Ž` is listed among the names of its plain letter, not after `Z`.
+/// (In the root order the accent only breaks ties, so `Čechy` comes before `Cesta`; Czech puts `Č` after every `C`.
+/// Either way it is after `B` and before `D`.)
+#[test]
+fn accented_folder_names_sort_with_their_plain_letter() {
+    let names = ["Zima", "Dálnice", "Tábor", "Úvaly", "Šumava", "Brno", "Čechy", "Vltava", "Žatec", "Rokycany"];
+    let paths: Vec<String> = names.iter().map(|n| format!("/Photos/{n}/a.jpg")).collect();
+    let tree = library(&paths.iter().map(String::as_str).collect::<Vec<_>>()).folder_tree();
+    let shown: Vec<String> = outline(&tree).into_iter().map(|(name, ..)| name).collect();
+    let at = |name: &str| shown.iter().position(|n| n == name).unwrap_or_else(|| panic!("{name} is listed: {shown:?}"));
+    for (after, accented, before) in [("Brno", "Čechy", "Dálnice"), ("Rokycany", "Šumava", "Tábor"), ("Tábor", "Úvaly", "Vltava")] {
+        assert!(at(after) < at(accented) && at(accented) < at(before), "{accented} between {after} and {before}: {shown:?}");
+    }
+    assert!(at("Vltava") < at("Žatec"), "Žatec after Vltava: {shown:?}");
 }

@@ -402,8 +402,8 @@ mod in_the_loupe {
         h.request("engine.execute", json!({"command": "view.zoom100"}), T);
         h.settle(SETTLE);
         let view = h.app.region_view.expect("a window render");
-        let tile = h.app.renderer.textures.get(&Slot::Region).and_then(|t| t.pixels.clone()).expect("tile pixels");
-        let main = h.app.renderer.textures.get(&Slot::Main).and_then(|t| t.pixels.clone()).expect("main pixels");
+        let tile = h.app.renderer.textures.get(&Slot::Region).and_then(crate::render::Tex::cpu_image).expect("tile pixels");
+        let main = h.app.renderer.textures.get(&Slot::Main).and_then(crate::render::Tex::cpu_image).expect("main pixels");
         let mean_difference = |offset: usize| {
             let (mut sum, mut n) = (0.0f32, 0.0f32);
             for j in (8..tile.size[1] - 8).step_by(37) {
@@ -1394,22 +1394,77 @@ mod in_the_loupe {
     }
 
     // Given a window the photo's spots make too big for one render (refused), the loupe falls back
-    // to the whole frame at the drawn size, and tries windows again when the look changes
+    // to the whole frame at the drawn size, and retries when the view or look changes.
     #[test]
     fn a_refused_window_falls_back_to_a_full_size_render() {
         let (_fx, mut h, native) = detail();
         h.request("engine.execute", json!({"command": "view.zoom100"}), T);
         h.settle(SETTLE);
-        assert!(h.app.region_view.is_some());
+        let window = h.app.region_view.expect("a window before the refusal").window;
         let id = h.app.session.active().unwrap();
         let look = h.app.session.develop_of(id).unwrap().hash64();
-        h.app.window_refused = Some((id, look, native));
+        let scope = crate::panels::detail::WindowScope {
+            id,
+            look,
+            pan: h.app.ui.pan,
+            crop_tool: false,
+            pane_size: h.app.after_pane.unwrap().size(),
+            drawn_long: native as f32,
+        };
+        h.app.window_refused = Some((scope, native));
         h.settle(SETTLE);
         assert_eq!(h.app.region_view, None);
         assert_eq!(rendered_long_edge(&h), native);
+
+        h.app.ui.pan = (0.8, 0.5);
+        h.settle(SETTLE);
+        assert_ne!(h.app.region_view.expect("panning tries a window again").window, window);
+        assert!(rendered_long_edge(&h) < native, "an admitted window restores the smaller whole-frame render");
+
+        h.app.ui.pan = scope.pan;
+        h.app.window_refused = Some((scope, native));
         h.request("engine.execute", json!({"command": "develop.set", "params": {"control": "light.exposure", "value": 0.5}}), T);
         h.settle(SETTLE);
         assert!(h.app.region_view.is_some(), "a new look tries a window again");
+    }
+
+    #[test]
+    fn refused_pans_keep_the_same_whole_frame_render() {
+        // A wide strip puts the spot and its source beyond one tile without a large decode.
+        let fixture = crate::tests_fixtures::SyntheticLibrary::with_dimensions("refused-loupe-pan", 1, [12000, 512]);
+        let mut h = Headless::new(fixture.app(), [1400.0, 900.0], 1.0);
+        h.max_texture_side = 4096;
+        assert_eq!(h.request("ui.set", json!({"view": "detail", "right": "none", "filmstrip": false}), T)["ok"], true);
+        let id = h.app.session.active().unwrap();
+        let mut settings = (*h.app.session.develop_of(id).unwrap()).clone();
+        settings.spots.push(lightcraft_develop::Spot {
+            mode: lightcraft_develop::SpotMode::Clone,
+            points: vec![lightcraft_geom::Point::new(0.15, 0.5)],
+            size: 0.01,
+            source_offset: Some(lightcraft_geom::Point::new(0.8, 0.0)),
+            ..Default::default()
+        });
+        h.app.session.set_develop(id, settings, "Spot").unwrap();
+        h.app.ui.zoom = crate::state::Zoom::Percent(100.0);
+        h.app.ui.pan = (0.15, 0.5);
+        assert!(h.settle(SETTLE));
+        assert_eq!(h.app.window_refused.map(|(scope, _)| scope.pan), Some(h.app.ui.pan));
+        let edge = rendered_long_edge(&h);
+        assert!(edge > h.app.canvas_rect.unwrap().width() as usize);
+        let main = h.app.renderer.wanted(Slot::Main).unwrap();
+
+        for pan in [(0.17, 0.5), (0.20, 0.5), (0.23, 0.5)] {
+            h.app.ui.pan = pan;
+            h.step();
+            assert_eq!(h.app.window_refused.map(|(scope, _)| scope.pan), Some(pan), "the new tile was tried and refused");
+            assert_eq!(h.app.renderer.wanted(Slot::Main), Some(main), "the retry must keep the same Main request");
+            assert_eq!(rendered_long_edge(&h), edge);
+        }
+
+        h.app.ui.pan = (0.6, 0.5);
+        assert!(h.settle(SETTLE));
+        assert!(h.app.region_view.is_some(), "a tile away from the spot fits");
+        assert!(rendered_long_edge(&h) < edge, "the admitted tile lets Main shrink again");
     }
 
     // Given a pinch out from 400 %, the window there is is kept (magnified, then shrunk) until the
@@ -1505,7 +1560,9 @@ mod in_the_loupe {
     #[test]
     fn with_the_screen_profile_the_window_is_drawn() {
         let (_fx, mut h, native) = detail();
-        h.app.services.screen_profile = Some(Box::new(|| Some(lightcraft_codecs::icc::write_named(lightcraft_codecs::NamedSpace::DisplayP3))));
+        h.app.services.screen_profile = Some(crate::ScreenProfile::Poll(Box::new(|| {
+            Some(std::sync::Arc::new(lightcraft_codecs::icc::write_named(lightcraft_codecs::NamedSpace::DisplayP3)))
+        })));
         h.step();
         assert!(h.app.ui.settings.display_profile.is_empty(), "no profile chosen");
         assert!(h.app.renderer.display_id().is_some(), "the screen's profile is in use");
@@ -1602,8 +1659,8 @@ mod in_the_loupe {
         h.step();
         for i in 0..2u8 {
             let view = h.app.compare_windows[i as usize].expect("a window");
-            let tile = h.app.renderer.textures.get(&Slot::CompareRegion(i)).and_then(|t| t.pixels.clone()).expect("tile pixels");
-            let main = h.app.renderer.textures.get(&Slot::Compare(i)).and_then(|t| t.pixels.clone()).expect("pane pixels");
+            let tile = h.app.renderer.textures.get(&Slot::CompareRegion(i)).and_then(crate::render::Tex::cpu_image).expect("tile pixels");
+            let main = h.app.renderer.textures.get(&Slot::Compare(i)).and_then(crate::render::Tex::cpu_image).expect("pane pixels");
             let mean_difference = |offset: usize| {
                 let (mut sum, mut n) = (0.0f32, 0.0f32);
                 for j in (8..tile.size[1] - 8).step_by(37) {
@@ -1660,15 +1717,18 @@ mod in_the_loupe {
     }
 }
 
-// Build Standard-Sized Previews on Automatic: the loupe's size once one was drawn (the engine's standard), the
-// standard 2560 px in a fresh session, not the engine's 2048 px minimum a fit view would render again over
-// (CodeRabbit on #3077); a chosen limit as is
+// Build Standard-Sized Previews on Automatic: the standard 2560 px, not the engine's 2048 px minimum a fit
+// view would render again over (CodeRabbit on #3077), or the loupe's size when bigger; a chosen limit as is.
+// The same with or without a loupe drawn, so a fresh session's build skips the previews an earlier
+// session's background preparation made (#3947)
 #[test]
 fn standard_build_keeps_the_standard_size_before_a_loupe_was_drawn() {
     use crate::menubar::standard_build_params;
     use serde_json::json;
     assert_eq!(standard_build_params(&with_limit(0), 0), json!({"size": "standard", "edge": STANDARD_PREVIEW_EDGE}));
-    assert_eq!(standard_build_params(&with_limit(0), 2400), json!({"size": "standard"}));
+    assert_eq!(standard_build_params(&with_limit(0), 2400), json!({"size": "standard", "edge": STANDARD_PREVIEW_EDGE}));
+    assert_eq!(standard_build_params(&with_limit(0), 3000), json!({"size": "standard", "edge": 3000}));
+    assert_eq!(standard_build_params(&with_limit(0), 50_000), json!({"size": "standard", "edge": 8192}));
     assert_eq!(standard_build_params(&with_limit(3840), 0), json!({"size": "standard", "edge": 3840}));
     assert_eq!(standard_build_params(&with_limit(3840), 2400), json!({"size": "standard", "edge": 3840}));
 }

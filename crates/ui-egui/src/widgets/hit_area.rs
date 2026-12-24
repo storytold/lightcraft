@@ -27,7 +27,7 @@ struct AreaLeaf {
     #[common]
     common: Common,
     #[style_key]
-    accent: Color32,
+    focus: Color32,
     /// A disclosure: whether what it folds is open.
     expanded: Option<bool>,
     /// What it is to a screen reader when not a plain button.
@@ -45,7 +45,7 @@ impl Component for AreaLeaf {
 
     fn style(_: &StyleCx<'_>, key: AreaLeafStyleKey) -> AreaStyle {
         // Inside the area, so a narrow panel's clipping never hides the keyboard focus ring.
-        AreaStyle { focus: FocusLook::new(Stroke::new(2.0, key.accent), -2.0), metrics: Metrics::new() }
+        AreaStyle { focus: FocusLook::new(Stroke::new(2.0, key.focus), -2.0), metrics: Metrics::new() }
     }
 
     fn access(&self, access: &mut Access, _: &Cx<'_, Self>) {
@@ -164,7 +164,7 @@ impl HitArea {
     /// Show it in `rect`. A measuring run publishes no automation name.
     pub fn show_at(self, ui: &mut Ui, rect: Rect) -> HitAreaOutput {
         let t = Tokens::get(ui.ctx());
-        let mut leaf = AreaLeaf { common: Common::new(), accent: t.accent, expanded: self.expanded, role: self.role }
+        let mut leaf = AreaLeaf { common: Common::new(), focus: t.focus, expanded: self.expanded, role: self.role }
             .id(self.id)
             .label(self.label)
             .enabled(self.enabled && ui.is_enabled());

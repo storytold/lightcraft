@@ -8,7 +8,7 @@ use lightcraft_catalog::{MemStore, Store};
 use serde_json::json;
 
 use crate::Session;
-use crate::library::LibraryStores;
+use crate::library::{LibraryStores, LibraryWarningKind};
 
 fn temp_dir(tag: &str) -> std::path::PathBuf {
     let d = std::env::temp_dir().join(format!("lc-settings-{tag}-{}", std::process::id()));
@@ -31,8 +31,10 @@ fn damaged_prefs_are_kept_aside_and_reported() {
         .collect();
     assert_eq!(kept.len(), 1, "{kept:?}");
     assert_eq!(std::fs::read(lib.join(&kept[0])).unwrap(), bad);
-    let warnings = s.take_library_warnings();
-    assert_eq!(warnings.len(), 1);
+    let notices = s.take_library_notices();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].kind, LibraryWarningKind::Settings, "{notices:?}");
+    let warnings: Vec<String> = notices.into_iter().map(|w| w.text).collect();
     assert!(warnings[0].contains("prefs.json is damaged") && warnings[0].contains(&kept[0]), "{warnings:?}");
     assert!(s.take_library_warnings().is_empty(), "each warning is handed out once");
     let info = s.execute("library.info", &json!({})).unwrap();
@@ -96,10 +98,11 @@ fn unreadable_settings_are_not_overwritten() {
     assert_eq!(files.files.get("prefs.json").unwrap(), prefs);
 }
 
-/// Issue #171: a library whose `catalog.lock` can't be locked (stood in for here by a directory
-/// of that name, which takes the same path as a file system without locks) still opens, and the
-/// user is told it is unprotected — in `library.info` and once through the library warnings the
-/// app's notices and the CLI show. A normally locked library says nothing.
+/// Issue #171: a library whose `catalog.lock` can't be locked (here a directory of that name, which
+/// opens unlocked as a file system without locks does) still opens, and the user is told it is
+/// unprotected — in `library.info` and once through the library warnings the app's notices and the
+/// CLI show. Since #2552 the warning for a folder or link at that name says to remove it instead of
+/// blaming the file system. A normally locked library says nothing.
 #[test]
 fn an_unlockable_library_opens_with_a_warning() {
     let lib = temp_dir("unlocked");
@@ -109,6 +112,7 @@ fn an_unlockable_library_opens_with_a_warning() {
     let info = s.execute("library.info", &json!({})).unwrap();
     let listed = info["settingsWarnings"].as_array().cloned().unwrap_or_default();
     assert!(listed.iter().any(|w| w.as_str().is_some_and(|w| w.contains("without protection against a second program"))), "{info}");
+    assert!(listed.iter().any(|w| w.as_str().is_some_and(|w| w.contains("isn't a regular file") && !w.contains("network shares"))), "{info}");
     let warnings = s.take_library_warnings();
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     drop(s);

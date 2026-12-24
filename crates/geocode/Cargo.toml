@@ -11,3 +11,6 @@ workspace = true
 [dependencies]
 craft-zip = { workspace = true }
 serde = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }

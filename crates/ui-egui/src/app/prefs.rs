@@ -40,14 +40,21 @@ impl LightcraftApp {
 
     /// Back from an external editor: pick up the files it saved. Reads `i.focused`, which
     /// `run_logic` does not refresh, so it belongs to the UI phase.
-    pub(super) fn check_external_editor(&mut self, ctx: &egui::Context) {
+    pub(crate) fn check_external_editor(&mut self, ctx: &egui::Context) {
         let focused = ctx.input(|i| i.focused);
         if focused && !self.ui.was_focused && !self.ui.external_edits.is_empty() {
             let ids = self.ui.external_edits.clone();
-            if let Ok(r) = self.session.execute("photo.reload", &serde_json::json!({"ids": ids}))
-                && r["reloaded"].as_array().is_some_and(|a| !a.is_empty())
-            {
-                self.toast(ctx, crate::i18n::tr("Updated the edits saved in the external editor"));
+            if let Ok(r) = self.session.execute("photo.reload", &serde_json::json!({"ids": ids})) {
+                if r["reloaded"].as_array().is_some_and(|a| !a.is_empty()) {
+                    self.toast(ctx, crate::i18n::tr("Updated the edits saved in the external editor"));
+                }
+                // only failures not reported yet; one that reads again is forgotten
+                let failed = r["failed"].as_array().map(Vec::as_slice).unwrap_or_default();
+                let new: Vec<_> = failed.iter().filter(|f| !f["id"].as_u64().is_some_and(|id| self.ui.external_failed.contains(&id))).collect();
+                if let Some(first) = new.first() {
+                    crate::reload::report_read_failures(self, ctx, new.len(), first["error"].as_str().unwrap_or_default());
+                }
+                self.ui.external_failed = failed.iter().filter_map(|f| f["id"].as_u64()).collect();
             }
         }
         self.ui.was_focused = focused;
@@ -55,19 +62,20 @@ impl LightcraftApp {
 
     /// Apply settings that act outside the UI state: GPU rendering and window full screen.
     pub(super) fn apply_settings(&mut self, ctx: &egui::Context) {
+        use lightcraft_engine::gpu;
         if self.gpu_applied != Some(self.ui.settings.gpu) {
             self.gpu_applied = Some(self.ui.settings.gpu);
-            let _ = self.session.execute("app.gpu", &serde_json::json!({"enabled": self.ui.settings.gpu, "wait": false}));
-            // GPU device + kernels off the UI thread, once the window is up and only when GPU
-            // rendering is on: a broken driver must not keep the window from appearing (issue #136)
-            if self.ui.settings.gpu {
-                lightcraft_engine::gpu::warm_up();
-            }
+            gpu::set_enabled(self.ui.settings.gpu);
+        }
+        // Apply the preference even in an empty window. Warm up off the UI thread once a library
+        // has photos to render, including photos added after startup.
+        if !self.session.catalog.is_empty() && !gpu::ready() {
+            gpu::warm_up();
         }
         let mb = self.ui.settings.memory_mb;
         // automatic at startup: leave the engine's default alone
         if self.memory_applied != Some(mb) && (mb > 0 || self.memory_applied.is_some()) {
-            let mb = if mb == 0 { (lightcraft_engine::memory::default_budget() >> 20) as u32 } else { mb };
+            // 0 = automatic: the default may be under the 64 MB an explicit budget needs
             let _ = self.session.execute("app.memoryBudget", &serde_json::json!({"mb": mb}));
         }
         self.memory_applied = Some(mb);
@@ -98,9 +106,7 @@ impl LightcraftApp {
             self.screen_profile = None;
             self.screen_profile_read = None;
         }
-        if self.ui.settings.display_profile.is_empty() {
-            self.follow_screen_profile(ctx);
-        }
+        self.follow_screen_profile(ctx);
         if let Some(fs) = ctx.input(|i| i.viewport().fullscreen) {
             self.window_is_fullscreen = fs;
         }
@@ -110,27 +116,37 @@ impl LightcraftApp {
         }
     }
 
-    /// While no display profile is chosen, show previews through the profile of the screen the
-    /// window is on (`services.screen_profile`), read about once a second so moving the window to
-    /// another screen is followed. Without the service (or a profile) the display is sRGB.
+    /// Follow the host's screen profile while no display profile is chosen.
     fn follow_screen_profile(&mut self, ctx: &egui::Context) {
-        if self.services.screen_profile.is_none() {
-            return;
+        if matches!(self.services.screen_profile, Some(crate::ScreenProfile::Poll(_))) {
+            if !self.ui.settings.display_profile.is_empty() {
+                return;
+            }
+            // Detect monitor and profile changes on hosts that need to be polled, even when idle.
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+            let now = self.tick_now();
+            if self.screen_profile_read.is_some_and(|t| (0.0..1.0).contains(&(now - t))) {
+                return;
+            }
+            self.screen_profile_read = Some(now);
         }
-        // an idle window draws no frames: wake up to read again, so a profile changed in Windows is followed
-        ctx.request_repaint_after(std::time::Duration::from_secs(1));
-        let now = self.tick_now();
-        if self.screen_profile_read.is_some_and(|t| (0.0..1.0).contains(&(now - t))) {
-            return;
-        }
-        self.screen_profile_read = Some(now);
         self.apply_screen_profile();
     }
 
     /// Read the screen's profile now and show previews through it (sRGB without one).
     pub(crate) fn apply_screen_profile(&mut self) {
-        let Some(read) = self.services.screen_profile.as_mut() else { return };
-        let icc = read();
+        let automatic = self.ui.settings.display_profile.is_empty();
+        let icc = match self.services.screen_profile.as_mut() {
+            Some(crate::ScreenProfile::Poll(read)) if automatic => read(),
+            Some(crate::ScreenProfile::Watch(watch)) => {
+                let icc = watch(automatic);
+                if !automatic {
+                    return;
+                }
+                icc
+            }
+            _ => return,
+        };
         if icc == self.screen_profile {
             return;
         }

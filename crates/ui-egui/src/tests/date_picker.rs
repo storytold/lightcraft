@@ -14,7 +14,8 @@ const SETTLE: Duration = Duration::from_secs(120);
 
 fn editor(rules: serde_json::Value) -> Headless {
     let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
-    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    // (tall enough for the whole field menu to open below the rule's field button)
+    let mut h = Headless::new(app, [1200.0, 900.0], 1.0);
     let r = h.request("engine.execute", json!({"command": "dialog.smartAlbum", "params": {"name": "Dates"}}), T);
     assert_eq!(r["ok"], true, "{r}");
     let Some(crate::state::Dialog::SmartRules { rules: r, .. }) = &mut h.app.ui.dialog else { panic!("no rule editor") };

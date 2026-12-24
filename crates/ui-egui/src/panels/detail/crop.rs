@@ -1,7 +1,10 @@
+mod cursor;
+
 use super::geometry::CanvasMap;
 use super::{
     Affine, Color32, DevelopSettings, Frame, Gesture, LightcraftApp, PhotoId, Point, Pos2, Rect, Stroke, Tokens, json, pos2, register, vec2,
 };
+use craft::theme::TypeRole;
 
 // A single reflection reverses the clockwise direction between photo and screen.
 pub(super) fn display_angle(angle: f64, flip_h: bool, flip_v: bool) -> f64 {
@@ -39,6 +42,7 @@ pub(super) fn crop_overlay(
         }
         None => d,
     };
+    let t = Tokens::get(ui.ctx());
     let lr = app.ui.settings.crop_lightroom();
     let pan = app.ui.crop_pan;
     let angle = d.crop.geometry.angle;
@@ -59,7 +63,7 @@ pub(super) fn crop_overlay(
     if straighten_active && pts.len() == 4 {
         let p = loupe_painter(app, ui);
         let at = |(u, v): (f32, f32)| pts[0] + (pts[1] - pts[0]) * u + (pts[3] - pts[0]) * v;
-        let g = Stroke::new(1.0, Color32::from_white_alpha(200));
+        let g = Stroke::new(1.0, t.mark(200));
         for t in [0.25, 0.5, 0.75] {
             p.add(egui::Shape::line(vec![at((t, 0.0)), at((t, 1.0))], g));
             p.add(egui::Shape::line(vec![at((0.0, t)), at((1.0, t))], g));
@@ -82,7 +86,7 @@ pub(super) fn crop_overlay(
     // axis-aligned one, over the turned photo only (not the empty canvas past its edges)
     let quad = flipped_corners(&pts, frame.flip_h, frame.flip_v);
     if pts.len() == 4 {
-        let color = Color32::from_black_alpha(150);
+        let color = t.shade(150);
         if lr {
             let c = map.rect.center();
             let xf = Affine::rotate_about(display_angle(angle, frame.flip_h, frame.flip_v).to_radians(), Point::new(f64::from(c.x), f64::from(c.y)));
@@ -95,10 +99,10 @@ pub(super) fn crop_overlay(
             p.add(outside_crop_mesh(map.rect, &quad, color));
         }
     }
-    p.add(egui::Shape::closed_line(pts.clone(), Stroke::new(1.0, Color32::WHITE)));
+    p.add(egui::Shape::closed_line(pts.clone(), Stroke::new(1.0, t.photo_mark)));
     // overlay guides
     let lerp = |a: Pos2, b: Pos2, t: f32| a + (b - a) * t;
-    let guide = Stroke::new(0.8, Color32::from_white_alpha(150));
+    let guide = Stroke::new(0.8, t.mark(150));
     // (u, v) across / down the (rotated) crop frame
     let at = |(u, v): (f32, f32)| pts[0] + (pts[1] - pts[0]) * u + (pts[3] - pts[0]) * v;
     let (cw, ch) = (pts[0].distance(pts[1]), pts[0].distance(pts[3]));
@@ -110,8 +114,8 @@ pub(super) fn crop_overlay(
     for (i, h) in handles.iter().enumerate() {
         register(ui, format!("cropHandle:{i}"), Rect::from_center_size(*h, vec2(14.0, 14.0)));
         let s = if i < 4 { 12.0 } else { 9.0 };
-        p.rect_filled(Rect::from_center_size(*h, vec2(s, 3.0)), 0.0, Color32::WHITE);
-        p.rect_filled(Rect::from_center_size(*h, vec2(3.0, s)), 0.0, Color32::WHITE);
+        p.rect_filled(Rect::from_center_size(*h, vec2(s, 3.0)), 0.0, t.photo_mark);
+        p.rect_filled(Rect::from_center_size(*h, vec2(3.0, s)), 0.0, t.photo_mark);
     }
     // the keyboard: each handle (and the box itself) a stand-in Tab reaches and the arrows move
     if crop_keys(app, ui, map, &handles, &pts, d, frame) {
@@ -189,8 +193,7 @@ impl CropView<'_> {
         self.resp.hover_pos().or_else(|| if self.rotating() { self.ui.input(|i| i.pointer.latest_pos()) } else { None })
     }
 
-    /// The cursor at `q`: a resize on a handle, a move inside the box, a crosshair for a new box
-    /// (Lightroom style), else the rotate glyph (which no system cursor shows, so it is drawn).
+    /// Resize on a handle, move inside the box, crosshair for a new box, otherwise rotate.
     fn set_cursor(&mut self, q: Pos2) {
         let held = match self.app.gesture {
             Some(Gesture::CropHandle { handle, .. }) => Some(usize::from(handle)),
@@ -206,16 +209,11 @@ impl CropView<'_> {
             handle_cursor(handle)
         } else if inside && !rotating {
             egui::CursorIcon::Move
-        } else if self.lr && dist_to_quad(&self.pts, q) < ROTATE_BAND {
-            // Lightroom style: the strip around the box is the straighten zone (a drag rotates)
-            rotate_cursor(self.ui, q, rotate_cursor_turn(&self.pts, q, inside));
-            egui::CursorIcon::None
-        } else if self.lr && !rotating && self.on_photo(q) {
-            // Lightroom style, in the dimmed area over the image: a drag draws a new box
+        } else if self.lr && !rotating && self.on_photo(q) && dist_to_quad(&self.pts, q) >= ROTATE_BAND {
+            // Beyond the straighten strip a drag on the dimmed photo draws a new box.
             egui::CursorIcon::Crosshair
         } else {
-            rotate_cursor(self.ui, q, rotate_cursor_turn(&self.pts, q, inside));
-            egui::CursorIcon::None
+            rotate_cursor(self.ui, q, rotate_cursor_turn(&self.pts, q, inside), self.app.headless_host)
         };
         self.ui.ctx().set_cursor_icon(cursor);
     }
@@ -247,8 +245,11 @@ impl CropView<'_> {
         }
         let d = self.app.session.develop_of(self.id).unwrap_or_default();
         let rotate = || {
-            let c = self.map.screen(Point::new(0.5, 0.5)) + self.pan;
-            Gesture::CropRotate { start_angle: d.crop.geometry.angle, a0: (q - c).angle() }
+            // Lightroom turns the photo, about its own centre; Photoshop turns the box, and the
+            // pointer's angle is measured about the box's centre, not the photo's (an off-centre
+            // box would otherwise turn by however much is left over)
+            let c = if self.lr { self.map.screen(Point::new(0.5, 0.5)) + self.pan } else { crop_overlay_centre(&self.pts) };
+            Gesture::CropRotate { start_angle: d.crop.geometry.angle, last: (q - c).angle(), turn: 0.0, pivot: c, start_rect: d.crop.geometry.rect }
         };
         let gesture = match self.handles.iter().position(|h| h.distance(q) < 12.0) {
             Some(handle) => Gesture::CropHandle { handle: handle as u8, start: d.crop.geometry.rect, angle: d.crop.geometry.angle },
@@ -327,14 +328,32 @@ impl CropView<'_> {
                 }
                 None
             }
-            Some(Gesture::CropRotate { start_angle, a0 }) => {
-                let c = self.map.screen(Point::new(0.5, 0.5)) + self.pan;
-                let a = (q - c).angle();
-                let delta = shortest_arc(a - a0).to_degrees() as f64;
-                let delta = display_angle(delta, self.frame.flip_h, self.frame.flip_v);
-                let ang = (start_angle + delta).clamp(-45.0, 45.0);
+            Some(Gesture::CropRotate { start_angle, last, turn, pivot, start_rect }) => {
+                let a = (q - pivot).angle();
+                // `a` is atan2 in (-π, π]: dragging down the left of the box crosses ±π, so a
+                // difference from the press angle jumps by ~2π and the ±45° clamp snaps the crop to
+                // the stop. Each frame's step is the shortest arc from the last frame's angle
+                // (always under a half turn between frames), and the steps are summed, so neither
+                // the cut on the left nor a sweep past the point opposite the press flips the sign.
+                let turn = turn + shortest_arc(a - last);
+                self.app.gesture = Some(Gesture::CropRotate { start_angle, last: a, turn, pivot, start_rect });
+                // a single-axis flip mirrors the turn on screen
+                let delta = display_angle(turn.to_degrees() as f64, self.frame.flip_h, self.frame.flip_v);
+                // Lightroom turns the photo under the frame, so it follows the pointer; Photoshop
+                // turns the box over the photo, and the straighten angle is the correction, so it
+                // runs against the pointer's turn (issue #1794)
+                let ang = (if self.lr { start_angle + delta } else { start_angle - delta }).clamp(-45.0, 45.0);
                 let shown = (ang * 100.0).round() / 100.0;
-                let _ = self.app.run("crop.straighten", json!({"angle": shown}));
+                // `start_rect` is the drawn crop, not the last step's shrunken one: without it a
+                // centred crop comes back as the whole photo (issue #1794).
+                // a turn the crop cannot make (it would shrink below the smallest crop) is refused:
+                // the crop stays at the last angle it could turn to, and the status says why
+                if let Err(e) = self.app.run(
+                    "crop.straighten",
+                    json!({"angle": shown, "from": {"rect": [start_rect.x0, start_rect.y0, start_rect.x1, start_rect.y1], "angle": start_angle}}),
+                ) {
+                    self.app.ui.status = e;
+                }
                 Some(shown)
             }
             _ => None,
@@ -374,7 +393,9 @@ impl CropView<'_> {
         let mut shown_angle = self.angle;
         // double-click inside the crop box applies the crop (same as Return / Done)
         if self.double_click_applies() {
-            let _ = self.app.run("tool.done", json!({}));
+            if let Err(error) = self.app.run("tool.done", json!({})) {
+                self.app.toast_error(self.ui.ctx(), error);
+            }
             return;
         }
         if let Some(q) = self.press_origin()
@@ -496,7 +517,7 @@ pub(super) fn drop_foreign_crop_gesture(app: &mut LightcraftApp, id: PhotoId) ->
 
 /// The signed shortest arc (radians, in (-pi, pi]) that turns direction `a0` into `a`: the pointer
 /// crossing the back of the dial is a small step, not a near full turn.
-fn shortest_arc(d: f32) -> f32 {
+pub(super) fn shortest_arc(d: f32) -> f32 {
     let tau = std::f32::consts::TAU;
     let r = d.rem_euclid(tau);
     if r > std::f32::consts::PI { r - tau } else { r }
@@ -549,7 +570,9 @@ fn crop_keys(
         let Some(at) = handles.get(i).copied().or_else(|| (i == 8).then_some(centre)) else { continue };
         let keys = crate::canvas_keys::handle(ui, &format!("crop:{i}"), crate::i18n::tr(name), value.clone(), at);
         if keys.activated {
-            let _ = app.run("tool.done", json!({}));
+            if let Err(error) = app.run("tool.done", json!({})) {
+                app.toast_error(ui.ctx(), error);
+            }
             return true;
         }
         let Some((dx, dy)) = keys.delta else { continue };
@@ -617,14 +640,27 @@ fn top_painter(ui: &egui::Ui, name: &'static str) -> egui::Painter {
     ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique(name)))
 }
 
-/// The rotation pointer: a curved double arrow on a dark disc, so it reads over any photo,
-/// turned `turn` radians clockwise ([`rotate_cursor_turn`]).
-fn rotate_cursor(ui: &egui::Ui, at: Pos2, turn: f32) {
-    let p = top_painter(ui, "crop-rotate-cursor");
+/// Where the window can take a cursor bitmap it moves the pointer between photo redraws
+/// (#1643). Headless captures, the web and Wayland at fractional scales get the arrow drawn
+/// into the frame instead.
+fn rotate_cursor(ui: &egui::Ui, at: Pos2, turn: f32, headless: bool) -> egui::CursorIcon {
     let r = Rect::from_center_size(at, vec2(22.0, 22.0));
-    p.circle_filled(at, 12.0, Color32::from_black_alpha(150));
-    crate::icons::paint_turned(&p, r.shrink(2.0), crate::icons::Icon::RotateDrag, Color32::WHITE, turn);
     register(ui, "cropRotateCursor", r);
+    if !headless && let Some(icon) = cursor::request(ui.ctx(), turn) {
+        return icon;
+    }
+
+    let p = top_painter(ui, "crop-rotate-cursor");
+    let t = Tokens::get(ui.ctx());
+    p.circle_filled(at, 12.0, t.shade(150));
+    crate::icons::paint_turned(&p, r.shrink(2.0), crate::icons::Icon::RotateDrag, t.photo_mark, turn);
+    egui::CursorIcon::None
+}
+
+/// Screen-space centre of the crop overlay (mean of its four corners).
+pub(super) fn crop_overlay_centre(pts: &[Pos2]) -> Pos2 {
+    let n = pts.len().max(1) as f32;
+    pos2(pts.iter().map(|p| p.x).sum::<f32>() / n, pts.iter().map(|p| p.y).sum::<f32>() / n)
 }
 
 /// How far to turn the rotation pointer (radians, clockwise) so its arc, drawn bulging up, bulges
@@ -652,12 +688,12 @@ pub(super) fn rotate_cursor_turn(pts: &[Pos2], q: Pos2, inside: bool) -> f32 {
 /// While rotating: the angle, next to the pointer, kept inside `bounds` (the canvas): on the
 /// pointer's other side when it would run past an edge.
 fn angle_readout(ui: &egui::Ui, at: Pos2, angle: f64, bounds: Rect) {
-    let t = Tokens::get(ui.ctx());
     let p = top_painter(ui, "crop-angle-readout");
-    let galley = p.layout_no_wrap(crop_angle_label(angle), t.font(12.5), Color32::WHITE);
+    let t = Tokens::get(ui.ctx());
+    let galley = p.layout_no_wrap(crop_angle_label(angle), Tokens::role(ui, TypeRole::Body), t.photo_mark);
     let rect = readout_rect(at, galley.size() + vec2(12.0, 6.0), bounds);
-    p.rect_filled(rect, 4.0, Color32::from_black_alpha(170));
-    p.galley(rect.min + vec2(6.0, 3.0), galley, Color32::WHITE);
+    p.rect_filled(rect, 4.0, t.shade(170));
+    p.galley(rect.min + vec2(6.0, 3.0), galley, t.photo_mark);
     register(ui, "cropAngleReadout", rect);
 }
 
@@ -678,12 +714,12 @@ pub(crate) fn crop_size_text(app: &LightcraftApp, id: PhotoId) -> Option<String>
 /// While resizing the crop: its size in pixels next to the pointer, kept inside `bounds` like the
 /// angle readout.
 fn size_readout(ui: &egui::Ui, at: Pos2, text: &str, bounds: Rect) {
-    let t = Tokens::get(ui.ctx());
     let p = top_painter(ui, "crop-size-readout");
-    let galley = p.layout_no_wrap(text.to_string(), t.font(12.5), Color32::WHITE);
+    let t = Tokens::get(ui.ctx());
+    let galley = p.layout_no_wrap(text.to_string(), Tokens::role(ui, TypeRole::Body), t.photo_mark);
     let rect = readout_rect(at, galley.size() + vec2(12.0, 6.0), bounds);
-    p.rect_filled(rect, 4.0, Color32::from_black_alpha(170));
-    p.galley(rect.min + vec2(6.0, 3.0), galley, Color32::WHITE);
+    p.rect_filled(rect, 4.0, t.shade(170));
+    p.galley(rect.min + vec2(6.0, 3.0), galley, t.photo_mark);
     register(ui, "cropSizeReadout", rect);
 }
 
@@ -699,16 +735,17 @@ fn guided_overlay(
     id: PhotoId,
 ) {
     let p = ui.painter_at(map.rect.expand(8.0));
-    let col = Color32::from_rgb(255, 196, 40);
+    let t = Tokens::get(ui.ctx());
+    let col = t.photo_guide;
     // the selected guide: brighter, so the Delete key has a visible target
     let selected = app.ui.selected_guide.filter(|(photo, _)| *photo == id.0).map(|(_, i)| i);
     let draw = |a: Pos2, b: Pos2, sel: bool| {
         let (edge, core, at) = if sel { (3.5, 2.5, 5.0) } else { (3.0, 1.5, 4.0) };
-        p.line_segment([a, b], Stroke::new(edge, Color32::from_black_alpha(120)));
-        p.line_segment([a, b], Stroke::new(core, if sel { Color32::WHITE } else { col }));
+        p.line_segment([a, b], Stroke::new(edge, t.shade(120)));
+        p.line_segment([a, b], Stroke::new(core, if sel { t.photo_mark } else { col }));
         for q in [a, b] {
-            p.circle_filled(q, at, if sel { Color32::WHITE } else { col });
-            p.circle_stroke(q, at, Stroke::new(1.0, Color32::BLACK));
+            p.circle_filled(q, at, if sel { t.photo_mark } else { col });
+            p.circle_stroke(q, at, Stroke::new(1.0, t.photo_shade));
         }
     };
     let on_screen = |guide: &(Point, Point)| {
@@ -1028,8 +1065,9 @@ fn straighten_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::R
     let Some(Gesture::StraightenLine { a }) = app.gesture.clone() else { return };
     let Some(b) = resp.interact_pointer_pos().or(resp.hover_pos()) else { return };
     let p = loupe_painter(app, ui);
-    p.line_segment([a, b], Stroke::new(3.0, Color32::from_black_alpha(140)));
-    p.line_segment([a, b], Stroke::new(1.5, Color32::WHITE));
+    let t = Tokens::get(ui.ctx());
+    p.line_segment([a, b], Stroke::new(3.0, t.shade(140)));
+    p.line_segment([a, b], Stroke::new(1.5, t.photo_mark));
     if resp.drag_stopped() {
         app.gesture = None;
         let v = b - a;

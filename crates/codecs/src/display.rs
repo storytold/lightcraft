@@ -47,6 +47,22 @@ enum Correction {
     Cms(Box<Transform>),
 }
 
+/// The SDR proxy-to-sRGB conversion used for a matrix/TRC display's histogram.
+struct DisplayHistogramTransform {
+    matrix: [[f32; 4]; 3],
+    tables: Box<[f32]>,
+}
+
+/// The two transforms for presenting a GPU render of a matrix/TRC profile.
+pub struct GpuPreview<'a> {
+    /// Rows of linear proxy-to-sRGB coefficients followed by the offset.
+    pub matrix: [[f32; 4]; 3],
+    /// 256 sRGB byte-to-linear entries, then 4096 sRGB encode entries spaced by fourth root.
+    pub srgb_tables: &'a [f32],
+    /// Device encoding per channel, absent when the proxy already has the display's curve.
+    pub curves: Option<&'a [[u8; 256]; 3]>,
+}
+
 /// A parsed display profile with its transforms (built once, applied to every preview).
 pub struct DisplayProfile {
     /// The profile's own description (or "Display profile").
@@ -59,6 +75,7 @@ pub struct DisplayProfile {
     correction: Correction,
     from_srgb: Transform,
     to_srgb: Transform,
+    histogram_transform: Option<DisplayHistogramTransform>,
 }
 
 impl std::fmt::Debug for DisplayProfile {
@@ -144,7 +161,22 @@ impl DisplayProfile {
         };
         let from_srgb = transform(&srgb, &p).ok_or("can't convert sRGB to this profile")?;
         let to_srgb = transform(&proxy, &srgb).ok_or("can't convert this profile to sRGB")?;
-        Ok(DisplayProfile { description, id: hash(bytes), kind, to_rec2020, correction, from_srgb, to_srgb })
+        // Keep LUT profiles on the pixel path even when the tables are for unused intents.
+        let histogram_transform =
+            if kind == DisplayKind::MatrixTrc && p.a2b.iter().chain(&p.b2a).all(Option::is_none) { histogram_transform(&to_srgb) } else { None };
+        Ok(DisplayProfile { description, id: hash(bytes), kind, to_rec2020, correction, from_srgb, to_srgb, histogram_transform })
+    }
+
+    /// Histogram transform and optional device-encoding tables for a direct GPU preview.
+    /// The outer option is absent for profiles that require the CPU CMS correction.
+    pub fn gpu_preview(&self) -> Option<GpuPreview<'_>> {
+        let curves = match &self.correction {
+            Correction::Curves(tables) => Some(tables.as_ref()),
+            Correction::None => None,
+            Correction::Cms(_) => return None,
+        };
+        let histogram = self.histogram_transform.as_ref()?;
+        Some(GpuPreview { matrix: histogram.matrix, srgb_tables: &histogram.tables, curves })
     }
 
     /// Does [`correct`](Self::correct) change anything (the display's curves aren't sRGB's)?
@@ -184,6 +216,20 @@ impl DisplayProfile {
         apply(&self.to_srgb, &mut out)?;
         Ok(out)
     }
+}
+
+fn histogram_transform(transform: &Transform) -> Option<DisplayHistogramTransform> {
+    use craft_cms::pipeline::Stage;
+    // Both ends use the same built-in sRGB curve. In particular, the input is the
+    // 8-bit proxy, so take exact samples at each byte code as the CMS does.
+    let Some(Stage::Curves(curves)) = transform.pipeline().stages().first() else { return None };
+    let [curve, g, b] = curves.as_slice() else { return None };
+    if curve != g || curve != b {
+        return None;
+    }
+    let shaper = transform.gpu_matrix_shaper()?;
+    let tables = (0..256).map(|i| curve.eval64(f64::from(i) / 255.0) as f32).chain(shaper.output_table().iter().map(|p| p[0])).collect();
+    Some(DisplayHistogramTransform { matrix: shaper.matrix_rows(), tables })
 }
 
 /// Device RGB → PCS (XYZ D50) of the pure primaries, measured through the profile's tables
@@ -292,6 +338,7 @@ mod tests {
     fn p3_display() {
         let d = DisplayProfile::from_icc(&icc::write_named(NamedSpace::DisplayP3)).unwrap();
         assert!(!d.needs_correction(), "P3 uses the sRGB curve");
+        assert!(d.gpu_preview().unwrap().curves.is_none());
         let want = DISPLAY_P3.to_space(&REC2020).0;
         for i in 0..3 {
             for k in 0..3 {
@@ -394,6 +441,7 @@ mod tests {
         let d = DisplayProfile::from_icc(&bytes).unwrap();
         assert_eq!(d.kind, DisplayKind::Lut);
         assert!(d.needs_correction());
+        assert!(d.gpu_preview().is_none(), "LUT profiles need the CPU correction");
         // the measured primaries are P3's
         let want = DISPLAY_P3.to_space(&REC2020).0;
         for i in 0..3 {
@@ -412,6 +460,34 @@ mod tests {
         let mut red = img(&[[255, 0, 0, 255]]);
         d.from_srgb(&mut red).unwrap();
         assert!(red.data[0][0] < 245 && red.data[0][1] > 30, "{:?}", red.data[0]);
+    }
+
+    #[test]
+    fn gpu_preview_uses_device_curves_and_the_proxy_histogram_transform() {
+        use craft_cms::Curve;
+        let mut profile = Builtin::DisplayP3.profile().clone();
+        profile.trc = Some([Curve::Gamma(1.2), Curve::Gamma(2.2), Curve::Gamma(3.0)]);
+        let d = DisplayProfile::from_icc(&profile.with_encoded_bytes().to_bytes()).unwrap();
+        let preview = d.gpu_preview().unwrap();
+        let curves = preview.curves.unwrap();
+        let proxy = img(&[[0, 255, 0, 255], [17, 4, 2, 255], [100, 100, 100, 255], [72, 185, 106, 255], [255, 255, 255, 255]]);
+        let mut device = proxy.clone();
+        d.correct(&mut device).unwrap();
+        assert!(device.data[2][0] < device.data[2][1] && device.data[2][1] < device.data[2][2]);
+        let srgb = d.to_srgb(&proxy).unwrap();
+        let (decode, encode) = preview.srgb_tables.split_at(256);
+        for ((px, device), srgb) in proxy.data.iter().zip(&device.data).zip(&srgb.data) {
+            let rgb = [decode[usize::from(px[0])], decode[usize::from(px[1])], decode[usize::from(px[2])]];
+            for c in 0..3 {
+                assert_eq!(curves[c][usize::from(px[c])], device[c]);
+                let [r, g, b, offset] = preview.matrix[c];
+                let v = offset + r * rgb[0] + g * rgb[1] + b * rgb[2];
+                let u = v.clamp(0.0, 1.0).sqrt().sqrt() * (encode.len() - 1) as f32;
+                let i = (u as usize).min(encode.len() - 2);
+                let encoded = encode[i] + (encode[i + 1] - encode[i]) * (u - i as f32);
+                assert_eq!((encoded * 255.0 + 0.5) as u8, srgb[c], "proxy {px:?}, channel {c}");
+            }
+        }
     }
 
     #[test]

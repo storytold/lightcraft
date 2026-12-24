@@ -90,6 +90,17 @@ fn export_choices_are_dropdowns() {
     assert!(!has_widget(&h, "combo:exportSharpen"), "original files have no output options");
 }
 
+/// Film camera and lens in Exif changes the file only where the format keeps the replaced device in XMP, so AVIF, which has
+/// none, does not offer it.
+#[test]
+fn export_film_camera_as_exif_is_offered_only_where_it_applies() {
+    let mut h = export_dialog();
+    choose(&mut h, "dropdown", "exportFormat", "jpeg");
+    assert!(has_widget(&h, "check:exportFilmCameraAsExif"), "JPEG carries XMP");
+    choose(&mut h, "dropdown", "exportFormat", "avif");
+    assert!(!has_widget(&h, "check:exportFilmCameraAsExif"), "AVIF has no XMP");
+}
+
 /// Rendered DNG is a DNG option, so the Format dropdown says DNG for it, and choosing DNG again
 /// keeps the rendered kind.
 #[test]

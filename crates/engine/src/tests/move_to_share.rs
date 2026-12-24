@@ -297,3 +297,17 @@ fn the_copy_across_volumes_is_whole_or_absent_and_never_replaces() {
     assert!(crate::rename::RealFs.copy_no_replace(&from, &to).is_err());
     assert_eq!(std::fs::read(&to).unwrap(), b"other");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn two_case_distinct_links_are_not_a_respelling() {
+    let dir = Scratch::new("two-links");
+    let a = dir.path("local/a.jpg");
+    let b = dir.path("local/A.jpg");
+    std::fs::write(&a, "A").unwrap();
+    std::fs::hard_link(&a, &b).unwrap();
+    assert!(crate::rename::move_file(&a, &b).is_err());
+    for path in [a, b] {
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "A");
+    }
+}

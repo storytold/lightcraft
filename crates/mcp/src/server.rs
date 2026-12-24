@@ -54,6 +54,9 @@ pub struct Server {
     wire: Option<progress::Wire>,
     current: Option<(Value, Option<Value>)>,
     suppress: Arc<AtomicBool>,
+    /// What went wrong while the session was set up (a photo folder only partly read): said in `initialize`, since a
+    /// client may show only the protocol replies, never stderr.
+    startup_warnings: Vec<String>,
 }
 
 fn response(id: Value, result: Value) -> Value {
@@ -91,7 +94,15 @@ impl Server {
             wire: None,
             current: None,
             suppress: Arc::new(AtomicBool::new(false)),
+            startup_warnings: Vec::new(),
         }
+    }
+
+    /// Warnings from setting up the session (a photo folder only partly read), for the client: the `initialize`
+    /// reply's instructions carry them, so a partial start isn't answered as a plain success.
+    pub fn with_startup_warnings(mut self, warnings: Vec<String>) -> Self {
+        self.startup_warnings = warnings;
+        self
     }
 
     /// Whether `tools/list` includes one `cmd_*` tool per registered command (the library default is true;
@@ -207,7 +218,7 @@ impl Server {
                     "protocolVersion": version,
                     "capabilities": {"tools": {"listChanged": self.command_tools}, "resources": {"subscribe": false, "listChanged": false}},
                     "serverInfo": {"name": "lightcraft", "title": "LightCraft", "version": env!("CARGO_PKG_VERSION")},
-                    "instructions": format!("{INSTRUCTIONS} Backend: {}.", self.backend.describe()),
+                    "instructions": self.instructions(),
                 }))
             }
             "ping" => Ok(json!({})),
@@ -294,6 +305,15 @@ impl Server {
             eprintln!("lightcraft-cli mcp: command tools could not be listed ({reason}); will announce them when LightCraft is reachable");
         }
         self.commands_unlisted = unlisted.is_some();
+    }
+
+    /// The `initialize` reply's instructions: how to use the server, its backend, and what went wrong at startup.
+    fn instructions(&self) -> String {
+        let mut text = format!("{INSTRUCTIONS} Backend: {}.", self.backend.describe());
+        if !self.startup_warnings.is_empty() {
+            text.push_str(&format!(" Startup warnings (the library may be missing photos): {}.", self.startup_warnings.join("; ")));
+        }
+        text
     }
 
     /// After a failed command listing, probe the backend; once it answers, queue `tools/list_changed` (once).

@@ -39,6 +39,8 @@ struct DateItem {
 struct DateItems {
     shown: Vec<DateItem>,
     index: std::collections::HashMap<String, usize>,
+    /// The keys of every row of the tree, when `shown` is only the window in view.
+    all_keys: Option<std::collections::HashSet<String>>,
     stamp: u64,
 }
 impl craft::behavior::DisplayOrder<String> for DateItems {
@@ -80,14 +82,20 @@ impl DateItems {
         let index = shown.iter().enumerate().map(|(at, row)| (row.key.clone(), at)).collect();
         let mut hasher = std::hash::DefaultHasher::new();
         shown.hash(&mut hasher);
-        Self { shown, index, stamp: hasher.finish() }
+        Self { shown, index, all_keys: None, stamp: hasher.finish() }
     }
 
     /// The rows `built` of the tree, as the list's own source: it builds only these, the rows left
     /// out standing as the space above and below them (see `rows::rows_in_view`).
     fn windowed(mut self, built: std::ops::Range<usize>) -> Self {
+        let all_keys = self.shown.iter().map(|row| row.key.clone()).collect();
         let shown = self.shown.drain(built).collect();
-        Self::of(shown)
+        Self { all_keys: Some(all_keys), ..Self::of(shown) }
+    }
+
+    /// Whether the tree has a row `key`, built in this frame or left out of the window.
+    fn has_row(&self, key: &str) -> bool {
+        self.all_keys.as_ref().map_or_else(|| self.index.contains_key(key), |all| all.contains(key))
     }
 
     fn from_groups(ui: &egui::Ui, groups: &[lightcraft_catalog::DateGroup]) -> Self {
@@ -146,13 +154,23 @@ fn sdk_date_rows(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // size guard (32,768 points) has room for, and a list that measured them all would stop showing (see
     // `rows::rows_in_view`). The rows in view are built, the rest stand as the space above and below them.
     let height = super::rows::row_height(ui, SALT);
-    let (built, above, below) = super::rows::rows_in_view(ui, all.shown.len(), height, None);
+    let lead_id = egui::Id::unique(("left-list-lead", SALT));
+    let total = all.shown.len();
+    let (window, above, below) = super::rows::rows_in_view(ui, total, height, None);
+    let (built, above, below) = if window.is_empty() {
+        // Keep the collection's focus owner alive even when no rows intersect the clip.
+        let lead = ui.data(|d| d.get_temp::<String>(lead_id));
+        let at = lead.as_ref().and_then(|key| all.index.get(key)).copied().unwrap_or_else(|| window.start.min(total - 1));
+        (at..at + 1, at as f32 * height, (total - at - 1) as f32 * height)
+    } else {
+        (window.clone(), above, below)
+    };
     let (left, top) = (ui.cursor().left(), ui.cursor().top());
     // Deeper source trees may widen the shared scroll content. Date rows don't need that width:
     // leave the extra room to the other trees rather than putting the date counts offscreen.
     let width = ui.available_width().min((super::sections::visible_right(ui) - left).max(0.0));
-    for (at, row) in all.shown.iter().enumerate().filter(|(at, _)| !built.contains(at)) {
-        // a row left out keeps its name for the control channel, at where it would be
+    for (at, row) in all.shown.iter().enumerate().filter(|(at, _)| !window.contains(at)) {
+        // Offscreen rows keep their control names, including the one built only to keep focus.
         let place = egui::Rect::from_min_size(egui::pos2(left, top + at as f32 * height), egui::vec2(width, height));
         super::register(ui, format!("source:date:{}", row.key), place);
     }
@@ -163,10 +181,6 @@ fn sdk_date_rows(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let picked = app.session.filter.date.as_ref();
     if above > 0.0 {
         ui.add_space(above);
-    }
-    if source.shown.is_empty() {
-        ui.add_space(below);
-        return;
     }
     let out = library_rows(ui, SALT, egui::vec2(width, source.shown.len() as f32 * ROW_HEIGHT), |ui| {
         let env = Env::of(ui);
@@ -181,7 +195,8 @@ fn sdk_date_rows(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         };
         note_count_room(ui, width);
         let mut selected = picked.cloned().map(Selection::single).unwrap_or_default();
-        List::<String>::new(crate::i18n::tr("By Date").to_owned())
+        let mut drawn_lead: Option<String> = None;
+        let out = List::<String>::new(crate::i18n::tr("By Date").to_owned())
             .id_salt("by-date-tree")
             .header(false)
             .tree(true)
@@ -192,6 +207,9 @@ fn sdk_date_rows(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             .columns(columns)
             .enabled(ui.is_enabled())
             .show_items(ui, &source, &mut |key, icx| {
+                if icx.row.lead {
+                    drawn_lead = Some(key.clone());
+                }
                 let item = &source.shown[source.index[key]];
                 let mut row =
                     ListRow::new(item.label.clone()).depth(item.depth).cells(icx.cells()).icon(IconSpec::svg(craft::behavior::IconId::new("clock")));
@@ -212,19 +230,41 @@ fn sdk_date_rows(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                     row = row.cell(COUNT, item.count.to_string()).cell_muted(COUNT);
                 }
                 row
-            })
+            });
+        (out, drawn_lead)
     });
     if below > 0.0 {
         ui.add_space(below);
     }
-    let Some(out) = out else { return };
-    let live = ui.is_enabled()
-        && ui.is_visible()
-        && !ui.is_sizing_pass()
-        && !craft::ui::runtime::measure::active(ui.ctx())
-        && out.response.enabled()
-        && out.response.rect.intersects(ui.clip_rect());
+    let Some((out, drawn_lead)) = out else { return };
+    let live = ui.is_enabled() && ui.is_visible() && !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) && out.response.enabled();
     if !live {
+        return;
+    }
+    let moved_lead = out.events.iter().rev().find_map(|event| match event {
+        CollectionEvent::LeadMoved { key, .. } => Some(key.clone()),
+        _ => None,
+    });
+    let current_lead = moved_lead.or(drawn_lead);
+    if let Some(key) = &current_lead {
+        ui.data_mut(|d| d.insert_temp(lead_id, key.clone()));
+    }
+    if out.response.has_focus()
+        && let Some(key) =
+            current_lead.or_else(|| ui.data(|d| d.get_temp::<String>(lead_id)).filter(|k| source.has_row(k))).or_else(|| picked.cloned())
+    {
+        let target = if key.len() < 10 {
+            super::FocusedFolder::Branch { kind: "date", open_id: date_open_id(&key), key }
+        } else {
+            super::FocusedFolder::SectionLeaf(super::SidebarSection::ByDate)
+        };
+        super::set_focused_folder(ui.ctx(), target);
+    } else if out.response.has_focus() {
+        // Focus is in the list but names no row yet: the command must not fall back to the selected folder.
+        super::set_focused_folder(ui.ctx(), super::FocusedFolder::SectionLeaf(super::SidebarSection::ByDate));
+    }
+    // Clipping suppresses interaction and row updates, but does not move keyboard focus.
+    if !out.response.rect.intersects(ui.clip_rect()) {
         return;
     }
     if let Some(first) = out.shown.first() {

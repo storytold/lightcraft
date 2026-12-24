@@ -508,7 +508,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Keyword",
             [],
             None,
-            "{keyword, name?: its new name (one level, not ending in `*`), synonyms?, includeOnExport?, exportContaining?, exportSynonyms?, person?} — what isn't given keeps its value",
+            "{keyword, name?: its new name (one level, not ending in `*`), synonyms?, includeOnExport?, exportContaining?, exportSynonyms?, person?} — what isn't given keeps its value. Text searches include synonyms even with exportSynonyms off. Use keyword: with a quoted phrase to match a whole synonym.",
             always,
             |s, p| {
                 let from = named_keyword(s, p, "keyword.edit")?;
