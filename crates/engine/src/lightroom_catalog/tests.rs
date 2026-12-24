@@ -3129,9 +3129,22 @@ fn the_reader_tells_empty_keyword_and_caption_tables_from_missing_ones() {
         (catalog.keywords_read, catalog.captions_read)
     };
     assert_eq!(read(Vec::new()), (false, false));
-    assert_eq!(read(vec![captions]), (false, true));
+    assert_eq!(read(vec![captions.clone()]), (false, true));
     assert_eq!(read(vec![names.clone()]), (false, false), "keywords without their assignments say nothing of a photo");
-    assert_eq!(read(vec![names, assignments]), (true, false));
+    assert_eq!(read(vec![names.clone(), assignments.clone()]), (true, false));
+    // a table without a column it is read for says nothing either
+    for (table, columns) in [
+        ("AgLibraryIPTC", "id_local INTEGER PRIMARY KEY, image"),
+        ("AgLibraryIPTC", "id_local INTEGER PRIMARY KEY, caption"),
+        ("AgLibraryKeyword", "id_local INTEGER PRIMARY KEY, parent"),
+        ("AgLibraryKeywordImage", "id_local INTEGER PRIMARY KEY, image"),
+        ("AgLibraryKeywordImage", "id_local INTEGER PRIMARY KEY, tag"),
+    ] {
+        let mut tables: Vec<_> = [&names, &assignments, &captions].into_iter().filter(|t| t.0 != table).cloned().collect();
+        tables.push((table, columns, Vec::new()));
+        let captions = table == "AgLibraryIPTC";
+        assert_eq!(read(tables), (captions, !captions), "{table} ({columns})");
+    }
 }
 
 #[test]
@@ -3426,7 +3439,7 @@ fn oversized_optional_table_warns_and_is_skipped() {
     let db = Database::open_with_wal(main, &[]).unwrap();
     let reader = Reader { db, tables: vec![LiveTable { name: "optional_history".into(), rootpage: 2, column_names: Some(vec!["payload".into()]) }] };
     let mut warnings = Vec::new();
-    assert!(reader.table_if_read("optional_history", &mut warnings).is_none(), "skipped, not read as empty");
+    assert!(reader.table_if_read("optional_history", &[], &mut warnings).is_none(), "skipped, not read as empty");
     assert!(reader.optional_table("optional_history", &mut Vec::new()).is_empty());
     assert!(warnings.iter().any(|warning| warning.contains("optional_history")));
 }

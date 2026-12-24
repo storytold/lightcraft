@@ -223,12 +223,17 @@ impl Reader {
 
     /// The rows of table `name`, or none when the catalog hasn't that table or it can't be read (with a warning).
     fn optional_table(&self, name: &str, warnings: &mut Vec<String>) -> Vec<Row> {
-        self.table_if_read(name, warnings).unwrap_or_default()
+        self.table_if_read(name, &[], warnings).unwrap_or_default()
     }
 
-    /// [`Self::optional_table`], telling a table that was read and is empty from one that wasn't read (`None`).
-    fn table_if_read(&self, name: &str, warnings: &mut Vec<String>) -> Option<Vec<Row>> {
-        self.tables.iter().find(|t| t.name == name)?;
+    /// [`Self::optional_table`], telling a table that was read and is empty from one that wasn't read (`None`). One
+    /// without the columns it `needs` says nothing, also when it is empty: it is skipped with a warning.
+    fn table_if_read(&self, name: &str, needs: &[&str], warnings: &mut Vec<String>) -> Option<Vec<Row>> {
+        let columns = self.tables.iter().find(|t| t.name == name)?.column_names.as_deref();
+        if let Some(missing) = columns.and_then(|columns| needs.iter().find(|n| !columns.iter().any(|c| c == *n))) {
+            warnings.push(format!("skipping optional Lightroom table {name}: it has no {missing} column"));
+            return None;
+        }
         self.table(name, false, warnings).inspect_err(|error| warnings.push(format!("skipping optional Lightroom table {name}: {error}"))).ok()
     }
 
@@ -697,9 +702,9 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
         done.fetch_add(1, Ordering::Relaxed);
         Ok(rows)
     };
-    let table_if_read = |name: &str, warnings: &mut Vec<String>| -> Result<Option<Vec<Row>>, String> {
+    let table_if_read = |name: &str, needs: &[&str], warnings: &mut Vec<String>| -> Result<Option<Vec<Row>>, String> {
         ensure_read_active(cancel)?;
-        let rows = reader.table_if_read(name, warnings);
+        let rows = reader.table_if_read(name, needs, warnings);
         done.fetch_add(1, Ordering::Relaxed);
         Ok(rows)
     };
@@ -707,7 +712,7 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
     let folders: HashMap<_, _> = table("AgLibraryFolder", true, &mut warnings)?.into_iter().map(|r| (number(&r, "id_local"), r)).collect();
     let files: HashMap<_, _> = table("AgLibraryFile", true, &mut warnings)?.into_iter().map(|r| (number(&r, "id_local"), r)).collect();
     // the caption each image has in Lightroom's own IPTC table (the cached XMP below may not restate it)
-    let caption_rows = table_if_read("AgLibraryIPTC", &mut warnings)?;
+    let caption_rows = table_if_read("AgLibraryIPTC", &["image", "caption"], &mut warnings)?;
     let captions_read = caption_rows.is_some();
     let mut captions: HashMap<_, _> = caption_rows
         .unwrap_or_default()
@@ -734,14 +739,14 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
     warnings.extend(metadata_warnings);
     done.fetch_add(1, Ordering::Relaxed);
     let metadata: HashMap<_, _> = by_image("Adobe_AdditionalMetadata", metadata_rows, &mut warnings).into_iter().collect();
-    let keyword_rows = table_if_read("AgLibraryKeyword", &mut warnings)?;
+    let keyword_rows = table_if_read("AgLibraryKeyword", &["id_local", "name"], &mut warnings)?;
     let names_read = keyword_rows.is_some();
     let keyword_rows: HashMap<_, _> = keyword_rows.unwrap_or_default().into_iter().map(|r| (number(&r, "id_local"), r)).collect();
     let mut keywords: HashMap<i64, Vec<String>> = HashMap::new();
     // each keyword's path is resolved once, however many photos carry it
     let mut paths: HashMap<i64, Option<String>> = HashMap::new();
     let mut keyword_bytes = 0usize;
-    let keyword_images = table_if_read("AgLibraryKeywordImage", &mut warnings)?;
+    let keyword_images = table_if_read("AgLibraryKeywordImage", &["image", "tag"], &mut warnings)?;
     let keywords_read = names_read && keyword_images.is_some();
     for (image, r) in by_image("AgLibraryKeywordImage", keyword_images.unwrap_or_default(), &mut warnings) {
         ensure_read_active(cancel)?;
