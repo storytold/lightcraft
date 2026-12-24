@@ -407,6 +407,14 @@ empty) and `button:dialogCancel`. With `"alwaysMerge"` (`ui.set {"settings": {"l
 or Settings ▸ General `dropdown:settingsLightroomImport`, then `settingsLightroomImport:ask|alwaysMerge`), or in a session in memory, it imports into the open
 library without asking.
 
+### Retrying a refused paste
+
+When a direct paste opens Paste Selected Settings and a pending AI mask paste includes a selected photo,
+`ui.dialog.confirm` refuses to proceed by default. Cancel and wait to preserve the pending work.
+To accept the risk of losing the entire pending batch, including changes to other photos, select
+`check:pasteAllowDiscard` with `ui.clickWidget` before confirming. Undo cannot restore a discarded batch.
+If the selection, destination media, clipboard, remote worker or overlapping tasks change, start the paste again.
+
 ### Lab histogram
 
 Right-click the Edit panel histogram or focus it and press Shift+F10 to switch

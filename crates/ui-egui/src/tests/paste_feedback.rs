@@ -209,6 +209,34 @@ fn remote_manual_paste_requires_opt_in_even_after_copy_all() {
 }
 
 #[test]
+fn remote_paste_retry_refuses_a_relinked_destination() {
+    if !in_remote_test("tests::paste_feedback::remote_paste_retry_refuses_a_relinked_destination") {
+        return;
+    }
+    let files = super::fixtures::SyntheticLibrary::with_photos("paste-relink", 2);
+    let (s, targets) = Fixture::with_ai_source();
+    let mut s = s.with_fs();
+    s.segmenter.background = true;
+    s.execute("develop.copy", &json!({"groups": "all"})).unwrap();
+    let imported = s.execute("library.import", &json!({"paths": [files.paths()[0]]})).unwrap();
+    let id = PhotoId(imported["imported"][0].as_u64().unwrap());
+    s.execute("library.select", &json!({"ids": [targets[0], id], "active": targets[0]})).unwrap();
+    let mut app = LightcraftApp::new(s, Services::default());
+    let selected = app.session.selected();
+    let err = app.run_typed("develop.paste", json!({})).unwrap_err();
+    assert_eq!(err.kind, lightcraft_engine::ErrorKind::RemoteAiPaste);
+    let mut dialog = app.ui.dialog.take().unwrap();
+    let Dialog::PasteSettings { groups, .. } = &mut dialog else { panic!("missing retry") };
+    groups.push("masks".into());
+    app.session.execute("photo.relink", &json!({"id": id, "path": files.paths()[1]})).unwrap();
+    assert_eq!(app.session.selected(), selected);
+    let commits = app.session.commits();
+    assert!(crate::dialogs::confirm_dialog(&mut app, &dialog).is_err());
+    assert!(app.session.activity.list().is_empty());
+    assert_eq!(app.session.commits(), commits);
+}
+
+#[test]
 fn remote_full_checklist_paste_is_independent_of_group_order() {
     if !in_remote_test("tests::paste_feedback::remote_full_checklist_paste_is_independent_of_group_order") {
         return;
@@ -284,6 +312,12 @@ fn quick_copy_with_pending_paste() -> (Fixture, tempfile::TempDir, u64) {
     (f, dir, first["task"].as_u64().unwrap())
 }
 
+fn acknowledge_batch_risk(app: &mut LightcraftApp) {
+    let Some(Dialog::PasteSettings { retry: Some(retry), .. }) = &mut app.ui.dialog else { panic!("missing retry") };
+    assert_eq!(retry.allow_discard, Some(false));
+    retry.allow_discard = Some(true);
+}
+
 #[test]
 fn overlapping_ai_paste_offers_a_confirmed_retry_without_masking() {
     if !lightcraft_engine::segment::Segmenter::AVAILABLE {
@@ -299,7 +333,13 @@ fn overlapping_ai_paste_offers_a_confirmed_retry_without_masking() {
     let refusal = app.run_typed("develop.paste", json!({})).unwrap_err();
     assert_eq!(refusal.kind, lightcraft_engine::ErrorKind::AiPasteOverlap);
     assert_eq!(app.session.commits(), f.commits);
-    assert!(matches!(&app.ui.dialog, Some(Dialog::PasteSettings { groups, retry: Some(r) }) if groups == &["light"] && r.overlap));
+    // A generic confirmation over the control channel must not risk the pending batch.
+    let (req, _) = crate::ControlRequest::new("ui.dialog.confirm", json!({}));
+    let crate::control::Outcome::Done(reply) = crate::control::handle(app, &egui::Context::default(), &req) else { panic!("missing reply") };
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert_eq!(app.session.commits(), f.commits);
+    assert!(matches!(&app.ui.dialog, Some(Dialog::PasteSettings { groups, .. }) if groups == &["light"]));
+    acknowledge_batch_risk(app);
     let dialog = app.ui.dialog.take().unwrap();
     crate::dialogs::confirm_dialog(app, &dialog).unwrap();
     assert_eq!(app.session.commits(), f.commits + 1);
@@ -320,6 +360,7 @@ fn paste_retry_refuses_a_replacement_ai_batch_on_the_same_photo() {
     let (mut f, _dir, first) = quick_copy_with_pending_paste();
     let app = &mut f.h.app;
     assert!(app.run("develop.paste", json!({})).is_err());
+    acknowledge_batch_risk(app);
     let other = app.session.visible_cloned()[3];
     let before = app.session.develop_of(other).unwrap();
     app.session.activity.cancel(first).unwrap();
@@ -345,6 +386,7 @@ fn paste_retry_ignores_ai_work_queued_for_unrelated_photos() {
     let (mut f, _dir, _) = quick_copy_with_pending_paste();
     let app = &mut f.h.app;
     assert!(app.run("develop.paste", json!({})).is_err());
+    acknowledge_batch_risk(app);
     let other = app.session.visible_cloned()[3];
     let unrelated = app.session.execute("develop.pastePrevious", &json!({"ids": [other], "groups": ["masks"]})).unwrap();
     assert_eq!(unrelated["queued"], true);

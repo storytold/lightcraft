@@ -10,7 +10,8 @@ pub fn default_preset_groups() -> Vec<String> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PasteRetry {
     key: u64,
-    pub(crate) overlap: bool,
+    /// Only present when this paste could invalidate a pending batch.
+    pub(crate) allow_discard: Option<bool>,
 }
 
 /// A number no other smart album dialog has had in this run ([`Dialog::SmartRules`]'s `instance`).
@@ -36,14 +37,22 @@ impl Dialog {
     // a retry, without copying potentially large mask data into the dialog.
     fn paste_inputs(s: &lightcraft_engine::Session) -> PasteRetry {
         let targets = s.selected();
+        // A relink can retain the catalog ID, and an unprobed file can retain its old hash.
+        // Use the catalog's source and content facts without reading files on the UI thread.
+        let destinations: Vec<_> =
+            targets.iter().filter_map(|&id| s.catalog.photo(id)).map(|p| (p.id, &p.source, &p.content_hash, p.file_size, p.deleted)).collect();
         // The confirmation only covers the batches at risk when the dialog opened.
         let overlaps: Vec<_> = s.overlapping_ai_pastes(&targets).collect();
-        let key = crate::key_of((s.library_generation(), targets, &s.clipboard, &s.copy_groups, &overlaps, s.segmenter.remote_endpoint()));
-        PasteRetry { key, overlap: !overlaps.is_empty() }
+        let key = crate::key_of((s.library_generation(), destinations, &s.clipboard, &s.copy_groups, &overlaps, s.segmenter.remote_endpoint()));
+        PasteRetry { key, allow_discard: (!overlaps.is_empty()).then_some(false) }
     }
 
     pub(crate) fn stale_paste_retry(&self, session: &lightcraft_engine::Session) -> bool {
-        matches!(self, Self::PasteSettings { retry: Some(original), .. } if *original != Self::paste_inputs(session))
+        matches!(self, Self::PasteSettings { retry: Some(original), .. } if original.key != Self::paste_inputs(session).key)
+    }
+
+    pub(crate) fn needs_paste_acknowledgment(&self) -> bool {
+        matches!(self, Self::PasteSettings { retry: Some(r), .. } if r.allow_discard == Some(false))
     }
 
     pub(crate) fn waits_for_path_copy(&self) -> bool {

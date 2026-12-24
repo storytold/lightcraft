@@ -1107,7 +1107,7 @@ fn can_confirm(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> bool {
     );
     let bad_rules = matches!(dlg, Dialog::SmartRules { id, rules, .. }
         if no_match_album(app, *id).is_none() && !rules.check_for(&app.session.catalog, id.map(lightcraft_catalog::AlbumId)).is_empty());
-    !dlg.waits_for_path_copy() && !rename_blocked && (informational || (!waiting && !bad_rules))
+    !dlg.waits_for_path_copy() && !dlg.needs_paste_acknowledgment() && !rename_blocked && (informational || (!waiting && !bad_rules))
 }
 
 /// Say where a folder made on disk is: the new folder holds no photos yet, so the Folders list may not show it.
@@ -2119,10 +2119,11 @@ fn paste_settings_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, d
             "With Masking selected, Object and Describe masks may send rendered destination photos, descriptions and click positions to the configured remote SAM 3 worker. Leave Masking off to keep these inputs local.",
         )).selectable(false));
     }
-    if retry.as_ref().is_some_and(|r| r.overlap) {
+    if let Some(allow_discard) = retry.as_mut().and_then(|r| r.allow_discard.as_mut()) {
         ui.add(egui::Label::new(crate::i18n::tr(
-            "Pasting without Masking now can discard the entire pending AI mask paste, including changes to other photos. To keep it, cancel this dialog and wait for it to finish.",
+            "Pasting now may discard pending AI mask pastes, including changes to other photos. Undo cannot recover discarded work. To keep it, cancel and wait for the pending pastes to finish.",
         )).selectable(false));
+        dialog_check(ui, "check:pasteAllowDiscard", "Allow pending AI mask pastes to be discarded", allow_discard);
     }
     let n = app.session.selected().len();
     // (not selectable: a selectable label senses clicks, and the framework's measuring run lays it out once more at

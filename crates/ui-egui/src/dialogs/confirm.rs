@@ -266,10 +266,13 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
         Dialog::PasteSettings { groups, .. } => {
             if dlg.stale_paste_retry(&app.session) {
                 let message = crate::i18n::tr(
-                    "The selected photos, copied settings or pending AI mask pastes changed. Nothing was pasted. Start the paste again.",
+                    "The selected photos, their source files, copied settings or pending AI mask pastes changed. Nothing was pasted. Start the paste again.",
                 );
                 app.toast_error_now(message);
                 return Err(message.to_string());
+            }
+            if dlg.needs_paste_acknowledgment() {
+                return Err(crate::i18n::tr("Allow pending AI mask pastes to be discarded, or cancel and wait for them to finish.").to_string());
             }
             app.run("develop.paste", json!({"groups": groups}))
         }

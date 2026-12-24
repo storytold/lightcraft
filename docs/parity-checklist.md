@@ -832,6 +832,7 @@ GPU equivalence covers V18, V26 and V28 in SDR and HDR.
 | Date | Change | Summary |
 |---|---|---|
 | 2026-10-27 | minor | LR-BEHAV-BG-TASKS: on macOS a running job the person started (export, import, preview build, merge, Synchronize Folder…) keeps the Mac from idle sleep and the app out of App Nap until the last one ends or is cancelled; status unchanged (✅) |
+| 2026-12-24 12:01:43 +01:00 | patch | LR-SYNC-COPY. A paste retry checks destination media and requires explicit permission to risk discarding pending mask pastes. Status and counts unchanged. |
 | 2026-12-24 10:58:34 +01:00 | patch | LR-SYNC-COPY. Both paste dialogs require selecting Masking when a remote SAM 3 worker is configured. Status and counts unchanged. |
 | 2026-12-23 10:06:54 +01:00 | patch | LR-SYNC-COPY. After a refused full paste, review the saved settings without Masking before applying them. Status and counts unchanged. |
 | 2026-12-22 13:07:08 +01:00 | minor | LR-SYNC-COPY, MENU-EDIT-COPYPASTE. Quick copy includes all edit groups and keeps the checklist selection for the next selective copy. Status and counts unchanged. |
