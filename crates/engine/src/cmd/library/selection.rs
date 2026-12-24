@@ -233,6 +233,8 @@ fn advance_if(s: &mut Session, p: &Value) {
 }
 
 pub(super) fn step(s: &mut Session, d: isize) -> Result<Value> {
+    // Commit an open interaction first: its edit can change the view, and the step reads the view the user sees.
+    s.end_interaction()?;
     let (generation, vis) = s.visible_shared();
     if vis.is_empty() {
         return ok();
@@ -242,7 +244,6 @@ pub(super) fn step(s: &mut Session, d: isize) -> Result<Value> {
         Some(i) => (i as isize + d).clamp(0, vis.len() as isize - 1) as usize,
         None => 0,
     };
-    s.end_interaction()?;
     let id = vis[next];
     // The next lookup already has the destination, even when a row step goes far.
     s.visible_position = Some((generation, id, next));

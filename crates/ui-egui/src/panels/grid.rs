@@ -667,10 +667,13 @@ pub struct GridLayout {
 /// centre is nearest horizontally (justified rows don't line up in columns). None in the first /
 /// last row or for an index outside the layout.
 pub fn vertical_neighbor(lay: &GridLayout, i: usize, down: bool) -> Option<usize> {
+    // Rows of groups in list order are sorted by index, so a binary search finds the row; a layout whose
+    // groups run in another order than their indices falls back to a scan.
     let row = lay.rows.partition_point(|r| r.end <= i);
-    if i < lay.rows.get(row)?.start {
-        return None;
-    }
+    let row = match lay.rows.get(row) {
+        Some(r) if (r.start..r.end).contains(&i) => row,
+        _ => lay.rows.iter().position(|r| (r.start..r.end).contains(&i))?,
+    };
     let next = if down { row.checked_add(1)? } else { row.checked_sub(1)? };
     let target = lay.rows.get(next)?;
     let x = lay.cells.get(i)?.center().x;
