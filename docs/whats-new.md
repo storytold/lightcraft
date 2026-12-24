@@ -2,6 +2,12 @@
 
 ## 0.24.0 (2026-12-24)
 
+### Album dialogs keep to the library they were opened in
+- Rename Album left open while another library opened (from the menu bar, or by an agent) renamed the album with the
+  same number in that library, and a new smart album was made there with rules that could name that library's albums.
+  Both now change nothing and say why, and a new album, folder or smart album from the filter asked for inside a folder
+  closes with the library it was asked in.
+
 ### A preset's preview on the next photo
 - Resting the pointer on a preset or profile now previews it on every photo. After a preview on one photo, the same
   preset on another photo with the same settings and size (the next shot of a series, a virtual copy) showed no
