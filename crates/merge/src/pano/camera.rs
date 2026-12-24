@@ -282,8 +282,8 @@ pub fn focals_from_homography(h: &Homography) -> (Option<f64>, Option<f64>) {
     let m = h.0;
     let (h00, h01, h02, h10, h11, h12, h20, h21) = (m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7]);
     let pick = |n1: f64, d1: f64, n2: f64, d2: f64| -> Option<f64> {
-        let a = (d1.abs() > 1e-12).then(|| n1 / d1).filter(|v| *v > 0.0);
-        let b = (d2.abs() > 1e-12).then(|| n2 / d2).filter(|v| *v > 0.0);
+        let a = (d1.abs() > 1e-12).then_some(n1 / d1).filter(|v| *v > 0.0);
+        let b = (d2.abs() > 1e-12).then_some(n2 / d2).filter(|v| *v > 0.0);
         let v = match (a, b) {
             (Some(a), Some(b)) => {
                 if d1.abs() > d2.abs() {

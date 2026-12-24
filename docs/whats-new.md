@@ -2,6 +2,16 @@
 
 ## 0.24.0 (2026-12-24)
 
+### A preset's preview on the next photo
+- Resting the pointer on a preset or profile now previews it on every photo. After a preview on one photo, the same
+  preset on another photo with the same settings and size (the next shot of a series, a virtual copy) showed no
+  preview until another preset was hovered.
+
+### Panels scroll again when their column is collapsed to icons
+- Opening Tools, Presets or Library from the icon of a collapsed column now scrolls as it does when the column is
+  expanded. Before, the mouse wheel did nothing there, and dragging the scroll bar could leave the panel blank
+  (issue #6028, #5720).
+
 ### Import → Move no longer leaves a pair's shared sidecar behind
 - Moving a raw and its JPEG (or any two photos of one name) that share an `IMG_1.xmp` sidecar now removes the
   sidecar from the source once both photos have moved. Before, it could stay behind on the card, reported as kept
@@ -51,6 +61,11 @@
 - Importing a slideshow template with a long name (about 60 characters or more), when a template of that name is
   already there, now adds it as a copy ending in " (2)", " (3)"… like any other. Before, the import was refused
   with "too many templates named …". The copy's name is shortened to at most 64 characters, number included.
+
+### Export as DNG no longer drops the infrared look
+- Exporting the raw data of a photo with **Infrared camera look** on as a DNG wrote the camera's ordinary colours and
+  reported success. The export now says that a DNG can't hold the look, as **Convert to DNG** does. Exporting the
+  rendered photo, as a DNG or in another format, keeps it.
 
 ### Export Slideshow's running time rolls over to the next minute
 - The Export Slideshow dialog could show a running time of "0:60", for example for 17 photos at 3.5 seconds each.
@@ -112,7 +127,8 @@
 ### Move the Vectorscope and Waveform where you want them
 - Each scope's settings menu can move it to its own column, below the photo view or into a floating window, and back
   under the histogram. A scope in its own panel grows with the panel and stays up with any tool open. Its place is
-  remembered. For agents and scripts, the new `view.scopePlace` command does the same.
+  remembered. You can also drag a scope's tab out from under the histogram to where you want it, and drag its panel
+  back onto the histogram. For agents and scripts, the new `view.scopePlace` command does the same.
   If you save settings in an older version, the scopes return to the histogram when you upgrade again.
 
 ### Albums above folders
@@ -159,6 +175,17 @@
 - Right-click a mask in the Masks panel and choose **Delete All Masks** (right under Delete Mask) to remove every mask
   of the photo at once, for example after trying several AI masks. It is one undo step, so Undo brings all of them
   back (issue #2466).
+
+### Reduce motion stops the scroll bounce
+- With **Settings ▸ Interface ▸ Reduce motion** on, a trackpad or touch scroll that reaches the edge of a list or
+  panel now stops there instead of pulling past it and springing back (issue #5737). Only trackpad and touch scrolls
+  ever bounced; mouse wheels and scroll bars are not affected. A trackpad scroll that reaches the end of a list inside
+  a scrolling panel now carries on into the panel, as a mouse wheel does. With Reduce motion off, scrolling bounces
+  as before.
+
+### People: longer lists
+- Unnamed faces lists up to 3,000 faces, where it stopped at 600, and **More** on a person's page lists up to 1,000
+  look-alikes, where it stopped at 120.
 
 ### Move Files to Trash from automation
 - `photo.trashFiles` removes the selected photos or the photos named in `ids` from the library and moves
@@ -249,6 +276,35 @@
   selected colours against grey. The preview and histogram leave out that band's edits until you release Alt.
   The preview estimates the range from the rendered photo, so strong colour edits or desaturation can change
   which colours appear highlighted. B&W mix sliders have no range preview (issue #3397).
+
+### Agents: the export tool applies its JPEG XL options
+- The MCP `export` tool lists `jxlLossless`, `jxlEffort` and `jxlProgressive`, and ignored all three: asking for a
+  lossless JPEG XL wrote a lossy one at the default effort and reported success. They now reach the export, as they
+  already did through `command_run app.export`.
+
+### Locate Missing File… relinks the photo you chose it on
+- Right-clicking a missing photo in a selection and choosing Locate Missing File… now relinks that photo. Before,
+  the chosen file went to the active photo of the selection, which could be one that wasn't missing. It also stays
+  with that photo when another one is clicked while the file dialog is open, and does nothing, with a message, when
+  another library was opened in the meantime. Agents: `photo.locate {"id": 12}` names the photo; without `id` it is
+  the active one.
+
+### Copy Before's Settings to After keeps the crop and rotation
+- View ▸ Before/After ▸ **Copy Before's Settings to After** and **Swap Before and After Settings** now give the photo
+  what the Before side shows: the Before adjustments in the photo's current crop and rotation. Before, they also
+  put back the crop and rotation the Before settings were saved with, so a photo cropped or turned since then lost
+  its framing (for the default Before, the import state, it went back to uncropped and unrotated).
+
+### Less work for the filter bar while faces are found
+- The filter bar's camera, lens, keyword and film lists were made again from the whole library after any change to a
+  photo's metadata, such as each photo the background face scan found faces in, or a new title. They are now made
+  again only when a camera, lens, film note or keyword changed, or a photo came or went (part of issue #5537).
+
+### Slider drags with Lens Blur on do less work
+- Dragging Exposure no longer renders the blur again at every step, unless a mask sets the focus or has a blur of its
+  own (it may select by brightness). With the focus on the photo's subject, sliders that come after the blur, such as
+  Contrast, also no longer estimate the subject from the whole photo at every step. The picture is the same
+  (issue #5346).
 
 ### A clearer selection in the filmstrip
 - A selected thumbnail in the filmstrip now has a ring set a little apart from the picture, in place of the grey

@@ -43,7 +43,7 @@ pub(crate) fn file_local_look(format: RawFormat) -> bool {
 /// accepted renders as without them; when used they are written into `raw.color`. A photo whose JPEG is black and
 /// white (a monochrome picture style) has no colour to fit, but still gives its tone curve: with the camera profile's
 /// colour in [`fit_preview`], else on top of the spectral matrices or the fallback ([`monochrome_look`]). Returns the
-/// as-shot white, the camera transform at it and the fitted look.
+/// as-shot white, the camera transform including any accepted JPEG matrix, and the fitted look.
 /// `lens` is the file's own lens-correction warp ([`lens_geometry`], read before the caller removes it from
 /// `OpcodeList3`): the camera applied it to its JPEG, so the sensor proxy is warped the same way before pairing.
 /// `embedded` is the file's embedded lens correction: its vignetting is applied to the sensor proxy of every fit, as
@@ -196,7 +196,9 @@ pub(super) fn starting_colour_at(
     let fitted_at = if keep_baseline { t } else { CameraTransform { baseline_exposure: 0.0, ..t } };
     let (look, black_and_white) = fit(raw, &fitted_at);
     if let Some(look) = look {
-        return (xy, fitted_at, Some(smoothed_look(look)));
+        let t = CameraTransform { matrix: look.matrix.mul(&fitted_at.matrix), ..fitted_at };
+        let look = CameraLook { matrix: Mat3::IDENTITY, ..look };
+        return (xy, t, Some(smoothed_look(look)));
     }
     let (xy, t) = match raw.metadata.model.as_deref().and_then(|model| lightcraft_raw::spectral::find(raw.metadata.make.as_deref(), model)) {
         Some(camera) => {
@@ -411,7 +413,7 @@ pub(crate) fn with_starting_colour(raw: &mut RawImage, bytes: &[u8]) {
 /// `forward` is used only with the as-shot neutral, so the render at As Shot doesn't depend on them.
 /// `None` when the white balance or the matrix can't give tags.
 pub(crate) fn dng_colour(tags: &ColorData, declared: &crate::files::DngWhite, t: &CameraTransform, look: Option<&CameraLook>) -> Option<ColorData> {
-    let m = look.map_or(t.matrix, |l| l.matrix.mul(&t.matrix));
+    let m = look.filter(|l| l.matrix != Mat3::IDENTITY).map_or(t.matrix, |l| l.matrix.mul(&t.matrix));
     // the DNG model renders the camera's white at unit brightness: what a look does to white's brightness goes
     // into the baseline exposure
     let white = m.apply([1.0; 3]);

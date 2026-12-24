@@ -627,8 +627,6 @@ pub struct Plan<'a> {
     pub keep: Option<PixelWindow>,
     /// The source's segmentation mattes ([`SourceInfo::mattes`]).
     pub mattes: Option<Arc<masks::Mattes>>,
-    /// The whole photo's subject estimate a lens blur focuses on ([`lens_blur::subject_estimate`]).
-    pub lens_subject: Option<Arc<lens_blur::SubjectEstimate>>,
     /// The whole frame and its output size (a windowed render's [`Self::frame`] is part of it).
     pub full: (geometry::Frame, usize, usize),
     /// Tone sliders as Lightroom applies them on Apple ProRAW ([`proraw::active`]).
@@ -757,7 +755,6 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
         // the process picks the colour filter (Update to Current Process, undo)
         local::joint_colour_nr(s),
     ));
-    let lens_subject = lens_blur::subject_estimate(src, s, info.mattes.as_deref()).map(Arc::new);
     let noise_key = hash_of((pre_nr_key, [d.nr_luminance, d.nr_detail, d.nr_contrast].map(f64::to_bits), detail_scale.to_bits()));
     let black_key = hash_of((pre_nr_key, detail_scale.to_bits()));
     Plan {
@@ -781,7 +778,6 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
         hs_range,
         keep,
         mattes: info.mattes.clone(),
-        lens_subject,
         full,
         lr_tone,
         frame_context,
@@ -823,7 +819,6 @@ pub fn colour_noise(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<nrc
                     hs_range: None,
                     keep: None,
                     mattes: None,
-                    lens_subject: None,
                     full: p.full.clone(),
                     frame_context: None,
                     ..*p
@@ -874,7 +869,6 @@ pub fn black_noise(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<f32>
                 fixed_air: None,
                 keep: None,
                 mattes: None,
-                lens_subject: None,
                 full: p.full.clone(),
                 frame_context: None,
                 ..*p
@@ -1066,7 +1060,9 @@ fn prepare_cpu(
             if plan.signed_nr {
                 local::clamp_after_nr(&mut img);
             }
-            lens_blur::apply_with(&mut img, s, frame, px_per_long, plan.mattes.as_deref(), plan.lens_subject.as_deref());
+            // (made only here: a render that finds this stage cached, as in an exposure drag, doesn't read it)
+            let subject = lens_blur::subject_estimate(src_img, s, plan.mattes.as_deref());
+            lens_blur::apply_with(&mut img, s, frame, px_per_long, plan.mattes.as_deref(), subject.as_ref());
             Arc::new(img)
         }
     };

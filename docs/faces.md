@@ -335,7 +335,8 @@ on there and then). The loupe's name box offers the same ("Set up name suggestio
 does a person's page.
 
 **People** shows a card for each named person (their face, with the number of photos they are in on the picture) and, below
-a line, the **Unnamed faces**: every face nobody has named, as cropped pictures. With recognition running, faces that look
+a line, the **Unnamed faces**: every face nobody has named, as cropped pictures (the first 3,000; the count at the right
+says "3000 of N" when there are more). With recognition running, faces that look
 alike are next to each other (put in order by looking at every pair, for up to the first 1,500 embedded faces), and a face
 the named ones recognise carries the name they suggest along its bottom edge; click that name to accept it for that face.
 To name a group: click faces to select them (Shift-click selects a range, **Select all** takes every one listed), type a
@@ -372,7 +373,7 @@ by its own box.
 ### A person's page
 
 In **People**, a click on a person opens their page: **only cropped faces**, never whole photos. First the faces named
-with their name (a click opens that photo), then **More**: the unnamed faces that look like them, most alike first. Click one
+with their name (a click opens that photo), then **More**: the unnamed faces that look like them, most alike first, up to 1,000. Click one
 to confirm it (that names the face, as one undo step, and it moves up into their faces), or × to hide it for this session.
 The `↑` control at the top left of a suggested face confirms that face and every currently shown, non-hidden suggestion
 with an equal or higher similarity score. Its tooltip names the person and shows the number of faces before you act.
