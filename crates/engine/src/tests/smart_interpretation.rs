@@ -585,7 +585,7 @@ fn discard_leaves_a_legacy_sensor_for_offline_undo() {
 #[test]
 fn discard_removes_a_cut_off_pre_facts_proxy_instead_of_keeping_it_for_undo() {
     for cut in [None, Some("header"), Some("jpeg")] {
-        let mut x = Lib::new(&format!("discard-cut-{cut:?}"), false);
+        let mut x = Lib::new(&format!("discard-cut-{}", cut.unwrap_or("none")), false);
         let path = old_path(&x.smart_dir(), &x.photo(), true);
         let mut bytes = write_pre_facts_proxy(&path, Some(2));
         if let Some(cut) = cut {
