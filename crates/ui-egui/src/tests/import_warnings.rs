@@ -64,6 +64,12 @@ fn close_has_focus(h: &Headless) -> bool {
     craft::ui::runtime::focus::focused_rec(&h.view.ctx).is_some_and(|r| r.stop.id == crate::panels::toast_close_id())
 }
 
+/// The warning toast's surface has the focus: it is a focus stop only while it carries a report it
+/// can open (#4429).
+fn surface_has_focus(h: &Headless) -> bool {
+    craft::ui::runtime::focus::focused_rec(&h.view.ctx).is_some_and(|r| r.stop.id == crate::panels::toast_surface_id())
+}
+
 /// A folder of distinct PNGs; photo `i` gets its own sidecar with the `crs:` attributes
 /// `attrs[i]`, a `{i}` placeholder in each keeping the packets' bytes different (one packet
 /// content per import is read, not two), plus the adjustment `crs:Exposure2012`.
@@ -499,4 +505,68 @@ fn the_report_lists_every_field_the_cap_holds_back() {
     let painted = h.painted_text().join("\n");
     assert!(painted.contains("G09") && painted.contains("G10"), "every field is listed: {painted}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The surface of a warning toast is the report's own action - by keyboard (#4429 review): it is
+/// a focus stop of its own while it carries warnings, and Enter on it opens the report.
+#[test]
+fn the_warning_toasts_surface_opens_its_report_by_key() {
+    let mut h = detail();
+    let warnings = vec![lightcraft_engine::import::ImportWarning {
+        path: "img0.png".into(),
+        code: lightcraft_engine::import::ImportWarningCode::UnmappedXmp,
+        profile: None,
+        mode: None,
+        fields: vec!["AutoToneDigest".into()],
+    }];
+    let ctx = h.view.ctx.clone();
+    // held long enough that the Tab walk cannot outlast it (#4429)
+    h.app.toast_with_details(&ctx, "Import warnings (1): img0.png", HELD_SECONDS, warnings);
+    h.step();
+    h.step();
+
+    for _ in 0..MAX_TABS {
+        if surface_has_focus(&h) {
+            break;
+        }
+        key(&mut h, "tab");
+    }
+    assert!(surface_has_focus(&h), "Tab reaches the warning toast's surface");
+    key(&mut h, "enter");
+    assert!(matches!(h.app.ui.dialog, Some(Dialog::ImportWarnings { .. })), "Enter on the surface opens the report");
+    // the report's own toast goes with its close: the cleanup every close path shares (#4429)
+    let r = h.request("ui.dialog.cancel", json!({}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert!(h.app.ui.dialog.is_none(), "the report closed");
+    assert_eq!(toast(&h), "", "closing the report clears its own toast");
+}
+
+/// Close is a direct dismissal even on a toast that carries warnings: Enter on the focused ✕
+/// dismisses it and never opens the report - the report's action is the surface's (#4429 review).
+#[test]
+fn enter_on_close_dismisses_a_warning_toast_and_never_opens_its_report() {
+    let mut h = detail();
+    let warnings = vec![lightcraft_engine::import::ImportWarning {
+        path: "img0.png".into(),
+        code: lightcraft_engine::import::ImportWarningCode::UnmappedXmp,
+        profile: None,
+        mode: None,
+        fields: vec!["AutoToneDigest".into()],
+    }];
+    let ctx = h.view.ctx.clone();
+    h.app.toast_with_details(&ctx, "Import warnings (1): img0.png", HELD_SECONDS, warnings);
+    h.step();
+    h.step();
+
+    for _ in 0..MAX_TABS {
+        if close_has_focus(&h) {
+            break;
+        }
+        key(&mut h, "tab");
+    }
+    assert!(close_has_focus(&h), "Tab reaches Close");
+    key(&mut h, "enter");
+    assert_eq!(toast(&h), "", "Enter on Close dismissed the warning toast");
+    assert!(h.app.ui.dialog.is_none(), "Close never opens the report");
 }

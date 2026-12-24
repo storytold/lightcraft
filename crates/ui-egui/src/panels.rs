@@ -187,23 +187,29 @@ pub fn toast(app: &mut LightcraftApp, ctx: &egui::Context) {
         toast_paint(&ctx.layer_painter(toast_layer()), &galley, rect, background, foreground);
     }
     toast_live_region(ctx, ends, text, rect);
-    if !under && toast_dismissed(ctx, rect) {
-        // A warning toast opens its full report: the dialog takes the details out of the toast - a
-        // move, not a copy, a large import's warnings are big - and the toast keeps its text; the
-        // report's close clears it (#3050). Any other press clears a toast that carries no details.
-        if app.ui.dialog.is_none()
-            && let Some(toast) = app.ui.toast.as_mut()
-            && let Some(warnings) = toast.3.take()
-        {
-            // the report remembers which toast it emptied, so closing clears that toast and no
-            // other that arrived while the report was open; its groups are built once (#4429)
-            let own = (toast.0.clone(), toast.1);
-            app.ui.dialog = Some(crate::state::Dialog::ImportWarnings {
-                groups: std::sync::Arc::new(crate::import::task::report_groups(&warnings)),
-                toast: Some(own),
-            });
-        } else if app.ui.toast.as_ref().is_some_and(|t| t.3.is_none()) {
-            app.ui.toast = None;
+    if !under && let Some(press) = toast_dismissed(ctx, rect, app.ui.toast.as_ref().is_some_and(|t| t.3.is_some())) {
+        match press {
+            // Close is a direct dismissal whether or not the toast carries warnings (#4429 review).
+            ToastPress::Close => app.ui.toast = None,
+            // The surface is the report's own action: the dialog takes the details out of the toast -
+            // a move, not a copy, a large import's warnings are big - and the toast keeps its text;
+            // the report's close clears it (#3050). A press on a plain toast clears it.
+            ToastPress::Surface => {
+                if app.ui.dialog.is_none()
+                    && let Some(toast) = app.ui.toast.as_mut()
+                    && let Some(warnings) = toast.3.take()
+                {
+                    // the report remembers which toast it emptied, so closing clears that toast and no
+                    // other that arrived while the report was open; its groups are built once (#4429)
+                    let own = (toast.0.clone(), toast.1);
+                    app.ui.dialog = Some(crate::state::Dialog::ImportWarnings {
+                        groups: std::sync::Arc::new(crate::import::task::report_groups(&warnings)),
+                        toast: Some(own),
+                    });
+                } else if app.ui.toast.as_ref().is_some_and(|t| t.3.is_none()) {
+                    app.ui.toast = None;
+                }
+            }
         }
         app.ui.kept_wb_toast = None;
         app.ui.metadata_failed_toast = None;
@@ -216,7 +222,7 @@ fn toast_layer() -> egui::LayerId {
     egui::LayerId::new(egui::Order::Foreground, toast_id())
 }
 
-fn toast_surface_id() -> egui::Id {
+pub(crate) fn toast_surface_id() -> egui::Id {
     egui::Id::unique("toast-surface")
 }
 
@@ -258,15 +264,24 @@ fn toast_live_region(ctx: &egui::Context, ends: [u64; 3], text: String, rect: Re
     });
 }
 
-/// The toast's input, on its own layer: whether this pass dismissed it. The surface senses clicks but
-/// is not focusable (`Sense::CLICK`), so it adds no Tab stop and no unnamed accessibility node, yet
-/// takes the press from everything on lower layers. The ✕ is a named focus stop.
-fn toast_dismissed(ctx: &egui::Context, rect: Rect) -> bool {
+/// What dismissed the toast this pass: its Close button (or its Enter/Space) or the surface.
+enum ToastPress {
+    Close,
+    Surface,
+}
+
+/// The toast's input, on its own layer: what dismissed it, if anything. The surface senses presses
+/// but adds no Tab stop of its own (`Sense::CLICK`) and no unnamed accessibility node, yet takes the
+/// press from everything on lower layers - except while it carries the warnings of a report it can
+/// open: then it is focusable (`Sense::click()`), so the report has a keyboard action that is not
+/// the Close button (#4429 review). The ✕ is a named focus stop either way.
+fn toast_dismissed(ctx: &egui::Context, rect: Rect, report_action: bool) -> Option<ToastPress> {
     if craft::ui::runtime::measure::active(ctx) {
-        return false;
+        return None;
     }
     let mut ui = egui::Ui::new(ctx.clone(), egui::Id::unique("toast-ui"), egui::UiBuilder::new().layer_id(toast_layer()).max_rect(rect));
-    let surface = ui.interact(rect, toast_surface_id(), egui::Sense::CLICK);
+    let sense = if report_action { egui::Sense::click() } else { egui::Sense::CLICK };
+    let surface = ui.interact(rect, toast_surface_id(), sense);
     crate::widgets::register_response("toast", rect, &surface);
     let close = Rect::from_center_size(
         pos2(rect.right() - TOAST_PAD_X / 2.0 - TOAST_CLOSE / 2.0, rect.top() + TOAST_MIN_HEIGHT / 2.0),
@@ -282,9 +297,32 @@ fn toast_dismissed(ctx: &egui::Context, rect: Rect) -> bool {
     crate::widgets::register_response("toast:close", close, &shown.response);
     // egui also moves focus with the arrows: a canvas handle's must not land on a toast that just appeared
     if crate::canvas_keys::has_focus(ctx) {
-        ctx.memory_mut(|m| m.ignore_focus(toast_close_id()));
+        ctx.memory_mut(|m| {
+            m.ignore_focus(toast_close_id());
+            if report_action {
+                m.ignore_focus(toast_surface_id());
+            }
+        });
     }
-    surface.is_pointer_button_down_on() || shown.clicked()
+    // Enter or Space on the focused surface is the report's own action, never the Close button's
+    // (#4429 review).
+    if report_action && surface.has_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space)) {
+        return Some(ToastPress::Surface);
+    }
+    // The ✕ sits inside the surface rectangle, and egui may deliver a press to either widget: Close
+    // is the direct dismissal wherever the press landed, and the keyboard activation of the focused
+    // ✕ dismisses the same way (#4429 review).
+    if shown.clicked() {
+        return Some(ToastPress::Close);
+    }
+    // a press on the surface opens the report when the toast carries warnings; a plain toast
+    // clears itself. Only the press frame acts: on the release frame `under` can still miss the
+    // dialog the press just opened, and a second act would clear the toast the report keeps (#4429).
+    if surface.is_pointer_button_down_on() {
+        let on_close = ctx.input(|i| i.pointer.latest_pos().is_some_and(|p| close.contains(p)));
+        return Some(if on_close { ToastPress::Close } else { ToastPress::Surface });
+    }
+    None
 }
 
 /// The toast's text wrapped and faded for this frame, and the rectangle it fills on `canvas`,
