@@ -65,7 +65,9 @@ fn measure<T>(
     let source = crate::bridge::to_craft_wb_source(info);
     let matrix = crate::colorops::scene_colour_matrix(&s);
     let wb = crate::local::wb_matrix_for(info, &s);
-    if matrix.is_none() && wb.is_none() {
+    // The shared B&W estimator applies Exposure twice, so a non-zero one is applied here instead.
+    let exposed_bw = kind == Measurement::Bw && s.light.exposure != 0.0;
+    if matrix.is_none() && wb.is_none() && !exposed_bw {
         return run(&crate::bridge::to_craft_rgb32f(src), &source, &settings);
     }
 
@@ -120,6 +122,42 @@ pub fn auto_wb(src: &Rgb32f, info: &SourceInfo) -> (f64, f64) {
 /// Current white balance `(temp, tint)` for `info` and `s`.
 pub fn current_wb(info: &SourceInfo, s: &DevelopSettings) -> (f64, f64) {
     craft_develop::auto::current_wb(&crate::bridge::to_craft_wb_source(info), &crate::bridge::to_craft_settings(s))
+}
+
+/// Smallest colour cast Auto Fix corrects: a white balance closer than this to the current one
+/// (in mireds, and in tint units) is left as it is, so a photo that is already neutral, or one
+/// fixed before, keeps its white balance.
+const CAST_MIRED: f64 = 8.0;
+const CAST_TINT: f64 = 4.0;
+
+/// Auto Fix: light and colour in one step. The colour cast is neutralised with [`auto_wb`] when it
+/// is clear enough (see [`CAST_MIRED`]), then the tone of Auto Settings ([`auto_tone`]) is worked
+/// out under that white balance. Applying it again changes nothing: the white balance it chose is
+/// within the threshold of itself, and the tone depends only on the pixels and the white balance.
+pub fn auto_fix(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> DevelopSettings {
+    let mut d = s.clone();
+    // a negative is measured as the positive it converts to, as Auto Settings does
+    let src = &*crate::negative::positive(src, s);
+    let (temp, tint) = auto_wb(src, info);
+    let (now_temp, now_tint) = current_wb(info, s);
+    let mired = |t: f64| 1.0e6 / t.max(1.0);
+    let cast = (mired(temp) - mired(now_temp)).abs() >= CAST_MIRED || (tint - now_tint).abs() >= CAST_TINT;
+    if cast && temp.is_finite() && tint.is_finite() {
+        crate::local::normalize_wb(&mut d, info);
+        d.wb.mode = lightcraft_develop::WbMode::Auto;
+        d.wb.temp = temp.clamp(2000.0, 50000.0);
+        d.wb.tint = tint.clamp(-150.0, 150.0);
+    }
+    let a = auto_tone(src, info, &d);
+    d.light.exposure = a.exposure;
+    d.light.contrast = a.contrast;
+    d.light.highlights = a.highlights;
+    d.light.shadows = a.shadows;
+    d.light.whites = a.whites;
+    d.light.blacks = a.blacks;
+    d.color.vibrance = a.vibrance;
+    d.color.saturation = a.saturation;
+    d
 }
 
 #[cfg(test)]
@@ -274,6 +312,17 @@ mod tests {
     }
 
     #[test]
+    fn bw_applies_exposure_once_without_a_colour_mix() {
+        let info = raw();
+        let src = Rgb32f::from_fn(32, 16, |x, _| if x < 16 { [0.05, 0.015, 0.006] } else { [0.006, 0.012, 0.045] });
+        let mut s = DevelopSettings::default();
+        s.light.exposure = 1.5;
+        let gain = 2f32.powf(1.5);
+        let exposed = src.map(|p| p.map(|v| v * gain));
+        assert_eq!(auto_bw_mix(&src, &info, &s), auto_bw_mix(&exposed, &info, &DevelopSettings::default()));
+    }
+
+    #[test]
     fn neutral_and_disabled_matrices_keep_the_shared_results_bit_for_bit() {
         let src = Rgb32f::from_fn(803, 31, |x, y| [x as f32 / 800.0, 0.01 * y as f32, 0.17]);
         let info = raw();
@@ -284,11 +333,15 @@ mod tests {
         let settings = crate::bridge::to_craft_settings(&s);
         let expected_mean = craft_develop::auto::scene_log_mean(&img, &source, &settings);
         let expected_tone = craft_develop::auto::auto_tone(&img, &source, &settings);
-        let expected_bw = craft_develop::auto::auto_bw_mix(&img, &source, &settings);
+        // B&W matches the shared estimator only at zero Exposure, which it would apply twice.
+        let flat = crate::bridge::to_craft_settings(&DevelopSettings::default());
+        let expected_bw = craft_develop::auto::auto_bw_mix(&img, &source, &flat);
         let check = |s: &DevelopSettings| {
             assert_eq!(scene_log_mean(&src, &info, s).map(f64::to_bits), expected_mean.map(f64::to_bits));
             assert_eq!(serde_json::to_vec(&auto_tone(&src, &info, s)).unwrap(), serde_json::to_vec(&expected_tone).unwrap());
-            assert_eq!(auto_bw_mix(&src, &info, s).map(f64::to_bits), expected_bw.map(f64::to_bits));
+            let mut unexposed = s.clone();
+            unexposed.light.exposure = 0.0;
+            assert_eq!(auto_bw_mix(&src, &info, &unexposed).map(f64::to_bits), expected_bw.map(f64::to_bits));
         };
         check(&s);
         s.channel_mixer.green.red = 50.0;

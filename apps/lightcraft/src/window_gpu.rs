@@ -58,12 +58,23 @@ impl Files {
         self.dir.as_ref().map(|d| d.join("window-renderer"))
     }
     fn read(p: Option<PathBuf>) -> Option<WindowRenderer> {
-        std::fs::read_to_string(p?).ok().as_deref().and_then(WindowRenderer::parse)
+        let p = p?;
+        match std::fs::read_to_string(&p) {
+            Ok(text) => WindowRenderer::parse(&text),
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    log::warn!("window: could not read {}: {e}", p.display());
+                }
+                None
+            }
+        }
     }
     fn write(p: Option<PathBuf>, r: WindowRenderer) {
         let Some(p) = p else { return };
-        if let Some(d) = p.parent() {
-            let _ = std::fs::create_dir_all(d);
+        if let Some(d) = p.parent()
+            && let Err(e) = std::fs::create_dir_all(d)
+        {
+            log::warn!("window: could not create {}: {e}", d.display());
         }
         // on disk before the driver is touched: a driver fault can take the machine down with it
         let written = std::fs::File::create(&p).and_then(|mut f| {
@@ -80,7 +91,15 @@ impl Files {
     pub fn take_failed(&self) -> Option<WindowRenderer> {
         let m = self.marker()?;
         // a marker that can't be written is still read (and `clear` deletes it if it can't be emptied)
-        let mut f = OpenOptions::new().read(true).write(true).open(&m).or_else(|_| File::open(&m)).ok()?;
+        let mut f = match OpenOptions::new().read(true).write(true).open(&m).or_else(|_| File::open(&m)) {
+            Ok(f) => f,
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    log::warn!("window: could not read {}: {e}", m.display());
+                }
+                return None;
+            }
+        };
         match f.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => return None,
@@ -89,7 +108,9 @@ impl Files {
         }
         // through the locked handle: on Windows a lock refuses reads through any other
         let mut text = String::new();
-        let _ = std::io::Read::read_to_string(&mut f, &mut text);
+        if let Err(e) = std::io::Read::read_to_string(&mut f, &mut text) {
+            log::warn!("window: could not read {}: {e}", m.display());
+        }
         if !text.is_empty() {
             Self::clear(&f, Some(m));
         }
@@ -100,8 +121,10 @@ impl Files {
     fn clear(f: &File, path: Option<PathBuf>) {
         if f.set_len(0).is_err()
             && let Some(p) = path
+            && let Err(e) = std::fs::remove_file(&p)
+            && e.kind() != std::io::ErrorKind::NotFound
         {
-            let _ = std::fs::remove_file(p);
+            log::warn!("window: could not remove {}: {e}", p.display());
         }
     }
     /// Before the window opens: record what is being started, holding the marker's lock until
@@ -110,8 +133,10 @@ impl Files {
         let Some(p) = self.marker() else { return };
         let mut held = self.held();
         if held.is_none() {
-            if let Some(d) = p.parent() {
-                let _ = std::fs::create_dir_all(d);
+            if let Some(d) = p.parent()
+                && let Err(e) = std::fs::create_dir_all(d)
+            {
+                log::warn!("window: could not create {}: {e}", d.display());
             }
             let f = match OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&p) {
                 Ok(f) => f,
@@ -135,12 +160,17 @@ impl Files {
     /// The window's renderer is up: empty the marker (it is never deleted, so every copy locks the
     /// same file; an empty one names no failed start) and (Windows) remember the renderer.
     pub fn started(&self, r: WindowRenderer) {
+        self.disarm();
+        if cfg!(windows) {
+            Self::write(self.remembered(), r);
+        }
+    }
+    /// Empty the marker this copy armed and unlock it, remembering no renderer: the next start
+    /// reads no failed one.
+    pub fn disarm(&self) {
         if let Some(f) = self.held().take() {
             Self::clear(&f, self.marker());
             let _ = f.unlock();
-        }
-        if cfg!(windows) {
-            Self::write(self.remembered(), r);
         }
     }
     /// Whether this copy armed the marker and the start has not come up.
@@ -270,18 +300,20 @@ fn pick_probed(
 
 /// Create a device on `backends` and build egui's pipeline on it; any wgpu error is returned.
 fn probe(backends: Backends, compose_window: bool) -> Result<WgpuSetupExisting, String> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+    let desc = wgpu::InstanceDescriptor {
         backends,
         flags: backend::instance_flags_from_env(wgpu::InstanceFlags::from_build_config().with_env()),
         backend_options: presentation_options(backends, compose_window),
         memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
         display: None,
-    });
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::from_env().unwrap_or(wgpu::PowerPreference::HighPerformance),
-        ..Default::default()
-    }))
-    .map_err(|e| format!("no adapter: {e}"))?;
+    };
+    let (instance, adapter) = backend::instance_and_adapter(desc, |instance| {
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::from_env().unwrap_or(wgpu::PowerPreference::HighPerformance),
+            ..Default::default()
+        }))
+        .map_err(|e| format!("no adapter: {e}"))
+    })?;
     // (not GL: the adapter's own limits, which the GPU renderer needs when it adopts this device)
     let base = if adapter.get_info().backend == wgpu::Backend::Gl { wgpu::Limits::downlevel_webgl2_defaults() } else { adapter.limits() };
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -299,7 +331,7 @@ fn probe(backends: Backends, compose_window: bool) -> Result<WgpuSetupExisting, 
 }
 
 /// wgpu's default handler for errors outside an error scope panics ("Handling wgpu errors as
-/// fatal by default"); this one logs.
+/// fatal by default"). Log them until the compute renderer adopts the device.
 pub fn install_error_handler(device: &wgpu::Device) {
     device.on_uncaptured_error(std::sync::Arc::new(|e| log::error!("window: wgpu error: {e}")));
 }
@@ -552,6 +584,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// A start that failed for no renderer's fault is not held against the renderer: the next
+    /// start reads no failed one, and nothing is remembered.
+    #[test]
+    fn a_disarmed_start_is_not_a_failed_one() {
+        let d = dir("disarm-marker");
+        let f = Files::new(Some(d.clone()));
+        f.arm(WindowRenderer::Glow);
+        f.disarm();
+        assert!(!f.armed());
+        assert_eq!(Files::new(Some(d.clone())).take_failed(), None);
+        assert_eq!(Files::read(f.remembered()), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// A second copy started on the same settings folder while the first is still starting finds
     /// the first's marker: that is a start in flight, not a failure. It leaves the marker (and
     /// the first's later clean start) alone, and writes none of its own.
@@ -648,11 +694,10 @@ mod tests {
     /// wgpu's default panic. Needs an adapter; skipped where there is none (CI without a GPU).
     #[test]
     fn pipeline_errors_are_captured_not_panics() {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: backend::window_backends(),
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+        let desc = wgpu::InstanceDescriptor { backends: backend::window_backends(), ..wgpu::InstanceDescriptor::new_without_display_handle() };
+        let Ok((_instance, adapter)) = backend::instance_and_adapter(desc, |instance| {
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).map_err(|e| e.to_string())
+        }) else {
             lightcraft_testkit::skip!(Gpu, "no GPU adapter");
             return;
         };

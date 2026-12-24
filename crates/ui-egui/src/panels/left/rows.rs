@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::{Hash as _, Hasher as _};
 use std::sync::{Arc, LazyLock};
@@ -53,6 +54,21 @@ pub(crate) fn disclosure_name(open: bool, name: &str) -> String {
 pub(crate) struct Said {
     open: bool,
     at: u64,
+    origin: egui::Id,
+}
+
+impl Said {
+    pub(super) fn is_open(self) -> bool {
+        self.open
+    }
+
+    pub(super) fn at(self) -> u64 {
+        self.at
+    }
+
+    pub(super) fn origin(self) -> egui::Id {
+        self.origin
+    }
 }
 
 /// The later of two sayings.
@@ -68,15 +84,23 @@ fn inside_key(key: egui::Id) -> egui::Id {
     key.with("inside")
 }
 
+/// Changes whenever a branch or a whole subtree is opened or closed.
+pub(super) fn tree_generation(ctx: &egui::Context) -> u64 {
+    ctx.data(|d| d.get_temp(egui::Id::unique("tree-said"))).unwrap_or_default()
+}
+
 /// Say `open` of the tree row `key` (and of the rows inside it, when `with_inside`) from now on.
-fn say(ui: &egui::Ui, key: egui::Id, open: bool, with_inside: bool) {
-    ui.data_mut(|d| {
+fn say_at(ctx: &egui::Context, key: egui::Id, open: bool, with_inside: bool) {
+    ctx.data_mut(|d| {
         let now = d.get_temp_mut_or_default::<u64>(egui::Id::unique("tree-said"));
         *now += 1;
-        let said = Said { open, at: *now };
+        let said = Said { open, at: *now, origin: key };
         d.insert_temp(key, said);
         if with_inside {
             d.insert_temp(inside_key(key), said);
+            if !open {
+                d.insert_temp(key.with("last-inside-close"), said);
+            }
         }
     });
 }
@@ -104,15 +128,25 @@ pub(super) fn tree_inside_at(ctx: &egui::Context, key: egui::Id, above: Option<S
     newest(ctx.data(|d| d.get_temp(inside_key(key))), above)
 }
 
+/// The newest recursive collapse, including one superseded by an expansion.
+pub(super) fn tree_inside_close_at(ctx: &egui::Context, key: egui::Id, above: Option<Said>) -> Option<Said> {
+    newest(ctx.data(|d| d.get_temp(key.with("last-inside-close"))), above)
+}
+
 /// Open or close the tree row `key` from now on.
 pub(super) fn set_tree_open(ui: &egui::Ui, key: egui::Id, open: bool) {
-    say(ui, key, open, false);
+    say_at(ui.ctx(), key, open, false);
 }
 
 /// Open or close the tree row `key` from now on, and with it every row inside it when `with_inside` (the All-click a
 /// disclosure triangle takes with Option (Alt) held): each row inside checks it as it is drawn ([`tree_inside`]).
 pub(super) fn set_tree_open_with(ui: &egui::Ui, key: egui::Id, open: bool, with_inside: bool) {
-    say(ui, key, open, with_inside);
+    say_at(ui.ctx(), key, open, with_inside);
+}
+
+/// The same tree state change invoked without a drawing `Ui` (e.g. from keyboard shortcuts or automation commands).
+pub(super) fn set_tree_open_at(ctx: &egui::Context, key: egui::Id, open: bool, with_inside: bool) {
+    say_at(ctx, key, open, with_inside);
 }
 
 /// The row (its widget id, lower-case) the sidebar is asked to scroll to this frame
@@ -599,15 +633,22 @@ impl Pinned {
 struct SideRows {
     rows: Vec<SideRow>,
     index: HashMap<String, usize>,
+    /// The keys of every row the caller passed, when a long list builds only the rows in view.
+    all_keys: Option<std::collections::HashSet<String>>,
     stamp: u64,
 }
 
 impl SideRows {
-    fn new(rows: Vec<SideRow>) -> Self {
+    fn new(rows: Vec<SideRow>, all_keys: Option<std::collections::HashSet<String>>) -> Self {
         let index = rows.iter().enumerate().map(|(at, row)| (row.key.clone(), at)).collect();
         let mut hasher = std::hash::DefaultHasher::new();
         rows.hash(&mut hasher);
-        SideRows { rows, index, stamp: hasher.finish() }
+        SideRows { rows, index, all_keys, stamp: hasher.finish() }
+    }
+
+    /// Whether the list has a row `key`, built in this frame or left out of the window.
+    fn has_row(&self, key: &str) -> bool {
+        self.all_keys.as_ref().map_or_else(|| self.index.contains_key(key), |all| all.contains(key))
     }
 }
 
@@ -753,6 +794,8 @@ pub(super) struct SideOut {
     pub events: Vec<SideEvent>,
     /// The list's own response, which a menu hangs from.
     pub response: Option<egui::Response>,
+    /// The focused lead row's key when this list holds keyboard focus.
+    pub focused_key: Option<String>,
 }
 
 impl SideOut {
@@ -766,6 +809,14 @@ impl SideOut {
 /// one and the request for a row's menu come from the list; the control-channel names of the rows
 /// and what they hold are listed from where the list put them.
 pub(super) fn side_list(ui: &mut egui::Ui, spec: SideSpec<'_>, rows: Vec<SideRow>) -> SideOut {
+    draw_list(ui, spec, Cow::Owned(rows))
+}
+
+pub(super) fn cached_list(ui: &mut egui::Ui, spec: SideSpec<'_>, rows: &[SideRow]) -> SideOut {
+    draw_list(ui, spec, Cow::Borrowed(rows))
+}
+
+fn draw_list(ui: &mut egui::Ui, spec: SideSpec<'_>, rows: Cow<'_, [SideRow]>) -> SideOut {
     if craft::ui::runtime::measure::active(ui.ctx()) && !ui.is_sizing_pass() {
         // A context-only measure supplies a supported non-publishing sizing UI,
         // rather than registering live collection input in the measured pass.
@@ -823,12 +874,20 @@ pub(super) fn rows_in_view(ui: &egui::Ui, total: usize, height: f32, reveal: Opt
 /// The rows a list builds: all of them, or (for a long list) the ones in view with a filler as tall
 /// as the rest standing in for the others. The rows left out keep their `source:` names for the
 /// control channel, at where they would be.
-fn built_rows(ui: &egui::Ui, rows: Vec<SideRow>, salt: &str, want: Option<&String>) -> (Vec<SideRow>, f32, f32) {
+fn built_rows(ui: &egui::Ui, rows: &[SideRow], salt: &str, want: Option<&String>) -> (Vec<SideRow>, f32, f32) {
     let total = rows.len();
     let height = row_height(ui, salt);
     let top = ui.cursor().top();
     let reveal = want.and_then(|want| rows.iter().position(|row| row.id.to_lowercase() == *want));
     let (built, above, below) = rows_in_view(ui, total, height, reveal);
+    let (built, above, below) = if built.is_empty() && total > 0 {
+        // Keep the same styled collection and its focus ID when every real row is clipped.
+        let lead = ui.data(|d| d.get_temp::<String>(egui::Id::unique(("left-list-lead", salt))));
+        let at = lead.and_then(|key| rows.iter().position(|row| row.key == key)).unwrap_or_else(|| built.start.min(total - 1));
+        (at..at + 1, at as f32 * height, (total - at - 1) as f32 * height)
+    } else {
+        (built, above, below)
+    };
     let shown: Vec<SideRow> = rows[built.clone()].to_vec();
     let (left, width) = (ui.cursor().left(), ui.available_width());
     for (at, row) in rows.iter().enumerate().filter(|(at, row)| !built.contains(at) && row.register) {
@@ -872,7 +931,7 @@ fn list_row(item: &SideRow, pinned: &Pinned, tree: bool, show_counts: bool) -> L
 
 /// The list, on the framework's tree rows, indenting a level by this frame's step (`TreeIndent`); a
 /// flat list has no levels and no scope of its own.
-fn side_list_in(ui: &mut egui::Ui, spec: SideSpec<'_>, rows: Vec<SideRow>) -> SideOut {
+fn side_list_in(ui: &mut egui::Ui, spec: SideSpec<'_>, rows: Cow<'_, [SideRow]>) -> SideOut {
     if spec.tree {
         let step = indent_step(ui.ctx());
         with_env(
@@ -887,13 +946,15 @@ fn side_list_in(ui: &mut egui::Ui, spec: SideSpec<'_>, rows: Vec<SideRow>) -> Si
     }
 }
 
-fn side_list_rows(ui: &mut egui::Ui, spec: SideSpec<'_>, rows: Vec<SideRow>) -> SideOut {
+fn side_list_rows(ui: &mut egui::Ui, spec: SideSpec<'_>, rows: Cow<'_, [SideRow]>) -> SideOut {
     if rows.is_empty() {
         return SideOut::default();
     }
     let SideSpec { salt, build_all, tree, .. } = spec;
     let want = scroll_target(ui);
-    let (mut rows, above, below) = if !build_all && rows.len() > WINDOW_FROM { built_rows(ui, rows, salt, want.as_ref()) } else { (rows, 0.0, 0.0) };
+    let windowed = !build_all && rows.len() > WINDOW_FROM;
+    let all_keys = windowed.then(|| rows.iter().map(|row| row.key.clone()).collect());
+    let (mut rows, above, below) = if windowed { built_rows(ui, &rows, salt, want.as_ref()) } else { (rows.into_owned(), 0.0, 0.0) };
     // Distinguish the selected source without a new paint or hit owner. Change its text
     // role before constructing SideRows so both the count pin and the real row agree.
     if let Some(selected) = spec.selected
@@ -904,7 +965,7 @@ fn side_list_rows(ui: &mut egui::Ui, spec: SideSpec<'_>, rows: Vec<SideRow>) -> 
     if tree && let Some(deepest) = rows.iter().map(SideRow::steps).max() {
         note_steps(ui, deepest);
     }
-    let source = SideRows::new(rows);
+    let source = SideRows::new(rows, all_keys);
     // Keep virtual rows outside the framework container. Including their spacers in its
     // measured height can pass the size guard even though the visible rows themselves fit.
     if above > 0.0 {
@@ -1004,7 +1065,11 @@ fn show_side_list(ui: &mut egui::Ui, spec: &SideSpec<'_>, source: &SideRows) -> 
     if album_drag {
         list = list.drag_payload(|drag: &ListDrag<String>| drag.grabbed.rsplit(':').next().and_then(|id| id.parse::<u64>().ok()).map(AlbumDrag));
     }
+    let mut drawn_lead: Option<String> = None;
     let out = list.show_items(ui, source, &mut |key, icx| {
+        if icx.row.lead {
+            drawn_lead = Some(key.clone());
+        }
         let item = &source.rows[source.index[key]];
         if item.fill.is_some() {
             return ListRow::spacer();
@@ -1047,7 +1112,73 @@ fn show_side_list(ui: &mut egui::Ui, spec: &SideSpec<'_>, source: &SideRows) -> 
             }
         }
     }
-    SideOut { shown, events, response: Some(out.response.clone()) }
+    let lead_id = egui::Id::unique(("left-list-lead", salt));
+    let moved_lead = out.events.iter().rev().find_map(|event| match event {
+        CollectionEvent::LeadMoved { key, .. } => Some(key.clone()),
+        _ => None,
+    });
+    let retained = ui.data(|d| d.get_temp::<String>(lead_id)).filter(|key| source.has_row(key) && !source.index.contains_key(key));
+    // The collection can report a new default lead as its window moves. Keep
+    // the last focused row unless the user actually navigated or clicked.
+    let current_lead = retained
+        .filter(|_| {
+            !ui.input(|input| input.pointer.any_pressed())
+                && !craft::ui::runtime::keys::pass_events(ui.ctx()).iter().any(|(_, event)| {
+                    matches!(event, egui::Event::Key { key: egui::Key::ArrowUp | egui::Key::ArrowDown | egui::Key::PageUp | egui::Key::PageDown | egui::Key::Home | egui::Key::End, pressed: true, modifiers, .. }
+                        if !modifiers.command && !modifiers.ctrl && !modifiers.alt)
+                })
+        })
+        .or(moved_lead)
+        .or(drawn_lead);
+    if let Some(key) = &current_lead {
+        ui.data_mut(|d| d.insert_temp(lead_id, key.clone()));
+    }
+    // a double click on a row (not its triangle) goes to its photos: the
+    // list gives up the focus the press gave it, as after a click on a
+    // photo, so the arrows move between the photos, not through the list
+    let double = ui.input(|i| {
+        let pointer = &i.pointer;
+        let twice = pointer.button_double_clicked(egui::PointerButton::Primary);
+        if twice { pointer.interact_pos() } else { None }
+    });
+    let on_row = |at: Pos2| {
+        out.shown.iter().any(|row| {
+            let item = &source.rows[source.index[&row.key]];
+            let mut openers = row.openers.iter();
+            let on_triangle = openers.any(|(_, r)| r.rect.contains(at));
+            row.rect.contains(at) && item.fill.is_none() && !on_triangle
+        })
+    };
+    if focus_on_press && out.response.contains_pointer() && double.is_some_and(on_row) {
+        let focused = craft::ui::runtime::focus::focused_rec(ui.ctx());
+        if let Some(rec) = focused {
+            ui.memory_mut(|memory| memory.surrender_focus(rec.stop.root));
+        }
+    }
+    let focused_key = out
+        .response
+        .has_focus()
+        .then(|| {
+            current_lead
+                .or_else(|| ui.data(|d| d.get_temp::<String>(lead_id)).filter(|k| source.has_row(k)))
+                .or_else(|| chosen.lead.clone())
+                .or_else(|| selected.map(str::to_owned))
+        })
+        .flatten();
+    if focused_key.is_none() && out.response.has_focus() && salt != "map-albums" {
+        // Focus is in the sidebar but on no row yet (a section header, or a list just entered by Tab):
+        // a branch shortcut must refuse rather than fall back to the selected folder. A list that
+        // does name a row replaces this with that row.
+        let section = match salt {
+            "albums" => Some(SidebarSection::Albums),
+            "local" => Some(SidebarSection::Local),
+            "folders" => Some(SidebarSection::Folders),
+            "keywords" => Some(SidebarSection::Keywords),
+            _ => None,
+        };
+        super::set_focused_folder(ui.ctx(), section.map_or(super::FocusedFolder::Leaf, super::FocusedFolder::SectionLeaf));
+    }
+    SideOut { shown, events, response: Some(out.response.clone()), focused_key }
 }
 
 /// The rows the list showed, listed under the names the control channel knows them by (and the

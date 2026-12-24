@@ -19,6 +19,7 @@ pub mod keywording;
 pub mod layout_overlay;
 pub mod left;
 pub mod library_problem;
+pub mod locations;
 pub mod map;
 pub mod mask_effects;
 pub mod masking;
@@ -39,6 +40,7 @@ pub mod strip;
 pub mod topbar;
 pub mod unnamed;
 
+use craft::theme::TypeRole;
 use craft::ui::buttons::IconButton;
 use craft::ui::contract::{Props as _, Show as _};
 use craft::ui::primitives::IconSpec;
@@ -124,11 +126,14 @@ fn toast_id() -> egui::Id {
 }
 
 /// What the HUD toast shows at `now` (seconds of app time) and when it ends: the toast, then the warning that a
-/// command's photo could not be read, on separate lines, each only while it has not expired. The two are set apart
-/// so a toast set while the warning shows neither replaces it nor cuts it short.
+/// command's photo could not be read, then the photos whose metadata couldn't be read from or saved to file, on separate
+/// lines, each only while it has not expired. They are set apart so a toast set while a warning shows neither replaces
+/// it nor cuts it short.
 pub(crate) fn shown_toast(ui: &crate::state::UiState, now: f64) -> Option<(String, f64)> {
-    let lines =
-        [ui.toast.as_ref().map(|(text, until, _)| (text.as_str(), *until)), ui.kept_wb_toast.as_ref().map(|(text, until)| (text.as_str(), *until))];
+    fn line(t: &Option<(String, f64)>) -> Option<(&str, f64)> {
+        t.as_ref().map(|(text, until)| (text.as_str(), *until))
+    }
+    let lines = [ui.toast.as_ref().map(|(text, until, _)| (text.as_str(), *until)), line(&ui.kept_wb_toast), line(&ui.metadata_failed_toast)];
     let lines: Vec<(&str, f64)> = lines.into_iter().flatten().filter(|(_, until)| now <= *until).collect();
     // (the fade belongs to what stays longest)
     let until = lines.iter().map(|(_, until)| *until).reduce(f64::max)?;
@@ -152,8 +157,12 @@ pub fn toast(app: &mut LightcraftApp, ctx: &egui::Context) {
     if app.ui.kept_wb_toast.as_ref().is_some_and(|(_, until)| now > *until) {
         app.ui.kept_wb_toast = None;
     }
+    if app.ui.metadata_failed_toast.as_ref().is_some_and(|(_, until)| now > *until) {
+        app.ui.metadata_failed_toast = None;
+    }
     let Some((text, until)) = shown_toast(&app.ui, now) else { return };
-    let ends = [app.ui.toast.as_ref().map(|t| t.1), app.ui.kept_wb_toast.as_ref().map(|t| t.1)].map(|e| e.map_or(0, f64::to_bits));
+    let ends = [app.ui.toast.as_ref().map(|t| t.1), app.ui.kept_wb_toast.as_ref().map(|t| t.1), app.ui.metadata_failed_toast.as_ref().map(|t| t.1)]
+        .map(|e| e.map_or(0, f64::to_bits));
     let label = app.ui.toast.as_ref().and_then(|(_, _, label)| *label);
     let Some(canvas) = app.canvas_rect else { return };
     // a slideshow's playback controls sit at the bottom: the toast goes to the top there, clear of them
@@ -177,6 +186,7 @@ pub fn toast(app: &mut LightcraftApp, ctx: &egui::Context) {
     if !under && toast_dismissed(ctx, rect) {
         app.ui.toast = None;
         app.ui.kept_wb_toast = None;
+        app.ui.metadata_failed_toast = None;
         return;
     }
     ctx.request_repaint_after(std::time::Duration::from_millis(TOAST_REPAINT_MS));
@@ -214,7 +224,7 @@ pub(crate) fn toast_close_id() -> egui::Id {
 
 /// A new toast or warning has a new expiry, but its live node stays the same during the fade.
 /// Unlike a focusable widget, the paint's accessible label does not intercept any input.
-fn toast_live_region(ctx: &egui::Context, ends: [u64; 2], text: String, rect: Rect) {
+fn toast_live_region(ctx: &egui::Context, ends: [u64; 3], text: String, rect: Rect) {
     ctx.accesskit_node_builder(egui::Id::unique(("lc-toast", ends)), |node| {
         node.set_role(egui::accesskit::Role::Label);
         node.set_value(text);
@@ -258,7 +268,7 @@ fn toast_dismissed(ctx: &egui::Context, rect: Rect) -> bool {
 }
 
 /// The toast's text wrapped and faded for this frame, and the rectangle it fills on `canvas`,
-/// centred at `y`: the galley to paint, the rectangle, and the colours behind and in it.
+/// centred at `y` when it fits: the galley to paint, the rectangle, and the colours behind and in it.
 fn toast_layout(
     ctx: &egui::Context,
     text: String,
@@ -271,13 +281,32 @@ fn toast_layout(
     // long messages (a save warning, the web build's notices) wrap within the canvas
     let wrap = (canvas.width() - TOAST_WRAP_MARGIN - TOAST_CLOSE - TOAST_CLOSE_GAP).clamp(TOAST_WRAP_MIN, TOAST_WRAP_MAX);
     // A neutral toast always sits on a dark photo overlay, even when the surrounding chrome uses dark ink.
-    let (background, foreground) = label
-        .map(crate::theme::label_toast_colors)
-        .unwrap_or_else(|| (egui::Color32::from_black_alpha(TOAST_BACKGROUND_ALPHA), Tokens::default().text));
+    let (background, foreground) = label.map(crate::theme::label_toast_colors).unwrap_or_else(|| (t.shade(TOAST_BACKGROUND_ALPHA), t.photo_text));
     let foreground = foreground.gamma_multiply(fade);
     let background = background.gamma_multiply(fade);
-    let galley = ctx.fonts_mut(|f| f.layout(text, t.font(TOAST_FONT), foreground, wrap));
+    let galley = ctx.fonts_mut(|f| {
+        // an exact size, not a role: the toast floats over the photo and is read at a glance, so it stays a step
+        // larger than the panels' body text
+        let font = t.font(TOAST_FONT);
+        let full = f.layout(text, font.clone(), foreground, wrap);
+        if full.size().y + TOAST_PAD_Y <= canvas.height() {
+            return full;
+        }
+        // Even at the top of a short canvas, some warnings cannot fit. Keep
+        // the final count or reason and give the live region the full text.
+        let fit = full.rows.iter().take_while(|r| r.rect().bottom() + TOAST_PAD_Y <= canvas.height()).count();
+        let mut lines: Vec<_> = full.rows.iter().take(fit.saturating_sub(2)).map(|r| r.text()).collect();
+        if fit > 1 {
+            lines.push("…".to_owned());
+        }
+        if let Some(last) = full.rows.last() {
+            lines.push(last.text());
+        }
+        f.layout(lines.join("\n"), font, foreground, f32::INFINITY)
+    });
     let size = vec2(galley.size().x + TOAST_PAD_X + TOAST_CLOSE + TOAST_CLOSE_GAP, (galley.size().y + TOAST_PAD_Y).max(TOAST_MIN_HEIGHT));
+    // Measure before moving either a bottom toast or a slideshow's top toast.
+    let y = y.min(canvas.bottom() - size.y / 2.0).max(canvas.top() + size.y / 2.0);
     (galley, Rect::from_center_size(pos2(canvas.center().x, y), size), background, foreground)
 }
 
@@ -304,8 +333,8 @@ pub fn empty_message(ui: &egui::Ui, rect: Rect, title: &str, body: &str) {
         job.halign = egui::Align::Center;
         p.layout_job(job)
     };
-    let title = lay(crate::i18n::tr(title), t.semibold(18.0), t.text_label);
-    let body = lay(crate::i18n::tr(body), t.font(13.0), t.text_dim);
+    let title = lay(crate::i18n::tr(title), Tokens::role(ui, TypeRole::Heading), t.text_label);
+    let body = lay(crate::i18n::tr(body), Tokens::role(ui, TypeRole::Body), t.text_dim);
     // as one block, centred: one line each sits where the two lines always sat
     let top = rect.center().y - (title.size().y + 8.0 + body.size().y) / 2.0;
     p.galley(pos2(rect.center().x, top), title.clone(), t.text_label);
@@ -331,14 +360,16 @@ pub fn empty_state(ui: &mut egui::Ui, rect: Rect, title: &str, body: &str, actio
         job.halign = egui::Align::Center;
         ui.painter().layout_job(job)
     };
-    let title = centred(ui, crate::i18n::tr(title), t.semibold(18.0), t.text_label);
-    let body = centred(ui, crate::i18n::tr(body), t.font(13.0), t.text_dim);
-    let hint = hint.map(|h| centred(ui, h, t.font(12.0), t.text_dim));
+    let title = centred(ui, crate::i18n::tr(title), Tokens::role(ui, TypeRole::Heading), t.text_label);
+    let body = centred(ui, crate::i18n::tr(body), Tokens::role(ui, TypeRole::Body), t.text_dim);
+    let hint = hint.map(|h| centred(ui, h, Tokens::role(ui, TypeRole::Label), t.text_dim));
     // the buttons' widths, and whether they fit side by side (else one above the other)
     const BUTTON_H: f32 = 30.0;
     const GAP: f32 = 8.0;
-    let widths: Vec<f32> =
-        actions.iter().map(|a| ui.painter().layout_no_wrap(crate::i18n::tr(a.label).to_string(), t.semibold(13.0), t.text).size().x + 32.0).collect();
+    let widths: Vec<f32> = actions
+        .iter()
+        .map(|a| ui.painter().layout_no_wrap(crate::i18n::tr(a.label).to_string(), Tokens::role(ui, TypeRole::BodyStrong), t.text).size().x + 32.0)
+        .collect();
     let row_w = widths.iter().sum::<f32>() + GAP * widths.len().saturating_sub(1) as f32;
     let side_by_side = row_w <= wrap;
     let buttons_h = match (actions.len(), side_by_side) {
