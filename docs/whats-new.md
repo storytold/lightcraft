@@ -172,6 +172,11 @@
   `id` was not a whole number (`id=7.5`, `id=IMG_7`, or `"id": "7"` in a script). It is now an error, as it already
   was in the desktop app. Leaving `id` out still renders the active photo.
 
+### Name boxes find people by any part of their name
+- Naming a face now also offers named people whose name contains what you type, so "jane" finds "Doe, Jane" too.
+  Names that start with it still come first. This works in the unnamed faces' name box and in the one under a face
+  in Detail.
+
 ### Saved locations count library photos only
 - For agents and scripts, a saved location's `photos` count and the ids from `map.location.photos` and
   `map.folder.photos` (without `inView`) no longer include photos that were only browsed in Local and never added to
