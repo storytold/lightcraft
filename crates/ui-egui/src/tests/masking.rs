@@ -3517,6 +3517,13 @@ fn the_color_range_eyedropper_follows_edits_that_were_not_saved_and_undos() {
     assert_eq!(target(&h), Some(2), "the copy came before it, though it could not be saved");
     exec(&mut h, "edit.undo", json!({}));
     assert_eq!((target(&h), h.app.ui.tool.as_str()), (Some(1), "colorRange"), "the undo took the copy away");
+    // a Color Range added to a mask that is not selected is not the one to sample
+    let first = h.app.session.active_mask.unwrap();
+    exec(&mut h, "mask.add", json!({"kind": "colorRange"}));
+    let second = h.app.session.active_mask.unwrap();
+    exec(&mut h, "mask.select", json!({"id": first}));
+    exec(&mut h, "mask.addComponent", json!({"id": second, "kind": "colorRange", "op": "add"}));
+    assert_eq!(target(&h), Some(1));
     // the only component of a mask: the mask goes with it, and another one is selected
     exec(&mut h, "mask.add", json!({"kind": "colorRange"}));
     h.app.ui.tool.clear();

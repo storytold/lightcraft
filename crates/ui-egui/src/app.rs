@@ -1187,6 +1187,8 @@ impl LightcraftApp {
             if !self.ui.mask_overlay_hidden.is_empty() {
                 crate::panels::masking::forget_missing_overlays(self);
             }
+            // (a request that failed took its component away)
+            crate::panels::masking::color_range_target_after(self, "", &Value::Null, true);
             ctx.request_repaint();
         }
         if let Some(mask) = polled.refine {
