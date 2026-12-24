@@ -1386,7 +1386,8 @@ fn dng_fit_jpeg(raw: &lightcraft_raw::RawImage) -> Vec<u8> {
     lightcraft_codecs::encode_jpeg(&image, 98, lightcraft_codecs::ChromaSubsampling::S444, &Default::default()).unwrap()
 }
 
-fn dng_with_preview(raw: &lightcraft_raw::RawImage, jpeg: &[u8], xmp: Option<String>) -> Vec<u8> {
+/// A DNG with `jpeg` as its preview. `application` is the preview's `PreviewApplicationName`; a camera's JPEG has none.
+fn dng_with_preview(raw: &lightcraft_raw::RawImage, jpeg: &[u8], xmp: Option<String>, application: Option<&str>) -> Vec<u8> {
     let mut file = lightcraft_raw::write_dng(raw, &lightcraft_raw::DngWriteOptions { xmp, ..Default::default() }).unwrap();
     // Append a preview IFD to the little-endian DNG written above.
     let root = u32::from_le_bytes(file[4..8].try_into().unwrap()) as usize;
@@ -1394,18 +1395,38 @@ fn dng_with_preview(raw: &lightcraft_raw::RawImage, jpeg: &[u8], xmp: Option<Str
     let next = root + 2 + 12 * count;
     let start = file.len() as u32;
     file[next..next + 4].copy_from_slice(&start.to_le_bytes());
-    let jpeg_at = start + 2 + 4 * 12 + 4;
-    file.extend(4u16.to_le_bytes());
+    let entries = 4 + u16::from(application.is_some());
+    let jpeg_at = start + 2 + u32::from(entries) * 12 + 4;
+    file.extend(entries.to_le_bytes());
     for (tag, value) in [(256u16, raw.width as u32), (257, raw.height as u32), (0x201, jpeg_at), (0x202, jpeg.len() as u32)] {
         file.extend(tag.to_le_bytes());
         file.extend(4u16.to_le_bytes());
         file.extend(1u32.to_le_bytes());
         file.extend(value.to_le_bytes());
     }
+    // ASCII with its NUL, after the JPEG when it doesn't fit in the entry
+    let name = application.map(|name| [name.as_bytes(), &[0]].concat());
+    if let Some(name) = &name {
+        file.extend(50966u16.to_le_bytes());
+        file.extend(2u16.to_le_bytes());
+        file.extend((name.len() as u32).to_le_bytes());
+        if name.len() <= 4 {
+            let mut inline = [0; 4];
+            inline[..name.len()].copy_from_slice(name);
+            file.extend(inline);
+        } else {
+            file.extend((jpeg_at + jpeg.len() as u32).to_le_bytes());
+        }
+    }
     file.extend(0u32.to_le_bytes());
     file.extend(jpeg);
+    if let Some(name) = name.filter(|name| name.len() > 4) {
+        file.extend(name);
+    }
     file
 }
+
+const CONVERTER: Option<&str> = Some("Adobe DNG Converter");
 
 /// A camera JPEG made from the corrected scene teaches one tone to the DNG's existing fit.
 /// The source pixels stay uncorrected, including when the file is rotated.
@@ -1419,7 +1440,7 @@ fn dng_lens_corrected_preview_teaches_one_tone_without_baking_in_the_lens() {
     let jpeg = dng_fit_jpeg(&raw);
     for orientation in [Orientation::Normal, Orientation::Rotate90] {
         raw.orientation = orientation;
-        let file = dng_with_preview(&raw, &jpeg, None);
+        let file = dng_with_preview(&raw, &jpeg, None, None);
         let (source, info) = load_bytes(&file, 96).unwrap();
         let tone = info.camera_tone.expect("one DNG look fitted to the lens-corrected preview");
         let target = 1.0 - (-3.0f32 * 0.18).exp();
@@ -1441,15 +1462,15 @@ fn dng_edit() -> String {
     dng_packet(r#"crs:HasSettings="True" crs:CameraProfile="Adobe Standard" crs:Exposure2012="+1.02" crs:Shadows2012="66" crs:Highlights2012="-73""#)
 }
 
-/// The same settings apply in both imports. Only embedded edits suggest the JPEG already shows them.
+/// The same settings apply in both imports. Only embedded edits suggest a converter's JPEG already shows them.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn dng_preview_fit_distinguishes_embedded_edits_from_a_sidecar() {
     let raw = dng_fit_scene();
     let jpeg = dng_fit_jpeg(&raw);
     let edited = dng_edit();
-    let unedited = dng_with_preview(&raw, &jpeg, None);
-    let file = dng_with_preview(&raw, &jpeg, Some(edited.clone()));
+    let unedited = dng_with_preview(&raw, &jpeg, None, CONVERTER);
+    let file = dng_with_preview(&raw, &jpeg, Some(edited.clone()), CONVERTER);
     let dir = crate::tests_xmp::temp_dir("dng-fit-sidecar");
     let path = dir.join("shot.dng");
     std::fs::write(&path, unedited).unwrap();
@@ -1491,7 +1512,7 @@ fn dng_embedded_develop_edits_prevent_preview_fitting() {
     let dcp = DcpProfile { name: "Tone test".into(), camera_model: "DC-S9".into(), color: raw.color.clone() };
     let jpeg = dng_fit_jpeg(&raw);
     let edited = dng_edit();
-    let unedited = dng_with_preview(&raw, &jpeg, None);
+    let unedited = dng_with_preview(&raw, &jpeg, None, CONVERTER);
     let (plain, info) = load_bytes(&unedited, 96).unwrap();
     let fit = info.camera_tone.expect("the same JPEG can teach a tone curve without develop edits");
     assert!(info.default_tone.is_none());
@@ -1502,11 +1523,20 @@ fn dng_embedded_develop_edits_prevent_preview_fitting() {
         r#"crs:HasSettings="True" crs:ProcessVersion="11.0" crs:Exposure2012="0" crs:Shadows2012="0"
             crs:Highlights2012="0" crs:WhiteBalance="As Shot" crs:Sharpness="40" crs:ColorGradeBlending="50""#,
     ] {
-        let info = load_bytes(&dng_with_preview(&raw, &jpeg, Some(dng_packet(fields))), 96).unwrap().1;
+        let info = load_bytes(&dng_with_preview(&raw, &jpeg, Some(dng_packet(fields)), CONVERTER), 96).unwrap().1;
         assert_eq!(info.camera_tone, Some(fit));
         assert!(info.default_tone.is_none());
     }
-    let file = dng_with_preview(&raw, &jpeg, Some(edited.clone()));
+    // Settings saved into a camera's DNG leave its own JPEG, which shows none of them.
+    for application in [None, Some("")] {
+        let info = load_bytes(&dng_with_preview(&raw, &jpeg, Some(edited.clone()), application), 96).unwrap().1;
+        assert_eq!(info.camera_tone, Some(fit), "{application:?}");
+        assert!(info.default_tone.is_none(), "{application:?}");
+    }
+    // A name short enough to sit in the tag's entry counts too.
+    let info = load_bytes(&dng_with_preview(&raw, &jpeg, Some(edited.clone()), Some("LR")), 96).unwrap().1;
+    assert!(info.camera_tone.is_none());
+    let file = dng_with_preview(&raw, &jpeg, Some(edited.clone()), CONVERTER);
     let (source, info) = load_bytes(&file, 96).unwrap();
     assert_eq!(source.data, plain.data);
     assert!(info.camera_tone.is_none(), "neither tone nor chroma is fitted to the edited preview");
@@ -1519,10 +1549,10 @@ fn dng_embedded_develop_edits_prevent_preview_fitting() {
     assert!(lightcraft_pipeline::default_tone::for_source(&at(Process::V17), &info).is_none());
 
     raw.color.profile.tone_curve = ToneCurve::from_tag(&[0.0, 0.0, 1.0, 1.0]);
-    let file = dng_with_preview(&raw, &jpeg, Some(edited.clone()));
+    let file = dng_with_preview(&raw, &jpeg, Some(edited.clone()), CONVERTER);
     assert_eq!(load_bytes(&file, 96).unwrap().1.default_tone, Some(ev), "an identity tone curve has no base contrast");
     raw.color.profile.tone_curve = ToneCurve::from_tag(&[0.0, 0.0, 0.18, 0.4, 1.0, 1.0]);
-    let file = dng_with_preview(&raw, &jpeg, Some(edited));
+    let file = dng_with_preview(&raw, &jpeg, Some(edited), CONVERTER);
     let info = load_bytes(&file, 96).unwrap().1;
     assert!(info.default_tone.is_none());
     assert!((info.camera_tone.unwrap().apply(0.18) - 0.4).abs() < 0.01);
