@@ -41,8 +41,10 @@ stronger Light sliders, issue #196) without changing a single photo someone has 
 ### V30 — Dehaze
 
 The renderer estimates the colour of the scattered light from the whole frame, excluding the brightest
-highlights. It looks for the darkest channel in each small patch and uses a guided filter to keep the
-estimate aligned with edges. Previews, zoom windows and exports sample this map in whole-frame coordinates.
+highlights. A flat or nearly flat bright area stays in the estimate when less than a tenth of the frame
+is darker than it. The renderer then looks for the darkest channel in each small patch and uses a guided
+filter to keep the estimate aligned with edges. Previews, zoom windows and exports sample this map in
+whole-frame coordinates.
 
 Positive Dehaze limits the light it subtracts by the colour of the pixel itself and restores part of the
 lost midtone brightness. Negative Dehaze blends toward the estimated light after exposure compression.

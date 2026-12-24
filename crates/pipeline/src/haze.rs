@@ -20,6 +20,9 @@ const AIR_TOP: f32 = 0.001;
 const AIR_SKIP_BRIGHT: f32 = 0.01;
 /// Relative range below the brightness cut that counts as tied with it, about one 8-bit level at white.
 const AIR_TIE: f32 = 0.005;
+/// Least share of pixels that must lie below the tied range for it to be skipped. Fewer are dark
+/// outliers, not enough of the scene to estimate the airlight from.
+const AIR_MIN_BELOW: f32 = 0.1;
 const AIR_NEUTRAL: f32 = 0.7;
 const PATCH: f32 = 0.012;
 const GUIDE_RADIUS: f32 = 0.05;
@@ -193,12 +196,13 @@ fn airlight(encoded: &Rgb32f, dark: &Plane) -> [f32; 3] {
     // Exclude the brightest pixels before ranking by dark channel. This keeps clipped
     // highlights and the sun from defining the airlight colour. The cut is a value, so every
     // pixel tied or nearly tied with it goes too (a clipped area wider than the skipped share
-    // would otherwise stay: resampling and compression leave it slightly uneven). A flat image
-    // has nothing below that range and keeps all its pixels.
+    // would otherwise stay: resampling and compression leave it slightly uneven). A flat or
+    // nearly flat image has too little below that range and keeps its tied pixels.
     let brightest = ((ys.len() as f32 * AIR_SKIP_BRIGHT) as usize).min(ys.len() - 1);
     let limit = order_statistic(ys.clone(), ys.len() - 1 - brightest);
     let tied = limit * (1.0 - AIR_TIE);
-    let skip_ties = brightest > 0 && ys.iter().any(|y| *y < tied);
+    let below = ys.iter().filter(|y| **y < tied).count();
+    let skip_ties = brightest > 0 && below >= (ys.len() as f32 * AIR_MIN_BELOW) as usize;
     let eligible = || encoded.data.iter().zip(&dark.data).zip(&ys).filter(|&(_, y)| if skip_ties { *y < tied } else { *y <= limit }).map(|(p, _)| p);
     let candidates: Vec<f32> = eligible().map(|(_, d)| *d).collect();
     let rank = (candidates.len() as f32 * AIR_TOP).ceil() as usize;

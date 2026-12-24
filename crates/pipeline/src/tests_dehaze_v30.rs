@@ -236,3 +236,12 @@ fn a_flat_image_keeps_all_its_pixels_for_the_airlight() {
     let air = airlight_of(&Rgb32f::filled(40, 40, [0.36; 3]));
     assert!(air.iter().all(|c| (*c - 0.6).abs() < 1e-3), "airlight {air:?}");
 }
+
+#[test]
+fn a_few_dark_pixels_do_not_set_the_airlight_of_a_flat_image() {
+    for dark in [1, 500] {
+        let src = Rgb32f::from_fn(100, 100, |x, y| if y * 100 + x < dark { [0.01; 3] } else { [0.36; 3] });
+        let air = airlight_of(&src);
+        assert!(air.iter().all(|c| (*c - 0.6).abs() < 1e-3), "{dark} dark pixels: airlight {air:?}");
+    }
+}
