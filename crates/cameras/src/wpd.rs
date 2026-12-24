@@ -176,6 +176,15 @@ pub struct Session {
     _com: Com,
 }
 
+/// What a walk carries down the folders.
+struct Walk<'a> {
+    cancel: &'a AtomicBool,
+    /// Object ids read so far.
+    seen: HashSet<String>,
+    out: Vec<CameraFile>,
+    found: &'a mut dyn FnMut(usize),
+}
+
 /// What an object is, as far as listing goes.
 struct Object {
     id: String,
@@ -288,27 +297,26 @@ impl Session {
     }
 
     pub fn files(&self, cancel: &AtomicBool, found: &mut dyn FnMut(usize)) -> Result<Vec<CameraFile>, Error> {
-        let mut seen = HashSet::new();
-        let mut out = Vec::new();
+        let mut walk = Walk { cancel, seen: HashSet::new(), out: Vec::new(), found };
         let device = take_static(WPD_DEVICE_OBJECT_ID);
         for id in self.children(&device, cancel)? {
             let o = self.object(id)?;
             if !o.storage {
                 continue;
             }
-            let top = self.listing(&o.id, cancel, &mut seen)?;
+            let top = self.listing(&o.id, cancel, &mut walk.seen)?;
             let dcim: Vec<&Object> = top.iter().filter(|c| c.folder && c.name.eq_ignore_ascii_case("DCIM")).collect();
             if dcim.is_empty() {
                 // no DCF layout (some phones): the whole storage
-                self.walk(top, "", 1, cancel, &mut seen, &mut out, found)?;
+                self.walk(top, "", 1, &mut walk)?;
             } else {
                 for d in dcim {
-                    let inner = self.listing(&d.id, cancel, &mut seen)?;
-                    self.walk(inner, &d.name, 2, cancel, &mut seen, &mut out, found)?;
+                    let inner = self.listing(&d.id, cancel, &mut walk.seen)?;
+                    self.walk(inner, &d.name, 2, &mut walk)?;
                 }
             }
         }
-        Ok(out)
+        Ok(walk.out)
     }
 
     /// `parent`'s children, each read once (`seen` breaks cycles a broken device might report).
@@ -325,33 +333,23 @@ impl Session {
         Ok(v)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn walk(
-        &self,
-        objects: Vec<Object>,
-        folder: &str,
-        depth: usize,
-        cancel: &AtomicBool,
-        seen: &mut HashSet<String>,
-        out: &mut Vec<CameraFile>,
-        found: &mut dyn FnMut(usize),
-    ) -> Result<(), Error> {
+    fn walk(&self, objects: Vec<Object>, folder: &str, depth: usize, walk: &mut Walk<'_>) -> Result<(), Error> {
         for o in objects {
-            if cancel.load(Ordering::Relaxed) {
+            if walk.cancel.load(Ordering::Relaxed) {
                 return Err(Error::Cancelled);
             }
             if o.folder || o.storage {
                 // its files are `depth` folders deep
                 if depth <= MAX_DEPTH {
                     let path = if folder.is_empty() { o.name.clone() } else { format!("{folder}/{}", o.name) };
-                    let inner = self.listing(&o.id, cancel, seen)?;
-                    self.walk(inner, &path, depth + 1, cancel, seen, out, found)?;
+                    let inner = self.listing(&o.id, walk.cancel, &mut walk.seen)?;
+                    self.walk(inner, &path, depth + 1, walk)?;
                 }
             } else if !o.name.is_empty() {
-                out.push(CameraFile { object: o.id, name: o.name, folder: folder.to_string(), size: o.size, created: o.created });
+                walk.out.push(CameraFile { object: o.id, name: o.name, folder: folder.to_string(), size: o.size, created: o.created });
             }
         }
-        found(out.len());
+        (walk.found)(walk.out.len());
         Ok(())
     }
 
