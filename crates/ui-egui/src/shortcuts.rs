@@ -1638,6 +1638,11 @@ fn up_down_key(app: &mut LightcraftApp, ctx: &egui::Context, f: &str) {
     // Measure while the grid still matches the photos: finishing an open drag commits an edit, which gives
     // the view a new generation (and can reorder it), so the layout and the distance no longer fit after it.
     let moved = crate::panels::grid::row_move(app, f == "library.down");
+    // The top / bottom row: nothing moves, so an open drag or brush stroke is left alone. (The layout was
+    // checked against the photos just above, so a distance of 0 holds.)
+    if matches!(moved, Some((_, 0))) {
+        return;
+    }
     let drag_open = app.session.interaction.is_some();
     // A brush stroke ends first, as `run` does before the step.
     app.cancel_brush_gesture();
@@ -1645,7 +1650,6 @@ fn up_down_key(app: &mut LightcraftApp, ctx: &egui::Context, f: &str) {
         return;
     }
     match moved {
-        Some((_, 0)) => {}
         // After a drag the distance is for the old list: go to the photo the user saw below / above, when
         // the view still shows it, else step one photo.
         Some((id, _)) if drag_open => {
