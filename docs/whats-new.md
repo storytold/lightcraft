@@ -8,7 +8,12 @@
   one copies the photos the library doesn't have yet off the camera, with progress and ✕ in the activity stack,
   then opens the import review with **Move** checked. Photos already imported (same file name, size and capture
   time) are not read again, and a cancelled copy carries on where it stopped. Nothing on the camera is changed.
-  Agents use `library.fetchCamera`.
+  Agents use `library.fetchCamera` with the command line or a headless MCP server.
+- A camera with two card slots: a backup copy of a shot is taken once, and two different photos of one name are
+  both copied, each keeping its name.
+- A camera's photos wait in the temporary folder, which the system clears, so the review offers **Copy** and
+  **Move** for them, not **Add in place**.
+- After ✕, a new camera read can start once the camera has answered the cancelled one.
 
 ### Import from cameras that don't show up as a drive, on macOS too
 - On macOS, cameras and phones that talk PTP over USB (a Leica M11, most cameras in their default USB mode) are now
