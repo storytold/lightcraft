@@ -1393,9 +1393,11 @@ fn smart_run(
 /// (`with_orf`; a Reload leaves ORFs as they are). For another RAW, a content-only proxy without
 /// decoder facts could hold the embedded preview's pixels, which the catalog's new sensor
 /// interpretation would otherwise adopt: a verified sensor proxy replaces it first. A failed
-/// replacement defers the promotion. `destination` is the file the probe read when the photo is
-/// not yet recorded there (Relink); the original is read from it. Capture only file references
-/// here. All file checks and decoding run on the worker.
+/// replacement defers the promotion. A chosen folder that can't be read defers only an ORF, whose
+/// preview-derived proxy there is still to be moved: another RAW is promoted without a replacement,
+/// and the recorded promotion keeps a facts-less file there out of use. `destination` is the file
+/// the probe read when the photo is not yet recorded there (Relink); the original is read from it.
+/// Capture only file references here. All file checks and decoding run on the worker.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn promotion_upgrade(
     s: &mut Session,
@@ -1425,7 +1427,7 @@ pub(super) fn promotion_upgrade(
         }
         // A missing custom folder can be a disconnected drive, not evidence that no proxy exists.
         if custom && std::fs::read_dir(&dir).is_err() {
-            return Err("Reconnect the Smart Previews folder and try again.".into());
+            return if orf { Err("Reconnect the Smart Previews folder and try again.".into()) } else { folder.check() };
         }
         let mut sensor = (*photo).clone();
         sensor.kind = info.kind;

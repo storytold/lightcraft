@@ -692,24 +692,42 @@ fn the_opening_scan_runs_again_for_folders_checked_at_the_previous_layout() {
 fn relink_does_not_wait_for_a_disconnected_smart_previews_folder() {
     let mut x = Lib::new("relink-folder-away", false);
     let dir = x.smart_dir();
+    let legacy = old_path(&dir, &x.photo(), true);
+    let bytes = write_pre_facts_proxy(&legacy, Some(2));
     let moved = x.dir.join("moved.dng");
     std::fs::rename(&x.file, &moved).unwrap();
     let params = json!({"id": x.id.0, "path": moved.to_string_lossy()});
-    let before = x.photo();
     let disconnected = x.dir.join("disconnected");
     x.s.smart_previews_dir = Some(dir.clone());
-    std::fs::create_dir_all(&dir).unwrap();
     std::fs::rename(&dir, &disconnected).unwrap();
 
-    let held = x.s.execute("photo.relink", &params).unwrap();
-    assert!(held["warnings"][0].as_str().unwrap().contains("Reconnect the Smart Previews folder"), "{held}");
+    let done = x.s.execute("photo.relink", &params).unwrap();
+    assert!(done.get("warnings").is_none(), "{done}");
     let relinked = x.photo();
     assert_eq!(relinked.source, lightcraft_catalog::Source::File { path: moved.to_string_lossy().into() });
-    assert_eq!((&relinked.preview_only, &relinked.preview_checked), (&before.preview_only, &before.preview_checked));
+    assert!(relinked.develops_raw(), "a DNG has no preview-derived proxy to move, so it is promoted");
+    assert!(!dir.exists(), "the missing folder is not recreated");
 
     std::fs::rename(&disconnected, &dir).unwrap();
-    x.s.execute("library.recheckPreviewOnly", &json!({"ids": [x.id.0], "all": true})).unwrap();
-    assert!(x.photo().develops_raw(), "a later recheck promotes it once the folder is back");
+    std::fs::remove_file(&moved).unwrap();
+    assert!(x.offline_source().is_err(), "the facts-less file is not read as sensor pixels after the promotion");
+    assert_eq!(std::fs::read(&legacy).unwrap(), bytes);
+}
+
+#[test]
+fn a_disconnected_smart_previews_folder_does_not_hold_a_dng_on_reload_and_recheck() {
+    for (n, command) in ["photo.reload", "library.recheckPreviewOnly"].into_iter().enumerate() {
+        let mut x = Lib::new(&format!("folder-away-{n}"), false);
+        let dir = x.smart_dir();
+        x.s.smart_previews_dir = Some(dir.clone());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::rename(&dir, x.dir.join("disconnected")).unwrap();
+
+        let done = x.s.execute(command, &json!({"ids": [x.id.0], "all": true})).unwrap();
+        assert!(done["warnings"].is_null() && done["deferred"].as_array().is_none_or(Vec::is_empty), "{done}");
+        assert!(x.photo().develops_raw(), "{command}");
+        assert!(!dir.exists(), "the missing folder is not recreated");
+    }
 }
 
 #[test]
@@ -718,27 +736,28 @@ fn a_held_back_promotion_still_takes_the_files_other_facts_on_reload_and_recheck
         let mut x = Lib::new(&format!("held-facts-{n}"), false);
         let dir = x.smart_dir();
         let before = x.photo();
-        // The file changed on disk, and its Smart Previews folder is on a drive that is not there.
+        // The file changed on disk, and the sensor data for its replacement Smart Preview can't be read.
         let mut file = std::fs::OpenOptions::new().append(true).open(&x.file).unwrap();
         std::io::Write::write_all(&mut file, b"changed after import").unwrap();
         drop(file);
-        x.s.smart_previews_dir = Some(dir.clone());
-        std::fs::create_dir_all(&dir).unwrap();
-        let disconnected = x.dir.join("disconnected");
-        std::fs::rename(&dir, &disconnected).unwrap();
+        let probe = x.s.media.file_probe.clone().unwrap();
+        let mut changed = (*before).clone();
+        changed.content_hash = probe(&x.file.to_string_lossy()).unwrap().content_hash;
+        write_pre_facts_proxy(&old_path(&dir, &changed, true), Some(2));
+        let loader = x.s.media.file_loader.replace(Arc::new(|_, _, _| Err("sensor read interrupted".into())));
 
         let held = x.s.execute(command, &json!({"ids": [x.id.0], "all": true})).unwrap();
         assert!(held["failed"].is_null(), "a held promotion is not an unreadable file: {held}");
-        assert!(held[key].to_string().contains("Reconnect the Smart Previews folder"), "{held}");
+        assert!(held[key].to_string().contains("sensor read interrupted"), "{held}");
         assert!(!held[key].to_string().contains("recheck"), "the reason does not name another command: {held}");
         let after = x.photo();
         assert!(after.file_size != before.file_size && after.content_hash != before.content_hash, "the file's new facts are applied");
         assert_eq!((&after.preview_only, &after.preview_checked), (&before.preview_only, &before.preview_checked), "only the promotion waits");
 
-        std::fs::rename(&disconnected, &dir).unwrap();
+        x.s.media.file_loader = loader;
         let done = x.s.execute(command, &json!({"ids": [x.id.0], "all": true})).unwrap();
-        assert!(done[key].is_null(), "{done}");
-        assert!(x.photo().develops_raw(), "it is promoted once the folder is back");
+        assert!(done[key].is_null() || done[key].as_array().is_some_and(Vec::is_empty), "{done}");
+        assert!(x.photo().develops_raw(), "it is promoted once the sensor data can be read");
     }
 }
 

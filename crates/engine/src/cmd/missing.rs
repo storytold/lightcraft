@@ -234,9 +234,9 @@ fn takes_destination_facts(member: &Photo, info: &ProbeInfo) -> bool {
 }
 
 /// Photos this relink would turn from preview-only into sensor decoding whose old Smart Preview
-/// without decoder facts could not be replaced, with why. An unreachable Smart Previews folder or a
-/// failed decode must not stop the relink itself: those photos keep their preview-only state, and a
-/// later Recheck or Reload promotes them. The file probed is read from `abs`, where the catalog
+/// without decoder facts could not be replaced, with why. A failed decode or write must not stop the
+/// relink itself: those photos keep their preview-only state, and a later Recheck or Reload
+/// promotes them. The file probed is read from `abs`, where the catalog
 /// does not yet record the photo.
 #[cfg(not(target_arch = "wasm32"))]
 fn held_back(s: &mut Session, id: PhotoId, abs: &str, info: &ProbeInfo) -> HashMap<PhotoId, String> {
@@ -1237,7 +1237,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Locate Photo",
             [],
             None,
-            "{id?, path} — point a photo at its file's new location; the file's kind and type, white balance and lens profile follow it, and camera and lens names too when it is another file. A photo whose file was never read also gets its empty exposure, position and capture time from the file. A preview-only raw that decodes now is promoted once its old Smart Preview without decoder facts, if any, is replaced by a verified sensor one; when that fails the photo is relinked but stays preview-only (recheck it later). Undo restores the earlier facts and never moves files → {id, path, warnings?: [why]}",
+            "{id?, path} — point a photo at its file's new location; the file's kind and type, white balance and lens profile follow it, and camera and lens names too when it is another file. A photo whose file was never read also gets its empty exposure, position and capture time from the file. A preview-only raw that decodes now is promoted once its old Smart Preview without decoder facts, if any, is replaced by a verified sensor one; when that fails the photo is relinked but stays preview-only (recheck it later). A chosen Smart Previews folder that can't be read does not hold the promotion back: a preview there without decoder facts is not used afterwards. Undo restores the earlier facts and never moves files → {id, path, warnings?: [why]}",
             always,
             relink
         ),
