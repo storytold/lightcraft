@@ -128,8 +128,7 @@ pub struct MergeJob {
 }
 
 /// The memory a merge may use (bytes), and whether it is known: a computer whose memory can't be
-/// read (Windows, for now) has a guess, which the plan follows but
-/// never refuses a merge on ([`MergeJob::plan`]).
+/// read has a guess, which the plan follows but never refuses a merge on ([`MergeJob::plan`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Memory {
     pub(crate) bytes: f64,
@@ -565,8 +564,8 @@ const PANO_TILE_BYTES: f64 = 36.0;
 const PANO_BLEND_BYTES: f64 = 68.0;
 
 /// What a merge may use of the computer's memory ([`crate::memory::total_ram`]: a cgroup's or
-/// Windows job's memory limit when smaller): three quarters of it (the rest is the system's and the other apps'), less
-/// the app's own memory budget (its caches).
+/// Windows job's memory limit when smaller): three quarters of it (the rest is the system's and
+/// the other apps'), less the app's own memory budget (its caches).
 fn merge_memory(ram: Option<usize>) -> f64 {
     // a computer whose memory we can't read is taken to have 8 GB
     let ram = ram.unwrap_or(8 << 30) as f64;
