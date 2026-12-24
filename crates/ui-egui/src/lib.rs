@@ -443,6 +443,8 @@ pub struct LightcraftApp {
     pub(crate) scans_stopping: import::StoppingScans,
     /// Files that waited for a library and wait for the running import or Synchronize Folder too.
     pub waiting_import: panels::library_problem::WaitingImport,
+    /// Native open requests still queued or being classified by the host.
+    pub host_import: panels::notices::HostImport,
     /// The folders the scan of the review on screen listed, for the import that review starts (and no other).
     pub review_listed: Option<lightcraft_engine::import::ListedFolders>,
     /// A Synchronize Folder scan in progress (feeds its dialog).

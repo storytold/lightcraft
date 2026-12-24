@@ -360,8 +360,8 @@ pub fn check_pipeline(device: &wgpu::Device, build: impl FnOnce(&wgpu::Device)) 
 /// process gets `LIGHTCRAFT_GPU=0` unless the user's own off value is already in the environment,
 /// which is left as it is. If this start was itself a GPU-loss restart, the retry carries that
 /// marker forward so the window that comes up still shows the reset notice and keeps the
-/// repeat-loss guard.
-pub fn relaunch_after_failure(files: &Files, cpu_only: bool, before_spawn: impl FnOnce()) -> bool {
+/// repeat-loss guard. `args` includes any native opens that arrived during startup.
+pub fn relaunch_after_failure(files: &Files, args: &[std::ffi::OsString], cpu_only: bool, before_spawn: impl FnOnce()) -> bool {
     if !files.armed() {
         return false;
     }
@@ -369,8 +369,7 @@ pub fn relaunch_after_failure(files: &Files, cpu_only: bool, before_spawn: impl 
     // this copy shows its error), and a lock still held here would hide it from that one
     files.release_for_relaunch();
     log::warn!("window: the renderer failed to start; starting again with the next one");
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    respawn(&args, RespawnReason::RendererFailure, cpu_only, before_spawn)
+    respawn(args, RespawnReason::RendererFailure, cpu_only, before_spawn)
 }
 
 /// The window stopped on a lost GPU device (issue #1337): start the app again with `args`, which
@@ -580,7 +579,7 @@ mod tests {
         // nothing written without a settings folder
         let none = Files::new(None);
         none.arm(dx);
-        assert!(!none.armed() && !relaunch_after_failure(&none, false, || {}));
+        assert!(!none.armed() && !relaunch_after_failure(&none, &[], false, || {}));
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -1,21 +1,72 @@
 //! Finder open-document and quit requests for the desktop host.
 
 use std::collections::HashSet;
+use std::ffi::OsString;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use craft::host::Wake;
 use craft::platform::open::{FileIntake, Intake, IntakeSender};
+use lightcraft_ui_egui::LightcraftApp;
 use lightcraft_ui_egui::panels::{
     library_problem,
-    notices::{self, Notice},
+    notices::{self, HostImport, Notice},
 };
-use lightcraft_ui_egui::{LightcraftApp, library_open};
+
+use super::launch::LaunchArgs;
+
+const RETRY_ARG: &str = "--lightcraft-retry-finder-paths=";
+const RECHECK: Duration = Duration::from_millis(250);
 
 pub(super) struct Finder {
-    intake: FileIntake,
+    pub(super) intake: Arc<FileIntake>,
     context: Arc<OnceLock<egui::Context>>,
+    paths: Vec<String>,
+    probe: Option<Probe>,
     files: Vec<String>,
     quit: bool,
+}
+
+struct Probe {
+    // Keep the input for a failed worker. On discard, keep only the receiver until the slot is free.
+    paths: Option<Arc<[String]>>,
+    result: Receiver<Option<LaunchArgs>>,
+}
+
+/// Take the Finder payload off the front of the retry command before parsing the original args.
+pub(super) fn take_retry_paths(args: &mut Vec<OsString>) -> Vec<String> {
+    let Some(payload) = args.first().and_then(|arg| arg.to_str()).and_then(|arg| arg.strip_prefix(RETRY_ARG)) else {
+        return Vec::new();
+    };
+    let Ok(paths) = serde_json::from_str(payload) else { return Vec::new() };
+    args.remove(0);
+    paths
+}
+
+/// The app creator can be dropped before it sees the Apple events. Drain the retained inbox on
+/// the main thread and keep these paths in the Finder launch flow, including on subsequent retries.
+pub(super) fn retry_args(intake: &FileIntake, mut args: Vec<OsString>) -> Vec<OsString> {
+    let mut paths = take_retry_paths(&mut args);
+    paths.extend(intake.take().into_iter().filter_map(open_paths).flatten());
+    if !paths.is_empty() {
+        dedup(&mut paths, &[]);
+        let payload = serde_json::Value::from(paths);
+        args.insert(0, format!("{RETRY_ARG}{payload}").into());
+    }
+    args
+}
+
+fn open_paths(request: Intake) -> Option<impl Iterator<Item = String>> {
+    match request {
+        Intake::Open(batch) => Some(batch.into_iter().map(|path| path.to_string_lossy().into_owned())),
+        _ => None,
+    }
+}
+
+fn dedup(paths: &mut Vec<String>, existing: &[String]) {
+    let mut seen: HashSet<_> = existing.iter().cloned().collect();
+    paths.retain(|path| seen.insert(path.clone()));
 }
 
 /// Register before winit starts AppKit and keep the guard until the event loop returns.
@@ -34,37 +85,99 @@ impl Finder {
                 ctx.request_repaint();
             }
         }));
-        (Self { intake, context, files: Vec::new(), quit: false }, sender)
+        (Self { intake: Arc::new(intake), context, paths: Vec::new(), probe: None, files: Vec::new(), quit: false }, sender)
     }
 
     /// The launch event can arrive before egui exists. Drain it before deciding whether to seed demo photos.
-    pub(super) fn launch(&mut self, ctx: &egui::Context, mut files: Vec<String>, mut notices: Vec<Notice>) -> (Vec<String>, Vec<Notice>) {
+    pub(super) fn launch(
+        &mut self,
+        ctx: &egui::Context,
+        mut files: Vec<String>,
+        mut notices: Vec<Notice>,
+        retry_paths: Vec<String>,
+    ) -> (Vec<String>, Vec<Notice>) {
         let _ = self.context.set(ctx.clone());
-        self.receive(&mut notices);
-        files.extend(self.take_new_files(&files));
+        self.paths = retry_paths;
+        self.receive();
+        dedup(&mut self.paths, &[]);
+        if !self.paths.is_empty() {
+            let found = super::launch_imports(&std::mem::take(&mut self.paths));
+            self.accept(found, &mut notices);
+        }
+        dedup(&mut self.files, &files);
+        files.append(&mut self.files);
         (files, notices)
     }
 
-    /// AppKit delivers Quit through the same handler, even when the native menu is off.
-    pub(super) fn update(&mut self, app: &mut LightcraftApp, ctx: &egui::Context) -> bool {
-        self.receive(&mut app.notices);
-        self.dispatch(app, ctx);
-        std::mem::take(&mut self.quit)
-    }
-
-    fn receive(&mut self, notices: &mut Vec<Notice>) {
-        let mut paths = Vec::new();
-        for request in self.intake.take() {
-            match request {
-                Intake::Open(batch) => paths.extend(batch.into_iter().map(|path| path.to_string_lossy().into_owned())),
-                Intake::Quit => self.quit = true,
-                _ => {}
+    /// Publish pending opens before either native Quit or the viewport close handler can ask.
+    pub(super) fn update(&mut self, app: &mut LightcraftApp, ctx: &egui::Context, menu_quit: bool) -> bool {
+        if app.host_import == HostImport::Discard {
+            self.paths.clear();
+            self.files.clear();
+            if let Some(probe) = &mut self.probe {
+                probe.paths = None;
             }
         }
-        if paths.is_empty() {
+        self.receive();
+        self.poll_probe(app, ctx);
+        let quit = std::mem::take(&mut self.quit);
+        if !(quit || menu_quit || app.ui.quit || app.quit_confirmed || ctx.input(|i| i.viewport().close_requested())) {
+            self.dispatch(app, ctx);
+        }
+        app.host_import = if self.has_files() { HostImport::Pending } else { HostImport::Idle };
+        quit
+    }
+
+    fn receive(&mut self) {
+        for request in self.intake.take() {
+            if matches!(request, Intake::Quit) {
+                self.quit = true;
+            } else if let Some(paths) = open_paths(request) {
+                self.paths.extend(paths);
+            }
+        }
+    }
+
+    fn poll_probe(&mut self, app: &mut LightcraftApp, ctx: &egui::Context) {
+        if let Some(probe) = &self.probe {
+            match probe.result.try_recv() {
+                Ok(result) => self.finish_probe(result, &mut app.notices),
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => self.finish_probe(None, &mut app.notices),
+            }
+        }
+        if self.paths.is_empty() {
             return;
         }
-        let found = super::launch_imports(&paths);
+        // A single worker keeps the launch classifier's filesystem probes off the frame loop.
+        dedup(&mut self.paths, &[]);
+        let paths: Arc<[String]> = std::mem::take(&mut self.paths).into();
+        let batch = paths.clone();
+        let repaint = ctx.clone();
+        let (send, result) = mpsc::channel();
+        let started = std::thread::Builder::new().name("finder-open".into()).spawn(move || {
+            let found = std::panic::catch_unwind(|| super::launch_imports(&batch)).ok();
+            let _ = send.send(found);
+            repaint.request_repaint();
+        });
+        self.probe = Some(Probe { paths: Some(paths), result });
+        if let Err(e) = started {
+            log::warn!("Finder: could not start the open-path check: {e}");
+            self.finish_probe(None, &mut app.notices);
+        }
+    }
+
+    fn finish_probe(&mut self, result: Option<LaunchArgs>, notices: &mut Vec<Notice>) {
+        let Some(paths) = self.probe.take().and_then(|probe| probe.paths) else { return };
+        if let Some(found) = result {
+            self.accept(found, notices);
+        } else {
+            let reason = lightcraft_ui_egui::i18n::tr("LightCraft could not check these files. Try opening them again.");
+            notices.push(Notice::new(notices::NOT_IMPORTED, format!("{reason}\n{}", paths.join("\n"))));
+        }
+    }
+
+    fn accept(&mut self, found: LaunchArgs, notices: &mut Vec<Notice>) {
         self.files.extend(found.files);
         notices.extend(found.notices);
         if let Some(library) = found.library {
@@ -75,40 +188,26 @@ impl Finder {
         }
     }
 
-    pub(super) fn has_files(&self) -> bool {
-        !self.files.is_empty()
-    }
-
-    fn take_new_files(&mut self, existing: &[String]) -> Vec<String> {
-        let mut seen: HashSet<_> = existing.iter().cloned().collect();
-        let mut files = std::mem::take(&mut self.files);
-        files.retain(|path| seen.insert(path.clone()));
-        files
+    fn has_files(&self) -> bool {
+        !self.paths.is_empty() || self.probe.as_ref().is_some_and(|probe| probe.paths.is_some()) || !self.files.is_empty()
     }
 
     fn dispatch(&mut self, app: &mut LightcraftApp, ctx: &egui::Context) {
-        use craft::ui::runtime::overlay::{OpenFilter, any_open};
-        if !self.has_files() {
+        if self.files.is_empty() {
             return;
         }
-        let holds_files = library_problem::holds_drops(app);
-        if library_problem::blocks_file_drops(app)
-            || library_open::blocks_input(app)
-            || notices::blocks_input(app)
-            || app.ui.dialog.is_some()
-            || app.lightroom.is_some()
-            || (!holds_files && any_open(ctx, OpenFilter::Modal))
-        {
-            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        if library_problem::blocks_queued_import(app, ctx) {
+            ctx.request_repaint_after(RECHECK);
             return;
         }
         // The chooser and waiting-import queues already handle library selection, busy imports and folder sync.
-        let existing = if holds_files {
+        let existing = if library_problem::holds_drops(app) {
             app.library_problem.as_ref().map_or(&[][..], |problem| problem.pending_import.as_slice())
         } else {
             app.waiting_import.files.as_slice()
         };
-        let files = self.take_new_files(existing);
+        let mut files = std::mem::take(&mut self.files);
+        dedup(&mut files, existing);
         if let Some(files) = library_problem::hold_dropped(app, ctx, files) {
             app.waiting_import.files.extend(files);
         }
@@ -119,7 +218,39 @@ impl Finder {
 mod tests {
     use super::*;
     use lightcraft_engine::Session;
-    use lightcraft_ui_egui::Services;
+    use lightcraft_ui_egui::{QuitPrompt, Services, headless::Headless};
+
+    const TEST_LIMIT: Duration = Duration::from_secs(60);
+
+    fn finish_probe(finder: &mut Finder, app: &mut LightcraftApp) {
+        let result = finder.probe.as_ref().and_then(|probe| probe.result.recv_timeout(TEST_LIMIT).ok());
+        assert!(matches!(result, Some(Some(_))), "Finder classification should complete");
+        finder.finish_probe(result.flatten(), &mut app.notices);
+    }
+
+    #[test]
+    fn renderer_retry_retains_open_batches_and_original_arguments() {
+        let (finder, sender) = Finder::new();
+        let retained = finder.intake.clone();
+        let first = std::env::temp_dir().join("lightcraft-finder-retry-a.dng");
+        let second = first.with_file_name("lightcraft-finder-retry-b.dng");
+        let third = first.with_file_name("lightcraft-finder-retry-c.dng");
+        let cli = vec![OsString::from("--memory"), OsString::from("--"), first.clone().into_os_string()];
+        sender.open(vec![second.clone()]);
+        sender.open(vec![first.clone(), second.clone()]);
+        drop(finder); // renderer failed before eframe called the app creator
+
+        let retry = retry_args(&retained, cli.clone());
+        let (mut finder, sender) = Finder::new();
+        sender.open(vec![second.clone(), third.clone()]);
+        let mut retry = retry_args(&finder.intake, retry);
+        let paths = take_retry_paths(&mut retry);
+        assert_eq!(retry, cli);
+        assert_eq!(paths, [&second, &first, &third].map(|p| p.to_string_lossy().into_owned()));
+        let (files, notices) = finder.launch(&egui::Context::default(), vec![first.to_string_lossy().into_owned()], Vec::new(), paths);
+        assert_eq!(files, [&first, &second, &third].map(|p| p.to_string_lossy().into_owned()));
+        assert!(notices.is_empty());
+    }
 
     #[test]
     fn cold_open_coalesces_with_launch_args_and_keeps_the_quit_request() {
@@ -130,12 +261,12 @@ mod tests {
         sender.open(vec![first.clone(), second.clone()]);
         sender.quit();
         let ctx = egui::Context::default();
-        let (files, notices) = finder.launch(&ctx, vec![first.to_string_lossy().into_owned()], Vec::new());
+        let (files, notices) = finder.launch(&ctx, vec![first.to_string_lossy().into_owned()], Vec::new(), Vec::new());
         assert_eq!(files, [first.to_string_lossy().into_owned(), second.to_string_lossy().into_owned()]);
         assert!(notices.is_empty());
         let mut app = LightcraftApp::new(Session::new(), Services::default());
-        assert!(finder.update(&mut app, &ctx));
-        assert!(!finder.update(&mut app, &ctx));
+        assert!(finder.update(&mut app, &ctx, false));
+        assert!(!finder.update(&mut app, &ctx, false));
         assert!(app.waiting_import.files.is_empty());
     }
 
@@ -149,23 +280,119 @@ mod tests {
 
         let first = std::env::temp_dir().join("lightcraft-finder-chooser.dng");
         sender.open(vec![first.clone()]);
-        finder.update(&mut app, &ctx);
+        finder.update(&mut app, &ctx, false);
         assert!(finder.has_files());
+        finish_probe(&mut finder, &mut app);
+        finder.update(&mut app, &ctx, false);
         assert_eq!(app.library_problem.as_ref().map(|problem| problem.pending_import.len()), Some(0));
 
         app.notices.clear();
         sender.open(vec![first.clone()]);
-        finder.update(&mut app, &ctx);
+        finder.update(&mut app, &ctx, false);
+        finish_probe(&mut finder, &mut app);
+        finder.update(&mut app, &ctx, false);
         assert_eq!(app.library_problem.take().map(|problem| problem.pending_import), Some(vec![first.to_string_lossy().into_owned()]));
 
         let second = first.with_file_name("lightcraft-finder-busy.dng");
         assert!(lightcraft_ui_egui::import::start_paths(&mut app, vec![first.to_string_lossy().into_owned()]).is_ok());
-        sender.open(vec![second.clone()]);
-        finder.update(&mut app, &ctx);
-        sender.open(vec![second.clone()]);
-        finder.update(&mut app, &ctx);
+        for _ in 0..2 {
+            sender.open(vec![second.clone()]);
+            finder.update(&mut app, &ctx, false);
+            finish_probe(&mut finder, &mut app);
+            finder.update(&mut app, &ctx, false);
+        }
         assert_eq!(app.waiting_import.files, [second.to_string_lossy().into_owned()]);
         assert!(app.import.is_some());
         assert!(!finder.has_files());
+    }
+
+    fn click_quit(h: &mut Headless, button: &str) {
+        assert!(h.step_until(TEST_LIMIT, |h| h.app.widgets.iter().any(|(id, _)| id == button)));
+        h.step();
+        assert_eq!(h.request("ui.clickWidget", serde_json::json!({"id": button}), TEST_LIMIT)["ok"], true);
+        for _ in 0..4 {
+            h.step();
+        }
+    }
+
+    #[test]
+    fn quit_anyway_discards_finder_opens_held_or_still_classifying() {
+        let (mut finder, sender) = Finder::new();
+        let app = LightcraftApp::new(Session::new(), Services::default());
+        let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+        let ctx = h.view.ctx.clone();
+        h.app.notices.push(Notice::new(notices::SETTINGS_FILE_PROBLEM, "Test notice"));
+        let held = std::env::temp_dir().join("lightcraft-finder-held.dng");
+        sender.open(vec![held]);
+        finder.update(&mut h.app, &ctx, false);
+        finish_probe(&mut finder, &mut h.app);
+
+        sender.open(vec![std::env::temp_dir().join("lightcraft-finder-classifying.dng")]);
+        sender.quit();
+        assert!(finder.update(&mut h.app, &ctx, false));
+        assert!(!h.app.may_close_after_saving_edits(&ctx));
+        assert!(matches!(h.app.quit_prompt, Some(QuitPrompt::Tasks(_))));
+        click_quit(&mut h, "button:quitAnyway");
+        assert!(h.quit_requested());
+        assert!(h.app.quit_prompt.is_none());
+
+        finder.update(&mut h.app, &ctx, false);
+        if let Some(probe) = &finder.probe {
+            let result = probe.result.recv_timeout(TEST_LIMIT).ok().flatten();
+            finder.finish_probe(result, &mut h.app.notices);
+        }
+        finder.update(&mut h.app, &ctx, false);
+        assert!(!finder.has_files());
+        assert!(h.app.waiting_import.files.is_empty() && h.app.import.is_none());
+        assert!(h.app.may_close_after_saving_edits(&ctx));
+    }
+
+    #[test]
+    fn window_close_waits_for_finder_opens_after_they_reach_the_chooser() {
+        let (mut finder, sender) = Finder::new();
+        let mut app = LightcraftApp::new(Session::new(), Services::default());
+        let ctx = egui::Context::default();
+        app.library_problem = Some(library_problem::LibraryProblem::choose_later(&app.ui.settings));
+        sender.open(vec![std::env::temp_dir().join("lightcraft-finder-close.dng")]);
+        finder.update(&mut app, &ctx, false);
+        finish_probe(&mut finder, &mut app);
+        finder.update(&mut app, &ctx, false);
+        assert!(!finder.has_files());
+
+        let mut raw = egui::RawInput::default();
+        raw.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+        let _ = ctx.run_logic(&raw, |ctx| app.logic(ctx));
+        assert!(matches!(app.quit_prompt, Some(QuitPrompt::Tasks(_))));
+    }
+
+    #[test]
+    fn cancel_quit_keeps_finder_open_and_it_imports_after_the_prompt() {
+        let (mut finder, sender) = Finder::new();
+        let app = LightcraftApp::new(Session::new().with_fs(), Services::default());
+        let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+        let ctx = h.view.ctx.clone();
+        let path = std::env::temp_dir().join(format!("lightcraft-finder-cancel-{}.png", std::process::id()));
+        let img = lightcraft_raster::Rgba8 { width: 8, height: 8, data: vec![[120, 61, 9, 255]; 64] };
+        let bytes = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default());
+        assert!(bytes.is_ok_and(|png| std::fs::write(&path, png).is_ok()));
+
+        sender.open(vec![path.clone()]);
+        finder.update(&mut h.app, &ctx, true);
+        assert!(!h.app.may_close_after_saving_edits(&ctx));
+        assert!(matches!(h.app.quit_prompt, Some(QuitPrompt::Tasks(_))));
+        finish_probe(&mut finder, &mut h.app);
+        finder.update(&mut h.app, &ctx, false);
+        assert!(finder.has_files() && h.app.import.is_none() && h.app.waiting_import.files.is_empty());
+
+        click_quit(&mut h, "button:quitCancel");
+        assert!(!h.quit_requested());
+        assert!(h.app.quit_prompt.is_none());
+        assert!(h.settle(TEST_LIMIT));
+        finder.update(&mut h.app, &ctx, false);
+        assert!(!finder.has_files());
+        assert_eq!(h.app.waiting_import.files, [path.to_string_lossy().into_owned()]);
+        assert!(h.step_until(TEST_LIMIT, |h| h.app.session.catalog.len() == 1 && h.app.import.is_none()));
+        assert!(h.settle(TEST_LIMIT));
+        let _ = std::fs::remove_file(path);
     }
 }
