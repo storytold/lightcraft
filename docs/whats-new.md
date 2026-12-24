@@ -38,6 +38,11 @@
   message at the end now counts it as skipped, as it does for a photo whose file is missing. Before, the export
   finished with fewer slides and said nothing.
 
+### Dragging a tone curve point no longer moves it sideways between close neighbours
+- In a tone curve with points very close together (from an imported preset, a sidecar or an agent), dragging a point
+  up or down also moved it sideways, to the middle between its neighbours or away from the closer one. It now keeps
+  its place, and still can't be dragged past a neighbour.
+
 ### An export goes on after a photo that fails
 - In the desktop app, `app.export` for several photos without `background: true` stopped at the first photo that
   failed while it was exported (a missing original, for one) and didn't say which files it had written. It now
