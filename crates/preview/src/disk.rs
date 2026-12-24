@@ -310,17 +310,20 @@ impl DiskCache {
     }
 
     pub fn get(&self, key: Hash128) -> Option<Rgba8> {
+        // Recency for pruning, without a write for every read: it is remembered here for this session, and only a
+        // file that was not used for a long while has its date brought forward (for the sessions after). Noted before
+        // the file is opened: a sweep looks at it just before it removes a file, so it keeps one read since, or
+        // removes it before this read opens it (a miss, rendered again). Only a read in the moment between that look
+        // and the removal loses the file, after it was given the picture.
+        self.read.lock().unwrap_or_else(|e| e.into_inner()).insert(key.0);
         let Some((p, bytes)) = self.read(key) else {
+            self.read.lock().unwrap_or_else(|e| e.into_inner()).remove(&key.0);
             self.misses.fetch_add(1, Ordering::Relaxed);
             return None;
         };
         match decode_jpeg(&bytes) {
             Some(img) => {
                 self.hits.fetch_add(1, Ordering::Relaxed);
-                // Recency for pruning, without a write for every read: it is remembered here for
-                // this session, and only a file that was not used for a long while has its date
-                // brought forward (for the sessions after).
-                self.read.lock().unwrap_or_else(|e| e.into_inner()).insert(key.0);
                 let now = std::time::SystemTime::now();
                 let unused = std::fs::metadata(&p).and_then(|m| m.modified()).ok().and_then(|at| now.duration_since(at).ok());
                 if unused.is_some_and(|d| d > STALE) && self.writable() {
@@ -338,6 +341,7 @@ impl DiskCache {
                 Some(img)
             }
             None => {
+                self.read.lock().unwrap_or_else(|e| e.into_inner()).remove(&key.0);
                 if self.writable() {
                     log::warn!("preview cache: dropping unreadable {}", p.display());
                     let _ = std::fs::remove_file(&p);
@@ -712,24 +716,37 @@ impl DiskCache {
     /// Remove the file at `p` if it is still a file `still` picks, looked at again under the lock a write replaces
     /// its file under, and take its bytes off the total under that lock too. A write that came since `p` was looked
     /// at made it another file (newer, which `still` sees by its date) and stays; one that comes after waits, and
-    /// counts its new file in full. Returns the bytes removed; `None`: nothing was removed.
-    fn remove_if(&self, p: &Path, still: &dyn Fn(&std::fs::Metadata) -> bool) -> Option<u64> {
+    /// counts its new file in full. Returns the bytes removed; `Ok(None)`: nothing to remove (no file there, or not
+    /// one `still` picks); `Err`: it could not be looked at or removed, and may still be there.
+    fn remove_if(&self, p: &Path, still: &dyn Fn(&std::fs::Metadata) -> bool) -> std::io::Result<Option<u64>> {
+        let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
         let mut total = self.total.lock().unwrap_or_else(|e| e.into_inner());
         // a shard that is a symlink (or junction) leads outside the cache, also one made so since it was listed:
-        // nothing is removed through it
-        if !p.parent().is_some_and(is_real_dir) {
-            return None;
+        // nothing is removed through it (as `is_real_dir`, but one that could not be looked at is an error)
+        match p.parent().map(std::fs::symlink_metadata) {
+            Some(Ok(m)) if m.is_dir() => {}
+            Some(Err(e)) if !gone(&e) => return Err(e),
+            _ => return Ok(None),
         }
         // (`symlink_metadata`: a link planted under the name is not the cache's file, and is left alone)
-        let m = std::fs::symlink_metadata(p).ok().filter(|m| m.is_file() && still(m))?;
-        std::fs::remove_file(p).ok()?;
+        let m = match std::fs::symlink_metadata(p) {
+            Ok(m) if m.is_file() && still(&m) => m,
+            Ok(_) => return Ok(None),
+            Err(e) if gone(&e) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        match std::fs::remove_file(p) {
+            Ok(()) => {}
+            Err(e) if gone(&e) => return Ok(None),
+            Err(e) => return Err(e),
+        }
         // (a file a clear left to delete is not in the size any more: nothing to take off for it)
         if !self.gone(m.modified().ok())
             && let Some(total) = total.as_mut()
         {
             *total = total.saturating_sub(m.len());
         }
-        Some(m.len())
+        Ok(Some(m.len()))
     }
 
     /// Whether everything in the folder is the cache's: its own marks, and shard folders that
@@ -806,26 +823,34 @@ impl DiskCache {
     }
 
     /// Remove the pictures kept under `keys` (under the name they have now or the one of before), for pictures that
-    /// nothing will ask for again: a photo that left the library (issue #4690). Returns how many files went. Only
-    /// the named files are touched: no listing, one removal for each name.
-    pub fn remove(&self, keys: &[Hash128]) -> usize {
+    /// nothing will ask for again: a photo that left the library (issue #4690), when they are dated before `before`
+    /// (when that was decided). A file written since is somebody's again (a photo that came back, or another one that
+    /// shows the same) and stays. (A network drive dates files by its own clock: one that is off by a while makes a
+    /// file written since go, which is rendered again, or one of before stay, which a sweep takes later.) Returns how
+    /// many files went. Only the named files are touched: no listing, one removal for each name.
+    pub fn remove(&self, keys: &[Hash128], before: std::time::SystemTime) -> usize {
         if !self.writable() {
             return 0;
         }
+        let older = |m: &std::fs::Metadata| m.modified().is_ok_and(|at| at < before);
         let mut files = 0usize;
+        let mut gone = Vec::new();
         for (done, key) in keys.iter().enumerate() {
             // (the gate may close midway: a share mounted over the library)
             if !self.may_go_on(done) {
                 break;
             }
             // (each under the lock a write takes: one let through before is on disk now, and goes)
-            for p in [self.path(*key), self.named(*key, OLD_EXT)] {
-                files += usize::from(self.remove_if(&p, &|_| true).is_some());
+            let removed =
+                [self.path(*key), self.named(*key, OLD_EXT)].iter().filter(|p| self.remove_if(p, &older).is_ok_and(|r| r.is_some())).count();
+            if removed > 0 {
+                files += removed;
+                gone.push(key.0);
             }
         }
         let mut read = self.read.lock().unwrap_or_else(|e| e.into_inner());
-        for key in keys {
-            read.remove(&key.0);
+        for key in gone {
+            read.remove(&key);
         }
         files
     }
@@ -875,7 +900,8 @@ impl DiskCache {
     /// however big the cache. `stop` is asked before each shard and every [`TIDY_GATE_EVERY`] files listed or
     /// removed: it may wait (for the photo on screen) and says whether to give up. `progress` is told (shards done,
     /// of). `None`: given up or the gate is closed; what was removed until then stays removed. A folder or entry
-    /// that could not be read is gone past and counted in [`Swept::unread`]: the sweep did not see all of the cache.
+    /// that could not be read is gone past and counted in [`Swept::unread`], and a file that could not be removed in
+    /// [`Swept::failed`]: the sweep did not do all of the cache.
     ///
     /// For a background thread: a big cache is hundreds of thousands of files.
     pub fn sweep(
@@ -885,13 +911,15 @@ impl DiskCache {
         stop: &dyn Fn() -> bool,
         progress: &dyn Fn(usize, usize),
     ) -> Option<Swept> {
-        let read = self.read.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        // (the reads of this session as they are at each look, not as they were when the pass began: `get` notes a
+        // read before it opens the file, so one read since the listing is kept)
+        let read = |k: u128| self.read.lock().unwrap_or_else(|e| e.into_inner()).contains(&k);
         let gone = |name: &str, key: Option<u128>, m: &std::fs::Metadata| {
             if m.modified().is_ok_and(|at| at >= unused_before) {
                 return false;
             }
             let temp = name.split_once('.').is_some_and(|(_, ext)| ext.starts_with("tmp"));
-            let wanted = key.is_some_and(|k| keep(k) || read.contains(&k));
+            let wanted = key.is_some_and(|k| keep(k) || read(k));
             temp || !wanted
         };
         // (a write since the listing only makes a file newer, which this keeps: the same test serves both looks)

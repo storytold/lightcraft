@@ -16,6 +16,10 @@
 //!   current look but was used lately (a preset browser's thumbnails, face tiles, a look one may go back to) stays.
 //!   It has a row in the activity stack that can stop it, waits while the photo on screen is being made
 //!   (`prep::wait_for_foreground`), and goes one shard folder at a time.
+//!
+//! Both do what they can and leave the rest: a removal stops when the cache is closed, and a file that can't be
+//! removed stays. What a removal leaves is no photo's look, so a sweep takes it once it is unused for long enough; a
+//! sweep that could not read or remove everything is not noted, so the next open sweeps again.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
@@ -118,24 +122,43 @@ impl ContentIndex {
 /// retired cache is noticed: on a network drive each removal is a round trip).
 const REMOVE_TURN: usize = 64;
 
+/// A key to remove ([`remove_in_turns`]) and the photo (by its id) it was a picture of: sorted by key, a picture of
+/// more than one of the photos once for each.
+type Dead = (Hash128, u64);
+
 /// Remove the last [`REMOVE_TURN`] of `keys` from `disk` now, and the rest in turns after the writes queued
 /// meanwhile: the writer thread also saves new thumbnails, and deleting a large folder is many thousands of
-/// removals (each a round trip on a network drive), which must not keep those waiting. `removed` files went in the
-/// turns before, of `photos` photos.
-fn remove_in_turns(disk: &lightcraft_preview::DiskCache, cache: Weak<PreviewCache>, mut keys: Vec<Hash128>, removed: usize, photos: usize) {
+/// removals (each a round trip on a network drive), which must not keep those waiting. Only files dated before
+/// `before`, when the photos left, go ([`lightcraft_preview::DiskCache::remove`]): one written since is somebody's
+/// again. A picture of a photo that came back meanwhile (an undo) stays. `removed` files went in the turns before, of
+/// `photos` photos.
+fn remove_in_turns(
+    disk: &lightcraft_preview::DiskCache,
+    cache: Weak<PreviewCache>,
+    mut keys: Vec<Dead>,
+    before: std::time::SystemTime,
+    removed: usize,
+    photos: usize,
+) {
     // (the work doesn't hold the cache: one retired since, whose folder may be another cache's by now, is left alone)
-    if cache.upgrade().is_none_or(|c| c.generation() == u64::MAX) {
-        return;
+    let Some(c) = cache.upgrade().filter(|c| c.generation() != u64::MAX) else { return };
+    // (the turn's keys are taken off the end: the rest stays where it is, not copied for each turn. A key's photos
+    // are all in the one turn)
+    let mut at = keys.len().saturating_sub(REMOVE_TURN);
+    while at > 0 && keys[at - 1].0 == keys[at].0 {
+        at -= 1;
     }
-    // (the turn's keys are taken off the end: the rest stays where it is, not copied for each turn)
-    let turn = keys.split_off(keys.len().saturating_sub(REMOVE_TURN));
-    let removed = removed + disk.remove(&turn);
+    let turn = keys.split_off(at);
+    let dead: Vec<Hash128> =
+        turn.chunk_by(|a, b| a.0 == b.0).filter(|of| of.iter().all(|(_, photo)| c.photo_left(*photo))).map(|of| of[0].0).collect();
+    drop(c);
+    let removed = removed + disk.remove(&dead, before);
     if keys.is_empty() {
         log::debug!("thumbnail cache: {removed} files of {photos} photos that left the library removed");
         return;
     }
     if let Some(c) = cache.upgrade() {
-        c.after_writes(Box::new(move |disk| remove_in_turns(disk, cache, keys, removed, photos)));
+        c.after_writes(Box::new(move |disk| remove_in_turns(disk, cache, keys, before, removed, photos)));
     }
 }
 
@@ -179,17 +202,24 @@ impl Session {
         let photos = gone.iter().map(|(p, _)| p.id).collect::<HashSet<_>>().len();
         let cache = self.media.rendered.clone();
         // (before the removal is queued: a render of one of them under way now writes before the removal looks, or
-        // not at all)
+        // not at all; so what is written after `before` is somebody else's)
         cache.leave(gone.iter().map(|(p, _)| p.id.0));
+        let before = std::time::SystemTime::now();
         let weak = Arc::downgrade(&cache);
         cache.after_writes(Box::new(move |disk| {
             let mut kept = Vec::new();
             keys_of(&staying, &mut kept);
             let kept = sorted(kept);
-            let mut dead = Vec::new();
-            keys_of(&gone, &mut dead);
-            let dead: Vec<Hash128> = sorted(dead).into_iter().filter(|k| kept.binary_search(k).is_err()).map(Hash128).collect();
-            remove_in_turns(disk, weak, dead, 0, photos);
+            let mut dead: Vec<Dead> = Vec::new();
+            let mut keys = Vec::new();
+            for (p, salts) in &gone {
+                keys.clear();
+                disk_keys(p, *salts, &mut keys);
+                dead.extend(keys.iter().filter(|k| kept.binary_search(&k.0).is_err()).map(|k| (*k, p.id.0)));
+            }
+            dead.sort_unstable_by_key(|(k, photo)| (k.0, *photo));
+            dead.dedup();
+            remove_in_turns(disk, weak, dead, before, 0, photos);
         }));
     }
 
@@ -287,7 +317,8 @@ impl Session {
 #[cfg(not(target_arch = "wasm32"))]
 /// Sweep `disk` for the files nothing uses ([`lightcraft_preview::DiskCache::sweep`]), keeping every picture of
 /// `photos`' current looks and what `keep` says. `stopped` may wait and says whether to give up;
-/// `progress` is told (done, of). Marks the cache swept when it went through all of it and could read all of it.
+/// `progress` is told (done, of). Marks the cache swept when it went through all of it and could read and remove
+/// all it had to.
 /// `None`: given up.
 pub(crate) fn sweep(
     disk: &lightcraft_preview::DiskCache,
@@ -309,9 +340,10 @@ pub(crate) fn sweep(
     let live = sorted(keys);
     let keyed = t0.elapsed();
     let swept = disk.sweep(&|k| live.binary_search(&k).is_ok(), keep.since, stopped, progress)?;
-    // (a folder that could not be read is swept at the next open, not a week later; and a pass that kept files
-    // unused for longer than the weekly sweep would, Remove Unused in a library open for weeks, is not one)
-    if swept.unread == 0 && keep.weekly {
+    // (a folder that could not be read, or a file that could not be removed, is swept at the next open, not a week
+    // later; and a pass that kept files unused for longer than the weekly sweep would, Remove Unused in a library
+    // open for weeks, is not one)
+    if swept.unread == 0 && swept.failed == 0 && keep.weekly {
         disk.mark_swept();
     }
     log::info!(
@@ -320,10 +352,10 @@ pub(crate) fn sweep(
         keyed.as_secs_f64(),
         swept.files,
         swept.bytes as f64 / (1 << 20) as f64,
-        if swept.unread == 0 {
+        if swept.unread == 0 && swept.failed == 0 {
             String::new()
         } else {
-            format!("; {} folders or files could not be read, swept again at the next open", swept.unread)
+            format!("; {} folders or files could not be read and {} files not removed, swept again at the next open", swept.unread, swept.failed)
         },
     );
     Some(swept)
