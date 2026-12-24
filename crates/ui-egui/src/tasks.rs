@@ -11,11 +11,16 @@ use crate::LightcraftApp;
 /// Applies a task's result to the app (on the UI thread).
 type Finish = Box<dyn FnOnce(&mut LightcraftApp, &egui::Context) + Send>;
 
+/// Writes how far a task is into its row.
+type Follow = Box<dyn Fn(&lightcraft_engine::activity::TaskGuard) + Send>;
+
 struct Task {
     label: String,
     rx: Receiver<Finish>,
     /// Its row in the activity stack (none for quiet tasks); goes with the task.
-    _guard: Option<lightcraft_engine::activity::TaskGuard>,
+    guard: Option<lightcraft_engine::activity::TaskGuard>,
+    /// Brings the row up to date ([`follow`]).
+    follow: Option<Follow>,
 }
 
 /// The background tasks in flight.
@@ -76,6 +81,14 @@ pub fn spawn_tracked<T: Send + 'static>(
     start(app, label, Some(guard), move || work(handle), done)
 }
 
+/// Every frame until the task just started is done, `each` brings its row up to date: for work that counts what it did
+/// itself, rather than through the handle [`spawn_tracked`] gives it.
+pub(crate) fn follow(app: &mut LightcraftApp, each: impl Fn(&lightcraft_engine::activity::TaskGuard) + Send + 'static) {
+    if let Some(task) = app.tasks.running.last_mut() {
+        task.follow = Some(Box::new(each));
+    }
+}
+
 /// Run `work` on a worker thread and list it in `app.tasks` with its activity row (if any).
 fn start<T: Send + 'static>(
     app: &mut LightcraftApp,
@@ -97,7 +110,7 @@ fn start<T: Send + 'static>(
     std::thread::Builder::new().name(format!("lc-task-{label}")).spawn(job).map_err(|e| format!("{label}: could not start: {e}"))?;
     #[cfg(target_arch = "wasm32")]
     job();
-    app.tasks.running.push(Task { label: label.to_string(), rx, _guard: guard });
+    app.tasks.running.push(Task { label: label.to_string(), rx, guard, follow: None });
     Ok(())
 }
 
@@ -111,7 +124,14 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
                 app.tasks.running.remove(i);
                 finish(app, ctx);
             }
-            Err(TryRecvError::Empty) => i += 1,
+            Err(TryRecvError::Empty) => {
+                let task = &app.tasks.running[i];
+                if let (Some(follow), Some(guard)) = (&task.follow, &task.guard) {
+                    follow(guard);
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                }
+                i += 1;
+            }
             Err(TryRecvError::Disconnected) => {
                 // the worker died (a panic, already logged)
                 let t = app.tasks.running.remove(i);

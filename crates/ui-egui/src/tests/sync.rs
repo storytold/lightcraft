@@ -534,6 +534,7 @@ fn an_agents_scan_and_synchronize_leave_the_window_going() {
     let dir = Scratch::new("agent-worker");
     let mut h = changed_folder(&dir);
     let (answer, gate) = ask_with_reads_held(&mut h, "folder.scanChanges", json!({"path": dir.path("trip")}));
+    assert!(h.step_until(T, |h| h.app.session.activity.list().iter().any(|r| r.total > 0)), "its row says how much there is to check");
     gate.store(true, Ordering::Relaxed);
     let r = answered(&mut h, &answer);
     assert_eq!((r["result"]["new"].as_array().map(Vec::len), r["result"]["missing"].as_array().map(Vec::len)), (Some(1), Some(1)), "{r}");
@@ -548,6 +549,37 @@ fn an_agents_scan_and_synchronize_leave_the_window_going() {
     assert_eq!((&r["result"]["imported"], &r["result"]["removed"]), (&json!(2), &json!(1)), "{r}");
     assert_eq!(in_library(&h), vec!["a.png", "c.png", "d.png"]);
     assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step");
+    let journal = h.app.session.execute("journal.list", &json!({"limit": 1})).unwrap();
+    assert_eq!(journal, json!([{"command": "folder.synchronize", "params": {"path": dir.path("trip"), "removeMissing": true}}]));
+}
+
+/// A synchronize right after a scan does what the scan found, not what came since.
+#[test]
+fn an_agents_synchronize_acts_on_its_scan() {
+    let dir = Scratch::new("agent-known");
+    let mut h = changed_folder(&dir);
+    let ask = |h: &mut Headless, command: &str| h.request("engine.execute", json!({"command": command, "params": {"path": dir.path("trip")}}), T);
+    let r = ask(&mut h, "folder.scanChanges");
+    assert_eq!(r["ok"], true, "{r}");
+    write_png(&dir.path("trip/d.png"), 4);
+    let r = ask(&mut h, "folder.synchronize");
+    assert_eq!(r["result"]["imported"], 1, "{r}");
+    assert_eq!(in_library(&h), vec!["a.png", "b.png", "c.png"], "d came after the scan");
+}
+
+/// The window goes on while an agent's synchronize scans: a photo rated meanwhile doesn't make it fail, the folder is
+/// scanned again.
+#[test]
+fn an_agents_synchronize_scans_again_when_a_photo_changed_meanwhile() {
+    let dir = Scratch::new("agent-again");
+    let mut h = changed_folder(&dir);
+    let (answer, gate) = ask_with_reads_held(&mut h, "folder.synchronize", json!({"path": dir.path("trip")}));
+    let a = h.app.session.catalog.photos().find(|p| p.file_name == "a.png").unwrap().id;
+    h.app.run("photo.rate", json!({"ids": [a.0], "rating": 3})).unwrap();
+    gate.store(true, Ordering::Relaxed);
+    let r = answered(&mut h, &answer);
+    assert_eq!(r["result"]["imported"], 1, "{r}");
+    assert_eq!(h.app.session.catalog.photo(a).unwrap().rating, 3);
 }
 
 #[test]
@@ -608,15 +640,33 @@ fn an_agents_refused_synchronize_leaves_no_scan_to_confirm() {
     assert_eq!(in_library(&h), vec!["a.png", "b.png"], "nothing was brought in or removed");
 }
 
-/// The answer an agent gets for a run whose worker hands over `step` and ends, with `before` done to the app first.
+/// The answer an agent gets for a run whose worker hands over `step` and ends with one of two pieces of work done, with
+/// `before` done to the app first.
 fn answer_to_run(h: &mut Headless, before: impl FnOnce(&mut LightcraftApp), step: lightcraft_engine::sync::SyncStep) -> serde_json::Value {
-    let worker = crate::sync::ending_run(&mut h.app, "trip", (1, 1));
+    let worker = crate::sync::ending_run(&mut h.app, "trip", (1, 2));
     let (reply, answer) = std::sync::mpsc::channel();
-    crate::sync::answer_when_done(&mut h.app, reply);
+    crate::sync::answer_when_done(&mut h.app, crate::sync::Asked { params: json!({}), reply });
     before(&mut h.app);
     worker.send(step).unwrap();
     drop(worker);
     answered(h, &answer)
+}
+
+#[test]
+fn an_agents_synchronize_stopped_at_work_says_what_it_did_until_then() {
+    let dir = Scratch::new("agent-stop-run");
+    let mut h = changed_folder(&dir);
+    let b = h.app.session.catalog.photos().find(|p| p.file_name == "b.png").unwrap();
+    let gone = lightcraft_engine::sync::FolderPhoto { id: b.id.0, path: b.library_file().unwrap().to_string() };
+    let stop = |app: &mut LightcraftApp| {
+        let rows = app.session.activity.list();
+        assert_eq!(rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(), ["Synchronizing folder"]);
+        app.session.activity.cancel(rows[0].id).unwrap();
+    };
+    let r = answer_to_run(&mut h, stop, lightcraft_engine::sync::SyncStep::Remove(vec![gone]));
+    let why = r["error"].to_string();
+    assert!(r["ok"] == false && why.contains("stopped") && why.contains("removed"), "{r}");
+    assert_eq!(in_library(&h), vec!["a.png"], "what was handed over is done");
 }
 
 #[test]
