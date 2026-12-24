@@ -439,9 +439,10 @@ invalid params, -32002 resource not found).
 With `--library`, a command whose change can't be written to disk (disk full, …) is an error too:
 `saved in memory but not written to disk: <reason>; LightCraft will retry` — the change is applied in the session and
 written by the next successful save (see [control-protocol.md](control-protocol.md#when-the-library-cant-be-saved)).
-Edit In (`photo.editExternal`) is the exception: it returns the copies it made with that error as `notSaved` in the
-result, and so do `photo.trashFiles` and `library.emptyRecentlyDeleted` when they erased files for good (the report
-of them). `command_batch` counts such a step as failed (so it stops there by default), as does `lightcraft-cli run`.
+The exceptions are Edit In (`photo.editExternal`), which returns the copies it made with that error as `notSaved` in
+the result, and `photo.trashFiles` and `library.emptyRecentlyDeleted` when they erased files for good, which return the
+report of them the same way. `command_batch` counts such a step as failed (so it stops there by default), as does
+`lightcraft-cli run`.
 
 Use `command_run` with `photo.labHistogram` to count CIE Lab samples in
 a render of the photo with its stored edits. It takes an optional photo `id`,
