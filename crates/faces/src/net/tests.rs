@@ -190,6 +190,21 @@ fn a_failing_accelerator_falls_back_to_the_cpu_mid_run() {
     assert_eq!(net.dropped(), None, "and forgotten once a device is used again");
 }
 
+#[test]
+fn a_late_failure_of_a_replaced_accelerator_leaves_the_new_one() {
+    let (g, x) = two_convs();
+    let net = Net::new(g).unwrap();
+    let attach = || {
+        net.attach_checked(Arc::new(Fake { skew: 0.0, fail_after: usize::MAX.into() }), &x, 1e-4, false).unwrap();
+        net.accelerator().unwrap()
+    };
+    let old = attach();
+    let new = attach();
+    net.give_up(&old, "device lost");
+    assert!(net.accelerator().is_some_and(|a| Arc::ptr_eq(&a, &new)));
+    assert_eq!(net.dropped(), None);
+}
+
 /// An accelerator that runs whole programs with plain loops (the definition of each step), counting its calls;
 /// `poison` makes it give a value that is not finite.
 struct ProgramFake {

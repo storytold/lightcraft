@@ -206,11 +206,12 @@ impl Net {
         *self.accelerator.write().unwrap_or_else(PoisonError::into_inner) = Slot::default();
     }
 
-    /// Run on the CPU from now on because the accelerator failed: `why` is kept for [`Self::dropped`].
-    fn give_up(&self, why: &str) {
+    /// Run on the CPU from now on because `failed` did: `why` is kept for [`Self::dropped`]. A run that started on an
+    /// accelerator replaced since then says nothing about the one in use, which stays.
+    fn give_up(&self, failed: &Arc<dyn Accelerator>, why: &str) {
         let mut slot = self.accelerator.write().unwrap_or_else(PoisonError::into_inner);
-        if slot.attached.take().is_some() {
-            slot.dropped = Some(why.to_string());
+        if slot.attached.as_ref().is_some_and(|a| Arc::ptr_eq(a, failed)) {
+            *slot = Slot { attached: None, dropped: Some(why.to_string()) };
         }
     }
 
@@ -222,11 +223,11 @@ impl Net {
             Ok(Some(out)) if out.len() == job.cout * job.oh * job.ow => Ok(Some(Tensor::new(vec![1, job.cout, job.oh, job.ow], out)?)),
             Ok(None) => Ok(None),
             Ok(Some(_)) => {
-                self.give_up("a layer's result had the wrong size");
+                self.give_up(&accelerator, "a layer's result had the wrong size");
                 Ok(None)
             }
             Err(why) => {
-                self.give_up(&why);
+                self.give_up(&accelerator, &why);
                 Ok(None)
             }
         }
@@ -274,7 +275,7 @@ impl Net {
             Ok(Some(outs)) => outs,
             Ok(None) => return Ok(None),
             Err(why) => {
-                self.give_up(&why);
+                self.give_up(&accelerator, &why);
                 return Ok(None);
             }
         };
@@ -300,7 +301,7 @@ impl Net {
         }
         if gathered.is_none() {
             // the device is not trusted any more
-            self.give_up("the results had the wrong size or values that are not numbers");
+            self.give_up(&accelerator, "the results had the wrong size or values that are not numbers");
         }
         Ok(gathered)
     }
