@@ -36,6 +36,7 @@ impl LightcraftApp {
         if theme::current(ctx) != Some(wanted) {
             theme::apply_kind(ctx, wanted);
         }
+        crate::motion::sync_tooltips(ctx, self.ui.settings.show_tooltips);
     }
 
     /// Back from an external editor: pick up the files it saved. Reads `i.focused`, which

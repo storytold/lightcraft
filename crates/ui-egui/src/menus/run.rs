@@ -854,6 +854,15 @@ fn ui_commands_2(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             app.ui.settings.reduce_motion = if follow == Some(true) { None } else { Some(on.unwrap_or(!app.reduce_motion())) };
             Ok(json!({"on": app.reduce_motion(), "followsSystem": app.ui.settings.reduce_motion.is_none()}))
         }
+        "view.tooltips" => {
+            // {on?}; no params toggles. Off, no control shows a tooltip.
+            let on = match bool_param(id, p, "on") {
+                Ok(on) => on,
+                Err(e) => return Some(Err(e)),
+            };
+            app.ui.settings.show_tooltips = on.unwrap_or(!app.ui.settings.show_tooltips);
+            Ok(json!({"on": app.ui.settings.show_tooltips}))
+        }
         "view.faceBoxes" => {
             app.ui.face_boxes = p.get("show").and_then(Value::as_bool).unwrap_or(!app.ui.face_boxes);
             Ok(json!({"show": app.ui.face_boxes}))

@@ -89,6 +89,8 @@ pub(super) fn prepare(app: &LightcraftApp, ctx: &egui::Context) {
     root.mode = if kind.is_dark() { craft::theme::ModeChoice::Dark } else { craft::theme::ModeChoice::Light };
     root.scale = Scale::new(ctx.zoom_factor());
     root.tab_toggles_chrome = false;
+    // Settings ▸ Interface ▸ Show tooltips, for the framework's controls (egui's own: `motion::sync_tooltips`)
+    root.tooltips = app.ui.settings.show_tooltips;
     let mut input = FrameInput::new(root).commands(crate::shortcuts::framework_commands(&app.ui.settings.keymap));
     // The framework's own words (menus, tooltips, dialog titles, table headers) in LightCraft's language, for the
     // whole window; English keeps the framework's own, with a host that names the app.

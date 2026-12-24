@@ -247,6 +247,10 @@ pub struct AppSettings {
     /// (`view.reduceMotion`; see [`crate::motion`]). `None`: follow the system's Reduce Motion until
     /// the user chooses.
     pub reduce_motion: Option<bool>,
+    /// Settings ▸ Interface ▸ Show tooltips (`view.tooltips`): off, hovering a control shows no tooltip anywhere in the
+    /// app (the framework's controls through `RootEnv::tooltips`, egui's own
+    /// through [`crate::motion::sync_tooltips`]).
+    pub show_tooltips: bool,
     /// The answer to the first-launch offer of the lens database (Download / Not Now; Settings ▸ General ▸ Lens
     /// profiles changes it). A value this version doesn't read asks again.
     #[serde(deserialize_with = "lenient")]
@@ -328,6 +332,7 @@ impl Default for AppSettings {
             frame_method: "auto".to_string(),
             lightroom_import: LightroomImport::Ask,
             reduce_motion: None,
+            show_tooltips: true,
             lens_database: Default::default(),
             temp_scale: Default::default(),
         }
