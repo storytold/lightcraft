@@ -43,12 +43,24 @@ fn check_interaction(app: &LightcraftApp, p: &Value) -> Result<(), String> {
     }
 }
 
+const ADJUSTING: &str = "Find Film Defects was not applied because the photo is being adjusted; try again";
+
+/// Whether an interaction (a slider drag, say) is open on the photo of `plan`.
+fn being_adjusted(app: &LightcraftApp, plan: &engine::Plan) -> bool {
+    app.session.interaction.as_ref().is_some_and(|i| i.photo == plan.id)
+}
+
 fn start(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     if app.tasks.is_running(LABEL) {
         return Err(crate::i18n::tr(RUNNING).to_string());
     }
     check_interaction(app, p)?;
     let plan = engine::plan(&mut app.session, p, ID).map_err(|e| e.to_string())?;
+    // (refused before the search: whether the adjustment is over when it ends depends on how long it takes)
+    if being_adjusted(app, &plan) {
+        return Err(crate::i18n::tr(ADJUSTING).to_string());
+    }
+    let scope = p.get("interaction").cloned().unwrap_or_default();
     let read = read_from(app, &plan);
     let cancel = Arc::new(AtomicBool::new(false));
     let flag = cancel.clone();
@@ -65,6 +77,8 @@ fn start(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
         move |app, ctx, (plan, found)| {
             // a stop that came after the worker finished still stops the apply
             let found = if stopped.load(Ordering::Relaxed) { Err("cancelled".to_string()) } else { found };
+            // the call belongs to the interaction it named, on any photo: it adds nothing once that one is over
+            let found = found.and_then(|found| check_interaction(app, &json!({"interaction": scope})).map(|()| found));
             let result = found.and_then(|found| apply(app, &plan, &read, found));
             finish(app, ctx, plan.id, result);
         },
@@ -167,8 +181,8 @@ fn apply(app: &mut LightcraftApp, plan: &engine::Plan, read: &Option<Read>, foun
         return Err(crate::i18n::tr("Find Film Defects was not applied because the photo changed; try again").to_string());
     }
     // (the engine refuses this too, in words for a caller that gave it parameters)
-    if !found.spots.is_empty() && app.session.interaction.as_ref().is_some_and(|i| i.photo == plan.id) {
-        return Err(crate::i18n::tr("Find Film Defects was not applied because the photo is being adjusted; try again").to_string());
+    if !found.spots.is_empty() && being_adjusted(app, plan) {
+        return Err(crate::i18n::tr(ADJUSTING).to_string());
     }
     let (covered, unsourced, capped, truncated) = (found.duplicates, found.unsourced, found.capped, found.truncated);
     let added = std::cell::Cell::new(0);
@@ -244,6 +258,33 @@ mod tests {
             assert!(err.contains("interaction"), "{err}");
             assert!(!app.tasks.is_running(LABEL));
             assert!(app.session.activity.list().iter().all(|t| t.kind != "filmDefects"));
+        }
+    }
+
+    /// A search that names an interaction adds nothing once that one is cancelled, however soon the result is there. On the
+    /// photo being adjusted it does not start at all; on another photo it ends with its interaction.
+    #[test]
+    fn a_search_in_a_cancelled_interaction_adds_nothing() {
+        for cancel in [true, false] {
+            let mut app = app();
+            let id = app.session.active().unwrap();
+            let other = app.session.catalog.photos().map(|p| p.id).find(|p| *p != id).unwrap();
+            app.session.execute("develop.beginInteraction", &json!({"label": "Exposure"})).unwrap();
+            let search = json!({"interaction": app.session.interaction_serial(), "sensitivity": 100});
+            assert_eq!(app.run(ID, search.clone()).unwrap_err(), crate::i18n::tr(ADJUSTING));
+            assert!(!app.tasks.is_running(LABEL));
+
+            app.session.selection = lightcraft_engine::Selection::single(other);
+            app.run(ID, search).unwrap();
+            crate::tasks::wait_until_ready(&mut app, LABEL);
+            if cancel {
+                app.session.execute("develop.cancelInteraction", &json!({})).unwrap();
+            }
+            let undo = app.session.undo.len();
+            let ctx = egui::Context::default();
+            assert!(crate::tasks::wait_for(&mut app, &ctx, LABEL, std::time::Duration::from_secs(60)));
+            let added = !app.session.develop_of(other).unwrap().spots.is_empty();
+            assert_eq!((added, app.session.undo.len() > undo), (!cancel, !cancel), "{}", app.ui.status);
         }
     }
 

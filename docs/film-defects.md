@@ -79,7 +79,8 @@ error unless `wait: true` or `add: false` asks for a run in place.
   it by up to its radius.
 - `add: false` only reports. A run that adds spots is refused with an error while a develop interaction
   (a slider drag) is open on the photo, because its spots would be a preview with no undo step of their
-  own; run it again after the interaction.
+  own; run it again after the interaction. The app refuses it before it searches, and a search that named an
+  `interaction` adds nothing once that interaction is over.
 - At most 400 spots per run. Findings outside the area, outside the photo (Geometry can push a part of the scan
   out of it), inside an existing spot or without a clear source do not use up the limit, however many they are, and a
   second run adds only what the limit left out of the first. A stroke longer than 16 radii is cut
