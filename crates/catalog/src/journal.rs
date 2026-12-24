@@ -1330,6 +1330,11 @@ impl Journal {
         self.behind.is_some_and(|version| version < DNG_ORIGIN_FORMAT_VERSION)
     }
 
+    /// A country code needs format 31 before a change that gives a photo one can be journaled.
+    pub fn needs_snapshot_for_country_code(&self) -> bool {
+        self.behind.is_some_and(|version| version < COUNTRY_CODE_FORMAT_VERSION)
+    }
+
     /// Strip the rebuildable recipe cache from pending log entries while the upgrade is
     /// deferred. The live catalog keeps it for the next snapshot. Older logs can still
     /// save the import and the user's edits, and reopening can read the original again.
@@ -1381,7 +1386,7 @@ impl Journal {
         let film = behind < FILM_FORMAT_VERSION;
         let recipe = behind < FUJI_RECIPE_FORMAT_VERSION;
         let infrared = behind < INFRARED_FORMAT_VERSION;
-        let code = behind < COUNTRY_CODE_FORMAT_VERSION;
+        let code = self.needs_snapshot_for_country_code();
         let mut pending: Vec<_> = ops.iter().collect();
         while let Some(op) = pending.pop() {
             match op {

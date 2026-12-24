@@ -1092,6 +1092,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         country_code.is_some() && p.as_object().is_some_and(|o| o.keys().all(|k| matches!(k.as_str(), "ids" | "id" | "countryCode")));
                     let mut ops = Vec::new();
                     let mut owned = Vec::new();
+                    let mut gives_code = false;
                     for id in targets {
                         let Some(ph) = s.catalog.photo(id) else { continue };
                         let mut m = ph.meta.clone();
@@ -1160,6 +1161,7 @@ pub fn specs() -> Vec<CommandSpec> {
                             // the code it already has: no empty undo step, which would clear the redo history
                             continue;
                         }
+                        gives_code |= !m.country_code.is_empty() && m.country_code != ph.meta.country_code;
                         // (a position given is written to the sidecar even when the library already holds it)
                         if gps.is_none() && country_code.as_ref().is_some_and(|cc| *cc != ph.meta.country_code) {
                             ops.push(Op::set_meta(ph, m));
@@ -1170,6 +1172,10 @@ pub fn specs() -> Vec<CommandSpec> {
                     let n = ops.len();
                     if n == 0 {
                         return Ok(json!({"changed": 0}));
+                    }
+                    // refused while the library can't be upgraded to hold the code: queued, it would hold back every later save
+                    if gives_code {
+                        s.prepare_country_code_save()?;
                     }
                     s.commit("Edit Info", Op::Batch { ops })?;
                     // marked once the commit landed (a refused one marks nothing)

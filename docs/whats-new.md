@@ -291,7 +291,8 @@
 - The Info panel has an ISO Country Code field under Country (two letters, for example FR). It is kept in the library
   only for now, not in XMP sidecars or exported files. Agents: `photo.setMeta {"countryCode": "FR"}`.
 - **Older versions cannot open a library upgraded to format 31**, even if no photo has a code: they would drop the
-  codes without saying so. LightCraft keeps the old catalog files as for format 27.
+  codes without saying so. LightCraft keeps the old catalog files as for format 27. If it has to defer the upgrade,
+  setting a country code, or importing with a metadata preset that holds one, is refused until the upgrade succeeds.
   See [how to go back to an older version](catalog-persistence.md#going-back-to-an-older-version).
 
 ### A key for Constrain Crop
