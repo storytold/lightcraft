@@ -1,5 +1,5 @@
 use super::commit::{How, Plan, Slot, Transfer, commit_prepared, name_family, run_transfers, system_clock};
-use super::files::{BrowsedFile, Seen, browsed_files_changed, expand_report_knowing, probe_all, reusable_probes, sidecars_of};
+use super::files::{BrowsedFile, ChangedFiles, Seen, browsed_files_changed, expand_report_knowing, is_dng, probe_all, reusable_probes, sidecars_of};
 use super::types::{FileFacts, ImportCandidate, ImportMode, ImportOptions, ImportReport, Kept, OnDeleted};
 use super::{HashMap, ListedFolders, MediaKind, Path, PathBuf, Photo, PhotoId, ProbeInfo, Session, Source};
 
@@ -49,6 +49,16 @@ pub struct ImportJob {
     local_files: HashMap<String, (u64, String)>,
     /// content hash → the photo that has it (`None`: a file earlier in this import)
     pub(super) by_hash: HashMap<String, Option<PhotoId>>,
+    /// The file of each library photo an import can match by content, and its recorded size
+    /// ([`ImportJob::forget_changed_files`]). (Not the photos in Recently Deleted.)
+    match_files: HashMap<PhotoId, (String, u64)>,
+    /// content hash → the other library photos that have it, for the few contents that several have
+    /// ([`Self::by_hash`] names the last one)
+    also_have: HashMap<String, Vec<PhotoId>>,
+    /// a raw's content hash → the library's photos that are a DNG converted from it
+    converted: HashMap<String, Vec<PhotoId>>,
+    /// The library photos whose file was found changed since it was imported: no content is theirs.
+    changed_files: ChangedFiles,
     /// The deleted photos a Restore import can bring back, with the path and content each had.
     /// Filled by [`ImportJob::look_up_library`], on the thread that prepares the files.
     restore_sources: HashMap<PhotoId, RestoreSource>,
@@ -91,6 +101,8 @@ pub struct Prepared {
     pub(super) restore_checks: HashMap<PhotoId, RestoreCheck>,
     pub(super) replacements: HashMap<String, RestoreCheck>,
     pub(super) held_paths: Option<Box<RestorePaths>>,
+    /// The library photos found not to have their recorded content any more: the commit doesn't match them either.
+    pub(super) changed_files: ChangedFiles,
     /// Deleted DNGs whose input raw is being converted again in this batch.
     pub(super) regenerate: HashMap<String, PhotoId>,
 }
@@ -608,7 +620,9 @@ impl Prepared {
             if let Source::File { path } = &photo.source {
                 paths.insert(normalize_import_path(path), photo.id);
             }
-            if let Some(hash) = &photo.content_hash {
+            if let Some(hash) = &photo.content_hash
+                && !self.changed_files.holds(photo)
+            {
                 hashes.insert(hash.clone(), photo.id);
             }
         }
@@ -968,6 +982,10 @@ impl ImportJob {
             library: Some((s.catalog.clone(), fresh)),
             stem_rivals: None,
             by_path: HashMap::new(),
+            match_files: HashMap::new(),
+            also_have: HashMap::new(),
+            converted: HashMap::new(),
+            changed_files: Default::default(),
             local_files: HashMap::new(),
             by_hash: HashMap::new(),
             restore_sources: HashMap::new(),
@@ -1069,12 +1087,21 @@ impl ImportJob {
             if !p.local
                 && let Some(h) = &p.content_hash
             {
+                if !p.deleted
+                    && p.file_size > 0
+                    && let Some(path) = p.library_file()
+                {
+                    self.match_files.insert(p.id, (path.to_owned(), p.file_size));
+                }
                 if let Some(raw) = p.imported_raw_hash() {
+                    self.converted.entry(raw.to_owned()).or_default().push(p.id);
                     self.by_hash.entry(raw.to_owned()).or_insert(Some(p.id));
                 }
                 // Restoring a deleted master updates its same-source virtual copies too.
-                if !p.copy_of.is_some_and(|id| self.restore_sources.contains_key(&id) && self.by_hash.get(h) == Some(&Some(id))) {
-                    self.by_hash.insert(h.clone(), Some(p.id));
+                if !p.copy_of.is_some_and(|id| self.restore_sources.contains_key(&id) && self.by_hash.get(h) == Some(&Some(id)))
+                    && let Some(Some(other)) = self.by_hash.insert(h.clone(), Some(p.id))
+                {
+                    self.also_have.entry(h.clone()).or_default().push(other);
                 }
                 if p.deleted
                     && self.opts.on_deleted == OnDeleted::Restore
@@ -1094,6 +1121,48 @@ impl ImportJob {
         Some(library)
     }
 
+    /// Take the library photos whose file was changed on disk since it was imported out of the content match, for the
+    /// contents of the files `incoming` (hash, [`is_dng`]): the hash such a photo has is not its file's any more, and a file
+    /// passed over as its duplicate would be in the library nowhere (issue #6093). Another photo with the content stands
+    /// in for it, as [`super::scan::library_hashes`] picks one.
+    fn forget_changed_files<'a>(&mut self, incoming: impl Iterator<Item = (&'a str, bool)>, cancel: &std::sync::atomic::AtomicBool) {
+        if self.opts.local {
+            return;
+        }
+        // (the photos with each content that matched, the preferred one first)
+        let mut keep = std::collections::HashSet::new();
+        let matched: HashMap<&str, Vec<PhotoId>> = incoming
+            .filter_map(|(h, dng)| {
+                let first = (*self.by_hash.get(h)?)?;
+                let others = self.also_have.get(h).into_iter().flat_map(|ids| ids.iter().rev());
+                let converted: &[PhotoId] = self.converted.get(h).map_or(&[], Vec::as_slice);
+                let ids: Vec<PhotoId> = std::iter::once(first).chain(others.chain(converted).copied()).collect();
+                // (converted by an older version: see [`is_dng`])
+                let old = |id: &PhotoId| !dng && !converted.contains(id) && self.match_files.get(id).is_some_and(|(path, _)| is_dng(path));
+                keep.extend(ids.iter().copied().filter(old));
+                Some((h, ids))
+            })
+            .collect();
+        let ids: std::collections::HashSet<PhotoId> =
+            matched.values().flatten().copied().filter(|id| !self.changed_files.contains(*id) && !keep.contains(id)).collect();
+        let (ids, files): (Vec<PhotoId>, Vec<(&str, u64)>) =
+            ids.into_iter().filter_map(|id| self.match_files.get(&id).map(|(path, size)| (id, (path.as_str(), *size)))).unzip();
+        for ((id, (path, size)), verdict) in ids.into_iter().zip(&files).zip(browsed_files_changed(&files, cancel)) {
+            if verdict == BrowsedFile::Changed {
+                log::info!("import: {path} was changed since it was imported, so it is not taken for a copy of what it was");
+                self.changed_files.insert(id, *size);
+            }
+        }
+        for (hash, ids) in matched {
+            if ids.first().is_some_and(|id| self.changed_files.contains(*id)) {
+                match ids.into_iter().find(|id| !self.changed_files.contains(*id)) {
+                    Some(other) => self.by_hash.insert(hash.to_owned(), Some(other)),
+                    None => self.by_hash.remove(hash),
+                };
+            }
+        }
+    }
+
     /// The batch's files the library already knows of, by path: a duplicate, a browsed file promoted (or a replaced
     /// one probed again, noted in `changed`), the others left in `todo` to be probed.
     fn sort_by_library(
@@ -1109,6 +1178,9 @@ impl ImportJob {
             files.iter().filter(|f| is_browsed(f)).map(|f| (f.as_str(), self.local_files.get(f.as_str()).map_or(0, |(size, _)| *size))).collect();
         let mut looked_at = browsed_files_changed(&browsed, cancel).into_iter();
         let verdicts: Vec<Option<BrowsedFile>> = files.iter().map(|f| is_browsed(f).then(|| looked_at.next()).flatten()).collect();
+        let contents: Vec<(String, &str)> =
+            files.iter().filter(|f| is_browsed(f)).filter_map(|f| Some((self.by_path.get(f.as_str())?.2.clone()?, f.as_str()))).collect();
+        self.forget_changed_files(contents.iter().map(|(hash, path)| (hash.as_str(), is_dng(path))), cancel);
         let mut todo = Vec::new();
         let mut changed = HashMap::new();
         for (f, verdict) in files.into_iter().zip(verdicts) {
@@ -1209,6 +1281,8 @@ impl ImportJob {
         let probed: Vec<Result<ProbeInfo, String>> =
             cached.into_iter().map(|c| c.map(Ok).unwrap_or_else(|| fresh.next().unwrap_or_else(|| Err("not probed".into())))).collect();
         crate::memory::release();
+        let contents = todo.iter().zip(&probed).filter_map(|(f, p)| Some((p.as_ref().ok()?.content_hash.as_deref()?, is_dng(f))));
+        self.forget_changed_files(contents, cancel);
         // Who owns the shared stem sidecar (`IMG_0001.xmp`) among the library's files and the ones
         // arriving with this import: a JPEG or a TIFF arriving beside its raw reads its own sidecar
         // and never the raw's packet (issue #1905), in this batch or a later one.
@@ -1465,6 +1539,7 @@ impl ImportJob {
         Self::restore_intact_outputs(&mut out, originals, cancel);
         self.verify_promotion_owners(&mut out, cancel);
         self.prepare_restore_checks(&mut out, cancel);
+        out.changed_files.clone_from(&self.changed_files);
         out
     }
 
@@ -1661,6 +1736,12 @@ impl ImportJob {
                 },
             };
             if let PreparedItem::Ready(r) = &item {
+                // (what a conversion wrote can be what a DNG of the library was before it was changed; asked after Cancel
+                // too, which lets the transfers under way finish)
+                if r.generated_dng {
+                    let go_on = std::sync::atomic::AtomicBool::new(false);
+                    self.forget_changed_files(r.info.content_hash.as_deref().map(|h| (h, true)).into_iter(), &go_on);
+                }
                 for h in r.info.content_hash.iter().chain(&r.input_hash) {
                     self.by_hash.entry(h.clone()).or_insert(None);
                 }
