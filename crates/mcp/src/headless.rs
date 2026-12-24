@@ -56,7 +56,11 @@ impl Headless {
     }
 
     fn photo_or_active(&self, p: &Value) -> Result<PhotoId, String> {
-        p.get("id").and_then(Value::as_u64).map(PhotoId).or(self.session.active()).ok_or_else(|| "no photo (import one or pass `id`)".to_string())
+        match p.get("id").filter(|v| !v.is_null()) {
+            // like the desktop app: an `id` that isn't a photo id is an error, not "the active photo"
+            Some(v) => v.as_u64().map(PhotoId).ok_or_else(|| "`id` must be a photo id (a whole number)".to_string()),
+            None => self.session.active().ok_or_else(|| "no photo (import one or pass `id`)".to_string()),
+        }
     }
 
     /// Render `id` (or the active photo) so its long edge is at most `size` pixels.
@@ -413,6 +417,22 @@ mod tests {
             .unwrap();
         assert_eq!(r["files"].as_array().map(Vec::len), Some(1));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `ui.render` with an `id` that is not a photo id is refused (as the desktop app does), not answered with the active photo.
+    #[test]
+    fn render_refuses_an_id_that_is_not_a_photo_id() {
+        let mut h = Headless::demo();
+        let id = h.session.visible_cloned()[0].0;
+        h.call("engine.execute", json!({"command": "library.select", "params": {"ids": [id], "active": id}})).unwrap();
+        // there is an active photo, so the refusals below are about `id`
+        h.call("ui.render", json!({"size": 32})).unwrap();
+        for bad in [json!(id.to_string()), json!(7.5), json!(-1)] {
+            let e = h.call("ui.render", json!({"id": bad, "size": 32})).unwrap_err();
+            assert!(e.contains("`id`"), "{bad}: {e}");
+        }
+        // no `id` and a null one still mean the active photo
+        h.call("ui.render", json!({"id": null, "size": 32})).unwrap();
     }
 
     /// Issue #4714: a missing original in a headless export is reported per file, and later photos still export.

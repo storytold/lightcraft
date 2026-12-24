@@ -234,7 +234,15 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
             }
             r
         }
-        Dialog::MergeKeywords { from, into } => app.run("keyword.merge", json!({"from": from, "into": into})),
+        Dialog::MergeKeywords { from, into } => {
+            let r = app.run("keyword.merge", json!({"from": from, "into": into}));
+            if r.is_ok() {
+                for f in from {
+                    crate::panels::keyword_list::follow(app, f, into.trim());
+                }
+            }
+            r
+        }
         Dialog::AutoStack { gap } => app.run("stack.auto", json!({"gap": gap})),
         Dialog::DenoiseModel { info, accepted } => crate::panels::denoise::install(app, info, *accepted),
         Dialog::FaceModel { path, info, accepted } => crate::panels::faces::install(app, path, info, *accepted),

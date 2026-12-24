@@ -1,7 +1,8 @@
 use super::{Arc, DcpProfile, Deserialize, DevelopSettings, MediaKind, Photo, Rgb32f, Rgba8, Serialize, SourceInfo};
 
 /// Bump when the pipeline's output changes, to invalidate cached thumbnails.
-/// 102: RX1RM3 raw baseline exposure and downsized YCbCr white balance change the render.
+/// 103: RX1RM3 raw baseline exposure and downsized YCbCr white balance change the render.
+/// 102: downsized lossless Sony ILCE-7M4, ILCE-7RM5 and ILCE-7CM2 ARWs account for their baked-in white balance (#4078).
 /// 101: a straight point curve with its ends moved in is applied (#6567).
 /// 100: a partial camera look of a model with measured spectral matrices takes their colour (#3587).
 /// 99: the partial look's bright-pair retry can change a raw's fitted look (#631).
@@ -21,7 +22,7 @@ use super::{Arc, DcpProfile, Deserialize, DevelopSettings, MediaKind, Photo, Rgb
 /// 86: pushed shadows keep the camera profile's colour and tone (#2092).
 /// 85: raw decoding keeps negative channels (#2278).
 /// 84: full-size raw demosaic runs on the white-balanced mosaic with a clip mask (#1328).
-pub const RENDER_CACHE_VERSION: u64 = 102;
+pub const RENDER_CACHE_VERSION: u64 = 103;
 
 /// Thumbnails render at one of these long edges (so window/cell size changes reuse the cache).
 pub const THUMB_SIZES: [usize; 4] = [128, 256, 384, 512];
@@ -126,6 +127,8 @@ pub struct RawDecode<'a> {
     pub dcp: Option<&'a DcpProfile>,
     /// Replace a raw's single outlier photosites first ([`DevelopSettings`] `detail.nr_outliers`).
     pub outliers: bool,
+    /// Fit the camera look for an infrared photo.
+    pub infrared: bool,
     /// The profile chosen by hand for the photo ([`lightcraft_develop::LensSource::Chosen`], issue #1049), which the
     /// render applies: the camera look is fitted with it, as with a profile the decode looks up itself, unless the file
     /// has its own correction (what its camera JPEG shows).
@@ -198,6 +201,8 @@ pub struct DecodedSource {
     pub camera_profile: Option<String>,
     /// Decoded with a raw's single outlier photosites replaced (`detail.nr_outliers`).
     pub outliers: bool,
+    /// Decoded or built as an infrared source.
+    pub infrared: bool,
     /// The profile chosen by hand the raw was decoded with ([`RawDecode::lens`]): its camera look was fitted with it, so
     /// a cached source decoded with another one (or none) doesn't stand in for it.
     pub lens: Option<lightcraft_develop::EmbeddedLens>,
@@ -218,6 +223,7 @@ impl DecodedSource {
             denoised: None,
             camera_profile: None,
             outliers: false,
+            infrared: false,
             lens: None,
             from_proxy: false,
             reduced: false,
@@ -349,6 +355,8 @@ pub enum SourceRef {
         camera_profile: Option<(String, Arc<DcpProfile>)>,
         /// Replace a raw's single outlier photosites before developing it (`detail.nr_outliers`).
         outliers: bool,
+        /// Fit the camera look for an infrared photo.
+        infrared: bool,
         /// The profile chosen by hand for the photo ([`RawDecode::lens`]).
         lens: Option<Box<lightcraft_develop::EmbeddedLens>>,
         /// A thumbnail's loader, used instead of `loader` (see [`ReducedLoader`]); `None` for every other job.
@@ -381,8 +389,13 @@ impl SourceRef {
                 return Ok(DecodedSource { image: Arc::new(image), denoised: None, ..(**from).clone() });
             }
             SourceRef::Demo { scene, max_edge } => crate::demo::scene_pixels(scene, *max_edge)?,
-            SourceRef::File { path, max_edge, loader, fallback, denoise, camera_profile, outliers, lens, reduced } => {
-                let with = RawDecode { dcp: camera_profile.as_ref().map(|(_, p)| p.as_ref()), outliers: *outliers, lens: lens.as_deref() };
+            SourceRef::File { path, max_edge, loader, fallback, denoise, camera_profile, outliers, infrared, lens, reduced } => {
+                let with = RawDecode {
+                    dcp: camera_profile.as_ref().map(|(_, p)| p.as_ref()),
+                    outliers: *outliers,
+                    infrared: *infrared,
+                    lens: lens.as_deref(),
+                };
                 let made_lens = lens.as_deref().copied();
                 let made_with = camera_profile.as_ref().map(|(id, _)| id.clone());
                 let plain = || match (reduced, loader) {
@@ -390,12 +403,14 @@ impl SourceRef {
                         reduced,
                         camera_profile: made_with.clone(),
                         outliers: *outliers,
+                        infrared: *infrared,
                         lens: made_lens,
                         ..DecodedSource::new(Arc::new(image), Some(info))
                     }),
                     (None, Some(l)) => l(path, *max_edge, with).map(|(image, info)| DecodedSource {
                         camera_profile: made_with.clone(),
                         outliers: *outliers,
+                        infrared: *infrared,
                         lens: made_lens,
                         ..DecodedSource::new(Arc::new(image), Some(info))
                     }),
@@ -423,6 +438,7 @@ impl SourceRef {
                                     denoised: twin.map(|t| Arc::new(Twin { product_key: spec.key.clone(), ..Twin::new(Arc::new(t)) })),
                                     camera_profile: made_with.clone(),
                                     outliers: *outliers,
+                                    infrared: *infrared,
                                     lens: made_lens,
                                     from_proxy: false,
                                     reduced: false,
@@ -434,6 +450,12 @@ impl SourceRef {
                     }
                     None => plain(),
                 };
+                let r = r.and_then(|source| {
+                    if *infrared && !source.info.as_ref().is_some_and(|info| info.raw) {
+                        return Err("infrared requires the original RAW sensor data".into());
+                    }
+                    Ok(source)
+                });
                 // An offline original renders from its smart preview (no decoder facts: header ones).
                 return match (r, fallback) {
                     #[cfg(not(target_arch = "wasm32"))]

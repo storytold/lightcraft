@@ -838,7 +838,7 @@ pub(crate) fn hold_folder_branch_shortcuts(app: &LightcraftApp, ctx: &egui::Cont
 /// library waiting to open, text field, name edit or shortcut recording owns input, then fires saved command bindings,
 /// aliases and fixed photo keys, respecting native menu ownership and open popups.
 pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
-    // Left/Right the value-hover pass took from the input: taken now, so they are consumed even when this pass
+    // Left/Right the slider key pass took from the input: taken now, so they are consumed even when this pass
     // returns early. A stash of an earlier pass that never ran has lost its moment.
     let (held, nudged) = crate::panels::edit::take_horizontal(ctx);
     ctx.data_mut(|data| data.remove::<Deferred>(deferred_key()));
@@ -945,8 +945,8 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
     if keyboard_owned(app, ctx) || app.recording_shortcut.is_some() || app.ui.name_edit.is_some() {
         return;
     }
-    // The arrows the pointer over a value readout took from the sliders go back to the shortcuts. With a nudge
-    // waiting they run after the panels drew, so the nudge lands on the photo that is on screen first.
+    // The horizontal arrows held back from the sliders go to the shortcuts. With a slider edit
+    // in the same batch they run after the panels drew, so the edit lands on the photo that is on screen first.
     if nudged {
         ctx.data_mut(|data| data.insert_temp(deferred_key(), Deferred(held)));
     } else {
@@ -973,7 +973,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
     }
 }
 
-/// Left/Right presses the pointer over a Develop value readout took from the sliders, kept for after the panels drew
+/// Left/Right presses held until the panels have applied a slider edit from the same input batch
 /// (see [`finish_deferred`]).
 #[derive(Clone, Default)]
 struct Deferred(Vec<egui::Event>);
@@ -986,7 +986,7 @@ fn deferred_key() -> egui::Id {
     egui::Id::unique("lc-deferred-hover-keys")
 }
 
-/// Runs the arrows [`handle`] held back for a value nudge, now that the panels drew and the nudge landed on the photo
+/// Runs the arrows [`handle`] held back for a slider edit, now that the panels drew and the edit landed on the photo
 /// on screen. A discarded pass gets another chance to draw the row. After the final pass,
 /// a nudge that no row took is dropped before the deferred arrows run.
 pub(crate) fn finish_deferred(app: &mut LightcraftApp, ctx: &egui::Context) {
@@ -1082,7 +1082,8 @@ fn popup_open(app: &LightcraftApp, ctx: &egui::Context) -> bool {
     let popup_open = menu_open(ctx) || app.text_focus;
     // a drag in progress: Esc gives it up (`LightcraftApp::end_drags`) and does nothing else, even when no
     // button is down any more (a hidden pass can take the release before `end_drags` sees it)
-    popup_open || app.ui.drag_active()
+    // (the Colour Range eyedropper's rectangle too: Esc gives it up and leaves the tool armed)
+    popup_open || app.ui.drag_active() || matches!(app.gesture, Some(crate::panels::detail::Gesture::ColorArea { .. }))
 }
 
 /// Whether a popup (a menu, a date picker's calendar) is open: it closes on Esc itself
