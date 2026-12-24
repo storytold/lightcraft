@@ -889,8 +889,8 @@ impl crate::Session {
             }
         };
         let (image, facts) = (src.image.clone(), self.wb_facts(&p, &src));
-        let teaches = src.info.as_ref().is_some_and(|info| self.as_shot_wb_to_learn(id, info).is_some());
-        if learn && let Some(info) = &src.info {
+        let teaches = src.file_facts().is_some_and(|info| self.as_shot_wb_to_learn(id, info).is_some());
+        if learn && let Some(info) = src.file_facts() {
             self.learn_as_shot_wb(id, info);
         }
         if learn || !teaches {
@@ -957,7 +957,7 @@ impl crate::Session {
             }
         };
         if self.wb_source_key(id).as_ref() == Some(&key) {
-            if let Some(info) = &src.info {
+            if let Some(info) = src.file_facts() {
                 self.learn_as_shot_wb(id, info);
             }
             let held = src.clone();
@@ -1093,7 +1093,7 @@ impl crate::Session {
             }
         }
         let image = r.image.clone();
-        if let Some(info) = &r.info {
+        if let Some(info) = r.file_facts() {
             self.learn_as_shot_wb(id, info);
         }
         self.media.insert_source(id, level, r);
@@ -1122,7 +1122,7 @@ impl crate::Session {
                 let FrameRead { id, photo, learns, stores, .. } = read;
                 let r = r.map(|r| {
                     let image = r.image.clone();
-                    if learns && let Some(info) = &r.info {
+                    if learns && let Some(info) = r.file_facts() {
                         self.learn_as_shot_wb(id, info);
                     }
                     // read before the insert: the cache's budget may evict this very entry, and
@@ -1181,12 +1181,22 @@ impl crate::Session {
     }
 
     /// Record what a worker's reads found of the photos' files that the catalog doesn't have yet (the as-shot white
-    /// balance), as [`Session::sources_with`] does for its own: `(photo, the decoder's facts)` of each read with `learns`.
-    pub(crate) fn learn_from_reads(&mut self, learned: &[(PhotoId, SourceInfo)]) {
-        for (id, info) in learned {
-            self.learn_as_shot_wb(*id, info);
+    /// balance), as [`Session::sources_with`] does for its own: [`FrameRead::learned`] of each read. One made before the
+    /// camera profiles changed is left out ([`super::source::DecodedSource::file_facts`]).
+    pub(crate) fn learn_from_reads(&mut self, learned: &[LearnedFacts]) {
+        let profiles = crate::camera_profiles::profiles_key();
+        for facts in learned.iter().filter(|f| f.profiles == profiles) {
+            self.learn_as_shot_wb(facts.id, &facts.info);
         }
     }
+}
+
+/// What a worker's read of photo `id` found of its file, for [`Session::learn_from_reads`].
+pub(crate) struct LearnedFacts {
+    id: PhotoId,
+    info: SourceInfo,
+    /// [`super::source::DecodedSource::profiles`].
+    profiles: u64,
 }
 
 /// One photo's read of a source at a level, made ready by [`Session::frame_reads`] to run without the session.
@@ -1195,12 +1205,18 @@ pub(crate) struct FrameRead {
     photo: Option<Arc<Photo>>,
     source: Option<SourceRef>,
     /// The decode is of the photo as it is (see [`Session::frame_reads`]).
-    pub learns: bool,
+    learns: bool,
     stores: bool,
     other_profile: bool,
 }
 
 impl FrameRead {
+    /// What `source`, this read's, can teach the catalog.
+    pub fn learned(&self, source: &super::source::DecodedSource) -> Option<LearnedFacts> {
+        let info = source.info.clone().filter(|_| self.learns)?;
+        Some(LearnedFacts { id: self.id, info, profiles: source.profiles })
+    }
+
     /// Decode the source.
     pub fn load(&self) -> Result<super::source::DecodedSource, String> {
         let mut r = self.source.clone().ok_or_else(|| "no such photo".to_string())?;

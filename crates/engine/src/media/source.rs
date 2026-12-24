@@ -238,6 +238,12 @@ impl DecodedSource {
         self.profiles == key || self.from_proxy || !self.info.as_ref().is_some_and(|i| i.raw)
     }
 
+    /// What the decode read of the photo's file, to correct the catalog with. None when the camera profiles changed since
+    /// it began: a profile changes the as-shot white balance a decode reads.
+    pub fn file_facts(&self) -> Option<&SourceInfo> {
+        self.info.as_ref().filter(|_| self.fits_profiles(crate::camera_profiles::profiles_key()))
+    }
+
     /// Whether this source can stand for one decoded with the chosen profile `lens` ([`RawDecode::lens`]): a raw decode
     /// must match it; anything without a camera look fitted from the file (a rendered file, a smart preview, a demo
     /// scene) has nothing the profile would change.

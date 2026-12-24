@@ -527,6 +527,18 @@ mod tests {
         caught.store(1, SeqCst);
         assert!(session.sources_with(&[(raw, None)], level).iter().all(|(_, r)| r.is_ok()));
         assert!(session.media.get(raw, level).is_none(), "decoded with the profile before");
+        let as_shot = |s: &crate::Session| s.catalog.photo(raw).unwrap().as_shot_wb.map(|wb| wb.0);
+        assert_ne!(as_shot(session), Some(last_read()), "nor is its white balance the catalog's");
+        // a worker's read, learnt from only after a newer profile came
+        for newer_since in [true, false] {
+            let read = session.frame_reads(&[(raw, None)], level).remove(0);
+            let learned = read.learned(&read.load().unwrap());
+            if newer_since {
+                save_newer().unwrap();
+            }
+            session.learn_from_reads(&learned.into_iter().collect::<Vec<_>>());
+            assert_eq!(as_shot(session) == Some(last_read()), !newer_since);
+        }
         caught.store(1, SeqCst);
         assert!(session.source_now(raw, level).is_ok());
         assert!(session.media.get(raw, level).is_some(), "read once more, with the profile there is now");
@@ -618,7 +630,9 @@ mod tests {
         let [raw, jpeg] = [("a.nef", "NEF", MediaKind::Raw), ("b.jpg", "JPEG", MediaKind::Image)].map(|(name, format, kind)| {
             let id = PhotoId(session.catalog.photos().map(|p| p.id.0).max().unwrap_or(0) + 1);
             let path = directory.join("not connected").join(name).to_string_lossy().into_owned();
-            let photo = Photo { kind, ..Photo::new(id, Source::File { path }, name, format, 64, 64, "") };
+            // (the raw's white balance is in Kelvin: the catalog learns it from a decode)
+            let source_relative_wb = (kind == MediaKind::Raw).then_some(false);
+            let photo = Photo { kind, source_relative_wb, ..Photo::new(id, Source::File { path }, name, format, 64, 64, "") };
             session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
             id
         });
