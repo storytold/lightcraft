@@ -182,13 +182,18 @@ fn curve_points(param: &Plist) -> Option<Vec<(f64, f64)>> {
     ok.then_some(pts)
 }
 
+/// How far from a moved-in end `faded()` puts its helper points: more than the curve editor's minimum gap between
+/// points (0.01), so the end has room to move on both sides.
+const HELPER_GAP: f64 = 0.02;
+
 /// The curve `pts` (sorted by x) at a layer's `opacity`: its points fade toward the identity. A curve that stops short
 /// of a corner holds flat beyond its end, and that part fades too, so it is no longer flat: it gets a point of its own
-/// at the corner. A point close to the end on either side keeps the bend there from reaching into the rest of the curve.
+/// at the corner. A point close to the end on either side keeps the bend there from reaching into the rest of the curve;
+/// they sit `HELPER_GAP` from the end (less only where the room is short), so the end can still be dragged.
 fn faded(pts: &[(f64, f64)], opacity: f64) -> Vec<(f64, f64)> {
     let mut xs: Vec<f64> = pts.iter().map(|p| p.0).collect();
     if let (true, [first, second, ..], [.., before, last]) = (opacity < 1.0, pts, pts) {
-        let near = |room: f64| (room / 2.0).min(1.0 / 256.0);
+        let near = |room: f64| (room / 2.0).min(HELPER_GAP);
         if first.0 > 0.0 {
             xs.extend([0.0, first.0 - near(first.0), first.0 + near(second.0 - first.0)]);
         }
@@ -525,6 +530,8 @@ mod tests {
             let i = read_presets("Curve.lmp", lmp.as_bytes(), None).unwrap().remove(0);
             let held = i.preset.settings["curve"]["master"].as_array().unwrap().clone();
             let held: Vec<_> = held.iter().map(|p| (p["x"].as_f64().unwrap(), p["y"].as_f64().unwrap())).collect();
+            // the editor keeps points at least 0.01 apart: the stored points must leave room to edit
+            assert!(held.windows(2).all(|w| w[1].0 - w[0].0 >= 0.01 - 1e-9), "{pts:?} at {amount}: points too close: {held:?}");
             lightcraft_color::spline::MonotoneCurve::new(&held)
         };
         // ends moved in from the corners, on one side or both, and a curve from corner to corner
