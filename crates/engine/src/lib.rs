@@ -2257,9 +2257,15 @@ impl Session {
                     if rect_changed {
                         synced.crop.geometry.rect = fit.geometry.rect;
                     } else if let Some((aw, ah)) = fit.aspect {
-                        // Only the lock travelled. Centre it in the target's own rotated frame.
+                        // Only the lock travelled. A crop that already has its shape (locking a crop
+                        // Auto Sync carried, as it is) stays where it is; any other is centred in the
+                        // target's own rotated frame.
                         let ratio = aw as f64 / ah as f64;
-                        synced.crop.geometry = lightcraft_geom::crop_fit_angle(to.0, to.1, synced.crop.geometry.angle, Some(ratio));
+                        let own = synced.crop.geometry.rect_px(to.0, to.1);
+                        let shaped = own.fit_aspect(ratio);
+                        if (own.width() - shaped.width()).abs() > 0.5 || (own.height() - shaped.height()).abs() > 0.5 {
+                            synced.crop.geometry = lightcraft_geom::crop_fit_angle(to.0, to.1, synced.crop.geometry.angle, Some(ratio));
+                        }
                     }
                     if aspect_changed {
                         synced.crop.aspect = fit.aspect;

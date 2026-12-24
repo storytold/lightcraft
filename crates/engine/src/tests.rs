@@ -1609,6 +1609,26 @@ fn auto_sync_lock_only_fits_the_straightened_target() {
     assert!((g.rect_px(w, h).aspect() - 3.0 / 2.0).abs() < 1e-6);
 }
 
+/// Locking a crop Auto Sync has already carried to every photo (the lock button locks it as it is)
+/// leaves each photo's crop where it is.
+#[test]
+fn auto_sync_lock_keeps_a_carried_crop_that_already_has_its_shape() {
+    let mut s = demo();
+    let (a, b, tall) = photos_by_shape(&mut s);
+    s.execute("library.select", &json!({"ids": [a.0, b.0, tall.0], "active": a.0})).unwrap();
+    s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    s.execute("crop.set", &json!({"rect": [0.3, 0.2, 0.7, 0.8]})).unwrap();
+    let carried = [b, tall].map(|x| s.develop_of(x).unwrap().crop.geometry);
+    s.execute("crop.aspect", &json!({"aspect": "toggle"})).unwrap();
+    let lock = active_dev(&s).crop.aspect;
+    assert!(lock.is_some());
+    for (x, before) in [b, tall].into_iter().zip(carried) {
+        let crop = s.develop_of(x).unwrap().crop;
+        assert_eq!(crop.aspect, lock);
+        assert_eq!(crop.geometry, before);
+    }
+}
+
 #[test]
 fn auto_sync_toggle_centres_the_target_then_preserves_its_geometry_on_unlock() {
     let mut s = demo();
