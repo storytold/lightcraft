@@ -17,7 +17,8 @@
 //! its digest is the same in every library and version, so a profile renamed or moved to another group (issue #6264),
 //! or the same file imported under another name in another library, is still found. The name in the reference stays as
 //! the file wrote it. A profile that only shares the name, in another group than the reference names, stands in until
-//! the one it does name is imported ([`PROVISIONAL`]).
+//! the one it does name is imported ([`PROVISIONAL`]). While the profile a reference keeps the fingerprint of is gone
+//! and another fills in, it keeps that one's fingerprint too ([`FILLS_IN`]).
 
 use serde_json::{Value, json};
 
@@ -28,11 +29,16 @@ use crate::cmd::lut_profiles::LutProfile;
 use crate::crs::Props;
 
 /// The key of `profile.look` that keeps the fingerprint of the profile's file it resolved to, as 32 hex digits.
-pub(crate) const FINGERPRINT: &str = "fingerprint";
+const FINGERPRINT: &str = "fingerprint";
 
 /// The key of `profile.look` that says (`true`) its fingerprint is that of a stand-in: a profile of the same name in
 /// another group than the reference names. The profile it does name takes its place.
-pub(crate) const PROVISIONAL: &str = "provisional";
+const PROVISIONAL: &str = "provisional";
+
+/// The key of `profile.look` that keeps the fingerprint of the profile that fills in while none has the file of
+/// [`FINGERPRINT`], so that one too is found by its file: not by its name, which can change, nor by its id, which is
+/// another profile's in another library.
+const FILLS_IN: &str = "fills_in";
 
 /// The UUID a reference names (`None`: none).
 fn ref_uuid(look: &Value) -> Option<&str> {
@@ -40,8 +46,34 @@ fn ref_uuid(look: &Value) -> Option<&str> {
 }
 
 /// The fingerprint a reference keeps (`None`: none, or not one).
-pub(crate) fn kept_fingerprint(look: &Value) -> Option<u128> {
-    look.get(FINGERPRINT).and_then(Value::as_str).and_then(Hash128::parse).map(|h| h.0).filter(|f| *f != 0)
+fn kept_fingerprint(look: &Value) -> Option<u128> {
+    fingerprint_at(look, FINGERPRINT)
+}
+
+/// The fingerprint `look` has at `key`, [`FINGERPRINT`] or [`FILLS_IN`].
+fn fingerprint_at(look: &Value, key: &str) -> Option<u128> {
+    look.get(key).and_then(Value::as_str).and_then(Hash128::parse).map(|h| h.0).filter(|f| *f != 0)
+}
+
+/// Whether a preset's `settings` name a profile and keep the fingerprint of its file.
+pub(crate) fn knows_file(settings: &Value) -> bool {
+    settings.pointer("/profile/look").and_then(kept_fingerprint).is_some()
+}
+
+/// Take what [`apply`] sets in a preset that names a profile out of its `settings`, leaving what the reference itself
+/// says. Returns the fingerprint it kept.
+pub(crate) fn take_resolved(settings: &mut Value) -> Option<u128> {
+    let profile = settings.get_mut("profile")?.as_object_mut()?;
+    let look = profile.get_mut("look")?;
+    let kept = kept_fingerprint(look);
+    if let Some(look) = look.as_object_mut() {
+        for key in [FINGERPRINT, PROVISIONAL, FILLS_IN] {
+            look.remove(key);
+        }
+    }
+    profile.remove("id");
+    profile.remove("amount");
+    kept
 }
 
 /// Presets that apply the imported profile `id` and keep the fingerprint `old` of its file keep `new` instead, and
@@ -49,16 +81,22 @@ pub(crate) fn kept_fingerprint(look: &Value) -> Option<u128> {
 /// replaced by a new version of its file and kept its id. (Resolving them alone would not do: the name still finds
 /// the profile, but a name never replaces a kept fingerprint, and after a rename neither would find it.)
 pub(crate) fn follow_new_version(s: &mut Session, id: &str, old: u128, new: u128) {
-    let bound = |p: &lightcraft_develop::Preset| {
-        p.settings.pointer("/profile/id").and_then(Value::as_str) == Some(id)
-            && p.settings.pointer("/profile/look").and_then(kept_fingerprint) == Some(old)
+    // the key under which a preset that applies `id` keeps `old`
+    let key_of_old = |p: &lightcraft_develop::Preset| {
+        if p.settings.pointer("/profile/id").and_then(Value::as_str) != Some(id) {
+            return None;
+        }
+        let look = p.settings.pointer("/profile/look")?;
+        [FINGERPRINT, FILLS_IN].into_iter().find(|key| fingerprint_at(look, key) == Some(old))
     };
-    if old == new || !s.presets.iter().any(bound) {
+    // (looked for first: `iter_mut` marks the list as changed)
+    if old == new || !s.presets.iter().any(|p| key_of_old(p).is_some()) {
         return;
     }
-    for p in s.presets.iter_mut().filter(|p| bound(p)) {
+    for p in s.presets.iter_mut() {
+        let Some(key) = key_of_old(p) else { continue };
         if let Some(look) = p.settings.pointer_mut("/profile/look").and_then(Value::as_object_mut) {
-            look.insert(FINGERPRINT.into(), json!(Hash128(new).to_string()));
+            look.insert(key.into(), json!(Hash128(new).to_string()));
         }
         apply(&mut p.settings, &s.lut_profiles);
     }
@@ -195,37 +233,27 @@ fn uuid_names_another(look: &Value, luts: &[LutProfile], p: &LutProfile) -> bool
 /// ([`apply`]): the profiles whose file has that fingerprint ([`LutProfile::digest`]) come first.
 /// Of them, only those with the UUID the reference names count when a profile has it ([`uuid_names_another`]). Among
 /// several the one the preset applies now (`current`) stays, else name and group decide, else the first. A reference
-/// that none of them is left for keeps `current` while that one's file can't be read or the fingerprint is a
-/// stand-in's ([`PROVISIONAL`]), else is resolved by [`resolve`]. One that keeps a stand-in's takes the profile it
-/// names as soon as that is there.
+/// that none of them is left for keeps `current` while that one's file can't be read, else takes the profile it names,
+/// else the one that filled in before ([`FILLS_IN`]), else is resolved by [`resolve`]. One that keeps a stand-in's
+/// fingerprint ([`PROVISIONAL`]) takes the profile it names as soon as that is there.
 fn resolve_in(look: &Value, luts: &[LutProfile], current: Option<&str>) -> Resolved {
-    if is_provisional(look)
-        && let Some(p) = named(look, luts.iter()).filter(|p| names(look, p))
-    {
-        return Resolved::Imported(p.id.clone());
-    }
-    if let Some(fp) = kept_fingerprint(look) {
+    let by_name = std::cell::LazyCell::new(|| named(look, luts.iter()));
+    let named_itself = || by_name.filter(|p| names(look, p));
+    let of_file = |fp: u128| {
         let same: Vec<&LutProfile> = luts.iter().filter(|p| p.digest == Some(fp) && !uuid_names_another(look, luts, p)).collect();
-        let pick = same
-            .iter()
-            .copied()
-            .find(|p| Some(p.id.as_str()) == current)
-            .or_else(|| named(look, same.iter().copied()))
-            .or_else(|| same.first().copied());
-        if let Some(p) = pick {
-            return Resolved::Imported(p.id.clone());
-        }
-    }
-    // the profile it applies stays when the fingerprint can't find it: its file can't be read now, or it is a second
-    // stand-in (the reference keeps the first one's). By its name, a namesake could take its place, or none be found
-    // once it is renamed.
-    if let Some(p) = luts.iter().find(|p| Some(p.id.as_str()) == current)
-        && (p.digest.is_none() || is_provisional(look))
-        && !uuid_names_another(look, luts, p)
-    {
-        return Resolved::Imported(p.id.clone());
-    }
-    resolve(look, luts)
+        same.iter().copied().find(|p| Some(p.id.as_str()) == current).or_else(|| named(look, same.iter().copied())).or_else(|| same.first().copied())
+    };
+    // the profile it applies stays while its file can't be read: by its name, a namesake could take its place (its id
+    // is all there is to go by meanwhile)
+    let unread = || luts.iter().find(|p| Some(p.id.as_str()) == current && p.digest.is_none() && !uuid_names_another(look, luts, p));
+    let found = is_provisional(look)
+        .then(named_itself)
+        .flatten()
+        .or_else(|| kept_fingerprint(look).and_then(of_file))
+        .or_else(unread)
+        .or_else(named_itself)
+        .or_else(|| fingerprint_at(look, FILLS_IN).and_then(of_file));
+    found.map_or_else(|| resolve(look, luts), |p| Resolved::Imported(p.id.clone()))
 }
 
 /// Set (or clear) `profile.id` / `profile.amount` in a preset's partial settings from its
@@ -251,18 +279,28 @@ pub fn apply(settings: &mut Value, luts: &[LutProfile]) -> Option<(Resolved, boo
             // a fingerprint kept from before stays unless the profile is the one the reference names by UUID (a new
             // version of it) or takes the place of a stand-in: one found by its name alone may be another file of
             // that name, or another stand-in, and the file the reference keeps is still found when it is imported.
-            // (A profile whose file can't be read has none.)
+            // The fingerprint of the profile that fills in meanwhile goes to `FILLS_IN`. (A profile whose file can't be
+            // read has none.)
             if let Some(p) = found
                 && let Some(fp) = p.digest
-                && (kept_fingerprint(&look).is_none() || names_uuid(&look, p) || is_provisional(&look) && names(&look, p))
             {
-                let stands_in = !names(&look, p);
+                let kept = kept_fingerprint(&look);
+                let is_named = names(&look, p);
+                let replaces = kept.is_none() || names_uuid(&look, p) || is_provisional(&look) && is_named;
                 if let Some(o) = look.as_object_mut() {
-                    o.insert(FINGERPRINT.into(), json!(Hash128(fp).to_string()));
-                    if stands_in {
-                        o.insert(PROVISIONAL.into(), json!(true));
+                    let fingerprint = json!(Hash128(fp).to_string());
+                    if replaces || kept == Some(fp) {
+                        o.remove(FILLS_IN);
                     } else {
-                        o.remove(PROVISIONAL);
+                        o.insert(FILLS_IN.into(), fingerprint.clone());
+                    }
+                    if replaces {
+                        o.insert(FINGERPRINT.into(), fingerprint);
+                        if is_named {
+                            o.remove(PROVISIONAL);
+                        } else {
+                            o.insert(PROVISIONAL.into(), json!(true));
+                        }
                     }
                 }
             }

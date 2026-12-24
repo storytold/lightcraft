@@ -75,13 +75,14 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     let added = crate::look_profiles::add(s, profiles, dry)?;
     failed.extend(added.failed.iter().cloned());
     let luts = added.over(&s.lut_profiles);
-    let mut pending: Vec<(lightcraft_develop::Preset, Value)> = Vec::new();
+    let mut pending: Vec<((bool, lightcraft_develop::Preset), Value)> = Vec::new();
     for (mut it, f) in found {
         if let Some(g) = &group {
             it.preset.group = g.clone();
         }
         // the profile it names (issue #1001): one the user imported, or ours for a basic one
         let mut profile = Value::Null;
+        let knew_file = crate::profile_refs::knows_file(&it.preset.settings);
         if let Some((r, _)) = crate::profile_refs::apply(&mut it.preset.settings, &luts) {
             let look = it.preset.settings["profile"]["look"].clone();
             it.unmapped.retain(|u| u != "Look");
@@ -94,12 +95,12 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
             row["id"] = json!(it.preset.id);
             imported.push(row);
         } else {
-            pending.push((it.preset, row));
+            pending.push(((knew_file, it.preset), row));
         }
     }
     // split, not cloned: a large import holds one copy of the parsed presets
     let (presets, rows): (Vec<_>, Vec<_>) = pending.into_iter().unzip();
-    let ids = if dry { Vec::new() } else { s.add_presets_each(presets) };
+    let ids = if dry { Vec::new() } else { s.add_presets_from_files(presets) };
     for (mut row, id) in rows.into_iter().zip(ids) {
         match id {
             Some(id) => {

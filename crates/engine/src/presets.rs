@@ -391,6 +391,12 @@ impl Session {
     /// as already present. One call indexes the library once, so an importer adds a whole file's
     /// presets through it rather than one at a time.
     pub fn add_presets_each(&mut self, presets: Vec<Preset>) -> Vec<Option<String>> {
+        self.add_presets_from_files(presets.into_iter().map(|p| (crate::profile_refs::knows_file(&p.settings), p)).collect())
+    }
+
+    /// [`Self::add_presets_each`] for presets whose profile references were resolved since their files were read, which
+    /// may have given them a fingerprint: each with whether its file had one ([`crate::profile_refs::knows_file`]).
+    pub(crate) fn add_presets_from_files(&mut self, presets: Vec<(bool, Preset)>) -> Vec<Option<String>> {
         use std::collections::{HashMap, HashSet};
         // indexed: a collection of 10 000+ presets was quadratic (minutes) to import
         let mut ids: HashSet<String> = self.presets.iter().map(|q| q.id.clone()).collect();
@@ -398,22 +404,15 @@ impl Session {
         // Every number is keyed as an f64 with -0.0 folded into 0.0: `0` and `0.0` are unequal
         // `Value`s with equal hashes, so a crafted file of them would collide in one bucket.
         // shortcut: integers past 2^53 lose precision in the key, so two such presets are one
-        // The fingerprint of the profile file a preset resolved to is kept beside the key, not in it:
-        // - a preset without one repeats any with its key (a stored preset keeps its own when its profile is deleted)
-        // - a preset with one repeats only a preset with the same one, as no other finds that file
-        // - a preset that applies the profile its fingerprint is of counts as having none: the key has the profile's id.
-        //   One that applies another profile keeps it: that profile only fills in until its own file is imported
         type Key = (String, String, serde_json::Value);
+        // For a preset that names a profile (`profile.look`), what its reference resolved to is not in the key, and the
+        // fingerprint it keeps of its profile's file is beside it. A preset repeats one with its key
+        // - if its file had no fingerprint, whatever it resolved to now (its profile may have been renamed since, and the
+        //   stored preset still has it)
+        // - else if that one keeps the same fingerprint, as no other finds that file
         let key_of = |p: &Preset| -> (Key, Option<u128>) {
             let mut settings = canonical_numbers(&p.settings);
-            let look = settings.pointer_mut("/profile/look");
-            let profile = p.settings.pointer("/profile/id").and_then(serde_json::Value::as_str);
-            let applies = |file: u128| self.lut_profiles.iter().any(|l| l.digest == Some(file) && Some(l.id.as_str()) == profile);
-            let fingerprint = look.as_deref().and_then(crate::profile_refs::kept_fingerprint).filter(|f| !applies(*f));
-            if let Some(look) = look.and_then(serde_json::Value::as_object_mut) {
-                look.remove(crate::profile_refs::FINGERPRINT);
-                look.remove(crate::profile_refs::PROVISIONAL);
-            }
+            let fingerprint = crate::profile_refs::take_resolved(&mut settings);
             ((p.name.clone(), p.group.clone(), settings), fingerprint)
         };
         // the fingerprints each key's presets keep (empty: none keeps one)
@@ -424,9 +423,9 @@ impl Session {
         // the next suffix to try per generated id, so a batch of clashes doesn't probe from 2 each time
         let mut next_suffix: HashMap<String, u32> = HashMap::new();
         let mut added = Vec::with_capacity(presets.len());
-        for mut p in presets {
+        for (knew_file, mut p) in presets {
             let (key, fingerprint) = key_of(&p);
-            if present.get(&key).is_some_and(|kept| fingerprint.is_none_or(|f| kept.contains(&f))) {
+            if present.get(&key).is_some_and(|kept| !knew_file || fingerprint.is_none_or(|f| kept.contains(&f))) {
                 added.push(None);
                 continue;
             }
