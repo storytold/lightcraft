@@ -275,10 +275,10 @@ pub(crate) fn move_photos(app: &mut LightcraftApp, ids: Option<&[u64]>, path: &s
     Ok(Moved::of(&r))
 }
 
-/// How many of the photos `ids` join the library with a move to the folder `path`, as the question says it.
-pub(crate) fn joining(app: &LightcraftApp, ids: &[u64], path: &str) -> usize {
+/// Which of the photos `ids` join the library with a move to the folder `path`: the question says how many.
+pub(crate) fn joining(app: &LightcraftApp, ids: &[u64], path: &str) -> Vec<u64> {
     let ids: Vec<_> = ids.iter().map(|id| lightcraft_catalog::PhotoId(*id)).collect();
-    app.session.local_joining(&ids, path).len()
+    app.session.local_joining(&ids, path).into_iter().map(|id| id.0).collect()
 }
 
 /// What a `photo.moveToFolder` did, as its message tells it.

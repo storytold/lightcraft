@@ -410,6 +410,28 @@ fn local_photos_join_the_library_in_a_folder_that_folders_lists() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// `folder` as a path from the working folder is the folder it names: the photos are recorded there in full and join.
+#[test]
+fn a_move_to_a_relative_folder_records_the_photo_in_full() {
+    let root = temp_dir("move-relative");
+    let (from, to) = (root.join("from"), root.join("to"));
+    png(&from.join("a.png"), 1);
+    png(&to.join("b.png"), 2);
+    let cwd = std::env::current_dir().unwrap();
+    // (no path leads from one drive to another)
+    let Ok(rest) = to.strip_prefix(cwd.ancestors().last().unwrap()) else { return };
+    let up: PathBuf = cwd.ancestors().skip(1).map(|_| "..").collect();
+    let mut s = open(&root.join("lib"), &Arc::new(Mutex::new("2026-10-01T10:00:00".to_string())));
+    s.execute("library.import", &json!({"paths": [to.to_string_lossy()], "mode": "add"})).unwrap();
+    s.execute("library.browse", &json!({"path": from.to_string_lossy()})).unwrap();
+    let a = s.catalog.photos().find(|p| p.local).unwrap().id;
+    let r = s.execute("photo.moveToFolder", &json!({"ids": [a.0], "folder": up.join(rest).to_string_lossy()})).unwrap();
+    assert_eq!((r["moved"].as_u64(), r["added"].as_u64()), (Some(1), Some(1)), "{r}");
+    let path = to.join("a.png").to_string_lossy().to_string();
+    assert_eq!(s.catalog.photo(a).unwrap().source, lightcraft_catalog::Source::File { path });
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// A library photo sharing the file of a Local one moves with it, so the destination is listed and the Local one
 /// joins too. A photo named twice counts once.
 #[test]

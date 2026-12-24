@@ -292,6 +292,26 @@ fn a_question_whose_answer_would_add_other_photos_moves_nothing() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// As many photos would join as the question said, but not the same ones.
+#[test]
+fn a_question_whose_answer_would_add_another_photo_instead_moves_nothing() {
+    use lightcraft_catalog::{Op, PhotoId};
+    let (root, trip, home) = folders("local-swapped");
+    let (mut h, beach) = browsing_beach(&trip, &home, "folders", true);
+    let target = folder_row(&h, &home).expect("the folder's row");
+    drop_beach(&mut h, beach, target);
+    let garden = id_of(&h, "garden.png");
+    let Some(crate::state::Dialog::MovePhotos { ids, .. }) = &mut h.app.ui.dialog else { panic!("{:?}", h.app.ui.dialog) };
+    ids.push(garden);
+    for (id, local) in [(beach, false), (garden, true)] {
+        h.app.session.catalog.apply(Op::SetLocal { id: PhotoId(id), local }).unwrap();
+    }
+    let r = h.request("ui.dialog.confirm", json!({}), std::time::Duration::from_secs(10));
+    assert!(r["error"].as_str().unwrap_or_default().contains("My Photos changed"), "{r}");
+    assert!(trip.join("beach.png").is_file() && !home.join("beach.png").exists(), "nothing moved");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn photos_already_in_the_folder_stay_put() {
     let (root, trip, home) = folders("here");

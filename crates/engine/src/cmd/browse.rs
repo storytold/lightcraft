@@ -509,10 +509,13 @@ impl Session {
 fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "photo.moveToFolder";
     let folder = folder_param(p, "folder").ok_or_else(|| bad(C, "missing folder"))?;
-    let dir = Path::new(folder);
-    if !dir.is_dir() {
+    if !Path::new(folder).is_dir() {
         return Err(bad(C, format!("{folder} is not a folder (create it first with folder.create)")));
     }
+    // the photos are recorded there, so in full, as `library.browse` names a folder's files
+    let dir = crate::import::browse_path(Path::new(folder)).map_err(|e| bad(C, format!("{folder}: {e}")))?;
+    let folder = dir.to_string_lossy();
+    let (dir, folder) = (dir.as_path(), &*folder);
     let ids = s.targets(p)?;
     if ids.is_empty() {
         return Err(bad(C, "no photos to move: select some or give ids"));
@@ -567,6 +570,8 @@ fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
     let n = plans.len();
     if n == 0 {
         if !join.is_empty() {
+            // (a move that stopped part-way can have left them here without their sidecars: those come first)
+            s.repair_sidecars_with(&crate::rename::RealFs)?;
             s.commit("Add to My Photos", Op::Batch { ops: join })?;
         }
         return Ok(json!({"moved": 0, "folder": folder, "added": added, "local": stay}));

@@ -2149,8 +2149,8 @@ fn move_photos_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
     ui.label(crate::i18n::tr_format!("Move {n} file{} to “{}”?", if n == 1 { "" } else { "s" }, name, n = n));
     ui.label(egui::RichText::new(crate::i18n::tr("Their files and XMP sidecars move on disk. Edit → Undo moves them back.")).color(t.text_dim));
     ui.add_space(4.0);
-    if *local > 0 {
-        let n = *local;
+    if !local.is_empty() {
+        let n = local.len();
         let joins = crate::i18n::tr_format!("{n} Local photo{} will be added to My Photos.", if n == 1 { "" } else { "s" }, n = n);
         ui.label(egui::RichText::new(joins).color(t.text_dim));
         ui.add_space(4.0);
