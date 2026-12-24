@@ -195,9 +195,9 @@ fn uuid_names_another(look: &Value, luts: &[LutProfile], p: &LutProfile) -> bool
 /// ([`apply`]): the profiles whose file has that fingerprint ([`LutProfile::digest`]) come first.
 /// Of them, only those with the UUID the reference names count when a profile has it ([`uuid_names_another`]). Among
 /// several the one the preset applies now (`current`) stays, else name and group decide, else the first. A reference
-/// that none of them is left for keeps `current` while that one's file can't be read, else is resolved by [`resolve`],
-/// and so is one whose fingerprint is a stand-in's
-/// ([`PROVISIONAL`]) once the profile it names is there.
+/// that none of them is left for keeps `current` while that one's file can't be read or the fingerprint is a
+/// stand-in's ([`PROVISIONAL`]), else is resolved by [`resolve`]. One that keeps a stand-in's takes the profile it
+/// names as soon as that is there.
 fn resolve_in(look: &Value, luts: &[LutProfile], current: Option<&str>) -> Resolved {
     if is_provisional(look)
         && let Some(p) = named(look, luts.iter()).filter(|p| names(look, p))
@@ -216,8 +216,13 @@ fn resolve_in(look: &Value, luts: &[LutProfile], current: Option<&str>) -> Resol
             return Resolved::Imported(p.id.clone());
         }
     }
-    // the profile it applies is there, but its file can't be read now: no reason to take a namesake
-    if let Some(p) = luts.iter().find(|p| Some(p.id.as_str()) == current && p.digest.is_none() && !uuid_names_another(look, luts, p)) {
+    // the profile it applies stays when the fingerprint can't find it: its file can't be read now, or it is a second
+    // stand-in (the reference keeps the first one's). By its name, a namesake could take its place, or none be found
+    // once it is renamed.
+    if let Some(p) = luts.iter().find(|p| Some(p.id.as_str()) == current)
+        && (p.digest.is_none() || is_provisional(look))
+        && !uuid_names_another(look, luts, p)
+    {
         return Resolved::Imported(p.id.clone());
     }
     resolve(look, luts)
@@ -244,11 +249,12 @@ pub fn apply(settings: &mut Value, luts: &[LutProfile]) -> Option<(Resolved, boo
             profile.insert("id".into(), json!(id));
             profile.insert("amount".into(), amount);
             // a fingerprint kept from before stays unless the profile is the one the reference names by UUID (a new
-            // version of it): one found by its name alone may be another file of that name, and the file the
-            // reference keeps is still found when it is imported. (A profile whose file can't be read has none.)
+            // version of it) or takes the place of a stand-in: one found by its name alone may be another file of
+            // that name, or another stand-in, and the file the reference keeps is still found when it is imported.
+            // (A profile whose file can't be read has none.)
             if let Some(p) = found
                 && let Some(fp) = p.digest
-                && (kept_fingerprint(&look).is_none() || names_uuid(&look, p) || is_provisional(&look))
+                && (kept_fingerprint(&look).is_none() || names_uuid(&look, p) || is_provisional(&look) && names(&look, p))
             {
                 let stands_in = !names(&look, p);
                 if let Some(o) = look.as_object_mut() {

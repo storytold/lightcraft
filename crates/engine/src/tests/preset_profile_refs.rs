@@ -258,6 +258,36 @@ fn a_namesake_in_another_pack_only_stands_in_for_a_presets_profile() {
     assert_eq!(applied(&s), Some(json!(ours)), "renamed");
 }
 
+/// When a stand-in is deleted and another one fills in, the preset keeps that one through a rename, but goes back to the
+/// first when its file is imported again under another name, and still takes its own pack's profile over both.
+#[test]
+fn a_deleted_stand_in_is_found_again_after_another_filled_in() {
+    let src = TestDir::new("refs-standins-src");
+    let lib = TestDir::new("refs-standins-lib");
+    let a = write(&src, "Pack A", "Portra.cube", &cube(0.5));
+    let c = write(&src, "Pack C", "Portra.cube", &cube(0.7));
+    let again = write(&src, "Pack D", "Found.cube", &cube(0.5));
+    let b = write(&src, "Pack B", "Portra.cube", &cube(0.9));
+    let preset = write(&src, "Presets", "portra.xmp", PRESET);
+    let mut s = Session::new().with_fs();
+    s.open_library(&*lib, true).unwrap();
+    s.execute("profile.import", &json!({"paths": [folder(&a)]})).unwrap();
+    s.execute("preset.import", &json!({"paths": [preset]})).unwrap();
+    let first = id_of(&s, "Portra", "Pack A");
+    s.execute("profile.deleteImported", &json!({"id": first})).unwrap();
+    s.execute("profile.import", &json!({"paths": [folder(&c)]})).unwrap();
+    let second = id_of(&s, "Portra", "Pack C");
+    assert_eq!(applied(&s), Some(json!(second)), "another namesake fills in");
+    s.execute("profile.renameImported", &json!({"id": second, "name": "Portra Cold"})).unwrap();
+    assert_eq!(applied(&s), Some(json!(second)), "renamed");
+    let mut s = reopen(s, &lib);
+    assert_eq!(applied(&s), Some(json!(second)), "and after a restart");
+    s.execute("profile.import", &json!({"paths": [folder(&again)]})).unwrap();
+    assert_eq!(applied(&s), Some(json!(id_of(&s, "Found", "Pack D"))), "the first one's file is back");
+    s.execute("profile.import", &json!({"paths": [folder(&b)]})).unwrap();
+    assert_eq!(applied(&s), Some(json!(id_of(&s, "Portra", "Pack B"))), "the pack it names is imported");
+}
+
 /// A stand-in whose file can't be read when the library opens stays: another profile of the name the preset asks for
 /// doesn't take its place (nor its fingerprint, which would keep the preset there once the file is back).
 #[test]
