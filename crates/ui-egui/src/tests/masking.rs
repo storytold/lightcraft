@@ -3441,6 +3441,65 @@ fn color_range_drag_samples_the_area_under_it() {
     assert!(got.as_array().unwrap().len() > 1, "{got}");
 }
 
+/// The samples of every Color Range of the last mask, by component.
+fn samples_by_component(h: &Headless) -> Vec<Vec<[f64; 3]>> {
+    let shape = |s: &MaskShape| if let MaskShape::ColorRange { samples, .. } = s { samples.clone() } else { vec![] };
+    develop(h).masks.last().expect("a mask").components.iter().map(|c| shape(&c.shape)).collect()
+}
+
+/// Issue #6700: every Color Range of a mask has its own Pick button, but all of them sampled into the first one.
+#[test]
+fn color_range_pick_samples_into_the_component_it_was_pressed_on() {
+    let mut h = detail("panel.masking");
+    exec(&mut h, "mask.add", json!({"kind": "colorRange"}));
+    exec(&mut h, "mask.sampleColor", json!({"x": 0.05, "y": 0.05}));
+    exec(&mut h, "mask.addComponent", json!({"kind": "colorRange", "op": "add"}));
+    h.settle(SETTLE);
+    let first = samples_by_component(&h)[0].clone();
+    click(&mut h, "button:colorPick1");
+    assert_eq!(h.app.ui.tool, "colorRange", "Pick arms the eyedropper");
+    brush_at(&mut h, 0.25, 0.5);
+    let clicked = samples_by_component(&h);
+    assert_eq!((clicked[0].clone(), clicked[1].len()), (first.clone(), 1), "a click samples into the second");
+    drag_area(&mut h, (0.21, 0.31), (0.63, 0.73), true);
+    let dragged = samples_by_component(&h);
+    assert_eq!(dragged[0], first, "so does a rectangle");
+    assert!(dragged[1].len() > 1, "{dragged:?}");
+
+    // the other button moves the eyedropper instead of putting it down
+    click(&mut h, "button:colorPick0");
+    assert_eq!(h.app.ui.tool, "colorRange");
+    brush_at(&mut h, 0.7, 0.2);
+    let moved = samples_by_component(&h);
+    assert_ne!(moved[0], first);
+    assert_eq!(moved[1], dragged[1]);
+}
+
+#[test]
+fn the_color_range_eyedropper_stays_on_its_component_as_others_come_and_go() {
+    let mut h = detail("panel.masking");
+    exec(&mut h, "mask.add", json!({"kind": "colorRange"}));
+    exec(&mut h, "mask.addComponent", json!({"kind": "colorRange", "op": "add"}));
+    h.settle(SETTLE);
+    click(&mut h, "button:colorPick1");
+    let sampled = |h: &mut Headless| {
+        let before = samples_by_component(h);
+        let r =
+            h.request("ui.pointer", json!({"shift": true, "events": [{"kind": "down", "x": 0.7, "y": 0.2}, {"kind": "up", "x": 0.7, "y": 0.2}]}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        let after = samples_by_component(h);
+        (0..after.len()).filter(|k| after[*k] != before[*k]).collect::<Vec<_>>()
+    };
+    exec(&mut h, "mask.component", json!({"component": 0, "action": "duplicate"}));
+    assert_eq!(sampled(&mut h), [2], "one more before it");
+    exec(&mut h, "mask.component", json!({"component": 0, "action": "delete"}));
+    assert_eq!(sampled(&mut h), [1], "one fewer before it");
+    exec(&mut h, "mask.addComponent", json!({"kind": "colorRange", "op": "add"}));
+    assert_eq!(sampled(&mut h), [2], "a Color Range added meanwhile is the one to sample");
+    exec(&mut h, "mask.component", json!({"component": 2, "action": "delete"}));
+    assert!(h.app.ui.tool.is_empty(), "with its component gone the eyedropper is put down");
+}
+
 #[test]
 fn the_color_area_method_runs_only_an_area_sample() {
     let mut h = color_range_armed();

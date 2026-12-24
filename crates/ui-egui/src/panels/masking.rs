@@ -297,6 +297,7 @@ fn create_mask(app: &mut LightcraftApp, ctx: &egui::Context, kind: &str, by_key:
             // An empty colour range; click or drag on the photo to sample it.
             let _ = app.run("mask.add", json!({"kind": "colorRange"}));
             app.ui.tool = "colorRange".into();
+            app.ui.color_range_target = None;
             tool_hint(app, ctx, crate::i18n::tr("Click or drag over the photo to pick colours · ⇧ adds more"));
         }
         "object" => start_object(app, ctx, "new"),
@@ -1602,7 +1603,8 @@ fn range_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, comp: usize, shape
                         .color(t.text_dim)
                         .font(Tokens::role(ui, TypeRole::Label)),
                 );
-                let picking = app.ui.tool == "colorRange";
+                // (each Color Range of the mask has its own button: only the one being sampled shows as on)
+                let picking = app.ui.tool == "colorRange" && color_range_component(app) == Some(comp);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let id = format!("colorPick{comp}");
                     let hint = crate::i18n::tr("Click or drag over the photo to pick colours; ⇧ adds more (up to 64)");
@@ -1617,6 +1619,7 @@ fn range_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, comp: usize, shape
                     }
                     if pick.clicked() {
                         app.ui.tool = if picking { String::new() } else { "colorRange".into() };
+                        app.ui.color_range_target = app.session.active().zip(app.session.active_mask).map(|(photo, mask)| (photo, mask, comp));
                     }
                 });
             });
@@ -2289,6 +2292,47 @@ pub(crate) fn delete_all_masks(app: &mut LightcraftApp) {
 pub(crate) fn forget_missing_overlays(app: &mut LightcraftApp) {
     let session = &app.session;
     app.ui.mask_overlay_hidden.retain(|(photo, id)| session.develop_of(*photo).is_some_and(|d| d.masks.iter().any(|m| m.id == *id)));
+}
+
+/// The component of the selected mask that the armed Color Range eyedropper samples into: the one whose Pick button
+/// armed it while that is still there, else the mask's first Color Range, as `mask.sampleColor` picks it.
+pub(crate) fn color_range_component(app: &LightcraftApp) -> Option<usize> {
+    let (photo, mask) = (app.session.active()?, app.session.active_mask?);
+    let develop = app.session.develop_of(photo)?;
+    let components = &develop.masks.iter().find(|m| m.id == mask)?.components;
+    let is_range = |k: &usize| components.get(*k).is_some_and(|c| matches!(c.shape, MaskShape::ColorRange { .. }));
+    let armed = app.ui.color_range_target.filter(|(p, m, _)| (*p, *m) == (photo, mask)).map(|(_, _, k)| k);
+    armed.filter(is_range).or_else(|| (0..components.len()).find(is_range))
+}
+
+/// After `id` succeeded with `params`: keeps the armed Color Range eyedropper on its component when a component before
+/// it is duplicated or deleted, puts it down when its own is deleted, and moves it to a Color Range just added.
+pub(crate) fn color_range_target_after(app: &mut LightcraftApp, id: &str, params: &serde_json::Value) {
+    if app.ui.tool != "colorRange" || !matches!(id, "mask.component" | "mask.addComponent") {
+        return;
+    }
+    let text = |key: &str| params.get(key).and_then(serde_json::Value::as_str);
+    let mask = params.get("id").and_then(serde_json::Value::as_u64).and_then(|m| u32::try_from(m).ok()).or(app.session.active_mask);
+    let Some((photo, mask)) = app.session.active().zip(mask) else { return };
+    if id == "mask.addComponent" {
+        if text("kind") == Some("colorRange") {
+            let last =
+                app.session.develop_of(photo).and_then(|d| d.masks.iter().find(|m| m.id == mask).map(|m| m.components.len().saturating_sub(1)));
+            app.ui.color_range_target = last.map(|k| (photo, mask, k));
+        }
+        return;
+    }
+    let Some(edited) = params.get("component").and_then(serde_json::Value::as_u64).and_then(|k| usize::try_from(k).ok()) else { return };
+    let Some((p, m, at)) = app.ui.color_range_target.filter(|(p, m, _)| (*p, *m) == (photo, mask)) else { return };
+    match text("action") {
+        Some("duplicate") if edited < at => app.ui.color_range_target = Some((p, m, at + 1)),
+        Some("delete") if edited < at => app.ui.color_range_target = Some((p, m, at - 1)),
+        Some("delete") if edited == at => {
+            app.ui.tool.clear();
+            app.ui.color_range_target = None;
+        }
+        _ => {}
+    }
 }
 
 /// The ∩ in front of an intersecting mask component: two legs joined by a half circle, as tall as
