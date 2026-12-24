@@ -299,6 +299,189 @@ pub fn sync_dir(dir: &Path) {
     }
 }
 
+/// Stream a catalog recovery file to a unique staging name, publish it without replacing
+/// an existing entry, then verify it in the opened folder.
+/// A failed write or a hard-link publication can leave the staging name behind. Unlinking
+/// it by path could remove a replacement, even after checking its identity.
+pub(crate) fn write_new_with(
+    folder: &crate::OpenedFolder,
+    path: &Path,
+    fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>,
+    after_publish: impl FnOnce(&Path),
+) -> io::Result<u64> {
+    use std::io::{Read, Seek};
+
+    folder.check()?;
+    let (tmp, mut file) = create_temp(path, false)?;
+    let (n, checksum) = {
+        let inner = ChecksumWriter::new(io::BufWriter::new(&mut file));
+        let mut writer = Limited { inner, n: 0, limit: FAIL_AFTER.with(Cell::get) };
+        fill(&mut writer)?;
+        writer.flush()?;
+        (writer.n, writer.inner.checksum.finalize())
+    };
+    sync_file(&file)?;
+    file.rewind()?;
+    let mut read_back = ChecksumWriter::new(io::sink());
+    let read = io::copy(&mut (&file).take(n.saturating_add(1)), &mut read_back)?;
+    if read != n || read_back.checksum.finalize() != checksum {
+        return Err(io::Error::other("the written file reads back different (failing drive or connection?)"));
+    }
+    // After a rename or a hard link the name holds the staged file itself; after the in-place
+    // fallback it holds a file of its own, which is checked through the handle that created it.
+    let created = publish_catalog_recovery(folder, &tmp, &file, path, || {})?;
+    after_publish(&tmp);
+    folder.check()?;
+    crate::store::check_held_file(path, created.as_ref().unwrap_or(&file), "the published catalog recovery file was replaced")?;
+    Ok(n)
+}
+
+fn check_recovery_stage(folder: &crate::OpenedFolder, tmp: &Path, file: &File) -> io::Result<()> {
+    folder.check()?;
+    crate::store::check_held_file(tmp, file, "the recovery staging file was replaced")
+}
+
+/// Give the staged file `file` (at `tmp`) the name `path` without replacing an entry: a no-replace
+/// rename, else a hard link, else (FAT/exFAT and other volumes with neither) an exclusive create of
+/// `path` that the staged bytes are copied into ([`publish_catalog_recovery_in_place`]). Returns
+/// the handle of the file created in place, or `None` when `path` names the staged file itself.
+fn publish_catalog_recovery(
+    folder: &crate::OpenedFolder,
+    tmp: &Path,
+    file: &File,
+    path: &Path,
+    before_publish: impl FnOnce(),
+) -> io::Result<Option<File>> {
+    check_recovery_stage(folder, tmp, file)?;
+    before_publish();
+    match rename_recovery_no_replace(tmp, path) {
+        Ok(()) => Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+            check_recovery_stage(folder, tmp, file)?;
+            match fs::hard_link(tmp, path) {
+                Ok(()) => Ok(None),
+                Err(link_error) if recovery_hard_link_unsupported(&link_error) => {
+                    check_recovery_stage(folder, tmp, file)?;
+                    publish_catalog_recovery_in_place(folder, file, path).map(Some)
+                }
+                Err(link_error) => Err(link_error),
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Create `path` exclusively (`AlreadyExists` when it is taken; nothing is replaced), copy the
+/// complete staged file `staged` into it, sync it and read it back. A crash part-way leaves a file
+/// shorter than the kept bytes, which a reader takes for another copy and skips, never for this
+/// one. A failure removes the partly written file through the handle that created it, never by a
+/// name that may have been reused. Returns that handle so the caller can check the name against it.
+fn publish_catalog_recovery_in_place(folder: &crate::OpenedFolder, staged: &File, path: &Path) -> io::Result<File> {
+    use std::io::{Read, Seek};
+
+    folder.check()?;
+    let mut out = OpenOptions::new().read(true).write(true).create_new(true).open(path)?;
+    let copied = (|| {
+        let mut source = staged;
+        source.rewind()?;
+        let (n, checksum) = {
+            let mut written = ChecksumWriter::new(io::BufWriter::new(&mut out));
+            let n = io::copy(&mut source, &mut written)?;
+            written.flush()?;
+            (n, written.checksum.finalize())
+        };
+        if n != staged.metadata()?.len() {
+            return Err(io::Error::other("the staged catalog recovery file changed while it was copied"));
+        }
+        sync_file(&out)?;
+        out.rewind()?;
+        let mut read_back = ChecksumWriter::new(io::sink());
+        let read = io::copy(&mut (&out).take(n.saturating_add(1)), &mut read_back)?;
+        if read != n || read_back.checksum.finalize() != checksum {
+            return Err(io::Error::other("the written file reads back different (failing drive or connection?)"));
+        }
+        Ok(())
+    })();
+    if let Err(e) = copied {
+        return match discard_by_handle(path, &out) {
+            Ok(()) => Err(e),
+            Err(d) => Err(io::Error::other(format!("{e}; could not remove the partly written {} ({d})", path.display()))),
+        };
+    }
+    sync_dir(parent_of(path));
+    Ok(out)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn rename_recovery_no_replace(tmp: &Path, path: &Path) -> io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    use rustix::io::Errno;
+
+    match renameat_with(CWD, tmp, CWD, path, RenameFlags::NOREPLACE) {
+        Ok(()) => Ok(()),
+        Err(e) if [Errno::INVAL, Errno::NOSYS, Errno::NOTSUP, Errno::XDEV].contains(&e) => Err(unsupported_recovery_storage()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+fn rename_recovery_no_replace(_: &Path, _: &Path) -> io::Result<()> {
+    Err(unsupported_recovery_storage())
+}
+
+fn recovery_hard_link_unsupported(error: &io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        const ERROR_INVALID_FUNCTION: i32 = 1;
+        const ERROR_NOT_SUPPORTED: i32 = 50;
+        const ERROR_CALL_NOT_IMPLEMENTED: i32 = 120;
+        matches!(error.raw_os_error(), Some(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED | ERROR_CALL_NOT_IMPLEMENTED))
+    }
+    #[cfg(not(windows))]
+    {
+        error.kind() == io::ErrorKind::Unsupported
+    }
+}
+
+fn unsupported_recovery_storage() -> io::Error {
+    let storage = if cfg!(windows) {
+        "local NTFS drive"
+    } else if cfg!(any(target_os = "linux", target_os = "android", target_vendor = "apple")) {
+        "local drive with reliable file identities and support for hard links or exclusive rename"
+    } else {
+        "local drive with reliable file identities and support for hard links"
+    };
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!(
+            "This storage cannot safely create a catalog recovery file. Copy the whole library to a {storage}, keep the original, and open the copy."
+        ),
+    )
+}
+
+struct ChecksumWriter<W> {
+    inner: W,
+    checksum: crc32fast::Hasher,
+}
+
+impl<W: Write> ChecksumWriter<W> {
+    fn new(inner: W) -> Self {
+        Self { inner, checksum: crc32fast::Hasher::new() }
+    }
+}
+
+impl<W: Write> Write for ChecksumWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.checksum.update(&buf[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 /// A new, empty temp file next to `path` (hidden, unique in this process and folder). When
 /// `private`, it is created readable by its owner only (`0600` on Unix) before any byte is written.
 fn create_temp(path: &Path, private: bool) -> io::Result<(PathBuf, File)> {
@@ -1068,6 +1251,116 @@ mod tests {
         let mut v: Vec<String> = fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
         v.sort();
         v
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn streamed_exclusive_write_leaves_a_replacement_staging_file_alone() {
+        let dir = temp("new-staging-replaced");
+        let folder = crate::OpenedFolder::at(&dir).unwrap();
+        let dest = dir.join("catalog.log.damaged");
+        let mut staging = PathBuf::new();
+        let error = write_new_with(
+            &folder,
+            &dest,
+            &mut |writer| {
+                writer.write_all(b"damaged log")?;
+                staging = dir.join(&names(&dir)[0]);
+                fs::remove_file(&staging)?;
+                fs::write(&staging, b"replacement")
+            },
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("staging file was replaced"));
+        assert_eq!(fs::read(staging).unwrap(), b"replacement");
+        assert!(!dest.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    #[test]
+    fn catalog_publication_leaves_a_concurrently_created_destination_alone() {
+        let dir = temp("catalog-rename-race");
+        let folder = crate::OpenedFolder::at(&dir).unwrap();
+        let dest = dir.join("catalog.log.damaged");
+        let (tmp, mut file) = create_temp(&dest, false).unwrap();
+        file.write_all(b"damaged log").unwrap();
+
+        let error = publish_catalog_recovery(&folder, &tmp, &file, &dest, || {
+            OpenOptions::new().write(true).create_new(true).open(&dest).unwrap().write_all(b"other writer").unwrap();
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&dest).unwrap(), b"other writer");
+        assert_eq!(fs::read(&tmp).unwrap(), b"damaged log");
+
+        fs::remove_file(&dest).unwrap();
+        publish_catalog_recovery(&folder, &tmp, &file, &dest, || {}).unwrap();
+        assert!(!tmp.exists());
+        assert_eq!(fs::read(&dest).unwrap(), b"damaged log");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn in_place_catalog_publication_copies_the_staged_bytes_and_never_replaces() {
+        let dir = temp("catalog-in-place");
+        let folder = crate::OpenedFolder::at(&dir).unwrap();
+        let dest = dir.join("catalog.log.damaged");
+        let (tmp, mut staged) = create_temp(&dest, false).unwrap();
+        staged.write_all(b"damaged log").unwrap();
+
+        let created = publish_catalog_recovery_in_place(&folder, &staged, &dest).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"damaged log");
+        crate::store::check_held_file(&dest, &created, "replaced").unwrap();
+        // the staged file is untouched and is not the published one
+        assert_eq!(fs::read(&tmp).unwrap(), b"damaged log");
+        assert!(crate::store::check_held_file(&dest, &staged, "replaced").is_err());
+
+        // a taken name is refused and keeps its bytes
+        let error = publish_catalog_recovery_in_place(&folder, &staged, &dest).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&dest).unwrap(), b"damaged log");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+    #[test]
+    fn unsupported_catalog_rename_leaves_no_placeholder() {
+        let dir = temp("catalog-rename-unsupported");
+        let dest = dir.join("catalog.log.damaged");
+        let tmp = dir.join(".tmp-new");
+        fs::write(&tmp, b"damaged log").unwrap();
+
+        let error = rename_recovery_no_replace(&tmp, &dest).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert!(!dest.exists());
+        assert_eq!(fs::read(&tmp).unwrap(), b"damaged log");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn streamed_exclusive_write_refuses_a_destination_replaced_after_publication() {
+        let dir = temp("catalog-destination-replaced");
+        let folder = crate::OpenedFolder::at(&dir).unwrap();
+        let dest = dir.join("catalog.log.damaged");
+        let mut displaced = PathBuf::new();
+        let error = write_new_with(&folder, &dest, &mut |writer| writer.write_all(b"damaged log"), |staging| {
+            // A hard-link publication leaves another name for the original. Free that name
+            // so this move also works when both paths name the same file.
+            if staging.exists() {
+                fs::remove_file(staging).unwrap();
+            }
+            fs::rename(&dest, staging).unwrap();
+            displaced = staging.to_path_buf();
+            fs::write(&dest, b"replacement").unwrap();
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("published catalog recovery file was replaced"));
+        assert_eq!(fs::read(&dest).unwrap(), b"replacement");
+        assert_eq!(fs::read(displaced).unwrap(), b"damaged log");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
