@@ -260,6 +260,20 @@ fn a_view_that_follows_the_clock_is_asked_again_after_a_develop_edit() {
     assert_ne!(s.visible_shared().0, generation);
 }
 
+/// A time-based narrowing can expire even while both the catalog and base list stay unchanged.
+#[test]
+fn narrowing_expires_through_a_relative_smart_album() {
+    let mut s = library(1);
+    smart(&mut s, 100, json!({"rules": [{"field": "captureDate", "op": "inLast", "value": 1}]}));
+    s.narrow = Some(serde_json::from_value(json!({"rules": [{"field": "album", "op": "is", "value": 100}]})).unwrap());
+    s.clock = Box::new(|| "2010-01-02T09:59:00".into());
+    let base = s.visible_base_shared().0;
+    assert_eq!(s.visible(), [PhotoId(1)]);
+    s.clock = Box::new(|| "2010-01-02T10:01:00".into());
+    assert!(s.visible().is_empty());
+    assert_eq!(s.visible_base_shared().0, base);
+}
+
 /// Per-tick cost of a slider drag on a big library (the develop op plus the grid query the filmstrip asks for every
 /// frame): `cargo test --release -p lightcraft-engine -- --ignored drag_tick_100k --nocapture`.
 #[test]

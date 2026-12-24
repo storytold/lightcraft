@@ -19,6 +19,7 @@ const FIELDS_WITHOUT_DEVELOP: &[&str] = &[
     "flag",
     "label",
     "text",
+    "missing",
     // an album rule reads what that album holds: see `Catalog::filter_reads_develop`
     "album",
     "virtualCopy",
@@ -53,6 +54,9 @@ const FIELDS_WITHOUT_DEVELOP: &[&str] = &[
     "flash",
     "exposureBias",
     "cameraSerial",
+    "filmStock",
+    "filmCamera",
+    "filmLens",
     "location",
     "city",
     "state",
@@ -69,15 +73,41 @@ const FIELDS_WITHOUT_DEVELOP: &[&str] = &[
 /// token on any other field (`edited:`, one added later and not listed here, or a word with a colon in it such as
 /// "10:30") counts as reading it, so a forgotten field costs a query per slider tick, never a stale view.
 const SEARCH_FIELDS_WITHOUT_DEVELOP: &[&str] = &[
-    "rating", "stars", "flag", "label", "color", "iso", "f", "aperture", "focal", "camera", "lens", "keyword", "kw", "person", "who", "type", "kind",
-    "date", "copy", "virtual", "name", "file",
+    "rating",
+    "stars",
+    "flag",
+    "label",
+    "color",
+    "iso",
+    "f",
+    "aperture",
+    "focal",
+    "camera",
+    "lens",
+    "keyword",
+    "kw",
+    "person",
+    "who",
+    "type",
+    "kind",
+    "date",
+    "copy",
+    "virtual",
+    "name",
+    "file",
+    "film",
+    "filmstock",
+    "filmcamera",
+    "filmlens",
+    "-keyword",
+    "-kw",
 ];
 
 /// Whether a search-text word can match differently after a develop edit: a `field:value` word on a field not known
 /// to be free of develop state (a quoted one too: erring that way costs a query, never a stale view). A word without
 /// a colon is text, which a develop edit doesn't change.
 fn token_reads_develop(token: &str) -> bool {
-    token.to_lowercase().split_once(':').is_some_and(|(field, _)| !SEARCH_FIELDS_WITHOUT_DEVELOP.contains(&field))
+    token.split_once(':').is_some_and(|(field, _)| !SEARCH_FIELDS_WITHOUT_DEVELOP.contains(&field.to_lowercase().as_str()))
 }
 
 /// Whether a rule on `field` can match differently after a develop edit (Has Edits, Edit Date, Cropped, Treatment,
@@ -120,7 +150,14 @@ impl Sort {
         let Sort { key, ascending: _, group: _, seed: _ } = self;
         match key {
             SortKey::EditDate => true,
-            SortKey::CaptureDate | SortKey::ImportDate | SortKey::FileName | SortKey::Rating | SortKey::FileSize | SortKey::Random => false,
+            SortKey::CaptureDate
+            | SortKey::ImportDate
+            | SortKey::FileName
+            | SortKey::Rating
+            | SortKey::Flag
+            | SortKey::FileSize
+            | SortKey::Random
+            | SortKey::Custom => false,
         }
     }
 }
@@ -130,29 +167,39 @@ impl Catalog {
     /// and those of every smart album it tests, directly or through other smart albums (loops in saved rules end the
     /// search).
     pub fn filter_reads_develop(&self, filter: &Filter) -> bool {
-        filter.reads_develop() || self.albums_read_develop(filter.albums_tested())
+        filter.reads_develop() || self.albums_test(filter.albums_tested(), Filter::reads_develop)
     }
 
     /// Whether which photos `rules` match can change with a develop edit: the rules themselves, and those of every
     /// smart album they test ([`Catalog::filter_reads_develop`] for rules on their own, such as a view's narrowing).
     pub fn rules_read_develop(&self, rules: &RuleSet) -> bool {
-        rules.reads_develop() || self.albums_read_develop(rules.albums_tested())
+        rules.reads_develop() || self.albums_test(rules.albums_tested(), Filter::reads_develop)
     }
 
     /// Whether what album `id` holds can change with a develop edit (a smart album whose rules, or those of the
     /// smart albums they test, read develop state). Plain albums never do.
     pub fn album_reads_develop(&self, id: AlbumId) -> bool {
-        self.albums_read_develop(vec![id])
+        self.albums_test(vec![id], Filter::reads_develop)
     }
 
-    fn albums_read_develop(&self, mut next: Vec<AlbumId>) -> bool {
+    /// Whether a query can change membership as the clock moves, including smart albums it tests.
+    pub fn filter_depends_on_clock(&self, filter: &Filter) -> bool {
+        filter.depends_on_now() || self.albums_test(filter.albums_tested(), Filter::depends_on_now)
+    }
+
+    /// Whether a rule set can change its matches as the clock moves, including smart albums it tests.
+    pub fn rules_depend_on_clock(&self, rules: &RuleSet) -> bool {
+        rules.depends_on_now() || self.albums_test(rules.albums_tested(), Filter::depends_on_now)
+    }
+
+    fn albums_test(&self, mut next: Vec<AlbumId>, reads: impl Fn(&Filter) -> bool) -> bool {
         let mut seen: HashSet<AlbumId> = HashSet::new();
         while let Some(id) = next.pop() {
             if !seen.insert(id) {
                 continue;
             }
             let Some(rules) = self.album(id).and_then(|a| a.smart.as_deref()) else { continue };
-            if rules.reads_develop() {
+            if reads(rules) {
                 return true;
             }
             next.extend(rules.albums_tested());
@@ -244,7 +291,8 @@ mod tests {
             album: _,
             // don't
             rating: _, rating_op: _, flag: _, label: _, only: _, only_none: _, labels: _, kind: _, deleted: _, date: _,
-            library_folder: _, keyword: _, person: _, camera: _, lens: _, date_from: _, date_to: _, imported: _,
+            library_folder: _, keyword: _, missing: _, jpeg_only: _, person: _, camera: _, lens: _,
+            film_stock: _, film_camera: _, film_lens: _, date_from: _, date_to: _, imported: _,
             imported_from: _, merged: _, folder: _, subfolders: _, flags: _, unlabeled: _, virtual_copy: _,
         } = Filter::default();
     }
@@ -278,7 +326,7 @@ mod tests {
         s.light.exposure = 1.0;
         let set =
             Op::SetDevelop { id: PhotoId(1), settings: Arc::new(s.clone()), label: "Exposure".into(), edited: Some("2026-02-01T00:00:00".into()) };
-        let step = Op::PushHistory { id: PhotoId(1), step: crate::HistoryStep { label: "Exposure".into(), settings: Arc::new(s) } };
+        let step = Op::PushHistory { id: PhotoId(1), step: crate::HistoryStep { label: "Exposure".into(), settings: Arc::new(s), start: false } };
         c.apply(Op::Batch { ops: vec![set, step] }).unwrap();
         assert!(c.unchanged_for(start, Aspects::ALL_BUT_DEVELOP));
         assert!(!c.unchanged_for(start, Aspects::ALL));

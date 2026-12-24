@@ -167,9 +167,7 @@ fn develop_edits_keep_the_grid_view() {
     }
 }
 
-/// The sidebar's Missing Photos count is kept through develop edits (which files the library expects is no develop
-/// state), and what it was counted at moves on with them, as for the other caches: the change record it asks next
-/// stays short.
+/// Exposure edits advance the Missing Photos count without walking the library again.
 #[test]
 fn develop_edits_move_the_missing_count_on() {
     let mut h = grid(ViewMode::PhotoGrid);
@@ -177,11 +175,17 @@ fn develop_edits_move_the_missing_count_on() {
     h.settle(SETTLE);
     let id = h.app.session.visible()[10];
     select(&mut h, id);
+    assert!(h.settle_with_file_checks(SETTLE));
+    let walks = h.app.caches.missing.walks();
+    let swept = h.app.caches.files_swept.map(|(_, revision, _)| revision);
     for v in [0.5, 1.0, 1.5] {
         let r = h.request("engine.execute", json!({"command": "develop.set", "params": {"control": "light.exposure", "value": v}}), T);
         assert_eq!(r["ok"], true, "{r}");
         h.settle(SETTLE);
-        assert_eq!(crate::panels::left::missing_counted_at(&h.view.ctx), Some(h.app.session.catalog.revision), "after exposure {v}");
+        let s = &h.app.session;
+        assert!(h.app.caches.missing.follows(&s.catalog, s.library_generation(), &s.media.availability), "after exposure {v}");
+        assert_eq!(h.app.caches.missing.walks(), walks, "no new walk after exposure {v}");
+        assert_eq!(h.app.caches.files_swept.map(|(_, revision, _)| revision), swept, "no new sweep after exposure {v}");
     }
 }
 
@@ -383,6 +387,24 @@ fn a_batch_of_new_photos_or_an_edit_to_one_is_read_photo_by_photo() {
     assert_eq!(h.app.caches.grid_stats.photos_read - read, 1, "only the photo edited is read");
     assert!(widget(&h, "group:2027-02-01").is_some(), "its new day heads the grid");
     assert_as_made_afresh(&mut h, "after a capture time");
+}
+
+/// Switching between Automatic and Day regroups the same photos: the runs are rebuilt from the
+/// groups already read, not from the photos again.
+#[test]
+fn switching_between_automatic_and_day_grouping_reads_no_photo_again() {
+    use lightcraft_catalog::dates::GroupBy;
+    let mut h = grid(ViewMode::PhotoGrid);
+    h.app.session.sort.group = GroupBy::Auto;
+    h.step();
+    for (to, what) in [(GroupBy::Day, "to Day"), (GroupBy::Auto, "back to Automatic")] {
+        let (read, builds) = (h.app.caches.grid_stats.photos_read, h.app.caches.grid_stats.view_builds);
+        h.app.session.sort.group = to;
+        h.step();
+        assert!(h.app.caches.grid_stats.view_builds > builds, "the runs were rebuilt {what}");
+        assert_eq!(h.app.caches.grid_stats.photos_read, read, "no photo is read again {what}");
+        assert_as_made_afresh(&mut h, what);
+    }
 }
 
 /// Whatever the edit, the grid shows what a grid made afresh would: followed photo by photo when
