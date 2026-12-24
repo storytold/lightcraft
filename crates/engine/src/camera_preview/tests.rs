@@ -3,6 +3,7 @@ use super::proxy::{align_profile_geometry, resample_correspondence, sample_corre
 use super::tone::{ELASTICITY_BLACK, MAX_TONE_ELASTICITY, TONE_REPAIR_ELASTICITY, limit_elasticity};
 use super::*;
 use lightcraft_color::SRGB;
+use lightcraft_raw::color::{as_shot_white_xy, camera_transform};
 use lightcraft_raw::profile::{HsvTableApply, ProfileLookHueSat};
 
 fn steep_toe_scene() -> (Rgb32f, Rgb32f) {
@@ -1005,6 +1006,8 @@ fn an_accepted_jpeg_fit_comes_before_the_spectral_matrices() {
     for (make, model) in [("SONY", "ILCE-7M4"), ("Canon", "Canon EOS 600D")] {
         assert!(lightcraft_raw::spectral::find(Some(make), model).is_some(), "{model}");
         let mut raw = raw_of(RawFormat::Cr2, make, model, Default::default());
+        let as_shot = as_shot_white_xy(&raw);
+        let fallback = camera_transform(&raw, as_shot);
         let fitted = dro_test_look(&std::array::from_fn(|i| 0.006 * 1.13f32.powi(i as i32)), &|x| x.sqrt());
         let (xy, t, look) = starting_colour_with(
             &mut raw,
@@ -1015,10 +1018,18 @@ fn an_accepted_jpeg_fit_comes_before_the_spectral_matrices() {
             |_, _| panic!("no black-and-white JPEG fit after an accepted fit"),
             |_, _| panic!("no dark tone fit after an accepted fit"),
         );
-        assert_eq!(look.map(|l| l.matrix), Some(fitted.matrix), "{model}");
+        let look = look.expect("the accepted JPEG look");
+        assert_eq!(t.matrix, fitted.matrix.mul(&fallback.matrix), "{model}");
+        assert_eq!(look.matrix, Mat3::IDENTITY, "{model}");
+        assert_eq!(look.hue_sat, fitted.hue_sat, "{model}");
         assert_eq!(raw.color, lightcraft_raw::ColorData::default(), "{model}: spectral matrices left out");
         assert!(t.matrix_is_fallback, "{model}");
-        assert_eq!(xy, lightcraft_raw::color::as_shot_white_xy(&raw));
+        assert_eq!((xy, t.white_xy, t.wb), (as_shot, fallback.white_xy, fallback.wb), "{model}");
+
+        let white = crate::files::DngWhite::At(as_shot);
+        let tags = dng_colour(&raw.color, &white, &t, Some(&look)).unwrap();
+        let separate = CameraLook { matrix: fitted.matrix, ..look };
+        assert_eq!(tags, dng_colour(&raw.color, &white, &fallback, Some(&separate)).unwrap(), "{model}");
     }
 }
 
@@ -3422,6 +3433,7 @@ fn a_fitted_looks_sky_does_not_depend_on_the_files_baseline_exposure() {
     let sky = |baseline: f64| {
         let color = lightcraft_raw::ColorData { baseline_exposure: baseline, ..Default::default() };
         let mut raw = raw_of(RawFormat::Raf, "FUJIFILM", "X-T50", color);
+        let to_camera = camera_transform(&raw, as_shot_white_xy(&raw)).matrix.inverse().unwrap();
         let (_, t, look) = starting_colour_with(
             &mut raw,
             |_, t| {
@@ -3435,14 +3447,15 @@ fn a_fitted_looks_sky_does_not_depend_on_the_files_baseline_exposure() {
             |_, _| panic!("an accepted fit takes no dark tone fit"),
         );
         let look = look.expect("the fit accepts the look");
-        // as `load` renders a pixel: the look's matrix, the file's gain, then the tone with its chroma curve
+        // The synthetic samples are already in the input space of the fit.
+        let matrix = t.matrix.mul(&to_camera);
         let gain = 2f64.powf(t.baseline_exposure);
         let tone = ToneMap::camera(&look.tone, 0.0, 0.0, 0.0);
         let sky = &sensor.data[..sensor.data.len() / 4];
         let chroma = sky
             .iter()
             .map(|x| {
-                let p = displayed(look.matrix.apply(x.map(|v| f64::from(v) * gain)), &tone);
+                let p = displayed(matrix.apply(x.map(|v| f64::from(v) * gain)), &tone);
                 let y = luma(p);
                 p.iter().map(|v| (v / y - 1.0).powi(2)).sum::<f64>().sqrt()
             })
@@ -3474,7 +3487,8 @@ fn a_kept_tone_is_fitted_with_the_baseline_its_profiles_render_keeps() {
     let error = |keep_baseline: bool| {
         let color = lightcraft_raw::ColorData { baseline_exposure: baseline, ..Default::default() };
         let mut raw = raw_of(RawFormat::Raf, "FUJIFILM", "X-T50", color);
-        let (_, _, look) = starting_colour_at(
+        let to_camera = camera_transform(&raw, as_shot_white_xy(&raw)).matrix.inverse().unwrap();
+        let (_, t, look) = starting_colour_at(
             keep_baseline,
             &mut raw,
             |_, t| {
@@ -3492,11 +3506,12 @@ fn a_kept_tone_is_fitted_with_the_baseline_its_profiles_render_keeps() {
         // the profile's render of the foliage: the file's gain on the sensor, a matrix (here the one the look was
         // fitted with), then the kept tone; against the camera's JPEG
         let gain = 2f64.powf(baseline);
+        let matrix = t.matrix.mul(&to_camera);
         let foliage = sensor.data.len() / 4..sensor.data.len();
         let off: f64 = foliage
             .clone()
             .map(|i| {
-                let p = displayed(look.matrix.apply(sensor.data[i].map(|v| f64::from(v) * gain)), &tone);
+                let p = displayed(matrix.apply(sensor.data[i].map(|v| f64::from(v) * gain)), &tone);
                 (luma(p) / luma(reference.data[i].map(f64::from))).log2().abs()
             })
             .sum();
@@ -3708,7 +3723,6 @@ fn partial_look_keeps_the_generic_colour_when_the_measured_one_misses_the_gates(
 /// look.
 #[test]
 fn fit_preview_gives_a_covered_models_partial_look_its_measured_colour() {
-    use lightcraft_raw::color::{as_shot_white_xy, camera_transform};
     // each proxy pixel from 2×2 file pixels: the file's preview is large enough, and the proxy is the scene again
     let (w, h) = (192usize, 128usize);
     let (sensor, reference) = lens_corrected_foliage();
@@ -4321,9 +4335,10 @@ fn the_colour_look_is_fitted_on_the_vignetting_corrected_sensor() {
     let (raw, bytes) = grey_raw_with_jpeg((w, h), |x, y| scene(x, y) / gain(x, y), scene, [1.0, 0.9, 0.8]);
     let lens = EmbeddedLens { vignette: Some(vignette), ..Default::default() };
     let at_quarter = |embedded: Option<&EmbeddedLens>| {
-        let (_, _, look) = starting_colour(&mut raw.clone(), &bytes, None, embedded);
+        let mut raw = raw.clone();
+        let (xy, t, look) = starting_colour(&mut raw, &bytes, None, embedded);
         let look = look.expect("a colour look");
-        assert!(look.matrix != Mat3::IDENTITY || look.hue_sat.is_some(), "the colour fit, not the black-and-white one");
+        assert!(t.matrix != camera_transform(&raw, xy).matrix || look.hue_sat.is_some(), "the colour fit, not the black-and-white one");
         ToneMap::camera(&look.tone, 0.0, 0.0, 0.0).apply(0.25)
     };
     let (corrected, uncorrected) = (at_quarter(Some(&lens)), at_quarter(None));
@@ -4363,9 +4378,10 @@ fn a_lens_database_vignetting_reaches_the_fit_as_far_as_the_camera_jpeg_shows_it
     let tint = [1.0, 0.9, 0.8];
     let (raw, bytes) = grey_raw_with_jpeg((w, h), vignetted, vignetted, tint);
     let colour_at_quarter = |raw: &RawImage, bytes: &[u8], embedded: Option<&EmbeddedLens>| {
-        let (_, _, look) = starting_colour(&mut raw.clone(), bytes, None, embedded);
+        let mut raw = raw.clone();
+        let (xy, t, look) = starting_colour(&mut raw, bytes, None, embedded);
         let look = look.expect("a colour look");
-        assert!(look.matrix != Mat3::IDENTITY || look.hue_sat.is_some(), "the colour fit, not the black-and-white one");
+        assert!(t.matrix != camera_transform(&raw, xy).matrix || look.hue_sat.is_some(), "the colour fit, not the black-and-white one");
         ToneMap::camera(&look.tone, 0.0, 0.0, 0.0).apply(0.25)
     };
     let (with_profile, without) = (colour_at_quarter(&raw, &bytes, Some(&database)), colour_at_quarter(&raw, &bytes, None));
@@ -5650,7 +5666,6 @@ fn camera_vignetting_amount_follows_a_cr3_proxys_framing() {
 /// matrices develop the raw, keeps white white, and is absent for a model without them or a file with its own.
 #[test]
 fn measured_colour_is_the_spectral_matrices_in_the_proxy_space() {
-    use lightcraft_raw::color::{as_shot_white_xy, camera_transform};
     let raw = raw_of(RawFormat::Cr3, "Canon", "Canon EOS R50", Default::default());
     let generic = camera_transform(&raw, as_shot_white_xy(&raw));
     assert!(generic.matrix_is_fallback);

@@ -1,6 +1,7 @@
 use super::{Arc, DcpProfile, Deserialize, DevelopSettings, MediaKind, Photo, Rgb32f, Rgba8, Serialize, SourceInfo};
 
 /// Bump when the pipeline's output changes, to invalidate cached thumbnails.
+/// 102: downsized lossless Sony ILCE-7M4, ILCE-7RM5 and ILCE-7CM2 ARWs account for their baked-in white balance (#4078).
 /// 101: a straight point curve with its ends moved in is applied (#6567).
 /// 100: a partial camera look of a model with measured spectral matrices takes their colour (#3587).
 /// 99: the partial look's bright-pair retry can change a raw's fitted look (#631).
@@ -20,7 +21,7 @@ use super::{Arc, DcpProfile, Deserialize, DevelopSettings, MediaKind, Photo, Rgb
 /// 86: pushed shadows keep the camera profile's colour and tone (#2092).
 /// 85: raw decoding keeps negative channels (#2278).
 /// 84: full-size raw demosaic runs on the white-balanced mosaic with a clip mask (#1328).
-pub const RENDER_CACHE_VERSION: u64 = 101;
+pub const RENDER_CACHE_VERSION: u64 = 102;
 
 /// Thumbnails render at one of these long edges (so window/cell size changes reuse the cache).
 pub const THUMB_SIZES: [usize; 4] = [128, 256, 384, 512];

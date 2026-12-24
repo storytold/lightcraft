@@ -638,6 +638,8 @@ pub struct Renderer {
     /// The session's imported profiles as the thumbnail records above were last checked against
     /// ([`Self::follow_profiles`]): a profile's content changed since makes its photos' records stale.
     profiles_seen: Option<lightcraft_pipeline::imported::ImportedProfiles>,
+    /// The same for the imported camera profiles: each one's fingerprint, by id.
+    cameras_seen: HashMap<String, u64>,
     /// Photos whose grid thumbnail is the camera's embedded preview itself (no render behind it).
     embedded_thumbs: HashMap<PhotoId, (std::sync::Weak<lightcraft_catalog::Photo>, usize, u64)>,
     pool: JobPool<Slot, Finished>,
@@ -893,6 +895,7 @@ impl Renderer {
             woken: None,
             thumb_inputs: HashMap::new(),
             profiles_seen: None,
+            cameras_seen: HashMap::new(),
             embedded_thumbs: HashMap::new(),
             offload: None,
             queue: Vec::new(),
@@ -2160,19 +2163,33 @@ impl Renderer {
     /// photo by its `Arc`, which a profile imported again with other content doesn't change, so the records of photos
     /// whose profile now renders otherwise are dropped and their thumbnails asked for again (under the new content's
     /// keys). A profile imported again unchanged keeps its fingerprint: its photos' records, and their thumbnails,
-    /// stay.
-    fn follow_profiles(&mut self, profiles: &lightcraft_pipeline::imported::ImportedProfiles) {
+    /// stay. The imported camera profiles are followed the same way: one loaded since (its file restored and imported
+    /// again) or loaded from other bytes renders its photos otherwise.
+    fn follow_profiles(
+        &mut self,
+        profiles: &lightcraft_pipeline::imported::ImportedProfiles,
+        cameras: &HashMap<String, lightcraft_engine::media::LoadedCameraProfile>,
+    ) {
+        let cameras_now = || cameras.iter().map(|(id, c)| (id.clone(), c.fingerprint)).collect::<HashMap<_, _>>();
         let Some(seen) = self.profiles_seen.as_ref() else {
             self.profiles_seen = Some(profiles.clone());
+            self.cameras_seen = cameras_now();
             return;
         };
-        if seen == profiles {
+        let seen_cameras = &self.cameras_seen;
+        let same_cameras = seen_cameras.len() == cameras.len() && cameras.iter().all(|(id, c)| seen_cameras.get(id) == Some(&c.fingerprint));
+        if seen == profiles && same_cameras {
             // (the same content: keep the newer snapshot, so the next look compares pointers)
             self.profiles_seen = Some(profiles.clone());
             return;
         }
+        let cameras = (!same_cameras).then(cameras_now);
         let changed = |photo: &lightcraft_catalog::Photo| {
-            let (id, camera) = (photo.develop.profile.id.as_str(), lightcraft_engine::presets::photo_camera(&photo.meta));
+            let id = photo.develop.profile.id.as_str();
+            if lightcraft_engine::cmd::dcp_profiles::is_dcp_id(id) {
+                return cameras.as_ref().is_some_and(|now| seen_cameras.get(id) != now.get(id));
+            }
+            let camera = lightcraft_engine::presets::photo_camera(&photo.meta);
             seen.fingerprint_for(id, camera) != profiles.fingerprint_for(id, camera)
         };
         self.thumb_inputs.retain(|_, (photo, ..)| photo.upgrade().is_none_or(|p| !changed(&p)));
@@ -2194,6 +2211,9 @@ impl Renderer {
             self.forget_quick_note(id);
         }
         self.profiles_seen = Some(profiles.clone());
+        if let Some(now) = cameras {
+            self.cameras_seen = now;
+        }
     }
 
     /// Drop the note that `id`'s stand-in was tried ([`Self::request_quick`] asks once for each job),
@@ -2372,7 +2392,7 @@ impl Renderer {
         }
         self.preview_generation = Some((Arc::downgrade(cache), generation));
         self.follow_catalog(&session.catalog, &session.media.availability);
-        self.follow_profiles(&session.media.imported_profiles);
+        self.follow_profiles(&session.media.imported_profiles, &session.media.camera_profiles);
         self.frame += 1;
         self.trim_stages();
         // before the results are collected: one that comes later wakes the window

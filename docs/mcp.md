@@ -226,7 +226,7 @@ The older `list_commands` and `run_command` names remain callable but are not ad
 |---|---|---|
 | `command_list` | `filter?`, `enabled_only?` | Command catalog |
 | `command_run` | `id`, `params?` | Command result |
-| `command_batch` | `steps: [{id, params?}]`, `stop_on_error?` | Counts and per-step results; stops on error by default. An Edit In result with `notSaved` keeps `ok: true` and its copies, and counts as failed |
+| `command_batch` | `steps: [{id, params?}]`, `stop_on_error?` | Counts and per-step results; stops on error by default. An Edit In or erased-files result with `notSaved` keeps `ok: true` and its contents, and counts as failed |
 | `doc_inspect` | none | Library state and catalog counts |
 | `render_preview` | `id?`, `max_side?`, `format?` | Image; neither changes selection nor saves a file |
 
@@ -439,8 +439,10 @@ invalid params, -32002 resource not found).
 With `--library`, a command whose change can't be written to disk (disk full, …) is an error too:
 `saved in memory but not written to disk: <reason>; LightCraft will retry` — the change is applied in the session and
 written by the next successful save (see [control-protocol.md](control-protocol.md#when-the-library-cant-be-saved)).
-Edit In (`photo.editExternal`) is the exception: it returns the copies it made with that error as `notSaved` in the
-result. `command_batch` counts such a step as failed (so it stops there by default), as does `lightcraft-cli run`.
+The exceptions are Edit In (`photo.editExternal`), which returns the copies it made with that error as `notSaved` in
+the result, and `photo.trashFiles` and `library.emptyRecentlyDeleted` when they erased files for good, which return the
+report of them the same way. `command_batch` counts such a step as failed (so it stops there by default), as does
+`lightcraft-cli run`.
 
 Use `command_run` with `photo.labHistogram` to count CIE Lab samples in
 a render of the photo with its stored edits. It takes an optional photo `id`,
@@ -455,8 +457,8 @@ Subtract 128 from an a* or b* index for its signed value.
 ## One-shot commands: `lightcraft-cli run`
 
 For agents that prefer a shell over an MCP session: run any chain of commands in one process and read one JSON
-line per command (`{"command", "ok", "result" | "error", "ms"}`; non-zero exit status on failure). An Edit In whose
-result has `notSaved` prints as `ok: true`, with its copies, and counts as a failure: the run stops there unless
+line per command (`{"command", "ok", "result" | "error", "ms"}`; non-zero exit status on failure). An Edit In or erased-files
+result with `notSaved` prints as `ok: true`, with its contents, and counts as a failure: the run stops there unless
 `--keep-going`, and exits non-zero. A word without
 `=` starts the next command; `key=value` values are JSON when they parse, else strings; a `'{…}'` argument merges a
 JSON object into the params. Quote values with brackets or spaces for your shell (`'ids=[3,4]'`; zsh treats `[…]` as a glob).

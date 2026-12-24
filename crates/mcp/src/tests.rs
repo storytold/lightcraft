@@ -315,6 +315,23 @@ fn export_tool_forwards_its_advertised_options() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// Every argument the `export` tool lists, not only the ones a test happens to name, is passed on
+/// to `app.export`: the JPEG XL options were listed and dropped, and the export reported success.
+#[test]
+fn export_tool_forwards_every_argument_it_lists() {
+    let tools = crate::tools::helper_tools(false);
+    let export = tools.iter().find(|t| t["name"] == "export").unwrap();
+    // `id` selects the photo first and is not an export param
+    let keys: Vec<&String> = export["inputSchema"]["properties"].as_object().unwrap().keys().filter(|k| *k != "id").collect();
+    let args: serde_json::Map<String, Value> = keys.iter().map(|k| ((*k).clone(), json!(format!("value of {k}")))).collect();
+    let mut b = Recorder(vec![]);
+    let r = call_tool(&mut b, "export", &Value::Object(args.clone()));
+    assert!(!r.is_error, "{r:?}");
+    let sent = b.0.iter().find(|(_, p)| p["command"] == "app.export").map(|(_, p)| &p["params"]).expect("app.export ran");
+    let dropped: Vec<&String> = keys.iter().copied().filter(|k| sent.get(k.as_str()) != args.get(k.as_str())).collect();
+    assert!(dropped.is_empty(), "listed by the export tool but not passed on: {dropped:?}");
+}
+
 /// Issue #236: `app.export {addToPhotos, photosAlbum}` through the headless backend (the MCP
 /// `export` tool, `lightcraft-cli run`): the files written go to Photos and the result says how
 /// it went; where Photos isn't (not macOS), it is refused before anything is written. A fake
@@ -1244,4 +1261,29 @@ fn a_batch_stops_at_copies_that_could_not_be_saved() {
     assert_eq!(v["failed"], 1, "{v}");
     assert_eq!(v["results"].as_array().map(Vec::len), Some(1), "stopped: {v}");
     assert_eq!(v["results"][0]["result"]["copies"][0]["id"], 1, "{v}");
+}
+
+/// The report of files erased for good comes back with `notSaved` when the library can't be saved (#6624): a batch
+/// keeps it, counts the step as failed and stops there.
+#[test]
+fn a_batch_stops_at_erased_files_that_could_not_be_saved() {
+    struct Unsaved;
+    impl Backend for Unsaved {
+        fn call(&mut self, _: &str, _: Value) -> Result<Value, String> {
+            Ok(json!({"removed": 1, "erased": 1, "notSaved": "disk full"}))
+        }
+        fn has_ui(&self) -> bool {
+            false
+        }
+        fn describe(&self) -> String {
+            "unsaved".into()
+        }
+    }
+    let steps = json!([{"id": "photo.trashFiles"}, {"id": "photo.trashFiles"}]);
+    let r = call_tool(&mut Unsaved, "command_batch", &json!({"steps": steps}));
+    assert!(r.is_error);
+    let v = r.structured.expect("counts");
+    assert_eq!(v["failed"], 1, "{v}");
+    assert_eq!(v["results"].as_array().map(Vec::len), Some(1), "stopped: {v}");
+    assert_eq!(v["results"][0]["result"]["erased"], 1, "{v}");
 }
