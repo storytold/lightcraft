@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use lightcraft_color::luminance_2020;
 use lightcraft_develop::{DevelopSettings, Process};
+use lightcraft_raster::resample::Filter;
 use lightcraft_raster::{Plane, Rgb32f, morph, par_rows};
 
 use crate::geometry::Frame;
@@ -17,6 +18,8 @@ use crate::{SourceInfo, finish::exposure_scale};
 const PROXY_EDGE: usize = 768;
 const AIR_TOP: f32 = 0.001;
 const AIR_SKIP_BRIGHT: f32 = 0.01;
+/// Relative range below the brightness cut that counts as tied with it, about one 8-bit level at white.
+const AIR_TIE: f32 = 0.005;
 const AIR_NEUTRAL: f32 = 0.7;
 const PATCH: f32 = 0.012;
 const GUIDE_RADIUS: f32 = 0.05;
@@ -189,12 +192,14 @@ fn airlight(encoded: &Rgb32f, dark: &Plane) -> [f32; 3] {
     let ys: Vec<f32> = encoded.data.iter().copied().map(luminance_2020).collect();
     // Exclude the brightest pixels before ranking by dark channel. This keeps clipped
     // highlights and the sun from defining the airlight colour. The cut is a value, so every
-    // pixel tied with it goes too (a clipped area wider than the skipped share would otherwise
-    // stay whole). A flat image has nothing below the cut and keeps all its pixels.
+    // pixel tied or nearly tied with it goes too (a clipped area wider than the skipped share
+    // would otherwise stay: resampling and compression leave it slightly uneven). A flat image
+    // has nothing below that range and keeps all its pixels.
     let brightest = ((ys.len() as f32 * AIR_SKIP_BRIGHT) as usize).min(ys.len() - 1);
     let limit = order_statistic(ys.clone(), ys.len() - 1 - brightest);
-    let skip_ties = brightest > 0 && ys.iter().any(|y| *y < limit);
-    let eligible = || encoded.data.iter().zip(&dark.data).zip(&ys).filter(|&(_, y)| if skip_ties { *y < limit } else { *y <= limit }).map(|(p, _)| p);
+    let tied = limit * (1.0 - AIR_TIE);
+    let skip_ties = brightest > 0 && ys.iter().any(|y| *y < tied);
+    let eligible = || encoded.data.iter().zip(&dark.data).zip(&ys).filter(|&(_, y)| if skip_ties { *y < tied } else { *y <= limit }).map(|(p, _)| p);
     let candidates: Vec<f32> = eligible().map(|(_, d)| *d).collect();
     let rank = (candidates.len() as f32 * AIR_TOP).ceil() as usize;
     let index = candidates.len().saturating_sub(rank);
@@ -353,7 +358,9 @@ pub fn clear_cache() {
 /// are part of its key.
 pub(crate) fn for_frame(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame: &Frame) -> Arc<HazeMap> {
     let mut frame = frame.clone();
-    frame.downscale = crate::Downscale::Smooth.filter();
+    // A filter without negative lobes: overshoot at hard edges would rise above a clipped area
+    // and take its place as the brightest share that the airlight estimate skips.
+    frame.downscale = Filter::Bilinear;
     let (w, h) = proxy_size(&frame);
     let local_tone = info.local_tone.as_ref().filter(|_| crate::local_tone::enabled(info, s));
     let wb = crate::local::wb_matrix_for(info, s).map(|m| m.map(|r| r.map(f32::to_bits)));

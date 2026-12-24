@@ -209,13 +209,26 @@ fn airlight_of(src: &Rgb32f) -> [f32; 3] {
     crate::haze::for_frame(src, &SourceInfo::default(), &s, &frame).air
 }
 
-// A clipped area wider than the skipped share ties at the brightest value. It must not set the airlight.
+// A clipped area wider than the skipped share must not set the airlight, also when it is uneven or
+// the proxy is a non-integer downscale of the frame with thin dark detail against the clipped area.
 #[test]
 fn clipped_highlights_wider_than_the_skipped_share_do_not_set_the_airlight() {
-    let (w, h) = (100, 100);
-    let src = Rgb32f::from_fn(w, h, |x, y| if y < 20 { [1.0; 3] } else { [0.2 + 0.1 * x as f32 / w as f32, 0.25, 0.3] });
-    let air = airlight_of(&src);
-    assert!(air.iter().all(|c| *c < 0.9), "airlight {air:?} follows the clipped area");
+    for (w, h, branches, uneven) in [(100, 100, false, false), (100, 100, false, true), (1100, 800, false, false), (1100, 800, true, false)] {
+        let src = Rgb32f::from_fn(w, h, |x, y| {
+            if y >= h / 2 {
+                [0.2 + 0.1 * x as f32 / w as f32, 0.25, 0.3]
+            } else if branches && x % 97 < 4 {
+                [0.02; 3]
+            } else if uneven && (x + y) % 2 == 0 {
+                // One 8-bit level below white.
+                [0.991; 3]
+            } else {
+                [1.0; 3]
+            }
+        });
+        let air = airlight_of(&src);
+        assert!(air.iter().all(|c| *c < 0.9), "{w}x{h}, branches {branches}, uneven {uneven}: airlight {air:?} follows the clipped area");
+    }
 }
 
 #[test]
