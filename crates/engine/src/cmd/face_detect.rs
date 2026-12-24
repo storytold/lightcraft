@@ -126,8 +126,14 @@ impl GpuState {
 /// Each model's [`GpuState`], by what it does ("detection", "recognition").
 static GPU_STATE: Mutex<Vec<(&'static str, GpuState)>> = Mutex::new(Vec::new());
 
-fn gpu_state(what: &str, broken: Option<&str>) -> Option<GpuState> {
-    GPU_STATE.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|(w, _)| *w == what).map(|(_, st)| st.clone().with_device_failure(broken))
+/// `what`'s [`GpuState`], on the CPU after all when the GPU as a whole is `broken` or its model gave the GPU up
+/// (`dropped`). `dropped` is read under the state's lock: [`offer_gpu`] stores there that it is checking before it
+/// attaches the GPU again, so the reason from before a check is never applied to that check's result.
+fn gpu_state(what: &str, broken: Option<&str>, dropped: impl FnOnce() -> Option<String>) -> Option<GpuState> {
+    let all = GPU_STATE.lock().unwrap_or_else(PoisonError::into_inner);
+    let (_, st) = all.iter().find(|(w, _)| *w == what)?;
+    let why = broken.map(str::to_owned).or_else(dropped);
+    Some(st.clone().with_device_failure(why.as_deref()))
 }
 
 fn set_gpu_state(what: &'static str, st: GpuState) {
@@ -228,16 +234,18 @@ pub(crate) fn gpu_json(s: &Session) -> Value {
     let broken: Option<String> = None;
     // A model can also give the GPU up on its own, with the device still fine for the other one (issue #6601).
     // (not read through `LOADED`: a detector being loaded holds that, and Settings draws this every frame)
-    let current = CURRENT.lock().unwrap_or_else(PoisonError::into_inner).clone();
-    let detection = current.and_then(|d| d.net().dropped());
+    let detection = || {
+        let current = CURRENT.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        current.and_then(|d| d.net().dropped())
+    };
     // the state outlives the model: an unloaded recogniser runs nowhere
     #[cfg(not(target_arch = "wasm32"))]
-    let recognition = s.faces.embedder.as_ref().and_then(|(_, e)| gpu_state("recognition", broken.as_deref().or(e.net().dropped().as_deref())));
+    let recognition = s.faces.embedder.as_ref().and_then(|(_, e)| gpu_state("recognition", broken.as_deref(), || e.net().dropped()));
     #[cfg(target_arch = "wasm32")]
-    let recognition = gpu_state("recognition", None);
+    let recognition = gpu_state("recognition", None, || None);
     json!({
         "cpuOnly": cpu_only(s),
-        "detection": gpu_state("detection", broken.as_deref().or(detection.as_deref())),
+        "detection": gpu_state("detection", broken.as_deref(), detection),
         "recognition": recognition,
     })
 }
