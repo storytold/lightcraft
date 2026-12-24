@@ -16,6 +16,7 @@ use serde_json::json;
 
 use crate::LightcraftApp;
 use crate::theme::Tokens;
+use craft::theme::TypeRole;
 
 const GAP: f32 = 14.0;
 pub(super) const PAD: f32 = 20.0;
@@ -67,13 +68,24 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let thumb = app.ui.thumb_size;
     let people = app.caches.people(&app.session);
     let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEADER_H), Sense::hover());
-    let title =
-        ui.painter().text(pos2(head.left() + PAD, head.center().y), Align2::LEFT_CENTER, crate::i18n::tr("Named People"), t.semibold(15.0), t.text);
+    let title = ui.painter().text(
+        pos2(head.left() + PAD, head.center().y),
+        Align2::LEFT_CENTER,
+        crate::i18n::tr("Named People"),
+        Tokens::role(ui, TypeRole::Heading),
+        t.text,
+    );
     // the source they come from, when the view shows a part of the library (an album, a folder, Picks…)
     let narrowed = app.session.people_follow_source();
     let title = if narrowed {
-        let source = fit(ui.painter(), &crate::i18n::source_title(&app.session), t.font(13.0), 260.0);
-        let r = ui.painter().text(pos2(title.right() + 8.0, head.center().y), Align2::LEFT_CENTER, format!("· {source}"), t.font(13.0), t.text_dim);
+        let source = fit(ui.painter(), &crate::i18n::source_title(&app.session), Tokens::role(ui, TypeRole::Body), 260.0);
+        let r = ui.painter().text(
+            pos2(title.right() + 8.0, head.center().y),
+            Align2::LEFT_CENTER,
+            format!("· {source}"),
+            Tokens::role(ui, TypeRole::Body),
+            t.text_dim,
+        );
         crate::widgets::register(ui, "people:source", r);
         ui.interact(r, egui::Id::unique("people-source"), Sense::hover())
             .on_hover_text(crate::i18n::tr("The people in the photos this view shows. Choose All Photos to see everyone."));
@@ -83,8 +95,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     };
     // the person page last left (a face opened from it, or its back button): one click returns to it
     if let Some(last) = app.ui.last_person.clone().filter(|n| people.iter().any(|p| &p.name == n)) {
-        let label = fit(ui.painter(), &last, t.font(13.0), 224.0);
-        let width = ui.painter().layout_no_wrap(label.clone(), t.font(13.0), Color32::WHITE).size().x + 44.0;
+        let label = fit(ui.painter(), &last, Tokens::role(ui, TypeRole::Body), 224.0);
+        let width = ui.painter().layout_no_wrap(label.clone(), Tokens::role(ui, TypeRole::Body), Color32::WHITE).size().x + 44.0;
         let r = Rect::from_min_size(pos2(title.right() + 14.0, head.center().y - 12.0), vec2(width, 24.0));
         let back = Button::new(label)
             .id_salt("people:last")
@@ -99,7 +111,13 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             }
         }
     }
-    ui.painter().text(pos2(head.right() - PAD, head.center().y), Align2::RIGHT_CENTER, people.len().to_string(), t.font(13.0), t.text_dim);
+    ui.painter().text(
+        pos2(head.right() - PAD, head.center().y),
+        Align2::RIGHT_CENTER,
+        people.len().to_string(),
+        Tokens::role(ui, TypeRole::Body),
+        t.text_dim,
+    );
     // until face recognition is set up: what it takes, and a button that does the next step
     super::faces::setup_banner(app, ui);
     // the filters narrowing the list (a date, a keyword…), removable here
@@ -110,6 +128,10 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let unnamed = super::unnamed::faces(app, now);
     // what is selected below, and the box to name it with
     super::unnamed::naming_bar(app, ui);
+    if app.caches.faces_ordering {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+    }
+    let tiles: &[super::unnamed::UnnamedFace] = if unnamed.is_waiting() { &[] } else { &unnamed.faces };
     if people.is_empty() && unnamed.faces.is_empty() {
         let (title, body) = if !chips.is_empty() && narrowed {
             ("No named people in these photos", "Remove a filter above, or choose All Photos in the sidebar")
@@ -133,7 +155,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         let rows = people.len().div_ceil(cols);
         let named_h = if people.is_empty() { 40.0 } else { PAD + rows as f32 * row_h };
         let (tile_cols, tile_row) = (columns(width, tile), tile + GAP);
-        let tile_rows = unnamed.faces.len().div_ceil(tile_cols);
+        let tile_rows = tiles.len().div_ceil(tile_cols);
         let section_top = named_h + 6.0;
         let (area, _) = ui.allocate_exact_size(vec2(width, section_top + SECTION_H + tile_rows as f32 * tile_row + PAD), Sense::hover());
         let visible = |top: f32, rows: usize, row_h: f32| {
@@ -147,7 +169,13 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             } else {
                 "No named people yet. Name the faces below to start."
             };
-            ui.painter().text(pos2(area.left() + PAD, area.top() + 24.0), Align2::LEFT_CENTER, crate::i18n::tr(none), t.font(13.0), t.text_dim);
+            ui.painter().text(
+                pos2(area.left() + PAD, area.top() + 24.0),
+                Align2::LEFT_CENTER,
+                crate::i18n::tr(none),
+                Tokens::role(ui, TypeRole::Body),
+                t.text_dim,
+            );
         }
         let mut shown = 0;
         for row in visible(PAD, rows, row_h) {
@@ -167,7 +195,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         for row in visible(grid_top, tile_rows, tile_row) {
             for col in 0..tile_cols {
                 let i = row * tile_cols + col;
-                let Some(face) = unnamed.faces.get(i) else { break };
+                let Some(face) = tiles.get(i) else { break };
                 shown += 1;
                 let min = area.min + vec2(PAD + col as f32 * (tile + GAP), grid_top + row as f32 * tile_row);
                 super::unnamed::tile(app, ui, &unnamed, i, Rect::from_min_size(min, vec2(tile, tile)), face, ppp);
@@ -210,21 +238,21 @@ fn card(app: &mut LightcraftApp, ui: &mut egui::Ui, person: &Person, r: Rect, ed
         p.image(tex.id(), face, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
     }
     // how many photos they are in, on the picture
-    let g = p.layout_no_wrap(badge_count(person.count), t.font(11.5), Color32::WHITE);
+    let g = p.layout_no_wrap(badge_count(person.count), Tokens::role(ui, TypeRole::Caption), t.photo_mark);
     let pill = Rect::from_min_size(
         pos2((face.right() - g.size().x - 14.0).max(face.left() + 2.0), face.bottom() - g.size().y - 11.0),
         g.size() + vec2(10.0, 6.0),
     );
-    p.rect_filled(pill, 4.0, Color32::from_black_alpha(175));
-    p.galley(pill.min + vec2(5.0, 3.0), g, Color32::WHITE);
+    p.rect_filled(pill, 4.0, t.shade(175));
+    p.galley(pill.min + vec2(5.0, 3.0), g, t.photo_mark);
     if selected {
         super::grid::selection_ring(p, &t, face, lightcraft_engine::SelectionState::Active);
     } else if resp.hovered() {
         p.rect_stroke(face, 3.0, Stroke::new(1.0, t.text_dim), StrokeKind::Outside);
     }
     // a long name must not run past the card
-    let name = fit(p, &person.name, t.semibold(13.0), edge);
-    p.text(pos2(r.left() + 2.0, face.bottom() + 14.0), Align2::LEFT_CENTER, name, t.semibold(13.0), t.text);
+    let name = fit(p, &person.name, Tokens::role(ui, TypeRole::BodyStrong), edge);
+    p.text(pos2(r.left() + 2.0, face.bottom() + 14.0), Align2::LEFT_CENTER, name, Tokens::role(ui, TypeRole::BodyStrong), t.text);
     let full = person.name.clone();
     super::detail::host::context_menu(ui, &resp, crate::i18n::tr("Person"), |ui| {
         let row = craft::ui::menu::MenuItem::new(crate::i18n::tr("Rename Person…")).id_salt("personMenu:rename").show(ui);

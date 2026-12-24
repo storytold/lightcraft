@@ -184,14 +184,15 @@ impl ImportedProfile {
         if k.is_nan() || k <= 0.0 { 0.0 } else { k }
     }
 
-    /// Whether the profile is in the render of `effective` (the settings [`crate::profiles::effective`] gave, its look
-    /// applied) at Amount `amount`: its LUT at an Amount above 0, its colour table where its Amount applies it, or a
-    /// look that changed them at the strength the render applied it at ([`Self::look_strength`];
-    /// [`crate::profiles::Look::applied_to`]: a look the photo's own point curve blocks whole applied nothing).
-    pub fn applied_to(&self, effective: &lightcraft_develop::DevelopSettings, amount: f64) -> bool {
+    /// Whether the profile is in a render at Amount `amount` whose resolution reported `look_applied`
+    /// ([`crate::profiles::resolve`], [`crate::Plan::profile_look_applied`]): its LUT at an Amount above 0, its colour
+    /// table where its Amount applies it, or a look that changed the settings at the strength the render applied it at
+    /// ([`Self::look_strength`]; [`crate::profiles::Look::applied_to`]: a look the photo's own point curve blocks whole
+    /// applied nothing).
+    pub fn applied_to(&self, look_applied: bool, amount: f64) -> bool {
         (self.lut.is_some() && (amount / 100.0).clamp(0.0, 2.0) > 0.0)
             || self.table.as_ref().is_some_and(|t| t.amount_fraction(amount) > 0.0)
-            || self.look.as_ref().is_some_and(|l| l.applied_to(effective, self.look_strength(amount)))
+            || self.look.as_ref().is_some_and(|l| l.applied_to(look_applied, self.look_strength(amount)))
     }
 
     /// Whether a photo from camera `camera` (its maker and model, as the catalog has them) may use it.

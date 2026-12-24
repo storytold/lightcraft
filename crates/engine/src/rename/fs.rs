@@ -716,15 +716,19 @@ fn respell_checked(fs: &dyn MoveFs, a: &Path, b: &Path) -> std::io::Result<Optio
 
 /// Changes `a` to `b` (one entry under two spellings) by way of a free temporary name beside it,
 /// so each step is a real rename. When the second step fails, the file is put back under `a`; if
-/// that fails too, the error names where the file is. The temporary name is short and doesn't
-/// include `a`'s, so a name near the length limit still has room for the hop (#5847). Each name is numbered from
+/// that fails too, the error names where the file is. The temporary name keeps only the first 64 bytes of `a`'s, so
+/// a name near the length limit still has room for the hop (#5847), and a file stranded by a stop between the two
+/// steps can still be told by its name. Each name is numbered from
 /// one counter for the process, so two hops at once in this process never try the same one (a volume without an exclusive rename
 /// would let the second replace the first); a name something else takes between the look and the rename is passed
 /// over for the next one only where the no-replace rename reports the collision (`AlreadyExists`). On a volume
 /// whose no-replace rename falls back to a plain rename, a file created after the look can still be replaced.
 fn respell_through_temp(fs: &dyn MoveFs, a: &Path, b: &Path) -> std::io::Result<()> {
     static TEMP_NAMES: AtomicU64 = AtomicU64::new(0);
-    let numbered = |_| a.with_file_name(format!(".lc-respell-{}-{}", std::process::id(), TEMP_NAMES.fetch_add(1, Ordering::Relaxed)));
+    let name = a.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let kept = name.char_indices().map(|(i, c)| i + c.len_utf8()).take_while(|&end| end <= 64).last().unwrap_or(0);
+    let hint = name.get(..kept).unwrap_or_default();
+    let numbered = |_| a.with_file_name(format!(".lc-respell-{}-{}-{hint}", std::process::id(), TEMP_NAMES.fetch_add(1, Ordering::Relaxed)));
     let mut free = (0..1000u32).map(numbered).filter(|p| !fs.exists(p));
     let temp = loop {
         let Some(temp) = free.next() else {
@@ -866,7 +870,7 @@ mod open_regular_tests {
     }
 
     /// A name of 240 characters, well inside the 255-byte limit, still changes case through the temporary name:
-    /// the hop's name no longer adds the source name's length (#5847).
+    /// the hop's name keeps no more than 64 bytes of the source name (#5847).
     #[test]
     fn a_long_name_changes_case_through_the_temporary_name() -> std::io::Result<()> {
         let dir = std::env::temp_dir().join(format!("lc-respell-long-{}", std::process::id()));
@@ -941,6 +945,56 @@ mod open_regular_tests {
         assert_eq!(names, [taken_name.unwrap_or_default(), "img_1.jpg".to_string()]);
         assert_eq!(kept?, b"photo");
         assert_eq!(other.transpose()?, Some(b"other".to_vec()));
+        Ok(())
+    }
+
+    /// [`RealFs`], except that every rename after the first fails, as if the app stopped between the two steps.
+    #[derive(Default)]
+    struct StopsAfterTheFirstStep(std::cell::Cell<bool>);
+
+    impl MoveFs for StopsAfterTheFirstStep {
+        fn exists(&self, p: &Path) -> bool {
+            RealFs.exists(p)
+        }
+        fn is_file(&self, p: &Path) -> bool {
+            RealFs.is_file(p)
+        }
+        fn same_file(&self, a: &Path, b: &Path) -> bool {
+            RealFs.same_file(a, b)
+        }
+        fn rename_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+            if self.0.replace(true) {
+                return Err(std::io::Error::other("stopped"));
+            }
+            RealFs.rename_no_replace(a, b)
+        }
+        fn respell(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+            RealFs.respell(a, b)
+        }
+        fn copy_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+            RealFs.copy_no_replace(a, b)
+        }
+        fn remove_file(&self, p: &Path) -> std::io::Result<()> {
+            RealFs.remove_file(p)
+        }
+        fn stem_sibling(&self, sidecar: &Path) -> Option<String> {
+            RealFs.stem_sibling(sidecar)
+        }
+    }
+
+    /// Given a stop between the two steps of a case change, the file left under the temporary name still carries the
+    /// name it had, so it can be matched to the photo that is missing.
+    #[test]
+    fn a_file_stranded_between_the_two_steps_keeps_its_name_in_the_temporary_one() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("lc-respell-stranded-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let (a, b) = (dir.join("IMG_1.JPG"), dir.join("img_1.jpg"));
+        std::fs::write(&a, b"photo")?;
+        let done = respell_through_temp(&StopsAfterTheFirstStep::default(), &a, &b);
+        let names: Vec<_> = std::fs::read_dir(&dir)?.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        std::fs::remove_dir_all(&dir)?;
+        assert!(done.is_err());
+        assert!(matches!(names.as_slice(), [left] if left != "IMG_1.JPG" && left.contains("IMG_1.JPG")), "{names:?}");
         Ok(())
     }
 

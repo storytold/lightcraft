@@ -8,6 +8,10 @@
 //! [`TextFieldResponse::ending`]; what an ending means (save, apply, close) is the caller's. Each
 //! field's widget id is unique on screen: its state is keyed by it.
 //!
+//! Fields that save when editing ends can declare a command with [`TextField::saves_with`].
+//! This also records the save for the app to run if the field disappears before it can report
+//! the end of the edit.
+//!
 //! New text boxes use it rather than `egui::TextEdit`.
 
 use craft::ui::contract::{Bind, Props as _, Show as _, Sizing};
@@ -25,6 +29,21 @@ pub enum Ending {
     Escape,
 }
 
+/// The command a field declares for the end of its edit.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Save {
+    pub command: &'static str,
+    pub params: serde_json::Value,
+    /// Positional overlay edits are valid only for the list the editor was bound to.
+    pub(crate) overlay_texts: Option<Vec<lightcraft_engine::slide_overlay::TextOverlay>>,
+}
+
+impl Save {
+    pub fn new(command: &'static str, params: serde_json::Value) -> Self {
+        Self { command, params, overlay_texts: None }
+    }
+}
+
 pub struct TextFieldResponse {
     pub response: Response,
     /// Set on the frame an edit ends.
@@ -34,6 +53,8 @@ pub struct TextFieldResponse {
     /// Set on the frame the focus left the field by Tab or Shift+Tab (its [`Ending::Away`]), as the
     /// field itself saw it, so the caller needn't read the key from the frame's input.
     pub left_by_tab: bool,
+    /// The declared save, handed over once on Return or focus loss.
+    pub save: Option<Save>,
 }
 
 impl TextFieldResponse {
@@ -59,6 +80,77 @@ pub struct TextField<'a> {
     select_on_focus: bool,
     begin_edit: bool,
     rows: Option<usize>,
+    saves: Option<SaveWith<'a>>,
+}
+
+type SaveWith<'a> = Box<dyn FnOnce(&str) -> Option<Save> + 'a>;
+
+/// Widget, last drawn pass, and save, in drawing order.
+#[derive(Clone, Default)]
+struct Unfinished(Vec<(egui::Id, u64, Save)>);
+
+fn unfinished_id(viewport: egui::ViewportId) -> egui::Id {
+    egui::Id::unique(("lc-text-field-unfinished", viewport))
+}
+
+fn record_save(ctx: &egui::Context, id: egui::Id, editing: bool, kept: bool, declared: Option<Save>) -> Option<Save> {
+    let pass = ctx.cumulative_pass_nr();
+    let key = unfinished_id(ctx.viewport_id());
+    ctx.data_mut(|d| {
+        let list = &mut d.get_temp_mut_or_default::<Unfinished>(key).0;
+        let at = list.iter().position(|(other, ..)| *other == id);
+        if editing && let Some(save) = declared {
+            if let Some(at) = at {
+                list[at] = (id, pass, save);
+            } else {
+                list.push((id, pass, save));
+            }
+            return None;
+        }
+        if let Some(at) = at
+            && list[at].1.saturating_add(1) >= pass
+        {
+            list.remove(at);
+        }
+        if kept { declared } else { None }
+    })
+}
+
+/// Record an edit drawn directly with the SDK, while keeping its layout and focus behavior.
+pub(crate) fn sdk_save(ui: &Ui, id: egui::Id, text: &str, ended: bool, committed: bool, declare: impl FnOnce(&str) -> Option<Save>) -> Option<Save> {
+    if !ui.is_enabled() || ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx()) {
+        return None;
+    }
+    // The direct SDK callers retain a draft until an ending, including while its edit menu has focus.
+    let editing = !ended;
+    let declared = (editing || committed).then(|| declare(text)).flatten();
+    record_save(ui.ctx(), id, editing, committed, declared)
+}
+
+pub(crate) fn take_left_behind(ctx: &egui::Context, viewport: egui::ViewportId, pass: u64) -> Vec<Save> {
+    let key = unfinished_id(viewport);
+    ctx.data_mut(|d| {
+        let list = &mut d.get_temp_mut_or_default::<Unfinished>(key).0;
+        let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(list).into_iter().partition(|(_, at, _)| *at < pass);
+        *list = kept;
+        gone.into_iter().map(|(.., save)| save).collect()
+    })
+}
+
+pub(crate) fn has_left_behind(ctx: &egui::Context) -> bool {
+    let key = unfinished_id(ctx.viewport_id());
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data(|d| d.get_temp::<Unfinished>(key).is_some_and(|u| u.0.iter().any(|(_, at, _)| *at < pass)))
+}
+
+pub(crate) fn any_unfinished(ctx: &egui::Context, viewport: egui::ViewportId) -> bool {
+    let key = unfinished_id(viewport);
+    ctx.data(|d| d.get_temp::<Unfinished>(key).is_some_and(|u| !u.0.is_empty()))
+}
+
+pub(crate) fn take_all(ctx: &egui::Context) -> Vec<Save> {
+    let key = unfinished_id(ctx.viewport_id());
+    ctx.data_mut(|d| std::mem::take(&mut d.get_temp_mut_or_default::<Unfinished>(key).0).into_iter().map(|(.., save)| save).collect())
 }
 
 /// The egui id of the field registered as `widget`, to give it the focus (⌘F to search).
@@ -188,12 +280,31 @@ fn edit_menu_open(_ctx: &egui::Context, record: Option<&craft::ui::runtime::insp
 impl<'a> TextField<'a> {
     /// A one-line field (Return ends the edit) registered as `widget`.
     pub fn singleline(widget: &'a str, text: &'a mut String) -> Self {
-        TextField { widget, text, multiline: false, hint: None, label: None, width: None, select_on_focus: false, begin_edit: false, rows: None }
+        TextField {
+            widget,
+            text,
+            multiline: false,
+            hint: None,
+            label: None,
+            width: None,
+            select_on_focus: false,
+            begin_edit: false,
+            rows: None,
+            saves: None,
+        }
     }
 
     /// A multi-line field: Return starts a new line; leaving the field ends the edit.
     pub fn multiline(widget: &'a str, text: &'a mut String) -> Self {
         TextField { multiline: true, ..Self::singleline(widget, text) }
+    }
+
+    /// Declare the save for the current text, including when the field disappears mid-edit.
+    /// Leave this off where Return means OK and Cancel must leave the model alone.
+    /// The command must still address its original target after the view changes.
+    pub fn saves_with(mut self, save: impl FnOnce(&str) -> Option<Save> + 'a) -> Self {
+        self.saves = Some(Box::new(save));
+        self
     }
 
     /// Grey text shown while the field is empty.
@@ -312,7 +423,17 @@ impl<'a> TextField<'a> {
         if real {
             ui.data_mut(|d| d.insert_temp(id.with("memo"), Memo { editing, pass }));
         }
-        TextFieldResponse { response: shown.response, ending, editing, left_by_tab }
+        let save = if real
+            && ui.is_enabled()
+            && let Some(declare) = self.saves
+        {
+            let kept = matches!(ending, Some(Ending::Return | Ending::Away));
+            let declared = (editing || kept).then(|| declare(self.text)).flatten();
+            record_save(ui.ctx(), id, editing, kept, declared)
+        } else {
+            None
+        };
+        TextFieldResponse { response: shown.response, ending, editing, left_by_tab, save }
     }
 }
 

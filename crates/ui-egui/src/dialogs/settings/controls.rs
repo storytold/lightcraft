@@ -164,9 +164,8 @@ pub(crate) fn parse_hex(text: &str) -> Option<[u8; 3]> {
     }
 }
 
-/// A colour well (`button:{name}`): a button showing the colour that opens a small editor of red, green
-/// and blue sliders and a hex field. Returns the colour once an edit is done (a slider let go, a hex value
-/// entered); a drag shows its colour in the well meanwhile and saves nothing.
+/// A colour well (`button:{name}`): a button showing the colour that opens the [`colour_editor`]. Returns the
+/// colour once an edit is done; a drag shows its colour in the well meanwhile and saves nothing.
 pub(crate) fn colour(ui: &mut egui::Ui, owner: egui::Id, name: &str, label: &str, value: [u8; 3]) -> Option<[u8; 3]> {
     let real = live(ui);
     let (rect, _) = ui.allocate_exact_size(vec2(44.0, 24.0), Sense::hover());
@@ -174,6 +173,37 @@ pub(crate) fn colour(ui: &mut egui::Ui, owner: egui::Id, name: &str, label: &str
         return None;
     }
     let words = crate::i18n::tr(label).to_owned();
+    let rgb = draft(ui, owner).unwrap_or(value);
+
+    let chip = Button::new(words.clone()).id(owner.with("chip")).painted(Label::Empty).show_at(ui, rect);
+    crate::widgets::register_response(format!("button:{name}"), rect, &chip.response);
+    let face = rect.shrink2(vec2(7.0, 5.0));
+    // data: the colour the user picked
+    ui.painter().rect_filled(face, 3.0, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+    ui.painter().rect_stroke(face, 3.0, egui::Stroke::new(1.0, crate::theme::Tokens::get(ui.ctx()).swatch_border), egui::StrokeKind::Inside);
+    colour_editor(ui, owner, name, words, value, &chip.response, chip.clicked())
+}
+
+/// The colour an open [`colour_editor`] is showing while a slider is dragged, before it is saved.
+pub(crate) fn draft(ui: &egui::Ui, owner: egui::Id) -> Option<[u8; 3]> {
+    ui.data(|d| d.get_temp(owner.with("colour-draft")))
+}
+
+/// A small editor of red, green and blue sliders and a hex field (`slider:{name}Red`, `field:{name}Hex`),
+/// hung from `opener` and toggled when it is `clicked`. Returns the colour once an edit is done (a slider
+/// let go, a hex value entered).
+pub(crate) fn colour_editor(
+    ui: &mut egui::Ui,
+    owner: egui::Id,
+    name: &str,
+    words: String,
+    value: [u8; 3],
+    opener: &egui::Response,
+    clicked: bool,
+) -> Option<[u8; 3]> {
+    if !live(ui) {
+        return None;
+    }
     let draft_key = owner.with("colour-draft");
     let open_key = owner.with("colour-open");
     let stamp_key = open_key.with("pass");
@@ -181,44 +211,37 @@ pub(crate) fn colour(ui: &mut egui::Ui, owner: egui::Id, name: &str, label: &str
     let (kept, previous) = ui.data(|d| (d.get_temp::<bool>(open_key).unwrap_or(false), d.get_temp::<u64>(stamp_key)));
     // (an editor left open by a page that went away is not open when the page comes back)
     let mut open = kept && previous.is_some_and(|last| last == pass || last.checked_add(1) == Some(pass));
-    let mut rgb: [u8; 3] = ui.data(|d| d.get_temp(draft_key)).unwrap_or(value);
-
-    let chip = Button::new(words.clone()).id(owner.with("chip")).painted(Label::Empty).show_at(ui, rect);
-    crate::widgets::register_response(format!("button:{name}"), rect, &chip.response);
-    let face = rect.shrink2(vec2(7.0, 5.0));
-    ui.painter().rect_filled(face, 3.0, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
-    ui.painter().rect_stroke(face, 3.0, egui::Stroke::new(1.0, Color32::from_gray(128)), egui::StrokeKind::Inside);
-    if ui.is_enabled() && chip.clicked() {
+    let mut rgb = draft(ui, owner).unwrap_or(value);
+    if ui.is_enabled() && clicked {
         open = !open;
     }
 
     let mut saved = false;
-    let _editor =
-        Popover::new(words, Bind::bound(&mut open)).id_salt(("settings-colour-editor", name)).opened_by(&chip.response).show(ui, |ui, _| {
-            ui.set_min_width(240.0);
-            for (i, channel) in ["Red", "Green", "Blue"].into_iter().enumerate() {
-                let shape = Shape { label: channel, lo: 0.0, hi: 255.0, unit: "", step: 1.0, log: false };
-                let steps = ui
-                    .horizontal(|ui| {
-                        ui.add_sized(vec2(48.0, 24.0), egui::Label::new(crate::i18n::tr(channel)));
-                        slider(ui, owner, &format!("{name}{channel}"), &shape, f64::from(rgb[i]))
-                    })
-                    .inner;
-                for step in steps {
-                    match step {
-                        Step::Begin(_) | Step::End => {}
-                        Step::Preview(v) | Step::Save(v) => {
-                            rgb[i] = v.round().clamp(0.0, 255.0) as u8;
-                            saved |= matches!(step, Step::Save(_));
-                        }
+    let _editor = Popover::new(words, Bind::bound(&mut open)).id_salt(("settings-colour-editor", name)).opened_by(opener).show(ui, |ui, _| {
+        ui.set_min_width(240.0);
+        for (i, channel) in ["Red", "Green", "Blue"].into_iter().enumerate() {
+            let shape = Shape { label: channel, lo: 0.0, hi: 255.0, unit: "", step: 1.0, log: false };
+            let steps = ui
+                .horizontal(|ui| {
+                    ui.add_sized(vec2(48.0, 24.0), egui::Label::new(crate::i18n::tr(channel)));
+                    slider(ui, owner, &format!("{name}{channel}"), &shape, f64::from(rgb[i]))
+                })
+                .inner;
+            for step in steps {
+                match step {
+                    Step::Begin(_) | Step::End => {}
+                    Step::Preview(v) | Step::Save(v) => {
+                        rgb[i] = v.round().clamp(0.0, 255.0) as u8;
+                        saved |= matches!(step, Step::Save(_));
                     }
                 }
             }
-            if let Some(typed) = hex_field(ui, owner, name, rgb) {
-                rgb = typed;
-                saved = true;
-            }
-        });
+        }
+        if let Some(typed) = hex_field(ui, owner, name, rgb) {
+            rgb = typed;
+            saved = true;
+        }
+    });
     let editing = open;
     ui.data_mut(|d| {
         d.insert_temp(open_key, open);
@@ -244,9 +267,9 @@ fn hex_field(ui: &mut egui::Ui, owner: egui::Id, name: &str, rgb: [u8; 3]) -> Op
     }
     let out = TextField::new(crate::i18n::tr("Hex"), Bind::bound(&mut text)).id(key.with("field")).submits().show_at(ui, rect);
     crate::widgets::register_response(format!("field:{name}Hex"), out.response.rect, &out.response);
-    // (what is typed is kept while the field has the keyboard; otherwise it shows the colour)
+    // (what is typed is kept while the field, or the text part in it, has the keyboard; otherwise it shows the colour)
     let committed = out.events.committed().cloned();
-    if out.response.has_focus() && committed.is_none() {
+    if crate::text_field::has_focus_id(ui.ctx(), key.with("field")) && committed.is_none() {
         ui.data_mut(|d| d.insert_temp(key, text));
     } else {
         ui.data_mut(|d| d.remove::<String>(key));

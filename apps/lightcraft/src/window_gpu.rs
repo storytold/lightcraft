@@ -160,12 +160,17 @@ impl Files {
     /// The window's renderer is up: empty the marker (it is never deleted, so every copy locks the
     /// same file; an empty one names no failed start) and (Windows) remember the renderer.
     pub fn started(&self, r: WindowRenderer) {
+        self.disarm();
+        if cfg!(windows) {
+            Self::write(self.remembered(), r);
+        }
+    }
+    /// Empty the marker this copy armed and unlock it, remembering no renderer: the next start
+    /// reads no failed one.
+    pub fn disarm(&self) {
         if let Some(f) = self.held().take() {
             Self::clear(&f, self.marker());
             let _ = f.unlock();
-        }
-        if cfg!(windows) {
-            Self::write(self.remembered(), r);
         }
     }
     /// Whether this copy armed the marker and the start has not come up.
@@ -295,18 +300,20 @@ fn pick_probed(
 
 /// Create a device on `backends` and build egui's pipeline on it; any wgpu error is returned.
 fn probe(backends: Backends, compose_window: bool) -> Result<WgpuSetupExisting, String> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+    let desc = wgpu::InstanceDescriptor {
         backends,
         flags: backend::instance_flags_from_env(wgpu::InstanceFlags::from_build_config().with_env()),
         backend_options: presentation_options(backends, compose_window),
         memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
         display: None,
-    });
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::from_env().unwrap_or(wgpu::PowerPreference::HighPerformance),
-        ..Default::default()
-    }))
-    .map_err(|e| format!("no adapter: {e}"))?;
+    };
+    let (instance, adapter) = backend::instance_and_adapter(desc, |instance| {
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::from_env().unwrap_or(wgpu::PowerPreference::HighPerformance),
+            ..Default::default()
+        }))
+        .map_err(|e| format!("no adapter: {e}"))
+    })?;
     // (not GL: the adapter's own limits, which the GPU renderer needs when it adopts this device)
     let base = if adapter.get_info().backend == wgpu::Backend::Gl { wgpu::Limits::downlevel_webgl2_defaults() } else { adapter.limits() };
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -324,7 +331,7 @@ fn probe(backends: Backends, compose_window: bool) -> Result<WgpuSetupExisting, 
 }
 
 /// wgpu's default handler for errors outside an error scope panics ("Handling wgpu errors as
-/// fatal by default"); this one logs.
+/// fatal by default"). Log them until the compute renderer adopts the device.
 pub fn install_error_handler(device: &wgpu::Device) {
     device.on_uncaptured_error(std::sync::Arc::new(|e| log::error!("window: wgpu error: {e}")));
 }
@@ -577,6 +584,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// A start that failed for no renderer's fault is not held against the renderer: the next
+    /// start reads no failed one, and nothing is remembered.
+    #[test]
+    fn a_disarmed_start_is_not_a_failed_one() {
+        let d = dir("disarm-marker");
+        let f = Files::new(Some(d.clone()));
+        f.arm(WindowRenderer::Glow);
+        f.disarm();
+        assert!(!f.armed());
+        assert_eq!(Files::new(Some(d.clone())).take_failed(), None);
+        assert_eq!(Files::read(f.remembered()), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// A second copy started on the same settings folder while the first is still starting finds
     /// the first's marker: that is a start in flight, not a failure. It leaves the marker (and
     /// the first's later clean start) alone, and writes none of its own.
@@ -673,11 +694,10 @@ mod tests {
     /// wgpu's default panic. Needs an adapter; skipped where there is none (CI without a GPU).
     #[test]
     fn pipeline_errors_are_captured_not_panics() {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: backend::window_backends(),
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+        let desc = wgpu::InstanceDescriptor { backends: backend::window_backends(), ..wgpu::InstanceDescriptor::new_without_display_handle() };
+        let Ok((_instance, adapter)) = backend::instance_and_adapter(desc, |instance| {
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).map_err(|e| e.to_string())
+        }) else {
             lightcraft_testkit::skip!(Gpu, "no GPU adapter");
             return;
         };

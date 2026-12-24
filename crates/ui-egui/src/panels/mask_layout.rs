@@ -1,5 +1,6 @@
 //! Layout pieces of the Masking panel: the overlay row and the foldable groups of a mask's sliders.
 
+use craft::theme::TypeRole;
 use egui::{Rect, Stroke, pos2, vec2};
 use lightcraft_catalog::PhotoId;
 use lightcraft_develop::{ControlSpec, Mask};
@@ -38,7 +39,7 @@ pub(super) fn group_specs(group: &Group) -> impl Iterator<Item = &'static Contro
 pub(super) fn groups(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: PhotoId, m: &Mask) {
     for group in GROUPS {
         let open = app.ui.mask_group_open(group.id);
-        let (head, _) = crate::widgets::section_header(ui, group.id, group.title, open, None);
+        let (head, _) = crate::widgets::section_header(ui, group.id, group.title, open, None, false);
         if !open && group_specs(group).any(|s| local_get(&m.adjust, s.id).abs() > f64::EPSILON) {
             changed_mark(ui, head.rect, group.id);
         }
@@ -121,7 +122,7 @@ fn options_button(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let beside = ui.max_rect().right() - ui.cursor().left();
     let room = if beside >= 100.0 { beside } else { ui.max_rect().width().max(60.0) };
     let label = crate::i18n::tr(view.label());
-    let g = one_line(ui.painter(), label, t.font(12.0), t.text, (room - 2.0 * pad - swatch - chevron).max(0.0));
+    let g = one_line(ui.painter(), label, Tokens::role(ui, TypeRole::Label), t.text, (room - 2.0 * pad - swatch - chevron).max(0.0));
     let (_, r) = ui.allocate_space(vec2(2.0 * pad + swatch + g.size().x + chevron, 24.0));
     let resp = Hit::new("button:maskOverlayOptions", label)
         .fill(Fill::new(if open { t.pressed } else { t.button }, t.hover, 4.0))

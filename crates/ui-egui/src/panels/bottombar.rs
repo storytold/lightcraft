@@ -1,5 +1,6 @@
 //! The bottom bar: second window, view modes, sort, rating/flags pill, copy/paste settings, zoom and view toggles.
 
+use craft::theme::TypeRole;
 use craft::ui::buttons::Button;
 use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _, Trigger};
 use craft::ui::controls::disclosure::DisclosureGlyph;
@@ -8,7 +9,7 @@ use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::value_drag::Slider;
 use egui::{Rect, pos2, vec2};
 use lightcraft_catalog::Flag;
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::LightcraftApp;
 use crate::icons::{Icon, paint};
@@ -40,9 +41,10 @@ const ZOOM_MENU: &[(&str, Zoom)] = &[
 
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     egui::Panel::bottom("bottom_bar")
         .exact_size(t.bottom_bar_h)
-        .frame(egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin { left: 12, right: 12, top: 0, bottom: 0 }))
+        .frame(egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin::symmetric(craft::theme::Space::S12.px() as i8, 0)))
         .show(ui, |ui| {
             crate::widgets::announce_region(ui, egui::accesskit::Role::Toolbar, crate::i18n::tr("Bottom bar"));
             let full = ui.max_rect();
@@ -52,7 +54,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             let mut left_ui = ui.new_child(egui::UiBuilder::new().max_rect(left_rect));
             let left_end = left_ui
                 .horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
+                    ui.spacing_mut().item_spacing.x = gap.tight;
                     second_window_button(app, ui);
                     // Keep the rating/flag pill and its gap beside the full view/sort row;
                     // otherwise the compact View menu preserves those culling controls.
@@ -62,11 +64,11 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                                 let _ = app.run(&format!("view.{id}"), json!({}));
                             }
                         }
-                        ui.add_space(10.0);
+                        ui.add_space(gap.item);
                         // a rule of its own size: one that fills its row would take part in sizing the row
                         let (rule, _) = ui.allocate_exact_size(vec2(1.0, 22.0), egui::Sense::hover());
                         Divider::vertical().id_salt("view-sort-rule").show_at(ui, rule);
-                        ui.add_space(10.0);
+                        ui.add_space(gap.item);
                         let sort = icon_button(ui, "sort", Icon::Sort, vec2(30.0, 30.0), false, true, "Sort");
                         let sort_enabled = ui.is_enabled();
                         sort_menu(app, ui, &sort.response, sort_enabled);
@@ -111,7 +113,7 @@ fn centre(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, from: f32, to:
     let t = Tokens::get(ui.ctx());
     let has_clip = app.session.clipboard.is_some();
     let label = crate::i18n::tr(if has_clip { "Paste Edit Settings" } else { "Copy Edit Settings" });
-    let copy_width = (ui.painter().layout_no_wrap(label.to_string(), t.font(13.0), t.text_label).size().x + 24.0).max(136.0);
+    let copy_width = (ui.painter().layout_no_wrap(label.to_string(), Tokens::role(ui, TypeRole::Body), t.text_label).size().x + 24.0).max(136.0);
     let centre_width = PILL_W + 10.0 + copy_width + 4.0 + 30.0;
     let room = to - from;
     if room < PILL_W {
@@ -126,6 +128,7 @@ fn centre(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, from: f32, to:
     ui.painter().rect_filled(pill, 15.0, t.canvas);
     let mut pill_ui =
         ui.new_child(egui::UiBuilder::new().max_rect(pill.shrink2(vec2(10.0, 4.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    // Pill geometry: the 3 and 6 point gaps are counted into PILL_W.
     pill_ui.spacing_mut().item_spacing.x = 3.0;
     let rating = active.as_ref().map(|p| p.rating).unwrap_or(0);
     if let Some(r) = crate::rating::Rating::new("bottom", rating).show(&mut pill_ui) {
@@ -234,12 +237,10 @@ fn settings_transfer_sdk(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens,
         && settings_transfer_owner(app) == context
     {
         // Paste remains selection-wide in Compare. Do not use Pick's target_active adapter.
-        let r = if has_clip { app.run("develop.paste", json!({})) } else { app.run("develop.copy", json!({})) };
-        // (a paste that left frames unmeasured has said so already: its toast stays)
-        let unmeasured = r.as_ref().ok().and_then(|v| v.get("notMeasured")).and_then(Value::as_array).is_some_and(|a| !a.is_empty());
-        if !unmeasured {
-            let msg = if has_clip { "Settings pasted" } else { "Edit settings copied" };
-            app.toast(ui.ctx(), crate::i18n::tr(msg));
+        // Paste feedback is shared by every entry point; a pending or refused paste is not success.
+        let result = if has_clip { app.run("develop.paste", json!({})) } else { app.run("develop.copy", json!({})) };
+        if !has_clip && result.is_ok() {
+            app.toast(ui.ctx(), crate::i18n::tr("Edit settings copied"));
         }
         context = settings_transfer_owner(app);
     }
@@ -288,12 +289,13 @@ impl craft::ui::primitives::Glyph for FlagGlyph {
 
 /// The right-hand group (zoom, view toggles or thumbnail size); returns its left edge.
 fn right_side(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, compact_zoom: bool) -> f32 {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let mut child = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(Rect::from_min_max(pos2((full.right() - 360.0).max(full.left()), full.top()), full.right_bottom()))
             .layout(egui::Layout::right_to_left(egui::Align::Center)),
     );
-    child.spacing_mut().item_spacing.x = 6.0;
+    child.spacing_mut().item_spacing.x = gap.inline;
     if matches!(app.ui.view, ViewMode::Compare | ViewMode::Survey)
         && icon_button(
             &mut child,
@@ -330,7 +332,7 @@ fn right_side(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, compact_zo
         if icon_button(&mut child, "filmstrip", Icon::Filmstrip, vec2(30.0, 30.0), app.ui.filmstrip, true, "Filmstrip (/)").clicked() {
             let _ = app.run("view.filmstrip", json!({}));
         }
-        child.add_space(10.0);
+        child.add_space(gap.item);
         let zoom_label = match app.ui.zoom {
             Zoom::Fit => "Fit".to_string(),
             Zoom::Fill => "Fill".to_string(),
@@ -352,7 +354,7 @@ fn right_side(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, compact_zo
             app.ui.pan = (0.5, 0.5);
         }
         if !compact_zoom {
-            child.add_space(6.0);
+            child.add_space(gap.inline);
             let cz = dropdown_face(&mut child, "clickZoom", &crate::i18n::tr_format!("Click {}:1", app.ui.click_zoom / 100));
             let mut ratio = None;
             Menu::new(crate::i18n::tr("Click zoom")).id_salt("click-zoom-menu").values().opened_by(&cz, Trigger::Click).show(&mut child, |ui, _| {
@@ -452,6 +454,9 @@ fn sort_rows(app: &LightcraftApp, ui: &mut egui::Ui, enabled: bool, pick: &mut O
     use lightcraft_catalog::SortKey::*;
     let cur = app.session.sort;
     MenuItem::heading(crate::i18n::tr("Sort by")).show(ui);
+    // Custom Order outside a regular album sorts by capture date (`SortKey::Custom`): that row shows as on
+    let in_album = crate::panels::grid::custom_order_album(app).is_some();
+    let shown_key = app.session.view_sort().key;
     for (label, key, k) in [
         ("Capture Date", CaptureDate, "captureDate"),
         ("Import Date", ImportDate, "importDate"),
@@ -462,9 +467,13 @@ fn sort_rows(app: &LightcraftApp, ui: &mut egui::Ui, enabled: bool, pick: &mut O
         ("File Size", FileSize, "fileSize"),
         ("Random", Random, "random"),
     ] {
-        if sort_choice(ui, &format!("sort:key:{k}"), label, cur.key == key, enabled) {
+        if sort_choice(ui, &format!("sort:key:{k}"), label, shown_key == key, enabled) {
             *pick = Some(("library.sort", json!({"key": k})));
         }
+    }
+    // Custom Order: the order set by hand in a regular album (drag photos in the grid)
+    if sort_choice(ui, "sort:key:custom", "Custom Order", shown_key == Custom, enabled && in_album) {
+        *pick = Some(("library.sort", json!({"key": "custom"})));
     }
     if cur.key == Random {
         let row = MenuItem::new(crate::i18n::tr("Reshuffle")).id_salt("sort-reshuffle").enabled(enabled).show(ui);

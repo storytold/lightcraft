@@ -5,12 +5,11 @@ use serde_json::json;
 use super::demo;
 
 #[test]
-fn lab_histogram_uses_the_decoded_image_without_loading_a_file() {
-    use crate::media::SourceLevel;
+fn lab_histogram_decodes_the_file_and_reuses_the_cached_source() {
     use lightcraft_catalog::{Op, Photo, Source};
     use std::sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicUsize, Ordering},
     };
 
     let mut s = crate::Session::new();
@@ -18,25 +17,28 @@ fn lab_histogram_uses_the_decoded_image_without_loading_a_file() {
     let source = Source::File { path: "sample.png".into() };
     let photo = Photo::new(id, source, "sample.png", "png", 64, 64, "");
     s.commit("Add", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
-    let called = Arc::new(AtomicBool::new(false));
-    let loader = called.clone();
+    let loads = Arc::new(AtomicUsize::new(0));
+    let loader_loads = loads.clone();
     s.media.file_loader = Some(Arc::new(move |_, _, _| {
-        loader.store(true, Ordering::Relaxed);
-        Err("no decoded image".into())
+        loader_loads.fetch_add(1, Ordering::Relaxed);
+        Ok((lightcraft_raster::Rgb32f::new(64, 64), Default::default()))
     }));
     let params = json!({"id": id.0, "size": 64});
-    assert!(s.execute("photo.labHistogram", &params).is_err());
-    assert!(!called.load(Ordering::Relaxed));
-
-    s.media.insert(id, SourceLevel::Thumb, Arc::new(lightcraft_raster::Rgb32f::new(64, 64)));
     let h = s.execute("photo.labHistogram", &params).unwrap();
+    assert_eq!(loads.load(Ordering::Relaxed), 1);
+    assert_eq!(s.execute("photo.labHistogram", &params).unwrap(), h);
+    assert_eq!(loads.load(Ordering::Relaxed), 1, "the second read uses the cached source");
     let total = h["total"].as_u64().unwrap();
     assert!(total > 0);
     for channel in ["l", "a", "b"] {
         let count = h[channel].as_array().unwrap().iter().map(|n| n.as_u64().unwrap()).sum::<u64>();
         assert_eq!(count, total);
     }
-    for extra in [json!({"id": id.0, "size": 64, "at": [0.5, 0.5]}), json!({"id": id.0, "size": 64, "cells": true})] {
+    for extra in [
+        json!({"id": id.0, "size": 64, "area": [0.0, 0.0, 0.5, 0.5]}),
+        json!({"id": id.0, "size": 64, "at": [0.5, 0.5]}),
+        json!({"id": id.0, "size": 64, "cells": true}),
+    ] {
         assert!(s.execute("photo.labHistogram", &extra).is_err(), "{extra}");
     }
 }

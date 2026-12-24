@@ -74,27 +74,43 @@ fn export_dialog_fits_a_short_window_and_its_button_exports() {
     }
 }
 
-// Scenario: with a watermark, the Export dialog still scrolls down to its last row (#5663: the preview was left out
-// of the measured height, so the rows under it ran past the end of the scroll)
+// Scenario: with or without a watermark, the Export dialog scrolls down to its last row, which ends up in the body's
+// visible area (#5663: the preview was left out of the measured height; #6664: rows measured shorter than they draw,
+// so the rows under them ran past the end of the scroll)
 #[test]
-fn export_dialog_with_a_watermark_scrolls_to_its_last_row() {
-    let mut h = export_dialog([1366.0, 690.0]);
-    if let Some(crate::state::Dialog::Export { opts, .. }) = &mut h.app.ui.dialog {
-        opts.watermark = Some(lightcraft_engine::export::Watermark { text: "© LightCraft".into(), ..Default::default() });
+fn export_dialog_scrolls_to_its_last_row() {
+    for size in [[800.0, 600.0], [1100.0, 700.0], [1366.0, 690.0]] {
+        for watermark in [true, false] {
+            let what = format!("at {size:?}, watermark {watermark}");
+            let mut h = export_dialog(size);
+            if watermark {
+                if let Some(crate::state::Dialog::Export { opts, .. }) = &mut h.app.ui.dialog {
+                    opts.watermark = Some(lightcraft_engine::export::Watermark { text: "© LightCraft".into(), ..Default::default() });
+                }
+                let shown = h.step_until(T, |h| h.app.widgets.iter().any(|(w, _)| w == "image:exportWatermarkPreview"));
+                assert!(shown, "{what}: the watermark preview is shown");
+                h.settle(T);
+            }
+            let dialog = rect(&h, "dialog:window");
+            h.request("ui.move", json!({"x": dialog.center().x, "y": dialog.center().y}), T);
+            for _ in 0..20 {
+                h.request("ui.scroll", json!({"dy": -2000.0}), T);
+                h.step();
+            }
+            h.settle(T);
+            let save = rect(&h, "button:exportSavePreset");
+            let footer = rect(&h, "button:dialogOk");
+            assert!(
+                save.bottom() <= footer.top() && save.top() >= dialog.top(),
+                "{what}: Save preset {save:?} is out of reach above the footer {footer:?}"
+            );
+            let body = rect(&h, "dialog:body");
+            for id in ["button:exportSavePreset", "field:exportPresetName"] {
+                let r = rect(&h, id);
+                assert!(body.expand(1.0).contains_rect(r), "{what}: {id} {r:?} is cut off by the body {body:?}");
+            }
+        }
     }
-    let shown = h.step_until(T, |h| h.app.widgets.iter().any(|(w, _)| w == "image:exportWatermarkPreview"));
-    assert!(shown, "the watermark preview is shown");
-    h.settle(T);
-    let dialog = rect(&h, "dialog:window");
-    h.request("ui.move", json!({"x": dialog.center().x, "y": dialog.center().y}), T);
-    for _ in 0..20 {
-        h.request("ui.scroll", json!({"dy": -2000.0}), T);
-        h.step();
-    }
-    h.settle(T);
-    let save = rect(&h, "button:exportSavePreset");
-    let footer = rect(&h, "button:dialogOk");
-    assert!(save.bottom() <= footer.top() && save.top() >= dialog.top(), "Save preset {save:?} is out of reach above the footer {footer:?}");
 }
 
 // Scenario: Cancel is on screen too, and closes the dialog
@@ -176,7 +192,7 @@ fn gpu_status_never_moves_the_performance_controls() {
     assert_eq!(r["ok"], true, "{r}");
     let mut seen = vec![];
     for gpu in [true, false, true] {
-        // the setting is applied process-wide at the next frame (`app.gpu`), as other tests do
+        // the setting is applied process-wide at the next frame, as other tests do
         h.app.ui.settings.gpu = gpu;
         h.step();
         h.step();
@@ -231,5 +247,27 @@ fn performance_tab_shows_where_ai_masks_run() {
         assert_eq!(fallback == CPU_CHOSEN, want == RunOn::Cpu, "{fallback}");
         // (its text says why it runs on the CPU now, so only its width changes)
         assert_eq!(rect(&h, "settings:aiMasksDevice").min, device.min, "the device line stays put");
+    }
+}
+
+// Regression for #6039: About reopens after OK, and its backdrop stops intercepting clicks after close.
+#[test]
+fn about_opens_again_after_ok_closed_it() {
+    let mut h = demo([1400.0, 900.0]);
+    let r = h.request("ui.set", json!({"view": "photoGrid"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    for _ in 0..2 {
+        open(&mut h, "app.about");
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, h.size);
+        assert!(screen.contains_rect(rect(&h, "button:dialogOk")), "About's OK is on screen");
+        let r = h.request("ui.clickWidget", json!({"id": "button:dialogOk"}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(T);
+        assert!(h.app.ui.dialog.is_none(), "OK closed About");
+
+        let photo = h.app.session.visible_cloned().into_iter().find(|&id| Some(id) != h.app.session.active()).expect("another grid photo");
+        let r = h.request("ui.clickWidget", json!({"id": format!("thumb:{}", photo.0)}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(h.app.session.active(), Some(photo), "grid clicks work after OK");
     }
 }

@@ -624,6 +624,7 @@
   "Edited or not": "Diedit atau belum",
   "Effect": "Efek",
   "Effects": "Efek",
+  "Move Files to Trash": "Pindahkan file ke Tempat Sampah",
   "Empty Recently Deleted": "Kosongkan Baru dihapus",
   "Enable Lens Corrections": "Aktifkan koreksi lensa",
   "Enable Painting": "Aktifkan kuas",
@@ -2501,5 +2502,6 @@
   "Export time (HHMM)": "Waktu ekspor (HHMM)",
   "Insert variable": "Sisipkan variabel",
   "Insert…": "Sisipkan…",
-  "none  ({album}, {date}, {hour})": "tidak ada  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "tidak ada  ({album}, {date}, {hour})",
+  "Subject used basic detection. Install the SAM 3 model for better results.": "Subjek dipilih dengan deteksi dasar. Pasang model SAM 3 untuk hasil yang lebih baik."
 }

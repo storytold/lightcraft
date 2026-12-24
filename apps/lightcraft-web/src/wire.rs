@@ -30,6 +30,8 @@ pub struct WireJob {
     pub cache_generation: u64,
     #[serde(default)]
     pub source_identity: Option<String>,
+    #[serde(default)]
+    pub infrared: bool,
     pub level: SourceLevel,
     pub origin: Source,
     /// Decode the source at most this long.
@@ -163,6 +165,12 @@ impl WireJob {
         WireJob {
             cache_generation: job.cache_generation,
             source_identity: job.source_key.map(|key| key.to_string()),
+            infrared: match &job.source {
+                SourceRef::File { infrared, .. } => *infrared,
+                SourceRef::Loaded(src) => src.infrared,
+                SourceRef::Fit { from, .. } => from.infrared,
+                SourceRef::Smart { .. } | SourceRef::Demo { .. } => false,
+            },
             level: job.level,
             origin: job.origin.clone(),
             max_edge,
@@ -235,6 +243,7 @@ impl WireJob {
             // (previews are sRGB; the scopes' render is in the space they measure in. Exports run in-process)
             space: self.space,
             depth: lightcraft_engine::pipeline::OutputDepth::U8,
+            omit_deep_preview: false,
             proof: None,
             window: self.window.map(|[x, y, w, h]| lightcraft_engine::pipeline::PixelWindow { x, y, w, h }),
             display: None,
@@ -254,11 +263,12 @@ impl WireJob {
                 // (a profile chosen by hand is part of the decode: the camera look is fitted with it)
                 let chosen = format!("{:?}", self.chosen_lens());
                 format!(
-                    "{}:{:?}:{}:{}:{chosen}:{path}",
+                    "{}:{:?}:{}:{}:{}:{chosen}:{path}",
                     self.cache_generation,
                     self.source_identity,
                     self.max_edge,
-                    self.settings.removes_hot_pixels()
+                    self.settings.removes_hot_pixels(),
+                    self.infrared
                 )
             }
             Source::Demo { scene } => format!("{}:{:?}:{}:demo:{scene}", self.cache_generation, self.source_identity, self.max_edge),
@@ -341,10 +351,14 @@ impl WorkerCore {
                 let src = match (&job.origin, original) {
                     (Source::File { .. }, Some(bytes)) => {
                         let outliers = job.settings.removes_hot_pixels();
+                        let infrared = job.infrared;
                         let lens = job.chosen_lens();
-                        let with = lightcraft_engine::media::RawDecode { dcp: None, outliers, lens: lens.as_ref() };
+                        let with = lightcraft_engine::media::RawDecode { dcp: None, outliers, infrared, lens: lens.as_ref() };
                         let (image, info) = lightcraft_engine::files::load_bytes_decoded(bytes, job.max_edge, with)?;
-                        DecodedSource { outliers, lens, ..DecodedSource::new(Arc::new(image), Some(info)) }
+                        if infrared && !info.raw {
+                            return Err("infrared requires the original RAW sensor data".into());
+                        }
+                        DecodedSource { outliers, infrared, lens, ..DecodedSource::new(Arc::new(image), Some(info)) }
                     }
                     (Source::File { path }, None) => return Err(format!("{path}: original not found in browser storage")),
                     (origin @ Source::Demo { .. }, _) => self.media.origin_ref(origin, job.max_edge).load_source()?,
@@ -725,6 +739,7 @@ mod tests {
         let job = WireJob {
             cache_generation: 0,
             source_identity: None,
+            infrared: false,
             level: SourceLevel::Thumb,
             origin,
             max_edge: 512,
@@ -763,6 +778,12 @@ mod tests {
         let mut refreshed = job.clone();
         refreshed.cache_generation = 1;
         assert_eq!(core.needs_original(&refreshed).as_deref(), Some(hash.as_str()), "explicit refresh must not reuse the old decoded source");
+        let mut infrared = job.clone();
+        infrared.infrared = true;
+        infrared.raw = true;
+        let err = core.render(&infrared, Some(&bytes)).err().unwrap();
+        assert!(err.contains("original RAW sensor data"), "{err}");
+        assert_eq!(core.needs_original(&infrared).as_deref(), Some(hash.as_str()), "rejected pixels must stay out of the cache");
     }
 
     /// The persisted index as a restarted page loads it: one stored thumbnail.

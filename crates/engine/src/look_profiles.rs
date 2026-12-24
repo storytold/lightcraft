@@ -329,6 +329,42 @@ fn write_copy(dir: &Path, id: &str, old: &str, text: &str, dir_error: Option<&st
     Ok(f.to_string_lossy().to_string())
 }
 
+/// The UUIDs of a group of files ([`last_of_each`]): none, one, or more than one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Uuids<'a> {
+    None,
+    One(&'a str),
+    Several,
+}
+
+impl<'a> Uuids<'a> {
+    fn of(uuid: &'a str) -> Self {
+        if uuid.is_empty() { Uuids::None } else { Uuids::One(uuid) }
+    }
+
+    /// Those of two groups joined.
+    fn with(self, other: Self) -> Self {
+        match (self, other) {
+            (Uuids::None, x) | (x, Uuids::None) => x,
+            (Uuids::One(a), Uuids::One(b)) if a == b => Uuids::One(a),
+            _ => Uuids::Several,
+        }
+    }
+}
+
+/// How many names a reason lists at most ([`sample`]).
+const SAMPLE: usize = 5;
+
+/// The first [`SAMPLE`] of `items` (`count` in all), and how many more there are: what a reason names stays short however
+/// many there are.
+fn sample(count: usize, items: impl Iterator<Item = String>) -> String {
+    let shown: Vec<String> = items.take(SAMPLE).collect();
+    match count.saturating_sub(shown.len()) {
+        0 => shown.join(", "),
+        more => format!("{} and {more} more", shown.join(", ")),
+    }
+}
+
 /// `looks` (each file with the profile of the library it replaces, `lib`'s index) with one file for each profile:
 /// the last one read, where the last one would stand after the import anyway. Files stand for one profile when they
 /// share a UUID (a folder and its zip, two versions in a pack), when they replace the same profile of the library, or
@@ -353,9 +389,11 @@ fn write_copy(dir: &Path, id: &str, old: &str, text: &str, dir_error: Option<&st
 #[allow(clippy::type_complexity)]
 fn last_of_each(looks: Vec<(LookFile, Option<usize>)>, lib: &[LutProfile]) -> (Vec<(LookFile, Option<usize>)>, Vec<(Value, Option<usize>)>) {
     let n = looks.len();
-    // union-find over the files; each group's UUIDs (more than one only through a library profile they all replace)
+    // union-find over the files; each group's UUIDs (more than one only through a library profile they all replace):
+    // all that is asked of them is whether there is none, one (which) or more, so joining two groups is one step
+    // however many files they hold
     let mut parent: Vec<usize> = (0..n).collect();
-    let mut uuids: Vec<Vec<&str>> = looks.iter().map(|l| if l.0.info.uuid.is_empty() { Vec::new() } else { vec![l.0.info.uuid.as_str()] }).collect();
+    let mut uuids: Vec<Uuids> = looks.iter().map(|l| Uuids::of(&l.0.info.uuid)).collect();
     fn root(parent: &mut [usize], mut i: usize) -> usize {
         while let Some(&up) = parent.get(i).filter(|&&up| up != i) {
             let grand = parent.get(up).copied().unwrap_or(up);
@@ -366,16 +404,13 @@ fn last_of_each(looks: Vec<(LookFile, Option<usize>)>, lib: &[LutProfile]) -> (V
         }
         i
     }
-    let join = |parent: &mut Vec<usize>, uuids: &mut Vec<Vec<&str>>, a: usize, b: usize, firm: bool| {
+    let join = |parent: &mut Vec<usize>, uuids: &mut Vec<Uuids>, a: usize, b: usize, firm: bool| {
         let (ra, rb) = (root(parent, a), root(parent, b));
         if ra == rb {
             return;
         }
-        let (ua, ub) = (uuids.get(ra).cloned().unwrap_or_default(), uuids.get(rb).cloned().unwrap_or_default());
-        let mut both: Vec<&str> = ua.into_iter().chain(ub).collect();
-        both.sort_unstable();
-        both.dedup();
-        if !firm && both.len() > 1 {
+        let both = uuids.get(ra).copied().unwrap_or(Uuids::None).with(uuids.get(rb).copied().unwrap_or(Uuids::None));
+        if !firm && both == Uuids::Several {
             return;
         }
         if let Some(slot) = parent.get_mut(ra) {
@@ -429,51 +464,54 @@ fn last_of_each(looks: Vec<(LookFile, Option<usize>)>, lib: &[LutProfile]) -> (V
     let keeper: Vec<usize> = roots.iter().enumerate().map(|(i, r)| last.get(*r).copied().unwrap_or(i)).collect();
     let names: Vec<String> = keeper.iter().map(|k| looks.get(*k).map(|l| l.0.file.clone()).unwrap_or_default()).collect();
     let (mut kept, mut skipped) = (Vec::new(), Vec::new());
-    let group_uuid: Vec<Option<String>> =
-        roots.iter().map(|r| uuids.get(*r).filter(|u| u.len() == 1).and_then(|u| u.first()).map(|u| (*u).to_string())).collect();
-    // each group's target: the one profile of the library its files replace, else the one of them with its UUID
+    let group_uuid: Vec<Option<String>> = roots
+        .iter()
+        .map(|r| match uuids.get(*r) {
+            Some(Uuids::One(u)) => Some((*u).to_string()),
+            _ => None,
+        })
+        .collect();
+    // each group's target: the one profile of the library its files replace, else the one of them with its UUID.
+    // Collected and resolved once per group (and a group that can't be imported says why once, its rows share it):
+    // a group of thousands of versions, each replacing a different profile of the library, takes time and memory
+    // linear in its size.
     let mut targets: std::collections::HashMap<usize, Vec<usize>> = std::collections::HashMap::new();
     for (l, r) in looks.iter().zip(&roots) {
-        let t = targets.entry(*r).or_default();
-        t.extend(l.1);
-        t.sort_unstable();
-        t.dedup();
+        targets.entry(*r).or_default().extend(l.1);
     }
-    let group_target = |i: usize| -> Result<Option<usize>, Vec<usize>> {
-        let t = roots.get(i).and_then(|r| targets.get(r)).cloned().unwrap_or_default();
-        if t.len() <= 1 {
-            return Ok(t.first().copied());
-        }
-        let has_uuid = |&&k: &&usize| {
-            let lib_uuid = lib.get(k).and_then(|p| p.look.as_ref()).map(|i| i.uuid.as_str()).unwrap_or_default();
-            group_uuid.get(i).cloned().flatten().is_some_and(|u| !u.is_empty() && u == lib_uuid)
-        };
-        let mut by_uuid = t.iter().filter(has_uuid);
-        match (by_uuid.next(), by_uuid.next()) {
-            (Some(k), None) => Ok(Some(*k)),
-            _ => Err(t),
-        }
-    };
-    let group_target: Vec<Result<Option<usize>, Vec<usize>>> = (0..n).map(group_target).collect();
+    let resolved: std::collections::HashMap<usize, Result<Option<usize>, String>> = targets
+        .into_iter()
+        .map(|(r, mut t)| {
+            t.sort_unstable();
+            t.dedup();
+            if t.len() <= 1 {
+                return (r, Ok(t.first().copied()));
+            }
+            let uuid = match uuids.get(r) {
+                Some(Uuids::One(u)) => Some(*u),
+                _ => None,
+            };
+            let has_uuid = |&&k: &&usize| {
+                let lib_uuid = lib.get(k).and_then(|p| p.look.as_ref()).map(|i| i.uuid.as_str()).unwrap_or_default();
+                uuid.is_some_and(|u| !u.is_empty() && u == lib_uuid)
+            };
+            let mut by_uuid = t.iter().filter(has_uuid);
+            if let (Some(k), None) = (by_uuid.next(), by_uuid.next()) {
+                return (r, Ok(Some(*k)));
+            }
+            let named = sample(t.len(), t.iter().filter_map(|k| lib.get(*k)).map(|p| format!("{} / {}", p.group, p.name)));
+            (r, Err(format!("not imported: the versions of its profile replace {} different profiles of the library ({named})", t.len())))
+        })
+        .collect();
+    let group_target: Vec<Result<Option<usize>, String>> = roots.iter().map(|r| resolved.get(r).cloned().unwrap_or(Ok(None))).collect();
     // the files kept, by their place in `looks` (in order): where each keeper lands in `kept` (the keepers of groups
     // that aren't imported land nowhere: counting them would point a later group's rows at the wrong kept file)
     let kept_at: Vec<usize> = (0..n).filter(|i| keeper.get(*i) == Some(i) && group_target.get(*i).is_some_and(Result::is_ok)).collect();
     for (i, (((mut l, by), uuid), target)) in looks.into_iter().zip(names).zip(group_uuid).zip(group_target).enumerate() {
         let target = match target {
             Ok(t) => t,
-            Err(t) => {
-                let named: Vec<String> = t.iter().filter_map(|k| lib.get(*k)).map(|p| format!("{} / {}", p.group, p.name)).collect();
-                skipped.push((
-                    json!([
-                        l.0.file,
-                        format!(
-                            "not imported: the versions of its profile replace {} different profiles of the library ({})",
-                            named.len(),
-                            named.join(", ")
-                        )
-                    ]),
-                    None,
-                ));
+            Err(why) => {
+                skipped.push((json!([l.0.file, why]), None));
                 continue;
             }
         };
@@ -536,17 +574,20 @@ fn with_targets(looks: Vec<LookFile>, lib: &[LutProfile]) -> (Vec<(LookFile, Opt
     }
     let mut out = Vec::new();
     let mut skipped = Vec::new();
+    // why a namesake of several UUIDs isn't imported, worked out once per name and group (its rows share it): many
+    // files without a UUID that share a name and group with many UUIDs take time and memory linear in their number
+    let mut ambiguous: HashMap<(String, String), String> = HashMap::new();
     for l in looks {
         let key = (l.name.clone(), l.group.clone());
         let uuids = named.get(&key).map_or(0, BTreeSet::len);
         let firsts = by_name.get(&(l.name.as_str(), l.group.as_str()));
         let target = if l.info.uuid.is_empty() {
             if uuids > 1 {
-                let list: Vec<&str> = named.get(&key).into_iter().flatten().map(String::as_str).collect();
-                skipped.push(json!([
-                    l.file,
-                    format!("not imported: {} profiles with different UUIDs ({}) have its name and group", list.len(), list.join(", "))
-                ]));
+                let why = ambiguous.entry(key).or_insert_with_key(|key| {
+                    let list = sample(uuids, named.get(key).into_iter().flatten().cloned());
+                    format!("not imported: {uuids} profiles with different UUIDs ({list}) have its name and group")
+                });
+                skipped.push(json!([l.file, why.clone()]));
                 continue;
             }
             firsts.and_then(|f| f.with_uuid.or(f.any))

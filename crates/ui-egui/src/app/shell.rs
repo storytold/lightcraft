@@ -39,6 +39,24 @@ const SIZES_JSON: &[u8] = br#"{
 /// type roles, in whole-point steps, for LightCraft's own text and the framework's controls alike.
 static SIZES: LazyLock<Arc<craft::theme::AppSizes>> = LazyLock::new(|| Arc::new(craft::theme::AppSizes::parse_or_default(SIZES_JSON)));
 
+/// The size LightCraft sets for a type role, from the same table the shell gives the framework, so its own text has
+/// the same sizes wherever it is drawn, also in a context the shell has not prepared (a test frame). `None` for a role
+/// the table leaves to the framework.
+pub(crate) fn role_size(role: craft::theme::TypeRole) -> Option<f32> {
+    use craft::theme::TypeRole;
+    let key = match role {
+        TypeRole::Caption | TypeRole::SectionCaption => "typography.caption.size",
+        TypeRole::Label => "typography.label.size",
+        TypeRole::Body => "typography.body.size",
+        TypeRole::BodyStrong => "typography.body_strong.size",
+        TypeRole::Mono => "typography.mono.size",
+        TypeRole::Title => "typography.title.size",
+        TypeRole::Heading => "typography.heading.size",
+        _ => return None,
+    };
+    SIZES.all.get(key).map(|craft::theme::SizeValue::Number(size)| *size)
+}
+
 /// One current derived size set per context. Changes replace it rather than accumulating
 /// width/theme/scale entries, while an unchanged extent retains the SDK token-cache identity.
 fn shell_sizes(ctx: &egui::Context) -> Arc<craft::theme::AppSizes> {

@@ -7,6 +7,7 @@
 //! preview ([`super::slide_layout::preview`]) to that screen; its Photo / Intro / Ending buttons
 //! pick what it shows ([`preview_shows`]).
 
+use craft::theme::TypeRole;
 use lightcraft_engine::slide_overlay::{PLATE_SIZE_MAX, SIZE_MIN};
 use lightcraft_engine::slide_title::{TitleContent, TitleScreen};
 use lightcraft_engine::slideshow::{SLIDE_MAX, SLIDE_MIN, Title};
@@ -97,6 +98,7 @@ struct TitleDraft {
     text: String,
     model: String,
     pass: u64,
+    library: u64,
 }
 
 /// The screen's text field (`field:{id}`), saved when the edit ends.
@@ -105,38 +107,44 @@ fn text(app: &mut LightcraftApp, ui: &mut egui::Ui, id: &str, t: Title, value: &
 
     let mem = egui::Id::unique(("slideshow-title-field", id));
     let pass = ui.ctx().cumulative_pass_nr();
+    let library = app.session.library_generation();
     // A hidden/rebound field starts from its own authoritative screen, never a stale draft.
     let remembered =
-        ui.data(|d| d.get_temp::<TitleDraft>(mem)).filter(|d| d.model == value && (d.pass == pass || d.pass.checked_add(1) == Some(pass)));
+        ui.data(|d| d.get_temp::<TitleDraft>(mem)).filter(|d| d.library == library && d.model == value && d.pass.saturating_add(1) >= pass);
     let mut draft = remembered.map_or_else(|| value.to_owned(), |d| d.text);
     let widget = format!("field:{id}");
     let width = ui.available_width().clamp(80.0, 260.0);
     let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
-    let committed = {
+    let save = {
+        let owner = crate::text_field::id(&widget);
         let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 24.0), egui::Sense::hover());
         let out = craft::ui::text::TextField::new(crate::i18n::tr("Title text"), Bind::bound(&mut draft))
-            .id(crate::text_field::id(&widget))
+            .id(owner)
             .placeholder(crate::i18n::tr("Title text"))
             .limit(None) // Keep engine-side text truncation at commit, not while typing.
             .submits()
             .show_at(ui, rect);
+        let committed = out.events.committed();
+        let ended = out.escaped || out.events.ended().is_some();
+        let save = crate::text_field::sdk_save(ui, owner, committed.unwrap_or(&draft), ended, committed.is_some(), |typed| {
+            (typed != value).then(|| crate::text_field::Save::new("slideshow.titles", json!({ t.id(): { "text": typed } })))
+        });
         if real {
             crate::widgets::register_response(widget, out.response.rect, &out.response);
             if out.escaped {
                 crate::widgets::take_escape(ui.ctx());
             }
-            if out.events.ended().is_some() || !ui.is_enabled() {
+            if ended || !ui.is_enabled() {
                 ui.data_mut(|d| d.remove::<TitleDraft>(mem));
             } else {
-                ui.data_mut(|d| d.insert_temp(mem, TitleDraft { text: draft, model: value.to_owned(), pass }));
+                ui.data_mut(|d| d.insert_temp(mem, TitleDraft { text: draft, model: value.to_owned(), pass, library }));
             }
         }
-        out.events.committed().cloned()
+        save
     };
-    if title_input(ui)
-        && let Some(next) = committed.filter(|next| next != value)
-    {
-        set(app, ui.ctx(), t, "text", json!(next));
+    if let Some(save) = save {
+        let _ = app.run(save.command, save.params);
+        set_preview_shows(ui.ctx(), Some(t));
     }
 }
 
@@ -217,7 +225,7 @@ pub fn sections(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     );
     let warnings = s.warnings(&app.session.slide_overlays);
     for w in warnings {
-        ui.label(egui::RichText::new(w).size(11.0).color(t.caution));
+        ui.label(egui::RichText::new(w).font(Tokens::role(ui, TypeRole::Caption)).color(t.caution));
     }
 }
 

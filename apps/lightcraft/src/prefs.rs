@@ -1,4 +1,5 @@
 use super::{LibraryProblem, LightcraftApp, UiState};
+use lightcraft_ui_egui::panels::library_problem::{Launch, remember_default_library};
 
 /// Where the system keeps monitor profiles, for the Choose Profile dialog to start in: the user's
 /// own profiles first (Linux: colord / DisplayCAL; macOS: ColorSync), then the system's.
@@ -175,11 +176,32 @@ pub(crate) struct PrefsWriter {
     /// The window as it first shows: maximized then on Windows, fitted to a smaller screen.
     /// `None` once done, and in tests.
     pub(crate) start: Option<lightcraft_ui_egui::window_place::StartPlace>,
+    /// The launch and the library folder it opened, until that library is remembered as the one
+    /// last opened ([`PrefsWriter::remember_default`]).
+    pub(crate) default_library: Option<(Launch, std::path::PathBuf)>,
 }
 
 impl PrefsWriter {
-    pub(crate) fn save(&mut self, app: &LightcraftApp) -> Result<(), String> {
+    pub(crate) fn save(&mut self, app: &mut LightcraftApp) -> Result<(), String> {
+        self.remember_default(app);
         self.save_ui(&app.ui, app.library_problem.as_ref().is_some_and(LibraryProblem::saves_nothing))
+    }
+
+    /// A library opened from the default location becomes the one last opened (issue #6044) once
+    /// its catalog is on disk: a first snapshot that couldn't be written leaves none until a later
+    /// change is saved, and remembering it before that would report a library that never was
+    /// there. Another library opened meanwhile is the one to remember instead.
+    pub(crate) fn remember_default(&mut self, app: &mut LightcraftApp) {
+        let Some((launch, dir)) = &self.default_library else { return };
+        let still_open = app.session.library.as_ref().is_some_and(|l| l.on_disk && l.dir == *dir);
+        if still_open && !lightcraft_engine::library::is_library(dir) {
+            return;
+        }
+        // (not a path the settings file can't hold as it is: not UTF-8)
+        if still_open && let Some(dir) = dir.to_str() {
+            remember_default_library(&mut app.ui.settings, launch, dir);
+        }
+        self.default_library = None;
     }
 
     /// Write `ui` if it changed since the last write; `temporary` (the library couldn't be
@@ -192,7 +214,7 @@ impl PrefsWriter {
         if let Some(workspace) = &ui.docking {
             lightcraft_ui_egui::docking::validate(workspace)?;
         }
-        let bytes = serde_json::to_vec_pretty(ui).map_err(|e| e.to_string())?;
+        let bytes = lightcraft_ui_egui::docking::encode_prefs(ui).map_err(|e| e.to_string())?;
         if bytes == self.written {
             return Ok(());
         }

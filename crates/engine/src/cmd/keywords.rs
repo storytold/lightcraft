@@ -381,8 +381,10 @@ pub fn specs() -> Vec<CommandSpec> {
                 // applying from Recent Keywords mustn't reshuffle the numbers under the keys
                 let recent = s.recent_keywords.clone();
                 let mut r = s.execute("photo.setMeta", &json!({"ids": ids, key: [k.clone()]}))?;
-                if s.keyword_set.is_none() {
+                if s.keyword_set.is_none() && s.recent_keywords != recent {
                     s.recent_keywords = recent;
+                    // photo.setMeta saved the reshuffled list; a failed write is retried like its own
+                    let _ = s.save_prefs();
                 }
                 r["keyword"] = json!(k);
                 r["added"] = json!(!all);

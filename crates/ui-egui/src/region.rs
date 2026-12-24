@@ -327,13 +327,11 @@ pub fn plan(settings: &crate::state::AppSettings, v: ViewSizes) -> LoupePlan {
     LoupePlan { main_edge: edge_at(scale), window_edge }
 }
 
-/// How long the render sizes stay as they were after a pinch or two-finger scroll stops (s).
+/// How long the loupe keeps its renders after navigation stops (s).
 pub const HOLD_SECS: f64 = 0.25;
 
-/// Holds the loupe's render sizes while a gesture runs (a continuous pinch changes the zoom every
-/// frame; re-planning each time would be a stream of renders of every size in between). The view
-/// keeps being drawn from the renders it has, magnified by the GPU, and is re-planned once the
-/// gesture has been quiet for [`HOLD_SECS`].
+/// Holds the loupe's render sizes and windows during navigation. The view draws from the
+/// renders it has and is re-planned once navigation has been quiet for [`HOLD_SECS`].
 #[derive(Clone, Debug, Default)]
 pub struct SizeHold {
     photo: Option<lightcraft_catalog::PhotoId>,
@@ -351,7 +349,7 @@ impl SizeHold {
             return fresh;
         }
         if gesturing {
-            self.until = now + HOLD_SECS;
+            self.extend(now);
         }
         match self.plan {
             Some(held) if gesturing || now < self.until => held,
@@ -360,6 +358,11 @@ impl SizeHold {
                 fresh
             }
         }
+    }
+
+    /// Keep the current renders for another [`HOLD_SECS`] from this input time.
+    pub(crate) fn extend(&mut self, now: f64) {
+        self.until = now + HOLD_SECS;
     }
 
     /// The size the whole frame is shrunk to at rest (the drawn size): the one from before the

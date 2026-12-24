@@ -63,15 +63,30 @@ use super::*;
 use lightcraft_codecs::{ChromaSubsampling, EncodeImage, EncodeMeta, Samples, encode_jpeg};
 
 pub(crate) fn sensor_orf() -> Vec<u8> {
+    orf_strip(8, vec![17; 8 * 8 * 2])
+}
+
+/// Our synthetic lossless strip, following the 12-bit layout in craft-raw's orfc module
+/// (craft-libs#2356). Ten zero residuals per row: six 8-bit codes then four 6-bit codes.
+/// No embedded JPEG, so this also exercises sensor decoding in CI without a camera corpus.
+pub(crate) fn compressed_orf() -> Vec<u8> {
+    let mut strip = vec![0, 0, 0, 0, 1, 0, 0];
+    for _ in 0..8 {
+        strip.extend_from_slice(&[0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x41, 0x04]);
+    }
+    orf_strip(10, strip)
+}
+
+fn orf_strip(width: u32, strip: Vec<u8>) -> Vec<u8> {
     use craft_tiff::{IfdBuilder, ImageData, TiffWriter, Value, tags as t};
     let mut raw = IfdBuilder::new();
-    raw.set(t::IMAGE_WIDTH, Value::Long(vec![8]));
+    raw.set(t::IMAGE_WIDTH, Value::Long(vec![width]));
     raw.set(t::IMAGE_LENGTH, Value::Long(vec![8]));
     raw.set(t::BITS_PER_SAMPLE, Value::Short(vec![16]));
     raw.set(t::COMPRESSION, Value::Short(vec![1]));
     raw.set(t::PHOTOMETRIC, Value::Short(vec![1]));
     raw.set(t::MAKE, Value::Ascii("OLYMPUS IMAGING CORP.".into()));
-    raw.set_image(ImageData::Strips { rows_per_strip: 8, strips: vec![vec![17; 8 * 8 * 2]] });
+    raw.set_image(ImageData::Strips { rows_per_strip: 8, strips: vec![strip] });
     let mut sensor = TiffWriter::default().write(&[raw]).unwrap();
     sensor[..4].copy_from_slice(b"IIRO");
     sensor
@@ -2353,6 +2368,31 @@ fn existing_photo_settings_are_not_rewritten() {
     assert!(!s.catalog.photo(old).unwrap().is_edited(), "still as imported");
     drop(s);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_probe_knows_a_dng_lightcraft_wrote_by_its_software_tag() {
+    let raw = lightcraft_raw::decode(&crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+    let ours = lightcraft_raw::write_dng(&raw, &Default::default()).unwrap();
+    assert!(super::probe_bytes("a.dng", &ours).unwrap().generated_dng);
+    // the same file, as another program's Software tag says it was written
+    let tag = lightcraft_raw::dngwrite::SOFTWARE.as_bytes();
+    let at = ours.windows(tag.len()).position(|w| w == tag).expect("the Software tag is stored as text");
+    let mut other = ours.clone();
+    other[at..at + 5].copy_from_slice(b"Other");
+    assert!(!super::probe_bytes("a.dng", &other).unwrap().generated_dng, "a DNG made by something else");
+}
+
+#[test]
+fn a_probe_keeps_the_fuji_recipe_it_already_parsed() {
+    let recipe =
+        lightcraft_meta::FujiRecipe { rows: vec![lightcraft_meta::FujiRow { tag: 0x1401, label: "Film simulation".into(), value: "Eterna".into() }] };
+    let found = lightcraft_meta::Metadata { fuji_recipe: Some(recipe), ..Default::default() };
+    let meta = super::meta_of(&found).0;
+    assert!(meta.fuji_recipe_known);
+    assert_eq!(meta.fuji_recipe.as_ref().map(|r| r.rows[0].value.as_str()), Some("Eterna"));
+    let empty = super::meta_of(&lightcraft_meta::Metadata::default()).0;
+    assert!(empty.fuji_recipe_known && empty.fuji_recipe.is_none(), "a file with no recipe is not read again later");
 }
 
 #[test]

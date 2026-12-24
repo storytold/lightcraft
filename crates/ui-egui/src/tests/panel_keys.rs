@@ -294,6 +294,43 @@ fn a_panel_shown_and_closed_within_one_batch_forgets_the_arrangement_too() {
     assert!(app.ui.hidden_panels.is_none(), "showing the filmstrip dropped the snapshot");
 }
 
+/// One click on a sidebar row focuses its list, for walking it with the
+/// arrows. A double click gives the focus up, so the arrows move between
+/// the row's photos.
+#[test]
+fn a_double_click_on_a_sidebar_row_gives_the_arrows_to_the_photos() {
+    use craft::ui::runtime::focus::focused_rec;
+    let mut h = loupe();
+    let grid = json!({"view": "photoGrid", "leftPanel": true});
+    let r = h.request("ui.set", grid, T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    let first = h.app.session.visible_cloned()[0];
+    h.app.run("library.select", json!({"ids": [first.0]})).unwrap();
+    h.step();
+    let row = "source:all";
+    let r = h.request("ui.clickWidget", json!({"id": row}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+    let focused = focused_rec(&h.view.ctx);
+    assert!(focused.is_some(), "one click focuses the list");
+    // long enough that the next clicks are a burst of their own
+    for _ in 0..30 {
+        h.step();
+    }
+    let twice = json!({"id": row, "count": 2});
+    let r = h.request("ui.clickWidget", twice, T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+    let focused = focused_rec(&h.view.ctx);
+    assert!(focused.is_none(), "a double click gives the focus up");
+    let before = h.app.session.active();
+    key(&mut h, "right", false);
+    assert_ne!(h.app.session.active(), before, "→ moves to another photo");
+}
+
 /// Plain F6 toggles the filmstrip and moves no focus, so after a click put the focus on a sidebar row, F6 does not make
 /// the keyboard the one in charge: one Escape still goes back from Detail.
 #[test]

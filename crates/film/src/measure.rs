@@ -3,7 +3,7 @@
 //! grey. A host stores the result with the photo's settings, so every render of it (a draft, a
 //! zoomed window, a full-size export) converts with the same numbers.
 
-use crate::{Analysis, Converter, Encoding, Params, Tone, ValueHistogram, color};
+use crate::{Analysis, Converter, Encoding, Params, Tone};
 
 /// How a scan is measured.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -69,9 +69,11 @@ pub fn measure(pixels: &[[f32; 3]], w: usize, h: usize, o: &MeasureOptions) -> R
 }
 
 /// Measures several frames together: each is sampled on its own (inside its own `border`, at most
-/// `o.max_samples` pixels on a regular grid), and the samples of all of them make one histogram per channel, so
-/// the black and white points and the balance are the roll's. One frame gives the same measurement as
-/// [`measure`]. `o.border` is not read: each frame has its own. A frame with no samples (its border leaves no
+/// `o.max_samples` pixels on a regular grid), and the samples of all of them are pooled together so
+/// the black and white points and the balance are the roll's. Up to [`EXACT_CAP`] samples the
+/// quantiles are exact rank statistics on the linear values; beyond that, samples spill into a
+/// fixed-size log-spaced linear histogram. One frame gives the same measurement as [`measure`].
+/// `o.border` is not read: each frame has its own. A frame with no samples (its border leaves no
 /// pixels) is an error, as in [`measure`].
 pub fn measure_pooled(frames: &[Frame], o: &MeasureOptions) -> Result<Measurement, String> {
     let mut pool = Pool::new();
@@ -81,13 +83,18 @@ pub fn measure_pooled(frames: &[Frame], o: &MeasureOptions) -> Result<Measuremen
     pool.finish(o)
 }
 
+/// Maximum number of samples kept verbatim in [`Pool`] before spilling to a bounded log-spaced
+/// histogram (~24 MiB of `f32` channels). Covers a default single-frame [`measure`] call
+/// (`max_samples = 1_000_000`) and small rolls with exact rank quantiles.
+const EXACT_CAP: usize = 2_000_000;
+
 /// The samples of the frames of a roll added so far, for a host that reads one frame at a time
-/// ([`measure_pooled`] is the same for frames already in memory).
+/// ([`measure_pooled`] is the same for frames already in memory). Quantiles are exact rank
+/// statistics on linear `[0, 1]` values while the total sample count is at most [`EXACT_CAP`],
+/// then spill lazily into a fixed-size (~1.13 MiB) log-spaced linear histogram.
 #[derive(Default)]
 pub struct Pool {
-    // The histogram is binned on the sRGB-encoded values, which spread the dense end (the
-    // highlights, near 0 in linear light) over many more bins than a linear scale would.
-    hist: ValueHistogram,
+    store: Store,
 }
 
 impl Pool {
@@ -112,7 +119,7 @@ impl Pool {
         for y in (y0..y1).step_by(step) {
             for x in (x0..x1).step_by(step) {
                 if let Some(p) = f.pixels.get(y * w + x) {
-                    self.hist.push(Encoding::Srgb.encode3(*p));
+                    self.store.push(*p);
                 }
             }
         }
@@ -121,26 +128,193 @@ impl Pool {
 
     /// The measurement of all the samples added.
     pub fn finish(&self, o: &MeasureOptions) -> Result<Measurement, String> {
-        let hist = &self.hist;
-        if hist.count() == 0 {
+        const NO_TONAL_RANGE: &str = "the scan has no tonal range between black and white (a flat image, or the border leaves too little)";
+        if self.store.count() == 0 {
             return Err("no pixels to measure".into());
         }
-        let q = |ch: usize, frac: f32| hist.quantile(ch, frac).map(color::srgb_decode).ok_or_else(|| "empty histogram".to_string());
+        let qs = [1.0 - o.base_clip.clamp(0.0, 0.5), 1.0 - o.black_clip.clamp(0.0, 0.5), o.white_clip.clamp(0.0, 0.5), 0.5];
         let mut m = Measurement { base: [0.0; 3], black: [0.0; 3], white: [0.0; 3], balance: [1.0; 3] };
         let mut median = [0.0; 3];
         for (ch, med) in median.iter_mut().enumerate() {
-            m.base[ch] = q(ch, 1.0 - o.base_clip.clamp(0.0, 0.5))?;
-            m.black[ch] = q(ch, 1.0 - o.black_clip.clamp(0.0, 0.5))?;
-            m.white[ch] = q(ch, o.white_clip.clamp(0.0, 0.5))?;
-            *med = q(ch, 0.5)?;
+            let [base, black, white, mid] = self.store.quantiles(ch, qs).ok_or_else(|| "empty histogram".to_string())?;
+            m.base[ch] = base;
+            m.black[ch] = black;
+            m.white[ch] = white;
+            *med = mid;
             if m.white[ch] >= m.black[ch] {
-                return Err("the scan has no tonal range between black and white (a flat image, or the border leaves too little)".into());
+                return Err(NO_TONAL_RANGE.into());
             }
+        }
+        // Ordered raw values can still lie below film::exposure's usable floor; validate in
+        // analysis space so `Measurement::analysis(None)` is always `Some` for a returned measurement.
+        if m.analysis(None).is_none() {
+            return Err(NO_TONAL_RANGE.into());
         }
         if o.neutral {
             m.balance = neutral_balance(&m, median);
         }
         Ok(m)
+    }
+}
+
+/// Clamps a linear channel sample to `[0, 1]`, mapping non-finite values to `0`.
+fn unit(v: f32) -> f32 {
+    if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
+}
+
+/// Exact sample storage up to [`EXACT_CAP`], spilling lazily into a bounded [`LogHistogram`].
+enum Store {
+    Exact([Vec<f32>; 3]),
+    Hist(LogHistogram),
+}
+
+impl Default for Store {
+    fn default() -> Self {
+        Self::Exact(Default::default())
+    }
+}
+
+impl Store {
+    fn push(&mut self, rgb: [f32; 3]) {
+        self.push_with_cap(rgb, EXACT_CAP);
+    }
+
+    fn push_with_cap(&mut self, rgb: [f32; 3], cap: usize) {
+        let s = rgb.map(unit);
+        match self {
+            Self::Exact(cols) if cols.first().map_or(0, Vec::len) < cap => {
+                for (col, v) in cols.iter_mut().zip(s) {
+                    col.push(v);
+                }
+            }
+            Self::Exact(cols) => {
+                let mut hist = LogHistogram::new();
+                for (col, bins) in cols.iter().zip(hist.bins.iter_mut()) {
+                    for &v in col {
+                        if let Some(b) = bins.get_mut(log_bin(v)) {
+                            *b = b.saturating_add(1);
+                        }
+                    }
+                }
+                hist.count = cols.first().map_or(0, |c| c.len() as u64);
+                hist.push_unit(s);
+                *self = Self::Hist(hist);
+            }
+            Self::Hist(hist) => hist.push_unit(s),
+        }
+    }
+
+    fn count(&self) -> u64 {
+        match self {
+            Self::Exact(cols) => cols.first().map_or(0, |c| c.len() as u64),
+            Self::Hist(hist) => hist.count(),
+        }
+    }
+
+    fn quantiles<const N: usize>(&self, ch: usize, qs: [f32; N]) -> Option<[f32; N]> {
+        let mut out = [0.0; N];
+        match self {
+            Self::Exact(cols) => {
+                let mut buf = cols.get(ch)?.clone();
+                for (dst, q) in out.iter_mut().zip(qs) {
+                    *dst = rank_quantile(&mut buf, q)?;
+                }
+            }
+            Self::Hist(hist) => {
+                for (dst, q) in out.iter_mut().zip(qs) {
+                    *dst = hist.quantile(ch, q)?;
+                }
+            }
+        }
+        Some(out)
+    }
+}
+
+/// The `ceil(q * len)`-th (1-indexed) smallest value in `buf` via partial selection.
+fn rank_quantile(buf: &mut [f32], q: f32) -> Option<f32> {
+    if buf.is_empty() {
+        return None;
+    }
+    let k = (libm::ceil(f64::from(q.clamp(0.0, 1.0)) * buf.len() as f64).max(1.0) as usize).min(buf.len()) - 1;
+    let (_, &mut val, _) = buf.select_nth_unstable_by(k, f32::total_cmp);
+    Some(val)
+}
+
+/// Stops covered below `1.0` by [`LogHistogram`]: `[2^-24, 1.0)` (~5.96e-8 .. 1.0).
+const OCTAVES: u32 = 24;
+/// Mantissa bits retained per octave (`2048` sub-bins per stop; max relative midpoint error `<= 1/4096` in `[2^-24, 1.0)`; values below `2^-24` map to `0.0`).
+const MANTISSA_BITS: u32 = 11;
+const SHIFT: u32 = 23 - MANTISSA_BITS;
+const MIN_BITS: u32 = (127 - OCTAVES) << 23;
+const MIN_LINEAR: f32 = f32::from_bits(MIN_BITS);
+const TOTAL_BINS: usize = 2 + (OCTAVES * (1 << MANTISSA_BITS)) as usize;
+
+/// Maps a linear value (already clamped by [`unit`] or arbitrary `f32`) to its [`LogHistogram`] bin.
+fn log_bin(v: f32) -> usize {
+    let v = unit(v);
+    if v < MIN_LINEAR {
+        0
+    } else if v >= 1.0 {
+        TOTAL_BINS - 1
+    } else {
+        1 + ((v.to_bits() - MIN_BITS) >> SHIFT) as usize
+    }
+}
+
+/// Representative linear value (bin midpoint) for a [`LogHistogram`] bin index.
+fn log_bin_value(b: usize) -> f32 {
+    if b == 0 {
+        0.0
+    } else if b >= TOTAL_BINS - 1 {
+        1.0
+    } else {
+        let lo = f32::from_bits(MIN_BITS + (((b - 1) as u32) << SHIFT));
+        let hi = f32::from_bits(MIN_BITS + ((b as u32) << SHIFT));
+        0.5 * (lo + hi)
+    }
+}
+
+/// Fixed-size IEEE-754 log-spaced histogram on linear `[0.0, 1.0]` (~1.13 MiB heap-allocated).
+struct LogHistogram {
+    bins: [Box<[u64]>; 3],
+    count: u64,
+}
+
+impl LogHistogram {
+    fn new() -> Self {
+        Self {
+            bins: [vec![0u64; TOTAL_BINS].into_boxed_slice(), vec![0u64; TOTAL_BINS].into_boxed_slice(), vec![0u64; TOTAL_BINS].into_boxed_slice()],
+            count: 0,
+        }
+    }
+
+    fn push_unit(&mut self, rgb: [f32; 3]) {
+        for (bins, v) in self.bins.iter_mut().zip(rgb) {
+            if let Some(b) = bins.get_mut(log_bin(v)) {
+                *b = b.saturating_add(1);
+            }
+        }
+        self.count = self.count.saturating_add(1);
+    }
+
+    fn count(&self) -> u64 {
+        self.count
+    }
+
+    fn quantile(&self, ch: usize, q: f32) -> Option<f32> {
+        if self.count == 0 {
+            return None;
+        }
+        let bins = self.bins.get(ch)?;
+        let target = libm::ceil(f64::from(q.clamp(0.0, 1.0)) * self.count as f64).max(1.0) as u64;
+        let mut seen = 0u64;
+        for (i, n) in bins.iter().enumerate() {
+            seen = seen.saturating_add(*n);
+            if seen >= target {
+                return Some(log_bin_value(i));
+            }
+        }
+        Some(1.0)
     }
 }
 
@@ -174,7 +348,11 @@ mod tests {
                 let s = x as f32 / (w - 1) as f32;
                 let e = libm::exp2f(s * RANGE_STOPS);
                 px.push(if inside {
-                    [film::transmittance(e, BASE[0]), film::transmittance(e, BASE[1]), film::transmittance(e, BASE[2]) * 0.8]
+                    [
+                        film::transmittance(e, BASE[0]),
+                        film::transmittance(e, BASE[1]),
+                        film::transmittance(libm::exp2f(libm::powf(s, 1.3) * RANGE_STOPS), BASE[2]),
+                    ]
                 } else {
                     BASE
                 });
@@ -242,5 +420,127 @@ mod tests {
         assert!(measure(&px, 40, 30, &MeasureOptions { max_samples: 0, ..MeasureOptions::default() }).is_err());
         let nan = vec![[f32::NAN, f32::INFINITY, -1.0]; 100];
         assert!(measure(&nan, 10, 10, &MeasureOptions::default()).is_err());
+    }
+
+    #[test]
+    fn dense_blue_negative_white_point_and_balance_are_exact() {
+        let base = [0.6_f32, 0.35, 0.10];
+        let gamma = [0.45_f32, 0.6, 0.95];
+        let stops = 8.0_f32;
+        let (w, h) = (1000, 100);
+        let o = MeasureOptions { border: 0.12, ..MeasureOptions::default() };
+        let mut px = Vec::with_capacity(w * h);
+        for y in 0..h {
+            for x in 0..w {
+                let inside = x >= w / 10 && x < w - w / 10 && y >= h / 10 && y < h - h / 10;
+                let s = x as f32 / (w - 1) as f32;
+                let e = libm::exp2f(s * stops);
+                px.push(if inside {
+                    [
+                        film::transmittance_at(e, base[0], gamma[0]),
+                        film::transmittance_at(e, base[1], gamma[1]),
+                        film::transmittance_at(e, base[2], gamma[2]),
+                    ]
+                } else {
+                    base
+                });
+            }
+        }
+        let m = measure(&px, w, h, &o).unwrap();
+        let (bx, by) = ((w as f32 * o.border) as usize, (h as f32 * o.border) as usize);
+        for ch in 0..3 {
+            let mut samples = Vec::new();
+            for y in by..h - by {
+                for x in bx..w - bx {
+                    samples.push(px[y * w + x][ch]);
+                }
+            }
+            samples.sort_by(f32::total_cmp);
+            let k = (libm::ceil(f64::from(o.white_clip) * samples.len() as f64).max(1.0) as usize).min(samples.len()) - 1;
+            let exact_white = samples[k];
+            assert!((m.white[ch] - exact_white).abs() < 1e-6, "ch {ch}: got {}, want {exact_white} ({m:?})", m.white[ch]);
+            assert!((m.balance[ch] - 1.0).abs() < 1e-5, "ch {ch}: balance {m:?}");
+        }
+    }
+
+    #[test]
+    fn sub_floor_quantiles_with_no_usable_density_range_are_rejected() {
+        let px = [[1e-6; 3], [2e-6; 3]];
+        let err = measure(&px, 2, 1, &MeasureOptions { border: 0.0, ..MeasureOptions::default() }).unwrap_err();
+        assert!(err.contains("no tonal range"), "{err}");
+    }
+
+    #[test]
+    fn quantiles_above_the_exposure_floor_keep_their_exact_values() {
+        let (dark, light) = (1.1e-5_f32, 2.0e-5_f32);
+        let px = [[dark; 3], [light; 3]];
+        let m = measure(&px, 2, 1, &MeasureOptions { border: 0.0, ..MeasureOptions::default() }).unwrap();
+        assert_eq!(m.base, [light; 3]);
+        assert_eq!(m.black, [light; 3]);
+        assert_eq!(m.white, [dark; 3]);
+        let a = m.analysis(None).expect("levels just above the exposure floor have a usable range");
+        assert_eq!(a.base, [light; 3]);
+        assert!(a.white.iter().zip(a.black).all(|(w, b)| *w > b));
+    }
+
+    #[test]
+    fn log_histogram_boundaries_precision_and_large_counts() {
+        assert_eq!(log_bin(0.0), 0);
+        assert_eq!(log_bin_value(0), 0.0);
+        assert_eq!(log_bin(f32::NAN), 0);
+        assert_eq!(log_bin(-1.0), 0);
+        assert_eq!(log_bin(MIN_LINEAR * 0.5), 0);
+        assert_eq!(log_bin(MIN_LINEAR), 1);
+        assert_eq!(log_bin(0.99999994), TOTAL_BINS - 2);
+        assert_eq!(log_bin(1.0), TOTAL_BINS - 1);
+        assert_eq!(log_bin_value(TOTAL_BINS - 1), 1.0);
+        assert_eq!(log_bin(f32::INFINITY), 0);
+        assert_eq!(log_bin(f32::NEG_INFINITY), 0);
+        for v in [0.000981_f32, 0.003053, MIN_LINEAR, 0.99999994] {
+            let round = log_bin_value(log_bin(v));
+            let rel = (round - v).abs() / v;
+            assert!(rel < 0.0005, "v={v}: round={round}, rel={rel}");
+        }
+        // Counts beyond u32::MAX keep quantiles separated across bins.
+        let mut h = LogHistogram::new();
+        let big = u64::from(u32::MAX) / 2 + 1;
+        let (lo_b, hi_b) = (log_bin(0.001), log_bin(0.5));
+        h.bins[0][lo_b] = big;
+        h.bins[0][hi_b] = big;
+        h.count = big.saturating_add(big);
+        assert!(h.count() > u64::from(u32::MAX));
+        assert_eq!(h.quantile(0, 0.25), Some(log_bin_value(lo_b)));
+        assert_eq!(h.quantile(0, 0.75), Some(log_bin_value(hi_b)));
+        assert_eq!(h.quantile(3, 0.5), None);
+    }
+
+    #[test]
+    fn store_spills_from_exact_to_hist_without_losing_samples() {
+        let cap = 100usize;
+        let total = 150usize;
+        let mut store = Store::default();
+        let mut samples = Vec::with_capacity(total);
+        for i in 0..total {
+            let s = i as f32 / (total - 1) as f32;
+            let rgb = [0.000981 + s * 0.5, 0.003053 + s * 0.4, 0.0005 + s * 0.2];
+            samples.push(rgb);
+            store.push_with_cap(rgb, cap);
+            if i < cap {
+                assert!(matches!(store, Store::Exact(_)), "expected Exact at {}", i + 1);
+            } else {
+                assert!(matches!(store, Store::Hist(_)), "expected Hist at {}", i + 1);
+            }
+        }
+        assert_eq!(store.count(), total as u64);
+        let qs = [0.003_f32, 0.1, 0.5, 0.9, 0.997];
+        for ch in 0..3 {
+            let mut col: Vec<f32> = samples.iter().map(|p| p[ch]).collect();
+            let got = store.quantiles(ch, qs).unwrap();
+            for (g, q) in got.iter().zip(qs) {
+                let want = rank_quantile(&mut col, q).unwrap();
+                let rel = (g - want).abs() / want;
+                assert!(rel < 0.0005, "ch {ch} q {q}: got {g}, want {want}, rel {rel}");
+            }
+        }
     }
 }

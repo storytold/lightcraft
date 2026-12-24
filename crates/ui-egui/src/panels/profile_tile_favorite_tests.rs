@@ -510,3 +510,6 @@ fn profile_browser_group_to_favorites_applies_once_without_star_edit() {
     assert_eq!(f.app.session.journal.len(), baseline_journal + 2);
     assert_eq!(f.app.session.catalog.photo(f.photo).unwrap().history.len(), baseline_history + 1);
 }
+
+#[path = "profile_context_menu_tests.rs"]
+mod profile_context_menu_tests;

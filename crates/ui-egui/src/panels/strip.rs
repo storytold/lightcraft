@@ -17,7 +17,10 @@ const GAP: f32 = 6.0;
 
 /// Keep one definition of the actual Panel frame for drawing and its intrinsic reservation.
 fn panel_frame(t: &Tokens) -> egui::Frame {
-    egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin { left: 0, right: 0, top: 8, bottom: 8 }).stroke(egui::Stroke::new(1.0, t.divider))
+    egui::Frame::NONE
+        .fill(t.chrome)
+        .inner_margin(egui::Margin::symmetric(0, craft::theme::Space::S8.px() as i8))
+        .stroke(egui::Stroke::new(1.0, t.divider))
 }
 
 /// Panel's documented separator is outside the frame, in its inner-facing outer margin.

@@ -10,7 +10,7 @@
 //! Implemented from the public XMP specification (ISO 16684-1) and black-box observation of what
 //! each field means; no third-party code or preset content was used.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use lightcraft_develop::{MIXER_BANDS, Preset};
 use serde_json::{Map, Value, json};
@@ -163,9 +163,23 @@ pub fn non_rendering(name: &str) -> bool {
 
 thread_local! {
     /// Keys read by [`to_partial`] while [`to_partial_report`] runs.
-    static READ: std::cell::RefCell<Option<std::collections::BTreeSet<String>>> = const { std::cell::RefCell::new(None) };
+    static READ: std::cell::RefCell<Option<BTreeSet<String>>> = const { std::cell::RefCell::new(None) };
     /// Adjustments [`to_partial`] read but deliberately left out, for the report.
     static SKIPPED: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Every develop setting [`to_partial`] can write (dotted paths of a develop patch: `effects.clarity`,
+/// `wb.temp`, `crop.geometry`), from the mapping itself: what a packet leaves out of these is at its
+/// default where it is the whole of the photo's settings (a Lightroom catalog's develop text).
+pub(crate) fn mapped_paths() -> &'static BTreeSet<String> {
+    static PATHS: std::sync::OnceLock<BTreeSet<String>> = std::sync::OnceLock::new();
+    PATHS.get_or_init(|| {
+        let paths = std::cell::RefCell::new(BTreeSet::new());
+        map_settings(&Props::new(), Target::Any, |path| {
+            paths.borrow_mut().insert(path.to_string());
+        });
+        paths.into_inner()
+    })
 }
 
 fn note(k: &str) {
@@ -242,18 +256,22 @@ pub(crate) fn mired_to_kelvin(r: f64) -> f64 {
 fn curve(props: &Props, k: &str) -> Option<Value> {
     let items = props.get(k)?;
     let mut pts = Vec::new();
+    let mut points = Vec::new();
     for it in items {
         let (x, y) = it.split_once(',')?;
         // (`parse` reads "NaN" and "inf" too: a curve with such a point is not a curve)
         let (x, y) = (parse_num(x)?, parse_num(y)?);
-        pts.push(json!({"x": (x / 255.0).clamp(0.0, 1.0), "y": (y / 255.0).clamp(0.0, 1.0)}));
+        let (x, y) = ((x / 255.0).clamp(0.0, 1.0), (y / 255.0).clamp(0.0, 1.0));
+        pts.push(json!({"x": x, "y": y}));
+        points.push(lightcraft_geom::Point::new(x, y));
     }
     if pts.len() < 2 {
         return None;
     }
     note(k);
-    // A straight 0,0 → 255,255 line is the identity: store it as "no curve".
-    let identity = pts.len() == 2 && items.iter().all(|it| it.split(',').map(|v| v.trim()).collect::<Vec<_>>().windows(2).all(|w| w[0] == w[1]));
+    // A curve the render takes as the identity is stored as "no curve": a straight 0,0 → 255,255 line, in either
+    // order. One that stops short of a corner holds flat past its ends, so it is a curve.
+    let identity = lightcraft_develop::ToneCurve::point_curve_is_identity(&points);
     Some(if identity { json!([]) } else { Value::Array(pts) })
 }
 
@@ -261,9 +279,15 @@ fn curve(props: &Props, k: &str) -> Option<Value> {
 ///
 /// `target` decides how the white balance is read (see [`Target`]).
 pub fn to_partial(props: &Props, target: Target) -> Value {
+    map_settings(props, target, |_| {})
+}
+
+// Register writable paths even when the packet leaves them out.
+fn map_settings(props: &Props, target: Target, can: impl Fn(&str)) -> Value {
     let mut out = Value::Object(Map::new());
     let o = &mut out;
     let n = |o: &mut Value, crs: &str, path: &str| {
+        can(path);
         if let Some(v) = num(props, &format!("crs:{crs}")) {
             put(o, path, json!(v));
         }
@@ -277,6 +301,7 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
     let older = num(props, "crs:ProcessVersion").map_or(!pv2012, |v| v < 6.6);
     // the set Lightroom ignores is still read, so it isn't reported as unmapped
     let current = |o: &mut Value, crs: &str, path: &str| {
+        can(path);
         if let Some(v) = num(props, &format!("crs:{crs}"))
             && !older
         {
@@ -291,12 +316,14 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
     current(o, "Whites2012", "light.whites");
     current(o, "Blacks2012", "light.blacks");
     // Lightroom's Light panel "HDR" button
+    can("hdr.enabled");
     if let Some(on) = boolean(props, "crs:HDREditMode") {
         put(o, "hdr.enabled", json!(on));
     }
     // older process versions (most `.lrtemplate` presets): approximate the 2012 sliders from the
     // earlier ones, relative to their defaults (contrast 25, blacks 5, brightness 50)
     let old = |o: &mut Value, crs: &str, path: &str, f: &dyn Fn(f64) -> f64| {
+        can(path);
         if let Some(v) = num(props, &format!("crs:{crs}"))
             && older
         {
@@ -318,6 +345,7 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
     n(o, "Saturation", "color.saturation");
 
     // ---- White balance
+    ["wb.mode", "wb.temp", "wb.tint", "wb.scale"].into_iter().for_each(&can);
     let mode = first(props, "crs:WhiteBalance").map(|m| match m.to_ascii_lowercase().replace(' ', "").as_str() {
         "asshot" => "asShot",
         "auto" => "auto",
@@ -378,6 +406,7 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
     }
 
     // ---- Treatment + B&W mix
+    can("treatment");
     if let Some(bw) = boolean(props, "crs:ConvertToGrayscale") {
         put(o, "treatment", json!(if bw { "bw" } else { "color" }));
     }
@@ -389,6 +418,7 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
     }
 
     // ---- Tone curve: parametric regions + point curves
+    ["curve.master", "curve.red", "curve.green", "curve.blue"].into_iter().for_each(&can);
     n(o, "ParametricShadows", "curve.shadows");
     n(o, "ParametricDarks", "curve.darks");
     n(o, "ParametricLights", "curve.lights");
@@ -467,6 +497,7 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
     n(o, "PostCropVignetteRoundness", "vignette.roundness");
     n(o, "PostCropVignetteFeather", "vignette.feather");
     n(o, "PostCropVignetteHighlightContrast", "vignette.highlights");
+    can("vignette.style");
     if let Some(st) = num(props, "crs:PostCropVignetteStyle") {
         let style = match st as i64 {
             2 => "colorPriority",
@@ -483,6 +514,7 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
     // Our profile corrections are the file's own (DNG-embedded) ones, which Lightroom applies
     // whatever its "Enable Profile Corrections" box says [inferred]: so only an enabling switch
     // carries over, and `LensProfileEnable=0` (the default in most presets) leaves ours as it is.
+    ["optics.lens_profile", "optics.remove_ca"].into_iter().for_each(&can);
     if boolean(props, "crs:LensProfileEnable") == Some(true) {
         put(o, "optics.lens_profile", json!(true));
     }
@@ -516,6 +548,7 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
     n(o, "PerspectiveAspect", "geometry.aspect");
     n(o, "PerspectiveX", "geometry.offset_x");
     n(o, "PerspectiveY", "geometry.offset_y");
+    can("geometry.upright");
     if let Some(u) = num(props, "crs:PerspectiveUpright") {
         let mode = match u as i64 {
             1 => "auto",
@@ -528,20 +561,22 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
         put(o, "geometry.upright", json!(mode));
     }
 
+    can("crop.geometry");
     crop(props, o);
     out
 }
+
+pub(crate) const CROP_FIELDS: [&str; 5] = ["crs:CropLeft", "crs:CropTop", "crs:CropRight", "crs:CropBottom", "crs:CropAngle"];
 
 /// The crop fields of `to_partial`: normalized edges of the unrotated image plus the straighten angle.
 fn crop(props: &Props, o: &mut Value) {
     // Catalogs and some sidecars omit HasCrop: a valid crop edge or angle still supplies a crop, and a
     // missing edge is the frame's own edge (the rule catalog import has always used).
     // The full-frame rectangle with angle zero is already our identity (no crop).
-    const CROP: [&str; 5] = ["crs:CropLeft", "crs:CropTop", "crs:CropRight", "crs:CropBottom", "crs:CropAngle"];
     // Validate before marking fields read or applying defaults. A supplied invalid value (including
     // Lightroom's deferred sentinel) must not replace an existing crop, even with HasCrop=True.
-    let crop = CROP.map(|k| props.get(k).and_then(|v| v.first()).and_then(|s| parse_num(s)));
-    let valid_crop = CROP.iter().zip(crop).all(|(k, v)| !props.contains_key(*k) || v.is_some());
+    let crop = CROP_FIELDS.map(|k| props.get(k).and_then(|v| v.first()).and_then(|s| parse_num(s)));
+    let valid_crop = CROP_FIELDS.iter().zip(crop).all(|(k, v)| !props.contains_key(*k) || v.is_some());
     let stated = boolean(props, "crs:HasCrop");
     match stated.or_else(|| crop.iter().any(Option::is_some).then_some(true)) {
         Some(true) if valid_crop => {
@@ -557,7 +592,7 @@ fn crop(props: &Props, o: &mut Value) {
             note("crs:CropHeight");
             note("crs:CropWidth");
             if r > l && b > t {
-                for k in CROP {
+                for k in CROP_FIELDS {
                     note(k);
                 }
                 let angle = angle.unwrap_or(0.0).clamp(-45.0, 45.0);
