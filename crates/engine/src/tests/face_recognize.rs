@@ -376,12 +376,18 @@ fn without_a_chosen_model_recognition_says_so() {
 #[test]
 fn an_unloaded_recogniser_runs_on_no_device() {
     let d = temp("unloaded-recogniser");
-    let (mut s, _) = setup(&d, 64);
-    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
-    let on = s.execute("faces.gpu", &json!({})).unwrap()["recognition"].clone();
-    assert!(on.is_object(), "{on}");
+    let (mut s, id) = setup(&d, 64);
+    let loaded = |s: &mut Session| {
+        s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+        let on = s.execute("faces.gpu", &json!({})).unwrap()["recognition"].clone();
+        assert!(on["device"].is_null() && on["why"].is_string(), "on the CPU, and why: {on}");
+    };
+    loaded(&mut s);
     s.execute("faces.models.select", &json!({"id": null})).unwrap();
     assert_eq!(s.execute("faces.gpu", &json!({})).unwrap()["recognition"], Value::Null);
+    s.execute("faces.models.select", &json!({"id": id})).unwrap();
+    assert_eq!(s.execute("faces.gpu", &json!({})).unwrap()["recognition"], Value::Null, "chosen, but not loaded yet");
+    loaded(&mut s);
     let _ = std::fs::remove_dir_all(&d);
 }
 
