@@ -108,12 +108,15 @@ pub struct Downloads {
 
 impl Downloads {
     /// Start fetching `spec` into `<models dir>/.downloads/`. Different models can download side by side; the same
-    /// one is started once.
+    /// one is started once, and not again while it is being installed.
     /// The activity stack shows it (as `name`) until the thread ends; its ✕ stops it like [`Downloads::discard`].
     pub fn start(&mut self, approved: ApprovedDownload, models_dir: &Path, activity: &Activity) -> Result<(), String> {
         let spec = &approved.spec;
-        if self.jobs.get(&spec.id).is_some_and(|j| matches!(j.get(), State::Running { .. })) {
-            return Err("that model is already downloading".into());
+        match self.jobs.get(&spec.id).map(|j| j.get()) {
+            Some(State::Running { .. }) => return Err("that model is already downloading".into()),
+            // the installation holds the staged file by its path: a second job must not be able to delete it
+            Some(State::Installing) => return Err("that model is being installed".into()),
+            _ => {}
         }
         let staging = models_dir.join(STAGING);
         std::fs::create_dir_all(&staging).map_err(|e| format!("could not create the download folder: {e}"))?;
@@ -448,6 +451,22 @@ mod tests {
         run(approved, "http://127.0.0.1:1/m", &dir, &shared);
         assert_eq!(shared.get(), State::Cancelled);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A model being installed holds its staged file by path: starting it again must not make a job that could delete it.
+    #[test]
+    fn a_model_being_installed_is_not_started_again() {
+        let dir = scratch("installing");
+        let approved = approved_fixture("test-model", b"abc");
+        let file = dir.join(&approved.spec.file_name);
+        std::fs::write(&file, b"abc").unwrap();
+        let activity = crate::activity::Activity::default();
+        let mut d = Downloads::default();
+        d.set_outcome("test-model", State::Installing);
+        assert!(d.start(approved, &dir, &activity).is_err_and(|e| e.contains("installed")));
+        assert!(activity.list().is_empty());
+        assert!(file.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
