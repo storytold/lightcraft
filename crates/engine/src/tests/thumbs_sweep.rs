@@ -51,6 +51,20 @@ fn pictures(thumbs: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Wait until the removals of cached pictures queued so far have run every turn: a flush alone can come back between
+/// two (the turns after the first queue behind it).
+fn removals_done(s: &Session) -> bool {
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while let Some(left) = until.checked_duration_since(std::time::Instant::now())
+        && s.media.rendered.flush(left)
+    {
+        if std::sync::Arc::strong_count(&s.removals) == 1 {
+            return true;
+        }
+    }
+    false
+}
+
 /// Build `ids`' previews (as Build Previews does) and wait until they are saved.
 pub(super) fn build(s: &mut Session, ids: &[PhotoId]) -> serde_json::Value {
     let ids: Vec<u64> = ids.iter().map(|i| i.0).collect();
@@ -86,7 +100,7 @@ fn photos_that_leave_the_library_take_their_cached_pictures_with_them() {
     let before = pictures(&thumbs).len();
 
     s.execute("photo.deletePermanently", &json!({"ids": [copy.0, ids[1].0, ids[2].0]})).unwrap();
-    assert!(s.media.rendered.flush(Duration::from_secs(30)), "the removal is done on the cache's writer thread");
+    assert!(removals_done(&s), "the removal is done on the cache's writer thread");
     let after = pictures(&thumbs).len();
     assert!(after < before, "the pictures of the deleted photos went ({before} → {after})");
     // the photos left have all their previews still: nothing to build
@@ -107,7 +121,7 @@ fn a_virtual_copy_made_after_a_removal_keeps_its_pictures_when_its_original_leav
 
     s.execute("photo.deletePermanently", &json!({"ids": [ids[0].0]})).unwrap();
     assert!(s.catalog.photo(copy).is_some(), "the copy stays");
-    assert!(s.media.rendered.flush(Duration::from_secs(30)), "the removal is done on the cache's writer thread");
+    assert!(removals_done(&s), "the removal is done on the cache's writer thread");
     let r = build(&mut s, &[copy, ids[1]]);
     assert_eq!(r["skipped"], 2, "{r}");
     drop(s);
@@ -127,7 +141,7 @@ fn a_render_under_way_as_its_photo_leaves_does_not_bring_its_pictures_back() {
     let jobs = crate::cmd::previews::jobs_for(&mut s, ids[1], Some(1024));
     assert!(!jobs.is_empty());
     s.execute("photo.deletePermanently", &json!({"ids": [ids[1].0]})).unwrap();
-    assert!(s.media.rendered.flush(Duration::from_secs(30)), "the removal is done on the cache's writer thread");
+    assert!(removals_done(&s), "the removal is done on the cache's writer thread");
     assert!(!crate::cmd::previews::run_photo(jobs), "not built: its photo has gone");
     assert!(s.media.rendered.flush(Duration::from_secs(30)));
     assert_eq!(pictures(&thumbs).len(), before, "nothing of the photo that left was written");
@@ -158,9 +172,47 @@ fn a_photo_brought_back_before_its_removal_ran_keeps_its_pictures() {
     s.execute("edit.undo", &json!({})).unwrap();
     assert!(s.catalog.photo(ids[1]).is_some(), "back in the library");
     go.send(()).unwrap();
-    assert!(s.media.rendered.flush(Duration::from_secs(30)), "the removal has run");
+    assert!(removals_done(&s), "the removal has run");
     let jobs = crate::cmd::previews::jobs_for(&mut s, ids[1], Some(1024));
     assert!(crate::cmd::previews::already_built(&jobs), "each of its pictures kept");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A removal of more than a turn's pictures is done only once its last turn has run: the turns after the first wait
+/// behind what was queued meanwhile, a flush too.
+#[test]
+fn a_removal_of_many_pictures_runs_all_its_turns() {
+    use std::collections::HashSet;
+    use std::sync::mpsc::channel;
+    // (22 photos that leave, each with 6 keys: more than two turns of 64)
+    let (mut s, root, ids) = library("many", 23);
+    build(&mut s, &ids[..1]);
+    let thumbs = s.library.as_ref().unwrap().thumbs_dir();
+    let kept: HashSet<PathBuf> = pictures(&thumbs).into_iter().collect();
+    build(&mut s, &ids);
+    // (the writer thread is busy until `go`; the mark comes after the removal's first turn, as a flush's would)
+    let (go, may_go) = channel::<()>();
+    s.media.rendered.after_writes(Box::new(move |_| {
+        let _ = may_go.recv_timeout(Duration::from_secs(30));
+    }));
+    let leaving: Vec<u64> = ids[1..].iter().map(|i| i.0).collect();
+    s.execute("photo.deletePermanently", &json!({"ids": leaving})).unwrap();
+    let (at, reached) = channel::<()>();
+    let (on, may_go_on) = channel::<()>();
+    s.media.rendered.after_writes(Box::new(move |_| {
+        let _ = at.send(());
+        let _ = may_go_on.recv_timeout(Duration::from_secs(30));
+    }));
+    go.send(()).unwrap();
+    reached.recv_timeout(Duration::from_secs(30)).unwrap();
+    // (where a flush would come back)
+    assert!(pictures(&thumbs).len() > kept.len(), "pictures of the photos that left are there still");
+    assert!(std::sync::Arc::strong_count(&s.removals) > 1, "and the removal has turns still to run");
+    on.send(()).unwrap();
+    assert!(removals_done(&s), "the removal is done on the cache's writer thread");
+    let left: HashSet<PathBuf> = pictures(&thumbs).into_iter().collect();
+    assert_eq!(left, kept, "only the pictures of the photo that stayed are left");
     drop(s);
     let _ = std::fs::remove_dir_all(&root);
 }

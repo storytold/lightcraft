@@ -102,19 +102,26 @@ const REMOVE_TURN: usize = 64;
 /// more than one of the photos once for each.
 type Dead = (Hash128, u64);
 
+/// How far a removal ([`remove_in_turns`]) has come: `files` went in the turns before, of `photos` photos.
+struct Removed {
+    files: usize,
+    photos: usize,
+    /// Tests: held until the last turn has run, or the removal stopped (`Session::removals`).
+    #[cfg(test)]
+    _under_way: Arc<()>,
+}
+
 /// Remove the last [`REMOVE_TURN`] of `keys` from `disk` now, and the rest in turns after the writes queued
 /// meanwhile: the writer thread also saves new thumbnails, and deleting a large folder is many thousands of
 /// removals (each a round trip on a network drive), which must not keep those waiting. Only files dated before
 /// `before`, when the photos left, go ([`lightcraft_preview::DiskCache::remove`]): one written since is somebody's
-/// again. A picture of a photo that came back meanwhile (an undo) stays. `removed` files went in the turns before, of
-/// `photos` photos.
+/// again. A picture of a photo that came back meanwhile (an undo) stays.
 fn remove_in_turns(
     disk: &lightcraft_preview::DiskCache,
     cache: Weak<PreviewCache>,
     mut keys: Vec<Dead>,
     before: std::time::SystemTime,
-    removed: usize,
-    photos: usize,
+    mut done: Removed,
 ) {
     // (the work doesn't hold the cache: one retired since, whose folder may be another cache's by now, is left alone)
     let Some(c) = cache.upgrade().filter(|c| c.generation() != u64::MAX) else { return };
@@ -128,13 +135,13 @@ fn remove_in_turns(
     let dead: Vec<Hash128> =
         turn.chunk_by(|a, b| a.0 == b.0).filter(|of| of.iter().all(|(_, photo)| c.photo_left(*photo))).map(|of| of[0].0).collect();
     drop(c);
-    let removed = removed + disk.remove(&dead, before);
+    done.files += disk.remove(&dead, before);
     if keys.is_empty() {
-        log::debug!("thumbnail cache: {removed} files of {photos} photos that left the library removed");
+        log::debug!("thumbnail cache: {} files of {} photos that left the library removed", done.files, done.photos);
         return;
     }
     if let Some(c) = cache.upgrade() {
-        c.after_writes(Box::new(move |disk| remove_in_turns(disk, cache, keys, before, removed, photos)));
+        c.after_writes(Box::new(move |disk| remove_in_turns(disk, cache, keys, before, done)));
     }
 }
 
@@ -175,7 +182,12 @@ impl Session {
         for p in self.photos_with_content(&contents) {
             self.possible_salts(&p, &mut staying);
         }
-        let photos = gone.iter().map(|(p, _)| p.id).collect::<HashSet<_>>().len();
+        let done = Removed {
+            files: 0,
+            photos: gone.iter().map(|(p, _)| p.id).collect::<HashSet<_>>().len(),
+            #[cfg(test)]
+            _under_way: self.removals.clone(),
+        };
         let cache = self.media.rendered.clone();
         // (before the removal is queued: a render of one of them under way now writes before the removal looks, or
         // not at all; so what is written after `before` is somebody else's)
@@ -195,7 +207,7 @@ impl Session {
             }
             dead.sort_unstable_by_key(|(k, photo)| (k.0, *photo));
             dead.dedup();
-            remove_in_turns(disk, weak, dead, before, 0, photos);
+            remove_in_turns(disk, weak, dead, before, done);
         }));
     }
 
