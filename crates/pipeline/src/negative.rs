@@ -282,6 +282,56 @@ pub fn measure(src: &Rgb32f, border: f64, neutral: bool) -> Result<NegativeMeasu
     roll.finish()
 }
 
+/// The blocks the measurement of a `w × h` scan reads: the scan inside `border` of each edge (a fraction of it, cut
+/// in whole pixels), in square blocks of `step` pixels (the last of a row or column shorter), the smallest `step` with
+/// no more than `max_samples` blocks. A scan of no more pixels than that is read pixel by pixel (`step` 1). The grid
+/// has no border of its own, so the film measurement keeps every block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MeasureGrid {
+    xs: std::ops::Range<usize>,
+    ys: std::ops::Range<usize>,
+    step: usize,
+}
+
+impl MeasureGrid {
+    /// The grid of a `w × h` scan, or `None` when `border` (0 to 0.45, else none) leaves no pixels.
+    pub fn new(w: usize, h: usize, border: f64, max_samples: usize) -> Option<Self> {
+        let border = if border.is_finite() { (border as f32).clamp(0.0, 0.45) } else { 0.0 };
+        let (bx, by) = ((w as f32 * border) as usize, (h as f32 * border) as usize);
+        let (xs, ys) = (bx..w.saturating_sub(bx), by..h.saturating_sub(by));
+        if xs.is_empty() || ys.is_empty() {
+            return None;
+        }
+        let max = max_samples.max(1);
+        let mut step = (((xs.len() as f64 * ys.len() as f64) / max as f64).sqrt().ceil() as usize).max(1);
+        // (rounding the sides up can make the grid a little larger than `max`: the next step fits)
+        while xs.len().div_ceil(step).saturating_mul(ys.len().div_ceil(step)) > max {
+            step += 1;
+        }
+        Some(Self { xs, ys, step })
+    }
+
+    /// The number of blocks across and down.
+    pub fn size(&self) -> (usize, usize) {
+        (self.xs.len().div_ceil(self.step), self.ys.len().div_ceil(self.step))
+    }
+
+    /// The scan's columns that block column `i` reads.
+    pub fn cols(&self, i: usize) -> std::ops::Range<usize> {
+        Self::block(&self.xs, i, self.step)
+    }
+
+    /// The scan's rows that block row `j` reads.
+    pub fn rows(&self, j: usize) -> std::ops::Range<usize> {
+        Self::block(&self.ys, j, self.step)
+    }
+
+    fn block(inside: &std::ops::Range<usize>, i: usize, step: usize) -> std::ops::Range<usize> {
+        let start = inside.start.saturating_add(i.saturating_mul(step)).min(inside.end);
+        start..start.saturating_add(step).min(inside.end)
+    }
+}
+
 /// The measurement of a roll: the frames' samples pooled into one ([`lightcraft_film::Pool`]), added one
 /// frame at a time, so the pool keeps their histogram and not the scans. The engine reads up to `read_batch()`
 /// scans at once and adds them in turn.
@@ -305,26 +355,18 @@ impl RollMeasure {
         }
         let m = to_srgb().to_f32();
         let o = &self.options;
-        // The film measurement reads at most `max_samples` pixels on a regular grid: each sample is
-        // the mean of a `step × step` block of the scan (in linear light, before the conversion and
-        // its clamp), so grain in a dense channel averages out instead of setting its white point
-        // (#6577). A scan under `max_samples` has `step` 1: its own pixels. The border is cut from the
-        // scan before the blocks are made, so no block reads it and the grid has no border of its own.
+        // Each sample is the mean of a block of the scan inside the border ([`MeasureGrid`]), in linear
+        // light, before the conversion and its clamp, so grain in a dense channel averages out instead of
+        // setting its white point (#6577).
         let (w, h) = (src.width, src.height);
-        let (bx, by) = ((w as f32 * border as f32) as usize, (h as f32 * border as f32) as usize);
-        let (xs, ys) = (bx..w.saturating_sub(bx), by..h.saturating_sub(by));
-        if xs.is_empty() || ys.is_empty() {
-            return Err("the border leaves no pixels to measure".into());
-        }
-        let step = (((xs.len() as f64 * ys.len() as f64) / o.max_samples.max(1) as f64).sqrt().ceil() as usize).max(1);
-        let (sw, sh) = (xs.len().div_ceil(step), ys.len().div_ceil(step));
-        let block = |i: usize, inside: &std::ops::Range<usize>| inside.start + i * step..(inside.start + (i + 1) * step).min(inside.end);
+        let grid = MeasureGrid::new(w, h, border, o.max_samples).ok_or("the border leaves no pixels to measure")?;
+        let (sw, sh) = grid.size();
         let px: Vec<[f32; 3]> = (0..sh)
             .into_par_iter()
             .flat_map_iter(|y| {
-                let (rows, xs, block) = (block(y, &ys), &xs, &block);
+                let (rows, grid) = (grid.rows(y), &grid);
                 (0..sw).map(move |x| {
-                    let cols = block(x, xs);
+                    let cols = grid.cols(x);
                     let (mut sum, mut n) = ([0.0f64; 3], 0usize);
                     for v in rows.clone().filter_map(|r| src.data.get(r * w + cols.start..r * w + cols.end)).flatten() {
                         if v.iter().all(|c| c.is_finite()) {
@@ -803,6 +845,50 @@ mod tests {
         for border in [0.08, 0.008] {
             assert_eq!(with_border(border, [0.9, 0.9, 0.9]), with_border(border, [0.0, 0.0, 0.0]), "border {border}");
         }
+    }
+
+    /// Every block is measured: a scan whose second half of colour lies only in the blocks a second thinning of an
+    /// oversized grid would drop (201 × 199 at 10 000 samples: odd columns of blocks of 2) measures apart from one
+    /// without it.
+    #[test]
+    fn colour_only_in_every_other_column_of_blocks_is_measured() {
+        let (w, h) = (201, 199);
+        let measure = |stripes: bool| {
+            let back = to_rec2020().to_f32();
+            let mut img = Rgb32f::new(w, h);
+            for y in 0..h {
+                for x in 0..w {
+                    let t = y as f32 / h as f32;
+                    let base = if stripes && (x / 2) % 2 == 1 { [0.05, 0.2, 0.4] } else { [0.3, 0.1, 0.03] };
+                    let srgb = base.map(|v: f32| v * (1.0 - 0.9 * t));
+                    img.data[y * w + x] = back.map(|r| r[0] * srgb[0] + r[1] * srgb[1] + r[2] * srgb[2]);
+                }
+            }
+            let mut roll = RollMeasure::new(true);
+            roll.options.max_samples = 10_000;
+            roll.add(&img, 0.0).unwrap();
+            roll.finish().unwrap()
+        };
+        assert_ne!(measure(true), measure(false), "the stripes are measured");
+    }
+
+    /// The measurement's blocks fit `max_samples`, so the film measurement keeps them all, and together they cover
+    /// the scan inside the border. (An inside of 201 × 199 at 10 000 samples has 101 × 100 blocks of 2: one too many.)
+    #[test]
+    fn the_measurement_blocks_fit_the_samples_and_cover_the_inside() {
+        for (w, h, border) in [(201, 199, 0.0), (2381, 2379, 0.08), (398, 398, 0.008), (100, 40, 0.08), (5000, 7, 0.0)] {
+            let grid = MeasureGrid::new(w, h, border, 10_000).unwrap();
+            let (sw, sh) = grid.size();
+            assert!(sw * sh <= 10_000, "{w} × {h}: {sw} × {sh} blocks");
+            let (bx, by) = ((w as f32 * border as f32) as usize, (h as f32 * border as f32) as usize);
+            assert_eq!((grid.cols(0).start, grid.cols(sw - 1).end), (bx, w - bx), "{w} × {h}");
+            assert_eq!((grid.rows(0).start, grid.rows(sh - 1).end), (by, h - by), "{w} × {h}");
+            assert!((1..sw).all(|i| grid.cols(i).start == grid.cols(i - 1).end), "{w} × {h}: the columns meet");
+        }
+        assert!(MeasureGrid::new(10, 10, 0.45, 10_000).is_some());
+        assert!(MeasureGrid::new(2, 2, 0.45, 10_000).is_some());
+        assert!(MeasureGrid::new(1, 1, 0.45, 10_000).is_some());
+        assert!(MeasureGrid::new(0, 5, 0.0, 10_000).is_none());
     }
 
     #[test]
