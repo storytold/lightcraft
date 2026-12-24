@@ -70,7 +70,7 @@ impl PreviewPath {
             shard(dir, &format!("{:032x}.lcsp", h.0))
         });
         let orf = p.format.eq_ignore_ascii_case("ORF");
-        let trust_pre_facts = p.preview_checked != lightcraft_catalog::SENSOR_PROMOTION_STAMP;
+        let trust_pre_facts = !p.sensor_promoted;
         Self { dir: dir.to_path_buf(), current: sharded_file_path(dir, p), previous, raw, infrared, orf, trust_pre_facts }
     }
 

@@ -1388,6 +1388,9 @@ impl Catalog {
             }
             Op::SetContent { id, width, height, file_size, content_hash, preview_only, preview_checked } => {
                 let p = self.photo_mut(id)?;
+                let previous_stamp = p.content_stamp().to_owned();
+                p.sensor_promoted = preview_checked == SENSOR_PROMOTION_STAMP;
+                p.preview_checked = if p.sensor_promoted { String::new() } else { preview_checked };
                 Op::SetContent {
                     id,
                     width: std::mem::replace(&mut p.width, width),
@@ -1395,7 +1398,7 @@ impl Catalog {
                     file_size: std::mem::replace(&mut p.file_size, file_size),
                     content_hash: std::mem::replace(&mut p.content_hash, content_hash),
                     preview_only: std::mem::replace(&mut p.preview_only, preview_only),
-                    preview_checked: std::mem::replace(&mut p.preview_checked, preview_checked),
+                    preview_checked: previous_stamp,
                 }
             }
             Op::SetEmbeddedLens { id, lens } => {

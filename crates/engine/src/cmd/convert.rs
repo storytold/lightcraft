@@ -735,7 +735,7 @@ pub(crate) fn content_facts_op(
     let preview_checked = if info.kind == MediaKind::Raw
         && info.preview_only.is_none()
         && !format.eq_ignore_ascii_case("ORF")
-        && (ph.preview_only.is_some() || ph.preview_checked == lightcraft_catalog::SENSOR_PROMOTION_STAMP)
+        && (ph.preview_only.is_some() || ph.sensor_promoted)
     {
         lightcraft_catalog::SENSOR_PROMOTION_STAMP.to_owned()
     } else {
@@ -745,7 +745,7 @@ pub(crate) fn content_facts_op(
         && info.file_size == ph.file_size
         && (info.width, info.height) == (ph.width, ph.height)
         && info.preview_only == ph.preview_only
-        && preview_checked == ph.preview_checked;
+        && preview_checked == ph.content_stamp();
     (!same).then(|| Op::SetContent {
         id,
         width: info.width,
