@@ -1044,6 +1044,7 @@ pub fn commit_batch(
                 p.dng_origin = input_hash.zip(info.content_hash.clone()).map(Box::new);
                 p.content_hash = info.content_hash;
                 p.embedded_lens = info.embedded_lens.map(Box::new);
+                p.file_orientation = info.orientation;
                 p.proraw_local_tone = info.proraw_local_tone;
                 p.set_preview_only(info.preview_only.clone());
                 // (the photo kept its own profile: a preset's or its sidecar's is made for another camera)

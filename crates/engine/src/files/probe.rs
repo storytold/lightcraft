@@ -313,9 +313,9 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
         proraw_local_tone: false,
         camera_detail: None,
         xmp,
-        orientation: m.orientation,
         stated_orientation: lightcraft_meta::exif_orientation(bytes),
         preview_only: None,
+        orientation: Some(o),
         generated_dng: false,
     })
 }

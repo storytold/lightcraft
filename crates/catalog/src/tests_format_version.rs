@@ -97,6 +97,67 @@ fn v6_preview_only_photo_loads_unstamped_and_is_upgraded() {
     assert_eq!(snapshot_version(&m), u64::from(VERSION));
 }
 
+/// A v26 library (before photos kept their file's own orientation), written out by hand as v26
+/// wrote it: no `file_orientation` in the snapshot's photos nor in a logged `setContent`. It opens
+/// with no orientation on any photo, so a Lightroom catalog import treats them as before, and is
+/// rewritten in the current format, where a photo given one keeps it across a reload.
+#[test]
+fn v26_photo_loads_without_a_file_orientation_and_is_upgraded() {
+    let photo = |id: u64, name: &str, w: u32, h: u32| {
+        format!(
+            r#"{{"id":{id},"source":{{"type":"file","path":"/p/{name}"}},"file_name":"{name}","format":"JPEG","width":{w},"height":{h},"file_size":10,"imported":"2026-01-01","develop":{{}},"content_hash":"h{id}"}}"#
+        )
+    };
+    let catalog = format!(
+        r#"{{"photos":{{"1":{},"2":{}}},"albums":{{}},"next_photo":3,"next_album":1}}"#,
+        photo(1, "a.jpg", 160, 120),
+        photo(2, "b.jpg", 160, 120)
+    );
+    // the file of photo 2 was turned on disk and reloaded under v26: new size, no orientation field
+    let body = r#"{"op":"setContent","id":2,"width":120,"height":160,"file_size":11,"content_hash":"h2b"}"#;
+    let m = MemStore::new();
+    m.set(
+        SNAPSHOT,
+        format!(
+            "{{\"format\":\"lightcraft-catalog\",\"version\":26,\"seq\":1,\"catalog\":{catalog}}}
+"
+        )
+        .into_bytes(),
+    );
+    m.set(
+        LOG,
+        format!(
+            "{{\"seq\":2,\"crc\":{},\"op\":{body}}}
+",
+            crc32fast::hash(body.as_bytes())
+        )
+        .into_bytes(),
+    );
+    let (mut j, loaded, r) = Journal::open(Box::new(m.clone())).unwrap();
+    assert_eq!((r.replayed, r.upgraded_from), (1, Some(26)));
+    assert_eq!(snapshot_version(&m), u64::from(VERSION));
+    let (a, b) = (loaded.photo(PhotoId(1)).unwrap(), loaded.photo(PhotoId(2)).unwrap());
+    assert_eq!((a.file_orientation, b.file_orientation), (None, None));
+    assert_eq!((b.width, b.height, b.file_size, b.content_hash.as_deref()), (120, 160, 11, Some("h2b")), "the logged reload applied");
+    // in the current format an orientation is written and read back
+    let op = Op::SetContent {
+        id: PhotoId(2),
+        width: 120,
+        height: 160,
+        file_size: 11,
+        content_hash: Some("h2b".into()),
+        preview_only: None,
+        preview_checked: String::new(),
+        file_orientation: Some(lightcraft_geom::Orientation::Rotate90),
+    };
+    j.append(std::slice::from_ref(&op)).unwrap();
+    drop(j);
+    let (_, reopened, r) = Journal::open(Box::new(m)).unwrap();
+    assert_eq!(r.upgraded_from, None);
+    assert_eq!(reopened.photo(PhotoId(2)).unwrap().file_orientation, Some(lightcraft_geom::Orientation::Rotate90));
+    assert_eq!(reopened.photo(PhotoId(1)).unwrap().file_orientation, None);
+}
+
 #[test]
 fn versionless_log_only_library_is_upgraded() {
     let mut c = Catalog::new();
@@ -814,6 +875,7 @@ fn op_variants_are_versioned() {
             Op::SetAlbumPhotoOrder { .. } => 26,
         }
     }
+    /// v32: `Photo.file_orientation` and `Op::SetContent.file_orientation`.
     /// v30: `DevelopSettings.infrared`.
     /// v29: `Filter.jpeg_only`.
     /// v28: `Meta.fuji_recipe`, `Meta.fuji_recipe_known` and `Meta.fuji_recipe_recheck`.
@@ -824,7 +886,7 @@ fn op_variants_are_versioned() {
     /// v20: `EmbeddedVignette.k` attenuation; v19: `Negative.measure_border`;
     /// v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
     /// Earlier fields include the lens lookup stamp (v16), denoiser choice (v15), rank (v14) and Lens Blur (v13).
-    const NEWEST_FIELDS: u32 = 30;
+    const NEWEST_FIELDS: u32 = 32;
     let newest = since(&Op::SetDngOrigin { id: PhotoId(1), origin: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }

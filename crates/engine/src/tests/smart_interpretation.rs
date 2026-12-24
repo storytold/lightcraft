@@ -54,6 +54,7 @@ impl Lib {
             content_hash: p.content_hash.clone(),
             preview_checked: p.preview_stamp(&flag),
             preview_only: flag,
+            file_orientation: p.file_orientation,
         };
         if undo {
             self.s.commit("Source interpretation", op).unwrap();
@@ -325,7 +326,8 @@ fn relink_ignores_wrong_destination_pixels_and_preserves_undo_files() {
                         file_size: 1,
                         content_hash: Some("changed".into()),
                         preview_only: Some("changed interpretation".into()),
-                        preview_checked: "".into()
+                        preview_checked: "".into(),
+                        file_orientation: None,
                     },
                     Op::RemovePhoto { id: PhotoId(u64::MAX) },
                 ]
@@ -723,6 +725,7 @@ fn orf_decoder_upgrades_keep_edits_and_require_explicit_rechecking_of_current_st
                 content_hash: p.content_hash.clone(),
                 preview_only: p.preview_only.clone(),
                 preview_checked: "0.5.0".into(),
+                file_orientation: p.file_orientation,
             })
             .unwrap();
         }

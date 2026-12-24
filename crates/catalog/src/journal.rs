@@ -104,6 +104,7 @@
 //! | 28 | Fujifilm film recipe kept on the photo | `Meta.fuji_recipe`, `Meta.fuji_recipe_known`, `Meta.fuji_recipe_recheck` |
 //! | 29 | JPEG-only smart albums and filter presets | `Filter.jpeg_only` |
 //! | 30 | an infrared camera look for an individual raw (#5533) | `DevelopSettings.infrared` |
+//! | 32 | a rotation made in Lightroom carries over on re-import | `Photo.file_orientation`, `Op::SetContent.file_orientation` |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -187,9 +188,11 @@ const FUJI_RECIPE_FORMAT_VERSION: u32 = 28;
 const JPEG_FILTER_FORMAT_VERSION: u32 = 29;
 /// The format that preserves each photo's infrared camera look.
 const INFRARED_FORMAT_VERSION: u32 = 30;
+/// The format that keeps each photo's file orientation. An older reader drops it, and an import reads the file's again.
+const FILE_ORIENTATION_FORMAT_VERSION: u32 = 32;
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 30;
+pub const VERSION: u32 = FILE_ORIENTATION_FORMAT_VERSION;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 ///
@@ -906,7 +909,7 @@ impl Journal {
     }
 
     /// Open a library with access to the previous globally selected denoiser. The resolver
-    /// runs only if an older catalog holds denoise settings that need that model's identity.
+    /// runs only if a catalog from before format v15 holds denoise settings that need that model's identity.
     /// The pins are written in the same snapshot as the format upgrade and add no history.
     pub fn open_with_legacy_denoise(
         mut store: Box<dyn Store>,

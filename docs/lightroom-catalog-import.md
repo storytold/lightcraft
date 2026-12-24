@@ -62,7 +62,15 @@ is also available through `library.importLightroom {"status":true}` during that 
 
 Original files are referenced in place. Ratings, picks/rejects, color labels, XMP metadata,
 hierarchical keywords, regular collections/collection sets, virtual copies and mapped develop
-settings are imported. An image's caption is taken from Lightroom's own IPTC table
+settings are imported. A Rotate Left / Right made in Lightroom carries over: the catalog keeps one
+orientation, the file's own turned by it, so the import compares it with the file's own orientation and gives the
+photo the difference as its own rotation, virtual copies from their master's file. Each photo keeps its file's
+orientation from when its file was read (an import or a folder browse, catalog format v32), so a browsed photo, a
+virtual copy made in Lightroom later and a re-import get the same turn without reading the file again. A photo the
+library already had with edits of its own keeps its rotation, and the catalog's crop and masks go into the frame it
+shows in. A photo whose file orientation isn't known (an offline original, a raw shown from its preview, a photo
+catalogued before v32) keeps the catalog's orientation as the file's.
+An image's caption is taken from Lightroom's own IPTC table
 (`AgLibraryIPTC`) when it has one there, since the XMP packet Lightroom caches for the image can
 lack it (issue #4043). A colour label keeps its colour when the catalog was made in a German, French, Spanish
 or Italian Lightroom, whose default label set names the colours in that language (`Rot`, `Rouge`, `Roja`,

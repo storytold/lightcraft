@@ -323,6 +323,10 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         }
     } else {
         ops.extend(convert::forget_fuji_recipe_op(ph));
+        // unread, the new file's orientation is unknown: the former file's isn't kept for it
+        if s.media.file_probe.is_some() {
+            ops.extend(convert::forget_orientation_op(id, ph));
+        }
     }
     // Only a verified match keeps the remembered lens miss for the original and its copies.
     // Pending database replacements still need a read at the new path.

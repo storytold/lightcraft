@@ -1608,6 +1608,7 @@ fn pending_discard_retains_the_proxy_an_unselected_photo_regains_on_undo() {
             content_hash: copy.content_hash,
             preview_only: Some("decoder changed".into()),
             preview_checked: String::new(),
+            file_orientation: copy.file_orientation,
         },
     )
     .unwrap();

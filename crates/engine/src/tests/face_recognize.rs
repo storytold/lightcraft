@@ -1218,7 +1218,18 @@ fn converting_to_dng_keeps_the_faces() {
                 let content_hash = None;
                 let (preview_only, preview_checked) = (ph.preview_only.clone(), ph.preview_checked.clone());
                 let (width, height, file_size) = (ph.width, ph.height, ph.file_size);
-                s.catalog.apply(Op::SetContent { id: p, width, height, file_size, content_hash, preview_only, preview_checked }).unwrap();
+                s.catalog
+                    .apply(Op::SetContent {
+                        id: p,
+                        width,
+                        height,
+                        file_size,
+                        content_hash,
+                        preview_only,
+                        preview_checked,
+                        file_orientation: ph.file_orientation,
+                    })
+                    .unwrap();
             }
             s.faces.index.insert(p.0, &rect, vec![1.0; 64]);
             s.faces.scanned.insert(p.0);
