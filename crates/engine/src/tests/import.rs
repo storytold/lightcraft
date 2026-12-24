@@ -1696,6 +1696,31 @@ fn saves_keep_what_a_never_read_sidecar_says() {
     }
 }
 
+/// Read Metadata from File counts as the read of a sidecar also when the photo's file itself was never read, and still
+/// does once that is: what the user clears then is cleared in the file.
+#[test]
+fn a_field_cleared_after_reading_the_sidecar_of_a_never_read_photo_is_cleared_in_the_file() {
+    for reloaded in [false, true] {
+        let (dir, mut s, imported) = never_read_photo(if reloaded { "read-reloaded" } else { "read-only" }, None);
+        let ids = json!({"ids": [imported.id.0]});
+        let file = dir.join("originals/Photos/test.ARW");
+        write_png_with_exposure(&file, 8, None);
+        let sidecar = file.with_extension("xmp");
+        let theirs = lightcraft_meta::Metadata { title: Some("Teton dawn".into()), caption: Some("First light".into()), ..Default::default() };
+        std::fs::write(&sidecar, lightcraft_meta::write_xmp(&theirs, None)).unwrap();
+        s.execute("photo.readMetadataFromFile", &ids).unwrap();
+        if reloaded {
+            s.execute("photo.reload", &ids).unwrap();
+        }
+        assert_eq!(s.catalog.photo(imported.id).unwrap().content_hash.is_some(), reloaded);
+        s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+        s.execute("photo.setMeta", &json!({"ids": [imported.id.0], "title": ""})).unwrap();
+        let now = lightcraft_meta::parse_xmp(&std::fs::read_to_string(&sidecar).unwrap()).unwrap().metadata;
+        assert_eq!((now.title.as_deref(), now.caption.as_deref()), (None, Some("First light")), "reloaded: {reloaded}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 /// An import that ran while the photo was located still folds its own steps into one: one Undo takes them all
 /// back and leaves the photo located. A photo edited before it was located keeps that order.
 #[test]
