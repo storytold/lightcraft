@@ -359,7 +359,8 @@ impl Catalog {
                 run.retain(|x| self.file_of(x.2).is_none_or(|path| !framed.contains(path)));
                 let Some(set) = self.first_set(&run) else { break };
                 framed.extend(set.iter().filter_map(|x| self.file_of(x.2)));
-                run.retain(|x| set.iter().all(|y| y.2 != x.2));
+                let taken: HashSet<PhotoId> = set.iter().map(|x| x.2).collect();
+                run.retain(|x| !taken.contains(&x.2));
                 sets.push(set.iter().map(|x| x.2).collect());
             }
         }
@@ -370,11 +371,12 @@ impl Catalog {
     /// one that makes a set is looked for: the first may be too far from the other frames.
     fn first_set<'a>(&self, run: &[Timed<'a>]) -> Option<Vec<Timed<'a>>> {
         let mut start = 0;
-        while start < run.len() {
+        // (a burst at one exposure has no set, however its copies are picked)
+        while let Some(rest) = run.get(start..).filter(|rest| spans_exposures(rest)) {
             let mut set: Vec<Timed<'a>> = Vec::new();
             let mut files = HashSet::new();
             let (mut twins, mut end) = (false, run.len());
-            for (i, x) in run.iter().enumerate().skip(start) {
+            for (i, x) in rest.iter().enumerate() {
                 let file = self.file_of(x.2);
                 if file.is_some_and(|f| !files.insert(f)) {
                     twins = true;
@@ -387,16 +389,21 @@ impl Catalog {
                 } else if set.last().is_none_or(|l| follows(l, x)) {
                     set.push(*x);
                 } else {
-                    end = i;
+                    end = start + i;
                     break;
                 }
             }
-            if is_bracket(&set) {
+            if twins {
                 // a photo rather than its copy, and the first copy rather than a later one, where they do as well
                 let of_set: Vec<Timed<'a>> = run.iter().copied().filter(|x| self.file_of(x.2).is_some_and(|f| files.contains(f))).collect();
                 let best: HashSet<PhotoId> = self.one_per_file(&of_set.iter().map(|x| x.2).collect::<Vec<_>>()).into_iter().collect();
                 let best: Vec<Timed<'a>> = of_set.into_iter().filter(|x| best.contains(&x.2)).collect();
-                return Some(if best.len() == set.len() && is_bracket(&best) { best } else { set });
+                if best.len() == set.len() && is_bracket(&best) {
+                    return Some(best);
+                }
+            }
+            if is_bracket(&set) {
+                return Some(set);
             }
             start = if twins { start + 1 } else { end };
         }
@@ -433,10 +440,15 @@ fn in_one_run(timed: &[Timed<'_>]) -> bool {
     timed.iter().zip(timed.iter().skip(1)).all(|(a, b)| follows(a, b))
 }
 
+/// Whether the exposures of `timed` are at least half a stop apart (so there are two at least).
+fn spans_exposures(timed: &[Timed<'_>]) -> bool {
+    let (lo, hi) = timed.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| (lo.min(x.4), hi.max(x.4)));
+    hi - lo >= 0.5
+}
+
 /// Whether `timed` is a bracket: one run at exposures at least half a stop apart.
 fn is_bracket(timed: &[Timed<'_>]) -> bool {
-    let (lo, hi) = timed.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| (lo.min(x.4), hi.max(x.4)));
-    timed.len() >= 2 && hi - lo >= 0.5 && in_one_run(timed)
+    spans_exposures(timed) && in_one_run(timed)
 }
 
 /// Photos in capture order as runs, each photo starting within about a second of the previous one's end.
@@ -770,6 +782,17 @@ mod tests {
         assert_eq!(c.bracket_sets(&[early, late, x, y]), vec![vec![late, x, y]]);
         let between = frame(&mut c, "B", "10:00:01", 640, None);
         assert_eq!(c.bracket_sets(&[early, between, late, x, y]), vec![vec![between, late, x, y]]);
+    }
+
+    /// Of two copies with different exposures written on them, the one that makes the bracket is taken, whichever is first.
+    #[test]
+    fn the_copy_whose_exposure_makes_the_bracket_is_taken() {
+        let mut c = Catalog::new();
+        let a = frame(&mut c, "A", "09:00:00", 640, None);
+        let (dark, bright) = (frame(&mut c, "A", "10:00:00", 200, Some(a)), frame(&mut c, "A", "10:00:00", 640, Some(a)));
+        let (x, y) = (frame(&mut c, "X", "10:00:00", 200, None), frame(&mut c, "Y", "10:00:00", 640, None));
+        assert_eq!(c.bracket_sets(&[dark, bright, x]), vec![vec![bright, x]], "the later one");
+        assert_eq!(c.bracket_sets(&[dark, bright, y]), vec![vec![dark, y]], "the first one");
     }
 
     #[test]
