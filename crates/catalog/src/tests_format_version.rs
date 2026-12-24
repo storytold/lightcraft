@@ -812,8 +812,10 @@ fn op_variants_are_versioned() {
             Op::SetDngOrigin { .. } => 27,
             Op::SetSidecarReadProfile { .. } => 23,
             Op::SetAlbumPhotoOrder { .. } => 26,
+            Op::SetCountryCode { .. } => 32,
         }
     }
+    /// v32: `Meta.country_code`.
     /// v31: `Photo.sensor_promoted` and the promotion stamp in `Op::SetContent.preview_checked`.
     /// v30: `DevelopSettings.infrared`.
     /// v29: `Filter.jpeg_only`.
@@ -825,7 +827,7 @@ fn op_variants_are_versioned() {
     /// v20: `EmbeddedVignette.k` attenuation; v19: `Negative.measure_border`;
     /// v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
     /// Earlier fields include the lens lookup stamp (v16), denoiser choice (v15), rank (v14) and Lens Blur (v13).
-    const NEWEST_FIELDS: u32 = 31;
+    const NEWEST_FIELDS: u32 = 32;
     let newest = since(&Op::SetDngOrigin { id: PhotoId(1), origin: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
@@ -1287,6 +1289,47 @@ fn film_fields_wait_for_the_format_22_snapshot() {
     assert!(!journal.needs_snapshot_for_filter(&rule("camera")));
     let plain = Op::SetMeta { id, meta: Box::new(catalog.photo(id).unwrap().meta.clone()) };
     journal.append(&[plain, Op::SetAlbumRules { id: AlbumId(1), rules: Box::new(rule("camera")) }]).unwrap();
+}
+
+/// A country code is held by the library alone, and a format-30 build drops it on replay: while the library is still in
+/// that format an edit that keeps one waits for the upgrade, and once it is journaled the snapshot refuses that build.
+#[test]
+fn country_codes_wait_for_the_format_32_snapshot() {
+    let (base, _, _) = legacy_parts();
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(30, &base, ""));
+    let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, catalog, _) = Journal::open(Box::new(blocked)).unwrap();
+    let mut photo = (**catalog.photos().next().unwrap()).clone();
+    let id = photo.id;
+    let plain = Op::SetMeta { id, meta: Box::new(photo.meta.clone()) };
+    photo.meta.country_code = "FR".into();
+    let coded = Op::SetMeta { id, meta: Box::new(photo.meta.clone()) };
+    assert!(journal.append(&[Op::Batch { ops: vec![coded.clone()] }]).is_err());
+    assert!(journal.append(&[Op::SetCountryCode { id, code: "FR".into() }]).is_err());
+    assert!(journal.append(&[Op::AddPhoto { photo: Box::new(photo) }]).is_err());
+    journal.append(&[plain]).unwrap();
+    drop(journal);
+
+    let (mut journal, _, report) = Journal::open(Box::new(files.clone())).unwrap();
+    assert_eq!(report.upgraded_from, Some(30));
+    assert!(snapshot_version(&files) > 30, "a format-30 build refuses the library");
+    journal.append(&[coded]).unwrap();
+    drop(journal);
+    let (mut journal, mut reopened, _) = Journal::open(Box::new(files.clone())).unwrap();
+    assert_eq!(reopened.photo(id).unwrap().meta.country_code, "FR");
+    // a change of the code alone has its own op, with an exact inverse, and replays
+    let mut meta = reopened.photo(id).unwrap().meta.clone();
+    meta.country_code = "DE".into();
+    let alone = Op::set_meta(reopened.photo(id).unwrap(), meta.clone());
+    assert_eq!(alone, Op::SetCountryCode { id, code: "DE".into() });
+    assert_eq!(reopened.apply(alone.clone()).unwrap(), Op::SetCountryCode { id, code: "FR".into() });
+    meta.city = "Berlin".into();
+    assert!(matches!(Op::set_meta(reopened.photo(id).unwrap(), meta), Op::SetMeta { .. }), "with other text it is a metadata change");
+    journal.append(&[alone]).unwrap();
+    drop(journal);
+    let (_, reopened, _) = Journal::open(Box::new(files)).unwrap();
+    assert_eq!(reopened.photo(id).unwrap().meta.country_code, "DE");
 }
 
 // ---- an upgrade keeps what it replaces
