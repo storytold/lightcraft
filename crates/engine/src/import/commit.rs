@@ -1389,7 +1389,7 @@ pub fn local_instant(civil: &str) -> Option<i64> {
 #[cfg(not(target_arch = "wasm32"))]
 fn instant_in(civil: &str, zone: &jiff::tz::TimeZone) -> Option<i64> {
     let when: jiff::civil::DateTime = civil.trim().parse().ok()?;
-    let ambiguous = zone.to_ambiguous_zoned(when);
+    let ambiguous = zone.to_ambiguous_zoned_datetime(when);
     match ambiguous.offset() {
         jiff::tz::AmbiguousOffset::Gap { .. } => None,
         _ => ambiguous.earlier().ok().map(|z| z.timestamp().as_second()),
@@ -1416,7 +1416,7 @@ mod clock_tests {
         // one on a year boundary, and one before the epoch
         for iso in ["2026-10-19T01:15:11Z", "2026-07-04T12:00:00Z", "2026-01-15T23:30:00Z", "2027-01-01T00:00:00Z", "1969-12-31T23:59:59Z"] {
             let secs = lightcraft_meta::DateTime::parse_iso(iso).expect("a test timestamp").unix_seconds();
-            let zoned = jiff::Timestamp::from_second(secs).expect("in range").to_zoned(zone.clone());
+            let zoned = jiff::Timestamp::from_second(secs).expect("in range").to_zoned_datetime(zone.clone());
             assert_eq!(local_civil(secs), zoned.strftime("%Y-%m-%dT%H:%M:%S").to_string(), "{iso}");
         }
     }

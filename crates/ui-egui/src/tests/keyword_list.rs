@@ -545,6 +545,27 @@ fn the_list_follows_its_keywords() {
     assert_eq!(h.app.ui.keyword_list_selected.as_deref(), Some("Portugal|Lisbon"));
 }
 
+/// Renamed from the sidebar's Keywords menu, a keyword takes the list's pick and open level with it,
+/// as it does when renamed in the list.
+#[test]
+fn the_list_follows_a_keyword_renamed_from_the_sidebar() {
+    let (mut h, _) = keywords_panel_at([1400.0, 2400.0]);
+    run(&mut h, "keyword.create", json!({"name": "Weddings", "parent": "Events"}));
+    ask(&mut h, "ui.clickWidget", json!({"id": "keywordRowToggle:Events"}));
+    // a moment later: the triangle's click and the row's aren't a double click
+    for _ in 0..40 {
+        h.step();
+    }
+    ask(&mut h, "ui.clickWidget", json!({"id": "keywordRow:Events|Weddings"}));
+    h.app.ui.dialog = Some(crate::state::Dialog::RenameKeyword { from: "Events".into(), to: "Occasions".into() });
+    h.settle(SETTLE);
+    ask(&mut h, "ui.dialog.confirm", json!({}));
+    assert!(!h.app.session.catalog.has_keyword("Events"), "renamed");
+    assert!(has(&h, "keywordRow:Occasions|Weddings"), "still open");
+    let picked = h.app.ui.keyword_list_selected.clone();
+    assert!(picked.as_deref().is_some_and(|k| h.app.session.catalog.has_keyword(k)), "still picked: {picked:?}");
+}
+
 /// Press at `from`, move in steps to `to` (each a frame), without releasing.
 fn press_and_move(h: &mut Headless, from: egui::Pos2, to: egui::Pos2) {
     let press = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };

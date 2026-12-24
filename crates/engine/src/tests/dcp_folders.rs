@@ -1006,3 +1006,21 @@ fn an_import_reads_its_photos_with_the_folder_profile_they_render_with() {
         }
     }
 }
+
+#[test]
+fn an_infrared_request_is_not_replaced_by_the_automatic_profile() {
+    let root = temp_dir("auto-infrared");
+    fill(&root);
+    let mut s = Session::new().with_fs();
+    s.media.dcp_folders = folders(&root);
+    let file = root.join("IMG_0003.dng");
+    std::fs::write(&file, crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+    let r = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let mut raw = (**s.catalog.photo(PhotoId(r["imported"][0].as_u64().unwrap())).unwrap()).clone();
+    raw.format = "NEF".into();
+    raw.meta.camera = "NIKON CORPORATION NIKON Z 8".into();
+    assert!(raw.fitted_look() && s.media.camera_profile_of(&raw).is_some(), "its camera's only profile");
+    std::sync::Arc::make_mut(&mut raw.develop).infrared = true;
+    assert!(s.media.camera_profile_of(&raw).is_none(), "any camera profile would turn the infrared look off");
+    assert!(s.media.auto_camera_profile(&raw).is_none());
+}
