@@ -71,6 +71,10 @@
   was imported with its darkest and brightest parts at full strength. Now they fade with the rest of the curve. Looks
   imported before keep the old curve; import them again to get the new one (issue #6645).
 
+### The Info panel's burst note is translated
+- After Assisted Culling, the note that a photo is the best of its burst, or in one, now shows in your language
+  where a translation exists. Before, it stayed in English in every language.
+
 ### A Location changed in another app is read from the sidecar
 - **Read Metadata from File**, import and folder synchronisation now take a photo's **Location** from the sidecar's
   standard property (`Iptc4xmpCore:Location`). Before, when another app had changed it, LightCraft kept the value it
