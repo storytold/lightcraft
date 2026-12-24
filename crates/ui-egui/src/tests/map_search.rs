@@ -151,6 +151,43 @@ fn tab_out_of_the_field_keeps_the_list() {
     assert!(widget(&h, "map:search:hit:0").is_some(), "the result is there to reach");
 }
 
+/// Given a search that waits for the places file, Then the text there is now is looked up again, unless the list was
+/// closed; and results of the other place names are replaced when the source changes.
+#[test]
+fn a_search_is_repeated_when_the_places_are_ready_and_when_their_source_changes() {
+    let mut h = demo();
+    let labels = |h: &Headless| h.app.ui.map.search_hits.iter().map(|x| x.label.clone()).collect::<Vec<_>>();
+    // (typed coordinates answer without a places file)
+    h.app.ui.map.search = "1, 1".into();
+    h.app.ui.map.search_loading = true;
+    frames(&mut h, 2);
+    assert!(!h.app.ui.map.search_loading && labels(&h).len() == 1, "asked again");
+    let fresh = labels(&h);
+    h.app.ui.map.search_hits[0].label = "from the old names".into();
+    frames(&mut h, 2);
+    assert_ne!(labels(&h), fresh, "kept while the source is the same");
+    h.app.run("map.placeSource", json!({"all": true})).unwrap();
+    frames(&mut h, 2);
+    assert_eq!(labels(&h), fresh, "looked up in the new source");
+    // Return pressed while the places load goes to the first one, once
+    (h.app.ui.map.search_loading, h.app.ui.map.search_go) = (true, true);
+    frames(&mut h, 2);
+    assert_eq!(h.app.ui.map.search_pin.as_ref().map(|p| p.label.clone()), fresh.first().cloned());
+    assert!(!h.app.ui.map.search_go);
+    // Esc gives the search up
+    click(&mut h, "map:search");
+    (h.app.ui.map.search_loading, h.app.ui.map.search_go) = (true, true);
+    h.app.synthetic.push(egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    frames(&mut h, 3);
+    assert!(!h.app.ui.map.search_loading && labels(&h).is_empty() && h.app.ui.map.search_pin.is_none());
+}
+
 /// Pin a place the way picking it from the list does, so the box under the field is there.
 fn pin(h: &mut Headless, place: FoundPlace) {
     let hit = Hit { label: place.name.clone(), lat: place.lat, lon: place.lon, kind: Kind::Place, zoom: 15.0, place: Some(place) };

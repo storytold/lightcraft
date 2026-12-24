@@ -44,6 +44,23 @@ fn stamp_of(file: &Path) -> Option<FileStamp> {
     std::fs::metadata(file).ok().map(|m| (file.to_path_buf(), m.len(), m.modified().ok()))
 }
 
+/// A places file read, with the towns it holds as a gazetteer; or why it can't be.
+type PoiRead = std::result::Result<(Arc<PoiIndex>, Arc<GeoNames>), String>;
+
+/// A worker reading a places file, and the file it reads.
+type PoiJob = (FileStamp, std::thread::JoinHandle<PoiRead>);
+
+fn read_poi(file: &Path) -> PoiRead {
+    let g = PoiIndex::load(file).map_err(|e| e.to_string())?;
+    let towns = towns_of(&g);
+    Ok((Arc::new(g), Arc::new(towns)))
+}
+
+/// The places file in `dir` as it is now; `None` when there is none.
+fn places_file(dir: &Path) -> Option<FileStamp> {
+    stamp_of(&dir.join(POI_FILE))
+}
+
 /// What to do about a places file that can't answer (`why`).
 fn places_unusable(why: &str) -> String {
     format!(
@@ -53,16 +70,16 @@ fn places_unusable(why: &str) -> String {
 
 /// All places is chosen but its file is missing or damaged: the reason, kept for Settings ([`place_source`]) while the
 /// file is the one seen here. The choice itself stays the user's: a lookup changes no setting.
-fn places_problem(s: &mut Session, dir: &Path) -> Option<String> {
+fn places_problem(s: &mut Session, file: Option<FileStamp>) -> Option<String> {
     if !s.place_names.all {
         return None;
     }
-    let why = match s.place_names.load_poi(dir) {
+    let why = match s.place_names.load_poi(file.clone()) {
         Ok(Some(_)) => None,
         Ok(None) => Some(places_unusable("The places file (places.lcpoi) isn't in the place names folder")),
         Err(e) => Some(places_unusable(&format!("The places file isn't usable ({e})"))),
     };
-    s.place_names.problem = why.clone().map(|w| (stamp_of(&dir.join(POI_FILE)), w));
+    s.place_names.problem = why.clone().map(|w| (file, w));
     why
 }
 
@@ -140,6 +157,10 @@ pub struct PlaceNames {
     cache: Option<(PathBuf, u64, Option<SystemTime>, Arc<GeoNames>)>,
     /// The same for the places extract ([`POI_FILE`]), with the towns it holds as a gazetteer.
     poi: Option<(PathBuf, u64, Option<SystemTime>, Arc<PoiIndex>, Arc<GeoNames>)>,
+    /// The worker reading a places file, and the file it reads ([`PlaceNames::poi_loading`]).
+    poi_job: Option<PoiJob>,
+    /// The places file last found unusable, and why: not read again until it changes or the source is chosen again.
+    poi_failed: Option<(FileStamp, String)>,
     /// Settings ▸ Map ▸ Place names: search and Fill Location use the places file (all places) instead of the
     /// town list. The app keeps it with its settings; `map.placeSource` sets it.
     pub all: bool,
@@ -218,7 +239,7 @@ fn start_fill(s: &mut Session, p: &Value) -> Result<Value> {
         })
         .collect();
     let dir = dataset_dir(p).ok_or_else(|| bad(C, "no settings folder: give `dataset`"))?;
-    places_problem(s, &dir);
+    places_problem(s, places_file(&dir));
     let names = s.place_names.fill_names(&dir).map_err(|e| bad(C, e))?;
     let sources = names.sources();
     let total = todo.len();
@@ -433,23 +454,68 @@ impl PlaceNames {
         sh.running || sh.last.is_some()
     }
 
-    /// The places extract in `dir` ([`POI_FILE`]), read once and again when its size or time changes; `None` when
-    /// there is none (the town list then answers searches).
-    fn load_poi(&mut self, dir: &Path) -> std::result::Result<Option<Arc<PoiIndex>>, lightcraft_geocode::poi::PoiError> {
-        let file = dir.join(POI_FILE);
-        let Ok(meta) = std::fs::metadata(&file) else { return self.load_sample() };
-        let (len, mtime) = (meta.len(), meta.modified().ok());
-        if let Some((f, l, t, g, _)) = &self.poi
-            && *f == file
-            && *l == len
-            && *t == mtime
-        {
-            return Ok(Some(g.clone()));
+    /// The places extract `file` ([`places_file`]), read once and again when its size or time changes; the built-in
+    /// sample when there is none. Waits for the worker that is reading it ([`PlaceNames::poi_loading`]), if one is.
+    fn load_poi(&mut self, file: Option<FileStamp>) -> std::result::Result<Option<Arc<PoiIndex>>, String> {
+        let Some(stamp) = file else { return self.load_sample().map_err(|e| e.to_string()) };
+        if !self.poi_known(&stamp) {
+            match self.poi_job.take_if(|(of, _)| *of == stamp) {
+                Some(job) => self.keep_job(job),
+                None => self.keep_poi(stamp.clone(), read_poi(&stamp.0)),
+            }
         }
-        let g = Arc::new(PoiIndex::load(&file)?);
-        let towns = Arc::new(towns_of(&g));
-        self.poi = Some((file, len, mtime, g.clone(), towns));
-        Ok(Some(g))
+        match &self.poi_failed {
+            Some((seen, why)) if *seen == stamp => Err(why.clone()),
+            _ => Ok(self.poi.as_ref().map(|p| p.3.clone())),
+        }
+    }
+
+    /// Whether `file` was read already, or found unusable.
+    fn poi_known(&self, file: &FileStamp) -> bool {
+        self.poi.as_ref().is_some_and(|p| (&p.0, &p.1, &p.2) == (&file.0, &file.1, &file.2))
+            || self.poi_failed.as_ref().is_some_and(|(seen, _)| seen == file)
+    }
+
+    fn keep_poi(&mut self, file: FileStamp, read: PoiRead) {
+        match read {
+            Ok((g, towns)) => self.poi = Some((file.0, file.1, file.2, g, towns)),
+            Err(why) => self.poi_failed = Some((file, why)),
+        }
+    }
+
+    /// Keep what a worker read, waiting for it to end.
+    fn keep_job(&mut self, (file, job): PoiJob) {
+        self.keep_poi(file, job.join().unwrap_or_else(|_| Err("reading it stopped unexpectedly".into())));
+    }
+
+    /// Whether the places file is still being read: starts a worker on it unless it was read already, or is known to
+    /// be unusable. One worker at a time: a file replaced meanwhile, or another folder's, is read after it.
+    fn poi_loading(&mut self, file: Option<&FileStamp>, activity: &crate::activity::Activity) -> bool {
+        // (asked before a finished worker's file replaces the one kept, which its own caller may not have seen yet)
+        let Some(stamp) = file.filter(|f| !self.poi_known(f)) else { return false };
+        if let Some(job) = self.poi_job.take_if(|(_, job)| job.is_finished()) {
+            self.keep_job(job);
+            if self.poi_known(stamp) {
+                return false;
+            }
+        }
+        if self.poi_job.is_some() {
+            return true;
+        }
+        let task = activity.start("geocode", "Loading places", Cancel::No);
+        let path = stamp.0.clone();
+        let job = std::thread::Builder::new().name("places-load".into()).spawn(move || {
+            let _task = task;
+            read_poi(&path)
+        });
+        // (no worker to be had: the caller reads it itself)
+        self.poi_job = job.ok().map(|job| (stamp.clone(), job));
+        self.poi_job.is_some()
+    }
+
+    /// How the last places-file build ([`build`]) stands.
+    pub fn build_state(&self) -> BuildState {
+        self.builder.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// The built-in sample (Canada) when the user has built no places file; `None` where there is none.
@@ -469,8 +535,8 @@ impl PlaceNames {
     }
 
     /// The towns of the places file as a gazetteer (what Fill Location looks the nearest one up in).
-    fn load_poi_towns(&mut self, dir: &Path) -> std::result::Result<Option<Arc<GeoNames>>, lightcraft_geocode::poi::PoiError> {
-        Ok(self.load_poi(dir)?.and_then(|_| self.poi.as_ref().map(|p| p.4.clone())))
+    fn load_poi_towns(&mut self, dir: &Path) -> std::result::Result<Option<Arc<GeoNames>>, String> {
+        Ok(self.load_poi(places_file(dir))?.and_then(|_| self.poi.as_ref().map(|p| p.4.clone())))
     }
 
     /// The towns Fill Location looks the nearest one up in: the town list and, when All places is chosen and the user
@@ -582,7 +648,7 @@ fn reverse(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "none of these photos has a GPS position"));
     }
     let dir = dataset_dir(p).ok_or_else(|| bad(C, "no settings folder: give `dataset`"))?;
-    places_problem(s, &dir);
+    places_problem(s, places_file(&dir));
     let names = s.place_names.fill_names(&dir).map_err(|e| bad(C, e))?;
     // a large selection shows in the activity stack and can be stopped
     let task = (todo.len() > 1).then(|| s.activity.start("geocode", "Looking up places", Cancel::Yes));
@@ -647,6 +713,7 @@ fn place_source(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(v) = p.get("all").filter(|v| !v.is_null()) {
         s.place_names.all = v.as_bool().ok_or_else(|| bad("map.placeSource", "`all` is true or false"))?;
         s.place_names.problem = None;
+        s.place_names.poi_failed = None;
     }
     Ok(place_source_status(s, p))
 }
@@ -679,10 +746,16 @@ fn search(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!({"coordinates": {"lat": lat, "lon": lon}, "places": []}));
     }
     let dir = dataset_dir(p).ok_or_else(|| bad(C, "no settings folder: give `dataset`"))?;
+    // a large places file takes a while to read: a caller that can't wait asks again (the file is looked at once: one
+    // replaced from here on is the next search's)
+    let file = places_file(&dir);
+    if !bool_or(p, "wait", true) && s.place_names.all && s.place_names.poi_loading(file.as_ref(), &s.activity) {
+        return Ok(json!({"places": [], "loading": true, "attribution": GEONAMES_ATTRIBUTION}));
+    }
     // All places: the places file (sights too); else the town list
-    let notice = places_problem(s, &dir);
+    let notice = places_problem(s, file.clone());
     if s.place_names.all && notice.is_none() {
-        let poi = s.place_names.load_poi(&dir).map_err(|e| bad(C, e.to_string()))?.ok_or_else(|| bad(C, ALL_MISSING))?;
+        let poi = s.place_names.load_poi(file).map_err(|e| bad(C, e))?.ok_or_else(|| bad(C, ALL_MISSING))?;
         let mut places: Vec<Value> = poi.search(query, limit).iter().map(poi_json).collect();
         // the places file may not cover the place (the built-in sample is Canada only): the downloaded towns of
         // 15 000+ fill the list, so any town can still be found and applied
@@ -1206,7 +1279,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Search the Map",
             [],
             None,
-            "{query: place name or coordinates (\"48.85, 2.29\", \"48°51'N 2°17'E\"), limit?: 1…50 (default 10), dataset?: folder} → {coordinates: {lat, lon}, places: []} for coordinates, else {places: [{name, label, location, city, state, country, iso, lat, lon, kind: town|peak|museum|beach|sight|area, area, population?}], attribution} — places whose name starts with the query (ignoring case; the ASCII spelling also matches), then those with a later word starting with it, the most populous (or best known) first, from the offline GeoNames place names (download them first; towns of 15 000 people or more), or, with map.placeSource {all: true}, from the places file `places.lcpoi` next to them (towns, peaks, museums, beaches and other sights of the world); nothing is sent anywhere. Centre the map on one with map.setView",
+            "{query: place name or coordinates (\"48.85, 2.29\", \"48°51'N 2°17'E\"), limit?: 1…50 (default 10), dataset?: folder, wait?: bool (default true; false: while the places file is still being read, answer {places: [], loading: true} at once, and ask again)} → {coordinates: {lat, lon}, places: []} for coordinates, else {places: [{name, label, location, city, state, country, iso, lat, lon, kind: town|peak|museum|beach|sight|area, area, population?}], loading?, attribution} — places whose name starts with the query (ignoring case; the ASCII spelling also matches), then those with a later word starting with it, the most populous (or best known) first, from the offline GeoNames place names (download them first; towns of 15 000 people or more), or, with map.placeSource {all: true}, from the places file `places.lcpoi` next to them (towns, peaks, museums, beaches and other sights of the world); nothing is sent anywhere. Centre the map on one with map.setView",
             always,
             search
         ),
@@ -2062,6 +2135,65 @@ mod tests {
         s.execute("map.placeSource", &json!({"all": false, "dataset": ds})).unwrap();
         let r = s.execute("metadata.reverseGeocode", &json!({"ids": [id.0], "dataset": ds})).unwrap();
         assert_eq!((r["changed"].as_u64(), r["photos"][0]["source"].as_str()), (Some(1), Some("towns")), "{r}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The places file is read on a worker for a caller that doesn't wait. A file replaced meanwhile, and a change to
+    /// Towns, never get the old file's answer; a caller that waits gets the full one.
+    #[test]
+    fn map_search_without_waiting_reads_the_places_file_on_a_worker_and_drops_a_stale_one() {
+        use lightcraft_geocode::poi::{PoiIn, build};
+        let dir = dataset("poi-worker");
+        let write = |names: &[&str]| {
+            let places: Vec<PoiIn> = names
+                .iter()
+                .map(|n| PoiIn { name: (*n).into(), city: "Paris".into(), iso: "FR".into(), lat: 48.86, lon: 2.34, kind: 2, ..Default::default() })
+                .collect();
+            std::fs::write(dir.join(POI_FILE), build(&places).unwrap()).unwrap();
+        };
+        let ask = |s: &mut Session, wait: bool| s.execute("map.search", &json!({"query": "louvre", "dataset": dir, "wait": wait})).unwrap();
+        let settled = |s: &mut Session| {
+            for _ in 0..1000 {
+                let r = ask(s, false);
+                if r["loading"] != true {
+                    return r;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("still loading");
+        };
+        let names = |r: &Value| r["places"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        write(&["Louvre One"]);
+        let mut s = Session::new();
+        s.place_names.all = true;
+        assert_eq!(ask(&mut s, false)["loading"], true, "the first search doesn't wait for the file");
+        // built again before the first was used
+        write(&["Louvre Two", "Louvre Three"]);
+        assert_eq!(ask(&mut s, false)["loading"], true, "the new file is read afresh");
+        assert_eq!(names(&settled(&mut s)).len(), 2, "the new file's places");
+        write(&["Louvre Number Four"]);
+        assert_eq!(ask(&mut s, false)["loading"], true);
+        s.place_names.all = false;
+        let r = ask(&mut s, false);
+        assert!(r["loading"].is_null() && names(&r).is_empty(), "Towns answers at once: {r}");
+        s.place_names.all = true;
+        assert_eq!(names(&ask(&mut s, true)), ["Louvre Number Four"], "a caller that waits");
+        // two folders asked in turn, each time after the worker ended, both get their answer
+        let other = dataset("poi-worker-other");
+        std::fs::copy(dir.join(POI_FILE), other.join(POI_FILE)).unwrap();
+        write(&["Louvre Again"]);
+        let loading = [&dir, &other, &dir, &other].map(|folder| {
+            let r = s.execute("map.search", &json!({"query": "louvre", "dataset": folder, "wait": false})).unwrap();
+            while s.place_names.poi_job.as_ref().is_some_and(|(_, job)| !job.is_finished()) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            r["loading"] == true
+        });
+        assert_eq!(loading, [true, true, false, false]);
+        let _ = std::fs::remove_dir_all(&other);
+        // a damaged file ends the loading too, with the reason
+        std::fs::write(dir.join(POI_FILE), b"junk").unwrap();
+        assert!(settled(&mut s)["notice"].is_string());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

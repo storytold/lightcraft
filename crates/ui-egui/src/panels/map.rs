@@ -357,6 +357,7 @@ pub fn state(app: &LightcraftApp) -> Value {
             "query": app.ui.map.search,
             "hits": app.ui.map.search_hits.iter().map(|h| json!({"label": h.label, "lat": h.lat, "lon": h.lon})).collect::<Vec<_>>(),
             "error": app.ui.map.search_error,
+            "loading": app.ui.map.search_loading,
             "pin": app.ui.map.search_pin.as_ref().map(|h| json!({
                 "label": h.label, "lat": h.lat, "lon": h.lon, "place": h.place,
                 "x": d.search_pin.map(|p| p.x), "y": d.search_pin.map(|p| p.y),
@@ -403,13 +404,14 @@ pub fn command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Va
             let Some(query) = p.get("query").and_then(Value::as_str).map(str::to_string) else {
                 return Some(Err("map.find: `query` is the text to look for (\"\" removes the search pin)".into()));
             };
-            match search::hits(app, &query) {
+            match search::hits(app, &query, true).map(Option::unwrap_or_default) {
                 Err(e) => Err(e),
                 Ok(hits) if query.trim().is_empty() => {
                     app.ui.map.search_pin = None;
                     app.ui.map.search_hits = hits;
                     app.ui.map.search.clear();
                     app.ui.map.search_error = None;
+                    app.ui.map.search_loading = false;
                     Ok(state(app))
                 }
                 Ok(hits) => match hits.into_iter().next() {

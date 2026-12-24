@@ -8,6 +8,8 @@ use egui::{Painter, Pos2, Rect, Stroke, pos2, vec2};
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use lightcraft_engine::cmd::geocode::BuildState;
+
 use crate::LightcraftApp;
 use crate::state::MapUi;
 use crate::text_field::{Ending, TextField};
@@ -78,12 +80,26 @@ fn zoom_for(kind: &str) -> f64 {
     }
 }
 
-/// What `query` finds: one hit for coordinates, else the places (best first). Blank: nothing.
-pub fn hits(app: &mut LightcraftApp, query: &str) -> Result<Vec<Hit>, String> {
+/// List what the field's text finds, or that the places file is still being read ([`field`] then asks again).
+fn list_hits(app: &mut LightcraftApp, m: &mut MapUi) {
+    let found = hits(app, &m.search, false);
+    m.search_loading = matches!(found, Ok(None));
+    (m.search_hits, m.search_error) = match found {
+        Ok(h) => (h.unwrap_or_default(), None),
+        Err(e) => (Vec::new(), Some(e)),
+    };
+}
+
+/// What `query` finds: one hit for coordinates, else the places (best first). Blank: nothing. `None`: the places file is
+/// still being read, and `wait` is false.
+pub fn hits(app: &mut LightcraftApp, query: &str, wait: bool) -> Result<Option<Vec<Hit>>, String> {
     if query.trim().is_empty() {
-        return Ok(Vec::new());
+        return Ok(Some(Vec::new()));
     }
-    let r = app.session.execute("map.search", &json!({"query": query, "limit": LIMIT})).map_err(|e| e.to_string())?;
+    let r = app.session.execute("map.search", &json!({"query": query, "limit": LIMIT, "wait": wait})).map_err(|e| e.to_string())?;
+    if r["loading"] == true {
+        return Ok(None);
+    }
     let num = |v: &Value, k: &str| v[k].as_f64().filter(|x| x.is_finite());
     if let Some(c) = r.get("coordinates")
         && let (Some(lat), Some(lon)) = (num(c, "lat"), num(c, "lon"))
@@ -102,7 +118,7 @@ pub fn hits(app: &mut LightcraftApp, query: &str) -> Result<Vec<Hit>, String> {
             area: false,
             clear_place: true,
         };
-        return Ok(vec![Hit { label, lat, lon, kind: Kind::Coordinates, zoom: 15.0, place: Some(place) }]);
+        return Ok(Some(vec![Hit { label, lat, lon, kind: Kind::Coordinates, zoom: 15.0, place: Some(place) }]));
     }
     let found: Vec<Hit> = r["places"]
         .as_array()
@@ -135,7 +151,7 @@ pub fn hits(app: &mut LightcraftApp, query: &str) -> Result<Vec<Hit>, String> {
     if found.is_empty() {
         return Err(crate::i18n::tr("No place or coordinates match this.").to_string());
     }
-    Ok(found)
+    Ok(Some(found))
 }
 
 /// Centre the map on `hit` and pin it (`map.find`).
@@ -146,6 +162,7 @@ pub fn go_to(m: &mut MapUi, hit: Hit, max_zoom: f64) {
     m.fitted = true;
     m.search_hits.clear();
     m.search_error = None;
+    m.search_loading = false;
     m.search_pin = Some(hit);
 }
 
@@ -167,9 +184,9 @@ fn shown(canvas: Rect, at: Pos2, m: &MapUi) -> usize {
     m.search_hits.len().min(fit(canvas, at, m))
 }
 
-/// The list is open: places or a reason to show.
+/// The list is open: places, a reason or the loading note to show.
 fn open(m: &MapUi) -> bool {
-    !m.search_hits.is_empty() || m.search_error.is_some()
+    !m.search_hits.is_empty() || m.search_error.is_some() || m.search_loading
 }
 
 /// The list under the field: the places found that fit, or the reason (with the download button, three rows).
@@ -177,6 +194,7 @@ fn list_rect(canvas: Rect, at: Pos2, m: &MapUi) -> Rect {
     let rows = match &m.search_error {
         Some(e) if needs_names(e) => 3,
         Some(_) => 1,
+        None if m.search_loading => 1,
         None => shown(canvas, at, m),
     };
     Rect::from_min_size(pos2(at.x, at.y + 30.0), vec2(WIDTH, ROW_H * rows as f32 + 4.0))
@@ -228,11 +246,16 @@ pub fn field(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect, m: &mut M
     let downloading_key = crate::text_field::id("map:search").with("downloading");
     let downloaded = ui.data(|d| d.get_temp::<bool>(downloading_key)).unwrap_or(false) && !downloading;
     ui.data_mut(|d| d.insert_temp(downloading_key, downloading));
-    if m.search != before || (downloaded && m.search_error.as_deref().is_some_and(needs_names)) {
-        (m.search_hits, m.search_error) = match hits(app, &m.search) {
-            Ok(h) => (h, None),
-            Err(e) => (Vec::new(), Some(e)),
-        };
+    // another source chosen, or a places file just built: what is listed is the old names'
+    let source = (app.session.place_names.all, app.session.place_names.build_state());
+    let source_key = crate::text_field::id("map:search").with("source");
+    let was = ui.data(|d| d.get_temp::<(bool, BuildState)>(source_key)).unwrap_or_else(|| source.clone());
+    let outdated = open(m) && (was.0 != source.0 || (was.1 != source.1 && matches!(source.1, BuildState::Done { .. })));
+    ui.data_mut(|d| d.insert_temp(source_key, source));
+    // (Return was for the text there was)
+    m.search_go &= m.search == before;
+    if m.search != before || m.search_loading || outdated || (downloaded && m.search_error.as_deref().is_some_and(needs_names)) {
+        list_hits(app, m);
     }
     let list = list_rect(canvas, at, m);
     let mut picked = None;
@@ -253,18 +276,17 @@ pub fn field(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect, m: &mut M
     }
     match ending {
         // nothing listed (the text was picked before and kept, or the place names came since): look it up again
-        Some(Ending::Return) if m.search_hits.is_empty() => match hits(app, &m.search) {
-            Ok(h) => {
-                m.search_error = None;
-                picked = h.into_iter().next();
-            }
-            Err(e) => m.search_error = Some(e),
-        },
+        Some(Ending::Return) if m.search_hits.is_empty() => {
+            list_hits(app, m);
+            picked = m.search_hits.first().cloned();
+            m.search_go = m.search_loading;
+        }
         Some(Ending::Return) => picked = m.search_hits.first().cloned(),
         Some(Ending::Escape) => {
             m.search.clear();
             m.search_hits.clear();
             m.search_error = None;
+            m.search_loading = false;
             m.search_pin = None;
         }
         // a click elsewhere closes the list; Tab keeps it, so keyboard focus can reach its results (the
@@ -272,6 +294,7 @@ pub fn field(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect, m: &mut M
         Some(Ending::Away) if !(r.left_by_tab || ui.input(|i| i.pointer.interact_pos().is_some_and(|p| list.contains(p)))) => {
             m.search_hits.clear();
             m.search_error = None;
+            m.search_loading = false;
         }
         _ => {}
     }
@@ -281,6 +304,11 @@ pub fn field(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect, m: &mut M
     if ui.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !list.contains(p) && !field_rect.contains(p))) {
         m.search_hits.clear();
         m.search_error = None;
+        m.search_loading = false;
+    }
+    // (after what closes the list: that gives the Return up too)
+    if !m.search_loading && std::mem::take(&mut m.search_go) {
+        picked = m.search_hits.first().cloned();
     }
     if picked.is_none() && open(m) {
         ui.painter().rect_filled(list, 4.0, t.chrome);
@@ -293,6 +321,11 @@ pub fn field(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect, m: &mut M
         list_ui.spacing_mut().item_spacing.y = 0.0;
         if let Some(e) = &m.search_error {
             not_found(app, &mut list_ui, e);
+        }
+        if m.search_loading {
+            let says = list_ui.label(egui::RichText::new(crate::i18n::tr("Loading places…")).small());
+            crate::widgets::announce_live(&says);
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
         }
         for (i, h) in m.search_hits.iter().take(shown(canvas, at, m)).enumerate() {
             let b = list_ui.add(egui::Button::new(&h.label).frame(false).truncate().min_size(vec2(0.0, ROW_H)));

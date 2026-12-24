@@ -67,6 +67,12 @@ pub struct MapUi {
     pub search_hits: Vec<crate::panels::map::search::Hit>,
     #[serde(skip)]
     pub search_error: Option<String>,
+    /// The places file is still being read: the search is repeated until it answers. Not saved.
+    #[serde(skip)]
+    pub search_loading: bool,
+    /// Return was pressed meanwhile: the map goes to the first place once it is found. Not saved.
+    #[serde(skip)]
+    pub search_go: bool,
     /// The place the last search went to, drawn as the search pin until Esc or the next search. Not saved.
     #[serde(skip)]
     pub search_pin: Option<crate::panels::map::search::Hit>,
@@ -170,6 +176,8 @@ impl MapUi {
             search,
             search_hits,
             search_error,
+            search_loading,
+            search_go,
             search_pin,
             search_card_h,
             applied_area,
@@ -202,6 +210,8 @@ impl MapUi {
             search,
             search_hits,
             search_error,
+            search_loading,
+            search_go,
             search_pin,
             search_card_h,
             applied_area,
@@ -284,6 +294,8 @@ impl Default for MapUi {
             search: String::new(),
             search_hits: Vec::new(),
             search_error: None,
+            search_loading: false,
+            search_go: false,
             search_pin: None,
             search_card_h: 0.0,
             applied_area: None,
