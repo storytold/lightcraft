@@ -24,7 +24,8 @@
 //! A log that can't be written loses the entry, not the run: [`record`] warns and the test goes
 //! on. A run that relies on the log being complete sets [`SKIP_LOG_REQUIRED_ENV`]`=1` as well
 //! (`cargo xtask ci`'s `gpu-software` step, which fails on any GPU skip it didn't expect): then
-//! a skip that can't be logged (the variable unset, the file missing or unwritable) fails its test.
+//! a skip that can't be logged (the variable unset, the file missing or unwritable) fails its test:
+//! [`record`] returns the error and [`skip!`] asserts on it in the test that skipped.
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
@@ -88,39 +89,45 @@ impl Need {
 
 /// Record that this test (or part of it) can't run here: `skip!(Gpu, "no GPU adapter ({why})")`.
 /// The first argument names a [`Need`] variant; the rest is a `format!` message. Doesn't return
-/// from the test: follow it with `return` (or `continue`) as the test needs.
+/// from the test: follow it with `return` (or `continue`) as the test needs. Its value is `()`, so
+/// `return skip!(..)` works too. Fails the test, through an `assert!` in it, only when [`record`]
+/// can't log a skip that [`SKIP_LOG_REQUIRED_ENV`] says must be logged.
 #[macro_export]
 macro_rules! skip {
-    ($need:ident, $($arg:tt)+) => {
-        $crate::record($crate::Need::$need, &::std::format!($($arg)+), ::std::file!(), ::std::line!())
-    };
+    ($need:ident, $($arg:tt)+) => {{
+        let logged = $crate::record($crate::Need::$need, &::std::format!($($arg)+), ::std::file!(), ::std::line!());
+        ::std::assert!(logged.is_ok(), "{}", logged.err().unwrap_or_default());
+    }};
 }
 
-/// What [`skip!`] calls: print the note and append it to the skip log, if one is set. Never fails
-/// the test, unless [`SKIP_LOG_REQUIRED_ENV`] asks for a complete log and it can't be written.
-pub fn record(need: Need, reason: &str, file: &str, line: u32) {
+/// What [`skip!`] calls: print the note and append it to the skip log, if one is set. A log that
+/// can't be written is a warning and `Ok`, unless [`SKIP_LOG_REQUIRED_ENV`] asks for a complete log:
+/// then the error, for the test to fail on.
+pub fn record(need: Need, reason: &str, file: &str, line: u32) -> Result<(), String> {
     eprintln!("skipped ({}): {reason}", need.as_str());
     let log = std::env::var_os(SKIP_LOG_ENV).filter(|p| !p.is_empty());
     let required = std::env::var_os(SKIP_LOG_REQUIRED_ENV).is_some_and(|v| v == "1");
     let thread = std::thread::current();
     let binary = std::env::current_exe().ok().and_then(|p| p.file_stem().map(|s| binary_name(&s.to_string_lossy()).to_owned()));
     let entry = entry(need, reason, thread.name().unwrap_or(""), binary.as_deref().unwrap_or(""), file, line);
-    log_entry(log.as_deref().map(Path::new), required, &entry);
+    log_entry(log.as_deref().map(Path::new), required, &entry)
 }
 
-/// Append `entry` to `log`; when it can't be (or there is no log), warn, or with `required` fail
-/// the test, whose skip would otherwise go unseen by a run that checks the log.
-#[allow(clippy::panic, reason = "test code: in strict mode a skip that can't be logged must fail the skipping test")]
-fn log_entry(log: Option<&Path>, required: bool, entry: &str) {
+/// Append `entry` to `log`. When it can't be (or there is no log): a warning and `Ok`, or with
+/// `required` the error, since a run that checks the log would otherwise not see this skip.
+fn log_entry(log: Option<&Path>, required: bool, entry: &str) -> Result<(), String> {
     let written = match log {
         Some(log) => append(log, entry, !required),
         None if required => Err(format!("{SKIP_LOG_REQUIRED_ENV}=1 but {SKIP_LOG_ENV} is not set")),
         None => Ok(()),
     };
     match written {
-        Err(e) if required => panic!("{e} ({SKIP_LOG_REQUIRED_ENV}=1: this skip must be logged)"),
-        Err(e) => eprintln!("{e}"),
-        Ok(()) => {}
+        Err(e) if required => Err(format!("{e} ({SKIP_LOG_REQUIRED_ENV}=1: this skip must be logged)")),
+        Err(e) => {
+            eprintln!("{e}");
+            Ok(())
+        }
+        Ok(()) => Ok(()),
     }
 }
 
@@ -228,20 +235,20 @@ mod tests {
     #[test]
     fn a_missing_log_directory_does_not_fail_the_test() {
         assert!(append(Path::new("/nonexistent-lightcraft-dir/skips.jsonl"), "{}\n", true).is_err());
-        log_entry(Some(Path::new("/nonexistent-lightcraft-dir/skips.jsonl")), false, "{}\n");
-        log_entry(None, false, "{}\n");
+        assert_eq!(log_entry(Some(Path::new("/nonexistent-lightcraft-dir/skips.jsonl")), false, "{}\n"), Ok(()));
+        assert_eq!(log_entry(None, false, "{}\n"), Ok(()));
     }
 
     #[test]
-    #[should_panic(expected = "can't append to /nonexistent-lightcraft-dir/skips.jsonl")]
-    fn a_required_log_that_cant_be_written_fails_the_test() {
-        log_entry(Some(Path::new("/nonexistent-lightcraft-dir/skips.jsonl")), true, "{}\n");
+    fn a_required_log_that_cant_be_written_is_an_error() {
+        let e = log_entry(Some(Path::new("/nonexistent-lightcraft-dir/skips.jsonl")), true, "{}\n").unwrap_err();
+        assert!(e.contains("can't append to /nonexistent-lightcraft-dir/skips.jsonl"), "{e}");
     }
 
     #[test]
-    #[should_panic(expected = "LIGHTCRAFT_SKIP_LOG is not set")]
     fn a_required_log_must_be_named() {
-        log_entry(None, true, "{}\n");
+        let e = log_entry(None, true, "{}\n").unwrap_err();
+        assert!(e.contains("LIGHTCRAFT_SKIP_LOG is not set"), "{e}");
     }
 
     #[test]
@@ -252,7 +259,7 @@ mod tests {
         assert!(append(&log, "{}\n", false).is_err(), "strict mode doesn't create a log the run didn't prepare");
         assert!(!log.exists());
         std::fs::write(&log, "").unwrap();
-        log_entry(Some(&log), true, "{\"need\":\"gpu\"}\n");
+        log_entry(Some(&log), true, "{\"need\":\"gpu\"}\n").unwrap();
         assert_eq!(std::fs::read_to_string(&log).unwrap(), "{\"need\":\"gpu\"}\n");
         std::fs::remove_dir_all(&dir).unwrap();
     }
