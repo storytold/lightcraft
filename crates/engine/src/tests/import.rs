@@ -6626,6 +6626,266 @@ fn a_crw_under_another_raw_extension_has_its_smart_preview_rebuilt() {
     let _ = std::fs::remove_dir_all(&lib);
 }
 
+/// A little-endian TIFF raw built here, its structure first and its one strip of `strip` bytes after it: IFD0 is the
+/// `w`×`h` image with 12-bit samples, the given Make, photometric and compression, and with `dng` a DNGVersion tag.
+/// Written by [`write_synthetic_raw`], the strip is a hole of zeros (the file's length is set, not written).
+fn synthetic_tiff_raw(make: &str, photometric: u16, compression: u16, (w, h): (u32, u32), strip: u32, dng: bool) -> (Vec<u8>, u64) {
+    let short = |v: u16| v.to_le_bytes().to_vec();
+    let long = |v: u32| v.to_le_bytes().to_vec();
+    let make = [make.as_bytes(), b"\0"].concat();
+    // (tag, type, count, value): type 1 BYTE, 2 ASCII, 3 SHORT, 4 LONG
+    let mut entries: Vec<(u16, u16, u32, Vec<u8>)> = vec![
+        (256, 4, 1, long(w)),
+        (257, 4, 1, long(h)),
+        (258, 3, 1, short(12)),
+        (259, 3, 1, short(compression)),
+        (262, 3, 1, short(photometric)),
+        (271, 2, make.len() as u32, make),
+        (273, 4, 1, long(0)),
+        (277, 3, 1, short(1)),
+        (278, 4, 1, long(h)),
+        (279, 4, 1, long(strip)),
+    ];
+    if dng {
+        entries.push((50706, 1, 4, vec![1, 4, 0, 0]));
+    }
+    let ifd_end = 8 + 2 + entries.len() * 12 + 4;
+    let outside: usize = entries.iter().filter(|e| e.3.len() > 4).map(|e| e.3.len().next_multiple_of(2)).sum();
+    let strip_at = (ifd_end + outside) as u32;
+    entries.iter_mut().find(|e| e.0 == 273).unwrap().3 = long(strip_at);
+    let mut out = [b"II*\0".as_slice(), &8u32.to_le_bytes(), &(entries.len() as u16).to_le_bytes()].concat();
+    let mut values = Vec::new();
+    for (tag, kind, count, value) in &entries {
+        out.extend(tag.to_le_bytes());
+        out.extend(kind.to_le_bytes());
+        out.extend(count.to_le_bytes());
+        if value.len() > 4 {
+            out.extend(((ifd_end + values.len()) as u32).to_le_bytes());
+            values.extend(value);
+            values.resize(values.len().next_multiple_of(2), 0);
+        } else {
+            out.extend(value);
+            out.resize(out.len() + 4 - value.len(), 0);
+        }
+    }
+    out.extend(0u32.to_le_bytes());
+    out.extend(values);
+    assert_eq!(out.len() as u32, strip_at);
+    (out, u64::from(strip_at) + u64::from(strip))
+}
+
+fn write_synthetic_raw(path: &Path, (head, len): &(Vec<u8>, u64)) {
+    std::fs::write(path, head).unwrap();
+    std::fs::OpenOptions::new().write(true).open(path).unwrap().set_len(*len).unwrap();
+}
+
+/// An ERF's shape: an Epson Make, a CFA image of 16-byte blocks of ten 12-bit samples (compression 32769).
+fn synthetic_erf() -> (Vec<u8>, u64) {
+    synthetic_tiff_raw("SEIKO EPSON CORP.", 32803, 32769, (1000, 2000), 1000 * 8 / 5 * 2000, false)
+}
+
+/// A MEF's shape: a Mamiya Make, an uncompressed CFA image of 1.5 bytes a sample.
+fn synthetic_mef() -> (Vec<u8>, u64) {
+    synthetic_tiff_raw("Mamiya-OP Co.,Ltd.", 32803, 1, (1000, 2000), 1000 * 3 / 2 * 2000, false)
+}
+
+/// A raw from an Epson camera that is no ERF: a DNG whose image is otherwise an ERF's, 3.2 MB of samples.
+fn synthetic_epson_dng() -> (Vec<u8>, u64) {
+    synthetic_tiff_raw("SEIKO EPSON CORP.", 32803, 32769, (1000, 2000), 1000 * 8 / 5 * 2000, true)
+}
+
+/// Review of #1273: the smart-preview refresh tells an original's container by bounded reads and the decoder's own
+/// dispatch ([`lightcraft_raw::probe`] over the ranges its header planner names), so it must tell what reading the
+/// whole file tells, for each shape the refresh looks at.
+#[test]
+fn the_smart_preview_container_read_agrees_with_the_decoder_on_synthetic_raws() {
+    let dir = temp_dir("smartsource-container-pin");
+    let crw = ([b"II\x1a\0\0\0HEAPCCDR".as_slice(), &[0; 32]].concat(), 46);
+    let cases = [
+        ("erf", synthetic_erf(), Some(lightcraft_raw::RawFormat::Erf)),
+        ("mef", synthetic_mef(), Some(lightcraft_raw::RawFormat::Mef)),
+        ("epson-dng", synthetic_epson_dng(), Some(lightcraft_raw::RawFormat::Dng)),
+        // an ERF's image whose strip is not ten samples in 16 bytes
+        ("epson-odd", synthetic_tiff_raw("SEIKO EPSON CORP.", 32803, 32769, (1000, 2000), 3_000_000, false), None),
+        ("epson-plain", synthetic_tiff_raw("SEIKO EPSON CORP.", 32803, 1, (1000, 2000), 3_000_000, false), None),
+        ("mamiya-packed", synthetic_tiff_raw("Mamiya-OP Co.,Ltd.", 32803, 1, (1000, 2000), 2_000_000, false), None),
+        ("crw", crw, Some(lightcraft_raw::RawFormat::Crw)),
+    ];
+    for (name, raw, expected) in cases {
+        let path = dir.join(format!("{name}.raw"));
+        write_synthetic_raw(&path, &raw);
+        let whole = lightcraft_raw::probe(&std::fs::read(&path).unwrap());
+        if let Some(expected) = expected {
+            assert_eq!(whole, Some(expected), "{name}: the synthetic file is the container it stands for");
+        } else {
+            assert!(!matches!(whole, Some(lightcraft_raw::RawFormat::Erf | lightcraft_raw::RawFormat::Mef)), "{name}: {whole:?}");
+        }
+        let path = path.to_string_lossy().into_owned();
+        assert_eq!(crate::cmd::previews::sniffed_container(&path, true), whole, "{name}: the structure read");
+        if name == "crw" {
+            assert_eq!(crate::cmd::previews::sniffed_container(&path, false), whole, "{name}: the first bytes");
+        }
+        let (_, bytes) = crate::cmd::previews::take_sniff_reads(&path);
+        assert!(bytes < 1 << 20, "{name}: {bytes} bytes read");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A library of PNG-pixel photos re-pointed at `originals` (file name, contents, the catalog's camera make) saved as
+/// raws under `.raw`, their smart previews built, then stamped with raw decode version 1 and forgotten. Returns the
+/// session, the source and library folders, per original its id, proxy file and path, and the decode counter.
+#[allow(clippy::type_complexity)]
+fn smart_container_library(
+    tag: &str,
+    originals: &[(&str, (Vec<u8>, u64), &str)],
+) -> (Session, PathBuf, PathBuf, Vec<(PhotoId, PathBuf, String)>, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    let src = temp_dir(&format!("{tag}-src"));
+    let lib = temp_dir(&format!("{tag}-lib"));
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let pngs: Vec<String> = (0..originals.len()).map(|i| src.join(format!("p{i}.png")).to_string_lossy().into_owned()).collect();
+    for (i, png) in pngs.iter().enumerate() {
+        write_png(Path::new(png), 3 + i as u8 * 6);
+    }
+    s.execute("library.import", &json!({ "paths": pngs })).unwrap();
+    let mut photos = Vec::new();
+    for (i, (name, raw, make)) in originals.iter().enumerate() {
+        let id = s.catalog.photos().find(|p| p.file_name == format!("p{i}.png")).unwrap().id;
+        let path = src.join(name);
+        write_synthetic_raw(&path, raw);
+        let mut photo = (**s.catalog.photo(id).unwrap()).clone();
+        photo.source = lightcraft_catalog::Source::File { path: path.to_string_lossy().into_owned() };
+        photo.format = "RAW".into();
+        photo.kind = lightcraft_catalog::MediaKind::Raw;
+        photo.meta.make = (*make).into();
+        s.catalog.apply(lightcraft_catalog::Op::RemovePhoto { id }).unwrap();
+        s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        photos.push((id, path, i));
+    }
+    let ids: Vec<u64> = photos.iter().map(|p| p.0.0).collect();
+    s.execute("library.select", &json!({"ids": ids, "active": ids[0]})).unwrap();
+    let dir = s.media.smart_dir.clone().unwrap();
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let plain = s.media.file_loader.clone().unwrap();
+    // the pixels come from the PNGs whatever the original holds
+    let names: Vec<(String, String)> = photos.iter().map(|(_, path, i)| (path.to_string_lossy().into_owned(), pngs[*i].clone())).collect();
+    let pixels: crate::media::FileLoader = std::sync::Arc::new(move |path, max_edge, dcp| {
+        let png = names.iter().find(|(raw, _)| raw == path).map_or(path, |(_, png)| png.as_str());
+        plain(png, max_edge, dcp)
+    });
+    s.media.file_loader = Some(look_loader(pixels, test_tone(1.5), calls.clone()));
+    let r = s.execute("library.smartPreviews", &json!({})).unwrap();
+    assert_eq!(r["built"].as_u64(), Some(originals.len() as u64), "{r}");
+    let photos: Vec<(PhotoId, PathBuf, String)> = photos
+        .into_iter()
+        .map(|(id, path, _)| {
+            let file = crate::smart::sharded_file_path(&dir, &s.catalog.photo(id).unwrap().clone());
+            // written before the white-balance change
+            edit_smart_header(&file, |h| h["source_version"] = json!(1));
+            let path = path.to_string_lossy().into_owned();
+            crate::cmd::previews::take_sniff_reads(&path);
+            s.media.forget(id);
+            (id, file, path)
+        })
+        .collect();
+    calls.store(0, std::sync::atomic::Ordering::SeqCst);
+    (s, src, lib, photos, calls)
+}
+
+/// Readies the opening scan of `s` to look at every proxy again, with the proxies of `stamp` at raw decode version 1.
+fn rearm_opening_scan(s: &mut Session, stamp: &[&PathBuf], ids: &[PhotoId]) {
+    let dir = s.media.smart_dir.clone().unwrap();
+    for f in stamp {
+        edit_smart_header(f, |h| h["source_version"] = json!(1));
+    }
+    crate::smart::mark_look_checked(&dir).unwrap();
+    std::fs::write(dir.join("source-version"), b"1\n").unwrap();
+    for id in ids {
+        s.media.forget(*id);
+    }
+}
+
+/// Review of #1273: an ERF or MEF saved under another raw extension decodes as one, so its version-1 smart preview is
+/// rebuilt by Build Smart Previews and by the opening scan. The decoder tells those by the TIFF structure and the
+/// file's length, so that is all the refresh reads: well under a megabyte of originals of more than three.
+#[test]
+fn an_erf_or_mef_under_another_raw_extension_has_its_smart_preview_rebuilt_from_a_bounded_read() {
+    use std::sync::atomic::Ordering;
+    let (mut s, src, lib, photos, calls) = smart_container_library(
+        "smartsource-erf",
+        &[("e.raw", synthetic_erf(), "SEIKO EPSON CORP."), ("m.raw", synthetic_mef(), "Mamiya-OP Co.,Ltd.")],
+    );
+    let r = s.execute("library.smartPreviews", &json!({})).unwrap();
+    assert_eq!((r["built"].as_u64(), r["refreshed"].as_u64()), (Some(2), Some(2)), "{r}");
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "both originals are decoded");
+    for (_, file, path) in &photos {
+        assert_eq!(smart_header(file)["source_version"], json!(crate::smart::SOURCE_VERSION));
+        let (reads, bytes) = crate::cmd::previews::take_sniff_reads(path);
+        assert_eq!(reads, 1, "{path}");
+        assert!(bytes < 1 << 20, "{path}: {bytes} bytes read to tell its container");
+    }
+
+    let ids: Vec<PhotoId> = photos.iter().map(|p| p.0).collect();
+    rearm_opening_scan(&mut s, &photos.iter().map(|p| &p.1).collect::<Vec<_>>(), &ids);
+    calls.store(0, Ordering::SeqCst);
+    crate::cmd::previews::refresh_stale_smart_previews(&mut s).unwrap().join().unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    for (_, file, path) in &photos {
+        assert_eq!(smart_header(file)["source_version"], json!(crate::smart::SOURCE_VERSION));
+        let (_, bytes) = crate::cmd::previews::take_sniff_reads(path);
+        assert!(bytes < 1 << 20, "{path}: {bytes} bytes read to tell its container");
+    }
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// Review of #1273: a raw from an Epson camera that is no ERF (here a DNG, its samples a 3.2 MB hole) keeps its
+/// version-1 smart preview, which is current for it, and telling so reads only its structure, on every Build Smart
+/// Previews and every opening scan, not the whole original.
+#[test]
+fn an_epson_raw_of_another_container_keeps_its_smart_preview_after_a_bounded_read() {
+    use std::sync::atomic::Ordering;
+    let (mut s, src, lib, photos, calls) = smart_container_library("smartsource-epson-dng", &[("d.raw", synthetic_epson_dng(), "SEIKO EPSON CORP.")]);
+    let (id, file, path) = &photos[0];
+    let before = std::fs::read(file).unwrap();
+    let r = s.execute("library.smartPreviews", &json!({})).unwrap();
+    assert_eq!((r["built"].as_u64(), r["refreshed"].as_u64()), (Some(1), Some(0)), "{r}");
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "not decoded");
+    assert!(std::fs::read(file).unwrap() == before, "its proxy is kept");
+    let (reads, bytes) = crate::cmd::previews::take_sniff_reads(path);
+    assert_eq!(reads, 1);
+    assert!(bytes < 1 << 20, "{bytes} bytes of {} read", std::fs::metadata(path).unwrap().len());
+
+    rearm_opening_scan(&mut s, &[], &[*id]);
+    crate::cmd::previews::refresh_stale_smart_previews(&mut s).unwrap().join().unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(std::fs::read(file).unwrap() == before);
+    let (reads, bytes) = crate::cmd::previews::take_sniff_reads(path);
+    assert_eq!(reads, 1);
+    assert!(bytes < 1 << 20, "{bytes} bytes read by the opening scan");
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// Review of #1273: the opening scan picks the stale proxies and hands them to the rebuild, which checks each again;
+/// what the first check read of an original's container goes along, so each original is read once a pass.
+#[test]
+fn the_opening_scan_reads_each_originals_container_once() {
+    let (mut s, src, lib, photos, _calls) = smart_container_library(
+        "smartsource-once",
+        &[("e.raw", synthetic_erf(), "SEIKO EPSON CORP."), ("d.raw", synthetic_epson_dng(), "SEIKO EPSON CORP.")],
+    );
+    let ids: Vec<PhotoId> = photos.iter().map(|p| p.0).collect();
+    rearm_opening_scan(&mut s, &[], &ids);
+    crate::cmd::previews::refresh_stale_smart_previews(&mut s).unwrap().join().unwrap();
+    assert_eq!(smart_header(&photos[0].1)["source_version"], json!(crate::smart::SOURCE_VERSION), "the ERF is rebuilt");
+    for (_, _, path) in &photos {
+        assert_eq!(crate::cmd::previews::take_sniff_reads(path).0, 1, "{path}");
+    }
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
 /// An Auto white balance stores the numbers worked out on the photo's own pixels. A preset on Auto
 /// carries the temperature and tint of the photo it was saved from; importing with it, or through the
 /// import defaults, gives the photo its own Auto, as `develop.wb` does, not the preset's numbers.
