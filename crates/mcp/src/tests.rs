@@ -286,12 +286,14 @@ fn export_presets_apply_their_conflict_policy_to_paths_and_folders() {
             let reply = call_tool(&mut b, "export", &params);
             assert!(!reply.is_error, "{reply:?}");
             let result = reply.structured.unwrap();
+            // (compared as a path: on Windows it can mix `/` and `\`)
+            let reported = |key: &str| result["files"][0][key].as_str().map(std::path::Path::new);
             if policy == "skip" {
-                assert_eq!(result["files"][0]["skipped"], target.to_string_lossy().as_ref());
+                assert_eq!(reported("skipped"), Some(target.as_path()));
                 assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
             } else {
                 let expected = if policy == "unique" { folder.join("chosen-2.png") } else { target.clone() };
-                assert_eq!(result["files"][0]["path"], expected.to_string_lossy().as_ref());
+                assert_eq!(reported("path"), Some(expected.as_path()));
                 assert!(std::fs::read(expected).unwrap().starts_with(b"\x89PNG"));
             }
             if policy != "overwrite" {
