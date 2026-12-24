@@ -25,7 +25,8 @@
 //!   file a library photo still uses: that file is its original. (Add in place is refused for
 //!   staged files, [`holds_staged`], but a library may already have one.)
 //! - **Two files for one path** (a camera with two card slots): a file with the same name, size and
-//!   date as one already taken is its backup copy and is left out; a different one is staged under
+//!   date as one already taken is its backup copy, read only when the camera fails to give the
+//!   first (a damaged card) and staged in its place; a different one is staged under
 //!   a numbered folder (`2/DCIM/100XXX/NAME`), so it keeps its name. Paths are compared ignoring
 //!   case, and a file a library photo uses counts as taken unless it is this very file.
 //!
@@ -36,6 +37,7 @@
 //! temp folder can be shared), and nothing is written or removed through a link. Nothing on the camera is ever changed (the
 //! session is read-only).
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -239,7 +241,8 @@ pub struct Fetched {
     pub known: usize,
     /// Skipped: not a photo or video LightCraft imports (the camera's database files, …).
     pub unsupported: usize,
-    /// Skipped: a backup copy of a shot already taken (the other card slot).
+    /// Backup copies of a shot already taken (the other card slot): no staged file of their own,
+    /// read only when the camera fails to give that shot.
     pub copies: usize,
     pub failed: Vec<Failure>,
     /// Bytes read from the camera.
@@ -322,9 +325,17 @@ fn joined(dir: &Path, rel: &str) -> PathBuf {
     rel.split('/').fold(dir.to_path_buf(), |p, part| p.join(part))
 }
 
-/// Where each of camera `files` is staged under `dir` (see the module docs), and how many backup
-/// copies were left out. `used` are the records of the staged files library photos use.
-fn place(dir: &Path, camera: &str, files: Vec<CameraFile>, known: &Known, used: &[&StagedFile]) -> (Vec<(CameraFile, PathBuf)>, usize) {
+/// A camera file to stage.
+struct Wanted {
+    file: CameraFile,
+    path: PathBuf,
+    /// The same shot listed again (the other card slot).
+    backups: Vec<CameraFile>,
+}
+
+/// Where each of camera `files` is staged under `dir` (see the module docs), and how many of them
+/// are backup copies. `used` are the records of the staged files library photos use.
+fn place(dir: &Path, camera: &str, files: Vec<CameraFile>, known: &Known, used: &[&StagedFile]) -> (Vec<Wanted>, usize) {
     // this camera's used files, by the card's path (without a numbered folder), size and date
     let mut originals: HashMap<(String, u64, String), PathBuf> = HashMap::new();
     for e in used.iter().filter(|e| e.camera == camera) {
@@ -333,21 +344,30 @@ fn place(dir: &Path, camera: &str, files: Vec<CameraFile>, known: &Known, used: 
             originals.insert((path.to_string(), e.size, e.created.clone()), joined(dir, &e.path));
         }
     }
-    let mut wanted = Vec::new();
+    let mut wanted: Vec<Wanted> = Vec::new();
     let mut copies = 0;
     let mut taken = HashSet::new();
-    let mut shots = HashSet::new();
+    // each shot's place in `wanted`
+    let mut shots = HashMap::new();
     // the next numbered folder to try for a path, so a listing of one name isn't quadratic
     let mut next: HashMap<String, u32> = HashMap::new();
     for f in files {
         let base = staged_path(dir, &f);
         let base_key = path_key(&base);
         let shot = f.size.zip(f.created.clone()).map(|(size, created)| (base_key.clone(), f.name.to_lowercase(), size, created));
-        if let Some(shot) = shot
-            && !shots.insert(shot)
-        {
-            copies += 1;
-            continue;
+        if let Some(shot) = shot {
+            match shots.entry(shot) {
+                Entry::Occupied(first) => {
+                    if let Some(w) = wanted.get_mut(*first.get()) {
+                        w.backups.push(f);
+                    }
+                    copies += 1;
+                    continue;
+                }
+                Entry::Vacant(e) => {
+                    e.insert(wanted.len());
+                }
+            }
         }
         let original = identity(camera, dir, &f, &base)
             .and_then(|id| originals.get(&(id.path, id.size, id.created)))
@@ -365,7 +385,7 @@ fn place(dir: &Path, camera: &str, files: Vec<CameraFile>, known: &Known, used: 
             }
         };
         taken.insert(path_key(&path));
-        wanted.push((f, path));
+        wanted.push(Wanted { file: f, path, backups: Vec::new() });
     }
     (wanted, copies)
 }
@@ -395,26 +415,27 @@ pub fn fetch(source: &dyn Source, camera: &str, known: &Known, dir: &Path, progr
     let used: Vec<&StagedFile> = manifest.values().filter(|e| known.in_use(&joined(dir, &e.path))).collect();
     let (wanted, copies) = place(dir, camera, new, known, &used);
     out.copies = copies;
-    clean_staging(dir, &wanted.iter().map(|(_, p)| p.clone()).collect(), known);
+    clean_staging(dir, &wanted.iter().map(|w| w.path.clone()).collect(), known);
     // what can be reused: staged, complete, and recorded as this very file from this camera
     let reusable: Vec<bool> = wanted
         .iter()
-        .map(|(f, p)| identity(camera, dir, f, p).is_some_and(|id| manifest.get(&id.path) == Some(&id)) && already_staged(f, p))
+        .map(|w| identity(camera, dir, &w.file, &w.path).is_some_and(|id| manifest.get(&id.path) == Some(&id)) && already_staged(&w.file, &w.path))
         .collect();
     if dir.is_dir() {
         // keep the record to what is still staged and reusable, and to the files library photos use
         // (wanted now or not: once such a photo is deleted, a fetch finds its file again)
         let mut keep: Vec<&StagedFile> =
-            wanted.iter().zip(&reusable).filter(|(_, r)| **r).filter_map(|((_, p), _)| rel(dir, p).and_then(|r| manifest.get(&r))).collect();
+            wanted.iter().zip(&reusable).filter(|(_, r)| **r).filter_map(|(w, _)| rel(dir, &w.path).and_then(|r| manifest.get(&r))).collect();
         let listed: HashSet<&str> = keep.iter().map(|e| e.path.as_str()).collect();
         let others: Vec<&StagedFile> = used.iter().filter(|e| !listed.contains(e.path.as_str())).copied().collect();
         keep.extend(others);
         write_manifest(dir, &keep);
     }
-    let to_fetch: Vec<&(CameraFile, PathBuf)> = wanted.iter().zip(&reusable).filter(|(_, r)| !**r).map(|(w, _)| w).collect();
+    let to_fetch: Vec<&Wanted> = wanted.iter().zip(&reusable).filter(|(_, r)| !**r).map(|(w, _)| w).collect();
     progress.files_total.store(to_fetch.len() as u64, Ordering::Relaxed);
-    progress.bytes_total.store(to_fetch.iter().filter_map(|(f, _)| f.size).sum(), Ordering::Relaxed);
-    for ((f, path), reuse) in wanted.iter().zip(reusable) {
+    progress.bytes_total.store(to_fetch.iter().filter_map(|w| w.file.size).sum(), Ordering::Relaxed);
+    for (w, reuse) in wanted.iter().zip(reusable) {
+        let (f, path) = (&w.file, &w.path);
         if cancel.load(Ordering::Relaxed) {
             return Err(Error::Cancelled);
         }
@@ -424,7 +445,7 @@ pub fn fetch(source: &dyn Source, camera: &str, known: &Known, dir: &Path, progr
             continue;
         }
         let before = progress.bytes_done.load(Ordering::Relaxed);
-        match fetch_one(source, f, dir, path, &cancel, &mut |n| progress.bytes_done.store(before.saturating_add(n), Ordering::Relaxed)) {
+        match fetch_shot(source, w, dir, &cancel, &mut |n| progress.bytes_done.store(before.saturating_add(n), Ordering::Relaxed)) {
             Ok(n) => {
                 if let Some(id) = identity(camera, dir, f, path) {
                     record(dir, &id);
@@ -440,6 +461,21 @@ pub fn fetch(source: &dyn Source, camera: &str, known: &Known, dir: &Path, progr
         progress.files_done.fetch_add(1, Ordering::Relaxed);
     }
     Ok(out)
+}
+
+/// [`fetch_one`] of the wanted file, or, when the camera fails to give it, of its backup copies in
+/// turn; the first failure when none can be read.
+fn fetch_shot(source: &dyn Source, w: &Wanted, dir: &Path, cancel: &AtomicBool, progress: &mut dyn FnMut(u64)) -> Result<u64, Error> {
+    let mut first = None;
+    for f in std::iter::once(&w.file).chain(&w.backups) {
+        match fetch_one(source, f, dir, &w.path, cancel, progress) {
+            Err(Error::Device(m)) => {
+                first.get_or_insert(m);
+            }
+            r => return r,
+        }
+    }
+    Err(Error::Device(first.unwrap_or_default()))
 }
 
 /// A complete earlier copy is staged at `path` (its size is the camera's).
@@ -630,7 +666,8 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
-    /// A camera in memory: files and their bytes; `fail` names a file whose read breaks off.
+    /// A camera in memory: files and their bytes; `fail` is the name or object of a file whose read
+    /// breaks off.
     struct Fake {
         files: Vec<(CameraFile, Vec<u8>)>,
         fail: Option<String>,
@@ -669,7 +706,7 @@ mod tests {
                 return Err(Error::Cancelled);
             }
             let data = &self.files.iter().find(|(x, _)| x.object == f.object).unwrap().1;
-            let take = if self.fail.as_deref() == Some(f.name.as_str()) { data.len() / 2 } else { data.len() };
+            let take = if self.fail.as_ref().is_some_and(|x| *x == f.name || *x == f.object) { data.len() / 2 } else { data.len() };
             out.write_all(&data[..take]).map_err(|e| Error::Write(e.to_string()))?;
             progress(take as u64);
             Ok(take as u64)
@@ -825,6 +862,22 @@ mod tests {
         let r = fetch(&cam, "cam-1", &Known::default(), &dir, &Progress::default()).unwrap();
         assert_eq!((r.fetched, r.copies, r.staged.len(), r.failed.len()), (1, 1, 1, 0), "{r:?}");
         assert_eq!(*cam.reads.lock().unwrap(), ["A.JPG"]);
+    }
+
+    #[test]
+    fn a_damaged_cards_shot_is_read_from_its_backup() {
+        let dir = temp("damaged");
+        let first = file("DCIM/100", "A.JPG", 16, Some("2026-10-11T09:00:00"));
+        let mut second = first.clone();
+        second.0.object = "o-card2".into();
+        second.1.reverse();
+        let mut cam = fake(vec![first, second]);
+        cam.fail = Some(cam.files[0].0.object.clone());
+        let progress = Progress::default();
+        let r = fetch(&cam, "cam-1", &Known::default(), &dir, &progress).unwrap();
+        assert_eq!((r.fetched, r.copies, r.staged.len(), r.failed.len()), (1, 1, 1, 0), "{r:?}");
+        assert_eq!(std::fs::read(&r.staged[0]).unwrap(), cam.files[1].1);
+        assert_eq!(progress.bytes_done.load(Ordering::Relaxed), progress.bytes_total.load(Ordering::Relaxed));
     }
 
     #[test]
