@@ -193,6 +193,98 @@ fn import_choose_cache_persist_and_delete() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A camera profile renamed since is found again when its file is imported again: no second entry or copy.
+#[test]
+fn a_renamed_camera_profile_imported_again_is_the_profile_there_is() {
+    let dir = temp_dir("renamed");
+    let (lib, file) = (dir.join("lib"), dir.join("Swap.dcp"));
+    std::fs::write(&file, write_dcp(&swapping_profile("Swap")).unwrap()).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let import = |s: &mut Session| s.execute("profile.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let id = import(&mut s)["imported"][0]["id"].as_str().unwrap().to_string();
+    s.execute("profile.renameImported", &json!({"id": id, "name": "My Swap"})).unwrap();
+    let again = import(&mut s);
+    assert_eq!(again["imported"][0]["id"], id.as_str(), "the profile there is: {again}");
+    assert_eq!(again["imported"][0]["existing"], true, "{again}");
+    assert_eq!(s.dcp_profiles.len(), 1);
+    assert_eq!(s.profile_info(&id).map(|(n, _)| n), Some("My Swap"), "the name the user gave it stays");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A camera profile whose copy was missing when the library opened (so it isn't loaded), restored since: importing
+/// it again is the profile there is, not a second one.
+#[test]
+fn a_camera_profile_missing_at_open_and_restored_imported_again_is_the_profile_there_is() {
+    let dir = temp_dir("restored");
+    let (lib, file) = (dir.join("lib"), dir.join("Swap.dcp"));
+    std::fs::write(&file, write_dcp(&swapping_profile("Swap")).unwrap()).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let import = |s: &mut Session| s.execute("profile.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let id = import(&mut s)["imported"][0]["id"].as_str().unwrap().to_string();
+    let copy = std::path::PathBuf::from(&s.dcp_profiles[0].file);
+    let aside = dir.join("aside.dcp");
+    s.close_library().unwrap();
+    drop(s);
+    std::fs::rename(&copy, &aside).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    assert!(!s.media.camera_profiles.contains_key(&id), "missing at open: not loaded");
+    std::fs::rename(&aside, &copy).unwrap();
+    let again = import(&mut s);
+    assert_eq!(again["imported"][0]["id"], id.as_str(), "the profile there is: {again}");
+    assert_eq!(s.dcp_profiles.len(), 1, "{:?}", s.dcp_profiles);
+    assert!(s.media.camera_profiles.contains_key(&id), "usable again without reopening the library");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The library's copy of a camera profile changed since it was loaded: a file with the copy's bytes, imported, is
+/// that profile (not a second one), and what renders from then on is what the copy holds now.
+#[test]
+fn a_camera_profile_whose_copy_changed_since_it_was_loaded_imported_again_is_the_profile_there_is() {
+    let dir = temp_dir("changed-copy");
+    let (lib, first, changed) = (dir.join("lib"), dir.join("Swap.dcp"), dir.join("Changed.dcp"));
+    std::fs::write(&first, write_dcp(&swapping_profile("Swap")).unwrap()).unwrap();
+    let new_bytes = write_dcp(&swapping_profile("Changed")).unwrap();
+    std::fs::write(&changed, &new_bytes).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let import = |s: &mut Session, f: &std::path::Path| s.execute("profile.import", &json!({"paths": [f.to_string_lossy()]})).unwrap();
+    let id = import(&mut s, &first)["imported"][0]["id"].as_str().unwrap().to_string();
+    let before = s.media.camera_profiles[&id].fingerprint;
+    std::fs::write(&s.dcp_profiles[0].file, &new_bytes).unwrap();
+    let again = import(&mut s, &changed);
+    assert_eq!(again["imported"][0]["id"], id.as_str(), "the profile there is: {again}");
+    assert_eq!(s.dcp_profiles.len(), 1, "{:?}", s.dcp_profiles);
+    let now = s.media.camera_profiles[&id].fingerprint;
+    assert_ne!(now, before, "renders with what its copy holds now");
+    assert_eq!(now, crate::media::LoadedCameraProfile::parse(&new_bytes).unwrap().fingerprint);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// With no library on disk an entry points at the user's own file. Another profile written there and imported is a
+/// profile of its own: the one loaded before stays as it is, for the photos that use it.
+#[test]
+fn a_camera_profile_file_overwritten_without_a_library_is_a_new_profile_when_imported() {
+    let dir = temp_dir("overwritten");
+    let file = dir.join("Swap.dcp");
+    std::fs::write(&file, write_dcp(&swapping_profile("Swap")).unwrap()).unwrap();
+    let mut s = Session::new().with_fs();
+    let import = |s: &mut Session| s.execute("profile.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let first = import(&mut s)["imported"][0]["id"].as_str().unwrap().to_string();
+    let before = s.media.camera_profiles[&first].fingerprint;
+    std::fs::write(&file, write_dcp(&swapping_profile("Changed")).unwrap()).unwrap();
+    let changed = import(&mut s);
+    assert_ne!(changed["imported"][0]["existing"], true, "{changed}");
+    assert_ne!(changed["imported"][0]["id"], first.as_str(), "{changed}");
+    assert_eq!(s.media.camera_profiles[&first].fingerprint, before, "the first profile renders as before");
+    let again = import(&mut s);
+    assert_eq!(again["imported"][0]["id"], changed["imported"][0]["id"], "{again}");
+    assert_eq!(s.dcp_profiles.len(), 2, "{:?}", s.dcp_profiles);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Hovering a camera profile (the loupe's preview, the browser's thumbnails) develops the photo with
 /// it, and hovering a built-in profile while one is applied develops without it. Before, both used
 /// the photo's own decode: a camera profile's colour never showed in a hover.
@@ -595,7 +687,9 @@ fn deleting_a_profile_never_follows_dot_dot_out_of_the_profiles_folder() {
 #[test]
 fn a_damaged_camera_profile_is_not_offered_until_its_file_is_back() {
     let dir = temp_dir("damaged");
-    let (mut s, _id, dcp_id) = library_with_profile(&dir);
+    let (mut s, id, dcp_id) = library_with_profile(&dir);
+    // whether automation reports the photo's profile as missing (it keeps the id and renders without it)
+    let missing = |s: &mut Session| s.execute("develop.get", &json!({"id": id.0})).unwrap()["profile"].get("missing").is_some();
     let file = std::path::PathBuf::from(&s.dcp_profiles[0].file);
     s.persist().unwrap();
     s.close_library().unwrap();
@@ -609,12 +703,14 @@ fn a_damaged_camera_profile_is_not_offered_until_its_file_is_back() {
     let menu = s.profile_menu().to_string();
     assert!(!menu.contains(&dcp_id), "not in the profile menu: {menu}");
     assert!(s.execute("develop.profile", &json!({"id": dcp_id})).is_err(), "not accepted");
+    assert!(missing(&mut s), "the photo that uses it reports it missing");
     s.close_library().unwrap();
     drop(s);
     std::fs::write(&file, good).unwrap();
     let mut s = Session::new().with_fs();
     s.open_library(dir.join("lib"), false).unwrap();
     assert!(s.imported_profiles().iter().any(|p| p.0 == dcp_id), "offered again");
+    assert!(!missing(&mut s), "and no longer missing");
     s.execute("develop.profile", &json!({"id": dcp_id})).unwrap();
     s.close_library().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
@@ -633,6 +729,7 @@ fn a_lut_group_named_camera_profiles_joins_the_camera_profiles_group() {
             group: group.into(),
             file: String::new(),
             look: None,
+            imported_as: None,
         });
     }
     let menu = s.profile_menu();

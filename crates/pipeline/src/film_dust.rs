@@ -1238,6 +1238,10 @@ pub fn footprint(f: &Finding, min_r: f32, max_r: f32) -> Vec<Piece> {
             let first = mine[k].points[0];
             mine[k - 1].points.push(first);
         }
+        // a last chunk of one point is already the end of the piece before it (now `per` steps long)
+        if mine.len() > 1 && mine[mine.len() - 1].points.len() == 1 {
+            mine.pop();
+        }
     }
     mine
 }
@@ -1416,7 +1420,10 @@ fn choose_offset(scan: &Scan<'_>, p: &Piece, defects: &Discs, (w, h): (f32, f32)
     let beside = normal.and_then(|(nx, ny)| search(&[(nx, ny), (-nx, -ny)]));
     let best = match beside {
         Some((false, ..)) => beside,
-        _ => search(&around).filter(|b| !b.0).or(beside).or_else(|| search(&around)),
+        _ => {
+            let near = search(&around);
+            near.filter(|b| !b.0).or(beside).or(near)
+        }
     };
     best.map(|b| b.2)
 }
@@ -1729,6 +1736,20 @@ mod tests {
             let length: f32 = p.points.windows(2).map(|s| (s[1].0 - s[0].0).hypot(s[1].1 - s[0].1)).sum();
             assert!(length <= 16.0 * p.radius + 0.01, "{length} px for a radius of {}", p.radius);
         }
+    }
+
+    /// A stroke one point past a whole number of pieces ends in its last piece, not in a dot on top of it.
+    #[test]
+    fn a_stroke_does_not_end_in_a_dot() {
+        let r = (2.0f32 + 1.5) / 0.76;
+        let step = r / 3.0;
+        // 49 resampled points at 48 points a piece: the last chunk would hold one
+        let hair = Finding { kind: Kind::Fiber, points: vec![(10.0, 10.0), (10.0 + 47.8 * step, 10.0)], radius: 2.0, strength: 2.0 };
+        let cut = footprint(&hair, 1.0, 60.0);
+        assert_eq!(cut.len(), 1, "{cut:?}");
+        assert_eq!(cut[0].points.len(), 49);
+        let length: f32 = cut[0].points.windows(2).map(|s| (s[1].0 - s[0].0).hypot(s[1].1 - s[0].1)).sum();
+        assert!(length <= 16.0 * r + 0.01, "{length} px for a radius of {r}");
     }
 
     /// A stroke with no room beside it takes its source along its own line, and one with no clear place at all gets no spot.

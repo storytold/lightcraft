@@ -48,14 +48,17 @@ pub struct Tokens {
     /// A thumbnail's place while its picture is still being made: static, apart from the grid, the
     /// cells and the canvas in every theme.
     pub skeleton: Color32,
-    /// The ring round the active photo (outer line, 3 pt): 3:1 or more against the grid and the
-    /// square grid's cells. The photo itself is parted from it by [`Tokens::ring_inner`].
+    /// The ring round the active photo (the grid's outer line, 3 pt): 3:1 or more against the grid
+    /// and the square grid's cells. In the grid the photo itself is parted from it by
+    /// [`Tokens::ring_inner`]. The filmstrip draws this colour at 2 pt, set apart from the photo by
+    /// a gap and without the inner line.
     pub ring_active: Color32,
-    /// The thin line (1 pt) between the active photo and its ring: the ring's opposite, so the ring
-    /// reads on a photo of any brightness.
+    /// The thin line (the grid's 1 pt) between the active photo and its ring: the ring's opposite,
+    /// so the ring reads on a photo of any brightness. The filmstrip does not draw it.
     pub ring_inner: Color32,
-    /// The ring round the other selected photos (1.5 pt, against the active one's 3 pt): 3:1 or
-    /// more against the grid.
+    /// The ring round the other selected photos (the grid's 1.5 pt, against the active one's 3 pt):
+    /// 3:1 or more against the grid. The filmstrip draws this colour at 1 pt, set apart from the
+    /// photo by a gap.
     pub ring_selected: Color32,
     pub divider: Color32,
     pub inset: Color32,
@@ -92,8 +95,11 @@ pub struct Tokens {
     pub star: Color32,
     pub pick: Color32,
     pub reject: Color32,
-    /// Cautionary notices (e.g. a raw shown from its embedded preview): a muted amber.
+    /// Cautionary notices (e.g. a raw shown from its embedded preview): a muted amber; 4.5:1 or more
+    /// as text on the chrome, canvas and field.
     pub caution: Color32,
+    /// Error text and notices: 4.5:1 or more as text on the chrome, canvas and field.
+    pub error: Color32,
     pub mask_overlay: Color32,
     // The Map view's marks. They are drawn on map tiles, which are pictures no theme changes, so every
     // theme starts from the same colours, picked to stand out on light streets, green parks and blue
@@ -122,6 +128,84 @@ pub struct Tokens {
     /// A track log, and the casing that lifts it off the tiles.
     pub map_track: Color32,
     pub map_track_casing: Color32,
+    // Marks drawn over a photo (a thumbnail, a face crop, the canvas, the grading wheel) or on a dark
+    // plate over one. No theme changes the picture under them, so every theme starts from the same
+    // colours, picked to read on light and dark pictures alike; a theme that needs others sets them here.
+    /// Lines, handles, ticks and strong text over a photo.
+    pub photo_mark: Color32,
+    /// The dark casing, plate or veil under a mark over a photo; translucent through [`Tokens::shade`].
+    pub photo_shade: Color32,
+    /// Text on a dark plate: 4.5:1 or more on [`Tokens::photo_plate`].
+    pub photo_text: Color32,
+    /// Quieter text on a dark plate, and a mark at rest: 4.5:1 or more on [`Tokens::photo_plate`].
+    pub photo_text_dim: Color32,
+    /// The plate behind a face's name.
+    pub photo_plate: Color32,
+    /// A selection outline, a hovered handle and a guide: 3:1 or more on [`Tokens::photo_shade`].
+    pub photo_accent: Color32,
+    /// A fill under a white mark (a selected pin, a check disc): 4.5:1 or more for [`Tokens::photo_mark`].
+    pub photo_accent_fill: Color32,
+    /// The straighten and upright guide: 3:1 or more on [`Tokens::photo_shade`].
+    pub photo_guide: Color32,
+    /// A focus point and "include" strokes: 3:1 or more on [`Tokens::photo_shade`].
+    pub photo_include: Color32,
+    /// "Exclude" strokes: 3:1 or more on [`Tokens::photo_shade`].
+    pub photo_exclude: Color32,
+    /// A caution glyph over a photo or a dark plate: 3:1 or more on [`Tokens::photo_shade`].
+    pub photo_caution: Color32,
+    /// A reject flag over a photo or a dark plate: 3:1 or more on [`Tokens::photo_shade`].
+    pub photo_reject: Color32,
+    /// A badge's fill under [`Tokens::photo_mark`] text: 4.5:1 or more for the text.
+    pub photo_error: Color32,
+    /// Text and marks on the accent: 4.5:1 or more on it.
+    pub on_accent: Color32,
+    // Graphs drawn on the panel: the curve graph on the canvas, the histogram on the field, the channel
+    // rings on the chrome.
+    /// A neutral line: 3:1 or more on the canvas, field and chrome.
+    pub plot_line: Color32,
+    /// A division that carries meaning (a stop line, SDR white): 3:1 or more on the canvas and field.
+    pub plot_mark: Color32,
+    /// The area under a curve, decorative; the caller sets its translucency.
+    pub plot_fill: Color32,
+    /// A decorative grid line.
+    pub plot_grid: Color32,
+    /// The red channel: 3:1 or more on the canvas, field and chrome.
+    pub plot_red: Color32,
+    /// The green channel: 3:1 or more on the canvas, field and chrome.
+    pub plot_green: Color32,
+    /// The blue channel: 3:1 or more on the canvas, field and chrome.
+    pub plot_blue: Color32,
+    // Paper, swatches and the blank map, the same in every theme: the print page and the proof surround
+    // are paper.
+    /// The print page's margin guides.
+    pub page_guide: Color32,
+    /// The outline of a cell on the print page.
+    pub page_cell: Color32,
+    /// The print page's grid.
+    pub page_grid: Color32,
+    /// The fill where a photo on the print page is still to come.
+    pub page_photo: Color32,
+    /// The fill of a place with no photo on the print page.
+    pub page_empty: Color32,
+    /// The surround of a proof.
+    pub proof_surround: Color32,
+    /// Text on [`Tokens::proof_surround`].
+    pub proof_text: Color32,
+    /// The border of a colour swatch, which shows a user's colour whatever the theme.
+    pub swatch_border: Color32,
+    /// The map where no tile is drawn.
+    pub map_blank: Color32,
+    /// Text on [`Tokens::map_blank`].
+    pub map_blank_text: Color32,
+    // The frame-rate HUD's graph, always drawn on a dark plate: a bar per frame and two reference lines.
+    /// The waiting part of a frame within 60 fps, and the 60 fps line.
+    pub hud_good: Color32,
+    /// The waiting part of a frame slower than 60 fps but within 30.
+    pub hud_slow: Color32,
+    /// The waiting part of a frame slower than 30 fps, and the 30 fps line.
+    pub hud_late: Color32,
+    /// The UI thread's CPU part of a frame.
+    pub hud_busy: Color32,
     // metrics (points)
     pub top_bar_h: f32,
     pub bottom_bar_h: f32,
@@ -209,6 +293,7 @@ impl Default for Tokens {
             pick: Color32::from_rgb(0xf0, 0xf0, 0xf0),
             reject: Color32::from_rgb(0xe0, 0x4a, 0x4a),
             caution: Color32::from_rgb(0xe3, 0xa8, 0x3c),
+            error: Color32::from_rgb(0xe8, 0x65, 0x5a),
             mask_overlay: Color32::from_rgba_unmultiplied(0xe0, 0x20, 0x30, 110),
             map_pin: Color32::from_rgb(255, 115, 0),
             map_pin_selected: Color32::from_rgb(255, 204, 0),
@@ -225,6 +310,41 @@ impl Default for Tokens {
             map_location_label: Color32::from_gray(20),
             map_track: Color32::from_rgb(0xff, 0x3d, 0x8b),
             map_track_casing: Color32::from_rgba_premultiplied(0x10, 0x10, 0x18, 0xb0),
+            photo_mark: Color32::WHITE,
+            photo_shade: Color32::BLACK,
+            photo_text: Color32::from_rgb(0xe2, 0xe2, 0xe2),
+            photo_text_dim: Color32::from_gray(190),
+            photo_plate: Color32::from_gray(56),
+            photo_accent: Color32::from_rgb(110, 160, 255),
+            photo_accent_fill: Color32::from_rgb(1, 101, 221),
+            photo_guide: Color32::from_rgb(255, 196, 40),
+            photo_include: Color32::from_rgb(90, 230, 110),
+            photo_exclude: Color32::from_rgb(230, 60, 60),
+            photo_caution: Color32::from_rgb(0xe3, 0xa8, 0x3c),
+            photo_reject: Color32::from_rgb(0xe0, 0x4a, 0x4a),
+            photo_error: Color32::from_rgb(170, 60, 50),
+            on_accent: Color32::WHITE,
+            plot_line: Color32::from_rgb(0xe1, 0xe1, 0xe1),
+            plot_mark: Color32::from_rgb(0x96, 0x96, 0x96),
+            plot_fill: Color32::from_rgb(0x78, 0x78, 0x78),
+            plot_grid: Color32::from_rgb(0x34, 0x34, 0x34),
+            plot_red: Color32::from_rgb(0xdd, 0x33, 0x33),
+            plot_green: Color32::from_rgb(0x33, 0xbb, 0x55),
+            plot_blue: Color32::from_rgb(0x33, 0x77, 0xee),
+            page_guide: Color32::from_rgb(90, 160, 240),
+            page_cell: Color32::from_rgba_unmultiplied(120, 150, 190, 150),
+            page_grid: Color32::from_rgba_unmultiplied(120, 120, 120, 70),
+            page_photo: Color32::from_gray(52),
+            page_empty: Color32::from_gray(200),
+            proof_surround: Color32::from_gray(238),
+            proof_text: Color32::from_gray(60),
+            swatch_border: Color32::from_gray(128),
+            map_blank: Color32::from_rgb(214, 218, 222),
+            map_blank_text: Color32::from_rgb(90, 96, 104),
+            hud_good: Color32::from_rgb(110, 190, 110),
+            hud_slow: Color32::from_rgb(235, 160, 60),
+            hud_late: Color32::from_rgb(230, 80, 70),
+            hud_busy: Color32::from_rgb(90, 150, 240),
             top_bar_h: 42.0,
             bottom_bar_h: 48.0,
             panel_w: 270.0,
@@ -293,7 +413,14 @@ impl Tokens {
                 star: rgb(0x3a3a3a),
                 pick: rgb(0x2a2a2a),
                 reject: rgb(0xc83434),
-                caution: rgb(0xb0761a),
+                caution: rgb(0x7a4f08),
+                error: rgb(0xa42424),
+                plot_line: rgb(0x262626),
+                plot_mark: rgb(0x5a5a5a),
+                plot_grid: rgb(0xb4b4b4),
+                plot_red: rgb(0xb82020),
+                plot_green: rgb(0x1c7034),
+                plot_blue: rgb(0x1f5bc4),
                 ..base
             },
             ThemeKind::Paper => Tokens {
@@ -328,10 +455,26 @@ impl Tokens {
                 star: rgb(0x3a3a3a),
                 pick: rgb(0x2a2a2a),
                 reject: rgb(0xc83434),
-                caution: rgb(0xb0761a),
+                caution: rgb(0x7a4f08),
+                error: rgb(0xa42424),
+                plot_line: rgb(0x262626),
+                plot_mark: rgb(0x5a5a5a),
+                plot_grid: rgb(0xb4b4b4),
+                plot_red: rgb(0xb82020),
+                plot_green: rgb(0x1c7034),
+                plot_blue: rgb(0x1f5bc4),
                 ..base
             },
         }
+    }
+
+    /// [`Tokens::photo_mark`] at `alpha` (what `Color32::from_white_alpha` gave).
+    pub fn mark(&self, alpha: u8) -> Color32 {
+        self.photo_mark.gamma_multiply_u8(alpha)
+    }
+    /// [`Tokens::photo_shade`] at `alpha` (what `Color32::from_black_alpha` gave).
+    pub fn shade(&self, alpha: u8) -> Color32 {
+        self.photo_shade.gamma_multiply_u8(alpha)
     }
 
     pub fn get(ctx: &egui::Context) -> Tokens {
@@ -346,13 +489,21 @@ impl Tokens {
     /// The font of a type role. Text with a job takes its role here; `font` and `semibold` stay
     /// for panels not yet moved and for drawn surfaces that compute a size.
     pub fn role(ui: &egui::Ui, role: craft::theme::TypeRole) -> FontId {
-        let style = craft::ui::runtime::env::Env::of(ui).tokens.typography.get(role);
+        Self::role_font(role, craft::ui::runtime::env::Env::of(ui).tokens.typography.get(role))
+    }
+    /// [`Self::role`] where only the context is at hand (an area, a tooltip or a painter outside a `Ui`): the role as
+    /// the app's root sets it.
+    pub fn role_ctx(ctx: &egui::Context, role: craft::theme::TypeRole) -> FontId {
+        Self::role_font(role, craft::ui::runtime::env::Env::of_root(ctx).tokens.typography.get(role))
+    }
+    /// The role's face from the framework, at the size LightCraft sets for it ([`crate::app::role_size`]).
+    fn role_font(role: craft::theme::TypeRole, style: craft::theme::TypeStyle) -> FontId {
         let family = match style.font {
             craft::theme::FontSlot::Ui => FontFamily::Proportional,
             craft::theme::FontSlot::Mono => FontFamily::Monospace,
             craft::theme::FontSlot::UiSemibold | craft::theme::FontSlot::UiCondensed => FontFamily::Name(FONT_SEMIBOLD.into()),
         };
-        FontId::new(style.size, family)
+        FontId::new(crate::app::role_size(role).unwrap_or(style.size), family)
     }
 }
 
@@ -394,6 +545,85 @@ fn install_fonts_with_craft_and_os_fallback(
     let os_locale = craft::i18n::Region::system();
     let han = han_for_locale(crate::i18n::language().code(), Some(os_locale.time.as_str()));
     OnDemandFonts::new(candidates, han).install(ctx);
+}
+
+/// Install the UI font stack with served craft-fonts faces (`fonts/ui/`) fetched on demand via
+/// `fetcher` (used on WASM; also exercised directly by tests).
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+pub(crate) fn install_fonts_with_served(
+    ctx: &egui::Context,
+    chinese: Option<&Arc<FontData>>,
+    craft: &'static [lightcraft_engine::CraftFont],
+    served: &'static [lightcraft_engine::ServedFace],
+    fetcher: Option<Arc<dyn craft::ui::fonts::FontFetcher>>,
+) {
+    use craft::ui::fonts::{Family, FontRef, I18nScripts, NoCandidates, OnDemandFonts, SystemFonts, UiFonts, han_for_locale};
+    let embedded: Vec<craft_fonts_build::EmbeddedFace> = craft
+        .iter()
+        .map(|f| craft_fonts_build::EmbeddedFace { family: f.family, style: f.style, scripts: f.scripts, index: 0, bytes: f.bytes, role: None })
+        .collect();
+    let language = crate::i18n::language();
+    // The initial downloads are planned before we insert the separately loaded SC face.
+    // Preserve the Han locale, but do not request another face for its covered script.
+    struct BrowserScripts {
+        chinese_loaded: bool,
+    }
+    impl craft::ui::fonts::LanguageScripts for BrowserScripts {
+        fn scripts(&self, language: &str) -> Vec<&'static str> {
+            let mut scripts = I18nScripts.scripts(language);
+            if self.chinese_loaded {
+                scripts.retain(|s| !matches!(*s, "Hani" | "Hans" | "Hant"));
+            }
+            scripts
+        }
+        fn han(&self, language: &str) -> Option<craft::i18n::Han> {
+            I18nScripts.han(language)
+        }
+    }
+    let prefer_chinese = chinese.is_some() && matches!(language.script(), "Hans" | "Hant");
+    let scripts = BrowserScripts { chinese_loaded: prefer_chinese };
+    let mut fonts = UiFonts::new(&scripts)
+        .ui_language(language.code())
+        .family(Family::monospace())
+        .family(Family::named(FONT_SEMIBOLD).weight(600))
+        .craft_faces(&embedded)
+        .served_faces(served)
+        .system_fonts(SystemFonts::Off);
+    if let Some(fetcher) = fetcher {
+        fonts = fonts.fetcher(fetcher);
+    }
+    // app_face replaces the suite's primary faces. Insert the separate SC fallback into
+    // the built stack instead, so the served loader also retains this order after a fetch.
+    let mut stack = fonts.stack();
+    if let Some(data) = chinese {
+        let japanese: Vec<_> = embedded
+            .iter()
+            .filter(|face| face.has_script("Jpan"))
+            .map(|face| face.name())
+            .chain(served.iter().filter(|face| face.has_script("Jpan")).map(|face| face.name()))
+            .collect();
+        for family in [FontRef::proportional(), FontRef::named(FONT_SEMIBOLD), FontRef::monospace()] {
+            let chain = stack.chain(&family);
+            let mut index = chain.len();
+            if prefer_chinese {
+                index = chain.iter().position(|name| japanese.iter().any(|jp| name.starts_with(jp))).unwrap_or(index);
+            }
+            stack.insert(&family, index, WEB_CHINESE_FONT, FontData::clone(data));
+        }
+    }
+    // UiFonts omits the optional egui monochrome faces. Keep both at fallback priority.
+    let defaults = FontDefinitions::default();
+    for name in ["NotoEmoji-Regular", "emoji-icon-font"] {
+        if let Some(data) = defaults.font_data.get(name) {
+            for family in [FontRef::proportional(), FontRef::named(FONT_SEMIBOLD), FontRef::monospace()] {
+                stack.insert(&family, stack.chain(&family).len(), name, FontData::clone(data));
+            }
+        }
+    }
+    stack.install(ctx);
+    OnDemandFonts::new(Arc::new(NoCandidates), han_for_locale(language.code(), None)).install(ctx);
+    let definitions = stack.flat_definitions();
+    ctx.data_mut(|d| d.insert_temp(installed_fonts_id(), Arc::new(definitions)));
 }
 
 fn installed_fonts_id() -> egui::Id {
@@ -556,6 +786,26 @@ pub fn framework_theme(kind: ThemeKind) -> Option<Arc<craft::theme::ThemeDef>> {
 /// The dim behind a modal dialog: the window's colours at about 45%, as LightCraft's dialogs always dimmed it.
 pub const SCRIM_ALPHA: u8 = 140;
 
+// Fixed data colours: they show something that is not interface chrome, so no theme changes them. Each is named
+// here (#5666) instead of sitting as a literal where it is drawn, and `fixed_data_colours_do_their_job`
+// checks them. Colours that are computed (a hue wheel's mesh, a slider track's gradient) or picked by the user
+// (a mask overlay, a print page, a slideshow backdrop) stay where they are made.
+
+/// The keyline round a grading wheel: darker than every hue at the wheel's rim, in every theme.
+pub const WHEEL_RIM: Color32 = Color32::from_gray(40);
+/// The tint of an import thumbnail whose file can't be imported: the picture dimmed, not a theme colour.
+pub const UNAVAILABLE_TINT: Color32 = Color32::from_gray(110);
+/// The photo drawn in a theme card (Settings, Appearance): its own colours, the same in every theme. The sky.
+pub const CARD_PHOTO_SKY: Color32 = Color32::from_rgb(0x6f, 0x8f, 0xb4);
+/// The far hill of the theme card's photo.
+pub const CARD_PHOTO_FAR_HILL: Color32 = Color32::from_rgb(0x4a, 0x55, 0x66);
+/// The near hill of the theme card's photo.
+pub const CARD_PHOTO_NEAR_HILL: Color32 = Color32::from_rgb(0x5a, 0x63, 0x72);
+/// The ground of the theme card's photo.
+pub const CARD_PHOTO_GROUND: Color32 = Color32::from_rgb(0x3d, 0x5a, 0x3a);
+/// The first filmstrip thumbnail's colour in a theme card; each further one is 8 brighter in red.
+pub const CARD_THUMB_BASE: [u8; 3] = [0x6f, 0x80, 0x8f];
+
 fn build_framework_theme(kind: ThemeKind) -> Option<craft::theme::ThemeDef> {
     use craft::theme::{ColorToken as C, ModeSeeds, Rgba, ThemeId, Variants};
     let base = craft::theme::builtins().iter().find(|theme| theme.id.as_str() == craft::theme::SUITE_DEFAULT)?;
@@ -685,6 +935,8 @@ pub fn apply_kind(ctx: &egui::Context, kind: ThemeKind) {
         s.spacing.item_spacing = egui::vec2(6.0, 4.0);
         s.spacing.button_padding = egui::vec2(8.0, 3.0);
         s.spacing.interact_size.y = 22.0;
+        // egui's own text styles, for the egui widgets that read them: exact sizes, not LightCraft text (that takes
+        // its size from the type roles)
         s.text_styles.insert(egui::TextStyle::Body, FontId::proportional(13.0));
         s.text_styles.insert(egui::TextStyle::Button, FontId::proportional(13.0));
         s.text_styles.insert(egui::TextStyle::Small, FontId::proportional(11.0));
@@ -712,7 +964,8 @@ mod tests {
 
     /// The selection ring is a mark on the grid: 3:1 or more against what it is drawn over, in
     /// every theme. The active photo's ring reads on the grid and on a selected or unselected
-    /// square-grid cell; the other selected photos' ring on the grid.
+    /// square-grid cell; the other selected photos' ring on the grid. Both also read on the
+    /// filmstrip, whose cells have no selected fill.
     #[test]
     fn selection_rings_stand_out_from_the_grid_in_every_theme() {
         for kind in ThemeKind::ALL {
@@ -720,7 +973,21 @@ mod tests {
             for (what, surface) in [("grid", t.grid_bg), ("cell", t.cell), ("selected cell", t.cell_selected)] {
                 assert!(contrast(t.ring_active, surface) >= 3.0, "{kind:?}: active ring on the {what}: {:.2}", contrast(t.ring_active, surface));
             }
-            // the selected ring also sits on a selected cell (square grid, filmstrip), label-tinted or not
+            // the filmstrip's rings sit on the strip: plain, label-tinted or hovered
+            let hover_fill = t.cell_selected.gamma_multiply(0.6);
+            let hovered = t.canvas.blend(hover_fill);
+            let mut strip = vec![("strip", t.canvas), ("hovered strip cell", hovered)];
+            for label in lightcraft_catalog::ColorLabel::ALL {
+                strip.push(("labelled strip cell", label_background(t.canvas, Some(label), true)));
+                // the label tint over the hover fill, as the filmstrip paints a hovered, labelled cell
+                strip.push(("hovered labelled strip cell", t.canvas.blend(label_background(hover_fill, Some(label), true))));
+            }
+            for (what, surface) in strip {
+                for (ring, color) in [("active", t.ring_active), ("selected", t.ring_selected)] {
+                    assert!(contrast(color, surface) >= 3.0, "{kind:?}: {ring} ring on the {what}: {:.2}", contrast(color, surface));
+                }
+            }
+            // the selected ring also sits on a selected square-grid cell, label-tinted or not
             let mut selected_cells = vec![("grid", t.grid_bg), ("selected cell", t.cell_selected)];
             for label in lightcraft_catalog::ColorLabel::ALL {
                 selected_cells.push(("labelled selected cell", label_background(t.cell_selected, Some(label), true)));
@@ -770,6 +1037,97 @@ mod tests {
                 assert!(ratio >= 4.5, "{kind:?}: {name} on pressed: {ratio:.2}");
             }
         }
+    }
+
+    /// #5666: caution and error notices read as text on the chrome, canvas and field, and white on the
+    /// accent reads, in every theme.
+    #[test]
+    fn status_text_and_text_on_accent_are_legible_in_every_theme() {
+        for kind in ThemeKind::ALL {
+            let t = Tokens::for_kind(kind);
+            for (name, ink) in [("caution", t.caution), ("error", t.error)] {
+                for (what, surface) in [("chrome", t.chrome), ("canvas", t.canvas), ("field", t.field)] {
+                    let ratio = contrast(ink, surface);
+                    assert!(ratio >= 4.5, "{kind:?}: {name} on {what}: {ratio:.2}");
+                }
+            }
+            let ratio = contrast(t.on_accent, t.accent);
+            assert!(ratio >= 4.5, "{kind:?}: on_accent on accent: {ratio:.2}");
+        }
+    }
+
+    /// #5666: the graph colours are 3:1 or more on the surfaces graphs are drawn on (the curve graph on the
+    /// canvas, the histogram on the field; the channel lines and the neutral line also on the chrome, where
+    /// the channel rings sit), in every theme.
+    #[test]
+    fn graph_colours_read_on_the_panel_in_every_theme() {
+        for kind in ThemeKind::ALL {
+            let t = Tokens::for_kind(kind);
+            for (name, ink) in [
+                ("plot_line", t.plot_line),
+                ("plot_mark", t.plot_mark),
+                ("plot_red", t.plot_red),
+                ("plot_green", t.plot_green),
+                ("plot_blue", t.plot_blue),
+            ] {
+                for (what, surface) in [("canvas", t.canvas), ("field", t.field)] {
+                    let ratio = contrast(ink, surface);
+                    assert!(ratio >= 3.0, "{kind:?}: {name} on {what}: {ratio:.2}");
+                }
+            }
+            for (name, ink) in [("plot_line", t.plot_line), ("plot_red", t.plot_red), ("plot_green", t.plot_green), ("plot_blue", t.plot_blue)] {
+                let ratio = contrast(ink, t.chrome);
+                assert!(ratio >= 3.0, "{kind:?}: {name} on chrome: {ratio:.2}");
+            }
+        }
+    }
+
+    /// #5666: the marks drawn over a photo read on the plates and veils they sit on, in every theme: text on
+    /// the face-name plate, white on the accent fill and the badge fill, and the coloured marks on the veil.
+    #[test]
+    fn marks_over_a_photo_read_on_their_plates_in_every_theme() {
+        for kind in ThemeKind::ALL {
+            let t = Tokens::for_kind(kind);
+            for (name, ink) in [("photo_text", t.photo_text), ("photo_text_dim", t.photo_text_dim)] {
+                let ratio = contrast(ink, t.photo_plate);
+                assert!(ratio >= 4.5, "{kind:?}: {name} on photo_plate: {ratio:.2}");
+            }
+            for (what, fill) in [("photo_accent_fill", t.photo_accent_fill), ("photo_error", t.photo_error)] {
+                let ratio = contrast(t.photo_mark, fill);
+                assert!(ratio >= 4.5, "{kind:?}: photo_mark on {what}: {ratio:.2}");
+            }
+            let marks = [
+                ("photo_accent", t.photo_accent),
+                ("photo_guide", t.photo_guide),
+                ("photo_include", t.photo_include),
+                ("photo_exclude", t.photo_exclude),
+                ("photo_caution", t.photo_caution),
+                ("photo_reject", t.photo_reject),
+            ];
+            for (name, ink) in marks {
+                let ratio = contrast(ink, t.photo_shade);
+                assert!(ratio >= 3.0, "{kind:?}: {name} on photo_shade: {ratio:.2}");
+            }
+        }
+    }
+
+    /// #5666: the fixed data colours do their job, whatever the theme: the wheel's rim is darker than every hue it
+    /// borders, a file that can't be imported shows clearly dimmer than one that can, and the theme card's photo
+    /// keeps its hills and ground apart from its sky.
+    #[test]
+    fn fixed_data_colours_do_their_job() {
+        let rim_hues = [(255, 0, 0), (255, 255, 0), (0, 255, 0), (0, 255, 255), (0, 0, 255), (255, 0, 255)];
+        for (r, g, b) in rim_hues {
+            let ratio = contrast(Color32::from_rgb(r, g, b), WHEEL_RIM);
+            assert!(ratio >= 1.5, "WHEEL_RIM on ({r}, {g}, {b}): {ratio:.2}");
+        }
+        let dimmed = contrast(Color32::WHITE, UNAVAILABLE_TINT);
+        assert!(dimmed >= 3.0, "UNAVAILABLE_TINT against an untinted thumbnail: {dimmed:.2}");
+        for (name, part) in [("far hill", CARD_PHOTO_FAR_HILL), ("near hill", CARD_PHOTO_NEAR_HILL), ("ground", CARD_PHOTO_GROUND)] {
+            let ratio = contrast(part, CARD_PHOTO_SKY);
+            assert!(ratio >= 1.5, "{name} against the sky: {ratio:.2}");
+        }
+        assert!(u16::from(CARD_THUMB_BASE[0]) + 8 * 4 <= 255, "the card's five thumbnails stay in range");
     }
 
     /// #5667: a control is a clear step off the panel it sits on, in every theme, and the
@@ -1068,6 +1426,43 @@ mod tests {
         set_language(Locale::En);
     }
 
+    fn web_chinese_test_face() -> Arc<FontData> {
+        let bytes = lightcraft_engine::CRAFT_FONTS
+            .iter()
+            .find(|face| face.family == "Noto Sans CJK SC" && face.style == "Regular")
+            .map_or(include_bytes!("../../../assets/fonts/Inter-Regular.ttf").as_slice(), |face| face.bytes);
+        Arc::new(FontData::from_static(bytes))
+    }
+
+    #[test]
+    fn served_stack_preserves_primary_faces_and_locale_order() {
+        static JAPANESE: &[lightcraft_engine::CraftFont] = &[lightcraft_engine::CraftFont {
+            family: "BIZ UDPGothic",
+            style: "Regular",
+            scripts: &["Jpan", "Latn"],
+            bytes: include_bytes!("../../../assets/fonts/Inter-Regular.ttf"),
+        }];
+        let chinese = web_chinese_test_face();
+        for (locale, chinese_first) in [(Locale::Ja, false), (Locale::ZhHans, true)] {
+            set_language(locale);
+            let ctx = egui::Context::default();
+            install_fonts_with_served(&ctx, Some(&chinese), JAPANESE, &[], None);
+            let definitions = ctx.data(|d| d.get_temp::<Arc<FontDefinitions>>(installed_fonts_id())).expect("installed fonts");
+            for (family, primary) in [
+                (FontFamily::Proportional, "Inter-Regular"),
+                (FontFamily::Name(FONT_SEMIBOLD.into()), "Inter-SemiBold"),
+                (FontFamily::Monospace, "Hack"),
+            ] {
+                let names = definitions.families.get(&family).expect("UI family");
+                assert_eq!(names.first().map(String::as_str), Some(primary), "{names:?}");
+                let jp = names.iter().position(|name| name.starts_with("BIZ UDPGothic")).expect("Japanese fallback");
+                let sc = names.iter().position(|name| name == WEB_CHINESE_FONT).expect("Chinese fallback");
+                assert_eq!(sc < jp, chinese_first, "{names:?}");
+            }
+        }
+        set_language(Locale::En);
+    }
+
     #[test]
     fn separate_web_chinese_face_is_available_in_every_ui_family() {
         // Simulate the WASM build, which embeds only the Japanese face. The Chinese face arrives
@@ -1309,6 +1704,131 @@ mod tests {
         let registered = on_demand_registered(&ctx);
         let _ = std::fs::remove_file(&file);
         assert!(registered.iter().any(|(_, path, _)| *path == file), "OS fallback registered the offered face: {registered:?}");
+        ctx.fonts_mut(|fonts| {
+            for family in &families {
+                let id = FontId::new(13.0, family.clone());
+                for ch in text.chars().filter(|ch| !ch.is_ascii()) {
+                    assert!(fonts.has_glyph(&id, ch), "{id:?} has {ch} (U+{:04X})", ch as u32);
+                }
+            }
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    struct FakeFetcher {
+        url: &'static str,
+        bytes: &'static [u8],
+        fetched: Arc<std::sync::Mutex<Vec<&'static str>>>,
+        pending: std::sync::Mutex<Vec<(&'static str, craft::ui::fonts::FetchDone)>>,
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl FakeFetcher {
+        fn flush(&self) {
+            let queued = self.pending.lock().map(|mut p| std::mem::take(&mut *p)).unwrap_or_default();
+            for (url, done) in queued {
+                if url == self.url {
+                    done(Ok(self.bytes.to_vec()));
+                } else {
+                    done(Err(format!("unexpected font URL: {url}")));
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl craft::ui::fonts::FontFetcher for FakeFetcher {
+        fn fetch(&self, url: &'static str, _integrity: &'static str, done: craft::ui::fonts::FetchDone) {
+            if let Ok(mut list) = self.fetched.lock() {
+                list.push(url);
+            }
+            if let Ok(mut pending) = self.pending.lock() {
+                pending.push((url, done));
+            }
+        }
+        fn now(&self) -> f64 {
+            0.0
+        }
+        fn after(&self, _seconds: f64, _wake: craft::ui::fonts::FetchWake) {}
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn loaded_chinese_does_not_prefetch_japanese_bold() {
+        static SERVED: &[lightcraft_engine::ServedFace] = &[lightcraft_engine::ServedFace {
+            family: "BIZ UDPGothic",
+            style: "Bold",
+            scripts: &["Jpan", "Latn"],
+            index: 0,
+            url: "fonts/ui/bold.ttf",
+            size: 1,
+            integrity: "",
+            coverage: &[],
+        }];
+        set_language(Locale::ZhHans);
+        for loaded in [false, true] {
+            let fetched = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let fetcher = Arc::new(FakeFetcher { url: SERVED[0].url, bytes: &[], fetched: fetched.clone(), pending: Default::default() });
+            let ctx = egui::Context::default();
+            let chinese = loaded.then(web_chinese_test_face);
+            install_fonts_with_served(&ctx, chinese.as_ref(), &[], SERVED, Some(fetcher));
+            ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+            assert_eq!(fetched.lock().unwrap().is_empty(), loaded);
+        }
+        set_language(Locale::En);
+    }
+
+    /// With no embedded `CRAFT_FONTS` and a served Devanagari face registered through
+    /// [`install_fonts_with_served`], drawing Hindi text fetches the served face on demand and
+    /// resolves every Devanagari glyph in every UI font family.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn hindi_resolves_via_served_faces() {
+        let Some(face) = lightcraft_engine::CRAFT_FONTS.iter().find(|f| f.covers("Deva")) else {
+            lightcraft_testkit::skip!(Fonts, "no Devanagari face in craft-fonts to serve");
+            return;
+        };
+        let Some(coverage) = craft_fonts_build::coverage::of_face(face.bytes, 0) else {
+            lightcraft_testkit::skip!(Fonts, "Devanagari face has no readable cmap");
+            return;
+        };
+        let url = "fonts/ui/noto-sans-devanagari/NotoSansDevanagari-Regular.ttf";
+        let coverage: &'static [u8] = Box::leak(coverage.into_boxed_slice());
+        let served: &'static [lightcraft_engine::ServedFace] = Box::leak(Box::new([lightcraft_engine::ServedFace {
+            family: face.family,
+            style: face.style,
+            scripts: face.scripts,
+            index: 0,
+            url,
+            size: face.bytes.len() as u64,
+            integrity: "",
+            coverage,
+        }]));
+        let fetched = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let fetcher = Arc::new(FakeFetcher { url, bytes: face.bytes, fetched: Arc::clone(&fetched), pending: std::sync::Mutex::default() });
+        set_language(Locale::En);
+        let ctx = egui::Context::default();
+        let chinese = web_chinese_test_face();
+        install_fonts_with_served(&ctx, Some(&chinese), &[], served, Some(Arc::clone(&fetcher) as Arc<dyn craft::ui::fonts::FontFetcher>));
+        let text = "नमस्ते दुनिया";
+        let families = [FontFamily::Proportional, FontFamily::Name(FONT_SEMIBOLD.into()), FontFamily::Monospace];
+        // Before drawing Hindi, the served face has not been fetched yet.
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |_| {});
+        frame.textures_delta.clear();
+        assert!(fetched.lock().map(|f| f.is_empty()).unwrap_or(false), "served face should not be fetched before Hindi is drawn");
+        // Drawing Hindi queues the on-demand fetch; deliver it between frames (as browser async fetch does)
+        // so `Loader::arrived` does not re-enter `egui::Context` while `run_ui` holds its lock.
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.label(text);
+        });
+        frame.textures_delta.clear();
+        fetcher.flush();
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.label(text);
+        });
+        frame.textures_delta.clear();
+        let requested = fetched.lock().map(|f| f.clone()).unwrap_or_default();
+        assert!(requested.contains(&url), "expected fetch of {url}, got {requested:?}");
         ctx.fonts_mut(|fonts| {
             for family in &families {
                 let id = FontId::new(13.0, family.clone());

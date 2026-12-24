@@ -8,13 +8,32 @@ use lightcraft_geom::{CropGeometry, CropHandle, MIN_CROP_FRACTION, Point, Rect, 
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, bool_or, cmd, f64_or, f64_req, has_active, has_clipboard, has_selection, index_req, ok, opt_crop, str_param};
-use crate::{Result, Session, media::SourceLevel};
+use crate::{Result, Session, media::SourceLevel, wb_sample};
+
+/// The optional `size` of the White Balance Selector's sample ([`wb_sample`]).
+fn size_param(p: &Value, c: &str) -> Result<usize> {
+    let invalid = || bad(c, format!("`size` must be an odd whole number from {} to {}", wb_sample::SIZE_MIN, wb_sample::SIZE_MAX));
+    match p.get("size").filter(|v| !v.is_null()) {
+        None => Ok(wb_sample::SIZE_DEFAULT),
+        Some(_) => index_req(p, "size", c).ok().filter(|n| wb_sample::valid_size(*n)).ok_or_else(invalid),
+    }
+}
 
 /// Strokes one Lens Blur refinement brush keeps (a document can't grow without bound).
 const MAX_LENS_BLUR_STROKES: usize = 2000;
 
 fn active(s: &Session, c: &str) -> Result<PhotoId> {
     s.active().ok_or_else(|| bad(c, "no active photo"))
+}
+
+fn check_infrared(s: &Session, id: PhotoId, profile: &str, command: &str) -> Result<()> {
+    if !s.catalog.photo(id).is_some_and(|p| p.fitted_look()) {
+        return Err(bad(command, "Infrared camera look requires a RAW photo whose colour is fitted from its embedded preview"));
+    }
+    if super::dcp_profiles::is_dcp_id(profile) {
+        return Err(bad(command, "An imported camera profile replaces the fitted camera look. Choose a built-in profile first."));
+    }
+    Ok(())
 }
 
 /// Modify the active photo's settings with `f` and commit (or preview during an interaction).
@@ -47,6 +66,30 @@ fn edit_naming_wb_as(
     let id = active(s, c)?;
     let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
     f(&mut d)?;
+    store_edit(s, id, d, label, names_wb, resolved)
+}
+
+/// [`edit_naming_wb_as`] for a reset or a switch: when the photo is already as asked, nothing is recorded. An empty
+/// step would make Undo seem to do nothing, and would clear Redo. During a drag it stays one more preview.
+fn edit_if_changed(
+    s: &mut Session,
+    c: &str,
+    label: &str,
+    names_wb: bool,
+    resolved: bool,
+    f: impl FnOnce(&mut DevelopSettings) -> Result<()>,
+) -> Result<Value> {
+    let id = active(s, c)?;
+    let now = s.develop_of(id).unwrap_or_default();
+    let mut d = (*now).clone();
+    f(&mut d)?;
+    if d == *now && s.interaction.as_ref().is_none_or(|i| i.photo != id) {
+        return ok();
+    }
+    store_edit(s, id, d, label, names_wb, resolved)
+}
+
+fn store_edit(s: &mut Session, id: PhotoId, d: DevelopSettings, label: &str, names_wb: bool, resolved: bool) -> Result<Value> {
     s.names_wb = names_wb;
     if resolved {
         s.set_develop_with_wb_numbers(id, d, label)?;
@@ -241,24 +284,6 @@ fn refit_crop_angle(touched: bool, before: CropGeometry, d: &mut DevelopSettings
 }
 
 const CROP_ANGLE: &str = "crop.angle";
-
-/// The mean colour of the 5×5 neighbourhood at normalized `(x, y)` of the oriented source, with
-/// `convert` applied to each pixel before the mean (a negative's positive): how the pickers (white
-/// balance, Channel Mixer Neutral) sample a point.
-fn sample_point_with(src: &lightcraft_raster::Rgb32f, d: &DevelopSettings, x: f64, y: f64, convert: impl Fn([f32; 3]) -> [f32; 3]) -> [f32; 3] {
-    let o = src.oriented(d.orientation);
-    let (cx, cy) = ((x.clamp(0.0, 1.0) * o.width as f64) as isize, (y.clamp(0.0, 1.0) * o.height as f64) as isize);
-    let mut acc = [0.0f32; 3];
-    for dy in -2..=2 {
-        for dx in -2..=2 {
-            let c = convert(o.get_clamped(cx + dx, cy + dy));
-            for i in 0..3 {
-                acc[i] += c[i] / 25.0;
-            }
-        }
-    }
-    acc
-}
 
 /// Whether a white balance mode renders its own white instead of the numbers stored on the photo: `As Shot`
 /// renders the source's as-shot white, and on a raw edited in Kelvin a named preset renders its own Kelvin / tint
@@ -641,6 +666,9 @@ pub fn specs() -> Vec<CommandSpec> {
             let info = s.source_info(id);
             let before = s.develop_of(id).unwrap_or_default();
             let mut d = merge_settings_for_photo(&before, &partial, &info).map_err(|e| bad("develop.merge", e.to_string()))?;
+            if partial.get("infrared").is_some() && d.infrared {
+                check_infrared(s, id, &d.profile.id, "develop.merge")?;
+            }
             // (a changed balance choice without a measurement of its own measures the scan again)
             super::negative::measure_for_choice(s, id, &before, &mut d, &partial, "develop.merge")?;
             // (a white balance the merge names is asked for, also during a drag: see `edit_naming_wb`)
@@ -733,7 +761,7 @@ pub fn specs() -> Vec<CommandSpec> {
             has_active,
             |s, p| {
                 let sec = section_param(p, "develop.resetSection")?;
-                edit_naming_wb(s, "develop.resetSection", &format!("Reset {}", sec.label()), sec == Section::Color, |d| {
+                edit_if_changed(s, "develop.resetSection", &format!("Reset {}", sec.label()), sec == Section::Color, false, |d| {
                     d.reset_section(sec);
                     Ok(())
                 })
@@ -746,7 +774,7 @@ pub fn specs() -> Vec<CommandSpec> {
             // (a white balance control reset on a photo on Auto sets its number and keeps the mode: the numbers are stored as
             // they are, not worked out on the photo again)
             let wb = c.starts_with("wb.");
-            edit_naming_wb_as(s, "develop.resetControl", spec.label, wb, wb, |d| {
+            edit_if_changed(s, "develop.resetControl", spec.label, wb, wb, |d| {
                 let before = d.crop.geometry;
                 controls::set(d, &c, spec.default);
                 refit_crop_angle(c == CROP_ANGLE, before, d, dims);
@@ -808,7 +836,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Find Subject",
             [],
             None,
-            "{} — selects the photo's subject with an Object mask (SAM 3) clicked where the camera focused, when the file records it, else at the likeliest subject; Lens Blur is switched on and keeps that mask in focus → {mask, point: [x,y], from: \"camera\"|\"photo\", pending?}",
+            "{} — selects the photo's subject with an Object mask (SAM 3) clicked where the camera focused, when the file records it, else at the likeliest subject; Lens Blur is switched on and keeps that mask in focus → {mask, point: [x,y], from: \"camera\"|\"photo\", pending?, activeMask, appliedMasks, maxMasks} (the last three as mask.add)",
             has_active,
             |s, _| {
                 const C: &str = "lensBlur.findSubject";
@@ -881,8 +909,10 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("develop.sectionEnabled", "Toggle Section", [], None, "{section: string, enabled: bool, interaction?: number}", has_active, |s, p| {
             let sec = str_param(p, "section").ok_or_else(|| bad("develop.sectionEnabled", "missing section"))?.to_string();
             let on = bool_or(p, "enabled", true);
-            edit(s, "develop.sectionEnabled", "Toggle Section", |d| {
-                d.set_section_enabled(&sec, on);
+            edit_if_changed(s, "develop.sectionEnabled", "Toggle Section", false, false, |d| {
+                if d.section_enabled(&sec) != on {
+                    d.set_section_enabled(&sec, on);
+                }
                 Ok(())
             })
         }),
@@ -1041,24 +1071,49 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(json!({"temp": t, "tint": tint}))
             }
         ),
-        cmd!("develop.wbPick", "White Balance Selector", [], Some("W"), "{x, y} normalized image coords of a neutral point", has_active, |s, p| {
-            let (x, y) = (f64_req(p, "x", "develop.wbPick")?, f64_req(p, "y", "develop.wbPick")?);
-            let id = active(s, "develop.wbPick")?;
-            let src = s.source_now(id, SourceLevel::Thumb).map_err(|e| bad("develop.wbPick", e))?;
-            let info = s.source_info(id);
-            let d = s.develop_of(id).unwrap_or_default();
-            let positive = lightcraft_pipeline::negative::pixel_converter(&d);
-            let patch = lightcraft_raster::Rgb32f::filled(4, 4, sample_point_with(&src, &d, x, y, positive));
-            let (t, tint) = lightcraft_pipeline::auto::auto_wb(&patch, &info);
-            edit_naming_wb(s, "develop.wbPick", "White Balance", true, |d| {
-                lightcraft_pipeline::local::normalize_wb(d, &info);
-                d.wb.mode = WbMode::Custom;
-                d.wb.temp = t;
-                d.wb.tint = tint;
-                Ok(())
-            })?;
-            Ok(json!({"temp": t, "tint": tint}))
-        }),
+        cmd!(
+            "develop.wbPick",
+            "White Balance Selector",
+            [],
+            Some("W"),
+            "{x, y, size?} normalized image coords (0..1) of a neutral point; size: the side of the sampled square in pixels of a 2560 px source, odd, 5..101 (default 25)",
+            has_active,
+            |s, p| {
+                let (x, y) = (f64_req(p, "x", "develop.wbPick")?, f64_req(p, "y", "develop.wbPick")?);
+                // (checked before the photo is read: a refused size changes nothing)
+                let size = size_param(p, "develop.wbPick")?;
+                let id = active(s, "develop.wbPick")?;
+                let (src, info) = s.wb_source_now(id, true).map_err(|e| bad("develop.wbPick", e))?;
+                let d = s.develop_of(id).unwrap_or_default();
+                let positive = lightcraft_pipeline::negative::pixel_converter(&d);
+                let side = wb_sample::actual_side(size, src.width.max(src.height));
+                let patch = lightcraft_raster::Rgb32f::filled(4, 4, wb_sample::sample_point_with(&src, d.orientation, x, y, side, positive));
+                let (t, tint) = lightcraft_pipeline::auto::auto_wb(&patch, &info);
+                edit_naming_wb(s, "develop.wbPick", "White Balance", true, |d| {
+                    lightcraft_pipeline::local::normalize_wb(d, &info);
+                    d.wb.mode = WbMode::Custom;
+                    d.wb.temp = t;
+                    d.wb.tint = tint;
+                    Ok(())
+                })?;
+                Ok(json!({"temp": t, "tint": tint}))
+            }
+        ),
+        cmd!(
+            read "develop.wbSample",
+            "White Balance Sample",
+            [],
+            None,
+            "Params: {x, y, size?} normalized image coords (0..1); size as develop.wbPick's (odd, 5..101, default 25, pixels of a 2560 px source). Returns: {size: the side of the square actually read, in the source's pixels; rgb: [r, g, b] in percent 0..100}. The mean of the pixels develop.wbPick would sample there, with the photo's current white balance applied, in sRGB: a spot that already looks neutral reads equal numbers. No exposure or tone is applied, so these are not the numbers of the rendered photo. Changes nothing",
+            has_active,
+            |s, p| {
+                let (x, y) = (f64_req(p, "x", "develop.wbSample")?, f64_req(p, "y", "develop.wbSample")?);
+                let size = size_param(p, "develop.wbSample")?;
+                let id = active(s, "develop.wbSample")?;
+                let reading = s.wb_reading_now(id, x, y, size).map_err(|e| bad("develop.wbSample", e))?;
+                Ok(json!({"size": reading.size, "rgb": reading.rgb}))
+            }
+        ),
         cmd!(
             "develop.mixerNeutralPick",
             "Channel Mixer Neutral",
@@ -1084,7 +1139,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 // region. The channel mixer itself keeps its own eye (below): `effective()` never
                 // resets it.
                 // a converted negative is picked on its positive, as the render shows it
-                let sample = sample_point_with(&src, &d, x, y, lightcraft_pipeline::negative::pixel_converter(&d));
+                // (always the 5×5 of the thumbnail-level source)
+                let sample = wb_sample::sample_point_with(&src, d.orientation, x, y, 5, lightcraft_pipeline::negative::pixel_converter(&d));
                 let c = lightcraft_pipeline::local::wb_matrix_for(&info, &d.effective()).map_or(sample, |m| {
                     [
                         m[0][0] * sample[0] + m[0][1] * sample[1] + m[0][2] * sample[2],
@@ -1169,6 +1225,30 @@ pub fn specs() -> Vec<CommandSpec> {
             }
         ),
         cmd!(
+            "develop.infrared",
+            "Infrared camera look",
+            [],
+            None,
+            "{enabled: bool} — let the active RAW's embedded preview guide infrared colour, even when it mixes channels or tints grey. Requires a fitted camera look. A poor fit can still be rejected. Does not Auto Sync.",
+            has_active,
+            |s, p| {
+                let command = "develop.infrared";
+                let id = active(s, command)?;
+                let enabled = p.get("enabled").and_then(Value::as_bool).ok_or_else(|| bad(command, "expected a boolean enabled"))?;
+                let current = s.develop_of(id).ok_or_else(|| bad(command, "no photo"))?;
+                if enabled {
+                    check_infrared(s, id, &current.profile.id, command)?;
+                }
+                if current.infrared == enabled {
+                    return ok();
+                }
+                edit(s, command, "Infrared camera look", |d| {
+                    d.infrared = enabled;
+                    Ok(())
+                })
+            }
+        ),
+        cmd!(
             "develop.profile",
             "Set Profile",
             [],
@@ -1183,14 +1263,12 @@ pub fn specs() -> Vec<CommandSpec> {
                 {
                     return Err(bad("develop.profile", format!("unknown profile `{id}`")));
                 }
-                // an imported camera profile whose file is missing or damaged: choosing it would develop with the
-                // file's own colour without saying so
-                if crate::cmd::dcp_profiles::is_dcp_id(&id) && !s.media.camera_profiles.contains_key(&id) {
-                    return Err(bad("develop.profile", format!("camera profile `{id}` can't be used: its file is missing or damaged")));
-                }
-                // the same for an imported LUT that couldn't be loaded: the photo would render with no profile
-                if s.lut_profiles.iter().any(|x| x.id == id && !x.usable(&s.media.imported_profiles)) {
-                    return Err(bad("develop.profile", format!("LUT profile `{id}` can't be used: its file is missing or damaged")));
+                // an imported camera profile whose file is missing or damaged (choosing it would develop with the
+                // file's own colour without saying so), or an imported LUT that couldn't be loaded (the photo would
+                // render with no profile)
+                if s.profile_is_missing(&id) {
+                    let kind = if crate::cmd::dcp_profiles::is_dcp_id(&id) { "camera" } else { "LUT" };
+                    return Err(bad("develop.profile", format!("{kind} profile `{id}` can't be used: its file is missing or damaged")));
                 }
                 // a profile made for one camera (`crs:CameraModelRestriction`) is for that camera's photos only: on
                 // another, it would render as no profile
@@ -1644,6 +1722,26 @@ pub fn specs() -> Vec<CommandSpec> {
                     d.geometry.upright_transform = None;
                     Ok(())
                 })
+            }
+        ),
+        cmd!(
+            "geometry.constrainCrop",
+            "Constrain Crop",
+            [],
+            None,
+            "{enabled?: bool (default: toggle)} — keep the crop inside the warped photo: turning it on tightens the stored crop until no blank corner is left → {enabled}",
+            has_active,
+            |s, p| {
+                let id = active(s, "geometry.constrainCrop")?;
+                let enabled = match p.get("enabled") {
+                    None => !s.develop_of(id).unwrap_or_default().geometry.constrain_crop,
+                    Some(v) => v.as_bool().ok_or_else(|| bad("geometry.constrainCrop", "`enabled` must be true or false"))?,
+                };
+                edit(s, "geometry.constrainCrop", "Constrain Crop", |d| {
+                    d.geometry.constrain_crop = enabled;
+                    Ok(())
+                })?;
+                Ok(json!({"enabled": enabled}))
             }
         ),
         // ---- copy / paste / sync

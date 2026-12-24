@@ -139,8 +139,7 @@ pub enum Process {
     /// clipping: past half of white a brightening gain follows a shoulder that keeps every lighter tone lighter and
     /// puts white on white, and what is already above white grows with the gain, so raising Exposure never darkens
     /// a pixel (`lightcraft_pipeline::finish::expose`, issue #4586); V1 to V19 multiply by the gain.
-    /// `ProcessVersion(20)` and `ProcessVersion(21)` name no process here (pull requests #5557 and #5563 claim
-    /// them): a saved 20 or 21 renders as V19.
+    /// `ProcessVersion(20)` and `ProcessVersion(21)` name no process: a saved 20 or 21 renders as V19.
     V22,
     /// V22, with an imported camera profile's own tone curve (a `.dcp`'s `ProfileToneCurve`) applied hue preserving
     /// on linear ProPhoto channels, as Adobe applies it, instead of on luminance
@@ -151,14 +150,21 @@ pub enum Process {
     /// render Paint like Color.
     V24,
     /// V24 with a positive cone-response floor for Bradford white balance at extreme tint (issue #5615).
-    /// `ProcessVersion(25)` is reserved by pull request #5439 and renders as V24 in this build.
+    /// `ProcessVersion(25)` names no process and renders as V24 in this build.
     V26,
+    /// V26 with the fitted camera chroma constrained along each colour ray (#3865).
+    /// `ProcessVersion(27)` is reserved by pull request #5439 and renders as V26 in this build.
+    V28,
+    /// V28 with a guided patch dark channel and a gentler Dehaze response (#1237).
+    /// Process 29 is reserved by #5563 and renders as V28 in this build.
+    V30,
 }
 
 impl Process {
     /// Every process, oldest first (`ProcessVersion(9)` names none and renders as V8; 11 and 12 name none and
-    /// render as V10; 20 and 21 name none and render as V19; 25 names none and renders as V24).
-    pub const ALL: [Process; 20] = [
+    /// render as V10; 20 and 21 name none and render as V19; 25 names none and renders as V24; 27 names none and
+    /// renders as V26; 29 renders as V28).
+    pub const ALL: [Process; 22] = [
         Process::V1,
         Process::V2,
         Process::V3,
@@ -179,8 +185,10 @@ impl Process {
         Process::V23,
         Process::V24,
         Process::V26,
+        Process::V28,
+        Process::V30,
     ];
-    pub const LATEST: Process = Process::V26;
+    pub const LATEST: Process = Process::V30;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -204,6 +212,8 @@ impl Process {
             Process::V23 => ProcessVersion(23),
             Process::V24 => ProcessVersion(24),
             Process::V26 => ProcessVersion(26),
+            Process::V28 => ProcessVersion(28),
+            Process::V30 => ProcessVersion(30),
         }
     }
 }
@@ -224,6 +234,9 @@ pub struct DevelopSettings {
     /// `hash64` (and every cached preview stays valid).
     #[serde(skip_serializing_if = "Negative::is_default")]
     pub negative: Negative,
+    /// Fit this RAW's colour to its infrared preview. This belongs to the photo, not a creative profile.
+    #[serde(skip_serializing_if = "is_false")]
+    pub infrared: bool,
     pub profile: Profile,
     pub treatment: Treatment,
     pub wb: WhiteBalance,
@@ -269,6 +282,7 @@ impl Default for DevelopSettings {
             version: SCHEMA_VERSION,
             process: ProcessVersion::LATEST,
             negative: Negative::default(),
+            infrared: false,
             profile: Profile::default(),
             treatment: Treatment::Color,
             wb: WhiteBalance::default(),
@@ -762,8 +776,19 @@ impl Default for ToneCurve {
 }
 
 impl ToneCurve {
+    /// Fewer than two distinct x values (counted as the spline counts them: finite points sorted by x,
+    /// those within 1e-9 of the one before merged, which it draws as the identity), or points on the
+    /// diagonal that reach both corners. Ends moved in along the diagonal are not: the curve holds flat
+    /// below the black point and above the white one.
     pub fn point_curve_is_identity(pts: &[Point]) -> bool {
-        pts.is_empty() || pts.iter().all(|p| (p.x - p.y).abs() < 1e-9)
+        let mut p: Vec<&Point> = pts.iter().filter(|p| p.x.is_finite() && p.y.is_finite()).collect();
+        p.sort_by(|a, b| a.x.total_cmp(&b.x));
+        p.dedup_by(|a, b| (a.x - b.x).abs() < 1e-9);
+        if p.len() < 2 {
+            return true;
+        }
+        let (lo, hi) = (p[0].x, p[p.len() - 1].x);
+        p.iter().all(|p| (p.x - p.y).abs() < 1e-9) && lo <= 1e-9 && hi >= 1.0 - 1e-9
     }
 }
 
@@ -1164,6 +1189,64 @@ impl Default for Optics {
             ai_defringe: 0.0,
             ai_defringe_on: None,
         }
+    }
+}
+
+/// Detail and local-contrast settings the camera itself recorded in the raw file, on Camera Raw's slider scale: the
+/// `camera-raw-defaults` (`crd:`) XMP that Nikon Z bodies write from their Picture Control and noise reduction
+/// (issue #6397). Camera/file data like [`EmbeddedLens`], read from the file at import and, when the Import setting
+/// asks for it, applied over the camera defaults to make the photo's import look. Nothing is stored on the photo
+/// record. `None` fields keep LightCraft's own raw default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CameraDetail {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sharpen_amount: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sharpen_radius: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sharpen_detail: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sharpen_masking: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nr_luminance: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nr_detail: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nr_contrast: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nr_color: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nr_color_detail: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nr_color_smoothness: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clarity: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub texture: Option<f64>,
+}
+
+impl CameraDetail {
+    /// The recorded values over `s`, each kept within its slider's range.
+    pub fn apply_to(&self, s: &mut DevelopSettings) {
+        let set = |slot: &mut f64, v: Option<f64>, id: &str| {
+            if let Some(v) = v.filter(|v| v.is_finite()) {
+                *slot = crate::controls::find(id).map_or(v, |c| c.clamp(v));
+            }
+        };
+        let d = &mut s.detail;
+        set(&mut d.sharpen_amount, self.sharpen_amount, "detail.sharpenAmount");
+        set(&mut d.sharpen_radius, self.sharpen_radius, "detail.sharpenRadius");
+        set(&mut d.sharpen_detail, self.sharpen_detail, "detail.sharpenDetail");
+        set(&mut d.sharpen_masking, self.sharpen_masking, "detail.sharpenMasking");
+        set(&mut d.nr_luminance, self.nr_luminance, "detail.nrLuminance");
+        set(&mut d.nr_detail, self.nr_detail, "detail.nrDetail");
+        set(&mut d.nr_contrast, self.nr_contrast, "detail.nrContrast");
+        set(&mut d.nr_color, self.nr_color, "detail.nrColor");
+        set(&mut d.nr_color_detail, self.nr_color_detail, "detail.nrColorDetail");
+        set(&mut d.nr_color_smoothness, self.nr_color_smoothness, "detail.nrColorSmoothness");
+        set(&mut s.effects.clarity, self.clarity, "effects.clarity");
+        set(&mut s.effects.texture, self.texture, "effects.texture");
     }
 }
 
