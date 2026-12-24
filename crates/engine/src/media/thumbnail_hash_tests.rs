@@ -447,6 +447,32 @@ fn a_hover_preview_key_follows_the_lens_profile() {
     let again = s.preview_job(PhotoId(1), 640, 480, true, &settings).unwrap().key;
     assert_ne!(after, again, "a different database profile");
 }
+/// The loupe asks for a hover preview only when the one it holds has another key, and draws only the one made for the
+/// photo it shows: a look hovered on one photo and then on another with the same file, size and settings (a virtual
+/// copy) needs a key of its own, or the second photo gets no preview at all.
+#[test]
+fn a_hover_preview_key_is_the_photos_own() {
+    let mut s = session();
+    let copy = Photo::new(PhotoId(2), Source::File { path: "hash-fixture.jpg".into() }, "fixture.jpg", "JPEG", 6000, 4000, "2026-01-01");
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(copy) }).unwrap();
+    let settings = s.catalog.photo(PhotoId(1)).unwrap().develop.clone();
+    let key = |s: &mut crate::Session, id: u64| s.preview_job(PhotoId(id), 640, 480, true, &settings).unwrap().key;
+    assert_ne!(key(&mut s, 1), key(&mut s, 2));
+    // …and a file that changed on disk is another picture of the same photo
+    let before = key(&mut s, 1);
+    s.catalog
+        .apply(Op::SetContent {
+            id: PhotoId(1),
+            width: 6000,
+            height: 4000,
+            file_size: 99,
+            content_hash: Some("replacement".into()),
+            preview_only: None,
+            preview_checked: String::new(),
+        })
+        .unwrap();
+    assert_ne!(before, key(&mut s, 1));
+}
 /// A panic while rendering (here in the decoder) used to end the pool's worker thread without
 /// an answer, so the view that asked showed "Rendering…" forever. It is the job's failure now,
 /// for renders and for stand-ins, answering the request it came from.
