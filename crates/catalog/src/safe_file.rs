@@ -619,7 +619,8 @@ pub fn write_new_group_durable(files: &[(&Path, &[u8])]) -> io::Result<()> {
 /// runs, without calling `FlushFileBuffers` or touching the path, while keeping an open handle for
 /// file-ID verification and handle-based discard. When the reopen is refused, the writable handle
 /// is kept and the file is synced before it is published, as a durable write is (a `durable` file
-/// is synced already). An error is that sync failing: the temp file at `tmp` is discarded.
+/// is synced already). An error is that sync failing: the temp file is discarded, by its handle or
+/// by `tmp` only while that still names it.
 #[cfg(windows)]
 fn finish_temp_writes(tmp: &Path, file: File, durable: bool) -> io::Result<File> {
     let refused = match reopen_read_only(&file) {
@@ -631,9 +632,10 @@ fn finish_temp_writes(tmp: &Path, file: File, durable: bool) -> io::Result<File>
     };
     log::warn!("{}: could not reopen it for reading only ({refused}); publishing it synced", tmp.display());
     if !durable && let Err(e) = sync_file(&file) {
-        // By name, as after a failed sync in `write_temp`: a handle-based discard needs the
-        // reopen that was just refused.
-        let _ = fs::remove_file(tmp);
+        // Never a name that something else may hold by now: by the handle when that is allowed
+        // (it needs a reopen too, which was just refused), else by name only while it still names
+        // this file. Otherwise only a hidden temp file is left, as after other failed discards.
+        let _ = discard_by_handle(tmp, &file).or_else(|_| if names_handle(tmp, &file) { fs::remove_file(tmp) } else { Ok(()) });
         return Err(e);
     }
     Ok(file)
