@@ -226,7 +226,7 @@ The older `list_commands` and `run_command` names remain callable but are not ad
 |---|---|---|
 | `command_list` | `filter?`, `enabled_only?` | Command catalog |
 | `command_run` | `id`, `params?` | Command result |
-| `command_batch` | `steps: [{id, params?}]`, `stop_on_error?` | Counts and per-step results; stops on error by default. An Edit In result with `notSaved` keeps `ok: true` and its copies, and counts as failed |
+| `command_batch` | `steps: [{id, params?}]`, `stop_on_error?` | Counts and per-step results; stops on error by default. An Edit In or `preset.import` result with `notSaved` keeps `ok: true` and its rows, and counts as failed |
 | `doc_inspect` | none | Library state and catalog counts |
 | `render_preview` | `id?`, `max_side?`, `format?` | Image; neither changes selection nor saves a file |
 

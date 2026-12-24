@@ -2,7 +2,7 @@
 //! one toast says what happened to both (issue #942).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use lightcraft_catalog::{MemStore, Store};
@@ -153,15 +153,26 @@ fn a_failed_mask_effect_save_is_said_with_its_reason() {
     assert_eq!(r["ok"], true, "{r}");
     let t = toast(&h);
     assert!(t.contains("mask effects: ") && !t.contains("Imported 1 preset") && !t.contains("No new presets"), "{t}");
+    // a divider preset alone: it is said next to the failure
+    let divider = dir.join("c.lrtemplate");
+    let text = r#"s = { id = "0", internalName = "10 ----- DETAIL ----- 10", title = "10 ----- DETAIL ----- 10",
+        type = "LocalizedAdjustmentPreset", value = { exposure2012 = 0, } }"#;
+    std::fs::write(&divider, text).unwrap();
+    h.app.ui.toast = None;
+    let r = import(&mut h, &[&divider]);
+    assert_eq!(r["ok"], true, "{r}");
+    let t = toast(&h);
+    assert!(t.contains("1 mask effect divider") && t.contains("mask effects: "), "{t}");
     drop(h);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Writes of prefs.json fail while `fail` counts down.
+/// Writes of prefs.json fail while `fail` counts down, writes of presets.json while `fail_presets` is set.
 #[derive(Clone, Default)]
 struct FailingPrefs {
     files: MemStore,
     fail: Arc<AtomicUsize>,
+    fail_presets: Arc<AtomicBool>,
 }
 
 impl Store for FailingPrefs {
@@ -172,6 +183,9 @@ impl Store for FailingPrefs {
         let left = self.fail.load(Ordering::SeqCst);
         if name == "prefs.json" && left > 0 {
             self.fail.store(left - 1, Ordering::SeqCst);
+            return Err(std::io::Error::other("disk full"));
+        }
+        if name == "presets.json" && self.fail_presets.load(Ordering::SeqCst) {
             return Err(std::io::Error::other("disk full"));
         }
         self.files.write_atomic(name, data)
@@ -218,6 +232,62 @@ fn a_recovered_save_keeps_the_import_summary_on_screen() {
     assert!(after.contains("Imported 1 preset") && !after.contains("mask effects: ") && !after.contains("will retry"), "{after}");
     assert_eq!(still, until, "{after}");
     assert!(!h.app.ui.unsaved_seen, "a later failure is announced again");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A preset and an effect in `dir`, imported into a library over `store`.
+fn import_into_failing(dir: &std::path::Path, store: &FailingPrefs) -> Headless {
+    let preset = dir.join("a.lcpreset");
+    std::fs::write(&preset, r#"{"id": "user.a", "name": "Mine", "group": "User Presets", "settings": {"light": {"exposure": 1.0}}}"#).unwrap();
+    let effect = dir.join("b.lrtemplate");
+    let text = r#"s = { id = "00000000-0000-0000-0000-000000000001", internalName = "Soft Glow", title = "Soft Glow",
+        type = "LocalizedAdjustmentPreset", value = { exposure2012 = 0.125, } }"#;
+    std::fs::write(&effect, text).unwrap();
+    let mut session = lightcraft_engine::Session::new();
+    let stores = LibraryStores { dir: "failing".into(), catalog: Box::new(MemStore::new()), files: Box::new(store.clone()), on_disk: false };
+    session.open_library_in(stores, false).unwrap();
+    let mut h = Headless::new(LightcraftApp::new(session, Services { png: None, ..Default::default() }), [1200.0, 800.0], 1.0);
+    assert!(h.settle(SETTLE), "the empty library settles before importing presets");
+    let paths = [preset.to_string_lossy().to_string(), effect.to_string_lossy().to_string()];
+    h.app.run("file.importPresets", json!({"paths": paths})).unwrap();
+    h
+}
+
+/// #6072: a save that the retry ending the command has already written is not reported as failed.
+#[test]
+fn a_save_that_recovers_before_the_summary_is_not_reported() {
+    let dir = temp_dir("effect-recovered-early");
+    let store = FailingPrefs::default();
+    store.fail.store(1, Ordering::SeqCst);
+    let mut h = import_into_failing(&dir, &store);
+    assert!(h.app.session.unsaved().is_none(), "the one failed write was retried");
+    h.step();
+    let t = toast(&h);
+    assert!(t.contains("Imported 1 preset") && !t.contains("mask effects: ") && !t.contains("will retry"), "{t}");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #6072: once prefs.json is written its failure leaves the summary, also while another library file still fails.
+#[test]
+fn a_written_prefs_file_leaves_the_summary_while_another_save_fails() {
+    let dir = temp_dir("effect-other-failing");
+    let store = FailingPrefs::default();
+    store.fail.store(2, Ordering::SeqCst);
+    store.fail_presets.store(true, Ordering::SeqCst);
+    let mut h = import_into_failing(&dir, &store);
+    let t = toast(&h);
+    assert!(t.contains("mask effects: ") && t.contains("will retry"), "{t}");
+    h.app.session.execute("library.info", &json!({})).unwrap();
+    h.step();
+    let t = toast(&h);
+    assert!(t.contains("Imported 1 preset") && !t.contains("mask effects: ") && t.contains("will retry"), "{t}");
+    store.fail_presets.store(false, Ordering::SeqCst);
+    h.app.session.execute("library.info", &json!({})).unwrap();
+    h.step();
+    let t = toast(&h);
+    assert!(t.contains("Imported 1 preset") && !t.contains("will retry"), "{t}");
     drop(h);
     let _ = std::fs::remove_dir_all(&dir);
 }

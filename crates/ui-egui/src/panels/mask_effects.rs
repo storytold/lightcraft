@@ -1002,6 +1002,11 @@ pub fn import_toast(v: &Value) -> String {
     msg
 }
 
+/// The toast part after an import that held divider presets and no effects.
+pub(crate) fn dividers_toast(n: usize) -> String {
+    crate::i18n::tr_format!("Imported {d} mask effect divider{} (Masking → Effect)", crate::i18n::plural_s(n), d = n)
+}
+
 fn imported_effects_message(n: usize) -> String {
     crate::i18n::tr_format!("Imported {e} mask effect{} (Masking → Effect)", crate::i18n::plural_s(n), e = n)
 }

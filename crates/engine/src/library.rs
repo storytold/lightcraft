@@ -1684,6 +1684,11 @@ impl Session {
         ops.or(held.map(|(_, why)| why)).or(presets).or(prefs).or(locations).map(|why| (n, why))
     }
 
+    /// Whether a `prefs.json` write (mask effects, preferences) failed and is still pending, whatever else is unsaved.
+    pub fn prefs_unsaved(&self) -> bool {
+        self.library.as_ref().is_some_and(|l| l.prefs_error.is_some())
+    }
+
     /// Save the current library and keep its work alive until the destination catalog has loaded.
     /// A failed open leaves the current library in use.
     pub fn switch_library(&mut self, dir: impl AsRef<Path>) -> Result<&LoadReport> {

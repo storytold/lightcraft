@@ -971,6 +971,20 @@ impl LightcraftApp {
             self.ui.toast = Some((notice, t + 6.0, None));
             return;
         }
+        // prefs.json is written but another save still fails: the toast drops the part about it and keeps the warning
+        if !self.session.prefs_unsaved()
+            && let Some((shown, rest)) = self.ui.toast_once_prefs_saved.take()
+            && let Some(warning) = self.unsaved_warning()
+        {
+            let now = self.tick_now();
+            if let Some((text, until, _)) = self.ui.toast.as_mut()
+                && *text == shown
+                && *until > now
+            {
+                *text = format!("{rest} · {warning}");
+                self.ui.toast_once_saved = Some((text.clone(), rest));
+            }
+        }
         match (self.session.unsaved().is_some(), self.ui.unsaved_seen) {
             (false, true) => {
                 self.ui.unsaved_seen = false;
@@ -992,8 +1006,14 @@ impl LightcraftApp {
         if self.ui.unsaved_seen {
             return None;
         }
-        let (n, e) = self.session.unsaved().map(|(n, e)| (n, e.to_string()))?;
+        let warning = self.unsaved_warning()?;
         self.ui.unsaved_seen = true;
+        Some(warning)
+    }
+
+    /// What is not written to disk and why; `None` when everything is saved.
+    fn unsaved_warning(&self) -> Option<String> {
+        let (n, e) = self.session.unsaved()?;
         Some(crate::i18n::tr_format!(
             "{n} change{} saved in memory but not written to disk: {e} — LightCraft will retry",
             if n == 1 { "" } else { "s" },
