@@ -1,4 +1,5 @@
 use super::{Align2, Color32, LightcraftApp, PhotoId, Pos2, Rect, Sense, Stroke, StrokeKind, Tokens, host, json, pos2, register, vec2};
+use crate::panels::grid::CellInteractions;
 use craft::theme::TypeRole;
 
 /// Size of the Navigator mini map (points).
@@ -169,15 +170,20 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, vie
         let padded = vp.expand2(vec2(cell_w * 4.0, 0.0));
         let start = ((padded.left() / cell_w).ceil() as usize).saturating_sub(1).min(ids.len());
         let end = ((padded.right() / cell_w) as usize).saturating_add(1).min(ids.len());
+        let clip = ui.clip_rect();
+        let interactions = CellInteractions::new(ui.ctx());
         for (i, id) in ids.iter().enumerate().take(end).skip(start) {
             let cr = cell(i);
-            // the cells begin under the grip's lowest points, which stay the grip's
-            let hit = Rect::from_min_max(pos2(cr.left(), cr.top().max(edge.bottom())), cr.max);
-            let resp = ui.interact(hit, egui::Id::unique(("film", id.0)), Sense::click_and_drag());
             let img_area = Rect::from_min_max(cr.min + vec2(10.0, 22.0), cr.max - vec2(10.0, 8.0));
             // at least the usual size; a taller strip draws its thumbnails bigger, so it asks for a picture that big
             let px = ((256.0 * ppp.min(2.0) / 2.0) as usize * 2).max(crate::panels::grid::thumb_px(img_area.width().max(img_area.height()), ppp));
             crate::panels::grid::request_thumb(app, *id, px, 8);
+            if !cr.intersects(clip) && !interactions.keeps(*id, "film", crate::thumb::Surface::Film) {
+                continue;
+            }
+            // the cells begin under the grip's lowest points, which stay the grip's
+            let hit = Rect::from_min_max(pos2(cr.left(), cr.top().max(edge.bottom())), cr.max);
+            let resp = ui.interact(hit, egui::Id::unique(("film", id.0)), Sense::click_and_drag());
             let failure = app.renderer.thumb(*id).is_none().then(|| app.renderer.thumb_failure(*id)).flatten();
             let state = app.session.selection.state_of(*id);
             let selected = state != lightcraft_engine::SelectionState::NotSelected;

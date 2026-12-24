@@ -1,4 +1,4 @@
-//! Photo Grid (justified rows) and Square Grid. Virtualized: only visible cells request thumbnails.
+//! Photo Grid (justified rows) and Square Grid. Thumbnails are prefetched around the viewport.
 
 #[cfg(test)]
 mod folder_header_boundary_flow_tests;
@@ -422,7 +422,7 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     };
     let to_top = follow == Follow::NewOrder && scroll_to.is_none();
     let mut active_seen = false;
-    let mut visible_ids = HashSet::new();
+    let mut prefetched_ids = HashSet::new();
     let mut visited = 0u64;
     // a wheel notch scrolls a third of the grid's height
     let scroll_rect = ui.available_rect_before_wrap();
@@ -443,7 +443,9 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         } else if to_top {
             ui.scroll_to_rect(Rect::from_min_size(origin, vec2(1.0, 1.0)), Some(egui::Align::Min));
         }
-        // only the rows on screen and a screen above and below it (their thumbnails are prefetched)
+        let clip = ui.clip_rect();
+        let interactions = CellInteractions::new(ui.ctx());
+        // Keep the thumbnails for the rows on screen and a screen above and below it.
         let prefetch = viewport.expand2(vec2(0.0, viewport.height()));
         for row in rows_between(&lay.rows, prefetch.top(), prefetch.bottom()) {
             for i in row.start..row.end {
@@ -452,11 +454,15 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 if !rect.intersects(prefetch) {
                     continue;
                 }
-                visible_ids.insert(id);
+                prefetched_ids.insert(id);
                 let r = rect.translate(origin.to_vec2());
                 let onscreen = rect.intersects(viewport);
                 active_seen |= onscreen && Some(id) == active;
-                cell(app, ui, id, r, CellView { square, onscreen, ppp, stack: stacks.get(&id).copied() });
+                if r.intersects(clip) || interactions.keeps(id, "cell", crate::thumb::Surface::Grid) {
+                    cell(app, ui, id, r, CellView { square, onscreen, ppp, stack: stacks.get(&id).copied() });
+                } else {
+                    request_cell_thumb(app, id, cell_image_rect(r, square), ppp, onscreen);
+                }
             }
         }
         // date headers (top to bottom); the current group's header sticks to the top while its
@@ -495,7 +501,7 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     };
     ui.ctx().data_mut(|d| d.insert_temp(seen_key, settled));
     app.caches.grid_stats.cells_visited += visited;
-    app.renderer.evict_thumbs(&visible_ids);
+    app.renderer.evict_thumbs(&prefetched_ids);
     // never painted
     let _ = (Color32::BLACK, StrokeKind::Inside, Stroke::NONE);
 }
@@ -936,6 +942,45 @@ pub(crate) fn skips_the_real_render(embedded_is_final: bool, from_embedded: bool
 /// Rendered thumbnails replacing embedded previews: after everything on screen.
 pub const BACKGROUND_THUMB_PRIORITY: u32 = 3;
 
+/// Input can still target a cell from the previous layout after a scroll or resize.
+pub(super) struct CellInteractions {
+    ids: Vec<egui::Id>,
+    accesskit: Vec<egui::accesskit::NodeId>,
+}
+
+impl CellInteractions {
+    pub(super) fn new(ctx: &egui::Context) -> Self {
+        let mut ids: Vec<_> = ctx.interaction_snapshot(|i| [i.clicked, i.long_touched, i.dragged, i.drag_stopped].into_iter().flatten().collect());
+        ids.extend(ctx.memory(|m| m.focused()));
+        let (press, accesskit) = ctx.input(|i| {
+            let requests = i.events.iter().filter_map(|event| match event {
+                egui::Event::AccessKitActionRequest(request) if request.target_tree == egui::accesskit::TreeId::ROOT => Some(request.target_node),
+                _ => None,
+            });
+            (i.pointer.any_down() || i.pointer.any_released(), requests.collect())
+        });
+        if press {
+            // Keep a held press even before egui decides whether it is a click or a drag.
+            let targets = craft::ui::runtime::pointer::with_pass_pointer(ctx, |p| p.press_targets);
+            ids.extend([targets.click, targets.drag].into_iter().flatten());
+        }
+        Self { ids, accesskit }
+    }
+
+    pub(super) fn keeps(&self, id: PhotoId, key: &str, surface: crate::thumb::Surface) -> bool {
+        if self.ids.is_empty() && self.accesskit.is_empty() {
+            return false;
+        }
+        [egui::Id::unique((key, id.0)), surface.stack_badge_id(id)]
+            .into_iter()
+            .any(|id| self.ids.contains(&id) || self.accesskit.contains(&id.accesskit_id()))
+    }
+}
+
+fn cell_image_rect(r: Rect, square: bool) -> Rect {
+    if square { Rect::from_min_max(r.min + vec2(10.0, 24.0), r.max - vec2(10.0, 10.0)) } else { r }
+}
+
 fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: CellView) {
     let CellView { square, onscreen, ppp, stack } = view;
     let t = Tokens::get(ui.ctx());
@@ -943,15 +988,12 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: 
     let state = app.session.selection.state_of(id);
     let selected = state != lightcraft_engine::SelectionState::NotSelected;
     let p = ui.painter();
-    let img_rect = if square {
+    if square {
         let base = if selected { t.cell_selected } else { t.cell };
         p.rect_filled(r, 0.0, crate::theme::label_background(base, photo.label, selected));
-        Rect::from_min_max(r.min + vec2(10.0, 24.0), r.max - vec2(10.0, 10.0))
-    } else {
-        r
-    };
+    }
     let flags = ThumbFlags { state, onscreen, ppp, aspect: photo_aspect(Some(&*photo)) };
-    let (photo_rect, failure) = paint_cell_thumbnail(app, p, &t, id, img_rect, flags);
+    let (photo_rect, failure) = paint_cell_thumbnail(app, p, &t, id, cell_image_rect(r, square), flags);
     let mut spoken = photo_spoken(&app.session.catalog, &photo);
     if thumb_loading(app, id) {
         spoken.push_str(&format!(", {}", crate::i18n::tr("Thumbnail loading")));
@@ -1012,6 +1054,11 @@ pub(crate) fn photo_spoken(catalog: &lightcraft_catalog::Catalog, photo: &lightc
     spoken
 }
 
+fn request_cell_thumb(app: &mut LightcraftApp, id: PhotoId, image: Rect, ppp: f32, onscreen: bool) {
+    let size = thumb_px(image.width().max(image.height()), ppp);
+    request_thumb(app, id, size, if onscreen { 10 } else { 5 });
+}
+
 pub(super) fn paint_cell_thumbnail(
     app: &mut LightcraftApp,
     p: &egui::Painter,
@@ -1021,8 +1068,7 @@ pub(super) fn paint_cell_thumbnail(
     flags: ThumbFlags,
 ) -> (Rect, Option<String>) {
     let ThumbFlags { state, onscreen, ppp, aspect } = flags;
-    let size = thumb_px(img_rect.width().max(img_rect.height()), ppp);
-    request_thumb(app, id, size, if onscreen { 10 } else { 5 });
+    request_cell_thumb(app, id, img_rect, ppp, onscreen);
     let (photo_rect, failure) = if let Some(tex) = app.renderer.thumb(id) {
         let [tw, th] = tex.size;
         // Preserve the decoded preview's ratio when it differs from the catalog dimensions.

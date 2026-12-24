@@ -48,6 +48,93 @@ fn widget(h: &Headless, id: &str) -> egui::Rect {
     h.app.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| *r).unwrap_or_else(|| panic!("no widget {id}"))
 }
 
+/// A cold frame asks for more thumbnails than it builds cells. On warm frames the same
+/// thumbnails survive a cache trim and can be painted as soon as the edge scrolls into view.
+#[test]
+fn offscreen_prefetch_keeps_images_without_building_cells() {
+    use crate::state::ViewMode;
+    let library = crate::tests_fixtures::SyntheticLibrary::with_photos("scroll-prefetch", 26);
+    for view in [ViewMode::PhotoGrid, ViewMode::SquareGrid, ViewMode::Detail] {
+        let film = view == ViewMode::Detail;
+        let mut app = library.app();
+        let ids = app.session.visible_cloned();
+        // No active photo, so the loupe's own look-ahead cannot supply a missing prefetch.
+        app.session.selection = Default::default();
+        app.ui.view = view;
+        app.ui.filmstrip = true;
+        app.ui.thumb_size = 300.0;
+        let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+        h.view.ctx.enable_accesskit();
+        let (area, prefix) = if film { ("filmstrip", "film") } else { ("grid:scroll", "thumb") };
+        let cell = |h: &Headless, i: usize| widget_opt(h, &format!("{prefix}:{}", ids[i].0));
+        assert!(h.step_until(T, |h| cell(h, 0).is_some()));
+        let cells = (0..ids.len()).filter(|&i| cell(&h, i).is_some()).count();
+        assert!(cells > 0 && h.app.renderer.thumb_jobs_built > cells, "{view:?}: requests extend past the visible cells");
+        assert!(h.settle(SETTLE));
+
+        let viewport = widget(&h, area);
+        let (last, edge) = (0..ids.len()).rev().find_map(|i| cell(&h, i).map(|rect| (i, rect))).expect("visible cells");
+        assert!(edge.intersects(viewport), "{view:?}: an offscreen cell was registered");
+        let next = ids[last + 1];
+        let texture = h.app.renderer.thumb(next).expect("nearby thumbnail prefetched").id();
+        h.app.renderer.evict_thumbs_within(&Default::default(), 0);
+        assert_eq!(h.app.renderer.thumb(next).map(|t| t.id()), Some(texture), "{view:?}: prefetch survives a trim");
+        assert!(h.app.renderer.thumb(*ids.last().unwrap()).is_none(), "{view:?}: prefetch stays bounded");
+
+        // Reveal part of the next row or filmstrip cell.
+        let scroll = if film {
+            json!({"dx": viewport.right() - edge.right() - edge.width() * 0.75})
+        } else {
+            json!({"dy": viewport.bottom() - edge.bottom() - edge.height() * 0.75})
+        };
+        assert_eq!(h.request("ui.move", json!({"x": viewport.center().x, "y": viewport.center().y}), T)["ok"], true);
+        assert_eq!(h.request("ui.scroll", scroll, T)["ok"], true);
+        assert!(h.settle(SETTLE));
+        let rect = cell(&h, last + 1).expect("partially visible cell");
+        let visible = rect.intersect(viewport);
+        assert!(visible.is_positive() && visible != rect, "{view:?}: the cell straddles the edge");
+        assert!(
+            h.view
+                .painted_shapes()
+                .iter()
+                .any(|s| matches!(s, egui::epaint::Shape::Mesh(m) if m.texture_id == texture && m.calc_bounds().intersects(visible))),
+            "{view:?}: the cell paints its prefetched texture"
+        );
+
+        let at = visible.center();
+        assert_eq!(h.request("ui.click", json!({"x": at.x, "y": at.y}), T)["ok"], true);
+        assert!(h.settle(SETTLE));
+        assert_eq!(h.app.session.active(), Some(next), "{view:?}: the visible part is clickable");
+        let photo = h.app.session.catalog.photo(next).unwrap();
+        let tree = h.view.accesskit.as_ref().expect("AccessKit enabled");
+        assert!(
+            tree.nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::ListItem
+                && n.label() == Some(photo.file_name.as_str())
+                && n.is_selected() == Some(true)),
+            "{view:?}: selected photo in the accessibility tree"
+        );
+    }
+}
+
+#[test]
+fn a_filmstrip_cell_scrolled_out_of_view_keeps_keyboard_focus() {
+    let mut h = demo("detail");
+    let first = h.app.session.active().unwrap();
+    let key = format!("film:{}", first.0);
+    let cell = widget(&h, &key);
+    let focus = egui::Id::unique(("film", first.0));
+    h.view.ctx.memory_mut(|m| m.request_focus(focus));
+    h.step();
+    assert_eq!(h.request("ui.move", json!({"x": cell.center().x, "y": cell.center().y}), T)["ok"], true);
+    assert_eq!(h.request("ui.scroll", json!({"dx": -2.0 * cell.width()}), T)["ok"], true);
+    assert!(h.settle(SETTLE));
+    assert!(!widget(&h, &key).intersects(widget(&h, "filmstrip")));
+    assert!(h.view.ctx.memory(|m| m.has_focus(focus)));
+    h.view.ctx.memory_mut(|m| m.surrender_focus(focus));
+    h.step();
+    assert!(widget_opt(&h, &key).is_none(), "once focus leaves, only the image is needed");
+}
+
 #[test]
 fn grid_pages_scroll_without_changing_the_selection() {
     let mut h = demo("photoGrid");
