@@ -151,6 +151,31 @@ pub fn has_adjustments(props: &Props) -> bool {
     props.keys().any(|k| k.starts_with("crs:") && !NON_ADJUSTMENT.contains(&k.split('/').next().unwrap_or(k)))
 }
 
+/// A preview can already show the tone and colour edits we import. A rating, the HasSettings
+/// flag alone, or a list of neutral sliders gives no reason to discard the camera's look.
+pub(crate) fn has_preview_adjustments(props: &Props) -> bool {
+    use lightcraft_develop::{DevelopSettings, Treatment, WbMode};
+    if !has_adjustments(props) {
+        return false;
+    }
+    // Use the importer's process-specific defaults and its handling of identity point curves.
+    let Ok(s) = DevelopSettings::from_json(&to_partial(props, Target::RawAbsolute)) else {
+        return false;
+    };
+    let c = &s.curve;
+    s.light != Default::default()
+        || s.color != Default::default()
+        || s.effects != Default::default()
+        || !s.calibration.is_neutral()
+        || !s.mixer.is_neutral()
+        || !s.grading.is_neutral()
+        || s.vignette.amount != 0.0
+        || s.treatment == Treatment::Bw
+        || s.wb.mode != WbMode::AsShot
+        || [c.shadows, c.darks, c.lights, c.highlights] != [0.0; 4]
+        || [&c.master, &c.red, &c.green, &c.blue].iter().any(|points| !points.is_empty())
+}
+
 /// An unmapped `crs:` field that cannot change how the photo renders: a digest of state
 /// LightCraft does not reuse rather than an adjustment (#3050). Lightroom writes several
 /// variants beside each other (`AutoToneDigestNoSat`, `InputDigestVersion`), so any field named

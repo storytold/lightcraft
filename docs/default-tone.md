@@ -37,7 +37,10 @@ without `ProfileToneCurve` is chosen):
    follow as before ([curve-stage.md](curve-stage.md), [mixer-stage.md](mixer-stage.md),
    [grading-stage.md](grading-stage.md)).
 
-A raw without a camera profile, a profile with a tone curve of its own, and a rendered file are unchanged.
+A DNG can also use this curve without an imported profile (#4197). When its embedded XMP carries tone or
+colour edits, its JPEG preview may already show them. Fitting the starting look to that preview would count
+the edits again at import. A DNG otherwise eligible for the fit uses the default curve from V18 and keeps
+its own colour model. A separate XMP sidecar alone leaves the fit unchanged.
 
 **The exposure offset.** The chart is a DNG with a baseline exposure of 0. For a raw of another format (RW2, ARW, NEF
 and so on) Camera Raw uses an exposure offset of its own per camera, which the file does not carry and LightCraft
@@ -94,9 +97,8 @@ With the measured grey steps instead of the fitted knots the series gives 0.69 a
   curve as it is, which on these four would be 0.3 to 1.2 lighter than Lightroom.
 - The curve is fitted for Camera Raw's process version 2012 (`crs:ProcessVersion` 11.0), one chart, grey steps up to
   the DNG's white. Above white it rolls off as V5's camera curves do, not as measured.
-- Smart previews are built without the imported camera profile, so a photo whose original is offline renders
-  without the profile, and so without this curve, until the original is back (as before). Building smart previews
-  with the selected profile would lift this; it is a change of its own.
+- Smart previews omit imported camera profiles. A DNG that uses the default curve because of embedded edits
+  retains that choice offline. An older preview keeps its previous look until rebuilt from the original.
 
 ## Revision history
 
@@ -106,3 +108,4 @@ With the measured grey steps instead of the fitted knots the series gives 0.69 a
 | 2026-11-24 | minor | The base curve is 12 fitted knots instead of the measured grey steps |
 | 2026-12-03 | patch | Renumbered from V9 to V17, on top of V16: main retired 9 |
 | 2026-12-03 | patch | Renumbered from V17 to V18, on top of V17: main took 17 for Apple ProRAW (#4196) |
+| 2026-12-24 | patch | Use the default curve for DNGs whose embedded edits rule out preview fitting (#4197) |

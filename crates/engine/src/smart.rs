@@ -362,9 +362,8 @@ struct SmartFacts {
     lens_attenuation: Option<lightcraft_develop::EmbeddedVignette>,
     camera_color: Option<lightcraft_pipeline::CameraColor>,
     local_tone: Option<lightcraft_pipeline::local_tone::LocalTone>,
-    /// `SourceInfo::default_tone`. Smart previews are built without the photo's camera profile, so this is `None` for
-    /// them today and an offline photo renders on its stored camera tone (`docs/default-tone.md`); recorded so a
-    /// preview built with the profile can carry it without a format change.
+    /// `SourceInfo::default_tone`. Smart previews are built without the photo's imported camera profile,
+    /// but can still carry the default-tone offset of a DNG whose embedded edits prevented a preview fit.
     #[serde(default)]
     default_tone: Option<f32>,
     /// Apple ProRAW's profile curve for Lightroom's tone chain (absent before version 4: such a
