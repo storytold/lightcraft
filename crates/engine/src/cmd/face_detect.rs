@@ -225,14 +225,15 @@ pub(crate) fn gpu_json(s: &Session) -> Value {
     // A model can also give the GPU up on its own, with the device still fine for the other one (issue #6601).
     // (a detector being loaded holds the lock: Settings draws this every frame and must not wait for it)
     let detection = LOADED.try_lock().ok().and_then(|l| l.as_ref().and_then(|(_, d)| d.net().dropped()));
+    // the state outlives the model: an unloaded recogniser runs nowhere
     #[cfg(not(target_arch = "wasm32"))]
-    let recognition = s.faces.embedder.as_ref().and_then(|(_, e)| e.net().dropped());
+    let recognition = s.faces.embedder.as_ref().and_then(|(_, e)| gpu_state("recognition", broken.as_deref().or(e.net().dropped().as_deref())));
     #[cfg(target_arch = "wasm32")]
-    let recognition: Option<String> = None;
+    let recognition = gpu_state("recognition", None);
     json!({
         "cpuOnly": cpu_only(s),
         "detection": gpu_state("detection", broken.as_deref().or(detection.as_deref())),
-        "recognition": gpu_state("recognition", broken.as_deref().or(recognition.as_deref())),
+        "recognition": recognition,
     })
 }
 
