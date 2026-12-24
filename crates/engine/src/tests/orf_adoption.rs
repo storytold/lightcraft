@@ -8,6 +8,7 @@ use serde_json::json;
 
 use crate::Session;
 use crate::export::{ExportFormat, ExportOptions, Resize, export_photo};
+use crate::files::tests::{compressed_orf, sensor_orf};
 use crate::media::SourceLevel;
 
 fn corpus(name: &str) -> Option<PathBuf> {
@@ -18,6 +19,27 @@ fn corpus(name: &str) -> Option<PathBuf> {
         return None;
     }
     Some(file)
+}
+
+#[test]
+fn folder_import_keeps_same_stem_orf_and_ori_as_separate_sensor_originals() {
+    let dir = super::TestDir::new("orf-ori-import");
+    let originals = [("camera.ORF", sensor_orf()), ("camera.ORI", compressed_orf())];
+    for (name, bytes) in &originals {
+        std::fs::write(dir.join(name), bytes).unwrap();
+    }
+
+    let mut s = Session::new().with_fs();
+    let imported = s.execute("library.import", &json!({"paths": [dir.to_string_lossy()]})).unwrap();
+    assert_eq!(imported["imported"].as_array().unwrap().len(), originals.len(), "{imported}");
+    assert!(imported["failed"].as_array().unwrap().is_empty(), "{imported}");
+    for (name, _) in originals {
+        let photo = s.catalog.photos().find(|p| p.file_name == name).unwrap_or_else(|| panic!("{name} missing"));
+        assert_eq!(photo.format, "ORF", "{name}");
+        assert!(photo.develops_raw(), "{name}");
+        let source = s.media.source_ref(photo, SourceLevel::Thumb).load_source().unwrap();
+        assert!(source.info.unwrap().raw && !source.from_proxy, "{name}");
+    }
 }
 
 #[test]
@@ -101,7 +123,7 @@ fn revisiting_a_local_folder_recovers_compressed_orfs_in_place() {
     use lightcraft_catalog::{APP_VERSION, Op};
     let dir = super::TestDir::new("orf-local-upgrade");
     let file = dir.join("camera.ORF");
-    std::fs::write(&file, crate::files::tests::compressed_orf()).unwrap();
+    std::fs::write(&file, compressed_orf()).unwrap();
     let mut s = Session::new().with_fs();
     let browse = json!({"path": file.parent().unwrap()});
     assert_eq!(s.execute("library.browse", &browse).unwrap()["new"], 1);
