@@ -280,6 +280,7 @@ struct PlannedConversion {
 
 fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "photo.convertToDng";
+    s.refuse_while_trashing(C)?;
     let mut seen = std::collections::HashSet::new();
     let ids: Vec<_> = s.targets(p)?.into_iter().filter(|id| seen.insert(*id)).collect();
     let mut prepared = false;
@@ -545,6 +546,7 @@ pub fn specs() -> Vec<CommandSpec> {
 /// A photo that fails after another got its copy is reported in the result's `notMade`, not as an error.
 fn edit_external(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "photo.editExternal";
+    s.refuse_while_trashing(C)?;
     let mut ids = s.targets(p)?;
     // one copy a photo, however often `ids` names it: never both copied and in `notMade`
     let mut named = std::collections::HashSet::new();
@@ -1118,6 +1120,7 @@ fn reload(s: &mut Session, p: &Value) -> Result<Value> {
 /// same settings, metadata, rating, flag, label and albums. → {ids}
 fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "photo.duplicate";
+    s.refuse_while_trashing(C)?;
     let mut made = Vec::new();
     for id in s.targets(p)? {
         let Some(ph) = s.catalog.photo(id).map(|p| (**p).clone()) else { continue };

@@ -2,6 +2,12 @@
 
 ## 0.24.0 (2026-12-24)
 
+### Album dialogs keep to the library they were opened in
+- Rename Album left open while another library opened (from the menu bar, or by an agent) renamed the album with the
+  same number in that library, and a new smart album was made there with rules that could name that library's albums.
+  Both now change nothing and say why, and a new album, folder or smart album from the filter asked for inside a folder
+  closes with the library it was asked in.
+
 ### A preset's preview on the next photo
 - Resting the pointer on a preset or profile now previews it on every photo. After a preview on one photo, the same
   preset on another photo with the same settings and size (the next shot of a series, a virtual copy) showed no
@@ -90,6 +96,13 @@
 - After Assisted Culling, the note that a photo is the best of its burst, or in one, now shows in your language
   where a translation exists. Before, it stayed in English in every language.
 
+### Ctrl+Shift+H no longer starts an HDR merge (Windows and Linux)
+- Ctrl+Shift+H ran two commands: it showed or hid the Histogram, and with two or more photos selected it also
+  started an HDR merge with the last settings. It is now the Histogram's key only, and HDR with Last Settings is
+  on Ctrl+Alt+H. The macOS app keeps its keys; the web app uses the new one on every system.
+- On Windows and Linux, giving a command a Ctrl key that a merge command has now takes the key from the merge
+  command, as it does for every other command.
+
 ### A Location changed in another app is read from the sidecar
 - **Read Metadata from File**, import and folder synchronisation now take a photo's **Location** from the sidecar's
   standard property (`Iptc4xmpCore:Location`). Before, when another app had changed it, LightCraft kept the value it
@@ -165,6 +178,11 @@
   `id` was not a whole number (`id=7.5`, `id=IMG_7`, or `"id": "7"` in a script). It is now an error, as it already
   was in the desktop app. Leaving `id` out still renders the active photo.
 
+### Name boxes find people by any part of their name
+- Naming a face now also offers named people whose name contains what you type, so "jane" finds "Doe, Jane" too.
+  Names that start with it still come first. This works in the unnamed faces' name box and in the one under a face
+  in Detail.
+
 ### Saved locations count library photos only
 - For agents and scripts, a saved location's `photos` count and the ids from `map.location.photos` and
   `map.folder.photos` (without `inView`) no longer include photos that were only browsed in Local and never added to
@@ -175,6 +193,17 @@
 - Right-click a mask in the Masks panel and choose **Delete All Masks** (right under Delete Mask) to remove every mask
   of the photo at once, for example after trying several AI masks. It is one undo step, so Undo brings all of them
   back (issue #2466).
+
+### Reduce motion stops the scroll bounce
+- With **Settings ▸ Interface ▸ Reduce motion** on, a trackpad or touch scroll that reaches the edge of a list or
+  panel now stops there instead of pulling past it and springing back (issue #5737). Only trackpad and touch scrolls
+  ever bounced; mouse wheels and scroll bars are not affected. A trackpad scroll that reaches the end of a list inside
+  a scrolling panel now carries on into the panel, as a mouse wheel does. With Reduce motion off, scrolling bounces
+  as before.
+
+### People: longer lists
+- Unnamed faces lists up to 3,000 faces, where it stopped at 600, and **More** on a person's page lists up to 1,000
+  look-alikes, where it stopped at 120.
 
 ### Move Files to Trash from automation
 - `photo.trashFiles` removes the selected photos or the photos named in `ids` from the library and moves
@@ -277,6 +306,23 @@
   with that photo when another one is clicked while the file dialog is open, and does nothing, with a message, when
   another library was opened in the meantime. Agents: `photo.locate {"id": 12}` names the photo; without `id` it is
   the active one.
+
+### Copy Before's Settings to After keeps the crop and rotation
+- View ▸ Before/After ▸ **Copy Before's Settings to After** and **Swap Before and After Settings** now give the photo
+  what the Before side shows: the Before adjustments in the photo's current crop and rotation. Before, they also
+  put back the crop and rotation the Before settings were saved with, so a photo cropped or turned since then lost
+  its framing (for the default Before, the import state, it went back to uncropped and unrotated).
+
+### Less work for the filter bar while faces are found
+- The filter bar's camera, lens, keyword and film lists were made again from the whole library after any change to a
+  photo's metadata, such as each photo the background face scan found faces in, or a new title. They are now made
+  again only when a camera, lens, film note or keyword changed, or a photo came or went (part of issue #5537).
+
+### Slider drags with Lens Blur on do less work
+- Dragging Exposure no longer renders the blur again at every step, unless a mask sets the focus or has a blur of its
+  own (it may select by brightness). With the focus on the photo's subject, sliders that come after the blur, such as
+  Contrast, also no longer estimate the subject from the whole photo at every step. The picture is the same
+  (issue #5346).
 
 ### A clearer selection in the filmstrip
 - A selected thumbnail in the filmstrip now has a ring set a little apart from the picture, in place of the grey

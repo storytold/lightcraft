@@ -155,7 +155,7 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
                 "album": {"type": "integer", "description": "Also add to this album id"},
                 "mode": {"type": "string", "enum": ["add", "copy", "move"], "description": "add (default) = reference the files in place; copy = copy them into `destination` (default: the library's Originals/); move = as copy, then each original and its XMP sidecars are removed from the source once the copy is verified and catalogued (duplicates and failures keep their sources; `kept` lists sources left in place and why; undo leaves the moved files at the destination)"},
                 "destination": {"type": "string", "description": "Copy or move: destination folder"},
-                "event": {"type": "string", "description": "Event name for this import, required when organize or rename uses {event}. It cannot add folder levels."},
+                "event": {"type": "string", "description": "Event name for this import, required when organize or rename uses {event}. Enter {event} to keep that text literally. It cannot add folder levels."},
                 "backup": {"type": "string", "description": "Copy or move: also copy each file into this folder, under the same folders and name as in the destination, verified like the main copy (off when absent). `backups` lists the copies made; `backupFailed` lists photos imported without one and why (a move keeps their originals). Must be outside the destination"},
                 "organize": {"type": "string", "description": "Copy or move: folders inside the destination — date (YYYY/YYYY-MM-DD, default), month (YYYY/YYYY-MM), yearMonth (YYYY-MM), flat, or a folder template such as {date:%Y}/{date:%Y%m%d} (→ 2026/20260114; the template's / make the levels, tokens as for rename; relative, no ..). Dated by capture time"},
                 "missingDate": {"type": "string", "enum": ["file", "unknown", "zero"], "description": "Copy or move without a capture date: file (file date then import date, default), unknown (Unknown Date folder) or zero (0000-00 folder). Ignored for flat."},
@@ -638,6 +638,14 @@ pub fn tool_definitions(backend: &mut dyn Backend, with_commands: bool) -> (Vec<
 
 fn exec(b: &mut dyn Backend, command: &str, params: Value) -> Result<Value, String> {
     use serde::Deserialize;
+    if command == "library.import" && matches!(params["mode"].as_str(), Some("copy" | "move")) {
+        let event = params["event"].as_str().unwrap_or_default();
+        if params["organize"].as_str().is_some_and(|t| lightcraft_engine::import::folder_substitutes_event(t, event))
+            || params["rename"].as_str().is_some_and(|t| lightcraft_engine::import::substitutes_event(t, event))
+        {
+            return b.import_requiring("event", params);
+        }
+    }
     let needs_confirmation = if command == "catalog.query"
         && let Some(filter) = params.get("filter").filter(|f| f.get("missing").is_some() || f.get("ruleSet").is_some())
     {

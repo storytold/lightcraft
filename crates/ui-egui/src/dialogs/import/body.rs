@@ -451,7 +451,7 @@ fn body_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) 
             native_tag_help(ui, "importRename", &mut d.rename, rename_id);
         }
         import_unknown_tags_warning(ui, &d.rename);
-        if d.needs_event() {
+        if d.needs_event(app) {
             field(ui, "Event name", |ui| {
                 controls::text(ui, "field:importEvent", "Event name", &mut d.event, "For this import only", f32::INFINITY);
             });
@@ -855,7 +855,7 @@ pub fn example_backup(app: &LightcraftApp, d: &ImportDialog) -> Option<String> {
 /// The first selected photo's folders and name as the import gives them, under `root`.
 fn example_under(app: &LightcraftApp, d: &ImportDialog, root: String) -> Option<String> {
     let event = d.event.trim();
-    if d.needs_event() && event.is_empty() {
+    if d.needs_event(app) && event.is_empty() {
         return None;
     }
     let c = d.candidates.iter().zip(&d.checked).enumerate().find(|(i, (_, on))| **on && d.importable(*i)).map(|(_, (c, _))| c)?;

@@ -1732,7 +1732,7 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             |s, p| {
                 if let crate::import::Organize::Template(t) = organization("library.autoImport", p)?
-                    && crate::import::uses_event(&t)
+                    && crate::import::folder_substitutes_event(&t, "")
                 {
                     return Err(bad("library.autoImport", "the {event} tag requires a manual import"));
                 }
