@@ -1370,8 +1370,8 @@ impl Journal {
     /// Whether `ops` hold what a reader of the library's older format cannot replay, so a snapshot
     /// must upgrade it first: source facts before v18, measured lens shading before v20, smart album
     /// filters on missing metadata before v21, film notes and film rules before v25, DNG origins before v27,
-    /// Fujifilm recipes before v28, and enabled infrared settings before v30. Check each change against its own
-    /// minimum version. Always false when the library is in this build's format. Other format changes need not
+    /// Fujifilm recipes before v28, enabled infrared settings before v30, and country codes before v31. Check each
+    /// change against its own minimum version. Always false when the library is in this build's format. Other format changes need not
     /// block writes when an upgrade is deferred.
     pub fn needs_snapshot_for(&self, ops: &[Op]) -> bool {
         let Some(behind) = self.behind else { return false };

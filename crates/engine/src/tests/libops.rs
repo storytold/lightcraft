@@ -30,6 +30,28 @@ fn set_meta_says_a_country_code_stays_in_the_library() {
     assert!(coded["note"].as_str().is_some_and(|n| n.contains("countryCode") && n.contains("not saved in files")), "{coded}");
     let plain = s.execute("photo.setMeta", &json!({"ids": [id], "city": "Paris"})).unwrap();
     assert!(plain.get("note").is_none(), "{plain}");
+    // no code was kept: neither clearing one, nor pasting from a photo without one, says so
+    let cleared = s.execute("photo.setMeta", &json!({"ids": [id], "countryCode": ""})).unwrap();
+    assert!(cleared.get("note").is_none(), "{cleared}");
+    s.execute("library.select", &json!({"ids": [id]})).unwrap();
+    s.execute("photo.copyMetadata", &json!({})).unwrap();
+    let other = s.visible_cloned()[1].0;
+    let pasted = s.execute("photo.pasteMetadata", &json!({"ids": [other]})).unwrap();
+    assert_eq!(pasted["changed"], 1, "{pasted}");
+    assert!(pasted.get("note").is_none(), "{pasted}");
+}
+
+/// A paste onto a photo that already has everything copied still makes its keywords the recent ones.
+#[test]
+fn paste_metadata_a_photo_already_has_still_updates_recent_keywords() {
+    let mut s = Session::with_demo();
+    let id = s.visible_cloned()[0].0;
+    s.execute("photo.setMeta", &json!({"ids": [id], "keywords": ["harbour"]})).unwrap();
+    s.execute("library.select", &json!({"ids": [id]})).unwrap();
+    s.execute("photo.copyMetadata", &json!({})).unwrap();
+    s.recent_keywords.clear();
+    s.execute("photo.pasteMetadata", &json!({"ids": [id]})).unwrap();
+    assert!(s.recent_keywords.iter().any(|k| k == "harbour"), "{:?}", s.recent_keywords);
 }
 
 /// A country code that is not a string is refused before any photo changes, and one that is set shows in All Metadata.

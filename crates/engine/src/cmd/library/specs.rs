@@ -1088,6 +1088,8 @@ pub fn specs() -> Vec<CommandSpec> {
                         .map(|k| lightcraft_catalog::keywords::clean(&k))
                         .filter_map(|k| s.catalog.check_keyword_name(&k).err().map(|e| (k, e.to_string())))
                         .collect();
+                    let code_only =
+                        country_code.is_some() && p.as_object().is_some_and(|o| o.keys().all(|k| matches!(k.as_str(), "ids" | "id" | "countryCode")));
                     let mut ops = Vec::new();
                     let mut owned = Vec::new();
                     for id in targets {
@@ -1154,12 +1156,13 @@ pub fn specs() -> Vec<CommandSpec> {
                         if !removed.is_empty() {
                             m.keywords.retain(|x| !removed.contains(&clean(x).to_lowercase()));
                         }
-                        // (a position given is written to the sidecar even when the library already holds it)
-                        if country_code.is_some() && gps.is_none() {
+                        if code_only && m == ph.meta {
                             // the code it already has: no empty undo step, which would clear the redo history
-                            if m != ph.meta {
-                                ops.push(Op::set_meta(ph, m));
-                            }
+                            continue;
+                        }
+                        // (a position given is written to the sidecar even when the library already holds it)
+                        if gps.is_none() && country_code.as_ref().is_some_and(|cc| *cc != ph.meta.country_code) {
+                            ops.push(Op::set_meta(ph, m));
                         } else {
                             ops.push(Op::SetMeta { id, meta: Box::new(m) });
                         }
@@ -1178,7 +1181,9 @@ pub fn specs() -> Vec<CommandSpec> {
                         crate::cmd::keywords::note_recent(s, &added);
                     }
                     let mut out = json!({"changed": n});
-                    if let (Some(_), Some(note)) = (country_code, lightcraft_catalog::Meta::COUNTRY_CODE_LIBRARY_ONLY) {
+                    if country_code.is_some_and(|cc| !cc.is_empty())
+                        && let Some(note) = lightcraft_catalog::Meta::COUNTRY_CODE_LIBRARY_ONLY
+                    {
                         out["note"] = json!(format!("countryCode {note}: kept in the library, not saved in files yet"));
                     }
                     Ok(out)
