@@ -474,14 +474,21 @@ machine without a hardware GPU (a VM, a container) every GPU test skips.
 ```sh
 log="$(mktemp -d)/gpu-skips.jsonl"   # a new private directory; an absolute path, as tests run in crates/gpu
 LIGHTCRAFT_GPU_ALLOW_SOFTWARE=1 LIGHTCRAFT_SKIP_LOG="$log" cargo test -p lightcraft-gpu --tests
-grep '"need":"gpu"' "$log" | grep -v -e 'lost on purpose' -e 'memory never ran out'   # no output: only the two below skipped
+grep '"need":"gpu"' "$log"   # only the tests that can't run on a software adapter, below
 ```
 
 `cargo xtask ci` does this by itself when the probe finds only a software adapter (step
-`gpu-software`, #3516; under `--quick` when `lightcraft-gpu` changed; not when a backend's probe
-failed, as that backend may have the hardware adapter), so the CI gate runs the
-equivalence tests on lavapipe, and fails if a GPU test still skips other than those listed in
-`SOFTWARE_ADAPTER_SKIPS` (`xtask/src/ci_report.rs`), by name, with why they can't run there.
+`gpu-software`, #3516), so the CI gate runs the equivalence tests on lavapipe. It runs in test
+shard 1 (`ci --shard 1/N`, with `--affected` only when `lightcraft-gpu` is affected), in a full
+`ci`, and under `--quick` when `lightcraft-gpu` changed; never on the lint leg, and not when a
+backend's probe failed, as that backend may have the hardware adapter. It reruns the workspace
+build's `lightcraft-gpu` test binaries, so the model runners (`denoise`, `sam`) are in them. It
+fails if a GPU test skips other than those that can't run on a software adapter, listed in
+`xtask/src/ci_report.rs`: `SOFTWARE_ADAPTER_SKIPS` by name, with why (a device lost on purpose,
+running out of device memory, the window's device, the face kernels), and
+`SOFTWARE_ADAPTER_SKIP_MODULES`, the model runners' modules (`nn`, `bm3d`, `sam3`), whose own
+devices refuse a software adapter whatever the opt-in: a skip there passes only with that
+refusal as its reason.
 
 - **Linux:** Mesa's lavapipe (Vulkan; `mesa-vulkan-drivers` on Debian and Ubuntu). Its storage
   bindings stop at 128 MiB (the WebGPU default), so the two big-source tests use a 117 MiB source:
