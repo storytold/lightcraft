@@ -78,7 +78,7 @@ USAGE:
                              --opt addToPhotos=true --opt photosAlbum=NAME (macOS: then add
                              the file to Apple Photos, into that album)
         --profile-folders use the camera profiles of the camera profile folders (the
-                             per-user one, LIGHTCRAFT_DCP_DIRS and Settings ▸ Profiles): a raw with no
+                             per-user one, LIGHTCRAFT_DCP_DIRS and Settings > Profiles): a raw with no
                              camera profile chosen develops with its camera's of the default name set
                              there; prints what the scan found
   lightcraft-cli snapshot [OPTIONS] [FILES/FOLDERS…]
