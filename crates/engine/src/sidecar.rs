@@ -1210,6 +1210,18 @@ pub const GPS_OWNED: &[&str] = &["exif:GPSLatitude", "exif:GPSLongitude", "exif:
 /// capture time is removed from the sidecar, as [`GPS_OWNED`] does for the position.
 pub const CAPTURED_OWNED: &[&str] = &["exif:DateTimeOriginal", "photoshop:DateCreated"];
 
+/// Before the profile id in [`lightcraft_catalog::Photo::sidecar_read_profile`] when the sidecar beside the file was
+/// read into a photo whose file never was: without it, the record of such a photo is of the copy a catalog import has.
+const READ_BESIDE_FILE: &str = "file:";
+
+/// The profile `p` had when another app's sidecar was last read into it, and whether that sidecar was the one beside its
+/// file, not the copy a catalog import has for an absent file. (A photo whose file was never read has no content hash.)
+pub(crate) fn sidecar_read(p: &Photo) -> Option<(&str, bool)> {
+    let at_read = p.sidecar_read_profile.as_deref()?;
+    let marked = at_read.strip_prefix(READ_BESIDE_FILE);
+    Some((marked.unwrap_or(at_read), marked.is_some() || crate::cmd::missing::stored_hash(p).is_some()))
+}
+
 /// What a sidecar save knows of the photo's profile, to tell whether the profile reference (`crs:Look`) in the existing
 /// sidecar still stands ([`sidecar_contents`], [`look_reference_replaced`]).
 pub(crate) struct ProfileAtSave<'a> {
@@ -1917,12 +1929,12 @@ impl Session {
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
         let err = |e: std::io::Error| EngineError::Other(format!("{}: {e}", path.display()));
         let (gps_owned, captured_owned) = (self.gps_edited.contains(&id), self.captured_edited.contains(&id));
-        let read = p.sidecar_read_profile.is_some();
+        let read = sidecar_read(p);
+        let recorded = read.is_some();
         let profile = ProfileAtSave {
             known: self.profile_reference_known(&p.develop),
-            at_read: p.sidecar_read_profile.as_deref(),
-            // (a photo whose file was never read has no content hash)
-            read: read && crate::cmd::missing::stored_hash(p).is_some(),
+            at_read: read.map(|(profile, _)| profile),
+            read: read.is_some_and(|(_, beside_file)| beside_file),
             luts: &self.lut_profiles,
         };
         let (data, merged, backup) =
@@ -1930,7 +1942,7 @@ impl Session {
         write_atomic(&path, data.as_bytes()).map_err(err)?;
         self.note_sidecar_write(&path, data.as_bytes());
         // our develop settings now stand beside the reference: from here on they say which profile it stood beside
-        if read && let Err(e) = self.apply_system(Op::SetSidecarReadProfile { id, profile: None }) {
+        if recorded && let Err(e) = self.apply_system(Op::SetSidecarReadProfile { id, profile: None }) {
             log::warn!("{}: the profile read with its sidecar stays recorded: {e}", path.display());
         }
         Ok(SidecarSaved { path, merged, backup })
@@ -2001,6 +2013,11 @@ impl Session {
         let sc = sc.resolve_label(&self.catalog);
         let mut q = (**p).clone();
         let merged = merge_into(&mut q, &sc, &self.lut_profiles, &(self.clock)());
+        if crate::cmd::missing::stored_hash(p).is_none()
+            && let Some(at_read) = &mut q.sidecar_read_profile
+        {
+            at_read.insert_str(0, READ_BESIDE_FILE);
+        }
         if merged.kept_own_profile {
             self.note_kept_own_profile(id);
         }
