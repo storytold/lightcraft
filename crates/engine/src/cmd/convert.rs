@@ -516,7 +516,7 @@ fn relink_converted_source<'a>(
             format: Some(info.format.clone()),
             kind: Some(info.kind),
         });
-        ops.extend(content_facts_op(copy.id, copy, &info.format, info));
+        ops.extend(content_facts_ops(copy.id, copy, &info.format, info));
         ops.extend(reload_wb_op(copy, info, &info.meta.camera, false));
         ops.extend(fuji_recipe_op(copy, &info.meta));
         let lens = converted_lens(copy, info);
@@ -720,21 +720,19 @@ pub(crate) fn content_op(id: lightcraft_catalog::PhotoId, ph: &lightcraft_catalo
         format: Some(info.format.clone()),
         kind: Some(info.kind),
     });
-    match (classification, content_facts_op(id, ph, format, info)) {
-        (Some(classification), Some(content)) => Some(Op::Batch { ops: vec![classification, content] }),
-        (Some(op), None) | (None, Some(op)) => Some(op),
-        (None, None) => None,
-    }
+    let mut ops: Vec<Op> = classification.into_iter().chain(content_facts_ops(id, ph, format, info)).collect();
+    if ops.len() > 1 { Some(Op::Batch { ops }) } else { ops.pop() }
 }
 
 /// Content facts after a caller's classification change, stamped for its effective format. With the first read of a
 /// file, the record of a catalog import's own copy of the sidecar goes: nothing has read the one beside the file.
-pub(crate) fn content_facts_op(
+/// The ops go flat into the caller's batch, where a checked redo finds the content facts ([`crate::CheckedDngRedo`]).
+pub(crate) fn content_facts_ops(
     id: lightcraft_catalog::PhotoId,
     ph: &lightcraft_catalog::Photo,
     format: &str,
     info: &crate::media::ProbeInfo,
-) -> Option<Op> {
+) -> Vec<Op> {
     let preview_checked = if info.kind == MediaKind::Raw
         && info.preview_only.is_none()
         && !format.eq_ignore_ascii_case("ORF")
@@ -749,7 +747,10 @@ pub(crate) fn content_facts_op(
         && (info.width, info.height) == (ph.width, ph.height)
         && info.preview_only == ph.preview_only
         && preview_checked == ph.content_stamp();
-    let content = Op::SetContent {
+    if same {
+        return Vec::new();
+    }
+    let mut ops = vec![Op::SetContent {
         id,
         width: info.width,
         height: info.height,
@@ -757,12 +758,12 @@ pub(crate) fn content_facts_op(
         content_hash: info.content_hash.clone(),
         preview_only: info.preview_only.clone(),
         preview_checked,
-    };
+    }];
     let first_read = super::missing::stored_hash(ph).is_none() && info.content_hash.is_some();
-    (!same).then(|| match crate::sidecar::sidecar_read(ph) {
-        Some((_, false)) if first_read => Op::Batch { ops: vec![content, Op::SetSidecarReadProfile { id, profile: None }] },
-        _ => content,
-    })
+    if first_read && matches!(crate::sidecar::sidecar_read(ph), Some((_, false))) {
+        ops.push(Op::SetSidecarReadProfile { id, profile: None });
+    }
+    ops
 }
 
 /// Fill empty camera fields. Only a current probe may replace the file's recipe.
