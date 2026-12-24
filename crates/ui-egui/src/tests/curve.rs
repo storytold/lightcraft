@@ -217,22 +217,24 @@ fn dragging_a_point_between_close_neighbours_does_not_panic() {
 }
 
 /// A point close to a neighbour (points from a file) keeps its place when it is dragged down: it was put midway
-/// between two close neighbours, or a full gap away from one, which changed the curve sideways too.
+/// between two close neighbours, or a full gap away from one, which changed the curve sideways too. A drag towards the
+/// close neighbour doesn't bring it any closer.
 #[test]
 fn dragging_a_crowded_point_down_leaves_it_at_its_x() {
-    for next in [0.515, 0.8] {
+    for (next, dx) in [(0.515, 0.0), (0.8, 0.0), (0.515, -0.05), (0.8, -0.05)] {
         let mut h = curve_open("master");
         let points = [[0.0, 0.0], [0.5, 0.2], [0.502, 0.6], [next, 0.9], [1.0, 1.0]];
         exec(&mut h, "develop.curve", json!({"channel": "master", "points": points}));
         h.step();
         let side = curve_side(&mut h);
-        let r = h.request("ui.dragWidget", json!({"id": "curve", "fx": 0.502, "fy": 0.4, "dx": 0.0, "dy": 0.1 * side, "steps": 8}), T);
+        let r = h.request("ui.dragWidget", json!({"id": "curve", "fx": 0.502, "fy": 0.4, "dx": dx * side, "dy": 0.1 * side, "steps": 8}), T);
         assert_eq!(r["ok"], true, "{r}");
         h.step();
         let c = pts(&develop(&h).curve.master);
         assert!(c[2].1 < 0.55, "the point was dragged down: {c:?}");
-        // (as near as the pointer's own place on the graph)
-        assert!((c[2].0 - 0.502).abs() < 0.003, "and not sideways: {c:?}");
+        // (to the right, as near as the pointer's own place on the graph)
+        let right = c[2].0 - 0.502;
+        assert!(right > -1e-6 && right < 0.003, "and not sideways: {c:?}");
         assert_eq!((c[1], c[3].0), ((0.5, 0.2), next), "the neighbours stay: {c:?}");
     }
 }
