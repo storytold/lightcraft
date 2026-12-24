@@ -1807,6 +1807,67 @@ fn camera_creator_promotion_keeps_a_failed_read_local_for_retry() {
 }
 
 #[test]
+fn camera_creator_promotion_waits_for_a_readable_sidecar() {
+    let dir = temp_dir("creator-sidecar-retry");
+    let [same, replaced, complex] = ["same.png", "changed.png", "deep.png"].map(|name| dir.join(name));
+    let mut s = Session::new().with_fs();
+    s.open_library(dir.join("library"), false).unwrap();
+    s.execute(
+        "library.preferences",
+        &json!({"import":{
+            "useCreatorRules":true,"creatorRules":[{"make":"Studio","model":"X2","creator":"Team"}]
+        }}),
+    )
+    .unwrap();
+    let camera = lightcraft_meta::Metadata { make: Some("Studio".into()), model: Some("X2".into()), ..Default::default() };
+    let packet = lightcraft_meta::write_xmp(&camera, None);
+    write_png_with_metadata(&same, 1, None, Some(&packet));
+    write_png(&replaced, 2);
+    write_png_with_metadata(&complex, 3, None, Some(&packet));
+    let paths = json!([same, replaced, complex]);
+    s.execute("library.import", &json!({"paths":paths,"local":true})).unwrap();
+    let ids =
+        [&same, &replaced, &complex].map(|path| s.catalog.photos().find(|p| p.file_name == path.file_name().unwrap().to_string_lossy()).unwrap().id);
+
+    // Check both the size-preserving promotion and the full probe of a replacement.
+    write_png_with_metadata(&replaced, 2, None, Some(&packet));
+    std::fs::write(same.with_extension("xmp"), [0xff, 0xfe, 0xff]).unwrap();
+    std::fs::write(replaced.with_extension("xmp"), "<x:xmpmeta><rdf:RDF></x:xmpmeta>").unwrap();
+    std::fs::write(complex.with_extension("xmp"), "<a>".repeat(1000)).unwrap();
+    let report = s.execute("library.import", &json!({"paths":paths})).unwrap();
+    for id in ids {
+        let photo = s.catalog.photo(id).unwrap();
+        assert!(
+            photo.local && photo.meta.creator.is_empty(),
+            "a broken sidecar must not authorize a camera credit for {}: {report}",
+            photo.file_name
+        );
+    }
+    assert_eq!(report["failed"].as_array().unwrap().len(), ids.len());
+    assert!(report["imported"].as_array().unwrap().is_empty());
+
+    let credit = lightcraft_meta::Metadata { artist: Some("From sidecar".into()), ..Default::default() };
+    for path in [same, replaced, complex] {
+        std::fs::write(path.with_extension("xmp"), lightcraft_meta::write_xmp(&credit, None)).unwrap();
+    }
+    s.execute("library.import", &json!({"paths":paths})).unwrap();
+    for id in ids {
+        let photo = s.catalog.photo(id).unwrap();
+        assert!(!photo.local && photo.meta.creator == "From sidecar");
+    }
+
+    // A readable packet with no creator still permits the rule.
+    let blank = dir.join("blank.png");
+    write_png_with_metadata(&blank, 4, None, Some(&packet));
+    s.execute("library.import", &json!({"paths":[blank],"local":true})).unwrap();
+    std::fs::write(blank.with_extension("xmp"), packet).unwrap();
+    s.execute("library.import", &json!({"paths":[blank]})).unwrap();
+    let photo = s.catalog.photos().find(|p| p.file_name == "blank.png").unwrap();
+    assert!(!photo.local && photo.meta.creator == "Team");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn camera_creator_rules_enabled_after_preparation_wait_until_the_next_import() {
     use crate::import::{ImportJob, commit_prepared};
     let dir = temp_dir("creator-promotion-settings");

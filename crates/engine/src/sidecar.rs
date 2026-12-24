@@ -211,11 +211,26 @@ pub fn parse_sidecar(xmp: &str, target: crate::crs::Target) -> std::result::Resu
 }
 
 /// Read just the creator when promoting a Local photo. A blank sidecar
-/// value leaves the embedded credit in place.
-pub(crate) fn promotion_creator(path: &Path) -> Option<String> {
-    let bytes = crate::read_file::read_regular(path, SIDECAR_READ_MAX).ok()?;
-    let packet = lightcraft_meta::parse_xmp(std::str::from_utf8(&bytes).ok()?).ok()?;
-    packet.metadata.artist.filter(|name| !name.trim().is_empty())
+/// value leaves the embedded credit in place. If we cannot check the
+/// sidecar, a camera rule must not fill in a different person's name.
+pub(crate) fn promotion_creator(path: &Path) -> std::result::Result<Option<String>, String> {
+    let bytes = crate::read_file::read_regular(path, SIDECAR_READ_MAX).map_err(|e| e.to_string())?;
+    let text = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
+    let packet = lightcraft_meta::parse_xmp(text).map_err(|e| e.to_string())?;
+    let credit = packet.metadata.artist.filter(|name| !name.trim().is_empty());
+    if credit.is_none() {
+        // The metadata reader recovers from mismatched or truncated tags.
+        // Check the XML without building another tree before inferring a name.
+        let mut xml = craft_xml::Options { strict: true, ..Default::default() }.events(&bytes);
+        let mut has_root = false;
+        while let Some(event) = xml.next().map_err(|e| e.to_string())? {
+            has_root |= matches!(event, craft_xml::Event::Start { .. });
+        }
+        if !has_root {
+            return Err("The sidecar contains no XML document.".into());
+        }
+    }
+    Ok(credit)
 }
 
 /// [`parse_sidecar`], reading face regions that don't say how the photo was turned in the frame `frame` says.

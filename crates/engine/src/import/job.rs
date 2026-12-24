@@ -225,6 +225,15 @@ fn normalize_import_path(path: &str) -> String {
     if cfg!(windows) { path.to_lowercase() } else { path }
 }
 
+fn apply_sidecar_creator(info: &mut ProbeInfo, sidecar: Option<&Path>) -> Result<(), String> {
+    let Some(path) = sidecar else { return Ok(()) };
+    let credit = crate::sidecar::promotion_creator(path).map_err(|e| format!("Could not check the creator in {}: {e}", path.display()))?;
+    if let Some(name) = credit {
+        info.meta.creator = name;
+    }
+    Ok(())
+}
+
 impl ImportJob {
     /// Snapshot what an import with `opts` needs from the session (no file-system calls). Takes
     /// the probes a preceding scan left ([`Session::import_probes`]).
@@ -423,6 +432,17 @@ impl ImportJob {
             .collect()
     }
 
+    /// The promotion reserved its path and hash before the sidecar check.
+    /// A failed or cancelled check leaves the photo in Local for retry.
+    fn release_promotion(&mut self, path: &str) {
+        if let Some((_, local, hash)) = self.by_path.get_mut(path) {
+            *local = true;
+            if let Some(h) = hash {
+                self.by_hash.remove(h);
+            }
+        }
+    }
+
     /// Resolve the shared sidecar with all incoming files present, only
     /// reading credits for photos that actually join the library.
     fn check_local_sidecars(
@@ -445,7 +465,6 @@ impl ImportJob {
             .collect();
         let mut packets = sidecars_of(&paths, cancel, |path| self.listed.find_for_import(stems, self.naming, path)).into_iter();
         // A cancelled worker still hands off the completed part of the batch.
-        // Only release reservations for promotions that didn't get their check.
         let mut unfinished = std::collections::HashSet::new();
         out.items.retain_mut(|item| {
             let PreparedItem::Promote(id, _, fresh) = item else { return true };
@@ -454,18 +473,16 @@ impl ImportJob {
             if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                 out.cut_short = true;
                 unfinished.insert(*id);
-                if let Some((_, local, hash)) = self.by_path.get_mut(&path) {
-                    *local = true;
-                    if let Some(h) = hash {
-                        self.by_hash.remove(h);
-                    }
-                }
+                self.release_promotion(&path);
                 return false;
             }
-            if let Some(credit) = packet.as_deref().and_then(crate::sidecar::promotion_creator) {
-                info.meta.creator = credit;
+            match apply_sidecar_creator(&mut info, packet.as_deref()) {
+                Ok(()) => *fresh = Some(Box::new(info)),
+                Err(error) => {
+                    self.release_promotion(&path);
+                    *item = PreparedItem::Failed(path, error);
+                }
             }
-            *fresh = Some(Box::new(info));
             true
         });
         // A later file can be a duplicate solely because of an earlier
@@ -635,9 +652,11 @@ impl ImportJob {
                 // Reuse the batch's stem ownership. Only the credit is being
                 // filled, so leave all the browsed photo's other edits alone.
                 if self.creator_checks.as_ref().is_some_and(|ids| ids.contains(&id))
-                    && let Some(credit) = found_sidecar.as_deref().and_then(crate::sidecar::promotion_creator)
+                    && let Err(error) = apply_sidecar_creator(&mut info, found_sidecar.as_deref())
                 {
-                    info.meta.creator = credit;
+                    self.done.fetch_add(1, Relaxed);
+                    plan.slots.push(Slot::Item(PreparedItem::Failed(path, error)));
+                    continue;
                 }
                 if let Some(h) = &info.content_hash {
                     self.by_hash.insert(h.clone(), Some(id));
