@@ -100,6 +100,11 @@
 - Closing LightCraft while a mask component's name was being edited reopened that name field on the next launch, on
   any photo with a matching mask. The unfinished rename is now dropped when the app closes.
 
+### Assisted Culling counts a photo and its virtual copy as one shot
+- A photo and its virtual copy were grouped as a burst of two look-alike shots, and one of them could be picked as
+  the best. By themselves they are no burst now. When there are real look-alike shots, the copy joins the burst its
+  photo is in.
+
 ### Move the Vectorscope and Waveform where you want them
 - Each scope's settings menu can move it to its own column, below the photo view or into a floating window, and back
   under the histogram. A scope in its own panel grows with the panel and stays up with any tool open. Its place is
