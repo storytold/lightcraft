@@ -1304,3 +1304,8 @@ pub fn slider_has_focus(ctx: &egui::Context) -> bool {
     let focused = ctx.memory(|m| m.focused());
     focused.is_some() && focused == ctx.data(|d| d.get_temp::<egui::Id>(focused_slider_key()))
 }
+
+#[cfg(test)]
+pub(crate) fn slider_builds() -> usize {
+    slider::BUILDS.with(std::cell::Cell::get)
+}
