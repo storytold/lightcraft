@@ -89,8 +89,9 @@ renders them. Editing the photo's look later does not recompute a mask (click ag
 
 ### Pasting settings with masks
 
-When **Masking** is included in copied settings, **Paste Edit Settings**, **Paste Selected
-Settings** and **Paste Settings from Previous** recompute every Object and Describe component
+When **Masking** is pasted (it was copied, or it is ticked in **Paste Selected Settings** although
+the copy left it out), **Paste Edit Settings**, **Paste Selected Settings** and **Paste Settings
+from Previous** recompute every Object and Describe component
 on each destination photo, using its pasted look. Local adjustments, component names,
 Add/Subtract/Intersect, inversion, Edge and manual components are preserved. The source photo's
 segmentation and detail patches are not reused. Object masks reuse their normalized include/exclude
