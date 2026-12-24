@@ -1635,6 +1635,13 @@ fn up_down_key(app: &mut LightcraftApp, ctx: &egui::Context, f: &str) {
     if over_slider(app, ctx) {
         return;
     }
+    // Finish an open drag before measuring: its commit can reorder the photos, and the distance is for the
+    // photos the engine will step through (after a reorder the layout is stale, so this steps one photo).
+    // A brush stroke goes first, as `run` does before the step.
+    app.cancel_brush_gesture();
+    if app.try_end_drag().is_err() {
+        return;
+    }
     match crate::panels::grid::row_distance(app, f == "library.down") {
         Some(0) => {}
         Some(rows) => {
