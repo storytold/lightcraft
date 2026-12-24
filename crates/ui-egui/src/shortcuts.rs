@@ -1635,16 +1635,24 @@ fn up_down_key(app: &mut LightcraftApp, ctx: &egui::Context, f: &str) {
     if over_slider(app, ctx) {
         return;
     }
-    // Finish an open drag before measuring: its commit can reorder the photos, and the distance is for the
-    // photos the engine will step through (after a reorder the layout is stale, so this steps one photo).
-    // A brush stroke goes first, as `run` does before the step.
+    // Measure while the grid still matches the photos: finishing an open drag commits an edit, which gives
+    // the view a new generation (and can reorder it), so the layout and the distance no longer fit after it.
+    let moved = crate::panels::grid::row_move(app, f == "library.down");
+    let drag_open = app.session.interaction.is_some();
+    // A brush stroke ends first, as `run` does before the step.
     app.cancel_brush_gesture();
     if app.try_end_drag().is_err() {
         return;
     }
-    match crate::panels::grid::row_distance(app, f == "library.down") {
-        Some(0) => {}
-        Some(rows) => {
+    match moved {
+        Some((_, 0)) => {}
+        // After a drag the distance is for the old list: go to the photo the user saw below / above, when
+        // the view still shows it, else step one photo.
+        Some((id, _)) if drag_open => {
+            let (_, ids) = app.session.visible_shared();
+            let _ = if ids.contains(&id) { app.run("library.select", json!({"ids": [id.0], "active": id.0})) } else { app.run(f, json!({})) };
+        }
+        Some((_, rows)) => {
             let _ = app.run(f, json!({"rows": rows}));
         }
         None => {

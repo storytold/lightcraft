@@ -680,10 +680,11 @@ pub fn vertical_neighbor(lay: &GridLayout, i: usize, down: bool) -> Option<usize
     (target.start..target.end).filter_map(|k| Some((k, (lay.cells.get(k)?.center().x - x).abs()))).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(k, _)| k)
 }
 
-/// Up / Down in the grids: how many photos `library.up` / `library.down` move to reach the cell
-/// above / below the active one in the grid as last laid out; None when the grid isn't laid out
-/// for the current photos (the filmstrip then steps one photo).
-pub fn row_distance(app: &mut LightcraftApp, down: bool) -> Option<u64> {
+/// Up / Down in the grids: the photo in the cell above / below the active one in the grid as last
+/// laid out, and how many photos `library.up` / `library.down` move to reach it; None when the
+/// grid isn't laid out for the current photos (the filmstrip then steps one photo). A cell that
+/// stays put (top / bottom row) is the active photo itself, 0 photos away.
+pub fn row_move(app: &mut LightcraftApp, down: bool) -> Option<(PhotoId, u64)> {
     if !matches!(app.ui.view, ViewMode::PhotoGrid | ViewMode::SquareGrid) {
         return None;
     }
@@ -696,7 +697,7 @@ pub fn row_distance(app: &mut LightcraftApp, down: bool) -> Option<u64> {
     let i = app.session.visible_position(generation, &ids, active)?;
     // at the top / bottom row there's no cell to go to: stay put rather than step sideways
     let j = vertical_neighbor(lay, i, down).unwrap_or(i);
-    Some(j.abs_diff(i) as u64)
+    Some((*ids.get(j)?, j.abs_diff(i) as u64))
 }
 
 /// One row of cells: `cells[start..end]`, between `top` and `bottom`.
