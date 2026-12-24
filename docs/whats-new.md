@@ -119,6 +119,11 @@
 - Closing LightCraft while a mask component's name was being edited reopened that name field on the next launch, on
   any photo with a matching mask. The unfinished rename is now dropped when the app closes.
 
+### Assisted Culling no longer freezes the window
+- Assisted Culling now reads the photos in the background, several at a time. The activity stack counts them, and its
+  ✕ stops the run without changing any score or flag. Before, the window did not respond until the last photo was
+  read, which took minutes for a large selection (issue #1251).
+
 ### Assisted Culling counts a photo and its virtual copy as one shot
 - A photo and its virtual copy were grouped as a burst of two look-alike shots, and one of them could be picked as
   the best. By themselves they are no burst now. When there are real look-alike shots, the copy joins the burst its

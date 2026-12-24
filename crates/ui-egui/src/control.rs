@@ -545,6 +545,12 @@ fn on_worker(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, params: &Va
             }
         }
     }
+    if id == "photo.analyze" {
+        // reads every photo: on worker threads, answered when it is done
+        let started = crate::cull_task::ask(app, params, req.reply.clone());
+        ctx.request_repaint();
+        return Some(started);
+    }
     if id == "library.findSimilar" {
         // reads every photo: on a worker thread, answered when it is done
         let started = crate::find_similar::ask(app, params, req.reply.clone());

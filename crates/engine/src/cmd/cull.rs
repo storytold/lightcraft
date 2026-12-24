@@ -2,12 +2,74 @@
 //! together (bursts) and mark the sharpest of each group; optionally reject blurry ones and pick
 //! each group's best, and stack each burst with its best photo on top. Scores are kept on the
 //! photos (rules / smart albums: `sharpness`, `bestOfGroup`).
+//!
+//! Culling reads every photo it is given, so it is split for the app to do that on worker threads
+//! (issue #1251: it froze the window until the last photo was read): [`plan`] checks the parameters
+//! and lists the photos (no file-system calls), [`measure`] reads them without the session
+//! (cancellable, with progress) and [`apply`] groups, flags and saves in one undo step. The command
+//! itself (the CLI, MCP without an app) does all of them at once.
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use lightcraft_catalog::{Analysis, Flag, Op, PhotoId};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, cmd};
+use crate::media::{SourceLevel, SourceRef, content_key};
 use crate::{Result, Session};
+
+/// The kind of the row in the activity stack that culling on worker threads holds.
+pub const KIND: &str = "cull";
+
+/// Whether culling can start (the command's `enabled`): one at a time.
+pub fn no_cull_running(s: &Session) -> std::result::Result<(), String> {
+    if s.activity.list().iter().any(|r| r.kind == KIND) { Err("Assisted Culling is already running".to_string()) } else { Ok(()) }
+}
+
+/// What culling is asked to do with what it measures.
+#[derive(Debug)]
+pub struct Cull {
+    reject_below: Option<f32>,
+    pick_best: bool,
+    gap: f64,
+    same: f32,
+    stack_groups: bool,
+    reset: bool,
+}
+
+/// A photo to read, and the content it had when culling started.
+struct Shot {
+    id: PhotoId,
+    key: String,
+    source: SourceRef,
+}
+
+/// The photos culling has to read.
+pub struct Reads(Vec<Shot>);
+
+impl Reads {
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+struct Scores {
+    sharpness: f32,
+    clipped: f32,
+    signature: [f32; 64],
+}
+
+/// What reading one photo gave.
+pub struct Measured {
+    id: PhotoId,
+    key: String,
+    scores: std::result::Result<Scores, String>,
+}
 
 /// Seconds between shots of the same burst at most (default of `burstGap`).
 const BURST_GAP: f64 = 10.0;
@@ -77,7 +139,8 @@ fn group_bursts(rows: &[Row], auto: &[usize], shot: impl Fn(usize) -> PhotoId, m
     group_of
 }
 
-fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
+/// What `p` asks for and the photos it is about, each once. No file-system calls.
+pub fn plan(s: &mut Session, p: &Value) -> Result<(Cull, Reads)> {
     let ids: Vec<PhotoId> = if p.get("ids").is_some() || s.selection.ids.len() > 1 { s.targets(p)? } else { s.visible_cloned() };
     // a photo listed twice is one photo, not a burst of two look-alikes (first occurrence kept)
     let mut seen = std::collections::HashSet::new();
@@ -93,17 +156,70 @@ fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let stack_groups = flag_param("stackGroups")?;
     let reset = flag_param("resetBursts")?;
-    // measure (thumbnail-level sources: fast, and enough for focus at 512 px)
+    let reads = ids
+        .into_iter()
+        .filter_map(|id| s.catalog.photo(id).map(|p| Shot { id, key: content_key(p), source: s.media.source_ref(p, SourceLevel::Thumb) }))
+        .collect();
+    Ok((Cull { reject_below, pick_best, gap, same, stack_groups, reset }, Reads(reads)))
+}
+
+/// Read and score what [`plan`] listed, several photos at once (thumbnail-level sources: fast, and
+/// enough for focus at 512 px). Doesn't touch the session. `progress(done)` is called from the
+/// threads doing the reading; once `cancel` is set no further file is started. In the order of
+/// `reads`. A decoder's panic is that photo's failure, not the run's.
+pub fn measure(reads: Reads, cancel: &AtomicBool, progress: &(dyn Fn(usize) + Sync)) -> Vec<Measured> {
+    use lightcraft_pipeline::cull;
+    let found = Mutex::new(Vec::with_capacity(reads.len()));
+    let done = AtomicUsize::new(0);
+    let lanes = crate::export::export_parallelism(reads.len());
+    let queue = Mutex::new(reads.0.into_iter().enumerate());
+    let work = || {
+        while !cancel.load(Ordering::Relaxed) {
+            let next = queue.lock().unwrap_or_else(PoisonError::into_inner).next();
+            let Some((at, shot)) = next else { break };
+            let scores = crate::guard::catch("Assisted Culling", || {
+                crate::memory::in_background(|| shot.source.load_source()).map(|r| Scores {
+                    sharpness: cull::sharpness(&r.image),
+                    clipped: cull::clipped(&r.image),
+                    signature: cull::signature(&r.image),
+                })
+            })
+            .unwrap_or_else(Err);
+            found.lock().unwrap_or_else(PoisonError::into_inner).push((at, Measured { id: shot.id, key: shot.key, scores }));
+            progress(done.fetch_add(1, Ordering::Relaxed).saturating_add(1));
+        }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    std::thread::scope(|sc| {
+        for k in 1..lanes.max(1) {
+            // a lane that can't start leaves its photos to the others (and to this thread)
+            if std::thread::Builder::new().name(format!("cull-{k}")).spawn_scoped(sc, work).is_err() {
+                break;
+            }
+        }
+        work();
+    });
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = lanes;
+        work();
+    }
+    let mut found = found.into_inner().unwrap_or_else(PoisonError::into_inner);
+    found.sort_by_key(|(at, _)| *at);
+    found.into_iter().map(|(_, m)| m).collect()
+}
+
+/// Group, flag and save what [`measure`] found, in one undo step. A photo that was removed or whose
+/// file changed since the [`plan`] is left out; flags set meanwhile are respected as they are now.
+pub fn apply(s: &mut Session, cull: &Cull, measured: Vec<Measured>) -> Result<Value> {
+    let Cull { reject_below, pick_best, gap, same, stack_groups, reset } = *cull;
     let mut rows: Vec<Row> = Vec::new();
     let mut failed = Vec::new();
-    for id in ids {
-        match s.source_now(id, crate::media::SourceLevel::Thumb) {
-            Ok(src) => {
-                let t = s.catalog.photo(id).and_then(|p| p.captured.as_deref().and_then(secs));
-                use lightcraft_pipeline::cull;
-                rows.push((id, t, cull::sharpness(&src), cull::clipped(&src), cull::signature(&src)));
-            }
-            Err(e) => failed.push(json!([id.0, e])),
+    for m in measured {
+        let Some(photo) = s.catalog.photo(m.id).filter(|p| content_key(p) == m.key) else { continue };
+        match m.scores {
+            Ok(v) => rows.push((m.id, photo.captured.as_deref().and_then(secs), v.sharpness, v.clipped, v.signature)),
+            Err(e) => failed.push(json!([m.id.0, e])),
         }
     }
     // bursts: consecutive (by capture time) look-alike shots
@@ -206,6 +322,13 @@ fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let kept = kept.iter().filter(|k| k.is_some()).count();
     Ok(json!({"photos": out, "groups": best.len(), "kept": kept, "stacks": stacks, "rejected": rejected, "picked": picked, "failed": failed}))
+}
+
+/// Assisted Culling in one go, on the calling thread.
+fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
+    let (cull, reads) = plan(s, p)?;
+    let measured = measure(reads, &AtomicBool::new(false), &|_| {});
+    apply(s, &cull, measured)
 }
 
 /// A photo now hidden inside a collapsed stack must not stay the active one: its stack's top
@@ -421,7 +544,7 @@ pub fn specs() -> Vec<CommandSpec> {
             [],
             None,
             "{ids?, rejectBelow?: sharpness 0..100, pickBest?: bool, stackGroups?: bool (false), burstGap?: seconds 0..86400 (10), similarity?: 0..1 (0.93), resetBursts?: bool (false)} — score the selected photos (else all in view) for focus (0..100) and clipping, group look-alike shots (signature similarity at least `similarity`) taken at most `burstGap` seconds apart and mark the sharpest of each; optionally reject blurry photos, pick each group's best and, with `stackGroups`, stack each burst collapsed with its sharpest photo on top (photos already in a stack stay put: the rest of a burst is stacked when two or more remain). Photos whose burst was arranged by hand (`photo.moveToBurst`) keep their burst, place and pick and are only scored again, unless `resetBursts`; one undo step → {photos: [{id, sharpness, clipped, group, best, byHand}], groups, kept, stacks, rejected, picked, failed}",
-            always,
+            no_cull_running,
             analyze
         ),
         cmd!(
