@@ -2768,7 +2768,6 @@
   "Accept and Install": "Sutikti ir įdiegti",
   "Removes colour fringes of every hue with a trained model. Install one first, in Settings under AI Defringe.": "Pašalina įvairių spalvų pakraščius naudodamas išmokytą modelį. Pirmiausia įdiekite modelį nustatymų skiltyje „DI spalvinių pakraščių šalinimas“.",
   "This build of LightCraft can't run AI models.": "Ši „LightCraft“ versija negali vykdyti DI modelių.",
-  "This build has nowhere to keep face models, so the model list is not available. (The desktop app has.)": "Šioje programos versijoje nėra vietos veidų modeliams saugoti, todėl modelių sąrašas nepasiekiamas. Šią galimybę turi darbalaukio programa.",
   "Removing fringes… {pct}%": "Šalinami spalviniai pakraščiai… {pct}%",
   "AI Defringe failed: {why}": "Nepavyko pašalinti spalvinių pakraščių naudojant DI: {why}",
   "Licence: {licence}": "Licencija: {licence}",
