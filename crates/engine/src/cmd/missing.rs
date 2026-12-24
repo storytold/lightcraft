@@ -228,6 +228,7 @@ pub(crate) fn redo_relink(cat: &Catalog, op: Op) -> Op {
 
 fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "photo.relink";
+    s.refuse_while_trashing(C)?;
     let id = super::photo_id(p, C)?.or(s.active()).ok_or_else(|| bad(C, "no photo (give `id`)"))?;
     let path = str_param(p, "path").ok_or_else(|| bad(C, "missing `path`"))?;
     let abs = std::path::absolute(path).map_err(|e| bad(C, e.to_string()))?;
@@ -1050,10 +1051,11 @@ pub fn hash_param(p: &Value, default: bool) -> std::result::Result<bool, String>
 /// `library.findMissingOnOtherDrives {hash?, paths?}`: [`plan_other_drives`] over [`drive_roots`], relinked in one undo step.
 fn find_missing_on_other_drives(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "library.findMissingOnOtherDrives";
+    s.refuse_while_trashing(C)?;
     let verify_hash = hash_param(p, true).map_err(|e| bad(C, e))?;
     let only = only_paths(p).map_err(|e| bad(C, e))?;
     let plan = plan_other_drives(&find_candidates(s), &drive_roots(), verify_hash, only.as_ref());
-    commit_find(s, plan, true)
+    commit_find(s, plan, true, C)
 }
 
 /// Relink what [`plan_find_missing`] found, in one undoable step, re-checked against the
@@ -1063,8 +1065,11 @@ fn find_missing_on_other_drives(s: &mut Session, p: &Value) -> Result<Value> {
 /// used (that photo stays missing). `missing` is the plan's count, corrected for what changed
 /// among the photos the plan names. A synchronous search keeps a recipe when the plan verified the
 /// file's hash and the photo still stores that hash (no file is read again); submitted plans
-/// invalidate recipes without reading whole files on the UI thread.
-fn commit_find(s: &mut Session, plan: FindPlan, verify_recipes: bool) -> Result<Value> {
+/// invalidate recipes without reading whole files on the UI thread. Like `photo.relink`, it is
+/// refused (as command `c`) while Move Files to Trash is at work, before anything is checked:
+/// a photo must not be pointed at a file that run is about to move.
+fn commit_find(s: &mut Session, plan: FindPlan, verify_recipes: bool, c: &str) -> Result<Value> {
+    s.refuse_while_trashing(c)?;
     if plan.snapshot_library.is_some_and(|library| library != s.library_generation()) {
         return Err(bad("library.findMissing", "another library was opened before the search ended"));
     }
@@ -1141,6 +1146,7 @@ fn commit_find(s: &mut Session, plan: FindPlan, verify_recipes: bool) -> Result<
 /// thread returned, as `{found, missing, ambiguous}`), only the relinking is done.
 fn find_missing(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "library.findMissing";
+    s.refuse_while_trashing(C)?;
     if p.get("found").is_some_and(Value::is_array) {
         // An explicit list without a stamp is supported. A damaged worker
         // stamp must never silently downgrade to such a list.
@@ -1150,11 +1156,11 @@ fn find_missing(s: &mut Session, p: &Value) -> Result<Value> {
         {
             return Err(bad(C, "invalid search snapshot"));
         }
-        return commit_find(s, plan, false);
+        return commit_find(s, plan, false, C);
     }
     let folder = str_param(p, "folder").ok_or_else(|| bad(C, "missing `folder`"))?;
     let plan = plan_find_missing(&find_candidates(s), folder).map_err(|e| bad(C, e))?;
-    commit_find(s, plan, true)
+    commit_find(s, plan, true, C)
 }
 
 pub fn specs() -> Vec<CommandSpec> {
