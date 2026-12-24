@@ -245,14 +245,9 @@ impl AutoReader {
         reader
     }
 
-    /// The camera profile the settings of the new photo `r` develop with: the import's own preset's, else its
-    /// sidecar's, else its default preset's (the order the commit applies them in), else its camera's automatic one.
-    fn profile_of(&self, r: &super::job::ReadyFile) -> Option<(String, Arc<DcpProfile>)> {
-        self.profile_for(r, true)
-    }
-
     /// The profile id the settings (`settings`) or the import look of `r` select: the first one that fits its camera
     /// ([`crate::presets::profile_fits_in`]), imported or not.
+    /// Order: the import's own preset's, else its sidecar's, else its default preset's (as the commit applies them).
     fn selected_id<'a>(&'a self, r: &'a super::job::ReadyFile, settings: bool) -> Option<&'a str> {
         let sidecar = r.sidecar.as_ref().filter(|_| settings).and_then(|sc| match sc.develop.as_ref()? {
             crate::sidecar::DevelopPatch::Full(d) => Some(d.profile.id.as_str()),
