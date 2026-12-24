@@ -284,6 +284,11 @@
   put back the crop and rotation the Before settings were saved with, so a photo cropped or turned since then lost
   its framing (for the default Before, the import state, it went back to uncropped and unrotated).
 
+### Less work for the filter bar while faces are found
+- The filter bar's camera, lens, keyword and film lists were made again from the whole library after any change to a
+  photo's metadata, such as each photo the background face scan found faces in, or a new title. They are now made
+  again only when a camera, lens, film note or keyword changed, or a photo came or went (part of issue #5537).
+
 ### A clearer selection in the filmstrip
 - A selected thumbnail in the filmstrip now has a ring set a little apart from the picture, in place of the grey
   cell behind it. The active photo's ring is the heavier one. The grid, Compare and Survey are unchanged.

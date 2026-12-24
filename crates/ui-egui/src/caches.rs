@@ -497,8 +497,9 @@ const READS_META: lightcraft_catalog::Aspects = lightcraft_catalog::Aspects::PRE
 const READS_KEYWORDS: lightcraft_catalog::Aspects =
     lightcraft_catalog::Aspects::PRESENCE.with(lightcraft_catalog::Aspects::KEYWORDS).with(lightcraft_catalog::Aspects::KEYWORD_LIST);
 
-/// The pick lists: the cameras, lenses and film notes of the photos in the library (their metadata), and the keyword list.
-const READS_FILTER_VALUES: lightcraft_catalog::Aspects = READS_META.with(lightcraft_catalog::Aspects::KEYWORD_LIST);
+/// The pick lists: the cameras, lenses and film notes of the photos in the library, and their keywords. The rest of the
+/// metadata leaves them as they were: a background face scan sets it photo by photo.
+const READS_FILTER_VALUES: lightcraft_catalog::Aspects = READS_KEYWORDS.with(lightcraft_catalog::Aspects::GEAR);
 
 const READS_PEOPLE: lightcraft_catalog::Aspects = READS_META.with(lightcraft_catalog::Aspects::ANALYSIS);
 
