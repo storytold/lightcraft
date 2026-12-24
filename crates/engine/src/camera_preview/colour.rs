@@ -1,5 +1,6 @@
 use super::look_fit::{fit_dng_tone, fit_preview, look_proxies};
 use super::mono::{fit_dark_tone, monochrome_look};
+use super::pairs::FitPolicy;
 use super::proxy::LensGeometry;
 use super::tone::{ELASTICITY_BLACK, MAX_TONE_ELASTICITY, limit_elasticity};
 use super::{CameraLook, CameraTone, CameraTransform, ColorData, D50, D65, Mat3, ProfileLook, REC2020, RawFormat, RawImage, ToneCurve, Xy, bradford};
@@ -42,7 +43,7 @@ pub(crate) fn file_local_look(format: RawFormat) -> bool {
 /// accepted renders as without them; when used they are written into `raw.color`. A photo whose JPEG is black and
 /// white (a monochrome picture style) has no colour to fit, but still gives its tone curve: with the camera profile's
 /// colour in [`fit_preview`], else on top of the spectral matrices or the fallback ([`monochrome_look`]). Returns the
-/// as-shot white, the camera transform at it and the fitted look.
+/// as-shot white, the camera transform including any accepted JPEG matrix, and the fitted look.
 /// `lens` is the file's own lens-correction warp ([`lens_geometry`], read before the caller removes it from
 /// `OpcodeList3`): the camera applied it to its JPEG, so the sensor proxy is warped the same way before pairing.
 /// `embedded` is the file's embedded lens correction: its vignetting is applied to the sensor proxy of every fit, as
@@ -53,7 +54,19 @@ pub(crate) fn starting_colour(
     lens: Option<&LensGeometry>,
     embedded: Option<&lightcraft_develop::EmbeddedLens>,
 ) -> (Xy, CameraTransform, Option<CameraLook>) {
-    starting_colour_for(raw, bytes, lens, embedded, false)
+    starting_colour_for(raw, bytes, lens, embedded, false, FitPolicy::StandardPhoto)
+}
+
+/// [`starting_colour`] for a photo whose camera JPEG may show an infrared rendering.
+pub(crate) fn starting_colour_for_photo(
+    raw: &mut RawImage,
+    bytes: &[u8],
+    lens: Option<&LensGeometry>,
+    embedded: Option<&lightcraft_develop::EmbeddedLens>,
+    infrared: bool,
+) -> (Xy, CameraTransform, Option<CameraLook>) {
+    let policy = if infrared { FitPolicy::InfraredPhoto } else { FitPolicy::StandardPhoto };
+    starting_colour_for(raw, bytes, lens, embedded, false, policy)
 }
 
 /// [`starting_colour`] with the file's baseline exposure left on the fit. For a caller that takes only the look's
@@ -66,17 +79,18 @@ pub(crate) fn starting_colour_at_file_gain(
     lens: Option<&LensGeometry>,
     embedded: Option<&lightcraft_develop::EmbeddedLens>,
 ) -> (Xy, CameraTransform, Option<CameraLook>) {
-    starting_colour_for(raw, bytes, lens, embedded, true)
+    starting_colour_for(raw, bytes, lens, embedded, true, FitPolicy::StandardPhoto)
 }
 
-pub(super) fn starting_colour_for(
+fn starting_colour_for(
     raw: &mut RawImage,
     bytes: &[u8],
     lens: Option<&LensGeometry>,
     embedded: Option<&lightcraft_develop::EmbeddedLens>,
     keep_baseline: bool,
+    policy: FitPolicy,
 ) -> (Xy, CameraTransform, Option<CameraLook>) {
-    starting_colour_for_with(raw, bytes, lens, embedded, keep_baseline, fit_dng_tone)
+    starting_colour_for_with(raw, bytes, lens, embedded, keep_baseline, policy, fit_dng_tone)
 }
 
 /// [`starting_colour_for`] with the DNG tone fit passed in (tests pin the DNG branch with it).
@@ -86,12 +100,13 @@ pub(super) fn starting_colour_for_with(
     lens: Option<&LensGeometry>,
     embedded: Option<&lightcraft_develop::EmbeddedLens>,
     keep_baseline: bool,
+    policy: FitPolicy,
     fit_dng: impl FnOnce(&RawImage, &[u8], &CameraTransform, Option<&lightcraft_develop::EmbeddedLens>) -> Option<CameraLook>,
 ) -> (Xy, CameraTransform, Option<CameraLook>) {
     let (xy, t, look) = starting_colour_at(
         keep_baseline,
         raw,
-        |raw, t| fit_preview(raw, bytes, t, lens, embedded),
+        |raw, t| fit_preview(raw, bytes, t, lens, embedded, policy),
         |raw, t| monochrome_look(raw, bytes, t, lens, embedded),
         |raw, t| {
             if !file_local_look(raw.format) {
@@ -168,7 +183,9 @@ pub(super) fn starting_colour_at(
     let fitted_at = if keep_baseline { t } else { CameraTransform { baseline_exposure: 0.0, ..t } };
     let (look, black_and_white) = fit(raw, &fitted_at);
     if let Some(look) = look {
-        return (xy, fitted_at, Some(smoothed_look(look)));
+        let t = CameraTransform { matrix: look.matrix.mul(&fitted_at.matrix), ..fitted_at };
+        let look = CameraLook { matrix: Mat3::IDENTITY, ..look };
+        return (xy, t, Some(smoothed_look(look)));
     }
     let (xy, t) = match raw.metadata.model.as_deref().and_then(|model| lightcraft_raw::spectral::find(raw.metadata.make.as_deref(), model)) {
         Some(camera) => {
@@ -383,7 +400,7 @@ pub(crate) fn with_starting_colour(raw: &mut RawImage, bytes: &[u8]) {
 /// `forward` is used only with the as-shot neutral, so the render at As Shot doesn't depend on them.
 /// `None` when the white balance or the matrix can't give tags.
 pub(crate) fn dng_colour(tags: &ColorData, declared: &crate::files::DngWhite, t: &CameraTransform, look: Option<&CameraLook>) -> Option<ColorData> {
-    let m = look.map_or(t.matrix, |l| l.matrix.mul(&t.matrix));
+    let m = look.filter(|l| l.matrix != Mat3::IDENTITY).map_or(t.matrix, |l| l.matrix.mul(&t.matrix));
     // the DNG model renders the camera's white at unit brightness: what a look does to white's brightness goes
     // into the baseline exposure
     let white = m.apply([1.0; 3]);
@@ -395,10 +412,10 @@ pub(crate) fn dng_colour(tags: &ColorData, declared: &crate::files::DngWhite, t:
     let forward = bradford(D65, D50).mul(&REC2020.to_xyz()).mul(&m);
     let wb = t.wb.map(f64::from);
     let neutral = wb.map(|w| wb.iter().cloned().fold(f64::MAX, f64::min) / w);
-    let (illuminant, color_matrix) = match declared {
-        crate::files::DngWhite::Matrices(c) if lightcraft_raw::color::has_matrix(c) => (c.illuminant, c.color_matrix),
-        crate::files::DngWhite::Matrices(_) => ([21, 0], [Some(declaring(t.white_xy, neutral)?), None]),
-        crate::files::DngWhite::At(xy) => ([21, 0], [Some(declaring(*xy, neutral)?), None]),
+    let (illuminant, color_matrix, analog_balance) = match declared {
+        crate::files::DngWhite::Matrices(c) if lightcraft_raw::color::has_matrix(c) => (c.illuminant, c.color_matrix, c.analog_balance),
+        crate::files::DngWhite::Matrices(_) => ([21, 0], [Some(declaring(t.white_xy, neutral)?), None], None),
+        crate::files::DngWhite::At(xy) => ([21, 0], [Some(declaring(*xy, neutral)?), None], None),
     };
     if !color_matrix.iter().flatten().all(|m| m.0.iter().flatten().all(|v| v.is_finite())) {
         return None;
@@ -409,7 +426,7 @@ pub(crate) fn dng_colour(tags: &ColorData, declared: &crate::files::DngWhite, t:
         // a second colour matrix comes with a second forward matrix (DNG spec): the same one, fitted at one white
         forward_matrix: [Some(forward), color_matrix[1].map(|_| forward)],
         camera_calibration: [None, None],
-        analog_balance: None,
+        analog_balance,
         as_shot_neutral: Some(neutral),
         as_shot_white_xy: None,
         baseline_exposure: t.baseline_exposure + k.log2(),

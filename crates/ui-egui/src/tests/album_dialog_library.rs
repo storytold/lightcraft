@@ -64,7 +64,8 @@ fn a_rename_answered_after_another_library_opened_renames_nothing() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The same for Edit Smart Album: neither the name nor the rules of the other library's album change.
+/// The same for Edit Smart Album: neither the name nor the rules of the other library's album change. The editor stays
+/// open and says so.
 #[test]
 fn a_smart_album_saved_after_another_library_opened_changes_nothing() {
     let dir = std::env::temp_dir().join(format!("lc-ui-album-rules-switch-{}", std::process::id()));
@@ -78,8 +79,23 @@ fn a_smart_album_saved_after_another_library_opened_changes_nothing() {
     let other = run(&mut h, "album.createSmart", json!({"name": "Other", "rules": {"rating": 1}}))["id"].as_u64().unwrap();
     assert_eq!(other, id, "the same number names another album now");
     let before = album(&h, id);
-    refused(&mut h);
+    let r = h.request("ui.dialog.confirm", json!({}), T);
+    assert_eq!(r["ok"], false, "{r}");
     assert_eq!(album(&h, id), before, "the other library's album");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// And for a new smart album, whose rules can name albums by number.
+#[test]
+fn a_new_smart_album_saved_after_another_library_opened_is_not_made() {
+    let dir = std::env::temp_dir().join(format!("lc-ui-album-new-rules-switch-{}", std::process::id()));
+    let mut h = library_in(&dir);
+    run(&mut h, "dialog.smartAlbum", json!({"name": "Rated"}));
+    open_another(&mut h, &dir, "second");
+    let before = h.app.session.catalog.albums().count();
+    refused(&mut h);
+    assert_eq!(h.app.session.catalog.albums().count(), before);
     drop(h);
     let _ = std::fs::remove_dir_all(&dir);
 }

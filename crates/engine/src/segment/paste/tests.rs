@@ -393,6 +393,42 @@ fn a_second_paste_queues_without_replacing_the_running_paste() {
     }
 }
 
+/// The app says that a mask is past the photo's limit when its description was found, not when a paste finishing in the
+/// background brought it.
+#[cfg(feature = "sam")]
+#[test]
+fn a_described_mask_past_the_limit_is_told_apart_from_a_finished_paste() {
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    // (a catalog size with room for few masks)
+    let size = lightcraft_catalog::Op::SetContent {
+        id,
+        width: 16_000,
+        height: 9_000,
+        file_size: 1,
+        content_hash: None,
+        preview_only: None,
+        preview_checked: String::new(),
+    };
+    s.catalog.apply(size).unwrap();
+    let mut full = settings();
+    let copy = |id| Mask { id, ..settings().masks[0].clone() };
+    full.masks = (1..=s.max_masks(id).unwrap() as u32 + 1).map(copy).collect();
+    let mut paste = Pending::new(&s, vec![(id, full)], "Paste Settings").unwrap();
+    complete(&mut paste);
+    s.segmenter.paste = Some(paste);
+    let polled = s.segment_poll();
+    assert!(polled.changed && !polled.past_limit, "{polled:?}");
+    assert_eq!(s.masks_past_limit(id).len(), 1);
+
+    let tag = Tag::NewPrompt { photo: id, mask: None, op: "add".into(), name: None, text: "sky".into(), invert: false };
+    let found = worker::Outcome { tag, ..outcome(Ok(Some(SegMask::from_logits(1, &[7.0])))) };
+    s.segmenter.results.0.send(found).unwrap();
+    let polled = s.segment_poll();
+    assert!(polled.changed && polled.past_limit, "{polled:?}");
+    assert_eq!(s.masks_past_limit(id).len(), 2);
+}
+
 #[cfg(feature = "sam")]
 #[test]
 fn queued_pastes_capture_each_click_and_commit_in_order_with_separate_undo_steps() {

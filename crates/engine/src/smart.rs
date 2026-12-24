@@ -56,6 +56,7 @@ pub struct PreviewPath {
     current: PathBuf,
     previous: Option<PathBuf>,
     raw: Option<bool>,
+    infrared: bool,
     // A content-only sensor ORF cannot identify which withdrawn decoder wrote its pixels.
     legacy_sensor_orf: bool,
 }
@@ -63,12 +64,13 @@ pub struct PreviewPath {
 impl PreviewPath {
     pub(crate) fn new(dir: &Path, p: &Photo) -> Self {
         let raw = raw_interpretation(p);
-        let previous = raw.map(|_| {
+        let infrared = crate::media::uses_infrared(p, &p.develop);
+        let previous = raw.filter(|_| !infrared).map(|_| {
             let h = lightcraft_preview::Hasher128::new().str(&crate::media::content_key(p)).finish();
             shard(dir, &format!("{:032x}.lcsp", h.0))
         });
         let legacy_sensor_orf = raw == Some(true) && p.format.eq_ignore_ascii_case("ORF");
-        Self { dir: dir.to_path_buf(), current: sharded_file_path(dir, p), previous, raw, legacy_sensor_orf }
+        Self { dir: dir.to_path_buf(), current: sharded_file_path(dir, p), previous, raw, infrared, legacy_sensor_orf }
     }
 
     /// Current and content-only legacy identities, including files retained only for recovery.
@@ -96,6 +98,11 @@ impl PreviewPath {
 
     pub(crate) fn expected_raw(&self) -> Option<bool> {
         self.raw
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn expected_infrared(&self) -> bool {
+        self.infrared
     }
 
     /// A shared legacy name may hold pixels only Undo can use. Damaged files
@@ -145,7 +152,7 @@ impl PreviewPath {
     /// The proxy is linked, or copied where links are not possible; the old name stays for Undo.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn carry_to(&self, to: &PreviewPath) -> std::io::Result<bool> {
-        if self.raw != to.raw || to.load().is_ok() {
+        if self.raw != to.raw || self.infrared != to.infrared || to.load().is_ok() {
             return Ok(false);
         }
         let Ok((from, _)) = self.load_with_path() else { return Ok(false) };
@@ -172,7 +179,10 @@ impl PreviewPath {
         let mut error = None;
         for path in self.load_candidates() {
             match load_compatible(&path, self.raw) {
-                Ok(source) => return Ok((path, source)),
+                Ok(mut source) => {
+                    source.infrared = self.infrared;
+                    return Ok((path, source));
+                }
                 Err(e) if error.is_none() && !matches!(path.try_exists(), Ok(false)) => {
                     error = Some(format!("{}: {e}", path.display()));
                 }
@@ -200,8 +210,10 @@ fn load_compatible(path: &Path, expected: Option<bool>) -> Result<crate::media::
 /// Locate any existing proxy for retention/repair, in either layout or identity.
 /// Use `PreviewPath` loading to check whether its pixels are compatible.
 pub fn file_path(dir: &Path, p: &Photo) -> PathBuf {
-    let current = PreviewPath::new(dir, p).resolve();
-    if let Some(raw) = raw_interpretation(p)
+    let preview = PreviewPath::new(dir, p);
+    let current = preview.resolve();
+    if let Some(raw) = preview.raw
+        && !preview.infrared
         && !current.exists()
     {
         // Undo may have changed the interpretation since the last Build. Only retention
@@ -326,7 +338,8 @@ pub(crate) const ENCODE_VERSION: u64 = 4;
 /// 0: no field (before it existed); 1: raws that don't bin at preview size (`files::bin_factor` is `None`: Bayer
 /// sensors under about 4600 px on the long side, X-Trans under about 5760 px) demosaic the white-balanced mosaic with
 /// the clip mask (#1328).
-pub const SOURCE_VERSION: u32 = 1;
+/// 2: downsized lossless Sony ILCE-7M4, ILCE-7RM5 and ILCE-7CM2 ARWs carry their baked-in white balance in the colour model (#4078).
+pub const SOURCE_VERSION: u32 = 2;
 
 /// The header field that records [`SOURCE_VERSION`].
 const SOURCE_FIELD: &str = "source_version";
@@ -1011,6 +1024,7 @@ pub fn load(path: &Path) -> Result<crate::media::DecodedSource, String> {
         denoised: None,
         camera_profile: None,
         outliers: false,
+        infrared: false,
         lens: None,
         from_proxy: true,
         reduced: false,

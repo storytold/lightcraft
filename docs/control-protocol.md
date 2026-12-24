@@ -119,7 +119,9 @@ filmstrip is visible.
 | Method | Params | Result |
 |---|---|---|
 | `engine.execute` (alias `ui.menu.invoke`) | `{command, params?}` | Run any engine or UI command (see `engine.commands`). `develop.beginInteraction` returns `{interaction: number}` (the interaction's serial). Interaction-scoped commands (`develop.set`, `crop.*` drags, `develop.endInteraction`, `develop.cancelInteraction`, and any other command run during an interaction) accept an optional `interaction` integer; when supplied, the engine rejects the request without applying it or ending the live interaction if that serial was replaced (`interaction <n> was replaced by interaction <m>`) or has already ended (`interaction <n> has ended`). Omitting `interaction` keeps the unscoped behaviour. A serial that was never issued is rejected as `unknown interaction <n>`. The check is made by the engine for the commands it runs; the desktop app handles some commands itself (UI commands, and `develop.auto`) without it, so `interaction` has no effect there. |
+| `engine.executeWithTrash` | `{command, params}` | Use for `library.emptyRecentlyDeleted` with `files: "trash"` so older desktops reject the request before removing records. |
 | `engine.executeWithFileTypes` | `{command, params}` | Same as `engine.execute`, only for `library.importLightroom` / `file.importLightroom` with `fileTypes` or `library.inspectLightroom` with `typesOnly`; an older app refuses the method instead of ignoring the option |
+| `engine.executeWithColorArea` | `{command, params}` | Same as `engine.execute`, only for `mask.sampleColor` with `x2` or `y2` (the opposite corner of an area); an older app refuses the method instead of sampling the first corner alone. The CLI and MCP use it automatically for such a call; do not retry a refused one with `engine.execute` |
 | `engine.commands` | — | Engine + UI commands: id, label, menu, shortcut, params doc, enabled. Engine entries also include `read_only`. UI-only entries omit it; treat missing as an edit. `read_only: true` means the command itself makes no edit, but a call can still advance queued work, such as retrying an earlier save. Internal caches may refresh. |
 | `ui.menu.list` | — | Menu entries (flat: id, label, menu path, shortcut, enabled) |
 | `ui.menu.tree` | — | The menu bar as shown (File … Help): items `{id, params?, label, shortcut?, enabled, checked?}`, separators, submenus — the model behind the native macOS menu bar and the in-window menus |
@@ -134,7 +136,7 @@ filmstrip is visible.
 | `ui.clipboard` | `{action: cut\|copy\|paste, text?: string}` | Cut, copy or paste in the focused text field, as the system does for ⌘X / ⌘C / ⌘V; `paste` pastes `text`, or the system clipboard without it. Refused when no text field has the focus (outside one, ⌘C / ⌘V are the commands `develop.copy` / `develop.paste`), and `paste` without `text` is refused in Settings ▸ External Editing's PhotoCraft and Other editor fields: the programs Edit In starts are the user's to choose. If the focus has moved into one of those two fields by the time the host's paste arrives, that paste is taken back there too. In the desktop app cut and copy write the system clipboard. Refused while a prompt or the blocking library window owns input, including a window in its creation frame. A `paste` without `text` queues egui's `RequestPaste` viewport command for the host: egui 0.37 gives that command no completion/correlation id, and egui-winit emits a later `Event::Paste` only for non-empty text (or a `PasteImage` fallback; asynchronous clipboard reads finish later), so the reply confirms the request was queued in egui, not that the host dispatched it or that it was delivered; a barrier created after the request can drop that later event. `paste` with `text` is synthetic and is canceled like other injected input. `ui.inspect` → `copied` is the text the UI last put on the clipboard |
 | `ui.scroll` | `{dx, dy, source?, unit?, phase?, cmd?, ctrl?, shift?, alt?}` | Wheel / two-finger scroll at the current pointer; pans over the image, modifier-scroll zooms. `source` is `unknown` (default), `wheel`, `trackpad` or `momentum`; `unit` is `point` (default), `line` or `page`; `phase` is `move` (default), `start`, `end` or `cancel`. Wheel/line events drive the grid/filmstrip one-third wheel step and the loupe's notch zoom; trackpad/momentum phases drive kinetic scrolling and rubber-band boundaries. Invalid values are refused and queue nothing |
 | `ui.zoom` | `{factor}` | Pinch zoom at the current pointer (positive scale multiplier; 1 = unchanged). Position it first with `ui.move` or `ui.hoverWidget` |
-| `ui.set` | partial UI state, e.g. `{"view": "detail"}` | Resulting UI state. Refused when it would change `settings.externalEditor` or `settings.photocraftPath`, the programs Edit In starts: only the user sets those, in Settings ▸ External Editing |
+| `ui.set` | partial UI state, e.g. `{"view": "detail"}` | Resulting UI state. Refused when it would change `settings.externalEditor` or `settings.photocraftPath`, the programs Edit In starts: only the user sets those, in Settings ▸ External Editing. Also refused: a `maskOverlayCustomColor` that is given, is not `null` and is not one of the five preset colours, while it differs from a `maskOverlayColor` that is not a preset either, since the colour in use is then the custom colour (`null` and a preset-valued one are accepted). A `maskOverlayColor` that is not a preset becomes the custom colour, and one given without `maskOverlayCustomColor` keeps the custom colour in use, as `view.maskOverlayColor` does |
 | `ui.dialog.confirm` / `ui.dialog.cancel` | — | Close the open dialog (confirm runs its action; Synchronize Folder with no actions returns `{"upToDate": true}` after a Full scan or `{"mode":"fast","namesUnchanged":true,"sidecars":…}` after a Fast scan. Use `engine.execute` with `view.syncMode` and `{"mode":"fast"}` or `{"mode":"full"}` to remember the choice and restart an open scan) |
 | `ui.resize` | `{width, height}` | Resize the window |
 | `ui.dropFiles` | `{paths: [..], hover?}` | Files dragged from the file manager. `hover: true` makes every following frame report `paths` as hovered over the window (the drop card appears, `ui.widgets` lists `dropOverlay`) until another `ui.dropFiles` replaces them; `{paths: [], hover: true}` ends the hover. Without `hover` the files are dropped: the hover ends and the next frame receives them as dropped files, exactly as an OS drop arrives (photos and folders open the import review, or import at once with Settings ▸ Import ▸ Import dropped files without review). An empty path stands for a file whose path the platform doesn't tell |
@@ -172,6 +174,13 @@ filmstrip is visible.
 | `engine.execute {command: "slideshow.exportStatus"}` | — | The last slideshow export: `{taskId, format, path, running, done, total, cancelled, result?, error?}`; `result` has `pages` (PDF), `files` (JPEG) or `frames`, `samples`, `keyFrames`, `seconds`, `fps`, `container`, `codec: "av1"`, `audio: false` (video), and `skipped` / `warnings` for photos that could not be rendered |
 | `engine.execute {command: "dialog.slideshowExport"}` / `app.slideshowExport` | `{format?}` / `{format, size?, quality?, fps?, container?, fullScreen?, path?}` | View ▸ Slideshow ▸ Export Slideshow…: opens the dialog; `app.slideshowExport` asks for the path with a save dialog when none is given, then starts `slideshow.export` |
 | `app.quit` | — | Close the app |
+
+The White Balance Selector: `develop.wbPick {x, y, size?}` picks at normalized coordinates, `size` being the side
+of the sampled square in pixels of a 2560 px source (odd, 5..101, default 25; scaled to smaller sources, never
+below 5). The read-only `develop.wbSample {x, y, size?}` replies `{size, rgb}`: the side read in the source's
+pixels and the mean R, G, B in percent of those pixels with the current white balance, without exposure or tone.
+`tool.wbOptions {loupe?, size?, autoDismiss?}` sets the loupe, the sample size and whether a pick in the app
+closes the selector, and replies with all three.
 
 White balance (`develop.set` with `wb.temp` / `wb.tint`, `develop.wb`, `develop.wbPick`) is in Kelvin and tint on
 raws with colour matrices — in the file (DNG) or measured for the camera model (`lightcraft_raw::spectral`; issue
@@ -240,8 +249,8 @@ x1, y1}, mode?, area?, tracking?}`, normalized to the upright photo (absent when
 `view.focusPoint {on?}` shows it over the photo (no params toggles; replies `{on}`), and `view.zoomToFocus {on?}`
 (on by default) makes `view.zoomToggle` zoom in centred on it, replying `{focus: [x, y]}` (the `pan` it set).
 `view.reduceMotion {on?, follow?}` (follows macOS Reduce Motion until set; `{on}` sets it, `{follow: true}` goes back to the system (refused, changing nothing, where the host has no system setting to read, or its reader has not answered yet), no params toggles what is in effect, and `{follow: false}` is the same as no params; replies `{on, followsSystem}`) is Settings ▸ Interface ▸ Reduce motion: the
-click-zoom and `view.zoomToggle` land at once, egui's widget easing and every spinner (a busy button's too) stop, scrolling to a photo jumps instead of gliding, and every indeterminate progress bar's sweep
-stands still; fades (toasts, the slideshow) stay.
+click-zoom and `view.zoomToggle` land at once, egui's widget easing and every spinner (a busy button's too) stop, scrolling to a photo jumps instead of gliding, a trackpad or touch scroll stops at a panel's edge instead of bouncing, and
+every indeterminate progress bar's sweep stands still; fades (toasts, the slideshow) stay.
 `photo.readFocusPoints {ids?, wait?}` reads the point for photos imported before it was read, from a few KB of each
 file, on a background job (activity kind `focus`); `wait: true` returns the run's counts when done. The app calls
 `focus.pump {pace}` every frame to drive it.
@@ -292,6 +301,28 @@ selecting another mask puts it down). A `draw` that is not `true` or `false`, an
 are refused. Esc puts the picked gradient down. `mask.add` and `mask.addComponent` with a `kind` of `linear` or
 `radial` place one without a drag.
 
+### Retrying a Trash request
+
+Both commands immediately move eligible files. If the result lists IDs in `noTrash`, keep the
+accompanying `retryOf` string with that list. After approval, pass both `"noTrash": "delete"` and
+the returned `retryOf` string.
+
+- `photo.trashFiles` uses `ids` first, then `id`, then the current selection (or the active photo
+  if the selection is empty). This order applies with or without `retryOf`. The report limits
+  which targets are allowed. It does not select them. Pass the approved IDs explicitly in `ids`.
+- For `library.emptyRecentlyDeleted`, use `engine.executeWithTrash` with `"files": "trash"`.
+  With `retryOf`, the command targets only reported photos still in Recently Deleted. Without
+  `retryOf`, it targets the entire current bin, including photos added since the report.
+
+A new report for any of the same IDs expires the earlier report. Never drop `retryOf` to bypass
+a stale report error. Review the current originals and obtain new approval if the report expires
+or `changedOriginals` lists a photo.
+
+File moves happen before the catalog journal is durable. After a timeout or interruption, check
+the catalog and the original paths before repeating a request. A new session cannot resume the old
+session's restore queue. Use the system Trash to put back missing originals and XMP sidecars while
+they are still available. Permanent erasure cannot be undone.
+
 ### When the library can't be saved
 
 With a persistent library, every command that changes something is written to the catalog journal (fsynced) before
@@ -300,7 +331,12 @@ it replies. If that write fails (disk full, volume gone, permissions), the comma
 undoable) and stays queued: the next command, and the app's frame loop every couple of seconds, retry the write, so
 nothing is lost once the disk is writable again — unless the app quits first. Meanwhile `ui.inspect` → `unsaved`
 is `{ops, error}` (else `null`), `library.info` reports `unsavedOps` / `unsavedError`, and the top bar's cloud icon
-shows a warning (widget `indicator:unsaved`). Queries and commands that change nothing still succeed. A failed
+shows a warning (widget `indicator:unsaved`). The exceptions to `ok: false` are Edit In
+(`photo.editExternal`, `photo.editInExternal`, `photo.editInPhotoCraft`): the copies it made are files the caller
+must learn of, so it replies `ok: true` with them and the save's error as `notSaved` in the result. So do
+`photo.trashFiles` and `library.emptyRecentlyDeleted` when they erased files for good: the report of them comes back.
+`lightcraft-cli run`, `lightcraft-cli snapshot` and the MCP `command_batch` tool still count that step as failed.
+Queries and commands that change nothing still succeed. A failed
 compaction (snapshot) is not a failed command — the log is kept whole — and only shows in `library.info` →
 `lastError`.
 
@@ -517,6 +553,18 @@ Replies use `{id, ok, result}` or `{id, ok: false, error}`. In the photo snapsho
 (6500 = as shot) elsewhere, as described above. Re-read values after edits to reflect the stored result.
 Local mask adjustments are in the photo snapshot's `develop.masks`; use the mask commands from the
 registry (e.g. `mask.adjust`) for those, rather than treating global control values as mask values.
+A photo's renders apply the adjustments of only its first `maxMasks` visible masks that have components: fewer
+the larger the photo, about 22 at 24 MP and 5 at 100 MP. `photo.inspect` and the mask edits that reply with
+`activeMask` return `maxMasks` (`null` while the photo's size is unknown) and `appliedMasks`, the ids of those
+masks, in order. The adjustments of a visible mask with components that is missing from `appliedMasks` are left
+out of the preview and the export; hide, delete or combine others to make room. Lens Blur can still use such a
+mask as its `focus_mask`. Hidden masks and masks without components are not listed either, but take no room.
+`appliedMasks` does not say that a selection is ready: an Object mask with no clicks yet is listed and selects
+nothing. While `maxMasks` is `null`, `appliedMasks` lists every visible mask with components and says nothing about
+the limit: a render still caps by the size of the decoded source, so it can leave out some of them. An export
+enlarged past the photo's own size can apply fewer. `maxMasks` is the limit at the photo's own size, which is
+the export's: a built-in demo photo is drawn afresh at each size, so a preview of one drawn smaller can apply a mask
+that `appliedMasks` omits, though its export does not.
 
 Feedback uses polling: the channel sends replies to requests, with no unsolicited change events.
 Compare successive `photo.inspect` snapshots for photo-id or develop-setting changes, including GUI
@@ -621,10 +669,12 @@ one pixel.
   the tiles of a new mask open with `ui.clickWidget` on `button:maskNewToggle`, and the overlay settings with
   `ui.clickWidget` on `button:maskOverlayOptions`). Replies are printed to stdout. A failed request
   (`"ok": false`) does not stop the script — the remaining lines and the final screenshot still
-  run — but the exit status is non-zero when any request failed, as with `run --keep-going`, so
+  run — but the exit status is non-zero when any request failed (an Edit In or erased-files result with `notSaved` counts
+  as failed), as with `run --keep-going`, so
   CI and nightly runs can judge a snapshot by its exit status. A `ui.screenshot` without
   `path` writes `-o` (then `OUT-2.png`, `OUT-3.png`, …); `ui.settle {timeoutMs?}` waits until no
-  renders are in flight. Each request runs frames until it is answered and its injected input
+  renders are in flight and the background checks of the library's files (the Missing Photos row they add moves
+  the rows below it) are done, within `timeoutMs`; `settled` is false when they are not. Each request runs frames until it is answered and its injected input
   (clicks, keys, drags) has played out. Widget ids for `ui.clickWidget` come from `ui.widgets`
   (e.g. `dropdown:upright`, then `upright:auto` from its menu). A 1600×1000 demo snapshot takes ~1–2 s (debug build).
 
@@ -685,7 +735,7 @@ surfaces. `button:contextNewAlbum` opens New Album… on either surface.
 
 ## Panel docking
 
-Library, Tools, and Presets panels can be regrouped, split, floated within the app window, closed, and reopened. Tools keeps the current Edit/Crop/Masking mode; the photo view and filmstrip stay together. The document/session view is protected. Layouts, active tabs, panel visibility, and floating rectangles are saved with the app's existing UI preferences under `docking`. The framework records `version`, `layout`, `hidden` and optional `floated` return locations. LightCraft also preserves the optional `saved` layout and the `locked` flag. A workspace without its own `version` reads as version 1. Preferences that predate the app's separate `dockingVersion` start with the default panel arrangement. These operations do not edit document contents.
+Library, Tools, Presets, Vectorscope and Waveform panels can be regrouped, split, floated within the app window, closed, and reopened. Tools keeps the current Edit/Crop/Masking mode; the photo view and filmstrip stay together. The document/session view is protected. Layouts, active tabs, panel visibility, and floating rectangles are saved with the app's existing UI preferences under `docking`. The framework records `version`, `layout`, `hidden` and optional `floated` return locations. LightCraft also preserves the optional `saved` layout and the `locked` flag. A workspace without its own `version` reads as version 1. Preferences that predate the app's separate `dockingVersion` start with the default panel arrangement. These operations do not edit document contents.
 
 In the interface, the double chevrons collapse a column to icons; they do not close its panels.
 Right-click a panel's tab and choose **Close** to remove it. The fixed right-hand tool icons
@@ -711,7 +761,29 @@ locked workspace has either panel visible, the command returns an error and pres
 To lock an existing arrangement through the control channel, send
 `{"method":"ui.set","params":{"docking":{"locked":true}}}`. Set `locked` to `false` to unlock it.
 
-Panel IDs: `library`, `tools`, `presets`. The protected center is `canvas`.
+Panel IDs: `library`, `tools`, `presets`, `vectorscope`, `waveform`. The protected center is `canvas`.
+
+A scope is drawn under the histogram until it is moved to a dock panel of its own.
+`view.scopePlace {"scope": "vectorscope" | "waveform", "place": "histogram" | "column" | "below" | "floating" | "docked"}`
+moves it (turning it on if it was off) and returns `{scope, place, on, front}`. `column` gives it a
+column beside the photo (under the other scope if that one is in a column of only scopes), `below` puts it under the
+photo view (beside the other scope if that one is there) and `floating` a window inside the app
+window; only `floating` also takes `rect: [x, y, width, height]`. `docked` puts it at `to`, which it
+needs and no other place takes: a dock target such as
+`{"At": {"anchor": "tools", "placement": {"Group": {"below": true}}}}` (any but a floating window).
+Bad parameters, and a locked workspace, are errors that change nothing. Closing a scope's panel turns
+the scope off and keeps the place, so turning it on again reopens it there; `place: "histogram"` and
+`ui.dock.reset` put it back under the histogram. `view.vectorscope` and `view.waveform` report `place`
+(`docked` for any other arrangement it was dragged to). `ui.dock` `move` and `float` open a scope that
+is not shown first.
+
+In the app, a scope's tab under the histogram can be dragged to a dock spot or a floating window, and its
+dock panel dragged back onto the histogram or the tabs; both run `view.scopePlace`. A locked workspace
+takes no such drag, and a cancelled one changes nothing.
+
+A scope can be on while another tab covers it. Use `view.scopeFront {"scope": "waveform"}` (or
+`"vectorscope"`) to bring it forward before requesting `selectArea`. For a docked scope this also
+expands a collapsed column (`ui.dock` `open` and `activate` of a scope do too; for any other panel they leave a collapsed column as it is). A scope visible in an open icon flyout updates as you edit the photo.
 
 `ui.dock` accepts `operation` and `panel`. Operations are `open`, `close`, `activate`, `float` (with finite positive `rect: [x, y, width, height]`), or `move` (with `target` and `zone: center|tab|left|right|top|bottom|above|below`; `Center`, `Left`, `Right`, `Top` and `Bottom` also parse, while `tab`, `above` and `below` are lowercase only). Center and tab group with the target; side zones split beside it; above and below put the panel in a new group above or below the target's group. `ui.dock.reset` restores the default arrangement. Invalid moves return an error without changing the layout. Both commands return `{"docking": workspace}`.
 
