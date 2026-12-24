@@ -328,3 +328,33 @@ fn export_size_cancel_and_actual_no_writer_confirmation_preserve_the_size_draft_
         r.safety();
     }
 }
+
+/// The `{album}` warning's room is held while a subfolder is entered: completing `{album}` doesn't move the rows below.
+#[test]
+fn export_album_warning_does_not_move_the_rows_below() {
+    let mut r = Review::new();
+    let mut top_with = |subfolder: &str| {
+        let Some(Dialog::Export { opts, .. }) = &mut r.app.ui.dialog else { panic!("not Export") };
+        opts.subfolder = subfolder.into();
+        r.frame(vec![]);
+        r.frame(vec![]);
+        r.rect("button:exportConflict-0").top()
+    };
+    // not yet `{album}`, so no warning
+    let before = top_with("{albu");
+    assert_eq!(top_with("{album}"), before);
+}
+
+/// Remove Location Info set for a rendered format still applies after a switch to Original or DNG
+/// (an original whose file holds a location is refused): the switch stays in view to turn off.
+#[test]
+fn export_remove_location_stays_in_view_for_originals() {
+    let mut r = Review::new();
+    for format in [lightcraft_engine::export::ExportFormat::Original, lightcraft_engine::export::ExportFormat::Dng] {
+        let Some(Dialog::Export { opts, .. }) = &mut r.app.ui.dialog else { panic!("not Export") };
+        (opts.format, opts.remove_location) = (format, true);
+        r.frame(vec![]);
+        r.frame(vec![]);
+        assert!(r.rects.iter().any(|(name, _)| name == "check:exportRemoveLocation"), "{format:?}: the setting that applies is shown");
+    }
+}

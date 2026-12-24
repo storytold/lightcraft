@@ -65,8 +65,9 @@ pub fn accept_list() -> String {
     out
 }
 
-/// Expand files and folders (recursively) into supported files. `skip` (e.g. the library folder)
-/// is never descended into. Each folder's walk is bounded ([`crate::walk::Limits::default`]); a
+/// Expand files and folders (recursively) into supported files. `skip` is the library's folder:
+/// its data folders are never descended into ([`crate::walk::keeps_out`]); folders of photos in it
+/// are. Each folder's walk is bounded ([`crate::walk::Limits::default`]); a
 /// walk that stops at a bound is logged.
 pub fn expand(paths: &[String], skip: Option<&Path>) -> Vec<String> {
     expand_within(paths, skip, crate::walk::Limits::default()).0
@@ -74,23 +75,26 @@ pub fn expand(paths: &[String], skip: Option<&Path>) -> Vec<String> {
 
 /// [`expand`] with the walk bounded by `limits` → (files, whether a walk stopped at a bound).
 pub fn expand_within(paths: &[String], skip: Option<&Path>, limits: crate::walk::Limits) -> (Vec<String>, bool) {
-    expand_noting(paths, skip, limits, None)
+    expand_noting(paths, skip, limits, None, None)
 }
 
 /// [`expand_within`], handing the listing of every folder that is walked to `note`
-/// ([`crate::walk::files_in_noting`]).
+/// ([`crate::walk::files_in_noting`]). A Fast sync lists known originals and
+/// sidecars but never queues them as import candidates.
 pub(crate) fn expand_noting(
     paths: &[String],
     skip: Option<&Path>,
     limits: crate::walk::Limits,
     note: Option<crate::walk::NoteFolder>,
+    known: Option<&std::collections::HashSet<&Path>>,
 ) -> (Vec<String>, bool) {
-    let e = expand_report_noting(paths, skip, limits, note);
+    let e = expand_filtered(paths, skip, limits, note, false, &|_| false, known);
     (e.files, e.truncated)
 }
 
 /// What expanding import sources found, and what the walks left out ([`expand_report`]), so a
 /// review can say that it did not see everything.
+/// Skip counts add up over the sources, so a folder named twice (or inside another source) counts twice.
 #[derive(Clone, Debug, Default)]
 pub struct Expansion {
     /// Supported files, folders walked recursively and deduplicated by path, in walk order.
@@ -99,23 +103,18 @@ pub struct Expansion {
     pub truncated: bool,
     /// Folders whose contents couldn't be listed (permissions, a folder that vanished or went offline).
     pub unreadable: usize,
+    /// Links whose target metadata could not be read (an error other than `NotFound`); they are still listed.
+    pub inaccessible: usize,
     /// Files found inside the folders walked that are not a supported type (see [`is_supported`]),
     /// not counting XMP sidecars, which the import reads with their photos. A file named directly
-    /// is attempted whatever its extension and is never counted here. Both counts add up over the
-    /// sources, so a folder named twice (or inside another source) counts twice.
+    /// is attempted whatever its extension and is never counted here.
     pub unsupported: usize,
 }
 
 /// [`expand_within`] keeping the walks' diagnostics. A walk that stops at a bound is logged here
 /// (once per folder), as it always was.
 pub fn expand_report(paths: &[String], skip: Option<&Path>, limits: crate::walk::Limits) -> Expansion {
-    expand_report_noting(paths, skip, limits, None)
-}
-
-/// ([`expand_report`], handing the listing of every folder that is walked to `note`, as
-/// [`expand_noting`] does.)
-fn expand_report_noting(paths: &[String], skip: Option<&Path>, limits: crate::walk::Limits, note: Option<crate::walk::NoteFolder>) -> Expansion {
-    expand_report_knowing(paths, skip, limits, note, false, &|_| false)
+    expand_report_knowing(paths, skip, limits, None, false, &|_| false)
 }
 
 /// [`expand_noting`], taking the paths `known_file` says are files as files without asking the
@@ -140,16 +139,26 @@ pub(super) fn expand_report_knowing(
     paths: &[String],
     skip: Option<&Path>,
     limits: crate::walk::Limits,
+    note: Option<crate::walk::NoteFolder>,
+    timed: bool,
+    known_file: &dyn Fn(&Path) -> bool,
+) -> Expansion {
+    expand_filtered(paths, skip, limits, note, timed, known_file, None)
+}
+
+fn expand_filtered(
+    paths: &[String],
+    skip: Option<&Path>,
+    limits: crate::walk::Limits,
     mut note: Option<crate::walk::NoteFolder>,
     timed: bool,
     known_file: &dyn Fn(&Path) -> bool,
+    known: Option<&std::collections::HashSet<&Path>>,
 ) -> Expansion {
     let mut out = Expansion::default();
     for p in paths {
         let p = Path::new(p);
-        if skip.is_some_and(|s| p == s) {
-            continue;
-        }
+        // (the library's folder itself is walked too: the walk stays out of its data folders)
         if !known_file(p) && p.is_dir() {
             // XMP sidecars are read with their photos, not skipped: they are left out of the count
             let mut sidecars = 0usize;
@@ -160,10 +169,13 @@ pub(super) fn expand_report_knowing(
                 }
                 keep
             };
-            let w = match note.as_mut() {
-                Some(note) if timed => crate::walk::files_in_noting_timed(p, skip, limits, keep, &mut **note),
-                Some(note) => crate::walk::files_in_noting(p, skip, limits, keep, &mut **note),
-                None => crate::walk::files_in(p, skip, limits, keep),
+            let w = match (note.as_mut(), known) {
+                (Some(note), _) if timed => crate::walk::files_in_noting_timed(p, skip, limits, keep, &mut **note),
+                (Some(note), Some(paths)) => {
+                    crate::walk::files_in_noting_except(p, skip, limits, keep, &mut **note, &|f| paths.contains(f) || is_xmp_sidecar(f))
+                }
+                (Some(note), None) => crate::walk::files_in_noting(p, skip, limits, keep, &mut **note),
+                (None, _) => crate::walk::files_in(p, skip, limits, keep),
             };
             if w.truncated {
                 log::warn!(
@@ -176,6 +188,7 @@ pub(super) fn expand_report_knowing(
             }
             out.truncated |= w.truncated;
             out.unreadable = out.unreadable.saturating_add(w.unreadable);
+            out.inaccessible = out.inaccessible.saturating_add(w.inaccessible);
             out.unsupported = out.unsupported.saturating_add(w.skipped.saturating_sub(sidecars));
             out.files.extend(w.files.into_iter().map(|f| f.to_string_lossy().to_string()));
         } else {
@@ -206,8 +219,7 @@ pub enum LaunchPath {
 /// ([`crate::library::is_library`]), so a `CATALOG.SNAP` the opener would not read (a case-sensitive file system)
 /// never opens its folder as a new, empty library.
 pub fn library_dir_of(path: &Path) -> Option<PathBuf> {
-    let snapshot = lightcraft_catalog::journal::SNAPSHOT;
-    let named = path.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(snapshot));
+    let named = path.file_name().is_some_and(|n| crate::library::is_own_file(&n.to_string_lossy()));
     if named && path.is_file() {
         return path.parent().filter(|dir| crate::library::is_library(dir)).map(Path::to_path_buf);
     }
@@ -530,12 +542,12 @@ pub(super) fn browsed_files_changed(files: &[(&str, u64)], cancel: &std::sync::a
 /// new path. The copy is verified ([`crate::import_move::copy_new`]: a new file, synced and
 /// checked against `probe_hash`, the content hash the probe computed — or compared byte for byte
 /// with the source when there is none); a bad one is removed and the photo reported as failed.
-pub(super) fn copy_into(dir: &Path, src: &str, name: Option<&str>, probe_hash: Option<&str>) -> Result<String, String> {
+pub(super) fn copy_into(dir: &Path, src: &str, name: Option<&str>, probe_hash: Option<&str>) -> Result<(String, std::fs::File), String> {
     let name = name
         .map(str::to_string)
         .unwrap_or_else(|| Path::new(src).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "photo".into()));
     let expect = probe_hash.and_then(lightcraft_preview::Hash128::parse);
-    crate::import_move::copy_new(Path::new(src), dir, &name, expect).map(|p| p.to_string_lossy().to_string())
+    crate::import_move::copy_new(Path::new(src), dir, &name, expect).map(|(p, file)| (p.to_string_lossy().to_string(), file))
 }
 
 #[cfg(test)]
@@ -573,6 +585,25 @@ mod prepared_tests {
         for d in [dir, journal, photos] {
             let _ = std::fs::remove_dir_all(d);
         }
+    }
+
+    /// A library's settings file given at launch opens its library folder, as its catalog files do, in any letter case.
+    #[test]
+    fn a_launch_argument_naming_a_library_settings_file_opens_its_library() {
+        let dir = temp_dir("settings-launch");
+        std::fs::write(dir.join(lightcraft_catalog::journal::LOG), b"x").unwrap();
+        let none = |_: &Path| None;
+        for name in ["presets.json", "view.json", "prefs.json", "PREFS.JSON"] {
+            let file = dir.join(name);
+            std::fs::write(&file, b"{}").unwrap();
+            let arg = file.to_string_lossy().to_string();
+            assert_eq!(
+                launch_path_until(&arg, None, None, none, launch_deadline()),
+                Some(LaunchPath::Library(dir.to_string_lossy().to_string())),
+                "{name}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// The library check runs before the window opens; one that blocks (a dead network mount) gives up after the
@@ -661,12 +692,20 @@ mod prepared_tests {
             path: path.to_string_lossy().into(),
             stored: path.to_string_lossy().into(),
             info: ProbeInfo { format: "JPG".into(), ..ProbeInfo::default() },
+            input_hash: None,
+            copy: None,
+            generated_dng: false,
+            raw_left: None,
             sidecar: None,
             placed: None,
             backup: None,
+            written: Vec::new(),
+            auto_read: None,
+            scan: None,
         };
         let mut prepared = Prepared {
             scanned: 2,
+            cut_short: false,
             items: vec![PreparedItem::Ready(Box::new(ready(&existing_path))), PreparedItem::Ready(Box::new(ready(&other_path)))],
             ..Default::default()
         };

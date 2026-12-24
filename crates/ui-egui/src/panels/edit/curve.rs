@@ -1,11 +1,12 @@
 use super::sliders::control;
 use super::{
-    Align2, Color32, DevelopSettings, Icon, LightcraftApp, Mesh, PARAM_AMOUNTS, ParametricCurve, PhotoId, Point, Pos2, Rect, RichText, Sense, Stroke,
-    Tokens, Vertex, controls, hex, json, paint, pos2, text_button, vec2,
+    Align2, Color32, DevelopSettings, Icon, LightcraftApp, Mesh, PARAM_AMOUNTS, ParametricGraph, PhotoId, Point, Pos2, Rect, RichText, Sense, Stroke,
+    Tokens, Vertex, controls, json, paint, pos2, text_button_quiet, vec2,
 };
 use super::{Histogram, Slot};
 use crate::panels::detail::host;
 use crate::widgets::release_settle::ReleaseSettle;
+use craft::theme::TypeRole;
 
 // ------------------------------------------------------------------------------ tone curve
 
@@ -30,14 +31,22 @@ fn curve_histogram_profile(h: &lightcraft_raster::Histogram, channel: &str) -> [
     samples.map(|v| (v / peak).sqrt())
 }
 
+/// A channel's graph colour: red, green or blue, else the neutral line.
+fn channel_color(t: &Tokens, channel: &str) -> Color32 {
+    match channel {
+        "red" => t.plot_red,
+        "green" => t.plot_green,
+        "blue" => t.plot_blue,
+        _ => t.plot_line,
+    }
+}
+
 /// Draw the selected curve's input behind its handles. Sampling is asynchronous.
-fn draw_curve_histogram(p: &egui::Painter, r: Rect, h: &lightcraft_raster::Histogram, channel: &str) {
+fn draw_curve_histogram(p: &egui::Painter, r: Rect, h: &lightcraft_raster::Histogram, channel: &str, t: &Tokens) {
     let profile = curve_histogram_profile(h, channel);
     let color = match channel {
-        "red" => hex("#dd3333"),
-        "green" => hex("#33bb55"),
-        "blue" => hex("#3377ee"),
-        _ => Color32::from_gray(130),
+        "red" | "green" | "blue" => channel_color(t, channel),
+        _ => t.plot_fill,
     }
     .gamma_multiply(0.27);
     let mut mesh = Mesh::default();
@@ -56,6 +65,23 @@ fn draw_curve_histogram(p: &egui::Painter, r: Rect, h: &lightcraft_raster::Histo
 
 /// Segments the graph's curve line is drawn with.
 pub(crate) const CURVE_SAMPLES: i32 = 96;
+
+/// The closest two points of a point curve may be in x (a fraction of the graph's width). A drag
+/// stops there, and no point is added closer than that to one already on the graph: the curve would
+/// fall off a cliff between the two.
+const POINT_GAP: f64 = 0.01;
+
+/// `pts` with a point added at (`x`, `y`), and where it went; `None` when a point is already within
+/// [`POINT_GAP`] of `x` (a click level with a point, above or below it).
+fn with_point(pts: &[Point], x: f64, y: f64) -> Option<(usize, Vec<Point>)> {
+    if pts.iter().any(|p| (p.x - x).abs() < POINT_GAP) {
+        return None;
+    }
+    let i = pts.iter().position(|p| p.x > x).unwrap_or(pts.len());
+    let mut v = pts.to_vec();
+    v.insert(i, Point::new(x, y));
+    Some((i, v))
+}
 
 /// Close a graph drag's `develop` interaction, as one undo step.
 ///
@@ -111,12 +137,11 @@ const PARAM_GRAB: f32 = 14.0;
 /// The whole gesture runs inside one `develop` interaction, so it is one undo step (Ctrl+Z takes the
 /// gesture back, not the last frame of it), and every write goes through `develop.set`, so the
 /// slider, the curve and what is drawn are the same state rather than three things kept in step.
-fn param_drag(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, resp: &egui::Response, d: &DevelopSettings) {
+fn param_drag(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, resp: &egui::Response, d: &DevelopSettings, model: &ParametricGraph) {
     if r.width() <= 1.0 || r.height() <= 1.0 {
         return;
     }
     let t = Tokens::get(ui.ctx());
-    let model = ParametricCurve::new(&d.curve);
     let to_screen = |x: f64, y: f64| pos2(r.left() + x as f32 * r.width(), r.bottom() - y as f32 * r.height());
     let from_screen_x = |q: Pos2| ((q.x - r.left()) / r.width()).clamp(0.0, 1.0) as f64;
     // the graph x of a point, and how far it is from the drawn curve (in screen points)
@@ -142,7 +167,7 @@ fn param_drag(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, resp: &egui::
         let x = from_screen_x(q);
         let _ = app.run("develop.beginInteraction", json!({"label": "Parametric Curve"}));
         let region = model.region_at(x);
-        let initial_amount = model.amounts.get(region).copied().unwrap_or(0.0);
+        let initial_amount = model.amount(region);
         let start_pos = to_screen(x, model.at(x));
         dragged = Some((region, x, initial_amount, start_pos.y));
         ui.data_mut(|dd| dd.insert_temp(cursor_id, start_pos));
@@ -160,9 +185,7 @@ fn param_drag(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, resp: &egui::
         ui.data_mut(|d| d.insert_temp(cursor_id, cursor));
         let delta_y = start_y - cursor.y;
         let delta_level = (delta_y / r.height()) as f64;
-        let per_unit = model.level_per_unit(region, x);
-        let new_amount =
-            if per_unit.abs() > f64::EPSILON { (initial_amount + delta_level / per_unit).clamp(-100.0, 100.0).round() } else { initial_amount };
+        let new_amount = model.dragged_amount(region, x, initial_amount, delta_level);
         if let Some(&id) = PARAM_AMOUNTS.get(region) {
             set = Some((id, new_amount));
         }
@@ -200,7 +223,7 @@ fn param_drag(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, resp: &egui::
         && let Some(v) = set.and_then(|(s_id, v)| (s_id == id).then_some(v)).or_else(|| controls::get(d, id))
     {
         let name = controls::find(id).map_or("", |s| s.label);
-        ui.painter().text(r.left_top() + vec2(6.0, 4.0), Align2::LEFT_TOP, format!("{name} {v:.0}"), t.font(11.0), t.text_dim);
+        ui.painter().text(r.left_top() + vec2(6.0, 4.0), Align2::LEFT_TOP, format!("{name} {v:.0}"), Tokens::role(ui, TypeRole::Caption), t.text_dim);
     }
 }
 
@@ -237,8 +260,8 @@ fn show_curve_input_histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Ph
     };
     let label = ui
         .horizontal(|ui| {
-            ui.add_space(24.0);
-            ui.label(RichText::new(crate::i18n::tr(status)).small().color(t.text_label))
+            ui.add_space(crate::widgets::PANEL_LEFT);
+            ui.label(RichText::new(crate::i18n::tr(status)).font(Tokens::role(ui, TypeRole::Caption)).color(t.text_label))
         })
         .inner;
     if live {
@@ -252,15 +275,9 @@ fn show_curve_input_histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Ph
 pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, d: &DevelopSettings) {
     let t = Tokens::get(ui.ctx());
     // channel selector
-    egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 6, bottom: 4 }).show(ui, |ui| {
+    egui::Frame::NONE.inner_margin(crate::widgets::panel_row(ui)).show(ui, |ui| {
         ui.horizontal(|ui| {
-            for (ch, c) in [
-                ("parametric", Color32::from_gray(200)),
-                ("master", Color32::WHITE),
-                ("red", hex("#dd3333")),
-                ("green", hex("#33bb55")),
-                ("blue", hex("#3377ee")),
-            ] {
+            for ch in ["parametric", "master", "red", "green", "blue"] {
                 let (r, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
                 let sel = app.ui.curve_channel == ch;
                 let name = match ch {
@@ -288,6 +305,7 @@ pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
                 if ch == "parametric" {
                     paint(ui.painter(), r.shrink(4.0), Icon::Curve, if sel { t.text } else { t.icon });
                 } else {
+                    let c = channel_color(&t, ch);
                     ui.painter().circle_stroke(r.center(), 7.0, Stroke::new(2.0, c));
                     if sel {
                         ui.painter().circle_filled(r.center(), 3.5, c);
@@ -328,35 +346,30 @@ pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
         crate::widgets::register_response("curve", r, &out.response);
         host::context_menu(ui, &out.response, crate::i18n::tr("Tone Curve"), |ui| curve_reset_menu(app, ui, &ch));
     }
+    let caption = Tokens::role(ui, TypeRole::Caption);
     let p = ui.painter();
     p.rect_filled(r, 2.0, t.canvas);
     if let Some(hist) = input_histogram {
-        draw_curve_histogram(p, r, &hist, &ch);
+        draw_curve_histogram(p, r, &hist, &ch, &t);
     }
     for i in 1..4 {
         let f = i as f32 / 4.0;
-        p.line_segment(
-            [pos2(r.left() + r.width() * f, r.top()), pos2(r.left() + r.width() * f, r.bottom())],
-            Stroke::new(1.0, Color32::from_gray(52)),
-        );
-        p.line_segment(
-            [pos2(r.left(), r.top() + r.height() * f), pos2(r.right(), r.top() + r.height() * f)],
-            Stroke::new(1.0, Color32::from_gray(52)),
-        );
+        p.line_segment([pos2(r.left() + r.width() * f, r.top()), pos2(r.left() + r.width() * f, r.bottom())], Stroke::new(1.0, t.plot_grid));
+        p.line_segment([pos2(r.left(), r.top() + r.height() * f), pos2(r.right(), r.top() + r.height() * f)], Stroke::new(1.0, t.plot_grid));
     }
-    p.line_segment([r.left_bottom(), r.right_top()], Stroke::new(1.0, Color32::from_gray(70)));
+    p.line_segment([r.left_bottom(), r.right_top()], Stroke::new(1.0, t.plot_mark.gamma_multiply(0.5)));
     let to_screen = |x: f64, y: f64| pos2(r.left() + x as f32 * r.width(), r.bottom() - y as f32 * r.height());
     let from_screen = |q: Pos2| (((q.x - r.left()) / r.width()).clamp(0.0, 1.0) as f64, ((r.bottom() - q.y) / r.height()).clamp(0.0, 1.0) as f64);
     if ch == "parametric" {
-        // The Effective curve: the model the renderer builds from the four region sliders, sampled
-        // here and rebuilt every frame. The graph holds no state of its own, so a slider moved by
-        // hand, a Reset or an Undo redraws it from the settings in the same frame it changes.
-        let c = &d.curve;
-        let model = ParametricCurve::new(c);
+        // The Effective curve: the one the renderer builds from the four region sliders for this
+        // process (the fitted regions under V18 at the default splits), sampled here and rebuilt every
+        // frame. The graph holds no state of its own, so a slider moved by hand, a Reset or an Undo
+        // redraws it from the settings in the same frame it changes.
+        let model = ParametricGraph::new(d);
         let pts: Vec<Pos2> =
             (0..=CURVE_SAMPLES).map(|i| to_screen(i as f64 / CURVE_SAMPLES as f64, model.at(i as f64 / CURVE_SAMPLES as f64))).collect();
-        p.add(egui::Shape::line(pts, Stroke::new(2.0, Color32::from_gray(220))));
-        param_drag(app, ui, r, &resp, d);
+        p.add(egui::Shape::line(pts, Stroke::new(2.0, t.plot_line)));
+        param_drag(app, ui, r, &resp, d, &model);
         curve_footer(app, ui, d);
         for &c in PARAM_AMOUNTS.iter().rev() {
             control(app, ui, d, c, true);
@@ -379,12 +392,7 @@ pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
     };
     let pts = pts_of(d);
     let curve = lightcraft_color::spline::MonotoneCurve::new(&pts.iter().map(|q| (q.x, q.y)).collect::<Vec<_>>());
-    let color = match ch.as_str() {
-        "red" => hex("#dd3333"),
-        "green" => hex("#33bb55"),
-        "blue" => hex("#3377ee"),
-        _ => Color32::from_gray(225),
-    };
+    let color = channel_color(&t, &ch);
     let line: Vec<Pos2> = (0..=96).map(|i| to_screen(i as f64 / 96.0, curve.eval(i as f64 / 96.0).clamp(0.0, 1.0))).collect();
     p.add(egui::Shape::line(line, Stroke::new(2.0, color)));
     // interaction: drag a point (both axes, between its neighbours; ⌥ = fine), drag empty space to add and
@@ -415,7 +423,7 @@ pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
             r.left_top() + vec2(6.0, 4.0),
             egui::Align2::LEFT_TOP,
             format!("{} / {}", (q.x * 255.0).round(), (q.y * 255.0).round()),
-            t.font(11.0),
+            caption,
             t.text_dim,
         );
     }
@@ -435,61 +443,45 @@ pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
         && let Some(q) = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos())
     {
         // pick the point under the press, not where the pointer is once the drag threshold passed
-        let _ = app.run("develop.beginInteraction", json!({"label": "Tone Curve"}));
-        start_drag_settle::<Point>(ui, settle_id, q);
-        match nearest(q) {
-            Some((i, dist)) if dist < 10.0 => dragging = Some(i),
-            _ => {
-                let (x, y) = from_screen(q);
-                let mut v = pts.clone();
-                let i = v.iter().position(|p| p.x > x).unwrap_or(v.len());
-                v.insert(i, Point::new(x, y));
-                dragging = Some(i);
-                new_pts = Some(v);
-            }
+        let (x, y) = from_screen(q);
+        let grabbed = match nearest(q) {
+            Some((i, dist)) if dist < 10.0 => Some((i, None)),
+            _ => with_point(&pts, x, y).map(|(i, v)| (i, Some(v))),
+        };
+        // a press that grabs nothing and may add nothing starts no interaction (it would never be closed)
+        if let Some((i, added)) = grabbed {
+            let _ = app.run("develop.beginInteraction", json!({"label": "Tone Curve"}));
+            start_drag_settle::<Point>(ui, settle_id, q);
+            dragging = Some(i);
+            new_pts = added;
         }
     } else if resp.dragged()
         && let (Some(i), Some(q)) = (dragging, resp.interact_pointer_pos())
     {
-        let mut v = pts.clone();
         // ⌥-drag = fine adjustment, as in Lightroom: the point moves a tenth of the pointer's
         // motion (relative to where it is, so pressing ⌥ mid-drag doesn't make it jump)
         let fine = ui.input(|i| i.modifiers.alt);
-        let (mut x, y) = match v.get(i) {
+        let (x, y) = match pts.get(i) {
             Some(cur) if fine => {
                 let dd = ui.input(|i| i.pointer.delta());
                 ((cur.x + (dd.x / r.width()) as f64 * 0.1).clamp(0.0, 1.0), (cur.y - (dd.y / r.height()) as f64 * 0.1).clamp(0.0, 1.0))
             }
             _ => from_screen(q),
         };
-        if i < v.len() {
-            let lo = if i == 0 { 0.0 } else { v[i - 1].x + 0.01 };
-            let hi = if i + 1 >= v.len() { 1.0 } else { v[i + 1].x - 0.01 };
-            if i == 0 {
-                x = x.min(hi);
-            } else if i + 1 == v.len() {
-                x = x.max(lo);
-            } else if lo <= hi {
-                x = x.clamp(lo, hi);
-            } else {
-                // neighbours closer than the 0.02 spacing (two clicks side by side, or points
-                // from a file) leave no room: the point stays midway (`clamp` would panic: min above max)
-                x = (v[i - 1].x + v[i + 1].x) / 2.0;
-            }
-            v[i] = Point::new(x, y);
-            new_pts = Some(v);
-            record_drag_frame(ui, settle_id, Point::new(x, y));
+        new_pts = with_moved(&pts, i, x, y);
+        if let Some(&moved) = new_pts.as_ref().and_then(|v| v.get(i)) {
+            record_drag_frame(ui, settle_id, moved);
         }
     } else if live
         && resp.clicked()
         && let Some(q) = resp.interact_pointer_pos()
         && nearest(q).is_none_or(|(_, dist)| dist >= 10.0)
     {
-        let (x, y) = from_screen(q);
-        let mut v = pts.clone();
-        let i = v.iter().position(|p| p.x > x).unwrap_or(v.len());
-        v.insert(i, Point::new(x, y));
-        new_pts = Some(v);
+        // the new point goes on the curve at the clicked x, as in Lightroom Classic: adding a
+        // point doesn't change the curve until it is dragged
+        let (x, _) = from_screen(q);
+        let y = curve.eval(x).clamp(0.0, 1.0);
+        new_pts = with_point(&pts, x, y).map(|(_, v)| v);
     }
     if let Some(v) = settled_point_release(ui, settle_id, &pts, dragging, resp.drag_stopped()) {
         new_pts = Some(v);
@@ -524,9 +516,9 @@ fn settled_point_release(ui: &egui::Ui, id: egui::Id, pts: &[Point], dragging: O
 fn curve_footer(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings) {
     use lightcraft_engine::cmd::curves::{all_presets, matching_preset};
     let t = Tokens::get(ui.ctx());
-    egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 2, bottom: 4 }).show(ui, |ui| {
+    egui::Frame::NONE.inner_margin(crate::widgets::panel_row(ui)).show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label(RichText::new(crate::i18n::tr("Point Curve")).font(t.font(12.0)).color(t.text_label));
+            ui.label(RichText::new(crate::i18n::tr("Point Curve")).font(Tokens::role(ui, TypeRole::Label)).color(t.text_label));
             let current = matching_preset(&app.session, &d.curve);
             let builtin = current.as_ref().is_none_or(|name| all_presets(&app.session).iter().any(|p| p.builtin && &p.name == name));
             let label = crate::i18n::builtin_label(current.as_deref().unwrap_or("Custom"), builtin);
@@ -614,7 +606,11 @@ fn curve_footer(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings)
                             let _ = app.run("file.exportCurvePresets", json!({}));
                         }
                         if presets.iter().any(|p| !p.builtin) {
-                            ui.label(RichText::new(crate::i18n::tr("Right-click a preset to delete it")).font(t.font(11.0)).color(t.text_dim));
+                            ui.label(
+                                RichText::new(crate::i18n::tr("Right-click a preset to delete it"))
+                                    .font(Tokens::role(ui, TypeRole::Caption))
+                                    .color(t.text_dim),
+                            );
                         }
                     });
                 ui.data_mut(|d| {
@@ -626,7 +622,7 @@ fn curve_footer(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings)
                 });
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let r = text_button(ui, "curveReset", crate::i18n::tr("Reset"), false).on_hover_text(crate::i18n::tr(
+                let r = text_button_quiet(ui, "curveReset", crate::i18n::tr("Reset"), false).on_hover_text(crate::i18n::tr(
                     "Reset all curves: point curves (all channels) and parametric (double-click a channel to reset only that one)",
                 ));
                 if r.clicked() {
@@ -635,6 +631,31 @@ fn curve_footer(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings)
             });
         });
     });
+}
+
+/// `pts` with point `i` moved to (`x`, `y`), kept [`POINT_GAP`] clear of its neighbours; `None`
+/// when there is no point `i`.
+fn with_moved(pts: &[Point], i: usize, mut x: f64, y: f64) -> Option<Vec<Point>> {
+    let n = pts.len();
+    if i >= n {
+        return None;
+    }
+    let lo = if i == 0 { 0.0 } else { pts[i - 1].x + POINT_GAP };
+    let hi = if i + 1 >= n { 1.0 } else { pts[i + 1].x - POINT_GAP };
+    if i == 0 {
+        x = x.min(hi);
+    } else if i + 1 == n {
+        x = x.max(lo);
+    } else if lo <= hi {
+        x = x.clamp(lo, hi);
+    } else {
+        // neighbours closer than twice the gap (points
+        // from a file) leave no room: the point stays midway (`clamp` would panic: min above max)
+        x = (pts[i - 1].x + pts[i + 1].x) / 2.0;
+    }
+    let mut v = pts.to_vec();
+    v[i] = Point::new(x, y);
+    Some(v)
 }
 
 /// Render one SDK row inside the Point Curve menu. Its real response also owns secondary-click deletion.

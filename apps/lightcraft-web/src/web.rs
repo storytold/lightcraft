@@ -17,7 +17,7 @@ use wasm_bindgen::prelude::*;
 use crate::backend::Backend;
 use crate::backup::{ACTIVE_LIBRARY, DEFAULT_LIBRARY_DIR, valid_library_dir};
 use crate::bench::Bench;
-use crate::files::{Files, FlushOp, LIBRARY_FILES};
+use crate::files::{Files, FlushOp};
 use crate::host::{Incoming, Outgoing};
 use crate::safety::{self, notice};
 use crate::store::{Originals, content_hash, download_name, storage_key};
@@ -131,7 +131,13 @@ async fn read_file(originals: Originals, backend: Option<Backend>, file: web_sys
 /// Show the browser's open dialog; picked files are imported asynchronously.
 fn open_picker(originals: Originals, backend: Option<Backend>, ctx: egui::Context) {
     let Some(doc) = window().and_then(|w| w.document()) else { return };
-    let Ok(input) = doc.create_element("input").map(|e| e.unchecked_into::<web_sys::HtmlInputElement>()) else { return };
+    let input = match doc.create_element("input") {
+        Ok(e) => e.unchecked_into::<web_sys::HtmlInputElement>(),
+        Err(e) => {
+            log::warn!("creating the file input: {e:?}");
+            return;
+        }
+    };
     input.set_type("file");
     input.set_multiple(true);
     input.set_accept(&accept_list());
@@ -148,6 +154,19 @@ fn open_picker(originals: Originals, backend: Option<Backend>, ctx: egui::Contex
     input.set_onchange(Some(on_change.as_ref().unchecked_ref()));
     on_change.forget();
     input.click();
+}
+
+/// Start the write in the button gesture. Only the resolved promise confirms a clipboard change.
+fn copy_file_paths(paths: &[String], finished: Box<dyn FnOnce(bool)>) {
+    let clipboard = window().filter(|w| w.is_secure_context()).map(|w| w.navigator().clipboard());
+    let Some(clipboard) = clipboard.filter(|c| !c.is_null() && !c.is_undefined()) else {
+        finished(false);
+        return;
+    };
+    let write = clipboard.write_text(&paths.join("\n"));
+    wasm_bindgen_futures::spawn_local(async move {
+        finished(wasm_bindgen_futures::JsFuture::from(write).await.is_ok());
+    });
 }
 
 /// Offer `bytes` as a download named after `path`.
@@ -246,6 +265,7 @@ fn services(
     };
     Services {
         local_places: None,
+        copy_file_paths: Some(Box::new(copy_file_paths)),
         picker: None,
         pick_display_profile: None,
         screen_profile: None,
@@ -319,11 +339,13 @@ fn services(
         // (and therefore screenshot paths) is not available on the web
         write_new: None,
         // downloads happen on the main thread: exports run in the foreground on the web
+        publish_new: None,
         write_shared: None,
         png: Some(Box::new(|img: &lightcraft_raster::Rgba8| {
             lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(img), &lightcraft_codecs::EncodeMeta::default()).unwrap_or_default()
         })),
         reveal: None,
+        reveal_many: None,
         log_file: None,
         open_with: None,
         open_all_with: None,
@@ -335,6 +357,7 @@ fn services(
         pick_folder: None,
         // the browser reports prefers-color-scheme to egui
         system_theme: None,
+        keep_awake: None,
     }
 }
 
@@ -342,27 +365,24 @@ fn services(
 /// storage cleared) is recorded in `files` — the catalog then reports changes as unsaved instead
 /// of accepting them silently — and retried after [`SAVE_RETRY_MS`].
 async fn flush(files: Files, backend: Backend, dir: String, flushing: Rc<Cell<bool>>, failed_at: Rc<Cell<f64>>) {
-    'outer: loop {
-        let ops = files.take_dirty();
-        if ops.is_empty() {
+    let result = files
+        .flush_pending(async |op| match op {
+            FlushOp::Create { name, data } => backend.create(&library_key(&dir, name), data).await,
+            FlushOp::Write { name, data } => backend.write(&library_key(&dir, name), data).await,
+            FlushOp::Append { name, offset, data } => backend.write_at(&library_key(&dir, name), Some(*offset), data).await,
+        })
+        .await;
+    match result {
+        Ok(()) => {
             if files.error().is_some() {
                 log::info!("lightcraft: saving works again");
             }
             files.set_error(None);
-            break;
         }
-        for (i, op) in ops.iter().enumerate() {
-            let r = match op {
-                FlushOp::Write { name, data } => backend.write(&library_key(&dir, name), data).await,
-                FlushOp::Append { name, offset, data } => backend.write_at(&library_key(&dir, name), Some(*offset), data).await,
-            };
-            if let Err(e) = r {
-                log::error!("saving {} failed: {e}", op.name());
-                files.failed(&ops[i..]);
-                files.set_error(Some(e));
-                failed_at.set(lightcraft_ui_egui::monotonic_ms());
-                break 'outer;
-            }
+        Err(e) => {
+            log::error!("{e}");
+            files.set_error(Some(e));
+            failed_at.set(lightcraft_ui_egui::monotonic_ms());
         }
     }
     flushing.set(false);
@@ -399,7 +419,7 @@ async fn boot(opts: Options, bridge: Option<crate::host::Bridge>) -> Boot {
             }
         }
     };
-    let files = Files::default();
+    let files = if backend.is_some() { Files::for_browser_storage(safety::tab_lock_held()) } else { Files::default() };
     let mut index = ThumbIndex::default();
     let mut lib_dir = DEFAULT_LIBRARY_DIR.to_string();
     let mut load_error = None;
@@ -431,12 +451,23 @@ async fn boot(opts: Options, bridge: Option<crate::host::Bridge>) -> Boot {
             // not knowing which library is in use, any library opened could be the wrong one
             Err(e) => load_error = Some(format!("couldn't read which library is in use from browser storage ({e})")),
         }
+        // A `segments` folder beside the library files is a layout this version doesn't read
+        // (#3962): `preload_start_up` notes it on the mirror, so the catalog store's
+        // `has_folder` check refuses the library before anything is written, as the native
+        // store does. Only a folder counts — a regular file named `segments` is not one, on
+        // either backend. A file that couldn't be read or a probe that couldn't be made stops
+        // start-up rather than risk overwriting the library (#1507). Not knowing which library
+        // is in use, neither is read.
         if load_error.is_none() {
-            let mut reads = Vec::new();
-            for name in LIBRARY_FILES {
-                reads.push((name, b.read(&library_key(&lib_dir, name)).await));
-            }
-            if let Err(e) = crate::files::preload_library(&files, reads) {
+            // Reserve names of previously kept damaged logs, even when their bytes aren't read.
+            let listed = b.list(&lib_dir).await;
+            let read = |name: String, max_bytes| {
+                let key = library_key(&lib_dir, &name);
+                let b = &b;
+                async move { b.read_with_limit(&key, max_bytes).await }
+            };
+            let segments = b.is_folder(&format!("{lib_dir}/segments")).await;
+            if let Err(e) = crate::files::read_start_up(&files, listed, read, segments).await {
                 log::error!("{e}");
                 load_error = Some(e);
             }
@@ -461,7 +492,10 @@ async fn boot(opts: Options, bridge: Option<crate::host::Bridge>) -> Boot {
         let known: std::collections::HashSet<String> = b
             .list("thumbs")
             .await
-            .unwrap_or_default()
+            .unwrap_or_else(|e| {
+                log::warn!("listing cached thumbnails: {e}");
+                Vec::new()
+            })
             .into_iter()
             .filter(|n| n.ends_with(".jpg"))
             .map(|n| n.trim_end_matches(".jpg").to_string())
@@ -599,7 +633,14 @@ impl WebApp {
         app.try_install_framework(&cc.egui_ctx)?;
         let ui_written = files.get("ui.json").unwrap_or_default();
         // an arrangement from an older docking version starts again from the default
-        let mut saved = serde_json::from_slice::<serde_json::Value>(&ui_written).unwrap_or_default();
+        let mut saved = if ui_written.is_empty() {
+            serde_json::Value::default()
+        } else {
+            serde_json::from_slice::<serde_json::Value>(&ui_written).unwrap_or_else(|e| {
+                log::warn!("ui.json is unreadable, using the default arrangement: {e}");
+                serde_json::Value::default()
+            })
+        };
         if let Some(fields) = saved.as_object_mut() {
             lightcraft_ui_egui::docking::drop_outdated(fields);
             // a stored ui.json means an installation that has been run: due What's New, never
@@ -780,7 +821,7 @@ impl WebApp {
         if now - self.last_save >= SAVE_EVERY_MS {
             self.last_save = now;
             self.app.session.save_view();
-            if let Ok(ui) = serde_json::to_vec_pretty(&self.app.ui)
+            if let Ok(ui) = lightcraft_ui_egui::docking::encode_prefs(&self.app.ui)
                 && ui != self.ui_written
             {
                 self.files.write("ui.json", &ui);
@@ -939,7 +980,13 @@ impl eframe::App for WebApp {
 /// (as in [`crate::safety::acquire_tab_lock`]): without a usable navigator Auto stays English,
 /// as before.
 fn install_browser_language() {
-    let Ok(navigator) = js_sys::Reflect::get(&js_sys::global(), &"navigator".into()) else { return };
+    let navigator = match js_sys::Reflect::get(&js_sys::global(), &"navigator".into()) {
+        Ok(navigator) => navigator,
+        Err(e) => {
+            log::warn!("reading navigator: {e:?}");
+            return;
+        }
+    };
     let mut tags: Vec<String> = Vec::new();
     if let Ok(languages) = js_sys::Reflect::get(&navigator, &"languages".into())
         && let Some(languages) = languages.dyn_ref::<js_sys::Array>()

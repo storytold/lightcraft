@@ -6,7 +6,7 @@
 //!   profiles (matrix/TRC exactly, LUT/CMYK via the `moxcms` CMS), 16-bit and float precision are
 //!   preserved. EXIF/XMP/ICC blobs are passed through untouched; orientation is reported, never applied.
 //! - [`to_working`] converts a decode result to linear Rec.2020 D65 (the pipeline working space).
-//! - [`read_header`] reads a file's stored dimensions and orientation from its headers, without
+//! - [`read_header`] reads a file's dimensions and orientation from its headers, without
 //!   decoding pixels (import probes).
 //! - [`decode_thumbnail`] is the fast path for grid thumbnails (EXIF thumbnail or DCT-scaled decode).
 //! - [`encode`] writes JPEG, PNG, TIFF, lossless WebP and, on native targets, AVIF (feature `avif`) and
@@ -42,8 +42,9 @@ pub mod video;
 mod webp;
 
 pub use encode::{
-    ChromaSubsampling, EncodeImage, EncodeMeta, HDR_REFERENCE_WHITE_NITS, HLG_REFERENCE_PEAK_NITS, HdrTransfer, Samples, TiffCompression,
-    encode_avif, encode_avif_hdr, encode_avif_pq, encode_jpeg, encode_png, encode_png_pq, encode_psd, encode_tiff, encode_webp_lossless, hlg_signal,
+    ChromaSubsampling, EncodeImage, EncodeMeta, HDR_REFERENCE_WHITE_NITS, HLG_REFERENCE_PEAK_NITS, HdrTransfer, PngCompression, Samples,
+    TiffCompression, encode_avif, encode_avif_hdr, encode_avif_pq, encode_jpeg, encode_png, encode_png_pq, encode_png_with, encode_psd, encode_tiff,
+    encode_webp_lossless, hlg_signal,
 };
 pub use jxl_encode::{JxlColour, JxlEffort, JxlOptions, encode_jxl};
 pub use sniff::{Format, sniff};
@@ -72,8 +73,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Decode options.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DecodeOptions {
-    /// Fit the result within this box (never upscales). JPEG uses DCT-domain scaling (1/2, 1/4,
-    /// 1/8) before a final linear-light resample; other formats decode fully then resample.
+    /// Fit the result within this box (never upscales). For small previews of 12-bit gray
+    /// and RGB JPEGs, use DCT scaling before the final linear-light resample.
     pub max_size: Option<(u32, u32)>,
     /// Refuse images with more pixels than this (default 1 Gpx).
     pub max_pixels: u64,
@@ -128,6 +129,11 @@ impl Decoded {
     /// Pixels converted to linear Rec.2020 D65.
     pub fn to_working(&self) -> Rgb32f {
         to_working(self)
+    }
+
+    /// Convert owned pixels to the working space in their existing allocation.
+    pub fn into_working(self) -> Rgb32f {
+        working_pixels(self.image, &self.space, self.alpha.as_ref())
     }
 
     /// Display-encoded 8-bit sRGB (gamut clipped), with alpha.
@@ -188,17 +194,19 @@ pub fn decode_jpeg_srgb8_fit(bytes: &[u8], max_w: u32, max_h: u32) -> Result<Opt
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Header {
     pub format: Format,
-    /// Full-resolution stored dimensions, orientation **not** applied ([`Decoded::source_width`]).
+    /// Full-resolution dimensions with `orientation` **not** applied ([`Decoded::source_width`]). A JPEG XL file
+    /// stored turned gives its upright size: its decoder turns it, and `orientation` is 1.
     pub width: u32,
     pub height: u32,
     /// EXIF/TIFF orientation 1..=8, 1 when absent ([`Decoded::orientation`]).
     pub orientation: u16,
 }
 
-/// Read the stored dimensions and orientation of any format [`decode`] supports, agreeing with
-/// what a decode reports, without decoding pixels: JPEG, PNG, TIFF, WebP, PSD and HEIF are read
-/// from their headers (markers, chunks, IFD, resources, boxes). GIF, BMP and JPEG XL fall back to
-/// a small decode.
+/// Read the dimensions and orientation of any format [`decode`] supports, agreeing with
+/// what a decode reports (the size is the one `orientation` applies to; a JPEG XL file stored
+/// turned gives its upright size and orientation 1), without decoding pixels: JPEG, PNG, TIFF,
+/// WebP, PSD and HEIF are read from their headers (markers, chunks, IFD, resources, boxes). GIF,
+/// BMP and JPEG XL fall back to a small decode.
 ///
 /// The header readers also refuse what a decode would refuse before reaching the pixels (an
 /// unsupported layout, compression or frame type) and files whose image data is cut short
@@ -210,6 +218,27 @@ pub fn read_header(bytes: &[u8]) -> Result<Header> {
     let format = sniff(bytes).ok_or(Error::UnknownFormat)?;
     std::panic::catch_unwind(|| read_header_unguarded(bytes, format))
         .unwrap_or_else(|_| Err(Error::Malformed(format, "header reader panicked".into())))
+}
+
+/// A file's width and height as cheaply as its format allows, for planning memory before a
+/// decode: [`read_header`]'s stored size (orientation not applied), except for JPEG XL, whose
+/// `read_header` is a small decode (an import validates the file with it), and whose size comes
+/// from its headers alone here, with its orientation applied (width and height swapped for
+/// orientations 5–8, unlike [`read_header`] and [`decode`]). Rely only on the pixel count and the
+/// long side. Formats without a header reader decode, as in [`read_header`].
+pub fn read_size(bytes: &[u8]) -> Result<(u32, u32)> {
+    let format = sniff(bytes).ok_or(Error::UnknownFormat)?;
+    std::panic::catch_unwind(|| read_size_unguarded(bytes, format)).unwrap_or_else(|_| Err(Error::Malformed(format, "header reader panicked".into())))
+}
+
+/// [`read_size`] without the panic guard (for fuzzing our own code paths).
+#[doc(hidden)]
+pub fn read_size_unguarded(bytes: &[u8], format: Format) -> Result<(u32, u32)> {
+    match format {
+        #[cfg(feature = "jxl")]
+        Format::Jxl => jxl::size(bytes),
+        _ => read_header_unguarded(bytes, format).map(|h| (h.width, h.height)),
+    }
 }
 
 /// [`read_header`] without the panic guard (for fuzzing our own code paths).
@@ -282,14 +311,16 @@ fn check_has_pixels(format: Format, image: &Rgb32f) -> Result<()> {
 /// The working space has no alpha: transparency is flattened onto white, in linear light like the rest
 /// of the pipeline (issue #1212).
 pub fn to_working(d: &Decoded) -> Rgb32f {
-    let mut img = if d.space.is_working() {
-        d.image.clone()
-    } else {
-        let m = d.space.to_working().to_f32();
-        d.image.map(|p| mat_apply(&m, p))
-    };
+    working_pixels(d.image.clone(), &d.space, d.alpha.as_ref())
+}
+
+fn working_pixels(mut img: Rgb32f, space: &SourceSpace, alpha: Option<&Plane>) -> Rgb32f {
+    if !space.is_working() {
+        let m = space.to_working().to_f32();
+        img.map_in_place(|p| mat_apply(&m, p));
+    }
     // white is (1, 1, 1) in the working space too: the conversion is white-preserving
-    if let Some(a) = d.alpha.as_ref().filter(|a| a.width == img.width && a.height == img.height) {
+    if let Some(a) = alpha.filter(|a| a.width == img.width && a.height == img.height) {
         for (p, &av) in img.data.iter_mut().zip(&a.data) {
             let av = av.clamp(0.0, 1.0);
             *p = p.map(|c| c * av + (1.0 - av));

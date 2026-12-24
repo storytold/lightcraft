@@ -1,5 +1,5 @@
 //! The Settings dialog (⌘,): General, Import, Performance (incl. where AI masks run), Display,
-//! Interface, Slideshow, Map, Faces, AI Denoise.
+//! Interface, Slideshow, Map, Faces, AI Denoise, AI Defringe, AI Agents.
 //!
 //! Changes apply immediately (no OK/Cancel). Where they are stored:
 //! - **app settings** ([`crate::state::AppSettings`]: startup view, delete confirmation, GPU,
@@ -10,7 +10,9 @@
 //! - **library settings** (import defaults, XMP sidecars, thumbnail cache size, slideshow
 //!   playback) go through the `library.preferences` / `library.xmpPreferences` /
 //!   `slideshow.playback` commands into the library's `prefs.json`,
-//!   so they travel with the library.
+//!   so they travel with the library;
+//! - **agent settings** (AI Agents) in `agent-settings.json` in the config folder, where
+//!   `lightcraft-cli mcp` reads them too (`lightcraft_engine::agent_settings`).
 
 use egui::RichText;
 use serde_json::{Value, json};
@@ -20,10 +22,12 @@ use crate::state::{GridBadges, HOT_PIXEL_LIMIT_DEFAULT, HOT_PIXEL_LIMITS, PREVIE
 use crate::theme::Tokens;
 use crate::widgets::register;
 
+mod agents;
 mod appearance;
-mod controls;
+pub(crate) mod controls;
 mod display;
 mod general;
+pub(crate) use general::{program_field_focused, program_field_targeted};
 mod import;
 mod libraries;
 mod map;
@@ -31,13 +35,16 @@ mod performance;
 mod slideshow;
 mod widgets;
 
+use agents::agents_tab;
 pub use display::display_profile;
 pub(super) use display::view_options;
 use display::{display_tab, interface_tab};
 use general::general_tab;
 use import::import_tab;
-pub(crate) use libraries::{can_switch_library, free_name};
-pub use libraries::{forget_library, library_name, new_library, open_library, open_library_name, recent_libraries, remember_library};
+pub(crate) use libraries::{can_switch_library, check_new_library, free_name};
+pub use libraries::{
+    forget_library, library_name, new_library, open_library, open_library_name, recent_libraries, recent_library_labels, remember_library,
+};
 use map::map_tab;
 use performance::performance_tab;
 use slideshow::slideshow_tab;
@@ -60,6 +67,7 @@ pub const TABS: &[(&str, &str)] = &[
     ("faces", "Faces"),
     ("denoise", "AI Denoise"),
     ("aidefringe", "AI Defringe"),
+    ("agents", "AI Agents"),
 ];
 
 /// Preview cache sizes offered (MB; 0 = automatic: room for every photo of the library).
@@ -80,6 +88,7 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &str) {
         "faces" => crate::panels::faces::settings_tab(app, ui, &t),
         "denoise" => crate::panels::denoise::settings_tab(app, ui, &t),
         "aidefringe" => crate::panels::aidefringe::settings_tab(app, ui, &t),
+        "agents" => agents_tab(app, ui, &t),
         _ => general_tab(app, ui, &t),
     }
 }
@@ -177,8 +186,9 @@ pub fn window(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &mut String, max_
     let open_first = typed.ending == Some(crate::text_field::Ending::Return);
     // (with something typed the page is what was found, of any tab: no tab is the open one)
     let filtering = !filter.text.trim().is_empty();
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+        ui.spacing_mut().item_spacing = egui::vec2(gap.inline, gap.row);
         for (id, label) in TABS {
             if crate::widgets::text_button(ui, &format!("settingsTab-{id}"), label, shown == *id && !filtering).clicked() {
                 *tab = id.to_string();
@@ -210,7 +220,7 @@ pub fn window(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &mut String, max_
         if height - (slide_h + PREVIEW_CHROME_DRAWN) >= PINNED_PAGE_MIN_HEIGHT {
             let before = ui.cursor().top();
             crate::panels::slide_layout::preview(app, ui, &Tokens::get(ui.ctx()), slide_h);
-            ui.add_space(2.0);
+            ui.add_space(gap.tight);
             ui.separator();
             height = (height - (ui.cursor().top() - before)).max(PINNED_PAGE_MIN_HEIGHT);
             pinned = true;
@@ -248,7 +258,7 @@ pub fn window(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &mut String, max_
             .min_scrolled_height(height)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.add_space(2.0);
+                ui.add_space(gap.tight);
                 page(ui);
             });
         register(ui, "settings:pageRoom", area.inner_rect);
@@ -412,7 +422,8 @@ fn sections(app: &mut LightcraftApp, now: f64) -> Vec<Section> {
 fn results(ui: &mut egui::Ui, found: &[Section], words: &str, open_first: bool, focus_first: bool) -> Option<(&'static str, String)> {
     let t = Tokens::get(ui.ctx());
     if found.is_empty() {
-        ui.add_space(8.0);
+        let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+        ui.add_space(gap.item);
         ui.label(RichText::new(crate::i18n::tr("No setting matches what is typed.")).color(t.text_label));
         hint(ui, &t, "Try one word, or part of one: the names of tabs and sections, labels and explanations are all looked through.");
         return None;
