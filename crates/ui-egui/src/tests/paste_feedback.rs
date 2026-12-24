@@ -312,10 +312,15 @@ fn quick_copy_with_pending_paste() -> (Fixture, tempfile::TempDir, u64) {
     (f, dir, first["task"].as_u64().unwrap())
 }
 
-fn acknowledge_batch_risk(app: &mut LightcraftApp) {
-    let Some(Dialog::PasteSettings { retry: Some(retry), .. }) = &mut app.ui.dialog else { panic!("missing retry") };
-    assert_eq!(retry.allow_discard, Some(false));
-    retry.allow_discard = Some(true);
+fn acknowledge_batch_risk(h: &mut Headless) {
+    assert!(matches!(&h.app.ui.dialog, Some(Dialog::PasteSettings { retry: Some(r), .. }) if r.allow_discard == Some(false)));
+    // UI frames poll SAM. Keep the pending job aside while clicking so the empty test
+    // model's failure cannot race the click. Restore it before validating the retry.
+    let segmenter = std::mem::take(&mut h.app.session.segmenter);
+    assert!(h.settle(WAIT));
+    request(h, "ui.clickWidget", json!({"id": "check:pasteAllowDiscard"}));
+    h.app.session.segmenter = segmenter;
+    assert!(matches!(&h.app.ui.dialog, Some(Dialog::PasteSettings { retry: Some(r), .. }) if r.allow_discard == Some(true)));
 }
 
 #[test]
@@ -339,7 +344,8 @@ fn overlapping_ai_paste_offers_a_confirmed_retry_without_masking() {
     assert_eq!(reply["ok"], false, "{reply}");
     assert_eq!(app.session.commits(), f.commits);
     assert!(matches!(&app.ui.dialog, Some(Dialog::PasteSettings { groups, .. }) if groups == &["light"]));
-    acknowledge_batch_risk(app);
+    acknowledge_batch_risk(&mut f.h);
+    let app = &mut f.h.app;
     let dialog = app.ui.dialog.take().unwrap();
     crate::dialogs::confirm_dialog(app, &dialog).unwrap();
     assert_eq!(app.session.commits(), f.commits + 1);
@@ -358,9 +364,9 @@ fn paste_retry_refuses_a_replacement_ai_batch_on_the_same_photo() {
         return;
     }
     let (mut f, _dir, first) = quick_copy_with_pending_paste();
+    assert!(f.h.app.run("develop.paste", json!({})).is_err());
+    acknowledge_batch_risk(&mut f.h);
     let app = &mut f.h.app;
-    assert!(app.run("develop.paste", json!({})).is_err());
-    acknowledge_batch_risk(app);
     let other = app.session.visible_cloned()[3];
     let before = app.session.develop_of(other).unwrap();
     app.session.activity.cancel(first).unwrap();
@@ -384,9 +390,9 @@ fn paste_retry_ignores_ai_work_queued_for_unrelated_photos() {
         return;
     }
     let (mut f, _dir, _) = quick_copy_with_pending_paste();
+    assert!(f.h.app.run("develop.paste", json!({})).is_err());
+    acknowledge_batch_risk(&mut f.h);
     let app = &mut f.h.app;
-    assert!(app.run("develop.paste", json!({})).is_err());
-    acknowledge_batch_risk(app);
     let other = app.session.visible_cloned()[3];
     let unrelated = app.session.execute("develop.pastePrevious", &json!({"ids": [other], "groups": ["masks"]})).unwrap();
     assert_eq!(unrelated["queued"], true);
