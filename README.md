@@ -604,7 +604,7 @@ Questions, ideas or a bug you'd like to talk through first? Bring them to [Disco
 
 **New to LightCraft?** Download it from the [LightCraft page on getartcraft.com](https://getartcraft.com/apps/lightcraft). That's the easiest way to install it.
 
-**Want a specific build or format?** On GitHub, the [latest release](https://github.com/storytold/lightcraft/releases/latest) has every build listed below, and [all releases](https://github.com/storytold/lightcraft/releases) has earlier versions and their notes. `<ver>` in the file names is the version number, and `SHA256SUMS.txt` lists a checksum for every file.
+**Want a specific build or format?** Check the [latest release](https://github.com/storytold/lightcraft/releases/latest) for available downloads. Some releases offer only the universal macOS builds. See [all releases](https://github.com/storytold/lightcraft/releases) for earlier versions and their notes. `<ver>` in the file names is the version number, and `SHA256SUMS.txt` lists a checksum for every file.
 
 **With [Homebrew](https://brew.sh)** on macOS or Linux, which keeps them current with `brew upgrade`:
 
@@ -638,10 +638,14 @@ fail. Error 1603 has other causes too; if this doesn't help, open an issue with 
 
 ### macOS
 
+The `universal` download runs on either Mac. Releases that also publish native builds name them with `aarch64` for Apple silicon or `x86_64` for Intel wherever the filename uses `<arch>`.
+
 | Build | File | Notes |
 |---|---|---|
 | App, universal (Apple silicon + Intel) | `lightcraft-<ver>-macos-universal.dmg` | Signed and notarized |
 | Command-line tool, universal | `lightcraft-cli-<ver>-macos-universal.zip` | Signed and notarized |
+| App, Apple silicon or Intel | `lightcraft-<ver>-macos-<arch>.dmg` | Signed and notarized |
+| Command-line tool, Apple silicon or Intel | `lightcraft-cli-<ver>-macos-<arch>.zip` | Signed and notarized |
 
 ### Linux
 

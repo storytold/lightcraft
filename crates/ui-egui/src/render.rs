@@ -666,14 +666,17 @@ pub struct Renderer {
     /// front shows its last plot while the new one is made), and the one being made on a worker thread
     /// ([`Renderer::advance_scope_measurement`]).
     pub scope_measurements: Vec<Arc<ScopeMeasurement>>,
-    scope_measuring: Option<(u64, std::sync::mpsc::Receiver<ScopeOutcome>)>,
-    /// The frame, and the scope, whose plot failed to measure (not tried again for that scope).
-    scope_measure_failed: Option<(u64, crate::state::Scope)>,
+    /// A running worker keeps its receiver even when its result key has been invalidated.
+    scope_measuring: Option<(Option<u64>, std::sync::mpsc::Receiver<ScopeOutcome>)>,
+    /// Per scope, the frame whose plot failed to measure (not tried again for that scope).
+    scope_measure_failed: Vec<(crate::state::Scope, u64)>,
+    /// The scopes whose plot was tried, the longest ago first: the order they take turns in.
+    scope_turns: Vec<crate::state::Scope>,
     /// The frame whose Lab histogram failed to measure (not tried again).
     lab_measure_failed: Option<u64>,
-    /// The scope in front, so its frames are worth measuring (the pixel readout alone reads
+    /// The scopes drawn now, so their frames are worth measuring (the pixel readout alone reads
     /// only the frame's pixels, and a scope behind a tab costs nothing); set every frame.
-    pub measure_scope: Option<crate::state::Scope>,
+    pub measure_scopes: Vec<crate::state::Scope>,
     pub measure_lab: bool,
     pub scope_region: crate::state::ScopeRegion,
     /// Last diagnostic job, so idle frames do not clone and hash the full edit again.
@@ -903,9 +906,10 @@ impl Renderer {
             scope_spaces: Vec::new(),
             scope_measurements: Vec::new(),
             scope_measuring: None,
-            scope_measure_failed: None,
+            scope_measure_failed: Vec::new(),
+            scope_turns: Vec::new(),
             lab_measure_failed: None,
-            measure_scope: None,
+            measure_scopes: Vec::new(),
             measure_lab: false,
             scope_region: crate::state::ScopeRegion::default(),
             curve_input_request: None,
@@ -1924,8 +1928,14 @@ impl Renderer {
         self.textures.clear();
         self.curve_histogram = None;
         self.scope_frame = None;
+        self.scope_spaces.clear();
         self.scope_measurements.clear();
-        self.scope_measuring = None;
+        if let Some((key, _)) = &mut self.scope_measuring {
+            *key = None;
+        }
+        self.scope_measure_failed.clear();
+        self.scope_turns.clear();
+        self.lab_measure_failed = None;
         self.curve_input_request = None;
         self.stages.clear();
         self.quick_tried.clear();
@@ -2469,10 +2479,6 @@ impl Renderer {
         self.scope_measurements.iter().find(|m| m.request.plot == Some(scope))
     }
 
-    fn scope_request(&self) -> Option<ScopeRequest> {
-        (self.measure_scope.is_some() || self.measure_lab).then_some(ScopeRequest { plot: self.measure_scope, lab: self.measure_lab })
-    }
-
     pub(crate) fn lab_measurement(&self) -> Option<&ScopeMeasurement> {
         // Entries are kept per plot, so several can hold Lab data, of different edits. The newest
         // frame's comes first, whichever plot it was measured with (as `advance_scope_measurement`
@@ -2509,9 +2515,9 @@ impl Renderer {
         })
     }
 
-    /// Whether measuring the newest scope frame for the scope in front failed.
-    pub fn scope_measure_failed(&self) -> bool {
-        self.scope_frame.as_ref().zip(self.measure_scope).is_some_and(|(f, scope)| self.scope_measure_failed == Some((self.scope_key(f), scope)))
+    /// Whether measuring the newest scope frame for `scope` failed.
+    pub fn scope_measure_failed(&self, scope: crate::state::Scope) -> bool {
+        self.scope_frame.as_ref().is_some_and(|f| self.scope_measure_failed.contains(&(scope, self.scope_key(f))))
     }
 
     /// Whether measuring the Lab histogram of the newest scope frame failed.
@@ -2521,8 +2527,14 @@ impl Renderer {
 
     /// Keep what a measurement of the frame `key` made, and note what of it failed.
     fn keep_scope_outcome(&mut self, key: u64, outcome: ScopeOutcome) -> bool {
+        let tried = outcome.plot_failed.as_ref().map(|f| f.0).or_else(|| outcome.measurement.as_ref().and_then(|m| m.request.plot));
+        if let Some(scope) = tried {
+            self.scope_turns.retain(|s| *s != scope);
+            self.scope_turns.push(scope);
+        }
         if let Some((scope, e)) = outcome.plot_failed {
-            self.scope_measure_failed = Some((key, scope));
+            self.scope_measure_failed.retain(|f| f.0 != scope);
+            self.scope_measure_failed.push((scope, key));
             log::warn!("scopes: {e}");
         }
         if let Some(e) = outcome.lab_failed {
@@ -2535,8 +2547,9 @@ impl Renderer {
     }
 
     /// Take a finished scope measurement, and start measuring the newest scope frame when
-    /// a scope is in front, the frame has no measurement for it yet and nothing else is being measured: one worker at a time, which skips the frames
-    /// that came while it worked. Whether a measurement arrived.
+    /// a drawn scope has no measurement of it yet and nothing else is being measured: one worker at a time, one plot
+    /// a run (the scope that has waited longest), which skips the frames that came while it worked. Whether a
+    /// measurement arrived.
     fn advance_scope_measurement(&mut self, ctx: &egui::Context) -> bool {
         let mut arrived = false;
         if let Some((measuring, done)) = &self.scope_measuring {
@@ -2546,19 +2559,30 @@ impl Renderer {
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => self.scope_measuring = None,
                 Ok(outcome) => {
                     self.scope_measuring = None;
-                    arrived = self.keep_scope_outcome(measuring, outcome);
+                    if let Some(key) = measuring {
+                        arrived = self.keep_scope_outcome(key, outcome);
+                    }
                 }
             }
         }
-        let Some(wanted) = self.scope_request() else { return arrived };
+        if self.measure_scopes.is_empty() && !self.measure_lab {
+            return arrived;
+        }
         let Some(frame) = self.scope_frame.as_ref() else { return arrived };
         // (what this frame still lacks, leaving out what failed on it: an older frame's plot is shown meanwhile)
         let key = self.scope_key(frame);
         let current = |m: &ScopeMeasurement| m.photo == frame.photo && m.key == key;
-        let plot = wanted.plot.filter(|&scope| {
-            self.scope_measure_failed != Some((key, scope)) && !self.scope_measurements.iter().any(|m| current(m) && m.request.plot == Some(scope))
-        });
-        let lab = wanted.lab && self.lab_measure_failed != Some(key) && !self.scope_measurements.iter().any(|m| current(m) && m.lab.is_some());
+        let plot = self
+            .measure_scopes
+            .iter()
+            .copied()
+            .filter(|&scope| {
+                !self.scope_measure_failed.contains(&(scope, key))
+                    && !self.scope_measurements.iter().any(|m| current(m) && m.request.plot == Some(scope))
+            })
+            // (never tried first, then the one tried longest ago)
+            .min_by_key(|scope| self.scope_turns.iter().position(|s| s == scope).map_or(0, |at| at + 1));
+        let lab = self.measure_lab && self.lab_measure_failed != Some(key) && !self.scope_measurements.iter().any(|m| current(m) && m.lab.is_some());
         if plot.is_none() && !lab {
             return arrived;
         }
@@ -2577,14 +2601,14 @@ impl Renderer {
             });
             match spawned {
                 Ok(_) => {
-                    self.scope_measuring = Some((key, rx));
+                    self.scope_measuring = Some((Some(key), rx));
                     return arrived;
                 }
                 Err(e) => log::warn!("scopes: can't start a thread ({e}); measuring here"),
             }
         }
-        #[cfg(target_arch = "wasm32")]
-        let _ = ctx;
+        // no worker will wake the UI: ask for the frame that shows this and measures the next scope
+        ctx.request_repaint();
         let outcome = measure();
         self.keep_scope_outcome(key, outcome);
         true
@@ -3449,22 +3473,86 @@ fn lab_and_plot_results_follow_the_frame_and_fail_on_their_own() {
     r.scope_frame = frame(2);
     assert_eq!(shown(&r), Some(2), "a newer edit measured under another plot");
     r.keep_scope_outcome(2, measure(2, Some(Scope::Waveform), false));
-    r.measure_scope = Some(Scope::Waveform);
+    r.measure_scopes = vec![Scope::Waveform];
     assert_eq!(shown(&r), Some(2), "the plot in front has no Lab data, another has this frame's");
 
     r.measure_lab = true;
     r.scope_frame = frame(3);
     let lab = lightcraft_raster::scope::LabHistogram::of(&image, &Srgb.scope_space());
     r.keep_scope_outcome(3, ScopeOutcome::of_parts(photo, 3, Srgb, None, Some((Scope::Waveform, Err("plot".into()))), Some(Ok(lab))));
-    assert!(r.scope_measure_failed() && !r.lab_measure_failed());
+    assert!(r.scope_measure_failed(Scope::Waveform) && !r.lab_measure_failed());
     assert_eq!(shown(&r), Some(3));
     assert_eq!(r.scope_measurement(Scope::Waveform).map(|m| m.key), Some(2), "the scope keeps its last plot");
 
     r.scope_frame = frame(4);
     let plot = ScopePlot::of(Scope::Waveform, Srgb, None, &image);
     r.keep_scope_outcome(4, ScopeOutcome::of_parts(photo, 4, Srgb, None, Some((Scope::Waveform, Ok(plot))), Some(Err("lab".into()))));
-    assert!(r.lab_measure_failed() && !r.scope_measure_failed());
+    assert!(r.lab_measure_failed() && !r.scope_measure_failed(Scope::Waveform));
     assert_eq!(r.scope_measurement(Scope::Waveform).map(|m| m.key), Some(4));
+}
+
+#[test]
+fn forgetting_scopes_waits_for_the_worker_and_discards_its_outcome() {
+    use crate::state::Scope::Waveform;
+    use lightcraft_engine::pipeline::OutputSpace::Srgb;
+
+    let (photo, key) = (PhotoId(1), 1);
+    let image = Arc::new(lightcraft_raster::Rgba8 { width: 1, height: 1, data: vec![[255; 4]] });
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut r = Renderer { scope_measuring: Some((Some(key), rx)), ..Default::default() };
+    let ctx = egui::Context::default();
+
+    r.forget_all();
+    // A different library can reuse the same photo id and frame key.
+    r.scope_frame = Some(ScopeFrame { photo, key, space: Srgb, image: image.clone() });
+    r.measure_scopes = vec![Waveform];
+    assert!(!r.advance_scope_measurement(&ctx));
+    let stale = ScopeOutcome::measure(photo, key, ScopeRequest { plot: Some(Waveform), lab: false }, Srgb, None, &image);
+    assert!(tx.send(stale).is_ok(), "the original receiver is still held");
+    r.measure_scopes.clear();
+    assert!(!r.advance_scope_measurement(&ctx));
+    assert!(!r.measuring_scopes());
+    assert!(r.scope_measurement(Waveform).is_none());
+}
+
+#[test]
+fn drawn_scopes_take_turns_and_a_failure_blocks_only_its_own() {
+    use crate::state::Scope::{Vectorscope, Waveform};
+    use lightcraft_engine::pipeline::OutputSpace::Srgb;
+    let (photo, image) = (PhotoId(1), lightcraft_raster::Rgba8 { width: 1, height: 1, data: vec![[255; 4]] });
+    let frame = |key| Some(ScopeFrame { photo, key, space: Srgb, image: Arc::new(image.clone()) });
+    let ctx = egui::Context::default();
+    // Waits for the worker under way; what it starts next is left running.
+    let arrive = |r: &mut Renderer| {
+        for _ in 0..10_000 {
+            if r.advance_scope_measurement(&ctx) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        panic!("no measurement arrived");
+    };
+    let mut r = Renderer { measure_scopes: vec![Vectorscope, Waveform], scope_frame: frame(1), ..Default::default() };
+    r.advance_scope_measurement(&ctx);
+    // a newer frame comes while each run works, as during a slider drag
+    let mut order = Vec::new();
+    for key in 2..6 {
+        r.scope_frame = frame(key);
+        arrive(&mut r);
+        order.push(r.scope_measurements.last().and_then(|m| m.request.plot));
+    }
+    assert!(order.windows(2).all(|w| w[0] != w[1]), "neither is starved: {order:?}");
+
+    let mut r = Renderer { measure_scopes: vec![Vectorscope, Waveform], scope_frame: frame(1), ..Default::default() };
+    r.keep_scope_outcome(1, ScopeOutcome::of_parts(photo, 1, Srgb, None, Some((Vectorscope, Err("plot".into()))), None));
+    r.advance_scope_measurement(&ctx);
+    arrive(&mut r);
+    assert!(r.scope_measure_failed(Vectorscope) && !r.scope_measure_failed(Waveform));
+    assert_eq!(r.scope_measurement(Waveform).map(|m| m.key), Some(1), "the other is still measured");
+    r.keep_scope_outcome(1, ScopeOutcome::of_parts(photo, 1, Srgb, None, Some((Waveform, Err("plot".into()))), None));
+    assert!(r.scope_measure_failed(Vectorscope), "one failure does not forget the other");
+    r.advance_scope_measurement(&ctx);
+    assert!(!r.measuring_scopes(), "neither failing scope is tried again on that frame");
 }
 
 #[cfg(test)]

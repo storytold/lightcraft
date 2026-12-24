@@ -148,10 +148,10 @@ impl LightcraftApp {
             ctx.request_repaint();
         }
         self.ui.scope_region = self.ui.scope_region.for_session(&self.session);
-        if self.ui.right != crate::state::RightPanel::Edit || self.ui.fullscreen || self.ui.scopes.is_empty() {
+        if self.ui.fullscreen || !panels::scopes::area_available(self) {
             self.ui.scope_region.selecting = false;
         }
-        self.renderer.measure_scope = self.ui.scopes.front();
+        self.renderer.measure_scopes = panels::scopes::drawn(self);
         self.renderer.measure_lab = self.ui.histogram && self.ui.histogram_mode == crate::state::HistogramMode::Lab;
         self.renderer.scope_region = self.ui.scope_region;
         self.renderer.poll(ctx, &mut self.session);
