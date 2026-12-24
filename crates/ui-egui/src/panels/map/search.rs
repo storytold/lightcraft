@@ -2,7 +2,7 @@
 //! names (`map.search`). The place picked centres the map and gets a search pin until Esc or the
 //! next search.
 
-use egui::{Color32, Painter, Pos2, Rect, Stroke, pos2, vec2};
+use egui::{Painter, Pos2, Rect, Stroke, pos2, vec2};
 use serde_json::{Value, json};
 
 use crate::LightcraftApp;
@@ -169,11 +169,21 @@ pub fn field(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect, m: &mut M
         }
         _ => {}
     }
+    // a press outside the field and the list closes it too when the field no longer edits (Tab took
+    // the focus to a result, then the map was clicked: the field reports no ending then)
+    let field_rect = Rect::from_min_size(at, vec2(WIDTH, 28.0));
+    if ui.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !list.contains(p) && !field_rect.contains(p))) {
+        m.search_hits.clear();
+        m.search_error = None;
+    }
     if picked.is_none() && (!m.search_hits.is_empty() || m.search_error.is_some()) {
         ui.painter().rect_filled(list, 4.0, t.chrome);
         ui.painter().rect_stroke(list, 4.0, Stroke::new(1.0, t.button_border), egui::StrokeKind::Inside);
-        let mut list_ui =
-            ui.new_child(egui::UiBuilder::new().max_rect(list.shrink2(vec2(6.0, 2.0))).layout(egui::Layout::top_down_justified(egui::Align::Min)));
+        let mut list_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(list.shrink2(vec2(craft::theme::Space::S6.px(), craft::theme::Space::S2.px())))
+                .layout(egui::Layout::top_down_justified(egui::Align::Min)),
+        );
         list_ui.spacing_mut().item_spacing.y = 0.0;
         if let Some(e) = &m.search_error {
             not_found(app, &mut list_ui, e);
@@ -234,6 +244,6 @@ pub fn draw_pin(p: &Painter, t: &Tokens, at: Pos2) {
     let head = pos2(at.x, at.y - 12.0);
     p.line_segment([pos2(at.x, at.y - 5.0), at], Stroke::new(2.0, t.accent));
     p.circle_filled(head, 7.0, t.accent);
-    p.circle_stroke(head, 7.0, Stroke::new(1.5, Color32::WHITE));
-    p.circle_filled(head, 2.5, Color32::WHITE);
+    p.circle_stroke(head, 7.0, Stroke::new(1.5, t.map_mark_text));
+    p.circle_filled(head, 2.5, t.map_mark_text);
 }

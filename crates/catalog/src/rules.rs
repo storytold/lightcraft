@@ -157,6 +157,10 @@ pub const FIELDS: &[(&str, &str, Kind)] = &[
     ("flash", "Flash", Kind::Bool),
     ("exposureBias", "Exposure Bias", Kind::Number),
     ("cameraSerial", "Camera Serial Number", Kind::Text),
+    // Film
+    ("filmStock", "Film Stock", Kind::Text),
+    ("filmCamera", "Film Camera", Kind::Text),
+    ("filmLens", "Film Lens", Kind::Text),
     // Location
     ("location", "Location", Kind::Text),
     ("city", "City", Kind::Text),
@@ -191,6 +195,7 @@ pub const FIELD_GROUPS: &[(&str, &[&str])] = &[
     ("Keywords & People", &["keywords", "keywordCount", "person", "personCount"]),
     ("Description", &["title", "caption", "altText", "creator", "copyright", "copyrightStatus"]),
     ("Camera Info", &["camera", "lens", "focalLength", "aperture", "shutterSpeed", "iso", "flash", "exposureBias", "cameraSerial"]),
+    ("Film", &["filmStock", "filmCamera", "filmLens"]),
     ("Location", &["location", "city", "state", "country", "hasGps", "gpsArea", "gpsRadius"]),
     ("Size", &["longEdge", "shortEdge", "aspect", "megapixels"]),
     ("Develop", &["edited", "cropped", "treatment"]),
@@ -957,27 +962,17 @@ fn lower(v: &Value) -> String {
     }
 }
 
-/// What a Text rule looks through for `p`: its file name, title, caption, camera, lens, location, city,
+/// What a Text rule looks through for `p`: its file name, title, caption, camera, lens, film stock, film camera, film lens, location, city,
 /// state, country, alt text, format, keywords, people and copy name, trimmed and lower-cased.
 pub(crate) fn rule_text(p: &Photo) -> String {
     let m = &p.meta;
-    let all = [
-        p.file_name.as_str(),
-        &m.title,
-        &m.caption,
-        &m.camera,
-        &m.lens,
-        &m.location,
-        &m.city,
-        &m.state,
-        &m.country,
-        &m.alt_text,
-        &p.format,
-        &m.keywords.join(" "),
-        &p.people().join(" "),
-        p.copy_name.as_deref().unwrap_or(""),
-    ]
-    .join(" ");
+    let keywords = m.keywords.join(" ");
+    let people = p.people().join(" ");
+    let mut fields = vec![p.file_name.as_str(), &m.title, &m.caption, &m.camera, &m.lens];
+    // (left out when empty, so a photo without film notes has the same text as before the film fields)
+    fields.extend([&m.film_stock, &m.film_camera, &m.film_lens].into_iter().map(String::as_str).filter(|f| !f.is_empty()));
+    fields.extend([&m.location, &m.city, &m.state, &m.country, &m.alt_text, &p.format, &keywords, &people, p.copy_name.as_deref().unwrap_or("")]);
+    let all = fields.join(" ");
     let all = all.trim();
     if all.is_ascii() { all.to_ascii_lowercase() } else { all.to_lowercase() }
 }
@@ -1336,7 +1331,9 @@ impl Rule {
                 let l = p.label.map_or("none", label_colour);
                 // custom label names count too
                 let named = p.label.is_some_and(|l| cat.custom_label_name(l).map_or(label_colour(l) == want, |n| n.to_lowercase() == want));
-                (l == want || named) == (op == "is")
+                // and any name the check accepts (Lightroom's `Rot`), resolved the same way
+                let resolved = p.label.is_some() && value.as_str().and_then(|s| cat.label_from_name(s)) == p.label;
+                (l == want || named || resolved) == (op == "is")
             }
             "kind" => (kind_name(p.kind) == want) == (op == "is"),
             "edited" => yes(p.is_edited()),
@@ -1369,6 +1366,9 @@ impl Rule {
             "country" => text(&m.country),
             "camera" => text(&m.camera),
             "lens" => text(&m.lens),
+            "filmStock" => text(&m.film_stock),
+            "filmCamera" => text(&m.film_camera),
+            "filmLens" => text(&m.film_lens),
             "location" => text(&[m.location.as_str(), &m.city, &m.state, &m.country].join(" ")),
             "creator" => text(&m.creator),
             "copyright" => text(&m.copyright),
@@ -1432,8 +1432,10 @@ impl Rule {
                 }),
                 "text" | "filePath" | "location" => COST_TEXT,
                 "keywords" | "person" | "personCount" | "stacked" | "copyName" | "fileName" | "extension" | "format" | "title" | "caption"
-                | "altText" | "city" | "state" | "country" | "camera" | "lens" | "creator" | "copyright" | "captureDate" | "importDate"
-                | "editDate" | "shutterSpeed" | "aspect" | "flash" | "cameraSerial" | "exposureBias" => COST_SMALL,
+                | "altText" | "city" | "state" | "country" | "camera" | "lens" | "filmStock" | "filmCamera" | "filmLens" | "creator"
+                | "copyright" | "captureDate" | "importDate" | "editDate" | "shutterSpeed" | "aspect" | "flash" | "cameraSerial" | "exposureBias" => {
+                    COST_SMALL
+                }
                 _ => COST_SCALAR,
             },
         }

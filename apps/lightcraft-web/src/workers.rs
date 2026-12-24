@@ -27,7 +27,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 
 use crate::backend::Backend;
-use crate::wire::{CacheWatch, ThumbIndex, WireJob, WorkerCore, WorkerSlots, thumb_storage_key};
+use crate::wire::{CacheWatch, ProfileSlots, ThumbIndex, WireJob, WorkerCore, WorkerSlots, thumb_storage_key};
 
 /// Storage key of the thumbnail index.
 pub const THUMB_INDEX: &str = "thumbs/index.json";
@@ -92,6 +92,9 @@ async fn handle(scope: &web_sys::DedicatedWorkerGlobalScope, backend: Option<Bac
     set(&out, "id", &id);
     let job: Result<WireJob, String> =
         get(&msg, "job").as_string().ok_or("no job".to_string()).and_then(|j| serde_json::from_str(&j).map_err(|e| e.to_string()));
+    // the profile it brings is taken in now, before anything is awaited, so jobs take theirs in the order they were
+    // sent (the order the main thread's mirror of this worker followed)
+    let job = job.and_then(|job| CORE.with(|c| c.borrow_mut().receive_profile(&job)).map(|()| job));
     let mut transfer = Array::new();
     let result: Result<(Rendered, u32), String> = async {
         let job = job?;
@@ -183,6 +186,8 @@ struct W {
     ready: bool,
     dead: bool,
     busy: Option<Busy>,
+    /// The imported profiles the worker holds, as it holds them (see [`ProfileSlots`]).
+    profiles: ProfileSlots<()>,
 }
 
 struct Inner {
@@ -305,7 +310,7 @@ impl Workers {
                 failed += 1;
                 continue;
             }
-            w.0.borrow_mut().workers.push(W { worker, ready: false, dead: false, busy: None });
+            w.0.borrow_mut().workers.push(W { worker, ready: false, dead: false, busy: None, profiles: ProfileSlots::default() });
             slots.commit();
             failed = 0;
         }
@@ -517,6 +522,9 @@ impl RenderOffload for Workers {
         // The namespace also changes when a new library's cache starts again at generation zero.
         wire.cache_generation = g.index.namespace();
         wire.thumb = disk_key.clone();
+        // the profile's content only to a worker that doesn't hold it; its mirror moves on once the job is posted
+        let mut profiles = g.workers.get(i).map(|w| w.profiles.clone()).unwrap_or_default();
+        wire.ship_profile(&mut profiles);
         let Ok(text) = serde_json::to_string(&wire) else { return Some(job) };
         g.next_id = g.next_id.wrapping_add(1);
         let id = g.next_id;
@@ -529,6 +537,7 @@ impl RenderOffload for Workers {
             log::warn!("render worker {i}: {e:?}");
             return Some(job);
         }
+        w.profiles = profiles;
         w.busy = Some(Busy {
             disk_key,
             namespace,

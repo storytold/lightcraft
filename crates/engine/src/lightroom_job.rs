@@ -999,6 +999,51 @@ mod tests {
         (guard, source)
     }
 
+    /// A new photo whose default preset names a profile made for another camera keeps its own profile in the import's
+    /// file step; the catalogue, which gives it no other profile, leaves it so, and the import's report counts it. Before,
+    /// the catalogue step started every photo it found in the library as not kept, and the file step's count was lost.
+    #[test]
+    fn a_new_photo_that_kept_its_own_profile_in_the_file_step_is_reported() {
+        let (_dir, source) = catalog_with_original("kept-profile");
+        let mut s = crate::Session::new();
+        s.lut_profiles.push(crate::cmd::lut_profiles::LutProfile {
+            id: "lut:job-kept-s1".into(),
+            name: "Job Kept S1".into(),
+            group: "Job Kept".into(),
+            file: String::new(),
+            look: Some(crate::cmd::lut_profiles::LookInfo { camera_model: "Synthetic S1".into(), ..Default::default() }),
+        });
+        let preset = lightcraft_develop::Preset {
+            id: "user.job-kept".into(),
+            name: "Job kept".into(),
+            group: "User Presets".into(),
+            settings: serde_json::json!({"profile": {"id": "lut:job-kept-s1", "amount": 80}, "light": {"exposure": 0.3}}),
+            favorite: false,
+            builtin: false,
+        };
+        let pid = s.add_presets(vec![preset]).into_iter().next().unwrap();
+        (s.import_defaults.raw_preset, s.import_defaults.other_preset) = (Some(pid.clone()), Some(pid));
+        s.media.file_probe = Some(Arc::new(|_| {
+            let meta = lightcraft_catalog::Meta { camera: "Testmaker Synthetic X2".into(), ..Default::default() };
+            Ok(crate::media::ProbeInfo {
+                format: "ARW".into(),
+                width: 20,
+                height: 10,
+                kind: lightcraft_catalog::MediaKind::Raw,
+                meta,
+                ..Default::default()
+            })
+        }));
+        let mut job = LightroomJob::new(&mut s, source, false).unwrap().with_placeholder_check(|_| false);
+        let prepared = job.prepare(&AtomicBool::new(false)).unwrap();
+        let report = commit_prepared(&mut s, prepared).unwrap().report;
+        let id = lightcraft_catalog::PhotoId(report["mapping"]["1"].as_u64().unwrap());
+        let photo = s.catalog.photo(id).unwrap();
+        assert_ne!(photo.develop.profile.id, "lut:job-kept-s1", "keeps its own profile: {report}");
+        assert!(photo.develop.light.exposure > 0.0, "and takes the rest of the preset: {report}");
+        assert_eq!(report["keptOwnProfile"], 1, "{report}");
+    }
+
     /// An online-only original (a Dropbox placeholder) is not read, so not downloaded (#4549): the photo comes from
     /// the catalog's record and is not reported missing, and the report counts it. A file that is here is read.
     #[test]

@@ -260,6 +260,44 @@ fn browsing_again_forgets_untouched_records_of_deleted_files() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[cfg(unix)]
+#[test]
+fn incomplete_browses_report_unreadable_links_and_keep_local_records() {
+    let root = temp_dir("incomplete-browse");
+    let photos = root.join("photos");
+    let link = photos.join("linked.png");
+    let gone = photos.join("gone.png");
+    let target = root.join("target.png");
+    png(&target, 1);
+    png(&gone, 2);
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    let clock = Arc::new(Mutex::new("2026-08-01T10:00:00".to_string()));
+    let mut s = open(&root.join("lib"), &clock);
+    let r = s.execute("library.browse", &json!({"path": photos})).unwrap();
+    assert_eq!(r["new"], 2, "{r}");
+
+    std::fs::remove_file(&gone).unwrap();
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("linked.png", &link).unwrap();
+    png(&photos.join("new.png"), 3);
+    for subfolders in [false, true] {
+        look_elsewhere(&mut s);
+        let r = s.execute("library.browse", &json!({"path": photos, "subfolders": subfolders})).unwrap();
+        assert_eq!(r["skipped"]["inaccessible"], 1, "{r}");
+        assert_eq!(r["forgotten"], 0, "{r}");
+        assert_eq!(local_paths(&s), ["gone.png", "linked.png", "new.png"]);
+    }
+
+    look_elsewhere(&mut s);
+    std::fs::remove_file(&link).unwrap();
+    let r = s.execute("library.browse", &json!({"path": photos})).unwrap();
+    assert_eq!(r["forgotten"], 2, "{r}");
+    assert_eq!(local_paths(&s), ["new.png"]);
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// Opens `lib` with a probe that counts the originals it checks.
 fn open_counting(lib: &Path, clock: &Arc<Mutex<String>>) -> (Session, Arc<std::sync::atomic::AtomicUsize>) {
     let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));

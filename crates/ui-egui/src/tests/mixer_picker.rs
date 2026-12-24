@@ -98,7 +98,7 @@ fn tools_menu(app: &LightcraftApp) -> Vec<String> {
     let window = bar.iter().find(|(title, _)| title == "Window").expect("Window menu").1.iter();
     let mut out = Vec::new();
     for node in window {
-        if let crate::menubar::MenuNode::Submenu { label, children } = node
+        if let crate::menubar::MenuNode::Submenu { label, children, .. } = node
             && label.as_str() == crate::i18n::tr("Tools")
         {
             out.extend(children.iter().filter_map(|n| if let crate::menubar::MenuNode::Item { id, .. } = n { Some(id.clone()) } else { None }));

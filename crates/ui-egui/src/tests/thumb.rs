@@ -139,6 +139,25 @@ fn a_failed_thumbnail_shows_a_mark_that_explains_itself_in_the_grid_and_the_film
     assert!(hover_says(&mut h, &film_mark, says), "{:?}", h.painted_text());
 }
 
+/// A failed filmstrip thumbnail has no picture, so its accessible name says why after the photo's name as the grid
+/// says it (the painted `!` is no node of the cell's).
+#[test]
+fn a_failed_filmstrip_thumbnail_tells_screen_readers_why_it_has_no_picture() {
+    let mut h = demo();
+    h.view.ctx.enable_accesskit();
+    h.app.renderer.set_offload(Box::new(RenderGate::failing(Rc::new(Cell::new(true)), |s| matches!(s, Slot::Thumb(_)))));
+    let id = first_photos(&mut h, 1)[0];
+    h.request("ui.set", json!({"view": "detail"}), T);
+    let film_mark = format!("film:failed:{}", id.0);
+    assert!(h.step_until(SETTLE, |h| widget(h, &film_mark).is_some()), "the filmstrip draws the mark");
+    h.step();
+    let photo = h.app.session.catalog.photo(id).expect("a demo photo");
+    let expected = format!("{}, {}", crate::panels::grid::photo_spoken(&h.app.session.catalog, photo), crate::i18n::tr("This photo can't be opened"));
+    let tree = h.view.accesskit.as_ref().expect("AccessKit is on");
+    let cells: Vec<_> = tree.nodes.iter().filter(|(_, n)| n.role() == egui::accesskit::Role::ListItem).filter_map(|(_, n)| n.label()).collect();
+    assert!(cells.contains(&expected.as_str()), "the thumbnail is named {expected:?}: {cells:?}");
+}
+
 fn label_dot_in(h: &Headless, cell: Rect) -> bool {
     let red = crate::theme::label_color(ColorLabel::Red);
     h.view.painted_shapes().iter().any(|s| matches!(s, Shape::Circle(c) if c.fill == red && cell.contains(c.center)))

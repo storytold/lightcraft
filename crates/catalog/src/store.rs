@@ -72,6 +72,13 @@ pub trait Store: Send {
     fn unwritten(&self) -> Option<(usize, String)> {
         None
     }
+    /// Whether an append writes only the new bytes (a file, a network share). A store whose append rewrites the
+    /// whole file (the browser's: IndexedDB keeps a file as one value, OPFS copies the file it extends) says
+    /// `false`: a long log costs it the log's length on every save, so the journal compacts by length alone
+    /// ([`crate::SnapshotPolicy::whole_file_appends`]).
+    fn appends_in_place(&self) -> bool {
+        true
+    }
     /// Is there a folder called `name` among the files? The journal refuses a library laid out
     /// with a folder this version doesn't read (#3962) rather than load part of it and overwrite
     /// the rest, so the answer decides whether [`crate::Journal::open`] may write. The rules:

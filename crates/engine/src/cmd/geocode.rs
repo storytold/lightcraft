@@ -87,7 +87,7 @@ fn start_fill(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "location filling is already running"));
     }
     // `id` or `ids` name the photos, as for metadata.reverseGeocode; otherwise the current view
-    let mut ids = if crate::cmd::names_photos(p) { s.targets(p)? } else { s.visible_cloned() };
+    let mut ids = if crate::cmd::names_photos(C, p) { s.targets(p)? } else { s.visible_cloned() };
     ids.sort_unstable();
     ids.dedup();
     let todo: Vec<_> = ids

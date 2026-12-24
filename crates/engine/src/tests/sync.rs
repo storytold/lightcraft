@@ -986,6 +986,25 @@ fn steps_for_a_library_that_was_closed_meanwhile_are_not_applied() {
 }
 
 #[test]
+fn finishing_sync_does_not_relabel_a_replacement_at_the_same_undo_depth() {
+    let dir = Scratch::new("sync-replaced");
+    let mut s = library(&dir);
+    let a = s.catalog.photos().find(|p| p.file_name == "a.png").unwrap().id;
+    write_png(&dir.path("trip/c.png"), 3);
+    let (steps, mut commit) = readied(&mut s, &dir, Default::default());
+    for step in steps {
+        commit.apply(&mut s, step);
+    }
+    let depth = s.undo.len();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("photo.rate", &json!({"ids": [a.0], "rating": 4})).unwrap();
+    assert_eq!(s.undo.len(), depth);
+    let label = s.undo.last().unwrap().label.clone();
+    commit.finish(&mut s);
+    assert_eq!(s.undo.last().unwrap().label, label);
+}
+
+#[test]
 fn an_undo_pressed_while_synchronizing_is_not_folded_into_it() {
     let dir = Scratch::new("undo-mid");
     let mut s = library(&dir);

@@ -7,7 +7,8 @@
 //! the arrows move it from the photo's center (Shift: further), Return picks at it, and Escape
 //! puts the picker away as before. Focus is not moved when the picker is armed, as no other
 //! stand-in takes it when its tool opens; the user Tabs to the cursor. Once the picker ends, by a
-//! pick or by Escape, focus goes back to the button that armed it ([`restore_focus`]).
+//! pick or by Escape, focus goes back to the button that armed it ([`restore_focus`]). The White
+//! Balance Selector with Close after a pick off stays armed after a pick, its cursor where it was.
 
 use super::{CanvasMap, LightcraftApp, Point, Pos2, Rect, json, pos2, vec2};
 
@@ -109,6 +110,17 @@ pub(super) fn cursor(app: &mut LightcraftApp, ui: &mut egui::Ui, map: &CanvasMap
     }
 }
 
+/// Where the armed picker's keyboard cursor is while it has the focus: on screen, and as the
+/// fraction of the displayed photo.
+pub(super) fn focused_point(ui: &egui::Ui, map: &CanvasMap) -> Option<(Pos2, (f64, f64))> {
+    if !ui.memory(|m| m.has_focus(crate::canvas_keys::id(CURSOR_KEY))) {
+        return None;
+    }
+    let (_, x, y) = ui.data(|d| d.get_temp::<(String, f64, f64)>(place_key()))?;
+    let shown = map.rect;
+    Some((pos2(shown.left() + x as f32 * shown.width(), shown.top() + y as f32 * shown.height()), (x, y)))
+}
+
 /// The photo's interaction ran for something other than a picker: forget the cursor's focus, so a
 /// picker that ended under another tool's overlay (Crop opened by R) does not move the focus when
 /// the Edit panel comes back.
@@ -160,17 +172,20 @@ fn retry_key() -> egui::Id {
 }
 
 /// Pick at the screen point `q` of the photo, as a click there does, and end the tool unless the
-/// picker is to stay armed for another try.
+/// picker is to stay armed: for another try, or the White Balance Selector with Close after a pick off.
 pub(super) fn pick_at(app: &mut LightcraftApp, ui: &egui::Ui, map: &CanvasMap, q: Pos2) {
     match app.ui.tool.as_str() {
         "wbPicker" => {
             // the selector samples the photo's own pixels, so the point clicked goes back through
             // lens and perspective correction to the pixel shown under the pointer
             let n = map.photo_point(q);
-            if let Err(e) = app.run("develop.wbPick", json!({"x": n.x, "y": n.y})) {
+            let size = app.ui.settings.wb_sample_size();
+            if let Err(e) = app.run("develop.wbPick", json!({"x": n.x, "y": n.y, "size": size})) {
                 app.toast_error(ui.ctx(), e);
             }
-            app.ui.tool.clear();
+            if app.ui.settings.wb_close_after_pick {
+                app.ui.tool.clear();
+            }
         }
         "mixerPicker" => mixer_pick(app, ui, map.photo_point(q)),
         "pointColor" => {

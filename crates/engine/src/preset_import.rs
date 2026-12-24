@@ -533,6 +533,24 @@ pub fn group_from_dir(dir: &str) -> Option<String> {
     dir.split(['/', '\\']).rev().find(|p| !p.is_empty() && !generic(p) && !bundle(p)).map(str::to_string)
 }
 
+/// The group a profile (a Look) at `inner` in a zip named `zip_stem` goes to when it names none: the group of the
+/// entry's folder in the zip, else of the zip's name ([`group_from_dir`]), else none (the profile's `Imported`). It
+/// depends on the zip alone, never on how the import found it (the zip chosen itself, or a folder holding it), so both
+/// import commands and both ways of finding a zip give the same profile (a profile without a UUID is found again by
+/// its name and group). A preset in the zip still falls back to the folder the zip was found in.
+pub fn zip_look_group(inner: &str, zip_stem: &str) -> Option<String> {
+    inner.rsplit_once('/').and_then(|(d, _)| group_from_dir(d)).or_else(|| group_from_dir(zip_stem))
+}
+
+/// The group a file found in imported folder `top` goes to when it names none: [`group_from_dir`] of the path from
+/// `top` (inclusive) to the file's folder. Both import commands group a folder's files by it, so a profile file without
+/// a group of its own lands in the same group (and is the same profile) whichever one reads it.
+pub fn folder_group(top: &Path, file: &Path) -> Option<String> {
+    let base = top.parent().unwrap_or(Path::new(""));
+    let rel = file.parent().and_then(|d| d.strip_prefix(base).ok())?;
+    group_from_dir(&rel.to_string_lossy())
+}
+
 pub(crate) fn build(props: &Props, values: &crate::crs_masks::Values, name: String, group: Option<String>, from_photo: bool) -> Option<Imported> {
     let (mut settings, mut unmapped) = crate::crs::to_partial_report(props, Some(values), crate::crs::Target::Any, crate::crs_masks::DEFAULT_ASPECT);
     if from_photo && let Some(o) = settings.as_object_mut() {
@@ -569,18 +587,66 @@ pub(crate) fn build(props: &Props, values: &crate::crs_masks::Values, name: Stri
 }
 
 /// Read the presets in file `name` (`bytes`); `group` names the group when the file doesn't
-/// (its folder). Zip bundles are read recursively.
+/// (its folder). Zip bundles are read recursively. A profile written as XMP
+/// (`crs:PresetType="Look"`) is not a preset: see [`read_presets_and_profiles`]. A zip's entries that
+/// can't be read are passed over when others give presets (an archive none of whose entries can be
+/// read is an error with each one's reason); [`read_presets_and_profiles`] names them one by one.
 pub fn read_presets(name: &str, bytes: &[u8], group: Option<String>) -> Result<Vec<Imported>, String> {
-    read_with_effects(name, bytes, group, |_, _| false, &mut Vec::new())
+    let read = read_presets_and_profiles(name, bytes, group);
+    let presets = read.presets?;
+    if presets.is_empty()
+        && let Some((entry, e)) = read.entry_errors.first()
+    {
+        return Err(format!("{entry}: {e}"));
+    }
+    if presets.is_empty() && !read.profiles.is_empty() {
+        return Err("a profile, not a preset (Import Profiles reads it)".into());
+    }
+    Ok(presets)
 }
 
-/// A ZIP can contain both mask effects and develop presets. Each entry belongs to just one
-/// reader. Keep individual failures alongside any successes from either reader.
-pub(crate) fn read_with_effects(
+/// What [`read_presets_and_profiles`] found in one file.
+pub struct ReadFile {
+    /// Its presets (`Err`: none could be read, and why).
+    pub presets: Result<Vec<Imported>, String>,
+    /// The profiles written as XMP among them, given even when the presets fail.
+    pub profiles: Vec<crate::look_profiles::LookFile>,
+    /// The entries of a zip that couldn't be read while others could: `(path inside the zip,
+    /// reason)`. Each is a failure of its own, reported next to what the zip gave.
+    pub entry_errors: Vec<(String, String)>,
+}
+
+/// Read the presets in file `name` (`bytes`), and the profiles written as XMP among them (a pack
+/// mixes the two; those go to the imported profiles, never to the presets). `group` names the
+/// group when the file doesn't (its folder). Zip bundles are read recursively. The profiles found
+/// are given even when the presets fail, and a zip's damaged entries are given one by one next to
+/// what it held that could be read (a zip holding good presets or profiles and a damaged one gives
+/// the good ones and names the damaged one).
+pub fn read_presets_and_profiles(name: &str, bytes: &[u8], group: Option<String>) -> ReadFile {
+    read_with_effects(name, bytes, group, |_, _| false)
+}
+
+/// [`read_presets_and_profiles`] for a file that may hold mask effects too: a ZIP can contain mask effects
+/// beside develop presets and profiles, and each entry belongs to just one reader. `take_effect(entry, bytes)`
+/// takes an entry of a zip as a mask effect (true: it is one, read or reported by the effect reader); the other
+/// entries are read here. A zip that gave mask effects only is not a failure. Individual failures are kept
+/// alongside the successes of either reader.
+pub(crate) fn read_with_effects(name: &str, bytes: &[u8], group: Option<String>, mut take_effect: impl FnMut(&str, &[u8]) -> bool) -> ReadFile {
+    let mut profiles = Vec::new();
+    let mut entry_errors = Vec::new();
+    let presets = read(name, bytes, group.clone(), group, &mut take_effect, &mut profiles, &mut entry_errors);
+    ReadFile { presets, profiles, entry_errors }
+}
+
+/// `look_group`: the group a profile (a Look) read here goes to when it names none; `group` the one a preset does.
+/// They differ inside a zip ([`zip_look_group`]). `take_effect`: see [`read_with_effects`] (asked of a zip's entries).
+fn read(
     name: &str,
     bytes: &[u8],
     group: Option<String>,
-    mut take_effect: impl FnMut(&str, &[u8]) -> bool,
+    look_group: Option<String>,
+    take_effect: &mut dyn FnMut(&str, &[u8]) -> bool,
+    profiles: &mut Vec<crate::look_profiles::LookFile>,
     entry_errors: &mut Vec<(String, String)>,
 ) -> Result<Vec<Imported>, String> {
     let path = Path::new(name);
@@ -590,6 +656,7 @@ pub(crate) fn read_with_effects(
         "zip" => {
             let mut out = Vec::new();
             let mut errors = Vec::new();
+            let profiles_before = profiles.len();
             let mut local = false;
             let entries = read_zip(bytes)?;
             // what the archive's entries left of the unpack budget: the Luminar packs inside it
@@ -606,23 +673,30 @@ pub(crate) fn read_with_effects(
                 }
                 let dir_group =
                     inner.rsplit_once('/').and_then(|(d, _)| group_from_dir(d)).or_else(|| group_from_dir(&stem)).or_else(|| group.clone());
+                // a local adjustment preset is a mask effect's to read (and report), not a preset
+                if crate::cmd::mask_effect_files::parse_bytes(&inner, &data).is_some() {
+                    continue;
+                }
                 let read = if iext == "mplumpack" {
                     crate::preset_luminar::read_mplumpack_within(&inner, &data, &mut budget)
                 } else {
-                    read_presets(&inner, &data, dir_group)
+                    // (zips inside are passed over above: no entry errors come from below)
+                    read(&inner, &data, dir_group, zip_look_group(&inner, &stem), &mut |_, _| false, profiles, &mut Vec::new())
                 };
                 match read {
                     Ok(v) => out.extend(v),
                     Err(e) => errors.push((inner, e)),
                 }
             }
-            if out.is_empty() && !local {
+            // nothing could be read (and no mask effect was taken): the archive fails, with each entry's reason
+            if out.is_empty() && profiles.len() == profiles_before && !local {
                 return Err(if errors.is_empty() {
                     "no presets in this archive".into()
                 } else {
-                    errors.iter().map(|(inner, e)| format!("{inner}: {e}")).collect::<Vec<_>>().join("; ")
+                    errors.iter().map(|(i, e)| format!("{i}: {e}")).collect::<Vec<_>>().join("; ")
                 });
             }
+            // else what could be read is given, and each damaged entry is a failure of its own
             entry_errors.extend(errors);
             Ok(out)
         }
@@ -639,6 +713,12 @@ pub(crate) fn read_with_effects(
             let text = String::from_utf8_lossy(bytes);
             let d = lightcraft_meta::parse_xmp(text.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?;
             let props = &d.properties;
+            if crate::look_profiles::is_look(props) {
+                // (a profile whose copy is larger than the library can read back is this file's failure: a zip's other
+                // entries are still read)
+                profiles.push(crate::look_profiles::from_props(props, &d.values, &stem, look_group, text.trim_start_matches('\u{feff}'))?);
+                return Ok(Vec::new());
+            }
             let name = props.get("crs:Name").and_then(|v| v.first()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or(stem);
             build(props, &d.values, name, group, false).map(|i| vec![i]).ok_or_else(|| "no develop settings in this XMP file".into())
         }
@@ -941,6 +1021,20 @@ text]], z = ZSTR "loc" }"#,
         }
         assert!(read_presets("empty.zip", &zip(&[("a.txt", b"x")], true), None).is_err());
         assert!(read_presets("bad.zip", b"not a zip", None).is_err());
+    }
+
+    /// A zip's good presets are read when another of its entries is malformed, as `read_presets` always gave them;
+    /// only an archive with nothing readable is an error. Before, the first malformed entry failed the whole read.
+    #[test]
+    fn a_zips_good_presets_are_read_past_a_malformed_entry() {
+        let z = zip(&[("Pack/Film/Warm Fade.lrtemplate", TEMPLATE.as_bytes()), ("Pack/Film/Broken.lrtemplate", b"not a template")], true);
+        let v = read_presets("pack.zip", &z, None).unwrap();
+        let names: Vec<_> = v.iter().map(|i| i.preset.name.as_str()).collect();
+        assert_eq!(names, ["Warm Fade"]);
+        // (the entry is still named by the read that reports entries)
+        assert_eq!(read_presets_and_profiles("pack.zip", &z, None).entry_errors.len(), 1);
+        let only_broken = zip(&[("Pack/Broken.lrtemplate", b"not a template")], true);
+        assert!(read_presets("broken.zip", &only_broken, None).unwrap_err().contains("Broken.lrtemplate"));
     }
 
     #[test]

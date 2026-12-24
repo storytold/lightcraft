@@ -668,6 +668,7 @@
   "Editing": "Redigering",
   "Effect": "Effekt",
   "Effects": "Effekter",
+  "Move Files to Trash": "Flytta filer till papperskorgen",
   "Empty Recently Deleted": "Töm Nyligen raderade",
   "Enable Lens Corrections": "Aktivera objektivkorrigeringar",
   "Enable Painting": "Aktivera målning",
@@ -3917,5 +3918,6 @@
   "Export time (HHMM)": "Exporttid (HHMM)",
   "Insert variable": "Infoga variabel",
   "Insert…": "Infoga…",
-  "none  ({album}, {date}, {hour})": "ingen  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "ingen  ({album}, {date}, {hour})",
+  "Subject used basic detection. Install the SAM 3 model for better results.": "Motivet valdes med enkel identifiering. Installera SAM 3-modellen för bättre resultat."
 }

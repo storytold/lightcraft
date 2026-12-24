@@ -5,6 +5,7 @@ use super::{
     Color32, ControlSpec, Icon, LightcraftApp, Pos2, Rect, RichText, Section, Sense, Stroke, Tokens, Track, control, paint, pos2, slider, sub_title,
     text_button, text_button_quiet, vec2,
 };
+use craft::theme::TypeRole;
 use lightcraft_develop::DevelopSettings;
 use serde_json::json;
 
@@ -64,19 +65,19 @@ pub(super) fn lens_blur(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopS
         if waiting && app.session.segmenter.busy() {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label(RichText::new(crate::i18n::tr("Finding the subject… The first time on a photo takes a while.")).size(11.0).color(t.text));
+                ui.label(RichText::new(crate::i18n::tr("Finding the subject… The first time on a photo takes a while.")).font(Tokens::role(ui, TypeRole::Caption)).color(t.text));
             });
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
         } else if waiting {
             ui.label(
                 RichText::new(crate::i18n::tr("The subject wasn't selected. Try Find Subject again, or click it in Masking (M)."))
-                    .size(11.0)
+                    .font(Tokens::role(ui, TypeRole::Caption))
                     .color(t.text),
             );
         }
         ui.label(
             RichText::new(crate::i18n::tr("Refine it in Masking (M): + → Object adds what was missed, − → Object leaves a part out."))
-                .size(11.0)
+                .font(Tokens::role(ui, TypeRole::Caption))
                 .color(t.text_dim),
         );
     }));
@@ -120,13 +121,13 @@ fn lens_blur_focus(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettin
     let t = Tokens::get(ui.ctx());
     let b = &d.lens_blur;
     ui.horizontal(|ui| {
-        ui.label(RichText::new(crate::i18n::tr("In Focus")).font(t.font(13.0)).color(t.text_dim));
+        ui.label(RichText::new(crate::i18n::tr("In Focus")).font(Tokens::role(ui, TypeRole::Body)).color(t.text_dim));
         let chosen = b.focus_mask.and_then(|id| d.masks.iter().find(|m| m.id == id));
         // without a mask: the subject estimate, or the fixed shape chosen below
         let auto = b.shape == lightcraft_develop::FocusShape::Auto;
         let none = if auto { crate::i18n::tr("Subject") } else { crate::i18n::tr(b.shape.label()) };
         let shown = chosen.map_or_else(|| none.to_string(), |m| m.name.clone());
-        let r = crate::widgets::dropdown(ui, "lensBlurFocus", &shown, t.font(14.0), t.text_label);
+        let r = crate::widgets::dropdown(ui, "lensBlurFocus", &shown, Tokens::role(ui, TypeRole::Body), t.text_label);
         let r = r.on_hover_text(crate::i18n::tr("What stays sharp: the photo's subject, or the selection of one of its masks"));
         let mut pick: Option<Option<u32>> = None;
         let enabled = ui.is_enabled();
@@ -216,7 +217,7 @@ fn focus_shape_row(app: &mut LightcraftApp, ui: &mut egui::Ui, b: &lightcraft_de
                 .to_owned(),
             )
     };
-    ui.label(RichText::new(crate::i18n::tr("Shape")).font(t.font(13.0)).color(t.text_dim));
+    ui.label(RichText::new(crate::i18n::tr("Shape")).font(Tokens::role(ui, TypeRole::Body)).color(t.text_dim));
     let face = FocusShape::ALL
         .into_iter()
         .enumerate()

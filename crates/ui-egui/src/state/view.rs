@@ -20,6 +20,24 @@ pub enum ViewMode {
     Map,
 }
 
+/// Independent of the main view. The two windows still share a library and selection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SecondView {
+    #[default]
+    Loupe,
+    Grid,
+    Compare,
+    Survey,
+}
+
+impl ViewMode {
+    /// Photo Grid or Square Grid.
+    pub fn is_grid(self) -> bool {
+        matches!(self, ViewMode::PhotoGrid | ViewMode::SquareGrid)
+    }
+}
+
 /// The right-hand tool/panel shown next to the tool strip.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

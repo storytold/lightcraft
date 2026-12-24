@@ -242,6 +242,29 @@ fn startup_view_grid_with_file() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// #6404: a launch with files opens the remembered grid, and keeps it remembered.
+#[test]
+fn startup_view_grid_with_file_keeps_the_remembered_grid() {
+    use lightcraft_ui_egui::state::{StartupView, ViewMode};
+    for startup in [StartupView::Grid, StartupView::Last] {
+        let (root, mut h) = startup_headless("startup-remembered-grid", startup, false);
+        let mut ui = h.app.ui.clone();
+        ui.view = ViewMode::SquareGrid;
+        ui.last_grid = ViewMode::SquareGrid;
+        h.app.ui = ui.sanitized();
+        let file = root.join("square.png");
+        startup_png(&file, 200);
+
+        start_launch_photo(&mut h, &file);
+        h.app.ui.note_grid();
+
+        assert_eq!(h.app.ui.view, ViewMode::SquareGrid, "{startup:?}: the launch opens the remembered grid");
+        assert_eq!(h.app.ui.last_grid, ViewMode::SquareGrid, "{startup:?}: the remembered grid is kept");
+        drop(h);
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
 #[test]
 fn startup_view_without_files_preserves_preferences() {
     use lightcraft_ui_egui::state::{StartupView, ViewMode};
@@ -359,13 +382,13 @@ fn asking_at_launch_opens_nothing_and_still_saves_the_settings() {
     app.library_problem = Some(LibraryProblem::choose_later(&app.ui.settings));
     let mut w = PrefsWriter { path: Some(path.clone()), ..Default::default() };
     app.ui.settings.recent_libraries.remove(0);
-    w.save(&app).unwrap();
+    w.save(&mut app).unwrap();
     let saved: UiState = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(saved.settings.recent_libraries, ["/gone/b"]);
     // the failed-library window still writes nothing
     app.library_problem = Some(LibraryProblem::new("/gone/b", "not there"));
     app.ui.settings.recent_libraries.clear();
-    w.save(&app).unwrap();
+    w.save(&mut app).unwrap();
     let saved: UiState = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(saved.settings.recent_libraries, ["/gone/b"]);
     let _ = std::fs::remove_dir_all(&d);
@@ -422,6 +445,55 @@ fn a_remembered_library_missing_at_launch_is_reported_not_made_anew() {
     assert!(problem.is_none() && s.library.is_some() && !s.catalog.is_empty(), "{problem:?}");
     assert!(lightcraft_engine::library::is_library(&fresh));
     drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Issue #6044: a library made in the default location whose first snapshot can't be written is
+/// not remembered while it has no catalog on disk. Once a later change is saved, the settings
+/// remember it, so the next launch opens it though the Pictures folder moved. Not when another
+/// library is the one open by then.
+#[test]
+fn a_default_library_is_remembered_once_its_catalog_reaches_the_disk() {
+    use lightcraft_engine::library::is_library;
+    use lightcraft_ui_egui::panels::library_problem::launch_plan;
+    let d = dir("late-catalog");
+    let (path, lib, moved) = (d.join("ui.json"), d.join("Afbeeldingen").join("Lib"), d.join("Bilder").join("Lib"));
+    // a folder where the snapshot is staged: writing it fails
+    let blocked = |lib: &std::path::Path| {
+        std::fs::create_dir_all(lib.join("catalog.snap.tmp")).unwrap();
+        let launch = launch_plan(false, None, None, None, || Some(lib.to_path_buf()));
+        let (s, problem) = open_session(false, &launch, false);
+        assert!(problem.is_none() && !is_library(lib), "open, with no catalog yet: {problem:?}");
+        let dir = s.library.as_ref().unwrap().dir.clone();
+        let writer = PrefsWriter { path: Some(path.clone()), default_library: Some((launch, dir)), ..Default::default() };
+        (LightcraftApp::new(s, Services::default()), writer)
+    };
+    let relaunch = || {
+        let (saved, _, _) = load_prefs_at(&path, false);
+        launch_plan(false, None, None, saved.as_ref().map(|ui| &ui.settings), || Some(moved.clone()))
+    };
+
+    let (mut app, mut writer) = blocked(&lib);
+    writer.save(&mut app).unwrap();
+    assert_eq!(relaunch(), Launch::Open { dir: Some(moved.clone()), alt_asks: true, remembered: false }, "no library to go back to");
+    app.run("album.create", serde_json::json!({"name": "Trip"})).unwrap();
+    app.session.persist().unwrap();
+    let wait = std::time::Instant::now();
+    while !is_library(&lib) && wait.elapsed() < std::time::Duration::from_secs(20) {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(is_library(&lib), "the change is in the catalog's log");
+    writer.save(&mut app).unwrap();
+    assert_eq!(relaunch(), Launch::Open { dir: Some(lib.clone()), alt_asks: true, remembered: true });
+
+    // another library is open when the settings are saved: the default one is not remembered
+    let late = d.join("Late").join("Lib");
+    let (mut app, mut writer) = blocked(&late);
+    app.session.open_library(d.join("Other"), false).unwrap();
+    std::fs::write(late.join("catalog.log"), b"").unwrap();
+    writer.save(&mut app).unwrap();
+    assert!(app.ui.settings.library_path.is_empty(), "{}", app.ui.settings.library_path);
+    drop(app);
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -667,11 +739,28 @@ fn a_gpu_lost_while_running_turns_the_gpu_off_next_time() {
     assert_eq!(gpu_lost_check_at(Some(&m), false), None, "said once");
     // the message box: LightCraft stopped (not "could not open its window"), and why
     let text = stopped_text("its window stopped drawing (the renderer panicked)", Some("device lost (Unknown): Device is lost"));
-    assert!(text.contains("reset the GPU (device lost (Unknown)") && text.contains("renders on the CPU from its next start"), "{text}");
+    assert!(text.contains("device lost (Unknown)") && text.contains("renders on the CPU from its next start"), "{text}");
     assert_eq!(stopped_text("its window stopped drawing", None), "its window stopped drawing");
     let (title, body) = lightcraft_ui_egui::i18n::stopped_message(&text, Some("/logs/lightcraft.log"));
     assert_eq!(title, "LightCraft stopped");
     assert!(body.starts_with("LightCraft stopped unexpectedly: its window stopped drawing") && body.ends_with("/logs/lightcraft.log"), "{body}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// An allocation failure reports the available diagnostic and does not trigger a device-loss restart.
+#[test]
+fn gpu_out_of_memory_is_not_reported_as_device_loss() {
+    let d = dir("gpu-oom");
+    let marker = d.join("gpu-lost.marker");
+    let reason = "device error: Out of Memory";
+    assert!(record_gpu_lost(Some(&marker), reason));
+    let notice = gpu_lost_check_at(Some(&marker), false).unwrap();
+    let stopped = stopped_text("its window stopped drawing", Some(reason));
+    for text in [notice, stopped] {
+        assert!(text.contains(reason) && !text.contains("reset") && !text.contains("device was lost"), "{text}");
+    }
+    let payload: Box<dyn std::any::Any + Send> = Box::new("wgpu error: Out of Memory");
+    assert_eq!(lost_device_panic(payload.as_ref(), false), None);
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -1272,11 +1361,11 @@ fn the_settings_keep_how_the_window_was() {
     let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default());
     app.ui.settings.library_path = "/pictures/library".into();
     let mut writer = PrefsWriter { path: Some(path.clone()), ..Default::default() };
-    writer.save(&app).unwrap();
+    writer.save(&mut app).unwrap();
     assert!(!std::fs::read_to_string(&path).unwrap().contains("\"window\""), "nothing to remember yet");
     let window = WindowPlace { size: [1300.0, 800.0], zoomed: true };
     app.ui.window = Some(window);
-    writer.save(&app).unwrap();
+    writer.save(&mut app).unwrap();
     let (restored, warning, _) = load_prefs_at(&path, false);
     assert_eq!((restored.unwrap().window, warning), (Some(window), None));
 
@@ -1402,6 +1491,50 @@ fn on_exit_removes_the_lock_owner_note() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Issue #6044: a default library whose catalog first reaches the disk as the app quits is remembered, though the
+/// settings are saved before the library. In a child, as `on_exit` ends the process on macOS.
+#[test]
+fn on_exit_remembers_a_default_library_it_first_puts_on_disk() {
+    use lightcraft_engine::library::is_library;
+    use lightcraft_ui_egui::panels::library_problem::launch_plan;
+    if let Some(d) = std::env::var_os("LIGHTCRAFT_TEST_EXIT_DEFAULT") {
+        let d = std::path::PathBuf::from(d);
+        let lib = d.join("Lib");
+        // a folder where the snapshot is staged: writing it fails until the app quits
+        let staged = lib.join("catalog.snap.tmp");
+        std::fs::create_dir_all(&staged).unwrap();
+        let launch = launch_plan(false, None, None, None, || Some(lib.clone()));
+        let (session, problem) = open_session(false, &launch, false);
+        assert!(problem.is_none() && !is_library(&lib), "open, with no catalog yet: {problem:?}");
+        let dir = session.library.as_ref().unwrap().dir.clone();
+        let writer = PrefsWriter { path: Some(d.join("ui.json")), default_library: Some((launch, dir)), ..Default::default() };
+        let mut app = App(
+            LightcraftApp::new(session, Services::default()),
+            writer,
+            None,
+            NightlyExit::none(),
+            #[cfg(target_os = "macos")]
+            None,
+        );
+        std::fs::remove_dir(&staged).unwrap();
+        eframe::App::on_exit(&mut app, None);
+        return;
+    }
+    let d = dir("exit-default");
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "tests::on_exit_remembers_a_default_library_it_first_puts_on_disk", "--nocapture"])
+        .env("LIGHTCRAFT_TEST_EXIT_DEFAULT", &d)
+        .env("LIGHTCRAFT_NO_PREFS", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(is_library(&d.join("Lib")), "quitting saved the library");
+    let (saved, _, _) = load_prefs_at(&d.join("ui.json"), false);
+    let next = launch_plan(false, None, None, saved.as_ref().map(|ui| &ui.settings), || Some(d.join("Moved")));
+    assert_eq!(next, Launch::Open { dir: Some(d.join("Lib")), alt_asks: true, remembered: true });
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Quitting waits for a GPU device warm-up still inside the driver, past the exit wait for renders
 /// (issue #620): the process can't end safely until it leaves. Shown with a substitute warm-up held
 /// on the gate the real one enters, so no GPU and no race; in a child, since shutting down is
@@ -1476,6 +1609,7 @@ fn quit_warns_when_an_ordinary_render_outlasts_the_deadline() {
             denoise: None,
             camera_profile: None,
             outliers: false,
+            infrared: false,
             lens: None,
             reduced: None,
         };

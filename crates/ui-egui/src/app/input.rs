@@ -132,7 +132,17 @@ impl LightcraftApp {
     /// Then the mouse's Back / Forward buttons are taken out of the input, the host's and the
     /// injected ones alike ([`Self::take_side_buttons`]).
     pub fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        let prefix = self.folder_shortcut_prefix_len.take().unwrap_or(0).min(raw.events.len());
+        raw.events.splice(prefix..prefix, std::mem::take(&mut self.after_folder_shortcut));
         self.hold_user_edits(ctx, raw);
+        // A hidden tick must still discard its Back/Forward presses in take_side_buttons.
+        // The host replays the other events, so split them when a visible pass can draw.
+        if raw.viewports.get(&raw.viewport_id).and_then(egui::ViewportInfo::visible) != Some(false)
+            && let Some(end) = crate::shortcuts::folder_branch_batch_end(self, ctx, raw.events.iter())
+        {
+            self.after_folder_shortcut = raw.events.split_off(end);
+            ctx.request_repaint();
+        }
         self.host_clipboard = raw.events.iter().any(|e| matches!(e, egui::Event::Cut | egui::Event::Paste(_)));
         self.host_pastes = u32::try_from(raw.events.iter().filter(|e| matches!(e, egui::Event::Paste(_))).count()).unwrap_or(u32::MAX);
         self.prepare_raw_input(ctx, raw);
@@ -141,12 +151,17 @@ impl LightcraftApp {
         // The framework routes Escape to its captured press or focused control and removes it
         // from egui input. The app's drop targets must see that cancellation too, before a
         // primary release in the same pass can commit a drop. Keep the key for the framework.
-        self.drop_cancel_requested |= self.ui.drag_active()
-            && raw.events.iter().any(|event| matches!(event, egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat: false, .. }));
+        let escape = raw.events.iter().any(|event| matches!(event, egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat: false, .. }));
+        let area = matches!(self.gesture, Some(panels::detail::Gesture::ColorArea { .. }));
+        self.drop_cancel_requested |= (self.ui.drag_active() || area) && escape;
+        self.text_save_escape |= escape;
         // Decide the app-owned bare panel shortcut before the framework's Tab traversal. Then
         // retain clipboard events on the actual input egui gets for the shortcut pass.
         crate::shortcuts::reserve_panel_tab(ctx, raw);
         crate::shortcuts::note_clipboard(ctx, raw);
+        if !self.after_folder_shortcut.is_empty() {
+            self.folder_shortcut_prefix_len = Some(raw.events.len());
+        }
         if self.synthetic_in_flight {
             self.synthetic_input_len = raw.events.len();
         }
@@ -263,7 +278,7 @@ impl LightcraftApp {
             self.synthetic_mods = egui::Modifiers::NONE;
             raw.events.push(egui::Event::ModifiersChanged(self.host_mods));
         }
-        if self.synthetic.is_empty() {
+        if self.synthetic.is_empty() || !self.after_folder_shortcut.is_empty() {
             crate::panels::edit::prepare_keys(self, ctx, raw);
             return;
         }
@@ -281,6 +296,15 @@ impl LightcraftApp {
                 (r, q) => r.or(q).unwrap_or(self.synthetic.len()),
             }
         };
+        let n = crate::shortcuts::folder_branch_batch_end(self, ctx, raw.events.iter().chain(&self.synthetic[..n]))
+            .map_or(n, |end| end.saturating_sub(raw.events.len()));
+        if n == 0 {
+            // A host action got this pass. Leave the synthetic shortcut and its completion in
+            // the injection queue until the sidebar has drawn.
+            ctx.request_repaint();
+            crate::panels::edit::prepare_keys(self, ctx, raw);
+            return;
+        }
         // What a synthetic pass that may edit text changes in the fields naming a program Edit In
         // starts is taken back (#2551), so the user's own typing there never shares a pass with
         // such a batch: it waits for the next one. A batch that only moves the pointer, scrolls or

@@ -59,6 +59,7 @@ impl Default for MediaCache {
             previews: Vec::new(),
             unmeasurable_scans: HashMap::new(),
             full: Vec::new(),
+            wb_held: None,
             full_capacity: 1,
             on_screen: None,
             preview_capacity: 0,
@@ -71,10 +72,12 @@ impl Default for MediaCache {
             file_bytes: None,
             smart_dir: None,
             availability: Default::default(),
+            smart_availability: Default::default(),
             scenes: Vec::new(),
             rendered: Arc::new(PreviewCache::memory(rendered_budget(budget))),
             denoise: DenoiseIndex::default(),
             camera_profiles: HashMap::new(),
+            imported_profiles: Default::default(),
         }
     }
 }
@@ -154,6 +157,17 @@ impl MediaCache {
         self.previews.clear();
         self.unmeasurable_scans.clear();
         self.full.clear();
+        self.wb_held = None;
+    }
+
+    /// Release decoded pixels for photos other than the ones in use and the on-screen photo.
+    /// Rendered previews, cache limits and job-owned sources stay available.
+    pub fn release_cold_sources(&mut self, keep: impl Fn(PhotoId) -> bool) {
+        let on_screen = self.on_screen;
+        let keep = |id| Some(id) == on_screen || keep(id);
+        self.thumbs.retain(|&id| keep(id));
+        self.previews.retain(|e| keep(e.0));
+        self.full.retain(|e| keep(e.0));
     }
 
     /// How many full-resolution originals to keep at once (at least one). Compare and Reference
@@ -253,16 +267,18 @@ impl MediaCache {
 
     /// The facts of photo `id`'s cached sources: the decoder's when one has them, else `header`
     /// (with a smart preview's stored camera tone curve). Only sources developed with `profile` (the photo's imported
-    /// camera profile tag, [`Self::camera_profile_of`], or none) and with the profile chosen by hand `lens`
-    /// ([`chosen_lens`]) count: one made with another has its facts.
-    pub(super) fn source_facts(&self, id: PhotoId, header: SourceInfo, profile: Option<&str>, lens: Option<&EmbeddedLens>) -> SourceInfo {
+    /// camera profile tag, [`Self::camera_profile_of`], or none), the photo's infrared mode and its chosen lens
+    /// ([`chosen_lens`]) count.
+    pub(super) fn source_facts(&self, p: &Photo, header: SourceInfo, profile: Option<&str>, lens: Option<&EmbeddedLens>) -> SourceInfo {
+        let id = p.id;
+        let infrared = super::uses_infrared(p, &p.develop);
         let cached = || {
             self.thumbs
                 .peek(&id)
                 .into_iter()
                 .chain(self.previews.iter().filter(|e| e.0 == id).map(|e| &e.1))
                 .chain(self.full.iter().filter(|e| e.0 == id).map(|e| &e.1))
-                .filter(|s| s.camera_profile.as_deref() == profile && s.fits_lens(lens))
+                .filter(|s| s.infrared == infrared && s.camera_profile.as_deref() == profile && s.fits_lens(lens))
         };
         match cached().find(|s| s.info.is_some()).or_else(|| cached().next()) {
             Some(s) => s.info_or(header),
@@ -371,6 +387,26 @@ impl MediaCache {
         self.previews.retain(|e| e.0 != id);
         self.unmeasurable_scans.remove(&id);
         self.full.retain(|e| e.0 != id);
+        if self.wb_held.as_ref().is_some_and(|h| h.0 == id) {
+            self.wb_held = None;
+        }
+    }
+
+    /// Hold `src`, loaded for photo `id` as `key` says, for the White Balance Selector alone (it replaces the one held).
+    pub(crate) fn hold_wb_source(&mut self, id: PhotoId, key: crate::wb_sample::WbSourceKey, src: DecodedSource) {
+        self.wb_held = Some((id, key, src));
+    }
+
+    /// The source held by [`Self::hold_wb_source`] for photo `p`, when it was decoded for `key` (the photo's decode
+    /// now) and, for a smart preview's pixels, while the original is offline (as [`Self::standing_source`] asks). A
+    /// source held for `p` that no longer fits is released.
+    pub(crate) fn held_wb_source(&mut self, p: &Photo, key: &crate::wb_sample::WbSourceKey) -> Option<DecodedSource> {
+        let h = self.wb_held.as_ref().filter(|h| h.0 == p.id)?;
+        if h.1 != *key || (h.2.from_proxy && !self.original_offline(p)) {
+            self.wb_held = None;
+            return None;
+        }
+        self.wb_held.as_ref().map(|h| h.2.clone())
     }
 
     /// (decoded thumbnail sources, bytes).
@@ -390,7 +426,9 @@ impl MediaCache {
     /// Decoded sources held: (thumbnail level, preview level, full size).
     pub fn usage(&self) -> (crate::memory::Usage, crate::memory::Usage, crate::memory::Usage) {
         use crate::memory::Usage;
-        let previews = Usage::new(self.previews.len(), self.previews.iter().map(|e| e.1.bytes()).sum());
+        // The selector's held source is preview-sized pixels too (see `wb_held`); counted, never evicted by the budget.
+        let held = self.wb_held.iter().map(|h| h.2.bytes());
+        let previews = Usage::new(self.previews.len() + held.len(), self.previews.iter().map(|e| e.1.bytes()).chain(held).sum());
         let full = Usage::new(self.full.len(), self.full.iter().map(|e| e.1.bytes()).sum());
         (Usage::new(self.thumbs.len(), self.thumbs.cost()), previews, full)
     }
@@ -402,6 +440,29 @@ impl MediaCache {
             Some(spec) if s.denoise_amount() > 0.0 => Hasher128::new().str(&spec.key).finish().0 as u64 | 1,
             _ => 0,
         }
+    }
+
+    /// The decoded source of photo `p` in memory at `level` that stands in for it as it is now (see
+    /// [`Self::source_ref`]).
+    pub(super) fn standing_source(&mut self, p: &Photo, level: SourceLevel) -> Option<DecodedSource> {
+        let outliers = p.develop.removes_hot_pixels();
+        let lens = chosen_lens(p);
+        let wanted = self.camera_profile_of(p);
+        self.get_source(p.id, level)
+            .filter(|a| a.fits_outliers(outliers) && a.fits_lens(lens.as_deref()) && self.cached_source_stands_in(a, p, wanted.as_ref()))
+    }
+
+    /// Where the White Balance Selector reads photo `p` from, at preview level: the preview source in
+    /// memory, else one fitted from a full-size source in memory (not with a denoised picture, which it
+    /// would lose), else as [`Self::source_ref`] loads it.
+    pub(super) fn wb_source_ref(&mut self, p: &Photo) -> SourceRef {
+        if self.standing_source(p, SourceLevel::Preview).is_none()
+            && self.denoise.spec(p.id).is_none()
+            && let Some(full) = self.standing_source(p, SourceLevel::Full)
+        {
+            return SourceRef::Fit { from: Box::new(full), max_edge: SourceLevel::Preview.max_edge() };
+        }
+        self.source_ref(p, SourceLevel::Preview)
     }
 
     /// How to load photo `p` at `level`: from the cache when its source is there, else from its file (with its denoised
@@ -444,6 +505,7 @@ impl MediaCache {
 
     fn source_ref_plain(&mut self, p: &Photo, level: SourceLevel, cached: bool, wanted: Option<(String, Arc<DcpProfile>)>) -> SourceRef {
         let outliers = p.develop.removes_hot_pixels();
+        let infrared = super::uses_infrared(p, &p.develop);
         let lens = chosen_lens(p);
         // (a source developed with another camera profile, or none, doesn't stand in; a smart preview
         // has no camera profile, so a cached proxy source only stands in while the original is offline —
@@ -477,40 +539,72 @@ impl MediaCache {
         // be offline is tried first and its smart preview is the render worker's fallback.
         #[cfg(not(target_arch = "wasm32"))]
         if let (Source::File { path }, Some(dir)) = (&p.source, &self.smart_dir) {
-            let sharded = crate::smart::sharded_file_path(dir, p);
-            let legacy = dir.join(crate::smart::file_name(p));
-            let sp = if self.availability.exists(&sharded.to_string_lossy()) == Some(true) { sharded } else { legacy };
-            // (a proxy cut short fails to load, like the offline original; the worker's fallback
-            // in `SourceRef::load` only uses a proxy that passes `smart::is_valid`)
-            if self.availability.is_offline(path) && self.availability.exists(&sp.to_string_lossy()) == Some(true) {
-                return SourceRef::Smart { path: sp };
+            let sp = crate::smart::PreviewPath::new(dir, p);
+            // Jobs for an entire selection can queue at once. Check only the route here and
+            // decode the pixels on the worker after the rendered-cache lookup.
+            if self.availability.is_offline(path) {
+                let usable = if self.smart_availability.is_background() { self.smart_availability.exists(dir, p) } else { sp.has_candidate() };
+                if usable {
+                    return SourceRef::Smart { path: sp, decoded: None };
+                }
             }
             let mut r = self.origin_ref(&p.source, max_edge);
-            if let SourceRef::File { fallback, camera_profile, outliers: o, lens: l, .. } = &mut r {
+            if let SourceRef::File { fallback, camera_profile, outliers: o, infrared: ir, lens: l, .. } = &mut r {
                 *fallback = Some(sp);
                 *camera_profile = wanted;
                 *o = outliers;
+                *ir = infrared;
                 *l = lens;
             }
             return r;
         }
         let mut r = self.origin_ref(&p.source, max_edge);
-        if let SourceRef::File { camera_profile, outliers: o, lens: l, .. } = &mut r {
+        if let SourceRef::File { camera_profile, outliers: o, infrared: ir, lens: l, .. } = &mut r {
             *camera_profile = wanted;
             *o = outliers;
+            *ir = infrared;
             *l = lens;
         }
         r
     }
 
+    /// `info` with a snapshot of this session's imported creative profiles: what a render job built now resolves an
+    /// imported profile with, whatever the session holds when the job runs.
+    pub fn with_profiles(&self, info: SourceInfo) -> SourceInfo {
+        SourceInfo { profiles: self.imported_profiles.clone(), ..info }
+    }
+
+    /// [`Self::with_profiles`] for a render of photo `p`: without the profiles made for another camera than its own
+    /// (`crs:CameraModelRestriction`).
+    pub fn with_profiles_for(&self, p: &Photo, info: SourceInfo) -> SourceInfo {
+        SourceInfo { profiles: self.imported_profiles.for_camera(crate::presets::photo_camera(&p.meta)), ..info }
+    }
+
+    /// [`Self::with_profiles_for`] for a job whose settings are fixed and name profile `id` (a variant tile of the
+    /// profile and preset browsers): only that profile is in its snapshot, looked up, so a browser of many tiles
+    /// never builds the photo's whole catalogue per tile.
+    pub fn with_profile_for(&self, p: &Photo, id: &str, info: SourceInfo) -> SourceInfo {
+        SourceInfo { profiles: self.imported_profiles.for_profile(id, crate::presets::photo_camera(&p.meta)), ..info }
+    }
+
     /// The imported camera profile photo `p` develops with, when its profile setting names one this library has: what a
     /// source decoded with it is tagged with (its id and the file's fingerprint), and the profile.
     pub fn camera_profile_of(&self, p: &Photo) -> Option<(String, Arc<DcpProfile>)> {
-        let id = &p.develop.profile.id;
+        self.camera_profile_named(&p.develop.profile.id)
+    }
+
+    /// [`MediaCache::camera_profile_of`] for the profile setting `id`.
+    pub fn camera_profile_named(&self, id: &str) -> Option<(String, Arc<DcpProfile>)> {
         if !crate::cmd::dcp_profiles::is_dcp_id(id) {
             return None;
         }
         self.camera_profiles.get(id).map(|d| (format!("{id}#{:016x}", d.fingerprint), d.profile.clone()))
+    }
+
+    /// Every imported camera profile as [`MediaCache::camera_profile_named`] gives it, by id: what an import's worker
+    /// decodes with, as the session would.
+    pub(crate) fn camera_profiles_by_id(&self) -> HashMap<String, (String, Arc<DcpProfile>)> {
+        self.camera_profiles.keys().filter_map(|id| self.camera_profile_named(id).map(|found| (id.clone(), found))).collect()
     }
 
     /// What the imported camera profiles decode to, as one number: it changes when a profile is added, removed or
@@ -519,28 +613,44 @@ impl MediaCache {
         self.camera_profiles.iter().fold(0u64, |a, (id, d)| a.wrapping_add(Hasher128::new().str(id).u64(d.fingerprint).finish().0 as u64))
     }
 
-    /// What a render with profile `profile_id` adds to its cache keys: the imported camera profile's fingerprint, 0
-    /// for any other profile and for a camera profile this library no longer has (it renders without it).
-    pub fn camera_profile_salt(&self, profile_id: &str) -> u64 {
+    /// What a render with profile `profile_id` adds to its cache keys: the imported camera profile's fingerprint, or
+    /// the fingerprint of what an imported creative profile (`.cube` LUT, profile read from XMP) renders with in
+    /// [`Self::imported_profiles`] (the same for the same content, so a profile imported again unchanged keeps its
+    /// cached renders, and a new one when it is replaced or removed); 0 for any other profile and for a camera
+    /// profile this library no longer has (it renders without it), and for a creative profile made for another camera
+    /// than photo `p`'s (it renders without it). A render job reads it while it takes its snapshot of the imported
+    /// profiles ([`Self::with_profiles_for`]), so its key and its pixels come from the same content.
+    pub fn camera_profile_salt(&self, p: &Photo, profile_id: &str) -> u128 {
         if !crate::cmd::dcp_profiles::is_dcp_id(profile_id) {
-            return 0;
+            return self.imported_profiles.fingerprint_for(profile_id, crate::presets::photo_camera(&p.meta));
         }
-        self.camera_profiles.get(profile_id).map_or(0, |d| d.fingerprint)
+        self.camera_profiles.get(profile_id).map_or(0, |d| u128::from(d.fingerprint))
+    }
+
+    /// Whether `a` uses the settings' infrared mode and camera profile, and the photo's chosen lens.
+    /// An import look can have different settings from the photo's current edit.
+    pub(crate) fn decoded_fits(&self, a: &DecodedSource, p: &Photo, settings: &DevelopSettings) -> bool {
+        let wanted = self.camera_profile_named(&settings.profile.id);
+        a.infrared == super::uses_infrared(p, settings)
+            && a.camera_profile.as_deref() == wanted.as_ref().map(|(id, _)| id.as_str())
+            && a.fits_lens(chosen_lens(p).as_deref())
     }
 
     /// A cached decoded source may stand in for photo `p` developed with camera profile `wanted`.
     /// A source decoded from a smart preview only stands in while the original is offline: its
     /// camera profile is also none, so a profile match would keep the proxy after the drive returns.
     fn cached_source_stands_in(&self, a: &DecodedSource, p: &Photo, wanted: Option<&(String, Arc<DcpProfile>)>) -> bool {
-        if a.from_proxy { self.original_offline(p) } else { a.camera_profile.as_deref() == wanted.map(|(id, _)| id.as_str()) }
+        a.infrared == super::uses_infrared(p, &p.develop)
+            && if a.from_proxy { self.original_offline(p) } else { a.camera_profile.as_deref() == wanted.map(|(id, _)| id.as_str()) }
     }
 
     /// How to load photo `p`'s original at most `max_edge` pixels long, with the photo's Remove Hot
-    /// Pixels setting and its profile chosen by hand (the opening smart-preview refresh must not drop either).
+    /// Pixels and infrared settings and its profile chosen by hand.
     pub fn origin_ref_of(&mut self, p: &Photo, max_edge: usize) -> SourceRef {
         let mut r = self.origin_ref(&p.source, max_edge);
-        if let SourceRef::File { outliers: o, lens, .. } = &mut r {
-            *o = p.develop.removes_hot_pixels();
+        if let SourceRef::File { outliers, infrared, lens, .. } = &mut r {
+            *outliers = p.develop.removes_hot_pixels();
+            *infrared = super::uses_infrared(p, &p.develop);
             *lens = chosen_lens(p);
         }
         r
@@ -564,6 +674,7 @@ impl MediaCache {
                         denoise: None,
                         camera_profile: None,
                         outliers: false,
+                        infrared: false,
                         lens: None,
                         reduced: None,
                     },
@@ -577,6 +688,7 @@ impl MediaCache {
                 denoise: None,
                 camera_profile: None,
                 outliers: false,
+                infrared: false,
                 lens: None,
                 reduced: None,
             },

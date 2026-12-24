@@ -62,14 +62,15 @@ impl LightcraftApp {
 
     /// Apply settings that act outside the UI state: GPU rendering and window full screen.
     pub(super) fn apply_settings(&mut self, ctx: &egui::Context) {
+        use lightcraft_engine::gpu;
         if self.gpu_applied != Some(self.ui.settings.gpu) {
             self.gpu_applied = Some(self.ui.settings.gpu);
-            let _ = self.session.execute("app.gpu", &serde_json::json!({"enabled": self.ui.settings.gpu, "wait": false}));
-            // GPU device + kernels off the UI thread, once the window is up and only when GPU
-            // rendering is on: a broken driver must not keep the window from appearing (issue #136)
-            if self.ui.settings.gpu {
-                lightcraft_engine::gpu::warm_up();
-            }
+            gpu::set_enabled(self.ui.settings.gpu);
+        }
+        // Apply the preference even in an empty window. Warm up off the UI thread once a library
+        // has photos to render, including photos added after startup.
+        if !self.session.catalog.is_empty() && !gpu::ready() {
+            gpu::warm_up();
         }
         let mb = self.ui.settings.memory_mb;
         // automatic at startup: leave the engine's default alone
@@ -105,9 +106,7 @@ impl LightcraftApp {
             self.screen_profile = None;
             self.screen_profile_read = None;
         }
-        if self.ui.settings.display_profile.is_empty() {
-            self.follow_screen_profile(ctx);
-        }
+        self.follow_screen_profile(ctx);
         if let Some(fs) = ctx.input(|i| i.viewport().fullscreen) {
             self.window_is_fullscreen = fs;
         }
@@ -117,27 +116,37 @@ impl LightcraftApp {
         }
     }
 
-    /// While no display profile is chosen, show previews through the profile of the screen the
-    /// window is on (`services.screen_profile`), read about once a second so moving the window to
-    /// another screen is followed. Without the service (or a profile) the display is sRGB.
+    /// Follow the host's screen profile while no display profile is chosen.
     fn follow_screen_profile(&mut self, ctx: &egui::Context) {
-        if self.services.screen_profile.is_none() {
-            return;
+        if matches!(self.services.screen_profile, Some(crate::ScreenProfile::Poll(_))) {
+            if !self.ui.settings.display_profile.is_empty() {
+                return;
+            }
+            // Detect monitor and profile changes on hosts that need to be polled, even when idle.
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+            let now = self.tick_now();
+            if self.screen_profile_read.is_some_and(|t| (0.0..1.0).contains(&(now - t))) {
+                return;
+            }
+            self.screen_profile_read = Some(now);
         }
-        // an idle window draws no frames: wake up to read again, so a profile changed in Windows is followed
-        ctx.request_repaint_after(std::time::Duration::from_secs(1));
-        let now = self.tick_now();
-        if self.screen_profile_read.is_some_and(|t| (0.0..1.0).contains(&(now - t))) {
-            return;
-        }
-        self.screen_profile_read = Some(now);
         self.apply_screen_profile();
     }
 
     /// Read the screen's profile now and show previews through it (sRGB without one).
     pub(crate) fn apply_screen_profile(&mut self) {
-        let Some(read) = self.services.screen_profile.as_mut() else { return };
-        let icc = read();
+        let automatic = self.ui.settings.display_profile.is_empty();
+        let icc = match self.services.screen_profile.as_mut() {
+            Some(crate::ScreenProfile::Poll(read)) if automatic => read(),
+            Some(crate::ScreenProfile::Watch(watch)) => {
+                let icc = watch(automatic);
+                if !automatic {
+                    return;
+                }
+                icc
+            }
+            _ => return,
+        };
         if icc == self.screen_profile {
             return;
         }

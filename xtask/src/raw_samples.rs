@@ -693,6 +693,11 @@ pub(crate) const RAW_SAMPLES: &[(&str, &str, &str)] = &[
         "11d90cbb564ad2c660c7a8d5d81d99c2c018aa27fdec45ed6c461fa5d24f942b",
     ),
     (
+        "orf-olympus-epl7.orf",
+        "https://raw.pixls.us/getfile.php/1431/nice/Olympus%20-%20E-PL7%20-%2016bit%20%284:3%29.orf",
+        "e0e138e9d33b0d2a16c0a9378582ddaac71d0b2cf07bc9ed459df275aa025c60",
+    ),
+    (
         "orf-olympus-xz2.orf",
         "https://raw.pixls.us/getfile.php/1432/nice/Olympus%20-%20XZ-2%20-%2012bit%20%284:3%29.orf",
         "675fefe7c9e99281783b987889d723b5f46692f5c20e19fed5e422c7c6d2636b",

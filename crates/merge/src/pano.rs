@@ -379,6 +379,7 @@ pub fn stitch_with(
             }
         });
     }
+    drop(best); // only the labels are read from here on
     check(progress, 0.7, "Blending")?;
     let mut blender = Blender::new(pw, ph, levels);
     for i in 0..tiles.len() {
@@ -438,7 +439,7 @@ pub fn stitch_with(
         }
     });
     check(progress, 0.92, "Finishing")?;
-    let (mut image, alpha) = finish::boundary_warp(&image, &alpha, opts.boundary_warp / 100.0);
+    let (mut image, alpha) = finish::boundary_warp(image, alpha, opts.boundary_warp / 100.0);
     let crop = if opts.auto_crop {
         finish::auto_crop(&alpha).map(|(x, y, w, h)| [x as f64 / cw as f64, y as f64 / ch as f64, w as f64 / cw as f64, h as f64 / ch as f64])
     } else {

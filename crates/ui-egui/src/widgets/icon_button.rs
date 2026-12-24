@@ -25,6 +25,28 @@ struct Palette {
     selected: Color32,
     disabled: Color32,
     focus: Color32,
+    /// The filled face's colours: the ordinary text button's.
+    button: Color32,
+    button_hover: Color32,
+    pressed: Color32,
+}
+
+impl Palette {
+    /// Fixed over-photo colours for buttons on a dark bar over a photo in every theme.
+    fn over_photo(t: &Tokens) -> Self {
+        Self {
+            active: t.photo_accent_fill,
+            hover: t.mark(28),
+            icon: t.photo_text_dim,
+            text: t.photo_mark,
+            selected: t.photo_mark,
+            disabled: t.photo_text_dim.gamma_multiply(0.5),
+            focus: t.photo_accent,
+            button: t.photo_plate,
+            button_hover: t.mark(28),
+            pressed: t.photo_accent_fill,
+        }
+    }
 }
 
 impl From<&Tokens> for Palette {
@@ -37,6 +59,9 @@ impl From<&Tokens> for Palette {
             selected: t.pick,
             disabled: t.text_disabled,
             focus: t.focus,
+            button: t.button,
+            button_hover: t.hover,
+            pressed: t.pressed,
         }
     }
 }
@@ -70,6 +95,9 @@ struct CompactIconButton {
     palette: Palette,
     #[style_key]
     active: bool,
+    /// The ordinary filled button face over the whole of `size`, in place of the strip's plate.
+    #[style_key]
+    filled: bool,
     glyph: AppGlyph,
     face: Rect,
     size: Vec2,
@@ -87,6 +115,20 @@ impl Component for CompactIconButton {
         let p = key.palette;
         let color = |value: Color32| cx.color(craft::theme::Rgba::from(value));
         let clear = color(Color32::TRANSPARENT);
+        if key.filled {
+            let fill = if key.active {
+                Stateful::new(color(p.pressed))
+            } else {
+                Stateful::new(color(p.button)).off(States::new(color(p.button), color(p.button_hover), color(p.button_hover), color(p.button)))
+            };
+            let ink = color(p.text);
+            return CompactStyle {
+                plate: SurfaceLook::new(fill).radius(CornerRadius::same(4)),
+                glyph: Stateful::new(ink).off(States::new(ink, ink, ink, color(p.disabled))),
+                focus: FocusLook::new(Stroke::new(2.0, p.focus), -2.0),
+                metrics: Metrics::new(),
+            };
+        }
         let plate = if key.active {
             Stateful::new(color(p.active))
         } else {
@@ -108,7 +150,11 @@ impl Component for CompactIconButton {
     }
 
     fn paint(&mut self, ui: &mut PaintUi<'_>, cx: &Cx<'_, Self>) {
-        let plate = Rect::from_center_size(self.face.center(), vec2(self.size.x.min(32.0), self.size.y.min(32.0)));
+        let plate = if self.filled {
+            Rect::from_center_size(self.face.center(), self.size)
+        } else {
+            Rect::from_center_size(self.face.center(), vec2(self.size.x.min(32.0), self.size.y.min(32.0)))
+        };
         let side = (self.size.x.min(self.size.y) * 0.62).min(22.0);
         let draw = ui.draw();
         draw.surface_look(plate, &cx.style.plate, cx.state());
@@ -158,17 +204,35 @@ impl Outcome for IconButtonOutput {
 pub(super) fn show(ui: &mut Ui, id: &str, icon: Icon, size: Vec2, active: bool, enabled: bool, tooltip: &str) -> IconButtonOutput {
     let tooltip = crate::i18n::tr(tooltip);
     let (label, hint) = super::split_key_hint(tooltip);
-    show_named(ui, id, icon, size, active, enabled, (label, hint, tooltip))
+    let palette = Palette::from(&Tokens::get(ui.ctx()));
+    show_named(ui, id, icon, size, active, enabled, (label, hint, tooltip, false, palette))
+}
+
+/// [`show`] with fixed over-photo colours, for buttons sitting on a dark bar over a photo.
+pub(super) fn show_over_photo(ui: &mut Ui, id: &str, icon: Icon, size: Vec2, active: bool, enabled: bool, tooltip: &str) -> IconButtonOutput {
+    let tooltip = crate::i18n::tr(tooltip);
+    let (label, hint) = super::split_key_hint(tooltip);
+    let palette = Palette::over_photo(&Tokens::get(ui.ctx()));
+    show_named(ui, id, icon, size, active, enabled, (label, hint, tooltip, false, palette))
+}
+
+/// [`show`] with the ordinary filled button face over the whole of `size`.
+pub(super) fn show_filled(ui: &mut Ui, id: &str, icon: Icon, size: Vec2, active: bool, enabled: bool, tooltip: &str) -> IconButtonOutput {
+    let tooltip = crate::i18n::tr(tooltip);
+    let (label, hint) = super::split_key_hint(tooltip);
+    let palette = Palette::from(&Tokens::get(ui.ctx()));
+    show_named(ui, id, icon, size, active, enabled, (label, hint, tooltip, true, palette))
 }
 
 /// [`show`] with `name` as the button's whole accessible name, brackets and all (text that is not
 /// a tooltip written with a key hint, such as one made from a person's folder name), and as its
 /// tooltip. It is already in the person's language: not looked up.
 pub(super) fn show_with_name(ui: &mut Ui, id: &str, icon: Icon, size: Vec2, active: bool, enabled: bool, name: &str) -> IconButtonOutput {
-    show_named(ui, id, icon, size, active, enabled, (name, None, name))
+    let palette = Palette::from(&Tokens::get(ui.ctx()));
+    show_named(ui, id, icon, size, active, enabled, (name, None, name, false, palette))
 }
 
-/// The button with its accessible `(name, key hint, tooltip)`.
+/// The button with its accessible `(name, key hint, tooltip)`, whether it has the filled face, and its palette.
 fn show_named(
     ui: &mut Ui,
     id: &str,
@@ -176,18 +240,17 @@ fn show_named(
     size: Vec2,
     active: bool,
     enabled: bool,
-    (label, hint, tooltip): (&str, Option<&str>, &str),
+    (label, hint, tooltip, filled, palette): (&str, Option<&str>, &str, bool, Palette),
 ) -> IconButtonOutput {
     // allocate_space is allocate_exact_size's allocation, without its egui interaction. Pass
     // that same auto ID and full justified hit rectangle to the SDK: no second click owner.
     let (widget_id, hit) = ui.allocate_space(size);
     let face = ui.layout().align_size_within_rect(size, hit);
-    let mut button =
-        CompactIconButton { common: Common::new(), palette: Palette::from(&Tokens::get(ui.ctx())), active, glyph: AppGlyph(icon), face, size }
-            .id(widget_id)
-            .label(label.to_owned())
-            .selected(active)
-            .enabled(enabled);
+    let mut button = CompactIconButton { common: Common::new(), palette, active, filled, glyph: AppGlyph(icon), face, size }
+        .id(widget_id)
+        .label(label.to_owned())
+        .selected(active)
+        .enabled(enabled);
     if !tooltip.is_empty() {
         button = button.tooltip(tooltip.to_owned());
     }

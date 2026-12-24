@@ -100,6 +100,85 @@ fn pet_eye_catchlight_command() {
 }
 
 #[test]
+fn targeted_adjustment_never_drives_a_point_past_its_neighbour() {
+    let mut s = demo();
+    s.execute("develop.targeted", &json!({"target": "curve", "channel": "master", "x": 0.4, "y": 0.62, "delta": 0})).unwrap();
+    let x0 = active_dev(&s).curve.master.iter().find(|q| q.x > 0.01 && q.x < 0.99).map(|q| q.x).unwrap();
+    // a point a little lighter than the sample, too far to be the one moved
+    s.execute("develop.reset", &json!({})).unwrap();
+    let n = x0 + 0.04;
+    s.execute("develop.curve", &json!({"channel": "master", "points": [[0.0, 0.0], [n, n], [1.0, 1.0]]})).unwrap();
+    for _ in 0..8 {
+        s.execute("develop.targeted", &json!({"target": "curve", "channel": "master", "x": 0.4, "y": 0.62, "delta": 10})).unwrap();
+    }
+    let m = active_dev(&s).curve.master;
+    assert_eq!(m.len(), 4, "{m:?}");
+    for w in m.windows(2) {
+        assert!(w[1].y >= w[0].y - 1e-9, "the tones turn round: {m:?}");
+    }
+    assert!((m[1].y - n).abs() < 1e-9, "the drag takes the point up to its neighbour: {m:?}");
+}
+
+#[test]
+fn targeted_adjustment_leaves_a_point_already_past_its_neighbour_where_it_is() {
+    let mut s = demo();
+    s.execute("develop.targeted", &json!({"target": "curve", "channel": "master", "x": 0.4, "y": 0.62, "delta": 0})).unwrap();
+    let x0 = active_dev(&s).curve.master.iter().find(|q| q.x > 0.01 && q.x < 0.99).map(|q| q.x).unwrap();
+    // A wave drawn on purpose: the point at the sample sits above its lighter neighbour.
+    s.execute("develop.reset", &json!({})).unwrap();
+    let pts = [[0.0, 0.0], [x0, 0.9], [(x0 + 1.0) / 2.0, 0.4], [1.0, 1.0]];
+    s.execute("develop.curve", &json!({"channel": "master", "points": pts})).unwrap();
+    s.execute("develop.targeted", &json!({"target": "curve", "channel": "master", "x": 0.4, "y": 0.62, "delta": 1})).unwrap();
+    let m = active_dev(&s).curve.master;
+    // No further up, and not snapped down to its neighbour.
+    assert!((m[1].y - 0.9).abs() < 1e-9, "{m:?}");
+    s.execute("develop.targeted", &json!({"target": "curve", "channel": "master", "x": 0.4, "y": 0.62, "delta": -60})).unwrap();
+    assert!((active_dev(&s).curve.master[1].y - (0.9 - 60.0 / 255.0)).abs() < 1e-9);
+}
+
+/// The master curve after a targeted drag of `delta` levels, from the points `pts` makes of the sampled input.
+/// They are stored as given, as `develop.merge` does.
+fn drag_stored_points(pts: impl Fn(f64) -> Vec<(f64, f64)>, delta: f64) -> (f64, Vec<lightcraft_geom::Point>) {
+    let mut s = demo();
+    s.execute("develop.targeted", &json!({"target": "curve", "channel": "master", "x": 0.4, "y": 0.62, "delta": 0})).unwrap();
+    let x0 = active_dev(&s).curve.master.iter().find(|q| q.x > 0.01 && q.x < 0.99).map(|q| q.x).unwrap();
+    s.execute("develop.reset", &json!({})).unwrap();
+    let id = s.active().unwrap();
+    let mut d = active_dev(&s);
+    d.curve.master = pts(x0).into_iter().map(|(x, y)| lightcraft_geom::Point::new(x, y)).collect();
+    s.set_develop(id, d, "Stored points").unwrap();
+    s.execute("develop.targeted", &json!({"target": "curve", "channel": "master", "x": 0.4, "y": 0.62, "delta": delta})).unwrap();
+    (x0, active_dev(&s).curve.master)
+}
+
+/// The neighbours are the next points along the curve, whatever order they are stored in.
+#[test]
+fn targeted_adjustment_finds_the_neighbours_of_unsorted_points() {
+    let (x0, m) = drag_stored_points(|x| vec![(0.0, 0.0), (1.0, 1.0), (x, 0.5), ((x + 1.0) / 2.0, 0.6)], -25.5);
+    let p = m.iter().find(|q| (q.x - x0).abs() < 1e-6).unwrap();
+    assert!((p.y - 0.4).abs() < 1e-9, "{m:?}");
+}
+
+/// A point stored twice is one point of the curve: its copy is not a neighbour that holds it.
+#[test]
+fn targeted_adjustment_moves_a_point_stored_twice() {
+    for delta in [25.5, -25.5] {
+        let (x0, m) = drag_stored_points(|x| vec![(0.0, 0.0), (x, 0.5), (x, 0.5), (1.0, 1.0)], delta);
+        assert_eq!(m.len(), 3, "{m:?}");
+        assert!((m[1].x - x0).abs() < 1e-6 && (m[1].y - (0.5 + delta / 255.0)).abs() < 1e-9, "{m:?}");
+    }
+}
+
+/// The point at the sample moves, not a darker one that is also within reach.
+#[test]
+fn targeted_adjustment_moves_the_closest_point() {
+    let (x0, m) = drag_stored_points(|x| vec![(0.0, 0.0), (x, 0.5), (x - 0.02, 0.2), (1.0, 1.0)], 25.5);
+    assert_eq!(m.len(), 4, "{m:?}");
+    assert!((m[1].x - (x0 - 0.02)).abs() < 1e-6 && (m[1].y - 0.2).abs() < 1e-9, "the darker point stays: {m:?}");
+    assert!((m[2].x - x0).abs() < 1e-6 && (m[2].y - 0.6).abs() < 1e-9, "{m:?}");
+}
+
+#[test]
 fn targeted_adjustment_on_curve_and_mixer() {
     let mut s = demo();
     // the bright sky lies in the upper regions of the parametric curve
@@ -366,7 +445,8 @@ fn one_field_wb_partial_merge_keeps_the_other_field_on_its_scale() {
         wb: lightcraft_develop::WhiteBalance { mode: WbMode::Auto, temp: 5100.0, tint: 3.0, scale: WbScale::Kelvin },
         ..DevelopSettings::for_raw(as_shot.0, as_shot.1)
     };
-    s.set_develop(kelvin, auto_photo, "auto").unwrap();
+    // (stored as given: Auto numbers set this way are not worked out on the photo, which has no pixels here)
+    s.set_develop_keeping_wb(kelvin, auto_photo, "auto").unwrap();
     s.execute("develop.merge", &json!({"settings": {"wb": {"temp": 5800.0, "scale": "kelvin"}}})).unwrap();
     let d = dev(&s, kelvin);
     assert_eq!((d.wb.mode, d.wb.temp, d.wb.tint), (WbMode::Auto, 5800.0, 3.0), "{:?}", d.wb);
@@ -601,7 +681,11 @@ fn zero_amount_preset_keeps_as_shot_mode_and_settings() {
     let before = (*s.develop_of(id).unwrap()).clone();
     assert_eq!(before.wb.mode, WbMode::AsShot);
     for amount in [0.0, -1.0, f64::NAN] {
-        assert_eq!(crate::presets::apply_preset_to_photo(&preset, &before, None, amount, &s.source_info(id)), before, "preview at {amount}");
+        assert_eq!(
+            crate::presets::apply_preset_to_photo(&preset, &before, None, amount, &s.source_info(id), &|_| true).0,
+            before,
+            "preview at {amount}"
+        );
         assert_eq!(s.preset_applied(id, &preset, amount).unwrap(), before, "panel preview at {amount}");
     }
     s.execute("preset.apply", &json!({"id": preset.id, "amount": 0})).unwrap();

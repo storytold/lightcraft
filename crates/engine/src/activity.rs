@@ -90,6 +90,7 @@ pub struct Activity {
 
 #[derive(Default)]
 struct Inner {
+    wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Oldest first.
     tasks: Mutex<Vec<Arc<Entry>>>,
     /// The tasks waiting in line, in the order they were asked for.
@@ -143,7 +144,7 @@ impl Unit {
 pub struct TaskInfo {
     pub id: u64,
     /// A stable id: `import`, `export`, `scan`, `previews`, `smartPreviews`, `lightroom`, `merge`, `download`,
-    /// `faces`, `facesGpu`, `denoise`, `findMissing`, `applePhotos`, `cache`, `focus`, `geocode`, `move`, `sync`, `recheck`, `reload`, `revealFiles`, `convertNegatives`, `measureRoll`.
+    /// `faces`, `facesGpu`, `denoise`, `findMissing`, `applePhotos`, `cache`, `focus`, `geocode`, `move`, `sync`, `recheck`, `reload`, `revealFiles`, `convertNegatives`, `measureRoll`, `saveMetadata`, `readMetadata`, `segment`, `lensLookup`.
     pub kind: &'static str,
     /// English; the frontend translates it.
     pub label: String,
@@ -165,9 +166,10 @@ pub struct TaskInfo {
 }
 
 struct Entry {
+    lane: Option<Lane>,
     id: u64,
     kind: &'static str,
-    label: String,
+    label: Mutex<String>,
     started: web_time::Instant,
     done: AtomicU64,
     total: AtomicU64,
@@ -175,12 +177,16 @@ struct Entry {
     detail: Mutex<String>,
     cancel: Option<Arc<AtomicBool>>,
     cancellable: AtomicBool,
+    /// The task started by itself, not at the person's request ([`TaskGuard::set_automatic`]): it never keeps the
+    /// machine awake ([`Activity::wake_reason`]), whatever its `kind`.
+    automatic: AtomicBool,
     /// Held while a cancel is decided ([`Activity::cancel`], [`Activity::cancel_all`]) and while
     /// cancelling is switched ([`TaskGuard::set_cancellable`], [`TaskHandle::set_cancellable`]): a
     /// step that turns it off and then reads the cancel flag either sees a cancel that was
     /// accepted, or makes the cancel fail. Without it a cancel could pass the check, the step
     /// start, and the flag be set after the step's last look at it: accepted but ignored.
-    gate: Mutex<()>,
+    /// The value records whether Activity accepted a cancel for this row.
+    gate: Mutex<bool>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -199,9 +205,10 @@ impl Entry {
 
     /// Set the cancel flag if the task can be cancelled now (see [`Entry::gate`]).
     fn try_cancel(&self) -> bool {
-        let _gate = lock(&self.gate);
+        let mut accepted = lock(&self.gate);
         match &self.cancel {
             Some(flag) if self.is_cancellable() => {
+                *accepted = true;
                 flag.store(true, Ordering::Relaxed);
                 true
             }
@@ -217,6 +224,11 @@ impl Entry {
         self.cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed))
     }
 
+    /// Whether this task keeps the machine awake: work the person started, not asked to stop.
+    fn holds_awake(&self) -> bool {
+        holds_awake(self.kind) && !self.automatic.load(Ordering::Relaxed) && !self.is_cancelled()
+    }
+
     fn progress(&self, done: u64, total: u64) {
         self.total.store(total, Ordering::Relaxed);
         self.done.store(if total > 0 { done.min(total) } else { done }, Ordering::Relaxed);
@@ -230,7 +242,7 @@ impl Entry {
         TaskInfo {
             id: self.id,
             kind: self.kind,
-            label: self.label.clone(),
+            label: lock(&self.label).clone(),
             done: self.done.load(Ordering::Relaxed),
             total: self.total.load(Ordering::Relaxed),
             unit: Unit::from_u8(self.unit.load(Ordering::Relaxed)),
@@ -240,17 +252,41 @@ impl Entry {
             age_ms: millis(self.started.elapsed()),
             waiting: false,
             place: 0,
-            lane: Lane::of(self.kind),
+            lane: self.lane,
         }
     }
 }
 
 impl Activity {
+    /// Wake the frontend on task transitions, even from a worker thread. Counts and details
+    /// can change for every file and are sampled by the frontend on its own schedule.
+    pub fn set_wake(&self, wake: impl Fn() + Send + Sync + 'static) {
+        *lock(&self.inner.wake) = Some(Arc::new(wake));
+    }
+
+    pub(crate) fn wake(&self) {
+        // Never call into the frontend while holding any of the activity locks.
+        let wake = lock(&self.inner.wake).clone();
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+
     /// Register a task; it is listed until the returned guard is dropped. `label` is English (the frontend
     /// translates it).
     pub fn start(&self, kind: &'static str, label: &str, cancel: Cancel) -> TaskGuard {
+        self.register(kind, label, cancel, Lane::of(kind))
+    }
+
+    /// The opening scan shares the file writer but does not occupy a user build slot.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn smart_refresh(&self) -> TaskGuard {
+        self.register("smartPreviews", "Building smart previews", Cancel::No, None)
+    }
+
+    fn register(&self, kind: &'static str, label: &str, cancel: Cancel, lane: Option<Lane>) -> TaskGuard {
         // a task that waited in line keeps the id it had there
-        let reserved = lock(&self.inner.reserved).take_if(|(k, _)| *k == kind).map(|(_, id)| id);
+        let reserved = lock(&self.inner.reserved).take_if(|(k, _)| lane.is_some() && *k == kind).map(|(_, id)| id);
         let id = reserved.unwrap_or_else(|| self.inner.next.fetch_add(1, Ordering::Relaxed).saturating_add(1));
         let cancel = match cancel {
             Cancel::No => None,
@@ -258,19 +294,22 @@ impl Activity {
             Cancel::Flag(flag) => Some(flag),
         };
         let entry = Arc::new(Entry {
+            lane,
             id,
             kind,
-            label: capped(label),
+            label: Mutex::new(capped(label)),
             started: web_time::Instant::now(),
             done: AtomicU64::new(0),
             total: AtomicU64::new(0),
             unit: AtomicU8::new(Unit::Count.to_u8()),
             detail: Mutex::new(String::new()),
             cancellable: AtomicBool::new(cancel.is_some()),
+            automatic: AtomicBool::new(false),
             cancel,
-            gate: Mutex::new(()),
+            gate: Mutex::new(false),
         });
         lock(&self.inner.tasks).push(entry.clone());
+        self.wake();
         TaskGuard { activity: self.clone(), entry }
     }
 
@@ -310,20 +349,30 @@ impl Activity {
             let mut waiting = lock(&self.inner.waiting);
             if let Some(at) = waiting.iter().position(|w| w.id == id) {
                 waiting.remove(at);
+                drop(waiting);
+                self.wake();
                 return Ok(());
             }
         }
         let tasks = lock(&self.inner.tasks);
         let entry = tasks.iter().find(|e| e.id == id).ok_or_else(|| format!("no task {id}"))?;
-        if entry.try_cancel() { Ok(()) } else { Err(format!("{} can't be cancelled", entry.label)) }
+        if !entry.try_cancel() {
+            return Err(format!("{} can't be cancelled", lock(&entry.label)));
+        }
+        drop(tasks);
+        self.wake();
+        Ok(())
     }
 
     /// Ask every cancellable task to stop, and empty the line (what waits would start as soon as they stopped);
     /// returns how many were asked or taken out.
     pub fn cancel_all(&self) -> usize {
         let dropped = std::mem::take(&mut *lock(&self.inner.waiting)).len();
-        let tasks = lock(&self.inner.tasks);
-        dropped + tasks.iter().filter(|e| e.try_cancel()).count()
+        let count = dropped + lock(&self.inner.tasks).iter().filter(|e| e.try_cancel()).count();
+        if count > 0 {
+            self.wake();
+        }
+        count
     }
 
     /// Whether a task of one of `kinds` is in flight. Its guard's lifetime is the answer: a task that
@@ -348,12 +397,14 @@ impl Activity {
         let id = self.inner.next.fetch_add(1, Ordering::Relaxed).saturating_add(1);
         waiting.push(Waiting { id, kind, label: capped(label), lane, request, queued: web_time::Instant::now() });
         let place = waiting.iter().filter(|w| w.lane == lane).count();
+        drop(waiting);
+        self.wake();
         Ok((id, place))
     }
 
     /// Whether a task of `lane` runs now.
     pub fn lane_busy(&self, lane: Lane) -> bool {
-        lock(&self.inner.tasks).iter().any(|e| Lane::of(e.kind) == Some(lane))
+        lock(&self.inner.tasks).iter().any(|e| e.lane == Some(lane))
     }
 
     /// Whether a task waits in `lane`'s line.
@@ -372,7 +423,7 @@ impl Activity {
     /// can't run holds its lane, as it would if it had started.
     pub fn take_ready_if(&self, runs: impl Fn(&Request) -> bool) -> Option<Waiting> {
         let mut waiting = lock(&self.inner.waiting);
-        let mut held: Vec<Lane> = lock(&self.inner.tasks).iter().filter_map(|e| Lane::of(e.kind)).collect();
+        let mut held: Vec<Lane> = lock(&self.inner.tasks).iter().filter_map(|e| e.lane).collect();
         let mut at = None;
         for (i, w) in waiting.iter().enumerate() {
             if held.contains(&w.lane) {
@@ -399,6 +450,30 @@ impl Activity {
     pub fn library_changed(&self) -> usize {
         std::mem::take(&mut *lock(&self.inner.waiting)).len()
     }
+
+    /// Why the machine should stay awake for the work in flight, or `None` when nothing needs it: the label of the
+    /// oldest (by start time) job the person started, with `+ N more` when others run too. A job asked to stop no
+    /// longer counts, and neither does work that starts by itself ([`holds_awake`], [`TaskGuard::set_automatic`]).
+    /// The label is English: it is for the system's logs and tools (`pmset -g assertions`), not for the window.
+    pub fn wake_reason(&self) -> Option<String> {
+        let tasks = lock(&self.inner.tasks);
+        // (not the first in the list: a task that began earlier can have been added later, by another thread)
+        let holding: Vec<&Arc<Entry>> = tasks.iter().filter(|e| e.holds_awake()).collect();
+        let oldest = holding.iter().min_by_key(|e| e.started)?;
+        Some(match holding.len().saturating_sub(1) {
+            0 => lock(&oldest.label).clone(),
+            more => format!("{} + {more} more", lock(&oldest.label)),
+        })
+    }
+}
+
+/// Whether a task of `kind` is work the person started and would not want cut short by the machine sleeping. The
+/// thumbnail cache tidy, the GPU check, the focus-point reading, the face scan, the checks of recent libraries and
+/// of raw files and the lens-profile lookup start by themselves (and the first can hang on an offline share). A
+/// task of a kind the person also starts that began by itself (Auto Import, the background preparation of photos,
+/// the lens database fetch at start) marks itself instead ([`TaskGuard::set_automatic`]).
+fn holds_awake(kind: &str) -> bool {
+    !matches!(kind, "cache" | "facesGpu" | "focus" | "faces" | "library" | "recheck" | "lensLookup")
 }
 
 /// Milliseconds, saturating.
@@ -415,6 +490,11 @@ pub struct TaskGuard {
 impl TaskGuard {
     pub fn id(&self) -> u64 {
         self.entry.id
+    }
+
+    /// Change the English label without replacing the row or its cancellation flag.
+    pub fn label(&self, text: &str) {
+        *lock(&self.entry.label) = capped(text);
     }
 
     /// `done` of `total` (`total` 0 = not known yet). `done` is kept at most `total`.
@@ -436,6 +516,12 @@ impl TaskGuard {
         self.entry.set_cancellable(yes);
     }
 
+    /// Mark the task as one that started by itself (Auto Import, the background preparation of photos), not at the
+    /// person's request: it does not keep the machine awake ([`Activity::wake_reason`]).
+    pub fn set_automatic(&self) {
+        self.entry.automatic.store(true, Ordering::Relaxed);
+    }
+
     pub fn cancel_flag(&self) -> Option<Arc<AtomicBool>> {
         self.entry.cancel.clone()
     }
@@ -454,6 +540,7 @@ impl Drop for TaskGuard {
     fn drop(&mut self) {
         let id = self.entry.id;
         lock(&self.activity.inner.tasks).retain(|e| e.id != id);
+        self.activity.wake();
     }
 }
 
@@ -470,6 +557,10 @@ pub struct TaskHandle {
 }
 
 impl TaskHandle {
+    pub(crate) fn id(&self) -> u64 {
+        self.entry.id
+    }
+
     pub fn progress(&self, done: u64, total: u64) {
         self.entry.progress(done, total);
     }
@@ -482,11 +573,110 @@ impl TaskHandle {
         self.entry.is_cancelled()
     }
 
+    /// [`TaskGuard::set_automatic`] from the code that holds only the handle.
+    pub fn set_automatic(&self) {
+        self.entry.automatic.store(true, Ordering::Relaxed);
+    }
+
+    /// Activity accepted a cancel for this row, even if its worker was already stopping.
+    pub(crate) fn cancel_accepted(&self) -> bool {
+        *lock(&self.entry.gate)
+    }
+
     /// [`TaskGuard::set_cancellable`] from the worker, at the moment its step starts (an export
     /// handing its files to Apple Photos, which can't be stopped once asked). Read the cancel flag
     /// after turning it off: a cancel accepted before is seen then, any later one is refused.
     pub fn set_cancellable(&self, yes: bool) {
         self.entry.set_cancellable(yes);
+    }
+}
+
+#[cfg(test)]
+mod wake_tests {
+    use super::*;
+
+    #[test]
+    fn nothing_running_needs_no_wake() {
+        assert_eq!(Activity::default().wake_reason(), None);
+    }
+
+    #[test]
+    fn a_running_export_names_itself() {
+        let a = Activity::default();
+        let _g = a.start("export", "Exporting", Cancel::Yes);
+        assert_eq!(a.wake_reason().as_deref(), Some("Exporting"));
+    }
+
+    #[test]
+    fn housekeeping_the_person_did_not_ask_for_does_not_count() {
+        let a = Activity::default();
+        let _c = a.start("cache", "Tidying the thumbnail cache", Cancel::Yes);
+        let _f = a.start("facesGpu", "Checking the GPU for faces", Cancel::No);
+        let _s = a.start("faces", "Finding faces", Cancel::No);
+        let _p = a.start("focus", "Reading focus points", Cancel::Yes);
+        let _l = a.start("library", "Checking recent libraries", Cancel::No);
+        let _r = a.start("recheck", "Checking raw files", Cancel::Yes);
+        let _k = a.start("lensLookup", "Looking up lens profiles", Cancel::No);
+        assert_eq!(a.wake_reason(), None);
+        let _e = a.start("import", "Importing", Cancel::Yes);
+        assert_eq!(a.wake_reason().as_deref(), Some("Importing"));
+    }
+
+    #[test]
+    fn work_that_started_by_itself_does_not_count_whatever_its_kind() {
+        let a = Activity::default();
+        // an Auto Import, the background preparation of photos, the lens database fetched at start
+        let auto = a.start("import", "Importing", Cancel::Yes);
+        let prep = a.start("previews", "Preparing photos in the background", Cancel::Yes);
+        let lens = a.start("download", "Downloading the lens database", Cancel::Yes);
+        auto.set_automatic();
+        prep.set_automatic();
+        lens.handle().set_automatic();
+        assert_eq!(a.wake_reason(), None);
+        // a job of the same kinds the person started still counts, and so does the later one
+        let _own = a.start("import", "Importing", Cancel::Yes);
+        let _dl = a.start("download", "Downloading model", Cancel::Yes);
+        assert_eq!(a.wake_reason().as_deref(), Some("Importing + 1 more"));
+    }
+
+    #[test]
+    fn the_oldest_job_is_named_even_when_it_was_listed_after_a_newer_one() {
+        let a = Activity::default();
+        let _x = a.start("export", "Exporting", Cancel::Yes);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let _i = a.start("import", "Importing", Cancel::Yes);
+        // (another thread paused between taking its start time and being listed)
+        lock(&a.inner.tasks).reverse();
+        assert_eq!(a.wake_reason().as_deref(), Some("Exporting + 1 more"));
+    }
+
+    #[test]
+    fn several_jobs_name_the_oldest_and_count_the_rest() {
+        let a = Activity::default();
+        let _x = a.start("export", "Exporting", Cancel::Yes);
+        let _c = a.start("cache", "Tidying the thumbnail cache", Cancel::Yes);
+        let _i = a.start("import", "Importing", Cancel::Yes);
+        let _p = a.start("previews", "Building previews", Cancel::Yes);
+        assert_eq!(a.wake_reason().as_deref(), Some("Exporting + 2 more"));
+    }
+
+    #[test]
+    fn the_hold_ends_when_the_last_job_ends() {
+        let a = Activity::default();
+        let x = a.start("export", "Exporting", Cancel::Yes);
+        let i = a.start("import", "Importing", Cancel::Yes);
+        drop(x);
+        assert_eq!(a.wake_reason().as_deref(), Some("Importing"));
+        drop(i);
+        assert_eq!(a.wake_reason(), None);
+    }
+
+    #[test]
+    fn a_job_that_was_asked_to_stop_no_longer_holds() {
+        let a = Activity::default();
+        let x = a.start("export", "Exporting", Cancel::Yes);
+        a.cancel(x.id()).unwrap();
+        assert_eq!(a.wake_reason(), None);
     }
 }
 
@@ -503,6 +693,20 @@ mod tests {
         assert_eq!(a.list().len(), 1);
         drop(g);
         assert!(a.list().is_empty());
+    }
+
+    #[test]
+    fn a_label_change_keeps_the_row_and_accepted_cancellation() {
+        let a = Activity::default();
+        let g = a.start("segment", "Queued AI mask paste", Cancel::Yes);
+        let id = g.id();
+        a.cancel(id).unwrap();
+        g.label("Recomputing AI masks");
+        assert_eq!(a.list()[0].id, id);
+        assert_eq!(a.list()[0].label, "Recomputing AI masks");
+        assert!(g.is_cancelled());
+        g.label(&"ą".repeat(MAX_TEXT + 10));
+        assert_eq!(a.list()[0].label.chars().count(), MAX_TEXT);
     }
 
     #[test]

@@ -373,6 +373,198 @@ fn without_a_chosen_model_recognition_says_so() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A scan with jobs handed to the workers but no results collected yet.
+fn scan_in_progress(d: &std::path::Path) -> (Session, String) {
+    let (mut s, _) = fresh_library(d, 64);
+    let (a, b, c) = import_three_photos(&mut s, d);
+    for photo in [a, b, c] {
+        set_regions(&mut s, photo, vec![region(0.1, None)]);
+    }
+    let id = s.execute("faces.models.list", &json!({})).unwrap()["embedder"].as_str().unwrap().to_string();
+    let scan = s.execute("faces.pump", &json!({"pace": "light", "refillMs": 250})).unwrap();
+    assert!(scan["inFlight"].as_u64().unwrap() > scan["workers"].as_u64().unwrap(), "{scan}");
+    (s, id)
+}
+
+#[test]
+fn clearing_the_recogniser_stops_the_reserve_and_reselecting_it_restarts_immediately() {
+    let d = temp("clear-recogniser");
+    let (mut s, id) = scan_in_progress(&d);
+    s.execute("faces.models.select", &json!({"id": null})).unwrap();
+    assert!(!s.activity.any_of(&["faces"]), "the old scan should stop at the selection change");
+    let paused = json!({"pace": "pause"});
+    assert_eq!(s.execute("faces.pump", &paused).unwrap()["active"], false);
+    s.execute("faces.models.select", &json!({"id": id})).unwrap();
+    let again = s.execute("faces.pump", &paused).unwrap();
+    assert_eq!(again["pendingPhotos"], s.catalog.len(), "no old results and no delay after choosing a model: {again}");
+    assert_eq!(again["inFlight"], 0, "the fresh scan is paused");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn choosing_the_same_recogniser_again_keeps_faces_without_a_disk_cache() {
+    let d = temp("return-to-recogniser");
+    let (mut s, id) = setup(&d, 64);
+    let (photo, _) = two_photos(&s);
+    set_regions(&mut s, photo, vec![region(0.1, None)]);
+    let before = s.execute("faces.index", &json!({"budgetMs": 60_000})).unwrap();
+    assert!(before["indexedFaces"].as_u64().unwrap() > 0);
+    s.execute("faces.models.select", &json!({"id": null})).unwrap();
+    s.execute("faces.models.select", &json!({"id": id})).unwrap();
+    let after = s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    assert_eq!(after["indexedFaces"], before["indexedFaces"]);
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn losing_the_model_on_disk_stops_the_reserve_when_the_scan_goes_inactive() {
+    let d = temp("lost-recogniser");
+    let (mut s, id) = scan_in_progress(&d);
+    std::fs::rename(d.join("models").join(id), d.join("moved")).unwrap();
+    s.faces.checked = None; // force the next periodic check without sleeping
+    let r = s.execute("faces.pump", &json!({"pace": "light"})).unwrap();
+    assert_eq!(r["active"], false);
+    assert!(s.faces.in_flight.is_empty(), "inactive must also release the queued work");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn a_reserved_scan_follows_renames_and_leaves_deleted_photos_alone() {
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::{Duration, Instant};
+
+    let d = temp("scan-moves");
+    let (mut s, _) = fresh_library(&d, 64);
+    let (renamed, deleted, unchanged) = import_three_photos(&mut s, &d);
+    let face = region(0.1, None);
+    for id in [renamed, deleted, unchanged] {
+        set_regions(&mut s, id, vec![face.clone()]);
+    }
+    // Let the scan take the old paths, but hold the first read until both edits are committed.
+    let load = s.media.file_loader.clone().unwrap();
+    let (release, wait) = mpsc::channel();
+    let gate = Mutex::new(Some(wait));
+    s.media.file_loader = Some(Arc::new(move |path, edge, spec| {
+        if let Some(wait) = gate.lock().unwrap().take() {
+            wait.recv_timeout(Duration::from_secs(60)).unwrap();
+        }
+        load(path, edge, spec)
+    }));
+    let options = json!({"pace": "light", "refillMs": 250});
+    let started = s.execute("faces.pump", &options).unwrap();
+    assert_eq!(started["inFlight"], s.catalog.len());
+    s.execute("photo.rename", &json!({"ids": [renamed.0], "template": "moved"})).unwrap();
+    s.execute("photo.delete", &json!({"ids": [deleted.0]})).unwrap();
+    release.send(()).unwrap();
+    let finish = |s: &mut Session| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while s.execute("faces.pump", &options).unwrap()["pendingPhotos"] != 0 {
+            assert!(Instant::now() < deadline, "the scan did not finish");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    finish(&mut s);
+    assert!(s.faces.index.contains(renamed.0, &face.rect), "retry the new path");
+    assert!(s.faces.index.contains(unchanged.0, &face.rect));
+    assert!(!s.faces.index.contains(deleted.0, &face.rect), "skip Recently Deleted");
+    s.execute("edit.undo", &json!({})).unwrap();
+    finish(&mut s);
+    assert!(s.faces.index.contains(deleted.0, &face.rect), "restoring it makes it eligible again");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn scan_file_checks_wake_only_for_answers_the_window_needs() {
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+
+    let d = temp("scan-wake");
+    let (mut s, _) = fresh_library(&d, 64);
+    let (a, b, c) = import_three_photos(&mut s, &d);
+    for id in [a, b, c] {
+        set_regions(&mut s, id, vec![region(0.1, None)]);
+    }
+    let (events, next) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let gate = Mutex::new(Some(wait));
+    let wake = events.clone();
+    s.media.availability.run_in_background(Arc::new(move || wake.send("wake".to_owned()).unwrap()));
+    s.media.availability.set_probe(Arc::new(move |path| {
+        if let Some(wait) = gate.lock().unwrap().take() {
+            events.send(path.to_owned()).unwrap();
+            wait.recv_timeout(Duration::from_secs(60)).unwrap();
+        }
+        if path == "grid" {
+            events.send(path.to_owned()).unwrap();
+        }
+        false
+    }));
+    s.execute("faces.pump", &json!({"pace": "light", "refillMs": 250})).unwrap();
+    let event = || next.recv_timeout(Duration::from_secs(60)).unwrap();
+    let first = event();
+    assert!(s.media.availability.pending() > 0);
+    // The grid asks about one file already being checked and another behind the scan.
+    assert_eq!(s.media.availability.exists(&first), None);
+    assert_eq!(s.media.availability.exists("grid"), None);
+    release.send(()).unwrap();
+    assert_eq!(event(), "wake", "promote the check shared with the grid");
+    assert_eq!(event(), "grid", "answers used only for the scan should stay quiet");
+    assert_eq!(event(), "wake", "a separate visible request wakes immediately");
+    drop(s);
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn an_omitted_or_null_refill_uses_the_same_scan_limit() {
+    let d = temp("null-refill");
+    let (mut s, _) = fresh_library(&d, 64);
+    let omitted = s.execute("faces.pump", &json!({"pace": "light"})).unwrap();
+    let explicit = s.execute("faces.pump", &json!({"pace": "light", "refillMs": null})).unwrap();
+    assert_eq!(explicit, omitted);
+    assert!(s.execute("faces.pump", &json!({"refillMs": -1})).is_err());
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn slower_pumps_keep_photos_in_reserve_without_raising_the_worker_limit() {
+    let d = temp("refill");
+    let (mut s, _) = fresh_library(&d, 64);
+    for seed in 1..=8 {
+        let path = d.join(format!("photo-{seed}.png"));
+        write_photo(&path, seed);
+        let r = s.execute("library.import", &json!({"paths": [path]})).unwrap();
+        let id = PhotoId(r["imported"][0].as_u64().unwrap());
+        set_regions(&mut s, id, vec![region(0.1, None)]);
+    }
+    let paused = s.execute("faces.pump", &json!({"pace": "pause", "refillMs": 250})).unwrap();
+    assert_eq!(paused["inFlight"], 0, "a paused scan must not start work");
+    let short = s.execute("faces.pump", &json!({"pace": "light"})).unwrap();
+    let long = s.execute("faces.pump", &json!({"pace": "light", "refillMs": 250})).unwrap();
+    assert_eq!(long["workers"], short["workers"]);
+    assert!(long["inFlight"].as_u64().unwrap() > short["inFlight"].as_u64().unwrap(), "{short} then {long}");
+    // Turn recognition off while the reserve is full. A new scan of the same photo ids
+    // must not lose work to late results from the old scan.
+    s.execute("faces.enable", &json!({"enabled": false})).unwrap();
+    assert!(s.faces.in_flight.is_empty() && !s.activity.any_of(&["faces"]));
+    s.execute("faces.enable", &json!({"enabled": true})).unwrap();
+    // Earlier workers can still wake their Activity, so give the restart its own.
+    s.activity = crate::activity::Activity::default();
+    let (wake, requests) = std::sync::mpsc::channel();
+    s.activity.set_wake(move || {
+        let _ = wake.send(());
+    });
+    let options = json!({"pace": "light", "refillMs": 250});
+    let restarted = s.execute("faces.pump", &options).unwrap();
+    assert_eq!(restarted["inFlight"], restarted["pendingPhotos"]);
+    requests.try_recv().expect("start");
+    requests.recv_timeout(std::time::Duration::from_secs(60)).expect("the last result wakes the host");
+    assert!(s.face_scan_drained(), "the final wake should bypass the ordinary refill interval");
+    assert_eq!(s.execute("faces.pump", &options).unwrap()["pendingPhotos"], 0);
+    assert!(!s.face_scan_drained(), "only until the results have been collected");
+    assert_eq!(s.faces.index.len(), s.catalog.photos().count(), "each face indexed once");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 #[test]
 fn the_background_pump_indexes_by_itself_once_recognition_is_on() {
     let d = temp("pump");
@@ -695,6 +887,122 @@ fn the_people_view_follows_the_clock_of_an_in_the_last_rule() {
             assert!(!s.visible_cloned().contains(&a), "{by}: as it left the grid");
         }
     }
+}
+
+#[test]
+fn naming_a_face_does_not_wait_for_the_unnamed_faces_to_be_put_in_order_again() {
+    let d = temp("unnamed-bg");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    let (a, b) = two_photos(&s);
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann")), region(0.5, None)]);
+    set_regions(&mut s, b, vec![region(0.1, None), region(0.4, None), region(0.7, None)]);
+    for (id, x, v) in [
+        (a, 0.1, vec![(0, 1.0)]),
+        (a, 0.5, vec![(1, 1.0)]),
+        (b, 0.1, vec![(0, 0.97), (2, 0.2)]),
+        (b, 0.4, vec![(1, 0.98), (2, 0.2)]),
+        (b, 0.7, vec![(0, 0.95), (3, 0.3)]),
+    ] {
+        s.faces.index.insert(id.0, &region(x, None).rect, unit64(&v));
+    }
+    let listed = |r: &Value| -> Vec<(u64, u64, Option<String>)> {
+        let faces = r["faces"].as_array().unwrap().iter();
+        faces.map(|f| (f["photo"].as_u64().unwrap(), f["index"].as_u64().unwrap(), f["suggestion"]["name"].as_str().map(str::to_string))).collect()
+    };
+    let before = s.execute("faces.unnamed", &json!({})).unwrap();
+    assert_eq!(before["ordering"], false, "a caller that does not say otherwise gets the finished order");
+    assert!(listed(&before).contains(&(b.0, 0, Some("Ann".into()))), "{before}");
+
+    // from here on no run can finish
+    let hold = s.faces.arrange.hold.clone();
+    let held = hold.lock().unwrap();
+    s.execute("faces.nameFaces", &json!({"faces": [{"photo": a.0, "index": 1}], "name": "Bob"})).unwrap();
+    let meanwhile = s.execute("faces.unnamed", &json!({"wait": false})).unwrap();
+    assert_eq!((meanwhile["ordering"].clone(), meanwhile["ordered"].clone(), meanwhile["total"].clone()), (json!(true), json!(true), json!(3)));
+    let mut rest = listed(&before);
+    rest.retain(|f| (f.0, f.1) != (a.0, 1));
+    assert_eq!(listed(&meanwhile), rest, "the others stay as they were");
+    // a name nobody has any more is not offered, though the last finished order has it
+    s.execute("faces.nameFaces", &json!({"faces": [{"photo": a.0, "index": 0}], "name": "Anna"})).unwrap();
+    let renamed = s.execute("faces.unnamed", &json!({"wait": false})).unwrap();
+    assert!(listed(&renamed).iter().all(|f| f.2.is_none()), "{renamed}");
+
+    drop(held);
+    let after = s.execute("faces.unnamed", &json!({})).unwrap();
+    assert_eq!(after["ordering"], false);
+    assert!(listed(&after).contains(&(b.0, 0, Some("Anna".into()))) && listed(&after).contains(&(b.0, 1, Some("Bob".into()))), "{after}");
+    // asked again with nothing changed, no run is started
+    let done = s.faces.arrange.ended;
+    assert_eq!(s.execute("faces.unnamed", &json!({"wait": false})).unwrap(), after);
+    assert!(s.faces.arrange.ended == done && !s.faces.arrange.is_running());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn the_pump_goes_on_saying_how_the_order_of_the_unnamed_faces_is_doing_while_the_scan_is_off() {
+    let d = temp("unnamed-off");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    let (a, b) = two_photos(&s);
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann"))]);
+    set_regions(&mut s, b, vec![region(0.1, None)]);
+    s.faces.index.insert(a.0, &region(0.1, None).rect, unit64(&[(0, 1.0)]));
+    s.faces.index.insert(b.0, &region(0.1, None).rect, unit64(&[(0, 0.97), (2, 0.2)]));
+    // an order is started and cannot finish yet
+    let hold = s.faces.arrange.hold.clone();
+    let held = hold.lock().unwrap();
+    assert_eq!(s.execute("faces.unnamed", &json!({"wait": false})).unwrap()["ordering"], true);
+    let before = s.faces.arrange.ended;
+    s.execute("faces.enable", &json!({"enabled": false})).unwrap();
+    let off = s.execute("faces.pump", &json!({})).unwrap();
+    assert_eq!((off["active"].clone(), off["ordering"].clone(), off["ordersDone"].clone()), (json!(false), json!(true), json!(before)), "{off}");
+    drop(held);
+    // it finishes with the scan still off, and the pump says so: whoever waits for the order hears of it
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let v = s.execute("faces.pump", &json!({})).unwrap();
+        if v["ordersDone"].as_u64() > Some(before) {
+            assert_eq!((v["active"].clone(), v["ordering"].clone()), (json!(false), json!(false)), "{v}");
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "the order never finished: {v}");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn an_order_kept_after_a_failed_run_does_not_offer_a_name_nobody_has_any_more() {
+    let d = temp("unnamed-failed");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    let (a, b) = two_photos(&s);
+    // (a pet with the person's name is not that person: it does not keep the name on offer)
+    let mut pet = region(0.6, Some("Ann"));
+    pet.kind = RegionKind::Pet;
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann")), pet]);
+    set_regions(&mut s, b, vec![region(0.1, None)]);
+    s.faces.index.insert(a.0, &region(0.1, None).rect, unit64(&[(0, 1.0)]));
+    s.faces.index.insert(b.0, &region(0.1, None).rect, unit64(&[(0, 0.97), (2, 0.2)]));
+    let offered = |r: &Value| r["faces"][0]["suggestion"]["name"].as_str().map(str::to_string);
+    let before = s.execute("faces.unnamed", &json!({})).unwrap();
+    assert_eq!(offered(&before).as_deref(), Some("Ann"), "{before}");
+
+    s.faces.arrange.fail_next = true;
+    s.execute("faces.nameFaces", &json!({"faces": [{"photo": a.0, "index": 0}], "name": "Anna"})).unwrap();
+    let failed = s.execute("faces.unnamed", &json!({})).unwrap();
+    assert_eq!((failed["total"].clone(), failed["ordering"].clone()), (json!(1), json!(false)), "the face is listed and nothing is on its way");
+    assert_eq!(offered(&failed), None, "{failed}");
+    // nothing is tried again until something changes
+    let done = s.faces.arrange.ended;
+    assert_eq!(s.execute("faces.unnamed", &json!({"wait": false})).unwrap(), failed);
+    assert!(s.faces.arrange.ended == done && !s.faces.arrange.is_running());
+    // the next change starts a run, and its order has the new name
+    set_regions(&mut s, a, vec![region(0.1, Some("Anna")), region(0.8, None)]);
+    let after = s.execute("faces.unnamed", &json!({})).unwrap();
+    assert!(after["faces"].as_array().unwrap().iter().any(|f| f["suggestion"]["name"] == "Anna"), "{after}");
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]

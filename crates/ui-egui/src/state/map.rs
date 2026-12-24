@@ -20,6 +20,9 @@ pub struct MapUi {
     pub tracklog_visible: bool,
     pub legend_open: bool,
     pub navigator_open: bool,
+    /// The navigator panel's width (dragging its edge, `map.navigatorWidth`; saved), within
+    /// [`crate::panels::map::NAVIGATOR_WIDTH`].
+    pub navigator_width: f32,
     /// The photo pins are shown (H in the Map view, `map.showPins`); hidden pins can't be clicked,
     /// hovered or dragged, and saved locations and track logs stay.
     pub show_pins: bool,
@@ -103,6 +106,10 @@ pub struct MapUi {
     /// The hover card shown over a pin (kept while the pointer is on it). Not saved.
     #[serde(skip)]
     pub hover_card: Option<crate::panels::map::HoverCard>,
+    /// The keyboard-focused group's photos and the one its card shows, kept while another pin's
+    /// card is shown, so Shift+arrows go on from it. Not saved.
+    #[serde(skip)]
+    pub focus_card: Option<(Vec<u64>, usize)>,
     /// What the list last did to a row that may not be on screen afterwards (a move into a closed
     /// folder), shown and announced until the next thing it does. Not saved.
     #[serde(skip)]
@@ -143,6 +150,7 @@ impl MapUi {
             tracklog_visible: _,
             legend_open: _,
             navigator_open: _,
+            navigator_width: _,
             show_pins: _,
             recent_tracks: _,
             radius_unit: _,
@@ -172,6 +180,7 @@ impl MapUi {
             editing_radius,
             radius_typed,
             hover_card,
+            focus_card,
             said,
             private_shown,
             private_view_shown,
@@ -202,6 +211,7 @@ impl MapUi {
             editing_radius,
             radius_typed,
             hover_card,
+            focus_card,
             said,
             private_shown,
             private_view_shown,
@@ -229,6 +239,7 @@ impl MapUi {
         self.editing_radius = None;
         self.radius_typed = false;
         self.hover_card = None;
+        self.focus_card = None;
         self.said = None;
         self.private_shown.clear();
         self.private_view_shown.clear();
@@ -251,6 +262,7 @@ impl Default for MapUi {
             tracklog_visible: true,
             legend_open: true,
             navigator_open: true,
+            navigator_width: crate::panels::map::NAVIGATOR_WIDTH.default,
             show_pins: true,
             recent_tracks: Vec::new(),
             radius_unit: "km".into(),
@@ -280,6 +292,7 @@ impl Default for MapUi {
             editing_radius: None,
             radius_typed: false,
             hover_card: None,
+            focus_card: None,
             said: None,
             private_shown: Vec::new(),
             private_view_shown: Vec::new(),

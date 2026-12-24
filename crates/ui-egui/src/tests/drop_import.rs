@@ -1201,6 +1201,141 @@ fn auto_import_notes_a_watched_folder_it_cannot_read() {
     assert!(h.step_until(T, |h| photos(h) == 1), "and the photo arrives");
 }
 
+#[test]
+fn import_example_keeps_the_missing_capture_date_after_another_scan() {
+    let dir = Scratch::new("example-date");
+    let mut h = app(&dir);
+    let candidates = lightcraft_engine::import::scan(&mut h.app.session, &[dir.path("trip/a.png")]);
+    let mut opts = crate::import::ImportDialog::new(candidates);
+    opts.copy = true;
+    opts.destination = dir.path("Output");
+    opts.organize = "yearMonth".into();
+    opts.missing_date = lightcraft_engine::import::MissingDate::Unknown;
+    let example = crate::import::example_destination(&h.app, &opts).unwrap();
+    assert!(example.contains("Unknown Date"), "{example}");
+    h.app.run("library.importPreview", json!({"paths":[dir.path("trip/b.png")]})).unwrap();
+    assert_eq!(crate::import::example_destination(&h.app, &opts), Some(example));
+}
+
+#[test]
+fn import_example_for_a_trashed_undated_file_matches_the_fresh_copy() {
+    let dir = Scratch::new("example-trash");
+    let mut h = app(&dir);
+    let file = dir.path("trip/a.png");
+    let added = h.app.run("library.import", json!({"paths":[file]})).unwrap();
+    h.app.run("photo.delete", json!({"ids":added["imported"]})).unwrap();
+    let candidates = lightcraft_engine::import::scan(&mut h.app.session, std::slice::from_ref(&file));
+    let mut opts = crate::import::ImportDialog::new(candidates);
+    opts.set_trashed(vec![true]);
+    opts.set_on_deleted("fresh");
+    opts.copy = true;
+    opts.destination = dir.path("Output");
+    opts.organize = "yearMonth".into();
+    opts.missing_date = lightcraft_engine::import::MissingDate::Unknown;
+    let example = crate::import::example_destination(&h.app, &opts).unwrap();
+    h.app.run("library.importPreview", json!({"paths":[dir.path("trip/b.png")]})).unwrap();
+    let report = h
+        .app
+        .run(
+            "library.import",
+            json!({
+                "paths":[file], "destination":opts.destination, "mode":"copy", "organize":opts.organize,
+                "missingDate":"unknown", "onDeleted":opts.on_deleted
+            }),
+        )
+        .unwrap();
+    assert!(std::path::Path::new(&example).is_file(), "{example} was promised but not created: {report}");
+}
+
+#[test]
+fn auto_import_shows_a_placement_failure_and_retries_after_repair() {
+    let dir = Scratch::new("auto-layout-task");
+    let mut h = app(&dir);
+    let lib = dir.0.join("Library");
+    h.app.session.open_library(&lib, false).unwrap();
+    let blocked = lib.join("Originals/Unknown Date");
+    std::fs::create_dir_all(lib.join("Originals")).unwrap();
+    std::fs::write(&blocked, "not a folder").unwrap();
+    h.app.session.import_defaults.auto_copy = true;
+    h.app.session.import_defaults.auto_missing_date = lightcraft_engine::import::MissingDate::Unknown;
+    second_auto_import_listing(&mut h, &dir);
+    apply_auto_import_listing(&mut h);
+    assert!(h.step_until(T, |h| h.app.import.is_none()));
+    let toast = h.app.ui.toast.as_ref().map(|t| t.0.as_str()).unwrap_or_default();
+    assert!(toast.contains("Auto Import") && toast.contains("failed"), "{toast}");
+    assert_eq!(photos(&h), 0);
+    std::fs::remove_file(&blocked).unwrap();
+    assert!(h.step_until(SETTLE, |h| photos(h) == 1));
+    assert!(blocked.join("w.png").is_file());
+    h.app.session.import_defaults.auto_folder = None;
+    h.app.session.close_library().unwrap();
+}
+
+#[test]
+fn auto_import_delays_and_failure_notices_do_not_follow_a_library_switch() {
+    let dir = Scratch::new("auto-layout-switch");
+    let mut h = app(&dir);
+    let blocked = |h: &mut Headless, name: &str| {
+        let lib = dir.0.join(name);
+        h.app.session.open_library(&lib, false).unwrap();
+        std::fs::create_dir_all(lib.join("Originals")).unwrap();
+        std::fs::write(lib.join("Originals/Unknown Date"), "not a folder").unwrap();
+        h.app.session.import_defaults.auto_copy = true;
+        h.app.session.import_defaults.auto_missing_date = lightcraft_engine::import::MissingDate::Unknown;
+        second_auto_import_listing(h, &dir);
+        apply_auto_import_listing(h);
+        assert!(h.app.import.is_some(), "a new library gets its own attempt");
+        assert!(h.step_until(T, |h| h.app.import.is_none()));
+        let warning = h.app.ui.toast.take().expect("a new library gets its own warning").0;
+        assert!(warning.contains("Auto Import") && warning.contains("Unknown Date"), "{warning}");
+    };
+    blocked(&mut h, "First");
+    assert!(h.step_until(T, |h| h.app.tasks.is_running("Auto Import")));
+    apply_auto_import_listing(&mut h);
+    assert!(h.step_until(T, |h| h.app.import.is_none()));
+    assert!(h.app.ui.toast.is_none());
+    h.app.session.import_defaults.auto_folder = None;
+    h.app.session.close_library().unwrap();
+    blocked(&mut h, "Second");
+    h.app.session.import_defaults.auto_folder = None;
+    h.app.session.close_library().unwrap();
+}
+
+#[test]
+fn auto_import_backs_off_one_persistent_failure_without_delaying_new_arrivals() {
+    let dir = Scratch::new("auto-layout-backoff");
+    let mut h = app(&dir);
+    let lib = dir.0.join("Library");
+    h.app.session.open_library(&lib, false).unwrap();
+    let blocked = lib.join("Originals/Unknown Date");
+    std::fs::create_dir_all(lib.join("Originals")).unwrap();
+    std::fs::write(&blocked, "not a folder").unwrap();
+    h.app.session.import_defaults.auto_copy = true;
+    h.app.session.import_defaults.auto_missing_date = lightcraft_engine::import::MissingDate::Unknown;
+    second_auto_import_listing(&mut h, &dir);
+    apply_auto_import_listing(&mut h);
+    assert!(h.step_until(T, |h| h.app.import.is_none()));
+    assert!(h.app.ui.toast.take().is_some());
+    let next = |h: &mut Headless| {
+        assert!(h.step_until(T, |h| h.app.tasks.is_running("Auto Import")));
+        apply_auto_import_listing(h);
+    };
+    next(&mut h);
+    assert!(h.app.import.is_some(), "first retry");
+    assert!(h.step_until(T, |h| h.app.import.is_none()));
+    assert!(h.app.ui.toast.is_none(), "no repeated alert for the same failure");
+    std::fs::remove_file(&blocked).unwrap();
+    write_png(&dir.path("watch/new.png"), 6);
+    next(&mut h);
+    assert!(h.app.import.is_none(), "the repeatedly failing arrival waits");
+    next(&mut h);
+    assert!(h.step_until(T, |h| h.app.import.is_none()));
+    assert!(blocked.join("new.png").is_file());
+    assert!(!blocked.join("w.png").exists());
+    h.app.session.import_defaults.auto_folder = None;
+    h.app.session.close_library().unwrap();
+}
+
 /// Auto Import's second listing of `watch/w.png` on its worker thread (the first notes the file's size; the
 /// second, size unchanged, imports it).
 fn second_auto_import_listing(h: &mut Headless, dir: &Scratch) {
@@ -1249,6 +1384,7 @@ fn auto_import_waits_for_a_browse_that_starts_during_its_listing() {
         probes: Default::default(),
         truncated: false,
         unreadable: 0,
+        inaccessible: 0,
         unsupported: 0,
         listed: Default::default(),
     }))

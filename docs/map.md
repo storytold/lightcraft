@@ -27,7 +27,7 @@ valid GPS position as pins. A position that is out of range or not a number coun
   same without a pointer. A screen reader hears the card's photo count when it opens and when it steps.
 - **Moving around.** Drag the map to pan, scroll to zoom around the pointer, double-click the empty map to
   zoom in. Alt-drag (Option-drag) draws a box: let go, and the map zooms to show it. The bottom toolbar has the Map Style list, Tracklog, Fit to Photos, − / the zoom slider / +, Hide Pins
-  and Lock Markers. Its first button lists them with check boxes: untick one to hide it (saved in `ui.json`;
+  and Lock Markers. The chevron next to its first button (which folds the navigator panel) lists them with check boxes: untick one to hide it (saved in `ui.json`;
   `map.toolbar {item, on?}`); its command and keys still work. The first time the map is shown in a session it fits the photos with a position; after that it
   stays where you left it.
 - **Photos without a position.** "N photos without GPS" at the bottom left counts the photos of the list
@@ -330,13 +330,14 @@ and the ArcGIS API key. The map's offline note ("Map tiles are off (Settings ›
 | Command | Params | Result |
 |---|---|---|
 | `map.showPins` | `{on?}` | Hide Pins off / on (toggles without `on`) → `{on}` (app only) |
-| `map.showLocations` | `{on?}` | The saved locations list (navigator panel) → `{on}` (app only) |
+| `map.showLocations` | `{on?}` | The saved locations list (navigator panel; the toolbar's first button folds it) → `{on}` (app only) |
+| `map.navigatorWidth` | `{width}` | The navigator panel's width (dragging its edge, or Left / Right with the edge focused), kept within 180–420 points and saved in `ui.json`; the map keeps at least 240 → `{width}` (app only) |
 | `map.toolbar` | `{item, on?}`: `style`, `tracklog`, `fit`, `zoom`, `pins` or `lock` | Shows or hides that toolbar item (toggles without `on`) → `{item, on, hidden}` (app only) |
 | `map.hoverCard` | `{photo?, step?, close?}`: opens the hover card on the pin holding `photo` (it stays open without the pointer until closed or another pin is hovered), steps through the open card's photos (`step` wraps), or closes it → the map state (`hoverCard`, `hoverPhoto`) (app only) |
 | `map.showAlbums` | `{on?}` | The navigator panel's Albums section, under the saved locations (toggles without `on`; saved in `ui.json`) → `{on}` (app only) |
 | `map.settings` | — | Opens Settings ▸ Map (app only) |
 
-`map.state` also reports `showPins` and `showLocations`. Widgets: `map:hidePins`, `settings:mapSource:<id>`,
+`map.state` also reports `showPins`, `showLocations` and `navigatorWidth`. Long location and folder names are cut short with … in the panel and shown in full on hover. Widgets: `map:hidePins`, `map:navigator:toggle`, `map:navigator:resize`, `settings:mapSource:<id>`,
 `settings:mapSource:custom`, `field:mapTemplate`, `field:mapAttribution`, `field:mapMaxZoom`, `button:mapCustomApply`,
 `settings:mapError`, `settings:mapCacheSize`, `button:mapClearCache`, `link:mapDocs`.
 

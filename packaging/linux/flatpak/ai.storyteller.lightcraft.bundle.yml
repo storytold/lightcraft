@@ -43,7 +43,7 @@ finish-args:
   # publishes the window there over AT-SPI. Without it the sandbox hides the bus and the app is
   # invisible to Orca and other assistive technology.
   - --talk-name=org.a11y.Bus
-  # The library lives in ~/Pictures/LightCraft Library by default, and imports usually come from
+  # The library lives in LightCraft Library in the Pictures folder (XDG_PICTURES_DIR) by default, and imports usually come from
   # Pictures. Open/Save dialogs go through the file-chooser portal (rfd's xdg-portal backend) and
   # drag-and-drop through the document portal, so picked folders elsewhere work without broad
   # filesystem access.

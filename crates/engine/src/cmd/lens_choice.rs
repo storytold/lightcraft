@@ -4,7 +4,7 @@
 //! to the file's own correction. The photo's Lens field takes the profile's name, so the Optics panel, the Lens column
 //! and the Lens filter say which lens it is. One undo step.
 
-use lightcraft_catalog::{Op, PhotoId};
+use lightcraft_catalog::{Op, PhotoId, Source};
 use lightcraft_develop::LensSource;
 use serde_json::{Value, json};
 
@@ -61,7 +61,7 @@ pub(crate) fn ops_for(
     let lens = crate::lens_profiles::chosen(db, name, &shot)?;
     let mut ops = Vec::new();
     // the photo and its virtual copies share the file and the lens (a copy relinked to a file of its own doesn't)
-    for f in std::iter::once(&**ph).chain(s.catalog.photos().filter(|c| c.copy_of == Some(id) && c.source == ph.source).map(|c| &**c)) {
+    for f in std::iter::once(&**ph).chain(s.catalog.photos().filter(|c| c.copy_of == Some(id) && c.source == ph.source && !c.deleted).map(|c| &**c)) {
         ops.push(Op::SetEmbeddedLens { id: f.id, lens: Some(Box::new(lens)) });
         if f.meta.lens != name {
             let mut meta = f.meta.clone();
@@ -103,10 +103,15 @@ pub(crate) fn choose_from(s: &mut Session, db: &lightcraft_lensdb::LensDb, name:
     s.end_interaction()?;
     // a virtual copy is chosen for through its original, which shares its file: the original and all its copies get
     // the profile, each once (a copy relinked to a file of its own stands alone); a photo that can't have it is
-    // reported by the id the call named
+    // reported by the id the call named. A deleted copy gets nothing and stands for nobody.
+    let mut skipped = Vec::new();
     let mut originals: Vec<(PhotoId, PhotoId)> = Vec::new();
     for &id in targets {
         let Some(ph) = s.catalog.photo(id) else { continue };
+        if ph.deleted && ph.copy_of.is_some() {
+            skipped.push(json!({"id": id.0, "why": "it is in Recently Deleted"}));
+            continue;
+        }
         let original = match ph.copy_of.and_then(|o| s.catalog.photo(o)) {
             Some(o) if o.source == ph.source => o.id,
             _ => id,
@@ -117,9 +122,12 @@ pub(crate) fn choose_from(s: &mut Session, db: &lightcraft_lensdb::LensDb, name:
     }
     let mut ops = Vec::new();
     let mut chosen = Vec::new();
-    let mut skipped = Vec::new();
     for (id, named) in originals {
-        let path = match s.catalog.photo(id).map(|p| p.library_file()) {
+        // a Local photo (browsed, not in the library) is edited in place too, so its file counts; a deleted one doesn't
+        let path = match s.catalog.photo(id).map(|p| match &p.source {
+            Source::File { path } if !p.deleted => Some(path),
+            _ => None,
+        }) {
             Some(Some(path)) => path.to_string(),
             Some(None) => {
                 skipped.push(json!({"id": named.0, "why": "its file isn't available"}));

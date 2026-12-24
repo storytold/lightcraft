@@ -170,7 +170,7 @@ fn load_bytes_now(
         let ((xy, t, camera_look), mattes) = rayon::join(
             || {
                 with_dng_lens_ops(&mut raw, dng_lens_ops.as_ref(), fitted.as_ref(), list3, |raw, embedded| {
-                    crate::camera_preview::starting_colour(raw, &bytes, lens_geometry.as_ref(), embedded)
+                    crate::camera_preview::starting_colour_for_photo(raw, &bytes, lens_geometry.as_ref(), embedded, with.infrared && dcp.is_none())
                 })
             },
             || dng_mattes(&bytes, &info),
@@ -292,6 +292,8 @@ fn load_bytes_now(
                 // (the catalog knows the original's size: `media::source_info`)
                 native_long: None,
                 native_size: None,
+                // (the render job's snapshot: `MediaCache::with_profiles`)
+                profiles: Default::default(),
             },
             used_reduced,
         ));

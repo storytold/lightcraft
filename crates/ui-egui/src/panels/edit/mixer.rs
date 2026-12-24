@@ -1,3 +1,4 @@
+use craft::theme::TypeRole;
 use craft::ui::choice::{Checkbox, Swatch};
 use craft::ui::contract::{Bind, Props as _, Show as _};
 
@@ -148,7 +149,7 @@ pub(super) fn mixer(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSetti
     }
     let t = Tokens::get(ui.ctx());
     egui::Frame::NONE.inner_margin(crate::widgets::panel_margin(gap.row, 0.0)).show(ui, |ui| {
-        ui.label(egui::RichText::new(crate::i18n::tr("Adjust")).color(t.text_dim).size(11.5));
+        ui.label(egui::RichText::new(crate::i18n::tr("Adjust")).font(Tokens::role(ui, TypeRole::Label)).color(t.text_dim));
     });
     if let Some(k) = pick(ui, "mixerAdjust", &MIXER_ADJUST, &app.ui.mixer_adjust) {
         app.ui.mixer_adjust = k;
@@ -207,7 +208,7 @@ pub(super) fn mixer(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSetti
                     set_tat(app, ui.ctx(), &tool, active);
                 }
                 if all {
-                    let r = ui.label(egui::RichText::new(crate::i18n::tr(label)).color(t.text).strong().size(12.0));
+                    let r = ui.label(egui::RichText::new(crate::i18n::tr(label)).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.text));
                     register(ui, format!("mixerHeading:{key}"), r.rect);
                 }
             });
@@ -229,7 +230,7 @@ pub(super) fn mixer(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSetti
 /// A word tab (Hue, Saturation…): bright and underlined when it is the one shown.
 fn group_tab(ui: &mut egui::Ui, id: &str, label: &str, active: bool) -> crate::widgets::HitAreaOutput {
     let t = Tokens::get(ui.ctx());
-    let font = t.semibold(11.5);
+    let font = Tokens::role(ui, TypeRole::Label);
     let galley = ui.painter().layout_no_wrap(label.to_string(), font.clone(), t.text);
     let (_, r) = ui.allocate_space(vec2(galley.size().x, 20.0));
     let resp = crate::widgets::HitArea::new(label.to_owned(), ui.scope_id().with(("mixer-group", id)))
@@ -413,7 +414,11 @@ pub(super) fn point_color(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &Develo
     });
     if n == 0 {
         egui::Frame::NONE.inner_margin(crate::widgets::panel_row(ui)).show(ui, |ui| {
-            ui.label(egui::RichText::new(crate::i18n::tr("Pick a colour on the photo with the eyedropper.")).size(12.0).color(t.text_dim));
+            ui.label(
+                egui::RichText::new(crate::i18n::tr("Pick a colour on the photo with the eyedropper."))
+                    .font(Tokens::role(ui, TypeRole::Label))
+                    .color(t.text_dim),
+            );
         });
         return;
     }

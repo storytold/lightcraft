@@ -144,9 +144,9 @@ fn a_pet_eye_catchlight_turns_on_screen_through_a_flip() {
     d.red_eye = vec![RedEye { center: Point::new(0.2, 0.3), pet: true, catchlight: Some(c), ..Default::default() }];
     s.set_develop(id, d, "Pet eye").unwrap();
     s.execute("photo.rotateRight", &json!({})).unwrap();
-    // mirrored on screen, the photo turns the other way there: up-left becomes down-left
+    // clockwise on screen, mirrored or not: up-left becomes up-right
     let got = active_dev(&s).red_eye[0].catchlight.unwrap();
-    assert!((got.x - c.x).abs() < 1e-9 && (got.y + c.y).abs() < 1e-9, "{got:?}");
+    assert!((got.x + c.x).abs() < 1e-9 && (got.y - c.y).abs() < 1e-9, "{got:?}");
 }
 
 #[test]

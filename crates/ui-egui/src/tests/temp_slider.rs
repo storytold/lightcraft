@@ -12,12 +12,13 @@ use crate::{LightcraftApp, Services};
 const T: Duration = Duration::from_secs(20);
 const SETTLE: Duration = Duration::from_secs(120);
 
+/// (The window is tall enough that the Temp slider is not scrolled out of view under the Auto Fix row.)
 /// The demo library in Detail with the Edit panel's Light and Color sections open, on a raw photo (Kelvin
 /// white balance) when `raw`, else on a demo JPEG (relative white balance).
 fn edit_panel(raw: bool) -> Headless {
     use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
     let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
-    let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
+    let mut h = Headless::new(app, [1400.0, 1000.0], 1.0);
     let id = if raw {
         // a DNG raw photo (its file need not exist: the sliders only read its settings)
         let id = PhotoId(h.app.session.catalog.photos().map(|p| p.id.0).max().unwrap_or(0) + 1);

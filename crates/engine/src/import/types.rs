@@ -45,6 +45,8 @@ impl OnDeleted {
 /// What an import does besides adding the photos.
 #[derive(Clone, Debug, Default)]
 pub struct ImportOptions {
+    /// Present only on a Copy handed out by a watched-folder scan.
+    pub watch: Option<super::WatchBatch>,
     /// A file that is in Recently Deleted: restore (default), skip, or import afresh.
     pub on_deleted: OnDeleted,
     pub mode: ImportMode,
@@ -59,6 +61,10 @@ pub struct ImportOptions {
     pub destination: Option<String>,
     /// Copy: the folders inside the destination.
     pub organize: Organize,
+    /// Where to file a copy with no capture date in the file or its sidecar.
+    pub missing_date: MissingDate,
+    /// Text supplied for this import's `{event}` tag in the folder and file-name templates.
+    pub event: String,
     /// Copy: a file-name template for the copies ([`crate::rename::expand`] tokens: `{name}`,
     /// `{seq:N}`, `{date:%Y%m%d}`, `{camera}`…), numbered from `rename_start`.
     pub rename: Option<String>,
@@ -88,8 +94,19 @@ pub struct ImportOptions {
     pub recipe: Vec<(String, f64)>,
 }
 
-/// How copies are filed in the destination. The date is the capture time, else the time of the
-/// import.
+/// A separate folder can keep undated files out of the dated folders, without changing
+/// their catalog dates or how they are renamed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MissingDate {
+    /// Use the modification date, then the import date (the original behaviour).
+    #[default]
+    File,
+    Unknown,
+    Zero,
+}
+
+/// How copies are filed in the destination.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Organize {
     /// `YYYY/YYYY-MM-DD/` by capture date.
@@ -97,6 +114,8 @@ pub enum Organize {
     ByDay,
     /// `YYYY/YYYY-MM/`.
     ByMonth,
+    /// A single `YYYY-MM/` folder, without a separate parent for the year.
+    YearMonth,
     /// All in the destination itself.
     Flat,
     /// A folder template, e.g. `{date:%Y}/{date:%Y%m%d}` → `2026/20260114/`: the template's own
@@ -106,11 +125,12 @@ pub enum Organize {
 }
 
 impl Organize {
-    /// `date` | `month` | `flat`, or a folder template (anything with a `{`, `/` or `\`).
+    /// `date` | `month` | `yearMonth` | `flat`, or a folder template (anything with a `{`, `/` or `\`).
     pub fn parse(s: &str) -> Option<Organize> {
         match s {
             "date" | "day" | "byDay" => Some(Organize::ByDay),
             "month" | "byMonth" => Some(Organize::ByMonth),
+            "yearMonth" => Some(Organize::YearMonth),
             "flat" | "none" | "intoOneFolder" => Some(Organize::Flat),
             t if t.contains(['{', '/', '\\']) => Some(Organize::Template(t.trim().to_string())),
             _ => None,
@@ -119,14 +139,33 @@ impl Organize {
 
     /// The folders (inside the destination) a copy of `p` goes to.
     pub fn folders(&self, p: &Photo) -> Vec<String> {
+        self.folders_with_event(p, "")
+    }
+
+    /// The folders for this import, with its event name available to a custom template.
+    pub fn folders_with_event(&self, p: &Photo, event: &str) -> Vec<String> {
+        self.import_folders(p, event, true, MissingDate::File)
+    }
+
+    /// Resolve a review example and a real transfer identically. Capture metadata is
+    /// distinct from the file date that may already have filled in `p.captured`.
+    pub fn import_folders(&self, p: &Photo, event: &str, has_capture: bool, missing: MissingDate) -> Vec<String> {
+        if !has_capture && *self != Organize::Flat {
+            match missing {
+                MissingDate::File => {}
+                MissingDate::Unknown => return vec!["Unknown Date".into()],
+                MissingDate::Zero => return vec!["0000-00".into()],
+            }
+        }
         let date = p.date();
         let day = date.get(..10).filter(|d| d.len() == 10).unwrap_or("undated");
         let year = day.get(..4).unwrap_or("undated");
         match self {
             Organize::ByDay => vec![year.into(), day.into()],
             Organize::ByMonth => vec![year.into(), day.get(..7).unwrap_or("undated").into()],
+            Organize::YearMonth => vec![day.get(..7).unwrap_or("undated").into()],
             Organize::Flat => Vec::new(),
-            Organize::Template(t) => crate::rename::expand_folder(t, p, 1),
+            Organize::Template(t) => super::naming::folders(t, p, event),
         }
     }
 }
@@ -143,6 +182,10 @@ pub struct ImportCandidate {
     pub height: u32,
     pub file_size: u64,
     pub captured: Option<String>,
+    /// The displayed date came from the file's modification time. A review
+    /// must keep this distinction even when a later scan replaces its probes.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub date_from_file: bool,
     /// `"path"` (already in the library), `"content"` (same bytes in the library or earlier in this
     /// list): skipped by the import.
     pub duplicate: Option<String>,
@@ -159,6 +202,12 @@ pub struct ImportCandidate {
     /// and this file is what they bring in instead.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub browsed_twin: Option<String>,
+    /// Why restoring the deleted photo that has this file's path would fail: the file at a deleted DNG photo's
+    /// path is not the recorded one, and a Restore import refuses it. Such a file is not a `duplicate` (it is not
+    /// restorable by path). Importing it as new is not affected, so it is not an `error` either: the review applies
+    /// this only when the choice for deleted photos is Restore.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restore_refused: Option<String>,
     /// Not readable.
     pub error: Option<String>,
     /// A raw variant that can't be decoded yet (why): it imports as preview only.
@@ -201,15 +250,20 @@ pub struct FileFacts {
     pub sidecar: Option<crate::sidecar::SidecarData>,
     /// An Apple ProRAW carrying its local tone map ([`crate::media::ProbeInfo::proraw_local_tone`]).
     pub proraw_local_tone: bool,
+    /// The detail the raw's camera recorded in it ([`crate::media::ProbeInfo::camera_detail`]).
+    pub camera_detail: Option<lightcraft_develop::CameraDetail>,
 }
 
-/// Files an import's folder walk left out ([`super::Expansion::unreadable`], [`super::Expansion::unsupported`]).
+/// What an import's folder walk left out (see [`super::Expansion`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Skipped {
     /// Folders whose contents couldn't be listed.
     pub unreadable: usize,
     /// Files in the folders walked that are not a supported photo type (XMP sidecars not counted).
     pub unsupported: usize,
+    /// Links dropped after a target metadata error other than `NotFound`.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub inaccessible: usize,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -244,6 +298,30 @@ pub struct ImportReport {
     /// Per-photo diagnostics from foreign XMP develop settings that could not be fully carried over.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<ImportWarning>,
+    /// Imported photos whose settings convert a negative and that have no measurement of the scan, and why (Convert
+    /// Negative then uses the film preset's levels).
+    #[serde(rename = "notMeasured", skip_serializing_if = "Vec::is_empty")]
+    pub not_measured: Vec<NotMeasured>,
+    /// Photos that kept their own profile because the import's preset (or default preset, or sidecar) names one made
+    /// for another camera, as commands report `keptOwnProfile`.
+    #[serde(rename = "keptOwnProfile", skip_serializing_if = "is_zero")]
+    pub kept_own_profile: usize,
+    /// Which photos those are (ids; [`Self::kept_own_profile`] counts them): a catalogue import goes on from what its
+    /// file step gave each new photo, so a photo that kept its own profile there and isn't given another by the
+    /// catalogue is still reported.
+    #[serde(skip)]
+    pub kept_own_profile_photos: std::collections::BTreeSet<u64>,
+}
+
+/// A photo imported with Convert Negative on and no measurement.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct NotMeasured {
+    pub id: u64,
+    pub reason: String,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// A structured diagnostic from foreign XMP develop settings.
@@ -256,6 +334,9 @@ pub enum ImportWarningCode {
     UprightGeometry,
     /// One or more other XMP develop fields have no LightCraft mapping.
     UnmappedXmp,
+    /// Non-rendering XMP bookkeeping (a digest of state LightCraft does not reuse) was skipped:
+    /// unlike an adjustment it cannot make the photo differ from Lightroom (#3050).
+    SkippedXmpMetadata,
 }
 
 /// The saved Lightroom Upright mode associated with a foreign geometry transform.

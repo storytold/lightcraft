@@ -24,7 +24,7 @@
 //! user-editable field is still empty / default: no rating, flag or label; develop settings equal
 //! to the import defaults (Remove Hot Pixels on or off, #4255) with no history, versions or edit
 //! time; no title, caption, alt text, description, keywords, creator, copyright, rights, location
-//! or GPS; no culling scores. When in doubt a record is kept.
+//! or GPS; no culling scores; no lens profile chosen by hand. When in doubt a record is kept.
 //!
 //! Browsing the folder again catalogues its files afresh (new records, new fingerprints).
 
@@ -134,12 +134,16 @@ impl Photo {
             && self.versions.is_empty()
             && develop_as_imported()
             && self.analysis.is_none()
+            && self.embedded_lens.as_ref().is_none_or(|l| l.source != lightcraft_develop::LensSource::Chosen)
             && m.title.is_empty()
             && m.caption.is_empty()
             && m.alt_text.is_empty()
             && m.extended_description.is_empty()
             && m.keywords.is_empty()
             && m.creator.is_empty()
+            && m.film_stock.is_empty()
+            && m.film_camera.is_empty()
+            && m.film_lens.is_empty()
             && m.copyright.is_empty()
             && m.copyright_status.is_unknown()
             && m.usage_terms.is_empty()
@@ -350,14 +354,18 @@ impl Op {
             | Op::Relink { id, .. }
             | Op::SetContent { id, .. }
             | Op::SetEmbeddedLens { id, .. }
+            | Op::SetDngOrigin { id, .. }
             | Op::SetLensChecked { id, .. }
+            | Op::SetSidecarReadProfile { id, .. }
             | Op::SetAsShotWb { id, .. }
             | Op::SetSourceWb { id, .. } => out(*id),
             Op::AddAlbum { album } => {
                 album.photos.iter().for_each(|p| out(*p));
                 album.cover.into_iter().for_each(&mut *out);
             }
-            Op::SetAlbumPhotos { photos, .. } | Op::SetStack { photos, .. } => photos.iter().for_each(|p| out(*p)),
+            Op::SetAlbumPhotos { photos, .. } | Op::SetAlbumPhotoOrder { order: photos, .. } | Op::SetStack { photos, .. } => {
+                photos.iter().for_each(|p| out(*p))
+            }
             Op::SetAlbumCover { cover, .. } => cover.iter().for_each(|p| out(*p)),
             Op::AddStack { stack } => stack.photos.iter().for_each(|p| out(*p)),
             Op::Batch { ops } => ops.iter().for_each(|o| o.photo_ids(out)),
