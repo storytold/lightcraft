@@ -348,7 +348,7 @@ fn place(dir: &Path, camera: &str, files: Vec<CameraFile>, known: &Known, used: 
     let mut copies = 0;
     let mut taken = HashSet::new();
     // each shot's place in `wanted`
-    let mut shots = HashMap::new();
+    let mut shots: HashMap<_, usize> = HashMap::new();
     // the next numbered folder to try for a path, so a listing of one name isn't quadratic
     let mut next: HashMap<String, u32> = HashMap::new();
     for f in files {
