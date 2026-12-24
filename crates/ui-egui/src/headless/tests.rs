@@ -2179,7 +2179,7 @@ fn return_confirms_the_one_field_dialogs() {
     };
     confirm(&mut h, Dialog::NewAlbum { name: String::new(), folder: false, parent: None, include_selected: true, ids: None }, "Weddings");
     assert!(album(&h, "Weddings").is_some(), "New Album");
-    confirm(&mut h, Dialog::RenameAlbum { id: garden, name: "Garden".into() }, "Flowers");
+    confirm(&mut h, Dialog::RenameAlbum { id: garden, name: "Garden".into(), library: None }, "Flowers");
     assert_eq!(album(&h, "Flowers"), Some(garden), "Rename Album");
     confirm(&mut h, Dialog::NewSmartAlbum { name: "Smart Album".into(), parent: None }, "Everything");
     assert!(album(&h, "Everything").is_some(), "New Smart Album");

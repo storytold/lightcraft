@@ -26,6 +26,63 @@ pub(crate) fn records_library(command: &str) -> bool {
     matches!(command, "preset.renameGroup" | "profile.renameGroup" | "profile.renameImported" | "profile.moveImported")
 }
 
+/// Whether a Rename Album or new smart album dialog was opened in a library other than the open one: albums are
+/// numbered per library, so what it names is another album there. (An edited smart album stays open and says it itself:
+/// `smart_album_conflict`.)
+pub(crate) fn asked_in_another_library(app: &LightcraftApp, dlg: &Dialog) -> bool {
+    let (Dialog::RenameAlbum { library, .. } | Dialog::SmartRules { original: None, library, .. }) = dlg else { return false };
+    library.is_some_and(|asked| asked != app.session.library_generation())
+}
+
+/// The same for a one-line prompt whose command records its library ([`records_library`]).
+pub(crate) fn prompted_in_another_library(app: &LightcraftApp, dlg: &Dialog) -> bool {
+    let Dialog::TextPrompt { command, params, .. } = dlg else { return false };
+    records_library(command) && params.get("library").is_some_and(|l| l.as_u64() != Some(app.session.library_generation()))
+}
+
+/// Confirms a one-line prompt: the command it asks for, with the typed value in `key`.
+fn confirm_text_prompt(
+    app: &mut LightcraftApp,
+    value: &str,
+    command: &str,
+    params: &serde_json::Value,
+    key: &str,
+) -> Result<serde_json::Value, String> {
+    // Rename Folder opens with the folder's own name typed: confirming it unchanged renames nothing, as it always has
+    // (the engine would refuse it as a name that "already exists"). A name with spaces at its ends is the same
+    // folder when typed back as it is, so it is compared as typed as well as trimmed.
+    let kept = command == "folder.rename"
+        && params["path"].as_str().is_some_and(|path| {
+            std::path::Path::new(path.trim_end_matches(['/', '\\']))
+                .file_name()
+                .is_some_and(|f| f.to_string_lossy() == value || f.to_string_lossy() == value.trim())
+        });
+    // Rename Group opens with the group's exact name the same way (preset groups and imported profile groups): one
+    // with spaces at its ends, confirmed unchanged, would otherwise reach the engine trimmed, as a rename to another name
+    let kept_group = (command == "preset.renameGroup" && params["name"].as_str() == Some(value))
+        || (command == "profile.renameGroup" && params["group"].as_str() == Some(value));
+    if kept || kept_group {
+        return Ok(serde_json::Value::Null);
+    }
+    let mut p = params.clone();
+    // Rename Group (and the profile prompts) record the library they were asked in: another one opened meanwhile
+    // can have a group of that name, or an imported profile with that id
+    if records_library(command)
+        && let Some(map) = p.as_object_mut()
+        && let Some(library) = map.remove("library")
+        && library.as_u64() != Some(app.session.library_generation())
+    {
+        return Err(crate::i18n::tr(if command == "profile.moveImported" {
+            "Another library was opened since you were asked: nothing was moved"
+        } else {
+            "Another library was opened since you were asked: nothing was renamed"
+        })
+        .to_string());
+    }
+    p[key] = json!(value.trim());
+    app.run(command, p)
+}
+
 /// Keep the saved conditions the editor still shows when replacing the editable rule group.
 fn edited_album_rules(
     catalog: &lightcraft_catalog::Catalog,
@@ -50,7 +107,22 @@ fn edited_album_rules(
     criteria
 }
 
+/// Does what `dlg` asks for. An album dialog asked in another library, opened meanwhile (from the menu bar, an agent),
+/// renames or saves nothing in this one.
 pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_json::Value, String> {
+    if !asked_in_another_library(app, dlg) {
+        return confirm_here(app, dlg);
+    }
+    Err(crate::i18n::tr(if matches!(dlg, Dialog::RenameAlbum { .. }) {
+        "Another library was opened since you were asked: nothing was renamed"
+    } else {
+        "Another library was opened while the dialog was up: nothing was done"
+    })
+    .to_string())
+}
+
+/// [`confirm_dialog`] in the library `dlg` was opened in.
+fn confirm_here(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_json::Value, String> {
     match dlg {
         Dialog::LightroomResult { first, .. } => {
             if let Some(first) = first {
@@ -91,42 +163,8 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
             }
             created_in(app, "album.create", params)
         }
-        Dialog::RenameAlbum { id, name } => app.run("album.rename", json!({"id": id, "name": name})),
-        Dialog::TextPrompt { value, command, params, key, .. } => {
-            // Rename Folder opens with the folder's own name typed: confirming it unchanged renames nothing, as it always has
-            // (the engine would refuse it as a name that "already exists"). A name with spaces at its ends is the same
-            // folder when typed back as it is, so it is compared as typed as well as trimmed.
-            let kept = command == "folder.rename"
-                && params["path"].as_str().is_some_and(|path| {
-                    std::path::Path::new(path.trim_end_matches(['/', '\\']))
-                        .file_name()
-                        .is_some_and(|f| f.to_string_lossy() == value.as_str() || f.to_string_lossy() == value.trim())
-                });
-            // Rename Group opens with the group's exact name the same way (preset groups and imported profile groups): one
-            // with spaces at its ends, confirmed unchanged, would otherwise reach the engine trimmed, as a rename to another name
-            let kept_group = (command == "preset.renameGroup" && params["name"].as_str() == Some(value.as_str()))
-                || (command == "profile.renameGroup" && params["group"].as_str() == Some(value.as_str()));
-            if kept || kept_group {
-                return Ok(serde_json::Value::Null);
-            }
-            let mut p = params.clone();
-            // Rename Group (and the profile prompts) record the library they were asked in: another one opened meanwhile
-            // can have a group of that name, or an imported profile with that id
-            if records_library(command)
-                && let Some(map) = p.as_object_mut()
-                && let Some(library) = map.remove("library")
-                && library.as_u64() != Some(app.session.library_generation())
-            {
-                return Err(crate::i18n::tr(if command == "profile.moveImported" {
-                    "Another library was opened since you were asked: nothing was moved"
-                } else {
-                    "Another library was opened since you were asked: nothing was renamed"
-                })
-                .to_string());
-            }
-            p[key.as_str()] = json!(value.trim());
-            app.run(command, p)
-        }
+        Dialog::RenameAlbum { id, name, .. } => app.run("album.rename", json!({"id": id, "name": name})),
+        Dialog::TextPrompt { value, command, params, key, .. } => confirm_text_prompt(app, value, command, params, key),
         Dialog::CaptureTime { mode, time, days, hours, minutes, zone, each } => app.run(
             "photo.setCaptureTime",
             match mode.as_str() {
