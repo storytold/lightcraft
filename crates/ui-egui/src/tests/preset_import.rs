@@ -236,8 +236,8 @@ fn a_recovered_save_keeps_the_import_summary_on_screen() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A preset and an effect in `dir`, imported into a library over `store`.
-fn import_into_failing(dir: &std::path::Path, store: &FailingPrefs) -> Headless {
+/// A preset and an effect in `dir`, imported into a library over `store` whose next `fail` writes of prefs.json fail.
+fn import_into_failing(dir: &std::path::Path, store: &FailingPrefs, fail: usize) -> Headless {
     let preset = dir.join("a.lcpreset");
     std::fs::write(&preset, r#"{"id": "user.a", "name": "Mine", "group": "User Presets", "settings": {"light": {"exposure": 1.0}}}"#).unwrap();
     let effect = dir.join("b.lrtemplate");
@@ -249,8 +249,10 @@ fn import_into_failing(dir: &std::path::Path, store: &FailingPrefs) -> Headless 
     session.open_library_in(stores, false).unwrap();
     let mut h = Headless::new(LightcraftApp::new(session, Services { png: None, ..Default::default() }), [1200.0, 800.0], 1.0);
     assert!(h.settle(SETTLE), "the empty library settles before importing presets");
+    store.fail.store(fail, Ordering::SeqCst);
     let paths = [preset.to_string_lossy().to_string(), effect.to_string_lossy().to_string()];
     h.app.run("file.importPresets", json!({"paths": paths})).unwrap();
+    assert_eq!(store.fail.load(Ordering::SeqCst), 0, "the import met every failed write");
     h
 }
 
@@ -259,8 +261,7 @@ fn import_into_failing(dir: &std::path::Path, store: &FailingPrefs) -> Headless 
 fn a_save_that_recovers_before_the_summary_is_not_reported() {
     let dir = temp_dir("effect-recovered-early");
     let store = FailingPrefs::default();
-    store.fail.store(1, Ordering::SeqCst);
-    let mut h = import_into_failing(&dir, &store);
+    let mut h = import_into_failing(&dir, &store, 1);
     assert!(h.app.session.unsaved().is_none(), "the one failed write was retried");
     h.step();
     let t = toast(&h);
@@ -274,9 +275,8 @@ fn a_save_that_recovers_before_the_summary_is_not_reported() {
 fn a_written_prefs_file_leaves_the_summary_while_another_save_fails() {
     let dir = temp_dir("effect-other-failing");
     let store = FailingPrefs::default();
-    store.fail.store(2, Ordering::SeqCst);
     store.fail_presets.store(true, Ordering::SeqCst);
-    let mut h = import_into_failing(&dir, &store);
+    let mut h = import_into_failing(&dir, &store, 2);
     let t = toast(&h);
     assert!(t.contains("mask effects: ") && t.contains("will retry"), "{t}");
     h.app.session.execute("library.info", &json!({})).unwrap();

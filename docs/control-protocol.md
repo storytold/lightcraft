@@ -331,9 +331,11 @@ it replies. If that write fails (disk full, volume gone, permissions), the comma
 undoable) and stays queued: the next command, and the app's frame loop every couple of seconds, retry the write, so
 nothing is lost once the disk is writable again — unless the app quits first. Meanwhile `ui.inspect` → `unsaved`
 is `{ops, error}` (else `null`), `library.info` reports `unsavedOps` / `unsavedError`, and the top bar's cloud icon
-shows a warning (widget `indicator:unsaved`). The one exception to `ok: false` is Edit In
+shows a warning (widget `indicator:unsaved`). There are two exceptions to `ok: false`. One is Edit In
 (`photo.editExternal`, `photo.editInExternal`, `photo.editInPhotoCraft`): the copies it made are files the caller
-must learn of, so it replies `ok: true` with them and the save's error as `notSaved` in the result.
+must learn of, so it replies `ok: true` with them and the save's error as `notSaved` in the result. The other is
+`preset.import` when the mask effects it found can't be saved: it replies `ok: true` with the rows of what it applied
+and the error as `notSaved`.
 `lightcraft-cli run`, `lightcraft-cli snapshot` and the MCP `command_batch` tool still count that step as failed.
 Queries and commands that change nothing still succeed. A failed
 compaction (snapshot) is not a failed command — the log is kept whole — and only shows in `library.info` →

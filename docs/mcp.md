@@ -439,8 +439,9 @@ invalid params, -32002 resource not found).
 With `--library`, a command whose change can't be written to disk (disk full, …) is an error too:
 `saved in memory but not written to disk: <reason>; LightCraft will retry` — the change is applied in the session and
 written by the next successful save (see [control-protocol.md](control-protocol.md#when-the-library-cant-be-saved)).
-Edit In (`photo.editExternal`) is the exception: it returns the copies it made with that error as `notSaved` in the
-result. `command_batch` counts such a step as failed (so it stops there by default), as does `lightcraft-cli run`.
+Edit In (`photo.editExternal`) and `preset.import` (when its mask effects can't be saved) are the exceptions: they
+return the copies made, or the rows of what was applied, with the save's error as `notSaved` in the result.
+`command_batch` counts such a step as failed (so it stops there by default), as does `lightcraft-cli run`.
 
 Use `command_run` with `photo.labHistogram` to count CIE Lab samples in
 a render of the photo with its stored edits. It takes an optional photo `id`,
@@ -455,8 +456,8 @@ Subtract 128 from an a* or b* index for its signed value.
 ## One-shot commands: `lightcraft-cli run`
 
 For agents that prefer a shell over an MCP session: run any chain of commands in one process and read one JSON
-line per command (`{"command", "ok", "result" | "error", "ms"}`; non-zero exit status on failure). An Edit In whose
-result has `notSaved` prints as `ok: true`, with its copies, and counts as a failure: the run stops there unless
+line per command (`{"command", "ok", "result" | "error", "ms"}`; non-zero exit status on failure). An Edit In or
+`preset.import` whose result has `notSaved` prints as `ok: true`, with its copies or rows, and counts as a failure: the run stops there unless
 `--keep-going`, and exits non-zero. A word without
 `=` starts the next command; `key=value` values are JSON when they parse, else strings; a `'{…}'` argument merges a
 JSON object into the params. Quote values with brackets or spaces for your shell (`'ids=[3,4]'`; zsh treats `[…]` as a glob).
