@@ -2,11 +2,10 @@
 
 ## Unreleased
 
-### Albums above folders
-- In the Albums panel, folders and albums can now be dragged into any order, mixed together: drop an album on the
-  top edge of a folder to put it above it, or a folder on the top or bottom half of an album to put it among the
-  albums. A list you never ordered still shows its folders first; Sort Contents A–Z goes back to that.
-  `album.reorder` takes a `before` of either kind.
+### Full screen stops loading map tiles
+- Opening the full-screen preview or a slideshow over a map no longer leaves the map's queued tiles
+  downloading behind the photo: they are dropped a moment after the photo opens. A download already under way
+  may still finish. The dropped tiles load again when the map is back on screen.
 
 ### A Location changed in another app is read from the sidecar
 - **Read Metadata from File**, import and folder synchronisation now take a photo's **Location** from the sidecar's
@@ -30,6 +29,16 @@
   List in the right panel on the old name: the renamed level folded shut, nothing was picked any more, **−** went
   grey and **+** no longer offered to put the new keyword inside the picked one. Now the pick and the open levels
   move with the keyword, as they do when it is renamed in the Keyword List itself.
+
+### Albums above folders
+- In the Albums panel, folders and albums can now be dragged into any order, mixed together: drop an album on the
+  top edge of a folder to put it above it, or a folder on the top or bottom half of an album to put it among the
+  albums. A list you never ordered still shows its folders first; Sort Contents A–Z goes back to that.
+  `album.reorder` takes a `before` of either kind.
+
+### View > Before/After ticks the Top/Bottom layouts
+- Before/After Top/Bottom and Before/After Split Top/Bottom now have a check mark in the menu while they are on, as
+  the other two layouts do.
 
 ### Saved locations count library photos only
 - For agents and scripts, a saved location's `photos` count and the ids from `map.location.photos` and

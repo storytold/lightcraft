@@ -3,11 +3,28 @@
 //! craft-jxl applies the codestream orientation itself, so the reported size is the upright one and
 //! `orientation` is 1.
 
-use crate::convert::{Buf, Meta, Model, Raw, finish};
+use crate::convert::{Buf, Meta, Model, Raw, check_size, finish};
 use crate::space::{NamedSpace, SourceSpace, SpaceOrigin, Trc};
 use crate::{DecodeOptions, Decoded, Error, Format, Result};
 
 const F: Format = Format::Jxl;
+
+/// The image's size (orientation applied, so swapped for orientations 5–8 against the stored size
+/// [`decode`] reports as `source_width`/`source_height`) from its headers alone, no
+/// frame loaded: what a merge's memory plan reads before it decodes anything. Unlike
+/// [`crate::read_header`] (a small decode, as an import validates a file), it doesn't find a
+/// file truncated after its headers. The shared decoder reads the headers and checks the size
+/// against its pixel limit before it loads a frame: a limit of no pixels stops it there.
+pub(crate) fn size(bytes: &[u8]) -> Result<(u32, u32)> {
+    let limits = craft_jxl::DecodeLimits { max_pixels: 0, ..Default::default() };
+    let (width, height) = match craft_jxl::decode(bytes, limits) {
+        Err(craft_jxl::Error::PixelLimitExceeded { width, height, .. }) => (width, height),
+        Err(e) => return Err(Error::Malformed(F, e.to_string())),
+        Ok(_) => return Err(Error::Malformed(F, "the JPEG XL decoder ignored its pixel limit".into())),
+    };
+    check_size(F, u64::from(width), u64::from(height), &DecodeOptions::default())?;
+    Ok((width, height))
+}
 
 pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
     let limits = craft_jxl::DecodeLimits { max_pixels: opts.max_pixels, ..Default::default() };
