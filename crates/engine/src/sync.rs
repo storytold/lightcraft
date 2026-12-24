@@ -98,6 +98,8 @@ impl SyncProgress {
 /// What a scan of a folder needs, taken from the session so it can run on a worker thread.
 pub struct SyncInput {
     folder: String,
+    /// Which scan it is, in the order they began ([`FolderScans`]).
+    number: u64,
     scan: ScanInput,
     /// The library's photos in the folder.
     ids: Vec<PhotoId>,
@@ -161,6 +163,17 @@ pub struct FolderChanges {
     /// library's profiles are still these.
     #[serde(skip)]
     luts: Arc<[crate::cmd::lut_profiles::LutProfile]>,
+    /// [`SyncInput`]'s number.
+    #[serde(skip)]
+    number: u64,
+}
+
+/// The folder scans of a session. Several can run at once, and one can end after another that began later.
+#[derive(Default)]
+pub(crate) struct FolderScans {
+    begun: u64,
+    /// The number and the folder of the last one kept ([`Session::keep_folder_changes`]).
+    kept: Option<(u64, String)>,
 }
 
 /// A photo of the folder and its file.
@@ -236,7 +249,19 @@ impl SyncInput {
         let labels = scan.library();
         let detector_edits = ids.iter().filter_map(|id| s.detector_region_edits.get(id).map(|n| (*id, *n))).collect();
         let luts = s.lut_profiles.clone().into();
-        Ok(SyncInput { folder: path.to_string(), scan, ids, naming: s.xmp.naming, region_frame: s.xmp.region_frame, labels, luts, detector_edits })
+        s.folder_scans.begun += 1;
+        let number = s.folder_scans.begun;
+        Ok(SyncInput {
+            folder: path.to_string(),
+            number,
+            scan,
+            ids,
+            naming: s.xmp.naming,
+            region_frame: s.xmp.region_frame,
+            labels,
+            luts,
+            detector_edits,
+        })
     }
 
     /// The folder, as asked for.
@@ -257,11 +282,11 @@ pub fn scan_with(input: SyncInput, progress: &SyncProgress) -> FolderChanges {
 
 /// Like [`scan_with`], with an explicit choice of checks for known photos.
 pub fn scan_with_mode(input: SyncInput, progress: &SyncProgress, mode: SyncMode) -> FolderChanges {
-    let SyncInput { folder, scan, ids, naming, region_frame, labels, luts, detector_edits } = input;
+    let SyncInput { folder, number, scan, ids, naming, region_frame, labels, luts, detector_edits } = input;
     let seen: Vec<Arc<Photo>> = ids.iter().filter_map(|id| labels.photo(*id)).map(Arc::clone).collect();
     if !cfg!(target_arch = "wasm32") && !Path::new(&folder).is_dir() {
         progress.listed.store(true, std::sync::atomic::Ordering::Release);
-        return FolderChanges { path: folder, mode, seen, detector_edits, luts, offline: true, ..Default::default() };
+        return FolderChanges { path: folder, number, mode, seen, detector_edits, luts, offline: true, ..Default::default() };
     }
     // (how each photo's sidecar is named: a pass over the library, made here and not while the
     // session waits, and not at all for a folder that is not there)
@@ -295,7 +320,7 @@ pub fn scan_with_mode(input: SyncInput, progress: &SyncProgress, mode: SyncMode)
     // ✕ during the listing: its result is not used, so nothing more is asked of the disk (the files' cached probes
     // would each be checked against the file, a round trip per file on a network share)
     if progress.files.cancel.load(std::sync::atomic::Ordering::Relaxed) {
-        return FolderChanges { path: folder, mode, seen, detector_edits, luts, ..Default::default() };
+        return FolderChanges { path: folder, number, mode, seen, detector_edits, luts, ..Default::default() };
     }
     let listing = &listing;
     // (no threads on the web: one after the other there)
@@ -315,7 +340,7 @@ pub fn scan_with_mode(input: SyncInput, progress: &SyncProgress, mode: SyncMode)
         listing.folders.len(),
         listing.asked.load(std::sync::atomic::Ordering::Relaxed)
     );
-    let mut changes = FolderChanges { path: folder, mode, seen, detector_edits, luts: luts.clone(), ..Default::default() };
+    let mut changes = FolderChanges { path: folder, number, mode, seen, detector_edits, luts: luts.clone(), ..Default::default() };
     for ((p, _), (check, replaced)) in photos.iter().zip(checks) {
         let Some(file) = p.library_file() else { continue };
         let found = FolderPhoto { id: p.id.0, path: file.to_string() };
@@ -682,6 +707,24 @@ fn not_there(path: &str) -> EngineError {
 }
 
 impl Session {
+    /// Keep what a scan found for [`Session::take_folder_changes`]. A scan that ends after one that began later doesn't
+    /// take its place: of the same folder it is out of date, which is an error; of another one it is only not kept.
+    pub fn keep_folder_changes(&mut self, changes: FolderChanges) -> Result<()> {
+        let folder = lightcraft_catalog::query::folder_key(&changes.path);
+        match &self.folder_scans.kept {
+            Some((kept, of)) if *kept > changes.number => {
+                if *of == folder {
+                    return Err(invalid(format!("{}: a newer scan of the folder ended before this one: scan again", changes.path)));
+                }
+            }
+            _ => {
+                self.folder_scans.kept = Some((changes.number, folder));
+                self.folder_changes = Some(changes);
+            }
+        }
+        Ok(())
+    }
+
     /// The last scan ([`Session::folder_changes`]) if it is of folder `path` and still current:
     /// the folder holds the same photos, none of them changed, and the library's imported profiles
     /// (which the scan read the sidecars in) are the ones it had. What the person was shown is what

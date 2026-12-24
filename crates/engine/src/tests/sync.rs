@@ -985,6 +985,19 @@ fn steps_for_a_library_that_was_closed_meanwhile_are_not_applied() {
     assert!(!r.failed.is_empty() && r.library_changed, "and the report says why: {r:?}");
 }
 
+/// A scan of another folder that ends late is still a good answer; it only doesn't replace the newer one's changes.
+#[test]
+fn a_late_scan_of_another_folder_leaves_the_newer_scan_kept() {
+    let dir = Scratch::new("late-scan");
+    let mut s = library(&dir);
+    let begin = |s: &mut Session, folder: &str| crate::sync::SyncInput::new(s, &dir.path(folder), false).unwrap();
+    let (late, newer) = (begin(&mut s, "trip"), begin(&mut s, "trip/day1"));
+    for input in [newer, late] {
+        s.keep_folder_changes(crate::sync::scan_with(input, &Default::default())).unwrap();
+    }
+    assert!(s.take_folder_changes(&dir.path("trip/day1")).is_some());
+}
+
 /// The work runs apart from its commits, so a photo can be relinked to another file in between: what the work found out
 /// about the file the photo had then is not done to the one it has now.
 #[test]

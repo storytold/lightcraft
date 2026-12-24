@@ -48,11 +48,12 @@ pub fn plan_scan(s: &mut Session, p: &Value) -> Result<(SyncInput, SyncMode)> {
     Ok((SyncInput::new(s, &path, bool_or(p, "disk", false)).map_err(|e| bad(C, e.to_string()))?, mode))
 }
 
-/// The answer of `folder.scanChanges`, whose `changes` are kept for `folder.synchronize`.
+/// The answer of `folder.scanChanges`, whose `changes` are kept for `folder.synchronize`
+/// ([`Session::keep_folder_changes`]).
 pub fn keep(s: &mut Session, changes: FolderChanges) -> Result<Value> {
     let changes = changes.there().map_err(|e| bad("folder.scanChanges", e.to_string()))?;
     let v = serde_json::to_value(&changes).unwrap_or_default();
-    s.folder_changes = Some(changes);
+    s.keep_folder_changes(changes).map_err(|e| bad("folder.scanChanges", e.to_string()))?;
     Ok(v)
 }
 

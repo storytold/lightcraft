@@ -97,15 +97,12 @@ pub fn open(app: &mut LightcraftApp, path: &str, name: &str, disk: bool) -> Resu
     Ok(())
 }
 
-/// Stop a running scan and let go of a finished one the dialog made (one an agent made with
-/// `folder.scanChanges` is the agent's).
+/// Stop the dialog's running scan and let go of its finished one.
 fn cancel(app: &mut LightcraftApp) {
     if let Some(t) = app.sync.take() {
         t.progress.files.cancel.store(true, Ordering::Relaxed);
     }
-    if std::mem::take(&mut app.sync_owns_changes) {
-        app.session.folder_changes = None;
-    }
+    app.sync_changes = None;
 }
 
 /// Collect a finished scan into the dialog (called every frame). A scan whose dialog was closed
@@ -116,7 +113,7 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
         _ => None,
     };
     let Some(open_for) = open_for else {
-        if app.sync.is_some() || app.sync_owns_changes {
+        if app.sync.is_some() || app.sync_changes.is_some() {
             cancel(app);
         }
         return;
@@ -160,8 +157,7 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
         metadata: changes.metadata.len(),
         moved: changes.moved.len(),
     };
-    app.session.folder_changes = Some(changes);
-    app.sync_owns_changes = true;
+    app.sync_changes = Some((app.session.library_generation(), changes));
     if let Some(Dialog::SynchronizeFolder { counts, .. }) = &mut app.ui.dialog {
         *counts = Some(c);
     }
@@ -307,8 +303,9 @@ pub fn confirm(app: &mut LightcraftApp, dlg: &Dialog) -> Result<Value, String> {
     }
     can_run(app)?;
     let choice = SyncChoice { import_new: *import_new, relink_moved: *relink_moved, remove_missing: *remove_missing, read_metadata: *read_metadata };
-    app.sync_owns_changes = false;
-    let started = match app.session.take_folder_changes(path).filter(|c| c.mode == counts.mode) {
+    let library = app.session.library_generation();
+    let shown = app.sync_changes.take().filter(|(of, _)| *of == library);
+    let started = match shown.and_then(|(_, changes)| still_current(app, path, changes)) {
         Some(changes) => start_run(app, name, changes, choice),
         None => Err(format!("{path} changed since it was scanned: scan again")),
     };
@@ -322,6 +319,15 @@ pub fn confirm(app: &mut LightcraftApp, dlg: &Dialog) -> Result<Value, String> {
         return Err(e);
     }
     Ok(json!({"started": true}))
+}
+
+/// `changes` if they are of folder `path` and still current ([`lightcraft_engine::Session::take_folder_changes`]). The
+/// scan an agent was shown stays as it is.
+fn still_current(app: &mut LightcraftApp, path: &str, changes: FolderChanges) -> Option<FolderChanges> {
+    let agents = app.session.folder_changes.replace(changes);
+    let current = app.session.take_folder_changes(path);
+    app.session.folder_changes = agents;
+    current
 }
 
 /// Whether a synchronize can start now; else why not.
@@ -390,10 +396,6 @@ fn ask_scan(app: &mut LightcraftApp, id: &'static str, p: &Value, reply: Sender<
     let (input, mode) = commands::plan_scan(&mut app.session, p).map_err(|e| e.to_string())?;
     scan_for(app, input, mode, move |app, scanned| {
         let kept = scanned.map_err(|e| format!("{id}: {e}")).and_then(|c| commands::keep(&mut app.session, c).map_err(|e| e.to_string()));
-        if kept.is_ok() {
-            // (it took the place of the dialog's: closing the dialog must not drop it)
-            app.sync_owns_changes = false;
-        }
         // (a caller that gave up has no one to send to; the scan is kept for its next request)
         let _ = reply.send(kept.map_or_else(failure, success));
     })
@@ -428,11 +430,8 @@ fn synchronize_for(app: &mut LightcraftApp, id: &'static str, asked: Asked, agai
         let started = scanned.and_then(|changes| changes.there().map_err(|e| e.to_string())).map_err(named).and_then(|changes| {
             let path = changes.path.clone();
             can_run(app).map_err(named)?;
-            // still current? (nobody was shown this scan: the last one someone was shown stays)
-            let shown = app.session.folder_changes.replace(changes);
-            let changes = app.session.take_folder_changes(&path);
-            app.session.folder_changes = shown;
-            match changes {
+            // (nobody was shown this scan: the last one someone was shown stays)
+            match still_current(app, &path, changes) {
                 Some(changes) => {
                     start_run(app, &path, changes, choice).map_err(named)?;
                     answer_when_done(app, asked);

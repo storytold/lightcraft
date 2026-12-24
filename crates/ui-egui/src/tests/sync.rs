@@ -275,7 +275,7 @@ fn cancel_leaves_the_library_as_it_was() {
     h.step();
     assert!(h.app.ui.dialog.is_none());
     assert_eq!(in_library(&h), vec!["a.png", "b.png"]);
-    assert!(h.app.session.folder_changes.is_none(), "the scan is let go");
+    assert!(h.app.sync_changes.is_none(), "the scan is let go");
 }
 
 fn shown(h: &Headless, widget: &str) -> bool {
@@ -296,7 +296,7 @@ fn a_folder_with_nothing_to_bring_in_is_only_reported() {
     assert_eq!(r["ok"], true, "{r}");
     assert!(h.step_until(T, |h| h.app.ui.dialog.is_none()), "the button closes it");
     assert!(h.app.sync_run.is_none() && h.app.session.activity.list().is_empty(), "and starts nothing");
-    assert!(h.app.session.folder_changes.is_none(), "the scan is let go");
+    assert!(h.app.sync_changes.is_none(), "the scan is let go");
     assert_eq!(in_library(&h), vec!["a.png", "b.png"]);
 }
 
@@ -311,7 +311,7 @@ fn confirming_a_folder_with_nothing_to_bring_in_starts_nothing() {
     assert!(h.app.ui.dialog.is_none());
     assert!(h.app.sync_run.is_none() && h.app.session.activity.list().is_empty(), "no job that does nothing");
     h.step();
-    assert!(h.app.session.folder_changes.is_none(), "the scan is let go");
+    assert!(h.app.sync_changes.is_none(), "the scan is let go");
 }
 
 #[test]
@@ -619,6 +619,40 @@ fn closing_the_dialog_keeps_the_scan_an_agent_made_meanwhile() {
     h.step();
     h.step();
     assert!(h.app.session.folder_changes.is_some(), "the agent's scan is still there for its folder.synchronize");
+}
+
+/// What the person sees is what they get, whatever an agent found in the folder since.
+#[test]
+fn the_dialog_does_what_it_shows_after_an_agent_scanned_the_folder_again() {
+    let dir = Scratch::new("agent-dialog");
+    let mut h = changed_folder(&dir);
+    open_and_scan(&mut h, &dir.path("trip"));
+    write_png(&dir.path("trip/d.png"), 4);
+    let r = h.request("engine.execute", json!({"command": "folder.scanChanges", "params": {"path": dir.path("trip")}}), T);
+    assert_eq!(r["result"]["new"].as_array().map(Vec::len), Some(2), "{r}");
+    synchronize(&mut h);
+    assert_eq!(in_library(&h), vec!["a.png", "b.png", "c.png"], "the dialog showed one new photo");
+}
+
+/// Two scans of a folder overlap, and the one that began first ends last: the other one's changes stay the ones a
+/// synchronize acts on.
+#[test]
+fn an_agents_older_scan_does_not_replace_a_newer_one() {
+    let dir = Scratch::new("agent-overlap");
+    let mut h = changed_folder(&dir);
+    let params = json!({"path": dir.path("trip")});
+    let (older, gate) = ask_with_reads_held(&mut h, "folder.scanChanges", params.clone());
+    write_png(&dir.path("trip/d.png"), 4);
+    let read = |_: &str| Ok(lightcraft_engine::media::ProbeInfo { format: "PNG".into(), ..Default::default() });
+    h.app.session.media.file_probe = Some(Arc::new(read));
+    let r = h.request("engine.execute", json!({"command": "folder.scanChanges", "params": params}), T);
+    assert_eq!(r["result"]["new"].as_array().map(Vec::len), Some(2), "{r}");
+    gate.store(true, Ordering::Relaxed);
+    let r = answered(&mut h, &older);
+    assert!(r["ok"] == false && r["error"].to_string().contains("newer scan"), "{r}");
+    let params = json!({"path": dir.path("trip"), "scanned": true});
+    let r = h.request("engine.execute", json!({"command": "folder.synchronize", "params": params}), T);
+    assert_eq!(r["result"]["imported"], 2, "{r}");
 }
 
 /// A synchronize that has to wait for its scan can be refused after it. Nobody was shown what that scan found, so a
