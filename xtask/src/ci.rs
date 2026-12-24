@@ -511,8 +511,9 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
 /// already made, so nothing recompiles), so `lightcraft-gpu` has the features the workspace turns
 /// on (`denoise`, `sam`): the model runners' tests are there and skip, as their devices refuse a
 /// software adapter whatever the opt-in ([`ci_report::SOFTWARE_ADAPTER_SKIP_MODULES`]). Fails if
-/// any other GPU test skips (but [`ci_report::SOFTWARE_ADAPTER_SKIPS`]), so a runner that loses the
-/// adapter can't pass silently. The skip log is created empty first and must still be there; the
+/// any other GPU test records a skip (but [`ci_report::SOFTWARE_ADAPTER_SKIPS`]), so a test that
+/// stops getting the adapter can't pass silently (one that returns early without `skip!` is not
+/// seen). The skip log is created empty first and must still be there; the
 /// tests run with [`ci_report::SKIP_LOG_REQUIRED_ENV`], so a skip that can't be logged fails its
 /// test, and a line of the log that isn't a skip record fails the step. Nothing to run (a hardware
 /// adapter, none, a failed probe, even of one backend) is not a failure, but the report and summary
