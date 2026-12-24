@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Export Slideshow's running time rolls over to the next minute
+- The Export Slideshow dialog could show a running time of "0:60", for example for 17 photos at 3.5 seconds each.
+  It now shows "1:00".
+
 ### Misspelled print colour settings are refused
 - `print.set` and imported print templates now refuse an unknown name inside `job.color`, such as `sixteenbit` for
   `sixteenBit`, as they already did in every other section. Before, it was ignored and the command reported success.
@@ -38,6 +42,12 @@
 ### A mask component rename left open does not come back
 - Closing LightCraft while a mask component's name was being edited reopened that name field on the next launch, on
   any photo with a matching mask. The unfinished rename is now dropped when the app closes.
+
+### Move the Vectorscope and Waveform where you want them
+- Each scope's settings menu can move it to its own column, below the photo view or into a floating window, and back
+  under the histogram. A scope in its own panel grows with the panel and stays up with any tool open. Its place is
+  remembered. For agents and scripts, the new `view.scopePlace` command does the same.
+  If you save settings in an older version, the scopes return to the histogram when you upgrade again.
 
 ### View > Before/After ticks the Top/Bottom layouts
 - Before/After Top/Bottom and Before/After Split Top/Bottom now have a check mark in the menu while they are on, as
