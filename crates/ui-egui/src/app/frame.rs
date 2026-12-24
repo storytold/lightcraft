@@ -17,7 +17,17 @@ impl LightcraftApp {
             #[cfg(not(target_arch = "wasm32"))]
             theme::install_fonts_with_os_fallback(ctx, self.chinese_font.as_ref(), self.os_font_candidates.clone());
             #[cfg(target_arch = "wasm32")]
-            theme::install_fonts_with_chinese(ctx, self.chinese_font.as_ref());
+            if let Some(fetcher) = self.font_fetcher.clone() {
+                theme::install_fonts_with_served(
+                    ctx,
+                    self.chinese_font.as_ref(),
+                    lightcraft_engine::CRAFT_FONTS,
+                    lightcraft_engine::SERVED_FONTS,
+                    Some(fetcher),
+                );
+            } else {
+                theme::install_fonts_with_chinese(ctx, self.chinese_font.as_ref());
+            }
         }
     }
 

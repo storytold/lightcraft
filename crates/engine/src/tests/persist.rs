@@ -1,6 +1,6 @@
 //! A failed save is an error, not a silent success: a command whose journal append fails returns
 //! [`EngineError::NotSaved`], its change stays applied and queued, and the next save writes it.
-//! (Edit In says so in its result instead, as `notSaved` beside the copies it made.)
+//! (Edit In, and a command that erased files, say so in the result instead, as `notSaved`.)
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -162,6 +162,38 @@ fn an_edit_copy_is_told_even_when_the_catalog_cannot_be_saved() {
     assert_eq!(s.unsaved(), None);
     drop(s); // no close: like a crash
     assert!(open(&store, true).catalog.photo(copy).is_some());
+}
+
+/// A disk without a Trash, where a file can only be erased.
+struct NoTrashBin;
+
+impl crate::trash::Bin for NoTrashBin {
+    fn trash(&self, _path: &std::path::Path) -> Result<Option<std::path::PathBuf>, crate::trash::BinError> {
+        Err(crate::trash::BinError::NoTrash)
+    }
+    fn trash_here(&self, _folder: &std::path::Path) -> crate::trash::TrashHere {
+        crate::trash::TrashHere::No
+    }
+}
+
+/// Files erased for good, then the catalog could not be saved (#6624): the report of them is still the result.
+#[test]
+fn erased_files_are_told_even_when_the_catalog_cannot_be_saved() {
+    let dir = super::TestDir::new("erase-unsaved");
+    let src = dir.canonicalize().unwrap().join("a.png");
+    super::import_move::write_png(&src, 7);
+    let store = Flaky::default();
+    let mut s = open(&store, true).with_fs();
+    s.trash = Arc::new(NoTrashBin);
+    let imported = s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = imported["imported"][0].as_u64().unwrap();
+    store.set_failing(true);
+
+    let r = s.execute("photo.trashFiles", &json!({"ids": [id], "noTrash": "delete"})).expect("the erased file is told");
+    assert_eq!((r["removed"].as_u64(), r["erased"].as_u64()), (Some(1), Some(1)), "{r}");
+    assert!(!std::path::Path::new(&src).exists());
+    assert!(r["notSaved"].as_str().is_some_and(|e| e.contains("disk full")), "{r}");
+    assert!(s.unsaved().is_some(), "queued");
 }
 
 #[test]
@@ -1067,6 +1099,7 @@ fn an_undo_step_that_cannot_be_rolled_back_whole_is_journaled_and_can_be_taken_b
         trash: None,
         sort: None,
         preserve_faces: None,
+        leave_sidecars: false,
     });
     let (undo_len, redo_len) = (s.undo.len(), s.redo.len());
 
@@ -1137,6 +1170,7 @@ fn a_partly_applied_undo_step_keeps_its_retry_inverses() {
         trash: None,
         sort: None,
         preserve_faces: None,
+        leave_sidecars: false,
     });
     assert!(s.execute("edit.undo", &json!({})).is_err());
     let Some(Op::Batch { ops }) = s.redo.last().map(|r| r.op.clone()) else { panic!("the step that takes it back is a batch") };

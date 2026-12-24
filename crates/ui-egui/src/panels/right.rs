@@ -85,6 +85,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             return;
         };
         // the Edit panel's histogram stays above its sliders as they scroll (#2679)
+        let top = ui.cursor().top();
         if app.ui.right == RightPanel::Edit && app.ui.histogram {
             ui.spacing_mut().item_spacing.y = 0.0;
             super::edit::histogram(app, ui, id);
@@ -98,6 +99,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 super::pixel_values::show(app, ui, id);
             }
             super::scopes::show(app, ui, id);
+            // a scope's dock panel dropped on the histogram or what is under it comes back
+            super::scopes::take_panels(app, ui, Rect::from_x_y_ranges(panel_rect.x_range(), top..=ui.cursor().top()));
         }
         // each panel keeps its own scroll position: Edit is where it was after Masking or Crop
         let mut area = egui::ScrollArea::vertical().id_salt(scroll_salt(app.ui.right)).auto_shrink([false, false]);
