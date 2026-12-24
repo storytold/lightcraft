@@ -447,8 +447,9 @@ mod imp {
 
     /// Take a finished photo into the index (ignored when it was made for another model or another library, or from
     /// a file the photo no longer has: issue #1524, or at a turn it no longer has: the photo is put on the queue again,
-    /// as the rotation could not do it while the photo was with the worker).
-    /// Returns (embedded, failed).
+    /// as the rotation could not do it while the photo was with the worker). The photo is queued too when a face of it is
+    /// still unread after this: a turn and back (Rotate, then Undo) while it was with the worker drops the faces read
+    /// before, and the result holds only those the worker was given. Returns (embedded, failed).
     fn ingest(s: &mut Session, d: Done) -> (usize, usize) {
         if d.epoch != s.faces.epoch || d.tag != s.faces.index.tag {
             return (0, 0);
@@ -459,9 +460,7 @@ mod imp {
         }
         if p.develop.orientation != d.turn {
             // `prepare` takes the photo up again with the turn it has now (and passes it by when there is nothing to do)
-            if !s.faces.queue.contains(&d.id) {
-                s.faces.queue.push(d.id);
-            }
+            queue_next(s, d.id);
             return (0, 0);
         }
         if d.detect_wanted {
@@ -488,7 +487,18 @@ mod imp {
                 }
             }
         }
+        let unread = |r: &Region| r.kind == RegionKind::Face && s.faces.index.needs(d.id.0, &r.rect);
+        if s.catalog.photo(d.id).is_some_and(|p| p.meta.regions.iter().any(unread)) {
+            queue_next(s, d.id);
+        }
         (embedded, failed)
+    }
+
+    /// Put `id` at the end of the queue, which is taken first, unless it is waiting there already.
+    fn queue_next(s: &mut Session, id: PhotoId) {
+        if !s.faces.queue.contains(&id) {
+            s.faces.queue.push(id);
+        }
     }
 
     /// Take in whatever the worker has finished.
@@ -1117,6 +1127,31 @@ mod imp {
             assert_eq!(ingest(&mut s, stale), (0, 0));
             assert!(!s.faces.index.contains(a.0, &face));
             assert_eq!(s.faces.queue, vec![b, a], "taken first, before the backlog");
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        #[test]
+        fn a_photo_turned_and_back_while_with_the_worker_has_its_other_faces_read_next() {
+            let (mut s, d) = loaded("turnback");
+            let (a, b) = two_photos(&s);
+            let (read, drawn) = (region(0.1, Some("Ann")), region(0.5, None));
+            let (first, second) = (read.rect, drawn.rect);
+            set_regions(&mut s, a, vec![read, drawn]);
+            s.faces.index.insert(a.0, &first, unit(&[(0, 1.0)]));
+            // the worker has the second face, and a backlog is left
+            let done = finished(&s, a, None, vec![(second, Some(unit(&[(1, 1.0)])), second)]);
+            s.faces.in_flight.insert(a);
+            s.faces.queue = vec![b];
+            s.execute("photo.rotateRight", &json!({"ids": [a.0]})).unwrap();
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert!(s.faces.index.get(a.0, &first).is_none());
+            assert_eq!(ingest(&mut s, done), (1, 0));
+            assert_eq!(s.faces.queue, vec![b, a], "the face read before the turn is read again before the backlog");
+            // once no face is left to read, the photo is not queued again
+            s.faces.queue = vec![b];
+            let done = finished(&s, a, None, vec![(first, Some(unit(&[(0, 1.0)])), first)]);
+            assert_eq!(ingest(&mut s, done), (1, 0));
+            assert_eq!(s.faces.queue, vec![b]);
             let _ = std::fs::remove_dir_all(&d);
         }
 

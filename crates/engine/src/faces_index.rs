@@ -1341,8 +1341,8 @@ impl FacesState {
         self.scan_failed.retain(|id| !photos.contains(id));
         // A scan under way would only come back to these photos when it has done the whole backlog (the queue is made
         // again only when it is empty), so they go to the end of the queue, which is taken first. A photo with the
-        // worker is queued when its result comes back and is found to be made for the old turn. With no scan under way
-        // the queue is left alone: the changed catalog revision makes it again.
+        // worker is queued when its result comes back, if that was made for the old turn or leaves a face unread. With
+        // no scan under way the queue is left alone: the changed catalog revision makes it again.
         if !self.queue.is_empty() || !self.in_flight.is_empty() {
             self.queue.retain(|id| !photos.contains(&id.0));
             let mut ids: Vec<_> = photos.iter().map(|&id| lightcraft_catalog::PhotoId(id)).filter(|id| !self.in_flight.contains(id)).collect();
