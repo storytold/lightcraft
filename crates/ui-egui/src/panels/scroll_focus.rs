@@ -29,10 +29,65 @@ fn note_navigation_keys(ctx: &egui::Context, raw: &egui::RawInput) {
         let pass = ctx.cumulative_pass_nr();
         ctx.data_mut(|d| d.insert_temp(navigation_key(), pass));
     }
+    // Tab and Shift+F6 (the framework's previous-pane move; plain F6 is the app's filmstrip toggle and moves no focus)
+    // put the focus on a control from anywhere; a pointer press puts it where it pressed (see `focus_by_keys`)
+    let pass = ctx.cumulative_pass_nr();
+    if raw.events.iter().any(|e| {
+        matches!(
+            e,
+            egui::Event::Key { key: Key::Tab, pressed: true, .. }
+                | egui::Event::Key { key: Key::F6, pressed: true, modifiers: egui::Modifiers { shift: true, .. }, .. }
+        )
+    }) {
+        ctx.data_mut(|d| d.insert_temp(tab_key(), pass));
+    }
+    if raw.events.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: true, .. })) {
+        ctx.data_mut(|d| d.insert_temp(press_key(), pass));
+    }
 }
 
 fn navigation_key() -> egui::Id {
     egui::Id::unique("lc-focus-walk-key")
+}
+
+/// A shortcut can move to a particular control from outside its panel, even from no focus at all.
+pub(crate) fn reveal_requested(ctx: &egui::Context, target: egui::Id) {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| {
+        d.insert_temp(navigation_key().with("requested"), (target, pass));
+        d.insert_temp(tab_key(), pass);
+    });
+    ctx.request_repaint();
+}
+
+/// An arena slider has a real focus stop, but its egui response belongs to the whole dock.
+/// Use the track's unclipped bounds from this pass while its scroll area is still open.
+fn requested_track(ui: &egui::Ui, target: egui::Id) -> Option<egui::Rect> {
+    let ctx = ui.ctx();
+    let (id, pass) = ctx.data(|d| d.get_temp::<(egui::Id, u64)>(navigation_key().with("requested")))?;
+    if id != target || ctx.cumulative_pass_nr() > pass.saturating_add(3) {
+        return None;
+    }
+    let layer = ui.layer_id();
+    ctx.data_mut(|d| {
+        let reg = d.get_temp_mut_or_default::<crate::widgets::Registry>(egui::Id::unique("lc-registry"));
+        let (name, _) = reg.hits.iter().find(|(name, hit)| hit.id == id && hit.layer_id == layer && name.starts_with("slider:"))?;
+        reg.rects.iter().find(|(key, _)| key == name).map(|(_, rect)| *rect)
+    })
+}
+
+fn tab_key() -> egui::Id {
+    egui::Id::unique("lc-focus-tab-key")
+}
+
+fn press_key() -> egui::Id {
+    egui::Id::unique("lc-focus-pointer-press")
+}
+
+/// Whether a Tab (or Shift+F6) came in after the last pointer press: the keyboard, not a click, put the focus where it is.
+pub(crate) fn focus_by_keys(ctx: &egui::Context) -> bool {
+    let at = |id: egui::Id| ctx.data(|d| d.get_temp::<u64>(id));
+    at(tab_key()).is_some_and(|tab| at(press_key()).is_none_or(|press| tab > press))
 }
 
 /// Whether a key that walks the focus came in for this pass (or the one just before, which a reveal draws again).
@@ -55,7 +110,20 @@ pub(crate) fn reveal_focus(ui: &mut egui::Ui, key: egui::Id) {
     let before = ui.data_mut(|d| d.get_temp::<Option<(egui::Id, egui::Id, egui::Id)>>(key)).flatten();
     ui.data_mut(|d| d.insert_temp(key, now));
     let Some(rec) = focused else { return };
-    if now.map(|n| n.0) == before.map(|b| b.0) || !walked(&ctx) || ui.input(|i| i.pointer.any_pressed() || i.pointer.any_down()) {
+    if ui.input(|i| i.pointer.any_pressed() || i.pointer.any_down()) {
+        return;
+    }
+    if let Some(rect) = requested_track(ui, rec.stop.id)
+        && ui.min_rect().expand(1.0).contains_rect(rect)
+    {
+        ctx.data_mut(|d| d.remove::<(egui::Id, u64)>(navigation_key().with("requested")));
+        if !ui.clip_rect().contains_rect(rect) {
+            ui.scroll_to_rect(rect, None);
+            ctx.request_discard("the requested slider is outside the visible panel");
+        }
+        return;
+    }
+    if now.map(|n| n.0) == before.map(|b| b.0) || !walked(&ctx) {
         return;
     }
     // Only a walk inside this area is followed: the stop before was drawn here too. A focus that appears from nowhere

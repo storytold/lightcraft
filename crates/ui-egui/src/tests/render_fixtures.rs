@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use lightcraft_catalog::{Op, Photo, Source};
 use lightcraft_codecs::{EncodeImage, EncodeMeta, Samples, encode_png};
+use lightcraft_engine::memory::{Permit, WorkGate};
 use lightcraft_engine::{Selection, Session};
 
 /// The demo library's photo size: landscape 3:2, 24 MP.
@@ -22,6 +23,13 @@ pub(crate) const HEIGHT: u32 = 4000;
 pub(crate) const LONG_EDGE: usize = WIDTH as usize;
 /// The pixel count of every fixture photo.
 pub(crate) const MEGAPIXELS: u64 = WIDTH as u64 * HEIGHT as u64;
+
+/// How many tests hold a [`RenderFixture`] at once; the others wait for a turn. Each keeps 1-2 GB of
+/// 24 MP working memory while it runs, and plain `cargo test` runs one test per CPU core, so on a
+/// 16-core machine they ran out of memory together (issue #3059). `cargo xtask ci` runs at most
+/// this many tests of any kind at once.
+const MAX_AT_ONCE: usize = 4;
+static TURNS: OnceLock<WorkGate> = OnceLock::new();
 
 static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
 type FixtureCache = Mutex<HashMap<(String, usize), Weak<FixtureFiles>>>;
@@ -43,24 +51,29 @@ impl Drop for FixtureFiles {
 
 /// Owns (with other users) a temporary directory of real PNGs. Keep it alive until after the
 /// [`crate::headless::Headless`] built from [`RenderFixture::session`] has dropped: the renderer
-/// reads these paths lazily.
+/// reads these paths lazily. Make one per test: a test that holds a turn while it waits for a second
+/// can deadlock with others doing the same.
 pub(crate) struct RenderFixture {
     files: Arc<FixtureFiles>,
+    /// One of the [`MAX_AT_ONCE`] turns, given back when the test ends.
+    _turn: Permit<'static>,
 }
 
 impl RenderFixture {
     /// Write (or reuse) `count` deterministic, smooth, non-neutral landscape gradient PNGs.
     pub(crate) fn new(tag: &str, count: usize) -> Self {
         assert!(count > 0, "a render fixture needs at least one photo");
+        // before the cache lock: a test waiting for its turn must not keep the others from their files
+        let turn = TURNS.get_or_init(|| WorkGate::new(MAX_AT_ONCE)).acquire(1);
         let key = (tag.to_string(), count);
         let cache = FIXTURES.get_or_init(|| Mutex::new(HashMap::new()));
         let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(files) = cache.get(&key).and_then(Weak::upgrade) {
-            return RenderFixture { files };
+            return RenderFixture { files, _turn: turn };
         }
         let files = Arc::new(build_files(tag, count));
         cache.insert(key, Arc::downgrade(&files));
-        RenderFixture { files }
+        RenderFixture { files, _turn: turn }
     }
 
     /// A session with `with_fs` loaders, one default-edited `Source::File` photo per fixture,

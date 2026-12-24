@@ -25,10 +25,22 @@
 
 use std::fmt::Write as _;
 use std::io::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The environment variable naming the file skips are appended to (JSON lines).
 pub const SKIP_LOG_ENV: &str = "LIGHTCRAFT_SKIP_LOG";
+
+/// The package directory of the test's crate, for files a test reads at run time. Pass
+/// `env!("CARGO_MANIFEST_DIR")` (it must be the caller's, so this cannot do it): that is where the
+/// build ran. A test binary can run on another machine than the one that built it (a cross-built
+/// Windows binary run on a Windows runner), so the `CARGO_MANIFEST_DIR` variable that `cargo test`
+/// and `cargo xtask` set at run time wins when it is set and non-empty.
+pub fn manifest_dir(built: &'static str) -> PathBuf {
+    match std::env::var_os("CARGO_MANIFEST_DIR") {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+        _ => PathBuf::from(built),
+    }
+}
 
 /// What a skipped test needed and didn't find.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

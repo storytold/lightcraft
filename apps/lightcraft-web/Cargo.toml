@@ -32,6 +32,7 @@ js-sys = { workspace = true }
 web-sys = { workspace = true, features = [
     "Blob",
     "BlobPropertyBag",
+    "Clipboard",
     "CustomEvent",
     "CustomEventInit",
     "CssStyleDeclaration",

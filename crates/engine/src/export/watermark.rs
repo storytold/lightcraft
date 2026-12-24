@@ -22,6 +22,9 @@ pub enum Anchor {
 #[serde(default, rename_all = "camelCase")]
 pub struct Watermark {
     pub text: String,
+    /// Expand photo information in the text. Older presets keep their literal lettering.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub photo_tags: bool,
     /// Basic Japanese vertical lettering: upright glyphs in columns from right to left.
     pub vertical: bool,
     /// Text height as a fraction of the image's short edge.
@@ -55,6 +58,7 @@ impl Default for Watermark {
     fn default() -> Self {
         Self {
             text: String::new(),
+            photo_tags: false,
             vertical: false,
             size: 0.035,
             opacity: 0.7,
@@ -72,6 +76,30 @@ impl Default for Watermark {
 }
 
 impl Watermark {
+    pub(super) fn uses_photo_tags(&self) -> bool {
+        self.photo_tags && self.image.trim().is_empty() && self.text.contains('{')
+    }
+
+    /// Resolve a per-photo copy of the export watermark. Like a slide's text overlay,
+    /// this is visible lettering, independent of which metadata is embedded in the file.
+    /// Rights overrides apply here too, without file-name sanitization.
+    pub fn expand_text(&mut self, photo: &lightcraft_catalog::Photo, rights: Option<&super::RightsOverride>) {
+        if !self.uses_photo_tags() {
+            return;
+        }
+        let mut photo = std::borrow::Cow::Borrowed(photo);
+        if let Some(rights) = rights {
+            if let Some(creator) = &rights.creator {
+                photo.to_mut().meta.creator = creator.trim().to_owned();
+            }
+            if let Some(notice) = &rights.copyright {
+                photo.to_mut().meta.copyright = notice.trim().to_owned();
+            }
+        }
+        self.text = crate::slide_overlay::expand(&self.text, &photo);
+        self.photo_tags = false;
+    }
+
     /// `rotation` in clockwise quarter turns.
     fn quarter_turns(&self) -> u8 {
         match self.rotation {
@@ -108,13 +136,22 @@ pub fn draw_watermark_preview(img: &mut Rgba8, wm: &Watermark, export_short_edge
 }
 
 fn blend_watermark(img: &mut Rgba8, wm: &Watermark, floor_scale: f32) {
+    watermark_coverage(img.width, img.height, wm, crate::fonts::CRAFT_FONTS, floor_scale, blend_pixels(img));
+}
+
+/// Draw the graphic already opened for this render, even if its file has since changed.
+pub(super) fn draw_logo(img: &mut Rgba8, wm: &Watermark, logo: &Rgba8) {
+    logo_coverage(img.width, img.height, wm, logo, blend_pixels(img));
+}
+
+fn blend_pixels(img: &mut Rgba8) -> impl FnMut(usize, usize, f32, [u8; 3]) {
     let width = img.width;
-    watermark_coverage(img.width, img.height, wm, crate::fonts::CRAFT_FONTS, floor_scale, |x, y, k, col| {
+    move |x, y, k, col| {
         let p = &mut img.data[y * width + x];
         for c in 0..3 {
             p[c] = (p[c] as f32 + (col[c] as f32 - p[c] as f32) * k).round() as u8;
         }
-    });
+    }
 }
 
 /// Draw `wm` into the `w × h` area of `img` whose top-left corner is (`x0`, `y0`), sized and
@@ -169,7 +206,11 @@ pub(super) fn watermark_coverage(
     mut blend_px: impl FnMut(usize, usize, f32, [u8; 3]),
 ) {
     if !wm.image.trim().is_empty() {
-        logo_coverage(width, height, wm, blend_px);
+        if let Some(logo) = watermark_logo(wm.image.trim()) {
+            logo_coverage(width, height, wm, &logo, blend_px);
+        } else {
+            log::warn!("watermark: can't read {}", wm.image);
+        }
         return;
     }
     let text = wm.text.trim();
@@ -220,20 +261,25 @@ pub(super) fn watermark_coverage(
 
 /// A watermark graphic, decoded once per file (and again when the file changes).
 pub(crate) fn watermark_logo(path: &str) -> Option<std::sync::Arc<Rgba8>> {
+    watermark_logo_checked(path).ok()
+}
+
+/// [`watermark_logo`], with the file and the reason when the graphic can't be used.
+pub(super) fn watermark_logo_checked(path: &str) -> Result<std::sync::Arc<Rgba8>, String> {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
     static CACHE: Mutex<Option<HashMap<String, (std::time::SystemTime, Arc<Rgba8>)>>> = Mutex::new(None);
-    let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
+    let modified = std::fs::metadata(path).and_then(|m| m.modified()).map_err(|e| format!("can't read {path}: {e}"))?;
     let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let map = c.get_or_insert_with(HashMap::new);
     if let Some((m, img)) = map.get(path)
         && *m == modified
     {
-        return Some(img.clone());
+        return Ok(img.clone());
     }
-    let img = Arc::new(read_graphic(path).ok()?);
+    let img = Arc::new(read_graphic(path)?);
     map.insert(path.to_string(), (modified, img.clone()));
-    Some(img)
+    Ok(img)
 }
 
 /// Most pixels of a watermark or layout graphic (8192 x 8192).
@@ -255,11 +301,7 @@ pub fn read_graphic(path: &str) -> Result<Rgba8, String> {
 
 /// The graphic watermark: scaled (premultiplied, so transparent edges stay clean) to
 /// `image_width` of the photo, placed like the text, blended with its alpha × opacity.
-fn logo_coverage(width: usize, height: usize, wm: &Watermark, mut blend_px: impl FnMut(usize, usize, f32, [u8; 3])) {
-    let Some(logo) = watermark_logo(wm.image.trim()) else {
-        log::warn!("watermark: can't read {}", wm.image);
-        return;
-    };
+fn logo_coverage(width: usize, height: usize, wm: &Watermark, logo: &Rgba8, mut blend_px: impl FnMut(usize, usize, f32, [u8; 3])) {
     if width == 0 || height == 0 || logo.width == 0 || logo.height == 0 {
         return;
     }

@@ -147,9 +147,9 @@ fn a_photos_history_shares_with_its_settings() {
     let mut p = photo(1);
     p.develop = now.clone();
     p.history = vec![
-        HistoryStep { label: "Contrast".into(), settings: before.clone() },
-        HistoryStep { label: "Reset".into(), settings: Arc::new(DevelopSettings::default()) },
-        HistoryStep { label: "Exposure".into(), settings: now.clone() },
+        HistoryStep { label: "Contrast".into(), settings: before.clone(), start: false },
+        HistoryStep { label: "Reset".into(), settings: Arc::new(DevelopSettings::default()), start: false },
+        HistoryStep { label: "Exposure".into(), settings: now.clone(), start: false },
     ];
     p.versions = vec![Version { name: "A".into(), created: "2026-10-10".into(), settings: before.clone(), auto: false }];
     p.import_look = Some(before);
@@ -172,7 +172,7 @@ fn a_long_history_ends_with_the_photos_settings() {
     let mut d = DevelopSettings::default();
     for step in 0..40 {
         d.light.exposure = f64::from(step) * 0.01;
-        p.history.push(HistoryStep { label: "Exposure".into(), settings: Arc::new(d.clone()) });
+        p.history.push(HistoryStep { label: "Exposure".into(), settings: Arc::new(d.clone()), start: false });
     }
     p.develop = Arc::new(d);
     let c = catalog_of([p, photo(2)]);
@@ -223,7 +223,10 @@ fn a_negative_zero_twin_is_never_what_others_share() {
         a.develop = twin(first);
         b.develop = twin(second);
         both.develop = twin(first);
-        both.history = vec![HistoryStep { label: "x".into(), settings: twin(second) }, HistoryStep { label: "y".into(), settings: twin(first) }];
+        both.history = vec![
+            HistoryStep { label: "x".into(), settings: twin(second), start: false },
+            HistoryStep { label: "y".into(), settings: twin(first), start: false },
+        ];
         let c = catalog_of([a, b, both]);
         for (how, back) in reloaded(&c).into_iter().chain([("as added", c.clone())]) {
             let sign = |s: &Arc<DevelopSettings>| s.wb.tint.is_sign_negative();
@@ -252,7 +255,7 @@ fn changes_never_take_the_photos_settings_across_a_negative_zero() {
     for (own, given) in [(0.0, -0.0), (-0.0, 0.0)] {
         let mut c = catalog_of([photo(1)]);
         c.apply(Op::SetDevelop { id: PhotoId(1), settings: twin(own), label: "Tint".into(), edited: None }).unwrap();
-        c.apply(Op::SetHistory { id: PhotoId(1), history: vec![HistoryStep { label: "Tint".into(), settings: twin(given) }] }).unwrap();
+        c.apply(Op::SetHistory { id: PhotoId(1), history: vec![HistoryStep { label: "Tint".into(), settings: twin(given), start: false }] }).unwrap();
         let p = c.photo(PhotoId(1)).unwrap();
         assert!(!Arc::ptr_eq(&p.develop, &p.history[0].settings), "own {own:?}, given {given:?}");
         assert_eq!(p.history[0].settings.wb.tint.is_sign_negative(), given.is_sign_negative());
@@ -266,13 +269,13 @@ fn settings_given_by_changes_are_shared() {
     let look = || edited(|s| s.light.exposure = 0.7);
     let mut c = catalog_of((1..=2).map(photo));
     c.apply(Op::SetDevelop { id: PhotoId(1), settings: look(), label: "Exposure".into(), edited: None }).unwrap();
-    c.apply(Op::PushHistory { id: PhotoId(1), step: HistoryStep { label: "Exposure".into(), settings: look() } }).unwrap();
+    c.apply(Op::PushHistory { id: PhotoId(1), step: HistoryStep { label: "Exposure".into(), settings: look(), start: false } }).unwrap();
     let p = c.photo(PhotoId(1)).unwrap();
     assert!(Arc::ptr_eq(&p.develop, &p.history[0].settings), "PushHistory");
     c.apply(Op::SetVersions { id: PhotoId(2), versions: vec![Version { name: "A".into(), created: "2026".into(), settings: look(), auto: false }] })
         .unwrap();
     assert!(Arc::ptr_eq(&c.photo(PhotoId(2)).unwrap().versions[0].settings, settings_of(&c, 1)), "SetVersions");
-    c.apply(Op::SetHistory { id: PhotoId(2), history: vec![HistoryStep { label: "A".into(), settings: look() }] }).unwrap();
+    c.apply(Op::SetHistory { id: PhotoId(2), history: vec![HistoryStep { label: "A".into(), settings: look(), start: false }] }).unwrap();
     assert!(Arc::ptr_eq(&c.photo(PhotoId(2)).unwrap().history[0].settings, settings_of(&c, 1)), "SetHistory");
     // a new photo's settings are the shared defaults from the start
     assert!(Arc::ptr_eq(&photo(7).develop, &photo(8).develop));
@@ -298,11 +301,11 @@ fn settings_given_by_changes_are_shared_with_the_photos_own_even_when_not_recent
         c.apply(Op::SetVersions { id: PhotoId(2), versions }).unwrap();
     };
     others(&mut c);
-    c.apply(Op::SetHistory { id: PhotoId(1), history: vec![HistoryStep { label: "A".into(), settings: look() }] }).unwrap();
+    c.apply(Op::SetHistory { id: PhotoId(1), history: vec![HistoryStep { label: "A".into(), settings: look(), start: false }] }).unwrap();
     let p = c.photo(PhotoId(1)).unwrap();
     assert!(Arc::ptr_eq(&p.develop, &p.history[0].settings), "SetHistory");
     others(&mut c);
-    c.apply(Op::PushHistory { id: PhotoId(1), step: HistoryStep { label: "B".into(), settings: look() } }).unwrap();
+    c.apply(Op::PushHistory { id: PhotoId(1), step: HistoryStep { label: "B".into(), settings: look(), start: false } }).unwrap();
     let p = c.photo(PhotoId(1)).unwrap();
     assert!(Arc::ptr_eq(&p.develop, &p.history[1].settings), "PushHistory");
     others(&mut c);

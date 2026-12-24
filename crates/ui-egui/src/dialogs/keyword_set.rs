@@ -42,11 +42,13 @@ fn body(ui: &mut egui::Ui, draft: &mut Draft, replacing: bool) -> bool {
         .show(ui);
     register("field:keywordSetName", &name.response);
     let mut escaped = name.escaped;
-    Text::new(crate::i18n::tr("Keywords (⌥1–⌥9)")).shade(Shade::Muted).show(ui);
+    let mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
+    let (first, last) = (crate::shortcuts::keyword_set_key(1, mac), crate::shortcuts::keyword_set_key(9, mac));
+    Text::new(crate::i18n::tr_format!("Keywords ({first}–{last})", first = first, last = last)).shade(Shade::Muted).show(ui);
     draft.slots.resize(9, String::new());
     Grid::new(COLUMNS).show(ui, |ui, _| {
         for (i, slot) in draft.slots.iter_mut().enumerate() {
-            let label = format!("⌥{}", i + 1);
+            let label = crate::shortcuts::keyword_set_key(i + 1, mac);
             let shown = TextField::new(label.clone(), Bind::bound(slot))
                 .id_salt(("keyword-set-slot", i))
                 .placeholder(label)

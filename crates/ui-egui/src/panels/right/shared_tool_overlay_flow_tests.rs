@@ -11,6 +11,8 @@ use std::collections::VecDeque;
 
 const FACE: &str = "dropdown:toolOverlay";
 const PINS: &str = "check:maskPins";
+/// The Masking panel's overlay row button that opens the overlay options, where Show Pins and the tool overlay are.
+const OPTIONS: &str = "button:maskOverlayOptions";
 const AFTER: &str = "fixture:after-tool-panel";
 
 #[derive(Clone, Copy, Debug)]
@@ -93,7 +95,21 @@ impl Fixture {
         let document = f.document();
         f.settle();
         assert_eq!(f.document(), document, "passive actual parent cannot edit model/history");
+        f.show_options();
         f
+    }
+    /// Opens the Masking panel's overlay options, where Show Pins and the tool overlay are, as a user does (nothing
+    /// in the Remove panel, or when they are open). They close when the panel that draws them goes away.
+    fn show_options(&mut self) {
+        if !self.has(FACE) && self.has(OPTIONS) {
+            self.click(OPTIONS);
+        }
+    }
+    /// Lets a popover that closed finish fading out: until then it is painted, but takes no click.
+    fn fade_out(&mut self) {
+        for _ in 0..40 {
+            self.frame(vec![]);
+        }
     }
     fn frame(&mut self, mut events: Vec<Event>) {
         assert_eq!(self.app.session.catalog.photos().count(), 2);
@@ -383,9 +399,13 @@ fn tool_overlay_escape_outside_absorption_and_tab_dismiss_without_running_or_ret
             assert_eq!(f.app.ui.toast, toast);
             f.unchanged(&document, &neighbors, false);
             if dismissal == 1 {
+                if panel == RightPanel::Masking && f.has(FACE) {
+                    f.key(Key::Escape); // the overlay options around the menu take an outside click of their own
+                }
                 f.click(AFTER);
                 assert_eq!(f.boundary_clicks, 1, "a fresh click reaches the actual underlying SDK button");
             }
+            f.show_options();
             f.choose(ToolOverlay::Never); // dismissal did not strand the opener
             f.unchanged(&document, &neighbors, false);
         }
@@ -487,6 +507,8 @@ fn tool_overlay_disabled_sizing_and_measurement_cannot_open_pick_or_replay_a_clo
                 f.unchanged(&document, &neighbors, false);
                 assert_eq!(f.app.ui.tool_overlay, ToolOverlay::Auto);
                 assert_eq!(f.app.ui.toast, toast);
+                f.fade_out();
+                f.show_options();
                 f.choose(ToolOverlay::Always);
                 f.unchanged(&document, &neighbors, false);
             }
@@ -513,6 +535,8 @@ fn tool_overlay_captured_rows_cannot_retarget_another_photo_or_the_other_reachab
             f.frame(vec![]);
             f.pointer(at, false);
             f.settle();
+            f.assert_closed(&old);
+            f.show_options();
             f.assert_closed(&old);
             assert!(f.has(FACE));
             assert_eq!(f.app.ui.tool_overlay, ToolOverlay::Auto);

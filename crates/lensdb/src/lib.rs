@@ -1,8 +1,10 @@
 //! Lens correction profiles: distortion, transverse chromatic aberration (TCA) and vignetting.
 //!
-//! - [`model`]: the radial models (distortion poly3 / poly5 / PTLens, TCA linear / poly3, vignetting `pa`), and the
-//!   least-squares conversion to the DNG opcode polynomials (`WarpRectilinear`, `FixVignetteRadial`) the pipeline
-//!   already applies in its single geometry resample.
+//! - [`model`]: the radial models (distortion poly3 / poly5 / PTLens, TCA linear / poly3, vignetting `pa`), and their
+//!   conversion to the DNG opcode form the pipeline already applies in its single geometry resample: a radial warp
+//!   polynomial (`WarpRectilinear`) from a least-squares fit, reweighted toward the largest errors when the plain
+//!   fit misses [`MAX_WARP_ERROR`], and shading (`FixVignetteRadial`) as a fitted gain polynomial or, when that
+//!   misses [`MAX_VIGNETTE_ERROR`], as the measured attenuation curve whose reciprocal is taken at render time.
 //! - [`LensDb`]: profiles read from lensfun-format XML files in a directory the user supplies. The lensfun database
 //!   is CC-BY-SA; it is never bundled with the code or the binary, only read at run time from where the user put it.
 //! - [`LensDb::find_camera`] / [`LensDb::find_lens`]: identification from EXIF make / model / lens model strings,
@@ -35,10 +37,23 @@ const MAX_FILES: usize = 2000;
 const MAX_PROFILE_COPY_BYTES: usize = 32 << 20;
 /// What one copied name costs besides its bytes: the `String` slot in its `Vec` and the allocator's header and rounding.
 const NAME_ALLOCATION: usize = std::mem::size_of::<String>() + 32;
-/// Largest radial error (half-diagonal units) accepted when converting a distortion to the DNG polynomial.
+/// Radial error (half-diagonal units) always accepted when converting a distortion to the DNG polynomial; a plain
+/// fit that misses it switches to the reweighted one.
 pub const MAX_WARP_ERROR: f64 = 0.001;
+/// Share of the displacement a warp removes that its radial error may reach, when that is above [`MAX_WARP_ERROR`].
+const WARP_ERROR_SHARE: f64 = 0.05;
+/// Largest radial error (half-diagonal units) accepted however strong the distortion.
+pub const MAX_STRONG_WARP_ERROR: f64 = 0.002;
 /// Largest relative error accepted when converting vignetting to the DNG polynomial.
 pub const MAX_VIGNETTE_ERROR: f64 = 0.01;
+
+/// The radial fit error accepted for a warp that removes up to `removed` of displacement (half-diagonal units).
+fn warp_error_limit(removed: f64) -> f64 {
+    if !removed.is_finite() {
+        return MAX_WARP_ERROR;
+    }
+    (WARP_ERROR_SHARE * removed).clamp(MAX_WARP_ERROR, MAX_STRONG_WARP_ERROR)
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Error {
@@ -114,11 +129,20 @@ pub struct Shot {
     pub height: f64,
 }
 
+/// A lensfun `<mount>` record: lenses made for one of the `compat` mounts also fit a camera on mount `name` (by an
+/// adapter, or because the mount takes the older one's lenses: a Canon EF-S body takes Canon EF lenses).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mount {
+    pub name: String,
+    pub compat: Vec<String>,
+}
+
 /// A set of lens and camera profiles.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LensDb {
     pub cameras: Vec<Camera>,
     pub lenses: Vec<Profile>,
+    pub mounts: Vec<Mount>,
 }
 
 impl LensDb {
@@ -154,12 +178,28 @@ impl LensDb {
         let cameras = root.children("camera").filter_map(camera).collect();
         let mut budget = MAX_PROFILE_COPY_BYTES;
         let lenses = root.children("lens").flat_map(|n| lens(n, &mut budget)).collect();
-        Ok(LensDb { cameras, lenses })
+        let mounts = root.children("mount").filter_map(mount).collect();
+        Ok(LensDb { cameras, lenses, mounts })
     }
 
     pub fn extend(&mut self, other: LensDb) {
         self.cameras.extend(other.cameras);
         self.lenses.extend(other.lenses);
+        self.mounts.extend(other.mounts);
+    }
+
+    /// The mounts whose lenses fit a camera on `mount`: `mount` itself, then the ones its `<mount>` records list as
+    /// compatible (the records may be in any file of the database), each once.
+    pub fn mounts_fitting<'a>(&'a self, mount: &'a str) -> Vec<&'a str> {
+        let mut out = vec![mount];
+        for m in self.mounts.iter().filter(|m| m.name.eq_ignore_ascii_case(mount)) {
+            for c in &m.compat {
+                if !out.iter().any(|o| o.eq_ignore_ascii_case(c)) {
+                    out.push(c);
+                }
+            }
+        }
+        out
     }
 
     pub fn is_empty(&self) -> bool {
@@ -195,6 +235,24 @@ impl LensDb {
         self.best_lens(lens_make, name, camera, |l| l.names_exactly(name))
     }
 
+    /// The profile of `camera`'s built-in lens, for a file that names no lens. `spec` is the lens text the file does
+    /// have, a [`spec_name`] ("8.8-36.8mm f/1.8-2.8") or nothing: with several profiles on the camera's mount (the
+    /// lens alone, the lens with a converter) its focal range picks one, and without it only a sole profile is taken.
+    /// A profile named by focal length ("18-46mm f/3.5-6.4") must have the words of `spec`, whole.
+    /// Profiles that fit the focal range equally well are ambiguous, and none is taken, nor is a profile whose mount
+    /// is not exactly the camera's, case included. `None` for a body whose lens can be changed, since any lens of its
+    /// mount could be on it: the database starts the mount name of a camera with a fixed lens with a lower-case letter
+    /// ("canonG7X"), a body's with a capital ("Canon EF"), see <https://lensfun.github.io/manual/latest/el_mount.html>.
+    pub fn find_built_in_lens(&self, spec: &str, camera: &Camera) -> Option<&Profile> {
+        if !camera.mount.starts_with(char::is_lowercase) {
+            return None;
+        }
+        let spec_words = words(spec);
+        let names_spec = |model: &String| spec_words.is_empty() || words(model).windows(spec_words.len()).any(|w| w == spec_words);
+        let eligible = |l: &Profile| l.mounts.contains(&camera.mount) && (!l.named_by_focal_length() || l.models.iter().any(names_spec));
+        self.fixed_lens_match(&tokens(spec), eligible).filter(|&(_, unique)| unique).map(|(p, _)| p)
+    }
+
     fn best_lens(&self, lens_make: Option<&str>, lens_model: &str, camera: Option<&Camera>, eligible: impl Fn(&Profile) -> bool) -> Option<&Profile> {
         let exif = tokens(lens_model);
         if exif.is_empty() {
@@ -223,29 +281,33 @@ impl LensDb {
 
     /// Compact cameras with a built-in lens: lensfun names the lens after the camera and gives it the camera's own
     /// mount, while EXIF reports only a focal / aperture range ("6.0-72.0 mm f/2.7-3.5"). Match by mount, then by
-    /// how much of the calibrated focal range lies inside the EXIF focal range.
+    /// how much of the calibrated focal range lies inside the EXIF focal range. `None` for a body whose lens can be
+    /// changed (a mount name that starts with a capital, see [`find_built_in_lens`](Self::find_built_in_lens)): a lens
+    /// the database does not know by name is not one of the mount's few profiles named without a focal length (#6058).
     fn find_fixed_lens(&self, exif: &[String], cam: &Camera) -> Option<&Profile> {
-        if cam.mount.is_empty() {
+        if !cam.mount.starts_with(char::is_lowercase) {
             return None;
         }
-        let cands: Vec<&Profile> = self
-            .lenses
-            .iter()
-            .filter(|l| l.mounts.iter().any(|m| m.eq_ignore_ascii_case(&cam.mount)))
-            .filter(|l| !l.models.iter().any(|m| tokens(m).iter().any(|t| t == "mm")))
-            .collect();
+        let eligible = |l: &Profile| l.mounts.iter().any(|m| m.eq_ignore_ascii_case(&cam.mount)) && !l.named_by_focal_length();
+        self.fixed_lens_match(exif, eligible).map(|(p, _)| p)
+    }
+
+    /// The `eligible` profile that best fits the focal range in `exif`, and whether no other profile scored as high.
+    fn fixed_lens_match(&self, exif: &[String], eligible: impl Fn(&Profile) -> bool) -> Option<(&Profile, bool)> {
+        let cands: Vec<&Profile> = self.lenses.iter().filter(|l| eligible(l)).collect();
         // an interchangeable mount has many lenses; a built-in lens has one or a few profiles
         if cands.is_empty() || cands.len() > MAX_FIXED_CANDIDATES {
             return None;
         }
         let Some((lo, hi)) = exif_focal_range(exif) else {
-            return (cands.len() == 1).then(|| cands[0]);
+            return (cands.len() == 1).then(|| (cands[0], true));
         };
         let (lo, hi) = (lo * 0.9, hi * 1.1);
         if !lo.is_finite() || !hi.is_finite() {
             return None;
         }
         let mut best: Option<(f64, &Profile)> = None;
+        let mut tied = false;
         for p in cands {
             let focals: Vec<f64> =
                 p.distortion.iter().map(|d| d.0).chain(p.tca.iter().map(|t| t.0)).chain(p.vignetting.iter().map(|v| v.focal)).collect();
@@ -253,11 +315,23 @@ impl LensDb {
                 continue;
             }
             let score = focals.iter().filter(|f| (lo..=hi).contains(*f)).count() as f64 / focals.len() as f64;
-            if score > 0.0 && best.is_none_or(|(s, b)| score > s || (score == s && b.crop_factor.is_none() && p.crop_factor.is_some())) {
-                best = Some((score, p));
+            if score <= 0.0 {
+                continue;
             }
+            match best {
+                Some((s, _)) if score < s => continue,
+                // a tie prefers a profile whose calibration crop is known
+                Some((s, b)) if score == s => {
+                    tied = true;
+                    if b.crop_factor.is_some() || p.crop_factor.is_none() {
+                        continue;
+                    }
+                }
+                _ => tied = false,
+            }
+            best = Some((score, p));
         }
-        best.map(|(_, p)| p)
+        best.map(|(_, p)| (p, !tied))
     }
 }
 
@@ -280,15 +354,22 @@ fn exif_focal_range(exif: &[String]) -> Option<(f64, f64)> {
     (lo.is_finite() && hi > 0.0).then_some((lo, hi))
 }
 
+fn open_profile(path: &Path) -> std::io::Result<std::fs::File> {
+    // The path can become a FIFO before open. Check the handle without waiting for a writer.
+    let mut options = std::fs::File::options();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    options.open(path)
+}
+
 fn read_capped(path: &Path) -> Result<String, Error> {
     use std::io::Read;
     let io = |e: std::io::Error| Error::Io(e.to_string());
-    // the pathname is checked before opening (opening a FIFO for reading blocks until a writer appears), then the
-    // opened file again: a link or FIFO swapped in after the pathname check is refused too
     if !std::fs::metadata(path).map_err(io)?.is_file() {
         return Err(Error::Io(format!("{}: not a regular file", path.display())));
     }
-    let file = std::fs::File::open(path).map_err(io)?;
+    let file = open_profile(path).map_err(io)?;
     let meta = file.metadata().map_err(io)?;
     if !meta.is_file() {
         return Err(Error::Io(format!("{}: not a regular file", path.display())));
@@ -302,6 +383,25 @@ fn read_capped(path: &Path) -> Result<String, Error> {
         return Err(Error::TooLarge);
     }
     Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The [`tokens`] of each word, a range and its "mm" being one word ("C1 - 18 - 46 mm f/3.5" → [c, 1], [], [18, 46, mm],
+/// [f, 3.5]).
+fn words(s: &str) -> Vec<Vec<String>> {
+    let mut words: Vec<String> = Vec::new();
+    let is_number = |s: &str| s.starts_with(|c: char| c.is_ascii_digit());
+    for part in s.to_lowercase().split_whitespace() {
+        let after_dash = part.trim_start_matches('-');
+        match words.last_mut().filter(|w| is_number(w.trim_start_matches(['f', '/']))) {
+            Some(number)
+                if part.starts_with("mm") || after_dash.is_empty() || is_number(after_dash) && (part.starts_with('-') || number.ends_with('-')) =>
+            {
+                number.push_str(part)
+            }
+            _ => words.push(part.to_string()),
+        }
+    }
+    words.iter().map(|w| tokens(w)).collect()
 }
 
 /// Lower-case word tokens; letters and digits are split ("24-105mm" → 24, 105, mm), decimals kept ("2.8").
@@ -391,6 +491,11 @@ fn camera(n: &xml::Node) -> Option<Camera> {
         mount: xml::kid_text(n, "mount").unwrap_or_default(),
         crop_factor: crop_of(xml::kid_text(n, "cropfactor").as_deref()),
     })
+}
+
+fn mount(n: &xml::Node) -> Option<Mount> {
+    let compat = n.children("compat").map(|c| c.text().trim().to_string()).filter(|c| !c.is_empty()).collect();
+    Some(Mount { name: xml::kid_text(n, "name")?, compat })
 }
 
 fn crop_of(s: Option<&str>) -> Option<f64> {
@@ -535,6 +640,11 @@ impl Profile {
         !want.is_empty() && self.models.iter().any(|m| tokens(m) == want)
     }
 
+    /// Whether one of the profile's names states a focal length ("18-55mm f/3.5-5.6"), not just a camera.
+    fn named_by_focal_length(&self) -> bool {
+        self.models.iter().any(|m| tokens(m).iter().any(|t| t == "mm"))
+    }
+
     /// Distortion ratio `r_d / r_u` at lensfun radius `r` for `focal` (1 when the profile has none).
     pub fn distortion_ratio(&self, focal: f64, r: f64) -> f64 {
         if !self.rectilinear {
@@ -551,11 +661,15 @@ impl Profile {
     /// Vignetting attenuation at radius `r` (half-diagonal units): linear in focal length, in stops of aperture and
     /// in 1 / distance between the calibrated points.
     pub fn vignetting_attenuation(&self, focal: f64, aperture: Option<f64>, distance: Option<f64>, r: f64) -> Option<f64> {
+        Some(self.vignetting_model(focal, aperture, distance)?.attenuation(r))
+    }
+
+    fn vignetting_model(&self, focal: f64, aperture: Option<f64>, distance: Option<f64>) -> Option<Vignetting> {
         let mut focals: Vec<f64> = self.vignetting.iter().map(|v| v.focal).collect();
         focals.sort_by(f64::total_cmp);
         focals.dedup();
         let (lo, hi, t) = bracket(&focals, focal)?;
-        let at = |f: f64| -> Option<f64> {
+        let at = |f: f64| -> Option<Vignetting> {
             let pts: Vec<&VignettingPoint> = self.vignetting.iter().filter(|v| v.focal == f).collect();
             // the calibrated distance nearest the shot's (in 1/d; infinity when unknown)
             let inv = |d: f64| 1.0 / d.max(0.01);
@@ -567,16 +681,18 @@ impl Profile {
             // unknown aperture: the widest calibrated one (the strongest falloff)
             let n = aperture.filter(|a| *a > 0.0).map_or(stops.first().copied()?, f64::log2);
             let (i, j, u) = bracket(&stops, n)?;
-            let (a, b) = (at_d.get(i)?.model.attenuation(r), at_d.get(j)?.model.attenuation(r));
-            Some(a + (b - a) * u)
+            Some(at_d.get(i)?.model.lerp(at_d.get(j)?.model, u))
         };
         let (a, b) = (at(*focals.get(lo)?)?, at(*focals.get(hi)?)?);
-        Some(a + (b - a) * t)
+        Some(a.lerp(b, t))
     }
 
-    /// The correction for `shot`, as the DNG opcode polynomials the pipeline applies, centred on the image.
-    /// Distortion and TCA are combined per plane (R, G, B); a model the polynomial can't follow closely
-    /// ([`MAX_WARP_ERROR`], [`MAX_VIGNETTE_ERROR`]) or that would fold the image is left out.
+    /// The correction for `shot`, centred on the image, with warp and shading fitted independently.
+    /// Distortion and TCA are combined per plane (R, G, B); a model the polynomial can't follow closely enough or
+    /// that would fold the image is left out. The warp polynomial comes from a least-squares fit, reweighted for all
+    /// planes when any plane's plain fit misses [`MAX_WARP_ERROR`]. A plane's error may then reach a twentieth of the
+    /// largest displacement it removes, never more than [`MAX_STRONG_WARP_ERROR`]. Shading is a gain polynomial, or,
+    /// when none follows it, the attenuation curve itself (its reciprocal is taken at render time).
     /// An unknown or invalid calibration crop factor cannot be converted.
     pub fn correction(&self, shot: &Shot) -> Option<EmbeddedLens> {
         let (w, h) = (shot.width, shot.height);
@@ -594,28 +710,60 @@ impl Profile {
         let mut lens = EmbeddedLens::default();
         let has_dist = self.rectilinear && !self.distortion.is_empty();
         if has_dist || !self.tca.is_empty() {
-            let plane = |ch: usize| -> Option<[f64; 6]> {
-                let ratio = |r: f64| {
-                    let rl = r * to_dist;
-                    let d = self.distortion_ratio(f, rl);
-                    d * self.tca_ratio(f, ch, rl * d)
-                };
-                let (k, err) = model::fit_even4(ratio)?;
-                (err <= MAX_WARP_ERROR).then_some([k[0], k[1], k[2], k[3], 0.0, 0.0])
+            let ratio = |ch: usize, r: f64| {
+                let rl = r * to_dist;
+                let d = self.distortion_ratio(f, rl);
+                d * self.tca_ratio(f, ch, rl * d)
             };
-            if let (Some(r), Some(g), Some(b)) = (plane(0), plane(1), plane(2)) {
-                lens.warp = Some(EmbeddedWarp { planes: [r, g, b], center, radius });
+            // All planes use one fit method: planes fitted differently would differ by more than the
+            // calibrated lateral CA. If any plane misses the limit with plain least squares, all are reweighted.
+            let fit = |method: model::WarpFit| -> Option<[[f64; 6]; 3]> {
+                let mut planes = [[0.0; 6]; 3];
+                for (ch, plane) in planes.iter_mut().enumerate() {
+                    let plane_ratio = |r| ratio(ch, r);
+                    let (k, err) = model::fit_even4_as(&plane_ratio, method)?;
+                    if err > warp_error_limit(model::max_displacement(&plane_ratio)) {
+                        return None;
+                    }
+                    *plane = [k[0], k[1], k[2], k[3], 0.0, 0.0];
+                }
+                Some(planes)
+            };
+            let plain_fits = (0..3).map(|ch| model::fit_even4_as(&|r| ratio(ch, r), model::WarpFit::Plain)).collect::<Option<Vec<_>>>();
+            let method = match plain_fits {
+                Some(fits) if fits.iter().all(|(_, err)| *err <= MAX_WARP_ERROR) => Some(model::WarpFit::Plain),
+                Some(_) => Some(model::WarpFit::Reweighted),
+                None => None,
+            };
+            if let Some(planes) = method.and_then(fit) {
+                lens.warp = Some(EmbeddedWarp { planes, center, radius });
             }
         }
-        if !self.vignetting.is_empty() {
-            let att = |r: f64| self.vignetting_attenuation(f, shot.aperture, shot.distance, r * to_vig).unwrap_or(1.0);
-            if let Some((k, err)) = model::fit_gain5(|r| 1.0 / att(r).max(0.05))
-                && err <= MAX_VIGNETTE_ERROR
-            {
-                lens.vignette = Some(EmbeddedVignette { k, center, radius });
-            }
+        if let Some(model) = self.vignetting_model(f, shot.aperture, shot.distance) {
+            lens.vignette = model.to_vignette(to_vig, center, radius);
         }
         (lens.warp.is_some() || lens.vignette.is_some()).then_some(lens)
+    }
+}
+
+impl Vignetting {
+    fn to_vignette(self, scale: f64, center: Point, radius: f64) -> Option<EmbeddedVignette> {
+        let gain = |r: f64| 1.0 / self.attenuation(r * scale).max(EmbeddedVignette::MIN_ATTENUATION);
+        let (k, error) = model::fit_gain5(gain)?;
+        if error <= MAX_VIGNETTE_ERROR {
+            return Some(EmbeddedVignette { k: k.into(), center, radius });
+        }
+
+        // A gain polynomial cannot follow the knee where strong shading reaches the gain cap.
+        // Carry the measured attenuation in half-diagonal units and take its reciprocal at render time.
+        let attenuation = [self.k1 * scale.powi(2), self.k2 * scale.powi(4), self.k3 * scale.powi(6)];
+        // Bound cancellation in the f32 shader: even at the 0.05 floor, rounding a sum
+        // of this size over the unit radius stays comfortably within the 1% gain tolerance.
+        (attenuation.iter().map(|x| x.abs()).sum::<f64>() <= 128.0).then_some(EmbeddedVignette {
+            k: lightcraft_develop::VignettePolynomial::Attenuation { attenuation },
+            center,
+            radius,
+        })
     }
 }
 

@@ -181,7 +181,7 @@ fn verify_texture(h: &Headless, id: PhotoId) {
     // Fresh direct CPU render: no candidate job/hash/source/preview cache helpers.
     let expected = lightcraft_engine::pipeline::render(&source, &info, &p.develop, &req).image;
     assert_eq!(tex.size, [expected.width, expected.height]);
-    assert_eq!(tex.pixels.as_ref().unwrap().pixels.iter().flat_map(|c| c.to_array()).collect::<Vec<_>>(), expected.as_bytes());
+    assert_eq!(tex.cpu_image().unwrap().pixels.iter().flat_map(|c| c.to_array()).collect::<Vec<_>>(), expected.as_bytes());
 }
 
 fn real() {
@@ -263,7 +263,7 @@ fn real() {
         .filter_map(|(slot, t)| {
             if let Slot::Thumb(id) = slot {
                 let mut hash = 0xcbf29ce484222325u64;
-                for color in &t.pixels.as_ref().unwrap().pixels {
+                for color in &t.cpu_image().unwrap().pixels {
                     for b in color.to_array() {
                         hash = (hash ^ b as u64).wrapping_mul(0x100000001b3);
                     }
@@ -313,13 +313,13 @@ fn real() {
         println!("scroll,not_applicable=bounded_batch_fits_view");
     }
     let id = PhotoId(1);
-    let old = h.app.renderer.thumb(id).unwrap().pixels.as_ref().unwrap().clone();
+    let old = h.app.renderer.thumb(id).unwrap().cpu_image().unwrap();
     let mut edit = (*h.app.session.catalog.photo(id).unwrap().develop).clone();
     edit.light.exposure += 0.5;
     let undo = h.app.session.catalog.apply(Op::SetDevelop { id, settings: Arc::new(edit), label: "audit".into(), edited: None }).unwrap();
     request_thumb(&mut h.app, id, 256, 20);
     assert!(h.settle(Duration::from_secs(120)));
-    let edited = h.app.renderer.thumb(id).unwrap().pixels.as_ref().unwrap().clone();
+    let edited = h.app.renderer.thumb(id).unwrap().cpu_image().unwrap();
     assert_ne!(old.pixels, edited.pixels, "edit must change actual rendered pixels");
     if std::env::var_os("VERIFY_PIXELS").is_some() {
         verify_texture(&h, id);
@@ -334,7 +334,7 @@ fn real() {
     h.app.session.catalog.apply(undo).unwrap();
     request_thumb(&mut h.app, id, 256, 20);
     assert!(h.settle(Duration::from_secs(120)));
-    assert_eq!(old.pixels, h.app.renderer.thumb(id).unwrap().pixels.as_ref().unwrap().pixels, "undo restores pixels");
+    assert_eq!(old.pixels, h.app.renderer.thumb(id).unwrap().cpu_image().unwrap().pixels, "undo restores pixels");
     if std::env::var_os("VERIFY_PIXELS").is_some() {
         verify_texture(&h, id);
         println!("oracle,edit_and_undo_match_fresh_pixels=true");

@@ -13,3 +13,6 @@ lightcraft-raster = { workspace = true }
 siphasher = { workspace = true }
 craft-image-codecs = { workspace = true }
 log = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }

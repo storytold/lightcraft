@@ -166,6 +166,61 @@ struct Pass {
     few: f32,
 }
 
+/// Keep only a patch height of horizontal sums, reusing the rows across offsets.
+/// Each new offset fills all the rows before it yields its first complete patch.
+struct PatchSums {
+    distances: Vec<f32>,
+    rows: Vec<Vec<f32>>,
+    sums: Vec<f32>,
+}
+
+impl PatchSums {
+    fn new(width: usize, span: usize) -> Self {
+        Self { distances: vec![0.0; width + span - 1], rows: vec![vec![0.0; width]; span], sums: vec![0.0; width] }
+    }
+
+    /// Compare rows at a and b, including the patch margins. Once a full patch fits, return
+    /// its output row number and the squared distance at each centre across the row.
+    fn push(&mut self, guide: &[Vec<f32>], a: usize, b: usize, width: usize, line: usize) -> Option<(usize, &[f32])> {
+        let span = self.rows.len();
+        let stride = width + span - 1;
+        let distances = self.distances.get_mut(..stride)?;
+        distances.fill(0.0);
+        for plane in guide {
+            let at = |start| plane.get(start..start + stride).unwrap_or_default();
+            for ((sum, x), y) in distances.iter_mut().zip(at(a)).zip(at(b)) {
+                *sum += (x - y) * (x - y);
+            }
+        }
+        // Sum the patch first along the rows, then down the columns.
+        self.rows.rotate_left(1);
+        for (dst, window) in self.rows.last_mut()?.iter_mut().zip(distances.windows(span)) {
+            *dst = window.iter().sum();
+        }
+        let y = (line + 1).checked_sub(span)?;
+        let sums = self.sums.get_mut(..width)?;
+        sums.fill(0.0);
+        for row in &self.rows {
+            for (dst, value) in sums.iter_mut().zip(row) {
+                *dst += value;
+            }
+        }
+        Some((y, sums))
+    }
+}
+
+/// Add one end of a matching pair to the other end's average.
+fn add_match(num: &mut [Vec<f32>], den: &mut [f32], data: &[Vec<f32>], cell: usize, neighbour: usize, weight: f32) {
+    if let Some(dn) = den.get_mut(cell) {
+        *dn += weight;
+    }
+    for (nu, plane) in num.iter_mut().zip(data) {
+        if let (Some(nu), Some(value)) = (nu.get_mut(cell), plane.get(neighbour)) {
+            *nu += weight * value;
+        }
+    }
+}
+
 /// One pass: every cell becomes the weighted average of the cells within `radius` whose patch (`2 · half + 1` cells
 /// on a side), over all planes, is like its own. `guide` holds the planes the patches are compared on, `data` the
 /// planes that are averaged (the same ones in the first pass). Weights are `exp(-(excess) / h)`, `excess` being how
@@ -176,80 +231,51 @@ fn pass(guide: &[Vec<f32>], data: &[Vec<f32>], t: usize, p: &Pass) -> Vec<Vec<f3
     let wd = t + 2 * pad;
     let guide: Vec<Vec<f32>> = guide.iter().map(|p| padded(p, t, pad)).collect();
     let data: Vec<Vec<f32>> = data.iter().map(|p| padded(p, t, pad)).collect();
-    let (n, region, span) = (t * t, t + 2 * half, 2 * half + 1);
+    let (n, span) = (t * t, 2 * half + 1);
     let planes = data.len().max(1);
     let mut num = vec![vec![0f32; n]; planes];
     let mut den = vec![0f32; n];
     let mut num_l = vec![vec![0f32; n]; if loose > 0.0 { planes } else { 0 }];
     let mut den_l = vec![0f32; if loose > 0.0 { n } else { 0 }];
-    let (mut d, mut rows) = (vec![0f32; region * region], vec![0f32; region * t]);
+    let mut patches = PatchSums::new(t + radius, span);
     let norm = 1.0 / ((span * span) as f32 * guide.len().max(1) as f32);
     let r = radius as isize;
-    for oy in -r..=r {
-        for ox in -r..=r {
-            if ox == 0 && oy == 0 {
-                continue;
-            }
-            let shift = oy * wd as isize + ox;
-            // squared differences over the planes, for the cells and the ring round them the patch reaches
-            for j in 0..region {
-                let base = (j + pad - half) * wd + pad - half;
-                for i in 0..region {
-                    let pos = base + i;
-                    let other = (pos as isize + shift) as usize;
-                    let mut s = 0f32;
-                    for p in &guide {
-                        let (a, b) = (p.get(pos).copied().unwrap_or(0.0), p.get(other).copied().unwrap_or(0.0));
-                        s += (a - b) * (a - b);
-                    }
-                    if let Some(v) = d.get_mut(j * region + i) {
-                        *v = s;
-                    }
-                }
-            }
-            // the sum over each cell's patch: along rows, then down columns
-            for j in 0..region {
-                for x in 0..t {
-                    let k = j * region + x;
-                    let s: f32 = (0..span).map(|i| d.get(k + i).copied().unwrap_or(0.0)).sum();
-                    if let Some(v) = rows.get_mut(j * t + x) {
-                        *v = s;
-                    }
-                }
-            }
-            for y in 0..t {
-                for x in 0..t {
-                    let k = y * t + x;
-                    let patch = (0..span).map(|j| rows.get(k + j * t).copied().unwrap_or(0.0)).sum::<f32>() * norm;
+    // The distance from A to B is also the distance from B to A. Visit just one offset
+    // of each pair, extending the rectangle to cover BOTH centres' tiles. At an edge a
+    // reflected sample still contributes to its neighbour but has no output cell itself.
+    for oy in 0..=radius {
+        for ox in (if oy == 0 { 1 } else { -r })..=r {
+            let (ax, bx) = (ox.max(0) as usize, (-ox).max(0) as usize);
+            let (width, height) = (t + ax + bx, t + oy);
+            let lines = height + 2 * half;
+            // A is at (x - ax, y - oy) and B at (x - bx, y). The patch ring starts
+            // another half-patch earlier in the padded planes.
+            let a = (radius - oy) * wd + radius - ax;
+            let b = radius * wd + radius - bx;
+            for j in 0..lines {
+                let Some((y, sums)) = patches.push(&guide, a + j * wd, b + j * wd, width, j) else { continue };
+                for (x, sum) in sums.iter().enumerate() {
+                    let patch = sum * norm;
                     let excess = (patch - floor).max(0.0);
                     let wide = if loose > 0.0 { loose } else { 1.0 };
                     // beyond this the weight is below 5e-5: not worth the exponential and the sums
                     if excess > 10.0 * h * wide {
                         continue;
                     }
-                    let pos = (y + pad) * wd + x + pad;
-                    let other = (pos as isize + shift) as usize;
+                    let centre = (y + half) * wd + x + half;
+                    let share = |num: &mut [Vec<f32>], den: &mut [f32], w| {
+                        if (ax..ax + t).contains(&x) && (oy..oy + t).contains(&y) {
+                            add_match(num, den, &data, (y - oy) * t + x - ax, b + centre, w);
+                        }
+                        if (bx..bx + t).contains(&x) && y < t {
+                            add_match(num, den, &data, y * t + x - bx, a + centre, w);
+                        }
+                    };
                     if excess <= 10.0 * h {
-                        let w = (-excess / h).exp();
-                        if let Some(dn) = den.get_mut(k) {
-                            *dn += w;
-                        }
-                        for (nu, p) in num.iter_mut().zip(&data) {
-                            if let (Some(nu), Some(v)) = (nu.get_mut(k), p.get(other)) {
-                                *nu += w * v;
-                            }
-                        }
+                        share(&mut num, &mut den, (-excess / h).exp());
                     }
                     if loose > 0.0 {
-                        let w = (-excess / (h * loose)).exp();
-                        if let Some(dn) = den_l.get_mut(k) {
-                            *dn += w;
-                        }
-                        for (nu, p) in num_l.iter_mut().zip(&data) {
-                            if let (Some(nu), Some(v)) = (nu.get_mut(k), p.get(other)) {
-                                *nu += w * v;
-                            }
-                        }
+                        share(&mut num_l, &mut den_l, (-excess / (h * loose)).exp());
                     }
                 }
             }
@@ -361,6 +387,41 @@ mod tests {
                     .collect()
             })
             .collect()
+    }
+
+    /// Compare a tile with a direct search centred on every output cell. In particular, a
+    /// neighbour outside the tile must count once per reflection, even at a corner.
+    #[test]
+    fn shared_weights_match_a_full_search_including_the_reflected_border() {
+        let param = Pass { radius: 3, half: 1, h: 1.0, floor: 0.0, loose: 0.0, few: 0.0 };
+        for t in [2, 7] {
+            let guide = noisy(t, 3.0, 7);
+            let data = noisy(t, 1.0, 19);
+            let result = pass(&guide[..1], &data, t, &param);
+            let cell = |x, y| reflect(y, t) * t + reflect(x, t);
+            for k in 0..t * t {
+                let (x, y) = ((k % t) as isize, (k / t) as isize);
+                let (mut sum, mut weight) = (0.0, 0.0);
+                for oy in -3..=3 {
+                    for ox in -3..=3 {
+                        let mut delta = 0.0;
+                        for j in -1..=1 {
+                            for i in -1..=1 {
+                                let at = |x, y| guide[0][cell(x + i, y + j)];
+                                delta += (at(x, y) - at(x + ox, y + oy)).powi(2);
+                            }
+                        }
+                        let d = delta / 9.0;
+                        if d <= 10.0 {
+                            let w = (-d).exp();
+                            weight += w;
+                            sum += w * data[2][cell(x + ox, y + oy)];
+                        }
+                    }
+                }
+                assert!((result[2][k] - sum / weight).abs() < 1e-5, "at ({x}, {y}) in {t}×{t}");
+            }
+        }
     }
 
     /// The deviation of the planes' values around `level`.

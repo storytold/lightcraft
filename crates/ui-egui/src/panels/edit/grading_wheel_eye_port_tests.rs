@@ -213,11 +213,11 @@ fn grading_eye_primary_release_changes_actual_preview_only_and_never_resets_whee
         let shown = h.preview();
         let pos = h.rect("shadows").center();
         h.pointer(pos, PointerButton::Primary, true);
-        assert_eq!(h.app.ui.grading_hidden_for(h.photo), [false; 3], "not on press");
+        assert_eq!(h.app.ui.grading_hidden_for(h.photo), [false; 4], "not on press");
         assert_eq!(h.durable(), before);
         h.pointer(pos, PointerButton::Primary, false);
         h.settle();
-        assert_eq!(h.app.ui.grading_hidden_for(h.photo), [true, false, false]);
+        assert_eq!(h.app.ui.grading_hidden_for(h.photo), [true, false, false, false]);
         let hidden = h.preview();
         assert_eq!(hidden.settings.grading.shadows.sat, 0.0);
         assert_eq!(hidden.settings.grading.midtones.sat, 50.0);
@@ -232,7 +232,7 @@ fn grading_eye_primary_release_changes_actual_preview_only_and_never_resets_whee
         assert_eq!(h.preview().settings.grading.shadows.sat, 60.0);
         // Another rapid click must toggle preview, not the native double-click reset.
         h.click("shadows");
-        assert_eq!(h.app.ui.grading_hidden_for(h.photo), [true, false, false]);
+        assert_eq!(h.app.ui.grading_hidden_for(h.photo), [true, false, false, false]);
         assert_eq!(h.durable(), before);
     }
 }
@@ -244,11 +244,11 @@ fn grading_eye_enter_and_space_reach_the_same_preview_action_without_hover() {
         let before = h.durable();
         h.tab_to("shadows");
         h.tap(Key::Enter);
-        assert_eq!(h.app.ui.grading_hidden_for(h.photo), [true, false, false]);
+        assert_eq!(h.app.ui.grading_hidden_for(h.photo), [true, false, false, false]);
         h.tap(Key::Space);
-        assert_eq!(h.app.ui.grading_hidden_for(h.photo), [false; 3]);
+        assert_eq!(h.app.ui.grading_hidden_for(h.photo), [false; 4]);
         h.tap(Key::Escape);
-        assert_eq!(h.app.ui.grading_hidden_for(h.photo), [false; 3]);
+        assert_eq!(h.app.ui.grading_hidden_for(h.photo), [false; 4]);
         assert_eq!(h.durable(), before);
     }
 }
@@ -259,14 +259,14 @@ fn grading_eye_wheels_and_photos_have_separate_temporary_preview_flags() {
     let before = h.durable();
     h.click("shadows");
     h.click("highlights");
-    assert_eq!(h.app.ui.grading_hidden_for(h.photos[0]), [true, false, true]);
-    assert_eq!(h.app.ui.grading_hidden_for(h.photos[1]), [false; 3]);
+    assert_eq!(h.app.ui.grading_hidden_for(h.photos[0]), [true, false, true, false]);
+    assert_eq!(h.app.ui.grading_hidden_for(h.photos[1]), [false; 4]);
     h.photo = h.photos[1];
     h.settle();
     assert_eq!(h.preview().settings.grading.shadows.sat, 60.0);
     h.click("midtones");
-    assert_eq!(h.app.ui.grading_hidden_for(h.photos[1]), [false, true, false]);
-    assert_eq!(h.app.ui.grading_hidden_for(h.photos[0]), [false; 3], "existing UI only retains flags for the current photo");
+    assert_eq!(h.app.ui.grading_hidden_for(h.photos[1]), [false, true, false, false]);
+    assert_eq!(h.app.ui.grading_hidden_for(h.photos[0]), [false; 4], "existing UI only retains flags for the current photo");
     assert_eq!(h.durable(), before);
 }
 
@@ -306,8 +306,8 @@ fn grading_eye_cancelled_pointer_and_keyboard_gestures_never_edit_or_retarget() 
             }
         }
         h.settle();
-        assert_eq!(h.app.ui.grading_hidden_for(h.photos[0]), [false; 3], "{cancel}");
-        assert_eq!(h.app.ui.grading_hidden_for(h.photos[1]), [false; 3], "{cancel}");
+        assert_eq!(h.app.ui.grading_hidden_for(h.photos[0]), [false; 4], "{cancel}");
+        assert_eq!(h.app.ui.grading_hidden_for(h.photos[1]), [false; 4], "{cancel}");
         assert_eq!(h.durable(), before, "{cancel}: native wheel drag/reset must never run");
     }
 }
@@ -344,7 +344,7 @@ fn grading_eye_native_sizing_and_sdk_measurement_publish_no_eye_or_preview_edits
                 assert!(!rects.iter().any(|(n, _)| n.starts_with("wheelEye:")) && !hits.iter().any(|(n, _)| n.starts_with("wheelEye:")));
                 assert_eq!(h.durable(), before);
                 assert_eq!(h.app.session.journal, journal);
-                assert_eq!(h.app.ui.grading_hidden_for(h.photo), [false; 3]);
+                assert_eq!(h.app.ui.grading_hidden_for(h.photo), [false; 4]);
             };
             if native {
                 let mut child = ui.new_child(egui::UiBuilder::new().sizing_pass().invisible());
@@ -357,10 +357,10 @@ fn grading_eye_native_sizing_and_sdk_measurement_publish_no_eye_or_preview_edits
         assert!(callbacks > 0);
         h.settle();
         assert_eq!(h.hit("shadows").id, eye.id);
-        assert_eq!(h.app.ui.grading_hidden_for(h.photo), [false; 3]);
+        assert_eq!(h.app.ui.grading_hidden_for(h.photo), [false; 4]);
         assert_eq!(h.app.session.journal, journal);
         h.click("shadows");
-        assert_eq!(h.app.ui.grading_hidden_for(h.photo), [true, false, false]);
+        assert_eq!(h.app.ui.grading_hidden_for(h.photo), [true, false, false, false]);
         assert_eq!(h.durable(), before);
         assert_eq!(h.app.session.journal, journal);
     }
@@ -376,7 +376,7 @@ fn grading_eye_inherited_disabled_scope_refuses_pointer_and_keyboard() {
     h.click("shadows");
     h.tap(Key::Enter);
     h.tap(Key::Space);
-    assert_eq!(h.app.ui.grading_hidden_for(h.photo), [false; 3]);
+    assert_eq!(h.app.ui.grading_hidden_for(h.photo), [false; 4]);
     assert_eq!(h.durable(), before);
     let id = h.hit("shadows").id;
     assert!(h.elements.iter().find(|element| element.id == id).unwrap().facts.as_ref().unwrap().disabled);
@@ -415,7 +415,7 @@ fn grading_preview_hide_two_wheels_switch_layout_restore_one_then_return_without
     h.tap(Key::Space);
     mode(&mut h, "3way");
     assert_eq!(h.hits.iter().filter(|(k, _)| k.starts_with("wheelEye:")).count(), 3);
-    assert_eq!(h.app.ui.grading_hidden_for(h.photo), [false, false, true]);
+    assert_eq!(h.app.ui.grading_hidden_for(h.photo), [false, false, true, false]);
     let partial = h.preview();
     assert_eq!(partial.settings.grading.shadows.sat, 60.0);
     assert_eq!(partial.settings.grading.highlights.sat, 0.0);
@@ -441,7 +441,7 @@ fn grading_all_preview_masks_match_complete_loupe_request_and_each_eye_descripti
             h.click(GRADING_WHEELS[(prev ^ mask).trailing_zeros() as usize].0);
         }
         prev = mask;
-        let hidden = [mask & 1 != 0, mask & 2 != 0, mask & 4 != 0];
+        let hidden = [mask & 1 != 0, mask & 2 != 0, mask & 4 != 0, false];
         assert_eq!(h.app.ui.grading_hidden_for(h.photo), hidden);
         let mut expected = baseline.clone();
         if hidden[0] {
@@ -462,7 +462,8 @@ fn grading_all_preview_masks_match_complete_loupe_request_and_each_eye_descripti
         }
         let mut owners = std::collections::HashSet::new();
         let mut descriptions = std::collections::HashSet::new();
-        for (i, (key, label)) in GRADING_WHEELS.into_iter().enumerate() {
+        // the Global eye is not mounted in 3-Way
+        for (i, (key, label)) in GRADING_WHEELS.into_iter().take(3).enumerate() {
             let id = h.hit(key).id;
             assert!(owners.insert(id));
             let node = &h.nodes[&id];
@@ -499,7 +500,7 @@ fn grading_cancelled_eye_releases_overlap_for_ordinary_wheel_drag_end_and_double
     h.pointer(center, PointerButton::Primary, false);
     h.settle();
     assert_eq!(h.durable(), before);
-    assert_eq!(h.app.ui.grading_hidden_for(h.photo), [false; 3]);
+    assert_eq!(h.app.ui.grading_hidden_for(h.photo), [false; 4]);
     let undo = h.app.session.undo.len();
     let at = center + vec2(18.0, -18.0);
     h.pointer(center, PointerButton::Primary, true);
@@ -522,5 +523,45 @@ fn grading_cancelled_eye_releases_overlap_for_ordinary_wheel_drag_end_and_double
     let wheel = h.preview().settings.grading.shadows;
     assert_eq!((wheel.hue, wheel.sat), (0.0, 0.0));
     assert!(h.app.session.interaction.is_none());
-    assert_eq!(h.app.ui.grading_hidden_for(h.photo), [false; 3]);
+    assert_eq!(h.app.ui.grading_hidden_for(h.photo), [false; 4]);
+}
+
+#[test]
+fn grading_cancelled_global_eye_press_never_edits_or_hides_and_releases_the_global_wheel() {
+    for cancel in ["outside", "escape", "blur"] {
+        let mut h = Frames::new("global");
+        let before = h.durable();
+        let eye = h.rect("global").center();
+        let wheel = h.rects.iter().find(|(n, _)| n == "wheel:global").unwrap().1.center();
+        h.frame(vec![Event::PointerMoved(eye)]);
+        h.pointer(eye, PointerButton::Primary, true);
+        assert_eq!(h.last_eye_down, Some(h.hit("global").id), "{cancel}");
+        match cancel {
+            "outside" => h.pointer(wheel, PointerButton::Primary, false),
+            "escape" => {
+                h.tap(Key::Escape);
+                h.pointer(eye, PointerButton::Primary, false);
+            }
+            _ => {
+                h.frame(vec![Event::WindowFocused(false)]);
+                h.pointer(eye, PointerButton::Primary, false);
+            }
+        }
+        h.settle();
+        assert_eq!(h.app.ui.grading_hidden_for(h.photo), [false; 4], "{cancel}");
+        assert_eq!(h.durable(), before, "{cancel}: neither the eye nor the native wheel may act");
+        // the eye's press left the wheel free: an ordinary drag edits only the global wheel, once
+        let undo = h.app.session.undo.len();
+        let at = wheel + vec2(18.0, -18.0);
+        h.pointer(wheel, PointerButton::Primary, true);
+        h.frame(vec![Event::PointerMoved(at)]);
+        assert!(h.app.session.interaction.is_some(), "{cancel}");
+        h.pointer(at, PointerButton::Primary, false);
+        h.settle();
+        assert!(h.app.session.interaction.is_none(), "{cancel}");
+        assert_eq!(h.app.session.undo.len(), undo + 1, "{cancel}");
+        let grading = h.app.session.catalog.photo(h.photo).unwrap().develop.grading;
+        assert!(grading.global.sat > 0.0, "{cancel}");
+        assert_eq!((grading.shadows.sat, grading.midtones.sat, grading.highlights.sat), (60.0, 50.0, 40.0), "{cancel}");
+    }
 }

@@ -28,7 +28,7 @@ impl FileSource {
         if !std::fs::metadata(path).map_err(|e| e.to_string())?.is_file() {
             return Err("SQLite catalog must be a regular file".into());
         }
-        let mut file = File::open(path).map_err(|e| e.to_string())?;
+        let mut file = crate::read_file::open_for_read(path).map_err(|e| e.to_string())?;
         let before = file.metadata().map_err(|e| e.to_string())?;
         if !before.is_file() {
             return Err("SQLite catalog must be a regular file".into());

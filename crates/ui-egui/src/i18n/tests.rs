@@ -1,5 +1,17 @@
 use super::*;
 
+/// Given the macOS window full-screen row, When the window is full screen, Then the label it shows
+/// ("Exit Full Screen", returned by `live_label` as a message key, named by no `tr("…")` literal)
+/// is one of the messages the translation-gaps report asks every language for.
+#[test]
+fn the_exit_full_screen_label_is_a_message_the_gaps_report_asks_for() {
+    assert!(
+        plain_messages().contains(crate::menus::menubar::EXIT_FULL_SCREEN),
+        "the gaps report never asks for {:?}",
+        crate::menus::menubar::EXIT_FULL_SCREEN
+    );
+}
+
 /// Each language through its menu command and the control channel's locale tags, saved by its
 /// code: built-in labels follow it, user values and ids don't, the window paints its text and
 /// the bundled fonts have its letters.
@@ -85,7 +97,7 @@ fn catalogs_load() {
 
 /// `locales/*.json`, sorted.
 fn catalog_files() -> Vec<std::path::PathBuf> {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("locales");
+    let dir = lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("locales");
     let mut files: Vec<std::path::PathBuf> =
         std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path()).filter(|path| path.extension().is_some_and(|ext| ext == "json")).collect();
     files.sort();
@@ -210,7 +222,7 @@ fn locale_tags_normalize() {
     assert_eq!(Locale::parse_tag("xx"), None);
 }
 
-/// The web host's "Auto" (issue #2085): the browser's `navigator.languages` in order, first
+/// The hosts' "Auto" (issue #2085): the browser's `navigator.languages`, or the system's languages, in order, first
 /// shipped language wins, unsupported tags are skipped, an empty or foreign list stays English
 /// ([`default_language`] fallback).
 #[test]
@@ -222,6 +234,9 @@ fn locale_from_tags_takes_the_first_shipped_language() {
     assert_eq!(locale_from_tags(&["zh-TW".into(), "en".into()]), Some(Locale::ZhHant));
     assert_eq!(locale_from_tags(&["ja_JP.UTF-8".into(), "en".into()]), Some(Locale::Ja));
     assert_eq!(locale_from_tags(&["pt".into(), "pt-BR".into()]), Some(Locale::PtBr));
+    // A language set up with a region it has no catalog of its own for (Russian in Slovakia).
+    assert_eq!(locale_from_tags(&["ru-SK".into(), "en-SK".into(), "sk-SK".into()]), Some(Locale::Ru));
+    assert_eq!(locale_from_tags(&["en-US".into(), "ru-RU".into()]), Some(Locale::En));
 }
 
 #[test]
@@ -347,13 +362,14 @@ fn interface_symbols_are_paintable() {
 
 /// Symbols a translation must not carry, because the craft-fonts faces of at least one shipped
 /// script have no glyph for them and egui's bundled fonts do not either: the menu triangles,
-/// and the heavy multiplication X (U+2715) that Noto Sans Georgian lacks — `×` (U+00D7) reads
-/// the same and every face has it.
-const UNPAINTABLE: [char; 3] = ['▸', '▾', '✕'];
+/// the heavy multiplication X (U+2715) that Noto Sans Georgian lacks — `×` (U+00D7) reads
+/// the same and every face has it — and the midline ellipsis (U+22EF) of the Presets panel's
+/// button, which Georgian and every face the web build embeds lack: write `…` (U+2026).
+const UNPAINTABLE: [char; 4] = ['▸', '▾', '✕', '⋯'];
 
 #[test]
 fn translated_catalogs_do_not_use_missing_menu_triangles() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("locales");
+    let dir = lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("locales");
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
         if path.extension().is_none_or(|ext| ext != "json") {
@@ -621,7 +637,7 @@ fn source_strings_use_paintable_symbols() {
     // noncharacters are sentinels (an IndexedDB key range's end), never shown
     let text = |ch: char| u32::from(ch) & 0xfffe != 0xfffe && !matches!(ch, '\u{fdd0}'..='\u{fdef}') && !ch.is_control();
     let checked = |ch: &char| !ch.is_ascii() && !ch.is_whitespace() && !ch.is_alphanumeric() && !cjk_only(*ch) && text(*ch);
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let root = lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut files = Vec::new();
     for group in ["crates", "apps"] {
         for krate in std::fs::read_dir(root.join(group)).unwrap() {
@@ -1234,6 +1250,7 @@ fn date_headings_in_every_language() {
     assert_eq!(date_group_label("2026-09-20", false), "Sunday, 20 September 2026");
     assert_eq!(date_group_label("2026-09-20", true), "Sunday, 20");
     assert_eq!(date_group_label("2026-09", true), "September");
+    assert_eq!(date_group_label("2026-09-01/2026-09-18", false), "September 2026, 1–18");
     assert_eq!(display_time("2026-09-20T16:04:05"), lightcraft_catalog::dates::display_time("2026-09-20T16:04:05"));
     for language in Locale::ALL {
         set_language(*language);
@@ -1243,9 +1260,11 @@ fn date_headings_in_every_language() {
             assert!(date_group_label("2026-09-20", true).contains("20"), "{language:?}");
             assert!(date_group_label("2026-09", false).contains("2026"), "{language:?}");
             assert!(date_group_label("2026", false).contains("2026"), "{language:?}");
+            let fold = date_group_label("2026-09-01/2026-09-18", false);
+            assert!(fold.contains("18") && fold.contains("2026"), "{language:?}: {fold}");
             assert_eq!(display_time("2026-09-20T16:04:05"), format!("{day} 16:04:05"), "{language:?}");
         }
-        for key in ["", "abcd", "2026-xx", "2026-13", "2026-09-xx", "２０２６-09"] {
+        for key in ["", "abcd", "2026-xx", "2026-13", "2026-09-xx", "２０２６-09", "2026-13-01/2026-13-18", "2026-09-0é/2026-09-1"] {
             assert!(!date_group_label(key, false).contains('{'), "{language:?}: {key:?}");
             assert!(!date_group_label(key, true).contains('{'), "{language:?}: {key:?}");
         }
@@ -1371,13 +1390,61 @@ fn gaps_text(messages: &std::collections::BTreeSet<String>, formats: &std::colle
     out
 }
 
+/// The message a contextual catalog key (`"<context>|<source>"`, one of [`CONTEXTS`]) translates.
+fn contextual_source(key: &str) -> Option<&str> {
+    CONTEXTS.iter().find_map(|context| key.strip_prefix(context).and_then(|k| k.strip_prefix('|')))
+}
+
+/// Whether `key` reads as `"<context>|<source>"`: words right before its first `|` (letters,
+/// spaces, `-`, `_`, so `develop-presets|` and `Develop Presets|` count too). Plain messages with
+/// a `|` in them have punctuation or a space before it (`Use | for levels, e.g. Travel|Italy`).
+fn looks_contextual(key: &str) -> bool {
+    key.split_once('|').is_some_and(|(prefix, _)| {
+        !prefix.is_empty() && prefix.trim() == prefix && prefix.chars().all(|c| c.is_ascii_alphabetic() || matches!(c, ' ' | '-' | '_'))
+    })
+}
+
+/// A contextual entry translates a message the app shows (a typo, or a message the app no longer
+/// has, would silently fall back to the plain message): its context is one of [`CONTEXTS`], and
+/// its message is in the source or the UI's tables, not merely a key some catalog still holds.
+#[test]
+fn contextual_entries_name_real_messages() {
+    let shown = app_messages();
+    for language in Locale::ALL {
+        for key in language.catalog().keys() {
+            if let Some(source) = contextual_source(key) {
+                assert!(shown.contains(source), "{}: {key:?} names no message", language.code());
+            } else {
+                assert!(!looks_contextual(key), "{}: {key:?} names no context (one of {CONTEXTS:?})", language.code());
+            }
+        }
+    }
+    for misspelt in
+        ["develop preset|Rename Preset", "develop-presets|Rename Preset", "develop_presets|Rename Preset", "Develop Presets|Rename Preset"]
+    {
+        assert!(looks_contextual(misspelt), "{misspelt:?}: a misspelt context is caught");
+    }
+    assert!(!looks_contextual("Characters not allowed in file names (/ \\ : * ? \" < > |) become -"));
+    assert!(!looks_contextual("Use | for levels, e.g. Travel|Italy"));
+    assert!(!looks_contextual("use | to separate levels"), "a plain message in lowercase words isn't one");
+}
+
 /// Every plain message: the keys of every catalog (but contextual entries, which a language adds
-/// only where it needs one), the `tr("…")` literals in the source and the labels the UI
-/// translates from tables.
+/// only where it needs one) and the [`app_messages`].
 fn plain_messages() -> std::collections::BTreeSet<String> {
+    let mut messages = app_messages();
+    messages.extend(Locale::ALL.iter().flat_map(|language| language.catalog().keys()).filter(|key| contextual_source(key).is_none()).cloned());
+    messages
+}
+
+/// The messages the app itself shows: the `tr("…")` / `tr_ctx(…, "…")` literals in the source and
+/// the labels the UI translates from tables.
+fn app_messages() -> std::collections::BTreeSet<String> {
     use lightcraft_catalog::rules;
     let mut labels: Vec<&str> = lightcraft_engine::command_specs().iter().map(|spec| spec.label).collect();
     labels.extend(crate::menus::ui_commands().map(|command| command.1).filter(|label| !Locale::ALL.iter().any(|locale| locale.name() == *label)));
+    // a menu row's label that follows the state, returned as a key by `live_label`
+    labels.push(crate::menus::menubar::EXIT_FULL_SCREEN);
     labels.extend(lightcraft_develop::CONTROLS.iter().map(|control| control.label));
     labels.extend(crate::panels::settings::TABS.iter().map(|(_, label)| *label));
     for (_, label, kind) in rules::FIELDS {
@@ -1410,15 +1477,42 @@ fn plain_messages() -> std::collections::BTreeSet<String> {
         "Imported Photos",
     ]);
     labels.extend(crate::panels::keyword_list::VARIABLE_LABELS);
-    let contextual = format!("{BOOL_CONTEXT}|");
-    Locale::ALL
-        .iter()
-        .flat_map(|language| language.catalog().keys())
-        .filter(|key| !key.starts_with(&contextual))
-        .cloned()
-        .chain(gaps::source_messages())
-        .chain(labels.into_iter().map(str::to_string))
-        .collect()
+    // Crop to Frame's choices and messages reach `tr` through variables (sizes such as "35 mm" and "6×4.5" are not words)
+    {
+        use crate::panels::negative::{CROPPED_FROM_HOLDER, CROPPED_FROM_PICTURE, FORMAT_LABEL, FORMATS, METHOD_LABEL, METHODS};
+        labels.extend([FORMAT_LABEL, METHOD_LABEL, CROPPED_FROM_HOLDER, CROPPED_FROM_PICTURE]);
+        labels.extend(FORMATS.iter().chain(METHODS.iter()).map(|(_, label)| *label).filter(|label| !label.chars().any(|c| c.is_ascii_digit())));
+    }
+    // the scopes' selected area: its labels and help reach `tr` through a variable
+    labels.extend([
+        "Done",
+        "Select Area…",
+        "Whole Photo",
+        "Left",
+        "Top",
+        "Right",
+        "Bottom",
+        "Drag across the photo or set the edges in percent.",
+        "Set the edges in percent, or open a single edited photo to draw the area.",
+    ]);
+    // the notice headings reach `tr` through a variable
+    labels.extend([
+        crate::panels::notices::SETTINGS_FILE_PROBLEM,
+        crate::panels::notices::SETTINGS_NOT_SAVED,
+        crate::panels::notices::LIBRARY_UPGRADED,
+        crate::panels::notices::LIBRARY_NOT_LOCKED,
+        crate::panels::notices::LIBRARY_NOT_OPENED,
+        crate::panels::notices::NOT_IMPORTED,
+        crate::panels::notices::DRIVE_ALMOST_FULL,
+        crate::panels::notices::GRAPHICS_PROBLEM,
+        crate::panels::notices::CLOSED_UNEXPECTEDLY,
+        crate::panels::notices::CRASH_REPORTING_UNAVAILABLE,
+        crate::panels::notices::MAP_SOURCE_UNAVAILABLE,
+        crate::panels::notices::SYSTEM_MENU_ROW_SHOWN,
+    ]);
+    // the activity rows of background jobs reach `tr` through the row's label
+    labels.extend([crate::negative_task::CONVERT_LABEL, crate::negative_task::ROLL_LABEL]);
+    gaps::source_messages().into_iter().chain(labels.into_iter().map(str::to_string)).collect()
 }
 
 /// Help ▸ What's New, line by line as the dialog looks each one up.
@@ -1434,7 +1528,7 @@ fn whats_new_lines() -> Vec<&'static str> {
 /// `locales/<code>-formats.json` (the catalog `build.rs` compiles into `tr_format!`), without
 /// empty translations.
 fn formats_catalog(code: &str) -> BTreeMap<String, String> {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("locales/{code}-formats.json"));
+    let path = lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join(format!("locales/{code}-formats.json"));
     let mut messages: BTreeMap<String, String> =
         std::fs::read_to_string(path).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
     messages.retain(|_, text| !text.is_empty());
@@ -1446,7 +1540,7 @@ fn formats_catalog(code: &str) -> BTreeMap<String, String> {
 fn format_messages() -> std::collections::BTreeSet<String> {
     let mut all: std::collections::BTreeSet<String> =
         Locale::ALL.iter().filter(|language| **language != Locale::En).flat_map(|language| formats_catalog(language.code()).into_keys()).collect();
-    let mut dirs = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+    let mut dirs = vec![lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("src")];
     while let Some(dir) = dirs.pop() {
         for path in std::fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().path()) {
             if path.is_dir() {
@@ -1604,6 +1698,65 @@ fn polish_switches_formats_dates_and_reads_every_count() {
     let text = painted_text(&ctx, &mut app, Locale::Pl);
     assert!(text.contains("Plik") && text.contains("Ekspozycja"), "{text}");
     assert_polish_glyphs(&ctx);
+    set_language(Locale::En);
+}
+
+/// "Sync with System" (Settings ▸ General ▸ Language): the saved language is the host's default
+/// again at each start, a file without the flag is an explicit choice, and picking a language by
+/// any route (menu command, control channel) leaves the sync.
+#[test]
+fn sync_with_system_takes_the_host_default_until_a_language_is_picked() {
+    use crate::control::{ControlRequest, Outcome};
+    use crate::state::UiState;
+    set_default_language(Locale::De);
+    // The host's answer is whatever `default_language` gives: `LIGHTCRAFT_LANGUAGE`, when the
+    // environment sets it, wins over the installed German. The saved language is one that differs.
+    let host = default_language();
+    let other = if host == Locale::Fr { Locale::Es } else { Locale::Fr };
+    let read = |saved: serde_json::Value| serde_json::from_str::<UiState>(&saved.to_string()).unwrap().sanitized();
+
+    // Given settings saved while syncing, the language is the system's now, not the one beside it
+    let synced = read(serde_json::json!({"language": other, "followSystemLanguage": true}));
+    assert!(synced.follow_system_language);
+    assert_eq!(synced.language, host);
+    // And an older build's file, without the flag, keeps its explicit language
+    let explicit = read(serde_json::json!({"language": other}));
+    assert!(!explicit.follow_system_language);
+    assert_eq!(explicit.language, other);
+    // And the flag is written only while on (an older build reads the same file as before)
+    assert!(!serde_json::to_string(&explicit).unwrap().contains("followSystemLanguage"));
+    let saved = serde_json::to_string(&synced).unwrap();
+    let host_json = format!(r#""language":{}"#, serde_json::to_string(&host).unwrap());
+    assert!(saved.contains(r#""followSystemLanguage":true"#) && saved.contains(&host_json), "{saved}");
+
+    // And a fresh install, with no file, syncs from the start: its first language is the system's
+    // by default, not a choice, so a later change of the system's language is followed
+    let fresh = UiState::default();
+    assert!(fresh.follow_system_language);
+    assert_eq!(fresh.language, host);
+    assert!(serde_json::to_string(&fresh).unwrap().contains(r#""followSystemLanguage":true"#));
+
+    let ctx = egui::Context::default();
+    let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::with_demo(), Default::default());
+    let set = |app: &mut crate::LightcraftApp, params: serde_json::Value| {
+        let (request, _) = ControlRequest::new("ui.set", params);
+        let Outcome::Done(reply) = crate::control::handle(app, &ctx, &request) else { panic!("expected reply") };
+        assert_eq!(reply["ok"], true, "{reply}");
+    };
+    // When the control channel turns it on, the language follows the host at once
+    app.ui.language = other;
+    app.ui.follow_system_language = false;
+    set(&mut app, serde_json::json!({"followSystemLanguage": true}));
+    assert_eq!((app.ui.language, language()), (host, host));
+    // When a language is picked by its command, the sync is off and that language is kept
+    app.run("app.language.french", serde_json::json!({})).unwrap();
+    assert!(!app.ui.follow_system_language);
+    assert_eq!((app.ui.language, language()), (Locale::Fr, Locale::Fr));
+    // And so is a language set by its tag through the control channel
+    set(&mut app, serde_json::json!({"followSystemLanguage": true}));
+    set(&mut app, serde_json::json!({"language": "ja"}));
+    assert!(!app.ui.follow_system_language);
+    assert_eq!((app.ui.language, language()), (Locale::Ja, Locale::Ja));
     set_language(Locale::En);
 }
 
