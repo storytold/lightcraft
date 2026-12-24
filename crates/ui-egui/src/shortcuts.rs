@@ -1412,13 +1412,13 @@ fn fire_grid_key(app: &mut LightcraftApp, ctx: &egui::Context, f: &str) -> bool 
         ctx.data_mut(|d| d.get_temp_mut_or_default::<Vec<f32>>(egui::Id::unique("grid-page-scroll")).push(step));
     } else if f == "grid:first" || f == "grid:last" {
         // Home / End in a grid: make the first / last photo of the view the active, selected one
-        let vis = app.session.visible_cloned();
+        let (_, vis) = app.session.visible_shared();
         let edge = if f == "grid:first" { vis.first() } else { vis.last() };
         if let Some(id) = edge {
             let _ = app.run("library.select", json!({"ids": [id.0], "active": id.0}));
         }
     } else if let Some(step) = f.strip_prefix("grid:extend:") {
-        extend_selection(app, step.parse::<i64>().unwrap_or(0));
+        extend_selection(app, step.parse::<isize>().unwrap_or(0));
     } else if compare::culling(app)
         && (matches!(f, "library.next" | "library.previous") || (matches!(f, "library.down" | "library.up") && !over_slider(app, ctx)))
     {
@@ -1434,15 +1434,13 @@ fn fire_grid_key(app: &mut LightcraftApp, ctx: &egui::Context, f: &str) -> bool 
 
 /// Shift+← / Shift+→ in a grid: the neighbour of the active photo joins the selection and
 /// becomes the active one. At either end of the view the key does nothing.
-fn extend_selection(app: &mut LightcraftApp, step: i64) {
-    let vis = app.session.visible_cloned();
+fn extend_selection(app: &mut LightcraftApp, step: isize) {
+    let (generation, vis) = app.session.visible_shared();
     let neighbour = app
         .session
         .active()
-        .and_then(|active| vis.iter().position(|p| *p == active))
-        .and_then(|pos| i64::try_from(pos).ok())
-        .and_then(|pos| pos.checked_add(step))
-        .and_then(|pos| usize::try_from(pos).ok())
+        .and_then(|active| app.session.visible_position(generation, &vis, active))
+        .and_then(|pos| pos.checked_add_signed(step))
         .and_then(|pos| vis.get(pos));
     if let Some(id) = neighbour {
         let _ = app.run("library.select", json!({"ids": [id.0], "mode": "add"}));

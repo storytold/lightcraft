@@ -233,21 +233,23 @@ fn advance_if(s: &mut Session, p: &Value) {
 }
 
 pub(super) fn step(s: &mut Session, d: isize) -> Result<Value> {
-    // (the shared list: every Next / Previous keypress comes through here, and a copy costs what the view holds)
-    let vis = s.visible_shared().1;
+    let (generation, vis) = s.visible_shared();
     if vis.is_empty() {
         return ok();
     }
-    let cur = s.selection.active.and_then(|a| vis.iter().position(|x| *x == a));
+    let cur = s.selection.active.and_then(|id| s.visible_position(generation, &vis, id));
     let next = match cur {
         Some(i) => (i as isize + d).clamp(0, vis.len() as isize - 1) as usize,
         None => 0,
     };
     s.end_interaction()?;
-    s.selection = Selection::single(vis[next]);
+    let id = vis[next];
+    // The next lookup already has the destination, even when a row step goes far.
+    s.visible_position = Some((generation, id, next));
+    s.selection = Selection::single(id);
     s.active_mask = None;
     s.active_spot = None;
-    Ok(json!({"active": vis[next].0}))
+    Ok(json!({"active": id.0}))
 }
 
 /// `library.up` / `library.down`: how many photos to move (at least 1, capped so hostile input
