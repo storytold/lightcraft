@@ -582,6 +582,17 @@ fn with_moved(pts: &[Point], i: usize, from: f64, mut x: f64, y: f64) -> Option<
         return None;
     }
     // (a neighbour already closer than the gap doesn't push the point away: a drag up or down leaves it at its x)
+    // `from` was read when the drag began: if the curve was changed since (an agent's `develop.curve` during the
+    // drag), a neighbour may now lie beyond it, so it is first brought between the neighbours (with `max`/`min`,
+    // which never panic), or it would let the point cross one
+    let mut from = from;
+    if i > 0 {
+        from = from.max(pts[i - 1].x);
+    }
+    if i + 1 < n {
+        from = from.min(pts[i + 1].x);
+    }
+    // (so the lower bound is at least the left neighbour and the upper bound at most the right one)
     if i > 0 {
         x = x.max((pts[i - 1].x + POINT_GAP).min(from));
     }
@@ -688,6 +699,19 @@ mod curve_histogram_tests {
         let values = curve_histogram_profile(&h, "parametric");
         assert!(values.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
         assert!(values.iter().any(|v| *v > 0.0));
+    }
+
+    /// The curve changed during a drag: the x the drag began at lies outside the point's current neighbours, and the
+    /// point still can't pass either of them, wherever the pointer goes.
+    #[test]
+    fn a_stale_drag_start_does_not_let_the_point_pass_a_neighbour() {
+        let pts = |a: f64, b: f64, c: f64| vec![Point::new(a, 0.0), Point::new(b, 0.5), Point::new(c, 1.0)];
+        for (from, p) in [(0.30, pts(0.35, 0.4, 0.9)), (0.8, pts(0.1, 0.2, 0.3)), (0.5, pts(0.1, 0.2, 0.205)), (0.0, pts(0.5, 0.505, 0.51))] {
+            for x in [0.0, 0.1, 0.25, 0.3, 0.5, 0.8, 1.0] {
+                let v = with_moved(&p, 1, from, x, 0.5).expect("point 1 exists");
+                assert!(p[0].x <= v[1].x && v[1].x <= p[2].x, "from {from}, x {x}: {:?}", v[1]);
+            }
+        }
     }
 }
 
