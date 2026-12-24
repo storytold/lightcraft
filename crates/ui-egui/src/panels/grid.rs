@@ -445,9 +445,16 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         }
         let clip = ui.clip_rect();
         let interactions = CellInteractions::new(ui.ctx());
-        // Keep the thumbnails for the rows on screen and a screen above and below it.
+        // Keep the thumbnails for the rows on screen and a screen above and below it. Only the rows in
+        // view, and the row beyond each edge, get full cells: the row beyond is where Tab and Shift+Tab
+        // go next, and where the ring of a selected photo reaches into the gap. The rest of the
+        // prefetch only requests thumbnails.
         let prefetch = viewport.expand2(vec2(0.0, viewport.height()));
-        for row in rows_between(&lay.rows, prefetch.top(), prefetch.bottom()) {
+        let rows = rows_between(&lay.rows, prefetch.top(), prefetch.bottom());
+        let in_view = |row: &GridRow| row.bottom + origin.y >= clip.top() && row.top + origin.y <= clip.bottom();
+        let built_rows = rows.iter().position(in_view).zip(rows.iter().rposition(in_view)).map(|(first, last)| first.saturating_sub(1)..=last + 1);
+        for (n, row) in rows.iter().enumerate() {
+            let near = built_rows.as_ref().is_some_and(|built| built.contains(&n));
             for i in row.start..row.end {
                 let (Some(&id), Some(&rect)) = (ids.get(i), lay.cells.get(i)) else { continue };
                 visited += 1;
@@ -458,7 +465,7 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 let r = rect.translate(origin.to_vec2());
                 let onscreen = rect.intersects(viewport);
                 active_seen |= onscreen && Some(id) == active;
-                if r.intersects(clip) || interactions.keeps(id, "cell", crate::thumb::Surface::Grid) {
+                if near || r.intersects(clip) || interactions.keeps_near(&ids, i, "cell", crate::thumb::Surface::Grid) {
                     cell(app, ui, id, r, CellView { square, onscreen, ppp, stack: stacks.get(&id).copied() });
                 } else {
                     request_cell_thumb(app, id, cell_image_rect(r, square), ppp, onscreen);
@@ -942,16 +949,23 @@ pub(crate) fn skips_the_real_render(embedded_is_final: bool, from_embedded: bool
 /// Rendered thumbnails replacing embedded previews: after everything on screen.
 pub const BACKGROUND_THUMB_PRIORITY: u32 = 3;
 
-/// Input can still target a cell from the previous layout after a scroll or resize.
+/// What can still need a cell that is out of view, from the last pass and the input of this one:
+/// a press, drag or accessibility action aimed at it, the keyboard focus on it (and Tab's next
+/// stop either side of it), or its open context menu.
 pub(super) struct CellInteractions {
+    ctx: egui::Context,
     ids: Vec<egui::Id>,
+    focus: Option<egui::Id>,
     accesskit: Vec<egui::accesskit::NodeId>,
+    /// Some layer is open, so a cell's menu may be.
+    layers: bool,
 }
 
 impl CellInteractions {
     pub(super) fn new(ctx: &egui::Context) -> Self {
         let mut ids: Vec<_> = ctx.interaction_snapshot(|i| [i.clicked, i.long_touched, i.dragged, i.drag_stopped].into_iter().flatten().collect());
-        ids.extend(ctx.memory(|m| m.focused()));
+        let focus = ctx.memory(|m| m.focused());
+        ids.extend(focus);
         let (press, accesskit) = ctx.input(|i| {
             let requests = i.events.iter().filter_map(|event| match event {
                 egui::Event::AccessKitActionRequest(request) if request.target_tree == egui::accesskit::TreeId::ROOT => Some(request.target_node),
@@ -964,16 +978,35 @@ impl CellInteractions {
             let targets = craft::ui::runtime::pointer::with_pass_pointer(ctx, |p| p.press_targets);
             ids.extend([targets.click, targets.drag].into_iter().flatten());
         }
-        Self { ids, accesskit }
+        let layers = craft::ui::runtime::overlay::any_open(ctx, craft::ui::runtime::overlay::OpenFilter::Any);
+        Self { ctx: ctx.clone(), ids, focus, accesskit, layers }
     }
 
+    /// The cell of `id` (its widgets are `key` and the stack badge of `surface`) is the target of input
+    /// or has its context menu open.
     pub(super) fn keeps(&self, id: PhotoId, key: &str, surface: crate::thumb::Surface) -> bool {
-        if self.ids.is_empty() && self.accesskit.is_empty() {
+        if self.ids.is_empty() && self.accesskit.is_empty() && !self.layers {
             return false;
         }
-        [egui::Id::unique((key, id.0)), surface.stack_badge_id(id)]
+        let cell = egui::Id::unique((key, id.0));
+        let badge = surface.stack_badge_id(id);
+        // (the menu of a cell or of its badge hangs from the cell's own response)
+        [cell, badge].into_iter().any(|id| self.ids.contains(&id) || self.accesskit.contains(&id.accesskit_id()))
+            || (self.layers && [cell, badge].into_iter().any(|opener| craft::ui::contract::overlay::opened_from(&self.ctx, opener)))
+    }
+
+    /// [`Self::keeps`] the cell at `ids[at]`, or the keyboard focus is on a cell next to it in the photos' order:
+    /// Tab and Shift+Tab go to a stop built in the last pass.
+    pub(super) fn keeps_near(&self, ids: &[PhotoId], at: usize, key: &str, surface: crate::thumb::Surface) -> bool {
+        if self.keeps(ids[at], key, surface) {
+            return true;
+        }
+        let Some(focus) = self.focus else { return false };
+        [at.checked_sub(1), at.checked_add(1)]
             .into_iter()
-            .any(|id| self.ids.contains(&id) || self.accesskit.contains(&id.accesskit_id()))
+            .flatten()
+            .filter_map(|i| ids.get(i))
+            .any(|id| focus == egui::Id::unique((key, id.0)) || focus == surface.stack_badge_id(*id))
     }
 }
 

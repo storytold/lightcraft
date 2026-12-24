@@ -170,7 +170,9 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, vie
         let padded = vp.expand2(vec2(cell_w * 4.0, 0.0));
         let start = ((padded.left() / cell_w).ceil() as usize).saturating_sub(1).min(ids.len());
         let end = ((padded.right() / cell_w) as usize).saturating_add(1).min(ids.len());
-        let clip = ui.clip_rect();
+        // Only the cells in view and one beyond each edge (where Tab and Shift+Tab go next) are built; the
+        // rest of the padding only requests thumbnails.
+        let near = ui.clip_rect().expand2(vec2(cell_w, 0.0));
         let interactions = CellInteractions::new(ui.ctx());
         for (i, id) in ids.iter().enumerate().take(end).skip(start) {
             let cr = cell(i);
@@ -178,7 +180,7 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, vie
             // at least the usual size; a taller strip draws its thumbnails bigger, so it asks for a picture that big
             let px = ((256.0 * ppp.min(2.0) / 2.0) as usize * 2).max(crate::panels::grid::thumb_px(img_area.width().max(img_area.height()), ppp));
             crate::panels::grid::request_thumb(app, *id, px, 8);
-            if !cr.intersects(clip) && !interactions.keeps(*id, "film", crate::thumb::Surface::Film) {
+            if !cr.intersects(near) && !interactions.keeps_near(&ids, i, "film", crate::thumb::Surface::Film) {
                 continue;
             }
             // the cells begin under the grip's lowest points, which stay the grip's

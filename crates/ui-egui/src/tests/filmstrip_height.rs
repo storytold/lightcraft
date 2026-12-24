@@ -148,7 +148,7 @@ fn resizing_a_strip_scrolled_away_from_the_active_photo_keeps_its_middle() {
         let c = widget(h, "filmstrip").center();
         ids.iter().find(|id| h.app.widgets.iter().rev().find(|(w, _)| *w == format!("film:{}", id.0)).is_some_and(|(_, r)| r.x_range().contains(c.x)))
     };
-    assert!(h.app.film_scroll.is_some_and(|scroll| scroll > first_cell_width), "scrolled beyond the first cell");
+    assert!(h.app.film_scroll.is_some_and(|scroll| scroll > 2.0 * first_cell_width), "scrolled beyond the first cell and its margin");
     assert!(!h.app.widgets.iter().any(|(id, _)| *id == first), "the offscreen first cell has no widget");
     let was = middle(&h).copied().expect("a photo in the middle");
     drag_edge(&mut h, -100.0);
