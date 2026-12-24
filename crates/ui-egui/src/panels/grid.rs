@@ -1903,8 +1903,11 @@ fn context_menu_locate_and_export(app: &mut LightcraftApp, ui: &mut egui::Ui, id
     // the original moved or its drive is gone: point the photo at the file again
     // (a cached answer, checked off the UI thread)
     let missing = matches!(&app.session.catalog.photo(id).map(|p| p.source.clone()), Some(lightcraft_catalog::Source::File { path }) if app.session.media.availability.is_offline(path));
-    if missing && Row::new(crate::i18n::tr("Locate Missing File…")).show(ui) {
-        let _ = app.run("photo.locate", json!({}));
+    if missing
+        && Row::new(crate::i18n::tr("Locate Missing File…")).show(ui)
+        && let Err(e) = app.run("photo.locate", json!({"id": id.0}))
+    {
+        app.toast_error(ui.ctx(), e);
     }
     let reveal = crate::menus::ui_enabled(app, "app.showInFinder");
     if Row::new(crate::i18n::tr(crate::menus::reveal_label())).enabled(reveal).show(ui) {

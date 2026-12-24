@@ -337,6 +337,8 @@ fn a_merged_dng_shows_the_white_balance_its_source_shows() {
     let with_presets = ColorData { kelvin_presets: presets, ..Default::default() };
     let cases = [
         (RawFormat::Arw, ColorData::default(), [2.5039f32, 1.0, 1.5078], meta("SONY", "ILCE-7M3")),
+        // Downsized lossless ARWs already carry the shot balance, so their remaining gains are unit.
+        (RawFormat::Arw, ColorData { analog_balance: Some([2.2, 1.0, 1.6]), ..Default::default() }, [1.0; 3], meta("SONY", "ILCE-7M4")),
         (RawFormat::Arw, with_presets, g(2500.0, 1668.0), meta("SONY", "ILCA-99M2")),
         (RawFormat::Arw, ColorData::default(), [2.2, 1.0, 1.6], meta("SONY", "DSC-R1")),
         (RawFormat::Rw2, ColorData::default(), [2.0, 1.0, 1.4], meta("Panasonic", "DC-G9")),

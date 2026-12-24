@@ -104,6 +104,16 @@ vector per face. A bad entry is reported in Settings ▸ Faces and skipped; the 
 (Add a model file…) is recognised by its hash and gets the terms you wrote. Models you cannot or do not want to list can
 still be added by file; non-commercial models are never offered by the built-in list.
 
+A download waits in the `.downloads` folder inside the models folder, under a file name LightCraft makes from the end of
+its address (for a catalog entry; the built-in models have fixed names). Anything after `?` or `#` is dropped, only
+letters, digits, `.`, `_` and `-` are kept, and the name is cut at 80 characters. If the result does not end in `.onnx`,
+is just `.onnx` or starts with a dot, the name is `model.onnx`. So `a+b.onnx` and `ab.onnx` get the same name, and so do all
+addresses that do not end in a usable `.onnx` name. Names are compared ignoring upper and lower case.
+
+Models whose downloads get the same name are downloaded one at a time: while one is downloading or waiting to be installed,
+starting another in the same LightCraft session is refused. Separate sessions (the desktop app, the CLI and the MCP server
+running at once) do not know of each other's downloads, and nothing stops them from using the same file.
+
 The models folder is `<config>/models` (`%APPDATA%\LightCraft\models` on Windows, `~/Library/Application Support/LightCraft/models`
 on macOS, `~/.config/lightcraft/models` on Linux), or `$LIGHTCRAFT_FACE_MODELS`. The desktop app, the CLI and the MCP
 server share it.
@@ -325,7 +335,8 @@ on there and then). The loupe's name box offers the same ("Set up name suggestio
 does a person's page.
 
 **People** shows a card for each named person (their face, with the number of photos they are in on the picture) and, below
-a line, the **Unnamed faces**: every face nobody has named, as cropped pictures. With recognition running, faces that look
+a line, the **Unnamed faces**: every face nobody has named, as cropped pictures (the first 3,000; the count at the right
+says "3000 of N" when there are more). With recognition running, faces that look
 alike are next to each other (put in order by looking at every pair, for up to the first 1,500 embedded faces), and a face
 the named ones recognise carries the name they suggest along its bottom edge; click that name to accept it for that face.
 To name a group: click faces to select them (Shift-click selects a range, **Select all** takes every one listed), type a
@@ -362,7 +373,7 @@ by its own box.
 ### A person's page
 
 In **People**, a click on a person opens their page: **only cropped faces**, never whole photos. First the faces named
-with their name (a click opens that photo), then **More**: the unnamed faces that look like them, most alike first. Click one
+with their name (a click opens that photo), then **More**: the unnamed faces that look like them, most alike first, up to 1,000. Click one
 to confirm it (that names the face, as one undo step, and it moves up into their faces), or × to hide it for this session.
 The `↑` control at the top left of a suggested face confirms that face and every currently shown, non-hidden suggestion
 with an equal or higher similarity score. Its tooltip names the person and shows the number of faces before you act.

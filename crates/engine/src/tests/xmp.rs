@@ -3874,3 +3874,31 @@ fn film_fields_round_trip_through_the_sidecar() {
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&lib);
 }
+
+/// A virtual copy has its master's file, so a read put the master's sidecar over the copy's own settings and
+/// listed it as read. It is refused as a save refuses it, and the masters selected with it are still read.
+#[test]
+fn reading_metadata_refuses_a_virtual_copy_and_still_reads_its_master() {
+    let src = temp_dir("read-virtual-copy");
+    write_png(&src.join("lone.png"), 7);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let master = only(&s);
+    s.execute("photo.rate", &json!({"ids": [master.0], "rating": 3})).unwrap();
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [master.0]})).unwrap();
+    let copy = PhotoId(s.execute("photo.virtualCopy", &json!({"ids": [master.0]})).unwrap()["ids"][0].as_u64().unwrap());
+    // both now differ from the file
+    s.execute("photo.rate", &json!({"ids": [copy.0], "rating": 5})).unwrap();
+    s.execute("photo.rate", &json!({"ids": [master.0], "rating": 1})).unwrap();
+
+    let r = s.execute("photo.readMetadataFromFile", &json!({"ids": [master.0, copy.0]})).unwrap();
+    assert_eq!(s.catalog.photo(copy).unwrap().rating, 5, "the copy keeps its own rating: {r}");
+    assert_eq!(s.catalog.photo(master).unwrap().rating, 3, "the master is read: {r}");
+    let ids = |key: &str| -> Vec<u64> { r[key].as_array().unwrap().iter().filter_map(|e| e["id"].as_u64()).collect() };
+    assert_eq!((ids("read"), ids("failed")), (vec![master.0], vec![copy.0]), "{r}");
+    // the reason a save gives for the same photo
+    let saved = s.execute("photo.saveMetadataToFile", &json!({"ids": [copy.0]})).unwrap();
+    assert_eq!(r["failed"][0]["error"], saved["failed"][0]["error"], "{r} / {saved}");
+    assert!(r["failed"][0]["error"].as_str().is_some_and(|e| e.contains("virtual copy")), "{r}");
+    let _ = std::fs::remove_dir_all(&src);
+}

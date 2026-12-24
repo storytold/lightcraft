@@ -1897,7 +1897,8 @@ impl Session {
         with_look(sidecar_packet(p, &self.catalog), crate::profile_refs::sidecar_look(&p.develop, &self.lut_profiles).as_ref())
     }
 
-    /// The op that applies a photo's sidecar (or embedded XMP) to the catalog, if there is one.
+    /// The op that applies a photo's sidecar (or embedded XMP) to the catalog, if there is one. A virtual copy is
+    /// refused, as [`Session::save_sidecar`] refuses it.
     pub fn read_sidecar_op(&self, id: PhotoId) -> Result<Option<(Op, PathBuf)>> {
         self.read_sidecar_op_with_warnings(id).map(|result| result.map(|(op, from, _)| (op, from)))
     }
@@ -1915,6 +1916,10 @@ impl Session {
         lookup: SidecarLookup,
     ) -> Result<Option<(Op, PathBuf, Vec<crate::import::ImportWarning>)>> {
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
+        // A copy shares its master's file: reading it would put the master's settings over the copy's own.
+        if p.copy_of.is_some() {
+            return Err(EngineError::Other(format!("{} is a virtual copy: its settings live only in the library", p.file_name)));
+        }
         let Some(orig) = file_path(p) else { return Ok(None) };
         let Some((packet, from)) = read_packet(orig, p.kind, lookup).map_err(EngineError::Other)? else { return Ok(None) };
         let mut sc = parse_sidecar_with(&packet, crate::crs::Target::for_photo(p), self.xmp.region_frame)
