@@ -29,6 +29,7 @@ pub struct Item {
     pub metadata_targets: Vec<PhotoId>,
     /// Same-file family members, including implicit fallback targets.
     pub(crate) source_targets: Vec<PhotoId>,
+    pub(crate) promotion_deferred: bool,
     family: PhotoId,
     library: u64,
     /// The [`plan`] it came from, in the order reloads were started (see [`Tickets`]).
@@ -50,7 +51,7 @@ impl Item {
         self.source_targets.first().copied()
     }
 
-    fn source_is_current(&self, tickets: &Tickets) -> bool {
+    pub(super) fn source_is_current(&self, tickets: &Tickets) -> bool {
         tickets.applied.get(&(self.family, self.path.clone())).is_none_or(|latest| *latest <= self.ticket)
     }
 
@@ -178,7 +179,16 @@ pub(crate) fn plan_ids(s: &mut Session, ids: Vec<PhotoId>) -> Vec<Item> {
             item.metadata_targets.push(id);
         } else {
             groups.insert(key, items.len());
-            items.push(Item { id, path: path.clone(), metadata_targets: vec![id], source_targets: vec![id], family, library, ticket });
+            items.push(Item {
+                id,
+                path: path.clone(),
+                metadata_targets: vec![id],
+                source_targets: vec![id],
+                promotion_deferred: false,
+                family,
+                library,
+                ticket,
+            });
         }
     }
     items
@@ -242,26 +252,23 @@ pub fn probe(
 /// The worker step after [`probe`] for photos Reload may promote from preview-only to sensor decoding:
 /// an old Smart Preview without decoder facts could hold the embedded preview's pixels, so a verified
 /// sensor proxy replaces it first. A photo whose proxy cannot be replaced reads as a failed probe and
-/// stays as it is. Once `cancel` is set no further replacement is started, and a promotion left
-/// without its replacement reads as a stopped probe. Prepared on the session's thread (it only
+/// stays as it is. Cancellation stops new replacements. A completed probe can still be applied
+/// when it requires no replacement. Prepared on the session's thread (it only
 /// captures file references), run on the worker.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn upgrade_job(s: &mut Session, items: &[Item]) -> impl FnOnce(&mut [std::result::Result<ProbeInfo, String>], &AtomicBool) + Send + use<> {
-    let upgrades: Vec<_> =
-        items.iter().enumerate().filter_map(|(i, item)| super::previews::promotion_upgrade(s, item.id, false, None).map(|job| (i, job))).collect();
-    move |results, cancel| {
-        for (i, upgrade) in upgrades {
-            if let Some(result) = results.get_mut(i)
+pub fn upgrade_job(
+    s: &mut Session,
+    items: &[Item],
+) -> impl FnOnce(&mut [Item], &mut [std::result::Result<ProbeInfo, String>], &AtomicBool) + Send + use<> {
+    let upgrades = file_upgrades(s, items, false);
+    move |items, results, cancel| {
+        for (i, _, upgrade) in upgrades {
+            if let (Some(item), Some(result)) = (items.get_mut(i), results.get_mut(i))
                 && let Ok(info) = result
+                && let Err(reason) = upgrade(info, cancel)
             {
-                if cancel.load(Ordering::Relaxed) {
-                    // still preview-only: nothing to promote, so nothing to replace
-                    if info.preview_only.is_none() {
-                        *result = Err("stopped before the Smart Preview was replaced".into());
-                    }
-                } else if let Err(reason) = upgrade(info) {
-                    *result = Err(reason);
-                }
+                item.promotion_deferred = true;
+                *result = Err(reason);
             }
         }
     }
@@ -269,8 +276,53 @@ pub fn upgrade_job(s: &mut Session, items: &[Item]) -> impl FnOnce(&mut [std::re
 
 /// Without Smart Previews on disk there is nothing to replace.
 #[cfg(target_arch = "wasm32")]
-pub fn upgrade_job(_: &mut Session, _: &[Item]) -> impl FnOnce(&mut [std::result::Result<ProbeInfo, String>], &AtomicBool) + Send + use<> {
-    |_, _| {}
+pub fn upgrade_job(
+    _: &mut Session,
+    _: &[Item],
+) -> impl FnOnce(&mut [Item], &mut [std::result::Result<ProbeInfo, String>], &AtomicBool) + Send + use<> {
+    |_, _, _| {}
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn file_upgrades(
+    s: &mut Session,
+    items: &[Item],
+    with_orf: bool,
+) -> Vec<(usize, PhotoId, impl FnOnce(&ProbeInfo, &AtomicBool) -> std::result::Result<(), String> + Send + use<>)> {
+    let mut items = items.to_vec();
+    include_same_file_copies(s, items.iter_mut());
+    let mut upgrades = Vec::new();
+    for (i, item) in items.into_iter().enumerate() {
+        for id in item.source_targets {
+            if let Some(job) = super::previews::promotion_upgrade(s, id, with_orf, None) {
+                upgrades.push((i, id, job));
+            }
+        }
+    }
+    upgrades
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn recheck_upgrades(
+    s: &mut Session,
+    items: &[Item],
+) -> impl FnOnce(&mut [(Item, std::result::Result<ProbeInfo, String>)]) -> Vec<(PhotoId, String)> + Send + use<> {
+    let upgrades = file_upgrades(s, items, true);
+    move |results| {
+        let cancel = AtomicBool::new(false);
+        let mut deferred = Vec::new();
+        for (i, id, upgrade) in upgrades {
+            if let Some((item, result)) = results.get_mut(i)
+                && let Ok(info) = result
+                && let Err(reason) = upgrade(info, &cancel)
+            {
+                item.promotion_deferred = true;
+                deferred.push((id, reason.clone()));
+                *result = Err(reason);
+            }
+        }
+        deferred
+    }
 }
 
 /// What Reload read, changed, or couldn't read.
@@ -327,6 +379,12 @@ pub fn apply(s: &mut Session, items: Vec<Item>, results: Vec<std::result::Result
                     ids.extend(item.source_targets.iter().copied().find(live));
                 }
                 out.failed.extend(ids.into_iter().map(|id| ReadFailure { id, path: item.path.clone(), error: error.clone() }));
+                if item.promotion_deferred {
+                    // The original was read successfully. Fence off older source reads, while
+                    // leaving metadata tickets alone because this result applies no metadata.
+                    item.metadata_targets.clear();
+                    accepted.push(item);
+                }
                 continue;
             }
         };

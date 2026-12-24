@@ -40,8 +40,8 @@ pub(crate) use cache::chosen_lens;
 #[cfg(test)]
 pub(crate) use cache::rendered_budget;
 pub(crate) use cache::{FailedScan, FlatScan, scan_fingerprint};
-pub(crate) use quick::decoder_key;
 pub use quick::{QuickJob, QuickSource, content_key, lens_key, source_info};
+pub(crate) use quick::{decoder_key, uses_infrared};
 pub use render::{ONLINE_ONLY, OriginalKeys, RenderJob, RenderResult, ScreenFrame, develop, develop_reporting, fit_cached, fit_for_display};
 pub(crate) use session::FrameRead;
 #[cfg(test)]
@@ -108,7 +108,7 @@ pub struct MediaCache {
     pub file_bytes: Option<crate::merge::ByteReader>,
     /// The library's smart previews folder (originals offline: render from the proxy).
     pub smart_dir: Option<std::path::PathBuf>,
-    /// Counts the changes of that folder made by `library.smartPreviewsLocation`, so a worker that
+    /// Changes when the Smart Previews folder or current library changes, so a worker that
     /// captured the folder can tell, under the write lock, that its write would land in a retired one.
     pub smart_folder_epoch: Arc<std::sync::atomic::AtomicU64>,
     /// Whether originals (and smart previews) are on disk: cached and checked off the UI thread

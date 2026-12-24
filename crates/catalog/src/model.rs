@@ -465,8 +465,9 @@ pub struct Photo {
     /// The app or decoder version that checked [`Photo::preview_only`]. ORFs use their decoder
     /// identity so a support change within the same app version also invalidates the result.
     /// Also set for supported ORF files: compressed ORF support was withdrawn after #3775, so
-    /// old sensor-decodable records need rechecking too. Empty for other supported formats and
-    /// legacy records. A stale stamp is rechecked when the library opens (issue #662).
+    /// old sensor-decodable records need rechecking too. A formerly preview-only non-ORF
+    /// sensor RAW holds [`SENSOR_PROMOTION_STAMP`]. Other supported formats and legacy records
+    /// leave it empty. A stale support stamp is rechecked when the library opens (issue #662).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub preview_checked: String,
     /// A Local record: the fingerprint of its state when the browse catalogued it, to tell
@@ -526,6 +527,9 @@ pub fn relative_wb_camera(format: &str, camera: &str) -> bool {
 
 /// This build's app version: the support-check stamp for formats without a separate decoder identity.
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// A non-ORF sensor RAW promoted from an embedded preview must require decoder facts in a proxy.
+pub const SENSOR_PROMOTION_STAMP: &str = "sensor-promoted";
 
 /// The [`Photo::preview_checked`] stamp for a `preview_only` decided by this build: its version
 /// when the photo is preview-only, empty otherwise.

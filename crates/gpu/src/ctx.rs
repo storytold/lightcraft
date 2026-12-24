@@ -104,6 +104,11 @@ const MODULES: &[Module] = &[
     },
     Module { src: include_str!("wgsl/hist.wgsl"), bindings: &[("px", false, "u32"), ("bins", true, "atomic<u32>")], entries: &["histogram"] },
     Module {
+        src: concat!(include_str!("wgsl/hist.wgsl"), include_str!("wgsl/profile_hist.wgsl")),
+        bindings: &[("px", false, "u32"), ("bins", true, "atomic<u32>"), ("srgb", false, "f32")],
+        entries: &["profile_histogram"],
+    },
+    Module {
         src: include_str!("wgsl/mask.wgsl"),
         bindings: &[("img", false, "f32"), ("log_l", false, "f32"), ("aux", false, "f32"), ("c", true, "f32"), ("alpha", true, "f32")],
         entries: &["shape", "shape_pressure", "combine", "finalize"],
@@ -112,6 +117,11 @@ const MODULES: &[Module] = &[
         src: include_str!("wgsl/present.wgsl"),
         bindings: &[("px", false, "u32"), ("dst", true, "u32"), ("count", true, "atomic<u32>")],
         entries: &["unwritten", "pad_rows"],
+    },
+    Module {
+        src: include_str!("wgsl/correct_rows.wgsl"),
+        bindings: &[("px", false, "u32"), ("dst", true, "u32"), ("curves", false, "u32")],
+        entries: &["correct_rows"],
     },
     Module {
         src: concat!(include_str!("wgsl/grid.wgsl"), include_str!("wgsl/geom.wgsl")),

@@ -258,7 +258,7 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         preview_only: Option<String>,
         /// The app version that decided `preview_only` (see [`Photo::preview_checked`]); also
-        /// retained for supported ORF files so their withdrawal recheck runs only once.
+        /// retained for supported ORFs and raws promoted from their embedded preview.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         preview_checked: String,
     },

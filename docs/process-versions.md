@@ -99,6 +99,11 @@ only what was added, and with the mask's Invert it gave the whole photo. Such ma
 first component, on every process. It landed in place as a bug fix: intersecting with nothing is not
 a look anyone chose.
 
+**A straight point curve with its ends moved in** along the diagonal, from (0.2, 0.2) to (0.8, 0.8) say,
+is applied: tones below its black point are lifted to it and tones above its white point are held at it,
+as the curve is drawn. It used to be taken for a linear curve and skipped. Photos with such a curve show
+it now, on every process. It landed in place as a bug fix: the edit was there and had no effect.
+
 **Lettering under Highlights and Shadows** (V8) no longer grows blocks of the wrong tone. V2's base
 is the edge-aware filter of a separable median alone. Dark lettering on a bright panel (a bus
 number, a sign) has strokes and gaps about as wide as the median's radius, so each row and column

@@ -10,7 +10,7 @@ mod settings;
 mod view;
 
 pub(crate) use dialog::RegionTarget;
-pub use dialog::{Dialog, NameEdit, SyncCounts, default_preset_groups};
+pub use dialog::{ClearedAlbumFilters, Dialog, NameEdit, SyncCounts, default_preset_groups};
 pub use map::{MapUi, RECENT_TRACKS};
 pub use settings::{
     AppSettings, AppearanceMode, DarkTheme, EditFile, EditFormat, EditSpace, GridBadges, HOT_PIXEL_LIMIT_DEFAULT, HOT_PIXEL_LIMITS, KeywordChips,
@@ -53,10 +53,13 @@ pub enum Scope {
     Waveform,
 }
 
-/// Which scopes are on under the histogram, in the order they were turned on, and which of them is in front
-/// (drawn under the tab strip, and the only one measured). This is where scopes live, apart from how they
-/// draw ([`VectorscopeSettings`], [`WaveformSettings`]), so a later placement (a floating or docked scope)
-/// can be added here without a new save format. Never holds a scope twice, and `front` is always one of `on`
+impl Scope {
+    pub const ALL: [Self; 2] = [Self::Vectorscope, Self::Waveform];
+}
+
+/// Which scopes are on, in the order they were turned on, and which of them is in front of the tabs under the
+/// histogram. Where each scope is drawn, under the histogram or in a dock panel, is the dock workspace's to say
+/// ([`crate::docking`]), apart from how they draw ([`VectorscopeSettings`], [`WaveformSettings`]). Never holds a scope twice, and `front` is always one of `on`
 /// (also after a hand-edited settings file is read).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "RawScopeStack", rename_all = "camelCase")]
@@ -112,6 +115,14 @@ impl ScopeStack {
             self.on.push(scope);
         }
         self.front = Some(scope);
+    }
+
+    /// Turn `scope` on without changing which one is in front (a scope with a dock panel of its own).
+    pub fn turn_on(&mut self, scope: Scope) {
+        if !self.is_on(scope) {
+            self.on.push(scope);
+        }
+        self.front = self.front.or(Some(scope));
     }
 
     /// Turn `scope` off. When it was in front, the next one in order comes forward, else the previous one.
@@ -541,6 +552,8 @@ pub struct UiState {
     pub mask_overlay_hidden: Vec<(lightcraft_engine::catalog::PhotoId, u32)>,
     pub mask_overlay_mode: String,
     pub mask_overlay_color: [u8; 3],
+    /// The user's own overlay colour, offered beside the preset swatches; kept while a preset is in use.
+    pub mask_overlay_custom_color: Option<[u8; 3]>,
     pub mask_overlay_opacity: f32,
     pub mask_pins: bool,
     /// When the Remove tool's spot pins and the mask pins show (Shift+H cycles). Mask pins also
@@ -691,7 +704,8 @@ pub struct UiState {
     /// each click or description, so the pass runs once the clicking stops (monotonic app time).
     #[serde(skip)]
     pub detail_due: Option<(f64, u32)>,
-    /// A mask component being renamed inline: (mask id, component index, name).
+    /// A mask component being renamed inline: (mask id, component index, name). Not saved; `ui.set` keeps it.
+    #[serde(skip)]
     pub renaming_component: Option<(u32, usize, String)>,
     /// Close the window on the next frame (File → Quit).
     #[serde(skip)]
@@ -1145,6 +1159,7 @@ impl Default for UiState {
             mask_overlay_hidden: Vec::new(),
             mask_overlay_mode: "color".into(),
             mask_overlay_color: [230, 30, 40],
+            mask_overlay_custom_color: None,
             mask_overlay_opacity: 50.0,
             mask_pins: true,
             tool_overlay: ToolOverlay::Auto,
@@ -1293,12 +1308,57 @@ pub struct HiddenPanels {
     pub right: RightPanel,
     pub presets: bool,
     pub filmstrip: bool,
+    /// The scopes that were showing in dock panels.
+    pub vectorscope: bool,
+    pub waveform: bool,
 }
 
 impl UiState {
+    /// The custom overlay colour: the one in use when it is not a preset (settings saved before the custom
+    /// colour was kept), else the stored one. A stored colour that is one of the presets (a hand-edited
+    /// `ui.json`, `ui.set`) is ignored, so the presets and the custom entry stay distinct.
+    pub(crate) fn overlay_custom_color(&self) -> Option<[u8; 3]> {
+        if crate::panels::masking::OVERLAY_COLORS.contains(&self.mask_overlay_color) {
+            self.mask_overlay_custom_color.filter(|c| !crate::panels::masking::OVERLAY_COLORS.contains(c))
+        } else {
+            Some(self.mask_overlay_color)
+        }
+    }
+
+    /// Use `rgb` for the mask overlay, keeping the custom colour when `rgb` is a preset.
+    pub(crate) fn set_overlay_color(&mut self, rgb: [u8; 3]) {
+        self.mask_overlay_custom_color = self.overlay_custom_color();
+        if !crate::panels::masking::OVERLAY_COLORS.contains(&rgb) {
+            self.mask_overlay_custom_color = Some(rgb);
+        }
+        self.mask_overlay_color = rgb;
+    }
+
+    /// Settle the custom overlay colour of `self`, the state a `ui.set` merged over `before`, as
+    /// [`Self::set_overlay_color`] would have: the custom colour in use before is kept unless the request
+    /// gave one (`asked_custom`), and a colour in use that is not a preset is the custom colour.
+    pub(crate) fn settle_overlay_custom_color(&mut self, before: &UiState, asked_custom: bool) {
+        if !asked_custom {
+            self.mask_overlay_custom_color = before.overlay_custom_color();
+        }
+        if !crate::panels::masking::OVERLAY_COLORS.contains(&self.mask_overlay_color) {
+            self.mask_overlay_custom_color = Some(self.mask_overlay_color);
+        }
+    }
+
     /// The side panels, the Presets column and the filmstrip are all hidden.
+    /// Detached scopes also count as panels.
     pub fn no_panel_shown(&self) -> bool {
-        !self.left_panel && self.right == RightPanel::None && !self.presets && !self.filmstrip
+        !self.left_panel
+            && self.right == RightPanel::None
+            && !self.presets
+            && !self.filmstrip
+            && !Scope::ALL.iter().any(|&scope| self.docked_scope_shown(scope))
+    }
+
+    /// Whether `scope` has a dock panel in the layout.
+    pub fn docked_scope_shown(&self, scope: Scope) -> bool {
+        self.docking.as_ref().is_some_and(|workspace| workspace.layout().contains(&crate::docking::Panel::of_scope(scope)))
     }
 
     /// Hide All Panels is in effect: its snapshot is kept and nothing has been shown since. (Showing
@@ -1615,6 +1675,14 @@ mod tests {
             assert!(!ui.show_clipping, "a saved showClipping must not turn the warnings on");
             assert_eq!(ui.histogram, histogram, "the other saved view settings still load");
         }
+    }
+
+    /// A rename left open when the app closes doesn't come back on the next launch.
+    #[test]
+    fn an_open_mask_component_rename_is_not_saved() {
+        let ui = UiState { renaming_component: Some((1, 0, "Sky".into())), ..Default::default() };
+        let saved = serde_json::to_value(&ui).unwrap();
+        assert_eq!(serde_json::from_value::<UiState>(saved).unwrap().renaming_component, None);
     }
 
     /// The control channel goes through the same serde as the settings file: `ui.inspect` shows

@@ -40,7 +40,7 @@ pub fn command(app: &mut LightcraftApp, p: &Value) -> Option<Result<Value, Strin
     if p.get("wait").and_then(Value::as_bool) == Some(true) {
         return None;
     }
-    let items = match reload::plan(&mut app.session, p) {
+    let mut items = match reload::plan(&mut app.session, p) {
         Ok(items) => items,
         // named as `Session::execute` names a shared parameter check's refusal
         Err(EngineError::BadParams { cmd, msg }) if cmd.is_empty() => {
@@ -63,7 +63,7 @@ pub fn command(app: &mut LightcraftApp, p: &Value) -> Option<Result<Value, Strin
         let total = items.len() as u64;
         task.progress(0, total);
         let mut results = reload::probe(Some(&probe), &items, &flag, &|done| task.progress(done as u64, total));
-        upgrade(&mut results, &flag);
+        upgrade(&mut items, &mut results, &flag);
         (items, results)
     };
     let done = move |app: &mut LightcraftApp, ctx: &egui::Context, (items, results): (Vec<reload::Item>, _)| {
