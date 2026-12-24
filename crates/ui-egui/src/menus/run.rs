@@ -2003,7 +2003,7 @@ fn ui_commands_9(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
             Ok(Value::Null)
         }
         "dialog.pasteSettings" => {
-            app.ui.dialog = Some(Dialog::paste_settings(&app.session.copy_groups, None));
+            app.ui.dialog = Some(Dialog::paste_settings(&app.session, None));
             Ok(Value::Null)
         }
         "view.focusSearch" => {

@@ -157,12 +157,24 @@ fn remote_ai_paste_requires_a_choice_before_queueing() {
         assert_eq!(err.kind, lightcraft_engine::ErrorKind::RemoteAiPaste);
         assert!(app.ui.dialog.is_none());
     }
-    assert!(app.run("develop.paste", json!({})).is_err());
+    assert_eq!(app.session.commits(), commits);
+    check_remote_paste_choices(&mut app, targets, |app| {
+        assert!(app.run("develop.paste", json!({})).is_err());
+    });
+    // Copying a photo without AI masks must still allow direct paste.
+    app.run("develop.copy", json!({"groups": "all"})).unwrap();
+    app.run("develop.paste", json!({})).unwrap();
+    assert!(app.ui.dialog.is_none());
+}
+
+fn check_remote_paste_choices(app: &mut LightcraftApp, targets: [PhotoId; 2], open: impl Fn(&mut LightcraftApp)) {
+    let commits = app.session.commits();
+    open(app);
     assert!(app.session.activity.list().is_empty());
     assert_eq!(app.session.commits(), commits);
     let dialog = app.ui.dialog.take().unwrap();
     assert!(matches!(&dialog, Dialog::PasteSettings { groups, .. } if !groups.iter().any(|g| g == "masks")));
-    crate::dialogs::confirm_dialog(&mut app, &dialog).unwrap();
+    crate::dialogs::confirm_dialog(app, &dialog).unwrap();
     assert!(app.session.activity.list().is_empty());
     for id in targets {
         let after = app.session.develop_of(id).unwrap();
@@ -170,16 +182,30 @@ fn remote_ai_paste_requires_a_choice_before_queueing() {
         assert!(after.masks.is_empty());
     }
     // Explicitly selecting Masking may submit the job without a second prompt.
-    assert!(app.run("develop.paste", json!({})).is_err());
+    open(app);
     let mut review = app.ui.dialog.take().unwrap();
     if let Dialog::PasteSettings { groups, .. } = &mut review {
         groups.push("masks".into());
     }
-    assert_eq!(crate::dialogs::confirm_dialog(&mut app, &review).unwrap()["pending"], true);
-    // Copying a photo without AI masks must still allow direct paste.
-    app.run("develop.copy", json!({"groups": "all"})).unwrap();
-    app.run("develop.paste", json!({})).unwrap();
-    assert!(app.ui.dialog.is_none());
+    assert_eq!(crate::dialogs::confirm_dialog(app, &review).unwrap()["pending"], true);
+}
+
+#[test]
+fn remote_manual_paste_requires_opt_in_even_after_copy_all() {
+    if !in_remote_test("tests::paste_feedback::remote_manual_paste_requires_opt_in_even_after_copy_all") {
+        return;
+    }
+    for copied in [json!("all"), json!(["light", "masks"])] {
+        let (mut s, targets) = Fixture::with_ai_source();
+        s.segmenter.background = true;
+        s.execute("develop.copy", &json!({"groups": ["light"]})).unwrap();
+        s.execute("develop.copy", &json!({"groups": copied})).unwrap();
+        s.execute("library.select", &json!({"ids": targets})).unwrap();
+        let mut app = LightcraftApp::new(s, Services::default());
+        check_remote_paste_choices(&mut app, targets, |app| {
+            app.run("dialog.pasteSettings", json!({})).unwrap();
+        });
+    }
 }
 
 #[test]

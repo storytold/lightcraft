@@ -20,9 +20,16 @@ fn new_smart_rules_instance() -> u64 {
 }
 
 impl Dialog {
-    pub(crate) fn paste_settings(selection: &[lightcraft_develop::SettingsGroup], retry: Option<&lightcraft_engine::Session>) -> Self {
-        let groups = selection.iter().filter_map(|g| serde_json::to_value(g).ok()?.as_str().map(str::to_string)).collect();
-        Self::PasteSettings { groups, retry: retry.map(Self::paste_inputs) }
+    pub(crate) fn paste_settings(session: &lightcraft_engine::Session, retry_groups: Option<&[lightcraft_develop::SettingsGroup]>) -> Self {
+        // Both entry points require an explicit choice before sending mask inputs to a remote worker.
+        let remote = session.segmenter.remote_endpoint().is_some();
+        let groups = retry_groups
+            .unwrap_or(&session.copy_groups)
+            .iter()
+            .filter(|&&group| !remote || group != lightcraft_develop::SettingsGroup::Masks)
+            .filter_map(|g| serde_json::to_value(g).ok()?.as_str().map(str::to_string))
+            .collect();
+        Self::PasteSettings { groups, retry: retry_groups.map(|_| Self::paste_inputs(session)) }
     }
 
     // The dialog is cloned every frame. Hash the inputs only when offering or confirming
