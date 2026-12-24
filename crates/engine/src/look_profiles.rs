@@ -654,8 +654,18 @@ pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> crate::Result<Ad
                     kept_failed.insert(at);
                     continue;
                 };
-                let look = Some(l.info.clone());
-                (LutProfile { id, name: l.name.clone(), group: l.group.clone(), file: String::new(), look, digest }, false)
+                (
+                    LutProfile {
+                        id,
+                        name: l.name.clone(),
+                        group: l.group.clone(),
+                        file: String::new(),
+                        look: Some(l.info.clone()),
+                        digest,
+                        imported_as: None,
+                    },
+                    false,
+                )
             }
         };
         if let Some(d) = dir.as_ref().filter(|_| !dry) {
@@ -741,6 +751,7 @@ mod tests {
                 group: "G".into(),
                 file: String::new(),
                 look: Some(crate::cmd::lut_profiles::LookInfo::default()),
+                imported_as: None,
             })
             .collect();
         let looks = vec![

@@ -336,7 +336,7 @@ mod tests {
     use super::*;
 
     fn lut(id: &str, name: &str, group: &str) -> LutProfile {
-        LutProfile { id: id.into(), name: name.into(), group: group.into(), file: String::new(), look: None, digest: None }
+        LutProfile { id: id.into(), name: name.into(), group: group.into(), file: String::new(), look: None, digest: None, imported_as: None }
     }
 
     fn look_profile(id: &str, name: &str, group: &str, uuid: &str) -> LutProfile {

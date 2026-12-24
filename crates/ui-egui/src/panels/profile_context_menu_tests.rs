@@ -123,6 +123,7 @@ fn group_delete_confirmation_refuses_a_group_that_changed_since_it_was_asked() {
         group: "Imported".into(),
         file: String::new(),
         look: None,
+        imported_as: None,
     };
     h.state_mut().session.lut_profiles.push(other);
     assert!(crate::dialogs::confirm_dialog(h.state_mut(), &dlg).is_err());
@@ -206,6 +207,7 @@ fn a_move_the_group_refuses_is_shown_to_the_user() {
         group: "Other".into(),
         file: String::new(),
         look: None,
+        imported_as: None,
     };
     h.state_mut().session.lut_profiles.push(twin);
     h.run_steps(3);

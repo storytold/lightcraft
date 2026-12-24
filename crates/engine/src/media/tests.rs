@@ -1,5 +1,36 @@
 use super::*;
 
+#[test]
+fn releasing_cold_sources_keeps_the_pinned_and_in_use_photos() {
+    let mut media = MediaCache::default();
+    media.set_budget(1 << 20);
+    media.set_full_capacity(3);
+    let (pinned, active, cold) = (PhotoId(1), PhotoId(2), PhotoId(3));
+    let levels = [SourceLevel::Thumb, SourceLevel::Preview, SourceLevel::Full];
+    for id in [pinned, active, cold] {
+        for level in levels {
+            media.insert(id, level, Arc::new(Rgb32f::new(8, 8)));
+        }
+    }
+    media.set_on_screen(Some(pinned));
+    let key = Hash128(1);
+    let generation = media.rendered.generation();
+    assert!(media.rendered.put_at(generation, key, Arc::new(Rgba8::new(8, 8))));
+    let before = media.held();
+    let budget = media.budget();
+
+    media.release_cold_sources(|id| id == active);
+
+    for level in levels {
+        assert!(media.has_source(pinned, level));
+        assert!(media.has_source(active, level));
+        assert!(!media.has_source(cold, level));
+    }
+    assert!(media.held() < before);
+    assert!(media.rendered.get_at(generation, key).is_some());
+    assert_eq!(media.budget(), budget);
+}
+
 /// A loupe job with a display fit returns its image shrunk to the drawn size, aspect kept;
 /// a draft, and a render no larger than the drawn size, are left as rendered.
 #[test]
@@ -208,15 +239,55 @@ fn hidden_grading_wheels_render_neutral_without_touching_the_photo() {
     let id = s.active().unwrap();
     s.execute("develop.set", &serde_json::json!({"values": {"grading.shadows.sat": 60, "grading.highlights.sat": 40}})).unwrap();
     let job = s.loupe_job(id, 64, 64, true).unwrap();
-    let same = job.clone().with_hidden_grading([false; 3]);
+    let same = job.clone().with_hidden_grading([false; 4]);
     assert_eq!(same.key, job.key, "nothing hidden: the job is unchanged");
     assert!(same.view_cache.is_some());
-    let hidden = job.clone().with_hidden_grading([true, false, false]);
+    let hidden = job.clone().with_hidden_grading([true, false, false, false]);
     assert_eq!(hidden.settings.grading.shadows.sat, 0.0);
     assert_eq!(hidden.settings.grading.highlights.sat, 40.0);
     assert_ne!(hidden.key, job.key, "a hidden wheel gets its own result key");
     assert!(hidden.view_cache.is_none() && hidden.cache.is_none(), "never cached as the photo's preview");
     assert_eq!(s.catalog.photo(id).unwrap().develop.grading.shadows.sat, 60.0, "the edit is untouched");
+
+    s.execute("develop.set", &serde_json::json!({"values": {"grading.global.sat": 30}})).unwrap();
+    let job = s.loupe_job(id, 64, 64, true).unwrap();
+    let global = job.clone().with_hidden_grading([false, false, false, true]);
+    let mut expected = (*job.settings).clone();
+    expected.grading.global = Default::default();
+    assert_eq!(*global.settings, expected, "only the global wheel is neutral");
+    assert_ne!(global.key, job.key);
+    assert_ne!(global.key, job.clone().with_hidden_grading([true, false, false, false]).key, "each wheel has its own key");
+
+    let tonal = job.clone().with_hidden_grading([true, false, true, false]);
+    let all = job.clone().with_hidden_grading([true, false, true, true]);
+    let mut expected = (*job.settings).clone();
+    expected.grading.shadows = Default::default();
+    expected.grading.highlights = Default::default();
+    expected.grading.global = Default::default();
+    assert_eq!(*all.settings, expected, "the global wheel hides together with tonal wheels");
+    assert_eq!(all.settings.grading.midtones, job.settings.grading.midtones);
+    assert_ne!(all.key, tonal.key, "the global wheel adds its own bit to the key");
+    assert_ne!(all.key, global.key);
+    assert!(all.view_cache.is_none() && all.cache.is_none());
+}
+
+#[test]
+fn a_measurement_can_leave_out_the_edit_an_overlay_preview_leaves_out() {
+    use lightcraft_pipeline::Overlay;
+    let mut s = crate::Session::with_demo();
+    let id = s.active().unwrap();
+    s.execute("develop.set", &serde_json::json!({"values": {"mixer.orange.hue": 40, "mixer.blue.sat": 30}})).unwrap();
+    let job = s.render_job(id, 64, 64, false, true).unwrap();
+    // an overlay that leaves nothing out, or a band that does not exist, leaves the job as it is
+    assert_eq!(job.clone().without_overlay_edits(Overlay::None).key, job.key);
+    assert_eq!(job.clone().without_overlay_edits(Overlay::MixerBand { band: 8, sat: false }).key, job.key);
+    let orange = job.clone().without_overlay_edits(Overlay::MixerBand { band: 1, sat: false });
+    assert_eq!(orange.settings.mixer.orange, lightcraft_develop::Hsl::default(), "the dragged band's edit is left out");
+    assert_eq!(orange.settings.mixer.blue, job.settings.mixer.blue, "the others stay");
+    assert_ne!(orange.key, job.key, "its own result key");
+    assert!(orange.view_cache.is_none() && orange.cache.is_none(), "never cached as the photo's preview");
+    assert_eq!(orange.request.overlay, Overlay::None, "nothing is drawn");
+    assert_eq!(s.catalog.photo(id).unwrap().develop.mixer.orange.hue, 40.0, "the edit is untouched");
 }
 
 #[test]
@@ -243,6 +314,7 @@ fn decoder_info_survives_render_jobs_cache_and_eviction() {
         denoise: None,
         camera_profile: None,
         outliers: false,
+        infrared: false,
         lens: None,
         reduced: None,
     };
@@ -341,6 +413,7 @@ fn old_relative_white_balance_on_a_kelvin_camera_keeps_its_look_and_learns_the_a
         denoise: None,
         camera_profile: None,
         outliers: false,
+        infrared: false,
         lens: None,
         reduced: None,
     };
@@ -400,6 +473,7 @@ fn fallback_job(dir: &std::path::Path) -> RenderJob {
         denoise: None,
         camera_profile: None,
         outliers: false,
+        infrared: false,
         lens: None,
         reduced: None,
     };

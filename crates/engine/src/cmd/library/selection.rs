@@ -263,6 +263,9 @@ pub(super) fn rotate(s: &mut Session, p: &Value, cw: bool) -> Result<Value> {
         if let Some(before) = s.develop_of(id) {
             let mut d = (*before).clone();
             d.orientation = d.orientation.rotated(cw);
+            // the flips mirror the turned frame: a quarter turn of a picture mirrored left to right is the
+            // turned picture mirrored top to bottom (else Rotate Right turned a mirrored photo to the left)
+            std::mem::swap(&mut d.crop.flip_h, &mut d.crop.flip_v);
             // the crop lives in the oriented frame, so it turns with the image (else it keeps the old width and height and cuts the photo)
             let turn = lightcraft_geom::Orientation::Normal.rotated(cw);
             d.crop.geometry.rect = turn.map_norm_rect(d.crop.geometry.rect);

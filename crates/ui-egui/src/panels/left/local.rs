@@ -1021,7 +1021,7 @@ pub(crate) fn local_listing_pending(ctx: &egui::Context) -> bool {
 }
 
 /// Filesystem checks that headless waits for regardless of the visible Local tree:
-/// direct checks and the Missing Photos count. Inherited recursive work uses separate slots;
+/// direct checks. Inherited recursive work uses separate slots;
 /// only its first listings for currently visible rows affect settling.
 pub(crate) fn fs_cached_running(ctx: &egui::Context) -> usize {
     fs_running_counter(ctx).load(std::sync::atomic::Ordering::Acquire)
@@ -1029,7 +1029,7 @@ pub(crate) fn fs_cached_running(ctx: &egui::Context) -> usize {
 
 /// The counter behind [`fs_cached_running`]: a worker adds one before it starts and takes it off
 /// after its answer is stored.
-pub(super) fn fs_running_counter(ctx: &egui::Context) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+pub(crate) fn fs_running_counter(ctx: &egui::Context) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
     ctx.data_mut(|d| d.get_temp_mut_or_default::<std::sync::Arc<std::sync::atomic::AtomicUsize>>(egui::Id::unique("fs-cached-running")).clone())
 }
 
@@ -1068,6 +1068,11 @@ impl RecursiveLane {
         };
         (ctx.data_mut(|d| d.get_temp_mut_or_default::<Arc<std::sync::atomic::AtomicUsize>>(egui::Id::unique(id)).clone()), limit)
     }
+}
+
+pub(crate) fn fs_lane_counters(ctx: &egui::Context) -> [Arc<std::sync::atomic::AtomicUsize>; 6] {
+    use RecursiveLane::*;
+    [FirstListing, Refresh, FocusPrefetch, Command, Interactive, PlaceValidation].map(|lane| lane.slot(ctx).0)
 }
 
 #[derive(Clone, Copy)]
