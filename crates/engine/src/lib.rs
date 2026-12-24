@@ -115,7 +115,7 @@ use std::sync::Arc;
 
 pub use cmd::{CommandInfo, CommandSpec, command_specs, find_command};
 pub use errors::{AiModel, ErrorKind};
-pub use fonts::{CRAFT_FONTS, CraftFont};
+pub use fonts::{CRAFT_FONTS, CraftFont, SERVED_FONTS, ServedFace};
 use lightcraft_catalog::{Catalog, CatalogError, Filter, Op, PhotoId, Sort};
 use lightcraft_develop::DevelopSettings;
 pub use media::{OriginalKeys, RenderJob, SourceLevel};
@@ -671,8 +671,8 @@ pub struct Session {
     /// Set by a command whose change must not rewrite the photo's XMP sidecar even with auto-write on
     /// (a catalog-only edit of data the sidecar writer does not emit); consumed when the command ends.
     pub(crate) skip_auto_write: bool,
-    /// Set by a command that has made files a caller must learn of even when the catalog can't be saved: the save's
-    /// error is then `notSaved` in its result, in place of [`EngineError::NotSaved`]; consumed when the command ends.
+    /// Set by a command that has made or erased files a caller must learn of even when the catalog can't be saved: the
+    /// save's error is then `notSaved` in its result, in place of [`EngineError::NotSaved`]; consumed when the command ends.
     pub(crate) not_saved_in_result: bool,
     /// The folder metadata save or read waiting for `folder.metadataPump` ([`cmd::folder_metadata`]); dropped when another library opens.
     pub(crate) folder_metadata: Option<cmd::folder_metadata::FolderMetadataJob>,

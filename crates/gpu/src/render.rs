@@ -10,6 +10,7 @@ use lightcraft_develop::DevelopSettings;
 use lightcraft_geom::Orientation;
 use lightcraft_pipeline::finish::{FinishParams, FinishParamsInput, MASK_TERMS, mask_terms};
 use lightcraft_pipeline::geometry::SampleMode;
+use lightcraft_pipeline::lens_blur::SubjectEstimate;
 use lightcraft_pipeline::local::plane_at;
 use lightcraft_pipeline::masks::{self as cpu_masks, AlphaCache, AlphaKeys, BrushDabs, alpha_key};
 use lightcraft_pipeline::nrc_joint::JointNoise;
@@ -962,7 +963,8 @@ pub(crate) fn render(
                 colour_noise = lightcraft_pipeline::colour_noise(src, info, &plan).map(|n| (plan.noise_key, n));
             }
             let (_, black) = *black_noise.get_or_insert_with(|| (plan.black_key, lightcraft_pipeline::black_noise(src, info, &plan)));
-            Arc::new(linear(&mut cx, &sampled, info, &plan, &mut host, colour_noise.as_ref().map(|c| &c.1), black))
+            let img = linear(&mut cx, &sampled, info, &plan, &mut host, colour_noise.as_ref().map(|c| &c.1), black);
+            Arc::new(lens_blurred(&mut cx, img, src, &plan))
         }
     };
     lap("wb/nr", &mut t, &mut cx);
@@ -1520,7 +1522,7 @@ fn unwritten(data: &[[u8; 4]]) -> usize {
     data.chunks(4096).filter(|c| c.iter().fold(255u8, |a, p| a & p[3]) != 255).map(|c| c.iter().filter(|p| p[3] != 255).count()).sum()
 }
 
-/// The white-balanced, retouched, denoised image (`colour_noise`: see `denoise`; `black`: see
+/// The white-balanced, retouched, denoised image, before any lens blur (`colour_noise`: see `denoise`; `black`: see
 /// `lightcraft_pipeline::black_noise`).
 fn linear(
     cx: &mut Cx<'_>,
@@ -1561,28 +1563,34 @@ fn linear(
         }
     };
     let img = denoise(cx, img, plan, colour_noise);
-    let img = if plan.signed_nr {
+    if plan.signed_nr {
         let out = cx.gpu.buffer(n * 3);
         map(cx, "clamp_rgb_k", n, &[], [Some(&img), None, None], &out);
         out
     } else {
         img
-    };
-    if !lightcraft_pipeline::lens_blur::renders(s, lightcraft_pipeline::masks::max_masks(&plan.frame, w, h)) {
+    }
+}
+
+/// `img` ([`linear`]) with the plan's lens blurs.
+fn lens_blurred(cx: &mut Cx<'_>, img: Buf, src: &Rgb32f, plan: &Plan<'_>) -> Buf {
+    use lightcraft_pipeline::lens_blur;
+    if !lens_blur::renders(&plan.settings, lightcraft_pipeline::masks::max_masks(&plan.frame, plan.w, plan.h)) {
         return img;
     }
-    device_lens_blur(cx, img, plan).unwrap_or_else(|original| host_lens_blur(cx, &original, plan))
+    let subject = lens_blur::subject_estimate(src, &plan.settings, plan.mattes.as_deref());
+    device_lens_blur(cx, img, plan, subject.as_ref()).unwrap_or_else(|original| host_lens_blur(cx, &original, plan, subject.as_ref()))
 }
 
 /// The linear image is private until it enters the cache. A single pass can overwrite it
 /// after preflight. For a stack, preserve the original so a later image-dependent mask
 /// can replay the whole stack on the CPU without applying earlier passes twice.
-fn device_lens_blur(cx: &mut Cx<'_>, mut img: Buf, plan: &Plan<'_>) -> Result<Buf, Buf> {
-    if lightcraft_pipeline::lens_blur::needs_image(plan) {
+fn device_lens_blur(cx: &mut Cx<'_>, mut img: Buf, plan: &Plan<'_>, subject: Option<&SubjectEstimate>) -> Result<Buf, Buf> {
+    if lightcraft_pipeline::lens_blur::needs_image(plan, subject) {
         return Err(img);
     }
     let mut original = None;
-    let supported = lightcraft_pipeline::lens_blur::for_each_blur(plan, |coc, radius, boost, origin| {
+    let supported = lightcraft_pipeline::lens_blur::for_each_blur(plan, subject, |coc, radius, boost, origin| {
         if original.is_none() && lightcraft_pipeline::lens_blur::multiple_passes(plan) {
             original = Some(cx.copy(&img));
         }
@@ -1592,11 +1600,11 @@ fn device_lens_blur(cx: &mut Cx<'_>, mut img: Buf, plan: &Plan<'_>) -> Result<Bu
     if supported { Ok(img) } else { Err(original.unwrap_or(img)) }
 }
 
-fn host_lens_blur(cx: &mut Cx<'_>, img: &Buf, plan: &Plan<'_>) -> Buf {
+fn host_lens_blur(cx: &mut Cx<'_>, img: &Buf, plan: &Plan<'_>, subject: Option<&SubjectEstimate>) -> Buf {
     let (w, h) = (plan.w, plan.h);
     let s = &*plan.settings;
     let mut host_img = cx.read_rgb(img, w, h);
-    lightcraft_pipeline::lens_blur::apply_with(&mut host_img, s, &plan.frame, plan.px_per_long, plan.mattes.as_deref(), plan.lens_subject.as_deref());
+    lightcraft_pipeline::lens_blur::apply_with(&mut host_img, s, &plan.frame, plan.px_per_long, plan.mattes.as_deref(), subject);
     cx.gpu.upload(rgb_words(&host_img))
 }
 
@@ -2630,7 +2638,7 @@ mod tests {
         s.lens_blur.amount = 100.0;
         let run = |cx: &mut Cx<'_>, s: &DevelopSettings| {
             let plan = lightcraft_pipeline::plan(&src, &SourceInfo::default(), s, &RenderRequest::fit(w, h));
-            device_lens_blur(cx, gpu.upload(rgb_words(&src)), &plan)
+            device_lens_blur(cx, gpu.upload(rgb_words(&src)), &plan, None)
         };
         let blurred = run(&mut cx, &s).ok().expect("fixed focus runs on the GPU");
         let actual = cx.read_rgb(&blurred, w, h);
@@ -2656,10 +2664,10 @@ mod tests {
         let mut mask = Mask { components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }], ..Mask::default() };
         mask.adjust.lens_blur = 50.0;
         let plan = lightcraft_pipeline::plan(&src, &SourceInfo::default(), &s, &RenderRequest::fit(w, h));
-        assert!(!lightcraft_pipeline::lens_blur::needs_image(&plan), "a fixed focus needs no image");
+        assert!(!lightcraft_pipeline::lens_blur::needs_image(&plan, None), "a fixed focus needs no image");
         s.masks.push(mask);
         let plan = lightcraft_pipeline::plan(&src, &SourceInfo::default(), &s, &RenderRequest::fit(w, h));
-        assert!(lightcraft_pipeline::lens_blur::needs_image(&plan), "a luminance range needs the image before any pass runs");
+        assert!(lightcraft_pipeline::lens_blur::needs_image(&plan, None), "a luminance range needs the image before any pass runs");
         let original = run(&mut cx, &s).err().expect("the range mask needs the blurred RGB");
         assert_eq!(cx.read_rgb(&original, w, h).data, src.data);
     }
