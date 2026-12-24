@@ -120,14 +120,17 @@ pub(super) fn starting_colour_for_with(
         },
     );
     if look.is_none() && dng_tone_eligible(raw, &t) {
-        if lightcraft_meta::embedded(bytes)
-            .xmp
-            .and_then(|packet| lightcraft_meta::parse_xmp(&packet).ok())
-            .is_some_and(|xmp| crate::crs::has_preview_adjustments(&xmp.properties))
+        let look = fit_dng(raw, bytes, &t, embedded);
+        // A preview too small or too different to fit teaches no look, so there is nothing to discard
+        // or to count twice. One that fits but may show the embedded edits is not used.
+        if look.is_some()
+            && lightcraft_meta::embedded(bytes)
+                .xmp
+                .and_then(|packet| lightcraft_meta::parse_xmp(&packet).ok())
+                .is_some_and(|xmp| crate::crs::has_preview_adjustments(&xmp.properties, &xmp.values))
         {
             return (xy, t, None, true);
         }
-        let look = fit_dng(raw, bytes, &t, embedded);
         return (xy, t, look.map(smoothed_look), false);
     }
     (xy, t, look, false)

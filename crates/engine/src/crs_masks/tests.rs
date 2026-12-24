@@ -367,3 +367,23 @@ fn spots_render() {
         |d: &DevelopSettings| lightcraft_pipeline::render(&img, &Default::default(), d, &lightcraft_pipeline::RenderRequest::fit(96, 64)).image.data;
     assert_ne!(render(&DevelopSettings { light: s.light, ..Default::default() }), render(&s), "the spots change the picture");
 }
+
+/// An edit that only the structured packet carries, a creative profile or a manual lens vignette still counts as
+/// one a preview may show, and a neutral packet does not.
+#[test]
+fn preview_adjustments_include_local_corrections_looks_and_lens_vignetting() {
+    let counts = |packet: &str| {
+        let d = lightcraft_meta::parse_xmp(packet).unwrap();
+        crate::crs::has_preview_adjustments(&d.properties, &d.values)
+    };
+    assert!(counts(PACKET));
+    let masks_only = PACKET.replace(r#" crs:Exposure2012="0.2""#, "");
+    assert!(counts(&masks_only), "masks without any global slider");
+    let head = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/""#;
+    let tail = "</rdf:RDF></x:xmpmeta>";
+    assert!(!counts(&format!(r#"{head} crs:HasSettings="True" crs:Exposure2012="0"/>{tail}"#)));
+    assert!(counts(&format!(r#"{head} crs:VignetteAmount="-40"/>{tail}"#)), "manual lens vignetting");
+    let look = r#"><crs:Look rdf:parseType="Resource"><crs:Name>Vivid</crs:Name><crs:Amount>1</crs:Amount></crs:Look></rdf:Description>"#;
+    assert!(counts(&format!("{head}{look}{tail}")), "a creative profile");
+}

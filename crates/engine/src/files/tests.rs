@@ -1471,6 +1471,16 @@ fn dng_preview_fit_distinguishes_embedded_edits_from_a_sidecar() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Without a preview the fit has nothing to learn from, so embedded edits change nothing about the starting look.
+#[test]
+fn dng_embedded_develop_edits_without_a_preview_keep_the_plain_look() {
+    let raw = dng_fit_scene();
+    let file = lightcraft_raw::write_dng(&raw, &lightcraft_raw::DngWriteOptions { xmp: Some(dng_edit()), ..Default::default() }).unwrap();
+    let info = load_bytes(&file, 96).unwrap().1;
+    assert!(info.camera_tone.is_none());
+    assert!(info.default_tone.is_none(), "no preview could have shown the edits");
+}
+
 #[test]
 fn dng_embedded_develop_edits_prevent_preview_fitting() {
     use lightcraft_develop::{DevelopSettings, Process};

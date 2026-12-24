@@ -26,7 +26,7 @@ photo's own tone instead: the file's DNG tone curve, or else the curve fitted to
 ## What V18 does
 
 For a raw whose profile has no tone curve (`SourceInfo::default_tone`, set by `files::load` when a camera profile
-without `ProfileToneCurve` is chosen):
+without `ProfileToneCurve` is chosen, or when an eligible DNG's embedded edits skip the preview fit):
 
 1. The base tone map's camera curve is the fitted default curve (`default_tone::curve`): a monotone curve through 12
    fitted knots, evenly spaced in stops from the chart's darkest grey step (0.002) to its white, sampled into 32
@@ -38,9 +38,11 @@ without `ProfileToneCurve` is chosen):
    [grading-stage.md](grading-stage.md)).
 
 A DNG can also use this curve without an imported profile (#4197). When its embedded XMP carries tone or
-colour edits, its JPEG preview may already show them. Fitting the starting look to that preview would count
-the edits again at import. A DNG otherwise eligible for the fit uses the default curve from V18 and keeps
-its own colour model. A separate XMP sidecar alone leaves the fit unchanged.
+colour edits (global sliders, local corrections, a creative profile or a manual lens vignette), its JPEG
+preview may already show them. Fitting the starting look to that preview would count the edits again at
+import. A DNG otherwise eligible for the fit, whose preview the fit would accept, uses the default curve from
+V18 and keeps its own colour model. A DNG with no usable preview, or with only a separate XMP sidecar, is
+unchanged. The exposure offset below is looked up by make and model for such a DNG too.
 
 **The exposure offset.** The chart is a DNG with a baseline exposure of 0. For a raw of another format (RW2, ARW, NEF
 and so on) Camera Raw uses an exposure offset of its own per camera, which the file does not carry and LightCraft

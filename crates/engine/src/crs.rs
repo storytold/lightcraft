@@ -151,25 +151,33 @@ pub fn has_adjustments(props: &Props) -> bool {
     props.keys().any(|k| k.starts_with("crs:") && !NON_ADJUSTMENT.contains(&k.split('/').next().unwrap_or(k)))
 }
 
-/// A preview can already show the tone and colour edits we import. A rating, the HasSettings
-/// flag alone, or a list of neutral sliders gives no reason to discard the camera's look.
-pub(crate) fn has_preview_adjustments(props: &Props) -> bool {
+/// A preview can already show the tone and colour edits we import: global sliders, local
+/// corrections (masks) and a creative profile (`crs:Look`). A rating, the HasSettings flag
+/// alone, or a list of neutral sliders gives no reason to discard the camera's look. `values`
+/// are the packet's structured properties, where the local corrections live.
+pub(crate) fn has_preview_adjustments(props: &Props, values: &crate::crs_masks::Values) -> bool {
     use lightcraft_develop::{DevelopSettings, Treatment, WbMode};
     if !has_adjustments(props) {
         return false;
     }
+    if crate::profile_refs::look_ref(props).is_some() {
+        return true;
+    }
     // Use the importer's process-specific defaults and its handling of identity point curves.
-    let Ok(s) = DevelopSettings::from_json(&to_partial(props, Target::RawAbsolute)) else {
+    let (partial, _) = to_partial_report(props, Some(values), Target::RawAbsolute, crate::crs_masks::DEFAULT_ASPECT);
+    let Ok(s) = DevelopSettings::from_json(&partial) else {
         return false;
     };
     let c = &s.curve;
-    s.light != Default::default()
+    !s.masks.is_empty()
+        || s.light != Default::default()
         || s.color != Default::default()
         || s.effects != Default::default()
         || !s.calibration.is_neutral()
         || !s.mixer.is_neutral()
         || !s.grading.is_neutral()
         || s.vignette.amount != 0.0
+        || s.optics.vignetting != 0.0
         || s.treatment == Treatment::Bw
         || s.wb.mode != WbMode::AsShot
         || [c.shadows, c.darks, c.lights, c.highlights] != [0.0; 4]
