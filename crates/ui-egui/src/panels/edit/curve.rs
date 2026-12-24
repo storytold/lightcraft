@@ -356,8 +356,9 @@ pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
     // interaction: drag a point (both axes, between its neighbours; ⌥ = fine), drag empty space to add and
     // drag a new point, click empty space to add, double-click a point to delete it
     let drag_id = egui::Id::unique(("curve-drag", &ch));
-    // the point being dragged (stored as `Option<usize>` so a stale value can be cleared)
-    let mut dragging: Option<usize> = ui.data(|dd| dd.get_temp::<Option<usize>>(drag_id)).flatten();
+    // the point being dragged and the x it was at when the drag began (an `Option`, so a stale value can be cleared)
+    let mut drag: Option<(usize, f64)> = ui.data(|dd| dd.get_temp::<Option<(usize, f64)>>(drag_id)).flatten();
+    let dragging = drag.map(|(i, _)| i);
     let nearest = |q: Pos2| pts.iter().enumerate().map(|(i, p)| (i, to_screen(p.x, p.y).distance(q))).min_by(|a, b| a.1.total_cmp(&b.1));
     let hovered = resp.hover_pos().and_then(nearest).filter(|(_, dist)| *dist < 10.0).map(|(i, _)| i);
     if dragging.is_some() {
@@ -402,17 +403,17 @@ pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
         // pick the point under the press, not where the pointer is once the drag threshold passed
         let (x, y) = from_screen(q);
         let grabbed = match nearest(q) {
-            Some((i, dist)) if dist < 10.0 => Some((i, None)),
-            _ => with_point(&pts, x, y).map(|(i, v)| (i, Some(v))),
+            Some((i, dist)) if dist < 10.0 => Some(((i, pts[i].x), None)),
+            _ => with_point(&pts, x, y).map(|(i, v)| ((i, x), Some(v))),
         };
         // a press that grabs nothing and may add nothing starts no interaction (it would never be closed)
-        if let Some((i, added)) = grabbed {
+        if let Some((point, added)) = grabbed {
             let _ = app.run("develop.beginInteraction", json!({"label": "Tone Curve"}));
-            dragging = Some(i);
+            drag = Some(point);
             new_pts = added;
         }
     } else if resp.dragged()
-        && let (Some(i), Some(q)) = (dragging, resp.interact_pointer_pos())
+        && let (Some((i, from)), Some(q)) = (drag, resp.interact_pointer_pos())
     {
         // ⌥-drag = fine adjustment, as in Lightroom: the point moves a tenth of the pointer's
         // motion (relative to where it is, so pressing ⌥ mid-drag doesn't make it jump)
@@ -424,7 +425,7 @@ pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
             }
             _ => from_screen(q),
         };
-        new_pts = with_moved(&pts, i, x, y);
+        new_pts = with_moved(&pts, i, from, x, y);
     } else if live
         && resp.clicked()
         && let Some(q) = resp.interact_pointer_pos()
@@ -443,10 +444,10 @@ pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
     // the drag is over when egui says so, or when the pointer comes up without it saying so (a
     // release outside the window would otherwise leave the interaction open, and every later edit a
     // silent preview that Undo cannot take back)
-    if commit_interaction(app, ui, dragging.is_some(), drag_ended) {
-        dragging = None;
+    if commit_interaction(app, ui, drag.is_some(), drag_ended) {
+        drag = None;
     }
-    ui.data_mut(|dd| dd.insert_temp(drag_id, dragging));
+    ui.data_mut(|dd| dd.insert_temp(drag_id, drag));
     curve_footer(app, ui, d);
     control(app, ui, d, "curve.refineSaturation", true);
     let _ = id;
@@ -573,19 +574,19 @@ fn curve_footer(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings)
     });
 }
 
-/// `pts` with point `i` moved to (`x`, `y`), kept [`POINT_GAP`] clear of its neighbours, or no closer to one than it
-/// is where the points (from a file) are already closer; `None` when there is no point `i`.
-fn with_moved(pts: &[Point], i: usize, mut x: f64, y: f64) -> Option<Vec<Point>> {
+/// `pts` with point `i`, dragged from x `from`, moved to (`x`, `y`), kept [`POINT_GAP`] clear of its neighbours, or no
+/// closer to one than it began where the points (from a file) were already closer; `None` when there is no point `i`.
+fn with_moved(pts: &[Point], i: usize, from: f64, mut x: f64, y: f64) -> Option<Vec<Point>> {
     let n = pts.len();
     if i >= n {
         return None;
     }
     // (a neighbour already closer than the gap doesn't push the point away: a drag up or down leaves it at its x)
     if i > 0 {
-        x = x.max((pts[i - 1].x + POINT_GAP).min(pts[i].x));
+        x = x.max((pts[i - 1].x + POINT_GAP).min(from));
     }
     if i + 1 < n {
-        x = x.min((pts[i + 1].x - POINT_GAP).max(pts[i].x));
+        x = x.min((pts[i + 1].x - POINT_GAP).max(from));
     }
     let mut v = pts.to_vec();
     v[i] = Point::new(x, y);
