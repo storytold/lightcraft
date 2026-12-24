@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Locate Missing File reads the exposure of a photo that was never read
+- A Lightroom catalog import keeps a photo whose file was not there as a record without shutter speed, aperture,
+  ISO or focal length. Locate Missing File (`photo.relink`) now fills those empty details from the file it is pointed
+  at, and with them an empty map position, flash, exposure compensation, serial number, focus point and capture
+  time (so the photo can move in a date sort), as one undo step with the new location; before, they stayed empty
+  until Reload from Disk. What the catalog gave is kept, and a position you removed stays removed. A photo that was
+  read when it was imported is relinked as before, and Find Missing Photos does not read them yet (issue #3965).
+
 ### Exports keep the exposure compensation
 - A photo exported as JPEG, TIFF, PNG, WebP, AVIF, JPEG XL, PSD or a DNG of the rendered photo with Metadata set to
   **All** now carries the exposure compensation the camera recorded, beside the shutter time, aperture and ISO.
