@@ -60,7 +60,8 @@ impl PrefsWriter {
 /// A corrupt file must have a durable, create-only recovery copy before autosave is enabled.
 /// A blocked library can still supply usable settings, but cannot make a recovery copy.
 pub(crate) async fn load(files: &Files, blocked: bool, time: u64, create: impl AsyncFnOnce(&str, &[u8]) -> Result<(), String>) -> LoadedPrefs {
-    let Some(bytes) = files.get(FILE) else {
+    // An empty file holds no settings to lose, so it starts like a missing one.
+    let Some(bytes) = files.get(FILE).filter(|bytes| !bytes.is_empty()) else {
         return LoadedPrefs { ui: None, writer: PrefsWriter { written: (!blocked).then(Vec::new) }, warning: None };
     };
     let (ui, warning, writable) = match decode_prefs(&bytes) {
@@ -128,8 +129,8 @@ mod tests {
 
     #[test]
     fn corrupt_settings_are_backed_up_before_autosave_can_replace_them() {
-        // Empty files and files with invalid non-docking settings both need a copy.
-        for saved in [b"".as_slice(), br#"{"thumbSize":false}"#] {
+        // Files with invalid non-docking settings need a copy.
+        for saved in [br#"{"thumbSize":false}"#.as_slice(), b"not json"] {
             let files = Files::default();
             files.preload(FILE, saved.to_vec());
             let mut copy = None;
@@ -176,6 +177,13 @@ mod tests {
 
     #[test]
     fn missing_and_valid_settings_allow_normal_autosave() {
+        let files = Files::default();
+        files.preload(FILE, Vec::new());
+        let LoadedPrefs { ui, writer: mut empty_writer, warning } = ready(load(&files, false, 1, unexpected_backup));
+        assert!(ui.is_none() && warning.is_none(), "an empty file starts like a missing one");
+        empty_writer.save(&files, &UiState::default());
+        assert!(files.is_dirty());
+        files.take_dirty();
         let files = Files::default();
         let LoadedPrefs { ui, mut writer, warning } = ready(load(&files, false, 1, unexpected_backup));
         assert!(ui.is_none() && warning.is_none());
