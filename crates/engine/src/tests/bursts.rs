@@ -306,7 +306,7 @@ fn a_virtual_copy_is_no_look_alike_of_its_photo() {
 fn a_virtual_copy_between_look_alikes_does_not_part_them() {
     let (dir, other) = (burst_files("parted", 0), burst_files("parting", 1));
     let mut s = Session::new().with_fs();
-    let paths = [dir.join("1_sharp.png"), dir.join("2_soft.png"), other.join("1_sharp.png")];
+    let paths = [dir.join("s0_1_sharp.png"), dir.join("s0_2_soft.png"), other.join("s1_1_sharp.png")];
     let mut ids = Vec::new();
     for (path, time) in paths.iter().zip(["10:00:00", "10:00:02", "09:00:00"]) {
         s.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
