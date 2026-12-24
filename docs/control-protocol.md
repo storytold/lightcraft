@@ -639,6 +639,8 @@ scissor clipping as egui's GPU backends, so the image matches the window (minus 
   per pixel. Transparent thumbnails and other CPU uploads share the original four-byte pixels.
   A capture expands only the thumbnails its meshes use and reads GPU-resident views on demand.
   The counter excludes temporary capture buffers and GPU storage.
+  If a GPU-resident view cannot be read back, the request fails with an `incomplete capture` error and
+  writes no file.
 - **Without any app window:** `lightcraft-cli snapshot` runs a whole app session headlessly.
   Photo development also defaults to the CPU, so the initial frames do not discover a GPU adapter
   or load a graphics driver. `LIGHTCRAFT_GPU=1` does not opt snapshots back into GPU rendering.
