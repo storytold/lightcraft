@@ -1,6 +1,6 @@
 # What's new in LightCraft
 
-## Unreleased
+## 0.24.0 (2026-12-24)
 
 ### Import → Move no longer leaves a pair's shared sidecar behind
 - Moving a raw and its JPEG (or any two photos of one name) that share an `IMG_1.xmp` sidecar now removes the
