@@ -44,6 +44,8 @@ fn refused(h: &mut Headless) {
     let r = h.request("ui.dialog.confirm", json!({}), T);
     assert_eq!(r["ok"], false, "{r}");
     assert_eq!(h.app.ui.dialog, None, "nothing typed there makes it go through: it closes");
+    let toast = h.app.ui.toast.as_ref().map(|t| t.0.as_str()).unwrap_or_default();
+    assert!(toast.starts_with("Another library was opened"), "the refusal is said: {toast:?}");
 }
 
 /// Rename… answered after another library opened leaves that library's album of the same number alone.
@@ -81,6 +83,8 @@ fn a_smart_album_saved_after_another_library_opened_changes_nothing() {
     let before = album(&h, id);
     let r = h.request("ui.dialog.confirm", json!({}), T);
     assert_eq!(r["ok"], false, "{r}");
+    assert!(r["error"].as_str().is_some_and(|e| e.starts_with("The library changed")), "the conflict is said: {r}");
+    assert!(matches!(h.app.ui.dialog, Some(Dialog::SmartRules { .. })), "the edited album's editor stays open");
     assert_eq!(album(&h, id), before, "the other library's album");
     drop(h);
     let _ = std::fs::remove_dir_all(&dir);
