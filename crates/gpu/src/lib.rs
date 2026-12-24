@@ -3,7 +3,7 @@
 //! The CPU pipeline (`lightcraft-pipeline`) is the reference: every kernel here is a port of a CPU
 //! stage, both read the same resolved parameters ([`lightcraft_pipeline::Plan`],
 //! [`lightcraft_pipeline::finish::FinishParams`]), and the equivalence tests (`tests/`) render the
-//! same settings on both and bound the difference in 8-bit sRGB. Stages without a kernel run on the
+//! same settings on both and compare previews and native export samples. Stages without a kernel run on the
 //! CPU inside the same render (per-stage hybrid); see `docs/gpu-pipeline.md`.
 //!
 //! Which backends wgpu may load (DX12 only on Windows; `LIGHTCRAFT_GPU_BACKEND`, `WGPU_BACKEND`) and
@@ -51,7 +51,9 @@ pub mod sam3;
 mod vram;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use render::{DisplayFrame, GpuStages, Output};
+use render::Presentation;
+#[cfg(not(target_arch = "wasm32"))]
+pub use render::{DisplayCorrection, DisplayFrame, GpuStages, Output};
 /// The wgpu the renderer is built on (the same crate eframe uses: hosts hand over its device).
 #[cfg(not(target_arch = "wasm32"))]
 pub use wgpu;
@@ -68,6 +70,29 @@ static BROKEN: AtomicBool = AtomicBool::new(false);
 static BROKEN_REASON: Mutex<Option<String>> = Mutex::new(None);
 /// The latest render that fell back to the CPU, and why.
 static LAST_FALLBACK: Mutex<Option<String>> = Mutex::new(None);
+
+/// Set once a real render came back with unwritten pixels ([`incomplete_image_reason`]).
+static INCOMPLETE: AtomicBool = AtomicBool::new(false);
+static INCOMPLETE_REASON: Mutex<Option<String>> = Mutex::new(None);
+
+/// Why a render came back incomplete (pixels the GPU never wrote: a driver that dropped work, as
+/// after a reset), when one did in this process; simulated failures ([`inject_fault`]) don't count.
+/// Cheap: called every frame. The app records it so the next launch renders on the CPU.
+pub fn incomplete_image_reason() -> Option<String> {
+    if !INCOMPLETE.load(Ordering::Acquire) {
+        return None;
+    }
+    INCOMPLETE_REASON.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn record_incomplete(reason: &str) {
+    let mut r = INCOMPLETE_REASON.lock().unwrap_or_else(|e| e.into_inner());
+    if r.is_none() {
+        *r = Some(reason.to_string());
+    }
+    INCOMPLETE.store(true, Ordering::Release);
+}
 
 /// Stop using the GPU for the rest of the process (after a device error).
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -129,7 +154,7 @@ pub fn last_fallback() -> Option<String> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Fallback {
     /// The GPU was not tried: it is unavailable, disabled or closing ([`unavailable_reason`]), or
-    /// the request is one only the CPU renders (high bit depth, soft proof, HDR range overlay).
+    /// the request is one only the CPU renders (device proof, HDR range overlay).
     NotTried,
     /// The render was tried on the GPU and failed, for this reason (the same text
     /// [`last_fallback`] reports). The CPU renders it instead.
@@ -155,6 +180,8 @@ pub enum Fault {
     /// The per-pixel stage's work never runs (what a driver that silently drops or resets a
     /// submission looks like: the readback holds no image).
     DropWork,
+    /// Only the first workgroup rows of the crop dispatch run. The finish pass still runs.
+    PartialCrop,
     /// A storage-buffer limit of this many bytes for this render.
     Limit(u64),
 }
@@ -214,7 +241,7 @@ pub fn set_enabled(on: bool) {
 /// Whether GPU rendering is allowed (environment, preference, no earlier failure — real, or
 /// simulated on this thread).
 pub fn enabled() -> bool {
-    ENABLED.load(Ordering::Relaxed) && !BROKEN.load(Ordering::Relaxed) && !env_disabled() && broken_here().is_none()
+    ENABLED.load(Ordering::Relaxed) && !BROKEN.load(Ordering::Relaxed) && !gated_off() && broken_here().is_none()
 }
 
 /// The process is about to end: no GPU work starts from now on, on any thread. [`render`] returns
@@ -263,18 +290,76 @@ pub fn switched_off() -> Option<String> {
     (!ENABLED.load(Ordering::Relaxed)).then(|| "disabled by the GPU rendering preference (app.gpu)".into())
 }
 
-/// Why the environment switches the GPU off for the whole process (`LIGHTCRAFT_GPU=0` or
-/// `LIGHTCRAFT_GPU_BACKEND=off`), or `None`. Code with a GPU path of its own (the SAM 3 model on
-/// Metal) follows it too.
+/// Why the environment (or an older AMD card on macOS, see [`allow_older_amd`]) switches the GPU off
+/// for the whole process (`LIGHTCRAFT_GPU=0`, `LIGHTCRAFT_GPU_BACKEND=off`), or `None`. Code with a
+/// GPU path of its own (the SAM 3 model on Metal) follows it too.
 pub fn env_off_reason() -> Option<&'static str> {
     if !env_disabled() {
-        return None;
+        return older_amd_block();
     }
     #[cfg(not(target_arch = "wasm32"))]
     if backend::env_off() {
         return Some("disabled by LIGHTCRAFT_GPU_BACKEND=off");
     }
     Some("disabled by LIGHTCRAFT_GPU=0")
+}
+
+/// What [`older_amd_block`] says when the GPU is kept off.
+#[cfg(not(target_arch = "wasm32"))]
+const OLDER_AMD_OFF: &str = "off for older AMD graphics on macOS, where GPU rendering can freeze the Mac (LIGHTCRAFT_GPU=1 turns it on)";
+
+/// The same in the desktop app, whose preference is off: ticking it is enough.
+#[cfg(not(target_arch = "wasm32"))]
+const OLDER_AMD_UNCHECKED: &str =
+    "off for older AMD graphics on macOS while \"Use the GPU for rendering\" is unchecked (GPU rendering can freeze the Mac)";
+
+/// The desktop app's preference governs older AMD cards ([`allow_older_amd`]).
+static OLDER_AMD_ALLOWED: AtomicBool = AtomicBool::new(false);
+
+/// Let the GPU preference ([`set_enabled`]) decide on an older AMD card on macOS (`backend::is_older_amd`),
+/// where GPU rendering has frozen Macs (#5813, #5951). Without it (the CLI, MCP, tests) such a card
+/// keeps the GPU off, unless `LIGHTCRAFT_GPU=1`.
+pub fn allow_older_amd(allowed: bool) {
+    OLDER_AMD_ALLOWED.store(allowed, Ordering::SeqCst);
+}
+
+/// Whether an older AMD card keeps the GPU off: `card` is one, and neither `LIGHTCRAFT_GPU=1` nor
+/// the app's preference (`allowed`, with GPU rendering `enabled`) lets it.
+#[cfg(not(target_arch = "wasm32"))]
+fn older_amd_blocked(card: Option<&str>, env_on: bool, allowed: bool, enabled: bool) -> bool {
+    card.is_some() && !(env_on || (allowed && enabled))
+}
+
+/// `LIGHTCRAFT_GPU=1` (1, on, true, yes): the user asks for the GPU whatever the card.
+pub fn env_forced_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LIGHTCRAFT_GPU").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes")))
+}
+
+/// Why an older AMD card on macOS keeps the GPU off now, or `None`. Not cached: turning the
+/// preference on takes effect at once. The card is looked up (once) only when nothing allows it
+/// already, and never when the environment switches the GPU off.
+fn older_amd_block() -> Option<&'static str> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let env_on = env_forced_on();
+        let allowed = OLDER_AMD_ALLOWED.load(Ordering::SeqCst);
+        let enabled = ENABLED.load(Ordering::SeqCst);
+        if env_on || (allowed && enabled) {
+            return None;
+        }
+        let why = if allowed { OLDER_AMD_UNCHECKED } else { OLDER_AMD_OFF };
+        older_amd_blocked(backend::older_amd_card(), env_on, allowed, enabled).then_some(why)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        None
+    }
+}
+
+/// No GPU use now: the environment switches it off, or an older AMD card blocks it.
+fn gated_off() -> bool {
+    env_disabled() || older_amd_block().is_some()
 }
 
 /// `LIGHTCRAFT_GPU=0` (or `LIGHTCRAFT_GPU_BACKEND=off`): no GPU for the whole process.
@@ -302,8 +387,28 @@ static WARM_UP: exit::Gate = exit::Gate::new();
 #[cfg(not(target_arch = "wasm32"))]
 static WINDOW_PENDING: AtomicBool = AtomicBool::new(false);
 
-/// Announce (before spawning it) that [`adopt_window_device`] will run, or withdraw that when it
-/// can't (`false`). Until it has finished, renders take the CPU path and [`warm_up`] does nothing.
+#[cfg(not(target_arch = "wasm32"))]
+static WINDOW_OFFER: Mutex<Option<WindowDevice>> = Mutex::new(None);
+
+#[cfg(not(target_arch = "wasm32"))]
+struct WindowDevice {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    info: wgpu::AdapterInfo,
+    repaint: Box<dyn FnOnce() + Send>,
+}
+
+/// Offer the window's device before the first render or warm-up request. The warm-up thread tries
+/// this device first and wakes the window when the attempt finishes.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn offer_window_device(device: wgpu::Device, queue: wgpu::Queue, info: wgpu::AdapterInfo, repaint: impl FnOnce() + Send + 'static) {
+    *WINDOW_OFFER.lock().unwrap_or_else(|e| e.into_inner()) = Some(WindowDevice { device, queue, info, repaint: Box::new(repaint) });
+}
+
+/// Announce that [`adopt_window_device`] is about to run, or withdraw that (`false`). Until it has
+/// finished, renders take the CPU path and [`warm_up`] does nothing. The warm-up thread sets it,
+/// under the offer lock, when it takes the window's device ([`offer_window_device`]); a host that
+/// calls [`adopt_window_device`] itself announces it first.
 pub fn set_window_device_pending(pending: bool) {
     #[cfg(not(target_arch = "wasm32"))]
     WINDOW_PENDING.store(pending, Ordering::Release);
@@ -313,12 +418,16 @@ pub fn set_window_device_pending(pending: bool) {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn device() -> Option<&'static ctx::Gpu> {
-    // turned off (preference, environment): don't even load the driver (issue #136)
-    if env_disabled() || !ENABLED.load(Ordering::Relaxed) {
+    // turned off (preference, environment, an older AMD card): don't even load the driver (issue #136)
+    if gated_off() || !ENABLED.load(Ordering::Relaxed) {
         return existing_device();
     }
     if let Some(g) = GPU.get() {
         return g.as_ref().ok();
+    }
+    if WINDOW_OFFER.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        warm_up();
+        return None;
     }
     // the window's device is being adopted: render on the CPU until it is, rather than create a
     // device of our own first (which would leave the window's unused)
@@ -405,12 +514,15 @@ pub fn shared_device() -> Option<(wgpu::Device, wgpu::Queue)> {
     g.map(|g| (g.device.clone(), g.queue.clone()))
 }
 
-/// Create the device and compile the kernels on a background thread now (once the window is up),
-/// so the first render doesn't wait ~0.3–0.4 s for it and the UI thread never does. Does nothing
-/// while GPU rendering is turned off. Repeated calls start one thread at most.
+/// Create the device and compile the kernels on a background thread now, so the first render
+/// doesn't wait ~0.3–0.4 s for it and the UI thread never does. When the window's device was
+/// offered ([`offer_window_device`]), that thread takes it up first (it is the one place that
+/// does) and only creates a device of its own when the window's doesn't suit. Does nothing while
+/// GPU rendering is turned off. Repeated calls start one thread at most. A failed spawn is logged
+/// and withdraws the offer, so renders create a device of their own.
 pub fn warm_up() {
     #[cfg(not(target_arch = "wasm32"))]
-    if !env_disabled() && ENABLED.load(Ordering::SeqCst) && GPU.get().is_none() && !WINDOW_PENDING.load(Ordering::Acquire) {
+    if ENABLED.load(Ordering::SeqCst) && !gated_off() && GPU.get().is_none() && !WINDOW_PENDING.load(Ordering::Acquire) {
         static STARTED: AtomicBool = AtomicBool::new(false);
         // In flight from here, before `STARTED` is set and before the thread exists: a host that ends
         // the process right after any `warm_up` returns (this one, or a concurrent call that finds
@@ -423,6 +535,24 @@ pub fn warm_up() {
         let spawned = std::thread::Builder::new().name("lc-gpu-init".into()).spawn(move || {
             let _in_flight = in_flight;
             loop {
+                let window = {
+                    let mut offer = WINDOW_OFFER.lock().unwrap_or_else(|e| e.into_inner());
+                    if offer.is_some() && ENABLED.load(Ordering::SeqCst) && !shutting_down() {
+                        // A render that sees the offer gone must see the adoption pending, or see
+                        // its finished outcome. Only the adoption may create a device in between.
+                        set_window_device_pending(true);
+                        offer.take()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(WindowDevice { device, queue, info, repaint }) = window {
+                    match adopt_window_device(device, queue, info) {
+                        Ok(()) => log::info!("gpu: rendering on the window's device"),
+                        Err(e) => log::info!("gpu: renders come back as pixels: {e}"),
+                    }
+                    repaint();
+                }
                 let _ = device();
                 if GPU.get().is_some() || shutting_down() || env_disabled() {
                     break;
@@ -433,13 +563,21 @@ pub fn warm_up() {
                 // one, so this thread tries again itself rather than leave "starting" for good.
                 // The window's device being adopted meanwhile: that creates the device, not this.
                 STARTED.store(false, Ordering::SeqCst);
-                if WINDOW_PENDING.load(Ordering::Acquire) || !ENABLED.load(Ordering::SeqCst) || STARTED.swap(true, Ordering::SeqCst) {
+                // (blocked by an older AMD card: nothing to create until the preference allows it)
+                if WINDOW_PENDING.load(Ordering::Acquire)
+                    || !ENABLED.load(Ordering::SeqCst)
+                    || older_amd_block().is_some()
+                    || STARTED.swap(true, Ordering::SeqCst)
+                {
                     break;
                 }
             }
         });
-        if spawned.is_err() {
+        if let Err(e) = spawned {
             STARTED.store(false, Ordering::SeqCst);
+            // nothing will adopt the offer: withdraw it, so `device` creates a device of its own
+            log::warn!("gpu: {e}");
+            WINDOW_OFFER.lock().unwrap_or_else(|e| e.into_inner()).take();
         }
     }
 }
@@ -448,7 +586,7 @@ pub fn warm_up() {
 pub fn ready() -> bool {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        env_disabled() || GPU.get().is_some()
+        gated_off() || GPU.get().is_some()
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -616,17 +754,24 @@ pub fn render(src: &Arc<Rgb32f>, info: &SourceInfo, s: &DevelopSettings, req: &R
     try_render(src, info, s, req, stages).ok()
 }
 
-/// Whether the GPU renders requests of this kind at all (a given render can still fall back to
-/// the CPU): the kernel writes 8-bit output and the float HDR render (`F32Hdr`, in
-/// [`Rendered::deep`](lightcraft_pipeline::Rendered::deep)); 16-bit and linear float exports render
-/// on the CPU, and so do soft proofs against an output-device profile (`device_proof`: its 3D table
-/// is CPU-side) and Visualize HDR, which draws the float render over the 8-bit one. [`try_render`]
-/// follows it, and the loupe sizes its slider-drag drafts by it (issue #330), so the two can't drift
-/// apart.
-pub fn handles(depth: lightcraft_pipeline::OutputDepth, device_proof: bool, overlay: lightcraft_pipeline::Overlay) -> bool {
-    matches!(depth, lightcraft_pipeline::OutputDepth::U8 | lightcraft_pipeline::OutputDepth::F32Hdr)
-        && !device_proof
-        && overlay != lightcraft_pipeline::Overlay::HdrRange
+/// Whether the GPU can attempt this request. It supports all output depths. Soft proofs against
+/// an output-device profile use a CPU-side 3D table, and Visualize HDR draws a float render over
+/// the 8-bit one on the CPU. [`try_render`] and the loupe's slider-drag drafts use the same check
+/// (issue #330).
+pub fn handles(_depth: lightcraft_pipeline::OutputDepth, device_proof: bool, overlay: lightcraft_pipeline::Overlay) -> bool {
+    !device_proof && overlay != lightcraft_pipeline::Overlay::HdrRange
+}
+
+/// Whether the request soft-proofs against an output-device profile (a CPU-side 3D table).
+fn uses_device_proof(req: &RenderRequest) -> bool {
+    req.proof.is_some_and(|p| lightcraft_pipeline::proof_profile(p.profile).is_some())
+}
+
+/// Whether [`try_render`] would attempt this render on the GPU, for the request as given:
+/// [`handles`] it. It does not look at whether a device exists ([`available`]) or whether the GPU
+/// breaks later.
+pub fn will_try(req: &RenderRequest) -> bool {
+    handles(req.depth, uses_device_proof(req), req.overlay)
 }
 
 /// [`render`], reporting why this render made no GPU image: [`Fallback::NotTried`] when the GPU
@@ -642,7 +787,7 @@ pub fn try_render(
 ) -> Result<Rendered, Fallback> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        match run(src, info, s, req, stages, false)? {
+        match run(src, info, s, req, stages, Presentation::Pixels)? {
             render::Output::Image(r) => Ok(r),
             // (not asked for)
             render::Output::Display { .. } => Err(Fallback::NotTried),
@@ -660,7 +805,22 @@ pub fn try_render(
 /// otherwise pixels as from [`render`]. `None`: render on the CPU instead.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn render_display(src: &Arc<Rgb32f>, info: &SourceInfo, s: &DevelopSettings, req: &RenderRequest, stages: Option<&StageCache>) -> Option<Output> {
-    run(src, info, s, req, stages, true).ok()
+    run(src, info, s, req, stages, Presentation::Unprofiled).ok()
+}
+
+/// Draft window render for a matrix/TRC display. A texture is device-encoded and carries an
+/// sRGB histogram. When a texture cannot be used, the pixels are still in the proxy encoding
+/// and require the caller's usual CPU display conversion.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn render_profiled_display(
+    src: &Arc<Rgb32f>,
+    info: &SourceInfo,
+    s: &DevelopSettings,
+    req: &RenderRequest,
+    stages: Option<&StageCache>,
+    display: DisplayCorrection<'_>,
+) -> Result<Output, Fallback> {
+    run(src, info, s, req, stages, Presentation::Profiled(display))
 }
 
 /// Whether renders run on the window's device (and so can be handed over as textures).
@@ -675,9 +835,24 @@ pub fn on_window_device() -> bool {
     }
 }
 
+/// The window's device was lost under the renderer: renders ran on it ([`adopt_window_device`])
+/// and wgpu reported it lost (a driver reset). The window's own renderer fails on it too, with
+/// whatever message its failing call gives (issue #5566).
+pub fn window_device_lost() -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        on_window_device() && ctx::device_lost()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        false
+    }
+}
+
 /// Render on the window's device (eframe's) instead of a device of its own, so finished views can
 /// be drawn without reading them back ([`render_display`]). Builds the kernels on it (~0.4–2 s:
-/// call it off the UI thread), in place of [`warm_up`]. When that fails, or the window's device
+/// call it off the UI thread); the [`warm_up`] thread calls it for the device offered with
+/// [`offer_window_device`]. When that fails, or the window's device
 /// doesn't suit (a software adapter, too few storage buffers), a device of its own is created as
 /// before; `Err` says why the window's wasn't used. Does nothing once a device exists.
 #[cfg(not(target_arch = "wasm32"))]
@@ -690,7 +865,7 @@ pub fn adopt_window_device(device: wgpu::Device, queue: wgpu::Queue, info: wgpu:
         }
     }
     let _done = Done;
-    if env_disabled() || !ENABLED.load(Ordering::Relaxed) {
+    if gated_off() || !ENABLED.load(Ordering::Relaxed) {
         return Err("GPU rendering is off".into());
     }
     let _work = exit::enter().ok_or("LightCraft is closing")?;
@@ -747,24 +922,21 @@ fn run(
     s: &DevelopSettings,
     req: &RenderRequest,
     stages: Option<&StageCache>,
-    display: bool,
+    display: Presentation<'_>,
 ) -> Result<Output, Fallback> {
     {
         // sections switched off with their eye render as if at their defaults (issue #316)
         let effective = s.effective();
         let s: &DevelopSettings = &effective;
-        let device_proof = req.proof.is_some_and(|p| lightcraft_pipeline::proof_profile(p.profile).is_some());
-        if !enabled() || !handles(req.depth, device_proof, req.overlay) {
+        if !enabled() || !handles(req.depth, uses_device_proof(req), req.overlay) {
             return Err(Fallback::NotTried);
         }
         let s = &*lightcraft_pipeline::settings_for(s, req);
-        // content-aware Fill spots (`spots::fill_box`) have no GPU kernel: the CPU renders the photo
-        if s.spots.iter().any(|sp| sp.mode == lightcraft_develop::SpotMode::Fill) {
-            return Err(Fallback::NotTried);
-        }
         // in flight until this returns; not tried once the process is ending (issue #620)
         let _work = exit::enter().ok_or(Fallback::NotTried)?;
         let gpu = device().ok_or(Fallback::NotTried)?;
+        // marked on disk while the driver renders (until a first render succeeded, or one runs long)
+        let mut marked = backend::render_guard();
         let ext = stages.map(|c| c.extension::<GpuStages>());
         let fault = take_fault();
         // A simulated failure stops GPU use on this thread only (see `BROKEN_HERE`).
@@ -794,12 +966,18 @@ fn run(
                     e.clear();
                 }
                 let what = match &r {
-                    Some(Output::Image(r)) => format!("{}×{}", r.image.width, r.image.height),
+                    Some(Output::Image(r)) => match &r.deep {
+                        Some(deep) => format!("{}×{}", deep.width, deep.height),
+                        None => format!("{}×{}", r.image.width, r.image.height),
+                    },
                     Some(Output::Display { frame, .. }) => format!("{}×{}", frame.width, frame.height),
                     None => "GPU render".into(),
                 };
                 let reason = match f.kind {
-                    ctx::FailKind::Fatal => {
+                    ctx::FailKind::Fatal | ctx::FailKind::Incomplete => {
+                        if f.kind == ctx::FailKind::Incomplete && fault.is_none() {
+                            record_incomplete(&f.reason);
+                        }
                         stop(&f.reason);
                         format!("{what}: {}; the GPU is not used again", f.reason)
                     }
@@ -822,7 +1000,10 @@ fn run(
             (Ok(Some(_)), None) if BROKEN.load(Ordering::Relaxed) => {
                 format!("device failure during the render: {}", unavailable_reason().unwrap_or_default())
             }
-            (Ok(Some(r)), None) => return Ok(r),
+            (Ok(Some(r)), None) => {
+                marked.succeeded();
+                return Ok(r);
+            }
             // every path of `render::render` that gives up records a failure first; should one
             // not, the CPU renders it rather than nothing
             (Ok(None), None) => "GPU render: no image came back".to_string(),
@@ -859,16 +1040,26 @@ mod tests {
         assert!(super::validate_wgsl("twice", &twice).is_err());
     }
 
-    // Given a request the 8-bit kernel can't draw (high bit depth, a soft proof, Visualize HDR),
-    // the GPU doesn't take it; the loupe and diagnostic overlays it can draw stay on the GPU
     #[test]
-    fn the_gpu_handles_8_bit_unproofed_renders_without_the_hdr_range() {
-        assert!(super::handles(OutputDepth::U8, false, Overlay::None));
+    fn all_depths_support_gpu_rendering_with_the_same_proof_and_hdr_range_exclusions() {
+        for depth in [OutputDepth::U8, OutputDepth::U16, OutputDepth::F32Linear, OutputDepth::F32Hdr] {
+            assert!(super::handles(depth, false, Overlay::None));
+            assert!(!super::handles(depth, true, Overlay::None));
+            assert!(!super::handles(depth, false, Overlay::HdrRange));
+        }
         assert!(super::handles(OutputDepth::U8, false, Overlay::Spots(50)));
-        assert!(super::handles(OutputDepth::F32Hdr, false, Overlay::None));
-        assert!(!super::handles(OutputDepth::U16, false, Overlay::None));
-        assert!(!super::handles(OutputDepth::F32Linear, false, Overlay::None));
-        assert!(!super::handles(OutputDepth::U8, true, Overlay::None));
-        assert!(!super::handles(OutputDepth::U8, false, Overlay::HdrRange));
+    }
+
+    // An older AMD card keeps the GPU off unless the environment asks for it or the app's preference
+    // (allowed, and on) governs; other cards are never held back
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn an_older_amd_card_is_blocked_unless_the_environment_or_the_preference_allows_it() {
+        let card = Some("AMD Radeon Pro 560");
+        assert!(super::older_amd_blocked(card, false, false, true), "the CLI: blocked");
+        assert!(super::older_amd_blocked(card, false, true, false), "the app with the preference off: blocked");
+        assert!(!super::older_amd_blocked(card, false, true, true), "the app with the preference on");
+        assert!(!super::older_amd_blocked(card, true, false, false), "LIGHTCRAFT_GPU=1");
+        assert!(!super::older_amd_blocked(None, false, false, true), "any other card");
     }
 }

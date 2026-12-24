@@ -15,6 +15,24 @@ fn a_lens_without_a_name_is_shown_by_its_range() {
     assert_eq!(super::meta_of(&lightcraft_meta::Metadata::default()).0.lens, "");
 }
 
+/// A file that holds the film camera and lens as its Model and LensModel names the scanner in `lc:scan*`; reading it
+/// again (Reload from Disk, Relink) gives the photo the scanner's camera and lens, a blank one included.
+#[test]
+fn a_probe_prefers_the_recorded_scanner_over_the_film_camera_in_exif() {
+    let film = lightcraft_meta::FilmNotes {
+        scan_camera: Some("Epson V600".into()),
+        scan_lens: Some(String::new()),
+        scan_make: Some("Epson".into()),
+        ..Default::default()
+    };
+    let m = lightcraft_meta::Metadata { model: Some("Pentax K1000".into()), lens_model: Some("SMC 50mm f/2".into()), film, ..Default::default() };
+    let meta = super::meta_of(&m).0;
+    assert_eq!((meta.camera.as_str(), meta.make.as_str(), meta.lens.as_str()), ("Epson V600", "Epson", ""));
+    // a file with no record keeps what its Exif says
+    let plain = lightcraft_meta::Metadata { model: Some("Pentax K1000".into()), ..Default::default() };
+    assert_eq!(super::meta_of(&plain).0.camera, "Pentax K1000");
+}
+
 #[test]
 fn imported_keywords_keep_their_hierarchy() {
     let m = lightcraft_meta::Metadata {
@@ -44,13 +62,76 @@ fn psd_probe_reads_embedded_capture_time_gps_and_title() {
 use super::*;
 use lightcraft_codecs::{ChromaSubsampling, EncodeImage, EncodeMeta, Samples, encode_jpeg};
 
+pub(crate) fn sensor_orf() -> Vec<u8> {
+    orf_strip(8, vec![17; 8 * 8 * 2])
+}
+
+/// Our synthetic lossless strip, following the 12-bit layout in craft-raw's orfc module
+/// (craft-libs#2356). Ten zero residuals per row: six 8-bit codes then four 6-bit codes.
+/// No embedded JPEG, so this also exercises sensor decoding in CI without a camera corpus.
+pub(crate) fn compressed_orf() -> Vec<u8> {
+    let mut strip = vec![0, 0, 0, 0, 1, 0, 0];
+    for _ in 0..8 {
+        strip.extend_from_slice(&[0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x41, 0x04]);
+    }
+    orf_strip(10, strip)
+}
+
+fn orf_strip(width: u32, strip: Vec<u8>) -> Vec<u8> {
+    use craft_tiff::{IfdBuilder, ImageData, TiffWriter, Value, tags as t};
+    let mut raw = IfdBuilder::new();
+    raw.set(t::IMAGE_WIDTH, Value::Long(vec![width]));
+    raw.set(t::IMAGE_LENGTH, Value::Long(vec![8]));
+    raw.set(t::BITS_PER_SAMPLE, Value::Short(vec![16]));
+    raw.set(t::COMPRESSION, Value::Short(vec![1]));
+    raw.set(t::PHOTOMETRIC, Value::Short(vec![1]));
+    raw.set(t::MAKE, Value::Ascii("OLYMPUS IMAGING CORP.".into()));
+    raw.set_image(ImageData::Strips { rows_per_strip: 8, strips: vec![strip] });
+    let mut sensor = TiffWriter::default().write(&[raw]).unwrap();
+    sensor[..4].copy_from_slice(b"IIRO");
+    sensor
+}
+
+#[test]
+fn orf_probes_keep_the_detected_container_when_the_file_is_renamed() {
+    let rgb = vec![128; 48 * 32 * 3];
+    let jpeg = encode_jpeg(&EncodeImage::new(48, 32, 3, Samples::U8(&rgb)), 90, ChromaSubsampling::S420, &EncodeMeta::default()).unwrap();
+    let mut preview = tiff_with_preview_strip(&jpeg, 0, Fixture::default());
+    preview[..4].copy_from_slice(b"IIRO");
+    for (bytes, preview_only) in [(sensor_orf(), false), (preview, true)] {
+        assert_eq!(lightcraft_raw::probe(&bytes), Some(lightcraft_raw::RawFormat::Orf));
+        for name in ["camera.orf", "renamed.dng", "renamed.jpg", "renamed.nef", "renamed"] {
+            let info = probe_bytes(name, &bytes).unwrap();
+            assert_eq!((info.kind, info.format.as_str()), (MediaKind::Raw, "ORF"), "{name}");
+            assert_eq!(info.preview_only.is_some(), preview_only, "{name}");
+            assert_eq!(info.content_hash, Some(lightcraft_preview::hash_bytes(&bytes).to_string()));
+        }
+    }
+}
+
+#[test]
+fn followup_dng_named_orf_keeps_its_detected_format() {
+    let bytes = crate::tests_xmp::synthetic_dng_with(None, Default::default());
+    let info = probe_bytes("sensor.orf", &bytes).unwrap();
+    assert_eq!((info.kind, info.format.as_str()), (MediaKind::Raw, "DNG"));
+    assert_eq!(probe_bytes("sensor.nef", &bytes).unwrap().format, "NEF", "unrelated extension policy is unchanged");
+}
+
+#[test]
+fn followup_rendered_image_named_orf_keeps_its_detected_format() {
+    let image = lightcraft_raster::Rgba8 { width: 2, height: 2, data: vec![[20, 40, 60, 255]; 4] };
+    let bytes = lightcraft_codecs::encode_png(&EncodeImage::rgba8(&image), &EncodeMeta::default()).unwrap();
+    let info = probe_bytes("rendered.orf", &bytes).unwrap();
+    assert_eq!((info.kind, info.format.as_str()), (MediaKind::Image, "PNG"));
+}
+
 #[test]
 fn crw_probes_name_their_camera_from_the_ciff_records() {
     // no Exif in a CRW: the camera and capture time come from the decoder's records, and the catalog's camera
     // string decides the white-balance scale (the D60 has chart-measured matrices, the 10D none)
     let dir = std::env::var_os("LIGHTCRAFT_CORPUS")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
         .join("raw");
     for (name, camera, kelvin) in [("crw-canon-eos-d60.crw", "Canon Canon EOS D60", true), ("crw-canon-eos-10d-a.crw", "Canon Canon EOS 10D", false)]
     {
@@ -66,6 +147,69 @@ fn crw_probes_name_their_camera_from_the_ciff_records() {
         let (t, _) = info.as_shot_wb.unwrap();
         assert_eq!(t != 6500.0, kelvin, "{name}: {t}");
     }
+}
+
+/// Issue #4078: a Sony downsized (M / S) ARW stores linear YCbCr already balanced to as shot, so it hands over unit
+/// multipliers. Its As Shot is the white it was balanced to, as for the full-size file with those multipliers, not
+/// the unit multipliers read through the camera's matrices (an ILCE-7M4 file showed 1691 K / -190).
+#[test]
+fn a_pre_balanced_raw_reads_as_shot_from_the_white_it_was_balanced_to() {
+    use lightcraft_raw::{ColorData, RawFormat};
+    let meta = lightcraft_meta::Metadata { make: Some("SONY".into()), model: Some("ILCE-7M4".into()), ..Default::default() };
+    let d65 = lightcraft_color::D65;
+    let mul = [2.2f32, 1.0, 1.6];
+    let full = WbScaleOf::new(RawFormat::Arw, &ColorData::default(), Some(mul), &meta).as_shot(d65);
+    let balanced = ColorData { balanced_with: Some(mul), ..Default::default() };
+    let small = WbScaleOf::new(RawFormat::Arw, &balanced, Some([1.0; 3]), &meta);
+    assert_eq!(small.as_shot(d65), full);
+    // without the white it was balanced to, the unit multipliers read as a warmer, greener white
+    let unit = WbScaleOf::new(RawFormat::Arw, &ColorData::default(), Some([1.0; 3]), &meta).as_shot(d65);
+    assert!(unit.0 < full.0 && unit.1 < full.1, "{unit:?} {full:?}");
+    // a body without measured matrices whose presets give the scale reads the balanced white through them too
+    let g = |r: f32, b: f32| [r / 1024.0, 1.0, b / 1024.0];
+    let presets = lightcraft_raw::kelvin_presets::KelvinPresets::new([
+        (2500.0, g(1336.0, 3672.0)),
+        (3200.0, g(1720.0, 2620.0)),
+        (4500.0, g(2256.0, 1880.0)),
+        (6000.0, g(2680.0, 1544.0)),
+        (8500.0, g(3136.0, 1300.0)),
+    ]);
+    let a99m2 = lightcraft_meta::Metadata { make: Some("SONY".into()), model: Some("ILCA-99M2".into()), ..Default::default() };
+    let with = ColorData { kelvin_presets: presets, ..Default::default() };
+    let daylight = g(2500.0, 1668.0);
+    let full_99 = WbScaleOf::new(RawFormat::Arw, &with, Some(daylight), &a99m2).as_shot(d65);
+    let balanced_99 = ColorData { balanced_with: Some(daylight), ..with.clone() };
+    assert_eq!(WbScaleOf::new(RawFormat::Arw, &balanced_99, Some([1.0; 3]), &a99m2).as_shot(d65), full_99);
+    assert_ne!(WbScaleOf::new(RawFormat::Arw, &with, Some([1.0; 3]), &a99m2).as_shot(d65), full_99);
+    // a recorded balance that is not usable (a zero, negative or non-finite gain) leaves the file's multipliers
+    for bad in [[0.0, 1.0, 1.0], [-2.2, 1.0, 1.6], [f32::NAN, 1.0, 1.6], [f32::INFINITY, 1.0, 1.6]] {
+        let broken = ColorData { balanced_with: Some(bad), ..Default::default() };
+        assert_eq!(WbScaleOf::new(RawFormat::Arw, &broken, Some(mul), &meta).as_shot(d65), full, "{bad:?}");
+    }
+}
+
+/// With an imported camera profile the scale has no white of its own and reads As Shot from the profile's matrices:
+/// a pre-balanced raw's is the white its samples were balanced to there too, not the unit multipliers'.
+#[test]
+fn a_pre_balanced_raw_under_a_camera_profile_reads_the_white_it_was_balanced_to() {
+    use lightcraft_raw::ColorData;
+    let camera = lightcraft_raw::spectral::find(Some("SONY"), "ILCE-7M4").unwrap();
+    // a colour model with matrices, standing in for an imported profile's
+    let mut color = ColorData::default();
+    assert!(camera.fill(&mut color));
+    let mul = [2.2f32, 1.0, 1.6];
+    let unit = lightcraft_raw::color::as_shot_white_of(&color, Some([1.0; 3]));
+    let balanced = ColorData { balanced_with: Some(mul), ..color.clone() };
+    let white = super::load::balanced_white(&balanced, unit);
+    assert_eq!(white, lightcraft_raw::color::as_shot_white_of(&color, Some(mul)));
+    assert_ne!(white, unit);
+    // nothing recorded, or nothing usable: the white given
+    assert_eq!(super::load::balanced_white(&color, unit), unit);
+    let broken = ColorData { balanced_with: Some([0.0, 1.0, 1.0]), ..color.clone() };
+    assert_eq!(super::load::balanced_white(&broken, unit), unit);
+    // the file's own as-shot tag comes first
+    let tagged = ColorData { as_shot_neutral: Some([0.5, 1.0, 0.7]), ..balanced };
+    assert_eq!(super::load::balanced_white(&tagged, unit), lightcraft_raw::color::as_shot_white_of(&tagged, None));
 }
 
 /// Which white-balance scale a raw gets (issue #730): a file with matrices of its own is absolute from them; a
@@ -193,6 +337,8 @@ fn a_merged_dng_shows_the_white_balance_its_source_shows() {
     let with_presets = ColorData { kelvin_presets: presets, ..Default::default() };
     let cases = [
         (RawFormat::Arw, ColorData::default(), [2.5039f32, 1.0, 1.5078], meta("SONY", "ILCE-7M3")),
+        // Downsized lossless ARWs already carry the shot balance, so their remaining gains are unit.
+        (RawFormat::Arw, ColorData { analog_balance: Some([2.2, 1.0, 1.6]), ..Default::default() }, [1.0; 3], meta("SONY", "ILCE-7M4")),
         (RawFormat::Arw, with_presets, g(2500.0, 1668.0), meta("SONY", "ILCA-99M2")),
         (RawFormat::Arw, ColorData::default(), [2.2, 1.0, 1.6], meta("SONY", "DSC-R1")),
         (RawFormat::Rw2, ColorData::default(), [2.0, 1.0, 1.4], meta("Panasonic", "DC-G9")),
@@ -936,7 +1082,7 @@ fn corpus_a7cr_warp_keeps_coordinates_after_orientation_and_resizing() {
     use lightcraft_pipeline::optics::Warp;
     let root = std::env::var_os("LIGHTCRAFT_CORPUS")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"));
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"));
     for name in ["arw-sony-a7cr-compressed.arw", "arw-sony-a7cr-lossless-l.arw"] {
         let Ok(mut bytes) = std::fs::read(root.join("raw").join(name)) else { continue };
         let off = lightcraft_raw::probe_info(&bytes).unwrap();
@@ -981,7 +1127,7 @@ fn corpus_a7cr_warp_keeps_coordinates_after_orientation_and_resizing() {
 fn corpus_rw2_distortion_matches_the_camera_jpeg() {
     let dir = std::env::var_os("LIGHTCRAFT_CORPUS")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
         .join("raw");
     let Ok(gh1) = std::fs::read(dir.join("rw2-panasonic-gh1.rw2")) else {
         lightcraft_testkit::skip!(Corpus, "{} absent", dir.display());
@@ -1510,7 +1656,7 @@ fn rendered_colour_is_continuous_where_a_second_channel_clips() {
 fn corpus_clipped_sky_beside_a_tree_has_no_coloured_halo() {
     let dir = std::env::var_os("LIGHTCRAFT_CORPUS")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
         .join("raw");
     let Ok(bytes) = std::fs::read(dir.join("arw-sony-a7rm4-14bit-compressed.arw")) else {
         lightcraft_testkit::skip!(Corpus, "{} absent", dir.display());
@@ -1873,7 +2019,7 @@ fn unsupported_raw_imports_as_preview_only_and_survives_reopen() {
     assert_eq!(p.kind, MediaKind::Raw, "still a raw file (filters, Convert to DNG…)");
     assert!(!p.develops_raw());
     // rendered like the JPEG it is: relative white balance, display tone curve, no raw defaults
-    assert_eq!(SourceInfo { native_long: None, ..crate::media::source_info(&p) }, SourceInfo::default());
+    assert_eq!(SourceInfo { native_long: None, native_size: None, ..crate::media::source_info(&p) }, SourceInfo::default());
     assert_eq!(*p.develop, lightcraft_develop::DevelopSettings::default());
     assert!(s.render_job(id, 48, 48, false, true).unwrap().run().rendered.is_ok());
     // agents see it
@@ -2227,6 +2373,31 @@ fn existing_photo_settings_are_not_rewritten() {
 }
 
 #[test]
+fn a_probe_knows_a_dng_lightcraft_wrote_by_its_software_tag() {
+    let raw = lightcraft_raw::decode(&crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+    let ours = lightcraft_raw::write_dng(&raw, &Default::default()).unwrap();
+    assert!(super::probe_bytes("a.dng", &ours).unwrap().generated_dng);
+    // the same file, as another program's Software tag says it was written
+    let tag = lightcraft_raw::dngwrite::SOFTWARE.as_bytes();
+    let at = ours.windows(tag.len()).position(|w| w == tag).expect("the Software tag is stored as text");
+    let mut other = ours.clone();
+    other[at..at + 5].copy_from_slice(b"Other");
+    assert!(!super::probe_bytes("a.dng", &other).unwrap().generated_dng, "a DNG made by something else");
+}
+
+#[test]
+fn a_probe_keeps_the_fuji_recipe_it_already_parsed() {
+    let recipe =
+        lightcraft_meta::FujiRecipe { rows: vec![lightcraft_meta::FujiRow { tag: 0x1401, label: "Film simulation".into(), value: "Eterna".into() }] };
+    let found = lightcraft_meta::Metadata { fuji_recipe: Some(recipe), ..Default::default() };
+    let meta = super::meta_of(&found).0;
+    assert!(meta.fuji_recipe_known);
+    assert_eq!(meta.fuji_recipe.as_ref().map(|r| r.rows[0].value.as_str()), Some("Eterna"));
+    let empty = super::meta_of(&lightcraft_meta::Metadata::default()).0;
+    assert!(empty.fuji_recipe_known && empty.fuji_recipe.is_none(), "a file with no recipe is not read again later");
+}
+
+#[test]
 fn imported_shutter_times_survive_catalog_and_export_metadata() {
     use lightcraft_catalog::{Catalog, Photo, PhotoId};
     for (t, shown) in [
@@ -2305,4 +2476,20 @@ fn raw_loaders_read_the_clock_through_web_time() {
     for (file, src) in [("load.rs", include_str!("load.rs")), ("preview.rs", include_str!("preview.rs"))] {
         assert!(!src.contains("std::time::Instant"), "{file}: use web_time::Instant, std's panics on wasm32");
     }
+}
+
+/// A header read longer than memory can hold fails for that photo instead of aborting the app (#5535): the
+/// preview falls back to the whole-file read, which fails on its own.
+#[test]
+fn a_header_read_longer_than_memory_fails_without_aborting() {
+    let dir = crate::tests_xmp::temp_dir("prefix-memory");
+    let path = dir.join("short.raw");
+    std::fs::write(&path, b"abcd").unwrap();
+    let mut file = std::fs::File::open(&path).unwrap();
+    let path = path.to_string_lossy().to_string();
+    let err = super::fs::read_prefix_at(&mut file, &path, u64::MAX).unwrap_err();
+    assert!(err.contains("memory"), "{err}");
+    assert!(super::fs::read_prefix_at(&mut file, &path, 8).is_err(), "a file shorter than the prefix asked for is an error");
+    assert_eq!(super::fs::read_prefix_at(&mut file, &path, 2).unwrap(), b"ab");
+    std::fs::remove_dir_all(&dir).unwrap();
 }

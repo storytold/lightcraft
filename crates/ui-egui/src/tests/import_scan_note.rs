@@ -96,6 +96,20 @@ fn the_review_says_how_many_files_were_skipped() {
     assert!(has_note_widget(&mut h), "the line is a registered widget");
 }
 
+#[cfg(unix)]
+#[test]
+fn an_unreadable_link_is_reported_with_or_without_photos() {
+    let dir = Scratch::new("unreadable-link");
+    std::os::unix::fs::symlink("loop", dir.0.join("loop")).unwrap();
+    let mut h = headless();
+    assert_eq!(scan_empty_folder(&mut h, &dir), "No photos found · 1 link target could not be read · 1 file skipped (not a supported photo type)");
+
+    write_png(&dir.0.join("a.png"), 1);
+    open_review(&mut h, &dir);
+    h.step();
+    assert!(shows(&h, "1 link target could not be read · 1 file skipped (not a supported photo type)"), "{:?}", h.painted_text());
+}
+
 /// Nothing to import but a file that is not a photo: no review opens, and the message says why
 /// nothing was found, the same skipped count the review would have shown.
 #[test]

@@ -6,7 +6,9 @@ use super::prefs::display_profile_dir;
 use super::win_screen_profile;
 use super::{Launch, LibraryProblem, Services, Session, appearance, editors};
 #[cfg(target_os = "macos")]
-use super::{reduce_motion, screen_profile};
+use super::{keep_awake, reduce_motion, screen_profile};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use lightcraft_ui_egui::ScreenProfile;
 
 /// The platform services; `cc` is the window the file dialogs belong to (its `egui_ctx` repaints
 /// when a dialog closes), and `log_file` is for Help ▸ Open Log Folder.
@@ -64,8 +66,9 @@ pub(crate) fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::
         })),
         #[cfg(target_os = "linux")]
         open_model_folder: Some(std::sync::Arc::new(|path: &str| {
-            std::process::Command::new("xdg-open")
-                .arg(path)
+            let mut cmd = std::process::Command::new("xdg-open");
+            crate::window_gpu::strip_relaunch_env(&mut cmd);
+            cmd.arg(path)
                 .status()
                 .map_err(|e| e.to_string())
                 .and_then(|s| if s.success() { Ok(()) } else { Err(format!("opening folder failed: {s}")) })
@@ -79,12 +82,16 @@ pub(crate) fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::
                 return super::platform::linux_reveal_one(path);
             }
             let status = if cfg!(target_os = "macos") {
-                std::process::Command::new("open").args(["-R", path]).status()
+                let mut cmd = std::process::Command::new("open");
+                crate::window_gpu::strip_relaunch_env(&mut cmd);
+                cmd.args(["-R", path]).status()
             } else if cfg!(target_os = "windows") {
                 explorer_select_command(path).status()
             } else {
                 let dir = std::path::Path::new(path).parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_else(|| ".".into());
-                std::process::Command::new("xdg-open").arg(dir).status()
+                let mut cmd = std::process::Command::new("xdg-open");
+                crate::window_gpu::strip_relaunch_env(&mut cmd);
+                cmd.arg(dir).status()
             };
             status
                 .map_err(|e| e.to_string())
@@ -104,12 +111,14 @@ pub(crate) fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::
                 .map(|p| p.to_string_lossy().to_string())
                 .collect()
         })),
-        pick_denoise_model: Some(Box::new(|| {
-            file_dialog()
-                .add_filter_nocase(lightcraft_ui_egui::i18n::tr("ONNX model"), &["onnx"])
-                .pick_file()
-                .map(|p| vec![p.to_string_lossy().into_owned()])
-                .unwrap_or_default()
+        pick_denoise_model: Some(Box::new(|allow_archive| {
+            let dialog = file_dialog();
+            let dialog = if allow_archive {
+                dialog.add_filter_nocase(lightcraft_ui_egui::i18n::tr("Denoise model"), &["onnx", "dtmodel"])
+            } else {
+                dialog.add_filter_nocase(lightcraft_ui_egui::i18n::tr("ONNX model"), &["onnx"])
+            };
+            dialog.pick_file().map(|p| vec![p.to_string_lossy().into_owned()]).unwrap_or_default()
         })),
         pick_preset_files: Some(Box::new(|| {
             file_dialog()
@@ -142,7 +151,7 @@ pub(crate) fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::
         })),
         // macOS doesn't colour-manage the window: previews follow the screen's profile (#787)
         #[cfg(target_os = "macos")]
-        screen_profile: Some(Box::new(screen_profile::icc)),
+        screen_profile: Some(ScreenProfile::Poll(Box::new(|| screen_profile::icc().map(std::sync::Arc::new)))),
         // Follow System Settings ▸ Accessibility ▸ Display ▸ Reduce motion until the user chooses
         #[cfg(target_os = "macos")]
         system_reduce_motion: Some(Box::new(reduce_motion::system)),
@@ -150,13 +159,18 @@ pub(crate) fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::
         system_reduce_motion: None,
         // Linux: the profile the desktop assigns in colord, read off the UI thread
         #[cfg(target_os = "linux")]
-        screen_profile: Some(colord::service()),
+        screen_profile: Some(ScreenProfile::Watch(colord::service(cc.egui_ctx.clone()))),
         // Windows: the profile it uses for the window's monitor, unless it colour-manages the
         // desktop itself (HDR, Auto Color Management)
         #[cfg(windows)]
         screen_profile: win_screen_profile::service(cc),
         #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
         screen_profile: None,
+        // macOS: a running job keeps the Mac awake and the window out of App Nap
+        #[cfg(target_os = "macos")]
+        keep_awake: Some(keep_awake::service()),
+        #[cfg(not(target_os = "macos"))]
+        keep_awake: None,
         pick_display_profile: Some(Box::new(|| {
             let mut d = file_dialog()
                 .set_title(lightcraft_ui_egui::i18n::tr("Choose Monitor Profile"))
@@ -168,7 +182,7 @@ pub(crate) fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::
         })),
         save_preset_file: Some(Box::new(|name: &str| {
             file_dialog()
-                .set_title(lightcraft_ui_egui::i18n::tr("Export Presets"))
+                .set_title(lightcraft_ui_egui::i18n::tr_ctx(lightcraft_ui_egui::i18n::DEVELOP_PRESETS_CONTEXT, "Export Presets"))
                 .add_filter_nocase(lightcraft_ui_egui::i18n::tr("LightCraft Preset"), &["lcpreset"])
                 .set_file_name(name)
                 .save_file()
@@ -245,6 +259,7 @@ pub(crate) fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::
                 .map(|p| p.to_string_lossy().to_string())
         })),
         // atomic (temp file + sync + rename): a failed write never leaves a truncated file
+        publish_new: lightcraft_engine::export::Disk::native().publish_new,
         write_shared: Some(std::sync::Arc::new(lightcraft_engine::export::write_file)),
         write: Some(Box::new(lightcraft_engine::export::write_file)),
         write_new: Some(Box::new(lightcraft_engine::export::write_file_new)),

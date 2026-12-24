@@ -26,6 +26,13 @@ impl MoveFs for PartialRename {
             RealFs.rename_no_replace(a, b)
         }
     }
+    fn respell(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+        if same_path_or_file(a, &self.sidecar) || same_path_or_file(a, &self.photo) {
+            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "transient rename fault"))
+        } else {
+            RealFs.respell(a, b)
+        }
+    }
     fn copy_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
         if same_path_or_file(a, &self.sidecar) {
             Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "transient copy fault"))

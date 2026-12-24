@@ -1,11 +1,11 @@
 //! One star rating for the whole interface: the clickable row of five stars ([`Rating`]) and the
-//! painter-only helpers for stars drawn onto photos and captions ([`paint_rating`], [`paint_star`]).
+//! painter-only helpers for stars drawn onto photos and captions ([`paint_stars`], [`paint_star`]).
 //! It replaces `widgets::stars` and the private star-painting loops of the grid badge, the film
 //! badges, the compare caption and the filter bar.
 //!
 //! ```ignore
 //! if let Some(r) = Rating::new("bottom", photo.rating).show(ui) { … }
-//! paint_rating(ui.painter(), pos, 3, RatingSize::Small, color);
+//! paint_stars(ui.painter(), pos, 3, (8.0, 9.0), color);
 //! ```
 //!
 //! The row is the framework's `Rating`: hovering a star previews the rating a click would set; clicking the
@@ -23,14 +23,12 @@ use crate::theme::Tokens;
 /// Number of stars in a rating.
 const STARS: u8 = 5;
 
-/// How big a rating is drawn. Each size matches one of the renderers it replaced.
+/// How big a star is drawn. Each size matches one of the renderers it replaced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RatingSize {
-    /// Film badges: 8 px stars every 9 px.
-    Small,
-    /// Grid badges and compare captions: 12 px stars every 13 px.
+    /// 12 px stars, the grid's.
     Medium,
-    /// 14 px stars every 17 px.
+    /// 14 px stars.
     Large,
 }
 
@@ -38,18 +36,8 @@ impl RatingSize {
     /// Side of one painted star.
     pub fn icon(self) -> f32 {
         match self {
-            Self::Small => 8.0,
             Self::Medium => 12.0,
             Self::Large => 14.0,
-        }
-    }
-
-    /// Distance from one painted star to the next in [`paint_rating`].
-    pub fn step(self) -> f32 {
-        match self {
-            Self::Small => 9.0,
-            Self::Medium => 13.0,
-            Self::Large => 17.0,
         }
     }
 }
@@ -59,16 +47,17 @@ pub fn paint_star(painter: &Painter, rect: Rect, filled: bool, color: Color32) {
     paint(painter, rect, if filled { Icon::StarFilled } else { Icon::Star }, color);
 }
 
-/// Paint `rating` filled stars in a row, the first one's left edge at `pos.x` and its vertical centre
-/// at `pos.y`. Returns the width the row takes (0 for no stars), so the caller can lay out what follows.
-pub fn paint_rating(painter: &Painter, pos: Pos2, rating: u8, size: RatingSize, color: Color32) -> f32 {
+/// Paint `rating` filled stars in a row, each `side` points wide and `step` points after the one before, the first
+/// one's left edge at `pos.x` and its vertical centre at `pos.y`. Returns the width the row takes (0 for no stars), so
+/// the caller can lay out what follows. The sizes are the caller's, so a surface that grows its marks (a taller
+/// filmstrip) grows its stars.
+pub fn paint_stars(painter: &Painter, pos: Pos2, rating: u8, (side, step): (f32, f32), color: Color32) -> f32 {
     let n = rating.min(STARS);
-    let side = size.icon();
     for i in 0..n {
-        let left = pos.x + f32::from(i) * size.step();
+        let left = pos.x + f32::from(i) * step;
         paint_star(painter, Rect::from_min_size(pos2(left, pos.y - side / 2.0), vec2(side, side)), true, color);
     }
-    f32::from(n) * size.step()
+    f32::from(n) * step
 }
 
 /// A row of five stars. Build it, then [`Rating::show`].
