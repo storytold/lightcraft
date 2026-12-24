@@ -814,6 +814,7 @@ fn op_variants_are_versioned() {
             Op::SetAlbumPhotoOrder { .. } => 26,
         }
     }
+    /// v31: `Photo.sensor_promoted` and the promotion stamp in `Op::SetContent.preview_checked`.
     /// v30: `DevelopSettings.infrared`.
     /// v29: `Filter.jpeg_only`.
     /// v28: `Meta.fuji_recipe`, `Meta.fuji_recipe_known` and `Meta.fuji_recipe_recheck`.
@@ -824,7 +825,7 @@ fn op_variants_are_versioned() {
     /// v20: `EmbeddedVignette.k` attenuation; v19: `Negative.measure_border`;
     /// v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
     /// Earlier fields include the lens lookup stamp (v16), denoiser choice (v15), rank (v14) and Lens Blur (v13).
-    const NEWEST_FIELDS: u32 = 30;
+    const NEWEST_FIELDS: u32 = 31;
     let newest = since(&Op::SetDngOrigin { id: PhotoId(1), origin: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
@@ -940,6 +941,84 @@ fn older_catalogs_already_carrying_infrared_require_an_upgrade() {
             let (_, reopened, _) = Journal::open(Box::new(files)).unwrap();
             assert!(reopened.photo(id).unwrap().history.last().unwrap().settings.infrared);
         }
+    }
+}
+
+#[test]
+fn sensor_promotion_waits_for_a_durable_upgrade_and_survives_reopen() {
+    let mut base = Catalog::new();
+    let id = base.alloc_photo_id();
+    let mut raw = Photo::new(id, Source::File { path: "/p/original.arw".into() }, "original.arw", "ARW", 4, 3, "");
+    raw.kind = MediaKind::Raw;
+    raw.set_preview_only(Some("unsupported compression".into()));
+    base.apply(Op::AddPhoto { photo: Box::new(raw.clone()) }).unwrap();
+    // snap_at is also used by the older-format fixtures, at sequence 2.
+    base.apply(Op::SetRating { id, rating: 2 }).unwrap();
+    let promotion = Op::Batch {
+        ops: vec![Op::SetContent {
+            id,
+            width: raw.width,
+            height: raw.height,
+            file_size: raw.file_size,
+            content_hash: raw.content_hash.clone(),
+            preview_only: None,
+            preview_checked: SENSOR_PROMOTION_STAMP.into(),
+        }],
+    };
+    let mut promoted = base.clone();
+    promoted.apply(promotion.clone()).unwrap();
+    let imported = Op::AddPhoto { photo: Box::new((**promoted.photo(id).unwrap()).clone()) };
+
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(30, &base, ""));
+    files.set(LOG, Vec::new());
+    let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, catalog, report) = Journal::open(Box::new(blocked)).unwrap();
+    assert_eq!(report.upgraded_from, None);
+    assert!(!catalog.photo(id).unwrap().sensor_promoted);
+    for op in [&promotion, &imported] {
+        assert!(journal.needs_snapshot_for(std::slice::from_ref(op)));
+        assert!(journal.append(std::slice::from_ref(op)).is_err());
+    }
+    assert!(files.get(LOG).unwrap().is_empty());
+    journal.append(&[Op::SetRating { id, rating: 5 }]).unwrap();
+    drop(journal);
+
+    let (mut journal, _, report) = Journal::open(Box::new(files.clone())).unwrap();
+    assert_eq!(report.upgraded_from, Some(30));
+    assert_eq!(snapshot_version(&files), u64::from(VERSION));
+    journal.append(std::slice::from_ref(&promotion)).unwrap();
+    drop(journal);
+
+    let assert_promoted = |catalog: &Catalog| {
+        let p = catalog.photo(id).unwrap();
+        assert!(p.sensor_promoted);
+        assert!(p.preview_only.is_none());
+        assert!(p.preview_checked.is_empty());
+    };
+    let (mut journal, replayed, report) = Journal::open(Box::new(files.clone())).unwrap();
+    assert_eq!(report.replayed, 1);
+    assert_promoted(&replayed);
+    journal.snapshot(&replayed).unwrap();
+    drop(journal);
+    let (_, restored, report) = Journal::open(Box::new(files)).unwrap();
+    assert_eq!(report.replayed, 0);
+    assert_promoted(&restored);
+
+    // An older-format snapshot or log from a development build can already hold
+    // promotion history. Refuse to open it if the durable upgrade is blocked.
+    for (snapshot, log) in
+        [(snap_at(30, &base, ""), format!("{}\n", encode_record(3, &promotion)).into_bytes()), (snap_at(30, &promoted, ""), Vec::new())]
+    {
+        let files = MemStore::new();
+        files.set(SNAPSHOT, snapshot.clone());
+        files.set(LOG, log.clone());
+        let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+        assert!(matches!(Journal::open(Box::new(blocked)), Err(CatalogError::Io(_))));
+        assert_eq!((files.get(SNAPSHOT), files.get(LOG)), (Some(snapshot), Some(log)));
+        let (_, restored, report) = Journal::open(Box::new(files)).unwrap();
+        assert_eq!(report.upgraded_from, Some(30));
+        assert_promoted(&restored);
     }
 }
 

@@ -34,6 +34,7 @@
 //! [`lightcraft_catalog::journal`]) and on [`Session::close_library`].
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use lightcraft_catalog::{Catalog, FsStore, Journal, LibraryLock, LoadReport, Op, OpenedFolder, Store};
 use lightcraft_develop::Preset;
@@ -337,9 +338,9 @@ pub struct Library {
     /// stores hold their own copy; this one is for what is not a store, so far the thumbnail cache
     /// (issue #3240).
     folder: Option<OpenedFolder>,
-    /// Keeps other processes out of this library while it's open (last: released after the
-    /// journal's background snapshot has landed).
-    lock: Option<LibraryLock>,
+    /// Keeps other openers out while the library is open or Trash work still holds a copy.
+    /// The library drops its own copy after the journal's background snapshot has landed.
+    pub(crate) lock: Option<Arc<LibraryLock>>,
 }
 
 /// Where a library's files live (see [`Session::open_library_in`]).
@@ -1064,11 +1065,11 @@ impl Session {
         let reusing = reused.is_some();
         let mut lock = match reused {
             Some(l) => Some(l),
-            None => Some(lock_in(&dir, &folder)?),
+            None => Some(Arc::new(lock_in(&dir, &folder)?)),
         };
         // what tells the folder when its numbers can't (a drive that numbers its folders anew each
         // time it is mounted): the note this session's lock wrote into it
-        if let Some(note) = lock.as_ref().and_then(LibraryLock::note) {
+        if let Some(note) = lock.as_deref().and_then(LibraryLock::note) {
             folder.vouch(note);
         }
         if let Err(e) = self.open_stores(stores, seed_demo, &mut lock, Some(folder)) {
@@ -1144,7 +1145,13 @@ impl Session {
 
     /// Open `stores`; the new library takes `lock` once nothing can fail any more. `folder` is the
     /// folder they write to, when they write to one: the thumbnail cache asks it too.
-    fn open_stores(&mut self, stores: LibraryStores, seed_demo: bool, lock: &mut Option<LibraryLock>, folder: Option<OpenedFolder>) -> Result<()> {
+    fn open_stores(
+        &mut self,
+        stores: LibraryStores,
+        seed_demo: bool,
+        lock: &mut Option<Arc<LibraryLock>>,
+        folder: Option<OpenedFolder>,
+    ) -> Result<()> {
         let LibraryStores { dir, catalog, mut files, on_disk } = stores;
         self.save_before_switch()?;
         let (mut journal, mut catalog, report) = Journal::open_with_legacy_denoise(catalog, || {
@@ -1164,6 +1171,7 @@ impl Session {
         let sidecar_notice = self.finish_sidecar_retries()?;
         // Only now is the switch certain. Stop old view writes before saving
         // the size hint, while it still belongs to the old library.
+        self.trash_library = Arc::default();
         self.release_preview_budget(true);
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(discard) = &discard
@@ -1180,6 +1188,8 @@ impl Session {
                 .or_else(|| old.settings_warnings[old.warnings_reported..].iter().find(|w| w.kind == LibraryWarningKind::SettingsNotSaved))
                 .cloned()
         });
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::cmd::previews::retire_smart_folder(self);
         self.media.smart_dir = on_disk.then(|| crate::smart::dir(&dir));
         // Photo ids belong to one library; denoise work must not carry into the next.
         self.denoise.library_changed();
@@ -1392,7 +1402,7 @@ impl Session {
             forgot_local: None,
             presets_saved,
             view_written,
-            settings_warnings: unlocked_warning(lock.as_ref())
+            settings_warnings: unlocked_warning(lock.as_deref())
                 .into_iter()
                 .map(|text| LibraryWarning { kind: LibraryWarningKind::Unlocked, text })
                 .chain(kept.map(|text| LibraryWarning { kind: LibraryWarningKind::Upgraded, text }))
@@ -1703,6 +1713,7 @@ impl Session {
     pub fn close_library(&mut self) -> Result<()> {
         self.closing_snapshot()?;
         if self.library.is_some() {
+            self.trash_library = Arc::default();
             self.finish_prep_handoff();
             self.release_preview_budget(true);
             self.library_identity = std::sync::Arc::new(());
@@ -1794,12 +1805,12 @@ impl Session {
         result
     }
 
-    /// Let go of the open library's lock (and with it the owner note, `catalog.lock.owner`) while
-    /// the library stays open in this session. For a host that ends the process without running
-    /// destructors (`std::process::exit`), after [`Session::close_library`] has saved: the OS would
-    /// free the lock anyway, but only the lock's `Drop` removes the note. Nothing else is
-    /// protected after this, so call it only when the process is about to end. A no-op without a
-    /// library or a lock.
+    /// Drop this session's share of the open library's lock. Outstanding Trash work defers the
+    /// unlock and removal of the owner note (`catalog.lock.owner`) until its lease is dropped.
+    /// Hosts that use `std::process::exit` should let Trash work finish and call this after
+    /// [`Session::close_library`] has saved, just before exiting. The OS frees the lock on exit.
+    /// Removing the owner note requires the lock's destructor to run. A no-op without a library
+    /// or a lock.
     pub fn release_library_lock(&mut self) {
         drop(self.library.as_mut().and_then(|l| l.lock.take()));
     }
