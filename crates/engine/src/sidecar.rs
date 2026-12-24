@@ -213,6 +213,9 @@ pub struct SidecarData {
     /// The profile the packet names (`crs:Look`, as [`crate::profile_refs::look_ref`] reads it), which [`merge_into`]
     /// resolves in the library ([`resolved_develop`]).
     pub look: Option<Value>,
+    /// LightCraft wrote the packet over one it had not read, and it still holds values the library that wrote it
+    /// doesn't have ([`UNREAD`]).
+    pub unread: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -276,6 +279,7 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
         orientation: m.orientation.filter(|_| stored_regions || hint.flatten().is_some()),
         captured: m.capture_time.map(|d| d.to_iso()),
         look: crate::profile_refs::look_ref(&d.properties),
+        unread: lc(UNREAD).is_some(),
         ..Default::default()
     };
     if let Some(r) = m.rating {
@@ -469,8 +473,9 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profi
     }
     let merged = merge_develop(p, sc, luts, now);
     // the profile the photo has once another app's sidecar (no develop settings of ours) is read: its first save
-    // beside that sidecar's profile reference keeps the reference while the photo still has it ([`ProfileAtSave`])
-    p.sidecar_read_profile = (!matches!(sc.develop, Some(DevelopPatch::Full(_)))).then(|| p.develop.profile.id.clone());
+    // beside that sidecar's profile reference keeps the reference while the photo still has it ([`ProfileAtSave`]).
+    // A sidecar of ours with values no library had read is recorded too: they are read now, so the next save owns them.
+    p.sidecar_read_profile = (sc.unread || !matches!(sc.develop, Some(DevelopPatch::Full(_)))).then(|| p.develop.profile.id.clone());
     merged
 }
 
@@ -596,6 +601,7 @@ impl SidecarData {
     /// Overlay fields supplied by `other` onto `self`: any field present in `other`
     /// replaces the one in `self`.
     pub fn override_with(&mut self, other: SidecarData) {
+        self.unread |= other.unread;
         if other.rating.is_some() {
             self.rating = other.rating;
             if self.flag == Some(Flag::Reject) && other.flag.is_none() {
@@ -1104,8 +1110,8 @@ pub fn with_look(packet: String, look: Option<&Value>) -> String {
 }
 
 /// The properties LightCraft writes and owns in a sidecar: replaced on every save (removed when
-/// LightCraft has no value, so clearing a field clears it in the file too). All of them are read
-/// back on import and by Read Metadata from File.
+/// LightCraft has no value, so clearing a field clears it in the file too, unless it never read the
+/// sidecar: [`unread_properties`]). All of them are read back on import and by Read Metadata from File.
 pub const OWNED: &[&str] = &[
     "xmp:Rating",
     "xmp:Label",
@@ -1131,6 +1137,45 @@ pub const OWNED: &[&str] = &[
 /// without one leaves as the file has it): otherwise the sidecar's own value stays. Anything else LightCraft
 /// writes (`xmp:CreatorTool`) goes only into new sidecars.
 pub const OWNED_IF_STATED: &[&str] = &["exif:DateTimeOriginal", "photoshop:DateCreated", "exif:GPSLatitude", "exif:GPSLongitude"];
+
+/// The `lc:` property that names the [`OWNED`] properties a save left in a sidecar because LightCraft had never read
+/// them (`dc:title dc:description`), so later saves leave them too ([`unread_properties`]).
+const UNREAD: &str = "unread";
+
+/// The [`OWNED`] properties a save of `fresh` leaves in the sidecar `old`: those `old` states, `fresh` has no value
+/// for, and LightCraft never read. An empty field in the library then says nothing about the file, where after a read
+/// it says that the user cleared it. `read`: another app's sidecar was read into the photo since the last save
+/// ([`ProfileAtSave::read`]), so nothing is unread. In a sidecar LightCraft has saved, only what that save listed
+/// ([`UNREAD`]) still is; a property LightCraft has had a value for since is off the list, so clearing it clears it in
+/// the file. A rating always has a value (0 is one), so it is always LightCraft's.
+fn unread_properties(old: &str, fresh: &str, read: bool) -> Vec<&'static str> {
+    const KEYWORDS: [&str; 2] = ["dc:subject", "lr:hierarchicalSubject"];
+    if read {
+        return Vec::new();
+    }
+    let parse = |t: &str| lightcraft_meta::parse_xmp(t.strip_prefix('\u{feff}').unwrap_or(t)).ok();
+    let (Some(old), Some(fresh)) = (parse(old), parse(fresh)) else { return Vec::new() };
+    let left = old.properties.get(&format!("lc:{UNREAD}")).and_then(|v| v.first()).map_or("", String::as_str);
+    let unread = |name: &str| old.lc_settings.is_none() || left.split_ascii_whitespace().any(|n| n == name);
+    // (one list of keywords, written in two ways: the file's paths beside LightCraft's names would be read as both)
+    let keywords = KEYWORDS.iter().any(|n| fresh.properties.contains_key(*n));
+    let stated = |name: &str| fresh.properties.contains_key(name) || (keywords && KEYWORDS.contains(&name));
+    OWNED
+        .iter()
+        .copied()
+        .filter(|name| !matches!(*name, "xmp:Rating" | "lc:*"))
+        .filter(|name| old.properties.contains_key(*name) && unread(name) && !stated(name))
+        .collect()
+}
+
+/// `packet` (a fresh sidecar packet) with `unread` listed in it ([`UNREAD`]).
+fn with_unread(packet: String, unread: &[&str]) -> String {
+    if unread.is_empty() {
+        return packet;
+    }
+    let settings = "<lc:settings>";
+    packet.replacen(settings, &format!("<lc:{UNREAD}>{}</lc:{UNREAD}>\n   {settings}", unread.join(" ")), 1)
+}
 
 /// The other app's properties that stand beside LightCraft's develop settings, added to [`OWNED`] whenever the
 /// packet written carries those settings (`lc:settings`, itself owned and replaced on every save): the profile
@@ -1176,6 +1221,9 @@ pub(crate) struct ProfileAtSave<'a> {
     /// applies the other app's reference. `None` when no such read is recorded (the sidecar appeared after the
     /// photo's last read and save, or the photo was catalogued before the record existed).
     pub at_read: Option<&'a str>,
+    /// That read was of the file's own sidecar, not of the copy a catalog import has for an absent file: what the
+    /// library has no value for was then cleared in LightCraft ([`unread_properties`]).
+    pub read: bool,
     /// The imported profiles, which the other app's reference is resolved against
     /// ([`crate::profile_refs::resolve`]).
     pub luts: &'a [crate::cmd::lut_profiles::LutProfile],
@@ -1266,7 +1314,7 @@ pub struct SidecarSaved {
 /// Returns (contents, merged, backup).
 ///
 /// `profile`: what the save knows of the photo's profile, which decides whether the existing profile reference is
-/// replaced ([`ProfileAtSave`]).
+/// replaced ([`ProfileAtSave`]), and whether the existing sidecar was read ([`unread_properties`]).
 fn sidecar_contents(
     path: &Path,
     fresh: String,
@@ -1286,12 +1334,14 @@ fn sidecar_contents(
     }
     let mut owned = owned_properties(&fresh, gps_owned, captured_owned);
     let text = std::str::from_utf8(&bytes);
+    let unread = text.map(|old| unread_properties(old, &fresh, profile.read)).unwrap_or_default();
+    owned.retain(|p| !unread.contains(p));
     if !profile.known || text.is_ok_and(|old| !look_reference_replaced(old, &fresh, profile)) {
         owned.retain(|p| !DEVELOP_OWNED.contains(p));
     }
     let rules = lightcraft_meta::MergeRules { owned: &owned, owned_if_present: OWNED_IF_STATED };
     let why = match text {
-        Ok(old) => match lightcraft_meta::merge_xmp(old, &fresh, rules) {
+        Ok(old) => match lightcraft_meta::merge_xmp(old, &with_unread(fresh.clone(), &unread), rules) {
             Ok(merged) => return Ok((merged, true, None)),
             // a readable sidecar whose merge fails (e.g. the merged packet exceeds the XMP limits), or one
             // that is valid but over the parser's complexity limits: fail the save and keep the file
@@ -1868,8 +1918,13 @@ impl Session {
         let err = |e: std::io::Error| EngineError::Other(format!("{}: {e}", path.display()));
         let (gps_owned, captured_owned) = (self.gps_edited.contains(&id), self.captured_edited.contains(&id));
         let read = p.sidecar_read_profile.is_some();
-        let profile =
-            ProfileAtSave { known: self.profile_reference_known(&p.develop), at_read: p.sidecar_read_profile.as_deref(), luts: &self.lut_profiles };
+        let profile = ProfileAtSave {
+            known: self.profile_reference_known(&p.develop),
+            at_read: p.sidecar_read_profile.as_deref(),
+            // (a photo whose file was never read has no content hash)
+            read: read && crate::cmd::missing::stored_hash(p).is_some(),
+            luts: &self.lut_profiles,
+        };
         let (data, merged, backup) =
             sidecar_contents(&path, self.sidecar_packet_of(p), &(self.clock)(), gps_owned, captured_owned, &profile).map_err(err)?;
         write_atomic(&path, data.as_bytes()).map_err(err)?;
@@ -2488,8 +2543,15 @@ mod tests {
         std::fs::write(&path, &old).unwrap();
         let fresh = lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata { rating: Some(3), ..Default::default() }, &[("settings", "{}")]);
         assert!(
-            super::sidecar_contents(&path, fresh, "t", false, false, &super::ProfileAtSave { known: true, at_read: Some("lc.color"), luts: &[] })
-                .is_err()
+            super::sidecar_contents(
+                &path,
+                fresh,
+                "t",
+                false,
+                false,
+                &super::ProfileAtSave { known: true, at_read: Some("lc.color"), read: true, luts: &[] }
+            )
+            .is_err()
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no backup was made");
@@ -2511,7 +2573,7 @@ mod tests {
             "t",
             false,
             false,
-            &super::ProfileAtSave { known: true, at_read: Some("lc.color"), luts: &[] },
+            &super::ProfileAtSave { known: true, at_read: Some("lc.color"), read: true, luts: &[] },
         )
         .unwrap();
         assert!(!merged && data == fresh);
@@ -2534,8 +2596,15 @@ mod tests {
         std::fs::write(&path, &old).unwrap();
         let fresh = lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata { rating: Some(3), ..Default::default() }, &[("settings", "{}")]);
         assert!(
-            super::sidecar_contents(&path, fresh, "t", false, false, &super::ProfileAtSave { known: true, at_read: Some("lc.color"), luts: &[] })
-                .is_err()
+            super::sidecar_contents(
+                &path,
+                fresh,
+                "t",
+                false,
+                false,
+                &super::ProfileAtSave { known: true, at_read: Some("lc.color"), read: true, luts: &[] }
+            )
+            .is_err()
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no backup was made");

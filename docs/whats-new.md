@@ -32,6 +32,12 @@
   message at the end now counts it as skipped, as it does for a photo whose file is missing. Before, the export
   finished with fewer slides and said nothing.
 
+### Saving metadata keeps the title of a sidecar LightCraft never read
+- With automatic XMP writing on, the first change to a photo whose sidecar was never read (a Lightroom catalog
+  imported while the drive was away, or a sidecar another app added after the import) removed the title, caption,
+  keywords and other texts the library had no value for from that sidecar. Now they stay in the file until you give
+  the photo a value of its own or use **Read Metadata from File**. The rating is still LightCraft's (issue #6544).
+
 ### Locate Missing File reads the exposure of a photo that was never read
 - A Lightroom catalog import keeps a photo whose file was not there as a record without shutter speed, aperture,
   ISO or focal length. Locate Missing File (`photo.relink`) now fills those empty details from the file it is pointed
