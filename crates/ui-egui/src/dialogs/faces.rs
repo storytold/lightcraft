@@ -299,7 +299,7 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     let list = models(app, ui.ctx());
     heading(ui, t, "Face recognition");
     if list["dir"].is_null() {
-        hint(ui, t, "This version can't store face models, so the model list is not available. Use the desktop app for that.");
+        hint(ui, t, "This build has nowhere to keep face models, so the model list is not available. (The desktop app has.)");
         return;
     }
     let mut on = list["enabled"].as_bool().unwrap_or(false);
