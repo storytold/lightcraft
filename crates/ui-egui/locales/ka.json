@@ -701,6 +701,7 @@
   "Editing a smart album's name and rules is one step: both or neither, and one undo takes both back": "სმარტ-ალბომის სახელისა და წესების რედაქტირება ერთი ნაბიჯია: ან ორივე, ან არცერთი, და ერთი დაბრუნება ორივეს აბრუნებს",
   "Effect": "ეფექტი",
   "Effects": "ეფექტები",
+  "Move Files to Trash": "ფაილების ურნაში გადატანა",
   "Empty Recently Deleted": "ახლახან წაშლილის გასუფთავება",
   "Enable Lens Corrections": "ობიექტივის კორექციების ჩართვა",
   "Enable Painting": "ფუნჯის ჩართვა",

@@ -228,6 +228,68 @@ fn a_narrow_window_with_three_panels_open_tabs_the_inner_one_instead_of_overlapp
     assert!(tools.zip(presets).is_some_and(|(tools, presets)| apart(tools, presets)), "{tools:?} {presets:?}");
 }
 
+/// While a narrow window shows Presets as a tab of Tools' column, a command that opens or reveals one of the two
+/// brings its tab to the front (#5600); a panel opened in a wide window does not choose the tab of a narrow one.
+#[test]
+fn a_command_brings_its_panel_to_the_front_of_the_merged_columns() {
+    use crate::docking::{Panel, column_rect, columns};
+    use craft::behavior::dock::DockEdge;
+    let mut h = demo([1400.0, 900.0], json!({"view": "detail", "right": "edit", "leftPanel": true}));
+    let run = |h: &mut Headless, command: &str| {
+        h.app.run(command, json!({})).unwrap();
+        h.settle(SETTLE);
+    };
+    let resize = |h: &mut Headless, width: f32| {
+        h.request("ui.resize", json!({"width": width, "height": 800.0}), T);
+        h.settle(SETTLE);
+    };
+    let end_columns =
+        |h: &Headless| columns(h.app.ui.docking.as_ref().unwrap(), DockEdge::End).into_iter().map(|(_, groups)| groups).collect::<Vec<_>>();
+    let own_columns = vec![vec![vec![Panel::Tools]], vec![vec![Panel::Presets]]];
+    // Presets drawn without a column of its own: a tab of Tools' column
+    let merged =
+        |h: &Headless| h.app.ui.presets && column_rect(&h.view.ctx, Panel::Tools).is_some() && column_rect(&h.view.ctx, Panel::Presets).is_none();
+    // (the Tools body draws only while its tab is in front)
+    let tools_drawn = |h: &Headless| h.app.widgets.iter().any(|(id, _)| id == "panel:right_panel");
+    run(&mut h, "panel.presets");
+    assert!(!merged(&h) && tools_drawn(&h), "the wide window has room for both columns");
+    // the three panels at their least widths (200, 250, 250) and the photo at its own (360) need more than this
+    let narrow = 1000.0;
+    resize(&mut h, narrow);
+    assert!(merged(&h), "the narrow window merges the columns");
+    assert!(tools_drawn(&h), "Presets, opened in the wide window, does not come in front in the narrow one");
+    run(&mut h, "panel.presets");
+    assert!(!h.app.ui.presets);
+    run(&mut h, "panel.presets");
+    assert!(merged(&h));
+    assert!(!tools_drawn(&h), "Presets, opened by its command, is in front of Tools");
+    run(&mut h, "section.light");
+    assert!(merged(&h) && tools_drawn(&h), "the section's command brings Tools back in front");
+    // a screenshot drawn before the window's next pass does not use the reveal up
+    run(&mut h, "panel.presets");
+    h.app.run("panel.presets", json!({})).unwrap();
+    let ctx = h.view.ctx.clone();
+    h.app.headless_screenshot(&ctx, false);
+    h.settle(SETTLE);
+    assert!(merged(&h) && !tools_drawn(&h), "Presets is in front in the window too");
+    run(&mut h, "section.light");
+    assert!(merged(&h) && tools_drawn(&h));
+    assert_eq!(end_columns(&h), own_columns, "the saved layout is not changed");
+    resize(&mut h, 1400.0);
+    assert!(!merged(&h));
+    resize(&mut h, narrow);
+    assert!(merged(&h) && tools_drawn(&h), "Tools is still in front");
+    // opened and closed again before the dock draws, Presets is not kept for the next time the columns merge
+    run(&mut h, "panel.presets");
+    h.app.run("panel.presets", json!({})).unwrap();
+    run(&mut h, "panel.presets");
+    assert!(!h.app.ui.presets);
+    resize(&mut h, 1400.0);
+    run(&mut h, "panel.presets");
+    resize(&mut h, narrow);
+    assert!(merged(&h) && tools_drawn(&h), "Tools is in front, as it was when Presets closed");
+}
+
 /// The left sidebar's Albums, Local, By Date and Keywords headers fold their sections; the choice
 /// is part of the saved UI state.
 #[test]
@@ -1357,6 +1419,10 @@ impl AlbumTree {
     fn id_of(&self, name: &str) -> u64 {
         self.h.app.session.catalog.albums().find(|a| a.name == name).unwrap_or_else(|| panic!("no album {name}")).id.0
     }
+    /// The names inside `parent`, folders and albums as listed.
+    fn all_kids(&self, parent: Option<u64>) -> Vec<String> {
+        self.h.app.session.catalog.album_children(parent.map(lightcraft_catalog::AlbumId)).iter().map(|a| a.name.clone()).collect()
+    }
     /// The names inside `parent`, folders or albums only.
     fn kids(&self, parent: Option<u64>, folders: bool) -> Vec<String> {
         let cat = &self.h.app.session.catalog;
@@ -1466,7 +1532,7 @@ fn dropping_where_it_already_is_changes_nothing() {
 }
 
 /// The bottom of an open folder is inside it; from the bottom edge of a closed one a folder goes
-/// after it (last of the folders); a folder over an album does nothing.
+/// after it; over an album's halves a folder goes before or after the album.
 #[test]
 fn folders_go_after_a_closed_folder_and_inside_an_open_one() {
     let mut t = album_tree();
@@ -1481,9 +1547,13 @@ fn folders_go_after_a_closed_folder_and_inside_an_open_one() {
     t.drag_to(travel, t.trips, 0.9);
     assert_eq!(t.kids(None, true), ["Trips", "Travel 2026"], "after Trips, the last folder");
     assert_eq!(t.parent(travel), None);
-    // folders are not placed among albums
-    t.drag_to(t.trips, t.loose, 0.5);
-    assert_eq!(t.kids(None, true), ["Trips", "Travel 2026"]);
+    // a folder goes after an album, among the albums
+    t.drag_to(t.trips, t.loose, 0.8);
+    let all = t.all_kids(None);
+    let at = |name: &str| all.iter().position(|n| n == name).unwrap();
+    assert_eq!(at("Trips"), at("Loose") + 1, "Trips right after Loose: {all:?}");
+    assert!(at("Trips") > at("Garden"), "below an album: {all:?}");
+    assert_eq!(t.parent(t.trips), None);
 }
 
 /// Resting on a closed folder's edge (where the drop goes beside it) does not open it: the rows
@@ -1501,8 +1571,8 @@ fn hovering_a_folders_edge_does_not_open_it() {
     assert_eq!(t.kids(None, true), ["Travel 2026", "Trips", "Archive"]);
 }
 
-/// Folders are placed among folders by their edges; their middle still means "inside"; an album
-/// over a folder is always "inside"; where nothing would change nothing is done or ordered.
+/// Folders and albums are placed beside a folder by its edges; its middle still means "inside";
+/// where nothing would change nothing is done or ordered.
 #[test]
 fn folders_are_placed_by_their_edges_and_entered_by_their_middle() {
     let mut t = album_tree();
@@ -1512,8 +1582,10 @@ fn folders_are_placed_by_their_edges_and_entered_by_their_middle() {
     assert_eq!(t.parent(t.trips), None);
     t.drag_to(t.sub, t.archive, 0.5);
     assert_eq!(t.parent(t.sub), Some(t.archive), "the middle of a folder is inside it");
-    // an album anywhere over a folder row goes inside, even at its edge
-    t.drag_to(t.loose, t.archive, 0.05);
+    // an album by a folder's top edge goes above it, by its middle inside it
+    t.drag_to(t.loose, t.trips, 0.1);
+    assert_eq!((t.parent(t.loose), t.all_kids(None)[0].as_str()), (None, "Loose"), "an album above the folders");
+    t.drag_to(t.loose, t.archive, 0.5);
     assert_eq!(t.parent(t.loose), Some(t.archive));
     // already in place: no change, so no hand order is made
     let mut t = album_tree();
@@ -1659,6 +1731,10 @@ fn folders_app_prepared(paths: &[&str], size: [f32; 2], services: Services, prep
     let mut h = Headless::new(app, size, 1.0);
     let r = h.request("ui.set", json!({"view": "photoGrid", "leftPanel": true}), T);
     assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    // (these files are not on disk: the Missing Photos row appears, and moves the rows below it, when the
+    // background checks find them gone; the tests aim at rows, so they wait for it)
+    assert!(h.step_until(T, Headless::file_checks_done));
     h.settle(SETTLE);
     h
 }
@@ -2489,64 +2565,93 @@ fn a_folder_menu_locates_its_missing_tree_only() {
     assert!(sources.contains(&format!("{old}/other/c.jpg")), "another missing folder stays untouched: {sources:?}");
 }
 
-/// The Missing Photos row appears when the background count of missing files lands, and moves
-/// every row below it down. Settling waits for that count, so a click aimed at a folder row from
-/// the settled layout doesn't land on the row above it (on a busy machine, Locate Missing Files…
-/// above ran for `other` instead of `trip`).
+struct ProbePause {
+    file: String,
+    started: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+type ProbeGate = std::sync::Arc<std::sync::Mutex<Option<ProbePause>>>;
+
+fn folders_app_with_probe_gate(paths: &[&str]) -> (Headless, ProbeGate) {
+    let gate = ProbeGate::default();
+    let worker = gate.clone();
+    let services = Services { png: None, ..Default::default() };
+    let h = folders_app_prepared(paths, [1400.0, 900.0], services, |app| {
+        app.session.media.availability.set_probe(std::sync::Arc::new(move |path| {
+            let pause = {
+                let mut slot = worker.lock().unwrap();
+                if slot.as_ref().is_some_and(|pause| pause.file == path) { slot.take() } else { None }
+            };
+            if let Some(pause) = pause {
+                let _ = pause.started.send(());
+                let _ = pause.release.recv_timeout(crate::headless::test_wait(T));
+            }
+            std::path::Path::new(path).exists()
+        }));
+    });
+    (h, gate)
+}
+
+/// Hold the next probe of `file` until the test drops its sender.
+fn hold_file_probe(gate: &ProbeGate, file: &str) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    let (started, seen) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel();
+    *gate.lock().unwrap() = Some(ProbePause { file: file.into(), started, release: held });
+    (seen, release)
+}
+
+fn start_missing_refresh(h: &mut Headless, gate: &ProbeGate, file: &str) -> std::sync::mpsc::Sender<()> {
+    let previous = h.app.caches.files_swept;
+    let (seen, release) = hold_file_probe(gate, file);
+    h.app.session.media.availability.invalidate(file);
+    h.time += crate::caches::SWEEP_SECONDS;
+    assert!(h.step_until(T, |_| seen.try_recv().is_ok()), "the refresh began checking {file}");
+    assert_ne!(h.app.caches.files_swept, previous, "the timed sweep was scheduled");
+    release
+}
+
+/// Folder positions are stable once the test has waited for the first Missing Photos count.
 #[test]
-fn settling_waits_for_the_missing_photos_count() {
-    // longer than settling takes without the count (a few hundred ms here)
+fn waiting_for_the_missing_photos_count_keeps_folder_rows_stable() {
     let delay = Duration::from_secs(1);
     let paths = ["/lc-missing-count/other/a.jpg", "/lc-missing-count/trip/b.jpg"];
     let services = Services { png: None, ..Default::default() };
-    let mut h = folders_app_prepared(&paths, [1400.0, 900.0], services, |app| app.missing_count_test_delay = Some(delay));
-    assert!(has(&h, "source:missing"), "the Missing Photos row is on screen once the sidebar settled");
+    let mut h = folders_app_prepared(&paths, [1400.0, 900.0], services, |app| super::missing_count::slow_file_probe(app, delay));
+    assert!(has(&h, "source:missing"), "the Missing Photos row is on screen once the count arrives");
     click(&mut h, "libraryFolderToggle:/lc-missing-count");
     let settled = widget(&h, "source:libfolder:/lc-missing-count/trip");
-    let t0 = std::time::Instant::now();
-    while t0.elapsed() < delay / 4 {
-        h.step();
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert_eq!(widget(&h, "source:libfolder:/lc-missing-count/trip"), settled, "nothing moves the folder rows after settling");
-    // the timed refresh of a slow count is not waited for: the fast simulated clock would start
-    // the next one before the last finished, and settling would never end
-    assert!(h.settle(Duration::from_secs(30)), "the sidebar settles while a slow count refreshes");
+    assert!(h.settle(T), "the sidebar settles after the slow checks");
+    assert_eq!(widget(&h, "source:libfolder:/lc-missing-count/trip"), settled, "the folder rows stay in place");
 }
 
-/// A catalog change while a slow timed refresh of the count runs: its recount starts only when
-/// the refresh ends, but settling waits for it from the frame the change is seen, so the Missing
-/// Photos row it adds is on screen once the sidebar settled.
+/// A photo added while a timed check runs is included in the count after its file is checked.
 #[test]
-fn settling_waits_for_a_recount_owed_during_a_timed_refresh() {
+fn a_missing_photo_added_during_a_timed_refresh_is_counted() {
     use lightcraft_catalog::{Op, Photo, Source};
     let dir = std::env::temp_dir().join(format!("lc-ui-missing-owed-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let here = dir.join("a.jpg");
     std::fs::write(&here, b"photo").unwrap();
-    // settling takes the first count (2 s), in which the simulated clock passes the 5 s refresh
-    // interval: a timed refresh is running when it returns
-    let delay = Duration::from_secs(2);
-    let services = Services { png: None, ..Default::default() };
-    let mut h = folders_app_prepared(&[&here.to_string_lossy()], [1400.0, 900.0], services, |app| app.missing_count_test_delay = Some(delay));
+    let (mut h, gate) = folders_app_with_probe_gate(&[&here.to_string_lossy()]);
     assert!(!has(&h, "source:missing"), "no photo is missing yet");
+    let release = start_missing_refresh(&mut h, &gate, &here.to_string_lossy());
+    assert!(h.settle(T), "the sidebar settles while a slow count refreshes");
     let id = h.app.session.catalog.alloc_photo_id();
     let gone = Photo::new(id, Source::File { path: "/lc-missing-owed/gone.jpg".into() }, "gone.jpg", "JPEG", 60, 40, "2026-01-01T10:00:00");
     h.app.session.catalog.apply(Op::AddPhoto { photo: Box::new(gone) }).unwrap();
-    assert!(h.settle(Duration::from_secs(30)), "the sidebar settles");
-    assert!(has(&h, "source:missing"), "the Missing Photos row is on screen once the sidebar settled");
+    h.step();
+    assert!(!h.file_checks_done(), "the slow refresh is still in progress");
+    drop(release);
+    assert!(h.step_until(T, Headless::file_checks_done));
+    assert!(has(&h, "source:missing"), "the Missing Photos row includes the new photo");
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// A photo moved to another folder while a count of Missing Photos runs is not counted at its
-/// old place: the count, which listed the photos before the move and checked the files after it,
-/// doesn't bring up a Missing Photos row that the recount then takes away again. That row moved
-/// every folder row below it for a moment, so a photo dragged onto a folder just then landed in
-/// the folder above.
+/// An old path found gone after the photo was moved does not make the Missing Photos row appear.
 #[test]
 fn a_photo_moved_during_a_count_is_not_missing_at_its_old_place() {
-    use lightcraft_catalog::{Op, PhotoId, Source};
-    let delay = Duration::from_secs(1);
+    use lightcraft_catalog::{Op, Source};
     let dir = std::env::temp_dir().join(format!("lc-ui-missing-moved-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let (trip, home) = (dir.join("trip"), dir.join("home"));
@@ -2555,82 +2660,68 @@ fn a_photo_moved_during_a_count_is_not_missing_at_its_old_place() {
     let (old, new) = (trip.join("a.jpg"), home.join("a.jpg"));
     std::fs::write(&old, b"photo").unwrap();
     std::fs::write(home.join("b.jpg"), b"photo").unwrap();
-    let services = Services { png: None, ..Default::default() };
     let paths = [old.to_string_lossy().to_string(), home.join("b.jpg").to_string_lossy().to_string()];
-    let mut h = folders_app_prepared(&[&paths[0], &paths[1]], [1400.0, 900.0], services, |app| app.missing_count_test_delay = Some(delay));
+    let (mut h, gate) = folders_app_with_probe_gate(&[&paths[0], &paths[1]]);
     assert!(!has(&h, "source:missing"), "nothing is missing");
     let id = h.app.session.catalog.photos().find(|p| p.source == Source::File { path: paths[0].clone() }).map(|p| p.id).unwrap();
-    // no count running (a timed refresh started while settling has ended), then one starts for an edit
-    std::thread::sleep(delay + delay / 2);
-    h.app.session.catalog.apply(Op::SetRating { id: PhotoId(id.0), rating: 3 }).unwrap();
-    h.step();
-    // while it runs, the photo moves to home: its file first, then the library
+    let release = start_missing_refresh(&mut h, &gate, &paths[0]);
     std::fs::rename(&old, &new).unwrap();
     let source = Source::File { path: new.to_string_lossy().into() };
     h.app.session.catalog.apply(Op::SetFile { id, file_name: "a.jpg".into(), source }).unwrap();
-    // the count lands, then the recount the move asked for
-    let t0 = std::time::Instant::now();
-    while t0.elapsed() < delay * 3 {
-        h.step();
-        assert!(!has(&h, "source:missing"), "the moved photo is not missing at {:?}", t0.elapsed());
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert!(h.settle(Duration::from_secs(30)), "the sidebar settles");
-    assert!(!has(&h, "source:missing"), "nothing is missing after the recount");
+    h.step();
+    drop(release);
+    assert!(h.step_until(T, |h| {
+        assert!(!has(h, "source:missing"), "the photo is no longer at its old path");
+        h.file_checks_done()
+    }));
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// A count that lands after the library changed still shows the files it found gone that are
-/// still the library's: while edits keep coming (an import, a batch of ratings), every count is
-/// one the catalog has moved past, and the Missing Photos row must not wait for them to stop.
+/// Rating edits during a delayed refresh do not keep a missing file out of the count.
 #[test]
 fn a_count_overtaken_by_edits_still_shows_a_file_that_is_gone() {
-    use lightcraft_catalog::{Op, PhotoId};
-    let delay = Duration::from_millis(300);
+    use lightcraft_catalog::Op;
     let dir = std::env::temp_dir().join(format!("lc-ui-missing-overtaken-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("a.jpg");
     std::fs::write(&file, b"photo").unwrap();
-    let services = Services { png: None, ..Default::default() };
-    let mut h = folders_app_prepared(&[&file.to_string_lossy()], [1400.0, 900.0], services, |app| app.missing_count_test_delay = Some(delay));
+    let (mut h, gate) = folders_app_with_probe_gate(&[&file.to_string_lossy()]);
     assert!(!has(&h, "source:missing"), "nothing is missing yet");
     let id = h.app.session.catalog.photos().next().map(|p| p.id).unwrap();
+    let release = start_missing_refresh(&mut h, &gate, &file.to_string_lossy());
     std::fs::remove_file(&file).unwrap();
-    // an edit every frame: each count is out of date by the time it lands
+    let mut rating = 1u8;
+    h.app.session.catalog.apply(Op::SetRating { id, rating }).unwrap();
+    h.step();
+    assert!(!has(&h, "source:missing"), "the check has not returned");
+    drop(release);
     let t0 = std::time::Instant::now();
-    let mut rating = 0u8;
     while !has(&h, "source:missing") {
-        assert!(t0.elapsed() < crate::headless::test_wait(Duration::from_secs(30)), "the Missing Photos row never came while edits kept coming");
+        assert!(t0.elapsed() < crate::headless::test_wait(T), "the Missing Photos row never came while edits kept coming");
         rating = (rating + 1) % 5;
-        h.app.session.catalog.apply(Op::SetRating { id: PhotoId(id.0), rating }).unwrap();
+        h.app.session.catalog.apply(Op::SetRating { id, rating }).unwrap();
         h.step();
         std::thread::sleep(Duration::from_millis(5));
     }
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// A photo relinked from a temporary KDE mount to a file that is there, while a count of Missing
-/// Photos runs, doesn't bring up the KDE recovery hint: the count found it gone at the mount but
-/// doesn't count it, as it is no longer there, so the hint about the photos counted leaves it out
-/// too.
+/// A stale result for a KDE mount does not show the recovery hint once the photo has been relinked.
 #[test]
 fn a_photo_relinked_off_a_kde_mount_during_a_count_does_not_bring_up_the_kde_hint() {
     use lightcraft_catalog::{Op, Source};
     let hint = |h: &Headless| {
         h.view.shapes.iter().any(|s| matches!(&s.shape, egui::epaint::Shape::Text(t) if t.galley.job.text.contains("temporary KDE mount")))
     };
-    let delay = Duration::from_secs(1);
     let dir = std::env::temp_dir().join(format!("lc-ui-missing-kde-relinked-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("a.jpg");
     std::fs::write(&file, b"photo").unwrap();
     let kde = "/run/user/1000/kio-fuse-test/smb/nas/a.jpg";
-    // a photo that stays missing keeps the Missing Photos row, and the hint's place under it
     let (file, gone) = (file.to_string_lossy().to_string(), dir.join("gone.jpg").to_string_lossy().to_string());
-    let services = Services { png: None, ..Default::default() };
-    let mut h = folders_app_prepared(&[&file, &gone], [1400.0, 900.0], services, |app| app.missing_count_test_delay = Some(delay));
+    let (mut h, gate) = folders_app_with_probe_gate(&[&file, &gone]);
     click(&mut h, "source:missing");
     assert!(h.settle(SETTLE), "the sidebar settles");
     assert!(!hint(&h), "no missing photo is on a KDE mount");
@@ -2639,23 +2730,18 @@ fn a_photo_relinked_off_a_kde_mount_during_a_count_does_not_bring_up_the_kde_hin
         let source = Source::File { path: path.into() };
         h.app.session.catalog.apply(Op::SetFile { id, file_name: "a.jpg".into(), source }).unwrap();
     };
-    // no count running (a timed refresh started while settling has ended), then one starts with
-    // the photo on the mount
-    std::thread::sleep(delay + delay / 2);
+    let (seen, release) = hold_file_probe(&gate, kde);
     relink(&mut h, kde);
-    h.step();
-    // while it runs, the photo is relinked to its file; the count lands, then the recount
+    assert!(h.step_until(T, |_| seen.try_recv().is_ok()), "the KDE path is being checked");
     relink(&mut h, &file);
-    let t0 = std::time::Instant::now();
-    while t0.elapsed() < delay * 3 {
-        h.step();
-        assert!(!hint(&h), "the KDE hint is shown for a photo that isn't counted, at {:?}", t0.elapsed());
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    // a photo counted on the mount does show it
+    h.step();
+    drop(release);
+    assert!(h.step_until(T, |h| {
+        assert!(!hint(h), "the hint is hidden for a path the library no longer uses");
+        h.file_checks_done()
+    }));
     relink(&mut h, kde);
-    assert!(h.settle(SETTLE), "the sidebar settles");
-    assert!(hint(&h), "a missing photo on a KDE mount shows the hint");
+    assert!(h.step_until(T, |h| hint(h)), "a missing photo on a KDE mount shows the hint");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -2916,7 +3002,7 @@ fn the_selection_bar_spans_the_row() {
     assert!((bar.width() - all.width()).abs() < 1.0, "the bar {bar:?} is as wide as the other rows {all:?}");
 }
 
-/// Select All in the loupe: every filmstrip cell of a selected photo is drawn selected, not just
+/// Select All in the loupe: every filmstrip cell of a selected photo is marked selected, not just
 /// the active one (issue #298).
 #[test]
 fn filmstrip_marks_every_selected_photo() {
@@ -2929,6 +3015,7 @@ fn filmstrip_marks_every_selected_photo() {
     let t = crate::theme::Tokens::get(&h.view.ctx);
     let ids = h.app.session.visible_cloned();
     assert!(ids.len() > 3 && h.app.session.selection.ids.len() == ids.len());
+    let shapes = h.view.painted_shapes();
     let mut checked = 0;
     for id in ids.iter().filter(|id| **id != active) {
         let Some(r) = h.app.widgets.iter().find(|(w, _)| *w == format!("film:{}", id.0)).map(|(_, r)| *r) else { continue };
@@ -2936,9 +3023,12 @@ fn filmstrip_marks_every_selected_photo() {
         if r.max.x > 1400.0 - RIGHT_WIDTH.default - 48.0 {
             continue;
         }
-        // a pixel in the cell's left margin at mid height, clear of the name text and the thumbnail
+        let ringed =
+            shapes.iter().any(|s| matches!(s, egui::epaint::Shape::Rect(rs) if rs.stroke.color == t.ring_selected && r.contains_rect(rs.rect)));
+        assert!(ringed, "film cell of selected photo {} is ringed", id.0);
+        // a pixel in the cell's left margin at mid height, clear of the name text, the thumbnail and its ring
         let (x, y) = ((r.min.x + 4.0) as usize, r.center().y as usize);
-        assert_eq!(img[(x, y)], t.cell_selected, "film cell of selected photo {} is drawn selected", id.0);
+        assert_ne!(img[(x, y)], t.cell_selected, "film cell of selected photo {} has no selected fill", id.0);
         checked += 1;
     }
     assert!(checked >= 3, "checked {checked} cells");

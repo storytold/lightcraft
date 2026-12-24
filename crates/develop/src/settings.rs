@@ -229,6 +229,9 @@ pub struct DevelopSettings {
     /// `hash64` (and every cached preview stays valid).
     #[serde(skip_serializing_if = "Negative::is_default")]
     pub negative: Negative,
+    /// Fit this RAW's colour to its infrared preview. This belongs to the photo, not a creative profile.
+    #[serde(skip_serializing_if = "is_false")]
+    pub infrared: bool,
     pub profile: Profile,
     pub treatment: Treatment,
     pub wb: WhiteBalance,
@@ -274,6 +277,7 @@ impl Default for DevelopSettings {
             version: SCHEMA_VERSION,
             process: ProcessVersion::LATEST,
             negative: Negative::default(),
+            infrared: false,
             profile: Profile::default(),
             treatment: Treatment::Color,
             wb: WhiteBalance::default(),
@@ -767,8 +771,19 @@ impl Default for ToneCurve {
 }
 
 impl ToneCurve {
+    /// Fewer than two distinct x values (counted as the spline counts them: finite points sorted by x,
+    /// those within 1e-9 of the one before merged, which it draws as the identity), or points on the
+    /// diagonal that reach both corners. Ends moved in along the diagonal are not: the curve holds flat
+    /// below the black point and above the white one.
     pub fn point_curve_is_identity(pts: &[Point]) -> bool {
-        pts.is_empty() || pts.iter().all(|p| (p.x - p.y).abs() < 1e-9)
+        let mut p: Vec<&Point> = pts.iter().filter(|p| p.x.is_finite() && p.y.is_finite()).collect();
+        p.sort_by(|a, b| a.x.total_cmp(&b.x));
+        p.dedup_by(|a, b| (a.x - b.x).abs() < 1e-9);
+        if p.len() < 2 {
+            return true;
+        }
+        let (lo, hi) = (p[0].x, p[p.len() - 1].x);
+        p.iter().all(|p| (p.x - p.y).abs() < 1e-9) && lo <= 1e-9 && hi >= 1.0 - 1e-9
     }
 }
 
@@ -1169,6 +1184,64 @@ impl Default for Optics {
             ai_defringe: 0.0,
             ai_defringe_on: None,
         }
+    }
+}
+
+/// Detail and local-contrast settings the camera itself recorded in the raw file, on Camera Raw's slider scale: the
+/// `camera-raw-defaults` (`crd:`) XMP that Nikon Z bodies write from their Picture Control and noise reduction
+/// (issue #6397). Camera/file data like [`EmbeddedLens`], read from the file at import and, when the Import setting
+/// asks for it, applied over the camera defaults to make the photo's import look. Nothing is stored on the photo
+/// record. `None` fields keep LightCraft's own raw default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CameraDetail {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sharpen_amount: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sharpen_radius: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sharpen_detail: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sharpen_masking: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nr_luminance: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nr_detail: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nr_contrast: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nr_color: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nr_color_detail: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nr_color_smoothness: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clarity: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub texture: Option<f64>,
+}
+
+impl CameraDetail {
+    /// The recorded values over `s`, each kept within its slider's range.
+    pub fn apply_to(&self, s: &mut DevelopSettings) {
+        let set = |slot: &mut f64, v: Option<f64>, id: &str| {
+            if let Some(v) = v.filter(|v| v.is_finite()) {
+                *slot = crate::controls::find(id).map_or(v, |c| c.clamp(v));
+            }
+        };
+        let d = &mut s.detail;
+        set(&mut d.sharpen_amount, self.sharpen_amount, "detail.sharpenAmount");
+        set(&mut d.sharpen_radius, self.sharpen_radius, "detail.sharpenRadius");
+        set(&mut d.sharpen_detail, self.sharpen_detail, "detail.sharpenDetail");
+        set(&mut d.sharpen_masking, self.sharpen_masking, "detail.sharpenMasking");
+        set(&mut d.nr_luminance, self.nr_luminance, "detail.nrLuminance");
+        set(&mut d.nr_detail, self.nr_detail, "detail.nrDetail");
+        set(&mut d.nr_contrast, self.nr_contrast, "detail.nrContrast");
+        set(&mut d.nr_color, self.nr_color, "detail.nrColor");
+        set(&mut d.nr_color_detail, self.nr_color_detail, "detail.nrColorDetail");
+        set(&mut d.nr_color_smoothness, self.nr_color_smoothness, "detail.nrColorSmoothness");
+        set(&mut s.effects.clarity, self.clarity, "effects.clarity");
+        set(&mut s.effects.texture, self.texture, "effects.texture");
     }
 }
 

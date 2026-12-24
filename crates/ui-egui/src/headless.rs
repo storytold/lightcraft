@@ -12,6 +12,7 @@
 //!   draws the app's UI into a shadow context from `logic`, which keeps ticking when the window
 //!   is occluded.
 
+use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
@@ -100,6 +101,8 @@ pub struct HeadlessView {
     /// The last frame's AccessKit tree, once a test has turned AccessKit on (`ctx.enable_accesskit()`).
     #[cfg(test)]
     pub(crate) accesskit: Option<egui::accesskit::TreeUpdate>,
+    /// When the last frame asked to be run again (`Duration::MAX`: only on input or an explicit repaint).
+    pub repaint_after: Duration,
 }
 
 impl Default for HeadlessView {
@@ -127,6 +130,7 @@ impl HeadlessView {
             clipboard: String::new(),
             clipboard_image: None,
             owed: vec![],
+            repaint_after: Duration::MAX,
             #[cfg(test)]
             accesskit: None,
             #[cfg(test)]
@@ -197,7 +201,9 @@ impl HeadlessView {
                 _ => {}
             }
         }
-        let mut commands = out.viewport_output.remove(&ViewportId::ROOT).map(|v| v.commands).unwrap_or_default();
+        let viewport = out.viewport_output.remove(&ViewportId::ROOT);
+        self.repaint_after = viewport.as_ref().map_or(Duration::MAX, |v| v.repaint_delay);
+        let mut commands = viewport.map(|v| v.commands).unwrap_or_default();
         // 0.37: `ViewportCommand::Screenshot` carries a one-shot callback. A headless host answers
         // it here, after the pass it was issued in, exactly once.
         let mut shots = Vec::new();
@@ -267,6 +273,14 @@ impl HeadlessView {
 
     /// Rasterize the last frame. `extra` textures (by id) take precedence over the context's own.
     pub fn paint(&self, extra: &HashMap<TextureId, CpuTexture>) -> ColorImage {
+        self.paint_with_textures(|_| extra)
+    }
+
+    /// Collect extra textures from the tessellated frame just before rasterizing it.
+    pub(crate) fn paint_with_textures<T: Borrow<HashMap<TextureId, CpuTexture>>>(
+        &self,
+        extra: impl FnOnce(&[egui::ClippedPrimitive]) -> T,
+    ) -> ColorImage {
         if viewport_pixels([self.size[0] as f32, self.size[1] as f32], 1.0).is_err()
             || !self.pixels_per_point.is_finite()
             || self.pixels_per_point <= 0.0
@@ -274,7 +288,8 @@ impl HeadlessView {
             return ColorImage::new([0, 0], Vec::new());
         }
         let prims = self.ctx.tessellate(self.shapes.clone(), self.pixels_per_point);
-        softpaint::paint(&prims, &Layered { over: extra, base: &self.textures }, self.size_px(), self.pixels_per_point, CLEAR)
+        let extra = extra(&prims);
+        softpaint::paint(&prims, &Layered { over: extra.borrow(), base: &self.textures }, self.size_px(), self.pixels_per_point, CLEAR)
     }
 }
 
@@ -364,6 +379,7 @@ impl Headless {
         let (tx, rx) = std::sync::mpsc::channel();
         let mut app = app.with_control(rx);
         app.headless_host = true;
+        app.renderer.host_mirrors_textures = true;
         let view = HeadlessView::new();
         app.install_framework(&view.ctx);
         Headless {
@@ -484,6 +500,24 @@ impl Headless {
         }
     }
 
+    /// Whether the background checks of the library's files (Missing Photos) are done: the list
+    /// of the files, the sweep and what was asked meanwhile, the check under way included. A check
+    /// of every file that could not be started is not done. When the last frame drew the sidebar,
+    /// its count must also be of the open library and have taken in what was found. Not part of
+    /// [`Headless::busy`] (and so not waited for by [`Headless::settle`]): on a large library on a
+    /// share the checks take minutes. A test, or a host that needs the Missing Photos row where it will be, waits
+    /// for them ([`Headless::settle_with_file_checks`]).
+    pub fn file_checks_done(&self) -> bool {
+        let (session, caches) = (&self.app.session, &self.app.caches);
+        let files = &session.media.availability;
+        let sidebar = self.app.widgets.iter().any(|(w, _)| w == "sidebarTitle");
+        // (the list first: its thread starts the sweep before it says it is done)
+        !caches.listing_files()
+            && !caches.check_failed()
+            && files.idle()
+            && (!sidebar || (!caches.files_unchecked && caches.missing.follows(&session.catalog, session.library_generation(), files)))
+    }
+
     /// Is anything still in progress (renders, file-system checks the sidebar waits for, the albums' counts,
     /// queued input)?
     pub fn busy(&self) -> bool {
@@ -541,6 +575,18 @@ impl Headless {
                 return false;
             }
         }
+    }
+
+    /// [`Self::settle`], then run frames until the background checks of the library's files are done
+    /// ([`Self::file_checks_done`]) and settle again, all within `timeout`: for a host that goes on to read
+    /// rows or take a picture (a script's `ui.settle`), where the Missing Photos row that the checks add moves
+    /// every row below it. Returns whether all of it ended in time; on a library whose files take longer to
+    /// check, the rows may still move after it.
+    pub fn settle_with_file_checks(&mut self, timeout: Duration) -> bool {
+        let t0 = Instant::now();
+        self.settle(timeout)
+            && self.step_until(timeout.saturating_sub(t0.elapsed()), Self::file_checks_done)
+            && self.settle(timeout.saturating_sub(t0.elapsed()))
     }
 
     /// Run frames until `done` holds or `timeout` passes (a render that finishes on a busy machine

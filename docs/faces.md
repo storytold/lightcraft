@@ -104,6 +104,16 @@ vector per face. A bad entry is reported in Settings ▸ Faces and skipped; the 
 (Add a model file…) is recognised by its hash and gets the terms you wrote. Models you cannot or do not want to list can
 still be added by file; non-commercial models are never offered by the built-in list.
 
+A download waits in the `.downloads` folder inside the models folder, under a file name LightCraft makes from the end of
+its address (for a catalog entry; the built-in models have fixed names). Anything after `?` or `#` is dropped, only
+letters, digits, `.`, `_` and `-` are kept, and the name is cut at 80 characters. If the result does not end in `.onnx`,
+is just `.onnx` or starts with a dot, the name is `model.onnx`. So `a+b.onnx` and `ab.onnx` get the same name, and so do all
+addresses that do not end in a usable `.onnx` name. Names are compared ignoring upper and lower case.
+
+Models whose downloads get the same name are downloaded one at a time: while one is downloading or waiting to be installed,
+starting another in the same LightCraft session is refused. Separate sessions (the desktop app, the CLI and the MCP server
+running at once) do not know of each other's downloads, and nothing stops them from using the same file.
+
 The models folder is `<config>/models` (`%APPDATA%\LightCraft\models` on Windows, `~/Library/Application Support/LightCraft/models`
 on macOS, `~/.config/lightcraft/models` on Linux), or `$LIGHTCRAFT_FACE_MODELS`. The desktop app, the CLI and the MCP
 server share it.
@@ -412,7 +422,7 @@ a recognition model installed. Controls and review counts follow the selected in
   is its field (or a top-level parameter when `target` is absent). MCP tools preserve these
   details in `structuredContent`, including per-step failures in `command_batch`.
 
-These commands require a build supporting catalog format 28 (discover them through
+These commands require a build supporting catalog format 31 (discover them through
 `engine.commands` / MCP `command_list`); they are not available in older builds.
 
 Select all in ignored-face review selects the current page only. On a person's page it selects the displayed confirmed faces (up to 5,000), not hidden results.
@@ -423,8 +433,8 @@ Face naming, ignore/restore, and face-box edits remain catalog-only through
 Undo and Redo, even when automatic XMP writing is enabled. They do not mark photos as developed
 or add develop-history entries. Manual Detect Faces uses the same catalog-only commit/history policy. The ignored-face review refreshes for metadata/membership changes (including direct-session commands and deletion/restoration) and indexed-crop changes; unrelated ratings do not refetch the page. Unrelated changes preserve the page and selection; changed review entries clear selections so stale region indices cannot be reused. Reading XMP retains local ignored regions, even when the foreign region list omits them; matching boxes keep their original ignored data. Mixed commands and merged Undo/Redo write XMP only for photos with ordinary metadata or develop changes; photos with face-only changes keep their sidecars untouched. If both kinds of changes affect the same photo, its ordinary change still triggers the normal metadata write.
 
-Ignored faces require **catalog format 28**, following format 27 for DNG origins and format 26 for album Custom Order.
-Opening an existing library (format 27 or earlier) upgrades its catalog automatically, preserving
+Ignored faces require **catalog format 31**. Opening an existing library (format 30 or earlier)
+upgrades its catalog automatically, preserving infrared settings, JPEG-only filters, Fujifilm recipes,
 DNG origins, album order, film notes and smart album rules, film toning, profiles recorded when reading sidecars, marked Import
 steps, smart albums with missing-metadata filters, measured lens shading, measurement borders, source
 facts, chosen lens profiles, lens lookup stamps, per-photo denoiser settings, burst ranks, Lens Blur

@@ -231,27 +231,36 @@ fn filmstrip_shows_every_selected_photo() {
     let mut h = demo("detail");
     let ids = h.app.session.visible_cloned();
     let (first, second) = (ids[0].0, ids[1].0);
-    // a cell's background, left of its thumbnail
-    let fill = |h: &mut Headless, id: u64| {
-        let r = widget(h, &format!("film:{id}"));
-        let img = h.snapshot(SETTLE);
-        img.pixels[(r.center().y as usize) * img.width() + r.left() as usize + 4]
+    let t = crate::theme::Tokens::get(&h.view.ctx);
+    // the colours of the selection rings painted in a photo's cell
+    let rings = |h: &mut Headless, id: u64| -> Vec<egui::Color32> {
+        h.settle(SETTLE);
+        let cell = widget(h, &format!("film:{id}"));
+        h.view
+            .painted_shapes()
+            .iter()
+            .filter_map(|s| match s {
+                egui::epaint::Shape::Rect(rs) if rs.stroke_kind == egui::StrokeKind::Outside && cell.contains_rect(rs.rect) => Some(rs.stroke.color),
+                _ => None,
+            })
+            .filter(|c| [t.ring_active, t.ring_selected].contains(c))
+            .collect()
     };
-    let active = fill(&mut h, first);
-    let idle = fill(&mut h, second);
-    assert_ne!(active, idle, "only the active photo is selected");
+    assert_eq!(rings(&mut h, first), [t.ring_active], "the active photo is marked");
+    assert!(rings(&mut h, second).is_empty(), "only the active photo is selected");
     // Select All: the other photos are selected too, the first stays active
     let r = h.request("engine.execute", json!({"command": "library.selectAll"}), T);
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(h.app.session.active().map(|p| p.0), Some(first));
-    assert_eq!(fill(&mut h, second), active, "a selected photo that is not the active one looks selected");
+    assert_eq!(rings(&mut h, first), [t.ring_active], "the active photo keeps its own mark");
+    assert_eq!(rings(&mut h, second), [t.ring_selected], "a selected photo that is not the active one looks selected");
     // back to one photo; then what a ⌘-click on a filmstrip cell runs (toggle) adds the second
     let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [first]}}), T);
     assert_eq!(r["ok"], true, "{r}");
-    assert_eq!(fill(&mut h, second), idle);
+    assert!(rings(&mut h, second).is_empty(), "back to one selected photo");
     let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [second], "mode": "toggle"}}), T);
     assert_eq!(r["ok"], true, "{r}");
-    assert_eq!(fill(&mut h, second), active);
+    assert_eq!(rings(&mut h, second).len(), 1, "the added photo is marked");
 }
 
 /// One notch of a mouse wheel (a line).
@@ -264,6 +273,89 @@ fn notch(h: &mut Headless, dy: f32) {
         modifiers: egui::Modifiers::NONE,
     });
     h.step();
+}
+
+/// A tall Edit panel used to rebuild every slider in the dock's measuring pass, even when only the grid moved.
+#[test]
+fn docked_edit_sliders_replay_while_the_grid_scrolls() {
+    use crate::widgets::slider_builds;
+
+    let initial = slider_builds();
+    let mut h = demo("photoGrid");
+    h.app.ui.open_sections = ["light", "color", "effects", "detail", "optics", "lensBlur", "calibration"].map(String::from).to_vec();
+    let result = h.request("ui.set", json!({"right": "edit"}), T);
+    assert_eq!(result["ok"], true, "{result}");
+    assert!(h.settle(SETTLE));
+    let settled = slider_builds();
+    assert!(settled > initial, "Edit built no sliders");
+    let panel = widget(&h, "panel:right_panel");
+    let point = widget(&h, "grid:scroll").center();
+    assert!(!panel.contains(point));
+    let before = grid_y(&h);
+    h.request("ui.move", json!({"x": point.x, "y": point.y}), T);
+    notch(&mut h, -1.0);
+    // The grid reports its offset when it next draws the scrolled viewport.
+    h.step();
+    h.step();
+    assert!(grid_y(&h) > before, "the grid did not scroll");
+    assert_eq!(slider_builds(), settled, "scrolling the grid rebuilt Edit sliders");
+    assert!(panel.contains_rect(widget(&h, "slider:light.exposure")));
+}
+
+#[test]
+fn tools_flyout_fills_the_dock_until_given_a_height() {
+    use craft::behavior::dock::Action;
+    use egui::accesskit::Role;
+
+    use crate::docking::{Panel, column_rect};
+
+    let services = Services { png: None, ..Default::default() };
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    app.run("ui.dock.reset", json!({})).unwrap();
+    app.run("ui.dock", json!({"action": Action::set_iconic(Panel::Tools, true)})).unwrap();
+    app.ui = serde_json::from_value(serde_json::to_value(&app.ui).unwrap()).unwrap();
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    h.view.ctx.enable_accesskit();
+    h.step();
+    h.step();
+    assert!(widget_opt(&h, "panel:right_panel").is_none(), "Tools starts collapsed");
+    let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).unwrap();
+    let icon = tree.update().nodes.iter().map(|(_, node)| node).find(|node| node.role() == Role::Button && node.label() == Some("Tools"));
+    let bounds = icon.and_then(|node| node.bounds()).expect("the collapsed Tools icon has bounds");
+    let r = h.request("ui.click", json!({"x": (bounds.x0 + bounds.x1) / 2.0, "y": (bounds.y0 + bounds.y1) / 2.0}), T);
+    assert_eq!(r["ok"], true, "{r}");
+
+    let resize_window = |h: &mut Headless, height_delta: f32| {
+        h.size.y += height_delta;
+        h.step();
+        h.step();
+    };
+    let tools_height = |h: &Headless| widget(h, "panel:right_panel").height();
+    let assert_fills_dock = |h: &Headless| {
+        let column = column_rect(&h.view.ctx, Panel::Tools).expect("the Tools column is drawn");
+        let height = tools_height(h);
+        assert!((column.height() - height).abs() < 64.0, "flyout body {height} should fill {column:?} except for its chrome");
+    };
+    assert_fills_dock(&h);
+    let initial = tools_height(&h);
+    resize_window(&mut h, 300.0);
+    assert_fills_dock(&h);
+    let grown = tools_height(&h);
+    assert!(grown > initial, "the open flyout grows with the window");
+    resize_window(&mut h, -300.0);
+    assert_fills_dock(&h);
+    assert!(tools_height(&h) < grown, "the open flyout shrinks with the window");
+
+    let requested = 360.0;
+    h.app.run("ui.dock", json!({"action": Action::resize_flyout_height(Panel::Tools, Some(requested))})).unwrap();
+    h.step();
+    h.step();
+    let resized = tools_height(&h);
+    assert!((requested - resized).abs() < 64.0, "flyout body {resized} should use the requested height except for its chrome");
+    resize_window(&mut h, 300.0);
+    assert!((tools_height(&h) - resized).abs() < 1.0, "the flyout keeps its explicit height when the window grows");
+    resize_window(&mut h, -300.0);
+    assert!((tools_height(&h) - resized).abs() < 1.0, "the flyout keeps its explicit height when the window shrinks");
 }
 
 /// A mouse wheel notch scrolls the grid a third of its height, as in Lightroom (two rows of six), not the
