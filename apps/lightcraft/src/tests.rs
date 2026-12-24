@@ -618,7 +618,7 @@ fn click_zoom_migration_reports_one_failure_and_retries_before_rollback() {
     let mut writer = PrefsWriter { migration, written: serde_json::to_vec_pretty(&app.ui).unwrap(), ..Default::default() };
     writer.finish_migration(&mut app, false);
     assert!(!app.notices.is_empty());
-    assert!(writer.migration.is_some());
+    assert!(writer.migration);
     app.notices.clear();
     writer.path = Some(path.clone());
     let blocked = path.with_extension("json.tmp");
@@ -627,17 +627,41 @@ fn click_zoom_migration_reports_one_failure_and_retries_before_rollback() {
     assert!(writer.failing);
     writer.finish_migration(&mut app, false);
     assert_eq!(app.notices.len(), 1);
-    assert!(writer.migration.is_some());
+    assert!(writer.migration);
     std::fs::remove_dir(&blocked).unwrap();
+    // A second instance saved a different library while our startup write was blocked.
+    std::fs::write(&path, br#"{"clickZoom":"lastUsed","settings":{"libraryPath":"new-library"},"extra":42}"#).unwrap();
     app.notices.clear();
     writer.save(&mut app).unwrap();
-    assert!(writer.migration.is_none());
+    assert!(!writer.migration);
     assert_eq!(app.notices.len(), 1);
     writer.save(&mut app).unwrap();
     assert_eq!(app.notices.len(), 1);
     let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert!(saved["clickZoom"].is_number());
-    assert_eq!(saved["settings"]["libraryPath"], "my-library");
+    assert_eq!(saved["settings"]["libraryPath"], "new-library");
+    assert_eq!(saved["extra"], 42);
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
+fn click_zoom_migration_leaves_replaced_settings_untouched() {
+    let d = dir("click-zoom-replaced");
+    let path = d.join("ui.json");
+    std::fs::write(&path, br#"{"clickZoom":"lastUsed"}"#).unwrap();
+    let (ui, _, _, migration) = load_prefs_at(&path, true);
+    let ui = ui.unwrap();
+    let written = lightcraft_ui_egui::docking::encode_prefs(&ui).unwrap();
+    let mut writer = PrefsWriter { path: Some(path.clone()), written, migration, ..Default::default() };
+    let damaged = br#"{"clickZoom":"lastUsed","filmstrip":"bad"}"#;
+    std::fs::write(&path, damaged).unwrap();
+    assert!(writer.save_ui(&ui, false).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), damaged);
+    let current = br#"{ "clickZoom": 200, "settings": {"libraryPath":"another-library"} }"#;
+    std::fs::write(&path, current).unwrap();
+    writer.save_ui(&ui, false).unwrap();
+    assert!(!writer.migration);
+    assert_eq!(std::fs::read(&path).unwrap(), current);
     std::fs::remove_dir_all(d).unwrap();
 }
 

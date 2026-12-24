@@ -53,7 +53,7 @@ pub(crate) fn prefs_path() -> Option<std::path::PathBuf> {
 }
 
 /// Loaded state, warning, write protection and any pending rollback-compatible rewrite.
-type LoadedPrefs = (Option<UiState>, Option<String>, bool, Option<Vec<u8>>);
+type LoadedPrefs = (Option<UiState>, Option<String>, bool, bool);
 
 /// The saved UI state and app settings (`<config>/ui.json`), if any, and a warning for the user
 /// when the file exists but can't be used (issue #103): a damaged file is kept as
@@ -63,7 +63,7 @@ type LoadedPrefs = (Option<UiState>, Option<String>, bool, Option<Vec<u8>>);
 /// A `--memory` session reads the settings (so it looks like the user's app) but writes nothing
 /// (issue #164), so a damaged file is left as it is there, not set aside.
 pub(crate) fn load_prefs(in_memory: bool) -> LoadedPrefs {
-    let Some(path) = prefs_path() else { return (None, None, false, None) };
+    let Some(path) = prefs_path() else { return (None, None, false, false) };
     load_prefs_at(&path, !in_memory)
 }
 
@@ -95,24 +95,24 @@ fn decode_saved_ui(bytes: &[u8]) -> Result<(UiState, bool, Option<Vec<u8>>), Str
 pub(crate) fn load_prefs_at(path: &std::path::Path, set_aside_damaged: bool) -> LoadedPrefs {
     let bytes = match std::fs::read(path) {
         Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (None, None, false, None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (None, None, false, false),
         Err(e) => {
             let msg = format!("The app settings ({}) couldn't be read: {e}. Defaults are used, and the file isn't overwritten.", path.display());
-            return (None, Some(msg), true, None);
+            return (None, Some(msg), true, false);
         }
     };
     match decode_saved_ui(&bytes) {
-        Ok((ui, false, migration)) => (Some(ui.sanitized()), None, false, migration),
+        Ok((ui, false, migration)) => (Some(ui.sanitized()), None, false, migration.is_some()),
         Ok((ui, true, migration)) => {
             let msg = format!(
                 "The saved panel layout in {} couldn't be restored. Other settings were loaded; the original file is preserved and settings won't be saved this session.",
                 path.display()
             );
-            (Some(ui.sanitized()), Some(msg), true, migration)
+            (Some(ui.sanitized()), Some(msg), true, migration.is_some())
         }
         Err(e) if !set_aside_damaged => {
             let msg = format!("The app settings ({}) are damaged ({e}). Defaults are used; nothing is saved in this session.", path.display());
-            (None, Some(msg), true, None)
+            (None, Some(msg), true, false)
         }
         Err(e) => {
             let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
@@ -126,7 +126,7 @@ pub(crate) fn load_prefs_at(path: &std::path::Path, set_aside_damaged: bool) -> 
                 "The app settings ({}) are damaged ({e}); {what}. Defaults are used — reopen your library with Settings → Open Library… if it isn't shown.",
                 path.display()
             );
-            (None, Some(msg), kept.is_err(), None)
+            (None, Some(msg), kept.is_err(), false)
         }
     }
 }
@@ -167,7 +167,7 @@ pub(crate) struct PrefsWriter {
     pub(crate) path: Option<std::path::PathBuf>,
     pub(crate) written: Vec<u8>,
     /// A legacy file still needs rewriting even if the UI matches the startup snapshot.
-    pub(crate) migration: Option<Vec<u8>>,
+    pub(crate) migration: bool,
     pub(crate) library: String,
     pub(crate) checked: f64,
     /// The last write failed (reported once until a write works).
@@ -190,9 +190,9 @@ pub(crate) struct PrefsWriter {
 impl PrefsWriter {
     pub(crate) fn save(&mut self, app: &mut LightcraftApp) -> Result<(), String> {
         self.remember_default(app);
-        let pending = self.migration.is_some();
+        let pending = self.migration;
         self.save_ui(&app.ui, app.library_problem.as_ref().is_some_and(LibraryProblem::saves_nothing))?;
-        if pending && self.migration.is_none() {
+        if pending && !self.migration {
             app.notices.push(lightcraft_ui_egui::panels::notices::Notice::new(
                 "Settings saved",
                 lightcraft_ui_egui::i18n::tr("The zoom settings update is complete. Older versions can read your library location again."),
@@ -204,7 +204,7 @@ impl PrefsWriter {
     /// Do not silently allow rollback while an early Last Used file is still on disk.
     pub(crate) fn finish_migration(&mut self, app: &mut LightcraftApp, temporary: bool) {
         use lightcraft_ui_egui::panels::notices::{Notice, SETTINGS_NOT_SAVED};
-        if self.migration.is_none() {
+        if !self.migration {
             return;
         }
         if self.path.is_none() || self.keep_file || temporary {
@@ -222,7 +222,7 @@ impl PrefsWriter {
         use lightcraft_ui_egui::panels::notices::{Notice, SETTINGS_NOT_SAVED};
         if !self.failing {
             log::warn!("{error}");
-            let guidance = if self.migration.is_some() {
+            let guidance = if self.migration {
                 lightcraft_ui_egui::i18n::tr(
                     "LightCraft keeps trying. Wait for the settings update to finish before switching to an older version, or open the library explicitly with --library.",
                 )
@@ -263,17 +263,29 @@ impl PrefsWriter {
             lightcraft_ui_egui::docking::validate(workspace)?;
         }
         let bytes = lightcraft_ui_egui::docking::encode_prefs(ui).map_err(|e| e.to_string())?;
-        let to_write = if bytes == self.written {
-            let Some(migration) = self.migration.as_deref() else { return Ok(()) };
+        let migration = if bytes == self.written {
+            if !self.migration {
+                return Ok(());
+            }
+            // Another instance may have changed the library or finished the migration since launch.
+            let current = std::fs::read(&path).map_err(|e| format!("reading the app settings failed: {e}"))?;
+            let (_, recovered, migration) = decode_saved_ui(&current)?;
+            if recovered {
+                return Err("The saved panel layout couldn't be restored. The settings file was left untouched.".into());
+            }
+            if migration.is_none() {
+                self.migration = false;
+                return Ok(());
+            }
             migration
         } else {
-            &bytes
+            None
         };
         path.parent()
             .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| write_atomic(&path, to_write))
+            .and_then(|()| write_atomic(&path, migration.as_deref().unwrap_or(&bytes)))
             .map_err(|e| format!("saving the app settings failed: {e}"))?;
-        self.migration = None;
+        self.migration = false;
         self.written = bytes;
         self.library = ui.settings.library_path.clone();
         Ok(())
