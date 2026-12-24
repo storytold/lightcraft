@@ -90,6 +90,13 @@
 - After Assisted Culling, the note that a photo is the best of its burst, or in one, now shows in your language
   where a translation exists. Before, it stayed in English in every language.
 
+### Ctrl+Shift+H no longer starts an HDR merge (Windows and Linux)
+- Ctrl+Shift+H ran two commands: it showed or hid the Histogram, and with two or more photos selected it also
+  started an HDR merge with the last settings. It is now the Histogram's key only, and HDR with Last Settings is
+  on Ctrl+Alt+H. The macOS app keeps its keys; the web app uses the new one on every system.
+- On Windows and Linux, giving a command a Ctrl key that a merge command has now takes the key from the merge
+  command, as it does for every other command.
+
 ### A Location changed in another app is read from the sidecar
 - **Read Metadata from File**, import and folder synchronisation now take a photo's **Location** from the sidecar's
   standard property (`Iptc4xmpCore:Location`). Before, when another app had changed it, LightCraft kept the value it

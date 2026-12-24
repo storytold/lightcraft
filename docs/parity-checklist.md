@@ -61,11 +61,11 @@ every PR would edit and conflict on. A row marked ✅ that is wrong or incomplet
 | W. Cloud & AI infrastructure (CLOUD / AI) | 1 | 0 | 1 | 2 | — | — |
 | X. Cross-cutting behaviours (BEHAV) | 22 | 8 | 1 | 1 | 7/8 (88%) | 7/10 (70%) |
 | Y. Menus | 88 | 2 | 3 | 8 | 46/47 (98%) | 23/23 (100%) |
-| Z. Keyboard shortcuts (desktop) | 77 | 5 | 2 | 1 | 49/52 (94%) | 24/26 (92%) |
+| Z. Keyboard shortcuts (desktop) | 76 | 6 | 2 | 1 | 49/52 (94%) | 24/26 (92%) |
 | Lightroom Classic extras | 45 | 26 | 17 | 8 | — | 24/27 (89%) |
-| **Total** | 425 | 80 | 49 | 35 | 190/203 (94%) | 146/163 (90%) |
+| **Total** | 424 | 81 | 49 | 35 | 190/203 (94%) | 146/163 (90%) |
 
-Weighted completion (✅ = 1, 🟡 = ½, 🚫 left out): **83.9%** of 554 in-scope rows — P0 96.8% of 203 · P1 93.9% of 163 · P2 61.2% of 187.
+Weighted completion (✅ = 1, 🟡 = ½, 🚫 left out): **83.8%** of 554 in-scope rows — P0 96.8% of 203 · P1 93.9% of 163 · P2 61.0% of 187.
 
 Headless ([RFC-0052](https://github.com/storytold/craft-contrib/blob/main/rfcs/0052-headless-reach.md), computed from the `cmd:` references): **197 yes**, 0 no (window 0, os 0, engine-gap 0), 0 partial, 392 unknown of 589 rows.
 <!-- /parity:summary -->
@@ -672,7 +672,7 @@ From `06-shortcuts.md` part 1. Evidence is our binding; conflicts are explained 
 | KEY-BRUSHFEATHER | Brush feather — ⇧`[` / ⇧`]` | P0 | ✅ | `cmd:brush.featherLess`, `cmd:brush.featherMore` | |
 | KEY-BRUSH | Brush — B | P0 | ✅ | `cmd:tool.brush` | |
 | KEY-HEAL | Remove / heal — H | P0 | ✅ | `cmd:panel.remove` | |
-| KEY-MERGE | HDR / panorama merges — ⌃H ⇧⌃H ⌃M ⇧⌃M | P2 | ✅ | `cmd:dialog.mergeHdr`, `cmd:dialog.mergePanorama`, `cmd:merge.hdrLast`, `cmd:merge.panoramaLast` | |
+| KEY-MERGE | HDR / panorama merges — ⌃H ⇧⌃H ⌃M ⇧⌃M | P2 | 🟡 | `cmd:dialog.mergeHdr`, `cmd:dialog.mergePanorama`, `cmd:merge.hdrLast`, `cmd:merge.panoramaLast` | on Windows and Linux HDR with Last Settings is Ctrl+Alt+H (and in the web app on every system): Ctrl+Shift+H is the Histogram there |
 | KEY-PICK | Pick — Z | P0 | 🟡 | `cmd:photo.pick` | bound to P; Z toggles zoom |
 | KEY-UNFLAG | Unflag — U | P0 | ✅ | `cmd:photo.unflag` | |
 | KEY-REJECT | Reject — X | P0 | ✅ | `cmd:photo.reject` | swaps crop aspect while cropping |
