@@ -71,7 +71,9 @@ impl Session {
                 } else if let (Some(nested), None | Some(Value::Null)) = (flag(o.get("resize")), o.get("dontEnlarge")) {
                     o.insert("dontEnlarge".to_string(), json!(nested));
                 }
-                o.retain(|k, _| !size(k) && k != "fit");
+                // (a `fit` beside a size of the preset's is about that size; one alone is about whatever the call asks for)
+                let sized = o.iter().any(|(k, v)| size(k) && !v.is_null());
+                o.retain(|k, _| !size(k) && !(sized && k == "fit"));
             }
             for (k, v) in own.iter().filter(|(k, _)| *k != "preset") {
                 // a null size or `dontEnlarge` is "not given": it leaves the preset's as it is
