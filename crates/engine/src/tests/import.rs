@@ -8555,6 +8555,63 @@ fn the_import_look_of_a_converted_import_gets_the_auto_of_its_own_unconverted_po
     let _ = std::fs::remove_dir_all(src);
 }
 
+/// An infrared negative and its stock Before look each get the Auto of their own decode and conversion.
+#[test]
+fn an_infrared_negative_import_measures_auto_for_its_stock_before_look() {
+    use crate::import::ImportOptions;
+    use lightcraft_develop::DevelopSettings;
+    use std::sync::Arc;
+
+    let dir = super::TestDir::new("negative-import-infrared-before");
+    std::fs::write(dir.join("one.arw"), b"mock raw").unwrap();
+    let sidecar = DevelopSettings { infrared: true, ..Default::default() };
+    let settings = serde_json::to_string(&sidecar).unwrap();
+    let packet = lightcraft_meta::write_xmp_lc(&Default::default(), &[("settings", &settings)]);
+    std::fs::write(dir.join("one.xmp"), packet).unwrap();
+
+    let stock = lightcraft_raster::Rgb32f::from_fn(96, 64, |x, y| {
+        [0.1 + 0.3 * x as f32 / 96.0, 0.08 + 0.25 * y as f32 / 64.0, 0.05 + 0.2 * (x + y) as f32 / 160.0]
+    });
+    let infrared = lightcraft_raster::Rgb32f::from_fn(96, 64, |x, y| {
+        let [r, g, b] = stock.get(x, y);
+        [b, g, r]
+    });
+    let info = lightcraft_pipeline::SourceInfo { raw: true, relative_wb: true, ..Default::default() };
+    for before_converts in [false, true] {
+        let mut s = Session::new().with_fs();
+        s.media.file_probe = Some(Arc::new(|_| {
+            Ok(crate::media::ProbeInfo {
+                kind: lightcraft_catalog::MediaKind::Raw,
+                format: "ARW".into(),
+                width: 96,
+                height: 64,
+                ..Default::default()
+            })
+        }));
+        let (stock_read, infrared_read, info_read) = (stock.clone(), infrared.clone(), info.clone());
+        s.media.file_loader =
+            Some(Arc::new(move |_, _, with| Ok((if with.infrared { infrared_read.clone() } else { stock_read.clone() }, info_read.clone()))));
+        let mut default = auto_foreign_preset();
+        if before_converts {
+            default.settings["negative"] = json!({"enabled": true});
+        }
+        s.import_defaults.raw_preset = Some(default.id.clone());
+        s.presets.push(default);
+        let convert = converting_preset("user.2.auto-convert", json!({"wb": {"mode": "auto", "temp": 2500.0, "tint": -10.0, "scale": "kelvin"}}));
+        let p = import_with_opts(&mut s, &dir, "one.arw", ImportOptions { preset: Some(convert), ..Default::default() });
+        let look = p.import_look.as_ref().expect("the default preset's look");
+        assert!(p.develop.infrared && p.develop.negative.measured.is_some());
+        assert!(!look.infrared);
+        assert_eq!(look.negative.enabled, before_converts);
+        assert_eq!(look.negative.measured.is_some(), before_converts, "the look is measured on its own scan");
+        for (d, pixels) in [(&p.develop, &infrared), (look, &stock)] {
+            let mut expected = (**d).clone();
+            crate::work_out_auto_wb(pixels, &info, &mut expected);
+            assert_eq!(d.wb, expected.wb, "infrared: {}, converts: {}", d.infrared, d.negative.enabled);
+        }
+    }
+}
+
 /// A sidecar that selects Auto white balance without numbers (`crs:WhiteBalance="Auto"`) is given the photo's own Auto
 /// at import, also when no preset and no default asks for Auto.
 #[test]
