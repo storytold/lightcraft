@@ -644,6 +644,8 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
             let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
             if real {
                 shown_layer.set(Some(ui.layer_id()));
+                // The body's visible part, between the title and the footer.
+                crate::widgets::register_geometry(ui.ctx(), "dialog:body", ui.clip_rect());
             }
             if import {
                 // The review is as large as its window (it can be resized): its body takes the width the dialog gives
@@ -1094,6 +1096,9 @@ fn sam_ok_label(dlg: &Dialog, sam: &SamState) -> &'static str {
 /// Whether the confirm button works: installing waits for the licence to be accepted (and Synchronize waits for the
 /// scan), a rename waits for its conflicts to be settled, smart-album rules that can't mean anything wait to be fixed.
 fn can_confirm(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> bool {
+    if smart_album_conflict(app, dlg).is_some() {
+        return false;
+    }
     let rename_blocked = match dlg {
         Dialog::RenamePerson { from, to, merge } => {
             let plan = person_rename_plan(&app.session.catalog, from, to);
@@ -1124,7 +1129,7 @@ pub(crate) fn toast_created_folder(app: &mut LightcraftApp, ctx: &egui::Context,
 /// The dialog's confirm was pressed: do it. Whether the dialog closes.
 fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> bool {
     let mut closed = false;
-    match confirm_dialog(app, dlg) {
+    match confirm_open_dialog(app, dlg) {
         // the import review stays open on an error (e.g. an unusable folder template), and so
         // does Export (e.g. no folder chosen) so the choices aren't lost, and Edit Capture Time
         // (a time that isn't a date, or a shift it refuses), and the lens database offer (a download that can't
@@ -1656,6 +1661,39 @@ fn all_metadata_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
     });
 }
 
+/// Both the Save button and automation keep the editor open after a failed
+/// write. Only adopt a change committed by this synchronous confirmation.
+pub(crate) fn confirm_open_dialog(app: &mut LightcraftApp, dlg: &mut Dialog) -> Result<serde_json::Value, String> {
+    let before = app.session.commits();
+    let result = confirm_dialog(app, dlg);
+    if result.is_err()
+        && app.session.commits() != before
+        && app.session.unsaved().is_some()
+        && let Dialog::SmartRules { original: Some((library, original)), name, rules, cleared, allow_matching, pending_edit, .. } = dlg
+        && *library == app.session.library_generation()
+        && let Some(applied) = app.session.catalog.album(original.id)
+    {
+        *original = std::sync::Arc::new(applied.clone());
+        *pending_edit = Some(std::sync::Arc::new((name.clone(), rules.clone())));
+        *cleared = Default::default();
+        *allow_matching = false;
+    }
+    result
+}
+
+/// Another client can edit a smart album while the dialog is open. Only the
+/// name and rules are written here. Changes to photos or the cover are fine.
+fn smart_album_conflict(app: &LightcraftApp, dlg: &Dialog) -> Option<&'static str> {
+    let Dialog::SmartRules { original: Some((library, original)), .. } = dlg else { return None };
+    if *library != app.session.library_generation() {
+        return Some(crate::i18n::tr("The library changed. Reopen the smart album in the original library before saving."));
+    }
+    if app.session.catalog.album(original.id).is_some_and(|a| a.name == original.name && a.smart == original.smart) {
+        return None;
+    }
+    Some(crate::i18n::tr("This smart album changed. Reopen it to review the current rules before saving."))
+}
+
 /// A saved view that matches nothing regardless of its stored criteria.
 fn no_match_album(app: &LightcraftApp, id: Option<u64>) -> Option<&lightcraft_catalog::Filter> {
     id.and_then(|id| app.session.catalog.album(lightcraft_catalog::AlbumId(id)))
@@ -1666,7 +1704,8 @@ fn no_match_album(app: &LightcraftApp, id: Option<u64>) -> Option<&lightcraft_ca
 /// The body of the SmartRules dialog.
 fn smart_rules_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, close: &mut bool, dlg: &mut Dialog) {
     let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
-    let Dialog::SmartRules { id, name, rules, instance, allow_matching, remove_missing, .. } = dlg else { return };
+    let conflict = smart_album_conflict(app, dlg);
+    let Dialog::SmartRules { id, name, rules, instance, allow_matching, cleared, .. } = dlg else { return };
     let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
     if real {
         crate::dialogs::rules_editor::rules_reorder::bind(ui.ctx(), *instance);
@@ -1691,32 +1730,47 @@ fn smart_rules_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, clos
     // also covers Escape-reason Revert and must not be treated as proof of a physical key.
     *close |= eligible && shown.escaped;
     ui.add_space(gap.stack);
+    if let Some(message) = conflict {
+        let status = ui.label(egui::RichText::new(message).color(t.caution));
+        if real {
+            crate::widgets::announce_live(&status);
+        }
+        return;
+    }
     if let Some(saved) = no_match_album(app, *id).cloned() {
         smart_rules_no_match_body(app, ui, allow_matching, saved);
         return;
     }
-    // Keep the same constraints as album.setRules. A saved missing field must
-    // match even when the editor's rule group is set to Any or None.
+    // Keep the same constraints as album.setRules, even when the rule group
+    // is set to Any or None.
     let saved = id.and_then(|id| app.session.catalog.album(lightcraft_catalog::AlbumId(id))).and_then(|a| a.smart.as_deref());
+    let mut condition = |name: &str, label: &str, removed: &mut bool| {
+        let mut keep = !*removed;
+        dialog_check(ui, name, label, &mut keep);
+        *removed = !keep;
+    };
+    if saved.is_some_and(|f| f.jpeg_only) {
+        condition("field:smartJpeg", "JPEG photos only", &mut cleared.jpeg);
+    }
+    if let Some(kind) = saved.and_then(|f| f.kind) {
+        let label = match kind {
+            lightcraft_catalog::MediaKind::Image => "Photos only",
+            lightcraft_catalog::MediaKind::Raw => "Raw files only",
+            lightcraft_catalog::MediaKind::Video => "Videos only",
+        };
+        condition("field:smartKind", label, &mut cleared.kind);
+    }
     if let Some(field) = saved.and_then(|f| f.missing.as_deref()) {
         let label = lightcraft_catalog::rules::choice_label("missing", field).unwrap_or(field);
         let text = crate::i18n::tr_format!("Missing {field}", field = crate::i18n::tr(label));
-        let mut keep = !*remove_missing;
-        dialog_check(ui, "field:smartMissing", &text, &mut keep);
-        *remove_missing = !keep;
+        condition("field:smartMissing", &text, &mut cleared.missing);
     }
     // problems and albums: cached until the catalog or the rules change (not per frame); the count is made on a
     // worker and the last one stays shown while the catalog changes
     let now = (app.session.clock)();
     let library = app.session.library_generation();
-    let (view, count) = app.caches.rules_view(
-        &app.session.catalog,
-        library,
-        rules,
-        crate::caches::Editing { id: *id, remove_missing: *remove_missing },
-        &now,
-        ui.ctx(),
-    );
+    let (view, count) =
+        app.caches.rules_view(&app.session.catalog, library, rules, crate::caches::Editing { id: *id, cleared: *cleared }, &now, ui.ctx());
     let env = crate::panels::rules_editor::Env { problems: view.problems.clone(), today: now, albums: view.albums.clone() };
     // a drag that began in another dialog is not this one's, whatever its rules say
     egui::ScrollArea::vertical().max_height(list_height(ui, 360.0)).auto_shrink([false, true]).show(ui, |ui| {

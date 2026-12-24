@@ -638,6 +638,8 @@ pub struct Renderer {
     /// The session's imported profiles as the thumbnail records above were last checked against
     /// ([`Self::follow_profiles`]): a profile's content changed since makes its photos' records stale.
     profiles_seen: Option<lightcraft_pipeline::imported::ImportedProfiles>,
+    /// The same for the imported camera profiles: each one's fingerprint, by id.
+    cameras_seen: HashMap<String, u64>,
     /// Photos whose grid thumbnail is the camera's embedded preview itself (no render behind it).
     embedded_thumbs: HashMap<PhotoId, (std::sync::Weak<lightcraft_catalog::Photo>, usize, u64)>,
     pool: JobPool<Slot, Finished>,
@@ -666,14 +668,17 @@ pub struct Renderer {
     /// front shows its last plot while the new one is made), and the one being made on a worker thread
     /// ([`Renderer::advance_scope_measurement`]).
     pub scope_measurements: Vec<Arc<ScopeMeasurement>>,
-    scope_measuring: Option<(u64, std::sync::mpsc::Receiver<ScopeOutcome>)>,
-    /// The frame, and the scope, whose plot failed to measure (not tried again for that scope).
-    scope_measure_failed: Option<(u64, crate::state::Scope)>,
+    /// A running worker keeps its receiver even when its result key has been invalidated.
+    scope_measuring: Option<(Option<u64>, std::sync::mpsc::Receiver<ScopeOutcome>)>,
+    /// Per scope, the frame whose plot failed to measure (not tried again for that scope).
+    scope_measure_failed: Vec<(crate::state::Scope, u64)>,
+    /// The scopes whose plot was tried, the longest ago first: the order they take turns in.
+    scope_turns: Vec<crate::state::Scope>,
     /// The frame whose Lab histogram failed to measure (not tried again).
     lab_measure_failed: Option<u64>,
-    /// The scope in front, so its frames are worth measuring (the pixel readout alone reads
+    /// The scopes drawn now, so their frames are worth measuring (the pixel readout alone reads
     /// only the frame's pixels, and a scope behind a tab costs nothing); set every frame.
-    pub measure_scope: Option<crate::state::Scope>,
+    pub measure_scopes: Vec<crate::state::Scope>,
     pub measure_lab: bool,
     pub scope_region: crate::state::ScopeRegion,
     /// Last diagnostic job, so idle frames do not clone and hash the full edit again.
@@ -731,8 +736,20 @@ pub struct Renderer {
     missing_failed: std::collections::HashSet<PhotoId>,
     /// Photo → (the photo as it failed, the thumbnail buckets that failed for it since its failure first stood): see [`Self::thumb_failed_as_is`].
     thumb_failed_at: HashMap<PhotoId, (std::sync::Weak<lightcraft_catalog::Photo>, Vec<usize>)>,
-    /// Prefetch slot → key of the last job submitted (each runs once).
-    prefetched: HashMap<Slot, u64>,
+    /// Prefetch slot → last key and photo submitted (each runs once).
+    prefetched: HashMap<Slot, (u64, PhotoId)>,
+    /// Thumbnail requests owned solely by loupe look-ahead, keyed by slot and request id.
+    ahead_thumbnails: HashMap<Slot, u64>,
+    /// Stand-ins asked for with permission to fall back to developing the original.
+    ahead_fallback: std::collections::HashSet<Slot>,
+    /// The working memory the look-ahead estimated for the job it asked for in a slot: a stand-in
+    /// ([`Slot::QuickAhead`]), a prepared-ahead decode ([`Slot::Prefetch`]) or a thumbnail.
+    ahead_cost: HashMap<Slot, u64>,
+    /// Thumbnail requests made without the render to fall back to: slot → request id.
+    fallback_deferred: HashMap<Slot, u64>,
+    /// Look-ahead jobs no longer wanted while their worker was still running: request id → estimated
+    /// working memory, held until that worker's result arrives (see [`Self::ahead_orphaned`]).
+    ahead_orphans: HashMap<u64, u64>,
     /// Variant key → frame it was last asked for (LRU of [`Slot::Variant`] textures).
     variant_used: HashMap<u64, u64>,
     /// How many variants the last frame's views showed at once (see [`Self::want_variants`]).
@@ -878,6 +895,7 @@ impl Renderer {
             woken: None,
             thumb_inputs: HashMap::new(),
             profiles_seen: None,
+            cameras_seen: HashMap::new(),
             embedded_thumbs: HashMap::new(),
             offload: None,
             queue: Vec::new(),
@@ -891,9 +909,10 @@ impl Renderer {
             scope_spaces: Vec::new(),
             scope_measurements: Vec::new(),
             scope_measuring: None,
-            scope_measure_failed: None,
+            scope_measure_failed: Vec::new(),
+            scope_turns: Vec::new(),
             lab_measure_failed: None,
-            measure_scope: None,
+            measure_scopes: Vec::new(),
             measure_lab: false,
             scope_region: crate::state::ScopeRegion::default(),
             curve_input_request: None,
@@ -918,6 +937,11 @@ impl Renderer {
             missing_failed: std::collections::HashSet::new(),
             thumb_failed_at: HashMap::new(),
             prefetched: HashMap::new(),
+            ahead_thumbnails: HashMap::new(),
+            ahead_fallback: std::collections::HashSet::new(),
+            ahead_cost: HashMap::new(),
+            fallback_deferred: HashMap::new(),
+            ahead_orphans: HashMap::new(),
             variant_used: HashMap::new(),
             variant_want: 0,
             frame: 0,
@@ -1328,6 +1352,7 @@ impl Renderer {
             return;
         }
         self.note_request(slot, job.key, priority, "requested", || render_subject(slot, job.photo, Some(&job.origin)));
+        let superseded = self.supersede_ahead(slot);
         self.pending.insert(slot, (job.key, priority));
         if slot == Slot::Scopes {
             self.scope_spaces.retain(|(k, _)| *k != job.key);
@@ -1344,7 +1369,9 @@ impl Renderer {
         let job = if slot.is_view() || slot == Slot::CurveHistogram { job.with_stages(self.stages.entry(slot).or_default().clone()) } else { job };
         if self.offload.is_some() {
             self.seq += 1;
+            let waiting = self.queue.len();
             self.queue.retain(|q| q.slot != slot);
+            self.settle_superseded(superseded, self.queue.len() != waiting);
             self.queue.push(Queued { slot, priority, seq: self.seq, job });
             self.dispatch(); // an idle worker starts now rather than next frame
             return;
@@ -1353,7 +1380,7 @@ impl Renderer {
         let background = matches!(slot, Slot::Thumb(_) | Slot::ThumbQuick(_) | Slot::Prefetch(_));
         // (the scopes measure their own colour space's values: their render is never converted for the display)
         let display = if slot == Slot::Scopes { None } else { self.display.clone() };
-        self.pool.submit(
+        let replaced = self.pool.submit(
             slot,
             key,
             priority,
@@ -1366,6 +1393,7 @@ impl Renderer {
                 Finished { look, ..done }
             }),
         );
+        self.settle_superseded(superseded, replaced);
     }
 
     /// Prepare a visible import preview at its size bucket, retaining a sharper existing texture.
@@ -1419,6 +1447,13 @@ impl Renderer {
             return;
         }
         self.quick_tried.insert(slot, job.key);
+        if matches!(slot, Slot::QuickAhead(_)) {
+            if job.small.is_some() {
+                self.ahead_fallback.insert(slot);
+            } else {
+                self.ahead_fallback.remove(&slot);
+            }
+        }
         if matches!(slot, Slot::Preview | Slot::QuickAhead(_)) {
             self.quick_edge.insert(slot, quick_edge(&job));
         }
@@ -1433,6 +1468,7 @@ impl Renderer {
             .map(|job| job.origin.clone())
             .or_else(|| job.embedded.as_ref().map(|(path, _, _)| lightcraft_catalog::Source::File { path: path.clone() }));
         self.note_request(slot, job.key, priority, "stand-in requested", || render_subject(slot, job.photo, source.as_ref()));
+        let superseded = self.supersede_ahead(slot);
         self.pending.insert(slot, (job.key, priority));
         job.request_id = lightcraft_preview::next_tick();
         self.requests.insert(
@@ -1442,7 +1478,7 @@ impl Renderer {
         let key = job.key;
         let display = self.display.clone();
         let background = matches!(slot, Slot::QuickAhead(_));
-        self.pool.submit(
+        let replaced = self.pool.submit(
             slot,
             key,
             priority,
@@ -1451,6 +1487,29 @@ impl Renderer {
                 Self::run_for(run, &display)
             }),
         );
+        self.settle_superseded(superseded, replaced);
+    }
+
+    /// With a new request about to replace the one in `slot`: when the look-ahead holds an estimate for
+    /// the old one, that request and estimate (see [`Self::settle_superseded`]). Whoever asks (a
+    /// view that takes over a request in flight, or the look-ahead itself), the old job's memory is
+    /// not forgotten with its slot's entry.
+    fn supersede_ahead(&mut self, slot: Slot) -> Option<(u64, u64)> {
+        let cost = self.ahead_cost.remove(&slot)?;
+        let old = self.requests.get(&slot)?.id;
+        self.pending.contains_key(&slot).then_some((old, cost))
+    }
+
+    /// The new request has been queued: `replaced` says it took the place of a job that still waited
+    /// (which never runs). Otherwise the old job has started, and goes on holding its memory, counted by
+    /// [`Self::ahead_orphaned`] until its worker is done (decided by the queue, not by an earlier look:
+    /// a worker can take the job in between).
+    fn settle_superseded(&mut self, superseded: Option<(u64, u64)>, replaced: bool) {
+        if let Some((request, cost)) = superseded
+            && !replaced
+        {
+            self.ahead_orphans.insert(request, cost);
+        }
     }
 
     /// Whether the stand-in asked for in `slot` is at least `edge` pixels (see `quick_edge`).
@@ -1479,16 +1538,40 @@ impl Renderer {
     /// [`Slot::QuickAhead`]), most likely first: `jobs[0]` gets `priority`, each next one less.
     /// A slot keeps a photo for as long as the photo stays wanted (made or being made, it is not
     /// made again when the user steps and the photos shift places); slots holding photos not
-    /// wanted any more are freed for the new ones, and their queued jobs dropped.
-    pub fn look_ahead(&mut self, jobs: Vec<QuickJob>, priority: u32) {
+    /// wanted any more are freed for the new ones, and their queued jobs dropped. A job already
+    /// running keeps its estimated memory (`jobs` carry it) counted in [`Self::ahead_orphaned`]
+    /// until its worker is done, so the caller doesn't plan new work over it.
+    ///
+    /// This is [`Self::settle_ahead`] and then [`Self::submit_ahead`]; a caller that plans with the
+    /// memory the first leaves held calls them apart.
+    pub fn look_ahead(&mut self, jobs: Vec<(QuickJob, u64)>, priority: u32) {
+        self.settle_ahead(&jobs);
+        self.submit_ahead(jobs, priority);
+    }
+
+    /// The first half of [`Self::look_ahead`]: free the slots whose stand-ins `jobs` don't want
+    /// (queued jobs dropped, running ones counted by [`Self::ahead_orphaned`]) and submit nothing.
+    /// Returns the memory that stand-ins kept (or awaited by the loupe) still hold beyond what `jobs`
+    /// charge for them: a running job keeps what its larger loupe size asked for.
+    pub fn settle_ahead(&mut self, jobs: &[(QuickJob, u64)]) -> u64 {
         let slots: Vec<Slot> = (0..AHEAD_SLOTS).map(Slot::QuickAhead).collect();
         let held = |r: &Self, s: Slot| r.textures.get(&s).map(|t| t.key).or_else(|| r.quick_tried.get(&s).copied());
         // (a stand-in asked for at a smaller loupe size isn't kept for a larger one)
-        let wanted: HashMap<u64, usize> = jobs.iter().map(|j| (j.key, quick_edge(j))).collect();
-        let mut free = Vec::new();
+        let wanted: HashMap<u64, _> = jobs.iter().map(|(j, cost)| (j.key, (quick_edge(j), j.small.is_some(), *cost))).collect();
+        let mut excess = 0u64;
         for &s in &slots {
             let key = held(self, s);
-            if key.is_none_or(|k| wanted.get(&k).is_none_or(|&edge| !self.ahead_covers(s, edge))) {
+            let obsolete = key.is_none_or(|k| wanted.get(&k).is_none_or(|&(edge, ..)| !self.ahead_covers(s, edge)));
+            let fallback_changed = !self.textures.contains_key(&s)
+                && key.and_then(|k| wanted.get(&k)).is_some_and(|&(_, fallback, _)| fallback != self.ahead_fallback.contains(&s));
+            if !obsolete
+                && !fallback_changed
+                && self.pending.contains_key(&s)
+                && let (Some(&(.., charged)), Some(&running)) = (key.and_then(|k| wanted.get(&k)), self.ahead_cost.get(&s))
+            {
+                excess = excess.saturating_add(running.saturating_sub(charged));
+            }
+            if obsolete || fallback_changed {
                 self.textures.remove(&s);
                 // a job already running: its result is thrown away when it arrives (not left as a
                 // hidden stand-in), unless the loupe is waiting for just that one (a step to the
@@ -1497,17 +1580,28 @@ impl Renderer {
                 let loupe_waits =
                     key.is_some_and(|k| self.pending.get(&Slot::Preview).is_some_and(|p| p.0 == k)) && self.ahead_covers(s, preview_edge);
                 if !self.drop_queued(s) && loupe_waits {
+                    // (kept for the loupe: all of what it holds is spent, though the plan has no charge for it)
+                    excess = excess.saturating_add(self.ahead_cost.get(&s).copied().unwrap_or(0));
                     continue;
                 }
+                self.orphan_ahead(s);
                 self.quick_tried.remove(&s);
                 self.pending.remove(&s);
                 self.requests.remove(&s);
-                free.push(s);
             }
         }
+        excess
+    }
+
+    /// The second half of [`Self::look_ahead`]: ask for the stand-ins of `jobs` that no slot holds, in
+    /// the free slots, and move the ones kept to their new place in the order.
+    pub fn submit_ahead(&mut self, jobs: Vec<(QuickJob, u64)>, priority: u32) {
+        let slots: Vec<Slot> = (0..AHEAD_SLOTS).map(Slot::QuickAhead).collect();
+        let held = |r: &Self, s: Slot| r.textures.get(&s).map(|t| t.key).or_else(|| r.quick_tried.get(&s).copied());
         let have: HashMap<u64, Slot> = slots.iter().filter_map(|&s| held(self, s).map(|k| (k, s))).collect();
+        let free: Vec<Slot> = slots.iter().copied().filter(|&s| held(self, s).is_none() && !self.pending.contains_key(&s)).collect();
         let mut free = free.into_iter();
-        for (rank, job) in jobs.into_iter().enumerate() {
+        for (rank, (job, cost)) in jobs.into_iter().enumerate() {
             let priority = priority.saturating_sub(rank as u32);
             if let Some(&s) = have.get(&job.key) {
                 // kept: a job still queued moves to its new place in the order
@@ -1518,7 +1612,82 @@ impl Renderer {
             }
             let Some(slot) = free.next() else { break };
             self.request_quick(slot, job, priority);
+            self.ahead_cost.insert(slot, cost);
         }
+    }
+
+    /// Whether the result of request `id` in `slot` is of a thumbnail asked for without the render to
+    /// fall back to (see [`Self::note_deferred_fallback`]); that note is spent.
+    fn take_deferred_fallback(&mut self, slot: Slot, id: u64) -> bool {
+        let deferred = self.fallback_deferred.get(&slot) == Some(&id);
+        if deferred {
+            self.fallback_deferred.remove(&slot);
+        }
+        deferred
+    }
+
+    /// The camera preview of a thumbnail asked for without its fallback couldn't be read: no failure
+    /// stands, so a view that shows the photo asks again, with the render.
+    fn leave_unreadable_preview(&mut self, slot: Slot, photo: PhotoId, source: Option<&lightcraft_catalog::Source>) {
+        self.decided(|| format!("{}: camera preview unreadable; the render was left to the grid", render_subject(slot, photo, source)));
+        self.quick_tried.remove(&slot);
+    }
+
+    /// The id of the request in `slot` (queued, running), if any.
+    pub(crate) fn request_id(&self, slot: Slot) -> Option<u64> {
+        self.requests.get(&slot).map(|r| r.id)
+    }
+
+    /// The request just made in `slot` (when it is not the one `before` it) leaves out the render to
+    /// fall back to; its failure is then no failure of the photo's thumbnail (see `collect`).
+    pub(crate) fn note_deferred_fallback(&mut self, slot: Slot, before: Option<u64>) {
+        // (a request cancelled, replaced or reset never completes: its note goes with it)
+        let requests = &self.requests;
+        self.fallback_deferred.retain(|s, id| requests.get(s).is_some_and(|r| r.id == *id));
+        if let Some(id) = self.request_id(slot).filter(|id| Some(*id) != before) {
+            self.fallback_deferred.insert(slot, id);
+        }
+    }
+
+    /// Note the working memory (bytes) the look-ahead estimated for the job just asked for in `slot`
+    /// (a stand-in, a prepared-ahead decode or a look-ahead thumbnail), for [`Self::ahead_orphaned`].
+    pub(crate) fn note_ahead_cost(&mut self, slot: Slot, cost: u64) {
+        self.ahead_cost.insert(slot, cost);
+    }
+
+    /// With the job of `slot` no longer wanted: when it is not queued but running (it cannot be
+    /// stopped), remember its request and estimated memory in `ahead_orphans`, so the memory counts
+    /// until the worker's result arrives, whoever wants the result.
+    fn orphan_ahead(&mut self, slot: Slot) {
+        let cost = self.ahead_cost.remove(&slot);
+        if self.pending.contains_key(&slot)
+            && let (Some(request), Some(cost)) = (self.requests.get(&slot), cost)
+        {
+            self.ahead_orphans.insert(request.id, cost);
+        }
+    }
+
+    /// The running job of `slot` is wanted again: its memory is the plan's to count, not the orphans'.
+    fn reclaim_ahead(&mut self, slot: Slot) {
+        if self.pending.contains_key(&slot)
+            && let Some(request) = self.requests.get(&slot)
+            && let Some(cost) = self.ahead_orphans.remove(&request.id)
+        {
+            self.ahead_cost.insert(slot, cost);
+        }
+    }
+
+    /// The estimated working memory (bytes) of look-ahead jobs (stand-ins, prepared-ahead decodes
+    /// and thumbnails) let go while their workers still run: it stays spent until they finish,
+    /// which the look-ahead takes off its allowance.
+    pub(crate) fn ahead_orphaned(&self) -> u64 {
+        self.ahead_orphans.values().fold(0, |sum, cost| sum.saturating_add(*cost))
+    }
+
+    /// Test seam: [`Self::look_ahead`] for jobs of unknown cost.
+    #[cfg(test)]
+    pub(crate) fn look_ahead_uncosted(&mut self, jobs: Vec<QuickJob>, priority: u32) {
+        self.look_ahead(jobs.into_iter().map(|job| (job, 0)).collect(), priority);
     }
 
     /// Render a slideshow title screen into `slot` (once per screen key, like [`Self::request`]):
@@ -1543,11 +1712,12 @@ impl Renderer {
     /// Prepare a photo in the background (a [`Slot::Prefetch`] job runs once per key; a newer one
     /// replaces it while queued). Memory stays bounded by the engine's source caches.
     pub fn prefetch(&mut self, slot: Slot, mut job: RenderJob, priority: u32) {
-        if self.prefetched.get(&slot) == Some(&job.key) {
+        if self.prefetch_asked(slot, job.key) {
             return;
         }
-        self.prefetched.insert(slot, job.key);
+        self.prefetched.insert(slot, (job.key, job.photo));
         self.note_request(slot, job.key, priority, "prefetch requested", || render_subject(slot, job.photo, Some(&job.origin)));
+        let superseded = self.supersede_ahead(slot);
         self.pending.insert(slot, (job.key, priority));
         job.request_id = lightcraft_preview::next_tick();
         self.requests.insert(
@@ -1555,17 +1725,130 @@ impl Renderer {
             Requested { look: Some((geometry_look(&job.settings), job.request.apply_crop)), id: job.request_id, source: Some(job.origin.clone()) },
         );
         let key = job.key;
-        self.pool.submit(
+        let replaced = self.pool.submit(
             slot,
             key,
             priority,
             Box::new(move || Finished { look: None, result: lightcraft_engine::memory::in_background(|| job.run()), color: None, full_res: false }),
         );
+        self.settle_superseded(superseded, replaced);
     }
 
     /// Prepared-ahead jobs ([`Slot::Prefetch`]) queued or running.
     pub fn prefetches_pending(&self) -> usize {
         self.pending.keys().filter(|s| matches!(s, Slot::Prefetch(_))).count()
+    }
+
+    /// Drop obsolete queued decodes. Let an already running one finish before admitting more; its
+    /// memory counts in [`Self::ahead_orphaned`] until then.
+    pub(crate) fn retain_prefetches(&mut self, keep: &[(Slot, PhotoId)]) -> bool {
+        let mut waiting = false;
+        let (mut obsolete, mut wanted) = (Vec::new(), Vec::new());
+        for (&slot, &(_, photo)) in &self.prefetched {
+            if self.pending.contains_key(&slot) {
+                if keep.contains(&(slot, photo)) { wanted.push(slot) } else { obsolete.push(slot) }
+            }
+        }
+        for slot in wanted {
+            self.reclaim_ahead(slot);
+        }
+        for slot in obsolete {
+            if self.drop_queued(slot) {
+                self.prefetched.remove(&slot);
+                self.ahead_cost.remove(&slot);
+            } else {
+                self.orphan_ahead(slot);
+                waiting = true;
+            }
+        }
+        !waiting
+    }
+
+    pub(crate) fn neighbours_pending(&self) -> bool {
+        !self.ahead_orphans.is_empty()
+            || self.pending.keys().any(|s| matches!(s, Slot::Prefetch(_) | Slot::QuickAhead(_)) || self.ahead_thumbnails.contains_key(s))
+    }
+
+    /// Whether another view (not the look-ahead) has a thumbnail request in flight for `id`. The
+    /// look-ahead leaves it alone: its own request could take that one over, and a later replan
+    /// would then cancel what the view still waits for.
+    pub(crate) fn thumbnail_held_by_view(&self, id: PhotoId) -> bool {
+        self.existing_thumbnails(id).iter().any(Option::is_some)
+    }
+
+    /// Snapshot the thumbnail requests that another view already owns.
+    pub(crate) fn existing_thumbnails(&self, id: PhotoId) -> [Option<u64>; 2] {
+        [Slot::Thumb(id), Slot::ThumbQuick(id)]
+            .map(|slot| self.requests.get(&slot).filter(|r| self.ahead_thumbnails.get(&slot) != Some(&r.id)).map(|r| r.id))
+    }
+
+    /// Own the thumbnail requests just made for `id` that no view had (`existing`). `cost` is the
+    /// working memory estimated for the photo's thumbnail: noted on the first request taken, which
+    /// holds it until its worker is done (see [`Self::ahead_orphaned`]).
+    ///
+    /// A request kept from before (a job asked for with the render to fall back to stays as it was,
+    /// whatever a later ask leaves out) keeps the larger of the memory it holds and `cost`.
+    pub(crate) fn remember_ahead_thumbnails(&mut self, id: PhotoId, existing: [Option<u64>; 2], cost: u64) {
+        // (what a request cancelled before it started held is nobody's)
+        let pending = &self.pending;
+        self.ahead_cost.retain(|slot, _| pending.contains_key(slot));
+        let mut charged = false;
+        for (slot, old) in [Slot::Thumb(id), Slot::ThumbQuick(id)].into_iter().zip(existing) {
+            if let Some(request) = self.requests.get(&slot)
+                && Some(request.id) != old
+            {
+                self.ahead_thumbnails.insert(slot, request.id);
+                if !charged {
+                    let held = self.ahead_cost.entry(slot).or_insert(0);
+                    *held = (*held).max(cost);
+                    charged = true;
+                }
+            }
+        }
+    }
+
+    /// What the look-ahead's thumbnail requests that stay (`wanted`: the photo and what the plan
+    /// charges for its thumbnail) still hold beyond that charge: a job asked for with the render
+    /// to fall back to holds it though a later plan leaves it out.
+    pub(crate) fn ahead_thumbnail_excess(&self, wanted: &[(PhotoId, u64)]) -> u64 {
+        wanted.iter().fold(0, |sum, &(id, charged)| {
+            let held = [Slot::Thumb(id), Slot::ThumbQuick(id)]
+                .into_iter()
+                .filter(|slot| self.pending.contains_key(slot) && self.ahead_thumbnails.contains_key(slot))
+                .map(|slot| self.ahead_cost.get(&slot).copied().unwrap_or(0))
+                .fold(0u64, u64::saturating_add);
+            sum.saturating_add(held.saturating_sub(charged))
+        })
+    }
+
+    /// Everything the look-ahead has an estimate for, running or not, and let go while running: the
+    /// look-ahead plans again when it changes (a job done frees its room).
+    pub(crate) fn ahead_held(&self) -> u64 {
+        self.ahead_cost.values().fold(self.ahead_orphaned(), |sum, cost| sum.saturating_add(*cost))
+    }
+
+    /// Drop the look-ahead's queued thumbnail requests of photos not in `keep`; one already running
+    /// stays ours, and its memory counts in [`Self::ahead_orphaned`] until its worker is done.
+    pub(crate) fn retain_ahead_thumbnails(&mut self, keep: &[PhotoId]) {
+        let owned = std::mem::take(&mut self.ahead_thumbnails);
+        for (slot, request) in owned {
+            let (Slot::Thumb(id) | Slot::ThumbQuick(id)) = slot else { continue };
+            if self.requests.get(&slot).is_none_or(|r| r.id != request) {
+                continue;
+            }
+            if keep.contains(&id) {
+                self.reclaim_ahead(slot);
+                self.ahead_thumbnails.insert(slot, request);
+            } else if !self.drop_queued(slot) {
+                self.orphan_ahead(slot);
+                self.ahead_thumbnails.insert(slot, request);
+            } else {
+                self.ahead_cost.remove(&slot);
+                if slot == Slot::ThumbQuick(id) {
+                    self.forget_quick_note(id);
+                }
+            }
+        }
     }
 
     /// Prepared-ahead slots asked for since the renderer last forgot everything.
@@ -1575,7 +1858,7 @@ impl Renderer {
 
     /// Whether `slot` was last asked for the job of `key` (queued, running or done).
     pub fn prefetch_asked(&self, slot: Slot, key: u64) -> bool {
-        self.prefetched.get(&slot) == Some(&key)
+        self.prefetched.get(&slot).is_some_and(|&(k, _)| k == key)
     }
 
     /// The tile slot of each of `photos` in the second window: the one it had, else the lowest
@@ -1621,6 +1904,17 @@ impl Renderer {
     /// Drop every texture and cached stage (another library was opened: photo ids changed meaning).
     pub fn forget_all(&mut self) {
         self.abandon_pending(|_| true, "the renderer started over (another library, or the previews were cleared)");
+        // Queued jobs go first, so that one a worker takes meanwhile is not taken for queued: what
+        // is then not dropped and has an estimate is running, and goes on holding its memory though
+        // nothing waits for it.
+        let mut dropped: std::collections::HashSet<Slot> = self.pool.reprioritize(|_, _| None).into_iter().collect();
+        dropped.extend(self.queue.drain(..).map(|q| q.slot));
+        let running: Vec<Slot> = self.ahead_cost.keys().copied().filter(|s| !dropped.contains(s)).collect();
+        for slot in running {
+            self.orphan_ahead(slot);
+        }
+        self.ahead_cost.clear();
+        self.fallback_deferred.clear();
         self.requests.clear();
         self.offload_looks.clear();
         self.shown_ids.clear();
@@ -1637,13 +1931,21 @@ impl Renderer {
         self.textures.clear();
         self.curve_histogram = None;
         self.scope_frame = None;
+        self.scope_spaces.clear();
         self.scope_measurements.clear();
-        self.scope_measuring = None;
+        if let Some((key, _)) = &mut self.scope_measuring {
+            *key = None;
+        }
+        self.scope_measure_failed.clear();
+        self.scope_turns.clear();
+        self.lab_measure_failed = None;
         self.curve_input_request = None;
         self.stages.clear();
         self.quick_tried.clear();
         self.failed.clear();
         self.prefetched.clear();
+        self.ahead_thumbnails.clear();
+        self.ahead_fallback.clear();
         self.pending.clear();
         self.queue.clear();
         self.free_natives();
@@ -1861,19 +2163,33 @@ impl Renderer {
     /// photo by its `Arc`, which a profile imported again with other content doesn't change, so the records of photos
     /// whose profile now renders otherwise are dropped and their thumbnails asked for again (under the new content's
     /// keys). A profile imported again unchanged keeps its fingerprint: its photos' records, and their thumbnails,
-    /// stay.
-    fn follow_profiles(&mut self, profiles: &lightcraft_pipeline::imported::ImportedProfiles) {
+    /// stay. The imported camera profiles are followed the same way: one loaded since (its file restored and imported
+    /// again) or loaded from other bytes renders its photos otherwise.
+    fn follow_profiles(
+        &mut self,
+        profiles: &lightcraft_pipeline::imported::ImportedProfiles,
+        cameras: &HashMap<String, lightcraft_engine::media::LoadedCameraProfile>,
+    ) {
+        let cameras_now = || cameras.iter().map(|(id, c)| (id.clone(), c.fingerprint)).collect::<HashMap<_, _>>();
         let Some(seen) = self.profiles_seen.as_ref() else {
             self.profiles_seen = Some(profiles.clone());
+            self.cameras_seen = cameras_now();
             return;
         };
-        if seen == profiles {
+        let seen_cameras = &self.cameras_seen;
+        let same_cameras = seen_cameras.len() == cameras.len() && cameras.iter().all(|(id, c)| seen_cameras.get(id) == Some(&c.fingerprint));
+        if seen == profiles && same_cameras {
             // (the same content: keep the newer snapshot, so the next look compares pointers)
             self.profiles_seen = Some(profiles.clone());
             return;
         }
+        let cameras = (!same_cameras).then(cameras_now);
         let changed = |photo: &lightcraft_catalog::Photo| {
-            let (id, camera) = (photo.develop.profile.id.as_str(), lightcraft_engine::presets::photo_camera(&photo.meta));
+            let id = photo.develop.profile.id.as_str();
+            if lightcraft_engine::cmd::dcp_profiles::is_dcp_id(id) {
+                return cameras.as_ref().is_some_and(|now| seen_cameras.get(id) != now.get(id));
+            }
+            let camera = lightcraft_engine::presets::photo_camera(&photo.meta);
             seen.fingerprint_for(id, camera) != profiles.fingerprint_for(id, camera)
         };
         self.thumb_inputs.retain(|_, (photo, ..)| photo.upgrade().is_none_or(|p| !changed(&p)));
@@ -1895,6 +2211,9 @@ impl Renderer {
             self.forget_quick_note(id);
         }
         self.profiles_seen = Some(profiles.clone());
+        if let Some(now) = cameras {
+            self.cameras_seen = now;
+        }
     }
 
     /// Drop the note that `id`'s stand-in was tried ([`Self::request_quick`] asks once for each job),
@@ -2073,7 +2392,7 @@ impl Renderer {
         }
         self.preview_generation = Some((Arc::downgrade(cache), generation));
         self.follow_catalog(&session.catalog, &session.media.availability);
-        self.follow_profiles(&session.media.imported_profiles);
+        self.follow_profiles(&session.media.imported_profiles, &session.media.camera_profiles);
         self.frame += 1;
         self.trim_stages();
         // before the results are collected: one that comes later wakes the window
@@ -2180,10 +2499,6 @@ impl Renderer {
         self.scope_measurements.iter().find(|m| m.request.plot == Some(scope))
     }
 
-    fn scope_request(&self) -> Option<ScopeRequest> {
-        (self.measure_scope.is_some() || self.measure_lab).then_some(ScopeRequest { plot: self.measure_scope, lab: self.measure_lab })
-    }
-
     pub(crate) fn lab_measurement(&self) -> Option<&ScopeMeasurement> {
         // Entries are kept per plot, so several can hold Lab data, of different edits. The newest
         // frame's comes first, whichever plot it was measured with (as `advance_scope_measurement`
@@ -2220,9 +2535,9 @@ impl Renderer {
         })
     }
 
-    /// Whether measuring the newest scope frame for the scope in front failed.
-    pub fn scope_measure_failed(&self) -> bool {
-        self.scope_frame.as_ref().zip(self.measure_scope).is_some_and(|(f, scope)| self.scope_measure_failed == Some((self.scope_key(f), scope)))
+    /// Whether measuring the newest scope frame for `scope` failed.
+    pub fn scope_measure_failed(&self, scope: crate::state::Scope) -> bool {
+        self.scope_frame.as_ref().is_some_and(|f| self.scope_measure_failed.contains(&(scope, self.scope_key(f))))
     }
 
     /// Whether measuring the Lab histogram of the newest scope frame failed.
@@ -2232,8 +2547,14 @@ impl Renderer {
 
     /// Keep what a measurement of the frame `key` made, and note what of it failed.
     fn keep_scope_outcome(&mut self, key: u64, outcome: ScopeOutcome) -> bool {
+        let tried = outcome.plot_failed.as_ref().map(|f| f.0).or_else(|| outcome.measurement.as_ref().and_then(|m| m.request.plot));
+        if let Some(scope) = tried {
+            self.scope_turns.retain(|s| *s != scope);
+            self.scope_turns.push(scope);
+        }
         if let Some((scope, e)) = outcome.plot_failed {
-            self.scope_measure_failed = Some((key, scope));
+            self.scope_measure_failed.retain(|f| f.0 != scope);
+            self.scope_measure_failed.push((scope, key));
             log::warn!("scopes: {e}");
         }
         if let Some(e) = outcome.lab_failed {
@@ -2246,8 +2567,9 @@ impl Renderer {
     }
 
     /// Take a finished scope measurement, and start measuring the newest scope frame when
-    /// a scope is in front, the frame has no measurement for it yet and nothing else is being measured: one worker at a time, which skips the frames
-    /// that came while it worked. Whether a measurement arrived.
+    /// a drawn scope has no measurement of it yet and nothing else is being measured: one worker at a time, one plot
+    /// a run (the scope that has waited longest), which skips the frames that came while it worked. Whether a
+    /// measurement arrived.
     fn advance_scope_measurement(&mut self, ctx: &egui::Context) -> bool {
         let mut arrived = false;
         if let Some((measuring, done)) = &self.scope_measuring {
@@ -2257,19 +2579,30 @@ impl Renderer {
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => self.scope_measuring = None,
                 Ok(outcome) => {
                     self.scope_measuring = None;
-                    arrived = self.keep_scope_outcome(measuring, outcome);
+                    if let Some(key) = measuring {
+                        arrived = self.keep_scope_outcome(key, outcome);
+                    }
                 }
             }
         }
-        let Some(wanted) = self.scope_request() else { return arrived };
+        if self.measure_scopes.is_empty() && !self.measure_lab {
+            return arrived;
+        }
         let Some(frame) = self.scope_frame.as_ref() else { return arrived };
         // (what this frame still lacks, leaving out what failed on it: an older frame's plot is shown meanwhile)
         let key = self.scope_key(frame);
         let current = |m: &ScopeMeasurement| m.photo == frame.photo && m.key == key;
-        let plot = wanted.plot.filter(|&scope| {
-            self.scope_measure_failed != Some((key, scope)) && !self.scope_measurements.iter().any(|m| current(m) && m.request.plot == Some(scope))
-        });
-        let lab = wanted.lab && self.lab_measure_failed != Some(key) && !self.scope_measurements.iter().any(|m| current(m) && m.lab.is_some());
+        let plot = self
+            .measure_scopes
+            .iter()
+            .copied()
+            .filter(|&scope| {
+                !self.scope_measure_failed.contains(&(scope, key))
+                    && !self.scope_measurements.iter().any(|m| current(m) && m.request.plot == Some(scope))
+            })
+            // (never tried first, then the one tried longest ago)
+            .min_by_key(|scope| self.scope_turns.iter().position(|s| s == scope).map_or(0, |at| at + 1));
+        let lab = self.measure_lab && self.lab_measure_failed != Some(key) && !self.scope_measurements.iter().any(|m| current(m) && m.lab.is_some());
         if plot.is_none() && !lab {
             return arrived;
         }
@@ -2288,14 +2621,14 @@ impl Renderer {
             });
             match spawned {
                 Ok(_) => {
-                    self.scope_measuring = Some((key, rx));
+                    self.scope_measuring = Some((Some(key), rx));
                     return arrived;
                 }
                 Err(e) => log::warn!("scopes: can't start a thread ({e}); measuring here"),
             }
         }
-        #[cfg(target_arch = "wasm32")]
-        let _ = ctx;
+        // no worker will wake the UI: ask for the frame that shows this and measures the next scope
+        ctx.request_repaint();
         let outcome = measure();
         self.keep_scope_outcome(key, outcome);
         true
@@ -2454,6 +2787,8 @@ impl Renderer {
         let mut changed = false;
         for (mut slot, mut r, mut color, completed_look, full_res, ms) in finished {
             self.completed += 1;
+            // the worker is done with a stand-in nobody owned any more: its memory is free again
+            self.ahead_orphans.remove(&r.request_id);
             // made for another display profile than the one in use: obsolete
             if r.display.is_some_and(|id| Some(id) != self.display_id()) {
                 self.decided(|| {
@@ -2481,11 +2816,14 @@ impl Renderer {
                 (None, completed_look) // retain the geometry of these pixels, never borrow the newer request’s identity
             } else {
                 let request = self.requests.remove(&slot);
+                self.ahead_cost.remove(&slot);
                 let look = request.as_ref().and_then(|request| request.look);
                 let source = request.and_then(|request| request.source);
                 session.accept(&r);
                 (source, look)
             };
+            // (a look-ahead thumbnail asked for without the render to fall back to)
+            let deferred = self.take_deferred_fallback(slot, r.request_id);
             if slot.is_view() {
                 self.shown_ids.insert(slot, r.request_id);
             }
@@ -2537,6 +2875,10 @@ impl Renderer {
                     if let Slot::Thumb(id) = slot {
                         self.forget_quick_note(id);
                     }
+                    continue;
+                }
+                Err(_) if deferred => {
+                    self.leave_unreadable_preview(slot, r.photo, source.as_ref());
                     continue;
                 }
                 Err(e) => {
@@ -2730,6 +3072,7 @@ impl Renderer {
     /// for (so asking again makes it again).
     pub fn forget(&mut self, slot: Slot) {
         self.drop_queued(slot);
+        self.orphan_ahead(slot);
         self.pending.remove(&slot);
         self.requests.remove(&slot);
         self.quick_tried.remove(&slot);
@@ -2857,6 +3200,10 @@ impl Renderer {
     /// Note that something shows `id`'s thumbnail (every caller of `grid::request_thumb`).
     pub fn thumb_asked(&mut self, id: PhotoId) {
         self.thumbs_asked.insert(id);
+        // (a view's ask takes the request over: it is no longer the look-ahead's to keep or cancel. What the
+        // job holds stays noted: a request that replaces it counts it as let go while it runs)
+        self.ahead_thumbnails.remove(&Slot::Thumb(id));
+        self.ahead_thumbnails.remove(&Slot::ThumbQuick(id));
     }
 
     /// A frame was drawn: what was asked for in it is the frame before's now. The host's UI pass
@@ -3146,22 +3493,86 @@ fn lab_and_plot_results_follow_the_frame_and_fail_on_their_own() {
     r.scope_frame = frame(2);
     assert_eq!(shown(&r), Some(2), "a newer edit measured under another plot");
     r.keep_scope_outcome(2, measure(2, Some(Scope::Waveform), false));
-    r.measure_scope = Some(Scope::Waveform);
+    r.measure_scopes = vec![Scope::Waveform];
     assert_eq!(shown(&r), Some(2), "the plot in front has no Lab data, another has this frame's");
 
     r.measure_lab = true;
     r.scope_frame = frame(3);
     let lab = lightcraft_raster::scope::LabHistogram::of(&image, &Srgb.scope_space());
     r.keep_scope_outcome(3, ScopeOutcome::of_parts(photo, 3, Srgb, None, Some((Scope::Waveform, Err("plot".into()))), Some(Ok(lab))));
-    assert!(r.scope_measure_failed() && !r.lab_measure_failed());
+    assert!(r.scope_measure_failed(Scope::Waveform) && !r.lab_measure_failed());
     assert_eq!(shown(&r), Some(3));
     assert_eq!(r.scope_measurement(Scope::Waveform).map(|m| m.key), Some(2), "the scope keeps its last plot");
 
     r.scope_frame = frame(4);
     let plot = ScopePlot::of(Scope::Waveform, Srgb, None, &image);
     r.keep_scope_outcome(4, ScopeOutcome::of_parts(photo, 4, Srgb, None, Some((Scope::Waveform, Ok(plot))), Some(Err("lab".into()))));
-    assert!(r.lab_measure_failed() && !r.scope_measure_failed());
+    assert!(r.lab_measure_failed() && !r.scope_measure_failed(Scope::Waveform));
     assert_eq!(r.scope_measurement(Scope::Waveform).map(|m| m.key), Some(4));
+}
+
+#[test]
+fn forgetting_scopes_waits_for_the_worker_and_discards_its_outcome() {
+    use crate::state::Scope::Waveform;
+    use lightcraft_engine::pipeline::OutputSpace::Srgb;
+
+    let (photo, key) = (PhotoId(1), 1);
+    let image = Arc::new(lightcraft_raster::Rgba8 { width: 1, height: 1, data: vec![[255; 4]] });
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut r = Renderer { scope_measuring: Some((Some(key), rx)), ..Default::default() };
+    let ctx = egui::Context::default();
+
+    r.forget_all();
+    // A different library can reuse the same photo id and frame key.
+    r.scope_frame = Some(ScopeFrame { photo, key, space: Srgb, image: image.clone() });
+    r.measure_scopes = vec![Waveform];
+    assert!(!r.advance_scope_measurement(&ctx));
+    let stale = ScopeOutcome::measure(photo, key, ScopeRequest { plot: Some(Waveform), lab: false }, Srgb, None, &image);
+    assert!(tx.send(stale).is_ok(), "the original receiver is still held");
+    r.measure_scopes.clear();
+    assert!(!r.advance_scope_measurement(&ctx));
+    assert!(!r.measuring_scopes());
+    assert!(r.scope_measurement(Waveform).is_none());
+}
+
+#[test]
+fn drawn_scopes_take_turns_and_a_failure_blocks_only_its_own() {
+    use crate::state::Scope::{Vectorscope, Waveform};
+    use lightcraft_engine::pipeline::OutputSpace::Srgb;
+    let (photo, image) = (PhotoId(1), lightcraft_raster::Rgba8 { width: 1, height: 1, data: vec![[255; 4]] });
+    let frame = |key| Some(ScopeFrame { photo, key, space: Srgb, image: Arc::new(image.clone()) });
+    let ctx = egui::Context::default();
+    // Waits for the worker under way; what it starts next is left running.
+    let arrive = |r: &mut Renderer| {
+        for _ in 0..10_000 {
+            if r.advance_scope_measurement(&ctx) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        panic!("no measurement arrived");
+    };
+    let mut r = Renderer { measure_scopes: vec![Vectorscope, Waveform], scope_frame: frame(1), ..Default::default() };
+    r.advance_scope_measurement(&ctx);
+    // a newer frame comes while each run works, as during a slider drag
+    let mut order = Vec::new();
+    for key in 2..6 {
+        r.scope_frame = frame(key);
+        arrive(&mut r);
+        order.push(r.scope_measurements.last().and_then(|m| m.request.plot));
+    }
+    assert!(order.windows(2).all(|w| w[0] != w[1]), "neither is starved: {order:?}");
+
+    let mut r = Renderer { measure_scopes: vec![Vectorscope, Waveform], scope_frame: frame(1), ..Default::default() };
+    r.keep_scope_outcome(1, ScopeOutcome::of_parts(photo, 1, Srgb, None, Some((Vectorscope, Err("plot".into()))), None));
+    r.advance_scope_measurement(&ctx);
+    arrive(&mut r);
+    assert!(r.scope_measure_failed(Vectorscope) && !r.scope_measure_failed(Waveform));
+    assert_eq!(r.scope_measurement(Waveform).map(|m| m.key), Some(1), "the other is still measured");
+    r.keep_scope_outcome(1, ScopeOutcome::of_parts(photo, 1, Srgb, None, Some((Waveform, Err("plot".into()))), None));
+    assert!(r.scope_measure_failed(Vectorscope), "one failure does not forget the other");
+    r.advance_scope_measurement(&ctx);
+    assert!(!r.measuring_scopes(), "neither failing scope is tried again on that frame");
 }
 
 #[cfg(test)]

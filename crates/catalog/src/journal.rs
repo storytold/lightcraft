@@ -23,7 +23,9 @@
 //! - records already covered by the snapshot (crash between writing the snapshot and resetting
 //!   the log) are skipped;
 //! - a bad record **followed by good ones** is real damage: replay stops there, the log is kept
-//!   as `catalog.log.damaged-<seq>`, and a fresh snapshot is written so the library stays usable.
+//!   as `catalog.log.damaged-<seq>` (`catalog.log.damaged-<seq>-2`, `-3`, … when another log's
+//!   copy is already there: one is never replaced), and a fresh snapshot is written so the library
+//!   stays usable.
 //!
 //! Segmentation grids are shared within a snapshot (issue #2154): each distinct grid is written
 //! once into `Catalog.grids` and the masks of the photo's develop settings, versions, history
@@ -66,7 +68,8 @@
 //! except that a snapshot must upgrade it before appending what its readers cannot replay:
 //! source facts before v18, measured lens shading before v20, missing-metadata smart album
 //! filters before v21, film fields (film notes, film rules and film search tokens) before v25,
-//! DNG origins before v27 and Fujifilm recipes before v28.)
+//! DNG origins before v27, Fujifilm recipes before v28, JPEG-only filters before v29 and enabled
+//! infrared settings before v30.)
 //!
 //! | Version | Written by | Adds |
 //! |---|---|---|
@@ -99,6 +102,8 @@
 //! | 26 | Custom Order of an album's photos | `Op::SetAlbumPhotoOrder`, `Album.photo_order` |
 //! | 27 | raw duplicate detection after conversion | `Photo.dng_origin`, `Op::SetDngOrigin` |
 //! | 28 | Fujifilm film recipe kept on the photo | `Meta.fuji_recipe`, `Meta.fuji_recipe_known`, `Meta.fuji_recipe_recheck` |
+//! | 29 | JPEG-only smart albums and filter presets | `Filter.jpeg_only` |
+//! | 30 | an infrared camera look for an individual raw (#5533) | `DevelopSettings.infrared` |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -118,11 +123,16 @@
 //!   restored from an older backup can reach the same format and change as a set kept before):
 //!   other bytes make both names end `-2` (then `-3`, … up to 100 sets, then the upgrade is
 //!   refused), the same bytes are the copy already. Put back under
-//!   their own names, they are the library as the older build left it (what a later snapshot
+//!   their own names, they are the catalog as the older build left it. The copies do not include
+//!   preferences such as filter presets (see `docs/catalog-persistence.md`). What a later snapshot
 //!   keeps is the library as it was at open: a torn tail already cut, and what a session of this
-//!   build appended while it stayed in its old format, which an older build may refuse). They stay unless the
-//!   library on disk is known to be in its old format still: an upgrade at open that did not
-//!   happen leaves none of the copies it wrote (one that was there before stays), and one that was written keeps its copy whatever fails after it.
+//!   build appended while it stayed in its old format, which an older build may refuse.
+//!   If an ordinary upgrade at open fails and the library is still in its old format on disk,
+//!   LightCraft removes only the copies that attempt wrote. Once the upgrade is written, the
+//!   copies stay even if a later step fails.
+//!   During repair, if there is a kept snapshot, the two copy names are recorded in
+//!   `<kept snapshot>.with-<damaged log>.txt` before replacing the active snapshot. Both copies
+//!   stay even if the upgrade fails.
 //!   Nothing removes them afterwards: they are the user's to delete. (Not where the store says
 //!   there is no going back, [`Store::keeps_replaced_formats`].) A library left in its old format
 //!   at open (its files couldn't be kept, or the upgrade couldn't be written) is upgraded by a
@@ -133,6 +143,8 @@
 //!   builds refuse (while the library is below the format that records denoiser choices), and an
 //!   album with a Custom Order (`Op::AddAlbum`, alone or in a batch) uses a tag that every build
 //!   before format 26 refuses. Otherwise they would accept the op and silently drop the new field.
+//!   If an older snapshot or a replayed log record already carries enabled infrared settings,
+//!   the upgrade must succeed before the library opens.
 //! - **A newer format is refused, untouched**: a snapshot whose `version` is above [`VERSION`],
 //!   or a log record whose CRC matches (so it is exactly what was written) but whose op doesn't
 //!   parse, fails [`Journal::open`] with [`CatalogError::Newer`] before any file is modified — it
@@ -158,8 +170,7 @@ const SOURCE_FACTS_FORMAT_VERSION: u32 = 18;
 /// The format that records and replays measured lens shading (`VignettePolynomial::Attenuation`); an older reader
 /// refuses the whole library on one.
 const ATTENUATION_FORMAT_VERSION: u32 = 20;
-/// The format that records and replays smart album filters on missing metadata (`Filter.missing`); an older reader
-/// silently drops the constraint.
+/// The first format that preserves missing metadata filters, including nested rules.
 const MISSING_FORMAT_VERSION: u32 = 21;
 /// The format that marks History's Import step (`HistoryStep.start`).
 const START_STEP_FORMAT_VERSION: u32 = 22;
@@ -172,9 +183,13 @@ const ALBUM_ORDER_FORMAT_VERSION: u32 = 26;
 const DNG_ORIGIN_FORMAT_VERSION: u32 = 27;
 /// The format that journals Fujifilm recipes and records when a photo has been checked for one.
 const FUJI_RECIPE_FORMAT_VERSION: u32 = 28;
+/// The first format that preserves the JPEG-only filter.
+const JPEG_FILTER_FORMAT_VERSION: u32 = 29;
+/// The format that preserves each photo's infrared camera look.
+const INFRARED_FORMAT_VERSION: u32 = 30;
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 28;
+pub const VERSION: u32 = 30;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 ///
@@ -234,12 +249,14 @@ impl SnapshotPolicy {
 
 /// How much an upgrade to this build's format is needed (see [`Journal::upgrade`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Upgrade {
+enum Upgrade<'a> {
     /// The library may go on as it is if it can't be upgraded now.
     May,
+    /// The old format does not protect infrared settings already on disk.
+    Required,
     /// The library can't be used as it is: its damaged log would be appended to after the damage,
     /// so the snapshot must also have replaced that log.
-    Repair,
+    Repair { damaged_log: &'a str },
 }
 
 /// The files kept for one upgrade (see [`Journal::keep_replaced`]).
@@ -453,16 +470,24 @@ fn has_attenuation(lens: &lightcraft_develop::EmbeddedLens) -> bool {
     lens.vignette.is_some_and(|v| matches!(v.k, lightcraft_develop::VignettePolynomial::Attenuation { .. }))
 }
 
-fn has_denoiser_pin(op: &Op) -> bool {
+fn any_settings(op: &Op, matches: fn(&lightcraft_develop::DevelopSettings) -> bool) -> bool {
     match op {
-        Op::AddPhoto { photo } => photo.settings_holders().any(|s| s.enhance.denoise_model.is_some()),
-        Op::SetDevelop { settings, .. } => settings.enhance.denoise_model.is_some(),
-        Op::SetVersions { versions, .. } => versions.iter().any(|v| v.settings.enhance.denoise_model.is_some()),
-        Op::SetHistory { history, .. } => history.iter().any(|h| h.settings.enhance.denoise_model.is_some()),
-        Op::PushHistory { step, .. } => step.settings.enhance.denoise_model.is_some(),
-        Op::Batch { ops } => ops.iter().any(has_denoiser_pin),
+        Op::AddPhoto { photo } => photo.settings_holders().any(|s| matches(s)),
+        Op::SetDevelop { settings, .. } => matches(settings),
+        Op::SetVersions { versions, .. } => versions.iter().any(|v| matches(&v.settings)),
+        Op::SetHistory { history, .. } => history.iter().any(|h| matches(&h.settings)),
+        Op::PushHistory { step, .. } => matches(&step.settings),
+        Op::Batch { ops } => ops.iter().any(|op| any_settings(op, matches)),
         _ => false,
     }
+}
+
+fn has_denoiser_pin(op: &Op) -> bool {
+    any_settings(op, |s| s.enhance.denoise_model.is_some())
+}
+
+fn has_infrared(op: &Op) -> bool {
+    any_settings(op, |s| s.infrared)
 }
 
 /// An album with a Custom Order: an older build would keep the album and drop its order.
@@ -658,6 +683,62 @@ fn write_snapshot_owned(store: &mut dyn Store, seq: u64, mut snapshot: Catalog) 
 /// The highest `seq` a snapshot may hold; beyond it the counter is treated as corrupt, far from overflow.
 const MAX_SEQ: u64 = u64::MAX / 2;
 
+/// How many damaged logs for one change number can stand side by side before a further one is
+/// refused (a copy is never replaced to make room).
+const MAX_DAMAGED_COPIES: u32 = 100;
+
+/// Keep the damaged `log` of a library that replayed up to change `seq` as
+/// `catalog.log.damaged-<seq>`, and return that name. A library restored from an older backup can
+/// reach the same change number again with another damaged log: a file already there is never
+/// replaced, the copy goes to `catalog.log.damaged-<seq>-2` (then `-3`, …, up to
+/// [`MAX_DAMAGED_COPIES`] names, then an error). An identical regular file is reused when
+/// retrying an open whose snapshot failed. Links also take up names, including dangling links.
+///
+/// A name is claimed with [`Store::write_new_with`], which fails when the name is taken, so a copy
+/// that appears between the read and the write (a second open of the same folder) is never
+/// replaced either. The entry is checked again for an identical copy ([`Store::matches_file`]).
+/// A new or reused copy is synced before the original log can be replaced.
+fn keep_damaged_log(store: &mut dyn Store, seq: u64, log: &[u8]) -> std::io::Result<String> {
+    for copy in 1..=MAX_DAMAGED_COPIES {
+        let name = damaged_log_name(seq, copy);
+        if keep_recovery_file(store, &name, log)? {
+            return Ok(name);
+        }
+    }
+    Err(std::io::Error::other(format!(
+        "{MAX_DAMAGED_COPIES} damaged logs of change {seq} are already kept in the library folder ({} to {}), so this one can't be; \
+         nothing was changed. Move those files out of the library folder (keep them if you may want to recover from them) and open the library again",
+        damaged_log_name(seq, 1),
+        damaged_log_name(seq, MAX_DAMAGED_COPIES),
+    )))
+}
+
+/// The name of the `copy`th kept damaged log of change `seq` (from 1).
+fn damaged_log_name(seq: u64, copy: u32) -> String {
+    if copy == 1 { format!("{LOG}.damaged-{seq}") } else { format!("{LOG}.damaged-{seq}-{copy}") }
+}
+
+/// Keep and sync a recovery file. Return false if another file occupies the name.
+fn keep_recovery_file(store: &mut dyn Store, name: &str, bytes: &[u8]) -> std::io::Result<bool> {
+    let matches =
+        |store: &mut dyn Store| store.matches_file(name, bytes).map_err(|e| std::io::Error::new(e.kind(), format!("can't read {name}: {e}")));
+    match matches(store)? {
+        Some(true) => {}
+        Some(false) => return Ok(false),
+        None => match store.write_new_with(name, &mut |w| w.write_all(bytes)) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if matches(store)? != Some(true) {
+                    return Ok(false);
+                }
+            }
+            Err(e) => return Err(e),
+        },
+    }
+    store.sync()?;
+    Ok(true)
+}
+
 /// Just the identification of `catalog.snap` (read before the catalog itself).
 #[derive(serde::Deserialize)]
 struct SnapHeader {
@@ -814,9 +895,10 @@ fn names_film_field(filter: &crate::Filter) -> bool {
 impl Journal {
     /// Open (or create) the catalog in `store`: load the snapshot, replay the log, repair a torn
     /// tail. Fails if the snapshot is unreadable or a newer LightCraft's (then nothing is
-    /// modified), or if the library is in an older format and its damaged log can't be replaced,
-    /// its snapshot can't be kept, or it can't be told whether its upgrade was written (see the
-    /// module docs → *Format versions*).
+    /// modified), if a damaged log can't be kept (every name for its copy is taken, or the copy
+    /// can't be written: the log stays as it is), or if the library is in an older format and its
+    /// damaged log can't be replaced, its snapshot can't be kept, or it can't be told whether its
+    /// upgrade was written (see the module docs → *Format versions*).
     /// When unassigned denoise edits in an old library need their previous global model,
     /// use [`Self::open_with_legacy_denoise`] to supply it.
     pub fn open(store: Box<dyn Store>) -> Result<(Journal, Catalog, LoadReport)> {
@@ -879,6 +961,8 @@ impl Journal {
             snapshot_due: !report.repaired.is_empty(),
         };
         let log = log.unwrap_or_default();
+        let predates_infrared = snapshot_version.unwrap_or(0) < INFRARED_FORMAT_VERSION;
+        let mut unprotected_infrared = predates_infrared && catalog.photos().any(|photo| photo.settings_holders().any(|s| s.infrared));
 
         // Scan records; `good_end` is the byte offset just past the last good record.
         let mut pos = 0usize;
@@ -920,6 +1004,7 @@ impl Journal {
                     report.stale += 1;
                 }
                 Some((seq, op)) if j.seq.checked_add(1) == Some(seq) => {
+                    unprotected_infrared = unprotected_infrared || (predates_infrared && has_infrared(&op));
                     // (a batch that was only partly taken back when it was applied is logged as it was: replaying it is
                     // not damage, see `Catalog::replay_op`)
                     if catalog.replay_op(op).is_err() {
@@ -961,18 +1046,17 @@ impl Journal {
             catalog.pin_legacy_denoise(resolve)?;
         }
         if let Some(at) = damaged_at {
-            let name = format!("{LOG}.damaged-{}", j.seq);
-            j.store.write_atomic(&name, &log).map_err(io)?;
+            let name = keep_damaged_log(&mut *j.store, j.seq, &log).map_err(io)?;
             log::warn!("catalog log damaged at byte {at}; kept as {name}; state recovered up to op {}", j.seq);
-            report.damaged = Some(name);
             match older {
                 // (its log goes either way: the snapshot it was is kept like any other upgrade's)
                 Some(from) => {
-                    report.kept = j.upgrade(&catalog, from, snap.as_deref(), &[], Upgrade::Repair)?.unwrap_or_default();
+                    report.kept = j.upgrade(&catalog, from, snap.as_deref(), &[], Upgrade::Repair { damaged_log: &name })?.unwrap_or_default();
                     report.upgraded_from = Some(from);
                 }
                 None => j.snapshot(&catalog)?,
             }
+            report.damaged = Some(name);
         } else {
             if good_end < log.len() {
                 report.torn_bytes = (log.len() - good_end) as u64;
@@ -999,12 +1083,12 @@ impl Journal {
             }
         } else if let (Some(from), None) = (older, &report.damaged) {
             // The library may go on as it is when it can't be upgraded now (the next open tries
-            // again). Only ops requiring a newer snapshot (see `Journal::needs_snapshot_for`)
-            // must wait for an upgrade: refusing every append would
-            // leave a library whose files can't be copied (little room left) unable to save anything.
+            // again), unless it already contains infrared settings an older build would drop.
+            // New changes that an older reader cannot replay wait for an upgrade (see `needs_snapshot_for`).
             // What is appended is this build's ops; the files kept when a later snapshot upgrades it are
             // the library as it is here (`behind_at`), which an older build reads.
-            if let Some(kept) = j.upgrade(&catalog, from, snap.as_deref(), &log, Upgrade::May)? {
+            let how = if unprotected_infrared { Upgrade::Required } else { Upgrade::May };
+            if let Some(kept) = j.upgrade(&catalog, from, snap.as_deref(), &log, how)? {
                 report.upgraded_from = Some(from);
                 report.kept = kept;
             } else {
@@ -1023,8 +1107,9 @@ impl Journal {
     ///
     /// The kept files stay unless the library on disk is known to be in its old format still:
     /// also when the snapshot was committed and something after it failed (emptying the log),
-    /// and when what is on disk can't be read to say.
-    fn upgrade(&mut self, catalog: &Catalog, from: u32, snap: Option<&[u8]>, log: &[u8], how: Upgrade) -> Result<Option<Vec<String>>> {
+    /// and when what is on disk can't be read to say. A repair also retains the files named
+    /// by its pairing record if the old format is still on disk.
+    fn upgrade(&mut self, catalog: &Catalog, from: u32, snap: Option<&[u8]>, log: &[u8], how: Upgrade<'_>) -> Result<Option<Vec<String>>> {
         let refused = |what: &str, e: String| CatalogError::Io(format!("the library is in an older format (v{from}) and {what}: {e}"));
         let kept = match self.keep_replaced(from, snap, log) {
             Ok(kept) => kept,
@@ -1035,20 +1120,50 @@ impl Journal {
             }
             Err(e) => return Err(refused("its files can't be kept before it is upgraded", e.to_string())),
         };
+        if let (Upgrade::Repair { damaged_log }, Some(snapshot)) = (how, kept.names.first()) {
+            let name = format!("{snapshot}.with-{damaged_log}.txt");
+            let pair = format!("{snapshot}\n{damaged_log}\n");
+            // Keep both copies even if publication reports a failure: the record may have landed.
+            let failure = |reason: &str| refused("its recovery pairing can't be kept before it is upgraded", format!("{name}: {reason}"));
+            if !keep_recovery_file(&mut *self.store, &name, pair.as_bytes()).map_err(|e| failure(&e.to_string()))? {
+                return Err(failure("the existing pairing record differs"));
+            }
+        }
         if let Err(e) = self.snapshot(catalog) {
+            let recovery_files = |damaged_log: &str| match kept.names.first() {
+                Some(snapshot) => format!("The kept snapshot \"{snapshot}\" and damaged log \"{damaged_log}\" belong together."),
+                None => format!("The damaged log was kept as \"{damaged_log}\"."),
+            };
             match self.on_disk_version() {
                 // Committed all the same (the log could not be emptied): the library is upgraded,
                 // and its way back stays. Its log's records are in the snapshot and are passed
                 // over when it is read. Not so a damaged log, which would be appended to after
                 // its damage: the next open has to deal with it first.
-                Some(Some(VERSION)) if how != Upgrade::Repair => log::warn!("catalog: upgraded to format v{VERSION}, but: {e}"),
-                Some(Some(VERSION)) => return Err(refused("was upgraded, but its damaged log is still in place", e.to_string())),
+                Some(Some(VERSION)) => {
+                    if let Upgrade::Repair { damaged_log } = how {
+                        return Err(CatalogError::Io(format!(
+                            "the library was upgraded from format v{from}, but its damaged log is still in place: {e}. {}",
+                            recovery_files(damaged_log)
+                        )));
+                    }
+                    log::warn!("catalog: upgraded to format v{VERSION}, but: {e}");
+                }
                 // what is on disk can't be read to say: the way back stays
-                None => return Err(refused("it can't be told whether its upgrade was written", e.to_string())),
-                // Nothing lost: the old files are intact and still load. No copy of them from this
-                // attempt stays: there is nothing to go back from.
+                None => {
+                    return Err(if let Upgrade::Repair { damaged_log } = how {
+                        CatalogError::Io(format!(
+                            "LightCraft could not verify whether the upgrade from format v{from} was written: {e}. {}",
+                            recovery_files(damaged_log)
+                        ))
+                    } else {
+                        refused("it can't be told whether its upgrade was written", e.to_string())
+                    });
+                }
+                // The old files are intact. Keep the copies named in a repair's pairing record.
                 Some(_) => {
-                    self.forget_kept(&kept.created);
+                    if !matches!(how, Upgrade::Repair { .. }) {
+                        self.forget_kept(&kept.created);
+                    }
                     if how != Upgrade::May {
                         return Err(refused("can't be upgraded", e.to_string()));
                     }
@@ -1196,11 +1311,13 @@ impl Journal {
         std::mem::take(&mut self.kept_written)
     }
 
-    /// A preset can outlive a session in the same way as an album. Older
-    /// readers of the library would silently ignore a missing-field filter or a film filter.
+    /// Presets and smart albums must wait for a snapshot if an older
+    /// reader would silently drop a condition on the saved filter.
     pub fn needs_snapshot_for_filter(&self, filter: &crate::Filter) -> bool {
         self.behind.is_some_and(|version| {
-            (version < MISSING_FORMAT_VERSION && filter.tests_missing_metadata()) || (version < FILM_FORMAT_VERSION && names_film_field(filter))
+            (version < MISSING_FORMAT_VERSION && filter.tests_missing_metadata())
+                || (version < FILM_FORMAT_VERSION && names_film_field(filter))
+                || (version < JPEG_FILTER_FORMAT_VERSION && filter.jpeg_only)
         })
     }
 
@@ -1249,16 +1366,17 @@ impl Journal {
     /// Whether `ops` hold what a reader of the library's older format cannot replay, so a snapshot
     /// must upgrade it first: source facts before v18, measured lens shading before v20, smart album
     /// filters on missing metadata before v21, film notes and film rules before v25, DNG origins before v27,
-    /// and Fujifilm recipes before v28. Always false when the library is in this build's format. Other format
-    /// changes need not block writes when an upgrade is deferred.
+    /// Fujifilm recipes before v28, and enabled infrared settings before v30. Check each change against its own
+    /// minimum version. Always false when the library is in this build's format. Other format changes need not
+    /// block writes when an upgrade is deferred.
     pub fn needs_snapshot_for(&self, ops: &[Op]) -> bool {
         let Some(behind) = self.behind else { return false };
         let facts = behind < SOURCE_FACTS_FORMAT_VERSION;
         let shading = behind < ATTENUATION_FORMAT_VERSION;
         let origin = self.needs_snapshot_for_dng_origin();
-
         let film = behind < FILM_FORMAT_VERSION;
         let recipe = behind < FUJI_RECIPE_FORMAT_VERSION;
+        let infrared = behind < INFRARED_FORMAT_VERSION;
         let mut pending: Vec<_> = ops.iter().collect();
         while let Some(op) = pending.pop() {
             match op {
@@ -1270,13 +1388,12 @@ impl Journal {
                 Op::AddPhoto { photo } if shading && photo.embedded_lens.as_deref().is_some_and(has_attenuation) => return true,
                 Op::AddPhoto { photo } if recipe && has_fuji_recipe_metadata(&photo.meta) => return true,
                 Op::SetMeta { meta, .. } if (film && has_film_notes(meta)) || (recipe && has_fuji_recipe_metadata(meta)) => return true,
-                Op::SetAlbumRules { rules, .. } if (film && names_film_field(rules)) || self.needs_snapshot_for_filter(rules) => return true,
-                Op::AddAlbum { album }
-                    if album.smart.as_deref().is_some_and(|f| (film && names_film_field(f)) || self.needs_snapshot_for_filter(f)) =>
-                {
+                Op::SetAlbumRules { rules, .. } if self.needs_snapshot_for_filter(rules) => return true,
+                Op::AddAlbum { album } if album.smart.as_deref().is_some_and(|f| self.needs_snapshot_for_filter(f)) => {
                     return true;
                 }
                 Op::Batch { ops } => pending.extend(ops),
+                _ if infrared && has_infrared(op) => return true,
                 _ => {}
             }
         }
@@ -1290,7 +1407,7 @@ impl Journal {
         }
         if self.needs_snapshot_for(ops) {
             return Err(CatalogError::Io(format!(
-                "save a format v{VERSION} snapshot before journaling source facts, lens shading, missing-metadata filters, film fields, DNG origins or Fujifilm recipes"
+                "save a format v{VERSION} snapshot before journaling source facts, lens shading, newer filter conditions, film fields, DNG origins, Fujifilm recipes or infrared settings"
             )));
         }
         let t0 = web_time::Instant::now();
@@ -1655,5 +1772,89 @@ mod tests_resync {
         let fragment = line.len();
         line.extend_from_slice(record.as_bytes());
         assert_eq!(resync(&line, 4, &mut MAX_OPEN_SCAN.clone()).map(|(at, (seq, _))| (at, seq)), Some((fragment, 5)));
+    }
+}
+
+#[cfg(test)]
+mod tests_format_table {
+    use super::*;
+
+    /// The `*_FORMAT_VERSION` constants declared in `source`, as `(name, number)`. A declaration whose value is not
+    /// a plain number is returned as the error.
+    fn format_version_constants(source: &str) -> std::result::Result<Vec<(&str, u32)>, String> {
+        source
+            .lines()
+            .filter_map(|line| line.split_once("const "))
+            .filter(|(visibility, _)| visibility.is_empty() || visibility.starts_with("pub"))
+            .filter_map(|(_, declaration)| declaration.split_once(':'))
+            .filter(|(name, _)| name.ends_with("_FORMAT_VERSION"))
+            .map(|(name, rest)| {
+                let value = rest.split_once('=').and_then(|(_, value)| value.split_once(';'));
+                value.and_then(|(value, _)| value.trim().parse::<u32>().ok()).map(|number| (name, number)).ok_or_else(|| name.to_string())
+            })
+            .collect()
+    }
+
+    /// Two branches that each add a format change bump `VERSION` the same way; a merge must not keep
+    /// two changes on one number, or an older build opens the library and rejects the other's records.
+    #[test]
+    fn format_version_constants_are_distinct_and_end_at_version() {
+        // Read from the source, so that a new constant cannot be left out of the check.
+        let constants = format_version_constants(include_str!("journal.rs"));
+        let mut numbers: Vec<u32> = constants.iter().flatten().map(|(_, number)| *number).collect();
+        numbers.sort_unstable();
+        numbers.dedup();
+        assert_eq!(constants.as_ref().map(Vec::len), Ok(numbers.len()), "two format changes share a number: {constants:?}");
+        assert_eq!(numbers.last().copied(), Some(VERSION), "the newest format change is not VERSION");
+    }
+
+    #[test]
+    fn format_version_constants_are_read_with_any_visibility() {
+        let source = "const A_FORMAT_VERSION: u32 = 1;\npub(crate) const B_FORMAT_VERSION: u32 = 2; // note\npub const VERSION: u32 = 2;\n";
+        assert_eq!(format_version_constants(source), Ok(vec![("A_FORMAT_VERSION", 1), ("B_FORMAT_VERSION", 2)]));
+        assert_eq!(format_version_constants("const C_FORMAT_VERSION: u32 = VERSION;\n"), Err("C_FORMAT_VERSION".to_string()));
+    }
+
+    /// The numbers of the *Format versions* table rows in `source`, with or without a leading pipe. A first cell
+    /// that is neither a number nor one of the table's own labels is returned as the error.
+    fn format_table_rows(source: &str) -> std::result::Result<Vec<u32>, String> {
+        source
+            .lines()
+            .skip_while(|line| line.trim_end() != "//! # Format versions")
+            .map_while(|line| line.strip_prefix("//!"))
+            .skip(1)
+            .take_while(|line| !line.trim_start().starts_with('#'))
+            .filter_map(|line| line.trim_start().trim_start_matches('|').split_once('|'))
+            .map(|(cell, _)| cell.trim())
+            .filter(|cell| !matches!(*cell, "Version" | "(none)") && (cell.is_empty() || !cell.chars().all(|c| matches!(c, '-' | ':'))))
+            .map(|cell| cell.parse::<u32>().map_err(|_| cell.to_string()))
+            .collect()
+    }
+
+    /// The numbered rows of the format table in the module docs strictly increase and end at `VERSION`.
+    #[test]
+    fn format_table_rows_strictly_increase_and_end_at_version() {
+        let rows = format_table_rows(include_str!("journal.rs")).unwrap();
+        assert!(!rows.is_empty(), "no format table rows found");
+        assert!(rows.windows(2).all(|pair| pair[0] < pair[1]), "format table rows do not strictly increase: {rows:?}");
+        assert_eq!(rows.last().copied(), Some(VERSION), "the last format table row is not VERSION");
+    }
+
+    #[test]
+    fn format_table_row_without_a_leading_pipe_is_counted() {
+        let source = "//! # Format versions\n//!\n//! | Version | Adds |\n//! |---|---|\n//! | 1 | one |\n//! 1 | another |\n";
+        assert_eq!(format_table_rows(source), Ok(vec![1, 1]));
+    }
+
+    #[test]
+    fn format_table_rows_stop_at_the_next_heading() {
+        let source = "//! # Format versions\n//!\n//! | 1 | one |\n//!\n//! # Later section\n//!\n//! | 7 | other |\n";
+        assert_eq!(format_table_rows(source), Ok(vec![1]));
+    }
+
+    #[test]
+    fn format_table_row_with_an_unreadable_number_is_rejected() {
+        let source = "//! # Format versions\n//!\n//! | 1 | one |\n//! | **1** | another |\n";
+        assert_eq!(format_table_rows(source), Err("**1**".to_string()));
     }
 }

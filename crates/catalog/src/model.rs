@@ -816,8 +816,9 @@ pub struct Album {
     /// The Quick Collection: a regular album that B adds to (one per library).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub quick: bool,
-    /// Its place among the albums of the same kind in its folder, once the user ordered them by
-    /// hand (see [`crate::Catalog::album_children`]); `None`: listed by name.
+    /// Its place among everything in its folder, folders and albums together, once the user
+    /// ordered them by hand (see [`crate::Catalog::album_children`]); `None`: listed after the
+    /// placed ones, folders first, by name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<u32>,
     /// Custom Order: the photos in the order the user set by hand ([`crate::SortKey::Custom`],

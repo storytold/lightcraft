@@ -56,9 +56,14 @@ still takes as long as the snapshot is large (1.5 s on a worker thread at 100,00
 
 ## Going back to an older version
 
-Opening a library saved in an older catalog format with a newer LightCraft rewrites it in that version's format, and
-versions that don't know that format then refuse it (safely: they say so and change nothing). So that this is not a
-one-way step, the upgrade first keeps the files the library was, byte for byte, beside it:
+**Before upgrading**, close LightCraft and back up the library, including `prefs.json` if present.
+That file holds filter presets separately from the catalog. A reader before format 29 can silently drop a
+JPEG-only condition. A reader before format 21 can drop a missing-metadata condition. Saving preferences
+in that version can erase the condition even if you later restore the newer catalog.
+
+Opening an older library upgrades its catalog. Older versions then refuse to open it and leave it untouched.
+The automatic upgrade copies cover the catalog snapshot and log only. Before upgrading, LightCraft keeps these
+copies of the files beside the library, byte for byte:
 
 - `catalog.snap.v<format>-<seq>` and `catalog.log.v<format>-<seq>`, where `<format>` is the format they are in and
   `<seq>` the number of the last change the library held when it was upgraded (or, where the upgrade was left for a
@@ -66,12 +71,11 @@ one-way step, the upgrade first keeps the files the library was, byte for byte, 
   A file already there under such a name is never replaced or removed (a library restored from an older backup can reach
   the same format and change as a set kept before): if it holds other bytes, the new files are kept as `…-2` (then
   `-3`, and so on, up to 100 sets, after which the upgrade is refused) instead, both alike; if it holds the same bytes, it is the copy already.
-- The files kept at open stay unless the library is known to be in its old format still, because the upgrade at open
-  did not happen (then the files that open wrote are removed again; a copy kept earlier stays): once the upgrade is written, nothing that fails
-  after it takes them away. The files a later snapshot keeps (below) stay too, even if that snapshot then fails and
-  the library is still in its old format.
+- For an undamaged log, if the upgrade at open fails and the old format is still on disk, LightCraft removes
+  only the copies that attempt created. Once the upgrade is written, the copies stay. Copies made by a later
+  snapshot also stay even if that snapshot fails.
 - A library whose files can't be kept, or whose upgrade can't be written (a full disk, a folder that can't be written
-  to), is not upgraded: it opens as it is, with no copy of this attempt left lying about, and the next open tries again. If what is on
+  to), is not upgraded: it opens as it is, and the next open tries again. If what is on
   disk after a failed write can't be read back to say whether the upgrade was written, the library is refused instead
   (its way back stays). A library left like that is upgraded by its next snapshot, during the session or when it is
   closed, and that snapshot keeps the files first too (and is not written when they can't be kept). When a snapshot
@@ -82,22 +86,79 @@ one-way step, the upgrade first keeps the files the library was, byte for byte, 
   version may have added changes while the library stayed in its old format: they are in the log it opened with, and
   an older version may refuse them.) Until then, changes
   go on being appended to the library as it is, so that they can be saved at all where there is no room for a copy of
-  its files. (If the session ends without that snapshot, the next open keeps the log as it is then, which holds
+  its files. Changes carrying enabled infrared settings require a format 30 snapshot first. If an older snapshot or
+  a replayed log record already contains enabled infrared settings, the library requires a successful upgrade to
+  open. (If the session ends without that snapshot, the next open keeps the log as it is then, which holds
   those changes, and tells so; the files kept earlier stay beside it.)
-- A library whose log was damaged is upgraded like any other. What it was is then its snapshot, kept under the name
-  above, and its log, kept as `catalog.log.damaged-<seq>`: the snapshot alone is the library without the changes
-  that log held. If the snapshot can't be kept, the library is refused and left as it was; if the damaged log can't
-  be replaced after the upgrade was written, it is refused too, and its way back (the kept snapshot and
-  `catalog.log.damaged-<seq>`) stays (changes made in it would be appended after the damage, where the next open
-  would not read them).
+- A library whose log was damaged is upgraded like any other. The upgrade notice names its kept snapshot and its kept
+  log, `catalog.log.damaged-<seq>` with a suffix such as `-2` if needed. The snapshot alone omits the changes held in
+  that log. If the library had a snapshot, LightCraft records the kept snapshot and damaged log in a text file,
+  one filename per line, before replacing the active snapshot. If it cannot keep the snapshot or record the pair,
+  the upgrade stops. Both copies stay even if the upgrade later fails. If the damaged log can't be replaced after
+  the upgrade was written, the library is refused. It is also refused if the snapshot can't be read
+  back after a failed write to determine whether the upgrade was written. In both cases the error names the kept
+  damaged log and its matching snapshot if one was kept. Appending to the damaged log would put new changes after
+  the damage, where the next open would miss them.
+- Windows needs reliable file identities to create recovery files. On volumes without hard links (FAT32, exFAT), the
+  app creates the kept file under its final name exclusively and copies the bytes into it, then syncs it and reads it
+  back. When retrying with a matching damaged log already kept, LightCraft needs write access to flush that copy. It
+  leaves the bytes unchanged. Before retrying, check the file's permissions if access is denied, and close any program
+  blocking access to it.
+- If the desktop app can't safely keep recovery files on the current volume, close LightCraft and copy the entire
+  library folder to a local NTFS drive on Windows. On Linux, Android and Apple platforms, use storage with reliable
+  file identities. All other desktop platforms require reliable file identities. Keep the original library and retry
+  by opening the copy. A kept file is never replaced, and a name left by an interrupted write is never reused.
+- When keeping a damaged log, the desktop app uses a hidden `.lightcraft-<pid>-<counter>.tmp` staging file. An exclusive
+  rename consumes it. Where the app uses a hard link or the exclusive create described above, the staging name remains
+  a second file holding the same bytes. A failed
+  or interrupted attempt can also leave a staging file, which may be incomplete. LightCraft leaves these names alone
+  because an entry at a staging name may have been replaced. With LightCraft closed and the original or reported
+  recovery files secured, move any leftover staging files aside without editing them.
 - Nothing removes the kept files. They are as large as the library was; LightCraft says so once when it has upgraded
   a library (and `library.info` lists it under `settingsWarnings`). Delete them once the older version is no longer
-  wanted. The browser build keeps none (it always runs the newest version).
+  wanted.
 
-**To go back**, with LightCraft closed: move `catalog.snap` and `catalog.log` away, then rename each kept file that exists
-to `catalog.snap` and `catalog.log` (a library that had no log, or only a log, kept only the one file: rename only that
-one, and leave the other name unused). Where the log was damaged, the kept log is `catalog.log.damaged-<seq>`: it takes
-the place of `catalog.log` like any kept log (the older version reads it up to the damage and handles it as it did
-before), beside the kept snapshot when there is one. The older version opens the library as it was when it was upgraded (where the upgrade came
-from a later snapshot: as it was when it was opened, so the changes made between that and the upgrade are not carried
-back either); changes made since, in the newer version, are in the files that were moved away.
+**To go back on desktop**, record the exact filenames in the upgrade notice before closing LightCraft. If the refusal
+names both files, record them before retrying, since a retry can repair the log without reporting the earlier upgrade.
+A damaged log and its snapshot can have different suffixes. Several logs can share a change number, so use the name
+shown for this upgrade. If the app closed before showing the notice, look for a file such as
+`catalog.snap.v6-4-2.with-catalog.log.damaged-4-3.txt`. It identifies the two files that belong together. A record
+also survives a failed attempt, so it does not prove an upgrade finished. If several pairs are present and you
+cannot identify the one you need, keep them all and do not guess from their suffixes.
+
+1. With LightCraft closed, make an independent copy of the whole library folder, with no hard links to the original.
+   Leave the original folder untouched. It holds your later changes, current preferences and all retained copies.
+2. In the copy, move any current `catalog.snap`, `catalog.log` and `prefs.json` aside together. Move all copied `catalog.log.damaged-*`
+   files to a new folder outside both libraries. An older build may overwrite `catalog.log.damaged-<seq>` when
+   it repairs a log.
+3. Copy the exact kept snapshot and log from the original folder into the library copy as `catalog.snap` and
+   `catalog.log`. If the library had only one file before the upgrade, restore it and leave the other name unused.
+4. Restore `prefs.json` in the library copy from the backup made before upgrading. If you have no such backup,
+   leave it absent. The older build will start with default library preferences and no saved filter presets.
+5. Open the copy with the older build. The catalog reflects the state at upgrade time or, for a deferred upgrade,
+   when the session began. The older build replays a damaged log only up to the damage.
+
+**To return to the newer version**, close the older build and open the original library in the newer build.
+The newer snapshot, log and preferences are already together in the original folder. Changes made in the older
+version stay in its separate copy.
+
+## Damaged logs in the browser
+
+The browser build keeps damaged logs but no rollback snapshots. To repair a damaged log, the page must hold the
+library's Web Lock to prevent concurrent repairs in different tabs. This applies to both OPFS and
+IndexedDB, even if an identical damaged log has already been kept. Without the lock, LightCraft refuses the repair
+and leaves the stored catalog as it was.
+
+At startup LightCraft checks at most 32 retained logs and reads up to 32 MiB in total. OPFS supplies file sizes.
+IndexedDB stores the size with each new recovery copy in the same transaction. Older IndexedDB copies without a
+size, unreadable copies and copies outside the budget keep their names without loading their contents. A retry
+can keep another copy when it cannot compare the bytes. A failure to list the folder or read an active library
+file still stops startup.
+
+If saving fails on OPFS, leave the page open for the automatic retry. Closing it between file creation and commit
+can leave an empty entry. A new page cannot prove it created that entry, so it reserves the name and tries the next
+one. If all 100 names are occupied, repair stops with the damaged journal intact.
+
+To retry, close other LightCraft tabs or windows for the site and reload the page in the same browser profile with
+the same storage settings. If the browser cannot grant the lock, keep the library in storage until the lock is
+available. Avoid `?reset` and clearing site data, which delete the stored library. See [browser storage](web.md#what-works).
