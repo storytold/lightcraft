@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Windows sizes memory use from the computer's RAM
+- On Windows, LightCraft now reads how much memory the computer has, and the memory limit of the job object it runs
+  in (a Windows container, a CI runner, a launcher or sandbox), as it already did for Linux containers. The memory
+  budget is a quarter of that, at most 1.5 GiB, instead of always 1.5 GiB. Photo Merge plans for that memory instead
+  of assuming 8 GB, so a panorama can be larger on a computer with more, and a merge that can't fit is refused instead
+  of running out of memory. An export enlarged past the photo's own size is refused when it needs more memory than
+  that, as on macOS and Linux.
+
 ### Export Slideshow's running time rolls over to the next minute
 - The Export Slideshow dialog could show a running time of "0:60", for example for 17 photos at 3.5 seconds each.
   It now shows "1:00".
