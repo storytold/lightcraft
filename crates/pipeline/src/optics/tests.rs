@@ -278,7 +278,7 @@ fn manual_vignette_brightens_corners() {
 fn reorient_keeps_centre_mapping() {
     let lens = EmbeddedLens {
         warp: Some(EmbeddedWarp { planes: [[1.0, 0.01, 0.0, 0.0, 0.001, 0.002]; 3], center: Point::new(0.4, 0.5), radius: 0.6 }),
-        vignette: Some(EmbeddedVignette { k: [0.2, 0.0, 0.0, 0.0, 0.0], center: Point::new(0.4, 0.5), radius: 0.6 }),
+        vignette: Some(EmbeddedVignette { k: [0.2, 0.0, 0.0, 0.0, 0.0].into(), center: Point::new(0.4, 0.5), radius: 0.6 }),
         ..Default::default()
     };
     let r = reorient_lens(&lens, Orientation::Rotate90, 300.0, 200.0);

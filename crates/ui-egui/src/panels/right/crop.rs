@@ -1,7 +1,11 @@
-use super::{LightcraftApp, PhotoId, Tokens, divider, header, json, padded, slider, text_button};
+use super::{LightcraftApp, PhotoId, Tokens, divider, header, json, padded, slider, text_button, text_button_quiet};
+use crate::widgets::text_button_named;
+use craft::theme::TypeRole;
 
+use crate::icons::Icon;
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, Props as _, Show as _};
+use lightcraft_engine::cmd::crop_aspects::{BUILTIN_ASPECTS as ASPECT_PRESETS, CustomAspect};
 
 /// Publish only the actual SDK response, never a speculative layout pass's target or edit.
 fn crop_checkbox(ui: &mut egui::Ui, id: &str, label: &str, value: &mut bool) -> bool {
@@ -17,6 +21,40 @@ fn crop_checkbox(ui: &mut egui::Ui, id: &str, label: &str, value: &mut bool) -> 
     let response = ui.ctx().read_response(shown.response.id).unwrap_or_else(|| shown.response.clone());
     crate::widgets::register_response(id, response.rect, &response);
     shown.value().is_some() && *value != before
+}
+
+/// Whether the saved ratio `a` is the lock `(w, h)` (width × 100, height × 100, as `crop.aspect` stores it) once
+/// rounded to hundredths, in either orientation.
+fn rounds_to(a: &CustomAspect, (w, h): (u32, u32)) -> bool {
+    let hundredths = |v: f64| (v * 100.0).round();
+    let (x, y) = (hundredths(a.aspect[0]), hundredths(a.aspect[1]));
+    (x, y) == (f64::from(w), f64::from(h)) || (x, y) == (f64::from(h), f64::from(w))
+}
+
+/// The aspect ratio picked last in the menu ([`crate::state::UiState::crop_aspect_picked`]) while the crop is locked to
+/// its shape (in either orientation), and a saved one while it is still saved: the name the menu shows, before any
+/// other of that shape. A saved ratio shows its name; a built-in shows its own label, not the name of a saved ratio of
+/// the same shape nor Original for the photo's own shape. Only on a photo it was picked on (or cropped to it as the
+/// remembered ratio), or on an untouched photo, which shows the remembered ratio picked with it.
+fn picked_label(app: &LightcraftApp) -> Option<String> {
+    use crate::state::PickedAspect;
+    let active = app.session.active()?;
+    let untouched = app.session.develop_of(active).is_some_and(|d| d.crop == lightcraft_develop::Crop::default());
+    let picked = if untouched { app.ui.crop_aspect_picked_last.as_ref() } else { app.ui.crop_aspect_picked.get(&active) }?;
+    let lock = app.crop_tool_aspect()?;
+    match picked {
+        PickedAspect::Saved(name) => {
+            let a = app.session.crop_aspects.custom.iter().find(|a| a.name == *name)?;
+            rounds_to(a, lock).then(|| a.name.clone())
+        }
+        PickedAspect::Builtin(key) => {
+            // Free and Original are what aspect_label says for them already
+            let (label, _) = ASPECT_PRESETS.iter().find(|(_, k)| k == key)?;
+            let (x, y) = key.split_once('x')?;
+            let builtin = CustomAspect { name: String::new(), aspect: [x.parse().ok()?, y.parse().ok()?] };
+            rounds_to(&builtin, lock).then(|| (*label).to_owned())
+        }
+    }
 }
 
 /// `crop.straighten` to `angle`. With `from`, the crop a drag began with, every step of the drag is
@@ -35,24 +73,11 @@ fn straighten(app: &mut LightcraftApp, angle: f64, from: Option<lightcraft_geom:
     r
 }
 
-/// The aspect presets of the Crop panel: (menu label, `crop.aspect` value).
-const ASPECT_PRESETS: [(&str, &str); 10] = [
-    ("Free", "free"),
-    ("Original", "original"),
-    ("1 × 1", "1x1"),
-    ("4 × 5 / 8 × 10", "4x5"),
-    ("8.5 × 11", "8.5x11"),
-    ("5 × 7", "5x7"),
-    ("2 × 3 / 4 × 6", "2x3"),
-    ("4 × 3", "4x3"),
-    ("16 × 9", "16x9"),
-    ("16 × 10", "16x10"),
-];
-
 /// What the aspect button says for the stored lock (`aspect` = width × 100, height × 100):
-/// a preset's name when the ratio matches one in either orientation, "Original" for the photo's own
-/// shape, otherwise the ratio as `1.37 : 1`.
-pub(super) fn aspect_label(aspect: Option<(u32, u32)>, original: Option<f64>) -> String {
+/// "Original" for the photo's own shape, else the name of a ratio the user saved, else a built-in
+/// ratio's name, when the ratio matches one in either orientation; otherwise the ratio as
+/// `1.37 : 1`.
+pub(crate) fn aspect_label(aspect: Option<(u32, u32)>, original: Option<f64>, custom: &[CustomAspect]) -> String {
     let Some((w, h)) = aspect else { return "Free".into() };
     if w == 0 || h == 0 {
         return "Free".into();
@@ -61,6 +86,12 @@ pub(super) fn aspect_label(aspect: Option<(u32, u32)>, original: Option<f64>) ->
     let is = |q: f64| q.is_finite() && q > 0.0 && ((r - q).abs() / q < 0.004 || (1.0 / r - q).abs() / q < 0.004);
     if original.is_some_and(is) {
         return "Original".into();
+    }
+    // the lock is the rounded pair (`crop.aspect` stores hundredths): a saved ratio that rounds to it, in either
+    // orientation, before one that is only close
+    let exact = custom.iter().find(|a| rounds_to(a, (w, h)));
+    if let Some(a) = exact.or_else(|| custom.iter().find(|a| is(a.aspect[0] / a.aspect[1]))) {
+        return a.name.clone();
     }
     for (label, key) in ASPECT_PRESETS {
         if let Some((x, y)) = key.split_once('x')
@@ -79,8 +110,8 @@ fn aspect_real(ui: &egui::Ui) -> bool {
 
 /// The custom fields keep their public locators; the SDK owners are stable for this photo.
 /// Return/Enter submits the pair; Tab/blur only edits the local menu draft.
-fn aspect_field(ui: &mut egui::Ui, owner: PhotoId, widget: &str, label: &str, value: &mut String) -> bool {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(46.0, 24.0), egui::Sense::hover());
+fn aspect_field(ui: &mut egui::Ui, owner: PhotoId, widget: &str, label: &str, value: &mut String, width: f32) -> bool {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 24.0), egui::Sense::hover());
     let out = craft::ui::text::TextField::new(crate::i18n::tr(label).to_owned(), Bind::bound(value))
         .id_salt(("crop-custom-field", owner.0, widget))
         .limit(None)
@@ -95,17 +126,22 @@ fn aspect_field(ui: &mut egui::Ui, owner: PhotoId, widget: &str, label: &str, va
     aspect_real(ui) && ui.is_enabled() && out.submitted
 }
 
+/// The width × height draft of the Custom row, kept per photo while the menu is drawn.
+fn custom_key(owner: PhotoId) -> egui::Id {
+    egui::Id::unique(("crop-custom-aspect", owner.0))
+}
+
 /// "Custom" row of the aspect menu: two number fields and an Apply button (`crop.aspect` `[w, h]`).
 /// The app-specific parser and limits are deliberately unchanged; typing never edits a photo.
 fn custom_aspect(ui: &mut egui::Ui, owner: PhotoId) -> Option<serde_json::Value> {
-    let key = egui::Id::unique(("crop-custom-aspect", owner.0));
+    let key = custom_key(owner);
     let (mut w, mut h): (String, String) = ui.data(|d| d.get_temp(key)).unwrap_or_else(|| ("3".into(), "2".into()));
     let mut apply = false;
     ui.horizontal(|ui| {
         ui.label(crate::i18n::tr("Custom"));
-        apply |= aspect_field(ui, owner, "field:cropCustomW", "Width", &mut w);
+        apply |= aspect_field(ui, owner, "field:cropCustomW", "Width", &mut w, 46.0);
         ui.label("×");
-        apply |= aspect_field(ui, owner, "field:cropCustomH", "Height", &mut h);
+        apply |= aspect_field(ui, owner, "field:cropCustomH", "Height", &mut h, 46.0);
         let go = craft::ui::buttons::Button::new(crate::i18n::tr("Apply")).id_salt(("crop-custom-apply", owner.0)).show(ui);
         if aspect_real(ui) {
             crate::widgets::register_response("button:cropCustomApply", go.response.rect, &go.response);
@@ -128,40 +164,220 @@ fn custom_aspect(ui: &mut egui::Ui, owner: PhotoId) -> Option<serde_json::Value>
     None
 }
 
+/// The name row under Custom: a name and Save, which keeps the Custom row's ratio in the menu under that name
+/// (`crop.customAspect.save`) and applies it. Says whether it did both, and only then is the saved ratio the one
+/// picked (the button shows its name, not another saved ratio of the same shape). A Save that can't be done says
+/// why and leaves the menu open. `can` is false when this menu may not edit the photo (a measuring pass, disabled,
+/// or the photo is no longer the active one). Save takes any ratio the engine accepts
+/// ([`lightcraft_engine::cmd::crop_aspects::valid_ratio`]), pixel sizes like 1080 × 1350 included, while Apply
+/// ([`custom_aspect`]) still ignores a side over 1000.
+fn custom_save(app: &mut LightcraftApp, ui: &mut egui::Ui, owner: PhotoId, can: bool) -> bool {
+    let key = egui::Id::unique(("crop-custom-aspect-name", owner.0));
+    let mut name: String = ui.data(|d| d.get_temp(key)).unwrap_or_default();
+    let mut save = false;
+    ui.horizontal(|ui| {
+        ui.label(crate::i18n::tr("Name"));
+        save |= aspect_field(ui, owner, "field:cropCustomName", "Name", &mut name, 118.0);
+        save |= text_button(ui, "cropCustomSave", "Save", false).clicked() && aspect_real(ui);
+    });
+    if !can {
+        return false;
+    }
+    let mut done = false;
+    if save && !name.trim().is_empty() {
+        let (w, h): (String, String) = ui.data(|d| d.get_temp(custom_key(owner))).unwrap_or_else(|| ("3".into(), "2".into()));
+        let num = |t: &str| t.trim().replace(',', ".").parse::<f64>().ok();
+        match (num(&w), num(&h)) {
+            (Some(x), Some(y)) if lightcraft_engine::cmd::crop_aspects::valid_ratio(x, y) => {
+                let trimmed = name.trim().to_owned();
+                let saved = app
+                    .run("crop.customAspect.save", json!({"name": trimmed, "aspect": [x, y]}))
+                    .and_then(|_| app.run("crop.aspect", json!({"aspect": [x, y]})));
+                match saved {
+                    Ok(_) => {
+                        // the ratio just saved is the one picked, not an earlier saved ratio of the same shape
+                        app.set_picked_aspect(Some(crate::state::PickedAspect::Saved(trimmed)));
+                        name.clear();
+                        done = true;
+                    }
+                    Err(e) => app.toast_error(ui.ctx(), e),
+                }
+            }
+            _ => app.toast_error(ui.ctx(), crate::i18n::tr("The aspect needs two positive numbers with a ratio between 1:20 and 20:1")),
+        }
+    }
+    ui.data_mut(|d| d.insert_temp(key, name));
+    done
+}
+
+/// The aspect menu's Edit List mode: which built-in ratios the menu shows (Free and Original always), and the saved
+/// ones to reorder and delete. The menu stays open for it.
+/// Returns whether Done takes the focus (the last saved ratio was deleted).
+fn edit_list(app: &mut LightcraftApp, ui: &mut egui::Ui, owner: PhotoId, can: bool) -> bool {
+    // room for a name beside its ↑ ↓ Delete buttons
+    ui.set_min_width(260.0);
+    for (label, key) in ASPECT_PRESETS {
+        if matches!(key, "free" | "original") {
+            // always in the menu: shown ticked, and not to be unticked
+            ui.add_enabled_ui(false, |ui| {
+                Checkbox::new(Bind::bound(&mut true)).id_salt(("crop-aspect-always", owner.0, key)).label(crate::i18n::tr(label).to_owned()).show(ui);
+            });
+            continue;
+        }
+        let mut shown = !app.session.crop_aspects.is_hidden(key);
+        if crop_checkbox(ui, &format!("check:cropAspectShow:{key}"), label, &mut shown)
+            && can
+            && let Err(e) = app.run("crop.builtinAspect.hide", json!({"aspect": key, "hidden": !shown}))
+        {
+            app.toast_error(ui.ctx(), e);
+        }
+    }
+    let custom = app.session.crop_aspects.custom.clone();
+    if !custom.is_empty() {
+        ui.separator();
+    }
+    let last = custom.len().saturating_sub(1);
+    // the button a move or delete sends the focus to (set the frame it ran, used once the list is drawn again): a
+    // ratio's buttons are found by its row, so without this the focus would stay on the row and act on another ratio
+    let focus_key = egui::Id::unique(("crop-aspect-edit-focus", owner.0));
+    // (a measuring pass only looks: it leaves the target for the pass that draws)
+    let want = if aspect_real(ui) { ui.data_mut(|d| d.get_temp::<EditFocus>(focus_key).inspect(|_| d.remove::<EditFocus>(focus_key))) } else { None };
+    let mut next = None;
+    for (i, a) in custom.iter().enumerate() {
+        ui.horizontal(|ui| {
+            ui.label(&a.name);
+            let run = |app: &mut LightcraftApp, ui: &egui::Ui, command: &str, params: serde_json::Value| {
+                if !can {
+                    return false;
+                }
+                let r = app.run(command, params);
+                if let Err(e) = &r {
+                    app.toast_error(ui.ctx(), e.clone());
+                }
+                r.is_ok()
+            };
+            // at the row's right end, but added left to right so Tab reaches them in the order they are read
+            let buttons: Vec<&str> = [(i > 0).then_some("↑"), (i < last).then_some("↓"), Some("Delete")].into_iter().flatten().collect();
+            let gap = ui.spacing().item_spacing.x;
+            let width: f32 = buttons.iter().map(|b| crate::widgets::text_button_size(ui, b) + gap).sum::<f32>() - gap;
+            let room = ui.available_width() - width;
+            if room.is_finite() && room > 0.0 {
+                ui.add_space(room);
+            }
+            // the button of this row that takes the focus: the one asked for, or the row's other move button when it
+            // has none (moved to the top or the bottom), else its Delete
+            let focus = match &want {
+                Some(EditFocus::Row(name, kind)) if *name == a.name => Some(match kind {
+                    EditButton::Up if i == 0 && i < last => EditButton::Down,
+                    EditButton::Down if i == last && i > 0 => EditButton::Up,
+                    EditButton::Up if i == 0 => EditButton::Delete,
+                    EditButton::Down if i == last => EditButton::Delete,
+                    kind => *kind,
+                }),
+                _ => None,
+            };
+            // every row has the same buttons: each is named with the ratio it acts on ("Delete Client A", "Move Client A
+            // up"), Delete's visible label first, as one phrase a translation can order its own way
+            let name = &a.name;
+            if i > 0 {
+                let up = crate::i18n::tr_format!("Move {name} up", name = name);
+                let b = text_button_named(ui, &format!("cropAspectUp-{i}"), "↑", &up, false);
+                if focus == Some(EditButton::Up) {
+                    b.response.request_focus();
+                }
+                if b.clicked() && run(app, ui, "crop.customAspect.move", json!({"name": a.name, "to": i - 1})) {
+                    next = Some(EditFocus::Row(a.name.clone(), EditButton::Up));
+                }
+            }
+            if i < last {
+                let down = crate::i18n::tr_format!("Move {name} down", name = name);
+                let b = text_button_named(ui, &format!("cropAspectDown-{i}"), "↓", &down, false);
+                if focus == Some(EditButton::Down) {
+                    b.response.request_focus();
+                }
+                if b.clicked() && run(app, ui, "crop.customAspect.move", json!({"name": a.name, "to": i + 1})) {
+                    next = Some(EditFocus::Row(a.name.clone(), EditButton::Down));
+                }
+            }
+            let delete = crate::i18n::tr_format!("Delete {name}", name = name);
+            let b = text_button_named(ui, &format!("cropAspectDelete-{i}"), "Delete", &delete, false);
+            if focus == Some(EditButton::Delete) {
+                b.response.request_focus();
+            }
+            if b.clicked() && run(app, ui, "crop.customAspect.delete", json!({"name": a.name})) {
+                // the next ratio's Delete takes its place, else the one before it, else Done
+                next = Some(match custom.get(i + 1).or_else(|| i.checked_sub(1).and_then(|p| custom.get(p))) {
+                    Some(other) => EditFocus::Row(other.name.clone(), EditButton::Delete),
+                    None => EditFocus::Done,
+                });
+            }
+        });
+    }
+    if let Some(next) = next {
+        ui.data_mut(|d| d.insert_temp(focus_key, next));
+    }
+    matches!(want, Some(EditFocus::Done))
+}
+
+/// Which of a saved ratio's Edit List buttons takes the focus after a move or a delete.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EditButton {
+    Up,
+    Down,
+    Delete,
+}
+
+/// Where the focus goes after an Edit List move or delete: a button of the named ratio's row, or Done once the list is
+/// empty.
+#[derive(Clone, PartialEq, Eq)]
+enum EditFocus {
+    Row(String, EditButton),
+    Done,
+}
+
 /// The actual preset/custom popup used by the Crop panel. All commands retain their active
 /// photo semantics; a menu belonging to an old/absent active photo cannot retarget another one.
-fn aspect_picker(app: &mut LightcraftApp, ui: &mut egui::Ui, owner: PhotoId, original: Option<f64>) {
-    use craft::ui::buttons::Button;
+/// It lists the built-in ratios the user didn't hide, then the saved ones by name, the Custom rows, and Edit List.
+fn aspect_picker(app: &mut LightcraftApp, ui: &mut egui::Ui, owner: PhotoId, original: Option<f64>, width: f32) {
     use craft::ui::contract::ShowContainer as _;
     use craft::ui::contract::overlay::{Dismiss, Outside};
-    use craft::ui::controls::disclosure::DisclosureGlyph;
     use craft::ui::menu::{Menu, MenuItem};
     use craft::ui::popover::Popover;
 
-    let current = aspect_label(app.crop_tool_aspect(), original);
+    let current = picked_label(app).unwrap_or_else(|| aspect_label(app.crop_tool_aspect(), original, &app.session.crop_aspects.custom));
+    // a saved ratio's name is the user's own words: not looked up for a translation
+    let own_words = app.session.crop_aspects.custom.iter().any(|a| a.name == current);
     let enabled = app.session.active() == Some(owner);
     let mut picked = None;
-    let face = Button::new(crate::i18n::tr("Aspect Ratio"))
-        .painted(crate::i18n::tr(&current).to_owned())
-        .trailing_icon(DisclosureGlyph::dropdown())
-        .id_salt(("crop-aspect", owner.0))
-        .enabled(enabled)
-        .show(ui);
+    // what picking it makes the picked ratio: `Some(None)` for Custom, `Some(Some(_))` for a built-in or a saved one
+    let mut picked_name: Option<Option<crate::state::PickedAspect>> = None;
+    // the whole of the room it is given: the value at the start and the chevron at the end, in the filled face of
+    // the other menus
+    let (_, rect) = ui.allocate_space(egui::vec2(width.clamp(1.0, ui.available_width().max(1.0)), 24.0));
+    let face_id = ui.scope_id().with(("crop-aspect-face", owner.0));
+    let shown = if own_words { current.clone() } else { crate::i18n::tr(&current).to_owned() };
+    let face = crate::widgets::menu_field_enabled(ui, rect, face_id, crate::i18n::tr("Aspect Ratio"), &shown, enabled);
     if !aspect_real(ui) {
         return;
     }
-    crate::widgets::register_response("dropdown:cropAspect", face.response.rect, &face.response);
+    crate::widgets::register_response("dropdown:cropAspect", face.rect, &face);
     let pass = ui.ctx().cumulative_pass_nr();
-    let slot = face.response.id.with("menu-open");
+    let slot = face.id.with("menu-open");
+    let editing_key = egui::Id::unique(("crop-aspect-edit", owner.0));
     let mut open = ui
         .data(|d| d.get_temp::<(u64, bool)>(slot))
         .filter(|(last, _)| *last == pass || last.checked_add(1) == Some(pass))
         .is_some_and(|(_, open)| open)
         && enabled
         && ui.is_enabled();
-    if enabled && ui.is_enabled() && face.clicked() {
+    if enabled && ui.is_enabled() && craft::ui::contract::clicked(&face) {
         open = !open;
+        if open {
+            // the menu opens as a list to pick from, not in the middle of an edit
+            ui.data_mut(|d| d.insert_temp(editing_key, false));
+        }
     }
+    let editing = ui.data(|d| d.get_temp::<bool>(editing_key)).unwrap_or(false);
     // This popup includes a validating form, not just menu actions. Menu's default
     // on-activate dismissal would close it even when Apply rejects invalid text.
     // Keep preset roving in an inline Menu; only a successful app-level pick closes
@@ -171,7 +387,7 @@ fn aspect_picker(app: &mut LightcraftApp, ui: &mut egui::Ui, owner: PhotoId, ori
     let body_interactive = open;
     Popover::new(crate::i18n::tr("Aspect Ratio"), Bind::bound(&mut open))
         .id_salt(("crop-aspect-menu", owner.0))
-        .opened_by(&face.response)
+        .opened_by(&face)
         .dismiss(Dismiss::new().outside(Outside::Absorb))
         // Inline Menu supplies the roving group, but its host must supply the menu
         // scope used by keyboard_in_menu and menu-level key routing.
@@ -180,26 +396,74 @@ fn aspect_picker(app: &mut LightcraftApp, ui: &mut egui::Ui, owner: PhotoId, ori
             if !body_interactive {
                 ui.disable();
             }
-            Menu::inline(crate::i18n::tr("Aspect Ratio")).id_salt(("crop-aspect-presets", owner.0)).values().show(ui, |ui, _| {
-                for (label, value) in ASPECT_PRESETS {
-                    let item = MenuItem::new(crate::i18n::tr(label).replace('&', "&&"))
-                        .id_salt(("crop-aspect-preset", owner.0, value))
-                        .entry_checked(current == label)
-                        .keep_open(true)
-                        .show(ui);
-                    if aspect_real(ui) {
-                        crate::widgets::register_response(format!("button:cropAspect-{value}"), item.response.rect, &item.response);
-                        if ui.is_enabled() && item.ran {
-                            picked = Some(json!({"aspect": value}));
+            // Save, Edit List and its rows act in the menu itself: only where a pick could
+            let can = aspect_real(ui) && ui.is_enabled() && enabled && app.session.active() == Some(owner);
+            let custom = app.session.crop_aspects.custom.clone();
+            let mut focus_done = false;
+            // many saved ratios scroll rather than run off the window; Custom and Edit List stay below them
+            let max = (ui.ctx().content_rect().bottom() - ui.max_rect().top() - 160.0).max(120.0);
+            egui::ScrollArea::vertical().max_height(max).auto_shrink([true, true]).show(ui, |ui| {
+                if editing {
+                    focus_done = edit_list(app, ui, owner, can);
+                    return;
+                }
+                Menu::inline(crate::i18n::tr("Aspect Ratio")).id_salt(("crop-aspect-presets", owner.0)).values().show(ui, |ui, _| {
+                    for (label, value) in ASPECT_PRESETS {
+                        if app.session.crop_aspects.is_hidden(value) {
+                            continue;
+                        }
+                        let item = MenuItem::new(crate::i18n::tr(label).replace('&', "&&"))
+                            .id_salt(("crop-aspect-preset", owner.0, value))
+                            .entry_checked(!own_words && current == label)
+                            .keep_open(true)
+                            .show(ui);
+                        if aspect_real(ui) {
+                            crate::widgets::register_response(format!("button:cropAspect-{value}"), item.response.rect, &item.response);
+                            if ui.is_enabled() && item.ran {
+                                picked = Some(json!({"aspect": value}));
+                                // the built-in goes with it: a saved ratio of the same shape is not the one picked
+                                picked_name = Some(Some(crate::state::PickedAspect::Builtin(value.to_string())));
+                            }
                         }
                     }
-                }
+                    if !custom.is_empty() {
+                        ui.separator();
+                    }
+                    for (i, a) in custom.iter().enumerate() {
+                        let item = MenuItem::new(a.name.replace('&', "&&"))
+                            .id_salt(("crop-aspect-saved", owner.0, i))
+                            .entry_checked(own_words && current == a.name)
+                            .keep_open(true)
+                            .show(ui);
+                        if aspect_real(ui) {
+                            crate::widgets::register_response(format!("button:cropAspectSaved-{i}"), item.response.rect, &item.response);
+                            if ui.is_enabled() && item.ran {
+                                picked = Some(json!({"aspect": a.aspect}));
+                                // the name goes with it: another saved ratio of the same shape is not this one
+                                picked_name = Some(Some(crate::state::PickedAspect::Saved(a.name.clone())));
+                            }
+                        }
+                    }
+                });
             });
             ui.separator();
-            if let Some(custom) = custom_aspect(ui, owner) {
-                picked = Some(custom);
+            let mut saved = false;
+            if !editing {
+                if let Some(custom) = custom_aspect(ui, owner) {
+                    picked = Some(custom);
+                    picked_name = Some(None);
+                }
+                saved = custom_save(app, ui, owner, can);
+                ui.separator();
             }
-            if picked.is_some() {
+            let edit = text_button(ui, "cropAspectEdit", if editing { "Done" } else { "Edit List" }, editing);
+            if focus_done {
+                edit.response.request_focus();
+            }
+            if edit.clicked() && can {
+                ui.data_mut(|d| d.insert_temp(editing_key, !editing));
+            }
+            if picked.is_some() || saved {
                 cx.request_close();
             }
         });
@@ -208,185 +472,289 @@ fn aspect_picker(app: &mut LightcraftApp, ui: &mut egui::Ui, owner: PhotoId, ori
         && enabled
         && app.session.active() == Some(owner)
         && let Some(payload) = picked
+        && app.run("crop.aspect", payload).is_ok()
+        && let Some(name) = picked_name
     {
-        let _ = app.run("crop.aspect", payload);
+        app.set_picked_aspect(name);
     }
 }
 
-/// The Crop and Geometry panels for photo `id`: the aspect ratio and its lock, the angle, the
-/// Overlay dropdown (with Flip Overlay for Triangle and Spiral) and the Upright dropdown, where
-/// Guided starts drawing guides on the photo and any other mode stops it.
-pub(super) fn crop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
-    let d = app.session.develop_of(id).unwrap_or_default();
-    header(ui, "Crop");
-    padded(ui, |ui| {
-        let original = app.session.catalog.photo(id).map(|p| {
-            let (w, h) = (p.width.max(1) as f64, p.height.max(1) as f64);
-            if d.orientation.swaps_axes() { h / w } else { w / h }
-        });
-        // wrapped: the label, the ratio and Lock are wider than a narrow panel, and a row wider than the panel would
-        // widen the whole column (the sliders' values and the buttons below ran past its edge)
-        ui.horizontal_wrapped(|ui| {
-            ui.label(crate::i18n::tr("Aspect Ratio"));
-            aspect_picker(app, ui, id, original);
-            let locked = app.crop_tool_aspect().is_some();
-            if text_button(ui, "cropLock", if locked { "Locked" } else { "Lock" }, locked).clicked() {
-                let _ = app.run("crop.aspect", json!({"aspect": "toggle"}));
-            }
-        });
-        // the size the crop gives at full resolution, kept up to date while it is dragged (issue #4106)
-        if let Some(size) = crate::panels::detail::crop_size_text(app, id) {
-            ui.horizontal(|ui| {
-                ui.label(crate::i18n::tr("Size"));
-                let r = ui.label(egui::RichText::new(size).color(Tokens::get(ui.ctx()).text_dim));
-                crate::widgets::register(ui, "cropSize", r.rect);
-            });
+/// The room between related controls in a row.
+const GAP: f32 = 6.0;
+/// The padlock, swap and flip buttons beside a menu.
+const SMALL_ICON: egui::Vec2 = egui::vec2(28.0, 24.0);
+
+/// The panel's side margins around a block of rows (as the sliders have them). The rows' vertical room is the caller's.
+fn block<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    egui::Frame::NONE.inner_margin(crate::widgets::panel_margin(0.0, 0.0)).show(ui, add).inner
+}
+
+/// The width `text` takes on one line in `font`.
+fn text_width(ui: &egui::Ui, text: &str, font: &egui::FontId) -> f32 {
+    ui.painter().layout_no_wrap(text.to_owned(), font.clone(), egui::Color32::PLACEHOLDER).size().x
+}
+
+/// A caption over (or beside) a control.
+fn caption(ui: &mut egui::Ui, text: &str) {
+    let t = Tokens::get(ui.ctx());
+    ui.label(egui::RichText::new(crate::i18n::tr(text)).font(t.font(12.0)).color(t.text_label));
+}
+
+/// `label` as a tooltip with the key the command `command` is bound to (when it is), as the lock's has.
+fn shortcut_tip(app: &LightcraftApp, ui: &egui::Ui, label: &str, command: &str) -> String {
+    let label = crate::i18n::tr(label);
+    match crate::shortcuts::shortcut_of(&app.ui.settings.keymap, command) {
+        Some(key) => format!("{label} ({})", crate::menubar::shortcut_text(key, ui.ctx().os() == egui::os::OperatingSystem::Mac)),
+        None => label.to_owned(),
+    }
+}
+
+/// One of the text buttons of a row they share.
+struct Btn<'a> {
+    id: &'a str,
+    label: &'a str,
+    active: bool,
+    hint: Option<&'a str>,
+}
+
+/// `items` as filled buttons: side by side, filling the row between them, when they all fit on one line at their own
+/// widths; else each full width on a line of its own. Returns the one clicked.
+fn button_row(ui: &mut egui::Ui, items: &[Btn<'_>]) -> Option<usize> {
+    let n = items.len();
+    if n == 0 {
+        return None;
+    }
+    let avail = ui.available_width();
+    let gaps = GAP * (n - 1) as f32;
+    let wanted: f32 = items.iter().map(|b| crate::widgets::text_button_size(ui, b.label)).sum::<f32>() + gaps;
+    let side_by_side = wanted <= avail;
+    // what is left over is shared out: equal widths would cut a long label beside a short one
+    let spare = (avail - wanted).max(0.0) / n as f32;
+    let mut clicked = None;
+    let mut one = |ui: &mut egui::Ui, i: usize, b: &Btn<'_>| {
+        let width = if side_by_side { crate::widgets::text_button_size(ui, b.label) + spare } else { avail };
+        let mut button = crate::widgets::text_button_wide(ui, b.id, b.label, b.active, width);
+        if let Some(hint) = b.hint {
+            button = button.on_hover_text(crate::i18n::tr(hint));
         }
-        ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            if text_button(ui, "cropRotateLeft", crate::i18n::tr("Rotate Left"), false).clicked() {
-                let _ = app.run("photo.rotateLeft", json!({}));
-            }
-            if text_button(ui, "cropRotateRight", crate::i18n::tr("Rotate Right"), false).clicked() {
-                let _ = app.run("photo.rotateRight", json!({}));
+        if aspect_real(ui) && button.clicked() {
+            clicked = Some(i);
+        }
+    };
+    if side_by_side {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = GAP;
+            for (i, b) in items.iter().enumerate() {
+                one(ui, i, b);
             }
         });
-        ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            if text_button(ui, "cropFlipH", crate::i18n::tr("Flip H"), d.crop.flip_h).clicked() {
-                let _ = app.run("photo.flipHorizontal", json!({}));
+    } else {
+        for (i, b) in items.iter().enumerate() {
+            if i > 0 {
+                ui.add_space(GAP);
             }
-            if text_button(ui, "cropFlipV", crate::i18n::tr("Flip V"), d.crop.flip_v).clicked() {
-                let _ = app.run("photo.flipVertical", json!({}));
+            one(ui, i, b);
+        }
+    }
+    clicked
+}
+
+/// The title row: "Crop" as the panel's level 2 heading, with a quiet Reset at the end of the same line.
+fn heading(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    let row = super::header_rect(ui, "Crop");
+    let width = crate::widgets::text_button_size(ui, "Reset");
+    let slot =
+        egui::Rect::from_min_size(egui::pos2(row.right() - crate::widgets::PANEL_RIGHT - width, row.center().y - 10.0), egui::vec2(width, 24.0));
+    // a child ui of its own: a scope would move the parent's cursor back up from the bottom of the title row
+    let reset = text_button_quiet(&mut ui.new_child(egui::UiBuilder::new().max_rect(slot)), "cropReset", "Reset", false);
+    if aspect_real(ui) && reset.clicked() {
+        let _ = app.run("crop.reset", json!({}));
+    }
+}
+
+/// "Aspect Ratio" with the size the crop gives in pixels at the end of the same line, kept up to date while the crop is
+/// dragged (issue #4106). Reserve room for the photo's largest possible size text so dragging never moves the row below.
+fn ratio_caption(app: &LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
+    let t = Tokens::get(ui.ctx());
+    let font = t.font(12.0);
+    let label = crate::i18n::tr("Aspect Ratio");
+    let size = crate::panels::detail::crop_size_text(app, id);
+    let one_line = app.session.catalog.photo(id).is_none_or(|photo| {
+        // Even a straightened crop fits within the photo's diagonal on either axis.
+        let diagonal = f64::from(photo.width.max(1)).hypot(f64::from(photo.height.max(1))).round() as u64;
+        let digits = diagonal.ilog10() + 1;
+        let digit_width = ui.fonts_mut(|fonts| ('0'..='9').map(|digit| fonts.glyph_width(&font, digit)).fold(0.0, f32::max));
+        // crop_size_text formats two rounded dimensions as "W × H px".
+        let widest = 2.0 * digits as f32 * digit_width + text_width(ui, " ×  px", &font);
+        text_width(ui, label, &font) + 8.0 + widest <= ui.available_width()
+    });
+    let show_size = |ui: &mut egui::Ui, text: &str| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let r = ui.label(egui::RichText::new(text).font(font.clone()).color(t.text_dim));
+            // the size's name starts with what it is
+            let r = crate::widgets::named(r, &format!("{} {text}", crate::i18n::tr("Size")));
+            if aspect_real(ui) {
+                crate::widgets::register(ui, "cropSize", r.rect);
             }
-            if text_button(ui, "cropSwapAspect", crate::i18n::tr("Swap Aspect (X)"), false).clicked() {
-                let _ = app.run("crop.rotateAspect", json!({}));
+        });
+    };
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(label).font(font.clone()).color(t.text_label));
+        if one_line && let Some(text) = &size {
+            show_size(ui, text);
+        }
+    });
+    if !one_line && let Some(text) = &size {
+        ui.add_space(craft::ui::runtime::env::Env::of(ui).tokens.space.gap.tight);
+        ui.horizontal(|ui| show_size(ui, text));
+    }
+}
+
+/// The aspect ratio: its caption and the pixel size, then the ratio menu with the padlock and the swap button.
+fn ratio_block(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, d: &lightcraft_develop::DevelopSettings) {
+    let original = app.session.catalog.photo(id).map(|p| {
+        let (w, h) = (p.width.max(1) as f64, p.height.max(1) as f64);
+        if d.orientation.swaps_axes() { h / w } else { w / h }
+    });
+    block(ui, |ui| {
+        ratio_caption(app, ui, id);
+        ui.add_space(GAP);
+        ui.horizontal(|ui| {
+            let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+            ui.spacing_mut().item_spacing.x = gap.inline;
+            let enabled = app.session.active() == Some(id);
+            let menu = ui.available_width() - 2.0 * SMALL_ICON.x - 2.0 * gap.inline;
+            aspect_picker(app, ui, id, original, menu);
+            let locked = app.crop_tool_aspect().is_some();
+            let icon = if locked { Icon::LockClosed } else { Icon::LockOpen };
+            let tip = shortcut_tip(app, ui, "Lock Aspect Ratio", "crop.lockAspect");
+            let toggle = crate::widgets::icon_button_filled(ui, "cropLock", icon, SMALL_ICON, locked, enabled, &tip);
+            if aspect_real(ui) {
+                // Keep the old text-button locator on this same keyboard and pointer target.
+                crate::widgets::register_response("button:cropLock", toggle.rect, &toggle);
+                if toggle.clicked() {
+                    let _ = app.run("crop.aspect", json!({"aspect": "toggle"}));
+                }
             }
-            if text_button(ui, "cropReset", crate::i18n::tr("Reset"), false).clicked() {
-                let _ = app.run("crop.reset", json!({}));
+            let tip = shortcut_tip(app, ui, "Swap Aspect", "crop.rotateAspect");
+            let swap = crate::widgets::icon_button_filled(ui, "cropSwapAspect", Icon::SwapAspect, SMALL_ICON, false, enabled, &tip);
+            if aspect_real(ui) {
+                crate::widgets::register_response("button:cropSwapAspect", swap.rect, &swap);
+                if swap.clicked() {
+                    let _ = app.run("crop.rotateAspect", json!({}));
+                }
             }
         });
     });
-    let ang = lightcraft_develop::controls::find("crop.angle").copied();
-    if let Some(spec) = ang {
-        let out = slider(ui, &spec, d.crop.geometry.angle, true, Some("Straighten"));
-        // A slider drag re-enters `crop.straighten` on every step. Without the crop the drag began
-        // with, each step measures against the previous step's shrunken crop and it never grows
-        // back (issue #1794, the same gap the rotate handle closes with `Gesture::CropRotate`). A
-        // step that is not part of a drag (a key, a typed value, a reset) begins and stops in one
-        // go, so it measures against the crop as it stands, which is what it would do without one.
-        if out.drag_started {
-            app.ui.crop_angle_from = Some(d.crop.geometry);
+}
+
+/// The Straighten slider (its value is the angle, typed or dragged: `cropAngleField` too), then the Straighten Tool and
+/// Auto buttons.
+fn straighten_block(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, d: &lightcraft_develop::DevelopSettings) {
+    let Some(spec) = lightcraft_develop::controls::find("crop.angle").copied() else { return };
+    let out =
+        crate::widgets::slider_salted(ui, &spec, d.crop.geometry.angle, app.session.active() == Some(id), Some("Straighten"), egui::Id::unique(id));
+    // A slider drag re-enters `crop.straighten` on every step. Without the crop the drag began
+    // with, each step measures against the previous step's shrunken crop and it never grows
+    // back (issue #1794, the same gap the rotate handle closes with `Gesture::CropRotate`). A
+    // step that is not part of a drag (a key, a typed value, a reset) begins and stops in one
+    // go, so it measures against the crop as it stands, which is what it would do without one.
+    if out.drag_started {
+        app.ui.crop_angle_from = Some(d.crop.geometry);
+    }
+    let from = app.ui.crop_angle_from;
+    let (stopped, cancelled) = (out.drag_stopped, out.cancelled);
+    if cancelled {
+        // Esc in the value gives up the typed angle and only leaves the field: the next Esc is the crop tool's
+        crate::widgets::take_escape(ui.ctx());
+    }
+    // (an angle is kept to hundredths of a degree, as the value shows it)
+    crate::panels::edit::apply_slider_out(app, &spec, out, |app, v| straighten(app, (v * 100.0).round() / 100.0, from));
+    if stopped || cancelled {
+        app.ui.crop_angle_from = None;
+    }
+    ui.add_space(craft::ui::runtime::env::Env::of(ui).tokens.space.gap.item);
+    block(ui, |ui| {
+        let on = app.ui.tool == "straighten";
+        let items = [
+            Btn { id: "straightenTool", label: "Straighten Tool", active: on, hint: Some("Drag along the horizon; double-click for Auto") },
+            Btn { id: "straightenAuto", label: "Auto", active: false, hint: None },
+        ];
+        match button_row(ui, &items) {
+            Some(0) => app.ui.tool = if on { String::new() } else { "straighten".into() },
+            Some(1) => app.auto_straighten(ui.ctx()),
+            _ => {}
         }
-        let from = app.ui.crop_angle_from;
-        let (stopped, cancelled) = (out.drag_stopped, out.cancelled);
-        crate::panels::edit::apply_slider_out(app, &spec, out, |app, v| straighten(app, v, from));
-        if stopped || cancelled {
-            app.ui.crop_angle_from = None;
-        }
-        // an exact angle, typed (issue #534): a framework number field of its own, besides the slider's value
-        padded(ui, |ui| {
-            ui.horizontal(|ui| {
-                use craft::behavior::{EditEvent, NumberCodec, Reader};
-                use craft::ui::text::NumberField;
-                ui.label(crate::i18n::tr("Angle"));
-                let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
-                let number_spec = spec;
-                let shown = NumberField::new(crate::i18n::tr("Angle").to_owned(), Bind::given(Some(d.crop.geometry.angle)).reset(Some(spec.default)))
-                    .id_salt(("cropAngleField", id))
-                    .range(spec.min..=spec.max)
-                    .step(spec.step)
-                    // a drag on the field moves 0.05° a point, as before
-                    .scrub_step(0.05)
-                    .commit_decimals(2)
-                    .fixed_decimals(2)
-                    .unit("°".to_owned())
-                    // read as the Straighten value reads a typed one: "-3,25" too
-                    .codec(
-                        NumberCodec::new(Reader::new(), 2)
-                            .fixed()
-                            // a turned angle carries its sign, as the readout writes it ("+2.50")
-                            .explicit_plus()
-                            .parse_with(move |text| crate::widgets::typed_value(&number_spec, text.trim().trim_end_matches('°'))),
-                    )
-                    .show(ui);
-                if real {
-                    crate::widgets::register_response("cropAngleField", shown.response.rect, &shown.response);
-                }
-                if real && ui.is_enabled() {
-                    const OWNER: &str = "cropAngleField";
-                    let angle = |value: f64| (value.clamp(spec.min, spec.max) * 100.0).round() / 100.0;
-                    // a scrub of the field (the pointer held) is live and one undo step; typing is not: a typed angle
-                    // applies on Return or on leaving the field, no half-typed angles (-3° on the way to -3.25°)
-                    let held = ui.input(|input| input.pointer.primary_down());
-                    for event in &shown.events {
-                        let owned = app.ui.dragging_control.as_deref() == Some(OWNER);
-                        match event {
-                            EditEvent::Begin { .. } if held => {
-                                if app.run("develop.beginInteraction", json!({"label": "Straighten"})).is_ok() {
-                                    app.ui.dragging_control = Some(OWNER.into());
-                                    // as the slider: measure the whole scrub against the drawn crop (issue #1794)
-                                    app.ui.crop_angle_from = Some(d.crop.geometry);
-                                }
-                            }
-                            EditEvent::Update { value: Some(v), .. } if v.is_finite() && owned => {
-                                let from = app.ui.crop_angle_from;
-                                let _ = straighten(app, angle(*v), from);
-                            }
-                            EditEvent::Commit { after, .. } | EditEvent::Set { after, .. } => {
-                                if let Some(v) = after.filter(|v| v.is_finite())
-                                    && (owned || angle(v) != d.crop.geometry.angle)
-                                {
-                                    // a scrub's last step is still a scrub's; a typed value is one shot, measured
-                                    // against the crop as it stands
-                                    let from = if owned { app.ui.crop_angle_from } else { None };
-                                    let _ = straighten(app, angle(v), from);
-                                }
-                                if owned {
-                                    let _ = app.run("develop.endInteraction", json!({}));
-                                    app.ui.dragging_control = None;
-                                    app.ui.crop_angle_from = None;
-                                }
-                            }
-                            // Esc keeps the old angle and gives the field up, as the old one did, doing nothing else: the
-                            // next Esc is the crop tool's
-                            EditEvent::Cancel { .. } => {
-                                if owned {
-                                    let _ = app.run("develop.cancelInteraction", json!({}));
-                                    app.ui.dragging_control = None;
-                                    app.ui.crop_angle_from = None;
-                                }
-                                crate::widgets::take_escape(ui.ctx());
-                                if let Some(rec) = craft::ui::runtime::focus::focused_rec(ui.ctx()).filter(|rec| rec.stop.id == shown.response.id) {
-                                    ui.ctx().memory_mut(|memory| memory.surrender_focus(rec.stop.root));
-                                }
-                            }
-                            _ => {}
-                        }
+    });
+}
+
+/// Rotate left, rotate right and the two flips: four icon buttons of one width over the row.
+fn transform_row(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &lightcraft_develop::DevelopSettings) {
+    const BUTTONS: [(&str, Icon, &str, &str); 4] = [
+        ("cropRotateLeft", Icon::RotateLeft, "Rotate Left", "photo.rotateLeft"),
+        ("cropRotateRight", Icon::RotateRight, "Rotate Right", "photo.rotateRight"),
+        ("cropFlipH", Icon::FlipHorizontal, "Flip Horizontal", "photo.flipHorizontal"),
+        ("cropFlipV", Icon::FlipVertical, "Flip Vertical", "photo.flipVertical"),
+    ];
+    block(ui, |ui| {
+        let width = ((ui.available_width() - 3.0 * GAP) / 4.0).max(1.0);
+        let mut run = None;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = GAP;
+            for (id, icon, label, command) in BUTTONS {
+                let on = (id == "cropFlipH" && d.crop.flip_h) || (id == "cropFlipV" && d.crop.flip_v);
+                let tip = shortcut_tip(app, ui, label, command);
+                let button = crate::widgets::icon_button_filled(ui, id, icon, egui::vec2(width, 24.0), on, true, &tip);
+                if aspect_real(ui) {
+                    crate::widgets::register_response(format!("button:{id}"), button.rect, &button);
+                    if button.clicked() {
+                        run = Some(command);
                     }
                 }
-            });
-        });
-    }
-    padded(ui, |ui| {
-        ui.horizontal(|ui| {
-            let on = app.ui.tool == "straighten";
-            if text_button(ui, "straightenTool", crate::i18n::tr("Straighten Tool"), on)
-                .on_hover_text(crate::i18n::tr("Drag along the horizon; double-click for Auto"))
-                .clicked()
-            {
-                app.ui.tool = if on { String::new() } else { "straighten".into() };
-            }
-            if text_button(ui, "straightenAuto", crate::i18n::tr("Auto"), false).clicked() {
-                app.auto_straighten(ui.ctx());
             }
         });
+        if let Some(command) = run {
+            let _ = app.run(command, json!({}));
+        }
     });
-    // Crop's composition overlay is a view preference, not a develop edit or a canvas action. Layout probes must
-    // neither publish speculative choices nor activate the retained Flip action.
-    let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
-    let interactive = real && ui.is_enabled() && app.session.active() == Some(id);
-    padded(ui, |ui| {
+}
+
+/// A caption in the column `col` wide before `control`, or above it (`stacked`) where it does not fit the column. The
+/// control gets the width that is left, on a line of its own.
+fn labeled_row<R>(ui: &mut egui::Ui, label: &str, col: f32, stacked: bool, control: impl FnOnce(&mut egui::Ui, f32) -> R) -> R {
+    let t = Tokens::get(ui.ctx());
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    if stacked {
+        caption(ui, label);
+        ui.add_space(gap.row);
+        return ui
+            .horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap.inline;
+                let width = ui.available_width();
+                control(ui, width)
+            })
+            .inner;
+    }
+    let name = crate::i18n::tr(label);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap.inline;
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(col, 24.0), egui::Sense::hover());
+        ui.painter().text(rect.left_center(), egui::Align2::LEFT_CENTER, name, t.font(12.0), t.text_label);
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, name));
+        ui.add_space(gap.inline);
+        let width = ui.available_width();
+        control(ui, width)
+    })
+    .inner
+}
+
+/// How the photo is dragged ("Dragging moves": the photo or the frame) and the composition overlay.
+///
+/// Crop's composition overlay is a view preference, not a develop edit or a canvas action. Layout probes must
+/// neither publish speculative choices nor activate the retained Flip action.
+fn overlay_block(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
+    let interactive = aspect_real(ui) && ui.is_enabled() && app.session.active() == Some(id);
+    block(ui, |ui| {
         if !interactive {
             ui.disable();
         }
@@ -400,36 +768,68 @@ pub(super) fn crop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             (O::Spiral, "Spiral", "spiral"),
             (O::None, "None", "none"),
         ];
+        // the two captions share a column as wide as the wider; one wider than half the row goes above its control
+        let font = Tokens::get(ui.ctx()).font(12.0);
+        let names = ["Overlay", "Dragging moves"];
+        let widths = names.map(|name| text_width(ui, crate::i18n::tr(name), &font));
+        let avail = ui.available_width();
+        let col = widths.iter().copied().fold(0.0, f32::max);
+        // beside the captions the menu must still show its longest choice whole (with room for Flip Overlay, so
+        // choosing Spiral never moves the row), and both choices of the bar theirs; else the captions go above
+        let longest = overlays.iter().map(|(_, label, _)| text_width(ui, crate::i18n::tr(label), &font)).fold(0.0, f32::max);
+        let menu = longest + 2.0 * 8.0 + 12.0 + 4.0 + SMALL_ICON.x + 4.0;
+        let bar = ["Photo", "Frame"].iter().map(|label| crate::widgets::text_button_size(ui, label)).fold(0.0, f32::max) * 2.0;
+        let beside = col <= avail * 0.5 && col + 8.0 + menu.max(bar) <= avail;
+        let stacked = [!beside; 2];
+
+        let flip_shown = matches!(app.ui.crop_overlay, O::Triangle | O::Spiral);
         // scoped to the photo: a menu opened (or a row held) for one photo never picks for another
-        let picked = ui
-            .push_id(("crop-overlay", id), |ui| crate::widgets::labeled_dropdown(ui, "cropOverlay", "Overlay", "", &overlays, app.ui.crop_overlay))
+        let (picked, flip) = ui
+            .push_id(("crop-overlay", id), |ui| {
+                labeled_row(ui, names[0], col, stacked[0], |ui, width| {
+                    let beside = if flip_shown { SMALL_ICON.x + 4.0 } else { 0.0 };
+                    let picked = crate::widgets::boxed_value_menu(ui, "cropOverlay", "Overlay", &overlays, app.ui.crop_overlay, width - beside);
+                    let mut flip = false;
+                    if flip_shown {
+                        let tip = shortcut_tip(app, ui, "Flip Overlay", "view.cropOverlay");
+                        let button =
+                            crate::widgets::icon_button_filled(ui, "cropOverlayOrient", Icon::FlipHorizontal, SMALL_ICON, false, interactive, &tip);
+                        if aspect_real(ui) {
+                            crate::widgets::register_response("button:cropOverlayOrient", button.rect, &button);
+                            flip = button.clicked();
+                        }
+                    }
+                    (picked, flip)
+                })
+            })
             .inner;
         if let Some(o) = picked
             && interactive
         {
             app.ui.crop_overlay = o;
         }
-        if matches!(app.ui.crop_overlay, O::Triangle | O::Spiral)
-            && text_button(ui, "cropOverlayOrient", crate::i18n::tr("Flip Overlay (⇧O)"), false).clicked()
-            && interactive
-        {
+        if flip && interactive {
             let _ = app.run("view.cropOverlayOrientation", json!({}));
         }
-    });
-    padded(ui, |ui| {
-        ui.label(crate::i18n::tr("Style"));
-        // Lightroom: the frame stays put and the image pans / rotates under it; Photoshop: the box
-        // moves over a still image
-        let items: [(&str, &str); 2] = [("Rotate photo", "lightroom"), ("Rotate frame", "photoshop")];
+        ui.add_space(craft::ui::runtime::env::Env::of(ui).tokens.space.gap.item);
+        // Photo: the frame stays put and the photo pans / rotates under it; Frame: the box moves over a still photo
+        let items: [(&str, &str); 2] = [("Photo", "lightroom"), ("Frame", "photoshop")];
         let active = if app.ui.settings.crop_lightroom() { Some(0) } else { Some(1) };
-        if let Some(i) = crate::widgets::segmented(ui, "cropStyle", &items, active, items.len()) {
+        let style = labeled_row(ui, names[1], col, stacked[1], |ui, width| crate::widgets::segmented_joined(ui, "cropStyle", &items, active, width));
+        if let Some(i) = style
+            && interactive
+        {
             app.ui.settings.crop_interaction_style = items[i].1.to_string();
         }
     });
-    divider(ui);
+}
+
+/// The Geometry panel's top: the Perspective Correction menu with its Update or guide buttons, and Constrain Crop.
+fn geometry_block(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &lightcraft_develop::DevelopSettings) {
+    use lightcraft_develop::Upright;
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     header(ui, "Geometry");
-    padded(ui, |ui| {
-        use lightcraft_develop::Upright;
+    block(ui, |ui| {
         let modes = [
             (Upright::Off, "Off", "off"),
             (Upright::Auto, "Auto", "auto"),
@@ -438,59 +838,165 @@ pub(super) fn crop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             (Upright::Vertical, "Vertical", "vertical"),
             (Upright::Full, "Full", "full"),
         ];
-        if let Some(mode) = crate::widgets::labeled_dropdown(ui, "upright", "Perspective Correction", "", &modes, d.geometry.upright) {
+        let guided = d.geometry.upright == Upright::Guided;
+        let updates = !guided && d.geometry.upright != Upright::Off;
+        caption(ui, "Perspective Correction");
+        ui.add_space(GAP);
+        let (picked, update) = ui
+            .horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = GAP;
+                let button = if updates { crate::widgets::text_button_size(ui, "Update") + GAP } else { 0.0 };
+                let width = ui.available_width() - button;
+                let picked = crate::widgets::boxed_value_menu(ui, "upright", "Perspective Correction", &modes, d.geometry.upright, width);
+                let mut update = false;
+                if updates {
+                    let button = text_button(ui, "uprightUpdate", crate::i18n::tr("Update"), false);
+                    update = aspect_real(ui) && button.clicked();
+                }
+                (picked, update)
+            })
+            .inner;
+        if let Some(mode) = picked {
             let r = app.run("geometry.upright", json!({"mode": mode}));
             upright_note(app, ui.ctx(), r.as_ref().ok());
             // Guided starts drawing guides on the photo; any other mode stops it
             app.ui.tool = if mode == Upright::Guided { "guidedUpright".into() } else { String::new() };
         }
-        let guided = d.geometry.upright == lightcraft_develop::Upright::Guided;
-        ui.horizontal_wrapped(|ui| {
-            if !guided
-                && d.geometry.upright != lightcraft_develop::Upright::Off
-                && text_button(ui, "uprightUpdate", crate::i18n::tr("Update"), false).clicked()
-            {
-                let mode = serde_json::to_value(d.geometry.upright).unwrap_or_default();
-                let r = app.run("geometry.upright", json!({"mode": mode}));
-                upright_note(app, ui.ctx(), r.as_ref().ok());
+        if update {
+            let mode = serde_json::to_value(d.geometry.upright).unwrap_or_default();
+            let r = app.run("geometry.upright", json!({"mode": mode}));
+            upright_note(app, ui.ctx(), r.as_ref().ok());
+        }
+        if guided {
+            ui.add_space(gap.item);
+            let drawing = app.ui.tool == "guidedUpright";
+            let mut items = vec![Btn { id: "uprightDraw", label: "Draw Guides", active: drawing, hint: None }];
+            if !d.geometry.guides.is_empty() {
+                items.push(Btn { id: "uprightClear", label: "Clear Guides", active: false, hint: None });
             }
-            if guided {
-                let drawing = app.ui.tool == "guidedUpright";
-                if text_button(ui, "uprightDraw", crate::i18n::tr("Draw Guides"), drawing).clicked() {
-                    app.ui.tool = if drawing { String::new() } else { "guidedUpright".into() };
-                }
-                if !d.geometry.guides.is_empty() && text_button(ui, "uprightClear", crate::i18n::tr("Clear Guides"), false).clicked() {
+            match button_row(ui, &items) {
+                Some(0) => app.ui.tool = if drawing { String::new() } else { "guidedUpright".into() },
+                Some(1) => {
                     let _ = app.run("geometry.guides", json!({"guides": []}));
                 }
+                _ => {}
             }
-        });
-        if guided {
+            ui.add_space(GAP);
             ui.label(
                 egui::RichText::new(crate::i18n::tr_format!(
                     "{} of 4 guides — drag along lines that should be vertical or horizontal.",
                     d.geometry.guides.len()
                 ))
-                .size(11.0)
+                .font(Tokens::role(ui, TypeRole::Caption))
                 .color(Tokens::get(ui.ctx()).text_dim),
             );
         }
-        ui.add_space(4.0);
+        ui.add_space(gap.item);
         let mut c = d.geometry.constrain_crop;
         if crop_checkbox(ui, "check:crop.constrain", "Constrain Crop", &mut c) {
-            let _ = app.run("develop.merge", json!({"settings": {"geometry": {"constrain_crop": c}}, "label": "Constrain Crop"}));
+            let _ = app.run("geometry.constrainCrop", json!({"enabled": c}));
         }
     });
-    for spec in lightcraft_develop::controls::in_section(lightcraft_develop::Section::Geometry).filter(|c| c.id != "crop.angle") {
-        let v = lightcraft_develop::controls::get(&d, spec.id).unwrap_or(spec.default);
+}
+
+/// The seven Geometry sliders that are not the Straighten angle.
+fn manual_specs() -> impl Iterator<Item = &'static lightcraft_develop::ControlSpec> {
+    lightcraft_develop::controls::in_section(lightcraft_develop::Section::Geometry).filter(|c| c.id != "crop.angle")
+}
+
+impl LightcraftApp {
+    /// Commit the slider drag hidden by closing Manual Adjustments, if it still owns the engine interaction.
+    pub(crate) fn finish_crop_manual_drag(&mut self) -> Result<(), String> {
+        if !manual_specs().any(|spec| self.ui.dragging_control.as_deref() == Some(spec.id)) {
+            return Ok(());
+        }
+        if self.ui.dragging_interaction.as_ref().is_some_and(|owner| owner.is_live(&self.session)) {
+            self.try_end_drag()?;
+        }
+        self.ui.dragging_control = None;
+        self.ui.dragging_interaction = None;
+        Ok(())
+    }
+}
+
+/// "Manual Adjustments": a fold (`section:cropManual`, kept in `crop_manual_open`) over the seven sliders. A dot named
+/// Changed marks it, open or shut, while one of them is off its default.
+fn manual_block(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &lightcraft_develop::DevelopSettings) {
+    let t = Tokens::get(ui.ctx());
+    let open = app.ui.crop_manual_open;
+    let changed = manual_specs().any(|spec| (lightcraft_develop::controls::get(d, spec.id).unwrap_or(spec.default) - spec.default).abs() > 1e-9);
+    ui.add_space(GAP);
+    block(ui, |ui| {
+        let title = crate::i18n::tr("Manual Adjustments");
+        let (_, row) = ui.allocate_space(egui::vec2(ui.available_width(), 28.0));
+        let fold =
+            crate::widgets::HitArea::new(title, ui.scope_id().with("crop-manual-fold")).widget("section:cropManual").expanded(open).show_at(ui, row);
+        let painter = ui.painter();
+        let chevron = egui::Rect::from_center_size(egui::pos2(row.left() + 7.0, row.center().y), egui::vec2(14.0, 14.0));
+        crate::icons::paint(painter, chevron, if open { Icon::ChevronDown } else { Icon::ChevronRight }, t.icon);
+        let galley = painter.layout_no_wrap(title.to_owned(), t.semibold(12.5), t.text);
+        let text_at = egui::pos2(row.left() + 22.0, row.center().y - galley.size().y / 2.0);
+        let end = text_at.x + galley.size().x;
+        painter.galley(text_at, galley, t.text);
+        // the face fills the leaf's focus ring: it goes under it, not over it
+        fold.face_under_ring();
+        if changed {
+            let dot = egui::Rect::from_center_size(egui::pos2(end + 10.0, row.center().y), egui::vec2(10.0, 10.0));
+            ui.painter().circle_filled(dot.center(), 3.0, t.accent);
+            if aspect_real(ui) {
+                let marker = ui.interact(dot, ui.scope_id().with("crop-manual-changed"), egui::Sense::hover());
+                marker.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, crate::i18n::tr("Changed")));
+                crate::widgets::announce_live(&marker);
+                crate::widgets::register(ui, "cropManualChanged", dot);
+            }
+        }
+        if aspect_real(ui) && fold.clicked() {
+            if open && let Err(error) = app.finish_crop_manual_drag() {
+                app.toast_error(ui.ctx(), error);
+            } else {
+                app.ui.crop_manual_open = !open;
+            }
+        }
+    });
+    if !app.ui.crop_manual_open {
+        ui.add_space(GAP);
+        return;
+    }
+    for spec in manual_specs() {
+        let v = lightcraft_develop::controls::get(d, spec.id).unwrap_or(spec.default);
         let out = slider(ui, spec, v, true, None);
         crate::panels::edit::apply_slider_out(app, spec, out, |app, v| app.run("develop.set", json!({"control": spec.id, "value": v})));
     }
+    ui.add_space(GAP);
+}
+
+/// The Crop and Geometry panels for photo `id`: the aspect ratio and its lock, the angle, the turn and flip buttons,
+/// the overlay and how a drag moves, and under Geometry the Upright menu, where Guided starts drawing guides on the
+/// photo and any other mode stops it, and the manual adjustments.
+pub(super) fn crop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
+    let d = app.session.develop_of(id).unwrap_or_default();
+    heading(app, ui);
+    ui.add_space(craft::ui::runtime::env::Env::of(ui).tokens.space.gap.tight);
+    ratio_block(app, ui, id, &d);
+    ui.add_space(craft::theme::Space::S16.px());
+    straighten_block(app, ui, id, &d);
+    ui.add_space(craft::theme::Space::S16.px());
+    transform_row(app, ui, &d);
+    ui.add_space(craft::theme::Space::S16.px());
+    overlay_block(app, ui, id);
+    ui.add_space(craft::theme::Space::S16.px());
+    divider(ui);
+    padded(ui, |ui| crate::crop_suggestions::show(app, ui, id));
+    divider(ui);
+    geometry_block(app, ui, &d);
+    manual_block(app, ui, &d);
 }
 
 /// The Remove panel for photo `id`: the Mode dropdown, where None (shown while no brush is chosen)
 /// lets spots be selected and moved without painting new ones, Find Dust Spots, the brush settings
 /// (which edit the selected spot too) and the Tool Overlay choice.
 pub(super) fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
     let interactive = real && ui.is_enabled() && app.session.active() == Some(id);
     let gesture_key = egui::Id::unique("remove-brush-interaction-owner");
@@ -531,9 +1037,9 @@ pub(super) fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             {
                 app.ui.tool = tool.into();
             }
-            ui.add_space(8.0);
+            ui.add_space(gap.item);
             ui.label(crate::i18n::tr_format!("{} spot(s) on this photo", d.spots.len()));
-            ui.add_space(4.0);
+            ui.add_space(gap.row);
             if text_button(ui, "findDust", crate::i18n::tr("Find Dust Spots"), false)
                 .on_hover_text(crate::i18n::tr("Heal the small, soft dark spots sensor dust leaves on smooth areas"))
                 .clicked()
@@ -554,7 +1060,7 @@ pub(super) fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                     Err(e) => app.toast(ui.ctx(), e),
                 }
             }
-            ui.add_space(4.0);
+            ui.add_space(gap.row);
             ui.label(
                 egui::RichText::new(crate::i18n::tr("Paint over a distraction on the photo to remove it.")).color(Tokens::get(ui.ctx()).text_dim),
             );
@@ -659,7 +1165,7 @@ pub(super) fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     }
     padded(ui, |ui| {
         tool_overlay_options(app, ui);
-        ui.add_space(4.0);
+        ui.add_space(gap.row);
         ui.push_id(("remove-clear", id), |ui| {
             if !d.spots.is_empty() && text_button(ui, "removeClear", crate::i18n::tr("Delete all spots"), false).clicked() && interactive {
                 // Preserve the original reverse indexed commands and their Undo steps.
@@ -851,6 +1357,7 @@ fn red_eye_epoch(app: &mut LightcraftApp, ui: &mut egui::Ui, selected: Option<Re
 }
 
 pub(super) fn red_eye(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let d = app.session.develop_of(id).unwrap_or_default();
     // Numeric ownership belongs to the actual bound interaction. The earlier
     // mode/delete controls and commands only gain real-pass action eligibility.
@@ -867,7 +1374,7 @@ pub(super) fn red_eye(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                 }
             }
         });
-        ui.add_space(8.0);
+        ui.add_space(gap.item);
         ui.label(
             egui::RichText::new(crate::i18n::tr("Drag over an eye on the photo; the pupil inside is found automatically."))
                 .color(Tokens::get(ui.ctx()).text_dim),
@@ -942,7 +1449,7 @@ pub(super) fn red_eye(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             if crop_checkbox(ui, "check:redeye.catchlight", "Add Catchlight", &mut on) {
                 let _ = app.run("redeye.catchlight", json!({"index": i, "on": on}));
             }
-            ui.add_space(4.0);
+            ui.add_space(gap.row);
         }
         ui.horizontal(|ui| {
             if text_button(ui, "eyeDelete", crate::i18n::tr("Delete"), false).clicked() && interactive {
@@ -958,7 +1465,7 @@ pub(super) fn red_eye(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
 }
 
 /// Upright that found nothing to correct says why, as a note over the photo.
-fn upright_note(app: &mut LightcraftApp, ctx: &egui::Context, result: Option<&serde_json::Value>) {
+pub(crate) fn upright_note(app: &mut LightcraftApp, ctx: &egui::Context, result: Option<&serde_json::Value>) {
     if let Some(note) = result.and_then(|r| r.get("note")).and_then(serde_json::Value::as_str) {
         app.toast_for(ctx, note.to_string(), 8.0);
     }

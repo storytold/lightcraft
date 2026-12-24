@@ -12,8 +12,8 @@ use crate::headless::Headless;
 use crate::{LightcraftApp, Services};
 
 /// Serves one flat 256 px PNG for every tile and records the URLs asked for.
-struct FakeTiles {
-    urls: Mutex<Vec<String>>,
+pub(super) struct FakeTiles {
+    pub(super) urls: Mutex<Vec<String>>,
     png: Vec<u8>,
 }
 
@@ -30,7 +30,7 @@ impl lightcraft_engine::map::Transport for FakeTiles {
     }
 }
 
-fn fake() -> Arc<FakeTiles> {
+pub(super) fn fake() -> Arc<FakeTiles> {
     use lightcraft_codecs::{EncodeImage, EncodeMeta, Samples, encode_png};
     let data: Vec<u8> = (0..256 * 256).flat_map(|_| [40u8, 160, 90, 255]).collect();
     let png = encode_png(&EncodeImage::new(256, 256, 4, Samples::U8(&data)), &EncodeMeta::default()).unwrap();
@@ -147,6 +147,18 @@ fn a_click_opens_the_map_view_there_from_the_same_tiles() {
     unique.sort();
     unique.dedup();
     assert_eq!(unique.len(), urls.len(), "a tile the small map loaded isn't fetched again: {urls:?}");
+}
+
+/// Full screen shows the photo alone, so the map it covers asks for nothing (#6632).
+#[test]
+fn nothing_is_wanted_for_it_in_full_screen() {
+    let (mut h, _) = demo("info-full", fake());
+    settle_tiles(&mut h);
+    assert!(h.app.session.map.service().unwrap().stats().wanted > 0);
+    h.app.run("view.fullScreenPreview", json!({})).unwrap();
+    frames(&mut h, 4);
+    assert!(h.app.ui.fullscreen);
+    assert_eq!(h.app.session.map.service().unwrap().stats().wanted, 0, "no map on screen: nothing wanted");
 }
 
 /// Off screen (the Info panel closed, or the map below its fold) the small map asks for nothing, so

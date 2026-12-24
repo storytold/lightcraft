@@ -3,8 +3,9 @@
 
 use super::{
     Color32, ControlSpec, Icon, LightcraftApp, Pos2, Rect, RichText, Section, Sense, Stroke, Tokens, Track, control, paint, pos2, slider, sub_title,
-    text_button, vec2,
+    text_button, text_button_quiet, vec2,
 };
+use craft::theme::TypeRole;
 use lightcraft_develop::DevelopSettings;
 use serde_json::json;
 
@@ -13,7 +14,8 @@ use serde_json::json;
 pub(super) fn lens_blur(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings) {
     let t = Tokens::get(ui.ctx());
     let b = &d.lens_blur;
-    egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 4, bottom: 4 }).show(ui, |ui| {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    egui::Frame::NONE.inner_margin(crate::widgets::panel_row(ui)).show(ui, |ui| {
         lens_blur_apply(app, ui, b);
     });
     control(app, ui, d, "lensBlur.amount", b.enabled);
@@ -25,15 +27,16 @@ pub(super) fn lens_blur(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopS
     if !lens_blur_measuring(ui) && app.ui.tool == "lensBlurShape" && (!b.enabled || has_mask || b.shape == lightcraft_develop::FocusShape::Auto) {
         app.ui.tool.clear();
     }
-    egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 6, bottom: 4 }).show(ui, |ui| ui.add_enabled_ui(b.enabled, |ui| {
+    egui::Frame::NONE.inner_margin(crate::widgets::panel_row(ui)).show(ui, |ui| ui.add_enabled_ui(b.enabled, |ui| {
         lens_blur_focus(app, ui, d);
         // without a focus mask: the focus area's shape (the estimate, or a fixed one), which can
         // be moved and resized on the photo
         if !has_mask {
-            ui.add_space(4.0);
+            ui.add_space(gap.row);
             focus_shape_row(app, ui, b);
             if b.shape != lightcraft_develop::FocusShape::Auto {
                 let active = app.ui.tool == "lensBlurShape";
+                ui.add_space(gap.row);
                 let r = text_button(ui, "lensBlurEditShape", "Move & Resize", active).on_hover_text(crate::i18n::tr(
                     "Drag the shape on the photo to move it; drag its side or bottom handle to stretch it. A shape button puts it back in the middle.",
                 ));
@@ -44,7 +47,7 @@ pub(super) fn lens_blur(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopS
         }
         // the AI subject search runs only when asked: it takes a while on the CPU, and the
         // automatic estimate stays until then
-        ui.add_space(4.0);
+        ui.add_space(gap.row);
         let r = text_button(ui, "lensBlurFindSubject", "Find Subject", false).on_hover_text(crate::i18n::tr(
             "Select the subject with AI (SAM 3), starting where the camera focused when the file records it, and keep it in focus",
         ));
@@ -62,19 +65,19 @@ pub(super) fn lens_blur(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopS
         if waiting && app.session.segmenter.busy() {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label(RichText::new(crate::i18n::tr("Finding the subject… The first time on a photo takes a while.")).size(11.0).color(t.text));
+                ui.label(RichText::new(crate::i18n::tr("Finding the subject… The first time on a photo takes a while.")).font(Tokens::role(ui, TypeRole::Caption)).color(t.text));
             });
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
         } else if waiting {
             ui.label(
                 RichText::new(crate::i18n::tr("The subject wasn't selected. Try Find Subject again, or click it in Masking (M)."))
-                    .size(11.0)
+                    .font(Tokens::role(ui, TypeRole::Caption))
                     .color(t.text),
             );
         }
         ui.label(
             RichText::new(crate::i18n::tr("Refine it in Masking (M): + → Object adds what was missed, − → Object leaves a part out."))
-                .size(11.0)
+                .font(Tokens::role(ui, TypeRole::Caption))
                 .color(t.text_dim),
         );
     }));
@@ -118,13 +121,13 @@ fn lens_blur_focus(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettin
     let t = Tokens::get(ui.ctx());
     let b = &d.lens_blur;
     ui.horizontal(|ui| {
-        ui.label(RichText::new(crate::i18n::tr("In Focus")).font(t.font(13.0)).color(t.text_dim));
+        ui.label(RichText::new(crate::i18n::tr("In Focus")).font(Tokens::role(ui, TypeRole::Body)).color(t.text_dim));
         let chosen = b.focus_mask.and_then(|id| d.masks.iter().find(|m| m.id == id));
         // without a mask: the subject estimate, or the fixed shape chosen below
         let auto = b.shape == lightcraft_develop::FocusShape::Auto;
         let none = if auto { crate::i18n::tr("Subject") } else { crate::i18n::tr(b.shape.label()) };
         let shown = chosen.map_or_else(|| none.to_string(), |m| m.name.clone());
-        let r = crate::widgets::dropdown(ui, "lensBlurFocus", &shown, t.font(14.0), t.text_label);
+        let r = crate::widgets::dropdown(ui, "lensBlurFocus", &shown, Tokens::role(ui, TypeRole::Body), t.text_label);
         let r = r.on_hover_text(crate::i18n::tr("What stays sharp: the photo's subject, or the selection of one of its masks"));
         let mut pick: Option<Option<u32>> = None;
         let enabled = ui.is_enabled();
@@ -214,22 +217,23 @@ fn focus_shape_row(app: &mut LightcraftApp, ui: &mut egui::Ui, b: &lightcraft_de
                 .to_owned(),
             )
     };
-    ui.label(RichText::new(crate::i18n::tr("Shape")).font(t.font(13.0)).color(t.text_dim));
+    ui.label(RichText::new(crate::i18n::tr("Shape")).font(Tokens::role(ui, TypeRole::Body)).color(t.text_dim));
     let face = FocusShape::ALL
         .into_iter()
         .enumerate()
         .fold(vec2(36.0, 28.0), |size, (index, shape)| size.max(button(index, shape).measure_in(ui, Proposal::Ideal)));
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let width = ui.available_width().min((ui.clip_rect().right() - ui.cursor().left()).max(1.0));
-    let columns = if 4.0 * face.x + 12.0 <= width {
+    let columns = if 4.0 * face.x + 3.0 * gap.inline <= width {
         4
-    } else if 2.0 * face.x + 4.0 <= width {
+    } else if 2.0 * face.x + gap.inline <= width {
         2
     } else {
         1
     };
     for (row, shapes) in FocusShape::ALL.chunks(columns).enumerate() {
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().item_spacing.x = gap.inline;
             for (column, shape) in shapes.iter().copied().enumerate() {
                 let (rect, _) = ui.allocate_exact_size(face, Sense::hover());
                 if !real {
@@ -282,7 +286,7 @@ fn paint_focus_shape(p: &egui::Painter, r: Rect, shape: lightcraft_develop::Focu
 fn lens_blur_brush(app: &mut LightcraftApp, ui: &mut egui::Ui, b: &lightcraft_develop::LensBlur) {
     let on = b.enabled;
     sub_title(ui, crate::i18n::tr("Brush Refinement"));
-    egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 0, bottom: 4 }).show(ui, |ui| {
+    egui::Frame::NONE.inner_margin(crate::widgets::panel_row(ui)).show(ui, |ui| {
         ui.add_enabled_ui(on, |ui| {
             ui.horizontal(|ui| {
                 for (tool, label, tip) in
@@ -296,7 +300,7 @@ fn lens_blur_brush(app: &mut LightcraftApp, ui: &mut egui::Ui, b: &lightcraft_de
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let painted = !b.focus_strokes.is_empty() || !b.blur_strokes.is_empty();
-                    if text_button(ui, "lensBlurBrushReset", "Reset", false)
+                    if text_button_quiet(ui, "lensBlurBrushReset", "Reset", false)
                         .on_hover_text(crate::i18n::tr("Remove the strokes of both brushes"))
                         .clicked()
                         && painted

@@ -51,9 +51,9 @@ impl CurveInput {
         s.curve = self.predecessors(&s.curve);
         s.grain = Default::default();
         if s.process.process() >= lightcraft_develop::Process::V18 {
-            // sampled right after the curve stage: the colour tools and the vignette come later (review on #4076)
+            // sampled right after the curve stage: the colour tools and the vignette come later (review on #4076);
+            // the mixer stays, it runs before the curve stage
             s.color = Default::default();
-            s.mixer = Default::default();
             s.grading = Default::default();
             s.vignette = Default::default();
         }
@@ -99,24 +99,20 @@ pub fn render(
     Ok(crate::render_impl(crate::Src::Shared(src), info, settings, &request, cache, Some(input)))
 }
 
-pub(crate) fn finish(
-    p: &crate::Prepared,
-    settings: &DevelopSettings,
-    frame: &crate::geometry::Frame,
-    info: &SourceInfo,
-    request: &RenderRequest,
-    input: CurveInput,
-) -> Rendered {
+pub(crate) fn finish(p: &crate::Prepared, plan: &crate::Plan<'_>, info: &SourceInfo, request: &RenderRequest, input: CurveInput) -> Rendered {
+    let settings = &*plan.settings;
     let (w, h) = (p.img.width, p.img.height);
     let mut fp = FinishParams::new(FinishParamsInput {
         settings,
-        frame,
+        frame: &plan.frame,
         info,
         image_size: (w, h),
         px_per_long: p.px_per_long,
         air_pre: p.air,
+        hs_range: p.hs_range,
         space: request.space,
         draft: request.quality == crate::Quality::Draft,
+        profile_look_applied: plan.profile_look_applied,
     });
     fp.proof = request.proof.map(|proof| proof.params(request.space));
     if let Some(display) = &request.display {

@@ -40,9 +40,14 @@ pub fn start(port: u16, ctx: egui::Context) -> Receiver<ControlRequest> {
     rx
 }
 
+/// The connections `incoming` accepts, calling `wait` after each failed accept.
+fn accepted<T>(incoming: impl Iterator<Item = std::io::Result<T>>, mut wait: impl FnMut()) -> impl Iterator<Item = T> {
+    incoming.filter_map(move |conn| conn.map_err(|_| wait()).ok())
+}
+
 fn accept_loop(listener: TcpListener, tx: Sender<ControlRequest>, ctx: egui::Context) {
     let open = Arc::new(AtomicUsize::new(0));
-    for stream in listener.incoming().flatten() {
+    for stream in accepted(listener.incoming(), || std::thread::sleep(ACCEPT_RETRY)) {
         let _ = spawn_connection(stream, tx.clone(), ctx.clone(), Arc::clone(&open), IDLE_TIMEOUT);
     }
 }
@@ -74,6 +79,10 @@ fn spawn_connection(
         }
     }
 }
+
+/// How long the accept loop waits after a failed accept. Accepting can keep failing, for example while the app has
+/// no file descriptors left, and retrying at once would keep a core busy until it recovers.
+const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 
 /// Five minutes allows pauses between automation commands without retaining abandoned slots forever.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
@@ -351,6 +360,18 @@ mod tests {
         let connection = Connection::new(&open, Duration::from_secs(1), |c| c.shutdown(std::net::Shutdown::Write).unwrap());
         let name = connection.worker.as_ref().and_then(|w| w.thread().name().map(String::from));
         assert_eq!(name.as_deref(), Some("lc-control-conn"));
+    }
+
+    /// Issue #5397: a failed accept is followed by a wait before the next one, so a listener that keeps failing (no file
+    /// descriptors left) doesn't spin on a core, and the connections around the failures still come through.
+    #[test]
+    fn a_failed_accept_waits_before_the_next() {
+        let failed = || Err(std::io::Error::other("no file descriptors left"));
+        let incoming = vec![failed(), Ok(1), failed(), failed(), Ok(2)];
+        let mut waits = 0;
+        let connections: Vec<i32> = accepted(incoming.into_iter(), || waits += 1).collect();
+        assert_eq!(connections, [1, 2]);
+        assert_eq!(waits, 3, "one wait per failed accept");
     }
 
     #[test]

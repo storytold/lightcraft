@@ -1,0 +1,312 @@
+name: Windows gate (xwin cross-compile)
+
+# Builds the Windows test binaries once on a Linux runner (cross-compiling with `xwin`, `clang-cl`
+# and `lld-link`), runs Windows clippy there too, and has the 4 test shards on `windows-latest`
+# only run the prebuilt binaries: no Windows runner spends time compiling. Called by ci-windows.yml.
+# The job display names match craft-common-actions' gate.yml (`build`, `lint`, `test k/4`,
+# `gate`, each `(windows-latest)`), so the check names `gate-windows / ...` that branch protection
+# and the nightly policy see stay the same.
+#
+# The shards run `cargo xtask ci --shard K/4 --prebuilt DIR` (xtask/src/ci_prebuilt.rs), the same
+# libtest runs as before, sharded by xtask/shard-map.json. Doctests and the Linux-only checks stay
+# in ci.yml: doctests cannot be cross-compiled into a test binary.
+on:
+  workflow_call:
+    inputs:
+      packages:
+        description: "Space-separated workspace packages to lint and test"
+        type: string
+        required: true
+      affected:
+        description: "Test only the packages the pull request's change affects (ci --shard --affected)"
+        type: boolean
+        required: false
+        default: false
+      craft-fonts-ref:
+        description: "Commit SHA of storytold/craft-fonts"
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "10"
+  RUST_BACKTRACE: "1"
+  # Stripped test builds and no dev-profile line tables: smaller binaries, faster links.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_PROFILE_TEST_STRIP: symbols
+  # The xwin tool and the Windows SDK and CRT it splats are pinned: the cache key names all three,
+  # and splat takes the SDK and CRT from these values, so a new release is picked up by a new key.
+  # Latest in the Visual Studio manifest when pinned: SDK Win11SDK_10.0.26100, CRT 14.44.17.14.
+  # xwin 0.10.0 takes --sdk-version and --crt-version on the top-level command, before `splat`
+  # (`splat --help` does not list them).
+  XWIN_VERSION: "0.10.0"
+  XWIN_SDK_VERSION: "10.0.26100"
+  XWIN_CRT_VERSION: "14.44.17.14"
+  WINDOWS_TARGET: x86_64-pc-windows-msvc
+
+jobs:
+  build:
+    name: build (windows-latest)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Free disk space
+        run: |
+          nohup sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL </dev/null >/dev/null 2>&1 &
+
+      - name: Check out craft-fonts
+        uses: storytold/craft-common-actions/actions/checkout-craft-fonts@main
+        with:
+          ref: ${{ inputs.craft-fonts-ref }}
+
+      # The fonts are embedded when the engine is built, so the Windows shards need no checkout of them;
+      # required, as the gate's require-craft-fonts, so a build that drops them fails here.
+      - name: Export craft-fonts environment
+        run: |
+          echo "CRAFT_FONTS_DIR=$GITHUB_WORKSPACE/craft-fonts" >> "$GITHUB_ENV"
+          echo "CRAFT_FONTS_REQUIRED=1" >> "$GITHUB_ENV"
+
+      - name: Install clang, lld and nasm
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld llvm nasm
+          if ! command -v clang-cl >/dev/null 2>&1; then
+            sudo ln -sf "$(which clang)" /usr/local/bin/clang-cl
+          fi
+
+      - name: Install xwin
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: xwin@${{ env.XWIN_VERSION }}
+
+      - name: Cache xwin Windows SDK
+        id: xwin-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/xwin
+          key: xwin-${{ env.XWIN_VERSION }}-sdk-${{ env.XWIN_SDK_VERSION }}-crt-${{ env.XWIN_CRT_VERSION }}-x86_64-msvc
+
+      - name: Splat Windows SDK via xwin
+        if: steps.xwin-cache.outputs.cache-hit != 'true'
+        run: xwin --accept-license --sdk-version "$XWIN_SDK_VERSION" --crt-version "$XWIN_CRT_VERSION" splat --output /tmp/xwin
+
+      - id: rust
+        uses: storytold/craft-common-actions/actions/rust-channel@main
+        with:
+          targets: ${{ env.WINDOWS_TARGET }}
+
+      - name: Install Rust
+        env:
+          TOOLCHAIN: ${{ steps.rust.outputs.toolchain }}
+        run: |
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --no-self-update --target "$WINDOWS_TARGET"
+          rustup default "$TOOLCHAIN"
+          rustc --version
+
+      - name: Cross-compile the Windows test binaries
+        env:
+          PACKAGES: ${{ inputs.packages }}
+          CC_x86_64_pc_windows_msvc: clang-cl
+          CXX_x86_64_pc_windows_msvc: clang-cl
+          AR_x86_64_pc_windows_msvc: llvm-lib
+          CFLAGS_x86_64_pc_windows_msvc: "-Wno-unused-command-line-argument -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH /imsvc/tmp/xwin/crt/include /imsvc/tmp/xwin/sdk/include/ucrt /imsvc/tmp/xwin/sdk/include/um /imsvc/tmp/xwin/sdk/include/shared"
+          CXXFLAGS_x86_64_pc_windows_msvc: "-Wno-unused-command-line-argument -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH /imsvc/tmp/xwin/crt/include /imsvc/tmp/xwin/sdk/include/ucrt /imsvc/tmp/xwin/sdk/include/um /imsvc/tmp/xwin/sdk/include/shared"
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: lld-link
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-Lnative=/tmp/xwin/crt/lib/x86_64 -Lnative=/tmp/xwin/sdk/lib/um/x86_64 -Lnative=/tmp/xwin/sdk/lib/ucrt/x86_64 -Clink-arg=/OPT:NOICF -Clink-arg=/DEBUG:NONE"
+        run: |
+          set -euo pipefail
+          pkgs=()
+          for pkg in $PACKAGES; do pkgs+=(-p "$pkg"); done
+          dir="$RUNNER_TEMP/wintests"
+          cargo xtask ci --build-tests "$dir" --target "$WINDOWS_TARGET" "${pkgs[@]}"
+          # xtask itself, which runs the shards on Windows
+          cargo build -p xtask --target "$WINDOWS_TARGET" --locked
+          cp "target/$WINDOWS_TARGET/debug/xtask.exe" "$dir/xtask.exe"
+          ls -lh "$dir" "$dir/bin"
+
+      - name: Lockfile unchanged
+        run: git diff --exit-code -- Cargo.lock
+
+      - name: Upload Windows test binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-tests
+          path: ${{ runner.temp }}/wintests
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  lint:
+    name: lint (windows-latest)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Free disk space
+        run: |
+          nohup sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL </dev/null >/dev/null 2>&1 &
+
+      - name: Check out craft-fonts
+        uses: storytold/craft-common-actions/actions/checkout-craft-fonts@main
+        with:
+          ref: ${{ inputs.craft-fonts-ref }}
+
+      - name: Export craft-fonts environment
+        run: |
+          echo "CRAFT_FONTS_DIR=$GITHUB_WORKSPACE/craft-fonts" >> "$GITHUB_ENV"
+          echo "CRAFT_FONTS_REQUIRED=1" >> "$GITHUB_ENV"
+
+      - name: Install clang, lld and nasm
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld llvm nasm
+          if ! command -v clang-cl >/dev/null 2>&1; then
+            sudo ln -sf "$(which clang)" /usr/local/bin/clang-cl
+          fi
+
+      - name: Install xwin
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: xwin@${{ env.XWIN_VERSION }}
+
+      - name: Cache xwin Windows SDK
+        id: xwin-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/xwin
+          key: xwin-${{ env.XWIN_VERSION }}-sdk-${{ env.XWIN_SDK_VERSION }}-crt-${{ env.XWIN_CRT_VERSION }}-x86_64-msvc
+
+      - name: Splat Windows SDK via xwin
+        if: steps.xwin-cache.outputs.cache-hit != 'true'
+        run: xwin --accept-license --sdk-version "$XWIN_SDK_VERSION" --crt-version "$XWIN_CRT_VERSION" splat --output /tmp/xwin
+
+      - id: rust
+        uses: storytold/craft-common-actions/actions/rust-channel@main
+        with:
+          targets: ${{ env.WINDOWS_TARGET }}
+
+      - name: Install Rust
+        env:
+          TOOLCHAIN: ${{ steps.rust.outputs.toolchain }}
+        run: |
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --no-self-update --component clippy --target "$WINDOWS_TARGET"
+          rustup default "$TOOLCHAIN"
+          rustc --version
+
+      - name: Run Windows clippy on Linux
+        env:
+          PACKAGES: ${{ inputs.packages }}
+          CC_x86_64_pc_windows_msvc: clang-cl
+          CXX_x86_64_pc_windows_msvc: clang-cl
+          AR_x86_64_pc_windows_msvc: llvm-lib
+          CFLAGS_x86_64_pc_windows_msvc: "-Wno-unused-command-line-argument -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH /imsvc/tmp/xwin/crt/include /imsvc/tmp/xwin/sdk/include/ucrt /imsvc/tmp/xwin/sdk/include/um /imsvc/tmp/xwin/sdk/include/shared"
+          CXXFLAGS_x86_64_pc_windows_msvc: "-Wno-unused-command-line-argument -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH /imsvc/tmp/xwin/crt/include /imsvc/tmp/xwin/sdk/include/ucrt /imsvc/tmp/xwin/sdk/include/um /imsvc/tmp/xwin/sdk/include/shared"
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: lld-link
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-Lnative=/tmp/xwin/crt/lib/x86_64 -Lnative=/tmp/xwin/sdk/lib/um/x86_64 -Lnative=/tmp/xwin/sdk/lib/ucrt/x86_64 -Clink-arg=/OPT:NOICF -Clink-arg=/DEBUG:NONE"
+        run: |
+          set -euo pipefail
+          pkgs=()
+          for pkg in $PACKAGES; do pkgs+=(-p "$pkg"); done
+          cargo clippy --target "$WINDOWS_TARGET" "${pkgs[@]}" --all-targets --keep-going -- -D warnings
+
+      - name: Lockfile unchanged
+        run: git diff --exit-code -- Cargo.lock
+
+  test:
+    needs: build
+    name: test ${{ matrix.shard }}/4 (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: audit
+
+      # The shard map, the test data files and the sources some tests read. With `affected`, two
+      # commits of history: HEAD^1 is the pull request's base (`--base HEAD^1`).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ inputs.affected && 2 || 1 }}
+
+      - name: Download Windows test binaries
+        id: download
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-tests
+          path: ${{ runner.temp }}/wintests
+
+      - name: Explain how to recover an expired bundle
+        if: failure() && steps.download.outcome == 'failure'
+        run: echo "::error::Windows test binaries expire after one day. If the artifact expired, re-run all jobs to rebuild it."
+
+      - name: Run Windows test shard ${{ matrix.shard }}/4
+        shell: bash
+        env:
+          PACKAGES: ${{ inputs.packages }}
+          AFFECTED: ${{ inputs.affected }}
+          SHARD: ${{ matrix.shard }}
+          # xtask finds the workspace root from the runtime CARGO_MANIFEST_DIR that `cargo xtask` sets.
+          # RUST_MIN_STACK is `[env]` in .cargo/config.toml, which cargo applies and a prebuilt xtask run
+          # outside cargo does not (xtask also reads it from there; keep the two equal).
+          RUST_MIN_STACK: "16777216"
+          # `--affected` only needs `cargo metadata --no-deps`: the runner's own toolchain does,
+          # without downloading the pinned one for rust-toolchain.toml.
+          RUSTUP_TOOLCHAIN: stable
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/wintests"
+          CARGO_MANIFEST_DIR="$(cygpath -w "$PWD/xtask")"
+          export CARGO_MANIFEST_DIR
+          # Tests find their files through the CARGO_MANIFEST_DIR xtask sets when it runs them
+          # (lightcraft_testkit::manifest_dir), not the Linux build path baked in by `env!`.
+          pkgs=()
+          for pkg in $PACKAGES; do pkgs+=(-p "$pkg"); done
+          extra=()
+          if [ "$AFFECTED" = true ]; then extra=(--affected --base HEAD^1); fi
+          "$dir/xtask.exe" ci --shard "$SHARD/4" --prebuilt "$dir" "${pkgs[@]}" "${extra[@]}"
+
+  gate:
+    needs: [lint, build, test]
+    if: always()
+    name: gate (windows-latest)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check Windows gate result
+        env:
+          LINT_RESULT: ${{ needs.lint.result }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          TEST_RESULT: ${{ needs.test.result }}
+        run: |
+          echo "lint=$LINT_RESULT build=$BUILD_RESULT test=$TEST_RESULT"
+          [ "$LINT_RESULT" = "success" ] && [ "$BUILD_RESULT" = "success" ] && [ "$TEST_RESULT" = "success" ]

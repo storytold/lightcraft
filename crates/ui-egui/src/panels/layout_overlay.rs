@@ -9,6 +9,7 @@
 //! be read says so at the canvas' bottom left. Graphics larger than [`MAX_SIDE`] are scaled down
 //! once, premultiplied so transparent edges stay clean.
 
+use craft::theme::TypeRole;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use egui::{Color32, Rect, pos2, vec2};
@@ -146,12 +147,13 @@ pub fn draw(app: &LightcraftApp, p: &egui::Painter, photo: Rect) {
         let r = fit(photo, tex.size());
         let matte = li.matte.clamp(0.0, 1.0);
         if matte > 0.0 {
-            let veil = Color32::from_black_alpha((matte * 255.0).round() as u8);
+            let veil = Tokens::get(p.ctx()).shade((matte * 255.0).round() as u8);
             for strip in outside(photo, r) {
                 p.rect_filled(strip, 0.0, veil);
             }
         }
         let alpha = (li.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+        // a texture tint: the graphic's own colours at the chosen opacity
         p.image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::from_white_alpha(alpha));
         register_geometry(&ctx, "canvas:layoutImage", r.intersect(p.clip_rect()));
     }
@@ -160,17 +162,17 @@ pub fn draw(app: &LightcraftApp, p: &egui::Painter, photo: Rect) {
 
 /// Why the layout image isn't shown, at the canvas' bottom left.
 fn note(p: &egui::Painter, why: &str) {
-    let t = Tokens::get(p.ctx());
     let canvas = p.clip_rect();
     let lines = [crate::i18n::tr("The layout image can't be shown"), why];
     let mut y = canvas.bottom() - 14.0;
+    let t = Tokens::get(p.ctx());
     for (i, l) in lines.iter().enumerate().rev() {
-        let font = if i == 0 { t.semibold(13.0) } else { t.font(12.0) };
-        let g = p.layout_no_wrap(l.to_string(), font, Color32::WHITE);
+        let font = Tokens::role_ctx(p.ctx(), if i == 0 { TypeRole::BodyStrong } else { TypeRole::Body });
+        let g = p.layout_no_wrap(l.to_string(), font, t.photo_mark);
         y -= g.size().y;
         let at = pos2(canvas.left() + 14.0, y);
-        p.galley(at + vec2(1.0, 1.0), g.clone(), Color32::from_black_alpha(200));
-        p.galley(at, g, Color32::WHITE);
+        p.galley(at + vec2(1.0, 1.0), g.clone(), t.shade(200));
+        p.galley(at, g, t.photo_mark);
         y -= 3.0;
     }
     register_geometry(p.ctx(), "canvas:layoutImageError", Rect::from_min_max(pos2(canvas.left(), y), pos2(canvas.left() + 360.0, canvas.bottom())));

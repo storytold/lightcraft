@@ -62,7 +62,8 @@ fn before_to_after(s: &mut Session, swap: bool) -> Result<Value> {
     let photo = s.catalog.photo(id).ok_or_else(|| bad(c, "no photo"))?;
     let after = photo.develop.clone();
     let before = s.before.get(&id).map(|b| (**b).clone()).unwrap_or_else(|| photo.import_defaults());
-    s.set_develop(id, before, if swap { "Swap Before and After" } else { "Copy Before to After" })?;
+    // (the before side shows its own white balance, Auto numbers included: they are restored as they are)
+    s.set_develop_keeping_wb(id, before, if swap { "Swap Before and After" } else { "Copy Before to After" })?;
     if swap {
         s.before.insert(id, after);
     }

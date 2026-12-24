@@ -98,19 +98,11 @@ fn crop_overlay_dropdown_is_translated() {
 }
 
 /// Like White Balance, a mode dropdown is as wide as the chosen item, so the chevron follows the
-/// text instead of leaving a gap after a short name.
+/// text instead of leaving a gap after a short name. (The Crop panel's Overlay and Perspective
+/// Correction menus are boxed and fill their row, so this is checked on the Remove mode, which
+/// keeps the borderless form.)
 #[test]
 fn a_mode_dropdown_fits_the_chosen_item() {
-    let mut h = detail("panel.crop");
-    for (id, short, long) in [("cropOverlay", "thirds", "golden"), ("upright", "off", "vertical")] {
-        choose(&mut h, id, short);
-        let narrow = rect(&h, &format!("dropdown:{id}")).width();
-        choose(&mut h, id, long);
-        let wide = rect(&h, &format!("dropdown:{id}")).width();
-        assert!(narrow < wide, "{id}: {short} ({narrow}) is narrower than {long} ({wide})");
-        choose(&mut h, id, short);
-        assert_eq!(rect(&h, &format!("dropdown:{id}")).width(), narrow, "{id}: back to {short}");
-    }
     let mut h = detail("panel.remove");
     choose(&mut h, "removeMode", "none");
     let narrow = rect(&h, "dropdown:removeMode").width();

@@ -12,7 +12,7 @@ use lightcraft_engine::export::{ExportOptions, Resize};
 use serde_json::json;
 
 use super::{LIMIT_KB, QUALITY, START_NUMBER, WM_IMAGE_WIDTH, WM_INSET_X, WM_INSET_Y, WM_OPACITY, WM_POSITIONS, WM_SIZE};
-use super::{LightcraftApp, Tokens, export_dialog_params, export_size, preset_lzw_note, tiff_lzw_note, watermark_preview};
+use super::{LightcraftApp, Tokens, export_dialog_params, export_size, preset_lzw_note, size_limit_tight, tiff_lzw_note, watermark_preview};
 use crate::dialogs::frame::trailing_button_row;
 use crate::state::Dialog;
 
@@ -24,9 +24,13 @@ fn register(id: impl Into<String>, response: &egui::Response) {
 }
 
 pub(super) fn field<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    const LABEL_H: f32 = 24.0;
     ui.horizontal(|ui| {
-        ui.allocate_ui_with_layout(egui::vec2(super::LABEL_W, 24.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.allocate_ui_with_layout(egui::vec2(super::LABEL_W, LABEL_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
             ui.set_min_width(super::LABEL_W);
+            // The cell otherwise keeps only its text's height, so a row with a shorter control measured less than
+            // it draws and the dialog's scroll ended before its last row (#6664).
+            ui.set_min_height(LABEL_H);
             Text::new(crate::i18n::tr(label).to_owned()).shade(Shade::Muted).show(ui);
         });
         add(ui)
@@ -174,26 +178,32 @@ fn naming_tags(ui: &mut egui::Ui) -> bool {
 
 /// The body of the Export dialog.
 pub(super) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     if craft::ui::runtime::measure::active(ui.ctx()) {
         ui.disable();
     }
-    let Dialog::Export { opts, full_size, resize, preset_name, limit_kb, dir } = dlg else { return };
-    let n = app.session.selection.ids.len().max(1);
+    let Dialog::Export { opts, full_size, resize, preset_name, limit_kb, dir, photos } = dlg else { return };
+    let n = photos.as_ref().map_or_else(|| app.session.selection.ids.len().max(1), |(_, ids)| ids.len());
     ui.label(egui::RichText::new(crate::i18n::tr_format!("{n} photo{}", if n == 1 { "" } else { "s" }, n = n)).color(t.text_dim));
     export_preset_row(app, ui, opts, full_size, resize, limit_kb);
-    ui.add_space(4.0);
+    ui.add_space(gap.row);
     export_format_rows(ui, t, opts);
     export_color_rows(ui, t, opts);
-    export_quality_rows(ui, opts, limit_kb);
+    export_quality_rows(ui, t, opts, limit_kb);
     if opts.format.is_rendered() {
         export_size(ui, full_size, resize, &mut opts.ppi);
-        export_output_rows(app, ui, opts, *full_size, *resize);
+        let held = photos.as_ref().map(|(_, ids)| ids.as_slice());
+        if opts.format == lightcraft_engine::export::ExportFormat::Jpeg && *limit_kb > 0 && size_limit_tight(app, held, *full_size, resize, *limit_kb)
+        {
+            export_limit_warning(ui, t);
+        }
+        export_output_rows(app, ui, opts, (!*full_size).then_some(*resize), held);
     } else {
         // an original, or a DNG of it, still leaves its location out when this is on (and is refused
         // when its file holds one): the setting stays in view, so it can be seen and turned off
         check(ui, "check:exportRemoveLocation", "Remove location info", &mut opts.remove_location);
     }
-    ui.add_space(4.0);
+    ui.add_space(gap.row);
     export_naming_rows(ui, opts);
     export_destination_rows(app, ui, t, opts, dir);
     export_save_preset_row(app, ui, opts, *full_size, resize, *limit_kb, preset_name);
@@ -282,7 +292,7 @@ fn export_format_rows(ui: &mut egui::Ui, t: &Tokens, opts: &mut ExportOptions) {
         } else {
             "The original files, unchanged, each with an XMP sidecar holding its edits."
         };
-        ui.label(egui::RichText::new(note).color(t.text_dim));
+        ui.label(egui::RichText::new(crate::i18n::tr(note)).color(t.text_dim));
     }
     if opts.format != before {
         // each format starts at its own default depth (TIFF 16-bit, others 8-bit)
@@ -352,7 +362,7 @@ fn export_color_rows(ui: &mut egui::Ui, t: &Tokens, opts: &mut ExportOptions) {
 }
 
 /// Export dialog: quality and the other options of a lossy or JPEG XL file.
-fn export_quality_rows(ui: &mut egui::Ui, opts: &mut ExportOptions, limit_kb: &mut u32) {
+fn export_quality_rows(ui: &mut egui::Ui, t: &Tokens, opts: &mut ExportOptions, limit_kb: &mut u32) {
     use lightcraft_engine::export::ExportFormat as F;
     if opts.format == F::Jxl {
         let tip = "Mathematically lossless: every pixel is kept exactly (larger files)";
@@ -375,11 +385,36 @@ fn export_quality_rows(ui: &mut egui::Ui, opts: &mut ExportOptions, limit_kb: &m
         if num(ui, &LIMIT_KB, &mut k) {
             *limit_kb = k as u32;
         }
+        if *limit_kb > 0 {
+            let note = "The limit picks the highest quality, up to Quality, whose file fits.";
+            ui.label(egui::RichText::new(crate::i18n::tr(note)).color(t.text_dim));
+        }
+    }
+}
+
+/// Export dialog: the caution when a JPEG size limit is tight at the chosen size. Issue #3033: too
+/// few bytes per pixel break skies into flat blocks.
+fn export_limit_warning(ui: &mut egui::Ui, t: &Tokens) {
+    let warn = "At this size the limit leaves little data per pixel, so skies and other smooth areas can turn blotchy. A smaller size or a larger limit keeps more quality.";
+    // the sentence is in the text colour (the caution colour is under 4.5:1 on the light themes);
+    // the mark in front of it carries the caution colour
+    let mut job = egui::text::LayoutJob::default();
+    egui::RichText::new("⚠ ").color(t.caution).append_to(&mut job, ui.style(), egui::FontSelection::Default, egui::Align::LEFT);
+    egui::RichText::new(crate::i18n::tr(warn)).color(t.text).append_to(&mut job, ui.style(), egui::FontSelection::Default, egui::Align::LEFT);
+    let shown = ui.add(egui::Label::new(job).wrap());
+    if crate::panels::detail::host::live(ui) {
+        crate::widgets::announce_live(&shown);
     }
 }
 
 /// Export dialog: sharpening, metadata and the watermark of a rendered photo.
-fn export_output_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut ExportOptions, full_size: bool, resize: Resize) {
+fn export_output_rows(
+    app: &mut LightcraftApp,
+    ui: &mut egui::Ui,
+    opts: &mut ExportOptions,
+    resize: Option<Resize>,
+    photos: Option<&[lightcraft_catalog::PhotoId]>,
+) {
     use lightcraft_engine::export::{MetadataPolicy as M, SharpenAmount as A, SharpenFor as S};
     choice_combo(
         ui,
@@ -399,23 +434,62 @@ fn export_output_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut Exp
         &[(M::All, "All", "all"), (M::AllExceptCamera, "No camera", "noCamera"), (M::Copyright, "Copyright", "copyright"), (M::None, "None", "none")],
         &mut opts.metadata,
     );
-    if !matches!(opts.metadata, M::None | M::Copyright) {
-        check(ui, "check:exportRemoveLocation", "Remove location info", &mut opts.remove_location);
+    // (on one row: the dialog's height is the room it has)
+    ui.horizontal_wrapped(|ui| {
+        if !matches!(opts.metadata, M::None | M::Copyright) {
+            check(ui, "check:exportRemoveLocation", "Remove location info", &mut opts.remove_location);
+        }
+        // the camera's Model and LensModel name the device that made the file unless this is on; only the `All` policy writes
+        // them, and only a format with XMP keeps the device they replace (this block is for rendered formats only)
+        if opts.metadata == M::All && opts.format.carries_xmp() {
+            check(ui, "check:exportFilmCameraAsExif", "Film camera and lens in Exif", &mut opts.film_camera_as_exif);
+        }
+    });
+    export_watermark(app, ui, opts, resize, photos);
+}
+
+/// A batch follows grid order. Avoid rebuilding the ordered selection on every
+/// paint and layout pass of the dialog, especially for a large library.
+fn first_export_photo(app: &mut LightcraftApp, ui: &egui::Ui) -> Option<lightcraft_catalog::PhotoId> {
+    use lightcraft_catalog::PhotoId;
+    use std::sync::Arc;
+    match app.session.selection.ids.as_slice() {
+        [] => return app.session.active(),
+        [id] => return Some(*id),
+        _ => {}
     }
-    export_watermark(app, ui, opts, full_size, resize);
+    let generation = app.session.visible_shared().0;
+    let key = egui::Id::unique("export-watermark-first-photo");
+    type First = (u64, Arc<[PhotoId]>, PhotoId);
+    if let Some((grid, ids, first)) = ui.data(|d| d.get_temp::<First>(key))
+        && grid == generation
+        && ids.as_ref() == app.session.selection.ids.as_slice()
+    {
+        return Some(first);
+    }
+    let first = *crate::control::export_selection(app).first()?;
+    let ids = Arc::<[PhotoId]>::from(app.session.selection.ids.as_slice());
+    ui.data_mut(|d| d.insert_temp(key, (generation, ids, first)));
+    Some(first)
 }
 
 /// Export dialog: the watermark switch, its preview and its settings.
-fn export_watermark(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut ExportOptions, full_size: bool, resize: Resize) {
+fn export_watermark(
+    app: &mut LightcraftApp,
+    ui: &mut egui::Ui,
+    opts: &mut ExportOptions,
+    resize: Option<Resize>,
+    photos: Option<&[lightcraft_catalog::PhotoId]>,
+) {
     let mut wm_on = opts.watermark.is_some();
     if check(ui, "check:exportWatermark", "Watermark", &mut wm_on).changed() {
         opts.watermark = wm_on.then(|| lightcraft_engine::export::Watermark { text: "© ".into(), ..Default::default() });
     }
     let wm_shown = opts.watermark.clone();
-    if !craft::ui::runtime::measure::active(ui.ctx())
-        && let Some(wm) = &wm_shown
+    if wm_shown.is_some()
+        && let Some(id) = photos.map_or_else(|| first_export_photo(app, ui), |ids| ids.first().copied())
     {
-        watermark_preview(app, ui, wm, (!full_size).then_some(resize));
+        watermark_preview(app, ui, opts, resize, id);
     }
     if let Some(wm) = &mut opts.watermark {
         // text, or a graphic (a logo with transparency)
@@ -452,16 +526,7 @@ fn export_watermark(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut Expor
                 &[(false, app.ui.language.tr("Horizontal text")), (true, app.ui.language.tr("Vertical text"))],
                 &mut wm.vertical,
             );
-            field(ui, "Text", |ui| {
-                let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width().max(1.0), 48.0), egui::Sense::hover());
-                let shown = TextField::new(crate::i18n::tr("Text"), Bind::bound(&mut wm.text))
-                    .id_salt("export-watermark-text")
-                    .lines(2)
-                    .limit(None)
-                    .placeholder(crate::i18n::tr("© Your Name"))
-                    .show_at(ui, rect);
-                register("field:exportWmText", &shown.response);
-            });
+            watermark_text(ui, wm);
         }
         choices(ui, "Position", "exportWmAnchor", &WM_POSITIONS, &mut wm.anchor);
         choices(ui, "Rotate", "exportWmRotation", &[(0u16, "0°"), (90, "90°"), (180, "180°"), (270, "270°")], &mut wm.rotation);
@@ -494,6 +559,47 @@ fn export_watermark(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut Expor
         // the preview above was drawn with the old settings
         ui.ctx().request_repaint();
     }
+}
+
+/// Insert a tag at the caret in the template. The preview and each export resolve their own copy.
+fn watermark_text(ui: &mut egui::Ui, wm: &mut lightcraft_engine::export::Watermark) {
+    let entries = [
+        ("{caption}", "Caption"),
+        ("{title}", "Title"),
+        ("{date}", "Capture date"),
+        ("{creator}", "Creator"),
+        ("{copyright}", "Copyright"),
+        ("{filename}", "File name without extension"),
+        ("{file}", "File name with extension"),
+    ]
+    .map(|(tag, label)| Entry::new(tag, crate::i18n::tr(label)).stepped(false).description(tag));
+    field(ui, "Text", |ui| {
+        let height = 48.0;
+        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), height), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let mut chosen = "";
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(90.0, 24.0), egui::Sense::hover());
+            let shown = Select::new(crate::i18n::tr("Insert photo information"), Bind::bound(&mut chosen), &entries)
+                .id_salt("exportWmTags")
+                .placeholder(crate::i18n::tr("Insert…"))
+                .show_at(ui, rect);
+            register("combo:exportWmTags", &shown.response);
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width().max(1.0), height), egui::Sense::hover());
+            let mut field = TextField::new(crate::i18n::tr("Text"), Bind::bound(&mut wm.text))
+                .id_salt("export-watermark-text")
+                .lines(2)
+                .limit(None)
+                .placeholder(crate::i18n::tr("© Your Name"));
+            if !craft::ui::runtime::measure::active(ui.ctx()) && ui.is_enabled() && !chosen.is_empty() {
+                wm.photo_tags = true;
+                field = field.replace_selection(chosen);
+            }
+            register("field:exportWmText", &field.show_at(ui, rect).response);
+        });
+    });
+    check(ui, "check:exportWmPhotoTags", "Use photo tags", &mut wm.photo_tags);
+    Text::new(crate::i18n::tr("Insert turns on photo tags. Tags appear in the image even when metadata is removed. Missing values are blank."))
+        .shade(Shade::Muted)
+        .show(ui);
 }
 
 /// Export dialog: compression and the file name.
@@ -533,7 +639,7 @@ fn export_naming_rows(ui: &mut egui::Ui, opts: &mut ExportOptions) {
     // editor is ported as one unit; replacing only its field would break insertion at the caret.
     let naming_id = egui::Id::unique("export-naming");
     let tags_open = field(ui, "File name", |ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.spacing_mut().item_spacing.x = craft::ui::runtime::env::Env::of(ui).tokens.space.gap.inline;
         // the room the SDK Tags button actually takes (the old reserve was for a smaller native button, which cut
         // the SDK one down to an ellipsis)
         let tags = Button::new(crate::i18n::tr("Tags")).measure_in(ui, Proposal::Ideal).x.ceil();
@@ -677,7 +783,9 @@ fn export_apple_photos_rows(ui: &mut egui::Ui, t: &Tokens, opts: &mut ExportOpti
             text(ui, "field:exportPhotosAlbum", "Album", &mut opts.photos_album, "none");
         });
         ui.label(
-            egui::RichText::new(crate::i18n::tr("The first time, macOS asks whether LightCraft may control Photos.")).size(11.0).color(t.text_dim),
+            egui::RichText::new(crate::i18n::tr("The first time, macOS asks whether LightCraft may control Photos."))
+                .font(Tokens::role(ui, craft::theme::TypeRole::Caption))
+                .color(t.text_dim),
         );
     }
 }
@@ -698,7 +806,7 @@ fn export_save_preset_row(
     limit_kb: u32,
     preset_name: &mut String,
 ) {
-    ui.add_space(4.0);
+    ui.add_space(craft::ui::runtime::env::Env::of(ui).tokens.space.gap.row);
     field(ui, "Save preset", |ui| {
         trailing_button_row(ui, |ui| {
             let named = !preset_name.trim().is_empty();
@@ -775,6 +883,26 @@ mod sdk_export_tests {
         ask(h, "ui.clickWidget", json!({"id": id}));
     }
 
+    /// Wheel the dialog in steps until the widget lies inside its window, settling after each step, as the
+    /// import dialog's tests do. One wheel gesture of the dialog's height is not relied on to land.
+    fn reveal(h: &mut Headless, id: &str) {
+        for _ in 0..30 {
+            let widget = h.app.widgets.iter().find(|(key, _)| key == id).unwrap_or_else(|| panic!("missing {id}")).1;
+            let window = h.app.widgets.iter().find(|(key, _)| key == "dialog:window").unwrap().1;
+            let dy = if widget.bottom() > window.bottom() - 30.0 {
+                -300.0
+            } else if widget.top() < window.top() + 30.0 {
+                300.0
+            } else {
+                return;
+            };
+            ask(h, "ui.move", json!({"x": window.center().x, "y": window.center().y}));
+            ask(h, "ui.scroll", json!({"dy": dy}));
+            assert!(h.settle(T), "the dialog settles after a scroll step");
+        }
+        panic!("{id} could not be scrolled into its window");
+    }
+
     fn choose_format(h: &mut Headless, key: &str) {
         click(h, "dropdown:exportFormat");
         click(h, &format!("exportFormat:{key}"));
@@ -795,6 +923,91 @@ mod sdk_export_tests {
     fn opts(h: &Headless) -> &lightcraft_engine::export::ExportOptions {
         let Some(Dialog::Export { opts, .. }) = &h.app.ui.dialog else { panic!("export draft closed") };
         opts
+    }
+
+    fn preview(h: &Headless, text: &str) -> bool {
+        h.view.accesskit.as_ref().is_some_and(|tree| {
+            tree.nodes.iter().any(|(_, n)| {
+                n.role() == egui::accesskit::Role::Image
+                    && n.label().is_some_and(|label| label.starts_with("Watermark preview") && label.contains(text))
+            })
+        })
+    }
+
+    #[test]
+    fn watermark_preview_follows_grid_order_when_selection_is_reversed() {
+        let (mut h, writes) = fixture();
+        let ids = h.app.session.visible()[..3].to_vec();
+        h.app.session.execute("photo.setMeta", &json!({"ids":[ids[0].0], "caption":"First in grid"})).unwrap();
+        h.app.session.execute("photo.setMeta", &json!({"ids":[ids[1].0], "caption":"First selected"})).unwrap();
+        h.app.session.execute("library.select", &json!({"ids":[ids[1].0, ids[0].0]})).unwrap();
+        let Some(Dialog::Export { opts, .. }) = &mut h.app.ui.dialog else { panic!("export draft closed") };
+        opts.watermark = lightcraft_engine::export::ExportOptions::from_json(&json!({"watermark":{"text":"{caption}","photoTags":true}})).watermark;
+        h.view.ctx.enable_accesskit();
+        assert!(h.step_until(T, |h| preview(h, "First in grid") || preview(h, "First selected")));
+        assert!(preview(&h, "First in grid"));
+        h.app.session.execute("library.select", &json!({"ids":[ids[2].0, ids[1].0]})).unwrap();
+        assert!(h.step_until(T, |h| preview(h, "First selected")));
+        assert!(writes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn watermark_preview_and_export_keep_only_the_rights_drawn_without_metadata() {
+        use lightcraft_engine::export::ExportOptions;
+        let (mut h, writes) = fixture();
+        let Some(Dialog::Export { opts: draft, .. }) = &mut h.app.ui.dialog else { panic!("export draft closed") };
+        *draft = ExportOptions::from_json(&json!({
+            "format":"png", "metadata":"none", "watermark":{"text":"{copyright}","photoTags":true},
+            "rights":{"copyright":"Studio notice", "creator":"Unused creator", "usageTerms":"Unused terms"}
+        }));
+        h.view.ctx.enable_accesskit();
+        assert!(h.step_until(T, |h| preview(h, "Studio notice")));
+        let params = super::export_dialog_params(opts(&h), true, &Resize::long_edge(16), 0);
+        assert_eq!(params["rights"], json!({"copyright":"Studio notice"}));
+        assert!(ExportOptions::from_params(&params).is_ok());
+        assert!(writes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn watermark_preview_uses_the_exported_album_photo_and_keeps_the_template() {
+        let (mut h, writes) = fixture();
+        let selected = h.app.session.selected();
+        let other = h.app.session.visible().iter().copied().find(|id| !selected.contains(id)).unwrap();
+        h.app.session.execute("photo.setMeta", &json!({"ids":[other.0], "caption":"Evening rehearsal"})).unwrap();
+        let Some(Dialog::Export { opts, photos, .. }) = &mut h.app.ui.dialog else { panic!("export draft closed") };
+        *photos = Some((1, vec![other]));
+        opts.watermark = Some(lightcraft_engine::export::Watermark { text: "{caption}".into(), photo_tags: true, ..Default::default() });
+        h.view.ctx.enable_accesskit();
+        assert!(h.step_until(T, |h| preview(h, "Evening rehearsal")));
+        h.app.session.execute("photo.setMeta", &json!({"ids":[other.0], "caption":"First performance"})).unwrap();
+        assert!(h.step_until(T, |h| preview(h, "First performance")));
+        let Some(Dialog::Export { opts, .. }) = &h.app.ui.dialog else { panic!("export draft closed") };
+        assert_eq!(opts.watermark.as_ref().unwrap().text, "{caption}");
+        assert!(writes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn watermark_picker_inserts_a_photo_tag_without_exporting_or_losing_the_prefix() {
+        let (mut h, writes) = fixture();
+        click(&mut h, "check:exportWatermark");
+        // Loading the preview pushes the template into the scrollable part of the dialog.
+        assert!(h.step_until(T, |h| h.app.widgets.iter().any(|(id, _)| id == "image:exportWatermarkPreview")));
+        h.settle(T);
+        reveal(&mut h, "field:exportWmText");
+        // The single-line edit helper commits with Enter, which here would insert a line break.
+        click(&mut h, "field:exportWmText");
+        ask(&mut h, "ui.key", json!({"key":"A", "cmd":true, "ctrl":true}));
+        ask(&mut h, "ui.text", json!({"text":"Proof – "}));
+        assert_eq!(opts(&h).watermark.as_ref().unwrap().text, "Proof – ");
+        click(&mut h, "combo:exportWmTags");
+        ask(&mut h, "ui.key", json!({"key":"Home"}));
+        ask(&mut h, "ui.key", json!({"key":"Enter"}));
+        assert_eq!(opts(&h).watermark.as_ref().unwrap().text, "Proof – {caption}");
+        assert!(opts(&h).watermark.as_ref().unwrap().photo_tags);
+        click(&mut h, "check:exportWmPhotoTags");
+        assert!(!opts(&h).watermark.as_ref().unwrap().photo_tags);
+        assert_eq!(opts(&h).watermark.as_ref().unwrap().text, "Proof – {caption}");
+        assert!(writes.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -1025,6 +1238,7 @@ mod sdk_export_tests {
             preset_name: "Untouched".into(),
             limit_kb: 0,
             dir: "/fixture/unchanged".into(),
+            photos: None,
         };
         let before = draft.clone();
         let undo = app.session.undo.len();

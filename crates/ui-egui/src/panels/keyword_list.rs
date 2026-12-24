@@ -9,7 +9,7 @@ use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::access::SetPosition;
 use craft::ui::runtime::focus::focused_rec;
 use craft::ui::text::TextField;
-use egui::{Align2, Color32, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
+use egui::{Align2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use lightcraft_catalog::keywords::{KeywordInfo, KeywordNode, same};
 use lightcraft_catalog::{Catalog, PhotoId};
 use serde_json::json;
@@ -18,6 +18,7 @@ use crate::LightcraftApp;
 use crate::state::Dialog;
 use crate::theme::Tokens;
 use crate::widgets::register;
+use craft::theme::TypeRole;
 
 mod controls;
 use controls::Face;
@@ -70,6 +71,7 @@ pub(crate) fn reveal(app: &mut LightcraftApp, ctx: &egui::Context, id: &str) -> 
 }
 
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let t = Tokens::get(ui.ctx());
     crate::widgets::divider(ui);
     // the title, where a dragged keyword goes back to the top level
@@ -104,7 +106,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let fid = egui::Id::unique(FILTER);
     let mut filter: String = ui.data(|d| d.get_temp(fid)).unwrap_or_default();
     ui.horizontal(|ui| {
-        ui.add_space(24.0);
+        ui.add_space(crate::widgets::PANEL_LEFT);
         // The field and its real neighboring actions share the SDK's focus ownership.
         // Porting the filter alone strands Tab in the SDK before the native +.
         let width = ui.available_width() - 82.0;
@@ -121,12 +123,12 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         }
     });
     ui.data_mut(|d| d.insert_temp(fid, filter.clone()));
-    ui.add_space(6.0);
+    ui.add_space(gap.stack);
     let (flat, rows) = app.caches.keyword_rows(&app.session.catalog, &filter, &app.ui.keyword_list_open);
     if rows.is_empty() {
         let none = if filter.trim().is_empty() { "No keywords yet" } else { "No keywords match" };
         ui.horizontal(|ui| {
-            ui.add_space(24.0);
+            ui.add_space(crate::widgets::PANEL_LEFT);
             ui.label(egui::RichText::new(crate::i18n::tr(none)).color(t.text_dim));
         });
     }
@@ -178,7 +180,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if !measuring(ui) {
         next.put(ui.ctx());
     }
-    ui.add_space(12.0);
+    ui.add_space(gap.section);
 }
 
 /// What keeps a Keyword List row built while it is out of view, from one pass to the next: the
@@ -358,8 +360,9 @@ pub fn drag_feedback(app: &mut LightcraftApp, ctx: &egui::Context) {
     egui::Area::new(egui::Id::unique("drag-keyword")).order(egui::Order::Tooltip).interactable(false).fixed_pos(at + vec2(14.0, 10.0)).show(
         ctx,
         |ui| {
+            // Drag ghost: the same fixed pill shape as every drag ghost, not a layout gap.
             egui::Frame::NONE.fill(t.accent).corner_radius(10.0).inner_margin(egui::Margin::symmetric(9, 3)).show(ui, |ui| {
-                ui.label(egui::RichText::new(name).color(Color32::WHITE).font(t.semibold(12.0)));
+                ui.label(egui::RichText::new(name).color(t.on_accent).font(Tokens::role(ui, TypeRole::BodyStrong)));
             });
         },
     );
@@ -511,7 +514,7 @@ fn row(app: &mut LightcraftApp, ui: &mut egui::Ui, r: &Row, place: SetPosition, 
         let _ = app.run("photo.setMeta", json!({key: [r.path]}));
     }
     // the count, then the arrow left of it (shown on hover)
-    let count = ui.painter().layout_no_wrap(r.count.to_string(), t.font(12.0), t.text_dim);
+    let count = ui.painter().layout_no_wrap(r.count.to_string(), Tokens::role(ui, TypeRole::Caption), t.text_dim);
     let count_rect = Rect::from_min_size(pos2(inner.right() - 6.0 - count.size().x, cy - count.size().y / 2.0), count.size());
     register(ui, format!("keywordCount:{}", r.path), count_rect);
     ui.painter().galley(count_rect.min, count, t.text_dim);
@@ -532,7 +535,7 @@ fn row(app: &mut LightcraftApp, ui: &mut egui::Ui, r: &Row, place: SetPosition, 
     // the name, cut short before the arrow, leaving room for the dot and the + that follow it
     let is_default = app.session.catalog.default_keyword_parent().as_deref().is_some_and(|k| same(k, r.path));
     let in_shortcut = app.session.catalog.keyword_info(r.path).is_some_and(|i| i.keyword_shortcut);
-    let font = t.font(13.0);
+    let font = Tokens::role(ui, TypeRole::Body);
     let measure = |s: &str| ui.painter().layout_no_wrap(s.to_string(), font.clone(), t.text_label).size().x;
     let marks = if is_default { 10.0 } else { 0.0 } + if in_shortcut { 5.0 + measure("+") } else { 0.0 };
     let room = (arrow.left() - 4.0 - (x + 34.0) - marks).max(0.0);

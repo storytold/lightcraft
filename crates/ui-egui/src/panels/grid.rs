@@ -12,7 +12,7 @@ mod header_tests;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use craft::theme::Variant;
+use craft::theme::{TypeRole, Variant};
 use craft::ui::buttons::Button;
 use craft::ui::contract::{Props as _, Show as _};
 use craft::ui::display::Divider;
@@ -31,7 +31,7 @@ use crate::widgets::register;
 use super::detail::host;
 
 /// Thumbnail render size (pixels, long edge) for a cell of `pts` points.
-fn thumb_px(pts: f32, ppp: f32) -> usize {
+pub(crate) fn thumb_px(pts: f32, ppp: f32) -> usize {
     let px = (pts * ppp).ceil() as usize;
     if px <= 256 {
         256
@@ -218,7 +218,10 @@ impl GridCache {
             Some((k, r)) if *k == key && self.read.as_ref().is_some_and(|read| read.shapes.is_some() == shaped) => r.clone(),
             _ => {
                 stats.view_builds += 1;
-                let dates = key.1.map(|sort| (sort, key.2)).filter(|(sort, by)| lightcraft_catalog::dates::groups_by_date(*sort, *by));
+                // (each photo's own group is the same for Automatic and Day, so the read follows the
+                // list across the two; only the folding below differs)
+                let read_by = if key.2 == GroupBy::Auto { GroupBy::Day } else { key.2 };
+                let dates = key.1.map(|sort| (sort, read_by)).filter(|(sort, by)| lightcraft_catalog::dates::groups_by_date(*sort, *by));
                 let read = match self.read.take() {
                     // (the same list, read at this revision)
                     Some(r) if Arc::ptr_eq(&r.ids, ids) && r.revision == cat.revision && r.dates == dates && r.shapes.is_some() == shaped => r,
@@ -229,7 +232,7 @@ impl GridCache {
                     Some(_) if !ids.is_empty() => {
                         let stacks = self.stacks(stats, cat, key.0);
                         let group = |i: usize, _: PhotoId| read.groups.get(i).and_then(|g| read.names.get(*g as usize)).map_or("", String::as_str);
-                        lightcraft_catalog::dates::date_runs_of(ids, &stacks, group)
+                        lightcraft_catalog::dates::date_runs_of(ids, &stacks, key.2, group)
                     }
                     _ => Vec::new(),
                 });
@@ -327,6 +330,9 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     super::chips::show(app, ui, &chips);
     if app.ui.filter_bar {
         super::filterbar::show(app, ui);
+        if let Some(by) = app.ui.timeline {
+            super::filterbar::timeline::show(app, ui, by);
+        }
     }
     let pages = ui.ctx().data_mut(|d| d.remove_temp::<Vec<f32>>(egui::Id::unique("grid-page-scroll"))).unwrap_or_default();
     app.canvas_rect = Some(ui.max_rect());
@@ -370,11 +376,8 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let target = app.ui.thumb_size;
     let avail_w = ui.available_width() - 8.0;
     let by = resolve_group(app.session.sort.group, target);
-    let group_key = match app.session.source {
-        lightcraft_engine::LibrarySource::RecentlyDeleted => None,
-        lightcraft_engine::LibrarySource::RecentlyAdded => Some(SortKey::ImportDate),
-        _ => Some(app.session.sort.key),
-    };
+    // (a Custom Order left over from an album groups as the capture date it sorts by elsewhere)
+    let group_key = app.session.source.group_key(app.session.view_sort().key);
     let runs_key = (generation, group_key, by);
     let stats = &mut app.caches.grid_stats;
     let runs = app.caches.grid.runs(stats, &app.session.catalog, &ids, runs_key, square);
@@ -402,12 +405,23 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let total_h = lay.height + 12.0;
     let active = app.session.selection.active;
     // bring the active photo into view when it changes (keyboard, click, command) or the grid
-    // comes back on screen; otherwise the scroll position is the user's
-    let scroll_to: Option<Rect> = if follow_active(ui.ctx(), egui::Id::unique("grid-follow-active"), active, app.session.source) {
-        active.and_then(|a| ids.iter().position(|x| *x == a)).and_then(|i| lay.cells.get(i).copied())
-    } else {
-        None
+    // comes back on screen; a new order (sort, reshuffle, grouping) keeps it in view if it was, else
+    // starts at the top; otherwise the scroll position is the user's
+    let seen_key = egui::Id::unique("grid-active-seen");
+    let (was_seen, settle_until) = ui.ctx().data(|d| d.get_temp::<(bool, f64)>(seen_key)).unwrap_or((false, 0.0));
+    let was_in_view = was_seen || ui.ctx().input(|i| i.time) < settle_until;
+    let follow = follow_active(ui.ctx(), egui::Id::unique("grid-follow-active"), Seen::grid(app));
+    let active_cell = match follow {
+        Follow::Stay => None,
+        Follow::Active | Follow::NewOrder => active.and_then(|a| ids.iter().position(|x| *x == a)).and_then(|i| lay.cells.get(i).copied()),
     };
+    let scroll_to: Option<Rect> = match follow {
+        Follow::Active => active_cell,
+        Follow::NewOrder if was_in_view => active_cell,
+        Follow::NewOrder | Follow::Stay => None,
+    };
+    let to_top = follow == Follow::NewOrder && scroll_to.is_none();
+    let mut active_seen = false;
     let mut visible_ids = HashSet::new();
     let mut visited = 0u64;
     // a wheel notch scrolls a third of the grid's height
@@ -426,6 +440,8 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         app.grid_scroll = Some(viewport.top());
         if let Some(r) = scroll_to {
             ui.scroll_to_rect(r.translate(origin.to_vec2()), None);
+        } else if to_top {
+            ui.scroll_to_rect(Rect::from_min_size(origin, vec2(1.0, 1.0)), Some(egui::Align::Min));
         }
         // only the rows on screen and a screen above and below it (their thumbnails are prefetched)
         let prefetch = viewport.expand2(vec2(0.0, viewport.height()));
@@ -439,6 +455,7 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 visible_ids.insert(id);
                 let r = rect.translate(origin.to_vec2());
                 let onscreen = rect.intersects(viewport);
+                active_seen |= onscreen && Some(id) == active;
                 cell(app, ui, id, r, CellView { square, onscreen, ppp, stack: stacks.get(&id).copied() });
             }
         }
@@ -466,37 +483,124 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             group_header(app, ui, run, &ids, hr, true);
         }
     });
+    // remembered for a new order next pass: the active photo is on screen, or a scroll to it was just asked
+    // for and may still be gliding (`SCROLL_SETTLE`)
+    let now = ui.ctx().input(|i| i.time);
+    let settled = if scroll_to.is_some() {
+        (true, now + SCROLL_SETTLE)
+    } else if to_top {
+        (false, 0.0)
+    } else {
+        (active_seen || now < settle_until, settle_until)
+    };
+    ui.ctx().data_mut(|d| d.insert_temp(seen_key, settled));
     app.caches.grid_stats.cells_visited += visited;
-    app.renderer.evict_thumbs(&visible_ids, 600);
+    app.renderer.evict_thumbs(&visible_ids);
+    // never painted
     let _ = (Color32::BLACK, StrokeKind::Inside, Stroke::NONE);
+}
+
+/// How long a scroll to the active photo may glide (egui's scroll animation lasts a fraction of a second):
+/// until then the photo counts as being on screen for the next new order.
+const SCROLL_SETTLE: f64 = 0.5;
+
+/// What a scrolling photo strip (the grid, the filmstrip) showed last pass, to tell what changed.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct Seen {
+    pub active: Option<PhotoId>,
+    pub source: lightcraft_engine::LibrarySource,
+    /// Which order the photos were in (key, direction, shuffle seed): see [`arrangement`].
+    pub order: (SortKey, bool, u64),
+    /// The date grouping chosen, and what it comes to at the thumbnail size (`Auto` is days, months or years).
+    pub group: GroupBy,
+    pub shown: GroupBy,
+}
+
+impl Seen {
+    /// What the grid shows: the order and the date headers that lay it out.
+    pub(crate) fn grid(app: &LightcraftApp) -> Self {
+        Self::of(&app.session.sort, app.session.source, app.session.selection.active, Some(app.ui.thumb_size))
+    }
+
+    /// What the filmstrip shows: the order (it has no date headers).
+    pub(crate) fn strip(app: &LightcraftApp) -> Self {
+        Self::of(&app.session.sort, app.session.source, app.session.selection.active, None)
+    }
+
+    /// `thumb_size` is the grid's thumbnail size, which resolves its date grouping; `None` is the filmstrip.
+    fn of(sort: &lightcraft_catalog::Sort, source: lightcraft_engine::LibrarySource, active: Option<PhotoId>, thumb_size: Option<f32>) -> Self {
+        let (order, group) = arrangement(sort, source, thumb_size.is_some());
+        let shown = thumb_size.map_or(group, |size| resolve_group(group, size));
+        Seen { active, source, order, group, shown }
+    }
+}
+
+/// What the person chose that moves the photos in this source: the key, the direction and (only for a
+/// shuffle) its seed; and, in the grid, the date grouping of a source that shows date headers (a date
+/// key, Recently Added; not Recently Deleted), which moves photos around the layout though not in the
+/// order. Recently Added is always newest import first, so its sort does not matter. A seed or grouping
+/// the view ignores changes nothing the person can see. (`Auto` is compared as `Auto`, not as the day,
+/// month or year it comes to at this thumbnail size, so dragging the size slider never counts.)
+fn arrangement(sort: &lightcraft_catalog::Sort, source: lightcraft_engine::LibrarySource, grid: bool) -> ((SortKey, bool, u64), GroupBy) {
+    use lightcraft_engine::LibrarySource;
+    let order = match source {
+        LibrarySource::RecentlyAdded => (SortKey::ImportDate, false, 0),
+        _ => (sort.key, sort.ascending, if sort.key == SortKey::Random { sort.seed } else { 0 }),
+    };
+    let dated = match source {
+        LibrarySource::RecentlyDeleted => false,
+        LibrarySource::RecentlyAdded => true,
+        _ => matches!(sort.key, SortKey::CaptureDate | SortKey::ImportDate | SortKey::EditDate),
+    };
+    (order, if grid && dated { sort.group } else { GroupBy::Auto })
+}
+
+/// What a scrolling photo strip does on this pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Follow {
+    /// The scroll position is the user's.
+    Stay,
+    /// Bring the active photo into view.
+    Active,
+    /// The person asked for another arrangement (a sort, a reshuffle, a date grouping) and nothing
+    /// else changed: the photos moved. The grid brings the active photo into view if it was on screen
+    /// before, else it starts over at the top. The filmstrip has no start-over: it centres the active
+    /// photo when it is outside the strip's view, and does nothing without an active photo.
+    NewOrder,
 }
 
 /// Should a scrolling photo strip (`key`: the grid, the filmstrip) bring the active photo into
 /// view on this pass? Yes when the active photo changed since the strip was last drawn, or when
-/// the strip was not drawn on the previous pass (view switch, panel shown again). Otherwise the
-/// scroll position is the user's: time passing, finished renders, edits to the photo or a released
-/// scroll bar never move it (issue #11).
-pub(crate) fn follow_active(ctx: &egui::Context, key: egui::Id, active: Option<PhotoId>, source: lightcraft_engine::LibrarySource) -> bool {
+/// the strip was not drawn on the previous pass (view switch, panel shown again), or when the
+/// person asked for another arrangement (sort key, direction, shuffle or date grouping; the grid
+/// then brings the photo into view only if it was on screen, else starts at the top, see
+/// [`Follow::NewOrder`]). Otherwise the scroll position
+/// is the user's: time passing, finished renders, edits to the photo (even one that moves it in
+/// the order, a rating under a rating sort) or a released scroll bar never move it (issue #11).
+pub(crate) fn follow_active(ctx: &egui::Context, key: egui::Id, now: Seen) -> Follow {
     let pass = ctx.cumulative_pass_nr();
-    let last: Option<(Option<PhotoId>, lightcraft_engine::LibrarySource, u64)> = ctx.data(|d| d.get_temp(key));
-    ctx.data_mut(|d| d.insert_temp(key, (active, source, pass)));
+    let last: Option<(Seen, u64)> = ctx.data(|d| d.get_temp(key));
+    ctx.data_mut(|d| d.insert_temp(key, (now, pass)));
     match last {
-        Some((was, where_, drawn)) => follow_changed(was, where_, drawn, active, source, pass),
-        None => true,
+        Some((was, drawn)) => follow_changed(was, drawn, now, pass),
+        None => Follow::Active,
     }
 }
 
 /// Scroll when the active photo changes, the strip was not drawn last pass, or the same photo
-/// sits in a different library source (another album) (#1142).
-pub(crate) fn follow_changed(
-    was: Option<PhotoId>,
-    where_was: lightcraft_engine::LibrarySource,
-    drawn: u64,
-    active: Option<PhotoId>,
-    source: lightcraft_engine::LibrarySource,
-    pass: u64,
-) -> bool {
-    was != active || where_was != source || drawn + 1 < pass
+/// sits in a different library source (another album) (#1142); a new order alone is [`Follow::NewOrder`].
+pub(crate) fn follow_changed(was: Seen, drawn: u64, now: Seen, pass: u64) -> Follow {
+    // another grouping counts when the choice changed and what it comes to at this size did too
+    // (`Month` picked while `Auto` already comes to months lays out nothing again; `Day` is not `Auto`
+    // at day size, which folds sparse neighbouring days into one header)
+    let regrouped = was.group != now.group && was.shown != now.shown;
+    if was.active != now.active || was.source != now.source || drawn + 1 < pass {
+        Follow::Active
+    } else if was.order != now.order || regrouped {
+        Follow::NewOrder
+    } else {
+        Follow::Stay
+    }
 }
 
 /// How far a mouse wheel scrolls a photo strip this frame (`area`: its rect on screen; `span`: its visible height, or
@@ -527,6 +631,15 @@ pub(crate) fn wheel_step(ui: &egui::Ui, _key: egui::Id, area: Rect, span: f32, s
         })
     });
     if sideways { egui::vec2(delta.x + delta.y, 0.0) } else { egui::vec2(0.0, delta.y) }
+}
+
+/// Have the grid and the filmstrip bring the active photo into view on their next pass, as if it
+/// had just changed (Show in Folders, when the photo was already active in a folder already shown).
+pub(crate) fn follow_active_again(ctx: &egui::Context) {
+    ctx.data_mut(|d| {
+        d.remove::<(Seen, u64)>(egui::Id::unique("grid-follow-active"));
+        d.remove::<(Seen, u64)>(egui::Id::unique("film-follow-active"));
+    });
 }
 
 /// The scroll sources of the photo strips' `ScrollArea`s: the bar and touch drags, but not the wheel, which
@@ -587,11 +700,12 @@ pub struct GridRow {
     pub end: usize,
 }
 
-/// The grouping actually shown: `Auto` is days with large thumbnails, months with medium ones and
-/// years when zoomed far out.
+/// The grouping actually shown: `Auto` is days with large thumbnails (`GroupBy::Auto` itself, which
+/// folds neighbouring sparse days of a month under one header), months with medium ones and years
+/// when zoomed far out. An explicit day, month or year is never folded.
 pub fn resolve_group(by: GroupBy, thumb_size: f32) -> GroupBy {
     match by {
-        GroupBy::Auto if thumb_size >= 150.0 => GroupBy::Day,
+        GroupBy::Auto if thumb_size >= 150.0 => GroupBy::Auto,
         GroupBy::Auto if thumb_size >= 110.0 => GroupBy::Month,
         GroupBy::Auto => GroupBy::Year,
         other => other,
@@ -688,8 +802,9 @@ pub(crate) fn selection_ring(p: &egui::Painter, t: &Tokens, photo: Rect, state: 
     }
 }
 
-/// A date header: "Wednesday, 30 September 2026 · 12 photos". Clicking it selects the group
-/// (Cmd/Shift: adds to the selection).
+/// A date header: "Wednesday, 30 September 2026 · 12 photos" (a fold of sparse days reads
+/// "September 2026, 1–18 · 5 photos"). Clicking it selects the group (Cmd/Shift: adds to the
+/// selection).
 fn group_header(app: &mut LightcraftApp, ui: &mut egui::Ui, run: &DateRun, ids: &[PhotoId], r: Rect, pinned: bool) {
     let t = Tokens::get(ui.ctx());
     // the header's name is the text it shows (date, then count), so Voice Control's "click Sunday" finds it
@@ -707,11 +822,11 @@ fn group_header(app: &mut LightcraftApp, ui: &mut egui::Ui, run: &DateRun, ids: 
         p.rect_filled(r, 0.0, t.canvas);
         p.hline(r.x_range(), r.bottom(), Stroke::new(1.0, t.divider));
     }
-    let g = p.layout_no_wrap(label, t.semibold(15.0), if hovered { t.text } else { t.text_label });
+    let g = p.layout_no_wrap(label, Tokens::role(ui, TypeRole::Title), if hovered { t.text } else { t.text_label });
     let x = r.left() + 8.0;
     let gw = g.size().x;
     p.galley(pos2(x, r.center().y - g.size().y / 2.0), g, t.text);
-    p.text(pos2(x + gw + 10.0, r.center().y), Align2::LEFT_CENTER, count, t.font(12.5), t.text_dim);
+    p.text(pos2(x + gw + 10.0, r.center().y), Align2::LEFT_CENTER, count, Tokens::role(ui, TypeRole::Label), t.text_dim);
     if resp.is_some_and(|resp| resp.clicked()) {
         let group: Vec<u64> = ids[run.start..(run.start + run.count).min(ids.len())].iter().map(|p| p.0).collect();
         let m = ui.input(|i| i.modifiers);
@@ -726,6 +841,16 @@ fn group_header(app: &mut LightcraftApp, ui: &mut egui::Ui, run: &DateRun, ids: 
 /// [`lightcraft_engine::media::Session::embedded_thumb_is_final`]), which for a folder of raws on a
 /// network share is the difference between reading every file whole and reading a preview each.
 pub fn request_thumb(app: &mut LightcraftApp, id: PhotoId, size: usize, priority: u32) {
+    request_thumb_with(app, id, size, priority, true);
+}
+
+/// [`request_thumb`] for the loupe's look-ahead too: with `fallback` false, an unedited raw's camera
+/// preview that can't be read is not made good by developing the original (its room was not set
+/// aside, see `NeighbourPlan::thumbnail_fallback`), and nothing is recorded as failed: a view that
+/// asks for the thumbnail later gets the ordinary fallback.
+pub(crate) fn request_thumb_with(app: &mut LightcraftApp, id: PhotoId, size: usize, priority: u32, fallback: bool) {
+    // (the grid's trim keeps what any view asked for in this frame or the last, see `evict_thumbs`)
+    app.renderer.thumb_asked(id);
     // A slider drag changes the photo every frame: its thumbnail follows once the drag ends, so its
     // renders (a raw decode the first time) don't compete with the loupe's drafts.
     if app.session.interaction.as_ref().is_some_and(|i| i.photo == id) && app.renderer.thumb(id).is_some() {
@@ -759,11 +884,20 @@ pub fn request_thumb(app: &mut LightcraftApp, id: PhotoId, size: usize, priority
     {
         app.renderer.thumb_jobs_built += 1;
     }
-    let quick = if app.renderer.textures.contains_key(&Slot::Thumb(id)) { None } else { app.session.quick_thumb_job(&job) };
+    let mut quick = if app.renderer.textures.contains_key(&Slot::Thumb(id)) { None } else { app.session.quick_thumb_job(&job) };
+    // (a thumbnail left behind by an edit undone suppresses the preview request, and the direct render
+    // below would develop the original: not for a request made without room for that)
+    if !fallback && quick.is_none() && app.session.catalog.photo(id).is_some_and(|p| app.session.embedded_thumb_is_final(p)) {
+        return;
+    }
     // A cached render is a stand-in for whatever comes next; an embedded camera preview of an
     // unedited raw is the picture itself, so no sensor decode is scheduled behind it.
     let embedded_is_final =
         quick.is_some() && app.session.catalog.photo(id).is_some_and(|p| skips_the_real_render(app.session.embedded_thumb_is_final(p), true));
+    let deferred = embedded_is_final && !fallback;
+    if deferred && let Some(q) = quick.as_mut() {
+        q.small = None;
+    }
     if let Some(photo) = app.session.catalog.photo(id) {
         if embedded_is_final {
             app.renderer.remember_embedded_thumb(photo, bucket, job.key, priority);
@@ -773,7 +907,11 @@ pub fn request_thumb(app: &mut LightcraftApp, id: PhotoId, size: usize, priority
     }
     match quick {
         Some(q) => {
+            let before = app.renderer.request_id(Slot::ThumbQuick(id));
             app.renderer.request_quick(Slot::ThumbQuick(id), q, priority + 1);
+            if deferred {
+                app.renderer.note_deferred_fallback(Slot::ThumbQuick(id), before);
+            }
             if !embedded_is_final && !app.renderer.is_pending(Slot::ThumbQuick(id)) {
                 app.renderer.request(Slot::Thumb(id), job, BACKGROUND_THUMB_PRIORITY);
             }
@@ -804,13 +942,6 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: 
     let Some(photo) = app.session.catalog.photo(id).cloned() else { return };
     let state = app.session.selection.state_of(id);
     let selected = state != lightcraft_engine::SelectionState::NotSelected;
-    let spoken = cell_description(app, &photo);
-    // sizing and SDK measuring passes only paint: they sense, publish and act on nothing
-    let resp = host::live(ui).then(|| host::target(ui, ("cell", id.0), r, host::Target::new(spoken).drag().selected(selected)));
-    if let Some(resp) = &resp {
-        crate::widgets::register_response(format!("thumb:{}", id.0), r, resp);
-    }
-    let hovered = resp.as_ref().is_some_and(|resp| resp.hovered());
     let p = ui.painter();
     let img_rect = if square {
         let base = if selected { t.cell_selected } else { t.cell };
@@ -821,6 +952,20 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: 
     };
     let flags = ThumbFlags { state, onscreen, ppp, aspect: photo_aspect(Some(&*photo)) };
     let (photo_rect, failure) = paint_cell_thumbnail(app, p, &t, id, img_rect, flags);
+    let mut spoken = photo_spoken(&app.session.catalog, &photo);
+    if thumb_loading(app, id) {
+        spoken.push_str(&format!(", {}", crate::i18n::tr("Thumbnail loading")));
+    }
+    // sizing and SDK measuring passes only paint: they sense, publish and act on nothing. A selectable list item, as
+    // the filmstrip's thumbnail (`widgets::announce_cell`)
+    let target = host::Target::new(spoken).drag().selected(selected).list_item();
+    let resp = host::live(ui).then(|| host::target(ui, ("cell", id.0), r, target));
+    if let Some(resp) = &resp {
+        crate::widgets::register_response(format!("thumb:{}", id.0), r, resp);
+        super::second::thumbnail(app, id, resp);
+    }
+    let hovered = resp.as_ref().is_some_and(|resp| resp.hovered());
+    let p = ui.painter();
     // labels and badges
     paint_cell_caption(app, p, &t, &photo, r, square);
     // Stars on hover: the decision marks (flag, colour label) always show; the stars and the edited
@@ -832,6 +977,7 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: 
         crate::state::GridBadges::Never => (false, false),
     };
     let overlay = crate::thumb::Thumb {
+        marks_scale: 1.0,
         surface: crate::thumb::Surface::Grid,
         photo: &photo,
         rect: photo_rect,
@@ -848,7 +994,9 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: 
     }
 }
 
-pub(crate) fn cell_description(app: &LightcraftApp, photo: &lightcraft_catalog::Photo) -> String {
+/// What a screen reader says for a photo's thumbnail, in the grid and in the filmstrip: the file,
+/// then rating / flag / label.
+pub(crate) fn photo_spoken(catalog: &lightcraft_catalog::Catalog, photo: &lightcraft_catalog::Photo) -> String {
     let mut spoken = photo.file_name.clone();
     if photo.rating > 0 {
         spoken.push_str(&crate::thumb::spoken_rating(photo.rating));
@@ -859,12 +1007,12 @@ pub(crate) fn cell_description(app: &LightcraftApp, photo: &lightcraft_catalog::
         lightcraft_catalog::Flag::None => {}
     }
     if let Some(l) = photo.label {
-        spoken.push_str(&crate::i18n::tr_format!(", {} label", crate::i18n::color_label(&app.session.catalog, l)));
+        spoken.push_str(&crate::i18n::tr_format!(", {} label", crate::i18n::color_label(catalog, l)));
     }
     spoken
 }
 
-fn paint_cell_thumbnail(
+pub(super) fn paint_cell_thumbnail(
     app: &mut LightcraftApp,
     p: &egui::Painter,
     t: &Tokens,
@@ -887,9 +1035,47 @@ fn paint_cell_thumbnail(
         crate::thumb::paint_placeholder(p, ph, t);
         // not drawn yet (or unreadable): the selection is still visible
         selection_ring(p, t, ph, state);
-        (ph, app.renderer.thumb_failure(id).map(str::to_owned))
+        let failure = app.renderer.thumb_failure(id).map(str::to_owned);
+        if failure.is_none() && thumb_may_arrive(app, id) {
+            paint_loading_cue(p, t, img_rect, ph, "badge:loading:", id.0);
+        }
+        (ph, failure)
     };
     (photo_rect, failure)
+}
+
+/// Whether a thumbnail of `id` can still arrive, so its placeholder says so with the loading cue: no
+/// thumbnail job is ever asked for a video (`Session::thumb_job`: the image decoders can't read one), and
+/// its placeholder stays plain; nor for a photo the catalog no longer has.
+pub(crate) fn thumb_may_arrive(app: &LightcraftApp, id: PhotoId) -> bool {
+    app.session.catalog.photo(id).is_some_and(|p| !p.is_video())
+}
+
+/// Whether `id`'s cell is waiting for its thumbnail: none is drawn, none failed, and one can still arrive (what the
+/// loading cue shows, and what the cell's and the filmstrip tile's accessible names say).
+pub(crate) fn thumb_loading(app: &LightcraftApp, id: PhotoId) -> bool {
+    app.renderer.thumb(id).is_none() && app.renderer.thumb_failure(id).is_none() && thumb_may_arrive(app, id)
+}
+
+/// A quiet cue on a thumbnail's placeholder while the picture is still on its way (an unreadable one
+/// shows the failure mark instead): three small dots in the middle, in the icon color (3:1 on every theme's placeholder). It stands still, so
+/// Reduce motion has nothing to stop. It is left off tiles too small to hold it: judged by the
+/// `tile` (the placeholder's cell, smaller than 32 pt either way) and by the `rect` (the
+/// placeholder, which must have room for the dots). Registered as `{prefix}{id}` (the grid's
+/// `badge:loading:{id}`, the filmstrip's `film:badge:loading:{id}`).
+pub(crate) fn paint_loading_cue(p: &egui::Painter, t: &Tokens, tile: Rect, rect: Rect, prefix: &str, id: u64) {
+    const RADIUS: f32 = 1.75;
+    const GAP: f32 = 7.0;
+    const CUE_W: f32 = 2.0 * (GAP + RADIUS);
+    const CUE_H: f32 = 2.0 * RADIUS;
+    if tile.width().min(tile.height()) < 32.0 || rect.width() < CUE_W || rect.height() < CUE_H {
+        return;
+    }
+    let middle = rect.center();
+    for dx in [-GAP, 0.0, GAP] {
+        p.circle_filled(middle + vec2(dx, 0.0), RADIUS, t.icon);
+    }
+    crate::widgets::register_geometry(p.ctx(), format!("{prefix}{id}"), Rect::from_center_size(middle, vec2(CUE_W, CUE_H)));
 }
 
 fn paint_cell_caption(app: &LightcraftApp, p: &egui::Painter, t: &Tokens, photo: &lightcraft_catalog::Photo, r: Rect, square: bool) {
@@ -913,11 +1099,11 @@ fn paint_cell_caption(app: &LightcraftApp, p: &egui::Painter, t: &Tokens, photo:
             "date" => photo.captured.as_deref().map(crate::i18n::display_time).unwrap_or_else(|| crate::i18n::tr("No date").into()),
             _ => photo.file_name.rsplit_once('.').map(|(n, _)| n.to_string()).unwrap_or(photo.file_name.clone()),
         };
-        p.text(pos2(r.left() + 8.0, r.top() + 12.0), Align2::LEFT_CENTER, name, t.font(10.5), t.text_dim);
+        p.text(pos2(r.left() + 8.0, r.top() + 12.0), Align2::LEFT_CENTER, name, Tokens::role_ctx(p.ctx(), TypeRole::Caption), t.text_dim);
         let fmt = photo.format.clone();
-        let g = p.layout_no_wrap(fmt, t.semibold(9.0), t.text_label);
+        let g = p.layout_no_wrap(fmt, Tokens::role_ctx(p.ctx(), TypeRole::Caption), t.text_label);
         let br = Rect::from_min_size(pos2(r.right() - g.size().x - 14.0, r.top() + 5.0), g.size() + vec2(8.0, 3.0));
-        p.rect_filled(br, 2.0, Color32::from_gray(26));
+        p.rect_filled(br, 2.0, t.inset);
         p.galley(br.min + vec2(4.0, 1.5), g, t.text_label);
     }
 }
@@ -960,6 +1146,11 @@ fn cell_interaction(
     // only the primary button drags, so a right-button drag leaves the selection alone
     if resp.drag_started_by(egui::PointerButton::Primary) {
         begin_photo_drag(app, id);
+    } else if ui.input(|i| i.pointer.latest_pos()).is_some_and(|p| resp.rect.contains(p) && ui.clip_rect().contains(p))
+        && let Some(dragged) = app.ui.dragging_photos.clone()
+    {
+        // only the cell under the pointer copies the dragged ids
+        reorder_drop(app, ui, id, resp.rect, &dragged);
     }
     // a right-click on a photo outside the selection selects it first; the menu then acts on the selection
     if resp.secondary_clicked() && !crate::widgets::carrying(ui.ctx()) && !app.session.selection.contains(id) {
@@ -972,11 +1163,11 @@ fn cell_interaction(
     }
 }
 
-struct ThumbFlags {
-    state: lightcraft_engine::SelectionState,
-    onscreen: bool,
-    ppp: f32,
-    aspect: f32,
+pub(super) struct ThumbFlags {
+    pub state: lightcraft_engine::SelectionState,
+    pub onscreen: bool,
+    pub ppp: f32,
+    pub aspect: f32,
 }
 
 /// How `cell` is drawn: the layout, whether it is on screen, the pixel scale, and the photo's stack position.
@@ -985,6 +1176,44 @@ struct CellView {
     onscreen: bool,
     ppp: f32,
     stack: Option<(lightcraft_catalog::StackId, usize)>,
+}
+
+/// The regular album the library shows: the one whose photos can be put in Custom Order.
+pub fn custom_order_album(app: &LightcraftApp) -> Option<lightcraft_catalog::AlbumId> {
+    app.session.custom_order_album()
+}
+
+/// Photos dragged over a thumbnail of a regular album: a line on the side they would land
+/// (before this photo, or after it), and on release they move there in Custom Order (switching the
+/// sort to it, as Lightroom Classic does).
+fn reorder_drop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, dragged: &[u64]) {
+    let Some(album) = custom_order_album(app).filter(|_| !dragged.contains(&id.0)) else { return };
+    // the primary button carries the drag (`drag_feedback` ends it on that button's release)
+    let (pos, released) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.primary_released()));
+    let Some(pos) = pos.filter(|p| r.contains(*p) && ui.clip_rect().contains(*p)) else { return };
+    let t = Tokens::get(ui.ctx());
+    let left = pos.x < r.center().x;
+    let x = if left { r.left() - 2.0 } else { r.right() + 2.0 };
+    ui.painter().line_segment([egui::pos2(x, r.top()), egui::pos2(x, r.bottom())], Stroke::new(3.0, t.accent));
+    if !released {
+        return;
+    }
+    let before = if left {
+        Some(id)
+    } else {
+        let vis = app.session.visible_cloned();
+        vis.iter().position(|v| *v == id).and_then(|i| vis.get(i + 1).copied())
+    };
+    app.ui.dragging_photos = None;
+    // a stale selection can hold photos that are not in the album; they are left out here, as the command would refuse them
+    let members: Vec<u64> =
+        app.session.catalog.album(album).map(|a| dragged.iter().copied().filter(|d| a.photos.contains(&PhotoId(*d))).collect()).unwrap_or_default();
+    if members.is_empty() {
+        return;
+    }
+    if let Err(e) = app.run("album.orderPhotos", json!({"album": album.0, "ids": members, "before": before.map(|b| b.0)})) {
+        app.toast(ui.ctx(), e);
+    }
 }
 
 /// The header of a library view (All Photos, an album, a library folder…): the source's title and
@@ -997,13 +1226,21 @@ fn library_header(app: &LightcraftApp, ui: &mut egui::Ui, cnt: &str) -> Rect {
     // the title gives way to the count: a long album or folder name is trimmed, in full on hover;
     // a count wider than all but the title's ellipsis (a narrow centre pane) is cut, as a Local
     // folder's is, and reads in full on hover
-    let count_w = ui.painter().layout_no_wrap(cnt.to_owned(), t.font(12.5), t.text_dim).size().x.ceil().min((hr.width() - 96.0).max(0.0).floor());
+    let count_w = ui
+        .painter()
+        .layout_no_wrap(cnt.to_owned(), Tokens::role(ui, TypeRole::Label), t.text_dim)
+        .size()
+        .x
+        .ceil()
+        .min((hr.width() - 96.0).max(0.0).floor());
     let room = (hr.width() - 20.0 - count_w - 36.0).max(0.0);
-    let font = t.semibold(17.0);
+    let font = Tokens::role(ui, TypeRole::Heading);
     let title = crate::widgets::elide_head(&full, room, |s| ui.painter().layout_no_wrap(s.to_string(), font.clone(), t.text).size().x);
     let title_rect = ui.painter().text(pos2(hr.left() + 20.0, hr.center().y), Align2::LEFT_CENTER, &title, font, t.text);
     let count_box = Rect::from_min_max(pos2(hr.right() - 20.0 - count_w, hr.top()), pos2(hr.right() - 20.0, hr.bottom()));
-    let label = egui::Label::new(egui::RichText::new(cnt).font(t.font(12.5)).color(t.text_dim)).truncate().show_tooltip_when_elided(false);
+    let label = egui::Label::new(egui::RichText::new(cnt).font(Tokens::role(ui, TypeRole::Label)).color(t.text_dim))
+        .truncate()
+        .show_tooltip_when_elided(false);
     let count = ui
         .scope_builder(egui::UiBuilder::new().max_rect(count_box).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| ui.add(label))
         .inner;
@@ -1027,82 +1264,99 @@ fn empty_folder_hint(browse: Option<&lightcraft_engine::Browse>) -> &'static str
 /// Include subfolders, Add to My Photos.
 fn folder_header(app: &mut LightcraftApp, ui: &mut egui::Ui, b: &lightcraft_engine::Browse, ids: &[PhotoId], local_n: usize, cnt: &str) -> Rect {
     let t = Tokens::get(ui.ctx());
+    let space = craft::ui::runtime::env::Env::of(ui).tokens.space;
+    let (gap, pad) = (space.gap, space.pad);
     // The path/count and actions need independent rows. The frame reserves the actual height,
     // including any wrapped actions, so the grid below never paints under the header.
-    let header = egui::Frame::NONE.fill(t.canvas).inner_margin(egui::Margin::symmetric(16, 6)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            let count_w =
-                ui.painter().layout_no_wrap(cnt.to_owned(), t.font(12.5), t.text_dim).size().x.ceil().min((ui.available_width() * 0.45).floor());
-            let path_w = (ui.available_width() - count_w - 8.0).max(0.0).floor();
-            ui.allocate_ui_with_layout(vec2(path_w, 24.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                folder_breadcrumbs(app, ui, &b.path);
+    let header = egui::Frame::NONE.fill(t.canvas).inner_margin(egui::Margin::symmetric(craft::theme::Space::S16.px() as i8, pad.control as i8)).show(
+        ui,
+        |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap.item;
+                let count_w = ui
+                    .painter()
+                    .layout_no_wrap(cnt.to_owned(), Tokens::role(ui, TypeRole::Label), t.text_dim)
+                    .size()
+                    .x
+                    .ceil()
+                    .min((ui.available_width() * 0.45).floor());
+                let path_w = (ui.available_width() - count_w - gap.item).max(0.0).floor();
+                ui.allocate_ui_with_layout(vec2(path_w, 24.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    folder_breadcrumbs(app, ui, &b.path);
+                });
+                let count = ui.add_sized(
+                    vec2(count_w, 24.0),
+                    egui::Label::new(egui::RichText::new(cnt).font(Tokens::role(ui, TypeRole::Label)).color(t.text_dim)).truncate(),
+                );
+                register(ui, "grid:count", count.rect);
+                craft::ui::contract::tooltip::attach(&count, &cnt.to_owned().into());
             });
-            let count = ui.add_sized(vec2(count_w, 24.0), egui::Label::new(egui::RichText::new(cnt).size(12.5).color(t.text_dim)).truncate());
-            register(ui, "grid:count", count.rect);
-            craft::ui::contract::tooltip::attach(&count, &cnt.to_owned().into());
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 12.0;
-            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-            use craft::behavior::Proposal;
-            use craft::ui::contract::Bind;
-            let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
-            let interactive = real && ui.is_enabled();
-            let sub = {
-                let checkbox = || {
-                    craft::ui::choice::Checkbox::new(Bind::given(b.subfolders))
-                        .id_salt(("folder-header-subfolders", &b.path))
-                        .label(crate::i18n::tr("Include subfolders").to_owned())
-                        .enabled(interactive)
-                };
-                if !real {
-                    // Sizing and SDK measurement allocate only, with no capture, live alias or edit.
-                    let child = ui.new_child(egui::UiBuilder::new().max_rect(ui.available_rect_before_wrap()).sizing_pass().invisible());
-                    let size = checkbox().measure_in(&child, Proposal::Width(ui.available_width()));
-                    ui.allocate_exact_size(size, Sense::hover());
-                    None
-                } else {
-                    let shown = checkbox().show(ui);
-                    crate::widgets::register_response("check:includeSubfolders", shown.response.interact_rect, &shown.response);
-                    shown.events.committed().copied().filter(|sub| ui.is_enabled() && *sub != b.subfolders)
-                }
-            };
-            if let Some(sub) = sub {
-                let _ = app.run("library.browse", json!({"path": b.path, "subfolders": sub}));
-            }
-            // Counted once per view (cached); the ids are only gathered on a click.
-            if local_n > 0 {
-                let label = crate::i18n::tr_format!("Add {local_n} to My Photos", local_n = local_n);
-                let clicked = {
-                    // A release belongs to this folder/view, never a replacement visible set. The
-                    // cached generation is constant-time; do not hash every visible photo each frame.
-                    let generation = app.session.visible_shared().0;
-                    let button =
-                        || craft::ui::buttons::Button::new(label.clone()).id_salt(("folder-header-add", &b.path, generation)).enabled(interactive);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = gap.section;
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                use craft::behavior::Proposal;
+                use craft::ui::contract::Bind;
+                let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
+                let interactive = real && ui.is_enabled();
+                let sub = {
+                    let checkbox = || {
+                        craft::ui::choice::Checkbox::new(Bind::given(b.subfolders))
+                            .id_salt(("folder-header-subfolders", &b.path))
+                            .label(crate::i18n::tr("Include subfolders").to_owned())
+                            .enabled(interactive)
+                    };
                     if !real {
+                        // Sizing and SDK measurement allocate only, with no capture, live alias or edit.
                         let child = ui.new_child(egui::UiBuilder::new().max_rect(ui.available_rect_before_wrap()).sizing_pass().invisible());
-                        let size = button().measure_in(&child, Proposal::Width(ui.available_width()));
+                        let size = checkbox().measure_in(&child, Proposal::Width(ui.available_width()));
                         ui.allocate_exact_size(size, Sense::hover());
-                        false
+                        None
                     } else {
-                        let shown = button().show(ui);
-                        crate::widgets::register_response("button:addToLibrary", shown.response.interact_rect, &shown.response);
-                        ui.is_enabled() && shown.clicked()
+                        let shown = checkbox().show(ui);
+                        crate::widgets::register_response("check:includeSubfolders", shown.response.interact_rect, &shown.response);
+                        shown.events.committed().copied().filter(|sub| ui.is_enabled() && *sub != b.subfolders)
                     }
                 };
-                if clicked {
-                    let local: Vec<u64> = ids.iter().filter(|id| app.session.catalog.photo(**id).is_some_and(|p| p.local)).map(|id| id.0).collect();
-                    let n = local.len();
-                    match app.run("photo.addToLibrary", json!({"ids": local})) {
-                        Ok(_) => app.toast(ui.ctx(), crate::i18n::tr_format!("Added {n} photo{} to My Photos", if n == 1 { "" } else { "s" }, n = n)),
-                        Err(e) => app.toast(ui.ctx(), e),
+                if let Some(sub) = sub {
+                    let _ = app.run("library.browse", json!({"path": b.path, "subfolders": sub}));
+                }
+                // Counted once per view (cached); the ids are only gathered on a click.
+                if local_n > 0 {
+                    let label = crate::i18n::tr_format!("Add {local_n} to My Photos", local_n = local_n);
+                    let clicked = {
+                        // A release belongs to this folder/view, never a replacement visible set. The
+                        // cached generation is constant-time; do not hash every visible photo each frame.
+                        let generation = app.session.visible_shared().0;
+                        let button = || {
+                            craft::ui::buttons::Button::new(label.clone()).id_salt(("folder-header-add", &b.path, generation)).enabled(interactive)
+                        };
+                        if !real {
+                            let child = ui.new_child(egui::UiBuilder::new().max_rect(ui.available_rect_before_wrap()).sizing_pass().invisible());
+                            let size = button().measure_in(&child, Proposal::Width(ui.available_width()));
+                            ui.allocate_exact_size(size, Sense::hover());
+                            false
+                        } else {
+                            let shown = button().show(ui);
+                            crate::widgets::register_response("button:addToLibrary", shown.response.interact_rect, &shown.response);
+                            ui.is_enabled() && shown.clicked()
+                        }
+                    };
+                    if clicked {
+                        let local: Vec<u64> =
+                            ids.iter().filter(|id| app.session.catalog.photo(**id).is_some_and(|p| p.local)).map(|id| id.0).collect();
+                        let n = local.len();
+                        match app.run("photo.addToLibrary", json!({"ids": local})) {
+                            Ok(_) => {
+                                app.toast(ui.ctx(), crate::i18n::tr_format!("Added {n} photo{} to My Photos", if n == 1 { "" } else { "s" }, n = n))
+                            }
+                            Err(e) => app.toast(ui.ctx(), e),
+                        }
                     }
                 }
-            }
-        });
-    });
+            });
+        },
+    );
     register(ui, "grid:folderHeader", header.response.rect);
     header.response.rect
 }
@@ -1131,7 +1385,7 @@ pub(crate) fn crumbs(path: &str) -> Vec<(&str, String)> {
 
 fn folder_breadcrumbs(app: &mut LightcraftApp, ui: &mut egui::Ui, path: &str) {
     let t = Tokens::get(ui.ctx());
-    ui.spacing_mut().item_spacing.x = 4.0;
+    ui.spacing_mut().item_spacing.x = craft::ui::runtime::env::Env::of(ui).tokens.space.gap.inline;
     let crumbs = crumbs(path);
     let parts: Vec<&str> = crumbs.iter().map(|(name, _)| *name).collect();
     // With all sidebars open even four ellipses and their separators can exceed the row.
@@ -1163,7 +1417,7 @@ fn folder_breadcrumbs(app: &mut LightcraftApp, ui: &mut egui::Ui, path: &str) {
         }
         if last {
             // the folder being shown: its name, with the whole path on hover
-            let text = egui::RichText::new(*part).size(13.0).color(t.text).strong();
+            let text = egui::RichText::new(*part).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.text);
             let label = ui.put(rect, egui::Label::new(text).truncate());
             craft::ui::contract::tooltip::attach(&label, &path.to_owned().into());
             crate::widgets::register_response(format!("crumb:{i}"), rect, &label);
@@ -1235,8 +1489,10 @@ pub fn drag_feedback(app: &mut LightcraftApp, ctx: &egui::Context) {
     egui::Area::new(egui::Id::unique("drag-photos")).order(egui::Order::Tooltip).interactable(false).fixed_pos(pos + vec2(14.0, 10.0)).show(
         ctx,
         |ui| {
+            // Drag ghost: the same fixed pill shape as every drag ghost, not a layout gap.
             egui::Frame::NONE.fill(t.accent).corner_radius(10.0).inner_margin(egui::Margin::symmetric(9, 3)).show(ui, |ui| {
-                let label = ui.add(egui::Label::new(egui::RichText::new(text).color(Color32::WHITE).font(t.semibold(12.0))).extend());
+                let label =
+                    ui.add(egui::Label::new(egui::RichText::new(text).color(t.on_accent).font(Tokens::role(ui, TypeRole::BodyStrong))).extend());
                 crate::widgets::register(ui, "dragPhotos", label.rect);
             });
         },
@@ -1271,14 +1527,16 @@ pub fn toast_skipped(app: &mut LightcraftApp, ctx: &egui::Context, r: &serde_jso
     }
 }
 
-/// "Set Color Label" items for the active photo, shared by context menus. Choosing one runs the command
-/// and the framework closes the menu.
-pub fn label_menu(app: &mut LightcraftApp, ui: &mut egui::Ui) {
-    let current = app.session.active().and_then(|id| app.session.catalog.photo(id)).and_then(|p| p.label);
-    if let Some(l) = label_items(app, ui, current, "photoLabel") {
-        let mut params = json!({"label": label_param(l)});
-        crate::panels::compare::target_active(app, &mut params);
-        let _ = app.run("photo.label", params);
+/// "Set Color Label" items of photo `id`'s menu. Choosing one runs the command and the framework closes the menu.
+/// Like the rating and flag rows it runs as the Photo menu's rows do (`menubar::run_item`): in Compare and Survey on
+/// the right-clicked photo only, made active first (`compare::activate_for_menu`), then Auto Advance.
+fn label_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
+    let judged = crate::panels::compare::menu_photo(app, id);
+    let current = judged.and_then(|id| app.session.catalog.photo(id)).and_then(|p| p.label);
+    if let Some(l) = label_items(app, ui, current, "photoLabel")
+        && crate::panels::compare::activate_for_menu(app, ui.ctx(), id)
+    {
+        let _ = crate::menubar::run_item(app, "photo.label", json!({"label": label_param(l)}));
     }
 }
 
@@ -1327,6 +1585,20 @@ fn measuring(ui: &egui::Ui) -> bool {
 /// its menu closed (it publishes nothing and changes nothing).
 fn menu_current(ui: &egui::Ui) -> bool {
     !measuring(ui) && egui::AreaState::load(ui.ctx(), ui.layer_id().id).is_none_or(|state| state.interactable)
+}
+
+/// Whether the live menu layer `ui` draws in shows its body for the first time in a run of passes: it did not show it
+/// in the pass before. Its closing pass after a chosen row follows a pass that showed it.
+fn menu_opens_now(ui: &egui::Ui) -> bool {
+    let key = ui.layer_id().id.with("lc-photo-menu-pass");
+    let now = ui.ctx().cumulative_pass_nr();
+    let last: Option<u64> = ui.ctx().data_mut(|d| {
+        let last = d.get_temp(key);
+        d.insert_temp(key, now);
+        last
+    });
+    // the same pass again (a discard pass repeating the frame) is not a new opening either
+    last.is_none_or(|l| l.saturating_add(1) < now)
 }
 
 /// A divider between rows of the photo menu.
@@ -1413,7 +1685,7 @@ impl Row {
 /// body (see `detail::host::context_menu`).
 pub fn context_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     context_menu_open_and_edit(app, ui, id);
-    context_menu_rate(app, ui);
+    context_menu_rate(app, ui, id);
     context_menu_albums(app, ui, id);
     context_menu_file_actions(app, ui);
     context_menu_stack_and_edits(app, ui, id);
@@ -1422,8 +1694,9 @@ pub fn context_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
 }
 
 fn context_menu_open_and_edit(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
-    // the menu acts on the selection, which holds the photo it was opened on
-    if menu_current(ui) && !app.session.selection.contains(id) {
+    // the menu acts on the selection, which holds the photo it was opened on; only in the pass it opens: a row that
+    // moves the selection on (Auto Advance) must not have the menu's closing pass select the photo again
+    if menu_current(ui) && menu_opens_now(ui) && !app.session.selection.contains(id) {
         let _ = app.run("library.select", json!({"ids": [id.0]}));
     }
     if Row::new(crate::i18n::tr("Open in Detail")).show(ui) {
@@ -1464,22 +1737,28 @@ fn context_menu_open_and_edit(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Ph
     divider(ui);
 }
 
-fn context_menu_rate(app: &mut LightcraftApp, ui: &mut egui::Ui) {
-    Menu::submenu_row(ui, crate::i18n::tr("Set Rating"), |ui, _| {
+fn context_menu_rate(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
+    let rating = Menu::submenu_row(ui, crate::i18n::tr("Set Rating"), |ui, _| {
         for r in 0..=5 {
-            if Row::new(if r == 0 { crate::i18n::tr("No Stars").to_string() } else { "★".repeat(r) }).show(ui) {
-                let _ = app.run("photo.rate", json!({"rating": r}));
+            let row = Row::new(if r == 0 { crate::i18n::tr("No Stars").to_string() } else { "★".repeat(r) });
+            if row.named(format!("button:contextRate:{r}")).show(ui) && crate::panels::compare::activate_for_menu(app, ui.ctx(), id) {
+                let _ = crate::menubar::run_item(app, "photo.rate", json!({"rating": r}));
             }
         }
     });
-    Menu::submenu_row(ui, crate::i18n::tr("Set Flag"), |ui, _| {
+    publish(ui, "button:contextSetRating", &rating.response);
+    let flag = Menu::submenu_row(ui, crate::i18n::tr("Set Flag"), |ui, _| {
         for (l, f) in [("Pick", "pick"), ("Reject", "reject"), ("Unflagged", "none")] {
-            if Row::new(crate::i18n::tr(l)).show(ui) {
-                let _ = app.run("photo.flag", json!({"flag": f}));
+            if Row::new(crate::i18n::tr(l)).named(format!("button:contextFlag:{f}")).show(ui)
+                && crate::panels::compare::activate_for_menu(app, ui.ctx(), id)
+            {
+                let _ = crate::menubar::run_item(app, "photo.flag", json!({"flag": f}));
             }
         }
     });
-    Menu::submenu_row(ui, crate::i18n::tr("Set Color Label"), |ui, _| label_menu(app, ui));
+    publish(ui, "button:contextSetFlag", &flag.response);
+    let label = Menu::submenu_row(ui, crate::i18n::tr("Set Color Label"), |ui, _| label_menu(app, ui, id));
+    publish(ui, "button:contextSetLabel", &label.response);
     // the keyword shortcut (Set Keyword Shortcut…), given to the selected photos
     let keywords = app.session.catalog.keyword_shortcut();
     if !keywords.is_empty() {
@@ -1491,29 +1770,20 @@ fn context_menu_rate(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     }
 }
 
+/// Show shared album destinations for library photos, then the actions specific to the open
+/// album. Local-only selections keep their disabled Add to Album hint.
 fn context_menu_albums(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
-    if local_only(app, &app.session.selected()) {
+    if local_only(app, &app.session.selected_with_stacks()) {
         // albums hold library photos (issue #684): nothing here to add until they join My Photos
         Row::new(crate::i18n::tr("Add to Album")).enabled(false).tooltip(albums_hint()).named("button:contextAddToAlbum").show(ui);
     } else {
         let add = Menu::submenu_row(ui, crate::i18n::tr("Add to Album"), |ui, _| {
-            let albums: Vec<_> = app.session.catalog.albums().filter(|a| !a.folder && !a.is_smart()).map(|a| (a.id.0, a.name.clone())).collect();
-            let any = !albums.is_empty();
-            for (aid, name) in albums {
-                if Row::new(name).named(format!("button:contextAlbum:{aid}")).show(ui) {
-                    match app.run("album.addPhotos", json!({"id": aid})) {
-                        Ok(r) => toast_skipped(app, ui.ctx(), &r),
-                        Err(e) => app.toast(ui.ctx(), e),
-                    }
+            if let Some((command, params)) = crate::menubar::album_destinations_menu(app, ui) {
+                match app.run(&command, params) {
+                    Ok(r) if command == "album.addPhotos" => toast_skipped(app, ui.ctx(), &r),
+                    Ok(_) => {}
+                    Err(e) => app.toast(ui.ctx(), e),
                 }
-            }
-            if any {
-                divider(ui);
-            }
-            // as in the Photo menu: a new album holding the selection, also when there is none yet
-            // to pick (issue #676: the submenu came up empty)
-            if Row::new(crate::i18n::tr("New Album…")).named("button:contextNewAlbum").show(ui) {
-                let _ = app.run("dialog.newAlbum", json!({}));
             }
         });
         publish(ui, "button:contextAddToAlbum", &add.response);
@@ -1602,6 +1872,12 @@ fn context_menu_stack_and_edits(app: &mut LightcraftApp, ui: &mut egui::Ui, id: 
     if Row::new(crate::i18n::tr("Paste Selected Settings…")).enabled(pasteable).show(ui) {
         let _ = app.run("dialog.pasteSettings", json!({}));
     }
+    if Row::new(crate::i18n::tr("Auto Fix")).show(ui) {
+        // (a second one while the first runs is refused: say so, as the Edit panel's button does)
+        if let Err(e) = app.run("develop.autoFix", json!({})) {
+            app.toast(ui.ctx(), e);
+        }
+    }
     if Row::new(crate::i18n::tr("Reset Edits")).show(ui) {
         let _ = app.run("develop.reset", json!({}));
     }
@@ -1637,7 +1913,8 @@ fn context_menu_locate_and_export(app: &mut LightcraftApp, ui: &mut egui::Ui, id
     // the photo's folder in the sidebar's Folders section, as Lightroom's Go to Folder in Library
     // (the photo right-clicked, which a multi-selection may leave other than the active one)
     let in_folders = crate::menus::show_in_folders_enabled(app, Some(id));
-    if Row::new(crate::i18n::tr("Show in Folders")).enabled(in_folders).show(ui) {
+    // (a photo the filter hides in its folder is refused with a toast, which the command shows itself)
+    if Row::new(crate::i18n::tr("Show in Folders")).enabled(in_folders).named("button:contextShowInFolders").show(ui) {
         let _ = app.run("app.showInFolders", json!({"id": id.0}));
     }
     if Row::new(crate::i18n::tr("Show in Map")).show(ui) {
@@ -1653,8 +1930,9 @@ fn context_menu_locate_and_export(app: &mut LightcraftApp, ui: &mut egui::Ui, id
                 row = row.tooltip(crate::i18n::tr(note));
             }
             if row.show(ui) {
+                let o = lightcraft_engine::export::ExportOptions::from_json(&p.params);
                 let r = app.run("app.export", json!({"preset": p.name, "background": true}));
-                preset_export_done(app, ui.ctx(), r);
+                preset_export_done(app, ui.ctx(), r, o.limit_kb.map(|_| o.quality));
             }
         }
     });
@@ -1662,13 +1940,19 @@ fn context_menu_locate_and_export(app: &mut LightcraftApp, ui: &mut egui::Ui, id
 }
 
 /// What Export with Preset says once `app.export` returns. A background export says it when it finishes; one that
-/// ran here (no background writer) says it now, with its `warning`, which this toast would otherwise replace.
-pub(crate) fn preset_export_done(app: &mut LightcraftApp, ctx: &egui::Context, r: Result<Value, String>) {
+/// ran here (no background writer) says it now, with its `warning`, which this toast would otherwise replace, and
+/// the quality a size limit settled on. `limit_from` is the preset's quality when it sets a size limit.
+pub(crate) fn preset_export_done(app: &mut LightcraftApp, ctx: &egui::Context, r: Result<Value, String>, limit_from: Option<u8>) {
     match r {
         Ok(r) if r.get("background").is_some() => {}
         Ok(r) => {
-            let n = r["files"].as_array().map_or(0, Vec::len);
+            let files = r["files"].as_array().map(Vec::as_slice).unwrap_or_default();
+            let n = files.len();
             let mut m = crate::i18n::tr_format!("Exported {n} photo{}", if n == 1 { "" } else { "s" }, n = n);
+            if let Some(note) = limit_from.and_then(|q| crate::export_task::limit_quality_note(files, q)) {
+                m += " · ";
+                m += &note;
+            }
             if let Some(w) = r["warning"].as_str() {
                 m += " · ";
                 m += crate::i18n::tr(w);
@@ -1703,8 +1987,56 @@ mod tests {
         let id = PhotoId(3);
         let all = lightcraft_engine::LibrarySource::All;
         let album = lightcraft_engine::LibrarySource::Album(lightcraft_catalog::AlbumId(9));
-        assert!(!follow_changed(Some(id), all, 4, Some(id), all, 5));
-        assert!(follow_changed(Some(id), all, 4, Some(id), album, 5));
+        let seen = |source| Seen::of(&lightcraft_catalog::Sort::default(), source, Some(id), Some(220.0));
+        assert_eq!(follow_changed(seen(all), 4, seen(all), 5), Follow::Stay);
+        assert_eq!(follow_changed(seen(all), 4, seen(album), 5), Follow::Active);
+    }
+
+    #[test]
+    fn only_a_new_arrangement_is_a_new_order() {
+        use lightcraft_catalog::Sort;
+        use lightcraft_engine::LibrarySource;
+        // 220 points is the default thumbnail size: `Auto` comes to days there
+        let at = |sort: Sort, source: LibrarySource, grid: bool| Seen::of(&sort, source, None, grid.then_some(220.0));
+        let all = LibrarySource::All;
+        let sort = Sort::default();
+        let flipped = Sort { ascending: !sort.ascending, ..sort };
+        let regrouped = Sort { group: GroupBy::None, ..sort };
+        let named = Sort { key: SortKey::FileName, ..sort };
+        let named_regrouped = Sort { group: GroupBy::None, ..named };
+        let seeded = Sort { seed: 9, ..sort };
+        let new_order = |a: Seen, b: Seen| follow_changed(a, 4, b, 5);
+        assert_eq!(new_order(at(sort, all, true), at(flipped, all, true)), Follow::NewOrder);
+        assert_eq!(new_order(at(sort, all, true), at(regrouped, all, true)), Follow::NewOrder, "another grouping lays the photos out again");
+        let days = Sort { group: GroupBy::Day, ..sort };
+        // `Auto` at day size folds sparse neighbouring days into one header and `Day` does not
+        assert_eq!(new_order(at(sort, all, true), at(days, all, true)), Follow::NewOrder, "Day lays out differently from Auto at day size");
+        assert_eq!(new_order(at(days, all, true), at(sort, all, true)), Follow::NewOrder, "and back");
+        assert_eq!(new_order(at(sort, all, true), at(Sort { group: GroupBy::Month, ..sort }, all, true)), Follow::NewOrder);
+        // at 120 points `Auto` comes to months: picking Month then lays out nothing again
+        let months = Sort { group: GroupBy::Month, ..sort };
+        let small = |sort: Sort| Seen::of(&sort, all, None, Some(120.0));
+        assert_eq!(new_order(small(sort), small(months)), Follow::Stay, "Month while Auto already shows months changes nothing");
+        assert_eq!(new_order(small(months), small(sort)), Follow::Stay, "and back");
+        // dragging the thumbnail-size slider moves what `Auto` comes to (days, then months) without choosing
+        // anything else: the same choice is not another grouping
+        let resized = |size: f32| Seen::of(&sort, all, None, Some(size));
+        assert_ne!(resized(220.0).shown, resized(120.0).shown, "the slider changes what Auto comes to");
+        assert_eq!(new_order(resized(220.0), resized(120.0)), Follow::Stay, "the thumbnail size alone is no new order");
+        assert_eq!(new_order(at(sort, all, false), at(regrouped, all, false)), Follow::Stay, "the filmstrip has no date headers");
+        assert_eq!(new_order(at(named, all, true), at(named_regrouped, all, true)), Follow::Stay, "a name sort has no date headers");
+        assert_eq!(new_order(at(sort, all, true), at(seeded, all, true)), Follow::Stay, "only a shuffle has a seed");
+        let shuffle = Sort { key: SortKey::Random, ..sort };
+        assert_eq!(new_order(at(shuffle, all, true), at(Sort { seed: 9, ..shuffle }, all, true)), Follow::NewOrder);
+        // Recently Added is always newest import first, grouped by import day: only the grouping counts
+        let added = LibrarySource::RecentlyAdded;
+        assert_eq!(new_order(at(sort, added, true), at(flipped, added, true)), Follow::Stay);
+        assert_eq!(new_order(at(sort, added, true), at(Sort { key: SortKey::Random, seed: 3, ..sort }, added, true)), Follow::Stay);
+        assert_eq!(new_order(at(named, added, true), at(named_regrouped, added, true)), Follow::NewOrder);
+        // Recently Deleted has no date headers
+        let deleted = LibrarySource::RecentlyDeleted;
+        assert_eq!(new_order(at(sort, deleted, true), at(regrouped, deleted, true)), Follow::Stay);
+        assert_eq!(new_order(at(sort, deleted, true), at(flipped, deleted, true)), Follow::NewOrder);
     }
 
     #[test]
@@ -1801,7 +2133,8 @@ mod tests {
         assert_eq!(l.cells[3].left(), 4.0);
         assert!(l.cells[3].top() > l.cells[0].bottom() + HEADER_H - 1.0);
         assert!((l.cells[0].width() - l.cells[0].height()).abs() < 0.01);
-        assert_eq!(resolve_group(GroupBy::Auto, 220.0), GroupBy::Day);
+        assert_eq!(resolve_group(GroupBy::Auto, 220.0), GroupBy::Auto);
+        assert_eq!(resolve_group(GroupBy::Day, 90.0), GroupBy::Day);
         assert_eq!(resolve_group(GroupBy::Auto, 120.0), GroupBy::Month);
         assert_eq!(resolve_group(GroupBy::Auto, 90.0), GroupBy::Year);
         assert_eq!(resolve_group(GroupBy::None, 220.0), GroupBy::None);

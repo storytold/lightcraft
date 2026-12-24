@@ -22,7 +22,7 @@ fn widget(h: &Headless, id: &str) -> Option<egui::Rect> {
 }
 
 /// The scroll viewport clips a menu row independently of the popup's outer rectangle, which
-/// also contains its scroll arrows. Target the portion a real pointer can reach.
+/// also contains its scroll arrows. This is the portion a real pointer can reach.
 fn visible_rect(h: &Headless, id: &str) -> Option<egui::Rect> {
     let hit = h.app.widget_hits.iter().rev().find(|(w, _)| w == id)?.1;
     Some(h.view.ctx.layer_transform_to_global(hit.layer_id).map_or(hit.interact_rect, |t| t * hit.interact_rect))
@@ -51,7 +51,7 @@ fn no_menu_or_submenu_covers_the_menu_bar() {
     // scrolled menu's submenus must open upward.
     let sizes = [[1280.0, 703.0], [1160.0, 560.0]];
     let mut submenus = 0;
-    let mut clipped_rows = 0;
+    let mut scrolled_menus = 0;
     for size in sizes {
         for top in ["Photo", "File", "View"] {
             let what = format!("{size:?} {top}");
@@ -63,15 +63,16 @@ fn no_menu_or_submenu_covers_the_menu_bar() {
             check_bar_clear(&h, "menu-level:1", &what);
             // Hover each submenu row in view, top to bottom: rows low in the menu open upward.
             let mut level = widget(&h, "menu-level:1").unwrap_or_else(|| panic!("{what}: menu"));
-            // A menu taller than the window scrolls. Scroll it so a submenu row lands across the viewport's edge: its
-            // centre is then out of sight while a part of it is still there to point at.
+            // A menu taller than the window scrolls. Scroll it so a submenu row lands near the viewport's edge: the
+            // menu keeps its rows whole between the scroll strips, so no row is shown cut at the edge.
             if let Some((_, row)) = widgets_with(&h, "menusub:").into_iter().find(|(_, r)| r.top() >= level.bottom()) {
+                scrolled_menus += 1;
                 let at = level.center();
                 let r = h.request("ui.move", json!({"x": at.x, "y": at.y}), T);
                 assert_eq!(r["ok"], true, "{what}: {r}");
                 h.settle(SETTLE);
                 // The reported level includes the bottom scroll strip; put the row's centre slightly
-                // under the strip, not beyond the popup where the whole row may be unreachable.
+                // above its bottom edge, not beyond the popup where the row may be unreachable.
                 let target = level.bottom() - 12.0;
                 let r = h.request("ui.scroll", json!({"dx": 0, "dy": target - row.center().y}), T);
                 assert_eq!(r["ok"], true, "{what}: {r}");
@@ -89,9 +90,10 @@ fn no_menu_or_submenu_covers_the_menu_bar() {
                 let visible = visible_rect(&h, &row).unwrap_or_else(|| panic!("{what}: no hit area for {row}"));
                 assert!(full.is_positive() && visible.is_positive(), "{what}: {row} has no visible portion");
                 let at = visible.center();
-                if !visible.contains(full.center()) {
-                    clipped_rows += 1;
-                }
+                assert!(
+                    visible.contains(full.center()),
+                    "{what}: a reachable row is shown whole enough to have its centre in view: {row} {visible:?} of {full:?}"
+                );
                 let fx = (at.x - full.left()) / full.width();
                 let fy = (at.y - full.top()) / full.height();
                 let r = h.request("ui.hoverWidget", json!({"id": row, "fx": fx, "fy": fy}), T);
@@ -106,7 +108,7 @@ fn no_menu_or_submenu_covers_the_menu_bar() {
         }
     }
     assert!(submenus >= 6, "opened {submenus} submenus");
-    assert!(clipped_rows > 0, "exercise a row whose geometric centre is clipped away");
+    assert!(scrolled_menus > 0, "exercise a menu that scrolls");
 }
 
 #[test]
@@ -152,20 +154,25 @@ fn hovering_another_title_switches_the_open_menu() {
 }
 
 #[test]
-fn clicking_another_title_opens_it_in_one_click() {
+fn a_click_on_the_title_the_pointer_moved_to_closes_its_menu() {
     let mut h = app([1280.0, 703.0]);
     assert!(h.step_until(SETTLE, |h| widget(h, "menu:Edit").is_some()), "Edit menu title was not registered");
     go(&mut h, "ui.clickWidget", "menu:Edit");
     assert_eq!(open_menu(&h).as_deref(), Some("menu:Edit"));
-    // move away from the titles first so only the click can be what switches
+    // moving off the titles keeps the menu open
     let r = h.request("ui.move", json!({"x": 640.0, "y": 400.0}), T);
     assert_eq!(r["ok"], true);
     h.settle(SETTLE);
-    go(&mut h, "ui.clickWidget", "menu:View");
+    assert_eq!(open_menu(&h).as_deref(), Some("menu:Edit"));
+    // the bar switches to another title on the first pointer move onto it
+    go(&mut h, "ui.hoverWidget", "menu:View");
     assert_eq!(open_menu(&h).as_deref(), Some("menu:View"));
-    // clicking the open title closes it
+    // the click moves the pointer to a title already open, so it closes that menu
     go(&mut h, "ui.clickWidget", "menu:View");
     assert_eq!(open_menu(&h), None);
+    // with nothing open, a click opens it
+    go(&mut h, "ui.clickWidget", "menu:View");
+    assert_eq!(open_menu(&h).as_deref(), Some("menu:View"));
 }
 
 #[test]

@@ -177,7 +177,10 @@ fn scenes() -> Vec<(&'static str, Scene)> {
     all.push((
         "launch-notice",
         Box::new(|h| {
-            h.app.notices.push("The settings file could not be read and was reset.".into());
+            h.app.notices.push(crate::panels::notices::Notice::new(
+                crate::panels::notices::SETTINGS_FILE_PROBLEM,
+                "The settings file could not be read and was reset.",
+            ));
             steps(h, 6);
             Ok(())
         }),

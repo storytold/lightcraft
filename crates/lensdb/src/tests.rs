@@ -206,7 +206,7 @@ fn vignetting_interpolates_in_aperture_and_focal() {
     assert!((at(47.0, 2.8) - 0.625).abs() < 1e-9);
     // the gain undoes the falloff at the corner
     let v = l.correction(&shot(24.0)).unwrap().vignette.unwrap();
-    let g: f64 = 1.0 + v.k.iter().enumerate().map(|(i, k)| k * 1f64.powi(2 * (i as i32 + 1))).sum::<f64>();
+    let g: f64 = 1.0 + v.k.coefficients().iter().enumerate().map(|(i, k)| k * 1f64.powi(2 * (i as i32 + 1))).sum::<f64>();
     assert!((g * 0.55 - 1.0).abs() < 0.01, "{g}");
 }
 
@@ -519,12 +519,39 @@ fn a_built_in_lens_needs_a_fixed_lens_camera() {
     assert!(db.find_built_in_lens("8.8-36.8mm f/1.8-2.8", &compact).is_none());
 }
 
+/// A lens the database does not know by name, on a body whose lens can be changed, gets no profile: the few profiles
+/// on the mount named without a focal length (converters) are not its lens, however well their focal lengths fit (#6058).
+#[test]
+fn an_unknown_lens_on_a_body_gets_no_profile() {
+    let xml = r#"<lensdatabase>
+  <camera><maker>Sony</maker><model>ILCE-7RM2</model><mount>Sony E</mount><cropfactor>1</cropfactor></camera>
+  <lens><maker>Sony</maker><model>Sony VCL-ECF1 fisheye converter</model><type>equisolid</type><mount>Sony E</mount><cropfactor>1.5</cropfactor>
+    <calibration><distortion model="poly3" focal="10" k1="0.02" /></calibration></lens>
+  <lens><maker>Sony</maker><model>Sony VCL-ECU1 ultra wide converter</model><mount>Sony E</mount><cropfactor>1.5</cropfactor>
+    <calibration><distortion model="poly3" focal="12" k1="-0.03" /></calibration></lens>
+  <lens><maker>Zeiss</maker><model>Touit 2.8/12</model><mount>Sony E</mount><cropfactor>1.5</cropfactor>
+    <calibration><distortion model="poly3" focal="12" k1="-0.01" /></calibration></lens>
+  <lens><maker>Sony</maker><model>FE 16-35mm F2.8 GM</model><mount>Sony E</mount><cropfactor>1</cropfactor>
+    <calibration><distortion model="poly3" focal="16" k1="-0.02" /><distortion model="poly3" focal="35" k1="0.01" /></calibration></lens>
+</lensdatabase>"#;
+    let db = LensDb::parse(xml).unwrap();
+    let body = db.find_camera("Sony", "ILCE-7RM2");
+    assert!(body.is_some());
+    assert!(db.find_lens(None, "FE 16-35mm F2.8 GM", body).is_some(), "a lens the database names is still found");
+    for unknown in ["FE 12-24mm F2.8 GM", "8-15mm F4 OSS", "10-18mm F4 OSS"] {
+        assert!(db.find_lens(None, unknown, body).is_none(), "{unknown}");
+    }
+}
+
 #[test]
 fn tied_built_in_lens_matches_prefer_a_known_calibration_crop() {
     let mut db = db();
-    let cam = db.cameras[0].clone();
+    // a compact: only a camera with a fixed lens is matched by focal range (#6058)
+    let mut cam = db.cameras[0].clone();
+    cam.mount = "testcamCompact".into();
     let mut unknown = db.lenses[0].clone();
     unknown.models = vec!["Testcam Compact".into()];
+    unknown.mounts = vec![cam.mount.clone()];
     unknown.crop_factor = None;
     let mut known = unknown.clone();
     known.crop_factor = Some(1.5);
@@ -539,9 +566,12 @@ fn tied_built_in_lens_matches_prefer_a_known_calibration_crop() {
 #[test]
 fn a_higher_built_in_lens_score_still_wins_with_unknown_crop() {
     let mut db = db();
-    let cam = db.cameras[0].clone();
+    // a compact: only a camera with a fixed lens is matched by focal range (#6058)
+    let mut cam = db.cameras[0].clone();
+    cam.mount = "testcamCompact".into();
     let mut unknown = db.lenses[0].clone();
     unknown.models = vec!["Testcam Compact".into()];
+    unknown.mounts = vec![cam.mount.clone()];
     unknown.crop_factor = None;
     unknown.tca.clear();
     unknown.vignetting.clear();
@@ -586,7 +616,8 @@ fn hostile_numbers_give_finite_corrections_or_none() {
                                 let Some(c) = p.correction(&shot) else { continue };
                                 let planes =
                                     c.warp.iter().flat_map(|wp| wp.planes.iter().flatten().copied().chain([wp.radius, wp.center.x, wp.center.y]));
-                                let vig = c.vignette.iter().flat_map(|vg| vg.k.iter().copied().chain([vg.radius, vg.center.x, vg.center.y]));
+                                let vig =
+                                    c.vignette.iter().flat_map(|vg| vg.k.coefficients().into_iter().chain([vg.radius, vg.center.x, vg.center.y]));
                                 assert!(planes.chain(vig).all(f64::is_finite), "{v}: focal {focal} {w}x{h} {aperture:?} {crop:?}");
                             }
                         }
@@ -728,4 +759,101 @@ fn mount_records_list_the_mounts_whose_lenses_fit() {
     assert_eq!(db.mounts_fitting("Canon EF-S"), ["Canon EF-S", "Canon EF", "M42", "T2"], "its own first, each once");
     assert_eq!(db.mounts_fitting("Canon EF"), ["Canon EF", "M42"]);
     assert_eq!(db.mounts_fitting("Sony E"), ["Sony E"], "no record: its own only");
+}
+
+/// Original synthetic calibration with the steep wide-end curves seen on superzooms.
+#[test]
+fn wide_zoom_keeps_distortion_and_shading_at_both_apertures() {
+    let db = LensDb::parse(
+        r#"<lensdatabase><lens><maker>Testcam</maker><model>Wide zoom</model>
+        <cropfactor>1</cropfactor><calibration>
+        <distortion model="ptlens" focal="24" a="0.03" b="-0.12" c="0.10"/>
+        <tca model="linear" focal="24" kr="1.0003" kb="0.9997"/>
+        <vignetting model="pa" focal="24" aperture="4" k1="-0.8" k2="-0.3" k3="0.05"/>
+        <vignetting model="pa" focal="24" aperture="8" k1="-0.25" k2="-0.35" k3="-0.5"/>
+        </calibration></lens></lensdatabase>"#,
+    )
+    .unwrap();
+    let profile = db.find_lens(None, "Wide zoom", None).unwrap();
+    for aperture in [4.0, 5.6, 8.0] {
+        let shot = Shot { aperture: Some(aperture), ..shot(24.0) };
+        let lens = profile.correction(&shot).expect("both wide-end corrections were lost");
+        let vignette = lens.vignette.expect("wide-end shading");
+        for i in 0..=1024 {
+            let r = f64::from(i) / 1024.0;
+            let attenuation = profile.vignetting_attenuation(shot.focal, shot.aperture, None, r).unwrap();
+            let expected = 1.0 / attenuation.max(0.05);
+            assert!((vignette.gain_at_radius_squared(r * r) / expected - 1.0).abs() <= MAX_VIGNETTE_ERROR);
+        }
+        let warp = lens.warp.expect("wide-end distortion and lateral CA");
+        for ch in 0..3 {
+            for i in 0..=1024 {
+                let r = f64::from(i) / 1024.0;
+                let rl = r * 3.25_f64.sqrt();
+                let d = profile.distortion_ratio(shot.focal, rl);
+                let expected = r * d * profile.tca_ratio(shot.focal, ch, rl * d);
+                let [k0, k1, k2, k3, ..] = warp.planes[ch];
+                let r2 = r * r;
+                let actual = r * (k0 + r2 * (k1 + r2 * (k2 + r2 * k3)));
+                assert!((expected - actual).abs() <= MAX_WARP_ERROR);
+            }
+        }
+    }
+}
+
+/// Two made-up barrel lenses with the same fit error: only the one removing far more displacement is worth it.
+#[test]
+fn warp_error_limit_scales_with_the_distortion_removed() {
+    let db = LensDb::parse(
+        r#"<lensdatabase><lens><maker>Testcam</maker><model>Strong zoom</model>
+        <cropfactor>1</cropfactor><calibration>
+        <distortion model="ptlens" focal="24" a="0.08" b="-0.2" c="0.17"/>
+        </calibration></lens>
+        <lens><maker>Testcam</maker><model>Weak zoom</model>
+        <cropfactor>1</cropfactor><calibration>
+        <distortion model="ptlens" focal="24" a="0.08" b="-0.23" c="0.17"/>
+        </calibration></lens></lensdatabase>"#,
+    )
+    .unwrap();
+    let strong = db.find_lens(None, "Strong zoom", None).unwrap();
+    let warp = strong.correction(&shot(24.0)).and_then(|lens| lens.warp).expect("strong distortion");
+    let (mut worst, mut removed) = (0.0_f64, 0.0_f64);
+    for i in 0..=1024 {
+        let r = f64::from(i) / 1024.0;
+        let expected = r * strong.distortion_ratio(24.0, r * 3.25_f64.sqrt());
+        let [k0, k1, k2, k3, ..] = warp.planes[1];
+        let r2 = r * r;
+        let actual = r * (k0 + r2 * (k1 + r2 * (k2 + r2 * k3)));
+        worst = worst.max((expected - actual).abs());
+        removed = removed.max((expected - r).abs());
+    }
+    assert!(worst < removed / 10.0, "error {worst} against {removed} removed");
+    let weak = db.find_lens(None, "Weak zoom", None).unwrap();
+    assert!(weak.correction(&shot(24.0)).and_then(|lens| lens.warp).is_none(), "weak distortion");
+}
+
+/// One plane needing the reweighted fit must not leave the others on plain least squares: the planes would then
+/// differ by more than the calibrated lateral CA.
+#[test]
+fn colour_planes_share_one_warp_fit_method() {
+    let db = LensDb::parse(
+        r#"<lensdatabase><lens><maker>Testcam</maker><model>Wide zoom</model>
+        <cropfactor>1</cropfactor><calibration>
+        <distortion model="ptlens" focal="24" a="0.0261903" b="-0.1047612" c="0.087301"/>
+        <tca model="linear" focal="24" kr="1.0003" kb="0.9997"/>
+        </calibration></lens></lensdatabase>"#,
+    )
+    .unwrap();
+    let profile = db.find_lens(None, "Wide zoom", None).unwrap();
+    let warp = profile.correction(&shot(24.0)).and_then(|lens| lens.warp).expect("distortion and lateral CA");
+    let displacement = |ch: usize, r: f64| {
+        let [k0, k1, k2, k3, ..] = warp.planes[ch];
+        let r2 = r * r;
+        r * (k0 + r2 * (k1 + r2 * (k2 + r2 * k3)))
+    };
+    let worst = |ch: usize, scale: f64| {
+        (0..=1024).map(|i| f64::from(i) / 1024.0).map(|r| (displacement(ch, r) - scale * displacement(1, r)).abs()).fold(0.0, f64::max)
+    };
+    assert!(worst(0, 1.0003) < 0.0001, "red follows green by the calibrated CA");
+    assert!(worst(2, 0.9997) < 0.0001, "blue follows green by the calibrated CA");
 }

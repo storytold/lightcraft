@@ -1,0 +1,238 @@
+//! One edited photo goes to the desktop host as pixels. Keep the file export destination,
+//! naming and previous settings out of both the request and its result.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use lightcraft_engine::export::{self, ExportFormat, ExportOptions, MetadataPolicy, Resize};
+use serde_json::{Value, json};
+
+use crate::LightcraftApp;
+
+const LABEL: &str = "Copying photo to clipboard";
+
+pub(crate) fn can_copy_photo(app: &LightcraftApp) -> bool {
+    !cfg!(target_arch = "wasm32") && app.session.active().is_some() && !is_copying(app)
+}
+
+/// Is a photo on its way to the clipboard? One copy runs at a time.
+pub(crate) fn is_copying(app: &LightcraftApp) -> bool {
+    app.tasks.is_running(LABEL)
+}
+
+/// The dialog and the command accept the same pixel options. `rights` is accepted
+/// only for the creator and copyright a text watermark shows; the export validator
+/// rejects any other rights field, as the clipboard never receives file metadata.
+pub(crate) fn clipboard_option(key: &str) -> bool {
+    matches!(
+        key,
+        "rights"
+            | "resize"
+            | "longEdge"
+            | "shortEdge"
+            | "width"
+            | "height"
+            | "fit"
+            | "megapixels"
+            | "percent"
+            | "dontEnlarge"
+            | "sharpen"
+            | "sharpenAmount"
+            | "watermark"
+    )
+}
+
+fn options(p: &Value) -> Result<ExportOptions, String> {
+    let mut params = if p.is_null() { json!({}) } else { p.clone() };
+    let fields = params.as_object_mut().ok_or("app.copyPhoto params must be an object")?;
+    // A null means "not given", as in the export validator.
+    fields.retain(|_, v| !v.is_null());
+    if let Some(key) = fields.keys().find(|key| !clipboard_option(key)) {
+        return Err(format!("app.copyPhoto does not accept `{key}`"));
+    }
+    // Let the export parser apply dontEnlarge to the default too. An explicit
+    // zero still requests full size.
+    if !ExportOptions::has_size_param(&params) {
+        params["resize"] = json!(Resize::default());
+    }
+    params["format"] = json!(ExportFormat::Png);
+    params["metadata"] = json!(MetadataPolicy::None);
+    params["removeLocation"] = json!(true);
+    ExportOptions::validate("app.copyPhoto", &params).map_err(|e| e.to_string())?;
+    Ok(ExportOptions::from_json(&params))
+}
+
+pub(crate) fn copy_photo(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
+    if cfg!(target_arch = "wasm32") {
+        return Err(crate::i18n::tr("Copying a photo to the clipboard needs the desktop app.").to_owned());
+    }
+    if app.tasks.is_running(LABEL) {
+        return Err(crate::i18n::tr("A photo is already being copied.").to_owned());
+    }
+    let opts = options(p)?;
+    let id = app.session.active().ok_or_else(|| crate::i18n::tr("Select a photo to copy."))?;
+    let photo = app.session.catalog.photo(id).ok_or("no such photo")?;
+    let (width, height) = export::output_size(photo, &opts);
+    // The desktop host bounds clipboard image dimensions and pixel count on Wayland.
+    // Refuse an oversized request before allocating a render or changing the clipboard.
+    if width.max(height) > 8192 || width.saturating_mul(height) > 8_000_000 {
+        return Err(crate::i18n::tr("Choose a smaller clipboard size in Export (up to 8 megapixels and 8192 pixels per side).").to_owned());
+    }
+    let item = export::prepare_export(&mut app.session, id, &opts, 1)?;
+    let library = app.session.library_generation();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let stop = cancel.clone();
+    let row = json!({"status": "pending", "id": id.0, "width": width, "height": height});
+    let mut result = row.clone();
+    crate::tasks::spawn_tracked(
+        app,
+        LABEL,
+        "export",
+        cancel.clone(),
+        move |_| {
+            // None: cancelled; a render already under way is left to finish and dropped.
+            item.clipboard_image(stop).transpose().map(|image| {
+                image.map(|img| {
+                    let pixels = img.data.into_iter().map(|[r, g, b, a]| egui::Color32::from_rgba_unmultiplied(r, g, b, a)).collect();
+                    egui::ColorImage::new([img.width, img.height], pixels)
+                })
+            })
+        },
+        move |app, ctx, image| {
+            let cancelled = cancel.load(Ordering::Relaxed);
+            let current = library == app.session.library_generation() && !cancelled;
+            match image {
+                Some(Ok(image)) if current => {
+                    // The host accepts a copy request without reporting whether the OS received it.
+                    ctx.copy_image(image);
+                    result["status"] = json!("sent");
+                    app.toast(ctx, crate::i18n::tr("Photo sent to the clipboard"));
+                }
+                // A render error is reported even when the library changed meanwhile.
+                Some(Err(error)) if !cancelled => {
+                    result["status"] = json!("failed");
+                    result["error"] = json!(error);
+                    app.toast_error(ctx, crate::i18n::tr_format!("Could not copy photo: {error}", error = error));
+                }
+                _ => {
+                    result["status"] = json!("cancelled");
+                    app.toast(ctx, crate::i18n::tr("Copy cancelled"));
+                }
+            }
+            app.clipboard_photo = Some(result);
+        },
+    )?;
+    app.clipboard_photo = Some(row.clone());
+    Ok(row)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Services, headless::Headless, state::Dialog};
+    use std::time::Duration;
+
+    const WAIT: Duration = Duration::from_secs(30);
+
+    fn setup() -> Headless {
+        let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default());
+        Headless::new(app, [1300.0, 900.0], 1.0)
+    }
+
+    #[test]
+    fn clipboard_photo_fits_the_requested_edges_in_either_orientation() {
+        let size = |fit: &str| {
+            let opts = options(&json!({"width":300,"height":450,"fit":fit})).unwrap();
+            let resize = opts.resize.unwrap();
+            resize.scale(1200.0, 800.0)
+        };
+        assert!(size("widthHeight") < size("dimensions"));
+        assert!(options(&json!({"width":300,"height":450,"fit":"stretch"})).is_err());
+    }
+
+    #[test]
+    fn clipboard_photo_can_enlarge_a_small_original_to_the_default_size() {
+        let original = options(&json!({})).unwrap().resize.unwrap();
+        let enlarged = options(&json!({"dontEnlarge":false})).unwrap().resize.unwrap();
+        assert!(enlarged.scale(600.0, 400.0) > original.scale(600.0, 400.0));
+    }
+
+    #[test]
+    fn clipboard_photo_uses_the_default_size_for_null_but_keeps_explicit_full_size() {
+        let usual = options(&json!({})).unwrap().resize;
+        for field in ["resize", "longEdge", "shortEdge", "width", "height", "percent", "megapixels"] {
+            assert_eq!(options(&json!({(field):null})).unwrap().resize, usual, "{field}");
+        }
+        assert!(options(&json!({"resize":null,"longEdge":0})).unwrap().resize.is_none());
+    }
+
+    #[test]
+    fn clipboard_photo_keeps_the_watermark_rights_override_but_refuses_file_only_rights() {
+        let wm = json!({"text": "{creator}", "photoTags": true});
+        let kept = options(&json!({"watermark": wm, "rights": {"creator": "Studio"}})).unwrap();
+        assert_eq!(kept.rights.as_ref().and_then(|r| r.creator.as_deref()), Some("Studio"));
+        assert!(options(&json!({"watermark": wm, "rights": {"usageTerms": "Editorial"}})).is_err());
+    }
+
+    #[test]
+    fn clipboard_photo_gets_active_edits_and_dialog_watermark_without_changing_file_export() {
+        let mut h = setup();
+        h.view.ctx.enable_accesskit();
+        let ids = h.app.session.visible_cloned();
+        h.app.run("library.select", json!({"ids": [ids[0].0, ids[1].0], "active": ids[1].0})).unwrap();
+        let previous = h.app.session.last_export.clone();
+        let copy = |h: &mut Headless| {
+            let r = h.request("engine.execute", json!({"command": "app.copyPhoto", "params": {"longEdge": 400}}), WAIT);
+            assert_eq!(r["result"]["id"], ids[1].0, "{r}");
+            h.settle(WAIT);
+            let status = h.request("ui.inspect", json!({}), WAIT);
+            assert_eq!(status["result"]["clipboardPhoto"]["status"], "sent");
+            h.view.clipboard_image.take().unwrap()
+        };
+        let before = copy(&mut h);
+        assert_eq!(*before.size.iter().max().unwrap(), 400);
+        h.app.run("develop.set", json!({"values": {"light.exposure": 2.0}})).unwrap();
+        let edited = copy(&mut h);
+        assert!(before.pixels != edited.pixels, "the current edits go to the clipboard");
+
+        h.app.run("dialog.export", json!({})).unwrap();
+        let Some(Dialog::Export { opts, full_size, resize, .. }) = &mut h.app.ui.dialog else { panic!("no export dialog") };
+        *full_size = false;
+        *resize = Resize { value: 400.0, ..Default::default() };
+        opts.watermark = Some(export::Watermark { text: "Proof".into(), ..Default::default() });
+        // The asynchronous preview changes the height of the export form.
+        assert!(h.step_until(WAIT, |h| h.app.widgets.iter().any(|(id, _)| id == "image:exportWatermarkPreview")));
+        h.settle(WAIT);
+        let dialog = h.app.widgets.iter().find(|(id, _)| id == "dialog:window").unwrap().1;
+        h.request("ui.move", json!({"x":dialog.center().x, "y":dialog.center().y}), WAIT);
+        h.request("ui.scroll", json!({"dy": -2.0 * dialog.height()}), WAIT);
+        h.settle(WAIT);
+        assert!(h.view.accesskit.as_ref().unwrap().nodes.iter().any(|(_, n)| n.label() == Some("Copy Active Photo")));
+        let reply = h.request("ui.clickWidget", json!({"id": "button:exportClipboard"}), WAIT);
+        assert_eq!(reply["ok"], true, "{reply}");
+        h.settle(WAIT);
+        let marked = h.view.clipboard_image.take().unwrap();
+        assert_eq!(marked.size, edited.size);
+        assert!(marked.pixels != edited.pixels, "the file dialog's watermark is applied");
+        assert!(matches!(h.app.ui.dialog, Some(Dialog::Export { .. })));
+        assert_eq!(h.app.session.last_export, previous);
+    }
+
+    #[test]
+    fn cancelled_or_invalid_clipboard_export_leaves_the_host_clipboard_intact() {
+        let mut h = setup();
+        h.view.clipboard = "earlier text".into();
+        for bad in [json!({"longEdge": 20000, "dontEnlarge": false}), json!({"format": "dng"}), json!({"width": "large"})] {
+            assert!(h.app.run("app.copyPhoto", bad).is_err());
+        }
+        let queued = h.app.run("app.copyPhoto", json!({})).unwrap();
+        assert_eq!(queued["status"], "pending");
+        assert!(h.app.run("app.copyPhoto", json!({})).is_err(), "a second copy cannot overtake the first");
+        let task = h.app.session.activity.list().into_iter().find(|t| t.kind == "export").unwrap();
+        h.app.session.activity.cancel(task.id).unwrap();
+        h.settle(WAIT);
+        assert_eq!(h.app.clipboard_photo.as_ref().unwrap()["status"], "cancelled");
+        assert_eq!(h.view.clipboard, "earlier text");
+        assert!(h.view.clipboard_image.is_none());
+    }
+}

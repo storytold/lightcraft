@@ -433,6 +433,52 @@ fn an_old_sidecar_or_one_that_agrees_is_no_update() {
 }
 
 #[test]
+fn fast_sync_finds_new_and_missing_files_and_leaves_existing_ones_for_a_full_scan() {
+    let dir = Scratch::new("fast");
+    let mut s = library(&dir);
+    let folder = dir.path("trip");
+    let known = dir.path("trip/a.png");
+    let gone = dir.path("trip/day1/b.png");
+    let new = dir.path("trip/day1/c.png");
+    write_png(&new, 3);
+    std::fs::remove_file(&gone).unwrap();
+    std::fs::write(&known, b"replacement").unwrap();
+    write_sidecar(&known, 4, Duration::ZERO);
+    let full = scan(&mut s, &folder);
+    assert_eq!(paths(&full, "changed"), std::slice::from_ref(&known));
+    assert_eq!(paths(&full, "metadata"), [known]);
+    let fast = json!({"path":folder,"mode":"fast"});
+    let changes = s.execute("folder.scanChanges", &fast).unwrap();
+    assert_eq!(paths(&changes, "missing"), [gone]);
+    assert_eq!(paths(&changes, "new"), [new]);
+    assert_eq!(changes["sidecars"], 1);
+    assert!(paths(&changes, "changed").is_empty() && paths(&changes, "metadata").is_empty());
+    let result = s.execute("folder.synchronize", &json!({"path":folder,"scanned":true,"removeMissing":true})).unwrap();
+    assert_eq!(result["removed"], 1);
+    assert_eq!(result["imported"], 1);
+    assert!(holdings(&s).contains(&("a.png".into(), true, 0)));
+}
+
+#[test]
+fn a_reviewed_sync_cannot_change_modes_or_read_unreviewed_sidecar_updates() {
+    let dir = Scratch::new("reviewed-mode");
+    let mut s = library(&dir);
+    let path = dir.path("trip");
+    write_png(&dir.path("trip/c.png"), 3);
+    write_sidecar(&dir.path("trip/a.png"), 4, Duration::ZERO);
+    let before = holdings(&s);
+    for choice in [
+        json!({"path":path,"scanned":true,"mode":"full"}),
+        json!({"path":path,"scanned":true,"readMetadata":true}),
+        json!({"path":path,"mode":"partial"}),
+    ] {
+        s.execute("folder.scanChanges", &json!({"path":path,"mode":"fast"})).unwrap();
+        assert!(s.execute("folder.synchronize", &choice).is_err());
+        assert_eq!(holdings(&s), before);
+    }
+}
+
+#[test]
 fn synchronizing_imports_new_files_and_leaves_the_rest_unless_asked() {
     let dir = Scratch::new("sync");
     let mut s = library(&dir);
@@ -937,6 +983,25 @@ fn steps_for_a_library_that_was_closed_meanwhile_are_not_applied() {
     assert_eq!(s.undo.len(), undo);
     assert_eq!((r.imported, r.removed), (0, 0), "{r:?}");
     assert!(!r.failed.is_empty(), "and the report says why: {r:?}");
+}
+
+#[test]
+fn finishing_sync_does_not_relabel_a_replacement_at_the_same_undo_depth() {
+    let dir = Scratch::new("sync-replaced");
+    let mut s = library(&dir);
+    let a = s.catalog.photos().find(|p| p.file_name == "a.png").unwrap().id;
+    write_png(&dir.path("trip/c.png"), 3);
+    let (steps, mut commit) = readied(&mut s, &dir, Default::default());
+    for step in steps {
+        commit.apply(&mut s, step);
+    }
+    let depth = s.undo.len();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("photo.rate", &json!({"ids": [a.0], "rating": 4})).unwrap();
+    assert_eq!(s.undo.len(), depth);
+    let label = s.undo.last().unwrap().label.clone();
+    commit.finish(&mut s);
+    assert_eq!(s.undo.last().unwrap().label, label);
 }
 
 #[test]

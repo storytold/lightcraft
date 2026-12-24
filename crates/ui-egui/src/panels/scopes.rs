@@ -11,17 +11,25 @@
 //! in its own module; a further scope joins as a [`Scope`] variant, a module here and
 //! a measurement in `lightcraft_raster::scope`, reading the same frame.
 //!
+//! A plot measures the whole photo, or only an area the user selected ([`area`], shared by both scopes and kept
+//! in photo coordinates). The plot keeps the last measurement while one of a new area is made.
+//!
 //! Hovering the photo marks the colour under the pointer on the scope, and the pixel readout under
 //! the histogram ([`crate::panels::pixel_values`]) writes it out: both read it from the scopes'
-//! frame at the same place in the cropped photo ([`hovered_color`]).
+//! frame at the same place in the cropped photo. The readout goes through [`hovered_color`], the scope's marker
+//! through `marker`, which also applies the selected area (no marker outside it) and reads the colour with
+//! `color_at` itself.
 
+use craft::theme::TypeRole;
 use egui::{Pos2, Rect};
 use lightcraft_catalog::PhotoId;
 
 use crate::LightcraftApp;
 use crate::render::{ScopeFrame, ScopeMeasurement, Slot};
 use crate::state::{BeforeAfter, Scope};
+use crate::theme::Tokens;
 
+pub(super) mod area;
 mod vectorscope;
 mod waveform;
 
@@ -104,6 +112,10 @@ const PRIORITY: u32 = 80;
 /// readout is on and the pointer is over the photo (only then: the readout alone costs no render
 /// while the pointer is elsewhere). Only the pass that draws for real asks.
 pub(crate) fn request_frame(app: &mut LightcraftApp, ui: &egui::Ui, id: PhotoId) {
+    // the Lab histogram, drawn just above, has asked for this same frame already
+    if app.ui.histogram && app.ui.histogram_mode == crate::state::HistogramMode::Lab {
+        return;
+    }
     let needed = !app.ui.scopes.is_empty() || (app.ui.pixel_values && hovered_point(app, ui.ctx()).is_some());
     if needed && crate::panels::detail::host::live(ui) {
         request(app, id);
@@ -130,6 +142,7 @@ pub(crate) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         Scope::Vectorscope => vectorscope::show(app, ui, id),
         Scope::Waveform => waveform::show(app, ui, id),
     }
+    area::controls(app, ui, id, row_of(front).command);
 }
 
 /// The tab strip of the scopes that are on, `front` shown. One Tab stop: arrows move the focus along the tabs, a click,
@@ -148,7 +161,7 @@ fn tabs(app: &mut LightcraftApp, ui: &mut egui::Ui, front: Scope) {
     let t = crate::theme::Tokens::get(ui.ctx());
     let width = ui.available_width();
     let framed = egui::Frame::new()
-        .fill(t.button)
+        .fill(t.field)
         .inner_margin(egui::Margin { left: TABS_INSET, right: TABS_INSET, top: TABS_TOP, bottom: TABS_BOTTOM })
         .show(ui, |ui| {
             ui.set_width(width - f32::from(TABS_INSET) * 2.0);
@@ -183,18 +196,24 @@ fn tabs(app: &mut LightcraftApp, ui: &mut egui::Ui, front: Scope) {
 }
 
 /// Ask for the scopes' render of `id` as the loupe shows it: cropped, soft-proofed and with hidden
-/// grading wheels hidden, a draft while a control is being dragged, in the scopes' colour space.
-fn request(app: &mut LightcraftApp, id: PhotoId) {
-    if let Some(job) = job(app, id) {
-        app.renderer.request(Slot::Scopes, job, PRIORITY);
-    }
+/// grading wheels hidden and without the edit the loupe's Alt preview of a Colour Mixer band leaves out, a draft
+/// while a control is being dragged, in the scopes' colour space.
+pub(crate) fn request(app: &mut LightcraftApp, id: PhotoId) -> Option<u64> {
+    let job = job(app, id)?;
+    let key = job.key;
+    app.renderer.request(Slot::Scopes, job, PRIORITY);
+    Some(key)
 }
 
 /// The job that makes the scopes' frame of `id`.
 fn job(app: &mut LightcraftApp, id: PhotoId) -> Option<lightcraft_engine::media::RenderJob> {
     let job = app.session.render_job(id, EDGE, EDGE, false, true)?;
     let job = if app.session.interaction.is_some() { job.draft() } else { job };
-    Some(job.with_proof(app.ui.soft_proof.then_some(app.ui.proof)).with_space(app.ui.scope_space).with_hidden_grading(app.ui.grading_hidden_for(id)))
+    // the loupe's Alt preview of a Colour Mixer band leaves that band's edit out: the scopes measure the same photo,
+    // without the preview's grey
+    let overlay = super::detail::view_overlay(app, &job.settings);
+    let job = if matches!(overlay, lightcraft_pipeline::Overlay::MixerBand { .. }) { job.without_overlay_edits(overlay) } else { job };
+    Some(super::detail::view_edits(app, job.with_proof(app.ui.soft_proof.then_some(app.ui.proof)).with_space(app.ui.scope_space)))
 }
 
 /// The scopes' next render request for `id`, as (colour space, soft proof).
@@ -223,21 +242,25 @@ enum State<'a> {
 }
 
 fn state(app: &LightcraftApp, id: PhotoId) -> State<'_> {
-    let measured = app.ui.scopes.front().and_then(|s| app.renderer.scope_measurement(s)).filter(|m| m.photo == id && m.space == app.ui.scope_space);
-    if let Some(m) = measured {
+    let area = app.ui.scope_region.for_photo(Some(id)).area;
+    // the last measurement of this photo in this space, of whichever area
+    let last = app.ui.scopes.front().and_then(|s| app.renderer.scope_measurement(s)).filter(|m| m.photo == id && m.space == app.ui.scope_space);
+    if let Some(m) = last.filter(|m| m.area == area) {
         return State::Measured(m);
     }
+    // while the area changes (a drag, a field edit) the last measurement stays until the next one arrives
+    let meanwhile = || last.map_or(State::Measuring, |m| State::Measured(m));
     // the last render of this photo for the scopes failed, and none is on its way
     let failed = app.renderer.failure_of(Slot::Scopes, id).is_some() && !app.renderer.is_pending(Slot::Scopes);
     match frame(app, id) {
         Some(_) if app.renderer.scope_measure_failed() => State::Unavailable,
         // a frame of another space is never measured for this one: only the render in this space could be
         Some(f) if f.space != app.ui.scope_space && failed => State::Unavailable,
-        Some(_) => State::Measuring,
+        Some(_) => meanwhile(),
         None if failed => State::Unavailable,
         // a video has no render to measure
         None if app.session.catalog.photo(id).is_some_and(|p| p.is_video()) => State::Unavailable,
-        None => State::Measuring,
+        None => meanwhile(),
     }
 }
 
@@ -245,6 +268,23 @@ fn state(app: &LightcraftApp, id: PhotoId) -> State<'_> {
 #[cfg(test)]
 pub(crate) fn measured_now(app: &LightcraftApp, id: PhotoId) -> bool {
     matches!(state(app, id), State::Measured(_))
+}
+
+/// A point on the plot, unlike the independent Pixel Values readout, is relative to the selection.
+fn marker(app: &LightcraftApp, ctx: &egui::Context, id: PhotoId, state: &State<'_>) -> Option<([u8; 3], [f32; 2])> {
+    // While an area changes the plot can still be showing the previous measurement.
+    let State::Measured(measured) = state else { return None };
+    let point = hovered_point(app, ctx)?;
+    if let Some(area) = measured.area {
+        // A partially covered edge pixel counts, but the marker stays inside the selection.
+        area.relative(point)?;
+    }
+    let local = match measured.sampled_area {
+        Some(area) => area.relative(point)?,
+        None => point,
+    };
+    let frame = frame(app, id).filter(|frame| frame.space == app.ui.scope_space)?;
+    Some((lightcraft_raster::scope::color_at(&frame.image, point)?, local))
 }
 
 /// The colour of the photo under the pointer, encoded in the colour space of the scopes' frame of `id`
@@ -285,7 +325,7 @@ pub(super) fn space_wraps(
     if space == lightcraft_engine::pipeline::OutputSpace::Srgb {
         return false;
     }
-    let wide = |text: &str| ui.painter().layout_no_wrap(text.to_owned(), t.font(12.5), t.text_dim).size().x;
+    let wide = |text: &str| ui.painter().layout_no_wrap(text.to_owned(), Tokens::role(ui, TypeRole::Body), t.text_dim).size().x;
     let used: f32 = labels.iter().map(|label| wide(label) + LABEL_GAP).sum();
     // (12 in from the left; the settings button takes the 30 at the right end, and a gap stays before it)
     12.0 + used + wide(crate::i18n::tr(space_short(space))) > width - 30.0 - LABEL_GAP
@@ -305,11 +345,12 @@ pub(super) fn paint_header_labels(
     let mut right = at.x - LABEL_GAP;
     for (i, label) in labels.iter().enumerate() {
         let color = if i == 0 { t.text_label } else { t.text_dim };
-        right = p.text(egui::pos2(right + LABEL_GAP, at.y), egui::Align2::LEFT_CENTER, label, t.font(12.5), color).right();
+        right =
+            p.text(egui::pos2(right + LABEL_GAP, at.y), egui::Align2::LEFT_CENTER, label, Tokens::role_ctx(p.ctx(), TypeRole::Body), color).right();
     }
     if space != lightcraft_engine::pipeline::OutputSpace::Srgb {
         let to = if wraps { egui::pos2(at.x, at.y + SPACE_LINE) } else { egui::pos2(right + LABEL_GAP, at.y) };
-        p.text(to, egui::Align2::LEFT_CENTER, crate::i18n::tr(space_short(space)), t.font(12.5), t.text_dim);
+        p.text(to, egui::Align2::LEFT_CENTER, crate::i18n::tr(space_short(space)), Tokens::role_ctx(p.ctx(), TypeRole::Body), t.text_dim);
     }
 }
 
@@ -392,6 +433,41 @@ mod tests {
     use super::*;
     use egui::pos2;
 
+    #[test]
+    fn a_waveform_marker_stays_on_the_drawn_plot_until_the_new_area_is_measured() {
+        use crate::headless::Headless;
+        use std::time::Duration;
+        let library = crate::tests_fixtures::SyntheticLibrary::with_dimensions("marker-bounds", 1, [512, 384]);
+        let mut h = Headless::new(library.app(), [1400.0, 1000.0], 1.0);
+        let id = h.app.session.visible_cloned()[0];
+        let wait = Duration::from_secs(60);
+        let opened = h.request("ui.set", serde_json::json!({"view":"detail","right":"edit"}), wait);
+        assert_eq!(opened["ok"], true, "{opened}");
+        h.app.run("view.waveform", serde_json::json!({"show":true})).unwrap();
+        assert!(h.step_until(wait, |h| measured_now(&h.app, id)));
+        assert!(h.settle(wait));
+        let width = h.app.renderer.scope_frame.as_ref().unwrap().image.width as f32;
+        let column = (width / 2.0).floor();
+        let point = (column + 2.0) / width;
+        let rect = h.app.image_rect.unwrap();
+        h.events.push(egui::Event::PointerMoved(pos2(rect.left() + rect.width() * point, rect.center().y)));
+        h.step();
+        let x = |h: &Headless| marker(&h.app, &h.view.ctx, id, &state(&h.app, id)).unwrap().1[0];
+        let full = x(&h);
+        assert!((full - point).abs() < 0.001);
+        // The narrow request covers six columns, starting at the left edge of column.
+        let area = [(column + 0.2) / width, 0.0, (column + 5.2) / width, 1.0];
+        h.app.run("view.waveform", serde_json::json!({"show":true,"area":area})).unwrap();
+        assert_eq!(x(&h), full, "a new request cannot move the marker on an old plot");
+        assert!(h.settle(wait));
+        assert!((x(&h) - 2.0 / 6.0).abs() < 0.001, "the marker is relative to the sampled columns");
+        let outside = (column + 0.1) / width;
+        h.events.push(egui::Event::PointerMoved(pos2(rect.left() + rect.width() * outside, rect.center().y)));
+        h.step();
+        assert!(hovered_point(&h.app, &h.view.ctx).is_some());
+        assert!(marker(&h.app, &h.view.ctx, id, &state(&h.app, id)).is_none(), "the edge pixel extends beyond the selected area");
+    }
+
     /// The point under the pointer is its place on the photo, also zoomed in past the canvas; off
     /// the photo, or over the Before side of a Before/After view, there is none.
     #[test]
@@ -419,5 +495,27 @@ mod tests {
         let side = |pos| frame_point(pos, zoomed, canvas, after, BeforeAfter::SideBySide, false);
         assert_eq!(side(pos2(100.0, 150.0)), None, "the Before pane");
         assert!(side(pos2(300.0, 150.0)).is_some(), "the After pane");
+    }
+
+    /// The scopes measure the photo the loupe's Alt preview of a Colour Mixer band shows: without that band's edit.
+    #[test]
+    fn the_scopes_leave_out_the_edit_the_alt_preview_leaves_out() {
+        let library = crate::tests_fixtures::SyntheticLibrary::with_dimensions("scope-alt", 1, [64, 48]);
+        let mut app = library.app();
+        let id = app.session.visible_cloned()[0];
+        app.session.execute("develop.set", &serde_json::json!({"values": {"mixer.orange.hue": 40, "mixer.blue.hue": 30}})).unwrap();
+        app.ui.right = crate::state::RightPanel::Edit;
+        let mixer = |app: &mut LightcraftApp| job(app, id).unwrap().settings.mixer;
+        let edited = mixer(&mut app);
+        let key = job(&mut app, id).unwrap().key;
+        app.ui.dragging_control = Some("mixer.orange.hue".into());
+        assert_eq!(mixer(&mut app), edited, "no Alt: the photo as edited");
+        app.ui.alt_held = true;
+        let shown = mixer(&mut app);
+        assert_eq!(shown.orange, lightcraft_develop::Hsl::default(), "Alt on the band's slider: its edit is left out");
+        assert_eq!(shown.blue, edited.blue);
+        assert_ne!(job(&mut app, id).unwrap().key, key, "the measurement is asked for again");
+        app.ui.dragging_control = Some("light.contrast".into());
+        assert_eq!(mixer(&mut app), edited, "another control's Alt preview leaves the mixer alone");
     }
 }

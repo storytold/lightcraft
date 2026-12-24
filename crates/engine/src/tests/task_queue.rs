@@ -271,6 +271,93 @@ fn a_build_replaced_by_the_one_waiting_behind_it_is_kept_until_it_is_announced()
     settle(&mut s);
 }
 
+#[test]
+fn explicit_takeover_keeps_a_draining_builds_failures_until_it_finishes() {
+    for (deferred, cancelled) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut s = Session::new();
+        let build = Arc::new(PreviewBuild { background: true, total: 2, ..Default::default() });
+        build.deferred_for_visibility.store(deferred, Ordering::Relaxed);
+        s.preview_build = Some(build.clone());
+        if cancelled {
+            s.execute("library.cancelPreviews", &json!({})).unwrap();
+        }
+
+        let params = json!({"ids": [], "wait": true});
+        s.execute("library.buildPreviews", &params).unwrap();
+        let replacement = s.preview_build.clone().unwrap();
+        assert!(!Arc::ptr_eq(&replacement, &build));
+        assert!(s.take_unreported_builds().is_empty(), "the displaced build is still draining");
+
+        s.execute("library.buildPreviews", &params).unwrap();
+        let ready = s.take_unreported_builds();
+        assert_eq!(ready.len(), 1);
+        assert!(Arc::ptr_eq(&ready[0], &replacement), "a finished result can pass a draining build");
+
+        build.done.store(1, Ordering::Relaxed);
+        build.failed.store(1, Ordering::Relaxed);
+        build.finished.store(true, Ordering::Release);
+        let kept = s.take_unreported_builds();
+        assert_eq!(kept.len(), 1);
+        assert!(Arc::ptr_eq(&kept[0], &build));
+        assert_eq!(kept[0].failed.load(Ordering::Relaxed), 1);
+        assert!(s.take_unreported_builds().is_empty(), "each result is returned once");
+    }
+}
+
+#[test]
+fn displaced_builds_keep_separate_finished_and_draining_capacity() {
+    let mut s = Session::new();
+    let builds: Vec<_> = (0..34).map(|total| Arc::new(PreviewBuild { total, ..Default::default() })).collect();
+    // Queue 16 finished builds and 17 draining builds, so the oldest draining build is evicted.
+    for build in &builds[..33] {
+        build.finished.store(build.total < 16, Ordering::Release);
+        s.keep_unreported_build(build.clone());
+    }
+
+    // Two retained builds finish before the next insertion and displace the two oldest finished results.
+    for build in &builds[17..19] {
+        build.finished.store(true, Ordering::Release);
+    }
+    s.keep_unreported_build(builds[33].clone());
+
+    let report_totals = |s: &mut Session| s.take_unreported_builds().into_iter().map(|build| build.total).collect::<Vec<_>>();
+    assert_eq!(report_totals(&mut s), (2..16).chain(17..19).collect::<Vec<_>>());
+    assert!(report_totals(&mut s).is_empty());
+
+    for build in &builds[16..] {
+        build.finished.store(true, Ordering::Release);
+    }
+    assert_eq!(report_totals(&mut s), (19..34).collect::<Vec<_>>());
+    assert!(report_totals(&mut s).is_empty());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn worker_spawn_failures_leave_the_current_result_available_once() {
+    let dir = temp_dir("spawn-failure");
+    let mut s = Session::new();
+    s.open_library(&dir, false).unwrap();
+    let h = hold(&mut s);
+    let first = h.build.clone();
+    release(h);
+
+    for command in ["library.buildPreviews", "library.smartPreviews"] {
+        crate::cmd::previews::test_gate::fail_next_spawn();
+        let err = s.execute(command, &json!({"ids": [], "background": true})).unwrap_err();
+        assert!(err.to_string().contains("could not start"), "{err}");
+        assert!(s.preview_build.as_ref().is_some_and(|b| Arc::ptr_eq(b, &first)));
+        assert!(s.take_unreported_builds().is_empty());
+    }
+
+    s.execute("library.buildPreviews", &json!({"ids": [], "wait": true})).unwrap();
+    let kept = s.take_unreported_builds();
+    assert_eq!(kept.len(), 1);
+    assert!(Arc::ptr_eq(&kept[0], &first));
+    assert!(s.take_unreported_builds().is_empty());
+    s.close_library().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A build the frontend announced already is not kept when the next one replaces it.
 #[test]
 fn a_build_that_was_announced_is_not_kept_when_the_next_one_replaces_it() {
