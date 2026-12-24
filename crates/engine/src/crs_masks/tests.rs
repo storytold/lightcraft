@@ -368,8 +368,8 @@ fn spots_render() {
     assert_ne!(render(&DevelopSettings { light: s.light, ..Default::default() }), render(&s), "the spots change the picture");
 }
 
-/// An edit that only the structured packet carries, a creative profile or a manual lens vignette still counts as
-/// one a preview may show, and a neutral packet does not.
+/// An edit that only the structured packet carries or a manual lens vignette counts as one a preview may show. A
+/// neutral packet, a mask that changes nothing and what the import leaves out do not.
 #[test]
 fn preview_adjustments_include_local_corrections_looks_and_lens_vignetting() {
     let counts = |packet: &str| {
@@ -385,5 +385,19 @@ fn preview_adjustments_include_local_corrections_looks_and_lens_vignetting() {
     assert!(!counts(&format!(r#"{head} crs:HasSettings="True" crs:Exposure2012="0"/>{tail}"#)));
     assert!(counts(&format!(r#"{head} crs:VignetteAmount="-40"/>{tail}"#)), "manual lens vignetting");
     let look = r#"><crs:Look rdf:parseType="Resource"><crs:Name>Vivid</crs:Name><crs:Amount>1</crs:Amount></crs:Look></rdf:Description>"#;
-    assert!(counts(&format!("{head}{look}{tail}")), "a creative profile");
+    assert!(!counts(&format!("{head}{look}{tail}")), "the import applies no creative profile from these settings");
+    let correction = |fields: &str, component: &str| {
+        format!(
+            r#"{head}><crs:MaskGroupBasedCorrections><rdf:Seq><rdf:li><rdf:Description crs:What="Correction" {fields}>
+            <crs:CorrectionMasks><rdf:Seq><rdf:li crs:What="{component}"/></rdf:Seq></crs:CorrectionMasks>
+            </rdf:Description></rdf:li></rdf:Seq></crs:MaskGroupBasedCorrections></rdf:Description>{tail}"#
+        )
+    };
+    let gradient = |fields: &str| counts(&correction(fields, "Mask/Gradient"));
+    assert!(gradient(r#"crs:CorrectionAmount="1" crs:LocalExposure2012="0.25""#));
+    assert!(gradient(r#"crs:LocalToningHue="40" crs:LocalToningSaturation="0.2""#), "a colour overlay");
+    assert!(!gradient(r#"crs:CorrectionAmount="0" crs:LocalExposure2012="0.25""#), "no Amount");
+    assert!(!gradient(r#"crs:CorrectionAmount="1" crs:LocalExposure2012="0" crs:LocalSaturation="0""#), "neutral sliders");
+    assert!(!gradient(r#"crs:LocalToningHue="40" crs:LocalToningSaturation="0""#), "a hue without an overlay");
+    assert!(!counts(&correction(r#"crs:LocalExposure2012="0.25""#, "Mask/Unknown")), "a correction the import drops");
 }

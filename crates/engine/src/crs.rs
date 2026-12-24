@@ -151,17 +151,16 @@ pub fn has_adjustments(props: &Props) -> bool {
     props.keys().any(|k| k.starts_with("crs:") && !NON_ADJUSTMENT.contains(&k.split('/').next().unwrap_or(k)))
 }
 
-/// A preview can already show the tone and colour edits we import: global sliders, local
-/// corrections (masks) and a creative profile (`crs:Look`). A rating, the HasSettings flag
-/// alone, or a list of neutral sliders gives no reason to discard the camera's look. `values`
-/// are the packet's structured properties, where the local corrections live.
+/// A preview can already show the tone and colour edits we import: global sliders and local
+/// corrections (masks). A rating, the HasSettings flag alone, a list of neutral sliders or a mask
+/// that changes nothing gives no reason to discard the camera's look. Neither does what the import
+/// leaves out, which can't be applied a second time: a creative profile (`crs:Look`) or a local
+/// correction without a supported component. `values` are the packet's structured properties,
+/// where the local corrections live.
 pub(crate) fn has_preview_adjustments(props: &Props, values: &crate::crs_masks::Values) -> bool {
     use lightcraft_develop::{DevelopSettings, Treatment, WbMode};
     if !has_adjustments(props) {
         return false;
-    }
-    if crate::profile_refs::look_ref(props).is_some() {
-        return true;
     }
     // Use the importer's process-specific defaults and its handling of identity point curves.
     let (partial, _) = to_partial_report(props, Some(values), Target::RawAbsolute, crate::crs_masks::DEFAULT_ASPECT);
@@ -169,7 +168,7 @@ pub(crate) fn has_preview_adjustments(props: &Props, values: &crate::crs_masks::
         return false;
     };
     let c = &s.curve;
-    !s.masks.is_empty()
+    s.masks.iter().any(mask_adjusts)
         || s.light != Default::default()
         || s.color != Default::default()
         || s.effects != Default::default()
@@ -182,6 +181,13 @@ pub(crate) fn has_preview_adjustments(props: &Props, values: &crate::crs_masks::
         || s.wb.mode != WbMode::AsShot
         || [c.shadows, c.darks, c.lights, c.highlights] != [0.0; 4]
         || [&c.master, &c.red, &c.green, &c.blue].iter().any(|points| !points.is_empty())
+}
+
+/// Whether an imported mask changes the pixels it selects: it has an Amount, and a slider or the colour overlay set.
+fn mask_adjusts(mask: &lightcraft_develop::Mask) -> bool {
+    use lightcraft_pipeline::finish::{MASK_SUMS, mask_terms};
+    // the terms the render sums (the sliders), then the colour overlay's on/off flag
+    mask.adjust.amount > 0.0 && mask_terms(&mask.adjust).iter().take(MASK_SUMS + 1).any(|term| *term != 0.0)
 }
 
 /// An unmapped `crs:` field that cannot change how the photo renders: a digest of state
