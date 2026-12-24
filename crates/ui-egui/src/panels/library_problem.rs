@@ -296,9 +296,20 @@ pub enum Launch {
 }
 
 /// What to open at launch: `--library` (`flag`), else `$LIGHTCRAFT_LIBRARY` (`env`), else with
-/// *Ask me* the list, else the library last opened, else `default` (the default location).
+/// *Ask me* the list, else the library last opened, else `default()` (the default location).
 /// `settings` is `None` without a settings file; `memory` (`--memory`) never asks.
-pub fn launch_plan(memory: bool, flag: Option<PathBuf>, env: Option<PathBuf>, settings: Option<&AppSettings>, default: Option<PathBuf>) -> Launch {
+///
+/// `default` is called only when nothing else names the library: finding the default location
+/// can look in a folder on a share that doesn't answer (`lightcraft_engine::library::default_dir`).
+/// The library last opened is always `remembered`, wherever it is: one missing is reported, never
+/// made anew, even in the default location (issues #3239, #6044).
+pub fn launch_plan(
+    memory: bool,
+    flag: Option<PathBuf>,
+    env: Option<PathBuf>,
+    settings: Option<&AppSettings>,
+    default: impl FnOnce() -> Option<PathBuf>,
+) -> Launch {
     if memory {
         return Launch::Open { dir: None, alt_asks: false, remembered: false };
     }
@@ -308,10 +319,24 @@ pub fn launch_plan(memory: bool, flag: Option<PathBuf>, env: Option<PathBuf>, se
     if settings.is_some_and(|s| s.at_launch == LaunchLibrary::Ask) {
         return Launch::Ask;
     }
-    let last = settings.map(|s| s.library_path.clone()).filter(|p| !p.is_empty()).map(PathBuf::from);
-    // the default location is made when it's missing (first launch); a remembered library isn't
-    let remembered = last.as_ref().is_some_and(|l| default.as_ref() != Some(l));
-    Launch::Open { dir: last.or(default), alt_asks: true, remembered }
+    match settings.map(|s| s.library_path.clone()).filter(|p| !p.is_empty()) {
+        Some(last) => Launch::Open { dir: Some(PathBuf::from(last)), alt_asks: true, remembered: true },
+        // the default location is made when it's missing (first launch)
+        None => Launch::Open { dir: default(), alt_asks: true, remembered: false },
+    }
+}
+
+/// After the launch opened the library `opened` (a folder on disk) from the default location, it
+/// becomes the library last opened, as Open Library makes one: the default location follows the
+/// desktop's Pictures folder, which can name another folder next time, and the photos and edits
+/// stay in this one (issue #6044). Nothing changes when `--library`, `$LIGHTCRAFT_LIBRARY` or the
+/// settings named the library.
+pub fn remember_default_library(settings: &mut AppSettings, launch: &Launch, opened: &str) {
+    let from_default = matches!(launch, Launch::Open { dir: Some(_), alt_asks: true, remembered: false });
+    if from_default && settings.library_path.is_empty() && !opened.is_empty() {
+        crate::panels::settings::remember_library(&mut settings.recent_libraries, opened);
+        settings.library_path = opened.to_string();
+    }
 }
 
 /// One library in the launch window's list.
@@ -850,7 +875,7 @@ fn open(app: &mut LightcraftApp, path: Option<String>) {
             app.waiting_import.files.extend(files);
         }
         Err(e) => {
-            // a failed switch reopens the library that was open behind the launch list
+            // A failed switch leaves the library behind the launch list open.
             let generation = app.session.library.as_ref().map(|_| app.session.library_generation());
             if let Some(path) = path.as_deref() {
                 app.recent_checks.failed(path);
@@ -1105,7 +1130,7 @@ fn blocking_window(
                 .show(ui, |ui, _| {
                     // a fixed width: a wrapped label in an auto-sized, centred window would move it every frame
                     ui.set_width(width);
-                    ui.spacing_mut().item_spacing.y = 8.0;
+                    ui.spacing_mut().item_spacing.y = craft::ui::runtime::env::Env::of(ui).tokens.space.gap.item;
                     // The framework sizes the window from a measuring run of the body, where the list's scroll area and
                     // its rows (host targets only in a real pass) come out shorter: reserve the height the real body
                     // took, so the footer's buttons sit below the last row instead of over it.
@@ -1278,7 +1303,7 @@ fn show_chooser(app: &mut LightcraftApp, ctx: &egui::Context, problem: &LibraryP
                 register(ui, "indicator:noRecentLibraries", r.rect);
             }
             egui::ScrollArea::vertical().max_height(300.0).auto_shrink([false, true]).show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.spacing_mut().item_spacing.y = craft::ui::runtime::env::Env::of(ui).tokens.space.gap.tight;
                 for (i, library) in chooser.libraries.iter().enumerate() {
                     let (clicked, double) =
                         recent_row(ui, &t, i, library, chooser.selected == Some(i), open_now.as_deref() == Some(Path::new(&library.path)));
@@ -1342,9 +1367,10 @@ fn recent_row(ui: &mut egui::Ui, t: &Tokens, i: usize, library: &RecentLibrary, 
     // a library that can't be opened reads muted, not disabled-faint: its name and folder stay legible beside why
     let (main, dim) = if ok { (t.text, t.text_dim) } else { (t.text_dim, t.text_dim) };
     let background = ui.painter().add(egui::Shape::Noop);
-    let inner = egui::Frame::NONE.inner_margin(egui::Margin::symmetric(8, 5)).show(ui, |ui| {
+    let space = craft::ui::runtime::env::Env::of(ui).tokens.space;
+    let inner = egui::Frame::NONE.inner_margin(egui::Margin::symmetric(space.pad.regular as i8, space.pad.chip as i8)).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.spacing_mut().item_spacing.y = 1.0;
+        ui.spacing_mut().item_spacing.y = space.gap.tight;
         ui.horizontal(|ui| {
             ui.add(
                 egui::Label::new(RichText::new(name.as_str()).font(Tokens::role(ui, TypeRole::BodyStrong)).color(main)).truncate().selectable(false),
@@ -1411,7 +1437,7 @@ pub fn banner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let mut reopen = false;
     egui::Panel::top("library-problem-banner")
         .exact_size(30.0)
-        .frame(egui::Frame::NONE.fill(t.caution).inner_margin(egui::Margin::symmetric(12, 0)))
+        .frame(egui::Frame::NONE.fill(t.caution).inner_margin(egui::Margin::symmetric(craft::theme::Space::S12.px() as i8, 0)))
         .show(ui, |ui| {
             ui.horizontal_centered(|ui| {
                 let r = ui.label(

@@ -617,6 +617,8 @@ pub fn checked(app: &LightcraftApp, id: &str) -> Option<bool> {
         "view.showOriginal" => Some(u.before_after == crate::state::BeforeAfter::Original),
         "view.beforeAfter" => Some(u.before_after == crate::state::BeforeAfter::SideBySide),
         "view.beforeAfterSplit" => Some(u.before_after == crate::state::BeforeAfter::Split),
+        "view.beforeAfterTopBottom" => Some(u.before_after == crate::state::BeforeAfter::TopBottom),
+        "view.beforeAfterSplitTopBottom" => Some(u.before_after == crate::state::BeforeAfter::SplitTopBottom),
         "view.autoAdvance" => Some(u.auto_advance),
         "view.filterBar" => Some(u.filter_bar),
         "view.timeline" => Some(u.filter_bar && u.timeline.is_some()),
@@ -674,8 +676,9 @@ fn live_label(app: &LightcraftApp, id: &str, label: &str) -> String {
 /// The parameterized submenus.
 /// The params of Build Standard-Sized Previews: automatic builds at the standard 2560 px (not the engine's
 /// 2048 px minimum, so a typical fit view needn't render again), or as big as the loupe on this screen shows
-/// photos when that is more; a chosen limit is used as is. The background preparation builds at the same size
-/// ([`crate::state::AppSettings::standard_build_edge`]), so this build skips what it made (#3947).
+/// photos when that is more; a chosen limit is used as is. The background preparation builds at least at the same
+/// size ([`crate::state::AppSettings::standard_build_edge`], on Automatic rounded up to the next 512 px step so a
+/// resize finds its previews), so this build skips what it made (#3947).
 pub(crate) fn standard_build_params(settings: &crate::state::AppSettings, loupe_edge: usize) -> Value {
     json!({"size": "standard", "edge": settings.standard_build_edge(loupe_edge)})
 }
@@ -882,7 +885,8 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
             ));
             v.push(MenuNode::Separator);
             let colors = crate::panels::masking::OVERLAY_COLORS.into_iter().zip(crate::panels::masking::OVERLAY_COLOR_NAMES);
-            v.extend(colors.map(|(c, name)| {
+            let custom = app.ui.overlay_custom_color().map(|c| (c, "Custom"));
+            v.extend(colors.chain(custom).map(|(c, name)| {
                 let hex = format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]);
                 item("view.maskOverlayColor", json!({"color": hex}), name, None, true, Some(app.ui.mask_overlay_color == c))
             }));

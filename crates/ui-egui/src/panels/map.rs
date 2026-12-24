@@ -797,7 +797,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // 2. Cluster the pins of the view (world-anchored cells: panning never regroups them)
     let started = web_time::Instant::now();
     let shown = shown_points(&app.map_points.points, &map_ui);
-    let clusters = lightcraft_engine::map::cluster::cluster(shown, &vp, CLUSTER_CELL);
+    let clusters = clusters_in(shown, &vp);
     app.map_drawn.cluster_ms = started.elapsed().as_secs_f64() * 1e3;
     app.map_drawn.with_gps = app.map_points.points.len();
     app.map_drawn.without_gps = app.map_points.without;
@@ -1031,7 +1031,10 @@ fn navigate(
     if map_ui.pin_drag.is_some_and(|d| !pins.iter().any(|p| p.id == d.id)) {
         map_ui.pin_drag = None;
     }
-    let before = lightcraft_engine::map::cluster::cluster(pins, &vp, CLUSTER_CELL);
+    // the pins as they were before this frame's navigation, grouped only for an event that hit-tests them
+    // (grouping walks every point, and drawing does it once a frame anyway)
+    let start = vp;
+    let before = || clusters_in(pins, &start);
     if canvas_response.drag_started() {
         map_ui.pin_drag = None;
         map_ui.zoom_box = None;
@@ -1042,7 +1045,7 @@ fn navigate(
             && !busy
             && !carrying
             && let Some(origin) = ui.input(|i| i.pointer.press_origin()).filter(|o| !on_open_card(map_ui, carrying, *o))
-            && let Some(c) = pin_at(&before, local(origin))
+            && let Some(c) = pin_at(&before(), local(origin))
             && let [id] = c.ids[..]
         {
             let at = screen(c.center);
@@ -1083,12 +1086,12 @@ fn navigate(
     }
 
     // Scroll wheel zoom anchored to cursor; a double-click on the empty map zooms in
-    let hovered_before = pointer.filter(|p| canvas_rect.contains(*p)).and_then(|p| pin_at(&before, local(p)));
+    let on_pin = || pointer.is_some_and(|p| canvas_rect.contains(p) && pin_at(&before(), local(p)).is_some());
     // (the open hover card takes the wheel and the double-click)
     let on_card = pointer.is_some_and(|p| on_open_card(map_ui, carrying, p));
     if crate::panels::wheel_hovered(ui.ctx(), canvas_response) && !on_card {
         let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-        let delta_zoom = if canvas_response.double_clicked() && hovered_before.is_none() {
+        let delta_zoom = if canvas_response.double_clicked() && !on_pin() {
             1.0
         } else if scroll.abs() > 0.5 {
             f64::from(scroll) * 0.005
@@ -1298,7 +1301,7 @@ fn draw_tiles(
 ) -> Option<TileGate<(u64, u64, u64)>> {
     let gate = private_view_gate(app, center, m);
     if gate.is_some() {
-        painter.rect_filled(canvas_rect, 0.0, tiles::MAP_GREY);
+        painter.rect_filled(canvas_rect, 0.0, crate::theme::Tokens::get(painter.ctx()).map_blank);
     } else {
         tiles::draw(&mut app.session, painter, canvas_rect, center, zoom, 1);
     }
@@ -1377,6 +1380,19 @@ fn map_notes(app: &LightcraftApp, ui: &egui::Ui, canvas_rect: Rect, map_ui: &cra
 fn drop_zone(canvas: Rect, filter_bar: bool) -> Rect {
     let top = if filter_bar { canvas.top() + FILTER_BAR_H } else { canvas.top() };
     Rect::from_min_max(pos2(canvas.left(), top), pos2(canvas.right(), (canvas.bottom() - TOOLBAR_H).max(top)))
+}
+
+/// The pins and clusters of `points` in `view`.
+fn clusters_in(points: &[MapPoint], view: &Viewport) -> Vec<Cluster> {
+    #[cfg(test)]
+    CLUSTER_PASSES.with(|n| n.set(n.get() + 1));
+    lightcraft_engine::map::cluster::cluster(points, view, CLUSTER_CELL)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: how often this thread's map grouped its points.
+    pub(crate) static CLUSTER_PASSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// The pin or cluster under canvas point `p` (nearest first), as a click finds it.

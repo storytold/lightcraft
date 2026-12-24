@@ -2,6 +2,12 @@
 
 ARW, NEF, RW2, RAF, CR3, CR2, CRW, PEF, SRW, ORF, ERF and MRW decoding supply sensor data and camera white-balance multipliers (CRW only on the D60/10D/300D; on the other CRW bodies the fitted matrix absorbs the white balance), but currently no measured camera colour matrix — with one exception: the Canon EOS D60, whose matrices we measured on a ColorChecker (`crates/raw/src/chart_table.rs`). They give a D60 CRW its colour when its JPEG look cannot be fitted, and its white balance in Kelvin (below); an accepted fit still wins. Treating camera RGB as linear sRGB produces a dark, muted default rendering. The loader now estimates a file-local starting look from that file's embedded camera JPEG, only when a usable camera matrix is absent. All output pixels still come from the RAW sensor data; there is no JPEG replacement or uniform saturation boost.
 
+**Infrared conversions (issue #5533).** For a photo taken with a converted camera, turn on **Infrared camera look** under **Profile**. LightCraft tries the photo’s own embedded JPEG before a shared camera profile. It allows a channel to depend mostly on a different sensor channel and lets neutral colours carry a tint. The numeric and image-quality checks still apply, so the fit can still fail and use the usual fallback. The setting starts off and stays with the photo. Auto Sync leaves it alone. Undo or Reset restores the previous or import look. Rebuild the Smart Preview while the original is online to use the new look offline.
+
+The option is available for sensor RAWs that use the per-photo fit. An imported DCP takes precedence. For automation, use `develop.infrared` with `{"enabled":true}` on the active photo, or supply `{"infrared":true}` in the JSON file passed to `lightcraft-cli render --settings`.
+
+**Convert to DNG** skips a RAW if it or any virtual copy sharing its source uses the infrared look. DNG cannot reproduce this fit. To convert, turn off **Infrared camera look** on each affected photo first.
+
 ## Geometry validation scope
 
 Historical pre-rebase validation on five private Canon PowerShot G7 X Mark II photographs showed that native fixed-mount lookup plus the gated profile/framing correspondence path reproduced the validated local correction. Four full-resolution renders removed the large pink sky regions and substantially reduced skin posterization. Four other RAWs (Sony A7 III, Canon 5D, 6D and 7D) and four JPEGs stayed pixel-identical at 1600 px; without a configured matching profile the tested G7 X II frame stayed unchanged. CPU and Metal differed by at most one 8-bit level on a full-resolution frame. The camera JPEG is a visual reference, not a colorimetric ground truth; private files are not included. Synthetic regression tests are the reproducible coverage in the repository. These observations do not establish all-camera colour correctness.
@@ -341,6 +347,10 @@ should come before the full file-local fit for these models is open until one is
 
 ## Smart previews and the look version
 
+**Before downgrading**, check that you can reconnect your originals. Smart Preview names now include the RAW interpretation for all RAW formats, including DNG and ORF. An older build that looks up previews by file content alone may miss them. Catalog format 30 protects the infrared setting from older writers. For builds that support only format 29 or earlier, [restore the pre-upgrade catalog](catalog-persistence.md#going-back-to-an-older-version) first. Reconnect originals and run Build Smart Previews in the older build before going offline.
+
+**After upgrading**, cached renders, grid thumbnails and loupe previews of RAW photos other than ORF that open from their embedded JPEG are keyed by that interpretation too, so the ones cached before the upgrade no longer match and are drawn again once. This is the same one-time cache loss as a render cache version bump. Photos developed from their sensor data keep their cache hits. If such a photo's original is offline and it has no Smart Preview, its grid thumbnail and loupe preview cannot be redrawn until the original is reconnected.
+
 A smart preview keeps the result of the fit twice: the colour matrix is baked into its pixels and the tone and chroma curves are stored in its header. When the fit changes, a preview built earlier keeps the old look until it is rebuilt, and the render cache version does not reach it (renders are keyed on the library's files, proxies are files of their own).
 
 Version 27 introduced resolved-profile geometry for non-CR3 files. Version 28 extends it to eligible CR3s for file-local fits, pooled calibration and merge/DNG colour tags. Render cache version 89 invalidates thumbnails fitted with the earlier geometry. Existing Smart Previews keep the lens database identity recorded when their originals were decoded.
@@ -354,6 +364,11 @@ A proxy older than the constant is brought up to date by the existing Build Smar
 - Build Smart Previews does the same for the photos it is run on (`refreshed` in its result), whatever the marker says;
 - when the original can't be read (offline drive), the proxy and its curve are kept exactly as they are (`staleKept`). The old version in its header is the mark: the next Build Smart Previews with the original online rebuilds it. A rebuilt proxy carries the current version, so nothing is rebuilt twice. A proxy is only ever rebuilt from the original, never from another proxy;
 - the two never write the same proxy at once: each proxy is checked and written under one lock.
+
+Older RAW Smart Previews may have a content-only name. LightCraft can still use them when their stored decoder
+facts agree with the catalog, except that a sensor ORF also needs the current decoder identity. Without those facts, it cannot tell sensor data from the embedded JPEG. For an
+unusable preview, reconnect the original and choose **Build Smart Previews**. When the original is offline,
+the opening scan leaves the file in place and finishes so it need not scan the whole library on each open.
 
 A raw's proxy also holds the source its decode made, which the fit does not decide: previews of sensors too small to
 bin at preview size are demosaiced like full-size developments. `SOURCE_VERSION` in `crates/engine/src/smart.rs` is
@@ -432,11 +447,11 @@ doesn't pass, so a file can only stay as before or move closer to its camera JPE
 
 ### Olympus ORF
 
-The ORF decoder (uncompressed files) supplies the as-shot white balance (ImageProcessing `WB_RBLevels`) and no colour
+The ORF decoder supplies the as-shot white balance (ImageProcessing `WB_RBLevels`) and no colour
 matrix, so ORF takes the same fit, gates and relative white balance. The reference is the camera's preview JPEG (on the
-E-1 the 1280 × 960 one the maker note points to). All three decodable corpus files are accepted (held-out RMS against
-the neutral fallback): E-1 0.126 → 0.014, E-400 0.087 → 0.022, XZ-2 0.061 → 0.023. Compressed ORFs (E-M1, E-M10 III)
-still open from their embedded JPEG. Against Lightroom Classic's render of a CC0 E-1 photo (2000 px, ΔE00 of the
+E-1 the 1280 × 960 one the maker note points to). All three uncompressed reference files are accepted (held-out RMS against
+the neutral fallback): E-1 0.126 → 0.014, E-400 0.087 → 0.022, XZ-2 0.061 → 0.023. Supported [compressed ORFs](orf-compression.md)
+also develop from sensor data. Against Lightroom Classic's render of a CC0 E-1 photo (2000 px, ΔE00 of the
 unedited render) the starting look moved from 11.25 to 8.30. Lightroom frames that E-1 file about 4 × 11 sensor pixels
 differently from the crop the file records (`CropLeft`/`CropTop` 36, 34); the file's own crop is kept.
 

@@ -256,6 +256,52 @@ fn a_preset_depth_is_judged_against_the_format_written() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// A preset's saved policy applies to explicit paths as well as directory exports.
+#[test]
+fn export_presets_apply_their_conflict_policy_to_paths_and_folders() {
+    let mut b = Headless::demo();
+    let base = std::env::temp_dir().join(format!("lc-mcp-preset-conflict-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    for exact in [false, true] {
+        for policy in ["unique", "skip", "overwrite"] {
+            let folder = base.join(format!("{exact}-{policy}"));
+            std::fs::create_dir_all(&folder).unwrap();
+            let target = folder.join("chosen.png");
+            std::fs::write(&target, b"previous export").unwrap();
+            b.session
+                .execute(
+                    "export.savePreset",
+                    &json!({
+                        "name": "Collision",
+                        "params": {"format": "png", "longEdge": 32, "naming": "chosen", "conflict": policy}
+                    }),
+                )
+                .unwrap();
+            let mut params = json!({"preset": "Collision"});
+            if exact {
+                params["path"] = json!(target.to_string_lossy());
+            } else {
+                params["dir"] = json!(folder.to_string_lossy());
+            }
+            let reply = call_tool(&mut b, "export", &params);
+            assert!(!reply.is_error, "{reply:?}");
+            let result = reply.structured.unwrap();
+            if policy == "skip" {
+                assert_eq!(result["files"][0]["skipped"], target.to_string_lossy().as_ref());
+                assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+            } else {
+                let expected = if policy == "unique" { folder.join("chosen-2.png") } else { target.clone() };
+                assert_eq!(result["files"][0]["path"], expected.to_string_lossy().as_ref());
+                assert!(std::fs::read(expected).unwrap().starts_with(b"\x89PNG"));
+            }
+            if policy != "overwrite" {
+                assert_eq!(std::fs::read(&target).unwrap(), b"previous export");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// Every option the `export` tool advertises reaches `app.export` (they were accepted, then dropped).
 #[test]
 fn export_tool_forwards_its_advertised_options() {
@@ -383,6 +429,137 @@ fn import_tool_moves_with_a_folder_template() {
     assert!(dest.join("2026").join("20260114").join("20260114_001.png").is_file());
     assert!(!src.join("sample.png").exists(), "moved");
     let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Clients send the untyped arguments of a `cmd_*` tool as strings (`{"id": "11"}`); the command
+/// still gets numbers, lists and objects, and text keys keep their text (an album named `2008`).
+#[test]
+fn command_tools_accept_stringified_arguments() {
+    let mut b = Headless::demo();
+    let r = call_tool(&mut b, "cmd_album_create", &json!({"name": "2008"}));
+    assert!(!r.is_error, "{r:?}");
+    let album = r.structured.as_ref().and_then(|v| v["id"].as_u64()).expect("album id");
+    assert!(b.session.catalog.albums().any(|a| a.name == "2008"), "the name stays text");
+    let r = call_tool(&mut b, "cmd_album_create", &json!({"name": "[2026]"}));
+    assert!(!r.is_error, "{r:?}");
+    assert!(b.session.catalog.albums().any(|a| a.name == "[2026]"), "text that parses as a list stays text");
+    let photos: Vec<u64> = b.session.visible_cloned().iter().take(2).map(|p| p.0).collect();
+    let r = call_tool(&mut b, "cmd_album_addPhotos", &json!({"id": album.to_string(), "ids": json!(photos).to_string()}));
+    assert!(!r.is_error, "{r:?}");
+    assert_eq!(r.structured.as_ref().map(|v| v["added"].clone()), Some(json!(2)));
+    let r = call_tool(&mut b, "cmd_catalog_query", &json!({"filter": json!({"album": album}).to_string(), "limit": "1"}));
+    assert!(!r.is_error, "{r:?}");
+    let v = r.structured.expect("query result");
+    assert_eq!(v["total"], 2, "the filter object reached the command: {v}");
+    assert_eq!(v["photos"].as_array().map(Vec::len), Some(1), "the limit number reached the command: {v}");
+    // a slideshow text overlay is an object and its removal an index, though their keys name text
+    let texts = |b: &mut Headless| b.session.slide_overlays.texts.len();
+    let before = texts(&mut b);
+    let r = call_tool(&mut b, "cmd_slideshow_overlays", &json!({"addText": "{}"}));
+    assert!(!r.is_error, "the stringified empty overlay (vangel76 on #4677): {r:?}");
+    assert_eq!(texts(&mut b), before + 1);
+    let r = call_tool(&mut b, "cmd_slideshow_overlays", &json!({"removeText": before.to_string()}));
+    assert!(!r.is_error, "the stringified index: {r:?}");
+    assert_eq!(texts(&mut b), before);
+}
+
+/// Text keys outside the first lists (`text`, `date`, `to`) keep numeric-looking text too: a year
+/// search and a keyword named `2026` work as they did before the arguments were repaired.
+#[test]
+fn command_tools_keep_numeric_text_for_text_keys() {
+    let mut b = Headless::demo();
+    let r = call_tool(&mut b, "cmd_library_filter", &json!({"text": "2008"}));
+    assert!(!r.is_error, "{r:?}");
+    assert_eq!(b.session.filter.text, "2008", "the search text stays text");
+    let r = call_tool(&mut b, "cmd_library_filter", &json!({"date": "2024"}));
+    assert!(!r.is_error, "{r:?}");
+    assert_eq!(b.session.filter.date.as_deref(), Some("2024"));
+    let r = call_tool(&mut b, "cmd_library_filter", &json!({"dateTo": "2026"}));
+    assert!(!r.is_error, "{r:?}");
+    assert_eq!(b.session.filter.date_to.as_deref(), Some("2026"), "a year prefix stays text");
+    let r = call_tool(&mut b, "cmd_keyword_create", &json!({"name": "Trip"}));
+    assert!(!r.is_error, "{r:?}");
+    let r = call_tool(&mut b, "cmd_keyword_rename", &json!({"from": "Trip", "to": "2026"}));
+    assert!(!r.is_error, "{r:?}");
+    assert!(b.session.catalog.has_keyword("2026"), "the new name stays text");
+    assert!(!b.session.catalog.has_keyword("Trip"));
+}
+
+/// `keywords` (a list in the prose of `keyword.delete` / `keyword.move`) and the `to` / `from` that
+/// are an index or a photo id (`mask.move`, `library.buildPreviews`) still decode, though text elsewhere.
+#[test]
+fn command_tools_decode_lists_and_numbers_under_text_keys() {
+    let mut b = Headless::demo();
+    for k in ["Aa", "Bb"] {
+        let r = call_tool(&mut b, "cmd_keyword_create", &json!({"name": k}));
+        assert!(!r.is_error, "{r:?}");
+    }
+    let r = call_tool(&mut b, "cmd_keyword_delete", &json!({"keywords": "[\"Aa\", \"Bb\"]"}));
+    assert!(!r.is_error, "{r:?}");
+    assert!(!b.session.catalog.has_keyword("Aa") && !b.session.catalog.has_keyword("Bb"));
+    let (_tools, _) = crate::tool_definitions(&mut b, true);
+    let doc = |name: &str| crate::command_params::doc_of(name).unwrap_or_default();
+    let fixed = crate::command_params::repair_args(&json!({"to": "0"}), &doc("cmd_mask_move"));
+    assert_eq!(fixed, json!({"to": 0}), "the mask index reaches `mask.move` as a number");
+    let fixed = crate::command_params::repair_args(&json!({"from": "7"}), &doc("cmd_library_buildPreviews"));
+    assert_eq!(fixed, json!({"from": 7}), "the photo id reaches `library.buildPreviews` as a number");
+}
+
+/// Each generated tool lists the keys its params doc names, typed where the doc is certain.
+#[test]
+fn command_tool_schemas_list_documented_keys() {
+    let mut b = Headless::demo();
+    let (tools, _) = crate::tool_definitions(&mut b, true);
+    let schema = |name: &str| tools.iter().find(|t| t["name"] == name).map(|t| t["inputSchema"].clone()).unwrap();
+    let s = schema("cmd_album_create");
+    assert_eq!(s["properties"]["name"]["type"], "string");
+    assert_eq!(s["properties"]["folder"]["type"], "boolean");
+    assert!(s["properties"]["parent"].is_object());
+    assert_eq!(s["additionalProperties"], true);
+    assert!(schema("cmd_album_addPhotos")["properties"]["id"].is_object());
+    let export = schema("cmd_app_export");
+    for k in ["longEdge", "shortEdge", "width", "height", "megapixels", "percent", "hdr"] {
+        assert!(export["properties"][k].is_object(), "app.export lists `{k}`: {export}");
+    }
+    assert_eq!(export["properties"]["photosAlbum"]["type"], "string");
+}
+
+/// A running app with one command, `test.lazyDoc` (named for this test only, so no other test has
+/// put its doc in the server's cache): it records each call and lists that command.
+struct OneCommand(Vec<(String, Value)>);
+
+impl Backend for OneCommand {
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        self.0.push((method.to_string(), params));
+        Ok(match method {
+            "engine.commands" => json!([{"id": "test.lazyDoc", "label": "Lazy Doc", "params": "{album?: name | null, limit?}"}]),
+            _ => json!({}),
+        })
+    }
+    fn has_ui(&self) -> bool {
+        true
+    }
+    fn describe(&self) -> String {
+        "one command".into()
+    }
+}
+
+/// The repair reads each command's doc even when the client never asked for `tools/list`: the
+/// server asks for the commands first, then `album: "2008"` (a name, says the doc) stays text while
+/// the undocumented `limit: "5"` becomes a number. Without the lookup the album would be 2008.
+#[test]
+fn command_tools_repair_without_a_tool_list() {
+    let mut b = OneCommand(vec![]);
+    let r = call_tool(&mut b, "cmd_test_lazyDoc", &json!({"album": "2008", "limit": "5"}));
+    assert!(!r.is_error, "{r:?}");
+    let methods: Vec<&str> = b.0.iter().map(|(m, _)| m.as_str()).collect();
+    assert_eq!(methods, ["engine.commands", "engine.execute"]);
+    assert_eq!(b.0[1].1, json!({"command": "test.lazyDoc", "params": {"album": "2008", "limit": 5}}));
+    // the doc is kept: the next call doesn't ask again
+    let r = call_tool(&mut b, "cmd_test_lazyDoc", &json!({"album": "null"}));
+    assert!(!r.is_error, "{r:?}");
+    assert_eq!(b.0.len(), 3);
+    assert_eq!(b.0[2].1, json!({"command": "test.lazyDoc", "params": {"album": null}}), "the doc offers null");
 }
 
 #[test]
@@ -1042,4 +1219,54 @@ fn render_preview_returns_structured_size() {
     let (w, h) = (sc["width"].as_u64().unwrap(), sc["height"].as_u64().unwrap());
     assert!(w > 0 && h > 0 && w.max(h) <= 64, "{sc}");
     assert!(r["result"]["content"].as_array().unwrap().iter().any(|c| c["type"] == "image"));
+}
+
+/// Edit In answers with its copies and `notSaved` when the library can't be saved (#6116): a batch keeps the copies
+/// in the step's result, counts the step as failed and stops there, as for any other command's failed save.
+#[test]
+fn a_batch_stops_at_copies_that_could_not_be_saved() {
+    struct Unsaved;
+    impl Backend for Unsaved {
+        fn call(&mut self, _: &str, _: Value) -> Result<Value, String> {
+            Ok(json!({"copies": [{"id": 1}], "notSaved": "disk full"}))
+        }
+        fn has_ui(&self) -> bool {
+            false
+        }
+        fn describe(&self) -> String {
+            "unsaved".into()
+        }
+    }
+    let steps = json!([{"id": "photo.editExternal"}, {"id": "photo.editExternal"}]);
+    let r = call_tool(&mut Unsaved, "command_batch", &json!({"steps": steps}));
+    assert!(r.is_error);
+    let v = r.structured.expect("counts");
+    assert_eq!(v["failed"], 1, "{v}");
+    assert_eq!(v["results"].as_array().map(Vec::len), Some(1), "stopped: {v}");
+    assert_eq!(v["results"][0]["result"]["copies"][0]["id"], 1, "{v}");
+}
+
+/// The report of files erased for good comes back with `notSaved` when the library can't be saved (#6624): a batch
+/// keeps it, counts the step as failed and stops there.
+#[test]
+fn a_batch_stops_at_erased_files_that_could_not_be_saved() {
+    struct Unsaved;
+    impl Backend for Unsaved {
+        fn call(&mut self, _: &str, _: Value) -> Result<Value, String> {
+            Ok(json!({"removed": 1, "erased": 1, "notSaved": "disk full"}))
+        }
+        fn has_ui(&self) -> bool {
+            false
+        }
+        fn describe(&self) -> String {
+            "unsaved".into()
+        }
+    }
+    let steps = json!([{"id": "photo.trashFiles"}, {"id": "photo.trashFiles"}]);
+    let r = call_tool(&mut Unsaved, "command_batch", &json!({"steps": steps}));
+    assert!(r.is_error);
+    let v = r.structured.expect("counts");
+    assert_eq!(v["failed"], 1, "{v}");
+    assert_eq!(v["results"].as_array().map(Vec::len), Some(1), "stopped: {v}");
+    assert_eq!(v["results"][0]["result"]["erased"], 1, "{v}");
 }

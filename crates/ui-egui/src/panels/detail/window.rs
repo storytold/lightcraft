@@ -38,7 +38,7 @@ pub(super) struct WindowCtx {
     pub(super) ppp: f32,
     pub(super) texture_side: usize,
     pub(super) interacting: bool,
-    /// A pinch or two-finger scroll is running: keep the windows there are.
+    /// A navigation gesture is running or settling: keep the windows there are.
     pub(super) holding: bool,
 }
 
@@ -69,8 +69,7 @@ pub(super) fn request_window(app: &mut LightcraftApp, c: &WindowCtx, v: &WindowV
     let Some(frame_edge) = c.frame_edge else { return WindowRequest::Unavailable };
     let WindowScope { id, crop_tool, drawn_long, .. } = c.scope;
     let previous = if v.before { app.region_before_view } else { app.region_view }.filter(|w| w.photo == id);
-    // while a pinch or scroll runs the windows there are keep being drawn, magnified: no new one
-    // per frame (zooming out would ask for ever wider ones)
+    // Draw the previous windows at their positions on the photo while navigation settles.
     if c.holding {
         return WindowRequest::Deferred(previous);
     }
