@@ -32,6 +32,11 @@
   message at the end now counts it as skipped, as it does for a photo whose file is missing. Before, the export
   finished with fewer slides and said nothing.
 
+### An agent's export in the app goes on after a photo that fails
+- `app.export` for several photos in the running app, without `background: true`, stopped at the first photo it
+  couldn't export (a missing original, for one) and didn't say which files it had written. It now exports the rest
+  and lists the failed photo with its error, as the **Export** dialog and headless exports do (issue #6736).
+
 ### Locate Missing File reads the exposure of a photo that was never read
 - A Lightroom catalog import keeps a photo whose file was not there as a record without shutter speed, aperture,
   ISO or focal length. Locate Missing File (`photo.relink`) now fills those empty details from the file it is pointed

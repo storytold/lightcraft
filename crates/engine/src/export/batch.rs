@@ -37,6 +37,19 @@ pub fn run_batch(
     run_batch_with(items, &mut Placer::new(o, to, write, disk, stop_on_error), progress, lanes)
 }
 
+/// The error of a batch of several photos whose results `files` ([`run_batch`]) are all errors: it is no success, however
+/// many photos it reports (issue #5413). `None` when a photo was exported or skipped.
+pub fn all_failed(files: &[serde_json::Value]) -> Option<String> {
+    let [first, _, ..] = files else { return None };
+    if files.iter().any(|f| f.get("error").is_none()) {
+        return None;
+    }
+    let (file, error) = (first["file"].as_str().unwrap_or_default(), first["error"].as_str().unwrap_or_default());
+    // (most errors already start with the file)
+    let first = if error.contains(file) { error.to_string() } else { format!("{file}: {error}") };
+    Some(format!("every photo of the export failed ({}); the first: {first}", files.len()))
+}
+
 /// How many photos of a batch of `n` render side by side. Each render already spreads its rows
 /// over every core; the others fill the cores while it decodes, encodes or waits for the GPU.
 /// One on wasm32 (no threads).
