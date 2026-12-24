@@ -759,6 +759,8 @@ impl LightcraftApp {
             self.repaint_on_mask_hover_change(&ctx);
             self.update_fullscreen_cursor(&ctx, notice_blocks, pointer_active);
             (self.next_widgets, self.next_widget_hits) = widgets::take_registries(&ctx);
+            // the docking pass, which says so otherwise, doesn't run: no map is drawn, stop fetching its tiles
+            panels::map::tiles::end_frame(&self.session, &ctx);
             self.end_frame(&ctx, t0);
             return;
         }

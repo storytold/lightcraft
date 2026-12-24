@@ -644,6 +644,8 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
             let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
             if real {
                 shown_layer.set(Some(ui.layer_id()));
+                // The body's visible part, between the title and the footer.
+                crate::widgets::register_geometry(ui.ctx(), "dialog:body", ui.clip_rect());
             }
             if import {
                 // The review is as large as its window (it can be resized): its body takes the width the dialog gives
