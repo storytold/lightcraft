@@ -1,5 +1,5 @@
 use super::commit::{How, Plan, Slot, Transfer, commit_prepared, name_family, run_transfers, system_clock};
-use super::files::{BrowsedFile, Seen, browsed_files_changed, expand_report_knowing, is_dng, probe_all, reusable_probes, sidecars_of};
+use super::files::{BrowsedFile, ChangedFiles, Seen, browsed_files_changed, expand_report_knowing, is_dng, probe_all, reusable_probes, sidecars_of};
 use super::types::{FileFacts, ImportCandidate, ImportMode, ImportOptions, ImportReport, Kept, OnDeleted};
 use super::{HashMap, ListedFolders, MediaKind, Path, PathBuf, Photo, PhotoId, ProbeInfo, Session, Source};
 
@@ -58,7 +58,7 @@ pub struct ImportJob {
     /// a raw's content hash → the library's photos that are a DNG converted from it
     converted: HashMap<String, Vec<PhotoId>>,
     /// The library photos whose file was found changed since it was imported: no content is theirs.
-    changed_files: std::collections::HashSet<PhotoId>,
+    changed_files: ChangedFiles,
     /// The deleted photos a Restore import can bring back, with the path and content each had.
     /// Filled by [`ImportJob::look_up_library`], on the thread that prepares the files.
     restore_sources: HashMap<PhotoId, RestoreSource>,
@@ -102,7 +102,7 @@ pub struct Prepared {
     pub(super) replacements: HashMap<String, RestoreCheck>,
     pub(super) held_paths: Option<Box<RestorePaths>>,
     /// The library photos found not to have their recorded content any more: the commit doesn't match them either.
-    pub(super) changed_files: std::collections::HashSet<PhotoId>,
+    pub(super) changed_files: ChangedFiles,
     /// Deleted DNGs whose input raw is being converted again in this batch.
     pub(super) regenerate: HashMap<String, PhotoId>,
 }
@@ -620,7 +620,9 @@ impl Prepared {
             if let Source::File { path } = &photo.source {
                 paths.insert(normalize_import_path(path), photo.id);
             }
-            if let Some(hash) = &photo.content_hash {
+            if let Some(hash) = &photo.content_hash
+                && !self.changed_files.holds(photo)
+            {
                 hashes.insert(hash.clone(), photo.id);
             }
         }
@@ -1142,18 +1144,18 @@ impl ImportJob {
             })
             .collect();
         let ids: std::collections::HashSet<PhotoId> =
-            matched.values().flatten().copied().filter(|id| !self.changed_files.contains(id) && !keep.contains(id)).collect();
+            matched.values().flatten().copied().filter(|id| !self.changed_files.contains(*id) && !keep.contains(id)).collect();
         let (ids, files): (Vec<PhotoId>, Vec<(&str, u64)>) =
             ids.into_iter().filter_map(|id| self.match_files.get(&id).map(|(path, size)| (id, (path.as_str(), *size)))).unzip();
-        for ((id, (path, _)), verdict) in ids.into_iter().zip(&files).zip(browsed_files_changed(&files, cancel)) {
+        for ((id, (path, size)), verdict) in ids.into_iter().zip(&files).zip(browsed_files_changed(&files, cancel)) {
             if verdict == BrowsedFile::Changed {
                 log::info!("import: {path} was changed since it was imported, so it is not taken for a copy of what it was");
-                self.changed_files.insert(id);
+                self.changed_files.insert(id, *size);
             }
         }
         for (hash, ids) in matched {
-            if ids.first().is_some_and(|id| self.changed_files.contains(id)) {
-                match ids.into_iter().find(|id| !self.changed_files.contains(id)) {
+            if ids.first().is_some_and(|id| self.changed_files.contains(*id)) {
+                match ids.into_iter().find(|id| !self.changed_files.contains(*id)) {
                     Some(other) => self.by_hash.insert(hash.to_owned(), Some(other)),
                     None => self.by_hash.remove(hash),
                 };
@@ -1734,9 +1736,11 @@ impl ImportJob {
                 },
             };
             if let PreparedItem::Ready(r) = &item {
-                // (what a conversion wrote can be what a DNG of the library was before it was changed)
+                // (what a conversion wrote can be what a DNG of the library was before it was changed; asked after Cancel
+                // too, which lets the transfers under way finish)
                 if r.generated_dng {
-                    self.forget_changed_files(r.info.content_hash.as_deref().map(|h| (h, true)).into_iter(), cancel);
+                    let go_on = std::sync::atomic::AtomicBool::new(false);
+                    self.forget_changed_files(r.info.content_hash.as_deref().map(|h| (h, true)).into_iter(), &go_on);
                 }
                 for h in r.info.content_hash.iter().chain(&r.input_hash) {
                     self.by_hash.entry(h.clone()).or_insert(None);

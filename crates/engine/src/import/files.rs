@@ -7,7 +7,7 @@ use super::job::{ImportJob, Prepared, PreparedItem, ReadyFile};
 use super::scan::ScanProgress;
 #[cfg(test)]
 use super::types::{ImportMode, ImportOptions};
-use super::{Path, PathBuf, ProbeInfo, Session};
+use super::{Path, PathBuf, Photo, PhotoId, ProbeInfo, Session};
 
 /// File extensions offered by import discovery and file pickers (lower case).
 /// This includes preview-only raws; the file probe decides whether sensor decoding is available.
@@ -537,6 +537,26 @@ pub(super) fn browsed_files_changed(files: &[(&str, u64)], cancel: &std::sync::a
             }
         })
         .collect()
+}
+
+/// The library photos whose file was found changed since it was imported, with the size their record had then. A record that
+/// was read again from its file since has the file's content, so it is matched like any other.
+#[derive(Clone, Debug, Default)]
+pub(super) struct ChangedFiles(HashMap<PhotoId, u64>);
+
+impl ChangedFiles {
+    pub(super) fn insert(&mut self, id: PhotoId, recorded_size: u64) {
+        self.0.insert(id, recorded_size);
+    }
+
+    pub(super) fn contains(&self, id: PhotoId) -> bool {
+        self.0.contains_key(&id)
+    }
+
+    /// Whether the record `photo` still is the one whose content its file doesn't have.
+    pub(super) fn holds(&self, photo: &Photo) -> bool {
+        self.0.get(&photo.id) == Some(&photo.file_size)
+    }
 }
 
 /// Whether the file at `path` is a DNG, by its name. A library photo that is one and matches the content of a file that

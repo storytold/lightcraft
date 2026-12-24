@@ -654,6 +654,78 @@ fn a_raw_converted_by_an_older_version_stays_a_duplicate() {
         assert!(r.imported.is_empty() && r.duplicates.len() == 1, "{r:?}");
         assert_eq!(r.duplicates[0].existing, Some(id.0));
     }
+
+    // a DNG with the raw's very bytes beside it: the review and the import still agree, whichever is listed first
+    let twin = dir.join("sensor.dng");
+    std::fs::copy(&raw, &twin).unwrap();
+    let twin = twin.to_string_lossy().to_string();
+    for paths in [[paths[0].clone(), twin.clone()], [twin, paths[0].clone()]] {
+        let scan = s.execute("library.importPreview", &json!({"paths": paths})).unwrap();
+        for candidate in scan["candidates"].as_array().unwrap() {
+            assert_eq!(candidate["existing"], id.0, "{scan}");
+        }
+        let r = import_with(&mut s, &paths, &Default::default()).unwrap();
+        assert!(r.imported.is_empty() && r.duplicates.len() == 2, "{r:?}");
+    }
+}
+
+/// What a Lightroom catalog's import checks again just before it adds its photos ([`crate::import::Prepared::revalidate_add`])
+/// doesn't match a changed file either.
+#[test]
+fn a_check_before_adding_does_not_match_a_changed_file() {
+    use crate::import::{ImportJob, ImportMode, ImportOptions, commit_prepared};
+    for changed in [true, false] {
+        let src = super::TestDir::new(&format!("changed-revalidate-{changed}"));
+        let [kept, card] = ["kept.png", "card.png"].map(|name| src.join(name));
+        write_png(&kept, 75);
+        std::fs::copy(&kept, &card).unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut s = Session::new().with_fs();
+        let prepare = |s: &mut Session| {
+            let mut job = ImportJob::new(s, ImportOptions { mode: ImportMode::Add, ..Default::default() }).unwrap();
+            let prepared = job.prepare(&[card.to_string_lossy().to_string()], &cancel);
+            (job, prepared)
+        };
+        // (the photo joins the library after the check of an unchanged one, as when another import adds it meanwhile)
+        let early = (!changed).then(|| prepare(&mut s));
+        s.execute("library.import", &json!({"paths": [kept]})).unwrap();
+        if changed {
+            write_png_sized(&kept, 9, 64, 40);
+        }
+        let (job, mut prepared) = early.unwrap_or_else(|| prepare(&mut s));
+        prepared.revalidate_add(&s);
+        let r = commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
+        assert_eq!((r.imported.len(), r.duplicates.len()), if changed { (1, 0) } else { (0, 1) }, "{r:?}");
+    }
+}
+
+/// A changed photo that is read again from its file while an import is being prepared has that file's content from then on.
+#[test]
+fn a_changed_photo_reloaded_during_an_import_is_matched_again() {
+    use crate::import::{ImportJob, ImportOptions, commit_prepared};
+    let src = super::TestDir::new("changed-reloaded");
+    let [kept, card, edited] = ["kept.png", "card.png", "edited.png"].map(|name| src.join(name));
+    write_png(&kept, 75);
+    std::fs::copy(&kept, &card).unwrap();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let mut s = Session::new().with_fs();
+    let r = s.execute("library.import", &json!({"paths": [kept]})).unwrap();
+    let id = PhotoId(r["imported"][0].as_u64().unwrap());
+    write_png_sized(&kept, 9, 64, 40);
+    std::fs::copy(&kept, &edited).unwrap();
+
+    let mut job = ImportJob::new(&mut s, ImportOptions::default()).unwrap();
+    let mut prepared = job.prepare(&[&card, &edited].map(|p| p.to_string_lossy().to_string()), &cancel);
+    let bytes = std::fs::read(&kept).unwrap();
+    let content_hash = Some(lightcraft_preview::hash_bytes(&bytes).to_string());
+    let file_size = bytes.len() as u64;
+    s.catalog
+        .apply(Op::SetContent { id, width: 64, height: 40, file_size, content_hash, preview_only: None, preview_checked: String::new() })
+        .unwrap();
+    prepared.revalidate_add(&s);
+    let r = commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
+    assert_eq!((r.imported.len(), r.duplicates.len()), (1, 1), "{r:?}");
+    assert_eq!(r.duplicates[0].existing, Some(id.0), "the edited copy is the reloaded photo's: {r:?}");
 }
 
 /// Which photo a duplicate is said to match, when one of those with its content was changed: in a later batch of the import

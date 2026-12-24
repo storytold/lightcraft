@@ -443,12 +443,16 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
     crate::memory::release();
     let mut probes: HashMap<String, Result<ProbeInfo, String>> = todo.into_iter().zip(probed).collect();
     // (who in the library has a content that was probed: asked once the probes are in)
-    let probed_hashes: HashMap<&str, bool> = probes
+    let probed = probes
         .iter()
         .filter_map(|(f, r)| Some((r.as_ref().ok()?.content_hash.as_deref()?, is_dng(f))))
         // (and the browsed files the library has by path: they are offered unless it has the content too)
-        .chain(by_path.iter().filter(|(_, (_, c, _))| c.local).filter_map(|(f, (_, _, h))| Some((h.as_deref()?, is_dng(f.to_str()?)))))
-        .collect();
+        .chain(by_path.iter().filter(|(_, (_, c, _))| c.local).filter_map(|(f, (_, _, h))| Some((h.as_deref()?, is_dng(f.to_str()?)))));
+    let mut probed_hashes: HashMap<&str, bool> = HashMap::new();
+    for (hash, dng) in probed {
+        // (a raw and a DNG with the same content: the raw's rule goes for both, as in the import)
+        *probed_hashes.entry(hash).or_insert(true) &= dng;
+    }
     let changed = changed_library_files(&input.library, &probed_hashes, &progress.cancel);
     let mut seen_hash: HashMap<String, Option<u64>> =
         library_hashes(input.library.photos().filter(|p| !p.local && !changed.contains(&p.id)), probed_hashes.into_keys())

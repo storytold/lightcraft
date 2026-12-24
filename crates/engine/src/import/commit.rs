@@ -1,5 +1,5 @@
 use super::defaults::apply_import_defaults_with;
-use super::files::copy_into;
+use super::files::{ChangedFiles, copy_into};
 use super::job::{CopyOutput, Prepared, PreparedItem, ReadyFile, RestoreCheck, RestorePaths, RestoreTarget, normalize_import_path, restore_stamp};
 use super::types::{BackupCopy, Duplicate, FileFacts, ImportOptions, ImportReport, Kept, Moved, NotMeasured, OnDeleted};
 use super::{HashMap, Op, Path, PathBuf, Photo, PhotoId, ProbeInfo, Session, Source};
@@ -702,18 +702,13 @@ fn promote_photo(s: &Session, id: PhotoId, fresh: Option<&ProbeInfo>, ops: &mut 
 }
 
 /// Record hashes a transfer can match, using the new content for browsed files that will be promoted.
-fn prepared_hashes(
-    s: &Session,
-    opts: &ImportOptions,
-    items: &[PreparedItem],
-    changed: &std::collections::HashSet<PhotoId>,
-) -> HashMap<String, PhotoId> {
+fn prepared_hashes(s: &Session, opts: &ImportOptions, items: &[PreparedItem], changed: &ChangedFiles) -> HashMap<String, PhotoId> {
     let converted = items.iter().filter_map(|it| match it {
         PreparedItem::Ready(r) if r.generated_dng && !opts.local => r.info.content_hash.as_deref(),
         _ => None,
     });
     let mut hashes = super::scan::library_hashes(
-        s.catalog.photos().filter(|p| !(p.local || p.deleted && opts.on_deleted == OnDeleted::Fresh || changed.contains(&p.id))),
+        s.catalog.photos().filter(|p| !(p.local || p.deleted && opts.on_deleted == OnDeleted::Fresh || changed.holds(p))),
         converted,
     );
     // A same-source virtual copy also has the DNG hash. Match the deleted master,
@@ -810,9 +805,9 @@ fn restore_by_origin(s: &Session, ready: ReadyFile, id: PhotoId, cleanup: &mut V
     PreparedItem::Duplicate { path: ready.path, existing: Some(id), reason: "content", hash: Some(raw), restore: RestoreTarget::Keep, file: None }
 }
 
-fn existing_hashes(s: &Session, changed: &std::collections::HashSet<PhotoId>) -> HashMap<String, PhotoId> {
+fn existing_hashes(s: &Session, changed: &ChangedFiles) -> HashMap<String, PhotoId> {
     let mut index = HashMap::new();
-    for photo in s.catalog.photos().filter(|p| !p.local && !changed.contains(&p.id)) {
+    for photo in s.catalog.photos().filter(|p| !p.local && !changed.holds(p)) {
         if let Some(hash) = &photo.content_hash {
             index.entry(hash.clone()).or_insert(photo.id);
         }
