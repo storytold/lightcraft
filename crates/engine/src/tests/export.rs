@@ -106,6 +106,27 @@ fn dng_export_rejects_non_raw_photos() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Issue #6703: the DNG was written in the camera's stock colour, and the export reported success.
+#[test]
+fn dng_export_refuses_the_infrared_look_it_would_drop() {
+    use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
+    let dir = temp_dir("export-dng-infrared");
+    let src = dir.join("a.arw");
+    std::fs::write(&src, synthetic_dng_with(None, Default::default())).unwrap();
+    let mut s = Session::new();
+    let mut photo = Photo::new(PhotoId(1), Source::File { path: src.to_string_lossy().into_owned() }, "a.arw", "ARW", 16, 16, "");
+    photo.kind = MediaKind::Raw;
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    s.execute("library.select", &json!({"ids": [1]})).unwrap();
+    let opts = |f: &str| ExportOptions::from_json(&json!({"format": f}));
+    assert!(export_photo(&mut s, PhotoId(1), &opts("dng"), 1).is_ok());
+    s.execute("develop.infrared", &json!({"enabled": true})).unwrap();
+    let err = export_photo(&mut s, PhotoId(1), &opts("dng"), 1).err().expect("refused");
+    assert!(err.contains("Infrared camera look"), "{err}");
+    assert!(export_photo(&mut s, PhotoId(1), &opts("original"), 1).is_ok(), "the original keeps the look in its sidecar");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Review of #1966: a preset without `format` keeps its `bitDepth` until the format written is
 /// known. With `path: a.png` it writes the 16-bit PNG it asks for; a format without that depth
 /// gets its own, as stored settings do, while a depth the call itself passes is still refused.
