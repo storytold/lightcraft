@@ -112,6 +112,10 @@
   albums. A list you never ordered still shows its folders first; Sort Contents A–Z goes back to that.
   `album.reorder` takes a `before` of either kind.
 
+### Cancelling a model download works up to the end
+- A face recognition or noise reduction model whose download was cancelled while the finished file was being
+  checked was still installed and switched on. It is now thrown away, as at any other time.
+
 ### View > Before/After ticks the Top/Bottom layouts
 - Before/After Top/Bottom and Before/After Split Top/Bottom now have a check mark in the menu while they are on, as
   the other two layouts do.

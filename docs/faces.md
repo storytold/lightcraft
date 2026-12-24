@@ -104,6 +104,16 @@ vector per face. A bad entry is reported in Settings ▸ Faces and skipped; the 
 (Add a model file…) is recognised by its hash and gets the terms you wrote. Models you cannot or do not want to list can
 still be added by file; non-commercial models are never offered by the built-in list.
 
+A download waits in the `.downloads` folder inside the models folder, under a file name LightCraft makes from the end of
+its address (for a catalog entry; the built-in models have fixed names). Anything after `?` or `#` is dropped, only
+letters, digits, `.`, `_` and `-` are kept, and the name is cut at 80 characters. If the result does not end in `.onnx`,
+is just `.onnx` or starts with a dot, the name is `model.onnx`. So `a+b.onnx` and `ab.onnx` get the same name, and so do all
+addresses that do not end in a usable `.onnx` name. Names are compared ignoring upper and lower case.
+
+Models whose downloads get the same name are downloaded one at a time: while one is downloading or waiting to be installed,
+starting another in the same LightCraft session is refused. Separate sessions (the desktop app, the CLI and the MCP server
+running at once) do not know of each other's downloads, and nothing stops them from using the same file.
+
 The models folder is `<config>/models` (`%APPDATA%\LightCraft\models` on Windows, `~/Library/Application Support/LightCraft/models`
 on macOS, `~/.config/lightcraft/models` on Linux), or `$LIGHTCRAFT_FACE_MODELS`. The desktop app, the CLI and the MCP
 server share it.
