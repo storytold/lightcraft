@@ -42,6 +42,16 @@ pub enum State {
     Cancelled,
 }
 
+/// Delete a staged file that is no longer wanted. `None` when it is gone (also when it was never there), else what to tell
+/// the user: the job must not be recorded as cancelled while its file is still in the staging folder.
+fn delete_staged(path: &Path) -> Option<String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => Some(format!("the download was cancelled, but its file could not be deleted ({e}): remove {} yourself", path.display())),
+    }
+}
+
 struct Shared {
     state: Mutex<State>,
     cancel: Arc<AtomicBool>,
@@ -83,12 +93,7 @@ impl Shared {
             task.set_cancellable(false);
         }
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        *state = if self.cancel.load(Ordering::Relaxed) {
-            let _ = std::fs::remove_file(staged);
-            State::Cancelled
-        } else {
-            done
-        };
+        *state = if self.cancel.load(Ordering::Relaxed) { delete_staged(staged).map_or(State::Cancelled, State::Failed) } else { done };
     }
 }
 
@@ -160,16 +165,20 @@ impl Downloads {
         self.jobs.values().any(|j| matches!(j.get(), State::Running { .. }))
     }
 
-    /// Stop a running download, or discard a finished one (its staged file is deleted). `true` if there was one.
+    /// Stop a running download, or discard a finished one (its staged file is deleted; if that fails the job stays, as
+    /// [`State::Failed`] with the reason). `true` if there was one.
     pub fn discard(&mut self, id: &str) -> bool {
         let Some(job) = self.jobs.get(id) else { return false };
         match job.stop() {
             // the thread notices, deletes the partial file and marks itself cancelled
             State::Running { .. } => {}
-            State::Done { path, .. } => {
-                let _ = std::fs::remove_file(path);
-                self.jobs.remove(id);
-            }
+            State::Done { path, .. } => match delete_staged(&path) {
+                None => {
+                    self.jobs.remove(id);
+                }
+                // the file is still there: say so instead of forgetting it
+                Some(failed) => job.set(State::Failed(failed)),
+            },
             State::Installed | State::Failed(_) | State::Cancelled => {
                 self.jobs.remove(id);
             }
@@ -471,6 +480,28 @@ mod tests {
         run(&spec, "http://127.0.0.1:1/m", &dir, &shared);
         assert_eq!(shared.get(), State::Cancelled);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A cancelled download whose file cannot be deleted is not recorded as cancelled (and so hidden): the user is told.
+    #[test]
+    fn a_staged_file_that_cannot_be_deleted_is_reported() {
+        let dir = scratch("undeletable");
+        // a folder in the file's place: removing it as a file fails
+        let staged = dir.join("staged.onnx");
+        std::fs::create_dir_all(&staged).unwrap();
+        let shared = Shared::new(3);
+        shared.stop();
+        shared.finish(&staged, State::Installed);
+        let State::Failed(why) = shared.get() else { panic!("{:?}", shared.get()) };
+        assert!(why.contains("could not be deleted"), "{why}");
+
+        let mut d = Downloads::default();
+        let done = Arc::new(Shared::new(3));
+        done.set(State::Done { path: staged, sha256: String::new() });
+        d.jobs.insert("m".into(), done);
+        assert!(d.discard("m"));
+        assert!(matches!(d.snapshot().as_slice(), [(_, State::Failed(_))]), "the job stays, with the reason");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
