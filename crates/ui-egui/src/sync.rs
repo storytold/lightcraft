@@ -485,10 +485,11 @@ pub(crate) fn answer_when_done(app: &mut LightcraftApp, asked: Asked) {
 /// its scan goes on: without a limit, asking again and again would pile up scans of a slow disk.
 const MAX_SCANS: usize = 4;
 
-/// Whether a scan for a control channel's request is at work. Auto Import waits for it, as for the dialog's: an import
-/// started meanwhile would have the synchronize refused once the folder is scanned.
+/// Whether a scan of the open library for a control channel's request is at work. Auto Import waits for it, as for the
+/// dialog's: an import started meanwhile would have the synchronize refused once the folder is scanned. (One of a
+/// library that was closed is only waiting to end, which on a dead share can take long.)
 pub(crate) fn scanning_for_request(app: &LightcraftApp) -> bool {
-    app.tasks.is_running(LOOKING)
+    app.tasks.is_running_for(LOOKING, app.session.library_generation())
 }
 
 /// Scan on a worker thread under a row in the activity stack; `end` gets the changes, or why there are none. Opening
@@ -519,7 +520,7 @@ fn scan_for(
         end(app, scanned);
     };
     crate::tasks::spawn_tracked(app, LOOKING, "sync", cancel, work, done)?;
-    crate::tasks::follow(app, move |row, open| {
+    crate::tasks::follow(app, library, move |row, open| {
         if open != library {
             // (the answer still says why: the library is looked at before the flag)
             closed.store(true, Ordering::Relaxed);
@@ -653,8 +654,10 @@ pub fn poll_run(app: &mut LightcraftApp, ctx: &egui::Context) {
     if run.guard.is_cancelled() {
         run.stopping = true;
     }
-    // another library was opened: nothing more of the old one's folder is read (what is handed over is dropped)
-    if !run.is_of(app.session.library_generation()) {
+    // another library was opened: nothing more of the old one's folder is read (what is handed over is dropped), and
+    // the run is over now, not when a read in progress returns (on a dead share, long after)
+    let closed = !run.is_of(app.session.library_generation());
+    if closed {
         run.cancel();
     }
     let (done, total) = run.counts();
@@ -686,7 +689,7 @@ pub fn poll_run(app: &mut LightcraftApp, ctx: &egui::Context) {
     }
     let Some(run) = app.sync_run.as_mut() else { return };
     run.not_saved.extend(not_saved);
-    if !finished {
+    if !finished && !closed {
         run.commit = Some(commit);
         return;
     }
@@ -732,7 +735,7 @@ pub fn poll_run(app: &mut LightcraftApp, ctx: &egui::Context) {
     // how it ended comes first: never "up to date" for a run that was stopped or failed
     if crashed {
         parts.insert(0, crate::i18n::tr("Stopped by an error (see the log)").to_string());
-    } else if stopped {
+    } else if stopped || r.library_changed {
         parts.insert(0, crate::i18n::tr("Stopped").to_string());
     }
     if let Some(e) = not_saved.first() {

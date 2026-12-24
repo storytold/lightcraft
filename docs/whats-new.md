@@ -87,6 +87,7 @@
   stops them; a stopped one is answered with an error, and opening another library stops them too. A synchronize asked
   for while another one or an import runs is refused, and so is an agent's import while a folder is being synchronized
   (issue #6688).
+- The new photos of a folder you browse in Local while a folder is being synchronized appear once that is done.
 - A photo you relink or remove while its folder is being synchronized is left as it is, and one you edit keeps the edit
   instead of taking what its sidecar says.
 

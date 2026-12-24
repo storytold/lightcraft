@@ -868,6 +868,49 @@ fn auto_import_waits_for_an_agents_scan() {
     h.app.session.import_defaults.auto_folder = None;
 }
 
+/// A read on a share that stopped answering can take minutes to return: what waits for the closed library's scan or
+/// synchronize must not hold up the library that is open.
+#[test]
+fn work_of_a_closed_library_holds_up_nothing_in_the_open_one() {
+    let dir = Scratch::new("closed-hung");
+    let mut h = changed_folder(&dir);
+    let (answer, gate) = ask_with_reads_held(&mut h, "folder.scanChanges", json!({"path": dir.path("trip")}));
+    assert!(crate::sync::scanning_for_request(&h.app));
+    h.app.session.open_library(dir.0.join("Other"), false).unwrap();
+    assert!(!crate::sync::scanning_for_request(&h.app), "Auto Import does not wait for it");
+    gate.store(true, Ordering::Relaxed);
+    answered(&mut h, &answer);
+
+    // a worker that hands over nothing more and does not end
+    let _worker = crate::sync::ending_run(&mut h.app, "trip", (1, 2));
+    h.app.session.open_library(dir.0.join("Third"), false).unwrap();
+    h.step();
+    assert!(h.app.sync_run.is_none() && h.app.session.activity.list().is_empty(), "the run is over at once");
+}
+
+/// A browse and a synchronize each ready their files against the library as it was: the browsed folder's new files join
+/// once the synchronize is over, as an undo step of their own.
+#[test]
+fn a_folder_browsed_while_it_is_synchronized_joins_the_view_afterwards() {
+    let dir = Scratch::new("browse-sync");
+    let mut h = changed_folder(&dir);
+    write_png(&dir.path("other/o.png"), 7);
+    let worker = crate::sync::ending_run(&mut h.app, "trip", (0, 1));
+    crate::import::browse(&mut h.app, &dir.path("other"), None).unwrap();
+    assert!(h.step_until(T, |h| h.app.scan.is_none() && h.app.import.is_some()));
+    for _ in 0..5 {
+        h.step();
+    }
+    let known = |h: &Headless| h.app.session.catalog.photos().any(|p| p.file_name == "o.png");
+    assert!(h.app.import.is_some() && !known(&h), "nothing is added while the synchronize runs");
+    let undo = h.app.session.undo.len();
+    h.app.session.execute("album.create", &json!({"name": "Meanwhile"})).unwrap();
+    drop(worker);
+    assert!(h.step_until(T, |h| h.app.sync_run.is_none() && h.app.import.is_none()));
+    assert!(known(&h), "and it joins once that is over");
+    assert_eq!(h.app.session.undo.len(), undo + 2, "what was done meanwhile is not merged into the browse's step");
+}
+
 /// Right-click the Local row of `folder`; whether Synchronize Folder… is in its menu.
 fn local_menu_offers_synchronize(h: &mut Headless, folder: &str) -> bool {
     let row = format!("source:local:{folder}");
