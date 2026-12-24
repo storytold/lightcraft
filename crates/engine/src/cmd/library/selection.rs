@@ -269,6 +269,8 @@ pub(super) fn rotate(s: &mut Session, p: &Value, cw: bool) -> Result<Value> {
             // the crop lives in the oriented frame, so it turns with the image (else it keeps the old width and height and cuts the photo)
             let turn = lightcraft_geom::Orientation::Normal.rotated(cw);
             d.crop.geometry.rect = turn.map_norm_rect(d.crop.geometry.rect);
+            // and so does the perspective correction (stored Upright transform, guides and Transform sliders)
+            lightcraft_pipeline::transform::turn(&mut d.geometry, cw);
             // and so do the masks: on the photo first (an old one), then turned with it
             s.attach_masks(id, &before, &mut d);
             for m in &mut d.masks {

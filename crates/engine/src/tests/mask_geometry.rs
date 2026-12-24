@@ -111,8 +111,88 @@ fn a_spot_stays_on_its_content_when_a_transformed_photo_turns() {
     assert!(near(eye.center, norm_of(&s, &d, 0)), "{:?} vs {:?}", eye.center, norm_of(&s, &d, 0));
     let source = Point::new(moved.x + spot.source_offset.unwrap().x, moved.y + spot.source_offset.unwrap().y);
     assert!(near(source, norm_of(&s, &d, 1)), "{source:?} vs {:?}", norm_of(&s, &d, 1));
-    // not the plain quarter turn (1 − y, x), so the warp is in play
-    assert!((moved.x - (1.0 - p.y)).hypot(moved.y - p.x) > 1e-3, "{moved:?}");
+    // the perspective turns with the photo, so the corrected point lands at the plain quarter turn (1 − y, x)
+    // (within the finite-difference step of `transform::recentre`)
+    assert!(moved.dist(Point::new(1.0 - p.y, p.x)) < 1e-4, "{moved:?}");
+}
+
+#[test]
+fn rotate_turns_perspective_transform_guides_and_sliders() {
+    use lightcraft_develop::Upright;
+    use lightcraft_geom::Homography;
+    use lightcraft_pipeline::geometry::perspective;
+
+    let oriented_size = |s: &Session, id, d: &DevelopSettings| {
+        let ph = s.catalog.photo(id).unwrap();
+        let (w, h) = (ph.width as f64, ph.height as f64);
+        if d.orientation.swaps_axes() { (h, w) } else { (w, h) }
+    };
+    let turn_centred = |p: Point, cw: bool| if cw { Point::new(-p.y, p.x) } else { Point::new(p.y, -p.x) };
+    let probes = [Point::new(-0.7, -0.5), Point::new(0.6, -0.4), Point::new(0.5, 0.45), Point::new(-0.4, 0.6), Point::new(0.1, -0.2)];
+    let check = |before: &DevelopSettings, after: &DevelopSettings, (ow, oh): (f64, f64), (nw, nh): (f64, f64), cw: bool, what: &str| {
+        let h0 = perspective(before, ow, oh);
+        let h1 = perspective(after, nw, nh);
+        for p in probes {
+            let want = turn_centred(h0.apply(p), cw);
+            let got = h1.apply(turn_centred(p, cw));
+            assert!(want.dist(got) < 1e-3, "{what} cw={cw} at {p:?}: got {got:?}, want {want:?}");
+        }
+    };
+
+    // 1. Stored Upright transform + all manual Transform sliders (including non-commuting Vertical and Horizontal)
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    let mut d = active_dev(&s);
+    d.geometry.upright = Upright::Vertical;
+    d.geometry.upright_transform = Some(Homography([1.02, -0.05, 0.03, 0.04, 0.96, -0.02, 0.08, -0.14, 1.0]));
+    d.geometry.vertical = 45.0;
+    d.geometry.horizontal = -35.0;
+    d.geometry.rotate = 2.5;
+    d.geometry.aspect = 22.0;
+    d.geometry.scale = 112.0;
+    d.geometry.offset_x = 18.0;
+    d.geometry.offset_y = -27.0;
+    s.set_develop(id, d, "Perspective").unwrap();
+    let before = active_dev(&s);
+    let sz0 = oriented_size(&s, id, &before);
+    s.execute("photo.rotateRight", &json!({})).unwrap();
+    let after_cw = active_dev(&s);
+    let sz1 = oriented_size(&s, id, &after_cw);
+    check(&before, &after_cw, sz0, sz1, true, "stored+sliders");
+    s.execute("photo.rotateLeft", &json!({})).unwrap();
+    let back = active_dev(&s);
+    assert!((back.geometry.vertical - before.geometry.vertical).abs() < 1e-9);
+    assert!((back.geometry.horizontal - before.geometry.horizontal).abs() < 1e-9);
+    assert!((back.geometry.rotate - before.geometry.rotate).abs() < 1e-9);
+    assert!((back.geometry.aspect - before.geometry.aspect).abs() < 1e-9);
+    assert!((back.geometry.offset_x - before.geometry.offset_x).abs() < 1e-9);
+    assert!((back.geometry.offset_y - before.geometry.offset_y).abs() < 1e-9);
+    assert_eq!(back.geometry.upright_transform, before.geometry.upright_transform);
+    s.execute("photo.rotateLeft", &json!({})).unwrap();
+    let after_ccw = active_dev(&s);
+    check(&before, &after_ccw, sz0, oriented_size(&s, id, &after_ccw), false, "stored+sliders");
+
+    // 2. Guided Upright guides turn with the photo and keep the solved perspective equivalent
+    let mut g = active_dev(&s);
+    g.orientation = lightcraft_geom::Orientation::Normal;
+    g.geometry = lightcraft_develop::Geometry {
+        upright: Upright::Guided,
+        guides: vec![(Point::new(0.2, 0.1), Point::new(0.28, 0.9)), (Point::new(0.8, 0.1), Point::new(0.72, 0.9))],
+        ..Default::default()
+    };
+    s.set_develop(id, g, "Guided").unwrap();
+    let before = active_dev(&s);
+    let sz0 = oriented_size(&s, id, &before);
+    s.execute("photo.rotateRight", &json!({})).unwrap();
+    let after_cw = active_dev(&s);
+    let (a, b) = after_cw.geometry.guides[0];
+    assert!((a.x - 0.9).abs() < 1e-9 && (a.y - 0.2).abs() < 1e-9, "{a:?}");
+    assert!((b.x - 0.1).abs() < 1e-9 && (b.y - 0.28).abs() < 1e-9, "{b:?}");
+    check(&before, &after_cw, sz0, oriented_size(&s, id, &after_cw), true, "guided");
+    s.execute("photo.rotateLeft", &json!({})).unwrap();
+    let back = active_dev(&s);
+    assert!(back.geometry.guides[0].0.dist(before.geometry.guides[0].0) < 1e-9);
+    check(&after_cw, &back, oriented_size(&s, id, &after_cw), oriented_size(&s, id, &back), false, "guided back");
 }
 
 #[test]
