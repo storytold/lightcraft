@@ -1325,9 +1325,10 @@ pub fn native_command_policy(app: &LightcraftApp, id: &str) -> NativeCommand {
 }
 
 /// Menu commands that can refuse after the click (no folder to export to, unsaved changes before a
-/// restore, a photo that can't be copied): their refusal is shown instead of doing nothing.
+/// restore, a photo that can't be copied, a Locate Missing File… while another photo's file dialog is open): their
+/// refusal is shown instead of doing nothing.
 fn says_why_it_refused(id: &str) -> bool {
-    matches!(id, "app.export" | "app.exportPrevious" | "app.copyPhoto" | "file.backupLibrary" | "file.restoreLibrary")
+    matches!(id, "app.export" | "app.exportPrevious" | "app.copyPhoto" | "photo.locate" | "file.backupLibrary" | "file.restoreLibrary")
 }
 
 /// Run one command resolved from a native menu event under [`native_command_policy`].
