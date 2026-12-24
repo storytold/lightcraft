@@ -266,6 +266,11 @@ impl GridCache {
         self.read.as_ref().and_then(|r| r.shapes.as_deref()).unwrap_or(&[])
     }
 
+    /// The catalog revision the shapes of the list last shown are up to date with; `None` before a list was read.
+    fn read_revision(&self) -> Option<u64> {
+        self.read.as_ref().map(|r| r.revision)
+    }
+
     /// The date runs and the cell shapes the grid shows now (tests compare them with a grid made
     /// afresh).
     #[cfg(test)]
@@ -737,7 +742,9 @@ pub fn vertical_neighbor(lay: &GridLayout, i: usize, down: bool) -> Option<usize
 
 /// Up / Down in the grids: how many photos `library.up` / `library.down` move to reach the cell
 /// above / below the active one in the grid as last laid out; None when the grid isn't laid out
-/// for the current photos (the filmstrip then steps one photo).
+/// for the current photos, or (Photo Grid's justified rows) when the catalog changed since the
+/// shapes were read, so a crop or rotation may not be in the rows yet. The step is then one photo,
+/// as in the filmstrip.
 pub fn row_distance(app: &mut LightcraftApp, down: bool) -> Option<u64> {
     if !matches!(app.ui.view, ViewMode::PhotoGrid | ViewMode::SquareGrid) {
         return None;
@@ -747,6 +754,12 @@ pub fn row_distance(app: &mut LightcraftApp, down: bool) -> Option<u64> {
     let i = ids.iter().position(|x| *x == active)?;
     let (key, lay) = app.caches.grid.layout.as_ref()?;
     if key.0.0 != generation {
+        return None;
+    }
+    // a crop or rotation keeps the list and its generation, and reaches the justified rows only when
+    // the grid is next drawn (`GridCache::reshape`); square cells have no shape to fall behind
+    let square = key.3;
+    if !square && app.caches.grid.read_revision() != Some(app.session.catalog.revision) {
         return None;
     }
     // at the top / bottom row there's no cell to go to: stay put rather than step sideways
