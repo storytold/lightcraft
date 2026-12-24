@@ -497,7 +497,7 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
 /// test, and a line of the log that isn't a skip record fails the step. Nothing to run (a hardware
 /// adapter, none, a failed probe, even of one backend) is not a failure.
 fn gpu_software(
-    root: &Path,
+    root: &std::path::Path,
     probe: &dyn Fn(),
     gpu: &std::cell::RefCell<serde_json::Value>,
     run_record: &std::cell::RefCell<serde_json::Value>,
