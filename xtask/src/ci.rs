@@ -171,6 +171,27 @@ fn step_status(result: &Result<(), String>, listed_tests: Option<usize>, runs_do
     }
 }
 
+/// Whether this `ci` runs the `gpu-software` step. Never on the gate's lint leg (`--lint`: no test
+/// build to reuse, and it is not a lint). Of the test shards, only shard 1 of the whole workspace
+/// (`workspace_extras`: it already runs the GPU probe the step needs), and with `--affected` only
+/// when `lightcraft-gpu` is affected (it or a crate it depends on changed). Otherwise `wanted`: every
+/// full `ci`, and `--quick` when [`ci_quick::Plan::gpu`] says so.
+fn runs_gpu_software(
+    lint: bool,
+    sharded: bool,
+    workspace_extras: bool,
+    affected: Option<&std::collections::BTreeSet<String>>,
+    wanted: bool,
+) -> bool {
+    if lint {
+        false
+    } else if sharded {
+        workspace_extras && affected.is_none_or(|a| a.contains(ci_quick::GPU_PACKAGE))
+    } else {
+        wanted
+    }
+}
+
 type Step<'a> = (&'static str, Box<dyn Fn() -> Result<(), String> + 'a>);
 
 fn print_summary(steps: &[Step<'_>], completed: usize, failure: Option<&(&str, String)>, nothing_to_run: bool) {
@@ -357,7 +378,7 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
         ),
     ];
     steps.retain(|(name, _)| wants(name));
-    if wants("gpu-software") {
+    if runs_gpu_software(lint, shard.is_some(), workspace_extras, scope.as_ref(), wants("gpu-software")) {
         steps.push(("gpu-software", Box::new(|| gpu_software(&root, &probe, &gpu, &software_run))));
     }
     if hardware {
@@ -407,7 +428,7 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
     if lint {
         steps.retain(|(name, _)| *name != "test");
     } else if shard.is_some() {
-        steps.retain(|(name, _)| *name == "test");
+        steps.retain(|(name, _)| matches!(*name, "test" | "gpu-software"));
     }
 
     let mut results = Vec::new();
@@ -568,7 +589,21 @@ fn probe_gpu(backend: Option<&str>) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ci_jobs, step_status};
+    use super::{ci_jobs, runs_gpu_software, step_status};
+
+    #[test]
+    fn the_gpu_software_step_runs_on_one_test_leg_only() {
+        let gpu = std::collections::BTreeSet::from(["lightcraft-gpu".to_owned(), "lightcraft-engine".to_owned()]);
+        let other = std::collections::BTreeSet::from(["lightcraft-catalog".to_owned()]);
+        // (lint, sharded, workspace_extras, affected, wanted)
+        assert!(!runs_gpu_software(true, false, false, None, true), "not on the lint leg");
+        assert!(runs_gpu_software(false, true, true, None, false), "shard 1 of a full gate");
+        assert!(runs_gpu_software(false, true, true, Some(&gpu), false), "shard 1, lightcraft-gpu affected");
+        assert!(!runs_gpu_software(false, true, true, Some(&other), true), "shard 1, lightcraft-gpu not affected");
+        assert!(!runs_gpu_software(false, true, false, None, true), "the other shards, and shards limited by -p");
+        assert!(runs_gpu_software(false, false, true, None, true), "a full ci");
+        assert!(!runs_gpu_software(false, false, false, None, false), "--quick without a lightcraft-gpu change");
+    }
 
     #[test]
     fn affected_packages_can_list_no_tests_for_this_shard() {
