@@ -683,12 +683,20 @@ pub fn backup_folder_error(mode: ImportMode, transfer: bool, root: Option<&Path>
         .then(|| format!("the backup folder {} must be outside the destination {} and not contain it", backup.display(), root.display()))
 }
 
+impl ImportMode {
+    /// Only a library on disk has an Originals folder. Browser libraries
+    /// already keep every added file in their own storage.
+    pub(crate) fn for_library(self, s: &Session) -> Self {
+        if s.library.as_ref().is_some_and(|l| !l.on_disk) { Self::Add } else { self }
+    }
+}
+
 /// Why `opts.backup` can't be this import's backup folder in `s`, if it can't ([`backup_folder_error`]
 /// with the mode and destination the import will use). `None` without a backup folder.
 pub fn backup_refusal(s: &Session, opts: &ImportOptions) -> Option<String> {
     let backup = opts.backup.as_deref().map(str::trim).filter(|b| !b.is_empty())?;
     let transfer = matches!(opts.mode, ImportMode::Copy | ImportMode::Move);
-    let mode = if transfer && s.library.as_ref().is_some_and(|l| !l.on_disk) { ImportMode::Add } else { opts.mode };
+    let mode = opts.mode.for_library(s);
     let root = opts
         .destination
         .as_deref()
@@ -756,7 +764,7 @@ fn check_file(path: String, hash: String) -> RestoreCheck {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn with_verified_source<T>(path: &str, hash: &str, read: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     let check = check_file(path.to_owned(), hash.to_owned());
-    let changed = || "original changed or became unavailable after probing; recheck the photo".to_string();
+    let changed = || "original changed or became unavailable after probing; try again".to_string();
     let stamp = check.stamp.filter(|_| check.content_matches == Some(true)).ok_or_else(changed)?;
     let value = read()?;
     if restore_stamp(path) != Some(stamp) {
@@ -928,11 +936,7 @@ impl ImportJob {
     pub fn new(s: &mut Session, opts: ImportOptions) -> crate::Result<Self> {
         // a recipe is checked before any file is read or placed, not when the photos are committed
         crate::cmd::check_recipe(&opts.recipe).map_err(|e| crate::cmd::bad("library.import", e))?;
-        let mode = opts.mode;
-        // Only a library on disk has an `Originals/` folder. The browser build keeps the bytes of
-        // every added file in its own storage already, so "copy" there means "add".
-        let transfer = matches!(mode, ImportMode::Copy | ImportMode::Move);
-        let mode = if transfer && s.library.as_ref().is_some_and(|l| !l.on_disk) { ImportMode::Add } else { mode };
+        let mode = opts.mode.for_library(s);
         if mode == ImportMode::Move && opts.local {
             return Err(crate::EngineError::Other("browsing a folder never moves its files".into()));
         }
