@@ -555,24 +555,43 @@ mod tests {
         assert_eq!(cache_key(), first, "restored semantic data restores the camera key");
         assert!(session.loupe_job(id, 64, 64, true).unwrap().cached_view().is_some(), "restoring the snapshot restores its view identity");
 
-        // A saved profile applies at once: the lookup returns it, the camera key changes and so does what the photo is
-        // decoded as, and a raw decoded before is not used again (issue #6670).
-        let raw = lightcraft_pipeline::SourceInfo { raw: true, as_shot_temp: 4321.0, ..Default::default() };
+        // A saved profile applies at once: the lookup returns it, the camera key changes and so does what a raw is decoded
+        // as, and one decoded before is not used again (issue #6670). The JPEG's decode is all there is of it: its drive
+        // is not connected.
+        use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
+        let [raw, jpeg] = [("a.nef", "NEF", MediaKind::Raw), ("b.jpg", "JPEG", MediaKind::Image)].map(|(name, format, kind)| {
+            let id = PhotoId(session.catalog.photos().map(|p| p.id.0).max().unwrap_or(0) + 1);
+            let path = directory.join("not connected").join(name).to_string_lossy().into_owned();
+            let photo = Photo { kind, ..Photo::new(id, Source::File { path }, name, format, 64, 64, "") };
+            session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+            id
+        });
         let level = crate::media::SourceLevel::Preview;
-        let decoded = crate::media::DecodedSource::new(std::sync::Arc::new(lightcraft_raster::Rgb32f::new(8, 8)), Some(raw));
-        session.media.insert_source(id, level, decoded.clone());
-        let decoded_as = session.wb_source_key(id);
-        assert!(session.media.get(id, level).is_some());
-        let as_shot = session.source_info(id).as_shot_temp;
-        assert_eq!(as_shot, 4321.0);
+        let decoded = |raw: bool| {
+            let info = lightcraft_pipeline::SourceInfo { raw, as_shot_temp: 4321.0, ..Default::default() };
+            crate::media::DecodedSource::new(std::sync::Arc::new(lightcraft_raster::Rgb32f::new(8, 8)), Some(info))
+        };
+        let old = decoded(true);
+        session.media.insert_source(raw, level, old.clone());
+        session.media.insert_source(jpeg, level, decoded(false));
+        let decoded_as = session.wb_source_key(raw);
+        let on_screen = |s: &mut crate::Session| [raw, jpeg].map(|id| s.loupe_job(id, 64, 64, true).unwrap().key);
+        let shown = on_screen(&mut session);
+        assert_eq!(on_screen(&mut session), shown);
+        assert!(session.media.get(raw, level).is_some());
+        assert_eq!(session.source_info(raw).as_shot_temp, 4321.0);
         let mut replacement = profile.clone();
         replacement.samples *= 100;
         save(&replacement, &directory).unwrap();
-        assert_ne!(session.source_info(id).as_shot_temp, as_shot, "what the old decode said no longer counts");
-        assert!(session.media.get(id, level).is_none(), "the old decode is not used");
-        session.media.insert_source(id, level, decoded);
-        assert!(session.media.get(id, level).is_none(), "nor kept when it ends only now");
-        assert!(session.wb_source_key(id) != decoded_as);
+        assert_ne!(session.source_info(raw).as_shot_temp, 4321.0, "what the old decode said no longer counts");
+        assert!(session.media.get(raw, level).is_none(), "the old decode is not used");
+        session.media.insert_source(raw, level, old);
+        assert!(session.media.get(raw, level).is_none(), "nor kept when it ends only now");
+        assert!(session.wb_source_key(raw) != decoded_as);
+        assert!(session.source_now(jpeg, level).is_ok(), "a JPEG has no camera profile: Auto Tone still has its pixels");
+        let now = on_screen(&mut session);
+        assert_ne!(now[0], shown[0], "an open raw is drawn again without an edit");
+        assert_eq!(now[1], shown[1], "an open JPEG is not");
         assert_ne!(cache_key_for(Some(&directory)), profile_key, "the saved profile changes the camera profile fingerprint");
         assert_eq!(get(&profile.model).as_deref(), Some(&replacement), "a saved profile replaces the loaded one");
         assert_ne!(cache_key(), first, "a saved profile changes the camera render key");

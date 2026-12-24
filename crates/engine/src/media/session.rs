@@ -19,6 +19,12 @@ fn render_interpretation(p: &Photo, settings: &DevelopSettings) -> u64 {
     }
 }
 
+/// What the measured camera profiles add to the key of a picture on screen: a raw developed with others is another
+/// picture, so a view that stays open renders it again.
+fn profiles_on_screen(p: &Photo) -> u64 {
+    if p.develops_raw() { crate::camera_profiles::profiles_key().rotate_left(53) } else { 0 }
+}
+
 /// What a profile salt ([`crate::media::MediaCache::camera_profile_salt`]) adds to a 128-bit cache key: its low half, as a camera
 /// profile's 64-bit fingerprint always did, and its high half when it has one (an imported creative profile's 128-bit
 /// fingerprint), so the keys of renders with a camera profile stay as they were. Nothing for no profile.
@@ -209,7 +215,8 @@ impl crate::Session {
             ^ fold_salt(profile_salt).rotate_left(29)
             ^ lens.rotate_left(37)
             ^ decoder.rotate_left(43)
-            ^ smart_wb.rotate_left(47);
+            ^ smart_wb.rotate_left(47)
+            ^ profiles_on_screen(&p);
         let thumb_key = |b: usize| {
             let mut k = Hasher128::new();
             k.str(&content_key).u64(settings_hash).u64(b as u64).u64(RENDER_CACHE_VERSION);
@@ -304,6 +311,7 @@ impl crate::Session {
             ^ lens.rotate_left(37)
             ^ decoder.rotate_left(43)
             ^ self.smart_wb_key(&p).rotate_left(47)
+            ^ profiles_on_screen(&p)
             ^ job.ai_defringe.as_ref().map_or(0, |a| a.key().rotate_left(11));
         Some(job)
     }
