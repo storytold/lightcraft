@@ -637,7 +637,7 @@ impl WebApp {
         // previews are large (≤ 2560 px, f32): keep few in a 32-bit address space
         session.media.preview_capacity = 3;
         let services = services(originals.clone(), backend.clone(), files.clone(), frozen.clone(), cc.egui_ctx.clone(), bridge.clone());
-        let mut app = LightcraftApp::new(session, services).with_chinese_font(chinese_font);
+        let mut app = LightcraftApp::new(session, services).with_chinese_font(chinese_font).with_font_fetcher(Arc::new(crate::fonts::BrowserFetcher));
         app.try_install_framework(&cc.egui_ctx)?;
         if let Some(ui) = ui_prefs.ui {
             app.ui = ui;
