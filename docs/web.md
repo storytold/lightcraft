@@ -140,6 +140,11 @@ are the same in every version, so serve them with `Cache-Control: no-cache` (not
     library isn't opened and nothing is saved, so the stored copy stays as it was; the window says
     which file failed (issue #1507). A thumbnail index that can't be read keeps the stored
     thumbnails instead of deleting them as unindexed.
+  - If only the panel layout in `ui.json` is damaged, the app restores the other UI settings
+    and uses the default layout. If the whole file is unusable, it uses default UI settings
+    and tries to keep the original bytes in a new `ui.json.corrupt-<time>` file alongside it.
+    The app warns in either case. UI autosave leaves the original alone for the session
+    unless the recovery copy was saved. Catalog and view saves can continue.
   - A picked or dropped photo whose bytes can't be stored is not added (it would be gone after
     a reload); a notice says why.
   - One tab at a time: the page holds a Web Lock (`navigator.locks`, `lightcraft-library`); a

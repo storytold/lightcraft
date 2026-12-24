@@ -1,0 +1,196 @@
+//! Recovery and autosave of the browser's per-library UI preferences.
+
+use lightcraft_ui_egui::UiState;
+use lightcraft_ui_egui::docking::{decode_prefs, encode_prefs};
+use lightcraft_ui_egui::i18n::Locale;
+use lightcraft_ui_egui::panels::notices::{Notice, SETTINGS_FILE_PROBLEM};
+
+use crate::files::Files;
+
+const FILE: &str = "ui.json";
+
+pub(crate) struct LoadedPrefs {
+    pub(crate) ui: Option<UiState>,
+    pub(crate) writer: PrefsWriter,
+    pub(crate) warning: Option<Warning>,
+}
+
+pub(crate) enum Warning {
+    Docking,
+    BackedUp(String),
+    BackupFailed,
+}
+
+impl Warning {
+    pub(crate) fn into_notice(self, language: Locale) -> Notice {
+        let text = match self {
+            Self::Docking => language
+                .tr("Your panel layout couldn’t be restored. Your other settings loaded, but changes to UI settings won’t be saved this session.")
+                .to_owned(),
+            Self::BackedUp(name) => {
+                language.tr("Your UI settings couldn’t be loaded. A copy was saved as {file}. Default settings are in use.").replace("{file}", &name)
+            }
+            Self::BackupFailed => language
+                .tr("Your UI settings couldn’t be loaded or backed up. Default settings are in use. Changes won’t be saved to ui.json this session.")
+                .to_owned(),
+        };
+        Notice::new(SETTINGS_FILE_PROBLEM, text)
+    }
+}
+
+/// Only `ui.json` is protected by this writer. A failed recovery does not enter the library
+/// flush queue, where it could block catalog and view saves.
+pub(crate) struct PrefsWriter {
+    /// Last saved bytes, or `None` when this session must leave the file alone.
+    written: Option<Vec<u8>>,
+}
+
+impl PrefsWriter {
+    pub(crate) fn save(&mut self, files: &Files, ui: &UiState) {
+        if let Some(written) = &mut self.written
+            && let Ok(bytes) = encode_prefs(ui)
+            && bytes != *written
+        {
+            files.write(FILE, &bytes);
+            *written = bytes;
+        }
+    }
+}
+
+/// A corrupt file must have a durable, create-only recovery copy before autosave is enabled.
+/// A blocked library can still supply usable settings, but cannot make a recovery copy.
+pub(crate) async fn load(files: &Files, blocked: bool, time: u64, create: impl AsyncFnOnce(&str, &[u8]) -> Result<(), String>) -> LoadedPrefs {
+    let Some(bytes) = files.get(FILE) else {
+        return LoadedPrefs { ui: None, writer: PrefsWriter { written: (!blocked).then(Vec::new) }, warning: None };
+    };
+    let (ui, warning, writable) = match decode_prefs(&bytes) {
+        Ok((ui, false)) => (Some(ui), None, !blocked),
+        Ok((ui, true)) => (Some(ui), Some(Warning::Docking), false),
+        Err(_) if blocked => (None, Some(Warning::BackupFailed), false),
+        Err(e) => {
+            log::warn!("couldn't decode {FILE}: {e}");
+            let name = format!("{FILE}.corrupt-{time}");
+            match create(&name, &bytes).await {
+                Ok(()) => (None, Some(Warning::BackedUp(name)), true),
+                Err(e) => {
+                    log::warn!("couldn't save the UI settings recovery copy: {e}");
+                    (None, Some(Warning::BackupFailed), false)
+                }
+            }
+        }
+    };
+    LoadedPrefs { ui, writer: PrefsWriter { written: writable.then_some(bytes) }, warning }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FILE, LoadedPrefs, UiState, Warning, load};
+    use crate::files::Files;
+    use lightcraft_ui_egui::docking::{DOCKING_VERSION, encode_prefs};
+    use lightcraft_ui_egui::startup::LEGACY_SEEN_VERSION;
+    use serde_json::json;
+    use std::future::Future;
+
+    fn ready<T>(future: impl Future<Output = T>) -> T {
+        let mut future = std::pin::pin!(future);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match future.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(result) => result,
+            std::task::Poll::Pending => panic!("test recovery should complete immediately"),
+        }
+    }
+
+    async fn unexpected_backup(_: &str, _: &[u8]) -> Result<(), String> {
+        panic!("unexpected recovery copy");
+    }
+
+    #[test]
+    fn damaged_docking_preserves_other_settings_and_blocks_only_ui_autosave() {
+        let saved = json!({"dockingVersion": DOCKING_VERSION, "docking": "invalid", "thumbSize": 180.0}).to_string().into_bytes();
+        let files = Files::default();
+        files.preload(FILE, saved.clone());
+        let LoadedPrefs { ui, mut writer, warning } = ready(load(&files, false, 1, unexpected_backup));
+        let mut ui = ui.unwrap();
+        assert!(ui.docking.is_none());
+        assert_eq!(ui.thumb_size, 180.0);
+        assert_eq!(ui.seen_version.as_deref(), Some(LEGACY_SEEN_VERSION));
+        assert!(matches!(warning, Some(Warning::Docking)));
+
+        ui.thumb_size += 10.0;
+        files.write("view.json", b"changed");
+        for _ in 0..2 {
+            writer.save(&files, &ui);
+        }
+        assert_eq!(files.get(FILE), Some(saved));
+        let writes = files.take_dirty();
+        assert_eq!(writes.iter().map(|op| op.name()).collect::<Vec<_>>(), ["view.json"]);
+    }
+
+    #[test]
+    fn corrupt_settings_are_backed_up_before_autosave_can_replace_them() {
+        // Empty files and files with invalid non-docking settings both need a copy.
+        for saved in [b"".as_slice(), br#"{"thumbSize":false}"#] {
+            let files = Files::default();
+            files.preload(FILE, saved.to_vec());
+            let mut copy = None;
+            let LoadedPrefs { ui, mut writer, warning } = ready(load(&files, false, 1, async |name, bytes| {
+                assert_eq!(files.get(FILE).as_deref(), Some(saved));
+                assert!(!files.is_dirty());
+                copy = Some((name.to_owned(), bytes.to_vec()));
+                Ok(())
+            }));
+            assert!(ui.is_none());
+            let (name, bytes) = copy.unwrap();
+            assert!(name.starts_with("ui.json.corrupt-"));
+            assert_eq!(bytes, saved);
+            assert!(warning.unwrap().into_notice(lightcraft_ui_egui::i18n::Locale::En).text.contains(&name));
+            assert_eq!(files.get(FILE).as_deref(), Some(saved));
+            assert!(!files.is_dirty(), "the copy never enters the library save queue");
+
+            let ui = UiState::default();
+            writer.save(&files, &ui);
+            assert_eq!(files.get(FILE).unwrap(), encode_prefs(&ui).unwrap());
+        }
+    }
+
+    #[test]
+    fn failed_or_blocked_backup_keeps_the_corrupt_file() {
+        for blocked in [false, true] {
+            let files = Files::default();
+            let saved = b"invalid ui settings";
+            files.preload(FILE, saved.to_vec());
+            let mut attempted = false;
+            let LoadedPrefs { ui, mut writer, warning } = ready(load(&files, blocked, 1, async |_, _| {
+                attempted = true;
+                Err("browser storage refused the write".to_owned())
+            }));
+            assert_eq!(attempted, !blocked);
+            assert!(ui.is_none());
+            assert!(matches!(warning, Some(Warning::BackupFailed)));
+
+            writer.save(&files, &UiState::default());
+            assert_eq!(files.get(FILE).as_deref(), Some(saved.as_slice()));
+            assert!(!files.is_dirty());
+        }
+    }
+
+    #[test]
+    fn missing_and_valid_settings_allow_normal_autosave() {
+        let files = Files::default();
+        let LoadedPrefs { ui, mut writer, warning } = ready(load(&files, false, 1, unexpected_backup));
+        assert!(ui.is_none() && warning.is_none());
+        writer.save(&files, &UiState::default());
+        assert!(files.is_dirty());
+        files.take_dirty();
+
+        let LoadedPrefs { ui, mut writer, warning } = ready(load(&files, false, 1, unexpected_backup));
+        assert!(warning.is_none());
+        let mut ui = ui.unwrap();
+        assert!(ui.seen_version.is_none(), "an explicit null keeps first-run state");
+        writer.save(&files, &ui);
+        assert!(!files.is_dirty());
+        ui.thumb_size -= 10.0;
+        writer.save(&files, &ui);
+        assert!(files.is_dirty());
+    }
+}
