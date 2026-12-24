@@ -1,6 +1,6 @@
 # What's new in LightCraft
 
-## Unreleased
+## 0.24.0 (2026-12-24)
 
 ### Locate Missing File reads the exposure of a photo that was never read
 - A Lightroom catalog import keeps a photo whose file was not there as a record without shutter speed, aperture,
