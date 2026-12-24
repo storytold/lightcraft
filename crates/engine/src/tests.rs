@@ -3571,6 +3571,33 @@ fn malformed_photo_targets_are_refused_not_widened() {
     s.execute("preset.apply", &json!({"id": preset})).unwrap();
 }
 
+/// Sync Settings and Copy / Paste with the Light group from a photo without HDR switch HDR off on the target, as
+/// Auto Sync does. A group that doesn't hold HDR leaves it on.
+#[test]
+fn sync_and_paste_from_a_photo_without_hdr_switch_hdr_off() {
+    let mut s = demo();
+    let ids: Vec<_> = s.visible().iter().copied().take(2).collect();
+    let (a, b) = (ids[0], ids[1]);
+    let plain = s.develop_of(a).unwrap().hdr;
+    assert!(plain.is_default(), "default-HDR fixture");
+    let hdr_on = |s: &mut Session| {
+        s.execute("library.select", &json!({"ids": [b.0]})).unwrap();
+        s.execute("develop.hdr", &json!({"enabled": true})).unwrap();
+        s.execute("library.select", &json!({"ids": [a.0, b.0], "active": a.0})).unwrap();
+        assert!(s.develop_of(b).unwrap().hdr.enabled);
+    };
+    hdr_on(&mut s);
+    s.execute("develop.sync", &json!({"groups": ["color"]})).unwrap();
+    assert!(s.develop_of(b).unwrap().hdr.enabled, "Color doesn't hold HDR");
+    s.execute("develop.sync", &json!({})).unwrap();
+    assert_eq!(s.develop_of(b).unwrap().hdr, plain, "Sync Settings");
+
+    hdr_on(&mut s);
+    s.execute("develop.copy", &json!({"groups": ["light"]})).unwrap();
+    s.execute("develop.paste", &json!({"ids": [b.0]})).unwrap();
+    assert_eq!(s.develop_of(b).unwrap().hdr, plain, "Copy and Paste");
+}
+
 #[test]
 fn auto_sync_hdr_enabled_preserves_per_photo_tuning() {
     use lightcraft_develop::{DevelopSettings, Hdr, ProcessVersion};

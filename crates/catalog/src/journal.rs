@@ -23,7 +23,9 @@
 //! - records already covered by the snapshot (crash between writing the snapshot and resetting
 //!   the log) are skipped;
 //! - a bad record **followed by good ones** is real damage: replay stops there, the log is kept
-//!   as `catalog.log.damaged-<seq>`, and a fresh snapshot is written so the library stays usable.
+//!   as `catalog.log.damaged-<seq>` (`catalog.log.damaged-<seq>-2`, `-3`, … when another log's
+//!   copy is already there: one is never replaced), and a fresh snapshot is written so the library
+//!   stays usable.
 //!
 //! Segmentation grids are shared within a snapshot (issue #2154): each distinct grid is written
 //! once into `Catalog.grids` and the masks of the photo's develop settings, versions, history
@@ -124,9 +126,13 @@
 //!   their own names, they are the catalog as the older build left it. The copies do not include
 //!   preferences such as filter presets (see `docs/catalog-persistence.md`). What a later snapshot
 //!   keeps is the library as it was at open: a torn tail already cut, and what a session of this
-//!   build appended while it stayed in its old format, which an older build may refuse. They stay unless the
-//!   library on disk is known to be in its old format still: an upgrade at open that did not
-//!   happen leaves none of the copies it wrote (one that was there before stays), and one that was written keeps its copy whatever fails after it.
+//!   build appended while it stayed in its old format, which an older build may refuse.
+//!   If an ordinary upgrade at open fails and the library is still in its old format on disk,
+//!   LightCraft removes only the copies that attempt wrote. Once the upgrade is written, the
+//!   copies stay even if a later step fails.
+//!   During repair, if there is a kept snapshot, the two copy names are recorded in
+//!   `<kept snapshot>.with-<damaged log>.txt` before replacing the active snapshot. Both copies
+//!   stay even if the upgrade fails.
 //!   Nothing removes them afterwards: they are the user's to delete. (Not where the store says
 //!   there is no going back, [`Store::keeps_replaced_formats`].) A library left in its old format
 //!   at open (its files couldn't be kept, or the upgrade couldn't be written) is upgraded by a
@@ -243,14 +249,14 @@ impl SnapshotPolicy {
 
 /// How much an upgrade to this build's format is needed (see [`Journal::upgrade`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Upgrade {
+enum Upgrade<'a> {
     /// The library may go on as it is if it can't be upgraded now.
     May,
     /// The old format does not protect infrared settings already on disk.
     Required,
     /// The library can't be used as it is: its damaged log would be appended to after the damage,
     /// so the snapshot must also have replaced that log.
-    Repair,
+    Repair { damaged_log: &'a str },
 }
 
 /// The files kept for one upgrade (see [`Journal::keep_replaced`]).
@@ -677,6 +683,62 @@ fn write_snapshot_owned(store: &mut dyn Store, seq: u64, mut snapshot: Catalog) 
 /// The highest `seq` a snapshot may hold; beyond it the counter is treated as corrupt, far from overflow.
 const MAX_SEQ: u64 = u64::MAX / 2;
 
+/// How many damaged logs for one change number can stand side by side before a further one is
+/// refused (a copy is never replaced to make room).
+const MAX_DAMAGED_COPIES: u32 = 100;
+
+/// Keep the damaged `log` of a library that replayed up to change `seq` as
+/// `catalog.log.damaged-<seq>`, and return that name. A library restored from an older backup can
+/// reach the same change number again with another damaged log: a file already there is never
+/// replaced, the copy goes to `catalog.log.damaged-<seq>-2` (then `-3`, …, up to
+/// [`MAX_DAMAGED_COPIES`] names, then an error). An identical regular file is reused when
+/// retrying an open whose snapshot failed. Links also take up names, including dangling links.
+///
+/// A name is claimed with [`Store::write_new_with`], which fails when the name is taken, so a copy
+/// that appears between the read and the write (a second open of the same folder) is never
+/// replaced either. The entry is checked again for an identical copy ([`Store::matches_file`]).
+/// A new or reused copy is synced before the original log can be replaced.
+fn keep_damaged_log(store: &mut dyn Store, seq: u64, log: &[u8]) -> std::io::Result<String> {
+    for copy in 1..=MAX_DAMAGED_COPIES {
+        let name = damaged_log_name(seq, copy);
+        if keep_recovery_file(store, &name, log)? {
+            return Ok(name);
+        }
+    }
+    Err(std::io::Error::other(format!(
+        "{MAX_DAMAGED_COPIES} damaged logs of change {seq} are already kept in the library folder ({} to {}), so this one can't be; \
+         nothing was changed. Move those files out of the library folder (keep them if you may want to recover from them) and open the library again",
+        damaged_log_name(seq, 1),
+        damaged_log_name(seq, MAX_DAMAGED_COPIES),
+    )))
+}
+
+/// The name of the `copy`th kept damaged log of change `seq` (from 1).
+fn damaged_log_name(seq: u64, copy: u32) -> String {
+    if copy == 1 { format!("{LOG}.damaged-{seq}") } else { format!("{LOG}.damaged-{seq}-{copy}") }
+}
+
+/// Keep and sync a recovery file. Return false if another file occupies the name.
+fn keep_recovery_file(store: &mut dyn Store, name: &str, bytes: &[u8]) -> std::io::Result<bool> {
+    let matches =
+        |store: &mut dyn Store| store.matches_file(name, bytes).map_err(|e| std::io::Error::new(e.kind(), format!("can't read {name}: {e}")));
+    match matches(store)? {
+        Some(true) => {}
+        Some(false) => return Ok(false),
+        None => match store.write_new_with(name, &mut |w| w.write_all(bytes)) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if matches(store)? != Some(true) {
+                    return Ok(false);
+                }
+            }
+            Err(e) => return Err(e),
+        },
+    }
+    store.sync()?;
+    Ok(true)
+}
+
 /// Just the identification of `catalog.snap` (read before the catalog itself).
 #[derive(serde::Deserialize)]
 struct SnapHeader {
@@ -833,9 +895,10 @@ fn names_film_field(filter: &crate::Filter) -> bool {
 impl Journal {
     /// Open (or create) the catalog in `store`: load the snapshot, replay the log, repair a torn
     /// tail. Fails if the snapshot is unreadable or a newer LightCraft's (then nothing is
-    /// modified), or if the library is in an older format and its damaged log can't be replaced,
-    /// its snapshot can't be kept, or it can't be told whether its upgrade was written (see the
-    /// module docs → *Format versions*).
+    /// modified), if a damaged log can't be kept (every name for its copy is taken, or the copy
+    /// can't be written: the log stays as it is), or if the library is in an older format and its
+    /// damaged log can't be replaced, its snapshot can't be kept, or it can't be told whether its
+    /// upgrade was written (see the module docs → *Format versions*).
     /// When unassigned denoise edits in an old library need their previous global model,
     /// use [`Self::open_with_legacy_denoise`] to supply it.
     pub fn open(store: Box<dyn Store>) -> Result<(Journal, Catalog, LoadReport)> {
@@ -983,18 +1046,17 @@ impl Journal {
             catalog.pin_legacy_denoise(resolve)?;
         }
         if let Some(at) = damaged_at {
-            let name = format!("{LOG}.damaged-{}", j.seq);
-            j.store.write_atomic(&name, &log).map_err(io)?;
+            let name = keep_damaged_log(&mut *j.store, j.seq, &log).map_err(io)?;
             log::warn!("catalog log damaged at byte {at}; kept as {name}; state recovered up to op {}", j.seq);
-            report.damaged = Some(name);
             match older {
                 // (its log goes either way: the snapshot it was is kept like any other upgrade's)
                 Some(from) => {
-                    report.kept = j.upgrade(&catalog, from, snap.as_deref(), &[], Upgrade::Repair)?.unwrap_or_default();
+                    report.kept = j.upgrade(&catalog, from, snap.as_deref(), &[], Upgrade::Repair { damaged_log: &name })?.unwrap_or_default();
                     report.upgraded_from = Some(from);
                 }
                 None => j.snapshot(&catalog)?,
             }
+            report.damaged = Some(name);
         } else {
             if good_end < log.len() {
                 report.torn_bytes = (log.len() - good_end) as u64;
@@ -1045,8 +1107,9 @@ impl Journal {
     ///
     /// The kept files stay unless the library on disk is known to be in its old format still:
     /// also when the snapshot was committed and something after it failed (emptying the log),
-    /// and when what is on disk can't be read to say.
-    fn upgrade(&mut self, catalog: &Catalog, from: u32, snap: Option<&[u8]>, log: &[u8], how: Upgrade) -> Result<Option<Vec<String>>> {
+    /// and when what is on disk can't be read to say. A repair also retains the files named
+    /// by its pairing record if the old format is still on disk.
+    fn upgrade(&mut self, catalog: &Catalog, from: u32, snap: Option<&[u8]>, log: &[u8], how: Upgrade<'_>) -> Result<Option<Vec<String>>> {
         let refused = |what: &str, e: String| CatalogError::Io(format!("the library is in an older format (v{from}) and {what}: {e}"));
         let kept = match self.keep_replaced(from, snap, log) {
             Ok(kept) => kept,
@@ -1057,20 +1120,50 @@ impl Journal {
             }
             Err(e) => return Err(refused("its files can't be kept before it is upgraded", e.to_string())),
         };
+        if let (Upgrade::Repair { damaged_log }, Some(snapshot)) = (how, kept.names.first()) {
+            let name = format!("{snapshot}.with-{damaged_log}.txt");
+            let pair = format!("{snapshot}\n{damaged_log}\n");
+            // Keep both copies even if publication reports a failure: the record may have landed.
+            let failure = |reason: &str| refused("its recovery pairing can't be kept before it is upgraded", format!("{name}: {reason}"));
+            if !keep_recovery_file(&mut *self.store, &name, pair.as_bytes()).map_err(|e| failure(&e.to_string()))? {
+                return Err(failure("the existing pairing record differs"));
+            }
+        }
         if let Err(e) = self.snapshot(catalog) {
+            let recovery_files = |damaged_log: &str| match kept.names.first() {
+                Some(snapshot) => format!("The kept snapshot \"{snapshot}\" and damaged log \"{damaged_log}\" belong together."),
+                None => format!("The damaged log was kept as \"{damaged_log}\"."),
+            };
             match self.on_disk_version() {
                 // Committed all the same (the log could not be emptied): the library is upgraded,
                 // and its way back stays. Its log's records are in the snapshot and are passed
                 // over when it is read. Not so a damaged log, which would be appended to after
                 // its damage: the next open has to deal with it first.
-                Some(Some(VERSION)) if how != Upgrade::Repair => log::warn!("catalog: upgraded to format v{VERSION}, but: {e}"),
-                Some(Some(VERSION)) => return Err(refused("was upgraded, but its damaged log is still in place", e.to_string())),
+                Some(Some(VERSION)) => {
+                    if let Upgrade::Repair { damaged_log } = how {
+                        return Err(CatalogError::Io(format!(
+                            "the library was upgraded from format v{from}, but its damaged log is still in place: {e}. {}",
+                            recovery_files(damaged_log)
+                        )));
+                    }
+                    log::warn!("catalog: upgraded to format v{VERSION}, but: {e}");
+                }
                 // what is on disk can't be read to say: the way back stays
-                None => return Err(refused("it can't be told whether its upgrade was written", e.to_string())),
-                // Nothing lost: the old files are intact and still load. No copy of them from this
-                // attempt stays: there is nothing to go back from.
+                None => {
+                    return Err(if let Upgrade::Repair { damaged_log } = how {
+                        CatalogError::Io(format!(
+                            "LightCraft could not verify whether the upgrade from format v{from} was written: {e}. {}",
+                            recovery_files(damaged_log)
+                        ))
+                    } else {
+                        refused("it can't be told whether its upgrade was written", e.to_string())
+                    });
+                }
+                // The old files are intact. Keep the copies named in a repair's pairing record.
                 Some(_) => {
-                    self.forget_kept(&kept.created);
+                    if !matches!(how, Upgrade::Repair { .. }) {
+                        self.forget_kept(&kept.created);
+                    }
                     if how != Upgrade::May {
                         return Err(refused("can't be upgraded", e.to_string()));
                     }

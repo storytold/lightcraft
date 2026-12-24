@@ -886,6 +886,9 @@ impl Store for KeepsNothing {
     fn write_atomic(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
         self.0.write_atomic(name, data)
     }
+    fn write_new_with(&mut self, name: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>) -> std::io::Result<u64> {
+        self.0.write_new_with(name, fill)
+    }
     fn append(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
         self.0.append(name, data)
     }
@@ -1064,6 +1067,7 @@ fn an_undo_step_that_cannot_be_rolled_back_whole_is_journaled_and_can_be_taken_b
         trash: None,
         sort: None,
         preserve_faces: None,
+        leave_sidecars: false,
     });
     let (undo_len, redo_len) = (s.undo.len(), s.redo.len());
 
@@ -1134,6 +1138,7 @@ fn a_partly_applied_undo_step_keeps_its_retry_inverses() {
         trash: None,
         sort: None,
         preserve_faces: None,
+        leave_sidecars: false,
     });
     assert!(s.execute("edit.undo", &json!({})).is_err());
     let Some(Op::Batch { ops }) = s.redo.last().map(|r| r.op.clone()) else { panic!("the step that takes it back is a batch") };
