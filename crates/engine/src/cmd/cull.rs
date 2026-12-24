@@ -33,28 +33,33 @@ fn group_bursts(rows: &[Row], auto: &[usize], shot: impl Fn(usize) -> PhotoId, m
         matches!((a.1, b.1), (Some(x), Some(y)) if (y.saturating_sub(x)).unsigned_abs() as f64 <= gap)
             && lightcraft_pipeline::cull::similarity(&a.4, &b.4) >= same
     };
-    let here: std::collections::HashSet<PhotoId> = auto.iter().map(|i| rows[*i].0).collect();
-    let photos: Vec<usize> = auto.iter().copied().filter(|i| rows[*i].0 == shot(*i) || !here.contains(&shot(*i))).collect();
+    let photos: Vec<usize> = auto.iter().copied().filter(|i| rows[*i].0 == shot(*i)).collect();
     // each shot in a burst, and another shot of it that leads to the one standing for the burst (which leads to itself)
     let mut leads: std::collections::HashMap<PhotoId, PhotoId> = Default::default();
-    let end = |leads: &std::collections::HashMap<PhotoId, PhotoId>, mut shot: PhotoId| {
-        while let Some(to) = leads.get(&shot).filter(|to| **to != shot) {
-            shot = *to;
+    // (the way there is halved each time, so a long burst takes no longer per shot)
+    let end = |leads: &mut std::collections::HashMap<PhotoId, PhotoId>, mut shot: PhotoId| {
+        while let Some(to) = leads.get(&shot).copied().filter(|to| *to != shot) {
+            let further = leads.get(&to).copied().unwrap_or(to);
+            leads.insert(shot, further);
+            shot = further;
         }
         shot
     };
     for w in photos.windows(2).chain(auto.windows(2)) {
         let (a, b) = (shot(w[0]), shot(w[1]));
         if a != b && alike(&rows[w[0]], &rows[w[1]]) {
-            let (a, b) = (end(&leads, a), end(&leads, b));
+            let (a, b) = (end(&mut leads, a), end(&mut leads, b));
             leads.insert(a, a);
             leads.insert(b, a);
         }
     }
     let mut numbers: std::collections::HashMap<PhotoId, u32> = Default::default();
     let mut group_of: Vec<Option<u32>> = vec![None; rows.len()];
-    for i in auto.iter().filter(|i| leads.contains_key(&shot(**i))) {
-        group_of[*i] = Some(*numbers.entry(end(&leads, shot(*i))).or_insert_with(|| {
+    for i in auto {
+        if !leads.contains_key(&shot(*i)) {
+            continue;
+        }
+        group_of[*i] = Some(*numbers.entry(end(&mut leads, shot(*i))).or_insert_with(|| {
             next += 1;
             next - 1
         }));

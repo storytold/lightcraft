@@ -317,10 +317,13 @@ fn a_virtual_copy_between_look_alikes_does_not_part_them() {
     let made = s.execute("photo.virtualCopy", &json!({"ids": [ids[2].0]})).unwrap();
     let copy = PhotoId(made["ids"][0].as_u64().unwrap());
     s.commit("t", Op::SetCaptured { id: copy, captured: Some("2026-05-01T10:00:01".into()) }).unwrap();
-    let r = s.execute("photo.analyze", &json!({"ids": [ids[0].0, ids[1].0, ids[2].0, copy.0]})).unwrap();
-    assert_eq!(r["groups"], 1, "{r}");
-    assert!(an(&s, ids[0]).group.is_some() && an(&s, ids[0]).group == an(&s, ids[1]).group, "{r}");
-    assert_eq!((an(&s, ids[2]).group, an(&s, copy).group), (None, None), "{r}");
+    // (also when the copy's own photo is not among the photos culled)
+    for culled in [vec![ids[0].0, ids[1].0, ids[2].0, copy.0], vec![ids[0].0, ids[1].0, copy.0]] {
+        let r = s.execute("photo.analyze", &json!({"ids": culled})).unwrap();
+        assert_eq!(r["groups"], 1, "{r}");
+        assert!(an(&s, ids[0]).group.is_some() && an(&s, ids[0]).group == an(&s, ids[1]).group, "{r}");
+        assert_eq!((an(&s, ids[2]).group, an(&s, copy).group), (None, None), "{r}");
+    }
     for dir in [dir, other] {
         let _ = std::fs::remove_dir_all(&dir);
     }
