@@ -295,6 +295,7 @@ impl eframe::App for App {
             self.0.renderer.set_screen_textures(Box::new(t));
         }
         self.0.ui(ui);
+        sync_main_title_bar_logo(&mut self.0, ui.ctx(), || craft::window::native::NativeWindow::of_handle(frame));
     }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         if let Some(window) = &self.2 {
@@ -337,6 +338,34 @@ impl eframe::App for App {
         // renderer that fails to start still relaunches on the next one (`window_gpu`).
         #[cfg(target_os = "macos")]
         std::process::exit(0);
+    }
+}
+
+/// Applies the configured [`TitleBarLogoMode`](lightcraft_ui_egui::state::TitleBarLogoMode) to the
+/// main window through `craft-window`'s cross-platform API whenever the mode or monitor DPI
+/// changes, and refreshes active custom modes (`AstronomicalRed` and `Transparent`) if `eframe`'s
+/// lazy `AppTitleIconSetter` overwrote `ICON_SMALL` after startup.
+fn sync_main_title_bar_logo(
+    app: &mut LightcraftApp,
+    ctx: &egui::Context,
+    native_window: impl FnOnce() -> Option<craft::window::native::NativeWindow>,
+) {
+    let mode = app.ui.settings.title_bar_logo_mode;
+    let scale = ctx.native_pixels_per_point().unwrap_or_else(|| ctx.pixels_per_point());
+    let want = (mode, scale.to_bits());
+    if app.applied_title_bar_logo != Some(want) {
+        if let Some(native) = native_window() {
+            if lightcraft_ui_egui::title_bar_logo::apply_to_native_window(&native, mode) || !cfg!(windows) {
+                app.applied_title_bar_logo = Some(want);
+            }
+        } else if !cfg!(windows) {
+            // Platforms without a NativeWindow handle treat title-bar icon configuration as a clean no-op.
+            app.applied_title_bar_logo = Some(want);
+        }
+    } else if mode != lightcraft_ui_egui::state::TitleBarLogoMode::FullColor
+        && let Some(native) = native_window()
+    {
+        let _ = lightcraft_ui_egui::title_bar_logo::refresh_native_window(&native);
     }
 }
 
@@ -809,6 +838,7 @@ fn main() -> eframe::Result {
                 app.alt_asks_for_library = matches!(launch, Launch::Open { alt_asks: true, .. });
                 lightcraft_ui_egui::i18n::set_language(app.ui.language);
                 app.integrated_titlebar = cfg!(target_os = "macos");
+                sync_main_title_bar_logo(&mut app, &cc.egui_ctx, || craft::window::native::NativeWindow::of_handle(cc));
                 app.notices.extend(prefs_warning.map(|text| Notice::new(notices::SETTINGS_FILE_PROBLEM, text)));
                 app.notices.extend(launch_notices);
                 app.notices.extend(window_notice.map(|text| Notice::new(notices::GRAPHICS_PROBLEM, text)));

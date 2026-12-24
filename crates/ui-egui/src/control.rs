@@ -468,6 +468,18 @@ fn dialog_stays_open<T>(app: &LightcraftApp, d: &crate::state::Dialog, r: &Resul
         || (r.is_err() && crate::lightroom_destination::keeps_open_on_error(app, d))
 }
 
+/// Legacy logo keys in `ui.set` (`showAppLogo` / `title_bar_logo_mode`) override the serialized
+/// current `titleBarLogoMode` unless the patch also sets canonical `titleBarLogoMode`.
+fn strip_stale_logo_mode_for_legacy_patch(merged: &mut Value, patch: &Value) {
+    if let Some(patch_settings) = patch.get("settings").and_then(Value::as_object)
+        && !patch_settings.contains_key("titleBarLogoMode")
+        && (patch_settings.contains_key("title_bar_logo_mode") || patch_settings.contains_key("showAppLogo"))
+        && let Some(merged_settings) = merged.get_mut("settings").and_then(Value::as_object_mut)
+    {
+        merged_settings.remove("titleBarLogoMode");
+    }
+}
+
 /// Why `ui.set` refuses the UI state `u` it was asked for, if it does.
 fn ui_set_refusal(app: &LightcraftApp, u: &crate::UiState, asked_for: &Value) -> Option<String> {
     if !u.lab_channels.contains(&true) {
@@ -673,6 +685,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
             {
                 fields.remove("followSystemLanguage");
             }
+            strip_stale_logo_mode_for_legacy_patch(&mut v, p);
             match serde_json::from_value::<crate::UiState>(v) {
                 Ok(mut u) => {
                     u.resolve_language();

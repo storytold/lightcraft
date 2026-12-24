@@ -247,6 +247,12 @@ pub struct AppSettings {
     /// (`view.reduceMotion`; see [`crate::motion`]). `None`: follow the system's Reduce Motion until
     /// the user chooses.
     pub reduce_motion: Option<bool>,
+    /// Settings ▸ Interface ▸ Logo (`view.appLogo`): controls the application icon in window title
+    /// bars while keeping taskbar, dock, and application-switcher icons in full color.
+    /// Accepts legacy boolean `showAppLogo` (`true` → `FullColor`, `false` → `Transparent`) and
+    /// legacy `"hidden"` on load; unknown values read as `FullColor` without losing other settings.
+    #[serde(alias = "showAppLogo", alias = "title_bar_logo_mode", deserialize_with = "lenient")]
+    pub title_bar_logo_mode: TitleBarLogoMode,
     /// The answer to the first-launch offer of the lens database (Download / Not Now; Settings ▸ General ▸ Lens
     /// profiles changes it). A value this version doesn't read asks again.
     #[serde(deserialize_with = "lenient")]
@@ -255,6 +261,90 @@ pub struct AppSettings {
     /// Lightroom's scale, logarithmic, or even in mireds. Only where the thumb sits; the stored Kelvin is the same.
     #[serde(deserialize_with = "lenient")]
     pub temp_scale: lightcraft_develop::KelvinScale,
+}
+
+/// Appearance of the application logo in window title bars (Settings ▸ Interface ▸ Logo; `view.appLogo`).
+///
+/// Serializes as `"full_color"`, `"astronomical_red"`, or `"transparent"`. Deserializes legacy
+/// `"hidden"` strings and boolean entries (`true` → [`Self::FullColor`], `false` →
+/// [`Self::Transparent`]) so older settings files migrate transparently and persist the current
+/// enum form on subsequent saves.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TitleBarLogoMode {
+    /// Standard full-color LightCraft application icon (default).
+    #[default]
+    FullColor,
+    /// White lynx emblem on a `#990000` astronomical red background for dark adaptation.
+    AstronomicalRed,
+    /// Original-color lynx emblem on a transparent background.
+    Transparent,
+}
+
+impl TitleBarLogoMode {
+    /// All modes in Settings UI display order.
+    pub const ALL: [TitleBarLogoMode; 3] = [TitleBarLogoMode::FullColor, TitleBarLogoMode::AstronomicalRed, TitleBarLogoMode::Transparent];
+
+    /// Stable serialized identifier (`"full_color"`, `"astronomical_red"`, `"transparent"`).
+    pub const fn id(self) -> &'static str {
+        match self {
+            TitleBarLogoMode::FullColor => "full_color",
+            TitleBarLogoMode::AstronomicalRed => "astronomical_red",
+            TitleBarLogoMode::Transparent => "transparent",
+        }
+    }
+
+    /// English display label (i18n message key).
+    pub const fn label(self) -> &'static str {
+        match self {
+            TitleBarLogoMode::FullColor => "Full color",
+            TitleBarLogoMode::AstronomicalRed => "Astronomical red",
+            TitleBarLogoMode::Transparent => "Transparent",
+        }
+    }
+
+    /// Parses a serialized mode string (accepting legacy `"hidden"` as [`Self::Transparent`]).
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "full_color" => Some(TitleBarLogoMode::FullColor),
+            "astronomical_red" => Some(TitleBarLogoMode::AstronomicalRed),
+            "transparent" | "hidden" => Some(TitleBarLogoMode::Transparent),
+            _ => None,
+        }
+    }
+
+    /// Cycles to the next mode: Full color → Astronomical red → Transparent → Full color.
+    pub const fn next(self) -> Self {
+        match self {
+            TitleBarLogoMode::FullColor => TitleBarLogoMode::AstronomicalRed,
+            TitleBarLogoMode::AstronomicalRed => TitleBarLogoMode::Transparent,
+            TitleBarLogoMode::Transparent => TitleBarLogoMode::FullColor,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for TitleBarLogoMode {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ModeVisitor;
+
+        impl serde::de::Visitor<'_> for ModeVisitor {
+            type Value = TitleBarLogoMode;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("one of \"full_color\", \"astronomical_red\", \"transparent\", or a legacy boolean")
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(if v { TitleBarLogoMode::FullColor } else { TitleBarLogoMode::Transparent })
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                TitleBarLogoMode::parse(v).ok_or_else(|| E::unknown_variant(v, &["full_color", "astronomical_red", "transparent"]))
+            }
+        }
+
+        deserializer.deserialize_any(ModeVisitor)
+    }
 }
 
 /// Where File ▸ Import Lightroom Catalog… puts a catalog (Settings ▸ General ▸ Library). Saved as
@@ -328,6 +418,7 @@ impl Default for AppSettings {
             frame_method: "auto".to_string(),
             lightroom_import: LightroomImport::Ask,
             reduce_motion: None,
+            title_bar_logo_mode: TitleBarLogoMode::FullColor,
             lens_database: Default::default(),
             temp_scale: Default::default(),
         }
@@ -515,6 +606,22 @@ pub enum KeywordChips {
     /// Keywords inside the same keyword share a line naming it, and their chips say only what is
     /// below it; long lists and the suggestions are shortened.
     Grouped,
+}
+
+/// Deserializes [`AppSettings`] while resolving duplicate legacy logo keys (`showAppLogo` or
+/// `title_bar_logo_mode` alongside `titleBarLogoMode`) so a mixed-version `ui.json` prefers the
+/// canonical key instead of rejecting the entire preferences file.
+pub(super) fn deserialize_app_settings<'de, D: serde::Deserializer<'de>>(d: D) -> Result<AppSettings, D::Error> {
+    let mut value = serde_json::Value::deserialize(d)?;
+    if let Some(obj) = value.as_object_mut() {
+        if obj.contains_key("titleBarLogoMode") {
+            obj.remove("showAppLogo");
+            obj.remove("title_bar_logo_mode");
+        } else if obj.contains_key("title_bar_logo_mode") {
+            obj.remove("showAppLogo");
+        }
+    }
+    serde_json::from_value(value).map_err(serde::de::Error::custom)
 }
 
 /// A setting read leniently: a value that isn't one of its own (a hand-edited file, a newer

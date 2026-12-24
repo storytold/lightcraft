@@ -62,6 +62,7 @@ pub mod tasks;
 pub mod theme;
 mod thumb;
 mod title_bar;
+pub mod title_bar_logo;
 pub mod widgets;
 pub mod window_place;
 
@@ -171,6 +172,10 @@ pub struct LightcraftApp {
     pub perf: Perf,
     /// macOS: the host draws the traffic lights over our top bar.
     pub integrated_titlebar: bool,
+    /// The `(mode, dpi_scale_bits)` last applied to the main native window's title-bar icon.
+    pub applied_title_bar_logo: Option<(crate::state::TitleBarLogoMode, u32)>,
+    /// The `(mode, dpi_scale_bits)` last applied to the second native window's title-bar icon.
+    pub applied_second_title_bar_logo: Option<(crate::state::TitleBarLogoMode, u32)>,
     /// The `movable` flag last given to the window (macOS, `crate::title_bar::sync_movable`).
     pub window_movable: Option<bool>,
     /// The host installed a native menu bar (no in-window menus then).

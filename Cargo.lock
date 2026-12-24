@@ -6206,6 +6206,7 @@ version = "0.24.0"
 dependencies = [
  "craft",
  "craft-fonts-build",
+ "craft-image-codecs",
  "craft-update",
  "egui",
  "egui_extras",

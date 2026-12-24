@@ -115,6 +115,7 @@ pub(super) fn interface_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Toke
             app.ui.settings.reduce_motion = None;
         }
     });
+    super::logo::logo_section(app, ui, t);
     heading(ui, t, "Filmstrip");
     check(ui, "settings.filmNames", &mut app.ui.settings.film_names, "Show file names");
     hint(ui, t, "When off, a photo's name and format show while it is under the pointer or has the keyboard focus.");
