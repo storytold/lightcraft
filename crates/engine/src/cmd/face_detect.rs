@@ -57,6 +57,9 @@ impl NoDetector {
 
 /// The YuNet loaded last, and from where.
 static LOADED: Mutex<Option<(PathBuf, Arc<Detector>)>> = Mutex::new(None);
+/// The same detector as [`LOADED`], behind a lock that is only ever held to copy the pointer: [`gpu_json`] reads it
+/// every frame and must neither wait for a detector being loaded nor lose that detector's reason for the GPU meanwhile.
+static CURRENT: Mutex<Option<Arc<Detector>>> = Mutex::new(None);
 
 /// The installed YuNet, loaded once and kept (a new one is loaded when the model folder changes).
 /// (also used by the background scan, which aligns faces by the detector's landmarks and finds faces in photos that have none)
@@ -91,6 +94,7 @@ pub(crate) fn detector(s: &Session) -> std::result::Result<Arc<Detector>, NoDete
         offer_gpu(s, "detection", move |gpu| net.accelerate(gpu, true));
     }
     *loaded = Some((path, d.clone()));
+    *CURRENT.lock().unwrap_or_else(PoisonError::into_inner) = Some(d.clone());
     Ok(d)
 }
 
@@ -223,8 +227,9 @@ pub(crate) fn gpu_json(s: &Session) -> Value {
     #[cfg(target_arch = "wasm32")]
     let broken: Option<String> = None;
     // A model can also give the GPU up on its own, with the device still fine for the other one (issue #6601).
-    // (a detector being loaded holds the lock: Settings draws this every frame and must not wait for it)
-    let detection = LOADED.try_lock().ok().and_then(|l| l.as_ref().and_then(|(_, d)| d.net().dropped()));
+    // (not read through `LOADED`: a detector being loaded holds that, and Settings draws this every frame)
+    let current = CURRENT.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let detection = current.and_then(|d| d.net().dropped());
     // the state outlives the model: an unloaded recogniser runs nowhere
     #[cfg(not(target_arch = "wasm32"))]
     let recognition = s.faces.embedder.as_ref().and_then(|(_, e)| gpu_state("recognition", broken.as_deref().or(e.net().dropped().as_deref())));
