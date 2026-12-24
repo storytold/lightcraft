@@ -321,7 +321,7 @@
   "Painting “{k}”: click photos to add or remove it · Esc stops": "Priskiriamas raktažodis „{k}“: spustelėkite nuotraukas, kad jį pridėtumėte arba pašalintumėte · Esc baigia",
   "Panel layout could not be restored: {error}": "Nepavyko atkurti skydelių išdėstymo: {error}",
   "Panel move was not applied: {error}": "Skydelio perkėlimas neįvykdytas: {error}",
-  "Paste into {n} photo{} — only settings that were copied are pasted": "Įklijuoti į nuotraukas ({n}) – įklijuojami tik nukopijuoti nustatymai",
+  "Paste into {n} photo{} — only settings that were copied are pasted": "Įklijuoti į nuotraukas ({n}){0:.0} – įklijuojami tik nukopijuoti nustatymai",
   "Photo: {name}": "Nuotrauka: {name}",
   "Preset: {name}": "Išankstinė nuostata: {name}",
   "Preview only — {}": "Tik peržiūra – {}",
