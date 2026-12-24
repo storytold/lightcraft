@@ -947,7 +947,13 @@ fn a_gate_that_closes_during_a_prune_or_a_clear_stops_it() {
         let (looks, reopened) = (AtomicUsize::new(0), Arc::new(AtomicBool::new(false)));
         let again = reopened.clone();
         d.set_gate(Arc::new(move || looks.fetch_add(1, Ordering::SeqCst) < 1 || again.load(Ordering::SeqCst)));
-        let pass = |d: &DiskCache| if what == "prune" { d.prune() } else { d.clear() };
+        let pass = |d: &DiskCache| {
+            if what == "prune" {
+                d.prune()
+            } else {
+                let _ = d.clear();
+            }
+        };
 
         pass(&d);
         let left = files.iter().filter(|p| p.exists()).count();
@@ -1784,5 +1790,67 @@ fn a_clear_does_not_wait_for_writer_work() {
     let done = is_cleared.recv_timeout(Duration::from_secs(10));
     go.send(()).unwrap();
     assert!(done.is_ok(), "the clear was done while the work went on");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Hold the file at `p` so that it can't be deleted until what this returns is dropped.
+#[cfg(windows)]
+fn hold_open(p: &std::path::Path) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    // (shared for reading only)
+    std::fs::OpenOptions::new().read(true).share_mode(1).open(p).unwrap()
+}
+
+/// Issue #4689 (review of #4919): a clear that deletes the files itself says when it could not: `None` with the gate
+/// closed, the count of the files left otherwise, whose size is then counted again rather than taken for 0.
+#[test]
+fn a_clear_that_leaves_files_says_so_and_counts_them_again() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = temp_dir("clear-says");
+    let cache = PreviewCache::with_disk(1 << 20, &dir, 1 << 30);
+    let d = cache.disk().unwrap();
+    let open = Arc::new(AtomicBool::new(true));
+    let flag = open.clone();
+    d.set_gate(Arc::new(move || flag.load(Ordering::SeqCst)));
+    let (a, b) = (hash_bytes(b"a"), hash_bytes(b"b"));
+    assert!(d.put(a, &gradient(16, 16, 1)) && d.put(b, &gradient(16, 16, 2)));
+    let size = d.size();
+
+    open.store(false, Ordering::SeqCst);
+    assert_eq!(cache.clear(), None, "the gate is closed");
+    assert!(d.get(a).is_some() && d.size() == size, "nothing went");
+    open.store(true, Ordering::SeqCst);
+
+    #[cfg(windows)]
+    {
+        let held = hold_open(&cache_file(&dir, a));
+        let s = cache.clear().unwrap();
+        assert_eq!((s.files, s.unread, s.failed), (1, 0, 1), "{s:?}");
+        assert_eq!(d.known_size(), None, "not taken for empty");
+        assert!(d.get(a).is_some() && d.size() > 0, "the file left is counted, and still there");
+        drop(held);
+    }
+    assert!(cache.clear().unwrap().complete());
+    assert!(d.get(a).is_none() && d.get(b).is_none() && d.known_size() == Some(0));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #4689 (review of #4919): a clear that can't delete everything while an earlier one is still being deleted
+/// leaves that one in force: the pictures it took don't come back, here or at the next open.
+#[cfg(windows)]
+#[test]
+fn a_clear_that_leaves_files_keeps_the_one_before_in_force() {
+    let dir = temp_dir("clear-keeps-mark");
+    let d = DiskCache::new(&dir, 1 << 30);
+    let key = hash_bytes(b"a picture");
+    assert!(d.put(key, &gradient(16, 16, 1)));
+    assert!(d.begin_clear() && d.get(key).is_none());
+    let held = hold_open(&cache_file(&dir, key));
+    assert_eq!(d.clear().unwrap().failed, 1);
+    assert!(d.clearing() && d.get(key).is_none(), "the picture of before the clear came back");
+    assert!(DiskCache::new(&dir, 1 << 30).get(key).is_none(), "nor at the next open");
+    drop(held);
+    assert!(d.clear().unwrap().complete());
+    assert!(!d.clearing() && !dir.join(".lightcraft-clearing").exists(), "over once every file is gone");
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -743,6 +743,20 @@ fn immediate_library_commands_and_auto_sync_show_completion() {
     assert!(h.app.ui.toast.is_none());
 }
 
+/// Issue #4689 (review of #4919): a clear of the preview cache that could not change its folder says so, not "✓".
+#[test]
+fn a_clear_that_left_the_previews_does_not_show_completion() {
+    let mut h = demo();
+    let dir = std::env::temp_dir().join(format!("lc-clear-toast-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    h.app.session.media.attach_disk_cache(&dir, 1 << 20, Some(std::sync::Arc::new(|| false)));
+    let r = h.app.run("library.clearPreviews", json!({})).unwrap();
+    assert_eq!(r["cleared"], false, "{r}");
+    let shown = h.app.ui.toast.as_ref().map(|t| t.0.as_str());
+    assert_eq!(shown, Some("The preview cache was not cleared: its folder can't be changed now."));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Given a preview build running and another waiting in line behind it, then the stack shows the running build only,
 /// and the waiting one starts by itself, in a frame, when the build ahead of it ends.
 #[test]

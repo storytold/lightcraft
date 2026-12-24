@@ -420,19 +420,19 @@ impl PreviewCache {
         Some(tx)
     }
 
-    /// Drop everything (memory and disk). Does nothing once [`Self::retire`]d.
-    pub fn clear(&self) {
+    /// Drop everything (memory and disk). Does nothing once [`Self::retire`]d. Returns what became of the disk files
+    /// ([`DiskCache::clear`]): `None` when they could not be deleted now (or this is retired), and files are left
+    /// unless it is [`Swept::complete`]. Without a cache on disk there are none to leave.
+    pub fn clear(&self) -> Option<Swept> {
         let mut generation = self.generation.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         // a retired cache no longer owns its directory (its replacement may)
-        let Some(g) = generation.as_mut() else { return };
+        let g = generation.as_mut()?;
         // (never reaches u64::MAX, which stands for "retired")
         *g = g.wrapping_add(1) % u64::MAX;
         self.mem.lock().unwrap_or_else(|e| e.into_inner()).clear();
         // (the jobs made before can't write any more: nothing to refuse)
         self.left.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        if let Some(d) = &self.disk {
-            d.clear();
-        }
+        self.disk.as_ref().map_or(Some(Swept::default()), DiskCache::clear)
     }
 
     /// [`Self::clear`] without the wait: memory is dropped and the disk files count as gone at once

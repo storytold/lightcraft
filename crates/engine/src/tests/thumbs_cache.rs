@@ -251,3 +251,59 @@ fn a_clear_that_could_not_delete_everything_says_so() {
     drop(s);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Issue #4689 (review of #4919): a clear whose cache folder can't be changed (the gate is closed: the library's path
+/// leads to another folder now) says it did not clear, with and without `wait`; the pictures are still there.
+#[test]
+fn a_clear_the_gate_keeps_out_says_it_did_not_clear() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (mut s, root, ids) = library("clear-gate", 1);
+    let thumbs = s.library.as_ref().unwrap().thumbs_dir();
+    let open = Arc::new(AtomicBool::new(true));
+    let flag = open.clone();
+    s.media.attach_disk_cache(&thumbs, 1 << 30, Some(Arc::new(move || flag.load(Ordering::SeqCst))));
+    build(&mut s, &ids);
+    let before = pictures(&thumbs);
+    assert!(!before.is_empty());
+    for wait in [false, true] {
+        open.store(false, Ordering::SeqCst);
+        let r = s.execute("library.clearPreviews", &json!({"wait": wait})).unwrap();
+        assert_eq!((r["cleared"].as_bool(), r["deleting"].as_bool()), (Some(false), Some(false)), "wait {wait}: {r}");
+        assert!(r.get("left").is_some_and(|l| l.is_null()), "wait {wait}: {r}");
+        assert_eq!(pictures(&thumbs), before, "wait {wait}");
+        open.store(true, Ordering::SeqCst);
+        assert_eq!(build(&mut s, &ids)["skipped"], 1, "wait {wait}: they are still read");
+    }
+    let r = s.execute("library.clearPreviews", &json!({"wait": true})).unwrap();
+    assert!(r["cleared"] == true && r.get("left").is_none() && pictures(&thumbs).is_empty(), "with the gate open: {r}");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Issue #4689 (review of #4919): a clear that deletes the files itself (`wait`, or no mark could be made) and can't
+/// delete one says so in its result and in `library.previewCacheInfo`, which Settings shows; a whole clear forgets it.
+#[cfg(windows)]
+#[test]
+fn a_clear_that_leaves_a_file_itself_says_so() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (mut s, root, ids) = library("clear-now-left", 1);
+    let thumbs = s.library.as_ref().unwrap().thumbs_dir();
+    std::fs::create_dir_all(thumbs.join(".lightcraft-clearing")).unwrap();
+    for wait in [false, true] {
+        build(&mut s, &ids);
+        let first = pictures(&thumbs)[0].clone();
+        // (shared with nobody: it can't be deleted while this is open)
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&first).unwrap();
+        let r = s.execute("library.clearPreviews", &json!({"wait": wait})).unwrap();
+        assert_eq!((r["cleared"].as_bool(), r["left"]["failed"].as_u64()), (Some(false), Some(1)), "wait {wait}: {r}");
+        drop(held);
+        let info = s.execute("library.previewCacheInfo", &json!({"wait": true})).unwrap();
+        assert_eq!((info["left"]["job"].as_str(), info["files"].as_u64()), (Some("clearNow"), Some(1)), "wait {wait}: {info}");
+        let r = s.execute("library.clearPreviews", &json!({"wait": wait})).unwrap();
+        assert_eq!(r["cleared"], true, "wait {wait}: {r}");
+        assert!(s.execute("library.previewCacheInfo", &json!({})).unwrap()["left"].is_null(), "wait {wait}: forgotten");
+    }
+    drop(s);
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -1613,7 +1613,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Discard Preview Cache",
             ["File"],
             None,
-            "{wait?: bool, rebuild?: bool} — every cached thumbnail and preview goes at once (memory and disk). The files are deleted in the background with a row in the activity stack (kind `cache`), while new ones are written as usual; `wait`: deleted before this returns. `rebuild`: Build Previews starts again in the background for the photos in view (a build running now is stopped: it could keep nothing) → {cleared, deleting: files are left to delete in the background, rebuild?: as library.buildPreviews}",
+            "{wait?: bool, rebuild?: bool} — every cached thumbnail and preview goes at once (memory and disk). The files are deleted in the background with a row in the activity stack (kind `cache`), while new ones are written as usual; `wait`: deleted before this returns. `rebuild`: Build Previews starts again in the background for the photos in view (a build running now is stopped: it could keep nothing) → {cleared, deleting: files are left to delete in the background, left?, rebuild?: as library.buildPreviews}. `cleared: false`: files are left on disk and can still be shown, with `left` {unread, failed}: the folders or files that could not be read or deleted (null: the cache folder can't be changed now)",
             always,
             |s, p| s.clear_previews(bool_or(p, "wait", false), bool_or(p, "rebuild", false))
         ),

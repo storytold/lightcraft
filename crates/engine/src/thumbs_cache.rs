@@ -50,7 +50,8 @@ pub(crate) struct CacheState {
     /// Remove unused or a clear's deleting runs (by its activity kind's label), with the flag that stops it.
     job: Option<(&'static str, Arc<AtomicBool>)>,
     /// The last such job that ended left part of the cache: which, and the folders or files it could not read and
-    /// could not remove. Shown in Settings until the next job starts.
+    /// could not remove. Shown in Settings until the next job starts. `"clearNow"`: a clear that deleted the files
+    /// itself, whose files left can still be read (a `"clear"`'s count as gone until they can be deleted).
     left: Option<(&'static str, usize, usize)>,
 }
 
@@ -224,19 +225,25 @@ impl Session {
     /// thread of its own with a row in the activity stack (with `wait`, here, as before), while new ones are written
     /// as usual ([`lightcraft_preview::PreviewCache::begin_clear`]). `rebuild`: a preview build starts again in the
     /// background for the photos in view (a build running now could keep nothing it renders, and is stopped); one that
-    /// can't start is reported in `rebuild.error`, the clear having happened all the same.
+    /// can't start is reported in `rebuild.error`, the clear having happened all the same. When files are left that can
+    /// still be read, `cleared` is `false` and `left` says how many could not be read or deleted (`null`: the folder
+    /// can't be changed now, so it was left as it is or the deleting stopped on the way).
     pub(crate) fn clear_previews(&mut self, wait: bool, rebuild: bool) -> Result<Value> {
-        let deleting = if wait || cfg!(target_arch = "wasm32") {
-            self.media.rendered.clear();
-            false
-        } else {
-            let deleting = self.media.rendered.begin_clear();
-            // (no mark could be made, say on a full disk: the files are deleted here, as before #4689, not kept)
-            if !deleting && self.media.rendered.disk().is_some() {
-                self.media.rendered.clear();
+        let deleting = !wait && !cfg!(target_arch = "wasm32") && self.media.rendered.begin_clear();
+        // (no mark could be made, say on a full disk: the files are deleted here, as before #4689, not kept)
+        let swept = if deleting { Some(Default::default()) } else { self.media.rendered.clear() };
+        let cleared = swept.is_some_and(|s| s.complete());
+        if !deleting {
+            lock(&self.cache_state).left = swept.filter(|s| !s.complete()).map(|s| ("clearNow", s.unread, s.failed));
+        }
+        if !cleared {
+            match swept {
+                None => log::warn!("thumbnail cache: not cleared, its folder can't be changed now"),
+                Some(s) => {
+                    log::warn!("thumbnail cache: of the clear, {} folders or files could not be read and {} could not be deleted", s.unread, s.failed)
+                }
             }
-            deleting
-        };
+        }
         self.media.clear_sources();
         recount(&self.cache_state);
         // (a removal under way has nothing left to look at; a clear's deleting under way goes on to this clear's files)
@@ -245,7 +252,10 @@ impl Session {
         }
         #[cfg(not(target_arch = "wasm32"))]
         let deleting = deleting && self.finish_clear_in_background("Clearing the preview cache");
-        let mut out = json!({"cleared": true, "deleting": deleting});
+        let mut out = json!({"cleared": cleared, "deleting": deleting});
+        if !cleared {
+            out["left"] = swept.map_or(Value::Null, |s| json!({"unread": s.unread, "failed": s.failed}));
+        }
         if rebuild {
             if let Some(b) = self.preview_build.as_ref().filter(|b| b.running()) {
                 b.cancel.store(true, Ordering::Relaxed);

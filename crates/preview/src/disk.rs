@@ -613,33 +613,71 @@ impl DiskCache {
 
     /// [`Self::scan`], given up (`None`) when `stop` says so, which is asked for each shard.
     fn scan_until(&self, stop: &dyn Fn() -> bool) -> Option<Vec<(PathBuf, u64, std::time::SystemTime)>> {
+        self.scan_noting(stop, &mut 0)
+    }
+
+    /// [`Self::scan_until`], adding the folders and entries that could not be read to `unread` (one that is gone by
+    /// the time it is looked at is not one).
+    fn scan_noting(&self, stop: &dyn Fn() -> bool, unread: &mut usize) -> Option<Vec<(PathBuf, u64, std::time::SystemTime)>> {
         let mut out = Vec::new();
-        let Ok(rd) = std::fs::read_dir(&self.dir) else { return Some(out) };
-        for sub in rd.flatten() {
+        let mut note = |e: std::io::Error| *unread += usize::from(e.kind() != std::io::ErrorKind::NotFound);
+        let rd = match std::fs::read_dir(&self.dir) {
+            Ok(rd) => rd,
+            Err(e) => {
+                note(e);
+                return Some(out);
+            }
+        };
+        for sub in rd {
             if stop() {
                 return None;
             }
+            let sub = match sub {
+                Ok(sub) => sub,
+                Err(e) => {
+                    note(e);
+                    continue;
+                }
+            };
             let sub_name = sub.file_name();
             let Some(sub_name) = sub_name.to_str() else { continue };
             if !is_shard_name(sub_name) {
                 continue;
             }
             // a shard that is a symlink (or junction) leads outside the cache: never walk it
-            if !is_real_dir(&sub.path()) {
-                continue;
+            match std::fs::symlink_metadata(sub.path()) {
+                Ok(m) if m.is_dir() => {}
+                Ok(_) => continue,
+                Err(e) => {
+                    note(e);
+                    continue;
+                }
             }
-            let Ok(files) = std::fs::read_dir(sub.path()) else { continue };
-            for f in files.flatten() {
+            let files = match std::fs::read_dir(sub.path()) {
+                Ok(files) => files,
+                Err(e) => {
+                    note(e);
+                    continue;
+                }
+            };
+            for f in files {
+                let f = match f {
+                    Ok(f) => f,
+                    Err(e) => {
+                        note(e);
+                        continue;
+                    }
+                };
                 let name = f.file_name();
                 let Some(name) = name.to_str() else { continue };
                 if !is_cache_file(sub_name, name) {
                     continue;
                 }
                 // `DirEntry::metadata` does not follow symlinks: a link is never a cache file
-                if let Ok(m) = f.metadata()
-                    && m.is_file()
-                {
-                    out.push((f.path(), m.len(), m.modified().unwrap_or(std::time::UNIX_EPOCH)));
+                match f.metadata() {
+                    Ok(m) if m.is_file() => out.push((f.path(), m.len(), m.modified().unwrap_or(std::time::UNIX_EPOCH))),
+                    Ok(_) => {}
+                    Err(e) => note(e),
                 }
             }
         }
@@ -1079,27 +1117,58 @@ impl DiskCache {
         *self.total.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub fn clear(&self) {
+    /// Delete every file of the cache before this returns. `None`: the gate is closed, or closed on the way; what was
+    /// deleted until then stays deleted. `Some` with [`Swept::unread`] or [`Swept::failed`]: a folder or entry could
+    /// not be read, a file (or an earlier clear's mark) could not be deleted. Unless it is [`Swept::complete`], files
+    /// are left and can still be read, the size is counted again at the next look, and an earlier clear still deleting
+    /// in the background stays in force: what it took is not there again.
+    pub fn clear(&self) -> Option<Swept> {
         if !self.writable() {
-            return;
+            return None;
         }
-        for (done, (p, _, _)) in self.scan().into_iter().enumerate() {
+        let mut swept = Swept::default();
+        self.test_point("scan");
+        let files = self.scan_noting(&|| false, &mut swept.unread).unwrap_or_default();
+        let mut closed = false;
+        for (done, (p, bytes, _)) in files.into_iter().enumerate() {
             if !self.may_go_on(done) {
-                // (the files left are counted again by the next look)
-                *self.total.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                return;
+                closed = true;
+                break;
             }
-            let _ = std::fs::remove_file(p);
+            // (under the lock an earlier clear's deleting removes a file under: one it removes now is not a failure)
+            let _total = self.total.lock().unwrap_or_else(|e| e.into_inner());
+            match std::fs::remove_file(p) {
+                Ok(()) => {
+                    swept.files += 1;
+                    swept.bytes = swept.bytes.saturating_add(bytes);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => swept.failed += 1,
+            }
         }
-        *self.total.lock().unwrap_or_else(|e| e.into_inner()) = Some(0);
-        // (a clear still deleting in the background has nothing left to delete)
+        let mut total = self.total.lock().unwrap_or_else(|e| e.into_inner());
         let mut cleared = self.cleared_before.lock().unwrap_or_else(|e| e.into_inner());
-        if cleared.is_some() && std::fs::symlink_metadata(self.dir.join(CLEARING)).is_ok_and(|m| m.is_file()) {
-            let _ = std::fs::remove_file(self.dir.join(CLEARING));
+        // (a clear still deleting in the background has nothing left to delete, unless something is left here: its mark
+        // then stays, or the files it took would count as there again)
+        if cleared.is_some() && !closed && swept.complete() {
+            let mark = self.dir.join(CLEARING);
+            let gone = match std::fs::symlink_metadata(&mark) {
+                Ok(m) if m.is_file() => std::fs::remove_file(&mark),
+                // (something else under the name is no mark)
+                Ok(_) => Ok(()),
+                Err(e) => Err(e),
+            };
+            match gone {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => swept.failed += 1,
+                _ => *cleared = None,
+            }
         }
-        *cleared = None;
+        let done = !closed && swept.complete();
+        // (the files left are counted again by the next look)
+        *total = done.then_some(0);
         // (a read that opened a file before is not given it)
         self.clears.fetch_add(1, Ordering::SeqCst);
+        (!closed).then_some(swept)
     }
 }
 
@@ -1121,7 +1190,7 @@ pub struct Counted {
     pub bytes: u64,
 }
 
-/// What a [`DiskCache::sweep`] removed.
+/// What a [`DiskCache::sweep`] or a clear removed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Swept {
     pub files: usize,
@@ -1132,6 +1201,13 @@ pub struct Swept {
     /// Files that could not be removed (a file that was gone already is not one), and for a clear its mark: the pass
     /// is not complete. What was removed stays removed.
     pub failed: usize,
+}
+
+impl Swept {
+    /// Whether the pass did all of the cache: nothing it could not read or remove.
+    pub fn complete(&self) -> bool {
+        self.unread == 0 && self.failed == 0
+    }
 }
 
 /// Whether `p` is a directory itself, not a symlink or Windows reparse point to one.

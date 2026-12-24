@@ -22,7 +22,7 @@
 - **Clear and Rebuild** no longer freezes the app while it deletes: every preview goes at once, the files are deleted
   in the background ("Clearing the preview cache" in the activity stack), and the previews of the photos in view
   are made again meanwhile. Previews made while the old files are deleted are kept, and a clear cut short by
-  quitting is finished the next time the library opens.
+  quitting is finished the next time the library opens. When files can't be deleted, the app says so.
 
 ### Select by a single star rating
 - Edit ▸ Select by now lists each rating on its own (★ only through ★★★★★ only) below the “and higher” rows,

@@ -136,13 +136,15 @@ fn preview_cache_use(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     let left = &info["left"];
     let count = left["unread"].as_u64().unwrap_or(0) + left["failed"].as_u64().unwrap_or(0);
     if count > 0 {
-        let text = if left["job"].as_str() == Some("clear") {
-            crate::i18n::tr_format!(
+        let text = match left["job"].as_str() {
+            Some("clear") => crate::i18n::tr_format!(
                 "The last clear could not delete {count} folders or files; it goes on when the library next opens.",
                 count = count
-            )
-        } else {
-            crate::i18n::tr_format!("The last removal could not read or remove {count} folders or files; they stay for now.", count = count)
+            ),
+            Some("clearNow") => {
+                crate::i18n::tr_format!("The last clear could not read or delete {count} folders or files; they stay for now.", count = count)
+            }
+            _ => crate::i18n::tr_format!("The last removal could not read or remove {count} folders or files; they stay for now.", count = count),
         };
         row(ui, t, "", |ui| {
             let r = ui.label(RichText::new(text).color(t.text));
@@ -166,7 +168,9 @@ fn preview_cache_use(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
                 Err(e) => app.toast(ui.ctx(), e),
                 Ok(r) => {
                     if let Some(e) = r["rebuild"]["error"].as_str() {
-                        app.toast(ui.ctx(), e);
+                        // (a clear that left files has said so already: both are said)
+                        let left = (r["cleared"].as_bool() == Some(false)).then(|| format!("{} ", crate::app::clear_left_text(&r)));
+                        app.toast(ui.ctx(), left.unwrap_or_default() + e);
                     }
                 }
             }

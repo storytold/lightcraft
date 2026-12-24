@@ -301,11 +301,12 @@ impl LightcraftApp {
             // mask: whether O hid its overlay goes with it
             crate::panels::masking::forget_missing_overlays(self);
         }
-        if r.is_ok() {
+        if let Ok(out) = &r {
             // These commands finish synchronously, so their completion would otherwise
             // be invisible once the activity stack is gone. Never show success on error.
             let completed = match id {
                 "library.compact" => Some(format!("✓ {}", i18n::tr("Optimize Library"))),
+                "library.clearPreviews" if out["cleared"].as_bool() == Some(false) => Some(clear_left_text(out)),
                 "library.clearPreviews" => Some(format!("✓ {}", i18n::tr("Discard Preview Cache"))),
                 "develop.autoSync" => Some(format!("{}: {}", i18n::tr("Auto Sync"), i18n::tr(if self.session.auto_sync { "On" } else { "Off" }))),
                 _ => None,
@@ -787,6 +788,16 @@ pub(crate) fn detect_summary(v: &Value) -> String {
         (f, 1) => format!("Found {}", plural(f, "face")),
         (f, _) => format!("Found {} in {}", plural(f, "face"), plural(with, "photo")),
     }
+}
+
+/// What to say of a `library.clearPreviews` that left files on disk (`cleared: false`): never a success.
+pub(crate) fn clear_left_text(out: &Value) -> String {
+    let left = &out["left"];
+    if left.is_null() {
+        return i18n::tr("The preview cache was not cleared: its folder can't be changed now.").into();
+    }
+    let count = left["unread"].as_u64().unwrap_or(0) + left["failed"].as_u64().unwrap_or(0);
+    i18n::tr_format!("The preview cache was not cleared completely: {count} folders or files could not be read or deleted.", count = count)
 }
 
 /// What to say when a SAM 3 download ended while its dialog was closed: the text, and whether it is
