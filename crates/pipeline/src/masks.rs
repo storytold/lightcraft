@@ -6,9 +6,10 @@
 //! AI shapes (Sky, Subject, Background, People) use the segmentation [`Mattes`] the source carries
 //! (DNG semantic masks, e.g. iPhone ProRAW's) when it has a matching one, else a heuristic.
 
-use lightcraft_develop::{BrushStroke, LocalAdjustments, Mask, MaskOp, MaskShape, SegMask};
+use lightcraft_develop::{BrushStroke, LocalAdjustments, Mask, MaskComponent, MaskOp, MaskShape, SegMask};
 use lightcraft_geom::{Orientation, Point};
 use lightcraft_raster::{Image, Plane, Rgb32f};
+use std::sync::{Arc, Weak};
 
 use crate::for_rows;
 use crate::geometry::Frame;
@@ -134,7 +135,8 @@ impl Mattes {
 pub struct Evaluated {
     /// The mask's id ([`Mask::id`]).
     pub id: u32,
-    pub alpha: Plane,
+    /// Shared with the [`AlphaCache`] that keeps it for the next render.
+    pub alpha: Arc<Plane>,
     pub adjust: LocalAdjustments,
 }
 
@@ -151,7 +153,9 @@ fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
 // u64: the byte counts do not fit a 32-bit usize for large frames
 const MAX_ALPHA_BYTES: u64 = 2 << 30;
 
-fn cap_for(w: usize, h: usize) -> usize {
+/// How many masks a full-size `w` × `h` picture has room for: [`max_masks`] of a photo of that size, until an output
+/// larger than the photo tightens it.
+pub fn cap_for(w: usize, h: usize) -> usize {
     let plane = (w as u64).saturating_mul(h as u64).saturating_mul(4).max(1);
     usize::try_from(MAX_ALPHA_BYTES / plane).unwrap_or(usize::MAX).max(1)
 }
@@ -173,64 +177,398 @@ pub fn evaluated<'a>(masks: &'a [Mask], frame: &Frame, w: usize, h: usize) -> im
     evaluated_up_to(masks, max_masks(frame, w, h))
 }
 
-/// Select the same prefix during window planning, before the window's frame exists.
-pub(crate) fn evaluated_up_to(masks: &[Mask], limit: usize) -> impl Iterator<Item = &Mask> {
-    masks.iter().filter(|m| m.visible && !m.components.is_empty()).take(limit)
+/// Select the same prefix without a frame: during window planning, before the window's frame exists, and to report
+/// which masks a photo's renders apply (`limit`: [`cap_for`] its size).
+pub fn evaluated_up_to(masks: &[Mask], limit: usize) -> impl Iterator<Item = &Mask> {
+    renderable(masks).take(limit)
+}
+
+/// The masks [`evaluated_up_to`] leaves out only because `limit` others come before them (never a hidden or empty one).
+pub fn past_limit(masks: &[Mask], limit: usize) -> impl Iterator<Item = &Mask> {
+    renderable(masks).skip(limit)
+}
+
+fn renderable(masks: &[Mask]) -> impl Iterator<Item = &Mask> {
+    masks.iter().filter(|m| m.visible && !m.components.is_empty())
 }
 
 /// The visible masks with components, evaluated in order (`mattes`: the source's, see [`Mattes`]).
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate(masks: &[Mask], frame: &Frame, w: usize, h: usize, img: &Rgb32f, log_l: &Plane, ev: f32, mattes: Option<&Mattes>) -> Vec<Evaluated> {
     evaluated(masks, frame, w, h)
-        .map(|m| Evaluated { id: m.id, alpha: evaluate_one(m, frame, w, h, img, log_l, ev, mattes), adjust: m.adjust })
+        .map(|m| Evaluated { id: m.id, alpha: Arc::new(evaluate_one(m, frame, w, h, img, log_l, ev, mattes)), adjust: m.adjust })
         .collect()
+}
+
+/// What a render's masks are evaluated against besides their own definitions: [`alpha_key`] keys
+/// each alpha by the parts of it the mask reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AlphaKeys {
+    /// The output frame and size (`Plan::geo`): every mask depends on it.
+    pub geo: u64,
+    /// The image the masks see, before exposure (`Plan::lin_key`): range masks, the Sky / Subject
+    /// / Background heuristics, Auto Mask brushes and Refine Edges read it.
+    pub image: u64,
+}
+
+/// Alpha planes (`P`: a CPU [`Plane`], or a renderer's device buffer) of the last render's visible
+/// masks, keyed by [`alpha_key`]. A slider drag that changes nothing a mask reads (Exposure for
+/// gradients and brushes, Clarity, the mask's own sliders except Amount) reuses its alpha instead
+/// of evaluating it again. Holds only the masks of the last render (one plane per visible mask),
+/// tied to the segmentation mattes they were evaluated with.
+pub struct AlphaCache<P = Plane> {
+    /// Identifies the mattes without keeping them alive (they belong to the photo's source, whose
+    /// owner counts their bytes and frees them with it).
+    mattes: Option<Weak<Mattes>>,
+    slots: Vec<(u64, Arc<P>)>,
+}
+
+impl<P> Clone for AlphaCache<P> {
+    fn clone(&self) -> Self {
+        AlphaCache { mattes: self.mattes.clone(), slots: self.slots.clone() }
+    }
+}
+
+impl<P> Default for AlphaCache<P> {
+    fn default() -> Self {
+        AlphaCache { mattes: None, slots: Vec::new() }
+    }
+}
+
+impl<P> AlphaCache<P> {
+    /// The alphas held for a render with `mattes` (none when the mattes changed), taken out of
+    /// the cache: hand back the ones the render used with [`Self::keep`].
+    pub fn take(&mut self, mattes: Option<&Arc<Mattes>>) -> Vec<(u64, Arc<P>)> {
+        let same = match (self.mattes.take(), mattes) {
+            (None, None) => true,
+            (Some(a), Some(b)) => std::ptr::eq(a.as_ptr(), Arc::as_ptr(b)),
+            _ => false,
+        };
+        let slots = std::mem::take(&mut self.slots);
+        if same { slots } else { Vec::new() }
+    }
+
+    /// Hold `slots` (the alphas a render with `mattes` used), dropping everything else.
+    pub fn keep(&mut self, mattes: Option<&Arc<Mattes>>, slots: Vec<(u64, Arc<P>)>) {
+        self.mattes = mattes.map(Arc::downgrade);
+        self.slots = slots;
+    }
+
+    /// The alphas held.
+    pub fn planes(&self) -> impl Iterator<Item = &Arc<P>> {
+        self.slots.iter().map(|(_, p)| p)
+    }
+
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+}
+
+/// Whether the alpha of mask `m` reads the image (`.0`) and the global exposure (`.1`), beyond
+/// its own definition and the frame. Errs towards yes: a mask said to read something it doesn't
+/// is only evaluated more often than it needs to be.
+fn reads(m: &Mask) -> (bool, bool) {
+    let (mut image, mut exposure) = (m.refine > 0.0, false);
+    for c in &m.components {
+        let (i, e) = match &c.shape {
+            MaskShape::Linear { .. } | MaskShape::Radial { .. } | MaskShape::DepthRange { .. } | MaskShape::Landscape { .. } => (false, false),
+            // a stored segmentation is guided-filtered by the photo's log luminance (`sample_seg`,
+            // #3272); an Object with clicks but no segmentation uses the heuristic
+            MaskShape::Prompt { seg, detail, .. } => (seg.is_some() || !detail.is_empty(), false),
+            MaskShape::Object { hint, seg, detail, .. } => (!hint.is_empty() || seg.is_some() || !detail.is_empty(), false),
+            MaskShape::Brush { strokes } => (strokes.iter().any(|s| s.auto_mask), false),
+            // (with a source matte these read neither: counted as if they did)
+            MaskShape::LuminanceRange { .. } | MaskShape::ColorRange { .. } | MaskShape::Sky => (true, true),
+            MaskShape::Subject | MaskShape::Background | MaskShape::People { .. } => (true, false),
+        };
+        image |= i;
+        exposure |= e;
+    }
+    (image, exposure)
+}
+
+/// Hashes a float by its bits (distinct values, signed zeros and NaN payloads hash apart).
+fn hash_f64(v: f64, h: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    v.to_bits().hash(h);
+}
+
+fn hash_points(points: &[Point], h: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    points.len().hash(h);
+    for p in points {
+        let Point { x, y } = *p;
+        hash_f64(x, h);
+        hash_f64(y, h);
+    }
+}
+
+/// Hashes a stored segmentation: its grid size, bytes (as bytes, not through `Debug`), covered
+/// rectangle and snapshot reference.
+fn hash_seg(s: &SegMask, h: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    let SegMask { side, data, rect, grid } = s;
+    side.hash(h);
+    data.hash(h);
+    rect.is_some().hash(h);
+    for v in rect.iter().flatten() {
+        hash_f64(*v, h);
+    }
+    grid.hash(h);
+}
+
+fn hash_segs(seg: &Option<SegMask>, detail: &[SegMask], h: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    seg.is_some().hash(h);
+    if let Some(s) = seg {
+        hash_seg(s, h);
+    }
+    detail.len().hash(h);
+    for d in detail {
+        hash_seg(d, h);
+    }
+}
+
+/// Hashes everything of a shape (every field of every variant: a new one fails to compile here
+/// until it is decided whether the alpha reads it).
+fn hash_shape(shape: &MaskShape, h: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    std::mem::discriminant(shape).hash(h);
+    match shape {
+        MaskShape::Brush { strokes } => {
+            strokes.len().hash(h);
+            for s in strokes {
+                let BrushStroke { points, size, feather, flow, density, erase, auto_mask, pressure } = s;
+                hash_points(points, h);
+                for v in [size, feather, flow, density] {
+                    hash_f64(*v, h);
+                }
+                (erase, auto_mask).hash(h);
+                pressure.len().hash(h);
+                for p in pressure {
+                    p.to_bits().hash(h);
+                }
+            }
+        }
+        MaskShape::Linear { start, end } => hash_points(&[*start, *end], h),
+        MaskShape::Radial { center, rx, ry, angle, feather, invert } => {
+            hash_points(&[*center], h);
+            for v in [rx, ry, angle, feather] {
+                hash_f64(*v, h);
+            }
+            invert.hash(h);
+        }
+        MaskShape::ColorRange { samples, refine } => {
+            samples.len().hash(h);
+            for v in samples.iter().flatten() {
+                hash_f64(*v, h);
+            }
+            hash_f64(*refine, h);
+        }
+        MaskShape::LuminanceRange { lo, hi, lo_feather, hi_feather } => {
+            for v in [lo, hi, lo_feather, hi_feather] {
+                hash_f64(*v, h);
+            }
+        }
+        MaskShape::DepthRange { lo, hi, feather } => {
+            for v in [lo, hi, feather] {
+                hash_f64(*v, h);
+            }
+        }
+        MaskShape::Subject | MaskShape::Sky | MaskShape::Background => {}
+        MaskShape::Object { hint, exclude, seg, detail, edge } => {
+            hash_points(hint, h);
+            hash_points(exclude, h);
+            hash_segs(seg, detail, h);
+            hash_f64(*edge, h);
+        }
+        MaskShape::Prompt { text, seg, detail, edge } => {
+            text.hash(h);
+            hash_segs(seg, detail, h);
+            hash_f64(*edge, h);
+        }
+        MaskShape::People { person, parts } => {
+            person.hash(h);
+            parts.hash(h);
+        }
+        MaskShape::Landscape { class } => class.hash(h),
+    }
+}
+
+/// The key of mask `m`'s alpha in a render with `keys` and global exposure `ev`: everything
+/// [`evaluate_one`] reads — its components, Refine Edges, Invert and Amount, the frame its
+/// coordinates are on ([`Mask::on_photo`]: on the photo before the warp, or an old mask's corrected
+/// frame), the render's frame, and the image and exposure for the masks that read them ([`reads`]).
+/// Not its other sliders, its components' names, its name or id. The definition is hashed
+/// field by field (floats by their bits, a stored segmentation's text as bytes), not through
+/// `Debug`, so the cost of a key does not grow with formatting the strokes and grids.
+pub fn alpha_key(m: &Mask, keys: AlphaKeys, ev: f32) -> u64 {
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher, Hash, Hasher};
+    // (a field added to `Mask` or `MaskComponent` fails to compile here until it is decided
+    // whether the alpha reads it)
+    let Mask { id: _, name: _, visible: _, invert, components, adjust, refine, on_photo } = m;
+    let (image, exposure) = reads(m);
+    let mut h = BuildHasherDefault::<DefaultHasher>::default().build_hasher();
+    keys.geo.hash(&mut h);
+    image.then_some(keys.image).hash(&mut h);
+    exposure.then_some(ev.to_bits()).hash(&mut h);
+    (refine.to_bits(), invert, adjust.amount.to_bits(), on_photo).hash(&mut h);
+    // each component's op, invert and shape, as `evaluate_one` reads them (not its name)
+    components.len().hash(&mut h);
+    for c in components {
+        let MaskComponent { name: _, op, invert, shape } = c;
+        (std::mem::discriminant(op), invert).hash(&mut h);
+        hash_shape(shape, &mut h);
+    }
+    h.finish()
+}
+
+/// [`evaluate`], reusing the alphas `cache` holds for masks whose inputs are unchanged and keeping
+/// this render's there. The result is identical to [`evaluate`]'s.
+pub(crate) fn evaluate_cached(
+    masks: &[Mask],
+    frame: &Frame,
+    (img, log_l): (&Rgb32f, &Plane),
+    ev: f32,
+    mattes: Option<&Arc<Mattes>>,
+    keys: AlphaKeys,
+    cache: &mut AlphaCache,
+) -> Vec<Evaluated> {
+    let (w, h) = (img.width, img.height);
+    let old = cache.take(mattes);
+    let mut used = Vec::new();
+    // (the same first `max_masks` as `evaluate`: the cache holds no more planes than a render keeps)
+    let out = evaluated(masks, frame, w, h)
+        .map(|m| {
+            let key = alpha_key(m, keys, ev);
+            let alpha = match old.iter().find(|(k, _)| *k == key) {
+                Some((_, a)) => a.clone(),
+                None => Arc::new(evaluate_one(m, frame, w, h, img, log_l, ev, mattes.map(Arc::as_ref))),
+            };
+            used.push((key, alpha.clone()));
+            Evaluated { id: m.id, alpha, adjust: m.adjust }
+        })
+        .collect();
+    cache.keep(mattes, used);
+    out
+}
+
+/// `f(a, b)` for each value `a` of `p` and the value `b` at the same index of `q`, row-parallel.
+fn zip_rows(p: &mut Plane, q: &Plane, f: impl Fn(&mut f32, f32) + Sync + Send) {
+    let w = p.width;
+    for_rows(&mut p.data, w, |y, row| {
+        let Some(src) = q.data.get(y * w..y * w + row.len()) else { return };
+        for (a, b) in row.iter_mut().zip(src) {
+            f(a, *b);
+        }
+    });
+}
+
+/// `f` on each value of `p`, row-parallel.
+fn map_rows(p: &mut Plane, f: impl Fn(&mut f32) + Sync + Send) {
+    let w = p.width;
+    for_rows(&mut p.data, w, |_, row| row.iter_mut().for_each(&f));
 }
 
 /// The alpha plane of mask `m` (whether visible or not): its components combined, inverted and
 /// scaled by its amount.
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_one(m: &Mask, frame: &Frame, w: usize, h: usize, img: &Rgb32f, log_l: &Plane, ev: f32, mattes: Option<&Mattes>) -> Plane {
+    evaluate_one_with(m, frame, w, h, Some((img, log_l)), ev, mattes).unwrap_or_else(|| Plane::new(w, h))
+}
+
+/// Evaluate a mask without an image guide, or return `None` if one is needed.
+pub fn evaluate_one_without_guide(m: &Mask, frame: &Frame, w: usize, h: usize, ev: f32, mattes: Option<&Mattes>) -> Option<Plane> {
+    if mask_needs_image(m, frame, w, mattes) {
+        return None;
+    }
+    evaluate_one_with(m, frame, w, h, None, ev, mattes)
+}
+
+/// Evaluate the mask with an optional image guide. Returns `None` if the mask needs the guide.
+pub(crate) fn evaluate_one_with(
+    m: &Mask,
+    frame: &Frame,
+    w: usize,
+    h: usize,
+    guide: Option<(&Rgb32f, &Plane)>,
+    ev: f32,
+    mattes: Option<&Mattes>,
+) -> Option<Plane> {
     // its coordinates on the photo before the warp, or (an old mask) on the corrected frame
     let frame = &*frame.for_mask(m.on_photo);
     let mut alpha = Plane::new(w, h);
     let mut first = true;
     for comp in &m.components {
-        let mut c = shape_alpha(&comp.shape, frame, w, h, img, log_l, ev, mattes);
+        let mut c = shape_alpha_with(&comp.shape, frame, w, h, guide, ev, mattes)?;
         if comp.invert {
-            c.data.iter_mut().for_each(|v| *v = 1.0 - *v);
+            map_rows(&mut c, |v| *v = 1.0 - *v);
         }
         if first {
             alpha = c;
             first = false;
             continue;
         }
-        for (a, c) in alpha.data.iter_mut().zip(&c.data) {
-            *a = match comp.op {
-                MaskOp::Add => a.max(*c),
-                MaskOp::Subtract => *a * (1.0 - c),
-                MaskOp::Intersect => *a * c,
-            };
+        match comp.op {
+            MaskOp::Add => zip_rows(&mut alpha, &c, |a, c| *a = a.max(c)),
+            MaskOp::Subtract => zip_rows(&mut alpha, &c, |a, c| *a *= 1.0 - c),
+            MaskOp::Intersect => zip_rows(&mut alpha, &c, |a, c| *a *= c),
         }
         first = false;
     }
     if m.refine > 0.0 {
+        let (_, log_l) = guide?;
         // Refine Edges: the mask's edges follow the photo's (window up to ~4 % of the long edge,
         // the width of a soft brush edge or gradient)
         let k = (m.refine / 100.0).clamp(0.0, 1.0) as f32;
         let sigma = (0.04 * frame.output_long(w, h) as f32 * k).max(1.0);
         let refined = guided_cross(log_l, &alpha, sigma, 0.02);
-        for (a, r) in alpha.data.iter_mut().zip(&refined.data) {
-            *a += (r - *a) * k.sqrt();
-        }
+        let t = k.sqrt();
+        zip_rows(&mut alpha, &refined, |a, r| *a += (r - *a) * t);
     }
     if m.invert {
-        alpha.data.iter_mut().for_each(|v| *v = 1.0 - *v);
+        map_rows(&mut alpha, |v| *v = 1.0 - *v);
     }
     let amt = (m.adjust.amount / 100.0) as f32;
     if (amt - 1.0).abs() > 1e-6 {
-        alpha.data.iter_mut().for_each(|v| *v *= amt);
+        map_rows(&mut alpha, |v| *v *= amt);
     }
-    alpha
+    Some(alpha)
+}
+
+/// Whether [`evaluate_one_with`] returns `None` for `m` without an image guide, for a `w` × `h`
+/// render of `frame`. This mirrors the guide checks of [`shape_alpha_with`], [`sample_seg`] and
+/// [`rasterize_brush`] without evaluating anything.
+pub(crate) fn mask_needs_image(m: &Mask, frame: &Frame, w: usize, mattes: Option<&Mattes>) -> bool {
+    let frame = &*frame.for_mask(m.on_photo);
+    m.refine > 0.0 || m.components.iter().any(|c| shape_needs_image(&c.shape, frame, w, mattes))
+}
+
+/// Whether [`shape_alpha_with`] returns `None` for `shape` without an image guide.
+pub(crate) fn shape_needs_image(shape: &MaskShape, frame: &Frame, w: usize, mattes: Option<&Mattes>) -> bool {
+    if mattes.is_some_and(|m| !m.for_shape(shape).is_empty()) {
+        return false;
+    }
+    match shape {
+        MaskShape::Linear { .. } | MaskShape::Radial { .. } | MaskShape::DepthRange { .. } | MaskShape::Landscape { .. } => false,
+        MaskShape::Brush { strokes } => strokes.iter().any(|s| s.auto_mask),
+        MaskShape::LuminanceRange { .. } | MaskShape::ColorRange { .. } | MaskShape::Sky => true,
+        MaskShape::Object { seg, detail, .. } | MaskShape::Prompt { seg, detail, .. } if seg.is_some() || !detail.is_empty() => {
+            // `sample_seg` follows the photo's edges where a grid cell is at least a pixel
+            let coarse = seg.as_ref().and_then(SegGrid::new);
+            let patches = detail.iter().take(lightcraft_develop::segmask::MAX_DETAIL).filter_map(SegGrid::new);
+            let cell = coarse.iter().map(|g| g.cell_px(frame, w)).chain(patches.map(|g| g.cell_px(frame, w))).fold(0.0, f64::max);
+            cell >= 1.0
+        }
+        MaskShape::Object { hint, .. } if hint.is_empty() => false,
+        MaskShape::Prompt { .. } => false,
+        MaskShape::Subject | MaskShape::Object { .. } | MaskShape::People { .. } => true,
+        MaskShape::Background => shape_needs_image(&MaskShape::Subject, frame, w, mattes),
+    }
 }
 
 /// Per-pixel positions in long-edge units for output pixel centres.
@@ -248,9 +586,30 @@ fn for_each_pos(frame: &Frame, w: usize, h: usize, out: &mut Plane, f: impl Fn(P
 /// The alpha plane of one component shape. AI shapes use the source's matching `mattes`, if any.
 #[allow(clippy::too_many_arguments)]
 pub fn shape_alpha(shape: &MaskShape, frame: &Frame, w: usize, h: usize, img: &Rgb32f, log_l: &Plane, ev: f32, mattes: Option<&Mattes>) -> Plane {
+    shape_alpha_with(shape, frame, w, h, Some((img, log_l)), ev, mattes).unwrap_or_else(|| Plane::new(w, h))
+}
+
+/// Evaluate a component without an image guide, or return `None` if one is needed.
+pub fn shape_alpha_without_guide(shape: &MaskShape, frame: &Frame, w: usize, h: usize, ev: f32, mattes: Option<&Mattes>) -> Option<Plane> {
+    if shape_needs_image(shape, frame, w, mattes) {
+        return None;
+    }
+    shape_alpha_with(shape, frame, w, h, None, ev, mattes)
+}
+
+/// Evaluate a component with an optional image guide. Stored mattes take precedence over heuristics.
+pub(crate) fn shape_alpha_with(
+    shape: &MaskShape,
+    frame: &Frame,
+    w: usize,
+    h: usize,
+    guide: Option<(&Rgb32f, &Plane)>,
+    ev: f32,
+    mattes: Option<&Mattes>,
+) -> Option<Plane> {
     let fitting = mattes.map(|m| m.for_shape(shape)).unwrap_or_default();
     if !fitting.is_empty() {
-        return matte_alpha(&fitting, frame, w, h);
+        return Some(matte_alpha(&fitting, frame, w, h));
     }
     let mut out = Plane::new(w, h);
     let to_long = |p: Point| frame.norm_to_long(p);
@@ -280,42 +639,47 @@ pub fn shape_alpha(shape: &MaskShape, frame: &Frame, w: usize, h: usize, img: &R
                 if inv { 1.0 - a } else { a }
             });
         }
-        MaskShape::Brush { strokes } => rasterize_brush(strokes, frame, w, h, img, log_l, &mut out),
+        MaskShape::Brush { strokes } => rasterize_brush(strokes, frame, guide, &mut out)?,
         MaskShape::LuminanceRange { lo, hi, lo_feather, hi_feather } => {
+            let (_, log_l) = guide?;
             let (lo, hi, lf, hf) = (*lo as f32, *hi as f32, (*lo_feather as f32).max(1e-3), (*hi_feather as f32).max(1e-3));
-            for (v, l) in out.data.iter_mut().zip(&log_l.data) {
+            zip_rows(&mut out, log_l, |v, l| {
                 // map log luminance to a 0..1 perceptual scale (−8..+4 EV)
                 let y = ((l + ev + 8.0) / 12.0).clamp(0.0, 1.0);
                 *v = smooth(lo - lf, lo, y) * (1.0 - smooth(hi, hi + hf, y));
-            }
+            });
         }
         MaskShape::ColorRange { samples, refine } => {
+            let (img, _) = guide?;
             let tol = color_range_tolerance(*refine);
             // (a settings value built in code can skip the deserializer's cap: cost is pixels x samples)
             let samples: Vec<[f32; 3]> =
                 samples.iter().take(lightcraft_develop::MAX_COLOR_RANGE_SAMPLES).map(|s| [s[0] as f32, s[1] as f32, s[2] as f32]).collect();
-            for (v, c) in out.data.iter_mut().zip(&img.data) {
-                let lab = lightcraft_color::perceptual::oklab_from_2020(tonemap_for_select(c.map(|v| v * gain)));
-                let d = samples
-                    .iter()
-                    .map(|s| ((lab[1] - s[1]).powi(2) + (lab[2] - s[2]).powi(2) + 0.25 * (lab[0] - s[0]).powi(2)).sqrt())
-                    .fold(f32::MAX, f32::min);
-                *v = 1.0 - smooth(tol * 0.5, tol, d);
-            }
+            for_rows(&mut out.data, w, |y, row| {
+                let Some(src) = img.data.get(y * w..y * w + row.len()) else { return };
+                for (v, c) in row.iter_mut().zip(src) {
+                    let lab = lightcraft_color::perceptual::oklab_from_2020(tonemap_for_select(c.map(|v| v * gain)));
+                    let d = samples.iter().map(|s| color_range_distance(lab, *s)).fold(f32::MAX, f32::min);
+                    *v = 1.0 - smooth(tol * 0.5, tol, d);
+                }
+            });
         }
         MaskShape::Sky => {
+            let (img, log_l) = guide?;
             // Classical sky heuristic until the segmenter lands (M12): bright, smooth, blue-ish or
             // unsaturated, and connected to the top of the frame.
             let m = frame.out_to_mask(w, h);
-            for (i, v) in out.data.iter_mut().enumerate() {
-                let (x, y) = (i % w, i / w);
-                let n = m.apply(Point::new(x as f64 + 0.5, y as f64 + 0.5));
-                let c = img.data[i].map(|v| v * gain);
-                let l = log_l.data[i] + ev;
-                let blue = (c[2] - c[0]).max(0.0) / (c[2] + 1e-4);
-                let top = 1.0 - smooth(0.25, 0.7, n.y as f32);
-                *v = top * smooth(-3.5, -1.0, l) * (0.4 + 0.6 * smooth(0.0, 0.3, blue).max(smooth(0.0, 1.5, l)));
-            }
+            for_rows(&mut out.data, w, |y, row| {
+                let (Some(cs), Some(ls)) = (img.data.get(y * w..y * w + row.len()), log_l.data.get(y * w..y * w + row.len())) else { return };
+                for (x, (v, (c, l))) in row.iter_mut().zip(cs.iter().zip(ls)).enumerate() {
+                    let n = m.apply(Point::new(x as f64 + 0.5, y as f64 + 0.5));
+                    let c = c.map(|v| v * gain);
+                    let l = l + ev;
+                    let blue = (c[2] - c[0]).max(0.0) / (c[2] + 1e-4);
+                    let top = 1.0 - smooth(0.25, 0.7, n.y as f32);
+                    *v = top * smooth(-3.5, -1.0, l) * (0.4 + 0.6 * smooth(0.0, 0.3, blue).max(smooth(0.0, 1.5, l)));
+                }
+            });
             smooth_plane(&mut out, 0.01 * frame_px(frame, w));
         }
         MaskShape::Object { seg, detail, edge, .. } | MaskShape::Prompt { seg, detail, edge, .. } if seg.is_some() || !detail.is_empty() => {
@@ -323,7 +687,7 @@ pub fn shape_alpha(shape: &MaskShape, frame: &Frame, w: usize, h: usize, img: &R
             // 2 % of the long edge, so previews and exports match)
             let e = (*edge / 100.0).clamp(-1.0, 1.0) as f32;
             let gain = if e < 0.0 { 1.0 - 7.0 * e } else { 1.0 };
-            sample_seg(seg.as_ref(), detail, gain, frame, w, h, log_l, &mut out);
+            sample_seg(seg.as_ref(), detail, gain, frame, guide.map(|(_, log_l)| log_l), &mut out)?;
             if e > 0.0 {
                 smooth_plane(&mut out, e * 0.02 * frame_px(frame, w));
             }
@@ -332,26 +696,29 @@ pub fn shape_alpha(shape: &MaskShape, frame: &Frame, w: usize, h: usize, img: &R
         MaskShape::Object { hint, .. } if hint.is_empty() => {}
         MaskShape::Prompt { .. } => {}
         MaskShape::Subject | MaskShape::Object { .. } | MaskShape::People { .. } => {
+            let (_, log_l) = guide?;
             // Saliency heuristic: centre-weighted local contrast (replaced by the segmenter in M12).
             let m = frame.out_to_mask(w, h);
             let blur = lightcraft_raster::blur::gaussian(log_l, 0.03 * frame_px(frame, w));
-            for (i, v) in out.data.iter_mut().enumerate() {
-                let (x, y) = (i % w, i / w);
-                let n = m.apply(Point::new(x as f64 + 0.5, y as f64 + 0.5));
-                let d = (((n.x - 0.5) / 0.35).powi(2) + ((n.y - 0.55) / 0.4).powi(2)).sqrt() as f32;
-                let contrast = (log_l.data[i] - blur.data[i]).abs();
-                *v = (1.0 - smooth(0.6, 1.0, d)) * (0.5 + 0.5 * smooth(0.05, 0.6, contrast));
-            }
+            for_rows(&mut out.data, w, |y, row| {
+                let (Some(ls), Some(bs)) = (log_l.data.get(y * w..y * w + row.len()), blur.data.get(y * w..y * w + row.len())) else { return };
+                for (x, (v, (l, b))) in row.iter_mut().zip(ls.iter().zip(bs)).enumerate() {
+                    let n = m.apply(Point::new(x as f64 + 0.5, y as f64 + 0.5));
+                    let d = (((n.x - 0.5) / 0.35).powi(2) + ((n.y - 0.55) / 0.4).powi(2)).sqrt() as f32;
+                    let contrast = (l - b).abs();
+                    *v = (1.0 - smooth(0.6, 1.0, d)) * (0.5 + 0.5 * smooth(0.05, 0.6, contrast));
+                }
+            });
             smooth_plane(&mut out, 0.015 * frame_px(frame, w));
         }
         MaskShape::Background => {
-            let mut s = shape_alpha(&MaskShape::Subject, frame, w, h, img, log_l, ev, mattes);
-            s.data.iter_mut().for_each(|v| *v = 1.0 - *v);
+            let mut s = shape_alpha_with(&MaskShape::Subject, frame, w, h, guide, ev, mattes)?;
+            map_rows(&mut s, |v| *v = 1.0 - *v);
             out = s;
         }
         MaskShape::DepthRange { .. } | MaskShape::Landscape { .. } => {}
     }
-    out
+    Some(out)
 }
 
 /// A decoded [`SegMask`]: its logits and the normalized rectangle they cover.
@@ -417,14 +784,17 @@ const SEG_EPS: f32 = 0.01;
 /// window is all inside or all outside (|mean logit| ≥ 7, times `gain`) keep their sample exactly,
 /// as do those where the photo has no edge to follow. Refine Edges
 /// then works on the combined mask ([`evaluate_one`]) and finds these edges already in place.
-#[allow(clippy::too_many_arguments)]
-fn sample_seg(seg: Option<&SegMask>, detail: &[SegMask], gain: f32, frame: &Frame, w: usize, h: usize, log_l: &Plane, out: &mut Plane) {
+fn sample_seg(seg: Option<&SegMask>, detail: &[SegMask], gain: f32, frame: &Frame, log_l: Option<&Plane>, out: &mut Plane) -> Option<()> {
+    let (w, h) = (out.width, out.height);
     let coarse = seg.and_then(SegGrid::new);
     // (capped: a hostile document can hold many)
     let patches: Vec<SegGrid> = detail.iter().take(lightcraft_develop::segmask::MAX_DETAIL).filter_map(SegGrid::new).collect();
     if coarse.is_none() && patches.is_empty() {
-        return;
+        return Some(());
     }
+    // (the coarsest grid sets the window: it leaves the widest uncertain band)
+    let cell = coarse.iter().chain(&patches).map(|g| g.cell_px(frame, w)).fold(0.0, f64::max);
+    let guide = if cell >= 1.0 { Some(log_l?) } else { None };
     let m = frame.out_to_mask(w, h);
     for_rows(&mut out.data, w, |y, row| {
         for (x, v) in row.iter_mut().enumerate() {
@@ -433,12 +803,11 @@ fn sample_seg(seg: Option<&SegMask>, detail: &[SegMask], gain: f32, frame: &Fram
             *v = fine.or_else(|| coarse.as_ref().map(|c| c.logit(n))).unwrap_or(-16.0) * gain;
         }
     });
-    // (the coarsest grid sets the window: it leaves the widest uncertain band)
-    let cell = coarse.iter().chain(&patches).map(|g| g.cell_px(frame, w)).fold(0.0, f64::max);
-    if cell >= 1.0 {
-        guided_cross_fast(log_l, out, (SEG_WINDOW * cell) as f32, SEG_EPS, |mean| 1.0 - smooth(3.0 * gain, 7.0 * gain, mean.abs()));
+    if let Some(guide) = guide {
+        guided_cross_fast(guide, out, (SEG_WINDOW * cell) as f32, SEG_EPS, |mean| 1.0 - smooth(3.0 * gain, 7.0 * gain, mean.abs()));
     }
     out.map_in_place(|l| 1.0 / (1.0 + (-l).exp()));
+    Some(())
 }
 
 fn frame_px(frame: &Frame, w: usize) -> f32 {
@@ -519,6 +888,12 @@ fn bilinear(p: &Plane, x: f32, y: f32) -> f32 {
 /// A rough display mapping for colour picking (so samples taken on screen match).
 pub(crate) fn tonemap_for_select(c: [f32; 3]) -> [f32; 3] {
     c.map(|v| v / (1.0 + v))
+}
+
+/// How far apart two selection-space OkLab colours are for a colour range: a, b at full weight, L
+/// at a quarter (`mask.wgsl` kind 3 does the same).
+pub(crate) fn color_range_distance(a: [f32; 3], b: [f32; 3]) -> f32 {
+    ((a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2) + 0.25 * (a[0] - b[0]).powi(2)).sqrt()
 }
 
 /// Colour range: the OkLab distance (a, b at full weight, L at a quarter) at which a pixel leaves
@@ -874,14 +1249,39 @@ fn guided_coeffs(guide: &Plane, p: &Plane, sigma: f32, eps: f32, with_edge: bool
     let mut a = Plane::new(p.width, p.height);
     let mut b = Plane::new(p.width, p.height);
     let mut edge = Plane::new(if with_edge { p.width } else { 0 }, if with_edge { p.height } else { 0 });
-    for i in 0..p.data.len() {
-        let var = (cii.data[i] - mi.data[i] * mi.data[i]).max(0.0);
-        let k = (cip.data[i] - mi.data[i] * mp.data[i]) / (var + eps);
-        a.data[i] = k;
-        b.data[i] = mp.data[i] - k * mi.data[i];
-        if let Some(e) = edge.data.get_mut(i) {
-            *e = var / (var + eps);
+    let w = p.width;
+    fn rows(q: &Plane, y: usize, n: usize) -> Option<&[f32]> {
+        q.data.get(y * q.width..y * q.width + n)
+    }
+    for_rows(&mut a.data, w, |y, row| {
+        let (Some(cii), Some(mi), Some(cip), Some(mp)) =
+            (rows(&cii, y, row.len()), rows(&mi, y, row.len()), rows(&cip, y, row.len()), rows(&mp, y, row.len()))
+        else {
+            return;
+        };
+        for ((((k, cii), mi), cip), mp) in row.iter_mut().zip(cii).zip(mi).zip(cip).zip(mp) {
+            let var = (cii - mi * mi).max(0.0);
+            *k = (cip - mi * mp) / (var + eps);
         }
+    });
+    for_rows(&mut b.data, w, |y, row| {
+        let (Some(a), Some(mi), Some(mp)) = (rows(&a, y, row.len()), rows(&mi, y, row.len()), rows(&mp, y, row.len())) else {
+            return;
+        };
+        for (((v, k), mi), mp) in row.iter_mut().zip(a).zip(mi).zip(mp) {
+            *v = mp - k * mi;
+        }
+    });
+    if with_edge {
+        for_rows(&mut edge.data, w, |y, row| {
+            let (Some(cii), Some(mi)) = (rows(&cii, y, row.len()), rows(&mi, y, row.len())) else {
+                return;
+            };
+            for ((e, cii), mi) in row.iter_mut().zip(cii).zip(mi) {
+                let var = (cii - mi * mi).max(0.0);
+                *e = var / (var + eps);
+            }
+        });
     }
     Guided { a: gaussian(&a, sigma), b: gaussian(&b, sigma), mean: mp, edge: with_edge.then(|| gaussian(&edge, sigma)) }
 }
@@ -891,9 +1291,16 @@ fn guided_coeffs(guide: &Plane, p: &Plane, sigma: f32, eps: f32, with_edge: bool
 pub fn guided_cross(guide: &Plane, p: &Plane, sigma: f32, eps: f32) -> Plane {
     let g = guided_coeffs(guide, p, sigma, eps, false);
     let mut q = Plane::new(p.width, p.height);
-    for i in 0..q.data.len() {
-        q.data[i] = (g.a.data[i] * guide.data[i] + g.b.data[i]).clamp(0.0, 1.0);
-    }
+    let w = q.width;
+    for_rows(&mut q.data, w, |y, row| {
+        let n = row.len();
+        let (Some(a), Some(b), Some(gd)) = (g.a.data.get(y * w..y * w + n), g.b.data.get(y * w..y * w + n), guide.data.get(y * w..y * w + n)) else {
+            return;
+        };
+        for (((v, a), b), gd) in row.iter_mut().zip(a).zip(b).zip(gd) {
+            *v = (a * gd + b).clamp(0.0, 1.0);
+        }
+    });
     q
 }
 
@@ -978,19 +1385,20 @@ fn stroke_bounds(bd: &BrushDabs, w: usize, h: usize) -> (usize, usize, usize, us
 }
 
 /// Stamp the dabs in image coordinates into the local alpha plane at `origin`.
-fn stamp_stroke(bd: &BrushDabs, bounds: (usize, usize, usize, usize), origin: (usize, usize), img: &Rgb32f, log_l: &Plane, alpha: &mut Plane) {
+fn stamp_stroke(bd: &BrushDabs, bounds: (usize, usize, usize, usize), origin: (usize, usize), guide: Option<(&Rgb32f, &Plane)>, alpha: &mut Plane) {
     let (left, top, right, bottom) = bounds;
     let (width, height) = (right - left, bottom - top);
     // Cache colour only when the dabs overlap enough to pay for visiting their bounding rectangle.
     // A long thin diagonal can have a large rectangle but touch few of its pixels.
-    let chroma = (bd.auto && bd.dabs.len() as f64 * bd.r * bd.r > (width * height) as f64)
-        .then(|| Rgb32f::from_fn(width, height, |x, y| chromaticity(img.get(left + x, top + y))));
+    let chroma = guide
+        .filter(|_| bd.dabs.len() as f64 * bd.r * bd.r > (width * height) as f64)
+        .map(|(img, _)| Rgb32f::from_fn(width, height, |x, y| chromaticity(img.get(left + x, top + y))));
     let mut edge = bd.feather_by_stroke.then(|| Plane::new(alpha.width, alpha.height));
     for (k, d) in bd.dabs.iter().enumerate() {
         let (r, hard, flow) = bd.dab(k);
-        let refc = bd.auto.then(|| {
+        let refc = guide.map(|(img, log_l)| {
             let j = dab_pixel(*d, img.width, img.height);
-            (log_l.data[j], chromaticity(img.data[j]))
+            (img, log_l, log_l.data[j], chromaticity(img.data[j]))
         });
         let x0 = ((d.x - r).floor() as usize).max(left);
         let x1 = ((d.x + r).ceil() as usize).min(right);
@@ -1013,7 +1421,7 @@ fn stamp_stroke(bd: &BrushDabs, bounds: (usize, usize, usize, usize), origin: (u
                 if let Some(edge) = &mut edge {
                     feather_dab(&mut alpha.data[i], &mut edge.data[i], falloff, flow);
                 } else {
-                    let sim = refc.map_or(1.0, |(rl, rch)| {
+                    let sim = refc.map_or(1.0, |(img, log_l, rl, rch)| {
                         let ch = chroma.as_ref().map_or_else(|| chromaticity(img.get(x, y)), |c| c.get(x - left, y - top));
                         auto_similarity(log_l.get(x, y), ch, rl, rch)
                     });
@@ -1032,9 +1440,10 @@ fn stamp_stroke(bd: &BrushDabs, bounds: (usize, usize, usize, usize), origin: (u
 /// Stamp brush strokes into `out` (max-combine; erase strokes subtract). Auto Mask strokes weight
 /// each dab by [`auto_similarity`] to the pixel under its centre and are refined with
 /// [`guided_cross`] on log luminance.
-fn rasterize_brush(strokes: &[BrushStroke], frame: &Frame, w: usize, h: usize, img: &Rgb32f, log_l: &Plane, out: &mut Plane) {
+pub(crate) fn rasterize_brush(strokes: &[BrushStroke], frame: &Frame, guide: Option<(&Rgb32f, &Plane)>, out: &mut Plane) -> Option<()> {
+    let (w, h) = (out.width, out.height);
     if w == 0 || h == 0 {
-        return;
+        return Some(());
     }
     // one dab budget for the whole mask, as the GPU path keeps: a stroke's own cap alone let a
     // thousand far-flung two-point strokes build and stamp a billion dabs
@@ -1049,15 +1458,16 @@ fn rasterize_brush(strokes: &[BrushStroke], frame: &Frame, w: usize, h: usize, i
         if x0 == x1 || y0 == y1 {
             continue;
         }
-        let refine = bd.auto.then(|| auto_refine(bd.r));
+        let guide = if bd.auto { Some(guide?) } else { None };
+        let refine = guide.map(|(_, log_l)| (log_l, auto_refine(bd.r)));
         // The guide first averages the samples, then averages the resulting coefficients.
         // Each average reaches the sum of the three Gaussian box radii along either axis.
-        let margin = refine.map_or(0, |(sigma, _)| 2 * lightcraft_raster::blur::box_radii(sigma).iter().sum::<usize>());
+        let margin = refine.map_or(0, |(_, (sigma, _))| 2 * lightcraft_raster::blur::box_radii(sigma).iter().sum::<usize>());
         let (left, top) = (x0.saturating_sub(margin), y0.saturating_sub(margin));
         let (right, bottom) = (x1.saturating_add(margin).min(w), y1.saturating_add(margin).min(h));
         let mut alpha = Plane::new(right - left, bottom - top);
-        stamp_stroke(&bd, bounds, (left, top), img, log_l, &mut alpha);
-        if let Some((sigma, eps)) = refine {
+        stamp_stroke(&bd, bounds, (left, top), guide, &mut alpha);
+        if let Some((log_l, (sigma, eps))) = refine {
             let crop = (alpha.width != w || alpha.height != h).then(|| log_l.crop(left, top, alpha.width, alpha.height));
             let q = guided_cross(crop.as_ref().unwrap_or(log_l), &alpha, sigma, eps);
             for (v, refined) in alpha.data.iter_mut().zip(q.data) {
@@ -1070,6 +1480,7 @@ fn rasterize_brush(strokes: &[BrushStroke], frame: &Frame, w: usize, h: usize, i
             }
         }
     }
+    Some(())
 }
 
 #[cfg(test)]

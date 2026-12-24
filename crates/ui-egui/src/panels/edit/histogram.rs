@@ -65,9 +65,14 @@ fn scope_menu(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         }
         crate::widgets::register_response(row.widget, shown.response.rect, &shown.response);
         if shown.ran {
-            let _ = app.run(row.command, json!({}));
-            let now = crate::panels::scopes::shown(&app.ui, row.scope);
-            app.toast(ui.ctx(), crate::i18n::tr(if now { row.shown_message } else { row.hidden_message }));
+            match app.run(row.command, json!({})) {
+                Ok(_) => {
+                    let now = crate::panels::scopes::shown(&app.ui, row.scope);
+                    app.toast(ui.ctx(), crate::i18n::tr(if now { row.shown_message } else { row.hidden_message }));
+                }
+                // a locked workspace keeps the scope's dock panel
+                Err(error) => app.toast(ui.ctx(), error),
+            }
         }
     }
     use crate::state::HistogramMode;
@@ -98,10 +103,13 @@ pub(crate) fn histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId)
     let interacting = app.session.interaction.is_some();
     if interacting && hdr_edit {
         let edge = lightcraft_pipeline::HDR_HISTOGRAM_DRAG_EDGE;
-        if let Some(job) = app.session.render_job(id, edge, edge, false, app.ui.right != RightPanel::Crop)
-            && app.renderer.live_hdr_histogram.as_ref().is_none_or(|l| l.1 != job.key)
-        {
-            app.renderer.request(Slot::HdrHistogram, job, 95);
+        if let Some(job) = app.session.render_job(id, edge, edge, false, app.ui.right != RightPanel::Crop) {
+            // Include the preview in the job key so pressing or releasing Alt refreshes the histogram.
+            let overlay = crate::panels::detail::view_overlay(app, &job.settings).for_hdr_histogram();
+            let job = job.with_overlay(overlay);
+            if app.renderer.live_hdr_histogram.as_ref().is_none_or(|l| l.1 != job.key) {
+                app.renderer.request(Slot::HdrHistogram, job, 95);
+            }
         }
     }
     let live = live_hdr_histogram(app.renderer.live_hdr_histogram.as_ref(), id, interacting && hdr_edit);
@@ -153,21 +161,28 @@ pub(crate) fn histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId)
     }
     let x0 = flow.sdr_white_x(plot);
     if let Some(b) = hdr {
-        // white for SDR, then one band per stop above SDR white: white too, or (Visualize HDR
+        // neutral for SDR, then one band per stop above SDR white: neutral too, or (Visualize HDR
         // range on) in its colours; the row is revealed as it opens
         let p = &p.with_clip_rect(Rect::from_min_max(pos2(r.left(), plot.bottom()), pos2(r.right(), plot.bottom() + legend)));
         let bar = |a: f32, z: f32, c: Color32| p.rect_filled(Rect::from_min_max(pos2(a, plot.bottom() + 2.0), pos2(z, plot.bottom() + 7.0)), 0.0, c);
-        let white = Color32::from_rgb(228, 228, 230);
-        bar(plot.left(), x0 - 1.0, white);
+        let neutral = t.plot_line;
+        bar(plot.left(), x0 - 1.0, neutral);
         let stops = b.stops.round().max(1.0) as usize;
         let bands = lightcraft_pipeline::visualize::HDR_BANDS;
         let colours = app.ui.hdr_visualize;
         for k in 0..stops {
-            let c = if colours { bands.get(k).or(bands.last()).copied().unwrap_or([255, 255, 255]) } else { [228, 228, 230] };
+            let c = if colours {
+                // the colours Visualize HDR range paints into the photo
+                let [r, g, b] = bands.get(k).or(bands.last()).copied().unwrap_or([255, 255, 255]);
+                Color32::from_rgb(r, g, b)
+            } else {
+                neutral
+            };
             let (a, z) = (x0 + (plot.right() - x0) * k as f32 / stops as f32, x0 + (plot.right() - x0) * (k + 1) as f32 / stops as f32);
-            bar(a + 1.0, z - 1.0, Color32::from_rgb(c[0], c[1], c[2]));
+            bar(a + 1.0, z - 1.0, c);
         }
         let y = plot.bottom() + 18.0;
+        // SDR/HDR range labels drawn inside the plot: an exact size, not a type role
         p.text(pos2((plot.left() + x0) / 2.0, y), Align2::CENTER_CENTER, crate::i18n::tr("SDR"), t.font(12.5), t.text_label);
         p.text(pos2((x0 + plot.right()) / 2.0, y), Align2::CENTER_CENTER, crate::i18n::tr("HDR"), t.font(12.5), t.text_label);
         let info = Rect::from_center_size(pos2(plot.right() - 16.0, y), vec2(14.0, 14.0));
@@ -179,7 +194,7 @@ pub(crate) fn histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId)
                 "hdrHistogramInfo",
                 info,
                 crate::panels::detail::host::Target::new(crate::i18n::tr("About the HDR histogram")).tooltip(crate::i18n::tr(
-                    "Left: the standard (SDR) range up to SDR white. Right: the HDR range, one band per stop above SDR white (the orange line: the HDR headroom). With Visualize HDR range on, the bands take its colours.",
+                    "Left: the standard (SDR) range up to SDR white. Right: the HDR range, one band per stop above SDR white (the marked line: the HDR headroom). With Visualize HDR range on, the bands take its colours.",
                 )),
             );
         }
@@ -194,20 +209,20 @@ pub(crate) fn histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId)
                 let x = x0 + (plot.right() - x0) * k as f32 / stops as f32;
                 let mut y = plot.top();
                 while y < plot.bottom() {
-                    p.line_segment([pos2(x, y), pos2(x, (y + 5.0).min(plot.bottom()))], Stroke::new(1.0, Color32::from_gray(150)));
+                    p.line_segment([pos2(x, y), pos2(x, (y + 5.0).min(plot.bottom()))], Stroke::new(1.0, t.plot_mark));
                     y += 9.0;
                 }
             }
-            p.line_segment([pos2(x0, plot.top()), pos2(x0, plot.bottom())], Stroke::new(1.5, Color32::from_gray(160)));
+            p.line_segment([pos2(x0, plot.top()), pos2(x0, plot.bottom())], Stroke::new(1.5, t.plot_mark));
             // the photo's headroom limit on the fixed scale: marked, the range past it dimmed
             let limit = app.session.develop_of(id).map_or(b.stops, |d| d.hdr.max_ev as f32);
             if limit.is_finite() && limit >= 0.0 && limit < b.stops - 0.05 {
                 let x = x0 + (plot.right() - x0) * (limit / b.stops).clamp(0.0, 1.0);
-                p.rect_filled(Rect::from_min_max(pos2(x, plot.top()), plot.max), 0.0, Color32::from_black_alpha(70));
-                p.line_segment([pos2(x, plot.top()), pos2(x, plot.bottom())], Stroke::new(1.0, Color32::from_rgb(230, 150, 60)));
+                p.rect_filled(Rect::from_min_max(pos2(x, plot.top()), plot.max), 0.0, t.shade(70));
+                p.line_segment([pos2(x, plot.top()), pos2(x, plot.bottom())], Stroke::new(1.0, t.caution));
             }
         }
-        flow.paint_curve(p, plot, &h);
+        flow.paint_curve(p, &t, plot, &h);
     }
     // a right click opens the scope menu and leaves the clipping warnings alone
     let mut clicked = live && resp.clicked() && !resp.secondary_clicked();

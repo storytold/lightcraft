@@ -115,8 +115,13 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
             node.set_live(egui::accesskit::Live::Polite);
         });
         let p = ui.painter();
-        p.rect_filled(all, 0.0, egui::Color32::from_black_alpha(120));
-        let galley = p.layout(pending.message.clone(), t.font(15.0), t.text, (all.width() - 80.0).clamp(200.0, 720.0));
+        p.rect_filled(all, 0.0, t.shade(120));
+        let galley = p.layout(
+            pending.message.clone(),
+            crate::theme::Tokens::role(ui, craft::theme::TypeRole::Heading),
+            t.text,
+            (all.width() - 80.0).clamp(200.0, 720.0),
+        );
         let r = egui::Rect::from_center_size(all.center(), egui::vec2(galley.size().x + 48.0, galley.size().y + 32.0));
         p.rect_filled(r, 8.0, t.chrome);
         p.rect_stroke(r, 8.0, egui::Stroke::new(1.0, t.divider), egui::StrokeKind::Inside);

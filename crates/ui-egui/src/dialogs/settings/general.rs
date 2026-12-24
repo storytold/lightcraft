@@ -5,11 +5,19 @@ use super::{LightcraftApp, RichText, StartupView, Tokens, json};
 
 pub(super) fn general_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     row(ui, t, "Language", |ui| {
-        // each language by its own name (the catalogs keep the names as they are), keyed by its code
-        let languages: Vec<_> = crate::i18n::Locale::for_picker().into_iter().map(|language| (language, language.name(), language.code())).collect();
-        if let Some(language) = crate::widgets::boxed_menu_dropdown(ui, "settingsLanguage", "Language", &languages, app.ui.language, 150.0) {
-            app.ui.language = language;
-            crate::i18n::set_language(language);
+        // "Sync with System" first (as Appearance has it), then each language by its own name (the
+        // catalogs keep the names as they are), keyed by its code
+        let languages: Vec<_> = std::iter::once((None, "Sync with System", "system"))
+            .chain(crate::i18n::Locale::for_picker().into_iter().map(|language| (Some(language), language.name(), language.code())))
+            .collect();
+        let chosen = (!app.ui.follow_system_language).then_some(app.ui.language);
+        if let Some(choice) = crate::widgets::boxed_menu_dropdown(ui, "settingsLanguage", "Language", &languages, chosen, 150.0) {
+            app.ui.follow_system_language = choice.is_none();
+            match choice {
+                Some(language) => app.ui.language = language,
+                None => app.ui.resolve_language(),
+            }
+            crate::i18n::set_language(app.ui.language);
         }
     });
     library_launch_section(app, ui, t);
@@ -31,7 +39,7 @@ pub(super) fn general_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens
         choices(
             ui,
             "settingsStartup",
-            &[(StartupView::Last, "Last view"), (StartupView::Grid, "Photo Grid"), (StartupView::Detail, "Detail View")],
+            &[(StartupView::Last, "Last view"), (StartupView::Grid, "Grid"), (StartupView::Detail, "Detail View")],
             &mut app.ui.settings.startup_view,
         );
     });
@@ -88,7 +96,7 @@ pub(super) fn general_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens
     hint(
         ui,
         t,
-        "A missing photo is looked for at the same path on the other drives (another drive letter, or another disk under /media or /Volumes). A file there is relinked when its size and the capture time in its header match, or, with the whole-file comparison, when its content is the one the library knows. A file that can't be confirmed (taken at another time, on several drives, or for a photo from a Lightroom catalog that gave no size or content) is left for you to check with Locate. File ▸ Find Missing Photos on Other Drives runs it any time.",
+        "A missing photo is looked for at the same path on the other drives (another drive letter, or another disk under /media or /Volumes). A file there is relinked when its size and the capture time in its header match, or, with the whole-file comparison, when its content is the one the library knows. A file that can't be confirmed (taken at another time, on several drives, or for a photo from a Lightroom catalog that gave no size or content) is left for you to check with Locate. File → Find Missing Photos on Other Drives runs it any time.",
     );
 }
 

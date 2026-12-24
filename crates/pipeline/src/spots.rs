@@ -690,8 +690,7 @@ pub struct SpotLayout {
     pub opacity: f32,
     /// Heal / Remove (tone from the surroundings) rather than Clone or Fill.
     pub heal: bool,
-    /// Content-aware Fill: the stroke is rebuilt from the box around it (CPU only; the GPU
-    /// renderer leaves photos with a Fill spot to the CPU).
+    /// Content-aware Fill: the stroke is rebuilt on the CPU from the box around it.
     pub fill: bool,
 }
 

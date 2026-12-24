@@ -7,11 +7,11 @@
 
 use std::sync::Arc;
 
-use lightcraft_develop::{DevelopSettings, Mask, MaskComponent, MaskOp, MaskShape};
+use lightcraft_develop::{DevelopSettings, Mask, MaskComponent, MaskOp, MaskShape, Spot, SpotMode};
 use lightcraft_geom::Point;
 use lightcraft_gpu::{Fallback, Fault};
-use lightcraft_pipeline::{RenderRequest, SourceInfo, render};
-use lightcraft_raster::Rgba8;
+use lightcraft_pipeline::{DeepSamples, OutputDepth, RenderRequest, SourceInfo, render};
+use lightcraft_raster::{Rgb32f, Rgba8};
 
 fn mean_abs_diff(a: &Rgba8, b: &Rgba8) -> f64 {
     let sum: u64 = a.data.iter().zip(&b.data).map(|(p, q)| (0..3).map(|c| p[c].abs_diff(q[c]) as u64).sum::<u64>()).sum();
@@ -48,7 +48,8 @@ fn failed_gpu_renders_fall_back_with_a_reason() {
     let mut s = DevelopSettings::default();
     s.light.exposure = 0.3;
     s.effects.clarity = 20.0;
-    masked(&mut s, 4);
+    masked(&mut s, 2);
+    s.masks[0].adjust.moire = 40.0;
     let req = RenderRequest::fit(w, h);
     let cpu = render(&src, &info, &s, &req).image;
     let ok = |what: &str| {
@@ -70,19 +71,31 @@ fn failed_gpu_renders_fall_back_with_a_reason() {
         }
     };
 
-    // the output itself is over the limit: refused up front, the GPU stays in use
-    lightcraft_gpu::inject_fault(Fault::Limit(1 << 20));
-    let why = failed("output over the limit");
+    // A binding too small for even one row is still a recoverable limit error.
+    lightcraft_gpu::inject_fault(Fault::Limit(1024));
+    let why = failed("one row over the limit");
     assert!(why.contains("limit"), "{why}");
     assert!(lightcraft_gpu::available(), "a limit is no device failure");
 
-    // the output fits but the mask planes (4 masks: 4 planes in one buffer) don't: caught when the
-    // buffer is created, without a device error, and the GPU stays in use
-    lightcraft_gpu::inject_fault(Fault::Limit((w * h * 3 * 4 + 1024) as u64));
-    let why = failed("mask planes over the limit");
-    assert!(why.contains("exceeds"), "{why}");
-    assert!(lightcraft_gpu::available(), "{:?}", lightcraft_gpu::unavailable_reason());
+    // The RGB image exceeds the first limit. Only the packed alpha and chroma planes exceed the second.
+    for limit in [1 << 20, (w * h * 3 * 4 + 1024) as u64] {
+        lightcraft_gpu::inject_fault(Fault::Limit(limit));
+        ok("banded output");
+    }
     ok("after the limit faults");
+
+    // A view's render (with a stage cache) over the limit is not banded: it falls back to the CPU, which reuses the
+    // view's cached stages instead of redoing the whole CPU preparation on every slider frame.
+    let cache = lightcraft_pipeline::StageCache::default();
+    for limit in [1 << 20, (w * h * 3 * 4 + 1024) as u64] {
+        lightcraft_gpu::inject_fault(Fault::Limit(limit));
+        match lightcraft_gpu::try_render(&src, &info, &s, &req, Some(&cache)) {
+            Err(Fallback::Failed(why)) => assert!(why.contains("limit"), "{why}"),
+            other => panic!("a cached view over the limit falls back to the CPU: {:?}", other.map(|_| ())),
+        }
+        assert!(lightcraft_gpu::available(), "a limit is no device failure");
+    }
+    ok("after the cached-view limit faults");
 
     // a device (validation) error: captured by the render's error scope; the GPU is not used again
     // on this thread — other threads keep it (a simulated failure, not a real one)
@@ -106,29 +119,55 @@ fn failed_gpu_renders_fall_back_with_a_reason() {
     assert!(!lightcraft_gpu::available());
     lightcraft_gpu::reset_failures();
     ok("after dropped work");
-    // ... and the float render, where a cleared word would pass for a valid 0
-    lightcraft_gpu::inject_fault(Fault::DropWork);
-    let hdr = RenderRequest { depth: lightcraft_pipeline::OutputDepth::F32Hdr, ..req };
-    match lightcraft_gpu::try_render(&src, &info, &s, &hdr, None) {
-        Err(Fallback::Failed(why)) => assert!(why.contains("incomplete"), "an unwritten float image must not be returned: {why}"),
-        other => panic!("a float render with dropped work is redone on the CPU: {:?}", other.map(|_| ())),
-    }
-    lightcraft_gpu::reset_failures();
-    ok("after dropped float work");
+    check_deep_failures(&src, &info, &s, &req);
+    ok("after dropped deep work");
 
-    // a black photo is still rendered (on the CPU, to be sure)
-    let black = Arc::new(lightcraft_raster::Rgb32f::from_fn(256, 256, |_, _| [0.0; 3]));
-    let s0 = DevelopSettings::default();
-    match lightcraft_gpu::try_render(&black, &info, &s0, &RenderRequest::fit(256, 256), None) {
+    check_black_output(&info);
+
+    // Content-aware Fill renders on the GPU at export depth too (its boxes are patched on the CPU).
+    s.spots.push(Spot { mode: SpotMode::Fill, points: vec![Point::new(0.5, 0.5)], ..Default::default() });
+    let deep = RenderRequest { depth: OutputDepth::U16, ..req };
+    assert!(lightcraft_gpu::try_render(&src, &info, &s, &deep, None).is_ok());
+}
+
+fn check_deep_failures(src: &Arc<Rgb32f>, info: &SourceInfo, s: &DevelopSettings, req: &RenderRequest) {
+    // Deep readback must distinguish a cleared word from a written black sample at every depth.
+    for depth in [OutputDepth::F32Hdr, OutputDepth::U16, OutputDepth::F32Linear] {
+        let deep = RenderRequest { depth, ..*req };
+        lightcraft_gpu::inject_fault(Fault::Limit(1024));
+        let limited = lightcraft_gpu::try_render(src, info, s, &deep, None).err();
+        assert!(matches!(limited, Some(Fallback::Failed(ref why)) if why.contains("limit")), "{depth:?}: {limited:?}");
+        assert!(lightcraft_gpu::available(), "{depth:?}: a limit is recoverable");
+
+        lightcraft_gpu::inject_fault(Fault::DropWork);
+        let dropped = lightcraft_gpu::try_render(src, info, s, &deep, None).err();
+        assert!(matches!(dropped, Some(Fallback::Failed(ref why)) if why.contains("incomplete")), "{depth:?}: {dropped:?}");
+        assert!(!lightcraft_gpu::available(), "{depth:?}: incomplete work disables GPU rendering on this thread");
+        lightcraft_gpu::reset_failures();
+    }
+}
+
+fn check_black_output(info: &SourceInfo) {
+    // U8 still falls back for an entirely black preview. Deep SDR readback can validate written zeros.
+    let black = Arc::new(Rgb32f::filled(256, 256, [0.0; 3]));
+    let settings = DevelopSettings::default();
+    let black_req = RenderRequest::fit(256, 256);
+    match lightcraft_gpu::try_render(&black, info, &settings, &black_req, None) {
         Err(Fallback::Failed(why)) => assert!(why.contains("black"), "{why}"),
         other => panic!("a black result is redone on the CPU: {:?}", other.map(|_| ())),
     }
     assert!(lightcraft_gpu::last_fallback().unwrap_or_default().contains("black"));
     assert!(lightcraft_gpu::available());
-
-    // a request the GPU never renders is not a fallback
-    let deep = RenderRequest { depth: lightcraft_pipeline::OutputDepth::U16, ..RenderRequest::fit(256, 256) };
-    assert_eq!(lightcraft_gpu::try_render(&src, &info, &s, &deep, None).err(), Some(Fallback::NotTried));
+    for depth in [OutputDepth::U16, OutputDepth::F32Linear] {
+        let req = RenderRequest { depth, ..black_req };
+        let gpu = lightcraft_gpu::try_render(&black, info, &settings, &req, None).expect("written black export");
+        let deep = gpu.deep.expect("black export samples");
+        match (depth, deep.samples) {
+            (OutputDepth::U16, DeepSamples::U16(v)) => assert!(v.len() == 256 * 256 * 3 && v.iter().all(|&v| v == 0)),
+            (OutputDepth::F32Linear, DeepSamples::F32(v)) => assert!(v.len() == 256 * 256 * 3 && v.iter().all(|&v| v == 0.0)),
+            _ => panic!("{depth:?}: wrong sample format"),
+        }
+    }
 }
 
 #[test]
@@ -158,13 +197,14 @@ fn unfinished_crop_cannot_become_an_opaque_band() {
         }
     }
     assert_eq!(lightcraft_gpu::stage_bytes(&stages), 0, "a later edit could reuse the failed crop");
-    // Float exports use a separate readback and a different written marker.
-    let deep = RenderRequest { depth: lightcraft_pipeline::OutputDepth::F32Hdr, ..req };
-    lightcraft_gpu::inject_fault(Fault::PartialCrop);
-    let result = lightcraft_gpu::try_render(&src, &info, &s, &deep, Some(&stages));
-    lightcraft_gpu::reset_failures();
-    assert!(matches!(result, Err(Fallback::Failed(ref why)) if why.contains("incomplete")));
-    assert_eq!(lightcraft_gpu::stage_bytes(&stages), 0);
+    for depth in [OutputDepth::F32Hdr, OutputDepth::U16, OutputDepth::F32Linear] {
+        let deep = RenderRequest { depth, ..req };
+        lightcraft_gpu::inject_fault(Fault::PartialCrop);
+        let result = lightcraft_gpu::try_render(&src, &info, &s, &deep, Some(&stages)).err();
+        lightcraft_gpu::reset_failures();
+        assert!(matches!(result, Some(Fallback::Failed(ref why)) if why.contains("incomplete")), "{depth:?}: {result:?}");
+        assert_eq!(lightcraft_gpu::stage_bytes(&stages), 0, "{depth:?}: a later edit could reuse the failed crop");
+    }
     let retry = lightcraft_gpu::try_render(&src, &info, &s, &req, Some(&stages)).expect("healthy render");
     assert!(retry.image.data.iter().all(|p| p[0] > 0 && p[3] == 255));
 }

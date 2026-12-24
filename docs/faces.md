@@ -104,6 +104,16 @@ vector per face. A bad entry is reported in Settings ▸ Faces and skipped; the 
 (Add a model file…) is recognised by its hash and gets the terms you wrote. Models you cannot or do not want to list can
 still be added by file; non-commercial models are never offered by the built-in list.
 
+A download waits in the `.downloads` folder inside the models folder, under a file name LightCraft makes from the end of
+its address (for a catalog entry; the built-in models have fixed names). Anything after `?` or `#` is dropped, only
+letters, digits, `.`, `_` and `-` are kept, and the name is cut at 80 characters. If the result does not end in `.onnx`,
+is just `.onnx` or starts with a dot, the name is `model.onnx`. So `a+b.onnx` and `ab.onnx` get the same name, and so do all
+addresses that do not end in a usable `.onnx` name. Names are compared ignoring upper and lower case.
+
+Models whose downloads get the same name are downloaded one at a time: while one is downloading or waiting to be installed,
+starting another in the same LightCraft session is refused. Separate sessions (the desktop app, the CLI and the MCP server
+running at once) do not know of each other's downloads, and nothing stops them from using the same file.
+
 The models folder is `<config>/models` (`%APPDATA%\LightCraft\models` on Windows, `~/Library/Application Support/LightCraft/models`
 on macOS, `~/.config/lightcraft/models` on Linux), or `$LIGHTCRAFT_FACE_MODELS`. The desktop app, the CLI and the MCP
 server share it.
@@ -228,8 +238,11 @@ a ResNet-100 (so it is not the accuracy choice its size suggests). InsightFace's
 
 **Photo ▸ Metadata ▸ Detect Faces** (`faces.detect`) runs the YuNet detector on the selected photos and adds what it finds as
 unnamed face boxes, in one undo step. A new run replaces earlier detections; boxes that came from XMP, or that you drew or
-named, are never touched (and a face that already has one is not boxed a second time), and no sidecar is written. It looks at the photo upright and uncropped with default settings,
-so your edits and crops do not matter. `apply: false` only reports. It finds faces of about 10 pixels and up in a
+named, are never touched (and a face that already has one is not boxed a second time), and no sidecar is written.
+If the camera got the orientation wrong, use **Rotate Left** or **Rotate Right** before running Detect Faces.
+The detector follows those turns and ignores crops and other edits. It reports boxes and landmarks in the original
+EXIF-oriented photo coordinates, the same frame used by XMP regions. `apply: false` only reports.
+It finds faces of about 10 pixels and up in a
 640-pixel version of the photo (so very small faces in a large group photo can be missed; looking at tiles is planned).
 The detector's output matches OpenCV's own YuNet on a 45-photo public-domain test set (97 of 99 faces found by both,
 mean box overlap 0.97), including marble busts and paintings, with no false boxes on the landscape and architecture

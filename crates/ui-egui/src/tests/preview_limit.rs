@@ -402,8 +402,8 @@ mod in_the_loupe {
         h.request("engine.execute", json!({"command": "view.zoom100"}), T);
         h.settle(SETTLE);
         let view = h.app.region_view.expect("a window render");
-        let tile = h.app.renderer.textures.get(&Slot::Region).and_then(|t| t.pixels.clone()).expect("tile pixels");
-        let main = h.app.renderer.textures.get(&Slot::Main).and_then(|t| t.pixels.clone()).expect("main pixels");
+        let tile = h.app.renderer.textures.get(&Slot::Region).and_then(crate::render::Tex::cpu_image).expect("tile pixels");
+        let main = h.app.renderer.textures.get(&Slot::Main).and_then(crate::render::Tex::cpu_image).expect("main pixels");
         let mean_difference = |offset: usize| {
             let (mut sum, mut n) = (0.0f32, 0.0f32);
             for j in (8..tile.size[1] - 8).step_by(37) {
@@ -1560,7 +1560,9 @@ mod in_the_loupe {
     #[test]
     fn with_the_screen_profile_the_window_is_drawn() {
         let (_fx, mut h, native) = detail();
-        h.app.services.screen_profile = Some(Box::new(|| Some(lightcraft_codecs::icc::write_named(lightcraft_codecs::NamedSpace::DisplayP3))));
+        h.app.services.screen_profile = Some(crate::ScreenProfile::Poll(Box::new(|| {
+            Some(std::sync::Arc::new(lightcraft_codecs::icc::write_named(lightcraft_codecs::NamedSpace::DisplayP3)))
+        })));
         h.step();
         assert!(h.app.ui.settings.display_profile.is_empty(), "no profile chosen");
         assert!(h.app.renderer.display_id().is_some(), "the screen's profile is in use");
@@ -1657,8 +1659,8 @@ mod in_the_loupe {
         h.step();
         for i in 0..2u8 {
             let view = h.app.compare_windows[i as usize].expect("a window");
-            let tile = h.app.renderer.textures.get(&Slot::CompareRegion(i)).and_then(|t| t.pixels.clone()).expect("tile pixels");
-            let main = h.app.renderer.textures.get(&Slot::Compare(i)).and_then(|t| t.pixels.clone()).expect("pane pixels");
+            let tile = h.app.renderer.textures.get(&Slot::CompareRegion(i)).and_then(crate::render::Tex::cpu_image).expect("tile pixels");
+            let main = h.app.renderer.textures.get(&Slot::Compare(i)).and_then(crate::render::Tex::cpu_image).expect("pane pixels");
             let mean_difference = |offset: usize| {
                 let (mut sum, mut n) = (0.0f32, 0.0f32);
                 for j in (8..tile.size[1] - 8).step_by(37) {
@@ -1715,15 +1717,18 @@ mod in_the_loupe {
     }
 }
 
-// Build Standard-Sized Previews on Automatic: the loupe's size once one was drawn (the engine's standard), the
-// standard 2560 px in a fresh session, not the engine's 2048 px minimum a fit view would render again over
-// (CodeRabbit on #3077); a chosen limit as is
+// Build Standard-Sized Previews on Automatic: the standard 2560 px, not the engine's 2048 px minimum a fit
+// view would render again over (CodeRabbit on #3077), or the loupe's size when bigger; a chosen limit as is.
+// The same with or without a loupe drawn, so a fresh session's build skips the previews an earlier
+// session's background preparation made (#3947)
 #[test]
 fn standard_build_keeps_the_standard_size_before_a_loupe_was_drawn() {
     use crate::menubar::standard_build_params;
     use serde_json::json;
     assert_eq!(standard_build_params(&with_limit(0), 0), json!({"size": "standard", "edge": STANDARD_PREVIEW_EDGE}));
-    assert_eq!(standard_build_params(&with_limit(0), 2400), json!({"size": "standard"}));
+    assert_eq!(standard_build_params(&with_limit(0), 2400), json!({"size": "standard", "edge": STANDARD_PREVIEW_EDGE}));
+    assert_eq!(standard_build_params(&with_limit(0), 3000), json!({"size": "standard", "edge": 3000}));
+    assert_eq!(standard_build_params(&with_limit(0), 50_000), json!({"size": "standard", "edge": 8192}));
     assert_eq!(standard_build_params(&with_limit(3840), 0), json!({"size": "standard", "edge": 3840}));
     assert_eq!(standard_build_params(&with_limit(3840), 2400), json!({"size": "standard", "edge": 3840}));
 }

@@ -1,5 +1,5 @@
-//! Process V27 (#1371): global Blacks on a raw moves the shadows in even steps, with the raw's own camera curve, the
-//! fitted default curve or the generic curve; V1 to V26 keep their Blacks.
+//! Process V30 (#1371): global Blacks on a raw moves the shadows in even steps, with the raw's own camera curve, the
+//! fitted default curve or the generic curve; V1 to V28 keep their Blacks.
 
 use lightcraft_develop::{DevelopSettings, Process, ProcessVersion, controls};
 use lightcraft_raster::Rgb32f;
@@ -78,18 +78,18 @@ fn deep(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> Vec<u16> {
 /// Follow the same shadow pixels throughout the sweep. Including already black
 /// pixels would hide a stalled response, and reselecting would change the sample.
 #[test]
-fn v27_blacks_move_raw_shadows_evenly() {
+fn v30_blacks_move_raw_shadows_evenly() {
     let src = scene(1.0);
     for info in [raw(), camera_look(), default_curve()] {
         let at = |process, b| luma(&src, &info, &settings(process, &[("light.blacks", b)]));
-        let base = at(Process::V26, 0.0);
-        assert_eq!(base, at(Process::V27, 0.0));
+        let base = at(Process::V28, 0.0);
+        assert_eq!(base, at(Process::V30, 0.0));
         let band: Vec<_> = (0..base.len()).filter(|&i| (24.0..56.0).contains(&base[i])).collect();
         let sweep = |process| {
             let mut clipped = 0;
             [-100., -75., -50., -25., 0., 25., 50., 75., 100.].map(|b| {
                 let edited = at(process, b);
-                if process == Process::V27 && b <= 0.0 {
+                if process == Process::V30 && b <= 0.0 {
                     let zeros = edited.iter().filter(|&&y| y == 0.0).count();
                     if b > -100.0 {
                         assert!(zeros < clipped, "clipping stalled at {b}: {zeros} vs {clipped}");
@@ -99,10 +99,10 @@ fn v27_blacks_move_raw_shadows_evenly() {
                 band.iter().map(|&i| edited[i]).sum::<f32>() / band.len() as f32
             })
         };
-        let old = sweep(Process::V26);
-        let new = sweep(Process::V27);
+        let old = sweep(Process::V28);
+        let new = sweep(Process::V30);
         let name = (info.camera_tone.is_some(), info.default_tone.is_some());
-        eprintln!("(camera, default curve) = {name:?}: V26 {old:.2?}, V27 {new:.2?}");
+        eprintln!("(camera, default curve) = {name:?}: V28 {old:.2?}, V30 {new:.2?}");
         let steps: Vec<_> = new.windows(2).map(|w| w[1] - w[0]).collect();
         let mean = (new[8] - new[0]) / 8.0;
         assert!(mean > 5.0 && steps.iter().all(|&d| (0.5 * mean..1.5 * mean).contains(&d)), "{name:?}: {steps:?}");
@@ -122,38 +122,38 @@ fn gradient(adjust: lightcraft_develop::LocalAdjustments) -> lightcraft_develop:
     }
 }
 
-/// V27 changes global Blacks on raws only: masked Blacks, the ProRAW chain and rendered images render as on
-/// V26, while global Blacks on a raw outside the ProRAW chain does change.
+/// V30 changes global Blacks on raws only: masked Blacks, the ProRAW chain and rendered images render as on
+/// V28, while global Blacks on a raw outside the ProRAW chain does change.
 #[test]
-fn v27_keeps_local_proraw_and_display_blacks() {
+fn v30_keeps_local_proraw_and_display_blacks() {
     let src = scene(1.0);
     for info in [camera_look(), raw(), default_curve(), crate::tests_proraw::proraw_info(), SourceInfo::default()] {
         let even = info.raw && info.proraw.is_none();
         let at = |p: Process, s: &DevelopSettings| deep(&src, &info, &DevelopSettings { process: p.version(), ..s.clone() });
         for amount in [-50., 50.] {
-            let mut s = settings(Process::V26, &[("light.blacks", amount)]);
-            let edited = at(Process::V26, &s);
-            assert_ne!(edited, at(Process::V26, &settings(Process::V26, &[])), "{amount}");
-            assert_eq!(at(Process::V27, &s) != edited, even, "global Blacks {amount}");
+            let mut s = settings(Process::V28, &[("light.blacks", amount)]);
+            let edited = at(Process::V28, &s);
+            assert_ne!(edited, at(Process::V28, &settings(Process::V28, &[])), "{amount}");
+            assert_eq!(at(Process::V30, &s) != edited, even, "global Blacks {amount}");
             if even {
                 s.light.blacks = 0.0;
                 s.masks = vec![gradient(lightcraft_develop::LocalAdjustments { blacks: amount, ..Default::default() })];
-                let masked = at(Process::V26, &s);
-                assert_ne!(masked, at(Process::V26, &settings(Process::V26, &[])), "masked {amount}");
-                assert_eq!(at(Process::V27, &s), masked, "masked Blacks {amount}");
+                let masked = at(Process::V28, &s);
+                assert_ne!(masked, at(Process::V28, &settings(Process::V28, &[])), "masked {amount}");
+                assert_eq!(at(Process::V30, &s), masked, "masked Blacks {amount}");
             }
         }
     }
 }
 
 /// 16-bit samples of renders with global Blacks (and Contrast) set, on every kind of raw and a rendered image, for
-/// processes up to V26.
+/// processes up to V28.
 fn locked_samples() -> Vec<[u16; 3]> {
     const AT: [(usize, usize); 6] = [(20, 20), (60, 100), (110, 180), (180, 260), (263, 210), (400, 60)];
     let src = scene(1.0);
     let mut out = Vec::new();
     for info in [raw(), camera_look(), default_curve(), crate::tests_proraw::proraw_info(), SourceInfo::default()] {
-        for process in [Process::V4, Process::V17, Process::V18, Process::V24, Process::V26] {
+        for process in [Process::V4, Process::V17, Process::V18, Process::V24, Process::V26, Process::V28] {
             for blacks in [-60.0, 40.0] {
                 let v = deep(&src, &info, &settings(process, &[("light.blacks", blacks), ("light.contrast", 20.0)]));
                 for (x, y) in AT {
@@ -166,11 +166,11 @@ fn locked_samples() -> Vec<[u16; 3]> {
     out
 }
 
-/// V1 to V26 render global Blacks exactly as main did before the even Blacks (V1 to V24 samples captured at
-/// d40eeca51; V26's, which bounds white balance only at extreme tint, match V24's here), a saved 25 renders as V24,
-/// and V27 takes the even Blacks.
+/// V1 to V28 render global Blacks exactly as main did before the even Blacks (V1 to V24 samples captured at
+/// d40eeca51, V28's at 325a11d72; V26's, which bounds white balance only at extreme tint, match V24's here), a
+/// saved 25 renders as V24, a saved 27 as V26 and a saved 29 as V28, and V30 takes the even Blacks.
 #[test]
-fn processes_before_v27_keep_their_blacks() {
+fn processes_before_v30_keep_their_blacks() {
     let got = locked_samples();
     assert_eq!(got.len(), LOCKED.len(), "{got:?}");
     let worst = got.iter().zip(&LOCKED).flat_map(|(g, w)| (0..3).map(move |k| g[k].abs_diff(w[k]))).max().unwrap_or(0);
@@ -187,14 +187,18 @@ fn processes_before_v27_keep_their_blacks() {
             deep(&src, &info, &s)
         };
         assert_eq!(at(ProcessVersion(25)), at(Process::V24.version()), "a saved 25 renders as V24");
-        assert_ne!(at(Process::V27.version()), at(Process::V26.version()));
+        assert_eq!(at(ProcessVersion(27)), at(Process::V26.version()), "a saved 27 renders as V26");
+        assert_eq!(at(ProcessVersion(29)), at(Process::V28.version()), "a saved 29 renders as V28");
+        assert_ne!(at(Process::V30.version()), at(Process::V28.version()));
     }
 }
 
 #[rustfmt::skip]
-const LOCKED: [[u16; 3]; 300] = [
+const LOCKED: [[u16; 3]; 360] = [
     [1, 1, 1], [4, 2, 1], [0, 7, 10], [32, 6, 31], [0, 10648, 13262], [33221, 33221, 33221],
     [7403, 7403, 7403], [10621, 6563, 3775], [0, 8542, 10770], [13144, 4527, 12836], [0, 18040, 22010], [34949, 34949, 34949],
+    [1, 1, 1], [4, 2, 1], [0, 7, 10], [32, 6, 31], [0, 10648, 13262], [33221, 33221, 33221],
+    [7403, 7403, 7403], [10625, 6561, 3768], [0, 8542, 10770], [13143, 4528, 12835], [0, 18040, 22010], [34949, 34949, 34949],
     [1, 1, 1], [4, 2, 1], [0, 7, 10], [32, 6, 31], [0, 10648, 13262], [33221, 33221, 33221],
     [7403, 7403, 7403], [10625, 6561, 3768], [0, 8542, 10770], [13143, 4528, 12835], [0, 18040, 22010], [34949, 34949, 34949],
     [1, 1, 1], [4, 2, 1], [0, 7, 10], [32, 6, 31], [0, 10648, 13262], [33221, 33221, 33221],
@@ -213,10 +217,14 @@ const LOCKED: [[u16; 3]; 300] = [
     [629, 629, 629], [2296, 857, 234], [0, 2725, 3931], [8823, 1356, 8563], [0, 23805, 29158], [43958, 43958, 43958],
     [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 15531, 20211], [40542, 40542, 40542],
     [629, 629, 629], [2296, 857, 234], [0, 2725, 3931], [8823, 1356, 8563], [0, 23805, 29158], [43958, 43958, 43958],
+    [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 15531, 20211], [40542, 40542, 40542],
+    [629, 629, 629], [2296, 857, 234], [0, 2725, 3931], [8823, 1356, 8563], [0, 23805, 29158], [43958, 43958, 43958],
     [1, 1, 1], [4, 2, 1], [0, 7, 10], [32, 6, 31], [0, 10648, 13262], [33221, 33221, 33221],
     [7403, 7403, 7403], [10621, 6563, 3775], [0, 8542, 10770], [13144, 4527, 12836], [0, 18040, 22010], [34949, 34949, 34949],
     [1, 1, 1], [4, 2, 1], [0, 7, 10], [32, 6, 31], [0, 10648, 13262], [33221, 33221, 33221],
     [7403, 7403, 7403], [10625, 6561, 3768], [0, 8542, 10770], [13143, 4528, 12835], [0, 18040, 22010], [34949, 34949, 34949],
+    [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 11726, 15769], [46609, 46609, 46609],
+    [25, 25, 25], [25, 25, 25], [25, 25, 25], [1843, 0, 1742], [0, 20507, 25221], [49022, 49022, 49022],
     [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 11726, 15769], [46609, 46609, 46609],
     [25, 25, 25], [25, 25, 25], [25, 25, 25], [1843, 0, 1742], [0, 20507, 25221], [49022, 49022, 49022],
     [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 11726, 15769], [46609, 46609, 46609],
@@ -233,8 +241,12 @@ const LOCKED: [[u16; 3]; 300] = [
     [0, 0, 0], [0, 0, 0], [0, 3177, 4421], [12970, 0, 12599], [14057, 28622, 33255], [44853, 44853, 44853],
     [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 23392, 28344], [43425, 43425, 43425],
     [0, 0, 0], [0, 0, 0], [0, 3177, 4421], [12970, 0, 12599], [14057, 28622, 33255], [44853, 44853, 44853],
+    [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 23392, 28344], [43425, 43425, 43425],
+    [0, 0, 0], [0, 0, 0], [0, 3177, 4421], [12970, 0, 12599], [14057, 28622, 33255], [44853, 44853, 44853],
     [149, 149, 149], [502, 224, 104], [0, 696, 1043], [3063, 545, 2940], [0, 14658, 18007], [33741, 33741, 33741],
     [203, 203, 203], [684, 305, 141], [0, 946, 1416], [3948, 736, 3809], [0, 15888, 19463], [33741, 33741, 33741],
+    [149, 149, 149], [502, 224, 104], [0, 696, 1043], [3062, 546, 2940], [0, 14658, 18007], [33741, 33741, 33741],
+    [203, 203, 203], [684, 305, 141], [0, 946, 1416], [3947, 736, 3809], [0, 15888, 19463], [33741, 33741, 33741],
     [149, 149, 149], [502, 224, 104], [0, 696, 1043], [3062, 546, 2940], [0, 14658, 18007], [33741, 33741, 33741],
     [203, 203, 203], [684, 305, 141], [0, 946, 1416], [3947, 736, 3809], [0, 15888, 19463], [33741, 33741, 33741],
     [149, 149, 149], [502, 224, 104], [0, 696, 1043], [3062, 546, 2940], [0, 14658, 18007], [33741, 33741, 33741],

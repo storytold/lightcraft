@@ -1,8 +1,8 @@
 // The per-pixel stage: a straight port of `lightcraft_pipeline::finish` (keep in step with it).
 // Bindings: img (rgb, pre-exposure), log_l, base, clar, tex, dark, masks (NMASK planes, then the
 // blurred chromaticity when HAS_CHROMA), aux
-// (tone LUT | chroma curve | sRGB LUT | curve LUTs | mask terms | light operator tables), out (packed RGBA8; a float render:
-// three words per pixel, see `F_DEEP`).
+// (tone LUT | chroma curve | sRGB LUT | curve LUTs | mask terms | light operator tables), out
+// (packed RGBA8 or three words per pixel for a deep render, see `F_DEEP`).
 
 // `lightcraft_pipeline::finish::PAINT_LEVEL`: where a painted corner settles, as a fraction of white.
 const PAINT_LEVEL: f32 = 0.08;
@@ -40,6 +40,48 @@ fn chroma_scale(o: f32) -> f32 {
     return a + (b - a) * t;
 }
 
+// `finish::chroma_envelope`: bounds from each node, and from where q' = rise on a rising interval.
+fn chroma_envelope(fit: f32, x: f32, p: f32, rise: f32, fall: f32) -> f32 {
+    var q = fit;
+    var prev = 0.0;
+    for (var j = 0u; j < CHROMA_N; j++) {
+        let t = f32(j);
+        let k = aux[TONE_N + j];
+        if (x > t) {
+            q = min(q, max(t * k + (x - t) * rise, x * k));
+        } else if (t < p) {
+            q = min(q, max(t * k + (t - x) * fall, (p - x) * (t * k) / (p - t)));
+        }
+        let delta = k - prev;
+        if (j > 0u && delta > 0.0 && x > t - 1.0) {
+            let u = (k + t * delta - rise) / (2.0 * delta);
+            if (u > 0.0 && u < 1.0 && x >= t - u) {
+                q = min(q, (t - u) * (k - u * delta) + (x - (t - u)) * rise);
+            }
+        }
+        prev = k;
+    }
+    return q;
+}
+
+// `finish::monotone_chroma`: the camera chroma bounded along the colour ray.
+fn monotone_chroma(ray: vec3<f32>, o: f32, peak: f32) -> vec3<f32> {
+    let s = mul3(mat_at(F_CHROMA_REF_M), ray);
+    let rise = 1.0 / max(-min(s.x, min(s.y, s.z)), 1e-9);
+    let fall = 1.0 / max(max(s.x, max(s.y, s.z)), 1e-9);
+    let n = f32(CHROMA_N - 1u);
+    let x = o * n;
+    // Preserve small endpoint scales, including the constant HDR extension.
+    let i = min(u32(min(x, n)), CHROMA_N - 2u);
+    let f = min(x, n) - f32(i);
+    var q = x * ((1.0 - f) * aux[TONE_N + i] + f * aux[TONE_N + i + 1u]);
+    if (rise < pf(F_CHROMA_NEED) || fall < pf(F_CHROMA_NEED + 1u)) {
+        q = chroma_envelope(q, x, peak * n, rise, fall);
+    }
+    q = min(q, max(peak - o, 0.0) * n / max(max(ray.x, max(ray.y, ray.z)), 1e-9));
+    return vec3<f32>(o) + ray * (q / n);
+}
+
 fn encode_srgb(v: f32) -> f32 {
     let o = pu(F_SRGB_OFF);
     let f = clamp(v, 0.0, 1.0) * f32(SRGB_N);
@@ -48,7 +90,7 @@ fn encode_srgb(v: f32) -> f32 {
     return aux[o + i] + (aux[o + i + 1u] - aux[o + i]) * t;
 }
 
-// `linear_to_srgb`: the exact sRGB curve, unbounded above 1 (a float render encodes with it).
+// `linear_to_srgb`: the exact sRGB curve, unbounded above 1 (deep renders encode with it).
 fn srgb_exact(v: f32) -> f32 {
     if (v <= 0.0031308) {
         return v * 12.92;
@@ -903,22 +945,24 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let w = pu(F_W);
     let h = pu(F_H);
     let x = gid.x;
-    let y = gid.y + pu(F_Y0);
+    let row = gid.y + pu(F_Y0);
     // Leave the output unwritten on incomplete geometry. The same check then
-    // rejects a display texture, an 8-bit readback and a float export.
+    // rejects a display texture, an 8-bit readback and a deep export.
     if (pu(F_GRID_DONE) != pu(F_GRID_GROUPS)) {
         return;
     }
-    if (x >= w || y >= h) {
+    if (x >= w || row >= h) {
         return;
     }
-    let i = y * w + x;
+    let i = row * w + x;
+    let y = row + pu(F_BAND_Y);
     let n = w * h;
     let gain = pf(F_GAIN);
     let ev = pf(F_EV);
     let peak = pf(F_PEAK);
     let hdr = peak > 1.0;
-    let deep = pu(F_DEEP) != 0u;
+    let depth = pu(F_DEEP);
+    let deep = depth != 0u;
     var c = vec3<f32>(img[3u * i], img[3u * i + 1u], img[3u * i + 2u]);
     if (gain != 1.0) {
         c = c * gain;
@@ -1097,19 +1141,25 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     } else {
         let yl = lum2020(c);
         let o = tone_apply(yl);
-        if (pu(F_RGB_TONE) != 0u) {
-            d = rgb_tone(c);
-        } else if (yl > 1e-9) {
-            d = c * o / yl;
-        }
-        let k = chroma_scale(o);
-        if (k != 1.0) {
-            d = vec3<f32>(o) + (d - vec3<f32>(o)) * k;
-        }
-        let mx = max(d.x, max(d.y, d.z));
-        if (mx > peak) {
-            let t = clamp((mx - peak) / max(mx - o, 1e-6), 0.0, 1.0);
-            d = d + (o - d) * t;
+        if (pu(F_MONOTONE_CHROMA) != 0u) {
+            if (yl > 1e-9) {
+                d = monotone_chroma(c / yl - vec3<f32>(1.0), o, peak);
+            }
+        } else {
+            if (pu(F_RGB_TONE) != 0u) {
+                d = rgb_tone(c);
+            } else if (yl > 1e-9) {
+                d = c * o / yl;
+            }
+            let k = chroma_scale(o);
+            if (k != 1.0) {
+                d = vec3<f32>(o) + (d - vec3<f32>(o)) * k;
+            }
+            let mx = max(d.x, max(d.y, d.z));
+            if (mx > peak) {
+                let t = clamp((mx - peak) / max(mx - o, 1e-6), 0.0, 1.0);
+                d = d + (o - d) * t;
+            }
         }
     }
 
@@ -1275,12 +1325,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         e = vec3<f32>(PROOF_DISP_R, PROOF_DISP_G, PROOF_DISP_B);
     }
     if (deep) {
-        // `finish_deep`: linear, 0..peak. The sign bit a value in that range leaves free says the
-        // word was written (`DEEP_WRITTEN`: `out` starts cleared, and 0 is a valid value).
+        // `finish_deep`: integer samples use the output transfer curve and round without dithering.
+        // Float samples stay linear up to peak (1 for SDR). The high bit marks every written word
+        // so valid zeros differ from the cleared output.
         let o3 = 3u * i;
         for (var k = 0u; k < 3u; k++) {
-            let v = select(0.0, min(srgb_linear(e[k]), peak), e[k] > 0.0);
-            out[o3 + k] = bitcast<u32>(v) | DEEP_WRITTEN;
+            var word = 0u;
+            if (e[k] > 0.0) {
+                if (depth == DEEP_U16) {
+                    word = u32(clamp(out_encode(e[k]), 0.0, 1.0) * 65535.0 + 0.5);
+                } else {
+                    word = bitcast<u32>(min(srgb_linear(e[k]), peak));
+                }
+            }
+            out[o3 + k] = word | DEEP_WRITTEN;
         }
         return;
     }
