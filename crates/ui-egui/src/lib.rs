@@ -211,6 +211,15 @@ pub struct LightcraftApp {
     egui_ctx: Option<egui::Context>,
     /// The panel a command revealed since the dock last drew ([`docking::show`] takes it); of several, the last one.
     dock_revealed: Option<docking::Panel>,
+    /// The width the last dock pass drew in, `None` before one.
+    dock_room: Option<f32>,
+    /// The tab to keep in front in a group of columns a narrow window merged: the one the user clicked, or one a
+    /// command revealed.
+    dock_front: Option<docking::Panel>,
+    /// The panel showing in a collapsed column’s flyout.
+    dock_flyout: Option<docking::Panel>,
+    /// The panel the next dock pass puts keyboard focus in (one a panel's menu just moved).
+    dock_focus: Option<docking::Panel>,
     /// The saves the engine refused the last time the text edits under way were saved before
     /// leaving (close, Quit, another library): the same text offered again is given up.
     /// With the pass the refusal was in: a box drawn earlier in that same pass records its save
