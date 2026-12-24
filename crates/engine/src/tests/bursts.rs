@@ -359,3 +359,47 @@ fn a_copy_of_a_photo_not_culled_still_joins_its_look_alikes() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// A virtual copy parts no look-alikes, whether they are photos or copies and wherever its own photo is. A photo of
+/// another shot does part them.
+#[test]
+fn a_virtual_copy_parts_no_look_alikes_that_are_copies() {
+    let (dir, other) = (burst_files("copies", 0), burst_files("copies-between", 1));
+    let mut s = Session::new().with_fs();
+    let mut ids = Vec::new();
+    for path in [dir.join("s0_1_sharp.png"), dir.join("s0_2_soft.png"), other.join("s1_1_sharp.png")] {
+        s.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
+        ids.push(s.catalog.photos().map(|p| p.id).find(|id| !ids.contains(id)).unwrap());
+    }
+    let [a, b, z] = [ids[0], ids[1], ids[2]];
+    let [a2, b2, z2] = [a, b, z].map(|of| {
+        let made = s.execute("photo.virtualCopy", &json!({"ids": [of.0]})).unwrap();
+        PhotoId(made["ids"][0].as_u64().unwrap())
+    });
+    let time = |s: &mut Session, id, at: &str| {
+        s.commit("t", Op::SetCaptured { id, captured: Some(format!("2026-05-01T{at}")) }).unwrap();
+    };
+    for (id, at) in [(a, "07:00:00"), (b, "08:00:00"), (z, "09:00:00"), (a2, "10:00:00"), (z2, "10:00:01"), (b2, "10:00:02")] {
+        time(&mut s, id, at);
+    }
+    // two copies, with between them a copy whose photo is culled at another time, or is not culled
+    for culled in [vec![z, a2, z2, b2], vec![a2, z2, b2], vec![a, b, z, a2, z2, b2]] {
+        let r = s.execute("photo.analyze", &json!({"ids": culled.iter().map(|p| p.0).collect::<Vec<_>>()})).unwrap();
+        assert_eq!(r["groups"], 1, "{r}");
+        assert!(an(&s, a2).group.is_some() && an(&s, a2).group == an(&s, b2).group, "{r}");
+        assert_eq!(an(&s, z2).group, None, "{r}");
+    }
+    // a copy and a photo, the copy's own photo culled at another time
+    time(&mut s, b, "10:00:02");
+    let r = s.execute("photo.analyze", &json!({"ids": [a.0, a2.0, z2.0, b.0]})).unwrap();
+    assert_eq!(r["groups"], 1, "{r}");
+    assert!(an(&s, a2).group.is_some() && an(&s, a2).group == an(&s, b).group, "{r}");
+    assert_eq!(an(&s, z2).group, None, "{r}");
+    // the other shot's photo itself between them
+    time(&mut s, z, "10:00:01");
+    let r = s.execute("photo.analyze", &json!({"ids": [a2.0, z.0, b.0]})).unwrap();
+    assert_eq!(r["groups"], 0, "{r}");
+    for dir in [dir, other] {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
