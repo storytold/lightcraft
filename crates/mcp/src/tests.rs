@@ -315,6 +315,23 @@ fn export_tool_forwards_its_advertised_options() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// Every argument the `export` tool lists, not only the ones a test happens to name, is passed on
+/// to `app.export`: the JPEG XL options were listed and dropped, and the export reported success.
+#[test]
+fn export_tool_forwards_every_argument_it_lists() {
+    let tools = crate::tools::helper_tools(false);
+    let export = tools.iter().find(|t| t["name"] == "export").unwrap();
+    // `id` selects the photo first and is not an export param
+    let keys: Vec<&String> = export["inputSchema"]["properties"].as_object().unwrap().keys().filter(|k| *k != "id").collect();
+    let args: serde_json::Map<String, Value> = keys.iter().map(|k| ((*k).clone(), json!(format!("value of {k}")))).collect();
+    let mut b = Recorder(vec![]);
+    let r = call_tool(&mut b, "export", &Value::Object(args.clone()));
+    assert!(!r.is_error, "{r:?}");
+    let sent = b.0.iter().find(|(_, p)| p["command"] == "app.export").map(|(_, p)| &p["params"]).expect("app.export ran");
+    let dropped: Vec<&String> = keys.iter().copied().filter(|k| sent.get(k.as_str()) != args.get(k.as_str())).collect();
+    assert!(dropped.is_empty(), "listed by the export tool but not passed on: {dropped:?}");
+}
+
 /// Issue #236: `app.export {addToPhotos, photosAlbum}` through the headless backend (the MCP
 /// `export` tool, `lightcraft-cli run`): the files written go to Photos and the result says how
 /// it went; where Photos isn't (not macOS), it is refused before anything is written. A fake
