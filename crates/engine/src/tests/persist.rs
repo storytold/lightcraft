@@ -384,8 +384,17 @@ fn a_country_code_waits_for_the_upgrade_without_blocking_older_edits() {
     std::fs::write(&file, crate::files::tests::sensor_orf()).unwrap();
     let mut catalog = Catalog::new();
     let id = catalog.alloc_photo_id();
-    let photo = Photo::new(id, Source::File { path: "old.png".into() }, "old.png", "PNG", 4, 3, "");
+    let mut photo = Photo::new(id, Source::File { path: "old.png".into() }, "old.png", "PNG", 4, 3, "");
+    photo.meta.gps = Some((48.86, 2.34));
     catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    for (name, text) in lightcraft_geocode::GEONAMES_FILES.iter().zip([
+        "2988507\tParis\tParis\t\t48.85341\t2.3488\tP\tPPLC\tFR\t\t11\t75\t\t\t2138551\t\t42\tEurope/Paris\t2024-01-01\n",
+        "FR.11\tÎle-de-France\n",
+        "FR\tFRA\t250\tFR\tFrance\n",
+    ]) {
+        std::fs::write(dir.join(name), text).unwrap();
+    }
+    let dataset = dir.to_string_lossy().to_string();
     let store = Flaky { snapshots_only: true, ..Default::default() };
     let snapshot = format!(r#"{{"format":"lightcraft-catalog","version":31,"seq":0,"catalog":{}}}"#, catalog.to_snapshot());
     store.files.set("catalog.snap", snapshot.into_bytes());
@@ -400,11 +409,17 @@ fn a_country_code_waits_for_the_upgrade_without_blocking_older_edits() {
         ("photo.pasteMetadata", json!({})),
         ("metadata.applyPreset", json!({"name":"Place"})),
         ("library.import", import.clone()),
+        ("metadata.reverseGeocode", json!({"ids":[id.0], "dataset":dataset})),
+        ("map.applyPlace", json!({"ids":[id.0], "place":{"city":"Paris", "countryCode":"FR"}})),
+        ("metadata.applyLocations", json!({})),
     ] {
+        if command == "metadata.applyLocations" {
+            assert_eq!(s.execute("metadata.fillLocations", &json!({"ids":[id.0], "dataset":dataset})).unwrap()["total"], 1);
+        }
         assert!(s.execute(command, &params).is_err(), "{command}");
         assert_eq!(s.catalog.photos().count(), 1, "{command}");
         let meta = &s.catalog.photo(id).unwrap().meta;
-        assert!(meta.country_code.is_empty() && meta.title.is_empty(), "{command}");
+        assert!(meta.country_code.is_empty() && meta.title.is_empty() && meta.city.is_empty(), "{command}");
         assert_eq!(s.unsaved(), None, "{command}");
     }
     // nothing here gives a photo a code, so the old format still takes it

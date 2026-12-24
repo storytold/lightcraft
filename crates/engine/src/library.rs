@@ -2179,10 +2179,15 @@ impl Session {
         self.prepare_upgrade(Journal::needs_snapshot_for_country_code)
     }
 
-    /// [`Session::prepare_country_code_save`] when `ops` add a photo that has a code (an import's metadata preset
-    /// gave it one).
+    /// [`Session::prepare_country_code_save`] when `ops` give a photo a code: one added with it (an import's metadata
+    /// preset gave it one), or one filled from a place.
     pub(crate) fn prepare_coded_additions(&mut self, ops: &[Op]) -> Result<()> {
-        if ops.iter().any(|op| matches!(op, Op::AddPhoto { photo } if !photo.meta.country_code.is_empty())) {
+        if ops.iter().any(|op| match op {
+            Op::AddPhoto { photo } => !photo.meta.country_code.is_empty(),
+            Op::SetMeta { meta, .. } => !meta.country_code.is_empty(),
+            Op::SetCountryCode { code, .. } => !code.is_empty(),
+            _ => false,
+        }) {
             self.prepare_country_code_save()?;
         }
         Ok(())
