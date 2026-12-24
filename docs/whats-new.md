@@ -7,6 +7,11 @@
   preset on another photo with the same settings and size (the next shot of a series, a virtual copy) showed no
   preview until another preset was hovered.
 
+### Panels scroll again when their column is collapsed to icons
+- Opening Tools, Presets or Library from the icon of a collapsed column now scrolls as it does when the column is
+  expanded. Before, the mouse wheel did nothing there, and dragging the scroll bar could leave the panel blank
+  (issue #6028, #5720).
+
 ### Import → Move no longer leaves a pair's shared sidecar behind
 - Moving a raw and its JPEG (or any two photos of one name) that share an `IMG_1.xmp` sidecar now removes the
   sidecar from the source once both photos have moved. Before, it could stay behind on the card, reported as kept
