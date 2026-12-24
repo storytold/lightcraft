@@ -573,25 +573,19 @@ fn curve_footer(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings)
     });
 }
 
-/// `pts` with point `i` moved to (`x`, `y`), kept [`POINT_GAP`] clear of its neighbours; `None`
-/// when there is no point `i`.
+/// `pts` with point `i` moved to (`x`, `y`), kept [`POINT_GAP`] clear of its neighbours, or no closer to one than it
+/// is where the points (from a file) are already closer; `None` when there is no point `i`.
 fn with_moved(pts: &[Point], i: usize, mut x: f64, y: f64) -> Option<Vec<Point>> {
     let n = pts.len();
     if i >= n {
         return None;
     }
-    let lo = if i == 0 { 0.0 } else { pts[i - 1].x + POINT_GAP };
-    let hi = if i + 1 >= n { 1.0 } else { pts[i + 1].x - POINT_GAP };
-    if i == 0 {
-        x = x.min(hi);
-    } else if i + 1 == n {
-        x = x.max(lo);
-    } else if lo <= hi {
-        x = x.clamp(lo, hi);
-    } else {
-        // neighbours closer than twice the gap (points
-        // from a file) leave no room: the point stays midway (`clamp` would panic: min above max)
-        x = (pts[i - 1].x + pts[i + 1].x) / 2.0;
+    // (a neighbour already closer than the gap doesn't push the point away: a drag up or down leaves it at its x)
+    if i > 0 {
+        x = x.max((pts[i - 1].x + POINT_GAP).min(pts[i].x));
+    }
+    if i + 1 < n {
+        x = x.min((pts[i + 1].x - POINT_GAP).max(pts[i].x));
     }
     let mut v = pts.to_vec();
     v[i] = Point::new(x, y);

@@ -216,6 +216,27 @@ fn dragging_a_point_between_close_neighbours_does_not_panic() {
     assert!(c[2].0 > 0.5 && c[2].0 < 0.515, "the dragged point stays between its neighbours: {c:?}");
 }
 
+/// A point close to a neighbour (points from a file) keeps its place when it is dragged down: it was put midway
+/// between two close neighbours, or a full gap away from one, which changed the curve sideways too.
+#[test]
+fn dragging_a_crowded_point_down_leaves_it_at_its_x() {
+    for next in [0.515, 0.8] {
+        let mut h = curve_open("master");
+        let points = [[0.0, 0.0], [0.5, 0.2], [0.502, 0.6], [next, 0.9], [1.0, 1.0]];
+        exec(&mut h, "develop.curve", json!({"channel": "master", "points": points}));
+        h.step();
+        let side = curve_side(&mut h);
+        let r = h.request("ui.dragWidget", json!({"id": "curve", "fx": 0.502, "fy": 0.4, "dx": 0.0, "dy": 0.1 * side, "steps": 8}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        let c = pts(&develop(&h).curve.master);
+        assert!(c[2].1 < 0.55, "the point was dragged down: {c:?}");
+        // (as near as the pointer's own place on the graph)
+        assert!((c[2].0 - 0.502).abs() < 0.003, "and not sideways: {c:?}");
+        assert_eq!((c[1], c[3].0), ((0.5, 0.2), next), "the neighbours stay: {c:?}");
+    }
+}
+
 /// Points an agent sends out of order are stored in the order the curve runs, so the editor's
 /// neighbours are the curve's.
 #[test]

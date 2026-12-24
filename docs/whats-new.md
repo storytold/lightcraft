@@ -22,6 +22,11 @@
   message at the end now counts it as skipped, as it does for a photo whose file is missing. Before, the export
   finished with fewer slides and said nothing.
 
+### Dragging a tone curve point no longer moves it sideways between close neighbours
+- In a tone curve with points very close together (from an imported preset, a sidecar or an agent), dragging a point
+  up or down also moved it sideways, to the middle between its neighbours or away from the closer one. It now keeps
+  its place, and still can't be dragged past a neighbour.
+
 ### Locate Missing File reads the exposure of a photo that was never read
 - A Lightroom catalog import keeps a photo whose file was not there as a record without shutter speed, aperture,
   ISO or focal length. Locate Missing File (`photo.relink`) now fills those empty details from the file it is pointed
