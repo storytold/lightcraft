@@ -3,8 +3,9 @@
 //! **Write** ([`Session::save_sidecar`], `photo.saveMetadataToFile`, or automatically after every
 //! change when [`XmpPrefs::auto_write`] is on): rating, colour label, title, caption, copyright,
 //! creator, keywords, capture time and GPS in the standard namespaces, plus our complete develop
-//! settings (`lc:settings`, JSON), the pick/reject flag (`lc:flag`) and location (`lc:location`), and, as the
-//! metadata policy allows, the film notes (`lc:filmStock`, `lc:filmCamera` and `lc:filmLens`).
+//! settings (`lc:settings`, JSON), the pick/reject flag (`lc:flag`) and location
+//! (`Iptc4xmpCore:Location` and `lc:location`), and, as the metadata policy allows, the film notes
+//! (`lc:filmStock`, `lc:filmCamera` and `lc:filmLens`).
 //! A sidecar is written only beside an original that is an existing file at an absolute path;
 //! otherwise the save fails.
 //!
@@ -251,7 +252,10 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
         scan_lens: lc("scanLens"),
         scan_make: lc("scanMake"),
         scan_lens_make: lc("scanLensMake"),
-        location: lc("location").or_else(|| m.sublocation.clone()),
+        // LightCraft writes both with one value: where they differ another app changed the standard property
+        // (keeping the `lc:` one it doesn't know), so that one wins; `lc:location` is for a sidecar with only it
+        // or with a blank standard one (the parser reads that as missing)
+        location: m.sublocation.clone().or_else(|| lc("location")),
         city: m.city.clone(),
         state: m.state.clone(),
         country: m.country.clone(),
@@ -1893,7 +1897,8 @@ impl Session {
         with_look(sidecar_packet(p, &self.catalog), crate::profile_refs::sidecar_look(&p.develop, &self.lut_profiles).as_ref())
     }
 
-    /// The op that applies a photo's sidecar (or embedded XMP) to the catalog, if there is one.
+    /// The op that applies a photo's sidecar (or embedded XMP) to the catalog, if there is one. A virtual copy is
+    /// refused, as [`Session::save_sidecar`] refuses it.
     pub fn read_sidecar_op(&self, id: PhotoId) -> Result<Option<(Op, PathBuf)>> {
         self.read_sidecar_op_with_warnings(id).map(|result| result.map(|(op, from, _)| (op, from)))
     }
@@ -1911,6 +1916,10 @@ impl Session {
         lookup: SidecarLookup,
     ) -> Result<Option<(Op, PathBuf, Vec<crate::import::ImportWarning>)>> {
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
+        // A copy shares its master's file: reading it would put the master's settings over the copy's own.
+        if p.copy_of.is_some() {
+            return Err(EngineError::Other(format!("{} is a virtual copy: its settings live only in the library", p.file_name)));
+        }
         let Some(orig) = file_path(p) else { return Ok(None) };
         let Some((packet, from)) = read_packet(orig, p.kind, lookup).map_err(EngineError::Other)? else { return Ok(None) };
         let mut sc = parse_sidecar_with(&packet, crate::crs::Target::for_photo(p), self.xmp.region_frame)
@@ -2613,6 +2622,17 @@ mod tests {
         assert_eq!(q.meta, p.meta);
         assert_eq!((q.rating, q.flag, q.label), (p.rating, p.flag, p.label));
         assert_eq!(q.edited.as_deref(), Some("now"));
+    }
+
+    #[test]
+    fn a_location_another_app_changed_is_the_one_read() {
+        // the other app rewrote the standard property and kept LightCraft's own, which it doesn't know
+        let theirs = lightcraft_meta::Metadata { sublocation: Some("Harbour".into()), ..Default::default() };
+        let edited = lightcraft_meta::write_xmp_lc(&theirs, &[("location", "Old Town")]);
+        assert_eq!(parse_sidecar(&edited, crate::crs::Target::Rendered).unwrap().location.as_deref(), Some("Harbour"));
+        // a sidecar with LightCraft's property alone still gives the location
+        let only_lc = lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata::default(), &[("location", "Old Town")]);
+        assert_eq!(parse_sidecar(&only_lc, crate::crs::Target::Rendered).unwrap().location.as_deref(), Some("Old Town"));
     }
 
     #[test]

@@ -2338,6 +2338,51 @@ fn shot_nef_session(dir: &Path) -> (Session, PhotoId) {
 }
 
 #[test]
+fn converting_preserves_infrared_on_the_original_and_same_source_copy() {
+    let dir = super::TestDir::new("todng-infrared");
+    let (mut s, id) = shot_nef_session(&dir);
+    let copy = PhotoId(s.execute("photo.virtualCopy", &json!({"name": "Infrared copy"})).unwrap()["ids"][0].as_u64().unwrap());
+    let set_infrared = |s: &mut Session, photo: PhotoId, enabled: bool| {
+        s.execute("library.select", &json!({"ids": [photo.0]})).unwrap();
+        s.execute("develop.infrared", &json!({"enabled": enabled})).unwrap();
+    };
+    let assert_skipped = |s: &mut Session, infrared: PhotoId| {
+        let before = s.catalog.photo(id).unwrap().clone();
+        let copy_before = s.catalog.photo(copy).unwrap().clone();
+        let result = s.execute("photo.convertToDng", &json!({"ids": [id.0]})).unwrap();
+        assert!(result["converted"].as_array().unwrap().is_empty(), "{result}");
+        assert_eq!(result["skipped"][0][0], id.0, "{result}");
+        let reason = result["skipped"][0][1].as_str().unwrap();
+        assert!(reason.contains("turn off Infrared camera look") && reason.contains(&format!("(photo {})", infrared.0)), "{result}");
+        assert!(!dir.join("shot.dng").exists());
+        assert_eq!(s.catalog.photo(id).unwrap(), &before);
+        assert_eq!(s.catalog.photo(copy).unwrap(), &copy_before);
+    };
+
+    set_infrared(&mut s, id, true);
+    assert_skipped(&mut s, id);
+    set_infrared(&mut s, id, false);
+    set_infrared(&mut s, copy, true);
+    assert_skipped(&mut s, copy);
+
+    let own_raw = dir.join("independent.nef");
+    std::fs::copy(dir.join("shot.nef"), &own_raw).unwrap();
+    s.catalog
+        .apply(lightcraft_catalog::Op::Relink {
+            id: copy,
+            file_name: "independent.nef".into(),
+            source: lightcraft_catalog::Source::File { path: own_raw.to_string_lossy().into_owned() },
+            format: None,
+            kind: None,
+        })
+        .unwrap();
+    let copy_before = s.catalog.photo(copy).unwrap().clone();
+    let result = s.execute("photo.convertToDng", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(result["converted"][0]["id"], id.0, "{result}");
+    assert_eq!(s.catalog.photo(copy).unwrap(), &copy_before);
+}
+
+#[test]
 fn redo_accepts_only_metadata_edits_and_tracks_the_current_dng_bytes() {
     let dir = super::TestDir::new("redo-dng-metadata");
     let (mut s, id) = shot_nef_session(&dir);
@@ -2669,6 +2714,37 @@ fn external_edit_copy_is_stacked() {
     let r2 = s.execute("photo.editExternal", &json!({"colorSpace": "proPhoto"})).unwrap();
     assert!(r2["path"].as_str().unwrap().ends_with("beach-Edit-Edit.tif") || r2["path"].as_str().unwrap().contains("-2"), "{r2}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Edit In on a destination that supplies no file ID (some Windows volumes), with hard links or without: the copy is
+/// still written (it used to be, as a temp file renamed into place), and a second one gets another name rather than
+/// replacing the first.
+#[test]
+fn external_edit_copy_is_written_where_files_have_no_id() {
+    use lightcraft_catalog::safe_file::{without_file_ids, without_hard_links};
+    for links in [true, false] {
+        let dir = temp_dir(if links { "extedit-no-id" } else { "extedit-no-id-nolinks" });
+        let src = dir.join("beach.png");
+        write_png(&src, 9);
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+        s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.0})).unwrap();
+        let _no_ids = without_file_ids();
+        let _no_links = (!links).then(without_hard_links);
+        let first = s.execute("photo.editExternal", &json!({})).unwrap_or_else(|e| panic!("links {links}: {e:?}"));
+        let first_path = first["path"].as_str().unwrap().to_string();
+        assert!(first_path.ends_with("beach-Edit.tif"), "{first_path}");
+        let first_bytes = std::fs::read(&first_path).unwrap();
+        assert!(lightcraft_codecs::decode(&first_bytes, Default::default()).is_ok(), "links {links}");
+        s.execute("develop.set", &json!({"control": "light.exposure", "value": -1.0})).unwrap();
+        let second = s.execute("photo.editExternal", &json!({})).unwrap_or_else(|e| panic!("links {links}: {e:?}"));
+        assert_ne!(second["path"].as_str().unwrap(), first_path, "links {links}: the first copy was replaced");
+        assert_eq!(std::fs::read(&first_path).unwrap(), first_bytes, "links {links}");
+        let left: Vec<_> =
+            std::fs::read_dir(&dir).unwrap().flatten().map(|f| f.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with('.')).collect();
+        assert!(left.is_empty(), "links {links}: temp files left: {left:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// Issue #3617: a second Edit In on a photo whose first copy is unchanged renders the same bytes. Import skips
@@ -3797,4 +3873,32 @@ fn film_fields_round_trip_through_the_sidecar() {
     assert!(!text.contains("filmStock") && text.contains("lc:filmCamera") && text.contains("other:Secret"), "{text}");
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// A virtual copy has its master's file, so a read put the master's sidecar over the copy's own settings and
+/// listed it as read. It is refused as a save refuses it, and the masters selected with it are still read.
+#[test]
+fn reading_metadata_refuses_a_virtual_copy_and_still_reads_its_master() {
+    let src = temp_dir("read-virtual-copy");
+    write_png(&src.join("lone.png"), 7);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let master = only(&s);
+    s.execute("photo.rate", &json!({"ids": [master.0], "rating": 3})).unwrap();
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [master.0]})).unwrap();
+    let copy = PhotoId(s.execute("photo.virtualCopy", &json!({"ids": [master.0]})).unwrap()["ids"][0].as_u64().unwrap());
+    // both now differ from the file
+    s.execute("photo.rate", &json!({"ids": [copy.0], "rating": 5})).unwrap();
+    s.execute("photo.rate", &json!({"ids": [master.0], "rating": 1})).unwrap();
+
+    let r = s.execute("photo.readMetadataFromFile", &json!({"ids": [master.0, copy.0]})).unwrap();
+    assert_eq!(s.catalog.photo(copy).unwrap().rating, 5, "the copy keeps its own rating: {r}");
+    assert_eq!(s.catalog.photo(master).unwrap().rating, 3, "the master is read: {r}");
+    let ids = |key: &str| -> Vec<u64> { r[key].as_array().unwrap().iter().filter_map(|e| e["id"].as_u64()).collect() };
+    assert_eq!((ids("read"), ids("failed")), (vec![master.0], vec![copy.0]), "{r}");
+    // the reason a save gives for the same photo
+    let saved = s.execute("photo.saveMetadataToFile", &json!({"ids": [copy.0]})).unwrap();
+    assert_eq!(r["failed"][0]["error"], saved["failed"][0]["error"], "{r} / {saved}");
+    assert!(r["failed"][0]["error"].as_str().is_some_and(|e| e.contains("virtual copy")), "{r}");
+    let _ = std::fs::remove_dir_all(&src);
 }

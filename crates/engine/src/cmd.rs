@@ -22,6 +22,7 @@ mod export;
 pub(crate) mod face_detect;
 mod face_models;
 mod face_recognize;
+pub mod film_defects;
 pub mod filters;
 mod focus;
 pub mod folder_metadata;
@@ -54,6 +55,7 @@ pub mod reload;
 pub mod similar;
 mod slideshow;
 mod sync;
+mod trash;
 mod xmp;
 
 use serde::Serialize;
@@ -186,6 +188,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(curves::specs());
         v.extend(crop_aspects::specs());
         v.extend(masks::specs());
+        v.extend(film_defects::specs());
         v.extend(organize::specs());
         v.extend(keywords::specs());
         v.extend(manage::specs());
@@ -213,6 +216,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(lens_choice::specs());
         v.extend(sync::specs());
         v.extend(map::specs());
+        v.extend(trash::specs());
         v.extend(metadata::specs());
         v.extend(geocode::specs());
         v.extend(filters::specs());

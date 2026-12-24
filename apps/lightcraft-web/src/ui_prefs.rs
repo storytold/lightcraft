@@ -49,7 +49,7 @@ impl UiPrefs {
             *self = Self::Writable(Vec::new());
         }
         let Self::Writable(written) = self else { return None };
-        let bytes = serde_json::to_vec_pretty(ui).ok()?;
+        let bytes = lightcraft_ui_egui::docking::encode_prefs(ui).ok()?;
         if bytes == *written {
             return None;
         }

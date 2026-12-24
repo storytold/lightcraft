@@ -256,6 +256,52 @@ fn a_preset_depth_is_judged_against_the_format_written() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// A preset's saved policy applies to explicit paths as well as directory exports.
+#[test]
+fn export_presets_apply_their_conflict_policy_to_paths_and_folders() {
+    let mut b = Headless::demo();
+    let base = std::env::temp_dir().join(format!("lc-mcp-preset-conflict-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    for exact in [false, true] {
+        for policy in ["unique", "skip", "overwrite"] {
+            let folder = base.join(format!("{exact}-{policy}"));
+            std::fs::create_dir_all(&folder).unwrap();
+            let target = folder.join("chosen.png");
+            std::fs::write(&target, b"previous export").unwrap();
+            b.session
+                .execute(
+                    "export.savePreset",
+                    &json!({
+                        "name": "Collision",
+                        "params": {"format": "png", "longEdge": 32, "naming": "chosen", "conflict": policy}
+                    }),
+                )
+                .unwrap();
+            let mut params = json!({"preset": "Collision"});
+            if exact {
+                params["path"] = json!(target.to_string_lossy());
+            } else {
+                params["dir"] = json!(folder.to_string_lossy());
+            }
+            let reply = call_tool(&mut b, "export", &params);
+            assert!(!reply.is_error, "{reply:?}");
+            let result = reply.structured.unwrap();
+            if policy == "skip" {
+                assert_eq!(result["files"][0]["skipped"], target.to_string_lossy().as_ref());
+                assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+            } else {
+                let expected = if policy == "unique" { folder.join("chosen-2.png") } else { target.clone() };
+                assert_eq!(result["files"][0]["path"], expected.to_string_lossy().as_ref());
+                assert!(std::fs::read(expected).unwrap().starts_with(b"\x89PNG"));
+            }
+            if policy != "overwrite" {
+                assert_eq!(std::fs::read(&target).unwrap(), b"previous export");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// Every option the `export` tool advertises reaches `app.export` (they were accepted, then dropped).
 #[test]
 fn export_tool_forwards_its_advertised_options() {
@@ -1198,4 +1244,29 @@ fn a_batch_stops_at_copies_that_could_not_be_saved() {
     assert_eq!(v["failed"], 1, "{v}");
     assert_eq!(v["results"].as_array().map(Vec::len), Some(1), "stopped: {v}");
     assert_eq!(v["results"][0]["result"]["copies"][0]["id"], 1, "{v}");
+}
+
+/// The report of files erased for good comes back with `notSaved` when the library can't be saved (#6624): a batch
+/// keeps it, counts the step as failed and stops there.
+#[test]
+fn a_batch_stops_at_erased_files_that_could_not_be_saved() {
+    struct Unsaved;
+    impl Backend for Unsaved {
+        fn call(&mut self, _: &str, _: Value) -> Result<Value, String> {
+            Ok(json!({"removed": 1, "erased": 1, "notSaved": "disk full"}))
+        }
+        fn has_ui(&self) -> bool {
+            false
+        }
+        fn describe(&self) -> String {
+            "unsaved".into()
+        }
+    }
+    let steps = json!([{"id": "photo.trashFiles"}, {"id": "photo.trashFiles"}]);
+    let r = call_tool(&mut Unsaved, "command_batch", &json!({"steps": steps}));
+    assert!(r.is_error);
+    let v = r.structured.expect("counts");
+    assert_eq!(v["failed"], 1, "{v}");
+    assert_eq!(v["results"].as_array().map(Vec::len), Some(1), "stopped: {v}");
+    assert_eq!(v["results"][0]["result"]["erased"], 1, "{v}");
 }

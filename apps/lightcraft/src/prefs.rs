@@ -262,7 +262,7 @@ impl PrefsWriter {
         if let Some(workspace) = &ui.docking {
             lightcraft_ui_egui::docking::validate(workspace)?;
         }
-        let bytes = serde_json::to_vec_pretty(ui).map_err(|e| e.to_string())?;
+        let bytes = lightcraft_ui_egui::docking::encode_prefs(ui).map_err(|e| e.to_string())?;
         let to_write = if bytes == self.written {
             let Some(migration) = self.migration.as_deref() else { return Ok(()) };
             migration

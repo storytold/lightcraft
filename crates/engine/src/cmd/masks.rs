@@ -4,11 +4,15 @@ use lightcraft_develop::{
     BrushStroke, LocalAdjustments, MAX_COLOR_RANGE_SAMPLES, MAX_RED_EYES, Mask, MaskComponent, MaskOp, MaskShape, RedEye, Spot, SpotMode,
 };
 use lightcraft_geom::Point;
+use lightcraft_pipeline::Covered;
 use serde_json::{Value, json};
 
 use super::{CommandSpec, bad, bool_or, cmd, f64_or, has_active, ok, point, str_param};
 use crate::segment::{Click, MAX_CLICKS};
 use crate::{Result, Session};
+
+/// The most colours one drag over an area adds to a colour range.
+pub(crate) const MAX_AREA_SAMPLES: usize = 8;
 
 /// Caps a colour-range shape's sample list at [`MAX_COLOR_RANGE_SAMPLES`] (render cost is pixels x samples).
 fn cap_color_range_samples(shape: &mut MaskShape) {
@@ -553,40 +557,79 @@ pub fn specs() -> Vec<CommandSpec> {
             "Sample Mask Color",
             [],
             None,
-            "{x, y: normalized image point, add?: bool (⇧: add to the samples, max 5), id?, component?} — the colour range of the selected mask (its first colour-range component) samples the colour there → {samples}",
+            "{x, y: normalized image point, x2?, y2?: the opposite corner, to sample the colours of that rectangle (as the photo is shown), add?: bool (⇧: add to the samples, at most 64), id?, component?} — the colour range of the selected mask (its first colour-range component) samples the colour there; an area leaves out the colours it already covers at the component's Refine → {samples, added, leftOut: colours too small to keep (under 5 % of the area) were left out, full: the list is now full and colours of the area did not fit}",
             has_active,
             |s, p| {
                 let c = "mask.sampleColor";
                 let mid = mask_id(p, s.active_mask, c)?;
                 let comp = optional_index(p, "component", c)?;
-                let (x, y) = (super::f64_req(p, "x", c)?, super::f64_req(p, "y", c)?);
+                let at = Point::new(super::f64_req(p, "x", c)?, super::f64_req(p, "y", c)?);
+                let given = |key: &str| p.get(key).is_some_and(|v| !v.is_null());
+                let corner = match (given("x2"), given("y2")) {
+                    (false, false) => None,
+                    (true, true) => Some(Point::new(super::f64_req(p, "x2", c)?, super::f64_req(p, "y2", c)?)),
+                    _ => return Err(bad(c, "give both `x2` and `y2`, or neither")),
+                };
                 let add = p.get("add").and_then(Value::as_bool).unwrap_or(false);
                 let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
+                let d = s.develop_of(id).unwrap_or_default();
+                let m = d.masks.iter().find(|m| m.id == mid).ok_or_else(|| bad(c, format!("no mask {mid}")))?;
+                let k = comp
+                    .or_else(|| m.components.iter().position(|x| matches!(x.shape, MaskShape::ColorRange { .. })))
+                    .ok_or_else(|| bad(c, "the mask has no colour range"))?;
+                let Some(MaskShape::ColorRange { samples: current, refine }) = m.components.get(k).map(|x| &x.shape) else {
+                    return Err(bad(c, "not a colour range component"));
+                };
+                let near: &[[f64; 3]] = if add { current } else { &[] };
+                let room = MAX_COLOR_RANGE_SAMPLES.saturating_sub(near.len());
+                if room == 0 {
+                    return Err(bad(c, format!("the colour range is full ({MAX_COLOR_RANGE_SAMPLES} samples)")));
+                }
                 let src = s.source_now(id, crate::media::SourceLevel::Thumb).map_err(|e| bad(c, e))?;
                 let info = s.source_info(id);
-                let d = s.develop_of(id).unwrap_or_default();
                 let req = lightcraft_pipeline::RenderRequest::fit(384, 384);
-                let lab = lightcraft_pipeline::color_range_sample(&src, &info, &d, &req, lightcraft_geom::Point::new(x, y))
-                    .ok_or_else(|| bad(c, "the point is outside the photo"))?;
+                // (what an area left out: `specks` too small to keep, `capped` for want of room)
+                let (new, specks, capped) = match corner {
+                    None => {
+                        let one = lightcraft_pipeline::color_range_sample(&src, &info, &d, &req, at)
+                            .ok_or_else(|| bad(c, "the point is outside the photo"))?;
+                        (vec![one], false, false)
+                    }
+                    Some(to) => {
+                        let area = lightcraft_pipeline::color_range_sample_area(
+                            &src,
+                            &info,
+                            &d,
+                            &req,
+                            [at, to],
+                            Covered { colors: near, refine: *refine },
+                            MAX_AREA_SAMPLES.min(room),
+                        )
+                        .ok_or_else(|| bad(c, "the area is outside the photo"))?;
+                        (area.colors, area.specks, area.capped)
+                    }
+                };
+                // (an area with nothing new in it is no edit and no undo step)
+                if new.is_empty() {
+                    return Ok(json!({"samples": current, "added": 0, "leftOut": specks, "full": false}));
+                }
+                let added = new.len();
+                // the list is now full and colours of the area did not fit
+                let full = capped && added == room;
                 let mut out = Vec::new();
                 masks_edit(s, c, "Color Range", |masks, _| {
                     let i = find(masks, mid, c)?;
-                    let k = comp
-                        .or_else(|| masks[i].components.iter().position(|x| matches!(x.shape, MaskShape::ColorRange { .. })))
-                        .ok_or_else(|| bad(c, "the mask has no colour range"))?;
                     let Some(MaskShape::ColorRange { samples, .. }) = masks[i].components.get_mut(k).map(|x| &mut x.shape) else {
                         return Err(bad(c, "not a colour range component"));
                     };
                     if !add {
                         samples.clear();
                     }
-                    if samples.len() < 5 {
-                        samples.push(lab);
-                    }
+                    samples.extend(new);
                     out = samples.clone();
                     Ok(())
                 })?;
-                Ok(json!({"samples": out}))
+                Ok(json!({"samples": out, "added": added, "leftOut": specks, "full": full}))
             }
         ),
         cmd!(
@@ -936,7 +979,11 @@ pub fn specs() -> Vec<CommandSpec> {
                             comps.remove(k);
                             if comps.is_empty() {
                                 masks.remove(i);
-                                *active = masks.last().map(|m| m.id);
+                                // deleting another mask (by id) keeps the selection, unless that mask is gone too:
+                                // undoing "add mask" leaves the mask it took away selected
+                                if active.is_some_and(|a| !masks.iter().any(|m| m.id == a)) {
+                                    *active = masks.last().map(|m| m.id);
+                                }
                             }
                         }
                     }

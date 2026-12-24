@@ -545,6 +545,13 @@ fn merge(args: &[String]) -> Result<(), String> {
     let mut s = file_session();
     let paths = expand_paths(&files);
     let r = s.execute("library.import", &json!({"paths": paths})).map_err(|e| e.to_string())?;
+    // A merge of the frames that did import would be a different picture. A batch is left to go
+    // on with the files it could read.
+    if cmd != "merge.hdrBatch"
+        && let Some(failed) = r["failed"].as_array().filter(|failed| !failed.is_empty())
+    {
+        return Err(format!("merge: could not read {} file(s): {}; nothing was merged", failed.len(), json!(failed)));
+    }
     let mut ids: Vec<u64> = r["imported"].as_array().map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
     // keep the command line's order
     ids.sort_by_key(|id| {
@@ -740,8 +747,8 @@ fn run(args: &[String]) -> Result<(), String> {
         let t = std::time::Instant::now();
         let line = match run_step(backend.as_mut(), s) {
             Ok(r) => {
-                // the copies are told, and the run still fails: the library isn't saved
-                if lightcraft_mcp::copies_not_saved(&r) {
+                // the result is told, and the run still fails: the library is not saved
+                if lightcraft_mcp::result_not_saved(&r) {
                     failed += 1;
                 }
                 json!({"command": s.id, "ok": true, "result": r, "ms": (t.elapsed().as_secs_f64() * 1e4).round() / 10.0})
@@ -997,6 +1004,7 @@ fn snapshot(args: &[String]) -> Result<(), String> {
         eprintln!("lightcraft-cli snapshot: imported {n} files in {:.0} ms", ti.elapsed().as_secs_f64() * 1e3);
     }
     let services = lightcraft_ui_egui::Services {
+        publish_new: lightcraft_engine::export::Disk::native().publish_new,
         write_shared: Some(std::sync::Arc::new(lightcraft_engine::export::write_file)),
         write: Some(Box::new(lightcraft_engine::export::write_file)),
         write_new: Some(Box::new(lightcraft_engine::export::write_file_new)),
@@ -1071,7 +1079,7 @@ fn snapshot(args: &[String]) -> Result<(), String> {
                 }
                 Some(method) => h.request(method, params, timeout),
             };
-            if reply["ok"] != true || lightcraft_mcp::copies_not_saved(&reply["result"]) {
+            if reply["ok"] != true || lightcraft_mcp::result_not_saved(&reply["result"]) {
                 failed += 1;
             }
             if let Some(o) = reply.as_object_mut() {

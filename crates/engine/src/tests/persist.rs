@@ -1,6 +1,6 @@
 //! A failed save is an error, not a silent success: a command whose journal append fails returns
 //! [`EngineError::NotSaved`], its change stays applied and queued, and the next save writes it.
-//! (Edit In says so in its result instead, as `notSaved` beside the copies it made.)
+//! (Edit In, and a command that erased files, say so in the result instead, as `notSaved`.)
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,6 +20,8 @@ struct Flaky {
     snapshots_only: bool,
     /// Only appends fail (a dead log handle; fresh files can still be written).
     appends_only: bool,
+    /// Simulate running out of space just after the upgrade snapshot.
+    full_after_snapshot: bool,
     /// `flush` times out, with nothing held that `unwritten` could name.
     flush_times_out: Arc<AtomicBool>,
 }
@@ -50,7 +52,11 @@ impl Store for Flaky {
         if self.failing() && !self.appends_only {
             return Err(std::io::Error::other("disk full"));
         }
-        self.files.write_atomic(name, data)
+        self.files.write_atomic(name, data)?;
+        if self.full_after_snapshot && name == "catalog.log" && data.is_empty() {
+            self.set_failing(true);
+        }
+        Ok(())
     }
     fn append(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
         if self.failing() && !self.snapshots_only {
@@ -158,6 +164,38 @@ fn an_edit_copy_is_told_even_when_the_catalog_cannot_be_saved() {
     assert!(open(&store, true).catalog.photo(copy).is_some());
 }
 
+/// A disk without a Trash, where a file can only be erased.
+struct NoTrashBin;
+
+impl crate::trash::Bin for NoTrashBin {
+    fn trash(&self, _path: &std::path::Path) -> Result<Option<std::path::PathBuf>, crate::trash::BinError> {
+        Err(crate::trash::BinError::NoTrash)
+    }
+    fn trash_here(&self, _folder: &std::path::Path) -> crate::trash::TrashHere {
+        crate::trash::TrashHere::No
+    }
+}
+
+/// Files erased for good, then the catalog could not be saved (#6624): the report of them is still the result.
+#[test]
+fn erased_files_are_told_even_when_the_catalog_cannot_be_saved() {
+    let dir = super::TestDir::new("erase-unsaved");
+    let src = dir.canonicalize().unwrap().join("a.png");
+    super::import_move::write_png(&src, 7);
+    let store = Flaky::default();
+    let mut s = open(&store, true).with_fs();
+    s.trash = Arc::new(NoTrashBin);
+    let imported = s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = imported["imported"][0].as_u64().unwrap();
+    store.set_failing(true);
+
+    let r = s.execute("photo.trashFiles", &json!({"ids": [id], "noTrash": "delete"})).expect("the erased file is told");
+    assert_eq!((r["removed"].as_u64(), r["erased"].as_u64()), (Some(1), Some(1)), "{r}");
+    assert!(!std::path::Path::new(&src).exists());
+    assert!(r["notSaved"].as_str().is_some_and(|e| e.contains("disk full")), "{r}");
+    assert!(s.unsaved().is_some(), "queued");
+}
+
 #[test]
 fn switching_libraries_retries_the_queue_and_preserves_it_if_the_save_fails() {
     let store = Flaky::default();
@@ -234,6 +272,77 @@ fn a_missing_preset_cannot_be_read_without_its_condition_by_an_older_build() {
     assert_eq!(s.filter_presets[0].filter.missing.as_deref(), Some("caption"));
     let (_, _, report) = lightcraft_catalog::Journal::open(Box::new(store.crash_copy())).unwrap();
     assert!(report.upgraded_from.is_none(), "the snapshot must already be current when the preset is written");
+}
+
+#[test]
+fn jpeg_album_creation_waits_for_the_snapshot_upgrade() {
+    for version in [25, 27, 28] {
+        let store = Flaky { snapshots_only: true, ..Default::default() };
+        let empty = lightcraft_catalog::Catalog::new().to_snapshot();
+        let snapshot = format!("{{\"format\":\"lightcraft-catalog\",\"version\":{version},\"seq\":0,\"catalog\":{empty}}}\n");
+        store.files.set("catalog.snap", snapshot.into_bytes());
+        store.set_failing(true);
+        let mut s = open(&store, false);
+        let args = json!({"name":"JPEG", "rules":{"jpegOnly":true}});
+        let before = s.catalog.albums().count();
+        assert!(s.execute("album.createSmart", &args).is_err(), "format {version}");
+        assert_eq!(s.catalog.albums().count(), before);
+        assert!(s.unsaved().is_none());
+        assert_eq!(open(&store.crash_copy(), false).catalog.albums().count(), before);
+
+        store.set_failing(false);
+        let added = s.execute("album.createSmart", &args).unwrap();
+        let id = lightcraft_catalog::AlbumId(added["id"].as_u64().unwrap());
+        let reopened = open(&store.crash_copy(), false);
+        assert!(reopened.catalog.album(id).unwrap().smart.as_deref().unwrap().jpeg_only);
+    }
+}
+
+#[test]
+fn a_jpeg_album_write_after_flushing_older_changes_reports_failure() {
+    use lightcraft_catalog::{Album, Catalog, Op};
+    let store = Flaky { full_after_snapshot: true, ..Default::default() };
+    let snapshot = format!("{{\"format\":\"lightcraft-catalog\",\"version\":21,\"seq\":0,\"catalog\":{}}}\n", Catalog::new().to_snapshot());
+    store.files.set("catalog.snap", snapshot.into_bytes());
+    store.set_failing(true);
+    let mut s = open(&store, false);
+    // The next command can flush this older change and upgrade the snapshot, but its own append fails.
+    let first = Album::new(s.catalog.alloc_album_id(), "Earlier");
+    s.commit("Earlier", Op::AddAlbum { album: first }).unwrap();
+    store.set_failing(false);
+    let result = s.execute("album.createSmart", &json!({"name":"JPEG", "rules":{"jpegOnly":true}}));
+    assert!(s.unsaved().is_some(), "the new album is still waiting for the log: {result:?}");
+    assert!(matches!(result, Err(EngineError::NotSaved(_))), "{result:?}");
+    store.set_failing(false);
+    s.persist().unwrap();
+    assert_eq!(open(&store.crash_copy(), false).catalog.to_snapshot(), s.catalog.to_snapshot());
+}
+
+#[test]
+fn a_jpeg_preset_waits_for_a_snapshot_that_preserves_the_file_type() {
+    // v21 knows the missing-metadata filter but would drop the JPEG condition.
+    let store = Flaky { snapshots_only: true, ..Default::default() };
+    let snapshot =
+        format!("{{\"format\":\"lightcraft-catalog\",\"version\":21,\"seq\":0,\"catalog\":{}}}\n", lightcraft_catalog::Catalog::new().to_snapshot());
+    store.files.set("catalog.snap", snapshot.into_bytes());
+    store.set_failing(true);
+    let mut s = open(&store, false);
+    let preset = json!({"name":"Export picks"});
+    s.execute("library.filter", &json!({"rating":3})).unwrap();
+    s.execute("filter.savePreset", &preset).unwrap();
+    s.execute("library.filter", &json!({"jpegOnly":true})).unwrap();
+    assert!(s.execute("filter.savePreset", &preset).is_err(), "a v21 reader would include other file types");
+    s.execute("filter.applyPreset", &preset).unwrap();
+    assert!(!s.filter.jpeg_only, "the previous preset survives the failed upgrade");
+
+    store.set_failing(false);
+    s.execute("library.filter", &json!({"jpegOnly":true})).unwrap();
+    s.execute("filter.savePreset", &preset).unwrap();
+    let (_, _, report) = lightcraft_catalog::Journal::open(Box::new(store.crash_copy())).unwrap();
+    assert!(report.upgraded_from.is_none(), "saving the preset must first upgrade the catalog");
+    s.execute("library.filter", &json!({"jpegOnly":false})).unwrap();
+    s.execute("filter.applyPreset", &preset).unwrap();
+    assert!(s.filter.jpeg_only);
 }
 
 #[test]
@@ -809,6 +918,9 @@ impl Store for KeepsNothing {
     fn write_atomic(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
         self.0.write_atomic(name, data)
     }
+    fn write_new_with(&mut self, name: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>) -> std::io::Result<u64> {
+        self.0.write_new_with(name, fill)
+    }
     fn append(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
         self.0.append(name, data)
     }
@@ -987,6 +1099,7 @@ fn an_undo_step_that_cannot_be_rolled_back_whole_is_journaled_and_can_be_taken_b
         trash: None,
         sort: None,
         preserve_faces: None,
+        leave_sidecars: false,
     });
     let (undo_len, redo_len) = (s.undo.len(), s.redo.len());
 
@@ -1057,6 +1170,7 @@ fn a_partly_applied_undo_step_keeps_its_retry_inverses() {
         trash: None,
         sort: None,
         preserve_faces: None,
+        leave_sidecars: false,
     });
     assert!(s.execute("edit.undo", &json!({})).is_err());
     let Some(Op::Batch { ops }) = s.redo.last().map(|r| r.op.clone()) else { panic!("the step that takes it back is a batch") };
