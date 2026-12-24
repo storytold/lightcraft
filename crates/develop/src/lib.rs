@@ -163,6 +163,24 @@ impl DevelopSettings {
             out.wb.scale = WbScale::Legacy;
         }
         out.keep_in_range(self);
+        // Rotating a photo with both keystone sliders set can leave vertical, horizontal or rotate
+        // past the slider limits to keep the picture identical; an unrelated merge keeps them.
+        let geo = partial.get("geometry").and_then(Value::as_object);
+        if geo.is_none_or(|g| !g.contains_key("vertical")) && self.geometry.vertical.is_finite() {
+            out.geometry.vertical = self.geometry.vertical;
+        }
+        if geo.is_none_or(|g| !g.contains_key("horizontal")) && self.geometry.horizontal.is_finite() {
+            out.geometry.horizontal = self.geometry.horizontal;
+        }
+        if geo.is_none_or(|g| !g.contains_key("rotate")) && self.geometry.rotate.is_finite() {
+            out.geometry.rotate = self.geometry.rotate;
+        }
+        // Switching to Guided or replacing its guides clears any stored transform unless the partial supplies one.
+        if out.geometry.upright == Upright::Guided
+            && geo.is_some_and(|g| (g.contains_key("guides") || self.geometry.upright != Upright::Guided) && !g.contains_key("upright_transform"))
+        {
+            out.geometry.upright_transform = None;
+        }
         Ok(out)
     }
 
@@ -682,6 +700,36 @@ mod tests {
         // unrotated, the crop stays inside the photo
         let m = base.merged(&json!({"crop": {"geometry": {"rect": {"x0": -1e308, "y0": 0.25, "x1": 1e308, "y1": 0.75}}}})).unwrap();
         assert_eq!(m.crop.geometry.rect, lightcraft_geom::Rect::new(0.0, 0.25, 1.0, 0.75));
+    }
+
+    #[test]
+    fn unrelated_merge_keeps_rotated_geometry_past_slider_limits() {
+        let mut base = DevelopSettings::default();
+        base.geometry.upright = Upright::Guided;
+        base.geometry.upright_transform = Some(lightcraft_geom::Homography::IDENTITY);
+        base.geometry.vertical = 111.36;
+        base.geometry.horizontal = -86.85;
+        base.geometry.rotate = 24.68;
+
+        // Merging an unrelated section keeps the rotated values and stored guided transform.
+        let m = base.merged(&json!({"light": {"exposure": 1.0}})).unwrap();
+        assert_eq!(m.light.exposure, 1.0);
+        assert_eq!((m.geometry.vertical, m.geometry.horizontal, m.geometry.rotate), (111.36, -86.85, 24.68));
+        assert_eq!(m.geometry.upright_transform, Some(lightcraft_geom::Homography::IDENTITY));
+
+        // Explicit edits to geometry sliders still clamp while leaving untouched ones alone.
+        let m = base.merged(&json!({"geometry": {"vertical": 200, "rotate": 50}})).unwrap();
+        assert_eq!((m.geometry.vertical, m.geometry.horizontal, m.geometry.rotate), (100.0, -86.85, 10.0));
+
+        // Replacing Guided Upright's guides clears any stored rotated transform so it re-solves.
+        let m = base.merged(&json!({"geometry": {"guides": [[{"x": 0.2, "y": 0.1}, {"x": 0.2, "y": 0.9}]]}})).unwrap();
+        assert_eq!(m.geometry.upright_transform, None);
+
+        // Switching from another mode to Guided also clears a stale stored transform.
+        let mut full = DevelopSettings::default();
+        full.geometry.upright = Upright::Full;
+        full.geometry.upright_transform = Some(lightcraft_geom::Homography::IDENTITY);
+        assert_eq!(full.merged(&json!({"geometry": {"upright": "guided"}})).unwrap().geometry.upright_transform, None);
     }
 
     #[test]

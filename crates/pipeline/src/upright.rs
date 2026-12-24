@@ -969,17 +969,17 @@ pub fn resolve<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings) -> C
     Cow::Owned(e)
 }
 
-/// The Upright homography in effect for settings (stored automatic transform, or solved from guides).
+/// The Upright homography in effect for settings (stored automatic or rotated guided transform, or solved from guides).
 /// `ow × oh` is the oriented image size (guides are normalized to it).
 pub fn homography(g: &Geometry, ow: f64, oh: f64) -> Homography {
     match g.upright {
         Upright::Off => Homography::IDENTITY,
-        Upright::Guided => {
+        Upright::Guided => g.upright_transform.unwrap_or_else(|| {
             let l = ow.max(oh) / 2.0;
             let c = |p: Point| Point::new((p.x * ow - ow / 2.0) / l, (p.y * oh - oh / 2.0) / l);
             let segs: Vec<Segment> = g.guides.iter().map(|(a, b)| Segment { a: c(*a), b: c(*b) }).collect();
             solve_guided(&segs)
-        }
+        }),
         _ => g.upright_transform.unwrap_or(Homography::IDENTITY),
     }
 }

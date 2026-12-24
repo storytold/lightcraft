@@ -98,6 +98,10 @@ fn turn_homography(h: Homography, cw: bool) -> Homography {
 /// Follow a quarter turn clockwise (`cw`) or counter-clockwise of the oriented photo so the
 /// perspective correction keeps acting on the same image content: the stored Upright transform,
 /// the Guided Upright guides and the manual Transform sliders all turn with it.
+///
+/// For `Upright::Guided` without a stored `upright_transform`, callers that know the oriented
+/// image size should store `upright::homography(g, ow, oh)` before calling `turn` so the solved
+/// transform rotates with the photo instead of being re-solved on the turned guides.
 pub fn turn(g: &mut Geometry, cw: bool) {
     if let Some(h) = &mut g.upright_transform {
         *h = turn_homography(*h, cw);

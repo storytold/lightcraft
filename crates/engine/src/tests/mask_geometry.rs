@@ -193,6 +193,39 @@ fn rotate_turns_perspective_transform_guides_and_sliders() {
     let back = active_dev(&s);
     assert!(back.geometry.guides[0].0.dist(before.geometry.guides[0].0) < 1e-9);
     check(&after_cw, &back, oriented_size(&s, id, &after_cw), oriented_size(&s, id, &back), false, "guided back");
+
+    // 3. Mixed tilted-vertical + level-horizontal guide: rotating preserves the original
+    // levelling solution instead of switching to the tilted guide once it turns horizontal.
+    let mut g2 = active_dev(&s);
+    g2.orientation = lightcraft_geom::Orientation::Normal;
+    g2.geometry = lightcraft_develop::Geometry {
+        upright: Upright::Guided,
+        guides: vec![(Point::new(0.2, 0.1), Point::new(0.3, 0.9)), (Point::new(0.1, 0.2), Point::new(0.9, 0.2))],
+        ..Default::default()
+    };
+    s.set_develop(id, g2, "Guided mixed").unwrap();
+    let before = active_dev(&s);
+    let sz0 = oriented_size(&s, id, &before);
+    s.execute("photo.rotateRight", &json!({})).unwrap();
+    let after_cw = active_dev(&s);
+    assert!(after_cw.geometry.upright_transform.is_some());
+    check(&before, &after_cw, sz0, oriented_size(&s, id, &after_cw), true, "guided mixed");
+
+    // 4. Extreme keystone sliders past slider limits survive an unrelated develop.merge.
+    let mut extreme = active_dev(&s);
+    extreme.orientation = lightcraft_geom::Orientation::Normal;
+    extreme.geometry = lightcraft_develop::Geometry { vertical: 100.0, horizontal: 100.0, rotate: 10.0, ..Default::default() };
+    s.set_develop(id, extreme, "Extreme keystone").unwrap();
+    s.execute("photo.rotateRight", &json!({})).unwrap();
+    let turned = active_dev(&s);
+    assert!(turned.geometry.vertical > 100.0 && turned.geometry.rotate > 10.0);
+    s.execute("develop.merge", &json!({"settings": {"light": {"exposure": 0.5}}})).unwrap();
+    let after_merge = active_dev(&s);
+    assert_eq!(after_merge.light.exposure, 0.5);
+    assert_eq!(
+        (after_merge.geometry.vertical, after_merge.geometry.horizontal, after_merge.geometry.rotate),
+        (turned.geometry.vertical, turned.geometry.horizontal, turned.geometry.rotate)
+    );
 }
 
 #[test]
