@@ -603,7 +603,10 @@ fn execute(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest) -
     wrap(r)
 }
 
-/// Press the open dialog's confirm button (`ui.dialog.confirm`).
+/// Press the open dialog's confirm button (`ui.dialog.confirm`): a refusal says why on screen,
+/// an album dialog asked in another library closes with its reason, a folder made says where,
+/// and the dialog either stays or closes - a report closed by its confirm shares the toast
+/// cleanup with every other close (#4429).
 fn confirm_dialog(app: &mut LightcraftApp, ctx: &egui::Context) -> Outcome {
     if crate::panels::trash_files::checking(app) {
         return err(crate::i18n::tr(crate::panels::trash_files::CHECKING));
@@ -623,8 +626,26 @@ fn confirm_dialog(app: &mut LightcraftApp, ctx: &egui::Context) -> Outcome {
         && !(matches!(d, crate::state::Dialog::PasteSettings { .. }) && app.ui.dialog.is_some())
     {
         app.ui.dialog = Some(d);
+    } else {
+        // a report closed by its confirm shares the toast cleanup with every other close (#4429)
+        crate::dialogs::report_toast_goes_with(&d, &mut app.ui);
     }
     wrap(r)
+}
+
+/// `ui.dialog.cancel` closes the dialog without running it: an import dialog's staged files are
+/// forgotten, and the report's own toast goes with it, shared with confirm and the GUI close -
+/// a toast that arrived while the report was open stays (#4429).
+fn cancel_dialog_request(app: &mut LightcraftApp) -> Outcome {
+    if matches!(app.ui.dialog, Some(crate::state::Dialog::Import { .. })) {
+        app.renderer.forget_imports();
+        app.review_listed = None;
+    }
+    let closed = app.ui.dialog.take();
+    if let Some(closed) = &closed {
+        crate::dialogs::report_toast_goes_with(closed, &mut app.ui);
+    }
+    ok(Value::Null)
 }
 
 /// Dispatch one control request: run engine commands, list menus/widgets, inspect state, queue
@@ -808,22 +829,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
             }
         }
         "ui.dialog.confirm" => confirm_dialog(app, ctx),
-        "ui.dialog.cancel" => {
-            if matches!(app.ui.dialog, Some(crate::state::Dialog::Import { .. })) {
-                app.renderer.forget_imports();
-                app.review_listed = None;
-            }
-            // the report's own toast goes with it: the pair is one notification (#3050). It
-            // is identified by its text and expiry, so a toast that arrived while the report
-            // was open is not mistaken for it and stays (#4429).
-            if let Some(crate::state::Dialog::ImportWarnings { toast: Some(own), .. }) = &app.ui.dialog
-                && app.ui.toast.as_ref().is_some_and(|t| t.0 == own.0 && t.1 == own.1)
-            {
-                app.ui.toast = None;
-            }
-            app.ui.dialog = None;
-            ok(Value::Null)
-        }
+        "ui.dialog.cancel" => cancel_dialog_request(app),
         "ui.resize" => {
             for name in ["width", "height"] {
                 if p.get(name).is_some() && f(name).is_none() {

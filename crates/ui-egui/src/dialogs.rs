@@ -852,16 +852,23 @@ fn settle_dialog(app: &mut LightcraftApp, ctx: &egui::Context, mut dlg: Dialog, 
         app.renderer.forget_imports();
         app.review_listed = None;
     }
-    // the report's own toast goes with it: the pair is one notification (#3050). It is
-    // identified by its text and expiry, so a toast that arrived while the report was open -
-    // plain or with warnings - is not mistaken for it and stays (#4429).
-    if close
-        && let Dialog::ImportWarnings { toast: Some(own), .. } = &dlg
-        && app.ui.toast.as_ref().is_some_and(|t| t.0 == own.0 && t.1 == own.1)
-    {
-        app.ui.toast = None;
+    if close {
+        report_toast_goes_with(&dlg, &mut app.ui);
     }
     app.ui.dialog = if close { None } else { Some(dlg) };
+}
+
+/// The report's own toast goes with it: the pair is one notification (#3050). It is identified by
+/// its text and expiry, so a toast that arrived while the report was open - plain or with warnings
+/// - is not mistaken for it and stays (#4429).
+///
+/// Every close path shares this: the GUI close, `ui.dialog.cancel` and `ui.dialog.confirm`.
+pub(crate) fn report_toast_goes_with(closed: &crate::state::Dialog, ui: &mut crate::state::UiState) {
+    if let crate::state::Dialog::ImportWarnings { toast: Some(own), .. } = closed
+        && ui.toast.as_ref().is_some_and(|t| t.0 == own.0 && t.1 == own.1)
+    {
+        ui.toast = None;
+    }
 }
 
 /// The band of the top bar that doubles as the window's title bar, as drawn last frame: `None`
