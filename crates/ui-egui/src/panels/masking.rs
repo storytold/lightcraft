@@ -2365,7 +2365,7 @@ pub(crate) fn color_range_target_after(app: &mut LightcraftApp, id: &str, params
     }
 }
 
-/// Where the component at `at` of `old` is in `new` (`None`: gone). `edited`: the one that `mask.component` duplicated or
+/// Where the component at `at` of `old` is in `new` (`None`: gone, or it could be either of two that are the same). `edited`: the one that `mask.component` duplicated or
 /// deleted, which tells it among components that are the same.
 fn moved_to<T: PartialEq>(old: &[T], new: &[T], at: usize, edited: Option<usize>) -> Option<usize> {
     use std::cmp::Ordering::{Equal, Less};
@@ -2383,12 +2383,11 @@ fn moved_to<T: PartialEq>(old: &[T], new: &[T], at: usize, edited: Option<usize>
     let same_before = old.iter().zip(new).take_while(|(a, b)| a == b).count();
     let same_after = old.iter().rev().zip(new.iter().rev()).take_while(|(a, b)| a == b).count();
     let from_end = old.len().saturating_sub(at);
-    if at < same_before {
-        Some(at)
-    } else if from_end <= same_after {
-        new.len().checked_sub(from_end)
-    } else {
-        None
+    let from_start = (at < same_before).then_some(at);
+    let from_end = if from_end <= same_after { new.len().checked_sub(from_end) } else { None };
+    match (from_start, from_end) {
+        (Some(a), Some(b)) => (a == b).then_some(a),
+        (a, b) => a.or(b),
     }
 }
 

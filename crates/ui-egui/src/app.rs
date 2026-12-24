@@ -1182,7 +1182,7 @@ impl LightcraftApp {
         }
     }
 
-    fn apply_ai_mask_results(&mut self, ctx: &egui::Context, now: f64, polled: lightcraft_engine::segment::Polled) {
+    pub(crate) fn apply_ai_mask_results(&mut self, ctx: &egui::Context, now: f64, polled: lightcraft_engine::segment::Polled) {
         if polled.changed {
             if !self.ui.mask_overlay_hidden.is_empty() {
                 crate::panels::masking::forget_missing_overlays(self);
