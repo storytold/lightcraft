@@ -196,14 +196,16 @@ pub fn software_only(gpu: &Value) -> Option<(String, String)> {
 }
 
 /// Why the `gpu-software` step has nothing to run when [`software_only`] finds no adapter, and
-/// whether that leaves the GPU tests unchecked (true: no adapter, or a probe that failed; false: a
-/// hardware adapter, whose GPU tests run in the test step).
+/// whether that leaves the GPU tests unchecked: true unless the pipeline had a GPU, on which the
+/// test step ran them.
 pub fn software_not_run(gpu: &Value) -> (&'static str, bool) {
     let backends = gpu["backends"].as_array().map(Vec::as_slice).unwrap_or_default();
-    if gpu.get("error").is_some() || backends.iter().any(|b| b.get("error").is_some()) {
+    if gpu["pipeline"]["available"].as_bool() == Some(true) {
+        ("the pipeline has a GPU, on which the test step ran the GPU tests", false)
+    } else if gpu.get("error").is_some() || backends.iter().any(|b| b.get("error").is_some()) {
         ("a GPU probe failed", true)
     } else if !hardware_backends(gpu).is_empty() {
-        ("a hardware adapter runs the GPU tests", false)
+        ("a hardware adapter that the pipeline did not take", true)
     } else {
         ("no GPU adapter, not even a software one", true)
     }
@@ -793,9 +795,13 @@ mod tests {
         assert_eq!(software_only(&json!({"error": "gpu_probe exited with 101"})), None, "a failed probe never fails the run");
         assert_eq!(software_only(&Value::Null), None, "not probed");
 
-        // when nothing runs, only a hardware adapter leaves the GPU tests checked
-        assert!(!software_not_run(&hardware_too).1);
-        for unchecked in [gpu(json!([{"backend": "vulkan", "adapters": []}])), failed_then_cpu, json!({"error": "gpu_probe exited with 101"})] {
+        // when nothing runs, only the pipeline's GPU leaves the GPU tests checked
+        let mut with_pipeline = hardware_too.clone();
+        with_pipeline["pipeline"]["available"] = json!(true);
+        assert!(!software_not_run(&with_pipeline).1);
+        for unchecked in
+            [hardware_too, gpu(json!([{"backend": "vulkan", "adapters": []}])), failed_then_cpu, json!({"error": "gpu_probe exited with 101"})]
+        {
             assert!(software_not_run(&unchecked).1, "{unchecked}");
         }
     }
