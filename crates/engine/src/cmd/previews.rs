@@ -1589,6 +1589,19 @@ fn discard_smart(
     if errors.is_empty() { Ok(()) } else { Err(errors.join("\n")) }
 }
 
+/// How often a build looks at a photo again after another worker changed its proxy files while this one was
+/// outside SMART_WRITE. Each look reads fresh file identities and so finds a proxy the other worker finished.
+#[cfg(not(target_arch = "wasm32"))]
+const SMART_ATTEMPTS: usize = 3;
+
+/// How one look at a proxy ended.
+#[cfg(not(target_arch = "wasm32"))]
+enum SmartLook {
+    Done,
+    /// The proxy files changed between the identity read and the write lock; look again.
+    Changed,
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn build_smart(
     dir: &Path,
@@ -1597,12 +1610,34 @@ fn build_smart(
     state: Option<(&PreviewBuild, &TaskGuard)>,
     n: &mut SmartCounts,
 ) -> std::result::Result<(), String> {
+    // A changed folder fails at once (inside the look); only changed proxy files are looked at again: a proxy
+    // another worker finished meanwhile is confirmed and counted, and a still changing one fails after the bound.
+    for _ in 0..SMART_ATTEMPTS {
+        if let SmartLook::Done = build_smart_once(dir, &job, folder, state, n)? {
+            return Ok(());
+        }
+        if state.is_some_and(|(st, _)| st.cancel.load(Ordering::Relaxed)) {
+            return Ok(());
+        }
+    }
+    Err("A Smart Preview changed while it was being checked. Try again.".into())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn build_smart_once(
+    dir: &Path,
+    job: &SmartJob,
+    folder: &FolderEpoch,
+    state: Option<(&PreviewBuild, &TaskGuard)>,
+    n: &mut SmartCounts,
+) -> std::result::Result<SmartLook, String> {
     let SmartJob { path, source, ages, availability, refresh_only, .. } = job;
+    let (ages, refresh_only) = (*ages, *refresh_only);
     let candidates = path.candidates();
     let before = proxy_identities(&candidates)?;
     // Refresh can repair an ambiguous legacy file while leaving its bytes available for Undo.
     if refresh_only && !candidates.iter().any(|p| p.exists() && !path.retained_for_undo(p, false).unwrap_or(true)) {
-        return Ok(());
+        return Ok(SmartLook::Done);
     }
     let reusable = path.load_candidates().find(|(p, compatibility)| availability.validated(p, *compatibility));
     let valid = reusable.is_some();
@@ -1620,6 +1655,7 @@ fn build_smart(
     let mut mismatch = false;
     let prepared = (!newer_target && (!valid || stale)).then(|| {
         let original = source
+            .clone()
             .and_then(original_only)
             .ok_or_else(|| "original unavailable; reconnect it and use Build Smart Previews".to_string())
             .and_then(|s| s.load_source());
@@ -1627,15 +1663,20 @@ fn build_smart(
         original.and_then(|src| {
             loaded = !src.from_proxy && !src.reduced && crate::lens_profiles::generation() == generation;
             mismatch = path.expected_raw().is_some_and(|expected| src.info.as_ref().is_none_or(|info| info.raw != expected));
-            encode_smart(&path, src, lens_key)
+            encode_smart(path, src, lens_key)
         })
     });
 
     let _one = SMART_WRITE.lock().unwrap_or_else(PoisonError::into_inner);
     if state.is_some_and(|(st, _)| st.cancel.load(Ordering::Relaxed)) {
-        return Ok(());
+        return Ok(SmartLook::Done);
     }
-    check_proxy_write(folder, &candidates, &before)?;
+    // A changed folder fails. Changed proxy files mean another worker (the opening scan, or a build) wrote or
+    // removed one meanwhile: the caller looks again with fresh identities instead of reporting a failure.
+    folder.check()?;
+    if proxy_identities(&candidates)? != before {
+        return Ok(SmartLook::Changed);
+    }
     if let Some((existing, compatibility)) = reusable {
         availability.confirm(&existing, compatibility);
     }
@@ -1677,7 +1718,7 @@ fn build_smart(
     } else {
         return Err(format!("Kept the newer smart preview at {}. This build cannot read it.", target.display()));
     }
-    Ok(())
+    Ok(SmartLook::Done)
 }
 
 /// Smart previews: build (from the original, at preview size) or discard the proxies that keep
@@ -2637,5 +2678,125 @@ mod smart_provenance_tests {
         super::refresh_stale(&dir, vec![job(&dir, &second_photo, second_source, ages)], &super::FolderEpoch::default());
         assert!(!crate::smart::is_stale_for(&second, true));
         assert!(crate::smart::look_checked(&dir), "a stable scan makes the folder current again");
+    }
+
+    /// A build and the opening scan both decode the same stale proxy outside the write lock. The one that commits
+    /// second finds the other's finished proxy: it counts it as there instead of reporting a changed file.
+    #[test]
+    fn a_build_and_the_opening_scan_on_the_same_stale_proxy_report_no_failure() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Mutex, mpsc};
+        use std::time::Duration;
+        const CHILD: &str = "LIGHTCRAFT_TEST_SMART_OVERLAP_CHILD";
+        const WAIT: Duration = Duration::from_secs(20);
+        if std::env::var_os(CHILD).is_none() {
+            // (a child process: the marker assertions need a lens database that no other test reloads)
+            let dir = temp("overlap-child").unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "cmd::previews::smart_provenance_tests::a_build_and_the_opening_scan_on_the_same_stale_proxy_report_no_failure",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env(crate::lens_profiles::ENV, &dir)
+                .env("LIGHTCRAFT_CONFIG_DIR", &dir)
+                .output()
+                .unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        let dir = std::path::PathBuf::from(std::env::var_os(crate::lens_profiles::ENV).unwrap());
+        let image = lightcraft_raster::Rgb32f::new(32, 24);
+        let photo = rendered_photo(&dir, 1, "original.jpg");
+        let target = crate::smart::sharded_file_path(&dir, &photo);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        // A proxy written by an older camera-look fit.
+        let write_stale = || {
+            let bytes = crate::smart::encode(&image, None).unwrap();
+            let start = b"LCSP1\n".len();
+            let nl = start + bytes[start..].iter().position(|b| *b == b'\n').unwrap();
+            let mut header: serde_json::Value = serde_json::from_slice(&bytes[start..nl]).unwrap();
+            header["look_version"] = serde_json::json!(0);
+            let mut stale = bytes[..start].to_vec();
+            stale.extend_from_slice(header.to_string().as_bytes());
+            stale.extend_from_slice(&bytes[nl..]);
+            std::fs::write(&target, stale).unwrap();
+            assert!(crate::smart::is_stale_for(&target, true));
+        };
+        write_stale();
+
+        // A loader that says it has started and then waits to be let go (a closed gate lets it go at once).
+        let gated = |pixels: lightcraft_raster::Rgb32f| {
+            let (entered_tx, entered_rx) = mpsc::channel::<()>();
+            let (go_tx, go_rx) = mpsc::channel::<()>();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let (seen, entered_tx, go_rx) = (calls.clone(), Mutex::new(entered_tx), Mutex::new(go_rx));
+            let loader: crate::media::FileLoader = Arc::new(move |_, _, _| {
+                seen.fetch_add(1, Ordering::SeqCst);
+                let _ = entered_tx.lock().unwrap().send(());
+                let _ = go_rx.lock().unwrap().recv_timeout(WAIT);
+                Ok((pixels.clone(), Default::default()))
+            });
+            (loader, entered_rx, go_tx, calls)
+        };
+        let ages = Ages { look: true, source: true };
+        let (build_loader, build_entered, build_go, build_calls) = gated(image.clone());
+        let (scan_loader, scan_entered, scan_go, scan_calls) = gated(image.clone());
+        let mut session = crate::Session::new();
+        session.media.file_loader = Some(build_loader);
+        let build_source = session.media.origin_ref_of(&photo, SourceLevel::Preview.max_edge());
+        session.media.file_loader = Some(scan_loader);
+        let scan_source = session.media.origin_ref_of(&photo, SourceLevel::Preview.max_edge());
+        assert!(!crate::smart::look_checked(&dir));
+
+        let build = {
+            let (dir, job) = (dir.clone(), job(&dir, &photo, build_source, ages));
+            std::thread::spawn(move || smart_run(&dir, false, None, vec![job], None, &super::FolderEpoch::default()))
+        };
+        build_entered.recv_timeout(WAIT).expect("the build is decoding");
+        let scan = {
+            let (dir, job) = (dir.clone(), job(&dir, &photo, scan_source, ages));
+            std::thread::spawn(move || super::refresh_stale(&dir, vec![job], &super::FolderEpoch::default()))
+        };
+        scan_entered.recv_timeout(WAIT).expect("the scan is decoding the same proxy");
+
+        // The build commits first; the scan then finds the finished proxy and must not report it as changed.
+        drop(build_go);
+        let counts = build.join().unwrap().unwrap();
+        assert!(counts.failed.is_empty(), "{:?}", counts.failed);
+        assert!(!crate::smart::is_stale_for(&target, true));
+        drop(scan_go);
+        scan.join().unwrap();
+        assert!(crate::smart::look_checked(&dir), "a scan without a failure writes its marker");
+        assert!(crate::smart::source_checked(&dir));
+        assert_eq!((build_calls.load(Ordering::SeqCst), scan_calls.load(Ordering::SeqCst)), (1, 1), "nothing is decoded a third time");
+
+        // The other order: a build that commits second counts the scan's proxy as built.
+        write_stale();
+        let (build_loader, build_entered, build_go, _) = gated(lightcraft_raster::Rgb32f::new(32, 24));
+        let (scan_loader, scan_entered, scan_go, _) = gated(lightcraft_raster::Rgb32f::new(32, 24));
+        session.media.file_loader = Some(build_loader);
+        let build_source = session.media.origin_ref_of(&photo, SourceLevel::Preview.max_edge());
+        session.media.file_loader = Some(scan_loader);
+        let scan_source = session.media.origin_ref_of(&photo, SourceLevel::Preview.max_edge());
+        let scan = {
+            let (dir, job) = (dir.clone(), job(&dir, &photo, scan_source, ages));
+            std::thread::spawn(move || super::refresh_stale(&dir, vec![job], &super::FolderEpoch::default()))
+        };
+        scan_entered.recv_timeout(WAIT).expect("the scan is decoding");
+        let build = {
+            let (dir, job) = (dir.clone(), job(&dir, &photo, build_source, ages));
+            std::thread::spawn(move || smart_run(&dir, false, None, vec![job], None, &super::FolderEpoch::default()))
+        };
+        build_entered.recv_timeout(WAIT).expect("the build is decoding the same proxy");
+        drop(scan_go);
+        scan.join().unwrap();
+        drop(build_go);
+        let counts = build.join().unwrap().unwrap();
+        assert!(counts.failed.is_empty(), "{:?}", counts.failed);
+        assert_eq!(counts.built, 1, "the proxy the scan finished counts as built");
+        assert!(!crate::smart::is_stale_for(&target, true));
     }
 }
