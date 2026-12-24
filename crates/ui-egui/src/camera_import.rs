@@ -2,7 +2,8 @@
 //! #1005): its new photos are fetched into a staging folder on a worker thread, with a row and ✕
 //! in the activity stack, then the import review opens on them with Move checked, like a card
 //! (`lightcraft_engine::camera_import` has the rules). A cancelled fetch keeps what it finished:
-//! choosing the camera again carries on from there.
+//! choosing the camera again carries on from there. After ✕ the task stays until its worker
+//! answers, so no second read starts over the same staging folder.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -40,11 +41,17 @@ impl CameraTask {
         CameraTask { progress, rx, name, album, guard }
     }
 
-    /// `{camera, bytesDone, bytesTotal, filesDone, filesTotal, listed}` for `ui.inspect`.
+    /// ✕ was pressed: the fetch is ending and opens no review.
+    fn cancelled(&self) -> bool {
+        self.guard.is_cancelled() || self.progress.cancel.load(Ordering::Relaxed)
+    }
+
+    /// `{camera, cancelling, bytesDone, bytesTotal, filesDone, filesTotal, listed}` for `ui.inspect`.
     pub fn inspect(&self) -> Value {
         let p = &self.progress;
         json!({
             "camera": self.name,
+            "cancelling": self.cancelled(),
             "listed": p.listed.load(Ordering::Relaxed),
             "filesDone": p.files_done.load(Ordering::Relaxed),
             "filesTotal": p.files_total.load(Ordering::Relaxed),
@@ -52,6 +59,11 @@ impl CameraTask {
             "bytesTotal": p.bytes_total.load(Ordering::Relaxed),
         })
     }
+}
+
+/// A camera is being read and will open its review ([`poll`]).
+pub(crate) fn reading(app: &LightcraftApp) -> bool {
+    app.camera.as_ref().is_some_and(|t| !t.cancelled())
 }
 
 /// The `file.addFromDevice` params for device `d` (a camera by its id, a card by its DCIM folder),
@@ -103,11 +115,6 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
     let r = match task.rx.try_recv() {
         Ok(r) => r,
         Err(std::sync::mpsc::TryRecvError::Empty) => {
-            if task.guard.is_cancelled() {
-                // ✕: the worker stops at its next read; what it finished stays staged for next time
-                app.camera = None;
-                return;
-            }
             let p = &task.progress;
             let (done, total) = (p.bytes_done.load(Ordering::Relaxed), p.bytes_total.load(Ordering::Relaxed));
             task.guard.progress(done, total);
@@ -118,9 +125,9 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
         Err(_) => Err(crate::i18n::tr("the camera stopped answering").to_string()),
     };
     let Some(task) = app.camera.take() else { return };
-    // ✕ can land after the worker sent its result and before this frame took it: the cancel still
-    // counts (no review, no message); what was fetched stays staged for the next try
-    if task.guard.is_cancelled() || task.progress.cancel.load(Ordering::Relaxed) {
+    // after ✕, also one that landed once the worker had sent its result, there is no review and no
+    // message; what was fetched stays staged for the next try
+    if task.cancelled() {
         return;
     }
     let name = task.name;
@@ -173,17 +180,18 @@ mod tests {
         h
     }
 
-    /// A camera task whose worker already finished with `r` (or, with `None`, is still running).
-    fn task(h: &mut Headless, name: &str, r: Option<Result<Fetched, String>>) -> Arc<Progress> {
+    type Worker = std::sync::mpsc::Sender<Result<Fetched, String>>;
+
+    /// A camera task whose worker already finished with `r` (or, with `None`, is still running
+    /// while the returned sender lives).
+    fn task(h: &mut Headless, name: &str, r: Option<Result<Fetched, String>>) -> (Arc<Progress>, Worker) {
         let progress = Arc::new(Progress::default());
         let (tx, rx) = std::sync::mpsc::channel();
         if let Some(r) = r {
             tx.send(r).unwrap();
         }
-        // keep the sender alive for a running task, so the channel reads as empty, not closed
-        std::mem::forget(tx);
         h.app.camera = Some(CameraTask::new(&h.app, name.into(), None, progress.clone(), rx));
-        progress
+        (progress, tx)
     }
 
     fn toast(h: &Headless) -> String {
@@ -232,7 +240,7 @@ mod tests {
         let a = dir.join("A.png");
         png(&a);
         let folder = dir.to_string_lossy().to_string();
-        let progress =
+        let (progress, _worker) =
             task(&mut h, "X100T", Some(Ok(Fetched { staged: vec![a.to_string_lossy().to_string()], fetched: 1, folder, ..Default::default() })));
         progress.cancel.store(true, Ordering::Relaxed);
         h.step();
@@ -250,7 +258,7 @@ mod tests {
     fn the_library_stays_while_a_camera_is_read() {
         let mut h = demo();
         assert!(crate::panels::settings::can_switch_library(&h.app).is_ok());
-        task(&mut h, "X100T", None);
+        let _running = task(&mut h, "X100T", None);
         let e = crate::panels::settings::can_switch_library(&h.app).unwrap_err();
         assert!(e.contains("camera"), "{e}");
     }
@@ -267,7 +275,7 @@ mod tests {
         assert_eq!(start(&mut h.app, "x", "X100T", None).err().as_deref(), Some("an import review is open"));
         assert!(h.app.camera.is_none());
         h.app.review_pending = None;
-        task(&mut h, "X100T", None);
+        let _running = task(&mut h, "X100T", None);
         let e = crate::import::open(&mut h.app, vec![std::env::temp_dir().to_string_lossy().to_string()]).unwrap_err();
         assert_eq!(e, "a camera is being read");
         let e = crate::import::browse(&mut h.app, &std::env::temp_dir().to_string_lossy(), None).unwrap_err();
@@ -341,7 +349,7 @@ mod tests {
     #[test]
     fn the_activity_row_shows_bytes_and_cancel_drops_the_task() {
         let mut h = demo();
-        let p = task(&mut h, "X100T", None);
+        let (p, worker) = task(&mut h, "X100T", None);
         h.step();
         let row = |h: &Headless| h.app.session.activity.list().into_iter().find(|t| t.kind == "camera");
         let r = row(&h).expect("a camera row");
@@ -356,8 +364,22 @@ mod tests {
         h.app.session.activity.cancel(r.id).unwrap();
         assert!(p.cancel.load(Ordering::Relaxed));
         h.step();
+        assert!(h.app.camera.is_some(), "the task stays until the worker answers");
+        assert_eq!(start(&mut h.app, "x", "X100T", None).err().as_deref(), Some("a camera is already being read"));
+        assert!(crate::panels::settings::can_switch_library(&h.app).is_ok(), "no review will open");
+        worker.send(Err("cancelled".into())).unwrap();
+        h.step();
         assert!(h.app.camera.is_none());
         assert!(row(&h).is_none(), "the row goes with the task");
+        assert_eq!(toast(&h), "");
+    }
+
+    #[test]
+    fn a_client_cannot_fetch_on_the_ui_thread() {
+        let mut h = demo();
+        let r = h.request("engine.execute", json!({"command": "library.fetchCamera", "params": {"camera": "x"}}), T);
+        assert_eq!(r["ok"], false, "{r}");
+        assert!(r.to_string().contains("file.addFromDevice"), "{r}");
     }
 
     #[test]

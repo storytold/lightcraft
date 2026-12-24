@@ -157,7 +157,7 @@ pub fn open(app: &mut LightcraftApp, paths: Vec<String>) -> Result<Value, String
         return Err("an import review is waiting for the open dialog to close".into());
     }
     // its review opens when the camera's photos are staged (`camera_import::poll`)
-    if app.camera.is_some() {
+    if crate::camera_import::reading(app) {
         return Err("a camera is being read".into());
     }
     let sources = paths.clone();
@@ -203,7 +203,7 @@ pub fn browse(app: &mut LightcraftApp, path: &str, subfolders: Option<bool>) -> 
         return Err("an import is running".into());
     }
     // the camera's review needs the scan slot when its photos are staged (`camera_import::poll`)
-    if app.camera.is_some() {
+    if crate::camera_import::reading(app) {
         return Err("a camera is being read".into());
     }
     let dir_s = dir.to_string_lossy().trim_end_matches(['/', '\\']).to_string();
