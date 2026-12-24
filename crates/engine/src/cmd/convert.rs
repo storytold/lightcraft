@@ -792,8 +792,23 @@ fn fill_missing_meta_for(
     refresh_recipe: bool,
     generated_dng: bool,
 ) -> Vec<Op> {
-    let (mut m, src) = (ph.meta.clone(), &info.meta);
-    let before = m.clone();
+    let mut m = ph.meta.clone();
+    fill_empty_meta(&mut m, &info.meta);
+    if refresh_recipe {
+        adopt_fuji_recipe(&mut m, &info.meta, generated_dng);
+    }
+    let mut ops = Vec::new();
+    if m != ph.meta {
+        ops.push(Op::SetMeta { id, meta: Box::new(m) });
+    }
+    if ph.captured.is_none() && info.captured.is_some() {
+        ops.push(Op::SetCaptured { id, captured: info.captured.clone() });
+    }
+    ops
+}
+
+/// Fills the empty camera fields of `m` (camera, lens, exposure, GPS, focus point) from `src`, a file's.
+pub(crate) fn fill_empty_meta(m: &mut lightcraft_catalog::Meta, src: &lightcraft_catalog::Meta) {
     if m.camera.is_empty() {
         m.camera = src.camera.clone();
     }
@@ -810,7 +825,7 @@ fn fill_missing_meta_for(
         m.shutter = src.shutter.clone();
         m.exposure_time = src.exposure_time;
     } else {
-        repair_legacy_shutter(&mut m, src);
+        repair_legacy_shutter(m, src);
     }
     m.focal_mm = m.focal_mm.or(src.focal_mm);
     m.aperture = m.aperture.or(src.aperture);
@@ -825,17 +840,6 @@ fn fill_missing_meta_for(
     if m.focus.is_none() {
         m.focus = src.focus.clone();
     }
-    if refresh_recipe {
-        adopt_fuji_recipe(&mut m, src, generated_dng);
-    }
-    let mut ops = Vec::new();
-    if m != before {
-        ops.push(Op::SetMeta { id, meta: Box::new(m) });
-    }
-    if ph.captured.is_none() && info.captured.is_some() {
-        ops.push(Op::SetCaptured { id, captured: info.captured.clone() });
-    }
-    ops
 }
 
 /// `SetMeta` that stores the probe's film recipe on `ph`, or nothing when the photo already has it.

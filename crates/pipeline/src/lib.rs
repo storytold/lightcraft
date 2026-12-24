@@ -740,8 +740,8 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
         // the process picks how spots heal (Update to Current Process, undo)
         (!s.spots.is_empty()).then(|| spots::HealMethod::of(s)),
         format!("{eyes:?}"),
-        // defringe runs in this stage
-        format!("{:?}", s.optics),
+        // defringe runs in this stage, and the Optics section's eye switches it off
+        (s.section_enabled("optics"), format!("{:?}", s.optics)),
         // and the local tone mapping
         local_tone::enabled(info, s),
         // and Convert Negative

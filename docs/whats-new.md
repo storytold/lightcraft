@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+### Import → Move no longer leaves a pair's shared sidecar behind
+- Moving a raw and its JPEG (or any two photos of one name) that share an `IMG_1.xmp` sidecar now removes the
+  sidecar from the source once both photos have moved. Before, it could stay behind on the card, reported as kept
+  beside a photo that was already gone. It still stays when one of the two is not moved, and when its copy at the
+  destination or in the backup folder is no longer the same. A large import in the app moves its files in groups:
+  a pair that falls into two groups can still leave its sidecar on the card, and
+  the earlier group can report it as kept even when the later group removes it.
+
+### A smart album's summary names its Type, album and import date
+- The **Matches:** line of New Smart Album, a smart album's tooltip in the sidebar and `rulesText` in `albums.list`
+  now say when the rules are a **Type** of HDR, Panoramas or HDR Panoramas, an album, Recently Added's import
+  date, or a fixed set of photos (a Find Similar result). Before, these were left out, so a smart album saved from
+  such a view read "all photos" above a count of only some. Which photos match is unchanged. In languages other
+  than English the **Matches:** line and the tooltip still leave out the album and the import date.
+
+### Slideshow export says when it left photos out
+- When a photo can't be prepared for a slideshow export (for example its Denoise model is no longer installed), the
+  message at the end now counts it as skipped, as it does for a photo whose file is missing. Before, the export
+  finished with fewer slides and said nothing.
+
+### Locate Missing File reads the exposure of a photo that was never read
+- A Lightroom catalog import keeps a photo whose file was not there as a record without shutter speed, aperture,
+  ISO or focal length. Locate Missing File (`photo.relink`) now fills those empty details from the file it is pointed
+  at, and with them an empty map position, flash, exposure compensation, serial number, focus point and capture
+  time (so the photo can move in a date sort), as one undo step with the new location; before, they stayed empty
+  until Reload from Disk. What the catalog gave is kept, and a position you removed stays removed. A photo that was
+  read when it was imported is relinked as before, and Find Missing Photos does not read them yet (issue #3965).
+
 ### Exports keep the exposure compensation
 - A photo exported as JPEG, TIFF, PNG, WebP, AVIF, JPEG XL, PSD or a DNG of the rendered photo with Metadata set to
   **All** now carries the exposure compensation the camera recorded, beside the shutter time, aperture and ISO.
@@ -60,6 +88,12 @@
   List in the right panel on the old name: the renamed level folded shut, nothing was picked any more, **−** went
   grey and **+** no longer offered to put the new keyword inside the picked one. Now the pick and the open levels
   move with the keyword, as they do when it is renamed in the Keyword List itself.
+- Merging a keyword from the same menu (right-click → **Merge into…**) does the same: the pick and the open levels
+  move to the keyword it was merged into.
+
+### A mask component rename left open does not come back
+- Closing LightCraft while a mask component's name was being edited reopened that name field on the next launch, on
+  any photo with a matching mask. The unfinished rename is now dropped when the app closes.
 
 ### Move the Vectorscope and Waveform where you want them
 - Each scope's settings menu can move it to its own column, below the photo view or into a floating window, and back
@@ -67,9 +101,19 @@
   remembered. For agents and scripts, the new `view.scopePlace` command does the same.
   If you save settings in an older version, the scopes return to the histogram when you upgrade again.
 
+### Albums above folders
+- In the Albums panel, folders and albums can now be dragged into any order, mixed together: drop an album on the
+  top edge of a folder to put it above it, or a folder on the top or bottom half of an album to put it among the
+  albums. A list you never ordered still shows its folders first; Sort Contents A–Z goes back to that.
+  `album.reorder` takes a `before` of either kind.
+
 ### View > Before/After ticks the Top/Bottom layouts
 - Before/After Top/Bottom and Before/After Split Top/Bottom now have a check mark in the menu while they are on, as
   the other two layouts do.
+
+### The Optics eye switches Defringe in the preview
+- With Defringe as the only Optics correction in use, switching the Optics section off or on with its eye left the
+  preview as it was until another edit. The preview now follows at once. Exports were already right.
 
 ### Saved locations count library photos only
 - For agents and scripts, a saved location's `photos` count and the ids from `map.location.photos` and
