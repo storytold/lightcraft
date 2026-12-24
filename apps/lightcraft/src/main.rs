@@ -806,7 +806,7 @@ fn main() -> eframe::Result {
                 // what's on disk now: only changes are written
                 let mut writer = PrefsWriter {
                     path: if in_memory { None } else { prefs_path() },
-                    written: serde_json::to_vec_pretty(&app.ui).unwrap_or_default(),
+                    written: lightcraft_ui_egui::docking::encode_prefs(&app.ui).unwrap_or_default(),
                     library: app.ui.settings.library_path.clone(),
                     keep_file: keep_prefs_file,
                     start: Some(

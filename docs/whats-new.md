@@ -8,6 +8,15 @@
   exported metadata. Copies already in the library are unchanged: remove the keywords there if a copy has them.
 - If the catalog's keywords or captions could not be read at all, a new copy still takes them from its original.
 
+### Long-named slideshow templates import a second time
+- Importing a slideshow template with a long name (about 60 characters or more), when a template of that name is
+  already there, now adds it as a copy ending in " (2)", " (3)"… like any other. Before, the import was refused
+  with "too many templates named …". The copy's name is shortened to at most 64 characters, number included.
+
+### Export Slideshow's running time rolls over to the next minute
+- The Export Slideshow dialog could show a running time of "0:60", for example for 17 photos at 3.5 seconds each.
+  It now shows "1:00".
+
 ### Misspelled print colour settings are refused
 - `print.set` and imported print templates now refuse an unknown name inside `job.color`, such as `sixteenbit` for
   `sixteenBit`, as they already did in every other section. Before, it was ignored and the command reported success.
@@ -40,6 +49,12 @@
   List in the right panel on the old name: the renamed level folded shut, nothing was picked any more, **−** went
   grey and **+** no longer offered to put the new keyword inside the picked one. Now the pick and the open levels
   move with the keyword, as they do when it is renamed in the Keyword List itself.
+
+### Move the Vectorscope and Waveform where you want them
+- Each scope's settings menu can move it to its own column, below the photo view or into a floating window, and back
+  under the histogram. A scope in its own panel grows with the panel and stays up with any tool open. Its place is
+  remembered. For agents and scripts, the new `view.scopePlace` command does the same.
+  If you save settings in an older version, the scopes return to the histogram when you upgrade again.
 
 ### View > Before/After ticks the Top/Bottom layouts
 - Before/After Top/Bottom and Before/After Split Top/Bottom now have a check mark in the menu while they are on, as

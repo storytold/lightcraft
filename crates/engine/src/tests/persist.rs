@@ -886,6 +886,9 @@ impl Store for KeepsNothing {
     fn write_atomic(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
         self.0.write_atomic(name, data)
     }
+    fn write_new_with(&mut self, name: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>) -> std::io::Result<u64> {
+        self.0.write_new_with(name, fill)
+    }
     fn append(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
         self.0.append(name, data)
     }
