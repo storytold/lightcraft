@@ -286,7 +286,7 @@ pub struct PresetFallbacks {
 /// leaves out while at their defaults (HDR, and through [`DevelopSettings::to_json_for_merge`] an
 /// identity channel mixer), so their numbers blend from `s`'s values too.
 fn blend_base(s: &DevelopSettings) -> Value {
-    let mut v = s.to_json_for_merge();
+    let mut v = s.merge_base();
     if let (Some(o), Ok(hdr)) = (v.as_object_mut(), serde_json::to_value(s.hdr)) {
         o.entry("hdr").or_insert(hdr);
     }
@@ -392,8 +392,8 @@ fn interpolate_object(base: Option<&Map<String, Value>>, patch: &Map<String, Val
                 }
             }
             // A model's id, version and digest are one discrete choice, and so is a negative's
-            // measurement (a half-blended one would be a measurement nobody made).
-            Value::Object(_) if k == "denoise_model" || k == "measured" => interpolate_leaf(bv, pv, t),
+            // measurement (a half-blended one would be a measurement nobody made), and so are a depth map's size and data.
+            Value::Object(_) if k == "denoise_model" || k == "measured" || k == "depth_map" => interpolate_leaf(bv, pv, t),
             Value::Object(p) => {
                 let child = if path.is_empty() { k.clone() } else { format!("{path}.{k}") };
                 Some(Value::Object(interpolate_object(bv.and_then(Value::as_object), p, t, &child)))
@@ -1009,6 +1009,29 @@ mod tests {
             let y = eval(&out.curve.master, 0.3);
             let want = (y0 + (0.2 - y0) * t).clamp(0.0, 1.0);
             assert!((y - want).abs() < 1e-9, "{t}: curve y(0.3) {y}, want {want}");
+        }
+    }
+
+    /// A depth map in a preset (written by hand: a saved preset leaves the map with its photo) is one
+    /// choice, never a mix of two maps: below half amount the photo keeps its own, from half amount
+    /// up it takes the preset's whole, and the rest of the preset applies either way.
+    #[test]
+    fn a_depth_map_in_a_preset_is_one_choice() {
+        let mut a = DevelopSettings::default();
+        a.light.exposure = 1.0;
+        let mut p = Preset::from_settings("p", "P", "User", &a, &SettingsGroup::ALL);
+        let map = crate::DepthMap::from_bytes(2, 2, &[0, 85, 170, 255]).unwrap();
+        p.settings["lens_blur"]["depth_map"] = serde_json::to_value(&map).unwrap();
+        let none = DevelopSettings::default();
+        let mut own = none.clone();
+        own.lens_blur.depth_map = crate::DepthMap::from_bytes(3, 1, &[9, 99, 199]);
+        for photo in [none, own] {
+            let low = p.apply_on(&photo, &photo, 0.25);
+            assert!((low.light.exposure - 0.25).abs() < 1e-9, "the rest of the preset applies: {}", low.light.exposure);
+            assert_eq!(low.lens_blur.depth_map, photo.lens_blur.depth_map);
+            let high = p.apply_on(&photo, &photo, 0.75);
+            assert!((high.light.exposure - 0.75).abs() < 1e-9);
+            assert_eq!(high.lens_blur.depth_map.as_ref(), Some(&map));
         }
     }
 
