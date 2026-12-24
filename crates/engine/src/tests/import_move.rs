@@ -441,7 +441,7 @@ fn collisions_are_numbered_and_files_in_the_destination_stay() {
 #[test]
 fn a_staged_camera_file_leaves_the_temp_folder() {
     let name = unique("staged");
-    let staging = crate::camera_import::staging_dir(&name);
+    let staging = crate::camera_import::staging_dir(&name).unwrap();
     // the destination holds the staging folder: the temp folder itself (under a name of its own)
     let dest = std::env::temp_dir();
     let moved = dest.join(format!("{name}.png"));
@@ -460,7 +460,7 @@ fn a_staged_camera_file_leaves_the_temp_folder() {
 #[test]
 fn a_path_through_the_staging_folder_is_not_staged() {
     let name = unique("dotdot");
-    let staging = crate::camera_import::staging_dir(&name);
+    let staging = crate::camera_import::staging_dir(&name).unwrap();
     let outside = std::env::temp_dir().join(&name);
     let moved_by_mistake = std::env::temp_dir().join(format!("{name}.png"));
     let _cleanup = Cleanup(vec![staging.clone(), outside.clone(), moved_by_mistake]);
@@ -473,6 +473,35 @@ fn a_path_through_the_staging_folder_is_not_staged() {
     let r = import_move(&mut s, &[&through], &std::env::temp_dir(), json!({"organize": "flat", "rename": name}));
     assert_eq!((len(&r, "moved"), len(&r, "kept")), (0, 1), "{r}");
     assert!(outside.join("a.png").is_file(), "{r}");
+}
+
+/// A staged file is never added in place: the system clears the temp folder. Copy and Move work.
+#[test]
+fn a_staged_camera_file_is_not_added_in_place() {
+    let name = unique("addstaged");
+    let staging = crate::camera_import::staging_dir(&name).unwrap();
+    let base = temp_dir("addstaged");
+    let _cleanup = Cleanup(vec![staging.clone(), base.clone()]);
+    let staged = staging.join("DCIM/100/a.png");
+    write_png(&staged, 1);
+    write_png(&base.join("card/b.png"), 2);
+    let mut s = session();
+    let e = s.execute("library.import", &json!({"paths": [staged.to_string_lossy()], "mode": "add"})).unwrap_err();
+    assert!(e.to_string().contains(crate::camera_import::ADD_REFUSED), "{e}");
+    // found by expanding a folder: reported, and the others are still added
+    let opts = crate::import::ImportOptions { mode: crate::import::ImportMode::Add, ..Default::default() };
+    let paths = [staging.to_string_lossy().to_string(), base.join("card").to_string_lossy().to_string()];
+    let r = crate::import::import_with(&mut s, &paths, &opts).unwrap();
+    assert_eq!((r.imported.len(), r.failed.len()), (1, 1), "{r:?}");
+    assert_eq!(r.failed[0].1, crate::camera_import::ADD_REFUSED);
+    assert_eq!(photo_paths(&s), [base.join("card").join("b.png").to_string_lossy().to_string()]);
+    let r = s
+        .execute("library.import", &json!({"paths": [staged.to_string_lossy()], "mode": "copy", "destination": base.join("out").to_string_lossy()}))
+        .unwrap();
+    assert_eq!(len(&r, "imported"), 1, "{r}");
+    write_png(&staging.join("DCIM/100/c.png"), 3);
+    let r = import_move(&mut s, &[&staging.join("DCIM/100/c.png")], &base.join("out"), json!({}));
+    assert_eq!(len(&r, "moved"), 1, "{r}");
 }
 
 /// A name no other test or run uses: the process, the time and the tag.

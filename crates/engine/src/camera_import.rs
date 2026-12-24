@@ -22,8 +22,12 @@
 //!   again. Without such a record (no date from the camera, another camera with the same name, a
 //!   different shot under the same name and size) it is read again. Anything else in the
 //!   staging folder (files no longer on the camera, or now in the library) is removed, except a
-//!   file a library photo still uses: a review set to Add (in place) catalogs the staged file
-//!   itself, so it is that photo's original.
+//!   file a library photo still uses: that file is its original. (Add in place is refused for
+//!   staged files, [`holds_staged`], but a library may already have one.)
+//! - **Two files for one path** (a camera with two card slots): a file with the same name, size and
+//!   date as one already taken is its backup copy and is left out; a different one is staged under
+//!   a numbered folder (`2/DCIM/100XXX/NAME`), so it keeps its name. Paths are compared ignoring
+//!   case, and a file a library photo uses counts as taken unless it is this very file.
 //!
 //! Every file is written as `<name>.part`, flushed to disk, checked against the size the camera
 //! reported, and only then renamed; a failed file leaves nothing behind and the others carry on.
@@ -32,7 +36,7 @@
 //! temp folder can be shared), and nothing is written or removed through a link. Nothing on the camera is ever changed (the
 //! session is read-only).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -47,6 +51,13 @@ pub const SAME_SHOT: i64 = 120;
 
 /// The staging folders' parent, in the system's temp folder.
 pub const STAGING: &str = "lightcraft-camera-import";
+
+/// Why a staged file is not added in place.
+pub const ADD_REFUSED: &str =
+    "a camera's staged file is in the temporary folder, which the system clears, so it can't be added in place: use copy or move";
+
+/// Folders a staged file can be below its camera's folder: the card's, and a numbered one.
+const STAGED_DEPTH: usize = lightcraft_cameras::MAX_DEPTH + 1;
 
 /// In each staging folder: one JSON line per staged file, written once the file is complete
 /// (`{"camera", "path", "size", "created"}`), so a later fetch reuses only what it can tell is the
@@ -75,7 +86,7 @@ fn rel(dir: &Path, path: &Path) -> Option<String> {
 
 /// The staging folder's record, by path (unreadable or damaged lines are skipped: those files are
 /// read again).
-fn read_manifest(dir: &Path) -> std::collections::HashMap<String, StagedFile> {
+fn read_manifest(dir: &Path) -> HashMap<String, StagedFile> {
     let path = dir.join(MANIFEST);
     if std::fs::metadata(&path).map_or(true, |m| !m.is_file() || m.len() > MANIFEST_MAX) {
         return Default::default();
@@ -138,10 +149,10 @@ impl Source for lightcraft_cameras::Session {
 pub struct Known {
     photos: HashSet<(String, u64)>,
     times: std::collections::HashMap<(String, u64), Vec<i64>>,
-    /// Staging-folder files that library photos use as their originals (added in place): never
-    /// cleaned away. As stored and, when they exist, with links resolved (macOS's temp folder is
-    /// under `/var`, a link to `/private/var`).
-    in_use: HashSet<PathBuf>,
+    /// Staging-folder files that library photos use as their originals: never cleaned away. As
+    /// stored and, when they exist, with links resolved (macOS's temp folder is under `/var`, a
+    /// link to `/private/var`), each as a [`path_key`].
+    in_use: HashSet<String>,
 }
 
 impl Known {
@@ -165,14 +176,14 @@ impl Known {
     /// A library photo uses the file at `path` as its original.
     pub fn uses(&mut self, path: &Path) {
         if let Ok(real) = path.canonicalize() {
-            self.in_use.insert(real);
+            self.in_use.insert(path_key(&real));
         }
-        self.in_use.insert(path.to_path_buf());
+        self.in_use.insert(path_key(path));
     }
 
     /// A library photo uses the file at `path` (as given or with links resolved).
     fn in_use(&self, path: &Path) -> bool {
-        self.in_use.contains(path) || path.canonicalize().is_ok_and(|real| self.in_use.contains(&real))
+        self.in_use.contains(&path_key(path)) || path.canonicalize().is_ok_and(|real| self.in_use.contains(&path_key(&real)))
     }
 
     pub fn add(&mut self, file_name: &str, size: u64, captured: Option<&str>) {
@@ -228,6 +239,8 @@ pub struct Fetched {
     pub known: usize,
     /// Skipped: not a photo or video LightCraft imports (the camera's database files, …).
     pub unsupported: usize,
+    /// Skipped: a backup copy of a shot already taken (the other card slot).
+    pub copies: usize,
     pub failed: Vec<Failure>,
     /// Bytes read from the camera.
     pub bytes: u64,
@@ -235,9 +248,14 @@ pub struct Fetched {
     pub folder: String,
 }
 
+/// The system's temp folder. `None` on the web, where asking for it panics.
+fn temp_dir() -> Option<PathBuf> {
+    (!cfg!(target_arch = "wasm32")).then(std::env::temp_dir)
+}
+
 /// Where a camera's photos are staged: `<temp>/lightcraft-camera-import/<camera>`.
-pub fn staging_dir(camera: &str) -> PathBuf {
-    std::env::temp_dir().join(STAGING).join(safe_component(camera))
+pub fn staging_dir(camera: &str) -> Result<PathBuf, Error> {
+    temp_dir().map(|t| t.join(STAGING).join(safe_component(camera))).ok_or(Error::Unsupported)
 }
 
 /// `path` is in a camera's staging folder ([`staging_dir`]): a Copy or Move import takes it out
@@ -245,10 +263,17 @@ pub fn staging_dir(camera: &str) -> PathBuf {
 /// Judged by where the file really is (`..` and links resolved): a path that only passes through
 /// the staging folder is not staged, and neither is one that can't be resolved.
 pub(crate) fn is_staged(path: &Path) -> bool {
-    match (path.canonicalize(), std::env::temp_dir().join(STAGING).canonicalize()) {
+    let Some(temp) = temp_dir() else { return false };
+    match (path.canonicalize(), temp.join(STAGING).canonicalize()) {
         (Ok(file), Ok(staging)) => file.starts_with(staging),
         _ => false,
     }
+}
+
+/// [`is_staged`], asking the disk only about a path that names the staging folder: an import can
+/// list thousands of files on a network share.
+pub fn holds_staged(path: &Path) -> bool {
+    path.components().any(|c| c.as_os_str().eq_ignore_ascii_case(STAGING)) && is_staged(path)
 }
 
 /// A device-supplied name as one safe file name: no separators, no characters Windows forbids, no
@@ -287,45 +312,103 @@ pub fn staged_path(dir: &Path, f: &CameraFile) -> PathBuf {
     p
 }
 
+/// A staged path as compared with another: ignoring case, as some file systems do.
+fn path_key(path: &Path) -> String {
+    path.to_string_lossy().to_lowercase()
+}
+
+/// The record's `/`-joined `rel` below `dir`.
+fn joined(dir: &Path, rel: &str) -> PathBuf {
+    rel.split('/').fold(dir.to_path_buf(), |p, part| p.join(part))
+}
+
+/// Where each of camera `files` is staged under `dir` (see the module docs), and how many backup
+/// copies were left out. `used` are the records of the staged files library photos use.
+fn place(dir: &Path, camera: &str, files: Vec<CameraFile>, known: &Known, used: &[&StagedFile]) -> (Vec<(CameraFile, PathBuf)>, usize) {
+    // this camera's used files, by the card's path (without a numbered folder), size and date
+    let mut originals: HashMap<(String, u64, String), PathBuf> = HashMap::new();
+    for e in used.iter().filter(|e| e.camera == camera) {
+        let below = e.path.split_once('/').filter(|(n, _)| n.parse::<u32>().is_ok()).map(|(_, below)| below);
+        for path in [Some(e.path.as_str()), below].into_iter().flatten() {
+            originals.insert((path.to_string(), e.size, e.created.clone()), joined(dir, &e.path));
+        }
+    }
+    let mut wanted = Vec::new();
+    let mut copies = 0;
+    let mut taken = HashSet::new();
+    let mut shots = HashSet::new();
+    // the next numbered folder to try for a path, so a listing of one name isn't quadratic
+    let mut next: HashMap<String, u32> = HashMap::new();
+    for f in files {
+        let base = staged_path(dir, &f);
+        let base_key = path_key(&base);
+        let shot = f.size.zip(f.created.clone()).map(|(size, created)| (base_key.clone(), f.name.to_lowercase(), size, created));
+        if let Some(shot) = shot
+            && !shots.insert(shot)
+        {
+            copies += 1;
+            continue;
+        }
+        let original = identity(camera, dir, &f, &base)
+            .and_then(|id| originals.get(&(id.path, id.size, id.created)))
+            .filter(|p| !taken.contains(&path_key(p)) && already_staged(&f, p));
+        let path = match original {
+            Some(p) => p.clone(),
+            None => {
+                let mut path = base;
+                while taken.contains(&path_key(&path)) || known.in_use(&path) {
+                    let n = next.entry(base_key.clone()).or_insert(2);
+                    path = staged_path(&dir.join(n.to_string()), &f);
+                    *n += 1;
+                }
+                path
+            }
+        };
+        taken.insert(path_key(&path));
+        wanted.push((f, path));
+    }
+    (wanted, copies)
+}
+
 /// Fetch what the library doesn't have from `source` (camera `camera`) into `dir` (see the module
 /// docs).
 pub fn fetch(source: &dyn Source, camera: &str, known: &Known, dir: &Path, progress: &Progress) -> Result<Fetched, Error> {
     let cancel = progress.cancel.clone();
     own_staging(dir)?;
     let files = source.files(&cancel, &mut |n| progress.listed.store(n as u64, Ordering::Relaxed))?;
+    // a ✕ that came as the listing ended: nothing is cleaned away
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Error::Cancelled);
+    }
     let mut out = Fetched { folder: dir.to_string_lossy().to_string(), ..Default::default() };
-    let mut wanted: Vec<(CameraFile, PathBuf)> = Vec::new();
-    let mut seen_paths = HashSet::new();
+    let mut new = Vec::new();
     for f in files {
         if !crate::import::is_supported(Path::new(&f.name)) {
             out.unsupported += 1;
         } else if known.has(&f) {
             out.known += 1;
         } else {
-            let path = staged_path(dir, &f);
-            // two device names that sanitize to one path: the first wins, the other is reported
-            if !seen_paths.insert(path.clone()) {
-                out.failed.push(Failure { name: f.name.clone(), error: "same name as another file on the camera".into() });
-            } else if known.in_use(&path) {
-                // a library photo's original (added in place) is staged under this name: a different
-                // shot with the name is never copied over it
-                out.failed.push(Failure { name: f.name.clone(), error: "a library photo uses the file staged under this name".into() });
-            } else {
-                wanted.push((f, path));
-            }
+            new.push(f);
         }
     }
-    clean_staging(dir, &seen_paths, known);
-    // what can be reused: staged, complete, and recorded as this very file from this camera
     let manifest = read_manifest(dir);
+    let used: Vec<&StagedFile> = manifest.values().filter(|e| known.in_use(&joined(dir, &e.path))).collect();
+    let (wanted, copies) = place(dir, camera, new, known, &used);
+    out.copies = copies;
+    clean_staging(dir, &wanted.iter().map(|(_, p)| p.clone()).collect(), known);
+    // what can be reused: staged, complete, and recorded as this very file from this camera
     let reusable: Vec<bool> = wanted
         .iter()
         .map(|(f, p)| identity(camera, dir, f, p).is_some_and(|id| manifest.get(&id.path) == Some(&id)) && already_staged(f, p))
         .collect();
     if dir.is_dir() {
-        // keep the record to what is still staged and reusable
-        let keep: Vec<&StagedFile> =
+        // keep the record to what is still staged and reusable, and to the files library photos use
+        // (wanted now or not: once such a photo is deleted, a fetch finds its file again)
+        let mut keep: Vec<&StagedFile> =
             wanted.iter().zip(&reusable).filter(|(_, r)| **r).filter_map(|((_, p), _)| rel(dir, p).and_then(|r| manifest.get(&r))).collect();
+        let listed: HashSet<&str> = keep.iter().map(|e| e.path.as_str()).collect();
+        let others: Vec<&StagedFile> = used.iter().filter(|e| !listed.contains(e.path.as_str())).copied().collect();
+        keep.extend(others);
         write_manifest(dir, &keep);
     }
     let to_fetch: Vec<&(CameraFile, PathBuf)> = wanted.iter().zip(&reusable).filter(|(_, r)| !**r).map(|(w, _)| w).collect();
@@ -511,7 +594,7 @@ fn walk_parts(dir: &Path) -> Vec<PathBuf> {
         for e in rd.flatten() {
             let p = e.path();
             let Ok(t) = e.file_type() else { continue };
-            if t.is_dir() && depth < lightcraft_cameras::MAX_DEPTH {
+            if t.is_dir() && depth < STAGED_DEPTH {
                 stack.push((p, depth + 1));
             } else if t.is_file() && p.extension().is_some_and(|x| x == "part") {
                 out.push(p);
@@ -522,7 +605,7 @@ fn walk_parts(dir: &Path) -> Vec<PathBuf> {
 }
 
 fn remove_empty_dirs(dir: &Path, depth: usize) {
-    if depth > lightcraft_cameras::MAX_DEPTH {
+    if depth > STAGED_DEPTH {
         return;
     }
     let Ok(rd) = std::fs::read_dir(dir) else { return };
@@ -593,14 +676,32 @@ mod tests {
         }
     }
 
-    fn temp(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("lc-camimport-{tag}-{}", std::process::id())).join(STAGING).join("X100T");
-        let _ = std::fs::remove_dir_all(d.parent().unwrap().parent().unwrap());
-        d
+    /// A test's staging folder, removed when the test ends, also when an assertion fails.
+    struct Temp(PathBuf);
+
+    impl std::ops::Deref for Temp {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
     }
 
-    fn done(d: &Path) {
+    impl AsRef<Path> for Temp {
+        fn as_ref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = self.0.parent().and_then(Path::parent).map(std::fs::remove_dir_all);
+        }
+    }
+
+    fn temp(tag: &str) -> Temp {
+        let d = std::env::temp_dir().join(format!("lc-camimport-{tag}-{}", std::process::id())).join(STAGING).join("X100T");
         let _ = std::fs::remove_dir_all(d.parent().unwrap().parent().unwrap());
+        Temp(d)
     }
 
     #[test]
@@ -623,7 +724,6 @@ mod tests {
         assert_eq!(p.files_done.load(Ordering::Relaxed), 3);
         assert_eq!(p.bytes_done.load(Ordering::Relaxed), 6000);
         assert_eq!(p.bytes_total.load(Ordering::Relaxed), 6000);
-        done(&dir);
     }
 
     /// A review set to Add (in place) catalogs the staged file itself. Fetching the camera again
@@ -642,11 +742,10 @@ mod tests {
         assert_eq!((r.known, r.fetched), (2, 0), "{r:?}");
         assert!(a.is_file(), "the library's original stays");
         assert!(!b.exists(), "a staged copy the library doesn't use is still cleaned away");
-        done(&dir);
     }
 
     /// CodeRabbit on #1635: a different shot under the name of a staged file a library photo uses
-    /// (added in place) is reported, never copied over that photo's original.
+    /// is staged elsewhere, never copied over that photo's original.
     #[test]
     fn a_staged_original_is_never_replaced() {
         let dir = temp("replace");
@@ -661,11 +760,80 @@ mod tests {
         // the camera's counter started over: another A.JPG, of another size and time
         let cam = fake(vec![file("DCIM/100", "A.JPG", 24, Some("2026-10-20T10:00:00"))]);
         let r = fetch(&cam, "cam-1", &known, &dir, &Progress::default()).unwrap();
-        assert_eq!((r.fetched, r.staged.len(), r.failed.len()), (0, 0, 1), "{r:?}");
-        assert_eq!(r.failed[0].error, "a library photo uses the file staged under this name");
+        assert_eq!((r.fetched, r.staged.len(), r.failed.len()), (1, 1, 0), "{r:?}");
+        let other = PathBuf::from(&r.staged[0]);
+        assert_eq!(other, staged_path(&dir.join("2"), &cam.files[0].0));
+        assert_eq!(std::fs::read(&other).unwrap(), cam.files[0].1);
         assert_eq!(std::fs::read(&a).unwrap(), before, "the library's original is unchanged");
-        assert!(cam.reads.lock().unwrap().is_empty(), "nothing read for it");
-        done(&dir);
+    }
+
+    /// A photo in Recently Deleted whose original is staged comes back by fetching again: its file
+    /// is reused, also after a fetch that skipped it as known.
+    #[test]
+    fn the_very_file_a_library_photo_uses_is_reused() {
+        let dir = temp("reuse");
+        let cam = fake(vec![file("DCIM/100", "A.JPG", 16, Some("2026-10-11T09:17:08"))]);
+        let r = fetch(&cam, "cam-1", &Known::default(), &dir, &Progress::default()).unwrap();
+        let a = PathBuf::from(&r.staged[0]);
+        let mut known = Known::default();
+        known.uses(&a);
+        known.add("A.JPG", 16, Some("2026-10-11T09:17:08"));
+        let r = fetch(&cam, "cam-1", &known, &dir, &Progress::default()).unwrap();
+        assert_eq!(r.known, 1, "{r:?}");
+        let mut deleted = Known::default();
+        deleted.uses(&a);
+        cam.reads.lock().unwrap().clear();
+        let r = fetch(&cam, "cam-1", &deleted, &dir, &Progress::default()).unwrap();
+        assert_eq!((r.fetched, r.reused), (0, 1), "{r:?}");
+        assert_eq!(r.staged, [a.to_string_lossy().to_string()]);
+        assert!(cam.reads.lock().unwrap().is_empty());
+    }
+
+    /// Every staged file has its camera file's bytes and name.
+    fn assert_staged(cam: &Fake, r: &Fetched) {
+        assert_eq!(r.staged.len(), cam.files.len(), "{r:?}");
+        for ((f, data), path) in cam.files.iter().zip(&r.staged) {
+            assert_eq!(std::fs::read(path).unwrap(), *data, "{path}");
+            assert_eq!(Path::new(path).file_name().and_then(|n| n.to_str()), Some(safe_component(&f.name).as_str()));
+        }
+    }
+
+    #[test]
+    fn different_shots_of_one_name_on_two_cards_are_both_staged() {
+        let dir = temp("twocards");
+        let first = file("DCIM/100", "A.JPG", 16, Some("2026-10-11T09:00:00"));
+        let mut second = file("DCIM/100", "A.JPG", 24, Some("2026-10-11T10:00:00"));
+        second.0.object = "o-card2".into();
+        let cam = fake(vec![first, second]);
+        let r = fetch(&cam, "cam-1", &Known::default(), &dir, &Progress::default()).unwrap();
+        assert_eq!((r.fetched, r.copies, r.failed.len()), (2, 0, 0), "{r:?}");
+        assert_staged(&cam, &r);
+        cam.reads.lock().unwrap().clear();
+        let again = fetch(&cam, "cam-1", &Known::default(), &dir, &Progress::default()).unwrap();
+        assert_eq!((again.fetched, again.reused), (0, 2), "{again:?}");
+        assert_eq!(again.staged, r.staged);
+        assert!(cam.reads.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_backup_copy_on_the_other_card_is_left_out() {
+        let dir = temp("backup");
+        let first = file("DCIM/100", "A.JPG", 16, Some("2026-10-11T09:00:00"));
+        let mut second = first.clone();
+        second.0.object = "o-card2".into();
+        let cam = fake(vec![first, second]);
+        let r = fetch(&cam, "cam-1", &Known::default(), &dir, &Progress::default()).unwrap();
+        assert_eq!((r.fetched, r.copies, r.staged.len(), r.failed.len()), (1, 1, 1, 0), "{r:?}");
+        assert_eq!(*cam.reads.lock().unwrap(), ["A.JPG"]);
+    }
+
+    #[test]
+    fn names_differing_only_in_case_both_survive() {
+        let dir = temp("case");
+        let cam = fake(vec![file("DCIM/100", "A.JPG", 16, Some("2026-10-11T09:00:00")), file("DCIM/100", "a.jpg", 24, Some("2026-10-11T10:00:00"))]);
+        let r = fetch(&cam, "cam-1", &Known::default(), &dir, &Progress::default()).unwrap();
+        assert_eq!((r.fetched, r.copies, r.failed.len()), (2, 0, 0), "{r:?}");
+        assert_staged(&cam, &r);
     }
 
     /// CodeRabbit on #1635: the temp folder can be shared, so the fetch never writes or deletes
@@ -724,7 +892,6 @@ mod tests {
         assert_eq!(std::fs::read(victim.join("old.jpg")).unwrap(), b"keep");
         assert_eq!(std::fs::read(victim.join("X100T/old.jpg")).unwrap(), b"keep");
         assert_eq!(std::fs::read_dir(&victim).unwrap().count(), 2, "nothing written there");
-        done(&dir);
     }
 
     /// `Known::of` finds the staged files the catalog uses, also through a link to the temp
@@ -749,7 +916,6 @@ mod tests {
         assert!(k.in_use(&a) && k.in_use(&b));
         assert!(k.in_use(&a.canonicalize().unwrap()), "found with links resolved");
         assert!(!k.in_use(&elsewhere), "only files in a staging folder are tracked");
-        done(&dir);
     }
 
     #[test]
@@ -765,7 +931,6 @@ mod tests {
         let r = fetch(&cam, "cam-1", &known, &dir, &Progress::default()).unwrap();
         assert_eq!((r.fetched, r.known), (1, 1), "{r:?}");
         assert_eq!(*cam.reads.lock().unwrap(), ["DSCF3346.RAF"]);
-        done(&dir);
     }
 
     #[test]
@@ -803,7 +968,6 @@ mod tests {
         let mut part = b.into_os_string();
         part.push(".part");
         assert!(!PathBuf::from(part).exists(), "no partial file left");
-        done(&dir);
     }
 
     #[test]
@@ -823,7 +987,6 @@ mod tests {
         assert_eq!((r.fetched, r.reused), (2, 1), "{r:?}");
         assert_eq!(*cam.reads.lock().unwrap(), ["B.RAF", "C.RAF"]);
         assert_eq!(r.staged.len(), 3);
-        done(&dir);
     }
 
     /// Review finding P2 on #1169: a staged file of the same folder, name and size as a different
@@ -846,7 +1009,6 @@ mod tests {
         // and once staged with its record, the same shot is reused
         let r = fetch(&cam, "cam-1", &Known::default(), &dir, &Progress::default()).unwrap();
         assert_eq!((r.fetched, r.reused), (0, 1), "{r:?}");
-        done(&dir);
     }
 
     /// Two cameras with the same name share a staging folder: one's files never stand in for the
@@ -860,7 +1022,6 @@ mod tests {
         let r = fetch(&cam, "cam-2", &Known::default(), &dir, &Progress::default()).unwrap();
         assert_eq!((r.fetched, r.reused), (1, 0), "{r:?}");
         assert_eq!(*cam.reads.lock().unwrap(), ["A.JPG"]);
-        done(&dir);
     }
 
     /// Without a date from the camera, or with a damaged record, nothing is reused; a damaged
@@ -879,7 +1040,6 @@ mod tests {
         let r = fetch(&cam, "cam-1", &Known::default(), &dir, &Progress::default()).unwrap();
         assert_eq!((r.fetched, r.reused), (1, 1), "{r:?}");
         assert_eq!(*cam.reads.lock().unwrap(), ["A.JPG"]);
-        done(&dir);
     }
 
     #[test]
@@ -903,7 +1063,6 @@ mod tests {
         clean_staging(&other, &HashSet::new(), &Known::default());
         assert!(other.join("MINE.RAF").is_file());
         let _ = std::fs::remove_dir_all(&other);
-        done(&dir);
     }
 
     #[test]
@@ -940,14 +1099,14 @@ mod tests {
         let dir = temp("collide");
         let cam = fake(vec![file("DCIM", "A?.JPG", 10, None), file("DCIM", "A*.JPG", 20, None)]);
         let r = fetch(&cam, "cam-1", &Known::default(), &dir, &Progress::default()).unwrap();
-        assert_eq!(r.fetched, 1);
-        assert_eq!(r.failed.len(), 1, "{r:?}");
-        done(&dir);
+        assert_eq!((r.fetched, r.copies, r.failed.len()), (2, 0, 0), "{r:?}");
+        assert_staged(&cam, &r);
+        assert_ne!(r.staged[0], r.staged[1]);
     }
 
     #[test]
     fn staging_lives_in_temp_outside_any_library() {
-        assert_eq!(staging_dir("X100T"), std::env::temp_dir().join(STAGING).join("X100T"));
-        assert_eq!(staging_dir("../x"), std::env::temp_dir().join(STAGING).join(".._x"));
+        assert_eq!(staging_dir("X100T").unwrap(), std::env::temp_dir().join(STAGING).join("X100T"));
+        assert_eq!(staging_dir("../x").unwrap(), std::env::temp_dir().join(STAGING).join(".._x"));
     }
 }

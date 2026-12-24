@@ -441,7 +441,9 @@ pub fn poll_scan(app: &mut LightcraftApp, ctx: &egui::Context) {
         })
         .collect();
     d.set_trashed(trashed);
-    d.set_transfer(task.copy, task.move_files);
+    d.staged = task.sources.iter().any(|s| lightcraft_engine::camera_import::holds_staged(std::path::Path::new(s)));
+    // staged files can't be added in place: a review opened on them by hand starts on Move
+    d.set_transfer(task.copy || d.staged, task.move_files || (d.staged && !task.copy));
     // only an album the review offers (it may have been deleted while the scan ran)
     d.album = task.album.filter(|id| app.session.catalog.album(lightcraft_catalog::AlbumId(*id)).is_some_and(|a| !a.folder && !a.is_smart()));
     d.sources = task.sources;

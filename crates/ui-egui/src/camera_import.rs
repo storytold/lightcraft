@@ -79,7 +79,7 @@ pub fn start(app: &mut LightcraftApp, id: &str, name: &str, album: Option<u64>) 
     crate::import::busy_synchronizing(app)?;
     let name = if name.trim().is_empty() { "Camera".to_string() } else { name.trim().to_string() };
     let known = Known::of(&app.session.catalog);
-    let dir = staging_dir(&name);
+    let dir = staging_dir(&name).map_err(|e| e.to_string())?;
     let progress = Arc::new(Progress::default());
     let (tx, rx) = std::sync::mpsc::channel();
     let p = progress.clone();

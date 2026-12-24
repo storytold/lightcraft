@@ -1107,7 +1107,15 @@ impl ImportJob {
         let verdicts: Vec<Option<BrowsedFile>> = files.iter().map(|f| is_browsed(f).then(|| looked_at.next()).flatten()).collect();
         let mut todo = Vec::new();
         let mut changed = HashMap::new();
+        let adding = self.opts.mode == ImportMode::Add && !local;
         for (f, verdict) in files.into_iter().zip(verdicts) {
+            // a camera's staged file is not added in place (`library.import` refuses one named to it; this is
+            // for those a folder holds): the system clears the temp folder
+            if adding && !matches!(self.by_path.get(f.as_str()), Some((_, false, _))) && crate::camera_import::holds_staged(Path::new(&f)) {
+                out.items.push(PreparedItem::Failed(f, crate::camera_import::ADD_REFUSED.into()));
+                self.done.fetch_add(1, Relaxed);
+                continue;
+            }
             match self.by_path.get(f.as_str()).cloned() {
                 // A known deleted path is only a candidate. Its bytes might belong to another photo now.
                 Some((id, _, _)) if !local && self.restore_sources.contains_key(&id) => {
