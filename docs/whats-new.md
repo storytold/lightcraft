@@ -2,24 +2,11 @@
 
 ## Unreleased
 
-### Grain inside a mask
-- Each mask has a Grain slider (0 to 100), in its Effects group, that adds film grain where the mask is, fading with its
-  edges and Amount, on top of the Effects panel's Grain. Size and Roughness stay the Effects panel's, as in Lightroom
-  Classic. Effect presets carry it, and Lightroom's `LocalGrain` is imported. Photos without local grain render as
-  before.
-
-### Mask section eyes
-- The Light, Color, Effects, Detail and Point Color groups of the selected mask each have an eye on their header, like
-  the Edit panel's (`mask.sectionEnabled` for agents and scripts). It switches that group's adjustments off without
-  resetting them, and back on; the sliders and values stay.
-
-### Point Color inside a mask
-- Each mask can carry its own Point Color samples (up to 8, the same Hue, Saturation, Luminance, Variance and Range as
-  the photo's), in a Point Color group of the selected mask: the eyedropper (which also works in the full-screen
-  preview), the samples and their sliders; no Visualize range yet. Agents and scripts use `mask.pointColor.pick`,
-  `.set`, `.delete` and `.clear`. The samples apply inside the mask, fading with its edges and Amount, like Lightroom
-  Classic's mask Point Color, and are rendered on the GPU. Lightroom's `LocalPointColors` is reported when a sidecar has
-  it, not imported. Photos without mask Point Color render as before.
+### Exports keep the exposure compensation
+- A photo exported as JPEG, TIFF, PNG, WebP, AVIF, JPEG XL, PSD or a DNG of the rendered photo with Metadata set to
+  **All** now carries the exposure compensation the camera recorded, beside the shutter time, aperture and ISO.
+  Before, it was left out, so other apps showed the export with none. **No camera**, **Copyright** and **None**
+  leave it out as they do the other capture settings. Original and raw-data DNG exports are unchanged.
 
 ### Recent Keywords keep their numbers after a restart
 - Adding a keyword with Alt+1…9 (⌥1…9 on macOS) from Recent Keywords left it under the same number until LightCraft
@@ -651,6 +638,25 @@
   grid scrolled to where the photos used to be. If the active photo was on screen, the grid scrolls to wherever it
   landed (the filmstrip follows it too); if you had scrolled away from it, the grid starts at the top of the new
   arrangement. Rating or editing a photo under a sort it affects still never moves the scroll position.
+
+### Grain inside a mask
+- Each mask has a Grain slider (0 to 100), in its Effects group, that adds film grain where the mask is, fading with its
+  edges and Amount, on top of the Effects panel's Grain. Size and Roughness stay the Effects panel's, as in Lightroom
+  Classic. Effect presets carry it, and Lightroom's `LocalGrain` is imported. Photos without local grain render as
+  before.
+
+### Mask section eyes
+- The Light, Color, Effects, Detail and Point Color groups of the selected mask each have an eye on their header, like
+  the Edit panel's (`mask.sectionEnabled` for agents and scripts). It switches that group's adjustments off without
+  resetting them, and back on; the sliders and values stay.
+
+### Point Color inside a mask
+- Each mask can carry its own Point Color samples (up to 8, the same Hue, Saturation, Luminance, Variance and Range as
+  the photo's), in a Point Color group of the selected mask: the eyedropper (which also works in the full-screen
+  preview), the samples and their sliders; no Visualize range yet. Agents and scripts use `mask.pointColor.pick`,
+  `.set`, `.delete` and `.clear`. The samples apply inside the mask, fading with its edges and Amount, like Lightroom
+  Classic's mask Point Color, and are rendered on the GPU. Lightroom's `LocalPointColors` is reported when a sidecar has
+  it, not imported. Photos without mask Point Color render as before.
 
 ## 0.23.0 (2026-12-13)
 
