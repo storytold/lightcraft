@@ -299,6 +299,19 @@ pub(crate) fn profiles_key() -> u64 {
     cache_key_at(dir().as_deref(), Instant::now())
 }
 
+/// What `make` makes, all of it by the same camera profiles: a render job picks a decoded source and then works out the
+/// keys its picture is kept under, and the profiles could change in between. It is then made again (once is enough: the
+/// next change is seen [`RESCAN_EVERY`] later).
+pub(crate) fn steady<T>(make: impl FnMut() -> T) -> T {
+    steady_by(profiles_key, make)
+}
+
+fn steady_by<T>(mut key: impl FnMut() -> u64, mut make: impl FnMut() -> T) -> T {
+    let before = key();
+    let made = make();
+    if key() == before { made } else { make() }
+}
+
 /// [`cache_key`] for `directory` as of `now`.
 fn cache_key_at(directory: Option<&Path>, now: Instant) -> u64 {
     // Fast path: check if we can reuse the cached key without taking both locks.
@@ -467,6 +480,20 @@ mod tests {
     fn profile() -> CameraProfile {
         let table = HsvTable { hue_divisions: 4, sat_divisions: 2, val_divisions: 1, data: vec![[5.0, 1.2, 1.0]; 8], srgb_value: false };
         CameraProfile::new("ILCE-7M4", 12, 3456, Mat3([[1.6, -0.5, -0.1], [-0.2, 1.3, -0.1], [-0.1, -0.2, 1.3]]), Some(table))
+    }
+
+    #[test]
+    fn what_the_profiles_change_under_is_made_again() {
+        let key = std::cell::Cell::new(1);
+        let (source, kept_under) = steady_by(
+            || key.get(),
+            || {
+                let source = key.get();
+                key.set(2);
+                (source, key.get())
+            },
+        );
+        assert_eq!(source, kept_under, "both by the same profiles");
     }
 
     #[test]

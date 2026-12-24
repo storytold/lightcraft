@@ -161,12 +161,26 @@ impl MediaCache {
         self.wb_held = None;
     }
 
-    /// Forget the decoded sources when they were developed with other camera profiles than the ones `key` stands for: a
-    /// render from one would be cached as made with the new profiles.
+    /// Forget the raws that were developed with other camera profiles than the ones `key` stands for: a render from one
+    /// would be cached as made with the new profiles.
     pub(super) fn follow_profiles(&mut self, key: u64) {
-        if self.profiles_key.replace(key).is_some_and(|before| before != key) {
-            self.clear_sources();
+        if self.profiles_key.replace(key) == Some(key) {
+            return;
         }
+        let stale = |s: &DecodedSource| !s.fits_profiles(key);
+        let thumbs = &self.thumbs;
+        let gone: Vec<PhotoId> = thumbs.keys().filter(|id| thumbs.peek(id).is_some_and(stale)).copied().collect();
+        self.thumbs.retain(|id| !gone.contains(id));
+        let scans = &mut self.unmeasurable_scans;
+        self.previews.retain(|e| {
+            let keep = !stale(&e.1);
+            if !keep {
+                scans.remove(&e.0);
+            }
+            keep
+        });
+        self.full.retain(|e| !stale(&e.1));
+        self.wb_held.take_if(|h| stale(&h.2));
     }
 
     /// Release decoded pixels for photos other than the ones in use and the on-screen photo.
@@ -354,7 +368,12 @@ impl MediaCache {
     }
 
     pub(crate) fn insert_source(&mut self, id: PhotoId, level: SourceLevel, img: DecodedSource) {
-        self.follow_profiles(crate::camera_profiles::profiles_key());
+        let profiles = crate::camera_profiles::profiles_key();
+        self.follow_profiles(profiles);
+        // (the profiles changed while it was decoded: good for the caller that asked then, not for the next one)
+        if !img.fits_profiles(profiles) {
+            return;
+        }
         let tick = lightcraft_preview::next_tick();
         match level {
             SourceLevel::Thumb => {

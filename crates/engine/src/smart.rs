@@ -1027,6 +1027,7 @@ pub fn load(path: &Path) -> Result<crate::media::DecodedSource, String> {
         lens: None,
         from_proxy: true,
         reduced: false,
+        profiles: 0,
     })
 }
 
