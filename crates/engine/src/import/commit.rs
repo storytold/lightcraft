@@ -668,6 +668,7 @@ fn restore_duplicate(
                 }
             } else {
                 ops.push(crate::cmd::missing::relink_op(photo.id, path));
+                ops.extend(crate::sidecar::sidecar_unread_at(photo, path));
                 if photo.imported_raw_hash().is_some() {
                     // The replacement is byte-identical to this family's recorded DNG.
                     let siblings = s.catalog.photos().filter(|p| {
@@ -775,6 +776,7 @@ fn restore_regenerated(
     ops.extend(crate::cmd::convert::clear_lens_stamps(&s.catalog, [id]));
     for sibling in s.catalog.photos().filter(|p| crate::cmd::convert::shares_reload_source(p, photo)) {
         ops.push(crate::cmd::missing::relink_op(sibling.id, &ready.stored));
+        ops.extend(crate::sidecar::sidecar_unread_at(sibling, &ready.stored));
         repair_dng_facts(sibling, &ready.info, input, ops);
     }
     ops.push(Op::SetDeleted { id, deleted: false });
