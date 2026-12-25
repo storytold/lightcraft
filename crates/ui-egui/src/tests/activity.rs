@@ -697,6 +697,10 @@ fn batch_merge_goes_on_after_a_set_it_refuses() {
     assert_eq!(running, Some(vec![PhotoId(3), PhotoId(4)]));
     let (r, running) = infrared_then_batch([3, 4]);
     assert!(r.is_err() && running.is_none(), "nothing is left to merge");
+    // the commands without a dialog say why too: no menu shows their error
+    app.ui.toast = None;
+    assert!(crate::menus::run_ui_command(&mut app, "merge.hdrLast", &json!({})).unwrap().is_err());
+    assert!(app.ui.toast.as_ref().is_some_and(|t| t.0.contains("Infrared camera look")));
 }
 
 #[test]

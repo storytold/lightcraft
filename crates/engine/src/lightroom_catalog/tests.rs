@@ -2073,6 +2073,57 @@ fn updated_masks_follow_the_rotation_kept_from_the_library() {
     }
 }
 
+/// The crop of an edited row goes through the kept rotation as its masks do: an upright (`AB`) photo
+/// turned right in LightCraft gets the catalog's crop turned with it, not laid over the turned frame.
+#[test]
+fn updated_crops_follow_the_rotation_kept_from_the_library() {
+    let mut data = sample();
+    data.photos.truncate(1);
+    data.photos[0].image.remove("masterImage");
+    data.photos[0].image.insert("orientation".into(), json!("AB"));
+    data.photos[0].settings = "s = { Exposure2012 = 0.5, CropLeft = 0.1, CropTop = 0.2, CropRight = 0.6, CropBottom = 0.9 }".into();
+    data.photos[0].xmp = String::new();
+    let mut s = crate::Session::new();
+    apply(&mut s, data.clone(), false).unwrap();
+    let id = s.catalog.photos().next().unwrap().id;
+    let upright = s.catalog.photo(id).unwrap().develop.crop.geometry.rect;
+    let turned = lightcraft_develop::DevelopSettings { orientation: Orientation::Rotate90, ..Default::default() };
+    s.set_develop(id, turned, "Rotate Right").unwrap();
+    apply(&mut s, data, true).unwrap();
+    let p = s.catalog.photo(id).unwrap();
+    assert_eq!(p.develop.orientation, Orientation::Rotate90, "the update keeps the photo's rotation");
+    let (got, want) = (p.develop.crop.geometry.rect, Orientation::Rotate90.map_norm_rect(upright));
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+    assert!(near(got.x0, want.x0) && near(got.y0, want.y0) && near(got.x1, want.x1) && near(got.y1, want.y1), "{got:?} for {want:?}");
+}
+
+/// A straightened crop keeps its angle under the photo's own quarter turns and its frame turns with
+/// them, for a mirrored catalog orientation (`BA`) too: the same crop as turning the imported photo.
+#[test]
+fn straightened_catalog_crops_follow_the_photos_own_rotation() {
+    let settings = "s = { CropLeft = 0.1, CropTop = 0.2, CropRight = 0.6, CropBottom = 0.9, CropAngle = 4 }";
+    let crop = |catalog: Orientation, user: Orientation| {
+        let MappedSettings { partial, .. } = mapped_settings(settings, crate::crs::Target::RawAbsolute, 1.5, catalog, 1.5, user).unwrap();
+        serde_json::from_value::<CropGeometry>(partial["crop"]["geometry"].clone()).unwrap()
+    };
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+    for catalog in [Orientation::Normal, Orientation::Rotate90, Orientation::FlipH, Orientation::Transpose] {
+        let upright = crop(catalog, Orientation::Normal);
+        for user in [Orientation::Rotate90, Orientation::Rotate180, Orientation::Rotate270] {
+            let (got, want) = (crop(catalog, user), user.map_norm_rect(upright.rect));
+            assert!(
+                near(got.angle, upright.angle)
+                    && near(got.rect.x0, want.x0)
+                    && near(got.rect.y0, want.y0)
+                    && near(got.rect.x1, want.x1)
+                    && near(got.rect.y1, want.y1),
+                "{catalog:?} then {user:?}: {got:?} for {want:?} at {}",
+                upright.angle
+            );
+        }
+    }
+}
+
 #[test]
 fn deferred_auto_tone_sentinels_never_become_real_slider_values() {
     let mut data = sample();

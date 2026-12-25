@@ -266,6 +266,17 @@ fn camera_tone_and_relative_wb() {
         lifted.light.exposure = 2.0;
         check(&format!("camera tone {p:?} exposure +2"), &src, &info, &lifted, &RenderRequest::fit(320, 240));
     }
+    // process V31 (issue #1371): even global Blacks after the tone map and Contrast on a camera curve, the
+    // fitted default curve and the generic curve, on a dark frame, both signs
+    let dark = Arc::new(Rgb32f::from_fn(src.width, src.height, |x, y| src.data[y * src.width + x].map(|v| v / 16.0)));
+    let default_curve = SourceInfo { camera_tone: None, default_tone: Some(0.0), ..info.clone() };
+    for blacks in [-25.0, 50.0] {
+        let mut v31 = DevelopSettings { process: Process::V31.version(), ..DevelopSettings::default() };
+        (v31.light.blacks, v31.light.contrast, v31.light.whites) = (blacks, 30.0, 45.0);
+        for (name, raw) in [("camera", &info), ("default curve", &default_curve), ("generic", &SourceInfo { camera_tone: None, ..info.clone() })] {
+            check(&format!("V31 Blacks {blacks} {name}"), &dark, raw, &v31, &RenderRequest::fit(320, 240));
+        }
+    }
     // Apple ProRAW's profile tone curve in Lightroom's chain: per channel, hue-preserving
     let proraw = SourceInfo { proraw: Some(proraw_tone()), relative_wb: false, ..info.clone() };
     let mut lr = DevelopSettings { process: Process::V17.version(), ..s.clone() };
