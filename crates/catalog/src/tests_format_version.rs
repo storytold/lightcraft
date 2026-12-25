@@ -633,7 +633,7 @@ fn v13_analysis_loads_unarranged_and_is_upgraded() {
 }
 
 #[test]
-fn upgrades_from_v15_through_v28_preserve_denoiser_choices_and_prior_ignored_faces() {
+fn upgrades_from_v15_through_v31_preserve_denoiser_choices_and_prior_ignored_faces() {
     // Include an intentionally unpinned denoise edit: these earlier builds already migrated the
     // old global model, so opening their catalogs must not ask for it or pin the edit to it.
     let body = r#"{"photos":{
@@ -645,7 +645,7 @@ fn upgrades_from_v15_through_v28_preserve_denoiser_choices_and_prior_ignored_fac
     },"albums":{},"next_photo":3,"next_album":1}"#;
     // From format 16, a lens lookup stamp can appear alongside an earlier feature build's ignored region.
     let lens_record = r#"{"op":"setLensChecked","id":2,"checked":"1:00000000000000ff"}"#;
-    for version in 15..=28 {
+    for version in 15..=31 {
         let snapshot = format!("{{\"format\":\"lightcraft-catalog\",\"version\":{version},\"seq\":0,\"catalog\":{body}}}").into_bytes();
         let store = MemStore::new();
         store.set(SNAPSHOT, snapshot.clone());
@@ -1024,7 +1024,7 @@ fn v18_and_v19_can_still_journal_source_facts_during_a_deferred_lens_upgrade() {
 /// next format as well so a newly added field cannot borrow its predecessor's stamp.
 #[test]
 fn deferred_upgrades_only_block_changes_the_snapshot_cannot_replay() {
-    for version in 19..=30 {
+    for version in 19..=32 {
         let (base, _, _) = legacy_parts();
         let id = base.photos().next().unwrap().id;
         let files = MemStore::new();
@@ -1055,6 +1055,10 @@ fn deferred_upgrades_only_block_changes_the_snapshot_cannot_replay() {
         check(Op::AddAlbum { album: jpeg }, version >= 29);
         let settings = Arc::new(DevelopSettings { infrared: true, ..Default::default() });
         check(Op::SetDevelop { id, settings, label: "Infrared".into(), edited: None }, version >= 30);
+        let mut promoted = (**catalog.photo(id).unwrap()).clone();
+        promoted.sensor_promoted = true;
+        check(Op::AddPhoto { photo: Box::new(promoted) }, version >= 31);
+        check(Op::SetCountryCode { id, code: "FR".into() }, version >= 32);
 
         check(Op::SetRating { id, rating: 4 }, true);
     }
@@ -1156,9 +1160,12 @@ fn op_variants_are_versioned() {
             Op::SetDngOrigin { .. } => 27,
             Op::SetSidecarReadProfile { .. } => 23,
             Op::SetAlbumPhotoOrder { .. } => 26,
+            Op::SetCountryCode { .. } => 32,
         }
     }
-    /// v31: `RegionKind::IgnoredFace`.
+    /// v33: `RegionKind::IgnoredFace`.
+    /// v32: `Meta.country_code`.
+    /// v31: `Photo.sensor_promoted` and the promotion stamp in `Op::SetContent.preview_checked`.
     /// v30: `DevelopSettings.infrared`.
     /// v29: `Filter.jpeg_only`.
     /// v28: `Meta.fuji_recipe`, `Meta.fuji_recipe_known` and `Meta.fuji_recipe_recheck`.
@@ -1169,7 +1176,7 @@ fn op_variants_are_versioned() {
     /// v20: `EmbeddedVignette.k` attenuation; v19: `Negative.measure_border`;
     /// v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
     /// Earlier fields include the lens lookup stamp (v16), denoiser choice (v15), rank (v14) and Lens Blur (v13).
-    const NEWEST_FIELDS: u32 = 31;
+    const NEWEST_FIELDS: u32 = 33;
     let newest = since(&Op::SetDngOrigin { id: PhotoId(1), origin: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
@@ -1285,6 +1292,84 @@ fn older_catalogs_already_carrying_infrared_require_an_upgrade() {
             let (_, reopened, _) = Journal::open(Box::new(files)).unwrap();
             assert!(reopened.photo(id).unwrap().history.last().unwrap().settings.infrared);
         }
+    }
+}
+
+#[test]
+fn sensor_promotion_waits_for_a_durable_upgrade_and_survives_reopen() {
+    let mut base = Catalog::new();
+    let id = base.alloc_photo_id();
+    let mut raw = Photo::new(id, Source::File { path: "/p/original.arw".into() }, "original.arw", "ARW", 4, 3, "");
+    raw.kind = MediaKind::Raw;
+    raw.set_preview_only(Some("unsupported compression".into()));
+    base.apply(Op::AddPhoto { photo: Box::new(raw.clone()) }).unwrap();
+    // snap_at is also used by the older-format fixtures, at sequence 2.
+    base.apply(Op::SetRating { id, rating: 2 }).unwrap();
+    let promotion = Op::Batch {
+        ops: vec![Op::SetContent {
+            id,
+            width: raw.width,
+            height: raw.height,
+            file_size: raw.file_size,
+            content_hash: raw.content_hash.clone(),
+            preview_only: None,
+            preview_checked: SENSOR_PROMOTION_STAMP.into(),
+        }],
+    };
+    let mut promoted = base.clone();
+    promoted.apply(promotion.clone()).unwrap();
+    let imported = Op::AddPhoto { photo: Box::new((**promoted.photo(id).unwrap()).clone()) };
+
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(30, &base, ""));
+    files.set(LOG, Vec::new());
+    let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, catalog, report) = Journal::open(Box::new(blocked)).unwrap();
+    assert_eq!(report.upgraded_from, None);
+    assert!(!catalog.photo(id).unwrap().sensor_promoted);
+    for op in [&promotion, &imported] {
+        assert!(journal.needs_snapshot_for(std::slice::from_ref(op)));
+        assert!(journal.append(std::slice::from_ref(op)).is_err());
+    }
+    assert!(files.get(LOG).unwrap().is_empty());
+    journal.append(&[Op::SetRating { id, rating: 5 }]).unwrap();
+    drop(journal);
+
+    let (mut journal, _, report) = Journal::open(Box::new(files.clone())).unwrap();
+    assert_eq!(report.upgraded_from, Some(30));
+    assert_eq!(snapshot_version(&files), u64::from(VERSION));
+    journal.append(std::slice::from_ref(&promotion)).unwrap();
+    drop(journal);
+
+    let assert_promoted = |catalog: &Catalog| {
+        let p = catalog.photo(id).unwrap();
+        assert!(p.sensor_promoted);
+        assert!(p.preview_only.is_none());
+        assert!(p.preview_checked.is_empty());
+    };
+    let (mut journal, replayed, report) = Journal::open(Box::new(files.clone())).unwrap();
+    assert_eq!(report.replayed, 1);
+    assert_promoted(&replayed);
+    journal.snapshot(&replayed).unwrap();
+    drop(journal);
+    let (_, restored, report) = Journal::open(Box::new(files)).unwrap();
+    assert_eq!(report.replayed, 0);
+    assert_promoted(&restored);
+
+    // An older-format snapshot or log from a development build can already hold
+    // promotion history. Refuse to open it if the durable upgrade is blocked.
+    for (snapshot, log) in
+        [(snap_at(30, &base, ""), format!("{}\n", encode_record(3, &promotion)).into_bytes()), (snap_at(30, &promoted, ""), Vec::new())]
+    {
+        let files = MemStore::new();
+        files.set(SNAPSHOT, snapshot.clone());
+        files.set(LOG, log.clone());
+        let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+        assert!(matches!(Journal::open(Box::new(blocked)), Err(CatalogError::Io(_))));
+        assert_eq!((files.get(SNAPSHOT), files.get(LOG)), (Some(snapshot), Some(log)));
+        let (_, restored, report) = Journal::open(Box::new(files)).unwrap();
+        assert_eq!(report.upgraded_from, Some(30));
+        assert_promoted(&restored);
     }
 }
 
@@ -1519,6 +1604,53 @@ fn a_classifying_relink_is_saved_only_after_the_new_format_is_durable() {
     assert_eq!(reopened.photo(id).unwrap(), base.photo(id).unwrap());
 }
 
+/// A v31 or v32 library can still record a promotion while its upgrade is blocked.
+/// Restoring the write path and ignoring a face must keep the replayed photo facts.
+#[test]
+fn ignored_faces_keep_sensor_history_and_country_codes_across_upgrade() {
+    for version in [31, 32] {
+        let (base, _, _) = legacy_parts();
+        let photo = base.photos().next().unwrap();
+        let id = photo.id;
+        let files = MemStore::new();
+        files.set(SNAPSHOT, snap_at(version, &base, ""));
+        let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+        let (mut journal, _, _) = Journal::open(Box::new(blocked)).unwrap();
+        journal
+            .append(&[Op::SetContent {
+                id,
+                width: photo.width,
+                height: photo.height,
+                file_size: photo.file_size,
+                content_hash: photo.content_hash.clone(),
+                preview_only: None,
+                preview_checked: SENSOR_PROMOTION_STAMP.into(),
+            }])
+            .unwrap();
+        if version >= 32 {
+            journal.append(&[Op::SetCountryCode { id, code: "FR".into() }]).unwrap();
+        }
+        drop(journal);
+
+        let (mut journal, upgraded, report) = Journal::open(Box::new(files.clone())).unwrap();
+        assert_eq!(report.upgraded_from, Some(version));
+        let mut meta = upgraded.photo(id).unwrap().meta.clone();
+        meta.regions.push(lightcraft_meta::Region {
+            rect: lightcraft_geom::Rect { x0: 0.1, y0: 0.2, x1: 0.4, y1: 0.6 },
+            kind: lightcraft_meta::RegionKind::IgnoredFace,
+            name: None,
+            description: None,
+        });
+        journal.append(&[Op::SetMeta { id, meta: Box::new(meta) }]).unwrap();
+        drop(journal);
+        let (_, catalog, _) = Journal::open(Box::new(files)).unwrap();
+        let reopened = catalog.photo(id).unwrap();
+        assert!(reopened.sensor_promoted);
+        assert_eq!(reopened.meta.country_code, if version >= 32 { "FR" } else { "" });
+        assert!(reopened.meta.regions.iter().any(|r| r.kind == lightcraft_meta::RegionKind::IgnoredFace));
+    }
+}
+
 /// Even during a deferred upgrade, a v22 reader can replay the marker as an ordinary op.
 fn append_readable_import_marker(journal: &mut Journal, files: &MemStore, id: PhotoId) {
     let step = HistoryStep { label: IMPORT_STEP.into(), settings: Arc::new(DevelopSettings::default()), start: true };
@@ -1535,7 +1667,7 @@ fn ignored_face_ops_wait_for_a_current_snapshot_if_the_upgrade_cannot_be_saved()
     use lightcraft_develop::{EmbeddedLens, EmbeddedVignette, VignettePolynomial};
     use lightcraft_meta::RegionKind;
 
-    for version in 18..=30 {
+    for version in 18..=32 {
         let (base, log, _) = legacy_parts();
         let files = MemStore::new();
         files.set(SNAPSHOT, snap_at(version, &base, ""));
@@ -1676,6 +1808,47 @@ fn film_fields_wait_for_the_format_22_snapshot() {
     assert!(!journal.needs_snapshot_for_filter(&rule("camera")));
     let plain = Op::SetMeta { id, meta: Box::new(catalog.photo(id).unwrap().meta.clone()) };
     journal.append(&[plain, Op::SetAlbumRules { id: AlbumId(1), rules: Box::new(rule("camera")) }]).unwrap();
+}
+
+/// A country code is held by the library alone, and a format-30 build drops it on replay: while the library is still in
+/// that format an edit that keeps one waits for the upgrade, and once it is journaled the snapshot refuses that build.
+#[test]
+fn country_codes_wait_for_the_format_32_snapshot() {
+    let (base, _, _) = legacy_parts();
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(30, &base, ""));
+    let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, catalog, _) = Journal::open(Box::new(blocked)).unwrap();
+    let mut photo = (**catalog.photos().next().unwrap()).clone();
+    let id = photo.id;
+    let plain = Op::SetMeta { id, meta: Box::new(photo.meta.clone()) };
+    photo.meta.country_code = "FR".into();
+    let coded = Op::SetMeta { id, meta: Box::new(photo.meta.clone()) };
+    assert!(journal.append(&[Op::Batch { ops: vec![coded.clone()] }]).is_err());
+    assert!(journal.append(&[Op::SetCountryCode { id, code: "FR".into() }]).is_err());
+    assert!(journal.append(&[Op::AddPhoto { photo: Box::new(photo) }]).is_err());
+    journal.append(&[plain]).unwrap();
+    drop(journal);
+
+    let (mut journal, _, report) = Journal::open(Box::new(files.clone())).unwrap();
+    assert_eq!(report.upgraded_from, Some(30));
+    assert!(snapshot_version(&files) > 30, "a format-30 build refuses the library");
+    journal.append(&[coded]).unwrap();
+    drop(journal);
+    let (mut journal, mut reopened, _) = Journal::open(Box::new(files.clone())).unwrap();
+    assert_eq!(reopened.photo(id).unwrap().meta.country_code, "FR");
+    // a change of the code alone has its own op, with an exact inverse, and replays
+    let mut meta = reopened.photo(id).unwrap().meta.clone();
+    meta.country_code = "DE".into();
+    let alone = Op::set_meta(reopened.photo(id).unwrap(), meta.clone());
+    assert_eq!(alone, Op::SetCountryCode { id, code: "DE".into() });
+    assert_eq!(reopened.apply(alone.clone()).unwrap(), Op::SetCountryCode { id, code: "FR".into() });
+    meta.city = "Berlin".into();
+    assert!(matches!(Op::set_meta(reopened.photo(id).unwrap(), meta), Op::SetMeta { .. }), "with other text it is a metadata change");
+    journal.append(&[alone]).unwrap();
+    drop(journal);
+    let (_, reopened, _) = Journal::open(Box::new(files)).unwrap();
+    assert_eq!(reopened.photo(id).unwrap().meta.country_code, "DE");
 }
 
 // ---- an upgrade keeps what it replaces

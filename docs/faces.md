@@ -299,6 +299,13 @@ Turning recognition on starts a scan of the whole library, once, in the backgrou
   again. These boxes are LightCraft's own bookkeeping: not an undo step, never written to a sidecar.
 - Photos you have named faces in go first, then the rest. Raw files are read through the camera's embedded preview (much
   faster than decoding the raw); everything else is rendered at 2048 pixels.
+- The scan follows **Rotate Left** and **Rotate Right**, as Detect Faces does: it reads the photo the way you turned it,
+  and a photo you turn later has its faces read again. It is not searched again: boxes the scan made on the sideways
+  picture stay, and faces it missed there stay missed, until you run Detect Faces on the photo. A turn only reaches the
+  results that are loaded: a photo turned from a session that has not run recognition (a single `lightcraft-cli`
+  command) or while another recognition model is chosen keeps the old result for that model until it is turned again.
+  Results stay loaded when recognition is switched off, so a photo turned then loses its old result and is read again
+  when recognition is switched back on.
 - **How hard it works follows what you are doing.** While there is work, an idle window updates progress about four
   times a second. If it is already drawing frames, the app calls `faces.pump` up to 20 times a second. A change of pace
   or the last worker finishing can bring the next update forward. Dragging, typing or scrolling starts no new work.
@@ -424,7 +431,7 @@ a recognition model installed. Controls and review counts follow the selected in
   is its field (or a top-level parameter when `target` is absent). MCP tools preserve these
   details in `structuredContent`, including per-step failures in `command_batch`.
 
-These commands require a build supporting catalog format 31 (discover them through
+These commands require a build supporting catalog format 33 (discover them through
 `engine.commands` / MCP `command_list`); they are not available in older builds.
 
 Select all in ignored-face review selects the current page only. On a person's page it selects the displayed confirmed faces (up to 5,000), not hidden results.
@@ -435,8 +442,9 @@ Face naming, ignore/restore, and face-box edits remain catalog-only through
 Undo and Redo, even when automatic XMP writing is enabled. They do not mark photos as developed
 or add develop-history entries. Manual Detect Faces uses the same catalog-only commit/history policy. The ignored-face review refreshes for metadata/membership changes (including direct-session commands and deletion/restoration) and indexed-crop changes; unrelated ratings do not refetch the page. Unrelated changes preserve the page and selection; changed review entries clear selections so stale region indices cannot be reused. Reading XMP retains local ignored regions, even when the foreign region list omits them; matching boxes keep their original ignored data. Mixed commands and merged Undo/Redo write XMP only for photos with ordinary metadata or develop changes; photos with face-only changes keep their sidecars untouched. If both kinds of changes affect the same photo, its ordinary change still triggers the normal metadata write.
 
-Ignored faces require **catalog format 31**. Opening an existing library (format 30 or earlier)
-upgrades its catalog automatically, preserving infrared settings, JPEG-only filters, Fujifilm recipes,
+Ignored faces require **catalog format 33**. Opening an existing library (format 32 or earlier)
+upgrades its catalog automatically, preserving ISO country codes, sensor promotion history for
+Smart Previews, infrared settings, JPEG-only filters, Fujifilm recipes,
 DNG origins, album order, film notes and smart album rules, film toning, profiles recorded when reading sidecars, marked Import
 steps, smart albums with missing-metadata filters, measured lens shading, measurement borders, source
 facts, chosen lens profiles, lens lookup stamps, per-photo denoiser settings, burst ranks, Lens Blur

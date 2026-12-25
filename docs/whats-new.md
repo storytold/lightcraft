@@ -2,6 +2,12 @@
 
 ## 0.24.0 (2026-12-24)
 
+### Album dialogs keep to the library they were opened in
+- Rename Album left open while another library opened (from the menu bar, or by an agent) renamed the album with the
+  same number in that library, and a new smart album was made there with rules that could name that library's albums.
+  Both now change nothing and say why, and a new album, folder or smart album from the filter asked for inside a folder
+  closes with the library it was asked in.
+
 ### A preset's preview on the next photo
 - Resting the pointer on a preset or profile now previews it on every photo. After a preview on one photo, the same
   preset on another photo with the same settings and size (the next shot of a series, a virtual copy) showed no
@@ -32,6 +38,19 @@
   message at the end now counts it as skipped, as it does for a photo whose file is missing. Before, the export
   finished with fewer slides and said nothing.
 
+### Dragging a tone curve point no longer moves it sideways between close neighbours
+- In a tone curve with points very close together (from an imported preset, a sidecar or an agent), dragging a point
+  up or down also moved it sideways, to the middle between its neighbours or away from the closer one. It now keeps
+  its place, and still can't be dragged past a neighbour.
+
+### An export goes on after a photo that fails
+- In the desktop app, `app.export` for several photos without `background: true` stopped at the first photo that
+  failed while it was exported (a missing original, for one) and didn't say which files it had written. It now
+  exports the rest and lists the failed photo with its error, as the desktop app's **Export** dialog and headless
+  exports do. In the web app every export of several photos, from the **Export** dialog and menus too, now goes on
+  as well. A photo that can't be prepared (a generated demo photo exported as Original, for one) still stops the
+  whole export before anything is written (issue #6736).
+
 ### Locate Missing File reads the exposure of a photo that was never read
 - A Lightroom catalog import keeps a photo whose file was not there as a record without shutter speed, aperture,
   ISO or focal length. Locate Missing File (`photo.relink`) now fills those empty details from the file it is pointed
@@ -57,6 +76,10 @@
   an HDR edit, though Auto Sync already switched it off. Presets are unchanged: one made from a photo without HDR
   leaves HDR as it is.
 
+### Settings say when a face model stopped using the GPU
+- When a face model gave up the GPU while it ran, for example because the GPU ran out of memory, it went on with the
+  CPU, but **Settings** and `faces.gpu` still named the GPU. They now show the CPU and why.
+
 ### Long-named slideshow templates import a second time
 - Importing a slideshow template with a long name (about 60 characters or more), when a template of that name is
   already there, now adds it as a copy ending in " (2)", " (3)"… like any other. Before, the import was refused
@@ -80,6 +103,16 @@
 - Opening the full-screen preview or a slideshow over a map no longer leaves the map's queued tiles
   downloading behind the photo: they are dropped a moment after the photo opens. A download already under way
   may still finish. The dropped tiles load again when the map is back on screen.
+
+### An agent's folder scan no longer freezes the window
+- For agents and scripts connected to the running app, `folder.scanChanges` and `folder.synchronize` read the folder in
+  the background. Before, the window stopped responding until they were done. They show in the activity list, where ✕
+  stops them; a stopped one is answered with an error, and opening another library stops them too. A synchronize asked
+  for while another one or an import runs is refused, and so is an agent's import while a folder is being synchronized
+  (issue #6688).
+- The new photos of a folder you browse in Local while a folder is being synchronized appear once that is done.
+- A photo you relink or remove while its folder is being synchronized is left as it is, and one you edit keeps the edit
+  instead of taking what its sidecar says.
 
 ### An imported look's curve fades with its layer all the way to the ends
 - A Luminar look (`.lmp`) with a tone curve on a layer below 100 % opacity, whose ends were moved in from the corners,
@@ -113,6 +146,15 @@
   a time. A click still picks one colour, ⇧ adds to the samples (a ⇧-drag leaves out colours already picked), and Esc
   gives up a rectangle while you drag. Picking from the photo now goes up to 64 samples (before, five). Agents: `mask.sampleColor` takes
   `x2` and `y2`, the opposite corner of the rectangle (issue #6532).
+
+### Name suggestions follow Rotate Left and Rotate Right
+- Face recognition now reads a photo the way you turned it, as Detect Faces already did. A photo that the camera
+  stored on its side and you put upright had its faces compared sideways, so it could get few or wrong name
+  suggestions, and the background scan could miss its faces.
+- While recognition is on, turning a photo reads its faces again, in the background, for the recognition model in
+  use. A photo that was already searched is not searched again: **Detect Faces** finds faces missed on the sideways
+  picture. Photos turned before this update, or in a session that has not run recognition (such as a single
+  `lightcraft-cli` command) keep their old result until they are turned again.
 
 ### The Keyword List follows a keyword renamed in the sidebar
 - Renaming a keyword from the left panel's Keywords section (right-click → **Rename Keyword…**) left the Keyword
@@ -412,6 +454,14 @@
   compatible changes can still be saved. Saving a DNG’s origin requires a successful upgrade first.
   See [how to go back to an older version](catalog-persistence.md#going-back-to-an-older-version).
 
+### Photos keep an ISO country code (catalog format 32)
+- The Info panel has an ISO Country Code field under Country (two letters, for example FR). It is kept in the library
+  only for now, not in XMP sidecars or exported files. Agents: `photo.setMeta {"countryCode": "FR"}`.
+- **Older versions cannot open a library upgraded to format 32**, even if no photo has a code: they would drop the
+  codes without saying so. LightCraft keeps the old catalog files as for format 27. If it has to defer the upgrade,
+  setting a country code, or importing with a metadata preset that holds one, is refused until the upgrade succeeds.
+  See [how to go back to an older version](catalog-persistence.md#going-back-to-an-older-version).
+
 ### A key for Constrain Crop
 - In Help ▸ Keyboard Shortcuts, enable **Show commands without a shortcut** to assign a key to Constrain Crop.
   The key toggles the setting and announces its new state even with the Geometry panel closed. Scripts can run
@@ -611,7 +661,8 @@
   selection controls and a face's right-click **Ignore face** action. Ignored faces stay out of recognition suggestions
   across launches; their photos, face boxes and names are retained. **Ignored faces…** in People lets you review and
   restore them, without a recognition model. Each ignore or restore batch is one Undo step and does not write XMP.
-  Existing libraries upgrade to catalog format 31, retaining infrared settings, JPEG-only filters,
+  Existing libraries upgrade to catalog format 33, retaining ISO country codes, sensor promotion
+  history for Smart Previews, infrared settings, JPEG-only filters,
   Fujifilm recipes, DNG origins, album Custom Order, film notes and rules,
   film toning, profiles recorded when reading sidecars, History Import markers, smart albums, measured lens shading,
   negative measurement borders, source facts, chosen lens profiles, lens lookup stamps, per-photo denoiser settings

@@ -69,7 +69,8 @@
 //! source facts before v18, measured lens shading before v20, missing-metadata smart album
 //! filters before v21, film fields (film notes, film rules and film search tokens) before v25,
 //! DNG origins before v27, Fujifilm recipes before v28, JPEG-only filters before v29, enabled
-//! infrared settings before v30 and ignored faces before v31.)
+//! infrared settings before v30, sensor promotion history before v31, country codes before v32
+//! and ignored faces before v33.)
 //!
 //! | Version | Written by | Adds |
 //! |---|---|---|
@@ -104,7 +105,9 @@
 //! | 28 | Fujifilm film recipe kept on the photo | `Meta.fuji_recipe`, `Meta.fuji_recipe_known`, `Meta.fuji_recipe_recheck` |
 //! | 29 | JPEG-only smart albums and filter presets | `Filter.jpeg_only` |
 //! | 30 | an infrared camera look for an individual raw (#5533) | `DevelopSettings.infrared` |
-//! | 31 | persistent ignored faces | `RegionKind::IgnoredFace` |
+//! | 31 | sensor promotion history for Smart Preview interpretation | `Photo.sensor_promoted`, promotion stamp in `Op::SetContent.preview_checked` |
+//! | 32 | ISO country code of a photo | `Meta.country_code`, `Op::SetCountryCode` |
+//! | 33 | persistent ignored faces | `RegionKind::IgnoredFace` |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -145,8 +148,8 @@
 //!   album with a Custom Order (`Op::AddAlbum`, alone or in a batch) uses a tag that every build
 //!   before format 26 refuses. The tag is also used while a format-26 upgrade is deferred:
 //!   early Face Ignore test builds used that number without Custom Order and would drop the field.
-//!   If an older snapshot or a replayed log record already carries enabled infrared settings,
-//!   the upgrade must succeed before the library opens.
+//!   If an older snapshot or a replayed log record already carries enabled infrared settings
+//!   or sensor promotion history, the upgrade must succeed before the library opens.
 //! - **A newer format is refused, untouched**: a snapshot whose `version` is above [`VERSION`],
 //!   or a log record whose CRC matches (so it is exactly what was written) but whose op doesn't
 //!   parse, fails [`Journal::open`] with [`CatalogError::Newer`] before any file is modified — it
@@ -161,7 +164,7 @@
 //!   the folder is there fails the open with that error instead of guessing.
 
 use crate::store::Store;
-use crate::{Catalog, CatalogError, Op, Result};
+use crate::{Catalog, CatalogError, Op, Result, SENSOR_PROMOTION_STAMP};
 
 pub const SNAPSHOT: &str = "catalog.snap";
 pub const LOG: &str = "catalog.log";
@@ -189,11 +192,16 @@ const FUJI_RECIPE_FORMAT_VERSION: u32 = 28;
 const JPEG_FILTER_FORMAT_VERSION: u32 = 29;
 /// The format that preserves each photo's infrared camera look.
 const INFRARED_FORMAT_VERSION: u32 = 30;
+/// The format that preserves promotion history used to interpret Smart Previews.
+const SENSOR_PROMOTION_FORMAT_VERSION: u32 = 31;
+/// The format that records and replays a photo's country code (`Meta.country_code`), which only the library holds; an
+/// older reader silently drops it.
+const COUNTRY_CODE_FORMAT_VERSION: u32 = 32;
 /// The format that stores persistent ignored face regions.
-const IGNORED_FACES_FORMAT_VERSION: u32 = 31;
+const IGNORED_FACES_FORMAT_VERSION: u32 = 33;
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 31;
+pub const VERSION: u32 = 33;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 ///
@@ -492,6 +500,15 @@ fn has_denoiser_pin(op: &Op) -> bool {
 
 fn has_infrared(op: &Op) -> bool {
     any_settings(op, |s| s.infrared)
+}
+
+fn has_sensor_promotion(op: &Op) -> bool {
+    match op {
+        Op::AddPhoto { photo } => photo.sensor_promoted,
+        Op::SetContent { preview_checked, .. } => preview_checked == SENSOR_PROMOTION_STAMP,
+        Op::Batch { ops } => ops.iter().any(has_sensor_promotion),
+        _ => false,
+    }
 }
 
 /// An album with a Custom Order: an older build would keep the album and drop its order.
@@ -966,7 +983,9 @@ impl Journal {
         };
         let log = log.unwrap_or_default();
         let predates_infrared = snapshot_version.unwrap_or(0) < INFRARED_FORMAT_VERSION;
-        let mut unprotected_infrared = predates_infrared && catalog.photos().any(|photo| photo.settings_holders().any(|s| s.infrared));
+        let predates_sensor_promotion = snapshot_version.unwrap_or(0) < SENSOR_PROMOTION_FORMAT_VERSION;
+        let mut requires_upgrade = (predates_infrared && catalog.photos().any(|photo| photo.settings_holders().any(|s| s.infrared)))
+            || (predates_sensor_promotion && catalog.photos().any(|photo| photo.sensor_promoted));
 
         // Scan records; `good_end` is the byte offset just past the last good record.
         let mut pos = 0usize;
@@ -1008,7 +1027,8 @@ impl Journal {
                     report.stale += 1;
                 }
                 Some((seq, op)) if j.seq.checked_add(1) == Some(seq) => {
-                    unprotected_infrared = unprotected_infrared || (predates_infrared && has_infrared(&op));
+                    requires_upgrade =
+                        requires_upgrade || (predates_infrared && has_infrared(&op)) || (predates_sensor_promotion && has_sensor_promotion(&op));
                     // (a batch that was only partly taken back when it was applied is logged as it was: replaying it is
                     // not damage, see `Catalog::replay_op`)
                     if catalog.replay_op(op).is_err() {
@@ -1087,11 +1107,11 @@ impl Journal {
             }
         } else if let (Some(from), None) = (older, &report.damaged) {
             // The library may go on as it is when it can't be upgraded now (the next open tries
-            // again), unless it already contains infrared settings an older build would drop.
+            // again), unless it already contains settings or promotion history an older build would drop.
             // New changes that an older reader cannot replay wait for an upgrade (see `needs_snapshot_for`).
             // What is appended is this build's ops; the files kept when a later snapshot upgrades it are
             // the library as it is here (`behind_at`), which an older build reads.
-            let how = if unprotected_infrared { Upgrade::Required } else { Upgrade::May };
+            let how = if requires_upgrade { Upgrade::Required } else { Upgrade::May };
             if let Some(kept) = j.upgrade(&catalog, from, snap.as_deref(), &log, how)? {
                 report.upgraded_from = Some(from);
                 report.kept = kept;
@@ -1330,6 +1350,11 @@ impl Journal {
         self.behind.is_some_and(|version| version < DNG_ORIGIN_FORMAT_VERSION)
     }
 
+    /// A country code needs format 32 before a change that gives a photo one can be journaled.
+    pub fn needs_snapshot_for_country_code(&self) -> bool {
+        self.behind.is_some_and(|version| version < COUNTRY_CODE_FORMAT_VERSION)
+    }
+
     /// Strip the rebuildable recipe cache from pending log entries while the upgrade is
     /// deferred. The live catalog keeps it for the next snapshot. Older logs can still
     /// save the import and the user's edits, and reopening can read the original again.
@@ -1370,9 +1395,9 @@ impl Journal {
     /// Whether `ops` hold what a reader of the library's older format cannot replay, so a snapshot
     /// must upgrade it first: source facts before v18, measured lens shading before v20, smart album
     /// filters on missing metadata before v21, film notes and film rules before v25, DNG origins before v27,
-    /// Fujifilm recipes before v28, JPEG-only filters before v29, enabled infrared settings before v30
-    /// and ignored faces before v31. Check each change against its own minimum version. Always false
-    /// when the library is in this build's format.
+    /// Fujifilm recipes before v28, JPEG-only filters before v29, enabled infrared settings before v30,
+    /// sensor promotion history before v31, country codes before v32 and ignored faces before v33.
+    /// Check each change against its own minimum version. Always false in this build's format.
     pub fn needs_snapshot_for(&self, ops: &[Op]) -> bool {
         let Some(behind) = self.behind else { return false };
         let facts = behind < SOURCE_FACTS_FORMAT_VERSION;
@@ -1381,10 +1406,13 @@ impl Journal {
         let film = behind < FILM_FORMAT_VERSION;
         let recipe = behind < FUJI_RECIPE_FORMAT_VERSION;
         let infrared = behind < INFRARED_FORMAT_VERSION;
+        let sensor_promotion = behind < SENSOR_PROMOTION_FORMAT_VERSION;
+        let code = self.needs_snapshot_for_country_code();
         let ignored = behind < IGNORED_FACES_FORMAT_VERSION;
         let needs_meta = |meta: &crate::Meta| {
             (film && has_film_notes(meta))
                 || (recipe && has_fuji_recipe_metadata(meta))
+                || (code && !meta.country_code.is_empty())
                 || (ignored && meta.regions.iter().any(|r| r.kind == lightcraft_meta::RegionKind::IgnoredFace))
         };
         let mut pending: Vec<_> = ops.iter().collect();
@@ -1392,6 +1420,7 @@ impl Journal {
             match op {
                 Op::SetDngOrigin { .. } if origin => return true,
                 Op::AddPhoto { photo } if origin && photo.dng_origin.is_some() => return true,
+                Op::SetCountryCode { .. } if code => return true,
                 Op::Relink { kind: Some(_), .. } | Op::SetSourceWb { .. } if facts => return true,
                 Op::AddPhoto { photo } if (facts && photo.source_relative_wb.is_some()) || needs_meta(&photo.meta) => return true,
                 Op::SetEmbeddedLens { lens: Some(lens), .. } if shading && has_attenuation(lens) => return true,
@@ -1401,6 +1430,7 @@ impl Journal {
                 Op::AddAlbum { album } if album.smart.as_deref().is_some_and(|filter| self.needs_snapshot_for_filter(filter)) => return true,
                 Op::Batch { ops } => pending.extend(ops),
                 _ if infrared && has_infrared(op) => return true,
+                _ if sensor_promotion && has_sensor_promotion(op) => return true,
                 _ => {}
             }
         }
@@ -1414,7 +1444,7 @@ impl Journal {
         }
         if self.needs_snapshot_for(ops) {
             return Err(CatalogError::Io(format!(
-                "save a format v{VERSION} snapshot before journaling source facts, lens shading, newer filter conditions, film fields, DNG origins, Fujifilm recipes, infrared settings or ignored faces"
+                "save a format v{VERSION} snapshot before journaling source facts, lens shading, newer filter conditions, film fields, DNG origins, Fujifilm recipes, infrared settings, sensor promotion history, country codes or ignored faces"
             )));
         }
         let t0 = web_time::Instant::now();
