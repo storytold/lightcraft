@@ -339,7 +339,10 @@ const MIN_OWN_TO_CROSS: f64 = 1.5;
 /// `M·(1,1,1)`, the image of a neutral (luminance-normalised grey is (1, 1, 1)). 1 is neutral;
 /// [`f64::INFINITY`] when the smallest row sum is not positive or anything is not finite.
 pub(super) fn neutral_tint(m: &Mat3) -> f64 {
-    let sums = m.0.map(|row| row.iter().sum::<f64>());
+    channel_ratio(m.0.map(|row| row.iter().sum::<f64>()))
+}
+
+fn channel_ratio(sums: [f64; 3]) -> f64 {
     let (min, max) = sums.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &v| (lo.min(v), hi.max(v)));
     if sums.iter().all(|v| v.is_finite()) && min > 0.0 { max / min } else { f64::INFINITY }
 }
@@ -404,12 +407,20 @@ impl FitPolicy {
 /// ([`MAX_ANCHORED_CANCELLATION`]). Pooled pairs measure grey across photos. An infrared
 /// photo's JPEG can map sensor neutrals to a tint and use cross-channel weights.
 pub(super) fn fit_matrix(pairs: &[Pair], policy: FitPolicy) -> Option<Mat3> {
-    matrix_fits(pairs, policy).map(|(regularized, _)| regularized)
+    matrix_fits(pairs)?.regularized(policy)
 }
 
 /// Keep the ordinary ridge fit for pooled profiles and partial looks. For a full per-photo look
 /// the same normal equations also yield the least-squares fit, before the pull toward identity.
-fn matrix_fits(pairs: &[Pair], policy: FitPolicy) -> Option<(Mat3, Mat3)> {
+struct MatrixFits {
+    gram: [[f64; 3]; 3],
+    cross: [[f64; 3]; 3],
+    trace: f64,
+    plain: Mat3,
+    least_squares: Mat3,
+}
+
+fn matrix_fits(pairs: &[Pair]) -> Option<MatrixFits> {
     let mut gram = [[0.0; 3]; 3];
     let mut cross = [[0.0; 3]; 3];
     for (i, (x, y)) in pairs.iter().enumerate() {
@@ -440,30 +451,49 @@ fn matrix_fits(pairs: &[Pair], policy: FitPolicy) -> Option<(Mat3, Mat3)> {
     if !sane_matrix(&matrix) {
         return None;
     }
-    let accepted = policy.allows_channel_weights(&matrix);
-    if !accepted && lightcraft_pipeline::profiling() {
-        eprintln!("[profile] camera look: fitted matrix {:?} refused: a row's own weight is under {MIN_OWN_TO_CROSS}× another channel's", matrix.0);
+    Some(MatrixFits { gram, cross, trace, plain: matrix, least_squares })
+}
+
+impl MatrixFits {
+    fn anchored(&self, regularization: f64, anchor: f64) -> Option<Mat3> {
+        let m = solve_matrix(&self.gram, &self.cross, regularization, anchor)?;
+        let cancels = m.0.iter().flatten().any(|&weight| weight < -MAX_ANCHORED_CANCELLATION);
+        (sane_matrix(&m) && plausible_matrix(&m) && !cancels && neutral_tint(&m) <= MAX_NEUTRAL_TINT).then_some(m)
     }
-    let tint = neutral_tint(&matrix);
-    if policy != FitPolicy::StandardPhoto || tint <= MAX_NEUTRAL_TINT {
-        return accepted.then_some((matrix, least_squares));
-    }
-    let anchored = ANCHOR_SHARES.iter().find_map(|&share| {
-        let candidate = solve_matrix(&gram, &cross, regularization, share * trace / 3.0)?;
-        let cancels = candidate.0.iter().flatten().any(|&weight| weight < -MAX_ANCHORED_CANCELLATION);
-        let kept = sane_matrix(&candidate) && plausible_matrix(&candidate) && !cancels && neutral_tint(&candidate) <= MAX_NEUTRAL_TINT;
-        kept.then_some((candidate, share))
-    });
-    if lightcraft_pipeline::profiling() {
-        match &anchored {
-            Some((_, share)) => eprintln!(
-                "[profile] camera look: fitted matrix {:?} tinted grey by {tint:.3}×; refitted with a grey anchor of {share} of the mean gram diagonal",
+
+    fn regularized(&self, policy: FitPolicy) -> Option<Mat3> {
+        let matrix = self.plain;
+        let accepted = policy.allows_channel_weights(&matrix);
+        if !accepted && lightcraft_pipeline::profiling() {
+            eprintln!(
+                "[profile] camera look: fitted matrix {:?} refused: a row's own weight is under {MIN_OWN_TO_CROSS}× another channel's",
                 matrix.0
-            ),
-            None => eprintln!("[profile] camera look: fitted matrix {:?} tinted grey by {tint:.3}× and no grey anchor fixes it: refused", matrix.0),
+            );
         }
+        let tint = neutral_tint(&matrix);
+        if policy != FitPolicy::StandardPhoto || tint <= MAX_NEUTRAL_TINT {
+            return accepted.then_some(matrix);
+        }
+        let anchored = ANCHOR_SHARES.iter().find_map(|&share| self.anchored(self.trace * 1e-4, share * self.trace / 3.0).map(|m| (m, share)));
+        if lightcraft_pipeline::profiling() {
+            match &anchored {
+                Some((_, share)) => eprintln!(
+                    "[profile] camera look: fitted matrix {:?} tinted grey by {tint:.3}×; refitted with a grey anchor of {share} of the mean gram diagonal",
+                    matrix.0
+                ),
+                None => {
+                    eprintln!("[profile] camera look: fitted matrix {:?} tinted grey by {tint:.3}× and no grey anchor fixes it: refused", matrix.0)
+                }
+            }
+        }
+        anchored.map(|(candidate, _)| candidate)
     }
-    anchored.map(|(candidate, _)| (candidate, least_squares))
+
+    /// One grey pair with the energy of the training samples doubles the
+    /// trace, so the ridge towards identity doubles too.
+    fn reflection_matrix(&self) -> Option<Mat3> {
+        self.anchored(self.trace * 2e-4, self.trace / 3.0)
+    }
 }
 
 /// The ridge penalty scales with the whole Gram matrix. In a mostly neutral photo the neutral
@@ -604,7 +634,7 @@ fn fit_pairs_on(
     // Whether a completed look's held-out error misses the final gates below.
     let misses_gates =
         |after: f64, samples: usize| samples == 0 || after >= before * MIN_IMPROVEMENT || after / samples as f64 > MAX_HOLDOUT_RMS.powi(2);
-    let fit = |matrix: Mat3, tables: Vec<Option<HsvTable>>| {
+    let fit = |matrix: Mat3, tables: Vec<Option<HsvTable>>, reflection: bool| {
         // Matrix + table when the table helps the held-out pixels, else the matrix alone. Chosen by
         // error in gamma-encoded display values (closer to what is seen: in linear values a slightly
         // missed bright rock outweighs a clearly wrong dark shirt); the acceptance gates below stay linear.
@@ -622,6 +652,9 @@ fn fit_pairs_on(
                 let mut look = CameraLook { matrix, tone: curve, hue_sat: hue_sat.clone() };
                 if let Some(tone) = fit_chroma(&bright, &look) {
                     look.tone = tone;
+                }
+                if reflection {
+                    look.tone = reflection_chroma(look.tone, highlights);
                 }
                 let tone = ToneMap::camera(&look.tone, 0.0, 0.0, 0.0);
                 if !highlights_hold(&look.tone, highlights, colour) {
@@ -666,23 +699,104 @@ fn fit_pairs_on(
         if misses_gates(after, samples) {
             return None;
         }
-        Some(look)
+        Some((look, after))
     };
     if let Some((matrix, table)) = colour {
-        return fit(matrix, vec![table]);
+        return fit(matrix, vec![table], false).map(|(look, _)| look);
     }
     let policy = highlights.policy;
-    let (matrix, least_squares) = matrix_fits(&pairs, policy)?;
-    let per_photo = |m| fit(m, vec![fit_hue_sat(&pairs, &m), None]);
-    // Keep the accepted attempt and its ordinary tone, highlights and held-out gates.
-    let ridge = per_photo(matrix)?;
-    if improves_chromaticity(&pairs, &matrix, &least_squares, policy)
-        && let Some(candidate) = per_photo(least_squares)
-        && held_colour_error(&pairs, &candidate, highlights.dro) < held_colour_error(&pairs, &ridge, highlights.dro)
+    let matrices = matrix_fits(&pairs)?;
+    let per_photo = |m, reflection| fit(m, vec![fit_hue_sat(&pairs, &m), None], reflection);
+    let ordinary = matrices.regularized(policy);
+    // Test the severe extrapolation before #5230 corrects it. A small tint
+    // alone is common even in well-measured scenes (including coloured LEDs).
+    let check_white = policy == FitPolicy::StandardPhoto && !highlights.pairs.is_empty() && neutral_tint(&matrices.plain) > 2.0;
+    // When all grey anchors fail, a plausible plain fit can still serve as the
+    // comparison for a reflection. Never return that rejected fit.
+    let matrix = match ordinary {
+        Some(m) => m,
+        None if check_white && plausible_matrix(&matrices.plain) => matrices.plain,
+        None => return None,
+    };
+    let mut best = per_photo(matrix, false)?;
+    if ordinary.is_some()
+        && improves_chromaticity(&pairs, &matrix, &matrices.least_squares, policy)
+        && let Some(candidate) = per_photo(matrices.least_squares, false)
+        && held_colour_error(&pairs, &candidate.0, highlights.dro) < held_colour_error(&pairs, &best.0, highlights.dro)
     {
-        return Some(candidate);
+        best = candidate;
     }
-    Some(ridge)
+    let (look, error) = best;
+    if check_white {
+        let white = rendered_white(&look);
+        if channel_ratio(white) > 1.05
+            && let Some(old) = reflection_error(white, highlights)
+            && let Some((retry, new_error)) = matrices.reflection_matrix().and_then(|m| per_photo(m, true))
+            && let Some(new) = reflection_error(rendered_white(&retry), highlights)
+            && new < old
+            && new_error + new < error + old
+        {
+            return Some(retry);
+        }
+    }
+    ordinary.map(|_| look)
+}
+
+/// Balanced grey through the same colour correction as the render, before tone mapping.
+fn rendered_white(look: &CameraLook) -> [f64; 3] {
+    let white = look.matrix.apply([1.0; 3]);
+    match look.hue_sat.as_ref().and_then(HueSat::new) {
+        Some(correction) => correction.apply(white.map(|v| v as f32)).map(f64::from),
+        None => white,
+    }
+}
+
+/// Distance from white relative to the tolerance for a near-white JPEG highlight.
+/// A clipped channel makes the whole pixel unreliable.
+fn white_distance(y: [f64; 3], space: Option<NamedSpace>) -> f64 {
+    if jpeg_clipped(y, space) {
+        return f64::INFINITY;
+    }
+    let light = luma(y);
+    y.iter().map(|v| (*v - light).abs()).fold(0.0, f64::max) / 0.1
+}
+
+/// A neutral matrix can still amplify small channel differences around a glint.
+/// If all JPEG highlights are near white, taper the last two chroma nodes
+/// (6/7 and 1) according to the least neutral one. Never train on clipped
+/// sensor colours. Score the adjusted curve on the usual holdouts.
+fn reflection_chroma(tone: CameraTone, highlights: &FitContext) -> CameraTone {
+    let limit = highlights.pairs.iter().map(|&(_, y)| white_distance(y, highlights.jpeg_space)).reduce(f64::max).unwrap_or(1.0);
+    if limit >= 1.0 {
+        return tone;
+    }
+    let mut curve = *tone.chroma();
+    for node in curve.iter_mut().rev().take(2) {
+        *node = node.min(limit as f32);
+    }
+    tone.with_chroma(curve).unwrap_or(tone)
+}
+
+/// A clipped sensor proxy can no longer tell us the colour of the light. Compare
+/// balanced white at the luminance of each near-white, unclipped JPEG highlight.
+/// Their mean squared distance counts as one extra pixel alongside the holdouts.
+fn reflection_error(white: [f64; 3], highlights: &FitContext) -> Option<f64> {
+    let light = luma(white);
+    if light <= 0.0 {
+        return None;
+    }
+    let (mut error, mut count) = (0.0, 0);
+    for &(_, y) in &highlights.pairs {
+        let target = luma(y);
+        if white_distance(y, highlights.jpeg_space) > 1.0 {
+            continue;
+        }
+        for c in 0..3 {
+            error += (white[c] * target / light - y[c]).powi(2);
+        }
+        count += 1;
+    }
+    (count > 0).then(|| error / f64::from(count))
 }
 
 /// Compare the visible colour of two accepted full looks. A luminance difference in a bright

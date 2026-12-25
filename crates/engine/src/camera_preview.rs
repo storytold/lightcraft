@@ -116,7 +116,8 @@ use tone::{FitContext, ToneFit, fit_tone, fit_tone_conditional, highlights};
 /// 39: fitted Sony A7 IV, A7R V and A7C II M/S looks account for the baked-in white balance (#4078).
 /// 40: DNG previews that may show embedded develop edits are skipped for tone and chroma fitting (#4197).
 /// 41: a fit that needs the grey anchor is refused when channels cancel too strongly in it (#6584).
-pub const LOOK_VERSION: u32 = 41;
+/// 42: retry a tinted per-photo look when the camera JPEG shows a white reflection (#5560).
+pub const LOOK_VERSION: u32 = 42;
 
 #[derive(Clone, Debug)]
 pub(crate) struct CameraLook {

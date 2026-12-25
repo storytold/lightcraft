@@ -3348,6 +3348,133 @@ fn colourfulness_ratio(look: &CameraLook, sensor: &Rgb32f, reference: &Rgb32f, c
     rendered / camera
 }
 
+/// A warm surface with little variation in hue, plus one white reflection too bright to
+/// enter the matrix fit. The midtones alone admit a matrix that turns grey into cyan.
+fn warm_scene(side: usize, blue_slope: f32) -> (Rgb32f, Rgb32f, Vec<bool>) {
+    warm_scene_with(side, [0.75, 0.08], 0.38, blue_slope)
+}
+
+fn warm_scene_with(side: usize, [blue, falloff]: [f32; 2], red_slope: f32, blue_slope: f32) -> (Rgb32f, Rgb32f, Vec<bool>) {
+    let mut sensor = Rgb32f::new(side, side);
+    let mut reference = sensor.clone();
+    for (i, (src, dst)) in sensor.data.iter_mut().zip(&mut reference.data).enumerate() {
+        let t = (i % 37) as f32 / 36.0;
+        let y = 0.65 - 0.6 * t;
+        let raw = [1.08 + 0.09 * t, 0.99 + 0.002 * (i % 11) as f32, blue - falloff * t];
+        let jpeg = [1.15 + red_slope * t, 1.0 - 0.16 * t, 0.65 - blue_slope * t];
+        *src = raw.map(|v| v * y * 0.4 / luminance_2020(raw));
+        *dst = jpeg.map(|v| v * y / luminance_2020(jpeg));
+    }
+    sensor.data[0] = [1.0; 3];
+    reference.data[0] = [0.95; 3];
+    let mut clipped = vec![false; sensor.data.len()];
+    clipped[0] = true;
+    (sensor, reference, clipped)
+}
+
+fn assert_warm_surface(look: &CameraLook, sample: [f32; 3]) {
+    let rgb = look.matrix.apply_f32(sample);
+    let [r, g, b] = rgb;
+    assert!(r > g && g > b, "the matrix keeps the surface warm");
+    let corrected = look.hue_sat.as_ref().and_then(HueSat::new).map_or(rgb, |c| c.apply(rgb));
+    let [r, g, b] = displayed(corrected.map(f64::from), &ToneMap::camera(&look.tone, 0.0, 0.0, 0.0));
+    assert!(r > g && g > b, "the rendered surface keeps its warm colour: {r} {g} {b}");
+}
+
+#[test]
+fn a_white_reflection_stays_neutral_in_a_warm_scene() {
+    let (sensor, mut reference, clipped) = warm_scene(24, 0.40);
+    let look = fit_look(&sensor, &reference, &clipped, None).expect("a full look on the warm midtones");
+    let correction = look.hue_sat.as_ref().and_then(HueSat::new);
+    let colour = |p: [f64; 3]| correction.as_ref().map_or(p, |c| c.apply(p.map(|v| v as f32)).map(f64::from));
+    let [red, green, blue] = colour(look.matrix.apply([1.0; 3]));
+    assert!((red - green).abs().max((blue - green).abs()) < 0.05, "reflection {red} {green} {blue}");
+    // A neutral well below clipping, where the raw pipeline applies the look without rebuilding white.
+    let rgb = colour(look.matrix.apply([0.35; 3]));
+    let [r, g, b] = displayed(rgb, &ToneMap::camera(&look.tone, 0.0, 0.0, 0.0));
+    assert!(g > 0.5 && (r - g).abs().max((b - g).abs()) < 0.05, "edge {r} {g} {b}");
+    assert_warm_surface(&look, sensor.data[36]);
+
+    // A genuinely cyan light or a blown-out JPEG supplies no evidence for a neutral retry.
+    let midtones = without_clipped(&sensor, &clipped).unwrap();
+    let original = fit_pairs(&midtones, &reference).unwrap();
+    assert_ne!(original.matrix, look.matrix);
+    for highlight in [[0.73, 0.90, 0.90], [0.64, 0.96, 0.96], [1.0; 3]] {
+        reference.data[0] = highlight;
+        let other = fit_look(&sensor, &reference, &clipped, None).unwrap();
+        assert_eq!(other.matrix, original.matrix);
+    }
+}
+
+#[test]
+fn a_white_reflection_limits_colour_spikes_only_in_neutral_highlights() {
+    let (mut sensor, mut reference, mut clipped) = warm_scene(24, 0.40);
+    sensor.data[0] = [1.32, 1.0, 1.45];
+    reference.data[0] = [0.88, 0.855, 0.845];
+    sensor.data[1] = [1.0; 3];
+    clipped[1] = true;
+    reference.data[1] = [0.95; 3];
+    let white = fit_look(&sensor, &reference, &clipped, None).unwrap();
+    let scale = |look: &CameraLook, light| ToneMap::camera(&look.tone, 0.0, 0.0, 0.0).chroma_scale(light);
+    assert!(scale(&white, 0.9) < 0.3);
+    for other in [[0.73, 0.90, 0.90], [1.0; 3]] {
+        reference.data[1] = other;
+        let mixed = fit_look(&sensor, &reference, &clipped, None).unwrap();
+        assert_eq!(white.matrix, mixed.matrix);
+        assert!(scale(&mixed, 0.9) > 0.5);
+        assert_eq!(scale(&mixed, 0.5), scale(&white, 0.5));
+    }
+}
+
+#[test]
+fn a_white_reflection_does_not_outweigh_well_sampled_midtones() {
+    // Original regression scene with denser midtone sampling. After #5230 the stronger anchor improves white
+    // but loses more on the held-out surface than it gains on the reflection.
+    let (sensor, reference, clipped) = warm_scene(64, 0.34);
+    let midtones = without_clipped(&sensor, &clipped).unwrap();
+    let original = fit_pairs(&midtones, &reference).unwrap();
+    assert!(super::pairs::neutral_tint(&original.matrix) > 1.05);
+    let look = fit_look(&sensor, &reference, &clipped, None).unwrap();
+    assert_eq!(look.matrix, original.matrix);
+}
+
+#[test]
+fn a_white_reflection_cannot_rescue_strongly_cancelling_channels() {
+    // When blue barely varies but the JPEG gets much redder, even the retry
+    // needs opposing channel weights that would distort other hues (#6584).
+    let (sensor, reference, _) = warm_scene_with(24, [0.90, 0.01], 1.2, 0.60);
+    assert!(fit_pairs(&sensor, &reference).is_none());
+}
+
+#[test]
+fn a_white_reflection_can_rescue_a_refused_grey_anchor() {
+    use super::pairs::{fit_matrix, neutral_tint, plausible_matrix};
+
+    // Steeper blue falloff: the plain matrix is plausible but every ordinary grey
+    // anchor that corrects the tint puts too much weight on another channel.
+    let (sensor, mut reference, clipped) = warm_scene(64, 0.44);
+    let midtones = without_clipped(&sensor, &clipped).unwrap();
+    let (pairs, _) = collect_pairs(&midtones, &reference, 0.05, None, false).unwrap();
+    let plain = fit_matrix(&pairs, FitPolicy::Pooled).unwrap();
+    assert!(neutral_tint(&plain) > 2.0);
+    assert!(fit_matrix(&pairs, FitPolicy::StandardPhoto).is_none());
+    let look = fit_pairs(&sensor, &reference).expect("a full look supported by the white reflection");
+    assert!(plausible_matrix(&look.matrix));
+    assert!(neutral_tint(&look.matrix) < 1.05);
+    assert_warm_surface(&look, sensor.data[36]);
+
+    let infrared = FitContext { policy: FitPolicy::InfraredPhoto, pairs: highlights(&sensor, &reference), ..FitContext::default() };
+    let (ir, _) = search_ordered(&sensor, &reference, None, TONE_FITS, &infrared).unwrap();
+    let without = FitContext { policy: FitPolicy::InfraredPhoto, ..FitContext::default() };
+    let (ir_without, _) = search_ordered(&sensor, &reference, None, TONE_FITS, &without).unwrap();
+    assert_eq!(ir.matrix, ir_without.matrix);
+    assert!(neutral_tint(&ir.matrix) > 2.0);
+    for highlight in [[0.73, 0.90, 0.90], [0.64, 0.96, 0.96], [1.0; 3]] {
+        reference.data[0] = highlight;
+        assert!(fit_pairs(&sensor, &reference).is_none(), "no rescue from {highlight:?}");
+    }
+}
+
 /// Clipped sensor pixels are left out of the look's training pairs: a clipped white sky no longer
 /// dulls the colour matrix or makes the chroma curve remove colour at the sky's brightness.
 #[test]
