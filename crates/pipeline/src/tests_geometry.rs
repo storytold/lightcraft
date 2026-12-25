@@ -757,11 +757,36 @@ fn alpha_follows_the_pixels_through_every_frame() {
     assert!(a.data.iter().all(|&v| (v - 1.0).abs() < 1e-5));
 }
 
-/// Review of #2976: the colour that comes back from the unflatten is never negative, even where a
-/// downscale's prefilter (Mitchell, with negative lobes) meets a low-alpha pixel next to an edge
-/// between two colours: dividing by a small alpha would blow the lobe's undershoot up.
+/// Review of #2976: the colour that comes back from the unflatten is never negative where the
+/// alpha is low, even where a downscale's prefilter (Mitchell, with negative lobes) meets a
+/// low-alpha pixel next to an edge between two colours: dividing by a small alpha would blow the
+/// lobe's undershoot up. (Where the pixel is nearly opaque, a negative flattened value is the
+/// image's own and passes through, as it does on the opaque path.)
 #[test]
 fn unflattened_colour_is_never_negative() {
+    use crate::geometry::Frame;
+    use lightcraft_raster::Plane;
+    let (w, h) = (240, 160);
+    let colour = |x: usize| if x < 120 { [0.9f32, 0.0, 0.0] } else { [0.0, 0.9, 0.0] };
+    let alpha = Plane::from_fn(w, h, |x, _| if (118..122).contains(&x) { 0.02 } else { 1.0 });
+    let flat = Rgb32f::from_fn(w, h, |x, y| {
+        let a = alpha.get(x, y);
+        colour(x).map(|c| c * a + (1.0 - a))
+    });
+    let f = Frame::new(w, h, &DevelopSettings::default(), true);
+    // 4:1, so the Mitchell prefilter runs
+    let (img, a) = f.sample_with_alpha(&flat, &alpha, 60, 40);
+    let low = img.data.iter().zip(&a.data).filter(|(_, av)| **av > 0.0 && **av < 0.5);
+    let worst = low.flat_map(|(p, _)| p.iter().copied()).fold(f32::INFINITY, f32::min);
+    assert!(worst >= 0.0, "a colour channel came back negative: {worst}");
+}
+
+/// Review of #2976: the colour that comes back from the unflatten stays within what the plain
+/// resample of the flattened pixels (the opaque path) gives, 0..1 at most: even where a
+/// downscale's prefilter (Mitchell, with signed lobes) meets a low-alpha pixel next to an edge
+/// between two colours, dividing by a small alpha doesn't blow the lobe's over- or undershoot up.
+#[test]
+fn unflattened_colour_stays_within_the_resampled_flattened_range() {
     use crate::geometry::Frame;
     use lightcraft_raster::Plane;
     let (w, h) = (240, 160);
@@ -783,8 +808,12 @@ fn unflattened_colour_is_never_negative() {
     let f = Frame::new(w, h, &DevelopSettings::default(), true);
     // 4:1, so the Mitchell prefilter runs
     let (img, a) = f.sample_with_alpha(&flat, &alpha, 60, 40);
-    let worst = img.data.iter().zip(&a.data).filter(|(_, av)| **av > 0.0).flat_map(|(p, _)| p.iter().copied()).fold(f32::INFINITY, f32::min);
-    assert!(worst >= 0.0, "a colour channel came back negative: {worst}");
+    let plain = f.sample(&flat, 60, 40);
+    let (lo, hi) = plain.data.iter().flatten().fold((0.0f32, 1.0f32), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+    let visible = img.data.iter().zip(&a.data).filter(|(_, av)| **av > 0.0).flat_map(|(p, _)| p.iter().copied());
+    let (worst, best) = visible.fold((f32::INFINITY, f32::NEG_INFINITY), |(w, b), v| (w.min(v), b.max(v)));
+    assert!(worst >= lo - 1e-6, "a colour channel undershot to {worst} (the resample's lowest is {lo})");
+    assert!(best <= hi + 1e-6, "a colour channel overshot to {best} (the resample's highest is {hi})");
 }
 
 /// Review of #2976: `sample_with_alpha` through a lens warp with chromatic-aberration correction

@@ -72,6 +72,9 @@ struct RenderWork {
     /// The HDR rendition of a gain map JPEG (`job` renders its SDR base).
     hdr_job: Option<crate::media::RenderJob>,
     warn_on_proxy: bool,
+    /// The export asks for alpha and the file can carry it (as charged to its weight): if the source
+    /// has transparency, the render stays on the CPU (`develop_image` skips the GPU for it).
+    keeps_alpha: bool,
     meta: Option<Metadata>,
     opts: ExportOptions,
     /// The location is removed because the saved locations aren't all known: why (as in [`Work::File`]).
@@ -87,7 +90,7 @@ impl RenderWork {
         file_name: String,
         before_develop: &mut dyn FnMut() -> Result<bool, String>,
     ) -> Result<impl FnOnce() -> Result<Exported, String> + use<>, String> {
-        let RenderWork { mut job, hdr_job, warn_on_proxy, meta, opts, locations_unknown } = self;
+        let RenderWork { mut job, hdr_job, warn_on_proxy, keeps_alpha: _, meta, opts, locations_unknown } = self;
         job.request.omit_deep_preview = hdr_job.is_none();
         let deep_only = job.request.deep_only();
         // A job with its source already loaded does not return it again in the result.
@@ -368,7 +371,18 @@ fn prepare_guarded(
         } else {
             None
         };
-        (Work::Render(Box::new(RenderWork { job, hdr_job, warn_on_proxy: alpha && alpha_file, meta, opts, locations_unknown })), weight)
+        (
+            Work::Render(Box::new(RenderWork {
+                job,
+                hdr_job,
+                warn_on_proxy: alpha && alpha_file,
+                keeps_alpha: alpha && alpha_file,
+                meta,
+                opts,
+                locations_unknown,
+            })),
+            weight,
+        )
     } else {
         let lightcraft_catalog::Source::File { path } = &p.source else {
             return Err(format!("{} is a generated demo photo: it has no original file to export", p.file_name));
@@ -490,10 +504,13 @@ fn spot_snapshot_bytes(p: &lightcraft_catalog::Photo, s: &lightcraft_develop::De
 impl PreparedExport {
     /// A 16-bit or linear float render the GPU will attempt (not a device-profile soft proof, which
     /// the CPU renders): the photos a batch can stage behind one render slot without serialising
-    /// CPU renders.
+    /// CPU renders. A file that can carry transparency, exported to a format that keeps it, doesn't
+    /// count: if it has any, its render stays on the CPU (whether it has is only known once it is
+    /// decoded), and holding the slot would serialise it.
     pub(super) fn is_deep_render(&self) -> bool {
         matches!(&self.work, Work::Render(w) if matches!(w.job.request.depth, OutputDepth::U16 | OutputDepth::F32Linear)
             && w.hdr_job.is_none()
+            && !w.keeps_alpha
             && lightcraft_gpu::will_try(&w.job.request))
     }
 

@@ -725,11 +725,15 @@ pub(crate) fn bleed_colour(img: &mut Rgb32f, alpha: &Plane) {
 
 /// Undo the flatten onto white (`f = c·a + (1 − a)` in linear light) of a value resampled with
 /// its alpha `a` (both with the same weights, so the result is the alpha-weighted colour). Pixels
-/// with almost no alpha keep the white: their colour is not recoverable. The colour is clamped at
-/// 0: a prefilter's negative lobe next to an edge, divided by a small alpha, would undershoot.
+/// with almost no alpha keep the white: their colour is not recoverable. A prefilter's signed lobes
+/// next to an edge, divided by a small alpha, would over- and undershoot, so the colour is kept
+/// within what the flattened value allows: not below its own negative part (0 for a positive `f`;
+/// an opaque pixel's negative working-space channel, `a == 1`, passes through unchanged), and not
+/// above the larger of `f` and 1 (the divide can't invent a colour brighter than the flattened
+/// value or white; at `a == 1` the result is `f`).
 #[inline]
 fn unflatten(f: f32, a: f32) -> f32 {
-    if visible(a) { ((f - (1.0 - a)) / a).max(0.0) } else { f }
+    if visible(a) { ((f - (1.0 - a)) / a).max(f.min(0.0)).min(f.max(1.0)) } else { f }
 }
 
 /// Bilinear alpha at pixel coordinates `(x, y)` of `a`; 0 off the image, which (as for a warp,
@@ -874,5 +878,31 @@ mod tests {
         // the whole image, mirrored: output top-left is the image's bottom-right
         let p = f.out_to_norm(400, 200).apply(Point::new(0.0, 0.0));
         assert!((p.x - 1.0).abs() < 1e-9 && (p.y - 1.0).abs() < 1e-9, "{p:?}");
+    }
+
+    /// Review of #2976: a fully opaque pixel passes through the unflatten unchanged, including a
+    /// negative working-space channel (a wide-gamut colour the opaque path keeps) and one above 1.
+    #[test]
+    fn unflatten_keeps_opaque_pixels_as_they_are() {
+        for f in [-0.2f32, -0.0001, 0.0, 0.4, 1.0, 3.5] {
+            assert_eq!(unflatten(f, 1.0), f);
+        }
+    }
+
+    /// Review of #2976: at low alpha the divide can't undershoot below the flattened value's own
+    /// negative part, nor overshoot above the larger of it and 1 (a prefilter's ringing, ×1024).
+    #[test]
+    fn unflatten_bounds_the_colour_at_low_alpha() {
+        let a = 1.0 / 512.0;
+        // an error of ±0.01 around white, divided by a: ±5 without the bounds
+        assert_eq!(unflatten(1.01, a), 1.01);
+        assert!((unflatten(0.99, a) - 0.0).abs() < 1e-6);
+        assert_eq!(unflatten(-0.05, a), -0.05);
+        assert!(unflatten(1.0 - a * 0.5 + 0.02, a) <= 1.02);
+        // a colour inside the bounds is the exact inverse of the flatten
+        let (c, a) = (0.6f32, 0.5f32);
+        assert!((unflatten(c * a + (1.0 - a), a) - c).abs() < 1e-6);
+        // almost no alpha keeps the white
+        assert_eq!(unflatten(1.0, 0.0), 1.0);
     }
 }
