@@ -69,6 +69,10 @@ impl Notice {
 /// Collect the library's warnings (each is shown once), the no-GPU notice once the GPU device has
 /// been tried, and the low-disk notice (once per session).
 pub fn logic(app: &mut LightcraftApp, ctx: &egui::Context) {
+    // an open that arrived after a quit prompt was raised: its Quit Anyway would drop it unasked
+    if app.quit_prompt.is_some() && app.host_import == HostImport::Pending && !app.quit_warned_of_opens {
+        may_close(app);
+    }
     let new = app.session.take_library_notices();
     app.notices.extend(new.into_iter().map(Notice::from_library));
     // a low-disk notice still queued from the library that was open before is not this one's
@@ -178,6 +182,18 @@ fn unsaved_message(n: usize, e: &str) -> String {
     crate::i18n::tr_format!("{n} change{} couldn't be written to disk: {e}\nIf you quit now, {} lost.", s, lost, n = n, e = e)
 }
 
+/// Pending native opens that have yet to be handed to the importer or library chooser.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum HostImport {
+    /// The host has no opens waiting.
+    #[default]
+    Idle,
+    /// The host is holding or classifying opens.
+    Pending,
+    /// Quit Anyway gave up these opens. The host discards them and resets this state.
+    Discard,
+}
+
 /// The window may close now (`true`), or the quit prompt is shown (`false`). Running tasks that
 /// can be cancelled (an import, an export…) are asked about first; then changes that couldn't be
 /// written are retried — the log, then a snapshot of everything in memory.
@@ -185,12 +201,17 @@ pub fn may_close(app: &mut LightcraftApp) -> bool {
     if app.quit_confirmed {
         return true;
     }
+    // whether a prompt raised here covers the host's opens ([`logic`] asks again if not)
+    app.quit_warned_of_opens = app.host_import == HostImport::Pending;
     // before the library is touched: a Cancel here keeps working with it
     let running = app.session.activity.running_cancellable();
     let mut names = running.iter().map(|t| crate::i18n::tr(&t.label)).collect::<Vec<_>>();
     // an import handed its files this tick (files that waited for a library, #2779) is listed only
     // from its first tick on, and files still waiting will be imported too
-    let unlisted = app.import.as_ref().is_some_and(|t| !t.listed()) || !app.waiting_import.files.is_empty();
+    let unlisted = app.import.as_ref().is_some_and(|t| !t.listed())
+        || !app.waiting_import.files.is_empty()
+        || app.library_problem.as_ref().is_some_and(|p| !p.pending_import.is_empty())
+        || app.host_import == HostImport::Pending;
     if unlisted && !running.iter().any(|t| t.kind == "import") {
         names.push(crate::i18n::tr("Importing"));
     }
@@ -699,6 +720,10 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
             // files waiting for an import, and one handed its files but not started, are given up
             // too, or `may_close` would ask about them again
             app.waiting_import = Default::default();
+            if let Some(problem) = &mut app.library_problem {
+                problem.pending_import.clear();
+            }
+            app.host_import = HostImport::Discard;
             if app.import.as_ref().is_some_and(|t| !t.listed()) {
                 app.import = None;
             }
@@ -734,6 +759,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
             Some(Choice::QuitAnyway) => {
                 app.quit_prompt = None;
                 app.quit_confirmed = true;
+                app.host_import = HostImport::Discard;
                 app.ui.quit = true;
             }
             Some(Choice::Cancel | Choice::Ok | Choice::Settings) | None => app.quit_prompt = None,

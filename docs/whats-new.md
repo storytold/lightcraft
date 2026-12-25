@@ -1,12 +1,78 @@
 # What's new in LightCraft
 
+## Unreleased
+
+### Imported virtual copies keep their own keywords and caption
+- File ▸ Import Lightroom Catalog… no longer gives a virtual copy its original's keywords or caption when the copy
+  has none of its own in Lightroom. Such a copy showed up under keywords it never had, in filters, smart albums and
+  exported metadata. Copies already in the library are unchanged: remove the keywords there if a copy has them.
+- If the catalog's keywords or captions could not be read at all, a new copy still takes them from its original.
+
+### Blacks moves raw shadows in even steps (process 31)
+- Global Blacks darkens or lifts the shadows of a raw photo in more even steps, with or without a camera look or an
+  imported camera profile, and the black point moves from the first small step (#1371). ProRAW photos keep their own
+  tone controls. This is rendering process 31: photos you already edited keep their look until you choose Photo ▸
+  Update to Current Process.
+
+### Lightroom catalog crops follow a photo you turned
+- A Lightroom catalog import now turns an edited photo's crop with the Rotate Left or Rotate Right you gave
+  the photo in LightCraft, as it already did for its masks and for photos Lightroom marks untouched. This
+  covers a photo updated from the catalog and a new virtual copy of a photo you turned. Before, the crop was
+  placed as if the photo were not turned, so it cut a different part of the picture.
+
+### Smoother slider drags in large libraries
+- Adjusting exposure now keeps the grid layout, date headers and stack badges in place. LightCraft also
+  reuses the photo list and sidebar counts when the edit cannot change them.
+- Filters such as **Edited** and **Unedited**, sorting by **Edit Date** and smart albums that depend on
+  edits still update as you drag. Photo Grid adjusts its rows when cropping or rotating changes a photo's shape.
+
+### Rotating a photo with faces no longer rewrites the whole face file
+- After Rotate Left/Right on a photo with recognized faces, LightCraft wrote the library's whole face file again,
+  hundreds of megabytes in a big library, while the window waited. It now adds only what changed.
+
+### Grain inside a mask
+- Each mask has a Grain slider (0 to 100), in its Effects group, that adds film grain where the mask is, fading with its
+  edges and Amount, on top of the Effects panel's Grain. Size and Roughness stay the Effects panel's, as in Lightroom
+  Classic. Effect presets carry it, and Lightroom's `LocalGrain` is imported. Photos without local grain render as
+  before.
+
+### Mask section eyes
+- The Light, Color, Effects, Detail and Point Color groups of the selected mask each have an eye on their header, like
+  the Edit panel's (`mask.sectionEnabled` for agents and scripts). It switches that group's adjustments off without
+  resetting them, and back on; the sliders and values stay.
+
+### Point Color inside a mask
+- Each mask can carry its own Point Color samples (up to 8, the same Hue, Saturation, Luminance, Variance and Range as
+  the photo's), in a Point Color group of the selected mask: the eyedropper (which also works in the full-screen
+  preview), the samples and their sliders; no Visualize range yet. Agents and scripts use `mask.pointColor.pick`,
+  `.set`, `.delete` and `.clear`. The samples apply inside the mask, fading with its edges and Amount, like Lightroom
+  Classic's mask Point Color, and are rendered on the GPU. Lightroom's `LocalPointColors` is reported when a sidecar has
+  it, not imported. Photos without mask Point Color render as before.
+
+### Copy as DNG no longer holds back later changes in an older library
+- When a library from an earlier version could not be upgraded (its folder couldn't be written, for one), an import with
+  **Copy as DNG** still went through, and ratings or titles given after it were not saved. The import now stops before it
+  copies anything and says why. Importing without **Copy as DNG** still works, with one exception: adding a raw again
+  restores its deleted DNG, and if the library has no record of the raw that DNG was made from, the restore has to record
+  it. While such a library can't be upgraded, that import is refused too and adds nothing to the library (issue #6822).
+
 ## 0.24.0 (2026-12-24)
+
+### Faces stay on the GPU after it once runs out of memory
+- When the GPU had no memory left for a face model's data, every face model went on with the CPU until LightCraft was
+  restarted. Now only that model does, and the others keep using the GPU (issue #6600).
 
 ### Album dialogs keep to the library they were opened in
 - Rename Album left open while another library opened (from the menu bar, or by an agent) renamed the album with the
   same number in that library, and a new smart album was made there with rules that could name that library's albums.
   Both now change nothing and say why, and a new album, folder or smart album from the filter asked for inside a folder
   closes with the library it was asked in.
+
+### No more pink skin and neon greens from a photo with few colours
+- LightCraft learns a raw's starting colour from the JPEG the camera stored in it. An indoor flash photo that is mostly
+  skin could teach it a colour that fitted the skin but turned blown skin pink and leaves neon green. Such a colour is
+  now refused, and the photo starts from the measured colour of its camera where LightCraft has one (a Nikon D800E, for
+  example), or from the neutral look (issue #6584).
 
 ### A preset's preview on the next photo
 - Resting the pointer on a preset or profile now previews it on every photo. After a preview on one photo, the same
@@ -26,12 +92,27 @@
   a pair that falls into two groups can still leave its sidecar on the card, and
   the earlier group can report it as kept even when the later group removes it.
 
+### An export preset no longer overrides the size you ask for
+- Exporting with a preset and a size of your own, for example `app.export {"preset": "JPEG (Small)", "percent": 50}`
+  from an agent or a script, now exports at the size you gave. Before, the preset's own size could win: a built-in
+  preset's long edge over a `shortEdge`, `megapixels` or `percent`, and one saved from the Export dialog with a size
+  over every size but a `resize` object, `longEdge: 0` (full size) included, with no error. The rest of the preset still
+  applies.
+
 ### A smart album's summary names its Type, album and import date
 - The **Matches:** line of New Smart Album, a smart album's tooltip in the sidebar and `rulesText` in `albums.list`
   now say when the rules are a **Type** of HDR, Panoramas or HDR Panoramas, an album, Recently Added's import
   date, or a fixed set of photos (a Find Similar result). Before, these were left out, so a smart album saved from
   such a view read "all photos" above a count of only some. Which photos match is unchanged. In languages other
   than English the **Matches:** line and the tooltip still leave out the album and the import date.
+
+### Photo Merge counts a photo and its virtual copy once
+- A virtual copy is the same file as its photo, so Photo Merge no longer reads that file twice. With a photo and
+  its virtual copy both selected, the merge dialog counts them as one photo and the merge uses the photo; the two
+  alone are refused as too few to merge. HDR Panorama no longer refuses a selection whose brackets are complete
+  because a virtual copy was in it.
+- HDR for Each Bracket Set (`merge.hdrBatch`) no longer takes a photo stacked with its virtual copy for a bracket
+  set and merges it with itself. Such a photo joins the bracket it was shot in, as an unstacked photo does.
 
 ### Slideshow export says when it left photos out
 - When a photo can't be prepared for a slideshow export (for example its Denoise model is no longer installed), the
@@ -50,6 +131,8 @@
   exports do. In the web app every export of several photos, from the **Export** dialog and menus too, now goes on
   as well. A photo that can't be prepared (a generated demo photo exported as Original, for one) still stops the
   whole export before anything is written (issue #6736).
+- `lightcraft-cli run` and `snapshot`, and an agent's batch of commands, count an export that left photos out as
+  failed, so a script still learns of it from the exit status.
 
 ### Locate Missing File reads the exposure of a photo that was never read
 - A Lightroom catalog import keeps a photo whose file was not there as a record without shutter speed, aperture,
@@ -85,6 +168,10 @@
   already there, now adds it as a copy ending in " (2)", " (3)"… like any other. Before, the import was refused
   with "too many templates named …". The copy's name is shortened to at most 64 characters, number included.
 
+### Pick samples into its own Color Range
+- In a mask with more than one Color Range, the **Pick** button of a later one put the picked colours into the first.
+  They now go to the one whose button you pressed, and only that button shows as on.
+
 ### Export as DNG no longer drops the infrared look
 - Exporting the raw data of a photo with **Infrared camera look** on as a DNG wrote the camera's ordinary colours and
   reported success. The export now says that a DNG can't hold the look, as **Convert to DNG** does. Exporting the
@@ -103,6 +190,16 @@
 - Opening the full-screen preview or a slideshow over a map no longer leaves the map's queued tiles
   downloading behind the photo: they are dropped a moment after the photo opens. A download already under way
   may still finish. The dropped tiles load again when the map is back on screen.
+
+### An agent's folder scan no longer freezes the window
+- For agents and scripts connected to the running app, `folder.scanChanges` and `folder.synchronize` read the folder in
+  the background. Before, the window stopped responding until they were done. They show in the activity list, where ✕
+  stops them; a stopped one is answered with an error, and opening another library stops them too. A synchronize asked
+  for while another one or an import runs is refused, and so is an agent's import while a folder is being synchronized
+  (issue #6688).
+- The new photos of a folder you browse in Local while a folder is being synchronized appear once that is done.
+- A photo you relink or remove while its folder is being synchronized is left as it is, and one you edit keeps the edit
+  instead of taking what its sidecar says.
 
 ### An imported look's curve fades with its layer all the way to the ends
 - A Luminar look (`.lmp`) with a tone curve on a layer below 100 % opacity, whose ends were moved in from the corners,
@@ -136,6 +233,15 @@
   a time. A click still picks one colour, ⇧ adds to the samples (a ⇧-drag leaves out colours already picked), and Esc
   gives up a rectangle while you drag. Picking from the photo now goes up to 64 samples (before, five). Agents: `mask.sampleColor` takes
   `x2` and `y2`, the opposite corner of the rectangle (issue #6532).
+
+### Name suggestions follow Rotate Left and Rotate Right
+- Face recognition now reads a photo the way you turned it, as Detect Faces already did. A photo that the camera
+  stored on its side and you put upright had its faces compared sideways, so it could get few or wrong name
+  suggestions, and the background scan could miss its faces.
+- While recognition is on, turning a photo reads its faces again, in the background, for the recognition model in
+  use. A photo that was already searched is not searched again: **Detect Faces** finds faces missed on the sideways
+  picture. Photos turned before this update, or in a session that has not run recognition (such as a single
+  `lightcraft-cli` command) keep their old result until they are turned again.
 
 ### The Keyword List follows a keyword renamed in the sidebar
 - Renaming a keyword from the left panel's Keywords section (right-click → **Rename Keyword…**) left the Keyword
@@ -433,6 +539,14 @@
 - **Older versions cannot open a library upgraded to format 27**, even if you never convert a photo. On desktop,
   LightCraft backs up the old catalog files in the library folder before upgrading. If it has to defer the upgrade,
   compatible changes can still be saved. Saving a DNG’s origin requires a successful upgrade first.
+  See [how to go back to an older version](catalog-persistence.md#going-back-to-an-older-version).
+
+### Photos keep an ISO country code (catalog format 32)
+- The Info panel has an ISO Country Code field under Country (two letters, for example FR). It is kept in the library
+  only for now, not in XMP sidecars or exported files. Agents: `photo.setMeta {"countryCode": "FR"}`.
+- **Older versions cannot open a library upgraded to format 32**, even if no photo has a code: they would drop the
+  codes without saying so. LightCraft keeps the old catalog files as for format 27. If it has to defer the upgrade,
+  setting a country code, or importing with a metadata preset that holds one, is refused until the upgrade succeeds.
   See [how to go back to an older version](catalog-persistence.md#going-back-to-an-older-version).
 
 ### A key for Constrain Crop
@@ -1682,6 +1796,16 @@
   full-width brackets. The tooltip you see on hover is unchanged.
 
 ## 2026-10-27
+
+### Transparent images stay transparent in PNG, TIFF and WebP exports
+- Exporting a PNG logo or cut-out with transparency as PNG, TIFF or WebP keeps its transparency, instead of
+  flattening it onto white (issue #2976). Edits apply to the colour only; crop, rotation, lens and Transform
+  corrections and resizing move the transparency with the picture, and hard and soft edges keep their colour. All
+  three store it as straight (unassociated) alpha. JPEG, and the other formats without transparency in this export,
+  still composite onto white, and the grid and loupe still show transparent areas on white. Transparent exports
+  render on the CPU for now; other photos still use the GPU. If an export that can keep alpha uses
+  a Smart Preview for an original format that can carry transparency, the completion message asks
+  you to reconnect the original and export again to preserve transparency.
 
 ### One feedback row in the macOS Help menu
 - On macOS the Help menu showed macOS's own "Send LightCraft Feedback" row above LightCraft's Send Feedback…. Only

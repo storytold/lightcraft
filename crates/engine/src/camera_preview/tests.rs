@@ -5281,6 +5281,29 @@ fn a_fit_from_one_hue_keeps_grey_neutral_and_a_diverse_fit_is_unchanged() {
     }
 }
 
+/// #6584: a NIKON D800E photo of skin under flash fitted a matrix that tinted grey, and with grey anchored its blue row
+/// was still green's weight against blue's: right on skin, but green leaves turned neon and blown skin pink. Pairs of
+/// skin hues made by that matrix give no fit; an infrared photo keeps its channel weights.
+#[test]
+fn a_fit_from_one_hue_with_strongly_cancelling_channels_is_refused() {
+    use super::pairs::{MAX_NEUTRAL_TINT, fit_matrix, neutral_tint, plausible_matrix};
+    let d800e = Mat3([[1.4609, 0.6691, -0.8806], [-0.2140, 1.0263, 0.0797], [0.4049, -3.2648, 3.9896]]);
+    assert!(neutral_tint(&d800e) > MAX_NEUTRAL_TINT && plausible_matrix(&d800e));
+    let mut skin = Vec::new();
+    for level in [0.15, 0.4, 0.8] {
+        for r in 0..5 {
+            for g in 0..5 {
+                for b in 0..5 {
+                    let x = [1.0 + 0.15 * f64::from(r), 0.75 + 0.0625 * f64::from(g), 0.62 + 0.0575 * f64::from(b)].map(|v| level * v);
+                    skin.push((x, d800e.apply(x)));
+                }
+            }
+        }
+    }
+    assert_eq!(fit_matrix(&skin, FitPolicy::StandardPhoto), None);
+    assert!(fit_matrix(&skin, FitPolicy::InfraredPhoto).is_some());
+}
+
 #[test]
 fn infrared_fits_allow_cross_channel_colour_and_tinted_grey() {
     use super::pairs::{MAX_NEUTRAL_TINT, fit_matrix, improves_chromaticity, neutral_tint, plausible_matrix};

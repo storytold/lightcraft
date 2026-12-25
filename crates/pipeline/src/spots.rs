@@ -15,9 +15,9 @@
 
 use lightcraft_develop::{DevelopSettings, Process, Spot, SpotMode};
 use lightcraft_geom::{Point, Rect, Vec2};
-use lightcraft_raster::Rgb32f;
+use lightcraft_raster::{Plane, Rgb32f};
 
-use crate::geometry::Frame;
+use crate::geometry::{Frame, bilinear};
 
 mod pinned;
 
@@ -868,6 +868,20 @@ pub fn read_patches(img: &Rgb32f, origin: (usize, usize), l: &SpotLayout, offset
     (src, tgt)
 }
 
+/// The stroke's weight at each pixel of `l`'s box. `dist`: each pixel's distance to the stroke where
+/// already known ([`pinned_distances`]), else empty.
+fn stroke_weights(l: &SpotLayout, dist: &[f32]) -> Vec<f32> {
+    let mut weights = vec![0.0f32; l.bw * l.bh];
+    for y in 0..l.bh {
+        for x in 0..l.bw {
+            let (px, py) = ((l.bx + x) as f32 + 0.5, (l.by + y) as f32 + 0.5);
+            let d = dist.get(y * l.bw + x).copied().unwrap_or_else(|| distance(&l.pts, px, py));
+            weights[y * l.bw + x] = (1.0 - smooth(l.inner, l.r, d)) * l.opacity;
+        }
+    }
+    weights
+}
+
 /// The distance from the pixel centre (`px`, `py`) to the nearest of the stroke's points.
 fn distance(pts: &[(f32, f32)], px: f32, py: f32) -> f32 {
     pts.iter().map(|p| ((px - p.0).powi(2) + (py - p.1).powi(2)).sqrt()).fold(f32::MAX, f32::min)
@@ -900,6 +914,21 @@ pub fn apply(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64, method: 
 /// spots keep the sign of what they copy, so a spot in a deep shadow averages like the shadow around
 /// it instead of carrying noise clamped to black.
 pub fn apply_signed(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64, method: HealMethod, black: Option<f32>) {
+    apply_with_alpha(img, None, spots, frame, ppl, method, black);
+}
+
+/// [`apply_signed`] on an image that keeps transparency: with `alpha` (the image's size) each spot
+/// also moves alpha from its source, as it was before any spot, with the same offset and stroke
+/// weights, and blends the colour weighted by it.
+pub(crate) fn apply_with_alpha(
+    img: &mut Rgb32f,
+    alpha: Option<&mut Plane>,
+    spots: &[Spot],
+    frame: &Frame,
+    ppl: f64,
+    method: HealMethod,
+    black: Option<f32>,
+) {
     let (w, h) = (img.width, img.height);
     let ls = effective(spots, frame, w, h, ppl);
     if ls.is_empty() {
@@ -924,9 +953,80 @@ pub fn apply_signed(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64, m
         .zip(&plan.copied)
         .map(|((l, &o), &c)| (c && whole.is_none()).then(|| read_patches(img, (0, 0), l, o, method)))
         .collect();
+    let mut alpha = alpha.filter(|a| (a.width, a.height) == (w, h) && a.data.len() == img.data.len());
+    let before = alpha.as_deref().cloned();
     for ((l, offset), copy) in ls.into_iter().zip(offsets).zip(copies) {
         let patches = copy.unwrap_or_else(|| read_patches(whole.as_ref().unwrap_or(img), (0, 0), &l, offset, method));
-        write_spot(img, (0, 0), l, patches, method, black);
+        match (alpha.as_deref_mut(), &before) {
+            (Some(alpha), Some(before)) => {
+                let mut current = Vec::with_capacity(l.bw * l.bh);
+                for y in l.by..l.by + l.bh {
+                    for x in l.bx..l.bx + l.bw {
+                        current.push(img.get(x, y));
+                    }
+                }
+                write_spot(img, (0, 0), l.clone(), patches, method, black);
+                move_alpha(img, (alpha, before), &current, (&l, offset), method, black);
+            }
+            _ => write_spot(img, (0, 0), l, patches, method, black),
+        }
+    }
+}
+
+/// The alpha part of one spot of [`apply_with_alpha`], after [`write_spot`]: `current` is the box's
+/// colour before it, `before` the whole alpha before any spot.
+fn move_alpha(
+    img: &mut Rgb32f,
+    (alpha, before): (&mut Plane, &Plane),
+    current: &[[f32; 3]],
+    (l, offset): (&SpotLayout, (f32, f32)),
+    method: HealMethod,
+    black: Option<f32>,
+) {
+    let weights = stroke_weights(l, &[]);
+    let source: Vec<f32> = if l.fill {
+        let mut boxed = Vec::with_capacity(l.bw * l.bh);
+        for y in l.by..l.by + l.bh {
+            for x in l.bx..l.bx + l.bw {
+                boxed.push([before.get(x, y); 3]);
+            }
+        }
+        // (an opaque box completes to opaque)
+        if boxed.iter().any(|a| a[0] < 1.0) {
+            let known = boxed.clone();
+            fill_box(&mut boxed, &known, &weights, l.bw, l.bh);
+        }
+        boxed.iter().map(|a| a[0].clamp(0.0, 1.0)).collect()
+    } else {
+        let (dx, dy) = read_offset(offset, method);
+        // (held to a pixel outside, as `Rgb32f::sample_bilinear` holds it)
+        let (max_x, max_y) = (before.width as f32 + 1.0, before.height as f32 + 1.0);
+        let mut source = Vec::with_capacity(l.bw * l.bh);
+        for y in l.by..l.by + l.bh {
+            for x in l.bx..l.bx + l.bw {
+                let (px, py) = ((x as f32 + 0.5 + dx).clamp(-1.0, max_x), (y as f32 + 0.5 + dy).clamp(-1.0, max_y));
+                source.push(bilinear(before, px, py));
+            }
+        }
+        source
+    };
+    let pixels = (l.by..l.by + l.bh).flat_map(|y| (l.bx..l.bx + l.bw).map(move |x| (x, y)));
+    for ((((x, y), &weight), &sa), &cur) in pixels.zip(&weights).zip(&source).zip(current) {
+        if weight <= 0.0 {
+            continue;
+        }
+        let a = alpha.get(x, y);
+        if a >= 1.0 && sa >= 1.0 {
+            continue;
+        }
+        let out = a * (1.0 - weight) + sa * weight;
+        alpha.set(x, y, out.clamp(0.0, 1.0));
+        if out > 1e-6 {
+            // `write_spot` wrote cur·(1 − w) + s·w: take s·w back out and blend premultiplied
+            let new = img.get(x, y);
+            let v: [f32; 3] = std::array::from_fn(|c| (cur[c] * a * (1.0 - weight) + (new[c] - cur[c] * (1.0 - weight)) * sa) / out);
+            img.set(x, y, if black.is_some() { v } else { v.map(|c| c.max(0.0)) });
+        }
     }
 }
 
@@ -982,18 +1082,11 @@ pub fn write_spot(
     // averaged heal without the plane being built)
     let dist = pinned_distances(&l, method);
     let pinned_heal = !dist.is_empty();
-    let SpotLayout { r, pts, bx: bx0, by: by0, bw, bh, inner, opacity, heal, fill, .. } = l;
+    // alpha of the stroke in the box
+    let alpha = stroke_weights(&l, &dist);
+    let SpotLayout { r, bx: bx0, by: by0, bw, bh, heal, fill, .. } = l;
     let (ox, oy) = origin;
     let (mut src, tgt) = patches;
-    // alpha of the stroke in the box
-    let mut alpha = vec![0.0f32; bw * bh];
-    for y in 0..bh {
-        for x in 0..bw {
-            let (px, py) = ((bx0 + x) as f32 + 0.5, (by0 + y) as f32 + 0.5);
-            let d = dist.get(y * bw + x).copied().unwrap_or_else(|| distance(&pts, px, py));
-            alpha[y * bw + x] = (1.0 - smooth(inner, r, d)) * opacity;
-        }
-    }
     if fill {
         fill_box(&mut src, &tgt, &alpha, bw, bh);
     }
@@ -1106,6 +1199,61 @@ mod tests {
             assert_eq!(img.get(x, y), original.get(x + w / 8, y), "inside copies the source at {w}px");
             assert_eq!(img.get(x + radius as usize, y), original.get(x + radius as usize, y), "radius stays unchanged at {w}px");
             assert!(img.data.iter().flatten().all(|v| v.is_finite()));
+        }
+    }
+
+    /// A hard-edged Clone of 6 px radius at (cx, 24) reading `dx` px to the side, on a 64 × 48 image
+    /// whose left half is transparent white and right half opaque red.
+    fn clone_across_transparency(cx: usize, dx: f64, method: HealMethod) -> (Rgb32f, Plane) {
+        let mut img = Rgb32f::from_fn(64, 48, |x, _| if x < 32 { [1.0; 3] } else { [0.5, 0.1, 0.1] });
+        let mut alpha = Plane::from_fn(64, 48, |x, _| if x < 32 { 0.0 } else { 1.0 });
+        let frame = Frame::new(64, 48, &DevelopSettings::default(), true);
+        let spot = Spot {
+            mode: SpotMode::Clone,
+            points: vec![Point::new((cx as f64 + 0.5) / 64.0, 24.5 / 48.0)],
+            size: 6.0 / 64.0,
+            feather: 0.0,
+            opacity: 100.0,
+            source_offset: Some(Point::new(dx / 64.0, 0.0)),
+        };
+        apply_with_alpha(&mut img, Some(&mut alpha), &[spot], &frame, frame.px_per_long(64), method, None);
+        (img, alpha)
+    }
+
+    #[test]
+    fn a_clone_moves_alpha_with_the_colour() {
+        for method in BOTH {
+            let (img, alpha) = clone_across_transparency(16, 32.0, method);
+            assert!((alpha.get(16, 24) - 1.0).abs() < 1e-5, "{method:?}: an opaque source fills the transparent area");
+            let c = img.get(16, 24);
+            assert!((c[0] - 0.5).abs() < 1e-4 && (c[1] - 0.1).abs() < 1e-4, "{method:?}: {c:?}");
+            assert_eq!((alpha.get(2, 2), alpha.get(60, 2)), (0.0, 1.0), "{method:?}: away from the stroke");
+            let (_, alpha) = clone_across_transparency(48, -32.0, method);
+            assert!(alpha.get(48, 24) < 1e-5, "{method:?}: a transparent source clears the opaque area");
+            assert_eq!((alpha.get(2, 2), alpha.get(60, 2)), (0.0, 1.0), "{method:?}: away from the stroke");
+        }
+    }
+
+    #[test]
+    fn an_opaque_alpha_leaves_the_colours_as_without_it() {
+        let frame = Frame::new(64, 48, &DevelopSettings::default(), true);
+        let ppl = frame.px_per_long(64);
+        let original = Rgb32f::from_fn(64, 48, |x, y| [0.2 + (x * 7 % 13) as f32 / 40.0, 0.3 + y as f32 / 128.0, 0.4]);
+        for (mode, method) in [SpotMode::Clone, SpotMode::Heal, SpotMode::Fill].into_iter().flat_map(|m| BOTH.map(|h| (m, h))) {
+            let spot = Spot {
+                mode,
+                points: vec![Point::new(0.5, 0.5)],
+                size: 6.0 / 64.0,
+                feather: 50.0,
+                opacity: 100.0,
+                source_offset: Some(Point::new(0.2, 0.1)),
+            };
+            let (mut plain, mut with) = (original.clone(), original.clone());
+            let mut alpha = Plane::filled(64, 48, 1.0);
+            apply(&mut plain, std::slice::from_ref(&spot), &frame, ppl, method);
+            apply_with_alpha(&mut with, Some(&mut alpha), &[spot], &frame, ppl, method, None);
+            assert_eq!(with.data, plain.data, "{mode:?} ({method:?})");
+            assert!(alpha.data.iter().all(|&a| a == 1.0), "{mode:?} ({method:?})");
         }
     }
 
