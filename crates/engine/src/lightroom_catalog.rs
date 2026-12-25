@@ -983,6 +983,8 @@ struct MappedSettings {
     preserve_crop: bool,
 }
 
+// the crate compiles this no-anchor wrapper only for its tests; the import path passes an anchor
+#[cfg(test)]
 fn mapped_settings(
     text: &str,
     target: crate::crs::Target,
@@ -994,7 +996,7 @@ fn mapped_settings(
     mapped_settings_with_as_shot(text, target, aspect, orientation, stored_aspect, user, None)
 }
 
-/// [`mapped_settings`] with the photo's own as-shot white as the white-balance anchor when the
+/// The catalog mapping with the photo's own as-shot white as the white-balance anchor when the
 /// packet carries no `AsShotTemperature` of its own (#4432).
 fn mapped_settings_with_as_shot(
     text: &str,
@@ -1236,7 +1238,8 @@ fn in_photo_frame(catalog: Orientation, user: Orientation) -> Orientation {
     (0..turns).fold(o, |o, _| o.rotated(true))
 }
 
-/// Rename a catalog Lua component's `Inverted` to XMP's `MaskInverted` (see [`mapped_settings`]);
+/// Rename a catalog Lua component's `Inverted` to XMP's `MaskInverted` (see
+/// [`mapped_settings_with_as_shot`]);
 /// a `crs:MaskInverted` already present wins, and this does not touch `Flipped`.
 fn alias_catalog_inverted(v: &mut lightcraft_meta::XmpValue) {
     use lightcraft_meta::XmpValue;
@@ -1254,7 +1257,8 @@ fn alias_catalog_inverted(v: &mut lightcraft_meta::XmpValue) {
     }
 }
 
-/// Rename legacy LR4 brush fields to modern `Mask/Paint` names (see [`mapped_settings`]).
+/// Rename legacy LR4 brush fields to modern `Mask/Paint` names (see
+/// [`mapped_settings_with_as_shot`]).
 /// Modern names already present win. `BrushFeather` is a feather fraction, while `CenterWeight`
 /// (which the mask reader turns into the feather) is the brush's hardness, so it is stored as
 /// `1 - feather`; a value that is not a number is dropped, leaving the default feather.
