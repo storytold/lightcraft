@@ -142,11 +142,45 @@ static GPU_STATE: Mutex<Vec<Status>> = Mutex::new(Vec::new());
 /// `what`'s [`GpuState`], on the CPU after all when the GPU as a whole is `broken` or its model gave the GPU up
 /// (`dropped`). `dropped` is read under the state's lock: [`offer_gpu`] stores there that it is checking before it
 /// attaches the GPU again, so the reason from before a check is never applied to that check's result.
-fn gpu_state(what: &str, broken: Option<&str>, dropped: impl FnOnce() -> Option<String>) -> Option<GpuState> {
+/// While the user has the GPU switched `off`, a model that is on it computes on the CPU too, and goes back later.
+fn gpu_state(what: &str, broken: Option<&str>, dropped: impl FnOnce() -> Option<String>, off: Option<&str>) -> Option<GpuState> {
     let all = GPU_STATE.lock().unwrap_or_else(PoisonError::into_inner);
     let st = all.iter().find(|s| s.what == what)?.state.clone();
     let why = broken.map(str::to_owned).or_else(dropped);
-    Some(st.with_device_failure(why.as_deref()))
+    let mut st = st.with_device_failure(why.as_deref());
+    if let Some(off) = off
+        && st.device.take().is_some()
+    {
+        st.why = Some(off.to_owned());
+    }
+    Some(st)
+}
+
+/// Whether the last check of `what` left it on the CPU.
+#[cfg(not(target_arch = "wasm32"))]
+fn left_on_cpu(what: &str) -> bool {
+    GPU_STATE.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|s| s.what == what && !s.state.checking && s.state.device.is_none())
+}
+
+/// Allow or forbid GPU rendering ([`lightcraft_gpu::set_enabled`]). Allowed again, the GPU is checked for the loaded
+/// face models that are not on it: their last check may have found it switched off.
+pub fn set_gpu_rendering(s: &Session, on: bool) {
+    #[cfg(not(target_arch = "wasm32"))]
+    let was_off = lightcraft_gpu::switched_off().is_some();
+    lightcraft_gpu::set_enabled(on);
+    #[cfg(target_arch = "wasm32")]
+    let _ = s;
+    #[cfg(not(target_arch = "wasm32"))]
+    if was_off && lightcraft_gpu::switched_off().is_none() {
+        // (not through `LOADED`: a detector being loaded holds that)
+        let detector = CURRENT.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if let Some(d) = detector.filter(|_| left_on_cpu("detection")) {
+            offer_gpu(s, "detection", d);
+        }
+        if let Some((_, e)) = s.faces.embedder.as_ref().filter(|_| left_on_cpu("recognition")) {
+            offer_gpu(s, "recognition", e.clone());
+        }
+    }
 }
 
 /// Start a new round for `what` with `state`. The result of a check from an earlier round no longer counts.
@@ -361,6 +395,10 @@ pub(crate) fn gpu_json(s: &Session) -> Value {
     let broken = lightcraft_gpu::faces::broken_reason();
     #[cfg(target_arch = "wasm32")]
     let broken: Option<String> = None;
+    #[cfg(not(target_arch = "wasm32"))]
+    let off = lightcraft_gpu::switched_off();
+    #[cfg(target_arch = "wasm32")]
+    let off: Option<String> = None;
     // A model can also give the GPU up on its own, with the device still fine for the other one (issue #6601).
     // (not read through `LOADED`: a detector being loaded holds that, and Settings draws this every frame)
     let detection = || {
@@ -369,12 +407,12 @@ pub(crate) fn gpu_json(s: &Session) -> Value {
     };
     // the state outlives the model: an unloaded recogniser runs nowhere
     #[cfg(not(target_arch = "wasm32"))]
-    let recognition = s.faces.embedder.as_ref().and_then(|(_, e)| gpu_state("recognition", broken.as_deref(), || e.net().dropped()));
+    let recognition = s.faces.embedder.as_ref().and_then(|(_, e)| gpu_state("recognition", broken.as_deref(), || e.net().dropped(), off.as_deref()));
     #[cfg(target_arch = "wasm32")]
-    let recognition = gpu_state("recognition", None, || None);
+    let recognition = gpu_state("recognition", None, || None, None);
     json!({
         "cpuOnly": cpu_only(s),
-        "detection": gpu_state("detection", broken.as_deref(), detection),
+        "detection": gpu_state("detection", broken.as_deref(), detection, off.as_deref()),
         "recognition": recognition,
     })
 }
@@ -564,7 +602,22 @@ mod tests {
         let model = Interrupted(Detector::new(&lightcraft_faces::synthetic::tiny_detector_model()).unwrap(), meanwhile);
         let round = new_round(what, GpuState { checking: true, ..GpuState::default() });
         check_gpu(what, round, &model, || Ok(Arc::new(FakeGpu)));
-        (model.net().accelerator().is_some(), gpu_state(what, None, || None).unwrap())
+        (model.net().accelerator().is_some(), gpu_state(what, None, || None, None).unwrap())
+    }
+
+    /// Issue #6945: GPU rendering switched off and on again.
+    #[test]
+    fn a_model_on_the_gpu_shows_the_cpu_while_the_gpu_is_switched_off() {
+        let (on_gpu, state) = check_while("switched off", |_| {});
+        assert!(on_gpu && state.device.is_some(), "{state:?}");
+        let off = gpu_state("switched off", None, || None, Some("disabled")).unwrap();
+        assert!(off.device.is_none() && off.why.as_deref() == Some("disabled"), "{off:?}");
+        assert!(!left_on_cpu("switched off"), "it goes back to the GPU without another check");
+        // the reason of a model that is on the CPU anyway stays, and that one is checked again
+        new_round("switched off", GpuState { why: Some("not faster".into()), ..GpuState::default() });
+        let cpu = gpu_state("switched off", None, || None, Some("disabled")).unwrap();
+        assert_eq!(cpu.why.as_deref(), Some("not faster"));
+        assert!(left_on_cpu("switched off"));
     }
 
     #[test]
@@ -598,12 +651,12 @@ mod tests {
             asked = true;
             Ok(Arc::new(FakeGpu))
         });
-        let state = gpu_state("queued", None, || None).unwrap();
+        let state = gpu_state("queued", None, || None, None).unwrap();
         assert!(!asked && !state.checking && state.device.is_none(), "{state:?}");
         assert_eq!(state.why.as_deref(), Some("the CPU is chosen in Settings"));
         // a model that never had a check gets no state from it
         cpu_chosen_unloaded("never loaded");
-        assert!(gpu_state("never loaded", None, || None).is_none());
+        assert!(gpu_state("never loaded", None, || None, None).is_none());
     }
 
     #[test]
@@ -611,7 +664,7 @@ mod tests {
         let detector = || Interrupted(Detector::new(&lightcraft_faces::synthetic::tiny_detector_model()).unwrap(), |_: &Net| {});
         let (model, newer) = (detector(), detector());
         let checking = || GpuState { checking: true, checked: net_key(model.net()), ..GpuState::default() };
-        let state = || gpu_state("not started", None, || None).unwrap();
+        let state = || gpu_state("not started", None, || None, None).unwrap();
         // a recheck cannot start: the running check still counts
         let round = new_round("not started", checking());
         check_not_started("not started", model.net(), "no thread".into());
