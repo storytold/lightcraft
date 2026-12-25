@@ -141,6 +141,30 @@ impl MediaCache {
         self.rendered = Arc::new(cache);
     }
 
+    /// [`Self::attach_disk_cache`] for a folder the person chose (issue #903): it is never made, so
+    /// while it is missing (its drive unplugged) thumbnails are kept in memory only, and nothing is
+    /// written in its place ([`lightcraft_preview::DiskCache::chosen`]).
+    pub fn attach_chosen_disk_cache(&mut self, dir: &std::path::Path, disk_bytes: u64) {
+        self.rendered.retire();
+        let disk = lightcraft_preview::DiskCache::chosen(dir, disk_bytes);
+        self.rendered = Arc::new(PreviewCache::with_disk_cache(rendered_budget(self.budget), disk));
+    }
+
+    /// Keep rendered thumbnails in memory only (the cache this replaces is retired, as in
+    /// [`Self::attach_disk_cache`]): for a chosen folder that can't be used at all.
+    pub fn detach_disk_cache(&mut self) {
+        self.rendered.retire();
+        self.rendered = Arc::new(PreviewCache::memory(rendered_budget(self.budget)));
+    }
+
+    /// [`Self::set_disk_cache_bytes`] for a folder the person chose ([`Self::attach_chosen_disk_cache`]).
+    pub fn set_chosen_disk_cache_bytes(&mut self, dir: &std::path::Path, disk_bytes: u64) {
+        match self.rendered.disk().filter(|d| d.dir() == dir) {
+            Some(d) => d.set_budget(disk_bytes),
+            None => self.attach_chosen_disk_cache(dir, disk_bytes),
+        }
+    }
+
     /// Change the disk budget of the cache in `dir`: in place when that cache is attached (its
     /// thumbnails are keyed by content, so they and the textures shown from them stay valid,
     /// and the same cache object keeps its generation), else attach it (with `gate`).
