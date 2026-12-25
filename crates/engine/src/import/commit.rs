@@ -722,13 +722,30 @@ fn promotion_hash<'a>(s: &'a Session, id: PhotoId, fresh: Option<&'a ProbeInfo>)
     }
 }
 
-fn promote_photo(s: &Session, id: PhotoId, fresh: Option<&ProbeInfo>, ops: &mut Vec<Op>) {
-    if !s.catalog.photo(id).is_some_and(|p| p.local && !p.deleted) {
-        return;
-    }
+fn promote_photo(s: &Session, id: PhotoId, fresh: Option<&ProbeInfo>, aliases: Option<&HashMap<String, String>>, ops: &mut Vec<Op>) {
+    let Some(photo) = s.catalog.photo(id).filter(|p| p.local && !p.deleted) else { return };
+    let before = ops.len();
     if let Some(info) = fresh {
         let targets = s.catalog.photos().filter(|p| p.id == id || p.copy_of == Some(id)).map(|p| p.id);
         crate::cmd::convert::reload_ops(&s.catalog, id, info, ops, &mut Vec::new(), targets, |target| target == id);
+    }
+    // A replacement may just have filled missing metadata. Extend that
+    // update on the original photo without changing any virtual copies.
+    if let Some(aliases) = aliases
+        && let Source::File { path } = &photo.source
+        && let Some(name) = folder_keyword(s, Path::new(path), aliases)
+    {
+        let reloaded = ops[before..].iter_mut().rev().find_map(|op| match op {
+            Op::SetMeta { id: target, meta } if *target == id => Some(meta),
+            _ => None,
+        });
+        if let Some(meta) = reloaded {
+            add_keyword(&mut meta.keywords, name);
+        } else if !has_keyword(&photo.meta.keywords, &name) {
+            let mut meta = photo.meta.clone();
+            meta.keywords.push(name);
+            ops.push(Op::SetMeta { id, meta: Box::new(meta) });
+        }
     }
     ops.push(Op::SetLocal { id, local: false });
 }
@@ -860,11 +877,8 @@ pub(super) fn presets_give_country_code(s: &Session, opts: &ImportOptions) -> bo
 /// The keyword list looks up export settings by lowercased path, without
 /// composing accents. Index only spellings that differ from their NFC form,
 /// once per batch. If equivalent entries disagree, keep the exclusion.
-fn folder_keyword_aliases(s: &Session, opts: &ImportOptions) -> HashMap<String, String> {
+fn folder_keyword_aliases(s: &Session) -> HashMap<String, String> {
     let mut aliases = HashMap::new();
-    if !opts.keywords_from_folders {
-        return aliases;
-    }
     for listed in s.catalog.listed_keywords() {
         if listed.path.contains(keywords::SEP) {
             continue;
@@ -879,24 +893,32 @@ fn folder_keyword_aliases(s: &Session, opts: &ImportOptions) -> HashMap<String, 
     aliases
 }
 
-fn apply_import_metadata(s: &Session, opts: &ImportOptions, source: &Path, aliases: &HashMap<String, String>, p: &mut Photo) {
+fn folder_keyword(s: &Session, source: &Path, aliases: &HashMap<String, String>) -> Option<String> {
+    let folder = source_folder_keyword(source)?;
+    let listed = aliases.get(&folder.to_lowercase()).map(String::as_str).or_else(|| s.catalog.listed_path(&folder));
+    Some(listed.map(str::to_owned).unwrap_or(folder))
+}
+
+fn has_keyword(names: &[String], name: &str) -> bool {
+    let key = composed_keyword(name);
+    names.iter().any(|existing| keywords::same(&composed_keyword(existing), &key))
+}
+
+fn add_keyword(names: &mut Vec<String>, name: String) {
+    if !name.is_empty() && !has_keyword(names, &name) {
+        names.push(name);
+    }
+}
+
+fn apply_import_metadata(s: &Session, opts: &ImportOptions, source: &Path, aliases: Option<&HashMap<String, String>>, p: &mut Photo) {
     if let Some(mp) = opts.metadata_preset.as_ref().and_then(|n| s.metadata_presets.iter().find(|m| m.name.eq_ignore_ascii_case(n))) {
         crate::cmd::metadata::apply_to(&mut p.meta, &mp.fields);
     }
-    let mut add_keyword = |name: String| {
-        let key = composed_keyword(&name);
-        if !name.is_empty() && !p.meta.keywords.iter().any(|existing| keywords::same(&composed_keyword(existing), &key)) {
-            p.meta.keywords.push(name);
-        }
-    };
     for keyword in &opts.keywords {
-        add_keyword(keywords::clean(keyword));
+        add_keyword(&mut p.meta.keywords, keywords::clean(keyword));
     }
-    if opts.keywords_from_folders
-        && let Some(folder) = source_folder_keyword(source)
-    {
-        let listed = aliases.get(&folder.to_lowercase()).map(String::as_str).or_else(|| s.catalog.listed_path(&folder));
-        add_keyword(listed.map(str::to_owned).unwrap_or(folder));
+    if let Some(name) = aliases.and_then(|a| folder_keyword(s, source, a)) {
+        add_keyword(&mut p.meta.keywords, name);
     }
 }
 
@@ -1016,7 +1038,7 @@ pub fn commit_batch(
     check_promotions(s, &mut prepared);
     let now = now.to_string();
     let mut report = ImportReport { scanned: prepared.scanned, skipped: prepared.skipped, ..Default::default() };
-    let folder_aliases = folder_keyword_aliases(s, opts);
+    let folder_aliases = opts.keywords_from_folders.then(|| folder_keyword_aliases(s));
     let mut default_denoiser = None;
     let mut ops = Vec::new();
     let mut unverified_dng_paths = Vec::new();
@@ -1046,7 +1068,7 @@ pub fn commit_batch(
         let Some(it) = batch.reconcile(s, opts, item, &mut ops, &mut report) else { continue };
         match it {
             PreparedItem::Promote(id, fresh) => {
-                promote_photo(s, id, fresh.as_deref(), &mut ops);
+                promote_photo(s, id, fresh.as_deref(), folder_aliases.as_ref(), &mut ops);
                 note_no_backup_in_place(s, opts, id, &mut report);
                 // "Import as new": a trashed photo with the same content is replaced, as for a new file
                 let content = promotion_hash(s, id, fresh.as_deref());
@@ -1146,7 +1168,7 @@ pub fn commit_batch(
                         warning
                     }));
                 }
-                apply_import_metadata(s, opts, Path::new(&path), &folder_aliases, &mut p);
+                apply_import_metadata(s, opts, Path::new(&path), folder_aliases.as_ref(), &mut p);
                 // Where the white balance came from: an Auto a preset brought carries the numbers of the photo the preset
                 // was saved from, and is this photo's Auto only once worked out on its pixels (below). A sidecar's
                 // (read after the default preset) and the recipe's are the photo's own.
