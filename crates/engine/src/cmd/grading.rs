@@ -40,10 +40,25 @@ fn copy_wheel(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"hue": wheel.hue, "sat": wheel.sat, "lum": wheel.lum}))
 }
 
+fn can_edit_wheel(s: &Session) -> std::result::Result<(), String> {
+    has_active(s)?;
+    if s.interaction.as_ref().is_some_and(|i| Some(i.photo) == s.active()) {
+        return Err("finish the current develop interaction first".into());
+    }
+    Ok(())
+}
+
+const NOTHING_COPIED: &str = "nothing copied (grading.copyWheel)";
+
+fn can_paste_wheel(s: &Session) -> std::result::Result<(), String> {
+    can_edit_wheel(s)?;
+    s.grading_clipboard.map(|_| ()).ok_or_else(|| NOTHING_COPIED.into())
+}
+
 fn paste_wheel(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "grading.pasteWheel";
     let (name, title) = wheel_param(p, C)?;
-    let copied = s.grading_clipboard.ok_or_else(|| bad(C, "nothing copied (grading.copyWheel)"))?;
+    let copied = s.grading_clipboard.ok_or_else(|| bad(C, NOTHING_COPIED))?;
     edit_if_changed(s, C, &format!("Paste {title} Wheel"), false, false, |d| {
         *wheel_mut(&mut d.grading, name).ok_or_else(|| unknown(C, name))?.0 = copied;
         Ok(())
@@ -52,6 +67,9 @@ fn paste_wheel(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn reset_wheel(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "grading.resetWheel";
+    if !p.is_object() {
+        return Err(bad(C, "params must be an object"));
+    }
     let all = match p.get("wheel") {
         None | Some(Value::Null) => true,
         Some(v) => v.as_str() == Some("all"),
@@ -73,7 +91,7 @@ fn reset_wheel(s: &mut Session, p: &Value) -> Result<Value> {
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
-            query "grading.copyWheel",
+            "grading.copyWheel",
             "Copy Color Wheel",
             [],
             None,
@@ -87,7 +105,7 @@ pub fn specs() -> Vec<CommandSpec> {
             [],
             None,
             "{wheel: shadows|midtones|highlights|global} — the copied wheel's hue, saturation and luminance (grading.copyWheel) onto that wheel",
-            has_active,
+            can_paste_wheel,
             paste_wheel
         ),
         cmd!(
@@ -96,7 +114,7 @@ pub fn specs() -> Vec<CommandSpec> {
             [],
             None,
             "{wheel?: shadows|midtones|highlights|global|all (default all)} — hue, saturation and luminance back to 0; Blending and Balance stay",
-            has_active,
+            can_edit_wheel,
             reset_wheel
         ),
     ]

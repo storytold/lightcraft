@@ -488,28 +488,21 @@ fn grading_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings
 fn wheel_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, key: &str) {
     use craft::ui::menu::MenuItem;
 
-    let copied = app.session.grading_clipboard.is_some();
-    let item = |ui: &mut egui::Ui, id: &str, label: &str, enabled: bool| {
-        let shown = MenuItem::new(label.to_string()).id_salt(("grading-wheel-menu", key, id)).enabled(enabled && ui.is_enabled()).show(ui);
-        // a measuring run renders these rows too: it neither publishes automation targets nor dispatches
-        let real = !eye_measuring(ui);
-        if real {
-            crate::widgets::register_response(id, shown.response.rect, &shown.response);
+    let mut item = |id: &str, label: &str, command: &str, wheel: &str| {
+        let enabled = ui.is_enabled() && lightcraft_engine::find_command(command).is_some_and(|spec| (spec.enabled)(&app.session).is_ok());
+        let shown = MenuItem::new(label.to_string()).id_salt(("grading-wheel-menu", key, id)).enabled(enabled).show(ui);
+        if eye_measuring(ui) {
+            return;
         }
-        real && enabled && shown.ran
+        crate::widgets::register_response(id, shown.response.rect, &shown.response);
+        if enabled && shown.ran {
+            let _ = app.run(command, json!({"wheel": wheel}));
+        }
     };
-    if item(ui, "wheelMenu:copy", crate::i18n::tr("Copy"), true) {
-        let _ = app.run("grading.copyWheel", json!({"wheel": key}));
-    }
-    if item(ui, "wheelMenu:paste", crate::i18n::tr("Paste"), copied) {
-        let _ = app.run("grading.pasteWheel", json!({"wheel": key}));
-    }
-    if item(ui, "wheelMenu:reset", crate::i18n::tr("Reset This Wheel"), true) {
-        let _ = app.run("grading.resetWheel", json!({"wheel": key}));
-    }
-    if item(ui, "wheelMenu:resetAll", crate::i18n::tr("Reset All Wheels"), true) {
-        let _ = app.run("grading.resetWheel", json!({"wheel": "all"}));
-    }
+    item("wheelMenu:copy", crate::i18n::tr("Copy"), "grading.copyWheel", key);
+    item("wheelMenu:paste", crate::i18n::tr("Paste"), "grading.pasteWheel", key);
+    item("wheelMenu:reset", crate::i18n::tr("Reset This Wheel"), "grading.resetWheel", key);
+    item("wheelMenu:resetAll", crate::i18n::tr("Reset All Wheels"), "grading.resetWheel", "all");
 }
 
 /// A wheel's modifier state. Shift keeps the hue, Cmd/Ctrl the saturation (Shift wins when both

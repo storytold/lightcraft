@@ -720,7 +720,7 @@ pub struct Session {
     pub meta_clipboard: Option<Value>,
     /// The copied Color Grading wheel (`grading.copyWheel`), apart from [`Session::clipboard`], so copying a wheel
     /// doesn't replace copied develop settings.
-    pub grading_clipboard: Option<lightcraft_develop::Wheel>,
+    grading_clipboard: Option<lightcraft_develop::Wheel>,
     /// The photo that was active before the current one (Paste Settings from Previous).
     pub previous_active: Option<PhotoId>,
     /// Groups last used for Copy (Lightroom remembers them).
