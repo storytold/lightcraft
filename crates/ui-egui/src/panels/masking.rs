@@ -2302,6 +2302,8 @@ pub struct ColorRangeTarget {
     photo: PhotoId,
     mask: u32,
     component: usize,
+    /// Its mask was the selected one after the last command: only then does losing the component put the eyedropper down.
+    selected: bool,
     /// The photo's edits, in which it is that component: an edit is told by its difference from them.
     develop: std::sync::Arc<lightcraft_develop::DevelopSettings>,
 }
@@ -2316,7 +2318,7 @@ fn aim_color_range(app: &mut LightcraftApp, component: usize) {
     let library = app.session.library_generation();
     app.ui.color_range_target = app.session.active().zip(app.session.active_mask).and_then(|(photo, mask)| {
         let develop = app.session.develop_of(photo)?;
-        Some(ColorRangeTarget { library, photo, mask, component, develop })
+        Some(ColorRangeTarget { library, photo, mask, component, selected: true, develop })
     });
 }
 
@@ -2332,16 +2334,18 @@ pub(crate) fn color_range_component(app: &LightcraftApp) -> Option<usize> {
     armed.filter(is_range).or_else(|| (0..components.len()).find(is_range))
 }
 
-/// After command `id` ran with `params` (`applied`: it did its work, saved or not): the armed Color Range eyedropper
-/// stays on its component when others come or go, whatever changed them (also an undo), is put down when its own is gone
-/// or no longer a Color Range, and moves to a Color Range just added.
+/// After command `id` ran with `params` (`applied`: it did its work, saved or not): the Color Range eyedropper's target
+/// stays on its component when others come or go, whatever changed them (also an undo), and is dropped when that is gone
+/// or no longer a Color Range, also while another panel has put the tool away. The armed eyedropper is then put down if
+/// the lost component's mask was the selected one, and it moves to a Color Range just added.
 pub(crate) fn color_range_target_after(app: &mut LightcraftApp, id: &str, params: &serde_json::Value, applied: bool) {
-    if app.ui.tool != "colorRange" {
+    let armed = app.ui.tool == "colorRange";
+    if !armed && app.ui.color_range_target.is_none() {
         return;
     }
     let selected = params.get("id").and_then(serde_json::Value::as_u64).is_none_or(|m| app.session.active_mask.map(u64::from) == Some(m));
     let range = params.get("kind").and_then(serde_json::Value::as_str) == Some("colorRange");
-    if applied && id == "mask.addComponent" && range && selected {
+    if armed && applied && id == "mask.addComponent" && range && selected {
         let added = app.session.active().zip(app.session.active_mask).and_then(|(photo, mask)| {
             let develop = app.session.develop_of(photo)?;
             components_of(&develop, mask).len().checked_sub(1)
@@ -2357,6 +2361,8 @@ pub(crate) fn color_range_target_after(app: &mut LightcraftApp, id: &str, params
     let edited = if id == "mask.component" { params.get("component").and_then(serde_json::Value::as_u64) } else { None };
     let edited = edited.and_then(|k| usize::try_from(k).ok());
     let (old, new) = (components_of(&target.develop, target.mask), components_of(&now, target.mask));
+    // (an added component goes after the others, also when it is the same as the target)
+    let edited = if id == "mask.addComponent" && new.len() > old.len() { Some(old.len()) } else { edited };
     let is_range = |k: &usize| new.get(*k).is_some_and(|c| matches!(c.shape, MaskShape::ColorRange { .. }));
     // pasted or restored edits can bring another mask with this id: only a range that is the same, with none more like it
     // than there were (and no other at all when components came or went), is the one the eyedropper was armed for
@@ -2366,12 +2372,16 @@ pub(crate) fn color_range_target_after(app: &mut LightcraftApp, id: &str, params
     let one_edited = old.len() != new.len() || old.iter().zip(new).filter(|(a, b)| a != b).count() <= 1;
     let in_place = one_edited && edits_masks_in_place(app, id);
     let still_it = |k: &usize| is_range(k) && (in_place || (told_apart && old.get(target.component) == new.get(*k)));
+    let here = app.session.active() == Some(target.photo) && app.session.active_mask == Some(target.mask);
     match moved_to(old, new, target.component, edited).filter(still_it) {
         Some(component) => {
-            (target.component, target.develop) = (component, now);
+            (target.component, target.selected, target.develop) = (component, here, now);
             app.ui.color_range_target = Some(target);
         }
-        None => app.ui.tool.clear(),
+        // (a command that takes the selected mask away selects another: what was selected before it counts too; a
+        // target of a mask that was not selected takes nothing from the eyedropper in use on another)
+        None if armed && (target.selected || here) => app.ui.tool.clear(),
+        None => {}
     }
 }
 

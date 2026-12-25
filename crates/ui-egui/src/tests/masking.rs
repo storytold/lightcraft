@@ -3547,6 +3547,43 @@ fn second_color_range_armed(sampled: bool) -> Headless {
     h
 }
 
+/// Another panel puts the eyedropper away and brings it back: its target is followed all the while.
+#[test]
+fn the_color_range_eyedropper_brought_back_by_a_panel_toggle_is_on_its_component() {
+    let target = |h: &Headless| crate::panels::masking::color_range_component(&h.app);
+    let mut h = second_color_range_armed(true);
+    exec(&mut h, "mask.component", json!({"component": 0, "action": "delete"}));
+    exec(&mut h, "panel.crop", json!({}));
+    assert!(h.app.ui.tool.is_empty(), "Crop puts the eyedropper away");
+    exec(&mut h, "edit.undo", json!({}));
+    let r = h.request("ui.set", json!({"brushSize": 0.1}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    exec(&mut h, "panel.crop", json!({}));
+    h.settle(SETTLE);
+    assert_eq!(h.app.ui.tool, "colorRange");
+    let before = samples_by_component(&h);
+    brush_at(&mut h, 0.7, 0.2);
+    let after = samples_by_component(&h);
+    assert_eq!(after[0], before[0]);
+    assert_ne!(after[1], before[1], "the click samples into the range whose button was pressed");
+    // a range added meanwhile goes after it, also one that is the same
+    let mut h = second_color_range_armed(false);
+    exec(&mut h, "panel.crop", json!({}));
+    exec(&mut h, "mask.addComponent", json!({"kind": "colorRange", "op": "add"}));
+    exec(&mut h, "panel.crop", json!({}));
+    assert_eq!((target(&h), h.app.ui.tool.as_str()), (Some(1), "colorRange"));
+}
+
+/// The eyedropper is in use on the selected mask: what becomes of the mask it was armed on earlier leaves it alone.
+#[test]
+fn losing_the_target_on_another_mask_keeps_the_color_range_eyedropper() {
+    let mut h = second_color_range_armed(true);
+    let first = h.app.session.active_mask.unwrap();
+    exec(&mut h, "mask.add", json!({"kind": "colorRange"}));
+    exec(&mut h, "mask.delete", json!({"id": first}));
+    assert_eq!(h.app.ui.tool, "colorRange");
+}
+
 /// It stays on its component when another one leaves or comes back with no command that names it, and is put down when
 /// it could be either of two.
 #[test]
