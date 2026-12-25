@@ -263,7 +263,12 @@ impl DecodedSource {
         {
             return img.clone();
         }
-        let mut mixed = (*self.image).clone();
+        // Reuse the old mix's pixel buffer unless a render still holds that mix, then blend from the plain pixels.
+        // `try_unwrap` and a new `Arc`, not `make_mut`: the stage caches tell sources apart by their `Weak` address,
+        // which pins the old one.
+        let mut data = memo.take().and_then(|(_, old)| Arc::try_unwrap(old).ok()).map(|old| old.data).unwrap_or_default();
+        data.clone_from(&self.image.data);
+        let mut mixed = Rgb32f { width: self.image.width, height: self.image.height, data };
         if !lightcraft_denoise::product::blend(&mut mixed, &twin.image, thousandths as f32 / 1000.0) {
             return self.image.clone();
         }
