@@ -149,6 +149,50 @@ fn command_tools_are_announced_once_the_app_is_reachable() {
     assert!(out[reply(4)]["result"]["tools"].as_array().unwrap().len() > out[reply(2)]["result"]["tools"].as_array().unwrap().len());
 }
 
+#[test]
+fn event_templates_cannot_start_a_move_on_an_older_desktop() {
+    let mut b = Recorder(vec![]);
+    let base = json!({"paths":["card/one.png"],"mode":"move","event":"Workshop"});
+    for field in ["rename", "organize"] {
+        let mut args = base.clone();
+        args[field] = json!("{EVENT}-{name}");
+        assert!(call_tool(&mut b, "cmd_library_import", &args).is_error);
+    }
+    assert!(!b.0.iter().any(|(m, _)| m == "engine.execute"), "a move that cannot expand the event must not start");
+    assert!(!call_tool(&mut b, "cmd_library_import", &base).is_error, "an unused event has no effect");
+    assert!(b.0.iter().any(|(m, _)| m == "engine.execute"));
+}
+
+#[test]
+fn event_support_is_checked_per_folder_but_not_across_parts_of_a_file_name() {
+    let mut b = Recorder(vec![]);
+    let template = "{unfinished/{event}";
+    let mut args = json!({"paths":["card/one.png"],"mode":"move","event":"Workshop","organize":template});
+    assert!(call_tool(&mut b, "cmd_library_import", &args).is_error);
+    assert!(!b.0.iter().any(|(m, _)| m == "engine.execute"));
+    args["organize"] = json!("flat");
+    args["rename"] = json!(template);
+    assert!(!call_tool(&mut b, "cmd_library_import", &args).is_error);
+    assert!(b.0.iter().any(|(m, p)| m == "engine.execute" && p["params"] == args));
+}
+
+#[test]
+fn a_literal_event_can_still_be_used_with_an_older_desktop() {
+    let mut b = Recorder(vec![]);
+    let mut args = json!({
+        "paths":["card/one.png"], "mode":"move", "organize":"{event}",
+        "rename":"{event}-{name}", "event":"{event}"
+    });
+    assert!(!call_tool(&mut b, "cmd_library_import", &args).is_error);
+    assert!(b.0.iter().any(|(m, p)| m == "engine.execute" && p["params"] == args));
+
+    // The old engine would keep the uppercase spelling, changing the intended file name.
+    b.0.clear();
+    args["rename"] = json!("{EVENT}-{name}");
+    assert!(call_tool(&mut b, "cmd_library_import", &args).is_error);
+    assert!(!b.0.iter().any(|(m, _)| m == "engine.execute"));
+}
+
 /// The `import` helper passes the copy options through: a folder template files the copy.
 #[test]
 fn import_tool_copies_with_a_folder_template() {
@@ -164,11 +208,11 @@ fn import_tool_copies_with_a_folder_template() {
     b.session.clock = Box::new(|| "2026-01-14T05:58:48".to_string());
     let backup = base.join("backup");
     let args = json!({"paths": [src.to_string_lossy()], "mode": "copy", "destination": dest.to_string_lossy(), "organize": "{date:%Y}/{date:%Y%m%d}",
-                      "backup": backup.to_string_lossy()});
+                      "backup": backup.to_string_lossy(), "rename":"{event}-{name}", "event":"Workshop"});
     let r = call_tool(&mut b, "import", &args);
     assert!(!r.is_error, "{r:?}");
-    assert!(dest.join("2026").join("20260114").join("a.png").is_file());
-    assert!(backup.join("2026").join("20260114").join("a.png").is_file(), "the backup mirrors the destination");
+    assert!(dest.join("2026").join("20260114").join("Workshop-a.png").is_file());
+    assert!(backup.join("2026").join("20260114").join("Workshop-a.png").is_file(), "the backup mirrors the destination");
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -286,12 +330,14 @@ fn export_presets_apply_their_conflict_policy_to_paths_and_folders() {
             let reply = call_tool(&mut b, "export", &params);
             assert!(!reply.is_error, "{reply:?}");
             let result = reply.structured.unwrap();
+            // (compared as a path: on Windows it can mix `/` and `\`)
+            let reported = |key: &str| result["files"][0][key].as_str().map(std::path::Path::new);
             if policy == "skip" {
-                assert_eq!(result["files"][0]["skipped"], target.to_string_lossy().as_ref());
+                assert_eq!(reported("skipped"), Some(target.as_path()));
                 assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
             } else {
                 let expected = if policy == "unique" { folder.join("chosen-2.png") } else { target.clone() };
-                assert_eq!(result["files"][0]["path"], expected.to_string_lossy().as_ref());
+                assert_eq!(reported("path"), Some(expected.as_path()));
                 assert!(std::fs::read(expected).unwrap().starts_with(b"\x89PNG"));
             }
             if policy != "overwrite" {
@@ -833,6 +879,9 @@ struct Recorder(Vec<(String, Value)>);
 impl Backend for Recorder {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
         self.0.push((method.to_string(), params));
+        if method == "engine.commands" {
+            return Ok(json!([{"id":"library.import","params":"{paths, mode?, keywords?, organize?, rename?}"}]));
+        }
         Ok(Value::Null)
     }
     fn has_ui(&self) -> bool {

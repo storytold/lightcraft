@@ -2366,6 +2366,36 @@ fn photos_of_one_batch_with_the_same_name_never_replace_or_skip_each_other() {
     }
 }
 
+/// A photo whose sidecar fails after its image was written keeps its names: the batch goes on, and a later photo of
+/// the same name is numbered instead of replacing that image.
+#[test]
+fn a_photo_whose_sidecar_fails_is_not_replaced_by_a_later_one() {
+    let guard = crate::originals::OriginalGuard::default();
+    for conflict in [Conflict::Overwrite, Conflict::Skip, Conflict::Unique] {
+        let o = ExportOptions { conflict, ..Default::default() };
+        let to = Destination { dir: "out".into(), exact: None };
+        let mut written = Vec::new();
+        let mut sidecar_failed = false;
+        let mut write = |p: &str, _: &[u8]| {
+            if p.ends_with(".xmp") && !sidecar_failed {
+                sidecar_failed = true;
+                return Err("the disk said no".to_string());
+            }
+            written.push(p.to_string());
+            Ok(())
+        };
+        let mut placer = Placer::new(&o, &to, &mut write, Disk::with_exists(&|_| false), false);
+        for i in [1, 2] {
+            let e = image_with_sidecars(vec![("xmp", b"edits".to_vec())]);
+            placer.place(lightcraft_catalog::PhotoId(i), "image.jpg".into(), None, None, &guard, Ok(e)).unwrap();
+        }
+        let out = std::mem::take(&mut placer.out);
+        drop(placer);
+        assert!(out[0].get("error").is_some() && out[1].get("path").is_some(), "{conflict:?}: {out:?}");
+        assert_eq!(written, ["out/image.jpg", "out/image-2.jpg", "out/image-2.xmp"], "{conflict:?}");
+    }
+}
+
 /// With Overwrite, a name already on disk is still written over, and with Skip it is still
 /// skipped: the batch's own names don't change the policy for files that were there before.
 #[test]
