@@ -167,6 +167,7 @@ mod thumb;
 mod titlebar;
 mod toast_live;
 mod tool_overlay;
+mod trash_files;
 mod unsaved;
 mod vectorscope;
 mod view_cost;

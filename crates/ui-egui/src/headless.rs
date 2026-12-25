@@ -484,7 +484,7 @@ impl Headless {
                         self.size = native_size;
                     }
                 }
-                ViewportCommand::Close => self.quit = true,
+                ViewportCommand::Close if crate::panels::notices::may_close(&mut self.app) => self.quit = true,
                 ViewportCommand::Maximized(on) => {
                     self.window_maximized = on;
                     self.window_commands.push(c);
@@ -532,6 +532,8 @@ impl Headless {
             || self.app.scan.is_some()
             || self.app.sync.is_some()
             || self.app.sync_run.is_some()
+            || self.app.trash_run.is_some()
+            || crate::panels::trash_files::checking(&self.app)
             || self.app.import.is_some()
             || self.exporting()
             || self.app.session.denoise_busy()
