@@ -23,6 +23,26 @@ pub struct ImportRequest {
     pub album_name: Option<String>,
 }
 
+/// Validate layouts before a manual transfer or a change to the watched folder's settings.
+pub(super) fn organization(cmd: &str, p: &Value) -> Result<crate::import::Organize> {
+    let Some(value) = p.get("organize").filter(|v| !v.is_null()) else { return Ok(Default::default()) };
+    let organize = value
+        .as_str()
+        .and_then(crate::import::Organize::parse)
+        .ok_or_else(|| bad(cmd, "organize must be date, month, yearMonth, flat or a folder template like {date:%Y}/{date:%Y%m%d}"))?;
+    if let crate::import::Organize::Template(t) = &organize
+        && let Some(e) = crate::rename::folder_template_error(t)
+    {
+        return Err(bad(cmd, e));
+    }
+    Ok(organize)
+}
+
+pub(super) fn missing_date(cmd: &str, p: &Value) -> Result<crate::import::MissingDate> {
+    let Some(value) = p.get("missingDate").filter(|v| !v.is_null()) else { return Ok(Default::default()) };
+    serde_json::from_value(value.clone()).map_err(|_| bad(cmd, "missingDate must be file, unknown or zero"))
+}
+
 /// Parse and check `library.import`'s params (the app's import task runs the import itself, on a
 /// worker thread, with the same options).
 pub fn import_params(s: &Session, p: &Value) -> Result<ImportRequest> {
@@ -43,22 +63,27 @@ pub fn import_params(s: &Session, p: &Value) -> Result<ImportRequest> {
     {
         return Err(bad("library.import", "album must be a regular album"));
     }
-    let organize = match str_param(p, "organize") {
-        Some(o) => crate::import::Organize::parse(o).ok_or_else(|| {
-            bad("library.import", format!("unknown organize `{o}` (date|month|flat, or a folder template like {{date:%Y}}/{{date:%Y%m%d}})"))
-        })?,
-        None => Default::default(),
-    };
-    if let crate::import::Organize::Template(t) = &organize
-        && let Some(e) = crate::rename::folder_template_error(t)
+    let organize = organization("library.import", p)?;
+    let rename = str_param(p, "rename");
+    let event = str_param(p, "event").unwrap_or_default().trim();
+    if mode.for_library(s) != crate::import::ImportMode::Add
+        && event.is_empty()
+        && (matches!(&organize, crate::import::Organize::Template(t) if crate::import::folder_substitutes_event(t, ""))
+            || rename.is_some_and(crate::import::uses_event))
     {
-        return Err(bad("library.import", e));
+        return Err(bad("library.import", "the {event} tag needs an event name for this import"));
     }
     let metadata_preset = str_param(p, "metadataPreset").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
     if let Some(n) = &metadata_preset
         && !s.metadata_presets.iter().any(|m| m.name.eq_ignore_ascii_case(n))
     {
         return Err(bad("library.import", format!("unknown metadata preset `{n}`")));
+    }
+    // the chosen preset and the import defaults' preset (presets saved earlier are kept in prefs)
+    for n in metadata_preset.iter().chain(s.import_defaults.metadata_preset.iter()) {
+        if let Some(mp) = s.metadata_presets.iter().find(|m| m.name.eq_ignore_ascii_case(n)) {
+            crate::cmd::metadata::check_keywords(s, &mp.fields, "library.import")?;
+        }
     }
     let on_deleted = match str_param(p, "onDeleted") {
         Some(v) => {
@@ -70,20 +95,48 @@ pub fn import_params(s: &Session, p: &Value) -> Result<ImportRequest> {
         Some(n) => usize::try_from(n).map_err(|_| bad("library.import", "renameStart is too large for this platform"))?,
         None => 1,
     };
+    let backup = str_param(p, "backup").map(str::trim).filter(|b| !b.is_empty()).map(str::to_string);
+    if backup.is_some() && mode == crate::import::ImportMode::Add {
+        return Err(bad("library.import", "backup needs mode copy or move: adding in place copies nothing to back up"));
+    }
+    let keywords = strs(p, "keywords");
+    for k in &keywords {
+        s.catalog.check_keyword_name(k).map_err(|e| bad("library.import", e.to_string()))?;
+    }
+    let watch = match p.get("watchBatch") {
+        None => None,
+        Some(token) => Some(
+            token
+                .as_u64()
+                .filter(|_| mode == crate::import::ImportMode::Copy && on_deleted == crate::import::OnDeleted::Skip)
+                .and_then(|id| s.watched_copies.batch(id, &paths))
+                .ok_or_else(|| bad("library.import", "this Auto Import batch is no longer available"))?,
+        ),
+    };
     let opts = crate::import::ImportOptions {
+        watch,
         on_deleted,
         mode,
         preset,
-        keywords: strs(p, "keywords"),
+        keywords,
         destination: str_param(p, "destination").map(str::to_string),
         organize,
-        rename: str_param(p, "rename").map(str::to_string),
+        missing_date: missing_date("library.import", p)?,
+        event: event.to_string(),
+        rename: rename.map(str::to_string),
         rename_start,
         metadata_preset,
         convert_dng: bool_or(p, "dng", false),
+        backup,
         local: bool_or(p, "local", false),
+        // (only the Lightroom import makes records of duplicates)
+        read_duplicates: false,
         recipe: crate::cmd::recipe_param(p, "library.import")?,
     };
+    // (here, not only when the import starts: the dialog creates a new album after this check)
+    if let Some(e) = crate::import::backup_refusal(s, &opts) {
+        return Err(bad("library.import", e));
+    }
     let album_name = str_param(p, "albumName").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
     Ok(ImportRequest { paths, opts, album, album_name })
 }

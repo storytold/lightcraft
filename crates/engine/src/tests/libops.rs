@@ -5,12 +5,92 @@ use serde_json::json;
 
 use crate::Session;
 
+#[test]
+fn date_histogram_follows_the_view_even_when_it_is_not_sorted_by_date() {
+    let mut s = Session::with_demo();
+    s.execute("library.sort", &json!({"key":"fileName"})).unwrap();
+    let all = s.execute("library.dateHistogram", &json!({"by":"month"})).unwrap();
+    let counts = all["counts"].as_object().unwrap();
+    assert!(counts.len() > 1);
+    let (month, count) = counts.iter().next().unwrap();
+    s.execute("library.filter", &json!({"date":month})).unwrap();
+    let days = s.execute("library.dateHistogram", &json!({"by":"day"})).unwrap();
+    let days = days["counts"].as_object().unwrap();
+    assert!(days.keys().all(|d| d.starts_with(month)));
+    assert_eq!(days.values().map(|n| n.as_u64().unwrap()).sum::<u64>(), count.as_u64().unwrap());
+    assert!(s.execute("library.dateHistogram", &json!({"by":"auto"})).is_err());
+}
+
+/// Files can't carry a country code yet, so setting one says so; other edits say nothing.
+#[test]
+fn set_meta_says_a_country_code_stays_in_the_library() {
+    let mut s = Session::with_demo();
+    let id = s.visible_cloned()[0].0;
+    let coded = s.execute("photo.setMeta", &json!({"ids": [id], "countryCode": "fr"})).unwrap();
+    assert!(coded["note"].as_str().is_some_and(|n| n.contains("countryCode") && n.contains("not saved in files")), "{coded}");
+    let plain = s.execute("photo.setMeta", &json!({"ids": [id], "city": "Paris"})).unwrap();
+    assert!(plain.get("note").is_none(), "{plain}");
+    // no code was kept: neither clearing one, nor pasting from a photo without one, says so
+    let cleared = s.execute("photo.setMeta", &json!({"ids": [id], "countryCode": ""})).unwrap();
+    assert!(cleared.get("note").is_none(), "{cleared}");
+    s.execute("library.select", &json!({"ids": [id]})).unwrap();
+    s.execute("photo.copyMetadata", &json!({})).unwrap();
+    let other = s.visible_cloned()[1].0;
+    let pasted = s.execute("photo.pasteMetadata", &json!({"ids": [other]})).unwrap();
+    assert_eq!(pasted["changed"], 1, "{pasted}");
+    assert!(pasted.get("note").is_none(), "{pasted}");
+}
+
+/// A paste onto a photo that already has everything copied still makes its keywords the recent ones.
+#[test]
+fn paste_metadata_a_photo_already_has_still_updates_recent_keywords() {
+    let mut s = Session::with_demo();
+    let id = s.visible_cloned()[0].0;
+    s.execute("photo.setMeta", &json!({"ids": [id], "keywords": ["harbour"]})).unwrap();
+    s.execute("library.select", &json!({"ids": [id]})).unwrap();
+    s.execute("photo.copyMetadata", &json!({})).unwrap();
+    s.recent_keywords.clear();
+    s.execute("photo.pasteMetadata", &json!({"ids": [id]})).unwrap();
+    assert!(s.recent_keywords.iter().any(|k| k == "harbour"), "{:?}", s.recent_keywords);
+}
+
+/// A country code that is not a string is refused before any photo changes, and one that is set shows in All Metadata.
+#[test]
+fn set_meta_refuses_a_country_code_that_is_not_text_and_all_metadata_lists_the_code() {
+    let mut s = Session::with_demo();
+    let ids: Vec<u64> = s.visible_cloned().iter().take(2).map(|p| p.0).collect();
+    let title = |s: &Session, id: u64| s.catalog.photo(lightcraft_catalog::PhotoId(id)).unwrap().meta.title.clone();
+    let before = (title(&s, ids[0]), title(&s, ids[1]));
+    assert!(s.execute("photo.setMeta", &json!({"ids": ids, "countryCode": 12, "title": "Changed"})).is_err());
+    assert!(s.execute("photo.setMeta", &json!({"ids": ids, "countryCode": null, "title": "Changed"})).is_err());
+    assert_eq!((title(&s, ids[0]), title(&s, ids[1])), before, "a refusal changes nothing");
+    s.execute("photo.setMeta", &json!({"ids": [ids[0]], "countryCode": "fr"})).unwrap();
+    let all = s.execute("photo.allMetadata", &json!({"id": ids[0]})).unwrap();
+    assert!(all["catalog"].as_array().unwrap().iter().any(|r| r["name"] == "Country Code" && r["value"] == "FR"), "{all}");
+    let other = s.execute("photo.allMetadata", &json!({"id": ids[1]})).unwrap();
+    assert!(other["catalog"].as_array().unwrap().iter().all(|r| r["name"] != "Country Code"), "no row for an empty code: {other}");
+}
+
+/// Setting the code a photo already has adds no undo step, so what was undone can still be redone.
+#[test]
+fn set_meta_with_the_same_country_code_keeps_redo() {
+    let mut s = Session::with_demo();
+    let id = s.visible_cloned()[0].0;
+    s.execute("photo.setMeta", &json!({"ids": [id], "countryCode": "DE"})).unwrap();
+    s.execute("photo.setMeta", &json!({"ids": [id], "city": "Berlin"})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let same = s.execute("photo.setMeta", &json!({"ids": [id], "countryCode": "de"})).unwrap();
+    assert_eq!(same["changed"], 0, "{same}");
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(lightcraft_catalog::PhotoId(id)).unwrap().meta.city, "Berlin");
+}
+
 /// Date headers follow the grid order and the sort's grouping.
 #[test]
 fn date_groups_follow_sort_and_grouping() {
     let mut s = Session::with_demo();
     let vis = s.visible_cloned();
-    let g = s.execute("library.groups", &json!({})).unwrap();
+    let g = s.execute("library.groups", &json!({"by": "day"})).unwrap();
     let groups = g.as_array().unwrap();
     assert!(groups.len() > 3, "{g}");
     let total: u64 = groups.iter().map(|x| x["count"].as_u64().unwrap()).sum();
@@ -22,6 +102,12 @@ fn date_groups_follow_sort_and_grouping() {
         next += x["count"].as_u64().unwrap();
         assert!(x["label"].as_str().unwrap().contains(", "), "{x}");
     }
+    // the default (Auto) is days with the sparse neighbours of a month folded: fewer headers, the same photos
+    let auto = s.execute("library.groups", &json!({})).unwrap();
+    assert_eq!(s.execute("library.groups", &json!({"by": "auto"})).unwrap(), auto);
+    let auto = auto.as_array().unwrap();
+    assert!(auto.len() < groups.len(), "{auto:?}");
+    assert_eq!(auto.iter().map(|x| x["count"].as_u64().unwrap()).sum::<u64>(), total);
     let months = s.execute("library.groups", &json!({"by": "month"})).unwrap();
     assert!(months.as_array().unwrap().len() < groups.len());
     assert_eq!(months[0]["key"].as_str().unwrap().len(), 7);
@@ -31,6 +117,50 @@ fn date_groups_follow_sort_and_grouping() {
     assert_eq!(s.execute("library.groups", &json!({})).unwrap(), json!([]), "no date headers when sorting by name");
     assert_eq!(s.sort.group, lightcraft_catalog::GroupBy::Year);
     assert!(s.execute("library.sort", &json!({"group": "week"})).is_err());
+}
+
+/// Date headers go by the source's own date, as the grid's do: import date in Recently Added, none in Recently Deleted (#5926).
+#[test]
+fn date_groups_follow_the_source() {
+    let mut s = Session::with_demo();
+    s.execute("library.source", &json!({"kind": "recentlyAdded"})).unwrap();
+    let vis = s.visible_cloned();
+    assert!(!vis.is_empty());
+    let by_import = |s: &mut Session| {
+        let g = s.execute("library.groups", &json!({"by": "day"})).unwrap();
+        let groups = g.as_array().unwrap().clone();
+        assert!(!groups.is_empty(), "{g}");
+        let mut total = 0;
+        for x in &groups {
+            let (start, count) = (x["start"].as_u64().unwrap() as usize, x["count"].as_u64().unwrap() as usize);
+            total += count;
+            for id in &vis[start..start + count] {
+                let p = s.catalog.photo(*id).unwrap();
+                assert_eq!(x["key"].as_str().unwrap(), &p.imported[..10], "{x}");
+            }
+        }
+        assert_eq!(total, vis.len());
+        g
+    };
+    // a photo captured on another day than it was imported, so the fixture tells the two apart
+    assert!(vis.iter().any(|id| {
+        let p = s.catalog.photo(*id).unwrap();
+        p.captured.as_deref().and_then(|c| c.get(..10)) != p.imported.get(..10)
+    }));
+    let by_capture_sort = by_import(&mut s);
+    // the sort does not change what Recently Added lists by
+    s.execute("library.sort", &json!({"key": "fileName"})).unwrap();
+    assert_eq!(by_import(&mut s), by_capture_sort);
+
+    // Recently Deleted has no headings
+    s.execute("library.sort", &json!({"key": "captureDate"})).unwrap();
+    s.execute("library.source", &json!({"kind": "all"})).unwrap();
+    let id = s.visible_cloned()[0];
+    s.execute("photo.delete", &json!({"ids": [id.0]})).unwrap();
+    s.execute("library.source", &json!({"kind": "recentlyDeleted"})).unwrap();
+    assert!(!s.visible_cloned().is_empty());
+    assert_eq!(s.execute("library.groups", &json!({})).unwrap(), json!([]));
+    assert_eq!(s.execute("library.groups", &json!({"by": "day"})).unwrap(), json!([]));
 }
 
 fn temp_dir(tag: &str) -> std::path::PathBuf {
@@ -402,6 +532,35 @@ fn keyword_sets_and_recent_keywords() {
     assert_eq!(s.execute("keyword.sets", &json!({})).unwrap()["current"], "Recent Keywords");
 }
 
+/// ⌥N from Recent Keywords keeps the numbers after the library is reopened too: the list on disk
+/// is the one the keys showed, not the one the add reshuffled.
+#[test]
+fn recent_keywords_keep_their_numbers_across_a_reopen() {
+    use lightcraft_catalog::MemStore;
+
+    use crate::library::LibraryStores;
+    let (catalog, files) = (MemStore::new(), MemStore::new());
+    let open = || {
+        let mut s = Session::new();
+        let stores = LibraryStores { dir: "mem".into(), catalog: Box::new(catalog.clone()), files: Box::new(files.clone()), on_disk: false };
+        s.open_library_in(stores, true).unwrap();
+        s
+    };
+    let mut s = open();
+    let ids: Vec<u64> = s.catalog.photos().take(2).map(|p| p.id.0).collect();
+    for k in ["slot three", "slot two", "slot one"] {
+        s.execute("photo.setMeta", &json!({"ids": [ids[0]], "addKeywords": [k]})).unwrap();
+    }
+    let before = s.execute("keyword.sets", &json!({})).unwrap()["keywords"].clone();
+    // ⌥3 on a photo without it: added
+    let r = s.execute("keyword.toggleFromSet", &json!({"index": 3, "ids": [ids[1]]})).unwrap();
+    assert_eq!((r["keyword"].as_str(), r["added"].as_bool()), (Some("slot three"), Some(true)));
+    drop(s); // no close: like a quit right after
+    let sets = open().execute("keyword.sets", &json!({})).unwrap();
+    assert_eq!(sets["current"], "Recent Keywords");
+    assert_eq!(sets["keywords"], before, "the numbers stay put after a restart");
+}
+
 /// Auto-Tag from Tracklog: GPS positions from a GPX file by capture time — interpolated within a
 /// segment, the camera's zone from the photo or `offset`; photos with GPS kept unless `replace`;
 /// one undo step, replayed from the op log.
@@ -437,10 +596,14 @@ fn tracklog_auto_tag() {
     assert_eq!(r["skipped"], json!({"noTime": 0, "outside": 1, "hasGps": 1}));
     assert_eq!((r["points"].as_u64(), r["start"].as_str()), (Some(3), Some("2026-05-01T10:00:00Z")));
     assert_eq!(ids.iter().map(|i| gps(&s, *i)).collect::<Vec<_>>(), before);
+    assert!(!s.gps_edited.contains(&PhotoId(ids[0])), "a dry run marks nothing as LightCraft's");
     // tag: one undo step
     let undo_depth = s.undo.len();
     s.execute("photo.autoTagTracklog", &json!({"path": path, "ids": ids, "offset": 2})).unwrap();
     assert_eq!(s.undo.len(), undo_depth + 1);
+    // the tagged photos' positions are LightCraft's (sidecar GPS follows them, as photo.setGps's)
+    assert!(s.gps_edited.contains(&PhotoId(ids[0])) && s.gps_edited.contains(&PhotoId(ids[1])));
+    assert!(!s.gps_edited.contains(&PhotoId(ids[2])), "not tagged: not marked");
     assert_eq!(gps(&s, ids[0]), Some((46.0005, 7.001)), "interpolated half-way between the first two points");
     assert_eq!(gps(&s, ids[1]), Some((46.001, 7.002)));
     assert_eq!(gps(&s, ids[2]), None);
@@ -648,6 +811,34 @@ fn capture_time_raw_metadata_session(raw: Option<&str>) -> Session {
     s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
     s.selection = crate::Selection::single(id);
     s
+}
+
+#[test]
+fn capture_time_repairs_a_single_impossible_date() {
+    let raw = "2026-02-30T12:00:00";
+    let replacement = "2026-02-28T12:00:00";
+    for mut params in [json!({}), json!({"ids":[1]})] {
+        let mut s = capture_time_raw_metadata_session(Some(raw));
+        if params.get("ids").is_some() {
+            s.selection = Default::default();
+        }
+        params["time"] = json!(replacement);
+        let result = s.execute("photo.setCaptureTime", &params).unwrap();
+        assert_eq!(result["captured"], json!([replacement]));
+        assert_eq!(result["unreadable"], 0);
+        assert_eq!(captured(&s, 1).as_deref(), Some(replacement));
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(captured(&s, 1).as_deref(), Some(raw));
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(captured(&s, 1).as_deref(), Some(replacement));
+    }
+}
+
+#[test]
+fn capture_time_keeps_the_fraction_and_zone_of_a_readable_single_photo() {
+    let mut s = capture_time_raw_metadata_session(Some("2026-02-28T12:00:00.25+02:00"));
+    s.execute("photo.setCaptureTime", &json!({"time":"2026-03-01T10:15:00"})).unwrap();
+    assert_eq!(captured(&s, 1).as_deref(), Some("2026-03-01T10:15:00.25+02:00"));
 }
 
 #[test]

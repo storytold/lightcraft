@@ -1,223 +1,135 @@
-use super::albums::pointer_over_row;
-use super::local::{is_builtin_place, same_folder, subfolders};
-use super::rows::{INDENT_STEP, LIBFOLDER_REVEALED, Row, out_of_sight, set_tree_open, tree_open, tree_toggle};
-use super::{Album, FolderNode, Icon, LibrarySource, LightcraftApp, Tokens, json, register, vec2};
+use std::collections::HashMap;
 
-/// A folder on disk with a disclosure triangle: click browses it, the triangle lists its
-/// subfolders. In the tree that holds the folder being browsed (`reveal`), the folders on the
-/// way down to it open whenever the browsed folder changes, so it shows highlighted in place.
-/// `transient`: a top-level row listed for this session only (its Keep in Local can act).
-/// `place`: the top-level folder this tree hangs from. A folder can be listed in more than one
-/// tree (Pictures on its own and inside Home): each row opens and closes by itself, and their
-/// triangles have ids of their own, else the copy drawn last takes the other's clicks (#1093).
-#[allow(clippy::too_many_arguments)]
-pub(super) fn folder_tree(
-    app: &mut LightcraftApp,
-    ui: &mut egui::Ui,
-    place: &str,
-    name: &str,
-    path: &str,
-    indent: f32,
-    current: Option<&str>,
-    reveal: bool,
-    transient: bool,
+use super::FocusedFolder;
+use super::albums::pointer_over_row;
+use super::local::is_builtin_place;
+use super::rows::{
+    LIBFOLDER_REVEALED, MAX_DEPTH, MenuAt, Said, SideEvent, SideRow, SideSpec, entry, host_menu, rule, set_tree_open, set_tree_open_at,
+    set_tree_open_with, side_list, submenu, tree_inside, tree_open,
+};
+use super::{FolderNode, LibrarySource, LightcraftApp, Rect, Tokens, json, vec2};
+
+pub(super) fn same_folder(a: &str, b: &str) -> bool {
+    a == b || lightcraft_catalog::query::folder_key(a) == lightcraft_catalog::query::folder_key(b)
+}
+
+pub(super) fn focused_target(node: &FolderNode) -> FocusedFolder {
+    if node.children.is_empty() { FocusedFolder::Leaf } else { FocusedFolder::Library(node.path.clone()) }
+}
+
+/// What a Folders row stands for, by the row's key.
+struct Meta<'a> {
+    node: &'a FolderNode,
+    open_id: egui::Id,
+    open: bool,
+}
+
+pub(super) fn open_id_for(path: &str) -> egui::Id {
+    egui::Id::unique(("libfolder-open", lightcraft_catalog::query::folder_key(path)))
+}
+
+/// The rows of `nodes` and, for the open ones, of the folders inside them.
+fn flatten<'a>(
+    app: &LightcraftApp,
+    ui: &egui::Ui,
+    nodes: &'a [FolderNode],
+    depth: usize,
+    rows: &mut Vec<SideRow>,
+    meta: &mut HashMap<String, Meta<'a>>,
+    above: Option<Said>,
 ) {
-    let open_id = egui::Id::unique(("folder-open", place.to_string(), path.to_string()));
-    let sel = current.is_some_and(|c| same_folder(c, path));
-    let on_the_way = !sel && current.is_some_and(|c| lightcraft_catalog::query::folder_within(c, path));
-    let mut open = tree_open(ui, open_id, false);
-    if reveal && on_the_way {
-        // opened once per browsed folder: collapsing it again afterwards sticks
-        let revealed_id = egui::Id::unique(("folder-revealed", place.to_string(), path.to_string()));
-        let target = current.map(str::to_string);
-        if ui.data(|d| d.get_temp::<Option<String>>(revealed_id)) != Some(target.clone()) {
-            open = true;
-            set_tree_open(ui, open_id, true);
-            ui.data_mut(|d| d.insert_temp(revealed_id, target));
+    for n in nodes {
+        let open_id = open_id_for(&n.path);
+        // a disk starts open, and so does a folder that holds nothing itself and leads to one
+        // folder (`Users` → `me`): the first row where the library branches is what you look for
+        let leads_on = n.own == 0 && n.children.len() == 1;
+        let open = tree_open(ui, open_id, n.volume || leads_on, above);
+        // what an Alt-click on this row's triangle said of the folders inside it
+        let inside = tree_inside(ui, open_id, above);
+        // a row whose path would cover other disks' photos too only opens and closes
+        let name = if n.selectable { n.name.clone() } else { crate::i18n::tr("This Computer").to_string() };
+        let id = format!("libfolder:{}", n.path);
+        // the label is said with the name, as it is shown beside it
+        let spoken = match n.label {
+            Some(l) => format!("{name}, {}", crate::i18n::color_label(&app.session.catalog, l)),
+            None => name.clone(),
+        };
+        let tip = if n.children.is_empty() { n.path.clone() } else { format!("{} ({})", n.path, crate::i18n::tr("includes the folders inside it")) };
+        let mut row = SideRow::new(id.clone(), "folder", name)
+            .spoken(spoken)
+            .count(Some(n.count))
+            .depth(depth)
+            .mark(n.label.map(crate::theme::label_color))
+            .tip(tip);
+        if !n.children.is_empty() {
+            row = row.group(open, format!("libraryFolderToggle:{}", n.path));
         }
-    }
-    if !out_of_sight(app, ui, &format!("local:{path}"), name, None, indent, false) {
-        // at the tree's own indent, as in Albums and Folders: the triangle sits in the gutter and the
-        // icon lines up with the rows above
-        let resp = Row::new(&format!("local:{path}"), Icon::Folder, name).selected(sel).indent(indent).show(app, ui).on_hover_text(path);
-        let tr = tree_toggle(ui, &resp, indent, open_id, &mut open, format!("folderToggle:{path}"), name);
-        if !tr.clicked()
-            && resp.clicked()
-            && let Err(e) = app.run("library.browse", json!({"path": path}))
-        {
-            app.toast(ui.ctx(), e);
-        }
-        disk_folder_menu(app, &resp, FolderRow::Local { top: indent == 0.0, transient }, path, None);
-    }
-    if open && indent < INDENT_STEP * 8.0 {
-        for (n, p) in subfolders(ui, path).iter() {
-            folder_tree(app, ui, place, n, p, indent + INDENT_STEP, current, reveal, false);
+        rows.push(row);
+        meta.insert(id, Meta { node: n, open_id, open });
+        if open && !n.children.is_empty() && depth < MAX_DEPTH {
+            flatten(app, ui, &n.children, depth + 1, rows, meta, inside);
         }
     }
 }
 
-pub(super) fn folder_menu(app: &mut LightcraftApp, resp: &egui::Response, a: &Album) {
-    crate::widgets::context_menu(resp, |ui| {
-        if a.folder {
-            // the same commands as File ▸ New…, aimed at this folder
-            crate::widgets::menu_button(ui, crate::i18n::tr("New"), |ui| {
-                for (label, command) in [
-                    ("Create Album…", "dialog.newAlbum"),
-                    ("Create Smart Album…", "dialog.smartAlbum"),
-                    ("Create Smart Album from Filter…", "dialog.newSmartAlbum"),
-                    ("Create Folder…", "dialog.newFolder"),
-                ] {
-                    if ui.button(crate::i18n::tr(label)).clicked() {
-                        let _ = app.run(command, json!({"parent": a.id.0}));
-                        ui.close();
-                    }
-                }
-            });
-            if app.session.catalog.album_children_are_ordered(Some(a.id))
-                && ui.button(crate::i18n::tr("Sort Contents A–Z")).on_hover_text(crate::i18n::tr("Go back to listing them by name")).clicked()
-            {
-                let _ = app.run("album.sort", json!({"parent": a.id.0}));
-                ui.close();
-            }
-            ui.separator();
-        }
-        if !a.folder && !a.is_smart() {
-            let local_only = crate::panels::grid::local_only(app, &app.session.selected());
-            let b = ui
-                .add_enabled(!local_only, egui::Button::new(crate::i18n::tr("Add Selected Photos")))
-                .on_disabled_hover_text(crate::panels::grid::albums_hint());
-            if b.clicked() {
-                match app.run("album.addPhotos", json!({"id": a.id.0})) {
-                    Ok(r) => crate::panels::grid::toast_skipped(app, ui.ctx(), &r),
-                    Err(e) => app.toast(ui.ctx(), e),
+pub(super) fn folder_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, nodes: &[FolderNode]) {
+    let mut rows = Vec::new();
+    let mut meta = HashMap::new();
+    flatten(app, ui, nodes, 0, &mut rows, &mut meta, None);
+    let selected = meta
+        .iter()
+        .find(|(_, m)| {
+            m.node.selectable
+                && app.session.source == LibrarySource::LibraryFolder
+                && app.session.library_folder.as_deref().is_some_and(|f| same_folder(f, &m.node.path))
+        })
+        .map(|(key, _)| key.clone());
+    let spec = SideSpec::new("folders", crate::i18n::tr("Folders"), app.ui.show_counts).selected(selected.as_deref());
+    let out = side_list(ui, spec, rows);
+    if let Some(key) = out.focused_key.as_deref()
+        && let Some(m) = meta.get(key)
+    {
+        super::set_focused_folder(ui.ctx(), FocusedFolder::Library(m.node.path.clone()));
+    }
+    let mut request = None;
+    for event in &out.events {
+        match event {
+            SideEvent::Open { key, open } => {
+                if let Some(m) = meta.get(key) {
+                    // Imported folders are already in the catalog, so Alt-click opens or folds the whole branch.
+                    let all = ui.input(|i| i.modifiers.alt);
+                    set_tree_open_with(ui, m.open_id, *open, all);
                 }
             }
-            // File ▸ Import's ways in; the import review opens with this album chosen
-            let menu = crate::widgets::menu_button(ui, crate::i18n::tr("Import"), |ui| {
-                let mut entry = |ui: &mut egui::Ui, label: String, widget: String, command: &str, params: serde_json::Value| {
-                    let r = ui.button(label);
-                    crate::widgets::register(ui, widget, r.rect);
-                    if r.clicked() {
-                        if let Err(e) = app.run(command, params) {
-                            app.toast(ui.ctx(), e);
-                        }
-                        ui.close();
-                    }
-                };
-                for (label, command, widget) in [
-                    ("Import Photos…", "file.addPhotos", "button:albumImportPhotos"),
-                    ("Import from Folder…", "file.addFolder", "button:albumImportFolder"),
-                ] {
-                    entry(ui, crate::i18n::tr(label).into(), widget.into(), command, json!({"album": a.id.0}));
-                }
-                // like File ▸ Import from Device: one entry per camera or card found
-                let device = crate::widgets::menu_button(ui, crate::i18n::tr("Import from Device"), |ui| {
-                    let devices = lightcraft_engine::devices::devices();
-                    if devices.is_empty() {
-                        ui.add_enabled(false, egui::Button::new(crate::i18n::tr("No Camera or Card Found")));
-                    }
-                    for (i, d) in devices.into_iter().enumerate() {
-                        let params = json!({"path": d.path, "album": a.id.0});
-                        entry(ui, format!("{}…", d.name), format!("button:albumImportDevice:{i}"), "file.addFromDevice", params);
-                    }
-                });
-                crate::widgets::register(ui, "button:albumImportDevice", device.response.rect);
-            });
-            crate::widgets::register(ui, "button:albumImport", menu.response.rect);
-        }
-        if !a.folder && !a.is_smart() {
-            let is_target = app.session.target_album == Some(a.id) || (app.session.target_album.is_none() && a.quick);
-            if !is_target && ui.button(crate::i18n::tr("Set as Target Album (B adds to it)")).clicked() {
-                let _ = app.run("album.setTarget", json!({"id": if a.quick { serde_json::Value::Null } else { json!(a.id.0) }}));
-            }
-            if is_target && !a.quick && ui.button(crate::i18n::tr("Stop Using as Target Album")).clicked() {
-                let _ = app.run("album.setTarget", json!({"id": null}));
-            }
-        }
-        if a.quick && ui.button(crate::i18n::tr("Clear Quick Collection")).clicked() {
-            let _ = app.run("album.clearQuick", json!({}));
-        }
-        if a.is_smart() && ui.button(crate::i18n::tr("Edit Smart Album…")).clicked() {
-            // the same editor as `dialog.smartAlbum` (older smart albums keep their filter fields;
-            // it works on the rule set, upgraded)
-            let _ = app.run("dialog.smartAlbum", json!({"id": a.id.0}));
-        }
-        if a.is_smart() && ui.button(crate::i18n::tr("Update Rules from Current Filter")).clicked() {
-            // refused when the view would make the album test itself: say why
-            if let Err(e) = app.run("album.setRules", json!({"id": a.id.0, "fromView": true})) {
-                app.toast(ui.ctx(), e);
-            }
-        }
-        if !a.folder {
-            // export: show the album, select its photos, then the dialog / a preset
-            let show_all = |app: &mut LightcraftApp| {
-                let _ = app.run("library.source", json!({"kind": "album", "id": a.id.0}));
-                let _ = app.run("library.selectAll", json!({}));
-            };
-            let has_photos = app.session.catalog.album_count(a.id) > 0;
-            if ui.add_enabled(has_photos, egui::Button::new(crate::i18n::tr("Export Album…"))).clicked() {
-                show_all(app);
-                let _ = app.run("dialog.export", json!({}));
-            }
-            ui.add_enabled_ui(has_photos, |ui| {
-                crate::widgets::menu_button(ui, crate::i18n::tr("Export Album with Preset"), |ui| {
-                    for (p, _) in app.session.all_export_presets() {
-                        if ui.button(&p.name).clicked() {
-                            show_all(app);
-                            if let Err(e) = app.run("app.export", json!({"preset": p.name, "background": true})) {
-                                app.toast(ui.ctx(), e);
-                            }
-                        }
-                    }
-                });
-            });
-            ui.separator();
-        }
-        // move into another folder (not into itself or one of its own subfolders)
-        let mut folders: Vec<(u64, String)> =
-            app.session.catalog.albums().filter(|f| f.folder && !is_within(app, f.id, a.id)).map(|f| (f.id.0, f.name.clone())).collect();
-        folders.sort_by_key(|(_, n)| n.to_lowercase());
-        crate::widgets::menu_button(ui, crate::i18n::tr("Move to"), |ui| {
-            if ui.add_enabled(a.parent.is_some(), egui::Button::new(crate::i18n::tr("Top Level"))).clicked() {
-                let _ = app.run("album.move", json!({"id": a.id.0, "parent": null}));
-            }
-            for (fid, name) in &folders {
-                if ui.add_enabled(a.parent.map(|p| p.0) != Some(*fid), egui::Button::new(name)).clicked() {
-                    let _ = app.run("album.move", json!({"id": a.id.0, "parent": fid}));
+            SideEvent::Activate(key) => {
+                let Some(m) = meta.get(key) else { continue };
+                if m.node.selectable {
+                    // a source like an album or a Local folder: it replaces what the grid showed
+                    let _ = app.run("library.source", json!({"kind": "libraryFolder", "path": m.node.path}));
+                } else {
+                    set_tree_open(ui, m.open_id, !m.open);
                 }
             }
-        });
-        if ui.button(crate::i18n::tr("Rename…")).clicked() {
-            app.ui.dialog = Some(crate::state::Dialog::RenameAlbum { id: a.id.0, name: a.name.clone() });
-        }
-        let delete = ui.button(crate::i18n::tr("Delete"));
-        register(ui, format!("albumDelete:{}", a.id.0), delete.rect);
-        let delete =
-            delete.on_hover_text(crate::i18n::tr("Photos stay in All Photos. Deleting a folder also deletes its albums. You can undo this."));
-        if delete.clicked() {
-            if let Err(e) = app.run("album.delete", json!({"id": a.id.0})) {
-                app.toast(ui.ctx(), e);
+            SideEvent::Menu { key, at } => {
+                // (the startup disk has no menu)
+                if meta.get(key).is_some_and(|m| !(m.node.volume && m.node.path == "/")) {
+                    request = Some((key.clone(), MenuAt::Point(*at)));
+                }
             }
-            ui.close();
+        }
+    }
+    if app.ui.dragging_photos.is_some() {
+        for row in &out.shown {
+            if let Some(m) = meta.get(&row.key) {
+                folder_drop_target(app, ui, row.rect, m.node, m.open_id, &mut m.open.clone());
+            }
+        }
+    }
+    host_menu(ui, "folders", crate::i18n::tr("Folder"), out.response.as_ref(), request, |ui, key| {
+        if let Some(m) = meta.get(key) {
+            row_menu(app, ui, m.node);
         }
     });
-}
-
-/// Whether `id` is `ancestor` or lies inside it.
-pub(super) fn is_within(app: &LightcraftApp, id: lightcraft_catalog::AlbumId, ancestor: lightcraft_catalog::AlbumId) -> bool {
-    let mut cur = Some(id);
-    let mut guard = 0;
-    while let Some(c) = cur {
-        if c == ancestor {
-            return true;
-        }
-        cur = app.session.catalog.album(c).and_then(|x| x.parent);
-        guard += 1;
-        if guard > 64 {
-            break;
-        }
-    }
-    false
 }
 
 // "Folders" (drawn in `show`): where on disk the library's photos were imported from, with photo counts (see
@@ -227,26 +139,27 @@ pub(super) fn is_within(app: &LightcraftApp, id: lightcraft_catalog::AlbumId, an
 
 /// Whenever the shown folder changes (a click, an agent, a rename or its undo), open the rows
 /// above it so it is on screen; folding one by hand afterwards sticks until the choice changes.
-pub(super) fn reveal_chosen(app: &LightcraftApp, ui: &egui::Ui, tree: &[FolderNode]) {
+pub(super) fn reveal_chosen(app: &LightcraftApp, ctx: &egui::Context, tree: &[FolderNode]) {
     let shown = app.session.library_folder.clone().filter(|_| app.session.source == LibrarySource::LibraryFolder);
     let chosen = shown.filter(|c| !lightcraft_catalog::query::folder_key(c).is_empty());
     let seen = egui::Id::unique(LIBFOLDER_REVEALED);
     let now = chosen.as_deref().map(lightcraft_catalog::query::folder_key);
-    if ui.data(|d| d.get_temp::<Option<String>>(seen)) == Some(now.clone()) {
+    if ctx.data(|d| d.get_temp::<Option<String>>(seen)) == Some(now.clone()) {
         return;
     }
-    ui.data_mut(|d| d.insert_temp(seen, now));
+    ctx.data_mut(|d| d.insert_temp(seen, now));
     let Some(chosen) = chosen else { return };
-    fn open_above(ui: &egui::Ui, nodes: &[FolderNode], chosen: &str) {
-        for n in nodes {
-            if lightcraft_catalog::query::folder_within(chosen, &n.path) && !same_folder(chosen, &n.path) {
-                let key = lightcraft_catalog::query::folder_key(&n.path);
-                ui.data_mut(|d| d.insert_temp(egui::Id::unique(("libfolder-open", key)), true));
-                open_above(ui, &n.children, chosen);
-            }
+    reveal_folder_path(ctx, tree, &chosen);
+}
+
+/// Open this path's ancestors without changing the last revealed selection.
+pub(super) fn reveal_folder_path(ctx: &egui::Context, tree: &[FolderNode], chosen: &str) {
+    for node in tree {
+        if lightcraft_catalog::query::folder_within(chosen, &node.path) && !same_folder(chosen, &node.path) {
+            set_tree_open_at(ctx, open_id_for(&node.path), true, false);
+            reveal_folder_path(ctx, &node.children, chosen);
         }
     }
-    open_above(ui, tree, &chosen);
 }
 
 /// The Folders row that stands for folder `dir`, however it is spelled. `None` when no row is that
@@ -259,74 +172,39 @@ pub(crate) fn folder_row_of<'a>(tree: &'a [FolderNode], dir: &str) -> Option<&'a
         .find_map(|n| if same_folder(&n.path, dir) { Some(n) } else { folder_row_of(&n.children, dir) })
 }
 
-pub(super) fn folder_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, nodes: &[FolderNode], indent: f32) {
-    for n in nodes {
-        let key = lightcraft_catalog::query::folder_key(&n.path);
-        let open_id = egui::Id::unique(("libfolder-open", key.clone()));
-        // a disk starts open, and so does a folder that holds nothing itself and leads to one
-        // folder (`Users` → `me`): the first row where the library branches is what you look for
-        let leads_on = n.own == 0 && n.children.len() == 1;
-        let mut open = tree_open(ui, open_id, n.volume || leads_on);
-        // a row whose path would cover other disks' photos too only opens and closes
-        let name = if n.selectable { n.name.clone() } else { crate::i18n::tr("This Computer").to_string() };
-        let id = format!("libfolder:{}", n.path);
-        if !out_of_sight(app, ui, &id, &name, Some(n.count), indent, n.label.is_some()) {
-            folder_row(app, ui, n, &id, &name, indent, open_id, &mut open);
-        }
-        if open && !n.children.is_empty() {
-            folder_rows(app, ui, &n.children, indent + INDENT_STEP);
-        }
-    }
-}
-
-/// One drawn row of [`folder_rows`], shown as `name`; `open_id` and `open` are its triangle's.
-#[allow(clippy::too_many_arguments)]
-fn folder_row(app: &mut LightcraftApp, ui: &mut egui::Ui, n: &FolderNode, id: &str, name: &str, indent: f32, open_id: egui::Id, open: &mut bool) {
-    let sel = n.selectable
-        && app.session.source == LibrarySource::LibraryFolder
-        && app.session.library_folder.as_deref().is_some_and(|f| same_folder(f, &n.path));
-    // the label is said with the name, as it is shown beside it
-    let spoken = match n.label {
-        Some(l) => format!("{name}, {}", crate::i18n::color_label(&app.session.catalog, l)),
-        None => name.to_string(),
-    };
-    let mark = n.label.map(crate::theme::label_color);
-    let resp = Row::new(id, Icon::Folder, name).spoken(&spoken).count(Some(n.count)).selected(sel).indent(indent).mark(mark).show(app, ui);
-    folder_drop_target(app, ui, &resp, n, open_id, open);
-    let mut toggled = false;
-    if !n.children.is_empty() {
-        let tr = tree_toggle(ui, &resp, indent, open_id, open, format!("libraryFolderToggle:{}", n.path), name);
-        toggled = tr.clicked();
-        // the triangle sits on the row and takes its clicks: the menu opens from it too
-        row_menu(app, &tr, n);
-    }
-    let tip = if n.children.is_empty() { n.path.clone() } else { format!("{} ({})", n.path, crate::i18n::tr("includes the folders inside it")) };
-    let resp = resp.on_hover_text(tip);
-    if resp.clicked() && !toggled {
-        if n.selectable {
-            // a source like an album or a Local folder: it replaces what the grid showed
-            let _ = app.run("library.source", json!({"kind": "libraryFolder", "path": n.path}));
-        } else {
-            *open = !*open;
-            set_tree_open(ui, open_id, *open);
-        }
-    }
-    row_menu(app, &resp, n);
-}
-
 /// How long photos dragged over a closed Folders row wait before it opens, so a folder inside it
 /// can be reached.
 const SPRING_OPEN_SECONDS: f64 = 0.7;
+
+/// Whether the photo's file is directly in the folder `folder`.
+fn is_in_folder(p: &lightcraft_catalog::Photo, folder: &str) -> bool {
+    match &p.source {
+        lightcraft_catalog::Source::File { path } => std::path::Path::new(path).parent().is_some_and(|d| same_folder(&d.to_string_lossy(), folder)),
+        _ => false,
+    }
+}
+
+/// How many files a drop of `photos` on `folder` moves (`photo.moveToFolder`): the photos already
+/// there stay, and virtual copies of one file move it once.
+fn files_moved(photos: &[&std::sync::Arc<lightcraft_catalog::Photo>], folder: &str) -> usize {
+    let mut paths = std::collections::HashSet::new();
+    for p in photos.iter().filter(|p| !is_in_folder(p, folder)) {
+        if let lightcraft_catalog::Source::File { path } = &p.source {
+            paths.insert(path.as_str());
+        }
+    }
+    paths.len()
+}
 
 /// A Folders row while photos are dragged from the grid: a release moves their files there on
 /// disk (`photo.moveToFolder`, one undo step). The row lights up and the dragged label says where
 /// they will go, as the same gesture onto an album only adds them to it. Held over a closed row,
 /// it opens. Photos that can't go there leave it dark (a row covering several disks; Local photos,
 /// not in the library) and a release says why; photos already there say so.
-fn folder_drop_target(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, n: &FolderNode, open_id: egui::Id, open: &mut bool) {
+fn folder_drop_target(app: &mut LightcraftApp, ui: &mut egui::Ui, rect: Rect, n: &FolderNode, open_id: egui::Id, open: &mut bool) {
     let Some(ids) = app.ui.dragging_photos.clone() else { return };
     // only where the row can be seen: not scrolled out of the sidebar or beneath the pinned header
-    if !pointer_over_row(ui, resp.rect) {
+    if !pointer_over_row(ui, rect) {
         return;
     }
     spring_open(ui, n, open_id, open);
@@ -337,30 +215,25 @@ fn folder_drop_target(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::R
         Some(crate::i18n::tr("This row covers more than one disk: drop on a folder inside it"))
     } else if photos.iter().any(|p| p.local) {
         Some(crate::i18n::tr("Local photos aren't in the library yet: Add to My Photos first, then move them"))
+    } else if photos.iter().any(|p| !matches!(p.source, lightcraft_catalog::Source::File { .. })) {
+        // `photo.moveToFolder` refuses a photo with no file
+        Some(crate::i18n::tr("Demo photos have no file on disk, so they can't be moved"))
     } else {
         None
     };
-    let here = |p: &lightcraft_catalog::Photo| match &p.source {
-        lightcraft_catalog::Source::File { path } => std::path::Path::new(path).parent().is_some_and(|d| same_folder(&d.to_string_lossy(), &n.path)),
-        _ => false,
-    };
-    let all_here = !photos.is_empty() && photos.iter().all(|p| here(p));
-    let count = photos.len();
+    let count = files_moved(&photos, &n.path);
+    let all_here = !photos.is_empty() && photos.iter().all(|p| is_in_folder(p, &n.path));
     let released = ui.input(|i| i.pointer.primary_released());
-    let hint = match (&refused, all_here) {
-        (Some(_), _) => crate::i18n::tr("Can't be moved here").to_string(),
-        (None, true) => crate::i18n::tr_format!("Already in “{}”", name),
-        (None, false) => crate::i18n::tr_format!("Move {n} photo{} to “{}”", if count == 1 { "" } else { "s" }, name, n = count),
-    };
-    crate::panels::grid::drag_hint(ui.ctx(), hint);
     if let Some(why) = refused {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
-        if released {
-            app.toast(ui.ctx(), why);
-            app.ui.dragging_photos = None;
-        }
+        crate::panels::grid::refuse_drop(app, ui.ctx(), crate::i18n::tr("Can't be moved here").to_string(), why, released);
         return;
     }
+    let hint = if all_here {
+        crate::i18n::tr_format!("Already in “{}”", name)
+    } else {
+        crate::i18n::tr_format!("Move {n} file{} to “{}”", if count == 1 { "" } else { "s" }, name, n = count)
+    };
+    crate::panels::grid::drag_hint(ui.ctx(), hint);
     if all_here {
         if released {
             app.ui.dragging_photos = None;
@@ -368,14 +241,14 @@ fn folder_drop_target(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::R
         return;
     }
     let t = Tokens::get(ui.ctx());
-    ui.painter().rect_stroke(resp.rect.shrink2(vec2(8.0, 1.0)), 4.0, egui::Stroke::new(1.5, t.accent), egui::StrokeKind::Inside);
+    ui.painter().rect_stroke(rect.shrink2(vec2(8.0, 1.0)), 4.0, egui::Stroke::new(1.5, t.accent), egui::StrokeKind::Inside);
     if released {
         app.ui.dragging_photos = None;
         // a drop moves files on disk: asked first (as Lightroom Classic does), unless the person
         // said not to; the menu's Move Selected Photos Here is asked for by name and goes at once
         if app.ui.settings.ask_before_move {
             let library = app.session.library_generation();
-            app.ui.dialog = Some(crate::state::Dialog::MovePhotos { ids, folder: n.path.clone(), name, dont_ask: false, library });
+            app.ui.dialog = Some(crate::state::Dialog::MovePhotos { ids, folder: n.path.clone(), name, files: count, dont_ask: false, library });
         } else {
             move_photos_here(app, ui.ctx(), Some(&ids), &n.path, &name);
         }
@@ -416,13 +289,19 @@ pub(crate) fn move_photos(app: &mut LightcraftApp, ids: Option<&[u64]>, path: &s
         params["ids"] = json!(ids);
     }
     let r = app.run("photo.moveToFolder", params)?;
+    keep_selection_visible(app);
+    Ok(r["moved"].as_u64().unwrap_or(0))
+}
+
+/// After a move: the photos no longer in the view leave the selection, and the active photo
+/// with them.
+pub(crate) fn keep_selection_visible(app: &mut LightcraftApp) {
     let visible: std::collections::HashSet<lightcraft_catalog::PhotoId> = app.session.visible_cloned().into_iter().collect();
     let sel = &mut app.session.selection;
     sel.ids.retain(|id| visible.contains(id));
     if sel.active.is_some_and(|a| !visible.contains(&a)) {
         sel.active = sel.ids.first().copied();
     }
-    Ok(r["moved"].as_u64().unwrap_or(0))
 }
 
 /// What a move of `n` photos into the folder `name` says: how many moved and that Undo moves them
@@ -431,7 +310,7 @@ pub(crate) fn moved_text(n: u64, name: &str) -> String {
     if n == 0 {
         crate::i18n::tr_format!("Already in “{}”", name)
     } else {
-        crate::i18n::tr_format!("Moved {n} photo{} to “{}”. Edit → Undo moves them back.", if n == 1 { "" } else { "s" }, name, n = n)
+        crate::i18n::tr_format!("Moved {n} file{} to “{}”. Edit → Undo moves them back.", if n == 1 { "" } else { "s" }, name, n = n)
     }
 }
 
@@ -450,25 +329,81 @@ fn move_photos_here(app: &mut LightcraftApp, ctx: &egui::Context, ids: Option<&[
     }
 }
 
-/// The context menu of a Folders row: a folder's own, a disk's, none for the startup disk.
-fn row_menu(app: &mut LightcraftApp, resp: &egui::Response, n: &FolderNode) {
-    if n.volume && n.path == "/" {
-        return;
+/// What moving the folder `name` into the folder `into` says: where it went, how many library
+/// photos went with it (only when some did), and that Undo puts it back.
+pub(crate) fn folder_moved_text(name: &str, into: &str, photos: u64) -> String {
+    if photos == 0 {
+        crate::i18n::tr_format!("Moved “{name}” into “{into}”. Edit → Undo moves it back.", name = name, into = into)
+    } else {
+        crate::i18n::tr_format!("Moved “{name}” into “{into}”. Photos: {n}. Edit → Undo moves it back.", name = name, into = into, n = photos)
     }
+}
+
+/// The last name of a path, or the whole path when it has none (a disk's root).
+fn last_name(path: &str) -> String {
+    std::path::Path::new(path.trim_end_matches(['/', '\\'])).file_name().map_or_else(|| path.to_string(), |n| n.to_string_lossy().to_string())
+}
+
+/// What a finished `folder.move` (its result `r`: the folder's new `path` and the photos that went
+/// along) says, whether its destination was asked for at once or later
+/// ([`crate::pick::answered_message`]).
+pub(crate) fn folder_moved_message(r: &serde_json::Value) -> Option<String> {
+    let to = r["path"].as_str()?;
+    let into = std::path::Path::new(to).parent().map_or_else(String::new, |p| p.to_string_lossy().to_string());
+    Some(folder_moved_text(&last_name(to), &last_name(&into), r["inLibrary"].as_u64().unwrap_or(0)))
+}
+
+/// Move Folder To…, from the Folders tree and from Local: move the folder `path` into `into`
+/// on disk (photos follow, one undo step) and say in a toast where it went.
+pub(crate) fn move_folder_to(app: &mut LightcraftApp, ctx: &egui::Context, path: &str, into: &str) {
+    match app.run("folder.move", json!({"path": path, "into": into})) {
+        Ok(r) => {
+            if let Some(text) = folder_moved_message(&r) {
+                app.toast(ctx, text);
+            }
+        }
+        Err(e) => app.toast(ctx, e),
+    }
+}
+
+/// The context menu of a Folders row: a folder's own, a disk's.
+fn row_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, n: &FolderNode) {
     let row = if n.volume { FolderRow::Disk } else { FolderRow::Library };
-    disk_folder_menu(app, resp, row, &n.path, Some(n));
+    disk_folder_menu(app, ui, row, &n.path, Some(n));
 }
 
 /// Locate Missing Files… of a Folders row: choose where this folder moved, then let the existing
 /// background finder relink only this folder's photos (including the folders inside it).
 fn locate_missing_item(app: &mut LightcraftApp, ui: &mut egui::Ui, n: &FolderNode) {
-    let r = ui.button(crate::i18n::tr("Locate Missing Files…"));
-    register(ui, "folderLocateMissing", r.rect);
-    if r.clicked() {
-        if let Err(e) = app.run("file.findMissing", json!({"within": n.path})) {
+    if entry("folder", crate::i18n::tr("Locate Missing Files…")).widget("folderLocateMissing").show(ui)
+        && let Err(e) = app.run("file.findMissing", json!({"within": n.path}))
+    {
+        app.toast(ui.ctx(), e);
+    }
+}
+
+/// Find Missing Photos Here of a folder's menu: the library's photos whose files are gone are looked for in this folder
+/// and the folders inside it (File ▸ Find Missing Photos… with this folder chosen), for files moved here outside
+/// LightCraft.
+/// `locate_on_menu` says whether Locate Missing Files… is on the same menu, so the "not on disk" toast may point to it.
+fn find_missing_here_item(app: &mut LightcraftApp, ui: &mut egui::Ui, path: &str, locate_on_menu: bool) {
+    if entry("folder", crate::i18n::tr("Find Missing Photos Here"))
+        .tip(crate::i18n::tr("Looks in this folder and the folders inside it for the library's missing photos, and relinks them"))
+        .widget("folderFindMissingHere")
+        .show(ui)
+    {
+        // Checked at the click, not while the menu is open, so no frame stats the folder. A folder that moved or was
+        // deleted outside LightCraft has nothing to search in: point to Locate Missing Files… instead.
+        if !std::path::Path::new(path).is_dir() {
+            let text = if locate_on_menu {
+                crate::i18n::tr("This folder is not on disk. Use Locate Missing Files… to choose where its files went")
+            } else {
+                crate::i18n::tr("This folder is not on disk")
+            };
+            app.toast(ui.ctx(), text);
+        } else if let Err(e) = app.run("file.findMissing", json!({"folder": path})) {
             app.toast(ui.ctx(), e);
         }
-        ui.close();
     }
 }
 
@@ -522,14 +457,11 @@ fn can_move_folder(app: &LightcraftApp) -> Result<(), String> {
 /// thread froze the window); `folder.move` then runs when it closes ([`crate::pick::poll`]).
 /// Disabled while a library dialog is up ([`can_move_folder`]).
 fn move_folder_item(app: &mut LightcraftApp, ui: &mut egui::Ui, path: &str) {
-    let r = ui.add_enabled(can_move_folder(app).is_ok(), egui::Button::new(crate::i18n::tr("Move Folder To…")));
-    register(ui, "folderMoveTo", r.rect);
-    if !r.clicked() {
+    if !entry("folder", crate::i18n::tr("Move Folder To…")).enabled(can_move_folder(app).is_ok()).widget("folderMoveTo").show(ui) {
         return;
     }
     if let Err(e) = can_move_folder(app) {
         app.toast(ui.ctx(), e);
-        ui.close();
         return;
     }
     let req = crate::pick::PickRequest::folder(crate::i18n::tr("Move Folder To…"));
@@ -538,52 +470,45 @@ fn move_folder_item(app: &mut LightcraftApp, ui: &mut egui::Ui, path: &str) {
     if let crate::pick::Picked::Now(v) = picked
         && let Some(into) = v.into_iter().next()
     {
-        let said = app.run("folder.move", json!({"path": path, "into": into})).map(|r| crate::pick::answered_message("folder.move", &r));
-        match said {
-            Ok(Some(text)) | Err(text) => app.toast(ui.ctx(), text),
-            Ok(None) => {}
-        }
+        move_folder_to(app, ui.ctx(), path, &into);
     }
-    ui.close();
 }
 
 /// Synchronize Folder… of a folder's menu (widget `folderSynchronize`): opens its dialog, which
 /// scans the folder in the background. `target`: the Folders node it works on and the name its
 /// dialog shows; `None` (a Local folder holding no library photo) draws it grayed out.
 fn synchronize_item(app: &mut LightcraftApp, ui: &mut egui::Ui, target: Option<(&FolderNode, &str)>) {
-    let r = ui
-        .add_enabled(target.is_some(), egui::Button::new(crate::i18n::tr("Synchronize Folder…")))
-        .on_hover_text(crate::i18n::tr("Find photos added to or missing from this folder on disk, and XMP sidecars changed by other apps"))
-        .on_disabled_hover_text(crate::i18n::tr("No photo in this folder is in the library yet"));
-    crate::widgets::register(ui, "folderSynchronize", r.rect);
-    if r.clicked()
+    let run = entry("folder", crate::i18n::tr("Synchronize Folder…"))
+        .tip(crate::i18n::tr("Find photos added to or missing from this folder on disk, and XMP sidecars changed by other apps"))
+        .disabled_tip(crate::i18n::tr("No photo in this folder is in the library yet"))
+        .enabled(target.is_some())
+        .widget("folderSynchronize")
+        .show(ui);
+    // a disk, or a folder holding disks, was chosen as such
+    if run
         && let Some((n, name)) = target
+        && let Err(e) = crate::sync::open(app, &n.path, name, n.volume || !n.selectable)
     {
-        // a disk, or a folder holding disks, was chosen as such
-        if let Err(e) = crate::sync::open(app, &n.path, name, n.volume || !n.selectable) {
-            app.toast(ui.ctx(), e);
-        }
-        ui.close();
+        app.toast(ui.ctx(), e);
     }
 }
 
 /// Set Color Label ▸ of a Folders row (`folder.label`; the submenu is widget `folderLabelMenu`,
 /// its colours `folderLabel:<colour>`).
 fn folder_label_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, n: &FolderNode) {
-    let menu = crate::widgets::menu_button(ui, crate::i18n::tr("Set Color Label"), |ui| {
+    submenu(ui, crate::i18n::tr("Set Color Label"), Some("folderLabelMenu"), true, |ui, menu| {
         if let Some(l) = crate::panels::grid::label_items(app, ui, n.label, "folderLabel") {
             if let Err(e) = app.run("folder.label", json!({"path": n.path, "label": crate::panels::grid::label_param(l)})) {
                 app.toast(ui.ctx(), e);
             }
-            ui.close();
+            menu.request_close();
         }
     });
-    register(ui, "folderLabelMenu", menu.response.rect);
 }
 
 /// Which row a folder's context menu is opened on; it decides the menu's groups.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FolderRow {
+pub(super) enum FolderRow {
     /// A folder in the Folders tree.
     Library,
     /// A disk's row in the Folders tree.
@@ -598,6 +523,7 @@ enum FolderRow {
 enum FolderItem {
     Synchronize,
     LocateMissing,
+    FindMissingHere,
     NewFolder,
     Rename,
     Move,
@@ -617,11 +543,15 @@ enum FolderItem {
 fn folder_menu_groups(row: FolderRow) -> &'static [&'static [FolderItem]] {
     use FolderItem::*;
     match row {
-        FolderRow::Library => {
-            &[&[Synchronize, LocateMissing], &[NewFolder, Rename, Move, MovePhotosHere], &[ColorLabel], &[Reveal], &[RemoveFromLibrary]]
-        }
+        FolderRow::Library => &[
+            &[Synchronize, LocateMissing, FindMissingHere],
+            &[NewFolder, Rename, Move, MovePhotosHere],
+            &[ColorLabel],
+            &[Reveal],
+            &[RemoveFromLibrary],
+        ],
         FolderRow::Disk => &[&[Synchronize, LocateMissing], &[ColorLabel], &[RemoveDisk]],
-        FolderRow::Local { .. } => &[&[Synchronize], &[Rename, Move], &[Reveal], &[KeepInLocal, RemoveFromLocal]],
+        FolderRow::Local { .. } => &[&[Synchronize, FindMissingHere], &[Rename, Move], &[Reveal], &[KeepInLocal, RemoveFromLocal]],
     }
 }
 
@@ -630,28 +560,25 @@ fn folder_menu_groups(row: FolderRow) -> &'static [&'static [FolderItem]] {
 /// move here, no library photo to synchronize) is grayed out with the reason rather than left
 /// out, so the menu keeps its shape; only what this host can't do (no folder picker, no file
 /// manager) is left out.
-fn disk_folder_menu(app: &mut LightcraftApp, resp: &egui::Response, row: FolderRow, path: &str, node: Option<&FolderNode>) {
-    let groups = folder_menu_groups(row);
-    crate::widgets::context_menu(resp, |ui| {
-        let name = std::path::Path::new(path).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string());
-        // what dialogs call it: the last two names, so same-named folders are told apart
-        let label = lightcraft_catalog::folders::folder_label(path);
-        let mut drawn = false;
-        for group in groups {
-            if !group.iter().any(|i| folder_item_available(app, row, *i, path, node)) {
-                continue;
-            }
-            if drawn {
-                ui.separator();
-            }
-            drawn = true;
-            for &item in group.iter() {
-                if folder_item_available(app, row, item, path, node) {
-                    folder_item(app, ui, row, item, path, node, (&name, &label));
-                }
+pub(super) fn disk_folder_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, row: FolderRow, path: &str, node: Option<&FolderNode>) {
+    let name = std::path::Path::new(path).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string());
+    // what dialogs call it: the last two names, so same-named folders are told apart
+    let label = lightcraft_catalog::folders::folder_label(path);
+    let mut drawn = false;
+    for group in folder_menu_groups(row) {
+        if !group.iter().any(|i| folder_item_available(app, row, *i, path, node)) {
+            continue;
+        }
+        if drawn {
+            rule(ui);
+        }
+        drawn = true;
+        for &item in group.iter() {
+            if folder_item_available(app, row, item, path, node) {
+                folder_item(app, ui, row, item, path, node, (&name, &label));
             }
         }
-    });
+    }
 }
 
 /// Whether `item` is drawn at all: what this host can't do, a row that needs a Folders node when it
@@ -699,10 +626,9 @@ fn folder_item(
                 locate_missing_item(app, ui, n);
             }
         }
+        FolderItem::FindMissingHere => find_missing_here_item(app, ui, path, row == FolderRow::Library),
         FolderItem::NewFolder => {
-            let r = ui.button(crate::i18n::tr("New Folder on Disk…"));
-            register(ui, "folderNewFolder", r.rect);
-            if r.clicked() {
+            if entry("folder", crate::i18n::tr("New Folder on Disk…")).widget("folderNewFolder").show(ui) {
                 app.ui.dialog = Some(crate::state::Dialog::TextPrompt {
                     title: crate::i18n::tr_format!("New Folder in “{name}”", name = label),
                     hint: "Folder name (created on disk)".into(),
@@ -711,13 +637,10 @@ fn folder_item(
                     params: json!({"parent": path}),
                     key: "name".into(),
                 });
-                ui.close();
             }
         }
         FolderItem::Rename => {
-            let r = ui.button(crate::i18n::tr("Rename Folder…"));
-            register(ui, "folderRename", r.rect);
-            if r.clicked() {
+            if entry("folder", crate::i18n::tr("Rename Folder…")).widget("folderRename").show(ui) {
                 app.ui.dialog = Some(crate::state::Dialog::TextPrompt {
                     title: crate::i18n::tr_format!("Rename “{name}”", name = label),
                     hint: "Folder name (renamed on disk; its photos follow)".into(),
@@ -726,20 +649,19 @@ fn folder_item(
                     params: json!({"path": path}),
                     key: "name".into(),
                 });
-                ui.close();
             }
         }
         FolderItem::Move => move_folder_item(app, ui, path),
         FolderItem::MovePhotosHere => {
-            let r = ui
-                .add_enabled(!app.session.selection.ids.is_empty(), egui::Button::new(crate::i18n::tr("Move Selected Photos Here")))
-                .on_hover_text(crate::i18n::tr("Moves the files and their XMP sidecars into this folder; never overwrites"))
-                .on_disabled_hover_text(crate::i18n::tr("Select the photos to move in the grid first"));
-            register(ui, "folderMovePhotosHere", r.rect);
-            if r.clicked() {
+            if entry("folder", crate::i18n::tr("Move Selected Photos Here"))
+                .tip(crate::i18n::tr("Moves the files and their XMP sidecars into this folder; never overwrites"))
+                .disabled_tip(crate::i18n::tr("Select the photos to move in the grid first"))
+                .enabled(!app.session.selection.ids.is_empty())
+                .widget("folderMovePhotosHere")
+                .show(ui)
+            {
                 let named = crate::destination::folder(&app.caches.folder_tree(&app.session.catalog), path);
                 move_photos_here(app, ui.ctx(), None, path, &named);
-                ui.close();
             }
         }
         FolderItem::ColorLabel => {
@@ -747,63 +669,65 @@ fn folder_item(
                 folder_label_menu(app, ui, n);
             }
         }
-        FolderItem::Reveal => {
-            let r = ui.button(crate::i18n::tr(crate::menus::reveal_label()));
-            register(ui, "folderReveal", r.rect);
-            if r.clicked() {
-                if let Some(Err(e)) = app.services.reveal.as_mut().map(|f| f(path)) {
-                    app.toast(ui.ctx(), e);
-                }
-                ui.close();
-            }
-        }
+        FolderItem::Reveal => reveal_item(app, ui, path),
         FolderItem::KeepInLocal => {
             let (top, transient) = match row {
                 FolderRow::Local { top, transient } => (top, transient),
                 _ => (false, false),
             };
             // a place already kept at the top of Local has nothing to add
-            let r = ui
-                .add_enabled(!top || transient, egui::Button::new(crate::i18n::tr(if top { "Keep in Local" } else { "Add to Local" })))
-                .on_hover_text(crate::i18n::tr("List this folder in Local from now on"))
-                .on_disabled_hover_text(crate::i18n::tr("This place is kept in Local already"));
-            register(ui, "folderKeepInLocal", r.rect);
-            if r.clicked() {
-                if let Err(e) = app.run("local.addRoot", json!({"path": path})) {
-                    app.toast(ui.ctx(), e);
-                }
-                ui.close();
+            if entry("folder", crate::i18n::tr(if top { "Keep in Local" } else { "Add to Local" }))
+                .tip(crate::i18n::tr("List this folder in Local from now on"))
+                .disabled_tip(crate::i18n::tr("This place is kept in Local already"))
+                .enabled(!top || transient)
+                .widget("folderKeepInLocal")
+                .show(ui)
+                && let Err(e) = app.run("local.addRoot", json!({"path": path}))
+            {
+                app.toast(ui.ctx(), e);
             }
         }
         FolderItem::RemoveFromLocal => {
-            let top = matches!(row, FolderRow::Local { top: true, .. });
-            let r = ui
-                .add_enabled(top, egui::Button::new(crate::i18n::tr("Remove from Local")))
-                .on_hover_text(crate::i18n::tr("Hides this shortcut only; the folder and its photos stay as they are"))
-                .on_disabled_hover_text(crate::i18n::tr("Only a place at the top of Local can be removed from it"));
-            register(ui, "folderRemoveFromLocal", r.rect);
-            if r.clicked() {
-                if let Err(e) = app.run("local.hide", json!({"path": path})) {
-                    app.toast(ui.ctx(), e);
-                }
-                ui.close();
+            if entry("folder", crate::i18n::tr("Remove from Local"))
+                .tip(crate::i18n::tr("Hides this shortcut only; the folder and its photos stay as they are"))
+                .disabled_tip(crate::i18n::tr("Only a place at the top of Local can be removed from it"))
+                .enabled(matches!(row, FolderRow::Local { top: true, .. }))
+                .widget("folderRemoveFromLocal")
+                .show(ui)
+                && let Err(e) = app.run("local.hide", json!({"path": path}))
+            {
+                app.toast(ui.ctx(), e);
             }
         }
         FolderItem::RemoveFromLibrary | FolderItem::RemoveDisk => {
             let Some(n) = node else { return };
             let disk = item == FolderItem::RemoveDisk;
             let (text, hint) = if disk {
-                ("Remove Disk from Library…", "Moves every photo imported from this disk to Recently Deleted; no file is touched")
+                (
+                    crate::i18n::tr("Remove Disk from Library…"),
+                    crate::i18n::tr("Moves every photo imported from this disk to Recently Deleted; no file is touched"),
+                )
             } else {
-                ("Remove from Library…", "Moves the photos imported from this folder to Recently Deleted; no file is touched")
+                (
+                    crate::i18n::tr("Remove from Library…"),
+                    crate::i18n::tr("Moves the photos imported from this folder to Recently Deleted; no file is touched"),
+                )
             };
-            let r = ui.button(crate::i18n::tr(text)).on_hover_text(crate::i18n::tr(hint));
-            register(ui, "folderRemove", r.rect);
-            if r.clicked() {
+            if entry("folder", text).tip(hint).widget("folderRemove").show(ui) {
                 let name = if disk { n.name.clone() } else { label.to_string() };
                 app.ui.dialog = Some(crate::state::Dialog::RemoveFolder { path: n.path.clone(), name, count: n.count, disk });
-                ui.close();
             }
         }
+    }
+}
+
+/// Show in Finder / Explorer, where the host can. On Linux the reveal runs on a worker thread
+/// (`menus::reveal_path`), so a slow D-Bus call or opener never holds the window, and its error
+/// is toasted; elsewhere it runs in place, and its error is toasted too.
+fn reveal_item(app: &mut LightcraftApp, ui: &mut egui::Ui, path: &str) {
+    if entry("folder", crate::i18n::tr(crate::menus::reveal_label())).widget("folder:showInFileManager").show(ui)
+        && let Err(e) = crate::menus::reveal_path(app, path)
+    {
+        app.toast(ui.ctx(), e);
     }
 }

@@ -238,9 +238,9 @@ mod tests {
     #[ignore = "needs the real download: set LC_DENOISE_DTMODEL"]
     fn the_real_download_gives_the_model_it_should() {
         let Some(path) = std::env::var_os("LC_DENOISE_DTMODEL") else { return };
-        let known = crate::known::find("rawnind-bayer").unwrap();
-        let (d, entry) = (known.download.unwrap(), known.entry.unwrap());
-        assert_eq!(crate::hash::sha256_file(Path::new(&path)).unwrap(), d.sha256);
+        let hash = crate::hash::sha256_file(Path::new(&path)).unwrap();
+        let known = crate::known::by_archive_sha256(&hash).unwrap();
+        let entry = known.entry.unwrap();
         let out = temp("real.onnx");
         let n = extract(Path::new(&path), entry, &out, crate::manifest::MAX_MODEL_BYTES).unwrap();
         assert_eq!(Some(n), known.manifest.size_bytes);
