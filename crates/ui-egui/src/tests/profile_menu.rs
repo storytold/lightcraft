@@ -263,6 +263,7 @@ fn a_lut_profile_in_a_folder_named_like_the_camera_profiles_group_stays_in_the_m
         group: group.into(),
         file: String::new(),
         look: None,
+        imported_as: None,
     };
     p.publish(&mut app.session.media.imported_profiles, None, None);
     app.session.lut_profiles.push(p);
