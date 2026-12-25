@@ -169,6 +169,11 @@ impl Look {
         h.finish()
     }
 
+    /// The unclamped offset this look adds to control `id` at strength `k`.
+    fn delta(&self, id: &str, k: f64) -> f64 {
+        self.deltas.iter().find(|(cid, _)| *cid == id).map_or(0.0, |(_, d)| d * k)
+    }
+
     /// `s` with this look applied at `k` (the Amount as a fraction, 0–2). Returns whether it put anything in them: a
     /// slider, black and white, a vignette style, or a point curve where the photo had none of its own.
     fn apply(&self, s: &mut DevelopSettings, k: f64) -> bool {
@@ -268,6 +273,42 @@ pub fn resolve<'a>(s: &'a DevelopSettings, info: &crate::SourceInfo) -> (Cow<'a,
     // (what the look put in, recorded where it is applied: see `Look::applied_to`)
     let applied = look.apply(&mut out, k);
     (Cow::Owned(out), applied)
+}
+
+/// The unclamped offsets that `s`'s profile (built-in or imported from `info`) adds to zero-default
+/// controls `ids` at `s.profile.amount`, in the same order. Zero for controls the profile doesn't move.
+pub(crate) fn slider_deltas<const N: usize>(s: &DevelopSettings, info: &crate::SourceInfo, ids: [&str; N]) -> [f64; N] {
+    let id = s.profile.id.as_str();
+    let imported = info.profiles.get(id);
+    if (id.is_empty() || id == "lc.color") && imported.is_none() {
+        return [0.0; N];
+    }
+    let mut out = if id.is_empty() || id == "lc.color" || s.profile.amount <= 0.0 {
+        [0.0; N]
+    } else {
+        let base = DevelopSettings { profile: s.profile.clone(), ..DevelopSettings::default() };
+        let craft = crate::bridge::to_craft_settings(&base);
+        match craft_develop::profiles::effective(&craft) {
+            Cow::Borrowed(_) => [0.0; N],
+            Cow::Owned(m) => {
+                let mut e = base;
+                crate::bridge::apply_craft_profile_fields(&mut e, &m);
+                ids.map(|cid| controls::get(&e, cid).unwrap_or(0.0))
+            }
+        }
+    };
+    if let Some(p) = imported {
+        let k = p.look_strength(s.profile.amount);
+        if let Some(look) = p.look.as_ref().filter(|_| k > 0.0) {
+            for (slot, cid) in out.iter_mut().zip(ids) {
+                let d = look.delta(cid, k);
+                if d.is_finite() {
+                    *slot += d;
+                }
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
