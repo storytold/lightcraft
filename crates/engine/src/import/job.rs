@@ -1708,7 +1708,7 @@ impl Session {
         let small = crate::media::RenderJob {
             request_id: 0,
             cache_generation: self.media.rendered.generation(),
-            profiles: crate::camera_profiles::profiles_key(),
+            profiles: None,
             source_key: None,
             photo: id,
             level,

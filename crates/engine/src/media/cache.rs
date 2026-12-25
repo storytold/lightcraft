@@ -369,12 +369,13 @@ impl MediaCache {
         }
     }
 
-    pub(crate) fn insert_source(&mut self, id: PhotoId, level: SourceLevel, img: DecodedSource) {
+    /// Keep `img` for `id`. `false`: it isn't kept, the camera profiles changed since it was decoded.
+    pub(crate) fn insert_source(&mut self, id: PhotoId, level: SourceLevel, img: DecodedSource) -> bool {
         let profiles = crate::camera_profiles::profiles_key();
         self.follow_profiles(profiles);
         // (the profiles changed while it was decoded: good for the caller that asked then, not for the next one)
         if !img.fits_profiles(profiles) {
-            return;
+            return false;
         }
         let tick = lightcraft_preview::next_tick();
         match level {
@@ -411,6 +412,7 @@ impl MediaCache {
             }
         }
         self.enforce_budget();
+        true
     }
 
     /// Forget a photo's decoded sources (e.g. after its file changed).

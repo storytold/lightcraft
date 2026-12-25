@@ -168,7 +168,13 @@ impl crate::Session {
         apply_crop: bool,
         thumb_bucket: Option<usize>,
     ) -> Option<RenderJob> {
-        crate::camera_profiles::steady(|| self.build_job_once(id, max_w, max_h, before, apply_crop, thumb_bucket))
+        self.steady_job(|s| s.build_job_once(id, max_w, max_h, before, apply_crop, thumb_bucket))
+    }
+
+    /// The job `make` makes, its source and its keys all by the same camera profiles, which it then says it stands for.
+    fn steady_job(&mut self, mut make: impl FnMut(&mut Self) -> Option<RenderJob>) -> Option<RenderJob> {
+        let (job, profiles) = crate::camera_profiles::steady(|| make(self));
+        job.map(|job| RenderJob { profiles, ..job })
     }
 
     fn build_job_once(
@@ -255,7 +261,7 @@ impl crate::Session {
         Some(RenderJob {
             request_id: 0,
             cache_generation: self.media.rendered.generation(),
-            profiles: crate::camera_profiles::profiles_key(),
+            profiles: None,
             source_key: Some(source_key),
             photo: id,
             level,
@@ -284,7 +290,7 @@ impl crate::Session {
     /// A render of `id` with `settings` in place of its own, fitting `max_w × max_h` (the loupe's
     /// temporary preview while hovering a preset or profile; nothing is committed or cached).
     pub fn preview_job(&mut self, id: PhotoId, max_w: usize, max_h: usize, apply_crop: bool, settings: &DevelopSettings) -> Option<RenderJob> {
-        crate::camera_profiles::steady(|| self.preview_job_once(id, max_w, max_h, apply_crop, settings))
+        self.steady_job(|s| s.preview_job_once(id, max_w, max_h, apply_crop, settings))
     }
 
     fn preview_job_once(&mut self, id: PhotoId, max_w: usize, max_h: usize, apply_crop: bool, settings: &DevelopSettings) -> Option<RenderJob> {
@@ -363,7 +369,7 @@ impl crate::Session {
     /// hash, so a variant renders once; `key` is derived from the same hash, so a frontend can
     /// keep one texture per variant.
     pub fn variant_job(&mut self, id: PhotoId, settings: &DevelopSettings, edge: usize) -> Option<RenderJob> {
-        crate::camera_profiles::steady(|| self.variant_job_once(id, settings, edge))
+        self.steady_job(|s| s.variant_job_once(id, settings, edge))
     }
 
     fn variant_job_once(&mut self, id: PhotoId, settings: &DevelopSettings, edge: usize) -> Option<RenderJob> {
@@ -388,7 +394,7 @@ impl crate::Session {
         Some(RenderJob {
             request_id: 0,
             cache_generation: self.media.rendered.generation(),
-            profiles: crate::camera_profiles::profiles_key(),
+            profiles: None,
             source_key: Some(super::quick::source_identity(&p, &settings)),
             photo: id,
             level,
@@ -424,7 +430,7 @@ impl crate::Session {
     /// library's thumbnail cache on disk) like [`Self::variant_job`], and `key` likewise follows
     /// the content: a later launch shows the tile without reading the original.
     pub fn face_job(&mut self, id: PhotoId, face: lightcraft_geom::Rect, edge: usize) -> Option<RenderJob> {
-        crate::camera_profiles::steady(|| self.face_job_once(id, face, edge))
+        self.steady_job(|s| s.face_job_once(id, face, edge))
     }
 
     fn face_job_once(&mut self, id: PhotoId, face: lightcraft_geom::Rect, edge: usize) -> Option<RenderJob> {
@@ -463,7 +469,7 @@ impl crate::Session {
         Some(RenderJob {
             request_id: 0,
             cache_generation: self.media.rendered.generation(),
-            profiles: crate::camera_profiles::profiles_key(),
+            profiles: None,
             source_key: Some(super::quick::source_identity(&p, &settings)),
             photo: id,
             level,
@@ -571,7 +577,7 @@ impl crate::Session {
     }
 
     pub(crate) fn queued_loupe_job(&mut self, id: PhotoId, max_w: usize, max_h: usize, apply_crop: bool) -> Option<RenderJob> {
-        crate::camera_profiles::steady(|| self.queued_loupe_job_once(id, max_w, max_h, apply_crop))
+        self.steady_job(|s| s.queued_loupe_job_once(id, max_w, max_h, apply_crop))
     }
 
     fn queued_loupe_job_once(&mut self, id: PhotoId, max_w: usize, max_h: usize, apply_crop: bool) -> Option<RenderJob> {
@@ -860,8 +866,7 @@ impl crate::Session {
         if src.denoised.as_ref().map(|t| &t.product_key) != self.media.denoise.spec(id).map(|s| &s.key) {
             return false;
         }
-        self.media.insert_source(id, level, src);
-        true
+        self.media.insert_source(id, level, src)
     }
 
     /// What photo `p` renders `src` against, as its decoder saw it.
@@ -1192,8 +1197,7 @@ impl crate::Session {
     /// balance), as [`Session::sources_with`] does for its own: [`FrameRead::learned`] of each read. One made before the
     /// camera profiles changed is left out ([`super::source::DecodedSource::file_facts`]).
     pub(crate) fn learn_from_reads(&mut self, learned: &[LearnedFacts]) {
-        let profiles = crate::camera_profiles::profiles_key();
-        for facts in learned.iter().filter(|f| f.profiles == profiles) {
+        for facts in learned.iter().filter(|f| f.still_hold()) {
             self.learn_as_shot_wb(facts.id, &facts.info);
         }
     }
@@ -1203,8 +1207,15 @@ impl crate::Session {
 pub(crate) struct LearnedFacts {
     id: PhotoId,
     info: SourceInfo,
-    /// [`super::source::DecodedSource::profiles`].
-    profiles: u64,
+    /// [`super::source::DecodedSource::developed_with`].
+    profiles: Option<u64>,
+}
+
+impl LearnedFacts {
+    /// Whether the camera profiles are still those the file was read with, if it was with any.
+    pub(crate) fn still_hold(&self) -> bool {
+        self.profiles.is_none_or(|profiles| profiles == crate::camera_profiles::profiles_key())
+    }
 }
 
 /// One photo's read of a source at a level, made ready by [`Session::frame_reads`] to run without the session.
@@ -1222,7 +1233,7 @@ impl FrameRead {
     /// What `source`, this read's, can teach the catalog.
     pub fn learned(&self, source: &super::source::DecodedSource) -> Option<LearnedFacts> {
         let info = source.info.clone().filter(|_| self.learns)?;
-        Some(LearnedFacts { id: self.id, info, profiles: source.profiles })
+        Some(LearnedFacts { id: self.id, info, profiles: source.developed_with() })
     }
 
     /// Decode the source.

@@ -300,16 +300,21 @@ pub(crate) fn profiles_key() -> u64 {
 }
 
 /// What `make` makes, all of it by the same camera profiles: a render job picks a decoded source and then works out the
-/// keys its picture is kept under, and the profiles could change in between. It is then made again (once is enough: the
-/// next change is seen [`RESCAN_EVERY`] later).
-pub(crate) fn steady<T>(make: impl FnMut() -> T) -> T {
+/// keys its picture is kept under, and the profiles could change in between. It is then made again, once. With the
+/// [`profiles_key`] of those profiles: `None` when they changed during the second making too.
+pub(crate) fn steady<T>(make: impl FnMut() -> T) -> (T, Option<u64>) {
     steady_by(profiles_key, make)
 }
 
-fn steady_by<T>(mut key: impl FnMut() -> u64, mut make: impl FnMut() -> T) -> T {
+fn steady_by<T>(mut key: impl FnMut() -> u64, mut make: impl FnMut() -> T) -> (T, Option<u64>) {
     let before = key();
     let made = make();
-    if key() == before { made } else { make() }
+    let after = key();
+    if after == before {
+        return (made, Some(after));
+    }
+    let made = make();
+    (made, Some(after).filter(|after| key() == *after))
 }
 
 /// [`cache_key`] for `directory` as of `now`.
@@ -485,15 +490,20 @@ mod tests {
     #[test]
     fn what_the_profiles_change_under_is_made_again() {
         let key = std::cell::Cell::new(1);
-        let (source, kept_under) = steady_by(
-            || key.get(),
-            || {
-                let source = key.get();
-                key.set(2);
-                (source, key.get())
-            },
-        );
-        assert_eq!(source, kept_under, "both by the same profiles");
+        let made_while_it_becomes = |to: &dyn Fn(u64) -> u64| {
+            steady_by(
+                || key.get(),
+                || {
+                    let source = key.get();
+                    key.set(to(source));
+                    (source, key.get())
+                },
+            )
+        };
+        let ((source, kept_under), profiles) = made_while_it_becomes(&|_| 2);
+        assert_eq!((source, profiles), (kept_under, Some(source)), "all by the same profiles");
+        let ((source, kept_under), profiles) = made_while_it_becomes(&|now| now + 1);
+        assert!(source != kept_under && profiles.is_none(), "changed both times: it stands for no profiles");
     }
 
     /// Through the loads themselves: a new profile is saved while they read the file.
@@ -574,6 +584,27 @@ mod tests {
             for (generation, (cache, key)) in slots {
                 assert_eq!(cache.get_at(generation, key).is_none(), newer_since);
             }
+            // Build Previews writes its pictures itself: such a photo is not built
+            for force in [false, true] {
+                save_newer().unwrap();
+                let jobs = crate::cmd::previews::jobs_for(session, raw, Some(64));
+                if newer_since {
+                    save_newer().unwrap();
+                }
+                assert_eq!(crate::cmd::previews::run_photo(jobs, force), !newer_since, "force: {force}");
+            }
+        }
+
+        // what a worker read teaches the catalog, unless the profiles changed since; a smart preview has none
+        for (from_proxy, newer_since) in [(false, false), (false, true), (true, true)] {
+            let read = session.frame_reads(&[(raw, None)], level).remove(0);
+            let mut source = read.load().unwrap();
+            source.from_proxy = from_proxy;
+            let learned = read.learned(&source).unwrap();
+            if newer_since {
+                save_newer().unwrap();
+            }
+            assert_eq!(learned.still_hold(), from_proxy || !newer_since);
         }
     }
 

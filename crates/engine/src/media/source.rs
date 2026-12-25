@@ -237,7 +237,13 @@ impl DecodedSource {
     /// Whether this source can stand for one decoded with the camera profiles `key` stands for: a raw decode must match
     /// them, nothing else is developed with one.
     pub fn fits_profiles(&self, key: u64) -> bool {
-        self.profiles == key || self.from_proxy || !self.info.as_ref().is_some_and(|i| i.raw)
+        self.developed_with().is_none_or(|profiles| profiles == key)
+    }
+
+    /// The camera profiles a raw was decoded with. `None` for a source that is developed with none.
+    pub(crate) fn developed_with(&self) -> Option<u64> {
+        let raw = !self.from_proxy && self.info.as_ref().is_some_and(|i| i.raw);
+        raw.then_some(self.profiles)
     }
 
     /// What the decode read of the photo's file, to correct the catalog with. None when the camera profiles changed since

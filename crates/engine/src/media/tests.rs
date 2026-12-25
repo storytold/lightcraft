@@ -525,7 +525,7 @@ fn a_build_from_a_smart_preview_fallback_keeps_nothing() {
     let job = fallback_job(&dir);
     let (thumb_cache, thumb_key) = job.cache.clone().unwrap();
     let (view_cache, view_key) = job.view_cache.clone().unwrap();
-    assert!(!crate::cmd::previews::run_photo(vec![job]));
+    assert!(!crate::cmd::previews::run_photo(vec![job], false));
     assert!(thumb_cache.get(thumb_key).is_none());
     assert!(view_cache.get(view_key).is_none());
 }
