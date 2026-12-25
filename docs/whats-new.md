@@ -37,6 +37,12 @@
 - Filters such as **Edited** and **Unedited**, sorting by **Edit Date** and smart albums that depend on
   edits still update as you drag. Photo Grid adjusts its rows when cropping or rotating changes a photo's shape.
 
+### Run face models on the CPU only, chosen during a check
+- When the switch was turned on while LightCraft was still checking the GPU for a face model, the model ran on the GPU
+  anyway once the check ended. It now stays on the CPU.
+- The check of a recognition model that was replaced meanwhile no longer decides what **Settings** and `faces.gpu` say
+  about the new one.
+
 ### Rotating a photo with faces no longer rewrites the whole face file
 - After Rotate Left/Right on a photo with recognized faces, LightCraft wrote the library's whole face file again,
   hundreds of megabytes in a big library, while the window waited. It now adds only what changed.
