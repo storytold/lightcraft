@@ -75,6 +75,9 @@ struct RenderWork {
     /// The export asks for alpha and the file can carry it (as charged to its weight): if the source
     /// has transparency, the render stays on the CPU (`develop_image` skips the GPU for it).
     keeps_alpha: bool,
+    /// Why the export is refused if the decoded source turns out to have transparency that is kept:
+    /// with its alpha planes it needs more memory than the computer has.
+    alpha_refusal: Option<String>,
     meta: Option<Metadata>,
     opts: ExportOptions,
     /// The location is removed because the saved locations aren't all known: why (as in [`Work::File`]).
@@ -90,12 +93,15 @@ impl RenderWork {
         file_name: String,
         before_develop: &mut dyn FnMut() -> Result<bool, String>,
     ) -> Result<impl FnOnce() -> Result<Exported, String> + use<>, String> {
-        let RenderWork { mut job, hdr_job, warn_on_proxy, keeps_alpha: _, meta, opts, locations_unknown } = self;
+        let RenderWork { mut job, hdr_job, warn_on_proxy, keeps_alpha: _, alpha_refusal, meta, opts, locations_unknown } = self;
         job.request.omit_deep_preview = hdr_job.is_none();
         let deep_only = job.request.deep_only();
         // A job with its source already loaded does not return it again in the result.
         let loaded_proxy = matches!(&job.source, crate::media::SourceRef::Loaded(s) if s.from_proxy);
-        let result = job.run_staged(before_develop);
+        let result = job.run_staged(&mut |transparent| match &alpha_refusal {
+            Some(why) if transparent => Err(why.clone()),
+            _ => before_develop(),
+        });
         let r = result.rendered?;
         let used_proxy = loaded_proxy || result.loaded.as_ref().is_some_and(|s| s.from_proxy);
         let transparency_warning = (warn_on_proxy && used_proxy).then_some(SMART_PREVIEW_TRANSPARENCY);
@@ -357,12 +363,17 @@ fn prepare_guarded(
         job.key ^= 0x86e2_fadc_0917_b435;
         let spot_copies = session.catalog.photo(id).map_or(0, |p| spot_snapshot_bytes(p, &job.settings, job.request.apply_crop, (w, h)));
         let weight = render_weight(full_px, long, job.level, w.saturating_mul(h)).saturating_add(spot_copies);
-        // a file that can carry transparency, exported to a format that keeps it: its alpha planes too
-        // (whether it has any is only known once it is decoded)
-        let weight = if alpha && alpha_file { weight.saturating_add(alpha_weight(full_px, long, job.level, w.saturating_mul(h))) } else { weight };
-        if let Some(why) = too_big_for_memory((w, h), native_px, weight, crate::memory::total_ram()) {
+        // Whether the source has transparency is only known once it is decoded. So refuse here only what
+        // the opaque render can't hold; the render refuses a source with transparency that needs too much.
+        let ram = crate::memory::total_ram();
+        if let Some(why) = too_big_for_memory((w, h), native_px, weight, ram) {
             return Err(format!("{label}: {why}"));
         }
+        let with_alpha = weight.saturating_add(alpha_weight(full_px, long, job.level, w.saturating_mul(h)));
+        let alpha_refusal = too_big_for_memory((w, h), native_px, with_alpha, ram).map(|why| format!("{label}: {why}"));
+        // a file that can carry transparency, exported to a format that keeps it, is scheduled with its
+        // alpha planes
+        let weight = if alpha && alpha_file { with_alpha } else { weight };
         let hdr_job = if gain_map {
             let mut hdr = session.export_job(id, w, h, o.effective_space(), OutputDepth::F32Hdr)?;
             hdr.request.exact_size = true;
@@ -377,6 +388,7 @@ fn prepare_guarded(
                 hdr_job,
                 warn_on_proxy: alpha && alpha_file,
                 keeps_alpha: alpha && alpha_file,
+                alpha_refusal,
                 meta,
                 opts,
                 locations_unknown,

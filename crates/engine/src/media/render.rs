@@ -346,8 +346,9 @@ impl RenderJob {
     /// (the GPU's) for the develop step only. It says whether the GPU may be used for this render:
     /// `false` renders on the CPU, whatever the GPU's state when the render starts. Its error is
     /// this job's failure, and so is the app closing while it ran. It does not run when the job
-    /// ends before developing.
-    pub(crate) fn run_staged(self, before_develop: &mut dyn FnMut() -> Result<bool, String>) -> RenderResult {
+    /// ends before developing. It is told whether this render keeps the source's transparency,
+    /// which is only known once the source is loaded.
+    pub(crate) fn run_staged(self, before_develop: &mut dyn FnMut(bool) -> Result<bool, String>) -> RenderResult {
         self.run_checked(false, Some(before_develop))
     }
 
@@ -356,7 +357,7 @@ impl RenderJob {
         self.run_checked(true, None)
     }
 
-    fn run_checked(self, require_thumbnail: bool, before_develop: Option<&mut dyn FnMut() -> Result<bool, String>>) -> RenderResult {
+    fn run_checked(self, require_thumbnail: bool, before_develop: Option<&mut dyn FnMut(bool) -> Result<bool, String>>) -> RenderResult {
         let failed = self.failed(String::new());
         crate::guard::catch("the render", || self.run_unguarded(require_thumbnail, before_develop))
             .unwrap_or_else(|e| RenderResult { rendered: Err(e), ..failed })
@@ -392,7 +393,7 @@ impl RenderJob {
     }
 
     /// [`Self::run_photo`], composed into its slide when this is a slide job (inside [`Self::run`]'s guard).
-    fn run_unguarded(self, require_thumbnail: bool, before_develop: Option<&mut dyn FnMut() -> Result<bool, String>>) -> RenderResult {
+    fn run_unguarded(self, require_thumbnail: bool, before_develop: Option<&mut dyn FnMut(bool) -> Result<bool, String>>) -> RenderResult {
         let slide = self.slide.clone();
         let mut r = self.run_photo(require_thumbnail, before_develop);
         if let (Some(slide), Ok(rendered)) = (slide, r.rendered.as_mut()) {
@@ -433,7 +434,7 @@ impl RenderJob {
     }
 
     /// The photo's render (without slide composition).
-    fn run_photo(mut self, require_thumbnail: bool, mut before_develop: Option<&mut dyn FnMut() -> Result<bool, String>>) -> RenderResult {
+    fn run_photo(mut self, require_thumbnail: bool, mut before_develop: Option<&mut dyn FnMut(bool) -> Result<bool, String>>) -> RenderResult {
         let keep_thumbnail = |cache: &PreviewCache, key, image| {
             if !cache.put_at(self.cache_generation, key, image) && require_thumbnail {
                 log::warn!("building previews: the grid thumbnail could not be kept");
@@ -621,7 +622,7 @@ impl RenderJob {
                     && let Some(hook) = before_develop.as_mut()
                 {
                     // (the app may have started closing while the hook waited)
-                    match hook().and_then(|allowed| closing().map_or(Ok(allowed), Err)) {
+                    match hook(request.alpha).and_then(|allowed| closing().map_or(Ok(allowed), Err)) {
                         Ok(allowed) => gpu_allowed = allowed,
                         Err(e) => {
                             return RenderResult {
