@@ -130,6 +130,16 @@ fn the_merge_dialog_counts_a_photo_and_its_virtual_copy_once() {
     h.settle(T);
     let alone = crate::merge::open(&mut h.app, "merge.hdr");
     assert!(alone.is_err() && h.app.ui.dialog.is_none(), "one photo is too few: {alone:?}");
+    // the menu items stay enabled for the two, and no menu or shortcut shows a merge command's error: the refusal is
+    // toasted where it is made, for the dialog and for the "with Last Settings" commands
+    for id in ["dialog.mergeHdr", "dialog.mergePanorama", "dialog.mergeHdrPanorama", "merge.hdrLast", "merge.panoramaLast", "merge.hdrPanoramaLast"] {
+        h.app.ui.toast = None;
+        assert!(h.app.run(id, json!({})).is_err(), "{id} refuses a photo and its copy");
+        let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone());
+        assert_eq!(toast.as_deref(), Some("select at least 2 photos to merge"), "{id} says why");
+        assert!(h.app.ui.dialog.is_none() && h.app.merge.final_task.is_none(), "{id} starts nothing");
+    }
+    h.app.ui.toast = None;
     h.app.session.execute("library.select", &json!({"ids": [ids[0], copy, ids[1]]})).unwrap();
     crate::merge::open(&mut h.app, "merge.hdr").unwrap();
     assert!(h.app.merge.ids.len() < h.app.session.selected().len(), "the copy is not counted");
