@@ -80,12 +80,13 @@ impl<T: Copy + Default> Image<T> {
     pub fn get(&self, x: usize, y: usize) -> T {
         self.data[y * self.width + x]
     }
-    /// Clamped access (edge extension).
+    /// Clamped access (edge extension). An image with no pixels has none to extend: it reads
+    /// `T::default()`, as does a buffer shorter than its size where it runs out.
     #[inline]
     pub fn get_clamped(&self, x: isize, y: isize) -> T {
-        let x = x.clamp(0, self.width as isize - 1) as usize;
-        let y = y.clamp(0, self.height as isize - 1) as usize;
-        self.data[y * self.width + x]
+        let x = x.max(0).unsigned_abs().min(self.width.saturating_sub(1));
+        let y = y.max(0).unsigned_abs().min(self.height.saturating_sub(1));
+        self.data.get(y.wrapping_mul(self.width).wrapping_add(x)).copied().unwrap_or_default()
     }
     #[inline]
     pub fn set(&mut self, x: usize, y: usize, v: T) {
@@ -145,18 +146,24 @@ impl<T: Copy + Default> Image<T> {
         });
         out
     }
-    /// Per-pixel combination of two images of the same size (row-parallel).
+    /// Per-pixel combination of two images of the same size (row-parallel). Images of different
+    /// sizes are combined where both have pixels: the result is their overlap (from the top-left),
+    /// never a picture with pixels made up where one of them has none.
     pub fn zip_map<U: Copy + Default + Sync, V: Copy + Default + Send>(&self, other: &Image<U>, f: impl Fn(T, U) -> V + Sync + Send) -> Image<V>
     where
         T: Sync,
     {
-        assert_eq!((self.width, self.height), (other.width, other.height), "zip_map: size mismatch");
-        let mut out = Image::<V>::new(self.width, self.height);
-        let w = self.width;
+        // rows a buffer really holds (a buffer shorter than its size holds fewer)
+        let rows = |w: usize, h: usize, len: usize| len.checked_div(w).map_or(0, |held| h.min(held));
+        let w = self.width.min(other.width);
+        let h = rows(self.width, self.height, self.data.len()).min(rows(other.width, other.height, other.data.len()));
+        let mut out = Image::<V>::new(w, h);
         par_rows(&mut out.data, w, |y, row| {
-            let (a, b) = (&self.data[y * w..(y + 1) * w], &other.data[y * w..(y + 1) * w]);
-            for ((o, s), t) in row.iter_mut().zip(a).zip(b) {
-                *o = f(*s, *t);
+            let at = |stride: usize| y * stride..y * stride + w;
+            if let (Some(a), Some(b)) = (self.data.get(at(self.width)), other.data.get(at(other.width))) {
+                for ((o, s), t) in row.iter_mut().zip(a).zip(b) {
+                    *o = f(*s, *t);
+                }
             }
         });
         out
@@ -337,6 +344,39 @@ impl Rgba8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #4790: clamping into an image with no pixels asked `clamp(0, -1)`, a panic.
+    #[test]
+    fn get_clamped_reads_a_default_from_an_image_with_no_pixels() {
+        for (w, h) in [(0, 0), (0, 5), (5, 0)] {
+            let img = Plane::filled(w, h, 1.0);
+            for (x, y) in [(0, 0), (-3, 2), (7, -1), (isize::MIN, isize::MAX)] {
+                assert_eq!(img.get_clamped(x, y), 0.0);
+            }
+        }
+        let img = Plane::from_fn(3, 2, |x, y| (x + 10 * y) as f32);
+        assert_eq!(img.get_clamped(-5, -5), img.get(0, 0), "edges still extend");
+        assert_eq!(img.get_clamped(9, 9), img.get(2, 1));
+        assert_eq!(img.get_clamped(isize::MAX, isize::MIN), img.get(2, 0));
+    }
+
+    /// Issue #4790: `zip_map` asserted equal sizes (a panic). Images of different sizes are now
+    /// combined over their overlap, and nothing outside it is made up.
+    #[test]
+    fn zip_map_of_images_of_different_sizes_combines_their_overlap() {
+        let a = Plane::from_fn(4, 3, |x, y| (x + 10 * y) as f32);
+        let short = Plane { width: 4, height: 3, data: vec![0.0; 5] };
+        for b in [Plane::filled(2, 2, 0.0), Plane::filled(6, 5, 0.0), Plane::filled(3, 4, 0.0), short, Plane::new(0, 7)] {
+            let c = a.zip_map(&b, |x, y| x + y);
+            assert!(c.width <= a.width.min(b.width) && c.height <= a.height.min(b.height), "inside both");
+            assert_eq!(c.data.len(), c.width * c.height);
+            assert!((0..c.height).all(|y| (0..c.width).all(|x| c.get(x, y) == a.get(x, y))), "every pixel is a real pair");
+        }
+        let same = a.zip_map(&Plane::filled(4, 3, 1.0), |x, y| x + y);
+        assert_eq!((same.width, same.height), (a.width, a.height));
+        assert!(same.data.iter().zip(&a.data).all(|(c, v)| *c == v + 1.0));
+    }
+
     use lightcraft_geom::Orientation;
 
     /// A sample at an infinite coordinate (the inverse mapping of a crop of no size) cast to

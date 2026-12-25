@@ -83,6 +83,8 @@ fn load_bytes_now(
     with: RawDecode<'_>,
 ) -> Result<(Rgb32f, Option<Rgb32f>, SourceInfo, bool), String> {
     let dcp = with.dcp;
+    // a picture this computer could never hold is refused before any of it is decoded (#4790)
+    crate::memory::admission::admit_file(&bytes, max_edge, allow_reduced && denoise.is_none())?;
     if lightcraft_raw::probe(&bytes).is_some() {
         // a thumbnail (`allow_reduced`, never an export) of a DNG that keeps smaller copies of its raw image
         // (Lightroom's merges) develops the smallest that covers it; a denoised photo's twin needs the full mosaic

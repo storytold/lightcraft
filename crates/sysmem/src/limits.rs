@@ -85,6 +85,59 @@ pub fn available() -> Option<u64> {
     }
 }
 
+/// The computer's installed memory and swap (bytes; [`crate::installed_memory`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Installed {
+    /// Physical memory.
+    pub ram: u64,
+    /// Swap (page files on Windows); 0 without any.
+    pub swap: u64,
+}
+
+/// [`crate::installed_memory`] off Windows: `/proc/meminfo` on Linux, `None` elsewhere.
+#[cfg(not(windows))]
+pub(crate) fn installed_memory() -> Option<Installed> {
+    #[cfg(target_os = "linux")]
+    {
+        parse_installed(&read(Path::new("/proc/meminfo"))?)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// [`Installed`] from the contents of `/proc/meminfo` (no swap line: no swap).
+pub fn parse_installed(meminfo: &str) -> Option<Installed> {
+    let ram = meminfo_bytes(meminfo, "MemTotal").filter(|&r| r > 0)?;
+    Some(Installed { ram, swap: meminfo_bytes(meminfo, "SwapTotal").unwrap_or(0) })
+}
+
+/// The most memory this process can ever map (bytes), whatever the machine has: the soft limits
+/// on its address space and its data (`ulimit -v`, `ulimit -d`; `RLIMIT_AS`, `RLIMIT_DATA`, which
+/// since Linux 4.7 also counts private mappings, where large allocations go), the smaller when both
+/// are set. A request past it fails at once: no swap or reclaim can make room. Linux only, read from
+/// `/proc/self/limits`; `None` elsewhere, when unlimited or when it can't be read.
+pub fn address_space_limit() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        parse_address_space_limit(&read(Path::new("/proc/self/limits"))?)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// [`address_space_limit`] from the contents of `/proc/<pid>/limits`.
+pub fn parse_address_space_limit(limits: &str) -> Option<u64> {
+    let soft = |name: &str| -> Option<u64> {
+        let rest = limits.lines().find_map(|l| l.strip_prefix(name))?;
+        rest.split_whitespace().next()?.parse::<u64>().ok().filter(|&n| n < UNLIMITED)
+    };
+    smaller(soft("Max address space"), soft("Max data size"))
+}
+
 /// This process's cgroup memory limit and headroom (Linux; nothing elsewhere).
 pub fn cgroup_memory() -> CgroupMemory {
     #[cfg(target_os = "linux")]
@@ -410,6 +463,28 @@ fn read(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installed_memory_reads_ram_and_swap() {
+        let info = "MemTotal:        4000 kB\nMemFree:  10 kB\nSwapTotal:       2000 kB\n";
+        assert_eq!(parse_installed(info), Some(Installed { ram: 4000 * 1024, swap: 2000 * 1024 }));
+        assert_eq!(parse_installed("MemTotal: 4000 kB\n"), Some(Installed { ram: 4000 * 1024, swap: 0 }), "no swap line");
+        assert_eq!(parse_installed("SwapTotal: 2000 kB\n"), None, "no memory figure");
+    }
+
+    #[test]
+    fn address_space_limit_reads_the_soft_limits() {
+        let row = |name: &str, soft: &str| format!("{name:<26}{soft:<21}unlimited            bytes     \n");
+        let head = "Limit                     Soft Limit           Hard Limit           Units     \n";
+        let limits = |data: &str, space: &str| {
+            format!("{head}{}{}{}", row("Max data size", data), row("Max stack size", "8388608"), row("Max address space", space))
+        };
+        assert_eq!(parse_address_space_limit(&limits("unlimited", "unlimited")), None);
+        assert_eq!(parse_address_space_limit(&limits("unlimited", "4096000000")), Some(4_096_000_000));
+        assert_eq!(parse_address_space_limit(&limits("2000000000", "4096000000")), Some(2_000_000_000), "the smaller");
+        assert_eq!(parse_address_space_limit(&limits("2000000000", "unlimited")), Some(2_000_000_000));
+        assert_eq!(parse_address_space_limit("garbage"), None);
+    }
 
     /// A scratch directory removed on drop.
     struct Scratch(PathBuf);
