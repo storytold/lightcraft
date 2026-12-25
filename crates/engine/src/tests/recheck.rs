@@ -137,6 +137,35 @@ fn virtual_copies_follow_their_photo() {
     assert!(x.s.catalog.photo(copy).unwrap().develops_raw());
 }
 
+/// The recheck keeps a virtual copy's metadata: a copy whose camera and lens names are its original's keeps them when
+/// the file states new ones, while the original takes the file's (Reload would move the copy too, #4182). The recheck
+/// adds no undo step, so a copy's names must not change behind the person's back.
+#[test]
+fn recheck_keeps_a_copys_camera_and_lens_names() {
+    let mut x = library("copy-names");
+    let r = x.s.execute("photo.virtualCopy", &json!({"ids": [x.id.0]})).unwrap();
+    let copy = PhotoId(r["ids"][0].as_u64().unwrap());
+    for id in [x.id, copy] {
+        let mut meta = x.s.catalog.photo(id).unwrap().meta.clone();
+        (meta.camera, meta.make, meta.lens, meta.lens_make) = ("Old Body".into(), "Old Maker".into(), "Old Zoom".into(), "Old Lens Maker".into());
+        x.s.apply_system(Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    }
+    let before = x.s.catalog.photo(copy).unwrap().meta.clone();
+    let listed = recheck::stale(&mut x.s, true);
+    let fp = recheck::file_probe(&x.s).unwrap();
+    let mut probed = recheck::probe(&fp, listed);
+    for (_, info) in &mut probed {
+        let info = info.as_mut().unwrap();
+        (info.meta.camera, info.meta.make, info.meta.lens, info.meta.lens_make) =
+            ("New Body".into(), "New Maker".into(), "New Zoom".into(), "New Lens Maker".into());
+    }
+    recheck::apply(&mut x.s, probed).unwrap();
+    assert_ne!(x.s.catalog.photo(x.id).unwrap().meta.camera, before.camera, "the original takes the file's names");
+    let after = &x.s.catalog.photo(copy).unwrap().meta;
+    let names = |m: &lightcraft_catalog::Meta| [m.camera.clone(), m.make.clone(), m.lens.clone(), m.lens_make.clone()];
+    assert_eq!(names(after), names(&before), "the copy keeps its names");
+}
+
 /// Without file access every probe would "succeed" knowing nothing and clear every flag: refused.
 #[test]
 fn session_without_file_access_refuses() {

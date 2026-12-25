@@ -32,6 +32,9 @@ pub struct Item {
     /// Photos whose promotion from preview-only to sensor decoding waits (their old Smart Preview could not be
     /// replaced), with why. They take the file's other facts and stay preview-only.
     pub(crate) held: std::collections::HashMap<PhotoId, String>,
+    /// Photos that are not metadata targets keep their camera and lens names too (the preview-only recheck);
+    /// otherwise such a name follows the file where it was the shared one.
+    pub(crate) keep_names: bool,
     family: PhotoId,
     library: u64,
     /// The [`plan`] it came from, in the order reloads were started (see [`Tickets`]).
@@ -64,7 +67,12 @@ impl Item {
             .retain(|id| self.source_targets.contains(id) && s.reload_tickets.metadata_applied.get(id).is_none_or(|latest| *latest <= self.ticket));
         if self.source_is_current(&s.reload_tickets) {
             let targets = self.source_targets.iter().map(|id| (*id, self.held.contains_key(id)));
-            crate::cmd::convert::reload_ops_held(&s.catalog, id, info, ops, changed, targets, |id| self.metadata_targets.contains(&id));
+            let member = |id| match (self.metadata_targets.contains(&id), self.keep_names) {
+                (true, _) => crate::cmd::convert::Member::Chosen,
+                (false, true) => crate::cmd::convert::Member::Keeps,
+                (false, false) => crate::cmd::convert::Member::Follows,
+            };
+            crate::cmd::convert::reload_ops_held(&s.catalog, id, info, ops, changed, targets, member);
             return true;
         }
 
@@ -186,6 +194,7 @@ pub(crate) fn plan_ids(s: &mut Session, ids: Vec<PhotoId>) -> Vec<Item> {
                 metadata_targets: vec![id],
                 source_targets: vec![id],
                 held: Default::default(),
+                keep_names: false,
                 family,
                 library,
                 ticket,

@@ -60,8 +60,10 @@ pub fn browsed_orfs(s: &mut Session, files: &[String]) -> Vec<Stale> {
 fn plan(s: &mut Session, ids: Vec<PhotoId>) -> Vec<Stale> {
     let mut items = super::reload::plan_ids(s, ids);
     for item in &mut items {
-        // Copies can recover their pixels, but their independent metadata may have been cleared.
+        // Copies can recover their pixels, but their independent metadata may have been cleared; their camera and lens
+        // names stay as they are too (no undo step records a change).
         item.metadata_targets.retain(|id| s.catalog.photo(*id).is_some_and(|p| p.copy_of.is_none()));
+        item.keep_names = true;
     }
     items
 }
