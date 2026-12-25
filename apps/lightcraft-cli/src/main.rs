@@ -879,7 +879,10 @@ fn render(args: &[String]) -> Result<(), String> {
                 let (k, v) = kv.split_once('=').ok_or_else(|| format!("--opt expects key=value, got `{kv}`"))?;
                 let k = k.trim();
                 if lightcraft_engine::export::TARGET_PARAMS.contains(&k) || NAMING_PARAMS.contains(&k) {
-                    return Err(format!("--opt {k}: render writes one file, the one -o names, and can't use `{k}` (use `run` with app.export)"));
+                    let command = if k == "background" { "run --connect" } else { "run" };
+                    return Err(format!(
+                        "--opt {k}: render writes one file, the one -o names, and can't use `{k}` (use `{command}` with app.export)"
+                    ));
                 }
                 opts.insert(k.to_string(), serde_json::from_str(v).unwrap_or_else(|_| json!(v)));
             }

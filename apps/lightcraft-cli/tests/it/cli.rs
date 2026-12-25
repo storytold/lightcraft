@@ -503,6 +503,7 @@ fn render_export_options() {
     assert!(xmp.contains("exposure"), "{xmp}");
     // an option render can't use is refused, not left out of the file
     let out = tmp("o-refused.jpg");
+    let _ = std::fs::remove_file(&out);
     for option in ["preset=Web", "conflict=skip"] {
         let o = Command::new(binary()).args(["render", input.to_str().unwrap(), "-o", out.to_str().unwrap(), "--opt", option]).output().unwrap();
         assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("app.export"), "{option}");
