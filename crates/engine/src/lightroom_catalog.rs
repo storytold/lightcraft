@@ -1800,8 +1800,9 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         // import's file step made starts from what that step gave it: its default preset or sidecar may have named a
         // profile made for another camera, which the steps below keep unless the catalogue gives it another)
         // (an earlier row of this import that resolved to the same photo is where this one starts from: what it kept
-        // stays kept for a later row with no edit of its own; a later edited row of a library photo starts from the
-        // file step's value, see `library_row_start`)
+        // stays kept for a later row with no edit of its own; a later edited row of a library photo, or a later
+        // untouched row of an original the file step just added, starts from the file step's value, see
+        // `library_row_start`)
         let from_file_step = kept_before_row(existing_id, &kept_own_profile, &files);
         let mut kept = from_file_step;
         // (whether the library's record had edits before this import: an earlier row of it that edited the photo
