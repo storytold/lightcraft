@@ -533,7 +533,7 @@ impl PreparedExport {
 
     fn render_clipboard(self, cancel: &std::sync::atomic::AtomicBool) -> Result<Option<super::Rgba8>, String> {
         let Work::Render(work) = self.work else { return Err("only a rendered photo can be copied".into()) };
-        let RenderWork { job, opts, .. } = *work;
+        let RenderWork { mut job, opts, .. } = *work;
         if opts.effective_depth() != OutputDepth::U8 || opts.effective_space() != super::OutputSpace::Srgb || opts.hdr_output() {
             return Err("the clipboard needs an 8-bit sRGB photo".into());
         }
@@ -546,6 +546,8 @@ impl PreparedExport {
                 .filter(|path| !path.is_empty())
                 .map(super::watermark::watermark_logo_checked)
                 .transpose()?;
+            // the clipboard image is opaque: transparency stays composited onto white
+            job.request.alpha = false;
             let mut image = job.run().rendered?.image;
             super::encoding::finish_8bit_in_place(&mut image, &opts, logo.as_deref());
             Ok(Some(image))

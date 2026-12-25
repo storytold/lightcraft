@@ -653,14 +653,83 @@ fn sample_warped(base: &Rgb32f, sx: f64, sy: f64, wp: &Warp, o2t: Affine, w: usi
     out
 }
 
+/// Alpha below this keeps the white a pixel was flattened onto ([`unflatten`]).
+const VISIBLE: f32 = 1.0 / 1024.0;
+
+/// Whether a pixel of alpha `a` shows enough to have a colour of its own.
+#[inline]
+fn visible(a: f32) -> bool {
+    a.is_finite() && a >= VISIBLE
+}
+
+/// Rings [`bleed_colour`] fills: enough for output sharpening and small-radius detail (issue
+/// #3127 tracks the wide-radius stages).
+const BLEED_RINGS: usize = 32;
+
+/// Replace the white hidden under the transparent pixels around the visible ones with their
+/// colour, so that stages that read neighbouring pixels don't mix it into edges. Ring by ring from
+/// the visible pixels, at most [`BLEED_RINGS`], each pixel gets the average of its 8 neighbours
+/// that had a colour before its ring. Visible pixels and `alpha` stay as they are.
+pub(crate) fn bleed_colour(img: &mut Rgb32f, alpha: &Plane) {
+    let (w, h, n) = (img.width, img.height, img.data.len());
+    if (alpha.width, alpha.height) != (w, h) || alpha.data.len() != n || w.checked_mul(h) != Some(n) {
+        return;
+    }
+    let mut coloured: Vec<bool> = alpha.data.iter().map(|&a| visible(a)).collect();
+    if !coloured.contains(&true) || !coloured.contains(&false) {
+        return;
+    }
+    let neighbours = move |i: usize| {
+        let (x, y) = (i % w, i / w);
+        (y.saturating_sub(1)..=(y + 1).min(h - 1))
+            .flat_map(move |ny| (x.saturating_sub(1)..=(x + 1).min(w - 1)).map(move |nx| ny * w + nx))
+            .filter(move |&j| j != i)
+    };
+    // the pixels already coloured or waiting in a ring
+    let mut queued = coloured.clone();
+    let mut ring: Vec<usize> = (0..n).filter(|&i| !coloured[i] && neighbours(i).any(|j| coloured[j])).collect();
+    for &i in &ring {
+        queued[i] = true;
+    }
+    for _ in 0..BLEED_RINGS {
+        if ring.is_empty() {
+            break;
+        }
+        // all of the ring from the state before it, so the order within it doesn't matter
+        let fills: Vec<[f32; 3]> = ring
+            .iter()
+            .map(|&i| {
+                let (mut sum, mut count) = ([0.0f32; 3], 0.0f32);
+                for j in neighbours(i).filter(|&j| coloured[j]) {
+                    let v = img.data[j];
+                    sum = [sum[0] + v[0], sum[1] + v[1], sum[2] + v[2]];
+                    count += 1.0;
+                }
+                sum.map(|c| c / count.max(1.0))
+            })
+            .collect();
+        let mut next = Vec::new();
+        for (&i, fill) in ring.iter().zip(fills) {
+            img.data[i] = fill;
+            coloured[i] = true;
+            for j in neighbours(i) {
+                if !queued[j] {
+                    queued[j] = true;
+                    next.push(j);
+                }
+            }
+        }
+        ring = next;
+    }
+}
+
 /// Undo the flatten onto white (`f = c·a + (1 − a)` in linear light) of a value resampled with
 /// its alpha `a` (both with the same weights, so the result is the alpha-weighted colour). Pixels
 /// with almost no alpha keep the white: their colour is not recoverable. The colour is clamped at
 /// 0: a prefilter's negative lobe next to an edge, divided by a small alpha, would undershoot.
 #[inline]
 fn unflatten(f: f32, a: f32) -> f32 {
-    const VISIBLE: f32 = 1.0 / 1024.0;
-    if a.is_finite() && a >= VISIBLE { ((f - (1.0 - a)) / a).max(0.0) } else { f }
+    if visible(a) { ((f - (1.0 - a)) / a).max(0.0) } else { f }
 }
 
 /// Bilinear alpha at pixel coordinates `(x, y)` of `a`; 0 off the image, which (as for a warp,
@@ -677,7 +746,7 @@ fn alpha_at(a: &Plane, x: f32, y: f32) -> f32 {
 /// Bilinear sample of `a` at pixel coordinates `(x, y)`, with the weights of
 /// `Rgb32f::sample_bilinear` at the same point (the edge pixel past the edge); 0 for an empty
 /// plane or a coordinate that is not finite.
-fn bilinear(a: &Plane, x: f32, y: f32) -> f32 {
+pub(crate) fn bilinear(a: &Plane, x: f32, y: f32) -> f32 {
     if a.data.is_empty() || !x.is_finite() || !y.is_finite() {
         return 0.0;
     }

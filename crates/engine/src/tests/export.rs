@@ -2568,6 +2568,42 @@ fn hard_edges_stay_red_when_downscaled_or_straightened() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The clipboard image is opaque: a transparent source is composited onto white, not pasted at
+/// its straight colour (a 5 % black shadow must not turn black).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn copying_a_transparent_photo_composites_it_onto_white() {
+    let dir = temp_dir("copy-alpha");
+    let src = dir.join("shadow.png");
+    let img = lightcraft_raster::Rgba8::from_fn(200, 100, |x, _| if x < 100 { [0, 0, 0, 0] } else { [0, 0, 0, 13] });
+    std::fs::write(&src, lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &Default::default()).unwrap()).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = s.catalog.photos().next().unwrap().id;
+    let prepared = crate::export::prepare_export(&mut s, id, &ExportOptions::from_json(&json!({"format": "png"})), 1).unwrap();
+    let px = prepared.clipboard_image(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))).unwrap().unwrap();
+    assert!(px.data.iter().all(|p| p[3] == 255));
+    assert!(px.get(2, 2).iter().all(|&c| c >= 250), "transparent on white: {:?}", px.get(2, 2));
+    assert!(px.get(150, 50).iter().all(|&c| c > 200), "a faint shadow stays light: {:?}", px.get(150, 50));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Output sharpening must not read the white hidden under transparent pixels: the visible pixels
+/// of the red rectangle stay red.
+#[test]
+fn sharpening_does_not_pull_hidden_white_into_edges() {
+    let (mut s, id, dir) = library_with_transparent_png("export-alpha-sharpen");
+    for depth in [8, 16] {
+        let o = ExportOptions::from_json(&json!({"format": "png", "bitDepth": depth, "sharpen": "screen"}));
+        let e = export_photo(&mut s, id, &o, 1).unwrap();
+        let px = lightcraft_codecs::decode(&e.bytes, Default::default()).unwrap().to_srgb8();
+        for p in px.data.iter().filter(|p| p[3] > 0) {
+            assert!(p[0].abs_diff(200) <= 4 && p[1].abs_diff(40) <= 4 && p[2].abs_diff(30) <= 4, "{depth}-bit: {p:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Review of #2976: a transparency plane that does not fit the source's pixels fails the export
 /// with an error; the file is never written as flattened RGB in its place.
 #[test]

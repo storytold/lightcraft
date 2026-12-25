@@ -935,6 +935,11 @@ pub fn lin_needs_cpu_stage(info: &SourceInfo, s: &DevelopSettings) -> bool {
 /// The white-balanced, defringed, retouched image (before noise reduction): the CPU part of the
 /// scene-linear stage, in place. `black`: [`black_noise`] of the source for this plan.
 pub fn lin_cpu(img: &mut Rgb32f, info: &SourceInfo, p: &Plan<'_>, black: Option<f32>) {
+    lin_cpu_with_alpha(img, None, info, p, black);
+}
+
+/// [`lin_cpu`] of an image that keeps transparency: retouching moves its `alpha` with the colour.
+fn lin_cpu_with_alpha(img: &mut Rgb32f, alpha: Option<&mut Plane>, info: &SourceInfo, p: &Plan<'_>, black: Option<f32>) {
     let s = &*p.settings;
     // (the negative becomes a positive before anything edits it)
     negative::apply_in(img, s, Some(&p.frame));
@@ -945,7 +950,7 @@ pub fn lin_cpu(img: &mut Rgb32f, info: &SourceInfo, p: &Plan<'_>, black: Option<
     // (a plan that keeps signed samples heals them signed at its measured noise at black; without a
     // measurement, as before V19)
     let black = black.filter(|_| p.signed_nr);
-    spots::apply_signed(img, &s.spots, &p.frame, p.px_per_long, spots::HealMethod::of(s), black);
+    spots::apply_with_alpha(img, alpha, &s.spots, &p.frame, p.px_per_long, spots::HealMethod::of(s), black);
     redeye::apply(img, &p.eyes);
 }
 
@@ -1073,10 +1078,12 @@ fn prepare_cpu(
         _ => None,
     };
     let cached = shared.and_then(|(a, c)| c.get(a, geo));
-    let (sampled, alpha) = match (&cached, alpha_src) {
+    let (sampled, mut alpha) = match (&cached, alpha_src) {
         (Some(e), _) => (e.sampled.clone(), None),
         (None, Some(a)) => {
-            let (img, alpha) = frame.sample_with_alpha(src_img, a, w, h);
+            let (mut img, alpha) = frame.sample_with_alpha(src_img, a, w, h);
+            // (the white under transparent pixels must not reach their neighbours' edges)
+            geometry::bleed_colour(&mut img, &alpha);
             (Arc::new(img), Some(alpha))
         }
         (None, None) => (Arc::new(frame.sample(src_img, w, h)), None),
@@ -1092,7 +1099,7 @@ fn prepare_cpu(
             // Without a cache the resampled buffer is ours: work on it in place.
             let mut img = Arc::unwrap_or_clone(sampled);
             let (_, b) = *black.get_or_insert_with(|| (plan.black_key, black_noise(src_img, info, plan)));
-            lin_cpu(&mut img, info, plan, b);
+            lin_cpu_with_alpha(&mut img, alpha.as_mut(), info, plan, b);
             if colour_noise.is_none() {
                 colour_noise = self::colour_noise(src_img, info, plan).map(|n| (plan.noise_key, n));
             }
