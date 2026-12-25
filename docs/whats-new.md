@@ -8,6 +8,17 @@
   other file. LightCraft now refuses, names both files and changes nothing; move the file that is in the way and
   try again. Undo and redo check too (issue #4718).
 
+### Move Files to Trash in the app
+- On macOS and other Unix systems, choose **Photo ▸ Move Files to Trash…** or use a photo's grid menu. The app asks
+  first, then moves the files and their unshared XMP sidecars in the background. ✕ on the activity row stops after
+  the file in hand, and the photos not reached stay in the library.
+- In Recently Deleted, **Move All Files in Recently Deleted to Trash…** does the same for everything there.
+- If a disk has no Trash, a separate question comes after the rest has moved, before anything is erased. Erased
+  files can't come back. That erase runs in the foreground.
+- Undo and Redo of the step move the files in the background.
+- MCP clients now need the server option `--allow-trash-files` to move files to the Trash or to redo such a move.
+- Not available on Windows or in the browser.
+
 ### Imported virtual copies keep their own keywords and caption
 - File ▸ Import Lightroom Catalog… no longer gives a virtual copy its original's keywords or caption when the copy
   has none of its own in Lightroom. Such a copy showed up under keywords it never had, in filters, smart albums and

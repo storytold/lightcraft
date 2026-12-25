@@ -300,6 +300,7 @@ impl eframe::App for App {
         if let Some(window) = &self.2 {
             self.0.drain_ui_completions(&window.ctx);
         }
+        self.0.finish_background_file_work_at_exit();
         self.save_settings_at_exit();
         if let Err(e) = self.0.session.close_library() {
             log::error!("saving the library failed: {e}");
