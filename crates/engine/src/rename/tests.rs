@@ -1800,9 +1800,12 @@ fn a_batch_waits_for_the_departing_photo_to_take_its_packet() {
     );
     let path = |name: &str| root.join(name).to_string_lossy().into_owned();
     let plan = |id, from: &str, to: &str| RenamePlan { id, from: from.into(), to: to.into(), from_path: Some(path(from)), to_path: Some(path(to)) };
+    let original = files_under(&root);
     s.apply_rename_with(&RealFs, &[plan(1, "a.cr3", "b.cr3"), plan(2, "b.dng", "c.dng")]).unwrap();
     assert_eq!(std::fs::read_to_string(root.join("b.xmp")).unwrap(), "A edits");
     assert_eq!(std::fs::read_to_string(root.join("c.xmp")).unwrap(), "B edits");
+    s.execute("edit.undo", &serde_json::json!({})).unwrap();
+    assert_eq!(files_under(&root), original);
     std::fs::remove_dir_all(&root).unwrap();
 }
 

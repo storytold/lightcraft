@@ -320,7 +320,8 @@ fn demotion_refusal(fs: &dyn MoveFs, from: &str, to: &str, share: StemShare, own
 }
 
 /// A sidecar of `from` that the move to `to` would leave behind, with the different file that is where it would go
-/// (issue #4718). `None` as well when the move is refused anyway, so that refusal is the one reported.
+/// (issue #4718). `None` as well when the move is refused anyway, so that refusal is the one reported. `departing` says
+/// whether a later move of the batch takes the stem packet at `to` away.
 fn left_behind(
     fs: &dyn MoveFs,
     from: &str,
@@ -328,6 +329,7 @@ fn left_behind(
     share: StemShare,
     delivered: &HashMap<String, Vec<PathBuf>>,
     occupied: OccupiedPackets,
+    departing: &dyn Fn() -> bool,
 ) -> Option<(PathBuf, PathBuf)> {
     if occupied == OccupiedPackets::Leave || Path::new(from) == Path::new(to) {
         return None;
@@ -347,7 +349,7 @@ fn left_behind(
         if occupied == OccupiedPackets::RefuseUnlessCopied
             && copied
             && ((*naming == SidecarNaming::Stem && other_photo_of_stem(fs, from))
-                || (dst_naming == SidecarNaming::Stem && fs.stem_sibling(&dst).is_some()))
+                || (dst_naming == SidecarNaming::Stem && fs.stem_sibling(&dst).is_some() && !departing()))
         {
             return None;
         }
@@ -618,6 +620,14 @@ pub(crate) fn move_all_guarded(
     let mut remaining: std::collections::VecDeque<_> = moves.iter().collect();
     let mut deferred = 0;
     while let Some(m) = remaining.pop_front() {
+        // A later move of the batch takes the stem packet at this destination with it.
+        let departing = || {
+            remaining.iter().any(|(from, to)| {
+                crate::sidecar::same_stem(from, &m.1)
+                    && !crate::sidecar::same_stem(from, to)
+                    && matches!(share(from, to), StemShare::Owner | StemShare::Alone | StemShare::Demoted | StemShare::DemotedAlone)
+            })
+        };
         let conflict = if let Some(owner) = displaces.get(&m.1)
             && !crate::sidecar::same_stem(&m.0, &m.1)
             && let Some(packet) = packet_path(disk, &m.1, SidecarNaming::Stem)
@@ -625,20 +635,14 @@ pub(crate) fn move_all_guarded(
         {
             Some(Conflict::Takes(packet, owner))
         } else {
-            left_behind(fs, &m.0, &m.1, share(&m.0, &m.1), &delivered, occupied).map(|(packet, there)| Conflict::Leaves(packet, there))
+            left_behind(fs, &m.0, &m.1, share(&m.0, &m.1), &delivered, occupied, &departing).map(|(packet, there)| Conflict::Leaves(packet, there))
         };
         let result = if let Some(conflict) = conflict {
             // History can list moves in a different order than the original batch.
             // Let the departing owner take its packet first, then recheck the disk.
             // (Only the arriving move is deferred, so that the owner's own move runs first; ordering a chain such as `p → b.dng, q → p` so each destination is
             // freed before it is used is not attempted: the rename planner never emits one, and such a batch rolls back whole.)
-            if deferred < remaining.len()
-                && remaining.iter().any(|(from, to)| {
-                    crate::sidecar::same_stem(from, &m.1)
-                        && !crate::sidecar::same_stem(from, to)
-                        && matches!(share(from, to), StemShare::Owner | StemShare::Alone | StemShare::Demoted | StemShare::DemotedAlone)
-                })
-            {
+            if deferred < remaining.len() && departing() {
                 remaining.push_back(m);
                 deferred += 1;
                 continue;
