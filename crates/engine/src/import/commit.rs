@@ -803,6 +803,71 @@ fn restore_by_origin(s: &Session, ready: ReadyFile, id: PhotoId, cleanup: &mut V
     PreparedItem::Duplicate { path: ready.path, existing: Some(id), reason: "content", hash: Some(raw), restore: RestoreTarget::Keep, file: None }
 }
 
+fn import_path_key(path: &str) -> std::borrow::Cow<'_, Path> {
+    #[cfg(windows)]
+    {
+        std::borrow::Cow::Owned(PathBuf::from(normalize_import_path(path)))
+    }
+    #[cfg(not(windows))]
+    {
+        std::borrow::Cow::Borrowed(Path::new(path))
+    }
+}
+
+/// Paths from `items` that already belong to a photo in the current catalog. Only the
+/// batch's own stored paths are tracked, even for a library of millions of photos.
+fn existing_paths(s: &Session, opts: &ImportOptions, items: &[PreparedItem]) -> HashMap<PathBuf, PhotoId> {
+    let wanted: std::collections::HashSet<PathBuf> = items
+        .iter()
+        .filter_map(|item| match item {
+            PreparedItem::Ready(r) => Some(import_path_key(&r.stored).into_owned()),
+            _ => None,
+        })
+        .collect();
+    let mut by_path: HashMap<PathBuf, PhotoId> = HashMap::new();
+    if wanted.is_empty() {
+        return by_path;
+    }
+    for photo in s.catalog.photos() {
+        if opts.on_deleted == OnDeleted::Fresh && photo.deleted {
+            continue;
+        }
+        if let Source::File { path } = &photo.source {
+            let key = import_path_key(path);
+            if wanted.contains(key.as_ref()) {
+                let keep_existing =
+                    photo.deleted && by_path.get(key.as_ref()).is_some_and(|id| s.catalog.photo(*id).is_some_and(|existing| !existing.deleted));
+                if !keep_existing {
+                    by_path.insert(key.into_owned(), photo.id);
+                }
+            }
+        }
+    }
+    by_path
+}
+
+fn ready_at_existing_path(r: Box<ReadyFile>, existing: PhotoId, report: &mut ImportReport) -> PreparedItem {
+    let ReadyFile { path, stored, info, sidecar, raw_left, backup, .. } = *r;
+    report.kept.extend(raw_left);
+    note_backup(report, &path, &stored, backup);
+    PreparedItem::Duplicate {
+        path: stored,
+        existing: Some(existing),
+        reason: "path",
+        hash: info.content_hash,
+        restore: RestoreTarget::Keep,
+        file: Some(Box::new(FileFacts {
+            meta: info.meta,
+            captured: info.captured,
+            orientation: info.orientation,
+            stated_orientation: info.stated_orientation,
+            sidecar,
+            proraw_local_tone: info.proraw_local_tone,
+            camera_detail: info.camera_detail,
+        })),
+    }
+}
+
 fn existing_hashes(s: &Session) -> HashMap<String, PhotoId> {
     let mut index = HashMap::new();
     for photo in s.catalog.photos().filter(|p| !p.local) {
@@ -973,12 +1038,20 @@ pub fn commit_batch(
     let mut purge: Vec<PhotoId> = Vec::new();
     let mut purged: std::collections::HashSet<PhotoId> = Default::default();
     let mut existing_by_hash = None;
+    let mut existing_by_path = existing_paths(s, opts, &prepared.items);
     let finished = opts.watch.as_ref().map(|batch| batch.stage(s, &prepared.items)).unwrap_or_default();
     let mut held_paths = prepared.held_paths;
     if let Some(paths) = &mut held_paths {
         paths.include_changes(s);
     }
     for item in prepared.items {
+        let item = match item {
+            PreparedItem::Ready(r) => match existing_by_path.get(import_path_key(&r.stored).as_ref()).copied() {
+                Some(existing) => ready_at_existing_path(r, existing, &mut report),
+                None => PreparedItem::Ready(r),
+            },
+            other => other,
+        };
         let Some(it) = batch.reconcile(s, opts, item, &mut ops, &mut report) else { continue };
         match it {
             PreparedItem::Promote(id, fresh) => {
@@ -1050,6 +1123,7 @@ pub fn commit_batch(
                 }
                 // a copy is catalogued under its new name
                 let name = Path::new(&stored).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.clone());
+                existing_by_path.insert(import_path_key(&stored).into_owned(), id);
                 let mut p = Photo::new(id, Source::File { path: stored }, &name, &info.format, info.width, info.height, &now);
                 p.kind = info.kind;
                 p.file_size = info.file_size;

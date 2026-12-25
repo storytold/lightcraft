@@ -1268,3 +1268,29 @@ fn a_photo_that_joins_the_folder_while_it_is_synchronized_keeps_its_edits() {
     assert_eq!(s.catalog.photo(c).unwrap().rating, 2, "{r:?}");
     assert_eq!((r.read, r.failed.len()), (0, 1), "and the report says so: {r:?}");
 }
+
+/// If a photo is relinked to a newly discovered file while a synchronize is running, the import
+/// commit checks the current catalog for its path and does not add a second photo record (#6826).
+#[test]
+fn relinking_to_a_new_file_during_synchronize_does_not_add_it_twice() {
+    let dir = Scratch::new("relink-new-mid");
+    let mut s = library(&dir);
+    let c_path = dir.path("trip/c.png");
+    let d_path = dir.path("trip/d.png");
+    write_png(&c_path, 3);
+    write_png(&d_path, 4);
+    let b = s.catalog.photos().find(|p| p.file_name == "b.png").unwrap().id;
+    let choice = crate::sync::SyncChoice { import_new: true, relink_moved: false, remove_missing: false, read_metadata: false };
+    let (steps, mut commit) = readied(&mut s, &dir, choice);
+    // Use `relink_op` so `b`'s stored hash remains `b.png`'s, proving the path check catches it.
+    s.execute_fn("test.relink", |s| s.commit("Relink", crate::cmd::missing::relink_op(b, &c_path)).map(|()| Value::Null)).unwrap();
+    for step in steps {
+        commit.apply(&mut s, step);
+    }
+    let r = commit.finish(&mut s);
+    let at_c: Vec<_> = s.catalog.photos().filter(|p| p.library_file() == Some(c_path.as_str())).map(|p| p.id).collect();
+    let at_d: Vec<_> = s.catalog.photos().filter(|p| p.library_file() == Some(d_path.as_str())).map(|p| p.id).collect();
+    assert_eq!(at_c, [b], "only the relinked photo references c.png: {r:?}");
+    assert_eq!(at_d.len(), 1, "the unrelated new file is still imported: {r:?}");
+    assert_eq!((r.imported, r.failed.len()), (1, 0), "{r:?}");
+}
