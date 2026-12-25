@@ -257,7 +257,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let overlay = view_overlay(app, &d);
     // a drag drafts at full size where the GPU draws the view (by the GPU's own rule, `handles`;
     // `ready` first: `available` would wait for a device still being created)
-    let gpu = interacting && gpu_draws_view(app, overlay, &d);
+    let mask_limit = lightcraft_pipeline::masks::cap_for(photo.width as usize, photo.height as usize);
+    let gpu = interacting && gpu_draws_view(app, overlay, &d, mask_limit);
     let shown = app.renderer.textures.get(&Slot::Main).filter(|t| t.photo == id && t.quick.is_none()).map(|t| (t.key, t.ms));
     let drag = app.session.interaction.as_ref().map(|i| (i.photo, i.label.as_str()));
     let now = ui.input(|i| i.time);
@@ -1067,10 +1068,10 @@ fn visible_texture_aspect(app: &LightcraftApp, id: PhotoId, d: &DevelopSettings,
         .map(|tex| tex.size[0].max(1) as f32 / tex.size[1].max(1) as f32)
 }
 
-/// Whether the GPU draws the view (by the GPU's own rules, `handles` and `draws` of the photo's settings; `ready`
-/// first: `available` would wait for a device still being created).
-fn gpu_draws_view(app: &LightcraftApp, overlay: lightcraft_pipeline::Overlay, d: &DevelopSettings) -> bool {
-    lightcraft_engine::gpu::draws(d)
+/// Whether the GPU draws the view (by the GPU's own rules, `handles` and `draws` of the photo's settings and the
+/// `mask_limit` its size gives; `ready` first: `available` would wait for a device still being created).
+fn gpu_draws_view(app: &LightcraftApp, overlay: lightcraft_pipeline::Overlay, d: &DevelopSettings, mask_limit: usize) -> bool {
+    lightcraft_engine::gpu::draws(d, mask_limit)
         && lightcraft_engine::gpu::handles(
             lightcraft_pipeline::OutputDepth::U8,
             app.ui.soft_proof && lightcraft_pipeline::proof_profile(app.ui.proof.profile).is_some(),

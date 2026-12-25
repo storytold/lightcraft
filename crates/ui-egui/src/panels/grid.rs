@@ -1,4 +1,4 @@
-//! Photo Grid (justified rows) and Square Grid. Virtualized: only visible cells request thumbnails.
+//! Photo Grid (justified rows) and Square Grid. Thumbnails are prefetched around the viewport.
 
 #[cfg(test)]
 mod folder_header_boundary_flow_tests;
@@ -83,13 +83,19 @@ const MAX_FOLLOWED: usize = 4096;
 
 /// What the grid derives from the visible photos, kept across frames. Everything is keyed by the
 /// session's visible-list generation ([`lightcraft_engine::Session::visible_shared`]), which
-/// changes whenever the list is recomputed (any catalog change: crops, orientation, dates, stacks;
+/// changes whenever the list is recomputed (a change to what the view reads: dates, stacks, photos;
 /// or another source, filter or sort) — so an unchanged frame neither copies nor hashes the ids.
+/// A develop edit keeps the list of a view that reads no develop state, but photo shapes (crop,
+/// orientation) are develop state: the photos it touched have their shapes read again, and the
+/// justified layout is made again only when one of them changed (`shapes`, [`GridCache::reshape`]).
 #[derive(Default)]
 pub struct GridCache {
     runs: Option<(RunsKey, Arc<Vec<DateRun>>)>,
-    /// Layout by (runs key, width, thumbnail size, square).
-    layout: Option<((RunsKey, u32, u32, bool), Arc<GridLayout>)>,
+    /// Layout by (runs key, width, thumbnail size, square, `shapes`).
+    layout: Option<((RunsKey, u32, u32, bool, u64), Arc<GridLayout>)>,
+    /// Moves on when a cell's shape in a kept list changed ([`GridCache::reshape`]): the justified layout is keyed
+    /// on it, so an exposure tick, which changes no shape, doesn't lay the grid out again.
+    shapes: u64,
     /// Stack index by generation.
     stacks: Option<(u64, Arc<StackIndex>)>,
     /// How many of the photos are browsed (Local) ones, by generation.
@@ -105,7 +111,7 @@ pub struct GridCache {
 /// most of a 100 ms frame for each batch an import added.
 struct ListRead {
     ids: Arc<[PhotoId]>,
-    /// The catalog revision it was read at.
+    /// The catalog revision it was read at (or its shapes were kept up with to: [`GridCache::reshape`]).
     revision: u64,
     /// The date and grouping of the groups (`None`: the list has no date runs, no group is read).
     dates: Option<(SortKey, GroupBy)>,
@@ -115,13 +121,24 @@ struct ListRead {
     named: HashMap<String, u32>,
     /// Each photo's shape; `None` for the square grid, whose cells are all alike.
     shapes: Option<Vec<f32>>,
+    /// Each photo's position, made the first time a develop edit to the list's photos asks for it.
+    places: Option<HashMap<PhotoId, usize>>,
 }
 
 impl ListRead {
     fn new(ids: Arc<[PhotoId]>, revision: u64, dates: Option<(SortKey, GroupBy)>, shaped: bool) -> ListRead {
         let n = ids.len();
         let groups = Vec::with_capacity(if dates.is_some() { n } else { 0 });
-        ListRead { ids, revision, dates, groups, names: Vec::new(), named: HashMap::new(), shapes: shaped.then(|| Vec::with_capacity(n)) }
+        ListRead {
+            ids,
+            revision,
+            dates,
+            groups,
+            names: Vec::new(),
+            named: HashMap::new(),
+            shapes: shaped.then(|| Vec::with_capacity(n)),
+            places: None,
+        }
     }
 
     /// Read photo `id` from the catalog and put it next.
@@ -249,6 +266,11 @@ impl GridCache {
         self.read.as_ref().and_then(|r| r.shapes.as_deref()).unwrap_or(&[])
     }
 
+    /// The catalog revision the shapes of the list last shown are up to date with; `None` before a list was read.
+    fn read_revision(&self) -> Option<u64> {
+        self.read.as_ref().map(|r| r.revision)
+    }
+
     /// The date runs and the cell shapes the grid shows now (tests compare them with a grid made
     /// afresh).
     #[cfg(test)]
@@ -266,6 +288,51 @@ impl GridCache {
                 s
             }
         }
+    }
+
+    /// The cells' shapes of the list last shown kept up with the catalog, when the list itself was kept: an edit
+    /// to nothing the view reads (a slider tick, a crop, a rotation) leaves the list and its generation as they
+    /// were, but a crop or a rotation changes a cell's shape. The photos the edit touched are read again (all of
+    /// them when the catalog can't say which); returns [`GridCache::shapes`], what the justified layout is
+    /// keyed on, moved on only when one of the shapes read is not what it was.
+    fn reshape(&mut self, stats: &mut GridStats, cat: &Catalog) -> u64 {
+        let Some(read) = self.read.as_mut().filter(|r| r.revision != cat.revision) else { return self.shapes };
+        if let Some(shapes) = read.shapes.as_mut() {
+            // (the list was kept, so only develop state changed: the groups read stay right)
+            let reread = |shape: &mut f32, cat: &Catalog, id: PhotoId| {
+                let now = shape_of(cat, id);
+                // (bit for bit: a shape that can't be told apart from what it was is no change)
+                let changed = now.to_bits() != shape.to_bits();
+                *shape = now;
+                changed
+            };
+            let mut moved = false;
+            let touched = cat.touched_since(read.revision).filter(|t| t.len() <= MAX_FOLLOWED);
+            match touched {
+                Some(touched) => {
+                    let ids = &read.ids;
+                    let places = read.places.get_or_insert_with(|| ids.iter().enumerate().map(|(i, id)| (*id, i)).collect());
+                    for id in touched {
+                        // (a photo folded into a stack, or not in this view, has no cell)
+                        if let Some(shape) = places.get(&id).and_then(|i| shapes.get_mut(*i)) {
+                            moved |= reread(shape, cat, id);
+                            stats.photos_read += 1;
+                        }
+                    }
+                }
+                None => {
+                    for (shape, id) in shapes.iter_mut().zip(read.ids.iter()) {
+                        moved |= reread(shape, cat, *id);
+                    }
+                    stats.photos_read += read.ids.len() as u64;
+                }
+            }
+            if moved {
+                self.shapes = self.shapes.wrapping_add(1);
+            }
+        }
+        read.revision = cat.revision;
+        self.shapes
     }
 
     fn local(&mut self, cat: &Catalog, ids: &[PhotoId], generation: u64) -> usize {
@@ -382,8 +449,9 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let stats = &mut app.caches.grid_stats;
     let runs = app.caches.grid.runs(stats, &app.session.catalog, &ids, runs_key, square);
     // the layout only changes with the photos (and their shapes), the grouping, the width and
-    // the thumbnail size
-    let lay_key = (runs_key, avail_w.to_bits(), target.to_bits(), square);
+    // the thumbnail size; a develop edit (crop, rotation) can change a shape and leave the list
+    let shapes = app.caches.grid.reshape(stats, &app.session.catalog);
+    let lay_key = (runs_key, avail_w.to_bits(), target.to_bits(), square, shapes);
     let lay = match &app.caches.grid.layout {
         Some((k, l)) if *k == lay_key => l.clone(),
         _ => {
@@ -413,7 +481,9 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let follow = follow_active(ui.ctx(), egui::Id::unique("grid-follow-active"), Seen::grid(app));
     let active_cell = match follow {
         Follow::Stay => None,
-        Follow::Active | Follow::NewOrder => active.and_then(|a| ids.iter().position(|x| *x == a)).and_then(|i| lay.cells.get(i).copied()),
+        Follow::Active | Follow::NewOrder => {
+            active.and_then(|id| app.session.visible_position(generation, &ids, id)).and_then(|i| lay.cells.get(i).copied())
+        }
     };
     let scroll_to: Option<Rect> = match follow {
         Follow::Active => active_cell,
@@ -422,7 +492,7 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     };
     let to_top = follow == Follow::NewOrder && scroll_to.is_none();
     let mut active_seen = false;
-    let mut visible_ids = HashSet::new();
+    let mut prefetched_ids = HashSet::new();
     let mut visited = 0u64;
     // a wheel notch scrolls a third of the grid's height
     let scroll_rect = ui.available_rect_before_wrap();
@@ -443,20 +513,33 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         } else if to_top {
             ui.scroll_to_rect(Rect::from_min_size(origin, vec2(1.0, 1.0)), Some(egui::Align::Min));
         }
-        // only the rows on screen and a screen above and below it (their thumbnails are prefetched)
+        let clip = ui.clip_rect();
+        let interactions = CellInteractions::new(ui.ctx());
+        // Keep the thumbnails for the rows on screen and a screen above and below it. Only the rows in
+        // view, and the row beyond each edge, get full cells: the row beyond is where Tab and Shift+Tab
+        // go next, and where the ring of a selected photo reaches into the gap. The rest of the
+        // prefetch only requests thumbnails.
         let prefetch = viewport.expand2(vec2(0.0, viewport.height()));
-        for row in rows_between(&lay.rows, prefetch.top(), prefetch.bottom()) {
+        let rows = rows_between(&lay.rows, prefetch.top(), prefetch.bottom());
+        let in_view = |row: &GridRow| row.bottom + origin.y >= clip.top() && row.top + origin.y <= clip.bottom();
+        let built_rows = rows.iter().position(in_view).zip(rows.iter().rposition(in_view)).map(|(first, last)| first.saturating_sub(1)..=last + 1);
+        for (n, row) in rows.iter().enumerate() {
+            let near = built_rows.as_ref().is_some_and(|built| built.contains(&n));
             for i in row.start..row.end {
                 let (Some(&id), Some(&rect)) = (ids.get(i), lay.cells.get(i)) else { continue };
                 visited += 1;
                 if !rect.intersects(prefetch) {
                     continue;
                 }
-                visible_ids.insert(id);
+                prefetched_ids.insert(id);
                 let r = rect.translate(origin.to_vec2());
                 let onscreen = rect.intersects(viewport);
                 active_seen |= onscreen && Some(id) == active;
-                cell(app, ui, id, r, CellView { square, onscreen, ppp, stack: stacks.get(&id).copied() });
+                if near || r.intersects(clip) || interactions.keeps_near(&ids, i, "cell", crate::thumb::Surface::Grid) {
+                    cell(app, ui, id, r, CellView { square, onscreen, ppp, stack: stacks.get(&id).copied() });
+                } else {
+                    request_cell_thumb(app, id, cell_image_rect(r, square), ppp, onscreen);
+                }
             }
         }
         // date headers (top to bottom); the current group's header sticks to the top while its
@@ -495,7 +578,7 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     };
     ui.ctx().data_mut(|d| d.insert_temp(seen_key, settled));
     app.caches.grid_stats.cells_visited += visited;
-    app.renderer.evict_thumbs(&visible_ids);
+    app.renderer.evict_thumbs(&prefetched_ids);
     // never painted
     let _ = (Color32::BLACK, StrokeKind::Inside, Stroke::NONE);
 }
@@ -665,30 +748,45 @@ pub struct GridLayout {
 /// centre is nearest horizontally (justified rows don't line up in columns). None in the first /
 /// last row or for an index outside the layout.
 pub fn vertical_neighbor(lay: &GridLayout, i: usize, down: bool) -> Option<usize> {
-    let row = lay.rows.iter().position(|r| (r.start..r.end).contains(&i))?;
+    // Rows of groups in list order are sorted by index, so a binary search finds the row; a layout whose
+    // groups run in another order than their indices falls back to a scan.
+    let row = lay.rows.partition_point(|r| r.end <= i);
+    let row = match lay.rows.get(row) {
+        Some(r) if (r.start..r.end).contains(&i) => row,
+        _ => lay.rows.iter().position(|r| (r.start..r.end).contains(&i))?,
+    };
     let next = if down { row.checked_add(1)? } else { row.checked_sub(1)? };
     let target = lay.rows.get(next)?;
     let x = lay.cells.get(i)?.center().x;
     (target.start..target.end).filter_map(|k| Some((k, (lay.cells.get(k)?.center().x - x).abs()))).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(k, _)| k)
 }
 
-/// Up / Down in the grids: how many photos `library.up` / `library.down` move to reach the cell
-/// above / below the active one in the grid as last laid out; None when the grid isn't laid out
-/// for the current photos (the filmstrip then steps one photo).
-pub fn row_distance(app: &mut LightcraftApp, down: bool) -> Option<u64> {
+/// Up / Down in the grids: the photo in the cell above / below the active one in the grid as last
+/// laid out, and how many photos `library.up` / `library.down` move to reach it; None when the
+/// grid isn't laid out for the current photos, or (Photo Grid's justified rows) when the catalog
+/// changed since the shapes were read, so a crop or rotation may not be in the rows yet. The step
+/// is then one photo, as in the filmstrip. A cell that stays put (top / bottom row) is the active
+/// photo itself, 0 photos away.
+pub fn row_move(app: &mut LightcraftApp, down: bool) -> Option<(PhotoId, u64)> {
     if !matches!(app.ui.view, ViewMode::PhotoGrid | ViewMode::SquareGrid) {
         return None;
     }
     let active = app.session.selection.active?;
-    let (generation, ids) = app.session.visible_shared();
-    let i = ids.iter().position(|x| *x == active)?;
     let (key, lay) = app.caches.grid.layout.as_ref()?;
+    let (generation, ids) = app.session.visible_shared();
     if key.0.0 != generation {
         return None;
     }
+    // a crop or rotation keeps the list and its generation, and reaches the justified rows only when
+    // the grid is next drawn (`GridCache::reshape`); square cells have no shape to fall behind
+    let square = key.3;
+    if !square && app.caches.grid.read_revision() != Some(app.session.catalog.revision) {
+        return None;
+    }
+    let i = app.session.visible_position(generation, &ids, active)?;
     // at the top / bottom row there's no cell to go to: stay put rather than step sideways
     let j = vertical_neighbor(lay, i, down).unwrap_or(i);
-    Some(j.abs_diff(i) as u64)
+    Some((*ids.get(j)?, j.abs_diff(i) as u64))
 }
 
 /// One row of cells: `cells[start..end]`, between `top` and `bottom`.
@@ -936,6 +1034,71 @@ pub(crate) fn skips_the_real_render(embedded_is_final: bool, from_embedded: bool
 /// Rendered thumbnails replacing embedded previews: after everything on screen.
 pub const BACKGROUND_THUMB_PRIORITY: u32 = 3;
 
+/// What can still need a cell that is out of view, from the last pass and the input of this one:
+/// a press, drag or accessibility action aimed at it, the keyboard focus on it (and Tab's next
+/// stop either side of it), or its open context menu.
+pub(super) struct CellInteractions {
+    ctx: egui::Context,
+    ids: Vec<egui::Id>,
+    focus: Option<egui::Id>,
+    accesskit: Vec<egui::accesskit::NodeId>,
+    /// Some layer is open, so a cell's menu may be.
+    layers: bool,
+}
+
+impl CellInteractions {
+    pub(super) fn new(ctx: &egui::Context) -> Self {
+        let mut ids: Vec<_> = ctx.interaction_snapshot(|i| [i.clicked, i.long_touched, i.dragged, i.drag_stopped].into_iter().flatten().collect());
+        let focus = ctx.memory(|m| m.focused());
+        ids.extend(focus);
+        let (press, accesskit) = ctx.input(|i| {
+            let requests = i.events.iter().filter_map(|event| match event {
+                egui::Event::AccessKitActionRequest(request) if request.target_tree == egui::accesskit::TreeId::ROOT => Some(request.target_node),
+                _ => None,
+            });
+            (i.pointer.any_down() || i.pointer.any_released(), requests.collect())
+        });
+        if press {
+            // Keep a held press even before egui decides whether it is a click or a drag.
+            let targets = craft::ui::runtime::pointer::with_pass_pointer(ctx, |p| p.press_targets);
+            ids.extend([targets.click, targets.drag].into_iter().flatten());
+        }
+        let layers = craft::ui::runtime::overlay::any_open(ctx, craft::ui::runtime::overlay::OpenFilter::Any);
+        Self { ctx: ctx.clone(), ids, focus, accesskit, layers }
+    }
+
+    /// The cell of `id` (its widgets are `key` and the stack badge of `surface`) is the target of input
+    /// or has its context menu open.
+    pub(super) fn keeps(&self, id: PhotoId, key: &str, surface: crate::thumb::Surface) -> bool {
+        if self.ids.is_empty() && self.accesskit.is_empty() && !self.layers {
+            return false;
+        }
+        let cell = egui::Id::unique((key, id.0));
+        let badge = surface.stack_badge_id(id);
+        // (the menu of a cell or of its badge hangs from the cell's own response)
+        [cell, badge].into_iter().any(|id| self.ids.contains(&id) || self.accesskit.contains(&id.accesskit_id()))
+            || (self.layers && [cell, badge].into_iter().any(|opener| craft::ui::contract::overlay::opened_from(&self.ctx, opener)))
+    }
+
+    /// [`Self::keeps`] the cell at `ids[at]`, or the keyboard focus is on a cell next to it in the photos' order:
+    /// Tab and Shift+Tab go to a stop built in the last pass.
+    pub(super) fn keeps_near(&self, ids: &[PhotoId], at: usize, key: &str, surface: crate::thumb::Surface) -> bool {
+        if self.keeps(ids[at], key, surface) {
+            return true;
+        }
+        let Some(focus) = self.focus else { return false };
+        [at.checked_sub(1), at.checked_add(1)]
+            .into_iter()
+            .flatten()
+            .filter_map(|i| ids.get(i))
+            .any(|id| focus == egui::Id::unique((key, id.0)) || focus == surface.stack_badge_id(*id))
+    }
+}
+
+fn cell_image_rect(r: Rect, square: bool) -> Rect {
+    if square { Rect::from_min_max(r.min + vec2(10.0, 24.0), r.max - vec2(10.0, 10.0)) } else { r }
+}
+
 fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: CellView) {
     let CellView { square, onscreen, ppp, stack } = view;
     let t = Tokens::get(ui.ctx());
@@ -943,15 +1106,12 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: 
     let state = app.session.selection.state_of(id);
     let selected = state != lightcraft_engine::SelectionState::NotSelected;
     let p = ui.painter();
-    let img_rect = if square {
+    if square {
         let base = if selected { t.cell_selected } else { t.cell };
         p.rect_filled(r, 0.0, crate::theme::label_background(base, photo.label, selected));
-        Rect::from_min_max(r.min + vec2(10.0, 24.0), r.max - vec2(10.0, 10.0))
-    } else {
-        r
-    };
+    }
     let flags = ThumbFlags { state, onscreen, ppp, aspect: photo_aspect(Some(&*photo)) };
-    let (photo_rect, failure) = paint_cell_thumbnail(app, p, &t, id, img_rect, flags);
+    let (photo_rect, failure) = paint_cell_thumbnail(app, p, &t, id, cell_image_rect(r, square), flags);
     let mut spoken = photo_spoken(&app.session.catalog, &photo);
     if thumb_loading(app, id) {
         spoken.push_str(&format!(", {}", crate::i18n::tr("Thumbnail loading")));
@@ -1012,6 +1172,11 @@ pub(crate) fn photo_spoken(catalog: &lightcraft_catalog::Catalog, photo: &lightc
     spoken
 }
 
+fn request_cell_thumb(app: &mut LightcraftApp, id: PhotoId, image: Rect, ppp: f32, onscreen: bool) {
+    let size = thumb_px(image.width().max(image.height()), ppp);
+    request_thumb(app, id, size, if onscreen { 10 } else { 5 });
+}
+
 pub(super) fn paint_cell_thumbnail(
     app: &mut LightcraftApp,
     p: &egui::Painter,
@@ -1021,8 +1186,7 @@ pub(super) fn paint_cell_thumbnail(
     flags: ThumbFlags,
 ) -> (Rect, Option<String>) {
     let ThumbFlags { state, onscreen, ppp, aspect } = flags;
-    let size = thumb_px(img_rect.width().max(img_rect.height()), ppp);
-    request_thumb(app, id, size, if onscreen { 10 } else { 5 });
+    request_cell_thumb(app, id, img_rect, ppp, onscreen);
     let (photo_rect, failure) = if let Some(tex) = app.renderer.thumb(id) {
         let [tw, th] = tex.size;
         // Preserve the decoded preview's ratio when it differs from the catalog dimensions.
@@ -1903,8 +2067,11 @@ fn context_menu_locate_and_export(app: &mut LightcraftApp, ui: &mut egui::Ui, id
     // the original moved or its drive is gone: point the photo at the file again
     // (a cached answer, checked off the UI thread)
     let missing = matches!(&app.session.catalog.photo(id).map(|p| p.source.clone()), Some(lightcraft_catalog::Source::File { path }) if app.session.media.availability.is_offline(path));
-    if missing && Row::new(crate::i18n::tr("Locate Missing File…")).show(ui) {
-        let _ = app.run("photo.locate", json!({}));
+    if missing
+        && Row::new(crate::i18n::tr("Locate Missing File…")).show(ui)
+        && let Err(e) = app.run("photo.locate", json!({"id": id.0}))
+    {
+        app.toast_error(ui.ctx(), e);
     }
     let reveal = crate::menus::ui_enabled(app, "app.showInFinder");
     if Row::new(crate::i18n::tr(crate::menus::reveal_label())).enabled(reveal).show(ui) {
@@ -1940,22 +2107,33 @@ fn context_menu_locate_and_export(app: &mut LightcraftApp, ui: &mut egui::Ui, id
 }
 
 /// What Export with Preset says once `app.export` returns. A background export says it when it finishes; one that
-/// ran here (no background writer) says it now, with its `warning`, which this toast would otherwise replace, and
-/// the quality a size limit settled on. `limit_from` is the preset's quality when it sets a size limit.
+/// ran here (no background writer) says it now, with the photos that failed and its `warning`, which this toast would
+/// otherwise replace, and the quality a size limit settled on. `limit_from` is the preset's quality when it sets a size
+/// limit.
 pub(crate) fn preset_export_done(app: &mut LightcraftApp, ctx: &egui::Context, r: Result<Value, String>, limit_from: Option<u8>) {
     match r {
         Ok(r) if r.get("background").is_some() => {}
         Ok(r) => {
             let files = r["files"].as_array().map(Vec::as_slice).unwrap_or_default();
             let n = files.len();
-            let mut m = crate::i18n::tr_format!("Exported {n} photo{}", if n == 1 { "" } else { "s" }, n = n);
-            if let Some(note) = limit_from.and_then(|q| crate::export_task::limit_quality_note(files, q)) {
-                m += " · ";
-                m += &note;
-            }
-            if let Some(w) = r["warning"].as_str() {
+            let failed = files.iter().any(|f| f.get("error").is_some());
+            let mut m = if failed {
+                // counts what was written, skipped and failed, and has the size limit's note
+                crate::export_task::export_summary(files, None, n, false, limit_from)
+            } else {
+                let mut m = crate::i18n::tr_format!("Exported {n} photo{}", if n == 1 { "" } else { "s" }, n = n);
+                if let Some(note) = limit_from.and_then(|q| crate::export_task::limit_quality_note(files, q)) {
+                    m += " · ";
+                    m += &note;
+                }
+                m
+            };
+            let warning = r["warning"].as_str();
+            if let Some(w) = warning {
                 m += " · ";
                 m += crate::i18n::tr(w);
+            }
+            if failed || warning.is_some() {
                 app.toast_for(ctx, m, 15.0);
             } else {
                 app.toast(ctx, m);
@@ -2062,6 +2240,16 @@ mod tests {
         let last = l.cells.last().unwrap();
         assert!(last.right() <= 604.0 + 0.5);
         assert!((l.height - (last.bottom() + 6.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn vertical_navigation_uses_the_nearest_centre_in_uneven_rows() {
+        let l = layout(&[2.0, 1.0, 1.0, 1.0, 1.0], &[(0, 2), (2, 3)], 300.0, 100.0, false);
+        assert_eq!(vertical_neighbor(&l, 1, true), Some(4));
+        assert_eq!(vertical_neighbor(&l, 4, false), Some(1));
+        assert_eq!(vertical_neighbor(&l, 1, false), None, "first row");
+        assert_eq!(vertical_neighbor(&l, 3, true), None, "last row");
+        assert_eq!(vertical_neighbor(&l, l.cells.len(), false), None, "outside the layout");
     }
 
     #[test]

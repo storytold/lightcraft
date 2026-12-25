@@ -872,7 +872,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Mask Point Color Sample",
             [],
             None,
-            "{id?, x, y} normalized image coords — samples the colour there (as the mask's Point Color stage sees it; max 8 per mask) and adds it to the mask's own Point Color; returns {index, lum, chroma, hue}",
+            "{id?, x, y} normalized image coords — samples the colour there (as a new sample of the mask sees it: after the mask's earlier samples; max 8 per mask) and adds it to the mask's own Point Color; returns {index, lum, chroma, hue}",
             has_active,
             |s, p| {
                 const C: &str = "mask.pointColor.pick";
@@ -1113,7 +1113,11 @@ pub fn specs() -> Vec<CommandSpec> {
                             comps.remove(k);
                             if comps.is_empty() {
                                 masks.remove(i);
-                                *active = masks.last().map(|m| m.id);
+                                // deleting another mask (by id) keeps the selection, unless that mask is gone too:
+                                // undoing "add mask" leaves the mask it took away selected
+                                if active.is_some_and(|a| !masks.iter().any(|m| m.id == a)) {
+                                    *active = masks.last().map(|m| m.id);
+                                }
                             }
                         }
                     }

@@ -487,3 +487,35 @@ fn mask_point_color_commands_reject_bad_input_and_change_nothing() {
     assert!(s.execute("mask.pointColor.pick", &json!({"x": 0.5, "y": 0.5})).is_err());
     assert!(s.execute("mask.pointColor.clear", &json!({})).is_err());
 }
+
+/// The rendered pixel of the active photo at normalized `(x, y)`.
+fn rendered_pixel(s: &mut Session, x: f64, y: f64) -> [u8; 4] {
+    let id = s.active().unwrap();
+    let src = s.source_now(id, crate::media::SourceLevel::Thumb).unwrap();
+    let info = s.source_info(id);
+    let d = s.develop_of(id).unwrap();
+    let image = lightcraft_pipeline::render(&src, &info, &d, &lightcraft_pipeline::RenderRequest::fit(384, 384)).image;
+    image.data[(y * image.height as f64) as usize * image.width + (x * image.width as f64) as usize]
+}
+
+#[test]
+fn a_new_mask_point_color_sample_sees_the_masks_earlier_samples() {
+    let apart = |a: &Value, b: &Value| ((a["hue"].as_f64().unwrap() - b["hue"].as_f64().unwrap() + 180.0).rem_euclid(360.0) - 180.0).abs();
+    let mut s = Session::with_demo();
+    // a mask over the whole frame
+    s.execute("mask.add", &json!({"kind": "radial", "rx": 3.0, "ry": 3.0, "feather": 0.0})).unwrap();
+    let pick = json!({"x": 0.5, "y": 0.08});
+    let first = s.execute("mask.pointColor.pick", &pick).unwrap();
+    s.execute("mask.pointColor.set", &json!({"index": 0, "hueShift": 100})).unwrap();
+    let second = s.execute("mask.pointColor.pick", &pick).unwrap();
+    assert!(apart(&first, &second) > 15.0, "the second sample sees the first one's shift: {first} vs {second}");
+    // so adjusting it reaches the pixel it was picked from
+    let before = rendered_pixel(&mut s, 0.5, 0.08);
+    s.execute("mask.pointColor.set", &json!({"index": 1, "satShift": -100})).unwrap();
+    assert_ne!(rendered_pixel(&mut s, 0.5, 0.08), before);
+    // the mask's Amount mixes the result of its samples, not what each of them sees
+    s.execute("mask.pointColor.delete", &json!({"index": 1})).unwrap();
+    s.execute("mask.adjust", &json!({"values": {"amount": 50}})).unwrap();
+    let half = s.execute("mask.pointColor.pick", &pick).unwrap();
+    assert!(apart(&second, &half) < 2.0, "{second} vs {half}");
+}

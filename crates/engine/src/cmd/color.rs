@@ -77,14 +77,19 @@ fn color_sample_with(s: &mut Session, c: &str, x: f64, y: f64, input: ColorInput
     lightcraft_pipeline::colorops::sample(&src, &s.source_info(id), &d, pos, input).map_err(|e| bad(c, e))
 }
 
-/// The colour (OkLCh) the Point Color of mask `mask` sees at `(x, y)`.
+/// The colour (OkLCh) a new Point Color sample of mask `mask` sees at `(x, y)`: the colour entering the mask's stage,
+/// moved by the samples the mask already holds (also while their eye is off: the new one is for when it is on).
 pub(crate) fn mask_point_sample(s: &mut Session, c: &str, x: f64, y: f64, mask: u32) -> Result<[f32; 3]> {
-    color_sample_with(s, c, x, y, ColorInput::MaskPoint, |d| before_mask_point_color(d, mask))
+    let entering = color_sample_with(s, c, x, y, ColorInput::MaskPoint, |d| before_mask_point_color(d, mask))?;
+    let held = s.active().and_then(|id| s.develop_of(id));
+    let points = held.as_ref().and_then(|d| d.masks.iter().find(|m| m.id == mask)).map_or(&[][..], |m| m.point_colors.as_slice());
+    Ok(lightcraft_pipeline::colorops::mask_point_input(points, entering))
 }
 
-/// What a mask's Point Color sees: the Point Color of mask `mask` and of the masks after it is left out (they apply in
-/// mask order: the earlier ones' correction is part of what this sample sees, its own would chase itself). A black &
-/// white photo is sampled in colour, as the photo's own picker does (and a B&W profile is swapped for the colour one).
+/// What enters the Point Color stage of mask `mask`: its own Point Color and that of the masks after it is left out
+/// (they apply in mask order: the earlier ones' correction is part of what its samples see; its own are folded over the
+/// reading afterwards, without the mask's alpha, see [`mask_point_sample`]). A black & white photo is sampled in
+/// colour, as the photo's own picker does (and a B&W profile is swapped for the colour one).
 fn before_mask_point_color(d: &mut DevelopSettings, mask: u32) {
     d.treatment = Treatment::Color;
     if d.profile.id == "lc.mono" || d.profile.id.starts_with("lc.bw.") {

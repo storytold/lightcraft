@@ -209,6 +209,7 @@ impl GrainModel {
             | Process::V24
             | Process::V26
             | Process::V28
+            | Process::V30
                 if draft =>
             {
                 crate::crystal::CrystalGrain::draft(g, px_per_long).map(GrainModel::Crystal)
@@ -227,7 +228,8 @@ impl GrainModel {
             | Process::V23
             | Process::V24
             | Process::V26
-            | Process::V28 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
+            | Process::V28
+            | Process::V30 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
         }
     }
 }
@@ -535,17 +537,7 @@ impl FinishParams {
                 s.masks
                     .iter()
                     .filter(|m| m.visible && !m.components.is_empty())
-                    .map(|m| {
-                        (
-                            m.id,
-                            m.point_colors
-                                .iter()
-                                .take(lightcraft_develop::MAX_POINT_COLORS)
-                                .filter(|p| !p.is_neutral())
-                                .map(|p| PointK::new(&crate::bridge::to_craft_point_color(p)))
-                                .collect::<Vec<_>>(),
-                        )
-                    })
+                    .map(|m| (m.id, crate::colorops::mask_point_ks(&m.point_colors)))
                     .filter(|(_, k)| !k.is_empty())
                     .collect()
             },
@@ -801,7 +793,7 @@ pub fn base_tone(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> ToneMap {
         },
         // V17, with Whites moved out of the tone map: the curve stage applies Whites (`crate::curve_stage`). A raw
         // whose profile has no tone curve gets the fitted default curve (`crate::default_tone`) instead of its own.
-        Process::V18 | Process::V19 | Process::V22 | Process::V23 | Process::V24 | Process::V26 | Process::V28 => {
+        Process::V18 | Process::V19 | Process::V22 | Process::V23 | Process::V24 | Process::V26 | Process::V28 | Process::V30 => {
             match crate::default_tone::for_source(s, info).or(info.camera_tone.filter(|_| info.raw)) {
                 Some(curve) => ToneMap::camera_rolloff_hdr(&curve, 0.0, 0.0, 0.0, peak),
                 None if info.raw => ToneMap::rolloff_hdr(l.contrast, 0.0, l.blacks, peak),
@@ -985,6 +977,7 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
         mask_points.clear();
     }
     let [vx, vy, vw, vh] = fp.view;
+    let haze = p.haze.as_deref().and_then(|map| crate::haze::Render::new(map, fp.gain, fp.expo_knee));
     let (vx_u, vy_u) = (vx.round() as usize, vy.round() as usize);
     // the vignette belongs to the whole output frame, not to the window being drawn
     let aspect = vw / vh;
@@ -1011,7 +1004,7 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
             let local = if GLOBAL_ONLY { PixelLocalTerms { values: [0.0; MASK_SUMS], tint: None } } else { pixel_local_terms(p, &terms, i) };
             let l_sat = local.values[11];
             let l_hue = local.values[12];
-            let (c, base) = scene_for_tone(p, fp, i, raw, &local, highlight_curve.as_ref());
+            let (c, base) = scene_for_tone(p, fp, i, raw, &local, highlight_curve.as_ref(), haze.as_ref());
             // --- tone map: on luminance with highlight desaturation, or Apple ProRAW's in
             // Lightroom's chain (per channel, with its Highlights / Shadows)
             let mut d = match &fp.proraw {
@@ -1243,10 +1236,11 @@ fn scene_for_tone(
     raw: [f32; 3],
     local: &PixelLocalTerms,
     range: Option<&crate::hs_range::HighlightCurve>,
+    haze: Option<&crate::haze::Render<'_>>,
 ) -> ([f32; 3], f32) {
     let l_pre = p.log_l.data[i];
     let l0 = l_pre + fp.ev;
-    let (mut c, l1) = adjust_scene_pixel(p, fp, i, raw, local);
+    let (mut c, l1) = adjust_scene_pixel(p, fp, i, raw, local, haze);
 
     // --- local tone in log luminance
     let shift = l1 - l0;
@@ -1277,6 +1271,7 @@ fn finish_sdr_rows(p: &Prepared, fp: &FinishParams) -> Vec<[u8; 4]> {
     let range = highlight_curve.as_ref();
     let local = PixelLocalTerms { values: [0.0; MASK_SUMS], tint: None };
     let lut = srgb_lut();
+    let haze = p.haze.as_deref().and_then(|map| crate::haze::Render::new(map, fp.gain, fp.expo_knee));
     let [vx, vy, _, _] = fp.view;
     let (vx, vy) = (vx.round() as usize, vy.round() as usize);
     for_rows(&mut out, w, |y, row| {
@@ -1289,7 +1284,7 @@ fn finish_sdr_rows(p: &Prepared, fp: &FinishParams) -> Vec<[u8; 4]> {
             let mut luma = [0.0; 32];
             let mut delta = [0.0; 32];
             for (j, (c, l1)) in lanes.iter_mut().zip(&mut luma).enumerate() {
-                (*c, *l1) = adjust_scene_pixel(p, fp, start + j, p.img.data[start + j], &local);
+                (*c, *l1) = adjust_scene_pixel(p, fp, start + j, p.img.data[start + j], &local, haze.as_ref());
             }
             let mut bases = [0.0; 32];
             for (j, base) in bases[..lanes.len()].iter_mut().enumerate() {
@@ -1420,7 +1415,14 @@ fn pixel_local_terms(p: &Prepared, terms: &[[f32; MASK_TERMS]], index: usize) ->
 }
 
 #[inline(always)]
-fn adjust_scene_pixel(p: &Prepared, fp: &FinishParams, index: usize, raw: [f32; 3], local: &PixelLocalTerms) -> ([f32; 3], f32) {
+fn adjust_scene_pixel(
+    p: &Prepared,
+    fp: &FinishParams,
+    index: usize,
+    raw: [f32; 3],
+    local: &PixelLocalTerms,
+    haze: Option<&crate::haze::Render<'_>>,
+) -> ([f32; 3], f32) {
     let [l_exp, l_temp, l_tint, _, _, _, _, _, _, _, l_dehaze, _, _, _, l_noise, l_moire, l_defringe, _] = local.values;
     // The plain gain here. Process V22's compression towards white is read off this pixel (`exposure_scale`, so the
     // source's white lands on white also with Dehaze on) and applied after Dehaze, so Moiré, Defringe and Dehaze see
@@ -1450,6 +1452,17 @@ fn adjust_scene_pixel(p: &Prepared, fp: &FinishParams, index: usize, raw: [f32; 
 
     let dehaze = fp.dehaze + l_dehaze;
     if dehaze != 0.0
+        && let Some(haze) = haze
+        && dehaze.is_finite()
+    {
+        let [vx, vy, vw, vh] = fp.view;
+        let (x, y) = (index % p.img.width, index / p.img.width);
+        let (nx, ny) = ((vx + x as f32 + 0.5) / vw, (vy + y as f32 + 0.5) / vh);
+        color = haze.apply(color, dehaze, nx, ny, shoulder);
+        if dehaze < 0.0 {
+            shoulder = 1.0;
+        }
+    } else if dehaze != 0.0
         && let Some(dark) = &p.dark
     {
         // Limit the estimated veil to the pixel's own minimum channel. This avoids crushing bright

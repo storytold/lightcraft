@@ -131,6 +131,8 @@ enum Work {
         read: Option<crate::merge::ByteReader>,
         packet: String,
         dng: Option<DngCompression>,
+        /// The photo uses the Infrared camera look, which a DNG of the raw data can't hold.
+        infrared: bool,
         /// Lossy DNG: JPEG quality and the long edge to scale to (`None`: full size).
         quality: u8,
         lossy_edge: Option<u32>,
@@ -365,6 +367,7 @@ fn prepare_guarded(
                 crate::profile_refs::sidecar_look(&p.develop, &session.lut_profiles).as_ref(),
             ),
             dng,
+            infrared: crate::media::uses_infrared(p, &p.develop),
             quality: o.quality,
             lossy_edge: o.resize.is_some().then(|| {
                 let (w, h) = output_size(p, o);
@@ -521,7 +524,13 @@ impl PreparedExport {
         let file_name = self.file_name;
         match self.work {
             Work::Render(w) => w.render(file_name, &mut || Ok(true))?(),
-            Work::File { path, read, packet, dng, quality, lossy_edge, label, size, remove_location, locations_unknown } => {
+            Work::File { path, read, packet, dng, infrared, quality, lossy_edge, label, size, remove_location, locations_unknown } => {
+                // (as Convert to DNG does; said here, so the rest of a batch is still exported)
+                if infrared && dng.is_some() {
+                    return Err(format!(
+                        "{label}: a DNG of the raw data can't hold the Infrared camera look; export the rendered photo instead, or turn off Infrared camera look first"
+                    ));
+                }
                 let bytes = match &read {
                     Some(r) => r(&path)?,
                     None => std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?,
