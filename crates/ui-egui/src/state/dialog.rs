@@ -12,6 +12,14 @@ fn new_smart_rules_instance() -> u64 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Saved conditions explicitly cleared in the smart album editor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Hash)]
+pub struct ClearedAlbumFilters {
+    pub missing: bool,
+    pub jpeg: bool,
+    pub kind: bool,
+}
+
 impl Dialog {
     pub(crate) fn waits_for_path_copy(&self) -> bool {
         matches!(self, Dialog::EmptyRecentlyDeleted { copy_result: Some(_), .. })
@@ -24,7 +32,36 @@ impl Dialog {
 
     /// A new smart album rules dialog: a fresh one, whatever rules it holds.
     pub fn smart_rules(id: Option<u64>, name: String, rules: lightcraft_catalog::RuleSet, parent: Option<u64>) -> Dialog {
-        Dialog::SmartRules { id, name, rules, parent, allow_matching: false, remove_missing: false, instance: new_smart_rules_instance() }
+        Self::smart_rules_from(id, name, rules, parent, None)
+    }
+
+    pub(crate) fn smart_rules_from(
+        id: Option<u64>,
+        name: String,
+        rules: lightcraft_catalog::RuleSet,
+        parent: Option<u64>,
+        original: Option<(u64, lightcraft_catalog::Album)>,
+    ) -> Dialog {
+        Dialog::SmartRules {
+            id,
+            name,
+            rules,
+            parent,
+            library: None,
+            original: original.map(|(library, album)| (library, std::sync::Arc::new(album))),
+            pending_edit: None,
+            allow_matching: false,
+            cleared: ClearedAlbumFilters::default(),
+            instance: new_smart_rules_instance(),
+        }
+    }
+
+    /// The smart album dialog, recording the library it was opened in (`Session::library_generation`).
+    pub(crate) fn asked_in(mut self, asked: u64) -> Dialog {
+        if let Dialog::SmartRules { library, .. } = &mut self {
+            *library = Some(asked);
+        }
+        self
     }
 }
 
@@ -126,6 +163,10 @@ pub enum Dialog {
     RenameAlbum {
         id: u64,
         name: String,
+        /// The library it was opened in (`Session::library_generation`): albums are numbered per
+        /// library, so in another one `id` is another album. `None`: not recorded, so not checked.
+        #[serde(default)]
+        library: Option<u64>,
     },
     /// One text field; OK runs `command` with `params` plus `{key: value}` (rename a preset or a
     /// version, move a preset to a new group…).
@@ -292,15 +333,26 @@ pub enum Dialog {
         id: Option<u64>,
         name: String,
         rules: lightcraft_catalog::RuleSet,
+        /// A clear or rename applies only to this library generation and album definition.
+        #[serde(skip)]
+        original: Option<(u64, std::sync::Arc<lightcraft_catalog::Album>)>,
+        /// The draft already applied in memory when the journal write failed.
+        #[serde(skip)]
+        pending_edit: Option<std::sync::Arc<(String, lightcraft_catalog::RuleSet)>>,
         /// For an explicit no-match album, allow its original saved criteria to match again.
         #[serde(skip)]
         allow_matching: bool,
-        /// A missing-field filter is separate from the rule group. Keep it until explicitly cleared.
+        /// These conditions are independent of the editable rule group.
         #[serde(skip)]
-        remove_missing: bool,
+        cleared: ClearedAlbumFilters,
         /// The folder a new smart album is created in (ignored when editing).
         #[serde(default)]
         parent: Option<u64>,
+        /// The library it was opened in (`Session::library_generation`): albums are numbered per
+        /// library, so in another one `id`, `parent` and the albums the rules name are other albums.
+        /// `None`: not recorded, so not checked.
+        #[serde(default)]
+        library: Option<u64>,
         /// Which dialog this is: two dialogs holding the same rules can't be told apart by them, and a drag
         /// in the editor belongs to the dialog it began in. Made with the dialog ([`Dialog::smart_rules`]),
         /// never saved.

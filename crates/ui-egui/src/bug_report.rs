@@ -313,22 +313,62 @@ pub fn chosen<'a>(logs: &'a [LogInfo], opts: &ReportOptions) -> Vec<&'a LogInfo>
     logs.iter().filter(|l| l.current || opts.previous_logs).collect()
 }
 
+/// The label of the GPU row.
+const GPU_ROW: &str = "GPU";
+
+/// What the GPU row says while the device is being created.
+const GPU_STARTING: &str = "starting…";
+
+/// What the GPU row says once the device has been tried: the adapter, or why there is none. Never creates the device.
+fn gpu_text() -> String {
+    let gpu = (lightcraft_engine::gpu::ready() && lightcraft_engine::gpu::available()).then(lightcraft_engine::gpu::adapter_name).flatten();
+    gpu.unwrap_or_else(|| match lightcraft_engine::gpu::unavailable_reason() {
+        Some(why) => crate::i18n::tr_format!("none (CPU rendering): {why}", why = why),
+        None => "none (CPU rendering)".into(),
+    })
+}
+
+/// Whether `rows` (taken when System Info or Report a Bug opened) still say that the GPU is starting.
+fn says_starting(rows: &[(String, String)]) -> bool {
+    let starting = crate::i18n::tr(GPU_STARTING);
+    rows.iter().any(|(k, v)| k == GPU_ROW && v == starting)
+}
+
+/// `rows` as they are now: a GPU row that said the device was starting shows how it ended once it has (the dialogs
+/// and the report read their rows through this). Nothing else is read again, and nothing here waits for the device.
+pub fn rows_now(rows: &[(String, String)]) -> std::borrow::Cow<'_, [(String, String)]> {
+    if !lightcraft_engine::gpu::ready() || !says_starting(rows) {
+        return std::borrow::Cow::Borrowed(rows);
+    }
+    let now = gpu_text();
+    let starting = crate::i18n::tr(GPU_STARTING);
+    std::borrow::Cow::Owned(rows.iter().map(|(k, v)| (k.clone(), if k == GPU_ROW && v == starting { now.clone() } else { v.clone() })).collect())
+}
+
+/// Ask for a repaint while `rows` still say the GPU is starting, so the dialog shows the outcome when it comes (a
+/// device of the warm-up's own, not the window's, wakes nothing).
+pub fn watch_gpu(ctx: &egui::Context, rows: &[(String, String)]) {
+    if !lightcraft_engine::gpu::ready() && says_starting(rows) {
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+    }
+}
+
 /// The System Info rows (Help ▸ System Info…), also the system part of a bug report.
 pub fn system_rows(app: &mut LightcraftApp) -> Vec<(String, String)> {
     let info = app.session.execute("library.info", &json!({})).unwrap_or_default();
-    let gpu = (lightcraft_engine::gpu::ready() && lightcraft_engine::gpu::available()).then(lightcraft_engine::gpu::adapter_name).flatten();
+    let gpu = if lightcraft_engine::gpu::enabled() && !lightcraft_engine::gpu::ready() {
+        // an empty window starts no device: start it, as the Performance page does
+        lightcraft_engine::gpu::warm_up();
+        crate::i18n::tr(GPU_STARTING).to_string()
+    } else {
+        gpu_text()
+    };
     let mb = |b: u64| format!("{:.0} MB", b as f64 / (1u64 << 20) as f64);
     let mut rows = vec![
         ("Version".to_string(), crate::channel::display_version()),
         ("System".to_string(), format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH)),
         ("CPU threads".to_string(), std::thread::available_parallelism().map(|n| n.get().to_string()).unwrap_or_else(|_| "?".into())),
-        (
-            "GPU".to_string(),
-            gpu.unwrap_or_else(|| match lightcraft_engine::gpu::unavailable_reason() {
-                Some(why) => crate::i18n::tr_format!("none (CPU rendering): {why}", why = why),
-                None => "none (CPU rendering)".into(),
-            }),
-        ),
+        (GPU_ROW.to_string(), gpu),
         ("GPU rendering".to_string(), if app.ui.settings.gpu { "on".into() } else { "off".into() }),
         ("Memory budget".to_string(), mb(lightcraft_engine::memory::default_budget() as u64)),
         (
@@ -374,6 +414,8 @@ pub fn command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
 /// open the pre-filled issue in the browser. Returns the file's path, the link and the logs taken.
 pub fn create(app: &mut LightcraftApp, opts: &ReportOptions, rows: &[(String, String)], logs: &[LogInfo]) -> Result<Value, String> {
     let logs = chosen(logs, opts);
+    // (a GPU row taken while the device was starting says how it ended, if it has)
+    let rows = rows_now(rows);
     let when = (app.session.clock)();
     // a report file only when there are logs to put in it: what the dialog's preview says
     let stamp: String = when.chars().filter(|c| c.is_ascii_digit()).take(14).collect();
@@ -395,7 +437,7 @@ pub fn create(app: &mut LightcraftApp, opts: &ReportOptions, rows: &[(String, St
                 (name, text)
             })
             .collect();
-        let text = file_text(rows, opts, &full, &when);
+        let text = file_text(&rows, opts, &full, &when);
         let p = write_new_report(file, &stamp, text.as_bytes())?;
         // the file is written: a file manager that can't show it must not stop the issue from opening
         if let Some(reveal) = app.services.reveal.as_mut()
@@ -405,7 +447,7 @@ pub fn create(app: &mut LightcraftApp, opts: &ReportOptions, rows: &[(String, St
         }
         path = Some(p);
     }
-    let issue = issue(rows, opts, logs.first().copied(), path.is_some());
+    let issue = issue(&rows, opts, logs.first().copied(), path.is_some());
     if let Some(open) = app.services.open_url.as_mut() {
         open(&issue.url)?;
     }
@@ -432,6 +474,9 @@ fn write_new_report(dir: &std::path::Path, stamp: &str, bytes: &[u8]) -> Result<
 /// text), and the names and sizes of the logs the report file holds (their text is not previewed).
 pub fn dialog_body(ui: &mut egui::Ui, t: &crate::theme::Tokens, opts: &mut ReportOptions, rows: &[(String, String)], logs: &[LogInfo]) {
     use crate::i18n::tr;
+    watch_gpu(ui.ctx(), rows);
+    let shown = rows_now(rows);
+    let rows = &*shown;
     ui.set_min_width(520.0);
     ui.label(
         egui::RichText::new(tr(

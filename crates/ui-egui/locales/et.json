@@ -3526,5 +3526,6 @@
   "Mixed": "Erinevad",
   "Set Histogram Mode and Channels": "Määra histogrammi režiim ja kanalid",
   "Crop & Geometry": "Kärpimine ja geomeetria",
-  "Subject used basic detection. Install the SAM 3 model for better results.": "Põhiobjekti tuvastamiseks kasutati lihtsamat meetodit. Paremate tulemuste saamiseks paigalda SAM 3 mudel."
+  "Subject used basic detection. Install the SAM 3 model for better results.": "Põhiobjekti tuvastamiseks kasutati lihtsamat meetodit. Paremate tulemuste saamiseks paigalda SAM 3 mudel.",
+  "Move Files to Trash": "Teisalda failid prügikasti"
 }

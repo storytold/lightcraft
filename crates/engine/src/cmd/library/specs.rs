@@ -239,10 +239,32 @@ pub fn specs() -> Vec<CommandSpec> {
             "Filter",
             [],
             None,
-            "partial Filter: {text?: search (keyword:Travel includes a keyword and all descendants, -keyword:Travel excludes them, kw: and -kw: are shorter forms, quote names with spaces), rating?, ratingOp?: atLeast|exactly|atMost, flag?: pick|reject|none|null, flags?: [pick|reject|none] (any of them; [] = no constraint), label?, labels?: [red|yellow|green|blue|purple] (any of them; [] = no constraint), unlabeled?: bool (the photos without a label, one more choice of `labels`), kind?, merged?: hdr|panorama|hdrPanorama|any, edited?, virtualCopy?: bool (true: only virtual copies, false: only originals), date?, libraryFolder?: a path from library.folders, keyword?, person?, camera?, filmStock?, filmCamera?, filmLens? (case-insensitive substrings of the film notes), missing?: gps|keywords|title|caption|camera|lens|creator|copyright|rating|flag|label|null}",
+            "partial Filter: {text?: search (keyword:Travel includes a keyword and all descendants, -keyword:Travel excludes them, kw: and -kw: are shorter forms, quote names with spaces), rating?, ratingOp?: atLeast|exactly|atMost, flag?: pick|reject|none|null, flags?: [pick|reject|none] (any of them; [] = no constraint), label?, labels?: [red|yellow|green|blue|purple] (any of them; [] = no constraint), unlabeled?: bool (the photos without a label, one more choice of `labels`), kind?: image|raw|video|null (replaces a previous JPEG choice), jpegOnly?: bool (true alone replaces the previous kind, incompatible with raw, video or merged; true alone also clears a previous merged choice), merged?: hdr|panorama|hdrPanorama|any (replaces a previous JPEG choice), edited?, virtualCopy?: bool (true: only virtual copies, false: only originals), date?, libraryFolder?: a path from library.folders, keyword?, person?, camera?, filmStock?, filmCamera?, filmLens? (case-insensitive substrings of the film notes), missing?: gps|keywords|title|caption|camera|lens|creator|copyright|rating|flag|label|null}",
             always,
             |s, p| {
                 let mut f = crate::cmd::filters::command_filter("library.filter", p, Some(&s.filter))?;
+                // The kind picker and automation share one choice. Leave both
+                // fields alone when updating unrelated filters such as rating.
+                // The same picker also owns the merged choice (HDR, Panoramas): JPEG and a merged
+                // result exclude each other, so the one set by this call replaces the other.
+                let sets_jpeg = p.get("jpegOnly").is_some();
+                let sets_merged = p.get("merged").is_some_and(|m| !m.is_null());
+                if sets_jpeg && sets_merged && f.jpeg_only {
+                    return Err(bad("library.filter", "JPEG photos cannot be merged HDR or panorama results"));
+                }
+                match (p.get("kind"), p.get("jpegOnly")) {
+                    (Some(_), None) => f.jpeg_only = false,
+                    (None, Some(_)) if f.jpeg_only => f.kind = None,
+                    (Some(_), Some(_)) if f.jpeg_only && f.kind.is_some_and(|k| k != lightcraft_catalog::MediaKind::Image) => {
+                        return Err(bad("library.filter", "JPEG photos cannot be raw files or videos"));
+                    }
+                    _ => {}
+                }
+                if sets_merged && !sets_jpeg {
+                    f.jpeg_only = false;
+                } else if sets_jpeg && f.jpeg_only {
+                    f.merged = None;
+                }
                 // a blank folder is no folder: no hidden "filters active" state
                 f.library_folder = f.library_folder.filter(|d| !d.trim().is_empty());
                 if f.library_folder.is_some() && s.source == LibrarySource::LibraryFolder {
@@ -613,7 +635,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let v = json!({"title": m.title, "caption": m.caption, "altText": m.alt_text, "extendedDescription": m.extended_description,
                 "copyright": m.copyright, "copyrightStatus": m.copyright_status.id(), "usageTerms": m.usage_terms, "copyrightUrl": m.copyright_url,
                 "creator": m.creator, "filmStock": m.film_stock, "filmCamera": m.film_camera, "filmLens": m.film_lens,
-                "location": m.location, "city": m.city, "state": m.state, "country": m.country,
+                "location": m.location, "city": m.city, "state": m.state, "country": m.country, "countryCode": m.country_code,
                 "keywords": m.keywords});
             s.meta_clipboard = Some(v.clone());
             Ok(v)
@@ -957,12 +979,39 @@ pub fn specs() -> Vec<CommandSpec> {
             "Empty Recently Deleted",
             ["Photo"],
             None,
-            "{} → {deleted, filesKept, keptPaths} — removes every photo in Recently Deleted from the library. All files stay on disk. keptPaths lists, sorted, the distinct recorded source paths no remaining photo uses, including unavailable paths. filesKept counts them.",
+            "{files?: keep|trash, noTrash?: keep|delete, retryOf?: string} → {deleted, filesKept, keptPaths, notSaved?} — removes every photo in Recently Deleted from the library by default. All files stay on disk unless files is \"trash\". keptPaths lists, sorted, the distinct recorded source paths no remaining photo uses, including unavailable paths. filesKept counts them. With files: \"trash\", use the same file handling and result as photo.trashFiles, with deleted equal to removed. A direct call with files: \"trash\" and noTrash: \"delete\" targets the whole bin; where the system cannot tell in advance that a disk has no Trash (as on Linux), that first call erases nothing and returns the photos in noTrash with a retryOf, and erasing needs a second call with that report. To retry a report, also pass its retryOf to target only its photos still in Recently Deleted. An empty Recently Deleted returns zero counts and an empty keptPaths list for a direct call.",
             always,
-            |s, _| {
-                let (ids, files_kept) = recently_deleted_files(&s.catalog);
+            |s, p| {
+                use crate::cmd::trash::{NoTrash, recently_deleted_retry_ids, trash_files};
+
+                const C: &str = "library.emptyRecentlyDeleted";
+                let params = p.as_object().ok_or_else(|| bad(C, "expected an object"))?;
+                if let Some(key) = params.keys().find(|key| !matches!(key.as_str(), "files" | "noTrash" | "retryOf")) {
+                    return Err(bad(C, format!("unknown parameter `{key}`")));
+                }
+                let trash = match p.get("files").filter(|v| !v.is_null()).map(Value::as_str) {
+                    None | Some(Some("keep")) => false,
+                    Some(Some("trash")) => true,
+                    _ => return Err(bad(C, "`files` is \"keep\" (the default) or \"trash\"")),
+                };
+                let no_trash = NoTrash::read(p, C)?;
+                let (ids, files_kept) = if let NoTrash::Retry(report) = no_trash {
+                    if !trash {
+                        return Err(bad(C, "`retryOf` requires `files: \"trash\"`"));
+                    }
+                    (recently_deleted_retry_ids(s, report, C)?, Vec::new())
+                } else if trash {
+                    (s.catalog.photos().filter(|p| p.deleted).map(|p| p.id).collect(), Vec::new())
+                } else {
+                    recently_deleted_files(&s.catalog)
+                };
                 if ids.is_empty() {
                     return Ok(json!({"deleted": 0, "filesKept": 0, "keptPaths": []}));
+                }
+                if trash {
+                    let mut result = trash_files(s, &ids, no_trash, C)?;
+                    result["deleted"] = result["removed"].clone();
+                    return Ok(result);
                 }
                 let op = s.catalog.delete_photos_permanently_ops(&ids);
                 s.commit("Empty Recently Deleted", op)?;
@@ -991,7 +1040,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Edit Info",
                 [],
                 None,
-                "{ids?, title?, caption?, altText?, extendedDescription?, copyright?, copyrightStatus?: unknown|copyrighted|publicDomain, usageTerms?, copyrightUrl?, creator?, filmStock?, filmCamera?, filmLens?, location?, city?, state?, country?, gps?: \"lat, lon\" | [lat, lon] | null, keywords?: [..], addKeywords?: [..], removeKeywords?: [..]}",
+                "{ids?, title?, caption?, altText?, extendedDescription?, copyright?, copyrightStatus?: unknown|copyrighted|publicDomain, usageTerms?, copyrightUrl?, creator?, filmStock?, filmCamera?, filmLens?, location?, city?, state?, country?, countryCode?: two letters (ISO 3166-1, e.g. FR; \"\" clears), gps?: \"lat, lon\" | [lat, lon] | null, keywords?: [..], addKeywords?: [..], removeKeywords?: [..]} → {changed, note?} (note: countryCode is kept in the library only)",
                 has_selection,
                 |s, p| {
                     let strs = |k: &str| {
@@ -1015,6 +1064,15 @@ pub fn specs() -> Vec<CommandSpec> {
                         },
                         Some(_) => return Err(bad("photo.setMeta", "gps is \"lat, lon\", [lat, lon] or null")),
                     };
+                    // absent: left alone; "" clears; anything but a string is refused before any photo changes
+                    let country_code = match p.get("countryCode") {
+                        None => None,
+                        Some(Value::String(t)) => Some(
+                            lightcraft_catalog::Meta::country_code_of(t)
+                                .ok_or_else(|| bad("photo.setMeta", format!("countryCode `{t}`: two letters (ISO 3166-1, e.g. FR)")))?,
+                        ),
+                        Some(_) => return Err(bad("photo.setMeta", "countryCode is two letters (ISO 3166-1, e.g. FR), or \"\" to clear")),
+                    };
                     let status = match str_param(p, "copyrightStatus") {
                         Some(t) => Some(
                             CopyrightStatus::parse(t)
@@ -1030,8 +1088,11 @@ pub fn specs() -> Vec<CommandSpec> {
                         .map(|k| lightcraft_catalog::keywords::clean(&k))
                         .filter_map(|k| s.catalog.check_keyword_name(&k).err().map(|e| (k, e.to_string())))
                         .collect();
+                    let code_only =
+                        country_code.is_some() && p.as_object().is_some_and(|o| o.keys().all(|k| matches!(k.as_str(), "ids" | "id" | "countryCode")));
                     let mut ops = Vec::new();
                     let mut owned = Vec::new();
+                    let mut gives_code = false;
                     for id in targets {
                         let Some(ph) = s.catalog.photo(id) else { continue };
                         let mut m = ph.meta.clone();
@@ -1042,6 +1103,9 @@ pub fn specs() -> Vec<CommandSpec> {
                         }
                         if let Some(st) = status {
                             m.copyright_status = st;
+                        }
+                        if let Some(cc) = &country_code {
+                            m.country_code.clone_from(cc);
                         }
                         for (k, field) in [
                             ("title", &mut m.title),
@@ -1093,11 +1157,25 @@ pub fn specs() -> Vec<CommandSpec> {
                         if !removed.is_empty() {
                             m.keywords.retain(|x| !removed.contains(&clean(x).to_lowercase()));
                         }
-                        ops.push(Op::SetMeta { id, meta: Box::new(m) });
+                        if code_only && m == ph.meta {
+                            // the code it already has: no empty undo step, which would clear the redo history
+                            continue;
+                        }
+                        gives_code |= !m.country_code.is_empty() && m.country_code != ph.meta.country_code;
+                        // (a position given is written to the sidecar even when the library already holds it)
+                        if gps.is_none() && country_code.as_ref().is_some_and(|cc| *cc != ph.meta.country_code) {
+                            ops.push(Op::set_meta(ph, m));
+                        } else {
+                            ops.push(Op::SetMeta { id, meta: Box::new(m) });
+                        }
                     }
                     let n = ops.len();
                     if n == 0 {
                         return Ok(json!({"changed": 0}));
+                    }
+                    // refused while the library can't be upgraded to hold the code: queued, it would hold back every later save
+                    if gives_code {
+                        s.prepare_country_code_save()?;
                     }
                     s.commit("Edit Info", Op::Batch { ops })?;
                     // marked once the commit landed (a refused one marks nothing)
@@ -1108,7 +1186,13 @@ pub fn specs() -> Vec<CommandSpec> {
                     if !added.is_empty() {
                         crate::cmd::keywords::note_recent(s, &added);
                     }
-                    Ok(json!({"changed": n}))
+                    let mut out = json!({"changed": n});
+                    if country_code.is_some_and(|cc| !cc.is_empty())
+                        && let Some(note) = lightcraft_catalog::Meta::COUNTRY_CODE_LIBRARY_ONLY
+                    {
+                        out["note"] = json!(format!("countryCode {note}: kept in the library, not saved in files yet"));
+                    }
+                    Ok(out)
                 }
             )
         },
@@ -1214,7 +1298,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "New Smart Album…",
             [],
             None,
-            "{name, rules?: partial Filter (rating, ratingOp, flag, flags, label, labels, unlabeled, kind, edited, virtualCopy?: bool (true: only virtual copies, false: only originals), keyword, camera, lens, filmStock, filmCamera, filmLens (film notes; text also takes film:, filmcamera: and filmlens: tokens), dateFrom, dateTo, date, text, album, missing?: gps|keywords|title|caption|camera|lens|creator|copyright|rating|flag|label (only photos without a value for it), ruleSet: {match: all|any|none, rules: [{field, op, value} | {group: ruleSet}]} — see album.ruleFields), parent?: folderId} — without `rules`, saves the current view (source + filter)",
+            "{name, rules?: partial Filter (rating, ratingOp, flag, flags, label, labels, unlabeled, kind, jpegOnly, edited, virtualCopy?: bool (true: only virtual copies, false: only originals), keyword, camera, lens, filmStock, filmCamera, filmLens (film notes; text also takes film:, filmcamera: and filmlens: tokens), dateFrom, dateTo, date, text, album, missing?: gps|keywords|title|caption|camera|lens|creator|copyright|rating|flag|label (only photos without a value for it), ruleSet: {match: all|any|none, rules: [{field, op, value} | {group: ruleSet}]} — see album.ruleFields), parent?: folderId} — without `rules`, saves the current view (source + filter)",
             always,
             |s, p| {
                 let name = str_param(p, "name").unwrap_or("Smart Album").trim().to_string();
@@ -1263,7 +1347,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Smart Album",
             [],
             None,
-            "{id, rules?: partial Filter merged onto the current rules (null clears a field), replace?: bool, fromView?: bool (use the current view), name?: also rename it (blank keeps the name) — one undo step, both or neither}",
+            "{id, rules?: partial Filter merged onto the current rules (null clears an optional field), replace?: bool (keeps saved album, libraryFolder, missing and jpegOnly unless specified, plus kind on a JPEG-only view), fromView?: bool (use the current view), name?: also rename it (blank keeps the name) — one undo step, both or neither}. Clear the JPEG restriction with jpegOnly: false and the media kind with kind: null.",
             always,
             |s, p| {
                 let id = album_param(p, "id", "album.setRules")?;
@@ -1287,27 +1371,18 @@ pub fn specs() -> Vec<CommandSpec> {
                     }
                     view
                 } else {
-                    let replace = bool_or(p, "replace", false);
-                    let (folder, album, missing) = (cur.library_folder.clone(), cur.album, cur.missing.clone());
-                    let base = if replace { Default::default() } else { cur };
-                    let mut r = merge_rules(&base, p.get("rules").unwrap_or(&Value::Null), "album.setRules", &s.catalog, Some(id))?;
-                    // the rules dialog has no folder field: replacing its rules keeps the folder
-                    // unless the call says (`libraryFolder: null`) to drop it
-                    if replace && p.get("rules").and_then(|r| r.get("libraryFolder")).is_none() {
-                        r.library_folder = folder;
-                    }
-                    // nor one for the album or folder of albums a saved view is limited to
-                    // (`album: null` drops it). One that is gone is let go of: this is where
-                    // the mark on such an album sends the person
-                    if replace && p.get("rules").and_then(|r| r.get("album")).is_none() {
-                        r.album = album.filter(|a| s.catalog.album(*a).is_some());
-                    }
-                    // Keep a saved missing field unless the editor explicitly
-                    // removes it with `missing: null`.
-                    if replace && p.get("rules").and_then(|r| r.get("missing")).is_none() {
-                        r.missing = missing;
-                    }
-                    r
+                    let base = if bool_or(p, "replace", false) {
+                        let mut scope = cur.album_rule_scope(&s.catalog);
+                        // Legacy callers replace a plain media filter by omitting kind.
+                        // A JPEG intersection keeps its other half when clearing just JPEG.
+                        if !cur.jpeg_only {
+                            scope.kind = None;
+                        }
+                        scope
+                    } else {
+                        cur
+                    };
+                    merge_rules(&base, p.get("rules").unwrap_or(&Value::Null), "album.setRules", &s.catalog, Some(id))?
                 };
                 s.prepare_filter_save(&rules)?;
                 let set = Op::SetAlbumRules { id, rules: Box::new(rules) };
@@ -1415,7 +1490,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Reorder Album",
             [],
             None,
-            "{id, parent?: folderId|null, before?: albumId|null} — places the album (or folder) in `parent` (default: where it is; null: the top level) before the sibling `before` of the same kind, or last of its kind; the folder is then ordered by hand. One undo step. → {changed}: how many edits it took (0: already there)",
+            "{id, parent?: folderId|null, before?: albumId|null} — places the album (or folder) in `parent` (default: where it is; null: the top level) before the sibling `before` (folders and albums mix: either can go before the other), or last; the folder is then ordered by hand. One undo step. → {changed}: how many edits it took (0: already there)",
             always,
             |s, p| {
                 let id = album_param(p, "id", "album.reorder")?;
@@ -1428,14 +1503,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 let mut order: Vec<AlbumId> = s.catalog.album_children(parent).into_iter().filter(|a| a.id != id).map(|a| a.id).collect();
                 let at = match before {
-                    Some(b) => {
-                        let at = order.iter().position(|x| *x == b).ok_or_else(|| bad("album.reorder", "`before` is not inside that folder"))?;
-                        if s.catalog.album(b).is_none_or(|x| x.folder != me.folder) {
-                            return Err(bad("album.reorder", "folders are placed among folders and albums among albums"));
-                        }
-                        at
-                    }
-                    None if me.folder => order.iter().take_while(|x| s.catalog.album(**x).is_some_and(|a| a.folder)).count(),
+                    Some(b) => order.iter().position(|x| *x == b).ok_or_else(|| bad("album.reorder", "`before` is not inside that folder"))?,
                     None => order.len(),
                 };
                 order.insert(at.min(order.len()), id);
@@ -1699,7 +1767,7 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             |s, p| {
                 if let crate::import::Organize::Template(t) = organization("library.autoImport", p)?
-                    && crate::import::uses_event(&t)
+                    && crate::import::folder_substitutes_event(&t, "")
                 {
                     return Err(bad("library.autoImport", "the {event} tag requires a manual import"));
                 }

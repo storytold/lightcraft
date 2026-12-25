@@ -47,6 +47,8 @@ mod scan;
 mod types;
 mod watch;
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use auto_read::read_pool as auto_read_pool;
 pub use watch::WatchBatch;
 pub(crate) use watch::WatchedCopies;
 
@@ -68,7 +70,7 @@ use job::PreparedItem;
 pub(crate) use job::with_verified_source;
 pub(crate) use job::{CopyOutput, RestoreCheck, RestoreStamp, check_dng_redo, copy_path_stamp, restore_stamp};
 pub use job::{ImportJob, Prepared, backup_folder_error, backup_refusal, candidate_thumb_key, import, import_with};
-pub use naming::{IMPORT_TOKENS, file_name, import_tag, uses_event};
+pub use naming::{IMPORT_TOKENS, file_name, folder_substitutes_event, import_tag, substitutes_event, uses_event};
 pub use reads::{MAX_SKIPPED, MAX_STUCK_READERS, ReadWatch, STALL_AFTER, StalledRead, StuckReaders};
 pub(crate) use scan::scan_files;
 pub use scan::{

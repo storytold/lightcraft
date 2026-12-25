@@ -417,6 +417,22 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// A point curve is the identity as the spline draws it: fewer than two distinct x values (points within 1e-9
+    /// merge), or points on the diagonal that reach both corners.
+    #[test]
+    fn a_point_curve_is_the_identity_when_the_spline_draws_it_so() {
+        let id =
+            |v: &[(f64, f64)]| ToneCurve::point_curve_is_identity(&v.iter().map(|&(x, y)| lightcraft_geom::Point::new(x, y)).collect::<Vec<_>>());
+        assert!(id(&[]) && id(&[(0.3, 0.7)]));
+        assert!(id(&[(0.5, 0.5), (0.5, 0.5)]) && id(&[(0.0, 0.0), (0.0, 0.0)]));
+        assert!(id(&[(0.5, 0.5), (0.5 + 5e-10, 0.5 + 5e-10)]), "within the spline's tolerance: one point");
+        assert!(id(&[(1.0, 1.0), (0.0, 0.0)]), "order does not matter");
+        assert!(id(&[(0.0, 0.0), (0.5, 0.5), (1.0, 1.0)]));
+        assert!(!id(&[(0.2, 0.2), (0.8, 0.8)]), "ends moved in");
+        assert!(!id(&[(0.5, 0.5), (0.5 + 2e-9, 0.5 + 2e-9)]), "two distinct points that stop short of the corners");
+        assert!(!id(&[(0.0, 0.0), (1.0, 0.9)]), "off the diagonal");
+    }
+
     /// Remove Hot Pixels (#1345) is on for a newly imported raw and off for everything else, and an edit saved
     /// before the box existed reads as off, so it renders as it did.
     #[test]

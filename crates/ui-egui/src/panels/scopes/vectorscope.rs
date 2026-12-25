@@ -28,10 +28,10 @@ use lightcraft_catalog::PhotoId;
 use lightcraft_raster::scope::{ScopeSpace, SkinTones, Vectorscope, chroma_in, srgb_outline};
 use serde_json::json;
 
-use super::State;
+use super::{Mode, State};
 use crate::LightcraftApp;
 use crate::icons::Icon;
-use crate::state::{TraceBrightness, VectorscopeOrientation, VectorscopeSettings};
+use crate::state::{Scope, TraceBrightness, VectorscopeOrientation, VectorscopeSettings};
 use crate::theme::Tokens;
 use crate::widgets::button::Button;
 
@@ -48,15 +48,18 @@ const MARGIN: f32 = 9.0;
 const TARGETS: [[u8; 3]; 6] = [[255, 0, 0], [255, 0, 255], [0, 0, 255], [0, 255, 255], [0, 255, 0], [255, 255, 0]];
 const TARGET_NAMES: [&str; 6] = ["Red", "Magenta", "Blue", "Cyan", "Green", "Yellow"];
 
-pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
+pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, mode: Mode) {
     let t = Tokens::get(ui.ctx());
     let w = ui.available_width();
-    let side = (w - 24.0).clamp(MIN_SIDE, MAX_SIDE);
     let set = app.ui.vectorscope;
     // the header's labels, and the colour space's name on a line of its own when it doesn't fit beside them
-    let labels = header_labels(set);
+    let labels = header_labels(set, mode);
     let wraps = super::space_wraps(ui, &t, w, &labels, app.ui.scope_space);
     let header_h = HEADER + if wraps { super::SPACE_LINE } else { 0.0 };
+    let side = match mode {
+        Mode::Strip => (w - 24.0).clamp(MIN_SIDE, MAX_SIDE),
+        Mode::Docked { height } => (w - 24.0).min(height - header_h - FOOTER).max(MIN_SIDE),
+    };
     let (r, _) = ui.allocate_exact_size(vec2(w, header_h + side + FOOTER), Sense::hover());
     let p = ui.painter().clone();
     p.rect_filled(r, 0.0, t.field);
@@ -70,7 +73,7 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let plot = Plot::new(outer.shrink(MARGIN), set.orientation, &space);
     let reach = Vectorscope::REACH / set.zoom_factor();
     paint_backdrop(&p, plot.rect, &t);
-    let state = super::state(app, id);
+    let state = super::state(app, id, Scope::Vectorscope);
     if let State::Measured(measured) = &state
         && let Some(scope) = measured.vectorscope(set.zoom)
     {
@@ -95,9 +98,13 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     }
 }
 
-/// The header's labels before the colour space: its name, and its zoom when it is magnified.
-fn header_labels(set: VectorscopeSettings) -> Vec<String> {
-    let mut labels = vec![crate::i18n::tr("Vectorscope").to_owned()];
+/// The header's labels before the colour space: its name (in a dock panel the tab says it), and its zoom when it is
+/// magnified.
+fn header_labels(set: VectorscopeSettings, mode: Mode) -> Vec<String> {
+    let mut labels = Vec::new();
+    if matches!(mode, Mode::Strip) {
+        labels.push(crate::i18n::tr("Vectorscope").to_owned());
+    }
     if set.zoom_factor() > 1.0 {
         labels.push(format!("{}×", set.zoom));
     }
@@ -116,15 +123,23 @@ fn header(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, t: &Tokens, set: 
         .widget("button:vectorscopeSettings")
         .id_salt("vectorscope-settings")
         .show_at(ui, at);
-    let mut picked = None;
+    let (mut picked, mut place) = (None, None);
+    let current = crate::docking::scope_place(app, Scope::Vectorscope);
+    let locked = app.ui.docking.as_ref().is_some_and(|workspace| workspace.locked);
     Menu::new(crate::i18n::tr("Vectorscope settings").to_owned())
         .id_salt("vectorscope-settings-menu")
         .opened_by(&face.response, Trigger::Click)
-        .show(ui, |ui, _| settings_menu(ui, set, app.ui.scope_space, &mut picked));
-    if crate::panels::detail::host::live(ui)
-        && let Some(params) = picked
-    {
-        let _ = app.run("view.vectorscope", params);
+        .show(ui, |ui, _| {
+            settings_menu(ui, set, app.ui.scope_space, &mut picked);
+            super::place_rows(ui, Scope::Vectorscope, current, locked, &mut place);
+        });
+    if crate::panels::detail::host::live(ui) {
+        if let Some(params) = picked {
+            let _ = app.run("view.vectorscope", params);
+        }
+        if let Some(place) = place {
+            super::move_scope(app, ui, Scope::Vectorscope, place);
+        }
     }
 }
 

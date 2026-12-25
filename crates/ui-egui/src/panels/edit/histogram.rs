@@ -65,9 +65,14 @@ fn scope_menu(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         }
         crate::widgets::register_response(row.widget, shown.response.rect, &shown.response);
         if shown.ran {
-            let _ = app.run(row.command, json!({}));
-            let now = crate::panels::scopes::shown(&app.ui, row.scope);
-            app.toast(ui.ctx(), crate::i18n::tr(if now { row.shown_message } else { row.hidden_message }));
+            match app.run(row.command, json!({})) {
+                Ok(_) => {
+                    let now = crate::panels::scopes::shown(&app.ui, row.scope);
+                    app.toast(ui.ctx(), crate::i18n::tr(if now { row.shown_message } else { row.hidden_message }));
+                }
+                // a locked workspace keeps the scope's dock panel
+                Err(error) => app.toast(ui.ctx(), error),
+            }
         }
     }
     use crate::state::HistogramMode;
@@ -98,10 +103,13 @@ pub(crate) fn histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId)
     let interacting = app.session.interaction.is_some();
     if interacting && hdr_edit {
         let edge = lightcraft_pipeline::HDR_HISTOGRAM_DRAG_EDGE;
-        if let Some(job) = app.session.render_job(id, edge, edge, false, app.ui.right != RightPanel::Crop)
-            && app.renderer.live_hdr_histogram.as_ref().is_none_or(|l| l.1 != job.key)
-        {
-            app.renderer.request(Slot::HdrHistogram, job, 95);
+        if let Some(job) = app.session.render_job(id, edge, edge, false, app.ui.right != RightPanel::Crop) {
+            // Include the preview in the job key so pressing or releasing Alt refreshes the histogram.
+            let overlay = crate::panels::detail::view_overlay(app, &job.settings).for_hdr_histogram();
+            let job = job.with_overlay(overlay);
+            if app.renderer.live_hdr_histogram.as_ref().is_none_or(|l| l.1 != job.key) {
+                app.renderer.request(Slot::HdrHistogram, job, 95);
+            }
         }
     }
     let live = live_hdr_histogram(app.renderer.live_hdr_histogram.as_ref(), id, interacting && hdr_edit);

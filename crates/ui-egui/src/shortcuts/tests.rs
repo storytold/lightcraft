@@ -29,6 +29,28 @@ fn key(h: &mut crate::headless::Headless, key: &str, shift: bool) {
     assert_eq!(r["ok"], true, "{r}");
 }
 
+#[test]
+fn repeated_shift_arrows_extend_the_selection_without_copying_the_view() {
+    use lightcraft_catalog::PhotoId;
+
+    let mut h = library();
+    let copies = h.app.session.visible_copies();
+    key(&mut h, "left", true);
+    assert_eq!(h.app.session.active(), Some(PhotoId(1)));
+    for _ in 0..4 {
+        key(&mut h, "right", true);
+    }
+    assert_eq!(h.app.session.active(), Some(PhotoId(4)));
+    key(&mut h, "left", true);
+    assert_eq!(h.app.session.active(), Some(PhotoId(3)));
+    assert_eq!(h.app.session.selection.ids, [PhotoId(1), PhotoId(2), PhotoId(3), PhotoId(4)]);
+    assert_eq!(h.app.session.visible_copies(), copies);
+
+    h.app.session.execute("library.sort", &json!({"ascending": false, "group": "none"})).unwrap();
+    key(&mut h, "right", true);
+    assert_eq!(h.app.session.active(), Some(PhotoId(2)), "follow the new order from photo 3");
+}
+
 /// Press the default Select Only Active Photo chord (the command key on every platform).
 fn select_only_active_chord(h: &mut crate::headless::Headless) {
     let r = h.request("ui.key", json!({"key": "D", "cmd": true, "shift": true}), std::time::Duration::from_secs(20));
@@ -724,6 +746,103 @@ fn junk_keymap_entries_mean_no_shortcut() {
 fn contextual_partners_are_not_conflicts() {
     let keymap = Keymap::new();
     assert!(conflicts(&keymap, "photo.reject", "X").is_empty());
+}
+
+/// Off macOS Control is Cmd, so a `Ctrl` shortcut and a `Cmd` one can be the same press: no press runs
+/// two commands (Ctrl+Shift+H used to show the Histogram and start an HDR merge).
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn no_press_runs_two_commands_where_control_is_cmd() {
+    let bound: Vec<_> = bindable().iter().filter_map(|b| Some((b.id, b.default.and_then(parse)?))).collect();
+    for (i, (a, (m, k))) in bound.iter().enumerate() {
+        let held = m.ctrl || m.command;
+        let press = Modifiers { ctrl: held, command: held, ..*m };
+        for (b, (m2, k2)) in &bound[i + 1..] {
+            let contextual = CONTEXTUAL.iter().any(|(x, y)| (x == a && y == b) || (x == b && y == a));
+            assert!(contextual || !key_matches(*k, None, press, *m2, *k2), "{a} and {b} run on the same press");
+        }
+    }
+}
+
+/// There, a key recorded for one command is also taken from the command that has it as `Ctrl`.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn a_recorded_key_is_taken_from_its_control_spelling() {
+    let mut keymap = Keymap::new();
+    assert_eq!(shortcut_of(&keymap, "dialog.mergeHdr"), Some("Ctrl+H"));
+    assert_eq!(assign(&mut keymap, "view.photoGrid", Some("Cmd+H")).unwrap(), ["dialog.mergeHdr"]);
+    assert_eq!(shortcut_of(&keymap, "dialog.mergeHdr"), None);
+}
+
+thread_local! {
+    /// What a test says the host's OS is (`Some(true)` = a Mac), for this test's thread only: `None` = the build's own.
+    pub(super) static MAC_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `f` as if on a Mac (or not), whatever the build target.
+fn on_os<T>(mac: bool, f: impl FnOnce() -> T) -> T {
+    MAC_OVERRIDE.with(|o| o.set(Some(mac)));
+    let out = f();
+    MAC_OVERRIDE.with(|o| o.set(None));
+    out
+}
+
+/// A Mac browser runs the web build, where the build target says nothing: there Control and ⌘ are two keys, so
+/// Cmd+H does not take the merge dialog's Ctrl+H, and Ctrl+Q is no Quit key.
+#[test]
+fn control_and_cmd_stay_apart_on_a_mac_whatever_the_build() {
+    on_os(true, || {
+        let mut keymap = Keymap::new();
+        assert_eq!(assign(&mut keymap, "view.photoGrid", Some("Cmd+H")).unwrap(), Vec::<&str>::new());
+        assert_eq!(shortcut_of(&keymap, "dialog.mergeHdr"), Some("Ctrl+H"));
+        assert!(assign(&mut keymap, "view.survey", Some("Ctrl+Q")).is_ok());
+        assert!(assign(&mut keymap, "view.survey", Some("Cmd+Q")).is_err());
+        // a keymap saved with Cmd+H keeps the Ctrl+H default
+        let saved: Keymap = [("view.photoGrid".to_string(), "Cmd+H".to_string())].into();
+        assert_eq!(shortcut_of(&saved, "dialog.mergeHdr"), Some("Ctrl+H"));
+    });
+    on_os(false, || {
+        let mut keymap = Keymap::new();
+        assert_eq!(assign(&mut keymap, "view.photoGrid", Some("Cmd+H")).unwrap(), ["dialog.mergeHdr"]);
+    });
+}
+
+/// Where Control is Cmd, Ctrl+Q and Ctrl+, are the reserved keys too: they can't take Quit's or Settings' key.
+#[test]
+fn control_spellings_of_the_reserved_keys_are_refused_where_control_is_cmd() {
+    on_os(false, || {
+        let mut keymap = Keymap::new();
+        for sc in ["Ctrl+Q", "Ctrl+,", "Cmd+Q", "Cmd+,"] {
+            assert!(assign(&mut keymap, "view.survey", Some(sc)).is_err(), "{sc}");
+        }
+        assert!(keymap.is_empty());
+        assert_eq!(shortcut_of(&keymap, "app.quit"), Some("Cmd+Q"));
+    });
+}
+
+/// A keymap saved before the reserved keys were refused (or edited by hand) can hold Ctrl+Q or Ctrl+, for another
+/// command: where Control is Cmd it is ignored, so Quit and Settings keep their keys and the other command its own.
+/// Where Control is its own key it is no reserved key and stays.
+#[test]
+fn saved_entries_on_the_reserved_keys_are_ignored_where_control_is_cmd() {
+    on_os(false, || {
+        for (id, key, owner) in
+            [("view.survey", "Ctrl+Q", "app.quit"), ("view.survey", "Ctrl+,", "app.settings"), ("view.survey", "Cmd+Q", "app.quit")]
+        {
+            let keymap: Keymap = [(id.to_string(), key.to_string())].into();
+            assert_eq!(shortcut_of(&keymap, owner), find_bindable(owner).unwrap().default, "{key}");
+            assert_eq!(shortcut_of(&keymap, id), find_bindable(id).unwrap().default, "{key}");
+            assert!(saved_keys(&keymap).next().is_none(), "{key}");
+        }
+        // the owner's own entry for its key stays
+        let own: Keymap = [("app.quit".to_string(), "Ctrl+Q".to_string())].into();
+        assert_eq!(shortcut_of(&own, "app.quit"), Some("Ctrl+Q"));
+    });
+    on_os(true, || {
+        let keymap: Keymap = [("view.survey".to_string(), "Ctrl+Q".to_string())].into();
+        assert_eq!(shortcut_of(&keymap, "view.survey"), Some("Ctrl+Q"));
+        assert_eq!(shortcut_of(&keymap, "app.quit"), Some("Cmd+Q"));
+    });
 }
 
 /// No key fires two different actions (a UI command may shadow the engine command it wraps).

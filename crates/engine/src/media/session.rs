@@ -1,13 +1,14 @@
-use super::quick::{QuickJob, content_key, embedded_thumb_key, source_info};
+use super::quick::{QuickJob, content_key, embedded_thumb_key, source_info, uses_infrared};
 use super::render::{OriginalKeys, RenderJob, RenderResult};
 use super::settings_hash::with_process;
 use super::source::{PreviewLoader, RENDER_CACHE_VERSION, SourceLevel, SourceRef, THUMB_SIZES, face_edge, source_edge_needed, thumb_bucket};
 use super::{Arc, DevelopSettings, Hash128, Hasher128, MediaKind, Op, Photo, PhotoId, RenderRequest, Rendered, Rgb32f, Source, SourceInfo};
+use crate::wb_sample::{WbLoadJob, WbLoaded, WbSourceKey};
 
 /// Every render uses the same interpretation, including original-cache fallback
 /// and relative white balance. Keep the existing decoder-specific ORF identity.
-fn render_interpretation(p: &Photo) -> u64 {
-    let decoder = super::quick::decoder_key(p);
+fn render_interpretation(p: &Photo, settings: &DevelopSettings) -> u64 {
+    let decoder = super::quick::decoder_key_for(p, settings);
     if decoder != 0 {
         return decoder;
     }
@@ -34,6 +35,13 @@ fn salt_profile(k: &mut Hasher128, salt: u128) {
 /// A profile salt folded into the 64 bits of an in-memory request key.
 fn fold_salt(salt: u128) -> u64 {
     salt as u64 ^ (salt >> 64) as u64
+}
+
+/// What the photo and its file add to an in-memory request key: two photos with the same settings and size must not
+/// share a result (a view slot showing photo A would otherwise look current for photo B), and a file changed on disk
+/// (Reload) renders afresh.
+fn photo_key(id: PhotoId, content_key: &str) -> u64 {
+    id.0.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (Hasher128::new().str(content_key).finish().0 as u64).rotate_left(17)
 }
 
 impl crate::Session {
@@ -168,13 +176,10 @@ impl crate::Session {
             (self.media.source_ref(&p, level), self.media.denoise_salt(id, &settings))
         };
         let request = RenderRequest { apply_crop, ..RenderRequest::fit(max_w, max_h) };
-        // the photo id is part of the key: two photos with the same settings and size must not
-        // share a result (a view slot showing photo A would otherwise look current for photo B)
-        // …and so is the file's content: a file changed on disk (Reload) renders afresh
+        // (the photo and its file's content are part of the key: `photo_key`)
         let content_key = content_key(&p);
-        let content = Hasher128::new().str(&content_key).finish().0 as u64;
-        let source_key = super::quick::source_identity(&p);
-        let decoder = render_interpretation(&p);
+        let source_key = super::quick::source_identity(&p, &settings);
+        let decoder = render_interpretation(&p, &settings);
         // Temporary "before" settings must not replace the photo's cached develop hash.
         let settings_hash =
             if before { settings.hash64() ^ crate::files::hot_pixel_key(&settings) } else { self.media.settings_hashes.get(id, &settings) };
@@ -189,8 +194,7 @@ impl crate::Session {
             ^ ((max_h as u64) << 20)
             ^ (apply_crop as u64)
             ^ (level as u64) << 60
-            ^ id.0.wrapping_mul(0x9e37_79b9_7f4a_7c15)
-            ^ content.rotate_left(17)
+            ^ photo_key(id, &content_key)
             ^ salt
             ^ self.denoise.texture_epoch(denoise_salt)
             ^ fold_salt(profile_salt).rotate_left(29)
@@ -267,13 +271,14 @@ impl crate::Session {
         let (source, denoise_salt) = self.snapshot_source(&p, &job.settings, job.level, true);
         job.source = source;
         p.develop = job.settings.clone();
+        job.source_key = Some(super::quick::source_identity(&p, settings));
         job.ai_defringe = self.aidefringe_for_render(&p, settings, false).ok().flatten();
         // (the imported camera profile's file is in the key, as in `render_job`'s: a profile file replaced under the
         // same id is a new picture)
         let profile_salt = self.media.camera_profile_salt(&p, &settings.profile.id);
         // (the photo's database lens profile stays part of it: a profile looked up again renders afresh)
         let lens = self.catalog.photo(id).map_or(0, |p| super::quick::lens_key(p));
-        let decoder = render_interpretation(&p);
+        let decoder = render_interpretation(&p, settings);
         job.key = settings.hash64()
             ^ denoise_salt
             ^ self.denoise.texture_epoch(denoise_salt)
@@ -282,6 +287,8 @@ impl crate::Session {
             ^ ((max_h as u64) << 20)
             ^ (apply_crop as u64)
             ^ (job.level as u64) << 60
+            // (the photo too, as in `render_job`'s: the same look hovered on the next photo is another picture)
+            ^ photo_key(id, &content_key(&p))
             ^ fold_salt(profile_salt).rotate_left(29)
             ^ lens.rotate_left(37)
             ^ decoder.rotate_left(43)
@@ -318,7 +325,7 @@ impl crate::Session {
         if lens != 0 {
             k.u64(lens);
         }
-        let decoder = render_interpretation(p);
+        let decoder = render_interpretation(p, settings);
         if decoder != 0 {
             k.str("decoder").u64(decoder);
         }
@@ -352,7 +359,7 @@ impl crate::Session {
         Some(RenderJob {
             request_id: 0,
             cache_generation: self.media.rendered.generation(),
-            source_key: Some(super::quick::source_identity(&p)),
+            source_key: Some(super::quick::source_identity(&p, &settings)),
             photo: id,
             level,
             source,
@@ -422,7 +429,7 @@ impl crate::Session {
         Some(RenderJob {
             request_id: 0,
             cache_generation: self.media.rendered.generation(),
-            source_key: Some(super::quick::source_identity(&p)),
+            source_key: Some(super::quick::source_identity(&p, &settings)),
             photo: id,
             level,
             source,
@@ -514,7 +521,7 @@ impl crate::Session {
         if lens != 0 {
             k.u64(lens);
         }
-        let decoder = render_interpretation(p);
+        let decoder = render_interpretation(p, &p.develop);
         if decoder != 0 {
             k.str("decoder").u64(decoder);
         }
@@ -604,7 +611,9 @@ impl crate::Session {
     /// The embedded preview of an unedited raw (path, loader), when the app installed a loader.
     fn embedded_of(&self, p: &Photo) -> Option<(String, PreviewLoader)> {
         match (&p.source, &self.media.preview_loader) {
-            (Source::File { path }, Some(l)) if p.kind == MediaKind::Raw && crate::import::has_import_look(p) => Some((path.clone(), l.clone())),
+            (Source::File { path }, Some(l)) if p.kind == MediaKind::Raw && !uses_infrared(p, &p.develop) && crate::import::has_import_look(p) => {
+                Some((path.clone(), l.clone()))
+            }
             _ => None,
         }
     }
@@ -658,7 +667,7 @@ impl crate::Session {
             .u64(id.0)
             .u64(fold_salt(profile_salt))
             .finish();
-        let key = h.0 as u64 ^ render_interpretation(&p).rotate_left(43) ^ self.smart_wb_key(&p).rotate_left(47);
+        let key = h.0 as u64 ^ render_interpretation(&p, &p.develop).rotate_left(43) ^ self.smart_wb_key(&p).rotate_left(47);
         let embedded = self.embedded_of(&p).map(|(path, l)| (path, l, max_edge.clamp(1, SourceLevel::Preview.max_edge())));
         let embedded_cache = embedded.as_ref().map(|(_, _, edge)| {
             let cache = self.media.rendered.clone();
@@ -745,6 +754,9 @@ impl crate::Session {
     /// cell empty (issue #1448). `None` for other photos (render them directly).
     pub fn quick_thumb_job(&mut self, job: &RenderJob) -> Option<QuickJob> {
         let p = self.catalog.photo(job.photo)?.clone();
+        if uses_infrared(&p, &job.settings) {
+            return None;
+        }
         let (path, l) = self.embedded_of(&p)?;
         let edge = job.request.max_w.max(job.request.max_h);
         Some(QuickJob {
@@ -785,21 +797,139 @@ impl crate::Session {
         }
     }
 
-    /// Keep a finished job's loaded source in the cache (when it is still the photo's file and its denoise). What the
-    /// decode learnt about the file, for [`Self::accept`] to correct the catalog with.
+    /// Keep a finished job's loaded source while its file, RAW interpretation and denoise still match.
+    /// Return the decoder's facts for [`Self::accept`] to correct the catalog with.
     fn cache_source<'r>(&mut self, r: &'r RenderResult) -> Option<&'r SourceInfo> {
         let src = r.loaded.as_ref()?;
-        if !r.source_key.is_none_or(|key| self.catalog.photo(r.photo).is_some_and(|p| super::quick::source_identity(p) == key)) {
+        let p = self.catalog.photo(r.photo)?;
+        if src.infrared != uses_infrared(p, &p.develop) || r.source_key.is_some_and(|key| super::quick::source_identity(p, &p.develop) != key) {
             return None;
         }
+        self.keep_source(r.photo, r.level, src.clone()).then_some(())?;
+        src.info.as_ref()
+    }
+
+    /// Put a loaded source of photo `id` in the cache, when its denoised picture is still the photo's.
+    fn keep_source(&mut self, id: PhotoId, level: SourceLevel, src: super::source::DecodedSource) -> bool {
         if let Some(twin) = &src.denoised {
             self.denoise_note_product(&twin.product_key);
         }
-        if src.denoised.as_ref().map(|t| &t.product_key) != self.media.denoise.spec(r.photo).map(|s| &s.key) {
-            return None;
+        if src.denoised.as_ref().map(|t| &t.product_key) != self.media.denoise.spec(id).map(|s| &s.key) {
+            return false;
         }
-        self.media.insert_source(r.photo, r.level, src.clone());
-        src.info.as_ref()
+        self.media.insert_source(id, level, src);
+        true
+    }
+
+    /// What photo `p` renders `src` against, as its decoder saw it.
+    fn wb_facts(&self, p: &Photo, src: &super::source::DecodedSource) -> SourceInfo {
+        src.info_or(self.media.with_profiles_for(p, source_info(p)))
+    }
+
+    /// The White Balance Selector's preview-level source of photo `id` and its facts, loading it now when it isn't in
+    /// memory, and keeping it there so the loupe and the pick read the same pixels (the source the selector holds
+    /// for the loupe, when the preview slot refused it, is read as it is, not loaded again; when none can be loaded,
+    /// the photo's thumbnail-level source in memory is read instead, and the error is the load's only without one).
+    /// `learn`: record what the decode
+    /// read of the file in the catalog; without it (a read-only query) a source that would teach something is not
+    /// kept, as in [`Self::cache_source_read_only`].
+    pub(crate) fn wb_source_now(&mut self, id: PhotoId, learn: bool) -> Result<(Arc<Rgb32f>, SourceInfo), String> {
+        let p = self.catalog.photo(id).ok_or("no such photo")?.clone();
+        // The source the loupe shows from the selector's held fallback is the one a pick and a sample read.
+        if self.media.standing_source(&p, SourceLevel::Preview).is_none()
+            && let Some(key) = self.wb_source_key(id)
+            && let Some(src) = self.media.held_wb_source(&p, &key)
+        {
+            let facts = self.wb_facts(&p, &src);
+            return Ok((src.image, facts));
+        }
+        let src = match self.media.wb_source_ref(&p).load_source() {
+            Ok(src) => src,
+            // no preview-level source can be had: a thumbnail-level one in memory stands in, as it did for a pick
+            // before the loupe (it is read as it is, and kept nowhere)
+            Err(e) => {
+                let thumb = self.media.standing_source(&p, SourceLevel::Thumb).ok_or(e)?;
+                let facts = self.wb_facts(&p, &thumb);
+                return Ok((thumb.image, facts));
+            }
+        };
+        let (image, facts) = (src.image.clone(), self.wb_facts(&p, &src));
+        let teaches = src.info.as_ref().is_some_and(|info| self.as_shot_wb_to_learn(id, info).is_some());
+        if learn && let Some(info) = &src.info {
+            self.learn_as_shot_wb(id, info);
+        }
+        if learn || !teaches {
+            self.media.insert_source(id, SourceLevel::Preview, src);
+        }
+        Ok((image, facts))
+    }
+
+    /// [`Self::wb_source_now`] from memory alone: `None` when no preview-level source there stands in and the
+    /// selector holds none for the photo's decode now (what loaded, or after a failed load the thumbnail-level source
+    /// in memory: [`Self::wb_finish_load`]).
+    pub(crate) fn wb_source_cached(&mut self, id: PhotoId) -> Option<(Arc<Rgb32f>, SourceInfo)> {
+        let p = self.catalog.photo(id)?.clone();
+        let src = match self.media.standing_source(&p, SourceLevel::Preview) {
+            Some(src) => src,
+            None => {
+                let key = self.wb_source_key(id)?;
+                self.media.held_wb_source(&p, &key)?
+            }
+        };
+        let facts = self.wb_facts(&p, &src);
+        Some((src.image, facts))
+    }
+
+    /// What selects the decode [`Self::wb_load_job`] makes of photo `id`; `None` when there is no such photo.
+    pub fn wb_source_key(&self, id: PhotoId) -> Option<WbSourceKey> {
+        let p = self.catalog.photo(id)?;
+        Some(WbSourceKey {
+            identity: super::quick::source_identity(p, &p.develop),
+            hot_pixels: p.develop.removes_hot_pixels(),
+            hot_limit: crate::files::hot_pixel_key(&p.develop),
+            lens: super::cache::chosen_lens(p),
+            camera_profile: self.media.camera_profile_of(p).map(|(tag, _)| tag),
+            denoise: self.media.denoise.spec(id).map(|s| s.key.clone()),
+        })
+    }
+
+    /// The load of photo `id`'s preview-level source, to run on another thread ([`WbLoadJob::load`]) and hand back
+    /// to [`Self::wb_finish_load`].
+    pub fn wb_load_job(&mut self, id: PhotoId) -> Option<WbLoadJob> {
+        let key = self.wb_source_key(id)?;
+        let p = self.catalog.photo(id)?.clone();
+        Some(WbLoadJob { id, key, source: self.media.wb_source_ref(&p) })
+    }
+
+    /// Keep what a [`WbLoadJob`] loaded, when the photo is still decoded the way the job was made for (else it is
+    /// dropped). A source the preview cache refuses (it lacks the denoised picture the photo has on record) is kept
+    /// for the selector alone, so the loupe shows it, and no render stands on it. A load that failed leaves the
+    /// photo's thumbnail-level source in memory, when one stands in, held the same way (the pick reads it too,
+    /// [`Self::wb_source_now`]). The error is the load's own.
+    pub fn wb_finish_load(&mut self, loaded: WbLoaded) -> Result<(), String> {
+        let WbLoaded { id, key, result } = loaded;
+        let src = match result {
+            Ok(src) => src,
+            Err(e) => {
+                if self.wb_source_key(id).as_ref() == Some(&key)
+                    && let Some(p) = self.catalog.photo(id).cloned()
+                    && let Some(thumb) = self.media.standing_source(&p, SourceLevel::Thumb)
+                {
+                    self.media.hold_wb_source(id, key, thumb);
+                }
+                return Err(e);
+            }
+        };
+        if self.wb_source_key(id).as_ref() == Some(&key) {
+            if let Some(info) = &src.info {
+                self.learn_as_shot_wb(id, info);
+            }
+            let held = src.clone();
+            if !self.keep_source(id, SourceLevel::Preview, src) {
+                self.media.hold_wb_source(id, key, held);
+            }
+        }
+        Ok(())
     }
 
     /// Record the as-shot white balance a decode of photo `id`'s file read (`info`) when the catalog has another:
@@ -910,7 +1040,7 @@ impl crate::Session {
     fn source_info_of(&self, photo: &Photo) -> SourceInfo {
         let profile = self.media.camera_profile_of(photo).map(|(tag, _)| tag);
         let lens = super::cache::chosen_lens(photo);
-        let facts = self.media.source_facts(photo.id, source_info(photo), profile.as_deref(), lens.as_deref());
+        let facts = self.media.source_facts(photo, source_info(photo), profile.as_deref(), lens.as_deref());
         self.media.with_profiles_for(photo, facts)
     }
 
@@ -973,8 +1103,8 @@ impl crate::Session {
         // (`learns`: whether the decode is of the photo as it is, so what it reads of the file is the file's: a camera
         // profile the photo doesn't have yet changes the as-shot white a decode reads)
         // (`stores`: whether the decode may take the photo's place in the cache. One made with another camera profile or
-        // hot-pixel setting than the photo has would evict the decode that stands in for it, and the next read of the photo
-        // as it is would decode again, from a file that may be gone)
+        // RAW decode setting than the photo has would evict its decoded pixels, and the next read of the photo as it is
+        // would decode again, from a file that may be gone)
         let photos: Vec<(PhotoId, Option<Arc<Photo>>, bool, bool, bool)> = asked
             .iter()
             .map(|(id, develop)| {
@@ -983,8 +1113,10 @@ impl crate::Session {
                     Some(d) if !Arc::ptr_eq(&p.develop, d) => {
                         let mut q = (**p).clone();
                         q.develop = d.clone();
-                        learns = self.media.camera_profile_of(p).map(|c| c.0) == self.media.camera_profile_of(&q).map(|c| c.0);
-                        profiled = !learns && self.media.camera_profile_of(&q).is_some();
+                        let current_profile = self.media.camera_profile_of(p).map(|c| c.0);
+                        let requested_profile = self.media.camera_profile_of(&q).map(|c| c.0);
+                        profiled = current_profile != requested_profile && requested_profile.is_some();
+                        learns = current_profile == requested_profile && uses_infrared(p, &p.develop) == uses_infrared(&q, d);
                         stores = learns && p.develop.removes_hot_pixels() == q.develop.removes_hot_pixels();
                         Arc::new(q)
                     }
