@@ -221,8 +221,8 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
             Err(_) => return PreparedItem::Failed(path, format!("the copied raw at {stored} changed before conversion; it was left untouched")),
         }
     }
-    // a copy leaves the sidecar that was read at the source (a move brings it along): one at the destination is unread
-    let sidecar = sidecar.map(|sc| crate::sidecar::SidecarData { beside_file: sc.beside_file && (placed.is_some() || stored == path), ..sc });
+    let sidecar =
+        sidecar.map(|sc| crate::sidecar::SidecarData { beside_file: sc.beside_file && sidecars_came_along(&path, &stored, placed.as_ref()), ..sc });
     let mut written = Vec::new();
     if copied {
         written.extend(crate::import_move::Written::of(Path::new(&stored)));
@@ -243,6 +243,15 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
         auto_read: None,
         scan: None,
     }))
+}
+
+/// Whether the sidecars beside `stored` are the ones that were beside `path` when they were read: the file stayed where
+/// it was, or a move brought them and found no other there. A copy leaves them at the source, so one at the destination
+/// has not been read.
+fn sidecars_came_along(path: &str, stored: &str, placed: Option<&crate::import_move::Placed>) -> bool {
+    use crate::import_move::{compare_key, sidecars_of};
+    let moved = |sc: &Path, p: &crate::import_move::Placed| p.sidecars.iter().any(|m| compare_key(&m.dst) == compare_key(sc));
+    placed.map_or(stored == path, |p| sidecars_of(Path::new(stored)).iter().all(|(sc, _)| moved(sc, p)))
 }
 
 /// The backup copy of a file an import put at `stored` inside `root` — with a Move's sidecars beside
@@ -676,7 +685,10 @@ fn restore_duplicate(
                     let siblings = s.catalog.photos().filter(|p| {
                         p.copy_of == Some(photo.id) && p.content_hash == photo.content_hash && crate::cmd::convert::shares_reload_source(p, photo)
                     });
-                    ops.extend(siblings.map(|p| crate::cmd::missing::relink_op(p.id, path)));
+                    for p in siblings {
+                        ops.push(crate::cmd::missing::relink_op(p.id, path));
+                        ops.extend(crate::sidecar::sidecar_unread_at(p, path));
+                    }
                 }
             }
         }

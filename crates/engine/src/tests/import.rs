@@ -1770,11 +1770,12 @@ fn a_photo_pointed_at_another_file_has_not_read_the_sidecar_there() {
 }
 
 /// A copy leaves the sidecar that was read at the source: one already at the destination keeps what the library has no
-/// value for. A move brings the sidecar along, so there a cleared title is cleared in the file.
+/// value for. A move brings the sidecar along, so there a cleared title is cleared in the file, unless the save goes to
+/// another sidecar that was at the destination.
 #[test]
 fn a_copied_photo_has_not_read_a_sidecar_at_the_destination() {
-    for mode in ["copy", "move"] {
-        let dir = super::TestDir::new(&format!("unread-after-{mode}"));
+    for (mode, read, theirs) in [("copy", "photo.xmp", true), ("move", "photo.xmp", false), ("move", "photo.jpg.xmp", true)] {
+        let dir = super::TestDir::new(&format!("unread-after-{mode}-{theirs}"));
         let (card, library) = (dir.join("card"), dir.join("library"));
         let packet = |title: &str| lightcraft_meta::write_xmp(&lightcraft_meta::Metadata { title: Some(title.into()), ..Default::default() }, None);
         for d in [&card, &library] {
@@ -1782,8 +1783,8 @@ fn a_copied_photo_has_not_read_a_sidecar_at_the_destination() {
         }
         let plain = lightcraft_meta::write_xmp(&lightcraft_meta::Metadata::default(), None);
         super::xmp::write_jpeg_xmp(&card.join("photo.jpg"), &plain);
-        std::fs::write(card.join("photo.xmp"), packet("Read")).unwrap();
-        if mode == "copy" {
+        std::fs::write(card.join(read), packet("Read")).unwrap();
+        if theirs {
             std::fs::write(library.join("photo.xmp"), packet("Teton dawn")).unwrap();
         }
         let mut s = Session::new().with_fs();
@@ -1797,7 +1798,7 @@ fn a_copied_photo_has_not_read_a_sidecar_at_the_destination() {
         s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
         s.execute("photo.rate", &json!({"ids": ids, "rating": 4})).unwrap();
         let saved = lightcraft_meta::parse_xmp(&std::fs::read_to_string(library.join("photo.xmp")).unwrap()).unwrap().metadata;
-        assert_eq!((saved.rating, saved.title.as_deref()), (Some(4), (mode == "copy").then_some("Teton dawn")), "{mode}");
+        assert_eq!((saved.rating, saved.title.as_deref()), (Some(4), theirs.then_some("Teton dawn")), "{mode} {read}");
     }
 }
 
@@ -8002,13 +8003,22 @@ fn assert_regenerated_dng_copies(s: &mut Session, id: PhotoId, raw_path: String,
 
     // A second recovery matches the repaired DNG by output hash. Its virtual
     // copy has that same hash and must still follow the deleted master.
+    // Both read the sidecar beside the old file, not one beside the new.
     std::fs::remove_file(&repaired_path).unwrap();
     s.catalog.apply(Op::SetDeleted { id, deleted: true }).unwrap();
+    for id in [id, copy_id] {
+        let profile = Some(crate::sidecar::read_record(s.catalog.photo(id).unwrap(), true));
+        s.catalog.apply(Op::SetSidecarReadProfile { id, profile }).unwrap();
+    }
     let recovered = crate::import::import_with(s, &[raw_path], &opts).unwrap();
     assert_eq!(recovered.restored, [id.0], "{recovered:?}");
     let master = s.catalog.photo(id).unwrap();
     assert_ne!(file_source_path(master), repaired_path);
-    assert_eq!(s.catalog.photo(copy_id).unwrap().source, master.source);
+    let copy = s.catalog.photo(copy_id).unwrap();
+    assert_eq!(copy.source, master.source);
+    for p in [master, copy] {
+        assert!(matches!(crate::sidecar::sidecar_read(p), Some((_, false))), "{:?}", p.sidecar_read_profile);
+    }
 }
 
 #[test]
