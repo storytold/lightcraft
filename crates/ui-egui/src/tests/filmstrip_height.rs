@@ -186,6 +186,53 @@ fn a_narrower_filmstrip_keeps_the_active_photo_at_its_right_end_whole() {
     }
 }
 
+/// An active photo cut off at the strip's left end, its centre still in view, is whole again in a narrower strip.
+#[test]
+fn a_narrower_filmstrip_shows_a_photo_cut_off_at_its_left_end_whole() {
+    let mut h = loupe_in([1600.0, 900.0]);
+    let id = h.app.session.visible_cloned()[3];
+    let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [id.0]}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    let cell = format!("film:{}", id.0);
+    let (strip0, cell0) = (widget(&h, "filmstrip"), widget(&h, &cell));
+    let r = h.request("ui.move", json!({"x": strip0.center().x, "y": strip0.center().y}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    // scroll until a quarter of the cell is past the left end
+    let by = cell0.left() - strip0.left() + cell0.width() / 4.0;
+    let r = h.request("ui.scroll", json!({"dy": -by}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    let cut = widget(&h, &cell);
+    assert!(cut.left() < strip0.left() && cut.center().x > strip0.left(), "cut off at the left end: {cut:?} in {strip0:?}");
+    let r = h.request("ui.resize", json!({"width": 1300, "height": 900}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    let (strip1, cell1) = (widget(&h, "filmstrip"), widget(&h, &cell));
+    assert!(strip1.width() < strip0.width(), "the strip narrowed: {strip0:?} → {strip1:?}");
+    assert!(cell1.left() >= strip1.left() - 0.5 && cell1.right() <= strip1.right() + 0.5, "whole again: {cell1:?} in {strip1:?}");
+}
+
+/// A strip that gets narrower while it is still scrolling to a newly selected photo goes on to show it.
+#[test]
+fn narrowing_a_filmstrip_does_not_stop_its_scroll_to_a_new_photo() {
+    let mut h = loupe_in([1600.0, 900.0]);
+    let ids = h.app.session.visible_cloned();
+    let far = ids[ids.len() - 6];
+    let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [far.0]}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    // the strip starts scrolling, and is not let finish
+    h.step();
+    h.step();
+    let r = h.request("ui.resize", json!({"width": 1300, "height": 900}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    let strip = widget(&h, "filmstrip");
+    let cell = format!("film:{}", far.0);
+    let shown = h.app.widgets.iter().find(|(w, _)| *w == cell).map(|(_, r)| *r);
+    assert!(shown.is_some_and(|r| strip.intersects(r)), "the selected photo came into view: {shown:?} in {strip:?}");
+}
+
 /// A narrower strip scrolled away from the active photo keeps its scroll offset.
 #[test]
 fn narrowing_a_strip_scrolled_away_from_the_active_photo_leaves_it_where_it_was() {

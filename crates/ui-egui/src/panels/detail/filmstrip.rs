@@ -141,8 +141,8 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, vie
     let wheel = crate::panels::grid::wheel_step(&child, egui::Id::unique("film-wheel"), child.max_rect(), child.max_rect().width(), true);
     let mut area = egui::ScrollArea::horizontal().id_salt("filmstrip").auto_shrink([false, false]).scroll_source(crate::panels::grid::WHEEL_OFF);
     // a new height resizes every cell, so the same offset would show other photos: keep the active photo where it
-    // was (or, with it out of view, the photo in the middle). A narrower strip scrolls on just far enough to keep
-    // an active photo that was in view whole
+    // was (or, with it out of view, the photo in the middle). A narrower strip scrolls just far enough to keep an
+    // active photo that was in view whole
     let last_cells = egui::Id::unique("film-cell-w");
     let strip_w = child.max_rect().width();
     if let Some((was_w, left, width)) = ui.ctx().data(|d| d.get_temp::<(f32, f32, f32)>(last_cells))
@@ -161,9 +161,15 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, vie
         if strip_w < width
             && let Some(x) = active_x
         {
-            offset = offset.max(x * cell_w / was_w + cell_w / 2.0 - strip_w);
+            let centre = x * cell_w / was_w;
+            // the right end wins in a strip narrower than a cell
+            offset = offset.min(centre - cell_w / 2.0).max(centre + cell_w / 2.0 - strip_w);
         }
-        area = area.horizontal_scroll_offset(offset.max(0.0));
+        // setting an offset cancels a scroll still under way (to a photo just selected), so a strip that only got
+        // narrower sets one when it has to move
+        if was_w != cell_w || offset != left {
+            area = area.horizontal_scroll_offset(offset.max(0.0));
+        }
     }
     area.show_viewport(&mut child, |ui, vp| {
         ui.ctx().data_mut(|d| d.insert_temp(last_cells, (cell_w, vp.left(), strip_w)));
