@@ -128,12 +128,11 @@ impl Agents {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use craft::automation::agents::{TOKEN_FILE, read_connection};
+    use craft::automation::agents::{LinkProblem, TOKEN_FILE, read_connection};
     use craft::automation::client::ControlClient;
     use std::time::{Duration, Instant};
 
-    /// Held by the tests that start a link: on Windows its token-file check starts `whoami` and
-    /// PowerShell, and two at once on a loaded machine could fail the check (no port, no retry).
+    /// Keep the tests that start a link from running Windows token-file checks at the same time.
     fn one_link_at_a_time() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -146,6 +145,54 @@ mod tests {
         dir
     }
 
+    fn start_link(agents: &mut Agents, ctx: &egui::Context) -> u16 {
+        let status = sync_link_start(agents, |agents| {
+            assert!(agents.sync(ctx).is_empty());
+            agents.status()
+        });
+        status.port.unwrap_or_else(|| panic!("listening while the switch allows: {status:?}"))
+    }
+
+    fn sync_link_start(agents: &mut Agents, mut sync: impl FnMut(&mut Agents) -> AgentLinkStatus) -> AgentLinkStatus {
+        let status = sync(agents);
+        if !matches!(status.problem, Some(LinkProblem::TokenFileTimeout(_))) {
+            return status;
+        }
+        // The app schedules a delayed retry for this transient error. Exercise the immediate
+        // restart through the switch once, without waiting for the production retry interval.
+        let switch = agents.switch.take();
+        sync(agents);
+        agents.switch = switch;
+        sync(agents)
+    }
+
+    #[test]
+    fn startup_retries_a_token_timeout_once_and_keeps_other_failures() {
+        let mut timeout = AgentLinkStatus::default();
+        timeout.problem = Some(LinkProblem::TokenFileTimeout("test timeout".into()));
+        let mut denied = AgentLinkStatus::default();
+        denied.problem = Some(LinkProblem::TokenFile("test permission error".into()));
+        let mut ready = AgentLinkStatus::default();
+        ready.port = Some(12345);
+        for statuses in [
+            vec![(true, timeout.clone()), (false, AgentLinkStatus::default()), (true, ready)],
+            vec![(true, timeout.clone()), (false, AgentLinkStatus::default()), (true, timeout.clone())],
+            vec![(true, denied)],
+        ] {
+            let expected = statuses.last().unwrap().1.clone();
+            let mut steps = statuses.into_iter();
+            let mut agents = Agents { switch: Some(AgentSwitch::fixed(true, true)), ..Default::default() };
+            let result = sync_link_start(&mut agents, |agents| {
+                let (allowed, status) = steps.next().expect("only the expected startup attempts should run");
+                assert_eq!(agents.allowed(), allowed);
+                status
+            });
+            assert_eq!(result, expected);
+            assert!(steps.next().is_none());
+            assert!(agents.allowed());
+        }
+    }
+
     /// The link follows the launcher's switch without a restart: on, it listens and publishes the
     /// connection, and a signed-in client's request reaches the app as one of its own control
     /// requests, its reply going back to that client; off, it stops and the connection file goes.
@@ -156,8 +203,7 @@ mod tests {
         let ctx = egui::Context::default();
         let link = AgentLink::new(Some(dir.clone()), "LightCraft test");
         let mut agents = Agents::new(link, AgentSwitch::fixed(true, true), Some(dir.clone()));
-        assert!(agents.sync(&ctx).is_empty());
-        let port = agents.status().port.unwrap_or_else(|| panic!("listening while the switch allows: {:?}", agents.status()));
+        let port = start_link(&mut agents, &ctx);
         assert!(read_connection(&dir).unwrap().is_some_and(|c| c.port == port));
 
         let token = std::fs::read_to_string(dir.join(TOKEN_FILE)).unwrap().trim().to_string();
@@ -191,8 +237,7 @@ mod tests {
         let dir = temp("token");
         let ctx = egui::Context::default();
         let mut agents = Agents::new(AgentLink::new(Some(dir.clone()), "LightCraft test"), AgentSwitch::fixed(true, true), Some(dir.clone()));
-        agents.sync(&ctx);
-        let port = agents.status().port.unwrap_or_else(|| panic!("listening while the switch allows: {:?}", agents.status()));
+        let port = start_link(&mut agents, &ctx);
         let wrong = "0".repeat(64);
         assert!(ControlClient::connect(([127, 0, 0, 1], port).into(), &wrong).is_err());
         assert!(agents.sync(&ctx).is_empty(), "no request reached the app");

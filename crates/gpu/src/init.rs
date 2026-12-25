@@ -10,13 +10,11 @@
 //! the caller waits at most [`limit`] (`LIGHTCRAFT_GPU_INIT_TIMEOUT`). Past it the caller gets an
 //! `Err` that it caches like any other creation failure — the GPU is unavailable for the process —
 //! and the blocked thread is left behind. That thread keeps what has to last as long as the driver
-//! work does: its share of the GPU work in flight (`exit.rs`: a quit then reports the GPU busy
-//! instead of tearing the driver down under it) and the crash sentinel (`backend.rs`: a quit
-//! leaves the marker, so the next launch starts on the CPU). While one is left behind, later creations (another kind
-//! of device) fail at once with the same reason instead of leaving another thread behind, and
-//! that lasts until every creation thread started so far has come out of the driver (one started
-//! before the limit passed may be stuck in it too); should the driver come back, the late device
-//! is leaked (never dropped into a driver that just hung) and creations are tried again.
+//! work does: its share of the GPU work in flight (`exit.rs`) and the crash sentinel (`backend.rs`).
+//! If the process exits while that work is still in flight, the marker stays and the next launch
+//! starts on the CPU. While an abandoned creation is still working, requests for other devices
+//! fail immediately with the same reason. The block lasts until all admitted creation threads
+//! have left the driver. A worker that returns after its caller times out leaks the late device.
 //!
 //! The error scopes popped after creation (`scope.pop()`) need no limit: on native wgpu they
 //! resolve at once, and they are thread-local, so they could not move to another thread anyway.
@@ -147,9 +145,8 @@ struct Scope {
 ///
 /// The thread, not the caller, holds what must last as long as the driver work does: it counts as
 /// GPU work in flight ([`crate::wait_idle`] is not idle until it ends, issue #620) and runs under
-/// the crash sentinel ([`crate::backend::set_init_marker`]). So a creation left behind past its
-/// limit keeps both: a quit meanwhile reports the GPU busy, and leaves the marker for the next
-/// launch, which then starts on the CPU.
+/// the crash sentinel ([`crate::backend::set_init_marker`]). Both stay active while the driver
+/// work continues. If the process exits first, the marker makes the next launch start on the CPU.
 pub(crate) fn create<T: Send + 'static>(backends: wgpu::Backends, make: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
     let scope = Scope { stuck: &STUCK, gate: crate::exit::gate(), marker: InitMarker::current() };
     create_on(scope, limit(), backends, make)
@@ -521,7 +518,6 @@ mod tests {
         static GATE: Gate = Gate::new();
         static ACTIVE: Mutex<u32> = Mutex::new(0);
         let local = Local::new("panic", &STUCK, &GATE, &ACTIVE);
-        #[allow(clippy::panic)]
         let r = create_on::<u32>(local.scope(), Duration::from_secs(30), B, || panic!("driver bug (expected in this test)"));
         assert_eq!(r, Err("device creation panicked".to_string()));
         assert!(STUCK.reason().is_none());
