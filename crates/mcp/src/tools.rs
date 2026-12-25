@@ -121,7 +121,7 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
         tool(
             "command_batch",
             "Run commands",
-            "Run several commands in order: {steps: [{id, params?}], stop_on_error?: true}. Returns {completed, failed, results: [{ok, result | error}]}. An Edit In or erased-files result with `notSaved` (the library couldn't be saved), and an export that lists a photo with an `error` in `files`, keep `ok` and count as failed.",
+            "Run several commands in order: {steps: [{id, params?}], stop_on_error?: true}. Returns {completed, failed, results: [{ok, result | error}]}. An Edit In or erased-files result with `notSaved` (the library couldn't be saved), and an export without `background: true` that lists a photo with an `error` in `files`, keep `ok` and count as failed.",
             json!({
                 "steps": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "string"}, "params": {"type": "object", "additionalProperties": true}}, "required": ["id"], "additionalProperties": false}},
                 "stop_on_error": {"type": "boolean", "description": "Stop at the first failing step (default true)"}
