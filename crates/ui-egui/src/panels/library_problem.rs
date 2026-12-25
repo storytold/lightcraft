@@ -304,7 +304,8 @@ pub enum Launch {
 /// The library last opened is always `remembered`, wherever it is: one missing is reported, never
 /// made anew, even in the default location (issues #3239, #6044). One another computer remembered
 /// from its own default location, missing here, is not this computer's
-/// ([`AppSettings::remembered_library`]).
+/// ([`AppSettings::remembered_library`]), unless this computer's default location is that same
+/// folder: then it is `remembered` too, and reported missing.
 pub fn launch_plan(
     memory: bool,
     flag: Option<PathBuf>,
@@ -323,8 +324,15 @@ pub fn launch_plan(
     }
     match settings.and_then(|s| s.remembered_library(&lightcraft_engine::config::computer_name())) {
         Some(last) => Launch::Open { dir: Some(last), alt_asks: true, remembered: true },
-        // the default location is made when it's missing (first launch)
-        None => Launch::Open { dir: default(), alt_asks: true, remembered: false },
+        None => {
+            let dir = default();
+            // the default location is made when it's missing (first launch), unless it is the
+            // folder another computer remembered and this one doesn't have: it can't be told from
+            // an unmounted drive's path, so it is reported, not made anew (issue #3239)
+            let saved = settings.map(|s| s.library_path.as_str()).filter(|p| !p.is_empty());
+            let remembered = saved.is_some_and(|saved| dir.as_deref() == Some(Path::new(saved)));
+            Launch::Open { dir, alt_asks: true, remembered }
+        }
     }
 }
 

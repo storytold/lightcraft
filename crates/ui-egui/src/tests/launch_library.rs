@@ -145,8 +145,8 @@ fn a_library_opened_from_the_default_location_keeps_opening_when_the_pictures_fo
 }
 
 /// With `LIGHTCRAFT_CONFIG_DIR` the settings folder may be one computer's or shared: the computer
-/// that remembered the default library still reports it missing, another one finds its own, and
-/// neither an existing folder nor a library the user chose is dropped.
+/// that remembered the default library still reports it missing, another one finds its own (unless
+/// its default location is that same folder, which is reported), and neither an existing folder nor a library the user chose is dropped.
 #[test]
 fn a_default_library_another_computer_remembered_is_not_reported_missing_here() {
     let dir = temp("computers");
@@ -161,6 +161,11 @@ fn a_default_library_another_computer_remembered_is_not_reported_missing_here() 
     let other = Launch::Open { dir: path(&own), alt_asks: true, remembered: false };
     remember_default_library(&mut settings, &other, &own, "laptop");
     assert_eq!((settings.library_path.as_str(), settings.default_library_computer.as_str()), (gone.as_str(), "studio"));
+
+    // this computer's default location is the folder the other one remembered: it can't be told
+    // from an unmounted drive's path, so it is reported missing, not made anew
+    let same = launch_plan(false, None, None, Some(&settings), || path(&gone));
+    assert_eq!(same, Launch::Open { dir: path(&gone), alt_asks: true, remembered: true });
 
     let there = AppSettings { library_path: dir.to_string_lossy().into_owned(), ..settings.clone() };
     assert_eq!(there.remembered_library("laptop"), Some(dir.clone()), "a folder that exists here is used");
