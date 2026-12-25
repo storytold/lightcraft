@@ -100,6 +100,25 @@ const AREA: &str = "Panels";
 /// side panels in split frames; they start again from [`default_workspace`].
 pub const DOCKING_VERSION: u32 = 1;
 
+/// Decodes disk preferences. The second value is true when a damaged arrangement was dropped.
+/// Obsolete arrangements reset silently. Runtime commands use the strict UiState decoder.
+pub fn decode_prefs(bytes: &[u8]) -> Result<(crate::UiState, bool), String> {
+    let mut saved: Value = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
+    let fields = saved.as_object_mut().ok_or("settings must be an object")?;
+    drop_outdated(fields);
+    let recovered = fields.get("docking").is_some_and(|value| match serde_json::from_value::<Option<Workspace>>(value.clone()) {
+        Ok(Some(workspace)) => validate(&workspace).is_err(),
+        Ok(None) => false,
+        Err(_) => true,
+    });
+    if recovered {
+        fields.remove("docking");
+    }
+    crate::startup::migrate_legacy_seen_version(fields);
+    let ui = serde_json::from_value(saved).map_err(|error| error.to_string())?;
+    Ok((ui, recovered))
+}
+
 /// Encodes disk preferences with a readable fallback for builds that predate scope panels.
 /// Those builds ignore `scopedDocking` and may discard it when they save preferences.
 pub fn encode_prefs(ui: &crate::UiState) -> serde_json::Result<Vec<u8>> {
@@ -2202,6 +2221,15 @@ mod tests {
                 [(crate::state::RIGHT_WIDTH.default, vec![vec![Panel::Tools]]), (PRESETS_WIDTH, vec![vec![Panel::Presets]])]
             );
         }
+    }
+
+    #[test]
+    fn a_saved_dock_layout_without_the_canvas_requires_recovery() {
+        let workspace = Workspace::new(Layout::new(Some(tabs(Panel::Tools)), Vec::new()));
+        let fields = saved_settings(serde_json::to_value(&workspace).unwrap(), Some(DOCKING_VERSION));
+        let (ui, recovered) = decode_prefs(&serde_json::to_vec(&fields).unwrap()).unwrap();
+        assert!(recovered);
+        assert!(ui.docking.is_none());
     }
 
     #[test]

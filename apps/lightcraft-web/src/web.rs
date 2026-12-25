@@ -9,7 +9,7 @@ use std::sync::Arc;
 use lightcraft_engine::Session;
 use lightcraft_engine::catalog::Source;
 use lightcraft_engine::library::LibraryStores;
-use lightcraft_ui_egui::{LightcraftApp, Services, UiState, WriteFn};
+use lightcraft_ui_egui::{LightcraftApp, Services, WriteFn};
 use serde_json::json;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
@@ -21,6 +21,7 @@ use crate::files::{Files, FlushOp};
 use crate::host::{Incoming, Outgoing};
 use crate::safety::{self, notice};
 use crate::store::{Originals, content_hash, download_name, storage_key};
+use crate::ui_prefs::{self, PrefsWriter};
 use crate::wire::ThumbIndex;
 use crate::workers::{THUMB_INDEX, Workers};
 
@@ -404,6 +405,7 @@ struct Boot {
     /// Library files that exist but couldn't be read (#1507): the library isn't opened and
     /// nothing is saved, so the stored copy stays as it was.
     load_error: Option<String>,
+    newest_backup: Option<u64>,
 }
 
 async fn boot(opts: Options, bridge: Option<crate::host::Bridge>) -> Boot {
@@ -423,6 +425,7 @@ async fn boot(opts: Options, bridge: Option<crate::host::Bridge>) -> Boot {
     let mut index = ThumbIndex::default();
     let mut lib_dir = DEFAULT_LIBRARY_DIR.to_string();
     let mut load_error = None;
+    let mut newest_backup = None;
     if let Some(b) = &backend {
         if opts.reset {
             // everything this site keeps in the browser, photos included: never without asking
@@ -461,6 +464,7 @@ async fn boot(opts: Options, bridge: Option<crate::host::Bridge>) -> Boot {
         if load_error.is_none() {
             // Reserve names of previously kept damaged logs, even when their bytes aren't read.
             let listed = b.list(&lib_dir).await;
+            newest_backup = listed.as_ref().ok().and_then(|names| ui_prefs::newest_backup_time(names));
             let read = |name: String, max_bytes| {
                 let key = library_key(&lib_dir, &name);
                 let b = &b;
@@ -517,7 +521,7 @@ async fn boot(opts: Options, bridge: Option<crate::host::Bridge>) -> Boot {
         index.len(),
         index.total() as f64 / 1e6
     );
-    Boot { opts, backend, files, index, lib_dir, bridge, load_error }
+    Boot { opts, backend, files, index, lib_dir, bridge, load_error, newest_backup }
 }
 
 struct WebApp {
@@ -529,7 +533,7 @@ struct WebApp {
     flushing: Rc<Cell<bool>>,
     /// When the last save to storage failed (ms; 0 = never).
     flush_failed_at: Rc<Cell<f64>>,
-    /// Saving stopped (a restored backup is about to replace this library: the page reloads).
+    /// Saving stopped after an open failure or while a restored backup replaces the library.
     frozen: Rc<Cell<bool>>,
     lib_dir: String,
     bench: Option<Bench>,
@@ -537,7 +541,7 @@ struct WebApp {
     /// The page title last set (`document.title`), so it is written only when it changes.
     title: String,
     last_save: f64,
-    ui_written: Vec<u8>,
+    ui_prefs: PrefsWriter,
     bridge: Option<crate::host::Bridge>,
 }
 
@@ -573,7 +577,7 @@ impl WebApp {
     /// browser storage (a read failure starts an empty session and a blocking `LibraryProblem`),
     /// load the stored UI state, start render workers and the optional benchmark.
     fn new(cc: &eframe::CreationContext<'_>, boot: Boot, chinese_font: Vec<u8>) -> Result<Self, String> {
-        let Boot { opts, backend, files, index, lib_dir, bridge, load_error } = boot;
+        let Boot { opts, backend, files, index, lib_dir, bridge, load_error, newest_backup } = boot;
         let originals = Originals::default();
         let t = perf_now();
         let mut session = Session::new();
@@ -586,7 +590,6 @@ impl WebApp {
         };
         let mut problem = None;
         // a library that couldn't be read is not opened: it would show incomplete, then save over the stored copy
-        let read_failed = load_error.is_some();
         let opened = match load_error {
             Some(e) => Err(format!("{e}. Nothing was changed in storage")),
             None => session.open_library_in(stores, true).cloned().map_err(|e| e.to_string()),
@@ -626,31 +629,18 @@ impl WebApp {
         }
         // previews are large (≤ 2560 px, f32): keep few in a 32-bit address space
         session.media.preview_capacity = 3;
-        // nothing is saved while the stored library couldn't be read
-        let frozen = Rc::new(Cell::new(read_failed));
+        // A failed read or a refused catalog must leave the stored library untouched.
+        let frozen = Rc::new(Cell::new(problem.is_some()));
         let services = services(originals.clone(), backend.clone(), files.clone(), frozen.clone(), cc.egui_ctx.clone(), bridge.clone());
         let mut app = LightcraftApp::new(session, services).with_chinese_font(chinese_font).with_font_fetcher(Arc::new(crate::fonts::BrowserFetcher));
         app.try_install_framework(&cc.egui_ctx)?;
-        let ui_written = files.get("ui.json").unwrap_or_default();
-        // an arrangement from an older docking version starts again from the default
-        let mut saved = if ui_written.is_empty() {
-            serde_json::Value::default()
-        } else {
-            serde_json::from_slice::<serde_json::Value>(&ui_written).unwrap_or_else(|e| {
-                log::warn!("ui.json is unreadable, using the default arrangement: {e}");
-                serde_json::Value::default()
-            })
-        };
-        if let Some(fields) = saved.as_object_mut() {
-            lightcraft_ui_egui::docking::drop_outdated(fields);
-            // a stored ui.json means an installation that has been run: due What's New, never
-            // the first-run tour (the same migration the desktop settings loader runs)
-            lightcraft_ui_egui::startup::migrate_legacy_seen_version(fields);
-        }
-        if let Ok(ui) = serde_json::from_value::<UiState>(saved) {
+        let recovery_allowed = backend.is_some() && safety::tab_lock_held();
+        let ui_prefs = ui_prefs::load(&files, problem.is_none(), recovery_allowed, js_sys::Date::now() as u64, newest_backup);
+        if let Some(ui) = ui_prefs.ui {
             app.ui = ui;
         }
         app.ui = app.ui.sanitized();
+        app.notices.extend(ui_prefs.warning.map(|warning| warning.into_notice(app.ui.language)));
         app.library_problem = problem;
         let n = opts.workers.unwrap_or_else(|| {
             let cores = window().map_or(1, |w| w.navigator().hardware_concurrency() as usize);
@@ -695,7 +685,7 @@ impl WebApp {
             first_frame_logged: false,
             title: String::new(),
             last_save: 0.0,
-            ui_written,
+            ui_prefs: ui_prefs.writer,
             bridge,
         })
     }
@@ -732,11 +722,15 @@ impl WebApp {
         }
     }
 
+    fn pending_writes(&self) -> bool {
+        self.files.is_dirty() || self.ui_prefs.is_recovering()
+    }
+
     /// Whether closing the page now would lose something: a write to browser storage still
     /// queued or running, or changes storage refused (quota). The page framing LightCraft hears
     /// when this changes (`lightcraft:dirty`), so it can ask before closing a window with edits.
     fn dirty_for_host(&self) -> bool {
-        self.files.is_dirty() || self.flushing.get() || self.app.session.unsaved().is_some()
+        self.pending_writes() || self.flushing.get() || self.app.session.unsaved().is_some()
     }
 
     /// Consume the drops the raw-input hook queued once (never re-read `raw.dropped_files` in a
@@ -814,6 +808,9 @@ impl WebApp {
 
     /// Save view state, UI prefs and the thumbnail index now and then; flush dirty files.
     fn save(&mut self) {
+        if let Some(warning) = self.ui_prefs.finish_recovery(&self.files) {
+            self.app.notices.push(warning.into_notice(self.app.ui.language));
+        }
         if self.frozen.get() {
             return;
         }
@@ -821,12 +818,7 @@ impl WebApp {
         if now - self.last_save >= SAVE_EVERY_MS {
             self.last_save = now;
             self.app.session.save_view();
-            if let Ok(ui) = lightcraft_ui_egui::docking::encode_prefs(&self.app.ui)
-                && ui != self.ui_written
-            {
-                self.files.write("ui.json", &ui);
-                self.ui_written = ui;
-            }
+            self.ui_prefs.save(&self.files, &self.app.ui);
             if let (Some(w), Some(b)) = (&self.workers, &self.backend)
                 && let Some(index) = w.take_index_if_dirty()
             {
@@ -848,6 +840,25 @@ impl WebApp {
             self.flushing.set(true);
             let (files, dir, flushing, failed_at) = (self.files.clone(), self.lib_dir.clone(), self.flushing.clone(), self.flush_failed_at.clone());
             wasm_bindgen_futures::spawn_local(flush(files, b.clone(), dir, flushing, failed_at));
+        } else if let Some(b) = &self.backend
+            && let Some((recovery, result)) = self.ui_prefs.take_recovery(&self.files, self.flushing.get())
+        {
+            let (b, dir, frozen) = (b.clone(), self.lib_dir.clone(), self.frozen.clone());
+            wasm_bindgen_futures::spawn_local(async move {
+                let outcome = recovery
+                    .backup(
+                        async |name, limit| b.read_with_limit(&library_key(&dir, name), Some(limit)).await,
+                        async |name, bytes| {
+                            if frozen.get() {
+                                return Err("library saving has stopped".into());
+                            }
+                            b.create_once(&library_key(&dir, name), bytes).await
+                        },
+                    )
+                    .await;
+                result.set(Some(outcome));
+                request_repaint();
+            });
         }
     }
 }
@@ -878,7 +889,7 @@ impl WebApp {
         json!({
             "storage": self.backend.as_ref().map_or("memory", |b| b.kind()),
             "library": self.lib_dir,
-            "dirty": self.files.is_dirty(),
+            "dirty": self.pending_writes(),
             "flushing": self.flushing.get(),
             "saveError": self.files.error(),
             "workers": {"alive": alive, "ready": ready, "remoteJobs": remote, "inlineJobs": inline},
@@ -945,7 +956,7 @@ impl eframe::App for WebApp {
         self.import_dropped(&ctx);
         self.app.ui(ui);
         // eframe's web runner ignores `ViewportCommand::Title`: name the open photo in the page title
-        let title = self.app.page_title(self.files.is_dirty() || self.flushing.get());
+        let title = self.app.page_title(self.pending_writes() || self.flushing.get());
         if title != self.title
             && let Some(doc) = window().and_then(|w| w.document())
         {

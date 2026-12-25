@@ -25,7 +25,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use lightcraft_develop::DevelopSettings;
+use lightcraft_develop::{DevelopSettings, Mask};
 use lightcraft_pipeline::{RenderRequest, Rendered, SourceInfo, StageCache};
 use lightcraft_raster::Rgb32f;
 
@@ -780,6 +780,33 @@ pub fn will_try(req: &RenderRequest) -> bool {
     handles(req.depth, uses_device_proof(req), req.overlay)
 }
 
+/// Most Point Color samples the masks of one render may carry together (the table `params::finish_block` puts in `aux`);
+/// a render with more goes to the CPU.
+const MAX_MASK_POINTS: usize = 128;
+
+/// Whether the Point Color samples that `masks` (the ones a render of `s` evaluates) would put in the kernel's table
+/// fit it. A mask with its Point Color eye off, a sample that shifts nothing and a black & white photo put none there.
+fn mask_points_fit<'a>(s: &DevelopSettings, masks: impl Iterator<Item = &'a Mask>) -> bool {
+    // (a black & white photo has no Point Color, in masks either)
+    if lightcraft_pipeline::is_bw(s) {
+        return true;
+    }
+    let samples: usize = masks
+        .filter(|m| m.section_enabled("pointColor"))
+        .map(|m| m.point_colors.iter().take(lightcraft_develop::MAX_POINT_COLORS).filter(|p| !p.is_neutral()).count())
+        .sum();
+    samples <= MAX_MASK_POINTS
+}
+
+/// Whether the GPU draws everything in `s` that its render would draw: false when the masks it applies carry more
+/// Point Color samples of their own than the kernel's table holds (`MAX_MASK_POINTS`), which the CPU renders
+/// instead. `limit` is how many masks the photo's renders apply ([`lightcraft_pipeline::masks::cap_for`] its original
+/// size). The loupe sizes its slider-drag drafts by it together with [`handles`]; [`try_render`] makes the same check
+/// on the masks its own render evaluates.
+pub fn draws(s: &DevelopSettings, limit: usize) -> bool {
+    mask_points_fit(s, lightcraft_pipeline::masks::evaluated_up_to(&s.masks, limit))
+}
+
 /// [`render`], reporting why this render made no GPU image: [`Fallback::NotTried`] when the GPU
 /// was not used (callers can ask [`unavailable_reason`]), [`Fallback::Failed`] with the reason
 /// when the GPU render failed and the CPU must render it. The reason belongs to this call, unlike
@@ -948,12 +975,20 @@ fn run(
         // A simulated failure stops GPU use on this thread only (see `BROKEN_HERE`).
         let stop = |reason: &str| if fault.is_some() { mark_broken_here(reason) } else { mark_broken(reason) };
         let _ = ctx::take_failure(); // nothing left over from an earlier render on this thread
+        let mut declined = false;
         let (r, scoped) = {
             let _scope = ctx::RenderScope::new(gpu);
             let errors = ctx::ErrorScopes::push(gpu);
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| render::render(gpu, src, info, s, req, ext.as_deref(), fault, display)));
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                render::render(gpu, src, info, s, req, ext.as_deref(), fault, display, &mut declined)
+            }));
             (r, errors.pop())
         };
+        // a render only the CPU does, found out from its plan: nothing reached the device, so this is neither a failure
+        // nor a successful render
+        if declined {
+            return Err(Fallback::NotTried);
+        }
         // An error the device raised explains the readback failures that follow it; a buffer
         // over the limit explains the errors its placeholder raises.
         let failure = match (ctx::take_failure(), scoped) {

@@ -221,7 +221,7 @@ fn apply_fill(s: &mut Session, p: &Value) -> Result<Value> {
     let changed = ops.len();
     let job_id = job.id;
     if changed > 0
-        && let Err(e) = s.prepare_coded_additions(&ops).and_then(|()| s.commit("Fill locations in view", Op::Batch { ops }))
+        && let Err(e) = s.prepare_additions(&ops).and_then(|()| s.commit("Fill locations in view", Op::Batch { ops }))
     {
         s.place_names.last_fill = Some(json!({"job":job_id,"saved":false,"error":e.to_string()}));
         return Err(e);
@@ -453,7 +453,7 @@ fn reverse(s: &mut Session, p: &Value) -> Result<Value> {
     drop(task);
     let changed = ops.len();
     if !bool_or(p, "dryRun", false) && changed > 0 {
-        s.prepare_coded_additions(&ops)?;
+        s.prepare_additions(&ops)?;
         s.commit("Reverse Geocode", Op::Batch { ops })?;
     }
     Ok(json!({"looked": todo.len(), "found": found.len(), "changed": changed, "photos": found, "attribution": GEONAMES_ATTRIBUTION}))
@@ -640,7 +640,7 @@ fn apply_place(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if changed > 0 {
         ops.extend(unchanged);
-        s.prepare_coded_additions(&ops)?;
+        s.prepare_additions(&ops)?;
         s.commit("Apply Place", Op::Batch { ops })?;
     } else if !unchanged.is_empty() {
         // (logged for the automatic sidecar write, with no undo step that would undo nothing)
