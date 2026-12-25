@@ -418,9 +418,14 @@ pub(crate) fn widget_target_visible(ctx: &egui::Context, hit: Option<crate::widg
     top_modal == at_layer && !above_modal
 }
 
-/// A ui.set rebuilds the serializable UI state. Carry the transient selection
-/// across unrelated requests and restore it when the preview closes.
-fn set_preview(app: &mut LightcraftApp, next: &mut crate::UiState) -> Result<(), String> {
+/// Settle edits before ui.set replaces the view. A failed save must leave
+/// the current view and its preview selection available for another try.
+fn prepare_view_change(app: &mut LightcraftApp, next: &mut crate::UiState) -> Result<(), String> {
+    crate::panels::histogram::prepare_change(app, next.histogram, next.histogram_mode)?;
+    if app.ui.crop_manual_open && !next.crop_manual_open {
+        app.finish_crop_manual_drag()?;
+    }
+    // A rebuild drops the transient shortlist, even for an unrelated request.
     match (app.ui.fullscreen, next.fullscreen) {
         (false, true) => next.preview_selection = crate::panels::compare::begin_preview(app, next.view)?,
         (true, true) => next.preview_selection = std::mem::take(&mut app.ui.preview_selection),
@@ -703,14 +708,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                         }
                     }
                     u.collapsed_sidebar.clear();
-                    if let Err(e) = crate::panels::histogram::prepare_change(app, u.histogram, u.histogram_mode) {
-                        ctx.request_repaint();
-                        return err(e);
-                    }
-                    if app.ui.crop_manual_open
-                        && !u.crop_manual_open
-                        && let Err(e) = app.finish_crop_manual_drag()
-                    {
+                    if let Err(e) = prepare_view_change(app, &mut u) {
                         ctx.request_repaint();
                         return err(e);
                     }
@@ -730,9 +728,6 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     // (and what a panel toggle replaced, so pressing its key again still puts that back)
                     u.toggle_return = app.ui.toggle_return.clone();
                     u.right_shown_by_f8 = app.ui.right_shown_by_f8;
-                    if let Err(e) = set_preview(app, &mut u) {
-                        return err(e);
-                    }
                     u.dialog = app.ui.dialog.clone();
                     u.status = app.ui.status.clone();
                     // (session state: "said once per session" must survive a ui.set)
