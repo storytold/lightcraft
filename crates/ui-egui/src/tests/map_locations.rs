@@ -509,7 +509,7 @@ fn photos_dropped_on_a_location_row_get_its_centre() {
     assert!(
         [rect.left_top(), rect.right_top(), rect.left_bottom(), rect.right_bottom()]
             .iter()
-            .all(|&p| crate::docking::floating_window_at(&h.view.ctx, p)),
+            .all(|&p| crate::docking::floating_frame_at(&h.view.ctx, p)),
         "the panel holds the whole row {rect:?}"
     );
     let from = row(&h, &format!("film:{c}"));
