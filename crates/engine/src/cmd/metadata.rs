@@ -21,6 +21,7 @@ pub const FIELDS: &[&str] = &[
     "city",
     "state",
     "country",
+    "countryCode",
     "keywords",
 ];
 
@@ -43,6 +44,7 @@ fn text_field<'a>(m: &'a mut Meta, k: &str) -> Option<&'a mut String> {
         "city" => &mut m.city,
         "state" => &mut m.state,
         "country" => &mut m.country,
+        "countryCode" => &mut m.country_code,
         _ => return None,
     })
 }
@@ -60,10 +62,23 @@ pub fn apply_to(m: &mut Meta, fields: &Value) {
                     m.keywords.push(kw.to_string());
                 }
             }
+        } else if k == "countryCode" {
+            if let Some(cc) = v.as_str().and_then(Meta::country_code_of) {
+                m.country_code = cc;
+            }
         } else if let (Some(f), Some(t)) = (text_field(m, k), v.as_str()) {
             *f = t.to_string();
         }
     }
+}
+
+/// Refuses preset `fields` whose keywords hold a new name the library cannot take
+/// (`Catalog::check_keyword_name`).
+pub fn check_keywords(s: &Session, fields: &Value, command: &str) -> Result<()> {
+    for kw in fields.get("keywords").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+        s.catalog.check_keyword_name(kw).map_err(|e| bad(command, e.to_string()))?;
+    }
+    Ok(())
 }
 
 fn list(s: &Session) -> Value {
@@ -81,6 +96,9 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
             if let Some(v) = o.get("copyrightStatus").filter(|v| v.as_str().and_then(CopyrightStatus::parse).is_none()) {
                 return Err(bad(C, format!("copyrightStatus {v}: unknown, copyrighted or publicDomain")));
             }
+            if let Some(v) = o.get("countryCode").filter(|v| v.as_str().and_then(Meta::country_code_of).is_none()) {
+                return Err(bad(C, format!("countryCode {v}: two letters (ISO 3166-1, e.g. FR)")));
+            }
             Value::Object(o.clone())
         }
         Some(_) => return Err(bad(C, "`fields` must be an object")),
@@ -88,14 +106,15 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
         None => {
             let id = s.active().ok_or_else(|| bad(C, "no `fields` and no active photo"))?;
             let mut m = s.catalog.photo(id).ok_or_else(|| bad(C, "no photo"))?.meta.clone();
-            let only: Vec<String> =
-                p.get("only").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_else(
-                    || {
-                        ["copyright", "copyrightStatus", "usageTerms", "copyrightUrl", "creator", "location", "city", "state", "country"]
-                            .map(String::from)
-                            .to_vec()
-                    },
-                );
+            let only: Vec<String> = p
+                .get("only")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .unwrap_or_else(|| {
+                    ["copyright", "copyrightStatus", "usageTerms", "copyrightUrl", "creator", "location", "city", "state", "country", "countryCode"]
+                        .map(String::from)
+                        .to_vec()
+                });
             let mut o = Map::new();
             for k in only.iter().filter(|k| FIELDS.contains(&k.as_str())) {
                 if k == "keywords" {
@@ -113,6 +132,7 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
             Value::Object(o)
         }
     };
+    check_keywords(s, &fields, C)?;
     let preset = MetadataPreset { name: name.clone(), fields };
     match s.metadata_presets.iter_mut().find(|m| m.name.eq_ignore_ascii_case(&name)) {
         Some(m) => *m = preset,
@@ -159,13 +179,13 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(query "metadata.presets", "Metadata Presets", [], None, "{} → [{name, fields}]", always, |s, _| Ok(list(s))),
+        cmd!(read "metadata.presets", "Metadata Presets", [], None, "{} → [{name, fields}]", always, |s, _| Ok(list(s))),
         cmd!(
             "metadata.savePreset",
             "Save Metadata Preset",
             [],
             None,
-            "{name, fields?: {copyright?, copyrightStatus?: unknown|copyrighted|publicDomain, usageTerms?, copyrightUrl?, creator?, title?, caption?, location?, city?, state?, country?, keywords?: [..]}, only?: [field] (from the active photo when `fields` is absent; default the copyright fields, creator, place)} — adds or replaces",
+            "{name, fields?: {copyright?, copyrightStatus?: unknown|copyrighted|publicDomain, usageTerms?, copyrightUrl?, creator?, title?, caption?, location?, city?, state?, country?, countryCode?, keywords?: [..]}, only?: [field] (from the active photo when `fields` is absent; default the copyright fields, creator, place)} — adds or replaces",
             always,
             save
         ),

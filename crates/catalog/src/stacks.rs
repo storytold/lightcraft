@@ -23,6 +23,25 @@ impl Catalog {
     pub fn stack_of(&self, photo: PhotoId) -> Option<&Stack> {
         self.stack_id_of(photo).and_then(|id| self.stacks.get(&id))
     }
+    /// `ids` with each collapsed stack they touch brought in whole, in stack order where its first photo in `ids`
+    /// was: a collapsed stack shows as one photo (its top, or the first member a filter lets through), so
+    /// selecting it selects that photo alone, though the stack is what was picked. Each photo once.
+    /// Each stack is walked once, however many of its photos `ids` holds.
+    pub fn with_collapsed_stacks(&self, ids: &[PhotoId]) -> Vec<PhotoId> {
+        let mut seen = HashSet::new();
+        let mut walked = HashSet::new();
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            match self.stack_of(*id).filter(|st| st.collapsed) {
+                Some(st) if !walked.insert(st.id) => {}
+                Some(st) => out.extend(st.photos.iter().copied().filter(|p| seen.insert(*p))),
+                None if seen.insert(*id) => out.push(*id),
+                None => {}
+            }
+        }
+        out
+    }
+
     /// Photo → (stack, position in the stack), for every stacked photo.
     pub fn stack_index(&self) -> HashMap<PhotoId, (StackId, usize)> {
         self.stacks.iter().flat_map(|(id, s)| s.photos.iter().enumerate().map(move |(i, p)| (*p, (*id, i)))).collect()
@@ -132,11 +151,13 @@ impl Catalog {
 
     /// Ops that dissolve every stack containing one of `photos`.
     pub fn ungroup_ops(&self, photos: &[PhotoId]) -> Vec<Op> {
+        let photos: HashSet<PhotoId> = photos.iter().copied().collect();
         self.stacks.values().filter(|s| s.photos.iter().any(|p| photos.contains(p))).map(|s| Op::RemoveStack { id: s.id }).collect()
     }
 
     /// Ops that take `photos` out of their stacks (a stack left with one photo is dissolved).
     pub fn remove_from_stacks_ops(&self, photos: &[PhotoId]) -> Vec<Op> {
+        let photos: HashSet<PhotoId> = photos.iter().copied().collect();
         self.stacks
             .values()
             .filter(|s| s.photos.iter().any(|p| photos.contains(p)))

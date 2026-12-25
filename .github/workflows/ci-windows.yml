@@ -2,11 +2,20 @@ name: CI (Windows)
 
 # The Windows leg of the gate: clippy and the tests of the crates with Windows-only code, on pull
 # requests and pushes to main that touch that code, and on pull requests labelled `full-ci`.
-# The Linux gate (ci.yml) still runs everything else on every pull request.
+# The Linux gate (ci.yml) still runs everything else on every pull request. Like it, a pull request
+# without `full-ci` (and not `integration-*`) tests only the packages its change affects.
 #
-# Not the full `cargo xtask ci`: on a cold windows-latest runner that is well over an hour, and
-# its wasm, layers, assets and parity steps don't differ by platform. What does is the
-# `cfg(windows)` code (title bar theme, monitor profiles, file handling) and its tests.
+# Not the full `cargo xtask ci`: its wasm, layers, assets and parity steps don't differ by
+# platform, and doctests and the other Linux-only checks stay in ci.yml. What does differ is the
+# `cfg(windows)` code (title bar theme, monitor profiles, file handling, memory sizing) and its
+# tests.
+#
+# The Windows test binaries are cross-compiled once on a Linux runner, as is Windows clippy, so no
+# Windows runner spends time compiling: a clippy lint leg and a build leg on Linux, then 4 test
+# shards on windows-latest that only run the prebuilt binaries (`ci --shard K/4 --prebuilt`, which
+# reuses xtask/shard-map.json limited to these packages with `-p`). It is a local reusable
+# workflow, windows-xwin-gate.yml, not craft-common-actions' gate.yml (which AGENTS.md says
+# workflows should call): that gate builds and tests on the same OS. PhotoCraft does the same.
 on:
   push:
     branches: [main]
@@ -34,11 +43,13 @@ jobs:
       # manifests and the lockfile (a dependency bump can break only Windows).
       paths: |
         .github/workflows/ci-windows.yml
+        .github/workflows/windows-xwin-gate.yml
         apps/lightcraft/*
         apps/lightcraft-cli/src/bench_cull.rs
         apps/lightcraft-cli/tests/it/cli.rs
         apps/lightcraft-cli/Cargo.toml
         crates/wincolor/*
+        crates/sysmem/*
         crates/ui-egui/src/theme.rs
         crates/ui-egui/src/panels/left/local.rs
         crates/ui-egui/src/menus/files.rs
@@ -48,13 +59,34 @@ jobs:
         crates/engine/src/originals.rs
         crates/engine/src/import/scan.rs
         crates/engine/src/walk.rs
-        crates/engine/src/doc_path.rs
+        crates/engine/src/doc_path*.rs
+        crates/engine/src/read_file.rs
+        crates/engine/src/files/fs.rs
+        crates/engine/src/files/preview.rs
+        crates/engine/src/import/job.rs
+        crates/engine/src/lightroom_catalog*.rs
+        crates/engine/src/lightroom_job.rs
+        crates/engine/src/merge.rs
+        crates/engine/src/sidecar.rs
+        crates/engine/src/sync.rs
+        crates/engine/src/sync/tests_*.rs
         crates/engine/src/rename/*
         crates/engine/src/cmd/geocode.rs
         crates/engine/src/tests/sync.rs
         crates/engine/src/tests/import.rs
         crates/engine/Cargo.toml
         crates/ui-egui/Cargo.toml
+        xtask/src/ci.rs
+        xtask/src/ci_affected.rs
+        xtask/src/ci_lock.rs
+        xtask/src/ci_prebuilt.rs
+        xtask/src/ci_quick.rs
+        xtask/src/ci_report.rs
+        xtask/src/main.rs
+        xtask/src/shard.rs
+        xtask/src/test.rs
+        xtask/shard-map.json
+        xtask/Cargo.toml
         Cargo.toml
         Cargo.lock
         rust-toolchain.toml
@@ -63,16 +95,10 @@ jobs:
   gate-windows:
     needs: windows-scope
     if: needs.windows-scope.outputs.matched == 'true'
-    # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
-    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    uses: ./.github/workflows/windows-xwin-gate.yml
     with:
-      os: '["windows-latest"]'
+      packages: lightcraft-wincolor lightcraft-sysmem lightcraft-catalog lightcraft-engine lightcraft-ui-egui lightcraft lightcraft-cli xtask
+      # Pull requests (not `full-ci`, not `integration-*`) test only the affected packages among these (see ci.yml).
+      affected: ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci') && !startsWith(github.head_ref, 'integration-') }}
       # Same craft-fonts commit as ci.yml and release.yml.
       craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
-      targets: ""
-      tools: ""
-      timeout-minutes: 90
-      windows-command: |
-        pkgs=(-p lightcraft-wincolor -p lightcraft-catalog -p lightcraft-engine -p lightcraft-ui-egui -p lightcraft -p lightcraft-cli)
-        cargo clippy "${pkgs[@]}" --all-targets --keep-going -- -D warnings
-        cargo test "${pkgs[@]}" --lib --bins --tests --no-fail-fast

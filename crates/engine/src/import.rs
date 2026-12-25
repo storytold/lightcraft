@@ -35,17 +35,30 @@ use serde::{Deserialize, Serialize};
 use crate::Session;
 use crate::media::ProbeInfo;
 
+mod auto_read;
 mod commit;
 mod defaults;
 mod files;
 mod job;
+mod naming;
+mod negative_read;
+mod reads;
 mod scan;
 mod types;
+mod watch;
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use auto_read::read_pool as auto_read_pool;
+pub use watch::WatchBatch;
+pub(crate) use watch::WatchedCopies;
+
+pub(crate) use commit::start_from_file;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use commit::workers;
-pub use commit::{batch_size, civil, commit_prepared, system_clock};
-pub use defaults::{CameraDefault, ImportDefaults, apply_import_defaults, has_import_look, import_defaults};
+pub use commit::{ImportCleanup, batch_size, civil, commit_batch, commit_prepared, local_civil, local_instant, system_clock};
+pub use defaults::{CameraDefault, ImportDefaults, apply_import_defaults, apply_import_look, has_import_look, import_defaults};
+#[cfg(test)]
+use files::expand_knowing;
 pub use files::{
     EXTENSIONS, Expansion, LAUNCH_PROBE_LIMIT, LaunchPath, accept_list, expand, expand_report, expand_within, is_supported, launch_deadline,
     launch_path, launch_path_until,
@@ -53,19 +66,35 @@ pub use files::{
 pub(crate) use files::{expand_noting, probe_all, probe_paths, probe_with};
 #[cfg(test)]
 use job::PreparedItem;
-pub use job::{ImportJob, Prepared, candidate_thumb_key, import, import_with};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use job::with_verified_source;
+pub(crate) use job::{CopyOutput, RestoreCheck, RestoreStamp, check_dng_redo, copy_path_stamp, restore_stamp};
+pub use job::{ImportJob, Prepared, backup_folder_error, backup_refusal, candidate_thumb_key, import, import_with};
+pub use naming::{IMPORT_TOKENS, file_name, folder_substitutes_event, import_tag, substitutes_event, uses_event};
+pub use reads::{MAX_SKIPPED, MAX_STUCK_READERS, ReadWatch, STALL_AFTER, StalledRead, StuckReaders};
 pub(crate) use scan::scan_files;
 pub use scan::{
-    ScanInput, ScanOutput, ScanProgress, browse_files, browse_order, browse_path, browse_queue, browse_queue_until, browse_spelling, scan,
-    scan_report, scan_with,
+    ScanInput, ScanOutput, ScanProgress, browse_files, browse_order, browse_path, browse_queue, browse_queue_until, browse_report, browse_spelling,
+    scan, scan_report, scan_with,
 };
 #[cfg(test)]
 use scan::{library_files, library_hashes};
 pub use types::{
-    Duplicate, FileFacts, ImportCandidate, ImportMode, ImportOptions, ImportReport, ImportUprightMode, ImportWarning, ImportWarningCode, Kept, Moved,
-    OnDeleted, Organize,
+    BackupCopy, Duplicate, FileFacts, ImportCandidate, ImportMode, ImportOptions, ImportReport, ImportUprightMode, ImportWarning, ImportWarningCode,
+    Kept, MissingDate, Moved, NotMeasured, OnDeleted, Organize, Skipped,
 };
+
+mod listed_folders;
+pub use listed_folders::ListedFolders;
+
+#[cfg(test)]
+#[path = "import/tests_listed_folders.rs"]
+mod tests_listed_folders;
 
 #[cfg(test)]
 #[path = "import/tests_known.rs"]
 mod tests_known;
+
+#[cfg(test)]
+#[path = "import/tests_pool.rs"]
+mod tests_pool;

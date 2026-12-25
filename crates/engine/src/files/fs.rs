@@ -1,7 +1,7 @@
 use super::load::{load_vec, load_vec_pair, load_vec_reduced};
 use super::preview::{fit_box, fs_preview_loader, preview_orientation};
 use super::probe::{describe, probe_bytes, raw_probe};
-use super::{Arc, DenoiseSpec, FileLoader, FileProbe, Filter, MediaKind, PairLoader, ProbeInfo, ReducedLoader, fit};
+use super::{Arc, DenoiseSpec, FileLoader, FileProbe, Filter, PairLoader, ProbeInfo, ReducedLoader, fit};
 use crate::media::RawDecode;
 
 /// The file's first [`lightcraft_raw::PREVIEW_PREFIX`] bytes (or the whole file when it is shorter),
@@ -13,12 +13,9 @@ pub(super) fn read_prefix(file: &mut std::fs::File, path: &str, total: u64) -> R
 
 /// The file's first `len` bytes, read from the start.
 pub(super) fn read_prefix_at(file: &mut std::fs::File, path: &str, len: u64) -> Result<Vec<u8>, String> {
-    use std::io::{Read, Seek, SeekFrom};
-    let len = usize::try_from(len).map_err(|_| format!("{path}: file too large"))?;
-    let mut prefix = vec![0u8; len];
+    use std::io::{Seek, SeekFrom};
     file.seek(SeekFrom::Start(0)).map_err(|e| format!("{path}: {e}"))?;
-    file.read_exact(&mut prefix).map_err(|e| format!("{path}: {e}"))?;
-    Ok(prefix)
+    crate::read_file::read_exactly(file, len).map_err(|e| format!("{path}: {e}"))
 }
 
 /// The end of a Fuji RAF's preview block, from the two big-endian u32s every RAF header carries at
@@ -132,31 +129,30 @@ pub fn fs_header_probe() -> FileProbe {
 /// [`fs_header_probe`]'s partial read: `None` when the file has to be probed whole.
 pub(super) fn probe_partial(path: &str) -> std::io::Result<Option<ProbeInfo>> {
     use lightcraft_raw::sparse::{Ranges, header_plan, preview_plan};
-    let mut file = crate::read_file::open_for_read(path)?;
+    let mut file = crate::read_file::open_regular(path)?;
     // (its size and modification time from the open file: no round trips of their own)
     let meta = file.metadata()?;
     let len = meta.len();
-    // (anything but a regular file is left to the whole probe, which refuses it)
-    if !meta.is_file() || !(PARTIAL_MIN..=PARTIAL_MAX).contains(&len) {
+    if !(PARTIAL_MIN..=PARTIAL_MAX).contains(&len) {
         return Ok(None);
     }
     let Ok(size) = usize::try_from(len) else { return Ok(None) };
     // (counted at its full size: some readers copy the whole buffer)
     let _permit = crate::memory::work_gate().acquire(size);
     // zero-filled pages are only allocated once written or read, so the bytes never read cost nothing
-    let mut buf = vec![0u8; size];
+    let mut buf = crate::read_file::zeroed(len)?;
     let mut loaded = Ranges::new();
     load_range(&mut file, &mut buf, &mut loaded, 0, PARTIAL_PREFIX.min(len))?;
     if read_planned(&mut file, &mut buf, &mut loaded, PARTIAL_ROUNDS, PARTIAL_SHARE, header_plan)? != Planned::Ready {
         return Ok(None);
     }
     // what the raw reader says; reading the preview below doesn't change it
-    let raw = raw_probe(&buf);
+    let Some(raw) = raw_probe(&buf) else { return Ok(None) };
     // a raw shown from its embedded preview (a coding not decoded yet): read the preview first
-    if matches!(raw, Some(Err(_))) && read_planned(&mut file, &mut buf, &mut loaded, PARTIAL_ROUNDS, PARTIAL_SHARE, preview_plan)? != Planned::Ready {
+    if raw.1.is_err() && read_planned(&mut file, &mut buf, &mut loaded, PARTIAL_ROUNDS, PARTIAL_SHARE, preview_plan)? != Planned::Ready {
         return Ok(None);
     }
-    let info = describe(path, &buf, raw, false).ok().filter(|i| i.kind == MediaKind::Raw);
+    let info = describe(path, &buf, Some(raw), None).ok();
     Ok(info.map(|info| ProbeInfo { file_modified: modified_iso(&meta), ..info }))
 }
 
@@ -229,11 +225,12 @@ fn fs_load<T>(path: &str, max_edge: usize, load: impl FnOnce(Vec<u8>) -> Result<
 }
 
 /// The modification time in `meta` as ISO 8601 (see [`ProbeInfo::file_modified`]); `None` when the
-/// filesystem doesn't say or the time is before 1970.
+/// filesystem doesn't say or the time is before 1970. In the host's time zone, like every date the
+/// catalog stores: this is the capture date of a file that carries none of its own.
 fn modified_iso(meta: &std::fs::Metadata) -> Option<String> {
     let t = meta.modified().ok()?;
     let secs = i64::try_from(t.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs()).ok()?;
-    Some(crate::import::civil(secs))
+    Some(crate::import::local_civil(secs))
 }
 
 impl crate::Session {

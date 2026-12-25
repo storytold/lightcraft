@@ -240,11 +240,11 @@ fn sidecars_keep_the_process_and_interchange_edits_get_the_latest() {
     let Some(DevelopPatch::Partial(partial)) = &sc.develop else { panic!("no crs: edit") };
     assert!(partial.get("process").is_none(), "{partial}");
     let mut fresh = Photo::new(PhotoId(999), Source::Demo { scene: 1 }, "a.jpg", "JPEG", 10, 10, "2026-10-09T00:00:00");
-    assert!(merge_into(&mut fresh, &sc, "2026-10-09T00:00:00"));
+    assert!(merge_into(&mut fresh, &sc, &[], "2026-10-09T00:00:00").develop);
     assert_eq!((fresh.develop.process, fresh.develop.light.exposure), (ProcessVersion::LATEST, 1.1));
     let mut older = fresh.clone();
     older.develop = Arc::new(DevelopSettings { process: OLDER, ..Default::default() });
-    assert!(merge_into(&mut older, &sc, "2026-10-09T00:00:00"));
+    assert!(merge_into(&mut older, &sc, &[], "2026-10-09T00:00:00").develop);
     assert_eq!(older.develop.process, OLDER);
 }
 
@@ -278,4 +278,6 @@ fn update_to_current_process_checks_named_photos_not_the_selection() {
     }
     // `ids: null` names nothing: the selection decides (and there is none)
     assert!(matches!(s.execute("develop.updateProcess", &json!({"ids": null})), Err(EngineError::Disabled(..))));
+    // `photos` is read by the negative commands only: here it names nothing, the selection decides
+    assert!(matches!(s.execute("develop.updateProcess", &json!({"photos": [current.0]})), Err(EngineError::Disabled(..))));
 }

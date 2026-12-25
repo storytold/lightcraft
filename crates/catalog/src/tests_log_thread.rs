@@ -94,6 +94,34 @@ fn an_append_never_waits_for_a_slow_sync() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A caller can queue a flush even while the log thread is still syncing.
+#[test]
+fn a_deferred_flush_can_be_requested_during_a_sync() {
+    let dir = temp_dir("deferred-flush");
+    let mut store = FsStore::open(&dir).unwrap();
+    let (release, resume) = std::sync::mpsc::channel::<()>();
+    let resume = std::sync::Mutex::new(Some(resume));
+    fault::install(
+        &dir,
+        Arc::new(move |step| {
+            if step == Step::Sync
+                && let Some(resume) = resume.lock().unwrap().take()
+            {
+                resume.recv_timeout(Duration::from_secs(20)).map_err(std::io::Error::other)?;
+            }
+            Ok(())
+        }),
+    );
+    store.append(LOG, b"record\n").unwrap();
+    let finish = store.flush_later().unwrap();
+    release.send(()).unwrap();
+    finish().unwrap();
+    assert_eq!(std::fs::read(dir.join(LOG)).unwrap(), b"record\n");
+    fault::remove(&dir);
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// (c) Writes fail for a while: what was handed over is held (reported, with the reason), later
 /// appends are refused so the caller keeps them, and once writes work again the held bytes land,
 /// in order, with no fragment of the failed attempts and no gap.
@@ -129,6 +157,7 @@ fn a_failed_write_is_held_reported_and_retried() {
     let refused = store.append(LOG, b"3\n");
     assert!(refused.is_err(), "refused while held");
     assert!(store.flush().is_err(), "a flush says it isn't written");
+    assert!(store.flush_later().unwrap()().is_err(), "the waiting worker gets the failure");
     // a read through the store still sees what was handed over
     assert_eq!(store.read(LOG).unwrap().unwrap(), b"0\n1\n2\n");
     // a cut within what is held keeps it (the journal cuts back to its own length on an error)
@@ -266,5 +295,39 @@ fn a_cut_to_the_synced_length_removes_bytes_a_failed_sync_left() {
         b"0
 "
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Review of #2637: the log thread reads and writes the journal as the synchronous store does. A link put at
+/// `catalog.log` while the thread holds it is refused: the file it points to isn't read, and a record handed over
+/// meanwhile is held for the next write (none is lost); with the real file back it is all there.
+#[cfg(any(unix, windows))]
+#[test]
+fn the_log_thread_never_reads_through_a_link_at_the_journal() {
+    let dir = temp_dir("read-link");
+    let mut store = FsStore::open(&dir).unwrap();
+    store.append(LOG, b"0\n").unwrap();
+    store.flush().unwrap();
+    let victim = dir.join("victim.txt");
+    // as long as the journal, so the length check alone would not keep the thread from appending to it
+    std::fs::write(&victim, b"p\n").unwrap();
+    let real = dir.join("real.log");
+    std::fs::rename(dir.join(LOG), &real).unwrap();
+    if let Err(e) = crate::safe_file::plant_link(&victim, &dir.join(LOG)) {
+        lightcraft_testkit::skip!(System, "can't make a file link here: {e}");
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    // handed over while the link is there: the thread can't write it, so it is held
+    store.append(LOG, b"1\n").unwrap();
+    let e = store.read(LOG).unwrap_err();
+    assert!(e.to_string().contains("not a regular file"), "{e}");
+    std::fs::remove_file(dir.join(LOG)).unwrap();
+    std::fs::rename(&real, dir.join(LOG)).unwrap();
+    assert_eq!(store.read(LOG).unwrap().unwrap(), b"0\n1\n", "the real journal and the held record, read again");
+    store.flush().unwrap();
+    assert_eq!(std::fs::read(dir.join(LOG)).unwrap(), b"0\n1\n", "the held record, written to the real journal");
+    drop(store);
     let _ = std::fs::remove_dir_all(&dir);
 }
