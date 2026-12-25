@@ -858,10 +858,15 @@ pub fn specs() -> Vec<CommandSpec> {
                 if !Mask::SECTIONS.contains(&section.as_str()) {
                     return Err(bad("mask.sectionEnabled", format!("unknown section {section:?} (valid: {})", Mask::SECTIONS.join(", "))));
                 }
+                // absent or null toggles; any other value must be a boolean
+                let wanted = match p.get("enabled") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(v.as_bool().ok_or_else(|| bad("mask.sectionEnabled", "`enabled` must be true or false"))?),
+                };
                 let mid = mask_id(p, s.active_mask, "mask.sectionEnabled")?;
                 masks_edit(s, "mask.sectionEnabled", "Toggle Mask Section", |masks, _| {
                     let i = find(masks, mid, "mask.sectionEnabled")?;
-                    let on = bool_or(p, "enabled", !masks[i].section_enabled(&section));
+                    let on = wanted.unwrap_or_else(|| !masks[i].section_enabled(&section));
                     masks[i].set_section_enabled(&section, on);
                     Ok(())
                 })

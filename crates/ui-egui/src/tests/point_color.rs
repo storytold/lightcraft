@@ -169,6 +169,21 @@ fn the_masks_eyedropper_samples_in_the_full_screen_preview_instead_of_zooming() 
 }
 
 #[test]
+fn the_masks_eyedropper_does_not_sample_once_the_masking_panel_is_closed_or_replaced() {
+    for command in ["panel.close", "panel.edit"] {
+        let mut h = mask_open();
+        click(&mut h, "icon:maskPointColorPicker");
+        assert_eq!(h.app.ui.tool, "maskPointColor");
+        exec(&mut h, command, json!({}));
+        h.step();
+        h.step();
+        click_photo(&mut h, 0.3, 0.5);
+        assert!(mask_samples(&h).is_empty(), "{command}: the click added a sample to a mask that is not shown");
+        assert!(h.app.ui.tool.is_empty(), "{command}: the eyedropper was put down");
+    }
+}
+
+#[test]
 fn the_masks_eyedropper_is_disarmed_when_its_block_closes_or_no_mask_is_selected() {
     let mut h = mask_open();
     click(&mut h, "icon:maskPointColorPicker");

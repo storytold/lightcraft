@@ -191,6 +191,16 @@ fn mask_section_eyes_toggle_with_undo_and_travel_with_the_mask() {
     assert!(e.contains("tone") && e.contains("pointColor") && e.contains("detail"), "{e}");
     assert!(s.execute("mask.sectionEnabled", &json!({"enabled": false})).is_err());
     assert!(s.execute("mask.sectionEnabled", &json!({"id": 999, "section": "tone"})).is_err());
+    // a value that is not a boolean is refused, not read as a toggle
+    for bad in [json!("false"), json!(0), json!(1), json!([])] {
+        let e = s.execute("mask.sectionEnabled", &json!({"section": "tone", "enabled": bad})).unwrap_err().to_string();
+        assert!(e.contains("enabled"), "{e}");
+    }
+    assert_eq!(mask_sections(&s, mid), ["pointColor"]);
+    // null is the same as absent: it toggles
+    s.execute("mask.sectionEnabled", &json!({"section": "tone", "enabled": null})).unwrap();
+    assert_eq!(mask_sections(&s, mid), ["pointColor", "tone"]);
+    s.execute("mask.sectionEnabled", &json!({"section": "tone", "enabled": true})).unwrap();
     assert_eq!(mask_sections(&s, mid), ["pointColor"]);
     // a synced mask keeps its disabled sections
     s.execute("mask.sectionEnabled", &json!({"section": "effects", "enabled": false})).unwrap();

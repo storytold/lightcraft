@@ -1966,6 +1966,12 @@ fn general_interaction(
         app.ui.tool.clear();
         return;
     }
+    // (the mask's Point Color eyedropper samples into the Masking panel's selected mask: with that panel closed or
+    // another one shown, a click would add a sample to a mask the user cannot see)
+    if app.ui.tool == "maskPointColor" && app.ui.right != RightPanel::Masking {
+        app.ui.tool.clear();
+        return;
+    }
     if !point_pick::is_picker(&app.ui.tool) {
         point_pick::restore_focus(app, ui);
     }
