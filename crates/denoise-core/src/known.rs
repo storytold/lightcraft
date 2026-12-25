@@ -140,6 +140,20 @@ pub fn by_sha256(sha256: &str) -> Option<DenoiserManifest> {
     all().into_iter().map(|k| k.manifest).find(|m| m.sha256.as_deref() == Some(sha256))
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Download {
+    pub id: String,
+    pub url: String,
+    /// The name the file is kept under while it waits for the user to accept its terms.
+    pub file_name: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+}
+
+pub fn host(url: &str) -> &str {
+    url.strip_prefix("https://").and_then(|r| r.split('/').next()).unwrap_or("")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,18 +207,4 @@ mod tests {
             if cfg!(feature = "rawnind-model") { Some("rawnind-bayer".into()) } else { None }
         );
     }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Download {
-    pub id: String,
-    pub url: String,
-    /// The name the file is kept under while it waits for the user to accept its terms.
-    pub file_name: String,
-    pub size_bytes: u64,
-    pub sha256: String,
-}
-
-pub fn host(url: &str) -> &str {
-    url.strip_prefix("https://").and_then(|r| r.split('/').next()).unwrap_or("")
 }

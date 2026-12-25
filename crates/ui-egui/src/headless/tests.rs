@@ -2179,7 +2179,7 @@ fn return_confirms_the_one_field_dialogs() {
     };
     confirm(&mut h, Dialog::NewAlbum { name: String::new(), folder: false, parent: None, include_selected: true, ids: None }, "Weddings");
     assert!(album(&h, "Weddings").is_some(), "New Album");
-    confirm(&mut h, Dialog::RenameAlbum { id: garden, name: "Garden".into() }, "Flowers");
+    confirm(&mut h, Dialog::RenameAlbum { id: garden, name: "Garden".into(), library: None }, "Flowers");
     assert_eq!(album(&h, "Flowers"), Some(garden), "Rename Album");
     confirm(&mut h, Dialog::NewSmartAlbum { name: "Smart Album".into(), parent: None }, "Everything");
     assert!(album(&h, "Everything").is_some(), "New Smart Album");
@@ -2592,6 +2592,35 @@ fn export_toast_names_the_quality_a_size_limit_settled_on() {
     }
     let toast = h.app.ui.toast.as_ref().map(|(m, ..)| m.clone()).unwrap_or_default();
     assert!(toast.contains("JPEG quality ") && toast.contains(" to fit the size limit"), "{toast}");
+}
+
+/// Issue #6736: an export that is not in the background ended at the first photo that failed, and its answer didn't
+/// say what it had written. It goes on now, as the Export dialog's does, and says on screen what is missing.
+#[test]
+fn an_export_in_the_foreground_goes_on_after_a_photo_that_fails() {
+    let mut h = demo([1200.0, 900.0]);
+    let t = Duration::from_secs(20);
+    let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(3).map(|p| p.0).collect();
+    let p = json!({"ids": ids, "dir": "/lc-test-out", "longEdge": 32});
+    let mut tried = 0;
+    h.app.services.write = Some(Box::new(move |_: &str, _: &[u8]| {
+        tried += 1;
+        if tried == 2 { Err("the disk said no".into()) } else { Ok(()) }
+    }));
+    let r = h.request("engine.execute", json!({"command": "app.export", "params": p}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    let files = r["result"]["files"].as_array().unwrap();
+    assert_eq!(files.iter().map(|f| f["path"].is_string()).collect::<Vec<_>>(), [true, false, true], "{r}");
+    assert!(files[1]["error"].as_str().is_some_and(|e| e.contains("the disk said no")), "{r}");
+    let toast = h.app.ui.toast.as_ref().map(|(m, ..)| m.clone()).unwrap_or_default();
+    assert!(toast.contains("the disk said no"), "{toast}");
+    // no photo written, or the only one failed: an error
+    h.app.services.write = Some(Box::new(|_: &str, _: &[u8]| Err("the disk said no".into())));
+    for ids in [&ids[..], &ids[..1]] {
+        let r = h.request("engine.execute", json!({"command": "app.export", "params": {"ids": ids, "dir": "/lc-test-out", "longEdge": 32}}), t);
+        assert_eq!(r["ok"], false, "{r}");
+        assert!(r["error"].as_str().unwrap().contains("the disk said no"), "{r}");
+    }
 }
 
 /// Review of #1966: a `path` whose extension names no format exports JPEG here, so its
@@ -4704,6 +4733,50 @@ fn section_eye_switches_a_section_off() {
         assert_eq!(light_on(&h), expected);
     }
     assert!(h.app.ui.section_open("light"), "the click didn't fold the section");
+}
+
+/// The Masking panel has a Grain slider (0..100, from 0) that sets the selected mask's local grain.
+#[test]
+fn masking_panel_has_a_grain_slider() {
+    let mut h = demo([1300.0, 2200.0]);
+    let t = Duration::from_secs(10);
+    h.request("ui.set", json!({"view": "detail", "right": "masking"}), t);
+    h.request("engine.execute", json!({"command": "mask.add", "params": {"kind": "radial"}}), t);
+    h.settle(SETTLE);
+    let grain = |h: &Headless| h.app.session.develop_of(h.app.session.active().unwrap()).unwrap().masks[0].adjust.grain;
+    // the slider sits in the Effects group, folded at first
+    h.app.ui.toggle_mask_group("maskEffectsGroup");
+    h.settle(SETTLE);
+    assert_eq!(grain(&h), 0.0);
+    assert_eq!(h.request("ui.clickWidget", json!({"id": "slider:grain", "fx": 0.6}), t)["ok"], true);
+    assert!(grain(&h) > 40.0 && grain(&h) < 80.0, "{}", grain(&h));
+    assert_eq!(h.request("ui.clickWidget", json!({"id": "slider:grain", "fx": 0.0}), t)["ok"], true);
+    assert_eq!(grain(&h), 0.0, "the slider stops at 0");
+}
+
+/// Grain Size and Roughness work when only a mask adds grain (Amount 0), and stay off when nothing does.
+#[test]
+fn grain_size_is_enabled_by_local_grain() {
+    let mut h = demo([1300.0, 2600.0]);
+    let t = Duration::from_secs(10);
+    h.app.ui.open_sections = vec!["effects".to_string()];
+    h.request("ui.set", json!({"view": "detail", "right": "edit"}), t);
+    h.settle(SETTLE);
+    let size = |h: &Headless| h.app.session.develop_of(h.app.session.active().unwrap()).unwrap().grain.size;
+    let nudge = |h: &mut Headless| {
+        assert_eq!(h.request("ui.hoverWidget", json!({"id": "sliderValue:grain.size"}), t)["ok"], true);
+        h.request("ui.key", json!({"key": "Up"}), t);
+        h.settle(SETTLE);
+    };
+    let before = size(&h);
+    nudge(&mut h);
+    assert_eq!(size(&h), before, "off without any grain");
+    h.request("engine.execute", json!({"command": "mask.add", "params": {"kind": "radial"}}), t);
+    h.request("engine.execute", json!({"command": "mask.adjust", "params": {"values": {"grain": 50}}}), t);
+    h.request("ui.set", json!({"right": "edit"}), t);
+    h.settle(SETTLE);
+    nudge(&mut h);
+    assert_ne!(size(&h), before, "on with a mask's grain");
 }
 
 /// Return commits a tool panel back to Edit; elsewhere it does nothing.

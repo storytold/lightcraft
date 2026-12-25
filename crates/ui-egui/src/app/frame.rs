@@ -17,7 +17,17 @@ impl LightcraftApp {
             #[cfg(not(target_arch = "wasm32"))]
             theme::install_fonts_with_os_fallback(ctx, self.chinese_font.as_ref(), self.os_font_candidates.clone());
             #[cfg(target_arch = "wasm32")]
-            theme::install_fonts_with_chinese(ctx, self.chinese_font.as_ref());
+            if let Some(fetcher) = self.font_fetcher.clone() {
+                theme::install_fonts_with_served(
+                    ctx,
+                    self.chinese_font.as_ref(),
+                    lightcraft_engine::CRAFT_FONTS,
+                    lightcraft_engine::SERVED_FONTS,
+                    Some(fetcher),
+                );
+            } else {
+                theme::install_fonts_with_chinese(ctx, self.chinese_font.as_ref());
+            }
         }
     }
 
@@ -197,6 +207,7 @@ impl LightcraftApp {
                 && !import::running(self)
                 && self.sync.is_none()
                 && self.sync_run.is_none()
+                && !sync::scanning_for_request(self)
                 && self.lightroom.is_none()
                 && !self.tasks.is_running(LABEL)
             {
@@ -228,10 +239,12 @@ impl LightcraftApp {
                             return;
                         }
                     };
-                    // an import, a scan (a finished Local browse replaces `app.import`), a Synchronize Folder (its scan
-                    // or its run) or a Lightroom migration that started while the folder was listed: scanning now would
-                    // mark the new files as tried without importing them; the next listing picks them up
-                    if import::running(app) || app.sync.is_some() || app.sync_run.is_some() || app.lightroom.is_some() {
+                    // an import, a scan (a finished Local browse replaces `app.import`), a Synchronize Folder (its scan,
+                    // the dialog's or a control request's, or its run) or a Lightroom migration that started while the
+                    // folder was listed: scanning now would mark the new files as tried without importing them; the next
+                    // listing picks them up
+                    let synchronizing = app.sync.is_some() || app.sync_run.is_some() || sync::scanning_for_request(app);
+                    if import::running(app) || synchronizing || app.lightroom.is_some() {
                         return;
                     }
                     app.auto_import_retries.filter(&mut listing, &app.session, app.tick_now());

@@ -179,7 +179,7 @@ fn column_steps(img: &Rgb32f, alpha: &lightcraft_raster::Plane) -> Vec<Option<f3
                     n += 1;
                 }
             }
-            (n > h / 3).then(|| s / n as f32)
+            (n > h / 3).then_some(s / n as f32)
         })
         .collect()
 }

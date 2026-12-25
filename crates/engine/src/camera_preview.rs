@@ -114,8 +114,10 @@ use tone::{FitContext, ToneFit, fit_tone, fit_tone_conditional, highlights};
 /// 38: a partial look of a model with measured spectral matrices and no camera profile takes their colour instead of
 /// the generic one, and keeps the generic partial look when that misses the gates.
 /// 39: fitted Sony A7 IV, A7R V and A7C II M/S looks account for the baked-in white balance (#4078).
-/// 40: retry a tinted per-photo look when the camera JPEG shows a white reflection (#5560).
-pub const LOOK_VERSION: u32 = 40;
+/// 40: DNG previews that may show embedded develop edits are skipped for tone and chroma fitting (#4197).
+/// 41: a fit that needs the grey anchor is refused when channels cancel too strongly in it (#6584).
+/// 42: retry a tinted per-photo look when the camera JPEG shows a white reflection (#5560).
+pub const LOOK_VERSION: u32 = 42;
 
 #[derive(Clone, Debug)]
 pub(crate) struct CameraLook {

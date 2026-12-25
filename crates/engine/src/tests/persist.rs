@@ -373,6 +373,56 @@ fn deferred_dng_upgrade_does_not_block_a_rating() {
     assert_eq!(open(&store.crash_copy(), false).catalog.photo(id).unwrap().rating, 4);
 }
 
+/// A country code needs format 32. While that snapshot can't be written, whatever would give a photo a code is
+/// refused, so the queue never holds one and older-format edits keep saving.
+#[test]
+fn a_country_code_waits_for_the_upgrade_without_blocking_older_edits() {
+    use lightcraft_catalog::{Catalog, Op, Photo, Source};
+
+    let dir = super::TestDir::new("deferred-country-code");
+    let file = dir.join("new.orf");
+    std::fs::write(&file, crate::files::tests::sensor_orf()).unwrap();
+    let mut catalog = Catalog::new();
+    let id = catalog.alloc_photo_id();
+    let photo = Photo::new(id, Source::File { path: "old.png".into() }, "old.png", "PNG", 4, 3, "");
+    catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    let store = Flaky { snapshots_only: true, ..Default::default() };
+    let snapshot = format!(r#"{{"format":"lightcraft-catalog","version":30,"seq":0,"catalog":{}}}"#, catalog.to_snapshot());
+    store.files.set("catalog.snap", snapshot.into_bytes());
+    store.set_failing(true);
+    let mut s = open(&store, false).with_fs();
+    s.execute("metadata.savePreset", &json!({"name":"Place","fields":{"countryCode":"FR"}})).unwrap();
+    s.execute("library.select", &json!({"ids":[id.0]})).unwrap();
+    s.meta_clipboard = Some(json!({"countryCode":"FR"}));
+    let import = json!({"paths":[file.to_string_lossy()], "metadataPreset":"Place"});
+    for (command, params) in [
+        ("photo.setMeta", json!({"ids":[id.0], "countryCode":"FR", "title":"Refused"})),
+        ("photo.pasteMetadata", json!({})),
+        ("metadata.applyPreset", json!({"name":"Place"})),
+        ("library.import", import.clone()),
+    ] {
+        assert!(s.execute(command, &params).is_err(), "{command}");
+        assert_eq!(s.catalog.photos().count(), 1, "{command}");
+        let meta = &s.catalog.photo(id).unwrap().meta;
+        assert!(meta.country_code.is_empty() && meta.title.is_empty(), "{command}");
+        assert_eq!(s.unsaved(), None, "{command}");
+    }
+    // nothing here gives a photo a code, so the old format still takes it
+    s.execute("photo.setMeta", &json!({"ids":[id.0], "countryCode":"", "title":"Saved"})).unwrap();
+    s.execute("photo.rate", &json!({"ids":[id.0], "rating":4})).unwrap();
+    let saved = open(&store.crash_copy(), false);
+    let saved = saved.catalog.photo(id).unwrap();
+    assert_eq!((saved.meta.title.as_str(), saved.rating), ("Saved", 4));
+
+    store.set_failing(false);
+    s.execute("photo.setMeta", &json!({"ids":[id.0], "countryCode":"DE"})).unwrap();
+    s.execute("library.import", &import).unwrap();
+    let reopened = open(&store.crash_copy(), false);
+    let mut codes: Vec<&str> = reopened.catalog.photos().map(|p| p.meta.country_code.as_str()).collect();
+    codes.sort_unstable();
+    assert_eq!(codes, ["DE", "FR"]);
+}
+
 #[test]
 fn deferred_recipe_upgrade_keeps_imports_and_edits_writable() {
     use lightcraft_catalog::{Catalog, Op, Photo, Source};
@@ -473,6 +523,39 @@ fn source_fact_upgrade_saves_the_committed_catalog_during_an_interaction() {
     s.end_interaction().unwrap();
     s.persist().unwrap();
     assert_eq!(open(&store.crash_copy(), false).develop_of(id).unwrap(), editing.develop);
+}
+
+/// Mask effects are newer than the library's format: with its upgrade deferred, a mask's section eye waits in the queue,
+/// out of the log an older build reads, and reaches disk with the snapshot that upgrades the library.
+#[test]
+fn mask_effects_wait_for_a_deferred_upgrade() {
+    use lightcraft_catalog::{Catalog, Op, Photo, Source};
+
+    let store = Flaky { snapshots_only: true, ..Default::default() };
+    let mut catalog = Catalog::new();
+    let id = catalog.alloc_photo_id();
+    let photo = Photo::new(id, Source::File { path: "old.png".into() }, "old.png", "PNG", 4, 3, "");
+    catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    let snapshot = format!("{{\"format\":\"lightcraft-catalog\",\"version\":32,\"seq\":0,\"catalog\":{}}}\n", catalog.to_snapshot());
+    store.files.set("catalog.snap", snapshot.into_bytes());
+    store.set_failing(true);
+    let mut s = open(&store, false);
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    // a plain mask is nothing an older build would drop: it is logged
+    s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+
+    let e = s.execute("mask.sectionEnabled", &json!({"section": "tone", "enabled": false})).unwrap_err();
+    assert!(matches!(e, EngineError::NotSaved(_)), "{e:?}");
+    assert_eq!(s.unsaved().map(|u| u.0), Some(1), "queued");
+    let eyes = |s: &Session| s.develop_of(id).unwrap().masks[0].disabled_sections.clone();
+    assert_eq!(eyes(&s), ["tone"], "applied in memory");
+    let on_disk = open(&store.crash_copy(), false);
+    assert_eq!(eyes(&on_disk), Vec::<String>::new(), "the mask is on disk without it");
+
+    store.set_failing(false);
+    s.close_library().unwrap();
+    assert_eq!(s.unsaved(), None);
+    assert_eq!(eyes(&open(&store.crash_copy(), false)), ["tone"]);
 }
 
 /// An automatic lens sweep must not make the save write a library upgrade it can't: while the upgrade is
