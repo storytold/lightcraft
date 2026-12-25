@@ -1075,8 +1075,10 @@ impl ImportJob {
                     self.local_files.insert(path.clone(), (p.file_size, p.format.clone()));
                 }
             }
-            // (a copy that was only browsed in Local isn't in the library)
+            // (a copy that was only browsed in Local isn't in the library; a photo whose file is known to hold other bytes
+            // than its stored hash says is no copy of anything by that hash)
             if !p.local
+                && !self.opts.stale_content.contains(&p.id)
                 && let Some(h) = &p.content_hash
             {
                 if let Some(raw) = p.imported_raw_hash() {

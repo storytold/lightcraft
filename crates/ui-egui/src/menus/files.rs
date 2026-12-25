@@ -333,25 +333,75 @@ fn edit_in_inner(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value, photoc
     if let Some(o) = r.as_object_mut() {
         o.insert("failed".into(), json!(failed));
     }
+    let file_name = |path: &str| std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    // an earlier copy an editor changed that could not be read again was left as it was (the result's `warnings`):
+    // the toast says so too, or the app's user would never learn it
+    // (each file once, by its whole path: copies of the same name in different folders are two files)
+    let mut warned: Vec<(String, bool)> = Vec::new();
+    for w in r["warnings"].as_array().into_iter().flatten() {
+        if let Some(path) = w["path"].as_str() {
+            let entry = (path.to_string(), w["reason"].as_str() == Some("trashed"));
+            if !warned.contains(&entry) {
+                warned.push(entry);
+            }
+        }
+    }
+    let mut notes: Vec<String> = warned
+        .iter()
+        .map(|(path, trashed)| {
+            // two warned files of one name show their folder too
+            let name = file_name(path);
+            let same_name = warned.iter().filter(|(other, _)| other != path && file_name(other) == name).count() > 0;
+            let name = if same_name { path.clone() } else { name };
+            if *trashed {
+                crate::i18n::tr_format!("{name} changed on disk and is in Recently Deleted; it was left as it was", name = name)
+            } else {
+                crate::i18n::tr_format!("{name} changed on disk and could not be read again; it was left as it was", name = name)
+            }
+        })
+        .collect();
+    // an edit copy brought back from Recently Deleted to be edited again is said too: it never comes back silently
+    // (each by its file name, or its whole path when two restored copies share a name, as for the warned files)
+    let restored: Vec<&str> =
+        r["copies"].as_array().into_iter().flatten().filter(|c| c["restored"].as_bool() == Some(true)).filter_map(|c| c["path"].as_str()).collect();
+    for path in &restored {
+        let name = file_name(path);
+        let same_name = restored.iter().any(|other| other != path && file_name(other) == name);
+        let name = if same_name { path.to_string() } else { name };
+        notes.push(crate::i18n::tr_format!("{name} was in Recently Deleted and is back in the library", name = name));
+    }
+    // (with notes, a toast to read and act on: it stays longer)
+    let with_notes = |text: String| {
+        if notes.is_empty() {
+            return text;
+        }
+        let sep = if text.ends_with(['.', '!', '?', '。']) { " " } else { ". " };
+        format!("{text}{sep}{}", notes.join(". "))
+    };
+    let show = |app: &mut LightcraftApp, text: String, error: bool| match (notes.is_empty(), error) {
+        (false, _) => app.toast_for(ctx, text, EDIT_IN_WARNING_SECONDS),
+        (true, false) => app.toast(ctx, text),
+        (true, true) => app.toast_error(ctx, text),
+    };
     if let Some(e) = failed {
         // the copies are in the library already (one undo step): an error would invite a retry
         // that makes another set, so the result says what failed and the toast says why
-        let text = crate::i18n::tr_format!("Couldn't open the editor: {e}", e = e);
+        let text = with_notes(crate::i18n::tr_format!("Couldn't open the editor: {e}", e = e));
         if problems.is_empty() {
-            app.toast(ctx, text);
+            show(app, text, false);
         } else {
             let shown = format!("{text} · {}", problems.join(" · "));
             let rest = shortfall.map_or_else(|| text.clone(), |s| format!("{text} · {s}"));
             app.ui.toast_once_saved = Some((shown.clone(), rest));
-            app.toast_error(ctx, shown);
+            show(app, shown, true);
         }
         return Ok(r);
     }
     // (a copy can be in the library without being stacked: that is not reported as done, #5982)
     let stacked = r["stacked"] != false;
-    let text = match copies.as_slice() {
+    let text = with_notes(match copies.as_slice() {
         [(path, _)] => {
-            let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            let name = file_name(path);
             if stacked {
                 crate::i18n::tr_format!("{name} opened for editing; it is stacked with the original", name = name)
             } else {
@@ -360,7 +410,7 @@ fn edit_in_inner(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value, photoc
         }
         _ if stacked => crate::i18n::tr_format!("{n} photos opened for editing; each is stacked with its original", n = copies.len()),
         _ => crate::i18n::tr_format!("{n} photos opened for editing, but not all are stacked with their originals", n = copies.len()),
-    };
+    });
     if !problems.is_empty() {
         let shown = format!("{text} · {}", problems.join(" · "));
         // what saving doesn't put right: a photo without a copy, or a copy left unstacked
@@ -369,14 +419,15 @@ fn edit_in_inner(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value, photoc
             None => (!stacked).then_some(text),
         };
         app.ui.toast_once_saved = rest.map(|rest| (shown.clone(), rest));
-        app.toast_error(ctx, shown);
-    } else if stacked {
-        app.toast(ctx, text);
+        show(app, shown, true);
     } else {
-        app.toast_error(ctx, text);
+        show(app, text, !stacked);
     }
     Ok(r)
 }
+
+/// How long an Edit In toast that also says an earlier copy was left as it was (or restored) stays.
+const EDIT_IN_WARNING_SECONDS: f64 = 15.0;
 
 /// Most originals one Open Original hands the editor (each starts it once).
 const MAX_ORIGINALS: usize = 50;

@@ -132,6 +132,7 @@ pub fn import_params(s: &Session, p: &Value) -> Result<ImportRequest> {
         // (only the Lightroom import makes records of duplicates)
         read_duplicates: false,
         recipe: crate::cmd::recipe_param(p, "library.import")?,
+        stale_content: stale_content_param(p)?,
     };
     // (here, not only when the import starts: the dialog creates a new album after this check)
     if let Some(e) = crate::import::backup_refusal(s, &opts) {
@@ -139,6 +140,18 @@ pub fn import_params(s: &Session, p: &Value) -> Result<ImportRequest> {
     }
     let album_name = str_param(p, "albumName").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
     Ok(ImportRequest { paths, opts, album, album_name })
+}
+
+/// `library.import`'s `staleContent`: the library photos whose files the caller found to hold other bytes than their
+/// stored content hash says ([`crate::import::ImportOptions::stale_content`]).
+fn stale_content_param(p: &Value) -> Result<Vec<PhotoId>> {
+    match p.get("staleContent") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(ids)) => {
+            ids.iter().map(|i| i.as_u64().map(PhotoId).ok_or_else(|| bad("library.import", format!("staleContent: {i} is not a photo id")))).collect()
+        }
+        Some(other) => Err(bad("library.import", format!("staleContent: {other} is not a list of photo ids"))),
+    }
 }
 
 /// After a batch of an import was committed: the album (a new one named `album_name` when there

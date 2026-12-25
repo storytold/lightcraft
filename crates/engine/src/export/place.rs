@@ -176,6 +176,26 @@ pub(crate) fn fold_key(path: &str) -> String {
     path.nfd().collect::<String>().to_lowercase().to_uppercase().nfd().collect()
 }
 
+/// The numbers export tries, in order, after a file's own name is taken ([`numbered_name`]).
+const COPY_NUMBERS: std::ops::Range<usize> = 2..1_000_000;
+
+/// The name export gives a file of `stem` and `ext` ([`split_file_name`]) on its `n`th try: `stem-n.ext`.
+fn numbered_name(stem: &str, ext: Option<&str>, n: usize) -> String {
+    ext.map_or_else(|| format!("{stem}-{n}"), |x| format!("{stem}-{n}.{x}"))
+}
+
+/// Is `candidate` the file name `name` exports under, or one of the numbered names export gives it on a clash?
+pub(crate) fn matches_export_name(name: &str, candidate: &str) -> bool {
+    if candidate == name {
+        return true;
+    }
+    // (file names only: no character is a separator)
+    let (_, stem, ext) = split_file_name(name, |_| false);
+    let (_, numbered, _) = split_file_name(candidate, |_| false);
+    let Some(n) = numbered.rsplit_once('-').and_then(|(_, n)| n.parse::<usize>().ok()) else { return false };
+    COPY_NUMBERS.contains(&n) && numbered_name(stem, ext, n) == candidate
+}
+
 fn join_path(a: &str, b: &str) -> String {
     if a.is_empty() { b.to_string() } else { format!("{}/{b}", a.trim_end_matches('/')) }
 }
@@ -353,9 +373,9 @@ impl<'a> Placer<'a> {
             if exact.is_some() {
                 exact_target_refusal(&requested, guard, is_separator)?;
             }
-            for n in 1..1_000_000 {
+            for n in std::iter::once(1).chain(COPY_NUMBERS) {
                 if n > 1 {
-                    file = ext.map_or_else(|| format!("{folder}{stem}-{n}"), |x| format!("{folder}{stem}-{n}.{x}"));
+                    file = format!("{folder}{}", numbered_name(stem, ext, n));
                 }
                 let files = group(&file);
                 if files[1..].iter().any(|p| p.eq_ignore_ascii_case(&file)) {

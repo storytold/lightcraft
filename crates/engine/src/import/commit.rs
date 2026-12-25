@@ -707,8 +707,11 @@ fn prepared_hashes(s: &Session, opts: &ImportOptions, items: &[PreparedItem]) ->
         PreparedItem::Ready(r) if r.generated_dng && !opts.local => r.info.content_hash.as_deref(),
         _ => None,
     });
-    let mut hashes =
-        super::scan::library_hashes(s.catalog.photos().filter(|p| !(p.local || p.deleted && opts.on_deleted == OnDeleted::Fresh)), converted);
+    // (a photo in `stale_content` owns no content by its stored hash)
+    let mut hashes = super::scan::library_hashes(
+        s.catalog.photos().filter(|p| !(p.local || p.deleted && opts.on_deleted == OnDeleted::Fresh || opts.stale_content.contains(&p.id))),
+        converted,
+    );
     // A same-source virtual copy also has the DNG hash. Match the deleted master,
     // just as preparation did when it found the incoming raw's alias.
     if opts.on_deleted == OnDeleted::Restore {
@@ -735,11 +738,12 @@ fn prepared_hashes(s: &Session, opts: &ImportOptions, items: &[PreparedItem]) ->
 }
 
 /// Deleted records that Fresh can replace, indexed by their last known hash and path.
-fn fresh_replacement_targets(s: &Session, on_deleted: OnDeleted) -> (HashMap<String, PhotoId>, HashMap<String, PhotoId>) {
+/// A record in `opts.stale_content` is replaced only by its path: its stored hash proves nothing.
+fn fresh_replacement_targets(s: &Session, opts: &ImportOptions) -> (HashMap<String, PhotoId>, HashMap<String, PhotoId>) {
     let (mut hashes, mut paths) = (HashMap::new(), HashMap::new());
-    if on_deleted == OnDeleted::Fresh {
+    if opts.on_deleted == OnDeleted::Fresh {
         for photo in s.catalog.photos().filter(|p| p.deleted) {
-            if let Some(hash) = &photo.content_hash {
+            if let Some(hash) = photo.content_hash.as_ref().filter(|_| !opts.stale_content.contains(&photo.id)) {
                 hashes.insert(hash.clone(), photo.id);
             }
             if let Source::File { path } = &photo.source {
@@ -803,9 +807,10 @@ fn restore_by_origin(s: &Session, ready: ReadyFile, id: PhotoId, cleanup: &mut V
     PreparedItem::Duplicate { path: ready.path, existing: Some(id), reason: "content", hash: Some(raw), restore: RestoreTarget::Keep, file: None }
 }
 
-fn existing_hashes(s: &Session) -> HashMap<String, PhotoId> {
+/// The library's photos by content, leaving out `stale`: photos whose files hold other bytes than their stored hash.
+fn existing_hashes(s: &Session, stale: &[PhotoId]) -> HashMap<String, PhotoId> {
     let mut index = HashMap::new();
-    for photo in s.catalog.photos().filter(|p| !p.local) {
+    for photo in s.catalog.photos().filter(|p| !p.local && !stale.contains(&p.id)) {
         if let Some(hash) = &photo.content_hash {
             index.entry(hash.clone()).or_insert(photo.id);
         }
@@ -969,7 +974,7 @@ pub fn commit_batch(
         regenerate: &prepared.regenerate,
     };
     // Fresh: trashed photos a new import replaces (by content or by file), each removed once
-    let (trash_hash, trash_path) = fresh_replacement_targets(s, opts.on_deleted);
+    let (trash_hash, trash_path) = fresh_replacement_targets(s, opts);
     let mut purge: Vec<PhotoId> = Vec::new();
     let mut purged: std::collections::HashSet<PhotoId> = Default::default();
     let mut existing_by_hash = None;
@@ -999,7 +1004,7 @@ pub fn commit_batch(
                 let existing = existing.or_else(|| {
                     let h = hash.as_ref()?;
                     batch.owners.get(h).copied().or_else(|| {
-                        let index = existing_by_hash.get_or_insert_with(|| existing_hashes(s));
+                        let index = existing_by_hash.get_or_insert_with(|| existing_hashes(s, &opts.stale_content));
                         index.get(h).copied()
                     })
                 });
