@@ -908,14 +908,21 @@ fn export_here(
     ids: &[lightcraft_catalog::PhotoId],
     opts: &lightcraft_engine::export::ExportOptions,
     to: &lightcraft_engine::export::Destination,
-) -> Result<Vec<Value>, String> {
+) -> Result<Vec<Value>, (String, Vec<Value>)> {
     use lightcraft_engine::export::{Disk, all_failed, prepare_batch, run_batch};
-    let write = app.services.write.as_mut().ok_or("no writer")?;
+    let nothing = |e: String| (e, Vec::new());
+    let write = app.services.write.as_mut().ok_or_else(|| nothing("no writer".into()))?;
     let disk = Disk { publish_new: app.services.publish_new, ..Disk::native() };
-    let items = prepare_batch(&mut app.session, ids, opts)?;
-    let single = items.len() == 1;
-    let files = run_batch(items, opts, to, &mut |path, bytes| write(path, bytes), disk, single, &mut |_, _| true)?;
-    all_failed(&files).map_or(Ok(files), Err)
+    let items = prepare_batch(&mut app.session, ids, opts).map_err(nothing)?;
+    let files = run_batch(items, opts, to, &mut |path, bytes| write(path, bytes), disk, false, &mut |_, _| true).map_err(nothing)?;
+    let failed = match files.as_slice() {
+        [only] => only["error"].as_str().map(str::to_string),
+        _ => all_failed(&files),
+    };
+    match failed {
+        Some(e) => Err((e, files)),
+        None => Ok(files),
+    }
 }
 
 /// Export the selected photos (UI command `app.export`). Params: see
@@ -982,8 +989,8 @@ pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String
         };
         let files = match export_here(app, &ids, &opts, &to) {
             Ok(files) => files,
-            Err(e) => {
-                app.last_export_result = Some(json!({"files": [], "total": ids.len(), "cancelled": false, "error": e}));
+            Err((e, files)) => {
+                app.last_export_result = Some(json!({"files": files, "total": ids.len(), "cancelled": false, "error": e}));
                 return Err(e);
             }
         };

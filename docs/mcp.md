@@ -526,9 +526,9 @@ photo, suppressing its response. Unknown/completed request ids are ignored. A ph
 being processed finishes first: completed photos remain, each written with the existing atomic
 file writer, and there are no partial files to delete. Unrelated outputs and earlier exports
 are untouched. In a headless batch export, a photo that fails while it is exported (a missing
-original, for one) is listed as `{photo, file, error}` in `files` and later photos continue
-exporting; when every photo fails, the request is an `isError` tool result that names the
-first failure. A photo that can't be prepared (a generated demo photo exported as Original, an
+original, for one) is listed as `{photo, file, error}` in `files` (plus `written`, its files that
+are on disk all the same) and later photos continue exporting; when every photo fails, the
+request is an `isError` tool result that names the first failure. A photo that can't be prepared (a generated demo photo exported as Original, an
 export too large for the computer's memory) makes the whole request an `isError` tool result
 before anything is written, as in the desktop app. A failed single-photo export is an `isError`
 tool result. Transport mutexes recover poisoning.

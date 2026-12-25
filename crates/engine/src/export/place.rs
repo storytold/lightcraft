@@ -349,6 +349,8 @@ impl<'a> Placer<'a> {
         let requested = exact.map_or_else(|| join_path(dir, &e.file_name), str::to_owned);
         let (folder, stem, ext) = split_file_name(&requested, is_separator);
         let mut file = requested.clone();
+        // What is on disk already when a later file of the photo fails.
+        let mut left: Vec<String> = Vec::new();
         let written = (|| {
             if exact.is_some() {
                 exact_target_refusal(&requested, guard, is_separator)?;
@@ -389,7 +391,12 @@ impl<'a> Placer<'a> {
                         }
                     } else {
                         (self.write)(&file, &e.bytes)?;
-                        let sidecars = files[1..].iter().zip(&e.sidecars).try_for_each(|(p, (_, bytes))| (self.write)(p, bytes));
+                        left.push(file.clone());
+                        let sidecars = files[1..].iter().zip(&e.sidecars).try_for_each(|(p, (_, bytes))| {
+                            (self.write)(p, bytes)?;
+                            left.push(p.clone());
+                            Ok(())
+                        });
                         if let Err(err) = sidecars {
                             // The image is there: its names stay this photo's, so a later photo of the batch
                             // doesn't replace it.
@@ -431,7 +438,13 @@ impl<'a> Placer<'a> {
                 self.out.push(entry);
             }
             Err(err) if self.stop_on_error => return Err(err),
-            Err(err) => self.out.push(json!({"photo": photo.0, "file": file, "error": err})),
+            Err(err) => {
+                let mut entry = json!({"photo": photo.0, "file": file, "error": err});
+                if !left.is_empty() {
+                    entry["written"] = json!(left);
+                }
+                self.out.push(entry);
+            }
         }
         Ok(())
     }
