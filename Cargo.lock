@@ -1403,6 +1403,7 @@ dependencies = [
  "craft-layers",
  "craft-menu",
  "craft-pages",
+ "craft-platform",
  "craft-print",
  "craft-quit",
  "craft-review",
@@ -2142,6 +2143,7 @@ dependencies = [
  "craft-host",
  "craft-i18n",
  "craft-theme",
+ "fmv-macos-events",
  "futures-lite",
  "js-sys",
  "log",
@@ -3818,6 +3820,17 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "fmv-macos-events"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "90642cf66dde7f205dc8b42dfe57b47d0f3a29f571b832742883ef512e23fe55"
+dependencies = [
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
 ]
 
 [[package]]
@@ -5871,6 +5884,7 @@ dependencies = [
  "chrono",
  "craft-control",
  "craft-docpath",
+ "craft-fonts-build",
  "craft-heif",
  "craft-jxl",
  "craft-mime",
@@ -6191,6 +6205,7 @@ name = "lightcraft-ui-egui"
 version = "0.24.0"
 dependencies = [
  "craft",
+ "craft-fonts-build",
  "craft-update",
  "egui",
  "egui_extras",
@@ -6227,6 +6242,7 @@ dependencies = [
 name = "lightcraft-web"
 version = "0.24.0"
 dependencies = [
+ "craft",
  "crc32fast",
  "eframe",
  "egui",
@@ -11007,6 +11023,7 @@ name = "xtask"
 version = "0.24.0"
 dependencies = [
  "brotli",
+ "craft-fonts-build",
  "flate2",
  "lightcraft-sysmem",
  "serde_json",

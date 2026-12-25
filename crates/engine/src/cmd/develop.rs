@@ -1161,9 +1161,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 // for the mixed brightness blew infrared photos out). The calibration's shadow tint
                 // comes after the colour matrix and touches only dark tones; it is not modelled, so
                 // a dark spot with a shadow tint set may keep a little of it.
-                // (from V30 the primaries act in the mixer stage after the tone map instead, keeping greys grey,
+                // (from V34 the primaries act in the mixer stage after the tone map instead, keeping greys grey,
                 // so the pick leaves them out)
-                let calib = if d.section_enabled("calibration") && d.process.process() < lightcraft_develop::Process::V30 {
+                let calib = if d.section_enabled("calibration") && d.process.process() < lightcraft_develop::Process::V34 {
                     lightcraft_pipeline::colorops::calibration_matrix(&d.calibration).map(|m| m.map(|r| r.map(f64::from)))
                 } else {
                     None

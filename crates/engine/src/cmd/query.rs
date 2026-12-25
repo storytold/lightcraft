@@ -62,6 +62,7 @@ fn catalog_metadata(photo: &Photo) -> Vec<Value> {
         ("City", &m.city),
         ("State / Province", &m.state),
         ("Country", &m.country),
+        ("Country Code", &m.country_code),
     ]
     .into_iter()
     .filter(|(_, value)| !value.is_empty())

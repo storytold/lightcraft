@@ -1,10 +1,10 @@
-# The colour mixer, measured (process V18, Calibration V30)
+# The colour mixer, measured (process V18, Calibration V34)
 
 > **Changes:** [revision history](#revision-history)
 
-Process V18 renders the colour mixer (Hue, Saturation and Luminance of the eight bands), and process V30 also
+Process V18 renders the colour mixer (Hue, Saturation and Luminance of the eight bands), and process V34 also
 Calibration's red, green and blue primaries (Hue and Saturation), the way Lightroom does, with LightCraft's own model
-fitted to measurements of Camera Raw's output. V1 to V17 keep their mixer and V1 to V28 their calibration
+fitted to measurements of Camera Raw's output. V1 to V17 keep their mixer and V1 to V31 their calibration
 (`docs/process-versions.md`). The code is
 `crates/pipeline/src/mixer_stage.rs`, the model's fitted constants `crates/pipeline/src/mixer_stage_model.rs`, and
 the GPU kernel's `mixer_stage` in `crates/gpu/src/wgsl/finish.wgsl`.
@@ -31,7 +31,7 @@ fine colour charts:
 
 After the tone map and V4's calibrated Contrast and Blacks, before the curve stage ([curve-stage.md](curve-stage.md)):
 
-1. From V30, Calibration's primaries first: their fitted matrix on linear ProPhoto RGB (below), moved to linear Rec.2020 and
+1. From V34, Calibration's primaries first: their fitted matrix on linear ProPhoto RGB (below), moved to linear Rec.2020 and
    applied as a matrix, negative channels clipped. Being linear, it acts on a dark colour as on the same colour
    brighter. The mixer then acts on the colour Calibration made.
 2. Convert linear Rec.2020 to OkLCh.
@@ -44,11 +44,11 @@ After the tone map and V4's calibrated Contrast and Blacks, before the curve sta
    (charts with several sliders at once: closer than adding).
 5. Convert back to linear Rec.2020.
 
-V17's mixer in `ColorOps` is off under V18 (`ColorOps::mixer`), and from V30 Calibration's primaries leave the matrix
+V17's mixer in `ColorOps` is off under V18 (`ColorOps::mixer`), and from V34 Calibration's primaries leave the matrix
 before the tone map (`colorops::scene_colour_matrix`, `FinishParams::calib`, which then carries only the channel
-mixer), so each applies once. V18 to V28 keep the primaries in that matrix. With the mixer and (from V30) Calibration's
+mixer), so each applies once. V18 to V31 keep the primaries in that matrix. With the mixer and (from V34) Calibration's
 primaries neutral the stage does not run. On a B&W photo (B&W treatment or a monochrome profile) the mixer sliders drop out: it converts through its B&W mix,
-and its colour mixer sliders are not shown. From V30 Calibration's primaries still apply there, before the B&W mix, as V17's
+and its colour mixer sliders are not shown. From V34 Calibration's primaries still apply there, before the B&W mix, as V17's
 matrix does. Saturation, Vibrance, Point Color and B&W keep their V17 operators, now after the curve stage (V1 to V17
 run them before the output curves). Calibration's Shadows tint keeps its V17 operator, scene linear before the tone
 map. Colour Grading also runs after the curves, through its own measured V18 stage ([grading-stage.md](grading-stage.md)).
@@ -141,4 +141,5 @@ A band-shaped model of Calibration (the mixer's form) cost the whole series 0.06
 | 2026-12-03 | patch | Renumbered from V17 to V18, on top of V17: main took 17 for Apple ProRAW (#4196) |
 | 2026-12-04 | patch | Calibration applies its matrix directly instead of a table sampled at lightness 0.55 to 0.92, which gave dark saturated colours the lightness change of 0.55 (review on #4103) |
 | 2026-12-04 | patch | The targeted Hue / Saturation / Luminance tool shares a drag out by V18's band shapes (`mixer_stage::band_weights`) under V18 (review on #4081) |
+| 2026-12-25 | minor | Calibration's primaries move to process V34: main took 30 (Dehaze) and 31 (Blacks), and 32 and 33 are reserved by #6877 and #6879; V18 to V31 keep the matrix before the tone map |
 | 2026-12-24 | minor | Calibration's primaries move to process V30: V18 shipped without them, and main took 19 to 28 (29 is reserved by #5563); V18 to V28 keep the matrix before the tone map |

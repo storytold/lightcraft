@@ -193,11 +193,11 @@ pub fn channel_mixer_matrix(m: &ChannelMixer) -> Option<[[f32; 3]; 3]> {
     Some(rows.map(|r| r.map(|v| (v.clamp(-200.0, 200.0) / 100.0) as f32)))
 }
 
-/// The matrix the scene-linear colour step applies: the channel mixer first, then (before V30) the calibration
-/// primaries, each only when its section is on; from V30 the primaries act in [`crate::mixer_stage`]. `None` when both are neutral or off, so an untouched photo renders as before.
+/// The matrix the scene-linear colour step applies: the channel mixer first, then (before V34) the calibration
+/// primaries, each only when its section is on; from V34 the primaries act in [`crate::mixer_stage`]. `None` when both are neutral or off, so an untouched photo renders as before.
 pub fn scene_colour_matrix(s: &DevelopSettings) -> Option<[[f32; 3]; 3]> {
-    // from V30 the primaries act in the mixer stage instead (`crate::mixer_stage`)
-    let calib = if s.section_enabled("calibration") && s.process.process() < Process::V30 { calibration_matrix(&s.calibration) } else { None };
+    // from V34 the primaries act in the mixer stage instead (`crate::mixer_stage`)
+    let calib = if s.section_enabled("calibration") && s.process.process() < Process::V34 { calibration_matrix(&s.calibration) } else { None };
     let mixer = if s.section_enabled("channelMixer") { channel_mixer_matrix(&s.channel_mixer) } else { None };
     match (calib, mixer) {
         (Some(c), Some(m)) => Some(std::array::from_fn(|r| std::array::from_fn(|col| (0..3).map(|k| c[r][k] * m[k][col]).sum()))),
@@ -392,7 +392,7 @@ mod tests {
     #[test]
     fn channel_mixer_swaps_channels_and_composes_before_calibration() {
         use lightcraft_develop::{ChannelMixer, MixRow};
-        // V1 to V28: Calibration's primaries are part of this matrix (from V30 they act in the mixer stage)
+        // V1 to V31: Calibration's primaries are part of this matrix (from V34 they act in the mixer stage)
         let mut s = DevelopSettings { process: Process::V28.version(), ..DevelopSettings::default() };
         assert!(channel_mixer_matrix(&s.channel_mixer).is_none());
         assert!(scene_colour_matrix(&s).is_none(), "an untouched photo keeps the step off");

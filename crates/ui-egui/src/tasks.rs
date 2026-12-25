@@ -11,11 +11,18 @@ use crate::LightcraftApp;
 /// Applies a task's result to the app (on the UI thread).
 type Finish = Box<dyn FnOnce(&mut LightcraftApp, &egui::Context) + Send>;
 
+/// Writes how far a task is into its row; told the library open now ([`lightcraft_engine::Session::library_generation`]).
+type Follow = Box<dyn Fn(&lightcraft_engine::activity::TaskGuard, u64) + Send>;
+
 struct Task {
     label: String,
     rx: Receiver<Finish>,
     /// Its row in the activity stack (none for quiet tasks); goes with the task.
-    _guard: Option<lightcraft_engine::activity::TaskGuard>,
+    guard: Option<lightcraft_engine::activity::TaskGuard>,
+    /// Brings the row up to date ([`follow`]).
+    follow: Option<Follow>,
+    /// The library it works for, when it was said ([`follow`]).
+    library: Option<u64>,
 }
 
 /// The background tasks in flight.
@@ -36,6 +43,11 @@ impl Tasks {
         self.running.is_empty()
     }
 
+    /// How many tasks called `label` are running.
+    pub(crate) fn count(&self, label: &str) -> usize {
+        self.running.iter().filter(|t| t.label == label).count()
+    }
+
     /// What is running (`ui.inspect` → `tasks`).
     pub fn labels(&self) -> Vec<String> {
         self.running.iter().map(|t| t.label.clone()).collect()
@@ -43,6 +55,11 @@ impl Tasks {
 
     pub fn is_running(&self, label: &str) -> bool {
         self.running.iter().any(|t| t.label == label)
+    }
+
+    /// Whether a task called `label` that works for the library `library` is running ([`follow`]).
+    pub(crate) fn is_running_for(&self, label: &str, library: u64) -> bool {
+        self.running.iter().any(|t| t.label == label && t.library == Some(library))
     }
 }
 
@@ -76,6 +93,16 @@ pub fn spawn_tracked<T: Send + 'static>(
     start(app, label, Some(guard), move || work(handle), done)
 }
 
+/// Every frame until the task just started is done, `each` brings its row up to date: for work that counts what it did
+/// itself, rather than through the handle [`spawn_tracked`] gives it. The task works for the library `library`
+/// ([`Tasks::is_running_for`]); `each` is told the library open now, for work to stop once its own is closed.
+pub(crate) fn follow(app: &mut LightcraftApp, library: u64, each: impl Fn(&lightcraft_engine::activity::TaskGuard, u64) + Send + 'static) {
+    if let Some(task) = app.tasks.running.last_mut() {
+        task.library = Some(library);
+        task.follow = Some(Box::new(each));
+    }
+}
+
 /// Run `work` on a worker thread and list it in `app.tasks` with its activity row (if any).
 fn start<T: Send + 'static>(
     app: &mut LightcraftApp,
@@ -97,7 +124,7 @@ fn start<T: Send + 'static>(
     std::thread::Builder::new().name(format!("lc-task-{label}")).spawn(job).map_err(|e| format!("{label}: could not start: {e}"))?;
     #[cfg(target_arch = "wasm32")]
     job();
-    app.tasks.running.push(Task { label: label.to_string(), rx, _guard: guard });
+    app.tasks.running.push(Task { label: label.to_string(), rx, guard, follow: None, library: None });
     Ok(())
 }
 
@@ -111,7 +138,14 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
                 app.tasks.running.remove(i);
                 finish(app, ctx);
             }
-            Err(TryRecvError::Empty) => i += 1,
+            Err(TryRecvError::Empty) => {
+                let task = &app.tasks.running[i];
+                if let (Some(follow), Some(guard)) = (&task.follow, &task.guard) {
+                    follow(guard, app.session.library_generation());
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                }
+                i += 1;
+            }
             Err(TryRecvError::Disconnected) => {
                 // the worker died (a panic, already logged)
                 let t = app.tasks.running.remove(i);

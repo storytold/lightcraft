@@ -91,9 +91,9 @@ fn measure<T>(
     run(&crate::bridge::take_craft_rgb32f(&mut img), &source, &settings)
 }
 
-/// The colour matrix Auto measures after: the scene colour matrix, then from V30 Calibration's primaries, which the
+/// The colour matrix Auto measures after: the scene colour matrix, then from V34 Calibration's primaries, which the
 /// render applies in the mixer stage after the tone map (`mixer_stage::primaries_matrix`). Measuring before the tone map
-/// keeps Auto's statistics in scene light, as before V30, while it still sees what the primaries do to each colour.
+/// keeps Auto's statistics in scene light, as before V34, while it still sees what the primaries do to each colour.
 fn measured_matrix(s: &DevelopSettings) -> Option<[[f32; 3]; 3]> {
     match (crate::colorops::scene_colour_matrix(s), crate::mixer_stage::primaries_matrix(s)) {
         (Some(m), Some(c)) => Some(std::array::from_fn(|r| std::array::from_fn(|col| (0..3).map(|k| c[r][k] * m[k][col]).sum()))),
@@ -230,7 +230,7 @@ mod tests {
     fn auto_applies_primaries_after_white_balance_once() {
         let info = raw();
         let src = Rgb32f::from_fn(32, 16, |x, _| if x < 16 { [0.7, 0.1, 0.02] } else { [0.02, 0.05, 0.3] });
-        // V1 to V28: the primaries are V17's matrix in the scene colour matrix
+        // V1 to V31: the primaries are V17's matrix in the scene colour matrix
         let mut s = DevelopSettings { process: lightcraft_develop::Process::V28.version(), ..DevelopSettings::default() };
         s.wb.mode = WbMode::Custom;
         s.wb.temp = 7300.0;
@@ -246,13 +246,13 @@ mod tests {
         assert_eq!(auto_bw_mix(&src, &info, &s), auto_bw_mix(&reference, &info, &plain));
     }
 
-    /// From V30 the primaries leave the scene colour matrix for the mixer stage; Auto still measures what they do, with
+    /// From V34 the primaries leave the scene colour matrix for the mixer stage; Auto still measures what they do, with
     /// the stage's own matrix, once.
     #[test]
     fn auto_measures_v30_primaries_with_the_mixer_stage_matrix() {
         let info = raw();
         let src = Rgb32f::from_fn(32, 16, |x, _| if x < 16 { [0.7, 0.1, 0.02] } else { [0.02, 0.05, 0.3] });
-        let mut s = DevelopSettings { process: lightcraft_develop::Process::V30.version(), ..DevelopSettings::default() };
+        let mut s = DevelopSettings { process: lightcraft_develop::Process::V34.version(), ..DevelopSettings::default() };
         s.wb.mode = WbMode::Custom;
         s.wb.temp = 7300.0;
         s.calibration.red_hue = 80.0;
@@ -304,7 +304,7 @@ mod tests {
     fn bw_applies_enabled_exposure_once_before_the_composed_matrix() {
         let info = raw();
         let src = Rgb32f::from_fn(32, 16, |x, _| if x < 16 { [0.15, 0.05, 0.02] } else { [0.02, 0.04, 0.14] });
-        // V1 to V28, where the scene colour matrix holds both the mixer and the primaries
+        // V1 to V31, where the scene colour matrix holds both the mixer and the primaries
         let mut s = DevelopSettings { process: lightcraft_develop::Process::V28.version(), ..DevelopSettings::default() };
         s.wb.mode = WbMode::Custom;
         s.wb.temp = 7100.0;

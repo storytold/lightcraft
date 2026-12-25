@@ -751,6 +751,10 @@ pub struct UiState {
     /// "draw:linear" / "draw:radial": picked, the next drag on the photo draws one ("draw:linear:subtract",
     /// …: as a component of the selected mask).
     pub tool: String,
+    /// The Color Range component the "colorRange" tool was armed for, when it was not simply the mask's first: read
+    /// through [`crate::panels::masking::color_range_component`].
+    #[serde(skip)]
+    pub color_range_target: Option<crate::panels::masking::ColorRangeTarget>,
     /// Guided Upright: the selected guide (photo id + index) while the tool is open. A Delete /
     /// Backspace on it removes that guide alone; a click away or leaving the tool clears it.
     #[serde(skip)]
@@ -1223,6 +1227,7 @@ impl Default for UiState {
             grading_mode: "3way".into(),
             grading_hidden: None,
             tool: String::new(),
+            color_range_target: None,
             selected_guide: None,
             brush_size: 0.04,
             brush_feather: 50.0,

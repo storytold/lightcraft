@@ -264,12 +264,12 @@ fn v18_key_leaves_out_the_tools_after_the_curve_stage() {
     }
 }
 
-/// Under V18 the colour mixer runs before the curve stage, and Calibration's primaries too (V18 to V28 as the matrix
-/// before the tone map, from V30 in the mixer stage), so each changes both the sample and its key.
+/// Under V18 the colour mixer runs before the curve stage, and Calibration's primaries too (V18 to V31 as the matrix
+/// before the tone map, from V34 in the mixer stage), so each changes both the sample and its key.
 #[test]
 fn v18_key_keeps_the_mixer_before_the_curve_stage() {
     use lightcraft_develop::Process;
-    for process in [Process::V18, Process::V30] {
+    for process in [Process::V18, Process::V34] {
         let base = DevelopSettings { process: process.version(), ..DevelopSettings::default() };
         let mut mixed = base.clone();
         mixed.mixer.orange.sat = 70.0;
