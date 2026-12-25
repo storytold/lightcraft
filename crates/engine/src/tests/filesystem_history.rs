@@ -1033,9 +1033,10 @@ fn a_case_only_rename_works_in_a_folder_that_cannot_be_listed() {
         };
         let r = s.execute("photo.rename", &json!({"ids": ids, "template": "IMG"}));
         drop(locked);
+        assert!(r.is_ok(), "linked {linked}: {r:?}");
         let names: Vec<String> = std::fs::read_dir(&folder).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
         let renamed = if linked { "IMG-1.jpg" } else { "IMG.jpg" };
-        assert!(names.iter().any(|n| n == renamed) && !names.iter().any(|n| n == "img.jpg"), "linked {linked}: {names:?} {r:?}");
+        assert!(names.iter().any(|n| n == renamed) && !names.iter().any(|n| n == "img.jpg"), "linked {linked}: {names:?}");
         assert_eq!(s.catalog.photos().next().unwrap().file_name, renamed);
     }
 }
