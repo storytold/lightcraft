@@ -57,6 +57,9 @@ impl NoDetector {
 
 /// The YuNet loaded last, and from where.
 static LOADED: Mutex<Option<(PathBuf, Arc<Detector>)>> = Mutex::new(None);
+/// The same detector as [`LOADED`], behind a lock that is only ever held to copy the pointer: [`gpu_json`] reads it
+/// every frame and must neither wait for a detector being loaded nor lose that detector's reason for the GPU meanwhile.
+static CURRENT: Mutex<Option<Arc<Detector>>> = Mutex::new(None);
 
 /// The installed YuNet, loaded once and kept (a new one is loaded when the model folder changes).
 /// (also used by the background scan, which aligns faces by the detector's landmarks and finds faces in photos that have none)
@@ -91,6 +94,7 @@ pub(crate) fn detector(s: &Session) -> std::result::Result<Arc<Detector>, NoDete
         offer_gpu(s, "detection", move |gpu| net.accelerate(gpu, true));
     }
     *loaded = Some((path, d.clone()));
+    *CURRENT.lock().unwrap_or_else(PoisonError::into_inner) = Some(d.clone());
     Ok(d)
 }
 
@@ -106,11 +110,30 @@ pub(crate) struct GpuState {
     pub why: Option<String>,
 }
 
+impl GpuState {
+    fn with_device_failure(mut self, broken: Option<&str>) -> Self {
+        if !self.checking
+            && self.device.is_some()
+            && let Some(why) = broken
+        {
+            self.device = None;
+            self.why = Some(format!("stopped after a GPU failure: {why}"));
+        }
+        self
+    }
+}
+
 /// Each model's [`GpuState`], by what it does ("detection", "recognition").
 static GPU_STATE: Mutex<Vec<(&'static str, GpuState)>> = Mutex::new(Vec::new());
 
-pub(crate) fn gpu_state(what: &str) -> Option<GpuState> {
-    GPU_STATE.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|(w, _)| *w == what).map(|(_, st)| st.clone())
+/// `what`'s [`GpuState`], on the CPU after all when the GPU as a whole is `broken` or its model gave the GPU up
+/// (`dropped`). `dropped` is read under the state's lock: [`offer_gpu`] stores there that it is checking before it
+/// attaches the GPU again, so the reason from before a check is never applied to that check's result.
+fn gpu_state(what: &str, broken: Option<&str>, dropped: impl FnOnce() -> Option<String>) -> Option<GpuState> {
+    let all = GPU_STATE.lock().unwrap_or_else(PoisonError::into_inner);
+    let (_, st) = all.iter().find(|(w, _)| *w == what)?;
+    let why = broken.map(str::to_owned).or_else(dropped);
+    Some(st.clone().with_device_failure(why.as_deref()))
 }
 
 fn set_gpu_state(what: &'static str, st: GpuState) {
@@ -185,8 +208,8 @@ fn gpu(s: &mut Session, p: &Value) -> Result<Value> {
             for (what, net) in [("detection", detector.as_ref().map(|d| d.net())), ("recognition", embedder.as_ref().map(|e| e.net()))] {
                 if let Some(net) = net {
                     net.detach();
+                    set_gpu_state(what, GpuState { why: Some("the CPU is chosen in Settings".into()), ..GpuState::default() });
                 }
-                set_gpu_state(what, GpuState { why: Some("the CPU is chosen in Settings".into()), ..GpuState::default() });
             }
         } else {
             #[cfg(not(target_arch = "wasm32"))]
@@ -205,10 +228,25 @@ fn gpu(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// What `faces.gpu` and `faces.models.list` say about the GPU.
 pub(crate) fn gpu_json(s: &Session) -> Value {
+    #[cfg(not(target_arch = "wasm32"))]
+    let broken = lightcraft_gpu::faces::broken_reason();
+    #[cfg(target_arch = "wasm32")]
+    let broken: Option<String> = None;
+    // A model can also give the GPU up on its own, with the device still fine for the other one (issue #6601).
+    // (not read through `LOADED`: a detector being loaded holds that, and Settings draws this every frame)
+    let detection = || {
+        let current = CURRENT.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        current.and_then(|d| d.net().dropped())
+    };
+    // the state outlives the model: an unloaded recogniser runs nowhere
+    #[cfg(not(target_arch = "wasm32"))]
+    let recognition = s.faces.embedder.as_ref().and_then(|(_, e)| gpu_state("recognition", broken.as_deref(), || e.net().dropped()));
+    #[cfg(target_arch = "wasm32")]
+    let recognition = gpu_state("recognition", None, || None);
     json!({
         "cpuOnly": cpu_only(s),
-        "detection": gpu_state("detection"),
-        "recognition": gpu_state("recognition"),
+        "detection": gpu_state("detection", broken.as_deref(), detection),
+        "recognition": recognition,
     })
 }
 
@@ -352,6 +390,21 @@ mod tests {
     }
     fn region(x0: f64, y0: f64, x1: f64, y1: f64) -> Region {
         Region { rect: Rect::new(x0, y0, x1, y1), kind: RegionKind::Face, name: Some("Ann".into()), description: None }
+    }
+
+    #[test]
+    fn a_face_device_failure_replaces_only_active_gpu_status() {
+        let lost = Some("device lost");
+        let active = GpuState { device: Some("GPU".into()), ..GpuState::default() };
+        assert_eq!(active.clone().with_device_failure(None).device.as_deref(), Some("GPU"));
+        let failed = active.with_device_failure(lost);
+        assert!(failed.device.is_none());
+        assert!(failed.why.as_deref().is_some_and(|why| why.contains("device lost")));
+
+        let cpu = GpuState { why: Some("CPU chosen".into()), ..GpuState::default() }.with_device_failure(lost);
+        assert_eq!(cpu.why.as_deref(), Some("CPU chosen"));
+        let checking = GpuState { checking: true, ..GpuState::default() }.with_device_failure(lost);
+        assert!(checking.checking && checking.why.is_none());
     }
 
     #[test]

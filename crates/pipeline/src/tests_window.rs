@@ -26,6 +26,31 @@ fn window(s: &DevelopSettings, win: PixelWindow) -> Rgba8 {
     render(&scene(), &SourceInfo::default(), s, &req).image
 }
 
+#[test]
+fn deep_only_window_keeps_samples_and_omits_the_preview() {
+    let src = Rgb32f::from_fn(32, 24, |x, y| [x as f32 / 32.0, y as f32 / 24.0, 0.3]);
+    let info = SourceInfo::default();
+    let s = DevelopSettings::default();
+    let window = Some(PixelWindow { x: 3, y: 5, w: 19, h: 11 });
+    for depth in [OutputDepth::U16, OutputDepth::F32Linear, OutputDepth::F32Hdr, OutputDepth::U8] {
+        let req = RenderRequest { depth, window, ..RenderRequest::fit(32, 24) };
+        let preview = render(&src, &info, &s, &req);
+        let export = render(&src, &info, &s, &RenderRequest { omit_deep_preview: true, ..req });
+        assert_eq!(export.deep, preview.deep, "{depth:?}");
+        assert_eq!((preview.image.width, preview.image.height, preview.histogram.total), (19, 11, 19 * 11), "{depth:?}");
+        if matches!(depth, OutputDepth::U16 | OutputDepth::F32Linear) {
+            assert!(export.deep.is_some(), "{depth:?}");
+            assert_eq!((export.image.width, export.image.height), (0, 0), "{depth:?}");
+            assert!(export.image.is_empty(), "{depth:?}");
+            assert_eq!(export.histogram.total, 0, "{depth:?}");
+            assert!(export.histogram.luma.is_empty(), "{depth:?}");
+        } else {
+            assert_eq!(export.image, preview.image, "{depth:?}");
+            assert_eq!(export.histogram, preview.histogram, "{depth:?}");
+        }
+    }
+}
+
 /// Largest per-channel difference and mean absolute difference between `win` (rendered for
 /// `at`, kept `HALO` px in from its edges) and the same pixels of `full`.
 fn compare(full: &Rgba8, win: &Rgba8, at: PixelWindow) -> (u8, f64) {

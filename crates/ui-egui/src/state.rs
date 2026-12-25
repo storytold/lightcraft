@@ -10,7 +10,7 @@ mod settings;
 mod view;
 
 pub(crate) use dialog::RegionTarget;
-pub use dialog::{Dialog, NameEdit, SyncCounts, default_preset_groups};
+pub use dialog::{ClearedAlbumFilters, Dialog, NameEdit, SyncCounts, default_preset_groups};
 pub use map::{MapUi, RECENT_TRACKS};
 pub use settings::{
     AppSettings, AppearanceMode, DarkTheme, EditFile, EditFormat, EditSpace, GridBadges, HOT_PIXEL_LIMIT_DEFAULT, HOT_PIXEL_LIMITS, KeywordChips,
@@ -18,9 +18,9 @@ pub use settings::{
     STANDARD_PREVIEW_EDGE, StartupView, WINDOW_FRAME_CEILING,
 };
 pub use view::{
-    BRIEF_INFO_SECS, BeforeAfter, BriefInfo, CLICK_ZOOMS, CropOverlay, FILM_HEIGHT_MAX, FILM_HEIGHT_MIN, FILM_HEIGHT_STEP, FOCUS_KEYWORDS_PASSES,
-    InfoOverlay, KeywordingView, LEFT_WIDTH, LayoutImage, LightsOut, LoupeInfo, LoupeInfoField, MAX_ZOOM, MIN_PHOTO_WIDTH, PanelWidth, RIGHT_WIDTH,
-    RightPanel, SecondView, THUMB_SIZE_MAX, THUMB_SIZE_MIN, THUMB_SIZE_STEP, ToolOverlay, ViewMode, Zoom, film_height,
+    BRIEF_INFO_SECS, BeforeAfter, BriefInfo, CLICK_ZOOMS, ClickZoom, CropOverlay, FILM_HEIGHT_MAX, FILM_HEIGHT_MIN, FILM_HEIGHT_STEP,
+    FOCUS_KEYWORDS_PASSES, InfoOverlay, KeywordingView, LEFT_WIDTH, LayoutImage, LightsOut, LoupeInfo, LoupeInfoField, MAX_ZOOM, MIN_PHOTO_WIDTH,
+    PanelWidth, RIGHT_WIDTH, RightPanel, SecondView, THUMB_SIZE_MAX, THUMB_SIZE_MIN, THUMB_SIZE_STEP, ToolOverlay, ViewMode, Zoom, film_height,
 };
 
 /// Distribution shown in the Edit panel's histogram.
@@ -53,10 +53,13 @@ pub enum Scope {
     Waveform,
 }
 
-/// Which scopes are on under the histogram, in the order they were turned on, and which of them is in front
-/// (drawn under the tab strip, and the only one measured). This is where scopes live, apart from how they
-/// draw ([`VectorscopeSettings`], [`WaveformSettings`]), so a later placement (a floating or docked scope)
-/// can be added here without a new save format. Never holds a scope twice, and `front` is always one of `on`
+impl Scope {
+    pub const ALL: [Self; 2] = [Self::Vectorscope, Self::Waveform];
+}
+
+/// Which scopes are on, in the order they were turned on, and which of them is in front of the tabs under the
+/// histogram. Where each scope is drawn, under the histogram or in a dock panel, is the dock workspace's to say
+/// ([`crate::docking`]), apart from how they draw ([`VectorscopeSettings`], [`WaveformSettings`]). Never holds a scope twice, and `front` is always one of `on`
 /// (also after a hand-edited settings file is read).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "RawScopeStack", rename_all = "camelCase")]
@@ -112,6 +115,14 @@ impl ScopeStack {
             self.on.push(scope);
         }
         self.front = Some(scope);
+    }
+
+    /// Turn `scope` on without changing which one is in front (a scope with a dock panel of its own).
+    pub fn turn_on(&mut self, scope: Scope) {
+        if !self.is_on(scope) {
+            self.on.push(scope);
+        }
+        self.front = self.front.or(Some(scope));
     }
 
     /// Turn `scope` off. When it was in front, the next one in order comes forward, else the previous one.
@@ -389,6 +400,10 @@ pub struct UiState {
     /// a later save succeeds).
     #[serde(skip)]
     pub unsaved_seen: bool,
+    /// A toast that tells of the failing save and of something else, and what of it still holds once the library is
+    /// saved: that replaces it then, in place of "Library saved".
+    #[serde(skip)]
+    pub toast_once_saved: Option<(String, String)>,
     /// Help ▸ Debug ▸ Frame Rate (`view.frameRate`): the frame-rate display
     /// (`crate::frame_rate`). A debugging aid, never saved; `LIGHTCRAFT_FPS=1` starts with it on.
     #[serde(skip)]
@@ -460,9 +475,10 @@ pub struct UiState {
     pub zoom: Zoom,
     /// Pan offset of the loupe when zoomed (image-normalized centre).
     pub pan: (f32, f32),
-    /// Zoom applied by a click on the image (and Z / Space), in percent (100 = 1:1, 200 = 2:1);
-    /// one of [`CLICK_ZOOMS`].
+    /// Keep the fixed percentage numeric so older hosts can still read the entire settings file.
     pub click_zoom: u32,
+    /// Use the session's last manual zoom instead of the fixed percentage.
+    pub click_zoom_last_used: bool,
     /// Animate the loupe rect toward its target (set by a click-zoom).
     #[serde(skip)]
     pub zoom_anim: bool,
@@ -537,6 +553,8 @@ pub struct UiState {
     pub mask_overlay_hidden: Vec<(lightcraft_engine::catalog::PhotoId, u32)>,
     pub mask_overlay_mode: String,
     pub mask_overlay_color: [u8; 3],
+    /// The user's own overlay colour, offered beside the preset swatches; kept while a preset is in use.
+    pub mask_overlay_custom_color: Option<[u8; 3]>,
     pub mask_overlay_opacity: f32,
     pub mask_pins: bool,
     /// When the Remove tool's spot pins and the mask pins show (Shift+H cycles). Mask pins also
@@ -687,7 +705,8 @@ pub struct UiState {
     /// each click or description, so the pass runs once the clicking stops (monotonic app time).
     #[serde(skip)]
     pub detail_due: Option<(f64, u32)>,
-    /// A mask component being renamed inline: (mask id, component index, name).
+    /// A mask component being renamed inline: (mask id, component index, name). Not saved; `ui.set` keeps it.
+    #[serde(skip)]
     pub renaming_component: Option<(u32, usize, String)>,
     /// Close the window on the next frame (File → Quit).
     #[serde(skip)]
@@ -722,17 +741,21 @@ pub struct UiState {
     pub mixer_adjust: String,
     /// The HSL group shown: "hue" | "sat" | "lum" | "all". Remembered.
     pub mixer_group: String,
-    /// Selected colour grading tab: "3way" | "shadows" | "midtones" | "highlights".
+    /// Selected colour grading tab: "3way" | "shadows" | "midtones" | "highlights" | "global".
     pub grading_mode: String,
-    /// Colour grading wheels (shadows, midtones, highlights) hidden for viewing by their eye, and
+    /// Colour grading wheels (shadows, midtones, highlights, global) hidden for viewing by their eye, and
     /// the photo that applies to: not an edit, and forgotten on moving to another photo or quitting.
     #[serde(skip)]
-    pub grading_hidden: Option<(lightcraft_catalog::PhotoId, [bool; 3])>,
+    pub grading_hidden: Option<(lightcraft_catalog::PhotoId, [bool; 4])>,
     /// Active on-canvas tool: "", "brush", "linear", "radial", "wbPicker", "mixerPicker", "negBase", "negGray", "straighten", "remove",
     /// "lensBlurFocus" / "lensBlurBlur" (Lens Blur Brush Refinement, in the Edit panel).
     /// "draw:linear" / "draw:radial": picked, the next drag on the photo draws one ("draw:linear:subtract",
     /// …: as a component of the selected mask).
     pub tool: String,
+    /// The Color Range component the "colorRange" tool was armed for, when it was not simply the mask's first: read
+    /// through [`crate::panels::masking::color_range_component`].
+    #[serde(skip)]
+    pub color_range_target: Option<crate::panels::masking::ColorRangeTarget>,
     /// Guided Upright: the selected guide (photo id + index) while the tool is open. A Delete /
     /// Backspace on it removes that guide alone; a click away or leaving the tool clears it.
     #[serde(skip)]
@@ -756,6 +779,8 @@ pub struct UiState {
     pub remove_opacity: f32,
     /// Selected Point Color sample.
     pub point_color: usize,
+    /// Selected Point Color sample of the Masking panel's selected mask.
+    pub mask_point_color: usize,
     /// Point Color "Visualize range": the selected sample's range in colour, the rest grey.
     pub point_color_visualize: bool,
     /// Light panel "Visualize HDR": grey below SDR white, colour bands above (HDR edits).
@@ -819,7 +844,8 @@ pub struct UiState {
     #[serde(skip)]
     pub mask_create_open: Option<lightcraft_catalog::PhotoId>,
     /// The groups of a mask's sliders that are open in the Masking panel (`maskLight`, `maskColor`,
-    /// `maskEffectsGroup`, `maskDetail`); the others are folded. Only Light is open at first.
+    /// `maskEffectsGroup`, `maskDetail`) and its Point Color (`maskPointColor`); the others are folded. Only Light is
+    /// open at first.
     #[serde(deserialize_with = "lenient_ids")]
     pub mask_open_groups: Vec<String>,
     /// The Keyword List's open levels (lower-case paths).
@@ -931,6 +957,17 @@ pub struct UiState {
 pub const TOGGLE_HISTORY: usize = 16;
 
 impl UiState {
+    /// Older clients select a fixed ratio by sending `ui.set` only the numeric percentage.
+    pub(crate) fn settle_click_zoom(&mut self, asked_for: &serde_json::Value) {
+        if asked_for.get("clickZoom").is_some() && asked_for.get("clickZoomLastUsed").is_none() {
+            self.click_zoom_last_used = false;
+        }
+    }
+
+    pub(crate) fn click_zoom_mode(&self) -> ClickZoom {
+        if self.click_zoom_last_used { ClickZoom::LastUsed } else { ClickZoom::Fixed(self.click_zoom) }
+    }
+
     pub(crate) fn lens_lookup_queue(&mut self, library: u64) -> &mut Vec<lightcraft_catalog::PhotoId> {
         if self.lens_lookup_library != Some(library) {
             self.lens_lookup_ids.clear();
@@ -1083,6 +1120,7 @@ impl Default for UiState {
             language: crate::i18n::default_language(),
             follow_system_language: true,
             unsaved_seen: false,
+            toast_once_saved: None,
             frame_rate: std::env::var("LIGHTCRAFT_FPS").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes")),
             crop_pan: egui::Vec2::ZERO,
             crop_pan_norm: [0.0; 2],
@@ -1108,6 +1146,7 @@ impl Default for UiState {
             zoom: Zoom::Fit,
             pan: (0.5, 0.5),
             click_zoom: 100,
+            click_zoom_last_used: false,
             zoom_anim: false,
             before_after: BeforeAfter::Off,
             thumb_size: 220.0,
@@ -1140,6 +1179,7 @@ impl Default for UiState {
             mask_overlay_hidden: Vec::new(),
             mask_overlay_mode: "color".into(),
             mask_overlay_color: [230, 30, 40],
+            mask_overlay_custom_color: None,
             mask_overlay_opacity: 50.0,
             mask_pins: true,
             tool_overlay: ToolOverlay::Auto,
@@ -1203,6 +1243,7 @@ impl Default for UiState {
             grading_mode: "3way".into(),
             grading_hidden: None,
             tool: String::new(),
+            color_range_target: None,
             selected_guide: None,
             brush_size: 0.04,
             brush_feather: 50.0,
@@ -1216,6 +1257,7 @@ impl Default for UiState {
             remove_feather: 50.0,
             remove_opacity: 100.0,
             point_color: 0,
+            mask_point_color: 0,
             point_color_visualize: false,
             hdr_visualize: false,
             eye: 0,
@@ -1288,12 +1330,57 @@ pub struct HiddenPanels {
     pub right: RightPanel,
     pub presets: bool,
     pub filmstrip: bool,
+    /// The scopes that were showing in dock panels.
+    pub vectorscope: bool,
+    pub waveform: bool,
 }
 
 impl UiState {
+    /// The custom overlay colour: the one in use when it is not a preset (settings saved before the custom
+    /// colour was kept), else the stored one. A stored colour that is one of the presets (a hand-edited
+    /// `ui.json`, `ui.set`) is ignored, so the presets and the custom entry stay distinct.
+    pub(crate) fn overlay_custom_color(&self) -> Option<[u8; 3]> {
+        if crate::panels::masking::OVERLAY_COLORS.contains(&self.mask_overlay_color) {
+            self.mask_overlay_custom_color.filter(|c| !crate::panels::masking::OVERLAY_COLORS.contains(c))
+        } else {
+            Some(self.mask_overlay_color)
+        }
+    }
+
+    /// Use `rgb` for the mask overlay, keeping the custom colour when `rgb` is a preset.
+    pub(crate) fn set_overlay_color(&mut self, rgb: [u8; 3]) {
+        self.mask_overlay_custom_color = self.overlay_custom_color();
+        if !crate::panels::masking::OVERLAY_COLORS.contains(&rgb) {
+            self.mask_overlay_custom_color = Some(rgb);
+        }
+        self.mask_overlay_color = rgb;
+    }
+
+    /// Settle the custom overlay colour of `self`, the state a `ui.set` merged over `before`, as
+    /// [`Self::set_overlay_color`] would have: the custom colour in use before is kept unless the request
+    /// gave one (`asked_custom`), and a colour in use that is not a preset is the custom colour.
+    pub(crate) fn settle_overlay_custom_color(&mut self, before: &UiState, asked_custom: bool) {
+        if !asked_custom {
+            self.mask_overlay_custom_color = before.overlay_custom_color();
+        }
+        if !crate::panels::masking::OVERLAY_COLORS.contains(&self.mask_overlay_color) {
+            self.mask_overlay_custom_color = Some(self.mask_overlay_color);
+        }
+    }
+
     /// The side panels, the Presets column and the filmstrip are all hidden.
+    /// Detached scopes also count as panels.
     pub fn no_panel_shown(&self) -> bool {
-        !self.left_panel && self.right == RightPanel::None && !self.presets && !self.filmstrip
+        !self.left_panel
+            && self.right == RightPanel::None
+            && !self.presets
+            && !self.filmstrip
+            && !Scope::ALL.iter().any(|&scope| self.docked_scope_shown(scope))
+    }
+
+    /// Whether `scope` has a dock panel in the layout.
+    pub fn docked_scope_shown(&self, scope: Scope) -> bool {
+        self.docking.as_ref().is_some_and(|workspace| workspace.layout().contains(&crate::docking::Panel::of_scope(scope)))
     }
 
     /// Hide All Panels is in effect: its snapshot is kept and nothing has been shown since. (Showing
@@ -1324,15 +1411,15 @@ impl UiState {
         self.dragging_photos.is_some() || self.dragging_album.is_some() || self.dragging_section.is_some() || self.dragging_keyword.is_some()
     }
 
-    /// Which colour grading wheels (shadows, midtones, highlights) are hidden for viewing `photo`.
-    pub fn grading_hidden_for(&self, photo: lightcraft_catalog::PhotoId) -> [bool; 3] {
+    /// Which colour grading wheels (shadows, midtones, highlights, global) are hidden for viewing `photo`.
+    pub fn grading_hidden_for(&self, photo: lightcraft_catalog::PhotoId) -> [bool; 4] {
         match self.grading_hidden {
             Some((p, h)) if p == photo => h,
-            _ => [false; 3],
+            _ => [false; 4],
         }
     }
 
-    /// Show or hide colour grading wheel `i` (0 shadows, 1 midtones, 2 highlights) on `photo`.
+    /// Show or hide colour grading wheel `i` (0 shadows, 1 midtones, 2 highlights, 3 global) on `photo`.
     pub fn set_grading_hidden(&mut self, photo: lightcraft_catalog::PhotoId, i: usize, hidden: bool) {
         let mut h = self.grading_hidden_for(photo);
         if let Some(slot) = h.get_mut(i) {
@@ -1610,6 +1697,14 @@ mod tests {
             assert!(!ui.show_clipping, "a saved showClipping must not turn the warnings on");
             assert_eq!(ui.histogram, histogram, "the other saved view settings still load");
         }
+    }
+
+    /// A rename left open when the app closes doesn't come back on the next launch.
+    #[test]
+    fn an_open_mask_component_rename_is_not_saved() {
+        let ui = UiState { renaming_component: Some((1, 0, "Sky".into())), ..Default::default() };
+        let saved = serde_json::to_value(&ui).unwrap();
+        assert_eq!(serde_json::from_value::<UiState>(saved).unwrap().renaming_component, None);
     }
 
     /// The control channel goes through the same serde as the settings file: `ui.inspect` shows

@@ -16,7 +16,7 @@
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use craft_zip::{SeekableArchive, SeekableLimits};
 
@@ -167,7 +167,9 @@ fn extract_inner(zip: &Path, root: &Path, cancel: &AtomicBool, mut on_chunk: imp
     check_space(root, entry_size, crate::disk_space::read(root).map(|space| space.available))?;
     sweep(root);
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    let dir = root.join(format!("{PREFIX}{}-{stamp}", std::process::id()));
+    // numbered as well: two backups unpacked within one tick of the clock (100 ns on Windows) get a folder each
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let dir = root.join(format!("{PREFIX}{}-{stamp}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
     // owner-only from the start on Unix (a catalog holds the person's paths and metadata)
     #[cfg(unix)]
     let builder = {

@@ -52,6 +52,28 @@ fn tree_counts_a_repeated_keyword_once_per_photo() {
     assert_eq!(tree_paths(&t), [("sea".to_string(), 2), ("sea|Baltic".to_string(), 2)]);
 }
 
+/// A keyword whose name starts with an accented letter is listed beside its plain letter, at
+/// every level and in the keyword list written as text, not after every `z`.
+#[test]
+fn accented_keyword_names_sort_with_their_plain_letter() {
+    let names = ["Zima", "Dálnice", "Tábor", "Šumava", "Brno", "Čechy", "Rokycany"];
+    let nested: Vec<String> = names.iter().map(|n| format!("Místa|{n}")).collect();
+    let all: Vec<&str> = names.iter().copied().chain(nested.iter().map(String::as_str)).collect();
+    let (c, _) = lib(&[&all]);
+    let tree = c.keyword_tree();
+    let top: Vec<&str> = tree.iter().map(|n| n.name.as_str()).collect();
+    let inside: Vec<&str> = tree.iter().filter(|n| n.name == "Místa").flat_map(|n| &n.children).map(|n| n.name.as_str()).collect();
+    let text = c.keyword_list_text().text;
+    let written: Vec<&str> = text.lines().filter(|l| !l.starts_with('\t')).collect();
+    for shown in [&top, &inside, &written] {
+        let at = |name: &str| shown.iter().position(|n| *n == name).unwrap_or_else(|| panic!("{name} is listed: {shown:?}"));
+        for (after, accented, before) in [("Brno", "Čechy", "Dálnice"), ("Rokycany", "Šumava", "Tábor")] {
+            assert!(at(after) < at(accented) && at(accented) < at(before), "{accented} between {after} and {before}: {shown:?}");
+        }
+        assert!(at("Tábor") < at("Zima"), "Zima after Tábor: {shown:?}");
+    }
+}
+
 #[test]
 fn rename_delete_merge_are_single_undoable_batches() {
     let (mut c, ids) = lib(&[&["travel|italy|rome", "beach"], &["Travel|Italy"], &["italia", "travel|italy"], &["sea"]]);
@@ -765,8 +787,9 @@ fn an_exported_keyword_list_names_only_what_it_loses() {
     let out = c.keyword_list_text();
     let read = parse_keyword_list(&out.text).unwrap_or_else(|e| panic!("{e}\n{}", out.text));
     assert_eq!(out.unwritable, ["\u{feff}Albums"]);
-    assert_eq!(out.written, ["Weddings", "{draft"]);
-    assert_eq!(read.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(), ["Weddings", "{draft"]);
+    // (the list's order puts punctuation before letters)
+    assert_eq!(out.written, ["{draft", "Weddings"]);
+    assert_eq!(read.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(), ["{draft", "Weddings"]);
     let weddings = read.iter().find(|(p, _)| p == "Weddings").map(|(_, i)| i.synonyms.clone());
     assert_eq!(weddings, Some(vec!["Marriage".to_string(), "{vows}".to_string()]));
 }

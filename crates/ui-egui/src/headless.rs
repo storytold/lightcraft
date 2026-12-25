@@ -101,6 +101,8 @@ pub struct HeadlessView {
     /// The last frame's AccessKit tree, once a test has turned AccessKit on (`ctx.enable_accesskit()`).
     #[cfg(test)]
     pub(crate) accesskit: Option<egui::accesskit::TreeUpdate>,
+    /// When the last frame asked to be run again (`Duration::MAX`: only on input or an explicit repaint).
+    pub repaint_after: Duration,
 }
 
 impl Default for HeadlessView {
@@ -128,6 +130,7 @@ impl HeadlessView {
             clipboard: String::new(),
             clipboard_image: None,
             owed: vec![],
+            repaint_after: Duration::MAX,
             #[cfg(test)]
             accesskit: None,
             #[cfg(test)]
@@ -198,7 +201,9 @@ impl HeadlessView {
                 _ => {}
             }
         }
-        let mut commands = out.viewport_output.remove(&ViewportId::ROOT).map(|v| v.commands).unwrap_or_default();
+        let viewport = out.viewport_output.remove(&ViewportId::ROOT);
+        self.repaint_after = viewport.as_ref().map_or(Duration::MAX, |v| v.repaint_delay);
+        let mut commands = viewport.map(|v| v.commands).unwrap_or_default();
         // 0.37: `ViewportCommand::Screenshot` carries a one-shot callback. A headless host answers
         // it here, after the pass it was issued in, exactly once.
         let mut shots = Vec::new();
@@ -479,7 +484,7 @@ impl Headless {
                         self.size = native_size;
                     }
                 }
-                ViewportCommand::Close => self.quit = true,
+                ViewportCommand::Close if crate::panels::notices::may_close(&mut self.app) => self.quit = true,
                 ViewportCommand::Maximized(on) => {
                     self.window_maximized = on;
                     self.window_commands.push(c);
@@ -493,6 +498,24 @@ impl Headless {
                 _ => {}
             }
         }
+    }
+
+    /// Whether the background checks of the library's files (Missing Photos) are done: the list
+    /// of the files, the sweep and what was asked meanwhile, the check under way included. A check
+    /// of every file that could not be started is not done. When the last frame drew the sidebar,
+    /// its count must also be of the open library and have taken in what was found. Not part of
+    /// [`Headless::busy`] (and so not waited for by [`Headless::settle`]): on a large library on a
+    /// share the checks take minutes. A test, or a host that needs the Missing Photos row where it will be, waits
+    /// for them ([`Headless::settle_with_file_checks`]).
+    pub fn file_checks_done(&self) -> bool {
+        let (session, caches) = (&self.app.session, &self.app.caches);
+        let files = &session.media.availability;
+        let sidebar = self.app.widgets.iter().any(|(w, _)| w == "sidebarTitle");
+        // (the list first: its thread starts the sweep before it says it is done)
+        !caches.listing_files()
+            && !caches.check_failed()
+            && files.idle()
+            && (!sidebar || (!caches.files_unchecked && caches.missing.follows(&session.catalog, session.library_generation(), files)))
     }
 
     /// Is anything still in progress (renders, file-system checks the sidebar waits for, the albums' counts,
@@ -509,6 +532,8 @@ impl Headless {
             || self.app.scan.is_some()
             || self.app.sync.is_some()
             || self.app.sync_run.is_some()
+            || self.app.trash_run.is_some()
+            || crate::panels::trash_files::checking(&self.app)
             || self.app.import.is_some()
             || self.exporting()
             || self.app.session.denoise_busy()
@@ -552,6 +577,18 @@ impl Headless {
                 return false;
             }
         }
+    }
+
+    /// [`Self::settle`], then run frames until the background checks of the library's files are done
+    /// ([`Self::file_checks_done`]) and settle again, all within `timeout`: for a host that goes on to read
+    /// rows or take a picture (a script's `ui.settle`), where the Missing Photos row that the checks add moves
+    /// every row below it. Returns whether all of it ended in time; on a library whose files take longer to
+    /// check, the rows may still move after it.
+    pub fn settle_with_file_checks(&mut self, timeout: Duration) -> bool {
+        let t0 = Instant::now();
+        self.settle(timeout)
+            && self.step_until(timeout.saturating_sub(t0.elapsed()), Self::file_checks_done)
+            && self.settle(timeout.saturating_sub(t0.elapsed()))
     }
 
     /// Run frames until `done` holds or `timeout` passes (a render that finishes on a busy machine
