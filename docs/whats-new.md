@@ -122,6 +122,10 @@
   already there, now adds it as a copy ending in " (2)", " (3)"… like any other. Before, the import was refused
   with "too many templates named …". The copy's name is shortened to at most 64 characters, number included.
 
+### Pick samples into its own Color Range
+- In a mask with more than one Color Range, the **Pick** button of a later one put the picked colours into the first.
+  They now go to the one whose button you pressed, and only that button shows as on.
+
 ### Export as DNG no longer drops the infrared look
 - Exporting the raw data of a photo with **Infrared camera look** on as a DNG wrote the camera's ordinary colours and
   reported success. The export now says that a DNG can't hold the look, as **Convert to DNG** does. Exporting the
