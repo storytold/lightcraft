@@ -20,7 +20,8 @@ headless snapshots or `lightcraft-cli mcp` without `--connect`. A request that h
 (a long command blocks frames) still gets the full 60 s. After that the reply is `"error": "timeout"`, and the command goes on
 in the app. For an `app.export`, don't send it again, but repeat `ui.inspect` until it is answered: while the export
 runs the app draws no frame, so the request is given up as above. The answer's `export.last` then has the files written, or
-the `error`.
+the `error`. It is the app's latest export, whoever asked for it: when others can run meanwhile (a background export, the
+Export dialog), check that its paths are the ones you asked for.
 
 Connections close after five minutes without incoming bytes while the server is waiting for
 input, including in the middle of an unfinished request line. This allows pauses between
