@@ -10,6 +10,9 @@ pub struct RenderJob {
     /// Assigned by a frontend to distinguish late completions, even for an identical render key.
     pub request_id: u64,
     pub cache_generation: u64,
+    /// The camera profiles this job's cache keys stand for (`camera_profiles::steady`): a raw decoded with others is
+    /// shown, but not kept under those keys. `None`: they stand for none, so nothing is kept.
+    pub profiles: Option<u64>,
     /// Content identity for validating a decoded source returned after a reload.
     pub source_key: Option<Hash128>,
     pub photo: PhotoId,
@@ -704,8 +707,13 @@ impl RenderJob {
                 // A Smart Preview used after a failed original read can use different
                 // color facts. The job's keys were reserved for the original.
                 let proxy_fallback = source.from_proxy && matches!(self.source, SourceRef::File { .. });
-                let can_keep = !missing_denoise && !proxy_fallback;
-                let saved = if let Some((cache, key)) = &self.cache
+                // The camera profiles can change between making the job and reading the file.
+                let same_profiles = self.profiles.is_some_and(|profiles| source.fits_profiles(profiles));
+                let can_keep = !missing_denoise && !proxy_fallback && same_profiles;
+                let saved = if require_thumbnail && !same_profiles {
+                    // (a preview build keeps the picture itself, and must not count this one as built)
+                    Err("the camera profiles changed while the preview was built: build it again".into())
+                } else if let Some((cache, key)) = &self.cache
                     && can_keep
                 {
                     keep_thumbnail(cache, *key, Arc::new(rendered.image.clone()))

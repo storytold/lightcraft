@@ -31,6 +31,30 @@ fn releasing_cold_sources_keeps_the_pinned_and_in_use_photos() {
     assert_eq!(media.budget(), budget);
 }
 
+/// Decoded raws hold the colours of the camera profile they were developed with: once the profiles are others, none is
+/// reused (issue #6670), and one whose decode began before is not kept. Other files have no camera profile.
+#[test]
+fn new_camera_profiles_leave_no_raw_decoded_with_the_old_ones() {
+    let mut media = MediaCache::default();
+    let (raw, jpeg, late) = (PhotoId(1), PhotoId(2), PhotoId(3));
+    let levels = [SourceLevel::Thumb, SourceLevel::Preview, SourceLevel::Full];
+    media.set_full_capacity(3);
+    let now = crate::camera_profiles::profiles_key();
+    let decoded = |raw: bool, profiles: u64| {
+        let info = SourceInfo { raw, ..Default::default() };
+        DecodedSource { profiles, ..DecodedSource::new(Arc::new(Rgb32f::new(8, 8)), Some(info)) }
+    };
+    for level in levels {
+        media.insert_source(raw, level, decoded(true, now));
+        media.insert_source(jpeg, level, decoded(false, now));
+        media.insert_source(late, level, decoded(true, !now));
+    }
+    let held = |media: &MediaCache, id| levels.map(|level| media.has_source(id, level));
+    assert_eq!([raw, jpeg, late].map(|id| held(&media, id)), [[true; 3], [true; 3], [false; 3]], "the decode of `late` began with others");
+    media.follow_profiles(!now);
+    assert_eq!([raw, jpeg].map(|id| held(&media, id)), [[false; 3], [true; 3]], "other profiles");
+}
+
 /// A loupe job with a display fit returns its image shrunk to the drawn size, aspect kept;
 /// a draft, and a render no larger than the drawn size, are left as rendered.
 #[test]
@@ -547,7 +571,7 @@ fn a_build_from_a_smart_preview_fallback_keeps_nothing() {
     let job = fallback_job(&dir);
     let (thumb_cache, thumb_key) = job.cache.clone().unwrap();
     let (view_cache, view_key) = job.view_cache.clone().unwrap();
-    assert!(!crate::cmd::previews::run_photo(vec![job]));
+    assert!(!crate::cmd::previews::run_photo(vec![job], false));
     assert!(thumb_cache.get(thumb_key).is_none());
     assert!(view_cache.get(view_key).is_none());
 }
