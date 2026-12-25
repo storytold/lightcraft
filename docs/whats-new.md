@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Lightroom catalog crops follow a photo you turned
+- A Lightroom catalog import now turns an edited photo's crop with the Rotate Left or Rotate Right you gave
+  the photo in LightCraft, as it already did for its masks and for photos Lightroom marks untouched. This
+  covers a photo updated from the catalog and a new virtual copy of a photo you turned. Before, the crop was
+  placed as if the photo were not turned, so it cut a different part of the picture.
+
 ### Smoother slider drags in large libraries
 - Adjusting exposure now keeps the grid layout, date headers and stack badges in place. LightCraft also
   reuses the photo list and sidebar counts when the edit cannot change them.
