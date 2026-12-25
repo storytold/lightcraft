@@ -850,9 +850,28 @@ class CachePruneWorkflowPolicy(unittest.TestCase):
             "github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_repository.full_name == github.repository",
             "cache-prune must stay restricted to same-repository pushes to main",
         )
-        perms = [(k, v) for _, k, v, _ in entries if k in ("permissions", "contents", "actions")]
-        self.assertIn(("contents", "read"), perms)
-        self.assertIn(("actions", "write"), perms)
+        lines = source.splitlines()
+        blocks = []
+        for number, line in enumerate(lines):
+            match = re.match(r"^( *)permissions:(.*)$", line)
+            if match is None:
+                continue
+            indent, inline = len(match.group(1)), match.group(2).split("#", 1)[0].strip()
+            body = []
+            for follow in lines[number + 1:]:
+                stripped = follow.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                if len(follow) - len(follow.lstrip(" ")) <= indent:
+                    break
+                body.append(stripped.split("#", 1)[0].strip())
+            blocks.append((indent, inline, body))
+        self.assertEqual(
+            blocks,
+            [(0, "", ["contents: read"]), (4, "", ["actions: write", "contents: read"])],
+            "cache-prune must keep exactly a workflow-level contents: read block and a job-level "
+            "actions: write plus contents: read block, with no other grant or one-line form",
+        )
         uses = re.findall(r"(?m)^\s*uses:\s*(\S+)", source)
         self.assertEqual(
             uses,
