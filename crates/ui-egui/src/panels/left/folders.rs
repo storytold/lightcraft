@@ -455,9 +455,14 @@ fn can_move_folder(app: &LightcraftApp) -> Result<(), String> {
 /// Move Folder To… of a folder row (widget `folderMoveTo`): asks for the destination through the
 /// shared folder dialog, off the UI thread where the host has one (issue #3140: a dialog on the UI
 /// thread froze the window); `folder.move` then runs when it closes ([`crate::pick::poll`]).
-/// Disabled while a library dialog is up ([`can_move_folder`]).
+/// Disabled while a library dialog is up ([`can_move_folder`]), with the reason as its tooltip.
 fn move_folder_item(app: &mut LightcraftApp, ui: &mut egui::Ui, path: &str) {
-    if !entry("folder", crate::i18n::tr("Move Folder To…")).enabled(can_move_folder(app).is_ok()).widget("folderMoveTo").show(ui) {
+    let shown = entry("folder", crate::i18n::tr("Move Folder To…"))
+        .disabled_tip(crate::i18n::tr("Wait for Open Library… or New Library… to finish before moving a folder"))
+        .enabled(can_move_folder(app).is_ok())
+        .widget("folderMoveTo")
+        .show(ui);
+    if !shown {
         return;
     }
     if let Err(e) = can_move_folder(app) {
