@@ -1491,12 +1491,20 @@ fn write_smart_preview(
     if !updates.is_empty()
         && let Some(recovery) = &folder.whites.0.recovery
     {
-        recovery.remember(&updates).map_err(|e| format!("cannot save Smart Preview white balance: {e}"))?;
+        // The record only makes the reading survive a crash: a failure to keep it must not stop the proxy, and the
+        // reading is still queued for this session.
+        if let Err(e) = recovery.remember(&updates) {
+            log::warn!("smart previews: the white balance reading is not safe from a crash: {e}");
+        }
     }
     write_smart(dir, path, bytes, lens_key)?;
     folder.whites.0.updates.lock().unwrap_or_else(PoisonError::into_inner).extend(updates);
     Ok(())
 }
+
+/// What a build says of an original whose content no longer matches the one the catalog knows.
+#[cfg(not(target_arch = "wasm32"))]
+const ORIGINAL_DIFFERS: &str = "the original changed on disk; use Reload from Disk, then build again";
 
 /// Decode a job's source. With `hash` (a reading is to be learned from it), the original must still hold that content.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1505,7 +1513,7 @@ fn load_original(source: crate::media::SourceRef, hash: Option<&str>) -> std::re
     let crate::media::SourceRef::File { path, .. } = &source else {
         return Err("cannot verify the original; use Reload from Disk".into());
     };
-    crate::import::with_verified_source(path, hash, || source.load_source())
+    crate::import::with_verified_source_or(path, hash, Some(ORIGINAL_DIFFERS), || source.load_source())
 }
 
 /// The as-shot white balance a decode of a raw original states on the Kelvin scale.
@@ -1868,6 +1876,7 @@ fn build_smart_once(
     let mut unavailable = false;
     let mut loaded = false;
     let mut mismatch = false;
+    let mut differs = false;
     let prepared = (!newer_target && (!valid || stale)).then(|| {
         let original = source
             .clone()
@@ -1875,6 +1884,7 @@ fn build_smart_once(
             .ok_or_else(|| "original unavailable; reconnect it and use Build Smart Previews".to_string())
             .and_then(|s| load_original(s, hash));
         unavailable = original.is_err();
+        differs = original.as_ref().is_err_and(|e| e == ORIGINAL_DIFFERS);
         original.and_then(|src| {
             loaded = !src.from_proxy && !src.reduced && crate::lens_profiles::generation() == generation;
             mismatch = path.expected_raw().is_some_and(|expected| src.info.as_ref().is_none_or(|info| info.raw != expected));
@@ -1919,6 +1929,8 @@ fn build_smart_once(
                     }
                 }
             }
+            // A build the user asked for says what to do; the refresh at library open stays quiet and keeps the proxy.
+            Err(e) if differs && !refresh_only => return Err(e),
             Err(e) if stale && (!loaded || (refresh_only && !mismatch)) => {
                 log::info!("smart preview {} keeps its older look: {e}", existing.display());
                 n.built += 1;
@@ -2968,6 +2980,7 @@ mod smart_provenance_tests {
         let result = session.execute("library.smartPreviews", &serde_json::json!({"ids": [1, 2]})).unwrap();
         assert_eq!(result["built"], 1, "{result}");
         assert_eq!(result["failed"][0][0], 1, "{result}");
+        assert!(result["failed"][0][1].as_str().unwrap().contains("Reload from Disk"), "{result}");
         assert!(!replaced_proxy.exists());
         assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1, "only the hashless original is decoded");
         for id in [PhotoId(1), PhotoId(2)] {

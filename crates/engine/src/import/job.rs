@@ -763,8 +763,23 @@ fn check_file(path: String, hash: String) -> RestoreCheck {
 /// Keep the same read guard as Restore on Windows and check the stamp after the decoder returns.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn with_verified_source<T>(path: &str, hash: &str, read: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    with_verified_source_or(path, hash, None, read)
+}
+
+/// [`with_verified_source`], failing with `differs` (when given) for a readable file whose content is not `hash`: that
+/// does not pass by trying again, unlike a file that is unavailable or changing.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn with_verified_source_or<T>(
+    path: &str,
+    hash: &str,
+    differs: Option<&str>,
+    read: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
     let check = check_file(path.to_owned(), hash.to_owned());
     let changed = || "original changed or became unavailable after probing; try again".to_string();
+    if let (Some(differs), Some(false), Some(_)) = (differs, check.content_matches, check.stamp) {
+        return Err(differs.to_owned());
+    }
     let stamp = check.stamp.filter(|_| check.content_matches == Some(true)).ok_or_else(changed)?;
     let value = read()?;
     if restore_stamp(path) != Some(stamp) {

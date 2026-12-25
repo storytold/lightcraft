@@ -69,8 +69,14 @@ fn completed_smart_preview_readings_survive_close_and_library_replacement_withou
         let error = finish_session(&mut s).unwrap_err().to_string();
         assert!(error.contains("Try again"), "{error}");
         assert_eq!(epoch.load(std::sync::atomic::Ordering::SeqCst), before, "a refused finish retires nothing");
-        assert_eq!(s.pending_log.len(), pending);
-        assert_eq!(s.catalog.photo(id).unwrap().as_shot_wb, Some((6500.0, 0.0)));
+        if matches!(finish, "close" | "headless") {
+            // these save before they wait for the folder: a stalled write costs no save
+            assert!(s.pending_log.is_empty(), "{finish}: saved despite the busy folder");
+            assert_eq!(s.catalog.photo(id).unwrap().as_shot_wb, Some((5100.0, 3.0)));
+        } else {
+            assert_eq!(s.pending_log.len(), pending);
+            assert_eq!(s.catalog.photo(id).unwrap().as_shot_wb, Some((6500.0, 0.0)));
+        }
         assert!(!other.exists());
 
         drop(busy);

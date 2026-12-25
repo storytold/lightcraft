@@ -1742,14 +1742,17 @@ impl Session {
     }
 
     /// Finish a headless session without saving its view or changing desktop preferences.
-    /// Only completed Smart Preview writes contribute readings to the final catalog log.
+    /// Only completed Smart Preview writes contribute readings to the final catalog log. Like
+    /// [`Self::close_library`], it saves before it waits for a Smart Preview write that holds the folder.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn finish_headless_previews(&mut self) -> Result<()> {
         let whites = self.smart_whites.clone();
-        let gate = whites.try_publication()?;
+        let gate = whites.try_publication();
+        // Save first: a stalled Smart Preview write must not cost the final save. A reading from a write still in
+        // flight is already in the recovery file and is applied at the next open.
         self.persist_changes()?;
         self.flush_log()?;
-        crate::cmd::previews::retire_smart_folder(self, &gate);
+        crate::cmd::previews::retire_smart_folder(self, &gate?);
         Ok(())
     }
 
@@ -1760,15 +1763,18 @@ impl Session {
     /// The snapshot is always written when appending the queued ops fails: it is a fresh file
     /// holding everything in memory, so it saves those ops too (the log handle may be the only
     /// thing that's broken). Fails if nothing could be saved (the ops then stay queued), or if
-    /// prefs.json still can't be written.
+    /// prefs.json still can't be written. The save comes first: a Smart Preview write that holds the
+    /// Smart Previews folder for more than a moment then fails the close only after everything is saved.
     pub fn close_library(&mut self) -> Result<()> {
         #[cfg(not(target_arch = "wasm32"))]
         let whites = self.smart_whites.clone();
         #[cfg(not(target_arch = "wasm32"))]
-        let gate = whites.try_publication()?;
+        let gate = whites.try_publication();
+        // Save first: a Smart Preview write stalled on a slow drive must not cost the final save. A reading from a
+        // write still in flight is already in the recovery file and is applied at the next open.
         self.closing_snapshot()?;
         #[cfg(not(target_arch = "wasm32"))]
-        crate::cmd::previews::retire_smart_folder(self, &gate);
+        crate::cmd::previews::retire_smart_folder(self, &gate?);
         if self.library.is_some() {
             self.trash_library = Arc::default();
             self.finish_prep_handoff();

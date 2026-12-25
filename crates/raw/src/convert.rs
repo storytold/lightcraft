@@ -91,25 +91,33 @@ fn finish_sony_ycbcr_wb(bytes: &[u8], img: &mut RawImage, full_wb: [f32; 3]) {
     if !full_wb.iter().all(|x| x.is_finite() && *x > 0.0) {
         return;
     }
-    let Ok(tiff) = Tiff::parse(bytes) else { return };
+    let [r, g, b] = full_wb.map(f64::from);
+    let Some(wb) = unapplied_ycbcr_wb(bytes) else {
+        // Without the unapplied gains the samples count as fully balanced: the full gains go in AnalogBalance, so
+        // the unit multipliers do not stand for a white of their own.
+        img.color.analog_balance = Some([r / g, 1.0, b / g]);
+        return;
+    };
+    img.color.analog_balance = Some([r / g / wb[0], 1.0, b / g / wb[2]]);
+    img.wb_multipliers = Some(wb.map(|x| x as f32));
+}
+
+/// The gains tag `0x7039` of the raw image directory states as `[r / g, 1, b / g]`, when it holds three usable values.
+fn unapplied_ycbcr_wb(bytes: &[u8]) -> Option<[f64; 3]> {
+    let tiff = Tiff::parse(bytes).ok()?;
     // Use the same image directory as craft-raw's ARW decoder.
     let raw = tiff
         .all_ifds()
         .into_iter()
         .filter(|i| i.u16(t::PHOTOMETRIC) == Some(t::photometric::CFA) || i.contains(SONY_TONE_CURVE))
         .max_by_key(|i| i.u64(t::IMAGE_WIDTH).unwrap_or(0).saturating_mul(i.u64(t::IMAGE_LENGTH).unwrap_or(0)));
-    let Some(v) = raw.and_then(|i| i.f64s(SONY_YCBCR_WB)) else { return };
-    let &[r, g, b] = v.as_slice() else { return };
+    let v = raw?.f64s(SONY_YCBCR_WB)?;
+    let &[r, g, b] = v.as_slice() else { return None };
     if !(r.is_finite() && g.is_finite() && b.is_finite() && r > 0.0 && g > 0.0 && b > 0.0) {
-        return;
+        return None;
     }
     let wb = [r / g, 1.0, b / g];
-    if !(0.1..=16.0).contains(&wb[0]) || !(0.1..=16.0).contains(&wb[2]) {
-        return;
-    }
-    let [r, g, b] = full_wb.map(f64::from);
-    img.color.analog_balance = Some([r / g / wb[0], 1.0, b / g / wb[2]]);
-    img.wb_multipliers = Some(wb.map(|x| x as f32));
+    ((0.1..=16.0).contains(&wb[0]) && (0.1..=16.0).contains(&wb[2])).then_some(wb)
 }
 
 /// The file's Exif as [`Metadata`], with `size` (the developed size) as its width and height. A CRW has no Exif:
@@ -415,7 +423,6 @@ mod tests {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod sony_ycbcr_tests {
     use super::*;
 
@@ -474,9 +481,15 @@ mod sony_ycbcr_tests {
         assert!((ab[0] - 1.3389).abs() < 1e-3 && (ab[2] - 3.6982).abs() < 1e-3, "{ab:?}");
         assert_eq!(img.color.balanced_with, None);
 
-        for (model, cpp, with_7039, source_balance) in
-            [(rx1rm3, 3, false, full_wb), ("ILCE-7RM5", 3, true, full_wb), (rx1rm3, 1, true, full_wb), (rx1rm3, 3, true, None)]
-        {
+        // no usable 0x7039: the samples count as fully balanced, so the full gains are the analog balance
+        let mut img = raw.clone();
+        finish(&synthetic_sony_ycbcr_tiff(rx1rm3, false), &mut img, full_wb);
+        assert_eq!(img.wb_multipliers, raw.wb_multipliers);
+        let ab = img.color.analog_balance.unwrap();
+        assert!((ab[0] - 2.2929688).abs() < 1e-6 && ab[1] == 1.0 && (ab[2] - 1.8417969).abs() < 1e-6, "{ab:?}");
+        assert_eq!(img.color.balanced_with, None);
+
+        for (model, cpp, with_7039, source_balance) in [("ILCE-7RM5", 3, true, full_wb), (rx1rm3, 1, true, full_wb), (rx1rm3, 3, true, None)] {
             let tiff = synthetic_sony_ycbcr_tiff(model, with_7039);
             let mut img = raw.clone();
             img.metadata.model = Some(model.into());
