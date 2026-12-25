@@ -982,6 +982,10 @@ pub fn commit_batch(
         let Some(it) = batch.reconcile(s, opts, item, &mut ops, &mut report) else { continue };
         match it {
             PreparedItem::Promote(id, fresh) => {
+                // (asked before the promotion, which ends its Local state)
+                if s.catalog.photo(id).is_some_and(|p| p.untouched_local()) {
+                    report.promoted_untouched.insert(id.0);
+                }
                 promote_photo(s, id, fresh.as_deref(), &mut ops);
                 note_no_backup_in_place(s, opts, id, &mut report);
                 // "Import as new": a trashed photo with the same content is replaced, as for a new file
