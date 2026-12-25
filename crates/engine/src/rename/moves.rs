@@ -75,8 +75,9 @@ impl StemShare {
 pub(crate) enum OccupiedPackets {
     /// Refuse the move: a forward Rename Photos or Move to Folder.
     Refuse,
-    /// Refuse, except for a stem packet that another photo on disk still shares at either end: the move copies it, and
-    /// its undo and redo leave both packets.
+    /// Refuse, except where the packet involved is a stem packet that another file on disk shares: the source's, where
+    /// another photo has the source's stem, or the destination's, where a file there has its stem. The move copies it,
+    /// and its undo and redo leave both packets.
     RefuseUnlessCopied,
     /// Move the photo and leave the packet where it is: moving files back after a rejection.
     Leave,
@@ -345,7 +346,8 @@ fn left_behind(
             && (*naming == SidecarNaming::Stem || dst_naming == SidecarNaming::Stem);
         if occupied == OccupiedPackets::RefuseUnlessCopied
             && copied
-            && (other_photo_of_stem(fs, from) || fs.stem_sibling(&crate::sidecar::sidecar_path(to, SidecarNaming::Stem)).is_some())
+            && ((*naming == SidecarNaming::Stem && other_photo_of_stem(fs, from))
+                || (dst_naming == SidecarNaming::Stem && fs.stem_sibling(&dst).is_some()))
         {
             return None;
         }
@@ -550,7 +552,7 @@ pub(crate) fn move_all(fs: &dyn MoveFs, moves: &[(String, String)]) -> std::resu
 /// Moves that can't be undone (e.g. the network share went away) are reported, not ignored. Each
 /// file stands to the sidecar of its stem as `shares` says.
 pub(crate) fn move_all_shared(fs: &dyn MoveFs, moves: &[(String, String)], shares: &StemShares) -> std::result::Result<(), BatchMoveError> {
-    move_all_guarded(fs, moves, shares, &HashMap::new(), OccupiedPackets::Leave)
+    move_all_guarded(fs, moves, shares, &HashMap::new(), OccupiedPackets::Leave).map(|_| ())
 }
 
 /// The message for a move that would take another photo's XMP sidecar at its destination. Rename and Move to Folder can
@@ -599,13 +601,15 @@ enum Conflict<'a> {
 
 /// Check the destination packet just before its move: an earlier owner in the batch may have taken it along.
 /// `occupied` says what to do about the photo's own packet that the move would leave behind.
+/// Returns the moves in the order they were completed, which can differ from the order of `moves` (an arriving move
+/// waits for the departing one): moving them back has to reverse this order.
 pub(crate) fn move_all_guarded(
     disk: &dyn MoveFs,
     moves: &[(String, String)],
     shares: &StemShares,
     displaces: &HashMap<String, String>,
     occupied: OccupiedPackets,
-) -> std::result::Result<(), BatchMoveError> {
+) -> std::result::Result<Vec<(String, String)>, BatchMoveError> {
     let listed = ListedSources::new(disk, moves);
     let fs: &dyn MoveFs = &listed;
     let share = |a: &str, b: &str| share_of(shares, a, b).unwrap_or_default();
@@ -677,7 +681,7 @@ pub(crate) fn move_all_guarded(
         }
         return Err(BatchMoveError { message, stuck, pending_sidecars, files_back: false });
     }
-    Ok(())
+    Ok(done.into_iter().map(|(m, _)| m.clone()).collect())
 }
 
 /// A pre-existing blank display name can come back in an inverse even though

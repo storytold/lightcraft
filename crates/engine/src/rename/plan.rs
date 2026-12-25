@@ -235,11 +235,14 @@ impl Session {
             .collect();
         let (shares, displaces) = self.stem_shares(fs, &moves);
         let steps = self.commits();
-        if let Err(e) = move_all_guarded(fs, &moves, &shares, &displaces, OccupiedPackets::Refuse) {
-            let message = self.follow_stuck(&op, e, true).0;
-            self.keep_stem_shares(steps, shares);
-            return Err(EngineError::Other(message));
-        }
+        let moves = match move_all_guarded(fs, &moves, &shares, &displaces, OccupiedPackets::Refuse) {
+            Ok(completed) => completed,
+            Err(e) => {
+                let message = self.follow_stuck(&op, e, true).0;
+                self.keep_stem_shares(steps, shares);
+                return Err(EngineError::Other(message));
+            }
+        };
         if n > 0
             && let Err(err) = self.commit(&label(n), op)
         {
