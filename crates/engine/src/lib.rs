@@ -431,7 +431,38 @@ fn changed_albums(op: &Op) -> HashSet<lightcraft_catalog::AlbumId> {
                 ids.insert(*id);
             }
             Op::Batch { ops } => pending.extend(ops),
-            _ => {}
+            Op::AddPhoto { .. }
+            | Op::RemovePhoto { .. }
+            | Op::SetRating { .. }
+            | Op::SetFlag { .. }
+            | Op::SetLabel { .. }
+            | Op::SetDevelop { .. }
+            | Op::SetMeta { .. }
+            | Op::SetCountryCode { .. }
+            | Op::SetDeleted { .. }
+            | Op::SetLocal { .. }
+            | Op::SetVersions { .. }
+            | Op::SetHistory { .. }
+            | Op::PushHistory { .. }
+            | Op::SetHistoryCursor { .. }
+            | Op::AddStack { .. }
+            | Op::RemoveStack { .. }
+            | Op::SetStack { .. }
+            | Op::SetCaptured { .. }
+            | Op::SetAnalysis { .. }
+            | Op::SetFile { .. }
+            | Op::Relink { .. }
+            | Op::SetContent { .. }
+            | Op::SetDngOrigin { .. }
+            | Op::SetEmbeddedLens { .. }
+            | Op::SetLensChecked { .. }
+            | Op::SetSidecarReadProfile { .. }
+            | Op::SetAsShotWb { .. }
+            | Op::SetSourceWb { .. }
+            | Op::SetLabelName { .. }
+            | Op::SetBrowsed { .. }
+            | Op::SetKeyword { .. }
+            | Op::SetFolderRecord { .. } => {}
         }
     }
     ids
