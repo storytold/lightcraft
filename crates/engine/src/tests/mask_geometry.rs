@@ -581,3 +581,249 @@ fn an_unmoved_lens_blur_shape_follows_a_quarter_turn_and_a_pasted_shape_stays() 
     assert_eq!(db.orientation, da.orientation);
     assert_eq!(db.lens_blur.shape, FocusShape::Wide);
 }
+
+/// A mask, a spot and a red eye at `p` on the photo, in place of its own.
+fn with_corrections_at(d: &mut DevelopSettings, p: Point) {
+    d.masks = vec![radial_at(p)];
+    d.spots = vec![Spot { points: vec![p], ..Default::default() }];
+    d.red_eye = vec![RedEye { center: p, rx: 0.03, ry: 0.01, ..Default::default() }];
+}
+
+fn corrections_are_at(d: &DevelopSettings, p: Point) -> bool {
+    let near = |a: Point| (a.x - p.x).abs() < 1e-9 && (a.y - p.y).abs() < 1e-9;
+    near(centre(d).0) && near(d.spots[0].points[0]) && near(d.red_eye[0].center)
+}
+
+/// Where the corrections of the tests below are, and where a quarter turn to the right takes them.
+const PLACE: Point = Point { x: 0.2, y: 0.3 };
+const TURNED: Point = Point { x: 0.7, y: 0.2 };
+
+/// Two photos with the same corrections at [`PLACE`], the first (active) one turned to the right.
+fn a_turned_photo_and_one_with_the_same_corrections() -> (Session, lightcraft_catalog::PhotoId, lightcraft_catalog::PhotoId) {
+    let mut s = Session::with_demo();
+    let ids: Vec<_> = s.visible().iter().copied().take(2).collect();
+    let (a, b) = (ids[0], ids[1]);
+    s.execute("library.select", &json!({"ids": [a.0], "active": a.0})).unwrap();
+    s.execute("photo.rotateRight", &json!({})).unwrap();
+    for id in [a, b] {
+        let mut d = (*s.develop_of(id).unwrap()).clone();
+        with_corrections_at(&mut d, PLACE);
+        s.set_develop(id, d, "Corrections").unwrap();
+    }
+    (s, a, b)
+}
+
+#[test]
+fn pasted_corrections_equal_to_the_photos_own_stay_as_copied_and_uncopied_ones_turn() {
+    for (groups, place) in [(json!(["crop", "masks", "spots", "redEye"]), PLACE), (json!(["crop"]), TURNED)] {
+        let (mut s, a, b) = a_turned_photo_and_one_with_the_same_corrections();
+        s.execute("develop.copy", &json!({"groups": groups})).unwrap();
+        s.execute("develop.paste", &json!({"ids": [b.0]})).unwrap();
+        let d = s.develop_of(b).unwrap();
+        assert_eq!(d.orientation, s.develop_of(a).unwrap().orientation);
+        assert!(corrections_are_at(&d, place), "{groups}: {:?} {:?} {:?}", d.masks, d.spots, d.red_eye);
+    }
+}
+
+#[test]
+fn a_restored_version_and_a_read_sidecar_keep_corrections_equal_to_the_photos_own() {
+    let (mut s, a, b) = a_turned_photo_and_one_with_the_same_corrections();
+    let saved = s.develop_of(a).unwrap();
+    s.execute("version.create", &json!({})).unwrap();
+    let upright = s.develop_of(b).unwrap();
+    s.set_develop(a, DevelopSettings { orientation: upright.orientation, ..Default::default() }, "Start again").unwrap();
+    let mut d = active_dev(&s);
+    with_corrections_at(&mut d, PLACE);
+    s.set_develop(a, d, "Corrections").unwrap();
+    s.execute("version.restore", &json!({"index": 0})).unwrap();
+    assert_eq!(active_dev(&s).orientation, saved.orientation);
+    assert!(corrections_are_at(&active_dev(&s), PLACE), "{:?}", active_dev(&s).masks);
+
+    let sidecar = crate::sidecar::SidecarData { develop: Some(crate::sidecar::DevelopPatch::Full(Box::new((*saved).clone()))), ..Default::default() };
+    let op = s.sidecar_op(b, sidecar).unwrap();
+    s.commit("Read", op).unwrap();
+    let d = s.develop_of(b).unwrap();
+    assert_eq!(d.orientation, saved.orientation);
+    assert!(corrections_are_at(&d, PLACE), "{:?}", d.masks);
+}
+
+/// A preset's masks join the photo's own, and below half strength it leaves the photo's spots alone:
+/// those the photo keeps turn with it.
+#[test]
+fn a_preset_that_turns_the_photo_turns_the_corrections_the_photo_keeps() {
+    let (mut s, a, b) = a_turned_photo_and_one_with_the_same_corrections();
+    let mut supplied = (*s.develop_of(a).unwrap()).clone();
+    supplied.masks[0].name = "Preset's".into();
+    let settings = json!({"orientation": supplied.orientation, "masks": supplied.masks, "spots": supplied.spots});
+    s.presets.push(lightcraft_develop::Preset {
+        id: "user.turn".into(),
+        name: "Turn".into(),
+        group: "User".into(),
+        settings,
+        favorite: false,
+        builtin: false,
+    });
+    s.execute("preset.apply", &json!({"id": "user.turn", "ids": [b.0]})).unwrap();
+    let mut d = (*s.develop_of(b).unwrap()).clone();
+    assert_eq!((d.orientation, d.spots.clone()), (supplied.orientation, supplied.spots));
+    assert_eq!(d.masks.pop().map(|m| m.components), Some(supplied.masks[0].components.clone()), "the preset's mask is as supplied");
+    d.spots = vec![Spot { points: vec![d.red_eye[0].center], ..Default::default() }];
+    assert!(corrections_are_at(&d, TURNED), "{:?} {:?}", d.masks, d.red_eye);
+
+    // at 30 % the photo goes back to the orientation it was imported with and keeps its own spots
+    let mut photo = (**s.catalog.photo(a).unwrap()).clone();
+    photo.import_look = Some(std::sync::Arc::new(DevelopSettings { orientation: supplied.orientation.rotated(false), ..Default::default() }));
+    s.catalog.apply(lightcraft_catalog::Op::RemovePhoto { id: a }).unwrap();
+    s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    s.execute("preset.apply", &json!({"id": "user.turn", "ids": [a.0], "amount": 30})).unwrap();
+    let d = s.develop_of(a).unwrap();
+    assert_eq!(d.orientation, supplied.orientation.rotated(false));
+    let spot = d.spots[0].points[0];
+    assert!((spot.x - 0.3).abs() < 1e-9 && (spot.y - 0.8).abs() < 1e-9, "{spot:?}");
+}
+
+/// A preset's spots and red eyes replace the photo's from half amount up, its masks never do; its Lens Blur shape and
+/// strokes come with its orientation at every amount (below half, from the import state). So does its Lens Blur area,
+/// except below half amount when it brings an area and the import state has none: the photo's own stays then.
+#[test]
+fn a_preset_supplies_what_replaces_the_photos_own_from_half_amount_up() {
+    let preset = |area: serde_json::Value| lightcraft_develop::Preset {
+        id: "user.all".into(),
+        name: "All".into(),
+        group: "User".into(),
+        settings: json!({"masks": [], "spots": [], "red_eye": [], "lens_blur": {"area": area, "shape": "wide", "focus_strokes": [], "blur_strokes": []}}),
+        favorite: false,
+        builtin: false,
+    };
+    let (clears, brings) = (preset(json!(null)), preset(json!({"center": {"x": 0.5, "y": 0.5}, "rx": 0.3, "ry": 0.1})));
+    let flags = |p: &lightcraft_develop::Preset, amount: f64, import_has_area: bool| {
+        let s = crate::Supplied::of_preset(p, amount, || import_has_area);
+        [s.masks, s.spots, s.red_eye, s.area, s.shape, s.focus_strokes, s.blur_strokes]
+    };
+    for amount in [0.0, 0.3, 0.49, f64::NAN] {
+        assert_eq!(flags(&clears, amount, false), [false, false, false, true, true, true, true], "{amount}");
+        assert_eq!(flags(&brings, amount, true), [false, false, false, true, true, true, true], "{amount}");
+        assert_eq!(flags(&brings, amount, false), [false, false, false, false, true, true, true], "{amount}");
+    }
+    for amount in [0.5, 1.0, 1.5] {
+        for import_has_area in [false, true] {
+            for p in [&clears, &brings] {
+                assert_eq!(flags(p, amount, import_has_area), [false, true, true, true, true, true, true], "{amount}");
+            }
+        }
+    }
+}
+
+/// Below half amount a preset that names the orientation and clears the Lens Blur area takes both from the photo's
+/// import state: an area the photo has again after a turn is not turned a second time.
+#[test]
+fn a_preset_below_half_amount_takes_the_import_states_lens_blur_area_as_it_is() {
+    let (mut s, a, _) = two_photos_with_lens_blur();
+    let turned = serde_json::to_value(lightcraft_geom::Orientation::Normal.rotated(true)).unwrap();
+    let mut photo = (**s.catalog.photo(a).unwrap()).clone();
+    let mut import = (*photo.develop).clone();
+    import.orientation = lightcraft_geom::Orientation::Normal;
+    photo.develop = std::sync::Arc::new(DevelopSettings { orientation: lightcraft_geom::Orientation::Normal.rotated(true), ..import.clone() });
+    photo.import_look = Some(std::sync::Arc::new(import.clone()));
+    s.catalog.apply(lightcraft_catalog::Op::RemovePhoto { id: a }).unwrap();
+    s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    s.presets.push(lightcraft_develop::Preset {
+        id: "user.clear-area".into(),
+        name: "Clear area".into(),
+        group: "User".into(),
+        settings: json!({"orientation": turned, "lens_blur": {"area": null}}),
+        favorite: false,
+        builtin: false,
+    });
+    s.execute("preset.apply", &json!({"id": "user.clear-area", "ids": [a.0], "amount": 30})).unwrap();
+    let d = s.develop_of(a).unwrap();
+    assert_eq!(d.orientation, import.orientation);
+    assert_eq!(d.lens_blur.area, import.lens_blur.area);
+}
+
+/// Below half amount a preset that names the orientation and the Lens Blur shape takes both from the photo's import
+/// state: a Wide shape the photo has again after a turn is not turned a second time.
+#[test]
+fn a_preset_below_half_amount_takes_the_import_states_lens_blur_shape_as_it_is() {
+    use lightcraft_develop::FocusShape;
+    let (mut s, a, _) = a_turned_photo_and_one_with_the_same_corrections();
+    let turned = (*s.develop_of(a).unwrap()).clone();
+    let mut import = DevelopSettings { orientation: turned.orientation.rotated(false), ..Default::default() };
+    import.lens_blur.shape = FocusShape::Wide;
+    let mut photo = (**s.catalog.photo(a).unwrap()).clone();
+    photo.develop = std::sync::Arc::new(DevelopSettings { orientation: turned.orientation, ..import.clone() });
+    photo.import_look = Some(std::sync::Arc::new(import.clone()));
+    s.catalog.apply(lightcraft_catalog::Op::RemovePhoto { id: a }).unwrap();
+    s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    s.presets.push(lightcraft_develop::Preset {
+        id: "user.shape".into(),
+        name: "Shape".into(),
+        group: "User".into(),
+        settings: json!({"orientation": turned.orientation, "lens_blur": {"shape": "tall"}}),
+        favorite: false,
+        builtin: false,
+    });
+    s.execute("preset.apply", &json!({"id": "user.shape", "ids": [a.0], "amount": 30})).unwrap();
+    let d = s.develop_of(a).unwrap();
+    assert_eq!((d.orientation, d.lens_blur.shape), (import.orientation, FocusShape::Wide));
+}
+
+/// Auto Sync sends the active photo's masks as they were before they turned with it: one edit that
+/// turns the photo and adds a mask leaves the synced photos with the same masks.
+#[test]
+fn auto_sync_turns_a_mask_both_photos_have_when_the_edit_also_adds_one() {
+    let (mut s, a, b) = a_turned_photo_and_one_with_the_same_corrections();
+    let turned = s.develop_of(a).unwrap().orientation.rotated(true);
+    s.execute("library.select", &json!({"ids": [a.0, b.0], "active": a.0})).unwrap();
+    s.auto_sync = true;
+    let mut added = radial_at(Point::new(0.6, 0.6));
+    added.id = 2;
+    s.execute("develop.merge", &json!({"settings": {"orientation": turned, "masks": [radial_at(PLACE), added]}})).unwrap();
+    let (first, second) = (s.develop_of(a).unwrap(), s.develop_of(b).unwrap());
+    assert_eq!(second.masks.len(), 2);
+    assert_eq!((first.orientation, second.orientation), (turned, turned));
+    assert_ne!(centre(&second).0, PLACE, "the mask the photo had turned with it");
+}
+
+/// Copy Before to After keeps the photo's own orientation (the before side always uses the current crop and
+/// orientation): with Auto Sync on, both photos keep theirs and the masks it carries to the other photos stay where
+/// they were made.
+#[test]
+fn copy_before_to_after_leaves_the_masks_it_syncs_where_they_were_made() {
+    let (mut s, a, b) = a_turned_photo_and_one_with_the_same_corrections();
+    s.execute("beforeAfter.setBefore", &json!({"source": "current"})).unwrap();
+    let mut d = (*s.develop_of(b).unwrap()).clone();
+    let mut added = radial_at(Point::new(0.6, 0.6));
+    added.id = 2;
+    d.masks.push(added);
+    s.set_develop(a, DevelopSettings { orientation: d.orientation, ..Default::default() }, "Start again").unwrap();
+    s.set_develop(a, d, "Corrections").unwrap();
+    s.execute("library.select", &json!({"ids": [a.0, b.0], "active": a.0})).unwrap();
+    s.auto_sync = true;
+    let own = [a, b].map(|id| s.develop_of(id).unwrap().orientation);
+    s.execute("beforeAfter.copyBeforeToAfter", &json!({})).unwrap();
+    for (id, orientation) in [a, b].into_iter().zip(own) {
+        let d = s.develop_of(id).unwrap();
+        assert_eq!((d.orientation, d.masks.len()), (orientation, 1));
+        assert_eq!(centre(&d).0, PLACE, "photo {}", id.0);
+    }
+}
+
+/// Reset puts back the settings the photo was imported with, corrections and Lens Blur geometry as they were then, also
+/// when the photo has the same ones in another orientation.
+#[test]
+fn reset_brings_back_the_imported_corrections_as_they_were() {
+    let (mut s, a, _) = a_turned_photo_and_one_with_the_same_corrections();
+    let turned = (*s.develop_of(a).unwrap()).clone();
+    let mut import = DevelopSettings { orientation: turned.orientation.rotated(false), ..turned.clone() };
+    import.lens_blur.shape = lightcraft_develop::FocusShape::Wide;
+    let mut photo = (**s.catalog.photo(a).unwrap()).clone();
+    photo.develop = std::sync::Arc::new(DevelopSettings { orientation: turned.orientation, ..import.clone() });
+    photo.import_look = Some(std::sync::Arc::new(import.clone()));
+    s.catalog.apply(lightcraft_catalog::Op::RemovePhoto { id: a }).unwrap();
+    s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    s.execute("develop.reset", &json!({"ids": [a.0]})).unwrap();
+    let d = s.develop_of(a).unwrap();
+    assert_eq!((d.orientation, d.lens_blur.shape), (import.orientation, import.lens_blur.shape));
+    assert!(corrections_are_at(&d, PLACE), "{:?} {:?} {:?}", d.masks, d.spots, d.red_eye);
+}

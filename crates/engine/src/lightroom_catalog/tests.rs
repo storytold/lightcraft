@@ -40,6 +40,8 @@ fn sample() -> CatalogImport {
         collection_content: Vec::new(),
         warnings: Vec::new(),
         skipped: Vec::new(),
+        keywords_read: true,
+        captions_read: true,
     }
 }
 #[test]
@@ -267,6 +269,43 @@ fn imports_copies_collections_ratings_and_mapped_edits_in_one_undo_step() {
     assert!(s.catalog.is_empty());
     assert!(s.catalog.albums().next().is_none());
     assert!(data.photos[1].settings.contains("CameraProfile")); // unmapped source stays intact
+}
+/// Lightroom keeps keywords and a caption per virtual copy. A new copy starts as its master's record, so one the
+/// catalog gives none was left with its master's.
+#[test]
+fn a_new_virtual_copy_without_keywords_or_caption_does_not_take_its_masters() {
+    let mut s = crate::Session::new();
+    let mut data = sample();
+    data.photos.iter_mut().find(|p| p.source_id == 1).unwrap().caption = "Master caption".into();
+    data.photos.iter_mut().find(|p| p.source_id == 2).unwrap().keywords.clear();
+    let r = apply(&mut s, data, false).unwrap();
+    let master = s.catalog.photo(PhotoId(r["mapping"]["1"].as_u64().unwrap())).unwrap();
+    assert!(!master.meta.keywords.is_empty() && !master.meta.caption.is_empty(), "the master keeps its own: {r}");
+    let copy = s.catalog.photos().find(|p| p.copy_of.is_some()).unwrap();
+    assert!(copy.meta.keywords.is_empty(), "the copy has no keywords in the catalog: {:?}", copy.meta.keywords);
+    assert!(copy.meta.caption.is_empty(), "the copy has no caption in the catalog: {:?}", copy.meta.caption);
+}
+/// The same for a master whose keywords and caption come from its packet: with the catalog's tables read, though empty,
+/// a new copy without a packet of its own has neither. Where they weren't read (the catalog lacks them, or they were
+/// skipped), nothing says that the copy differs, and it keeps its master's. Each counts for itself.
+#[test]
+fn a_new_virtual_copy_keeps_its_masters_packet_text_only_where_the_catalogs_was_not_read() {
+    for (keywords_read, captions_read) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut s = crate::Session::new();
+        let mut data = sample();
+        (data.keywords_read, data.captions_read) = (keywords_read, captions_read);
+        let mut described = Photo::new(PhotoId(0), Source::File { path: "/missing/test.ARW".into() }, "test.ARW", "ARW", 20, 10, "t");
+        described.meta.keywords = vec!["Harbour".into()];
+        described.meta.caption = "Harbour at dawn".into();
+        data.photos.iter_mut().for_each(|p| p.keywords.clear());
+        data.photos.iter_mut().find(|p| p.source_id == 1).unwrap().xmp = crate::sidecar::sidecar_packet(&described, &s.catalog);
+        let r = apply(&mut s, data, false).unwrap();
+        let master = s.catalog.photo(PhotoId(r["mapping"]["1"].as_u64().unwrap())).unwrap();
+        assert!(!master.meta.keywords.is_empty() && !master.meta.caption.is_empty(), "the master's packet was read: {r}");
+        let copy = s.catalog.photos().find(|p| p.copy_of.is_some()).unwrap();
+        assert_eq!(copy.meta.keywords.is_empty(), keywords_read, "{:?}", copy.meta.keywords);
+        assert_eq!(copy.meta.caption.is_empty(), captions_read, "{:?}", copy.meta.caption);
+    }
 }
 /// A photo Lightroom marks untouched (`hasDevelopAdjustmentsEx` = -1) keeps the settings a file
 /// import gives it, even when its catalog settings would read as an edit (an older process
@@ -3177,6 +3216,37 @@ fn one_row(tables: Vec<(&'static str, &'static str, Vec<SqlValue>)>) -> Vec<(&'s
     tables.into_iter().map(|(name, columns, row)| (name, columns, vec![row])).collect()
 }
 
+/// A catalog's keywords or captions count as read when their tables are there, also empty ones.
+#[test]
+fn the_reader_tells_empty_keyword_and_caption_tables_from_missing_ones() {
+    let names = ("AgLibraryKeyword", "id_local INTEGER PRIMARY KEY, name, parent", Vec::new());
+    let assignments = ("AgLibraryKeywordImage", "id_local INTEGER PRIMARY KEY, image, tag", Vec::new());
+    let captions = ("AgLibraryIPTC", "id_local INTEGER PRIMARY KEY, caption, image", Vec::new());
+    let read = |more: Vec<(&'static str, &'static str, Vec<Vec<SqlValue>>)>| {
+        let mut tables = one_row(photo_tables(("/photos/", "")));
+        tables.extend(more);
+        let catalog = read_tables(&tables, "text-tables-read");
+        (catalog.keywords_read, catalog.captions_read)
+    };
+    assert_eq!(read(Vec::new()), (false, false));
+    assert_eq!(read(vec![captions.clone()]), (false, true));
+    assert_eq!(read(vec![names.clone()]), (false, false), "keywords without their assignments say nothing of a photo");
+    assert_eq!(read(vec![names.clone(), assignments.clone()]), (true, false));
+    // a table without a column it is read for says nothing either
+    for (table, columns) in [
+        ("AgLibraryIPTC", "id_local INTEGER PRIMARY KEY, image"),
+        ("AgLibraryIPTC", "id_local INTEGER PRIMARY KEY, caption"),
+        ("AgLibraryKeyword", "id_local INTEGER PRIMARY KEY, parent"),
+        ("AgLibraryKeywordImage", "id_local INTEGER PRIMARY KEY, image"),
+        ("AgLibraryKeywordImage", "id_local INTEGER PRIMARY KEY, tag"),
+    ] {
+        let mut tables: Vec<_> = [&names, &assignments, &captions].into_iter().filter(|t| t.0 != table).cloned().collect();
+        tables.push((table, columns, Vec::new()));
+        let captions = table == "AgLibraryIPTC";
+        assert_eq!(read(tables), (captions, !captions), "{table} ({columns})");
+    }
+}
+
 #[test]
 fn images_with_incomplete_records_are_skipped_not_fatal() {
     use SqlValue::{Integer as I, Text as T};
@@ -3469,8 +3539,8 @@ fn oversized_optional_table_warns_and_is_skipped() {
     let db = Database::open_with_wal(main, &[]).unwrap();
     let reader = Reader { db, tables: vec![LiveTable { name: "optional_history".into(), rootpage: 2, column_names: Some(vec!["payload".into()]) }] };
     let mut warnings = Vec::new();
-    let rows = reader.optional_table("optional_history", &mut warnings).unwrap();
-    assert!(rows.is_empty());
+    assert!(reader.table_if_read("optional_history", &[], &mut warnings).is_none(), "skipped, not read as empty");
+    assert!(reader.optional_table("optional_history", &mut Vec::new()).is_empty());
     assert!(warnings.iter().any(|warning| warning.contains("optional_history")));
 }
 
@@ -4043,6 +4113,152 @@ fn a_repeated_catalog_row_starts_from_what_the_earlier_row_staged() {
     assert_eq!(photo.develop.profile.id, "lc.vivid", "the first row's profile stays: {r}");
     assert_eq!(photo.meta.keywords, vec!["first-row-keyword".to_string()], "the first row's keywords stay: {r}");
     assert!(r.get("keptOwnProfile").is_none(), "{r}");
+}
+
+/// Two edited catalogue rows of one library photo, with `updateExisting`: each row is a whole edit of the file, so the
+/// photo's settings are the last row's alone, not the last row's on top of the earlier row's; its metadata still
+/// composes. Before, a second row whose packet set only Contrast kept the first row's Exposure under it (#6298).
+#[test]
+fn a_later_edited_catalog_row_replaces_the_earlier_rows_settings() {
+    let packet = |setting: &str| {
+        format!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" {setting}/>
+</rdf:RDF></x:xmpmeta>"#
+        )
+    };
+    let import = |rows: &dyn Fn(&mut CatalogImport)| {
+        let mut s = crate::Session::new();
+        let id = library_photo(&mut s, "/missing/test.ARW", |p| {
+            p.format = "ARW".into();
+            p.kind = lightcraft_catalog::MediaKind::Raw;
+        });
+        let mut data = sample();
+        data.photos.retain(|p| number(&p.image, "masterImage") == 0);
+        data.members.retain(|m| number(m, "image") != 2);
+        data.photos[0].settings = String::new();
+        data.photos[0].xmp = packet(r#"crs:Exposure2012="-0.75""#);
+        data.photos[0].keywords = vec!["first-row-keyword".into()];
+        let mut twin = data.photos[0].clone();
+        (twin.source_id, twin.uuid, twin.xmp, twin.keywords) = (9010, "a-twin-with-contrast".into(), packet(r#"crs:Contrast2012="+20""#), Vec::new());
+        data.photos.push(twin);
+        rows(&mut data);
+        let r = apply(&mut s, data, true).unwrap();
+        s.catalog.photo(id).map(|p| ((*p.develop).clone(), p.meta.keywords.clone())).unwrap_or_else(|| panic!("{r}"))
+    };
+    let (both, keywords) = import(&|_| {});
+    let (second_alone, _) = import(&|data| {
+        data.photos.remove(0);
+    });
+    assert_ne!(second_alone.light.contrast, lightcraft_develop::DevelopSettings::default().light.contrast, "the second row sets Contrast");
+    assert_eq!(both, second_alone, "the photo's settings are the second row's alone");
+    assert_eq!(keywords, vec!["first-row-keyword".to_string()], "the first row's keywords stay");
+}
+
+/// A later row of the same library photo whose packet carries only metadata (a caption, no develop values) is no edit
+/// of its own: the photo keeps the earlier row's settings, and gets the later row's caption. A digest beside the caption
+/// (`crs:AutoToneDigest`, bookkeeping that cannot change the render) is no edit either; an adjustment no setting maps
+/// (an Upright transform) is one.
+#[test]
+fn a_later_catalog_row_with_only_metadata_in_its_packet_keeps_the_earlier_rows_settings() {
+    // (a slider left at Lightroom's deferred value names no setting either, nor does a slider, curve or crop holding
+    // an invalid value)
+    for extra in [
+        "",
+        r#"crs:AutoToneDigest="0123456789ABCDEF""#,
+        r#"crs:Contrast2012="-999999""#,
+        r#"crs:Contrast2012="abc""#,
+        r#"crs:Contrast2012="NaN""#,
+        r#"crs:Contrast2012="1/0""#,
+        r#"crs:Contrast2012="""#,
+        r#"crs:Temperature="abc" crs:Tint="abc""#,
+        r#"crs:Tint="inf""#,
+        r#"crs:ToneCurvePV2012="abc""#,
+        r#"crs:ToneCurvePV2012Red="0, NaN""#,
+        r#"crs:CropLeft="abc" crs:CropTop="0.1" crs:CropWidth="100""#,
+        r#"crs:HasCrop="True" crs:CropLeft="0.8" crs:CropRight="0.2""#,
+    ] {
+        let extra = if extra.is_empty() { String::new() } else { format!(r#"xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" {extra}"#) };
+        assert_eq!(later_row_exposure(&extra), -0.75, "{extra:?}: the first row's exposure stays");
+    }
+    // (a packet with only an Upright transform is an edit, though no setting maps it: the row is the whole edit, as
+    // alone, and starts from the stored settings)
+    assert_eq!(later_row_exposure(r#"xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:UprightTransform_0="1,0,0.1,0,1,0,0,0,1""#), 0.0);
+    // (and stays one beside a slider holding no number)
+    assert_eq!(
+        later_row_exposure(
+            r#"xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Contrast2012="abc" crs:UprightTransform_0="1,0,0.1,0,1,0,0,0,1""#
+        ),
+        0.0
+    );
+}
+
+/// A later row of the same library photo whose settings text can't be read and that has no packet is still an edited
+/// row: the photo goes back to the stored settings with a warning, as that row imported alone leaves it, not to the
+/// earlier row's. This is not the metadata-only row above, which has no settings text at all.
+#[test]
+fn a_later_catalog_row_with_unreadable_settings_gives_what_it_gives_alone() {
+    let import = |with_first_row: bool| {
+        let mut s = crate::Session::new();
+        let id = library_photo(&mut s, "/missing/test.ARW", |p| {
+            p.format = "ARW".into();
+            p.kind = lightcraft_catalog::MediaKind::Raw;
+        });
+        let mut data = sample();
+        data.photos.retain(|p| number(&p.image, "masterImage") == 0);
+        data.members.retain(|m| number(m, "image") != 2);
+        data.photos[0].settings = String::new();
+        data.photos[0].xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="-0.75"/>
+</rdf:RDF></x:xmpmeta>"#
+            .into();
+        let mut twin = data.photos[0].clone();
+        (twin.source_id, twin.uuid, twin.xmp, twin.settings) =
+            (9012, "a-twin-with-unreadable-settings".into(), String::new(), "s = { Exposure2012 = ".into());
+        data.photos.push(twin);
+        if !with_first_row {
+            data.photos.remove(0);
+        }
+        let r = apply(&mut s, data, true).unwrap();
+        let warned = r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).any(|w| w.starts_with("image 9012 settings:"));
+        assert!(warned, "the unreadable settings are warned of: {r}");
+        s.catalog.photo(id).map(|p| (*p.develop).clone()).unwrap_or_else(|| panic!("{r}"))
+    };
+    let both = import(true);
+    let alone = import(false);
+    assert_eq!(alone.light.exposure, 0.0, "the row alone leaves the stored settings");
+    assert_eq!(both, alone, "the photo is as the unreadable row alone leaves it");
+}
+
+/// Imports a library photo's two rows, the first with Exposure -0.75 and the second with no settings text and a
+/// packet with a caption and `extra` (attributes of its description): the photo's exposure.
+fn later_row_exposure(extra: &str) -> f64 {
+    let mut s = crate::Session::new();
+    let id = library_photo(&mut s, "/missing/test.ARW", |p| {
+        p.format = "ARW".into();
+        p.kind = lightcraft_catalog::MediaKind::Raw;
+    });
+    let mut data = sample();
+    data.photos.retain(|p| number(&p.image, "masterImage") == 0);
+    data.members.retain(|m| number(m, "image") != 2);
+    data.photos[0].settings = String::new();
+    data.photos[0].caption = String::new();
+    data.photos[0].xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="-0.75"/>
+</rdf:RDF></x:xmpmeta>"#
+        .into();
+    let mut twin = data.photos[0].clone();
+    (twin.source_id, twin.uuid) = (9011, "a-twin-with-a-caption".into());
+    twin.xmp = format!(
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/" {extra}><dc:description><rdf:Alt><rdf:li xml:lang="x-default">a caption from the packet</rdf:li></rdf:Alt></dc:description></rdf:Description>
+</rdf:RDF></x:xmpmeta>"#
+    );
+    data.photos.push(twin);
+    let r = apply(&mut s, data, true).unwrap();
+    let p = s.catalog.photo(id).unwrap_or_else(|| panic!("{r}"));
+    assert_eq!(p.meta.caption, "a caption from the packet", "{extra:?}: the second row's caption is read");
+    p.develop.light.exposure
 }
 
 /// Every before/after comparison of a repeated catalogue row is with the photo as the earlier row staged it. Here the
