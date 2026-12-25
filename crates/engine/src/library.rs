@@ -1277,6 +1277,7 @@ impl Session {
         let (luts, refused) = crate::cmd::lut_profiles::trusted(prefs.lut_profiles);
         self.lut_profiles = luts;
         settings.warnings.extend(refused);
+        let saved_digests: Vec<Option<u128>> = self.lut_profiles.iter().map(|p| p.digest).collect();
         settings.warnings.extend(crate::cmd::lut_profiles::register_all(self, profiles.as_deref()));
         self.dcp_profiles = prefs.dcp_profiles;
         crate::cmd::dcp_profiles::register_all(self, profiles.as_deref());
@@ -1375,9 +1376,20 @@ impl Session {
         }
         // presets.json is as read: saved again only after the list changes (hash 0 = unknown bytes)
         let presets_saved = PresetsSaved::state_of(self);
+        // (a library copy changed outside LightCraft is a new version of its profile: presets follow it)
+        let changed: Vec<(String, u128, u128)> = self
+            .lut_profiles
+            .iter()
+            .zip(saved_digests)
+            .filter_map(|(p, old)| Some((p.id.clone(), old?, p.digest?)))
+            .filter(|(_, old, new)| old != new)
+            .collect();
         // presets resolved before references kept their profile's fingerprint get it now, while the names they keep
         // still find the profile (after this, so a preset that changed is saved)
         if profiles_known {
+            for (id, old, new) in &changed {
+                crate::profile_refs::follow_new_version(self, id, *old, *new);
+            }
             crate::profile_refs::refresh(self);
         }
         let presets_opened = Some(self.presets.generation());
@@ -1422,6 +1434,14 @@ impl Session {
             folder,
             lock: lock.take(),
         });
+        // the new digests are saved after the presets that follow them, so the next change is followed from them (a
+        // library that can't be written is no reason to stay in it: both are worked out again on the next open)
+        if !changed.is_empty()
+            && self.save_presets_if_due().is_ok()
+            && let Err(e) = self.save_prefs_or_undo(|_| ())
+        {
+            log::warn!("library: the changed profiles' digests: {e}");
+        }
         // forget untouched Local records of folders not browsed for a while (journaled at once)
         if self.forget_local_days > 0 {
             let plan = self.forget_local(false, None);

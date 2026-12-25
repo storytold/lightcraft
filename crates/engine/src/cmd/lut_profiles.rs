@@ -261,7 +261,9 @@ impl LutProfile {
     ///
     /// A profile saved before profiles kept their file's digest ([`LutProfile::digest`]), or whose saved digest
     /// isn't one, gets it from the copy here, so its copy is read even without a table (once: the list keeps it from
-    /// its next save). Only a regular file in the library's profiles folder (`in_library`), not a link, is read for it.
+    /// its next save). One whose table is read gets the digest of the copy the table comes from, in case that was
+    /// changed outside LightCraft. Only a regular file in the library's profiles folder (`in_library`), not a link, is
+    /// read for it.
     fn reload_table(&mut self, in_library: bool) -> Option<lightcraft_pipeline::color_table::ColorTable> {
         let wants_table = self.look.as_ref().is_some_and(|l| l.color_table != ColorTable::None);
         let wants_digest = in_library && self.digest.is_none();
@@ -278,11 +280,8 @@ impl LutProfile {
         }
         let read = lightcraft_catalog::safe_file::read_regular(Path::new(&self.file), crate::look_profiles::MAX_XMP_BYTES)
             .map_err(|e| format!("the library's copy of its file can't be read ({e})"));
-        if let Ok(b) = &read
-            && wants_digest
-        {
-            self.digest = Some(file_digest(b));
-        }
+        let digest = read.as_ref().ok().filter(|_| in_library).map(|b| file_digest(b));
+        self.digest = self.digest.or(digest);
         if !wants_table {
             return None;
         }
@@ -293,7 +292,11 @@ impl LutProfile {
             Err(e) => Err((ColorTable::Unreadable, e)),
         };
         let (state, error, assumed, table) = match read {
-            Ok(Some(l)) => (l.info.color_table, l.info.table_error, l.info.curve_assumed, l.table),
+            Ok(Some(l)) => {
+                // (a damaged copy leaves the digest it had: presets find the profile by it)
+                self.digest = digest.or(self.digest);
+                (l.info.color_table, l.info.table_error, l.info.curve_assumed, l.table)
+            }
             Ok(None) => (ColorTable::NotSupported, "the library's copy of its file is no longer a profile".into(), false, None),
             Err((state, e)) => (state, e, false, None),
         };

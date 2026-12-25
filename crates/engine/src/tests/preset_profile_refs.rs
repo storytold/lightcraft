@@ -517,6 +517,76 @@ fn a_profile_files_fingerprint_is_the_same_after_a_restart_and_in_another_librar
     assert_eq!(digest_of(&t, &id_of(&t, "Fingerprinted", "Print Pack")), imported, "another library");
 }
 
+/// A profile whose colour table is read from the library's copy when the library opens has that copy's fingerprint,
+/// also when the copy was changed outside LightCraft, and a preset that applies it follows, also after a rename. A
+/// damaged copy leaves the fingerprint it had.
+#[test]
+fn a_changed_library_copy_gives_the_profile_its_new_fingerprint() {
+    let src = TestDir::new("refs-copy-src");
+    let lib = TestDir::new("refs-copy-lib");
+    let table = crate::tests::look_profiles::bw_table();
+    let xmp = |contrast: &str| {
+        let settings = format!(r#"crs:Contrast2012="{contrast}""#);
+        crate::tests::look_profiles::look_xmp("Portra", Some("Pack B"), "", &settings, Some(&table))
+    };
+    let mut s = Session::new().with_fs();
+    s.open_library(&*lib, true).unwrap();
+    s.execute("profile.import", &json!({"paths": [write(&src, "Looks", "portra.xmp", &xmp("+20"))]})).unwrap();
+    s.execute("preset.import", &json!({"paths": [write(&src, "Presets", "portra.xmp", PRESET)]})).unwrap();
+    let id = id_of(&s, "Portra", "Pack B");
+    s.execute("profile.renameImported", &json!({"id": id, "name": "Portra Warm"})).unwrap();
+    let before = digest_of(&s, &id);
+    let copy = s.lut_profiles.iter().find(|p| p.id == id).map(|p| p.file.clone()).unwrap();
+    std::fs::write(&copy, "damaged").unwrap();
+    let s = reopen(s, &lib);
+    assert_eq!((digest_of(&s, &id), applied(&s)), (before, Some(json!(id))), "a damaged copy");
+    std::fs::write(&copy, xmp("+40")).unwrap();
+    let s = reopen(s, &lib);
+    let changed = Some(crate::cmd::lut_profiles::file_digest(xmp("+40").as_bytes()));
+    assert_eq!((digest_of(&s, &id), applied(&s)), (changed, Some(json!(id))), "a changed copy");
+    std::fs::write(&copy, xmp("+20")).unwrap();
+    let s = reopen(s, &lib);
+    assert_eq!((digest_of(&s, &id), applied(&s)), (before, Some(json!(id))), "the first one put back");
+}
+
+/// Two libraries import the same file, which has no UUID, as a new version of a profile of theirs: each keeps its own
+/// UUID. A preset that names the one of the first library doesn't take the second's by the file they share, but does
+/// take a profile of that file without a UUID.
+#[test]
+fn a_shared_file_does_not_bind_a_preset_to_a_profile_with_another_uuid() {
+    let src = TestDir::new("refs-uuid-src");
+    let look = |uuid: &str, contrast: &str| {
+        let settings = format!(r#"crs:Contrast2012="{contrast}""#);
+        crate::tests::look_profiles::look_xmp("Portra", Some("Pack B"), uuid, &settings, None)
+    };
+    let shared = write(&src, "Looks", "shared.xmp", &look("", "+40"));
+    let library = |first: Option<&str>| {
+        let mut s = Session::with_demo();
+        if let Some(uuid) = first {
+            let own = write(&src, "Looks", &format!("{uuid}.xmp"), &look(uuid, "+20"));
+            s.execute("profile.import", &json!({"paths": [own]})).unwrap();
+        }
+        s.execute("profile.import", &json!({"paths": [&shared]})).unwrap();
+        s
+    };
+    let named = PRESET.replace(r#"crs:Amount="0.8""#, r#"crs:Amount="0.8" crs:UUID="AAAA""#);
+    let mut s = library(Some("AAAA"));
+    s.execute("preset.import", &json!({"paths": [write(&src, "Presets", "portra.xmp", &named)]})).unwrap();
+    let ours = id_of(&s, "Portra", "Pack B");
+    assert_eq!(applied(&s), Some(json!(ours)));
+    let exported = src.join("portra.lcpreset").to_string_lossy().to_string();
+    s.execute("preset.export", &json!({"path": exported})).unwrap();
+
+    for (uuid, takes) in [(Some("BBBB"), false), (None, true)] {
+        let mut t = library(uuid);
+        let id = id_of(&t, "Portra", "Pack B");
+        assert_eq!(digest_of(&t, &id), digest_of(&s, &ours), "the same file");
+        t.execute("profile.renameImported", &json!({"id": id, "name": "Mine"})).unwrap();
+        t.execute("preset.import", &json!({"paths": [&exported]})).unwrap();
+        assert_eq!(applied(&t), takes.then(|| json!(id)), "{uuid:?}");
+    }
+}
+
 /// Presets that differ only in the file their profile was found by are all kept when they are imported before their
 /// profiles, also after one that doesn't know its file, and also while another profile of that name fills in for all
 /// of them: each finds its own profile once that is imported.

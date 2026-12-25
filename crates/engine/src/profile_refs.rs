@@ -78,15 +78,17 @@ pub(crate) fn take_resolved(settings: &mut Value) -> Option<u128> {
 
 /// Presets that apply the imported profile `id` and keep the fingerprint `old` of its file keep `new` instead, and
 /// resolve against the new version (its Amount rule may have changed): the profile, already in `s`'s list, was
-/// replaced by a new version of its file and kept its id. (Resolving them alone would not do: the name still finds
+/// replaced by a new version of its file and kept its id. One whose UUID rules the new version out keeps `old`, the file
+/// it used. (Resolving them alone would not do: the name still finds
 /// the profile, but a name never replaces a kept fingerprint, and after a rename neither would find it.)
 pub(crate) fn follow_new_version(s: &mut Session, id: &str, old: u128, new: u128) {
+    let Some(profile) = s.lut_profiles.iter().find(|p| p.id == id) else { return };
     // the key under which a preset that applies `id` keeps `old`
     let key_of_old = |p: &lightcraft_develop::Preset| {
         if p.settings.pointer("/profile/id").and_then(Value::as_str) != Some(id) {
             return None;
         }
-        let look = p.settings.pointer("/profile/look")?;
+        let look = p.settings.pointer("/profile/look").filter(|look| !uuid_rules_out(look, &s.lut_profiles, profile))?;
         [FINGERPRINT, FILLS_IN].into_iter().find(|key| fingerprint_at(look, key) == Some(old))
     };
     // (looked for first: `iter_mut` marks the list as changed)
@@ -180,7 +182,6 @@ fn other_app_builtin(name: &str) -> bool {
 fn named<'a>(look: &Value, luts: impl Iterator<Item = &'a LutProfile> + Clone) -> Option<&'a LutProfile> {
     let name = norm(look.get("name").and_then(Value::as_str).unwrap_or_default());
     let group = look.get("group").and_then(Value::as_str).map(norm);
-    let uuid = ref_uuid(look);
     if let Some(p) = luts.clone().find(|p| names_uuid(look, p)) {
         return Some(p);
     }
@@ -188,14 +189,18 @@ fn named<'a>(look: &Value, luts: impl Iterator<Item = &'a LutProfile> + Clone) -
         return None;
     }
     // by name only where one side has no UUID: a profile with another UUID is another profile, whatever its name
-    let other_uuid = |p: &LutProfile| uuid.is_some_and(|u| p.look.as_ref().is_some_and(|l| !l.uuid.is_empty() && !l.uuid.eq_ignore_ascii_case(u)));
-    let same_name: Vec<&LutProfile> = luts.filter(|p| norm(&p.name) == name && !other_uuid(p)).collect();
+    let same_name: Vec<&LutProfile> = luts.filter(|p| norm(&p.name) == name && !has_other_uuid(look, p)).collect();
     same_name.iter().find(|p| group.as_deref() == Some(norm(&p.group).as_str())).or(same_name.first()).copied()
 }
 
 /// Whether `p` has the UUID `look` names.
 fn names_uuid(look: &Value, p: &LutProfile) -> bool {
     ref_uuid(look).is_some_and(|u| p.look.as_ref().is_some_and(|l| l.uuid.eq_ignore_ascii_case(u)))
+}
+
+/// Whether `look` names a UUID and `p` has another one.
+fn has_other_uuid(look: &Value, p: &LutProfile) -> bool {
+    ref_uuid(look).is_some_and(|u| p.look.as_ref().is_some_and(|l| !l.uuid.is_empty() && !l.uuid.eq_ignore_ascii_case(u)))
 }
 
 /// Whether `p` is the profile `look` names, by UUID or by name and group, not a namesake in another group.
@@ -222,16 +227,18 @@ pub fn resolve(look: &Value, luts: &[LutProfile]) -> Resolved {
     if other_app_builtin(&name) { Resolved::OtherAppBuiltIn } else { Resolved::NotImported }
 }
 
-/// Whether `look`'s UUID names an imported profile other than `p`. That one is the reference's profile, whichever file
-/// the reference keeps (a profile replaced by a new version keeps its UUID): a copy of a file without that UUID, or
-/// the profile the preset applied before, doesn't take its place.
-fn uuid_names_another(look: &Value, luts: &[LutProfile], p: &LutProfile) -> bool {
-    ref_uuid(look).is_some() && !names_uuid(look, p) && luts.iter().any(|q| names_uuid(look, q))
+/// Whether `look`'s UUID rules out `p`, whichever file the reference keeps:
+/// - `p` has another UUID, also when its file is the same (a profile keeps its UUID when a file without one replaces
+///   it).
+/// - `p` has none, and an imported profile has the one `look` names (a profile replaced by a new version keeps its
+///   UUID): a copy of a file without that UUID, or the profile the preset applied before, doesn't take its place.
+fn uuid_rules_out(look: &Value, luts: &[LutProfile], p: &LutProfile) -> bool {
+    has_other_uuid(look, p) || ref_uuid(look).is_some() && !names_uuid(look, p) && luts.iter().any(|q| names_uuid(look, q))
 }
 
 /// [`resolve`] for a preset's reference, which may keep the fingerprint of the profile's file it resolved to before
 /// ([`apply`]): the profiles whose file has that fingerprint ([`LutProfile::digest`]) come first.
-/// Of them, only those with the UUID the reference names count when a profile has it ([`uuid_names_another`]). Among
+/// Those its UUID rules out don't count ([`uuid_rules_out`]). Among
 /// several the one the preset applies now (`current`) stays, else name and group decide, else the first. A reference
 /// that none of them is left for keeps `current` while that one's file can't be read, else takes the profile it names,
 /// else the one that filled in before ([`FILLS_IN`]), else is resolved by [`resolve`]. One that keeps a stand-in's
@@ -240,12 +247,12 @@ fn resolve_in(look: &Value, luts: &[LutProfile], current: Option<&str>) -> Resol
     let by_name = std::cell::LazyCell::new(|| named(look, luts.iter()));
     let named_itself = || by_name.filter(|p| names(look, p));
     let of_file = |fp: u128| {
-        let same: Vec<&LutProfile> = luts.iter().filter(|p| p.digest == Some(fp) && !uuid_names_another(look, luts, p)).collect();
+        let same: Vec<&LutProfile> = luts.iter().filter(|p| p.digest == Some(fp) && !uuid_rules_out(look, luts, p)).collect();
         same.iter().copied().find(|p| Some(p.id.as_str()) == current).or_else(|| named(look, same.iter().copied())).or_else(|| same.first().copied())
     };
     // the profile it applies stays while its file can't be read: by its name, a namesake could take its place (its id
     // is all there is to go by meanwhile)
-    let unread = || luts.iter().find(|p| Some(p.id.as_str()) == current && p.digest.is_none() && !uuid_names_another(look, luts, p));
+    let unread = || luts.iter().find(|p| Some(p.id.as_str()) == current && p.digest.is_none() && !uuid_rules_out(look, luts, p));
     let found = is_provisional(look)
         .then(named_itself)
         .flatten()
@@ -363,7 +370,7 @@ pub fn refresh(s: &mut Session) {
         let Some(look) = settings.pointer("/profile/look").filter(|look| !is_provisional(look)) else { return false };
         kept_fingerprint(look)
             .zip(id)
-            .is_some_and(|(fp, id)| luts.iter().any(|p| p.id == id && p.digest == Some(fp) && !uuid_names_another(look, luts, p)))
+            .is_some_and(|(fp, id)| luts.iter().any(|p| p.id == id && p.digest == Some(fp) && !uuid_rules_out(look, luts, p)))
     };
     let stale: Vec<usize> = s
         .presets
@@ -455,6 +462,45 @@ mod tests {
         assert_eq!(resolve(&other, &both), Resolved::Imported("lut:p".into()));
     }
 
+    /// A session with `profile`, whose file has the digest 20, and a preset that applies it: its reference keeps that
+    /// file's fingerprint and names the UUID `AAAA`.
+    fn session_applying(profile: LutProfile) -> crate::Session {
+        let look = json!({"name": "Portra", "group": "Pack A", "uuid": "AAAA", FINGERPRINT: Hash128(20).to_string()});
+        let settings = json!({"profile": {"id": profile.id, "amount": 100.0, "look": look}});
+        let mut s = crate::Session::new();
+        s.lut_profiles = vec![LutProfile { digest: Some(20), ..profile }];
+        s.presets.push(lightcraft_develop::Preset {
+            id: "p".into(),
+            name: "P".into(),
+            group: String::new(),
+            settings,
+            favorite: false,
+            builtin: false,
+        });
+        s
+    }
+
+    /// What `key` of the profile that preset applies is.
+    fn applied(s: &crate::Session, key: &str) -> Option<Value> {
+        s.presets.iter().find(|p| p.id == "p").and_then(|p| p.settings.pointer(&format!("/profile/{key}")).cloned())
+    }
+
+    /// A preset that applies a profile with its file but another UUID than it names doesn't keep it. One whose profile
+    /// had no UUID, and is replaced by a version with another one, doesn't follow it: it keeps the file it used.
+    #[test]
+    fn a_profile_with_another_uuid_is_not_kept_nor_followed() {
+        let mut s = session_applying(look_profile("lut:b", "Portra", "Pack A", "bbbb"));
+        refresh(&mut s);
+        assert_eq!(applied(&s, "id"), None);
+        let mut s = session_applying(look_profile("lut:b", "Portra", "Pack A", ""));
+        refresh(&mut s);
+        assert_eq!(applied(&s, "id"), Some(json!("lut:b")), "no UUID");
+        s.lut_profiles = vec![LutProfile { digest: Some(99), ..look_profile("lut:b", "Portra", "Pack A", "bbbb") }];
+        follow_new_version(&mut s, "lut:b", 20, 99);
+        refresh(&mut s);
+        assert_eq!((applied(&s, "id"), applied(&s, "look/fingerprint")), (None, Some(json!(Hash128(20).to_string()))));
+    }
+
     /// A reference that keeps a fingerprint finds the profile whose file has it, whatever its name and group are now;
     /// among several with the same file the one the preset applies stays, else name and group decide, else the first.
     /// A fingerprint no profile has falls back to the name, and a reference whose profile is gone keeps its
@@ -508,25 +554,12 @@ mod tests {
     /// once that one is imported, also when its file is another version.
     #[test]
     fn refresh_follows_the_uuid_past_a_copy_of_the_old_file() {
-        let with = |p: LutProfile, digest: u128| LutProfile { digest: Some(digest), ..p };
-        let mut s = crate::Session::new();
-        s.lut_profiles = vec![with(look_profile("lut:y", "Portra", "Pack Y", ""), 20)];
-        let look = json!({"name": "Portra", "group": "Pack A", "uuid": "AAAA", FINGERPRINT: Hash128(20).to_string()});
-        let settings = json!({"profile": {"id": "lut:y", "amount": 100.0, "look": look}});
-        s.presets.push(lightcraft_develop::Preset {
-            id: "p".into(),
-            name: "P".into(),
-            group: String::new(),
-            settings,
-            favorite: false,
-            builtin: false,
-        });
-        let applied = |s: &crate::Session| s.presets.iter().find(|p| p.id == "p").and_then(|p| p.settings.pointer("/profile/id").cloned());
+        let mut s = session_applying(look_profile("lut:y", "Portra", "Pack Y", ""));
         refresh(&mut s);
-        assert_eq!(applied(&s), Some(json!("lut:y")), "the copy, while no profile has its UUID");
-        s.lut_profiles.push(with(look_profile("lut:a", "Portra", "Pack A", "aaaa"), 99));
+        assert_eq!(applied(&s, "id"), Some(json!("lut:y")), "the copy, while no profile has its UUID");
+        s.lut_profiles.push(LutProfile { digest: Some(99), ..look_profile("lut:a", "Portra", "Pack A", "aaaa") });
         refresh(&mut s);
-        assert_eq!(applied(&s), Some(json!("lut:a")), "the profile its UUID names");
+        assert_eq!(applied(&s, "id"), Some(json!("lut:a")), "the profile its UUID names");
     }
 
     #[test]
