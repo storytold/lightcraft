@@ -69,7 +69,7 @@
 //! source facts before v18, measured lens shading before v20, missing-metadata smart album
 //! filters before v21, film fields (film notes, film rules and film search tokens) before v25,
 //! DNG origins before v27, Fujifilm recipes before v28, JPEG-only filters before v29, enabled
-//! infrared settings before v30 and country codes before v32.)
+//! infrared settings before v30, sensor promotion history before v31 and country codes before v32.)
 //!
 //! | Version | Written by | Adds |
 //! |---|---|---|
@@ -1391,8 +1391,8 @@ impl Journal {
     /// must upgrade it first: source facts before v18, measured lens shading before v20, smart album
     /// filters on missing metadata before v21, film notes and film rules before v25, DNG origins before v27,
     /// Fujifilm recipes before v28, enabled infrared settings before v30, sensor promotion history before v31,
-    /// and country codes before v32. In this build's format, this always returns false. Other format changes can
-    /// still be written when an upgrade is deferred.
+    /// and country codes before v32. Check each change against its own minimum version. In this build's format,
+    /// this always returns false. Other format changes can still be written when an upgrade is deferred.
     pub fn needs_snapshot_for(&self, ops: &[Op]) -> bool {
         let Some(behind) = self.behind else { return false };
         let facts = behind < SOURCE_FACTS_FORMAT_VERSION;
@@ -1401,8 +1401,8 @@ impl Journal {
         let film = behind < FILM_FORMAT_VERSION;
         let recipe = behind < FUJI_RECIPE_FORMAT_VERSION;
         let infrared = behind < INFRARED_FORMAT_VERSION;
-        let sensor_promotion = behind < SENSOR_PROMOTION_FORMAT_VERSION;
         let code = self.needs_snapshot_for_country_code();
+        let sensor_promotion = behind < SENSOR_PROMOTION_FORMAT_VERSION;
         let mut pending: Vec<_> = ops.iter().collect();
         while let Some(op) = pending.pop() {
             match op {
