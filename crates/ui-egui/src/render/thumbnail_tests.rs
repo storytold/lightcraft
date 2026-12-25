@@ -3802,3 +3802,24 @@ fn the_first_view_waits_for_its_own_pictures_not_background_work() {
     assert!(app.renderer.in_flight() > 0, "background work is still pending");
     assert_eq!(app.renderer.first_view_waiting(), Some(0), "the view is restored");
 }
+
+/// Issue #260: a thumbnail with no picture yet is waited for whoever asked for it and at whatever
+/// priority (a cell drawn by a second caller can leave a lower one recorded), and so are variant
+/// pictures, such as the People view's faces.
+#[test]
+fn the_first_view_waits_for_any_missing_thumbnail_and_its_faces() {
+    let (mut app, work, ctx) = fixture();
+    app.renderer.note_view_drawn(&ctx, ctx.content_rect());
+    crate::panels::grid::request_thumb(&mut app, PhotoId(1), 256, 5);
+    assert!(app.renderer.first_view_waiting().is_some_and(|n| n > 0), "a thumbnail asked for below the grid's priority");
+    let (slot, j) = take_job(&work);
+    finish(&mut app, &work, &ctx, slot, j.run());
+    assert_eq!(app.renderer.first_view_waiting(), Some(0), "it has its picture");
+
+    let face = app.session.thumb_job(PhotoId(1), 256).unwrap();
+    assert!(app.renderer.variant(face).is_none());
+    assert!(app.renderer.first_view_waiting().is_some_and(|n| n > 0), "a face the view shows");
+    let (slot, j) = take_job(&work);
+    finish(&mut app, &work, &ctx, slot, j.run());
+    assert_eq!(app.renderer.first_view_waiting(), Some(0), "the face is in");
+}

@@ -2073,13 +2073,14 @@ impl Renderer {
     }
 
     /// Renders the view on screen still waits for before it shows its first pictures: the loupe's,
-    /// a compare pane's or the second window's frame, or a thumbnail asked for by a cell on screen
-    /// (at [`crate::panels::grid::ON_SCREEN_THUMB_PRIORITY`] or above) that has no picture yet.
-    /// Background work is left out: neighbours' prefetch and look-ahead, a rendered thumbnail
-    /// replacing one already shown (such as a camera preview), cells near the view but off it, the
-    /// filmstrip, variant browsers, scopes and histograms. `None` until the photo view has been
-    /// drawn ([`Self::note_view_drawn`]): before that, nothing asked for is not nothing needed.
-    /// Startup has restored the last view when this is `Some(0)` (issue #260).
+    /// a compare pane's or the second window's frame, a thumbnail that has no picture yet (whoever
+    /// asked for it, at whatever priority: the cells near the view count too, which keeps the rule
+    /// simple), or a variant picture (the People view's faces, a preset browser's). Background
+    /// work is left out: neighbours' prefetch and look-ahead, a rendered thumbnail replacing one
+    /// already shown (such as a camera preview), scopes and histograms. A render that failed is no
+    /// longer waited for: the view shows the failure. `None` until the photo view has been drawn
+    /// ([`Self::note_view_drawn`]): before that, nothing asked for is not nothing needed. Startup
+    /// has restored the last view when this is `Some(0)` (issue #260).
     pub fn first_view_waiting(&self) -> Option<usize> {
         if !self.view_drawn {
             return None;
@@ -2088,8 +2089,8 @@ impl Renderer {
         let ahead = |slot: &Slot| self.requests.get(slot).is_some_and(|r| self.ahead_thumbnails.get(slot) == Some(&r.id));
         let waiting = self
             .pending
-            .iter()
-            .filter(|(slot, (_, priority))| match slot {
+            .keys()
+            .filter(|slot| match slot {
                 Slot::Main
                 | Slot::Preview
                 | Slot::Region
@@ -2098,10 +2099,9 @@ impl Renderer {
                 | Slot::Compare(_)
                 | Slot::CompareRegion(_)
                 | Slot::Second
-                | Slot::SecondTile(_) => true,
-                Slot::Thumb(id) | Slot::ThumbQuick(id) => {
-                    *priority >= crate::panels::grid::ON_SCREEN_THUMB_PRIORITY && !ahead(slot) && !has_picture(*id)
-                }
+                | Slot::SecondTile(_)
+                | Slot::Variant(_) => true,
+                Slot::Thumb(id) | Slot::ThumbQuick(id) => !ahead(slot) && !has_picture(*id),
                 _ => false,
             })
             .count();

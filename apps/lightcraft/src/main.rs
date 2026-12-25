@@ -290,7 +290,10 @@ impl eframe::App for App {
     /// modal/prompt input barriers and queued synthetic or dropped input ahead of the panels.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         self.0.drain_ui_completions(ctx);
-        self.0.raw_input_hook(ctx, raw);
+        match self.2.as_ref().and_then(|window| window.startup.as_ref()) {
+            Some(startup) => note_startup_input(startup, &mut self.0, ctx, raw),
+            None => self.0.raw_input_hook(ctx, raw),
+        }
     }
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.0.perf.host_frame_ms = frame.info().cpu_usage.map(|s| f64::from(s) * 1000.0);
@@ -302,7 +305,7 @@ impl eframe::App for App {
         }
         self.0.ui(ui);
         if let Some(startup) = self.2.as_ref().and_then(|window| window.startup.as_ref()) {
-            note_startup_frame(startup, &self.0, ui.ctx());
+            note_startup_frame(startup, &self.0);
         }
     }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -354,19 +357,34 @@ impl eframe::App for App {
     }
 }
 
+/// The app's raw-input hook, during startup: startup has finished once the user pressed, typed or
+/// scrolled (whatever happens after that is not startup; the pointer only moving over the window is
+/// not input). Looked at before the hook, which takes some input out for the app's own shortcuts
+/// (Shift+Tab, the mouse's back and forward buttons) or holds it back behind a prompt, and after
+/// it, which adds the control channel's.
+fn note_startup_input(startup: &startup_stages::Journal, app: &mut LightcraftApp, ctx: &egui::Context, raw: &mut egui::RawInput) {
+    let host = !startup.finished() && raw.events.iter().any(is_user_input);
+    app.raw_input_hook(ctx, raw);
+    if startup.finished() {
+        return;
+    }
+    let worked = host || raw.events.iter().any(is_user_input);
+    if let Some(how) = startup_end(app.renderer.first_view_waiting(), worked) {
+        startup.finish(how);
+    }
+}
+
 /// After a frame was drawn. Startup restores the last view once the photo view has been drawn
 /// with part of it on screen (`Renderer::note_view_drawn`: before that, asking for nothing is not
 /// needing nothing), and has finished once that view's own pictures are in (background work such
 /// as thumbnails replacing camera previews or neighbours' prefetch doesn't count: see
-/// `Renderer::first_view_waiting`) or the user pressed, typed or scrolled (whatever happens after
-/// that is not startup; the pointer only moving over the window is not input).
-fn note_startup_frame(startup: &startup_stages::Journal, app: &LightcraftApp, ctx: &egui::Context) {
+/// `Renderer::first_view_waiting`); input ends it earlier (`note_startup_input`).
+fn note_startup_frame(startup: &startup_stages::Journal, app: &LightcraftApp) {
     if startup.finished() {
         return;
     }
-    let worked = ctx.input(|i| i.events.iter().any(is_user_input));
     let waiting = app.renderer.first_view_waiting();
-    match startup_end(waiting, worked) {
+    match startup_end(waiting, false) {
         Some(how) => startup.finish(how),
         // a frame with no view (the first one waits for its fonts) is quiet: every start has one
         None if waiting.is_none() => startup.reach_quietly(startup_stages::Stage::DrawingView),
@@ -376,7 +394,7 @@ fn note_startup_frame(startup: &startup_stages::Journal, app: &LightcraftApp, ct
 
 /// After the app's logic ran, with or without a frame: a hidden or minimized window gets no ui
 /// pass, but its renders still arrive here, so startup ends once the view drawn earlier has its
-/// pictures. Input only comes with a frame (`note_startup_frame`).
+/// pictures.
 fn note_startup_tick(startup: &startup_stages::Journal, app: &LightcraftApp) {
     if startup.finished() {
         return;
@@ -1206,7 +1224,7 @@ mod refusal_dialog_tests {
 
 #[cfg(test)]
 mod startup_end_tests {
-    use super::{LightcraftApp, is_user_input, note_startup_frame, note_startup_tick, startup_end, startup_stages};
+    use super::{LightcraftApp, is_user_input, note_startup_frame, note_startup_input, note_startup_tick, startup_end, startup_stages};
 
     /// Issue #260: a window hidden or minimized once its view was drawn gets no ui pass, only
     /// `logic`; startup still ends there when the view's pictures arrive, not when the window is
@@ -1226,7 +1244,7 @@ mod startup_end_tests {
                 app.logic(ui.ctx());
                 note_startup_tick(&journal, &app);
                 app.ui(ui);
-                note_startup_frame(&journal, &app, ui.ctx());
+                note_startup_frame(&journal, &app);
             });
             time += 1.0 / 60.0;
             if app.renderer.first_view_waiting().is_some() {
@@ -1243,6 +1261,37 @@ mod startup_end_tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(journal.finished(), "the pictures arrived while hidden: {:?} still waiting", app.renderer.first_view_waiting());
+    }
+
+    /// Issue #260: input the app's raw-input hook takes for its own shortcuts (Shift+Tab with
+    /// nothing focused, the mouse's back and forward buttons) still ends startup; a pointer only
+    /// moving does not.
+    #[test]
+    fn input_the_app_takes_for_itself_still_ends_startup() {
+        let presses = [
+            egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::SHIFT },
+            egui::Event::PointerButton {
+                pos: egui::pos2(10.0, 10.0),
+                button: egui::PointerButton::Extra1,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let start = |events: Vec<egui::Event>| {
+            let journal = startup_stages::Journal::begin(None, "test", Box::new(|| std::time::Duration::ZERO));
+            let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), lightcraft_ui_egui::Services::default());
+            let view = lightcraft_ui_egui::headless::HeadlessView::new();
+            app.install_framework(&view.ctx);
+            let mut raw = lightcraft_ui_egui::headless::HeadlessView::raw_input(egui::vec2(1200.0, 800.0), 1.0, 0.0, events);
+            note_startup_input(&journal, &mut app, &view.ctx, &mut raw);
+            (journal.finished(), raw.events)
+        };
+        for press in presses {
+            let (finished, left) = start(vec![press.clone()]);
+            assert!(!left.contains(&press), "the app's hook took {press:?} for itself");
+            assert!(finished, "and {press:?} still ended startup");
+        }
+        assert!(!start(vec![egui::Event::PointerMoved(egui::pos2(5.0, 5.0))]).0, "a pointer only moving does not");
     }
 
     /// Issue #260: background work pending (`first_view_waiting` leaves it out) never keeps a

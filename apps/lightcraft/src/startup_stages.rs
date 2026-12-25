@@ -275,9 +275,10 @@ impl Journal {
             }
             state.finished = true;
             self.done.store(true, Ordering::Release);
+            // under the lock: the watchdog's line for this start comes before this one or not at all
+            log::info!("startup: {how} ({} ms after launch)", after.as_millis());
         }
         self.wake.notify_all();
-        log::info!("startup: {how} ({} ms after launch)", after.as_millis());
         let marker = self.marker().take();
         if let Some(Marker { file, path, .. }) = marker {
             // emptied through the locked handle first: a copy that looks between the unlock and
@@ -298,35 +299,49 @@ impl Journal {
         let journal = self.clone();
         let spawned = std::thread::Builder::new().name("lc-startup-watch".into()).spawn(move || {
             let mut watchdog = Watchdog::new((journal.clock)());
-            let mut state = journal.state();
             loop {
-                if state.finished {
-                    return;
+                {
+                    let state = journal.state();
+                    if state.finished {
+                        return;
+                    }
+                    if journal.wake.wait_timeout(state, Watchdog::TICK).unwrap_or_else(PoisonError::into_inner).0.finished {
+                        return;
+                    }
                 }
-                state = journal.wake.wait_timeout(state, Watchdog::TICK).unwrap_or_else(PoisonError::into_inner).0;
-                if state.finished {
-                    return;
-                }
-                let stage = state.stage;
-                // not while holding the lock: logging can block on a slow disk
-                drop(state);
                 match watchdog.observe((journal.clock)()) {
                     Check::Quiet => {}
-                    Check::Report(message) => {
-                        log::warn!("{}", message.with_stage(stage));
-                        // a stage reached quietly is written now that it has lasted
-                        if let Some(stage) = stage {
-                            journal.write_marker(stage, (journal.clock)());
+                    Check::Report(slow) => {
+                        if !journal.report(&slow) {
+                            return;
                         }
                     }
                     Check::Done => return,
                 }
-                state = journal.state();
             }
         });
         if let Err(e) = spawned {
             log::warn!("startup: no watchdog ({e})");
         }
+    }
+
+    /// The watchdog's line for `slow`, and the stage written to the marker (a stage reached
+    /// quietly is written once it has lasted). `false`, with nothing logged: startup is over. The
+    /// check and the line are under the state lock, which [`Self::finish`] logs its end under too,
+    /// so a "still …" line never follows the end.
+    fn report(&self, slow: &SlowStart) -> bool {
+        let stage = {
+            let state = self.state();
+            if state.finished {
+                return false;
+            }
+            log::warn!("{}", slow.with_stage(state.stage));
+            state.stage
+        };
+        if let Some(stage) = stage {
+            self.write_marker(stage, (self.clock)());
+        }
+        true
     }
 }
 
@@ -531,6 +546,17 @@ mod tests {
         std::fs::read_dir(d.join("startup")).map(|e| e.flatten().map(|e| e.path()).collect()).unwrap_or_default()
     }
 
+    /// The marker's text, read through the journal's own handle: on Windows its lock refuses
+    /// reads through any other (as `take_leftovers` reads).
+    fn read_marker(journal: &Journal) -> String {
+        let mut marker = journal.marker();
+        let m = marker.as_mut().unwrap();
+        m.file.rewind().unwrap();
+        let mut text = String::new();
+        (&m.file).read_to_string(&mut text).unwrap();
+        text
+    }
+
     /// Stand-in for a copy that died: its marker stays, its lock is gone.
     fn die(journal: Journal) {
         if let Some(m) = journal.marker.into_inner().unwrap() {
@@ -596,7 +622,7 @@ mod tests {
         second.reach(Stage::Settings);
         let mine = |j: &Journal| j.marker().as_ref().map(|m| m.path.clone()).unwrap();
         assert_ne!(mine(&first), mine(&second), "each start has its own marker");
-        let text = std::fs::read_to_string(mine(&first)).unwrap();
+        let text = read_marker(&first);
         assert!(text.contains(&format!("stage {}", Stage::OpeningLibrary.key())), "the first start's stage is still there");
         assert!(take_leftovers(&d.join("startup")).is_empty(), "both are starts in flight");
         assert_eq!(markers(&d).len(), 2);
@@ -650,13 +676,26 @@ mod tests {
         journal.reach(Stage::FirstFrame);
         journal.reach_quietly(Stage::DrawingView);
         assert_eq!(journal.current(), Some(Stage::DrawingView));
-        let marker = markers(&d).pop().unwrap();
-        let read = || std::fs::read_to_string(&marker).unwrap();
+        let read = || read_marker(&journal);
         assert!(read().contains(Stage::FirstFrame.key()) && !read().contains(Stage::DrawingView.key()), "a quick pass writes nothing");
-        journal.write_marker(Stage::DrawingView, Duration::from_secs(10));
+        let slow = SlowStart { running: Duration::from_secs(10), paused: Duration::ZERO };
+        assert!(journal.report(&slow));
         assert!(read().contains(Stage::DrawingView.key()), "a wait that lasts is written");
         journal.finish("finished");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The watchdog's line never follows the end: once startup has finished, its report says
+    /// nothing and stops it.
+    #[test]
+    fn the_watchdog_says_nothing_after_the_end() {
+        let (_, c) = clock();
+        let journal = Journal::begin(None, "1", c);
+        journal.reach(Stage::OpeningLibrary);
+        let slow = SlowStart { running: Duration::from_secs(10), paused: Duration::ZERO };
+        assert!(journal.report(&slow), "a start still going is reported");
+        journal.finish("finished");
+        assert!(!journal.report(&slow), "a finished one is not");
     }
 
     /// Stages only move forward: a late call for an earlier stage doesn't rewind the record.
@@ -699,9 +738,8 @@ mod tests {
         let (_, c) = clock();
         let journal = Journal::begin(Some(d.clone()), "1.0", c);
         journal.reach(Stage::OpeningLibrary);
-        let marker = markers(&d).pop().unwrap();
-        let text = std::fs::read_to_string(&marker).unwrap();
-        assert!(!text.contains("Jane") && !text.contains(std::path::MAIN_SEPARATOR) && !text.contains(&*d.to_string_lossy()));
+        let text = read_marker(&journal);
+        assert!(!text.is_empty() && !text.contains("Jane") && !text.contains(std::path::MAIN_SEPARATOR) && !text.contains(&*d.to_string_lossy()));
         journal.finish("finished");
         let _ = std::fs::remove_dir_all(&d);
     }
