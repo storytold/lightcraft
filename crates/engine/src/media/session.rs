@@ -1119,8 +1119,8 @@ impl crate::Session {
     /// ([`Session::source_info`], read before another photo can push it out of the cache): the
     /// ones not in memory are decoded in parallel, so a selection costs about one decode per core,
     /// not one after another. In the order of `asked`. Callers pass a few at a time (all of them are
-    /// held decoded until this returns; a read the camera profiles changed under is made again, and is an error when
-    /// that is caught too). Each photo is read as its develop settings (when given)
+    /// held decoded until this returns; a read the camera profiles changed under is made again, from the file when it
+    /// was served from memory, and is an error when that is caught too). Each photo is read as its develop settings (when given)
     /// would have it: the camera profile and the hot-pixel setting a source is decoded with come
     /// from them.
     pub(crate) fn sources_with(
@@ -1136,7 +1136,7 @@ impl crate::Session {
             .zip(reads)
             .map(|(r, read)| {
                 // (the ones the camera profiles changed under are read again here, one by one)
-                let r = r.and_then(|r| read_fitting(r, || read.load()));
+                let r = r.and_then(|r| read_fitting(r, || read.load_again(&mut self.media, level)));
                 let FrameRead { id, photo, learns, stores, .. } = read;
                 let r = r.map(|r| {
                     let image = r.image.clone();
@@ -1261,7 +1261,17 @@ impl FrameRead {
 
     /// Decode the source.
     pub fn load(&self) -> Result<super::source::DecodedSource, String> {
-        let mut r = self.source.clone().ok_or_else(|| "no such photo".to_string())?;
+        self.load_from(self.source.clone())
+    }
+
+    /// [`Self::load`] after the camera profiles changed: where to read from is worked out again, so a decode in memory
+    /// that they caught is not served once more (the cache lets go of it first).
+    fn load_again(&self, media: &mut crate::media::MediaCache, level: SourceLevel) -> Result<super::source::DecodedSource, String> {
+        self.load_from(self.photo.as_deref().map(|p| media.source_ref(p, level)))
+    }
+
+    fn load_from(&self, source: Option<SourceRef>) -> Result<super::source::DecodedSource, String> {
+        let mut r = source.ok_or_else(|| "no such photo".to_string())?;
         if self.other_profile {
             without_proxy(&mut r)?;
         }

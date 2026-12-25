@@ -538,6 +538,26 @@ mod tests {
         caught.store(2, SeqCst);
         assert!(session.wb_source_now(raw, true).is_err(), "the second read was caught too");
         assert!(session.media.get(raw, level).is_none());
+        // a raw in memory, caught by a profile saved while another photo of the batch is decoded: read from its file
+        // again (once), not served from the decode in memory
+        let other = {
+            let mut photo = (**session.catalog.photo(raw).unwrap()).clone();
+            photo.id = lightcraft_catalog::PhotoId(session.catalog.photos().map(|p| p.id.0).max().unwrap_or(0) + 1);
+            let id = photo.id;
+            session.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+            id
+        };
+        caught.store(0, SeqCst);
+        assert!(session.sources_with(&[(raw, None)], level).remove(0).1.is_ok());
+        assert!(session.media.get(raw, level).is_some(), "in memory");
+        let before = reads.load(SeqCst);
+        caught.store(1, SeqCst);
+        let batch = session.sources_with(&[(raw, None), (other, None)], level);
+        assert!(batch.iter().all(|(_, r)| r.is_ok()), "the profiles changed once");
+        let from_file = batch[0].1.as_ref().unwrap().1.as_shot_temp;
+        assert!(from_file >= 5000.0 + before as f64, "the raw in memory was read again, not served as it was");
+        session.media.forget(raw);
+        session.media.forget(other);
     }
 
     /// Through the loads themselves: a new profile is saved while they read the file.
