@@ -527,6 +527,8 @@ mod tests {
             collection_content: Vec::new(),
             warnings: Vec::new(),
             skipped: Vec::new(),
+            keywords_read: true,
+            captions_read: true,
         }
     }
 
@@ -578,6 +580,8 @@ mod tests {
                 collection_content: Vec::new(),
                 warnings: Vec::new(),
                 skipped: Vec::new(),
+                keywords_read: true,
+                captions_read: true,
             },
             normal: Prepared::default(),
             index: ImportIndex::default(),
