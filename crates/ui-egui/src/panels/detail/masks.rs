@@ -481,12 +481,17 @@ pub(super) fn region_overlay(
         if !(editing_this || shown) {
             continue;
         }
-        let fill = Color32::from_rgba_unmultiplied(56, 56, 56, fill_alpha);
-        paint_plate(p, Spot { rect: label, side }, rect, fill, caret);
-        p.galley(label.min + pad, galley, color);
-        let check = confirm.as_ref().map(|_| confirm_button(label, pad));
+        // a face panned wholly out of view while its name is edited keeps its name box, but not its label or ✓: a long
+        // name would reach into view, over someone else's
+        let in_view = rect.intersects(clip);
+        if in_view {
+            let fill = Color32::from_rgba_unmultiplied(56, 56, 56, fill_alpha);
+            paint_plate(p, Spot { rect: label, side }, rect, fill, caret);
+            p.galley(label.min + pad, galley, color);
+        }
+        let check = confirm.as_ref().filter(|_| in_view).map(|_| confirm_button(label, pad));
         let mut label_stop = None;
-        if is_face && live.is_none() {
+        if is_face && in_view && live.is_none() {
             // a click on the label opens the name box, filled with the name or the guess (the ✓ is its own button)
             let text_part = check.map_or(label, |c| Rect::from_min_max(label.min, pos2(c.left() - 2.0, label.bottom())));
             let resp = Hit::new(&format!("regionLabel:{index}"), crate::i18n::tr("Click to name this face")).show_at(ui, text_part);
@@ -1788,6 +1793,84 @@ mod region_drag_tests {
         assert_eq!(labels[0], alone, "the names out of view take no room from the one in view");
         for ((rect, shown), b) in labels.iter().zip(&screen).skip(1) {
             assert!(!(*shown && rect.intersects(canvas)), "the name of the face at {b:?} shows in view, at {rect:?}");
+        }
+    }
+
+    /// A face panned wholly out of view while its name is edited keeps its name box, with what is in it, but not its
+    /// label or ✓, which a long name would bring into view. They are back when the face is.
+    #[test]
+    fn an_edited_name_out_of_view_keeps_only_its_name_box() {
+        let long = "Anna Maria Margareta von Hohenzollern";
+        let canvas = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 400.0));
+        let upright = lightcraft_pipeline::geometry::Frame::new(100, 100, &DevelopSettings::default(), true);
+        let mut photo = lightcraft_catalog::Photo::new(
+            lightcraft_catalog::PhotoId(1),
+            lightcraft_catalog::Source::Demo { scene: 0 },
+            "a.jpg",
+            "JPEG",
+            100,
+            100,
+            "2026-10-01T00:00:00",
+        );
+        // (at 180..220 px across until panned)
+        let rect = lightcraft_geom::Rect { x0: 0.45, y0: 0.45, x1: 0.55, y1: 0.55 };
+        photo.meta.regions = vec![lightcraft_meta::Region { rect, kind: lightcraft_meta::RegionKind::Face, name: None, description: None }];
+        let guess = crate::panels::faces::Hint { suggestion: Some((long.into(), 0.9)), candidates: Vec::new() };
+        let hints = crate::panels::faces::Hints { by_index: [(0, guess)].into_iter().collect() };
+        let (label, check) = (egui::Id::unique("regionLabel:0"), egui::Id::unique("regionConfirm:0"));
+        // panned just past the right edge, and just past the left one (where the ✓, at the label's right end, is in view)
+        for pan in [225.0, -225.0] {
+            let ctx = egui::Context::default();
+            crate::theme::install_fonts(&ctx);
+            crate::theme::apply(&ctx);
+            crate::LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default()).install_framework(&ctx);
+            let mut editing: Option<crate::state::NameEdit> = None;
+            let mut frame = |pan: f32, events: &[egui::Event]| {
+                let map = CanvasMap::new(&upright, canvas.translate(vec2(pan, 0.0)));
+                let mut edit = None;
+                let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(canvas), events: events.to_vec(), ..Default::default() }, |ui| {
+                    egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+                        let p = ui.painter_at(canvas);
+                        let regions = RegionContext {
+                            photo: &photo,
+                            orient: lightcraft_geom::Orientation::Normal,
+                            hints: Some(&hints),
+                            people: &[],
+                            setup: crate::panels::faces::Setup::Running,
+                            movable: true,
+                        };
+                        edit = region_overlay(ui, &p, &map, &regions, &mut editing);
+                    });
+                });
+                output.textures_delta.clear();
+                (edit, editing.as_ref().map(|e| e.text.clone()))
+            };
+            let there = |id: egui::Id| ctx.read_response(id).is_some();
+            frame(0.0, &[]);
+            frame(0.0, &[]);
+            // a click on the label opens the name box with the guess in it
+            let at = ctx.read_response(label).expect("the label is there").rect.center();
+            frame(0.0, &[egui::Event::PointerMoved(at)]);
+            let [down, up] = click(at);
+            frame(0.0, &[down]);
+            frame(0.0, &[up]);
+            assert_eq!(frame(0.0, &[]).1.as_deref(), Some(long), "the name box is open");
+            // out of view: only the name box is left
+            frame(pan, &[]);
+            assert_eq!(frame(pan, &[]).1.as_deref(), Some(long), "panned by {pan}: the name box stays, with its text");
+            assert!(!there(label), "panned by {pan}: no label");
+            assert!(!there(check), "panned by {pan}: no ✓");
+            // back in view, the ✓ is too; out again, the name box still takes Return
+            frame(0.0, &[]);
+            assert!(there(check), "back from {pan}: the ✓ is there again");
+            frame(pan, &[]);
+            let enter =
+                egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+            let edits = [frame(pan, &[enter]).0, frame(pan, &[]).0];
+            assert!(
+                edits.iter().any(|e| matches!(e, Some(RegionEdit::Name(0, name)) if name == long)),
+                "panned by {pan}: Return in the name box names the face"
+            );
         }
     }
 
