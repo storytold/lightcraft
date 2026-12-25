@@ -524,9 +524,10 @@ fn pano_info(
     info
 }
 
-/// Which figure set the merge's memory when `limit` says memory held the panorama ([`pano_info`]).
+/// Which measured figure set the merge's memory when `limit` says memory held the panorama
+/// ([`pano_info`]); `None` when the allowance was only the 8 GiB estimate (nothing measured).
 fn memory_bound(limit: Option<&str>, memory: Memory) -> Option<&'static str> {
-    (limit == Some("memory")).then_some(match memory.limit {
+    (limit == Some("memory") && memory.known).then_some(match memory.limit {
         Limit::Free { .. } => "available",
         Limit::Total => "total",
     })
@@ -1090,6 +1091,9 @@ mod tests {
         for other in [None, Some("asked"), Some("size")] {
             assert_eq!(super::memory_bound(other, free), None);
         }
+        let guess = super::merge_room(None, None, BUDGET);
+        assert!(!guess.known);
+        assert_eq!(super::memory_bound(Some("memory"), guess), None, "an estimate is not a measured figure");
     }
 
     #[test]

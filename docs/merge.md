@@ -189,8 +189,8 @@ RGB space.
   resolution (so `maxMegapixels: 20` with 50 MP fitting in memory and 100 MP of photos says `"asked"`); otherwise
   `"size"`, the 512 MP or 65,000 px cap. When `limit` is `"memory"`, `memoryBound` says which figure set the merge's
   memory: `"available"` (three quarters of the memory free when the merge started; closing other apps can raise it) or
-  `"total"` (the share of this computer's total memory); it is `null` otherwise, and the completion message and the
-  result dialog tell the two apart. It is made no smaller than its floor: 40 MP, or the smaller `maxMegapixels` asked for (a positive `maxMegapixels` below 0.1 is refused:
+  `"total"` (the share of this computer's measured total memory); it is `null` otherwise, also when only the 8 GiB
+  estimate held it (nothing measured). The completion message and the result dialog tell the two measured cases apart. It is made no smaller than its floor: 40 MP, or the smaller `maxMegapixels` asked for (a positive `maxMegapixels` below 0.1 is refused:
   the stitch keeps no smaller size limit), or the panorama's own size when that is less (its canvas at the photos'
   resolution, known once the stitch has laid it out from the registered photos), even under 0.1 MP. The memory
   check before projection includes every decoded frame still held. A refusal reports the peak and the applicable
