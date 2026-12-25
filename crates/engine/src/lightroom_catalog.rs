@@ -10,7 +10,7 @@ use std::sync::{
 
 use crate::lightroom_sqlite::{Database, FileSource, LiveTable, Value as SqlValue};
 use lightcraft_catalog::{Album, Flag, Op, Photo, PhotoId, Source};
-use lightcraft_geom::{Affine, Orientation, Point, Rect};
+use lightcraft_geom::Orientation;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -987,8 +987,7 @@ fn mapped_settings(
     text: &str,
     target: crate::crs::Target,
     aspect: f64,
-    orientation: Orientation,
-    stored_aspect: f64,
+    frame: Option<crate::sidecar::StoredFrame>,
     user: Orientation,
 ) -> Result<MappedSettings, String> {
     use crate::crs::CROP_FIELDS;
@@ -1040,8 +1039,9 @@ fn mapped_settings(
         alias_legacy_brush(v);
     }
     // Mask edges are fractions of the stored image, like the crop's, so radii go to long-edge units
-    // with its aspect: `aspect` is the photo's in LightCraft, which is the shown one for a photo
-    // already in the library and only stands in when the catalog has no file size.
+    // with its aspect: `aspect` only stands in when the catalog gives no usable frame.
+    let orientation = frame.as_ref().map(|f| f.orientation).unwrap_or_default();
+    let stored_aspect = frame.as_ref().map(|f| f.width / f.height).unwrap_or(aspect);
     let mask_aspect = if stored_aspect.is_finite() && stored_aspect > 0.0 { stored_aspect } else { aspect };
     let (mut partial, mut unknown) = crate::crs::to_partial_report(&props, Some(&values), target, mask_aspect);
     // The empty placeholders above only mark the crop invalid; they are not fields LightCraft failed to map.
@@ -1051,10 +1051,27 @@ fn mapped_settings(
     if invalid_switch && let Some(fields) = partial.as_object_mut() {
         fields.remove("crop");
     }
+    // a crop in an unknown stored frame is held and reported, never read as if the photo were upright
+    let mut sc = crate::sidecar::SidecarData { develop: Some(crate::sidecar::DevelopPatch::Partial(partial)), ..Default::default() };
+    sc.prepare_frame(frame);
+    unknown.extend(catalog_notes(&sc.warnings));
+    let Some(crate::sidecar::DevelopPatch::Partial(mut partial)) = sc.develop else {
+        return Err("catalog develop settings unavailable".into());
+    };
     // the crop is in the photo's turned frame like the masks, whether the row is edited or untouched
-    let frame = in_photo_frame(orientation, user);
-    catalog_crop(&mut partial, frame, stored_aspect);
-    catalog_masks(&mut partial, frame);
+    let turned = in_photo_frame(orientation, user);
+    if let Some(frame) = sc.frame {
+        crate::crs::crop_in_frame(&mut partial, turned, frame.width / frame.height);
+    }
+    catalog_masks(&mut partial, turned);
+    // (Upright's analysis record is one note, below, not a field each)
+    unknown.retain(|name| !name.starts_with("Upright"));
+    // Lightroom's saved Upright isn't kept from catalogs yet: how a catalog encodes it, and whether
+    // its orientation agrees with the decoded file, haven't been checked on a real catalog (issue
+    // #205). The mode is solved again, and the report says what was lost.
+    if let Some(mode) = crate::crs::upright_at_risk(&props) {
+        unknown.push(catalog_upright_note(mode));
+    }
     if deferred > 0 {
         unknown.push("Deferred Lightroom adjustments (-999999)".into());
     }
@@ -1181,34 +1198,41 @@ fn lightroom_orientation(code: &str) -> Option<Orientation> {
     ALL.into_iter().find(|&o| code.chars().eq([corner(o, 0.0, 0.0), corner(o, 1.0, 0.0)]))
 }
 
-/// Lightroom's crop in LightCraft's frame. `crs` gives the crop's top-left (`CropLeft`, `CropTop`)
-/// and bottom-right (`CropRight`, `CropBottom`) corners on the stored image (before orientation and
-/// straightening), normalized to its size, plus a straighten angle that turns the other way to
-/// LightCraft's. LightCraft's crop is a rectangle in the oriented image rotated by `angle` about its
-/// centre, normalized to the oriented image's size, so the corners go through the orientation and
-/// then the rotation; `stored_aspect` (width / height of the stored image) matters once the
-/// rectangle turns. On a real catalog this reproduced the frame aspect of all 223 straightened crops
-/// in Lightroom's exports within 1%.
-fn catalog_crop(partial: &mut Value, orientation: Orientation, stored_aspect: f64) {
-    let Some(geometry) = partial.pointer_mut("/crop/geometry").and_then(Value::as_object_mut) else { return };
-    let edge = |k: &str| geometry.get("rect").and_then(|r| r.get(k)).and_then(Value::as_f64);
-    let (Some(x0), Some(y0), Some(x1), Some(y1)) = (edge("x0"), edge("y0"), edge("x1"), edge("y1")) else { return };
-    let lightroom_angle = geometry.get("angle").and_then(Value::as_f64).unwrap_or(0.0);
-    if orientation == Orientation::Normal && lightroom_angle == 0.0 {
-        return;
+/// How a catalog import reports Lightroom Upright geometry it doesn't carry over.
+fn catalog_upright_note(mode: crate::import::ImportUprightMode) -> String {
+    match mode {
+        crate::import::ImportUprightMode::Guided => "Upright (Guided: Lightroom's guides aren't read)".into(),
+        _ => "Upright (Lightroom's saved geometry, solved again: not read from catalogs yet)".into(),
     }
-    let w = if stored_aspect.is_finite() && stored_aspect > 0.0 { stored_aspect } else { 1.0 };
-    let (ow, oh) = if orientation.swaps_axes() { (1.0, w) } else { (w, 1.0) };
-    // a mirror turns the straighten the other way too
-    let angle = if orientation.to_parts().0 { lightroom_angle } else { -lightroom_angle };
-    let to_rotated = Affine::rotate_about(angle.to_radians(), Point::new(ow / 2.0, oh / 2.0));
-    let corner = |x: f64, y: f64| {
-        let (u, v) = orientation.map(x * w, y, w, 1.0);
-        to_rotated.apply(Point::new(u, v))
-    };
-    let r = Rect::from_points(corner(x0, y0), corner(x1, y1));
-    geometry.insert("rect".into(), json!({"x0": r.x0 / ow, "y0": r.y0 / oh, "x1": r.x1 / ow, "y1": r.y1 / oh}));
-    geometry.insert("angle".into(), json!(angle));
+}
+
+/// The stored image's aspect when the catalog states a usable one, else that of `p` as shown.
+fn aspect_or_shown(stored_aspect: f64, p: &Photo) -> f64 {
+    if stored_aspect.is_finite() && stored_aspect > 0.0 { stored_aspect } else { p.width.max(1) as f64 / p.height.max(1) as f64 }
+}
+
+/// Put what row `id` couldn't carry over in the report, each named once.
+fn note_unmapped(unmapped: &mut BTreeMap<i64, Vec<String>>, id: i64, mut notes: Vec<String>) {
+    let mut seen = HashSet::new();
+    notes.retain(|n| seen.insert(n.clone()));
+    if !notes.is_empty() {
+        unmapped.insert(id, notes);
+    }
+}
+
+/// The catalog report's names for what an XMP packet's import diagnostics say wasn't carried over.
+fn catalog_notes(warnings: &[crate::import::ImportWarning]) -> Vec<String> {
+    use crate::import::ImportWarningCode as C;
+    warnings
+        .iter()
+        .flat_map(|w| match w.code {
+            C::CameraProfile => vec!["CameraProfile".to_string()],
+            C::UprightGeometry => vec![catalog_upright_note(w.mode.unwrap_or(crate::import::ImportUprightMode::Unknown))],
+            C::UnmappedXmp => w.fields.clone(),
+            // bookkeeping that changes nothing in the picture
+            C::SkippedXmpMetadata => Vec::new(),
+        })
+        .collect()
 }
 
 /// The catalog's orientation (the stored image to the photo as Lightroom shows it), then the
@@ -1660,8 +1684,11 @@ struct XmpShape {
     offline: bool,
     /// Lightroom marks the photo untouched: its packet states Lightroom's defaults, and only its metadata applies
     untouched: bool,
+    /// the stored image the packet's crop refers to, when the catalog states it
+    crop_frame: Option<crate::sidecar::StoredFrame>,
 }
 
+/// Returns what merging did and what the packet's develop settings couldn't carry over ([`catalog_notes`]).
 fn merge_catalog_xmp(
     p: &mut Photo,
     xmp: &str,
@@ -1669,8 +1696,8 @@ fn merge_catalog_xmp(
     shape: XmpShape,
     luts: &[crate::cmd::lut_profiles::LutProfile],
     now: &str,
-) -> Result<crate::sidecar::Merged, String> {
-    let XmpShape { orientation, stored_aspect, offline, untouched } = shape;
+) -> Result<(crate::sidecar::Merged, Vec<String>), String> {
+    let XmpShape { orientation, stored_aspect, offline, untouched, crop_frame } = shape;
     let mut sc = crate::sidecar::parse_sidecar_with(xmp, crate::crs::Target::for_photo(p), frame)?;
     if untouched {
         sc.develop = None;
@@ -1692,11 +1719,18 @@ fn merge_catalog_xmp(
         strip_xmp_sentinels(partial);
         catalog_xmp_masks(partial, in_photo_frame(orientation, p.develop.orientation), stored_aspect, p);
     }
+    // Catalog XMP crops use the same stored frame as the develop row, even when that row is missing,
+    // invalid or contains no crop fields. Catalog Upright encoding remains unverified: keep its
+    // warning and solve the mode again rather than accepting a sidecar transform.
+    sc.upright = None;
+    sc.prepare_frame(crop_frame);
+    // (an untouched photo takes none of its packet's develop settings, so none are lost)
+    let notes = if untouched { Vec::new() } else { catalog_notes(&sc.warnings) };
     let merged = crate::sidecar::merge_into(p, &sc, luts, now);
     if upright {
         std::mem::swap(&mut p.width, &mut p.height);
     }
-    Ok(merged)
+    Ok((merged, notes))
 }
 
 /// When the catalog's packet for `p` was read into it (`read`; [`crate::sidecar::merge_into`] records the profile the
@@ -1944,8 +1978,17 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         // (not a record an earlier row of this import added: it is this import's own, put back to its start above)
         let reset = !staged_record && existing_id.is_some_and(|id| !just_imported.contains(&id)) && update_existing && src.untouched;
         kept &= !back_to_library_import_look(&mut p, reset, existing_id.and_then(|id| s.catalog.photo(id)));
-        let orientation = lightroom_orientation(text(&src.image, "orientation")).unwrap_or_default();
+        // what the XMP and the develop settings couldn't carry over, each named once
+        let mut notes: Vec<String> = Vec::new();
+        let catalog_orientation = lightroom_orientation(text(&src.image, "orientation"));
+        let orientation = catalog_orientation.unwrap_or_default();
         let stored_aspect = number(&src.image, "fileWidth") as f64 / number(&src.image, "fileHeight") as f64;
+        // the stored image the crop edges refer to, from the catalog row alone (`p` may be offline or swapped)
+        let crop_frame = catalog_orientation.map(|orientation| crate::sidecar::StoredFrame {
+            orientation,
+            width: number(&src.image, "fileWidth") as f64,
+            height: number(&src.image, "fileHeight") as f64,
+        });
         let mut read_xmp = false;
         if !src.xmp.is_empty() {
             let stored_frame = s.xmp.region_frame;
@@ -1955,11 +1998,14 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                 || (orientation.swaps_axes()
                     && p.width != p.height
                     && (i64::from(p.width), i64::from(p.height)) == (number(&src.image, "fileWidth"), number(&src.image, "fileHeight")));
-            let shape = XmpShape { orientation, stored_aspect, offline: stored_sized, untouched: src.untouched };
+            let shape = XmpShape { orientation, stored_aspect, offline: stored_sized, untouched: src.untouched, crop_frame };
             let before = p.develop.profile.clone();
             match merge_catalog_xmp(&mut p, &src.xmp, stored_frame, shape, &s.lut_profiles, &now) {
-                Ok(merged) => {
+                Ok((merged, xmp_notes)) => {
                     read_xmp = true;
+                    if !keep_develop {
+                        notes.extend(xmp_notes);
+                    }
                     kept = crate::presets::still_kept(kept, &before, &p.develop.profile, merged.kept_own_profile);
                 }
                 Err(e) => warnings.push(format!("image {} XMP: {e}", src.source_id)),
@@ -1987,12 +2033,15 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             match mapped_settings(
                 &src.settings,
                 crate::crs::Target::for_photo(&p),
-                p.width.max(1) as f64 / p.height.max(1) as f64,
-                orientation,
-                stored_aspect,
+                aspect_or_shown(stored_aspect, &p),
+                crop_frame,
                 p.develop.orientation,
             ) {
-                Ok(MappedSettings { partial, .. }) if src.untouched => untouched_crop(&mut p, &partial, &now),
+                Ok(MappedSettings { partial, unknown, .. }) if src.untouched => {
+                    untouched_crop(&mut p, &partial, &now);
+                    // only its crop applies: one held for an unknown frame would be lost silently
+                    notes.extend(unknown.into_iter().filter(|n| n.starts_with("Crop (")));
+                }
                 Ok(MappedSettings { partial, unknown, preserve_crop }) => {
                     // Parsed develop text is authoritative for its mapped settings. Start those at
                     // camera defaults after applying XMP, which also carries metadata and spots.
@@ -2002,13 +2051,12 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                     kept = crate::presets::still_kept(kept, &p.develop.profile, &next.profile, fitted);
                     p.develop = Arc::new(next);
                     p.edited = Some(now.clone());
-                    if !unknown.is_empty() {
-                        unmapped.insert(src.source_id, unknown);
-                    }
+                    notes.extend(unknown);
                 }
                 Err(e) => warnings.push(format!("image {} settings: {e}", src.source_id)),
             }
         }
+        note_unmapped(&mut unmapped, src.source_id, notes);
         if keep_develop {
             (p.develop, p.edited, p.sidecar_read_profile) = previous_develop;
             // (nothing was carried onto the record's own settings: what it has is what it had, the file step's for a
@@ -2169,6 +2217,9 @@ fn library_row_start(
             return false;
         }
         let props = lightcraft_meta::parse_xmp(&src.xmp).map(|d| d.properties).unwrap_or_default();
+        if crate::crs::has_saved_upright_transform(&props) {
+            return true;
+        }
         let nothing = |field: &String| crate::crs::gives_nothing(&props, field);
         crate::sidecar::parse_sidecar(&src.xmp, crate::crs::Target::for_photo(stored)).is_ok_and(|sc| match &sc.develop {
             Some(crate::sidecar::DevelopPatch::Full(_)) => true,

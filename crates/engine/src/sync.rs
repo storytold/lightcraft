@@ -39,7 +39,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use lightcraft_catalog::{Catalog, Filter, Op, Photo, PhotoId, Sort, Source};
 use serde::{Deserialize, Serialize};
@@ -61,6 +61,80 @@ pub enum SyncMode {
 
 /// The largest XMP sidecar read when looking for metadata updates; a bigger one is skipped.
 const MAX_SIDECAR_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Reuse a scan's frame probe only while the file's size and modification time still match.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FrameProbes {
+    frames: Arc<Mutex<HashMap<String, (FileStamp, ProbeInfo)>>>,
+    held: Arc<Mutex<HashMap<PhotoId, HeldCrop>>>,
+}
+
+#[derive(Clone, Debug)]
+struct HeldCrop {
+    path: String,
+    source: Option<FileStamp>,
+    crop: serde_json::Value,
+}
+
+/// A file's size and modification time, as the worker saw them before it probed the file. A held crop
+/// is acknowledged for that state of the file, whatever the file is by the time the step is applied.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileStamp {
+    len: u64,
+    modified: std::time::SystemTime,
+}
+
+impl FileStamp {
+    fn read(path: &str) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        Some(Self { len: meta.len(), modified: meta.modified().ok()? })
+    }
+}
+
+impl FrameProbes {
+    fn acknowledged(&self, id: PhotoId, path: &str, crop: &serde_json::Value) -> bool {
+        let source = FileStamp::read(path);
+        self.held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&id)
+            .is_some_and(|held| held.path == path && held.source == source && &held.crop == crop)
+    }
+
+    /// Remember that `crop` of photo `id` was held with its file as `source` (a stamp taken on the worker, before the
+    /// file's frame was probed). Without a stamp nothing says which file was checked, so the crop stays unacknowledged.
+    fn acknowledge(&self, id: PhotoId, path: String, source: Option<FileStamp>, crop: serde_json::Value) {
+        let Some(source) = source else { return };
+        let mut held = self.held.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        held.insert(id, HeldCrop { path, source: Some(source), crop });
+    }
+
+    fn probe(&self, probe: Option<crate::media::FileProbe>) -> Option<crate::media::FileProbe> {
+        let probe = probe?;
+        let cache = self.clone();
+        Some(Arc::new(move |path| {
+            let stamp = FileStamp::read(path);
+            if let Some(stamp) = &stamp
+                && let Some((saved, info)) = cache.frames.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(path)
+                && saved == stamp
+            {
+                return Ok(info.clone());
+            }
+            let info = probe(path)?;
+            if let Some(stamp) = stamp
+                && FileStamp::read(path).as_ref() == Some(&stamp)
+                && info.stored_frame().is_some()
+            {
+                let mut frames = cache.frames.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                // Keep geometry only, even when a custom host supplied its full import probe.
+                // Entries belong to catalogued sources and are dropped on a library switch.
+                let geometry = ProbeInfo { width: info.width, height: info.height, frame_orientation: info.frame_orientation, ..Default::default() };
+                frames.insert(path.to_string(), (stamp, geometry));
+            }
+            Ok(info)
+        }))
+    }
+}
 
 /// How far a scan is: the folders and files listed so far (the walk, which comes first and on a
 /// network share can take minutes), the folder's files probed ([`ScanProgress`], whose `cancel`
@@ -111,6 +185,9 @@ pub struct SyncInput {
     /// The library as it is now (the one the scan looks files up in): for those photos, their
     /// sidecars' names and the colour label names a sidecar may use.
     labels: Arc<Catalog>,
+    /// The session's file probe lets sidecars use the file's orientation for crops and saved Upright.
+    probe: Option<crate::media::FileProbe>,
+    frames: FrameProbes,
     /// The library's imported profiles, which a sidecar's settings are read in as Read Metadata from File reads them
     /// ([`crate::sidecar::merge_into`]).
     luts: Arc<[crate::cmd::lut_profiles::LutProfile]>,
@@ -147,6 +224,8 @@ pub struct FolderChanges {
     /// The probes of the new files, kept for the import that follows.
     #[serde(skip)]
     probes: HashMap<String, ProbeInfo>,
+    #[serde(skip)]
+    frames: FrameProbes,
     /// The folder's photos as the scan saw them: the scan is current while they are the same
     /// records (any change to one replaces it in the catalog).
     ///
@@ -228,6 +307,8 @@ pub struct SyncReport {
     pub read: usize,
     /// (path or photo, why) for what couldn't be done.
     pub failed: Vec<(String, String)>,
+    /// What sidecars said that couldn't be carried over in full (as for import).
+    pub warnings: Vec<crate::import::ImportWarning>,
     /// Another library was opened before the end: what was left of the work was dropped.
     pub library_changed: bool,
     /// Photos whose sidecar was read and that kept their own profile (the one it names is made for another camera).
@@ -261,6 +342,8 @@ impl SyncInput {
         }
         let (scan, _) = ScanInput::new(s, &[path.to_string()]);
         let labels = scan.library();
+        let frames = s.sync_frames.clone();
+        let probe = frames.probe(s.media.frame_probe.clone().or_else(|| s.media.file_probe.clone()));
         let detector_edits = ids.iter().filter_map(|id| s.detector_region_edits.get(id).map(|n| (*id, *n))).collect();
         let luts = s.lut_profiles.clone().into();
         s.folder_scans.begun += 1;
@@ -275,6 +358,8 @@ impl SyncInput {
             labels,
             luts,
             detector_edits,
+            probe,
+            frames,
         })
     }
 
@@ -296,7 +381,7 @@ pub fn scan_with(input: SyncInput, progress: &SyncProgress) -> FolderChanges {
 
 /// Like [`scan_with`], with an explicit choice of checks for known photos.
 pub fn scan_with_mode(input: SyncInput, progress: &SyncProgress, mode: SyncMode) -> FolderChanges {
-    let SyncInput { folder, number, scan, ids, naming, region_frame, labels, luts, detector_edits } = input;
+    let SyncInput { folder, number, scan, ids, naming, region_frame, labels, luts, detector_edits, probe, frames } = input;
     let seen: Vec<Arc<Photo>> = ids.iter().filter_map(|id| labels.photo(*id)).map(Arc::clone).collect();
     if !cfg!(target_arch = "wasm32") && !Path::new(&folder).is_dir() {
         progress.listed.store(true, std::sync::atomic::Ordering::Release);
@@ -339,12 +424,17 @@ pub fn scan_with_mode(input: SyncInput, progress: &SyncProgress, mode: SyncMode)
     let listing = &listing;
     // (no threads on the web: one after the other there)
     #[cfg(target_arch = "wasm32")]
-    let (out, checks) = (crate::import::scan_files(scan, files, &progress.files), check_photos(&photos, (&labels, &luts), listing, progress));
+    let (out, checks) = (
+        crate::import::scan_files(scan, files, &progress.files),
+        check_photos(&photos, (&labels, &luts), listing, probe.as_ref(), &frames, progress),
+    );
     #[cfg(not(target_arch = "wasm32"))]
     let (out, checks) = std::thread::scope(|sc| {
         let photos = &photos;
         let library = (&*labels, &*luts);
-        let checks = sc.spawn(move || check_photos(photos, library, listing, progress));
+        let probe = probe.as_ref();
+        let frames = &frames;
+        let checks = sc.spawn(move || check_photos(photos, library, listing, probe, frames, progress));
         let out = crate::import::scan_files(scan, files, &progress.files);
         // (a check that panicked counts as nothing found; the scan still reports the rest)
         (out, checks.join().unwrap_or_default())
@@ -354,7 +444,7 @@ pub fn scan_with_mode(input: SyncInput, progress: &SyncProgress, mode: SyncMode)
         listing.folders.len(),
         listing.asked.load(std::sync::atomic::Ordering::Relaxed)
     );
-    let mut changes = FolderChanges { path: folder, number, mode, seen, detector_edits, luts: luts.clone(), ..Default::default() };
+    let mut changes = FolderChanges { path: folder, number, mode, seen, detector_edits, luts: luts.clone(), frames, ..Default::default() };
     for ((p, _), (check, replaced)) in photos.iter().zip(checks) {
         let Some(file) = p.library_file() else { continue };
         let found = FolderPhoto { id: p.id.0, path: file.to_string() };
@@ -660,7 +750,14 @@ impl Listing {
     }
 }
 
-fn check_photo(p: &Photo, naming: SidecarLookup, library: Library<'_>, listing: &Listing) -> Check {
+fn check_photo(
+    p: &Photo,
+    naming: SidecarLookup,
+    library: Library<'_>,
+    listing: &Listing,
+    probe: Option<&crate::media::FileProbe>,
+    frames: &FrameProbes,
+) -> Check {
     let Some(path) = p.library_file() else { return Check::Nothing };
     let file = Path::new(path);
     if !listing.or_ask(listing.exists(file), || file.exists()) {
@@ -671,7 +768,7 @@ fn check_photo(p: &Photo, naming: SidecarLookup, library: Library<'_>, listing: 
         // Unlike the original, a sidecar absent from an incomplete listing
         // can safely wait for a Full scan.
         if naming.candidates(path).any(|c| listing.is_file(&c) == Some(true)) { Check::Sidecar } else { Check::Nothing }
-    } else if sidecar_has_news(library, p, naming, listing) {
+    } else if sidecar_has_news(library, p, naming, listing, probe, frames) {
         Check::News
     } else {
         Check::Nothing
@@ -680,12 +777,19 @@ fn check_photo(p: &Photo, naming: SidecarLookup, library: Library<'_>, listing: 
 
 /// [`check_photo`] for each photo, in order, on several threads (each file is a wait on the
 /// disk, not work for the CPU). Photos not reached before a cancel count as nothing found.
-fn check_photos(photos: &[(Arc<Photo>, SidecarLookup)], library: Library<'_>, listing: &Listing, progress: &SyncProgress) -> Vec<(Check, bool)> {
+fn check_photos(
+    photos: &[(Arc<Photo>, SidecarLookup)],
+    library: Library<'_>,
+    listing: &Listing,
+    probe: Option<&crate::media::FileProbe>,
+    frames: &FrameProbes,
+    progress: &SyncProgress,
+) -> Vec<(Check, bool)> {
     use std::sync::atomic::Ordering::Relaxed;
     progress.to_check.store(photos.len(), Relaxed);
     let cancel = &progress.files.cancel;
     let check = |p: &Photo, naming: SidecarLookup| {
-        let c = check_photo(p, naming, library, listing);
+        let c = check_photo(p, naming, library, listing, probe, frames);
         let replaced = listing.mode == SyncMode::Full
             && c != Check::Missing
             && p.copy_of.is_none()
@@ -798,7 +902,14 @@ type Library<'a> = (&'a Catalog, &'a [crate::cmd::lut_profiles::LutProfile]);
 
 /// Whether `p`'s XMP sidecar file was saved after the library last had its say about the photo
 /// (imported, or edited here) and says something the library doesn't.
-fn sidecar_has_news((labels, luts): Library<'_>, p: &Photo, naming: SidecarLookup, listing: &Listing) -> bool {
+fn sidecar_has_news(
+    (labels, luts): Library<'_>,
+    p: &Photo,
+    naming: SidecarLookup,
+    listing: &Listing,
+    probe: Option<&crate::media::FileProbe>,
+    frames: &FrameProbes,
+) -> bool {
     let Source::File { path } = &p.source else { return false };
     // ([`crate::sidecar::find_sidecar`], each name looked up in the listing before the disk)
     // (a name the listing holds is read for its date next, and one that can't be read is passed
@@ -820,7 +931,15 @@ fn sidecar_has_news((labels, luts): Library<'_>, p: &Photo, naming: SidecarLooku
     }
     let Ok(text) = std::fs::read_to_string(&file) else { return false };
     let Ok(sc) = crate::sidecar::parse_sidecar_with(&text, crate::crs::Target::for_photo(p), naming.region_frame) else { return false };
-    let sc = sc.with_file_orientation(path).resolve_label(labels);
+    let mut sc = sc.with_file_orientation(path);
+    // A held crop cannot be compared with the catalog's oriented crop. Report it as news so
+    // synchronizing can say why the crop was left unverified.
+    if let Some(held) = framed(&mut sc, path, probe)
+        && !frames.acknowledged(p.id, path, &held)
+    {
+        return true;
+    }
+    let sc = sc.resolve_label(labels);
     let mut q = p.clone();
     // (read as Read Metadata from File reads it: the same profiles, the same camera rule; else a sidecar the read
     // changes nothing from would be news at every synchronize)
@@ -857,8 +976,74 @@ pub struct SyncWork {
     import: Option<(crate::import::ImportJob, Vec<String>)>,
     moved: Vec<FolderMoved>,
     missing: Vec<FolderPhoto>,
-    /// (photo, its file, how its sidecar is named)
-    sidecars: Vec<(PhotoId, String, SidecarLookup, crate::crs::Target)>,
+    /// (photo as it was asked about, its file, sidecar naming, white balance target)
+    sidecars: Vec<(Arc<Photo>, String, SidecarLookup, crate::crs::Target)>,
+    /// The session's file probe, for the files' orientations ([`SyncInput`]).
+    probe: Option<crate::media::FileProbe>,
+    /// The session's full file probe, which hashes the file: whether its content changed.
+    full_probe: Option<crate::media::FileProbe>,
+}
+
+/// A sidecar's photo whose file changed since the library read it: the file as it is now, and the packet, to
+/// read it again for the photo as the reload leaves it.
+pub struct SidecarReload {
+    info: ProbeInfo,
+    text: String,
+    /// The white balance target and region frame the packet was read with.
+    target: crate::crs::Target,
+    region_frame: lightcraft_meta::RegionFrame,
+}
+
+impl SidecarReload {
+    /// `sc` as photo `base` reads it: a reload can change how the packet's white balance is read.
+    fn read_for(&self, base: &Photo, sc: crate::sidecar::SidecarData) -> Result<crate::sidecar::SidecarData> {
+        let target = crate::crs::Target::for_photo(base);
+        if target == self.target {
+            return Ok(sc);
+        }
+        reparsed(&self.text, target, self.region_frame, &sc, sc.frame).map_err(EngineError::Other)
+    }
+}
+
+/// Packet `text` parsed again, with the file orientation `like` (an earlier read of it) took and in stored frame
+/// `frame`. (A frame is prepared once on a parsed packet: preparing can take the crop out of it.)
+fn reparsed(
+    text: &str,
+    target: crate::crs::Target,
+    region_frame: lightcraft_meta::RegionFrame,
+    like: &crate::sidecar::SidecarData,
+    frame: Option<crate::sidecar::StoredFrame>,
+) -> std::result::Result<crate::sidecar::SidecarData, String> {
+    let mut sc = crate::sidecar::parse_sidecar_with(text, target, region_frame)?;
+    sc.orientation = like.orientation;
+    if sc.needs_frame() {
+        sc.prepare_frame(frame);
+    }
+    Ok(sc)
+}
+
+/// Look at `photo`'s file `path` as it is now, for a sidecar `sc` read from packet `text`. Only a packet that needs
+/// the file's frame is probed (the probe reads and hashes the whole file). `Some` when the content changed; `sc` is
+/// then in the frame that probe states.
+fn changed_file(
+    photo: &Photo,
+    path: &str,
+    sc: &mut crate::sidecar::SidecarData,
+    text: String,
+    (target, region_frame): (crate::crs::Target, lightcraft_meta::RegionFrame),
+    probe: Option<&crate::media::FileProbe>,
+) -> Option<SidecarReload> {
+    if !sc.needs_frame() && sc.unframed_crop.is_none() {
+        return None;
+    }
+    let info = probe?(path).ok().filter(|info| crate::sidecar::content_changed(photo, info))?;
+    if let Some(frame) = info.stored_frame()
+        && sc.frame != Some(frame)
+        && let Ok(again) = reparsed(&text, target, region_frame, sc, Some(frame))
+    {
+        *sc = again;
+    }
+    Some(SidecarReload { info, text, target, region_frame })
 }
 
 /// The catalog half of a synchronize (see [`SyncJob`]).
@@ -876,6 +1061,8 @@ pub struct SyncCommit {
     interleaved: bool,
     /// The photos whose sidecars are read, as they were when the synchronize was asked for.
     asked_with: PhotosAsked,
+    /// The photos whose files changed, until their sidecars are applied.
+    reloads: HashMap<PhotoId, SidecarReload>,
     report: SyncReport,
 }
 
@@ -887,8 +1074,10 @@ pub enum SyncStep {
     Relink(Vec<FolderMoved>),
     /// Missing photos whose file is still gone.
     Remove(Vec<FolderPhoto>),
-    /// Sidecars read (photo, its file, what the sidecar says or why it couldn't be read).
-    Sidecars(Vec<(PhotoId, String, std::result::Result<crate::sidecar::SidecarData, String>)>),
+    /// The files of sidecars to come whose content changed, sent before them.
+    Reloads(Vec<(PhotoId, SidecarReload)>),
+    /// Sidecars read ([`SidecarRead`]). A held crop is acknowledged for the file's stamp they carry.
+    Sidecars(Vec<SidecarRead>),
 }
 
 impl SyncJob {
@@ -900,7 +1089,7 @@ impl SyncJob {
         if changes.mode == SyncMode::Fast && choice.read_metadata {
             return Err(invalid("Reading sidecar updates requires a Full scan"));
         }
-        let FolderChanges { new, missing, metadata, moved, probes, asked_with, .. } = changes;
+        let FolderChanges { new, missing, metadata, moved, probes, frames, asked_with, .. } = changes;
         let opts = ImportOptions { mode: ImportMode::Add, ..Default::default() };
         let import = if choice.import_new && !new.is_empty() {
             s.import_probes = probes;
@@ -927,7 +1116,7 @@ impl SyncJob {
                         return None;
                     }
                     asked_with.0.entry(p.id).or_insert_with(|| (Arc::clone(p), region_edits(s, p.id)));
-                    Some((p.id, m.path, naming, crate::crs::Target::for_photo(p)))
+                    Some((Arc::clone(p), m.path, naming, crate::crs::Target::for_photo(p)))
                 })
                 .collect()
         } else {
@@ -938,9 +1127,20 @@ impl SyncJob {
             moved: if choice.relink_moved { moved } else { Vec::new() },
             missing: if choice.remove_missing { missing } else { Vec::new() },
             sidecars,
+            probe: frames.probe(s.media.frame_probe.clone().or_else(|| s.media.file_probe.clone())),
+            full_probe: s.media.file_probe.clone(),
         };
-        let commit =
-            SyncCommit { opts, now, library: Arc::clone(&s.library_identity), own: 0, after_last: None, interleaved: false, asked_with, report };
+        let commit = SyncCommit {
+            opts,
+            now,
+            library: Arc::clone(&s.library_identity),
+            own: 0,
+            after_last: None,
+            interleaved: false,
+            asked_with,
+            reloads: HashMap::new(),
+            report,
+        };
         Ok((work, commit))
     }
 }
@@ -952,7 +1152,7 @@ impl SyncWork {
     pub fn run(self, progress: &SyncProgress, mut send: impl FnMut(SyncStep) -> bool) {
         use std::sync::atomic::Ordering::Relaxed;
         let cancel = &progress.files.cancel;
-        let SyncWork { import, moved, missing, sidecars } = self;
+        let SyncWork { import, moved, missing, sidecars, probe, full_probe } = self;
         let pieces = import.as_ref().map_or(0, |(_, f)| f.len()) + moved.len() + missing.len() + sidecars.len();
         progress.to_check.store(pieces, Relaxed);
         progress.checked.store(0, Relaxed);
@@ -992,18 +1192,49 @@ impl SyncWork {
         if !gone.is_empty() && !send(SyncStep::Remove(gone)) {
             return;
         }
-        let mut read = Vec::with_capacity(sidecars.len());
-        for (id, path, naming, target) in sidecars {
-            if cancel.load(Relaxed) {
-                break;
-            }
-            read.push((id, path.clone(), read_sidecar(&path, naming, target)));
-            step(1);
+        let (reloads, read) = read_sidecars(sidecars, cancel, step, probe.as_ref(), full_probe.as_ref());
+        if !reloads.is_empty() && !send(SyncStep::Reloads(reloads)) {
+            return;
         }
         if !read.is_empty() {
             send(SyncStep::Sidecars(read));
         }
     }
+}
+
+/// Sidecars as [`SyncStep::Sidecars`] carries them, and before them those of their files that changed.
+type ReadSidecars = (Vec<(PhotoId, SidecarReload)>, Vec<SidecarRead>);
+
+/// A sidecar read: its photo, the photo's file, the file's stamp from before it was probed, and what the sidecar says or
+/// why it couldn't be read.
+pub type SidecarRead = (PhotoId, String, Option<FileStamp>, std::result::Result<crate::sidecar::SidecarData, String>);
+
+/// Read each photo's sidecar (and look at a file whose frame it needs) until `cancel`, counting each with `step`.
+fn read_sidecars(
+    sidecars: Vec<(Arc<Photo>, String, SidecarLookup, crate::crs::Target)>,
+    cancel: &std::sync::atomic::AtomicBool,
+    step: impl Fn(usize),
+    probe: Option<&crate::media::FileProbe>,
+    full_probe: Option<&crate::media::FileProbe>,
+) -> ReadSidecars {
+    let mut reloads = Vec::new();
+    let mut read = Vec::with_capacity(sidecars.len());
+    for (photo, path, naming, target) in sidecars {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        // (before the probe: a file that changes after this is not the one a held crop is acknowledged for)
+        let stamp = FileStamp::read(&path);
+        let sc = read_sidecar(&path, naming, target, probe).map(|(mut sc, text)| {
+            if let Some(reload) = changed_file(&photo, &path, &mut sc, text, (target, naming.region_frame), full_probe) {
+                reloads.push((photo.id, reload));
+            }
+            sc
+        });
+        read.push((photo.id, path, stamp, sc));
+        step(1);
+    }
+    (reloads, read)
 }
 
 /// Those of `items` that `still` holds for. Each look asks the disk, so a cancel ends it before the next one; the rest are
@@ -1016,17 +1247,35 @@ fn looked_at<T>(items: Vec<T>, cancel: &std::sync::atomic::AtomicBool, step: imp
     items.into_iter().take_while(|_| !cancel.load(std::sync::atomic::Ordering::Relaxed)).filter(asked).collect()
 }
 
-/// Read and parse photo file `path`'s XMP sidecar file.
-fn read_sidecar(path: &str, naming: SidecarLookup, target: crate::crs::Target) -> std::result::Result<crate::sidecar::SidecarData, String> {
+/// Read and parse photo file `path`'s XMP sidecar file, its crop and saved Upright in the frame the
+/// file has now, as import reads them. Also returns the packet's text.
+fn read_sidecar(
+    path: &str,
+    naming: SidecarLookup,
+    target: crate::crs::Target,
+    probe: Option<&crate::media::FileProbe>,
+) -> std::result::Result<(crate::sidecar::SidecarData, String), String> {
     let file = naming.find(path).ok_or_else(|| "no XMP sidecar".to_string())?;
     let len = std::fs::metadata(&file).map_err(|e| format!("{}: {e}", file.display()))?.len();
     if len > MAX_SIDECAR_BYTES {
         return Err(format!("{}: too large for an XMP sidecar", file.display()));
     }
     let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-    crate::sidecar::parse_sidecar_with(&text, target, naming.region_frame)
+    let mut sc = crate::sidecar::parse_sidecar_with(&text, target, naming.region_frame)
         .map(|sc| sc.with_file_orientation(path))
-        .map_err(|e| format!("{}: {e}", file.display()))
+        .map_err(|e| format!("{}: {e}", file.display()))?;
+    framed(&mut sc, path, probe);
+    Ok((sc, text))
+}
+
+/// Give a parsed sidecar of the photo whose file is `path` the frame the file has now, through the
+/// session's file probe (only when the packet's crop or saved Upright needs it). Without one, the
+/// photo's crop is left as it is and the report says so; returns the crop held that way.
+fn framed(sc: &mut crate::sidecar::SidecarData, path: &str, probe: Option<&crate::media::FileProbe>) -> Option<serde_json::Value> {
+    if !sc.needs_frame() {
+        return None;
+    }
+    sc.prepare_frame(crate::sidecar::probe_frame(probe, path))
 }
 
 /// Whether photo `id` is still the library's photo of file `path`, which the work read (or found gone). Anything can
@@ -1082,6 +1331,7 @@ impl SyncCommit {
                 Ok(r) => {
                     report.imported += r.imported.len();
                     report.failed.extend(r.failed);
+                    report.warnings.extend(r.warnings);
                 }
                 Err(e) => report.failed.push((String::new(), e.to_string())),
             },
@@ -1113,36 +1363,65 @@ impl SyncCommit {
                     }
                 }
             }
-            SyncStep::Sidecars(read) => {
-                // Only count kept profiles if the commit goes through, matching a failed nested command.
-                let before = s.take_kept_own_profile();
-                let mut ops = Vec::new();
-                for (id, path, sc) in read {
-                    if !still_of(s, id, &path, &mut report.failed) || edited_since(s, id, &path, &self.asked_with, &mut report.failed) {
-                        continue;
+            SyncStep::Reloads(found) => self.reloads.extend(found),
+            SyncStep::Sidecars(read) => self.apply_sidecars(s, read),
+        }
+    }
+
+    /// Apply the sidecars read, as one commit; the files that changed are reloaded with them.
+    fn apply_sidecars(&mut self, s: &mut Session, read: Vec<SidecarRead>) {
+        let report = &mut self.report;
+        // Only count kept profiles if the commit goes through, matching a failed nested command.
+        let before = s.take_kept_own_profile();
+        let mut ops = Vec::new();
+        let mut held = Vec::new();
+        // an entry's warnings and held crop count only once its metadata is in the library
+        let mut warnings = Vec::new();
+        for (id, path, stamp, sc) in read {
+            let reload = self.reloads.remove(&id);
+            if !still_of(s, id, &path, &mut report.failed) || edited_since(s, id, &path, &self.asked_with, &mut report.failed) {
+                continue;
+            }
+            let built = sc.map_err(EngineError::Other).and_then(|sc| {
+                // as Read Metadata from File: changed content is reloaded first, for pixels and geometry
+                s.sidecar_op_reloading(id, reload.as_ref().map(|r| &r.info), |base, _| match &reload {
+                    Some(reload) => reload.read_for(base, sc),
+                    None => Ok(sc),
+                })
+            });
+            match built {
+                Ok((op, mut found, crop)) => {
+                    ops.push(op);
+                    if let Some(crop) = crop {
+                        held.push((id, path.clone(), stamp, crop));
                     }
-                    match sc.map_err(EngineError::Other).and_then(|sc| s.sidecar_op(id, sc)) {
-                        Ok(op) => ops.push(op),
-                        Err(e) => report.failed.push((path, e.to_string())),
+                    for warning in &mut found {
+                        warning.path.clone_from(&path);
+                    }
+                    warnings.extend(found);
+                }
+                Err(e) => report.failed.push((path, e.to_string())),
+            }
+        }
+        let noted = s.take_kept_own_profile();
+        for id in before {
+            s.note_kept_own_profile(id);
+        }
+        let n = ops.len();
+        if n > 0 {
+            match s.commit_keeping_wb("Read Metadata from File", Op::Batch { ops }) {
+                Ok(()) => {
+                    report.kept_own_profile += noted.len();
+                    for id in noted {
+                        s.note_kept_own_profile(id);
+                    }
+                    report.read += n;
+                    report.warnings.extend(warnings);
+                    for (id, path, stamp, crop) in held {
+                        s.sync_frames.acknowledge(id, path, stamp, crop);
                     }
                 }
-                let noted = s.take_kept_own_profile();
-                for id in before {
-                    s.note_kept_own_profile(id);
-                }
-                let n = ops.len();
-                if n > 0 {
-                    match s.commit_keeping_wb("Read Metadata from File", Op::Batch { ops }) {
-                        Ok(()) => {
-                            report.kept_own_profile += noted.len();
-                            for id in noted {
-                                s.note_kept_own_profile(id);
-                            }
-                            report.read += n;
-                        }
-                        Err(e) => report.failed.push((String::new(), e.to_string())),
-                    }
-                }
+                Err(e) => report.failed.push((String::new(), e.to_string())),
             }
         }
     }

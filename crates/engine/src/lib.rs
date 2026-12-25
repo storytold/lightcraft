@@ -105,6 +105,7 @@ pub mod text;
 pub mod tracklog;
 pub mod trash;
 pub mod trash_job;
+pub mod upright_transfer;
 mod view;
 pub mod walk;
 pub mod wb_sample;
@@ -116,7 +117,7 @@ use std::sync::Arc;
 pub use cmd::{CommandInfo, CommandSpec, command_specs, find_command};
 pub use errors::{AiModel, ErrorKind};
 pub use fonts::{CRAFT_FONTS, CraftFont, SERVED_FONTS, ServedFace};
-use lightcraft_catalog::{Catalog, CatalogError, Filter, Op, PhotoId, Sort};
+use lightcraft_catalog::{Catalog, CatalogError, Filter, Op, Photo, PhotoId, Sort};
 use lightcraft_develop::DevelopSettings;
 pub use media::{OriginalKeys, RenderJob, SourceLevel};
 use serde_json::Value;
@@ -384,6 +385,17 @@ fn single_photo(op: &Op, depth: usize) -> Option<PhotoId> {
         }
         _ => None,
     }
+}
+
+/// [`Session::mask_frame`] of photo `p` as given.
+fn mask_frame_of(p: &Photo, d: &DevelopSettings) -> lightcraft_pipeline::geometry::Frame {
+    lightcraft_pipeline::geometry::Frame::with_lens(
+        p.width.max(1) as usize,
+        p.height.max(1) as usize,
+        &d.effective(),
+        false,
+        p.embedded_lens.as_deref(),
+    )
 }
 
 /// Every photo whose record `op` adds, removes or changes: two steps with none in common can be undone in either
@@ -801,6 +813,9 @@ pub struct Session {
     pub(crate) focus_scan: focus_scan::FocusScan,
     /// Copied develop settings (partial JSON) for Paste.
     pub clipboard: Option<Value>,
+    /// The photo the clipboard was copied from (an Upright correction moves only between entries of
+    /// the same file: [`crate::upright_transfer`]).
+    pub clipboard_source: Option<crate::upright_transfer::UprightSource>,
     /// The folder on disk the [`LibrarySource::Folder`] view browses.
     pub browse: Option<Browse>,
     /// The folder the [`LibrarySource::LibraryFolder`] view shows: the library's photos imported
@@ -942,6 +957,7 @@ pub struct Session {
     /// The last Synchronize Folder scan, which `folder.synchronize` acts on while it is current
     /// (see [`Session::take_folder_changes`]).
     pub folder_changes: Option<sync::FolderChanges>,
+    pub(crate) sync_frames: sync::FrameProbes,
     folder_scans: sync::FolderScans,
     /// For each photo, how many times a change that went through the undo history (an edit, an undo or a redo) altered
     /// its detector-made regions ([`cmd::face_detect::detector_made`]); photos never so changed are absent. Background
@@ -1101,6 +1117,7 @@ impl Session {
             #[cfg(not(target_arch = "wasm32"))]
             focus_scan: Default::default(),
             clipboard: None,
+            clipboard_source: None,
             meta_clipboard: None,
             browse: None,
             library_folder: None,
@@ -1160,6 +1177,7 @@ impl Session {
             cleanup_identity: Arc::default(),
             cleanup_changes: Vec::new(),
             folder_changes: None,
+            sync_frames: Default::default(),
             folder_scans: Default::default(),
             detector_region_edits: Default::default(),
             activity: Default::default(),
@@ -2892,6 +2910,8 @@ impl Session {
         }
         let Some(old) = self.develop_of(id) else { return Vec::new() };
         let Some(delta) = Self::auto_sync_delta(&old, new) else { return Vec::new() };
+        // an Upright correction moves only between entries of the same file
+        let source = self.catalog.photo(id).map(|p| crate::upright_transfer::source_of(p, new, &self.library_identity));
         let ainfo = self.source_info(id);
         let wb_changed = old.wb != new.wb;
         self.selection
@@ -2903,6 +2923,9 @@ impl Session {
                 // a profile made for another camera than this photo's stays off it: it keeps its own profile and
                 // Amount, also when the edit changed only the active photo's Amount
                 let (mut synced, _) = self.carried_onto(x, Some(&new.profile.id), &d, &delta);
+                if let Some(p) = self.catalog.photo(x) {
+                    crate::upright_transfer::settle(p, &d, &mut synced, &delta, source.as_ref());
+                }
                 // a choice sent without a measurement leaves a measured photo's pair together
                 let choice_only = delta.get("negative").and_then(Value::as_object).is_some_and(|n| !n.contains_key("measured"));
                 if choice_only && d.negative.measured.is_some() {
@@ -2957,7 +2980,7 @@ impl Session {
     /// command's `keptOwnProfile`). A request naming such a profile for one photo is refused before it gets here
     /// ([`Session::profile_misfit`]); edits that carry settings leave it out first ([`Session::carried_onto`]).
     pub fn develop_op(&self, id: PhotoId, settings: DevelopSettings, label: &str) -> Option<Op> {
-        self.develop_op_with(id, settings, label, None, Supplied::default())
+        self.develop_op_with(id, settings, label, None, Supplied::default(), None)
     }
 
     /// [`Session::develop_op`] for an edit that may bring masks, spots, red eyes or Lens Blur geometry
@@ -2965,7 +2988,13 @@ impl Session {
     /// in the frame they came in, while the others (kept from the photo's own settings) turn with an
     /// orientation change like the photo does.
     pub(crate) fn develop_op_supplied(&self, id: PhotoId, settings: DevelopSettings, label: &str, supplied: Supplied) -> Option<Op> {
-        self.develop_op_with(id, settings, label, None, supplied)
+        self.develop_op_with(id, settings, label, None, supplied, None)
+    }
+
+    /// [`Self::develop_op_supplied`] for a batch whose earlier ops change the photo itself (a reload of its file):
+    /// `onto` is the photo as they leave it.
+    pub(crate) fn develop_op_reloaded(&self, id: PhotoId, onto: &Photo, settings: DevelopSettings, label: &str, supplied: Supplied) -> Option<Op> {
+        self.develop_op_with(id, settings, label, None, supplied, Some(onto))
     }
 
     /// [`Self::develop_op_supplied`] for an edit that carries settings to photos (Paste, Paste from Previous,
@@ -2978,15 +3007,25 @@ impl Session {
     /// rule didn't touch is recorded as asked, even when it sets the photo's own settings again (a repeat paste is a
     /// History entry and an undo step).
     pub(crate) fn develop_op_carried(&self, id: PhotoId, settings: DevelopSettings, label: &str, supplied: Supplied, kept: bool) -> Option<Op> {
-        self.develop_op_with(id, settings, label, Some(kept), supplied)
+        self.develop_op_with(id, settings, label, Some(kept), supplied, None)
     }
 
     /// `carried`: `None` for an edit that sets settings, `Some(kept)` for one that carries them, `kept` telling whether
-    /// the carry kept the photo's own profile ([`Self::develop_op_carried`]).
-    fn develop_op_with(&self, id: PhotoId, settings: DevelopSettings, label: &str, carried: Option<bool>, supplied: Supplied) -> Option<Op> {
+    /// the carry kept the photo's own profile ([`Self::develop_op_carried`]). `onto`: the photo the settings go on,
+    /// when earlier ops of the batch change it ([`Self::develop_op_reloaded`]); what it had before stays the catalog's.
+    fn develop_op_with(
+        &self,
+        id: PhotoId,
+        settings: DevelopSettings,
+        label: &str,
+        carried: Option<bool>,
+        supplied: Supplied,
+        onto: Option<&Photo>,
+    ) -> Option<Op> {
         let photo = self.catalog.photo(id)?;
+        let target: &Photo = onto.unwrap_or(photo);
         let mut settings = settings;
-        let fit_kept = presets::fit_profile(&self.lut_profiles, presets::photo_camera(&photo.meta), &photo.develop.profile, &mut settings);
+        let fit_kept = presets::fit_profile(&self.lut_profiles, presets::photo_camera(&target.meta), &target.develop.profile, &mut settings);
         if fit_kept {
             self.note_kept_own_profile(id);
         }
@@ -3005,7 +3044,7 @@ impl Session {
         let turn = before.as_ref().and_then(|b| orientation_change(b.orientation, settings.orientation));
         if settings.masks.iter().any(|m| !m.on_photo) || turn.is_some() {
             let kept_frame = before.as_ref().and_then(|b| self.mask_frame(id, b));
-            let new_frame = self.mask_frame(id, &settings);
+            let new_frame = Some(mask_frame_of(target, &settings));
             for m in &mut settings.masks {
                 let kept = !supplied.masks && before.as_ref().is_some_and(|b| b.masks.contains(m));
                 if let Some(f) = if kept { kept_frame.as_ref() } else { new_frame.as_ref() } {
@@ -3043,7 +3082,7 @@ impl Session {
             let turn_focus = !supplied.focus_strokes && settings.lens_blur.focus_strokes.iter().any(|s| now.lens_blur.focus_strokes.contains(s));
             let turn_blur = !supplied.blur_strokes && settings.lens_blur.blur_strokes.iter().any(|s| now.lens_blur.blur_strokes.contains(s));
             if (turn_area || turn_focus || turn_blur || settings.spots.iter().any(kept_spot) || settings.red_eye.iter().any(kept_eye))
-                && let (Some(old), Some(new)) = (self.mask_frame(id, &now), self.mask_frame(id, &settings))
+                && let (Some(old), new) = (self.mask_frame(id, &now), mask_frame_of(target, &settings))
             {
                 if turn_area && let Some(area) = &mut settings.lens_blur.area {
                     lightcraft_pipeline::mask_space::turn_focus_area(area, t, &old, &new);
@@ -3106,14 +3145,7 @@ impl Session {
     /// The uncropped frame of photo `id` under settings `d`, with its lens: where mask
     /// coordinates go through its warp ([`lightcraft_pipeline::geometry::Frame::for_mask`]).
     pub(crate) fn mask_frame(&self, id: PhotoId, d: &DevelopSettings) -> Option<lightcraft_pipeline::geometry::Frame> {
-        let p = self.catalog.photo(id)?;
-        Some(lightcraft_pipeline::geometry::Frame::with_lens(
-            p.width.max(1) as usize,
-            p.height.max(1) as usize,
-            &d.effective(),
-            false,
-            p.embedded_lens.as_deref(),
-        ))
+        self.catalog.photo(id).map(|p| mask_frame_of(p, d))
     }
 
     pub fn begin_interaction(&mut self, label: &str) -> Result<()> {
@@ -3823,3 +3855,6 @@ pub(crate) fn orientation_change(from: lightcraft_geom::Orientation, to: lightcr
         })
     })
 }
+
+#[cfg(test)]
+mod tests_upright;

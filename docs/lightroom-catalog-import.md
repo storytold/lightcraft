@@ -152,12 +152,14 @@ Right and Flip. The reset replaces all of the photo's develop settings, masks an
 LightCraft since the earlier import. This reset doesn't re-read the photo's XMP sidecar: develop settings a sidecar
 gave the photo when it was first imported are replaced too (the sidecar's metadata is kept). A photo the same import
 has just added from its file keeps the settings its XMP sidecar gave it. The report omits unmapped fields of
-untouched photos.
+untouched photos, except a crop it had to leave out (below).
 
 For an edited photo whose develop settings the import applies, readable catalog develop text supplies every mapped
 setting. Omitted settings, including masks and crop, revert to the camera defaults even if the file's sidecar,
 the catalog's cached XMP, the virtual copy's master, or the existing record supplied a value. An explicit invalid
-or deferred crop keeps the crop present before the text was applied. `HasCrop=false` clears it. The catalog's XMP
+or deferred crop keeps the crop present before the text was applied. `HasCrop=false` clears it.
+Crop edges are on the stored image, so a crop is also left as it was, and reported, when the catalog gives no
+readable orientation or size for the photo. The catalog's XMP
 still supplies metadata and settings outside the text mapping, such as heal and clone spots,
 unless the packet is marked `AlreadyApplied`, which develops nothing. The import also keeps the photo's LightCraft
 rotation and rendering process at the values they had after XMP was applied. With absent
@@ -165,7 +167,12 @@ or unreadable develop text, the record keeps its settings as supplied by the pre
 
 Supported sliders, curves and mask structures remain editable. The rendering is approximate, with gaps in camera
 profiles, Adobe AI models, some masking and retouch fields, and process-version algorithms. The report lists
-unmapped fields of edited photos. Lightroom's `ProcessVersion` selects how its sliders are read. LightCraft's own
+unmapped fields of edited photos. Lightroom's saved Upright correction isn't read from catalogs yet: how a catalog
+stores it, and whether the catalog's orientation agrees with the decoded file, haven't been checked on a real catalog.
+The mode is solved again and the report names `Upright`, whether it is in the develop settings or the XMP. XMP
+sidecars keep it: [xmp-interop.md](xmp-interop.md), *Saved Upright geometry*.
+
+Lightroom's `ProcessVersion` selects how its sliders are read. LightCraft's own
 rendering process comes from the record or from LightCraft settings in XMP
 ([process-versions.md](process-versions.md)). When a recovery archive is saved, it retains source settings/history/snapshots
 and original smart-collection rules. Smart collections become regular albums with current

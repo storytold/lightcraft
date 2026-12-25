@@ -213,6 +213,54 @@ pub struct SidecarData {
     /// The profile the packet names (`crs:Look`, as [`crate::profile_refs::look_ref`] reads it), which [`merge_into`]
     /// resolves in the library ([`resolved_develop`]).
     pub look: Option<Value>,
+    /// Lightroom's saved Upright correction for the selected mode, waiting for the photo's frame
+    /// ([`SidecarData::set_frame`]); `None` when the packet has none LightCraft can apply.
+    pub upright: Option<crate::crs::SavedUpright>,
+    /// A crop held because the source frame is unknown, for scan acknowledgement only.
+    pub unframed_crop: Option<Value>,
+    /// The stored image the packet's crop and saved Upright refer to, when the caller knows it.
+    pub frame: Option<StoredFrame>,
+    /// [`SidecarData::upright`] in the frame the file's orientation gives (before the photo's own
+    /// Rotate Left / Right, which [`merge_into`] adds): set by [`SidecarData::set_frame`].
+    pub placed_upright: Option<lightcraft_geom::Homography>,
+}
+
+/// A file's stored image: its size before orientation, and the orientation that turns it into the
+/// image LightCraft shows before the photo's own Rotate Left / Right (the file's EXIF orientation,
+/// as the decoder applies it). Lightroom's crop edges and saved Upright matrices refer to it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StoredFrame {
+    pub orientation: lightcraft_geom::Orientation,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl StoredFrame {
+    /// The stored image of a file shown `shown_w × shown_h` after `orientation`.
+    pub fn of_shown(orientation: lightcraft_geom::Orientation, shown_w: f64, shown_h: f64) -> Option<StoredFrame> {
+        let ok = shown_w.is_finite() && shown_h.is_finite() && shown_w > 0.0 && shown_h > 0.0;
+        let (width, height) = if orientation.swaps_axes() { (shown_h, shown_w) } else { (shown_w, shown_h) };
+        ok.then_some(StoredFrame { orientation, width, height })
+    }
+}
+
+/// Whether partial settings `v` hold a crop that depends on the frame it is read in: anything but
+/// "no crop" (the whole image, not straightened), which is the same in every orientation.
+fn crop_needs_frame(v: &Value) -> bool {
+    let Some(g) = v.pointer("/crop/geometry") else { return false };
+    let at = |k: &str, want: f64| g.pointer(k).and_then(Value::as_f64).is_some_and(|x| x == want);
+    !(at("/rect/x0", 0.0)
+        && at("/rect/y0", 0.0)
+        && at("/rect/x1", 1.0)
+        && at("/rect/y1", 1.0)
+        && g.get("angle").and_then(Value::as_f64).is_none_or(|a| a == 0.0))
+}
+
+/// The stored image of the file at `path` as it is now, through the session's file probe `probe`
+/// (the one import uses, inside its memory budget; never recorded: a file can change): `None` when
+/// it can't be read.
+pub fn probe_frame(probe: Option<&crate::media::FileProbe>, path: &str) -> Option<StoredFrame> {
+    probe?(path).ok()?.stored_frame()
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -317,23 +365,10 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
                     fields: Vec::new(),
                 });
             }
-            let upright = crate::crs::has_saved_upright_transform(&d.properties);
-            if upright {
-                let mode = d
-                    .properties
-                    .get("crs:PerspectiveUpright")
-                    .and_then(|values| values.first())
-                    .map(String::as_str)
-                    .map(|mode| match mode {
-                        "0" => crate::import::ImportUprightMode::Off,
-                        "1" => crate::import::ImportUprightMode::Auto,
-                        "2" => crate::import::ImportUprightMode::Level,
-                        "3" => crate::import::ImportUprightMode::Vertical,
-                        "4" => crate::import::ImportUprightMode::Full,
-                        "5" => crate::import::ImportUprightMode::Guided,
-                        _ => crate::import::ImportUprightMode::Unknown,
-                    })
-                    .unwrap_or(crate::import::ImportUprightMode::Unknown);
+            // Lightroom's Upright: its saved matrix is kept when the photo's frame is known
+            // ([`SidecarData::set_frame`]); until then, and whenever it can't be (Guided's guides
+            // aren't read), the mode is solved again and the warning says so. Off loses nothing.
+            if let Some(mode) = crate::crs::upright_at_risk(&d.properties) {
                 out.warnings.push(crate::import::ImportWarning {
                     path: String::new(),
                     code: crate::import::ImportWarningCode::UprightGeometry,
@@ -342,15 +377,10 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
                     fields: Vec::new(),
                 });
             }
-            let other: Vec<&str> = unmapped
-                .iter()
-                .map(String::as_str)
-                .filter(|name| {
-                    *name != "CameraProfile"
-                        && !name.starts_with("UprightTransform_")
-                        && !matches!(*name, "UprightTransformCount" | "UprightCenterNormX" | "UprightCenterNormY" | "UprightVersion")
-                })
-                .collect();
+            out.upright = crate::crs::saved_upright(&d.properties);
+            // (Upright's analysis record is placed, or reported by the `uprightGeometry` warning above)
+            let other: Vec<&str> =
+                unmapped.iter().map(String::as_str).filter(|name| *name != "CameraProfile" && !name.starts_with("Upright")).collect();
             // adjustments that may make the photo differ, and bookkeeping that cannot, are
             // separate warnings so the report never sells skipped digests as lost edits (#3050)
             let (adjustments, metadata): (Vec<&str>, Vec<&str>) = other.into_iter().partition(|name| !crate::crs::non_rendering(name));
@@ -377,6 +407,51 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
         None => None,
     };
     Ok(out)
+}
+
+/// Whether `info`, a fresh probe of photo `p`'s file, shows content that a reload would take: another hash or
+/// other dimensions than the catalog has. A physical Duplicate's stored hash is its original's plus `:dup<id>`, which its
+/// file's own hash doesn't carry: the two are compared without it.
+pub(crate) fn content_changed(p: &Photo, info: &crate::media::ProbeInfo) -> bool {
+    info.width > 0
+        && info.height > 0
+        && (info.content_hash.as_deref() != crate::cmd::missing::stored_hash(p) || (info.width, info.height) != (p.width, p.height))
+}
+
+/// Photo `p` (`id`) with the reload ops in `ops` ([`crate::cmd::convert::reload_ops`]) applied:
+/// what its file says now. Ops for other photos (the original or other virtual copies) are skipped.
+fn reloaded(p: &Photo, id: PhotoId, ops: &[Op]) -> Photo {
+    let mut q = p.clone();
+    for op in ops {
+        match op {
+            Op::SetContent { id: of, width, height, file_size, content_hash, preview_only, preview_checked } if *of == id => {
+                (q.width, q.height, q.file_size) = (*width, *height, *file_size);
+                q.content_hash.clone_from(content_hash);
+                q.preview_only.clone_from(preview_only);
+                q.preview_checked.clone_from(preview_checked);
+            }
+            Op::SetMeta { id: of, meta } if *of == id => q.meta = (**meta).clone(),
+            Op::SetCaptured { id: of, captured } if *of == id => q.captured.clone_from(captured),
+            Op::SetEmbeddedLens { id: of, lens } if *of == id => q.embedded_lens.clone_from(lens),
+            Op::SetAsShotWb { id: of, wb } if *of == id => q.as_shot_wb = *wb,
+            Op::SetSourceWb { id: of, wb, relative } if *of == id => (q.as_shot_wb, q.source_relative_wb) = (*wb, *relative),
+            Op::Relink { id: of, file_name, source, format, kind } if *of == id => {
+                q.file_name.clone_from(file_name);
+                q.source.clone_from(source);
+                if let Some(format) = format {
+                    q.format.clone_from(format);
+                }
+                q.kind = kind.unwrap_or(q.kind);
+            }
+            Op::Batch { ops } => q = reloaded(&q, id, ops),
+            Op::SetDevelop { id: of, settings, edited, .. } if *of == id => {
+                q.develop = settings.clone();
+                q.edited.clone_from(edited);
+            }
+            _ => {}
+        }
+    }
+    q
 }
 
 /// What [`merge_into`] did to a photo's develop settings.
@@ -480,6 +555,15 @@ fn merge_develop(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profil
         Some(DevelopPatch::Full(s)) => (**s).clone(),
         Some(DevelopPatch::Partial(v)) => {
             let mut v = v.clone();
+            if let Some(f) = sc.frame {
+                // the crop and Lightroom's saved Upright are on the stored image: into the frame the
+                // file's orientation and then the photo's own Rotate Left / Right give
+                let user = p.develop.orientation;
+                crate::crs::crop_in_frame(&mut v, f.orientation.then(user), f.width / f.height);
+                if let Some(h) = sc.placed_upright {
+                    crate::crs::put_upright_transform(&mut v, lightcraft_pipeline::upright::turned(&h, user));
+                }
+            }
             if p.width > 0 && p.height > 0 {
                 crate::crs_masks::refit_radials(&mut v, crate::crs_masks::DEFAULT_ASPECT, p.width as f64 / p.height as f64);
             }
@@ -551,6 +635,70 @@ fn unresolved_id(look: &serde_json::Value) -> String {
 }
 
 impl SidecarData {
+    /// Whether the packet says nothing about the photo. The stored frame is the photo's, not the
+    /// packet's: the import gives every sidecar one, an empty `.xmp` beside a turned photo too.
+    pub fn says_nothing(&self) -> bool {
+        *self == SidecarData { frame: self.frame, ..SidecarData::default() }
+    }
+
+    /// The photo's stored image (`None`: not known). With it, [`merge_into`] puts the packet's crop
+    /// into LightCraft's frame (as the Lightroom catalog import does) and keeps Lightroom's saved
+    /// Upright correction, so the `uprightGeometry` warning is dropped. Without it, or for a
+    /// straightened crop on top of a saved Upright (not measured yet), the mode is solved again and
+    /// the warning stays. Returns whether the saved Upright will be kept.
+    pub fn set_frame(&mut self, frame: Option<StoredFrame>) -> bool {
+        self.frame = frame.filter(|f| f.width.is_finite() && f.height.is_finite() && f.width > 0.0 && f.height > 0.0);
+        self.placed_upright = None;
+        self.unframed_crop = None;
+        let (Some(saved), Some(f), Some(DevelopPatch::Partial(partial))) = (self.upright, self.frame, self.develop.as_ref()) else {
+            return false;
+        };
+        if partial.pointer("/crop/geometry/angle").and_then(Value::as_f64).is_some_and(|a| a != 0.0) {
+            return false;
+        }
+        self.placed_upright = crate::crs::upright_in_frame(&saved, f.orientation, f.width, f.height);
+        if self.placed_upright.is_some() {
+            self.warnings.retain(|w| w.code != crate::import::ImportWarningCode::UprightGeometry);
+        }
+        self.placed_upright.is_some()
+    }
+
+    /// Prepare geometry for an import or reread. Keep unframed crop coordinates out of the
+    /// develop settings and retain a diagnostic for the import report.
+    pub fn prepare_frame(&mut self, frame: Option<StoredFrame>) -> Option<Value> {
+        self.set_frame(frame);
+        self.hold_unframed_crop()
+    }
+
+    /// Whether the packet's crop or saved Upright needs the photo's stored frame. "No crop" (the
+    /// whole image, not straightened) is the same in every frame.
+    pub fn needs_frame(&self) -> bool {
+        self.upright.is_some() || matches!(&self.develop, Some(DevelopPatch::Partial(v)) if crop_needs_frame(v))
+    }
+
+    /// When the file's orientation cannot be read, leave the photo's crop
+    /// as it is rather than take Lightroom's crop edges in an unknown frame, and say so. Returns
+    /// the crop held (as the packet wrote it).
+    pub fn hold_unframed_crop(&mut self) -> Option<Value> {
+        if self.frame.is_some() {
+            return None;
+        }
+        let Some(DevelopPatch::Partial(partial)) = self.develop.as_mut() else { return None };
+        if !crop_needs_frame(partial) {
+            return None;
+        }
+        let held = partial.as_object_mut()?.remove("crop")?;
+        self.unframed_crop = Some(held.clone());
+        self.warnings.push(crate::import::ImportWarning {
+            path: String::new(),
+            code: crate::import::ImportWarningCode::UnmappedXmp,
+            profile: None,
+            mode: None,
+            fields: vec!["Crop (the file's orientation couldn't be read)".into()],
+        });
+        Some(held)
+    }
+
     /// Whether the develop settings it carries state a white balance of their own: complete settings, or a partial that
     /// names numbers or a mode other than Auto. These are this photo's, whatever a preset brought before. A partial
     /// that names Auto alone (what a `crs:` Auto becomes) carries no numbers: Auto is then to be worked out.
@@ -694,6 +842,7 @@ impl SidecarData {
             self.develop = other.develop;
             // (the profile reference goes with the settings it stands beside)
             self.look = other.look;
+            self.upright = other.upright;
             self.warnings = other.warnings;
         } else {
             self.warnings.extend(other.warnings);
@@ -1907,15 +2056,18 @@ impl Session {
 
     /// Like [`Session::read_sidecar_op`], retaining transient diagnostics for the command report.
     pub fn read_sidecar_op_with_warnings(&self, id: PhotoId) -> Result<Option<(Op, PathBuf, Vec<crate::import::ImportWarning>)>> {
-        self.read_sidecar_op_named(id, self.sidecar_lookup(id))
+        self.read_sidecar_op_named(id, self.sidecar_lookup(id), true)
     }
 
     /// [`Session::read_sidecar_op_with_warnings`] with the sidecar lookup already worked out ([`Session::sidecar_lookups`]): a
     /// folder of photos knows its owners once, instead of one pass over the catalog per photo.
+    /// `always_probe`: read the original again whatever the packet says (an explicit reread of a
+    /// photo); else only when the packet's crop or saved Upright needs the file's frame.
     pub(crate) fn read_sidecar_op_named(
         &self,
         id: PhotoId,
         lookup: SidecarLookup,
+        always_probe: bool,
     ) -> Result<Option<(Op, PathBuf, Vec<crate::import::ImportWarning>)>> {
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
         // A copy shares its master's file: reading it would put the master's settings over the copy's own.
@@ -1924,29 +2076,75 @@ impl Session {
         }
         let Some(orig) = file_path(p) else { return Ok(None) };
         let Some((packet, from)) = read_packet(orig, p.kind, lookup).map_err(EngineError::Other)? else { return Ok(None) };
-        let mut sc = parse_sidecar_with(&packet, crate::crs::Target::for_photo(p), self.xmp.region_frame)
-            .map_err(|e| EngineError::Other(format!("{}: {e}", from.display())))?;
-        // A rendered file's own packet describes adjustments already baked into its pixels: as import does, only a raw
-        // keeps the develop settings in its embedded XMP (a sidecar's are always read).
-        if p.kind != MediaKind::Raw && from == Path::new(orig) {
-            sc.develop = None;
-            sc.warnings.clear();
-        }
-        let sc = sc.with_file_orientation(orig);
-        let mut warnings = sc.warnings.clone();
+        let parse = |photo: &Photo| -> Result<SidecarData> {
+            let mut sc = parse_sidecar_with(&packet, crate::crs::Target::for_photo(photo), self.xmp.region_frame)
+                .map_err(|e| EngineError::Other(format!("{}: {e}", from.display())))?;
+            // A rendered file's own packet describes adjustments already baked into its pixels: as import does, only a raw
+            // keeps the develop settings in its embedded XMP (a sidecar's are always read).
+            if photo.kind != MediaKind::Raw && from == Path::new(orig) {
+                sc.develop = None;
+                sc.upright = None;
+                sc.warnings.clear();
+            }
+            Ok(sc)
+        };
+        let first = parse(p)?;
+        // An explicit reread can follow an external EXIF change even without a crop. Refresh
+        // content through the normal reload operations so decoded pixels and render keys agree.
+        // The probe reads and hashes the original, so a whole folder's read asks for it only where
+        // the packet's geometry needs the file's frame.
+        let info = if always_probe || first.needs_frame() { self.media.file_probe.as_ref().and_then(|probe| probe(orig).ok()) } else { None };
+        let (op, mut warnings, _) = self.sidecar_op_reloading(id, info.as_ref(), |base, changed| {
+            let sc = if changed { parse(base)? } else { first };
+            let mut sc = sc.with_file_orientation(orig);
+            if sc.needs_frame() {
+                sc.prepare_frame(info.as_ref().and_then(crate::media::ProbeInfo::stored_frame));
+            }
+            Ok(sc)
+        })?;
         for warning in &mut warnings {
             warning.path = orig.to_string();
         }
-        let op = self.sidecar_op(id, sc)?;
         Ok(Some((op, from, warnings)))
+    }
+
+    /// [`Self::sidecar_op`] for a sidecar read along with its file (`info`, a probe of it now): where the content
+    /// changed, the reload's ops come first and the sidecar goes on top of what they read, so that decoded pixels,
+    /// geometry and settings agree. `parsed` gives the sidecar for that state of the photo (and is told whether
+    /// there is a reload). Also returns the sidecar's warnings and the crop it holds.
+    pub(crate) fn sidecar_op_reloading(
+        &self,
+        id: PhotoId,
+        info: Option<&crate::media::ProbeInfo>,
+        parsed: impl FnOnce(&Photo, bool) -> Result<SidecarData>,
+    ) -> Result<(Op, Vec<crate::import::ImportWarning>, Option<Value>)> {
+        let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
+        let mut content = Vec::new();
+        if let Some(info) = info.filter(|info| content_changed(p, info)) {
+            let targets = self.catalog.photos().map(|p| p.id);
+            crate::cmd::convert::reload_ops(&self.catalog, id, info, &mut content, &mut Vec::new(), targets, |target| target == id);
+        }
+        // the sidecar goes on top of what the reload just read, not on the catalog's copy from
+        // before it: its ops come last and would put the old camera fields, capture time and
+        // develop settings (a lens correction the reload turned on) back
+        let base = reloaded(p, id, &content);
+        let sc = parsed(&base, !content.is_empty())?;
+        let (warnings, held) = (sc.warnings.clone(), sc.unframed_crop.clone());
+        content.push(self.sidecar_op_on(id, &base, sc));
+        Ok((Op::Batch { ops: content }, warnings, held))
     }
 
     /// The op that applies what a sidecar says (already read and parsed, e.g. on a worker
     /// thread) to photo `id`: the sidecar wins. No file is read.
     pub fn sidecar_op(&self, id: PhotoId, sc: SidecarData) -> Result<Op> {
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
+        Ok(self.sidecar_op_on(id, p, sc))
+    }
+
+    /// [`Self::sidecar_op`] with `p` as photo `id`'s state before the sidecar is merged in.
+    fn sidecar_op_on(&self, id: PhotoId, p: &lightcraft_catalog::Photo, sc: SidecarData) -> Op {
         let sc = sc.resolve_label(&self.catalog);
-        let mut q = (**p).clone();
+        let mut q = p.clone();
         let merged = merge_into(&mut q, &sc, &self.lut_profiles, &(self.clock)());
         if merged.kept_own_profile {
             self.note_kept_own_profile(id);
@@ -1968,9 +2166,9 @@ impl Session {
                 Some(DevelopPatch::Partial(v)) => crate::Supplied::of_partial(v),
                 _ => crate::Supplied::ALL,
             };
-            ops.extend(self.develop_op_supplied(id, (*q.develop).clone(), "Read Metadata from File", supplied));
+            ops.extend(self.develop_op_reloaded(id, p, (*q.develop).clone(), "Read Metadata from File", supplied));
         }
-        Ok(Op::Batch { ops })
+        Op::Batch { ops }
     }
 
     /// Auto-write: sidecars for photos changed by `ops` (errors are logged, not returned).
@@ -2074,6 +2272,28 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
+    /// A physical Duplicate stores its original's hash plus `:dup<id>`: its unchanged file isn't reloaded.
+    #[test]
+    fn a_duplicates_unchanged_file_is_not_changed_content() {
+        let mut p = lightcraft_catalog::Photo::new(
+            lightcraft_catalog::PhotoId(7),
+            lightcraft_catalog::Source::File { path: "a.jpg".into() },
+            "a.jpg",
+            "JPEG",
+            60,
+            40,
+            "2026-01-01T00:00:00",
+        );
+        p.content_hash = Some("abc123:dup7".into());
+        let mut info = crate::media::ProbeInfo { width: 60, height: 40, content_hash: Some("abc123".into()), ..Default::default() };
+        assert!(!super::content_changed(&p, &info));
+        info.content_hash = Some("def456".into());
+        assert!(super::content_changed(&p, &info));
+        info.content_hash = Some("abc123".into());
+        info.width = 61;
+        assert!(super::content_changed(&p, &info));
+    }
+
     /// #6000: an import reads a sidecar through the same cap as every other sidecar read: a huge one is skipped, a
     /// small one is read.
     #[test]

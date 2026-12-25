@@ -34,7 +34,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Synchronize Folder",
             [],
             None,
-            "{path, mode?: full | fast, disk?: bool, scanned?: bool, importNew?: true, relinkMoved?: true, removeMissing?: false, readMetadata?: false} — bring a folder of the library up to date with the disk (see folder.scanChanges): import its new files in place, relink photos whose file was renamed or moved within it, move photos whose file is gone to Recently Deleted, read XMP sidecars saved by other apps (the sidecar wins); readMetadata requires full mode. Uses the last folder.scanChanges of the folder in the requested mode (default full, or the reviewed mode with scanned: true) while it is current (the folder's photos unchanged), else scans again — or, with `scanned: true`, refuses; one undo step, no file is touched → {imported, relinked, removed, read, failed: [[path, error]]}. Changed originals are reported by folder.scanChanges; use photo.reload to update them. Folder scans skip the library's managed folders.",
+            "{path, mode?: full | fast, disk?: bool, scanned?: bool, importNew?: true, relinkMoved?: true, removeMissing?: false, readMetadata?: false} — bring a folder of the library up to date with the disk (see folder.scanChanges): import its new files in place, relink photos whose file was renamed or moved within it, move photos whose file is gone to Recently Deleted, read XMP sidecars saved by other apps (the sidecar wins); readMetadata requires full mode. Uses the last folder.scanChanges of the folder in the requested mode (default full, or the reviewed mode with scanned: true) while it is current (the folder's photos unchanged), else scans again — or, with `scanned: true`, refuses; one undo step, no file is touched → {imported, relinked, removed, read, failed: [[path, error]], warnings?: [{path, code, mode?, fields?}] (what sidecars said that couldn't be carried over, as for library.import)}. Changed originals are reported by folder.scanChanges; use photo.reload to update them. Folder scans skip the library's managed folders.",
             always,
             sync
         ),
@@ -108,7 +108,11 @@ pub fn plan_own_scan(s: &mut Session, p: &Value) -> Result<(SyncInput, SyncMode)
 
 /// The answer of `folder.synchronize`.
 pub fn answer(r: &SyncReport) -> Value {
-    json!({"imported": r.imported, "relinked": r.relinked, "removed": r.removed, "read": r.read, "failed": r.failed})
+    let mut out = json!({"imported": r.imported, "relinked": r.relinked, "removed": r.removed, "read": r.read, "failed": r.failed});
+    if !r.warnings.is_empty() {
+        out["warnings"] = json!(r.warnings);
+    }
+    out
 }
 
 fn sync(s: &mut Session, p: &Value) -> Result<Value> {

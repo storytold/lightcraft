@@ -122,7 +122,13 @@ pub(crate) struct PasteItems {
 }
 
 /// Prepare the settings `partial` gives each of `ids` for a paste or sync.
-pub(crate) fn paste_items(s: &mut Session, ids: &[PhotoId], source: Option<&str>, partial: &Value) -> PasteItems {
+pub(crate) fn paste_items(
+    s: &mut Session,
+    ids: &[PhotoId],
+    source: Option<&str>,
+    partial: &Value,
+    upright: Option<&crate::upright_transfer::UprightSource>,
+) -> PasteItems {
     // (a profile made for another camera than a photo's stays off it: `source` is the profile of the photo the
     // settings come from, when known, [`Session::carried_onto`])
     let mut kept_profiles = HashSet::new();
@@ -130,7 +136,10 @@ pub(crate) fn paste_items(s: &mut Session, ids: &[PhotoId], source: Option<&str>
         .iter()
         .filter_map(|id| {
             let current = s.develop_of(*id)?;
-            let (d, kept_own) = s.carried_onto(*id, source, &current, partial);
+            let (mut d, kept_own) = s.carried_onto(*id, source, &current, partial);
+            if let Some(photo) = s.catalog.photo(*id) {
+                crate::upright_transfer::settle(photo, &current, &mut d, partial, upright);
+            }
             if kept_own {
                 kept_profiles.insert(*id);
             }
@@ -144,8 +153,15 @@ pub(crate) fn paste_items(s: &mut Session, ids: &[PhotoId], source: Option<&str>
 /// The ops that put the settings `partial` names on `ids` (a paste or a sync). A conversion that comes without its
 /// measurement onto a photo with none is measured on that photo's own scan ([`super::negative::measure_unmeasured`]);
 /// the photos that could not be measured are returned with the reason.
-fn paste_ops(s: &mut Session, ids: &[PhotoId], source: Option<&str>, partial: &Value, label: &str) -> (Vec<Op>, super::negative::NotMeasured) {
-    let PasteItems { settings, kept_profiles, failed } = paste_items(s, ids, source, partial);
+fn paste_ops(
+    s: &mut Session,
+    ids: &[PhotoId],
+    source: Option<&str>,
+    partial: &Value,
+    label: &str,
+    upright: Option<&crate::upright_transfer::UprightSource>,
+) -> (Vec<Op>, super::negative::NotMeasured) {
+    let PasteItems { settings, kept_profiles, failed } = paste_items(s, ids, source, partial, upright);
     let supplied = crate::Supplied::of_partial(partial);
     // (a photo the camera rule leaves as it was, its own profile kept by this carry, gets no History entry)
     let ops = settings.into_iter().filter_map(|(id, d)| s.develop_op_carried(id, d, label, supplied, kept_profiles.contains(&id))).collect();
@@ -666,6 +682,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let info = s.source_info(id);
             let before = s.develop_of(id).unwrap_or_default();
             let mut d = merge_settings_for_photo(&before, &partial, &info).map_err(|e| bad("develop.merge", e.to_string()))?;
+            crate::upright_transfer::settle_json(&before, &mut d, &partial);
             if partial.get("infrared").is_some() && d.infrared {
                 check_infrared(s, id, &d.profile.id, "develop.merge")?;
             }
@@ -1760,6 +1777,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 let d = s.develop_of(id).unwrap_or_default();
                 s.clipboard = Some(lightcraft_develop::extract_groups(&d, &s.copy_groups));
+                s.clipboard_source = s.catalog.photo(id).map(|p| crate::upright_transfer::source_of(p, &d, &s.library_identity));
                 Ok(json!({"groups": s.copy_groups}))
             }
         ),
@@ -1779,7 +1797,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 let partial = lightcraft_develop::extract_groups(&prev_settings, &groups);
                 let prev_profile = prev_settings.profile.id.clone();
                 let ids: Vec<PhotoId> = s.targets(p)?.into_iter().filter(|id| *id != prev).collect();
-                let mut out = s.paste_settings(&ids, Some(&prev_profile), partial, "Paste from Previous")?;
+                let source = s.catalog.photo(prev).map(|ph| crate::upright_transfer::source_of(ph, &prev_settings, &s.library_identity));
+                let mut out = s.paste_settings(&ids, Some(&prev_profile), partial, "Paste from Previous", source.as_ref())?;
                 out["from"] = json!(prev.0);
                 Ok(out)
             }
@@ -1801,7 +1820,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     clip = lightcraft_develop::extract_groups(&full, &only);
                 }
                 let ids = s.targets(p)?;
-                s.paste_settings(&ids, None, clip, "Paste Settings")
+                // copied in another library: its photo ids say nothing about this one's
+                let source = s.clipboard_source.clone().filter(|from| from.taken_in(&s.library_identity));
+                s.paste_settings(&ids, None, clip, "Paste Settings", source.as_ref())
             }
         ),
         cmd!(
@@ -1818,7 +1839,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 let d = s.develop_of(id).unwrap_or_default();
                 let partial = lightcraft_develop::extract_groups(&d, &groups);
                 let ids: Vec<PhotoId> = s.selection.ids.clone().into_iter().filter(|x| *x != id).collect();
-                let (ops, failed) = paste_ops(s, &ids, Some(&d.profile.id), &partial, "Sync Settings");
+                let source = s.catalog.photo(id).map(|ph| crate::upright_transfer::source_of(ph, &d, &s.library_identity));
+                let (ops, failed) = paste_ops(s, &ids, Some(&d.profile.id), &partial, "Sync Settings", source.as_ref());
                 let n = ops.len();
                 // nothing to change: no empty undo step, which would clear the redo history
                 if n > 0 {
@@ -1996,7 +2018,10 @@ pub fn specs() -> Vec<CommandSpec> {
             // (#4903): two presets with one id act as one, and the second is lost when the library is opened again
             let base = format!("user.{}.{}", s.presets.len(), name.to_lowercase().replace(' ', "-"));
             let pid = crate::presets::free_id(&base, |id| s.presets.iter().any(|q| q.id == id));
-            s.presets.push(Preset::from_settings(&pid, name, group, &d, &groups));
+            let mut preset = Preset::from_settings(&pid, name, group, &d, &groups);
+            // an Upright correction is this photo's own analysis: a preset keeps the mode
+            preset.settings = crate::upright_transfer::without_correction(preset.settings);
+            s.presets.push(preset);
             Ok(json!({"id": pid}))
         }),
         cmd!(
@@ -2082,7 +2107,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let d = s.develop_of(id).unwrap_or_default();
                 let groups = groups_param(p, c)?;
                 let pr = user_preset(s, p, c)?;
-                pr.settings = match groups {
+                pr.settings = crate::upright_transfer::without_correction(match groups {
                     Some(g) => {
                         let mut current = lightcraft_develop::preset_settings(&d, &g);
                         let g = lightcraft_develop::SettingsGroup::expanded(&g);
@@ -2112,7 +2137,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         keep_own_negative(&mut current, &pr.settings, conversion, measurement);
                         Value::Object(keys.into_iter().filter_map(|k| current.get(&k).cloned().map(|v| (k, v))).collect())
                     }
-                };
+                });
                 ok()
             }
         ),

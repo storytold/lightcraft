@@ -998,6 +998,9 @@ pub fn apply_preset_to_photo_reporting(
         if on_kelvin_scale {
             lightcraft_pipeline::local::normalize_wb(&mut next, info);
         }
+        // a preset carries no Upright correction: the photo keeps its own, turned with it, or
+        // solves its own for another mode
+        crate::upright_transfer::settle_preset(current, &mut next, &preset.settings);
         (next, fallbacks)
     };
     // the profile the preset composes at `amount` decides (below half Amount that is the import state's, not the

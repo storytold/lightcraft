@@ -37,9 +37,17 @@ fn prepare_paste_partial(partial: &mut Value) -> Result<usize> {
 
 impl Session {
     /// Paste `partial` onto `ids`. `source` is the profile of the photo the settings come from, when known
-    /// ([`Session::carried_onto`]). The reply is `{changed}` with the photos a conversion could not be measured on
+    /// ([`Session::carried_onto`]); `upright` the photo itself, for its Upright correction
+    /// ([`crate::upright_transfer::settle`]). The reply is `{changed}` with the photos a conversion could not be measured on
     /// (`notMeasured`).
-    pub(crate) fn paste_settings(&mut self, ids: &[PhotoId], source: Option<&str>, mut partial: Value, label: &str) -> Result<Value> {
+    pub(crate) fn paste_settings(
+        &mut self,
+        ids: &[PhotoId],
+        source: Option<&str>,
+        mut partial: Value,
+        label: &str,
+        upright: Option<&crate::upright_transfer::UprightSource>,
+    ) -> Result<Value> {
         if ids.is_empty() {
             return Ok(json!({"changed": 0}));
         }
@@ -54,7 +62,7 @@ impl Session {
         if copied_ai > 0 {
             self.check_paste_queue(ids, copied_ai)?;
         }
-        let paste = crate::cmd::paste_items(self, ids, source, &partial);
+        let paste = crate::cmd::paste_items(self, ids, source, &partial, upright);
         let supplied = crate::Supplied::of_partial(&partial);
         // Settings that did not include Masking must not recompute or discard existing masks.
         if copied_ai == 0 || paste.settings.is_empty() {

@@ -278,6 +278,7 @@ pub(super) fn rotate(s: &mut Session, p: &Value, cw: bool) -> Result<Value> {
                 lightcraft_pipeline::mask_space::turn(m, turn);
             }
             d.crop.aspect = d.crop.aspect.map(|(w, h)| (h, w));
+            d.geometry.upright_transform = d.geometry.upright_transform.map(|h| lightcraft_pipeline::upright::turned(&h, turn));
             ops.extend(s.develop_op(id, d, "Rotate"));
         }
     }

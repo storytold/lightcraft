@@ -162,7 +162,13 @@ impl ScanReader {
         p.meta = info.meta.clone();
         super::defaults::apply_default_look(&self.defaults, &self.presets, &self.luts, info.camera_detail.as_ref(), &mut p);
         if let Some(sc) = &r.sidecar {
-            let develop = crate::sidecar::SidecarData { develop: sc.develop.clone(), ..Default::default() };
+            let develop = crate::sidecar::SidecarData {
+                develop: sc.develop.clone(),
+                // (the crop and saved Upright are placed by these: without them the prediction differs from the commit)
+                frame: sc.frame,
+                placed_upright: sc.placed_upright,
+                ..Default::default()
+            };
             crate::sidecar::merge_into(&mut p, &develop, &self.luts, &self.now);
         }
         if let Some(preset) = &self.preset {

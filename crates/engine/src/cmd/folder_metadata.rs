@@ -272,7 +272,7 @@ impl FolderMetadataJob {
                 Naming::Read(lookups) => {
                     let lookup = lookups.get(self.next).copied().unwrap_or_else(|| s.sidecar_lookup(id));
                     let photo = s.catalog.photo(id).cloned();
-                    let read = s.read_sidecar_op_named(id, lookup);
+                    let read = s.read_sidecar_op_named(id, lookup, false);
                     // (the read noted it for the running command; take it back: it counts when the read is committed)
                     let kept = s.take_kept_own_profile();
                     for other in kept.iter().filter(|k| **k != id) {
