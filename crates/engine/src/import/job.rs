@@ -999,6 +999,14 @@ fn import_sidecar(
     (sidecar, has_capture)
 }
 
+/// A file of the batch whose content the library already has.
+struct MatchedSource<'a> {
+    path: &'a str,
+    info: &'a ProbeInfo,
+    /// A browsed file replaced since it was browsed.
+    changed: bool,
+}
+
 impl ImportJob {
     /// Snapshot what an import with `opts` needs from the session. Takes the probes a preceding scan left
     /// ([`Session::import_probes`]). Reads no file to be imported; a copy or move whose metadata preset gives a
@@ -1258,6 +1266,60 @@ impl ImportJob {
         !self.copy_root.iter().chain(&self.lib_dir).any(|dir| crate::import_move::inside(Path::new(path), dir))
     }
 
+    /// Claim the inputs before any probing: another import's abandoned-batch cleanup may run while this worker is
+    /// still reading, and an Add batch's catalog record points at its input.
+    fn claim_inputs(&self, files: &[String]) -> ImportClaim {
+        let claim = ImportClaim::new(self.claims.clone());
+        for file in files {
+            claim.add(Path::new(file));
+        }
+        claim
+    }
+
+    /// Whether `source`, which has the bytes of the deleted photo `id`, is transferred although the library has them,
+    /// so that Restore can put the photo on the new file.
+    fn copies_for_restore(
+        &self,
+        source: MatchedSource<'_>,
+        hash: &str,
+        id: PhotoId,
+        cancel: &std::sync::atomic::AtomicBool,
+        out: &mut Prepared,
+        originals: &mut HashMap<String, (PhotoId, String)>,
+    ) -> std::result::Result<bool, RestoreError> {
+        let MatchedSource { path, info, changed } = source;
+        let Some(old) = self.restore_sources.get(&id) else { return Ok(false) };
+        if self.mode != ImportMode::Copy || !self.can_transfer(path) {
+            return Ok(false);
+        }
+        let onto_dng = old.format.eq_ignore_ascii_case("DNG") && !info.format.eq_ignore_ascii_case("DNG");
+        // Only a transfer can regenerate a missing DNG. A Local promotion or in-place Add
+        // keeps the duplicate match so Restore must verify the old DNG or report a failure.
+        if self.opts.convert_dng && info.kind == MediaKind::Raw && onto_dng && !changed {
+            let (regenerate, check) = old.regenerate_dng(path, hash, cancel)?;
+            if let Some(check) = check {
+                if check.stamp.is_some() && check.content_matches == Some(true) {
+                    originals.insert(path.to_owned(), (id, hash.to_owned()));
+                }
+                out.restore_checks.insert(id, check);
+            }
+            if regenerate {
+                out.regenerate.insert(hash.to_owned(), id);
+            }
+            return Ok(regenerate);
+        }
+        // A temporary download that matches a deleted photo whose own file is gone or changed: the photo can't be
+        // restored onto the download, so it is copied, and the commit restores the photo onto the copy.
+        if self.opts.temporary_sources && old.hash == hash && !onto_dng {
+            let (original, expected) = (old.path.clone(), hash.to_owned());
+            let check = cancellable_restore(cancel, move || check_file(original, expected))?;
+            let intact = check.content_matches == Some(true);
+            out.restore_checks.insert(id, check);
+            return Ok(!intact);
+        }
+        Ok(false)
+    }
+
     /// [`ImportJob::prepare`] for files [`ImportJob::expand`] returned.
     pub fn prepare_files(&mut self, files: Vec<String>, cancel: &std::sync::atomic::AtomicBool) -> Prepared {
         use std::sync::atomic::Ordering::Relaxed;
@@ -1268,12 +1330,7 @@ impl ImportJob {
         self.listed.new_batch();
         let opts = self.opts.clone();
         let mode = self.mode;
-        // Claim the inputs before any probing: another import's abandoned-batch cleanup may run while this worker is
-        // still reading, and an Add batch's catalog record points at its input.
-        let claim = ImportClaim::new(self.claims.clone());
-        for file in &files {
-            claim.add(Path::new(file));
-        }
+        let claim = self.claim_inputs(&files);
         let mut out = Prepared { scanned: files.len(), claims: Some(claim), library: Some(self.library_identity.clone()), ..Default::default() };
         let mut originals = HashMap::new();
         let (todo, mut changed) = self.sort_by_library(files, cancel, &mut out);
@@ -1370,60 +1427,11 @@ impl ImportJob {
                 Some(id) => Some((h.clone(), Some(id))),
                 None => self.by_hash.get(h).map(|existing| (h.clone(), *existing)),
             });
-            // Only a transfer can regenerate a missing DNG. A Local promotion or in-place Add
-            // keeps the duplicate match so Restore must verify the old DNG or report a failure.
-            if let Some((hash, Some(id))) = &duplicate_of
-                && let Some(old) = self.restore_sources.get(id)
-                && opts.convert_dng
-                && mode == ImportMode::Copy
-                && info.kind == MediaKind::Raw
-                && !info.format.eq_ignore_ascii_case("DNG")
-                && old.format.eq_ignore_ascii_case("DNG")
-                && !changed.contains_key(&path)
-                && self.can_transfer(&path)
-            {
-                let (regenerate, check) = match old.regenerate_dng(&path, hash, cancel) {
-                    Ok(regenerate) => regenerate,
-                    Err(RestoreError::Cancelled) => {
-                        out.cut_short = true;
-                        break;
-                    }
-                    Err(RestoreError::Failed(error)) => {
-                        self.done.fetch_add(1, Relaxed);
-                        plan.slots.push(Slot::Item(PreparedItem::Failed(path, error)));
-                        continue;
-                    }
-                };
-                if let Some(check) = check {
-                    if check.stamp.is_some() && check.content_matches == Some(true) {
-                        originals.insert(path.clone(), (*id, hash.clone()));
-                    }
-                    out.restore_checks.insert(*id, check);
-                }
-                if regenerate {
-                    out.regenerate.insert(hash.clone(), *id);
-                    duplicate_of = None;
-                }
-            }
-            // A temporary download that matches a deleted photo whose own file is gone or changed: the photo can't be
-            // restored onto the download, so it is copied, and the commit restores the photo onto the copy.
-            if opts.temporary_sources
-                && mode == ImportMode::Copy
-                && let Some((hash, Some(id))) = &duplicate_of
-                && let Some(old) = self.restore_sources.get(id)
-                && old.hash == *hash
-                && !(old.format.eq_ignore_ascii_case("DNG") && !info.format.eq_ignore_ascii_case("DNG"))
-                && self.can_transfer(&path)
-            {
-                let (original, expected) = (old.path.clone(), hash.clone());
-                match cancellable_restore(cancel, move || check_file(original, expected)) {
-                    Ok(check) => {
-                        let intact = check.content_matches == Some(true);
-                        out.restore_checks.insert(*id, check);
-                        if !intact {
-                            duplicate_of = None;
-                        }
-                    }
+            if let Some((hash, Some(id))) = &duplicate_of {
+                let source = MatchedSource { path: &path, info: &info, changed: changed.contains_key(&path) };
+                match self.copies_for_restore(source, hash, *id, cancel, &mut out, &mut originals) {
+                    Ok(true) => duplicate_of = None,
+                    Ok(false) => {}
                     Err(RestoreError::Cancelled) => {
                         out.cut_short = true;
                         break;

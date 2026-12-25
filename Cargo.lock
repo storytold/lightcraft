@@ -6076,6 +6076,7 @@ dependencies = [
  "rustix 1.1.7",
  "rustls",
  "rustls-rustcrypto",
+ "sha2 0.10.9",
  "sha2 0.11.3",
  "webpki-roots",
  "x509-cert",

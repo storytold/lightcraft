@@ -654,6 +654,7 @@ mod tests_connect {
 
     use std::str::FromStr;
 
+    use ecdsa_sha2 as _;
     use p256::ecdsa::{DerSignature, SigningKey};
     use p256::elliptic_curve::rand_core::OsRng;
     use p256::pkcs8::EncodePrivateKey;
