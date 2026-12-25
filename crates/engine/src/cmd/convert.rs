@@ -626,6 +626,14 @@ fn prove_match(s: &Session, r: &Value, out: &str, name: &str, dir: &str) -> Proo
         return Proof::Nothing;
     };
     let Source::File { path } = &ph.source else { return Proof::NotReusable };
+    // Of the photos holding the matched content, import names the newest: a virtual copy of the edit copy shares its
+    // file, bytes and hash. The edit copy is the photo whose file it is (`copy_of`), and only while that photo still
+    // holds the matched file: a virtual copy is never reused, restacked or restored, and with its master removed for
+    // good (or relinked elsewhere) no photo is proved this command's copy.
+    let owner = match ph.copy_of {
+        None => Some(&**ph),
+        Some(master) => s.catalog.photo(master).filter(|m| m.source == ph.source).map(|m| &**m),
+    };
     // the file itself proves what the photo holds: the content hash import matched goes stale once an editor saves over
     // the file. A file that exists but can't be read proves nothing either way; a confirmed missing one is the case of a
     // trashed copy whose file is gone, which [`reused_copy`] relinks to the render when it restores it.
@@ -644,11 +652,14 @@ fn prove_match(s: &Session, r: &Value, out: &str, name: &str, dir: &str) -> Proo
         Err(Some(why)) => return Proof::Stale(ph.id, Some(why)),
         Ok(true) => true,
         // (relinked only onto a path no other record holds, as import does)
-        Err(None) if !ph.deleted => return Proof::Gone(ph.id),
+        Err(None) if !owner.map_or(ph.deleted, |o| o.deleted) => return Proof::Gone(ph.id),
         Err(None) => !s.catalog.photos().any(|p| matches!(&p.source, Source::File { path } if path == out)),
     };
     // only a copy this command could have made: next to the original and named `<name>-Edit…` (see above)
-    if copy && is_edit_copy_name(name, dir, path) { Proof::Copy(ph.id) } else { Proof::NotReusable }
+    match owner {
+        Some(owner) if copy && is_edit_copy_name(name, dir, path) => Proof::Copy(owner.id),
+        _ => Proof::NotReusable,
+    }
 }
 
 /// Reuse `copy`, an edit copy of `original` that [`prove_match`] proved holds the render `out` → (its id, its path): it
