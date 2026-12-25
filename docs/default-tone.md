@@ -4,7 +4,7 @@
 
 Process V18 gives a raw rendered through a camera profile without a tone curve of its own the base tone Lightroom
 gives it, with LightCraft's own curve fitted to measurements of Camera Raw's output. V1 to V17 are unchanged
-(`docs/process-versions.md`). The code is `crates/pipeline/src/default_tone.rs`, the curve's fitted knots
+(`docs/process-versions.md`), and process V32 changes the curve's [darkest tones](#the-darkest-tones-process-v32). The code is `crates/pipeline/src/default_tone.rs`, the curve's fitted knots
 `crates/pipeline/src/default_tone_model.rs`, and the GPU kernel's `rgb_tone` in `crates/gpu/src/wgsl/finish.wgsl`.
 
 ## What was wrong
@@ -71,6 +71,25 @@ them unedited through Camera Raw and LightCraft, and pick the offset that leaves
 Other cameras get 0. Without the offset the S9 renders 1.1 lighter in lightness than Lightroom (OkLab × 100), so a
 camera not measured can be off by about that much.
 
+## The darkest tones (process V32)
+
+Lightroom takes a black point off every picture, and how much depends on the picture: about half of the light in its own
+darkest part, taken off the shadows evenly and fading out from about 5 stops below middle grey upwards. V18's curve was
+fitted to a chart whose darkest step is 0.002, so it holds what that chart lost, about 0.0011: the darkest step renders
+black and the next ones nearly so. Photos reach far deeper and lose less, about 0.0002 on the photos measured. Under V18's
+curve their darkest tones turn black, and Shadows can hardly lift them again.
+
+From V32 the curve reads `0.0009 / (1 + x / 0.06)` more light at scene value `x` than the fitted one
+(`default_tone::grey_of_photos`): the difference of the two in the shadows, half of it at 0.06 and hardly any near white.
+Below 0.0062, where the chart says little, it runs straight to black, 8.9 stops below middle grey. The fitted knots stay
+as they are.
+
+On 5 unedited photos (Sony ILCE-7CR, with a matrix profile and the camera's offset) the tones more than 7 stops below
+middle grey were 6.6 darker than Lightroom's on average, and those from 7 to 5 stops below 3.2 (OkLab lightness × 100).
+From V32 both are 0.2 lighter. The error of the whole picture falls from 2.00 to 0.89 (RMS). One black point for all
+photos did as well on them as one that follows each photo. On 22 photos that took no part in the fit it falls from 1.13 to
+0.67 (12 from the ILCE-7CR) and from 1.11 to 0.75 (10 from the Panasonic DMC-G70); 8 of them get worse, by up to 0.24.
+
 ## How it was measured
 
 `tools/lr_tone_charts.py base RENDER_DIR OUT_RS` reads Camera Raw's render of the neutral chart of
@@ -119,3 +138,4 @@ With the measured grey steps instead of the fitted knots the series gives 0.69 a
 | 2026-12-03 | patch | Renumbered from V9 to V17, on top of V16: main retired 9 |
 | 2026-12-03 | patch | Renumbered from V17 to V18, on top of V17: main took 17 for Apple ProRAW (#4196) |
 | 2026-12-24 | patch | Use the default curve for DNGs whose embedded edits rule out preview fitting (#4197) |
+| 2026-12-25 | minor | Process V32: the darkest tones as photos have them, not as the chart does (#523) |

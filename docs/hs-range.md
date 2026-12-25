@@ -198,8 +198,8 @@ rule of this kind.
   fit (5.6 under V30).
 - Dark tips a few pixels wide against a bright sky stay dark, which shows at 100 % beside a cliff lifted by several stops:
   the base layer counts them as detail of the sky, for Shadows as for Highlights (process V8).
-- The black point Lightroom takes off a picture follows its darkest part, so its Shadows moves it too. The
-  [base curve](default-tone.md) keeps one for all.
+- The black point Lightroom takes off a picture follows its darkest part, so its Shadows moves it too. V32's
+  [base curve](default-tone.md#the-darkest-tones-process-v32) keeps one for all.
 
 ## Revision history
 

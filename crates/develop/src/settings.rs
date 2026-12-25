@@ -164,7 +164,8 @@ pub enum Process {
     /// (`lightcraft_pipeline::light_v3`, issue #1371); V1 to V30 keep their Blacks.
     V31,
     /// V31 with global Shadows between the frame's light and its dark end (`lightcraft_pipeline::hs_range`,
-    /// `docs/hs-range.md`, issue #523). V1 to V31 keep the fixed weight.
+    /// `docs/hs-range.md`, issue #523) and a default base curve that keeps the darkest tones
+    /// (`lightcraft_pipeline::default_tone`). V1 to V31 keep the fixed weight and the older curve.
     V32,
 }
 

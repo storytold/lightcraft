@@ -6,6 +6,8 @@
 - Global Shadows now follows the photo (issue #523). A dark foreground under a bright sky gets a strong lift, and the same
   tones in an evenly lit or dark photo a gentle one, as in Lightroom. Before, the same value moved the same tones by the
   same amount on every photo. The very darkest tones keep more of their depth.
+- Raws with a camera profile that has no tone curve of its own, such as Adobe Standard, keep detail in their darkest
+  tones, which used to turn black.
 - Shadows in masks and on Apple ProRAW are unchanged. New photos (and Reset) get this; photos you already edited keep their
   look until Photo ▸ Update to Current Process. See [Shadows relative to the photo's light](hs-range.md#shadows-process-v32).
 

@@ -109,7 +109,7 @@ Offline Fill view fills missing City, State and Country in the current folder/fi
 
 | Date | Change | Summary |
 |---|---|---|
-| 2026-12-25 | minor | Gap 3: from process V32 global Shadows acts between the frame's light and its dark end ([hs-range.md](hs-range.md)); gap not closed |
+| 2026-12-25 | minor | Gap 3: from process V32 global Shadows acts between the frame's light and its dark end ([hs-range.md](hs-range.md)), and the default base curve keeps its darkest tones ([default-tone.md](default-tone.md)); gap not closed |
 | 2026-12-18 | patch | Gap 6 now tracks coverage beyond the shared ORF decoder’s tested files. |
 | 2026-12-13 | patch | Gap 1: a partial look (full JPEG fit failed) of a model with spectral matrices takes their colour instead of the generic one (EOS R50 LED night shot, measured before the rebase: ΔE00 7.1 → 4.9); ranked gaps and estimates unchanged |
 | 2026-12-11 | patch | Gap 27: the CPU ↔ GPU equivalence suite passes on an Intel Iris Xe (Vulkan, Linux), the first Intel GPU verified; NVIDIA and DX12 remain; hours unchanged |
