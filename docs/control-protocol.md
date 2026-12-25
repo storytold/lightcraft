@@ -624,6 +624,14 @@ The shared slider also exposes `sliderValue:importThumbSize` for exact entry and
 slider by 1 pt; Return commits typed values and Escape cancels them. Slider and command
 labels, including edit/reset feedback, are localized in every shipped catalog. Previews use bounded physical-pixel buckets through 1024 px. A smaller source is tried once per bucket; scrolling releases offscreen textures, queued work and request identities. A renderable raw uses a render when its camera JPEG cannot cover the tile; preview-only raws, unavailable renders and failed renders retain the available camera JPEG.
 
+`view.importFull {on?}` chooses how importing opens (`importFull` in the UI state, off by default): the compact review, or
+a screen as large as the window with the sources, the photos (grid or one large preview) and every option at once; without
+`on` it switches. With it on, `file.addPhotos` without `paths` opens the screen, and `file.addPhotos {pick: true}` still asks
+for files. In `ui.widgets` the sources are `importDevice:<root>`, `importRecent:<path>` and `importFolder:<path>`, the photos
+`import:<index>` with their boxes `importCheck:<index>`, and the views `button:importGrid` and `button:importLoupe`. Keys:
+arrows, E and G (large preview, grid), P and X (import, leave out), Space (switch), Z (own pixels), F (photo alone), Escape
+(back to the grid).
+
 ## Headless rendering (no window, no GPU)
 
 The egui UI can be rasterized on the CPU (`crates/ui-egui/src/softpaint.rs`, driven by

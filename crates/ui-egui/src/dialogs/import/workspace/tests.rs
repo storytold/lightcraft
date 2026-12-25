@@ -1,0 +1,256 @@
+//! The full-window import screen driven as a person does: by pointer and keys, on photos in a private temp folder.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use super::super::ImportDialog;
+use super::settings::ImportSettings;
+use crate::headless::Headless;
+use crate::state::Dialog;
+use crate::{LightcraftApp, Services};
+use lightcraft_engine::import::ImportCandidate;
+
+const T: Duration = Duration::from_secs(60);
+
+struct Screen {
+    h: Headless,
+    dir: PathBuf,
+}
+
+impl Screen {
+    /// Two folders of photos (three in `card/DCIM/A`, one in `card/DCIM/A/deep`), and the screen open with no source.
+    fn new() -> Self {
+        Self::sized([1400.0, 900.0])
+    }
+    fn sized(size: [f32; 2]) -> Self {
+        let dir = std::env::temp_dir().join(format!("lc-import-ws-{}-{}", std::process::id(), lightcraft_preview::next_tick()));
+        std::fs::create_dir_all(dir.join("card/DCIM/A/deep")).unwrap();
+        for (i, name) in ["one", "two", "three", "deep/four"].iter().enumerate() {
+            let image = lightcraft_raster::Rgba8 { width: 48, height: 32, data: vec![[i as u8 * 53, 81, 19, 255]; 48 * 32] };
+            let bytes = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&image), &Default::default()).unwrap();
+            std::fs::write(dir.join(format!("card/DCIM/A/{name}.png")), &bytes).unwrap();
+        }
+        let mut session = lightcraft_engine::Session::new().with_fs();
+        session.open_library(dir.join("library"), false).unwrap();
+        let mut app = LightcraftApp::new(session, Services::default());
+        app.ui.import_full = true;
+        app.run("file.addPhotos", json!({})).unwrap();
+        let mut h = Headless::new(app, size, 1.0);
+        assert!(h.settle(T));
+        let mut s = Self { h, dir };
+        assert!(s.d().sources.is_empty() && s.d().full);
+        s.ask("ui.inspect", json!({}));
+        s
+    }
+    fn source(&self) -> String {
+        self.dir.join("card/DCIM/A").to_string_lossy().into_owned()
+    }
+    /// Show the card's folder.
+    fn scan(&mut self) {
+        let path = self.source();
+        self.ask("engine.execute", json!({"command": "file.addFolder", "params": {"path": path}}));
+        self.wait_for_scan();
+    }
+    fn wait_for_scan(&mut self) {
+        let start = std::time::Instant::now();
+        while self.h.app.scan.is_some() && start.elapsed() < T {
+            self.h.settle(Duration::from_millis(200));
+        }
+        assert!(self.h.settle(T));
+    }
+    fn d(&self) -> &ImportDialog {
+        let Some(Dialog::Import { opts }) = &self.h.app.ui.dialog else { panic!("the import screen closed") };
+        opts
+    }
+    fn ask(&mut self, method: &str, params: Value) -> Value {
+        let r = self.h.request(method, params, T);
+        assert_eq!(r["ok"], true, "{method}: {r}");
+        assert!(self.h.settle(T));
+        r
+    }
+    fn click(&mut self, id: &str) {
+        self.ask("ui.clickWidget", json!({"id": id}));
+    }
+    fn key(&mut self, key: &str) {
+        self.ask("ui.key", json!({"key": key}));
+    }
+    /// The names of the photos that would be imported.
+    fn picked(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.d().selected_paths().iter().map(|p| super::source::folder_name(p)).collect();
+        names.sort();
+        names
+    }
+}
+
+impl Drop for Screen {
+    fn drop(&mut self) {
+        self.h.app.ui.dialog = None;
+        self.h.app.renderer.forget_imports();
+        if !std::thread::panicking() {
+            self.h.settle(T);
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// A folder of a card is copied unless asked otherwise, and "Include subfolders" decides how deep it is read.
+#[test]
+fn a_card_is_copied_and_subfolders_are_optional() {
+    let mut s = Screen::new();
+    assert!(!s.d().copy);
+    s.scan();
+    assert!(s.d().copy && !s.d().move_files, "a card is copied");
+    assert_eq!(s.d().candidates.len(), 4);
+    s.click("button:importMode-add");
+    assert!(!s.d().copy);
+    s.click("check:importSubfolders");
+    s.wait_for_scan();
+    assert_eq!(s.d().candidates.len(), 3, "the folder alone");
+    assert!(!s.d().copy, "reading the same folder again keeps the choice made since");
+}
+
+/// In the large view the keys choose and go on: P and X decide, Space switches, Escape goes back to the grid.
+#[test]
+fn photos_are_chosen_from_the_large_view_with_the_keyboard() {
+    let mut s = Screen::new();
+    s.scan();
+    s.click("button:importNone");
+    assert!(s.picked().is_empty());
+    s.click("import:0");
+    assert!(s.picked().is_empty(), "a click looks at a photo, it does not check it");
+    s.key("E");
+    assert!(s.d().loupe);
+    let first = s.d().active.unwrap();
+    s.key("P");
+    assert!(s.d().checked[first]);
+    let second = s.d().active.unwrap();
+    assert_ne!(first, second, "deciding goes on to the next photo");
+    s.key("X");
+    s.key("Space");
+    let third = s.d().active.unwrap();
+    assert!(s.d().checked[third] && !s.d().checked[second]);
+    s.key("ArrowLeft");
+    assert_eq!(s.d().active, Some(second));
+    assert_eq!(s.picked().len(), 2);
+    s.key("Z");
+    assert!(s.d().zoomed);
+    s.key("Escape");
+    assert!(!s.d().loupe, "Escape leaves the large view, not the screen");
+    s.key("Escape");
+    assert!(s.h.app.ui.dialog.is_none());
+}
+
+/// The box of one highlighted photo checks all the highlighted ones, and a photo's own box only itself.
+#[test]
+fn the_box_works_on_the_highlighted_photos() {
+    let mut s = Screen::new();
+    s.scan();
+    s.click("button:importNone");
+    s.click("importCheck:1");
+    assert_eq!(s.d().selected_paths().len(), 1);
+    s.click("button:importNone");
+    s.click("import:0");
+    s.ask("ui.key", json!({"key": "A", "cmd": true}));
+    assert_eq!(s.d().highlighted.len(), 4);
+    s.click("importCheck:2");
+    assert_eq!(s.d().selected_paths().len(), 4);
+}
+
+/// The photos come in as asked: copied under the subfolder, named from the start number, and the options are kept for
+/// the next import without this one's keywords.
+#[test]
+fn importing_copies_and_remembers_the_options() {
+    let mut s = Screen::new();
+    s.scan();
+    {
+        let Some(Dialog::Import { opts }) = &mut s.h.app.ui.dialog else { panic!() };
+        opts.destination = s.dir.join("photos").to_string_lossy().into_owned();
+        opts.subfolder = "../trip".into();
+        opts.organize = "flat".into();
+        opts.rename = "x_{seq:3}".into();
+        opts.rename_start = 7;
+        opts.keywords = "beach".into();
+    }
+    s.ask("ui.dialog.confirm", json!({}));
+    let start = std::time::Instant::now();
+    while s.h.app.import.is_some() && start.elapsed() < T {
+        s.h.settle(Duration::from_millis(200));
+    }
+    let mut names: Vec<String> =
+        std::fs::read_dir(s.dir.join("photos/trip")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    assert_eq!(names, ["x_007.png", "x_008.png", "x_009.png", "x_010.png"], "inside the destination, whatever the subfolder says");
+    assert_eq!(std::fs::read_dir(s.dir.join("card/DCIM/A")).unwrap().count(), 4, "the card is as it was");
+    let last = s.h.app.ui.import_last.clone().unwrap();
+    assert!(last.copy && last.rename_start == 7 && last.keywords.is_empty() && last.subfolder.is_empty());
+    assert_eq!(s.h.app.ui.import_recent, [s.source()]);
+    // the same photos again: nothing new
+    s.h.app.run("file.addPhotos", json!({})).unwrap();
+    s.scan();
+    assert_eq!(s.picked().len(), 0);
+}
+
+/// Closing the screen stops its scan: nothing opens later on.
+#[test]
+fn closing_stops_the_scan() {
+    let mut s = Screen::new();
+    let path = s.source();
+    s.h.app.run("file.addFolder", json!({"path": path})).unwrap();
+    assert!(s.h.app.scan.is_some());
+    s.h.request("ui.dialog.cancel", json!({}), T);
+    s.wait_for_scan();
+    assert!(s.h.app.scan.is_none() && s.h.app.ui.dialog.is_none() && s.h.app.review_pending.is_none());
+}
+
+/// The options kept for the next import give back every one they were made from.
+#[test]
+fn kept_options_come_back_whole() {
+    let mut d = ImportDialog::new(vec![ImportCandidate { path: "a.jpg".into(), ..Default::default() }]);
+    d.set_transfer(true, true);
+    d.organize = "custom".into();
+    d.folder_template = "{date:%Y}/{event}".into();
+    d.backup = "/backup".into();
+    d.recipe.insert("light.exposure".into(), 0.5);
+    let saved: ImportSettings = serde_json::from_value(serde_json::to_value(ImportSettings::of(&d)).unwrap()).unwrap();
+    let mut other = ImportDialog::new(d.candidates.clone());
+    saved.apply(&mut other);
+    assert_eq!(ImportSettings::of(&other), ImportSettings::of(&d));
+}
+
+/// A window too small for the screen offers the sources first, then reviews the chosen one's photos.
+#[test]
+fn a_small_window_offers_the_sources_and_then_the_compact_review() {
+    let mut s = Screen::sized([760.0, 700.0]);
+    let widgets = s.ask("ui.widgets", json!({})).to_string();
+    assert!(widgets.contains("importChooseFolder"), "{widgets}");
+    s.scan();
+    let widgets = s.ask("ui.widgets", json!({})).to_string();
+    assert!(!widgets.contains("importChooseFolder"), "{widgets}");
+    assert_eq!(s.d().candidates.len(), 4);
+}
+
+/// A half-screen window keeps the screen and its large preview; the sources and the options take turns in one column.
+#[test]
+fn a_narrow_window_keeps_the_large_view_and_switches_its_column() {
+    let mut s = Screen::sized([900.0, 990.0]);
+    s.scan();
+    let has = |s: &mut Screen, id: &str| s.ask("ui.widgets", json!({})).to_string().contains(id);
+    assert!(has(&mut s, "importChooseFolder") && !has(&mut s, "importNames"));
+    s.click("button:importColumn-options");
+    assert!(!has(&mut s, "importChooseFolder") && has(&mut s, "importNames"));
+    s.key("E");
+    assert!(s.d().loupe && has(&mut s, "check:importThis"));
+}
+
+/// The screen is a choice: importing opens the compact review until the screen is asked for, from there or in Settings.
+#[test]
+fn the_compact_review_and_the_screen_lead_to_each_other() {
+    let mut s = Screen::new();
+    s.scan();
+    s.click("button:importCompact");
+    assert!(!s.d().full && !s.h.app.ui.import_full);
+    s.click("button:importFull");
+    assert!(s.d().full && s.h.app.ui.import_full && s.d().candidates.len() == 4);
+}

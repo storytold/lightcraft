@@ -510,7 +510,9 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
     let title_bar = title_bar_band(app);
     let title = dialog_title(app, &dlg);
     // The import review can be resized (its photo grid takes the room).
-    let import = matches!(dlg, Dialog::Import { .. });
+    // The full-window import screen: as large as the window lets it, laid out by itself (a small window gets the review).
+    let workspace = matches!(&dlg, Dialog::Import { opts } if opts.full) && crate::import::workspace_fits(screen);
+    let import = matches!(dlg, Dialog::Import { .. }) && !workspace;
     // The Print dialog sizes itself to the window and scrolls its settings column on its own.
     let print = matches!(dlg, Dialog::Print);
     // Settings keeps its top edge, and the widest it has been, while tabs of different sizes are shown, so its tab
@@ -519,7 +521,7 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
     let top = (screen.height() * 0.08).clamp(DIALOG_SCREEN_MARGIN, 96.0);
     // Every dialog fits the window (#781): the framework scrolls a body that doesn't. Settings is never taller than
     // `body_max`, so its tab bar stays put and its pages scroll by themselves.
-    let id = dialog_id(&dlg);
+    let id = if workspace { dialog_id(&dlg).with("full") } else { dialog_id(&dlg) };
     // The dialog's title bar, padding and footer as measured last time it was shown (never less than the guess).
     let chrome_id = id.with("chrome");
     let chrome = ctx.data(|d| d.get_temp::<f32>(chrome_id)).unwrap_or(DIALOG_CHROME_GUESS).max(DIALOG_CHROME_GUESS);
@@ -549,7 +551,7 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
     let widest = if settings { ctx.data(|d| d.get_temp::<f32>(widest_id)).unwrap_or(0.0).min(screen.width() * 0.9) } else { 0.0 };
     // (the body's width: the dialog's padding comes on top of it)
     let room = screen.width() - 2.0 * DIALOG_SCREEN_MARGIN - DIALOG_PADDING;
-    let width = dialog_width(&dlg).min(room).max(widest).max(1.0);
+    let width = if workspace { room } else { dialog_width(&dlg) }.min(room).max(widest).max(1.0);
     // As the old window did, the dialog starts at its width and grows to what its content needs, never to the
     // window's: a field that fills the width it is given fills the dialog's.
     let grown_id = id.with("grown");
@@ -661,7 +663,11 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
             }
             ui.spacing_mut().item_spacing.y = craft::ui::runtime::env::Env::of(ui).tokens.space.gap.item;
             // (the import review and Print size their own lists to the dialog)
-            fit_lists(ui, !import && !print, body_max, |ui| dialog_content(app, ui, &t, body_max, &mut confirm, &mut close, &mut dlg));
+            if workspace && let Dialog::Import { opts } = &mut dlg {
+                crate::import::workspace_body(app, ui, opts, crate::import::workspace_size(width, body_max));
+            } else {
+                fit_lists(ui, !import && !print, body_max, |ui| dialog_content(app, ui, &t, body_max, &mut confirm, &mut close, &mut dlg));
+            }
             if import {
                 crate::import::note_dialog_bottom(ui);
             }
@@ -798,6 +804,8 @@ fn settle_dialog(app: &mut LightcraftApp, ctx: &egui::Context, mut dlg: Dialog, 
             // Escape that closed a popup in the dialog (a dropdown, a date picker's calendar), or a key the shortcuts
             // editor took while recording, leaves the dialog open
             Some(CloseReason::Escape) if popup_was_open || crate::widgets::escape_taken(ctx) => {}
+            // in the import screen's large view it goes back to the grid
+            Some(CloseReason::Escape) if leave_import_loupe(&mut dlg) => {}
             // Return with nothing focused in a dialog whose confirm can't take it
             Some(CloseReason::Enter) => confirm |= can_confirm(app, &dlg, informational),
             Some(_) => close = true,
@@ -828,8 +836,17 @@ fn settle_dialog(app: &mut LightcraftApp, ctx: &egui::Context, mut dlg: Dialog, 
     if close && import {
         app.renderer.forget_imports();
         app.review_listed = None;
+        crate::import::stop_review_scan(app);
     }
     app.ui.dialog = if close { None } else { Some(dlg) };
+}
+
+/// Escape in the import screen's large view goes back to its grid. Whether it did.
+fn leave_import_loupe(dlg: &mut Dialog) -> bool {
+    match dlg {
+        Dialog::Import { opts } => crate::import::leave_loupe(opts),
+        _ => false,
+    }
 }
 
 /// The band of the top bar that doubles as the window's title bar, as drawn last frame: `None`

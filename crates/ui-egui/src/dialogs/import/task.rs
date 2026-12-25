@@ -366,7 +366,11 @@ pub fn start(app: &mut LightcraftApp, d: &ImportDialog) -> Result<Value, String>
         params["metadataPreset"] = json!(d.metadata_preset);
     }
     if d.copy {
-        if !d.destination.trim().is_empty() {
+        if !d.subfolder.trim().is_empty()
+            && let Some(root) = d.destination_root(app)
+        {
+            params["destination"] = json!(root);
+        } else if !d.destination.trim().is_empty() {
             params["destination"] = json!(d.destination.trim());
         }
         if let Some(o) = d.organize_param()? {
@@ -377,7 +381,7 @@ pub fn start(app: &mut LightcraftApp, d: &ImportDialog) -> Result<Value, String>
         }
         if !d.rename.trim().is_empty() {
             params["rename"] = json!(d.rename.trim());
-            params["renameStart"] = json!(1);
+            params["renameStart"] = json!(d.rename_start.max(1));
         }
         if d.needs_event(app) {
             if d.event.trim().is_empty() {
@@ -405,6 +409,9 @@ pub fn start(app: &mut LightcraftApp, d: &ImportDialog) -> Result<Value, String>
     let total = queue.len();
     let mut task = ImportTask::new(queue, params, undo0, false);
     task.listed = app.review_listed.take();
+    if d.full {
+        super::workspace::settings::remember(app, d);
+    }
     app.import = Some(task);
     app.renderer.forget_imports();
     Ok(json!({"importing": total}))

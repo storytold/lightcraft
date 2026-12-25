@@ -366,6 +366,36 @@ pub fn scan_with(mut input: ScanInput, paths: &[String], progress: &ScanProgress
     out
 }
 
+/// [`scan_with`] that stays out of the subfolders of the folders in `paths`: only the photos directly in each one
+/// (and the files named) are looked at. A folder that can't be listed counts in [`ScanOutput::unreadable`].
+pub fn scan_shallow(input: ScanInput, paths: &[String], progress: &ScanProgress) -> ScanOutput {
+    let mut files: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let (mut unreadable, mut inaccessible) = (0usize, 0usize);
+    for path in paths {
+        let found = if Path::new(path).is_dir() {
+            match browse_report(&input, path, false) {
+                Ok(report) => {
+                    inaccessible = inaccessible.saturating_add(report.inaccessible);
+                    report.files
+                }
+                Err(e) => {
+                    log::warn!("import: can't list {path}: {e}");
+                    unreadable = unreadable.saturating_add(1);
+                    continue;
+                }
+            }
+        } else {
+            vec![path.clone()]
+        };
+        files.extend(found.into_iter().filter(|f| seen.insert(f.clone())));
+    }
+    let mut out = scan_files(input, files, progress);
+    out.unreadable = unreadable;
+    out.inaccessible = inaccessible;
+    out
+}
+
 /// [`scan_with`] for files that were found already (`paths` expanded, [`super::expand`]). The walks'
 /// diagnostics ([`ScanOutput::truncated`] and friends) are left empty: who expanded the paths has
 /// them ([`expand_report`](super::files::expand_report)).

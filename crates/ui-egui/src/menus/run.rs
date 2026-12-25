@@ -1427,6 +1427,11 @@ fn ui_commands_5(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             app.ui.import_thumb_size = crate::import::thumb_size(size);
             Ok(json!({"size": app.ui.import_thumb_size}))
         }
+        "view.importFull" => {
+            // {on?: bool}: importing opens the full-window screen; without `on`, the other one
+            app.ui.import_full = p.get("on").and_then(Value::as_bool).unwrap_or(!app.ui.import_full);
+            Ok(json!({"on": app.ui.import_full}))
+        }
         "view.navigate" => {
             // {zoom?: "fit"|"fill"|{percent: number}, pan?: [x, y]} (normalized image centre).
             // Validate the complete request before changing either part of the viewport.
@@ -2353,6 +2358,10 @@ fn ui_commands_10(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
         "file.addPhotos" => {
             if crate::lightroom_import::is_running(app) {
                 return Some(Err("finish Lightroom catalog import before adding photos".into()));
+            }
+            // the full-window import screen lists the sources itself; `{pick: true}` asks for files anyway
+            if app.ui.import_full && p.get("paths").is_none() && !p.get("pick").and_then(Value::as_bool).unwrap_or(false) {
+                return Some(crate::import::open_workspace(app, p.get("album").and_then(Value::as_u64)));
             }
             let paths = match p.get("paths").and_then(Value::as_array) {
                 Some(a) => a.iter().filter_map(Value::as_str).map(str::to_string).collect(),

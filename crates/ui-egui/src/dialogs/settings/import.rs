@@ -177,6 +177,13 @@ fn auto_example(app: &LightcraftApp, layout: &Organize, missing: lightcraft_engi
 
 pub(super) fn import_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     let d = app.session.import_defaults.clone();
+    heading(ui, t, "Importing");
+    let mut full = app.ui.import_full;
+    row(ui, t, "", |ui| {
+        if check(ui, "settings.importFull", &mut full, "Import in the full window, with a large preview") {
+            let _ = app.run("view.importFull", json!({"on": full}));
+        }
+    });
     heading(ui, t, "Raw defaults");
     hint(ui, t, crate::i18n::tr("Settings new raw photos start from. Changing them doesn't touch photos already in the library."));
     row(ui, t, crate::i18n::tr("Raw photos"), |ui| {
