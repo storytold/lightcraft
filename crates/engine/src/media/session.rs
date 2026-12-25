@@ -45,7 +45,8 @@ fn photo_key(id: PhotoId, content_key: &str) -> u64 {
 }
 
 impl crate::Session {
-    /// A legacy Smart Preview can use the catalog's as-shot WB for its pixels. The original's
+    /// A Smart Preview can use the catalog's as-shot WB for its pixels, and its encoded version and
+    /// rebuilt file identity invalidate offline caches when the preview changes (#5986). The original's
     /// decoder supplies its own WB, so leave the keys of online RAW sources and renders alone.
     fn smart_wb_key(&self, p: &Photo) -> u64 {
         self.source_wb_key(p, None)
@@ -75,6 +76,22 @@ impl crate::Session {
         key.str("smart-preview-wb").u64(temp.to_bits()).u64(tint.to_bits());
         if p.fitted_look() {
             key.str("legacy-relative-white-balance");
+        }
+        key.u64(crate::smart::ENCODE_VERSION).u64(u64::from(crate::camera_preview::LOOK_VERSION)).u64(u64::from(crate::smart::SOURCE_VERSION));
+        let file_id = self.media.smart_availability.identity(dir, p).or_else(|| {
+            if self.media.smart_availability.is_background() || !self.media.smart_availability.exists(dir, p) {
+                return None;
+            }
+            self.media.smart_availability.identity(dir, p)
+        });
+        if let Some((len, modified)) = file_id {
+            match modified.duration_since(std::time::UNIX_EPOCH) {
+                Ok(d) => key.u64(1).u64(len).u64(d.as_secs()).u64(u64::from(d.subsec_nanos())),
+                Err(e) => {
+                    let d = e.duration();
+                    key.u64(0).u64(len).u64(d.as_secs()).u64(u64::from(d.subsec_nanos()))
+                }
+            };
         }
         key.finish().0 as u64 | 1
     }

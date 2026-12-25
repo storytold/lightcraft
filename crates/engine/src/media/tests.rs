@@ -1028,3 +1028,45 @@ fn a_thumbnail_is_cut_from_the_decoded_full_source() {
     let cached = s.media.get(p.id, SourceLevel::Thumb).unwrap();
     assert_eq!((cached.width, cached.height), (512, 341), "a thumbnail-sized source is kept, not the full source");
 }
+
+/// Issue #5986: offline thumbnails (and quick views) rendered from a raw's smart preview get a new
+/// cache key when the smart preview file is rebuilt, so the old render is not reused offline.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn rebuilt_smart_preview_gets_a_new_offline_render_cache_key() {
+    let dir = crate::tests::TestDir::new("smart-preview-cache-key");
+    let smart_dir = dir.join("smart");
+    let original = dir.join("offline.DNG");
+    let mut s = crate::Session::new();
+    s.media.smart_dir = Some(smart_dir.clone());
+    let mut p = Photo::new(PhotoId(1), Source::File { path: original.to_string_lossy().into() }, "offline.DNG", "DNG", 64, 64, "");
+    p.kind = lightcraft_catalog::MediaKind::Raw;
+    p.as_shot_wb = Some((5500.0, 0.0));
+    s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(p.clone()) }).unwrap();
+
+    let preview = crate::smart::PreviewPath::new(&smart_dir, &p);
+    let path = preview.write_path();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let facts = lightcraft_pipeline::SourceInfo { raw: true, ..Default::default() };
+    std::fs::write(path, crate::smart::encode(&Rgb32f::filled(16, 16, [0.2; 3]), Some(&facts)).unwrap()).unwrap();
+
+    let job1 = s.thumb_job(p.id, 64).unwrap();
+    let (cache, key1) = job1.cache.clone().unwrap();
+    let quick1 = s.quick_view_job(p.id, 64, true).unwrap().key;
+    assert!(job1.run().rendered.is_ok());
+    assert!(cache.get(key1).is_some(), "first offline thumbnail is cached");
+    assert_eq!(s.thumb_job(p.id, 64).unwrap().cache.unwrap().1, key1, "unchanged preview reuses its cache key");
+
+    // Rebuild the smart preview with different dimensions and facts.
+    let updated_facts = lightcraft_pipeline::SourceInfo { raw: true, as_shot_temp: 6500.0, as_shot_tint: 5.0, ..Default::default() };
+    std::fs::write(path, crate::smart::encode(&Rgb32f::filled(24, 24, [0.6; 3]), Some(&updated_facts)).unwrap()).unwrap();
+    s.media.smart_availability.invalidate(&[path.to_path_buf()]);
+
+    let job2 = s.thumb_job(p.id, 64).unwrap();
+    let key2 = job2.cache.clone().unwrap().1;
+    let quick2 = s.quick_view_job(p.id, 64, true).unwrap().key;
+    assert_ne!(key1, key2, "rebuilt smart preview must not reuse the old offline thumbnail key");
+    assert_ne!(quick1, quick2, "rebuilt smart preview must not reuse the old offline quick-view key");
+    assert!(cache.get(key2).is_none(), "no stale thumbnail is cached under the new key");
+    assert_eq!(s.thumb_job(p.id, 64).unwrap().cache.unwrap().1, key2, "new key stays stable until rebuilt again");
+}

@@ -119,6 +119,21 @@ impl Availability {
             .any(|(path, compatibility)| self.cache_for(compatibility).exists(&path.to_string_lossy()) == Some(true))
     }
 
+    /// The cached `(len, modified)` identity of the first validated proxy file for `photo`.
+    /// Reads only the in-memory validation cache (no disk I/O).
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    pub(crate) fn identity(&self, dir: &Path, photo: &Photo) -> Option<(u64, std::time::SystemTime)> {
+        let entries = self.validated.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        super::PreviewPath::new(dir, photo)
+            .load_candidates()
+            .find_map(|(path, compatibility)| entries.get(&path).filter(|key| key.2 == compatibility).map(|key| (key.0, key.1)))
+    }
+
+    #[cfg(all(not(test), target_arch = "wasm32"))]
+    pub(crate) fn identity(&self, _dir: &Path, _photo: &Photo) -> Option<(u64, std::time::SystemTime)> {
+        None
+    }
+
     fn cache_for(&self, compatibility: Compatibility) -> &FileAvailability {
         match compatibility {
             Compatibility::Rendered => &self.any,
