@@ -1720,6 +1720,26 @@ fn saves_keep_what_a_sidecar_added_after_an_embedded_packet_says() {
     assert_eq!(saved().title, None, "cleared by the user");
 }
 
+/// A sidecar read at import over LightCraft's own settings in the file counts as read: clearing the title it gave clears
+/// it there.
+#[test]
+fn a_title_read_from_a_sidecar_over_embedded_settings_can_be_cleared() {
+    let dir = super::TestDir::new("read-over-embedded-settings");
+    let file = dir.join("photo.dng");
+    let demo = Session::with_demo();
+    let packet = demo.sidecar_packet_of(demo.catalog.photos().next().unwrap());
+    std::fs::write(&file, super::xmp::synthetic_dng_with(Some(&packet), Default::default())).unwrap();
+    let sidecar = file.with_extension("xmp");
+    let theirs = lightcraft_meta::Metadata { title: Some("Teton dawn".into()), ..Default::default() };
+    std::fs::write(&sidecar, lightcraft_meta::write_xmp(&theirs, None)).unwrap();
+    let mut s = Session::new().with_fs();
+    let ids = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap()["imported"].clone();
+    assert_eq!(s.catalog.photos().next().unwrap().meta.title, "Teton dawn");
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    s.execute("photo.setMeta", &json!({"ids": ids, "title": ""})).unwrap();
+    assert_eq!(lightcraft_meta::parse_xmp(&std::fs::read_to_string(&sidecar).unwrap()).unwrap().metadata.title, None);
+}
+
 /// Read Metadata from File counts as the read of a sidecar also when the photo's file itself was never read, and still
 /// does once that is: what the user clears then is cleared in the file.
 #[test]
