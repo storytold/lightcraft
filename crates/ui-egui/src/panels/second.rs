@@ -109,6 +109,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
     // The main grid has already kept last frame's other visible cells.
     app.renderer.second_grid.clear();
     if !app.ui.second_window {
+        app.applied_second_title_bar_logo = None;
         app.renderer.release_second_tiles();
         if app.renderer.wanted(Slot::Second).is_some() {
             app.renderer.forget(Slot::Second);
@@ -116,15 +117,44 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
         return;
     }
     let vid = egui::ViewportId::from_hash_of("lightcraft-second-window");
-    let builder = egui::ViewportBuilder::default().with_title(crate::i18n::tr("LightCraft — Second Window")).with_inner_size([960.0, 640.0]);
+    let title = crate::i18n::tr("LightCraft — Second Window");
+    let builder = egui::ViewportBuilder::default()
+        .with_title(title)
+        .with_icon(crate::title_bar_logo::full_color_viewport_icon())
+        .with_inner_size([960.0, 640.0]);
     ctx.show_viewport_immediate(vid, builder, |ui, class| {
         // 0.37 passes the viewport's root `Ui` (not a `Context`). Do not enter `root_ui` from it.
         // (without native windows — web, headless — egui wraps this in a floating window)
         let t = crate::theme::Tokens::get(ui.ctx());
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.chrome)).show(ui, |ui| body(app, ui));
-        if class != egui::ViewportClass::EmbeddedWindow && ui.ctx().input(|i| i.viewport().close_requested()) {
-            app.ui.second_window = false;
-            app.ui.second_compare = None;
+        if class != egui::ViewportClass::EmbeddedWindow {
+            let mode = app.ui.settings.title_bar_logo_mode;
+            let scale = ui.ctx().native_pixels_per_point().unwrap_or_else(|| ui.ctx().pixels_per_point());
+            let want = (mode, scale.to_bits());
+            let origin = ui.ctx().input(|i| i.viewport().inner_rect).map(|r| [(r.min.x * scale).round() as i32, (r.min.y * scale).round() as i32]);
+            let find_native =
+                || craft::window::native::NativeWindow::titled(title, origin).or_else(|| craft::window::native::NativeWindow::titled(title, None));
+            if app.applied_second_title_bar_logo != Some(want) {
+                if let Some(native) = find_native() {
+                    if crate::title_bar_logo::apply_to_native_window(&native, mode) || !cfg!(windows) {
+                        app.applied_second_title_bar_logo = Some(want);
+                    }
+                } else if origin.is_some() && !cfg!(windows) {
+                    // On non-Windows platforms without titled native handles, treat placement as a no-op;
+                    // on Windows retry on subsequent frames until the native window matches.
+                    app.applied_second_title_bar_logo = Some(want);
+                }
+            } else if cfg!(windows)
+                && mode != crate::state::TitleBarLogoMode::FullColor
+                && let Some(native) = find_native()
+            {
+                let _ = crate::title_bar_logo::refresh_native_window(&native);
+            }
+            if ui.ctx().input(|i| i.viewport().close_requested()) {
+                app.ui.second_window = false;
+                app.ui.second_compare = None;
+                app.applied_second_title_bar_logo = None;
+            }
         }
     });
 }
