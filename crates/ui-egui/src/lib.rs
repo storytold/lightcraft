@@ -106,9 +106,9 @@ mod services;
 
 #[cfg(test)]
 use app::{import_tick_allowed, sam_download_ended, shot_ready};
-pub(crate) use caches::key_of;
 use caches::{AlbumCounts, AlbumRecount};
 pub use caches::{FilterValues, LibraryCounts, RulesView};
+pub(crate) use caches::{READS_NO_DEVELOP, key_of, still_right};
 use clock::AppClock;
 pub use clock::{monotonic_ms, now_ms};
 #[cfg(target_os = "linux")]
@@ -206,6 +206,8 @@ pub struct LightcraftApp {
     smart_rules_refocus: dialogs::rules_editor::rules_reorder::Refocus,
     /// Quit Anyway was chosen: the window may close with unsaved changes.
     pub quit_confirmed: bool,
+    /// The host held opens when [`Self::quit_prompt`] was raised, so the prompt covers them.
+    pub(crate) quit_warned_of_opens: bool,
     /// The window's egui context, as of the last frame: for work that runs outside a frame's draw
     /// but must reach the widgets' memory (saving a text edit under way before a library closes).
     egui_ctx: Option<egui::Context>,
@@ -450,12 +452,15 @@ pub struct LightcraftApp {
     pub(crate) scans_stopping: import::StoppingScans,
     /// Files that waited for a library and wait for the running import or Synchronize Folder too.
     pub waiting_import: panels::library_problem::WaitingImport,
+    /// Native open requests still queued or being classified by the host.
+    pub host_import: panels::notices::HostImport,
     /// The folders the scan of the review on screen listed, for the import that review starts (and no other).
     pub review_listed: Option<lightcraft_engine::import::ListedFolders>,
     /// A Synchronize Folder scan in progress (feeds its dialog).
     pub sync: Option<sync::SyncTask>,
-    /// `session.folder_changes` came from the Synchronize Folder dialog (and goes with it).
-    pub sync_owns_changes: bool,
+    /// What the Synchronize Folder dialog shows, and its library ([`lightcraft_engine::Session::library_generation`]):
+    /// it goes with the dialog. (An agent's scan is `session.folder_changes`.)
+    pub sync_changes: Option<(u64, lightcraft_engine::sync::FolderChanges)>,
     /// A Synchronize Folder at work in the background.
     pub sync_run: Option<sync::SyncRun>,
     /// A Lightroom catalog inspect/import in progress.
@@ -775,14 +780,14 @@ pub struct Caches {
     /// The Keyword List's rows, by its keywords in order, the filter and the open levels.
     keyword_rows: Option<(std::sync::Arc<panels::keyword_list::Flat>, u64, std::sync::Arc<Vec<panels::keyword_list::Shown>>)>,
     folder_tree: Option<(u64, std::sync::Arc<Vec<lightcraft_catalog::FolderNode>>)>,
-    /// The People view's cards, by library revision and what the view shows ([`Caches::people_scope`]).
+    /// The People view's cards and dependencies, by catalog revision and what the view shows ([`Caches::people_scope`]).
     people: Option<(u64, String, std::sync::Arc<Vec<lightcraft_catalog::Person>>)>,
-    /// Whether the People view's photos change with the clock, by library revision and scope ([`Caches::people_scope`]).
-    people_clocked: Option<(u64, String, bool)>,
-    suggestions: Option<(u64, std::sync::Arc<Vec<String>>)>,
+    people_scope_reads: Option<(u64, String, bool, lightcraft_catalog::Aspects)>,
+    /// (catalog revision, what was asked, the suggestions).
+    suggestions: Option<(u64, u64, std::sync::Arc<Vec<String>>)>,
     /// What the Add keyword box offers for the text typed in it, by library revision, the
     /// selection's keywords and that text.
-    completions: Option<(u64, std::sync::Arc<panels::keywording::Offers>)>,
+    completions: Option<(u64, u64, std::sync::Arc<panels::keywording::Offers>)>,
     counts: Option<(u64, LibraryCounts)>,
     date_groups: Option<(u64, std::sync::Arc<Vec<lightcraft_catalog::DateGroup>>)>,
     /// When every library photo's file was last handed to the background checks for the Missing
@@ -814,7 +819,8 @@ pub struct Caches {
     /// photo or a few, don't).
     pub album_count_scans: usize,
     /// What the open smart-album rule dialog shows besides the rules ([`Caches::rules_view`]).
-    rules_view: Option<(u64, std::sync::Arc<RulesView>)>,
+    rules_view: Option<(u64, u64, std::sync::Arc<RulesView>)>,
+    pub rules_view_scans: usize,
     /// How many photos the open smart-album rule dialog's rules match ([`Caches::rules_view`]), counted on a worker.
     pub rules_count: caches::LiveCount,
     /// The same for Create Smart Album's ([`Caches::smart_album_count`]).
@@ -853,8 +859,8 @@ pub struct Caches {
     pub faces_pace: &'static str,
     pub faces_in_front: bool,
     pub last_move: f64,
-    /// Name suggestions for the photo in the loupe: (photo, catalog revision, faces indexed, suggestions by region).
-    pub face_hints: Option<(u64, u64, u64, std::sync::Arc<panels::faces::Hints>)>,
+    /// Name suggestions for the photo in the loupe: (photo, catalog revision, index generation, faces epoch, suggestions).
+    pub face_hints: Option<(u64, u64, u64, u64, std::sync::Arc<panels::faces::Hints>)>,
     /// The open person page: (name, catalog revision, faces indexed, when it was asked for, the page).
     pub person_page: Option<(String, u64, u64, f64, std::sync::Arc<panels::person::PersonPage>)>,
     /// The unnamed faces of what the view shows, with what there was to know when they were asked for.
