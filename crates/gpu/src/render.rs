@@ -1377,21 +1377,89 @@ fn upload_haze(gpu: &Gpu, map: &HazeMap) -> Buf {
     gpu.upload(&coeffs)
 }
 
-/// Offsets are in f32 words. Each readback completes before these bindings are refilled.
-fn write_band(gpu: &Gpu, dst: &Buf, offset: usize, data: &[f32]) -> Option<()> {
-    let bytes = bytemuck::cast_slice(data);
-    let size = wgpu::BufferSize::new(bytes.len() as u64)?;
-    let Some(mut view) = gpu.queue.write_buffer_with(dst.raw(), offset as u64 * 4, size) else {
-        fail(FailKind::OutOfMemory, "out of device memory staging an export band".into());
-        return None;
-    };
-    view.copy_from_slice(bytes);
-    Some(())
+/// One band's staged uploads, recorded into a command encoder of their own so
+/// a failed upload drops the encoder and its staging buffers together instead
+/// of leaving queued `write_buffer_with` copies behind (#5988).
+struct BandUploads<'a> {
+    gpu: &'a Gpu,
+    // Declared before `staging` so an unsubmitted encoder drops before its sources.
+    enc: Option<wgpu::CommandEncoder>,
+    staging: Vec<wgpu::Buffer>,
+}
+
+impl<'a> BandUploads<'a> {
+    fn new(gpu: &'a Gpu) -> Self {
+        Self { gpu, enc: Some(gpu.encoder()), staging: Vec::new() }
+    }
+
+    /// Stage `data` and record a copy into `dst` at `offset` (in f32 words).
+    /// Each readback completes before these bindings are refilled.
+    fn write(&mut self, dst: &Buf, offset: usize, data: &[f32]) -> Option<()> {
+        let bytes = bytemuck::cast_slice(data);
+        let size = wgpu::BufferSize::new(bytes.len() as u64)?;
+        #[cfg(test)]
+        if BAND_UPLOAD_FAIL_AT.get() == Some(self.staging.len()) {
+            fail(FailKind::OutOfMemory, "out of device memory staging an export band".into());
+            return None;
+        }
+        let oom = self.gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let stage = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("export band staging"),
+            size: size.get(),
+            usage: wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: true,
+        });
+        if pollster::block_on(oom.pop()).is_some() {
+            fail(FailKind::OutOfMemory, "out of device memory staging an export band".into());
+            return None;
+        }
+        let Ok(mut view) = stage.get_mapped_range_mut(..) else {
+            fail(FailKind::OutOfMemory, "out of device memory staging an export band".into());
+            return None;
+        };
+        view.copy_from_slice(bytes);
+        drop(view);
+        stage.unmap();
+        if let Some(enc) = self.enc.as_mut() {
+            enc.copy_buffer_to_buffer(&stage, 0, dst.raw(), offset as u64 * 4, size.get());
+        }
+        self.staging.push(stage);
+        #[cfg(test)]
+        BAND_STAGING_LIVE.set(BAND_STAGING_LIVE.get() + 1);
+        Some(())
+    }
+
+    /// Submit the recorded copies before the band's finish dispatch runs.
+    fn submit(mut self) {
+        if let Some(enc) = self.enc.take() {
+            self.gpu.submit([enc.finish()]);
+        }
+        #[cfg(test)]
+        {
+            BAND_STAGING_LIVE.set(BAND_STAGING_LIVE.get().saturating_sub(self.staging.len()));
+            self.staging.clear();
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for BandUploads<'_> {
+    fn drop(&mut self) {
+        if !self.staging.is_empty() {
+            BAND_STAGING_LIVE.set(BAND_STAGING_LIVE.get().saturating_sub(self.staging.len()));
+            if self.enc.is_some() {
+                BAND_STAGING_DROPPED.set(BAND_STAGING_DROPPED.get() + self.staging.len());
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 thread_local! {
     static BAND_PREPARATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BAND_STAGING_LIVE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BAND_STAGING_DROPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BAND_UPLOAD_FAIL_AT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 /// Keep filters, global statistics and mask evaluation on the whole photo.
@@ -1463,32 +1531,34 @@ fn banded(
         let height = rows.min(h - y);
         let range = y * w..(y + height) * w;
         let n = range.len();
-        write_band(gpu, &lin, 0, bytemuck::cast_slice(&p.img.data[range.clone()]))?;
-        write_band(gpu, &log_l, 0, &p.log_l.data[range.clone()])?;
+        let mut uploads = BandUploads::new(gpu);
+        uploads.write(&lin, 0, bytemuck::cast_slice(&p.img.data[range.clone()]))?;
+        uploads.write(&log_l, 0, &p.log_l.data[range.clone()])?;
         if let Some(b) = &base {
-            write_band(gpu, b, 0, &p.base.data[range.clone()])?;
+            uploads.write(b, 0, &p.base.data[range.clone()])?;
         }
         if let Some((b, plane)) = clarity.as_ref().zip(p.clarity_blur.as_ref()) {
-            write_band(gpu, b, 0, &plane.data[range.clone()])?;
+            uploads.write(b, 0, &plane.data[range.clone()])?;
         }
         if let Some((b, plane)) = dark.as_ref().zip(p.dark.as_ref()) {
-            write_band(gpu, b, 0, &plane.data[range.clone()])?;
+            uploads.write(b, 0, &plane.data[range.clone()])?;
         }
         // The last band can be shorter. The shader uses its actual pixel
         // count as the stride of every packed plane.
         if let Some(b) = &tex {
             for (i, plane) in p.texture_blur.iter().chain(&p.sharpen_blur).enumerate() {
-                write_band(gpu, b, i * n, &plane.data[range.clone()])?;
+                uploads.write(b, i * n, &plane.data[range.clone()])?;
             }
         }
         if let Some(b) = &masks {
             for (i, m) in p.masks.iter().enumerate() {
-                write_band(gpu, b, i * n, &m.alpha.data[range.clone()])?;
+                uploads.write(b, i * n, &m.alpha.data[range.clone()])?;
             }
             if let Some(c) = &p.chroma_blur {
-                write_band(gpu, b, terms.len() * n, bytemuck::cast_slice(&c.data[range]))?;
+                uploads.write(b, terms.len() * n, bytemuck::cast_slice(&c.data[range]))?;
             }
         }
+        uploads.submit();
         // Exercise the partial-result case on injected failures, after earlier bands succeeded.
         let last_fault = fault.filter(|_| y + height == h);
         let out = finish.dispatch(&mut cx, &inputs, y..y + height, last_fault)?;
@@ -2608,6 +2678,37 @@ mod tests {
         crate::inject_fault(crate::Fault::Limit(1 << 20));
         assert!(crate::try_render(&src, &info, &s, &req, None).is_ok());
         assert_eq!(BAND_PREPARATIONS.get(), before + 1);
+    }
+
+    #[test]
+    fn failed_band_upload_drops_staged_copies() {
+        if !crate::available() {
+            lightcraft_testkit::skip!(Gpu, "no GPU adapter");
+            return;
+        }
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                BAND_UPLOAD_FAIL_AT.set(None);
+            }
+        }
+        let _reset = Reset;
+        let src = Arc::new(Rgb32f::from_fn(512, 343, |_, _| [0.2; 3]));
+        let info = SourceInfo::default();
+        let s = DevelopSettings::default();
+        let req = RenderRequest::fit(512, 343);
+        let live_before = BAND_STAGING_LIVE.get();
+        let dropped_before = BAND_STAGING_DROPPED.get();
+        BAND_UPLOAD_FAIL_AT.set(Some(1));
+        crate::inject_fault(crate::Fault::Limit(1 << 20));
+        let result = crate::try_render(&src, &info, &s, &req, None);
+        assert!(matches!(result, Err(crate::Fallback::Failed(ref why)) if why.contains("out of device memory")), "{:?}", result.err());
+        assert_eq!(BAND_STAGING_LIVE.get(), live_before, "no staged band buffer stays live");
+        assert_eq!(BAND_STAGING_DROPPED.get(), dropped_before + 1, "first upload dropped unsubmitted");
+        BAND_UPLOAD_FAIL_AT.set(None);
+        crate::inject_fault(crate::Fault::Limit(1 << 20));
+        assert!(crate::try_render(&src, &info, &s, &req, None).is_ok());
+        assert_eq!(BAND_STAGING_LIVE.get(), live_before, "successful render releases staged band buffers");
     }
 
     #[test]
