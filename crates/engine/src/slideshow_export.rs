@@ -19,7 +19,7 @@
 //! unless putting the folder back fails as well ([`commit_all`] says what the error names then). A
 //! slide whose photo can't be rendered (file gone, unreadable) is skipped with a warning.
 
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -462,26 +462,36 @@ impl Drop for PartFile {
     }
 }
 
-/// Folders a JPEG export (print's or a slideshow's) is writing into, in this process: what keeps
-/// two of its exports apart where the file system has no locks ([`FolderLock`]).
+/// Folders a JPEG export (print's or a slideshow's) is writing into, in this process.
 static WRITING: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
-/// The file whose lock says that an export is writing into its folder. It is removed when the export
+/// The file that says an export is writing into its folder, by its lock. It is removed when the export
 /// ends; one that a crash left is not locked and doesn't count.
 const EXPORT_LOCK: &str = ".lightcraft-export.lock";
+/// What the lock file holds: a file with anything else in it is somebody else's and stays as it is.
+/// (One an export has just made, or that a crash left at that moment, is empty.)
+const EXPORT_LOCK_MARK: &[u8] = b"LightCraft is exporting into this folder\n";
 /// How often [`FolderLock::take`] tries again when the file is removed while it is being locked.
 const LOCK_TRIES: u32 = 20;
 
+/// How [`FolderLock::take`] locks the file: the system's lock, or one a test makes fail.
+pub(crate) type LockFile<'a> = &'a dyn Fn(&std::fs::File) -> Result<(), std::fs::TryLockError>;
+
 /// An OS lock on [`EXPORT_LOCK`] in a folder, which also keeps the exports of other processes out
 /// (the app and `lightcraft-cli`, #4676 review). The system lets go of it when the process ends.
+///
+/// On a file system without locks (some network shares) the file itself is the lock: only one
+/// export can make it. One that a crash left there has to be deleted by hand.
 pub(crate) struct FolderLock {
     path: PathBuf,
     file: std::fs::File,
+    /// Held by having made the file, not by an OS lock.
+    by_name: bool,
 }
 
 impl FolderLock {
-    /// `None` on a file system without locks, as a library there opens unlocked too.
-    pub(crate) fn take(folder: &Path) -> Result<Option<FolderLock>, String> {
+    /// An error when the folder can't be held, so nothing is written without protection.
+    pub(crate) fn take(folder: &Path, lock: LockFile) -> Result<FolderLock, String> {
         let path = folder.join(EXPORT_LOCK);
         for attempt in 1..=LOCK_TRIES {
             let (file, made) = match FolderLock::open(&path) {
@@ -496,26 +506,43 @@ impl FolderLock {
                     continue;
                 }
             };
-            match file.try_lock() {
+            let by_name = match lock(&file) {
                 // The export that had it may have removed it after it was opened here, and a third may
                 // hold a new one by now: only the file at the name counts.
-                Ok(()) if safe_file::names_handle(&path, &file) => return Ok(Some(FolderLock { path, file })),
                 // (a share that gives files no identity can't tell; the lock is good there all the same)
-                Ok(()) if attempt == LOCK_TRIES && safe_file::same_file_identity(&path, &path).is_none() => {
-                    return Ok(Some(FolderLock { path, file }));
+                Ok(())
+                    if safe_file::names_handle(&path, &file) || (attempt == LOCK_TRIES && safe_file::same_file_identity(&path, &path).is_none()) =>
+                {
+                    false
                 }
                 Ok(()) => {
                     let _ = file.unlock();
+                    continue;
                 }
                 Err(std::fs::TryLockError::WouldBlock) => return Err(folder_in_use(folder)),
+                Err(std::fs::TryLockError::Error(e)) if made && no_locks(&e) => true,
                 Err(std::fs::TryLockError::Error(e)) => {
-                    log::warn!("{}: can't lock ({e}); exporting without protection against another program's export", path.display());
                     if made {
                         let _ = std::fs::remove_file(&path);
+                    } else if no_locks(&e) && FolderLock::is_ours(&file).unwrap_or(false) {
+                        return Err(format!("{}; if no export is running, delete {}", folder_in_use(folder), path.display()));
                     }
-                    return Ok(None);
+                    return Err(format!("{}: can't lock it, so nothing was exported: {e}", path.display()));
                 }
+            };
+            let ours = if made { (&file).write_all(EXPORT_LOCK_MARK).map(|()| true) } else { FolderLock::is_ours(&file) };
+            // (dropped, it would remove the file)
+            if let Ok(true) = ours {
+                return Ok(FolderLock { path, file, by_name });
             }
+            if made {
+                let _ = std::fs::remove_file(&path);
+            }
+            let _ = file.unlock();
+            return Err(match ours {
+                Err(e) => format!("{}: {e}", path.display()),
+                Ok(_) => format!("{}: this file isn't LightCraft's, and an export needs the name; move it or choose another folder", path.display()),
+            });
         }
         // removed by one export after another each time it was locked here
         Err(folder_in_use(folder))
@@ -531,12 +558,25 @@ impl FolderLock {
             opened => opened,
         }
     }
+
+    /// Whether a file that was already there is an export's: it holds [`EXPORT_LOCK_MARK`] or nothing.
+    fn is_ours(file: &std::fs::File) -> std::io::Result<bool> {
+        let mut held = Vec::new();
+        file.take(EXPORT_LOCK_MARK.len() as u64 + 1).read_to_end(&mut held)?;
+        Ok(held.is_empty() || held == EXPORT_LOCK_MARK)
+    }
+}
+
+/// Whether a lock failed because the file system has none. Any other error says nothing about
+/// another export, so it stops this one.
+fn no_locks(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::Unsupported
 }
 
 impl Drop for FolderLock {
     fn drop(&mut self) {
         // removed while it is still locked: whoever opened it before sees that it is gone
-        if safe_file::names_handle(&self.path, &self.file) {
+        if self.by_name || safe_file::names_handle(&self.path, &self.file) {
             let _ = std::fs::remove_file(&self.path);
         }
         // not left to closing it: a process being spawned can hold a copy of the handle (#680)
@@ -559,6 +599,11 @@ pub(crate) struct FolderClaim {
 /// another one is refused meanwhile, in this process or another. Hold the claim until the files have
 /// their names or the export has failed: declared before the staged files, it is dropped after them.
 pub(crate) fn claim_folder(folder: &Path) -> Result<FolderClaim, String> {
+    claim_folder_by(folder, FileOps::REAL.lock)
+}
+
+/// [`claim_folder`] with `lock`, which a test can make fail.
+pub(crate) fn claim_folder_by(folder: &Path, lock: LockFile) -> Result<FolderClaim, String> {
     std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
     // one folder however it is spelt (`a/./b`, a link to it)
     let key = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
@@ -571,7 +616,7 @@ pub(crate) fn claim_folder(folder: &Path) -> Result<FolderClaim, String> {
     }
     // (from here on a failure lets the folder go again)
     let mut claim = FolderClaim { key, lock: None };
-    claim.lock = FolderLock::take(folder)?;
+    claim.lock = Some(FolderLock::take(folder, lock)?);
     Ok(claim)
 }
 
@@ -590,10 +635,11 @@ fn prev_name(target: &Path) -> PathBuf {
     target.with_file_name(name)
 }
 
-/// The file operations [`commit_all`] uses: the real ones, or ones a test makes fail.
+/// The file operations [`commit_all`] and [`claim_folder_by`] use: the real ones, or ones a test makes fail.
 pub(crate) struct FileOps<'a> {
     pub(crate) rename: &'a dyn Fn(&Path, &Path) -> std::io::Result<()>,
     pub(crate) remove: &'a dyn Fn(&Path) -> std::io::Result<()>,
+    pub(crate) lock: LockFile<'a>,
 }
 
 fn fs_rename(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -605,7 +651,7 @@ fn fs_remove(path: &Path) -> std::io::Result<()> {
 }
 
 impl FileOps<'static> {
-    pub(crate) const REAL: FileOps<'static> = FileOps { rename: &fs_rename, remove: &fs_remove };
+    pub(crate) const REAL: FileOps<'static> = FileOps { rename: &fs_rename, remove: &fs_remove, lock: &std::fs::File::try_lock };
 }
 
 /// Gives every staged file its name, or none of them (a numbered set: print's or a slideshow's

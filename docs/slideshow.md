@@ -53,7 +53,9 @@ video, and the slide being rendered; ✕ or `activity.cancel {id: taskId}` stops
 all files are renamed at the end). A `<file>.part` already there is left alone, and `<file>.2.part` and so on is used
 instead; one that LightCraft left when it was closed during an export can be deleted. While a JPEG sequence is
 written, another JPEG export into the same folder is refused, also from another LightCraft program; the lock file
-`.lightcraft-export.lock` that is there meanwhile is removed at the end. A photo that can't be rendered (its file gone
+`.lightcraft-export.lock` that is there meanwhile is removed at the end. A file by that name that isn't LightCraft's is
+left alone and the export refused, as it is when the file can't be locked. On a network folder without file locks the
+lock file itself keeps other exports out, so one that a crash left there has to be deleted by hand. A photo that can't be rendered (its file gone
 or unreadable) is skipped and named in the result's `warnings`; a full disk or an unwritable folder is an error. An
 original in the library is never overwritten (`check_write_target` before and after).
 

@@ -11,7 +11,7 @@ use super::{MAX_JOB_PAGES, PageRaster, PrintJob};
 use crate::originals::OriginalGuard;
 use crate::print_color::PrintColorJob;
 use crate::print_pdf::ImageData;
-use crate::slideshow_export::{FileOps, PartFile, claim_folder, commit_all, sequence_digits, sequence_prefix};
+use crate::slideshow_export::{FileOps, PartFile, claim_folder_by, commit_all, sequence_digits, sequence_prefix};
 use lightcraft_color::transfer::encode_srgb8;
 use lightcraft_color::{REC2020, SRGB};
 use lightcraft_pipeline::OutputSpace;
@@ -115,7 +115,7 @@ pub struct WrittenJpegs {
 /// file name it couldn't put back as it was (it then holds this print's file, or nothing) and the
 /// `.prev` file holding what was there before, if anything was. `guard` keeps an
 /// original from being replaced. Another JPEG export writing into `folder` (a slideshow's, or
-/// another print) refuses this one until it has finished ([`claim_folder`]).
+/// another print) refuses this one until it has finished ([`crate::slideshow_export::claim_folder`]).
 pub fn write_jpegs(
     pages: &[PageRaster],
     job: &PrintJob,
@@ -147,7 +147,7 @@ fn write_jpegs_by(
     color.jpeg_ready()?;
     let digits = sequence_digits(pages.len());
     // the folder is this print's until its files have their names (dropped after `parts`)
-    let _claim = claim_folder(folder)?;
+    let _claim = claim_folder_by(folder, ops.lock)?;
     let mut parts = Vec::with_capacity(pages.len());
     let mut bytes = 0usize;
     for (i, page) in pages.iter().enumerate() {
@@ -175,6 +175,7 @@ fn write_jpegs_by(
 mod tests {
     use super::*;
     use crate::print::compose::rec2020_from_srgb8;
+    use crate::slideshow_export::claim_folder;
 
     fn raster(w: u32, h: u32, srgb: [u8; 3]) -> PageRaster {
         let c = rec2020_from_srgb8(srgb);
@@ -347,7 +348,7 @@ mod tests {
                 }
                 std::fs::rename(from, to)
             };
-            let err = commit_all(staged(), &guard, &FileOps { rename: &rename, remove: FileOps::REAL.remove }).unwrap_err();
+            let err = commit_all(staged(), &guard, &FileOps { rename: &rename, ..FileOps::REAL }).unwrap_err();
             assert!(err.contains("refused") && !err.contains("put back"), "{fails_at}: {err}");
             as_it_was(fails_at);
         }
@@ -357,7 +358,7 @@ mod tests {
         let rename = |from: &Path, to: &Path| {
             if to.file_name().is_some_and(|n| n == "Proofs-002.jpg") { Err(std::io::Error::other("refused")) } else { std::fs::rename(from, to) }
         };
-        let err = commit_all(staged(), &guard, &FileOps { rename: &rename, remove: FileOps::REAL.remove }).unwrap_err();
+        let err = commit_all(staged(), &guard, &FileOps { rename: &rename, ..FileOps::REAL }).unwrap_err();
         assert!(err.contains("Proofs-002.jpg could not be put back from") && err.contains("Proofs-002.jpg.prev"), "{err}");
         assert_eq!(std::fs::read(dir.join("Proofs-002.jpg.prev")).unwrap(), b"old 2");
         assert!(!dir.join(&names[1]).exists(), "no file of this print is left at the name");
@@ -387,7 +388,7 @@ mod tests {
         let remove = |path: &Path| {
             if path.file_name().is_some_and(|n| n == "Proofs-002.jpg") { Err(std::io::Error::other("busy")) } else { std::fs::remove_file(path) }
         };
-        let err = commit_all(staged(), &guard, &FileOps { rename: &rename, remove: &remove }).unwrap_err();
+        let err = commit_all(staged(), &guard, &FileOps { rename: &rename, remove: &remove, ..FileOps::REAL }).unwrap_err();
         assert!(err.contains("Proofs-002.jpg from this export could not be removed: busy"), "{err}");
         assert!(err.contains("what it replaced is at") && err.contains("Proofs-002.jpg.prev"), "{err}");
         assert_eq!(std::fs::read(dir.join(&names[1])).unwrap(), b"new");
@@ -403,7 +404,7 @@ mod tests {
             }
             std::fs::rename(from, to)
         };
-        let err = commit_all(staged(), &guard, &FileOps { rename: &rename, remove: FileOps::REAL.remove }).unwrap_err();
+        let err = commit_all(staged(), &guard, &FileOps { rename: &rename, ..FileOps::REAL }).unwrap_err();
         assert!(err.contains("refused") && !err.contains("could not"), "{err}");
         as_it_was("a page removed meanwhile");
         // done: the replaced files are gone, and only the three pages are left
@@ -417,7 +418,7 @@ mod tests {
         let remove = |path: &Path| {
             if path.extension().is_some_and(|e| e == "prev") { Err(std::io::Error::other("busy")) } else { std::fs::remove_file(path) }
         };
-        let warnings = commit_all(staged(), &guard, &FileOps { rename: FileOps::REAL.rename, remove: &remove }).unwrap();
+        let warnings = commit_all(staged(), &guard, &FileOps { remove: &remove, ..FileOps::REAL }).unwrap();
         assert_eq!(warnings.len(), 2, "{warnings:?}");
         assert!(warnings[0].contains("Proofs-001.jpg.prev") && warnings[0].contains("busy"), "{warnings:?}");
         assert!(names.iter().all(|n| std::fs::read(dir.join(n)).unwrap() == b"new"));
@@ -432,7 +433,7 @@ mod tests {
             }
             std::fs::remove_file(path)
         };
-        assert_eq!(commit_all(staged(), &guard, &FileOps { rename: FileOps::REAL.rename, remove: &remove }).unwrap(), Vec::<String>::new());
+        assert_eq!(commit_all(staged(), &guard, &FileOps { remove: &remove, ..FileOps::REAL }).unwrap(), Vec::<String>::new());
         assert_eq!(listing(), names);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -570,6 +571,75 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A file that is somebody else's at the lock's name is never removed (#4676 review): the print is
+    /// refused and says so. One a crashed export left is taken over, and goes at the end.
+    #[test]
+    fn a_file_of_someone_else_at_the_lock_s_name_stays() {
+        let dir = std::env::temp_dir().join(format!("lc-print-jpeg-foreign-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock = dir.join(".lightcraft-export.lock");
+        let print = || write_jpegs(&[raster(40, 30, [255, 255, 255])], &PrintJob::default(), &dir, "Proofs", &OriginalGuard::default(), &|| false);
+        // what an export's lock file holds while it runs
+        let held = claim_folder(&dir).unwrap();
+        #[cfg(unix)]
+        let mark = std::fs::read(&lock).unwrap();
+        drop(held);
+        #[cfg(unix)]
+        let foreign = [b"my notes".to_vec(), [mark.as_slice(), b"and more"].concat(), mark[1..].to_vec()];
+        #[cfg(not(unix))]
+        let foreign = [b"my notes".to_vec()];
+        for theirs in foreign {
+            std::fs::write(&lock, &theirs).unwrap();
+            let e = print().unwrap_err();
+            assert!(e.contains("isn't LightCraft's"), "{e}");
+            assert_eq!(std::fs::read(&lock).unwrap(), theirs);
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing else was written");
+        }
+        #[cfg(unix)]
+        std::fs::write(&lock, &mark).unwrap();
+        #[cfg(not(unix))]
+        std::fs::write(&lock, b"").unwrap();
+        assert_eq!(print().unwrap().files.len(), 1);
+        assert!(!lock.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// When the lock can't be had, a print stops before it writes anything (#4676 review): the page
+    /// that is there and a `.prev` an earlier export left stay as they are. Where the file system has
+    /// no locks at all, the file itself keeps a second export out.
+    #[test]
+    fn a_print_without_its_lock_writes_nothing() {
+        use std::fs::TryLockError;
+        let dir = std::env::temp_dir().join(format!("lc-print-jpeg-nolock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (page, prev, lock) = (dir.join("Proofs-001.jpg"), dir.join("Proofs-001.jpg.prev"), dir.join(".lightcraft-export.lock"));
+        let print = |fail: std::io::ErrorKind| {
+            let lock = move |_: &std::fs::File| Err(TryLockError::Error(fail.into()));
+            let ops = FileOps { lock: &lock, ..FileOps::REAL };
+            write_jpegs_by(&[raster(40, 30, [255, 255, 255])], &PrintJob::default(), &dir, "Proofs", &OriginalGuard::default(), &|| false, &ops)
+        };
+        std::fs::write(&page, b"the old page").unwrap();
+        std::fs::write(&prev, b"an older one").unwrap();
+        let e = print(std::io::ErrorKind::Other).unwrap_err();
+        assert!(e.contains("can't lock it, so nothing was exported"), "{e}");
+        assert_eq!((std::fs::read(&page).unwrap(), std::fs::read(&prev).unwrap()), (b"the old page".to_vec(), b"an older one".to_vec()));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "nothing staged, no lock file left");
+
+        // no locks: one export at a time goes on
+        std::fs::remove_file(&prev).unwrap();
+        let none = |_: &std::fs::File| Err(TryLockError::Error(std::io::ErrorKind::Unsupported.into()));
+        let first = crate::slideshow_export::FolderLock::take(&dir, &none).unwrap();
+        let e = print(std::io::ErrorKind::Unsupported).unwrap_err();
+        assert!(e.contains("another export is writing JPEG files") && e.contains("delete"), "{e}");
+        assert_eq!(std::fs::read(&page).unwrap(), b"the old page");
+        drop(first);
+        assert_eq!(print(std::io::ErrorKind::Unsupported).unwrap().files.len(), 1);
+        assert!(std::fs::read(&page).unwrap().starts_with(&[0xff, 0xd8]) && !lock.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Only the lock of the file at the name counts: threads that take and drop the claim as fast as
     /// they can, past this process's own list, never hold it two at a time, and no file is left.
     #[test]
@@ -583,8 +653,7 @@ mod tests {
             for _ in 0..4 {
                 scope.spawn(|| {
                     for _ in 0..500 {
-                        if let Ok(lock) = crate::slideshow_export::FolderLock::take(&dir) {
-                            assert!(lock.is_some(), "the temp folder has locks");
+                        if let Ok(_lock) = crate::slideshow_export::FolderLock::take(&dir, FileOps::REAL.lock) {
                             assert_eq!(holders.fetch_add(1, Ordering::SeqCst), 0, "held twice");
                             taken.fetch_add(1, Ordering::SeqCst);
                             std::thread::sleep(std::time::Duration::from_micros(50));
