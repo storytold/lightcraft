@@ -327,8 +327,7 @@ mod tests {
         let original = br#"{"clickZoom":"lastUsed","filmstrip":false,"extra":42}"#;
         let files = crate::files::Files::default();
         files.preload("ui.json", original.to_vec());
-        let mut ui = lightcraft_ui_egui::UiState::default();
-        crate::ui_prefs::UiPrefs::load(&files, &mut ui, true);
+        let ui = crate::ui_prefs::load(&files, false, false, 1, None).ui.unwrap();
         assert!(ui.click_zoom_last_used);
 
         let mut zip = Vec::new();

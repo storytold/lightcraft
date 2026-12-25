@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Blacks moves raw shadows in even steps (process 31)
+- Global Blacks darkens or lifts the shadows of a raw photo in more even steps, with or without a camera look or an
+  imported camera profile, and the black point moves from the first small step (#1371). ProRAW photos keep their own
+  tone controls. This is rendering process 31: photos you already edited keep their look until you choose Photo ▸
+  Update to Current Process.
+
 ### Lightroom catalog crops follow a photo you turned
 - A Lightroom catalog import now turns an edited photo's crop with the Rotate Left or Rotate Right you gave
   the photo in LightCraft, as it already did for its masks and for photos Lightroom marks untouched. This
@@ -64,6 +70,14 @@
   such a view read "all photos" above a count of only some. Which photos match is unchanged. In languages other
   than English the **Matches:** line and the tooltip still leave out the album and the import date.
 
+### Photo Merge counts a photo and its virtual copy once
+- A virtual copy is the same file as its photo, so Photo Merge no longer reads that file twice. With a photo and
+  its virtual copy both selected, the merge dialog counts them as one photo and the merge uses the photo; the two
+  alone are refused as too few to merge. HDR Panorama no longer refuses a selection whose brackets are complete
+  because a virtual copy was in it.
+- HDR for Each Bracket Set (`merge.hdrBatch`) no longer takes a photo stacked with its virtual copy for a bracket
+  set and merges it with itself. Such a photo joins the bracket it was shot in, as an unstacked photo does.
+
 ### Slideshow export says when it left photos out
 - When a photo can't be prepared for a slideshow export (for example its Denoise model is no longer installed), the
   message at the end now counts it as skipped, as it does for a photo whose file is missing. Before, the export
@@ -115,6 +129,10 @@
 - Importing a slideshow template with a long name (about 60 characters or more), when a template of that name is
   already there, now adds it as a copy ending in " (2)", " (3)"… like any other. Before, the import was refused
   with "too many templates named …". The copy's name is shortened to at most 64 characters, number included.
+
+### Pick samples into its own Color Range
+- In a mask with more than one Color Range, the **Pick** button of a later one put the picked colours into the first.
+  They now go to the one whose button you pressed, and only that button shows as on.
 
 ### Export as DNG no longer drops the infrared look
 - Exporting the raw data of a photo with **Infrared camera look** on as a DNG wrote the camera's ordinary colours and

@@ -97,11 +97,6 @@ are the same in every version, so serve them with `Cache-Control: no-cache` (not
     the background within a frame or two, each file replaced atomically, in modification order
     (`apps/lightcraft-web/src/files.rs`). View state and UI prefs are saved every second when they
     change (a tab can close without notice).
-    If LightCraft cannot read `ui.json`, it asks whether to start fresh. Accepting saves the
-    original bytes as `ui-recovery-<content hash>.json` in the same browser library folder
-    before replacing `ui.json`. This recovery copy stays in browser storage and isn't included
-    in exported library backups. Cancel keeps the original file and disables interface settings
-    saves for this session. Reload to try again.
   - `originals/<content hash>`: the bytes of every imported photo. The catalog refers to them as
     `web/<hash>/<file name>`; the main thread keeps recently used originals in memory (768 MiB eviction budget)
     and loads the rest on demand (the active photo is prefetched).
@@ -145,6 +140,19 @@ are the same in every version, so serve them with `Cache-Control: no-cache` (not
     library isn't opened and nothing is saved, so the stored copy stays as it was; the window says
     which file failed (issue #1507). A thumbnail index that can't be read keeps the stored
     thumbnails instead of deleting them as unindexed.
+  - If only the panel layout in `ui.json` is damaged, the app restores the other UI settings
+    and uses the default layout. If the whole file is unusable, it uses default UI settings
+    and tries to preserve the original bytes in `ui.json.corrupt-<time>` once the app is running
+    and pending catalog repairs have reached storage. The app warns in either case.
+    If a session stops before autosave, the next session reuses the newest recovery copy only
+    when its contents match `ui.json` byte for byte.
+    The recovery copy stays in browser storage. **Back Up Library…** leaves it out of the ZIP,
+    so clearing browser storage can erase the only copy.
+    UI autosave leaves the original alone for the session unless a recovery copy was verified or saved.
+    A missing or empty `ui.json` starts with default settings and no warning.
+    If the library fails to open (for example, because the catalog uses a newer format),
+    the app can still load readable UI settings but makes no recovery copy and saves no changes.
+    In an open library, catalog and view saves can continue even when UI autosave is disabled.
   - A picked or dropped photo whose bytes can't be stored is not added (it would be gone after
     a reload); a notice says why.
   - One tab at a time: the page holds a Web Lock (`navigator.locks`, `lightcraft-library`); a
