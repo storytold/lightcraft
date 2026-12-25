@@ -1,7 +1,8 @@
 // The per-pixel stage: a straight port of `lightcraft_pipeline::finish` (keep in step with it).
-// Bindings: img (rgb, pre-exposure), log_l, base, clar, tex, dark, masks (NMASK planes, then the
-// blurred chromaticity when HAS_CHROMA), aux
-// (tone LUT | chroma curve | sRGB LUT | curve LUTs | mask terms | light operator tables), out
+// Bindings: img (rgb, pre-exposure), log_l, base, clar, tex, dark (legacy dark plane or V30's
+// interleaved haze coefficients), masks (NMASK planes, then chromaticity when HAS_CHROMA), aux
+// (tone LUT | chroma curve | sRGB LUT | curve LUTs | mask terms | light operators | profile tables |
+// haze compensation | grain tables), out
 // (packed RGBA8 or three words per pixel for a deep render, see `F_DEEP`).
 
 // `lightcraft_pipeline::finish::PAINT_LEVEL`: where a painted corner settles, as a fraction of white.
@@ -940,6 +941,124 @@ fn exposure_scale(c: vec3<f32>, gain: f32, knee: f32) -> f32 {
     return f / y;
 }
 
+// V30 Dehaze (`lightcraft_pipeline::haze`). The proxy covers the whole frame even when the
+// current render is windowed or the input bindings hold a band of rows.
+fn hz_finite(v: f32) -> bool {
+    return (bitcast<u32>(v) & 0x7f800000u) != 0x7f800000u;
+}
+
+fn hz_encode(v: f32) -> f32 {
+    if (hz_finite(v) && v > 0.0) {
+        return sqrt(v);
+    }
+    return 0.0;
+}
+
+fn hz_encode_rgb(v: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(hz_encode(v.x), hz_encode(v.y), hz_encode(v.z));
+}
+
+fn hz_finite_rgb(v: vec3<f32>) -> bool {
+    return hz_finite(v.x) && hz_finite(v.y) && hz_finite(v.z);
+}
+
+fn hz_axis(n: f32, len: u32) -> vec3<f32> {
+    let p = clamp(select(0.5, n, hz_finite(n)) * f32(len) - 0.5, 0.0, f32(len - 1u));
+    let i = floor(p);
+    return vec3<f32>(i, min(i + 1.0, f32(len - 1u)), p - i);
+}
+
+fn hz_at(x: u32, y: u32, w: u32) -> vec2<f32> {
+    let i = 2u * (y * w + x);
+    return vec2<f32>(dark[i], dark[i + 1u]);
+}
+
+fn hz_coeffs(x: u32, y: u32, w: u32) -> vec2<f32> {
+    let nx = (pf(F_VIG_VIEW) + f32(x) + 0.5) / pf(F_VIG_VIEW + 2u);
+    let ny = (pf(F_VIG_VIEW + 1u) + f32(y) + 0.5) / pf(F_VIG_VIEW + 3u);
+    let ax = hz_axis(nx, w);
+    let ay = hz_axis(ny, pu(F_HAZE_H));
+    let x0 = u32(ax.x);
+    let x1 = u32(ax.y);
+    let y0 = u32(ay.x);
+    let y1 = u32(ay.y);
+    let a = hz_at(x0, y0, w);
+    let b = hz_at(x1, y0, w);
+    let left = a + (hz_at(x0, y1, w) - a) * ay.z;
+    let right = b + (hz_at(x1, y1, w) - b) * ay.z;
+    return left + (right - left) * ax.z;
+}
+
+fn hz_comp_at(i: u32) -> f32 {
+    if (i == 0u) {
+        return 1.0;
+    }
+    return aux[pu(F_HAZE_COMP_OFF) + i - 1u];
+}
+
+fn hz_comp(k: f32) -> f32 {
+    let f = k * f32(HZ_COMP_N);
+    let i = u32(floor(f));
+    let lo = hz_comp_at(i);
+    let hi = hz_comp_at(min(i + 1u, HZ_COMP_N));
+    return lo + (hi - lo) * (f - f32(i));
+}
+
+fn hz_dehaze(c: vec3<f32>, ab: vec2<f32>, gain: f32, shoulder: f32, k: f32) -> vec3<f32> {
+    if (!hz_finite_rgb(c)) {
+        return c * shoulder;
+    }
+    let air = vec3<f32>(pf(F_HAZE_AIR), pf(F_HAZE_AIR + 1u), pf(F_HAZE_AIR + 2u));
+    let lin = c / gain;
+    let e = hz_encode_rgb(lin);
+    let ratio = e / air;
+    let guide = min(min(min(ratio.x, ratio.y), ratio.z), HZ_G_MAX);
+    let estimate = ab.x * guide + ab.y;
+    var d = 0.0;
+    if (hz_finite(estimate)) {
+        d = clamp(estimate, 0.0, 1.0);
+    }
+    let magnitude = abs(k);
+    let u = magnitude * (0.4 + 0.6 * magnitude);
+    if (k < 0.0) {
+        let veil = vec3<f32>(pf(F_HAZE_VEIL), pf(F_HAZE_VEIL + 1u), pf(F_HAZE_VEIL + 2u));
+        let darkness = min(hz_encode(lum2020(lin) / pf(F_HAZE_VEIL + 3u)), 1.0);
+        let v = HZ_VEIL * u * min(d, darkness);
+        let compressed = c * shoulder;
+        if (v == 0.0 || !hz_finite_rgb(compressed)) {
+            return compressed;
+        }
+        let a = hz_encode_rgb(compressed);
+        let blend = a + (veil - a) * v;
+        let j = blend * blend;
+        if (hz_finite_rgb(j)) {
+            return j;
+        }
+        return compressed;
+    }
+
+    let t = max(1.0 - HZ_OMEGA * u * d * d, 1.0 + (HZ_T_FLOOR - 1.0) * u);
+    let air_top = max(max(air.x, air.y), air.z);
+    let distance = abs(e - air);
+    let sky = sstep(0.0, HZ_SKY_K, max(distance.x, max(distance.y, distance.z)) / air_top);
+    let air_g = (air * air) * gain;
+    let channel = c / air_g;
+    let cap = HZ_VEIL_LIMIT * max(0.0, min(channel.x, min(channel.y, channel.z)));
+    let share = (1.0 - t) * sky;
+    let v = min(share / (t + share), cap);
+    var j = max((c - air_g * v) / (1.0 - v), vec3<f32>(0.0));
+    j = j * (1.0 + (hz_comp(k) - 1.0) * sky);
+    let yj = lum2020(j);
+    let yc = lum2020(c);
+    if (yj > 1e-9 && yc > 1e-9) {
+        j = j + (c * (yj / yc) - j) * HZ_CHROMA_KEEP;
+    }
+    if (hz_finite_rgb(j)) {
+        return j * shoulder;
+    }
+    return c * shoulder;
+}
+
 @compute @workgroup_size(16, 16)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let w = pu(F_W);
@@ -1024,7 +1143,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // --- dehaze (scene linear)
     let dz = pf(F_DEHAZE) + lt[10];
-    if (dz != 0.0 && pu(F_HAS_DARK) != 0u) {
+    let haze_w = pu(F_HAZE_W);
+    if (haze_w != 0u) {
+        if (dz != 0.0 && hz_finite(dz) && gain > 0.0 && hz_finite(gain)) {
+            c = hz_dehaze(c, hz_coeffs(x, y, haze_w), gain, shoulder, clamp(dz, -1.0, 1.0));
+            shoulder = 1.0;
+        }
+    } else if (dz != 0.0 && pu(F_HAS_DARK) != 0u) {
         // the dark channel is a blur, not a patch minimum: never attribute more veil than the
         // pixel's own minimum channel, or dark pixels next to bright ones crush to black (#2504)
         let air = pf(F_AIR);

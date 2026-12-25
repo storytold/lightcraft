@@ -266,15 +266,15 @@ fn camera_tone_and_relative_wb() {
         lifted.light.exposure = 2.0;
         check(&format!("camera tone {p:?} exposure +2"), &src, &info, &lifted, &RenderRequest::fit(320, 240));
     }
-    // process V30 (issue #1371): even global Blacks after the tone map and Contrast on a camera curve, the
+    // process V31 (issue #1371): even global Blacks after the tone map and Contrast on a camera curve, the
     // fitted default curve and the generic curve, on a dark frame, both signs
     let dark = Arc::new(Rgb32f::from_fn(src.width, src.height, |x, y| src.data[y * src.width + x].map(|v| v / 16.0)));
     let default_curve = SourceInfo { camera_tone: None, default_tone: Some(0.0), ..info.clone() };
     for blacks in [-25.0, 50.0] {
-        let mut v30 = DevelopSettings { process: Process::V30.version(), ..DevelopSettings::default() };
-        (v30.light.blacks, v30.light.contrast, v30.light.whites) = (blacks, 30.0, 45.0);
+        let mut v31 = DevelopSettings { process: Process::V31.version(), ..DevelopSettings::default() };
+        (v31.light.blacks, v31.light.contrast, v31.light.whites) = (blacks, 30.0, 45.0);
         for (name, raw) in [("camera", &info), ("default curve", &default_curve), ("generic", &SourceInfo { camera_tone: None, ..info.clone() })] {
-            check(&format!("V30 Blacks {blacks} {name}"), &dark, raw, &v30, &RenderRequest::fit(320, 240));
+            check(&format!("V31 Blacks {blacks} {name}"), &dark, raw, &v31, &RenderRequest::fit(320, 240));
         }
     }
     // Apple ProRAW's profile tone curve in Lightroom's chain: per channel, hue-preserving
@@ -1297,6 +1297,85 @@ fn display_exposure_shoulder_matches() {
         s.light.exposure = ev;
         check(&format!("V22 warm white balance, Exposure +{ev}, mask -1.5"), &bright, &info, &s, &req);
     }
+}
+
+#[test]
+fn v30_dehaze_matches_cpu() {
+    use lightcraft_gpu::{Fault, inject_fault};
+    use lightcraft_pipeline::PixelWindow;
+
+    if !gpu() {
+        return;
+    }
+    let src = Arc::new(lightcraft_scenes::hazy_valley(900, 600));
+    let info = SourceInfo::default();
+    let raw = SourceInfo { raw: true, ..Default::default() };
+    let whole = RenderRequest::fit(660, 440);
+    let mut s = DevelopSettings { process: Process::V30.version(), ..Default::default() };
+    s.light.exposure = 1.0;
+    for amount in [-100.0, -25.0, 25.0, 100.0] {
+        s.effects.dehaze = amount;
+        check(&format!("V30 exposed Dehaze {amount}"), &src, &info, &s, &whole);
+        check(&format!("V30 raw Dehaze {amount}"), &src, &raw, &s, &whole);
+    }
+
+    let mask = |dehaze| Mask {
+        components: vec![MaskComponent {
+            name: None,
+            op: MaskOp::Add,
+            invert: false,
+            shape: MaskShape::Linear { start: Point::new(0.5, 0.2), end: Point::new(0.5, 0.7) },
+        }],
+        adjust: lightcraft_develop::LocalAdjustments { dehaze, ..Default::default() },
+        ..Default::default()
+    };
+    s.effects.dehaze = 70.0;
+    s.masks = vec![mask(90.0)];
+    let window = PixelWindow { x: 390, y: 270, w: 740, h: 500 };
+    let req = RenderRequest { window: Some(window), ..RenderRequest::fit(1500, 1000) };
+    check("V30 global and local Dehaze past +100 in a window", &src, &info, &s, &req);
+    // The proxy fits in this binding limit and the window's RGB must be rendered in bands.
+    inject_fault(Fault::Limit(4 << 20));
+    check("V30 positive Dehaze in a banded window", &src, &info, &s, &req);
+
+    s.disabled_sections.push("effects".into());
+    s.masks = vec![mask(-80.0)];
+    inject_fault(Fault::Limit(4 << 20));
+    check("V30 negative mask-only Dehaze in a banded window", &src, &info, &s, &req);
+    let veiled = render(&src, &info, &s, &whole).image;
+    s.masks.clear();
+    assert!(veiled != render(&src, &info, &s, &whole).image, "the negative-only mask should change the render");
+}
+
+#[test]
+fn v30_dehaze_uploads_once_per_map() {
+    if !gpu() {
+        return;
+    }
+    let src = Arc::new(lightcraft_scenes::hazy_valley(240, 160));
+    let info = SourceInfo::default();
+    let req = RenderRequest::fit(240, 160);
+    let cache = StageCache::default();
+    let mut s = DevelopSettings { process: Process::V28.version(), ..Default::default() };
+    let render = |s: &DevelopSettings| lightcraft_gpu::render(&src, &info, s, &req, Some(&cache)).expect("GPU render");
+    s.effects.dehaze = 50.0;
+    render(&s);
+    s.process = Process::V30.version();
+    s.effects.dehaze = 0.0;
+    render(&s);
+    assert_eq!(lightcraft_gpu::haze_uploads(&cache), 0);
+
+    for (exposure, amount) in [(0.0, 50.0), (0.2, 80.0), (0.4, -70.0)] {
+        s.light.exposure = exposure;
+        s.effects.dehaze = amount;
+        render(&s);
+    }
+    assert_eq!(lightcraft_gpu::haze_uploads(&cache), 1, "tone and Dehaze changes reuse the proxy");
+
+    s.wb.mode = WbMode::Custom;
+    s.wb.temp = 4000.0;
+    render(&s);
+    assert_eq!(lightcraft_gpu::haze_uploads(&cache), 2, "white balance changes the proxy");
 }
 
 /// Calibrated Contrast and Blacks, legacy Whites, combined edits, windows and cache reuse.

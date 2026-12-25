@@ -475,6 +475,11 @@ impl Undone {
         }
     }
 
+    /// Count files that stay in the Trash for the person to put back from there.
+    pub(crate) fn left_in_trash(&mut self, n: usize) {
+        self.elsewhere += n;
+    }
+
     pub(crate) fn note(&self) -> Option<String> {
         let mut notes = Vec::new();
         if self.failed > 0 {

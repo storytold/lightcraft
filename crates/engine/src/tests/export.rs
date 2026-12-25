@@ -106,6 +106,27 @@ fn dng_export_rejects_non_raw_photos() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Issue #6703: the DNG was written in the camera's stock colour, and the export reported success.
+#[test]
+fn dng_export_refuses_the_infrared_look_it_would_drop() {
+    use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
+    let dir = temp_dir("export-dng-infrared");
+    let src = dir.join("a.arw");
+    std::fs::write(&src, synthetic_dng_with(None, Default::default())).unwrap();
+    let mut s = Session::new();
+    let mut photo = Photo::new(PhotoId(1), Source::File { path: src.to_string_lossy().into_owned() }, "a.arw", "ARW", 16, 16, "");
+    photo.kind = MediaKind::Raw;
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    s.execute("library.select", &json!({"ids": [1]})).unwrap();
+    let opts = |f: &str| ExportOptions::from_json(&json!({"format": f}));
+    assert!(export_photo(&mut s, PhotoId(1), &opts("dng"), 1).is_ok());
+    s.execute("develop.infrared", &json!({"enabled": true})).unwrap();
+    let err = export_photo(&mut s, PhotoId(1), &opts("dng"), 1).err().expect("refused");
+    assert!(err.contains("Infrared camera look"), "{err}");
+    assert!(export_photo(&mut s, PhotoId(1), &opts("original"), 1).is_ok(), "the original keeps the look in its sidecar");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Review of #1966: a preset without `format` keeps its `bitDepth` until the format written is
 /// known. With `path: a.png` it writes the 16-bit PNG it asks for; a format without that depth
 /// gets its own, as stored settings do, while a depth the call itself passes is still refused.
@@ -1187,10 +1208,16 @@ fn exports_are_atomic_without_a_sync() {
     for _ in 0..3 {
         disk_batch(&mut s, id, &o, &to).unwrap();
     }
-    assert_eq!(syncs_on_this_thread(), before, "no per-file sync for exports");
+    // a volume that refuses the read-only reopen has each export synced instead (issue #6782)
+    #[cfg(windows)]
+    let expected = if lightcraft_catalog::safe_file::reopens_read_only(&dir).unwrap() { 0 } else { 3 };
+    #[cfg(not(windows))]
+    let expected = 0;
+    assert_eq!(syncs_on_this_thread() - before, expected, "no per-file sync for exports");
     assert_eq!(std::fs::read_dir(&out).unwrap().count(), 3, "three exports, no temp files");
+    let before_durable = syncs_on_this_thread();
     crate::export::write_file_durable(&out.join("edit.tif").to_string_lossy(), b"tiff").unwrap();
-    assert!(syncs_on_this_thread() > before, "the durable writer syncs");
+    assert!(syncs_on_this_thread() > before_durable, "the durable writer syncs");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
