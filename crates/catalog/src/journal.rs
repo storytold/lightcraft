@@ -326,6 +326,8 @@ pub(crate) const COMPACT_RECORDS_FORMAT_VERSION: u32 = 39;
 pub(crate) const HISTORY_EXPORTS_FORMAT_VERSION: u32 = 40;
 /// The format that records that a folder was made through LightCraft (`FolderRecord.made`).
 pub(crate) const MADE_FOLDER_FORMAT_VERSION: u32 = 41;
+/// The format that records the photo's own as-shot white as the white-balance anchor.
+const AS_SHOT_WHITE_FORMAT_VERSION: u32 = 42;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 ///
@@ -1742,9 +1744,9 @@ impl Journal {
     /// filters on missing metadata before v21, film notes and film rules before v25, DNG origins before v27,
     /// Fujifilm recipes before v28, enabled infrared settings before v30, sensor promotion history before v31,
     /// country codes before v32, mask effects (Grain, section eyes, Point Color) before v33 and mask Curves
-    /// before v38. Check each change against its own minimum version. In this build's format, this
-    /// always returns false. Other format changes can still be written when an upgrade is deferred.
-    /// History provenance (v40) does not wait: it is stripped from the pending entries
+    /// before v38, and a photo's as-shot white before v41. Check each change against its own minimum version.
+    /// In this build's format, this always returns false. Other format changes can still be written when an
+    /// upgrade is deferred. History provenance (v40) does not wait: it is stripped from the pending entries
     /// ([`Journal::omit_deferred_history_provenance`]).
     pub fn needs_snapshot_for(&self, ops: &[Op]) -> bool {
         let Some(behind) = self.behind else { return false };
@@ -1758,6 +1760,7 @@ impl Journal {
         let sensor_promotion = behind < SENSOR_PROMOTION_FORMAT_VERSION;
         let mask_effects = behind < MASK_EFFECTS_FORMAT_VERSION;
         let mask_curve = behind < MASK_CURVE_FORMAT_VERSION;
+        let as_shot = behind < AS_SHOT_WHITE_FORMAT_VERSION;
         let mut pending: Vec<_> = ops.iter().collect();
         while let Some(op) = pending.pop() {
             match op {
@@ -1768,6 +1771,7 @@ impl Journal {
                 Op::SetMeta { meta, .. } if code && !meta.country_code.is_empty() => return true,
                 Op::Relink { kind: Some(_), .. } | Op::SetSourceWb { .. } if facts => return true,
                 Op::AddPhoto { photo } if (facts && photo.source_relative_wb.is_some()) || (film && has_film_notes(&photo.meta)) => return true,
+                Op::AddPhoto { photo } if as_shot && photo.as_shot_physical.is_some() => return true,
                 Op::SetEmbeddedLens { lens: Some(lens), .. } if shading && has_attenuation(lens) => return true,
                 Op::AddPhoto { photo } if shading && photo.embedded_lens.as_deref().is_some_and(has_attenuation) => return true,
                 Op::AddPhoto { photo } if recipe && has_fuji_recipe_metadata(&photo.meta) => return true,
