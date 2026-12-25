@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Imported virtual copies keep their own keywords and caption
+- File ▸ Import Lightroom Catalog… no longer gives a virtual copy its original's keywords or caption when the copy
+  has none of its own in Lightroom. Such a copy showed up under keywords it never had, in filters, smart albums and
+  exported metadata. Copies already in the library are unchanged: remove the keywords there if a copy has them.
+- If the catalog's keywords or captions could not be read at all, a new copy still takes them from its original.
+
 ### Blacks moves raw shadows in even steps (process 31)
 - Global Blacks darkens or lifts the shadows of a raw photo in more even steps, with or without a camera look or an
   imported camera profile, and the black point moves from the first small step (#1371). ProRAW photos keep their own
