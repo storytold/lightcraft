@@ -62,13 +62,17 @@ pub(crate) fn recently_deleted_retry_ids(s: &Session, report: &str, command: &st
 }
 
 pub(crate) fn trash_files(s: &mut Session, ids: &[PhotoId], no_trash: NoTrash<'_>, command: &str) -> Result<Value> {
+    trash_files_with_scope(s, ids, no_trash, command, false)
+}
+
+fn trash_files_with_scope(s: &mut Session, ids: &[PhotoId], no_trash: NoTrash<'_>, command: &str, include_local: bool) -> Result<Value> {
     let previous = TrashRetryReports::for_library(s);
     if let NoTrash::Retry(report) = no_trash
         && (ids.is_empty() || !previous.is_some_and(|p| ids.iter().all(|id| p.contains(report, *id) && s.catalog.photo(*id).is_some())))
     {
         return Err(bad(command, "`retryOf` does not match the requested photos in this library session"));
     }
-    let plan = TrashPlan::new(s, ids, command)?;
+    let plan = if include_local { TrashPlan::including_local(s, ids, command) } else { TrashPlan::new(s, ids, command) }?;
     let report = new_report_id(command)?;
     let cancel = AtomicBool::new(false);
     let mut survey = plan.survey(&cancel, None);
@@ -105,6 +109,12 @@ fn finish_work(s: &mut Session, work: TrashWork, report: &str, command: &str) ->
 }
 
 impl Session {
+    /// Erase only files from a Local Trash report after the separate Erase Files confirmation.
+    pub fn erase_after_local_trash(&mut self, ids: &[PhotoId], report: &str) -> Result<Value> {
+        const C: &str = "photo.trashFiles";
+        self.execute_fn(C, |s| trash_files_with_scope(s, ids, NoTrash::Retry(report), C, true))
+    }
+
     /// Finish background Trash work ([`crate::trash_job::ResolvedTrashPlan::work_real`]) as
     /// `photo.trashFiles` does, and save. `c` is the command named in errors. The answer is the
     /// command's: with `retryOf` when files in `noTrash` can be erased by a second call, and with

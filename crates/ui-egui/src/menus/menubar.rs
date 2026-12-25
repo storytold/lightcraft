@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 use crate::LightcraftApp;
 use crate::menus::MenuEntry;
+use crate::panels::trash_files;
 use crate::state::{Dialog, RightPanel, ViewMode};
 
 mod album_destinations;
@@ -498,13 +499,13 @@ fn host_supports(app: &LightcraftApp, id: &str) -> bool {
         "file.backupLibrary" => app.services.backup_library.is_some(),
         "file.restoreLibrary" => app.services.restore_library.is_some(),
         "photo.restore" | "photo.deletePermanently" => selection_deleted(app),
-        "photo.delete" => !selection_deleted(app),
+        "photo.delete" => trash_files::in_local_folder(app) || !selection_deleted(app),
         // only in an album that holds its photos (not a smart one)
         "album.removePhotos" => in_normal_album(app) && !selection_deleted(app),
         // only where the trash is on screen
         "library.emptyRecentlyDeleted" => app.session.source == lightcraft_engine::LibrarySource::RecentlyDeleted,
         // (not where there is no Trash to move files to: Windows and the browser)
-        "dialog.trashFiles" => crate::panels::trash_files::available(),
+        "dialog.trashFiles" => trash_files::available() && !trash_files::in_local_folder(app),
         _ => true,
     }
 }
@@ -665,6 +666,7 @@ fn live_label(app: &LightcraftApp, id: &str, label: &str) -> String {
         "edit.redo" => {
             app.session.redo.last().map(|e| crate::i18n::tr_format!("Redo {}", crate::i18n::tr(&e.label))).unwrap_or_else(|| "Redo".into())
         }
+        "photo.delete" if trash_files::in_local_folder(app) => trash_files::MENU_LABEL.into(),
         "photo.delete" if n > 1 => crate::i18n::tr_format!("Delete {n} Photos", n = n),
         "photo.virtualCopy" if n > 1 => crate::i18n::tr_format!("Create {n} Virtual Copies", n = n),
         "dialog.rename" if n > 1 => crate::i18n::tr_format!("Rename {n} Photos…", n = n),
@@ -1117,7 +1119,8 @@ fn node(app: &LightcraftApp, e: &MenuEntry) -> MenuNode {
         _ if shortcut.is_some_and(|sc| crate::shortcuts::map_view_takes(app, &e.id, sc)) => None,
         _ => shortcut,
     };
-    item(&e.id, Value::Null, live_label(app, &e.id, &e.label), shortcut, e.enabled, checked(app, &e.id))
+    let enabled = if e.id == "photo.delete" && trash_files::in_local_folder(app) { trash_files::local_delete_enabled(app) } else { e.enabled };
+    item(&e.id, Value::Null, live_label(app, &e.id, &e.label), shortcut, enabled, checked(app, &e.id))
 }
 
 /// Drop leading, trailing and doubled separators (also inside submenus) and empty submenus.
@@ -1259,8 +1262,13 @@ pub fn run_item(app: &mut LightcraftApp, id: &str, params: Value) -> Result<Valu
     if culling_cmd {
         crate::panels::compare::target_active(app, &mut params);
     }
-    if id == "photo.delete" && crate::menus::confirm_delete(app) {
-        return Ok(Value::Null);
+    if id == "photo.delete" {
+        if trash_files::in_local_folder(app) {
+            return trash_files::open_local(app, &params);
+        }
+        if crate::menus::confirm_delete(app) {
+            return Ok(Value::Null);
+        }
     }
     // Open Recent Library: the window says which library is opening before it does (#2718)
     if let Some(r) = crate::library_open::later(app, id, &params) {
@@ -1328,7 +1336,7 @@ pub fn native_command_policy(app: &LightcraftApp, id: &str) -> NativeCommand {
 /// Menu commands that can refuse after the click (no folder to export to, unsaved changes before a
 /// restore, a photo that can't be copied, a Locate Missing File… while another photo's file dialog is open): their
 /// refusal is shown instead of doing nothing.
-fn says_why_it_refused(id: &str) -> bool {
+fn says_why_it_refused(app: &LightcraftApp, id: &str) -> bool {
     matches!(
         id,
         "app.export"
@@ -1339,7 +1347,7 @@ fn says_why_it_refused(id: &str) -> bool {
             | "file.restoreLibrary"
             | "dialog.trashFiles"
             | "photo.restore"
-    )
+    ) || id == "photo.delete" && trash_files::in_local_folder(app)
 }
 
 /// Run one command resolved from a native menu event under [`native_command_policy`].
@@ -1352,7 +1360,7 @@ pub fn run_native_command(app: &mut LightcraftApp, id: &str, params: Value) -> N
     match policy {
         NativeCommand::Run => {
             if let Err(e) = run_item(app, id, params)
-                && says_why_it_refused(id)
+                && says_why_it_refused(app, id)
             {
                 app.toast_error_now(e);
             }
@@ -1498,7 +1506,7 @@ pub fn show_in_window(app: &mut LightcraftApp, ui: &mut egui::Ui, max_width: f32
         // an export that can't start (e.g. no folder), or a backup / restore the host refuses
         // (changes still unsaved, nothing stored in this browser), says why instead of doing nothing
         if let Err(e) = r
-            && says_why_it_refused(&id)
+            && says_why_it_refused(app, &id)
         {
             app.toast(ui.ctx(), e);
         }

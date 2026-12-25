@@ -6,7 +6,8 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use lightcraft_catalog::{PhotoId, Source};
+use lightcraft_catalog::{Photo, PhotoId, Source, query::in_folder};
+use lightcraft_engine::LibrarySource;
 use serde_json::{Value, json};
 
 use crate::LightcraftApp;
@@ -16,6 +17,7 @@ use crate::trash_run::{EraseAsk, OriginalCheck};
 
 pub(crate) const CHECKING: &str = "Checking original files…";
 const CHECK_FAILED: &str = "Could not check the original files";
+pub(crate) const MENU_LABEL: &str = "Move Files to Trash…";
 
 /// What is being asked.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -30,6 +32,8 @@ pub enum TrashAsk {
         emptying: bool,
         since: Option<f64>,
         library: u64,
+        #[serde(skip)]
+        local_folder: bool,
         /// The catalog sources reviewed in this question, in id order.
         #[serde(skip)]
         sources: Vec<Source>,
@@ -43,6 +47,8 @@ pub enum TrashAsk {
         ids: Vec<u64>,
         since: f64,
         library: u64,
+        #[serde(skip)]
+        local_folder: bool,
         /// The `retryOf` of the report that listed them: what was looked at then is what may be
         /// erased.
         #[serde(skip)]
@@ -80,9 +86,34 @@ pub fn available() -> bool {
     lightcraft_engine::trash::available()
 }
 
+pub(crate) fn in_local_folder(app: &LightcraftApp) -> bool {
+    app.session.source == LibrarySource::Folder
+}
+
+fn local_target(app: &LightcraftApp, photo: &Photo) -> bool {
+    !photo.deleted
+        && matches!(&photo.source, Source::File { path } if app.session.browse.as_ref().is_some_and(|b| in_folder(path, &b.path, b.subfolders)))
+}
+
+pub(crate) fn local_delete_enabled(app: &LightcraftApp) -> bool {
+    available()
+        && app.trash_run.is_none()
+        && !app.session.trash_busy()
+        && app.session.selected().iter().filter_map(|id| app.session.catalog.photo(*id)).any(|photo| local_target(app, photo))
+}
+
 /// Open the first question, for the selected photos or (`recentlyDeleted`) for every photo in
 /// Recently Deleted. Photos only browsed in Local are left out: they are not the library's.
 pub fn open(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
+    open_with_scope(app, p, false)
+}
+
+/// Local's Delete action is about the files in the browsed folder, including Local-only records.
+pub(crate) fn open_local(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
+    open_with_scope(app, p, true)
+}
+
+fn open_with_scope(app: &mut LightcraftApp, p: &Value, local_folder: bool) -> Result<Value, String> {
     if !available() {
         return Err(crate::i18n::tr("Moving files to the Trash is not available here yet").to_string());
     }
@@ -94,15 +125,28 @@ pub fn open(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     if matches!(app.ui.dialog, Some(Dialog::TrashFiles(TrashAsk::Erase { .. }))) {
         return Err(crate::i18n::tr("Answer the question about erasing files first").to_string());
     }
-    let emptying = p.get("recentlyDeleted").and_then(Value::as_bool).unwrap_or(false);
+    let emptying = !local_folder && p.get("recentlyDeleted").and_then(Value::as_bool).unwrap_or(false);
     let cat = &app.session.catalog;
     let photos: Vec<_> = if emptying {
         cat.photos().filter(|p| p.deleted && !p.local).collect()
     } else {
-        app.session.targets(p).map_err(|e| e.to_string())?.into_iter().filter_map(|id| cat.photo(id)).filter(|p| !p.local).collect()
+        app.session
+            .targets(p)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter_map(|id| cat.photo(id))
+            .filter(|p| if local_folder { local_target(app, p) } else { !p.local })
+            .collect()
     };
     if photos.is_empty() {
-        return Err(crate::i18n::tr(if emptying { "Recently Deleted is empty" } else { "No photos of the library are selected" }).to_string());
+        return Err(tr(if emptying {
+            "Recently Deleted is empty"
+        } else if local_folder {
+            "No photos in this folder are selected"
+        } else {
+            "No photos of the library are selected"
+        })
+        .to_string());
     }
     // the command would refuse this only after the person said yes
     if let Some(why) = lightcraft_engine::trash::too_many(photos.len()) {
@@ -113,7 +157,7 @@ pub fn open(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     // (in place of another question: a second click meant for that one must not answer this)
     let since = p.get("settle").and_then(Value::as_bool).unwrap_or(false).then(|| app.tick_now());
     let library = app.session.library_generation();
-    app.ui.dialog = Some(Dialog::TrashFiles(TrashAsk::Trash { ids, emptying, since, library, sources, check }));
+    app.ui.dialog = Some(Dialog::TrashFiles(TrashAsk::Trash { ids, emptying, since, library, local_folder, sources, check }));
     Ok(Value::Null)
 }
 
@@ -147,13 +191,20 @@ pub(crate) fn body(app: &LightcraftApp, ui: &mut egui::Ui, ask: &TrashAsk) {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
     }
     match ask {
-        TrashAsk::Trash { ids, sources, check, .. } => {
+        TrashAsk::Trash { ids, sources, check, local_folder, .. } => {
             ui.label(match ids.len() {
                 1 => crate::i18n::tr("Move this photo's file to the Trash?").to_string(),
                 n => crate::i18n::tr_format!("Move the files of {n} photos to the Trash?", n = n),
             });
             names(app, ui, ids, Some(sources));
-            dim(ui, "The photos leave the library, also Recently Deleted. Their files go to the system Trash, with their XMP sidecars.");
+            dim(
+                ui,
+                if *local_folder {
+                    "The files move out of this folder and into the system Trash, with their XMP sidecars."
+                } else {
+                    "The photos leave the library, also Recently Deleted. Their files go to the system Trash, with their XMP sidecars."
+                },
+            );
             dim(ui, "Undo brings the photos back and moves the files back, as long as they are still in the Trash.");
             let status = match check.result() {
                 None => CHECKING,
@@ -165,7 +216,7 @@ pub(crate) fn body(app: &LightcraftApp, ui: &mut egui::Ui, ask: &TrashAsk) {
                 crate::widgets::announce_live(&response);
             }
         }
-        TrashAsk::Erase { ids, .. } => {
+        TrashAsk::Erase { ids, local_folder, .. } => {
             ui.label(match ids.len() {
                 1 => crate::i18n::tr("This photo is on a disk that has no Trash. Erase its file for good?").to_string(),
                 n => crate::i18n::tr_format!("{n} photos are on a disk that has no Trash. Erase their files for good?", n = n),
@@ -176,7 +227,14 @@ pub(crate) fn body(app: &LightcraftApp, ui: &mut egui::Ui, ask: &TrashAsk) {
                     .color(crate::theme::label_color(lightcraft_catalog::ColorLabel::Red)),
             );
             dim(ui, "Only these files are erased; XMP sidecars beside them stay.");
-            dim(ui, "Cancel leaves these photos in the library and their files where they are.");
+            dim(
+                ui,
+                if *local_folder {
+                    "Cancel leaves the files in their folder."
+                } else {
+                    "Cancel leaves these photos in the library and their files where they are."
+                },
+            );
         }
     }
 }
@@ -205,7 +263,7 @@ fn names(app: &LightcraftApp, ui: &mut egui::Ui, ids: &[u64], sources: Option<&[
 
 /// Do what was asked. The move to the Trash starts in the background and the question closes;
 /// what went and what could not go is said in a notice when the work is done ([`report`]). An
-/// approved erase runs at once (`photo.trashFiles` with the report that was asked about).
+/// approved erase runs at once with the report that was asked about.
 pub(crate) fn run(app: &mut LightcraftApp, ask: &TrashAsk) -> Result<Value, String> {
     let (TrashAsk::Trash { library, .. } | TrashAsk::Erase { library, .. }) = ask;
     // another library opened meanwhile (from the menu bar, an agent): these numbers are other
@@ -214,10 +272,12 @@ pub(crate) fn run(app: &mut LightcraftApp, ask: &TrashAsk) -> Result<Value, Stri
         return Err(crate::i18n::tr("Another library was opened since the question came up: nothing was moved to the Trash or erased").to_string());
     }
     match ask {
-        TrashAsk::Trash { ids, sources, check, .. } => {
+        TrashAsk::Trash { ids, sources, check, local_folder, .. } => {
             let cat = &app.session.catalog;
             if ids.len() != sources.len()
-                || !ids.iter().zip(sources).all(|(id, source)| cat.photo(PhotoId(*id)).is_some_and(|p| !p.local && &p.source == source))
+                || !ids.iter().zip(sources).all(|(id, source)| {
+                    cat.photo(PhotoId(*id)).is_some_and(|p| &p.source == source && if *local_folder { !p.deleted } else { !p.local })
+                })
             {
                 return Err(
                     crate::i18n::tr("The photos or their file locations changed. Review Move Files to Trash again. No files were moved.").to_string()
@@ -228,11 +288,16 @@ pub(crate) fn run(app: &mut LightcraftApp, ask: &TrashAsk) -> Result<Value, Stri
                 Some(Err(_)) => return Err(tr(CHECK_FAILED).to_string()),
                 Some(Ok(marks)) => Arc::clone(marks),
             };
-            crate::trash_run::start(app, ids, Arc::unwrap_or_clone(originals))?;
+            crate::trash_run::start(app, ids, Arc::unwrap_or_clone(originals), *local_folder)?;
         }
-        TrashAsk::Erase { ids, report: asked, library, .. } => {
-            let r = app.run("photo.trashFiles", json!({"ids": ids, "noTrash": "delete", "retryOf": asked}))?;
-            report(app, &r, *library);
+        TrashAsk::Erase { ids, report: asked, library, local_folder, .. } => {
+            let r = if *local_folder {
+                let ids: Vec<_> = ids.iter().copied().map(PhotoId).collect();
+                app.session.erase_after_local_trash(&ids, asked).map_err(|e| e.to_string())?
+            } else {
+                app.run("photo.trashFiles", json!({"ids": ids, "noTrash": "delete", "retryOf": asked}))?
+            };
+            report(app, &r, *library, *local_folder);
         }
     }
     Ok(Value::Null)
@@ -241,12 +306,19 @@ pub(crate) fn run(app: &mut LightcraftApp, ask: &TrashAsk) -> Result<Value, Stri
 /// Say what a run or an approved erase did (`photo.trashFiles`'s answer `r`), and queue the Erase
 /// question for the photos whose files are still on a disk without a Trash (it comes up once
 /// nothing else is in the way, see [`crate::trash_run::ask_erase_later`]).
-pub(crate) fn report(app: &mut LightcraftApp, r: &Value, library: u64) {
+pub(crate) fn report(app: &mut LightcraftApp, r: &Value, library: u64, local_folder: bool) {
     let n = |key: &str| r[key].as_u64().unwrap_or(0);
     let list = |key: &str| r[key].as_array().map(Vec::as_slice).unwrap_or_default();
     let (trashed, erased, photos) = (n("trashed"), n("erased"), n("removed"));
     let mut said = Vec::new();
-    if photos > 0 || erased > 0 || trashed > 0 {
+    if local_folder {
+        if trashed > 0 {
+            said.push(crate::i18n::tr_format!("Files moved to the Trash: {files}", files = trashed));
+        }
+        if erased > 0 {
+            said.push(crate::i18n::tr_format!("Files erased: {files}", files = erased));
+        }
+    } else if photos > 0 || erased > 0 || trashed > 0 {
         said.push(if trashed > 0 && erased > 0 {
             crate::i18n::tr_format!(
                 "Files moved to the Trash: {trashed}, files erased: {erased} (photos out of the library: {photos})",
@@ -264,18 +336,25 @@ pub(crate) fn report(app: &mut LightcraftApp, r: &Value, library: u64) {
     }
     let failed = list("failed");
     if let Some(first) = failed.first() {
-        said.push(crate::i18n::tr_format!(
-            "Photos that could not be moved stay in the library ({n}): {why}",
-            n = failed.len(),
-            why = first["why"].as_str().unwrap_or_default()
-        ));
+        let n = failed.len();
+        let why = first["why"].as_str().unwrap_or_default();
+        said.push(if local_folder {
+            crate::i18n::tr_format!("Files that could not be moved ({n}): {why}", n = n, why = why)
+        } else {
+            crate::i18n::tr_format!("Photos that could not be moved stay in the library ({n}): {why}", n = n, why = why)
+        });
     }
     let changed = list("changedOriginals").len();
     if changed > 0 {
         said.push(crate::i18n::tr_format!("Files changed since the question, not erased: {n}", n = changed));
     }
-    if n("stopped") > 0 {
-        said.push(crate::i18n::tr_format!("Stopped: photos not reached stay in the library: {n}", n = n("stopped")));
+    let stopped = n("stopped");
+    if stopped > 0 {
+        said.push(if local_folder {
+            crate::i18n::tr_format!("Stopped: files left in the folder: {n}", n = stopped)
+        } else {
+            crate::i18n::tr_format!("Stopped: photos not reached stay in the library: {n}", n = stopped)
+        });
     }
     // what left the library without a file being moved, and sidecars that were left
     if n("missing") > 0 {
@@ -288,6 +367,9 @@ pub(crate) fn report(app: &mut LightcraftApp, r: &Value, library: u64) {
         said.push(crate::i18n::tr_format!("Sidecars left in place: {n}", n = n("sidecarsLeft")));
     }
     let save_error = r["notSaved"].as_str();
+    if save_error.is_some() {
+        app.ui.unsaved_seen = app.session.unsaved().is_some();
+    }
     let plain =
         save_error.is_none() && failed.is_empty() && changed == 0 && ["stopped", "missing", "sidecarsLeft", "shared"].iter().all(|key| n(key) == 0);
     said.extend(save_error.map(str::to_string));
@@ -299,6 +381,6 @@ pub(crate) fn report(app: &mut LightcraftApp, r: &Value, library: u64) {
     if let Some(report) = r["retryOf"].as_str()
         && !ids.is_empty()
     {
-        app.trash_erase_later.push_back(EraseAsk { ids, report: report.to_string(), library });
+        app.trash_erase_later.push_back(EraseAsk { ids, report: report.to_string(), library, local_folder });
     }
 }

@@ -227,6 +227,89 @@ fn toast(h: &Headless) -> String {
     h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default()
 }
 
+fn browse_pngs(h: &mut Headless, folder: &Path, n: u8) -> Vec<PhotoId> {
+    std::fs::create_dir_all(folder).unwrap();
+    let options = lightcraft_engine::export::ExportOptions { format: lightcraft_engine::export::ExportFormat::Png, ..Default::default() };
+    for i in 0..n {
+        let img = lightcraft_raster::Rgba8::from_fn(24, 16, |x, y| [(x * 9) as u8, (y * 12) as u8, 40 * i, 255]);
+        std::fs::write(folder.join(format!("p{i}.png")), lightcraft_engine::export::encode_image(&img, &options).unwrap()).unwrap();
+    }
+    run(h, "library.browse", json!({"path": folder, "subfolders": false}));
+    let ids = h.app.session.visible_cloned();
+    assert_eq!(ids.len(), usize::from(n));
+    assert!(ids.iter().all(|id| h.app.session.catalog.photo(*id).unwrap().local));
+    ids
+}
+
+#[test]
+fn local_delete_confirms_the_folder_selection_and_trashed_files_stay_gone_on_rebrowse() {
+    let dir = Scratch::new("local-delete");
+    let (mut h, outside, paths) = app(&dir, &["outside.jpg"]);
+    let folder = dir.0.join("photos/local");
+    let ids = browse_pngs(&mut h, &folder, 3);
+    let names: Vec<_> = ids.iter().map(|id| h.app.session.catalog.photo(*id).unwrap().file_name.clone()).collect();
+    let originals = names.iter().map(|name| folder.join(name)).collect::<Vec<_>>();
+    // Local shows photos in the folder whether or not they were added to My Photos.
+    run(&mut h, "photo.addToLibrary", json!({"ids": [ids[1].0]}));
+    h.app.ui.settings.confirm_delete = false;
+    h.view.ctx.enable_accesskit();
+    run(&mut h, "library.select", json!({"ids": [ids[0].0, ids[1].0, outside[0]]}));
+    ask(&mut h, "ui.key", json!({"key": "Delete"}));
+    assert!(matches!(&h.app.ui.dialog, Some(Dialog::TrashFiles(TrashAsk::Trash { ids: asked, .. })) if *asked == [ids[0].0, ids[1].0]));
+    assert!(h.step_until(T, |h| h.view.accesskit.as_ref().is_some_and(|tree| {
+        tree.nodes
+            .iter()
+            .any(|(_, node)| node.role() == egui::accesskit::Role::Button && node.label() == Some("Move to Trash") && !node.is_disabled())
+    })));
+    ask(&mut h, "ui.key", json!({"key": "Tab"}));
+    assert!(h.step_until(T, |h| {
+        let Some(cancel) = crate::control::widget_hit(&h.app, "button:dialogCancel") else { return false };
+        h.view.accesskit.as_ref().is_some_and(|tree| tree.focus == cancel.id.accesskit_id())
+    }));
+    ask(&mut h, "ui.key", json!({"key": "Escape"}));
+    assert!(h.app.ui.dialog.is_none() && h.app.trash_run.is_none());
+    assert!(originals.iter().all(|path| path.exists()));
+    assert!(ids.iter().all(|id| h.app.session.catalog.photo(*id).is_some_and(|p| !p.deleted)));
+
+    run(&mut h, "library.select", json!({"ids": [ids[0].0, ids[1].0]}));
+    ask(&mut h, "ui.clickWidget", json!({"id": format!("thumb:{}", ids[0].0), "button": "right"}));
+    click(&mut h, "button:contextTrashFiles");
+    click(&mut h, "button:dialogOk");
+    assert!(originals[..2].iter().all(|path| !path.exists()));
+    assert!(originals[2].exists() && exists(&paths[0]));
+    assert_eq!(h.app.session.selected(), vec![ids[2]], "selection follows the remaining photo");
+    assert!(ids[..2].iter().all(|id| h.app.session.catalog.photo(*id).is_none()), "no records remain to show in Recently Deleted");
+    run(&mut h, "library.browse", json!({"path": folder, "subfolders": false}));
+    assert_eq!(h.app.session.visible_cloned(), [ids[2]], "the moved originals stay out of the folder");
+    run(&mut h, "edit.undo", json!({}));
+    assert!(originals.iter().all(|path| path.exists()), "Undo restores the originals from Trash");
+    assert!(h.app.session.catalog.photo(ids[0]).is_some_and(|p| p.local && !p.deleted));
+}
+
+#[test]
+fn local_photo_menu_requires_separate_erase_consent_on_a_disk_without_trash() {
+    let dir = Scratch::new("local-no-trash");
+    let (mut h, _, _) = app(&dir, &["outside.jpg"]);
+    let folder = dir.0.join("photos/nas");
+    let id = browse_pngs(&mut h, &folder, 1)[0];
+    let path = folder.join("p0.png");
+    // The explicit commands retain their catalog meanings even with Local on screen.
+    let r = h.request("engine.execute", json!({"command": "photo.trashFiles", "params": {"ids": [id.0]}}), T);
+    assert_eq!(r["ok"], false, "{r}");
+    run(&mut h, "photo.delete", json!({"ids": [id.0]}));
+    assert!(h.app.session.catalog.photo(id).unwrap().deleted && path.exists());
+    run(&mut h, "photo.restore", json!({"ids": [id.0]}));
+    run(&mut h, "library.select", json!({"ids": [], "active": id.0}));
+
+    crate::menubar::run_native_command(&mut h.app, "photo.delete", json!({}));
+    h.settle(SETTLE);
+    click(&mut h, "button:dialogOk");
+    wait_for_erase(&mut h);
+    assert!(path.exists() && in_library(&h, id.0), "the first confirmation leaves the file and record in place");
+    click(&mut h, "button:dialogOk");
+    assert!(!path.exists() && !in_library(&h, id.0));
+}
+
 #[test]
 fn move_files_to_trash_asks_first_and_undo_brings_photo_and_file_back() {
     let dir = Scratch::new("ask");
@@ -835,9 +918,9 @@ fn the_summary_counts_what_happened_and_names_no_zero() {
     let dir = Scratch::new("summary");
     let (mut h, _, _) = app(&dir, &["a.jpg"]);
     let library = h.app.session.library_generation();
-    crate::panels::trash_files::report(&mut h.app, &json!({"trashed": 1, "erased": 0, "removed": 1}), library);
+    crate::panels::trash_files::report(&mut h.app, &json!({"trashed": 1, "erased": 0, "removed": 1}), library, false);
     assert!(toast(&h).contains("Files moved to the Trash: 1"), "{}", toast(&h));
-    crate::panels::trash_files::report(&mut h.app, &json!({"trashed": 0, "erased": 0, "removed": 1, "missing": 1}), library);
+    crate::panels::trash_files::report(&mut h.app, &json!({"trashed": 0, "erased": 0, "removed": 1, "missing": 1}), library, false);
     assert!(!toast(&h).contains("Trash: 0") && toast(&h).contains("already gone"), "{}", toast(&h));
 }
 

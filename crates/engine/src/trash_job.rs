@@ -139,6 +139,7 @@ pub struct TrashPlan {
     no_file: Vec<PhotoId>,
     /// Photos only browsed in Local, left alone.
     browsed: usize,
+    include_local: bool,
     going: HashSet<PhotoId>,
     /// The files, as recorded, of the photos that stay in the folders of the named photos.
     staying: HashSet<PathBuf>,
@@ -371,6 +372,15 @@ impl Survey {
 impl TrashPlan {
     /// The checks `photo.trashFiles` makes before anything (in its words), and what stays.
     pub fn new(s: &Session, ids: &[PhotoId], c: &str) -> Result<TrashPlan> {
+        Self::with_scope(s, ids, c, false)
+    }
+
+    /// A confirmed file operation from Local can include browsed-only records.
+    pub fn including_local(s: &Session, ids: &[PhotoId], c: &str) -> Result<TrashPlan> {
+        Self::with_scope(s, ids, c, true)
+    }
+
+    fn with_scope(s: &Session, ids: &[PhotoId], c: &str, include_local: bool) -> Result<TrashPlan> {
         if !s.trash.works_here() {
             return Err(bad(c, "moving files to the Trash is not available here yet: nothing was changed"));
         }
@@ -383,12 +393,12 @@ impl TrashPlan {
         if let Some(gone) = ids.iter().find(|id| s.catalog.photo(**id).is_none()) {
             return Err(bad(c, format!("no such photo {}", gone.0)));
         }
-        // each photo once; photos only browsed in Local are not the library's to take out
+        // Each photo once. The catalog command skips records only browsed in Local.
         let mut named_ids: Vec<PhotoId> = Vec::new();
         let mut once: HashSet<PhotoId> = HashSet::new();
         let mut browsed = 0usize;
         for id in ids.iter().filter(|id| once.insert(**id)) {
-            if s.catalog.photo(*id).is_some_and(|p| p.local) {
+            if !include_local && s.catalog.photo(*id).is_some_and(|p| p.local) {
                 browsed += 1;
             } else {
                 named_ids.push(*id);
@@ -424,6 +434,7 @@ impl TrashPlan {
             named,
             no_file,
             browsed,
+            include_local,
             going,
             staying,
             bin: Arc::clone(&s.trash),
@@ -546,7 +557,7 @@ impl TrashPlan {
         }
         let selected = self.named.iter().map(|p| (p.id, Some(p.path.as_str()))).chain(self.no_file.iter().map(|id| (*id, None)));
         for (id, path) in selected {
-            if s.catalog.photo(id).is_none_or(|p| p.local) || file_of(s, id) != path {
+            if s.catalog.photo(id).is_none_or(|p| p.local && !self.include_local) || file_of(s, id) != path {
                 return Err(EngineError::Other(format!("photo {} changed before its files could be moved", id.0)));
             }
         }
@@ -568,7 +579,7 @@ impl TrashPlan {
             real_folders.entry(p.folder.clone()).or_insert_with(|| std::fs::canonicalize(&p.folder).ok());
         }
         let Ownership { near, mut beside } = self.ownership(paths(), &real_folders);
-        let TrashPlan { named, no_file, browsed, bin, library, going, revision, lease, marks, .. } = self;
+        let TrashPlan { named, no_file, browsed, include_local, bin, library, going, revision, lease, marks, .. } = self;
         let erase: HashMap<_, _> =
             named.iter().filter(|p| erase.contains(&p.id)).filter_map(|p| Some((p.id, survey.candidates.get(&p.id)?))).collect();
         // The other photos of one selected file are found one folder and name at a time.
@@ -692,6 +703,7 @@ impl TrashPlan {
             failed: w.failed,
             stopped: w.stopped,
             browsed,
+            include_local,
             revision,
             moved_links: w.moved_links,
             real_folders,
@@ -1606,6 +1618,7 @@ pub struct TrashWork {
     failed: Vec<Value>,
     stopped: usize,
     browsed: usize,
+    include_local: bool,
     revision: u64,
     real_folders: HashMap<PathBuf, Option<PathBuf>>,
     moved_links: MovedLinks,
@@ -2016,6 +2029,7 @@ impl TrashWork {
             mut failed,
             stopped,
             browsed,
+            include_local,
             revision,
             real_folders,
             moved_links,
@@ -2040,7 +2054,9 @@ impl TrashWork {
         let changed: Vec<PhotoId> = removed
             .iter()
             .copied()
-            .filter(|id| s.catalog.photo(*id).is_none_or(|p| p.local) || file_of(s, *id) != planned.get(id).and_then(|p| p.as_deref()))
+            .filter(|id| {
+                s.catalog.photo(*id).is_none_or(|p| p.local && !include_local) || file_of(s, *id) != planned.get(id).and_then(|p| p.as_deref())
+            })
             .collect();
         // (erased files can't come back: they are counted all the same)
         let mut lost = 0usize;
