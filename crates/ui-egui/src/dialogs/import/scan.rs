@@ -19,6 +19,9 @@ pub struct ScanTask {
     /// Browsing: the folder as the worker resolved it, once it has. The view shows it as given until then
     /// (resolving reads the disk, which a stalled network mount can block: never on this thread).
     resolved: Option<std::sync::mpsc::Receiver<String>>,
+    /// Import review: whether any scanned source lies on a mounted camera or memory card, checked
+    /// on the worker thread so device scanning never blocks the UI.
+    on_device: Option<std::sync::mpsc::Receiver<bool>>,
 }
 
 /// What a scan's worker sends back. Every way it ends sends one, so the probes of earlier scans that
@@ -140,6 +143,50 @@ pub(crate) fn cards_seen(app: &mut LightcraftApp, now: Vec<lightcraft_engine::de
     }
 }
 
+/// Tests: override how `import::open` checks whether scanned paths belong to a mounted card.
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) enum TestDeviceCheck {
+    /// Match against a fixed list of devices without scanning the host's mount parents.
+    Devices(Vec<lightcraft_engine::devices::Device>),
+    /// Run the real parent-based check with custom mount parents and a custom alias cache
+    /// (allowing tests to inject a blocking lookup for an unrelated parent).
+    Mounted { parents: Vec<std::path::PathBuf>, aliases: std::sync::Arc<lightcraft_engine::devices::ParentAliasCache> },
+}
+
+/// Whether any scanned path or discovered candidate lies on a mounted camera or memory card.
+/// Runs on the scan worker thread and only probes the volume(s) referenced by the scanned paths,
+/// never enumerating unrelated mounts or updating the shared device cache.
+fn sources_on_device(
+    paths: &[String],
+    candidates: &[lightcraft_engine::import::ImportCandidate],
+    #[cfg(test)] test_devices: Option<TestDeviceCheck>,
+) -> bool {
+    #[cfg(test)]
+    if let Some(check) = test_devices {
+        return match check {
+            TestDeviceCheck::Devices(devices) => {
+                lightcraft_engine::devices::any_on_device(paths, &devices)
+                    || lightcraft_engine::devices::any_on_device(candidates.iter().map(|c| c.path.as_str()), &devices)
+            }
+            TestDeviceCheck::Mounted { parents, aliases } => {
+                lightcraft_engine::devices::any_path_on_mounted_device_with(paths, &parents, false, &aliases)
+                    || lightcraft_engine::devices::any_path_on_mounted_device_with(
+                        candidates.iter().map(|c| c.path.as_str()),
+                        &parents,
+                        false,
+                        &aliases,
+                    )
+            }
+        };
+    }
+    if cfg!(target_arch = "wasm32") {
+        return false;
+    }
+    lightcraft_engine::devices::any_path_on_mounted_device(paths)
+        || lightcraft_engine::devices::any_path_on_mounted_device(candidates.iter().map(|c| c.path.as_str()))
+}
+
 /// Scan `paths` in the background, then open the review dialog (see [`poll_scan`]).
 pub fn open(app: &mut LightcraftApp, paths: Vec<String>) -> Result<Value, String> {
     if app.scan.is_some() {
@@ -149,19 +196,31 @@ pub fn open(app: &mut LightcraftApp, paths: Vec<String>) -> Result<Value, String
         return Err("an import review is waiting for the open dialog to close".into());
     }
     let sources = paths.clone();
+    #[cfg(test)]
+    let test_devices = app.test_devices.clone();
     let (input, paths) = ScanInput::new(&mut app.session, &paths);
     let progress = std::sync::Arc::new(ScanProgress::default());
     let (tx, rx) = std::sync::mpsc::channel();
+    let (on_device_tx, on_device_rx) = std::sync::mpsc::channel();
     let p = progress.clone();
     let job = move || {
-        let _ = tx.send(ScanEnd::Done(scan_with(input, &paths, &p)));
+        let out = scan_with(input, &paths, &p);
+        if !p.cancel.load(Ordering::Relaxed) && !out.candidates.is_empty() {
+            #[cfg(test)]
+            let from_card = sources_on_device(&paths, &out.candidates, test_devices);
+            #[cfg(not(test))]
+            let from_card = sources_on_device(&paths, &out.candidates);
+            let _ = on_device_tx.send(from_card);
+        }
+        let _ = tx.send(ScanEnd::Done(out));
     };
     #[cfg(not(target_arch = "wasm32"))]
     std::thread::spawn(job);
     #[cfg(target_arch = "wasm32")]
     job();
     let guard = scan_guard(app, &progress, false);
-    app.scan = Some(ScanTask { progress, rx, copy: false, album: None, browse: false, sources, guard, resolved: None });
+    app.scan =
+        Some(ScanTask { progress, rx, copy: false, album: None, browse: false, sources, guard, resolved: None, on_device: Some(on_device_rx) });
     Ok(json!({"scanning": true}))
 }
 
@@ -264,7 +323,17 @@ pub fn browse(app: &mut LightcraftApp, path: &str, subfolders: Option<bool>) -> 
         job();
     }
     let guard = scan_guard(app, &progress, true);
-    app.scan = Some(ScanTask { progress, rx, copy: false, album: None, browse: true, sources: Vec::new(), guard, resolved: Some(resolved) });
+    app.scan = Some(ScanTask {
+        progress,
+        rx,
+        copy: false,
+        album: None,
+        browse: true,
+        sources: Vec::new(),
+        guard,
+        resolved: Some(resolved),
+        on_device: None,
+    });
     app.renderer.forget_imports();
     Ok(json!({"path": dir_s, "subfolders": subfolders, "scanning": true}))
 }
@@ -402,7 +471,8 @@ pub fn poll_scan(app: &mut LightcraftApp, ctx: &egui::Context) {
         })
         .collect();
     d.set_trashed(trashed);
-    d.set_transfer(task.copy, false);
+    let on_device = task.on_device.as_ref().and_then(|r| r.try_recv().ok()).unwrap_or(false);
+    d.set_transfer(task.copy || on_device, false);
     // only an album the review offers (it may have been deleted while the scan ran)
     d.album = task.album.filter(|id| app.session.catalog.album(lightcraft_catalog::AlbumId(*id)).is_some_and(|a| !a.folder && !a.is_smart()));
     d.sources = task.sources;
@@ -452,7 +522,7 @@ pub(crate) fn scan_by_hand(app: &mut LightcraftApp, browse: bool) -> std::sync::
     let progress = std::sync::Arc::new(ScanProgress::default());
     let (tx, rx) = std::sync::mpsc::channel::<ScanEnd>();
     let guard = scan_guard(app, &progress, false);
-    app.scan = Some(ScanTask { progress, rx, copy: false, album: None, browse, sources: Vec::new(), guard, resolved: None });
+    app.scan = Some(ScanTask { progress, rx, copy: false, album: None, browse, sources: Vec::new(), guard, resolved: None, on_device: None });
     tx
 }
 

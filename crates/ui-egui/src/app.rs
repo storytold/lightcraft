@@ -305,6 +305,8 @@ impl LightcraftApp {
             import: None,
             scan: None,
             scans_stopping: Default::default(),
+            #[cfg(test)]
+            test_devices: None,
             waiting_import: Default::default(),
             host_import: Default::default(),
             review_listed: None,

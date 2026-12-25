@@ -4965,6 +4965,139 @@ fn a_connected_card_opens_the_import_review() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Picking files or a folder on a mounted camera/card through Import Photos… or Import from
+/// Folder… defaults to Copy (just like Import from Device), so photos on a removable card are not
+/// referenced in place by accident; local folders keep Add in place even while a card is mounted.
+#[test]
+fn importing_files_or_folders_from_a_mounted_card_defaults_to_copy() {
+    let mut h = demo([1200.0, 900.0]);
+    let t = Duration::from_secs(10);
+    let base = std::env::temp_dir().join(format!("lc-card-copy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let card_root = base.join("EOS_DIGITAL");
+    let dcim_sub = card_root.join("DCIM/100CANON");
+    let local_dir = base.join("local");
+    std::fs::create_dir_all(&dcim_sub).unwrap();
+    std::fs::create_dir_all(&local_dir).unwrap();
+    let img = lightcraft_raster::Rgba8::from_fn(8, 8, |x, y| [(x * 9) as u8, (y * 12) as u8, 80, 255]);
+    let o = lightcraft_engine::export::ExportOptions { format: lightcraft_engine::export::ExportFormat::Png, ..Default::default() };
+    let png = lightcraft_engine::export::encode_image(&img, &o).unwrap();
+    let card_file = dcim_sub.join("IMG_0001.png");
+    let local_file = local_dir.join("LOCAL_0001.png");
+    std::fs::write(&card_file, &png).unwrap();
+    std::fs::write(&local_file, &png).unwrap();
+
+    h.app.test_devices = Some(crate::import::TestDeviceCheck::Devices(vec![lightcraft_engine::devices::Device {
+        name: "EOS_DIGITAL".into(),
+        path: card_root.join("DCIM").to_string_lossy().to_string(),
+        root: card_root.to_string_lossy().to_string(),
+    }]));
+
+    let open_review = |h: &mut Headless, command: &str, params: serde_json::Value| -> (bool, bool) {
+        h.app.ui.dialog = None;
+        let r = h.request("engine.execute", json!({"command": command, "params": params}), t);
+        assert_eq!(r["ok"], true, "{command}: {r}");
+        assert!(h.step_until(t, |h| matches!(h.app.ui.dialog, Some(crate::state::Dialog::Import { .. }))), "{command} opened review");
+        let Some(crate::state::Dialog::Import { opts }) = &h.app.ui.dialog else { panic!("no import review") };
+        (opts.copy, opts.move_files)
+    };
+
+    // Import from Folder… pointing inside the card → Copy
+    assert_eq!(open_review(&mut h, "file.addFolder", json!({"path": dcim_sub.to_string_lossy()})), (true, false));
+    // Import Photos… selecting a file on the card → Copy
+    assert_eq!(open_review(&mut h, "file.addPhotos", json!({"paths": [card_file.to_string_lossy()]})), (true, false));
+    // Mixed selection containing a card file → Copy
+    assert_eq!(open_review(&mut h, "file.addPhotos", json!({"paths": [local_file.to_string_lossy(), card_file.to_string_lossy()]})), (true, false));
+    // Import from Folder… on a local folder while the card is still mounted → Add in place
+    assert_eq!(open_review(&mut h, "file.addFolder", json!({"path": local_dir.to_string_lossy()})), (false, false));
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// An unrelated stalled mount parent (e.g. a disconnected network directory in
+/// `LIGHTCRAFT_DEVICE_ROOTS`) must not block a local import review from opening, while a mount
+/// alias pointing to a real card still defaults to Copy.
+#[test]
+fn local_import_review_opens_even_when_unrelated_mount_parent_blocks() {
+    use std::sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let mut h = demo([1200.0, 900.0]);
+    let t = Duration::from_secs(10);
+    let base = std::env::temp_dir().join(format!("lc-stalled-parent-review-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let local_dir = base.join("local");
+    let local_dcim_dir = base.join("local_backup/OldCard/DCIM");
+    let real_mounts = base.join("real_mounts");
+    let card_dcim_dir = real_mounts.join("EOS_DIGITAL/DCIM/100CANON");
+    let stalled_parent = base.join("stalled_nas");
+    for d in [&local_dir, &local_dcim_dir, &card_dcim_dir, &stalled_parent] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let img = lightcraft_raster::Rgba8::from_fn(8, 8, |x, y| [(x * 9) as u8, (y * 12) as u8, 80, 255]);
+    let o = lightcraft_engine::export::ExportOptions { format: lightcraft_engine::export::ExportFormat::Png, ..Default::default() };
+    let png = lightcraft_engine::export::encode_image(&img, &o).unwrap();
+    std::fs::write(local_dir.join("LOCAL_0001.png"), &png).unwrap();
+    std::fs::write(local_dcim_dir.join("OLD_0001.png"), &png).unwrap();
+    std::fs::write(card_dcim_dir.join("IMG_0001.png"), &png).unwrap();
+
+    #[cfg(unix)]
+    let alias_parent = {
+        let p = base.join("alias_mounts");
+        std::os::unix::fs::symlink(&real_mounts, &p).unwrap();
+        p
+    };
+    #[cfg(not(unix))]
+    let alias_parent = real_mounts.clone();
+
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let stalled_calls = Arc::new(AtomicUsize::new(0));
+    let stalled_target = stalled_parent.clone();
+    let (g, c) = (gate.clone(), stalled_calls.clone());
+    let aliases = lightcraft_engine::devices::ParentAliasCache::new(
+        move |p| {
+            if p == stalled_target {
+                c.fetch_add(1, Ordering::SeqCst);
+                let mut released = g.0.lock().unwrap();
+                while !*released {
+                    released = g.1.wait(released).unwrap();
+                }
+                return None;
+            }
+            std::fs::canonicalize(p).ok()
+        },
+        Duration::from_secs(60),
+        Duration::from_millis(50),
+    );
+    h.app.test_devices = Some(crate::import::TestDeviceCheck::Mounted { parents: vec![stalled_parent, alias_parent], aliases });
+
+    let open_review = |h: &mut Headless, dir: &std::path::Path| -> bool {
+        h.app.ui.dialog = None;
+        let r = h.request("engine.execute", json!({"command": "file.addFolder", "params": {"path": dir.to_string_lossy()}}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        assert!(h.step_until(t, |h| matches!(h.app.ui.dialog, Some(crate::state::Dialog::Import { .. }))), "review opened for {}", dir.display());
+        let Some(crate::state::Dialog::Import { opts }) = &h.app.ui.dialog else { panic!("no import review") };
+        opts.copy
+    };
+
+    // 1. Local folder: opens promptly as Add in place without ever calling the stalled parent.
+    assert!(!open_review(&mut h, &local_dir));
+    assert_eq!(stalled_calls.load(Ordering::SeqCst), 0, "unrelated stalled parent was never queried");
+
+    // 2. Card accessed via its canonical path while configured under an alias behind the stalled
+    //    parent: opens promptly as Copy.
+    assert!(open_review(&mut h, &card_dcim_dir));
+
+    // 3. Local folder that happens to contain DCIM while the stalled parent is blocked: still
+    //    opens promptly as Add in place without hanging.
+    assert!(!open_review(&mut h, &local_dcim_dir));
+
+    *gate.0.lock().unwrap() = true;
+    gate.1.notify_all();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// The folder scan runs in the background: the request returns at once and the review opens
 /// when the scan finishes (a folder on a network share must not freeze the window).
 /// Clicking the folder being read again keeps the running read (and its progress).
