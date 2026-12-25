@@ -1487,6 +1487,8 @@ mod color_table_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_blacks;
+#[cfg(test)]
 mod tests_dehaze;
 #[cfg(test)]
 mod tests_dehaze_v30;
