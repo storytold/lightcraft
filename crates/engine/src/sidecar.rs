@@ -1948,9 +1948,6 @@ impl Session {
         let sc = sc.resolve_label(&self.catalog);
         let mut q = (**p).clone();
         let merged = merge_into(&mut q, &sc, &self.lut_profiles, &(self.clock)());
-        if merged.kept_own_profile {
-            self.note_kept_own_profile(id);
-        }
         let mut ops = vec![
             Op::SetRating { id, rating: q.rating },
             Op::SetFlag { id, flag: q.flag },
@@ -1970,7 +1967,12 @@ impl Session {
             };
             ops.extend(self.develop_op_supplied(id, (*q.develop).clone(), "Read Metadata from File", supplied));
         }
-        Ok(Op::Batch { ops })
+        let op = Op::Batch { ops };
+        // (counts when this read is committed: another edit of the photo doesn't settle it)
+        if merged.kept_own_profile {
+            self.note_kept_own_profile_for(id, op.clone());
+        }
+        Ok(op)
     }
 
     /// Auto-write: sidecars for photos changed by `ops` (errors are logged, not returned).
