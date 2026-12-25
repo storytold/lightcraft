@@ -45,6 +45,10 @@
   Classic's mask Point Color, and are rendered on the GPU. Lightroom's `LocalPointColors` is reported when a sidecar has
   it, not imported. Photos without mask Point Color render as before.
 
+### AI masks follow a profile you import again
+- Import a new version of the profile a photo uses, and the next Subject, Background or Object selection looks at the
+  photo as it is now. Before, it could still work from the picture the old version gave.
+
 ### Copy as DNG no longer holds back later changes in an older library
 - When a library from an earlier version could not be upgraded (its folder couldn't be written, for one), an import with
   **Copy as DNG** still went through, and ratings or titles given after it were not saved. The import now stops before it
